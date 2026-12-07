@@ -1046,6 +1046,86 @@ async fn connect_subresources_require_subresource_rbac_before_upgrade() {
     c.handle.shutdown().await.unwrap();
 }
 
+/// `GET path` straight on the embedded kubelet endpoint (verified against
+/// the cluster CA by IP SAN) as the cluster admin; returns `(status, body)`.
+async fn kubelet_get(c: &Cluster, path: &str) -> (u16, String) {
+    let kaddr = c.handle.kubelet_addr().expect("kubelet endpoint");
+    let mut s = tls_connect(
+        kaddr,
+        ServerName::IpAddress(kaddr.ip().into()),
+        tls_config(&c.ca_pem, c.admin()),
+    )
+    .await;
+    let (code, _) = send_head(
+        &mut s,
+        &format!("GET {path} HTTP/1.1\r\nHost: {kaddr}\r\nConnection: close"),
+    )
+    .await;
+    let mut body = Vec::new();
+    // A `close_notify`-less EOF after the body is fine here.
+    drop(s.read_to_end(&mut body).await);
+    (code, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The sample value of the first exposition line starting with `prefix`.
+fn series_value(text: &str, prefix: &str) -> Option<f64> {
+    text.lines()
+        .find(|l| l.starts_with(prefix))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse().ok())
+}
+
+/// Stock `metrics-server` scrapes the kubelet's `/metrics/resource`: the
+/// embedded kubelet serves REAL node and container resource series there
+/// (it used to serve an empty default stats source, so metrics-server stored
+/// nothing and stayed unready with `no metrics to serve`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kubelet_metrics_resource_serves_node_and_container_usage() {
+    let c = Cluster::start("ms-node", None).await;
+    Box::pin(c.running_pod("metered")).await;
+
+    let want_ctr = "container=\"app\",namespace=\"default\",pod=\"metered\"";
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let last = loop {
+        let (code, body) = kubelet_get(&c, "/metrics/resource").await;
+        assert_eq!(code, 200, "{body}");
+        if body.contains(&format!("container_cpu_usage_seconds_total{{{want_ctr}}}")) {
+            break body;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no container series for default/metered: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // Node series: what metrics-server needs for NodeMetrics.
+    let node_cpu = series_value(&last, "node_cpu_usage_seconds_total ");
+    let node_mem = series_value(&last, "node_memory_working_set_bytes ");
+    assert!(node_cpu.is_some_and(|v| v > 0.0), "{last}");
+    assert!(node_mem.is_some_and(|v| v > 0.0), "{last}");
+    // Container series: what metrics-server needs for PodMetrics (CPU is a
+    // counter that may still read 0 right after start; memory and the start
+    // time are positive).
+    let ctr = |name: &str| series_value(&last, &format!("{name}{{{want_ctr}}} "));
+    assert!(
+        ctr("container_cpu_usage_seconds_total").is_some_and(|v| v >= 0.0),
+        "{last}"
+    );
+    for name in [
+        "container_memory_working_set_bytes",
+        "container_start_time_seconds",
+    ] {
+        assert!(ctr(name).is_some_and(|v| v > 0.0), "{name}: {last}");
+    }
+    assert!(
+        last.contains("pod_cpu_usage_seconds_total{namespace=\"default\",pod=\"metered\"}"),
+        "{last}"
+    );
+
+    c.handle.shutdown().await.unwrap();
+}
+
 /// Creates `ClusterRole/<name>` with `rules`, bound to user `user`.
 async fn grant(c: &Cluster, name: &str, rules: Vec<rk_api_rbac::PolicyRule>, user: &str) {
     let ctx = RequestContext::new(Identity::default());

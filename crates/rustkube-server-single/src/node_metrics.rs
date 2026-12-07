@@ -35,6 +35,12 @@
 //!   millisecond timestamps, so the engine's rate is exactly the request.
 //!
 //! Nothing is persisted: metrics live only in the engine's in-memory store.
+//!
+//! The node's kubelet HTTPS endpoint serves the same readings on
+//! `/metrics/resource` ([`KubeletResourceStats`], wired by
+//! `crate::node_proxy`): that is what a stock `metrics-server` scrapes. Its
+//! pod inventory is the kubelet's own (informer + latest cached statuses),
+//! and `--fake-runtime` containers report the same synthetic usage.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
@@ -43,8 +49,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rk_api_core::{Container, ContainerStatus, Pod};
 use rk_apiserver::{ApiPipeline, ListParams};
 use rk_kubelet_streaming::stats::{
-    CgroupV2StatsSource, ContainerCgroupEntry, PodCgroupEntry, ResourceSnapshot,
-    ResourceStatsSource, encode,
+    CgroupV2StatsSource, ContainerCgroupEntry, ContainerResourceStats, PodCgroupEntry,
+    PodResourceStats, ResourceSnapshot, ResourceStatsSource, encode,
 };
 use rk_metrics_api::{
     BoxFuture, MetricsApi, MetricsConfig, MetricsSource, ResourceSample, ScrapePermit, TextSource,
@@ -291,6 +297,28 @@ fn exact_seconds(ns: u128) -> String {
     format!("{}.{:09}", ns / 1_000_000_000, ns % 1_000_000_000)
 }
 
+/// `--fake-runtime` usage of `c` at `now_ms`: `(cumulative CPU ns, working
+/// set bytes)`, a CPU counter growing at the `cpu` request rate since
+/// `startedAt` and the `memory` request as working set.
+fn fake_usage(c: &LocalContainer, now_ms: u64) -> (u128, u64) {
+    let cpu_m = if c.request_cpu_milli == 0 {
+        FAKE_DEFAULT_CPU_MILLI
+    } else {
+        c.request_cpu_milli
+    };
+    let mem = if c.request_memory_bytes == 0 {
+        FAKE_DEFAULT_MEMORY_BYTES
+    } else {
+        c.request_memory_bytes
+    };
+    let start_ms = u64::try_from(c.started_unix_s)
+        .unwrap_or(0)
+        .saturating_mul(1_000);
+    // `m` millicores for `Δms` milliseconds = `m × 1000 × Δms` ns.
+    let cpu_ns = u128::from(cpu_m) * 1_000 * u128::from(now_ms.saturating_sub(start_ms));
+    (cpu_ns, mem)
+}
+
 /// Appends the `--fake-runtime` container series at `now_ms`: a CPU
 /// counter growing at the request rate since `startedAt` and the memory
 /// request as working set, every sample stamped `now_ms`.
@@ -298,21 +326,7 @@ pub fn render_fake_containers(pods: &[LocalPod], now_ms: u64, out: &mut String) 
     use core::fmt::Write as _;
     for p in pods {
         for c in &p.containers {
-            let cpu_m = if c.request_cpu_milli == 0 {
-                FAKE_DEFAULT_CPU_MILLI
-            } else {
-                c.request_cpu_milli
-            };
-            let mem = if c.request_memory_bytes == 0 {
-                FAKE_DEFAULT_MEMORY_BYTES
-            } else {
-                c.request_memory_bytes
-            };
-            let start_ms = u64::try_from(c.started_unix_s)
-                .unwrap_or(0)
-                .saturating_mul(1_000);
-            // `m` millicores for `Δms` milliseconds = `m × 1000 × Δms` ns.
-            let cpu_ns = u128::from(cpu_m) * 1_000 * u128::from(now_ms.saturating_sub(start_ms));
+            let (cpu_ns, mem) = fake_usage(c, now_ms);
             let labels = format!(
                 "container=\"{}\",namespace=\"{}\",pod=\"{}\"",
                 c.name, p.namespace, p.name
@@ -341,17 +355,68 @@ fn unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Adds the `--fake-runtime` pod and container stats of `pods` at `now_ms`
+/// ([`fake_usage`]; the pod total sums its containers) to `snap`.
+fn add_fake_stats(snap: &mut ResourceSnapshot, pods: &[LocalPod], now_ms: u64) {
+    #[allow(clippy::cast_precision_loss)]
+    let secs = |ns: u128| ns as f64 / 1e9;
+    for p in pods {
+        let (mut pod_cpu, mut pod_mem) = (0u128, 0u64);
+        for c in &p.containers {
+            let (cpu_ns, mem) = fake_usage(c, now_ms);
+            pod_cpu = pod_cpu.saturating_add(cpu_ns);
+            pod_mem = pod_mem.saturating_add(mem);
+            #[allow(clippy::cast_precision_loss)]
+            let start_time_seconds = c.started_unix_s as f64;
+            snap.containers.push(ContainerResourceStats {
+                namespace: p.namespace.clone(),
+                pod: p.name.clone(),
+                container: c.name.clone(),
+                cpu_usage_seconds: Some(secs(cpu_ns)),
+                memory_working_set_bytes: Some(mem),
+                start_time_seconds,
+            });
+        }
+        snap.pods.push(PodResourceStats {
+            namespace: p.namespace.clone(),
+            pod: p.name.clone(),
+            cpu_usage_seconds: Some(secs(pod_cpu)),
+            memory_working_set_bytes: Some(pod_mem),
+        });
+    }
+}
+
+/// The local node's `/metrics/resource` snapshot for `pods` at `now_ms`:
+/// node usage from the cgroup v2 root (`/proc/stat` CPU fallback), container
+/// and pod usage from `rustkube-rt`'s cgroups ([`UsageMode::Cgroup`]) or the
+/// synthetic `--fake-runtime` usage ([`UsageMode::Fake`]).
+#[must_use]
+pub fn resource_snapshot(
+    root: &Path,
+    mode: &UsageMode,
+    pods: &[LocalPod],
+    now_ms: u64,
+) -> ResourceSnapshot {
+    let mut snap = match mode {
+        UsageMode::Cgroup { pod_parent } => CgroupV2StatsSource::new(root)
+            .with_pods(cgroup_inventory(root, pod_parent, pods))
+            .snapshot(),
+        UsageMode::Fake => CgroupV2StatsSource::new(root).snapshot(),
+    };
+    node_cpu_fallback(&mut snap);
+    if matches!(mode, UsageMode::Fake) {
+        add_fake_stats(&mut snap, pods, now_ms);
+    }
+    snap
+}
+
 /// Renders the local node's `/metrics/resource` exposition for `pods`.
 #[must_use]
 pub fn render_exposition(root: &Path, mode: &UsageMode, pods: &[LocalPod]) -> String {
     let mut out = String::new();
     match mode {
-        UsageMode::Cgroup { pod_parent } => {
-            let src =
-                CgroupV2StatsSource::new(root).with_pods(cgroup_inventory(root, pod_parent, pods));
-            let mut snap = src.snapshot();
-            node_cpu_fallback(&mut snap);
-            encode(&snap, &mut out);
+        UsageMode::Cgroup { .. } => {
+            encode(&resource_snapshot(root, mode, pods, unix_ms()), &mut out);
         }
         UsageMode::Fake => {
             let mut snap = CgroupV2StatsSource::new(root).snapshot();
@@ -462,6 +527,58 @@ impl MetricsSource for LocalNodeSource {
             self.refresh_inventory().await;
             self.inner.scrape_with_permit(permit).await
         })
+    }
+}
+
+/// Lists every pod the local kubelet currently sees, synchronously (its
+/// informer cache with the latest cached statuses,
+/// [`rk_kubelet::KubeletPodLookup::pods`]).
+pub type SyncPodLister = Arc<dyn Fn() -> Vec<Pod> + Send + Sync>;
+
+/// The kubelet endpoint's `/metrics/resource` source (what a stock
+/// `metrics-server` scrapes): the local node's [`resource_snapshot`] over
+/// the kubelet's own running pods, read fresh on every scrape.
+pub struct KubeletResourceStats {
+    node: String,
+    root: PathBuf,
+    mode: UsageMode,
+    lister: SyncPodLister,
+}
+
+impl core::fmt::Debug for KubeletResourceStats {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KubeletResourceStats")
+            .field("node", &self.node)
+            .field("root", &self.root)
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KubeletResourceStats {
+    /// A source for `node` reading cgroups under `root` (normally
+    /// [`CGROUP_V2_ROOT`]) with container usage per `mode`
+    /// ([`usage_mode`]).
+    #[must_use]
+    pub fn new(
+        node: impl Into<String>,
+        root: PathBuf,
+        mode: UsageMode,
+        lister: SyncPodLister,
+    ) -> Self {
+        Self {
+            node: node.into(),
+            root,
+            mode,
+            lister,
+        }
+    }
+}
+
+impl ResourceStatsSource for KubeletResourceStats {
+    fn snapshot(&self) -> ResourceSnapshot {
+        let pods = local_pods(&(self.lister)(), &self.node);
+        resource_snapshot(&self.root, &self.mode, &pods, unix_ms())
     }
 }
 
@@ -687,6 +804,80 @@ mod tests {
             assert_eq!(nanocores, want_m * 1_000_000, "{key:?}");
             assert_eq!(cb.usage.memory_bytes, Some(want_mem), "{key:?}");
         }
+    }
+
+    /// A running two-container pod on `n1` started at Unix second 1000.
+    fn snap_pod() -> Pod {
+        let mut a = pod("ns", "web", "uid-a", "n1", "Running");
+        a.spec.containers = Some(vec![
+            container("app", Some("250m"), Some("64Mi")),
+            container("side", None, None),
+        ]);
+        a.status.container_statuses = vec![
+            status("app", "rustkube://k1-0", 1_000, true),
+            status("side", "rustkube://k2-0", 1_000, true),
+        ];
+        a
+    }
+
+    /// The kubelet endpoint's `--fake-runtime` source: only this node's
+    /// running pods, node usage present, containers at the request rate and
+    /// pod totals summing them, all encoded as `/metrics/resource` series.
+    #[test]
+    fn kubelet_stats_fake_runtime_reports_node_pods_and_containers() {
+        let mut other = pod("ns", "far", "uid-b", "n2", "Running");
+        other.status.container_statuses = vec![status("app", "rustkube://k3-0", 1_000, true)];
+        let pods = vec![snap_pod(), other];
+        let src = KubeletResourceStats::new(
+            "n1",
+            PathBuf::from(CGROUP_V2_ROOT),
+            UsageMode::Fake,
+            Arc::new(move || pods.clone()),
+        );
+        let snap = src.snapshot();
+        assert!(snap.node_cpu_usage_seconds.is_some(), "{snap:?}");
+        let names: Vec<_> = snap
+            .containers
+            .iter()
+            .map(|c| (c.pod.as_str(), c.container.as_str()))
+            .collect();
+        assert_eq!(names, vec![("web", "app"), ("web", "side")]);
+        assert_eq!(snap.pods.len(), 1);
+
+        // Deterministic values at a fixed instant: 2 s after startedAt.
+        let local = local_pods(&[snap_pod()], "n1");
+        let s = resource_snapshot(
+            Path::new("/nonexistent-cgroup-root"),
+            &UsageMode::Fake,
+            &local,
+            1_002_000,
+        );
+        let app = s.containers.first().unwrap();
+        assert!(
+            (app.cpu_usage_seconds.unwrap() - 0.5).abs() < 1e-9,
+            "{app:?}"
+        );
+        assert_eq!(app.memory_working_set_bytes, Some(64 << 20));
+        assert!((app.start_time_seconds - 1_000.0).abs() < f64::EPSILON);
+        let p = s.pods.first().unwrap();
+        assert_eq!(
+            p.memory_working_set_bytes,
+            Some((64 << 20) + FAKE_DEFAULT_MEMORY_BYTES)
+        );
+
+        let mut text = String::new();
+        encode(&s, &mut text);
+        for series in [
+            "container_cpu_usage_seconds_total{",
+            "container_memory_working_set_bytes{",
+            "container_start_time_seconds{",
+            "pod_cpu_usage_seconds_total{",
+            "pod_memory_working_set_bytes{",
+        ] {
+            assert!(text.contains(series), "{series} missing: {text}");
+        }
+        let parsed = parse_resource_metrics(text.as_bytes(), &ParseLimits::default()).unwrap();
+        assert_eq!(parsed.containers.len(), 2, "{text}");
     }
 
     /// The real-runtime inventory uses `rustkube-rt`'s exact layout:

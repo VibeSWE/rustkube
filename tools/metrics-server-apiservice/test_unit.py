@@ -166,7 +166,7 @@ def audit_line(seq: int, user: str, verb: str, group: str, resource: str, ns: st
     rec: dict[str, Any] = {
         "seq": seq, "timestampUnixMs": 1765000000000 + seq, "user": {"username": user, "groups": sa_groups(user)}, "verb": verb,
         "resourceRequest": True, "apiGroup": group, "resource": resource, "subresource": "", "namespace": ns, "name": "", "path": "",
-        "decision": decision, "statusCode": code, "durationUs": 900, "reason": "",
+        "decision": decision, "statusCode": code, "durationUs": 900, "reason": "", "annotations": {},
     }
     if review is not None:
         rec["accessReview"] = copy.deepcopy(review)
@@ -388,6 +388,8 @@ class FakeCluster(FakeView):
             "statusCode": code,
             "durationUs": 1200,
             "reason": "" if decision == "allow" else "denied by RBAC",
+            # `audit.rs` always emits the admission/policy annotations map.
+            "annotations": {} if group != "" else {"pod-security.kubernetes.io/enforce-policy": "privileged:latest"},
         }
         if review is not None:
             rec["accessReview"] = review
@@ -1069,7 +1071,7 @@ class TestGateEndToEnd(unittest.TestCase):
             "preexisting-deployment": dict(bugs=("preexisting_deploy",)),
             "missing-auth-cm": dict(auth_cm=None),
             "require-native-without-native": dict(require_native_yield=True),
-            "disable-builtin-but-native": dict(native=True, disable_builtin_metrics=True),
+            "no-metrics-api-but-native": dict(native=True, no_metrics_api=True),
         }
         for name, kw in cases.items():
             with self.subTest(name):
@@ -1178,8 +1180,8 @@ class TestR2GateEvidence(unittest.TestCase):
             rep = h.finalize_report(nc_ev, {"allow_control": False})
             self.assertFalse(rep["counts_for_gate"])
             self.assertTrue(any(r.startswith("native endpoint yields") for r in rep["gate_ineligible_reasons"]))
-        # regardless of CLI flags: --disable-builtin-metrics runs never count either
-        _, ev, rep = run_scenario(disable_builtin_metrics=True)
+        # regardless of CLI flags: --no-metrics-api runs never count either
+        _, ev, rep = run_scenario(no_metrics_api=True)
         self.assertEqual(rep["verdict"], "PASS", rep["failures"])
         self.assertFalse(rep["counts_for_gate"])
 
@@ -1924,10 +1926,25 @@ class TestNodeLocalAndCli(unittest.TestCase):
     def test_server_argv(self) -> None:
         argv = h.server_argv(pathlib.Path("/b"), self.RUN_INFO, False)
         self.assertEqual(argv[:5], ["/b/rustkube", "server", "--single-node", "--spawn-runtime", "--data-dir"])
+        # The server's built-in metrics.k8s.io is OFF by default (051743e5): the
+        # default run opts in so the native yield/resume criterion is exercised.
+        self.assertEqual(argv[-1], "--enable-metrics-api")
+        self.assertNotIn("--no-metrics-api", argv)
         self.assertNotIn("--disable-builtin-metrics", argv)
-        self.assertEqual(h.server_argv(pathlib.Path("/b"), self.RUN_INFO, True)[-1], "--disable-builtin-metrics")
-        self.assertTrue(h.server_supports_flag("  --disable-builtin-metrics  Do not serve ...", "--disable-builtin-metrics"))
-        self.assertFalse(h.server_supports_flag("  --disable-builtin-metrics-x", "--disable-builtin-metrics"))
+        off = h.server_argv(pathlib.Path("/b"), self.RUN_INFO, True)
+        self.assertEqual(off[-1], "--no-metrics-api")
+        self.assertNotIn("--enable-metrics-api", off)
+        self.assertNotIn("--disable-builtin-metrics", off)
+        self.assertEqual(h.metrics_api_flag(False), "--enable-metrics-api")
+        self.assertEqual(h.metrics_api_flag(True), "--no-metrics-api")
+        help_text = (
+            "  --enable-metrics-api         Serve the built-in metrics.k8s.io/v1beta1 (kubectl top) from\n"
+            "  --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1 (default)\n"
+        )
+        self.assertTrue(h.server_supports_flag(help_text, "--enable-metrics-api"))
+        self.assertTrue(h.server_supports_flag(help_text, "--no-metrics-api"))
+        self.assertFalse(h.server_supports_flag(help_text, "--disable-builtin-metrics"))
+        self.assertFalse(h.server_supports_flag("  --no-metrics-api-x", "--no-metrics-api"))
 
     def test_mounts_and_workdir_removal(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1953,9 +1970,9 @@ class TestNodeLocalAndCli(unittest.TestCase):
             [],
             ["--node-local"],
             ["--kubeconfig", "k", "--bin-dir", "b"],
-            ["--kubeconfig", "k", "--disable-builtin-metrics"],
+            ["--kubeconfig", "k", "--no-metrics-api"],
             ["--node-local", "--bin-dir", "b", "--allow-control"],
-            ["--kubeconfig", "k", "--require-native-yield", "--disable-builtin-metrics"],
+            ["--kubeconfig", "k", "--require-native-yield", "--no-metrics-api"],
             ["--kubeconfig", "k", "--metrics-timeout", "0"],
             ["--kubeconfig", "k", "--work-dir", "relative"],
             ["--kubeconfig", "k", "--work-dir", "/"],
@@ -1964,7 +1981,7 @@ class TestNodeLocalAndCli(unittest.TestCase):
             with self.subTest(argv=argv), mock.patch("sys.stderr", new=io.StringIO()):
                 self.assertEqual(h.main(argv), 2)
         h.validate_args(h.parse_args(["--kubeconfig", "k"]))
-        h.validate_args(h.parse_args(["--node-local", "--bin-dir", "b", "--disable-builtin-metrics"]))
+        h.validate_args(h.parse_args(["--node-local", "--bin-dir", "b", "--no-metrics-api"]))
 
 
 class TestHarnessHygiene(unittest.TestCase):
@@ -2045,6 +2062,9 @@ class TestR4P1Blockers(unittest.TestCase):
         self.assertIsNotNone(h.parse_audit_record(good))
         for mutate in (
             lambda r: r.pop("durationUs"),
+            lambda r: r.pop("annotations"),
+            lambda r: r.__setitem__("annotations", ["a"]),
+            lambda r: r.__setitem__("annotations", {"k": 1}),
             lambda r: r.__setitem__("decision", "Allow"),
             lambda r: r.__setitem__("seq", True),
             lambda r: r.__setitem__("user", {"username": SCOPED}),
@@ -2297,8 +2317,8 @@ def p_require_native(mod: Any) -> bool:
     return _refused_without_writes(mod, require_native_yield=True)
 
 
-def p_disable_builtin(mod: Any) -> bool:
-    return _refused_without_writes(mod, native=True, disable_builtin_metrics=True)
+def p_no_metrics_api(mod: Any) -> bool:
+    return _refused_without_writes(mod, native=True, no_metrics_api=True)
 
 
 def p_stolen_untouched(mod: Any) -> bool:
@@ -3219,7 +3239,7 @@ MUTATIONS: list[tuple[str, str, str, Callable[[Any], bool]]] = [
     ("foreign-apiservice-adopted", 'return "native" if is_native_apiservice(doc) else "foreign"', 'return "native"', p_foreign),
     ("preexisting-objects-ignored", "        not pre[\"present\"],\n", "        True,\n", p_preexisting),
     ("require-native-unchecked", 'check(pre["apiservice"] == "native", "--require-native-yield', 'check(True, "--require-native-yield', p_require_native),
-    ("disable-builtin-unchecked", 'check(pre["apiservice"] == "absent", "--disable-builtin-metrics', 'check(True, "--disable-builtin-metrics', p_disable_builtin),
+    ("no-metrics-api-unchecked", 'check(pre["apiservice"] == "absent", "--no-metrics-api', 'check(True, "--no-metrics-api', p_no_metrics_api),
     ("teardown-ignores-ownership", '        if not owned_by(cur, rec["uid"], run_id):\n            return {"path": path, "action": "skipped-not-ours", "attempts": attempt}\n        rv =',
      '        if False:\n            return {"path": path, "action": "skipped-not-ours", "attempts": attempt}\n        rv =', p_stolen_untouched),
     ("scale-ignores-ownership", 'check(st == 200 and owned_by(dep, want_uid, ctx.opts.run_id), "metrics-server Deployment',

@@ -104,7 +104,10 @@ Modes (exactly one):
                      `--allow-control` (a baseline run, `counts_for_gate:
                      false`).
   --node-local       boots the shipped release `rustkube server --single-node
-                     --spawn-runtime` from `--bin-dir` (root, Linux; CNI /
+                     --spawn-runtime --enable-metrics-api` (the server's
+                     built-in metrics API is opt-in; `--no-metrics-api` here
+                     starts it with `--no-metrics-api` instead) from
+                     `--bin-dir` (root, Linux; CNI /
                      nftables helpers shared with tools/coredns-stock/) and
                      runs the same gate against its admin kubeconfig. Its
                      whole process group is stopped and verified gone before
@@ -1336,7 +1339,7 @@ class GateOptions:
     image: str
     run_id: str
     allow_control: bool = False
-    disable_builtin_metrics: bool = False
+    no_metrics_api: bool = False
     require_native_yield: bool = False
     kubelet_insecure_tls: bool = False
     available_timeout: float = 240.0
@@ -1413,8 +1416,8 @@ def preflight(ctx: Ctx, plan: list[Planned], ev: dict[str, Any]) -> dict[str, An
     )
     missing = [p for p, s in pre["prereq_rbac"].items() if s != 200]
     check(not missing, f"bootstrap RBAC objects metrics-server binds to are missing: {missing}")
-    if opts.disable_builtin_metrics:
-        check(pre["apiservice"] == "absent", "--disable-builtin-metrics was requested but the server still registers a native v1beta1.metrics.k8s.io APIService")
+    if opts.no_metrics_api:
+        check(pre["apiservice"] == "absent", "--no-metrics-api was requested but the server still registers a native v1beta1.metrics.k8s.io APIService")
     if opts.require_native_yield:
         check(pre["apiservice"] == "native", "--require-native-yield: the server registers no native v1beta1.metrics.k8s.io APIService to yield")
     if pre["apiservice"] == "native":
@@ -1813,7 +1816,7 @@ def all_items_in_namespace(doc: Any, expected_ns: str) -> tuple[bool, list[str]]
 #: `create`: the reviewed subject, attributes and `status.allowed`.
 #: `test_unit.py` cross-checks all three sets against the Rust source.
 AUDIT_RECORD_KEYS = frozenset(
-    {"seq", "timestampUnixMs", "user", "verb", "resourceRequest", "apiGroup", "resource", "subresource", "namespace", "name", "path", "decision", "statusCode", "durationUs", "reason"}
+    {"seq", "timestampUnixMs", "user", "verb", "resourceRequest", "apiGroup", "resource", "subresource", "namespace", "name", "path", "decision", "statusCode", "durationUs", "reason", "annotations"}
 )
 AUDIT_OPTIONAL_KEYS = frozenset({"accessReview"})
 AUDIT_ACCESS_REVIEW_KEYS = frozenset({"user", "groups", "resourceRequest", "verb", "apiGroup", "resource", "subresource", "namespace", "name", "path", "allowed"})
@@ -1843,6 +1846,9 @@ def parse_audit_record(rec: Any) -> dict[str, Any] | None:
     if not (all(_is_int(rec[k]) for k in ("seq", "timestampUnixMs", "statusCode", "durationUs")) and isinstance(rec["resourceRequest"], bool)):
         return None
     if not all(isinstance(rec[k], str) for k in _AUDIT_STR_KEYS) or rec["decision"] not in AUDIT_DECISIONS:
+        return None
+    ann = rec["annotations"]
+    if not (isinstance(ann, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in ann.items())):
         return None
     review = None
     if "accessReview" in rec:
@@ -2957,7 +2963,18 @@ def load_coredns_gate() -> Any:
     return module
 
 
-def server_argv(bin_dir: pathlib.Path, run: dict[str, Any], disable_builtin_metrics: bool) -> list[str]:
+def metrics_api_flag(no_metrics_api: bool) -> str:
+    """The server flag choosing its built-in `metrics.k8s.io/v1beta1`. The
+    server's default is OFF (`--enable-metrics-api` opts in), so the harness
+    always passes one explicitly: `--enable-metrics-api` by default (a native
+    `v1beta1.metrics.k8s.io` exists, so "native endpoint yields and resumes
+    cleanly" is exercised and the run can count for the gate), or
+    `--no-metrics-api` under the harness's `--no-metrics-api` (no native
+    APIService; the criterion is `not-exercised` and the run never counts)."""
+    return "--no-metrics-api" if no_metrics_api else "--enable-metrics-api"
+
+
+def server_argv(bin_dir: pathlib.Path, run: dict[str, Any], no_metrics_api: bool) -> list[str]:
     argv = [
         str(bin_dir / "rustkube"), "server", "--single-node", "--spawn-runtime",
         "--data-dir", str(run["data_dir"]),
@@ -2979,8 +2996,7 @@ def server_argv(bin_dir: pathlib.Path, run: dict[str, Any], disable_builtin_metr
     ]
     if run.get("audit_log"):
         argv.extend(["--audit-log", str(run["audit_log"])])
-    if disable_builtin_metrics:
-        argv.append("--disable-builtin-metrics")
+    argv.append(metrics_api_flag(no_metrics_api))
     return argv
 
 
@@ -3429,11 +3445,8 @@ class NodeLocalCluster:
             check((self.bin_dir / b).is_file(), f"missing release binary {self.bin_dir / b}")
         help_res = run_cmd([str(self.bin_dir / "rustkube"), "server", "--help"], dict(os.environ), 30.0)
         help_text = help_res["stdout"] + help_res["stderr"]
-        if self.args.disable_builtin_metrics:
-            check(
-                server_supports_flag(help_text, "--disable-builtin-metrics"),
-                "--disable-builtin-metrics requested but `rustkube server --help` does not offer it",
-            )
+        flag = metrics_api_flag(bool(self.args.no_metrics_api))
+        check(server_supports_flag(help_text, flag), f"`rustkube server --help` does not offer {flag}")
         check(not cd.nft_table_exists(), "rk-proxy nftables table exists before this run (not ours; refusing)")
         self.rt_dir = make_pinned_tempdir("rkmsa-", pathlib.Path("/run"))
         cg_pin = self.create_owned_cgroup(self.rt_dir.path.name)
@@ -3462,7 +3475,7 @@ class NodeLocalCluster:
         server_log = self.run_dir / "server.log"
         self.log_fh = open(server_log, "wb")
         log(f"starting release rustkube server --single-node --spawn-runtime (api port {run['api_port']})")
-        self.launch_server(server_argv(self.bin_dir, run, self.args.disable_builtin_metrics))
+        self.launch_server(server_argv(self.bin_dir, run, self.args.no_metrics_api))
 
         def ready() -> Any:
             if self.proc is not None and self.proc.poll() is not None:
@@ -3481,7 +3494,7 @@ class NodeLocalCluster:
 
         cd.wait_until("node Ready", 120.0, 0.5, node_ready)
         log("node-local cluster ready: /readyz, node Ready")
-        return {"node_name": NODE_NAME, "disable_builtin_metrics": bool(self.args.disable_builtin_metrics)}
+        return {"node_name": NODE_NAME, "server_metrics_api_flag": metrics_api_flag(bool(self.args.no_metrics_api))}
 
     def stop(self) -> dict[str, Any]:
         """Stop the server and its WHOLE process group (verified gone) BEFORE
@@ -3616,7 +3629,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cluster-domain", default="cluster.local")
     p.add_argument("--cache-dir", default="", help="pinned-download cache (default: XDG cache)")
     p.add_argument("--allow-control", action="store_true", help="permit a non-RustKube server (baseline; counts_for_gate=false)")
-    p.add_argument("--disable-builtin-metrics", action="store_true", help="--node-local: start the server with --disable-builtin-metrics and require no native APIService")
+    p.add_argument("--no-metrics-api", action="store_true", help="--node-local: start the server with --no-metrics-api instead of the default --enable-metrics-api and require no native APIService (never counts for the gate)")
     p.add_argument("--require-native-yield", action="store_true", help="FAIL unless a native metrics APIService yields and resumes")
     p.add_argument("--kubelet-insecure-tls", action="store_true", help="add --kubelet-insecure-tls to metrics-server (recorded in the report)")
     p.add_argument("--image", default="", help="override the pinned image (must still be the upstream repo, tag@sha256)")
@@ -3635,12 +3648,12 @@ def validate_args(args: argparse.Namespace) -> None:
         raise UsageError("exactly one of --kubeconfig or --node-local is required")
     if args.node_local and not args.bin_dir:
         raise UsageError("--node-local requires --bin-dir")
-    if args.kubeconfig and (args.bin_dir or args.disable_builtin_metrics or args.cni_bin_dir):
-        raise UsageError("--bin-dir / --cni-bin-dir / --disable-builtin-metrics only apply to --node-local")
+    if args.kubeconfig and (args.bin_dir or args.no_metrics_api or args.cni_bin_dir):
+        raise UsageError("--bin-dir / --cni-bin-dir / --no-metrics-api only apply to --node-local")
     if args.node_local and args.allow_control:
         raise UsageError("--allow-control only applies to --kubeconfig")
-    if args.disable_builtin_metrics and args.require_native_yield:
-        raise UsageError("--disable-builtin-metrics and --require-native-yield are mutually exclusive")
+    if args.no_metrics_api and args.require_native_yield:
+        raise UsageError("--no-metrics-api and --require-native-yield are mutually exclusive")
     for name in ("available_timeout", "metrics_timeout", "authz_timeout", "teardown_timeout"):
         if not getattr(args, name) > 0:
             raise UsageError(f"--{name.replace('_', '-')} must be > 0")
@@ -3717,7 +3730,7 @@ def run_local(args: argparse.Namespace) -> dict[str, Any]:
             image=image,
             run_id=secrets.token_hex(12),
             allow_control=bool(args.allow_control),
-            disable_builtin_metrics=bool(args.disable_builtin_metrics),
+            no_metrics_api=bool(args.no_metrics_api),
             require_native_yield=bool(args.require_native_yield),
             kubelet_insecure_tls=bool(args.kubelet_insecure_tls),
             available_timeout=args.available_timeout,

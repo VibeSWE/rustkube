@@ -906,6 +906,33 @@ impl KubeletPodLookup {
             .unwrap_or_else(|| pod.0.status.clone());
         Some((pod, status))
     }
+
+    /// Every Pod the kubelet currently sees, each carrying its latest cached
+    /// `PodStatus` (falling back to `pod.status`, like [`Self::pod_and_status`];
+    /// pinned stale revisions are a log-resolution seam and are ignored here).
+    /// Backs the kubelet endpoint's `/metrics/resource` pod inventory.
+    #[must_use]
+    pub fn pods(&self) -> Vec<v1::Pod> {
+        let objs: Vec<Arc<PodObj>> = match &self.source {
+            PodLookupSource::Informer(lister) => lister.list_all(),
+            PodLookupSource::Static(map) => map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect(),
+        };
+        let observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        objs.into_iter()
+            .map(|obj| {
+                let mut pod = obj.0.clone();
+                if let Some(status) = observed.get(&pod.metadata.uid) {
+                    pod.status = status.clone();
+                }
+                pod
+            })
+            .collect()
+    }
 }
 
 /// `pods/status` writer.

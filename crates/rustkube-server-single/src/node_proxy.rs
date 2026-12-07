@@ -22,7 +22,8 @@
 //!      authn: cluster chain (mTLS X.509 client certs + bound SA JWT tokens)
 //!      authz: nodes/proxy on this node through the same live RBAC (audited)
 //!      /containerLogs  /exec  /attach  /portForward  /healthz  /metrics/resource
-//!      └─ crate::node_stream::NodeStreamingBackend (runtime seam)
+//!      ├─ crate::node_stream::NodeStreamingBackend (runtime seam)
+//!      └─ crate::node_metrics::KubeletResourceStats (/metrics/resource)
 //!  pods/proxy, services/proxy: dialed directly at the pod / endpoint address
 //! ```
 //!
@@ -58,6 +59,7 @@ use rk_kubelet_streaming::auth::{
 };
 use rk_kubelet_streaming::backend::BoxFuture;
 use rk_kubelet_streaming::server::TlsMaterial;
+use rk_kubelet_streaming::stats::ResourceStatsSource;
 use rk_kubelet_streaming::{KubeletServer, StreamingBackend};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::TcpListener;
@@ -65,6 +67,7 @@ use tokio::net::TcpListener;
 use crate::authz::USER_APISERVER_KUBELET_CLIENT;
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_kubelet, err_server};
+use crate::node_metrics::{CGROUP_V2_ROOT, KubeletResourceStats, usage_mode};
 use crate::node_stream::{NodeRuntime, NodeStreamingBackend};
 use crate::pki::ClusterPki;
 
@@ -217,7 +220,9 @@ impl KubeletEndpointSetup {
 
     /// Starts serving on the reserved socket, reaching containers through
     /// `runtime`, resolving pod/container log status via `pods`, and reading
-    /// CRI logs under `log_root`.
+    /// CRI logs under `log_root`. `/metrics/resource` (what a stock
+    /// `metrics-server` scrapes) reports the local node's cgroup v2 usage
+    /// and the kubelet's own running pods ([`KubeletResourceStats`]).
     ///
     /// # Errors
     /// Invalid TLS material.
@@ -233,10 +238,20 @@ impl KubeletEndpointSetup {
         };
         let authn: Arc<dyn KubeletAuthenticator> = Arc::new(ClusterKubeletAuthn(self.authn));
         let authz: Arc<dyn KubeletAuthorizer> = Arc::new(NodeSubresourceAuthz(self.authz));
+        let stats: Arc<dyn ResourceStatsSource> = {
+            let pods = pods.clone();
+            Arc::new(KubeletResourceStats::new(
+                config.node_name.clone(),
+                PathBuf::from(CGROUP_V2_ROOT),
+                usage_mode(config),
+                Arc::new(move || pods.pods()),
+            ))
+        };
         let backend: Arc<dyn StreamingBackend> =
             Arc::new(NodeStreamingBackend::with_pods(runtime, pods, log_root));
         let handle = KubeletServer::new(&config.node_name, self.tls, authn, authz, backend)
             .map_err(|e| err_kubelet(format!("kubelet endpoint TLS: {e}")))?
+            .with_stats(stats)
             // The Node does not declare `ExtendWebSocketsToKubelet`: the API
             // server speaks SPDY/3.1 to this endpoint and terminates WebSocket
             // clients itself, exactly like upstream's default.

@@ -18,7 +18,7 @@
 #   baseline against another control plane (never counts for the gate):
 #     tools/metrics-server-apiservice/run.sh --kubeconfig <path> --allow-control
 #   shipped release single-node server booted here (root, Linux):
-#     tools/metrics-server-apiservice/run.sh --node-local --bin-dir <dir> [--disable-builtin-metrics]
+#     tools/metrics-server-apiservice/run.sh --node-local --bin-dir <dir> [--no-metrics-api]
 #
 # `--help` lists every flag. Offline unit tests (also under -O / -OO):
 #   python3 -m unittest discover -s tools/metrics-server-apiservice -p 'test_unit.py' -v
