@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Phase-2 test-gate `test-ha-chaos` (docs/build-graph/graph.yaml): three real
 # release `rustkube-server-single server --ha-voter` processes on localhost under
-# leader SIGKILL, 2 s SIGSTOP / WAL stalls, a leader-isolating partition, and
-# kube-scheduler / kube-controller-manager Lease fencing (RV-guarded acquire /
-# renew / takeover plus fenced controller writes) across all of them.
+# leader SIGKILL, 2 s SIGSTOP / WAL stalls, a leader SIGSTOP held for the
+# Raft-derived re-election budget (2 * election_max + 1 s = 5 s at the default
+# --raft-tick-ms 100), a leader-isolating partition, and kube-scheduler /
+# kube-controller-manager Lease fencing (RV-guarded acquire / renew / takeover plus
+# fenced controller writes) across all of them. The defaults are gate-eligible.
 #
 # Usage:
 #   tools/ha-chaos/run.sh [--bin-dir <dir>] [--report-out <json>] [--scenarios a,b]

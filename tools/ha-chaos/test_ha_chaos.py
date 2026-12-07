@@ -16,11 +16,17 @@ the scenarios inject faults:
                    the killed voter restarts on its WAL and catches up.
   process-stall    SIGSTOP one follower for 2 s, then SIGCONT: quorum stays
                    available (p95 bound), zero loss, clean catch-up.
-  leader-stall     SIGSTOP the leader for 2 s: the majority re-elects AND acknowledges
-                   a write inside that fixed window (bounded probe writes go straight
-                   to the surviving voters; the SIGCONT deadline is fixed before the
-                   SIGSTOP and never extended), the deposed leader rejoins as a
-                   follower.
+  leader-stall     SIGSTOP the leader for `leader_stall_window_seconds` =
+                   max(`--stall-seconds`, `leader_stall_budget_seconds`) (5 s at the
+                   default `--raft-tick-ms 100`): the majority re-elects within the
+                   Raft-derived budget AND acknowledges a write inside that fixed
+                   window (bounded probe writes go straight to the surviving voters;
+                   the SIGCONT deadline is fixed before the SIGSTOP and never
+                   extended), the deposed leader rejoins as a follower. The budget is
+                   `2 * election_max + 1 s` (PreVote is silently dropped while the
+                   peer still holds the stopped leader's lease, and a failed
+                   PreCandidate waits a full randomized election timeout, as in
+                   etcd-raft); `--failover-sla-seconds` stays the leader-kill SLA.
   disk-stall       2 s WAL stall on a follower, then on the leader
                    (`--fault-wal-stall-file`): write
                    p95 stays <= `--stall-p95-ms` (default 250 ms, graph exit
@@ -121,10 +127,50 @@ GATE_MIN_STALL_SECONDS = 2.0
 GATE_MAX_STALL_P95_MS = 250.0
 GATE_MAX_FAILOVER_SLA_SECONDS = 5.0
 GATE_MIN_PARTITION_SECONDS = 2.0
+# Default `--raft-tick-ms`; a slower tick loosens the Raft-derived leader-stall budget,
+# so a run with a larger tick is diagnostic-only.
+DEFAULT_RAFT_TICK_MS = 100
+GATE_MAX_RAFT_TICK_MS = DEFAULT_RAFT_TICK_MS
+# Mirror of `NodeConfig::new` in `crates/rk-raft-store/src/ha/node.rs`: `election_ticks`
+# is 10 and `randomize()` draws the election timeout from `[election_ticks,
+# 2 * election_ticks)` ticks.
+RAFT_ELECTION_TICKS = 10
+# One request round trip / scheduling slack on top of two election timeouts.
+LEADER_STALL_SLACK_SECONDS = 1.0
 # Exit status of a run that passed but does not count for the gate (without --diagnostic).
 EXIT_NOT_GATE_ELIGIBLE = 3
 # Max lateness of a scheduled SIGCONT / WAL-stall release.
 MAX_RESUME_LATENESS_SECONDS = 0.5
+
+
+
+def election_max_seconds(raft_tick_ms: float,
+                         election_ticks: int = RAFT_ELECTION_TICKS) -> float:
+    """Upper bound of one randomized election timeout (`2 * election_ticks` ticks)."""
+    return 2.0 * election_ticks * float(raft_tick_ms) / 1000.0
+
+
+def leader_stall_budget_seconds(raft_tick_ms: float,
+                                election_ticks: int = RAFT_ELECTION_TICKS) -> float:
+    """Deadline for the majority to re-elect after a leader SIGSTOP:
+    `2 * election_max + LEADER_STALL_SLACK_SECONDS` (5.0 s at `raft_tick_ms=100`).
+
+    The first follower's election timeout fires up to `election_max` after the last
+    heartbeat; its PreVote is silently dropped by the peer that still holds the
+    stopped leader's lease (check-quorum), so the PreCandidate waits a second full
+    randomized election timeout before retrying, plus one round trip -- upstream
+    etcd-raft behaviour, NOT a harness tolerance."""
+    return round(2.0 * election_max_seconds(raft_tick_ms, election_ticks)
+                 + LEADER_STALL_SLACK_SECONDS, 3)
+
+
+def leader_stall_window_seconds(stall_seconds: float, raft_tick_ms: float,
+                                election_ticks: int = RAFT_ELECTION_TICKS) -> float:
+    """How long the leader-stall holds SIGSTOP: never shorter than `--stall-seconds`
+    nor than the derived budget, so the election AND a majority ack can land BEFORE
+    the scheduled SIGCONT."""
+    return max(float(stall_seconds), leader_stall_budget_seconds(raft_tick_ms, election_ticks))
+
 
 LEASE_NAMES = ("kube-scheduler", "kube-controller-manager")
 LEASE_NAMESPACE = "kube-system"
@@ -1846,12 +1892,14 @@ def observe_leader_stall(c: Any, wl: Workload, victim: int, t0: float, resume_at
     return elected, first_ack
 
 
-def _stall(ctx: Ctx, name: str, target: str, how: str) -> tuple[Workload, dict[str, Any]]:
-    """Stalls one voter for exactly `--stall-seconds` (`how`: `sigstop` or `wal`;
-    `target`: `follower` or `leader`, resolved at fault time). The release deadline
-    `resume_at` is fixed BEFORE the fault is injected and never extended."""
+def _stall(ctx: Ctx, name: str, target: str, how: str,
+           stall_seconds: Optional[float] = None) -> tuple[Workload, dict[str, Any]]:
+    """Stalls one voter for exactly `stall_seconds` (default `--stall-seconds`; `how`:
+    `sigstop` or `wal`; `target`: `follower` or `leader`, resolved at fault time). The
+    release deadline `resume_at` is fixed BEFORE the fault is injected and never
+    extended."""
     c = ctx.cluster
-    stall_secs = float(ctx.args.stall_seconds)
+    stall_secs = float(ctx.args.stall_seconds if stall_seconds is None else stall_seconds)
 
     def fault(wl: Workload) -> dict[str, Any]:
         leader = c.wait_leader(list(VOTER_IDS))
@@ -1943,28 +1991,44 @@ def scenario_process_stall(ctx: Ctx) -> dict[str, Any]:
     return _stall(ctx, "process-stall", "follower", "sigstop")[1]
 
 
-def verify_leader_stall(m: dict[str, Any], stall_seconds: float, sla_seconds: float) -> None:
-    """Failover AND a majority write ack must both land inside the fixed stall window
-    (and the election within the failover SLA)."""
+def verify_leader_stall(m: dict[str, Any], budget_seconds: float,
+                        window_seconds: float) -> None:
+    """The election within the Raft-derived `budget_seconds` AND a majority write ack
+    within the fixed SIGSTOP window `window_seconds` (>= the budget), both observed
+    strictly BEFORE the scheduled SIGCONT (`observe_leader_stall` never records an
+    event at or after it), and a new leader other than the stalled voter."""
+    check(window_seconds >= budget_seconds,
+          f"leader-stall: SIGSTOP window {window_seconds}s shorter than the Raft-derived "
+          f"election budget {budget_seconds}s")
+    sched = m.get("scheduled_stall_seconds")
+    check(sched is None or float(sched) >= window_seconds,
+          f"leader-stall: leader held stopped for {sched}s < required {window_seconds}s")
     new = m["leader_after"]
     check(bool(new) and new != m["stalled_voter"],
           f"leader-stall: the majority did not elect a new leader: {m}")
-    budget = min(stall_seconds, sla_seconds)
-    check(m["election_seconds"] is not None and m["election_seconds"] <= budget,
-          f"leader-stall: no re-election within the fixed {budget}s window "
+    check(m["election_seconds"] is not None and m["election_seconds"] <= budget_seconds,
+          f"leader-stall: no re-election within the Raft-derived {budget_seconds}s budget "
           f"(election_seconds={m['election_seconds']})")
     check(m["first_majority_ack_seconds"] is not None
-          and m["first_majority_ack_seconds"] <= stall_seconds,
-          f"leader-stall: no majority write acknowledged within the fixed {stall_seconds}s "
+          and m["first_majority_ack_seconds"] <= window_seconds,
+          f"leader-stall: no majority write acknowledged within the fixed {window_seconds}s "
           f"stall (first_majority_ack_seconds={m['first_majority_ack_seconds']})")
 
 
 def scenario_leader_stall(ctx: Ctx) -> dict[str, Any]:
-    """SIGSTOP of the LEADER for the fixed stall window: the majority must re-elect and
-    acknowledge a write before the scheduled SIGCONT; the deposed leader rejoins as a
-    follower."""
-    _, m = _stall(ctx, "leader-stall", "leader", "sigstop")
-    verify_leader_stall(m, float(ctx.args.stall_seconds), float(ctx.args.failover_sla_seconds))
+    """SIGSTOP of the LEADER for `leader_stall_window_seconds`: the majority must
+    re-elect within `leader_stall_budget_seconds` (derived from `--raft-tick-ms`, NOT
+    `--failover-sla-seconds`, which stays the leader-kill SLA) and acknowledge a write
+    before the scheduled SIGCONT; the deposed leader rejoins as a follower."""
+    tick = float(ctx.args.raft_tick_ms)
+    budget = leader_stall_budget_seconds(tick)
+    window = leader_stall_window_seconds(float(ctx.args.stall_seconds), tick)
+    _, m = _stall(ctx, "leader-stall", "leader", "sigstop", stall_seconds=window)
+    m.update({"raft_tick_ms": int(ctx.args.raft_tick_ms),
+              "election_max_seconds": election_max_seconds(tick),
+              "leader_stall_budget_seconds": budget,
+              "leader_stall_window_seconds": window})
+    verify_leader_stall(m, budget, window)
     return m
 
 
@@ -2362,7 +2426,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--stale-writes", type=int, default=3)
     p.add_argument("--strict-leader-disk-stall", action="store_true",
                    help="fail when a leader WAL stall moves leadership (default: report it)")
-    p.add_argument("--raft-tick-ms", type=int, default=100)
+    p.add_argument("--raft-tick-ms", type=int, default=DEFAULT_RAFT_TICK_MS,
+                   help="voter Raft tick; also derives the leader-stall election budget "
+                        "(2 * election_max + 1 s)")
     p.add_argument("--write-timeout-ms", type=int, default=2000)
     p.add_argument("--lease-duration-seconds", type=int, default=4)
     p.add_argument("--lease-renew-deadline-seconds", type=float, default=3.0)
@@ -2377,6 +2443,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         p.error("--bin-dir (or RK_HA_CHAOS_BIN_DIR) is required")
     if args.stall_seconds <= 0 or args.failover_sla_seconds <= 0 or args.stale_writes < 1:
         p.error("--stall-seconds, --failover-sla-seconds and --stale-writes must be positive")
+    if args.raft_tick_ms < 1:
+        p.error("--raft-tick-ms must be positive")
     if not (0 < args.lease_retry_period_seconds < args.lease_renew_deadline_seconds
             < args.lease_duration_seconds):
         p.error("lease timings must satisfy 0 < retry-period < renew-deadline < "
@@ -2493,6 +2561,11 @@ def gate_eligibility(report: dict[str, Any],
         if float(args.partition_seconds) < GATE_MIN_PARTITION_SECONDS:
             ex.append(f"--partition-seconds {args.partition_seconds} < required "
                       f"{GATE_MIN_PARTITION_SECONDS}")
+        if int(args.raft_tick_ms) > GATE_MAX_RAFT_TICK_MS:
+            ex.append(f"--raft-tick-ms {args.raft_tick_ms} > required {GATE_MAX_RAFT_TICK_MS} "
+                      f"(loosens the leader-stall budget to "
+                      f"{leader_stall_budget_seconds(args.raft_tick_ms)}s > "
+                      f"{leader_stall_budget_seconds(GATE_MAX_RAFT_TICK_MS)}s)")
     ev = report.get("server_evidence")
     if not (isinstance(ev, dict) and ev.get("ok") is True):
         ex.append("no real rustkube-server-single --ha-voter evidence (ca.der + /raft/status)")
