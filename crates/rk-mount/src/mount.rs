@@ -370,6 +370,24 @@ impl DetachedTree {
     }
 }
 
+/// Mount ID of `fd` from `statx(STATX_MNT_ID)` (Linux >= 5.8), falling back
+/// to `/proc/self/fdinfo/<fd>` `mnt_id:` on older kernels.
+///
+/// # Errors
+/// [`Error::Unsupported`] if neither `statx(STATX_MNT_ID)` nor `fdinfo`
+/// provides a mount ID; [`Error::Sys`] on syscall failure.
+pub fn mount_id_any(fd: impl AsFd) -> Result<u64> {
+    let fd = fd.as_fd();
+    match mount_id(fd) {
+        Ok(id) => Ok(id),
+        Err(Error::Unsupported { .. }) => fdinfo_mount_id(fd).ok_or(Error::Unsupported {
+            what: "mount ID (no STATX_MNT_ID or /proc/self/fdinfo mnt_id)",
+            errno: Errno::NOSYS,
+        }),
+        Err(e) => Err(e),
+    }
+}
+
 /// Returns `true` when the mount `fd` lives on carries a `shared:<group>` tag
 /// in `/proc/self/mountinfo` (so `move_mount` beneath it propagates to peers).
 ///
@@ -377,15 +395,7 @@ impl DetachedTree {
 /// [`Error::Unsupported`] if the mount ID or `/proc/self/mountinfo` entry
 /// cannot be read; [`Error::Sys`] on syscall failure.
 pub fn is_mount_shared(fd: impl AsFd) -> Result<bool> {
-    let fd = fd.as_fd();
-    let id = match mount_id(fd) {
-        Ok(id) => id,
-        Err(Error::Unsupported { .. }) => fdinfo_mount_id(fd).ok_or(Error::Unsupported {
-            what: "mount ID for /proc/self/mountinfo shared check",
-            errno: Errno::NOSYS,
-        })?,
-        Err(e) => return Err(e),
-    };
+    let id = mount_id_any(fd)?;
     let info = std::fs::read("/proc/self/mountinfo").map_err(|io_err| Error::Unsupported {
         what: "read /proc/self/mountinfo for shared check",
         errno: io_err

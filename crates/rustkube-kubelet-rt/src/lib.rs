@@ -1180,7 +1180,7 @@ pub fn unstage_mounts(volume_root: &Path, pod: &PodUid, id: Option<&ContainerId>
             dir.remove_staging_child(name)?;
         }
     }
-    dir.unmount_if_mount_root(&volume_root.join(pod.as_str()))?;
+    dir.unmount_if_owned(&volume_root.join(pod.as_str()))?;
     Ok(())
 }
 
@@ -3591,6 +3591,181 @@ mod tests {
                 .expect("unmount isolated tmpfs");
         }
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Astra R5 Blocker (kernel test): a host-premounted private `0700` tmpfs
+    /// at `<pods>/<uid>/rustkube-rt-staging` (no `.rk-staging-mnt-id` sidecar)
+    /// MUST SURVIVE a simulated kubelet restart + `unstage_mounts(..., None)`,
+    /// whereas a staging self-bind created by `stage_mounts` on a shared parent
+    /// IS recorded and cleanly detached across restart. Fails (never skips)
+    /// under `RK_REQUIRE_USERNS=1`.
+    #[test]
+    fn unstage_mounts_preserves_host_premounted_staging_tmpfs_across_restart() {
+        const INNER: &str = "RK_KUBELET_RT_HOST_STAGING_SURVIVES_INNER";
+        const NAME: &str =
+            "tests::unstage_mounts_preserves_host_premounted_staging_tmpfs_across_restart";
+        if std::env::var_os(INNER).is_some() {
+            host_premounted_staging_survives_inner();
+            return;
+        }
+        if let Some(status) = try_reexec_in_mnt_ns(NAME, INNER) {
+            assert!(status, "mount-ns inner run of {NAME} failed");
+            return;
+        }
+        let require = std::env::var_os("RK_REQUIRE_USERNS").is_some()
+            || std::env::var_os("RK_REQUIRE_PRIVILEGED").is_some();
+        assert!(
+            !require,
+            "{NAME}: RK_REQUIRE_USERNS/RK_REQUIRE_PRIVILEGED is set but neither `unshare -m` (root) nor `unshare -Urm` is permitted"
+        );
+        eprintln!("SKIP {NAME}: neither root nor `unshare -Urm` is permitted here");
+    }
+
+    fn host_premounted_staging_survives_inner() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use rk_mount::rustix::fs::{Mode, OFlags};
+        use rk_mount::rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
+
+        let base =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-host-staging-{}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("mkdir base");
+        rk_mount::rustix::mount::mount("tmpfs", &base, "tmpfs", MountFlags::empty(), None)
+            .expect("mount test tmpfs");
+        rk_mount::rustix::mount::mount_change(
+            &base,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .expect("make test tmpfs private");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        // 1. Pre-mount a private, owner-only 0700 tmpfs at
+        //    `<pods>/<uid>/rustkube-rt-staging` (owned by the host, not us).
+        let vroot = base.join("pods");
+        let pod = PodUid::new("pod-host-premounted").expect("pod uid");
+        let pod_dir = vroot.join(pod.as_str());
+        let staging_dir = pod_staging_dir(&vroot, &pod);
+        std::fs::create_dir_all(&staging_dir).expect("mkdir staging");
+        for d in [&vroot, &pod_dir] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        rk_mount::rustix::mount::mount("tmpfs", &staging_dir, "tmpfs", MountFlags::empty(), None)
+            .expect("pre-mount host tmpfs");
+        rk_mount::rustix::mount::mount_change(
+            &staging_dir,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .expect("make host tmpfs private");
+        std::fs::set_permissions(&staging_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+
+        let open_dir = |p: &Path| {
+            rk_mount::rustix::fs::open(
+                p,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open dir")
+        };
+        let host_mnt_id = rk_mount::mount_id_any(open_dir(&staging_dir)).expect("host mnt_id");
+        assert!(
+            !pod_dir
+                .join(rk_kubelet::runtime::STAGING_ROOT_MNT_ID_FILE)
+                .exists(),
+            "host mount has no kubelet ownership sidecar"
+        );
+
+        // 2. Simulate kubelet restart (reopen from scratch) and call pod
+        //    teardown `unstage_mounts(..., None)`.
+        unstage_mounts(&vroot, &pod, None).expect("unstage_mounts succeeds");
+
+        // 3. The original host mount ID MUST SURVIVE untouched.
+        let after_mnt_id = rk_mount::mount_id_any(open_dir(&staging_dir)).expect("after mnt_id");
+        assert_eq!(
+            after_mnt_id, host_mnt_id,
+            "host-premounted staging tmpfs was detached by unstage_mounts"
+        );
+        assert!(
+            rk_mount::is_mount_root(open_dir(&pod_dir), open_dir(&staging_dir))
+                .expect("mount_root"),
+            "host-premounted tmpfs must remain mounted"
+        );
+
+        // 4. Positive counterpart: an owned staging self-bind created by
+        //    `stage_mounts` IS recorded and cleanly detached across restart.
+        verify_owned_staging_detached_on_teardown(&base);
+
+        rk_mount::rustix::mount::unmount(&staging_dir, UnmountFlags::DETACH)
+            .expect("unmount host tmpfs");
+        rk_mount::rustix::mount::unmount(&base, UnmountFlags::DETACH).expect("unmount base");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    fn verify_owned_staging_detached_on_teardown(base: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use rk_mount::rustix::fs::{Mode, OFlags};
+        use rk_mount::rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
+
+        let open_dir = |p: &Path| {
+            rk_mount::rustix::fs::open(
+                p,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open dir")
+        };
+        let shared_root = base.join("shared-pods");
+        std::fs::create_dir_all(&shared_root).expect("mkdir shared_pods");
+        rk_mount::rustix::mount::mount("tmpfs", &shared_root, "tmpfs", MountFlags::empty(), None)
+            .expect("mount shared_pods");
+        rk_mount::rustix::mount::mount_change(
+            &shared_root,
+            MountPropagationFlags::SHARED | MountPropagationFlags::REC,
+        )
+        .expect("make shared_pods shared");
+        std::fs::set_permissions(&shared_root, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let pod2 = PodUid::new("pod-owned-staging").expect("pod2");
+        let id2 = cid("ctr-owned").expect("ctr2");
+        let outside = base.join("outside-data");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        std::fs::create_dir_all(shared_root.join(pod2.as_str())).expect("mkdir pod2");
+        std::fs::set_permissions(
+            shared_root.join(pod2.as_str()),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod");
+        let m = Mount {
+            host_path: outside.clone(),
+            root: Some(pin_dir(&outside)),
+            sub_path: String::new(),
+            container_path: "/mnt/out".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: false,
+            create_missing_sub_path: false,
+            is_host_path: true,
+        };
+        let specs = stage_mounts(Some(&shared_root), &pod2, &id2, &[m]).expect("stage_mounts");
+        assert_eq!(specs.len(), 1);
+        let sidecar = shared_root
+            .join(pod2.as_str())
+            .join(rk_kubelet::runtime::STAGING_ROOT_MNT_ID_FILE);
+        assert!(sidecar.is_file(), "owned staging sidecar written");
+        let owned_staging = pod_staging_dir(&shared_root, &pod2);
+        let parent_id = rk_mount::mount_id_any(open_dir(&shared_root)).expect("parent id");
+        let owned_id = rk_mount::mount_id_any(open_dir(&owned_staging)).expect("owned id");
+        assert_ne!(owned_id, parent_id);
+        unstage_mounts(&shared_root, &pod2, None).expect("unstage owned pod");
+        assert!(!sidecar.exists(), "owned sidecar removed on teardown");
+        assert_eq!(
+            rk_mount::mount_id_any(open_dir(&owned_staging)).expect("after owned teardown"),
+            parent_id,
+            "owned staging self-bind must be detached on pod teardown"
+        );
+        rk_mount::rustix::mount::unmount(&shared_root, UnmountFlags::DETACH)
+            .expect("unmount shared_pods");
     }
 
     fn pin_dir(p: &Path) -> rk_kubelet::runtime::VolumeHandle {

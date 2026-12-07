@@ -551,6 +551,7 @@ impl Mount {
         let mut private_dir_fd: Option<OwnedFd> = None;
         let mut ops = RealStageOps {
             dir_fd: dir.as_fd(),
+            dir_path: dir.path(),
             private_dir_fd: &mut private_dir_fd,
             root: root.as_fd(),
             name,
@@ -561,6 +562,211 @@ impl Mount {
         drop(private_dir_fd);
         Ok(dir.path().join(name))
     }
+}
+
+/// Durable, owner-only (`0600`) sidecar stored in `<pods>/<uid>/` recording
+/// the kernel mount ID of `<pods>/<uid>/rustkube-rt-staging` when
+/// [`PrivateDir::ensure_private_mount`] created its private self-bind mount.
+/// Teardown detaches the staging root **only** when its live mount ID matches
+/// this recorded ID, so a host-created mountpoint is never detached.
+pub const STAGING_ROOT_MNT_ID_FILE: &str = ".rk-staging-mnt-id";
+
+fn child_mnt_id_sidecar(name: &str) -> String {
+    format!(".{name}.rk-mnt-id")
+}
+
+fn is_mnt_id_sidecar(name: &[u8]) -> bool {
+    name == STAGING_ROOT_MNT_ID_FILE.as_bytes()
+        || name.starts_with(b".rk-staging-mnt-id.tmp.")
+        || (name.starts_with(b".")
+            && (name.ends_with(b".rk-mnt-id") || name.windows(15).any(|w| w == b".rk-mnt-id.tmp.")))
+}
+
+fn write_mnt_id_sidecar(dir: BorrowedFd<'_>, filename: &str, mnt_id: u64) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rk_mount::rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, unlinkat};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = format!("{filename}.tmp.{}.{seq}", std::process::id());
+    let io_err = |what: &str, e: &dyn core::fmt::Display| {
+        err(
+            ErrorKind::Volume,
+            format!("record mount ID sidecar {filename}: {what}: {e}"),
+        )
+    };
+    let fd = openat(
+        dir,
+        &tmp,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| io_err("open temp", &e))?;
+    let mut file = std::fs::File::from(fd);
+    let write_res = file
+        .write_all(format!("{mnt_id}\n").as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _gone = unlinkat(dir, &tmp, AtFlags::empty()).is_err();
+        return Err(io_err("write/fsync", &e));
+    }
+    if let Err(e) = renameat(dir, &tmp, dir, filename) {
+        let _gone = unlinkat(dir, &tmp, AtFlags::empty()).is_err();
+        return Err(io_err("rename", &e));
+    }
+    if let Ok(rd) = openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        let _synced = fsync(&rd).is_ok();
+    }
+    Ok(())
+}
+
+fn read_mnt_id_sidecar(dir: BorrowedFd<'_>, filename: &str) -> Result<Option<u64>> {
+    use std::io::Read as _;
+
+    use rk_mount::rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+    use rk_mount::rustix::io::Errno;
+    let fd = match openat(
+        dir,
+        filename,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok(None),
+        Err(e) => {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("read mount ID sidecar {filename}: {e}"),
+            ));
+        }
+    };
+    let st = fstat(&fd).map_err(|e| {
+        err(
+            ErrorKind::Volume,
+            format!("fstat mount ID sidecar {filename}: {e}"),
+        )
+    })?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+        || st.st_uid != kubelet_euid()
+        || st.st_mode & 0o077 != 0
+    {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::from(fd);
+    let mut buf = [0u8; 64];
+    let n = file.read(&mut buf).map_err(|e| {
+        err(
+            ErrorKind::Volume,
+            format!("read mount ID sidecar {filename}: {e}"),
+        )
+    })?;
+    let Some(bytes) = buf.get(..n) else {
+        return Ok(None);
+    };
+    Ok(core::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn remove_mnt_id_sidecar(dir: BorrowedFd<'_>, filename: &str) -> Result<()> {
+    use rk_mount::rustix::fs::{AtFlags, unlinkat};
+    use rk_mount::rustix::io::Errno;
+    match unlinkat(dir, filename, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(err(
+            ErrorKind::Volume,
+            format!("remove mount ID sidecar {filename}: {e}"),
+        )),
+    }
+}
+
+fn log_unowned_mount_once(path: &Path, live_id: u64, recorded: Option<u64>) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static WARNED: OnceLock<Mutex<HashSet<(PathBuf, u64)>>> = OnceLock::new();
+    let set = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let should_log = set
+        .lock()
+        .map_or(true, |mut g| g.insert((path.to_path_buf(), live_id)));
+    if should_log {
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!(
+                "rk-kubelet: skipping detach of unowned mountpoint {} (live mnt_id={live_id}, recorded={recorded:?})",
+                path.display()
+            );
+        }
+    }
+}
+
+/// Ownership decision for detaching a path during staging teardown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DetachDecision {
+    /// Not a mountpoint (same mount ID as parent and not a mount root).
+    NotAMount,
+    /// Live mount ID matches our durably recorded ID — safe to detach.
+    DetachOwned(u64),
+    /// Active mountpoint whose live ID does not match any recorded ID we wrote.
+    SkipUnowned { live_id: u64, recorded: Option<u64> },
+}
+
+fn decide_detach(
+    parent_id: u64,
+    live_id: u64,
+    is_mount_root: bool,
+    recorded: Option<u64>,
+) -> DetachDecision {
+    if !is_mount_root && live_id == parent_id {
+        return DetachDecision::NotAMount;
+    }
+    if recorded == Some(live_id) {
+        DetachDecision::DetachOwned(live_id)
+    } else {
+        DetachDecision::SkipUnowned { live_id, recorded }
+    }
+}
+
+/// Internal seam for ownership-checked mount teardown so unit tests can prove
+/// unrecorded/mismatched mountpoints are never detached while recorded ones
+/// are detached cleanly.
+trait TeardownMountOps {
+    fn parent_mount_id(&self) -> Result<u64>;
+    fn live_mount_id(&self) -> Result<u64>;
+    fn is_mount_root(&self) -> Result<bool>;
+    fn read_recorded_id(&self) -> Result<Option<u64>>;
+    fn detach_mount(&mut self) -> Result<()>;
+    fn remove_sidecar(&mut self) -> Result<()>;
+    fn log_unowned(&mut self, live_id: u64, recorded: Option<u64>);
+}
+
+fn teardown_owned_mount_with(ops: &mut impl TeardownMountOps) -> Result<DetachDecision> {
+    let decision = decide_detach(
+        ops.parent_mount_id()?,
+        ops.live_mount_id()?,
+        ops.is_mount_root()?,
+        ops.read_recorded_id()?,
+    );
+    match decision {
+        DetachDecision::NotAMount => {
+            ops.remove_sidecar()?;
+        }
+        DetachDecision::DetachOwned(_) => {
+            ops.detach_mount()?;
+            ops.remove_sidecar()?;
+        }
+        DetachDecision::SkipUnowned { live_id, recorded } => {
+            ops.log_unowned(live_id, recorded);
+        }
+    }
+    Ok(decision)
 }
 
 /// Internal seam for [`Mount::stage_host_path`] and
@@ -581,6 +787,7 @@ fn stage_with_private_root(ops: &mut impl StageMountOps) -> Result<()> {
 
 struct RealStageOps<'a, F> {
     dir_fd: BorrowedFd<'a>,
+    dir_path: &'a Path,
     private_dir_fd: &'a mut Option<OwnedFd>,
     root: BorrowedFd<'a>,
     name: &'a str,
@@ -598,8 +805,36 @@ impl<F: Fn(&str, &dyn core::fmt::Display) -> Error> StageMountOps for RealStageO
     }
 
     fn make_dir_private(&mut self) -> Result<()> {
+        use rk_mount::rustix::fs::{CWD, Mode, openat};
+        let parent_path = self.dir_path.parent().ok_or_else(|| {
+            (self.stage_err)("resolve staging parent", &"staging directory has no parent")
+        })?;
+        let dir_name = self
+            .dir_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                (self.stage_err)(
+                    "resolve staging directory name",
+                    &"non-UTF-8 staging directory",
+                )
+            })?;
+        let parent_fd = openat(CWD, parent_path, dir_path_flags(), Mode::empty())
+            .map_err(|e| (self.stage_err)("open staging parent", &e))?;
         let m = rk_mount::make_private_mount(self.dir_fd)
             .map_err(|e| (self.stage_err)("privatize staging directory", &e))?;
+        let mnt_id = match rk_mount::mount_id_any(m.root()) {
+            Ok(id) => id,
+            Err(e) => {
+                let _rolled = m.unmount().is_ok();
+                return Err((self.stage_err)("read staging mount ID", &e));
+            }
+        };
+        let sidecar = child_mnt_id_sidecar(dir_name);
+        if let Err(e) = write_mnt_id_sidecar(parent_fd.as_fd(), &sidecar, mnt_id) {
+            let _rolled = m.unmount().is_ok();
+            return Err(e);
+        }
         *self.private_dir_fd = Some(m.into_fd());
         Ok(())
     }
@@ -635,8 +870,22 @@ impl<F: Fn(&str, &dyn core::fmt::Display) -> Error> StageMountOps for RealStageO
                     .map_err(|e| (self.stage_err)("bind", &e))
             });
         match attached {
-            // The mount stays attached after its fd is closed.
+            // Record the mount ID durably before keeping the mount attached.
             Ok(m) => {
+                let mnt_id = match rk_mount::mount_id_any(m.root()) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let _rolled = m.unmount().is_ok();
+                        let _gone = unlinkat(active_dir, self.name, flags).is_err();
+                        return Err((self.stage_err)("read staged mount ID", &e));
+                    }
+                };
+                let sidecar = child_mnt_id_sidecar(self.name);
+                if let Err(e) = write_mnt_id_sidecar(active_dir, &sidecar, mnt_id) {
+                    let _rolled = m.unmount().is_ok();
+                    let _gone = unlinkat(active_dir, self.name, flags).is_err();
+                    return Err(e);
+                }
                 drop(m.into_fd());
                 Ok(())
             }
@@ -1018,37 +1267,45 @@ impl PrivateDir {
         while let Some(ent) = dir.read() {
             let ent = ent.map_err(|e| rd_err(&e))?;
             let name = ent.file_name();
-            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            let b = name.to_bytes();
+            if b != b"." && b != b".." && !is_mnt_id_sidecar(b) {
                 out.push(name.to_owned());
             }
         }
         Ok(out)
     }
 
-    /// Detaches (`MNT_DETACH | UMOUNT_NOFOLLOW` of the fd-anchored
-    /// `/proc/self/fd/<dir>/<name>`) and removes (`unlinkat`) every entry
-    /// [`Mount::stage_host_path`] published directly beneath this
-    /// directory. Entries are never recursed into, so a staging that could
-    /// not be detached fails (`EBUSY` / `ENOTEMPTY`) instead of touching
-    /// the volume's contents, and a planted symlink is only unlinked
-    /// (never followed).
+    /// Detaches (only when the live mount ID matches our durably recorded
+    /// sidecar) and removes (`unlinkat`) every owned entry
+    /// [`Mount::stage_host_path`] published directly beneath this directory.
+    /// Entries are never recursed into, unowned mountpoints are left untouched
+    /// (and logged once), and a planted symlink is only unlinked (never
+    /// followed).
     ///
     /// # Errors
-    /// [`ErrorKind::Volume`] if an entry cannot be detached or removed.
+    /// [`ErrorKind::Volume`] if an owned entry cannot be detached or removed.
     pub fn unstage_entries(&self) -> Result<()> {
-        for name in self.entries()? {
-            self.unstage_entry(&name)?;
-        }
+        let _kept_unowned = self.unstage_entries_checked()?;
         Ok(())
     }
 
-    fn unstage_entry(&self, name: &std::ffi::CStr) -> Result<()> {
-        use std::os::fd::AsRawFd as _;
+    fn unstage_entries_checked(&self) -> Result<bool> {
+        let mut kept_unowned = false;
+        for name in self.entries()? {
+            if self.unstage_entry(&name)? {
+                kept_unowned = true;
+            }
+        }
+        Ok(kept_unowned)
+    }
+
+    /// Returns `Ok(true)` if `name` was an unowned mountpoint and was left
+    /// intact (never detached or unlinked).
+    fn unstage_entry(&self, name: &std::ffi::CStr) -> Result<bool> {
         use std::os::unix::ffi::OsStrExt as _;
 
-        use rk_mount::rustix::fs::{AtFlags, FileType, statat};
+        use rk_mount::rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
         use rk_mount::rustix::io::Errno;
-        use rk_mount::rustix::mount::{UnmountFlags, unmount};
         let os = std::ffi::OsStr::from_bytes(name.to_bytes());
         let shown = self.path.join(os);
         let rm_err = |e: &dyn core::fmt::Display| {
@@ -1057,22 +1314,46 @@ impl PrivateDir {
                 format!("unstage {}: {e}", shown.display()),
             )
         };
-        let anchored = PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd())).join(os);
-        // EINVAL: not (or no longer) a mount point; EPERM: no mount
-        // privileges (then nothing was staged — and removing a mount point
-        // that is still attached fails with EBUSY below, never touching the
-        // volume); ENOENT: already gone.
-        match unmount(&anchored, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW) {
-            Ok(()) | Err(Errno::INVAL | Errno::NOENT | Errno::PERM) => {}
-            Err(e) => return Err(rm_err(&e)),
-        }
         let st = match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => st,
-            Err(Errno::NOENT) => return Ok(()),
+            Err(Errno::NOENT) => return Ok(false),
             Err(e) => return Err(rm_err(&e)),
         };
-        let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
-        self.unlink(name, is_dir).map_err(|e| rm_err(&e))
+        let ft = FileType::from_raw_mode(st.st_mode);
+        if ft == FileType::Symlink {
+            // A symlink cannot be a mountpoint; unlink only the symlink itself.
+            self.unlink(name, false).map_err(|e| rm_err(&e))?;
+            return Ok(false);
+        }
+        let sidecar = os.to_str().map(child_mnt_id_sidecar);
+        let entry_fd = match openat(
+            &self.fd,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(false),
+            Err(e) => return Err(rm_err(&e)),
+        };
+        let mut ops = RealTeardownOps {
+            parent_fd: self.fd.as_fd(),
+            target_fd: entry_fd.as_fd(),
+            detach_target: DetachTarget::Child {
+                parent_fd: self.fd.as_fd(),
+                name: os,
+            },
+            shown: &shown,
+            sidecar: sidecar.as_deref(),
+        };
+        let decision = teardown_owned_mount_with(&mut ops)?;
+        drop(entry_fd);
+        if matches!(decision, DetachDecision::SkipUnowned { .. }) {
+            return Ok(true);
+        }
+        let is_dir = ft == FileType::Directory;
+        self.unlink(name, is_dir).map_err(|e| rm_err(&e))?;
+        Ok(false)
     }
 
     /// `unlinkat` of entry `name` (`AT_REMOVEDIR` for a directory); a
@@ -1096,19 +1377,23 @@ impl PrivateDir {
     }
 
     /// Ensures this directory lives on a non-shared mount by self-binding it
-    /// onto itself and marking the attached mount `MS_PRIVATE | MS_REC` once,
+    /// onto itself, marking the attached mount `MS_PRIVATE | MS_REC`, and
+    /// durably recording its mount ID in `<parent>/.rk-staging-mnt-id` once,
     /// idempotently.
     ///
-    /// Replacing `self.fd` with the attached mount descriptor ensures every
-    /// subsequent child lookup and `move_mount` beneath `self` happens on the
-    /// private mount (zero peers to propagate to), without ever changing
-    /// propagation on a detached `OPEN_TREE_CLONE` fd (which Linux >= 6.16
-    /// rejects with `EINVAL`).
+    /// If the directory already lives on a non-shared mount (e.g. a host
+    /// pre-mounted private tmpfs, or a prior call), no mount is created and no
+    /// sidecar is written. Replacing `self.fd` with the attached mount
+    /// descriptor ensures every subsequent child lookup and `move_mount`
+    /// beneath `self` happens on the private mount (zero peers to propagate
+    /// to), without ever changing propagation on a detached `OPEN_TREE_CLONE`
+    /// fd (Linux >= 6.16 rejects that with `EINVAL`).
     ///
     /// # Errors
-    /// [`ErrorKind::Volume`] if the shared check or self-bind privatization
-    /// fails.
+    /// [`ErrorKind::Volume`] if the shared check, self-bind privatization, or
+    /// durable mount-ID sidecar write fails (rolling back the mount on error).
     pub fn ensure_private_mount(&mut self) -> Result<()> {
+        use rk_mount::rustix::fs::{CWD, Mode, openat};
         let is_shared = match rk_mount::is_mount_shared(self.fd.as_fd()) {
             Ok(shared) => shared,
             Err(rk_mount::Error::Unsupported { .. }) => true,
@@ -1125,6 +1410,24 @@ impl PrivateDir {
         if !is_shared {
             return Ok(());
         }
+        let parent_path = self.path.parent().ok_or_else(|| {
+            err(
+                ErrorKind::Volume,
+                format!(
+                    "cannot stage the pinned volume root at {}: staging root has no parent",
+                    self.path.display()
+                ),
+            )
+        })?;
+        let parent_fd = openat(CWD, parent_path, dir_path_flags(), Mode::empty()).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!(
+                    "cannot stage the pinned volume root at {}: open staging parent: {e}",
+                    self.path.display()
+                ),
+            )
+        })?;
         let attached = rk_mount::make_private_mount(self.fd.as_fd()).map_err(|e| {
             err(
                 ErrorKind::Volume,
@@ -1134,23 +1437,37 @@ impl PrivateDir {
                 ),
             )
         })?;
+        let mnt_id = match rk_mount::mount_id_any(attached.root()) {
+            Ok(id) => id,
+            Err(e) => {
+                let _rolled = attached.unmount().is_ok();
+                return Err(err(
+                    ErrorKind::Volume,
+                    format!(
+                        "cannot stage the pinned volume root at {}: read staging mount ID: {e}",
+                        self.path.display()
+                    ),
+                ));
+            }
+        };
+        if let Err(e) = write_mnt_id_sidecar(parent_fd.as_fd(), STAGING_ROOT_MNT_ID_FILE, mnt_id) {
+            let _rolled = attached.unmount().is_ok();
+            return Err(e);
+        }
         self.fd = attached.into_fd();
         Ok(())
     }
 
-    /// Lazily detaches this directory's own private mount (created by
-    /// [`Self::ensure_private_mount`]) iff it is a distinct mount root from
-    /// `parent_path`. Safe to call during pod teardown so removing the pod
-    /// directory never fails with `EBUSY`.
+    /// Lazily detaches this directory's own private mount **only** if its live
+    /// mount ID matches the ID durably recorded by [`Self::ensure_private_mount`]
+    /// in `<parent_path>/.rk-staging-mnt-id`. Any host-created or unrecorded
+    /// mountpoint is left intact (and logged once), surviving kubelet restarts.
     ///
     /// # Errors
-    /// [`ErrorKind::Volume`] if detaching fails unexpectedly.
-    pub fn unmount_if_mount_root(&self, parent_path: &Path) -> Result<()> {
-        use std::os::fd::AsRawFd as _;
-
+    /// [`ErrorKind::Volume`] if inspecting or detaching an owned mount fails.
+    pub fn unmount_if_owned(&self, parent_path: &Path) -> Result<()> {
         use rk_mount::rustix::fs::{CWD, Mode, openat};
         use rk_mount::rustix::io::Errno;
-        use rk_mount::rustix::mount::{UnmountFlags, unmount};
         let parent = match openat(CWD, parent_path, dir_path_flags(), Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(()),
@@ -1161,44 +1478,45 @@ impl PrivateDir {
                 ));
             }
         };
-        let Ok(true) = rk_mount::is_mount_root(&parent, &self.fd) else {
-            return Ok(());
+        let mut ops = RealTeardownOps {
+            parent_fd: parent.as_fd(),
+            target_fd: self.fd.as_fd(),
+            detach_target: DetachTarget::SelfFd(self.fd.as_fd()),
+            shown: &self.path,
+            sidecar: Some(STAGING_ROOT_MNT_ID_FILE),
         };
-        let anchored = format!("/proc/self/fd/{}", self.fd.as_raw_fd());
-        match unmount(&anchored, UnmountFlags::DETACH) {
-            Ok(()) | Err(Errno::INVAL | Errno::NOENT | Errno::PERM) => Ok(()),
-            Err(e) => Err(err(
-                ErrorKind::Volume,
-                format!("unmount staging root {}: {e}", self.path.display()),
-            )),
-        }
+        let _decision = teardown_owned_mount_with(&mut ops)?;
+        Ok(())
     }
 
     /// Unstages ([`Self::unstage_entries`]) and removes the private child
-    /// directory `name`; a missing child is success.
+    /// directory `name`; a missing child is success. Never detaches a mount
+    /// whose live mount ID is not durably recorded as owned by us.
     ///
     /// # Errors
     /// [`ErrorKind::Volume`] if it is not private or cannot be emptied /
     /// removed.
     pub fn remove_staging_child(&self, name: &str) -> Result<()> {
-        use std::os::fd::AsRawFd as _;
-
-        use rk_mount::rustix::io::Errno;
-        use rk_mount::rustix::mount::{UnmountFlags, unmount};
         let Some(child) = self.child(name, false)? else {
             return Ok(());
         };
-        child.unstage_entries()?;
+        let kept_unowned_entry = child.unstage_entries_checked()?;
+        let shown = self.path.join(name);
+        let sidecar = child_mnt_id_sidecar(name);
+        let mut ops = RealTeardownOps {
+            parent_fd: self.fd.as_fd(),
+            target_fd: child.as_fd(),
+            detach_target: DetachTarget::Child {
+                parent_fd: self.fd.as_fd(),
+                name: std::ffi::OsStr::new(name),
+            },
+            shown: &shown,
+            sidecar: Some(sidecar.as_str()),
+        };
+        let decision = teardown_owned_mount_with(&mut ops)?;
         drop(child);
-        let anchored = PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd())).join(name);
-        match unmount(&anchored, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW) {
-            Ok(()) | Err(Errno::INVAL | Errno::NOENT | Errno::PERM) => {}
-            Err(e) => {
-                return Err(err(
-                    ErrorKind::Volume,
-                    format!("unmount {}: {e}", self.path.join(name).display()),
-                ));
-            }
+        if kept_unowned_entry || matches!(decision, DetachDecision::SkipUnowned { .. }) {
+            return Ok(());
         }
         let c = std::ffi::CString::new(name)
             .map_err(|e| err(ErrorKind::Volume, format!("{}: {e}", self.path.display())))?;
@@ -1208,6 +1526,93 @@ impl PrivateDir {
                 format!("remove {}: {e}", self.path.join(name).display()),
             )
         })
+    }
+}
+
+enum DetachTarget<'a> {
+    SelfFd(BorrowedFd<'a>),
+    Child {
+        parent_fd: BorrowedFd<'a>,
+        name: &'a std::ffi::OsStr,
+    },
+}
+
+struct RealTeardownOps<'a> {
+    parent_fd: BorrowedFd<'a>,
+    target_fd: BorrowedFd<'a>,
+    detach_target: DetachTarget<'a>,
+    shown: &'a Path,
+    sidecar: Option<&'a str>,
+}
+
+impl TeardownMountOps for RealTeardownOps<'_> {
+    fn parent_mount_id(&self) -> Result<u64> {
+        rk_mount::mount_id_any(self.parent_fd).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("read parent mount ID for {}: {e}", self.shown.display()),
+            )
+        })
+    }
+
+    fn live_mount_id(&self) -> Result<u64> {
+        rk_mount::mount_id_any(self.target_fd).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("read live mount ID for {}: {e}", self.shown.display()),
+            )
+        })
+    }
+
+    fn is_mount_root(&self) -> Result<bool> {
+        rk_mount::is_mount_root(self.parent_fd, self.target_fd).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("check mount root for {}: {e}", self.shown.display()),
+            )
+        })
+    }
+
+    fn read_recorded_id(&self) -> Result<Option<u64>> {
+        match self.sidecar {
+            Some(name) => read_mnt_id_sidecar(self.parent_fd, name),
+            None => Ok(None),
+        }
+    }
+
+    fn detach_mount(&mut self) -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+
+        use rk_mount::rustix::io::Errno;
+        use rk_mount::rustix::mount::{UnmountFlags, unmount};
+        let (path, flags) = match self.detach_target {
+            DetachTarget::SelfFd(fd) => (
+                PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())),
+                UnmountFlags::DETACH,
+            ),
+            DetachTarget::Child { parent_fd, name } => (
+                PathBuf::from(format!("/proc/self/fd/{}", parent_fd.as_raw_fd())).join(name),
+                UnmountFlags::DETACH | UnmountFlags::NOFOLLOW,
+            ),
+        };
+        match unmount(&path, flags) {
+            Ok(()) | Err(Errno::INVAL | Errno::NOENT) => Ok(()),
+            Err(e) => Err(err(
+                ErrorKind::Volume,
+                format!("unmount {}: {e}", self.shown.display()),
+            )),
+        }
+    }
+
+    fn remove_sidecar(&mut self) -> Result<()> {
+        match self.sidecar {
+            Some(name) => remove_mnt_id_sidecar(self.parent_fd, name),
+            None => Ok(()),
+        }
+    }
+
+    fn log_unowned(&mut self, live_id: u64, recorded: Option<u64>) {
+        log_unowned_mount_once(self.shown, live_id, recorded);
     }
 }
 
@@ -2497,8 +2902,15 @@ mod tests {
 
         staging.unstage_entries().expect("unstage entries");
         staging
-            .unmount_if_mount_root(&root_dir.join("base"))
-            .expect("unmount staging root");
+            .unmount_if_owned(&root_dir.join("base"))
+            .expect("unmount owned staging root");
+        assert!(
+            !root_dir
+                .join("base")
+                .join(STAGING_ROOT_MNT_ID_FILE)
+                .exists(),
+            "sidecar removed after owned detach"
+        );
         drop(staging);
         let _detached =
             rk_mount::rustix::mount::unmount(root_dir.join("peer/staging"), UnmountFlags::DETACH)
@@ -2510,5 +2922,163 @@ mod tests {
         rk_mount::rustix::mount::unmount(&root_dir, UnmountFlags::DETACH)
             .expect("unmount root tmpfs");
         let _rm = std::fs::remove_dir_all(&root_dir).is_ok();
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum MockTeardownOp {
+        Detach,
+        RemoveSidecar,
+        LogUnowned(u64, Option<u64>),
+    }
+
+    struct MockTeardownOps {
+        parent_id: u64,
+        live_id: u64,
+        mount_root: bool,
+        recorded: Option<u64>,
+        log: Vec<MockTeardownOp>,
+    }
+
+    impl TeardownMountOps for MockTeardownOps {
+        fn parent_mount_id(&self) -> Result<u64> {
+            Ok(self.parent_id)
+        }
+        fn live_mount_id(&self) -> Result<u64> {
+            Ok(self.live_id)
+        }
+        fn is_mount_root(&self) -> Result<bool> {
+            Ok(self.mount_root)
+        }
+        fn read_recorded_id(&self) -> Result<Option<u64>> {
+            Ok(self.recorded)
+        }
+        fn detach_mount(&mut self) -> Result<()> {
+            self.log.push(MockTeardownOp::Detach);
+            Ok(())
+        }
+        fn remove_sidecar(&mut self) -> Result<()> {
+            self.log.push(MockTeardownOp::RemoveSidecar);
+            Ok(())
+        }
+        fn log_unowned(&mut self, live_id: u64, recorded: Option<u64>) {
+            self.log.push(MockTeardownOp::LogUnowned(live_id, recorded));
+        }
+    }
+
+    /// Astra R5 Blocker (pure unit seam test): teardown skips any mountpoint
+    /// whose live mount ID is unrecorded or mismatched (never detaching a host
+    /// mount), detaches ONLY when the live ID equals our durably recorded ID,
+    /// and validates owner-only `0600` sidecar persistence.
+    #[test]
+    fn teardown_detaches_only_recorded_owned_mount_ids() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // 1. Unrecorded host mountpoint: skipped and logged, NEVER detached.
+        let mut unrecorded = MockTeardownOps {
+            parent_id: 10,
+            live_id: 77,
+            mount_root: true,
+            recorded: None,
+            log: Vec::new(),
+        };
+        assert_eq!(
+            teardown_owned_mount_with(&mut unrecorded).expect("skip unrecorded"),
+            DetachDecision::SkipUnowned {
+                live_id: 77,
+                recorded: None,
+            }
+        );
+        assert_eq!(unrecorded.log, vec![MockTeardownOp::LogUnowned(77, None)]);
+
+        // 2. Stale/mismatched mount ID: skipped and logged, NEVER detached.
+        let mut mismatched = MockTeardownOps {
+            parent_id: 10,
+            live_id: 88,
+            mount_root: true,
+            recorded: Some(77),
+            log: Vec::new(),
+        };
+        assert_eq!(
+            teardown_owned_mount_with(&mut mismatched).expect("skip mismatched"),
+            DetachDecision::SkipUnowned {
+                live_id: 88,
+                recorded: Some(77),
+            }
+        );
+        assert_eq!(
+            mismatched.log,
+            vec![MockTeardownOp::LogUnowned(88, Some(77))]
+        );
+
+        // 3. Recorded owned mount ID: detached and sidecar removed.
+        let mut owned = MockTeardownOps {
+            parent_id: 10,
+            live_id: 77,
+            mount_root: true,
+            recorded: Some(77),
+            log: Vec::new(),
+        };
+        assert_eq!(
+            teardown_owned_mount_with(&mut owned).expect("detach owned"),
+            DetachDecision::DetachOwned(77)
+        );
+        assert_eq!(
+            owned.log,
+            vec![MockTeardownOp::Detach, MockTeardownOp::RemoveSidecar]
+        );
+
+        // 4. Plain directory (not a mountpoint): no detach, stale sidecar cleaned.
+        let mut plain = MockTeardownOps {
+            parent_id: 10,
+            live_id: 10,
+            mount_root: false,
+            recorded: Some(77),
+            log: Vec::new(),
+        };
+        assert_eq!(
+            teardown_owned_mount_with(&mut plain).expect("not a mount"),
+            DetachDecision::NotAMount
+        );
+        assert_eq!(plain.log, vec![MockTeardownOp::RemoveSidecar]);
+
+        // 5. Durable atomic sidecar: 0600 regular file round-trip; rejects
+        // group/other-readable files and symlinks.
+        let base =
+            std::env::temp_dir().join(format!("rk-kubelet-mnt-id-sidecar-{}", std::process::id()));
+        let _clean = std::fs::remove_dir_all(&base).is_err();
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let dir_fd = rk_mount::rustix::fs::openat(
+            rk_mount::rustix::fs::CWD,
+            &base,
+            dir_path_flags(),
+            rk_mount::rustix::fs::Mode::empty(),
+        )
+        .expect("open base");
+        assert_eq!(
+            read_mnt_id_sidecar(dir_fd.as_fd(), STAGING_ROOT_MNT_ID_FILE).expect("missing"),
+            None
+        );
+        write_mnt_id_sidecar(dir_fd.as_fd(), STAGING_ROOT_MNT_ID_FILE, 4242).expect("write");
+        let sidecar_path = base.join(STAGING_ROOT_MNT_ID_FILE);
+        let mode = std::fs::symlink_metadata(&sidecar_path)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "sidecar must be owner-only 0600");
+        assert_eq!(
+            read_mnt_id_sidecar(dir_fd.as_fd(), STAGING_ROOT_MNT_ID_FILE).expect("read"),
+            Some(4242)
+        );
+        // Loose permissions are refused (treated as unowned).
+        std::fs::set_permissions(&sidecar_path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod");
+        assert_eq!(
+            read_mnt_id_sidecar(dir_fd.as_fd(), STAGING_ROOT_MNT_ID_FILE).expect("loose refused"),
+            None
+        );
+        remove_mnt_id_sidecar(dir_fd.as_fd(), STAGING_ROOT_MNT_ID_FILE).expect("remove");
+        assert!(!sidecar_path.exists());
+        let _clean = std::fs::remove_dir_all(&base).is_err();
     }
 }
