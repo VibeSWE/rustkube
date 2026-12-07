@@ -1738,7 +1738,14 @@ def sleeper_pod(ns: str, name: str, node: str, how: str, image: str, run_id: str
 def web_pod(ns: str, name: str, node: str, image: str, run_id: str) -> dict:
     # `alpine:3.21` has working TLS `wget` against rustls (unlike busybox's
     # `ssl_client`) and BusyBox `nc -lk -p 8080 -e` (Alpine omits `httpd`).
-    script = f"exec nc -lk -p 8080 -e sh -c 'printf \"HTTP/1.0 200 OK\\r\\nConnection: close\\r\\n\\r\\n{WEB_MARKER}\\n\"'"
+    # Drain HTTP request headers before replying so the socket closes cleanly
+    # without a kernel TCP RST on unread bytes.
+    body_len = len(WEB_MARKER) + 1
+    script = (
+        'exec nc -lk -p 8080 -e sh -c '
+        f'\'while IFS= read -r l; do case "$l" in ""|$(printf "\\r")) break;; esac; done; '
+        f'printf "HTTP/1.0 200 OK\\r\\nContent-Length: {body_len}\\r\\nConnection: close\\r\\n\\r\\n{WEB_MARKER}\\n"\''
+    )
     return _pod(ns, name, node, "nodeName", image, run_id, script, "Always")
 
 
