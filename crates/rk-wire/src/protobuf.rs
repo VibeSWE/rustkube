@@ -631,31 +631,22 @@ fn len_field<'a>(val: WireVal<'a>) -> Result<&'a [u8], WireError> {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn unknown_tag_err(msg: &str, tag: u32) -> WireError {
-    err(
-        WireErrorKind::StrictDecoding,
-        format!("strict protobuf decoding error: unknown field tag {tag} in {msg}"),
-    )
-}
-
 /// Parses `runtime.TypeMeta{1: apiVersion, 2: kind}`.
-fn parse_type_meta<'a>(b: &'a [u8], u: &mut Unknown<'a>, strict: bool) -> Result<(), WireError> {
+fn parse_type_meta<'a>(b: &'a [u8], u: &mut Unknown<'a>) -> Result<(), WireError> {
     let mut i = 0;
     while i < b.len() {
         let (tag, val) = next_field(b, &mut i).map_err(pb_err)?;
         match tag {
             1 => u.api_version = utf8(len_field(val)?)?,
             2 => u.kind = utf8(len_field(val)?)?,
-            _ if strict => return Err(unknown_tag_err("runtime.TypeMeta", tag)),
             _ => {}
         }
     }
     Ok(())
 }
 
-fn parse_unknown_inner(data: &[u8], strict: bool) -> Result<Unknown<'_>, WireError> {
+/// Splits [`MAGIC`] + `runtime.Unknown` (unknown fields skipped).
+pub fn parse_unknown(data: &[u8]) -> Result<Unknown<'_>, WireError> {
     let Some(body) = data.strip_prefix(&MAGIC) else {
         return Err(pb_err(
             "provided data does not appear to be a protobuf message, expected prefix [107 56 115 0]",
@@ -666,20 +657,14 @@ fn parse_unknown_inner(data: &[u8], strict: bool) -> Result<Unknown<'_>, WireErr
     while i < body.len() {
         let (tag, val) = next_field(body, &mut i).map_err(pb_err)?;
         match tag {
-            1 => parse_type_meta(len_field(val)?, &mut u, strict)?,
+            1 => parse_type_meta(len_field(val)?, &mut u)?,
             2 => u.raw = len_field(val)?,
             3 => u.content_encoding = utf8(len_field(val)?)?,
             4 => u.content_type = utf8(len_field(val)?)?,
-            _ if strict => return Err(unknown_tag_err("runtime.Unknown", tag)),
             _ => {}
         }
     }
     Ok(u)
-}
-
-/// Splits [`MAGIC`] + `runtime.Unknown` (unknown fields skipped).
-pub fn parse_unknown(data: &[u8]) -> Result<Unknown<'_>, WireError> {
-    parse_unknown_inner(data, false)
 }
 
 // ===========================================================================
@@ -693,10 +678,6 @@ pub(crate) struct PbReader<'a> {
     msg: &'static str,
     depth: u16,
     max_depth: u16,
-    /// Migrate-only strict tag mode (always `false` on served HTTP paths):
-    /// rejects unknown protobuf tags in messages, maps, wrapped lists, and
-    /// `RawExtension` wrappers with [`WireErrorKind::StrictDecoding`].
-    strict: bool,
     /// Element / memory amplification budget ([`DecodeOptions::max_elements`],
     /// [`DecodeOptions::max_decoded_bytes`]).
     budget: Budget,
@@ -705,21 +686,12 @@ pub(crate) struct PbReader<'a> {
 
 impl<'a> PbReader<'a> {
     pub(crate) fn new(opts: &DecodeOptions) -> Self {
-        Self::with_strict(opts, false)
-    }
-
-    pub(crate) fn new_strict(opts: &DecodeOptions) -> Self {
-        Self::with_strict(opts, true)
-    }
-
-    fn with_strict(opts: &DecodeOptions, strict: bool) -> Self {
         Self {
             val: WireVal::Varint(0),
             desc: FieldDesc::new(0, 0, 0, Kind::Msg, rk_api_meta::schema::Shape::Value, 0, 0),
             msg: "",
             depth: 0,
             max_depth: opts.max_depth.min(crate::json::MAX_DEPTH_LIMIT),
-            strict,
             budget: Budget::new(opts),
             err: None,
         }
@@ -768,12 +740,6 @@ impl<'a> PbReader<'a> {
     fn wrong(&mut self) {
         let e = wrong_wire_type(self.msg, self.desc, self.val);
         self.fail(e);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn unknown_tag(&mut self, tag: u32) {
-        self.fail(unknown_tag_err(self.msg, tag));
     }
 
     fn varint(&mut self) -> Option<u64> {
@@ -844,9 +810,6 @@ fn read_field<'a, M: Message>(
     val: WireVal<'a>,
 ) {
     let Some(idx) = schema.field_for_tag(tag) else {
-        if r.strict {
-            r.unknown_tag(tag);
-        }
         return;
     };
     let (Some(desc), Ok(idx)) = (schema.fields.get(idx).copied(), u8::try_from(idx)) else {
@@ -917,11 +880,7 @@ impl<'a> PbReader<'a> {
         while i < b.len() && self.ok() {
             match next_field(b, &mut i) {
                 Ok((1, val)) => self.push_elem(val, v),
-                Ok((tag, _)) => {
-                    if self.strict {
-                        self.unknown_tag(tag);
-                    }
-                }
+                Ok(_) => {}
                 Err(what) => self.fail(pb_err(what)),
             }
         }
@@ -946,11 +905,7 @@ impl<'a> PbReader<'a> {
                     self.val = val;
                     item.accept_mut(self);
                 }
-                Ok((tag, _)) => {
-                    if self.strict {
-                        self.unknown_tag(tag);
-                    }
-                }
+                Ok(_) => {}
                 Err(what) => self.fail(pb_err(what)),
             }
         }
@@ -1089,46 +1044,20 @@ impl ValueVisitorMut for PbReader<'_> {
 }
 
 impl PbReader<'_> {
-    /// Extracts the winning borrowed field-1 slice, charges its exact byte
-    /// length to the decoded-memory budget BEFORE copying, and propagates wire
-    /// errors. In migrate-only strict mode (`self.strict`), any tag other than
-    /// field 1 (`bytes raw = 1`) on the wrapper fails with
-    /// [`WireErrorKind::StrictDecoding`], leaving the opaque payload untouched.
+    /// Extracts the winning borrowed field-1 slice via the single `pb.rs`
+    /// wire-skipper (`scan_raw_field`), charges its exact byte length to the
+    /// decoded-memory budget BEFORE copying, and propagates wire errors.
     fn read_proto_raw(
         &mut self,
         body: &[u8],
         set: impl FnOnce(&[u8]) -> Result<(), rk_api_meta::Error>,
     ) {
-        let raw = if self.strict {
-            let mut last: Option<&[u8]> = None;
-            let mut i = 0;
-            while i < body.len() {
-                match next_field(body, &mut i) {
-                    Ok((1, WireVal::Bytes(b))) => last = Some(b),
-                    Ok((1, _)) => {
-                        self.fail(pb_err("wrong wire type in raw wrapper"));
-                        return;
-                    }
-                    Ok((tag, _)) => {
-                        self.fail(unknown_tag_err("RawExtension", tag));
-                        return;
-                    }
-                    Err(what) => {
-                        self.fail(pb_err(what));
-                        return;
-                    }
-                }
-            }
-            let Some(raw) = last else { return };
-            raw
-        } else {
-            match rk_api_meta::scan_raw_field(body) {
-                Ok(Some(raw)) => raw,
-                Ok(None) => return,
-                Err(e) => {
-                    self.fail(well_known_err(self.msg, self.desc, &e));
-                    return;
-                }
+        let raw = match rk_api_meta::scan_raw_field(body) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return,
+            Err(e) => {
+                self.fail(well_known_err(self.msg, self.desc, &e));
+                return;
             }
         };
         if !raw.is_empty() && !self.charge_bytes(raw.len()) {
@@ -1246,58 +1175,6 @@ pub fn decode_protobuf<M: Message>(data: &[u8], opts: &DecodeOptions) -> Result<
         m.visit_field_mut(idx, &mut stamp);
     }
     Ok(m)
-}
-
-/// Migrate-only strict protobuf envelope decoder (never used on served HTTP
-/// paths).
-///
-/// Compared to [`decode_protobuf`]:
-/// * Rejects unknown protobuf field tags on `runtime.Unknown`, its
-///   `runtime.TypeMeta`, `RawExtension` / `FieldsV1` / `Json` wrappers (leaving
-///   the opaque field-1 payload untouched), and every decoded message / map /
-///   wrapped list with [`WireErrorKind::StrictDecoding`].
-/// * Requires an explicit non-empty `apiVersion` and `kind` on the envelope
-///   instead of defaulting them from `M::GVK`.
-pub fn decode_protobuf_strict<M: Message>(
-    data: &[u8],
-    opts: &DecodeOptions,
-) -> Result<M, WireError> {
-    if data.len() > opts.max_len {
-        return Err(err_limit(
-            WireErrorKind::TooLarge,
-            "protobuf body too large",
-            opts.max_len,
-            data.len(),
-        ));
-    }
-    let u = parse_unknown_inner(data, true)?;
-    let schema = proto_schema::<M>()?;
-    let mut stamp = resolve_envelope_gvk_strict(&u, M::GVK, schema.name)?;
-    let mut r = PbReader::new_strict(opts);
-    let mut m = M::default();
-    read_body_tagged(&mut r, u.raw, &mut m, BodyTags::of::<M>(u.api_version));
-    r.finish()?;
-    if let Some(idx) = type_meta_field(&schema) {
-        m.visit_field_mut(idx, &mut stamp);
-    }
-    Ok(m)
-}
-
-fn resolve_envelope_gvk_strict<'a>(
-    u: &Unknown<'a>,
-    gvk: Option<Gvk>,
-    type_name: &'static str,
-) -> Result<TypeMetaIn<'a>, WireError> {
-    if !u.content_encoding.is_empty() {
-        return Err(pb_err("unsupported contentEncoding in protobuf envelope"));
-    }
-    if u.api_version.is_empty() {
-        return Err(missing("Version"));
-    }
-    if u.kind.is_empty() {
-        return Err(missing("Kind"));
-    }
-    resolve_envelope_gvk(u, gvk, type_name)
 }
 
 pub use rk_api_meta::schema::Gvk;

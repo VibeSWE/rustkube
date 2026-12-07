@@ -1,112 +1,91 @@
-//! `resource.k8s.io` (DRA) strict v1-only guard for snapshot and bundle import.
+//! Fail-closed `resource.k8s.io` (DRA) guard for snapshot and bundle import.
 //!
-//! RustKube serves and stores all five DRA kinds (`deviceclasses`,
-//! `resourceclaims`, `resourceclaimtemplates`, `resourceslices`,
-//! `devicetaintrules`) as `resource.k8s.io/v1`.
-//!
-//! Import fails **closed** (exit 6, mandatory data-integrity reject, no
-//! checkpoint written, not overridable by `--skip-rejects`) on:
-//! * Any non-`v1` DRA envelope (`resource.k8s.io/v1beta1`, `v1beta2`,
-//!   `v1alpha3`, etc.), with an actionable message naming the key, its stored
-//!   `apiVersion`, and the real migration route (including noting that stock
-//!   Kubernetes v1.37 pins `DeviceTaintRule` storage to `v1beta2`).
-//! * Any DRA envelope with a missing/empty `apiVersion` or `kind`.
-//! * Any unknown protobuf field tag (including on `runtime.Unknown`, its
-//!   `TypeMeta`, the `RawExtension` wrapper, and nested messages such as
-//!   historical `Device` tag 13 `nodeAllocatableResourceMappings`) via
-//!   [`rk_wire::decode_protobuf_strict`], or any unknown JSON field via
-//!   [`FieldValidation::Strict`].
-//!
-//! Opaque driver `parameters` (`runtime.RawExtension`) are carried by `rk-wire`
-//! as raw bytes without `serde_json::Value` parsing, preserving arbitrary
-//! integer precision and nesting up to `rk_wire::DEFAULT_MAX_DEPTH` (256).
-// Follow-up: beta/alpha DRA conversion is intentionally omitted from the import
-// path so storage-version translation never drops fields or mutates opaque
-// driver parameters.
+//! RustKube snapshot/bundle import does not yet support importing DRA
+//! (`resource.k8s.io`) objects. Any DRA key or value from any source (etcd,
+//! Kine/SQLite, or JSON bundle — leased or not, regardless of UTF-8 validity in
+//! the key suffix or which storage key it is filed under) fails closed with a
+//! mandatory exit-6 reject that `--skip-rejects` cannot override.
 
 use rk_api_meta::PartialObjectMetadata;
 use rk_wire::{DecodeOptions, FieldValidation};
 
-/// `resource.k8s.io/v1` — the only DRA storage version accepted by import.
-pub const API_VERSION_V1: &str = "resource.k8s.io/v1";
+/// Upstream DRA API group.
+pub const DRA_GROUP: &str = "resource.k8s.io";
 
-/// Prefix of every `resource.k8s.io/*` API version.
-const DRA_GROUP_PREFIX: &str = "resource.k8s.io/";
+/// Actionable diagnostic emitted for every rejected DRA object.
+pub const DRA_REJECT_MSG: &str = "RustKube import does not support DRA (resource.k8s.io) objects yet: \
+save their manifests, delete them on the source before taking the snapshot, and re-create them \
+through the destination API after cutover";
 
-/// Strict decode options used for all DRA objects (rejects unknown JSON fields
-/// and, when paired with [`rk_wire::decode_protobuf_strict`], unknown protobuf
-/// tags).
+/// Upstream `resource.k8s.io` etcd storage prefixes (from
+/// `k8s.io/kubernetes@v1.37.3/test/integration/etcd/data.go`), matched as raw
+/// bytes so invalid-UTF-8 key suffixes cannot bypass the gate.
+pub const DRA_STORAGE_PREFIXES: [&[u8]; 7] = [
+    b"/registry/deviceclasses/",
+    b"/registry/resourceclaims/",
+    b"/registry/resourceclaimtemplates/",
+    b"/registry/resourceslices/",
+    b"/registry/devicetaintrules/",
+    b"/registry/resourcepoolstatusrequests/",
+    b"/registry/resource.k8s.io/",
+];
+
+/// The five DRA kinds served in `resource.k8s.io`.
+pub const DRA_KINDS: [&str; 5] = [
+    "DeviceClass",
+    "DeviceTaintRule",
+    "ResourceClaim",
+    "ResourceClaimTemplate",
+    "ResourceSlice",
+];
+
+/// Returns `true` when `key` begins with any upstream DRA storage prefix.
 #[must_use]
-pub fn strict_opts() -> DecodeOptions {
-    DecodeOptions {
-        validation: FieldValidation::Strict,
-        max_len: usize::MAX,
-        ..DecodeOptions::default()
-    }
+pub fn has_dra_storage_prefix(key: &[u8]) -> bool {
+    DRA_STORAGE_PREFIXES.iter().any(|p| key.starts_with(p))
 }
 
-/// Returns `true` when `api_version` is a non-`v1` version in `resource.k8s.io`
-/// (e.g. `resource.k8s.io/v1beta1`, `v1beta2`, `v1alpha3`).
+/// Returns `true` when `api_version`'s API group is exactly `resource.k8s.io`.
 #[must_use]
-pub fn is_non_v1_dra_version(api_version: &str) -> bool {
-    api_version.starts_with(DRA_GROUP_PREFIX) && api_version != API_VERSION_V1
+pub fn is_dra_group(api_version: &str) -> bool {
+    api_version
+        .rsplit_once('/')
+        .is_some_and(|(group, _)| group == DRA_GROUP)
 }
 
-/// Probes the `apiVersion` of a stored protobuf envelope or JSON object
-/// without constructing a `serde_json::Value` (so deep opaque payloads such as
-/// 130-deep `RawExtension` parameters are never rejected by `serde_json`'s
-/// 128-level recursion limit).
+/// Returns `true` when `kind` is one of the five DRA kinds.
 #[must_use]
-pub fn probe_api_version(raw: &[u8]) -> Option<String> {
+pub fn is_dra_kind(kind: &str) -> bool {
+    DRA_KINDS.contains(&kind)
+}
+
+/// Returns `true` when a stored protobuf (`k8s\0`) or JSON object value has
+/// envelope `TypeMeta.apiVersion` in group `resource.k8s.io`.
+#[must_use]
+pub fn value_has_dra_group(raw: &[u8]) -> bool {
     if raw.starts_with(b"k8s\0") {
-        let u = rk_wire::parse_unknown(raw).ok()?;
-        return (!u.api_version.is_empty()).then(|| u.api_version.to_owned());
+        return rk_wire::parse_unknown(raw)
+            .ok()
+            .is_some_and(|u| is_dra_group(u.api_version));
     }
     if raw.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
-        let probe_opts = DecodeOptions {
+        let opts = DecodeOptions {
             validation: FieldValidation::Ignore,
             max_len: usize::MAX,
             ..DecodeOptions::default()
         };
         let mut warnings = Vec::new();
-        let pom: PartialObjectMetadata =
-            rk_wire::decode_json(raw, &probe_opts, &mut warnings).ok()?;
-        let av = pom.type_meta.api_version;
-        return (!av.is_empty()).then_some(av);
+        if let Ok(pom) = rk_wire::decode_json::<PartialObjectMetadata>(raw, &opts, &mut warnings) {
+            return is_dra_group(&pom.type_meta.api_version);
+        }
     }
-    None
+    false
 }
 
-/// Fails closed with an actionable remediation message when `raw` is stored
-/// under a non-`v1` `resource.k8s.io/*` API version or omits `apiVersion`.
-///
-/// # Errors
-/// Returns a mandatory-reject diagnostic naming `key`, its stored `apiVersion`
-/// (or that `apiVersion` is missing), and the real remediation route.
-pub fn reject_if_non_v1(key: &str, resource: &str, raw: &[u8]) -> Result<(), String> {
-    let Some(av) = probe_api_version(raw) else {
-        return Err(format!(
-            "DRA key `{key}` is missing apiVersion (only `{API_VERSION_V1}` is accepted)"
-        ));
-    };
-    if is_non_v1_dra_version(&av) {
-        if resource == "devicetaintrules" {
-            return Err(format!(
-                "DRA key `{key}` is stored as `{av}` (only `{API_VERSION_V1}` is accepted); \
-                 stock Kubernetes v1.37 pins DeviceTaintRule storage to v1beta2, so `kubectl replace` \
-                 cannot rewrite it in-place — save the DeviceTaintRule manifests, remove the rules \
-                 on the source cluster before taking the snapshot, then re-create them through the \
-                 destination API after cutover"
-            ));
-        }
-        return Err(format!(
-            "DRA key `{key}` is stored as `{av}` (only `{API_VERSION_V1}` is accepted); \
-             rewrite DRA objects to storage version v1 on the source cluster \
-             (e.g. `kubectl get {resource} -A -o json | kubectl replace -f -`, or storage-version-migrator) \
-             and re-take the etcd snapshot"
-        ));
-    }
-    Ok(())
+/// Formats the mandatory reject reason naming `key`.
+#[must_use]
+pub fn reject_reason(key: &str) -> String {
+    format!("DRA key `{key}`: {DRA_REJECT_MSG}")
 }
 
 #[cfg(test)]
@@ -114,11 +93,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn non_v1_dra_versions_are_detected() {
-        assert!(!is_non_v1_dra_version("resource.k8s.io/v1"));
-        assert!(is_non_v1_dra_version("resource.k8s.io/v1beta1"));
-        assert!(is_non_v1_dra_version("resource.k8s.io/v1beta2"));
-        assert!(is_non_v1_dra_version("resource.k8s.io/v1alpha3"));
-        assert!(!is_non_v1_dra_version("apps/v1"));
+    fn dra_group_and_prefix_predicates_match_only_resource_k8s_io() {
+        assert!(is_dra_group("resource.k8s.io/v1"));
+        assert!(is_dra_group("resource.k8s.io/v1beta2"));
+        assert!(is_dra_group("resource.k8s.io/v1alpha3"));
+        assert!(!is_dra_group("resource.k8s.io.example.com/v1"));
+        assert!(!is_dra_group("inventory.example.com/v1"));
+        assert!(!is_dra_group("v1"));
+        assert!(has_dra_storage_prefix(b"/registry/deviceclasses/\xff"));
+        assert!(has_dra_storage_prefix(
+            b"/registry/resourcepoolstatusrequests/r1"
+        ));
+        assert!(!has_dra_storage_prefix(
+            b"/registry/resource.k8s.io.example.com/gadgets/g1"
+        ));
     }
 }

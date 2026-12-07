@@ -4,28 +4,19 @@
 //! the served registry, custom resources via the bundle's own
 //! CustomResourceDefinitions), so bundles run through the same planner as snapshots.
 //!
-//! DRA (`resource.k8s.io/*`) objects and items missing `apiVersion` are mandatory
-//! rejects: DRA objects must be imported from an etcd snapshot so opaque driver
-//! parameters (`RawExtension`) never round-trip through `serde_json::Value`.
-//!
 //! A bundle carries no MVCC history: an item's `metadata.resourceVersion` becomes
 //! both its create and mod revision (version `1`); items without a numeric one get
 //! fresh revisions above the bundle's highest, in input order.
 
 use std::collections::BTreeMap;
 
-use rk_api_meta::{PartialObjectMetadata, PartialObjectMetadataList};
 use rk_apiserver::registry::{self, ResourceDef};
-use rk_wire::{DecodeOptions, FieldValidation};
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
+use super::dra;
 use super::source::{Format, Source, SourceKv, SourceReject};
 use super::{Error, ErrorKind};
-
-/// Mandatory reject reason for DRA (and versionless) items in JSON bundles.
-pub const DRA_BUNDLE_REJECT: &str =
-    "DRA objects must be imported from an etcd snapshot, not a bundle";
 
 /// Marker emitted by [`UniqueValue`] when a JSON object repeats a key at any
 /// nesting level (always mapped to a mandatory exit-6 reject).
@@ -126,63 +117,6 @@ fn split_api_version(av: &str) -> (&str, &str) {
     av.rsplit_once('/').unwrap_or(("", av))
 }
 
-fn is_dra_kind(kind: &str) -> bool {
-    registry::DRA.iter().any(|d| d.kind == kind)
-}
-
-fn is_dra_or_missing_version(av: &str, kind: &str) -> bool {
-    av.is_empty() || split_api_version(av).0 == "resource.k8s.io" || is_dra_kind(kind)
-}
-
-fn item_label(av: &str, kind: &str, ns: &str, name: &str) -> String {
-    format!("{av} {kind} {ns}/{name}")
-}
-
-/// Probes deeply nested JSON bundles (depth > `serde_json`'s 128-level limit)
-/// via `rk-wire`'s iterative `PartialObjectMetadata` decoder so deep DRA items
-/// still surface as mandatory exit-6 rejects instead of exit-3 syntax errors.
-fn probe_deep_dra_rejects(data: &[u8]) -> Vec<SourceReject> {
-    let opts = DecodeOptions {
-        validation: FieldValidation::Ignore,
-        max_len: usize::MAX,
-        ..DecodeOptions::default()
-    };
-    let mut warnings = Vec::new();
-    let mut rejects = Vec::new();
-    if let Ok(PartialObjectMetadataList {
-        items: Some(items), ..
-    }) = rk_wire::decode_json::<PartialObjectMetadataList>(data, &opts, &mut warnings)
-    {
-        for pom in items {
-            let av = pom.type_meta.api_version.as_str();
-            let kind = pom.type_meta.kind.as_str();
-            if is_dra_or_missing_version(av, kind) {
-                rejects.push(SourceReject {
-                    key: item_label(av, kind, &pom.metadata.namespace, &pom.metadata.name),
-                    reason: DRA_BUNDLE_REJECT.to_owned(),
-                    mandatory: true,
-                });
-            }
-        }
-        if !rejects.is_empty() {
-            return rejects;
-        }
-    }
-    warnings.clear();
-    if let Ok(pom) = rk_wire::decode_json::<PartialObjectMetadata>(data, &opts, &mut warnings) {
-        let av = pom.type_meta.api_version.as_str();
-        let kind = pom.type_meta.kind.as_str();
-        if is_dra_or_missing_version(av, kind) {
-            rejects.push(SourceReject {
-                key: item_label(av, kind, &pom.metadata.namespace, &pom.metadata.name),
-                reason: DRA_BUNDLE_REJECT.to_owned(),
-                mandatory: true,
-            });
-        }
-    }
-    rejects
-}
-
 /// Flattens every document into its items, rejecting duplicate object keys at
 /// any nesting level.
 fn items(data: &[u8]) -> Result<Vec<Value>, Error> {
@@ -266,7 +200,6 @@ fn builtin(api_version: &str, kind: &str) -> Option<&'static ResourceDef> {
         .find(|d| d.kind == kind && d.api_version() == api_version)
 }
 
-/// Failure from mapping a bundle item to a storage key.
 struct KeyErr {
     reason: String,
     mandatory: bool,
@@ -278,16 +211,17 @@ fn key_of(item: &Value, crds: &CrdKinds) -> Result<String, KeyErr> {
     let kind = str_at(item, &["kind"]);
     let name = str_at(item, &["metadata", "name"]);
     let ns = str_at(item, &["metadata", "namespace"]);
-    if is_dra_or_missing_version(av, kind) {
+    if dra::is_dra_group(av) || (av.is_empty() && dra::is_dra_kind(kind)) {
+        let label = format!("{av} {kind} {ns}/{name}");
         return Err(KeyErr {
-            reason: DRA_BUNDLE_REJECT.to_owned(),
+            reason: dra::reject_reason(&label),
             mandatory: true,
         });
     }
-    if name.is_empty() || kind.is_empty() {
+    if name.is_empty() || kind.is_empty() || av.is_empty() {
         return Err(KeyErr {
             reason: "item without apiVersion, kind or metadata.name".to_owned(),
-            mandatory: true,
+            mandatory: false,
         });
     }
     if let Some(def) = builtin(av, kind) {
@@ -296,14 +230,13 @@ fn key_of(item: &Value, crds: &CrdKinds) -> Result<String, KeyErr> {
                 reason: format!(
                     "{kind} `{name}`: metadata.namespace does not match the resource scope"
                 ),
-                mandatory: true,
+                mandatory: false,
             });
         }
         return Ok(def.key(ns, name));
     }
     let (group, _) = split_api_version(av);
     let Some((plural, namespaced)) = crds.get(&(group.to_owned(), kind.to_owned())) else {
-        // The single operator-overridable bundle reject: an unserved kind.
         return Err(KeyErr {
             reason: format!(
                 "no served built-in resource or bundled CustomResourceDefinition for {av} {kind}"
@@ -314,7 +247,7 @@ fn key_of(item: &Value, crds: &CrdKinds) -> Result<String, KeyErr> {
     if *namespaced == ns.is_empty() {
         return Err(KeyErr {
             reason: format!("{kind} `{name}`: metadata.namespace does not match the CRD scope"),
-            mandatory: true,
+            mandatory: false,
         });
     }
     Ok(if *namespaced {
@@ -342,20 +275,6 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
                 notes: Vec::new(),
             });
         }
-        Err(e) if e.to_string().contains("recursion limit") => {
-            let rejects = probe_deep_dra_rejects(data);
-            if !rejects.is_empty() {
-                return Ok(Source {
-                    format: Format::Bundle,
-                    kvs: Vec::new(),
-                    head_rev: 0,
-                    compacted_rev: 0,
-                    rejects,
-                    notes: Vec::new(),
-                });
-            }
-            return Err(e);
-        }
         Err(e) => return Err(e),
     };
     let crds = crd_kinds(&items);
@@ -368,11 +287,12 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
             Ok(k) => k,
             Err(err) => {
                 rejects.push(SourceReject {
-                    key: item_label(
+                    key: format!(
+                        "{} {} {}/{}",
                         str_at(&item, &["apiVersion"]),
                         str_at(&item, &["kind"]),
                         str_at(&item, &["metadata", "namespace"]),
-                        str_at(&item, &["metadata", "name"]),
+                        str_at(&item, &["metadata", "name"])
                     ),
                     reason: err.reason,
                     mandatory: err.mandatory,
@@ -393,7 +313,7 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
             rejects.push(SourceReject {
                 key,
                 reason: "duplicate object in the bundle".to_owned(),
-                mandatory: true,
+                mandatory: false,
             });
             continue;
         }

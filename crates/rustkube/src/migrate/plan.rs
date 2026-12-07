@@ -37,7 +37,7 @@
 //! lease-bound keys, allocator state, server-owned `default/kubernetes`, the exact
 //! etcd health probe key, built-in resources this build does not serve, K3s
 //! bootstrap data); anything else that cannot be imported faithfully is a
-//! **reject** (with DRA storage keys gated fail-closed as mandatory rejects).
+//! **reject**.
 
 use std::collections::BTreeMap;
 
@@ -65,7 +65,7 @@ use rk_store_api::{INITIAL_REVISION, KvEntry, MAX_REVISION, Revision};
 use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::Value;
 
-use super::source::{Format, Source, SourceKv};
+use super::source::{Source, SourceKv};
 
 /// `rustkube_server_single::authz::KEY_BOOTSTRAP_MARKER` (pinned by a test).
 pub const BOOTSTRAP_MARKER_KEY: &[u8] = b"/registry/rustkube.internal/single-node-bootstrap";
@@ -99,24 +99,6 @@ const SERVER_OWNED: [&str; 3] = [
     "/registry/endpointslices/default/kubernetes",
 ];
 
-/// Upstream `resource.k8s.io` (DRA) etcd storage prefixes (from
-/// `k8s.io/kubernetes@v1.37.3/test/integration/etcd/data.go`), including
-/// unserved alpha kinds (`resourcepoolstatusrequests`) and the group-qualified
-/// prefix `/registry/resource.k8s.io/`.
-const DRA_STORAGE_PREFIXES: [&str; 7] = [
-    "/registry/deviceclasses/",
-    "/registry/resourceclaims/",
-    "/registry/resourceclaimtemplates/",
-    "/registry/resourceslices/",
-    "/registry/devicetaintrules/",
-    "/registry/resourcepoolstatusrequests/",
-    "/registry/resource.k8s.io/",
-];
-
-fn is_dra_storage_key(key: &str) -> bool {
-    DRA_STORAGE_PREFIXES.iter().any(|p| key.starts_with(p))
-}
-
 /// One skipped or rejected key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -124,10 +106,7 @@ pub struct Item {
     pub key: String,
     /// Why.
     pub reason: String,
-    /// When `true`, this reject is a mandatory data-integrity failure (such as
-    /// a non-v1 DRA envelope, strict unknown DRA tag/field, missing DRA
-    /// `apiVersion`, unserved/non-etcd DRA key, or mandatory bundle error) that
-    /// `--skip-rejects` cannot override.
+    /// When `true`, `--skip-rejects` cannot override this reject.
     pub mandatory: bool,
 }
 
@@ -234,45 +213,13 @@ fn static_skip(key: &str) -> Option<&'static str> {
         .map(|&(_, r)| r)
 }
 
-/// Reads the `apiVersion` of a stored Kubernetes protobuf envelope or JSON
-/// object, when present, so resources that share one etcd storage prefix (such
-/// as `autoscaling/v1` and `autoscaling/v2` `HorizontalPodAutoscaler`) dispatch
-/// to the matching served [`ResourceDef`].
-fn stored_api_version(raw: &[u8]) -> Option<String> {
-    super::dra::probe_api_version(raw)
-}
-
-/// The built-in resource of an upstream key (longest prefix across every
-/// built-in kind served by the shipped server, including opt-in
-/// `resource.k8s.io/v1` DRA kinds).
-///
-/// When multiple served versions share one etcd prefix (e.g. `autoscaling/v1`
-/// and `autoscaling/v2` under `/registry/horizontalpodautoscalers/`), matches
-/// the stored object's `apiVersion` so neither version is rejected by the
-/// other's codec.
-fn builtin_def(key: &str, raw: &[u8]) -> Option<&'static ResourceDef> {
-    let max_len = registry::served(true, true, true)
+/// The built-in resource of an upstream key (longest prefix).
+fn builtin_def(key: &str) -> Option<&'static ResourceDef> {
+    registry::ALL
+        .iter()
+        .copied()
         .filter(|d| key.starts_with(d.prefix))
-        .map(|d| d.prefix.len())
-        .max()?;
-    let mut matches = registry::served(true, true, true)
-        .filter(|d| d.prefix.len() == max_len && key.starts_with(d.prefix));
-    let first = matches.next()?;
-    let Some(second) = matches.next() else {
-        return Some(first);
-    };
-    if let Some(av) = stored_api_version(raw) {
-        if first.api_version() == av {
-            return Some(first);
-        }
-        if second.api_version() == av {
-            return Some(second);
-        }
-        if let Some(found) = matches.find(|d| d.api_version() == av) {
-            return Some(found);
-        }
-    }
-    Some(matches.last().unwrap_or(second))
+        .max_by_key(|d| d.prefix.len())
 }
 
 /// Splits the part of a key after its resource prefix into `(namespace, name)`.
@@ -300,12 +247,10 @@ struct Decoded {
 }
 
 fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
-    decode_typed_with(raw, &storage_opts())
-}
-
-fn decode_typed_with<K: ApiKind>(raw: &[u8], opts: &DecodeOptions) -> Result<(K, Decoded), String> {
+    let opts = storage_opts();
     if raw.starts_with(b"k8s\0") {
-        let obj = K::decode_from_storage(raw, opts).map_err(|e| format!("protobuf decode: {e}"))?;
+        let obj =
+            K::decode_from_storage(raw, &opts).map_err(|e| format!("protobuf decode: {e}"))?;
         let meta = obj.meta().clone();
         return Ok((
             obj,
@@ -327,7 +272,7 @@ fn decode_typed_with<K: ApiKind>(raw: &[u8], opts: &DecodeOptions) -> Result<(K,
     }
     let mut warnings = Vec::new();
     let mut obj: K =
-        rk_wire::decode_json(raw, opts, &mut warnings).map_err(|e| format!("JSON decode: {e}"))?;
+        rk_wire::decode_json(raw, &opts, &mut warnings).map_err(|e| format!("JSON decode: {e}"))?;
     let tm = obj.type_meta_mut();
     let want = K::DEF.api_version();
     if !tm.api_version.is_empty() && (tm.api_version != want || tm.kind != K::DEF.kind) {
@@ -344,7 +289,7 @@ fn decode_typed_with<K: ApiKind>(raw: &[u8], opts: &DecodeOptions) -> Result<(K,
     let mut out = Vec::with_capacity(raw.len());
     obj.encode_for_storage(&mut out)
         .map_err(|e| format!("protobuf encode: {e}"))?;
-    let back = K::decode_from_storage(&out, opts)
+    let back = K::decode_from_storage(&out, &opts)
         .map_err(|e| format!("transcoded value does not decode: {e}"))?;
     let meta = back.meta().clone();
     Ok((
@@ -357,79 +302,8 @@ fn decode_typed_with<K: ApiKind>(raw: &[u8], opts: &DecodeOptions) -> Result<(K,
     ))
 }
 
-/// Decodes a `resource.k8s.io/v1` DRA built-in value strictly:
-/// * Any non-`v1` envelope (`v1beta1`, `v1beta2`, `v1alpha3`, etc.) or missing
-///   `apiVersion` fails closed with an actionable diagnostic naming `key`.
-/// * Protobuf envelopes use migrate-only [`rk_wire::decode_protobuf_strict`],
-///   rejecting empty `apiVersion`/`kind` and any unknown tag on
-///   `runtime.Unknown`, `TypeMeta`, `RawExtension` wrappers, or message bodies.
-/// * JSON values require explicit matching `apiVersion` and `kind` (never
-///   stamping `v1` onto a missing version) and reject unknown fields via
-///   [`FieldValidation::Strict`].
-/// * Opaque driver `parameters` (`RawExtension`) stay raw bytes (no
-///   `serde_json::Value` round-trip).
-fn decode_dra<K: ApiKind>(key: &str, raw: &[u8]) -> Result<Decoded, String> {
-    super::dra::reject_if_non_v1(key, K::DEF.resource, raw)?;
-    let opts = super::dra::strict_opts();
-    if raw.starts_with(b"k8s\0") {
-        let mut obj: K = rk_wire::decode_protobuf_strict(raw, &opts)
-            .map_err(|e| format!("protobuf decode: {e}"))?;
-        let mut reencoded = Vec::with_capacity(raw.len());
-        obj.encode_for_storage(&mut reencoded)
-            .map_err(|e| format!("protobuf re-encode: {e}"))?;
-        if reencoded != raw {
-            return Err(format!(
-                "DRA key `{key}` contains non-canonical or unknown protobuf fields \
-                 (re-encoded {} bytes != source {} bytes)",
-                reencoded.len(),
-                raw.len()
-            ));
-        }
-        let meta = obj.meta().clone();
-        return Ok(Decoded {
-            value: raw.to_vec(),
-            meta,
-            transcoded: false,
-        });
-    }
-    if raw.starts_with(b"k8s:enc:") {
-        return Err(
-            "encrypted at rest (`k8s:enc:`): decrypt the source (or migrate with its keys) first"
-                .to_owned(),
-        );
-    }
-    if raw.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return Err("value is neither a Kubernetes protobuf envelope nor JSON".to_owned());
-    }
-    let mut warnings = Vec::new();
-    let mut obj: K =
-        rk_wire::decode_json(raw, &opts, &mut warnings).map_err(|e| format!("JSON decode: {e}"))?;
-    let tm = obj.type_meta_mut();
-    let want = K::DEF.api_version();
-    if tm.api_version != want || tm.kind != K::DEF.kind {
-        return Err(format!(
-            "DRA key `{key}` stored as {:?} {:?}, expected `{want}` `{}`",
-            tm.api_version,
-            tm.kind,
-            K::DEF.kind
-        ));
-    }
-    obj.meta_mut().resource_version.clear();
-    let mut out = Vec::with_capacity(raw.len());
-    obj.encode_for_storage(&mut out)
-        .map_err(|e| format!("protobuf encode: {e}"))?;
-    let back: K = rk_wire::decode_protobuf_strict(&out, &opts)
-        .map_err(|e| format!("transcoded value does not decode: {e}"))?;
-    let meta = back.meta().clone();
-    Ok(Decoded {
-        value: out,
-        meta,
-        transcoded: true,
-    })
-}
-
 /// Decodes a built-in value with the served kind's own storage codec.
-fn decode_builtin(id: ResourceId, key: &str, raw: &[u8]) -> Result<Decoded, String> {
+fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
     macro_rules! go {
         ($t:ty) => {
             decode_typed::<$t>(raw).map(|(_, d)| d)
@@ -493,11 +367,11 @@ fn decode_builtin(id: ResourceId, key: &str, raw: &[u8]) -> Result<Decoded, Stri
         ResourceId::MutatingAdmissionPolicyBindings => go!(MutatingAdmissionPolicyBinding),
         ResourceId::CustomResourceDefinitions => go!(CustomResourceDefinition),
         ResourceId::ApiServices => go!(APIService),
-        ResourceId::DeviceClasses => decode_dra::<DeviceClass>(key, raw),
-        ResourceId::ResourceClaims => decode_dra::<ResourceClaim>(key, raw),
-        ResourceId::ResourceClaimTemplates => decode_dra::<ResourceClaimTemplate>(key, raw),
-        ResourceId::ResourceSlices => decode_dra::<ResourceSlice>(key, raw),
-        ResourceId::DeviceTaintRules => decode_dra::<DeviceTaintRule>(key, raw),
+        ResourceId::DeviceClasses => go!(DeviceClass),
+        ResourceId::ResourceClaims => go!(ResourceClaim),
+        ResourceId::ResourceClaimTemplates => go!(ResourceClaimTemplate),
+        ResourceId::ResourceSlices => go!(ResourceSlice),
+        ResourceId::DeviceTaintRules => go!(DeviceTaintRule),
         ResourceId::StorageVersionMigrations => go!(StorageVersionMigration),
         ResourceId::FlowSchemas => go!(FlowSchema),
         ResourceId::PriorityLevelConfigurations => go!(PriorityLevelConfiguration),
@@ -547,7 +421,6 @@ fn entry(key: Vec<u8>, value: Vec<u8>, c: Revision, m: Revision, version: u64) -
 }
 
 struct Planner {
-    format: Format,
     offset: u64,
     crds: Crds,
     reservations: Reservations,
@@ -574,7 +447,7 @@ impl Planner {
         });
     }
 
-    fn reject_skippable(&mut self, key: &str, reason: impl Into<String>) {
+    fn reject(&mut self, key: &str, reason: impl Into<String>) {
         self.report.rejects.push(Item {
             key: key.to_owned(),
             reason: reason.into(),
@@ -632,7 +505,7 @@ impl Planner {
         let rest = key.get(def.prefix.len()..).unwrap_or_default();
         let (ns, name) = split_rest(rest, def.namespaced)?;
         let (c, m, v) = map_revs(kv, self.offset)?;
-        let d = decode_builtin(def.id, key, &kv.value)?;
+        let d = decode_builtin(def.id, &kv.value)?;
         check_meta(&d.meta, ns, name)?;
         if def.id == ResourceId::Services {
             self.reserve(&d.value, c, m)?;
@@ -738,47 +611,21 @@ impl Planner {
     }
 
     fn other(&mut self, kv: &SourceKv, key: &str) {
-        if is_dra_storage_key(key) {
-            if self.format != Format::Etcd {
-                self.reject_mandatory(
-                    key,
-                    format!(
-                        "DRA key `{key}` came from a {} source: DRA objects import only from an etcd snapshot",
-                        self.format.name()
-                    ),
-                );
-                return;
-            }
-            if let Some(def) = builtin_def(key, &kv.value) {
-                if let Err(e) = self.builtin(kv, key, def) {
-                    self.reject_mandatory(key, e);
-                }
-            } else {
-                self.reject_mandatory(
-                    key,
-                    format!(
-                        "DRA key `{key}` has no served resource.k8s.io/v1 definition: \
-                         no served resource or imported CustomResourceDefinition owns this key"
-                    ),
-                );
-            }
-            return;
-        }
-        if let Some(def) = builtin_def(key, &kv.value) {
+        if let Some(def) = builtin_def(key) {
             if let Err(e) = self.builtin(kv, key, def) {
-                self.reject_skippable(key, e);
+                self.reject(key, e);
             }
             return;
         }
         match self.custom(kv, key) {
             Some(Ok(())) => {}
-            Some(Err(e)) => self.reject_skippable(key, e),
+            Some(Err(e)) => self.reject(key, e),
             None => match unserved_upstream(key) {
                 Some(seg) => self.skip(
                     key,
                     format!("built-in resource `{seg}` is not served by this RustKube build"),
                 ),
-                None => self.reject_skippable(
+                None => self.reject(
                     key,
                     "no served resource or imported CustomResourceDefinition owns this key",
                 ),
@@ -806,7 +653,6 @@ pub fn plan(src: &Source) -> Plan {
         INITIAL_REVISION
     };
     let mut p = Planner {
-        format: src.format,
         offset,
         crds: Crds::new(),
         reservations: Reservations::new(),
@@ -822,15 +668,24 @@ pub fn plan(src: &Source) -> Plan {
         if r.mandatory {
             p.reject_mandatory(&r.key, r.reason.clone());
         } else {
-            p.reject_skippable(&r.key, r.reason.clone());
+            p.reject(&r.key, r.reason.clone());
         }
     }
     let mut kvs: Vec<&SourceKv> = src.kvs.iter().collect();
     kvs.sort_by(|a, b| a.key.cmp(&b.key));
     let mut rest = Vec::with_capacity(kvs.len());
     for kv in kvs {
+        // DRA gate runs FIRST in pass 1 — before UTF-8, markers, static_skip,
+        // lease/TTL, CRDs, and built-ins — so leased, invalid-UTF-8-suffix,
+        // unserved, or misfiled DRA objects always fail closed (mandatory exit 6).
+        if super::dra::has_dra_storage_prefix(&kv.key) || super::dra::value_has_dra_group(&kv.value)
+        {
+            let key = String::from_utf8_lossy(&kv.key);
+            p.reject_mandatory(&key, super::dra::reject_reason(&key));
+            continue;
+        }
         let Ok(key) = core::str::from_utf8(&kv.key) else {
-            p.reject_skippable(&String::from_utf8_lossy(&kv.key), "key is not UTF-8");
+            p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8");
             continue;
         };
         if SERVER_MARKER_KEYS.contains(&kv.key.as_slice()) {
@@ -841,7 +696,7 @@ pub fn plan(src: &Source) -> Plan {
             p.skip(key, "bound to an etcd lease (TTL); not migrated");
         } else if key.starts_with(rk_crd::CRD_PREFIX) {
             if let Err(e) = p.crd(kv, key) {
-                p.reject_skippable(key, e);
+                p.reject(key, e);
             }
         } else {
             rest.push((kv, key));
