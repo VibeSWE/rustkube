@@ -298,6 +298,13 @@ pub struct HaClusterConfig {
     pub renew_deadline: Duration,
     /// Interval between Lease acquire/renew attempts (`retry_period * 1.2 < renew_deadline`).
     pub retry_period: Duration,
+    /// Whether this HA control-plane voter forwards client writes to the Raft
+    /// leader (`true` for production `--ha-cluster`).
+    pub forward_writes: bool,
+    /// Whether this voter admits [`rk_raft_store::EVENT_TTL_EPOCH_KEY`]
+    /// (`true` in production; may be disabled in tests to simulate a
+    /// pre-upgrade leader that never creates the marker).
+    pub admit_event_ttl_epoch: bool,
 }
 
 impl Default for HaClusterConfig {
@@ -314,6 +321,8 @@ impl Default for HaClusterConfig {
             lease_duration: DEFAULT_HA_LEASE_DURATION,
             renew_deadline: DEFAULT_HA_RENEW_DEADLINE,
             retry_period: DEFAULT_HA_RETRY_PERIOD,
+            forward_writes: true,
+            admit_event_ttl_epoch: true,
         }
     }
 }
@@ -350,8 +359,8 @@ impl HaClusterConfig {
             wal,
             tick: self.tick,
             fault_wal_stall_file: self.fault_wal_stall_file.clone(),
-            // Every control-plane voter accepts writes (forwarded to the leader).
-            forward_writes: true,
+            // Every control-plane voter accepts writes (forwarded to the leader) when enabled.
+            forward_writes: self.forward_writes,
             ..HaVoterConfig::default()
         }
     }

@@ -73,8 +73,8 @@ use crate::error::{
     err_storage,
 };
 use crate::ha_server::{
-    HaBringupArgs, RbacFreshness, admit_encryption_marker, admit_event_ttl_epoch_marker,
-    build_ha_electors, run_ha_bringup,
+    HaBringupArgs, RbacFreshness, admit_encryption_marker, build_ha_electors,
+    run_event_ttl_epoch_marker_admitter, run_ha_bringup, try_admit_event_ttl_epoch_marker_once,
 };
 use crate::ha_voter::open_ha_replica_store;
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
@@ -1962,16 +1962,28 @@ async fn start_ha_control_plane(
         shutdown_store(store).await;
         return Err(e);
     }
-    if let Err(e) = Box::pin(admit_event_ttl_epoch_marker(
-        &store,
-        &ha_store,
-        &mut shutdown,
-    ))
-    .await
-    {
-        shutdown_store(store).await;
-        return Err(e);
-    }
+    // 1c. Best-effort bounded check/create of `EVENT_TTL_EPOCH_KEY`: succeeds
+    //     immediately on a leader or when forwarding to a forwarding-capable
+    //     leader, and NEVER blocks HTTPS bind under an older leader (falling
+    //     back to `run_event_ttl_epoch_marker_admitter` in `bg_tasks`).
+    let epoch_marker_ready = if ha_cfg.admit_event_ttl_epoch {
+        match Box::pin(try_admit_event_ttl_epoch_marker_once(
+            &store,
+            &ha_store,
+            ha_cfg.forward_writes,
+            &mut shutdown,
+        ))
+        .await
+        {
+            Ok(ready) => ready,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        }
+    } else {
+        true
+    };
 
     // 2. Build fail-closed authorizers, audit sink, and `ApiPipeline<ServerStore>`
     //    with `with_auth_apis()` + `with_crds()` + shared SA token issuer.
@@ -2283,6 +2295,14 @@ async fn start_ha_control_plane(
             Arc::clone(&pipeline),
             bg_shutdown.signal(),
         ));
+    }
+    if !epoch_marker_ready {
+        bg_tasks.push(tokio::spawn(Box::pin(run_event_ttl_epoch_marker_admitter(
+            store.clone(),
+            Arc::clone(&ha_store),
+            ha_cfg.forward_writes,
+            bg_shutdown.signal(),
+        ))));
     }
     bg_tasks.push(tokio::spawn(Box::pin(run_ha_bringup(Box::new(
         HaBringupArgs {

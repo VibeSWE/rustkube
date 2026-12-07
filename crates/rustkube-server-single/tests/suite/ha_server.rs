@@ -1595,3 +1595,201 @@ async fn ha_kms_rotation_reseals_canary_via_shipped_reseal_flag() {
     );
     assert!(err.contains("ACTIVE WRITE"), "{err}");
 }
+
+/// LEAK-1 R3 B3 regression: in a 3-voter HA rolling upgrade where the first
+/// upgraded follower joins under an older leader that never creates
+/// `EVENT_TTL_EPOCH_KEY` (and with write forwarding disabled), the upgraded
+/// follower MUST NOT hang before binding HTTPS: `/readyz` and `/api/v1` both
+/// return 200 while the old leader remains in office, and the background
+/// admitter commits `EVENT_TTL_EPOCH_KEY` once the upgraded voter becomes leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn ha_upgraded_follower_serves_readyz_and_discovery_under_old_leader_without_marker() {
+    use rk_store_api::KvStore as _;
+    use rustkube_server_single::{HaClusterConfig, StorageMode, WalSync, WalTuning};
+
+    let root = TempDir::new().unwrap();
+    let pki_dir = root.path().join("pki");
+    let out = Command::new(BIN)
+        .args(["ha-pki", "--out"])
+        .arg(&pki_dir)
+        .args(["--voters", "1,2,3"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ha-pki failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut raft_addrs = BTreeMap::new();
+    for id in [1u64, 2, 3] {
+        raft_addrs.insert(id, free_addr());
+    }
+
+    let make_cfg = |id: u64, admit_event_ttl_epoch: bool, forward_writes: bool| {
+        let mut cfg = ServerConfig::for_tests(root.path().join(format!("node-{id}")));
+        cfg.node_name = format!("cp-{id}");
+        cfg.bind_addr = free_addr();
+        cfg.metrics_bind_addr = None;
+        cfg.disable_agent = true;
+        cfg.storage = StorageMode::Durable;
+        cfg.pki_dir = Some(pki_dir.clone());
+        cfg.wal = WalTuning {
+            segment_bytes: 4 << 20,
+            slots: 4,
+            sync: WalSync::Fdatasync,
+            allow_volatile: true,
+        };
+        cfg.ha = Some(HaClusterConfig {
+            node_id: id,
+            initial_cluster: raft_addrs.clone(),
+            tick: Duration::from_millis(50),
+            lease_duration: Duration::from_secs(2),
+            renew_deadline: Duration::from_millis(1500),
+            retry_period: Duration::from_millis(400),
+            forward_writes,
+            admit_event_ttl_epoch,
+            ..HaClusterConfig::default()
+        });
+        cfg
+    };
+
+    // 1. Start voters 1 & 2 simulating pre-upgrade binaries (no marker admission,
+    //    no write forwarding) and wait for quorum + readiness on the old leader.
+    let (r1, r2) = tokio::join!(
+        Box::pin(ControlPlaneServer::start(make_cfg(1, false, false))),
+        Box::pin(ControlPlaneServer::start(make_cfg(2, false, false))),
+    );
+    let h1 = r1.unwrap();
+    let h2 = r2.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let old_leader_id = loop {
+        let l1 = h1.ha_store().unwrap().leader_hint();
+        let l2 = h2.ha_store().unwrap().leader_hint();
+        if (l1 == 1 || l1 == 2) && l1 == l2 {
+            let leader_h = if l1 == 1 { &h1 } else { &h2 };
+            if leader_h.is_ready() {
+                break l1;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "old 2-of-3 quorum did not become ready (l1={l1}, l2={l2})"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let old_leader_h = if old_leader_id == 1 { &h1 } else { &h2 };
+    assert!(
+        old_leader_h
+            .store()
+            .get(rk_raft_store::EVENT_TTL_EPOCH_KEY, None)
+            .await
+            .unwrap()
+            .0
+            .is_none(),
+        "pre-upgrade cluster must not have EVENT_TTL_EPOCH_KEY yet"
+    );
+
+    // 2. Start voter 3 as the first upgraded follower (admit_event_ttl_epoch=true,
+    //    forward_writes=false) while the old leader stays in office. Startup MUST
+    //    bind HTTPS without blocking on the absent marker.
+    let h3 = tokio::time::timeout(
+        Duration::from_secs(20),
+        Box::pin(ControlPlaneServer::start(make_cfg(3, true, false))),
+    )
+    .await
+    .expect("upgraded follower must not hang before binding HTTPS")
+    .unwrap();
+
+    let kc = AdminKubeconfig::parse_yaml(&std::fs::read_to_string(h3.kubeconfig_path()).unwrap())
+        .unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let addr3 = h3.local_addr();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok((200, _, _)) =
+            https_call(addr3, "GET", "/readyz", &kc.ca_cert_pem, creds, None, None).await
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "upgraded follower /readyz did not return 200 within 30s under old leader"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let (code, _, body) = https_call(addr3, "GET", "/api/v1", &kc.ca_cert_pem, creds, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        code, 200,
+        "upgraded follower GET /api/v1 must return 200 under old leader: {body}"
+    );
+    let disc: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        disc["resources"]
+            .as_array()
+            .is_some_and(|rs| rs.iter().any(|r| r["name"] == "events")),
+        "discovery /api/v1 must advertise events: {body}"
+    );
+    assert_eq!(
+        old_leader_h.ha_store().unwrap().leader_hint(),
+        old_leader_id,
+        "old leader must still be in office while upgraded follower serves 200"
+    );
+    assert!(
+        h3.store()
+            .get(rk_raft_store::EVENT_TTL_EPOCH_KEY, None)
+            .await
+            .unwrap()
+            .0
+            .is_none(),
+        "marker must still be absent while old non-forwarding leader holds office"
+    );
+
+    // 3. Transfer leadership to upgraded voter 3: its background admitter must
+    //    now compare-and-create EVENT_TTL_EPOCH_KEY automatically.
+    let transfer_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if h3.ha_store().unwrap().leader_hint() == 3 {
+            break;
+        }
+        match old_leader_h
+            .ha_store()
+            .unwrap()
+            .transfer_leadership(3)
+            .await
+        {
+            Ok(3) => break,
+            Ok(_) | Err(_) if Instant::now() < transfer_deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => panic!("leadership transfer to voter 3 failed: {other:?}"),
+        }
+    }
+
+    let marker_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok((Some(_), _)) = h3
+            .store()
+            .get(rk_raft_store::EVENT_TTL_EPOCH_KEY, None)
+            .await
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < marker_deadline,
+            "EVENT_TTL_EPOCH_KEY must appear once upgraded voter 3 becomes leader"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (s1, s2, s3) = tokio::join!(h1.shutdown(), h2.shutdown(), h3.shutdown());
+    s1.unwrap();
+    s2.unwrap();
+    s3.unwrap();
+}

@@ -224,9 +224,13 @@ fn concurrent_saves_without_force_never_clobber_each_other() {
                 let (dest, barrier, snap) = (dest.clone(), Arc::clone(&barrier), snap.clone());
                 thread::spawn(move || {
                     barrier.wait();
+                    let cap = rk_raft_store::StoreCapture {
+                        snapshot: snap,
+                        compacted_rev: Revision(0),
+                        ttls: None,
+                    };
                     save_mvcc_snapshot(
-                        &snap,
-                        Revision(0),
+                        &cap,
                         &dest,
                         &SaveOptions {
                             created_unix_secs: Some(1000 + i),

@@ -167,64 +167,87 @@ pub(crate) async fn admit_encryption_marker(
     }
 }
 
-/// Blocks HA startup (cancellably) until [`rk_raft_store::EVENT_TTL_EPOCH_KEY`]
-/// exists in the replicated store so all voters agree on the exact revision
-/// separating pre-upgrade Events from Events written by TTL-aware binaries
-/// (including `--event-ttl=0`).
-pub(crate) async fn admit_event_ttl_epoch_marker(
+/// Performs one bounded, non-fatal attempt to observe or compare-and-create
+/// [`rk_raft_store::EVENT_TTL_EPOCH_KEY`] in the replicated HA store.
+///
+/// Submits `ExpectRev::Absent` when this voter is the Raft leader **or** when
+/// `forward_writes` is enabled (so an upgraded follower under a forwarding-capable
+/// leader converges before HTTPS binds). Never fails startup on transient errors,
+/// timeouts, or an older leader that rejects forwarded writes: callers bind HTTPS
+/// immediately and hand remaining convergence to
+/// [`run_event_ttl_epoch_marker_admitter`].
+pub(crate) async fn try_admit_event_ttl_epoch_marker_once(
     store: &ServerStore,
     ha_store: &HaRaftStore,
+    forward_writes: bool,
     shutdown: &mut ShutdownSignal,
-) -> Result<(), ServerError> {
-    let mut backoff = HA_BOOTSTRAP_POLL;
-    loop {
-        if shutdown.is_triggered() {
+) -> Result<bool, ServerError> {
+    if shutdown.is_triggered() {
+        return Err(err_cancelled(
+            "startup cancelled while verifying the cluster event TTL epoch marker",
+        ));
+    }
+    let may_write = ha_store.leader_hint() == ha_store.id() || forward_writes;
+    let ready = tokio::select! {
+        () = shutdown.cancelled() => {
             return Err(err_cancelled(
                 "startup cancelled while verifying the cluster event TTL epoch marker",
             ));
         }
-        let is_leader = ha_store.leader_hint() == ha_store.id();
-        let ready = tokio::select! {
-            () = shutdown.cancelled() => {
-                return Err(err_cancelled(
-                    "startup cancelled while verifying the cluster event TTL epoch marker",
-                ));
+        r = tokio::time::timeout(Duration::from_secs(1), async {
+            if let Ok((Some(_), _)) = store.get(rk_raft_store::EVENT_TTL_EPOCH_KEY, None).await {
+                return true;
             }
-            r = tokio::time::timeout(Duration::from_secs(5), async {
-                if let Ok((Some(_), _)) = store.get(rk_raft_store::EVENT_TTL_EPOCH_KEY, None).await {
-                    return true;
-                }
-                if !is_leader {
-                    return false;
-                }
-                let req = rk_store_api::TxnRequest {
-                    key: bytes::Bytes::from_static(rk_raft_store::EVENT_TTL_EPOCH_KEY),
-                    expect: rk_store_api::ExpectRev::Absent,
-                    op: rk_store_api::WriteOp::Put {
-                        value: bytes::Bytes::from_static(b"v1"),
-                        ttl_secs: None,
-                        rv_offset: None,
-                    },
-                    return_flags: rk_store_api::TxnReturnFlags::default(),
-                };
-                matches!(
-                    store.txn(req).await,
-                    Ok(
-                        rk_store_api::TxnOutcome::Committed { .. }
-                            | rk_store_api::TxnOutcome::Conflict { .. }
-                    )
+            if !may_write {
+                return false;
+            }
+            let req = rk_store_api::TxnRequest {
+                key: bytes::Bytes::from_static(rk_raft_store::EVENT_TTL_EPOCH_KEY),
+                expect: rk_store_api::ExpectRev::Absent,
+                op: rk_store_api::WriteOp::Put {
+                    value: bytes::Bytes::from_static(b"v1"),
+                    ttl_secs: None,
+                    rv_offset: None,
+                },
+                return_flags: rk_store_api::TxnReturnFlags::default(),
+            };
+            matches!(
+                store.txn(req).await,
+                Ok(
+                    rk_store_api::TxnOutcome::Committed { .. }
+                        | rk_store_api::TxnOutcome::Conflict { .. }
                 )
-            }) => r.unwrap_or(false),
-        };
-        if ready {
-            return Ok(());
+            )
+        }) => r.unwrap_or(false),
+    };
+    Ok(ready)
+}
+
+/// Non-blocking HA background task that retries [`try_admit_event_ttl_epoch_marker_once`]
+/// across leadership changes (and when write forwarding is disabled or refused by an
+/// older leader) and exits cleanly as soon as [`rk_raft_store::EVENT_TTL_EPOCH_KEY`]
+/// exists or `shutdown` fires.
+pub(crate) async fn run_event_ttl_epoch_marker_admitter(
+    store: ServerStore,
+    ha_store: Arc<HaRaftStore>,
+    forward_writes: bool,
+    mut shutdown: ShutdownSignal,
+) {
+    let mut backoff = HA_BOOTSTRAP_POLL;
+    loop {
+        match Box::pin(try_admit_event_ttl_epoch_marker_once(
+            &store,
+            &ha_store,
+            forward_writes,
+            &mut shutdown,
+        ))
+        .await
+        {
+            Ok(true) | Err(_) => return,
+            Ok(false) => {}
         }
         tokio::select! {
-            () = shutdown.cancelled() => {
-                return Err(err_cancelled(
-                    "startup cancelled while verifying the cluster event TTL epoch marker",
-                ));
-            }
+            () = shutdown.cancelled() => return,
             () = tokio::time::sleep(backoff) => {}
         }
         backoff = (backoff * 2).min(HA_BOOTSTRAP_RETRY_MAX);

@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 use rk_mvcc_cacher::Snapshot;
 use rk_raft_store::checkpoint::{decode_checkpoint, parse_checkpoint_file_name};
-use rk_raft_store::{RaftConfig, RaftStore};
+use rk_raft_store::{RaftConfig, RaftStore, StoreCapture};
 use rk_store_api::{KvEntry, Revision};
 use rk_wal::device::{SegmentName, parse_segment_name};
 use rk_wal::{Geometry, LinuxStoreConfig, ProbeConfig, SyncChoice};
@@ -232,39 +232,39 @@ fn save_to(
     })
 }
 
-/// Saves an in-process `rk-mvcc-cacher` snapshot (any `MvccCacher`, e.g. a test store or
-/// the API server's cache) with replicated compaction floor `compacted_rev`.
+/// Saves an in-process atomic [`StoreCapture`] (applied MVCC snapshot,
+/// replicated compaction floor, and live TTL table) to `path`.
 pub fn save_mvcc_snapshot(
-    snapshot: &Snapshot,
-    compacted_rev: Revision,
+    capture: &StoreCapture,
     path: &Path,
     opts: &SaveOptions,
 ) -> Result<SaveReport> {
     let out = OutputFile::open(path, opts.overwrite)?;
-    save_snapshot_to(&out, snapshot, compacted_rev, None, path, opts)
+    save_snapshot_to(&out, capture, path, opts)
 }
 
 fn save_snapshot_to(
     out: &OutputFile,
-    snapshot: &Snapshot,
-    compacted_rev: Revision,
-    ttls: Option<&BTreeMap<Bytes, u32>>,
+    capture: &StoreCapture,
     path: &Path,
     opts: &SaveOptions,
 ) -> Result<SaveReport> {
     let meta = CaptureMeta {
-        head_rev: snapshot.revision(),
-        compacted_rev: compacted_rev.min(snapshot.revision()),
+        head_rev: capture.snapshot.revision(),
+        compacted_rev: capture.compacted_rev.min(capture.snapshot.revision()),
         term: 0,
         applied_index: 0,
         source: SourceKind::Live,
     };
     let identity = opts.identity.clone().unwrap_or_default();
-    let ttl_src = ttls.map_or(TtlSource::None, TtlSource::Map);
+    let ttl_src = capture
+        .ttls
+        .as_deref()
+        .map_or(TtlSource::None, TtlSource::Map);
     save_to(
         out,
         path,
-        &Entries::Snap(snapshot),
+        &Entries::Snap(&capture.snapshot),
         ttl_src,
         &meta,
         &identity,
@@ -286,14 +286,7 @@ pub fn save_live(store: &RaftStore, path: &Path, opts: &SaveOptions) -> Result<S
     let cap = store
         .capture_blocking()
         .map_err(|e| err(ErrorKind::Store, format!("capture live store: {e}")))?;
-    save_snapshot_to(
-        &out,
-        &cap.snapshot,
-        cap.compacted_rev,
-        cap.ttls.as_deref(),
-        path,
-        opts,
-    )
+    save_snapshot_to(&out, &cap, path, opts)
 }
 
 /// The data dir's recorded identity (`rk-cluster.manifest`, read relative to the pinned

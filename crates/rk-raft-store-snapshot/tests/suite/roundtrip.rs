@@ -318,3 +318,81 @@ fn ttl_event_survives_save_from_checkpoint_live_cold_and_expires_after_restore()
     );
     restored.shutdown();
 }
+
+#[test]
+fn mvcc_snapshot_save_preserves_post_epoch_event_ttl_and_expires_after_restore() {
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+    use rk_raft_store::{EVENT_TTL_EPOCH_KEY, RaftConfig};
+    use rk_raft_store_snapshot::{load_verified, open_restored_single_voter, save_mvcc_snapshot};
+    use rk_store_api::{ExpectRev, KvStore, TxnRequest, TxnReturnFlags, WriteOp};
+
+    use crate::common::wal_cfg;
+
+    let root = test_dir("mvcc-snap-ttl-roundtrip");
+    let src = root.join("src");
+    let (store, _) = open(&src);
+
+    // 1. Admit EVENT_TTL_EPOCH_KEY first (matching server startup), then write
+    //    a 2s-leased Event and a permanent ConfigMap. Because the Event's
+    //    mod_rev > epoch_rev, fallback legacy seeding cannot repair a dropped TTL.
+    store
+        .txn_blocking(TxnRequest::put(EVENT_TTL_EPOCH_KEY, b"v1".as_slice()))
+        .unwrap();
+    let cm_key = Bytes::from_static(b"/registry/configmaps/default/mvcc-keep-cm");
+    let ev_key = Bytes::from_static(b"/registry/events/default/mvcc-2s-ev");
+    store
+        .txn_blocking(TxnRequest::put(cm_key.clone(), b"permanent".as_slice()))
+        .unwrap();
+    store
+        .txn_blocking(TxnRequest {
+            key: ev_key.clone(),
+            expect: ExpectRev::Absent,
+            op: WriteOp::Put {
+                value: Bytes::from_static(b"ephemeral-mvcc-event"),
+                ttl_secs: Some(2),
+                rv_offset: None,
+            },
+            return_flags: TxnReturnFlags::default(),
+        })
+        .unwrap();
+
+    // 2. Save via `save_mvcc_snapshot` using the atomic `StoreCapture`.
+    let cap = store.capture_blocking().unwrap();
+    let snap_path = root.join("mvcc.rksnap");
+    save_mvcc_snapshot(&cap, &snap_path, &SaveOptions::default()).unwrap();
+    let loaded = load_verified(&snap_path).unwrap();
+    assert_eq!(loaded.entries.len(), 3);
+    assert_eq!(loaded.ttls, vec![(1, 2)]);
+    store.shutdown();
+    drop(store);
+
+    // 3. Restore and open (even with legacy_event_ttl_secs = 2, the epoch marker
+    //    forbids legacy seeding of post-epoch keys, so only the archive's
+    //    preserved TTL can expire `ev_key`).
+    let restored_dir = one_voter(&root, &snap_path);
+    let cfg = RaftConfig {
+        legacy_event_ttl_secs: 2,
+        ..RaftConfig::default()
+    };
+    let (_, restored, _) = open_restored_single_voter(&restored_dir, wal_cfg(), cfg).unwrap();
+    assert!(
+        block_on(restored.get(&ev_key, None)).unwrap().0.is_some(),
+        "restored 2s Event must exist immediately after open"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while block_on(restored.get(&ev_key, None)).unwrap().0.is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        block_on(restored.get(&ev_key, None)).unwrap().0.is_none(),
+        "post-epoch 2s Event saved via save_mvcc_snapshot must expire after restore"
+    );
+    assert!(
+        block_on(restored.get(&cm_key, None)).unwrap().0.is_some(),
+        "permanent ConfigMap must survive"
+    );
+    restored.shutdown();
+}

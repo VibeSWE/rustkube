@@ -343,17 +343,21 @@ fn ttl_records_verify_but_restore_refuses_them() {
 fn save_refuses_symlinked_or_existing_outputs() {
     let root = test_dir("save-refuse");
     let snap = MvccCacher::new().snapshot();
+    let cap = rk_raft_store::StoreCapture {
+        snapshot: snap,
+        compacted_rev: Revision(0),
+        ttls: None,
+    };
     let ok = root.join("ok.rksnap");
-    save_mvcc_snapshot(&snap, Revision(0), &ok, &SaveOptions::default()).unwrap();
-    let e = save_mvcc_snapshot(&snap, Revision(0), &ok, &SaveOptions::default()).unwrap_err();
+    save_mvcc_snapshot(&cap, &ok, &SaveOptions::default()).unwrap();
+    let e = save_mvcc_snapshot(&cap, &ok, &SaveOptions::default()).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Refused);
     let victim = root.join("victim");
     fs::write(&victim, b"do not clobber").unwrap();
     let link = root.join("link.rksnap");
     std::os::unix::fs::symlink(&victim, &link).unwrap();
     let e = save_mvcc_snapshot(
-        &snap,
-        Revision(0),
+        &cap,
         &link,
         &SaveOptions {
             overwrite: true,
