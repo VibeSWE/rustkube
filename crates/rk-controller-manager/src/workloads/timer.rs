@@ -127,12 +127,12 @@ where
         self.lock().len()
     }
 
-    /// Removes and returns every key due at `now`, plus the earliest
-    /// remaining deadline.
-    fn take_due(&self) -> (Vec<K>, Option<RuntimeInstant>) {
+    /// Removes every key due at `now`, appending it to `due` (reused across
+    /// wakeups so the timer task allocates no `Vec` per fire), and returns the
+    /// earliest remaining deadline.
+    fn take_due(&self, due: &mut Vec<K>) -> Option<RuntimeInstant> {
         let now = self.shared.clock.now_monotonic();
         let mut pending = self.lock();
-        let mut due = Vec::new();
         let mut next: Option<RuntimeInstant> = None;
         pending.retain(|k, at| {
             if *at <= now {
@@ -143,7 +143,7 @@ where
                 true
             }
         });
-        (due, next)
+        next
     }
 
     /// Spawns the background task delivering due keys to `enqueue`.
@@ -168,12 +168,13 @@ async fn run_timer<K, F>(
     K: Eq + Hash + Clone + Send + Sync + 'static,
     F: Fn(K) + Send + Sync + 'static,
 {
+    let mut due = Vec::new();
     loop {
         let Some(shared) = weak.upgrade() else {
             return;
         };
-        let (due, next) = DeadlineTimer { shared }.take_due();
-        for key in due {
+        let next = DeadlineTimer { shared }.take_due(&mut due);
+        for key in due.drain(..) {
             enqueue(key);
         }
         match next {
