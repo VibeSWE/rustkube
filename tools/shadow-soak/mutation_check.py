@@ -488,9 +488,13 @@ MUTATIONS: list[tuple[str, ...]] = [
      '                               json.dumps(report, indent=2, sort_keys=True) + "\\n", exclusive=True, mode=0o600)',
      '                _write_excl(os.path.join(fdir, "rollback-report.json"),\n'
      '                            (json.dumps(report, indent=2, sort_keys=True) + "\\n").encode())'),
-    # == 2026-12-06: 72 h soak + 3 co-resident user-mode voters next to K3s ==
-    # -- 72 h default and graph floor
-    ("v-default-30-days", '    "soak_target_days": 3.0,  # 72 h', '    "soak_target_days": 30.0,  # 72 h'),
+    # == 2026-12-06: 3 co-resident user-mode voters next to K3s; 2026-12-07: 24 h soak ==
+    # -- 24 h default and graph floor
+    ("v-default-30-days", '    "soak_target_days": 1.0,  # 24 h', '    "soak_target_days": 30.0,  # 24 h'),
+    ("v-default-3-days", '    "soak_target_days": 1.0,  # 24 h', '    "soak_target_days": 3.0,  # 24 h'),
+    ("v-floor-raised-to-72h", "SOAK_TARGET_FLOOR_DAYS = 1.0", "SOAK_TARGET_FLOOR_DAYS = 3.0"),
+    ("v-floor-lowered-to-zero", "SOAK_TARGET_FLOOR_DAYS = 1.0", "SOAK_TARGET_FLOOR_DAYS = 0.0"),
+    ("v-floor-not-inclusive", "        if floor is not None and slo[key] < floor:", "        if floor is not None and slo[key] <= floor:"),
     ("v-floor-ignored", "        if floor is not None and slo[key] < floor:", "        if False:"),
     # -- Guardrail 2: K3s port blocklist, distinct ports, live ss + bind probes
     ("v-forbidden-port-allowed", "    if port in K3S_FORBIDDEN_PORTS:\n        return f\"{name} {port} is a K3s",
