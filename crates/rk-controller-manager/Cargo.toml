@@ -11,7 +11,6 @@ publish.workspace = true
 # `cargo xtask dep-lint`), zero HTTP/TLS crates.
 [dependencies]
 rk-api-apps.workspace = true
-rk-api-authorization.workspace = true
 rk-api-autoscaling.workspace = true
 # Shadow-mode RBAC preflight (`SelfSubjectAccessReview`).
 rk-api-authorization.workspace = true
