@@ -810,11 +810,13 @@ impl RegistrationHook for ScriptedHook {
             committed.is_some_and(|d| Arc::ptr_eq(&d, &candidate)),
         ));
         let hang = self.hang_node_id.as_deref() == Some(candidate.node_id.as_str());
-        let failing = self.reject_node_id.as_deref() == Some(candidate.node_id.as_str())
-            || self
-                .fail
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok();
+        #[allow(deprecated)]
+        let dec_fail = self
+            .fail
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        let failing =
+            self.reject_node_id.as_deref() == Some(candidate.node_id.as_str()) || dec_fail;
         let code = self.code;
         Box::pin(async move {
             if hang {

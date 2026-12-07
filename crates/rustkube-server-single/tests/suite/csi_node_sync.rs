@@ -171,7 +171,7 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     const TOPO_KEY: &str = "topology.seaweedfs.example/dc";
     let dir = TempDir::new().unwrap();
     let data = dir.path().to_path_buf();
-    let (handle, remote, builtin) = start_server(&data).await;
+    let (handle, remote, builtin) = Box::pin(start_server(&data)).await;
     let r = &remote;
     let driver = handle
         .local_csi_driver()

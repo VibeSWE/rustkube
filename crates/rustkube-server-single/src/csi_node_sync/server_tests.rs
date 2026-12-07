@@ -275,6 +275,7 @@ impl<C: RkClient> RkClient for Racing<C> {
                 if let Some(e) = self.faults.next_scripted() {
                     return Err(e);
                 }
+                #[allow(deprecated)]
                 let race = self
                     .faults
                     .races
@@ -406,7 +407,7 @@ impl<C: RkClient> RkClient for Racing<C> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
     let dir = TempDir::new().unwrap();
-    let (handle, remote, builtin) = start_server(dir.path()).await;
+    let (handle, remote, builtin) = Box::pin(start_server(dir.path())).await;
     let r = &remote;
     let (faults, registry, sync) = racing_sync(&handle);
 
@@ -572,7 +573,7 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_loop_never_republishes_an_older_registration() {
     let dir = TempDir::new().unwrap();
-    let (handle, remote, builtin) = start_server(dir.path()).await;
+    let (handle, remote, builtin) = Box::pin(start_server(dir.path())).await;
     let r = &remote;
     let (faults, registry, sync) = racing_sync(&handle);
     let a3 = registered("a.csi.example.com", "a-1", Some(3), &[]);
@@ -685,7 +686,7 @@ async fn the_loop_never_republishes_an_older_registration() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn owner_reference_is_reconciled_and_413_is_permanent() {
     let dir = TempDir::new().unwrap();
-    let (handle, remote, _) = start_server(dir.path()).await;
+    let (handle, remote, _) = Box::pin(start_server(dir.path())).await;
     let r = &remote;
     let (faults, registry, sync) = racing_sync(&handle);
     let a = registered("a.csi.example.com", "a-1", None, &[]);
