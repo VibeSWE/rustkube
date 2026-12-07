@@ -163,6 +163,14 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
         signal_ctl.shutdown();
     });
 
+    // Fail closed before spawning any managed runtime or touching storage if
+    // `csi-local` still holds a live adopted publication outside enabled roots.
+    if let Err(e) = rustkube_server_single::csi::check_startup_csi_preflight(&cfg) {
+        signal_task.abort();
+        write_stderr(&format!("error: start server: {e}\n"));
+        return ExitCode::FAILURE;
+    }
+
     // `--spawn-runtime`: bring up the server-owned anchor + rt first.
     #[cfg(unix)]
     let mut managed_rt = match start_managed_runtime(&cfg, &shutdown_ctl).await {

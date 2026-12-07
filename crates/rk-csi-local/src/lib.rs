@@ -79,7 +79,7 @@ pub mod local_path;
 mod node;
 pub mod proto;
 pub mod publish;
-mod recovery;
+pub mod recovery;
 mod service;
 pub mod state;
 pub mod storage;
@@ -94,7 +94,10 @@ pub use driver::{
     LocalDriverConfig, RecoveryReport, TOPOLOGY_KEY,
 };
 pub use publish::{PublishMode, TargetMountState};
-pub use recovery::check_upgrade_ready;
+pub use recovery::{
+    AdoptedPublicationOutsideRoot, adopted_publications_outside_enabled_roots,
+    check_no_adopted_publications_outside_enabled_roots, check_upgrade_ready,
+};
 pub use service::{ControllerClient, RegistrationService, ServedDriver, serve};
 pub use state::{
     Origin, Phase, PublicationKind, PublicationRecord, RetainedRecord, SnapshotRecord, SourceRef,
