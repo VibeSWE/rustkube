@@ -8,6 +8,7 @@
 //!  POST|GET-upgrade /attach/{ns}/{pod}[/{uid}]/{c}  exec::serve_*       (get|create nodes/proxy)
 //!  POST|GET-upgrade /portForward/{ns}/{pod}[/{uid}] portforward::serve_*(get|create nodes/proxy)
 //!  GET  /metrics/resource                           stats::encode       (get nodes/metrics)
+//!  GET|POST /stats/summary                          summary::encode_summary (get|create nodes/stats)
 //!  GET  /healthz                                    "ok"                (get nodes/healthz, fallback get nodes/proxy)
 //! ```
 //!
@@ -53,6 +54,7 @@ pub mod route;
 pub mod scm;
 pub mod server;
 pub mod stats;
+pub mod summary;
 mod sys;
 
 pub use backend::{

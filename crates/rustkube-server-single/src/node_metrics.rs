@@ -41,6 +41,13 @@
 //! `crate::node_proxy`): that is what a stock `metrics-server` scrapes. Its
 //! pod inventory is the kubelet's own (informer + latest cached statuses),
 //! and `--fake-runtime` containers report the same synthetic usage.
+//!
+//! The same endpoint serves the upstream `stats/v1alpha1` `/stats/summary`
+//! ([`KubeletSummaryStats`], build-graph node `rk-kubelet-stats-summary`):
+//! the inventory of [`summary_pods`] (every non-terminal pod of this node with
+//! its `status.startTime`, running containers, CRI log directories and kubelet
+//! volume directories) collected by `rk-kubelet-streaming`'s
+//! [`SummaryCollector`] — what the OpenTelemetry `kubeletstats` receiver reads.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
@@ -48,9 +55,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rk_api_core::{Container, ContainerStatus, Pod};
 use rk_apiserver::{ApiPipeline, ListParams};
+use rk_kubelet_streaming::route::is_dns1123_label;
 use rk_kubelet_streaming::stats::{
     CgroupV2StatsSource, ContainerCgroupEntry, ContainerResourceStats, PodCgroupEntry,
     PodResourceStats, ResourceSnapshot, ResourceStatsSource, encode,
+};
+use rk_kubelet_streaming::summary::{
+    ContainerUsage, HostPaths, Summary, SummaryCollector, SummaryContainer, SummaryPod,
+    SummarySource,
 };
 use rk_metrics_api::{
     BoxFuture, MetricsApi, MetricsConfig, MetricsSource, ResourceSample, ScrapePermit, TextSource,
@@ -579,6 +591,180 @@ impl ResourceStatsSource for KubeletResourceStats {
     fn snapshot(&self) -> ResourceSnapshot {
         let pods = local_pods(&(self.lister)(), &self.node);
         resource_snapshot(&self.root, &self.mode, &pods, unix_ms())
+    }
+}
+
+/// Most volume directories of one pod reported in `/stats/summary`.
+const MAX_POD_VOLUMES: usize = 256;
+
+/// The kubelet volume directories of a pod (`<kubelet root>/pods/<uid>/volumes/
+/// <name>`): directories with a valid volume name, sorted, at most
+/// [`MAX_POD_VOLUMES`].
+fn volume_dirs(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .take(MAX_POD_VOLUMES)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            is_dns1123_label(&name).then(|| (name, e.path()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Where the `/stats/summary` inventory finds a pod's files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SummaryLayout {
+    /// cgroup v2 mount (normally [`CGROUP_V2_ROOT`]).
+    pub cgroup_root: PathBuf,
+    /// `KubeletConfig::log_root` (`<data-dir>/logs`): CRI logs at
+    /// `<ns>_<pod>_<uid>/<container>/`.
+    pub log_root: PathBuf,
+    /// `<kubelet root>/pods`: volumes at `<uid>/volumes/<name>`.
+    pub pods_dir: PathBuf,
+}
+
+/// The `/stats/summary` inventory of `pods` at `now_ms`: every pod of `node`
+/// that is not terminal (`Succeeded` / `Failed`), with `status.startTime`, its
+/// running containers ([`UsageMode::Cgroup`]: `rustkube-rt`'s
+/// `pod-<uid>/ctr-<id>` leaves, the pod total from `pod-<uid>`;
+/// [`UsageMode::Fake`]: the synthetic request usage), their CRI log
+/// directories and the pod's kubelet volume directories.
+#[must_use]
+pub fn summary_pods(
+    pods: &[Pod],
+    node: &str,
+    mode: &UsageMode,
+    layout: &SummaryLayout,
+    now_ms: u64,
+) -> Vec<SummaryPod> {
+    pods.iter()
+        .filter(|p| p.spec.node_name == node && !p.metadata.uid.is_empty())
+        .filter(|p| !matches!(p.status.phase.as_str(), "Succeeded" | "Failed"))
+        .map(|p| {
+            let (ns, name, uid) = (&p.metadata.namespace, &p.metadata.name, &p.metadata.uid);
+            let rt_uid = PodUid::new(uid);
+            let parent = match mode {
+                UsageMode::Cgroup { pod_parent } => Some(pod_parent.as_path()),
+                UsageMode::Fake => None,
+            };
+            let pod_cgroup_rel = parent
+                .zip(rt_uid.as_ref())
+                .and_then(|(parent, u)| pod_cgroup(parent, u).ok())
+                .map(|d| rel_to(&layout.cgroup_root, &d));
+            let pod_logs = layout.log_root.join(format!("{ns}_{name}_{uid}"));
+            let containers = running_containers(p)
+                .into_iter()
+                .map(|c| {
+                    let usage = match mode {
+                        UsageMode::Fake => {
+                            let (cpu_ns, memory_bytes) = fake_usage(&c, now_ms);
+                            ContainerUsage::Synthetic {
+                                cpu_ns: u64::try_from(cpu_ns).unwrap_or(u64::MAX),
+                                memory_bytes,
+                            }
+                        }
+                        UsageMode::Cgroup { pod_parent } => rt_uid
+                            .as_ref()
+                            .zip(ContainerId::new(&c.runtime_id))
+                            .and_then(|(u, id)| resolve_existing_leaf(pod_parent, u, &id).ok())
+                            .map_or(ContainerUsage::Unknown, |leaf| {
+                                ContainerUsage::Cgroup(rel_to(&layout.cgroup_root, &leaf))
+                            }),
+                    };
+                    let log_dir = pod_logs.join(&c.name);
+                    SummaryContainer {
+                        start_time: Some(c.started_unix_s).filter(|s| *s > 0),
+                        log_dir: log_dir.is_dir().then_some(log_dir),
+                        name: c.name,
+                        usage,
+                    }
+                })
+                .collect();
+            SummaryPod {
+                namespace: ns.clone(),
+                name: name.clone(),
+                uid: uid.clone(),
+                start_time: p
+                    .status
+                    .start_time
+                    .as_ref()
+                    .map(rk_api_meta::Time::unix_seconds),
+                cgroup_rel_path: pod_cgroup_rel,
+                containers,
+                volumes: volume_dirs(&layout.pods_dir.join(uid).join("volumes")),
+            }
+        })
+        .collect()
+}
+
+/// The kubelet endpoint's `/stats/summary` source: [`summary_pods`] over the
+/// kubelet's own pods, collected fresh on every request by one long-lived
+/// [`SummaryCollector`] (which keeps the previous CPU readings for
+/// `usageNanoCores`).
+pub struct KubeletSummaryStats {
+    node: String,
+    mode: UsageMode,
+    lister: SyncPodLister,
+    layout: SummaryLayout,
+    collector: SummaryCollector,
+}
+
+impl core::fmt::Debug for KubeletSummaryStats {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KubeletSummaryStats")
+            .field("node", &self.node)
+            .field("mode", &self.mode)
+            .field("layout", &self.layout)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The first of `dirs` that exists (`statvfs` needs an existing path).
+fn first_existing(dirs: [PathBuf; 2]) -> Option<PathBuf> {
+    dirs.into_iter().find(|d| d.is_dir())
+}
+
+impl KubeletSummaryStats {
+    /// A source for `node` whose server keeps its state under `data_dir`
+    /// (node `fs`: the kubelet root `<data-dir>/kubelet`; `imageFs`:
+    /// `<data-dir>/images`; both fall back to `data_dir` itself).
+    #[must_use]
+    pub fn new(
+        node: impl Into<String>,
+        mode: UsageMode,
+        lister: SyncPodLister,
+        data_dir: &Path,
+        layout: SummaryLayout,
+    ) -> Self {
+        let mut paths = HostPaths::new(layout.cgroup_root.clone());
+        paths.node_fs = first_existing([data_dir.join("kubelet"), data_dir.to_path_buf()]);
+        paths.image_fs = first_existing([data_dir.join("images"), data_dir.to_path_buf()]);
+        Self {
+            node: node.into(),
+            mode,
+            lister,
+            layout,
+            collector: SummaryCollector::new(paths),
+        }
+    }
+}
+
+impl SummarySource for KubeletSummaryStats {
+    fn summary(&self, node_name: &str) -> Summary {
+        let pods = summary_pods(
+            &(self.lister)(),
+            &self.node,
+            &self.mode,
+            &self.layout,
+            unix_ms(),
+        );
+        self.collector.collect(node_name, &pods)
     }
 }
 

@@ -11,6 +11,8 @@
 //! * `/exec/...`, `/attach/...`, `/portForward/...` → HTTP-method verb (`get` for `GET`,
 //!   `create` for `POST`) on `nodes/proxy`
 //! * `/metrics/resource` → `get` on `nodes/metrics`
+//! * `/stats/summary` → HTTP-method verb (`get` for `GET`, `create` for `POST`) on
+//!   `nodes/stats`
 //! * `/healthz` → `get` on `nodes/healthz`, falling back to `get` on `nodes/proxy`
 
 use std::sync::Arc;
@@ -237,6 +239,7 @@ pub fn route_permission(route: &Route, method: &Method) -> RoutePermission {
     let verb = http_method_to_verb(method);
     let subresource = match route {
         Route::MetricsResource => SUBRESOURCE_METRICS,
+        Route::StatsSummary => SUBRESOURCE_STATS,
         Route::Healthz => SUBRESOURCE_HEALTHZ,
         Route::ContainerLogs(_) | Route::Exec(_) | Route::Attach(_) | Route::PortForward(_) => {
             SUBRESOURCE_PROXY
@@ -521,6 +524,82 @@ mod tests {
             &Method::GET,
             "node-1"
         ));
+    }
+
+    /// Upstream `pkg/kubelet/server/auth.go`: `/stats/*` is `nodes/stats`
+    /// (verb from the HTTP method), never `nodes/metrics` / `nodes/proxy`;
+    /// `/metrics/resource` stays `nodes/metrics`.
+    #[test]
+    fn stats_summary_requires_nodes_stats() {
+        let id = Identity::new("otel");
+        let stats_get = SubresourceAllow {
+            verb: "get",
+            subresource: SUBRESOURCE_STATS,
+            node: "node-1",
+        };
+        let route = Route::StatsSummary;
+        assert_eq!(
+            route_permission(&route, &Method::GET),
+            RoutePermission {
+                verb: "get",
+                subresource: SUBRESOURCE_STATS
+            }
+        );
+        assert_eq!(
+            route_permission(&route, &Method::POST),
+            RoutePermission {
+                verb: "create",
+                subresource: SUBRESOURCE_STATS
+            }
+        );
+        assert!(authorize_route(
+            &stats_get,
+            &id,
+            &route,
+            &Method::GET,
+            "node-1"
+        ));
+        // Another node's name, `POST` (`create`), and other endpoints are denied.
+        assert!(!authorize_route(
+            &stats_get,
+            &id,
+            &route,
+            &Method::GET,
+            "node-2"
+        ));
+        assert!(!authorize_route(
+            &stats_get,
+            &id,
+            &route,
+            &Method::POST,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &stats_get,
+            &id,
+            &Route::MetricsResource,
+            &Method::GET,
+            "node-1"
+        ));
+        assert!(!authorize_route(
+            &stats_get,
+            &id,
+            &Route::Healthz,
+            &Method::GET,
+            "node-1"
+        ));
+        // Neither `nodes/metrics` nor `nodes/proxy` grants `/stats/summary`.
+        for sub in [SUBRESOURCE_METRICS, SUBRESOURCE_PROXY, SUBRESOURCE_HEALTHZ] {
+            let other = SubresourceAllow {
+                verb: "get",
+                subresource: sub,
+                node: "node-1",
+            };
+            assert!(
+                !authorize_route(&other, &id, &route, &Method::GET, "node-1"),
+                "{sub}"
+            );
+        }
     }
 
     #[test]

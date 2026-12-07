@@ -205,7 +205,7 @@ fn parse_proc_meminfo_working_set(text: &str) -> io::Result<u64> {
     }
 }
 
-fn parse_kv_u64(text: &str, key: &str) -> Option<u64> {
+pub(crate) fn parse_kv_u64(text: &str, key: &str) -> Option<u64> {
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         if parts.next() == Some(key) {

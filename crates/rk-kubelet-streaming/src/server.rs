@@ -4,8 +4,8 @@
 //! There is no unauthenticated `:10255` read-only listener: every connection runs over
 //! TLS and every HTTP request passes [`KubeletAuthenticator`] (`401` on failure or
 //! anonymous identity) and [`KubeletAuthorizer`] (`403` on denial) before dispatching
-//! to `/containerLogs`, `/exec`, `/attach`, `/portForward`, `/metrics/resource`, or
-//! `/healthz`.
+//! to `/containerLogs`, `/exec`, `/attach`, `/portForward`, `/metrics/resource`,
+//! `/stats/summary`, or `/healthz`.
 
 use core::convert::Infallible;
 use std::collections::BTreeMap;
@@ -43,6 +43,13 @@ use crate::logs::{self, DEFAULT_FOLLOW_POLL, DEFAULT_MAX_TAIL_BYTES, LogOptions}
 use crate::portforward::{self, BackendDialer, NetnsDialer};
 use crate::route::{self, Query, Route};
 use crate::stats::{self, ResourceStatsSource, StaticStatsSource};
+use crate::summary::{self, Summary, SummaryOptions, SummarySource};
+
+/// Most `/stats/summary` collections running at once (each runs on a blocking
+/// thread; a request beyond this waits up to [`STATS_SUMMARY_TIMEOUT`]).
+pub const MAX_CONCURRENT_STATS_SUMMARY: usize = 4;
+/// Longest a `/stats/summary` request waits for its collection (`503` after).
+pub const STATS_SUMMARY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// TLS certificate, private key, and optional client CA bundle for the `:10250` server.
 #[derive(Debug)]
@@ -256,6 +263,8 @@ struct SharedState {
     backend: Arc<dyn StreamingBackend>,
     dialer: Arc<dyn NetnsDialer>,
     stats: Arc<dyn ResourceStatsSource>,
+    summary: Option<Arc<dyn SummarySource>>,
+    summary_permits: Arc<Semaphore>,
     limits: ServerLimits,
     websockets_enabled: bool,
     upgrade_observer: Option<UpgradeObserver>,
@@ -273,6 +282,7 @@ pub struct KubeletServer {
     backend: Arc<dyn StreamingBackend>,
     dialer: Option<Arc<dyn NetnsDialer>>,
     stats: Arc<dyn ResourceStatsSource>,
+    summary: Option<Arc<dyn SummarySource>>,
     limits: ServerLimits,
     websockets_enabled: bool,
     upgrade_observer: Option<UpgradeObserver>,
@@ -308,6 +318,7 @@ impl KubeletServer {
             backend,
             dialer: None,
             stats: Arc::new(StaticStatsSource::default()),
+            summary: None,
             limits: ServerLimits::default(),
             websockets_enabled: true,
             upgrade_observer: None,
@@ -326,6 +337,15 @@ impl KubeletServer {
     #[must_use]
     pub fn with_stats(mut self, stats: Arc<dyn ResourceStatsSource>) -> Self {
         self.stats = stats;
+        self
+    }
+
+    /// Supply the [`SummarySource`] backing `/stats/summary`. Without one,
+    /// `/stats/summary` is derived from the [`ResourceStatsSource`] snapshot
+    /// ([`Summary::from_snapshot`]: counters and working sets only).
+    #[must_use]
+    pub fn with_summary(mut self, summary: Arc<dyn SummarySource>) -> Self {
+        self.summary = Some(summary);
         self
     }
 
@@ -379,6 +399,8 @@ impl KubeletServer {
             backend: self.backend,
             dialer,
             stats: self.stats,
+            summary: self.summary,
+            summary_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_STATS_SUMMARY)),
             limits: self.limits,
             websockets_enabled: self.websockets_enabled,
             upgrade_observer: self.upgrade_observer,
@@ -586,6 +608,9 @@ async fn handle_request(
     match route {
         Route::Healthz => body::text(StatusCode::OK, "ok"),
         Route::MetricsResource => handle_metrics_resource(state).await,
+        Route::StatsSummary => {
+            handle_stats_summary(state, SummaryOptions::from_query(&query)).await
+        }
         Route::ContainerLogs(mut target) => {
             if let Some(val) = req.headers().get("x-rustkube-pod-uid") {
                 let Ok(uid) = val.to_str() else {
@@ -641,6 +666,47 @@ async fn handle_metrics_resource(state: Arc<SharedState>) -> Response<ResBody> {
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("stats task failed: {e}\n"),
         ),
+    }
+}
+
+/// `/stats/summary`: one collection on a blocking thread, at most
+/// [`MAX_CONCURRENT_STATS_SUMMARY`] at once (the permit is held until the
+/// collection ends, even past the timeout, so a stuck filesystem cannot pile up
+/// blocking threads), answered within [`STATS_SUMMARY_TIMEOUT`] or `503`.
+async fn handle_stats_summary(state: Arc<SharedState>, opts: SummaryOptions) -> Response<ResBody> {
+    let unavailable = || {
+        body::text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "stats summary collection timed out\n",
+        )
+    };
+    let deadline = tokio::time::Instant::now() + STATS_SUMMARY_TIMEOUT;
+    let Ok(Ok(permit)) =
+        tokio::time::timeout_at(deadline, Arc::clone(&state.summary_permits).acquire_owned()).await
+    else {
+        return unavailable();
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let s = match &state.summary {
+            Some(src) => src.summary(&state.node_name),
+            None => Summary::from_snapshot(
+                &state.node_name,
+                &state.stats.snapshot(),
+                summary::unix_now(),
+            ),
+        };
+        let mut out = String::new();
+        summary::encode_summary(&s, opts, &mut out);
+        out
+    });
+    match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(json)) => body::bytes_with_type(StatusCode::OK, "application/json", json),
+        Ok(Err(e)) => body::text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("stats summary task failed: {e}\n"),
+        ),
+        Err(_elapsed) => unavailable(),
     }
 }
 

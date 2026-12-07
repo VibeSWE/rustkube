@@ -31,6 +31,8 @@ pub enum Route {
     PortForward(PodRef),
     /// `/metrics/resource`.
     MetricsResource,
+    /// `/stats/summary` (upstream `stats/v1alpha1` `Summary`; `GET` or `POST`).
+    StatsSummary,
     /// `/healthz`.
     Healthz,
 }
@@ -69,7 +71,10 @@ impl Route {
     #[must_use]
     pub const fn methods(&self) -> AllowedMethods {
         match self {
-            Self::Exec(_) | Self::Attach(_) | Self::PortForward(_) => AllowedMethods::GetOrPost,
+            // Upstream registers `/stats/summary` for both `GET` and `POST`.
+            Self::Exec(_) | Self::Attach(_) | Self::PortForward(_) | Self::StatsSummary => {
+                AllowedMethods::GetOrPost
+            }
             Self::ContainerLogs(_) | Self::MetricsResource | Self::Healthz => AllowedMethods::Get,
         }
     }
@@ -223,6 +228,7 @@ pub fn parse_route(path: &str) -> Result<Route, RouteError> {
     match *segs {
         ["healthz"] => Ok(Route::Healthz),
         ["metrics", "resource"] => Ok(Route::MetricsResource),
+        ["stats", "summary"] => Ok(Route::StatsSummary),
         ["containerLogs", ns, pod, c] => container_ref(ns, pod, None, c).map(Route::ContainerLogs),
         ["exec", ns, pod, c] => container_ref(ns, pod, None, c).map(Route::Exec),
         ["exec", ns, pod, uid, c] => container_ref(ns, pod, Some(uid), c).map(Route::Exec),
@@ -456,7 +462,17 @@ mod tests {
                 "{bad}"
             );
         }
-        assert_eq!(parse_route("/stats/summary"), Err(RouteError::NotFound));
+        let r = parse_route("/stats/summary").unwrap();
+        assert_eq!(r, Route::StatsSummary);
+        assert_eq!(r.methods(), AllowedMethods::GetOrPost);
+        assert!(!r.is_streaming());
+        assert_eq!(parse_route("/stats"), Err(RouteError::NotFound));
+        assert_eq!(parse_route("/stats/container"), Err(RouteError::NotFound));
+        assert_eq!(parse_route("/metrics/cadvisor"), Err(RouteError::NotFound));
+        assert!(matches!(
+            parse_route("/stats/../summary"),
+            Err(RouteError::Invalid(_))
+        ));
         assert_eq!(parse_route("/a/b/c/d/e/f/g"), Err(RouteError::NotFound));
         assert!(parse_route(&"/x".repeat(600)).is_err());
     }

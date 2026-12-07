@@ -79,6 +79,7 @@ mod cri_gate;
 mod rbac_migration;
 mod served_r2;
 mod served_surface;
+mod stats_summary;
 mod workloads;
 
 macro_rules! test_obj {

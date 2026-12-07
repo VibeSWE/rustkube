@@ -35,7 +35,7 @@ use rk_authz::{Authorizer, AuthorizerChain, Decision, PrivilegedGroups};
 use rk_client_api::Identity;
 use rk_kubelet_streaming::auth::{
     AuthzAdapter, AuthzAttrs, ChainAuthenticator, KubeletAuthorizer, SUBRESOURCE_HEALTHZ,
-    SUBRESOURCE_LOG, SUBRESOURCE_METRICS, SUBRESOURCE_PROXY,
+    SUBRESOURCE_LOG, SUBRESOURCE_METRICS, SUBRESOURCE_PROXY, SUBRESOURCE_STATS,
 };
 use rk_kubelet_streaming::backend::{
     AttemptState, BoxFuture, ConfinedLogTarget, ContainerLogState, ContainerLogStatus,
@@ -45,6 +45,9 @@ use rk_kubelet_streaming::backend::{
 use rk_kubelet_streaming::portforward::{NetnsDialer, NetnsPathDialer};
 use rk_kubelet_streaming::scm::{HelperHandler, HelperServer, ScmBackend, Spawned, dial_in_netns};
 use rk_kubelet_streaming::stats::{CgroupV2StatsSource, ContainerCgroupEntry, PodCgroupEntry};
+use rk_kubelet_streaming::summary::{
+    ContainerUsage, HostPaths, StaticInventorySummary, SummaryContainer, SummaryPod,
+};
 use rk_kubelet_streaming::{
     BackendError, ContainerRef, KubeletServer, PodRef, ProcessStdio, ServerHandle, ServerLimits,
     StreamRequest, TlsMaterial,
@@ -80,6 +83,7 @@ struct TestPki {
     proxy_get_client: SignedCertificate,
     proxy_create_client: SignedCertificate,
     nobody_client: SignedCertificate,
+    stats_reader_client: SignedCertificate,
     sa_authn: Arc<ServiceAccountTokenAuthenticator>,
     bound_store: Arc<InMemoryBoundObjectStore>,
     metrics_reader_jwt: String,
@@ -120,6 +124,9 @@ impl TestPki {
         let nobody_client = ca
             .sign_leaf(&LeafCertSpec::client("nobody", vec![]), &clock)
             .unwrap();
+        let stats_reader_client = ca
+            .sign_leaf(&LeafCertSpec::client("stats-reader", vec![]), &clock)
+            .unwrap();
 
         let signing_key = SigningKey::generate().unwrap();
         let ring = Arc::new(SigningKeyRing::new(signing_key));
@@ -156,6 +163,7 @@ impl TestPki {
             proxy_get_client,
             proxy_create_client,
             nobody_client,
+            stats_reader_client,
             sa_authn,
             bound_store,
             metrics_reader_jwt: issued.token,
@@ -225,6 +233,7 @@ impl Authorizer for TestPolicyAuthorizer {
             | ("log-only", "get", SUBRESOURCE_LOG)
             | ("proxy-get", "get", SUBRESOURCE_PROXY)
             | ("proxy-create", "create", SUBRESOURCE_PROXY)
+            | ("stats-reader", "get", SUBRESOURCE_STATS)
             | ("system:serviceaccount:monitoring:metrics-reader", "get", SUBRESOURCE_METRICS) => {
                 Decision::Allow
             }
@@ -3199,6 +3208,199 @@ async fn metrics_resource_prometheus_cgroup_v2_and_scrape_error() {
     assert!(text.contains("scrape_error 1\n"), "got:\n{text}");
 
     rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 6. /stats/summary: stats/v1alpha1 JSON, `nodes/stats` authorization
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_summary_json_and_nodes_stats_authz() {
+    let rig = TestRig::start(ServerLimits::default()).await;
+    let stats = Some(&rig.pki.stats_reader_client);
+
+    // `get nodes/stats` -> 200 `application/json`, upstream field names.
+    let (status, headers, body) = rig
+        .request(stats, Method::GET, "/stats/summary", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(CONTENT_TYPE).unwrap(), "application/json");
+    let text = std::str::from_utf8(&body).unwrap();
+    for needle in [
+        "{\"node\":{\"nodeName\":\"worker-node-1\",\"startTime\":null,\"cpu\":{\"time\":",
+        "\"usageCoreNanoSeconds\":12500000000}",
+        "\"workingSetBytes\":150000000",
+        "\"podRef\":{\"name\":\"web-0\",\"namespace\":\"default\",\"uid\":\"\"}",
+        "{\"name\":\"nginx\",\"startTime\":\"2024-03-09T16:00:00Z\",\"cpu\":{\"time\":",
+        "\"usageCoreNanoSeconds\":1500000000}",
+        "{\"name\":\"sidecar\",\"startTime\":\"2024-03-09T16:00:10Z\"",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in {text}");
+    }
+    assert!(text.ends_with("}]}"), "{text}");
+    let (status, _, body) = rig
+        .request(
+            stats,
+            Method::GET,
+            "/stats/summary?only_cpu_and_memory=true",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("\"workingSetBytes\"")
+    );
+
+    // Unauthenticated -> 401; `nodes/metrics` / `nodes/proxy` / nobody -> 403;
+    // `POST` is `create nodes/stats` -> 403 for a `get`-only caller.
+    let (status, _, _) = rig.request(None, Method::GET, "/stats/summary", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = rig
+        .request(None, Method::GET, "/stats/summary", Some("not-a-jwt"))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = rig
+        .request(
+            None,
+            Method::GET,
+            "/stats/summary",
+            Some(&rig.pki.metrics_reader_jwt),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "nodes/metrics is not nodes/stats"
+    );
+    for client in [&rig.pki.proxy_get_client, &rig.pki.nobody_client] {
+        let (status, _, _) = rig
+            .request(Some(client), Method::GET, "/stats/summary", None)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _, _) = rig
+        .request(stats, Method::POST, "/stats/summary", None)
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "POST needs create nodes/stats"
+    );
+    let (status, _, _) = rig
+        .request(stats, Method::GET, "/metrics/resource", None)
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "nodes/stats is not nodes/metrics"
+    );
+    // `system:masters`: GET and POST (upstream serves both); PUT is 405.
+    let admin = Some(&rig.pki.admin_client);
+    let (status, _, _) = rig
+        .request(admin, Method::POST, "/stats/summary", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = rig
+        .request(admin, Method::PUT, "/stats/summary", None)
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    // `/metrics/resource` is unchanged for its own reader.
+    let (status, _, _) = rig
+        .request(
+            None,
+            Method::GET,
+            "/metrics/resource",
+            Some(&rig.pki.metrics_reader_jwt),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    rig.handle.shutdown().await;
+}
+
+/// A configured [`SummarySource`] replaces the snapshot-derived summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_summary_uses_the_configured_source() {
+    let pki = TestPki::new();
+    let dir = tempfile::tempdir().unwrap();
+    let cg = dir.path().join("cg");
+    std::fs::create_dir_all(cg.join("pod-x/app")).unwrap();
+    std::fs::write(cg.join("cpu.stat"), "usage_usec 7000000\n").unwrap();
+    std::fs::write(cg.join("pod-x/app/cpu.stat"), "usage_usec 3000000\n").unwrap();
+    std::fs::write(cg.join("pod-x/app/memory.current"), "4096\n").unwrap();
+    std::fs::write(
+        cg.join("pod-x/app/memory.stat"),
+        "anon 1024\ninactive_file 96\n",
+    )
+    .unwrap();
+    let mut paths = HostPaths::new(&cg);
+    paths.proc_root = dir.path().join("proc");
+    paths.node_fs = Some(dir.path().to_path_buf());
+    let source = StaticInventorySummary::new(
+        paths,
+        vec![SummaryPod {
+            namespace: "apps".into(),
+            name: "x".into(),
+            uid: "0f-1".into(),
+            start_time: Some(1_710_000_000),
+            cgroup_rel_path: None,
+            containers: vec![SummaryContainer {
+                name: "app".into(),
+                start_time: Some(1_710_000_001),
+                usage: ContainerUsage::Cgroup(PathBuf::from("pod-x/app")),
+                log_dir: None,
+            }],
+            volumes: Vec::new(),
+        }],
+    );
+    let sock = dir.path().join("helper.sock");
+    let backend = Arc::new(ScmBackend::new(
+        &sock,
+        dir.path(),
+        Arc::new(InMemoryLogResolver::new()),
+    ));
+    let handle = KubeletServer::new(
+        NODE_NAME,
+        pki.tls_material(),
+        pki.authenticator(),
+        test_authorizer(),
+        backend,
+    )
+    .unwrap()
+    .with_summary(Arc::new(source))
+    .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    .await
+    .unwrap();
+    let tcp = TcpStream::connect(handle.local_addr()).await.unwrap();
+    let tls = pki
+        .tls_connector(Some(&pki.stats_reader_client))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .uri("/stats/summary")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&body).unwrap();
+    for needle in [
+        "\"usageCoreNanoSeconds\":7000000000}",
+        "\"podRef\":{\"name\":\"x\",\"namespace\":\"apps\",\"uid\":\"0f-1\"},\"startTime\":\"2024-03-09T16:00:00Z\"",
+        "\"workingSetBytes\":4000,\"rssBytes\":1024",
+        "\"fs\":{\"time\":",
+        "\"ephemeral-storage\":{\"time\":",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in {text}");
+    }
+    handle.shutdown().await;
 }
 
 // Keep unused-import lints clean on helper types we expose.
