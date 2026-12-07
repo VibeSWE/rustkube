@@ -2530,12 +2530,25 @@ async fn pod_service_and_node_proxy_strip_credentials() {
     assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(body.as_ref(), b"ok");
 
-    // Encoded separators, bad ids, unknown targets.
-    for (path, want) in [
-        (
+    // Encoded slashes follow Go `URL.Path` decoding + dot-cleaning before
+    // forwarding the fresh backend URL (`/a/../b` -> `/b`, never climbing above `/`).
+    let (code, _, body) = rig
+        .call(
+            Some("proxier"),
+            "GET",
             "/api/v1/namespaces/default/pods/webapp/proxy/a%2f..%2fb",
-            400,
-        ),
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let cleaned_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cleaned_json["target"], "/b");
+
+    // Malformed escapes, encoded control bytes, bad ids, unknown targets.
+    for (path, want) in [
+        ("/api/v1/namespaces/default/pods/webapp/proxy/a%zzb", 400),
+        ("/api/v1/namespaces/default/pods/webapp/proxy/a%00b", 400),
         ("/api/v1/namespaces/default/pods/ftp:webapp:80/proxy/", 400),
         // Upstream service/storage.go:415 reads Service only for numeric ports;
         // omitted/non-numeric port on missing Service falls through to slices -> 503.
@@ -6203,12 +6216,14 @@ async fn connect_admission_normalizes_percent_encoded_unreserved_proxy_paths() {
     );
 }
 
-/// R8 #2: CONNECT admission evaluates the Go-decoded `URL.Path` (decoding
-/// `%3A` -> `:` and other percent-escapes, not only unreserved chars), while
-/// forwarding the backend wire bytes unchanged. Literal `/reports/v1:summary`
-/// and escaped `/reports/v1%3Asummary` produce the exact same admission object,
-/// and when a validator denies `/reports/v1:summary`, both return 403 and the
-/// backend request counter stays 0.
+/// R8/R9 #2: CONNECT admission evaluates the Go-decoded `URL.Path` (decoding
+/// `%3A` -> `:` and other percent-escapes), and outbound forwarding derives a
+/// fresh backend URL from the admitted path via Go-compatible path escaping
+/// (upstream `upgradeaware.go:243`, never copying `RawPath`). Literal
+/// `/reports/v1:summary` and escaped `/reports/v1%3Asummary` produce both the
+/// exact same admission object and the exact same upstream wire target
+/// `/reports/v1:summary`; when a validator denies `/reports/v1:summary`, both
+/// return 403 and the backend request counter stays 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_admission_decodes_colon_escaped_proxy_path_like_go_url_path() {
     let hits = Arc::new(AtomicUsize::new(0));
@@ -6224,14 +6239,15 @@ async fn connect_admission_decodes_colon_escaped_proxy_path_like_go_url_path() {
                     async move {
                         hits_bg.fetch_add(1, Ordering::SeqCst);
                         let raw_target = req.uri().path().to_owned();
-                        // Simulate a Go `net/http` backend routing on decoded `URL.Path`.
-                        let decoded = raw_target.replace("%3A", ":").replace("%3a", ":");
-                        let (status, body) = if decoded == "/reports/v1:summary" {
+                        // Match strictly on the exact upstream wire target (like
+                        // Gorilla mux `UseEncodedPath`), so any discrepancy
+                        // between literal `:` and `%3A` fails to route to the
+                        // same handler.
+                        let (status, body) = if raw_target == "/reports/v1:summary" {
                             (
                                 StatusCode::OK,
                                 json!({
                                     "handler": "v1-summary",
-                                    "decoded": decoded,
                                     "raw_target": raw_target,
                                 }),
                             )
@@ -6271,8 +6287,8 @@ async fn connect_admission_decodes_colon_escaped_proxy_path_like_go_url_path() {
     .await;
 
     // 1. Allowed pod: literal and `%3A`-escaped GET produce identical admission
-    //    objects (`/reports/v1:summary`), both reach the handler, and the
-    //    escaped wire bytes forwarded to the backend stay unchanged.
+    //    objects (`/reports/v1:summary`), identical upstream wire targets
+    //    (`/reports/v1:summary`), and hit the same handler.
     rig.connects.lock().unwrap().clear();
     let (c1, _, b1) = rig
         .call(
@@ -6299,7 +6315,7 @@ async fn connect_admission_decodes_colon_escaped_proxy_path_like_go_url_path() {
     assert_eq!(j1["handler"], "v1-summary");
     assert_eq!(j2["handler"], "v1-summary");
     assert_eq!(j1["raw_target"], "/reports/v1:summary");
-    assert_eq!(j2["raw_target"], "/reports/v1%3Asummary");
+    assert_eq!(j2["raw_target"], "/reports/v1:summary");
     let seen_allow: Vec<String> = rig
         .connects
         .lock()
