@@ -215,7 +215,8 @@ def read_checkpoint(path: pathlib.Path) -> Checkpoint:
     if crc != crc32c(raw[:-4]):
         raise FormatError(f"{path.name}: checkpoint CRC mismatch")
     version, flags = struct.unpack_from("<HH", raw, 4)
-    if version not in CHECKPOINT_VERSIONS or flags != 0:
+    # v2 flags bit 0 = CHECKPOINT_FLAG_TTLS (bounded TTL table suffix).
+    if version not in CHECKPOINT_VERSIONS or (flags != 0 and not (version == 2 and flags == 1)):
         raise FormatError(f"{path.name}: checkpoint version {version} flags {flags:#x}")
     term, applied, cur, compacted, count = struct.unpack_from("<QQQQQ", raw, 8)
     index = int(m.group(1))

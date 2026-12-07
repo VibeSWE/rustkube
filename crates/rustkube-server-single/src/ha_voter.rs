@@ -120,6 +120,9 @@ pub struct HaVoterConfig {
     pub write_timeout: Duration,
     /// `--fault-wal-stall-file`: see the module docs.
     pub fault_wal_stall_file: Option<PathBuf>,
+    /// Fallback TTL in seconds for legacy v2 snapshots and pre-upgrade Events
+    /// (`0` disables fallback seeding, matching `--event-ttl=0`).
+    pub legacy_event_ttl_secs: u32,
 }
 
 impl Default for HaVoterConfig {
@@ -140,6 +143,7 @@ impl Default for HaVoterConfig {
             tick: Duration::from_millis(100),
             write_timeout: Duration::from_secs(5),
             fault_wal_stall_file: None,
+            legacy_event_ttl_secs: 0,
         }
     }
 }
@@ -638,6 +642,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     let cluster_id = cfg.cluster_id();
     let mut ha = HaConfig::new(cluster_id, cfg.node_id, &cfg.voters());
     ha.node.seed = election_seed(cluster_id, cfg.node_id);
+    ha.legacy_event_ttl_secs = cfg.legacy_event_ttl_secs;
     let mut store_cfg = HaStoreConfig::new(ha);
     store_cfg.tick = cfg.tick;
     store_cfg.read_consistency = ReadConsistency::Linearizable;
