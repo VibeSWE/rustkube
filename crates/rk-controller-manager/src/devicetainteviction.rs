@@ -338,15 +338,21 @@ pub fn rule_condition(effect: &str, generation: i64, counts: &RuleCounts) -> Con
             if counts.pending_pods > 0 {
                 c.reason = "PodsPendingEviction".to_owned();
                 c.status = "True".to_owned();
-                c.message = if counts.pending_pods == 1 {
-                    "1 pod needs to be evicted in ".to_owned()
+                let pods_word = if counts.pending_pods == 1 {
+                    "pod needs"
                 } else {
-                    format!("{} pods need to be evicted in ", counts.pending_pods)
+                    "pods need"
                 };
-                c.message += &if counts.pending_namespaces == 1 {
-                    "1 namespace.".to_owned()
+                c.message = if counts.pending_namespaces == 1 {
+                    format!(
+                        "{} {pods_word} to be evicted in 1 namespace.",
+                        counts.pending_pods
+                    )
                 } else {
-                    format!("{} different namespaces.", counts.pending_namespaces)
+                    format!(
+                        "{} {pods_word} to be evicted in {} different namespaces.",
+                        counts.pending_pods, counts.pending_namespaces
+                    )
                 };
             } else if counts.evicted_pods > 0 {
                 c.reason = "Completed".to_owned();
