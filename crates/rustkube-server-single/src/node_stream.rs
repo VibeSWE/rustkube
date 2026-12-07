@@ -1686,6 +1686,7 @@ mod tests {
                     namespace: ns.to_owned(),
                     hostname: name.to_owned(),
                     share_pid: false,
+                    host_network: false,
                     user_ns: None,
                 },
                 state: SandboxState::Ready,
