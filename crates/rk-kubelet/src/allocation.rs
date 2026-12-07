@@ -2617,7 +2617,7 @@ mod tests {
                     ["R", _uid, cr, cl, mr, ml] => {
                         let _ = (decode_q(cr)?, decode_q(cl)?, decode_q(mr)?, decode_q(ml)?);
                     }
-                    ["D", _uid, _name] | ["DP", _uid] | ["K", _uid, _name, _old_id] => {}
+                    ["D", _, _] | ["DP", _] | ["K", _, _, _] => {}
                     _ => return None,
                 }
             }
