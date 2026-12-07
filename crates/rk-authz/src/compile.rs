@@ -186,6 +186,18 @@ impl RbacObjectCache {
         self.cluster_role_bindings.remove(name)
     }
 
+    /// `true` if `ClusterRole/<name>` is present in the cache.
+    #[must_use]
+    pub fn contains_cluster_role(&self, name: &str) -> bool {
+        self.cluster_roles.contains_key(name)
+    }
+
+    /// `true` if `ClusterRoleBinding/<name>` is present in the cache.
+    #[must_use]
+    pub fn contains_cluster_role_binding(&self, name: &str) -> bool {
+        self.cluster_role_bindings.contains_key(name)
+    }
+
     /// Adds or replaces a `Role`.
     pub fn upsert_role(&mut self, r: Role) {
         let key = (r.metadata.namespace.clone(), r.metadata.name.clone());

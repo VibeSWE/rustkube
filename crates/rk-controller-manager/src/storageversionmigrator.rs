@@ -32,8 +32,8 @@
 use rk_api_meta::{Condition, ListOptions, Time};
 use rk_api_storagemigration::StorageVersionMigration;
 use rk_client_api::{
-    ClientError, CollectionRef, GetOptions, GroupVersionResource, ObjectRef, PatchBody,
-    PatchOptions, ResourceObject, RkClient, UpdateOptions,
+    ClientError, CollectionRef, GroupVersionResource, ObjectRef, PatchBody, PatchOptions,
+    ResourceObject, RkClient, UpdateOptions,
 };
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -391,20 +391,32 @@ where
     }
 
     /// The migration `name` as stored now; `Ok(None)` when it is gone.
+    ///
+    /// Uses a name-filtered `list` rather than `get` so the controller stays
+    /// strictly inside upstream's 4-rule `storage-version-migrator-controller`
+    /// role (`list */*`, never requiring `get storageversionmigrations`).
     async fn fetch(&self, name: &str) -> Result<Option<SvmObj>, ControllerError> {
-        let target = ObjectRef::cluster(SvmObj::gvr(), name);
-        match self
+        let opts = ListOptions {
+            field_selector: format!("metadata.name={name}"),
+            ..ListOptions::default()
+        };
+        let list = self
             .ctx
             .client
-            .get(&self.ctx.request, &target, &GetOptions::default())
+            .list(
+                &self.ctx.request,
+                &CollectionRef::cluster(SvmObj::gvr()),
+                &opts,
+            )
             .await
-        {
-            Ok(raw) => SvmObj::decode(&raw.body)
-                .map(Some)
-                .map_err(ControllerError::from),
-            Err(e) if e.is_not_found() => Ok(None),
-            Err(e) => Err(ControllerError::from(e)),
+            .map_err(ControllerError::from)?;
+        for item in &list.items {
+            let obj = SvmObj::decode(&item.body).map_err(ControllerError::from)?;
+            if obj.metadata.name == name {
+                return Ok(Some(obj));
+            }
         }
+        Ok(None)
     }
 
     /// Writes `svm`'s status; `Ok(None)` when the migration is gone.

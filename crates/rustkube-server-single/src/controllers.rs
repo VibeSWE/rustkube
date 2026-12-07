@@ -62,7 +62,7 @@ use rk_api_resource::{DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, Res
 use rk_authz::aggregation::{AGGREGATION_FIELD_MANAGER, AggregationSync, sync_cluster_role};
 use rk_authz::{RbacObjectCache, SnapshotStore};
 use rk_client_api::{
-    ClientError, CreateOptions, GetOptions, NamespaceScope, PatchBody, PatchOptions,
+    ClientError, CreateOptions, GetOptions, Identity, NamespaceScope, PatchBody, PatchOptions,
     RequestContext, RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER, UpdateOptions,
 };
 use rk_controller_manager::workloads::common::{
@@ -1698,6 +1698,12 @@ where
 {
     let ctx = RequestContext::new(resourceclaim_controller_identity())
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
+    // Upstream `kube-controller-manager` watches `ResourceClaimTemplate`s
+    // through its shared informer factory (`system:kube-controller-manager`'s
+    // `list, watch */*` grant), keeping `resource-claim-controller`'s own
+    // ClusterRole strictly free of `resourceclaimtemplates` rules.
+    let shared_informer_ctx = RequestContext::new(Identity::kube_controller_manager())
+        .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
         InformerConfig::new().with_request_context(ctx.clone()),
@@ -1705,7 +1711,9 @@ where
     let (Ok(pods), Ok(claims), Ok(templates)) = (
         factory.informer::<Kube<Pod>>(),
         factory.informer::<Kube<ResourceClaim>>(),
-        factory.informer::<Kube<ResourceClaimTemplate>>(),
+        factory.informer_with::<Kube<ResourceClaimTemplate>>(
+            InformerConfig::new().with_request_context(shared_informer_ctx),
+        ),
     ) else {
         return;
     };

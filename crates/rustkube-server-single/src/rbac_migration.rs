@@ -745,29 +745,87 @@ async fn load_and_expire_private_id_preserved_legacy_roles<C: RkClient, S: KvSto
     }
 }
 
+/// Returns `true` iff `existing_rules` grants every `(verb, apiGroup, resource)`
+/// permission required by `desired_rules` (rules narrowed by `resourceNames` do
+/// not satisfy an unconstrained desired rule).
+fn rules_cover_desired(existing_rules: &[PolicyRule], desired_rules: &[PolicyRule]) -> bool {
+    let covers_triple = |verb: &str, group: &str, resource: &str| {
+        existing_rules.iter().any(|r| {
+            r.resource_names.is_empty()
+                && r.verbs.iter().flatten().any(|v| v == "*" || v == verb)
+                && r.api_groups.iter().any(|g| g == "*" || g == group)
+                && r.resources.iter().any(|x| x == "*" || x == resource)
+        })
+    };
+    desired_rules.iter().all(|req| {
+        req.verbs.iter().flatten().all(|verb| {
+            req.api_groups.iter().all(|group| {
+                req.resources
+                    .iter()
+                    .all(|resource| covers_triple(verb, group, resource))
+            })
+        })
+    })
+}
+
+/// Returns `true` iff an observed legacy `(ClusterRole, ClusterRoleBinding)`
+/// pair still binds the legacy controller user (or upstream's replacement
+/// ServiceAccount binding) to the legacy role AND that role still grants every
+/// permission of `pair.desired_role`.
+///
+/// Prevents V14 from re-granting permissions that an operator revoked (e.g.
+/// emptying `subjects: []`, removing the legacy `User`, repointing `roleRef`,
+/// deleting one side, or narrowing `rules`).
+fn legacy_pair_still_grants_desired(
+    existing_role: Option<&ClusterRole>,
+    existing_binding: Option<&ClusterRoleBinding>,
+    binding_is_exact_upstream: bool,
+    pair: &V6ControllerPair<'_>,
+) -> bool {
+    let (Some(role), Some(binding)) = (existing_role, existing_binding) else {
+        return false;
+    };
+    if binding.role_ref != pair.legacy_binding.role_ref {
+        return false;
+    }
+    let binds_controller = binding_is_exact_upstream
+        || pair
+            .legacy_binding
+            .subjects
+            .first()
+            .is_some_and(|legacy_subj| binding.subjects.iter().any(|s| s == legacy_subj));
+    if !binds_controller {
+        return false;
+    }
+    let desired_rules = pair.desired_role.rules.as_deref().unwrap_or(&[]);
+    let existing_rules = role.rules.as_deref().unwrap_or(&[]);
+    rules_cover_desired(existing_rules, desired_rules)
+}
+
 /// Migrates one wave5 V6 `User`-bound `system:controller:*` identity to its
 /// private `system:rk-*` counterpart.
 ///
-/// Unlike legacy `node-controller`/`serviceaccount-controller`, wave5 V6's
-/// `ClusterRole` rules already match upstream v1.37.3 verbatim — only the
-/// `ClusterRoleBinding` differs (`User` vs upstream `ServiceAccount`).
-/// Therefore:
 /// - **Customised V6 pair** (`role_is_custom || binding_is_custom`): leave BOTH
 ///   legacy objects untouched (`PreservedCustom` -> persisted skip set for
-///   Wave 6) AND still install/verify the private `system:rk-*` pair so the
-///   in-process controller continues operating with no 403.
+///   Wave 6). Install/verify the private `system:rk-*` pair ONLY if the
+///   observed legacy pair still grants `desired_role` to the controller —
+///   never re-granting an operator-revoked (`subjects: []`) or narrowed role.
 /// - **Exact untouched V6 pair** (`role_is_exact_v6 && binding_is_exact_v6`):
 ///   verify/install the exact private `system:rk-*` pair first, then atomically
 ///   delete BOTH legacy objects in one `ExpectRev::Exact` `BatchTxnRequest`
 ///   via [`delete_observed_legacy_pair_atomic`] (re-reading and reclassifying
 ///   on conflict; emitting attributed `delete` audit events only on commit).
-/// - **Already-upstream pair** (`role_is_exact_v6 && binding_is_exact_upstream`,
-///   e.g. fresh bootstrap where Wave 2/3 created upstream defaults): leave
-///   upstream untouched and verify/install the exact private `system:rk-*` pair.
+/// - **Already-upstream pair** (`(role_is_exact_v6 || role_is_exact_upstream)
+///   && binding_is_exact_upstream`, e.g. fresh bootstrap where Wave 2/3 created
+///   upstream defaults): leave upstream untouched and verify/install the exact
+///   private `system:rk-*` pair.
 /// - **Dangling V6 binding** (`!role_is_exact_v6 && binding_is_exact_v6`):
-///   never bind to a missing source role (`DestinationConflict`).
+///   source role is missing, so never create a private binding whose effect
+///   exceeds the deleted source AND never let Wave 6 recreate the deleted
+///   upstream role under the dangling legacy `User` binding; log a warning and
+///   preserve (`PreservedCustom`) so V14 commits cleanly without stalling HA.
 /// - **Operator-deleted V6 binding/pair** (`existing_binding.is_none()`, or
-///   post-delete crash recovery before V9 marker commit): leave any existing
+///   post-delete crash recovery before V14 marker commit): leave any existing
 ///   private pair intact and do not resurrect an operator-revoked grant.
 struct V6ControllerPair<'a> {
     legacy: &'a str,
@@ -810,10 +868,16 @@ async fn migrate_v6_private_controller_pair<C: RkClient, S: KvStore + 'static>(
             .is_some_and(|_| !binding_is_exact_v6 && !binding_is_exact_upstream);
 
         if role_is_custom || binding_is_custom {
-            // Customized V6 pair: preserve both legacy objects untouched AND
-            // ensure the private `system:rk-*` pair so the in-process
-            // controller continues operating with no 403.
-            if ensure_exact_role_and_binding_pair(
+            // Customized V6 pair: preserve both legacy objects untouched.
+            // Ensure the private `system:rk-*` pair ONLY when the legacy pair
+            // still grants `desired_role` to the controller (never re-granting
+            // an operator-revoked empty-subjects binding or narrowed role).
+            if legacy_pair_still_grants_desired(
+                existing_role.as_ref(),
+                existing_binding.as_ref(),
+                binding_is_exact_upstream,
+                pair,
+            ) && ensure_exact_role_and_binding_pair(
                 client,
                 ctx,
                 pair.desired_role,
@@ -876,12 +940,24 @@ async fn migrate_v6_private_controller_pair<C: RkClient, S: KvStore + 'static>(
 
         if !role_is_exact_v6 && binding_is_exact_v6 {
             // Legacy source role missing while legacy V6 User binding remains:
-            // never create a private binding whose effect exceeds the source.
-            return Ok(LegacyPairDecision::DestinationConflict);
+            // never create a private binding whose effect exceeds the deleted
+            // source, and never let Wave 6 recreate the deleted upstream role
+            // under the dangling legacy User binding. Preserve it as skipped and
+            // warn so V14 commits cleanly without stalling HA; deleting the
+            // dangling binding expires the skip entry on the next restart.
+            crate::log::warn(
+                "rbac-migration",
+                "dangling_legacy_binding",
+                format!(
+                    "ClusterRoleBinding/{legacy} references missing ClusterRole/{legacy}; \
+                     skipping private controller migration and upstream reconciliation until resolved"
+                ),
+            );
+            return Ok(LegacyPairDecision::PreservedCustom);
         }
 
-        // Remaining cases: operator deleted the V6 binding/pair before V9 (or
-        // crash recovery right after V9 created the private pair and deleted
+        // Remaining cases: operator deleted the V6 binding/pair before V14 (or
+        // crash recovery right after V14 created the private pair and deleted
         // the legacy V6 pair). Leave the private pair as-is without resurrecting
         // an operator-revoked grant.
         return Ok(LegacyPairDecision::Migrated);
@@ -889,10 +965,54 @@ async fn migrate_v6_private_controller_pair<C: RkClient, S: KvStore + 'static>(
     Ok(LegacyPairDecision::DestinationConflict)
 }
 
+/// Result of [`run`]: Wave 6 skip names plus an optional deferred V14 marker
+/// commit that [`crate::bootstrap`] finalizes ONLY AFTER Wave 6 stock-binding
+/// reconciliation succeeds.
+pub(crate) struct RunOutcome {
+    pub(crate) skip_wave6: BTreeSet<String>,
+    pub(crate) pending_private_id_commit: Option<PendingPrivateIdCommit>,
+}
+
+/// Deferred CAS commit for the final private-identity migration row (V14),
+/// held until Wave 6 completes so a leader crash before Wave 6 cannot leave
+/// V14 committed with missing stock controller bindings.
+pub(crate) struct PendingPrivateIdCommit {
+    expected_rev: Option<Revision>,
+    marker: &'static [u8],
+    preserved_custom: BTreeSet<String>,
+}
+
+/// Commits the deferred V14 marker atomically with its preserved-legacy skip
+/// set after Wave 6 finishes. If a concurrent leader already advanced the
+/// marker to or past `pending.marker`, succeeds without overwriting.
+pub(crate) async fn commit_private_id_marker<S: KvStore>(
+    store: &S,
+    pending: PendingPrivateIdCommit,
+) -> Result<(), ServerError> {
+    match cas_rbac_migration_marker_with_private_id_preserved(
+        store,
+        pending.expected_rev,
+        pending.marker,
+        &pending.preserved_custom,
+    )
+    .await?
+    {
+        Ok(_) => Ok(()),
+        Err(current) => {
+            if !pending(current.as_ref().map(|(v, _)| v.as_slice())) {
+                return Ok(());
+            }
+            Err(err_bootstrap(
+                "compare-and-swap deferred RBAC migration marker conflicted with concurrent writer",
+            ))
+        }
+    }
+}
+
 /// Applies every row of [`MIGRATIONS`] after the store's marker (see the
 /// module documentation for the guarantees) and returns the set of wave5 V6
-/// legacy controller names that Wave 6 MUST skip (customised V6 pairs preserved
-/// untouched or blocked by a destination conflict).
+/// legacy controller names that Wave 6 MUST skip plus any deferred V14 marker
+/// commit to apply after Wave 6 completes.
 ///
 /// # Errors
 /// [`ServerError`] on API or storage failure; the failed row's marker is
@@ -903,23 +1023,34 @@ pub(crate) async fn run<C: RkClient, S: KvStore + 'static>(
     audit_client: Option<&AuditingLoopback<S>>,
     ctx: &RequestContext,
     store: &S,
-) -> Result<BTreeSet<String>, ServerError> {
+) -> Result<RunOutcome, ServerError> {
     let mut observed = read_rbac_migration_marker_with_rev(store).await?;
     for _ in 0..MAX_RETRIES {
         let pos = position(observed.as_ref().map(|(v, _)| v.as_slice()));
         let Position::Next(start) = pos else {
             // Unknown newer marker: never touch objects or rewrite the marker;
             // still honour any persisted private-id preserved-legacy skip names.
-            return read_private_id_preserved_legacy_roles(store).await;
+            return Ok(RunOutcome {
+                skip_wave6: read_private_id_preserved_legacy_roles(store).await?,
+                pending_private_id_commit: None,
+            });
         };
         if start == MIGRATIONS.len() {
             let Some((_, marker_rev)) = observed else {
-                return Ok(BTreeSet::new());
+                return Ok(RunOutcome {
+                    skip_wave6: BTreeSet::new(),
+                    pending_private_id_commit: None,
+                });
             };
             match load_and_expire_private_id_preserved_legacy_roles(client, ctx, store, marker_rev)
                 .await?
             {
-                Ok(skip) => return Ok(skip),
+                Ok(skip) => {
+                    return Ok(RunOutcome {
+                        skip_wave6: skip,
+                        pending_private_id_commit: None,
+                    });
+                }
                 Err(current) => {
                     observed = current;
                     continue;
@@ -930,6 +1061,7 @@ pub(crate) async fn run<C: RkClient, S: KvStore + 'static>(
         let mut current_rev = observed.as_ref().map(|(_, rev)| *rev);
         let mut restart_loop = false;
         let mut skip_wave6 = BTreeSet::new();
+        let mut pending_private_id_commit = None;
 
         for row in MIGRATIONS.iter().skip(start) {
             let mut preserved_custom = BTreeSet::new();
@@ -985,23 +1117,38 @@ pub(crate) async fn run<C: RkClient, S: KvStore + 'static>(
                 if had_destination_conflict {
                     // Leave the marker uncommitted so the next boot retries
                     // cleanly once the conflicting destination object is resolved.
-                    return Ok(skip_wave6);
+                    return Ok(RunOutcome {
+                        skip_wave6,
+                        pending_private_id_commit: None,
+                    });
                 }
-                match cas_rbac_migration_marker_with_private_id_preserved(
-                    store,
-                    current_rev,
-                    row.marker,
-                    &preserved_custom,
-                )
-                .await?
-                {
-                    Ok(rev) => {
-                        current_rev = Some(rev);
-                    }
-                    Err(current) => {
-                        observed = current;
-                        restart_loop = true;
-                        break;
+                if row.marker == latest_marker() {
+                    // Defer committing the final V14 marker until AFTER Wave 6
+                    // reconciles all upstream controller roles/bindings so a
+                    // crash between V14 and Wave 6 never lets an HA successor
+                    // report ready with missing stock bindings.
+                    pending_private_id_commit = Some(PendingPrivateIdCommit {
+                        expected_rev: current_rev,
+                        marker: row.marker,
+                        preserved_custom,
+                    });
+                } else {
+                    match cas_rbac_migration_marker_with_private_id_preserved(
+                        store,
+                        current_rev,
+                        row.marker,
+                        &preserved_custom,
+                    )
+                    .await?
+                    {
+                        Ok(rev) => {
+                            current_rev = Some(rev);
+                        }
+                        Err(current) => {
+                            observed = current;
+                            restart_loop = true;
+                            break;
+                        }
                     }
                 }
             } else {
@@ -1019,7 +1166,10 @@ pub(crate) async fn run<C: RkClient, S: KvStore + 'static>(
         }
 
         if !restart_loop {
-            return Ok(skip_wave6);
+            return Ok(RunOutcome {
+                skip_wave6,
+                pending_private_id_commit,
+            });
         }
     }
     Err(err_bootstrap(
@@ -1577,7 +1727,9 @@ mod tests {
             binding.subjects.first().map(|s| s.name.as_str()),
             Some(LEGACY_USER_STORAGE_VERSION_MIGRATOR_CONTROLLER)
         );
-        // Current private role carries the exact same rule set under `system:rk-*`.
+        // Current private role carries upstream's exact 4-rule policy under
+        // `system:rk-*` (without the extra `get`/`watch storageversionmigrations`
+        // rule that historical V13 carried).
         let private_role = storage_version_migrator_controller_cluster_role();
         let private_binding = storage_version_migrator_controller_cluster_role_binding();
         assert_eq!(
@@ -1592,7 +1744,37 @@ mod tests {
             private_binding.subjects.first().map(|s| s.name.as_str()),
             Some(USER_STORAGE_VERSION_MIGRATOR_CONTROLLER)
         );
-        assert_eq!(private_role.rules, role.rules);
+        let upstream_svm = rk_authz::bootstrap::controller_roles()
+            .into_iter()
+            .find(|r| r.metadata.name == LEGACY_ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER)
+            .expect("upstream storage-version-migrator-controller role must exist");
+        assert_eq!(private_role.rules, upstream_svm.rules);
+        let private_rules = private_role.rules.unwrap();
+        let private_allows = |verb: &str, group: &str, res: &str| {
+            private_rules.iter().any(|r| {
+                r.verbs.iter().flatten().any(|v| v == verb)
+                    && r.api_groups.iter().any(|g| g == group)
+                    && r.resources.iter().any(|x| x == res)
+            })
+        };
+        assert!(private_allows("list", "*", "*"));
+        assert!(private_allows("patch", "*", "*"));
+        assert!(private_allows(
+            "update",
+            "storagemigration.k8s.io",
+            "storageversionmigrations/status"
+        ));
+        assert!(private_allows(
+            "get",
+            "apiextensions.k8s.io",
+            "customresourcedefinitions"
+        ));
+        for verb in ["get", "watch"] {
+            assert!(
+                !private_allows(verb, "storagemigration.k8s.io", "storageversionmigrations"),
+                "private role must not carry extra {verb} storageversionmigrations"
+            );
+        }
         let rules = role.rules.unwrap();
         let allows = |verb: &str, group: &str, res: &str| {
             rules.iter().any(|r| {

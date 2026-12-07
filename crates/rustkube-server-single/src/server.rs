@@ -51,8 +51,8 @@ use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS,
     DefaultServiceCidrReconcilerAuthorizer, KubernetesServiceEndpointsAuthorizer,
-    KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, StartupRbac,
-    USER_CONTROLLER_MANAGER, USER_GARBAGE_COLLECTOR, build_authorizer_full,
+    KubernetesSliceReconcilerAuthorizer, LEGACY_USER_GARBAGE_COLLECTOR, MARKER_UPGRADE_PENDING,
+    StartupRbac, USER_CONTROLLER_MANAGER, USER_GARBAGE_COLLECTOR, build_authorizer_full,
     controller_manager_identity, load_rbac_for_startup, load_rbac_snapshot_from_store,
     node_controller_identity, write_bootstrap_marker,
 };
@@ -3266,9 +3266,12 @@ where
         // `orphan` finalizers (and dangling ownerReferences): any other RBAC
         // write by it (rules, aggregationRule, subjects, roleRef, a create)
         // is rejected, and its `patch` / `update` on APIServices can never
-        // change their `spec` (aggregated backend, caBundle). The controller
-        // manager identity gets the same confinement.
+        // change their `spec` (aggregated backend, caBundle). Both the current
+        // private GC user AND any retained legacy GC user (preserved on
+        // upgraded stores with a customized legacy binding) plus the
+        // controller manager identity get the same confinement.
         .with_gc_only_rbac_writer(USER_GARBAGE_COLLECTOR)
+        .with_gc_only_rbac_writer(LEGACY_USER_GARBAGE_COLLECTOR)
         .with_gc_only_rbac_writer(USER_CONTROLLER_MANAGER)
         .with_commit_observer(record_storage_commit)
 }
@@ -3659,6 +3662,10 @@ where
         root_ca_pem: Some(root_ca_pem.to_owned()),
         request: RequestContext::new(controller_manager_identity())
             .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+        shared_informer_request: Some(
+            RequestContext::new(rk_client_api::Identity::kube_controller_manager())
+                .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+        ),
         // The two controllers that act on every served resource run under
         // their own upstream-shaped roles (wildcard rules no other
         // controller holds).

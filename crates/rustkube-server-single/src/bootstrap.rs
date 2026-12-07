@@ -2032,32 +2032,26 @@ async fn migrate_v3_system_node_role<C: RkClient>(
     ))
 }
 
+/// Ensures the DRA `ResourceClaim` private controller role & binding on stores
+/// predating [`crate::authz::KEY_DRA_PDB_RBAC_MIGRATED`], using exact
+/// destination verification (checking every `ClusterRoleBinding` and namespaced
+/// `RoleBinding` across all namespaces before creating the role so a
+/// pre-existing dangling binding can never be activated).
+///
+/// Returns `Ok(true)` only when both objects were exact-verified (allowing the
+/// caller to commit [`crate::authz::KEY_DRA_PDB_RBAC_MIGRATED`]), or `Ok(false)`
+/// on a destination conflict (leaving the role uncreated and marker uncommitted).
 async fn migrate_dra_pdb_controller_rbac<C>(
     client: &C,
     ctx: &RequestContext,
-) -> Result<(), ServerError>
+) -> Result<bool, ServerError>
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
     let cr = resourceclaim_controller_cluster_role();
-    let role_name = cr.metadata.name.clone();
-    create_if_absent(
-        client,
-        ctx,
-        &ClusterRoleObj(cr),
-        &format!("ClusterRole/{role_name}"),
-    )
-    .await?;
-
     let crb = resourceclaim_controller_cluster_role_binding();
-    let binding_name = crb.metadata.name.clone();
-    create_if_absent(
-        client,
-        ctx,
-        &ClusterRoleBindingObj(crb),
-        &format!("ClusterRoleBinding/{binding_name}"),
-    )
-    .await
+    let outcome = ensure_exact_role_and_binding_pair(client, ctx, &cr, &crb).await?;
+    Ok(outcome == ExactInstallOutcome::Verified)
 }
 
 /// Bootstraps namespaces, default ServiceAccounts, the `kubernetes` Service,
@@ -2296,8 +2290,9 @@ where
     }
     drain_wave(wave3).await?;
 
+    let mut dra_pdb_migrated = true;
     if needs_dra_pdb_migration && has_persisted_cluster_roles(store).await? {
-        migrate_dra_pdb_controller_rbac(client, &ctx).await?;
+        dra_pdb_migrated = migrate_dra_pdb_controller_rbac(client, &ctx).await?;
     }
 
     // Wave 4: commit the server-private `"v3-complete"` marker directly in
@@ -2305,7 +2300,7 @@ where
     if plan != BootstrapPlan::Steady {
         write_bootstrap_marker(store, MARKER_V3_COMPLETE).await?;
     }
-    if needs_full_bootstrap || needs_dra_pdb_migration {
+    if (needs_full_bootstrap || needs_dra_pdb_migration) && dra_pdb_migrated {
         write_dra_pdb_rbac_migrated(store).await?;
     }
 
@@ -2357,12 +2352,13 @@ async fn run_post_bootstrap_rbac_migrations<C: RkClient, S: KvStore + 'static>(
     // kubelet client dropped `O=system:masters`, before wave5 V6 GC/Namespace
     // moved to private `system:rk-*` identities, or before upstream controller
     // RBAC + clusterrole-aggregation existed).
-    let mut skip_controller_names =
-        crate::rbac_migration::run(client, audit_client, ctx, store).await?;
+    let rbac_run = crate::rbac_migration::run(client, audit_client, ctx, store).await?;
+    let mut skip_controller_names = rbac_run.skip_wave6;
     grant_local_csi_provisioner_rbac(client, ctx, store, enable_local_csi).await?;
     migrate_r1_bootstrap_cluster_role(client, ctx, store, needs_full_bootstrap).await?;
     migrate_kubelet_client_rbac(client, ctx, store, needs_full_bootstrap).await?;
-    skip_controller_names.extend(migrate_controller_roles(client, audit_client, ctx, store).await?);
+    let ctrl_roles_run = migrate_controller_roles(client, audit_client, ctx, store).await?;
+    skip_controller_names.extend(ctrl_roles_run.skip_wave6);
 
     // Wave 6: every normal start creates absent upstream controller defaults
     // and union-reconciles existing ones; `UpgradePreMarker` recovery keeps
@@ -2371,7 +2367,18 @@ async fn run_post_bootstrap_rbac_migrations<C: RkClient, S: KvStore + 'static>(
     // classified by Wave 5 as customised or blocked by a destination conflict
     // is skipped so Wave 6 never reconciles it as an upstream default.
     let create_absent = plan != BootstrapPlan::UpgradePreMarker;
-    reconcile_upstream_controller_rbac(client, ctx, create_absent, &skip_controller_names).await
+    reconcile_upstream_controller_rbac(client, ctx, create_absent, &skip_controller_names).await?;
+
+    // Commit the deferred controller-roles V1 and V14 private-identity markers
+    // ONLY AFTER Wave 6 succeeded, so a leader crash between Wave 5 and Wave 6
+    // never leaves either marker committed with missing stock bindings.
+    if let Some(pending) = ctrl_roles_run.pending_commit {
+        commit_controller_roles_marker(store, pending).await?;
+    }
+    if let Some(pending) = rbac_run.pending_private_id_commit {
+        crate::rbac_migration::commit_private_id_marker(store, pending).await?;
+    }
+    Ok(())
 }
 
 /// One-time, idempotent migration creating
@@ -2869,12 +2876,58 @@ async fn load_and_expire_preserved_legacy_roles<C: RkClient, S: KvStore>(
 ///
 /// # Errors
 /// [`ServerError`] on API or storage failure.
+/// Result of [`migrate_controller_roles`]: Wave 6 skip names plus an optional
+/// deferred marker commit applied ONLY AFTER Wave 6 finishes reconciling
+/// upstream controller RBAC.
+pub(crate) struct ControllerRolesMigrationOutcome {
+    pub(crate) skip_wave6: BTreeSet<String>,
+    pub(crate) pending_commit: Option<PendingControllerRolesCommit>,
+}
+
+/// Deferred CAS commit for [`KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER`].
+pub(crate) struct PendingControllerRolesCommit {
+    expect_rev: Option<rk_store_api::Revision>,
+    preserved_custom: BTreeSet<String>,
+}
+
+/// Commits [`KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER`] atomically with any
+/// preserved legacy names after Wave 6 completes, never overwriting `V1` or an
+/// unknown newer marker written concurrently.
+async fn commit_controller_roles_marker<S: KvStore>(
+    store: &S,
+    pending: PendingControllerRolesCommit,
+) -> Result<(), ServerError> {
+    match cas_rbac_controller_roles_marker_with_preserved(
+        store,
+        pending.expect_rev,
+        MIGRATION_V1_CONTROLLER_ROLES,
+        &pending.preserved_custom,
+    )
+    .await?
+    {
+        Ok(()) => Ok(()),
+        Err(current) => {
+            let state =
+                classify_controller_roles_marker(current.as_ref().map(|(v, _)| v.as_slice()));
+            if matches!(
+                state,
+                ControllerRolesMigrationMarker::V1 | ControllerRolesMigrationMarker::UnknownNewer
+            ) {
+                return Ok(());
+            }
+            Err(err_bootstrap(
+                "compare-and-swap deferred RBAC controller-roles migration marker conflicted",
+            ))
+        }
+    }
+}
+
 pub(crate) async fn migrate_controller_roles<C: RkClient, S: KvStore + 'static>(
     client: &C,
     audit_client: Option<&AuditingLoopback<S>>,
     ctx: &RequestContext,
     store: &S,
-) -> Result<BTreeSet<String>, ServerError> {
+) -> Result<ControllerRolesMigrationOutcome, ServerError> {
     let mut observed = read_rbac_controller_roles_marker_with_rev(store).await?;
     for _ in 0..RBAC_REFRESH_MAX_RETRIES {
         let state = classify_controller_roles_marker(observed.as_ref().map(|(v, _)| v.as_slice()));
@@ -2883,10 +2936,18 @@ pub(crate) async fn migrate_controller_roles<C: RkClient, S: KvStore + 'static>(
             ControllerRolesMigrationMarker::V1 | ControllerRolesMigrationMarker::UnknownNewer
         ) {
             let Some((_, marker_rev)) = observed else {
-                return Ok(BTreeSet::new());
+                return Ok(ControllerRolesMigrationOutcome {
+                    skip_wave6: BTreeSet::new(),
+                    pending_commit: None,
+                });
             };
             match load_and_expire_preserved_legacy_roles(client, ctx, store, marker_rev).await? {
-                Ok(skip) => return Ok(skip),
+                Ok(skip) => {
+                    return Ok(ControllerRolesMigrationOutcome {
+                        skip_wave6: skip,
+                        pending_commit: None,
+                    });
+                }
                 Err(current) => {
                     observed = current;
                     continue;
@@ -2945,25 +3006,20 @@ pub(crate) async fn migrate_controller_roles<C: RkClient, S: KvStore + 'static>(
         if had_destination_conflict {
             // Leave the marker uncommitted so the next boot retries cleanly
             // once the conflicting destination object is resolved.
-            return Ok(skip_wave6);
+            return Ok(ControllerRolesMigrationOutcome {
+                skip_wave6,
+                pending_commit: None,
+            });
         }
 
         let expect_rev = observed.as_ref().map(|(_, rev)| *rev);
-        match cas_rbac_controller_roles_marker_with_preserved(
-            store,
-            expect_rev,
-            MIGRATION_V1_CONTROLLER_ROLES,
-            &preserved_custom,
-        )
-        .await?
-        {
-            Ok(()) => return Ok(skip_wave6),
-            Err(current) => {
-                // Re-classify against the concurrently updated marker; never
-                // overwrite V1 or an unknown newer marker.
-                observed = current;
-            }
-        }
+        return Ok(ControllerRolesMigrationOutcome {
+            skip_wave6,
+            pending_commit: Some(PendingControllerRolesCommit {
+                expect_rev,
+                preserved_custom,
+            }),
+        });
     }
     Err(err_bootstrap(
         "compare-and-swap RBAC controller-roles migration marker: too many concurrent conflicts",

@@ -376,6 +376,11 @@ pub struct ControllerManagerConfig {
     /// Default request identity for shared informers and controllers without an
     /// explicit entry in [`Self::controller_requests`].
     pub request: RequestContext,
+    /// Optional request identity for read-only shared informers that upstream
+    /// runs under `system:kube-controller-manager`'s `list, watch */*` role
+    /// (e.g. `storageversionmigrations`), keeping per-controller roles free of
+    /// extra `watch` rules. Defaults to [`Self::request`] when `None`.
+    pub shared_informer_request: Option<RequestContext>,
     /// Controllers that act as their OWN principal instead of
     /// [`Self::request`] (upstream `--use-service-account-credentials` /
     /// `system:controller:*` model, `controller_policy.go`), scoping each
@@ -423,6 +428,7 @@ impl Default for ControllerManagerConfig {
             clock: RuntimeClock::System,
             request: RequestContext::new(Identity::kube_controller_manager())
                 .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            shared_informer_request: None,
             controller_requests: Vec::new(),
             registry: ResourceRegistry::builtin(),
             lease_shutdown_grace: DEFAULT_LEASE_SHUTDOWN_GRACE,
@@ -986,11 +992,11 @@ impl Informers {
             None
         };
         let svms = if cfg.is_enabled(ControllerName::StorageVersionMigrator) {
-            Some(
-                f.informer_with(InformerConfig::default().with_request_context(
-                    cfg.request_for(ControllerName::StorageVersionMigrator),
-                ))?,
-            )
+            let req = cfg
+                .shared_informer_request
+                .clone()
+                .unwrap_or_else(|| cfg.request.clone());
+            Some(f.informer_with(InformerConfig::default().with_request_context(req))?)
         } else {
             None
         };

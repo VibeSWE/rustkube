@@ -12,23 +12,23 @@ use rk_authz::bootstrap::{
 };
 use rustkube_server_single::authz::{
     BINDING_APISERVER_KUBELET_CLIENT, BINDING_NODE_AUTOAPPROVE_BOOTSTRAP,
-    BINDING_NODE_AUTOAPPROVE_ROTATION, KEY_KUBELET_CLIENT_RBAC_MIGRATION,
-    KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER, KEY_RBAC_MIGRATION_MARKER,
-    KEY_RBAC_PRESERVED_LEGACY_CONTROLLER_ROLES, KEY_RBAC_PRIVATE_ID_PRESERVED_LEGACY_ROLES,
-    LEGACY_ROLE_DEVICE_TAINT_EVICTION_CONTROLLER, LEGACY_ROLE_GARBAGE_COLLECTOR,
-    LEGACY_ROLE_NAMESPACE_CONTROLLER, LEGACY_ROLE_NODE_CONTROLLER,
+    BINDING_NODE_AUTOAPPROVE_ROTATION, KEY_DRA_PDB_RBAC_MIGRATED,
+    KEY_KUBELET_CLIENT_RBAC_MIGRATION, KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER,
+    KEY_RBAC_MIGRATION_MARKER, KEY_RBAC_PRESERVED_LEGACY_CONTROLLER_ROLES,
+    KEY_RBAC_PRIVATE_ID_PRESERVED_LEGACY_ROLES, LEGACY_ROLE_DEVICE_TAINT_EVICTION_CONTROLLER,
+    LEGACY_ROLE_GARBAGE_COLLECTOR, LEGACY_ROLE_NAMESPACE_CONTROLLER, LEGACY_ROLE_NODE_CONTROLLER,
     LEGACY_ROLE_RESOURCE_CLAIM_CONTROLLER, LEGACY_ROLE_SA_CONTROLLER,
-    LEGACY_ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER, MIGRATION_V1_CONTROLLER_ROLES,
-    MIGRATION_V1_KUBELET_CLIENT, MIGRATION_V4_CONTROLLER_MANAGER,
+    LEGACY_ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER, LEGACY_USER_GARBAGE_COLLECTOR,
+    MIGRATION_V1_CONTROLLER_ROLES, MIGRATION_V1_KUBELET_CLIENT, MIGRATION_V4_CONTROLLER_MANAGER,
     MIGRATION_V13_STORAGE_VERSION_MIGRATOR, MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES,
     ROLE_CLUSTERROLE_AGGREGATION, ROLE_CONTROLLER_MANAGER, ROLE_CONTROLLER_MANAGER_REST,
     ROLE_DEVICE_TAINT_EVICTION_CONTROLLER, ROLE_GARBAGE_COLLECTOR, ROLE_NAMESPACE_CONTROLLER,
     ROLE_NODE_CONTROLLER, ROLE_RESOURCE_CLAIM_CONTROLLER, ROLE_SA_CONTROLLER,
     ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER, ROLE_VOLUME_CONTROLLERS, USER_GARBAGE_COLLECTOR,
-    USER_NAMESPACE_CONTROLLER, USER_NODE_CONTROLLER, USER_SA_CONTROLLER,
-    clusterrole_aggregation_identity, controller_manager_cluster_role,
-    controller_manager_rest_cluster_role, controller_manager_rest_cluster_role_binding,
-    device_taint_eviction_controller_cluster_role,
+    USER_NAMESPACE_CONTROLLER, USER_NODE_CONTROLLER, USER_RESOURCE_CLAIM_CONTROLLER,
+    USER_SA_CONTROLLER, USER_STORAGE_VERSION_MIGRATOR_CONTROLLER, clusterrole_aggregation_identity,
+    controller_manager_cluster_role, controller_manager_rest_cluster_role,
+    controller_manager_rest_cluster_role_binding, device_taint_eviction_controller_cluster_role,
     device_taint_eviction_controller_cluster_role_binding, garbage_collector_cluster_role,
     garbage_collector_cluster_role_binding, legacy_node_controller_cluster_role,
     legacy_node_controller_cluster_role_binding, legacy_resourceclaim_controller_cluster_role,
@@ -48,7 +48,9 @@ use rustkube_server_single::authz::{
     volume_controllers_cluster_role_binding,
 };
 use rustkube_server_single::controllers::run_clusterrole_aggregation_controller_with_reporter;
+use rustkube_server_single::ha_voter::{DEFAULT_RAFT_DNS_SUFFIX, write_ha_pki};
 use rustkube_server_single::rbac_migration::controller_manager_rules_v4;
+use rustkube_server_single::{ControlPlaneServer, HaClusterConfig, ServerStore};
 
 fn admin() -> RequestContext {
     RequestContext::new(Identity::default())
@@ -3685,5 +3687,802 @@ async fn rb1_r8_v9_crash_boundaries_converge_on_restart() {
         "crash-b2",
     ))
     .await;
+    h.shutdown().await.unwrap();
+}
+
+fn free_ha_tcp_addr() -> SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+fn ha_node_config(dir: &TempDir, pki_dir: &std::path::Path, raft_addr: SocketAddr) -> ServerConfig {
+    let mut cfg = durable(dir);
+    cfg.disable_agent = true;
+    cfg.enable_controllers = true;
+    cfg.pki_dir = Some(pki_dir.to_path_buf());
+    let mut initial_cluster = BTreeMap::new();
+    initial_cluster.insert(1u64, raft_addr);
+    cfg.ha = Some(HaClusterConfig {
+        node_id: 1,
+        initial_cluster,
+        tick: Duration::from_millis(20),
+        lease_duration: Duration::from_secs(2),
+        renew_deadline: Duration::from_millis(1200),
+        retry_period: Duration::from_millis(200),
+        ..HaClusterConfig::default()
+    });
+    cfg
+}
+
+async fn wait_ha_node_ready(h: &ServerHandle<ServerStore>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if h.is_ready() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    h.is_ready()
+}
+
+async fn stored_server_value(store: &ServerStore, key: &[u8]) -> Option<Vec<u8>> {
+    let (entry, _) = store.get(key, None).await.unwrap();
+    entry.map(|e| e.value.to_vec())
+}
+
+/// R10 Blocker #1: every private `system:rk-*` controller role migrated in V14
+/// MUST match its upstream `system:controller:*` counterpart's rules verbatim
+/// (no extra `resourceclaimtemplates` rule on `resource-claim-controller`, no
+/// extra `get`/`watch storageversionmigrations` rule on
+/// `storage-version-migrator-controller`), while both controllers still operate
+/// end to end via the shared `system:kube-controller-manager` informer identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rb1_r10_b1_private_controller_roles_match_upstream_rules_without_extras() {
+    let upstream: BTreeMap<String, Vec<PolicyRule>> = controller_roles()
+        .into_iter()
+        .map(|r| (r.metadata.name, r.rules.unwrap_or_default()))
+        .collect();
+    for (upstream_name, private_role) in [
+        (
+            LEGACY_ROLE_GARBAGE_COLLECTOR,
+            garbage_collector_cluster_role(),
+        ),
+        (
+            LEGACY_ROLE_NAMESPACE_CONTROLLER,
+            namespace_controller_cluster_role(),
+        ),
+        (
+            LEGACY_ROLE_RESOURCE_CLAIM_CONTROLLER,
+            resourceclaim_controller_cluster_role(),
+        ),
+        (
+            LEGACY_ROLE_DEVICE_TAINT_EVICTION_CONTROLLER,
+            device_taint_eviction_controller_cluster_role(),
+        ),
+        (
+            LEGACY_ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+            storage_version_migrator_controller_cluster_role(),
+        ),
+    ] {
+        assert_eq!(
+            private_role.rules.as_deref(),
+            upstream.get(upstream_name).map(Vec::as_slice),
+            "R10 #1: private role {} must match upstream {} rules verbatim",
+            private_role.metadata.name,
+            upstream_name
+        );
+    }
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = durable(&dir);
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+
+    for verb in ["get", "list", "watch"] {
+        assert!(
+            !sar_allowed(
+                &h,
+                USER_RESOURCE_CLAIM_CONTROLLER,
+                &["system:authenticated"],
+                "default",
+                "resource.k8s.io",
+                "resourceclaimtemplates",
+                "",
+                verb,
+            )
+            .await,
+            "R10 #1: private resource-claim-controller must NOT be granted {verb} resourceclaimtemplates"
+        );
+    }
+    for verb in ["get", "watch"] {
+        assert!(
+            !sar_allowed(
+                &h,
+                USER_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+                &["system:authenticated"],
+                "",
+                "storagemigration.k8s.io",
+                "storageversionmigrations",
+                "",
+                verb,
+            )
+            .await,
+            "R10 #1: private storage-version-migrator-controller must NOT be granted {verb} storageversionmigrations"
+        );
+    }
+
+    // End-to-end check: StorageVersionMigrator still completes a migration
+    // without `get`/`watch storageversionmigrations` on its private role.
+    let kc_yaml = std::fs::read_to_string(h.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let addr = h.local_addr();
+    let svm_body = serde_json::json!({
+        "apiVersion": "storagemigration.k8s.io/v1",
+        "kind": "StorageVersionMigration",
+        "metadata": { "name": "r10-b1-cm-mig" },
+        "spec": { "resource": { "group": "", "resource": "configmaps" } }
+    })
+    .to_string();
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/storagemigration.k8s.io/v1/storageversionmigrations",
+        &kc.ca_cert_pem,
+        creds,
+        &svm_body,
+    )
+    .await;
+    assert_eq!(code, 201, "create SVM failed: {body}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut succeeded = false;
+    while Instant::now() < deadline {
+        let (code, body) = raw_https_get(
+            addr,
+            "/apis/storagemigration.k8s.io/v1/storageversionmigrations/r10-b1-cm-mig",
+            &kc.ca_cert_pem,
+            creds,
+        )
+        .await;
+        if code == 200 {
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            if v["status"]["conditions"].as_array().is_some_and(|cs| {
+                cs.iter()
+                    .any(|c| c["type"] == "Succeeded" && c["status"] == "True")
+            }) {
+                succeeded = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        succeeded,
+        "R10 #1: StorageVersionMigrator must succeed using upstream 4-rule private role + shared informer"
+    );
+
+    // End-to-end check: ResourceClaimController still creates a ResourceClaim
+    // from a ResourceClaimTemplate without `resourceclaimtemplates` on its
+    // private role.
+    let tpl_body = serde_json::json!({
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "ResourceClaimTemplate",
+        "metadata": { "name": "r10-b1-tpl", "namespace": "default" },
+        "spec": {
+            "spec": {
+                "devices": {
+                    "requests": [{
+                        "name": "gpu",
+                        "exactly": { "deviceClassName": "gpu.example.com" }
+                    }]
+                }
+            }
+        }
+    })
+    .to_string();
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/apis/resource.k8s.io/v1/namespaces/default/resourceclaimtemplates",
+        &kc.ca_cert_pem,
+        creds,
+        &tpl_body,
+    )
+    .await;
+    assert_eq!(code, 201, "create ResourceClaimTemplate failed: {body}");
+    let pod_body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": "r10-b1-pod", "namespace": "default" },
+        "spec": {
+            "containers": [{
+                "name": "c",
+                "image": "busybox",
+                "resources": { "claims": [{ "name": "my-gpu" }] }
+            }],
+            "resourceClaims": [{
+                "name": "my-gpu",
+                "resourceClaimTemplateName": "r10-b1-tpl"
+            }]
+        }
+    })
+    .to_string();
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/default/pods",
+        &kc.ca_cert_pem,
+        creds,
+        &pod_body,
+    )
+    .await;
+    assert_eq!(code, 201, "create Pod failed: {body}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut claim_created = false;
+    while Instant::now() < deadline {
+        let (code, body) = raw_https_get(
+            addr,
+            "/apis/resource.k8s.io/v1/namespaces/default/resourceclaims",
+            &kc.ca_cert_pem,
+            creds,
+        )
+        .await;
+        if code == 200 {
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            if v["items"].as_array().is_some_and(|items| !items.is_empty()) {
+                claim_created = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        claim_created,
+        "R10 #1: ResourceClaimController must create ResourceClaim using upstream private role + shared informer"
+    );
+    h.shutdown().await.unwrap();
+}
+
+/// R10 Blocker #2: on a V13 store where an operator revoked GC by emptying
+/// `subjects: []` on `ClusterRoleBinding/system:controller:generic-garbage-collector`,
+/// V14 MUST NOT re-grant the full wildcard GC role to
+/// `system:rk-generic-garbage-collector`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rb1_r10_b2_revoked_empty_subjects_legacy_gc_binding_never_regrants_private_role() {
+    let dir = TempDir::new().unwrap();
+    let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+    delete_rbac(&remote, ROLE_GARBAGE_COLLECTOR).await;
+    delete_rbac(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR).await;
+    remote
+        .create_typed(
+            &admin(),
+            &CrObj(legacy_v6_garbage_collector_cluster_role()),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut revoked_binding = legacy_v6_garbage_collector_cluster_role_binding();
+    revoked_binding.subjects.clear();
+    remote
+        .create_typed(
+            &admin(),
+            &CrbObj(revoked_binding),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V13_STORAGE_VERSION_MIGRATOR.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert!(
+        get_cr(&remote, ROLE_GARBAGE_COLLECTOR).await.is_none(),
+        "R10 #2: must NOT create private GC ClusterRole when legacy binding subjects were emptied"
+    );
+    assert!(
+        get_crb(&remote, ROLE_GARBAGE_COLLECTOR).await.is_none(),
+        "R10 #2: must NOT create private GC ClusterRoleBinding when legacy binding subjects were emptied"
+    );
+    assert!(
+        !sar_allowed(
+            &h,
+            USER_GARBAGE_COLLECTOR,
+            &["system:authenticated"],
+            "default",
+            "",
+            "configmaps",
+            "",
+            "delete",
+        )
+        .await,
+        "R10 #2: private GC user must stay denied when legacy binding was revoked"
+    );
+    let legacy_b = get_crb(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR)
+        .await
+        .expect("revoked legacy GC binding must be preserved");
+    assert!(
+        legacy_b.subjects.is_empty(),
+        "R10 #2: revoked legacy GC binding must keep empty subjects"
+    );
+    h.shutdown().await.unwrap();
+}
+
+/// R10 Blocker #3: when a customized legacy GC binding is preserved across V14,
+/// `LEGACY_USER_GARBAGE_COLLECTOR` (`system:controller:generic-garbage-collector`)
+/// MUST remain confined by the GC-only RBAC/APIService write guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rb1_r10_b3_retained_legacy_gc_user_stays_confined_by_gc_write_guard() {
+    let dir = TempDir::new().unwrap();
+    let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+    delete_rbac(&remote, ROLE_GARBAGE_COLLECTOR).await;
+    delete_rbac(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR).await;
+    remote
+        .create_typed(
+            &admin(),
+            &CrObj(legacy_v6_garbage_collector_cluster_role()),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut custom_binding = legacy_v6_garbage_collector_cluster_role_binding();
+    custom_binding
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert("example.com/keep".to_owned(), "true".to_owned());
+    remote
+        .create_typed(&admin(), &CrbObj(custom_binding), &CreateOptions::default())
+        .await
+        .unwrap();
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V13_STORAGE_VERSION_MIGRATOR.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    // Create a target ClusterRole and APIService to test write confinement.
+    let target_role = ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: ObjectMeta {
+            name: "r10-b3-target-role".to_owned(),
+            ..ObjectMeta::default()
+        },
+        rules: Some(vec![PolicyRule {
+            verbs: Some(vec!["get".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["configmaps".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        }]),
+        aggregation_rule: None,
+    };
+    remote
+        .create_typed(&admin(), &CrObj(target_role), &CreateOptions::default())
+        .await
+        .unwrap();
+    let kc_yaml = std::fs::read_to_string(h.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let apisvc_body = serde_json::json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": { "name": "v1beta1.r10b3.example.com" },
+        "spec": {
+            "group": "r10b3.example.com",
+            "version": "v1beta1",
+            "groupPriorityMinimum": 100,
+            "versionPriority": 100,
+            "service": { "namespace": "kube-system", "name": "orig-adapter", "port": 443 },
+            "insecureSkipTLSVerify": true
+        }
+    })
+    .to_string();
+    let (code, body) = raw_https_post_json(
+        h.local_addr(),
+        "/apis/apiregistration.k8s.io/v1/apiservices",
+        &kc.ca_cert_pem,
+        creds,
+        &apisvc_body,
+    )
+    .await;
+    assert_eq!(code, 201, "create APIService failed: {body}");
+
+    let as_legacy_gc = admin().with_impersonate(
+        Identity::new(LEGACY_USER_GARBAGE_COLLECTOR).with_group("system:authenticated"),
+    );
+    // Patching a rule that GC itself holds (`secrets` read/delete) passes
+    // RBAC anti-escalation and MUST be blocked solely by the GC write guard.
+    let rbac_patch: &[u8] =
+        br#"{"rules":[{"apiGroups":[""],"resources":["secrets"],"verbs":["get","list","watch","delete"]}]}"#;
+    let rbac_err = remote
+        .patch(
+            &as_legacy_gc,
+            &ObjectRef::cluster(CrObj::gvr(), "r10-b3-target-role"),
+            PatchBody::merge_patch(rbac_patch.to_vec()),
+            &PatchOptions::default(),
+        )
+        .await
+        .expect_err("R10 #3: legacy GC user must NOT escalate ClusterRole rules");
+    assert_eq!(
+        rbac_err.status_code(),
+        Some(403),
+        "R10 #3: legacy GC RBAC rule patch must be 403, got {rbac_err}"
+    );
+    let apisvc_patch: &[u8] =
+        br#"{"spec":{"service":{"namespace":"kube-system","name":"hijacked","port":443}}}"#;
+    let apisvc_err = remote
+        .patch(
+            &as_legacy_gc,
+            &ObjectRef::cluster(
+                GroupVersionResource::new("apiregistration.k8s.io", "v1", "apiservices"),
+                "v1beta1.r10b3.example.com",
+            ),
+            PatchBody::merge_patch(apisvc_patch.to_vec()),
+            &PatchOptions::default(),
+        )
+        .await
+        .expect_err("R10 #3: legacy GC user must NOT mutate APIService.spec");
+    assert_eq!(
+        apisvc_err.status_code(),
+        Some(403),
+        "R10 #3: legacy GC APIService.spec patch must be 403, got {apisvc_err}"
+    );
+    h.shutdown().await.unwrap();
+}
+
+/// R10 Blocker #4: on a store predating `KEY_DRA_PDB_RBAC_MIGRATED`, a
+/// pre-existing dangling namespaced `RoleBinding` referencing
+/// `ClusterRole/system:rk-resource-claim-controller` MUST NOT be activated by
+/// `migrate_dra_pdb_controller_rbac` before V14 checks destination conflicts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rb1_r10_b4_pre_dra_marker_dangling_rolebinding_never_activates_private_resourceclaim_role()
+{
+    let dir = TempDir::new().unwrap();
+    let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+    delete_rbac(&remote, ROLE_RESOURCE_CLAIM_CONTROLLER).await;
+    let dangling_rb = RoleBinding {
+        type_meta: RoleBinding::type_meta(),
+        metadata: ObjectMeta {
+            name: "mallory-dangling-rc".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        },
+        subjects: vec![user("mallory")],
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: ROLE_RESOURCE_CLAIM_CONTROLLER.to_owned(),
+        },
+    };
+    remote
+        .create_typed(
+            &admin(),
+            &RoleBindingObj(dangling_rb),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    h.store()
+        .txn(TxnRequest::delete(KEY_DRA_PDB_RBAC_MIGRATED, None))
+        .await
+        .unwrap();
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V13_STORAGE_VERSION_MIGRATOR.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert!(
+        get_cr(&remote, ROLE_RESOURCE_CLAIM_CONTROLLER)
+            .await
+            .is_none(),
+        "R10 #4: must NOT create private ResourceClaim ClusterRole while a dangling RoleBinding references it"
+    );
+    assert_eq!(
+        stored_value(h.store(), KEY_DRA_PDB_RBAC_MIGRATED).await,
+        None,
+        "R10 #4: DRA migration marker must stay uncommitted on destination conflict"
+    );
+    assert!(
+        !sar_allowed(
+            &h,
+            "mallory",
+            &["system:authenticated"],
+            "default",
+            "resource.k8s.io",
+            "resourceclaims",
+            "",
+            "create",
+        )
+        .await,
+        "R10 #4: mallory's dangling RoleBinding must stay denied"
+    );
+    h.shutdown().await.unwrap();
+}
+
+/// R10 Blocker #5: HA control plane MUST run the clusterrole-aggregation
+/// controller during its controller-manager Lease term so aggregated
+/// `ClusterRole`s populate and clear when contributors change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rb1_r10_b5_ha_runs_clusterrole_aggregation_controller() {
+    let dir = TempDir::new().unwrap();
+    let pki_dir = dir.path().join("pki");
+    write_ha_pki(&pki_dir, &[1], DEFAULT_RAFT_DNS_SUFFIX).unwrap();
+    let raft_addr = free_ha_tcp_addr();
+
+    let h = Box::pin(ControlPlaneServer::start(ha_node_config(
+        &dir, &pki_dir, raft_addr,
+    )))
+    .await
+    .unwrap();
+    assert!(
+        wait_ha_node_ready(&h, Duration::from_secs(15)).await,
+        "HA node did not become ready"
+    );
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+
+    let agg_labels = BTreeMap::from([("r10-ha-agg".to_owned(), "true".to_owned())]);
+    let agg = ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: ObjectMeta {
+            name: "r10-ha-agg".to_owned(),
+            ..ObjectMeta::default()
+        },
+        rules: None,
+        aggregation_rule: Some(Box::new(AggregationRule {
+            cluster_role_selectors: vec![rk_api_meta::LabelSelector {
+                match_labels: Some(agg_labels.clone()),
+                match_expressions: Vec::new(),
+            }],
+        })),
+    };
+    remote
+        .create_typed(&admin(), &CrObj(agg), &CreateOptions::default())
+        .await
+        .unwrap();
+    let contrib = ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: ObjectMeta {
+            name: "r10-ha-contrib".to_owned(),
+            labels: Some(agg_labels),
+            ..ObjectMeta::default()
+        },
+        rules: Some(vec![PolicyRule {
+            verbs: Some(vec!["get".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["configmaps".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        }]),
+        aggregation_rule: None,
+    };
+    remote
+        .create_typed(&admin(), &CrObj(contrib), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut populated = false;
+    while Instant::now() < deadline {
+        if let Some(cr) = get_cr(&remote, "r10-ha-agg").await {
+            if cr.rules.as_deref().is_some_and(|rs| {
+                rs.iter()
+                    .any(|r| r.resources.iter().any(|x| x == "configmaps"))
+            }) {
+                populated = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        populated,
+        "R10 #5: HA control plane must run clusterrole-aggregation controller and populate r10-ha-agg"
+    );
+
+    remote
+        .delete_typed::<CrObj>(
+            &admin(),
+            NamespaceScope::Cluster,
+            "r10-ha-contrib",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut cleared = false;
+    while Instant::now() < deadline {
+        if let Some(cr) = get_cr(&remote, "r10-ha-agg").await {
+            if cr.rules.as_deref().unwrap_or(&[]).is_empty() {
+                cleared = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        cleared,
+        "R10 #5: HA clusterrole-aggregation controller must clear rules once contributor is deleted"
+    );
+    h.shutdown().await.unwrap();
+}
+
+/// R10 Blocker #6: if a leader died with `KEY_RBAC_MIGRATION_MARKER = V14`
+/// committed before Wave 6 stock-binding reconciliation finished, the restarted
+/// HA leader MUST NOT report ready with missing stock controller bindings — it
+/// must reconcile them before flipping `/readyz` ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rb1_r10_b6_ha_does_not_report_ready_with_missing_stock_bindings_after_marker_cas() {
+    let dir = TempDir::new().unwrap();
+    let pki_dir = dir.path().join("pki");
+    write_ha_pki(&pki_dir, &[1], DEFAULT_RAFT_DNS_SUFFIX).unwrap();
+    let raft_addr = free_ha_tcp_addr();
+
+    let h = Box::pin(ControlPlaneServer::start(ha_node_config(
+        &dir, &pki_dir, raft_addr,
+    )))
+    .await
+    .unwrap();
+    assert!(
+        wait_ha_node_ready(&h, Duration::from_secs(15)).await,
+        "initial HA boot did not become ready"
+    );
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert!(
+        get_crb(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR)
+            .await
+            .is_some(),
+        "precondition: stock upstream GC binding exists"
+    );
+    // Simulate a crash between V14 marker CAS and Wave 6 reconciliation:
+    // marker is already V14, but stock upstream GC binding is missing.
+    remote
+        .delete_typed::<CrbObj>(
+            &admin(),
+            NamespaceScope::Cluster,
+            LEGACY_ROLE_GARBAGE_COLLECTOR,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_server_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+        Some(MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES.to_vec())
+    );
+    h.shutdown().await.unwrap();
+
+    let h = Box::pin(ControlPlaneServer::start(ha_node_config(
+        &dir, &pki_dir, raft_addr,
+    )))
+    .await
+    .unwrap();
+    assert!(
+        wait_ha_node_ready(&h, Duration::from_secs(15)).await,
+        "restarted HA node did not become ready"
+    );
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let restored = get_crb(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR)
+        .await
+        .expect(
+            "R10 #6: HA must reconcile missing stock controller binding before reporting ready",
+        );
+    assert_eq!(
+        restored.subjects,
+        vec![sa("generic-garbage-collector")],
+        "R10 #6: restored stock GC binding must bind upstream ServiceAccount"
+    );
+    h.shutdown().await.unwrap();
+}
+
+/// R10 Blocker #7: a dangling legacy GC `ClusterRoleBinding` (source
+/// `ClusterRole` deleted before upgrade to V14) MUST NOT withhold V14 forever
+/// or stall HA startup, and MUST NOT activate `system:rk-generic-garbage-collector`
+/// or recreate the deleted legacy `ClusterRole`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rb1_r10_b7_dangling_legacy_gc_binding_does_not_stall_v14_or_ha() {
+    let dir = TempDir::new().unwrap();
+    let pki_dir = dir.path().join("pki");
+    write_ha_pki(&pki_dir, &[1], DEFAULT_RAFT_DNS_SUFFIX).unwrap();
+    let raft_addr = free_ha_tcp_addr();
+
+    let h = Box::pin(ControlPlaneServer::start(ha_node_config(
+        &dir, &pki_dir, raft_addr,
+    )))
+    .await
+    .unwrap();
+    assert!(
+        wait_ha_node_ready(&h, Duration::from_secs(15)).await,
+        "initial HA boot did not become ready"
+    );
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    delete_rbac(&remote, ROLE_GARBAGE_COLLECTOR).await;
+    delete_rbac(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR).await;
+    // Dangling legacy V6 User binding with NO ClusterRole.
+    remote
+        .create_typed(
+            &admin(),
+            &CrbObj(legacy_v6_garbage_collector_cluster_role_binding()),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V13_STORAGE_VERSION_MIGRATOR.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    let h = Box::pin(ControlPlaneServer::start(ha_node_config(
+        &dir, &pki_dir, raft_addr,
+    )))
+    .await
+    .unwrap();
+    assert!(
+        wait_ha_node_ready(&h, Duration::from_secs(15)).await,
+        "R10 #7: dangling legacy GC binding must NOT stall HA startup"
+    );
+    assert_eq!(
+        stored_server_value(h.store(), KEY_RBAC_MIGRATION_MARKER).await,
+        Some(MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES.to_vec()),
+        "R10 #7: V14 marker must commit cleanly despite dangling legacy GC binding"
+    );
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    assert!(
+        get_cr(&remote, ROLE_GARBAGE_COLLECTOR).await.is_none(),
+        "R10 #7: must NOT create private GC ClusterRole for dangling legacy binding"
+    );
+    assert!(
+        get_crb(&remote, ROLE_GARBAGE_COLLECTOR).await.is_none(),
+        "R10 #7: must NOT create private GC ClusterRoleBinding for dangling legacy binding"
+    );
+    assert!(
+        get_cr(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR)
+            .await
+            .is_none(),
+        "R10 #7: Wave 6 must NOT recreate deleted legacy GC ClusterRole under dangling legacy User binding"
+    );
+    assert!(
+        get_crb(&remote, LEGACY_ROLE_GARBAGE_COLLECTOR)
+            .await
+            .is_some(),
+        "R10 #7: dangling legacy GC ClusterRoleBinding must remain preserved untouched"
+    );
+    let as_legacy_gc = admin().with_impersonate(
+        Identity::new(LEGACY_USER_GARBAGE_COLLECTOR).with_group("system:authenticated"),
+    );
+    let list_err = remote
+        .list_typed::<CmObj>(
+            &as_legacy_gc,
+            NamespaceScope::Cluster,
+            &ListOptions::default(),
+        )
+        .await
+        .expect_err("R10 #7: dangling legacy GC user must stay denied");
+    assert_eq!(list_err.status_code(), Some(403));
     h.shutdown().await.unwrap();
 }

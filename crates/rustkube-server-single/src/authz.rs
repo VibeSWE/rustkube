@@ -333,6 +333,16 @@ pub const MIGRATION_V13_STORAGE_VERSION_MIGRATOR: &[u8] = b"v13-storage-version-
 /// `User`-bound pairs at upstream `system:controller:*` names were atomically
 /// migrated out so upstream's `ServiceAccount`-bound `system:controller:*`
 /// defaults reconcile at 41/41 parity.
+///
+/// **Mixed-version HA rolling upgrade note:** once a V14 Raft leader commits
+/// this migration, an older HA voter that still holds the
+/// `kube-controller-manager` Lease under legacy `User("system:controller:*")`
+/// identities may observe transient `403` responses until the Lease expires or
+/// transfers to a V14 voter (15 s default; controllers retry with backoff with no
+/// data loss). Keeping legacy `User` subjects on upstream
+/// `ClusterRoleBinding/system:controller:*` would violate 41/41
+/// `ServiceAccount`-only parity, and adding temporary extra bindings would
+/// leave permanent excess `*/*` grants without a follow-up pruning migration.
 pub const MIGRATION_V14_PRIVATE_CONTROLLER_IDENTITIES: &[u8] = b"v14-private-controller-identities";
 /// Server-private key recording newline-separated legacy `User`-bound
 /// controller names (`system:controller:generic-garbage-collector`,
@@ -1353,7 +1363,15 @@ pub fn sa_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_SA_CONTROLLER, USER_SA_CONTROLLER)
 }
 
-fn resourceclaim_controller_rules() -> Vec<PolicyRule> {
+fn upstream_controller_rules(name: &str) -> Vec<PolicyRule> {
+    rbac_bootstrap::controller_roles()
+        .into_iter()
+        .find(|r| r.metadata.name == name)
+        .and_then(|r| r.rules)
+        .unwrap_or_default()
+}
+
+fn legacy_resourceclaim_controller_rules() -> Vec<PolicyRule> {
     vec![
         PolicyRule {
             verbs: Some(vec![
@@ -1431,15 +1449,17 @@ fn resourceclaim_controller_rules() -> Vec<PolicyRule> {
 }
 
 /// Returns the narrow private `ClusterRole` for the in-process DRA
-/// ResourceClaim lifecycle controller (upstream
-/// `system:controller:resource-claim-controller` plus read-only watch of
-/// `resourceclaimtemplates`).
+/// ResourceClaim lifecycle controller, matching upstream
+/// `system:controller:resource-claim-controller` verbatim (`ResourceClaimTemplate`
+/// watches use the shared `system:kube-controller-manager` informer identity).
 #[must_use]
 pub fn resourceclaim_controller_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_RESOURCE_CLAIM_CONTROLLER),
-        rules: Some(resourceclaim_controller_rules()),
+        rules: Some(upstream_controller_rules(
+            LEGACY_ROLE_RESOURCE_CLAIM_CONTROLLER,
+        )),
         aggregation_rule: None,
     }
 }
@@ -1460,7 +1480,7 @@ pub fn legacy_resourceclaim_controller_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(LEGACY_ROLE_RESOURCE_CLAIM_CONTROLLER),
-        rules: Some(resourceclaim_controller_rules()),
+        rules: Some(legacy_resourceclaim_controller_rules()),
         aggregation_rule: None,
     }
 }
@@ -2438,7 +2458,7 @@ pub fn legacy_v10_device_taint_eviction_cluster_role_binding() -> ClusterRoleBin
     )
 }
 
-fn storage_version_migrator_controller_rules() -> Vec<PolicyRule> {
+fn legacy_v13_storage_version_migrator_rules() -> Vec<PolicyRule> {
     vec![
         wildcard_rule(&["list", "patch"], &["*"], &["*"]),
         wildcard_rule(
@@ -2464,15 +2484,18 @@ fn storage_version_migrator_controller_rules() -> Vec<PolicyRule> {
     ]
 }
 
-/// Private `ClusterRole` for the in-process storage version migrator
-/// (`bootstrappolicy/controller_policy.go` + `get`/`list`/`watch` on
-/// `storageversionmigrations`).
+/// Private `ClusterRole` for the in-process storage version migrator, matching
+/// upstream `system:controller:storage-version-migrator-controller` verbatim
+/// (`bootstrappolicy/controller_policy.go` 4 rules; watches use the shared
+/// `system:kube-controller-manager` informer identity and re-reads use `list`).
 #[must_use]
 pub fn storage_version_migrator_controller_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER),
-        rules: Some(storage_version_migrator_controller_rules()),
+        rules: Some(upstream_controller_rules(
+            LEGACY_ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+        )),
         aggregation_rule: None,
     }
 }
@@ -2495,7 +2518,7 @@ pub fn legacy_v13_storage_version_migrator_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(LEGACY_ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER),
-        rules: Some(storage_version_migrator_controller_rules()),
+        rules: Some(legacy_v13_storage_version_migrator_rules()),
         aggregation_rule: None,
     }
 }
