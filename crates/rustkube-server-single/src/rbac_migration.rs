@@ -9,7 +9,19 @@
 //! after that one, in order, committing each row's marker after its steps.
 //!
 //! **Row format** — to change a built-in role or grant a new one, append ONE
-//! row (never edit or reorder an existing row, never reuse a marker):
+//! row (never edit or reorder an existing row, never reuse a marker).
+//!
+//! **Reserve the marker first** (collision-free IDs, see
+//! `crates/xtask/src/migration_ledger.rs`): append
+//! `<next id> = "v<next id>-<slug>"` to the `[rbac]` table of
+//! `migrations/ledger.toml` in a one-line commit that lands before the code;
+//! the row's constant is then `MIGRATION_V<id>_*` with exactly that marker.
+//! The table's markers must be a prefix of the ledger's non-withdrawn
+//! entries, in order (`cargo xtask migration-ledger`, part of `ci-fast`, and
+//! `tests::migrations_follow_the_reserved_ledger`), so two branches can
+//! never both claim `v<N>` and a row can never land BEHIND a marker a store
+//! may already have recorded (which the single "last applied" marker below
+//! would skip forever). The stored marker format is unchanged.
 //!
 //! ```ignore
 //! Row {
@@ -751,6 +763,49 @@ async fn edit_role<C: RkClient>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reserved-ID ledger (`migrations/ledger.toml`, `[rbac]`): the
+    /// table's markers are exactly a prefix of its non-withdrawn entries, in
+    /// order, and every marker carries its ledger id (`v<id>-<slug>`).
+    /// Pending reservations may follow; a row may never skip one.
+    #[test]
+    fn migrations_follow_the_reserved_ledger() {
+        const LEDGER: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../migrations/ledger.toml"
+        ));
+        let mut in_rbac = false;
+        let mut reserved: Vec<(u32, String)> = Vec::new();
+        for line in LEDGER.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_rbac = line == "[rbac]";
+                continue;
+            }
+            if !in_rbac || line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (id, value) = line.split_once('=').expect("`<id> = \"<marker>\"`");
+            let id: u32 = id.trim().parse().expect("integer id");
+            let value = value.split(" #").next().unwrap().trim().trim_matches('"');
+            if let Some(&(last, _)) = reserved.last() {
+                assert!(id > last, "ledger ids strictly increase: {last} then {id}");
+            }
+            reserved.push((id, value.to_owned()));
+        }
+        let live: Vec<&(u32, String)> = reserved.iter().filter(|(_, m)| m != "withdrawn").collect();
+        assert!(
+            MIGRATIONS.len() <= live.len(),
+            "every MIGRATIONS row needs a reservation in migrations/ledger.toml"
+        );
+        for (row, (id, marker)) in MIGRATIONS.iter().zip(live) {
+            assert_eq!(
+                std::str::from_utf8(row.marker).unwrap(),
+                marker,
+                "MIGRATIONS must follow migrations/ledger.toml [rbac] in order"
+            );
+            assert!(marker.starts_with(&format!("v{id}-")), "{id} = {marker:?}");
+        }
+    }
 
     /// The table is append-only data: unique markers in the recorded
     /// historical order, and every `Replace` chain of a role links (each

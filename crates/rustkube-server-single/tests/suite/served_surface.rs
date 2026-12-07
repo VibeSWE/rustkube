@@ -26,6 +26,13 @@
 //! * nothing outside the upstream surface is served.
 //!
 //! There is no ledger of exceptions.
+//!
+//! `missing` is never merged by hand: with `RK_SERVED_SURFACE_OUT=<file>` the
+//! test writes the served snapshot it fetched (before comparing), and
+//! `cargo xtask regen-surface --served <file>` (or `--boot`, which runs this
+//! test) drops every served key from `missing` — prune-only, so the ratchet
+//! still fails on a resource that stopped being served. See
+//! `crates/xtask/src/served_surface.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -422,6 +429,9 @@ async fn served_surface_matches_upstream_for_done_nodes() {
     };
 
     let served = fetch_served(admin).await;
+    if let Some(out) = std::env::var_os("RK_SERVED_SURFACE_OUT") {
+        std::fs::write(&out, format!("{served:#}\n")).unwrap();
+    }
     let failures = compare(&fixture, &served, &statuses);
     assert!(
         failures.is_empty(),

@@ -912,6 +912,11 @@ def main() -> int:
     ap.add_argument("--server-bin", type=Path, required=True, help="release rustkube-server-single binary")
     ap.add_argument("--kubectl", type=Path, help="kubectl binary (default: the pinned v1.37 of the skew harness)")
     ap.add_argument("--report", type=Path, help="write the JSON report here")
+    ap.add_argument(
+        "--served-out",
+        type=Path,
+        help="write the served discovery snapshot here (input of `cargo xtask regen-surface --served`)",
+    )
     ap.add_argument("--work-dir", type=Path, help="keep server data and logs here (default: a removed temp dir)")
     args = ap.parse_args()
 
@@ -966,6 +971,9 @@ def main() -> int:
         report["serverVersion"] = k.raw("/version")["gitVersion"]
 
         served = discover(k)
+        if args.served_out:
+            args.served_out.parent.mkdir(parents=True, exist_ok=True)
+            args.served_out.write_text(surface.dump(served))
         failures, tally = surface.compare(fixture, served, statuses)
         report["surface"] = {
             "served": len(tally["served"]),

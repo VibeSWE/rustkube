@@ -19,6 +19,11 @@
 //!   Kubernetes `e2e.test`, runs unmodified `e2e.test` / `sonobuoy` over native
 //!   Protobuf (`application/vnd.kubernetes.protobuf`), evaluates ratchet
 //!   regressions/promotions, and archives immutable run artifacts.
+//! * [`served_surface`]: `regen-surface` — generated, conflict-free `missing`
+//!   list of `tools/served-surface/surface.json` (prune-only regen, git merge
+//!   driver, `--check`).
+//! * [`migration_ledger`]: `migration-ledger` — reserved, collision-free IDs
+//!   of numbered durable migrations (`migrations/ledger.toml`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -28,4 +33,6 @@ pub mod conformance_ratchet;
 pub mod dep_lint;
 pub mod doc_lint;
 pub mod ledger;
+pub mod migration_ledger;
 pub mod perf_lint;
+pub mod served_surface;

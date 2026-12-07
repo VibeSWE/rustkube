@@ -4,7 +4,8 @@
 # Runs:
 #   1. Optional rustfmt check (`CI_CHECK_FMT=1`)
 #   2. Single-process xtask Tier-1 guardrails (`cargo --locked xtask ci-fast`:
-#      doc-lint, dep-lint, perf-lint, apigen --check, ledger-check)
+#      doc-lint, dep-lint, perf-lint, apigen --check, ledger-check,
+#      regen-surface --check, migration-ledger)
 #   3. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
 #   4. Strict workspace clippy (`cargo clippy --locked --workspace --exclude <quarantined/spikes> --all-targets -- -D warnings`)
 #   5. Workspace unit, property, guardrail, and scoped doc tests (auto-detects `cargo-nextest` + scoped `cargo test --doc`, falls back to `cargo test`)
@@ -91,7 +92,7 @@ ci_fast_args=(--locked xtask ci-fast --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then
     ci_fast_args+=(--base-ref "$CI_BASE_REF")
 fi
-run_step "xtask ci-fast (doc-lint + dep-lint + perf-lint + apigen --check + ledger-check)" cargo "${ci_fast_args[@]}"
+run_step "xtask ci-fast (doc-lint + dep-lint + perf-lint + apigen --check + ledger-check + regen-surface --check + migration-ledger)" cargo "${ci_fast_args[@]}"
 
 if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
     ratchet_args=(--locked xtask conformance-ratchet verify --ledger conformance/ledger.toml --report "$CI_CONFORMANCE_REPORT")

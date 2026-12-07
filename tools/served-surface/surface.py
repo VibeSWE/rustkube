@@ -36,6 +36,11 @@ The fixture has two hand-reviewed parts next to the recorded one:
 
 There is no ledger of exceptions. A branch that newly serves a resource
 deletes that resource's line(s) from ``missing`` and changes nothing else.
+``missing`` is never merged by hand: ``cargo xtask regen-surface`` regenerates
+it (prune-only: it drops served keys, never adds one), is the git merge driver
+of this file (set-wise 3-way merge), and ``--check`` runs in ``xtask ci-fast``
+(see ``crates/xtask/src/served_surface.rs``). ``run.sh --served-out <file>``
+writes the served snapshot that ``regen-surface --served <file>`` consumes.
 
 `crates/rustkube-server-single/tests/suite/served_surface.rs` implements the
 same rules in Rust for the tier-1 run.
