@@ -95,6 +95,12 @@ pub const NODE_MONITOR_PERIOD: Duration = Duration::from_secs(5);
 pub const ZONE_LABEL: &str = "topology.kubernetes.io/zone";
 /// `topology.kubernetes.io/region`.
 pub const REGION_LABEL: &str = "topology.kubernetes.io/region";
+/// Deprecated `failure-domain.beta.kubernetes.io/zone`
+/// (`k8s.io/component-helpers/node/topology/helpers.go:40`).
+pub const LEGACY_ZONE_LABEL: &str = "failure-domain.beta.kubernetes.io/zone";
+/// Deprecated `failure-domain.beta.kubernetes.io/region`
+/// (`k8s.io/component-helpers/node/topology/helpers.go:45`).
+pub const LEGACY_REGION_LABEL: &str = "failure-domain.beta.kubernetes.io/region";
 /// Namespace of the per-node heartbeat Leases.
 pub const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 /// Nodes with this label count in no zone (upstream
@@ -212,15 +218,31 @@ pub fn compute_zone_state(ready: usize, not_ready: usize, threshold: f64) -> Zon
     ZoneState::Normal
 }
 
-/// Upstream `getZoneKey`: `region:\0:zone`.
+/// Upstream `nodetopology.GetZoneKey`
+/// (`k8s.io/component-helpers/node/topology/helpers.go:31-58`): checks the
+/// deprecated `failure-domain.beta.kubernetes.io/{zone,region}` labels first
+/// and falls back to `topology.kubernetes.io/{zone,region}`; returns `""`
+/// when both are empty, otherwise `region:\0:zone`.
 #[must_use]
 pub fn zone_key(node: &Node) -> String {
-    let region = node.metadata.label(REGION_LABEL).unwrap_or_default();
-    let zone = node.metadata.label(ZONE_LABEL).unwrap_or_default();
+    let zone = node
+        .metadata
+        .label(LEGACY_ZONE_LABEL)
+        .or_else(|| node.metadata.label(ZONE_LABEL))
+        .unwrap_or_default();
+    let region = node
+        .metadata
+        .label(LEGACY_REGION_LABEL)
+        .or_else(|| node.metadata.label(REGION_LABEL))
+        .unwrap_or_default();
+    if region.is_empty() && zone.is_empty() {
+        return String::new();
+    }
     format!("{region}:\u{0}:{zone}")
 }
 
-/// Upstream `ReducedQPSFunc` / `HealthyQPSFunc` per zone state.
+/// Upstream `ReducedQPSFunc` / `HealthyQPSFunc` per zone state
+/// (`pkg/controller/nodelifecycle/node_lifecycle_controller.go:1263-1274`).
 #[must_use]
 pub fn zone_eviction_rate(cfg: &NodeLifecycleConfig, state: ZoneState, zone_size: usize) -> f64 {
     match state {
@@ -528,7 +550,112 @@ impl EvictionDeadlines {
     }
 }
 
-/// NodeLifecycle + taint-eviction reconciler (one key per node).
+/// Single cluster-wide workqueue key used by `NodeLifecycleController` so
+/// every monitor pass evaluates ALL nodes' health first, computes cluster/zone
+/// disruption second, and applies taints/evictions third (matching upstream
+/// `monitorNodeHealth`, `pkg/controller/nodelifecycle/node_lifecycle_controller.go:690-793`).
+const CLUSTER_MONITOR_KEY: &str = "__cluster__";
+
+/// Namespace prefix for per-node `NoSchedule` taint mirroring keys, matching
+/// upstream's independent `doNoScheduleTaintingPass` loop
+/// (`pkg/controller/nodelifecycle/node_lifecycle_controller.go:467`) so
+/// `NoSchedule` condition mirroring proceeds even while `monitorNodeHealth`
+/// is awaiting a live Lease GET.
+const NO_SCHEDULE_KEY_NS: &str = "__noschedule__";
+
+/// Per-zone burst-1 eviction token bucket supporting upstream's `SwapLimiter`
+/// drain semantics (`pkg/controller/nodelifecycle/scheduler/rate_limited_queue.go:284-308`).
+#[derive(Clone, Debug)]
+struct ZoneLimiter {
+    qps: f64,
+    /// Next instant a token is available (`None` = token immediately available
+    /// when `qps > 0.0`).
+    next_token: Option<RuntimeInstant>,
+}
+
+impl ZoneLimiter {
+    fn new(qps: f64) -> Self {
+        Self {
+            qps,
+            next_token: None,
+        }
+    }
+
+    fn interval_for(qps: f64) -> Duration {
+        Duration::try_from_secs_f64(1.0 / qps).unwrap_or(Duration::MAX)
+    }
+
+    fn try_accept(&mut self, now: RuntimeInstant) -> bool {
+        if self.qps <= 0.0 {
+            return false;
+        }
+        if self.next_token.is_some_and(|next| next > now) {
+            return false;
+        }
+        self.next_token = Some(now.saturating_add(Self::interval_for(self.qps)));
+        true
+    }
+
+    fn wait_duration(&self, now: RuntimeInstant) -> Duration {
+        if self.qps <= 0.0 {
+            return NODE_MONITOR_PERIOD;
+        }
+        self.next_token
+            .map_or(Duration::ZERO, |next| next.saturating_duration_since(now))
+    }
+
+    /// Upstream `RateLimitedTimedQueue.SwapLimiter` (`rate_limited_queue.go:284-308`):
+    /// when QPS changes and the old limiter could not issue a token
+    /// (`!old.try_accept(now)`), drain the replacement burst-1 bucket so no
+    /// immediate token is issued after recovery.
+    fn swap(&mut self, new_qps: f64, now: RuntimeInstant) {
+        let same = (self.qps <= 0.0 && new_qps <= 0.0)
+            || (self.qps > 0.0 && new_qps > 0.0 && (self.qps - new_qps).abs() <= f64::EPSILON);
+        if same {
+            return;
+        }
+        let old_accepted = self.try_accept(now);
+        self.qps = new_qps;
+        if new_qps <= 0.0 {
+            self.next_token = None;
+        } else if !old_accepted {
+            self.next_token = Some(now.saturating_add(Self::interval_for(new_qps)));
+        } else {
+            self.next_token = None;
+        }
+    }
+}
+
+/// Prior token-bucket state captured when `take_token` succeeds, used to
+/// refund the token if the subsequent node taint update fails.
+struct TokenGuard {
+    zone: String,
+    prev: Option<RuntimeInstant>,
+}
+
+/// Controller-wide Lease-cache consistency gate (`node_lifecycle_controller.go:850,972`).
+#[derive(Clone, Debug)]
+enum LeaseGate {
+    /// Waiting until the Lease informer observes `min_rv` (or newer).
+    MinRv { min_rv: String },
+}
+
+/// Outcome of `health_pass` for one node in Phase 1.
+enum HealthOutcome {
+    /// Node stayed Ready/within grace or was already Unknown.
+    Unchanged(Arc<NodeObj>, Option<Duration>),
+    /// Node transitioned to `Unknown` in this pass.
+    MarkedUnknown(Arc<NodeObj>),
+    /// Live Lease read disagreed with the Lease informer cache: controller-wide
+    /// consistency gate is now tripped; suspend all remaining health decisions.
+    GateTripped(Arc<NodeObj>),
+    /// Transient read error or stale GET (informer already moved ahead): skip
+    /// this node for this pass without tripping the controller-wide gate.
+    ShortCircuit(Arc<NodeObj>),
+}
+
+/// NodeLifecycle + taint-eviction reconciler (runs cluster-wide health,
+/// disruption, and tainting passes in upstream `monitorNodeHealth` order).
 pub struct NodeLifecycleController<C, S> {
     ctx: ControllerContext<C, S>,
     nodes: Lister<NodeObj>,
@@ -540,8 +667,16 @@ pub struct NodeLifecycleController<C, S> {
     started: Time,
     health: Mutex<HashMap<String, Health>>,
     deadlines: EvictionDeadlines,
-    /// Per-zone token bucket (burst 1): the next instant a token is free.
-    limiters: Mutex<HashMap<String, RuntimeInstant>>,
+    /// Per-zone token bucket (burst 1) with upstream `SwapLimiter` drain semantics.
+    limiters: Mutex<HashMap<String, ZoneLimiter>>,
+    /// Per-zone last observed `ZoneState` (`node_lifecycle_controller.go:1062-1137`).
+    zone_states: Mutex<HashMap<String, ZoneState>>,
+    /// Whether every zone was in `FullDisruption` on the previous pass.
+    was_all_fully_disrupted: Mutex<bool>,
+    /// Controller-wide Lease consistency gate (`node_lifecycle_controller.go:850,972`).
+    lease_gate: Mutex<Option<LeaseGate>>,
+    /// Highest `resourceVersion` delivered by the Lease informer so far.
+    highest_lease_rv: Arc<Mutex<String>>,
     timer: DeadlineTimer<ObjectKey>,
 }
 
@@ -572,10 +707,14 @@ fn pod_event_keys(
             || node_condition(&n, "Ready").is_some_and(|c| c.status != "True")
     });
     if interesting {
-        vec![ObjectKey::cluster(name)]
+        vec![ObjectKey::cluster(CLUSTER_MONITOR_KEY)]
     } else {
         Vec::new()
     }
+}
+
+fn rv_at_least(observed: &str, target: &str) -> bool {
+    !observed.is_empty() && (observed == target || is_stale_rv(target, observed))
 }
 
 enum TaintStep {
@@ -583,14 +722,23 @@ enum TaintStep {
     RetryAfter(Duration),
 }
 
+/// Result of Phase 3 processing for a single node.
+#[derive(Default)]
+struct Phase3Outcome {
+    evict_wake: Option<Duration>,
+    retry_wake: Option<Duration>,
+    unhealthy: bool,
+    err: Option<ControllerError>,
+}
+
 /// Outcome of the live Lease read guarding an `Unknown` decision.
 enum LeaseCheck {
-    /// The live Lease carries a renewal the informer has not delivered:
-    /// it counts as the heartbeat.
-    Renewed,
-    /// The live Lease is newer than the informer's copy (same renewal):
-    /// wait for the informer to catch up before judging the node.
+    /// Live Lease is ahead of (or deleted vs) the informer cache: trip the
+    /// controller-wide consistency gate until the Lease informer catches up.
     Lagging,
+    /// Informer cache already moved ahead of the in-flight GET response:
+    /// defer this node without tripping the controller-wide gate.
+    StaleGet,
     /// No newer renewal (or no Lease at all): the node is unresponsive.
     Confirmed,
 }
@@ -668,6 +816,10 @@ where
             health: Mutex::new(HashMap::new()),
             deadlines: EvictionDeadlines::default(),
             limiters: Mutex::new(HashMap::new()),
+            zone_states: Mutex::new(HashMap::new()),
+            was_all_fully_disrupted: Mutex::new(false),
+            lease_gate: Mutex::new(None),
+            highest_lease_rv: Arc::new(Mutex::new(String::new())),
             timer,
         }
     }
@@ -675,21 +827,44 @@ where
     /// Builds the informer-wired [`Controller`].
     pub fn into_controller(
         self,
-        config: ControllerConfig,
+        mut config: ControllerConfig,
         inf: &NodeLifecycleInformers,
     ) -> Result<Arc<Controller<ObjectKey, Self>>, ControllerError> {
+        // Reserve at least 2 workers so the independent `doNoScheduleTaintingPass`
+        // (`NO_SCHEDULE_KEY_NS`) never starves behind a live Lease GET in
+        // `monitorNodeHealth` (`CLUSTER_MONITOR_KEY`).
+        config.max_concurrent_reconciles = config.max_concurrent_reconciles.max(2);
         let nodes = self.nodes.clone();
         let deadlines = self.deadlines.clone();
         let timer = self.timer.clone();
+        let highest_lease_rv = Arc::clone(&self.highest_lease_rv);
         let ctrl = Arc::new(Controller::new(self, config)?);
-        ctrl.watch_informer_keys(&inf.nodes);
+        ctrl.watch_informer_many(&inf.nodes, |ev| {
+            let mut keys = vec![ObjectKey::cluster(CLUSTER_MONITOR_KEY)];
+            if !matches!(ev, InformerEvent::Deleted(_)) {
+                keys.push(ObjectKey::namespaced(
+                    NO_SCHEDULE_KEY_NS,
+                    &ev.object().metadata.name,
+                ));
+            }
+            keys
+        });
         ctrl.watch_informer_many(&inf.pods, move |ev| pod_event_keys(&nodes, &deadlines, ev));
-        // Lease renewals are heartbeats: re-examine the node (also a
-        // startup sync barrier, so no node is judged before Leases load).
-        ctrl.watch_informer_many(&inf.leases, |ev| {
+        // Lease renewals are heartbeats and advance the consistency watermark
+        // (also a startup sync barrier, so no node is judged before Leases load).
+        ctrl.watch_informer_many(&inf.leases, move |ev| {
             let lease = ev.object();
             if lease.metadata.namespace == NODE_LEASE_NAMESPACE {
-                vec![ObjectKey::cluster(&lease.metadata.name)]
+                let rv = lease.metadata.resource_version.as_str();
+                if !rv.is_empty() {
+                    let mut high = highest_lease_rv
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if high.is_empty() || is_stale_rv(&high, rv) {
+                        rv.clone_into(&mut high);
+                    }
+                }
+                vec![ObjectKey::cluster(CLUSTER_MONITOR_KEY)]
             } else {
                 Vec::new()
             }
@@ -701,6 +876,55 @@ where
             }
         });
         Ok(ctrl)
+    }
+
+    /// Upstream `consistencyStore.EnsureReady` (`node_lifecycle_controller.go:850`):
+    /// returns `true` when the Lease informer has caught up to any recorded
+    /// live-read mismatch; clears the gate once satisfied.
+    fn lease_gate_ready(&self) -> bool {
+        let mut gate = self
+            .lease_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(pending) = gate.as_ref() else {
+            return true;
+        };
+        let satisfied = match pending {
+            LeaseGate::MinRv { min_rv } => {
+                let high_ok = {
+                    let high = self
+                        .highest_lease_rv
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    rv_at_least(&high, min_rv)
+                };
+                high_ok
+                    || self
+                        .leases
+                        .list_namespace(NODE_LEASE_NAMESPACE)
+                        .iter()
+                        .any(|l| rv_at_least(&l.metadata.resource_version, min_rv))
+            }
+        };
+        if satisfied {
+            *gate = None;
+        }
+        satisfied
+    }
+
+    fn trip_lease_gate(&self, next: LeaseGate) {
+        let mut gate = self
+            .lease_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match (gate.as_mut(), &next) {
+            (Some(LeaseGate::MinRv { min_rv }), LeaseGate::MinRv { min_rv: incoming }) => {
+                if is_stale_rv(min_rv, incoming) {
+                    min_rv.clone_from(incoming);
+                }
+            }
+            _ => *gate = Some(next),
+        }
     }
 
     /// Refreshes the probe time; returns `(time since probe, grace)`.
@@ -784,19 +1008,14 @@ where
         }
     }
 
-    /// Upstream v1.37 circuit breaker (`node_lifecycle_controller.go`): a
-    /// quorum read of `kube-node-lease/<node>` before an expired cached
-    /// heartbeat is trusted. A renewal the informer has not delivered yet
-    /// refreshes the probe; a live Lease newer than the cached one (by
-    /// `resourceVersion`) suspends the decision until the informer catches
-    /// up (its event re-queues the node); only `NotFound` or a Lease
-    /// identical to the cached one confirms the node is unresponsive.
-    ///
-    /// The informer keeps running while the GET is in flight: a renewal it
-    /// delivers meanwhile (a renewTime newer than the pre-GET heartbeat or
-    /// than the live response, or a resourceVersion newer than the live
-    /// response) makes the older GET response stale, so the decision is
-    /// deferred (the Lease event re-queues the node).
+    /// Upstream v1.37 circuit breaker (`node_lifecycle_controller.go:963-990`):
+    /// a quorum read of `kube-node-lease/<node>` before an expired cached
+    /// heartbeat is trusted. Whenever the live Lease's `resourceVersion`
+    /// disagrees with the Lease informer cache (or the cache lags behind a
+    /// live deletion), this trips the controller-wide consistency gate
+    /// ([`Self::trip_lease_gate`]) so ALL health decisions suspend until the
+    /// Lease informer catches up. If the informer moved ahead while the GET
+    /// was in flight, the stale GET is ignored for this pass.
     async fn live_lease_check(&self, node: &str) -> Result<LeaseCheck, ControllerError> {
         let pre_renew = self
             .health
@@ -818,89 +1037,81 @@ where
         {
             Ok(l) => l,
             Err(e) if is_not_found(&e) => {
-                // A Lease the informer delivered meanwhile beats NotFound.
-                return Ok(if self.leases.get(NODE_LEASE_NAMESPACE, node).is_some() {
-                    LeaseCheck::Lagging
-                } else {
-                    LeaseCheck::Confirmed
-                });
+                // Upstream `node_lifecycle_controller.go:987`: a 404 live
+                // Lease GET confirms no newer server renewal exists and is
+                // accepted immediately without tripping the consistency gate
+                // (so delete + same-name recreate never wedges the gate).
+                return Ok(LeaseCheck::Confirmed);
             }
             Err(e) => return Err(e),
         };
-        // Post-GET recheck of the informer cache against BOTH the pre-GET
-        // heartbeat and the live response.
-        if self
-            .leases
-            .get(NODE_LEASE_NAMESPACE, node)
-            .is_some_and(|cached| cached_lease_moved_on(pre_renew, &live, &cached))
+        let cached = self.leases.get(NODE_LEASE_NAMESPACE, node);
+        if cached
+            .as_ref()
+            .is_some_and(|c| cached_lease_moved_on(pre_renew, &live, c))
         {
-            return Ok(LeaseCheck::Lagging);
+            return Ok(LeaseCheck::StaleGet);
         }
-        if let Some(r) = live.spec.renew_time {
-            let now = self.ctx.clock.now_monotonic();
-            let mut health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = health.get_mut(node) {
-                if entry.renew.is_none_or(|old| old < r) {
-                    entry.probe = now;
-                    entry.carried = Duration::ZERO;
-                    entry.renew = Some(r);
-                    return Ok(LeaseCheck::Renewed);
+        match final_lease_check(pre_renew, &live, cached.as_deref().map(|c| &c.0)) {
+            LeaseCheck::Confirmed => Ok(LeaseCheck::Confirmed),
+            LeaseCheck::StaleGet => Ok(LeaseCheck::StaleGet),
+            LeaseCheck::Lagging => {
+                if !live.metadata.resource_version.is_empty() {
+                    self.trip_lease_gate(LeaseGate::MinRv {
+                        min_rv: live.metadata.resource_version.clone(),
+                    });
                 }
+                Ok(LeaseCheck::Lagging)
             }
         }
-        // Final cache read: the informer may have delivered a renewal since
-        // the first recheck. Only a cached Lease IDENTICAL to the live one
-        // (same resourceVersion, no newer renewTime) confirms; one behind
-        // (informer lagging) or ahead (renewed meanwhile) defers.
-        let cached = self.leases.get(NODE_LEASE_NAMESPACE, node);
-        Ok(final_lease_check(
-            pre_renew,
-            &live,
-            cached.as_deref().map(|c| &c.0),
-        ))
     }
 
-    /// Grace-period pass: may write `Unknown` conditions. Returns the
-    /// (possibly fresh) node and the time until the grace period expires
-    /// (or until the circuit breaker re-checks).
-    async fn health_pass(
-        &self,
-        node: Arc<NodeObj>,
-    ) -> Result<(Arc<NodeObj>, Option<Duration>), ControllerError> {
+    /// Grace-period pass for one node: may write `Unknown` conditions.
+    async fn health_pass(&self, node: Arc<NodeObj>) -> Result<HealthOutcome, ControllerError> {
         let (since, grace) = self.observe(&node);
         if since < grace {
-            return Ok((node, Some(grace.saturating_sub(since))));
+            return Ok(HealthOutcome::Unchanged(
+                node,
+                Some(grace.saturating_sub(since)),
+            ));
         }
         let mut updated = (*node).clone();
         if !mark_conditions_unknown(&mut updated, self.ctx.now()) {
-            return Ok((node, None));
+            return Ok(HealthOutcome::Unchanged(node, None));
         }
         match self.live_lease_check(&node.metadata.name).await {
-            Ok(LeaseCheck::Renewed) => return Ok((node, Some(grace))),
-            // A lagging informer, or a failed read (non-`NotFound`): never
-            // judge the node now; re-check on the monitor period.
-            Ok(LeaseCheck::Lagging) | Err(_) => return Ok((node, Some(NODE_MONITOR_PERIOD))),
+            Ok(LeaseCheck::Lagging) => return Ok(HealthOutcome::GateTripped(node)),
+            Ok(LeaseCheck::StaleGet) | Err(_) => return Ok(HealthOutcome::ShortCircuit(node)),
             Ok(LeaseCheck::Confirmed) => {}
         }
-        let fresh = self
+        // Upstream `node_lifecycle_controller.go:740-743`: if updating a
+        // node's health status fails, skip ONLY that node (do not evict its
+        // pods or abort the remaining nodes in the sorted cluster pass).
+        let Ok(fresh) = self
             .ctx
             .sink
             .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
-            .await?;
+            .await
+        else {
+            return Ok(HealthOutcome::ShortCircuit(node));
+        };
         self.record_own_write(&fresh);
-        Ok((Arc::new(fresh), None))
+        Ok(HealthOutcome::MarkedUnknown(Arc::new(fresh)))
     }
 
     /// Upstream `MarkPodsNotReady` for a node whose `Ready` is not `True`.
+    /// Continues past per-pod errors so one failing pod status update does not
+    /// block marking the remaining pods on the node.
     async fn mark_pods_not_ready(
         &self,
         node: &Node,
         pods: &[Arc<PodObj>],
-    ) -> Result<(), ControllerError> {
+    ) -> Option<ControllerError> {
         if node_condition(node, "Ready").is_none_or(|c| c.status == "True") {
-            return Ok(());
+            return None;
         }
         let now = self.ctx.now();
+        let mut first_err: Option<ControllerError> = None;
         for pod in pods
             .iter()
             .filter(|p| is_pod_ready(p) && p.metadata.deletion_timestamp.is_none())
@@ -923,65 +1134,215 @@ where
             {
                 Ok(_) => {}
                 Err(e) if crate::util::is_not_found(&e) || crate::util::is_conflict(&e) => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
             }
         }
-        Ok(())
+        first_err
     }
 
-    /// `(state, size)` of `zone` plus whether every zone is fully disrupted.
-    fn zone_view(&self, zone: &str) -> (ZoneState, usize, bool) {
+    /// Phase 2 (`handleDisruption`, `node_lifecycle_controller.go:1050-1138`):
+    /// computes zone states from ALL post-health-pass node conditions collected
+    /// in Phase 1, updates per-zone rate limiters via [`ZoneLimiter::swap`]
+    /// (draining the replacement bucket when the old limiter could not issue a
+    /// token, `rate_limited_queue.go:294`), and returns whether the cluster is
+    /// in control-plane full-disruption mode.
+    fn handle_disruption(&self, evaluated: &[&Node], all_nodes: &[Arc<NodeObj>]) -> bool {
         let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
-        // Zone existence is tracked independently of health counting: a
-        // zone holding only excluded nodes keeps its token bucket.
         let mut zones: HashSet<String> = HashSet::new();
-        for n in self.nodes.list_all() {
-            let key = zone_key(&n);
+        for n in all_nodes {
+            zones.insert(zone_key(n));
+        }
+        for n in evaluated {
+            let key = zone_key(n);
+            zones.insert(key.clone());
             if n.metadata.label(EXCLUDE_DISRUPTION_LABEL).is_some() {
-                zones.insert(key);
                 continue;
             }
-            let e = counts.entry(key.clone()).or_insert((0, 0));
-            zones.insert(key);
-            if node_condition(&n, "Ready").is_some_and(|c| c.status == "True") {
+            let e = counts.entry(key).or_insert((0, 0));
+            if node_condition(n, "Ready").is_some_and(|c| c.status == "True") {
                 e.0 += 1;
             } else {
                 e.1 += 1;
             }
         }
-        let thr = self.cfg.unhealthy_zone_threshold;
-        let all_full = !counts.is_empty()
-            && counts
-                .values()
-                .all(|(r, nr)| compute_zone_state(*r, *nr, thr) == ZoneState::FullDisruption);
-        self.limiters
+        let all_are_fully_disrupted = !counts.is_empty()
+            && counts.values().all(|&(r, nr)| {
+                compute_zone_state(r, nr, self.cfg.unhealthy_zone_threshold)
+                    == ZoneState::FullDisruption
+            });
+        let now = self.ctx.clock.now_monotonic();
+        let mut limiters = self.limiters.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut zone_states = self
+            .zone_states
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|z, _| zones.contains(z));
-        let (r, nr) = counts.get(zone).copied().unwrap_or((0, 0));
-        (compute_zone_state(r, nr, thr), r + nr, all_full)
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut was_all_full = self
+            .was_all_fully_disrupted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        limiters.retain(|z, _| zones.contains(z));
+        zone_states.retain(|z, _| zones.contains(z));
+
+        // Ensure every known zone has a limiter initialized.
+        for z in &zones {
+            let (r, nr) = counts.get(z).copied().unwrap_or((0, 0));
+            let state = compute_zone_state(r, nr, self.cfg.unhealthy_zone_threshold);
+            let target_rate = if all_are_fully_disrupted {
+                0.0
+            } else {
+                zone_eviction_rate(&self.cfg, state, r + nr)
+            };
+            limiters
+                .entry(z.clone())
+                .or_insert_with(|| ZoneLimiter::new(target_rate));
+        }
+
+        if all_are_fully_disrupted {
+            for z in &zones {
+                if let Some(lim) = limiters.get_mut(z) {
+                    lim.swap(0.0, now);
+                }
+                zone_states.insert(z.clone(), ZoneState::FullDisruption);
+            }
+            *was_all_full = true;
+            return true;
+        }
+
+        if *was_all_full {
+            // Exiting control-plane disruption mode (`node_lifecycle_controller.go:1109-1124`):
+            // reset probe timestamps on all nodes and swap every zone limiter
+            // from 0.0 to its active rate (starting drained).
+            let mut health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+            for n in all_nodes {
+                if let Some(entry) = health.get_mut(&n.metadata.name) {
+                    entry.probe = now;
+                    entry.carried = Duration::ZERO;
+                }
+            }
+            drop(health);
+            for z in &zones {
+                let (r, nr) = counts.get(z).copied().unwrap_or((0, 0));
+                let state = compute_zone_state(r, nr, self.cfg.unhealthy_zone_threshold);
+                let rate = zone_eviction_rate(&self.cfg, state, r + nr);
+                if let Some(lim) = limiters.get_mut(z) {
+                    lim.swap(rate, now);
+                }
+                zone_states.insert(z.clone(), state);
+            }
+            *was_all_full = false;
+            return false;
+        }
+
+        // Upstream `node_lifecycle_controller.go:1128-1136`: swap/drain a
+        // zone's rate limiter ONLY when the zone's state changes so a stable
+        // partially-disrupted zone keeps its existing rate (e.g. 0 QPS).
+        for z in &zones {
+            let (r, nr) = counts.get(z).copied().unwrap_or((0, 0));
+            let state = compute_zone_state(r, nr, self.cfg.unhealthy_zone_threshold);
+            if zone_states.get(z).copied() == Some(state) {
+                continue;
+            }
+            let rate = zone_eviction_rate(&self.cfg, state, r + nr);
+            if let Some(lim) = limiters.get_mut(z) {
+                lim.swap(rate, now);
+            }
+            zone_states.insert(z.clone(), state);
+        }
+        false
     }
 
-    /// Takes a zone token or returns how long until one is free.
-    fn take_token(&self, zone: &str, rate: f64) -> Result<(), Duration> {
-        if rate <= 0.0 {
-            return Err(NODE_MONITOR_PERIOD);
-        }
-        let interval = Duration::try_from_secs_f64(1.0 / rate).unwrap_or(Duration::MAX);
+    /// Takes a zone token from the Phase-2 limiter, returning a [`TokenGuard`]
+    /// so the caller can restore the bucket if the node taint write fails
+    /// (e.g. 409 Conflict against `sync_no_schedule`), or returns how long until
+    /// one is free.
+    fn take_token(&self, zone: &str) -> Result<TokenGuard, Duration> {
         let now = self.ctx.clock.now_monotonic();
         let mut lim = self.limiters.lock().unwrap_or_else(PoisonError::into_inner);
-        match lim.get(zone) {
-            Some(next) if *next > now => Err(next.saturating_duration_since(now)),
-            _ => {
-                lim.insert(zone.to_owned(), now.saturating_add(interval));
-                Ok(())
+        let entry = lim
+            .entry(zone.to_owned())
+            .or_insert_with(|| ZoneLimiter::new(self.cfg.eviction_rate));
+        let prev = entry.next_token;
+        if entry.try_accept(now) {
+            Ok(TokenGuard {
+                zone: zone.to_owned(),
+                prev,
+            })
+        } else {
+            Err(entry.wait_duration(now))
+        }
+    }
+
+    /// Refunds a zone token when a planned `NoExecute` taint update fails
+    /// before taking effect (so 409 conflicts never burn the zone's burst).
+    fn restore_token(&self, guard: &TokenGuard) {
+        let mut lim = self.limiters.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = lim.get_mut(&guard.zone) {
+            entry.next_token = guard.prev;
+        }
+    }
+
+    /// Mirrors ONLY `NoSchedule` taints (leaving `NoExecute` taints untouched)
+    /// when a node's health pass was short-circuited by the Lease consistency
+    /// gate (`node_lifecycle_controller.go` runs `doNoScheduleTaintingPass`
+    /// independently of `monitorNodeHealth`).
+    fn plan_no_schedule_only(&self, node: &Node) -> Option<Vec<Taint>> {
+        let want_ns = desired_no_schedule(node);
+        let mut taints: Vec<Taint> = node
+            .spec
+            .taints
+            .iter()
+            .filter(|t| {
+                !(t.effect == NO_SCHEDULE
+                    && MANAGED_NO_SCHEDULE.contains(&t.key.as_str())
+                    && !want_ns.contains(&t.key.as_str()))
+            })
+            .cloned()
+            .collect();
+        for key in want_ns {
+            if !taints
+                .iter()
+                .any(|t| t.key == key && t.effect == NO_SCHEDULE)
+            {
+                taints.push(Taint {
+                    key: key.to_owned(),
+                    effect: NO_SCHEDULE.to_owned(),
+                    ..Taint::default()
+                });
             }
         }
+        (taints != node.spec.taints).then_some(taints)
+    }
+
+    /// Mirrors `NoSchedule` taints when a node's health pass was
+    /// short-circuited; when the cluster is in control-plane full-disruption
+    /// mode (`all_full`), also strips managed `NoExecute` taints
+    /// (`node.kubernetes.io/not-ready`, `node.kubernetes.io/unreachable`) from
+    /// EVERY node — including short-circuited nodes whose status PUT failed
+    /// (`pkg/controller/nodelifecycle/node_lifecycle_controller.go:1092`).
+    fn plan_short_circuited_taints(&self, node: &Node, all_full: bool) -> Option<Vec<Taint>> {
+        let mut taints = self
+            .plan_no_schedule_only(node)
+            .unwrap_or_else(|| node.spec.taints.clone());
+        if all_full {
+            taints.retain(|t| {
+                !(t.effect == NO_EXECUTE
+                    && (t.key == TAINT_NOT_READY || t.key == TAINT_UNREACHABLE))
+            });
+        }
+        (taints != node.spec.taints).then_some(taints)
     }
 
     /// Computes the node's desired taints; returns the new list (if
-    /// different) and the rate-limiter retry.
-    fn plan_taints(&self, node: &Node) -> (Option<Vec<Taint>>, TaintStep) {
+    /// different), the rate-limiter retry, and any consumed zone token so the
+    /// caller can restore it if the write conflicts.
+    fn plan_taints(
+        &self,
+        node: &Node,
+        all_full: bool,
+    ) -> (Option<Vec<Taint>>, TaintStep, Option<TokenGuard>) {
         let now = self.ctx.now();
         let want_ns = desired_no_schedule(node);
         let mut taints: Vec<Taint> = node
@@ -1007,32 +1368,37 @@ where
                 });
             }
         }
-        let step = self.plan_no_execute(node, &mut taints, now);
+        let (step, consumed) = self.plan_no_execute(node, &mut taints, now, all_full);
         let changed = taints != node.spec.taints;
-        (changed.then_some(taints), step)
+        (changed.then_some(taints), step, consumed)
     }
 
-    fn plan_no_execute(&self, node: &Node, taints: &mut Vec<Taint>, now: Time) -> TaintStep {
+    fn plan_no_execute(
+        &self,
+        node: &Node,
+        taints: &mut Vec<Taint>,
+        now: Time,
+        all_full: bool,
+    ) -> (TaintStep, Option<TokenGuard>) {
         let is_ne = |t: &Taint, k: &str| t.effect == NO_EXECUTE && t.key == k;
         let Some(want) = desired_no_execute(node) else {
             taints.retain(|t| !is_ne(t, TAINT_NOT_READY) && !is_ne(t, TAINT_UNREACHABLE));
-            return TaintStep::Done;
+            return (TaintStep::Done, None);
         };
         let other = if want == TAINT_NOT_READY {
             TAINT_UNREACHABLE
         } else {
             TAINT_NOT_READY
         };
-        let zone = zone_key(node);
-        let (state, size, all_full) = self.zone_view(&zone);
         if all_full {
-            // Control-plane disruption mode: stop evicting everywhere.
+            // Control-plane disruption mode (`node_lifecycle_controller.go:1090`):
+            // stop evicting everywhere and strip NoExecute taints.
             taints.retain(|t| !is_ne(t, TAINT_NOT_READY) && !is_ne(t, TAINT_UNREACHABLE));
-            return TaintStep::RetryAfter(NODE_MONITOR_PERIOD);
+            return (TaintStep::RetryAfter(NODE_MONITOR_PERIOD), None);
         }
         if taints.iter().any(|t| is_ne(t, want)) {
             taints.retain(|t| !is_ne(t, other));
-            return TaintStep::Done;
+            return (TaintStep::Done, None);
         }
         let fresh = Taint {
             key: want.to_owned(),
@@ -1043,26 +1409,32 @@ where
         if let Some(slot) = taints.iter_mut().find(|t| is_ne(t, other)) {
             // Swap is immediate (the node was already being evicted).
             *slot = fresh;
-            return TaintStep::Done;
+            return (TaintStep::Done, None);
         }
-        match self.take_token(&zone, zone_eviction_rate(&self.cfg, state, size)) {
-            Ok(()) => {
+        let zone = zone_key(node);
+        match self.take_token(&zone) {
+            Ok(guard) => {
                 taints.push(fresh);
-                TaintStep::Done
+                (TaintStep::Done, Some(guard))
             }
-            Err(wait) => TaintStep::RetryAfter(wait.max(Duration::from_millis(1))),
+            Err(wait) => (
+                TaintStep::RetryAfter(wait.max(Duration::from_millis(1))),
+                None,
+            ),
         }
     }
 
     /// Taint-manager pass: deletes pods whose toleration ran out; returns
-    /// the earliest future eviction.
+    /// the earliest future eviction and the first pod-eviction error (if any)
+    /// without blocking remaining pods (`tainteviction/taint_eviction.go:463`).
     async fn evict(
         &self,
         node: &Node,
         pods: &[Arc<PodObj>],
-    ) -> Result<Option<Duration>, ControllerError> {
+    ) -> (Option<Duration>, Option<ControllerError>) {
         let now = self.ctx.now();
         let mut next: Option<Duration> = None;
+        let mut first_err: Option<ControllerError> = None;
         for pod in pods {
             let uid = pod.metadata.uid.as_str();
             if pod.metadata.deletion_timestamp.is_some() {
@@ -1081,14 +1453,18 @@ where
                 TolerationBound::Seconds(s) => self.deadlines.schedule(uid, time_add_secs(now, s)),
             };
             if at <= now {
-                self.evict_pod(pod).await?;
-                self.deadlines.cancel(uid);
+                match self.evict_pod(pod).await {
+                    Ok(()) => self.deadlines.cancel(uid),
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
             } else {
                 let d = until(now, at).max(Duration::from_secs(1));
                 next = Some(next.map_or(d, |n| n.min(d)));
             }
         }
-        Ok(next)
+        (next, first_err)
     }
 
     /// Upstream `addConditionAndDeletePod`: `DisruptionTarget=True`
@@ -1125,48 +1501,241 @@ where
             .collect()
     }
 
-    async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
-        let name = key.name();
-        let Some(node) = self.nodes.get_cluster(name) else {
-            self.health
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(name);
-            self.timer.forget(key);
-            return Ok(ReconcileAction::Done);
-        };
-        if node.metadata.deletion_timestamp.is_some() {
-            return Ok(ReconcileAction::Done);
+    /// Phase 3 helper: applies NoSchedule-only (plus full-disruption managed
+    /// `NoExecute` cleanup, `node_lifecycle_controller.go:1092`) on
+    /// short-circuited nodes, or full `MarkPodsNotReady` + taints +
+    /// taint-eviction on evaluated nodes. Per-node write errors are captured
+    /// and returned alongside eviction results so they never block taint
+    /// eviction on this node or on unrelated nodes
+    /// (`tainteviction/taint_eviction.go:463`).
+    async fn apply_node_phase3(
+        &self,
+        mut node: Arc<NodeObj>,
+        short_circuited: bool,
+        all_full: bool,
+    ) -> Phase3Outcome {
+        let mut out = Phase3Outcome::default();
+        if short_circuited {
+            if let Some(taints) = self.plan_short_circuited_taints(&node, all_full) {
+                let mut updated = (*node).clone();
+                updated.spec.taints = taints;
+                match self
+                    .ctx
+                    .sink
+                    .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
+                    .await
+                {
+                    Ok(fresh) => node = Arc::new(fresh),
+                    Err(e) if is_not_found(&e) => return out,
+                    Err(e) => {
+                        out.err.get_or_insert(e);
+                    }
+                }
+            }
+            // Upstream `tainteviction/taint_eviction.go:463`: taint-based
+            // pod eviction is independent of `monitorNodeHealth` and the Lease
+            // consistency gate, so pods on nodes carrying `NoExecute` taints
+            // must still be evicted even while a node's health pass is gated.
+            let pods = self.pods_on(&node.metadata.name);
+            let (evict_wake, evict_err) = self.evict(&node, &pods).await;
+            out.evict_wake = evict_wake;
+            if let Some(e) = evict_err {
+                out.err.get_or_insert(e);
+            }
+            return out;
         }
-        let (mut node, grace_wake) = self.health_pass(node).await?;
-        let pods = self.pods_on(name);
-        self.mark_pods_not_ready(&node, &pods).await?;
-        let (planned, step) = self.plan_taints(&node);
+        let pods = self.pods_on(&node.metadata.name);
+        if let Some(e) = self.mark_pods_not_ready(&node, &pods).await {
+            out.err.get_or_insert(e);
+        }
+        let (planned, step, consumed_token) = self.plan_taints(&node, all_full);
         if let Some(taints) = planned {
             let mut updated = (*node).clone();
             updated.spec.taints = taints;
-            let fresh = self
+            match self
                 .ctx
                 .sink
                 .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
-                .await?;
-            node = Arc::new(fresh);
+                .await
+            {
+                Ok(fresh) => node = Arc::new(fresh),
+                Err(e) if is_not_found(&e) => {
+                    if let Some(guard) = consumed_token.as_ref() {
+                        self.restore_token(guard);
+                    }
+                    return Phase3Outcome::default();
+                }
+                Err(e) => {
+                    if let Some(guard) = consumed_token.as_ref() {
+                        self.restore_token(guard);
+                    }
+                    out.err.get_or_insert(e);
+                }
+            }
         }
-        let evict_wake = self.evict(&node, &pods).await?;
-        let retry = match step {
+        let (evict_wake, evict_err) = self.evict(&node, &pods).await;
+        out.evict_wake = evict_wake;
+        if let Some(e) = evict_err {
+            out.err.get_or_insert(e);
+        }
+        out.retry_wake = match step {
             TaintStep::Done => None,
             TaintStep::RetryAfter(d) => Some(d),
         };
-        // Unhealthy nodes are re-examined every monitor period (upstream
-        // `monitorNodeHealth`), so zone-state changes (rate swaps,
-        // control-plane disruption mode) reach every affected node.
-        let monitor = desired_no_execute(&node).map(|_| NODE_MONITOR_PERIOD);
-        let wake = [grace_wake, evict_wake, retry, monitor]
+        out.unhealthy = desired_no_execute(&node).is_some();
+        out
+    }
+
+    /// Runs Phase 3 across all listed `observed` nodes (including terminating
+    /// nodes still held in the lister by a finalizer) without aborting on
+    /// per-node errors (`node_lifecycle_controller.go:1092`,
+    /// `tainteviction/taint_eviction.go:463,533`).
+    async fn run_phase3(
+        &self,
+        observed: Vec<Arc<NodeObj>>,
+        short_circuited: &HashSet<String>,
+        all_full: bool,
+    ) -> Phase3Outcome {
+        let mut total = Phase3Outcome::default();
+        for node in observed {
+            let is_sc = short_circuited.contains(&node.metadata.name);
+            let res = self.apply_node_phase3(node, is_sc, all_full).await;
+            if let Some(d) = res.evict_wake {
+                total.evict_wake = Some(total.evict_wake.map_or(d, |w| w.min(d)));
+            }
+            if let Some(d) = res.retry_wake {
+                total.retry_wake = Some(total.retry_wake.map_or(d, |w| w.min(d)));
+            }
+            total.unhealthy |= res.unhealthy;
+            if let Some(e) = res.err {
+                total.err.get_or_insert(e);
+            }
+        }
+        total
+    }
+
+    /// Upstream `doNoScheduleTaintingPass` (`node_lifecycle_controller.go:467`):
+    /// mirrors condition-based `NoSchedule` taints independently of
+    /// `monitorNodeHealth`.
+    async fn sync_no_schedule(&self, name: &str) -> Result<ReconcileAction, ControllerError> {
+        let Some(node) = self.nodes.get_cluster(name) else {
+            return Ok(ReconcileAction::Done);
+        };
+        if let Some(taints) = self.plan_no_schedule_only(&node) {
+            let mut updated = (*node).clone();
+            updated.spec.taints = taints;
+            match self
+                .ctx
+                .sink
+                .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if is_not_found(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(ReconcileAction::Done)
+    }
+
+    /// Cluster-wide monitor pass (`node_lifecycle_controller.go:690-793`):
+    ///
+    /// 1. Run `health_pass` across ALL listed nodes first (upstream does not
+    ///    special-case `deletionTimestamp`; only `EXCLUDE_DISRUPTION_LABEL`
+    ///    excludes a listed node from disruption checks, `:745,835,1092`),
+    ///    honouring the controller-wide Lease-cache consistency gate (`:850,972`).
+    /// 2. Compute cluster/zone disruption states and swap zone rate limiters
+    ///    from the collected post-health-pass conditions (`:790,1050-1138`).
+    /// 3. Apply `MarkPodsNotReady`, taints, and taint-based pod evictions only
+    ///    AFTER the disruption decision is complete.
+    async fn sync_cluster(&self) -> Result<ReconcileAction, ControllerError> {
+        let mut nodes = self.nodes.list_all();
+        nodes.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+
+        // Prune health state for deleted nodes.
+        {
+            let live_names: HashSet<&str> =
+                nodes.iter().map(|n| n.metadata.name.as_str()).collect();
+            self.health
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|k, _| live_names.contains(k.as_str()));
+        }
+
+        if nodes.is_empty() {
+            self.timer.forget(&ObjectKey::cluster(CLUSTER_MONITOR_KEY));
+            return Ok(ReconcileAction::Done);
+        }
+
+        // Phase 1: collect ALL listed node health results before any
+        // disruption or tainting decision (`node_lifecycle_controller.go:788`).
+        let mut observed: Vec<Arc<NodeObj>> = Vec::with_capacity(nodes.len());
+        let mut short_circuited: HashSet<String> = HashSet::new();
+        let mut grace_wake: Option<Duration> = None;
+        let mut gate_tripped = !self.lease_gate_ready();
+
+        for node in nodes {
+            if gate_tripped {
+                short_circuited.insert(node.metadata.name.clone());
+                observed.push(node);
+                continue;
+            }
+            match self.health_pass(node).await? {
+                HealthOutcome::Unchanged(n, wake) => {
+                    if let Some(d) = wake {
+                        grace_wake = Some(grace_wake.map_or(d, |w| w.min(d)));
+                    }
+                    observed.push(n);
+                }
+                HealthOutcome::MarkedUnknown(n) => {
+                    observed.push(n);
+                }
+                HealthOutcome::GateTripped(n) => {
+                    gate_tripped = true;
+                    short_circuited.insert(n.metadata.name.clone());
+                    observed.push(n);
+                }
+                HealthOutcome::ShortCircuit(n) => {
+                    short_circuited.insert(n.metadata.name.clone());
+                    observed.push(n);
+                }
+            }
+        }
+
+        // Phase 2: apply zone / cluster disruption decision across ALL
+        // evaluated nodes and swap per-zone rate limiters (`:790`).
+        let evaluated: Vec<&Node> = observed
+            .iter()
+            .filter(|n| !short_circuited.contains(&n.metadata.name))
+            .map(|n| &n.0)
+            .collect();
+        let all_full = if evaluated.is_empty() {
+            *self
+                .was_all_fully_disrupted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        } else {
+            self.handle_disruption(&evaluated, &observed)
+        };
+
+        // Phase 3: mark pods NotReady, apply taints, and run taint eviction
+        // separately after Phase 2. Never abort the sorted pass on one node's
+        // write error (`tainteviction/taint_eviction.go:463`).
+        let p3 = self.run_phase3(observed, &short_circuited, all_full).await;
+
+        let monitor =
+            (p3.unhealthy || gate_tripped || !short_circuited.is_empty() || p3.err.is_some())
+                .then_some(NODE_MONITOR_PERIOD);
+        let wake = [grace_wake, p3.evict_wake, p3.retry_wake, monitor]
             .into_iter()
             .flatten()
             .min();
         if let Some(d) = wake {
-            self.timer.schedule_after(key.clone(), d);
+            self.timer
+                .schedule_after(ObjectKey::cluster(CLUSTER_MONITOR_KEY), d);
+        }
+        if let Some(err) = p3.err {
+            return Err(err);
         }
         Ok(ReconcileAction::Done)
     }
@@ -1182,8 +1751,63 @@ where
         key: ObjectKey,
         _ctx: &ReconcileContext,
     ) -> Result<ReconcileAction, ControllerError> {
-        self.sync(&key).await
+        if key.namespace() == NO_SCHEDULE_KEY_NS {
+            return self.sync_no_schedule(key.name()).await;
+        }
+        self.sync_cluster().await
     }
+}
+
+/// Pure zone-state aggregation matching upstream
+/// `pkg/controller/nodelifecycle/node_lifecycle_controller.go:748`.
+#[cfg(test)]
+fn compute_zone_view<'a>(
+    cached: impl IntoIterator<Item = &'a Node>,
+    current: &Node,
+    zone: &str,
+    threshold: f64,
+) -> (ZoneState, usize, bool, HashSet<String>) {
+    let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
+    // Zone existence is tracked independently of health counting: a
+    // zone holding only excluded nodes keeps its token bucket.
+    let mut zones: HashSet<String> = HashSet::new();
+    let mut seen_current = false;
+    let mut record = |n: &Node| {
+        let key = zone_key(n);
+        if n.metadata.label(EXCLUDE_DISRUPTION_LABEL).is_some() {
+            zones.insert(key);
+            return;
+        }
+        let e = counts.entry(key.clone()).or_insert((0, 0));
+        zones.insert(key);
+        if node_condition(n, "Ready").is_some_and(|c| c.status == "True") {
+            e.0 += 1;
+        } else {
+            e.1 += 1;
+        }
+    };
+    for n in cached {
+        if n.metadata.name == current.metadata.name {
+            seen_current = true;
+            record(current);
+        } else {
+            record(n);
+        }
+    }
+    if !seen_current {
+        record(current);
+    }
+    let all_full = !counts.is_empty()
+        && counts
+            .values()
+            .all(|(r, nr)| compute_zone_state(*r, *nr, threshold) == ZoneState::FullDisruption);
+    let (r, nr) = counts.get(zone).copied().unwrap_or((0, 0));
+    (
+        compute_zone_state(r, nr, threshold),
+        r + nr,
+        all_full,
+        zones,
+    )
 }
 
 #[cfg(test)]
@@ -1477,6 +2101,87 @@ mod tests {
         assert_eq!(
             desired_no_schedule(&node),
             vec![TAINT_UNREACHABLE, TAINT_UNSCHEDULABLE]
+        );
+    }
+
+    /// Astra R1 P0-3: `zone_key` matches upstream `nodetopology.GetZoneKey`
+    /// (`component-helpers/node/topology/helpers.go:31-58`).
+    #[test]
+    fn p0_3_zone_key_supports_legacy_beta_labels_and_empty() {
+        let mut unlabeled = Node::default();
+        assert_eq!(zone_key(&unlabeled), "");
+        unlabeled.metadata.labels =
+            Some([(LEGACY_ZONE_LABEL.to_owned(), "zone-a".to_owned())].into());
+        assert_eq!(zone_key(&unlabeled), ":\u{0}:zone-a");
+        // Legacy beta label takes precedence over topology label, matching upstream :40.
+        let mut both = Node::default();
+        both.metadata.labels = Some(
+            [
+                (LEGACY_REGION_LABEL.to_owned(), "beta-reg".to_owned()),
+                (REGION_LABEL.to_owned(), "topo-reg".to_owned()),
+                (LEGACY_ZONE_LABEL.to_owned(), "beta-z".to_owned()),
+                (ZONE_LABEL.to_owned(), "topo-z".to_owned()),
+            ]
+            .into(),
+        );
+        assert_eq!(zone_key(&both), "beta-reg:\u{0}:beta-z");
+        let mut topo_only = Node::default();
+        topo_only.metadata.labels = Some(
+            [
+                (REGION_LABEL.to_owned(), "us-east-1".to_owned()),
+                (ZONE_LABEL.to_owned(), "us-east-1a".to_owned()),
+            ]
+            .into(),
+        );
+        assert_eq!(zone_key(&topo_only), "us-east-1:\u{0}:us-east-1a");
+    }
+
+    /// Astra R1 P0-2: when a lone node transitions from `Ready=True` to
+    /// `Ready=Unknown` in `health_pass`, `compute_zone_view` MUST use the
+    /// fresh `current` node rather than the stale `Ready=True` informer entry
+    /// so the zone enters `FullDisruption` in the very same pass.
+    #[test]
+    fn p0_2_zone_view_uses_fresh_health_pass_node_over_stale_informer() {
+        let mut stale = Node::default();
+        stale.metadata.name = "lone".to_owned();
+        stale.status.conditions = vec![rk_api_core::NodeCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            ..rk_api_core::NodeCondition::default()
+        }];
+        let mut fresh = stale.clone();
+        fresh.status.conditions[0].status = "Unknown".to_owned();
+        let (state, size, all_full, _) = compute_zone_view([&stale], &fresh, "", 0.55);
+        assert_eq!(state, ZoneState::FullDisruption);
+        assert_eq!(size, 1);
+        assert!(all_full);
+    }
+
+    /// W2-6 P0: `ZoneLimiter::swap` drains the replacement burst-1 bucket when
+    /// the old limiter could not issue a token (e.g. recovering from 0 QPS
+    /// partial disruption to 0.1 QPS normal), matching upstream
+    /// `rate_limited_queue.go:294`.
+    #[test]
+    fn p0_zone_limiter_swap_drains_when_old_could_not_accept() {
+        let clock = rk_controller_runtime::ManualRuntimeClock::with_offsets(Duration::ZERO, 1_000);
+        let rt_clock = rk_controller_runtime::RuntimeClock::Manual(Arc::clone(&clock));
+        let mut lim = ZoneLimiter::new(0.0);
+        assert!(!lim.try_accept(rt_clock.now_monotonic()));
+        // Recover from 0 QPS to 0.1 QPS (1 token per 10s): must start drained!
+        lim.swap(0.1, rt_clock.now_monotonic());
+        assert!(
+            !lim.try_accept(rt_clock.now_monotonic()),
+            "replacement limiter must start drained after 0 QPS"
+        );
+        clock.advance(Duration::from_secs(9));
+        assert!(
+            !lim.try_accept(rt_clock.now_monotonic()),
+            "no token before 10s interval elapses"
+        );
+        clock.advance(Duration::from_secs(1));
+        assert!(
+            lim.try_accept(rt_clock.now_monotonic()),
+            "token available after full 10s interval"
         );
     }
 }

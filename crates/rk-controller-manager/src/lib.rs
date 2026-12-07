@@ -87,6 +87,7 @@ pub mod serviceaccount;
 pub mod shadow;
 pub mod sink;
 pub mod storage;
+pub mod template_hash;
 pub mod util;
 pub mod workloads;
 
@@ -103,6 +104,7 @@ pub use manager::{
 pub use namespace::NamespaceController;
 pub use registry::{
     DiscoveryFuture, DiscoverySource, RegisterHookGuard, ResourceInfo, ResourceRegistry,
+    ScaleLookup,
 };
 pub use replicaset::{DeletionTracker, ReplicaSetController};
 pub use resource::{ApiKind, Kube};
@@ -114,4 +116,4 @@ pub use storage::{
     AttachDetachController, PersistentVolumeController, PvProtectionController,
     PvcProtectionController,
 };
-pub use util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder};
+pub use util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder, RecordedEvent};

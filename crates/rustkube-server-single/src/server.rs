@@ -3302,6 +3302,14 @@ where
     // deletion pass.
     let registry = rk_controller_manager::ResourceRegistry::builtin();
     let pipeline = Arc::clone(pipeline);
+    let weak_scale = Arc::downgrade(&pipeline);
+    registry.set_scale_lookup(Arc::new(move |gvr| {
+        let pipe = weak_scale.upgrade()?;
+        let snap = pipe.catalog().snapshot();
+        let v = snap.served_version(&gvr.group, &gvr.version)?;
+        let r = v.resources.iter().find(|r| r.resource == gvr.resource)?;
+        Some(r.subresources.iter().any(|s| s.name == "scale"))
+    }));
     registry.set_discovery_source(Arc::new(move || {
         let pipeline = Arc::clone(&pipeline);
         Box::pin(async move { served_deletable_resources(&pipeline).await })

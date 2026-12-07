@@ -1038,3 +1038,426 @@ async fn revoked_controller_manager_binding_does_not_block_startup() {
     assert!(!has_taint(&n, TAINT_NOT_READY, "NoSchedule"), "{n}");
     h2.shutdown().await.unwrap();
 }
+
+/// A2-W2-6: shipped-server verification of:
+/// 1. CRD WITH `/scale`: Disruption resolves the CR `/scale` owner through
+///    PR #7 discovery + loopback JSON fallback (`expectedPods=4, desiredHealthy=2`).
+/// 2. CRD WITHOUT `/scale`: `set_scale_lookup` wired in `start_core_controllers`
+///    distinguishes missing `/scale` (`disruption.go:394-401`) and emits a
+///    `Warning/CalculateExpectedPodCountFailed` Event citing `does not implement
+///    the scale subresource`.
+/// 3. PDB `UnmanagedPods` Warning Events are deduplicated by `EventCorrelator`
+///    into one `core/v1` Event with `count >= 2` and `series == null`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a2_w2_6_crd_scale_lookup_and_pdb_event_dedup_in_shipped_server() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let admin = Https::admin(&h);
+
+    // 1. CRD WITH `/scale`.
+    admin
+        .post(
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            &json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "widgets.example.com"},
+                "spec": {
+                    "group": "example.com",
+                    "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+                    "scope": "Namespaced",
+                    "versions": [{
+                        "name": "v1",
+                        "served": true,
+                        "storage": true,
+                        "subresources": {
+                            "scale": {
+                                "specReplicasPath": ".spec.replicas",
+                                "statusReplicasPath": ".status.replicas"
+                            }
+                        },
+                        "schema": {
+                            "openAPIV3Schema": {
+                                "type": "object",
+                                "properties": {
+                                    "spec": {"type": "object", "properties": {"replicas": {"type": "integer"}}},
+                                    "status": {"type": "object", "properties": {"replicas": {"type": "integer"}}}
+                                }
+                            }
+                        }
+                    }]
+                }
+            }),
+        )
+        .await
+        .expect(201);
+
+    // 2. CRD WITHOUT `/scale`.
+    admin
+        .post(
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            &json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "noscales.example.com"},
+                "spec": {
+                    "group": "example.com",
+                    "names": {"plural": "noscales", "singular": "noscale", "kind": "NoScale"},
+                    "scope": "Namespaced",
+                    "versions": [{
+                        "name": "v1",
+                        "served": true,
+                        "storage": true,
+                        "schema": {"openAPIV3Schema": {"type": "object"}}
+                    }]
+                }
+            }),
+        )
+        .await
+        .expect(201);
+
+    until(
+        "example.com/v1 discovery serves widgets/scale and noscales",
+        || async {
+            let r = admin.get("/apis/example.com/v1").await;
+            if r.code != 200 {
+                return None;
+            }
+            let rs = r.json["resources"].as_array()?;
+            (rs.iter().any(|x| x["name"] == "widgets/scale")
+                && rs.iter().any(|x| x["name"] == "noscales"))
+            .then_some(())
+        },
+    )
+    .await;
+
+    let w_uid = admin
+        .post(
+            "/apis/example.com/v1/namespaces/default/widgets",
+            &json!({
+                "apiVersion": "example.com/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1"},
+                "spec": {"replicas": 4}
+            }),
+        )
+        .await
+        .expect(201)
+        .json["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ns_uid = admin
+        .post(
+            "/apis/example.com/v1/namespaces/default/noscales",
+            &json!({
+                "apiVersion": "example.com/v1",
+                "kind": "NoScale",
+                "metadata": {"name": "ns1"}
+            }),
+        )
+        .await
+        .expect(201)
+        .json["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Pod + PDB for Widget (with /scale).
+    admin
+        .post(
+            "/api/v1/namespaces/default/pods",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "w1-pod",
+                    "labels": {"app": "w1"},
+                    "ownerReferences": [{
+                        "apiVersion": "example.com/v1",
+                        "kind": "Widget",
+                        "name": "w1",
+                        "uid": w_uid,
+                        "controller": true
+                    }]
+                },
+                "spec": {"containers": [{"name": "c", "image": "busybox:1.36"}]}
+            }),
+        )
+        .await
+        .expect(201);
+    admin
+        .post(
+            "/apis/policy/v1/namespaces/default/poddisruptionbudgets",
+            &json!({
+                "apiVersion": "policy/v1",
+                "kind": "PodDisruptionBudget",
+                "metadata": {"name": "w1-pdb"},
+                "spec": {
+                    "minAvailable": "50%",
+                    "selector": {"matchLabels": {"app": "w1"}}
+                }
+            }),
+        )
+        .await
+        .expect(201);
+
+    // Pod + PDB for NoScale (without /scale).
+    admin
+        .post(
+            "/api/v1/namespaces/default/pods",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "ns1-pod",
+                    "labels": {"app": "ns1"},
+                    "ownerReferences": [{
+                        "apiVersion": "example.com/v1",
+                        "kind": "NoScale",
+                        "name": "ns1",
+                        "uid": ns_uid,
+                        "controller": true
+                    }]
+                },
+                "spec": {"containers": [{"name": "c", "image": "busybox:1.36"}]}
+            }),
+        )
+        .await
+        .expect(201);
+    admin
+        .post(
+            "/apis/policy/v1/namespaces/default/poddisruptionbudgets",
+            &json!({
+                "apiVersion": "policy/v1",
+                "kind": "PodDisruptionBudget",
+                "metadata": {"name": "ns1-pdb"},
+                "spec": {
+                    "minAvailable": "50%",
+                    "selector": {"matchLabels": {"app": "ns1"}}
+                }
+            }),
+        )
+        .await
+        .expect(201);
+
+    // Unmanaged pod + PDB to verify EventCorrelator deduplication.
+    admin
+        .post(
+            "/api/v1/namespaces/default/pods",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "unm-pod", "labels": {"app": "unm-dedup"}},
+                "spec": {"containers": [{"name": "c", "image": "busybox:1.36"}]}
+            }),
+        )
+        .await
+        .expect(201);
+    admin
+        .post(
+            "/apis/policy/v1/namespaces/default/poddisruptionbudgets",
+            &json!({
+                "apiVersion": "policy/v1",
+                "kind": "PodDisruptionBudget",
+                "metadata": {"name": "unm-pdb"},
+                "spec": {
+                    "minAvailable": "50%",
+                    "selector": {"matchLabels": {"app": "unm-dedup"}}
+                }
+            }),
+        )
+        .await
+        .expect(201);
+
+    until("Disruption resolves Widget /scale", || async {
+        let r = admin
+            .get("/apis/policy/v1/namespaces/default/poddisruptionbudgets/w1-pdb")
+            .await
+            .expect(200)
+            .json;
+        let s = &r["status"];
+        (s["expectedPods"] == 4
+            && s["desiredHealthy"] == 2
+            && s["conditions"]
+                .as_array()
+                .is_some_and(|cs| cs.iter().any(|c| c["reason"] == "InsufficientPods")))
+        .then_some(())
+    })
+    .await;
+
+    until(
+        "Disruption reports NoScaleSubresource for NoScale CRD",
+        || async {
+            let evs = admin
+                .get("/api/v1/namespaces/default/events")
+                .await
+                .expect(200)
+                .json;
+            evs["items"].as_array()?.iter().find_map(|e| {
+                (e["involvedObject"]["name"] == "ns1-pdb"
+                    && e["reason"] == "CalculateExpectedPodCountFailed"
+                    && e["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("does not implement the scale subresource")))
+                .then_some(())
+            })
+        },
+    )
+    .await;
+
+    // Trigger a second sync on unm-pdb so EventCorrelator deduplicates to count >= 2.
+    until("first UnmanagedPods event recorded", || async {
+        let evs = admin
+            .get("/api/v1/namespaces/default/events")
+            .await
+            .expect(200)
+            .json;
+        evs["items"].as_array()?.iter().find_map(|e| {
+            (e["involvedObject"]["name"] == "unm-pdb" && e["reason"] == "UnmanagedPods")
+                .then_some(())
+        })
+    })
+    .await;
+    let mut pdb = admin
+        .get("/apis/policy/v1/namespaces/default/poddisruptionbudgets/unm-pdb")
+        .await
+        .expect(200)
+        .json;
+    pdb["metadata"]["annotations"] = json!({"resync": "1"});
+    admin
+        .put(
+            "/apis/policy/v1/namespaces/default/poddisruptionbudgets/unm-pdb",
+            &pdb,
+        )
+        .await
+        .expect(200);
+    let ev = until("UnmanagedPods event deduplicated to count >= 2", || async {
+        let evs = admin
+            .get("/api/v1/namespaces/default/events")
+            .await
+            .expect(200)
+            .json;
+        let matching: Vec<&Value> = evs["items"]
+            .as_array()?
+            .iter()
+            .filter(|e| {
+                e["involvedObject"]["name"] == "unm-pdb"
+                    && e["reason"] == "UnmanagedPods"
+                    && e["type"] == "Warning"
+            })
+            .collect();
+        (matching.len() == 1 && matching[0]["count"].as_i64().unwrap_or(0) >= 2)
+            .then(|| matching[0].clone())
+    })
+    .await;
+    assert!(
+        ev["series"].is_null(),
+        "legacy Event must not set series: {ev}"
+    );
+
+    h.shutdown().await.unwrap();
+}
+
+/// REG-1 verification (NOT-REPRO): pre-seeding a durable Node with `Ready=True`
+/// and `node.kubernetes.io/not-ready:NoSchedule` (plus a user taint) with
+/// `system:rk-controller-manager` revoked exercises `LOCAL_NOT_READY_FALLBACK`
+/// (`server.rs:2269-2316`) and confirms:
+/// 1. `wait_node_schedulable` only clears `node.kubernetes.io/not-ready:NoSchedule`
+///    after `kubelet.is_healthy_and_published() && node_is_ready(&node.0)` and
+///    only returns `Ok` once the taint is actually removed from storage (matching
+///    pre-`7967ea5f` `49a26e75` `controllers.rs:568-576`);
+/// 2. unrelated user taints (`example.com/custom:NoSchedule`) are preserved;
+/// 3. an unready Node (`Ready=False`) carrying `not-ready:NoSchedule` never has
+///    its taint cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reg1_not_ready_fallback_preserves_readiness_gate_and_user_taints() {
+    let dir = TempDir::new().unwrap();
+    let h1 = SingleNodeServer::start(durable(dir.path(), "reg1-n", false))
+        .await
+        .unwrap();
+    let admin = Https::admin(&h1);
+
+    // Seed an unready Node with `not-ready:NoSchedule` that must keep its taint.
+    admin
+        .post(
+            "/api/v1/nodes",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": "reg1-unready"},
+                "spec": {
+                    "taints": [{"key": TAINT_NOT_READY, "effect": "NoSchedule"}],
+                },
+            }),
+        )
+        .await
+        .expect(201);
+    set_ready(&admin, "reg1-unready", "False").await;
+
+    // Revoke controller-manager binding so NodeLifecycle cannot clear taints on
+    // restart, forcing `wait_node_schedulable` through `LOCAL_NOT_READY_FALLBACK`.
+    admin
+        .delete(
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/system:rk-controller-manager",
+        )
+        .await
+        .expect(200);
+    // Wait until RBAC syncer observes the deletion, then pre-seed `reg1-n`
+    // (already `Ready=True`) with `not-ready:NoSchedule` + a user taint.
+    until(
+        "reg1-n keeps pre-seeded not-ready taint before shutdown",
+        || async {
+            let mut n = admin.get("/api/v1/nodes/reg1-n").await.expect(200).json;
+            n["spec"]["taints"] = json!([
+                {"key": TAINT_NOT_READY, "effect": "NoSchedule"},
+                {"key": "example.com/custom", "value": "keep", "effect": "NoSchedule"},
+            ]);
+            if admin.put("/api/v1/nodes/reg1-n", &n).await.code != 200 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let check = admin.get("/api/v1/nodes/reg1-n").await.expect(200).json;
+            (has_taint(&check, TAINT_NOT_READY, "NoSchedule")
+                && has_taint(&check, "example.com/custom", "NoSchedule")
+                && node_cond(&check, "Ready").is_some_and(|c| c["status"] == "True"))
+            .then_some(())
+        },
+    )
+    .await;
+    h1.shutdown().await.unwrap();
+
+    // Restart with controllers enabled on the same durable data dir.
+    let h2 = SingleNodeServer::start(durable(dir.path(), "reg1-n", false))
+        .await
+        .expect("Ready=True local node clears stale not-ready taint via fallback");
+    let admin = Https::admin(&h2);
+    assert_eq!(admin.get("/readyz").await.code, 200);
+
+    let local = admin.get("/api/v1/nodes/reg1-n").await.expect(200).json;
+    assert!(
+        node_cond(&local, "Ready").is_some_and(|c| c["status"] == "True"),
+        "local node must be Ready=True: {local}"
+    );
+    assert!(
+        !has_taint(&local, TAINT_NOT_READY, "NoSchedule"),
+        "not-ready:NoSchedule must actually be removed from storage before startup returns: {local}"
+    );
+    assert!(
+        has_taint(&local, "example.com/custom", "NoSchedule"),
+        "fallback must preserve unrelated user taints: {local}"
+    );
+
+    let unready = admin
+        .get("/api/v1/nodes/reg1-unready")
+        .await
+        .expect(200)
+        .json;
+    assert!(
+        has_taint(&unready, TAINT_NOT_READY, "NoSchedule"),
+        "unready node must keep not-ready:NoSchedule: {unready}"
+    );
+    h2.shutdown().await.unwrap();
+}

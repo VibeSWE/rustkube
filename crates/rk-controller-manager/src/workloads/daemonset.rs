@@ -59,13 +59,38 @@ use crate::workloads::common::{
     claim_children, owner_key, pod_matches_node_selector_and_affinity, tolerates_all, until,
 };
 use crate::workloads::history::{
-    CONTROLLER_REVISION_HASH_LABEL, CrObj, RevisionNaming, hash_of, sync_update_revision,
-    truncate_history,
+    CONTROLLER_REVISION_HASH_LABEL, CrObj, construct_daemon_history, hash_of, truncate_history,
 };
 use crate::workloads::timer::DeadlineTimer;
 
-/// `pod-template-generation` pod label.
+/// `pod-template-generation` pod label (only set when
+/// [`DEPRECATED_TEMPLATE_GENERATION_ANNOTATION`] is present on the DaemonSet;
+/// `pkg/controller/daemon/util/daemonset_util.go:35,115`).
 pub const POD_TEMPLATE_GENERATION_LABEL: &str = "pod-template-generation";
+/// `deprecated.daemonset.template.generation` DaemonSet annotation
+/// (`k8s.io/api/apps/v1/types.go:30`).
+pub const DEPRECATED_TEMPLATE_GENERATION_ANNOTATION: &str =
+    "deprecated.daemonset.template.generation";
+
+/// Upstream `util.GetTemplateGeneration`
+/// (`pkg/controller/daemon/util/daemonset_util.go:35-45`): parses the
+/// deprecated generation annotation if present; returns `None` when absent or
+/// unparseable.
+#[must_use]
+pub fn template_generation(ds: &DaemonSet) -> Option<i64> {
+    ds.metadata
+        .annotations
+        .as_ref()?
+        .get(DEPRECATED_TEMPLATE_GENERATION_ANNOTATION)?
+        .parse::<i64>()
+        .ok()
+}
+
+/// Upstream `podutil.IsPodTerminal`: `Succeeded` or `Failed`.
+#[must_use]
+fn is_pod_terminal(pod: &Pod) -> bool {
+    pod.status.phase == phase::SUCCEEDED || pod.status.phase == phase::FAILED
+}
 /// Upstream DaemonSet `BurstReplicas`.
 pub const DS_BURST_REPLICAS: usize = 250;
 /// `RollingUpdate` strategy.
@@ -339,6 +364,22 @@ fn pod_hash(pod: &Pod) -> &str {
         .unwrap_or_default()
 }
 
+/// Upstream `util.IsPodUpdated` (`pkg/controller/daemon/util/daemonset_util.go:165-171`):
+/// a pod is up-to-date when EITHER its `controller-revision-hash` label
+/// matches `hash` OR its `pod-template-generation` label matches the
+/// DaemonSet's `deprecated.daemonset.template.generation` annotation (legacy
+/// pod compatibility).
+#[must_use]
+pub fn is_pod_updated(pod: &Pod, hash: &str, ds_template_generation: Option<i64>) -> bool {
+    let hash_matches = !hash.is_empty() && pod_hash(pod) == hash;
+    let template_matches = ds_template_generation.is_some_and(|g| {
+        pod.metadata
+            .label(POD_TEMPLATE_GENERATION_LABEL)
+            .is_some_and(|v| v == g.to_string())
+    });
+    hash_matches || template_matches
+}
+
 fn by_creation(a: &Arc<PodObj>, b: &Arc<PodObj>) -> core::cmp::Ordering {
     a.metadata
         .creation_timestamp
@@ -350,10 +391,10 @@ fn by_creation(a: &Arc<PodObj>, b: &Arc<PodObj>) -> core::cmp::Ordering {
 /// carries more than one pod of either kind.
 type NewOld = (Option<Arc<PodObj>>, Option<Arc<PodObj>>);
 
-fn split_pods(pods: &[Arc<PodObj>], hash: &str) -> Option<NewOld> {
+fn split_pods(pods: &[Arc<PodObj>], hash: &str, ds_gen: Option<i64>) -> Option<NewOld> {
     let (mut new, mut old) = (None, None);
     for p in pods {
-        let slot = if pod_hash(p) == hash {
+        let slot = if is_pod_updated(p, hash, ds_gen) {
             &mut new
         } else {
             &mut old
@@ -461,6 +502,7 @@ fn excess(
     running: Vec<Arc<PodObj>>,
     surge: bool,
     hash: &str,
+    ds_gen: Option<i64>,
     available: &impl Fn(&Pod) -> bool,
 ) -> Vec<Arc<PodObj>> {
     let (mut oldest_new, mut oldest_old): (Option<Arc<PodObj>>, Option<Arc<PodObj>>) = (None, None);
@@ -472,7 +514,7 @@ fn excess(
             }
             continue;
         }
-        let slot = if pod_hash(&p) == hash {
+        let slot = if is_pod_updated(&p, hash, ds_gen) {
             &mut oldest_new
         } else {
             &mut oldest_old
@@ -572,10 +614,16 @@ where
 
     /// Claimed pods grouped by TARGET node (oldest first): bound pods by
     /// `spec.nodeName`, scheduler-pending pods by their node-name affinity
-    /// (upstream `getNodesToDaemonPods`); pods with neither are skipped.
+    /// (upstream `getNodesToDaemonPods`,
+    /// `pkg/controller/daemon/daemon_controller.go:802`); pods with neither or
+    /// terminal pods carrying a `deletionTimestamp` are skipped, while a
+    /// non-terminal (e.g. `Running`) pod with `deletionTimestamp` still counts.
     fn by_node(pods: &[Arc<PodObj>]) -> BTreeMap<String, Vec<Arc<PodObj>>> {
         let mut out: BTreeMap<String, Vec<Arc<PodObj>>> = BTreeMap::new();
         for p in pods {
+            if p.metadata.deletion_timestamp.is_some() && is_pod_terminal(p) {
+                continue;
+            }
             let Some(node) = target_node(p) else {
                 continue;
             };
@@ -641,7 +689,13 @@ where
             } else if !should_continue {
                 plan.delete.extend(running);
             } else if running.len() > 1 {
-                plan.delete.extend(excess(running, surge, hash, &available));
+                plan.delete.extend(excess(
+                    running,
+                    surge,
+                    hash,
+                    template_generation(ds),
+                    &available,
+                ));
             }
         }
         // Daemon pods bound to nodes that no longer exist.
@@ -684,11 +738,12 @@ where
                 .cloned()
                 .collect()
         };
+        let ds_gen = template_generation(ds);
         if max_surge == 0 {
             let mut unavailable = 0i32;
             let (mut allowed, mut candidates) = (Vec::new(), Vec::new());
             for pods in by_node.values() {
-                match split_pods(&live(pods), hash) {
+                match split_pods(&live(pods), hash, ds_gen) {
                     None | Some((None, None) | (Some(_), Some(_))) => unavailable += 1,
                     Some((Some(new), None)) => {
                         if !available(&new) {
@@ -716,7 +771,7 @@ where
         let (mut allowed, mut candidates, mut should_not_run) =
             (Vec::new(), Vec::new(), Vec::new());
         for (node, pods) in by_node {
-            let Some((new, old)) = split_pods(&live(pods), hash) else {
+            let Some((new, old)) = split_pods(&live(pods), hash, ds_gen) else {
                 // Excess pods: the manage loop cleans up; counts as surge.
                 surging += 1;
                 continue;
@@ -776,15 +831,21 @@ where
             format!("{}-", ds.metadata.name),
             new_controller_ref(ds),
         );
-        let generation = ds.metadata.generation.to_string();
         let labels = pod.metadata.labels.get_or_insert_with(BTreeMap::new);
         labels.insert(CONTROLLER_REVISION_HASH_LABEL.to_owned(), hash.to_owned());
-        labels.insert(POD_TEMPLATE_GENERATION_LABEL.to_owned(), generation);
+        // Upstream `util.CreatePodTemplate` (`daemonset_util.go:35,115`): only
+        // attach `pod-template-generation` when the deprecated annotation is set.
+        if let Some(generation) = template_generation(ds) {
+            labels.insert(
+                POD_TEMPLATE_GENERATION_LABEL.to_owned(),
+                generation.to_string(),
+            );
+        }
         add_daemon_tolerations(&mut pod);
-        // Upstream: the default scheduler binds the pod; only the target
-        // node affinity is set (never `spec.nodeName`).
+        // Upstream `daemon_controller.go:1085-1093`: add the required node
+        // affinity for `node`, preserving any explicit `spec.nodeName` pin on
+        // the template.
         replace_node_name_affinity(&mut pod, node);
-        pod.spec.node_name.clear();
         match self
             .ctx
             .sink
@@ -860,7 +921,6 @@ where
         nodes: &[Arc<NodeObj>],
         by_node: &BTreeMap<String, Vec<Arc<PodObj>>>,
         hash: &str,
-        collision_count: i32,
     ) -> (DaemonSetStatus, Option<Duration>) {
         let now = self.ctx.now();
         let min_ready = ds.spec.min_ready_seconds;
@@ -869,11 +929,16 @@ where
             (0, 0, 0, 0, 0, 0);
         let mut wake: Option<Duration> = None;
         for node in nodes {
+            // Upstream `getNodesToDaemonPods` (`daemon_controller.go:802,1211`):
+            // a non-terminal (e.g. Running) pod with `deletionTimestamp` still
+            // counts until it reaches a terminal phase (`Succeeded` / `Failed`).
             let pods: Vec<&Arc<PodObj>> = by_node
                 .get(&node.metadata.name)
                 .map(|v| {
                     v.iter()
-                        .filter(|p| p.metadata.deletion_timestamp.is_none())
+                        .filter(|p| {
+                            !(p.metadata.deletion_timestamp.is_some() && is_pod_terminal(p))
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -907,7 +972,7 @@ where
                     }
                 }
             }
-            if pod_hash(pod) == hash {
+            if is_pod_updated(pod, hash, template_generation(ds)) {
                 updated += 1;
             }
         }
@@ -919,8 +984,6 @@ where
         st.number_unavailable = (desired - avail).max(0);
         st.updated_number_scheduled = updated;
         st.observed_generation = ds.metadata.generation;
-        st.collision_count =
-            (collision_count > 0 || st.collision_count.is_some()).then_some(collision_count);
         (st, wake)
     }
 
@@ -945,19 +1008,11 @@ where
         let needs_sync = self.expectations.satisfied_expectations(key);
         let selector = ds.spec.selector.as_deref();
         let pods = self.pod_lister.list_namespace(key.namespace());
-        let pods = claim_children(&self.ctx, &ds.0, selector, pods, |_| true).await?;
+        let mut pods = claim_children(&self.ctx, &ds.0, selector, pods, |_| true).await?;
         let crs = self.cr_lister.list_namespace(key.namespace());
         let crs = claim_children(&self.ctx, &ds.0, selector, crs, |_| true).await?;
-        let history = sync_update_revision(
-            &self.ctx,
-            &ds.0,
-            &ds.spec.template,
-            crs,
-            ds.status.collision_count,
-            RevisionNaming::DaemonSet,
-        )
-        .await?;
-        let hash = hash_of(&history.update).to_owned();
+        let history = construct_daemon_history(&self.ctx, &ds.0, crs, &mut pods).await?;
+        let hash = hash_of(&history.current).to_owned();
         let nodes = self.nodes();
         let by_node = Self::by_node(&pods);
         let mut result = Ok(());
@@ -981,15 +1036,14 @@ where
                 };
                 result = truncate_history(
                     &self.ctx,
-                    &history.revisions,
+                    &history.old,
                     live,
                     ds.spec.revision_history_limit,
                 )
                 .await;
             }
         }
-        let (status, wake) =
-            self.calculate_status(&ds, &nodes, &by_node, &hash, history.collision_count);
+        let (status, wake) = self.calculate_status(&ds, &nodes, &by_node, &hash);
         if status != ds.status {
             let mut updated = (*ds).clone();
             updated.status = status;
@@ -1121,11 +1175,14 @@ mod tests {
             v.iter().map(|p| p.metadata.name.clone()).collect()
         };
         let unready_old = vec![mk("old", "h1", false, 1), mk("new", "h2", false, 2)];
-        assert_eq!(names(excess(unready_old, true, "h2", &never)), vec!["old"]);
-        let ready_old = vec![mk("old", "h1", true, 1), mk("new", "h2", false, 2)];
-        assert!(excess(ready_old.clone(), true, "h2", &never).is_empty());
         assert_eq!(
-            names(excess(ready_old, true, "h2", &|_: &Pod| true)),
+            names(excess(unready_old, true, "h2", None, &never)),
+            vec!["old"]
+        );
+        let ready_old = vec![mk("old", "h1", true, 1), mk("new", "h2", false, 2)];
+        assert!(excess(ready_old.clone(), true, "h2", None, &never).is_empty());
+        assert_eq!(
+            names(excess(ready_old, true, "h2", None, &|_: &Pod| true)),
             vec!["old"]
         );
     }
