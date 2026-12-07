@@ -736,6 +736,15 @@ class TestDriverSources(unittest.TestCase):
         csproj = (HERE / "drivers/csharp/PolyglotDriver.csproj").read_text()
         self.assertIn(f'Include="KubernetesClient" Version="{PINS["csharp"]}"', csproj)
 
+    def test_java_pod_specs_clear_default_overhead(self) -> None:
+        # client-java 28 initialises V1PodSpec.overhead to {}; sent as-is, the
+        # apiserver (k3s and RustKube) rejects the pod with 403 "Pod Overhead
+        # set without corresponding RuntimeClass defined Overhead".
+        src = (HERE / self.SOURCES["java"]).read_text()
+        specs = len(re.findall(r"new V1PodSpec\(\)", src))
+        self.assertGreater(specs, 0)
+        self.assertEqual(specs, len(re.findall(r"new V1PodSpec\(\)\s*\.overhead\(null\)", src)))
+
     def test_drivers_enforce_p1_contracts_in_source(self) -> None:
         for lang, rel in self.SOURCES.items():
             src = (HERE / rel).read_text()
