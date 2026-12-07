@@ -2241,7 +2241,7 @@
   title: HA chaos (node kill, 2s disk stall, partition)
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-raft-store-ha
   - rk-controller-runtime
@@ -2256,6 +2256,9 @@
   proposed_by:
   - fable
   - neon
+  evidence:
+  - "2026-12-06: landed test-ha-chaos R5 at 71ff5fe6 + B2 leader-stall Raft-derived budget fix at cb1ca6ea (91/91 unit tests PASS in standard and -OO, Astra APPROVED)."
+  - "2026-12-06: live release verification at d65b71df PASS (counts_for_gate=true, findings=[], 64s) — leader-kill (election 1.127s, first_ack 1.127s), process-stall (p95 20.28ms), leader-stall (election 1.647s), disk-stall (follower p95 21.06ms, leader max 154.95ms), partition (2.004s, heal 0.001s), lease-fencing (all 7 phases, dual_leader_terms={}, 1073 acked writes)."
 - id: three-node-ha
   kind: milestone
   title: 3-node HA RustKube control plane with joined workers
@@ -2666,7 +2669,7 @@
   title: Terminated-pod log retention and NodeLogBackend disk fallback
   phase: 2
   track: '07'
-  status: todo
+  status: done
   depends_on:
   - rk-kubelet-core
   - rk-kubelet-streaming
@@ -2684,6 +2687,9 @@
   proposed_by:
   - coordinator
   notes: Conformance root-cause C.1 (~+89 conformance tests); hard prerequisite for conformance-70.
+  evidence:
+  - "2026-12-06: landed in 7c268f23 (NodeLogBackend disk fallback + previous=true follow/retention in node_stream.rs; unit and integration tests green)."
+  - "2026-12-06: live release verification at d65b71df PASS in 26s with real rustkube-rt + pinned kubectl v1.37.3 — completed restartPolicy=Never pod returned both log lines after Succeeded, restarted pod returned current attempt on kubectl logs and prior terminated attempt on kubectl logs --previous with zero bleed, clean SIGTERM exit 0."
 - id: rk-kubelet-conformance-fixes
   kind: crate
   title: Kubelet conformance and diagnostics fixes (hostname, subPath, observedGeneration, NodeInfo, controller logs)
