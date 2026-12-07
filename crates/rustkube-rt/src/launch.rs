@@ -253,8 +253,14 @@ pub struct LaunchSpec {
     pub caps: Option<u64>,
     /// Explicit `privileged: true` authorization (`--privileged`,
     /// [`crate::api::ContainerSpec::privileged`]): required, with every
-    /// capability, for a `Bidirectional` bind ([`check_mount_propagation`]).
+    /// capability, for a `Bidirectional` bind ([`check_mount_propagation`]),
+    /// and the sole opt-out for `/proc` and volume kernel pseudo-fs hardening.
     pub privileged: bool,
+    /// `securityContext.procMount: Unmasked` (`--unmasked-proc-mount`,
+    /// [`crate::api::ContainerSpec::unmasked_proc_mount`]): skips default
+    /// masked/read-only `/proc` and `/sys` paths for a non-privileged
+    /// container (still hardens volume kernel pseudo-fs).
+    pub unmasked_proc_mount: bool,
     /// `KEY=VALUE` environment.
     pub env: Vec<OsString>,
     /// Authorized pod-volumes root (`--volume-root`): every mount
@@ -496,6 +502,7 @@ impl LaunchSpec {
             "--volume-root" => self.volume_root = Some(path(it.next())?),
             "--allow-host-path" => self.allow_host_paths.push(path(it.next())?),
             "--privileged" => self.privileged = true,
+            "--unmasked-proc-mount" => self.unmasked_proc_mount = true,
             "--volume-root-ident" => {
                 let v = it.next().ok_or_else(|| bad("--volume-root-ident"))?;
                 self.volume_root_ident =
@@ -640,6 +647,7 @@ impl LaunchSpec {
             ("--seccomp-runtime-default", self.seccomp_runtime_default),
             ("--host-network", self.host_network),
             ("--privileged", self.privileged),
+            ("--unmasked-proc-mount", self.unmasked_proc_mount),
         ] {
             if on {
                 a.push(k.into());
@@ -2316,6 +2324,75 @@ pub fn is_proc_destination(dst: &Path) -> bool {
 /// `statfs(2)` `f_type` of procfs.
 pub const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 
+/// `true` when a `mountinfo` filesystem type name (the field after `-`) is an
+/// allowlisted regular data filesystem (local disk, tmpfs/ramfs, overlay, or
+/// network/FUSE data mount) that may remain writable inside a non-privileged
+/// container's writable volume tree.
+///
+/// Deny-by-default: anything not in this allowlist (including `proc`, `sysfs`,
+/// `resctrl`, `debugfs`, `tracefs`, `securityfs`, `selinuxfs`, `smackfs`,
+/// `configfs`, `efivarfs`, `pstore`, `bpf`, `fusectl`, `binfmt_misc`,
+/// `cgroup`/`cgroup2`, `devtmpfs`, `devpts`, `hugetlbfs`, `mqueue`, `autofs`,
+/// or any unknown/future kernel pseudo-filesystem) is classified as
+/// kernel-backed by [`is_kernel_pseudo_fstype`] and hardened
+/// `ro,nodev,nosuid,noexec`.
+#[must_use]
+pub fn is_writable_data_fstype(fstype: &str) -> bool {
+    matches!(
+        fstype,
+        "ext2"
+            | "ext3"
+            | "ext4"
+            | "xfs"
+            | "btrfs"
+            | "overlay"
+            | "tmpfs"
+            | "ramfs"
+            | "erofs"
+            | "squashfs"
+            | "f2fs"
+            | "vfat"
+            | "msdos"
+            | "exfat"
+            | "ntfs"
+            | "ntfs3"
+            | "iso9660"
+            | "zfs"
+            | "bcachefs"
+            | "jfs"
+            | "reiserfs"
+            | "udf"
+            | "nfs"
+            | "nfs4"
+            | "cifs"
+            | "smb3"
+            | "ceph"
+            | "glusterfs"
+            | "fuse"
+            | "fuseblk"
+            | "9p"
+            | "virtiofs"
+            | "lustre"
+            | "ocfs2"
+    ) || fstype.starts_with("fuse.")
+}
+
+/// Deny-by-default complement of [`is_writable_data_fstype`]: `true` for any
+/// `mountinfo` filesystem type that is not an allowlisted regular data
+/// filesystem and therefore must never stay writable inside a non-privileged
+/// container's volume tree.
+///
+/// Both the volume hardening pass ([`harden_volume_tree`]) and the pre-/post-
+/// pivot verifiers ([`volume_mount_hardened_for`],
+/// [`writable_kernel_fs_mounts`]) classify mounts from this same trusted
+/// `mountinfo` `fstype` source so `statfs(2)` magic collisions (such as
+/// `devtmpfs` sharing `TMPFS_MAGIC` with `tmpfs`) can never cause the passes
+/// to disagree.
+#[must_use]
+pub fn is_kernel_pseudo_fstype(fstype: &str) -> bool {
+    !is_writable_data_fstype(fstype)
+}
+
 /// Normal components of an absolute container destination (UTF-8).
 fn dest_components(dst: &Path) -> io::Result<Vec<&str>> {
     let s = path_str(dst, "mount destination")?;
@@ -3103,6 +3180,7 @@ fn apply_bind_mounts(
     staged: &mut [Option<StagedMount>],
     userns: Option<crate::api::UserNsMapping>,
     mi: &OwnedFd,
+    harden_kernel_fs: bool,
 ) -> io::Result<Vec<AppliedMount>> {
     use rustix::fs::OFlags;
     if mounts.is_empty() {
@@ -3180,7 +3258,7 @@ fn apply_bind_mounts(
                 (tree, mount_id)
             }
         };
-        let tree_ids = harden_volume_tree(fd.as_fd(), mount_id, mi, m.read_only)?;
+        let tree_ids = harden_volume_tree(fd.as_fd(), mount_id, mi, m.read_only, harden_kernel_fs)?;
         verify_volume_flags(&fd, m.read_only)?;
         verify_bind_propagation(m, src.source, mount_id, mi)?;
         applied.push(AppliedMount {
@@ -3233,6 +3311,26 @@ fn open_trusted_mountinfo() -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// `true` when one mount of a pod-volume tree must be read-only: either the
+/// volume itself was requested `read_only`, or the container is
+/// non-privileged (`harden_kernel_fs`, i.e. [`should_harden_volume_kernel_fs`])
+/// and the mount's trusted `mountinfo` `fstype` is a kernel pseudo-filesystem
+/// ([`is_kernel_pseudo_fstype`]).
+///
+/// Mirrors containerd/runc's recursive bind behaviour: submounts keep their
+/// inherited flags, and non-privileged containers never receive a writable
+/// alias of host `procfs`, `sysfs`, `devtmpfs`, or other kernel sysctl/control
+/// trees through a writable recursive `hostPath`. Privileged containers
+/// (`!harden_kernel_fs`) keep their existing writable behaviour.
+#[must_use]
+pub fn volume_mount_must_be_readonly(
+    read_only: bool,
+    harden_kernel_fs: bool,
+    fstype: &str,
+) -> bool {
+    read_only || (harden_kernel_fs && is_kernel_pseudo_fstype(fstype))
+}
+
 /// `MS_REMOUNT | MS_BIND` flags of one mount of a pod-volume tree: the
 /// `inherited` per-mount flags plus `nodev,nosuid` (P0) and `ro` when the
 /// volume is read-only — never clearing a restriction already in effect.
@@ -3245,6 +3343,25 @@ pub fn volume_remount_flags(inherited: MountFlags, read_only: bool) -> MountFlag
     f
 }
 
+/// Like [`volume_remount_flags`], also forcing `ro,noexec` onto any kernel
+/// pseudo-filesystem ([`is_kernel_pseudo_fstype`]) when `harden_kernel_fs` is
+/// `true` (non-privileged container), while preserving every `inherited`
+/// submount flag.
+#[must_use]
+pub fn volume_remount_flags_for(
+    inherited: MountFlags,
+    read_only: bool,
+    harden_kernel_fs: bool,
+    fstype: &str,
+) -> MountFlags {
+    let force_pseudo_ro = harden_kernel_fs && is_kernel_pseudo_fstype(fstype);
+    let mut f = volume_remount_flags(inherited, read_only || force_pseudo_ro);
+    if force_pseudo_ro {
+        f |= MountFlags::NOEXEC;
+    }
+    f
+}
+
 /// `true` when a `mountinfo` entry already carries every flag
 /// [`volume_remount_flags`] requires.
 #[must_use]
@@ -3252,28 +3369,44 @@ pub fn volume_mount_hardened(t: &RoTarget, read_only: bool) -> bool {
     t.flags.contains(MountFlags::NODEV | MountFlags::NOSUID) && (!read_only || t.ro)
 }
 
+/// Like [`volume_mount_hardened`], also requiring `ro,noexec` on any kernel
+/// pseudo-filesystem ([`is_kernel_pseudo_fstype`]) when `harden_kernel_fs`
+/// is `true` (non-privileged container).
+#[must_use]
+pub fn volume_mount_hardened_for(t: &RoTarget, read_only: bool, harden_kernel_fs: bool) -> bool {
+    let force_pseudo_ro = harden_kernel_fs && is_kernel_pseudo_fstype(&t.fstype);
+    volume_mount_hardened(t, read_only || force_pseudo_ro)
+        && (!force_pseudo_ro || t.flags.contains(MountFlags::NOEXEC))
+}
+
 /// P0 for a recursively attached pod-volume tree (`root`, mount id
 /// `root_id`): from the trusted host-path `mountinfo`, its root and **every**
-/// nested submount (e.g. the separately mounted `/var/log` of a staged
-/// `hostPath: /`) is reached from `/` with `RESOLVE_NO_SYMLINKS`, checked to
-/// be exactly the listed mount (mount id) and `MS_REMOUNT | MS_BIND`ed with
-/// [`volume_remount_flags`]; a second trusted read then requires them on
-/// every visible one. A submount that no longer resolves (stacked under
-/// another mount, or its mount point gone) is invisible to the container
-/// and skipped. Returns the ids of every mount of the tree.
+/// nested submount (e.g. the separately mounted `/var/log`, `/dev`, `/proc`,
+/// or `/sys` of a staged `hostPath: /`) is reached from `/` with
+/// `RESOLVE_NO_SYMLINKS`, checked to be exactly the listed mount (mount id),
+/// classified by the same trusted `mountinfo` `fstype`
+/// ([`is_kernel_pseudo_fstype`]) that the pre- and post-pivot verifiers use,
+/// and `MS_REMOUNT | MS_BIND`ed with [`volume_remount_flags_for`] (keeping all
+/// inherited submount flags and forcing `ro,noexec` on every kernel pseudo-fs
+/// in non-privileged containers); a second trusted read then requires them on
+/// every visible mount. A submount that no longer resolves (stacked under
+/// another mount, or its mount point gone) is invisible to the container and
+/// skipped. Returns the ids of every mount of the tree.
 fn harden_volume_tree(
     root: BorrowedFd<'_>,
     root_id: u64,
     mi: &OwnedFd,
     read_only: bool,
+    harden_kernel_fs: bool,
 ) -> io::Result<Vec<u64>> {
     use rk_mount::Errno;
-    use rustix::fs::{Mode, OFlags};
+    use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
     let canon = fd_link(root)?;
     let slash = rustix::fs::open("/", PIN_DIR, Mode::empty())?;
     let gone = |e: &rk_mount::Error| matches!(e.errno(), Some(Errno::NOENT | Errno::NOTDIR));
     let mut covered = Vec::new();
     let mut ids = Vec::new();
+    let mut forced_ro_ids = Vec::new();
     let info = step("read trusted mountinfo", read_trusted_mountinfo(mi))?;
     let tree = mounts_under(&info, &canon);
     if !tree.iter().any(|t| t.id == root_id) {
@@ -3298,25 +3431,55 @@ fn harden_volume_tree(
             covered.push(t.id);
             continue;
         }
-        let flags = volume_remount_flags(
+        let is_forced_ro = harden_kernel_fs && is_kernel_pseudo_fstype(&t.fstype);
+        if is_forced_ro {
+            forced_ro_ids.push(t.id);
+        }
+        let flags = volume_remount_flags_for(
             rk_mount::inherited_mount_flags(&fd).map_err(rk_err("fstatvfs"))?,
             read_only,
+            harden_kernel_fs,
+            &t.fstype,
         );
         step(
             "remount pod volume nodev,nosuid",
             rustix::mount::mount_remount(proc_fd_path(fd.as_fd()), flags, ""),
         )?;
+        if is_forced_ro {
+            let eff = step(
+                "fstatvfs hardened kernel pseudo-fs",
+                rustix::fs::fstatvfs(&fd),
+            )?
+            .f_flag;
+            if !eff.contains(StatVfsMountFlags::RDONLY) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "pod volume kernel pseudo-fs mount {} is not ST_RDONLY",
+                        t.abs.display()
+                    ),
+                ));
+            }
+        }
     }
     let info = step("re-read trusted mountinfo", read_trusted_mountinfo(mi))?;
     for t in mounts_under(&info, &canon) {
-        if ids.contains(&t.id) && !covered.contains(&t.id) && !volume_mount_hardened(&t, read_only)
-        {
+        if !ids.contains(&t.id) || covered.contains(&t.id) {
+            continue;
+        }
+        let must_ro = read_only || forced_ro_ids.contains(&t.id);
+        if !volume_mount_hardened_for(&t, must_ro, harden_kernel_fs) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "pod volume mount {} is not nodev,nosuid{}",
+                    "pod volume mount {} ({}) is not nodev,nosuid{}",
                     t.abs.display(),
-                    if read_only { ",ro" } else { "" }
+                    t.fstype,
+                    if must_ro || (harden_kernel_fs && is_kernel_pseudo_fstype(&t.fstype)) {
+                        ",ro"
+                    } else {
+                        ""
+                    }
                 ),
             ));
         }
@@ -3444,61 +3607,111 @@ pub fn check_root_nodev(f: rustix::fs::StatVfsMountFlags) -> io::Result<()> {
 
 /// Every capability up to `CAP_CHECKPOINT_RESTORE` (40): the full set
 /// `rustkube-kubelet-rt` grants a `privileged: true` container (its
-/// `CAP_ALL`). Only a container holding all of them is treated as
-/// privileged by [`proc_sys_read_only`].
+/// `CAP_ALL`). Note that `/proc` and volume kernel-fs hardening keys strictly
+/// on the explicit `privileged` bit ([`should_harden_proc`],
+/// [`should_harden_volume_kernel_fs`]), never on the capability mask.
 pub const PRIVILEGED_CAPS: u64 = (1 << 41) - 1;
 
-/// Astra R1 BLOCKER #1 (B4): `procMount: Default` hardening — whether the
-/// container's `/proc/sys` is bind-remounted read-only before the payload
-/// runs (upstream `defaultReadonlyPaths` / OCI `readonlyPaths` `/proc/sys`).
+/// `true` when canonical `/proc` and `/sys` default read-only and masked paths
+/// ([`DEFAULT_PROC_READONLY_PATHS`], [`DEFAULT_PROC_MASKED_PATHS`],
+/// [`DEFAULT_SYS_MASKED_PATHS`]) must be applied: every non-privileged
+/// container (`!privileged`), unless `procMount: Unmasked`
+/// (`unmasked_proc_mount`, gated by Pod Security Admission) is requested.
 ///
-/// Every non-privileged container gets it; it is load-bearing for a
-/// `hostNetwork` container, whose `/proc/sys/net` is the **node's** network
-/// namespace: an euid-0 payload passes `net_ctl_permissions` even with no
-/// capabilities and could otherwise rewrite node-wide network sysctls. A
-/// privileged container (every capability, [`PRIVILEGED_CAPS`]) keeps a
-/// writable `/proc/sys` like upstream (`kube-proxy`, CNI daemons); `None`
-/// (capabilities left untouched) is hardened too (fail closed).
+/// Keyed strictly on the explicit `privileged` bit — **never** on the
+/// capability bitmask — so `privileged: false` with `capabilities.add: [ALL]`
+/// still receives full `/proc` and `/sys` hardening (matching upstream
+/// Kubernetes `pkg/kubelet/kuberuntime/security_context.go` and containerd
+/// `pkg/cri/server/container_create_linux.go`). Under `RuntimeDefault` seccomp
+/// (`sys::build_runtime_default_seccomp_bpf`), both legacy `mount`/`umount2`
+/// and the new mount API (`mount_setattr`/`open_tree`/`move_mount`) return
+/// `EPERM` even when `CAP_SYS_ADMIN` is present; under `Unconfined` seccomp
+/// with `CAP_SYS_ADMIN` in the initial userns, Linux permits `CAP_SYS_ADMIN`
+/// to remount (matching upstream runc/containerd, where `RuntimeDefault`
+/// seccomp or `hostUsers: false` `MNT_LOCK_READONLY` prevents remount).
 #[must_use]
-pub const fn proc_sys_read_only(caps: Option<u64>) -> bool {
-    match caps {
-        Some(c) => c & PRIVILEGED_CAPS != PRIVILEGED_CAPS,
-        None => true,
-    }
+pub const fn should_harden_proc(privileged: bool, unmasked_proc_mount: bool) -> bool {
+    !privileged && !unmasked_proc_mount
 }
 
-/// `ST_RDONLY` check of the container's `/proc/sys` mount.
+/// `true` when non-data/kernel-backed volume mounts (including recursive
+/// `hostPath` submounts such as `proc`, `sysfs`, `resctrl`, etc.) must be
+/// hardened `ro,nodev,nosuid,noexec`: every non-privileged container
+/// (`!privileged`), regardless of its capability bitmask or `procMount`.
+#[must_use]
+pub const fn should_harden_volume_kernel_fs(privileged: bool) -> bool {
+    !privileged
+}
+
+/// Upstream default read-only `/proc` paths (`k8s.io/kubernetes@v1.37.3`
+/// `pkg/securitycontext/util.go:221-227` plus containerd's `/proc/asound`).
+/// `sys` is mandatory on every Linux kernel; the others are hardened when
+/// present (skipping only `ENOENT`).
+pub const DEFAULT_PROC_READONLY_PATHS: [&str; 6] =
+    ["asound", "bus", "fs", "irq", "sys", "sysrq-trigger"];
+
+/// Upstream default masked `/proc` paths (`k8s.io/kubernetes@v1.37.3`
+/// `pkg/securitycontext/util.go:196-210`): directories are covered with an
+/// empty read-only `tmpfs`, regular files with a read-only bind of `/dev/null`
+/// (skipping only `ENOENT`).
+pub const DEFAULT_PROC_MASKED_PATHS: [&str; 10] = [
+    "acpi",
+    "asound",
+    "interrupts",
+    "kcore",
+    "keys",
+    "latency_stats",
+    "timer_list",
+    "timer_stats",
+    "sched_debug",
+    "scsi",
+];
+
+/// Upstream default masked `/sys` paths (`k8s.io/kubernetes@v1.37.3`
+/// `pkg/securitycontext/util.go:208-217`), plus per-CPU
+/// `devices/system/cpu/cpuN/thermal_throttle` when present.
+pub const DEFAULT_SYS_MASKED_PATHS: [&str; 2] = ["firmware", "devices/virtual/powercap"];
+
+/// `ST_RDONLY` check of a hardened `/proc` path.
 ///
 /// # Errors
-/// `/proc/sys` is writable.
+/// The mount is still writable.
 pub fn check_proc_sys_readonly(f: rustix::fs::StatVfsMountFlags) -> io::Result<()> {
     if f.contains(rustix::fs::StatVfsMountFlags::RDONLY) {
         Ok(())
     } else {
         Err(bad(
-            "container /proc/sys is not ST_RDONLY (a hostNetwork payload could \
-             rewrite node network sysctls)",
+            "container /proc readonly path is not ST_RDONLY (a non-privileged payload could \
+             mutate host kernel or network sysctls)",
         ))
     }
 }
 
-/// Bind-mounts the `sys` directory of the freshly mounted container procfs
-/// `proc` onto itself and hardens that bind `MOUNT_ATTR_RDONLY` (keeping its
-/// inherited `nosuid,nodev,noexec`), then verifies `ST_RDONLY` on the new
-/// mount's own fd. Purely fd-based (`open_tree` + `mount_setattr` +
-/// `move_mount`) so it also works in no-rootfs `pid_target` mode where
-/// `/proc/self/fd/N` is `ENOENT`; `sys` is always opened beneath `proc` with
-/// `RESOLVE_NO_SYMLINKS` and must still be procfs.
-///
-/// # Errors
-/// Any open / mount step, or a `/proc/sys` that is still writable.
-pub fn make_proc_sys_readonly(proc: BorrowedFd<'_>) -> io::Result<()> {
+/// Bind-mounts one relative path `rel` beneath `proc` onto itself with
+/// `MOUNT_ATTR_RDONLY` (purely fd-based: `open_tree` + `mount_setattr` +
+/// `move_mount`, works for both directories and files like `sysrq-trigger`).
+fn make_proc_subpath_readonly(proc: BorrowedFd<'_>, rel: &str, mandatory: bool) -> io::Result<()> {
+    use rk_mount::Errno;
+    use rustix::fs::OFlags;
     use rustix::mount::{MoveMountFlags, OpenTreeFlags};
-    let (sys, sys_id) = reopen_mounted(proc, "sys", PROC_SUPER_MAGIC)?;
+    let flags = OFlags::PATH | OFlags::CLOEXEC;
+    let target = match rk_mount::open_beneath_no_symlinks(proc, rel, flags) {
+        Ok(fd) => fd,
+        Err(e) if !mandatory && matches!(e.errno(), Some(Errno::NOENT | Errno::NOTDIR)) => {
+            return Ok(());
+        }
+        Err(e) => return Err(rk_err("open /proc readonly target")(e)),
+    };
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let f_type = rustix::fs::fstatfs(&target)?.f_type as i64;
+    if f_type != PROC_SUPER_MAGIC {
+        return Err(bad(&format!("/proc/{rel} is not PROC_SUPER_MAGIC")));
+    }
+    let old_id = rk_mount::mount_id(&target).map_err(rk_err("mount id"))?;
     let tree = step(
-        "clone /proc/sys",
+        "clone /proc readonly path",
         rustix::mount::open_tree(
-            sys.as_fd(),
+            target.as_fd(),
             "",
             OpenTreeFlags::AT_EMPTY_PATH
                 | OpenTreeFlags::OPEN_TREE_CLONE
@@ -3506,25 +3719,179 @@ pub fn make_proc_sys_readonly(proc: BorrowedFd<'_>) -> io::Result<()> {
         ),
     )?;
     step(
-        "remount /proc/sys read-only",
+        "remount /proc path read-only",
         sys::mount_setattr_attrs(tree.as_fd(), sys::MOUNT_ATTR_RDONLY, 0, false),
     )?;
     step(
-        "bind /proc/sys",
+        "bind /proc readonly path",
         rustix::mount::move_mount(
             tree.as_fd(),
             "",
-            sys.as_fd(),
+            target.as_fd(),
             "",
             MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
         ),
     )?;
-    drop((tree, sys));
-    let (sys, bind_id) = reopen_mounted(proc, "sys", PROC_SUPER_MAGIC)?;
-    if bind_id == sys_id {
-        return Err(bad("/proc/sys bind mount did not take effect"));
+    drop((tree, target));
+    let after = rk_mount::open_beneath_no_symlinks(proc, rel, flags)
+        .map_err(rk_err("re-open /proc readonly path"))?;
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let after_type = rustix::fs::fstatfs(&after)?.f_type as i64;
+    if after_type != PROC_SUPER_MAGIC {
+        return Err(bad(&format!(
+            "/proc/{rel} after bind is not PROC_SUPER_MAGIC"
+        )));
     }
-    check_proc_sys_readonly(rustix::fs::fstatvfs(&sys)?.f_flag)
+    if rk_mount::mount_id(&after).map_err(rk_err("mount id"))? == old_id {
+        return Err(bad(&format!("/proc/{rel} bind mount did not take effect")));
+    }
+    check_proc_sys_readonly(rustix::fs::fstatvfs(&after)?.f_flag)
+}
+
+/// Masks one relative path `rel` beneath `parent`: directories get an empty
+/// read-only `tmpfs` (`fsopen`/`fsmount`/`move_mount`, purely fd-based), files
+/// get a read-only bind of `dev_null` (`open_tree`/`mount_setattr`/`move_mount`).
+/// Missing paths (`ENOENT`/`ENOTDIR`) are skipped.
+fn mask_path_beneath(
+    parent: BorrowedFd<'_>,
+    rel: &str,
+    dev_null: BorrowedFd<'_>,
+) -> io::Result<()> {
+    use rk_mount::Errno;
+    use rustix::fs::{FileType, OFlags};
+    use rustix::mount::{FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, OpenTreeFlags};
+    let flags = OFlags::PATH | OFlags::CLOEXEC;
+    let target = match rk_mount::open_beneath_no_symlinks(parent, rel, flags) {
+        Ok(fd) => fd,
+        Err(e) if matches!(e.errno(), Some(Errno::NOENT | Errno::NOTDIR)) => return Ok(()),
+        Err(e) => return Err(rk_err("open masked path target")(e)),
+    };
+    let old_id = rk_mount::mount_id(&target).map_err(rk_err("mount id"))?;
+    let st = rustix::fs::fstat(&target)?;
+    let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
+    let tree = if is_dir {
+        let fs = step(
+            "fsopen masked tmpfs",
+            rustix::mount::fsopen("tmpfs", FsOpenFlags::FSOPEN_CLOEXEC),
+        )?;
+        let _ = rustix::mount::fsconfig_set_string(&fs, "mode", "0555");
+        step(
+            "fsconfig create masked tmpfs",
+            rustix::mount::fsconfig_create(&fs),
+        )?;
+        step(
+            "fsmount masked tmpfs",
+            rustix::mount::fsmount(
+                &fs,
+                FsMountFlags::FSMOUNT_CLOEXEC,
+                MountAttrFlags::MOUNT_ATTR_RDONLY
+                    | MountAttrFlags::MOUNT_ATTR_NOSUID
+                    | MountAttrFlags::MOUNT_ATTR_NODEV
+                    | MountAttrFlags::MOUNT_ATTR_NOEXEC,
+            ),
+        )?
+    } else {
+        let clone = step(
+            "clone /dev/null for mask",
+            rustix::mount::open_tree(
+                dev_null,
+                "",
+                OpenTreeFlags::AT_EMPTY_PATH
+                    | OpenTreeFlags::OPEN_TREE_CLONE
+                    | OpenTreeFlags::OPEN_TREE_CLOEXEC,
+            ),
+        )?;
+        step(
+            "make /dev/null mask read-only",
+            sys::mount_setattr_attrs(clone.as_fd(), sys::MOUNT_ATTR_RDONLY, 0, false),
+        )?;
+        clone
+    };
+    step(
+        "attach masked path",
+        rustix::mount::move_mount(
+            tree.as_fd(),
+            "",
+            target.as_fd(),
+            "",
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+        ),
+    )?;
+    drop((tree, target));
+    let after = rk_mount::open_beneath_no_symlinks(parent, rel, flags)
+        .map_err(rk_err("re-open masked path"))?;
+    if rk_mount::mount_id(&after).map_err(rk_err("mount id"))? == old_id {
+        return Err(bad(&format!("mask mount on {rel} did not take effect")));
+    }
+    check_proc_sys_readonly(rustix::fs::fstatvfs(&after)?.f_flag)
+}
+
+/// Applies upstream Kubernetes + containerd default `/proc` hardening to
+/// `proc`: read-only bind mounts on [`DEFAULT_PROC_READONLY_PATHS`] (`bus`,
+/// `fs`, `irq`, `sys`, `sysrq-trigger`; `asound` is covered by the empty
+/// read-only mask below) and masks on [`DEFAULT_PROC_MASKED_PATHS`] (`acpi`,
+/// `asound`, `interrupts`, `kcore`, `keys`, `latency_stats`, `timer_list`,
+/// `timer_stats`, `sched_debug`, `scsi`). Purely fd-based so it works in both
+/// rootfs and no-rootfs `pid_target` modes.
+///
+/// # Errors
+/// Any open/mount step or missing/writable `/proc/sys`.
+pub fn make_proc_sys_readonly(proc: BorrowedFd<'_>) -> io::Result<()> {
+    harden_proc_and_sys_mounts(proc, None)
+}
+
+/// Applies upstream default read-only and masked paths to canonical `proc`
+/// (and, when mounted, canonical `sys`, including per-CPU `thermal_throttle`).
+///
+/// # Errors
+/// Any open/mount step or verification failure.
+pub fn harden_proc_and_sys_mounts(
+    proc: BorrowedFd<'_>,
+    sys: Option<BorrowedFd<'_>>,
+) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    for rel in DEFAULT_PROC_READONLY_PATHS {
+        // `asound` is also in `DEFAULT_PROC_MASKED_PATHS` (upstream k8s masks
+        // it with an empty ro tmpfs, which satisfies both masked and ST_RDONLY).
+        if rel == "asound" {
+            continue;
+        }
+        make_proc_subpath_readonly(proc, rel, rel == "sys")?;
+    }
+    let dev_null = step(
+        "open /dev/null for masked paths",
+        rustix::fs::open("/dev/null", OFlags::PATH | OFlags::CLOEXEC, Mode::empty()),
+    )?;
+    for rel in DEFAULT_PROC_MASKED_PATHS {
+        mask_path_beneath(proc, rel, dev_null.as_fd())?;
+    }
+    if let Some(sys_fd) = sys {
+        for rel in DEFAULT_SYS_MASKED_PATHS {
+            mask_path_beneath(sys_fd, rel, dev_null.as_fd())?;
+        }
+        // Per-CPU `/sys/devices/system/cpu/cpuN/thermal_throttle`
+        // (`pkg/securitycontext/util.go:212-217`).
+        if let Ok(cpu_dir) = rk_mount::open_beneath_no_symlinks(
+            sys_fd,
+            "devices/system/cpu",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        ) {
+            if let Ok(mut dir) = rustix::fs::Dir::read_from(&cpu_dir) {
+                while let Some(Ok(entry)) = dir.next() {
+                    if let Ok(name) = entry.file_name().to_str() {
+                        if name
+                            .strip_prefix("cpu")
+                            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                        {
+                            let rel = format!("devices/system/cpu/{name}/thermal_throttle");
+                            mask_path_beneath(sys_fd, &rel, dev_null.as_fd())?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `statfs(2)` + mount-id check of the container's `/proc` (P1-1).
@@ -3692,15 +4059,31 @@ fn setup_rootfs(
         "verify /proc",
         reopen_mounted(rootfd.as_fd(), "proc", PROC_SUPER_MAGIC),
     )?;
-    if proc_sys_read_only(spec.caps) {
-        make_proc_sys_readonly(proc_fd.as_fd())?;
-    }
-    drop(proc_fd);
     setup_dev(rootfd.as_fd(), spec.userns)?;
     let cgroup_mount_id = setup_sys(rootfd.as_fd(), spec.userns, spec.cgroup.is_some())?;
-    let applied = apply_bind_mounts(rootfd.as_fd(), &spec.mounts, staged, spec.userns, mountinfo)?;
+    let sys_fd = reopen_mounted(rootfd.as_fd(), "sys", SYSFS_MAGIC)
+        .ok()
+        .map(|(fd, _)| fd);
+    if should_harden_proc(spec.privileged, spec.unmasked_proc_mount) {
+        harden_proc_and_sys_mounts(proc_fd.as_fd(), sys_fd.as_ref().map(OwnedFd::as_fd))?;
+    }
+    drop((sys_fd, proc_fd));
+    let harden_kernel_fs = should_harden_volume_kernel_fs(spec.privileged);
+    let applied = apply_bind_mounts(
+        rootfd.as_fd(),
+        &spec.mounts,
+        staged,
+        spec.userns,
+        mountinfo,
+        harden_kernel_fs,
+    )?;
     if spec.readonly_rootfs {
         make_rootfs_readonly(rootfd.as_fd(), mountinfo, &applied)?;
+    }
+    if harden_kernel_fs {
+        let canon = fd_link(rootfd.as_fd())?;
+        let pre_mi = step("read trusted mountinfo", read_trusted_mountinfo(mountinfo))?;
+        verify_kernel_fs_mounts_under(rootfd.as_fd(), &canon, &pre_mi, proc_mount_id)?;
     }
     step("chdir rootfs", rustix::process::fchdir(&rootfd))?;
     step("pivot_root", rustix::process::pivot_root(".", "."))?;
@@ -3860,7 +4243,7 @@ fn build_mounts(
         }
         None => {
             mount_host_proc(proc_tree)?;
-            if proc_sys_read_only(spec.caps) {
+            if should_harden_proc(spec.privileged, spec.unmasked_proc_mount) {
                 let proc = step(
                     "open /proc",
                     rustix::fs::open("/proc", PIN_DIR, Mode::empty()),
@@ -3879,11 +4262,17 @@ fn build_mounts(
     let proc_type = rustix::fs::fstatfs(&proc)?.f_type as i64;
     let proc_id = rk_mount::mount_id(&proc).map_err(rk_err("mount id"))?;
     check_container_proc(proc_type, proc_id, setup.as_ref().map(|s| s.proc_mount_id))?;
-    if proc_sys_read_only(spec.caps) {
-        // Astra R1 BLOCKER #1: re-verified on the container's own `/proc`.
-        let sys = rk_mount::open_beneath_no_symlinks(&proc, "sys", PIN_DIR)
-            .map_err(rk_err("open container /proc/sys"))?;
-        check_proc_sys_readonly(rustix::fs::fstatvfs(&sys)?.f_flag)?;
+    let check_proc = should_harden_proc(spec.privileged, spec.unmasked_proc_mount);
+    let check_mounts =
+        should_harden_volume_kernel_fs(spec.privileged) && setup.is_some() && !spec.pid_target;
+    if check_proc || check_mounts {
+        verify_post_pivot_proc_mounts(
+            slash.as_fd(),
+            proc.as_fd(),
+            proc_id,
+            check_proc,
+            check_mounts,
+        )?;
     }
     let Some(setup) = setup else {
         return Ok(());
@@ -3906,6 +4295,187 @@ fn build_mounts(
         let cg_type = rustix::fs::fstatfs(&cg)?.f_type as i64;
         let cg_id = rk_mount::mount_id(&cg).map_err(rk_err("mount id"))?;
         check_container_cgroup2(cg_type, cg_id, want, rustix::fs::fstatvfs(&cg)?.f_flag)?;
+    }
+    Ok(())
+}
+
+/// Post-pivot non-privileged check of canonical `/proc` readonly + masked
+/// paths (when `check_proc`) plus, for pivoted containers (`check_mountinfo`),
+/// **every** non-data / kernel-backed mount in the container's post-pivot
+/// `/proc/<pid>/mountinfo`.
+fn verify_post_pivot_proc_mounts(
+    slash: BorrowedFd<'_>,
+    proc: BorrowedFd<'_>,
+    proc_id: u64,
+    check_proc: bool,
+    check_mountinfo: bool,
+) -> io::Result<()> {
+    use rustix::fs::OFlags;
+    if check_proc {
+        let flags = OFlags::PATH | OFlags::CLOEXEC;
+        for rel in DEFAULT_PROC_READONLY_PATHS {
+            match rk_mount::open_beneath_no_symlinks(proc, rel, flags) {
+                Ok(fd) => check_proc_sys_readonly(rustix::fs::fstatvfs(&fd)?.f_flag)?,
+                Err(_) if rel != "sys" => {}
+                Err(e) => return Err(rk_err("open container /proc/sys")(e)),
+            }
+        }
+        if let Ok(sys_net) = rk_mount::open_beneath_no_symlinks(proc, "sys/net", PIN_DIR) {
+            check_proc_sys_readonly(rustix::fs::fstatvfs(&sys_net)?.f_flag)?;
+        }
+        for rel in DEFAULT_PROC_MASKED_PATHS {
+            if let Ok(fd) = rk_mount::open_beneath_no_symlinks(proc, rel, flags) {
+                if rk_mount::mount_id(&fd).map_err(rk_err("mount id"))? == proc_id {
+                    return Err(bad(&format!(
+                        "container /proc/{rel} is not masked by an overlay mount"
+                    )));
+                }
+                check_proc_sys_readonly(rustix::fs::fstatvfs(&fd)?.f_flag)?;
+            }
+        }
+    }
+    if check_mountinfo {
+        // Use `<pid>/mountinfo` rather than `self/mountinfo` so
+        // `RESOLVE_NO_SYMLINKS` traverses zero symlinks, and confirm the
+        // opened file sits on the verified canonical procfs mount.
+        let mi_rel = format!("{}/mountinfo", rustix::process::getpid().as_raw_nonzero());
+        let mi_fd =
+            rk_mount::open_beneath_no_symlinks(proc, &mi_rel, OFlags::RDONLY | OFlags::CLOEXEC)
+                .map_err(rk_err("open container /proc/<pid>/mountinfo"))?;
+        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+        let mi_type = rustix::fs::fstatfs(&mi_fd)?.f_type as i64;
+        let mi_id = rk_mount::mount_id(&mi_fd).map_err(rk_err("mount id"))?;
+        check_container_proc(mi_type, mi_id, Some(proc_id))?;
+        let post_mi = step("read post-pivot mountinfo", read_trusted_mountinfo(&mi_fd))?;
+        verify_kernel_fs_mounts_under(slash, Path::new("/"), &post_mi, proc_id)?;
+    }
+    Ok(())
+}
+
+/// Returns every non-data / kernel-backed mount ([`is_kernel_pseudo_fstype`])
+/// in a container `mountinfo` (relative to `root_prefix`) that is **not**
+/// read-only, excluding only:
+/// - the launcher's canonical `/proc` root (`id == canonical_proc_id`,
+///   `fstype == "proc"`, `inner == "/proc"`, `fs_root == "/"`), whose
+///   read-only and masked subpaths are verified separately; and
+/// - the six standard `/dev/{null,zero,full,random,urandom,tty}` character
+///   device nodes bind-mounted by `setup_dev`.
+///
+/// Deny-by-default: any other non-data mount (a cloned `/node/proc`,
+/// `/node/sys`, `/node/sys/fs/resctrl`, `/node/dev`, direct `/proc/sys/net`
+/// bind, stacked writable mount over `/proc/sys`, or any unknown kernel
+/// pseudo-fs) is returned so the caller rejects it.
+#[must_use]
+pub fn writable_kernel_fs_mounts(
+    mountinfo: &str,
+    root_prefix: &Path,
+    canonical_proc_id: u64,
+) -> Vec<RoTarget> {
+    mounts_under(mountinfo, root_prefix)
+        .into_iter()
+        .filter(|t| is_kernel_pseudo_fstype(&t.fstype))
+        .filter(|t| !is_canonical_proc_mount(t, canonical_proc_id))
+        .filter(|t| !is_canonical_dev_node_mount(t))
+        .filter(|t| !t.ro)
+        .collect()
+}
+
+fn is_canonical_proc_mount(t: &RoTarget, canonical_proc_id: u64) -> bool {
+    t.id == canonical_proc_id
+        && t.fstype == "proc"
+        && t.inner == Path::new("/proc")
+        && t.fs_root == Path::new("/")
+}
+
+/// `true` for the six standard character device bind mounts `setup_dev`
+/// creates under `/dev` (`/dev/{null,zero,full,random,urandom,tty}` from host
+/// `devtmpfs`). Never matches a volume submount such as `/node/dev`.
+fn is_canonical_dev_node_mount(t: &RoTarget) -> bool {
+    if t.fstype != "devtmpfs" {
+        return false;
+    }
+    const NODES: [(&str, &str); 6] = [
+        ("/dev/null", "/null"),
+        ("/dev/zero", "/zero"),
+        ("/dev/full", "/full"),
+        ("/dev/random", "/random"),
+        ("/dev/urandom", "/urandom"),
+        ("/dev/tty", "/tty"),
+    ];
+    NODES
+        .iter()
+        .any(|(inner, fs_root)| t.inner == Path::new(inner) && t.fs_root == Path::new(fs_root))
+}
+
+/// Verifies every visible non-data / kernel-backed mount beneath `root_fd`
+/// (matching `root_prefix` in `mountinfo`) for a non-privileged container.
+fn verify_kernel_fs_mounts_under(
+    root_fd: BorrowedFd<'_>,
+    root_prefix: &Path,
+    mountinfo: &str,
+    canonical_proc_id: u64,
+) -> io::Result<()> {
+    use rk_mount::Errno;
+    use rustix::fs::{OFlags, StatVfsMountFlags};
+    let gone = |e: &rk_mount::Error| matches!(e.errno(), Some(Errno::NOENT | Errno::NOTDIR));
+    let mut saw_canonical_proc = false;
+    for t in mounts_under(mountinfo, root_prefix) {
+        if !is_kernel_pseudo_fstype(&t.fstype) {
+            continue;
+        }
+        if is_canonical_proc_mount(&t, canonical_proc_id) {
+            saw_canonical_proc = true;
+            continue;
+        }
+        if is_canonical_dev_node_mount(&t) {
+            continue;
+        }
+        let rel = path_str(&t.inner, "container mount point")?.trim_start_matches('/');
+        let fd = if rel.is_empty() {
+            root_fd.try_clone_to_owned()?
+        } else {
+            match rk_mount::open_beneath_no_symlinks(root_fd, rel, OFlags::PATH) {
+                Ok(fd) => fd,
+                Err(e) if gone(&e) => continue,
+                Err(e) => return Err(rk_err("open container kernel pseudo-fs mount")(e)),
+            }
+        };
+        if rk_mount::mount_id(&fd).map_err(rk_err("mount id"))? != t.id {
+            // Covered/shadowed by another mount at the same point (which has
+            // its own mountinfo entry checked by this loop if pseudo-fs).
+            continue;
+        }
+        let f_flag = step(
+            "fstatvfs container kernel pseudo-fs",
+            rustix::fs::fstatvfs(&fd),
+        )?
+        .f_flag;
+        if !t.ro || !f_flag.contains(StatVfsMountFlags::RDONLY) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "non-privileged container has writable {} mount at {} (must be ST_RDONLY)",
+                    t.fstype,
+                    t.inner.display()
+                ),
+            ));
+        }
+        if t.fstype == "proc" {
+            for sub in ["sys", "sys/net"] {
+                if let Ok(sub_fd) = rk_mount::open_beneath_no_symlinks(&fd, sub, PIN_DIR) {
+                    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+                    let sub_type = rustix::fs::fstatfs(&sub_fd)?.f_type as i64;
+                    if sub_type == PROC_SUPER_MAGIC {
+                        check_proc_sys_readonly(rustix::fs::fstatvfs(&sub_fd)?.f_flag)?;
+                    }
+                }
+            }
+        }
+    }
+    if !saw_canonical_proc {
+        return Err(bad(
+            "canonical container /proc is missing from container mountinfo",
+        ));
     }
     Ok(())
 }
@@ -3937,14 +4507,30 @@ pub fn unescape_mountinfo(field: &str) -> PathBuf {
     PathBuf::from(OsString::from_vec(out))
 }
 
-/// One parsed `mountinfo` line: mount id, unescaped mount point, the
-/// `MS_BIND | MS_RDONLY` remount flags preserving its current
-/// `nosuid`/`nodev`/`noexec`/atime flags (a remount never *widens* a mount),
-/// and whether it is already `ro`.
-fn parse_mountinfo_line(line: &str) -> Option<(u64, PathBuf, MountFlags, bool)> {
+struct MountInfoLine {
+    id: u64,
+    fs_root: PathBuf,
+    point: PathBuf,
+    flags: MountFlags,
+    ro: bool,
+    fstype: String,
+}
+
+/// One parsed `mountinfo` line: mount id, unescaped filesystem root (field 4),
+/// unescaped mount point (field 5), the `MS_BIND | MS_RDONLY` remount flags
+/// preserving its current `nosuid`/`nodev`/`noexec`/atime flags (a remount
+/// never *widens* a mount), whether it is already `ro`, and the filesystem
+/// type (the field immediately after `-`).
+fn parse_mountinfo_line(line: &str) -> Option<MountInfoLine> {
     let mut it = line.split(' ');
     let id = it.next()?.parse::<u64>().ok()?;
-    let (point, opts) = (it.nth(3)?, it.next()?);
+    let _parent = it.next()?;
+    let _dev = it.next()?;
+    let fs_root = it.next()?;
+    let point = it.next()?;
+    let opts = it.next()?;
+    let _sep = it.find(|&tok| tok == "-")?;
+    let fstype = it.next()?;
     let mut flags = MountFlags::BIND | MountFlags::RDONLY;
     let mut ro = false;
     for o in opts.split(',') {
@@ -3964,7 +4550,14 @@ fn parse_mountinfo_line(line: &str) -> Option<(u64, PathBuf, MountFlags, bool)> 
             _ => MountFlags::empty(),
         };
     }
-    Some((id, unescape_mountinfo(point), flags, ro))
+    Some(MountInfoLine {
+        id,
+        fs_root: unescape_mountinfo(fs_root),
+        point: unescape_mountinfo(point),
+        flags,
+        ro,
+        fstype: fstype.to_owned(),
+    })
 }
 
 /// Container-relative paths whose trees the read-only root never touches
@@ -3991,11 +4584,13 @@ pub fn readonly_targets_with_ids(mountinfo: &str) -> Vec<(u64, PathBuf, MountFla
         .collect()
 }
 
-/// A mount the read-only root covers ([`readonly_targets_under`]).
+/// A mount entry parsed from `mountinfo` ([`mounts_under`], [`readonly_targets_under`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RoTarget {
     /// `mountinfo` mount id.
     pub id: u64,
+    /// Root of the mount within its filesystem (`mountinfo` field 4, unescaped).
+    pub fs_root: PathBuf,
     /// Mount point as listed (host path, pre-`pivot_root`).
     pub abs: PathBuf,
     /// The same point as the container will see it (`/` = the rootfs).
@@ -4004,6 +4599,8 @@ pub struct RoTarget {
     pub flags: MountFlags,
     /// Already read-only.
     pub ro: bool,
+    /// Filesystem type (`mountinfo` field after `-`, e.g. `"proc"`, `"sysfs"`).
+    pub fstype: String,
 }
 
 /// Every mount at or below `root` (component-wise) in a **host-path**
@@ -4024,19 +4621,21 @@ pub fn readonly_targets_under(mountinfo: &str, root: &Path) -> Vec<RoTarget> {
 pub fn mounts_under(mountinfo: &str, root: &Path) -> Vec<RoTarget> {
     let mut v = Vec::new();
     for line in mountinfo.lines() {
-        let Some((id, abs, flags, ro)) = parse_mountinfo_line(line) else {
+        let Some(m) = parse_mountinfo_line(line) else {
             continue;
         };
-        let Ok(rest) = abs.strip_prefix(root) else {
+        let Ok(rest) = m.point.strip_prefix(root) else {
             continue;
         };
         let inner = Path::new("/").join(rest);
         v.push(RoTarget {
-            id,
-            abs,
+            id: m.id,
+            fs_root: m.fs_root,
+            abs: m.point,
             inner,
-            flags,
-            ro,
+            flags: m.flags,
+            ro: m.ro,
+            fstype: m.fstype,
         });
     }
     v
@@ -6015,7 +6614,8 @@ mod tests {
         let mi = open_trusted_mountinfo().unwrap();
         let mut staged = prepare_bind_mounts(Some(&pin), &mounts, None, &[]).unwrap();
         let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
-        let applied = apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi).unwrap();
+        let applied =
+            apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true).unwrap();
         assert_eq!(applied.len(), 2);
         for a in &applied {
             assert!(
@@ -6343,7 +6943,8 @@ mod tests {
             assert_eq!(s.source, src);
         }
         let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
-        let applied = apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi).unwrap();
+        let applied =
+            apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, false).unwrap();
         assert_eq!(applied.len(), 3);
         assert!(applied.iter().all(|a| !a.read_only));
         let info = read_trusted_mountinfo(&mi).unwrap();
@@ -6392,7 +6993,8 @@ mod tests {
         ] {
             let child = [mount(dst, p)];
             let mut st = prepare_bind_mounts(Some(&pin), &child, None, &[]).unwrap();
-            let e = apply_bind_mounts(rootfd.as_fd(), &child, &mut st, None, &mi).unwrap_err();
+            let e =
+                apply_bind_mounts(rootfd.as_fd(), &child, &mut st, None, &mi, false).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{dst}: {e}");
             assert!(e.to_string().contains("shared mount"), "{dst}: {e}");
         }
@@ -7178,26 +7780,373 @@ mod tests {
         eprintln!("run_sandbox_brings_loopback_up: verified in a fresh user+net namespace");
     }
 
-    /// Astra R1 BLOCKER #1 policy: every non-privileged container — the
-    /// default `hostNetwork` container included — gets a read-only
-    /// `/proc/sys`; only the full privileged capability set keeps it writable.
+    /// Astra R1 BLOCKER #1 + R2 Blocker #3 policy: `/proc` and volume kernel
+    /// pseudo-fs hardening key strictly on explicit `privileged` (never on
+    /// `capabilities`), while `procMount: Unmasked` (`unmasked_proc_mount`)
+    /// skips only canonical `/proc` & `/sys` hardening.
     #[test]
     fn proc_sys_read_only_unless_privileged() {
         use rustix::fs::StatVfsMountFlags as F;
-        let host_net = LaunchSpec {
+        // `privileged: false` with `ALL` capabilities still gets hardening.
+        let non_priv_all_caps = LaunchSpec {
             host_network: true,
-            caps: Some(0),
+            caps: Some(PRIVILEGED_CAPS),
+            privileged: false,
+            unmasked_proc_mount: false,
             ..LaunchSpec::default()
         };
-        assert!(proc_sys_read_only(host_net.caps));
-        assert!(proc_sys_read_only(None));
-        assert!(proc_sys_read_only(Some(1 << 12)), "CAP_NET_ADMIN alone");
-        assert!(proc_sys_read_only(Some(1 << 21)), "CAP_SYS_ADMIN alone");
-        assert!(proc_sys_read_only(Some(PRIVILEGED_CAPS & !(1 << 40))));
-        assert!(!proc_sys_read_only(Some(PRIVILEGED_CAPS)));
-        assert!(!proc_sys_read_only(Some(u64::MAX)));
+        assert!(should_harden_proc(
+            non_priv_all_caps.privileged,
+            non_priv_all_caps.unmasked_proc_mount
+        ));
+        assert!(should_harden_volume_kernel_fs(non_priv_all_caps.privileged));
+        assert_eq!(
+            LaunchSpec::parse(non_priv_all_caps.to_args()).unwrap(),
+            non_priv_all_caps
+        );
+
+        // `procMount: Unmasked` on a non-privileged container skips canonical
+        // `/proc` masking/readonly but STILL hardens volume kernel pseudo-fs.
+        let unmasked = LaunchSpec {
+            privileged: false,
+            unmasked_proc_mount: true,
+            ..LaunchSpec::default()
+        };
+        assert!(!should_harden_proc(
+            unmasked.privileged,
+            unmasked.unmasked_proc_mount
+        ));
+        assert!(should_harden_volume_kernel_fs(unmasked.privileged));
+        assert_eq!(LaunchSpec::parse(unmasked.to_args()).unwrap(), unmasked);
+
+        // Only explicit `privileged: true` disables both.
+        let priv_spec = LaunchSpec {
+            privileged: true,
+            caps: Some(PRIVILEGED_CAPS),
+            ..LaunchSpec::default()
+        };
+        assert!(!should_harden_proc(
+            priv_spec.privileged,
+            priv_spec.unmasked_proc_mount
+        ));
+        assert!(!should_harden_volume_kernel_fs(priv_spec.privileged));
+        assert_eq!(LaunchSpec::parse(priv_spec.to_args()).unwrap(), priv_spec);
+
         assert!(check_proc_sys_readonly(F::NOSUID | F::NODEV).is_err());
         assert!(check_proc_sys_readonly(F::RDONLY | F::NOSUID).is_ok());
+    }
+
+    /// Audit2 P0 + R2 Blocker #1 + R3 Blocker #2 pure unit test: deny-by-default
+    /// data-fs allowlist driven from a single `mountinfo` `fstype` classifier —
+    /// `devtmpfs`, `resctrl`, unknown/future kernel pseudo-fs, `proc`, `sysfs`,
+    /// `cgroup2`, etc. are all hardened by default while `tmpfs` and disk/network
+    /// data filesystems remain writable.
+    #[test]
+    fn kernel_pseudo_fs_volume_hardening_policy() {
+        for fs in [
+            "proc",
+            "sysfs",
+            "resctrl",
+            "future_kernfs",
+            "debugfs",
+            "tracefs",
+            "securityfs",
+            "selinuxfs",
+            "smackfs",
+            "configfs",
+            "efivarfs",
+            "pstore",
+            "bpf",
+            "fusectl",
+            "binfmt_misc",
+            "cgroup",
+            "cgroup2",
+            "devtmpfs",
+            "devpts",
+            "hugetlbfs",
+            "mqueue",
+            "autofs",
+        ] {
+            assert!(is_kernel_pseudo_fstype(fs), "fstype {fs}");
+            assert!(volume_mount_must_be_readonly(false, true, fs));
+            assert!(!volume_mount_must_be_readonly(false, false, fs));
+            assert!(volume_mount_must_be_readonly(true, false, fs));
+        }
+        for regular in [
+            "ext2",
+            "ext3",
+            "ext4",
+            "tmpfs",
+            "ramfs",
+            "overlay",
+            "xfs",
+            "btrfs",
+            "erofs",
+            "squashfs",
+            "f2fs",
+            "vfat",
+            "exfat",
+            "ntfs3",
+            "zfs",
+            "nfs4",
+            "cifs",
+            "smb3",
+            "ceph",
+            "fuse",
+            "fuse.sshfs",
+            "9p",
+            "virtiofs",
+            "ocfs2",
+        ] {
+            assert!(!is_kernel_pseudo_fstype(regular), "regular {regular}");
+            assert!(!volume_mount_must_be_readonly(false, true, regular));
+            assert!(volume_mount_must_be_readonly(true, true, regular));
+        }
+
+        // Remount flags preserve inherited submount flags while forcing
+        // `ro,noexec` onto non-data/kernel mounts in non-privileged containers.
+        let inherited = MountFlags::NOSYMFOLLOW | MountFlags::NOATIME;
+        let non_priv_devtmpfs = volume_remount_flags_for(inherited, false, true, "devtmpfs");
+        assert!(non_priv_devtmpfs.contains(
+            inherited
+                | MountFlags::BIND
+                | MountFlags::NODEV
+                | MountFlags::NOSUID
+                | MountFlags::NOEXEC
+                | MountFlags::RDONLY
+        ));
+        let non_priv_resctrl = volume_remount_flags_for(inherited, false, true, "resctrl");
+        assert!(non_priv_resctrl.contains(
+            inherited
+                | MountFlags::BIND
+                | MountFlags::NODEV
+                | MountFlags::NOSUID
+                | MountFlags::NOEXEC
+                | MountFlags::RDONLY
+        ));
+        let non_priv_tmpfs = volume_remount_flags_for(inherited, false, true, "tmpfs");
+        assert!(
+            non_priv_tmpfs
+                .contains(inherited | MountFlags::BIND | MountFlags::NODEV | MountFlags::NOSUID)
+        );
+        assert!(!non_priv_tmpfs.contains(MountFlags::RDONLY));
+        assert!(!non_priv_tmpfs.contains(MountFlags::NOEXEC));
+        let priv_proc = volume_remount_flags_for(inherited, false, false, "proc");
+        assert!(!priv_proc.contains(MountFlags::RDONLY));
+        assert!(!priv_proc.contains(MountFlags::NOEXEC));
+    }
+
+    fn assert_fstype_hardening_matches_verifiers(fstype: &str, expect_ro: bool) {
+        let hardened_ro = volume_mount_must_be_readonly(false, true, fstype);
+        assert_eq!(
+            hardened_ro, expect_ro,
+            "volume_mount_must_be_readonly mismatch for {fstype}"
+        );
+        let flags = volume_remount_flags_for(MountFlags::empty(), false, true, fstype);
+        assert_eq!(
+            flags.contains(MountFlags::RDONLY),
+            expect_ro,
+            "RDONLY flag mismatch for {fstype}"
+        );
+        assert_eq!(
+            flags.contains(MountFlags::NOEXEC),
+            expect_ro,
+            "NOEXEC flag mismatch for {fstype}"
+        );
+
+        let mut opts = vec![if flags.contains(MountFlags::RDONLY) {
+            "ro"
+        } else {
+            "rw"
+        }];
+        if flags.contains(MountFlags::NOSUID) {
+            opts.push("nosuid");
+        }
+        if flags.contains(MountFlags::NODEV) {
+            opts.push("nodev");
+        }
+        if flags.contains(MountFlags::NOEXEC) {
+            opts.push("noexec");
+        }
+        let opts_str = opts.join(",");
+        let pre_mi = format!("50 1 0:40 / /r/node/sub {opts_str} - {fstype} none rw\n");
+        let parsed = mounts_under(&pre_mi, Path::new("/r/node"));
+        let entry = parsed.first().expect("single volume entry");
+        assert!(
+            volume_mount_hardened_for(entry, hardened_ro, true),
+            "pre-pivot verifier rejected hardened mount for {fstype} ({opts_str})"
+        );
+
+        let post_mi = format!(
+            "\
+40 1 0:20 / / rw,nodev,relatime - overlay o rw
+42 40 0:21 / /proc rw,nosuid,nodev,noexec - proc proc rw
+43 42 0:21 /sys /proc/sys ro,nosuid,nodev,noexec - proc proc rw
+50 40 8:1 / /node rw,nosuid,nodev - ext4 /dev/sda1 rw
+51 50 0:40 / /node/sub {opts_str} - {fstype} none rw
+"
+        );
+        let leaks = writable_kernel_fs_mounts(&post_mi, Path::new("/"), 42);
+        assert!(
+            leaks.is_empty(),
+            "post-pivot verifier rejected hardened mount for {fstype} ({opts_str}): {leaks:?}"
+        );
+
+        if expect_ro {
+            let unhardened_mi =
+                format!("50 1 0:40 / /r/node/sub rw,nosuid,nodev - {fstype} none rw\n");
+            let unhardened = mounts_under(&unhardened_mi, Path::new("/r/node"));
+            let bad_entry = unhardened.first().expect("single unhardened entry");
+            assert!(
+                !volume_mount_hardened_for(bad_entry, false, true),
+                "pre-pivot verifier must reject rw {fstype}"
+            );
+            let bad_post = format!(
+                "\
+40 1 0:20 / / rw,nodev,relatime - overlay o rw
+42 40 0:21 / /proc rw,nosuid,nodev,noexec - proc proc rw
+50 40 8:1 / /node rw,nosuid,nodev - ext4 /dev/sda1 rw
+51 50 0:40 / /node/sub rw,nosuid,nodev - {fstype} none rw
+"
+            );
+            assert_eq!(
+                writable_kernel_fs_mounts(&bad_post, Path::new("/"), 42)
+                    .iter()
+                    .map(|t| t.id)
+                    .collect::<Vec<_>>(),
+                vec![51],
+                "post-pivot verifier must flag rw {fstype}"
+            );
+        }
+    }
+
+    /// Astra R3 Blocker #2 pure unit test: the hardening pass
+    /// (`volume_mount_must_be_readonly` + `volume_remount_flags_for`) and BOTH
+    /// verifiers (`volume_mount_hardened_for`, `writable_kernel_fs_mounts`)
+    /// agree for every fstype in the table — specifically including `devtmpfs`
+    /// (which shares `TMPFS_MAGIC` in `statfs(2)`) vs `tmpfs`.
+    #[test]
+    fn volume_hardening_and_verifier_agree_for_all_fstypes() {
+        let table: &[(&str, bool)] = &[
+            ("devtmpfs", true),
+            ("tmpfs", false),
+            ("ramfs", false),
+            ("sysfs", true),
+            ("proc", true),
+            ("cgroup", true),
+            ("cgroup2", true),
+            ("resctrl", true),
+            ("debugfs", true),
+            ("tracefs", true),
+            ("securityfs", true),
+            ("selinuxfs", true),
+            ("configfs", true),
+            ("efivarfs", true),
+            ("pstore", true),
+            ("bpf", true),
+            ("fusectl", true),
+            ("binfmt_misc", true),
+            ("devpts", true),
+            ("hugetlbfs", true),
+            ("mqueue", true),
+            ("autofs", true),
+            ("future_kernfs", true),
+            ("ext2", false),
+            ("ext3", false),
+            ("ext4", false),
+            ("xfs", false),
+            ("btrfs", false),
+            ("overlay", false),
+            ("erofs", false),
+            ("squashfs", false),
+            ("f2fs", false),
+            ("vfat", false),
+            ("exfat", false),
+            ("ntfs3", false),
+            ("zfs", false),
+            ("nfs4", false),
+            ("cifs", false),
+            ("smb3", false),
+            ("ceph", false),
+            ("fuse", false),
+            ("fuseblk", false),
+            ("fuse.sshfs", false),
+            ("9p", false),
+            ("virtiofs", false),
+            ("ocfs2", false),
+        ];
+        for &(fstype, expect_ro) in table {
+            assert_fstype_hardening_matches_verifiers(fstype, expect_ro);
+        }
+    }
+
+    /// Audit2 P0 + R2 Blocker #1 pure unit test: `volume_mount_hardened_for`
+    /// and post-pivot `writable_kernel_fs_mounts` reject `rw resctrl` at depth,
+    /// unknown kernel fs, `/node/dev`, and every procfs/sysfs alias while
+    /// allowing canonical `/dev/{null,...}` and allowlisted data filesystems.
+    #[test]
+    fn post_pivot_writable_kernel_fs_mounts_catches_aliases() {
+        let vol_mi = "\
+50 1 0:40 / /r/node rw,nosuid,nodev - ext4 /dev/vda1 rw
+51 50 0:41 / /r/node/var/log rw,nosuid,nodev - tmpfs tmpfs rw
+52 50 0:42 / /r/node/proc rw,nosuid,nodev,noexec - proc proc rw
+53 50 0:43 / /r/node/proc-ro ro,nosuid,nodev,noexec - proc proc rw
+54 50 0:44 / /r/node/proc-exec ro,nosuid,nodev - proc proc rw
+55 50 0:45 / /r/node/sys/fs/resctrl rw,nosuid,nodev,noexec - resctrl resctrl rw
+56 50 0:46 / /r/node/sys/fs/resctrl-ro ro,nosuid,nodev,noexec - resctrl resctrl rw
+";
+        let vt = mounts_under(vol_mi, Path::new("/r/node"));
+        assert!(volume_mount_hardened_for(&vt[0], false, true));
+        assert!(volume_mount_hardened_for(&vt[1], false, true));
+        assert!(!volume_mount_hardened_for(&vt[2], false, true));
+        assert!(volume_mount_hardened_for(&vt[2], false, false));
+        assert!(volume_mount_hardened_for(&vt[3], false, true));
+        assert!(!volume_mount_hardened_for(&vt[4], false, true));
+        assert!(
+            !volume_mount_hardened_for(&vt[5], false, true),
+            "rw resctrl submount at depth must be rejected"
+        );
+        assert!(volume_mount_hardened_for(&vt[6], false, true));
+
+        let clean_mi = "\
+40 1 0:20 / / rw,nodev,relatime - overlay o rw
+42 40 0:21 / /proc rw,nosuid,nodev,noexec - proc proc rw
+43 42 0:21 /sys /proc/sys ro,nosuid,nodev,noexec - proc proc rw
+44 40 0:22 / /sys ro,nosuid,nodev,noexec - sysfs sysfs ro
+45 40 0:6 /null /dev/null rw,nosuid - devtmpfs devtmpfs rw
+46 42 0:6 /null /proc/kcore ro,nosuid - devtmpfs devtmpfs rw
+50 40 8:1 / /node rw,nosuid,nodev - ext4 /dev/sda1 rw
+51 50 0:23 / /node/proc ro,nosuid,nodev,noexec - proc proc rw
+52 50 0:24 / /node/sys ro,nosuid,nodev,noexec - sysfs sysfs rw
+53 52 0:25 / /node/sys/fs/cgroup ro,nosuid,nodev,noexec - cgroup2 cgroup2 rw
+54 50 0:26 / /node/var/log rw,nosuid,nodev - tmpfs tmpfs rw
+";
+        assert!(writable_kernel_fs_mounts(clean_mi, Path::new("/"), 42).is_empty());
+
+        let leaky_mi = "\
+40 1 0:20 / / rw,nodev,relatime - overlay o rw
+42 40 0:21 / /proc rw,nosuid,nodev,noexec - proc proc rw
+43 42 0:21 /sys /proc/sys ro,nosuid,nodev,noexec - proc proc rw
+44 43 0:21 /sys/net /proc/sys/net rw,nosuid,nodev,noexec - proc proc rw
+50 40 8:1 / /node rw,nosuid,nodev - ext4 /dev/sda1 rw
+51 50 0:23 / /node/proc rw,nosuid,nodev,noexec - proc proc rw
+52 50 0:24 / /node/sys rw,nosuid,nodev,noexec - sysfs sysfs rw
+53 52 0:25 / /node/sys/fs/resctrl rw,nosuid,nodev,noexec - resctrl resctrl rw
+54 51 0:26 / /node/proc/sys/fs/binfmt_misc rw,nosuid,nodev,noexec - binfmt_misc binfmt_misc rw
+55 40 0:21 /sys/net /netctl rw,nosuid,nodev,noexec - proc proc rw
+56 50 0:27 / /node/deep/sub/unknown rw,nosuid,nodev,noexec - future_kernfs none rw
+57 50 0:6 / /node/dev rw,nosuid,nodev - devtmpfs devtmpfs rw
+";
+        let bad_ids: Vec<u64> = writable_kernel_fs_mounts(leaky_mi, Path::new("/"), 42)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(bad_ids, [44, 51, 52, 53, 54, 55, 56, 57]);
+        let wrong_id: Vec<u64> = writable_kernel_fs_mounts(clean_mi, Path::new("/"), 999)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(wrong_id, [42]);
     }
 
     /// Inner body of [`host_network_proc_sys_net_is_read_only`]: runs as
@@ -7205,7 +8154,27 @@ mod tests {
     /// euid-0 payload whose `/proc/sys/net` is its (here: throwaway)
     /// network namespace — what a `hostNetwork` container sees of the node.
     fn proc_sys_readonly_inner() {
-        let dir = scratch("proc-sys-ro");
+        struct Detach(PathBuf, bool);
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
+                    return;
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut base = Detach(scratch("proc-sys-ro"), false);
+        rustix::mount::mount("tmpfs", &base.0, "tmpfs", MountFlags::empty(), None).unwrap();
+        base.1 = true;
+        rustix::mount::mount_change(
+            &base.0,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .unwrap();
+
+        let rootfs = base.0.join("rootfs");
+        let dir = rootfs.join("proc");
+        std::fs::create_dir_all(&dir).unwrap();
         rustix::mount::mount(
             "proc",
             &dir,
@@ -7228,11 +8197,165 @@ mod tests {
         );
         let sys = rk_mount::open_beneath_no_symlinks(&proc, "sys", PIN_DIR).unwrap();
         check_proc_sys_readonly(rustix::fs::fstatvfs(&sys).unwrap().f_flag).unwrap();
+        let sys_net = rk_mount::open_beneath_no_symlinks(&proc, "sys/net", PIN_DIR).unwrap();
+        check_proc_sys_readonly(rustix::fs::fstatvfs(&sys_net).unwrap().f_flag).unwrap();
+        verify_default_proc_hardening(proc.as_fd());
         assert_eq!(std::fs::read(&knob).unwrap(), v, "still readable");
         assert!(dir.join("self/status").exists(), "rest of /proc unaffected");
-        drop((sys, proc));
-        rustix::mount::unmount(&dir, UnmountFlags::DETACH).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+
+        // Writable recursive hostPath volume (like `hostPath: /` mounted at `/node`)
+        // containing a procfs submount and an ordinary writable tmpfs submount.
+        proc_sys_readonly_volume_check(&base.0, &rootfs, &proc, &v);
+        verify_seccomp_blocks_remount(sys.as_fd());
+        // Seccomp denies `umount2`, so the dying throwaway mount namespace cleans up.
+        base.1 = false;
+        drop((sys_net, sys, proc));
+    }
+
+    fn verify_default_proc_hardening(proc: BorrowedFd<'_>) {
+        // Blocker #2: verify ST_RDONLY on `/proc/irq`, `/proc/sysrq-trigger`,
+        // `/proc/bus`, `/proc/fs` and masking on `/proc/kcore` / `/proc/keys`
+        // (and any other present default masked/readonly path).
+        let canonical_proc_id = rk_mount::mount_id(proc).unwrap();
+        let path_ro_flags = rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC;
+        for rel in ["irq", "sysrq-trigger", "bus", "fs"] {
+            if let Ok(fd) = rk_mount::open_beneath_no_symlinks(proc, rel, path_ro_flags) {
+                check_proc_sys_readonly(rustix::fs::fstatvfs(&fd).unwrap().f_flag)
+                    .unwrap_or_else(|e| panic!("/proc/{rel} must be ST_RDONLY: {e}"));
+            }
+        }
+        assert!(
+            rk_mount::open_beneath_no_symlinks(proc, "irq", path_ro_flags).is_ok(),
+            "/proc/irq expected on Linux"
+        );
+        for rel in DEFAULT_PROC_MASKED_PATHS {
+            if let Ok(fd) = rk_mount::open_beneath_no_symlinks(proc, rel, path_ro_flags) {
+                assert_ne!(
+                    rk_mount::mount_id(&fd).unwrap(),
+                    canonical_proc_id,
+                    "/proc/{rel} must be masked"
+                );
+                check_proc_sys_readonly(rustix::fs::fstatvfs(&fd).unwrap().f_flag).unwrap();
+            }
+        }
+    }
+
+    fn verify_seccomp_blocks_remount(sys: BorrowedFd<'_>) {
+        // Blocker #3: under RuntimeDefault seccomp (even if the process still
+        // holds CAP_SYS_ADMIN / ALL caps!), attempting to remount `/proc/sys`
+        // rw via BOTH legacy `mount(2)` and `mount_setattr(2)` fails with
+        // EPERM and the mount stays ST_RDONLY.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            rustix::thread::set_no_new_privs(true).unwrap();
+            sys::install_runtime_default_seccomp().unwrap();
+            let remount_err = rustix::mount::mount_remount(
+                proc_fd_path(sys),
+                MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+                "",
+            )
+            .expect_err("RuntimeDefault seccomp must block mount(MS_REMOUNT)");
+            assert_eq!(remount_err, rustix::io::Errno::PERM);
+            let setattr_err = sys::mount_setattr_try_clear_rdonly(sys)
+                .expect_err("RuntimeDefault seccomp must block mount_setattr");
+            assert_eq!(
+                setattr_err.raw_os_error(),
+                Some(rustix::io::Errno::PERM.raw_os_error())
+            );
+            check_proc_sys_readonly(rustix::fs::fstatvfs(sys).unwrap().f_flag).unwrap();
+        }
+    }
+
+    fn proc_sys_readonly_volume_check(base: &Path, rootfs: &Path, proc: &OwnedFd, v: &[u8]) {
+        let vroot = base.join("pods");
+        let vol = vroot.join("u1/rustkube-rt-staging/c1/0");
+        let vol_proc = vol.join("proc");
+        let vol_log = vol.join("var/log");
+        std::fs::create_dir_all(&vol_proc).unwrap();
+        std::fs::create_dir_all(&vol_log).unwrap();
+        rustix::mount::mount(
+            "proc",
+            &vol_proc,
+            "proc",
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::mount::mount("tmpfs", &vol_log, "tmpfs", MountFlags::empty(), None).unwrap();
+        let host_vol_knob = vol_proc.join("sys/net/ipv4/ip_forward");
+        std::fs::write(&host_vol_knob, v).expect("host-side vol/proc/sys/net starts writable");
+
+        std::fs::create_dir_all(rootfs.join("node")).unwrap();
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+        let mounts = [LaunchMount {
+            container_path: PathBuf::from("/node"),
+            read_only: false,
+            ..lm(&vol, "")
+        }];
+        let mi = open_trusted_mountinfo().unwrap();
+        let mut staged = prepare_bind_mounts(Some(&pin), &mounts, None, &[]).unwrap();
+        let rootfd = rustix::fs::open(rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        let _applied = apply_bind_mounts(
+            rootfd.as_fd(),
+            &mounts,
+            &mut staged,
+            None,
+            &mi,
+            should_harden_volume_kernel_fs(false),
+        )
+        .unwrap();
+
+        // Both views of sys/net must be ST_RDONLY and refuse writes with EROFS.
+        let vol_net_dir = rootfs.join("node/proc/sys/net");
+        let vol_net_fd =
+            rustix::fs::open(&vol_net_dir, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        check_proc_sys_readonly(rustix::fs::fstatvfs(&vol_net_fd).unwrap().f_flag).unwrap();
+        let vol_knob = vol_net_dir.join("ipv4/ip_forward");
+        let ve = std::fs::write(&vol_knob, v)
+            .expect_err("volume <vol>/proc/sys/net must be read-only in non-privileged container");
+        assert_eq!(
+            ve.raw_os_error(),
+            Some(rustix::io::Errno::ROFS.raw_os_error()),
+            "{ve}"
+        );
+        assert_eq!(
+            std::fs::read(&vol_knob).unwrap(),
+            v,
+            "volume proc still readable"
+        );
+        std::fs::write(rootfs.join("node/var/log/ok"), b"ok").expect("ordinary submount stays rw");
+        std::fs::write(&host_vol_knob, v).expect("host-side procfs mount unaffected");
+
+        let canonical_proc_id = rk_mount::mount_id(proc).unwrap();
+        let post_mi = read_trusted_mountinfo(&mi).unwrap();
+        verify_kernel_fs_mounts_under(rootfd.as_fd(), rootfs, &post_mi, canonical_proc_id).unwrap();
+
+        // Privileged containers keep writable volume procfs submounts, and the
+        // non-privileged verifier rejects a tree containing one.
+        std::fs::create_dir_all(rootfs.join("node-priv")).unwrap();
+        let priv_mounts = [LaunchMount {
+            container_path: PathBuf::from("/node-priv"),
+            read_only: false,
+            ..lm(&vol, "")
+        }];
+        let mut priv_staged = prepare_bind_mounts(Some(&pin), &priv_mounts, None, &[]).unwrap();
+        let _priv_applied = apply_bind_mounts(
+            rootfd.as_fd(),
+            &priv_mounts,
+            &mut priv_staged,
+            None,
+            &mi,
+            should_harden_volume_kernel_fs(true),
+        )
+        .unwrap();
+        std::fs::write(rootfs.join("node-priv/proc/sys/net/ipv4/ip_forward"), v)
+            .expect("privileged container keeps writable volume procfs submount");
+        let leaky_mi = read_trusted_mountinfo(&mi).unwrap();
+        let err =
+            verify_kernel_fs_mounts_under(rootfd.as_fd(), rootfs, &leaky_mi, canonical_proc_id)
+                .expect_err("non-privileged verifier must reject writable /node-priv/proc");
+        assert!(err.to_string().contains("/node-priv/proc"), "{err}");
+        drop((vol_net_fd, rootfd));
     }
 
     /// Astra R1 BLOCKER #1 (real kernel): [`make_proc_sys_readonly`] — what
@@ -7240,7 +8363,7 @@ mod tests {
     /// procfs — turns a writable `/proc/sys/net` knob into `EROFS`. Needs
     /// `CAP_SYS_ADMIN`, so the test re-executes itself under `unshare
     /// -Urmnpf` and self-skips where that (or a fresh procfs) is not
-    /// permitted.
+    /// permitted (failing instead when `RK_REQUIRE_USERNS` is set).
     #[test]
     fn host_network_proc_sys_net_is_read_only() {
         use std::process::{Command, Stdio};
@@ -7250,13 +8373,29 @@ mod tests {
             proc_sys_readonly_inner();
             return;
         }
-        let userns = Command::new("unshare")
+        let unshare_flag = if Command::new("unshare")
             .args(["-Urmnpf", "--mount-proc", "true"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        if !userns.is_ok_and(|s| s.success()) {
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            Some("-Urmnpf")
+        } else if rustix::process::geteuid().is_root()
+            && Command::new("unshare")
+                .args(["-mnpf", "--mount-proc", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            Some("-mnpf")
+        } else {
+            None
+        };
+        let Some(unshare_flag) = unshare_flag else {
             assert!(
                 std::env::var_os("RK_REQUIRE_USERNS").is_none(),
                 "RK_REQUIRE_USERNS is set but `unshare -Urmnpf --mount-proc` is not permitted"
@@ -7266,9 +8405,234 @@ mod tests {
                  `unshare -Urmnpf --mount-proc` is not permitted here"
             );
             return;
-        }
+        };
         let out = Command::new("unshare")
-            .args(["-Urmnpf", "--"])
+            .args([unshare_flag, "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(INNER, "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "inner run failed ({}):\n{text}",
+            out.status
+        );
+    }
+
+    fn mount_devtmpfs_fixture(vol_dev: &Path, mi: &OwnedFd) {
+        use rustix::fs::Mode;
+        use rustix::mount::{MoveMountFlags, OpenTreeFlags};
+        match rustix::mount::mount("devtmpfs", vol_dev, "devtmpfs", MountFlags::empty(), None) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::PERM) => {
+                // Inside an unprivileged user namespace, `mount("devtmpfs")`
+                // returns EPERM; recursively bind the host's `/dev` (which is
+                // `devtmpfs` on real Linux hosts).
+                let host_dev = rustix::fs::open("/dev", PIN_DIR, Mode::empty()).unwrap();
+                let tree = rustix::mount::open_tree(
+                    &host_dev,
+                    "",
+                    OpenTreeFlags::AT_EMPTY_PATH
+                        | OpenTreeFlags::OPEN_TREE_CLONE
+                        | OpenTreeFlags::OPEN_TREE_CLOEXEC
+                        | OpenTreeFlags::AT_RECURSIVE,
+                )
+                .unwrap();
+                let dst = rustix::fs::open(vol_dev, PIN_DIR, Mode::empty()).unwrap();
+                rustix::mount::move_mount(
+                    &tree,
+                    "",
+                    &dst,
+                    "",
+                    MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH
+                        | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+                )
+                .unwrap();
+            }
+            Err(e) => panic!("mount devtmpfs failed: {e}"),
+        }
+        let vol_dev_fd = rustix::fs::open(vol_dev, PIN_DIR, Mode::empty()).unwrap();
+        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+        let dev_magic = rustix::fs::fstatfs(&vol_dev_fd).unwrap().f_type as i64;
+        assert_eq!(
+            dev_magic,
+            rk_mount::TMPFS_MAGIC,
+            "devtmpfs shares TMPFS_MAGIC in statfs(2)"
+        );
+        let pre_mi = read_trusted_mountinfo(mi).unwrap();
+        let dev_canon = fd_link(vol_dev_fd.as_fd()).unwrap();
+        let dev_entry = mounts_under(&pre_mi, &dev_canon);
+        assert!(
+            dev_entry.iter().any(|t| t.fstype == "devtmpfs"),
+            "fixture <vol>/dev must be devtmpfs in mountinfo: {dev_entry:?}"
+        );
+    }
+
+    fn host_root_volume_devtmpfs_inner() {
+        use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
+        struct Detach(PathBuf, bool);
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
+                    return;
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut base = Detach(scratch("host-root-devtmpfs"), false);
+        rustix::mount::mount("tmpfs", &base.0, "tmpfs", MountFlags::empty(), None).unwrap();
+        base.1 = true;
+        rustix::mount::mount_change(
+            &base.0,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .unwrap();
+
+        let rootfs = base.0.join("rootfs");
+        let proc_dir = rootfs.join("proc");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        rustix::mount::mount(
+            "proc",
+            &proc_dir,
+            "proc",
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            None,
+        )
+        .unwrap();
+        let proc = rustix::fs::open(&proc_dir, PIN_DIR, Mode::empty()).unwrap();
+        make_proc_sys_readonly(proc.as_fd()).unwrap();
+
+        let vroot = base.0.join("pods");
+        let vol = vroot.join("u1/rustkube-rt-staging/c1/0");
+        let vol_dev = vol.join("dev");
+        let vol_proc = vol.join("proc");
+        let vol_log = vol.join("var/log");
+        std::fs::create_dir_all(&vol_dev).unwrap();
+        std::fs::create_dir_all(&vol_proc).unwrap();
+        std::fs::create_dir_all(&vol_log).unwrap();
+
+        let mi = open_trusted_mountinfo().unwrap();
+        mount_devtmpfs_fixture(&vol_dev, &mi);
+        rustix::mount::mount(
+            "proc",
+            &vol_proc,
+            "proc",
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::mount::mount("tmpfs", &vol_log, "tmpfs", MountFlags::empty(), None).unwrap();
+
+        std::fs::create_dir_all(rootfs.join("node")).unwrap();
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+        let mounts = [LaunchMount {
+            container_path: PathBuf::from("/node"),
+            read_only: false,
+            ..lm(&vol, "")
+        }];
+        let mut staged = prepare_bind_mounts(Some(&pin), &mounts, None, &[]).unwrap();
+        let rootfd = rustix::fs::open(&rootfs, PIN_DIR, Mode::empty()).unwrap();
+        let _applied = apply_bind_mounts(
+            rootfd.as_fd(),
+            &mounts,
+            &mut staged,
+            None,
+            &mi,
+            should_harden_volume_kernel_fs(false),
+        )
+        .expect("non-privileged writable hostPath: / with devtmpfs /node/dev must succeed");
+
+        let node_dev_fd = rustix::fs::open(
+            rootfs.join("node/dev"),
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let dev_flags = rustix::fs::fstatvfs(&node_dev_fd).unwrap().f_flag;
+        for want in [
+            StatVfsMountFlags::RDONLY,
+            StatVfsMountFlags::NODEV,
+            StatVfsMountFlags::NOSUID,
+            StatVfsMountFlags::NOEXEC,
+        ] {
+            assert!(
+                dev_flags.contains(want),
+                "/node/dev missing {want:?}: {dev_flags:?}"
+            );
+        }
+        let write_err = std::fs::write(rootfs.join("node/dev/.rk-ro-probe"), b"x")
+            .expect_err("/node/dev must reject writes with EROFS");
+        assert_eq!(
+            write_err.raw_os_error(),
+            Some(rustix::io::Errno::ROFS.raw_os_error()),
+            "{write_err}"
+        );
+        std::fs::write(rootfs.join("node/var/log/ok"), b"ok")
+            .expect("ordinary tmpfs submount at /node/var/log stays writable");
+
+        let canonical_proc_id = rk_mount::mount_id(proc.as_fd()).unwrap();
+        let post_mi = read_trusted_mountinfo(&mi).unwrap();
+        verify_kernel_fs_mounts_under(rootfd.as_fd(), &rootfs, &post_mi, canonical_proc_id)
+            .expect("post-pivot verifier accepts hardened /node/dev (devtmpfs)");
+        drop((node_dev_fd, rootfd, proc));
+    }
+
+    /// Astra R3 Blocker #2 (real kernel): a non-privileged pod with a writable
+    /// recursive `hostPath: /` mounted at `/node` hardens `/node/dev`
+    /// (`devtmpfs`, which shares `TMPFS_MAGIC` with `tmpfs`) to `ro,nodev,nosuid,noexec`
+    /// and passes both pre- and post-pivot verification, while keeping ordinary
+    /// `tmpfs` submounts writable. Fails (never skips) under `RK_REQUIRE_USERNS=1`.
+    #[test]
+    fn host_root_volume_devtmpfs_is_hardened_read_only() {
+        use std::process::{Command, Stdio};
+        const INNER: &str = "RK_RT_TEST_DEVTMPFS_RO_INNER";
+        const NAME: &str = "launch::tests::host_root_volume_devtmpfs_is_hardened_read_only";
+        if std::env::var_os(INNER).is_some() {
+            host_root_volume_devtmpfs_inner();
+            return;
+        }
+        let unshare_flag = if rustix::process::geteuid().is_root()
+            && Command::new("unshare")
+                .args(["-mnpf", "--mount-proc", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            Some("-mnpf")
+        } else if Command::new("unshare")
+            .args(["-Urmnpf", "--mount-proc", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            Some("-Urmnpf")
+        } else {
+            None
+        };
+        let Some(unshare_flag) = unshare_flag else {
+            assert!(
+                std::env::var_os("RK_REQUIRE_USERNS").is_none(),
+                "RK_REQUIRE_USERNS is set but `unshare -Urmnpf --mount-proc` is not permitted"
+            );
+            eprintln!(
+                "SKIP host_root_volume_devtmpfs_is_hardened_read_only: \
+                 `unshare -Urmnpf --mount-proc` is not permitted here"
+            );
+            return;
+        };
+        let out = Command::new("unshare")
+            .args([unshare_flag, "--"])
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
             .env(INNER, "1")
@@ -7296,7 +8660,7 @@ mod tests {
             mem in any::<u64>(), pids in any::<u32>(), uid in proptest::option::of(any::<u32>()),
             caps in proptest::option::of(any::<u64>()), env in proptest::collection::vec("[A-Z]{1,3}=[ -~]{0,6}", 0..3),
             argv in proptest::collection::vec("[ -~]{0,6}", 1..3), ro in any::<bool>(), tty in any::<bool>(),
-            host_network in any::<bool>(),
+            host_network in any::<bool>(), privileged in any::<bool>(), unmasked_proc_mount in any::<bool>(),
         ) {
             let s = LaunchSpec {
                 id: ContainerId::new("c1"),
@@ -7310,6 +8674,8 @@ mod tests {
                 readonly_rootfs: ro,
                 tty,
                 host_network,
+                privileged,
+                unmasked_proc_mount,
                 ..LaunchSpec::default()
             };
             prop_assert_eq!(LaunchSpec::parse(s.to_args()).unwrap(), s);

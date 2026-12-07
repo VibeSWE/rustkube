@@ -670,8 +670,8 @@ const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 const THREAD_STACK: usize = 256 * 1024;
 /// Every capability up to `CAP_CHECKPOINT_RESTORE` (40) for privileged containers.
 pub const CAP_ALL: u64 = (1 << 41) - 1;
-// Astra R1 BLOCKER #1: the launcher keeps `/proc/sys` writable only for
-// exactly this capability set (`proc_sys_read_only`).
+// `CAP_ALL` matches `rustkube_rt::launch::PRIVILEGED_CAPS`; note that
+// hardening keys strictly on `ContainerSpec::privileged`, never on `capabilities`.
 const _: () = assert!(CAP_ALL == rustkube_rt::launch::PRIVILEGED_CAPS);
 
 /// Adapter configuration.
@@ -1317,8 +1317,10 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         seccomp_profile,
         // Explicit privilege authorization (`securityContext.privileged`),
         // never inferred from the capability mask: `rustkube-rt` requires
-        // it for a `Bidirectional` mount.
+        // it for a `Bidirectional` mount and to disable `/proc` + volume
+        // kernel-fs hardening.
         privileged: s.privileged,
+        unmasked_proc_mount: s.unmasked_proc_mount,
     })
 }
 
@@ -3409,10 +3411,23 @@ mod tests {
         cfg.security.privileged = true;
         let spec = container_spec(&cfg).expect("spec");
         assert_eq!(spec.capabilities, CAP_ALL);
+        assert!(spec.privileged, "privileged flag reaches ContainerSpec");
+        assert!(!spec.unmasked_proc_mount);
         assert!(
             !spec.no_new_privs,
             "privileged containers may gain privileges"
         );
+
+        // `capabilities: CAP_ALL` without `privileged: true` never sets
+        // `privileged`, while `unmasked_proc_mount` forwards independently.
+        let mut all_caps = container_cfg();
+        all_caps.security.capabilities = CAP_ALL;
+        all_caps.security.privileged = false;
+        all_caps.security.unmasked_proc_mount = true;
+        let spec = container_spec(&all_caps).expect("all-caps non-privileged spec");
+        assert_eq!(spec.capabilities, CAP_ALL);
+        assert!(!spec.privileged);
+        assert!(spec.unmasked_proc_mount);
     }
 
     /// Astra R1 P1 (rule 2): mapping a writable `hostPath` mount whose
