@@ -8,9 +8,9 @@ use rk_api_meta::LabelSelector;
 
 use crate::claims::{
     access_modes_satisfied, attributes_class_matches, claim_class, claim_request_nanos,
-    is_volume_bound_to_claim, pv_capacity_nanos, pv_class, volume_mode_mismatch,
+    has_annotation, is_volume_bound_to_claim, pv_capacity_nanos, pv_class, volume_mode_mismatch,
 };
-use crate::consts::VOLUME_AVAILABLE;
+use crate::consts::{ANN_BOUND_BY_CONTROLLER, VOLUME_AVAILABLE};
 use crate::topology::pv_node_affinity_matches;
 
 /// Candidate node for the scheduler path (`node != nil` upstream).
@@ -93,6 +93,14 @@ fn find_matching_in<'v>(
         }
         let affinity_ok = node.is_none_or(|n| pv_node_affinity_matches(pv, n.labels, n.name));
         if is_volume_bound_to_claim(pv, claim) {
+            // A controller/scheduler-bound PV (`bound-by-controller`) must still
+            // match the claim's StorageClass (protects against a speculative
+            // scheduler PreBind on an omitted-class PVC racing with retroactive
+            // default class assignment to a newer default class). User-prebound
+            // PVs keep upstream `FindMatchingVolume` parity (`pv_helpers.go:268`).
+            if has_annotation(&pv.metadata, ANN_BOUND_BY_CONTROLLER) && pv_class(pv) != class {
+                continue;
+            }
             return affinity_ok.then_some(pv);
         }
         if node.is_none() && delay_binding {

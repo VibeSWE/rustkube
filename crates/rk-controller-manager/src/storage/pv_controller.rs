@@ -539,6 +539,10 @@ where
             .referenced_claim(&cref.namespace, &cref.name, &cref.uid)
             .await?;
         let Some(pvc) = claim else {
+            // Upstream `pv_controller.go:664-690`: once the referenced claim
+            // is confirmed gone from cache and apiserver, always transition
+            // the PV to `Released` keeping `claimRef` intact (never unbind a
+            // restored `Pending` Retain PV back to `Available`).
             let pv = if pv.status.phase == VOLUME_RELEASED || pv.status.phase == VOLUME_FAILED {
                 pv.0.clone()
             } else {

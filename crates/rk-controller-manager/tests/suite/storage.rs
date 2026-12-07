@@ -2975,3 +2975,314 @@ async fn in_flight_bind_aborts_pv_write_when_pvc_deleted_after_matching() {
 
     stop(h).await;
 }
+
+/// R3 Blocker Test 1 (Astra sketch): create an omitted-class (`None`) PVC and
+/// its consumer pod BEFORE class A becomes the WFFC default, with one
+/// Available `Delete`-policy CSI PV in class A. Hold retroactive class
+/// assignment, delete the PVC between PreBind's PVC GET and PV PUT, then
+/// reconcile. The PV MUST stay `Available` with NO `claimRef` (never
+/// `Released` / reclaimed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn omitted_class_pvc_deleted_between_prebind_get_and_pv_put_keeps_pv_available() {
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "astra1").await;
+    put_node(&server, "node-a", "z1", true);
+
+    // Omitted-class PVC + consumer pod exist BEFORE class-a becomes default.
+    let mut claim = pvc("astra1", "c-omitted", "1Gi", "");
+    claim.spec.storage_class_name = None;
+    server.create_now(claim);
+    server.create_now(pod_with_claims("astra1", "app", &["c-omitted"]));
+
+    // Available Delete-policy CSI PV in class-a.
+    let mut avail = pv("pv-class-a", "1Gi", "class-a", Some("z1"));
+    "Delete".clone_into(&mut avail.spec.persistent_volume_reclaim_policy);
+    let mut avail = server.create_now(avail);
+    "Available".clone_into(&mut avail.status.phase);
+    server.update_status_now(avail);
+
+    // If scheduler PreBind ever attempts to write pv-class-a, delete the PVC
+    // right between PreBind's GET and the PV PUT commit.
+    let pv_write_hit = Arc::new(AtomicU8::new(0));
+    let hit = Arc::clone(&pv_write_hit);
+    server.on_write("", "persistentvolumes", "pv-class-a", move |s| {
+        if hit.swap(1, Ordering::SeqCst) == 0 {
+            s.delete_now::<PersistentVolumeClaim>("astra1", "c-omitted");
+        }
+    });
+
+    // Start ONLY the scheduler (retroactive class assignment is held).
+    let stop_sched = ShutdownController::new();
+    let sched = Scheduler::new(server.clone(), scheduler_options()).unwrap();
+    let sched_task = tokio::spawn(Box::pin(sched.run(stop_sched.signal())));
+
+    // Now class-a becomes the WFFC default StorageClass.
+    let mut sc_a = class(
+        "class-a",
+        "WaitForFirstConsumer",
+        "kubernetes.io/no-provisioner",
+    );
+    sc_a.metadata.annotations = Some(BTreeMap::from([(
+        rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS.to_owned(),
+        "true".to_owned(),
+    )]));
+    server.create_now(sc_a);
+
+    // Give the scheduler time to react while retroactive assignment is held.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Now start PV controller to reconcile pv-class-a (after any stray write).
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+
+    consistently(
+        "pv-class-a must stay Available with no claimRef and never become Released",
+        Duration::from_millis(500),
+        || {
+            pv_of(&server, "pv-class-a")
+                .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
+        },
+    )
+    .await;
+    assert_eq!(
+        pv_write_hit.load(Ordering::SeqCst),
+        0,
+        "scheduler must not speculatively write pv-class-a while PVC class is omitted"
+    );
+
+    stop_sched.shutdown();
+    sched_task.await.unwrap().unwrap();
+    stop(h).await;
+}
+
+/// R3 Blocker Test 2: if class B is assigned right after PreBind's PVC GET
+/// (and before PV PUT), class A's PV MUST keep NO `claimRef` UID (and stay
+/// `Available`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn omitted_class_pvc_assigned_class_b_after_prebind_get_leaves_pv_a_no_uid() {
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "astra2").await;
+    put_node(&server, "node-a", "z1", true);
+
+    server.create_now(class(
+        "class-b",
+        "WaitForFirstConsumer",
+        "kubernetes.io/no-provisioner",
+    ));
+    let mut claim = pvc("astra2", "c-omitted", "1Gi", "");
+    claim.spec.storage_class_name = None;
+    server.create_now(claim);
+    server.create_now(pod_with_claims("astra2", "app", &["c-omitted"]));
+
+    let mut avail = pv("pv-class-a-2", "1Gi", "class-a", Some("z1"));
+    "Delete".clone_into(&mut avail.spec.persistent_volume_reclaim_policy);
+    let mut avail = server.create_now(avail);
+    "Available".clone_into(&mut avail.status.phase);
+    server.update_status_now(avail);
+
+    // Assign class-b right before any PV PUT commits.
+    let pv_write_hit = Arc::new(AtomicU8::new(0));
+    let hit = Arc::clone(&pv_write_hit);
+    server.on_write("", "persistentvolumes", "pv-class-a-2", move |s| {
+        if hit.swap(1, Ordering::SeqCst) == 0 {
+            if let Some(mut c) = s.get::<PersistentVolumeClaim>("astra2", "c-omitted") {
+                c.spec.storage_class_name = Some("class-b".to_owned());
+                s.update_now(c);
+            }
+        }
+    });
+
+    let stop_sched = ShutdownController::new();
+    let sched = Scheduler::new(server.clone(), scheduler_options()).unwrap();
+    let sched_task = tokio::spawn(Box::pin(sched.run(stop_sched.signal())));
+
+    let mut sc_a = class(
+        "class-a",
+        "WaitForFirstConsumer",
+        "kubernetes.io/no-provisioner",
+    );
+    sc_a.metadata.annotations = Some(BTreeMap::from([(
+        rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS.to_owned(),
+        "true".to_owned(),
+    )]));
+    server.create_now(sc_a);
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+
+    consistently(
+        "pv-class-a-2 must keep no claimRef UID and stay Available",
+        Duration::from_millis(500),
+        || {
+            pv_of(&server, "pv-class-a-2")
+                .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
+        },
+    )
+    .await;
+    assert_eq!(
+        pv_write_hit.load(Ordering::SeqCst),
+        0,
+        "scheduler must not speculatively write pv-class-a-2 while PVC class is omitted"
+    );
+
+    stop_sched.shutdown();
+    sched_task.await.unwrap().unwrap();
+    stop(h).await;
+}
+
+/// R4 Blocker (data exposure, upstream `pv_controller.go:664-690`): a restored
+/// previously-bound `Retain` static PV POSTed back into the cluster arrives
+/// with `status.phase == Pending`, `pv.kubernetes.io/bound-by-controller: yes`,
+/// and its old `spec.claimRef` UID whose owner PVC is gone. `syncVolume` MUST
+/// transition it to `Released` keeping the old `claimRef` UID — NEVER clear
+/// `claimRef` and let a matching PVC in another namespace bind the retained
+/// data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_retain_pv_with_gone_claim_uid_becomes_released_not_rebound_cross_namespace() {
+    let server = FakeServer::new();
+    make_ns(&server, "tenant-a").await;
+    make_ns(&server, "tenant-b").await;
+    server.create_now(class(
+        "retain-sc",
+        "Immediate",
+        "kubernetes.io/no-provisioner",
+    ));
+
+    // Restored Retain PV (POST resets status.phase to Pending) with old
+    // bound-by-controller annotation and claimRef UID from deleted tenant-a PVC.
+    let mut restored = pv("pv-restored-retain", "1Gi", "retain-sc", None);
+    "Retain".clone_into(&mut restored.spec.persistent_volume_reclaim_policy);
+    restored.metadata.annotations = Some(BTreeMap::from([(
+        ANN_BOUND_BY_CONTROLLER.to_owned(),
+        "yes".to_owned(),
+    )]));
+    restored.spec.claim_ref = Some(Box::new(ObjectReference {
+        kind: "PersistentVolumeClaim".to_owned(),
+        namespace: "tenant-a".to_owned(),
+        name: "secret-data".to_owned(),
+        uid: "uid-tenant-a-gone".to_owned(),
+        api_version: "v1".to_owned(),
+        ..ObjectReference::default()
+    }));
+    let mut restored = server.create_now(restored);
+    "Pending".clone_into(&mut restored.status.phase);
+    server.update_status_now(restored);
+
+    // Matching PVC in ANOTHER namespace must NOT steal the retained PV.
+    server.create_now(pvc("tenant-b", "attacker-claim", "1Gi", "retain-sc"));
+
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+
+    eventually(
+        &server,
+        "tenant-b",
+        "restored Retain PV transitions to Released keeping tenant-a claimRef UID",
+        || {
+            pv_of(&server, "pv-restored-retain").is_some_and(|p| {
+                p.status.phase == "Released"
+                    && p.spec.claim_ref.as_deref().is_some_and(|r| {
+                        r.namespace == "tenant-a"
+                            && r.name == "secret-data"
+                            && r.uid == "uid-tenant-a-gone"
+                    })
+            })
+        },
+    )
+    .await;
+
+    consistently(
+        "restored Retain PV stays Released with tenant-a UID and never binds to tenant-b PVC",
+        Duration::from_millis(500),
+        || {
+            pv_of(&server, "pv-restored-retain").is_some_and(|p| {
+                p.status.phase == "Released"
+                    && p.spec.claim_ref.as_deref().is_some_and(|r| {
+                        r.namespace == "tenant-a"
+                            && r.name == "secret-data"
+                            && r.uid == "uid-tenant-a-gone"
+                    })
+            }) && pvc_of(&server, "tenant-b", "attacker-claim")
+                .is_some_and(|c| c.spec.volume_name.is_empty() && c.status.phase == "Pending")
+        },
+    )
+    .await;
+
+    stop(h).await;
+}
+
+/// R3 Blocker Test 3 (normal-path regression guard): a pod with an
+/// omitted-class PVC waits until retroactive default-class assignment persists
+/// the WFFC default class, and then schedules and binds normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn omitted_class_wffc_pvc_schedules_once_default_class_persisted() {
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "astra3").await;
+    put_node(&server, "node-a", "z1", true);
+
+    let mut claim = pvc("astra3", "c-omitted", "1Gi", "");
+    claim.spec.storage_class_name = None;
+    server.create_now(claim);
+    server.create_now(pod_with_claims("astra3", "app", &["c-omitted"]));
+
+    let mut avail = pv("pv-class-a-3", "1Gi", "class-a", Some("z1"));
+    "Delete".clone_into(&mut avail.spec.persistent_volume_reclaim_policy);
+    let mut avail = server.create_now(avail);
+    "Available".clone_into(&mut avail.status.phase);
+    server.update_status_now(avail);
+
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+    let stop_sched = ShutdownController::new();
+    let sched = Scheduler::new(server.clone(), scheduler_options()).unwrap();
+    let sched_task = tokio::spawn(Box::pin(sched.run(stop_sched.signal())));
+
+    // Create default WFFC class-a after both PVC and pod already exist.
+    let mut sc_a = class(
+        "class-a",
+        "WaitForFirstConsumer",
+        "kubernetes.io/no-provisioner",
+    );
+    sc_a.metadata.annotations = Some(BTreeMap::from([(
+        rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS.to_owned(),
+        "true".to_owned(),
+    )]));
+    server.create_now(sc_a);
+
+    eventually(
+        &server,
+        "astra3",
+        "omitted-class PVC persisted class-a, bound pv-class-a-3, and scheduled pod on node-a",
+        || {
+            pvc_of(&server, "astra3", "c-omitted").is_some_and(|c| {
+                c.spec.storage_class_name.as_deref() == Some("class-a")
+                    && c.spec.volume_name == "pv-class-a-3"
+                    && c.status.phase == "Bound"
+            }) && server
+                .get::<Pod>("astra3", "app")
+                .is_some_and(|p| p.spec.node_name == "node-a")
+        },
+    )
+    .await;
+
+    stop_sched.shutdown();
+    sched_task.await.unwrap().unwrap();
+    stop(h).await;
+}

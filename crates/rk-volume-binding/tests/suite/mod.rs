@@ -1116,14 +1116,26 @@ fn local_path_wffc_requires_local_csi_driver_on_node() {
     // Agent node has no local.csi.rustkube.io CSINode entry.
     b.set_csi_node("agent-node", None);
 
-    // Omitted storageClassName (`None`) resolves to unique default `local-path` (P1-5).
+    // Omitted storageClassName (`None`) stays pending in the scheduler until
+    // admission / retroactive default assignment persists the immutable class
+    // name (upstream `pv_helpers.go:96`, `volumebinding/binder.go:808-827`).
     let mut omitted = pvc("c-omitted", "1Gi", "local-path");
     omitted.spec.storage_class_name = None;
-    b.upsert_pvc(Arc::new(omitted));
+    b.upsert_pvc(Arc::new(omitted.clone()));
     let p = named_pod("p-lp", "uid-p-lp", &["c-omitted"]);
+    assert!(
+        matches!(b.pod_claims(&p), Err(PreFilterError::UnboundImmediate)),
+        "omitted storageClassName must wait until default class is persisted"
+    );
+
+    // Once default class `local-path` is persisted, WFFC scheduling filters on
+    // `local.csi.rustkube.io` CSINode presence.
+    let mut persisted = omitted;
+    persisted.spec.storage_class_name = Some("local-path".to_owned());
+    b.upsert_pvc(Arc::new(persisted));
     let claims = b
         .pod_claims(&p)
-        .expect("omitted class resolves to WFFC default class")
+        .expect("persisted WFFC default class resolves")
         .expect("has claims");
     assert_eq!(claims.delay.len(), 1);
 
@@ -1577,5 +1589,122 @@ fn dynamic_local_path_wffc_rejects_node_without_driver_when_defaulted_false() {
         !b.volume_limits_ok(&p, agent_bare, &server_vols),
         "volume_limits_ok must also reject agent lacking local.csi.rustkube.io"
     );
+    assert!(b.volume_limits_ok(&p, server, &server_vols));
+}
+
+/// Fixfwd2 Item 2 (P1, default-class race): a controller/scheduler-bound PV
+/// (`pv.kubernetes.io/bound-by-controller: yes`) of class A whose `claimRef`
+/// points to a PVC that was retroactively assigned class B must NOT be matched
+/// by `find_best_match_for_claim`, and `check_static_binding` must fail.
+#[test]
+fn controller_bound_pv_with_mismatched_class_is_not_matched() {
+    let mut claim_b = pvc("c-race", "1Gi", "class-b");
+    let mut pv_a = pv("pv-a", "1Gi", "class-a", &["ReadWriteOnce"]);
+    pv_a.status.phase = "Available".to_owned();
+    let (mut bound_pv_a, _) = bind_volume_to_claim(&pv_a, &claim_b);
+    bound_pv_a.metadata.resource_version = "5".to_owned();
+    claim_b.metadata.resource_version = "6".to_owned();
+
+    assert!(
+        find_best_match_for_claim(&claim_b, &[&bound_pv_a], false).is_none(),
+        "controller-bound class-a PV must not match class-b PVC"
+    );
+    let empty = BTreeMap::new();
+    let node = NodeView {
+        name: "n1",
+        labels: &empty,
+    };
+    assert!(
+        matches!(
+            check_static_binding(
+                &bound_pv_a,
+                &claim_b,
+                Some(&bound_pv_a),
+                Some(&claim_b),
+                node
+            ),
+            BindingCheck::Failed(_)
+        ),
+        "check_static_binding must fail when live PVC class differs from controller-bound PV class"
+    );
+}
+
+/// Fixfwd2 Item 3 (P1, local-path stall without built-in CSIDriver): when the
+/// cluster-wide `CSIDriver/local.csi.rustkube.io` object is absent (deleted),
+/// but `server-node` still registers `local.csi.rustkube.io` in its `CSINode`,
+/// a dynamic `rancher.io/local-path` `WaitForFirstConsumer` claim (and an
+/// adopted Rancher `local-path` PV) must still reject an agent lacking the
+/// plugin and select `server-node` instead of stalling in `WrongNode`.
+#[test]
+fn local_path_wffc_rejects_agent_without_plugin_when_csi_driver_object_absent() {
+    let mut b = VolumeBinder::default();
+    let mut lp_sc = StorageClass {
+        metadata: ObjectMeta {
+            name: "local-path".to_owned(),
+            annotations: Some(labels(&[(
+                rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS,
+                "true",
+            )])),
+            ..ObjectMeta::default()
+        },
+        provisioner: rk_volume_binding::LOCAL_PATH_PROVISIONER.to_owned(),
+        volume_binding_mode: Some(rk_volume_binding::BINDING_WAIT_FOR_FIRST_CONSUMER.to_owned()),
+        ..StorageClass::default()
+    };
+    lp_sc.reclaim_policy = Some("Delete".to_owned());
+    b.set_class("local-path", Some(Arc::new(lp_sc)));
+
+    // Deliberately NO `CSIDriver/local.csi.rustkube.io` object in `b.csi_drivers`.
+    b.set_csi_node(
+        "server-node",
+        Some(Arc::new(csi_node(
+            "server-node",
+            rk_volume_binding::LOCAL_CSI_DRIVER,
+            10,
+        ))),
+    );
+    b.set_csi_node("agent-bare", None);
+    b.set_csi_node(
+        "agent-other",
+        Some(Arc::new(csi_node("agent-other", "csi.example.com", 10))),
+    );
+
+    b.upsert_pvc(Arc::new(pvc("c-lp-nodrv", "1Gi", "local-path")));
+    let p = named_pod("p-lp-nodrv", "uid-p-lp-nodrv", &["c-lp-nodrv"]);
+    let claims = b.pod_claims(&p).unwrap().unwrap();
+    assert_eq!(claims.delay.len(), 1);
+
+    let empty = BTreeMap::new();
+    let agent_bare = NodeView {
+        name: "agent-bare",
+        labels: &empty,
+    };
+    let agent_other = NodeView {
+        name: "agent-other",
+        labels: &empty,
+    };
+    let server = NodeView {
+        name: "server-node",
+        labels: &empty,
+    };
+
+    let (bare_reasons, bare_vols) = b.find_pod_volumes(&claims, agent_bare);
+    assert!(
+        bare_reasons.contains(ConflictReasons::BIND_CONFLICT)
+            && bare_vols.dynamic_provisions.is_empty(),
+        "agent without CSINode must be rejected for local-path WFFC even when CSIDriver object is absent: {bare_reasons:?}"
+    );
+    let (other_reasons, other_vols) = b.find_pod_volumes(&claims, agent_other);
+    assert!(
+        other_reasons.contains(ConflictReasons::BIND_CONFLICT)
+            && other_vols.dynamic_provisions.is_empty(),
+        "agent lacking local.csi.rustkube.io must be rejected for local-path WFFC when CSIDriver object is absent: {other_reasons:?}"
+    );
+    let (server_reasons, server_vols) = b.find_pod_volumes(&claims, server);
+    assert!(
+        server_reasons.is_empty() && server_vols.dynamic_provisions.len() == 1,
+        "server-node advertising local.csi.rustkube.io in CSINode must be accepted: {server_reasons:?}"
+    );
+    assert!(!b.volume_limits_ok(&p, agent_bare, &server_vols));
     assert!(b.volume_limits_ok(&p, server, &server_vols));
 }
