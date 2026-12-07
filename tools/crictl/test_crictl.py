@@ -4817,6 +4817,8 @@ def run_live(
                         timeout_s=cfg.timeout_s,
                     )
                     pod_uid = str(res["uid"])
+                    if len(cfg.expected_log_lines) > 1:
+                        time.sleep(0.25 * len(cfg.expected_log_lines) + 0.5)
                     return res
 
                 record_check("create_delegated_test_pod", create_api_pod)
