@@ -248,6 +248,39 @@ pub trait VolumeManager: Send + Sync + 'static {
     ) -> Result<Option<(PathBuf, VolumeHandle)>> {
         Ok(None)
     }
+    /// Creates the **fresh, empty** termination-message file of one
+    /// container incarnation (upstream `makeMounts`), `<root>/pods/<pod_uid>/`
+    /// [`crate::termination::TERMINATION_LOG_DIR`]`/<file>`, mode `0666` so a
+    /// non-root container can write it through its bind mount, and returns
+    /// its host path and pinned `O_PATH` handle (`None` = not supported: the
+    /// container gets no termination-message mount). Any existing entry of
+    /// that name (a stale file of a crashed attempt, a planted symlink) is
+    /// unlinked, never followed or reused. Cleaned up by [`Self::teardown`].
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn create_termination_log(
+        &self,
+        _pod_uid: &str,
+        _file: &str,
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        Ok(None)
+    }
+    /// Reads at most the last `max` bytes of a file created by
+    /// [`Self::create_termination_log`] ([`crate::termination::read_tail_at`]:
+    /// no symlink is followed, only a regular file is read). `Ok(None)` when
+    /// it does not exist.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn read_termination_log(
+        &self,
+        _pod_uid: &str,
+        _file: &str,
+        _max: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
     /// Unique volume names (`kubernetes.io/csi/<driver>^<handle>`) currently
     /// active (mounted, staged, or mid-teardown) on this node, published in
     /// `Node.status.volumesInUse`.
@@ -2976,6 +3009,148 @@ impl VolumeManager for HostVolumeManager {
             .map_err(|e| vol_err("rename temp into", &e))?;
         let fd = pin_child(&pod_dir, name)?;
         Ok(Some((final_path, VolumeHandle::new(fd))))
+    }
+
+    fn create_termination_log(
+        &self,
+        pod_uid: &str,
+        file: &str,
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        use rk_mount::rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, unlinkat};
+        use rk_mount::rustix::io::Errno;
+
+        if !crate::runtime::is_component(file) {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("invalid termination-message file {file:?}"),
+            ));
+        }
+        let vol_err = |what: &str, e: &dyn core::fmt::Display| {
+            err(
+                ErrorKind::Volume,
+                format!("{what} termination-message file {pod_uid}/{file}: {e}"),
+            )
+        };
+        let dir = self.termination_log_dir(pod_uid, true)?;
+        // A stale file (an attempt that crashed before its container was
+        // created) or anything planted in its place is unlinked, never
+        // opened: the new incarnation always starts from an empty file.
+        match unlinkat(&dir, file, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(vol_err("remove stale", &e)),
+        }
+        let fd = openat(
+            &dir,
+            file,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|e| vol_err("create", &e))?;
+        // `fchmod` on the fd: the umask can never narrow it and no path is
+        // re-resolved (upstream `Chmod(containerLogPath, 0666)`).
+        fchmod(
+            &fd,
+            Mode::from_raw_mode(crate::termination::TERMINATION_LOG_MODE),
+        )
+        .map_err(|e| vol_err("chmod", &e))?;
+        drop(fd);
+        let pinned = pin_child(&dir, file)?;
+        let path = self
+            .pods_dir
+            .join(pod_uid)
+            .join(crate::termination::TERMINATION_LOG_DIR)
+            .join(file);
+        Ok(Some((path, VolumeHandle::new(pinned))))
+    }
+
+    fn read_termination_log(
+        &self,
+        pod_uid: &str,
+        file: &str,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        if !crate::runtime::is_component(file) {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("invalid termination-message file {file:?}"),
+            ));
+        }
+        let Some(dir) = self.termination_log_dir_opt(pod_uid)? else {
+            return Ok(None);
+        };
+        crate::termination::read_tail_at(&dir, file, max).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("read termination-message file {pod_uid}/{file}: {e}"),
+            )
+        })
+    }
+}
+
+impl HostVolumeManager {
+    /// Opens (creating when `create`) `<pods>/<pod_uid>/`
+    /// [`crate::termination::TERMINATION_LOG_DIR`] component by component,
+    /// `O_DIRECTORY | O_NOFOLLOW` relative to the parent's fd: a symlink
+    /// planted anywhere below the kubelet-owned pods directory fails.
+    fn termination_log_dir(&self, pod_uid: &str, create: bool) -> Result<std::fs::File> {
+        self.termination_log_dir_inner(pod_uid, create)?
+            .ok_or_else(|| {
+                err(
+                    ErrorKind::Volume,
+                    format!("termination-message directory of pod {pod_uid} is missing"),
+                )
+            })
+    }
+
+    /// [`Self::termination_log_dir`] without creating: `None` when absent.
+    fn termination_log_dir_opt(&self, pod_uid: &str) -> Result<Option<std::fs::File>> {
+        self.termination_log_dir_inner(pod_uid, false)
+    }
+
+    fn termination_log_dir_inner(
+        &self,
+        pod_uid: &str,
+        create: bool,
+    ) -> Result<Option<std::fs::File>> {
+        use rk_mount::rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+        use rk_mount::rustix::io::Errno;
+
+        if !crate::runtime::is_component(pod_uid) {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("invalid pod uid {pod_uid:?}"),
+            ));
+        }
+        let vol_err = |what: &str, e: &dyn core::fmt::Display| {
+            err(
+                ErrorKind::Volume,
+                format!("{what} termination-message directory of pod {pod_uid}: {e}"),
+            )
+        };
+        if create {
+            std::fs::create_dir_all(&self.pods_dir)
+                .map_err(|e| vol_err("mkdir pods dir for", &e))?;
+        }
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut cur = match openat(CWD, &self.pods_dir, dir_flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) if !create => return Ok(None),
+            Err(e) => return Err(vol_err("open pods dir for", &e)),
+        };
+        for name in [pod_uid, crate::termination::TERMINATION_LOG_DIR] {
+            if create {
+                match mkdirat(&cur, name, Mode::from_raw_mode(0o755)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(vol_err("mkdir", &e)),
+                }
+            }
+            cur = match openat(&cur, name, dir_flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) if !create => return Ok(None),
+                Err(e) => return Err(vol_err("open", &e)),
+            };
+        }
+        Ok(Some(std::fs::File::from(cur)))
     }
 }
 

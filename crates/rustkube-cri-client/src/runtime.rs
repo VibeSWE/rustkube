@@ -1184,6 +1184,8 @@ impl CriPodRuntime {
                     // privileged container in an unprivileged sandbox.
                     privileged: cfg.privileged,
                 }),
+                // Kubelet-admitted pod sysctls (a later duplicate wins).
+                sysctls: cfg.sysctls.iter().cloned().collect(),
             }),
         }
     }
@@ -1207,6 +1209,8 @@ impl CriPodRuntime {
                 .as_ref()
                 .and_then(UserNamespaceMapping::to_user_ns),
             user_namespace,
+            // Applied at creation; not recorded on the sandbox.
+            sysctls: Vec::new(),
         }
     }
 

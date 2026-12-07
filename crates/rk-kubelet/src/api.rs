@@ -71,6 +71,7 @@ kube_kind!(v1::Node, "", "v1", "nodes", "Node", false);
 kube_kind!(v1::Event, "", "v1", "events", "Event", true);
 kube_kind!(v1::ConfigMap, "", "v1", "configmaps", "ConfigMap", true);
 kube_kind!(v1::Secret, "", "v1", "secrets", "Secret", true);
+kube_kind!(v1::Service, "", "v1", "services", "Service", true);
 kube_kind!(
     v1::ServiceAccount,
     "",
@@ -161,6 +162,8 @@ pub type EventObj = Typed<v1::Event>;
 pub type ConfigMapObj = Typed<v1::ConfigMap>;
 /// `Typed<v1::Secret>`.
 pub type SecretObj = Typed<v1::Secret>;
+/// `Typed<v1::Service>` (service-link environment variables).
+pub type ServiceObj = Typed<v1::Service>;
 /// `Typed<v1::ServiceAccount>`.
 pub type ServiceAccountObj = Typed<v1::ServiceAccount>;
 /// `Typed<ClusterTrustBundle>`.

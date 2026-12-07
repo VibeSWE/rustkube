@@ -4,7 +4,7 @@
 //! over the image `Entrypoint` / `Cmd`, `securityContext` → [`SecurityConfig`],
 //! cgroup limits, CRI log paths and termination grace periods.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -209,6 +209,107 @@ pub fn inject_kubernetes_service_env(env: &mut Vec<(String, String)>, host: &str
             env.push((k, v));
         }
     }
+}
+
+/// Upstream `v1helper.IsServiceIPSet`: a `ClusterIP` that is neither empty
+/// (`ExternalName`) nor `None` (headless).
+#[must_use]
+pub fn is_service_ip_set(svc: &v1::Service) -> bool {
+    !svc.spec.cluster_ip.is_empty() && svc.spec.cluster_ip != "None"
+}
+
+/// Upstream `envvars.makeEnvVariableName`: upper-cased, `-` → `_`.
+fn env_var_name(s: &str) -> String {
+    s.replace('-', "_").to_ascii_uppercase()
+}
+
+/// Upstream `envvars.FromServices` for one Service: `<NAME>_SERVICE_HOST`,
+/// `<NAME>_SERVICE_PORT` (first port), `<NAME>_SERVICE_PORT_<PORTNAME>` (named
+/// ports) and the Docker-link variables `<NAME>_PORT` (first port) and
+/// `<NAME>_PORT_<port>_<PROTO>{,_PROTO,_PORT,_ADDR}`. Empty for a Service
+/// without a cluster IP ([`is_service_ip_set`]) or without ports.
+#[must_use]
+pub fn service_link_env(svc: &v1::Service) -> Vec<(String, String)> {
+    let Some(first) = svc.spec.ports.first() else {
+        return Vec::new();
+    };
+    if !is_service_ip_set(svc) {
+        return Vec::new();
+    }
+    let ip = svc.spec.cluster_ip.as_str();
+    let prefix = env_var_name(&svc.metadata.name);
+    let mut out = vec![
+        (format!("{prefix}_SERVICE_HOST"), ip.to_owned()),
+        (format!("{prefix}_SERVICE_PORT"), first.port.to_string()),
+    ];
+    for sp in &svc.spec.ports {
+        if !sp.name.is_empty() {
+            out.push((
+                format!("{prefix}_SERVICE_PORT_{}", env_var_name(&sp.name)),
+                sp.port.to_string(),
+            ));
+        }
+    }
+    for (i, sp) in svc.spec.ports.iter().enumerate() {
+        let proto = if sp.protocol.is_empty() {
+            "TCP"
+        } else {
+            sp.protocol.as_str()
+        };
+        let lower = proto.to_ascii_lowercase();
+        // `net.JoinHostPort`: IPv6 literals are bracketed.
+        let host_port = if ip.contains(':') {
+            format!("[{ip}]:{}", sp.port)
+        } else {
+            format!("{ip}:{}", sp.port)
+        };
+        let url = format!("{lower}://{host_port}");
+        if i == 0 {
+            out.push((format!("{prefix}_PORT"), url.clone()));
+        }
+        let port_prefix = format!("{prefix}_PORT_{}_{}", sp.port, proto.to_ascii_uppercase());
+        out.push((port_prefix.clone(), url));
+        out.push((format!("{port_prefix}_PROTO"), lower));
+        out.push((format!("{port_prefix}_PORT"), sp.port.to_string()));
+        out.push((format!("{port_prefix}_ADDR"), ip.to_owned()));
+    }
+    out
+}
+
+/// Upstream `getServiceEnvVarMap`: the service environment of a container
+/// of `pod`. `master` (the `default/kubernetes` variables, see
+/// [`kubernetes_service_env`]) is always included, even with
+/// `enableServiceLinks: false`; with service links enabled (the default)
+/// every Service of the **pod's own namespace** in `services` that has a
+/// cluster IP is added (sorted by name, so the result is deterministic; a
+/// same-namespace Service named `kubernetes` replaces `master`). Services of
+/// other namespaces are ignored. Duplicate names keep the last value.
+#[must_use]
+pub fn pod_service_env(
+    pod: &v1::Pod,
+    services: &[v1::Service],
+    master: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut by_name: BTreeMap<&str, &v1::Service> = BTreeMap::new();
+    if pod.spec.enable_service_links != Some(false) {
+        for svc in services {
+            if svc.metadata.namespace == pod.metadata.namespace && is_service_ip_set(svc) {
+                by_name.insert(svc.metadata.name.as_str(), svc);
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    if !by_name.contains_key("kubernetes") {
+        for (k, v) in master {
+            push_env(&mut out, k.clone(), v.clone());
+        }
+    }
+    for svc in by_name.values() {
+        for (k, v) in service_link_env(svc) {
+            push_env(&mut out, k, v);
+        }
+    }
+    out
 }
 
 /// `envFrom` (in order) into `out`, recording every defined name in `explicit`.
@@ -1548,5 +1649,87 @@ mod tests {
                 SeccompProfile::Unconfined
             );
         }
+    }
+
+    fn svc(ns: &str, name: &str, ip: &str, ports: &[(&str, i32, &str)]) -> v1::Service {
+        let mut s = v1::Service::default();
+        s.metadata.namespace = ns.to_owned();
+        s.metadata.name = name.to_owned();
+        s.spec.cluster_ip = ip.to_owned();
+        s.spec.ports = ports
+            .iter()
+            .map(|(n, p, proto)| v1::ServicePort {
+                name: (*n).to_owned(),
+                port: *p,
+                protocol: (*proto).to_owned(),
+                ..v1::ServicePort::default()
+            })
+            .collect();
+        s
+    }
+
+    #[test]
+    fn service_link_env_matches_upstream_from_services() {
+        let env = service_link_env(&svc(
+            "ns",
+            "my-svc",
+            "fd00::1",
+            &[("", 53, "UDP"), ("metrics", 9090, "")],
+        ));
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("MY_SVC_SERVICE_HOST"), Some("fd00::1"));
+        assert_eq!(get("MY_SVC_SERVICE_PORT"), Some("53"));
+        assert_eq!(get("MY_SVC_SERVICE_PORT_METRICS"), Some("9090"));
+        assert_eq!(get("MY_SVC_PORT"), Some("udp://[fd00::1]:53"));
+        assert_eq!(get("MY_SVC_PORT_53_UDP"), Some("udp://[fd00::1]:53"));
+        assert_eq!(get("MY_SVC_PORT_53_UDP_PROTO"), Some("udp"));
+        assert_eq!(get("MY_SVC_PORT_9090_TCP"), Some("tcp://[fd00::1]:9090"));
+        assert_eq!(get("MY_SVC_PORT_9090_TCP_ADDR"), Some("fd00::1"));
+        // No cluster IP (headless / ExternalName) or no ports: nothing.
+        assert!(service_link_env(&svc("ns", "h", "None", &[("", 80, "TCP")])).is_empty());
+        assert!(service_link_env(&svc("ns", "x", "", &[("", 80, "TCP")])).is_empty());
+        assert!(service_link_env(&svc("ns", "p", "10.0.0.1", &[])).is_empty());
+    }
+
+    #[test]
+    fn pod_service_env_honours_enable_service_links_and_namespace() {
+        let master = kubernetes_service_env("10.96.0.1", 443);
+        let services = vec![
+            svc("ns", "foo", "10.0.0.2", &[("", 80, "TCP")]),
+            svc("other", "bar", "10.0.0.3", &[("", 80, "TCP")]),
+        ];
+        let mut pod = v1::Pod::default();
+        pod.metadata.namespace = "ns".to_owned();
+        let env = pod_service_env(&pod, &services, &master);
+        let has = |e: &[(String, String)], k: &str| e.iter().any(|(n, _)| n == k);
+        assert!(has(&env, "FOO_SERVICE_HOST") && has(&env, "KUBERNETES_SERVICE_HOST"));
+        assert!(
+            !has(&env, "BAR_SERVICE_HOST"),
+            "other namespaces never leak in"
+        );
+        pod.spec.enable_service_links = Some(false);
+        let env = pod_service_env(&pod, &services, &master);
+        assert!(!has(&env, "FOO_SERVICE_HOST"));
+        assert!(
+            has(&env, "KUBERNETES_SERVICE_HOST"),
+            "master service always present"
+        );
+        // A same-namespace `kubernetes` Service replaces the master variables.
+        pod.spec.enable_service_links = None;
+        let local = vec![svc(
+            "ns",
+            "kubernetes",
+            "10.0.0.9",
+            &[("https", 443, "TCP")],
+        )];
+        let env = pod_service_env(&pod, &local, &master);
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("KUBERNETES_SERVICE_HOST"), Some("10.0.0.9"));
+        assert_eq!(
+            env.iter()
+                .filter(|(n, _)| n == "KUBERNETES_SERVICE_HOST")
+                .count(),
+            1
+        );
     }
 }

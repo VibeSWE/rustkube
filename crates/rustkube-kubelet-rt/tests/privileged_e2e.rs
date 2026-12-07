@@ -284,3 +284,85 @@ fn composefs_erofs_mount_read_only_upper_write_and_clean_teardown() {
     std::fs::remove_dir_all(&root).ok();
     println!("RK privileged_e2e composefs_erofs ok");
 }
+
+/// Pod sysctls are written inside a sandbox's pinned `ipc` / `net`
+/// namespaces (nsfs bind mounts, as `rustkube-launch sandbox` pins them) and
+/// never into the node's own namespaces.
+#[test]
+fn sysctls_land_in_pinned_sandbox_namespaces_only() {
+    if !privileged_gate("sysctls") {
+        return;
+    }
+    let dir = scratch_dir("sysctl");
+    for ns in ["ipc", "net"] {
+        std::fs::write(dir.join(ns), b"").unwrap();
+    }
+    let pinned = Command::new("unshare")
+        .arg(format!("--ipc={}", dir.join("ipc").display()))
+        .arg(format!("--net={}", dir.join("net").display()))
+        .arg("true")
+        .status();
+    if !pinned.is_ok_and(|s| s.success()) {
+        println!(
+            "privileged_e2e::sysctls: skipped (util-linux `unshare --ipc=FILE --net=FILE` unavailable)"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    }
+    let read = |p: &str| std::fs::read_to_string(p).unwrap().trim().to_owned();
+    let host_shm = read("/proc/sys/kernel/shm_rmid_forced");
+    let host_port = read("/proc/sys/net/ipv4/ip_unprivileged_port_start");
+    let want_shm = if host_shm == "1" { "0" } else { "1" };
+    let want_port = if host_port == "123" { "124" } else { "123" };
+    let own_ns = |ns: &str| std::fs::read_link(format!("/proc/thread-self/ns/{ns}")).unwrap();
+    let (own_ipc, own_net) = (own_ns("ipc"), own_ns("net"));
+
+    let plan = rustkube_kubelet_rt::sysctl::plan(
+        &[
+            ("kernel.shm_rmid_forced".to_owned(), want_shm.to_owned()),
+            (
+                "net.ipv4.ip_unprivileged_port_start".to_owned(),
+                want_port.to_owned(),
+            ),
+        ],
+        false,
+    )
+    .unwrap();
+    rustkube_kubelet_rt::sysctl::apply(&dir, plan).expect("apply sysctls");
+
+    let out = Command::new("nsenter")
+        .arg(format!("--ipc={}", dir.join("ipc").display()))
+        .arg(format!("--net={}", dir.join("net").display()))
+        .args([
+            "cat",
+            "/proc/sys/kernel/shm_rmid_forced",
+            "/proc/sys/net/ipv4/ip_unprivileged_port_start",
+        ])
+        .output()
+        .expect("nsenter");
+    assert!(out.status.success(), "nsenter failed: {out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{want_shm}\n{want_port}\n"),
+        "sandbox namespaces carry the pod sysctls"
+    );
+    assert_eq!(
+        read("/proc/sys/kernel/shm_rmid_forced"),
+        host_shm,
+        "node ipc sysctl touched"
+    );
+    assert_eq!(
+        read("/proc/sys/net/ipv4/ip_unprivileged_port_start"),
+        host_port,
+        "node net sysctl touched"
+    );
+    // The caller's own namespaces are unchanged (the write ran on a
+    // dedicated thread that exited).
+    assert_eq!((own_ns("ipc"), own_ns("net")), (own_ipc, own_net));
+
+    for ns in ["ipc", "net"] {
+        rustix::mount::unmount(&dir.join(ns), rustix::mount::UnmountFlags::DETACH).ok();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    println!("RK privileged_e2e sysctls ok");
+}

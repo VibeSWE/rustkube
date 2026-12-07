@@ -83,6 +83,11 @@ pub struct ContainerView {
     pub resources: Option<v1::ResourceRequirements>,
     /// Allocated requests (`containerStatuses[].allocatedResources`).
     pub allocated: Option<std::collections::BTreeMap<String, rk_api_meta::Quantity>>,
+    /// `state.terminated.message` of an exited [`Self::current`]
+    /// ([`crate::termination::select_message`]).
+    pub current_message: String,
+    /// `lastState.terminated.message` of an exited [`Self::previous`].
+    pub previous_message: String,
 }
 
 impl ContainerView {
@@ -336,7 +341,7 @@ pub fn is_terminal_phase(phase: &str) -> bool {
     phase == "Succeeded" || phase == "Failed"
 }
 
-fn terminated(c: &ContainerInfo) -> v1::ContainerStateTerminated {
+fn terminated(c: &ContainerInfo, message: &str) -> v1::ContainerStateTerminated {
     let exit = c.exit.clone().unwrap_or(crate::runtime::ContainerExit {
         code: 137,
         signal: 0,
@@ -347,7 +352,7 @@ fn terminated(c: &ContainerInfo) -> v1::ContainerStateTerminated {
         exit_code: exit.code,
         signal: exit.signal,
         reason: exit.reason,
-        message: String::new(),
+        message: message.to_owned(),
         started_at: ns_to_time(c.started_ns),
         finished_at: ns_to_time(exit.finished_ns),
         container_id: format!("{CONTAINER_ID_PREFIX}{}", c.id),
@@ -391,7 +396,7 @@ fn container_status_inner(
     if let Some(prev) = &v.previous {
         if prev.state == ContainerRunState::Exited {
             st.last_state = v1::ContainerState {
-                terminated: Some(Box::new(terminated(prev))),
+                terminated: Some(Box::new(terminated(prev, &v.previous_message))),
                 ..v1::ContainerState::default()
             };
         }
@@ -434,13 +439,13 @@ fn container_status_inner(
                         // Restart pending (back-off): Waiting + lastState = this exit.
                         st.state = waiting_state(r, m);
                         st.last_state = v1::ContainerState {
-                            terminated: Some(Box::new(terminated(c))),
+                            terminated: Some(Box::new(terminated(c, &v.current_message))),
                             ..v1::ContainerState::default()
                         };
                         st.ready = false;
                     } else {
                         st.state = v1::ContainerState {
-                            terminated: Some(Box::new(terminated(c))),
+                            terminated: Some(Box::new(terminated(c, &v.current_message))),
                             ..v1::ContainerState::default()
                         };
                         // Upstream `kubelet_pods.go`: a regular init container is
@@ -728,7 +733,7 @@ pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime
         .clone()
         .or_else(|| input.message.clone())
         .unwrap_or_default();
-    v1::PodStatus {
+    let mut status = v1::PodStatus {
         observed_generation: pod.metadata.generation,
         phase: phase.to_owned(),
         conditions: conds,
@@ -761,7 +766,9 @@ pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime
             .node_allocatable_resource_claim_statuses
             .clone(),
         ..v1::PodStatus::default()
-    }
+    };
+    crate::termination::truncate_messages(pod, &mut status);
+    status
 }
 
 /// `true` if `a` and `b` differ beyond `lastProbeTime`.

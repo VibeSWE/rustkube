@@ -86,6 +86,7 @@ use rustkube_rt::ids::{ContainerId, PodUid};
 use tokio::sync::mpsc;
 
 pub mod composefs;
+pub mod sysctl;
 pub use composefs::RootfsBackend;
 
 /// File inside `<state_dir>/containers/<id>/` recording the owning pod UID.
@@ -959,6 +960,9 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
         }
         (None, None) => None,
     };
+    // Fail closed before the runtime is contacted: only namespaced,
+    // well-formed sysctls this sandbox owns the namespace of.
+    sysctl::plan(&cfg.sysctls, cfg.host_network)?;
     let hostname = if cfg.host_network && (cfg.hostname.is_empty() || cfg.hostname == cfg.name) {
         String::new()
     } else {
@@ -2672,18 +2676,23 @@ impl PodRuntime for RtPodRuntime {
         // dispatch is actually implemented in `rustkube-rt`.
         let spec = sandbox_spec(cfg)?;
         let handler = cfg.runtime_handler.clone();
+        let sysctls = sysctl::plan(&cfg.sysctls, cfg.host_network)?;
         self.blocking(move |i| {
             let uid = spec.pod_uid.clone();
             if spec.host_network {
                 i.write_sandbox_host_network(&uid)?;
             }
             match i.call(REQUEST_TIMEOUT, |c| c.create_sandbox(spec)) {
-                Ok(()) => i.write_sandbox_handler(&uid, &handler),
+                Ok(()) => i.write_sandbox_handler(&uid, &handler)?,
                 // Do NOT overwrite provenance for an already-existing sandbox
                 // (e.g. a legacy sandbox created without handler metadata).
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-                Err(e) => Err(rt_err("create sandbox", &e)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(rt_err("create sandbox", &e)),
             }
+            // Pod sysctls, inside the sandbox's own pinned ipc / net
+            // namespaces, before any container can start (re-applied —
+            // idempotently — when a retry finds the sandbox already there).
+            sysctl::apply(&i.cfg.run_dir.join("sandboxes").join(uid.as_str()), sysctls)
         })
         .await
     }

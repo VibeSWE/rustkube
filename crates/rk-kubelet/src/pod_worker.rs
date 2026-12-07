@@ -33,7 +33,7 @@ use std::time::{Duration, SystemTime};
 
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::wellknown::Time;
-use rk_client_api::{GetOptions, NamespaceScope, RkClient};
+use rk_client_api::{GetOptions, ListOptions, NamespaceScope, RkClient};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -42,7 +42,9 @@ use crate::allocation::{
     AdmitError, ContainerAlloc, PodAlloc, REASON_INFEASIBLE, ResizeDecision,
     update_pod_from_allocation_with_pod_level,
 };
-use crate::api::{PodObj, RuntimeClassObj, SecretObj, system_time_ns, time_to_system, to_time};
+use crate::api::{
+    PodObj, RuntimeClassObj, SecretObj, ServiceObj, system_time_ns, time_to_system, to_time,
+};
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
 use crate::dns::{
@@ -55,8 +57,8 @@ use crate::events::{EventTarget, EventType, reason};
 use crate::eviction::EvictionRequest;
 use crate::lifecycle::{
     backoff_key, container_argv, has_privileged_container, kubernetes_service_env, log_path,
-    pod_grace, pod_resource_limits, probe_kill_grace, pull_backoff_key, pull_policy,
-    resolve_env_with_service, resource_limits, security_config, should_restart,
+    pod_grace, pod_resource_limits, pod_service_env, probe_kill_grace, pull_backoff_key,
+    pull_policy, resolve_env_with_service, resource_limits, security_config, should_restart,
 };
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
@@ -447,6 +449,9 @@ struct PodState {
     /// with their materialisation).
     sources_stale: bool,
     waiting: HashMap<String, (String, String)>,
+    /// Final termination messages by runtime container id (an exited
+    /// incarnation's file / log tail never changes once read).
+    term_messages: HashMap<String, String>,
     image_ids: HashMap<String, String>,
     post_started: HashSet<String>,
     reported_backoff: HashSet<String>,
@@ -811,8 +816,15 @@ impl<E: KubeletEnv> Worker<E> {
         // copy taken at spawn time is stale.
         self.refresh();
         if !self.should_terminate() {
-            if let Err((why, msg)) = admit_pod(&self.pod) {
-                if Box::pin(self.reject_pod(why, msg)).await {
+            let rejected = admit_pod(&self.pod)
+                .map_err(|(why, msg)| (why, msg.to_owned()))
+                .and_then(|()| {
+                    // Upstream `sysctl.patternAllowlist` admit handler.
+                    crate::sysctl::admit(&self.pod, &self.sh.config.allowed_unsafe_sysctls)
+                        .map_err(|msg| (crate::sysctl::FORBIDDEN_REASON, msg))
+                });
+            if let Err((why, msg)) = rejected {
+                if Box::pin(self.reject_pod(why, &msg)).await {
                     Box::pin(self.finish()).await;
                 }
                 return;
@@ -3267,7 +3279,82 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    fn build_config(
+    /// The container's service environment (upstream
+    /// `getServiceEnvVarMap`, see [`pod_service_env`]): the
+    /// `default/kubernetes` variables plus — unless `enableServiceLinks:
+    /// false` — the Service-link variables of every Service in the pod's
+    /// namespace, listed fresh before each container creation (a Service
+    /// created before the pod is always visible).
+    ///
+    /// # Errors
+    /// The Service list failed (the container is not created without its
+    /// service environment; retried on the next sync).
+    async fn service_env(&self) -> Result<Vec<(String, String)>> {
+        let master = match (
+            self.sh.config.kubernetes_service_host.as_deref(),
+            self.sh.config.kubernetes_service_port,
+        ) {
+            (Some(host), Some(port)) => kubernetes_service_env(host, port),
+            _ => Vec::new(),
+        };
+        if self.pod.spec.enable_service_links == Some(false) {
+            return Ok(pod_service_env(&self.pod, &[], &master));
+        }
+        let list = self
+            .sh
+            .deps
+            .client
+            .list_typed::<ServiceObj>(
+                &self.sh.ctx,
+                NamespaceScope::namespaced(self.pod.metadata.namespace.as_str()),
+                &ListOptions::default(),
+            )
+            .await
+            .map_err(|e| {
+                err(
+                    ErrorKind::Config,
+                    format!("failed to list services for the service environment: {e}"),
+                )
+            })?;
+        let services: Vec<v1::Service> = list.items.into_iter().map(|s| s.0).collect();
+        Ok(pod_service_env(&self.pod, &services, &master))
+    }
+
+    /// Creates the fresh termination-message file of incarnation `attempt`
+    /// of `c` (none without a `terminationMessagePath`), see
+    /// [`crate::volumes::VolumeManager::create_termination_log`].
+    async fn termination_log(
+        &self,
+        c: &v1::Container,
+        attempt: u32,
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        if c.termination_message_path.is_empty() {
+            return Ok(None);
+        }
+        let Some(file) = crate::termination::file_name(&c.name, attempt) else {
+            return Err(err(
+                ErrorKind::Config,
+                format!(
+                    "container {:?}: invalid name for a termination-message file",
+                    c.name
+                ),
+            ));
+        };
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let uid = self.uid.clone();
+        tokio::task::spawn_blocking(move || vols.create_termination_log(&uid, &file))
+            .await
+            .map_err(|e| {
+                err(
+                    ErrorKind::Volume,
+                    format!("termination-message file task: {e}"),
+                )
+            })?
+    }
+
+    /// [`Self::service_env`] + [`Self::termination_log`] +
+    /// [`Self::build_config`]: everything a container config needs.
+    async fn prepare_config(
         &self,
         c: &v1::Container,
         attempt: u32,
@@ -3275,17 +3362,34 @@ impl<E: KubeletEnv> Worker<E> {
         pull_auth: Option<RegistryAuth>,
         sources: &VolumeSources,
     ) -> Result<ContainerConfig> {
+        let service = Box::pin(self.service_env()).await?;
+        let termination_log = Box::pin(self.termination_log(c, attempt)).await?;
+        self.build_config(
+            c,
+            attempt,
+            image,
+            pull_auth,
+            sources,
+            &service,
+            termination_log,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_config(
+        &self,
+        c: &v1::Container,
+        attempt: u32,
+        image: &ImageRef,
+        pull_auth: Option<RegistryAuth>,
+        sources: &VolumeSources,
+        service: &[(String, String)],
+        termination_log: Option<(PathBuf, VolumeHandle)>,
+    ) -> Result<ContainerConfig> {
         let pod = &self.pod;
         // Service env is resolved together with the container env so it is
         // visible to `$(VAR)` expansion while explicit user env wins.
-        let service = match (
-            self.sh.config.kubernetes_service_host.as_deref(),
-            self.sh.config.kubernetes_service_port,
-        ) {
-            (Some(host), Some(port)) => kubernetes_service_env(host, port),
-            _ => Vec::new(),
-        };
-        let env = resolve_env_with_service(pod, c, image, sources, &self.facts(), &service)?;
+        let env = resolve_env_with_service(pod, c, image, sources, &self.facts(), service)?;
         let argv = container_argv(c, image, &env)?;
         let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let empty = PodVolumes::default();
@@ -3310,6 +3414,29 @@ impl<E: KubeletEnv> Worker<E> {
                     is_host_path: false,
                 });
             }
+        }
+        // Upstream `makeMounts`: the incarnation's own termination-message
+        // file, read-write at `terminationMessagePath` (appended after the
+        // volume mounts, like upstream). A volume the pod mounts at that
+        // very path takes precedence (two binds on one destination would
+        // fail the runtime's shadowing check).
+        if let Some((host_path, handle)) = termination_log.filter(|_| {
+            !mounts
+                .iter()
+                .any(|m| m.container_path == c.termination_message_path)
+        }) {
+            mounts.push(Mount {
+                host_path,
+                root: Some(handle),
+                sub_path: String::new(),
+                container_path: c.termination_message_path.clone(),
+                read_only: false,
+                atomic_writer: false,
+                // Created by the kubelet in its pod directory.
+                kubelet_managed: true,
+                create_missing_sub_path: false,
+                is_host_path: false,
+            });
         }
         if let Some((host_path, handle)) = &self.st.etc_hosts {
             if !mounts.iter().any(|m| m.container_path == "/etc/hosts") {
@@ -3408,7 +3535,11 @@ impl<E: KubeletEnv> Worker<E> {
         if self.aborted() {
             return Ok(false);
         }
-        let cfg = match self.build_config(c, attempt, &image, pull_auth, &sources) {
+        let built = Box::pin(self.prepare_config(c, attempt, &image, pull_auth, &sources)).await;
+        if self.aborted() {
+            return Ok(false);
+        }
+        let cfg = match built {
             Ok(cfg) => cfg,
             Err(e) => {
                 let msg = e.detail().to_owned();
@@ -3604,7 +3735,17 @@ impl<E: KubeletEnv> Worker<E> {
             .as_ref()
             .filter(|a| a.contains_key(&c.name))
             .and_then(|_| c.resources.requests.clone());
+        let current_message = match &inc.current {
+            Some(x) => self.termination_message(c, x).await,
+            None => String::new(),
+        };
+        let previous_message = match &inc.previous {
+            Some(x) => self.termination_message(c, x).await,
+            None => String::new(),
+        };
         ContainerView {
+            current_message,
+            previous_message,
             resources,
             allocated,
             spec: c.clone(),
@@ -3618,6 +3759,62 @@ impl<E: KubeletEnv> Worker<E> {
             image_id: self.image_id(c).await,
             restart_pending,
         }
+    }
+
+    /// `terminated.message` of the exited incarnation `x` of `c` (upstream
+    /// `convertToKubeContainerStatus` + `getTerminationMessage`): its
+    /// termination-message file, or — `FallbackToLogsOnError` after a
+    /// failed exit with an empty file — the tail of its CRI log. Cached per
+    /// container id once final; a log fallback taken while the runtime is
+    /// still draining the container's output is re-read on a short wake-up.
+    async fn termination_message(&mut self, c: &v1::Container, x: &ContainerInfo) -> String {
+        if x.state != ContainerRunState::Exited {
+            return String::new();
+        }
+        if let Some(m) = self.st.term_messages.get(&x.id) {
+            return m.clone();
+        }
+        let (code, reason) = x
+            .exit
+            .as_ref()
+            .map_or((137, String::new()), |e| (e.code, e.reason.clone()));
+        let fallback = crate::termination::wants_log_fallback(c, code, &reason);
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let uid = self.uid.clone();
+        let file = crate::termination::file_name(&c.name, x.attempt);
+        let log = log_path(&self.sh.config.log_root, &self.pod, &c.name, x.attempt);
+        let spec = c.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            use crate::termination::{FileRead, MAX_CONTAINER_TERMINATION_MESSAGE_LENGTH};
+            let file = match file {
+                Some(f) if !spec.termination_message_path.is_empty() => {
+                    match vols.read_termination_log(
+                        &uid,
+                        &f,
+                        MAX_CONTAINER_TERMINATION_MESSAGE_LENGTH,
+                    ) {
+                        Ok(Some(d)) => FileRead::Data(d),
+                        Ok(None) => FileRead::Missing,
+                        Err(e) => FileRead::Error(e.detail().to_owned()),
+                    }
+                }
+                _ => FileRead::Missing,
+            };
+            crate::termination::select_message(&spec, code, &reason, file, || {
+                crate::termination::read_log_tail(std::path::Path::new(&log))
+            })
+        })
+        .await;
+        let Ok(msg) = read else {
+            self.set_wake(Duration::from_millis(200));
+            return String::new();
+        };
+        if fallback && x.logs_drained == Some(false) {
+            self.set_wake(Duration::from_millis(200));
+        } else {
+            self.st.term_messages.insert(x.id.clone(), msg.clone());
+        }
+        msg
     }
 
     async fn write_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
@@ -3653,6 +3850,13 @@ impl<E: KubeletEnv> Worker<E> {
             v.allocated = None;
             input.ephemeral.push(v);
         }
+        // Forget messages of incarnations the runtime no longer lists.
+        self.st.term_messages.retain(|id, _| {
+            groups.values().any(|g| {
+                g.current.as_ref().is_some_and(|x| x.id == *id)
+                    || g.previous.as_ref().is_some_and(|x| x.id == *id)
+            })
+        });
         input
             .owned_conditions
             .extend(self.st.resize_pending.iter().cloned());
@@ -4536,6 +4740,7 @@ fn sandbox_config(uid: &str, pod: &v1::Pod, runtime_handler: String) -> SandboxC
         user_namespace_required: pod.spec.host_users == Some(false),
         user_namespace: None,
         user_ns: None,
+        sysctls: crate::sysctl::pod_sysctls(pod),
     }
 }
 
