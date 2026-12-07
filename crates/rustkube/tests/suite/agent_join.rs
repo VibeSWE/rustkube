@@ -1764,34 +1764,49 @@ async fn create_csr_as(
     (created, g)
 }
 
-/// An operator (cluster-admin) approves CSR `name`.
+/// An operator (cluster-admin) approves CSR `name` (retrying RV conflicts).
 async fn approve(admin: &RemoteClient, name: &str) {
-    let mut c = get::<Kube<CertificateSigningRequest>>(admin, None, name)
-        .await
-        .unwrap();
-    c.0.status
-        .conditions
-        .push(rk_api_certificates::CertificateSigningRequestCondition {
-            type_: "Approved".to_owned(),
-            status: "True".to_owned(),
-            reason: "OperatorApproved".to_owned(),
-            message: "approved by an operator".to_owned(),
-            ..rk_api_certificates::CertificateSigningRequestCondition::default()
-        });
-    admin
-        .update_subresource_typed(
-            &ctx(),
-            &ObjectRef::new(
-                Kube::<CertificateSigningRequest>::gvr(),
-                NamespaceScope::Cluster,
-                name,
-            ),
-            &Subresource::Custom("approval".to_owned()),
-            &c,
-            &UpdateOptions::default(),
-        )
-        .await
-        .unwrap();
+    for _ in 0..5 {
+        let mut c = get::<Kube<CertificateSigningRequest>>(admin, None, name)
+            .await
+            .unwrap();
+        if c.0
+            .status
+            .conditions
+            .iter()
+            .any(|cond| cond.type_ == "Approved" && cond.status == "True")
+        {
+            return;
+        }
+        c.0.status
+            .conditions
+            .push(rk_api_certificates::CertificateSigningRequestCondition {
+                type_: "Approved".to_owned(),
+                status: "True".to_owned(),
+                reason: "OperatorApproved".to_owned(),
+                message: "approved by an operator".to_owned(),
+                ..rk_api_certificates::CertificateSigningRequestCondition::default()
+            });
+        match admin
+            .update_subresource_typed(
+                &ctx(),
+                &ObjectRef::new(
+                    Kube::<CertificateSigningRequest>::gvr(),
+                    NamespaceScope::Cluster,
+                    name,
+                ),
+                &Subresource::Custom("approval".to_owned()),
+                &c,
+                &UpdateOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => return,
+            Err(e) if e.is_conflict() => continue,
+            Err(e) => panic!("approve CSR {name}: {e:?}"),
+        }
+    }
+    panic!("approve CSR {name}: exceeded conflict retries");
 }
 
 /// An R2-era issued CSR: approved and issued (valid `validity_secs`)
