@@ -12,16 +12,17 @@ save their manifests, delete them on the source before taking the snapshot, and 
 through the destination API after cutover";
 
 /// Upstream `resource.k8s.io` etcd storage prefixes (from
-/// `k8s.io/kubernetes@v1.37.3/test/integration/etcd/data.go`), matched as raw
-/// bytes so invalid-UTF-8 key suffixes cannot bypass the gate.
-pub const DRA_STORAGE_PREFIXES: [&[u8]; 7] = [
+/// `k8s.io/kubernetes@v1.37.3/test/integration/etcd/data.go`: upstream stores
+/// DRA built-ins only at these six group-less prefixes, never under
+/// `/registry/resource.k8s.io/`, which belongs to CRDs in that group), matched
+/// as raw bytes so invalid-UTF-8 key suffixes cannot bypass the gate.
+pub const DRA_STORAGE_PREFIXES: [&[u8]; 6] = [
     b"/registry/deviceclasses/",
     b"/registry/resourceclaims/",
     b"/registry/resourceclaimtemplates/",
     b"/registry/resourceslices/",
     b"/registry/devicetaintrules/",
     b"/registry/resourcepoolstatusrequests/",
-    b"/registry/resource.k8s.io/",
 ];
 
 /// Returns `true` when `key` begins with any upstream DRA storage prefix.
@@ -42,10 +43,16 @@ mod tests {
 
     #[test]
     fn dra_prefix_table_matches_upstream_storage_keys() {
+        // The six upstream DRA storage prefixes from
+        // `k8s.io/kubernetes@v1.37.3/test/integration/etcd/data.go`.
+        assert_eq!(DRA_STORAGE_PREFIXES.len(), 6);
         for p in DRA_STORAGE_PREFIXES {
             assert!(has_dra_storage_prefix(p));
         }
         assert!(has_dra_storage_prefix(b"/registry/deviceclasses/\xff"));
+        assert!(!has_dra_storage_prefix(
+            b"/registry/resource.k8s.io/widgets/w"
+        ));
         assert!(!has_dra_storage_prefix(
             b"/registry/resource.k8s.io.example.com/gadgets/g1"
         ));

@@ -1432,11 +1432,6 @@ fn dra_all_storage_prefixes_leased_and_bad_utf8_reject_in_etcd_and_kine() {
             0,
         ),
         (
-            "resource-group-qualified",
-            "/registry/resource.k8s.io/widgets/w",
-            0,
-        ),
-        (
             "leased-rpsr",
             "/registry/resourcepoolstatusrequests/r-ttl",
             7,
@@ -1513,7 +1508,7 @@ fn migrate_precheck_reports_rejects_skips_and_counts_without_writing() {
             put(5, "/registry/configmaps/default/ok-cm", cm.clone()),
             put(6, "/registry/events/demo/ev1", b"{}".to_vec()),
             put(7, "/registry/devicetaintrules/drain-b2", b"{}".to_vec()),
-            put(8, "/registry/resource.k8s.io/widgets/w", b"{}".to_vec()),
+            put(8, "/registry/resourcepoolstatusrequests/r1", b"{}".to_vec()),
         ]),
     );
     let dd_dirty = root.join("untouched-dirty");
@@ -1537,7 +1532,7 @@ fn migrate_precheck_reports_rejects_skips_and_counts_without_writing() {
         "configmaps: 1",
         "skipped /registry/events/demo/ev1:",
         "REJECTED [mandatory] /registry/devicetaintrules/drain-b2:",
-        "REJECTED [mandatory] /registry/resource.k8s.io/widgets/w:",
+        "REJECTED [mandatory] /registry/resourcepoolstatusrequests/r1:",
         rustkube::migrate::dra::DRA_REJECT_MSG,
     ] {
         assert!(
@@ -1576,4 +1571,93 @@ fn migrate_precheck_reports_rejects_skips_and_counts_without_writing() {
         "clean precheck must not create target dir"
     );
     assert!(o_ok.stdout.contains("configmaps: 1"), "{}", o_ok.stdout);
+}
+
+/// A legal approved CRD in `resource.k8s.io` (`widgets.resource.k8s.io` at
+/// `v1alpha9`) plus a cluster-scoped Widget `w` stored at
+/// `/registry/resource.k8s.io/widgets/w` must pass `--precheck` and import
+/// cleanly across etcd, Kine SQLite, and JSON bundle sources, preserving `w`
+/// with its UID at `/registry/crds/resource.k8s.io/widgets/w`.
+#[test]
+fn crd_in_resource_k8s_io_group_imports_from_etcd_kine_and_bundle() {
+    let root = test_dir("import-crd-in-resource-k8s-io");
+    let crd_uid = "60000000-0000-4000-8000-000000000001";
+    let cr_uid = "60000000-0000-4000-8000-000000000002";
+    let mut widget_crd: Value = serde_json::from_slice(&crd(
+        "resource.k8s.io",
+        "widgets",
+        "Widget",
+        false,
+        &[("v1alpha9", true)],
+        crd_uid,
+    ))
+    .unwrap();
+    widget_crd["metadata"]["annotations"] = json!({
+        "api-approved.kubernetes.io": "unapproved, experimental"
+    });
+    let crd_bytes = serde_json::to_vec(&widget_crd).unwrap();
+    let cr_bytes = cr(
+        "resource.k8s.io/v1alpha9",
+        "Widget",
+        None,
+        "w",
+        cr_uid,
+        json!({"size": 1}),
+        None,
+    );
+    let widget_cr: Value = serde_json::from_slice(&cr_bytes).unwrap();
+    let h = vec![
+        put(
+            5,
+            "/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.resource.k8s.io",
+            crd_bytes,
+        ),
+        put(6, "/registry/resource.k8s.io/widgets/w", cr_bytes),
+    ];
+    let etcd = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
+    let kine = write_fixture(&root, "state.db", &sqlite_db(&kine_rows(&h)));
+    let bundle = write_fixture(
+        &root,
+        "bundle.json",
+        &serde_json::to_vec(&json!({
+            "apiVersion": "v1",
+            "kind": "List",
+            "items": [widget_crd, widget_cr]
+        }))
+        .unwrap(),
+    );
+
+    for (label, path, fmt_flags) in [
+        ("etcd", &etcd, &[][..]),
+        ("kine", &kine, &[][..]),
+        ("bundle", &bundle, &["--format", "bundle"][..]),
+    ] {
+        let dd_pre = root.join(format!("pre-{label}"));
+        let mut pre_args = vec![s(path), "--data-dir", s(&dd_pre), "--precheck"];
+        pre_args.extend_from_slice(fmt_flags);
+        let (code, v, err) = import(&pre_args);
+        assert_eq!(code, 0, "{label} precheck: {v} {err}");
+        assert_eq!(v["custom_resources"], 1, "{label} precheck: {v}");
+        assert_eq!(
+            v["resources"]["widgets.resource.k8s.io"], 1,
+            "{label} precheck: {v}"
+        );
+        assert!(
+            !dd_pre.exists(),
+            "{label}: precheck must not create target dir"
+        );
+
+        let dd_imp = root.join(format!("imp-{label}"));
+        let mut imp_args = vec![s(path), "--data-dir", s(&dd_imp)];
+        imp_args.extend_from_slice(fmt_flags);
+        let (code, v, err) = import(&imp_args);
+        assert_eq!(code, 0, "{label} import: {v} {err}");
+        assert_eq!(v["custom_resources"], 1, "{label} import: {v}");
+        let (_, m) = entries(&open_imported(&dd_imp));
+        let stored = m
+            .get("/registry/crds/resource.k8s.io/widgets/w")
+            .unwrap_or_else(|| panic!("{label}: Widget missing from imported store"));
+        let got: Value = serde_json::from_slice(&stored.value).unwrap();
+        assert_eq!(got["metadata"]["uid"], cr_uid, "{label}: {got}");
+    }
 }
