@@ -137,9 +137,8 @@ Options:
                                PSI some avg10 % accelerating soft eviction (default: memory=20,io=20)
   --eviction-psi-min <EXPR>    Optional minimum PSI some avg10 % required to evict (default: off)
   --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
-  --adopt-k3s-local-path       Opt in to adopting /var/lib/rancher/k3s/storage into the
-                               built-in CSI driver (default: off; Retain delete policy;
-                               volumes still require explicit ownership handoff to mount)
+  --adopt-k3s-local-path       Refused at startup until the operator preflight follow-up
+                               (adopting /var/lib/rancher/k3s/storage is not yet supported)
   --audit-log <PATH>           Append JSON-lines audit log to PATH
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
@@ -2499,10 +2498,13 @@ mod tests {
             !default_cfg.adopt_k3s_local_path,
             "--adopt-k3s-local-path must be off by default"
         );
-        let Command::RunSingleNode(optin_cfg) = parse(&["--adopt-k3s-local-path"]).unwrap() else {
-            panic!("expected RunSingleNode");
-        };
-        assert!(optin_cfg.adopt_k3s_local_path);
+        let err = parse(&["--adopt-k3s-local-path"])
+            .expect_err("--adopt-k3s-local-path must fail fast until D-7b operator preflight lands")
+            .to_string();
+        assert!(
+            err.contains("adopting K3s local-path storage is not yet supported"),
+            "unexpected error: {err}"
+        );
         let Command::RunSingleNode(off_cfg) = parse(&["--adopt-k3s-local-path=false"]).unwrap()
         else {
             panic!("expected RunSingleNode");

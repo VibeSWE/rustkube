@@ -908,10 +908,16 @@ fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<Csi
 pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
     if let Some(csi) = &pv.spec.persistent_volume_source.csi {
         let mut volume_attributes = csi.volume_attributes.clone().unwrap_or_default();
-        if csi.driver == LOCAL_CSI_DRIVER && pv_has_ownership_handoff(pv) {
-            volume_attributes
-                .entry(OWNERSHIP_HANDOFF_ANNOTATION.to_owned())
-                .or_insert_with(|| "true".to_owned());
+        if csi.driver == LOCAL_CSI_DRIVER {
+            // Ownership consent for `local.csi.rustkube.io` must always come
+            // from the PV's CURRENT `metadata.annotations`, never from a stale
+            // value persisted in `spec.csi.volumeAttributes`.
+            if pv_has_ownership_handoff(pv) {
+                volume_attributes
+                    .insert(OWNERSHIP_HANDOFF_ANNOTATION.to_owned(), "true".to_owned());
+            } else {
+                volume_attributes.remove(OWNERSHIP_HANDOFF_ANNOTATION);
+            }
         }
         return ClaimSource::Csi(Box::new(CsiVolume {
             pv_name: pv_name.to_owned(),

@@ -1231,6 +1231,73 @@ fn claim_source_adopts_rancher_local_path_hostpath_and_local_pvs() {
         Some("true")
     );
 
+    // Astra R1 Blocker 1: for a native `local.csi.rustkube.io` CSI PV, a stale
+    // `local.csi.rustkube.io/ownership-handoff` key persisted in
+    // `spec.csi.volumeAttributes` MUST be stripped when the PV's CURRENT
+    // annotation is absent or false, and forwarded ONLY when the current
+    // annotation is `"true"`.
+    let mut csi_pv = v1::PersistentVolume::default();
+    csi_pv.metadata.name = "pvc-csi-stale".to_owned();
+    csi_pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: "local.csi.rustkube.io".to_owned(),
+        volume_handle: "pvc-csi-stale".to_owned(),
+        volume_attributes: Some(BTreeMap::from([
+            (
+                "local.csi.rustkube.io/origin".to_owned(),
+                "local-path".to_owned(),
+            ),
+            (
+                "local.csi.rustkube.io/path".to_owned(),
+                "/tmp/local-path/pvc-csi-stale_default_data".to_owned(),
+            ),
+            (
+                "local.csi.rustkube.io/ownership-handoff".to_owned(),
+                "true".to_owned(),
+            ),
+        ])),
+        ..Default::default()
+    }));
+    let stripped = match claim_source("pvc-csi-stale", &csi_pv) {
+        ClaimSource::Csi(v) => v,
+        other => panic!("expected Csi claim source, got {other:?}"),
+    };
+    assert!(
+        !stripped
+            .volume_attributes
+            .contains_key("local.csi.rustkube.io/ownership-handoff"),
+        "stored spec.csi.volumeAttributes consent must be stripped when annotation is absent"
+    );
+    csi_pv.metadata.annotations = Some(BTreeMap::from([(
+        "local.csi.rustkube.io/ownership-handoff".to_owned(),
+        "false".to_owned(),
+    )]));
+    let stripped_false = match claim_source("pvc-csi-stale", &csi_pv) {
+        ClaimSource::Csi(v) => v,
+        other => panic!("expected Csi claim source, got {other:?}"),
+    };
+    assert!(
+        !stripped_false
+            .volume_attributes
+            .contains_key("local.csi.rustkube.io/ownership-handoff"),
+        "stored spec.csi.volumeAttributes consent must be stripped when annotation is false"
+    );
+    csi_pv.metadata.annotations = Some(BTreeMap::from([(
+        "local.csi.rustkube.io/ownership-handoff".to_owned(),
+        "true".to_owned(),
+    )]));
+    let restored = match claim_source("pvc-csi-stale", &csi_pv) {
+        ClaimSource::Csi(v) => v,
+        other => panic!("expected Csi claim source, got {other:?}"),
+    };
+    assert_eq!(
+        restored
+            .volume_attributes
+            .get("local.csi.rustkube.io/ownership-handoff")
+            .map(String::as_str),
+        Some("true"),
+        "live annotation restores consent"
+    );
+
     // Rancher local-path `spec.local` PV.
     let local = make_pv(
         None,
