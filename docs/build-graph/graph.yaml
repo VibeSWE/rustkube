@@ -2311,8 +2311,7 @@
   title: PV/PVC binder, attach-detach, rk-volume-binding scheduler plugin
   phase: 2
   track: 09
-  status: todo
-  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): a matching PV and PVC both stay Pending; the binder is not started. Closing this node is also gated on upstream audit S1 (P0: kubernetes.io/pvc-protection and pv-protection finalizers)."
+  status: done
   depends_on:
   - rk-controller-runtime
   - rk-scheduler-core
@@ -2329,6 +2328,9 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-06: landed on t3/wave5-batch at d65b71df (rebased rk-csi-local R6 f14f8510, Astra R8 APPROVED; MIGRATION_V9_VOLUME_CONTROLLERS); wired start_volume_controllers + VolumeBindingOptions + pvc/pv-protection into single-node and HA servers."
+  - "2026-12-06: release verification at d65b71df PASS — tools/csi-local/run.sh 9/9 checks in 21.61s with pinned kubectl v1.37.3 (WFFC local-path binds after scheduling, Immediate Delete/Retain, PVC protection, clean SIGTERM exit 0) plus rk-volume-binding, rk-controller-manager storage (29/29), and controllers_storage suite green."
 - id: rk-volume-manager
   kind: crate
   title: Kubelet volume manager and CSI node plugin manager
@@ -2356,8 +2358,7 @@
   title: Built-in local.csi.rustkube.io with local-path compat shim
   phase: 2
   track: 09
-  status: todo
-  reopened: "Reopened 2026-12-05: depends on reopened rk-controllers-storage (shipped-server definition of done)."
+  status: done
   depends_on:
   - rk-volume-manager
   - rk-controllers-storage
@@ -2373,6 +2374,9 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-06: landed on t3/wave5-batch at d65b71df (rebased R6 f14f8510, Astra R8 APPROVED; 7 crates + --features cri + MSRV 1.85.0 + 26/26 tools/csi-local unit tests green)."
+  - "2026-12-06: release verification at d65b71df PASS — tools/csi-local/run.sh 9/9 checks in 21.61s against release rustkube-server-single + pinned kubectl v1.37.3 (served, delete, retain, local-path WFFC, symlink/inject/forged confinement, restart persistence, teardown, SIGTERM exit 0)."
 - id: test-seaweedfs-csi
   kind: test-gate
   title: Unmodified SeaweedFS CSI driver works
@@ -2882,7 +2886,7 @@
   title: DefaultPreemption (PDB-aware) and DRA
   phase: 3
   track: '05'
-  status: todo
+  status: done
   depends_on:
   - rk-scheduler-core
   - rk-controllers-storage
@@ -2898,6 +2902,9 @@
   proposed_by:
   - fable
   - neon
+  evidence:
+  - "2026-12-06: landed on t3/wave5-batch at 0d4adec3 (rebased R12 a0a4784b, Astra R12 APPROVED; 9 crates + --features cri + MSRV 1.85.0 + rk-cel 127 + rk-scheduler 205 + rk-controller-manager 27 + rk-apiserver 35 + server-single 11 DRA/preemption/HA tests green)."
+  - "2026-12-06: release verification at d65b71df PASS in 3s with pinned kubectl v1.37.3 — resource.k8s.io/v1 discovery (4 kinds), CEL structured-parameter DRA allocation (DeviceClass + ResourceSlice + ResourceClaimTemplate -> gpu-0, claimStatuses=1), PDB-aware preemption (expendable victim evicted, minAvailable=1 protected victim preserved, nominatedNodeName set), clean SIGTERM exit 0."
 - id: rk-kubelet-advanced
   kind: crate
   title: Ephemeral containers, native sidecars, in-place resize, eviction, userns, ComposeFS
