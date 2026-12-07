@@ -784,21 +784,17 @@ async fn shutdown_teardown_unstages_all_pods_before_stopping_any_sandbox() {
 
     let op_names = h.rt.op_names();
     let ops = op_names.get(ops_before..).unwrap_or_default();
-    let unstage_a = ops
+    let unstage_all = ops
         .iter()
-        .position(|o| o == &format!("unstage_pod_mounts {uid_a}"))
-        .expect("unstage_pod_mounts pod-a");
-    let unstage_b = ops
-        .iter()
-        .position(|o| o == &format!("unstage_pod_mounts {uid_b}"))
-        .expect("unstage_pod_mounts pod-b");
+        .position(|o| o == "unstage_all_staging_mounts")
+        .expect("unstage_all_staging_mounts");
     let first_stop_sandbox = ops
         .iter()
         .position(|o| o.starts_with("stop_sandbox "))
         .expect("stop_sandbox");
     assert!(
-        unstage_a < first_stop_sandbox && unstage_b < first_stop_sandbox,
-        "all pods must be unstaged before any sandbox stops: {ops:?}"
+        unstage_all < first_stop_sandbox,
+        "staging mounts must be unstaged before any sandbox stops: {ops:?}"
     );
 }
 
@@ -809,11 +805,13 @@ async fn pod_deletion_drops_cached_volume_handles_before_teardown() {
     let mut p = pod("csi-like", vec![container("app")]);
     p.spec.volumes.push(v1::Volume {
         name: "data".to_owned(),
-        host_path: Some(v1::HostPathVolumeSource {
-            path: "/tmp".to_owned(),
-            type_: None,
-        }),
-        ..v1::Volume::default()
+        volume_source: v1::VolumeSource {
+            host_path: Some(Box::new(v1::HostPathVolumeSource {
+                path: "/tmp".to_owned(),
+                type_: None,
+            })),
+            ..v1::VolumeSource::default()
+        },
     });
     p.spec
         .containers

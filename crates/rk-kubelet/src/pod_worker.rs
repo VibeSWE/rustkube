@@ -4630,6 +4630,12 @@ impl<E: KubeletEnv> Worker<E> {
         } else if !Box::pin(self.release_container_filesystems()).await {
             ok = false;
         }
+        if !messages_final {
+            // Keep cached volume handles and mounted volumes intact until a
+            // retry reads and publishes the container's volume-backed
+            // termination message (`write_terminating_status`).
+            return false;
+        }
         // Release every cached `O_PATH` `VolumeHandle` this worker holds on
         // the pod's volume / CSI mounts BEFORE `vols.teardown(&uid)`, so CSI
         // `NodeUnpublishVolume` (`umount`) is never blocked with `EBUSY` by

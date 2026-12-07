@@ -1329,6 +1329,7 @@ struct RtState {
     race_modes: BTreeMap<String, (bool, bool, bool, bool)>,
     /// Remaining injected transient `list_sandboxes` failures.
     fail_list_sandboxes: u32,
+    fail_list_containers: u32,
     /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
     /// `check_sandbox` / `create_sandbox` (see
     /// [`FakeRuntime::reject_user_namespaces`]). Default `false`: the fake
@@ -1499,6 +1500,7 @@ impl FakeRuntime {
                     create_races: BTreeMap::new(),
                     race_modes: BTreeMap::new(),
                     fail_list_sandboxes: 0,
+                    fail_list_containers: 0,
                     reject_user_namespaces: false,
                     omit_user_namespace_in_list: false,
                     pod_resources: HashMap::new(),
@@ -1762,6 +1764,12 @@ impl FakeRuntime {
     /// observation error).
     pub fn fail_list_sandboxes(&self, n: u32) {
         lock(&self.inner.state).fail_list_sandboxes = n;
+    }
+
+    /// Fails the next `n` `list_containers` calls (a transient runtime
+    /// observation error).
+    pub fn fail_list_containers(&self, n: u32) {
+        lock(&self.inner.state).fail_list_containers = n;
     }
 
     /// Inserts a Running container out of band (another actor started it in
@@ -2401,9 +2409,9 @@ impl PodRuntime for FakeRuntime {
         ready(Ok(()))
     }
 
-    fn unstage_pod_mounts(&self, pod_uid: &str) -> impl Future<Output = Result<()>> + Send {
+    fn unstage_all_staging_mounts(&self) -> impl Future<Output = Result<()>> + Send {
         let mut st = lock(&self.inner.state);
-        RtInner::op(&mut st, format!("unstage_pod_mounts {pod_uid}"));
+        RtInner::op(&mut st, "unstage_all_staging_mounts".to_owned());
         drop(st);
         ready(Ok(()))
     }
@@ -2919,6 +2927,14 @@ impl PodRuntime for FakeRuntime {
     ) -> impl Future<Output = Result<Vec<ContainerInfo>>> + Send {
         let mut st = lock(&self.inner.state);
         st.list_calls += 1;
+        if st.fail_list_containers > 0 {
+            st.fail_list_containers -= 1;
+            drop(st);
+            return ready(Err(err(
+                ErrorKind::Runtime,
+                "injected list_containers failure",
+            )));
+        }
         let out = st
             .containers
             .values()
