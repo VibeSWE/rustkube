@@ -1073,6 +1073,7 @@ mod tests {
                 "num":{"type":"integer","enum":[1,2]},
                 "flag":{"type":"boolean","enum":[true]},
                 "nul":{"type":"string","nullable":true,"enum":["a",null]},
+                "nulNoNull":{"type":"string","nullable":true,"enum":["a","b"]},
                 "obj":{"type":"object","x-kubernetes-preserve-unknown-fields":true,"enum":[{"a":1}]}
             }}}}"#,
         )
@@ -1111,6 +1112,12 @@ mod tests {
         assert_eq!(
             detail_of(r#"{"spec":{"obj":{"a":2}}}"#).1,
             r#"Unsupported value: {"a":2}: supported values: "{\"a\":1}""#
+        );
+        // A rejected JSON `null` (nullable field, `null` not in the enum) is
+        // `json.Marshal`ed: bare `null`.
+        assert_eq!(
+            detail_of(r#"{"spec":{"nulNoNull":null}}"#).1,
+            r#"Unsupported value: null: supported values: "a", "b""#
         );
         // Strings needing escapes are `%q`-quoted.
         assert_eq!(

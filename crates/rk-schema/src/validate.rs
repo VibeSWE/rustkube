@@ -1044,11 +1044,11 @@ fn format_numeric_node(node: DynNode) -> String {
 }
 
 /// Renders a rejected value like upstream `field.Error.ErrorBody`: strings are
-/// `%q`-quoted, numbers/booleans print bare, `null` prints as `"null"`, and
-/// composite values fall back to canonical JSON.
+/// `%q`-quoted, numbers/booleans print bare, and everything else (`null`,
+/// objects, arrays) is its JSON (`json.Marshal`) — `null` prints as `null`.
 fn format_bad_value(val: ValueRef<'_>) -> String {
     match val.raw() {
-        DynNode::Null => "\"null\"".to_owned(),
+        DynNode::Null => "null".to_owned(),
         DynNode::Bool(b) => b.to_string(),
         n @ (DynNode::Int(_) | DynNode::Uint(_) | DynNode::Float(_)) => format_numeric_node(n),
         DynNode::String(_) => format!("{:?}", val.as_str().unwrap_or_default()),

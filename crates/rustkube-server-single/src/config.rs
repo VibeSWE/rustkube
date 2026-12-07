@@ -980,7 +980,8 @@ impl ServerConfig {
     ///   is not loopback-only ([`Self::is_kubeconfig_only_host`]): then the
     ///   `kubernetes` Service endpoint address
     ///   ([`Self::kubernetes_endpoint_ip`]) pods already reach the API server
-    ///   at, falling back to the bind rules below.
+    ///   at — when the listener accepts IPv4 (never for an IPv6-only `[::]`
+    ///   with `bindv6only`) — falling back to the bind rules below.
     /// * Wildcard binds (`0.0.0.0` / `[::]`): resolves the host interface IP
     ///   per upstream `ResolveBindAddress` / `ChooseHostInterface`
     ///   (`staging/src/k8s.io/apimachinery/pkg/util/net/interface.go:490`):
@@ -993,6 +994,12 @@ impl ServerConfig {
     /// * Any other specific bind IP: advertises itself.
     #[must_use]
     pub fn external_host(&self) -> String {
+        self.external_host_with(&ipv6_bindv6only)
+    }
+
+    /// [`Self::external_host`] with the host's `net.ipv6.bindv6only` probe
+    /// injected (only consulted for an IPv6 wildcard listener).
+    fn external_host_with(&self, v6_only: &dyn Fn() -> bool) -> String {
         if let Some(h) = &self.advertise_host {
             if !self.is_kubeconfig_only_host(h) {
                 if has_explicit_port(h) {
@@ -1004,8 +1011,13 @@ impl ServerConfig {
                 }
                 return h.clone();
             }
-            if let Some(ip) = self.kubernetes_endpoint_ip() {
-                return ip.to_string();
+            // The `kubernetes` endpoint is IPv4: only advertise it when the
+            // listener accepts IPv4 (an IPv4 bind, or `[::]` without
+            // `bindv6only`).
+            if listener_accepts_ipv4(self.bind_addr.ip(), v6_only) {
+                if let Some(ip) = self.kubernetes_endpoint_ip() {
+                    return ip.to_string();
+                }
             }
         }
         let bind = self.bind_addr.ip();
@@ -1016,8 +1028,8 @@ impl ServerConfig {
                 None
             };
             let v4 = choose_host_ipv4();
-            let v6_only = bind.is_ipv6() && ipv6_bindv6only();
-            return resolve_wildcard_external_host(bind, v6, v4, v6_only);
+            let v6_only_socket = bind.is_ipv6() && v6_only();
+            return resolve_wildcard_external_host(bind, v6, v4, v6_only_socket);
         }
         match bind {
             IpAddr::V4(v4) => v4.to_string(),
@@ -1473,6 +1485,15 @@ fn parse_proc_ipv6_hex(hex: &str) -> Option<Ipv6Addr> {
 /// Returns `true` when Linux `net.ipv6.bindv6only` disables IPv4 connections
 /// on a `[::]` wildcard socket.
 #[must_use]
+/// Whether a listener bound to `bind` accepts IPv4 connections: any IPv4
+/// bind, or the IPv6 wildcard on a dual-stack socket (`bindv6only` off).
+fn listener_accepts_ipv4(bind: IpAddr, v6_only: &dyn Fn() -> bool) -> bool {
+    match bind {
+        IpAddr::V4(_) => true,
+        IpAddr::V6(v6) => v6.is_unspecified() && !v6_only(),
+    }
+}
+
 fn ipv6_bindv6only() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -1937,6 +1958,38 @@ mod tests {
         assert_eq!(c.external_host(), "127.0.0.1");
         c.advertise_host = Some("localhost".to_owned());
         assert_eq!(c.external_host(), "localhost");
+
+        // `[::]` with `bindv6only=1` accepts no IPv4: an IPv4 node IP is never
+        // published; the IPv6 bind rules apply. Dual-stack `[::]` may use it.
+        c.bind_addr = "[::]:6443".parse().unwrap();
+        c.node_ip = "192.168.104.4".parse().unwrap();
+        c.advertise_host = Some("127.0.0.1".to_owned());
+        assert_eq!(
+            c.kubernetes_endpoint_ip(),
+            Some(Ipv4Addr::new(192, 168, 104, 4))
+        );
+        let v6_only_host = c.external_host_with(&|| true);
+        assert_ne!(v6_only_host, "192.168.104.4");
+        assert!(v6_only_host.parse::<Ipv4Addr>().is_err(), "{v6_only_host}");
+        assert_eq!(
+            v6_only_host,
+            resolve_wildcard_external_host(
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                choose_host_ipv6(),
+                choose_host_ipv4(),
+                true
+            )
+        );
+        assert_eq!(c.external_host_with(&|| false), "192.168.104.4");
+        // A specific IPv6 listener never takes the IPv4 endpoint either.
+        c.bind_addr = "[2001:db8::5]:6443".parse().unwrap();
+        assert_eq!(c.external_host_with(&|| false), "[2001:db8::5]");
+        let yes: &dyn Fn() -> bool = &|| true;
+        let no: &dyn Fn() -> bool = &|| false;
+        assert!(listener_accepts_ipv4("0.0.0.0".parse().unwrap(), yes));
+        assert!(!listener_accepts_ipv4("::".parse().unwrap(), yes));
+        assert!(listener_accepts_ipv4("::".parse().unwrap(), no));
+        assert!(!listener_accepts_ipv4("2001:db8::5".parse().unwrap(), no));
 
         // No usable `kubernetes` endpoint: fall back to the bind rules.
         c.bind_addr = "[::]:6443".parse().unwrap();

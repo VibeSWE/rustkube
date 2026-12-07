@@ -702,13 +702,13 @@ struct KubeletOpts {
     /// The apiserver presents its kubelet client certificate.
     client_cert: bool,
     /// Adjusts the node-proxy configuration (timeouts).
-    tune: fn(&mut NodeProxyConfig),
+    tune: fn(&mut NodeProxyConfig, &ClusterCa),
 }
 
 impl KubeletOpts {
     const DEFAULT: Self = Self {
         client_cert: true,
-        tune: |_| {},
+        tune: |_, _| {},
     };
 }
 
@@ -816,7 +816,7 @@ impl Rig {
             dial_timeout: Duration::from_secs(5),
             ..NodeProxyConfig::default()
         };
-        (opts.tune)(&mut proxy_cfg);
+        (opts.tune)(&mut proxy_cfg, &ca);
         let proxy = Arc::new(NodeProxy::new(proxy_cfg).unwrap());
         let serving = server_cert(&ca, &["localhost"], &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
         let api = ApiServer::new(Arc::clone(&pipeline))
@@ -2235,6 +2235,7 @@ async fn pod_service_and_node_proxy_strip_credentials() {
         // Front-proxy identity headers are never forwarded to a backend.
         ("x-remote-user", "mallory"),
         ("X-Remote-Group", "system:masters"),
+        ("X-Remote-Uid", "0"),
         ("X-Remote-Extra-Scopes", "everything"),
         ("x-app", "kept"),
     ];
@@ -2316,6 +2317,7 @@ async fn pod_service_and_node_proxy_strip_credentials() {
             "te",
             "x-remote-user",
             "x-remote-group",
+            "x-remote-uid",
             "x-remote-extra-scopes",
         ] {
             assert!(
@@ -2583,15 +2585,37 @@ async fn pod_proxy_rewrites_html_and_dials_unverifiable_https_pods() {
         format!(r#"<a href="{ns}/porter:{http_port}/proxy/rewriteme">test</a>"#)
     );
 
-    // Opting into verification refuses the unverifiable pod certificate.
+    // Opting into verification: a pod certificate chaining to the backend CA
+    // bundle (here the rig's CA) for the pod IP is accepted, the
+    // unverifiable one is refused before any request byte is sent.
     let strict = Rig::start_with(KubeletOpts {
-        tune: |c| c.endpoint_tls = EndpointTls::Verified,
+        tune: |c, ca| {
+            c.endpoint_tls = EndpointTls::Verified;
+            c.backend_ca = vec![CertificateDer::from(ca.cert_der().to_vec())];
+        },
         ..KubeletOpts::DEFAULT
     })
     .await;
+    let trusted = server_cert(&strict.ca, &[], &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let trusted_port = html_backend(Some(&trusted)).await;
     strict
-        .add_pod("porter", Some(NODE), &[("app", &[("tls", https_port)])])
+        .add_pod(
+            "porter",
+            Some(NODE),
+            &[("app", &[("tls", https_port), ("good", trusted_port)])],
+        )
         .await;
+    let good = format!("{ns}/https:porter:{trusted_port}/proxy");
+    let (code, _, body) = strict
+        .call(Some("admin"), "GET", &format!("{good}/"), &[], b"")
+        .await;
+    assert_eq!(
+        (code, String::from_utf8_lossy(&body).into_owned()),
+        (
+            StatusCode::OK,
+            format!(r#"<a href="{good}/rewriteme">test</a>"#)
+        )
+    );
     let (code, _, body) = strict
         .call(
             Some("admin"),
@@ -2606,6 +2630,11 @@ async fn pod_proxy_rewrites_html_and_dials_unverifiable_https_pods() {
         StatusCode::BAD_GATEWAY,
         "{}",
         String::from_utf8_lossy(&body)
+    );
+    let st = Rig::status_of(&body);
+    assert!(
+        st["message"].as_str().unwrap().contains("certificate"),
+        "{st}"
     );
 }
 
@@ -3597,7 +3626,7 @@ async fn non_reading_backend() -> (u16, Arc<AtomicUsize>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stalled_backend_upload_is_a_prompt_gateway_timeout() {
     let rig = Rig::start_with(KubeletOpts {
-        tune: |c| c.upload_idle_timeout = Duration::from_millis(200),
+        tune: |c, _| c.upload_idle_timeout = Duration::from_millis(200),
         ..KubeletOpts::DEFAULT
     })
     .await;
@@ -4050,7 +4079,7 @@ async fn chatty_non_reading_backend() -> u16 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backend_chatter_does_not_mask_a_stalled_upload() {
     let rig = Rig::start_with(KubeletOpts {
-        tune: |c| c.upload_idle_timeout = Duration::from_millis(200),
+        tune: |c, _| c.upload_idle_timeout = Duration::from_millis(200),
         ..KubeletOpts::DEFAULT
     })
     .await;

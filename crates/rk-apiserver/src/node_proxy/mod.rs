@@ -1313,15 +1313,20 @@ fn relay(
 
 /// Upstream proxy `Transport.RoundTrip`: a proxied response without a
 /// `Location` whose body is `text/html` (identity / `gzip` / `deflate`) gets
-/// its URL attributes rewritten under the proxy prefix. `HEAD` and bodiless
-/// statuses are relayed as they are.
+/// its URL attributes rewritten under the proxy prefix. `HEAD`, bodiless
+/// statuses, `206 Partial Content` (a byte range of the document) and
+/// `Cache-Control: no-transform` responses are relayed as they are.
 fn html_rewrite_of(method: &Method, resp: &Response<Incoming>) -> Option<HtmlEncoding> {
     let s = resp.status();
     if *method == Method::HEAD
         || s.is_informational()
         || s == StatusCode::NO_CONTENT
+        || s == StatusCode::PARTIAL_CONTENT
         || s == StatusCode::NOT_MODIFIED
         || resp.headers().contains_key(header::LOCATION)
+        || headers::tokens(resp.headers(), &header::CACHE_CONTROL)
+            .iter()
+            .any(|t| t == "no-transform")
     {
         return None;
     }
@@ -1335,7 +1340,7 @@ fn html_rewrite_of(method: &Method, resp: &Response<Incoming>) -> Option<HtmlEnc
 /// [`rewrite::MAX_HTML_REWRITE_BYTES`] on the wire) and answers it with its
 /// URL attributes rewritten under `prefix` (upstream `rewriteResponse`); a
 /// larger body streams through unmodified, a body that cannot be decoded is
-/// sent as received.
+/// sent as received. A rewritten body loses the backend's `ETag`.
 async fn html_response(
     resp: Response<Incoming>,
     guard: ConnGuard,
@@ -1371,7 +1376,14 @@ async fn html_response(
     let rewritten = rewrite::rewrite_body(&buf, enc, &mut |u| {
         rewrite::rewrite_url(u, authority, prefix)
     });
-    let out = rewritten.map_or_else(|| Bytes::from(buf), Bytes::from);
+    let out = match rewritten {
+        Some(body) => {
+            // The backend's validator names other bytes than the ones sent.
+            parts.headers.remove(header::ETAG);
+            Bytes::from(body)
+        }
+        None => Bytes::from(buf),
+    };
     // The new length is the body's exact size hint.
     parts.headers.remove(header::CONTENT_LENGTH);
     Ok(Response::from_parts(parts, ResBody::Full(Some(out))))

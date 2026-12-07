@@ -7,11 +7,11 @@
 //!   `Connection: Upgrade` + the validated `Upgrade` token.
 //! * The caller's API-server credentials (`Authorization`), impersonation
 //!   headers (`Impersonate-*`) and front-proxy identity headers
-//!   (`X-Remote-User`, `X-Remote-Group`, `X-Remote-Extra-*`) are consumed by
-//!   the API server (upstream `WithAuthentication` / `WithImpersonation` /
-//!   the request-header authenticator delete them) and never reach a
-//!   kubelet, pod or service — a backend trusting the front-proxy protocol
-//!   can never be handed a caller-chosen identity.
+//!   (`X-Remote-User`, `X-Remote-Uid`, `X-Remote-Group`, `X-Remote-Extra-*`)
+//!   are consumed by the API server (upstream `WithAuthentication` /
+//!   `WithImpersonation` / the request-header authenticator delete them) and
+//!   never reach a kubelet, pod or service — a backend trusting the
+//!   front-proxy protocol can never be handed a caller-chosen identity.
 //! * Browser CORS policy headers (`Access-Control-Allow-*`) of a proxied
 //!   backend never reach the client (upstream `removeCORSHeaders`): a pod
 //!   cannot widen the API server origin's CORS policy.
@@ -42,7 +42,7 @@ const HOP_BY_HOP: [&str; 10] = [
 /// Every impersonation header starts with this lower-case prefix.
 const IMPERSONATE_PREFIX: &str = "impersonate-";
 /// Front-proxy (`--requestheader-*`) identity headers (lower-case).
-const REMOTE_IDENTITY: [&str; 2] = ["x-remote-user", "x-remote-group"];
+const REMOTE_IDENTITY: [&str; 3] = ["x-remote-user", "x-remote-uid", "x-remote-group"];
 /// Front-proxy extra-attribute headers start with this lower-case prefix.
 const REMOTE_EXTRA_PREFIX: &str = "x-remote-extra-";
 
@@ -89,8 +89,8 @@ fn is_identity_header(name: &str) -> bool {
 }
 
 /// Removes the caller's API-server credentials, impersonation headers and
-/// front-proxy identity headers (`X-Remote-User`, `X-Remote-Group`,
-/// `X-Remote-Extra-*`; header names are case-insensitive).
+/// front-proxy identity headers (`X-Remote-User`, `X-Remote-Uid`,
+/// `X-Remote-Group`, `X-Remote-Extra-*`; header names are case-insensitive).
 pub fn strip_credentials(h: &mut HeaderMap) {
     h.remove(header::AUTHORIZATION);
     let identity: Vec<HeaderName> = h
@@ -261,6 +261,7 @@ mod tests {
             ("impersonate-extra-scopes", "x"),
             ("x-remote-user", "system:admin"),
             ("x-remote-group", "system:masters"),
+            ("x-remote-uid", "0"),
             ("x-remote-extra-scopes", "all"),
             ("x-remote-extra-", "empty-suffix"),
             ("x-remote-userx", "not-an-identity-header"),

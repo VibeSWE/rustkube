@@ -16,7 +16,9 @@
 //! Only the rewritten attribute values change; every other byte of the
 //! document (text, comments, raw-text elements such as `<script>`, the
 //! other attributes) is copied verbatim. A body larger than
-//! [`MAX_HTML_REWRITE_BYTES`] (wire size) is relayed unmodified.
+//! [`MAX_HTML_REWRITE_BYTES`] (wire size), or whose decoded or rewritten
+//! form exceeds four times that, is relayed unmodified; URL attributes over
+//! 64 KiB are left alone, and no other attribute is ever decoded.
 
 use std::io::{Read as _, Write as _};
 
@@ -25,8 +27,18 @@ use std::io::{Read as _, Write as _};
 pub const MAX_HTML_REWRITE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Largest decoded `text/html` document that is rewritten (bounds a
-/// compression bomb).
+/// compression bomb), and the cap on the rewritten output: a document whose
+/// rewritten form would exceed it is relayed unmodified.
 const MAX_HTML_DECODED_BYTES: usize = 4 * MAX_HTML_REWRITE_BYTES;
+
+/// Longest URL attribute value (raw bytes) that is decoded and rewritten;
+/// longer values are copied through untouched, so no allocation is ever
+/// proportional to one attribute.
+const MAX_URL_ATTR_BYTES: usize = 64 * 1024;
+
+/// Bytes after `&` searched for the `;` closing a character reference
+/// (`&#x10FFFF;` is the longest one decoded), keeping decoding linear.
+const MAX_ENTITY_BYTES: usize = 12;
 
 /// Upstream `atomsToAttrs`: the URL-valued attributes of each element.
 const URL_ATTRS: [(&str, &[&str]); 25] = [
@@ -157,7 +169,7 @@ pub fn rewrite_body(
     let html: &[u8] = match encoding {
         HtmlEncoding::Identity => body,
         HtmlEncoding::Gzip => {
-            decoded = read_bounded(flate2::read::GzDecoder::new(body))?;
+            decoded = read_bounded(flate2::read::MultiGzDecoder::new(body))?;
             &decoded
         }
         HtmlEncoding::Deflate => {
@@ -165,7 +177,7 @@ pub fn rewrite_body(
             &decoded
         }
     };
-    let rewritten = rewrite_html(html, rewrite)?;
+    let rewritten = rewrite_html_capped(html, MAX_HTML_DECODED_BYTES, rewrite)?;
     match encoding {
         HtmlEncoding::Identity => Some(rewritten),
         HtmlEncoding::Gzip => {
@@ -190,14 +202,24 @@ fn read_bounded(r: impl std::io::Read) -> Option<Vec<u8>> {
 }
 
 /// Rewrites the URL attributes of every start tag of `html` (upstream
-/// `rewriteHTML`). `None` when no attribute changed.
+/// `rewriteHTML`). `None` when no attribute changed, or when the rewritten
+/// document would exceed [`MAX_HTML_DECODED_BYTES`] (relay it unmodified).
 #[must_use]
 pub fn rewrite_html(
     html: &[u8],
     rewrite: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Option<Vec<u8>> {
+    rewrite_html_capped(html, MAX_HTML_DECODED_BYTES, rewrite)
+}
+
+/// [`rewrite_html`] with an explicit output cap (`None` once exceeded).
+fn rewrite_html_capped(
+    html: &[u8],
+    cap: usize,
+    rewrite: &mut dyn FnMut(&str) -> Option<String>,
+) -> Option<Vec<u8>> {
     let n = html.len();
-    let mut out = Splicer::default();
+    let mut out = Splicer::new(cap);
     let mut i = 0_usize;
     while let Some(off) = html
         .get(i..)
@@ -216,8 +238,10 @@ pub fn rewrite_html(
             // Processing instructions and end tags carry no URL attribute.
             Some(b'?' | b'/') => find(html, i + 2, b">").map_or(n, |e| e + 1),
             Some(c) if c.is_ascii_alphabetic() => {
-                let tag = parse_start_tag(html, i + 1);
-                rewrite_tag(html, &tag, rewrite, &mut out);
+                let tag = rewrite_start_tag(html, i + 1, rewrite, &mut out);
+                if out.overflowed {
+                    return None;
+                }
                 content_start(html, &tag)
             }
             _ => i + 1,
@@ -226,53 +250,200 @@ pub fn rewrite_html(
     out.finish(html)
 }
 
-/// Rewrites the URL attributes of one start tag into `out`.
-fn rewrite_tag(
+/// A parsed start tag (ranges into the document; nothing is allocated).
+#[derive(Debug)]
+struct StartTag {
+    /// Element name range.
+    name: (usize, usize),
+    self_closing: bool,
+    /// Index after the closing `>` (or the end of input).
+    end: usize,
+}
+
+/// One step of attribute parsing.
+enum Step {
+    /// The tag ends: `end` is after its `>` (or the end of input).
+    End { end: usize, self_closing: bool },
+    /// A token without a value (a bare attribute name, a lone `/`): resume
+    /// at the index.
+    Skip(usize),
+    /// `key=value`: the key and value ranges and the value token `span`
+    /// (quotes included) a rewrite replaces; resume at `span.1`.
+    Attr {
+        key: (usize, usize),
+        value: (usize, usize),
+        span: (usize, usize),
+    },
+}
+
+/// Parses the start tag whose name begins at `i` (just after `<`), like the
+/// Go tokenizer, rewriting its URL attributes into `out` as they are met:
+/// only the attributes of the upstream table are ever decoded, every other
+/// one is skipped without allocating.
+fn rewrite_start_tag(
     html: &[u8],
-    tag: &StartTag,
+    i: usize,
+    rewrite: &mut dyn FnMut(&str) -> Option<String>,
+    out: &mut Splicer,
+) -> StartTag {
+    let name_end = scan(html, i, |b| !is_space(b) && b != b'/' && b != b'>');
+    let url_attrs = html.get(i..name_end).and_then(url_attrs_of);
+    let mut at = name_end;
+    loop {
+        match next_attr(html, at) {
+            Step::End { end, self_closing } => {
+                return StartTag {
+                    name: (i, name_end),
+                    self_closing,
+                    end,
+                };
+            }
+            Step::Skip(next) => at = next,
+            Step::Attr { key, value, span } => {
+                at = span.1;
+                let wanted = url_attrs.is_some_and(|attrs| {
+                    html.get(key.0..key.1)
+                        .is_some_and(|k| attrs.iter().any(|a| k.eq_ignore_ascii_case(a.as_bytes())))
+                });
+                if wanted && !out.overflowed {
+                    rewrite_value(html, value, span, rewrite, out);
+                }
+            }
+        }
+    }
+}
+
+/// The next attribute token at or after `i`: attribute names run to
+/// whitespace, `/`, `=` or `>` (a leading `=` belongs to the name).
+fn next_attr(html: &[u8], i: usize) -> Step {
+    let i = scan(html, i, is_space);
+    match html.get(i) {
+        None => {
+            return Step::End {
+                end: html.len(),
+                self_closing: false,
+            };
+        }
+        Some(b'>') => {
+            return Step::End {
+                end: i + 1,
+                self_closing: false,
+            };
+        }
+        Some(b'/') => {
+            return if html.get(i + 1) == Some(&b'>') {
+                Step::End {
+                    end: i + 2,
+                    self_closing: true,
+                }
+            } else {
+                Step::Skip(i + 1)
+            };
+        }
+        Some(_) => {}
+    }
+    let key_end = scan(html, i + 1, |b| {
+        !is_space(b) && b != b'/' && b != b'=' && b != b'>'
+    });
+    let eq = scan(html, key_end, is_space);
+    if html.get(eq) != Some(&b'=') {
+        return Step::Skip(eq);
+    }
+    let span_start = scan(html, eq + 1, is_space);
+    let (value, span_end) = parse_value(html, span_start);
+    Step::Attr {
+        key: (i, key_end),
+        value,
+        span: (span_start, span_end),
+    }
+}
+
+/// Decodes and rewrites one URL attribute value (at most
+/// [`MAX_URL_ATTR_BYTES`]; longer ones are left alone).
+fn rewrite_value(
+    html: &[u8],
+    value: (usize, usize),
+    span: (usize, usize),
     rewrite: &mut dyn FnMut(&str) -> Option<String>,
     out: &mut Splicer,
 ) {
-    for a in &tag.attrs {
-        if !is_url_attr(&tag.name, &a.name) {
-            continue;
-        }
-        let raw = html
-            .get(a.value.0..a.value.1)
-            .and_then(|r| core::str::from_utf8(r).ok());
-        if let Some(new) = raw.and_then(|r| rewrite(&unescape(r))) {
-            out.replace(html, a.span, &new);
-        }
+    let Some(raw) = html
+        .get(value.0..value.1)
+        .filter(|r| r.len() <= MAX_URL_ATTR_BYTES)
+    else {
+        return;
+    };
+    let Ok(raw) = core::str::from_utf8(raw) else {
+        return;
+    };
+    if let Some(new) = rewrite(&unescape(raw)) {
+        out.replace(html, span, &new);
     }
+}
+
+/// The URL attributes of element `name` (ASCII case-insensitive).
+fn url_attrs_of(name: &[u8]) -> Option<&'static [&'static str]> {
+    URL_ATTRS
+        .iter()
+        .find(|(t, _)| name.eq_ignore_ascii_case(t.as_bytes()))
+        .map(|(_, attrs)| *attrs)
 }
 
 /// Where tokenizing resumes after `tag`: past the content of a raw-text
 /// element (to its end tag), else right after the tag.
 fn content_start(html: &[u8], tag: &StartTag) -> usize {
-    if tag.self_closing || !RAW_TEXT.contains(&tag.name.as_str()) {
+    let name = html.get(tag.name.0..tag.name.1).unwrap_or_default();
+    if tag.self_closing
+        || !RAW_TEXT
+            .iter()
+            .any(|t| name.eq_ignore_ascii_case(t.as_bytes()))
+    {
         tag.end
-    } else if tag.name == "plaintext" {
+    } else if name.eq_ignore_ascii_case(b"plaintext") {
         html.len()
     } else {
-        raw_text_end(html, tag.end, &tag.name)
+        raw_text_end(html, tag.end, name)
     }
 }
 
-/// Copies untouched input through and splices rewritten attribute values.
-#[derive(Default)]
+/// Copies untouched input through and splices rewritten attribute values,
+/// never growing past `cap` bytes.
 struct Splicer {
     out: Vec<u8>,
     /// Bytes of the input before `copied` are already in `out`.
     copied: usize,
     changed: bool,
+    cap: usize,
+    /// The output would exceed `cap`: the document is relayed unmodified.
+    overflowed: bool,
 }
 
 impl Splicer {
+    const fn new(cap: usize) -> Self {
+        Self {
+            out: Vec::new(),
+            copied: 0,
+            changed: false,
+            cap,
+            overflowed: false,
+        }
+    }
+
     /// Replaces the value token `span` (quotes included) of `html` with the
     /// double-quoted, escaped `value`.
     fn replace(&mut self, html: &[u8], span: (usize, usize), value: &str) {
-        self.out
-            .extend_from_slice(html.get(self.copied..span.0).unwrap_or_default());
+        let gap = html.get(self.copied..span.0).unwrap_or_default();
+        let need = self
+            .out
+            .len()
+            .saturating_add(gap.len())
+            .saturating_add(escaped_len(value))
+            .saturating_add(2);
+        if self.overflowed || need > self.cap {
+            self.overflowed = true;
+            return;
+        }
+        self.out.extend_from_slice(gap);
         self.out.push(b'"');
         escape_into(value, &mut self.out);
         self.out.push(b'"');
@@ -281,20 +452,14 @@ impl Splicer {
     }
 
     fn finish(mut self, html: &[u8]) -> Option<Vec<u8>> {
-        if !self.changed {
+        let rest = html.get(self.copied..).unwrap_or_default();
+        if !self.changed || self.overflowed || self.out.len().saturating_add(rest.len()) > self.cap
+        {
             return None;
         }
-        self.out
-            .extend_from_slice(html.get(self.copied..).unwrap_or_default());
+        self.out.extend_from_slice(rest);
         Some(self.out)
     }
-}
-
-fn is_url_attr(tag: &str, attr: &str) -> bool {
-    URL_ATTRS
-        .iter()
-        .find(|(t, _)| *t == tag)
-        .is_some_and(|(_, attrs)| attrs.contains(&attr))
 }
 
 /// First index `>= from` where `needle` starts.
@@ -307,14 +472,14 @@ fn find(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 
 /// Index of the `<` of the end tag closing raw-text element `name` (ASCII
 /// case-insensitive `</name` followed by whitespace, `/` or `>`), or the end.
-fn raw_text_end(html: &[u8], from: usize, name: &str) -> usize {
+fn raw_text_end(html: &[u8], from: usize, name: &[u8]) -> usize {
     let mut i = from;
     while let Some(p) = find(html, i, b"</") {
         let after = p + 2;
         let end = after + name.len();
         let matches = html
             .get(after..end)
-            .is_some_and(|t| t.eq_ignore_ascii_case(name.as_bytes()));
+            .is_some_and(|t| t.eq_ignore_ascii_case(name));
         let delimited = html
             .get(end)
             .is_none_or(|&b| is_space(b) || b == b'/' || b == b'>');
@@ -338,77 +503,6 @@ fn scan(html: &[u8], mut i: usize, keep: impl Fn(u8) -> bool) -> usize {
     i
 }
 
-#[derive(Debug)]
-struct Attr {
-    /// Lower-cased name.
-    name: String,
-    /// The raw value text (inside the quotes, if any).
-    value: (usize, usize),
-    /// The whole value token (quotes included) that a rewrite replaces.
-    span: (usize, usize),
-}
-
-#[derive(Debug)]
-struct StartTag {
-    /// Lower-cased element name.
-    name: String,
-    /// Attributes that carry a value (`name=value`).
-    attrs: Vec<Attr>,
-    self_closing: bool,
-    /// Index after the closing `>` (or the end of input).
-    end: usize,
-}
-
-/// Parses the start tag whose name begins at `i` (just after `<`), like the
-/// Go tokenizer: the name runs to whitespace, `/` or `>`; attribute names to
-/// whitespace, `/`, `=` or `>` (a leading `=` belongs to the name).
-fn parse_start_tag(html: &[u8], i: usize) -> StartTag {
-    let name_end = scan(html, i, |b| !is_space(b) && b != b'/' && b != b'>');
-    let mut tag = StartTag {
-        name: lower(html.get(i..name_end).unwrap_or_default()),
-        attrs: Vec::new(),
-        self_closing: false,
-        end: html.len(),
-    };
-    let mut i = name_end;
-    loop {
-        i = scan(html, i, is_space);
-        match html.get(i) {
-            None => return tag,
-            Some(b'>') => {
-                tag.end = i + 1;
-                return tag;
-            }
-            Some(b'/') => {
-                i += 1;
-                if html.get(i) == Some(&b'>') {
-                    tag.self_closing = true;
-                    tag.end = i + 1;
-                    return tag;
-                }
-                continue;
-            }
-            Some(_) => {}
-        }
-        let key_end = scan(html, i + 1, |b| {
-            !is_space(b) && b != b'/' && b != b'=' && b != b'>'
-        });
-        let name = lower(html.get(i..key_end).unwrap_or_default());
-        i = scan(html, key_end, is_space);
-        if html.get(i) != Some(&b'=') {
-            continue;
-        }
-        let span_start = scan(html, i + 1, is_space);
-        let (value, span_end) = parse_value(html, span_start);
-        i = span_end;
-        tag.attrs.push(Attr {
-            name,
-            value,
-            span: (span_start, span_end),
-        });
-    }
-}
-
 /// An attribute value starting at `i`: `"…"`, `'…'` (an unterminated quote
 /// runs to the end) or unquoted up to whitespace or `>`. Returns the value
 /// range and the index after the value token.
@@ -430,10 +524,6 @@ fn parse_value(html: &[u8], i: usize) -> ((usize, usize), usize) {
     }
 }
 
-fn lower(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).to_ascii_lowercase()
-}
-
 /// Decodes the character references an attribute value commonly carries
 /// (`&amp;` `&lt;` `&gt;` `&quot;` `&apos;` and numeric ones); any other `&`
 /// sequence is kept literally.
@@ -446,7 +536,13 @@ fn unescape(s: &str) -> String {
     while let Some(p) = rest.find('&') {
         out.push_str(rest.get(..p).unwrap_or_default());
         let tail = rest.get(p..).unwrap_or_default();
-        let semi = tail.find(';').filter(|&e| e <= 12);
+        // Only the next `MAX_ENTITY_BYTES` bytes are searched: `&` runs without
+        // `;` stay linear.
+        let semi = tail
+            .as_bytes()
+            .iter()
+            .take(MAX_ENTITY_BYTES + 1)
+            .position(|&b| b == b';');
         let decoded = semi.and_then(|e| {
             let ent = tail.get(1..e)?;
             let c = match ent {
@@ -479,6 +575,17 @@ fn unescape(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Length of [`escape_into`]'s output for `s`.
+fn escaped_len(s: &str) -> usize {
+    s.bytes()
+        .map(|b| match b {
+            b'&' | b'\'' | b'"' | b'\r' => 5,
+            b'<' | b'>' => 4,
+            _ => 1,
+        })
+        .sum()
 }
 
 /// Go `html.escape` of an attribute value (`&`, `'`, `<`, `>`, `"`, `\r`).
@@ -588,6 +695,71 @@ mod tests {
             let out = rw(bad);
             assert!(out.len() >= bad.len(), "{bad:?} -> {out:?}");
         }
+    }
+
+    /// Attributes are handled one at a time: a tag with a huge non-URL
+    /// attribute and thousands of other attributes still gets its URL
+    /// attribute rewritten (and only it), and a URL attribute larger than
+    /// [`MAX_URL_ATTR_BYTES`] is copied through untouched.
+    #[test]
+    fn huge_and_numerous_attributes_are_bounded() {
+        let big = "x".repeat(4 * 1024 * 1024);
+        let many = " data-k=v".repeat(20_000);
+        let html = format!(r#"<a data-big="{big}"{many} href="/r">t</a>"#);
+        assert_eq!(
+            rw(&html),
+            format!(r#"<a data-big="{big}"{many} href="{PREFIX}/r">t</a>"#)
+        );
+
+        let huge_url = format!("/{}", "u".repeat(MAX_URL_ATTR_BYTES));
+        let mut calls = 0_usize;
+        let html = format!(r#"<a href="{huge_url}">t</a><img src="/i.png">"#);
+        let out = rewrite_html(html.as_bytes(), &mut |u| {
+            calls += 1;
+            rewrite_url(u, BACKEND, PREFIX)
+        })
+        .unwrap();
+        assert_eq!(calls, 1, "the oversized URL is never decoded");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(r#"<a href="{huge_url}">t</a><img src="{PREFIX}/i.png">"#)
+        );
+    }
+
+    /// Rewrites grow the document; past the output cap it is relayed
+    /// unmodified instead.
+    #[test]
+    fn output_expansion_past_the_cap_falls_back() {
+        let html = "<a href=/x>".repeat(1000);
+        let grown =
+            rewrite_html(html.as_bytes(), &mut |u| rewrite_url(u, BACKEND, PREFIX)).unwrap();
+        assert!(grown.len() > html.len() * 5);
+        let rw_capped = |cap: usize| {
+            rewrite_html_capped(html.as_bytes(), cap, &mut |u| {
+                rewrite_url(u, BACKEND, PREFIX)
+            })
+        };
+        assert!(rw_capped(html.len() * 2).is_none());
+        assert!(
+            rw_capped(grown.len() - 1).is_none(),
+            "the tail is capped too"
+        );
+        assert_eq!(rw_capped(grown.len()).unwrap(), grown);
+    }
+
+    /// `&` runs without `;` decode in linear time.
+    #[test]
+    fn entity_decoding_is_linear() {
+        let amps = "&".repeat(1_000_000);
+        assert_eq!(unescape(&amps), amps);
+        let mixed = "&amp&;&#;&#x;&#99999999999;&lt;".repeat(50_000);
+        let out = unescape(&mixed);
+        assert!(out.ends_with("&amp&;&#;&#x;&#99999999999;<"));
+        let html = format!(r#"<a href="/{}">t</a>"#, "&".repeat(60_000));
+        assert_eq!(
+            rw(&html),
+            format!(r#"<a href="{PREFIX}/{}">t</a>"#, "&amp;".repeat(60_000))
+        );
     }
 
     #[test]
