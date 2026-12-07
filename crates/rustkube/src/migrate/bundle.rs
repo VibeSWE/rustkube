@@ -104,9 +104,11 @@ fn builtin(api_version: &str, kind: &str) -> Option<&'static ResourceDef> {
     registry::served(true, true, true)
         .find(|d| d.kind == kind && d.api_version() == api_version)
         .or_else(|| {
+            // Route non-v1 DRA items to their storage prefix so `plan` rejects
+            // them with the actionable v1-rewrite message.
             registry::DRA
                 .into_iter()
-                .find(|d| d.kind == kind && super::dra::supports_version(d.id, api_version))
+                .find(|d| d.kind == kind && super::dra::is_non_v1_dra_version(api_version))
         })
 }
 

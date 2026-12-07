@@ -2460,7 +2460,6 @@ dependencies = [
  "rk-api-core",
  "rk-api-discovery",
  "rk-api-meta",
- "rk-api-resource",
  "rk-apiserver",
  "rk-authn",
  "rk-client-api",

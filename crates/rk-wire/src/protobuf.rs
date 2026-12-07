@@ -33,7 +33,7 @@ use rk_api_meta::{WellKnownMut, WellKnownRef};
 
 use crate::error::{WireError, WireErrorKind, err, err_limit};
 use crate::json::{Budget, DecodeOptions, no_schema};
-use crate::media::MetaVersion;
+use crate::media::{FieldValidation, MetaVersion};
 use crate::partial::partial_list_tags;
 
 /// The 4-byte prefix of every protobuf-encoded Kubernetes object.
@@ -678,6 +678,10 @@ pub(crate) struct PbReader<'a> {
     msg: &'static str,
     depth: u16,
     max_depth: u16,
+    /// When `true` (`FieldValidation::Strict`), unknown protobuf field tags
+    /// fail decoding with [`WireErrorKind::StrictDecoding`] instead of being
+    /// skipped.
+    strict: bool,
     /// Element / memory amplification budget ([`DecodeOptions::max_elements`],
     /// [`DecodeOptions::max_decoded_bytes`]).
     budget: Budget,
@@ -692,6 +696,7 @@ impl<'a> PbReader<'a> {
             msg: "",
             depth: 0,
             max_depth: opts.max_depth.min(crate::json::MAX_DEPTH_LIMIT),
+            strict: opts.validation == FieldValidation::Strict,
             budget: Budget::new(opts),
             err: None,
         }
@@ -740,6 +745,18 @@ impl<'a> PbReader<'a> {
     fn wrong(&mut self) {
         let e = wrong_wire_type(self.msg, self.desc, self.val);
         self.fail(e);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unknown_tag(&mut self, tag: u32) {
+        self.fail(err(
+            WireErrorKind::StrictDecoding,
+            format!(
+                "strict protobuf decoding error: unknown field tag {tag} in {}",
+                self.msg
+            ),
+        ));
     }
 
     fn varint(&mut self) -> Option<u64> {
@@ -810,6 +827,9 @@ fn read_field<'a, M: Message>(
     val: WireVal<'a>,
 ) {
     let Some(idx) = schema.field_for_tag(tag) else {
+        if r.strict {
+            r.unknown_tag(tag);
+        }
         return;
     };
     let (Some(desc), Ok(idx)) = (schema.fields.get(idx).copied(), u8::try_from(idx)) else {
@@ -880,7 +900,11 @@ impl<'a> PbReader<'a> {
         while i < b.len() && self.ok() {
             match next_field(b, &mut i) {
                 Ok((1, val)) => self.push_elem(val, v),
-                Ok(_) => {}
+                Ok((tag, _)) => {
+                    if self.strict {
+                        self.unknown_tag(tag);
+                    }
+                }
                 Err(what) => self.fail(pb_err(what)),
             }
         }
@@ -905,7 +929,11 @@ impl<'a> PbReader<'a> {
                     self.val = val;
                     item.accept_mut(self);
                 }
-                Ok(_) => {}
+                Ok((tag, _)) => {
+                    if self.strict {
+                        self.unknown_tag(tag);
+                    }
+                }
                 Err(what) => self.fail(pb_err(what)),
             }
         }

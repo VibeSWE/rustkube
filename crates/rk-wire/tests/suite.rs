@@ -7235,3 +7235,36 @@ fn k3s_corpus_roundtrip_from_env() {
         report.format_summary()
     );
 }
+
+#[test]
+fn strict_protobuf_rejects_unknown_field_tag_while_default_skips_it() {
+    let cm = ConfigMap {
+        type_meta: ConfigMap::type_meta(),
+        metadata: ObjectMeta {
+            name: "strict-pb".into(),
+            namespace: "default".into(),
+            ..ObjectMeta::default()
+        },
+        ..ConfigMap::default()
+    };
+    let mut pb = Vec::new();
+    rk_wire::encode_protobuf(&cm, &mut pb).unwrap();
+    let u = rk_wire::parse_unknown(&pb).unwrap();
+    // Append unknown field tag 99 (varint = 1): key = (99 << 3) | 0 = 792 = [0x98, 0x06], val = 0x01.
+    let mut body = u.raw.to_vec();
+    body.extend_from_slice(&[0x98, 0x06, 0x01]);
+
+    // Default (`FieldValidation::Warn`) skips unknown protobuf tags.
+    let decoded: ConfigMap =
+        rk_wire::protobuf::decode_protobuf_body(&body, &DecodeOptions::default()).unwrap();
+    assert_eq!(decoded.metadata.name, "strict-pb");
+
+    // `FieldValidation::Strict` fails closed with `StrictDecoding` naming tag 99.
+    let strict = DecodeOptions::with_validation(FieldValidation::Strict);
+    let err = rk_wire::protobuf::decode_protobuf_body::<ConfigMap>(&body, &strict).unwrap_err();
+    assert_eq!(err.kind(), WireErrorKind::StrictDecoding, "{err}");
+    assert!(
+        err.to_string().contains("unknown field tag 99"),
+        "expected unknown tag 99 in error, got: {err}"
+    );
+}

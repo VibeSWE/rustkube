@@ -35,9 +35,8 @@
 //!
 //! Keys that are not portable are **skipped** with a reason (Events and other
 //! lease-bound keys, allocator state, server-owned `default/kubernetes`, the exact
-//! etcd health probe key, built-in resources this build does not serve, K3s
-//! bootstrap data); anything else that cannot be imported faithfully is a
-//! **reject**.
+//! etcd health probe key, K3s bootstrap data); every other key not owned by a
+//! served built-in kind or an imported CRD fails closed as a **reject**.
 
 use std::collections::BTreeMap;
 
@@ -216,19 +215,7 @@ fn static_skip(key: &str) -> Option<&'static str> {
 /// as `autoscaling/v1` and `autoscaling/v2` `HorizontalPodAutoscaler`) dispatch
 /// to the matching served [`ResourceDef`].
 fn stored_api_version(raw: &[u8]) -> Option<String> {
-    if raw.starts_with(b"k8s\0") {
-        let u = rk_wire::parse_unknown(raw).ok()?;
-        return (!u.api_version.is_empty()).then(|| u.api_version.to_owned());
-    }
-    if raw.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
-        let doc: Value = serde_json::from_slice(raw).ok()?;
-        return doc
-            .get("apiVersion")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-    }
-    None
+    super::dra::probe_api_version(raw)
 }
 
 /// The built-in resource of an upstream key (longest prefix across every
@@ -346,20 +333,21 @@ fn decode_typed_with<K: ApiKind>(raw: &[u8], opts: &DecodeOptions) -> Result<(K,
     ))
 }
 
-/// Decodes a `resource.k8s.io` DRA built-in value: converts upstream `v1beta2`,
-/// `v1beta1`, and `v1alpha3` (`DeviceTaintRule`) storage envelopes (protobuf or
-/// JSON) to `v1`, and decodes JSON strictly ([`FieldValidation::Strict`]) so
-/// unknown fields fail closed rather than being silently dropped.
-fn decode_dra<K: ApiKind>(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
+/// Decodes a `resource.k8s.io/v1` DRA built-in value strictly:
+/// * Any non-`v1` envelope (`v1beta1`, `v1beta2`, `v1alpha3`, etc.) fails
+///   closed with an actionable rewrite message naming `key` and its version.
+/// * Any unknown protobuf tag or unknown JSON field fails closed via
+///   [`FieldValidation::Strict`].
+/// * Opaque driver `parameters` (`RawExtension`) stay raw bytes (no
+///   `serde_json::Value` round-trip).
+fn decode_dra<K: ApiKind>(key: &str, raw: &[u8]) -> Result<Decoded, String> {
+    super::dra::reject_if_non_v1(key, K::DEF.resource, raw)?;
     let opts = super::dra::strict_opts();
-    match super::dra::as_v1_json(id, raw)? {
-        Some(v1) => decode_typed_with::<K>(&v1, &opts).map(|(_, d)| d),
-        None => decode_typed_with::<K>(raw, &opts).map(|(_, d)| d),
-    }
+    decode_typed_with::<K>(raw, &opts).map(|(_, d)| d)
 }
 
 /// Decodes a built-in value with the served kind's own storage codec.
-fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
+fn decode_builtin(id: ResourceId, key: &str, raw: &[u8]) -> Result<Decoded, String> {
     macro_rules! go {
         ($t:ty) => {
             decode_typed::<$t>(raw).map(|(_, d)| d)
@@ -423,11 +411,11 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         ResourceId::MutatingAdmissionPolicyBindings => go!(MutatingAdmissionPolicyBinding),
         ResourceId::CustomResourceDefinitions => go!(CustomResourceDefinition),
         ResourceId::ApiServices => go!(APIService),
-        ResourceId::DeviceClasses => decode_dra::<DeviceClass>(id, raw),
-        ResourceId::ResourceClaims => decode_dra::<ResourceClaim>(id, raw),
-        ResourceId::ResourceClaimTemplates => decode_dra::<ResourceClaimTemplate>(id, raw),
-        ResourceId::ResourceSlices => decode_dra::<ResourceSlice>(id, raw),
-        ResourceId::DeviceTaintRules => decode_dra::<DeviceTaintRule>(id, raw),
+        ResourceId::DeviceClasses => decode_dra::<DeviceClass>(key, raw),
+        ResourceId::ResourceClaims => decode_dra::<ResourceClaim>(key, raw),
+        ResourceId::ResourceClaimTemplates => decode_dra::<ResourceClaimTemplate>(key, raw),
+        ResourceId::ResourceSlices => decode_dra::<ResourceSlice>(key, raw),
+        ResourceId::DeviceTaintRules => decode_dra::<DeviceTaintRule>(key, raw),
         ResourceId::StorageVersionMigrations => go!(StorageVersionMigration),
         ResourceId::FlowSchemas => go!(FlowSchema),
         ResourceId::PriorityLevelConfigurations => go!(PriorityLevelConfiguration),
@@ -544,7 +532,7 @@ impl Planner {
         let rest = key.get(def.prefix.len()..).unwrap_or_default();
         let (ns, name) = split_rest(rest, def.namespaced)?;
         let (c, m, v) = map_revs(kv, self.offset)?;
-        let d = decode_builtin(def.id, &kv.value)?;
+        let d = decode_builtin(def.id, key, &kv.value)?;
         check_meta(&d.meta, ns, name)?;
         if def.id == ResourceId::Services {
             self.reserve(&d.value, c, m)?;
@@ -659,29 +647,12 @@ impl Planner {
         match self.custom(kv, key) {
             Some(Ok(())) => {}
             Some(Err(e)) => self.reject(key, e),
-            None => match unserved_upstream(key) {
-                Some(seg) => self.report.skipped.push(Item {
-                    key: key.to_owned(),
-                    reason: format!(
-                        "built-in resource `{seg}` is not served by this RustKube build"
-                    ),
-                }),
-                None => self.reject(
-                    key,
-                    "no served resource or imported CustomResourceDefinition owns this key",
-                ),
-            },
+            None => self.reject(
+                key,
+                "no served resource or imported CustomResourceDefinition owns this key",
+            ),
         }
     }
-}
-
-/// The first key segment when it names an upstream built-in resource or group.
-fn unserved_upstream(key: &str) -> Option<&str> {
-    let seg = key.strip_prefix("/registry/")?.split('/').next()?;
-    rk_crd::reserved::UPSTREAM
-        .iter()
-        .any(|b| b.plural == seg || (!b.group.is_empty() && b.group == seg))
-        .then_some(seg)
 }
 
 /// Plans the import of `src`.

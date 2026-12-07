@@ -22,7 +22,6 @@ ring = "0.17"
 rk-api-autoscaling.workspace = true
 rk-api-certificates.workspace = true
 rk-api-meta.workspace = true
-rk-api-resource.workspace = true
 rk-apiserver.workspace = true
 rk-authn.workspace = true
 rk-client-api.workspace = true

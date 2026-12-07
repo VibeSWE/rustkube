@@ -39,7 +39,7 @@ pub mod write;
 
 /// `rustkube migrate --help`.
 pub const USAGE: &str = "\
-usage: rustkube migrate import-snapshot <SOURCE> --data-dir DIR [flags]
+usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
 
   Imports a cluster snapshot into a fresh rustkube-server-single data dir
   (<DIR>/store), then start the server with `--data-dir DIR`.
@@ -54,11 +54,15 @@ usage: rustkube migrate import-snapshot <SOURCE> --data-dir DIR [flags]
   validated (built-ins with the API server's storage codecs, custom resources against
   their CRD's structural schema). uids, labels, specs and statuses are preserved;
   revisions keep their order (resourceVersion = 1000000000000 + source revision).
-  Events, lease-bound keys, allocator state, the server-owned default/kubernetes
-  objects and built-in resources this build does not serve are skipped (listed).
+  Events, lease-bound keys, allocator state and server-owned default/kubernetes
+  objects are skipped (listed); unrecognized or unserved keys fail closed (exit 6).
 
       --data-dir DIR            target data dir: absent or empty unless --force
+                                (optional when --precheck is set)
       --format F                auto (default) | etcd | sqlite | bundle
+      --precheck                read and validate the snapshot, print per-kind counts
+                                plus every skipped/rejected key with its reason, and
+                                write nothing (exit 0 if clean, 6 if any key fails)
       --dry-run                 read, validate and report (incl. the checkpoint SHA-256);
                                 write nothing
       --force                   replace the store of a non-empty DIR (the previous one
@@ -72,9 +76,18 @@ exit codes: 0 ok, 1 I/O, 2 usage, 3 corrupt source, 4 refused, 5 unsupported,
             6 rejected keys (see the report)
 ";
 
+/// `--precheck`: read-only snapshot compatibility precheck flag for
+/// `rustkube migrate import-snapshot`. Reads and validates every key in the
+/// source snapshot, lists per-kind counts plus every skipped or rejected key
+/// with its reason (beta DRA encoding, unknown kind, unknown field/tag, orphan
+/// CR, ...), writes nothing (no checkpoint, no store dir), and exits 0 if the
+/// import would succeed or 6 if any keys would fail.
+pub const FLAG_PRECHECK: &str = "--precheck";
+
 const IMPORT: Spec = &[
     ("--data-dir", &[], true),
     ("--format", &[], true),
+    (FLAG_PRECHECK, &[], false),
     ("--dry-run", &[], false),
     ("--force", &[], false),
     ("--skip-rejects", &[], false),
@@ -180,8 +193,12 @@ pub struct Outcome {
 pub struct Options {
     /// Forced source format.
     pub format: Option<source::Format>,
-    /// Validate and report only.
+    /// Validate and report only (write nothing).
     pub dry_run: bool,
+    /// Read-only precheck (`--precheck`): validate every key, report per-kind
+    /// counts plus every skipped/rejected key with its reason, write nothing
+    /// (no checkpoint, no store dir), and exit 0 if clean or 6 if any key fails.
+    pub precheck: bool,
     /// Replace a non-empty data dir's store.
     pub force: bool,
     /// Import despite rejects.
@@ -190,7 +207,8 @@ pub struct Options {
     pub allow_volatile: bool,
 }
 
-/// Reads, plans and (unless `dry_run`) installs `source_path` into `data_dir`.
+/// Reads, plans and (unless `dry_run` or `precheck`) installs `source_path` into
+/// `data_dir`.
 ///
 /// Rejected keys fail the import ([`ErrorKind::Rejected`]) unless `skip_rejects`;
 /// the returned outcome still carries the full report.
@@ -219,7 +237,7 @@ pub fn import(
         );
         return Err((e, Some(Box::new(outcome))));
     }
-    if !opts.dry_run {
+    if !opts.dry_run && !opts.precheck {
         match write::install(data_dir, &outcome.encoded, opts.force, opts.allow_volatile) {
             Ok(w) => outcome.written = Some(w),
             Err(e) => return Err((e, Some(Box::new(outcome)))),
@@ -263,9 +281,15 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         }
     };
     let file = p.file.clone().unwrap_or_default();
+    let ctx = OutputCtx {
+        file: &file,
+        data_dir: &data_dir,
+        as_json: p.json,
+        precheck: opts.precheck,
+    };
     let code = match import(&file, &data_dir, opts) {
-        Ok(o) => print_outcome(out, &file, &data_dir, &o, None, p.json).map(|()| 0),
-        Err((e, Some(o))) => print_outcome(out, &file, &data_dir, &o, Some(&e), p.json)
+        Ok(o) => print_outcome(out, &ctx, &o, None).map(|()| 0),
+        Err((e, Some(o))) => print_outcome(out, &ctx, &o, Some(&e))
             .and_then(|()| print_error(out, err, &e, p.json, true))
             .map(|()| e.kind().exit_code()),
         Err((e, None)) => print_error(out, err, &e, p.json, false).map(|()| e.kind().exit_code()),
@@ -274,20 +298,25 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
 }
 
 fn options(p: &Parsed) -> Result<(Options, PathBuf), String> {
-    let data_dir = p
-        .get("--data-dir")
-        .map(PathBuf::from)
-        .ok_or("missing --data-dir DIR")?;
-    if data_dir.as_os_str().is_empty() {
-        return Err("--data-dir must not be empty".to_owned());
-    }
+    let precheck = p.has(FLAG_PRECHECK);
+    let data_dir = match p.get("--data-dir") {
+        Some(d) => {
+            if d.is_empty() {
+                return Err("--data-dir must not be empty".to_owned());
+            }
+            PathBuf::from(d)
+        }
+        None if precheck => PathBuf::new(),
+        None => return Err("missing --data-dir DIR".to_owned()),
+    };
     let opts = Options {
         format: p
             .get("--format")
             .map(source::Format::parse)
             .transpose()?
             .flatten(),
-        dry_run: p.has("--dry-run"),
+        dry_run: p.has("--dry-run") || precheck,
+        precheck,
         force: p.has("--force"),
         skip_rejects: p.has("--skip-rejects"),
         allow_volatile: p.has("--unsafe-allow-volatile"),
@@ -377,18 +406,23 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         .finish()
 }
 
+struct OutputCtx<'a> {
+    file: &'a Path,
+    data_dir: &'a Path,
+    as_json: bool,
+    precheck: bool,
+}
+
 fn print_outcome(
     out: &mut dyn Write,
-    file: &Path,
-    data_dir: &Path,
+    ctx: &OutputCtx<'_>,
     o: &Outcome,
     failed: Option<&Error>,
-    as_json: bool,
 ) -> std::io::Result<()> {
-    if as_json {
+    if ctx.as_json {
         // A failed run with a report prints the report (with `ok: false`) only; the
         // error object is merged in by `print_error`'s JSON branch being skipped.
-        let mut s = outcome_json(file, data_dir, o, failed);
+        let mut s = outcome_json(ctx.file, ctx.data_dir, o, failed);
         if let Some(e) = failed {
             s.pop();
             s.push_str(",\"error\":");
@@ -400,16 +434,22 @@ fn print_outcome(
     let r = &o.plan.report;
     let mode = if o.written.is_some() {
         "imported"
+    } else if ctx.precheck {
+        "precheck (nothing written)"
     } else {
         "dry run (nothing written)"
     };
-    writeln!(
-        out,
-        "{mode}: {} ({}) -> {}",
-        file.display(),
-        o.format.name(),
-        data_dir.display()
-    )?;
+    if ctx.data_dir.as_os_str().is_empty() {
+        writeln!(out, "{mode}: {} ({})", ctx.file.display(), o.format.name())?;
+    } else {
+        writeln!(
+            out,
+            "{mode}: {} ({}) -> {}",
+            ctx.file.display(),
+            o.format.name(),
+            ctx.data_dir.display()
+        )?;
+    }
     for n in &o.notes {
         writeln!(out, "  note: {n}")?;
     }
@@ -424,6 +464,12 @@ fn print_outcome(
         r.skipped.len(),
         r.rejects.len()
     )?;
+    if !r.resources.is_empty() {
+        writeln!(out, "  per-kind counts:")?;
+        for (res, count) in &r.resources {
+            writeln!(out, "    {res}: {count}")?;
+        }
+    }
     writeln!(
         out,
         "  revisions: source head {} -> store head {} (offset {}), compaction floor {}",
