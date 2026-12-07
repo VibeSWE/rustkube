@@ -92,7 +92,9 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import ctypes
 import datetime
+import errno
 import ipaddress
 import json
 import os
@@ -342,11 +344,130 @@ def confined(root: Path, name: str) -> Path:
     return cur
 
 
+MOUNTINFO = Path("/proc/self/mountinfo")
+_MNT_DETACH = 2  # <sys/mount.h>
+_UMOUNT_NOFOLLOW = 8
+_MOUNTINFO_ESCAPE = re.compile(rb"\\([0-7]{3})")
+
+
+def mountinfo_mountpoints(raw: bytes) -> list[bytes]:
+    """Every mount point (field 5, octal escapes decoded) of a raw
+    `/proc/self/mountinfo`, in kernel order (later mounts stack on top).
+    Malformed lines are skipped."""
+    out = []
+    for line in raw.split(b"\n"):
+        fields = line.split(b" ")
+        if len(fields) < 10 or b"-" not in fields[6:]:
+            continue
+        out.append(_MOUNTINFO_ESCAPE.sub(lambda m: bytes([int(m.group(1), 8) & 0xFF]), fields[4]))
+    return out
+
+
+def mounts_strictly_under(root: bytes, raw: bytes) -> list[bytes]:
+    """Mount points STRICTLY inside `root` (never `root` itself, never a
+    sibling sharing its prefix, never a path with `.`/`..` components),
+    deepest first and, at equal depth, topmost (latest) first: the order to
+    detach them in. A point stacked N times appears N times."""
+    if not root.startswith(b"/") or root == b"/" or root.endswith(b"/"):
+        return []
+    prefix = root + b"/"
+    hits = []
+    for idx, mp in enumerate(mountinfo_mountpoints(raw)):
+        if not mp.startswith(prefix):
+            continue
+        rel = mp[len(prefix) :].split(b"/")
+        if any(c in (b"", b".", b"..") for c in rel):
+            continue
+        hits.append((len(rel), idx, mp))
+    hits.sort(key=lambda h: (-h[0], -h[1]))
+    return [h[2] for h in hits]
+
+
+def no_symlink_below(root: bytes, path: bytes) -> bool:
+    """`root` and every component of `path` below it exist and none is a
+    symlink (lstat walk; `path` must lie strictly inside `root`)."""
+    if not path.startswith(root + b"/"):
+        return False
+    cur = root
+    for comp in [b""] + path[len(root) + 1 :].split(b"/"):
+        cur = cur + b"/" + comp if comp else cur
+        try:
+            if stat.S_ISLNK(os.lstat(cur).st_mode):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _umount2_detach(path: bytes) -> int:
+    """`umount2(path, MNT_DETACH | UMOUNT_NOFOLLOW)`: 0 or the errno."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.umount2
+    except (OSError, AttributeError):
+        return errno.ENOSYS
+    fn.argtypes = (ctypes.c_char_p, ctypes.c_int)
+    fn.restype = ctypes.c_int
+    if fn(path, _MNT_DETACH | _UMOUNT_NOFOLLOW) == 0:
+        return 0
+    return ctypes.get_errno() or errno.EIO
+
+
+def read_mountinfo() -> bytes | None:
+    try:
+        return MOUNTINFO.read_bytes()
+    except OSError:
+        return None
+
+
+def detach_mounts_under(root: Path, *, mountinfo=read_mountinfo, umount=_umount2_detach, passes: int = 4) -> tuple[bool, list[str]]:
+    """Best-effort lazy-unmount every mount STRICTLY inside `root` (a kubelet
+    projected tmpfs, an rt `sandboxes/*/{ipc,uts}` nsfs pin, ...) left behind
+    by an aborted teardown, deepest first, never following a symlink and
+    never touching anything outside `root`. Returns (no mounts remain under
+    `root`, warnings); unprivileged callers just get EPERM warnings."""
+    rb = os.fsencode(os.path.realpath(root))
+    warnings: list[str] = []
+    for _ in range(passes):
+        raw = mountinfo()
+        if raw is None:
+            warnings.append(f"cannot read {MOUNTINFO}: mounts under {root} unknown")
+            return False, warnings
+        points = mounts_strictly_under(rb, raw)
+        if not points:
+            return True, warnings
+        progress = False
+        for mp in points:
+            if not no_symlink_below(rb, mp):
+                warnings.append(f"not unmounting {os.fsdecode(mp)}: missing or behind a symlink")
+                continue
+            rc = umount(mp)
+            if rc == 0:
+                progress = True
+            elif rc not in (errno.EINVAL, errno.ENOENT):  # already gone with a detached parent
+                warnings.append(f"umount {os.fsdecode(mp)}: {os.strerror(rc)}")
+        if not progress:
+            break
+    raw = mountinfo()
+    left = mounts_strictly_under(rb, raw) if raw is not None else None
+    if left is None:
+        warnings.append(f"cannot read {MOUNTINFO}: mounts under {root} unknown")
+        return False, warnings
+    if left:
+        warnings.append(f"{len(left)} mount(s) still under {root}: {[os.fsdecode(m) for m in left][:8]}")
+    return not left, warnings
+
+
 class PrivateWorkdir:
     def __init__(self, base: str | None = None, keep: bool = False) -> None:
         self.base = Path(os.path.realpath(base or tempfile.gettempdir()))
         self.keep = keep
         self.path = Path()
+        # Problems met while removing the workdir: recorded (and surfaced in
+        # the JSON report) instead of raised, so cleanup never masks a verdict.
+        self.cleanup_warnings: list[str] = []
+        self._rmtree = shutil.rmtree
+        self._detach = detach_mounts_under
 
     def __enter__(self) -> "PrivateWorkdir":
         bst = os.lstat(self.base)
@@ -368,21 +489,39 @@ class PrivateWorkdir:
             f.write(data)
         return p
 
-    def remove(self) -> None:
+    def remove(self) -> list[str]:
+        """Remove the workdir; returns warnings. Refuses (raises) on anything
+        that is not our own workdir. Lingering mounts strictly inside it are
+        detached first; if any survive (or mountinfo is unreadable) the tree
+        is LEFT IN PLACE, because `rmtree` would descend into a bind mount and
+        delete foreign data. An `rmtree` error is returned, not raised."""
         p = self.path
         if not p.name or not os.path.lexists(p):
-            return
+            return []
         expect(not os.path.islink(p), f"refusing to remove symlinked workdir {p}")
         expect(Path(os.path.realpath(p.parent)) == self.base, f"refusing to remove {p}: not under {self.base}")
         expect(p.name.startswith(WORKDIR_PREFIX), f"refusing to remove {p}: not a gate workdir")
-        shutil.rmtree(p)
+        clear, warnings = self._detach(p)
+        if not clear:
+            warnings.append(f"workdir {p} left in place: mounts may remain inside it")
+            return warnings
+        try:
+            self._rmtree(p)
+        except OSError as e:
+            warnings.append(f"rmtree {p}: {e}")
+        return warnings
 
     def __exit__(self, *exc: object) -> None:
         teardown_all()
         if self.keep:
             log(f"workdir kept at {self.path}")
             return
-        self.remove()
+        try:
+            self.cleanup_warnings.extend(self.remove())
+        except Exception as e:  # noqa: BLE001 -- never mask the report or the body's exception
+            self.cleanup_warnings.append(f"{type(e).__name__}: {e}")
+        for w in self.cleanup_warnings:
+            log(f"WARNING: workdir cleanup: {w}")
 
 
 # --------------------------------------------------------------------------
@@ -1546,12 +1685,20 @@ class GateRuntime:
     rustkube-rt ...` (the anchor holds every container and respawns rt), in a
     per-run cgroup v2 parent that teardown kills (`cgroup.kill`) and removes."""
 
-    def __init__(self, bin_dir: Path, wd: PrivateWorkdir, run_id: str, log_root: Path) -> None:
+    def __init__(self, bin_dir: Path, wd: PrivateWorkdir, run_id: str, agent_data: Path) -> None:
         self.bins = {b: bin_dir / b for b in RUNTIME_BINS}
         for b, path in self.bins.items():
             expect(path.is_file() and os.access(path, os.X_OK), f"--runtime gate-owned needs {path} ({b})")
         self.run_dir = wd.file("rt-run")
-        self.log_root = log_root
+        # The agent's paths under `--data-dir` (crates/rustkube/src/agent.rs:
+        # `kcfg.root_dir = <data-dir>/kubelet`, `log_root = <data-dir>/logs`),
+        # wired into rt exactly as `rustkube agent --help` and the shipped
+        # managed runtime (crates/rustkube-server-single/src/managed_rt.rs)
+        # do: without `--volume-root` rt refuses every volume mount, and K3s
+        # injects the `kube-api-access-*` projected volume into every pod.
+        self.log_root = agent_data / "logs"
+        self.kubelet_root = agent_data / "kubelet"
+        self.volume_root = self.kubelet_root / "pods"
         self.cgroup = CGROUP_ROOT / f"rk-first-pod-{run_id}"
         self.anchor_name = f"rk-first-pod-{run_id}"
         self.group = ProcGroup(
@@ -1569,7 +1716,11 @@ class GateRuntime:
                 "--launch",
                 str(self.bins["rustkube-launch"]),
                 "--log-root",
-                str(log_root),
+                str(self.log_root),
+                "--volume-root",
+                str(self.volume_root),
+                "--allow-host-path",
+                str(self.kubelet_root),
                 "--cgroup-parent",
                 str(self.cgroup),
             ],
@@ -1603,6 +1754,10 @@ class GateRuntime:
         self.cgroup_created = True
         os.mkdir(self.run_dir, 0o700)
         self.log_root.mkdir(parents=True, exist_ok=True)
+        # rt pins `--volume-root` (symlink-refusing walk from /) at startup
+        # when it exists, else lazily at the first mount; the kubelet's
+        # `create_dir_all` accepts an existing directory.
+        self.volume_root.mkdir(parents=True, exist_ok=True)
         self.group.start()
 
         def up() -> bool:
@@ -1852,7 +2007,7 @@ def run_live(args: argparse.Namespace) -> int:
             cni = wd.file("cni")
             agent_needs: tuple[str, ...] = ("mint-node-credential",)
             if args.runtime == "gate-owned":
-                runtime = GateRuntime(bin_dir, wd, run_id, agent_data / "logs")
+                runtime = GateRuntime(bin_dir, wd, run_id, agent_data)
                 # Without a discoverable CNI network the kubelet publishes
                 # Ready=False forever and the SIGKILL stage is unreachable.
                 report.run("cni-config", lambda: write_cni_config(cni))
@@ -2119,6 +2274,8 @@ def run_live(args: argparse.Namespace) -> int:
                 for g in (agent, runtime.group if runtime else None, server.group if server else None):
                     if g is not None:
                         print(f"--- {g.label} log tail ---\n{g.tail()}", file=sys.stderr, flush=True)
+    if wd.cleanup_warnings:
+        report.observations["workdir_cleanup_warnings"] = list(wd.cleanup_warnings)
     return finish(report, args.report)
 
 
@@ -2217,6 +2374,159 @@ def _self_test_workdir() -> None:
         except CheckFailed as e:
             expect("refusing" in str(e), str(e))
     expect(not os.path.lexists(p), "workdir not removed")
+
+
+def _self_test_mountinfo() -> None:
+    raw = b"\n".join(
+        [
+            b"22 1 0:21 / /t rw,nosuid shared:1 - tmpfs tmpfs rw",
+            b"30 22 0:30 / /t/rk-wd rw - tmpfs t rw",
+            b"31 30 0:31 / /t/rk-wd/agent/kubelet/pods/u1/volumes/kubernetes.io~projected/kube-api-access-x rw shared:5 master:2 - tmpfs tmpfs rw",
+            b"32 30 0:4 net:[1] /t/rk-wd/rt-run/sandboxes/s1/ipc rw - nsfs nsfs rw",
+            b"33 22 0:32 / /t/rk-wdx/evil rw - tmpfs t rw",
+            b"34 30 0:33 / /t/rk-wd/with\\040space rw - tmpfs t rw",
+            b"35 32 0:4 ipc:[2] /t/rk-wd/rt-run/sandboxes/s1/ipc rw - nsfs nsfs rw",
+            b"36 30 0:34 / /t/rk-wd/a/../../etc rw - tmpfs t rw",
+            b"garbage line",
+            b"37 1 0:35 / /etc rw - tmpfs t rw",
+            b"",
+        ]
+    )
+    pts = mountinfo_mountpoints(raw)
+    expect(len(pts) == 9 and b"/t/rk-wd/with space" in pts, f"mountinfo_mountpoints {pts}")
+    got = mounts_strictly_under(b"/t/rk-wd", raw)
+    want = [
+        b"/t/rk-wd/agent/kubelet/pods/u1/volumes/kubernetes.io~projected/kube-api-access-x",
+        b"/t/rk-wd/rt-run/sandboxes/s1/ipc",
+        b"/t/rk-wd/rt-run/sandboxes/s1/ipc",
+        b"/t/rk-wd/with space",
+    ]
+    expect(got == want, f"mounts_strictly_under (deepest first, stacked twice, no root/sibling/dotdot/outside) {got}")
+    for bad_root in (b"/", b"", b"t/rk-wd", b"/t/rk-wd/"):
+        expect(not mounts_strictly_under(bad_root, raw), f"mounts_strictly_under accepted root {bad_root!r}")
+
+
+def _self_test_detach_mounts(wd: PrivateWorkdir) -> None:
+    root = wd.file("mnt-root")
+    (root / "a" / "b").mkdir(parents=True)
+    (root / "c").mkdir()
+    os.symlink("/", root / "link")
+    rb = os.fsencode(root)
+
+    def fake(table: list[bytes], calls: list[bytes], rc_fail: int = 0):
+        def mountinfo() -> bytes:
+            return b"".join(b"%d 1 0:1 / %s rw - tmpfs t rw\n" % (i + 10, m) for i, m in enumerate(table))
+
+        def umount(mp: bytes) -> int:
+            calls.append(mp)
+            if rc_fail:
+                return rc_fail
+            for i in range(len(table) - 1, -1, -1):  # the topmost mount at mp
+                if table[i] == mp:
+                    del table[i]
+                    return 0
+            return errno.EINVAL
+
+        return mountinfo, umount
+
+    # Deepest first, stacked mounts popped one by one, never root / outside.
+    table = [b"/", b"/etc", rb, rb + b"/a", rb + b"/a/b", rb + b"/c", rb + b"/c", rb + b"x"]
+    calls: list[bytes] = []
+    mi, um = fake(table, calls)
+    clear, warns = detach_mounts_under(root, mountinfo=mi, umount=um)
+    expect(clear and not warns, f"detach_mounts_under: clear={clear} {warns}")
+    expect(calls[:4] == [rb + b"/a/b", rb + b"/c", rb + b"/c", rb + b"/a"], f"detach order (deepest, then topmost first) {calls}")
+    expect(table == [b"/", b"/etc", rb, rb + b"x"], f"touched outside the workdir: {table}")
+    # A mount reached through a symlink is never unmounted (and blocks rmtree).
+    table, calls = [rb + b"/link/etc", rb + b"/c"], []
+    mi, um = fake(table, calls)
+    clear, warns = detach_mounts_under(root, mountinfo=mi, umount=um)
+    expect(not clear and calls == [rb + b"/c"], f"symlinked mount point: clear={clear} calls={calls}")
+    expect(any("symlink" in w for w in warns) and any("still under" in w for w in warns), f"symlink warnings {warns}")
+    # Unprivileged: EPERM is recorded, one pass only, never raises.
+    table, calls = [rb + b"/a", rb + b"/c"], []
+    mi, um = fake(table, calls, rc_fail=errno.EPERM)
+    clear, warns = detach_mounts_under(root, mountinfo=mi, umount=um)
+    expect(not clear and len(calls) == 2 and any(os.strerror(errno.EPERM) in w for w in warns), f"EPERM: {clear} {calls} {warns}")
+    # Unreadable mountinfo fails safe.
+    clear, warns = detach_mounts_under(root, mountinfo=lambda: None, umount=um)
+    expect(not clear and warns, "unreadable mountinfo reported clear")
+    # Real /proc + real umount2 (no mounts in a fresh workdir; a plain dir is
+    # not a mount point, so umount2 fails cleanly as root or not).
+    if read_mountinfo() is not None:
+        clear, warns = detach_mounts_under(root)
+        expect(clear and not warns, f"real mountinfo: {clear} {warns}")
+    rc = _umount2_detach(os.fsencode(root / "c"))
+    expect(rc in (errno.EINVAL, errno.EPERM, errno.ENOSYS), f"umount2 on a plain dir: {rc}")
+
+
+def _self_test_workdir_cleanup() -> None:
+    # Lingering mounts: the tree is left in place, recorded, never raised.
+    pw = PrivateWorkdir()
+    with pw:
+        pw._detach = lambda p: (False, ["1 mount(s) still under it"])
+        (pw.path / "x").write_bytes(b"x")
+    expect(os.path.isdir(pw.path), "workdir with lingering mounts was rmtree'd")
+    expect(any("left in place" in w for w in pw.cleanup_warnings), f"cleanup warnings {pw.cleanup_warnings}")
+    pw._detach = detach_mounts_under
+    expect(pw.remove() == [] and not os.path.lexists(pw.path), "workdir not removed once the mounts are gone")
+    # EBUSY from rmtree is recorded, never raised (the JSON report still emits).
+    pw = PrivateWorkdir()
+
+    def busy(p: object) -> None:
+        raise OSError(errno.EBUSY, os.strerror(errno.EBUSY), str(p))
+
+    with pw:
+        pw._rmtree = busy
+    expect(any("rmtree" in w and os.strerror(errno.EBUSY) in w for w in pw.cleanup_warnings), f"EBUSY: {pw.cleanup_warnings}")
+    pw._rmtree = shutil.rmtree
+    expect(pw.remove() == [] and not os.path.lexists(pw.path), "workdir not removed after EBUSY cleared")
+    # A refusal inside __exit__ is recorded too (and still raises from remove()).
+    pw = PrivateWorkdir()
+    with pw:
+        real = pw.path
+        pw.path = Path(pw.base)
+    expect(any("refusing" in w for w in pw.cleanup_warnings), f"refusal not recorded: {pw.cleanup_warnings}")
+    pw.path = real
+    pw.remove()
+    expect(not os.path.lexists(real), "workdir not removed")
+    # The body's exception is never replaced by a cleanup failure.
+    pw = PrivateWorkdir()
+    try:
+        with pw:
+            pw._rmtree = busy
+            raise KeyError("body")
+    except KeyError:
+        pass
+    pw._rmtree = shutil.rmtree
+    pw.remove()
+
+
+def _self_test_gate_runtime_argv(wd: PrivateWorkdir) -> None:
+    bin_dir = wd.file("fake-bin")
+    bin_dir.mkdir()
+    for b in RUNTIME_BINS:
+        f = bin_dir / b
+        f.write_bytes(b"#!/bin/sh\nexit 1\n")
+        f.chmod(0o700)
+    agent_data = wd.file("agent")
+    rt = GateRuntime(bin_dir, wd, "r1", agent_data)
+    argv = rt.group.argv
+
+    def flag(name: str) -> str:
+        expect(argv.count(name) == 1, f"rt argv needs exactly one {name}: {argv}")
+        return argv[argv.index(name) + 1]
+
+    # `rustkube agent --data-dir D` keeps kubelet pod volumes in D/kubelet/pods
+    # (kcfg.root_dir = D/kubelet) and container logs in D/logs.
+    aargv = agent_argv(Path("/bin/rustkube"), Path("/w/k"), "n1", "10.0.0.7", agent_data, node_labels("r1"), ["--runtime-socket", "s"])
+    data_dir = Path(aargv[aargv.index("--data-dir") + 1])
+    vroot = flag("--volume-root")
+    expect(vroot == str(data_dir / "kubelet" / "pods"), f"--volume-root {vroot} != <data-dir>/kubelet/pods")
+    expect(vroot == os.path.normpath(vroot) and os.path.isabs(vroot) and vroot != "/", f"--volume-root {vroot} not normalized")
+    expect(flag("--allow-host-path") == str(data_dir / "kubelet"), f"--allow-host-path {argv}")
+    expect(flag("--log-root") == str(data_dir / "logs"), f"--log-root {argv}")
+    expect(argv.index("--volume-root") > argv.index(str(bin_dir / "rustkube-rt")), "--volume-root must go to rustkube-rt, not the anchor")
 
 
 def _good_fixtures() -> tuple[dict, dict, dict, dict, dict, dict]:
@@ -3231,7 +3541,11 @@ def self_test() -> int:
     _self_test_guard_and_manifests()
     _self_test_route_ip()
     _self_test_workdir()
+    _self_test_mountinfo()
+    _self_test_workdir_cleanup()
     with PrivateWorkdir() as wd:
+        _self_test_detach_mounts(wd)
+        _self_test_gate_runtime_argv(wd)
         _self_test_kubeconfig_pinning(wd)
         _self_test_node_ownership(wd)
         _self_test_cni(wd)
