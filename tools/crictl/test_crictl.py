@@ -4776,7 +4776,7 @@ def run_live(
 
                 run_label = secrets.token_hex(8)
                 pod_name = pod_name or f"rk-crictl-gate-{run_label}"
-                log_script = "; ".join(
+                log_script = "; sleep 0.2; ".join(
                     f"printf '%s\\n' '{ln}'{(' >&2' if 'stderr' in ln else '')}"
                     for ln in cfg.expected_log_lines
                 )
