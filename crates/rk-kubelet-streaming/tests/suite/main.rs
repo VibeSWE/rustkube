@@ -23,7 +23,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use http::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::client::conn::http1 as client_http1;
 use hyper_util::rt::TokioIo;
 use rk_authn::{
@@ -3350,9 +3350,7 @@ async fn stats_summary_uses_the_configured_source() {
                 name: "app".into(),
                 start_time: Some(1_710_000_001),
                 usage: ContainerUsage::Cgroup(PathBuf::from("pod-x/app")),
-                log_dir: None,
             }],
-            volumes: Vec::new(),
         }],
     );
     let sock = dir.path().join("helper.sock");
@@ -3400,6 +3398,64 @@ async fn stats_summary_uses_the_configured_source() {
     ] {
         assert!(text.contains(needle), "missing {needle:?} in {text}");
     }
+
+    // Upstream `ParseForm`: a form-encoded POST body carries
+    // `only_cpu_and_memory` like the query string (literal `true` only,
+    // exactly one value across body + query); other content types are not
+    // read.
+    let post = |path: &'static str, ctype: Option<&'static str>, form: &'static str| {
+        let addr = handle.local_addr();
+        let connector = pki.tls_connector(Some(&pki.admin_client));
+        async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let mut req = Request::builder().method(Method::POST).uri(path);
+            if let Some(ct) = ctype {
+                req = req.header(CONTENT_TYPE, ct);
+            }
+            let resp = sender
+                .send_request(
+                    req.body(Full::new(Bytes::from_static(form.as_bytes())))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    const FORM: Option<&str> = Some("application/x-www-form-urlencoded; charset=UTF-8");
+    for (path, ctype, form, only) in [
+        ("/stats/summary", FORM, "only_cpu_and_memory=true", true),
+        ("/stats/summary", FORM, "only_cpu_and_memory=1", false),
+        ("/stats/summary", None, "only_cpu_and_memory=true", false),
+        ("/stats/summary?only_cpu_and_memory=true", FORM, "", true),
+        (
+            "/stats/summary?only_cpu_and_memory=true",
+            FORM,
+            "only_cpu_and_memory=true",
+            false,
+        ),
+    ] {
+        let (status, text) = post(path, ctype, form).await;
+        assert_eq!(status, StatusCode::OK, "{path} {form}: {text}");
+        assert!(text.contains("\"workingSetBytes\":4000"), "{text}");
+        assert_eq!(
+            !text.contains("\"fs\":"),
+            only,
+            "{path} {ctype:?} {form}: {text}"
+        );
+    }
+    let (status, _) = post("/stats/summary", FORM, "only_cpu_and_memory=%zz").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "malformed form body");
     handle.shutdown().await;
 }
 

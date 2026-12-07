@@ -9,6 +9,7 @@ method, so the suite behaves the same under `python3 -O` / `-OO`:
 from __future__ import annotations
 
 import copy
+import ipaddress
 import io
 import sys
 import types
@@ -199,6 +200,16 @@ class NumbersAndAuthz(unittest.TestCase):
         self.assertIsNone(g.can_i_allowed(""))
         self.assertIsNone(g.can_i_allowed("maybe"))
 
+    def test_can_i_asks_for_the_stats_subresource_of_the_node(self) -> None:
+        argv = g.can_i_args("system:serviceaccount:x:y", ["g1", "g2"])
+        self.assertEqual(argv[:4], ["auth", "can-i", "get", f"nodes/{NODE}"])
+        self.assertIn("--subresource=stats", argv)
+        self.assertIn("--all-namespaces", argv)
+        self.assertNotIn("nodes/stats", argv, "nodes/stats would name a Node called 'stats'")
+        self.assertIn("--as=system:serviceaccount:x:y", argv)
+        self.assertEqual([a for a in argv if a.startswith("--as-group=")], ["--as-group=g1", "--as-group=g2"])
+        self.assertEqual(g.can_i_args("u", [], "create")[2], "create")
+
     def test_sar_targets_nodes_stats_on_the_node(self) -> None:
         d = g.sar_doc(g.sa_user(g.SA_OTEL), g.SA_GROUPS)
         ra = d["spec"]["resourceAttributes"]
@@ -248,6 +259,12 @@ class Workloads(unittest.TestCase):
         self.assertIn("--spawn-runtime", cmd)
         self.assertNotIn("--fake-runtime", cmd)
         self.assertEqual(cmd[0], "/bin-dir/rustkube-server-single")
+        # The kubelet binds the non-loopback dummy address: the node proxy
+        # refuses loopback node IPs (the production guard stays on).
+        self.assertEqual(cmd.count("--node-ip"), 1)
+        ip = cmd[cmd.index("--node-ip") + 1]
+        self.assertEqual(ip, g.top.EXT_IP)
+        self.assertFalse(ipaddress.ip_address(ip).is_loopback)
 
 
 class Main(unittest.TestCase):

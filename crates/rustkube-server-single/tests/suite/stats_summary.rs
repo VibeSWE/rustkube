@@ -1,10 +1,20 @@
 //! Build-graph node `rk-kubelet-stats-summary` on the shipped server: the
 //! kubelet endpoint serves the upstream `stats/v1alpha1` `Summary` on
-//! `/stats/summary` (directly and through the API server's
-//! `nodes/{name}/proxy/stats/summary`), authorized as upstream `nodes/stats`
-//! through live RBAC: `401` without valid credentials, `403` without
-//! `get nodes/stats` (and `nodes/metrics` / `nodes/proxy` do not grant it),
-//! `200` once granted, cross-checked against a `SubjectAccessReview`.
+//! `/stats/summary`, under two distinct authorization contracts:
+//!
+//! * **Directly** on the kubelet (`https://<node-ip>:<port>/stats/summary`,
+//!   what the OpenTelemetry `kubeletstats` receiver does): the caller needs
+//!   upstream `nodes/stats` through live RBAC — `401` without valid
+//!   credentials, `403` without `get nodes/stats` (`nodes/metrics` and
+//!   `nodes/proxy` do not grant it), `200` once granted, cross-checked against
+//!   a `SubjectAccessReview`.
+//! * **Through the API server** (`/api/v1/nodes/{name}/proxy/stats/summary`):
+//!   the caller needs `nodes/proxy` on the API server (a `nodes/proxy`-only
+//!   caller reads it), and the API server calls the kubelet as its own
+//!   kubelet client.
+//!
+//! The node runs on a routable host address: the node proxy refuses loopback
+//! node addresses (upstream `IsProxyableIP`), exactly as in production.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -24,8 +34,9 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 
+use super::node_proxy::host_ip;
 use super::{
-    CrObj, raw_https_get, raw_https_post_json, rule, sample_pod, user_binding,
+    CrObj, raw_https_get, raw_https_post_json, raw_https_request, rule, sample_pod, user_binding,
     wait_for_pod_running, wait_until,
 };
 
@@ -142,9 +153,14 @@ fn sar_body(user: &str, groups: &[&str]) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stats_summary_served_and_authorized_as_nodes_stats() {
+    let Some(node_ip) = host_ip() else {
+        eprintln!("skip: no routable host address (nodes/proxy refuses loopback node IPs)");
+        return;
+    };
     let dir = TempDir::new().unwrap();
     let mut cfg = ServerConfig::for_tests(dir.path());
     cfg.node_name = NODE.to_owned();
+    cfg.node_ip = node_ip;
     let handle = SingleNodeServer::start(cfg).await.unwrap();
     let addr = handle.local_addr();
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
@@ -171,8 +187,15 @@ async fn stats_summary_served_and_authorized_as_nodes_stats() {
     .await;
     let uid = pod.metadata.uid.clone();
 
-    // 1. Through the API server's node proxy (`get nodes/proxy` for the
-    //    caller; the API server's kubelet client holds `nodes/stats`).
+    // 1. Through the API server's node proxy: the caller (admin here) needs
+    //    `nodes/proxy` on the API server; the API server then authenticates to
+    //    the kubelet with its own kubelet-client certificate.
+    let kubelet_addr = handle.kubelet_addr().expect("kubelet endpoint");
+    assert_eq!(
+        kubelet_addr.ip(),
+        node_ip,
+        "kubelet on the routable node IP"
+    );
     let proxied = format!("/api/v1/nodes/{NODE}/proxy/stats/summary");
     let (code, body) = raw_https_get(addr, &proxied, &ca, Some(admin)).await;
     assert_eq!(code, 200, "{body}");
@@ -207,7 +230,6 @@ async fn stats_summary_served_and_authorized_as_nodes_stats() {
     );
 
     // 2. Directly on the kubelet endpoint with a ServiceAccount token.
-    let kubelet_addr = handle.kubelet_addr().expect("kubelet endpoint");
     let tr_body = r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600}}"#;
     let (tr_code, tr_resp) = raw_https_post_json(
         addr,
@@ -254,6 +276,25 @@ async fn stats_summary_served_and_authorized_as_nodes_stats() {
     assert!(!sar(sa_user).await, "SAR must deny before the grant");
     let (code, body) = kubelet_get(kubelet_addr, &ca, "/stats/summary", Some(&sa_token)).await;
     assert_eq!(code, 403, "{body}");
+    // ... and without `nodes/proxy` the API server route is 403 as well.
+    let bearer = format!("Bearer {sa_token}");
+    let via_apiserver = || {
+        let (ca, proxied, bearer) = (ca.clone(), proxied.clone(), bearer.clone());
+        async move {
+            raw_https_request(
+                addr,
+                "GET",
+                &proxied,
+                &ca,
+                None,
+                &[("authorization", bearer.as_str())],
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let (code, body) = via_apiserver().await;
+    assert_eq!(code, 403, "no nodes/proxy on the API server: {body}");
 
     // `nodes/metrics` + `nodes/proxy` do not grant `/stats/summary`.
     let make_role = |name: &str, subresource: &str| {
@@ -294,9 +335,18 @@ async fn stats_summary_served_and_authorized_as_nodes_stats() {
     let (code, body) = kubelet_get(kubelet_addr, &ca, "/stats/summary", Some(&sa_token)).await;
     assert_eq!(
         code, 403,
-        "nodes/metrics + nodes/proxy must not grant nodes/stats: {body}"
+        "direct kubelet: nodes/metrics + nodes/proxy must not grant nodes/stats: {body}"
     );
     assert!(!sar(sa_user).await);
+    // The API server route is a `nodes/proxy` contract: the same
+    // `nodes/proxy`-only caller reads the summary there.
+    wait_until("nodes/proxy grant reaches the API server", || async {
+        via_apiserver().await.0 == 200
+    })
+    .await;
+    let (code, body) = via_apiserver().await;
+    assert_eq!(code, 200, "nodes/proxy via the API server: {body}");
+    assert_summary_shape(&serde_json::from_str(&body).unwrap(), &uid);
 
     // `get nodes/stats` (what the OTel kubeletstats ClusterRole grants): 200.
     remote

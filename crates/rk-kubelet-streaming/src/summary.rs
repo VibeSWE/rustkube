@@ -12,27 +12,47 @@
 //! * [`SummaryCollector`] fills it from the live host: cgroup v2 `cpu.stat`,
 //!   `memory.current` / `memory.stat` / `memory.max` (node at the cgroup root,
 //!   pods and containers at their leaves), `/proc/net/dev` (node; pods through
-//!   `/proc/<pid>/net/dev` of a process in the pod), `statvfs` (node `fs`,
-//!   `runtime.imageFs`, container `rootfs` / `logs`, volumes), bounded
-//!   disk-usage walks (container logs, pod volumes), `/proc/stat` `btime`,
-//!   `/proc/sys/kernel/pid_max` and `/proc/loadavg` (`rlimit`).
-//!   `usageNanoCores` is the rate between two collections at least
-//!   [`MIN_RATE_WINDOW`] apart (the first collection of a counter has none,
-//!   like upstream's CRI stats provider); counter resets restart the window.
+//!   `/proc/<pid>/net/dev` of a process verified to be in the pod),
+//!   `fstatvfs` (node `fs`, `runtime.imageFs`, container `rootfs` / `logs`,
+//!   volumes), bounded disk-usage walks (container logs, pod volumes),
+//!   `/proc/stat` `btime`, `kernel.pid_max` / `kernel.threads-max` and
+//!   `/proc/loadavg` (`rlimit`). `usageNanoCores` is the rate between two
+//!   collections at least [`MIN_RATE_WINDOW`] apart (the first collection of a
+//!   counter has none, like upstream's CRI stats provider); counter resets
+//!   restart the window, readings older than the recorded one are ignored.
 //! * Authorization is upstream's `nodes/stats` (see [`crate::auth`]).
 //!
-//! Every walk is bounded ([`MAX_DU_ENTRIES`], [`MAX_DU_DEPTH`], one
-//! filesystem); a reading that cannot be taken is omitted, never guessed.
+//! # Confinement and bounds
+//!
+//! Pod directories are named by API objects, so nothing below a trusted root
+//! is ever resolved by pathname: the roots ([`HostPaths`]) are pinned as
+//! directory fds, every directory below is opened with
+//! `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` relative to a verified fd,
+//! entries are examined with `fstatat(AT_SYMLINK_NOFOLLOW)`, every opened
+//! directory's `(st_dev, st_ino)` must match what was examined (no symlink,
+//! swap or mount crossing), and `fstatvfs` runs on the opened fd. A pod's
+//! network is read through a pinned `/proc/<pid>` fd only after that fd's
+//! `cgroup` proves the process is in the pod.
+//!
+//! One request ([`CollectCtx`]) is bounded in time (its deadline, checked
+//! between pods and inside walks) and work ([`MAX_REQUEST_FS_ENTRIES`] across
+//! all walks; [`MAX_DU_ENTRIES`] / [`MAX_DU_DEPTH`] per walk; every file read
+//! capped), `only_cpu_and_memory` skips all filesystem and network work, and
+//! the encoded body is capped at [`MAX_SUMMARY_BYTES`]. A reading that cannot
+//! be taken is omitted, never guessed.
 
 use core::fmt::Write as _;
-use std::collections::BTreeMap;
-use std::io;
-use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{self, Read as _};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::route::Query;
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+
+use crate::route::{Query, is_dns1123_label};
 use crate::stats::{ResourceSnapshot, parse_kv_u64};
 
 /// Shortest interval between two CPU readings used for `usageNanoCores`.
@@ -250,25 +270,146 @@ pub struct SummaryOptions {
 }
 
 impl SummaryOptions {
-    /// Upstream parsing: a single `only_cpu_and_memory` value through
-    /// `strconv.ParseBool`; anything unparseable (or repeated) is `false`.
+    /// Options of a request with only a query string (`GET`, or a `POST`
+    /// without a form body): see [`Self::from_query_and_form`].
     #[must_use]
     pub fn from_query(query: &Query) -> Self {
-        let mut values = query.get_all("only_cpu_and_memory");
-        let only = match (values.next(), values.next()) {
-            (Some(v), None) => matches!(v, "1" | "t" | "T" | "true" | "True" | "TRUE"),
-            _ => false,
-        };
+        Self::from_query_and_form(query, None)
+    }
+
+    /// Upstream v1.37.3 `handleSummary` parsing: `Request.ParseForm()` merges
+    /// an `application/x-www-form-urlencoded` `POST` body (`form`) with the
+    /// query string, and `only_cpu_and_memory` is on only when the merged form
+    /// holds exactly one value and that value is the literal `true` (no
+    /// `strconv.ParseBool`: `1`, `True`, … are off; a repeated key is off).
+    #[must_use]
+    pub fn from_query_and_form(query: &Query, form: Option<&Query>) -> Self {
+        const KEY: &str = "only_cpu_and_memory";
+        let mut values = form
+            .into_iter()
+            .flat_map(|f| f.get_all(KEY))
+            .chain(query.get_all(KEY));
+        let only = matches!((values.next(), values.next()), (Some("true"), None));
         Self {
             only_cpu_and_memory: only,
         }
     }
 }
 
+/// Hard ceiling of one encoded `/stats/summary` response body.
+pub const MAX_SUMMARY_BYTES: usize = 16 * 1024 * 1024;
+/// Request-wide budget of directory entries: every disk-usage walk and
+/// volume listing of one request draws from it, so the total filesystem work
+/// of a request is bounded whatever the pod count (a walk that runs out
+/// reports no `usedBytes`).
+pub const MAX_REQUEST_FS_ENTRIES: usize = 256 * 1024;
+/// Most volume directories of one pod reported.
+pub const MAX_POD_VOLUMES: usize = 256;
+/// Largest small cgroupfs / procfs file read (`cpu.stat`, `memory.stat`,
+/// `/proc/<pid>/cgroup`, `/proc/meminfo`, …).
+pub const MAX_SMALL_FILE_BYTES: usize = 64 * 1024;
+/// Largest `/proc/stat`, `/proc/net/dev` or `cgroup.procs` read.
+pub const MAX_LARGE_FILE_BYTES: usize = 1024 * 1024;
+/// Most processes of a pod probed for its network namespace.
+const MAX_NETNS_PROBES: usize = 8;
+/// Directory entries between two deadline checks inside a walk.
+const DEADLINE_CHECK_EVERY: usize = 64;
+
+/// Why a `/stats/summary` collection or encoding stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryError {
+    /// The request deadline passed (the server answers `503`).
+    DeadlineExceeded,
+    /// The encoded response would exceed its byte ceiling (`500`).
+    TooLarge,
+}
+
+impl core::fmt::Display for SummaryError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::DeadlineExceeded => "stats summary collection timed out",
+            Self::TooLarge => "stats summary response exceeds its size limit",
+        })
+    }
+}
+
+impl std::error::Error for SummaryError {}
+
+/// One request's collection context: its [`SummaryOptions`], its deadline
+/// (checked between pods and periodically inside walks, so a timed-out
+/// collection stops and releases its permit) and the request-wide
+/// [`MAX_REQUEST_FS_ENTRIES`] budget. Single-threaded (`!Sync`): it lives on
+/// the request's blocking thread.
+#[derive(Debug)]
+pub struct CollectCtx {
+    opts: SummaryOptions,
+    deadline: Instant,
+    budget: Cell<usize>,
+    used: Cell<usize>,
+}
+
+impl CollectCtx {
+    /// A context with the default [`MAX_REQUEST_FS_ENTRIES`] budget.
+    #[must_use]
+    pub fn new(opts: SummaryOptions, deadline: Instant) -> Self {
+        Self::with_budget(opts, deadline, MAX_REQUEST_FS_ENTRIES)
+    }
+
+    /// A context with an explicit filesystem-entry budget.
+    #[must_use]
+    pub fn with_budget(opts: SummaryOptions, deadline: Instant, fs_entries: usize) -> Self {
+        Self {
+            opts,
+            deadline,
+            budget: Cell::new(fs_entries),
+            used: Cell::new(0),
+        }
+    }
+
+    /// The request options.
+    #[must_use]
+    pub fn opts(&self) -> SummaryOptions {
+        self.opts
+    }
+
+    /// Directory entries consumed so far.
+    #[must_use]
+    pub fn fs_entries_used(&self) -> usize {
+        self.used.get()
+    }
+
+    /// `Err` once the deadline has passed.
+    ///
+    /// # Errors
+    /// [`SummaryError::DeadlineExceeded`].
+    pub fn check(&self) -> Result<(), SummaryError> {
+        if Instant::now() >= self.deadline {
+            Err(SummaryError::DeadlineExceeded)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Draw one directory entry from the budget (`false` once exhausted).
+    fn take_entry(&self) -> bool {
+        let left = self.budget.get();
+        if left == 0 {
+            return false;
+        }
+        self.budget.set(left - 1);
+        self.used.set(self.used.get().saturating_add(1));
+        true
+    }
+}
+
 /// Source of `/stats/summary` (invoked on a blocking thread).
 pub trait SummarySource: Send + Sync + 'static {
-    /// A fresh summary of the node serving as `node_name`.
-    fn summary(&self, node_name: &str) -> Summary;
+    /// A fresh summary of the node serving as `node_name`, collected within
+    /// `ctx` (its options, deadline and budget).
+    ///
+    /// # Errors
+    /// [`SummaryError::DeadlineExceeded`] when `ctx`'s deadline passes.
+    fn summary(&self, node_name: &str, ctx: &CollectCtx) -> Result<Summary, SummaryError>;
 }
 
 /// Current wall-clock time in Unix seconds.
@@ -624,21 +765,58 @@ fn encode_node(out: &mut String, n: &NodeStats, opts: SummaryOptions) {
     j.close();
 }
 
-/// Encode `summary` as upstream `stats/v1alpha1` JSON into `out` (cleared first).
-pub fn encode_summary(summary: &Summary, opts: SummaryOptions, out: &mut String) {
+/// Encode `summary` as upstream `stats/v1alpha1` JSON into `out` (cleared
+/// first), at most [`MAX_SUMMARY_BYTES`].
+///
+/// # Errors
+/// [`SummaryError::TooLarge`] (`out` cleared) past the ceiling.
+pub fn encode_summary(
+    summary: &Summary,
+    opts: SummaryOptions,
+    out: &mut String,
+) -> Result<(), SummaryError> {
+    encode_summary_within(summary, opts, out, MAX_SUMMARY_BYTES)
+}
+
+/// [`encode_summary`] with an explicit byte ceiling, enforced while encoding
+/// (after the node and after every pod, so the buffer never grows more than
+/// one pod past `max_bytes` before the encoder stops).
+///
+/// # Errors
+/// [`SummaryError::TooLarge`] (`out` cleared) past `max_bytes`.
+pub fn encode_summary_within(
+    summary: &Summary,
+    opts: SummaryOptions,
+    out: &mut String,
+    max_bytes: usize,
+) -> Result<(), SummaryError> {
     out.clear();
-    let mut j = Obj::open(out);
-    encode_node(j.key("node"), &summary.node, opts);
-    let pods = j.key("pods");
-    pods.push('[');
-    for (i, p) in summary.pods.iter().enumerate() {
-        if i > 0 {
-            pods.push(',');
+    let over = |out: &mut String| {
+        if out.len() > max_bytes {
+            out.clear();
+            out.shrink_to(MAX_SMALL_FILE_BYTES);
+            Err(SummaryError::TooLarge)
+        } else {
+            Ok(())
         }
-        encode_pod(pods, p, opts);
+    };
+    {
+        let mut j = Obj::open(out);
+        encode_node(j.key("node"), &summary.node, opts);
+        let pods = j.key("pods");
+        over(pods)?;
+        pods.push('[');
+        for (i, p) in summary.pods.iter().enumerate() {
+            if i > 0 {
+                pods.push(',');
+            }
+            encode_pod(pods, p, opts);
+            over(pods)?;
+        }
+        pods.push(']');
+        j.close();
     }
-    pods.push(']');
-    j.close();
+    over(out)
 }
 
 // -----------------------------------------------------------------------------
@@ -683,19 +861,50 @@ fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
+/// All of `reader` as UTF-8, refusing more than `max` bytes (`InvalidData`)
+/// instead of buffering an unbounded file.
+fn read_capped(reader: impl Read, max: usize) -> io::Result<String> {
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    let mut buf = Vec::new();
+    reader.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max {
+        return Err(invalid("file exceeds its read limit"));
+    }
+    String::from_utf8(buf).map_err(|_e| invalid("file is not UTF-8"))
+}
+
+/// The file at `path` (cgroupfs), at most `max` bytes.
+fn read_path_capped(path: &Path, max: usize) -> io::Result<String> {
+    read_capped(std::fs::File::open(path)?, max)
+}
+
+/// The file `rel` under the directory `dir` (never following a final
+/// symlink), at most `max` bytes.
+fn read_at(dir: BorrowedFd<'_>, rel: &str, max: usize) -> Option<String> {
+    let fd = rustix::fs::openat(
+        dir,
+        rel,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .ok()?;
+    read_capped(std::fs::File::from(fd), max).ok()
+}
+
 /// Memory detail of a non-root cgroup v2 directory.
 ///
 /// # Errors
-/// Missing or malformed `memory.current` / `memory.stat` (`inactive_file`).
+/// Missing, oversized or malformed `memory.current` / `memory.stat`
+/// (`inactive_file`).
 pub fn read_cgroup_memory_detail(dir: &Path) -> io::Result<MemoryDetail> {
-    let usage = std::fs::read_to_string(dir.join("memory.current"))?
+    let usage = read_path_capped(&dir.join("memory.current"), MAX_SMALL_FILE_BYTES)?
         .trim()
         .parse::<u64>()
         .map_err(|_e| invalid("invalid memory.current"))?;
-    let stat = std::fs::read_to_string(dir.join("memory.stat"))?;
+    let stat = read_path_capped(&dir.join("memory.stat"), MAX_SMALL_FILE_BYTES)?;
     let inactive =
         parse_kv_u64(&stat, "inactive_file").ok_or_else(|| invalid("memory.stat inactive_file"))?;
-    let limit = std::fs::read_to_string(dir.join("memory.max"))
+    let limit = read_path_capped(&dir.join("memory.max"), MAX_SMALL_FILE_BYTES)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok());
     Ok(MemoryDetail {
@@ -729,24 +938,22 @@ fn meminfo_bytes(text: &str, key: &str) -> Option<u64> {
 /// `memory.stat` `anon + file` as usage (or the `/proc/meminfo`
 /// equivalents), `inactive_file` subtracted for the working set, page faults
 /// from `memory.stat` or `/proc/vmstat`.
-fn read_root_memory_detail(root: &Path, proc_root: &Path) -> io::Result<MemoryDetail> {
-    let vmstat = || std::fs::read_to_string(proc_root.join("vmstat")).unwrap_or_default();
-    match std::fs::read_to_string(root.join("memory.stat")) {
+fn read_root_memory_detail(root: &Path, proc: Option<BorrowedFd<'_>>) -> Option<MemoryDetail> {
+    let proc_file = |name: &str| proc.and_then(|p| read_at(p, name, MAX_SMALL_FILE_BYTES));
+    let vmstat = || proc_file("vmstat").unwrap_or_default();
+    match read_path_capped(&root.join("memory.stat"), MAX_SMALL_FILE_BYTES) {
         Ok(stat) => {
-            let f = |k: &str| parse_kv_u64(&stat, k).ok_or_else(|| invalid("root memory.stat"));
+            let f = |k: &str| parse_kv_u64(&stat, k);
             let (anon, file, inactive) = (f("anon")?, f("file")?, f("inactive_file")?);
             let usage = anon.saturating_add(file);
-            let (pg, pgmaj) = match (
-                parse_kv_u64(&stat, "pgfault"),
-                parse_kv_u64(&stat, "pgmajfault"),
-            ) {
+            let (pg, pgmaj) = match (f("pgfault"), f("pgmajfault")) {
                 (Some(a), Some(b)) => (Some(a), Some(b)),
                 _ => {
                     let v = vmstat();
                     (parse_kv_u64(&v, "pgfault"), parse_kv_u64(&v, "pgmajfault"))
                 }
             };
-            Ok(MemoryDetail {
+            Some(MemoryDetail {
                 usage,
                 working_set: usage.saturating_sub(inactive),
                 rss: Some(anon),
@@ -756,15 +963,15 @@ fn read_root_memory_detail(root: &Path, proc_root: &Path) -> io::Result<MemoryDe
             })
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mi = std::fs::read_to_string(proc_root.join("meminfo"))?;
-            let g = |k: &str| meminfo_bytes(&mi, k).ok_or_else(|| invalid("/proc/meminfo"));
+            let mi = proc_file("meminfo")?;
+            let g = |k: &str| meminfo_bytes(&mi, k);
             let anon = g("AnonPages")?;
             let file = g("Buffers")?
                 .saturating_add(g("Cached")?)
-                .saturating_add(meminfo_bytes(&mi, "SwapCached").unwrap_or(0));
+                .saturating_add(g("SwapCached").unwrap_or(0));
             let usage = anon.saturating_add(file);
             let v = vmstat();
-            Ok(MemoryDetail {
+            Some(MemoryDetail {
                 usage,
                 working_set: usage.saturating_sub(g("Inactive(file)")?),
                 rss: Some(anon),
@@ -773,7 +980,7 @@ fn read_root_memory_detail(root: &Path, proc_root: &Path) -> io::Result<MemoryDe
                 limit: None,
             })
         }
-        Err(e) => Err(e),
+        Err(_) => None,
     }
 }
 
@@ -831,10 +1038,11 @@ pub fn network_stats(mut ifaces: Vec<InterfaceStats>, time: i64) -> Option<Netwo
     })
 }
 
-/// `statvfs` of `path` as [`FsStats`] (filesystem-wide usage).
+/// `fstatvfs` of the already-opened directory `dir` as [`FsStats`]
+/// (filesystem-wide usage; the path is never resolved again).
 #[must_use]
-pub fn statvfs_stats(path: &Path, time: i64) -> Option<FsStats> {
-    let s = rustix::fs::statvfs(path).ok()?;
+pub fn fstatvfs_stats(dir: BorrowedFd<'_>, time: i64) -> Option<FsStats> {
+    let s = rustix::fs::fstatvfs(dir).ok()?;
     let unit = if s.f_frsize == 0 {
         s.f_bsize
     } else {
@@ -852,54 +1060,183 @@ pub fn statvfs_stats(path: &Path, time: i64) -> Option<FsStats> {
     })
 }
 
+// -----------------------------------------------------------------------------
+// FD-confined filesystem access
+// -----------------------------------------------------------------------------
+
+/// `openat` flags of every directory below a trusted root: never a symlink,
+/// always a directory, never inherited.
+fn confined_dir_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+/// Pin the trusted, operator-configured root `path` (the kubelet pods
+/// directory, the CRI log root, `/proc`, a filesystem probe directory) as a
+/// directory fd; everything below it is reached only relative to this fd.
+fn open_trusted_root(path: &Path) -> Option<OwnedFd> {
+    rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()
+}
+
+fn is_component(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.contains('/') && !s.contains('\0')
+}
+
+/// Open the directory `parts` (one path component each) beneath `root`, one
+/// `openat(O_DIRECTORY | O_NOFOLLOW)` per component: a symlink, `..` or a
+/// non-directory anywhere refuses (`None`), so the result is always inside
+/// `root`'s tree.
+fn open_beneath(root: BorrowedFd<'_>, parts: &[&str]) -> Option<OwnedFd> {
+    let mut cur: Option<OwnedFd> = None;
+    for part in parts {
+        if !is_component(part) {
+            return None;
+        }
+        let parent = cur.as_ref().map_or(root, AsFd::as_fd);
+        cur = Some(rustix::fs::openat(parent, *part, confined_dir_flags(), Mode::empty()).ok()?);
+    }
+    cur
+}
+
+// `st_dev` / `st_ino` / `st_blocks` widths differ per architecture.
+#[allow(clippy::useless_conversion)]
+fn dev_ino(st: &rustix::fs::Stat) -> (u64, u64) {
+    (u64::from(st.st_dev), u64::from(st.st_ino))
+}
+
+#[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions)]
+fn allocated_bytes(st: &rustix::fs::Stat) -> u64 {
+    u64::try_from(st.st_blocks).unwrap_or(0).saturating_mul(512)
+}
+
 /// Disk usage of one tree: allocated bytes and inodes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiskUsage {
     /// Allocated bytes (`st_blocks × 512`), like `du`.
     pub bytes: u64,
-    /// Inodes (files, directories, links) in the tree.
+    /// Inodes (files, directories, links) in the tree, hard links once.
     pub inodes: u64,
 }
 
-/// Disk usage of the tree at `root` without following symlinks or leaving its
-/// filesystem; `None` when unreadable or larger than `max_entries` entries /
-/// [`MAX_DU_DEPTH`] levels (never a silent undercount).
-#[must_use]
-pub fn bounded_du(root: &Path, max_entries: usize) -> Option<DiskUsage> {
-    let meta = std::fs::symlink_metadata(root).ok()?;
-    let dev = meta.dev();
-    let mut usage = DiskUsage {
-        bytes: meta.blocks().saturating_mul(512),
-        inodes: 1,
-    };
-    if !meta.is_dir() {
-        return Some(usage);
-    }
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-    let mut seen = 0usize;
-    while let Some((dir, depth)) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).ok()? {
-            let entry = entry.ok()?;
-            seen += 1;
-            if seen > max_entries {
-                return None;
+/// One bounded, fd-confined disk-usage walk.
+struct Walk<'a> {
+    ctx: &'a CollectCtx,
+    dev: u64,
+    seen: HashSet<(u64, u64)>,
+    entries: usize,
+    max_entries: usize,
+    usage: DiskUsage,
+}
+
+impl Walk<'_> {
+    /// Add the tree below the open directory `dir`; `Ok(false)` gives the
+    /// reading up (unreadable, a bound reached, the tree changed under us).
+    fn dir(&mut self, dir: BorrowedFd<'_>, depth: usize) -> Result<bool, SummaryError> {
+        let Ok(listing) = Dir::read_from(dir) else {
+            return Ok(false);
+        };
+        for entry in listing {
+            let Ok(entry) = entry else {
+                return Ok(false);
+            };
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
             }
-            let m = entry.metadata().ok()?;
-            if m.dev() != dev {
+            self.entries += 1;
+            if self.entries > self.max_entries || !self.ctx.take_entry() {
+                return Ok(false);
+            }
+            if self.entries % DEADLINE_CHECK_EVERY == 0 {
+                self.ctx.check()?;
+            }
+            let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                // Removed since the listing (a rotated log): not usage.
+                Err(e) if e == rustix::io::Errno::NOENT => continue,
+                Err(_) => return Ok(false),
+            };
+            let id = dev_ino(&st);
+            if id.0 != self.dev {
                 // A mount below the tree: not this tree's usage.
                 continue;
             }
-            usage.bytes = usage.bytes.saturating_add(m.blocks().saturating_mul(512));
-            usage.inodes = usage.inodes.saturating_add(1);
-            if m.is_dir() {
-                if depth + 1 > MAX_DU_DEPTH {
-                    return None;
-                }
-                stack.push((entry.path(), depth + 1));
+            if !self.seen.insert(id) {
+                // Another hard link to an inode already counted.
+                continue;
+            }
+            self.usage.bytes = self.usage.bytes.saturating_add(allocated_bytes(&st));
+            self.usage.inodes = self.usage.inodes.saturating_add(1);
+            if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+                continue;
+            }
+            if depth + 1 > MAX_DU_DEPTH {
+                return Ok(false);
+            }
+            let sub = match rustix::fs::openat(dir, name, confined_dir_flags(), Mode::empty()) {
+                Ok(fd) => fd,
+                Err(e) if e == rustix::io::Errno::NOENT => continue,
+                Err(_) => return Ok(false),
+            };
+            // The directory opened must be the one stat'ed (no swap for a
+            // symlink, another directory or a new mount in between).
+            if rustix::fs::fstat(&sub).map(|s| dev_ino(&s)) != Ok(id) {
+                return Ok(false);
+            }
+            if !self.dir(sub.as_fd(), depth + 1)? {
+                return Ok(false);
             }
         }
+        Ok(true)
     }
-    Some(usage)
+}
+
+/// Disk usage of the tree below the open directory `dir` without following
+/// symlinks or leaving its filesystem (`st_dev` of every entry and every
+/// opened directory checked), counting each inode once; `Ok(None)` when
+/// unreadable or larger than `max_entries` entries / [`MAX_DU_DEPTH`] levels
+/// or `ctx`'s request budget (never a silent undercount).
+///
+/// # Errors
+/// [`SummaryError::DeadlineExceeded`].
+pub fn du_fd(
+    dir: BorrowedFd<'_>,
+    max_entries: usize,
+    ctx: &CollectCtx,
+) -> Result<Option<DiskUsage>, SummaryError> {
+    ctx.check()?;
+    let Ok(st) = rustix::fs::fstat(dir) else {
+        return Ok(None);
+    };
+    let id = dev_ino(&st);
+    let mut walk = Walk {
+        ctx,
+        dev: id.0,
+        seen: HashSet::from([id]),
+        entries: 0,
+        max_entries,
+        usage: DiskUsage {
+            bytes: allocated_bytes(&st),
+            inodes: 1,
+        },
+    };
+    Ok(walk.dir(dir, 0)?.then_some(walk.usage))
+}
+
+/// [`du_fd`] of the directory at `root` (not followed when it is a symlink),
+/// with a fresh request budget and no deadline to speak of.
+#[must_use]
+pub fn bounded_du(root: &Path, max_entries: usize) -> Option<DiskUsage> {
+    let fd = rustix::fs::open(root, confined_dir_flags(), Mode::empty()).ok()?;
+    let ctx = CollectCtx::new(
+        SummaryOptions::default(),
+        Instant::now() + Duration::from_secs(3_600),
+    );
+    du_fd(fd.as_fd(), max_entries, &ctx).ok().flatten()
 }
 
 /// `btime` (boot time, Unix seconds) of a `/proc/stat` text.
@@ -942,23 +1279,104 @@ pub fn loadavg_total_tasks(text: &str) -> Option<u64> {
         .ok()
 }
 
-fn read_cpu_ns(dir: &Path) -> Option<u64> {
-    crate::stats::read_cgroup_v2_cpu(dir)
-        .ok()
-        .and_then(|usec| usec.checked_mul(1_000))
+/// The cgroup v2 path (`0::<path>`) of a `/proc/<pid>/cgroup` text.
+#[must_use]
+pub fn proc_cgroup_v2_path(text: &str) -> Option<&str> {
+    text.lines().find_map(|l| l.strip_prefix("0::"))
 }
 
-fn cgroup_pids(dir: &Path) -> Vec<u32> {
-    std::fs::read_to_string(dir.join("cgroup.procs"))
+/// Upstream `rlimit.maxpid`: `kernel.pid_max`, lowered to `kernel.threads-max`
+/// when that is smaller (either alone when only one is readable).
+#[must_use]
+pub fn max_pid(pid_max: Option<u64>, threads_max: Option<u64>) -> Option<u64> {
+    match (pid_max, threads_max) {
+        (Some(p), Some(t)) => Some(p.min(t)),
+        (p, t) => p.or(t),
+    }
+}
+
+fn read_cpu_ns(dir: &Path) -> Option<u64> {
+    let text = read_path_capped(&dir.join("cpu.stat"), MAX_SMALL_FILE_BYTES).ok()?;
+    parse_kv_u64(&text, "usage_usec")?.checked_mul(1_000)
+}
+
+fn cgroup_pids(dir: &Path) -> Option<Vec<u32>> {
+    read_path_capped(&dir.join("cgroup.procs"), MAX_LARGE_FILE_BYTES)
+        .ok()
         .map(|s| s.lines().filter_map(|l| l.trim().parse().ok()).collect())
-        .unwrap_or_default()
+}
+
+/// `/<rel>` of a cgroup path relative to the cgroup root (as
+/// `/proc/<pid>/cgroup` spells it), or `None` for anything but plain
+/// components.
+fn cgroup_abs_name(rel: &Path) -> Option<String> {
+    let mut out = String::new();
+    for c in rel.components() {
+        let Component::Normal(part) = c else {
+            return None;
+        };
+        out.push('/');
+        out.push_str(part.to_str()?);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The network of the pod whose container cgroups are `cgroups` (each
+/// `(cgroup name as /proc/<pid>/cgroup spells it, its pids)`): for up to
+/// [`MAX_NETNS_PROBES`] pids, `/proc/<pid>` is pinned as a directory fd, its
+/// `cgroup` (read through that fd) must still name the container's cgroup or
+/// one below it, and `net/dev` is then read through the SAME fd — a pid that
+/// exited and was reused by another process fails the check (or reads `ESRCH`
+/// through the stale fd), so another pod's or the host's network is never
+/// reported. No verified process: no network.
+fn pod_network(
+    proc: BorrowedFd<'_>,
+    cgroups: &[(String, Vec<u32>)],
+    now: i64,
+) -> Option<NetworkStats> {
+    let candidates = cgroups
+        .iter()
+        .flat_map(|(cg, pids)| pids.iter().map(move |pid| (cg.as_str(), *pid)))
+        .take(MAX_NETNS_PROBES);
+    for (cg, pid) in candidates {
+        let Ok(pid_dir) = rustix::fs::openat(
+            proc,
+            pid.to_string().as_str(),
+            confined_dir_flags(),
+            Mode::empty(),
+        ) else {
+            continue;
+        };
+        let Some(cgroup_text) = read_at(pid_dir.as_fd(), "cgroup", MAX_SMALL_FILE_BYTES) else {
+            continue;
+        };
+        let in_pod = proc_cgroup_v2_path(&cgroup_text).is_some_and(|p| {
+            p.strip_prefix(cg)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        if !in_pod {
+            continue;
+        }
+        let Some(text) = read_at(pid_dir.as_fd(), "net/dev", MAX_LARGE_FILE_BYTES) else {
+            continue;
+        };
+        let ifaces = parse_net_dev(&text)
+            .into_iter()
+            .filter(|i| i.name != "lo")
+            .collect();
+        return network_stats(ifaces, now);
+    }
+    None
 }
 
 // -----------------------------------------------------------------------------
 // Collector
 // -----------------------------------------------------------------------------
 
-/// Where the collector reads the host.
+/// Where the collector reads the host. Every directory here is a trusted,
+/// operator-configured root: it is opened once per request and everything
+/// below it (pod log directories, volume directories, `/proc/<pid>`) is
+/// reached only through `openat` relative to that pinned fd.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostPaths {
     /// cgroup v2 mount (`/sys/fs/cgroup`).
@@ -969,10 +1387,15 @@ pub struct HostPaths {
     pub node_fs: Option<PathBuf>,
     /// Directory whose filesystem is `runtime.imageFs` and container `rootfs`.
     pub image_fs: Option<PathBuf>,
+    /// CRI log root: container logs at `<ns>_<pod>_<uid>/<container>/`.
+    pub log_root: Option<PathBuf>,
+    /// Kubelet pods directory: volumes at `<uid>/volumes/<name>/`.
+    pub pods_dir: Option<PathBuf>,
 }
 
 impl HostPaths {
-    /// Production paths: `/sys/fs/cgroup`, `/proc`, no filesystems.
+    /// Production paths: `cgroup_root`, `/proc`, no filesystems, no logs or
+    /// volumes.
     #[must_use]
     pub fn new(cgroup_root: impl Into<PathBuf>) -> Self {
         Self {
@@ -980,6 +1403,8 @@ impl HostPaths {
             proc_root: PathBuf::from("/proc"),
             node_fs: None,
             image_fs: None,
+            log_root: None,
+            pods_dir: None,
         }
     }
 }
@@ -987,7 +1412,7 @@ impl HostPaths {
 /// How a container's CPU / memory usage is obtained.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContainerUsage {
-    /// Its cgroup v2 leaf, relative to [`HostPaths::cgroup_root`] (or absolute).
+    /// Its cgroup v2 leaf, relative to [`HostPaths::cgroup_root`].
     Cgroup(PathBuf),
     /// A synthetic reading (a fake runtime): cumulative CPU and working set.
     Synthetic {
@@ -1003,17 +1428,19 @@ pub enum ContainerUsage {
 /// One container of a [`SummaryPod`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryContainer {
-    /// Container name.
+    /// Container name (its CRI log directory is
+    /// `<log root>/<ns>_<pod>_<uid>/<name>`).
     pub name: String,
     /// Start time (Unix seconds).
     pub start_time: Option<i64>,
     /// Usage source.
     pub usage: ContainerUsage,
-    /// Its CRI log directory (`<logs>/<ns>_<pod>_<uid>/<container>`).
-    pub log_dir: Option<PathBuf>,
 }
 
-/// One pod of the node inventory handed to [`SummaryCollector::collect`].
+/// One pod of the node inventory handed to [`SummaryCollector::collect`]
+/// (pure data: the collector itself finds the pod's log and volume
+/// directories, fd-confined, below [`HostPaths::log_root`] /
+/// [`HostPaths::pods_dir`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryPod {
     /// Namespace.
@@ -1028,8 +1455,6 @@ pub struct SummaryPod {
     pub cgroup_rel_path: Option<PathBuf>,
     /// Running containers.
     pub containers: Vec<SummaryContainer>,
-    /// Kubelet volume directories (`name`, path).
-    pub volumes: Vec<(String, PathBuf)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1040,9 +1465,12 @@ struct RatePoint {
 }
 
 /// `(new point, usageNanoCores)` for a cumulative reading `cum_ns` at `now`
-/// given the previous point.
+/// given the previous point. A reading no newer than the previous point (an
+/// overlapping scrape that read before the one already recorded) never moves
+/// the point: it neither resets the window nor regresses the rate.
 fn nano_cores(prev: Option<RatePoint>, cum_ns: u64, now: Instant) -> (RatePoint, Option<u64>) {
     match prev {
+        Some(p) if now <= p.at => (p, p.rate),
         Some(p) if cum_ns >= p.cum_ns => {
             let dt = now.saturating_duration_since(p.at);
             if dt < MIN_RATE_WINDOW {
@@ -1103,7 +1531,48 @@ impl Raw {
     }
 }
 
-/// Live `/stats/summary` collector over cgroup v2, procfs and `statvfs`,
+/// The trusted roots of one request, pinned as directory fds.
+struct Roots {
+    proc: Option<OwnedFd>,
+    logs: Option<OwnedFd>,
+    pods: Option<OwnedFd>,
+    node_fs: Option<FsStats>,
+    image_fs: Option<FsStats>,
+}
+
+impl Roots {
+    fn proc(&self) -> Option<BorrowedFd<'_>> {
+        self.proc.as_ref().map(AsFd::as_fd)
+    }
+
+    fn proc_text(&self, rel: &str, max: usize) -> Option<String> {
+        self.proc().and_then(|p| read_at(p, rel, max))
+    }
+}
+
+/// Ephemeral-storage accumulator of one pod (`None` once a part is unknown).
+#[derive(Debug, Clone, Copy)]
+struct Ephemeral {
+    bytes: Option<u64>,
+    inodes: Option<u64>,
+}
+
+impl Ephemeral {
+    fn add(&mut self, du: Option<DiskUsage>) {
+        match du {
+            Some(d) => {
+                self.bytes = self.bytes.map(|u| u.saturating_add(d.bytes));
+                self.inodes = self.inodes.map(|u| u.saturating_add(d.inodes));
+            }
+            None => {
+                self.bytes = None;
+                self.inodes = None;
+            }
+        }
+    }
+}
+
+/// Live `/stats/summary` collector over cgroup v2, procfs and `fstatvfs`,
 /// keeping the previous CPU readings for `usageNanoCores`.
 #[derive(Debug)]
 pub struct SummaryCollector {
@@ -1133,54 +1602,99 @@ impl SummaryCollector {
         }
     }
 
-    fn proc_text(&self, rel: &str) -> Option<String> {
-        std::fs::read_to_string(self.paths.proc_root.join(rel)).ok()
+    fn container_raw(&self, usage: &ContainerUsage) -> Raw {
+        match usage {
+            ContainerUsage::Cgroup(rel) => self.read_cgroup(rel),
+            ContainerUsage::Synthetic {
+                cpu_ns,
+                memory_bytes,
+            } => Raw {
+                cpu_ns: Some(*cpu_ns),
+                mem: Some(MemoryDetail {
+                    usage: *memory_bytes,
+                    working_set: *memory_bytes,
+                    ..MemoryDetail::default()
+                }),
+            },
+            ContainerUsage::Unknown => Raw::default(),
+        }
     }
 
-    /// Collect the node and `pods` now.
-    #[must_use]
-    pub fn collect(&self, node_name: &str, pods: &[SummaryPod]) -> Summary {
-        self.collect_at(node_name, pods, unix_now(), Instant::now())
+    fn open_roots(&self, opts: SummaryOptions, now: i64) -> Roots {
+        let proc = open_trusted_root(&self.paths.proc_root);
+        if opts.only_cpu_and_memory {
+            return Roots {
+                proc,
+                logs: None,
+                pods: None,
+                node_fs: None,
+                image_fs: None,
+            };
+        }
+        let fs_of = |p: &Option<PathBuf>| {
+            p.as_deref()
+                .and_then(open_trusted_root)
+                .and_then(|fd| fstatvfs_stats(fd.as_fd(), now))
+        };
+        Roots {
+            proc,
+            logs: self.paths.log_root.as_deref().and_then(open_trusted_root),
+            pods: self.paths.pods_dir.as_deref().and_then(open_trusted_root),
+            node_fs: fs_of(&self.paths.node_fs),
+            image_fs: fs_of(&self.paths.image_fs),
+        }
+    }
+
+    /// Collect the node and `pods` now, within `ctx`.
+    ///
+    /// # Errors
+    /// [`SummaryError::DeadlineExceeded`].
+    pub fn collect(
+        &self,
+        node_name: &str,
+        pods: &[SummaryPod],
+        ctx: &CollectCtx,
+    ) -> Result<Summary, SummaryError> {
+        self.collect_at(node_name, pods, ctx, unix_now(), Instant::now())
     }
 
     /// Collect at an explicit wall-clock second and monotonic instant.
-    #[must_use]
+    ///
+    /// `ctx.opts().only_cpu_and_memory` skips every filesystem walk, `statvfs`
+    /// and network / process read (only CPU and memory are collected); the
+    /// deadline is checked between pods and inside walks.
+    ///
+    /// # Errors
+    /// [`SummaryError::DeadlineExceeded`].
     pub fn collect_at(
         &self,
         node_name: &str,
         pods: &[SummaryPod],
+        ctx: &CollectCtx,
         now: i64,
         mono: Instant,
-    ) -> Summary {
+    ) -> Result<Summary, SummaryError> {
+        ctx.check()?;
+        let opts = ctx.opts();
+        let roots = self.open_roots(opts, now);
+
         // 1. Raw readings, without holding the rate lock (file I/O).
         let node_raw = Raw {
             cpu_ns: read_cpu_ns(&self.paths.cgroup_root).or_else(|| {
-                self.proc_text("stat")
+                roots
+                    .proc_text("stat", MAX_LARGE_FILE_BYTES)
                     .as_deref()
                     .and_then(proc_stat_busy_ns)
             }),
-            mem: read_root_memory_detail(&self.paths.cgroup_root, &self.paths.proc_root).ok(),
+            mem: read_root_memory_detail(&self.paths.cgroup_root, roots.proc()),
         };
         let mut pod_raws: Vec<(Raw, Vec<Raw>)> = Vec::with_capacity(pods.len());
         for p in pods {
+            ctx.check()?;
             let ctrs: Vec<Raw> = p
                 .containers
                 .iter()
-                .map(|c| match &c.usage {
-                    ContainerUsage::Cgroup(rel) => self.read_cgroup(rel),
-                    ContainerUsage::Synthetic {
-                        cpu_ns,
-                        memory_bytes,
-                    } => Raw {
-                        cpu_ns: Some(*cpu_ns),
-                        mem: Some(MemoryDetail {
-                            usage: *memory_bytes,
-                            working_set: *memory_bytes,
-                            ..MemoryDetail::default()
-                        }),
-                    },
-                    ContainerUsage::Unknown => Raw::default(),
-                })
+                .map(|c| self.container_raw(&c.usage))
                 .collect();
             let mut pod = match &p.cgroup_rel_path {
                 Some(rel) => self.read_cgroup(rel),
@@ -1197,7 +1711,8 @@ impl SummaryCollector {
             pod_raws.push((pod, ctrs));
         }
 
-        // 2. Rates (brief lock; keys not seen this round are dropped).
+        // 2. Rates (brief lock). Keys not seen this round are dropped unless
+        //    a newer overlapping scrape recorded them.
         let mut rate_of: BTreeMap<String, Option<u64>> = BTreeMap::new();
         {
             let mut guard = self.rates.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1223,6 +1738,7 @@ impl SummaryCollector {
                     );
                 }
             }
+            next.extend(prev.into_iter().filter(|(_, p)| p.at > mono));
             *guard = next;
         }
         let cpu = |key: &str, raw: &Raw| {
@@ -1234,59 +1750,177 @@ impl SummaryCollector {
         };
 
         // 3. Assemble.
-        let node_fs = self
-            .paths
-            .node_fs
-            .as_deref()
-            .and_then(|p| statvfs_stats(p, now));
-        let image_fs = self
-            .paths
-            .image_fs
-            .as_deref()
-            .and_then(|p| statvfs_stats(p, now));
-        let capacity = self
-            .proc_text("meminfo")
+        let capacity = roots
+            .proc_text("meminfo", MAX_SMALL_FILE_BYTES)
             .as_deref()
             .and_then(|m| meminfo_bytes(m, "MemTotal"));
-        let node = NodeStats {
+        let mut node = NodeStats {
             node_name: node_name.to_owned(),
-            start_time: self.proc_text("stat").as_deref().and_then(proc_stat_btime),
+            start_time: roots
+                .proc_text("stat", MAX_LARGE_FILE_BYTES)
+                .as_deref()
+                .and_then(proc_stat_btime),
             cpu: cpu("node", &node_raw),
             memory: node_raw.mem.map(|m| m.stats(now, capacity)),
-            network: self.proc_text("net/dev").and_then(|t| {
-                let ifaces = parse_net_dev(&t)
-                    .into_iter()
-                    .filter(|i| {
-                        !IGNORED_NODE_INTERFACE_PREFIXES
-                            .iter()
-                            .any(|p| i.name.starts_with(p))
-                    })
-                    .collect();
-                network_stats(ifaces, now)
-            }),
-            fs: node_fs,
-            runtime: image_fs.map(|f| RuntimeStats { image_fs: Some(f) }),
-            rlimit: Some(RlimitStats {
+            ..NodeStats::default()
+        };
+        if !opts.only_cpu_and_memory {
+            let small = |rel: &str| {
+                roots
+                    .proc_text(rel, MAX_SMALL_FILE_BYTES)
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            };
+            node.network = roots
+                .proc_text("net/dev", MAX_LARGE_FILE_BYTES)
+                .and_then(|t| {
+                    let ifaces = parse_net_dev(&t)
+                        .into_iter()
+                        .filter(|i| {
+                            !IGNORED_NODE_INTERFACE_PREFIXES
+                                .iter()
+                                .any(|p| i.name.starts_with(p))
+                        })
+                        .collect();
+                    network_stats(ifaces, now)
+                });
+            node.fs = roots.node_fs;
+            node.runtime = roots.image_fs.map(|f| RuntimeStats { image_fs: Some(f) });
+            node.rlimit = Some(RlimitStats {
                 time: now,
-                max_pid: self
-                    .proc_text("sys/kernel/pid_max")
-                    .and_then(|s| s.trim().parse().ok()),
-                cur_proc: self
-                    .proc_text("loadavg")
+                max_pid: max_pid(small("sys/kernel/pid_max"), small("sys/kernel/threads-max")),
+                cur_proc: roots
+                    .proc_text("loadavg", MAX_SMALL_FILE_BYTES)
                     .as_deref()
                     .and_then(loadavg_total_tasks),
-            }),
-        };
+            });
+        }
 
-        let mut out: Vec<PodStats> = pods
-            .iter()
-            .zip(&pod_raws)
-            .map(|(p, (pod, ctrs))| self.pod_stats(p, pod, ctrs, now, node_fs, image_fs, &cpu))
-            .collect();
+        let mut out: Vec<PodStats> = Vec::with_capacity(pods.len());
+        for (p, (pod, ctrs)) in pods.iter().zip(&pod_raws) {
+            ctx.check()?;
+            out.push(self.pod_stats(p, pod, ctrs, now, &roots, ctx, &cpu)?);
+        }
         out.sort_by(|a, b| {
             (&a.pod_ref.namespace, &a.pod_ref.name).cmp(&(&b.pod_ref.namespace, &b.pod_ref.name))
         });
-        Summary { node, pods: out }
+        ctx.check()?;
+        Ok(Summary { node, pods: out })
+    }
+
+    /// The container's log directory `<ns>_<pod>_<uid>/<container>` below the
+    /// pinned log root, as `logs` [`FsStats`] (`fstatvfs` of the opened
+    /// directory plus its bounded walk).
+    fn container_logs(
+        p: &SummaryPod,
+        c: &SummaryContainer,
+        roots: &Roots,
+        now: i64,
+        ctx: &CollectCtx,
+        eph: &mut Ephemeral,
+    ) -> Result<Option<FsStats>, SummaryError> {
+        let Some(logs) = roots.logs.as_ref() else {
+            return Ok(None);
+        };
+        let pod_dir = format!("{}_{}_{}", p.namespace, p.name, p.uid);
+        let Some(dir) = open_beneath(logs.as_fd(), &[pod_dir.as_str(), c.name.as_str()]) else {
+            return Ok(None);
+        };
+        let du = du_fd(dir.as_fd(), MAX_DU_ENTRIES, ctx)?;
+        eph.add(du);
+        let Some(base) = fstatvfs_stats(dir.as_fd(), now).or(roots.node_fs) else {
+            return Ok(None);
+        };
+        Ok(Some(FsStats {
+            used_bytes: du.map(|d| d.bytes),
+            inodes_used: du.map(|d| d.inodes),
+            ..base
+        }))
+    }
+
+    /// The pod's volume directories `<uid>/volumes/<name>` below the pinned
+    /// pods directory: names that are DNS-1123 labels, real directories (never
+    /// symlinks), sorted, at most [`MAX_POD_VOLUMES`]. A volume on its own
+    /// mount (tmpfs, a PV) reports its filesystem's usage; one on the kubelet
+    /// filesystem a bounded walk (counted into `eph`).
+    fn pod_volumes(
+        p: &SummaryPod,
+        roots: &Roots,
+        now: i64,
+        ctx: &CollectCtx,
+        eph: &mut Ephemeral,
+    ) -> Result<Vec<VolumeStats>, SummaryError> {
+        let Some(pods) = roots.pods.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let Some(vols) = open_beneath(pods.as_fd(), &[p.uid.as_str(), "volumes"]) else {
+            return Ok(Vec::new());
+        };
+        let Ok(parent_dev) = rustix::fs::fstat(&vols).map(|s| dev_ino(&s).0) else {
+            return Ok(Vec::new());
+        };
+        let Ok(listing) = Dir::read_from(&vols) else {
+            return Ok(Vec::new());
+        };
+        let mut names: Vec<String> = Vec::new();
+        let mut complete = true;
+        for entry in listing {
+            let Ok(entry) = entry else {
+                complete = false;
+                break;
+            };
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            if names.len() >= MAX_POD_VOLUMES || !ctx.take_entry() {
+                complete = false;
+                break;
+            }
+            if entry.file_type() != FileType::Directory && entry.file_type() != FileType::Unknown {
+                continue;
+            }
+            let Ok(name) = name.to_str() else {
+                continue;
+            };
+            if is_dns1123_label(name) {
+                names.push(name.to_owned());
+            }
+        }
+        if !complete {
+            // Volumes left unlisted: the pod total would be an undercount.
+            eph.add(None);
+        }
+        names.sort();
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            ctx.check()?;
+            let Some(dir) = open_beneath(vols.as_fd(), &[name.as_str()]) else {
+                continue;
+            };
+            let Some(fs) = fstatvfs_stats(dir.as_fd(), now) else {
+                continue;
+            };
+            let Ok(own_dev) = rustix::fs::fstat(&dir).map(|s| dev_ino(&s).0) else {
+                continue;
+            };
+            let (used, inodes_used) = if own_dev == parent_dev {
+                let du = du_fd(dir.as_fd(), MAX_DU_ENTRIES, ctx)?;
+                eph.add(du);
+                (du.map(|d| d.bytes), du.map(|d| d.inodes))
+            } else {
+                // Its own mount (tmpfs, a PV): filesystem-wide usage.
+                (fs.used_bytes, fs.inodes_used)
+            };
+            out.push(VolumeStats {
+                name,
+                fs: FsStats {
+                    used_bytes: used,
+                    inodes_used,
+                    ..fs
+                },
+            });
+        }
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1296,42 +1930,33 @@ impl SummaryCollector {
         pod: &Raw,
         ctrs: &[Raw],
         now: i64,
-        node_fs: Option<FsStats>,
-        image_fs: Option<FsStats>,
+        roots: &Roots,
+        ctx: &CollectCtx,
         cpu: &dyn Fn(&str, &Raw) -> Option<CpuStats>,
-    ) -> PodStats {
+    ) -> Result<PodStats, SummaryError> {
+        let full = !ctx.opts().only_cpu_and_memory;
         let pod_key = format!("pod/{}/{}/{}", p.namespace, p.name, p.uid);
-        let mut ephemeral_used = Some(0u64);
-        let mut ephemeral_inodes = Some(0u64);
-        let mut add_used = |du: Option<DiskUsage>| match du {
-            Some(d) => {
-                ephemeral_used = ephemeral_used.map(|u| u.saturating_add(d.bytes));
-                ephemeral_inodes = ephemeral_inodes.map(|u| u.saturating_add(d.inodes));
-            }
-            None => {
-                ephemeral_used = None;
-                ephemeral_inodes = None;
-            }
+        let mut eph = Ephemeral {
+            bytes: Some(0),
+            inodes: Some(0),
         };
-        let mut pids = 0u64;
-        let mut netns_pid: Option<u32> = None;
+        let mut pids_total: Option<u64> = None;
+        let mut cgroups: Vec<(String, Vec<u32>)> = Vec::new();
         let mut containers = Vec::with_capacity(p.containers.len());
         for (c, raw) in p.containers.iter().zip(ctrs) {
-            if let ContainerUsage::Cgroup(rel) = &c.usage {
-                let ps = cgroup_pids(&self.abs(rel));
-                pids = pids.saturating_add(u64::try_from(ps.len()).unwrap_or(u64::MAX));
-                netns_pid = netns_pid.or_else(|| ps.first().copied());
+            let mut logs = None;
+            if full {
+                if let ContainerUsage::Cgroup(rel) = &c.usage {
+                    if let Some(pids) = cgroup_pids(&self.abs(rel)) {
+                        let n = u64::try_from(pids.len()).unwrap_or(u64::MAX);
+                        pids_total = Some(pids_total.unwrap_or(0).saturating_add(n));
+                        if let Some(name) = cgroup_abs_name(rel) {
+                            cgroups.push((name, pids));
+                        }
+                    }
+                }
+                logs = Self::container_logs(p, c, roots, now, ctx, &mut eph)?;
             }
-            let logs = c.log_dir.as_deref().and_then(|dir| {
-                let du = bounded_du(dir, MAX_DU_ENTRIES);
-                add_used(du);
-                let base = statvfs_stats(dir, now).or(node_fs)?;
-                Some(FsStats {
-                    used_bytes: du.map(|d| d.bytes),
-                    inodes_used: du.map(|d| d.inodes),
-                    ..base
-                })
-            });
             let key = format!("ctr/{}/{}/{}/{}", p.namespace, p.name, p.uid, c.name);
             containers.push(ContainerStats {
                 name: c.name.clone(),
@@ -1340,7 +1965,7 @@ impl SummaryCollector {
                 memory: raw.mem.map(|m| m.stats(now, None)),
                 // The writable layer's own usage is not metered: capacity /
                 // availability / inodes of the image filesystem only.
-                rootfs: image_fs.map(|f| FsStats {
+                rootfs: roots.image_fs.map(|f| FsStats {
                     used_bytes: None,
                     inodes_used: None,
                     ..f
@@ -1348,42 +1973,14 @@ impl SummaryCollector {
                 logs,
             });
         }
-        let mut volume = Vec::with_capacity(p.volumes.len());
-        for (name, dir) in &p.volumes {
-            let Some(fs) = statvfs_stats(dir, now) else {
-                continue;
-            };
-            let parent_dev = dir
-                .parent()
-                .and_then(|d| std::fs::metadata(d).ok())
-                .map(|m| m.dev());
-            let own_dev = std::fs::metadata(dir).ok().map(|m| m.dev());
-            let (used, inodes_used) = if own_dev.is_some() && own_dev != parent_dev {
-                // Its own mount (tmpfs, a PV): filesystem-wide usage.
-                (fs.used_bytes, fs.inodes_used)
-            } else {
-                let du = bounded_du(dir, MAX_DU_ENTRIES);
-                add_used(du);
-                (du.map(|d| d.bytes), du.map(|d| d.inodes))
-            };
-            volume.push(VolumeStats {
-                name: name.clone(),
-                fs: FsStats {
-                    used_bytes: used,
-                    inodes_used,
-                    ..fs
-                },
-            });
-        }
-        let network = netns_pid.and_then(|pid| {
-            let text = self.proc_text(&format!("{pid}/net/dev"))?;
-            let ifaces = parse_net_dev(&text)
-                .into_iter()
-                .filter(|i| i.name != "lo")
-                .collect();
-            network_stats(ifaces, now)
-        });
-        PodStats {
+        let (volume, network) = if full {
+            let volume = Self::pod_volumes(p, roots, now, ctx, &mut eph)?;
+            let network = roots.proc().and_then(|pr| pod_network(pr, &cgroups, now));
+            (volume, network)
+        } else {
+            (Vec::new(), None)
+        };
+        Ok(PodStats {
             pod_ref: PodReference {
                 name: p.name.clone(),
                 namespace: p.namespace.clone(),
@@ -1395,13 +1992,13 @@ impl SummaryCollector {
             memory: pod.mem.map(|m| m.stats(now, None)),
             network,
             volume,
-            ephemeral_storage: node_fs.map(|f| FsStats {
-                used_bytes: ephemeral_used,
-                inodes_used: ephemeral_inodes,
+            ephemeral_storage: roots.node_fs.map(|f| FsStats {
+                used_bytes: eph.bytes,
+                inodes_used: eph.inodes,
                 ..f
             }),
-            process_count: (pids > 0).then_some(pids),
-        }
+            process_count: pids_total.filter(|n| *n > 0),
+        })
     }
 }
 
@@ -1424,8 +2021,8 @@ impl StaticInventorySummary {
 }
 
 impl SummarySource for StaticInventorySummary {
-    fn summary(&self, node_name: &str) -> Summary {
-        self.collector.collect(node_name, &self.pods)
+    fn summary(&self, node_name: &str, ctx: &CollectCtx) -> Result<Summary, SummaryError> {
+        self.collector.collect(node_name, &self.pods, ctx)
     }
 }
 
@@ -1446,6 +2043,19 @@ mod tests {
         write(dir, "memory.max", max);
     }
 
+    /// A request context with a generous deadline.
+    fn ctx() -> CollectCtx {
+        ctx_with(SummaryOptions::default())
+    }
+
+    fn ctx_with(opts: SummaryOptions) -> CollectCtx {
+        CollectCtx::new(opts, Instant::now() + Duration::from_secs(600))
+    }
+
+    const ONLY: SummaryOptions = SummaryOptions {
+        only_cpu_and_memory: true,
+    };
+
     const NET_DEV: &str = "Inter-|   Receive                                                |  Transmit\n \
          face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    \
          lo:     100       1    0    0    0     0          0         0      100       1    0    0    0     0       0          0\n  \
@@ -1453,9 +2063,10 @@ mod tests {
          vethab12:  999     9    0    0    0     0          0         0      999       9    0    0    0     0       0          0\n";
 
     /// A fixture host: cgroup root + one pod (two containers, one with a
-    /// limit), procfs texts, a log dir and a volume.
+    /// limit), procfs texts (pid 4242 in container `a`'s cgroup), a log dir
+    /// and a volume.
     struct Fixture {
-        _td: tempfile::TempDir,
+        td: tempfile::TempDir,
         paths: HostPaths,
         pods: Vec<SummaryPod>,
     }
@@ -1501,17 +2112,27 @@ mod tests {
         write(&proc_root, "meminfo", "MemTotal:  16 kB\n");
         write(&proc_root.join("net"), "dev", NET_DEV);
         write(&proc_root.join("4242/net"), "dev", NET_DEV);
+        write(&proc_root.join("4242"), "cgroup", "0::/rk/pod-u1/ctr-a\n");
         write(&proc_root.join("sys/kernel"), "pid_max", "4194304\n");
+        write(&proc_root.join("sys/kernel"), "threads-max", "123456\n");
         write(&proc_root, "loadavg", "0.10 0.20 0.30 3/456 789\n");
-        let logs = td.path().join("logs/ns_web_u1/a");
-        write(&logs, "0.log", &"x".repeat(10_000));
-        let vol = td.path().join("kubelet/pods/u1/volumes/cache");
-        write(&vol, "data", &"y".repeat(5_000));
+        write(
+            &td.path().join("logs/ns_web_u1/a"),
+            "0.log",
+            &"x".repeat(10_000),
+        );
+        write(
+            &td.path().join("kubelet/pods/u1/volumes/cache"),
+            "data",
+            &"y".repeat(5_000),
+        );
         let paths = HostPaths {
             cgroup_root: root,
             proc_root,
             node_fs: Some(td.path().join("kubelet")),
             image_fs: Some(td.path().to_path_buf()),
+            log_root: Some(td.path().join("logs")),
+            pods_dir: Some(td.path().join("kubelet/pods")),
         };
         let pods = vec![SummaryPod {
             namespace: "ns".into(),
@@ -1524,22 +2145,15 @@ mod tests {
                     name: "a".into(),
                     start_time: Some(1_700_000_101),
                     usage: ContainerUsage::Cgroup(PathBuf::from("rk/pod-u1/ctr-a")),
-                    log_dir: Some(logs),
                 },
                 SummaryContainer {
                     name: "b".into(),
                     start_time: None,
                     usage: ContainerUsage::Cgroup(PathBuf::from("rk/pod-u1/ctr-b")),
-                    log_dir: None,
                 },
             ],
-            volumes: vec![("cache".into(), vol)],
         }];
-        Fixture {
-            _td: td,
-            paths,
-            pods,
-        }
+        Fixture { td, paths, pods }
     }
 
     #[test]
@@ -1604,10 +2218,39 @@ mod tests {
         );
         assert_eq!(loadavg_total_tasks("0.1 0.2 0.3 3/456 789\n"), Some(456));
         assert_eq!(loadavg_total_tasks("garbage"), None);
+        assert_eq!(
+            proc_cgroup_v2_path("12:pids:/x\n0::/kubepods/pod-1/ctr\n"),
+            Some("/kubepods/pod-1/ctr")
+        );
+        assert_eq!(proc_cgroup_v2_path("1:name=systemd:/\n"), None);
+        assert_eq!(max_pid(Some(4_194_304), Some(123_456)), Some(123_456));
+        assert_eq!(max_pid(Some(32_768), Some(123_456)), Some(32_768));
+        assert_eq!(max_pid(None, Some(7)), Some(7));
+        assert_eq!(max_pid(Some(9), None), Some(9));
+        assert_eq!(max_pid(None, None), None);
     }
 
     #[test]
-    fn rate_window_and_counter_reset() {
+    fn capped_reads_refuse_oversized_files() {
+        let td = tempfile::tempdir().unwrap();
+        write(td.path(), "big", &"1".repeat(100));
+        assert_eq!(
+            read_path_capped(&td.path().join("big"), 100).unwrap().len(),
+            100
+        );
+        assert_eq!(
+            read_path_capped(&td.path().join("big"), 99)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let fd = open_trusted_root(td.path()).unwrap();
+        assert!(read_at(fd.as_fd(), "big", 99).is_none());
+        assert_eq!(read_at(fd.as_fd(), "big", 100).unwrap().len(), 100);
+    }
+
+    #[test]
+    fn rate_window_counter_reset_and_stale_readings() {
         let t0 = Instant::now();
         let (p0, r0) = nano_cores(None, 1_000_000_000, t0);
         assert_eq!(r0, None, "no rate on a first reading");
@@ -1623,6 +2266,52 @@ mod tests {
         // A counter reset (restart) restarts the window.
         let (_p, r4) = nano_cores(Some(p2), 10, t0 + Duration::from_secs(5));
         assert_eq!(r4, None);
+        // An overlapping scrape that read BEFORE the recorded point (a
+        // smaller counter at an older instant) is not a reset: the point
+        // and rate stay.
+        let (p5, r5) = nano_cores(Some(p2), 1_200_000_000, t0 + Duration::from_secs(1));
+        assert_eq!(r5, Some(250_000_000));
+        assert_eq!((p5.at, p5.cum_ns), (p2.at, p2.cum_ns));
+    }
+
+    #[test]
+    fn stale_scrape_neither_resets_nor_prunes_newer_rates() {
+        let fx = fixture();
+        let c = SummaryCollector::new(fx.paths.clone());
+        let t0 = Instant::now();
+        let _ = c
+            .collect_at("n1", &fx.pods, &ctx(), 1_800_000_000, t0)
+            .unwrap();
+        write(&fx.paths.cgroup_root, "cpu.stat", "usage_usec 10000000\n");
+        let s = c
+            .collect_at(
+                "n1",
+                &fx.pods,
+                &ctx(),
+                1_800_000_002,
+                t0 + Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(s.node.cpu.unwrap().usage_nano_cores, Some(500_000_000));
+        // A scrape that started at t0+1s (older than the recorded t0+2s) with
+        // an empty inventory finishes late: it reports the recorded rate and
+        // keeps the newer pod / container points.
+        write(&fx.paths.cgroup_root, "cpu.stat", "usage_usec 9500000\n");
+        let late = c
+            .collect_at(
+                "n1",
+                &[],
+                &ctx(),
+                1_800_000_001,
+                t0 + Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(late.node.cpu.unwrap().usage_nano_cores, Some(500_000_000));
+        assert_eq!(
+            c.rates.lock().unwrap().len(),
+            4,
+            "node + pod + 2 containers"
+        );
     }
 
     #[test]
@@ -1643,11 +2332,143 @@ mod tests {
     }
 
     #[test]
+    fn bounded_du_counts_hard_links_once() {
+        let td = tempfile::tempdir().unwrap();
+        write(td.path(), "f", &"h".repeat(64 * 1024));
+        let single = bounded_du(td.path(), 100).unwrap();
+        for i in 0..3 {
+            std::fs::hard_link(td.path().join("f"), td.path().join(format!("l{i}"))).unwrap();
+        }
+        let linked = bounded_du(td.path(), 100).unwrap();
+        assert_eq!(linked.inodes, single.inodes, "hard links are one inode");
+        assert!(
+            linked.bytes < single.bytes + 64 * 1024,
+            "hard links counted once: {single:?} vs {linked:?}"
+        );
+    }
+
+    /// Symlinks never lead a walk, a log directory or a volume out of its
+    /// trusted root: a symlinked log / volume directory is not reported, a
+    /// symlink inside a tree counts as itself, and a symlinked walk root is
+    /// refused.
+    #[test]
+    fn symlinks_never_escape_the_trusted_roots() {
+        let fx = fixture();
+        let outside = fx.td.path().join("outside");
+        write(&outside, "secret", &"s".repeat(256 * 1024));
+        let outside_du = bounded_du(&outside, 100).unwrap();
+        assert!(outside_du.bytes >= 256 * 1024);
+
+        // A symlink inside a log directory is one small inode, not its target.
+        let logs = fx.td.path().join("logs/ns_web_u1/a");
+        std::os::unix::fs::symlink(&outside, logs.join("escape")).unwrap();
+        let in_tree = bounded_du(&logs, 100).unwrap();
+        assert_eq!(in_tree.inodes, 3, "dir + 0.log + the link itself");
+        assert!(in_tree.bytes < outside_du.bytes, "{in_tree:?}");
+        // A symlinked walk root is refused outright.
+        let link_root = fx.td.path().join("link-root");
+        std::os::unix::fs::symlink(&outside, &link_root).unwrap();
+        assert_eq!(bounded_du(&link_root, 100), None);
+
+        // Container `b`'s log directory and the pod's `evil` volume are
+        // symlinks to `outside`; a symlinked `volumes` directory of a second
+        // pod points there too.
+        std::os::unix::fs::symlink(&outside, fx.td.path().join("logs/ns_web_u1/b")).unwrap();
+        std::os::unix::fs::symlink(&outside, fx.td.path().join("kubelet/pods/u1/volumes/evil"))
+            .unwrap();
+        std::fs::create_dir_all(fx.td.path().join("kubelet/pods/u2")).unwrap();
+        std::os::unix::fs::symlink(&outside, fx.td.path().join("kubelet/pods/u2/volumes")).unwrap();
+        // A `..` uid never climbs out of the pods directory.
+        let mut pods = fx.pods.clone();
+        pods.push(SummaryPod {
+            namespace: "ns".into(),
+            name: "two".into(),
+            uid: "u2".into(),
+            start_time: None,
+            cgroup_rel_path: None,
+            containers: Vec::new(),
+        });
+        pods.push(SummaryPod {
+            namespace: "ns".into(),
+            name: "dots".into(),
+            uid: "..".into(),
+            start_time: None,
+            cgroup_rel_path: None,
+            containers: Vec::new(),
+        });
+        let c = SummaryCollector::new(fx.paths.clone());
+        let s = c
+            .collect_at("n1", &pods, &ctx(), 1_800_000_000, Instant::now())
+            .unwrap();
+        let web = s.pods.iter().find(|p| p.pod_ref.name == "web").unwrap();
+        let b = web.containers.get(1).unwrap();
+        assert!(b.logs.is_none(), "symlinked log dir reported: {b:?}");
+        assert_eq!(
+            web.volume
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            ["cache"],
+            "symlinked volume reported"
+        );
+        let eph = web.ephemeral_storage.unwrap().used_bytes.unwrap();
+        assert!(eph < outside_du.bytes, "outside bytes counted: {eph}");
+        for other in ["two", "dots"] {
+            let p = s.pods.iter().find(|p| p.pod_ref.name == other).unwrap();
+            assert!(p.volume.is_empty(), "{other}: {:?}", p.volume);
+        }
+    }
+
+    /// A pid listed in a container's `cgroup.procs` whose `/proc/<pid>/cgroup`
+    /// no longer names that cgroup (exited, pid reused by another pod or the
+    /// host) never supplies the pod network.
+    #[test]
+    fn pod_network_requires_the_process_in_the_pod_cgroup() {
+        let fx = fixture();
+        let c = SummaryCollector::new(fx.paths.clone());
+        let pod_net = |c: &SummaryCollector| {
+            let s = c
+                .collect_at("n1", &fx.pods, &ctx(), 1_800_000_000, Instant::now())
+                .unwrap();
+            s.pods.first().unwrap().network.clone()
+        };
+        assert_eq!(pod_net(&c).unwrap().default.name, "eth0");
+        // Reused by a process of another pod: rejected.
+        write(
+            &fx.paths.proc_root.join("4242"),
+            "cgroup",
+            "0::/rk/pod-u9/ctr-a\n",
+        );
+        assert!(pod_net(&c).is_none());
+        // A sibling cgroup sharing the prefix is not "below" it.
+        write(
+            &fx.paths.proc_root.join("4242"),
+            "cgroup",
+            "0::/rk/pod-u1/ctr-ab\n",
+        );
+        assert!(pod_net(&c).is_none());
+        // A host process: rejected.
+        write(&fx.paths.proc_root.join("4242"), "cgroup", "0::/\n");
+        assert!(pod_net(&c).is_none());
+        // The next listed pid is in the container's cgroup (one level below):
+        // accepted.
+        write(&fx.paths.proc_root.join("4243/net"), "dev", NET_DEV);
+        write(
+            &fx.paths.proc_root.join("4243"),
+            "cgroup",
+            "0::/rk/pod-u1/ctr-a/sub\n",
+        );
+        assert_eq!(pod_net(&c).unwrap().default.name, "eth0");
+    }
+
+    #[test]
     fn collector_reads_node_pods_containers_and_rates() {
         let fx = fixture();
         let c = SummaryCollector::new(fx.paths.clone());
         let t0 = Instant::now();
-        let s = c.collect_at("n1", &fx.pods, 1_800_000_000, t0);
+        let s = c
+            .collect_at("n1", &fx.pods, &ctx(), 1_800_000_000, t0)
+            .unwrap();
         let node = &s.node;
         assert_eq!(node.node_name, "n1");
         assert_eq!(node.start_time, Some(1_700_000_000));
@@ -1677,7 +2498,11 @@ mod tests {
         assert!(fs.capacity_bytes.unwrap() > 0 && fs.available_bytes.is_some());
         assert!(node.runtime.as_ref().unwrap().image_fs.is_some());
         let rl = node.rlimit.unwrap();
-        assert_eq!((rl.max_pid, rl.cur_proc), (Some(4_194_304), Some(456)));
+        assert_eq!(
+            (rl.max_pid, rl.cur_proc),
+            (Some(123_456), Some(456)),
+            "maxpid = min(pid_max, threads-max)"
+        );
 
         let pod = s.pods.first().unwrap();
         assert_eq!(pod.pod_ref.uid, "u1");
@@ -1702,6 +2527,10 @@ mod tests {
         let logs = a.logs.unwrap();
         assert!(logs.used_bytes.unwrap() >= 10_000, "{logs:?}");
         assert!(a.rootfs.unwrap().used_bytes.is_none());
+        assert!(
+            pod.containers.get(1).unwrap().logs.is_none(),
+            "b has no log dir"
+        );
         let vol = pod.volume.first().unwrap();
         assert_eq!(vol.name, "cache");
         assert!(vol.fs.used_bytes.unwrap() >= 5_000);
@@ -1716,25 +2545,144 @@ mod tests {
             "cpu.stat",
             "usage_usec 2200000\n",
         );
-        let s = c.collect_at("n1", &fx.pods, 1_800_000_002, t0 + Duration::from_secs(2));
+        let s = c
+            .collect_at(
+                "n1",
+                &fx.pods,
+                &ctx(),
+                1_800_000_002,
+                t0 + Duration::from_secs(2),
+            )
+            .unwrap();
         assert_eq!(s.node.cpu.unwrap().usage_nano_cores, Some(500_000_000));
         let a = s.pods.first().unwrap().containers.first().unwrap();
         assert_eq!(a.cpu.unwrap().usage_nano_cores, Some(100_000_000));
         // A pod that disappears drops its rate state.
-        let s = c.collect_at("n1", &[], 1_800_000_004, t0 + Duration::from_secs(4));
+        let s = c
+            .collect_at(
+                "n1",
+                &[],
+                &ctx(),
+                1_800_000_004,
+                t0 + Duration::from_secs(4),
+            )
+            .unwrap();
         assert!(s.pods.is_empty());
         assert_eq!(c.rates.lock().unwrap().len(), 1, "only the node remains");
+    }
+
+    /// `only_cpu_and_memory` does no filesystem walk, `statvfs`, network or
+    /// process read at all (not merely omitting them from the JSON), and
+    /// still computes rates.
+    #[test]
+    fn only_cpu_and_memory_skips_all_disk_and_network_work() {
+        let fx = fixture();
+        let c = SummaryCollector::new(fx.paths.clone());
+        let full = ctx();
+        let _ = c
+            .collect_at("n1", &fx.pods, &full, 1_800_000_000, Instant::now())
+            .unwrap();
+        assert!(full.fs_entries_used() > 0, "a full collection walks");
+
+        let only = ctx_with(ONLY);
+        let s = c
+            .collect_at(
+                "n1",
+                &fx.pods,
+                &only,
+                1_800_000_002,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(only.fs_entries_used(), 0, "no directory entry visited");
+        let n = &s.node;
+        assert!(n.network.is_none() && n.fs.is_none() && n.runtime.is_none() && n.rlimit.is_none());
+        assert!(
+            n.cpu.unwrap().usage_nano_cores.is_some(),
+            "rates still kept"
+        );
+        let p = s.pods.first().unwrap();
+        assert!(p.network.is_none() && p.volume.is_empty() && p.ephemeral_storage.is_none());
+        assert!(p.process_count.is_none());
+        for ctr in &p.containers {
+            assert!(ctr.logs.is_none() && ctr.rootfs.is_none(), "{ctr:?}");
+            assert!(ctr.cpu.is_some() && ctr.memory.is_some());
+        }
+    }
+
+    /// An expired deadline stops the collection (and the walk inside it)
+    /// instead of finishing it.
+    #[test]
+    fn deadline_cancels_collection_and_walks() {
+        let fx = fixture();
+        let c = SummaryCollector::new(fx.paths.clone());
+        let expired = CollectCtx::new(SummaryOptions::default(), Instant::now());
+        assert_eq!(
+            c.collect_at("n1", &fx.pods, &expired, 1_800_000_000, Instant::now()),
+            Err(SummaryError::DeadlineExceeded)
+        );
+        // A walk checks the deadline up front and every DEADLINE_CHECK_EVERY
+        // entries.
+        let td = tempfile::tempdir().unwrap();
+        for i in 0..(DEADLINE_CHECK_EVERY * 2) {
+            write(td.path(), &format!("f{i}"), "x");
+        }
+        let fd = open_trusted_root(td.path()).unwrap();
+        let live = ctx();
+        assert!(du_fd(fd.as_fd(), 1_000, &live).unwrap().is_some());
+        let expired = CollectCtx::new(SummaryOptions::default(), Instant::now());
+        assert_eq!(
+            du_fd(fd.as_fd(), 1_000, &expired),
+            Err(SummaryError::DeadlineExceeded)
+        );
+    }
+
+    /// Every walk of one request draws from one shared entry budget.
+    #[test]
+    fn request_budget_is_shared_across_walks() {
+        let fx = fixture();
+        let c = SummaryCollector::new(fx.paths.clone());
+        let tight = CollectCtx::with_budget(
+            SummaryOptions::default(),
+            Instant::now() + Duration::from_secs(600),
+            1,
+        );
+        let s = c
+            .collect_at("n1", &fx.pods, &tight, 1_800_000_000, Instant::now())
+            .unwrap();
+        let p = s.pods.first().unwrap();
+        let a = p.containers.first().unwrap();
+        assert!(a.logs.unwrap().used_bytes.is_some(), "the first walk fits");
+        assert!(p.volume.is_empty(), "the log walk spent the shared budget");
+        assert_eq!(
+            p.ephemeral_storage.unwrap().used_bytes,
+            None,
+            "an unlisted volume is never an undercount"
+        );
+        assert_eq!(tight.fs_entries_used(), 1);
+
+        let empty = CollectCtx::with_budget(
+            SummaryOptions::default(),
+            Instant::now() + Duration::from_secs(600),
+            0,
+        );
+        let s = c
+            .collect_at("n1", &fx.pods, &empty, 1_800_000_000, Instant::now())
+            .unwrap();
+        let a = s.pods.first().unwrap().containers.first().unwrap();
+        assert_eq!(a.logs.unwrap().used_bytes, None, "log walk out of budget");
+        assert!(
+            a.logs.unwrap().capacity_bytes.is_some(),
+            "fstatvfs still reported"
+        );
     }
 
     #[test]
     fn synthetic_usage_and_pod_sum_without_pod_cgroup() {
         let td = tempfile::tempdir().unwrap();
-        let c = SummaryCollector::new(HostPaths {
-            cgroup_root: td.path().join("none"),
-            proc_root: td.path().join("noproc"),
-            node_fs: None,
-            image_fs: None,
-        });
+        let mut paths = HostPaths::new(td.path().join("none"));
+        paths.proc_root = td.path().join("noproc");
+        let c = SummaryCollector::new(paths);
         let mk = |cpu_ns| SummaryPod {
             namespace: "ns".into(),
             name: "fake".into(),
@@ -1749,29 +2697,36 @@ mod tests {
                         cpu_ns,
                         memory_bytes: 64,
                     },
-                    log_dir: None,
                 },
                 SummaryContainer {
                     name: "y".into(),
                     start_time: Some(10),
                     usage: ContainerUsage::Unknown,
-                    log_dir: None,
                 },
             ],
-            volumes: Vec::new(),
         };
         let t0 = Instant::now();
-        let s = c.collect_at("n", &[mk(1_000_000_000)], 100, t0);
+        let s = c
+            .collect_at("n", &[mk(1_000_000_000)], &ctx(), 100, t0)
+            .unwrap();
         assert!(s.node.cpu.is_none() && s.node.memory.is_none());
         let p = s.pods.first().unwrap();
         assert_eq!(p.memory.unwrap().working_set_bytes, Some(64));
         assert!(p.containers.get(1).unwrap().cpu.is_none());
-        let s = c.collect_at("n", &[mk(1_250_000_000)], 101, t0 + Duration::from_secs(1));
+        let s = c
+            .collect_at(
+                "n",
+                &[mk(1_250_000_000)],
+                &ctx(),
+                101,
+                t0 + Duration::from_secs(1),
+            )
+            .unwrap();
         let p = s.pods.first().unwrap();
         assert_eq!(p.cpu.unwrap().usage_nano_cores, Some(250_000_000));
         assert!(p.ephemeral_storage.is_none() && p.network.is_none());
         let mut out = String::new();
-        encode_summary(&s, SummaryOptions::default(), &mut out);
+        encode_summary(&s, SummaryOptions::default(), &mut out).unwrap();
         assert!(out.contains("\"startTime\":null"), "{out}");
     }
 
@@ -1783,17 +2738,27 @@ mod tests {
         let fx = fixture();
         let c = SummaryCollector::new(fx.paths.clone());
         let t0 = Instant::now();
-        let _first = c.collect_at("n1", &fx.pods, 1_800_000_000, t0);
-        let s = c.collect_at("n1", &fx.pods, 1_800_000_002, t0 + Duration::from_secs(2));
+        let _first = c
+            .collect_at("n1", &fx.pods, &ctx(), 1_800_000_000, t0)
+            .unwrap();
+        let s = c
+            .collect_at(
+                "n1",
+                &fx.pods,
+                &ctx(),
+                1_800_000_002,
+                t0 + Duration::from_secs(2),
+            )
+            .unwrap();
         let mut out = String::new();
-        encode_summary(&s, SummaryOptions::default(), &mut out);
+        encode_summary(&s, SummaryOptions::default(), &mut out).unwrap();
         assert!(out.starts_with("{\"node\":{\"nodeName\":\"n1\",\"startTime\":\"2023-11-14T22:13:20Z\",\"cpu\":{\"time\":\"2027-01-15T08:00:02Z\",\"usageNanoCores\":0,\"usageCoreNanoSeconds\":9000000000},"), "{out}");
         for needle in [
             "\"memory\":{\"time\":\"2027-01-15T08:00:02Z\",\"availableBytes\":9384,\"usageBytes\":8000,\"workingSetBytes\":7000,\"rssBytes\":3000,\"pageFaults\":77,\"majorPageFaults\":7}",
             "\"network\":{\"time\":\"2027-01-15T08:00:02Z\",\"name\":\"eth0\",\"rxBytes\":5000,\"rxErrors\":1,\"txBytes\":7000,\"txErrors\":2,\"interfaces\":[{\"name\":\"eth0\",\"rxBytes\":5000,\"rxErrors\":1,\"txBytes\":7000,\"txErrors\":2}]}",
             "\"fs\":{\"time\":\"2027-01-15T08:00:02Z\",\"availableBytes\":",
             "\"runtime\":{\"imageFs\":{\"time\":",
-            "\"rlimit\":{\"time\":\"2027-01-15T08:00:02Z\",\"maxpid\":4194304,\"curproc\":456}",
+            "\"rlimit\":{\"time\":\"2027-01-15T08:00:02Z\",\"maxpid\":123456,\"curproc\":456}",
             "\"pods\":[{\"podRef\":{\"name\":\"web\",\"namespace\":\"ns\",\"uid\":\"u1\"},\"startTime\":\"2023-11-14T22:15:00Z\",\"containers\":[{\"name\":\"a\",\"startTime\":\"2023-11-14T22:15:01Z\",\"cpu\":{",
             "\"rootfs\":{\"time\":",
             "\"logs\":{\"time\":",
@@ -1809,13 +2774,7 @@ mod tests {
 
         // only_cpu_and_memory: no network / fs / runtime / rlimit / volume /
         // ephemeral-storage / rootfs / logs.
-        encode_summary(
-            &s,
-            SummaryOptions {
-                only_cpu_and_memory: true,
-            },
-            &mut out,
-        );
+        encode_summary(&s, ONLY, &mut out).unwrap();
         for gone in [
             "network",
             "\"fs\"",
@@ -1842,21 +2801,76 @@ mod tests {
             pods: Vec::new(),
         };
         let mut out = String::new();
-        encode_summary(&s, SummaryOptions::default(), &mut out);
+        encode_summary(&s, SummaryOptions::default(), &mut out).unwrap();
         assert_eq!(
             out,
             "{\"node\":{\"nodeName\":\"a\\\"b\\u003cc\\u003e\\u0001\",\"startTime\":null},\"pods\":[]}"
         );
     }
 
+    /// The encoder stops at its byte ceiling (and leaves no partial body).
     #[test]
-    fn options_follow_upstream_parse_bool() {
-        let opts = |q: &str| SummaryOptions::from_query(&Query::parse(q).unwrap());
-        assert!(opts("only_cpu_and_memory=true").only_cpu_and_memory);
-        assert!(opts("only_cpu_and_memory=1").only_cpu_and_memory);
-        assert!(!opts("only_cpu_and_memory=nope").only_cpu_and_memory);
-        assert!(!opts("only_cpu_and_memory=true&only_cpu_and_memory=true").only_cpu_and_memory);
-        assert!(!opts("").only_cpu_and_memory);
+    fn encoder_enforces_the_byte_ceiling() {
+        let pod = |i: usize| PodStats {
+            pod_ref: PodReference {
+                name: format!("pod-{i}"),
+                namespace: "ns".into(),
+                uid: format!("uid-{i}"),
+            },
+            ..PodStats::default()
+        };
+        let s = Summary {
+            node: NodeStats {
+                node_name: "n".into(),
+                ..NodeStats::default()
+            },
+            pods: (0..100).map(pod).collect(),
+        };
+        let mut out = String::new();
+        encode_summary(&s, SummaryOptions::default(), &mut out).unwrap();
+        let full = out.len();
+        assert!(full > 1_000, "{full}");
+        encode_summary_within(&s, SummaryOptions::default(), &mut out, full).unwrap();
+        assert_eq!(out.len(), full, "exactly at the ceiling is fine");
+        assert_eq!(
+            encode_summary_within(&s, SummaryOptions::default(), &mut out, full - 1),
+            Err(SummaryError::TooLarge)
+        );
+        assert!(out.is_empty(), "no partial body");
+        assert_eq!(
+            encode_summary_within(&s, SummaryOptions::default(), &mut out, 10),
+            Err(SummaryError::TooLarge),
+            "stops right after the node"
+        );
+        assert!(MAX_SUMMARY_BYTES >= 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn options_follow_upstream_handle_summary() {
+        let q = |s: &str| Query::parse(s).unwrap();
+        let opts = |s: &str| SummaryOptions::from_query(&q(s)).only_cpu_and_memory;
+        assert!(opts("only_cpu_and_memory=true"));
+        // Literal `true` only (upstream compares the string, no ParseBool).
+        for off in ["1", "t", "T", "True", "TRUE", "nope"] {
+            assert!(!opts(&format!("only_cpu_and_memory={off}")), "{off}");
+        }
+        assert!(!opts("only_cpu_and_memory=true&only_cpu_and_memory=true"));
+        assert!(!opts(""));
+        // A form-encoded POST body counts, merged with the query string.
+        let with_form = |query: &str, form: &str| {
+            SummaryOptions::from_query_and_form(&q(query), Some(&q(form))).only_cpu_and_memory
+        };
+        assert!(with_form("", "only_cpu_and_memory=true"));
+        assert!(with_form("other=1", "only_cpu_and_memory=true"));
+        assert!(!with_form("", "only_cpu_and_memory=1"));
+        assert!(
+            !with_form("only_cpu_and_memory=true", "only_cpu_and_memory=true"),
+            "two values (body + query) are not exactly one"
+        );
+        assert!(!with_form(
+            "only_cpu_and_memory=true",
+            "only_cpu_and_memory=false"
+        ));
     }
 
     #[test]

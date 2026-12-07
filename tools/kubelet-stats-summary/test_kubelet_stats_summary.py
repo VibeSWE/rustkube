@@ -31,19 +31,31 @@ Checks (pinned unmodified `kubectl`, every slot):
      the API objects, the `emptyDir` volume and container logs non-empty.
   3. `?only_cpu_and_memory=true`: only `startTime` / `cpu` / `memory`.
 
-Once (`nodes/stats` authorization, upstream kubelet semantics):
+Once (authorization: two distinct contracts, both as upstream):
 
-  4. directly on the kubelet endpoint (`https://<InternalIP>:<port>`, serving
+  4. DIRECT kubelet contract, `nodes/stats` (upstream kubelet
+     `pkg/kubelet/server/auth.go`: `GET` -> `get`, `POST` -> `create`), on
+     the kubelet endpoint itself (`https://<InternalIP>:<port>`, serving
      certificate verified against the cluster CA): no credentials / a bogus
      token -> 401; a restricted ServiceAccount token without RBAC -> 403; a
-     ServiceAccount holding `nodes/metrics` + `nodes/proxy` -> 200 on
-     `/metrics/resource`, 403 on `/stats/summary`; the OTel-style
-     ServiceAccount holding only `get nodes/stats` -> 200 (a full Summary),
-     403 on `POST` (`create nodes/stats`) and on `/metrics/resource`.
-  5. every decision equals a `SubjectAccessReview` (`kubectl create -f -`)
-     and `kubectl auth can-i get nodes/stats` for that identity; through the
-     API server proxy the `nodes/proxy` holder reads the Summary and the
-     `nodes/stats`-only one is denied (the proxy needs `nodes/proxy`).
+     ServiceAccount holding `nodes/metrics` + `nodes/proxy` (but no
+     `nodes/stats`) -> 200 on `/metrics/resource`, 403 on `/stats/summary`;
+     the OTel-style ServiceAccount holding only `get nodes/stats` -> 200 (a
+     full Summary), 403 on `POST` (`create nodes/stats`) and on
+     `/metrics/resource`. Every decision equals a `SubjectAccessReview`
+     (`kubectl create -f -`) and `kubectl auth can-i get nodes/<node>
+     --subresource=stats` for that identity.
+  5. API SERVER proxy contract, `nodes/proxy`
+     (`/api/v1/nodes/<node>/proxy/stats/summary`): the API server authorizes
+     the caller for `nodes/proxy`, then calls the kubelet as ITSELF with its
+     kubelet-client certificate. So the `nodes/proxy` holder (no
+     `nodes/stats`) reads the Summary there, and the `nodes/stats`-only
+     identity is Forbidden there.
+
+The kubelet runs on the node's non-loopback `InternalIP` (`--node-ip`, the
+dummy-interface address of the private network namespace): the API server's
+node proxy refuses loopback node addresses (upstream `IsProxyableIP`), and
+that guard is kept, not bypassed.
 
 After SIGTERM the server must exit 0 and leave no process or cgroup behind.
 
@@ -265,6 +277,15 @@ def sar_doc(user: str, groups: list[str], verb: str = "get") -> dict:
     }
 
 
+def can_i_args(user: str, groups: list[str], verb: str = "get") -> list[str]:
+    """`kubectl auth can-i` for exactly the kubelet's direct-read check:
+    `<verb>` on the `stats` SUBRESOURCE of this Node object (`nodes/stats`
+    as a resource name would ask about a `nodes` object named `stats`),
+    cluster scope, as the impersonated identity."""
+    return ["auth", "can-i", verb, f"nodes/{NODE}", "--subresource=stats", "--all-namespaces",
+            f"--as={user}", *[f"--as-group={g}" for g in groups]]
+
+
 def sa_user(name: str) -> str:
     return f"system:serviceaccount:{NS}:{name}"
 
@@ -330,13 +351,15 @@ VOLUMES = {(NS, "web-0"): "scratch"}
 def server_cmd(bin_dir: Path, workdir: Path, node: top.RealNode, cni_bin: Path, api_port: int,
                metrics_port: int) -> list[str]:
     """The kubectl-top release server command for `NODE`, WITHOUT the
-    built-in metrics API (`/stats/summary` must not depend on it)."""
+    built-in metrics API (`/stats/summary` must not depend on it), with the
+    kubelet on the node's non-loopback dummy address `top.EXT_IP` (the API
+    server's node proxy refuses loopback node IPs)."""
     cmd = top.server_cmd(bin_dir, workdir, node.run_dir, node.rt_cgroup_parent, node.cni_conf, cni_bin,
                          node.registry_addr, api_port, metrics_port)
     cmd = [a for a in cmd if a != "--enable-metrics-api"]
     i = cmd.index("--node-name")
     cmd[i + 1] = NODE
-    return cmd
+    return [*cmd, "--node-ip", top.EXT_IP]
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +463,7 @@ class Gate:
         port = (((node.get("status") or {}).get("daemonEndpoints") or {}).get("kubeletEndpoint") or {}).get("Port")
         ips = [a.get("address") for a in (node.get("status") or {}).get("addresses") or [] if a.get("type") == "InternalIP"]
         expect(isinstance(port, int) and port > 0 and ips, f"Node publishes no kubelet endpoint: port={port} ips={ips}")
+        expect(ips[0] == top.EXT_IP, f"kubelet must be on the non-loopback node IP {top.EXT_IP}: {ips}")
         self.kubelet = (ips[0], port)
 
     def expected_pods(self) -> dict[tuple[str, str], dict]:
@@ -539,16 +563,15 @@ class Gate:
             return bool((out.get("status") or {}).get("allowed"))
 
         def can_i(user: str) -> bool | None:
-            r = self.k.run(self.kubeconfig, "auth", "can-i", "get", "nodes/stats", f"--as={user}",
-                           *[f"--as-group={g}" for g in SA_GROUPS])
-            return can_i_allowed(r.stdout)
+            return can_i_allowed(self.k.run(self.kubeconfig, *can_i_args(user, SA_GROUPS)).stdout)
 
+        # (4) DIRECT kubelet contract: the caller itself needs `nodes/stats`.
         expect(status("/stats/summary", None) == 401, "no credentials must be 401")
         expect(status("/stats/summary", "not-a-jwt") == 401, "a bogus token must be 401")
         want = {SA_NOBODY: False, SA_METRICS: False, SA_OTEL: True}
         for sa, allowed in want.items():
             code = status("/stats/summary", self.tokens[sa])
-            expect(code == (200 if allowed else 403), f"{sa}: GET /stats/summary -> {code}")
+            expect(code == (200 if allowed else 403), f"{sa}: direct GET /stats/summary -> {code}")
             expect(sar(sa_user(sa)) is allowed, f"{sa}: SubjectAccessReview disagrees with the kubelet ({code})")
             expect(can_i(sa_user(sa)) is allowed, f"{sa}: kubectl auth can-i disagrees with the kubelet ({code})")
         expect(status("/metrics/resource", self.tokens[SA_METRICS]) == 200, "nodes/metrics holder: /metrics/resource")
@@ -558,13 +581,19 @@ class Gate:
         expect(code == 200 and ctype.startswith("application/json"), f"OTel read: {code} {ctype}")
         problems = summary_problems(json.loads(body), NODE, self.expected_pods(), rates=True, volumes=VOLUMES)
         expect(not problems, "direct read: " + "; ".join(problems[:8]))
-        # Through the API server: `nodes/proxy` is what the proxy checks.
+        # (5) API SERVER proxy contract: the API server checks `nodes/proxy`
+        # for the caller and then calls the kubelet with its OWN
+        # kubelet-client certificate; the caller's `nodes/stats` is irrelevant.
         doc = self.proxied(kubeconfig=self.kubeconfigs[SA_METRICS])
-        expect(get_path(doc, "node.nodeName") == NODE, "nodes/proxy holder reads the Summary via the API server")
+        expect(get_path(doc, "node.nodeName") == NODE,
+               "nodes/proxy holder (no nodes/stats) reads the Summary via the API server proxy")
         r = self.k.run(self.kubeconfigs[SA_OTEL], "get", "--raw", f"/api/v1/nodes/{NODE}/proxy/stats/summary")
         expect(r.returncode != 0 and "forbidden" in r.stderr.lower(),
-               f"nodes/stats-only identity must be Forbidden on nodes/proxy: rc={r.returncode} {r.stderr[-300:]}")
-        return "401 anon/bogus; 403 nobody + metrics/proxy holder + POST; 200 nodes/stats; SAR + can-i agree"
+               f"nodes/stats-only identity must be Forbidden on the API server proxy (needs nodes/proxy): "
+               f"rc={r.returncode} {r.stderr[-300:]}")
+        return ("direct kubelet (nodes/stats): 401 anon/bogus, 403 nobody + metrics/proxy holder + POST, "
+                "200 nodes/stats, SAR + can-i agree; API server proxy (nodes/proxy): proxy holder 200, "
+                "stats-only 403")
 
     def run_all(self) -> None:
         for name, fn in (

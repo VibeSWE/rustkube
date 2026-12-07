@@ -43,7 +43,7 @@ use crate::logs::{self, DEFAULT_FOLLOW_POLL, DEFAULT_MAX_TAIL_BYTES, LogOptions}
 use crate::portforward::{self, BackendDialer, NetnsDialer};
 use crate::route::{self, Query, Route};
 use crate::stats::{self, ResourceStatsSource, StaticStatsSource};
-use crate::summary::{self, Summary, SummaryOptions, SummarySource};
+use crate::summary::{self, CollectCtx, Summary, SummaryError, SummaryOptions, SummarySource};
 
 /// Most `/stats/summary` collections running at once (each runs on a blocking
 /// thread; a request beyond this waits up to [`STATS_SUMMARY_TIMEOUT`]).
@@ -609,7 +609,18 @@ async fn handle_request(
         Route::Healthz => body::text(StatusCode::OK, "ok"),
         Route::MetricsResource => handle_metrics_resource(state).await,
         Route::StatsSummary => {
-            handle_stats_summary(state, SummaryOptions::from_query(&query)).await
+            // Upstream `Request.ParseForm()`: a form-encoded `POST` body is
+            // merged with the query string.
+            let form = if req.method() == http::Method::POST && is_form_urlencoded(req.headers()) {
+                match Box::pin(read_form_body(req.into_body())).await {
+                    Ok(form) => Some(form),
+                    Err(reason) => return body::text(StatusCode::BAD_REQUEST, reason),
+                }
+            } else {
+                None
+            };
+            let opts = SummaryOptions::from_query_and_form(&query, form.as_ref());
+            handle_stats_summary(state, opts).await
         }
         Route::ContainerLogs(mut target) => {
             if let Some(val) = req.headers().get("x-rustkube-pod-uid") {
@@ -669,10 +680,53 @@ async fn handle_metrics_resource(state: Arc<SharedState>) -> Response<ResBody> {
     }
 }
 
+/// Largest form-encoded `POST /stats/summary` body read.
+pub const MAX_STATS_SUMMARY_FORM_BYTES: usize = route::MAX_QUERY_LEN;
+
+/// `Content-Type: application/x-www-form-urlencoded` (parameters ignored).
+fn is_form_urlencoded(headers: &http::HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| {
+            m.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+}
+
+/// A form-encoded request body, at most [`MAX_STATS_SUMMARY_FORM_BYTES`] and
+/// read within [`STATS_SUMMARY_TIMEOUT`], parsed like a query string.
+async fn read_form_body(req_body: Incoming) -> Result<Query, &'static str> {
+    use http_body::Body as _;
+    let read = async {
+        let mut req_body = core::pin::pin!(req_body);
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(frame) = core::future::poll_fn(|cx| req_body.as_mut().poll_frame(cx)).await {
+            let frame = frame.map_err(|_e| "unreadable request body\n")?;
+            if let Ok(data) = frame.into_data() {
+                if buf.len().saturating_add(data.len()) > MAX_STATS_SUMMARY_FORM_BYTES {
+                    return Err("request body too large\n");
+                }
+                buf.extend_from_slice(&data);
+            }
+        }
+        Ok::<Vec<u8>, &'static str>(buf)
+    };
+    let buf = tokio::time::timeout(STATS_SUMMARY_TIMEOUT, read)
+        .await
+        .map_err(|_elapsed| "request body read timed out\n")??;
+    let text = core::str::from_utf8(&buf).map_err(|_e| "request body is not UTF-8\n")?;
+    Query::parse(text).map_err(|_e| "malformed form body\n")
+}
+
 /// `/stats/summary`: one collection on a blocking thread, at most
-/// [`MAX_CONCURRENT_STATS_SUMMARY`] at once (the permit is held until the
-/// collection ends, even past the timeout, so a stuck filesystem cannot pile up
-/// blocking threads), answered within [`STATS_SUMMARY_TIMEOUT`] or `503`.
+/// [`MAX_CONCURRENT_STATS_SUMMARY`] at once. The request deadline
+/// ([`STATS_SUMMARY_TIMEOUT`]) bounds the permit wait, travels into the
+/// collection ([`CollectCtx`]: checked between pods and inside walks, so a
+/// timed-out collection stops and releases its permit instead of running on)
+/// and bounds the answer: `503` past it, `500` when the body would exceed
+/// [`summary::MAX_SUMMARY_BYTES`].
 async fn handle_stats_summary(state: Arc<SharedState>, opts: SummaryOptions) -> Response<ResBody> {
     let unavailable = || {
         body::text(
@@ -686,27 +740,34 @@ async fn handle_stats_summary(state: Arc<SharedState>, opts: SummaryOptions) -> 
     else {
         return unavailable();
     };
+    let ctx_deadline = deadline.into_std();
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let ctx = CollectCtx::new(opts, ctx_deadline);
         let s = match &state.summary {
-            Some(src) => src.summary(&state.node_name),
+            Some(src) => src.summary(&state.node_name, &ctx)?,
             None => Summary::from_snapshot(
                 &state.node_name,
                 &state.stats.snapshot(),
                 summary::unix_now(),
             ),
         };
+        ctx.check()?;
         let mut out = String::new();
-        summary::encode_summary(&s, opts, &mut out);
-        out
+        summary::encode_summary(&s, opts, &mut out)?;
+        Ok::<String, SummaryError>(out)
     });
     match tokio::time::timeout_at(deadline, task).await {
-        Ok(Ok(json)) => body::bytes_with_type(StatusCode::OK, "application/json", json),
+        Ok(Ok(Ok(json))) => body::bytes_with_type(StatusCode::OK, "application/json", json),
+        Ok(Ok(Err(SummaryError::DeadlineExceeded))) | Err(_) => unavailable(),
+        Ok(Ok(Err(e @ SummaryError::TooLarge))) => body::text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{e} ({} bytes)\n", summary::MAX_SUMMARY_BYTES),
+        ),
         Ok(Err(e)) => body::text(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("stats summary task failed: {e}\n"),
         ),
-        Err(_elapsed) => unavailable(),
     }
 }
 

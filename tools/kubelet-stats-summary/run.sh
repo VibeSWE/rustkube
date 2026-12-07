@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Build-graph node `rk-kubelet-stats-summary` (docs/build-graph/graph.yaml):
 # the kubelet `:10250` `/stats/summary` endpoint (upstream `stats/v1alpha1`
-# Summary, what the OpenTelemetry `kubeletstats` receiver reads) with
-# `nodes/stats` SubjectAccessReview authorization, proven on the RELEASE
-# `rustkube-server-single` binary with its real runtime: discovery, real
-# pinned `kubectl get --raw /api/v1/nodes/<node>/proxy/stats/summary`, direct
-# `https://<node>:<kubelet port>/stats/summary` reads with ServiceAccount
-# tokens (401 / 403 / 200), SubjectAccessReview + `kubectl auth can-i`
-# agreement, and kernel cross-checks of the reported numbers.
+# Summary, what the OpenTelemetry `kubeletstats` receiver reads), proven on the
+# RELEASE `rustkube-server-single` binary with its real runtime (kubelet on the
+# non-loopback node IP): discovery, kernel cross-checks of the reported numbers,
+# and both authorization contracts -- DIRECT
+# `https://<node-ip>:<kubelet port>/stats/summary` needs `nodes/stats` (401 /
+# 403 / 200 with ServiceAccount tokens; SubjectAccessReview + `kubectl auth
+# can-i get nodes/<node> --subresource=stats` agree), while the API server
+# route `kubectl get --raw /api/v1/nodes/<node>/proxy/stats/summary` needs
+# `nodes/proxy` (the API server then calls the kubelet as itself).
 #
 #   tools/kubelet-stats-summary/run.sh                 unit tests, then the release stage
 #   RK_STATS_STAGES=unit tools/kubelet-stats-summary/run.sh   offline unit tests only

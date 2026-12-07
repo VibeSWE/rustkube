@@ -20,14 +20,28 @@
 //!      ▼
 //!  rk_kubelet_streaming::KubeletServer on --node-ip:--kubelet-port
 //!      authn: cluster chain (mTLS X.509 client certs + bound SA JWT tokens)
-//!      authz: nodes/proxy on this node through the same live RBAC (audited)
-//!      /containerLogs  /exec  /attach  /portForward  /healthz  /metrics/resource
-//!      /stats/summary (nodes/stats)
+//!      authz: a SubjectAccessReview-equivalent check of the CALLER of THIS
+//!      endpoint on the same live RBAC (audited), per path like upstream's
+//!      kubelet (`pkg/kubelet/server/auth.go`), verb from the HTTP method:
+//!        /stats/*   → nodes/stats   (GET → get, POST → create)
+//!        /metrics/* → nodes/metrics
+//!        /containerLogs /exec /attach /portForward /healthz → nodes/proxy
 //!      ├─ crate::node_stream::NodeStreamingBackend (runtime seam)
 //!      ├─ crate::node_metrics::KubeletResourceStats (/metrics/resource)
 //!      └─ crate::node_metrics::KubeletSummaryStats (/stats/summary)
 //!  pods/proxy, services/proxy: dialed directly at the pod / endpoint address
 //! ```
+//!
+//! * **Two authorization contracts for `/stats/summary`.** A client reading
+//!   the kubelet directly (`https://<node-ip>:<kubelet port>/stats/summary`,
+//!   what the OpenTelemetry `kubeletstats` receiver does) needs `nodes/stats`
+//!   (`get`, or `create` for `POST`); `nodes/proxy` alone is `403` there. A
+//!   client going through the API server
+//!   (`/api/v1/nodes/{name}/proxy/stats/summary`, `kubectl get --raw`) needs
+//!   `nodes/proxy` on the API server instead; the API server then calls the
+//!   kubelet as itself with its kubelet-client certificate (RBAC
+//!   `system:kubelet-api-admin`, which holds `nodes/stats`), so the caller
+//!   needs no `nodes/stats` for that route.
 //!
 //! * **Where the kubelet listens.** `--node-ip` : `--kubelet-port` (default `0`:
 //!   an ephemeral port). The port actually bound is published in the Node's

@@ -37,7 +37,7 @@ const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 /// This host's routable (non-loopback) address, if it has one. `nodes/proxy`
 /// refuses loopback node addresses (upstream `IsProxyableIP`), so the tests
 /// that proxy to the node itself run the node on this address.
-fn host_ip() -> Option<IpAddr> {
+pub(super) fn host_ip() -> Option<IpAddr> {
     let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     s.connect((Ipv4Addr::new(10, 255, 255, 1), 9)).ok()?;
     let ip = s.local_addr().ok()?.ip();
