@@ -13445,7 +13445,10 @@ async fn r19_f05_event_alias_include_cannot_bypass_explicit_core_events_exclusio
             "reason": "Test",
             "message": "hello",
             "type": "Normal",
-            "eventTime": "2026-01-01T00:00:00.000000Z"
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "reportingComponent": "test-ctrl",
+            "reportingInstance": "test-inst",
+            "action": "Test"
         })
     };
     let _ = source

@@ -91,10 +91,11 @@ fn csi_node(name: &str) -> Value {
 // Finding 2: `rest.BeforeUpdate` common object-meta validation
 // ---------------------------------------------------------------------------
 
-/// A PUT carrying a different, non-empty UID is
-/// `422 metadata.uid: field is immutable`, reported before the kind's own
-/// rules, and the stored UID is unchanged. (`/status` writes onto the stored
-/// object's metadata, so a UID sent there is never stored either.)
+/// A PUT carrying a different, non-empty UID hits the storage UID
+/// precondition (`409 Conflict`, upstream `genericregistry.Store.Update` /
+/// `etcd3.GuaranteedUpdate`) before validation, while a PATCH carrying a
+/// different UID is `422 metadata.uid: field is immutable`, reported before
+/// the kind's own rules, and the stored UID is unchanged.
 #[test]
 fn f2_put_with_another_uid_is_rejected_for_volume_attachment_and_csi_node() {
     let a = api();
@@ -107,9 +108,24 @@ fn f2_put_with_another_uid_is_rejected_for_volume_attachment_and_csi_node() {
         let uid = created["metadata"]["uid"].clone();
         let mut put = created.clone();
         put["metadata"]["uid"] = json!(OTHER_UID);
-        // Also break a kind-specific rule: the common error comes first.
         put["spec"] = json!({});
+        // PUT: storage UID precondition (`409 Conflict`) runs before validation.
         let (c, o) = req(&a, Method::Put, &format!("{base}/{name}"), put.clone());
+        assert_eq!(c, 409, "{base}: {o}");
+        assert_eq!(o["reason"], json!("Conflict"), "{o}");
+        assert!(
+            message(&o).contains("Precondition failed: UID in precondition"),
+            "{o}"
+        );
+        // PATCH: no storage UID precondition; `rest.BeforeUpdate` common
+        // object-meta validation reports `metadata.uid` immutable before
+        // kind-specific spec errors.
+        let (c, o) = req(
+            &a,
+            Method::Patch,
+            &format!("{base}/{name}"),
+            json!({"metadata": {"uid": OTHER_UID}, "spec": {}}),
+        );
         assert_eq!(c, 422, "{base}: {o}");
         assert_eq!(
             causes(&o).first().map(String::as_str),
@@ -121,7 +137,7 @@ fn f2_put_with_another_uid_is_rejected_for_volume_attachment_and_csi_node() {
         if base == VAS {
             put["spec"] = created["spec"].clone();
             let (c, o) = req(&a, Method::Put, &format!("{base}/{name}/status"), put);
-            assert!(c == 422 || o["metadata"]["uid"] == uid, "{c} {o}");
+            assert!(c == 409 || o["metadata"]["uid"] == uid, "{c} {o}");
         }
         let (_, cur) = req(&a, Method::Get, &format!("{base}/{name}"), Value::Null);
         assert_eq!(cur["metadata"]["uid"], uid);

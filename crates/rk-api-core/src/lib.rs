@@ -17,14 +17,13 @@
 #![warn(missing_docs)]
 
 pub mod defaults;
-pub mod equality;
 pub mod template;
 pub mod validation;
 pub mod warnings;
 #[rustfmt::skip]
 pub mod generated;
 
-pub use equality::semantic_eq;
+pub use rk_api_meta::semantic::semantic_eq;
 
 pub use generated::core_v1;
 pub use generated::core_v1::{

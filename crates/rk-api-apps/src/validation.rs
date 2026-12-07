@@ -28,9 +28,9 @@ use rk_api_meta::Quantity;
 use rk_api_meta::generated::meta_v1::LabelSelector;
 
 use crate::apps_v1::{
-    DaemonSet, DaemonSetUpdateStrategy, Deployment, DeploymentStrategy, ReplicaSet,
-    RollingUpdateDaemonSet, RollingUpdateDeployment, RollingUpdateStatefulSetStrategy, StatefulSet,
-    StatefulSetPersistentVolumeClaimRetentionPolicy, StatefulSetSpec,
+    ControllerRevision, DaemonSet, DaemonSetUpdateStrategy, Deployment, DeploymentStrategy,
+    ReplicaSet, RollingUpdateDaemonSet, RollingUpdateDeployment, RollingUpdateStatefulSetStrategy,
+    StatefulSet, StatefulSetPersistentVolumeClaimRetentionPolicy, StatefulSetSpec,
 };
 
 pub use rk_api_meta::validation::*;
@@ -278,13 +278,28 @@ fn validate_selector_and_template(
     validate_template_for_replica_set(t, sel, opts, &path.child("template"))
 }
 
-/// `apps/v1` strategies: `spec.selector` is immutable.
+/// `apps/v1` strategies: `spec.selector` is immutable
+/// (`pkg/apis/apps/validation/validation.go:398` +
+/// `apimachinery/pkg/api/validation/objectmeta.go:139` use
+/// `apiequality.Semantic.DeepEqual`, so `matchLabels: {}` equals omitted).
 fn validate_selector_immutable(
     new: Option<&LabelSelector>,
     old: Option<&LabelSelector>,
 ) -> ErrorList {
-    let path = FieldPath::new("spec").child("selector");
-    validate_immutable_field(&new, &old, &path, || selector_value(new))
+    let eq = match (new, old) {
+        (None, None) => true,
+        (Some(n), Some(o)) => rk_api_meta::semantic_eq(n, o),
+        _ => false,
+    };
+    if eq {
+        ErrorList::new()
+    } else {
+        FieldError::immutable(
+            &FieldPath::new("spec").child("selector"),
+            selector_value(new),
+        )
+        .into()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -584,6 +599,10 @@ fn validate_daemon_set_spec(ds: &DaemonSet, opts: PodValidationOptions) -> Error
         i64::from(spec.min_ready_seconds),
         &sp.child("minReadySeconds"),
     ));
+    errs.append(validate_nonnegative_field(
+        crate::strategy::template_generation(ds).unwrap_or(0),
+        &sp.child("templateGeneration"),
+    ));
     errs.append(validate_daemon_set_update_strategy(
         &spec.update_strategy,
         &sp.child("updateStrategy"),
@@ -600,23 +619,116 @@ fn validate_daemon_set_spec(ds: &DaemonSet, opts: PodValidationOptions) -> Error
 /// `ValidateDaemonSet`: DNS-subdomain name; selector valid, non-empty and
 /// matching the template labels; template valid with `restartPolicy: Always`
 /// and no `activeDeadlineSeconds`; update-strategy rules.
+///
+/// Validates metadata without `deprecated.daemonset.template.generation` so
+/// annotation-size checks match upstream's internal `*apps.DaemonSet`
+/// (`pkg/apis/apps/v1/conversion.go:110-112`,
+/// `apimachinery/pkg/api/validation/objectmeta.go:61`).
 #[must_use]
 pub fn validate_daemon_set(ds: &DaemonSet) -> ErrorList {
-    let mut errs =
-        validate_object_meta(&ds.metadata, true, name_is_dns_subdomain, &metadata_path());
+    let meta = crate::strategy::meta_without_template_generation(&ds.metadata);
+    let mut errs = validate_object_meta(&meta, true, name_is_dns_subdomain, &metadata_path());
     errs.append(validate_daemon_set_spec(ds, PodValidationOptions::TEMPLATE));
     errs
 }
 
-/// `ValidateDaemonSetUpdate` plus the `apps/v1` selector-immutability rule.
+/// `ValidateDaemonSetUpdate` (`pkg/apis/apps/validation/validation.go:373-401`)
+/// plus the `apps/v1` selector-immutability rule.
 #[must_use]
 pub fn validate_daemon_set_update(new: &DaemonSet, old: &DaemonSet) -> ErrorList {
-    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
-    let opts = PodValidationOptions::for_pod_template_update(&old.spec.template);
-    errs.append(validate_daemon_set_spec(new, opts));
+    let new_meta = crate::strategy::meta_without_template_generation(&new.metadata);
+    let old_meta = crate::strategy::meta_without_template_generation(&old.metadata);
+    let mut errs = validate_object_meta_update(&new_meta, &old_meta, &metadata_path());
+    // `ValidateDaemonSetSpecUpdate` (`validation.go:385-387`): a wrapped
+    // `int64` overflow (`i64::MAX + 1 -> i64::MIN`) or explicit decrement
+    // fails validation on `spec.templateGeneration`.
+    let new_tg = crate::strategy::template_generation(new).unwrap_or(0);
+    let old_tg = crate::strategy::template_generation(old).unwrap_or(0);
+    if new_tg < old_tg {
+        errs.push(FieldError::invalid(
+            &FieldPath::new("spec").child("templateGeneration"),
+            new_tg,
+            "must not be decremented",
+        ));
+    }
     errs.append(validate_selector_immutable(
         new.spec.selector.as_deref(),
         old.spec.selector.as_deref(),
+    ));
+    let opts = PodValidationOptions::for_pod_template_update(&old.spec.template);
+    errs.append(validate_daemon_set_spec(new, opts));
+    errs
+}
+
+// ---------------------------------------------------------------------------
+// ControllerRevision.
+// ---------------------------------------------------------------------------
+
+/// `validateControllerRevision` (`pkg/apis/apps/validation/validation.go:328`):
+/// DNS-subdomain name and a non-negative `revision`.
+fn validate_controller_revision_common(cr: &ControllerRevision) -> ErrorList {
+    let mut errs =
+        validate_object_meta(&cr.metadata, true, name_is_dns_subdomain, &metadata_path());
+    errs.append(validate_nonnegative_field(
+        cr.revision,
+        &FieldPath::new("revision"),
+    ));
+    errs
+}
+
+/// `ValidateControllerRevisionCreate` (`validation.go:335-351`): `data` must
+/// be present, fully parseable by Go `json.Unmarshal(raw, &v)` (rejecting
+/// invalid syntax, excessive nesting and out-of-`float64`-range numbers such
+/// as `1e400`, including on protobuf-carried raw bytes), and decode to a JSON
+/// object (`null` and missing `data` are "mandatory", any other valid JSON
+/// value "must be a valid JSON object").
+#[must_use]
+pub fn validate_controller_revision(cr: &ControllerRevision) -> ErrorList {
+    let mut errs = validate_controller_revision_common(cr);
+    let path = FieldPath::new("data");
+    match cr.data.raw() {
+        None => errs.push(FieldError::required(&path, "data is mandatory")),
+        Some(raw) => match rk_api_meta::validate_json_any(raw) {
+            Ok(rk_api_meta::JsonTopKind::Object) => {}
+            Ok(rk_api_meta::JsonTopKind::Null) => {
+                errs.push(FieldError::required(&path, "data is mandatory"));
+            }
+            Ok(rk_api_meta::JsonTopKind::Other) => errs.push(FieldError::required(
+                &path,
+                "data must be a valid JSON object",
+            )),
+            Err(e) => errs.push(FieldError::invalid(
+                &path,
+                "<value omitted>",
+                format!("error parsing data: {e}"),
+            )),
+        },
+    }
+    errs
+}
+
+/// `ValidateControllerRevisionUpdate` (`validation.go:356-363`): `data` is
+/// immutable (byte-for-byte, as `Semantic.DeepEqual` compares
+/// `RawExtension.Raw`).
+#[must_use]
+pub fn validate_controller_revision_update(
+    new: &ControllerRevision,
+    old: &ControllerRevision,
+) -> ErrorList {
+    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
+    errs.append(validate_controller_revision_common(new));
+    errs.append(validate_immutable_field(
+        &new.data,
+        &old.data,
+        &FieldPath::new("data"),
+        || {
+            // `json.Marshal(RawExtension)` is the raw payload (`null` when nil).
+            let mut out = Vec::new();
+            match new.data.write_json(&mut out) {
+                Ok(()) => BadValue::GoSyntax(String::from_utf8_lossy(&out).into_owned()),
+                Err(_) => BadValue::Omitted,
+            }
+        },
     ));
     errs
 }
@@ -1159,12 +1271,15 @@ pub fn validate_stateful_set_update(new: &StatefulSet, old: &StatefulSet) -> Err
         new.spec.selector.as_deref(),
         old.spec.selector.as_deref(),
     ));
-    errs.append(validate_immutable_field(
+    if !rk_api_meta::semantic_eq(
         &new.spec.volume_claim_templates,
         &old.spec.volume_claim_templates,
-        &sp.child("volumeClaimTemplates"),
-        || BadValue::Omitted,
-    ));
+    ) {
+        errs.push(FieldError::immutable(
+            &sp.child("volumeClaimTemplates"),
+            BadValue::Omitted,
+        ));
+    }
     for (field, n, o) in [
         (
             "serviceName",

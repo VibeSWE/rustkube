@@ -47,6 +47,8 @@ pub use self::time::{GO_ZERO_TIME_SECS, Time};
 
 use crate::generated::schema::{Kind, Value, ValueVisitor, ValueVisitorMut, WellKnown};
 
+pub use json::JsonTopKind;
+
 /// `encoding/json.Valid`: true when `raw` is exactly one JSON value (with
 /// optional surrounding whitespace) nested at most 10 000 levels deep.
 ///
@@ -61,6 +63,18 @@ use crate::generated::schema::{Kind, Value, ValueVisitor, ValueVisitorMut, WellK
 #[must_use]
 pub fn is_valid_json(raw: &[u8]) -> bool {
     json::valid(raw)
+}
+
+/// Validates `raw` identically to Go's `var v any; json.Unmarshal(raw, &v)`
+/// (`encoding/json/decode.go:838-847`), returning its top-level JSON kind or
+/// Go's syntax / `float64`-overflow error text.
+///
+/// # Errors
+///
+/// Returns Go's `encoding/json` error string on invalid syntax, excessive
+/// nesting (`> 10 000`), or a number outside finite `f64` range (e.g. `1e400`).
+pub fn validate_json_any(raw: &[u8]) -> Result<JsonTopKind, String> {
+    json::validate_any(raw)
 }
 
 /// Strict RFC 8259 validity: [`is_valid_json`] **and** the whole input is

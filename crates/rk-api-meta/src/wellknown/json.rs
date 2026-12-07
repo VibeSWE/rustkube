@@ -844,6 +844,290 @@ impl DepthBitStack {
     }
 }
 
+/// Top-level JSON value category returned by [`validate_any`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonTopKind {
+    /// JSON `null`.
+    Null,
+    /// JSON object (`{...}`).
+    Object,
+    /// JSON array, string, number or boolean.
+    Other,
+}
+
+/// Go `encoding/json` `quoteChar` (`encoding/json/scanner.go`).
+#[cold]
+#[inline(never)]
+fn quote_char(b: u8) -> String {
+    match b {
+        b'\'' => "'\\''".to_owned(),
+        b'"' => "'\"'".to_owned(),
+        0x20..=0x7e => format!("'{}'", char::from(b)),
+        0x07 => "'\\a'".to_owned(),
+        0x08 => "'\\b'".to_owned(),
+        0x0c => "'\\f'".to_owned(),
+        b'\n' => "'\\n'".to_owned(),
+        b'\r' => "'\\r'".to_owned(),
+        b'\t' => "'\\t'".to_owned(),
+        0x0b => "'\\v'".to_owned(),
+        other => format!("'\\x{other:02x}'"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn syntax_at(raw: &[u8], pos: usize, ctx: &str) -> String {
+    match raw.get(pos) {
+        None => "unexpected end of JSON input".to_owned(),
+        Some(&b) => format!("invalid character {} {ctx}", quote_char(b)),
+    }
+}
+
+/// Scans a JSON string starting at `b[start] == b'"'`, returning either the
+/// index past the closing `"` or a Go `encoding/json` syntax error message.
+fn scan_string_err(b: &[u8], start: usize) -> Result<usize, String> {
+    let mut i = start + 1;
+    loop {
+        match b.get(i).copied() {
+            None => return Err("unexpected end of JSON input".to_owned()),
+            Some(b'"') => return Ok(i + 1),
+            Some(b'\\') => match b.get(i + 1).copied() {
+                None => return Err("unexpected end of JSON input".to_owned()),
+                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => i += 2,
+                Some(b'u') => {
+                    for off in 0..4 {
+                        let Some(&d) = b.get(i + 2 + off) else {
+                            return Err("unexpected end of JSON input".to_owned());
+                        };
+                        if !d.is_ascii_hexdigit() {
+                            return Err(format!(
+                                "invalid character {} in \\u hexadecimal character escape",
+                                quote_char(d)
+                            ));
+                        }
+                    }
+                    i += 6;
+                }
+                Some(c) => {
+                    return Err(format!(
+                        "invalid character {} in string escape code",
+                        quote_char(c)
+                    ));
+                }
+            },
+            Some(c @ 0x00..=0x1f) => {
+                return Err(format!(
+                    "invalid character {} in string literal",
+                    quote_char(c)
+                ));
+            }
+            Some(_) => i += 1,
+        }
+    }
+}
+
+/// Scans a JSON literal (`true`, `false`, `null`) starting at `b[i]`.
+fn scan_literal_err(b: &[u8], i: usize) -> Result<usize, String> {
+    let (lit, name): (&[u8], &str) = match b.get(i).copied() {
+        Some(b't') => (b"true", "true"),
+        Some(b'f') => (b"false", "false"),
+        Some(b'n') => (b"null", "null"),
+        _ => return Err(syntax_at(b, i, "looking for beginning of value")),
+    };
+    for (off, &want) in lit.iter().enumerate() {
+        match b.get(i + off).copied() {
+            None => return Err("unexpected end of JSON input".to_owned()),
+            Some(got) if got == want => {}
+            Some(got) => {
+                return Err(format!(
+                    "invalid character {} in literal {name} (expecting {})",
+                    quote_char(got),
+                    quote_char(want)
+                ));
+            }
+        }
+    }
+    Ok(i + lit.len())
+}
+
+/// Scans a JSON number starting at `b[start]` with Go `encoding/json` error
+/// text on malformed numbers.
+fn scan_number_err(b: &[u8], start: usize) -> Result<usize, String> {
+    let mut i = start;
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+        if b.get(i).is_none() {
+            return Err("unexpected end of JSON input".to_owned());
+        }
+    }
+    match b.get(i).copied() {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        Some(c) if i == start => {
+            return Err(format!(
+                "invalid character {} looking for beginning of value",
+                quote_char(c)
+            ));
+        }
+        Some(c) => {
+            return Err(format!(
+                "invalid character {} in numeric literal",
+                quote_char(c)
+            ));
+        }
+        None => return Err("unexpected end of JSON input".to_owned()),
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        match b.get(i).copied() {
+            Some(b'0'..=b'9') => {
+                while b.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            Some(c) => {
+                return Err(format!(
+                    "invalid character {} after decimal point in numeric literal",
+                    quote_char(c)
+                ));
+            }
+            None => return Err("unexpected end of JSON input".to_owned()),
+        }
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        match b.get(i).copied() {
+            Some(b'0'..=b'9') => {
+                while b.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            Some(c) => {
+                return Err(format!(
+                    "invalid character {} in exponent of numeric literal",
+                    quote_char(c)
+                ));
+            }
+            None => return Err("unexpected end of JSON input".to_owned()),
+        }
+    }
+    Ok(i)
+}
+
+/// Scans `string ':'` at `b[i]` (whitespace already skipped), returning the
+/// index of the member value (whitespace skipped).
+fn scan_key_err(b: &[u8], i: usize) -> Result<usize, String> {
+    if b.get(i) != Some(&b'"') {
+        return Err(syntax_at(
+            b,
+            i,
+            "looking for beginning of object key string",
+        ));
+    }
+    let after_key = skip_ws(b, scan_string_err(b, i)?);
+    if b.get(after_key) != Some(&b':') {
+        return Err(syntax_at(b, after_key, "after object key"));
+    }
+    Ok(skip_ws(b, after_key + 1))
+}
+
+/// Validates `raw` like Go's `var v any; json.Unmarshal(raw, &v)`
+/// (`encoding/json/decode.go:838-847` + `checkValid`): checks full RFC 8259
+/// syntax, `MAX_DEPTH` nesting, and that every JSON number fits in finite
+/// `float64` (e.g., `1e400` fails with `json: cannot unmarshal number 1e400
+/// into Go value of type float64`). Syntax errors take precedence over
+/// number-range errors, matching Go's two-phase `checkValid` + `decodeState`.
+/// Zero heap allocations on valid input.
+pub(crate) fn validate_any(raw: &[u8]) -> Result<JsonTopKind, String> {
+    let mut stack = DepthBitStack::new();
+    let mut i = skip_ws(raw, 0);
+    let top = match raw.get(i) {
+        None => return Err("unexpected end of JSON input".to_owned()),
+        Some(b'{') => JsonTopKind::Object,
+        Some(b'n') => JsonTopKind::Null,
+        Some(_) => JsonTopKind::Other,
+    };
+    // Go runs `checkValid` before `convertNumber`; keep the first overflowing
+    // number slice and report it only if the full syntax check passes.
+    let mut first_overflow: Option<&str> = None;
+    'value: loop {
+        let Some(&c) = raw.get(i) else {
+            return Err("unexpected end of JSON input".to_owned());
+        };
+        match c {
+            b'{' | b'[' => {
+                if stack.len >= MAX_DEPTH {
+                    return Err("exceeded max depth".to_owned());
+                }
+                let is_obj = c == b'{';
+                let close = if is_obj { b'}' } else { b']' };
+                i = skip_ws(raw, i + 1);
+                if raw.get(i) == Some(&close) {
+                    i += 1;
+                } else {
+                    if !stack.push(is_obj) {
+                        return Err("exceeded max depth".to_owned());
+                    }
+                    if is_obj {
+                        i = scan_key_err(raw, i)?;
+                    }
+                    continue 'value;
+                }
+            }
+            b'"' => i = scan_string_err(raw, i)?,
+            b't' | b'f' | b'n' => i = scan_literal_err(raw, i)?,
+            _ => {
+                let end = scan_number_err(raw, i)?;
+                if first_overflow.is_none() {
+                    if let Some(num) = raw.get(i..end).and_then(|s| core::str::from_utf8(s).ok()) {
+                        if !num.parse::<f64>().is_ok_and(f64::is_finite) {
+                            first_overflow = Some(num);
+                        }
+                    }
+                }
+                i = end;
+            }
+        }
+        loop {
+            i = skip_ws(raw, i);
+            let Some(is_obj) = stack.last_is_obj() else {
+                if i != raw.len() {
+                    return Err(syntax_at(raw, i, "after top-level value"));
+                }
+                if let Some(num) = first_overflow {
+                    return Err(format!(
+                        "json: cannot unmarshal number {num} into Go value of type float64"
+                    ));
+                }
+                return Ok(top);
+            };
+            match (raw.get(i), is_obj) {
+                (Some(b','), false) => {
+                    i = skip_ws(raw, i + 1);
+                    continue 'value;
+                }
+                (Some(b','), true) => {
+                    i = scan_key_err(raw, skip_ws(raw, i + 1))?;
+                    continue 'value;
+                }
+                (Some(b']'), false) | (Some(b'}'), true) => {
+                    stack.pop();
+                    i += 1;
+                }
+                (_, true) => return Err(syntax_at(raw, i, "after object key:value pair")),
+                (_, false) => return Err(syntax_at(raw, i, "after array element")),
+            }
+        }
+    }
+}
+
 /// True when `raw` is exactly one valid JSON value (surrounding whitespace
 /// allowed), like Go's `json.Valid`. Zero heap allocations.
 pub(crate) fn valid(raw: &[u8]) -> bool {

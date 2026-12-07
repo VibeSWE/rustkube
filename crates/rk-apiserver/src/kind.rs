@@ -70,6 +70,21 @@ pub mod types {
 
 use types::*;
 
+/// Upstream `rest.GarbageCollectionPolicy`
+/// (`k8s.io/apiserver/pkg/registry/rest/delete.go`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GarbageCollectionPolicy {
+    /// Default (`rest.DeleteDependents`): background deletion unless the
+    /// client or object finalizers request otherwise.
+    DeleteDependents,
+    /// `rest.OrphanDependents`: a DELETE with no explicit propagation policy
+    /// (and neither GC finalizer on the object) adds the `orphan` finalizer
+    /// (`core/v1` `ReplicationController`, `batch/v1` `Job`).
+    OrphanDependents,
+    /// `rest.Unsupported`: the store does not support GC finalizers (`Event`).
+    Unsupported,
+}
+
 /// `/scale` view of a scalable workload (`autoscaling/v1.Scale` fields).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScaleView {
@@ -184,10 +199,20 @@ pub trait ApiKind:
     /// update), e.g. legacy `Secret.stringData` folded into `data`.
     fn normalize_stored(&mut self) {}
 
+    /// Metadata view passed to `validate_common_fields` / status-update
+    /// metadata checks. Defaults to [`Self::meta`]; `DaemonSet` strips
+    /// `deprecated.daemonset.template.generation` to match upstream's internal
+    /// `*apps.DaemonSet` (`pkg/apis/apps/v1/conversion.go:110-112`,
+    /// `apimachinery/pkg/api/validation/objectmeta.go:61`).
+    fn meta_for_validation(&self) -> Cow<'_, ObjectMeta> {
+        Cow::Borrowed(self.meta())
+    }
+
     /// The versioned -> internal conversion of a **request** object
     /// (`pkg/apis/core/v1/conversion.go`), run before field tracking so a
     /// non-apply write owns the fields that are actually stored: Secret
-    /// `stringData` becomes `data`.
+    /// `stringData` becomes `data`, and `DaemonSet` materializes
+    /// `deprecated.daemonset.template.generation` (`"0"` when omitted).
     fn convert_incoming(&mut self) {}
 
     /// The main resource strategy's reset fields (`GetResetFields`), when it
@@ -239,6 +264,20 @@ pub trait ApiKind:
         self.adopt_status(new);
     }
 
+    /// `/status` `PrepareForUpdate` steps that run on the object the write
+    /// will store, after the generic status / metadata reset (e.g. a
+    /// DaemonSet keeps its stored `templateGeneration` annotation).
+    fn finish_status_update(&mut self, _old: &Self) {}
+
+    /// The versioned -> internal conversion of a decoded **request** body
+    /// failing (`<Kind> in version "<v>" cannot be handled as a <Kind>:
+    /// <err>`, 400): `Err(err)` when the body cannot convert (e.g. a
+    /// DaemonSet `deprecated.daemonset.template.generation` that is not an
+    /// integer).
+    fn check_incoming(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Extra `ShouldDeleteDuringUpdate` gate (namespaces also require empty
     /// `spec.finalizers`).
     fn deletable_on_update(&self) -> bool {
@@ -249,6 +288,15 @@ pub trait ApiKind:
     fn spec_eq(&self, _old: &Self) -> bool {
         true
     }
+
+    /// Whether the upstream strategy embeds `rest.DeclarativeValidation`
+    /// (every in-tree registry this server serves does; the apiextensions
+    /// and kube-aggregator stores do not). Its handwritten errors then pass
+    /// through `validate.FilterCoveredHandwrittenErrors`, whose
+    /// `ErrorList.Filter` drops repeated messages
+    /// (`apiserver/pkg/registry/rest/validate.go:421`):
+    /// [`ErrorList::dedup_by_message`].
+    const DECLARATIVE_VALIDATION: bool = true;
 
     /// `Validate`.
     fn validate(&self) -> ErrorList {
@@ -383,11 +431,15 @@ pub trait ApiKind:
         None
     }
 
-    /// `DefaultGarbageCollectionPolicy() == rest.OrphanDependents`: a DELETE
-    /// that names no propagation policy (and whose object carries neither
-    /// GC finalizer) orphans the dependents (`batch/v1` `Job`s, for
-    /// backward compatibility).
-    const ORPHAN_DEPENDENTS_BY_DEFAULT: bool = false;
+    /// `DefaultGarbageCollectionPolicy`
+    /// (`k8s.io/apiserver/pkg/registry/rest/delete.go`):
+    /// * `core/v1` `ReplicationController` (`pkg/registry/core/replicationcontroller/strategy.go:60-72`)
+    ///   and `batch/v1` `Job` (`pkg/registry/batch/job/strategy.go:62-74`) return
+    ///   `OrphanDependents`.
+    /// * `core/v1` and `events.k8s.io/v1` `Event` (`pkg/registry/core/event/strategy.go:47-49`)
+    ///   return `Unsupported`.
+    /// * All other served v1 kinds return `DeleteDependents`.
+    const GC_POLICY: GarbageCollectionPolicy = GarbageCollectionPolicy::DeleteDependents;
 
     /// Kind-specific DELETE refusal (`403`), e.g. system `PriorityClass`es.
     fn delete_forbidden(&self) -> Option<String> {
@@ -598,7 +650,7 @@ macro_rules! status_kind {
 macro_rules! spec_eq {
     () => {
         fn spec_eq(&self, old: &Self) -> bool {
-            rk_api_core::semantic_eq(&self.spec, &old.spec)
+            rk_api_meta::semantic_eq(&self.spec, &old.spec)
         }
     };
 }
@@ -1509,6 +1561,13 @@ api_kind!(PersistentVolumeClaim, rk_api_core::PersistentVolumeClaimList, PERSIST
 });
 
 api_kind!(Event, rk_api_core::EventList, EVENTS {
+    /// `eventStrategy.DefaultGarbageCollectionPolicy`
+    /// (`pkg/registry/core/event/strategy.go:47-49`): `rest.Unsupported`.
+    const GC_POLICY: GarbageCollectionPolicy = GarbageCollectionPolicy::Unsupported;
+    validators!(
+        rk_api_events::validation::validate_core_event,
+        rk_api_events::validation::validate_core_event_update
+    );
     printer_table!();
 
     fn field(&self, label: &str) -> Option<Cow<'_, str>> {
@@ -2068,6 +2127,10 @@ api_kind!(ReplicationController, rk_api_core::ReplicationControllerList, REPLICA
 
     /// `rcStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+    /// `rcStrategy.DefaultGarbageCollectionPolicy`
+    /// (`pkg/registry/core/replicationcontroller/strategy.go:60-72`):
+    /// `core/v1` orphans dependents by default for backward compatibility.
+    const GC_POLICY: GarbageCollectionPolicy = GarbageCollectionPolicy::OrphanDependents;
     spec_eq!();
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
@@ -2192,8 +2255,8 @@ api_kind!(Deployment, rk_api_apps::DeploymentList, DEPLOYMENTS {
     /// **or annotation** changes bump `metadata.generation` (annotations
     /// are copied onto the ReplicaSets).
     fn spec_eq(&self, old: &Self) -> bool {
-        rk_api_core::semantic_eq(&self.spec, &old.spec)
-            && rk_api_core::semantic_eq(&self.metadata.annotations, &old.metadata.annotations)
+        rk_api_meta::semantic_eq(&self.spec, &old.spec)
+            && rk_api_meta::semantic_eq(&self.metadata.annotations, &old.metadata.annotations)
     }
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
@@ -2260,15 +2323,76 @@ api_kind!(DaemonSet, rk_api_apps::DaemonSetList, DAEMONSETS {
     );
     printer_table!();
     admission_variant!(DaemonSet);
-    status_kind!(reset);
+
+    /// `daemonSetStrategy.PrepareForCreate`: status reset, and
+    /// `templateGeneration` (the `deprecated.daemonset.template.generation`
+    /// annotation) at least `1`.
+    fn prepare_for_create(&mut self) {
+        self.status = Default::default();
+        rk_api_apps::strategy::prepare_daemon_set_create(self);
+    }
+
+    /// `daemonSetStrategy.PrepareForUpdate`: status kept, the stored
+    /// `templateGeneration` kept (`+ 1` on a template change).
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+        rk_api_apps::strategy::prepare_daemon_set_update(self, old);
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
+    }
+
+    /// `daemonSetStatusStrategy.PrepareForUpdate` resets the internal spec,
+    /// `templateGeneration` included.
+    fn finish_status_update(&mut self, old: &Self) {
+        rk_api_apps::strategy::prepare_daemon_set_status_update(self, old);
+    }
+
+    /// `Convert_v1_DaemonSet_To_apps_DaemonSet` parses the annotation.
+    fn check_incoming(&self) -> Result<(), String> {
+        rk_api_apps::strategy::template_generation(self).map(drop)
+    }
+
+    /// `Convert_v1_DaemonSet_To_apps_DaemonSet` ->
+    /// `Convert_apps_DaemonSet_To_v1_DaemonSet` (`pkg/apis/apps/v1/conversion.go:88-89`,
+    /// `apiserver/pkg/endpoints/handlers/create.go:195`): upstream converts the
+    /// incoming internal DaemonSet back to `apps/v1` for field tracking,
+    /// materializing `deprecated.daemonset.template.generation` (`"0"` when
+    /// omitted, or canonical decimal of the parsed int) so the writer owns
+    /// `f:deprecated.daemonset.template.generation`.
+    fn convert_incoming(&mut self) {
+        rk_api_apps::strategy::normalize_stored_daemon_set(self);
+    }
+
+    /// Strips `deprecated.daemonset.template.generation` before
+    /// `ValidateAnnotationsSize` (`pkg/apis/apps/v1/conversion.go:110-112`).
+    fn meta_for_validation(&self) -> Cow<'_, ObjectMeta> {
+        rk_api_apps::strategy::meta_without_template_generation(&self.metadata)
+    }
+
+    /// `Convert_v1_DaemonSet_To_apps_DaemonSet` ->
+    /// `Convert_apps_DaemonSet_To_v1_DaemonSet` (`pkg/apis/apps/v1/conversion.go:83-91, 102-116`):
+    /// a legacy DaemonSet stored without `deprecated.daemonset.template.generation`
+    /// decodes as `TemplateGeneration = 0` and surfaces `"0"`.
+    fn normalize_stored(&mut self) {
+        rk_api_apps::strategy::normalize_stored_daemon_set(self);
+    }
 
     /// `daemonSetStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
-    spec_eq!();
+
+    /// `daemonSetStrategy.PrepareForUpdate` (`pkg/registry/apps/daemonset/strategy.go:106-113`):
+    /// semantic equality (`apiequality.Semantic.DeepEqual`) on `spec`.
+    fn spec_eq(&self, old: &Self) -> bool {
+        rk_api_apps::strategy::daemon_set_spec_semantic_eq(self, old)
+    }
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         let st = &self.status;
-        let mut r = StatusRules::new(&self.metadata, &old.metadata);
+        let new_meta = self.meta_for_validation();
+        let old_meta = old.meta_for_validation();
+        let mut r = StatusRules::new(&new_meta, &old_meta);
         r.nonneg("currentNumberScheduled", st.current_number_scheduled.into())
             .nonneg("numberMisscheduled", st.number_misscheduled.into())
             .nonneg("desiredNumberScheduled", st.desired_number_scheduled.into())
@@ -2317,6 +2441,10 @@ api_kind!(StatefulSet, rk_api_apps::StatefulSetList, STATEFULSETS {
 });
 
 api_kind!(ControllerRevision, rk_api_apps::ControllerRevisionList, CONTROLLERREVISIONS {
+    validators!(
+        rk_api_apps::validation::validate_controller_revision,
+        rk_api_apps::validation::validate_controller_revision_update
+    );
     printer_table!();
 });
 
@@ -2969,6 +3097,9 @@ fn core_to_event_v1(mut core: Event) -> EventV1 {
 }
 
 api_kind!(EventV1, rk_api_events::EventList, EVENTS_V1 {
+    /// `eventStrategy.DefaultGarbageCollectionPolicy`
+    /// (`pkg/registry/core/event/strategy.go:47-49`): `rest.Unsupported`.
+    const GC_POLICY: GarbageCollectionPolicy = GarbageCollectionPolicy::Unsupported;
     validators!(
         rk_api_events::validation::validate_event,
         rk_api_events::validation::validate_event_update
@@ -3349,8 +3480,9 @@ api_kind!(Job, rk_api_batch::JobList, JOBS {
     /// `jobStatusStrategy`: only `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 
-    /// `jobStrategy.DefaultGarbageCollectionPolicy`: `batch/v1` orphans.
-    const ORPHAN_DEPENDENTS_BY_DEFAULT: bool = true;
+    /// `jobStrategy.DefaultGarbageCollectionPolicy`
+    /// (`pkg/registry/batch/job/strategy.go:62-74`): `batch/v1` orphans.
+    const GC_POLICY: GarbageCollectionPolicy = GarbageCollectionPolicy::OrphanDependents;
 
     /// `jobStrategy.PrepareForCreate`: the status is reset and disabled
     /// fields are dropped (the selector is generated by
@@ -3738,6 +3870,9 @@ api_kind!(
         rk_crd::validation::validate_crd_update
     );
     spec_eq!();
+
+    /// The apiextensions `strategy` has no declarative validation.
+    const DECLARATIVE_VALIDATION: bool = false;
     default_table!();
 
     /// Strategy `PrepareForCreate`: status reset, `storedVersions =
@@ -4193,6 +4328,9 @@ api_kind!(APIService, rk_api_apiregistration::APIServiceList, APISERVICES {
         crate::aggregation::validation::validate_api_service_update
     );
     spec_eq!();
+
+    /// The kube-aggregator `apiServerStrategy` has no declarative validation.
+    const DECLARATIVE_VALIDATION: bool = false;
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,

@@ -55,9 +55,9 @@ use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
     ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, MAX_RETRIES,
-    REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers, encode_continue,
-    encode_inconsistent_continue, grow_list_fetch_limit, mark_as_deleting, parse_rv, rel_key,
-    rv_string, validate_list_params,
+    REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers, dedup_owner_references,
+    encode_continue, encode_inconsistent_continue, grow_list_fetch_limit, mark_as_deleting,
+    parse_rv, rel_key, rv_string, validate_list_params,
 };
 use crate::quota::{ChargeReq, QuotaCharge};
 use crate::rest::{
@@ -1604,9 +1604,13 @@ where
         check_write_options("CreateOptions", c.q().field_manager)?;
         Self::check_not_terminating(&r.crd, "create")?;
         let fv = c.q().field_validation;
-        let (obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
+        let (mut obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
         check_gvk(&obj, &r.crd, &r.ver)?;
-        let meta = meta_of(&obj, fv, &mut warnings)?;
+        let mut meta = meta_of(&obj, fv, &mut warnings)?;
+        if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, false) {
+            warnings.push(w_msg);
+            set_meta(&mut obj, &meta)?;
+        }
         let w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
@@ -1645,6 +1649,7 @@ where
         };
         self.cr_admit_mutate(r, &a, &mut obj, &mut meta, None, w)
             .await?;
+        let _ = dedup_owner_references(&mut meta.owner_references, true);
         ensure_ns(&r.crd, ns, &mut meta)?;
         let now = self.now();
         meta.resource_version.clear();
@@ -1777,27 +1782,72 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         check_write_options("UpdateOptions", c.q().field_manager)?;
         let fv = c.q().field_validation;
-        let (obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
+        let (mut obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
         check_gvk(&obj, &r.crd, &r.ver)?;
-        let meta = meta_of(&obj, fv, &mut warnings)?;
+        let mut meta = meta_of(&obj, fv, &mut warnings)?;
+        if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, false) {
+            warnings.push(w_msg);
+            set_meta(&mut obj, &meta)?;
+        }
         let w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
         };
         let out = self
-            .cr_update(r, c.ns, c.name(), obj, meta, c.info.subresource, w)
+            .cr_update_put(r, c.ns, c.name(), obj, meta, c.info.subresource, w)
             .await?;
         self.cr_object_reply(c, r, n, 200, &out, warnings)
     }
 
-    /// PUT on the main resource, `/status` or (internally) `/scale`:
-    /// mutating admission on the submitted object, the strategy (status /
-    /// spec reset, generation), validation, validating admission, then the
-    /// fenced write (`/status` and `/scale` splice into the stored object).
-    /// `/scale` writes were admitted on their `Scale` objects already.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    /// HTTP PUT on the main resource or `/status`: enforces a non-empty body
+    /// `metadata.uid` as the storage UID precondition (`409`), matching
+    /// upstream `customresource.REST` / `StatusREST` ->
+    /// `genericregistry.Store.Update`
+    /// (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:46-142`,
+    /// `apiserver/pkg/registry/generic/registry/store.go:697-709`,
+    /// `apiserver/pkg/registry/rest/update.go:202-217`,
+    /// `apiserver/pkg/storage/etcd3/store.go:493-525`).
+    #[allow(clippy::too_many_arguments)]
+    async fn cr_update_put(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        new: Value,
+        nmeta: ObjectMeta,
+        sub: &str,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Value> {
+        let uid = (!nmeta.uid.is_empty()).then(|| nmeta.uid.clone());
+        self.cr_update_inner(r, ns, name, new, nmeta, sub, w, uid.as_deref())
+            .await
+    }
+
+    /// Update on the main resource, `/status` or (internally) `/scale`
+    /// without a PUT UID precondition (PATCH / SSA / internal callers).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn cr_update(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        new: Value,
+        nmeta: ObjectMeta,
+        sub: &str,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Value> {
+        self.cr_update_inner(r, ns, name, new, nmeta, sub, w, None)
+            .await
+    }
+
+    /// Shared update core: mutating admission on the submitted object, the
+    /// strategy (status / spec reset, generation), validation, validating
+    /// admission, then the fenced write (`/status` and `/scale` splice into
+    /// the stored object). `/scale` writes were admitted on their `Scale`
+    /// objects already.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn cr_update_inner(
         &self,
         r: &CrRef,
         ns: &str,
@@ -1806,6 +1856,7 @@ where
         mut nmeta: ObjectMeta,
         sub: &str,
         w: CrWrite<'_>,
+        uid: Option<&str>,
     ) -> ApiResult<Value> {
         ensure_ns(&r.crd, ns, &mut nmeta)?;
         if nmeta.name != name {
@@ -1814,20 +1865,29 @@ where
                 nmeta.name
             )));
         }
-        let Some(want) = parse_rv(&nmeta.resource_version)? else {
-            return Err(cr_unconditional_update_invalid(r, name));
-        };
         let key = r.key(ns, name);
         let entry = self
             .cr_entry(r, &key, name)
             .await?
             .ok_or_else(|| ApiError::not_found(r.gr(), name).storage_race())?;
-        if entry.mod_rev != want {
-            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
-        }
         let rv = rv_string(entry.mod_rev);
         let old = with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv)).await?;
         let ometa = stored_meta(&old)?;
+        if let Some(u) = uid.filter(|u| *u != ometa.uid) {
+            return Err(ApiError::update_precondition_uid(
+                r.gr(),
+                name,
+                &key,
+                u,
+                &ometa.uid,
+            ));
+        }
+        let Some(want) = parse_rv(&nmeta.resource_version)? else {
+            return Err(cr_unconditional_update_invalid(r, name));
+        };
+        if entry.mod_rev != want {
+            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+        }
         let a = Admit {
             op: AdmissionOperation::Update,
             ns,
@@ -1838,6 +1898,7 @@ where
         if sub != "scale" {
             self.cr_admit_mutate(r, &a, &mut new, &mut nmeta, Some((&old, &ometa)), w)
                 .await?;
+            let _ = dedup_owner_references(&mut nmeta.owner_references, true);
             nmeta.resource_version = rv_string(entry.mod_rev);
         }
         let now = self.now();
@@ -2056,6 +2117,10 @@ where
             let mut meta = meta_of(&obj, fv, &mut warnings).map_err(|e| {
                 map_cr_patch_decode_err(c.req.body, "failed to decode patched object metadata", e)
             })?;
+            if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, true) {
+                warnings.push(w_msg);
+                set_meta(&mut obj, &meta)?;
+            }
             if c.info.subresource == "status" {
                 if decode_ver.name != r.ver.name {
                     if let Some(map) = obj.as_object_mut() {
@@ -2260,14 +2325,30 @@ where
         scale: &Scale,
         base: Option<(KvEntry, Value)>,
     ) -> ApiResult<Scale> {
-        validate_scale(r, scale)?;
         let Some(paths) = r.ver.scale.as_ref() else {
             return Err(ApiError::route_not_found());
         };
+        let is_put = base.is_none();
         let (entry, mut obj) = match base {
             Some(b) => b,
             None => self.cr_fetch(r, c.ns, c.name()).await?,
         };
+        // `ScaleREST.Update` (`customresource/etcd.go:188-206, 308-310`):
+        // `scaleUpdatedObjectInfo.Preconditions` forwards the PUT body's
+        // `metadata.uid` to `genericregistry.Store.Update`.
+        if is_put && !scale.metadata.uid.is_empty() {
+            let ometa = stored_meta(&obj)?;
+            if scale.metadata.uid != ometa.uid {
+                return Err(ApiError::update_precondition_uid(
+                    r.gr(),
+                    c.name(),
+                    &r.key(c.ns, c.name()),
+                    &scale.metadata.uid,
+                    &ometa.uid,
+                ));
+            }
+        }
+        validate_scale(r, scale)?;
         let rv = rv_string(entry.mod_rev);
         let pinned = check_apply_rv(
             r.gr(),
@@ -2434,7 +2515,11 @@ where
             let mut meta = stored_meta(&obj)?;
             check_preconditions(r, &meta, opts)?;
             self.cr_admit_delete(r, name, &obj, &meta, w).await?;
-            let gc_changed = apply_gc_finalizers(&mut meta, opts, false);
+            let gc_changed = apply_gc_finalizers(
+                &mut meta,
+                opts,
+                crate::kind::GarbageCollectionPolicy::DeleteDependents,
+            );
             if !meta.finalizers.is_empty() {
                 let was_deleting = meta.deletion_timestamp.is_some();
                 mark_as_deleting(&mut meta, self.now());
@@ -2618,7 +2703,11 @@ where
                 continue;
             };
             let expect = ExpectRev::Exact(e.mod_rev);
-            apply_gc_finalizers(&mut m, &opts, false);
+            apply_gc_finalizers(
+                &mut m,
+                &opts,
+                crate::kind::GarbageCollectionPolicy::DeleteDependents,
+            );
             let committed = if m.finalizers.is_empty() {
                 let charge = if r.crd.namespaced {
                     let req = ChargeReq {

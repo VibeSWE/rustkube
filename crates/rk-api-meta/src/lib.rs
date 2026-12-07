@@ -54,9 +54,11 @@ pub use generated::meta_v1::{
 pub use generated::schema;
 pub use go_isprint::is_print;
 pub use selector::SelectorError;
-pub use status::GroupResource;
+pub use semantic::semantic_eq;
+pub use status::{GroupResource, strconv_quote};
 pub use wellknown::{
-    Any, Duration, Error, ErrorKind, FieldsV1, Format, IntOrString, Json, MicroTime, Quantity,
-    QuantityError, RawExtension, Time, WellKnownMut, WellKnownRef, WireCodec, decode_json_string,
-    is_valid_json, is_valid_json_utf8, scan_raw_field, write_json_float, write_json_string,
+    Any, Duration, Error, ErrorKind, FieldsV1, Format, IntOrString, Json, JsonTopKind, MicroTime,
+    Quantity, QuantityError, RawExtension, Time, WellKnownMut, WellKnownRef, WireCodec,
+    decode_json_string, is_valid_json, is_valid_json_utf8, scan_raw_field, validate_json_any,
+    write_json_float, write_json_string,
 };

@@ -176,15 +176,20 @@ pub fn scale_of<K: ApiKind>(obj: &K) -> ApiResult<Scale> {
     })
 }
 
-/// A `/scale` write's name must match the URL and its replicas must be
-/// non-negative.
-fn check_scale(name: &str, scale: &Scale) -> ApiResult<()> {
+/// A `/scale` write's name must match the URL (`handlers/update.go:151`).
+fn check_scale_name(name: &str, scale: &Scale) -> ApiResult<()> {
     if scale.metadata.name != name {
         return Err(ApiError::bad_request(format!(
             "the name of the object ({}) does not match the name on the URL ({name})",
             scale.metadata.name
         )));
     }
+    Ok(())
+}
+
+/// `autoscalingvalidation.ValidateScaleUpdate`: `spec.replicas` must be
+/// non-negative.
+fn check_scale_replicas(name: &str, scale: &Scale) -> ApiResult<()> {
     if scale.spec.replicas < 0 {
         let mut errs = ErrorList::new();
         errs.append(rk_api_meta::validation::validate_nonnegative_field(
@@ -194,6 +199,13 @@ fn check_scale(name: &str, scale: &Scale) -> ApiResult<()> {
         return Err(ApiError::invalid("autoscaling", "Scale", name, &errs));
     }
     Ok(())
+}
+
+/// A `/scale` write's name must match the URL and its replicas must be
+/// non-negative.
+fn check_scale(name: &str, scale: &Scale) -> ApiResult<()> {
+    check_scale_name(name, scale)?;
+    check_scale_replicas(name, scale)
 }
 
 /// `rest.EnsureObjectNamespaceMatchesRequestNamespace` on an applied
@@ -342,7 +354,10 @@ impl<S: KvStore> ApiPipeline<S> {
         scale_of(&obj)
     }
 
-    /// PUT `/scale`: sets `spec.replicas` through the main update strategy.
+    /// Non-PUT `/scale` update (merge / JSON / strategic PATCH): sets
+    /// `spec.replicas` through the main update strategy without a storage UID
+    /// precondition (`ValidateScaleUpdate` runs before the `<kind>/scale` UID
+    /// check, matching upstream `scaleUpdatedObjectInfo.UpdatedObject`).
     pub async fn update_scale<K: ApiKind>(
         &self,
         ns: &str,
@@ -350,12 +365,52 @@ impl<S: KvStore> ApiPipeline<S> {
         scale: &Scale,
         w: &WriteOpts<'_>,
     ) -> ApiResult<Scale> {
+        self.update_scale_with::<K>(ns, name, scale, w, false).await
+    }
+
+    /// PUT `/scale`: forwards a non-empty `scale.metadata.uid` as the parent
+    /// store's storage UID precondition (`deployment/storage/storage.go:403`,
+    /// `replicaset/storage/storage.go:298`, `statefulset/storage/storage.go:292`,
+    /// `replicationcontroller/storage/storage.go:264`), checked in storage
+    /// (`etcd3/store.go:510`) **before** `ValidateScaleUpdate` (`replicas`)
+    /// and `resourceVersion`.
+    pub async fn update_scale_put<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        scale: &Scale,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<Scale> {
+        self.update_scale_with::<K>(ns, name, scale, w, true).await
+    }
+
+    async fn update_scale_with<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        scale: &Scale,
+        w: &WriteOpts<'_>,
+        is_put: bool,
+    ) -> ApiResult<Scale> {
         check_scale_namespace::<K>(ns, scale)?;
-        check_scale(name, scale)?;
+        check_scale_name(name, scale)?;
         let rv = &scale.metadata.resource_version;
+        let key = K::DEF.key(ns, name);
         for _ in 0..MAX_RETRIES {
             let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
-            check_scale_uid(&obj, scale, name)?;
+            if is_put && !scale.metadata.uid.is_empty() && scale.metadata.uid != obj.meta().uid {
+                return Err(ApiError::update_precondition_uid(
+                    qr::<K>(),
+                    name,
+                    &key,
+                    &scale.metadata.uid,
+                    &obj.meta().uid,
+                ));
+            }
+            check_scale_replicas(name, scale)?;
+            if !is_put {
+                check_scale_uid(&obj, scale, name)?;
+            }
             let pinned =
                 crate::rest::check_apply_rv(qr::<K>(), name, Some(rv.as_str()), entry.mod_rev)
                     .map_err(ApiError::storage_race)?;

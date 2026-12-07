@@ -1099,7 +1099,16 @@ impl Printer for Node {
         row.push_str(node_address(self, "InternalIP"));
         row.push_str(node_address(self, "ExternalIP"));
         row.push_str(&or_placeholder(&info.os_image, "<unknown>"));
-        row.push_str(&or_placeholder(&info.kernel_version, "<unknown>"));
+        // Upstream `pkg/printers/internalversion/printers.go:2060-2069`:
+        // default empty `kernelVersion` to `<unknown>`, then append
+        // ` (<architecture>)` whenever `nodeInfo.architecture` is non-empty.
+        let mut kernel = or_placeholder(&info.kernel_version, "<unknown>");
+        if !info.architecture.is_empty() {
+            kernel.push_str(" (");
+            kernel.push_str(&info.architecture);
+            kernel.push(')');
+        }
+        row.push_str(&kernel);
         row.push_str(&or_placeholder(
             &info.container_runtime_version,
             "<unknown>",
@@ -2534,5 +2543,31 @@ mod tests {
         let cells = row_cells(&t);
         assert_eq!(cells.get(3).map(String::as_str), Some("\"0\""));
         assert_eq!(cells.get(4).map(String::as_str), Some("\"RWO,RWX,RWOP\""));
+    }
+
+    #[test]
+    fn node_kernel_version_appends_architecture() {
+        let opts = TableOptions::at(1000);
+        let mk = |kernel_version: &str, architecture: &str| {
+            let mut n = Node::default();
+            n.metadata.name = "n1".into();
+            n.metadata.creation_timestamp = Time::from_unix(940, 0);
+            n.status.node_info.kernel_version = kernel_version.into();
+            n.status.node_info.architecture = architecture.into();
+            let t = table_for_object(&n, &opts).unwrap();
+            row_cells(&t).get(8).cloned()
+        };
+        assert_eq!(
+            mk("6.8.0-117-generic", "amd64").as_deref(),
+            Some("\"6.8.0-117-generic (amd64)\"")
+        );
+        assert_eq!(
+            mk("", "arm64").as_deref(),
+            Some("\"\\u003cunknown\\u003e (arm64)\"")
+        );
+        assert_eq!(
+            mk("6.8.0-117-generic", "").as_deref(),
+            Some("\"6.8.0-117-generic\"")
+        );
     }
 }

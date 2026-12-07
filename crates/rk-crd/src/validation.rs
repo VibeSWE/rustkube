@@ -6,8 +6,8 @@ use rk_api_apiextensions::{
 };
 use rk_api_meta::validation::{
     BadValue, ErrorList, FieldError, FieldPath, is_dns1035_label, is_dns1123_subdomain,
-    name_is_dns_subdomain, validate_immutable_field, validate_object_meta,
-    validate_object_meta_update,
+    name_is_dns_subdomain, validate_generic_object_meta, validate_generic_object_meta_update,
+    validate_immutable_field,
 };
 
 use crate::compile::compile_version;
@@ -306,7 +306,7 @@ fn validate_metadata_name(crd: &CustomResourceDefinition, errs: &mut ErrorList) 
 /// `ValidateCustomResourceDefinition` (create).
 #[must_use]
 pub fn validate_crd(crd: &CustomResourceDefinition) -> ErrorList {
-    let mut errs = validate_object_meta(
+    let mut errs = validate_generic_object_meta(
         &crd.metadata,
         false,
         name_is_dns_subdomain,
@@ -334,8 +334,11 @@ pub fn validate_crd_update(
     new: &CustomResourceDefinition,
     old: &CustomResourceDefinition,
 ) -> ErrorList {
-    let mut errs =
-        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let mut errs = validate_generic_object_meta_update(
+        &new.metadata,
+        &old.metadata,
+        &FieldPath::new("metadata"),
+    );
     validate_metadata_name(new, &mut errs);
     validate_spec(new, &mut errs);
     let spec = FieldPath::new("spec");
@@ -376,8 +379,11 @@ pub fn validate_crd_status_update(
     new: &CustomResourceDefinition,
     old: &CustomResourceDefinition,
 ) -> ErrorList {
-    let mut errs =
-        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let mut errs = validate_generic_object_meta_update(
+        &new.metadata,
+        &old.metadata,
+        &FieldPath::new("metadata"),
+    );
     validate_status(new, &mut errs);
     validate_stored_versions(new, &mut errs);
     errs

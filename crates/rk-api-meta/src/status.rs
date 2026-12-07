@@ -121,10 +121,17 @@ fn go_quote(s: &str, out: &mut String) {
     out.push('"');
 }
 
-pub(crate) fn quoted(s: &str) -> String {
+/// Quotes `s` identically to Go's `strconv.Quote` (`%q`, without HTML
+/// escaping: `<`, `>`, `&` stay literal).
+#[must_use]
+pub fn strconv_quote(s: &str) -> String {
     let mut q = String::with_capacity(s.len() + 2);
     go_quote(s, &mut q);
     q
+}
+
+pub(crate) fn quoted(s: &str) -> String {
+    strconv_quote(s)
 }
 
 /// `errs.ToAggregate().Error()` for a non-empty list: one message as-is,

@@ -1,5 +1,8 @@
 //! `rk-apiserver` integration suite (one test binary).
 //!
+//! * [`audit2_meta`] — round-2 audit batch A2-P2-META (finalizer names,
+//!   PUT uid preconditions, ControllerRevision validation, StatefulSet
+//!   claim-template type meta, DaemonSet template generation).
 //! * [`admission_policy_webhooks`] — admission / conversion webhooks over
 //!   real mTLS mock servers and `Validating` / `MutatingAdmissionPolicy`.
 //! * [`admission_psa_quota`] — Pod Security Admission, `ResourceQuota`
@@ -110,6 +113,7 @@ mod admission_n4_w5;
 mod admission_policy_webhooks;
 mod admission_psa_quota;
 mod aggregation;
+mod audit2_meta;
 mod common;
 mod compat;
 mod conformance;
