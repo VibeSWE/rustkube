@@ -75,8 +75,9 @@ OPENAPI_V3_PB_SERVED = "application/com.github.proto-openapi.spec.v3.v1.0+protob
 WIDE_HEADERS = ["NAME", "SHORTNAMES", "APIVERSION", "NAMESPACED", "KIND", "VERBS", "CATEGORIES"]
 DEFAULT_STARTUP_TIMEOUT_S = 30.0
 
-# All 14 served group-versions (core `v1` + 13 named groups).
+# All 15 served group-versions (core `v1` + 14 named groups).
 SERVED_API_VERSIONS: tuple[str, ...] = (
+    "admissionregistration.k8s.io/v1",
     "apps/v1",
     "autoscaling/v1",
     "batch/v1",

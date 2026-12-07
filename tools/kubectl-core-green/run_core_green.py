@@ -205,6 +205,7 @@ _KNOWN_STEP_DIFF_RULES: dict[tuple[str, str], tuple[str, ...]] = {
 # to deterministically project K3s v1.37.3 discovery goldens for byte-exact diffing.
 DISCOVERY_SERVED_API_VERSIONS: frozenset[str] = frozenset(
     {
+        "admissionregistration.k8s.io/v1",
         "apiextensions.k8s.io/v1",
         "apps/v1",
         "authentication.k8s.io/v1",
@@ -231,7 +232,7 @@ DISCOVERY_VERSION_PROJECTIONS: dict[str, tuple[str, str]] = {
     "autoscaling": ("autoscaling/v2", "autoscaling/v1"),
 }
 DISCOVERY_UNSERVED_CORE_RESOURCES: frozenset[str] = frozenset(
-    {"bindings", "componentstatuses", "pods/ephemeralcontainers", "pods/resize"}
+    {"bindings", "componentstatuses"}
 )
 
 # Discovery steps that MUST PASS (`status == "pass"`, `rc == golden.rc`, exact
