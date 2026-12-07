@@ -101,7 +101,13 @@ fn crd_kinds(items: &[Value]) -> CrdKinds {
 }
 
 fn builtin(api_version: &str, kind: &str) -> Option<&'static ResourceDef> {
-    registry::served(true, true, true).find(|d| d.kind == kind && d.api_version() == api_version)
+    registry::served(true, true, true)
+        .find(|d| d.kind == kind && d.api_version() == api_version)
+        .or_else(|| {
+            registry::DRA
+                .into_iter()
+                .find(|d| d.kind == kind && super::dra::supports_version(d.id, api_version))
+        })
 }
 
 /// The upstream storage key of `item`.

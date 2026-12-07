@@ -1356,91 +1356,79 @@ fn autoscaling_v2_hpas_import_as_v1_with_metrics_and_behavior_preserved() {
     );
 }
 
+fn dra_v1_fixtures(uids: [&str; 5]) -> [Value; 5] {
+    [
+        json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "DeviceTaintRule",
+            "metadata": {
+                "name": "drain-gpu",
+                "uid": uids[0],
+                "creationTimestamp": "2026-01-02T03:04:05Z"
+            },
+            "spec": {
+                "deviceSelector": {"driver": "gpu.example.com", "pool": "node-a", "device": "gpu-0"},
+                "taint": {
+                    "key": "example.com/unhealthy",
+                    "value": "true",
+                    "effect": "NoExecute",
+                    "timeAdded": "2026-01-02T03:04:05Z"
+                }
+            }
+        }),
+        json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "DeviceClass",
+            "metadata": {"name": "gpu.example.com", "uid": uids[1]},
+            "spec": {}
+        }),
+        json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceClaim",
+            "metadata": {"name": "claim-a", "namespace": "demo", "uid": uids[2]},
+            "spec": {}
+        }),
+        json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceClaimTemplate",
+            "metadata": {"name": "tmpl-a", "namespace": "demo", "uid": uids[3]},
+            "spec": {"spec": {}}
+        }),
+        json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceSlice",
+            "metadata": {"name": "node-a-gpu", "uid": uids[4]},
+            "spec": {
+                "driver": "gpu.example.com",
+                "pool": {"name": "node-a", "generation": 1, "resourceSliceCount": 1}
+            }
+        }),
+    ]
+}
+
 #[test]
 fn etcd_snapshot_imports_devicetaintrule_and_all_dra_kinds() {
-    const RULE_UID: &str = "d0000000-0000-4000-8000-000000000001";
-    const CLASS_UID: &str = "d0000000-0000-4000-8000-000000000002";
-    const CLAIM_UID: &str = "d0000000-0000-4000-8000-000000000003";
-    const TMPL_UID: &str = "d0000000-0000-4000-8000-000000000004";
-    const SLICE_UID: &str = "d0000000-0000-4000-8000-000000000005";
-
-    let rule_json = json!({
-        "apiVersion": "resource.k8s.io/v1",
-        "kind": "DeviceTaintRule",
-        "metadata": {
-            "name": "drain-gpu",
-            "uid": RULE_UID,
-            "creationTimestamp": "2026-01-02T03:04:05Z"
-        },
-        "spec": {
-            "deviceSelector": {
-                "driver": "gpu.example.com",
-                "pool": "node-a",
-                "device": "gpu-0"
-            },
-            "taint": {
-                "key": "example.com/unhealthy",
-                "value": "true",
-                "effect": "NoExecute",
-                "timeAdded": "2026-01-02T03:04:05Z"
-            }
-        }
-    });
-    let class_json = json!({
-        "apiVersion": "resource.k8s.io/v1",
-        "kind": "DeviceClass",
-        "metadata": {"name": "gpu.example.com", "uid": CLASS_UID},
-        "spec": {}
-    });
-    let claim_json = json!({
-        "apiVersion": "resource.k8s.io/v1",
-        "kind": "ResourceClaim",
-        "metadata": {"name": "claim-a", "namespace": "demo", "uid": CLAIM_UID},
-        "spec": {}
-    });
-    let tmpl_json = json!({
-        "apiVersion": "resource.k8s.io/v1",
-        "kind": "ResourceClaimTemplate",
-        "metadata": {"name": "tmpl-a", "namespace": "demo", "uid": TMPL_UID},
-        "spec": {"spec": {}}
-    });
-    let slice_json = json!({
-        "apiVersion": "resource.k8s.io/v1",
-        "kind": "ResourceSlice",
-        "metadata": {"name": "node-a-gpu", "uid": SLICE_UID},
-        "spec": {
-            "driver": "gpu.example.com",
-            "pool": {"name": "node-a", "generation": 1, "resourceSliceCount": 1}
-        }
-    });
-
-    let h = vec![
-        put(
-            5,
-            "/registry/devicetaintrules/drain-gpu",
-            serde_json::to_vec(&rule_json).unwrap(),
-        ),
-        put(
-            6,
-            "/registry/deviceclasses/gpu.example.com",
-            serde_json::to_vec(&class_json).unwrap(),
-        ),
-        put(
-            7,
-            "/registry/resourceclaims/demo/claim-a",
-            serde_json::to_vec(&claim_json).unwrap(),
-        ),
-        put(
-            8,
-            "/registry/resourceclaimtemplates/demo/tmpl-a",
-            serde_json::to_vec(&tmpl_json).unwrap(),
-        ),
-        put(
-            9,
-            "/registry/resourceslices/node-a-gpu",
-            serde_json::to_vec(&slice_json).unwrap(),
-        ),
+    const UIDS: [&str; 5] = [
+        "d0000000-0000-4000-8000-000000000001",
+        "d0000000-0000-4000-8000-000000000002",
+        "d0000000-0000-4000-8000-000000000003",
+        "d0000000-0000-4000-8000-000000000004",
+        "d0000000-0000-4000-8000-000000000005",
     ];
+    let fixtures = dra_v1_fixtures(UIDS);
+    let keys = [
+        "/registry/devicetaintrules/drain-gpu",
+        "/registry/deviceclasses/gpu.example.com",
+        "/registry/resourceclaims/demo/claim-a",
+        "/registry/resourceclaimtemplates/demo/tmpl-a",
+        "/registry/resourceslices/node-a-gpu",
+    ];
+    let h: Vec<Ev> = keys
+        .iter()
+        .zip(&fixtures)
+        .enumerate()
+        .map(|(i, (k, v))| put(5 + i as u64, k, serde_json::to_vec(v).unwrap()))
+        .collect();
 
     let root = test_dir("import-dra");
     let snap = write_fixture(&root, "etcd-dra.db", &etcd_snapshot(&h));
@@ -1448,68 +1436,66 @@ fn etcd_snapshot_imports_devicetaintrule_and_all_dra_kinds() {
     let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
     assert_eq!(code, 0, "{v} {err}");
     assert_eq!(v["rejected"], 0, "{v}");
-    assert_eq!(
-        v["skipped_keys"].as_array().unwrap().len(),
-        0,
-        "DRA keys must not be skipped: {v}"
-    );
+    assert_eq!(v["skipped_keys"].as_array().unwrap().len(), 0, "{v}");
     assert_eq!(v["builtin_objects"], 5, "{v}");
 
     let store = open_imported(&dd);
     let (_, m) = entries(&store);
+    let opts = rk_wire::DecodeOptions::default();
 
-    let rule = <DeviceTaintRule as ApiKind>::decode_from_storage(
-        &m.get("/registry/devicetaintrules/drain-gpu")
-            .expect("DeviceTaintRule must be restored in the checkpoint")
-            .value,
-        &rk_wire::DecodeOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(rule.metadata.name, "drain-gpu");
-    assert_eq!(rule.metadata.uid, RULE_UID);
-    assert_eq!(rule.spec.taint.effect, "NoExecute");
-    assert_eq!(rule.spec.taint.key, "example.com/unhealthy");
-    assert_eq!(rule.spec.taint.value, "true");
+    let rule = <DeviceTaintRule as ApiKind>::decode_from_storage(&m[keys[0]].value, &opts).unwrap();
+    assert_eq!(
+        (rule.metadata.name.as_str(), rule.metadata.uid.as_str()),
+        ("drain-gpu", UIDS[0])
+    );
+    assert_eq!(
+        (
+            rule.spec.taint.effect.as_str(),
+            rule.spec.taint.key.as_str(),
+            rule.spec.taint.value.as_str(),
+        ),
+        ("NoExecute", "example.com/unhealthy", "true")
+    );
     let sel = rule.spec.device_selector.as_deref().unwrap();
-    assert_eq!(sel.driver.as_deref(), Some("gpu.example.com"));
-    assert_eq!(sel.pool.as_deref(), Some("node-a"));
-    assert_eq!(sel.device.as_deref(), Some("gpu-0"));
-
-    let class = <DeviceClass as ApiKind>::decode_from_storage(
-        &m["/registry/deviceclasses/gpu.example.com"].value,
-        &rk_wire::DecodeOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(class.metadata.uid, CLASS_UID);
-
-    let claim = <ResourceClaim as ApiKind>::decode_from_storage(
-        &m["/registry/resourceclaims/demo/claim-a"].value,
-        &rk_wire::DecodeOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(claim.metadata.uid, CLAIM_UID);
-
-    let tmpl = <ResourceClaimTemplate as ApiKind>::decode_from_storage(
-        &m["/registry/resourceclaimtemplates/demo/tmpl-a"].value,
-        &rk_wire::DecodeOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(tmpl.metadata.uid, TMPL_UID);
-
-    let slice = <ResourceSlice as ApiKind>::decode_from_storage(
-        &m["/registry/resourceslices/node-a-gpu"].value,
-        &rk_wire::DecodeOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(slice.metadata.uid, SLICE_UID);
+    assert_eq!(
+        (
+            sel.driver.as_deref(),
+            sel.pool.as_deref(),
+            sel.device.as_deref(),
+        ),
+        (Some("gpu.example.com"), Some("node-a"), Some("gpu-0"))
+    );
+    assert_eq!(
+        <DeviceClass as ApiKind>::decode_from_storage(&m[keys[1]].value, &opts)
+            .unwrap()
+            .metadata
+            .uid,
+        UIDS[1]
+    );
+    assert_eq!(
+        <ResourceClaim as ApiKind>::decode_from_storage(&m[keys[2]].value, &opts)
+            .unwrap()
+            .metadata
+            .uid,
+        UIDS[2]
+    );
+    assert_eq!(
+        <ResourceClaimTemplate as ApiKind>::decode_from_storage(&m[keys[3]].value, &opts)
+            .unwrap()
+            .metadata
+            .uid,
+        UIDS[3]
+    );
+    assert_eq!(
+        <ResourceSlice as ApiKind>::decode_from_storage(&m[keys[4]].value, &opts)
+            .unwrap()
+            .metadata
+            .uid,
+        UIDS[4]
+    );
     store.shutdown();
 
-    // JSON bundle import must also recognize all 5 DRA kinds.
-    let bundle = json!({
-        "apiVersion": "v1",
-        "kind": "List",
-        "items": [rule_json, class_json, claim_json, tmpl_json, slice_json]
-    });
+    let bundle = json!({"apiVersion": "v1", "kind": "List", "items": fixtures});
     let src =
         rustkube::migrate::bundle::read_bundle(&serde_json::to_vec(&bundle).unwrap()).unwrap();
     assert!(src.rejects.is_empty(), "{:?}", src.rejects);
@@ -1696,5 +1682,438 @@ fn every_served_builtin_prefix_is_importable_or_explicitly_skipped() {
             seen_prefixes.contains(prefix),
             "stale INTENTIONALLY_SKIPPED_PREFIXES entry: {prefix}"
         );
+    }
+}
+
+fn api_get_json(api: &rk_apiserver::ApiPipeline<RaftStore>, target: &str) -> (u16, Value) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let admin = rk_client_api::Identity::new("system:admin").with_group("system:masters");
+    let reply = rt.block_on(api.handle(&rk_apiserver::RestRequest {
+        method: rk_wire::Method::Get,
+        target,
+        accept: "application/json",
+        content_type: "",
+        body: &[],
+        identity: &admin,
+        user_agent: "import-snapshot-test",
+        raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
+    }));
+    let resp = reply.into_response().expect("complete REST response");
+    let body: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|e| {
+        panic!(
+            "GET {target} (status {}): invalid JSON ({e}): {}",
+            resp.code,
+            String::from_utf8_lossy(&resp.body)
+        )
+    });
+    (resp.code, body)
+}
+
+fn pb_v1beta2_device_taint_rule(uid: &str) -> Vec<u8> {
+    use rk_api_meta::{ObjectMeta, Time};
+    use rk_api_resource::resource_v1beta2;
+
+    let rule = resource_v1beta2::DeviceTaintRule {
+        type_meta: resource_v1beta2::DeviceTaintRule::type_meta(),
+        metadata: ObjectMeta {
+            name: "drain-b2".to_owned(),
+            uid: uid.to_owned(),
+            creation_timestamp: Time::parse("2026-01-02T03:04:05Z").unwrap(),
+            ..ObjectMeta::default()
+        },
+        spec: resource_v1beta2::DeviceTaintRuleSpec {
+            device_selector: Some(Box::new(resource_v1beta2::DeviceTaintSelector {
+                driver: Some("gpu.example.com".to_owned()),
+                pool: Some("node-a".to_owned()),
+                device: Some("gpu-0".to_owned()),
+            })),
+            taint: resource_v1beta2::DeviceTaint {
+                key: "example.com/unhealthy".to_owned(),
+                value: "true".to_owned(),
+                effect: "NoExecute".to_owned(),
+                time_added: Some(Time::parse("2026-01-02T03:04:05Z").unwrap()),
+            },
+        },
+        status: resource_v1beta2::DeviceTaintRuleStatus::default(),
+    };
+    let mut pb = Vec::new();
+    rk_wire::encode_protobuf(&rule, &mut pb).unwrap();
+    assert_eq!(
+        rk_wire::parse_unknown(&pb).unwrap().api_version,
+        "resource.k8s.io/v1beta2"
+    );
+    pb
+}
+
+fn pb_v1beta1_resource_claim(uid: &str) -> Vec<u8> {
+    use rk_api_meta::{ObjectMeta, Time};
+    use rk_api_resource::resource_v1beta1;
+
+    let claim = resource_v1beta1::ResourceClaim {
+        type_meta: resource_v1beta1::ResourceClaim::type_meta(),
+        metadata: ObjectMeta {
+            name: "claim-b1".to_owned(),
+            namespace: "demo".to_owned(),
+            uid: uid.to_owned(),
+            creation_timestamp: Time::parse("2026-01-02T03:04:05Z").unwrap(),
+            ..ObjectMeta::default()
+        },
+        spec: resource_v1beta1::ResourceClaimSpec {
+            devices: resource_v1beta1::DeviceClaim {
+                requests: Some(vec![resource_v1beta1::DeviceRequest {
+                    name: "gpu".to_owned(),
+                    device_class_name: "gpu.example.com".to_owned(),
+                    allocation_mode: "ExactCount".to_owned(),
+                    count: 2,
+                    tolerations: vec![resource_v1beta1::DeviceToleration {
+                        key: "example.com/unhealthy".to_owned(),
+                        operator: "Exists".to_owned(),
+                        effect: "NoExecute".to_owned(),
+                        ..resource_v1beta1::DeviceToleration::default()
+                    }],
+                    ..resource_v1beta1::DeviceRequest::default()
+                }]),
+                ..resource_v1beta1::DeviceClaim::default()
+            },
+        },
+        status: resource_v1beta1::ResourceClaimStatus::default(),
+    };
+    let mut pb = Vec::new();
+    rk_wire::encode_protobuf(&claim, &mut pb).unwrap();
+    assert_eq!(
+        rk_wire::parse_unknown(&pb).unwrap().api_version,
+        "resource.k8s.io/v1beta1"
+    );
+    pb
+}
+
+fn pb_v1beta1_resource_slice(uid: &str) -> Vec<u8> {
+    use rk_api_meta::{ObjectMeta, Quantity, Time};
+    use rk_api_resource::resource_v1beta1;
+
+    let mut alloc = BTreeMap::new();
+    alloc.insert(
+        "cpu".to_owned(),
+        resource_v1beta1::NodeAllocatableResource {
+            mapping: Some(Box::new(resource_v1beta1::NodeAllocatableMapping {
+                capacity_key: Some("cores".to_owned()),
+                capacity_multiplier: Some(Quantity::parse("2").unwrap()),
+                device_multiplier: None,
+            })),
+            overhead: Some(Box::new(resource_v1beta1::NodeAllocatableOverhead {
+                per_pod: Some(Quantity::parse("100m").unwrap()),
+                per_container: None,
+            })),
+        },
+    );
+    let slice = resource_v1beta1::ResourceSlice {
+        type_meta: resource_v1beta1::ResourceSlice::type_meta(),
+        metadata: ObjectMeta {
+            name: "slice-b1".to_owned(),
+            uid: uid.to_owned(),
+            creation_timestamp: Time::parse("2026-01-02T03:04:05Z").unwrap(),
+            ..ObjectMeta::default()
+        },
+        spec: resource_v1beta1::ResourceSliceSpec {
+            driver: "gpu.example.com".to_owned(),
+            pool: resource_v1beta1::ResourcePool {
+                name: "node-a".to_owned(),
+                generation: 1,
+                resource_slice_count: 1,
+            },
+            node_name: String::new(),
+            all_nodes: false,
+            devices: vec![resource_v1beta1::Device {
+                name: "gpu-0".to_owned(),
+                basic: Some(Box::new(resource_v1beta1::BasicDevice {
+                    taints: vec![resource_v1beta1::DeviceTaint {
+                        key: "example.com/taint".to_owned(),
+                        value: "maintenance".to_owned(),
+                        effect: "NoExecute".to_owned(),
+                        time_added: None,
+                    }],
+                    node_allocatable_resources: Some(alloc),
+                    ..resource_v1beta1::BasicDevice::default()
+                })),
+            }],
+            ..resource_v1beta1::ResourceSliceSpec::default()
+        },
+    };
+    let mut pb = Vec::new();
+    rk_wire::encode_protobuf(&slice, &mut pb).unwrap();
+    assert_eq!(
+        rk_wire::parse_unknown(&pb).unwrap().api_version,
+        "resource.k8s.io/v1beta1"
+    );
+    pb
+}
+
+fn assert_v1_get_meta(
+    api: &rk_apiserver::ApiPipeline<RaftStore>,
+    path: &str,
+    uid: &str,
+    src_rev: u64,
+) -> Value {
+    let (st, got) = api_get_json(api, path);
+    assert_eq!(st, 200, "GET {path}: {got}");
+    assert_eq!(got["apiVersion"], "resource.k8s.io/v1");
+    assert_eq!(got["metadata"]["uid"], uid);
+    assert_eq!(
+        got["metadata"]["resourceVersion"],
+        (INITIAL_REVISION + src_rev).to_string()
+    );
+    got
+}
+
+#[test]
+fn etcd_snapshot_imports_v1beta2_and_v1beta1_dra_envelopes_and_serves_v1_get() {
+    const RULE_UID: &str = "e0000000-0000-4000-8000-000000000001";
+    const CLAIM_UID: &str = "e0000000-0000-4000-8000-000000000002";
+    const SLICE_UID: &str = "e0000000-0000-4000-8000-000000000003";
+    const CLASS_UID: &str = "e0000000-0000-4000-8000-000000000004";
+
+    let class_b2_json = serde_json::to_vec(&json!({
+        "apiVersion": "resource.k8s.io/v1beta2",
+        "kind": "DeviceClass",
+        "metadata": {"name": "gpu-b2", "uid": CLASS_UID},
+        "spec": {}
+    }))
+    .unwrap();
+    let h = vec![
+        put(
+            5,
+            "/registry/devicetaintrules/drain-b2",
+            pb_v1beta2_device_taint_rule(RULE_UID),
+        ),
+        put(
+            6,
+            "/registry/resourceclaims/demo/claim-b1",
+            pb_v1beta1_resource_claim(CLAIM_UID),
+        ),
+        put(
+            7,
+            "/registry/resourceslices/slice-b1",
+            pb_v1beta1_resource_slice(SLICE_UID),
+        ),
+        put(8, "/registry/deviceclasses/gpu-b2", class_b2_json),
+    ];
+
+    let root = test_dir("import-dra-beta-envelopes");
+    let snap = write_fixture(&root, "etcd-dra-beta.db", &etcd_snapshot(&h));
+    let dd = root.join("data");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["rejected"], 0, "{v}");
+    assert_eq!(v["skipped_keys"].as_array().unwrap().len(), 0, "{v}");
+    assert_eq!(v["builtin_objects"], 4, "{v}");
+
+    let api = rk_apiserver::ApiPipeline::new(open_imported(&dd)).with_dynamic_resources();
+
+    let got_rule = assert_v1_get_meta(
+        &api,
+        "/apis/resource.k8s.io/v1/devicetaintrules/drain-b2",
+        RULE_UID,
+        5,
+    );
+    assert_eq!(got_rule["spec"]["taint"]["key"], "example.com/unhealthy");
+    assert_eq!(got_rule["spec"]["taint"]["effect"], "NoExecute");
+    assert_eq!(
+        got_rule["spec"]["taint"]["timeAdded"],
+        "2026-01-02T03:04:05Z"
+    );
+    assert_eq!(
+        got_rule["spec"]["deviceSelector"]["driver"],
+        "gpu.example.com"
+    );
+
+    let got_claim = assert_v1_get_meta(
+        &api,
+        "/apis/resource.k8s.io/v1/namespaces/demo/resourceclaims/claim-b1",
+        CLAIM_UID,
+        6,
+    );
+    let exact = &got_claim["spec"]["devices"]["requests"][0]["exactly"];
+    assert_eq!(exact["deviceClassName"], "gpu.example.com");
+    assert_eq!(exact["count"], 2);
+    assert_eq!(exact["tolerations"][0]["effect"], "NoExecute");
+
+    let got_slice = assert_v1_get_meta(
+        &api,
+        "/apis/resource.k8s.io/v1/resourceslices/slice-b1",
+        SLICE_UID,
+        7,
+    );
+    assert!(got_slice["spec"].get("nodeName").is_none(), "{got_slice}");
+    assert!(got_slice["spec"].get("allNodes").is_none(), "{got_slice}");
+    let dev = &got_slice["spec"]["devices"][0];
+    assert_eq!(dev["taints"][0]["key"], "example.com/taint");
+    assert_eq!(
+        dev["nodeAllocatableResources"]["cpu"]["mapping"]["capacityKey"],
+        "cores"
+    );
+    assert_eq!(
+        dev["nodeAllocatableResources"]["cpu"]["overhead"]["perPod"],
+        "100m"
+    );
+
+    assert_v1_get_meta(
+        &api,
+        "/apis/resource.k8s.io/v1/deviceclasses/gpu-b2",
+        CLASS_UID,
+        8,
+    );
+    api.store().shutdown();
+
+    let bundle = json!({
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": [{
+            "apiVersion": "resource.k8s.io/v1beta2",
+            "kind": "DeviceTaintRule",
+            "metadata": {"name": "drain-b2", "uid": RULE_UID},
+            "spec": {"taint": {"key": "example.com/unhealthy", "effect": "NoExecute"}}
+        }]
+    });
+    let src =
+        rustkube::migrate::bundle::read_bundle(&serde_json::to_vec(&bundle).unwrap()).unwrap();
+    assert!(src.rejects.is_empty(), "{:?}", src.rejects);
+    let p = plan::plan(&src);
+    assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
+    assert_eq!(p.report.builtin_objects, 1);
+}
+
+fn assert_dra_rejects_unknown_field(
+    root: &Path,
+    label: &str,
+    key: &str,
+    field: &str,
+    body: &Value,
+) {
+    let snap = write_fixture(
+        root,
+        &format!("{label}.db"),
+        &etcd_snapshot(&[put(5, key, serde_json::to_vec(body).unwrap())]),
+    );
+    let dd = root.join(format!("data-{label}"));
+    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 6, "{label}: must fail closed on unknown field: {v}");
+    assert_eq!(v["rejected"], 1, "{label}: {v}");
+    assert_eq!(v["builtin_objects"], 0, "{label}: {v}");
+    let reason = v["rejects"][0]["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains(field) && reason.contains("strict decoding error"),
+        "{label}: expected strict unknown-field error naming `{field}`, got: {reason}"
+    );
+}
+
+#[test]
+fn resourceslice_import_preserves_node_allocatable_resources_and_rejects_unknown_fields() {
+    const SLICE_UID: &str = "e1000000-0000-4000-8000-000000000001";
+    const RULE_UID: &str = "e1000000-0000-4000-8000-000000000002";
+
+    let root = test_dir("import-dra-strict-fields");
+
+    // 1. Active upstream v1.37.3 field `nodeAllocatableResources` must survive import + GET.
+    let valid_slice = json!({
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "ResourceSlice",
+        "metadata": {"name": "node-a-alloc", "uid": SLICE_UID},
+        "spec": {
+            "driver": "gpu.example.com",
+            "pool": {"name": "node-a", "generation": 1, "resourceSliceCount": 1},
+            "devices": [{
+                "name": "gpu-0",
+                "nodeAllocatableResources": {
+                    "cpu": {
+                        "mapping": {"capacityKey": "cores", "capacityMultiplier": "2"},
+                        "overhead": {"perPod": "100m", "perContainer": "50m"}
+                    }
+                }
+            }]
+        }
+    });
+    let snap_ok = write_fixture(
+        &root,
+        "valid-alloc.db",
+        &etcd_snapshot(&[put(
+            5,
+            "/registry/resourceslices/node-a-alloc",
+            serde_json::to_vec(&valid_slice).unwrap(),
+        )]),
+    );
+    let dd_ok = root.join("data-ok");
+    let (code, v, err) = import(&[s(&snap_ok), "--data-dir", s(&dd_ok)]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["rejected"], 0, "{v}");
+    assert_eq!(v["builtin_objects"], 1, "{v}");
+
+    let api = rk_apiserver::ApiPipeline::new(open_imported(&dd_ok)).with_dynamic_resources();
+    let (st, got) = api_get_json(&api, "/apis/resource.k8s.io/v1/resourceslices/node-a-alloc");
+    assert_eq!(st, 200, "{got}");
+    let nar = &got["spec"]["devices"][0]["nodeAllocatableResources"]["cpu"];
+    assert_eq!(nar["mapping"]["capacityKey"], "cores");
+    assert_eq!(nar["mapping"]["capacityMultiplier"], "2");
+    assert_eq!(nar["overhead"]["perPod"], "100m");
+    assert_eq!(nar["overhead"]["perContainer"], "50m");
+    api.store().shutdown();
+
+    // 2. Tombstoned field (`nodeAllocatableResourceMappings`, removed in k8s v1.37.3)
+    //    and injected unknown fields on v1 and v1beta2 JSON must fail CLOSED (exit 6).
+    let reject_cases = [
+        (
+            "tombstoned-mappings",
+            "/registry/resourceslices/node-a-tombstone",
+            "nodeAllocatableResourceMappings",
+            json!({
+                "apiVersion": "resource.k8s.io/v1",
+                "kind": "ResourceSlice",
+                "metadata": {"name": "node-a-tombstone", "uid": SLICE_UID},
+                "spec": {
+                    "driver": "gpu.example.com",
+                    "pool": {"name": "node-a", "generation": 1, "resourceSliceCount": 1},
+                    "devices": [{
+                        "name": "gpu-0",
+                        "nodeAllocatableResourceMappings": {"cpu": {"capacityKey": "cores"}}
+                    }]
+                }
+            }),
+        ),
+        (
+            "unknown-v1-field",
+            "/registry/resourceslices/node-a-unknown",
+            "unknownFutureField",
+            json!({
+                "apiVersion": "resource.k8s.io/v1",
+                "kind": "ResourceSlice",
+                "metadata": {"name": "node-a-unknown", "uid": SLICE_UID},
+                "spec": {
+                    "driver": "gpu.example.com",
+                    "pool": {"name": "node-a", "generation": 1, "resourceSliceCount": 1},
+                    "devices": [{"name": "gpu-0", "unknownFutureField": "must-fail-closed"}]
+                }
+            }),
+        ),
+        (
+            "unknown-v1beta2-field",
+            "/registry/devicetaintrules/drain-unknown",
+            "unknownBeta2Field",
+            json!({
+                "apiVersion": "resource.k8s.io/v1beta2",
+                "kind": "DeviceTaintRule",
+                "metadata": {"name": "drain-unknown", "uid": RULE_UID},
+                "spec": {
+                    "unknownBeta2Field": true,
+                    "taint": {"key": "example.com/unhealthy", "effect": "NoExecute"}
+                }
+            }),
+        ),
+    ];
+    for (label, key, field, body) in reject_cases {
+        assert_dra_rejects_unknown_field(&root, label, key, field, &body);
     }
 }

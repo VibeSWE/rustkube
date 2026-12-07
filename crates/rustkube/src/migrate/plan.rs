@@ -289,10 +289,12 @@ struct Decoded {
 }
 
 fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
-    let opts = storage_opts();
+    decode_typed_with(raw, &storage_opts())
+}
+
+fn decode_typed_with<K: ApiKind>(raw: &[u8], opts: &DecodeOptions) -> Result<(K, Decoded), String> {
     if raw.starts_with(b"k8s\0") {
-        let obj =
-            K::decode_from_storage(raw, &opts).map_err(|e| format!("protobuf decode: {e}"))?;
+        let obj = K::decode_from_storage(raw, opts).map_err(|e| format!("protobuf decode: {e}"))?;
         let meta = obj.meta().clone();
         return Ok((
             obj,
@@ -314,7 +316,7 @@ fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
     }
     let mut warnings = Vec::new();
     let mut obj: K =
-        rk_wire::decode_json(raw, &opts, &mut warnings).map_err(|e| format!("JSON decode: {e}"))?;
+        rk_wire::decode_json(raw, opts, &mut warnings).map_err(|e| format!("JSON decode: {e}"))?;
     let tm = obj.type_meta_mut();
     let want = K::DEF.api_version();
     if !tm.api_version.is_empty() && (tm.api_version != want || tm.kind != K::DEF.kind) {
@@ -331,7 +333,7 @@ fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
     let mut out = Vec::with_capacity(raw.len());
     obj.encode_for_storage(&mut out)
         .map_err(|e| format!("protobuf encode: {e}"))?;
-    let back = K::decode_from_storage(&out, &opts)
+    let back = K::decode_from_storage(&out, opts)
         .map_err(|e| format!("transcoded value does not decode: {e}"))?;
     let meta = back.meta().clone();
     Ok((
@@ -342,6 +344,18 @@ fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
             transcoded: true,
         },
     ))
+}
+
+/// Decodes a `resource.k8s.io` DRA built-in value: converts upstream `v1beta2`,
+/// `v1beta1`, and `v1alpha3` (`DeviceTaintRule`) storage envelopes (protobuf or
+/// JSON) to `v1`, and decodes JSON strictly ([`FieldValidation::Strict`]) so
+/// unknown fields fail closed rather than being silently dropped.
+fn decode_dra<K: ApiKind>(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
+    let opts = super::dra::strict_opts();
+    match super::dra::as_v1_json(id, raw)? {
+        Some(v1) => decode_typed_with::<K>(&v1, &opts).map(|(_, d)| d),
+        None => decode_typed_with::<K>(raw, &opts).map(|(_, d)| d),
+    }
 }
 
 /// Decodes a built-in value with the served kind's own storage codec.
@@ -409,11 +423,11 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         ResourceId::MutatingAdmissionPolicyBindings => go!(MutatingAdmissionPolicyBinding),
         ResourceId::CustomResourceDefinitions => go!(CustomResourceDefinition),
         ResourceId::ApiServices => go!(APIService),
-        ResourceId::DeviceClasses => go!(DeviceClass),
-        ResourceId::ResourceClaims => go!(ResourceClaim),
-        ResourceId::ResourceClaimTemplates => go!(ResourceClaimTemplate),
-        ResourceId::ResourceSlices => go!(ResourceSlice),
-        ResourceId::DeviceTaintRules => go!(DeviceTaintRule),
+        ResourceId::DeviceClasses => decode_dra::<DeviceClass>(id, raw),
+        ResourceId::ResourceClaims => decode_dra::<ResourceClaim>(id, raw),
+        ResourceId::ResourceClaimTemplates => decode_dra::<ResourceClaimTemplate>(id, raw),
+        ResourceId::ResourceSlices => decode_dra::<ResourceSlice>(id, raw),
+        ResourceId::DeviceTaintRules => decode_dra::<DeviceTaintRule>(id, raw),
         ResourceId::StorageVersionMigrations => go!(StorageVersionMigration),
         ResourceId::FlowSchemas => go!(FlowSchema),
         ResourceId::PriorityLevelConfigurations => go!(PriorityLevelConfiguration),

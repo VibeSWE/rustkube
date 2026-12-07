@@ -30,6 +30,7 @@ use crate::{help, usage_or_json, wants_json};
 
 pub mod bolt;
 pub mod bundle;
+pub mod dra;
 pub mod hpa;
 pub mod plan;
 pub mod source;
