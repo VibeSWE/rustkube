@@ -957,6 +957,132 @@ fn status_conditions_preserve_unrelated_conditions_and_last_transition_time() {
     assert!(!ref_flipped.last_transition_time.is_zero());
 }
 
+/// Astra R2 P1 #1: a `FlowSchema` / `PriorityLevelConfiguration` deleted and
+/// recreated under the SAME name (new `metadata.uid`) between reconciliations,
+/// with an identical condition value, must get a FRESH `lastTransitionTime`
+/// (never the deleted object's), while a same-UID re-reconcile still
+/// preserves it.
+#[test]
+fn r2_p1_1_recreated_object_with_new_uid_never_inherits_last_transition_time() {
+    let old_time = Time::from_unix_seconds(1_700_000_000);
+
+    let mut fs = custom_user_fs("re-fs", "re-pl", 50, "alice", Some(DISTINGUISHER_BY_USER));
+    fs.status = FlowSchemaStatus {
+        conditions: vec![FlowSchemaCondition {
+            type_: CONDITION_DANGLING.to_owned(),
+            status: CONDITION_STATUS_FALSE.to_owned(),
+            last_transition_time: old_time,
+            reason: REASON_FOUND.to_owned(),
+            message: "old".to_owned(),
+        }],
+    };
+    let mut pl = custom_limited_queue_pl("re-pl", 10, 0, Some(0), 8, 2, 10);
+    pl.status = PriorityLevelConfigurationStatus {
+        conditions: vec![PriorityLevelConfigurationCondition {
+            type_: CONDITION_CONCURRENCY_SHARED.to_owned(),
+            status: CONDITION_STATUS_TRUE.to_owned(),
+            last_transition_time: old_time,
+            reason: REASON_REFERENCED.to_owned(),
+            message: "old".to_owned(),
+        }],
+    };
+
+    let fs_time = |ctrl: &ApfController| {
+        let st = &ctrl.flow_schema_statuses()["re-fs"];
+        let c = st
+            .conditions
+            .iter()
+            .find(|c| c.type_ == CONDITION_DANGLING)
+            .expect("Dangling");
+        assert_eq!(c.status, CONDITION_STATUS_FALSE);
+        c.last_transition_time
+    };
+    let pl_time = |ctrl: &ApfController| {
+        let st = &ctrl.priority_level_statuses()["re-pl"];
+        let c = st
+            .conditions
+            .iter()
+            .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+            .expect("ConcurrencyShared");
+        assert_eq!(c.status, CONDITION_STATUS_TRUE);
+        c.last_transition_time
+    };
+
+    let ctrl = ApfController::new(ApfConfig::default(), &[fs.clone()], &[pl.clone()]);
+    assert_eq!(fs_time(&ctrl), old_time);
+    assert_eq!(pl_time(&ctrl), old_time);
+
+    // Same-UID re-reconcile (no persisted status on the input) -> preserved.
+    let mut fs_same = fs;
+    fs_same.status = FlowSchemaStatus::default();
+    let mut pl_same = pl;
+    pl_same.status = PriorityLevelConfigurationStatus::default();
+    ctrl.reload(&[fs_same.clone()], &[pl_same.clone()]);
+    assert_eq!(fs_time(&ctrl), old_time);
+    assert_eq!(pl_time(&ctrl), old_time);
+
+    // Delete + recreate BOTH under the same names with new UIDs and the same
+    // condition values -> fresh `lastTransitionTime`, never the old UID's.
+    let mut fs_new = fs_same.clone();
+    fs_new.metadata.uid = "11111111-2222-3333-4444-555555555555".to_owned();
+    let mut pl_new = pl_same.clone();
+    pl_new.metadata.uid = "66666666-7777-8888-9999-aaaaaaaaaaaa".to_owned();
+    assert_ne!(fs_new.metadata.uid, fs_same.metadata.uid);
+    assert_ne!(pl_new.metadata.uid, pl_same.metadata.uid);
+    ctrl.reload(&[fs_new.clone()], &[pl_new.clone()]);
+    let fs_fresh = fs_time(&ctrl);
+    let pl_fresh = pl_time(&ctrl);
+    assert_ne!(
+        fs_fresh, old_time,
+        "recreated FlowSchema inherited old UID's time"
+    );
+    assert_ne!(pl_fresh, old_time, "recreated PLC inherited old UID's time");
+    assert!(!fs_fresh.is_zero());
+    assert!(!pl_fresh.is_zero());
+    let snap = ctrl.snapshot();
+    assert_eq!(
+        snap.classifier().flow_schema_status_uids()["re-fs"],
+        fs_new.metadata.uid
+    );
+    assert_eq!(
+        snap.classifier().priority_level_status_uids()["re-pl"],
+        pl_new.metadata.uid
+    );
+    drop(snap);
+
+    // Recreating only the PLC (FlowSchema keeps its UID) refreshes only the PLC.
+    let mut pl_third = pl_new.clone();
+    pl_third.metadata.uid = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff".to_owned();
+    let mut pl_old_again = pl_new.clone();
+    pl_old_again.metadata.uid = pl_same.metadata.uid.clone();
+    pl_old_again.status = PriorityLevelConfigurationStatus {
+        conditions: vec![PriorityLevelConfigurationCondition {
+            type_: CONDITION_CONCURRENCY_SHARED.to_owned(),
+            status: CONDITION_STATUS_TRUE.to_owned(),
+            last_transition_time: old_time,
+            reason: REASON_REFERENCED.to_owned(),
+            message: "old".to_owned(),
+        }],
+    };
+    ctrl.reload(&[fs_new.clone()], &[pl_old_again]);
+    assert_eq!(pl_time(&ctrl), old_time);
+    ctrl.reload(&[fs_new.clone()], &[pl_third]);
+    assert_ne!(
+        pl_time(&ctrl),
+        old_time,
+        "PLC recreated again inherited time"
+    );
+    assert_eq!(
+        fs_time(&ctrl),
+        fs_fresh,
+        "same-UID FlowSchema must keep its time"
+    );
+
+    // Same-UID re-reconcile of the recreated objects keeps their own time.
+    ctrl.reload(&[fs_new], &[pl_new]);
+    assert_eq!(fs_time(&ctrl), fs_fresh);
+}
+
 // ---------------------------------------------------------------------------
 // 6. HTTP Integration Helper & Header Emission on Exempt, Limited, and 429
 // ---------------------------------------------------------------------------

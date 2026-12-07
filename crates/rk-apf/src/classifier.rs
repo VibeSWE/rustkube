@@ -171,6 +171,44 @@ pub struct CompiledClassifier {
     fallback_pl_index: usize,
     flow_schema_statuses: BTreeMap<String, FlowSchemaStatus>,
     priority_level_statuses: BTreeMap<String, PriorityLevelConfigurationStatus>,
+    /// `metadata.uid` of the object each [`Self::flow_schema_statuses`] entry
+    /// was computed for, so a deleted-and-recreated `FlowSchema` never
+    /// inherits the old object's `lastTransitionTime`.
+    flow_schema_status_uids: BTreeMap<String, String>,
+    /// `metadata.uid` of the object each [`Self::priority_level_statuses`]
+    /// entry was computed for (same purpose as `flow_schema_status_uids`).
+    priority_level_status_uids: BTreeMap<String, String>,
+}
+
+/// Previous-snapshot condition statuses keyed by `(name, uid)`.
+#[derive(Clone, Copy)]
+struct PrevStatuses<'a> {
+    fs: &'a BTreeMap<String, FlowSchemaStatus>,
+    fs_uids: &'a BTreeMap<String, String>,
+    pl: &'a BTreeMap<String, PriorityLevelConfigurationStatus>,
+    pl_uids: &'a BTreeMap<String, String>,
+}
+
+impl<'a> PrevStatuses<'a> {
+    /// Previous `FlowSchemaStatus` for `name`, only when it was computed for
+    /// the SAME object `uid` (never across delete + recreate).
+    fn flow_schema(self, name: &str, uid: &str) -> Option<&'a FlowSchemaStatus> {
+        if self.fs_uids.get(name).map(String::as_str) == Some(uid) {
+            self.fs.get(name)
+        } else {
+            None
+        }
+    }
+
+    /// Previous `PriorityLevelConfigurationStatus` for `name`, only when it
+    /// was computed for the SAME object `uid` (never across delete + recreate).
+    fn priority_level(self, name: &str, uid: &str) -> Option<&'a PriorityLevelConfigurationStatus> {
+        if self.pl_uids.get(name).map(String::as_str) == Some(uid) {
+            self.pl.get(name)
+        } else {
+            None
+        }
+    }
 }
 
 impl CompiledClassifier {
@@ -184,29 +222,28 @@ impl CompiledClassifier {
         flow_schemas: &[FlowSchema],
         priority_levels: &[PriorityLevelConfiguration],
     ) -> Self {
-        Self::compile_at(
-            flow_schemas,
-            priority_levels,
-            None,
-            None,
-            current_meta_time(),
-        )
+        Self::compile_at(flow_schemas, priority_levels, None, current_meta_time())
     }
 
     /// Compiles a new snapshot carrying forward previous `lastTransitionTime`
-    /// when a condition's `status` is unchanged across reloads.
+    /// when a condition's `status` is unchanged across reloads of the SAME
+    /// object (matched by `(name, metadata.uid)`, so a deleted-and-recreated
+    /// object with a new UID always gets a fresh `lastTransitionTime`).
     #[must_use]
     pub(crate) fn compile_with_prev(
         flow_schemas: &[FlowSchema],
         priority_levels: &[PriorityLevelConfiguration],
-        prev_fs_statuses: &BTreeMap<String, FlowSchemaStatus>,
-        prev_pl_statuses: &BTreeMap<String, PriorityLevelConfigurationStatus>,
+        prev: &Self,
     ) -> Self {
         Self::compile_at(
             flow_schemas,
             priority_levels,
-            Some(prev_fs_statuses),
-            Some(prev_pl_statuses),
+            Some(PrevStatuses {
+                fs: &prev.flow_schema_statuses,
+                fs_uids: &prev.flow_schema_status_uids,
+                pl: &prev.priority_level_statuses,
+                pl_uids: &prev.priority_level_status_uids,
+            }),
             current_meta_time(),
         )
     }
@@ -214,8 +251,7 @@ impl CompiledClassifier {
     fn compile_at(
         flow_schemas: &[FlowSchema],
         priority_levels: &[PriorityLevelConfiguration],
-        prev_fs_statuses: Option<&BTreeMap<String, FlowSchemaStatus>>,
-        prev_pl_statuses: Option<&BTreeMap<String, PriorityLevelConfigurationStatus>>,
+        prev: Option<PrevStatuses<'_>>,
         now: Time,
     ) -> Self {
         let mut pl_map: BTreeMap<String, &PriorityLevelConfiguration> = BTreeMap::new();
@@ -261,11 +297,19 @@ impl CompiledClassifier {
             &pl_indices,
             exempt_pl_index,
             fallback_pl_index,
-            prev_fs_statuses,
+            prev,
             now,
         );
         let priority_level_statuses =
-            build_priority_level_statuses(&pl_map, &bundle.referenced_pls, prev_pl_statuses, now);
+            build_priority_level_statuses(&pl_map, &bundle.referenced_pls, prev, now);
+        let flow_schema_status_uids = fs_map
+            .iter()
+            .map(|(name, fs)| (name.clone(), fs.metadata.uid.clone()))
+            .collect();
+        let priority_level_status_uids = pl_map
+            .iter()
+            .map(|(name, pl)| (name.clone(), pl.metadata.uid.clone()))
+            .collect();
 
         Self {
             priority_levels: compiled_pls,
@@ -276,6 +320,8 @@ impl CompiledClassifier {
             fallback_pl_index,
             flow_schema_statuses: bundle.flow_schema_statuses,
             priority_level_statuses,
+            flow_schema_status_uids,
+            priority_level_status_uids,
         }
     }
 
@@ -308,6 +354,22 @@ impl CompiledClassifier {
     #[must_use]
     pub fn priority_level_statuses(&self) -> &BTreeMap<String, PriorityLevelConfigurationStatus> {
         &self.priority_level_statuses
+    }
+
+    /// Returns the `metadata.uid` of the `FlowSchema` each
+    /// [`Self::flow_schema_statuses`] entry was computed for.
+    #[inline]
+    #[must_use]
+    pub fn flow_schema_status_uids(&self) -> &BTreeMap<String, String> {
+        &self.flow_schema_status_uids
+    }
+
+    /// Returns the `metadata.uid` of the `PriorityLevelConfiguration` each
+    /// [`Self::priority_level_statuses`] entry was computed for.
+    #[inline]
+    #[must_use]
+    pub fn priority_level_status_uids(&self) -> &BTreeMap<String, String> {
+        &self.priority_level_status_uids
     }
 
     /// Classifies `req` against active `FlowSchema`s in `(matchingPrecedence, name)`
@@ -395,7 +457,7 @@ fn compile_flow_schemas(
     pl_indices: &BTreeMap<String, usize>,
     exempt_pl_index: usize,
     catch_all_pl_index: usize,
-    prev_fs_statuses: Option<&BTreeMap<String, FlowSchemaStatus>>,
+    prev: Option<PrevStatuses<'_>>,
     now: Time,
 ) -> CompiledFlowSchemasBundle {
     let mut referenced_pls: BTreeSet<String> = BTreeSet::new();
@@ -431,7 +493,7 @@ fn compile_flow_schemas(
 
         let status = merge_flow_schema_condition(
             &fs.status,
-            prev_fs_statuses.and_then(|m| m.get(name)),
+            prev.and_then(|p| p.flow_schema(name, &fs.metadata.uid)),
             desired_status,
             desired_reason,
             desired_message,
@@ -541,7 +603,7 @@ fn merge_flow_schema_condition(
 fn build_priority_level_statuses(
     pl_map: &BTreeMap<String, &PriorityLevelConfiguration>,
     referenced_pls: &BTreeSet<String>,
-    prev_pl_statuses: Option<&BTreeMap<String, PriorityLevelConfigurationStatus>>,
+    prev: Option<PrevStatuses<'_>>,
     now: Time,
 ) -> BTreeMap<String, PriorityLevelConfigurationStatus> {
     let mut statuses = BTreeMap::new();
@@ -566,7 +628,7 @@ fn build_priority_level_statuses(
 
         let status = merge_priority_level_condition(
             &pl.status,
-            prev_pl_statuses.and_then(|m| m.get(name)),
+            prev.and_then(|p| p.priority_level(name, &pl.metadata.uid)),
             desired_status,
             desired_reason,
             desired_message,

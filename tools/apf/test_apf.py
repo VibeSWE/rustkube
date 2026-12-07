@@ -611,15 +611,64 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+class _Deferral:
+    """Process-wide state of (nested) `_signals_deferred()` sections in the main thread."""
+
+    depth = 0
+    pending: int | None = None
+
+
+def signal_pending() -> bool:
+    """True when a SIGTERM/SIGINT was latched by the active `_signals_deferred()` section."""
+    return _Deferral.pending is not None
+
+
+@contextlib.contextmanager
+def _signals_deferred() -> Iterator[None]:
+    """Latches SIGTERM/SIGINT for the block and re-raises the first one when the OUTERMOST section exits.
+
+    Wrap `Popen(...)` + registration of the child (and child teardown) in this so a signal arriving right
+    after `Popen` returns, or while a child is being stopped/reaped, can never unwind before the child is
+    recorded for teardown / fully reaped -- and is never swallowed: on exit it is delivered to the
+    `termination_handlers()` handler (raising `TerminationSignal`, or latching it during teardown). The
+    handler checks `_Deferral.depth` itself, so no handler swap or signal mask is involved and spawned
+    children never inherit a blocked SIGTERM.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    _Deferral.depth += 1
+    try:
+        yield
+    finally:
+        _Deferral.depth -= 1
+        sig = _Deferral.pending
+        if _Deferral.depth == 0 and sig is not None:
+            _Deferral.pending = None
+            handler = signal.getsignal(sig)
+            if isinstance(handler, TerminationState):
+                handler.deliver(sig)
+
+
 def terminate_process_group(
     proc: subprocess.Popen[Any] | None,
     *,
     term_timeout: float = 15.0,
     kill_timeout: float = 10.0,
 ) -> None:
-    """Terminates a child session/process group (leader + descendants) and reaps it."""
+    """Terminates a child session/process group (leader + descendants) and reaps it.
+
+    Runs inside `_signals_deferred()`: a SIGTERM/SIGINT arriving while the child is
+    being stopped/waited on escalates straight to SIGKILL, the child is fully reaped,
+    and the signal is then re-raised (never swallowed).
+    """
     if proc is None:
         return
+    with _signals_deferred():
+        _reap_process_group(proc, term_timeout, kill_timeout)
+
+
+def _reap_process_group(proc: subprocess.Popen[Any], term_timeout: float, kill_timeout: float) -> None:
     pid = proc.pid
     try:
         if proc.poll() is None:
@@ -628,7 +677,8 @@ def terminate_process_group(
             except (ProcessLookupError, PermissionError):
                 pass
             deadline = time.monotonic() + term_timeout
-            while proc.poll() is None:
+            # A latched SIGTERM/SIGINT during shutdown escalates immediately to SIGKILL.
+            while proc.poll() is None and not signal_pending():
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
@@ -636,9 +686,6 @@ def terminate_process_group(
                     proc.wait(timeout=min(rem, 0.25))
                 except subprocess.TimeoutExpired:
                     continue
-                except TerminationSignal:
-                    # Second signal during shutdown: escalate immediately to SIGKILL.
-                    break
         # Always send SIGKILL to the process group so no orphan descendant survives.
         try:
             os.killpg(pid, signal.SIGKILL)
@@ -647,13 +694,13 @@ def terminate_process_group(
         if proc.poll() is None:
             try:
                 proc.wait(timeout=kill_timeout)
-            except (subprocess.TimeoutExpired, TerminationSignal):
+            except subprocess.TimeoutExpired:
                 pass
         if proc.poll() is None:
             try:
                 proc.kill()
                 proc.wait(timeout=5.0)
-            except (OSError, subprocess.TimeoutExpired, TerminationSignal):
+            except (OSError, subprocess.TimeoutExpired):
                 pass
     finally:
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
@@ -664,33 +711,58 @@ def terminate_process_group(
                     pass
 
 
-@contextlib.contextmanager
-def termination_handlers() -> Iterator[list[bool]]:
-    """Installs SIGTERM/SIGINT handlers raising `TerminationSignal` so `finally` runs.
+class TerminationState:
+    """State of `termination_handlers()`.
 
-    Yields a single-element `[shielded]` flag list; setting `shielded[0] = True`
-    during cleanup defers re-entrant signals so child reaping and tempdir removal
-    always finish.
+    The FIRST SIGTERM/SIGINT raises `TerminationSignal` (unwinding into `finally`
+    teardown). Every later signal -- and any signal once `shielded` is set for final
+    cleanup -- is latched in `latched` (never raised mid-teardown, never swallowed:
+    `run_with_workdir` turns it into a CANCELLED report and exit `128 + signum`).
     """
-    shielded = [False]
+
+    def __init__(self) -> None:
+        self.shielded = False
+        self.raised = False
+        self.latched: int | None = None
+
+    def __call__(self, signum: int, _frame: Any) -> None:
+        if _Deferral.depth > 0:
+            # Inside `_signals_deferred()`: latch; re-delivered when the section exits.
+            if _Deferral.pending is None:
+                _Deferral.pending = signum
+            return
+        self.deliver(signum)
+
+    def deliver(self, signum: int) -> None:
+        if self.latched is None:
+            self.latched = signum
+        if self.shielded or self.raised:
+            return
+        self.raised = True
+        raise TerminationSignal(signum)
+
+
+@contextlib.contextmanager
+def termination_handlers() -> Iterator[TerminationState]:
+    """Installs SIGTERM/SIGINT handlers raising `TerminationSignal` so `finally` runs (see `TerminationState`)."""
+    state = TerminationState()
     if threading.current_thread() is not threading.main_thread():
-        yield shielded
+        yield state
         return
     prev_term = signal.getsignal(signal.SIGTERM)
     prev_int = signal.getsignal(signal.SIGINT)
-
-    def _on_signal(signum: int, _frame: Any) -> None:
-        if shielded[0]:
-            return
-        raise TerminationSignal(signum)
-
-    signal.signal(signal.SIGTERM, _on_signal)
-    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, state)
+    signal.signal(signal.SIGINT, state)
     try:
-        yield shielded
+        yield state
     finally:
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
+
+
+def _cancelled(signum: int) -> tuple[int, dict[str, Any]]:
+    log(f"CANCELLED by signal {signum}")
+    return 128 + signum, {"result": "CANCELLED", "signal": signum}
 
 
 def run_with_workdir(
@@ -699,22 +771,26 @@ def run_with_workdir(
     keep_workdir: bool,
     body: Callable[[pathlib.Path], tuple[int, dict[str, Any]]],
 ) -> tuple[int, dict[str, Any], pathlib.Path]:
-    """Runs `body(work)` with signal-safe cleanup and default removal of `work`."""
+    """Runs `body(work)` with signal-safe cleanup and default removal of `work`.
+
+    Any SIGTERM/SIGINT received during the run -- even one latched during child
+    teardown or final cleanup -- yields a CANCELLED report and exit `128 + signum`.
+    """
     if base is not None:
         base.mkdir(parents=True, exist_ok=True)
     work = pathlib.Path(tempfile.mkdtemp(prefix="rk-apf-gate-", dir=base))
     os.chmod(work, 0o700)
     rc = 1
     report: dict[str, Any] = {"result": "FAIL"}
-    with termination_handlers() as shielded:
+    with termination_handlers() as term:
         try:
             rc, report = body(work)
         except TerminationSignal as sig:
-            rc = 128 + sig.signum
-            report = {"result": "CANCELLED", "signal": sig.signum}
-            log(f"CANCELLED by signal {sig.signum}")
+            rc, report = _cancelled(sig.signum)
         finally:
-            shielded[0] = True
+            term.shielded = True
+            if term.latched is not None and report.get("result") != "CANCELLED":
+                rc, report = _cancelled(term.latched)
             if keep_workdir:
                 report["work_dir"] = str(work)
                 try:
@@ -723,6 +799,8 @@ def run_with_workdir(
                     pass
             else:
                 shutil.rmtree(work, ignore_errors=False)
+        if term.latched is not None and report.get("result") != "CANCELLED":
+            rc, report = _cancelled(term.latched)
     return rc, report, work
 
 
@@ -742,7 +820,9 @@ class Server:
                "--metrics-bind-addr", f"127.0.0.1:{self.metrics}", "--anonymous-auth=true",
                "--wal-fdatasync", "--allow-volatile-wal"]
         log(f"starting {' '.join(cmd)}")
-        with open(log_path, "ab") as f:
+        # `Popen` + registration are signal-deferred: a SIGTERM landing right after `Popen` returns is
+        # re-raised only once `self.proc` is set, so teardown (`stop()`) always reaps the server.
+        with open(log_path, "ab") as f, _signals_deferred():
             self.proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
         kc = self.data / "admin.kubeconfig"
 
@@ -1042,15 +1122,17 @@ class Gate:
         procs: list[subprocess.Popen[str]] = []
         env = dict(os.environ, APF_GATE_TOKEN=token)
         for _ in range(workers):
-            proc = subprocess.Popen(
-                [sys.executable, str(pathlib.Path(__file__).resolve()), "--flood-worker",
-                 json.dumps({"host": self.api.host, "port": self.api.port, "ca": str(self.ca),
-                             "path": f"/api/v1/namespaces/{GATE_NS}/configmaps", "seconds": seconds})],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-                start_new_session=True,
-            )
-            tracked.append(proc)
-            procs.append(proc)
+            # Signal-deferred: a SIGTERM right after `Popen` re-raises only once the worker is tracked.
+            with _signals_deferred():
+                proc = subprocess.Popen(
+                    [sys.executable, str(pathlib.Path(__file__).resolve()), "--flood-worker",
+                     json.dumps({"host": self.api.host, "port": self.api.port, "ca": str(self.ca),
+                                 "path": f"/api/v1/namespaces/{GATE_NS}/configmaps", "seconds": seconds})],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                    start_new_session=True,
+                )
+                tracked.append(proc)
+                procs.append(proc)
         return procs
 
     def leader_probe(self, seconds: float, samples: list[dict[str, Any]]) -> None:
@@ -1141,8 +1223,10 @@ class Gate:
                     res.append(json.loads(out.strip().splitlines()[-1]))
                 floods.append(merge_flood(res))
         finally:
-            for p in all_procs:
-                terminate_process_group(p, term_timeout=5.0, kill_timeout=5.0)
+            # Reap EVERY worker even if a signal lands mid-cleanup; it is re-raised afterwards.
+            with _signals_deferred():
+                for p in all_procs:
+                    terminate_process_group(p, term_timeout=5.0, kill_timeout=5.0)
         self.report["flood_tiny"], self.report["flood_catch_all"] = floods
         errs = list(probe_errs)
         errs += evaluate_flood(TINY_PL, floods[0], *tiny, must_shed=True)
@@ -1664,6 +1748,260 @@ class SelfTest(unittest.TestCase):
                 terminate_process_group(p, term_timeout=2.0, kill_timeout=2.0)
         for p in procs:
             self.assertIsNotNone(p.poll(), "worker must be reaped after failure")
+
+    # -- signal deferral / propagation (Astra R2 P1 #2, #3) -----------------
+    def _run_signal_harness(self, body: str, timeout: float = 40.0) -> tuple[int, str, list[int], list[str]]:
+        """Runs `body` (defining `body(work)`) under `run_with_workdir` in a child interpreter.
+
+        Returns `(rc, stderr, recorded child pids, recorded markers)`; every child the
+        harness spawns is recorded (pid == pgid, `start_new_session=True`).
+        """
+        fd, pids_file = tempfile.mkstemp(prefix="rk-apf-sig-pids-")
+        os.close(fd)
+        pids_path = pathlib.Path(pids_file)
+        preamble = "\n".join([
+            "import os, pathlib, signal, subprocess, sys, threading, time, types",
+            f"sys.path.insert(0, {str(pathlib.Path(__file__).resolve().parent)!r})",
+            "import test_apf",
+            f"PIDS = pathlib.Path({pids_file!r})",
+            "REAL_POPEN = subprocess.Popen",
+            "def record(line):",
+            "    with PIDS.open('a') as f:",
+            "        f.write(f'{line}\\n')",
+            "def sleeper(kw, code='import time; time.sleep(60)'):",
+            "    p = REAL_POPEN([sys.executable, '-B', '-c', code], **kw)",
+            "    record(p.pid)",
+            "    return p",
+            "class FakeApi:",
+            "    host, port = '127.0.0.1', 9",
+            "    def must(self, *_a, **_k):",
+            "        return {}",
+            "    def close(self):",
+            "        pass",
+        ])
+        tail = "rc, _, _ = test_apf.run_with_workdir(None, keep_workdir=False, body=body)\nsys.exit(rc)\n"
+        harness = subprocess.Popen(
+            [sys.executable, "-B", "-c", f"{preamble}\n{body}\n{tail}"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            _, stderr = harness.communicate(timeout=timeout)
+        finally:
+            if harness.poll() is None:
+                harness.kill()
+                harness.wait(timeout=5.0)
+            lines = pids_path.read_text().split()
+            pids_path.unlink(missing_ok=True)
+        pids = [int(x) for x in lines if x.isdigit()]
+        return harness.returncode, stderr, pids, [x for x in lines if not x.isdigit()]
+
+    def _assert_groups_reaped(self, pids: list[int]) -> None:
+        def _gone(pgid: int) -> bool:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            return False
+
+        leaked: list[int] = []
+        try:
+            for pid in pids:
+                deadline = time.monotonic() + 5.0
+                while not _gone(pid) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if not _gone(pid):
+                    leaked.append(pid)
+            self.assertEqual(leaked, [], f"leaked child process groups {leaked}")
+        finally:
+            for pid in pids:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+    def test_sigterm_right_after_server_popen_never_orphans_server(self) -> None:
+        body = "\n".join([
+            "def popen(_args, **kw):",
+            "    p = sleeper(kw)",
+            "    signal.raise_signal(signal.SIGTERM)  # delivered before Popen returns to the caller",
+            "    return p",
+            "subprocess.Popen = popen",
+            "def body(work):",
+            "    server = test_apf.Server(pathlib.Path(sys.executable), work)",
+            "    try:",
+            "        server.start()",
+            "        return 0, {'result': 'PASS'}",
+            "    finally:",
+            "        server.stop()",
+        ])
+        rc, stderr, pids, markers = self._run_signal_harness(body)
+        self.assertEqual(len(pids), 1, stderr)
+        self._assert_groups_reaped(pids)
+        self.assertEqual(rc, 128 + signal.SIGTERM, stderr)
+        self.assertEqual(markers, [], stderr)
+
+    def test_sigterm_right_after_flood_worker_popen_never_orphans_worker(self) -> None:
+        body = "\n".join([
+            "calls = [0]",
+            "def popen(_args, **kw):",
+            "    p = sleeper(kw)",
+            "    calls[0] += 1",
+            "    if calls[0] == 2:",
+            "        signal.raise_signal(signal.SIGTERM)  # 1st worker tracked, 2nd just spawned",
+            "    return p",
+            "subprocess.Popen = popen",
+            "def body(work):",
+            "    gate = test_apf.Gate.__new__(test_apf.Gate)",
+            "    gate.args = types.SimpleNamespace(flood_seconds=30.0, flood_workers=2,",
+            "                                      max_leader_latency=2.0, require_catch_all_shed=False)",
+            "    gate.api, gate.ca, gate.report = FakeApi(), work / 'ca.crt', {'checks': []}",
+            "    gate.tokens = {'flood': 't', 'catchall': 't', 'le': 't'}",
+            "    gate.seed_payload = lambda: None",
+            "    gate.uids = lambda fs, pl: (f'fs-{fs}', f'pl-{pl}')",
+            "    gate.criterion_starvation()",
+            "    return 0, {'result': 'PASS'}",
+        ])
+        rc, stderr, pids, markers = self._run_signal_harness(body)
+        self.assertEqual(len(pids), 2, stderr)
+        self._assert_groups_reaped(pids)
+        self.assertEqual(rc, 128 + signal.SIGTERM, stderr)
+        self.assertEqual(markers, [], stderr)
+
+    def test_sigterm_during_server_stop_propagates_and_never_restarts(self) -> None:
+        body = "\n".join([
+            "def popen(_args, **_kw):",
+            "    record('SECOND_SERVER_STARTED')",
+            "    raise test_apf.GateError('second server started after cancellation')",
+            "subprocess.Popen = popen",
+            "def body(work):",
+            "    server = test_apf.Server(pathlib.Path(sys.executable), work)",
+            "    code = ('import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '",
+            "            'print(\"ready\", flush=True); time.sleep(60)')",
+            "    first = sleeper({'stdout': subprocess.PIPE, 'text': True, 'start_new_session': True}, code)",
+            "    first.stdout.readline()",
+            "    server.proc = first",
+            "    gate = test_apf.Gate.__new__(test_apf.Gate)",
+            "    gate.server, gate.api, gate.report = server, FakeApi(), {'checks': []}",
+            "    gate.stored = lambda: ({}, {})",
+            "    # SIGTERM lands while stop() waits on the SIGTERM-ignoring server.",
+            "    threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGTERM)).start()",
+            "    try:",
+            "        gate.restart_idempotence()",
+            "        return 0, {'result': 'PASS'}",
+            "    except test_apf.GateError as e:",
+            "        return 1, {'result': 'FAIL', 'error': str(e)}",
+            "    finally:",
+            "        server.stop()",
+        ])
+        t0 = time.monotonic()
+        rc, stderr, pids, markers = self._run_signal_harness(body)
+        self.assertEqual(len(pids), 1, stderr)
+        self._assert_groups_reaped(pids)
+        self.assertEqual(markers, [], f"server restarted after cancellation: {stderr}")
+        self.assertEqual(rc, 128 + signal.SIGTERM, stderr)
+        self.assertLess(time.monotonic() - t0, 30.0, "signal during stop() must escalate, not wait 60s")
+
+    # -- criterion_starvation offline (Astra R2 P1 #4) ------------------------
+    def _starvation_gate(
+        self, worker_codes: list[str], *, probe_error: bool,
+    ) -> tuple[Gate, list[subprocess.Popen[str]]]:
+        gate = Gate.__new__(Gate)
+        gate.args = argparse.Namespace(flood_seconds=0.4, flood_workers=2, max_leader_latency=2.0,
+                                       require_catch_all_shed=False)
+        gate.report = {"checks": []}
+        gate.tokens = {"flood": "t", "catchall": "t", "le": "t"}
+        class _Api:
+            def must(self, *_a: Any, **_k: Any) -> dict[str, Any]:
+                return {}
+
+        gate.api = _Api()  # type: ignore[assignment]
+        gate.seed_payload = lambda: None  # type: ignore[method-assign]
+        gate.uids = lambda fs, pl: (f"fs-{fs}", f"pl-{pl}")  # type: ignore[method-assign]
+        spawned: list[subprocess.Popen[str]] = []
+        codes = iter(worker_codes)
+
+        def spawn(_token: str, workers: int, _seconds: float,
+                  tracked: list[subprocess.Popen[str]]) -> list[subprocess.Popen[str]]:
+            procs: list[subprocess.Popen[str]] = []
+            for _ in range(workers):
+                p = subprocess.Popen([sys.executable, "-B", "-c", next(codes)], stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, start_new_session=True)
+                tracked.append(p)
+                procs.append(p)
+                spawned.append(p)
+            return procs
+
+        le = ("fs-system-leader-election", "pl-leader-election")
+
+        def raw_probe(_seconds: float, samples: list[dict[str, Any]]) -> None:
+            samples.extend({"via": "raw", "op": "get", "status": 200, "fs": le[0], "pl": le[1],
+                            "latency": 0.01} for _ in range(30))
+            if probe_error:
+                raise RuntimeError("raw probe transport boom")
+
+        def kubectl_probe(_seconds: float, samples: list[dict[str, Any]]) -> None:
+            samples.extend({"via": "kubectl", "op": "get", "status": 200, "fs": le[0], "pl": le[1],
+                            "latency": 0.01} for _ in range(2))
+
+        gate.spawn_flood = spawn  # type: ignore[method-assign]
+        gate.leader_probe = raw_probe  # type: ignore[method-assign]
+        gate.kubectl_leader_probe = kubectl_probe  # type: ignore[method-assign]
+        return gate, spawned
+
+    @staticmethod
+    def _flood_worker_code(fs: str, pl: str, codes: dict[str, int]) -> str:
+        n = sum(codes.values())
+        res = {"codes": codes, "fs": {fs: n}, "pl": {pl: n}, "rejected_missing_retry_after": 0,
+               "rejected_missing_pf": 0, "transport_errors": 0, "requests": n}
+        return f"import sys; sys.stdout.write({json.dumps(res)!r} + '\\n')"
+
+    def _good_worker_codes(self) -> list[str]:
+        tiny = self._flood_worker_code(f"fs-{FLOOD_FS}", f"pl-{TINY_PL}", {"200": 5, "429": 3})
+        catch = self._flood_worker_code("fs-catch-all", "pl-catch-all", {"200": 8})
+        return [tiny, tiny, catch, catch]
+
+    def _assert_all_reaped(self, procs: list[subprocess.Popen[str]]) -> None:
+        try:
+            alive = [p.pid for p in procs if p.poll() is None]
+            self.assertEqual(alive, [], "criterion_starvation returned with live flood workers")
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5.0)
+                for pipe in (p.stdout, p.stderr):
+                    if pipe is not None:
+                        pipe.close()
+
+    def test_starvation_probe_error_fails_verdict(self) -> None:
+        gate_ok, procs_ok = self._starvation_gate(self._good_worker_codes(), probe_error=False)
+        try:
+            gate_ok.criterion_starvation()  # control: identical inputs without the probe error PASS
+        finally:
+            self._assert_all_reaped(procs_ok)
+        self.assertEqual(len(procs_ok), 4)
+        self.assertEqual(gate_ok.report["leader_election"]["raw_samples"], 30)
+
+        gate, procs = self._starvation_gate(self._good_worker_codes(), probe_error=True)
+        try:
+            with self.assertRaises(GateError) as cm:
+                gate.criterion_starvation()
+        finally:
+            self._assert_all_reaped(procs)
+        self.assertIn("raw-leader probe thread failed: RuntimeError: raw probe transport boom", str(cm.exception))
+
+    def test_starvation_reaps_every_flood_worker_on_failure(self) -> None:
+        hang = "import time; time.sleep(60)"
+        gate, procs = self._starvation_gate(["import sys; sys.exit(1)", hang, hang, hang], probe_error=False)
+        try:
+            with self.assertRaises(GateError) as cm:
+                gate.criterion_starvation()
+            self.assertIn("flood worker rc=1", str(cm.exception))
+            self.assertEqual(len(procs), 4)
+        finally:
+            self._assert_all_reaped(procs)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
