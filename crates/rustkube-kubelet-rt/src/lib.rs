@@ -39,7 +39,10 @@
 //!   [`rk_kubelet::runtime::Mount::open_source`] and forwarded as the
 //!   [`MountSpec`] confinement contract (`source_root`, relative `sub_path`
 //!   and pinned root identity), which the launcher re-resolves strictly
-//!   descriptor-relative (see [`mount_spec`]).
+//!   descriptor-relative (see [`mount_spec`]). `rustkube-rt` binds only
+//!   from beneath its `--volume-root` ([`RtRuntimeConfig::volume_root`]):
+//!   a `hostPath` outside it (e.g. the `/` root mount of Sonobuoy's
+//!   `systemd-logs` DaemonSet) is first staged there ([`stage_mounts`]).
 //! * `shareProcessNamespace` is forwarded and rejected by `rustkube-rt` itself.
 //! * On kernels without `PIDFD_INFO_EXIT` (`< 6.15`) an exec's exit status is
 //!   not published and `exec_sync` reports `timed_out`.
@@ -66,8 +69,8 @@ use std::time::{Duration, Instant};
 
 use rk_kubelet::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, DEFAULT_RUN_DIR, ExecResult,
-    LeakedRootfsInventory, PodRuntime, ResourceLimits, RuntimeEvent, RuntimeEventKind,
-    SandboxConfig, SandboxInfo, TeardownHold, parse_attempt,
+    LeakedRootfsInventory, Mount, PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent,
+    RuntimeEventKind, SandboxConfig, SandboxInfo, TeardownHold, parse_attempt,
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
@@ -689,6 +692,13 @@ pub struct RtRuntimeConfig {
     /// ([`PodRuntime::supports_resource_update`]). `false` (the default)
     /// makes every resize `Infeasible` instead of pretending.
     pub resource_update: bool,
+    /// `rustkube-rt`'s `--volume-root` (the kubelet pods directory,
+    /// `<root_dir>/pods`): the only tree the runtime binds mounts from. A
+    /// mount outside it (a `hostPath` such as `/`) is staged at
+    /// `<volume_root>/<pod-uid>/`[`STAGING_DIR`]`/<container-id>/<n>`
+    /// ([`stage_mounts`]). `None` = unknown: mounts are forwarded as is (and
+    /// the runtime refuses any outside its `--volume-root`).
+    pub volume_root: Option<PathBuf>,
 }
 
 impl Default for RtRuntimeConfig {
@@ -703,6 +713,7 @@ impl Default for RtRuntimeConfig {
             pod_cgroup_parent: None,
             pod_cgroup_root: None,
             supported_runtime_handlers: std::collections::BTreeSet::new(),
+            volume_root: None,
         }
     }
 }
@@ -959,7 +970,7 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
 /// # Errors
 /// [`ErrorKind::Volume`] / [`ErrorKind::Config`] for unpinned or escaping
 /// mounts, [`ErrorKind::Invalid`] for non-UTF-8 paths.
-pub fn mount_spec(m: &rk_kubelet::runtime::Mount) -> Result<MountSpec> {
+pub fn mount_spec(m: &Mount) -> Result<MountSpec> {
     let verified = m.open_source()?;
     drop(verified);
     let root = m.root.as_ref().ok_or_else(|| {
@@ -991,6 +1002,129 @@ pub fn mount_spec(m: &rk_kubelet::runtime::Mount) -> Result<MountSpec> {
         subpath_symlinks_beneath: m.atomic_writer,
         root_identity: Some((st.st_dev, st.st_ino)),
     })
+}
+
+/// Per-pod directory (beneath `<volume_root>/<pod-uid>/`) holding the
+/// staged mounts of the pod's containers ([`stage_mounts`]).
+pub const STAGING_DIR: &str = "rustkube-rt-staging";
+
+/// `<volume_root>/<pod-uid>/`[`STAGING_DIR`]: inside the kubelet's own pod
+/// directory, so the runtime's `--volume-root` covers it and the kubelet's
+/// pod-directory teardown (which never crosses a mount point) removes the
+/// emptied directory with the pod.
+#[must_use]
+pub fn pod_staging_dir(volume_root: &Path, pod: &PodUid) -> PathBuf {
+    volume_root.join(pod.as_str()).join(STAGING_DIR)
+}
+
+/// `true` when `rustkube-rt` cannot bind mount `m` from where it is: its
+/// volume root does not lie strictly below the runtime's `--volume-root`
+/// `volume_root` (a `hostPath` such as `/`, `/var/log`, `/sys`).
+/// Kubelet-materialised volumes (`emptyDir`, projected, CSI publish
+/// targets) live beneath it and are handed over as is.
+#[must_use]
+pub fn needs_staging(m: &Mount, volume_root: &Path) -> bool {
+    !m.host_path
+        .strip_prefix(volume_root)
+        .is_ok_and(|rel| !rel.as_os_str().is_empty())
+}
+
+/// Opens (creating each missing level `0700`) the verified staging
+/// directory of container `id` of `pod`, emptied of any earlier staging of
+/// the same container (a retried create re-stages the same pinned roots).
+fn container_staging_dir(volume_root: &Path, pod: &PodUid, id: &ContainerId) -> Result<PrivateDir> {
+    let path = pod_staging_dir(volume_root, pod);
+    let missing = || {
+        err(
+            ErrorKind::Volume,
+            "mount staging directory vanished",
+            &path.to_string_lossy(),
+        )
+    };
+    let root = PrivateDir::open_root(&path, true)?.ok_or_else(missing)?;
+    root.remove_staging_child(id.as_str())?;
+    root.child(id.as_str(), true)?.ok_or_else(missing)
+}
+
+/// Maps the bind mounts of container `id` of `pod` onto [`MountSpec`]s
+/// ([`mount_spec`]). With the runtime's `--volume-root` known, every mount
+/// it could not bind from where it is ([`needs_staging`]) — a `hostPath`
+/// outside the kubelet pods directory, e.g. the `hostPath: /` root mount of
+/// Sonobuoy's privileged `systemd-logs` DaemonSet — is first verified
+/// fd-only ([`Mount::open_source`]), then its **pinned** root is staged
+/// ([`Mount::stage_host_path`]: `open_tree` clone + `move_mount`, never a
+/// path lookup) at `<volume_root>/<pod-uid>/`[`STAGING_DIR`]`/<id>/<n>` and
+/// forwarded from there, with the pinned root's identity. Undone by
+/// [`unstage_mounts`].
+///
+/// # Errors
+/// As [`mount_spec`], plus [`ErrorKind::Volume`] when the staging directory
+/// cannot be created or proven kubelet-private, or a pinned root cannot be
+/// staged (no `CAP_SYS_ADMIN`, no new mount API).
+pub fn stage_mounts(
+    volume_root: Option<&Path>,
+    pod: &PodUid,
+    id: &ContainerId,
+    mounts: &[Mount],
+) -> Result<Vec<MountSpec>> {
+    let mut out = Vec::with_capacity(mounts.len());
+    let mut dir: Option<PrivateDir> = None;
+    for (idx, m) in mounts.iter().enumerate() {
+        let Some(vroot) = volume_root.filter(|vr| needs_staging(m, vr)) else {
+            out.push(mount_spec(m)?);
+            continue;
+        };
+        // Fail fast (unpinned root, escaping or missing `subPath`) before
+        // anything is staged.
+        drop(m.open_source()?);
+        if dir.is_none() {
+            dir = Some(container_staging_dir(vroot, pod, id)?);
+        }
+        let Some(d) = dir.as_ref() else {
+            return Err(err(
+                ErrorKind::Volume,
+                "open mount staging directory",
+                id.as_str(),
+            ));
+        };
+        let staged = Mount {
+            host_path: m.stage_host_path(d, &idx.to_string())?,
+            ..m.clone()
+        };
+        out.push(mount_spec(&staged)?);
+    }
+    Ok(out)
+}
+
+/// Detaches and removes the mounts [`stage_mounts`] staged for container
+/// `id` of `pod` (for every container of `pod` when `id` is `None`); the
+/// emptied [`pod_staging_dir`] itself goes with the kubelet's pod
+/// directory. Nothing is ever recursed into: a staging that cannot be
+/// detached fails instead of touching the volume's contents. A missing
+/// staging directory is success.
+///
+/// # Errors
+/// [`ErrorKind::Volume`] if the staging directory is not kubelet-private or
+/// an entry cannot be detached / removed.
+pub fn unstage_mounts(volume_root: &Path, pod: &PodUid, id: Option<&ContainerId>) -> Result<()> {
+    let path = pod_staging_dir(volume_root, pod);
+    // A pod that never staged anything is not subjected to the private-walk
+    // proof below (its release must not start failing on it).
+    if matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let Some(dir) = PrivateDir::open_root(&path, false)? else {
+        return Ok(());
+    };
+    if let Some(id) = id {
+        return dir.remove_staging_child(id.as_str());
+    }
+    for name in dir.entries()? {
+        if let Ok(name) = name.to_str() {
+            dir.remove_staging_child(name)?;
+        }
+    }
+    Ok(())
 }
 
 /// Maps a kubelet container request onto the Phase-1 `ContainerSpec`
@@ -1693,6 +1827,12 @@ impl Inner {
             // Best effort: an empty index dir is just clutter.
             let _empty = std::fs::remove_dir(&idx).is_err();
         }
+        // Stagings whose rootfs marker is already gone.
+        if let Some(vroot) = self.cfg.volume_root.as_deref() {
+            if let Err(e) = unstage_mounts(vroot, pod, None) {
+                first.get_or_insert(e);
+            }
+        }
         first.map_or(Ok(()), Err)
     }
 
@@ -1787,6 +1927,7 @@ impl Inner {
     /// subdirectories and the `pod-uid` marker last so a partially failed
     /// release is still discovered by [`Self::pod_rootfs_dirs`] and retried.
     fn release_rootfs(&self, id: &ContainerId) -> Result<()> {
+        self.unstage_container(id)?;
         let dir = self.container_dir(id);
         composefs::release_rootfs_with(&dir, &mut composefs::RealMountTable)
             .map_err(|e| rt_err("release rootfs", &e))?;
@@ -1794,12 +1935,46 @@ impl Inner {
         Ok(())
     }
 
-    fn create_container(&self, mut spec: ContainerSpec, layers: &[PathBuf]) -> Result<()> {
+    /// [`unstage_mounts`] of container `id`, whose pod is read from its
+    /// rootfs marker (before [`Self::release_rootfs`] removes it). No
+    /// marker (or no known `--volume-root`): nothing was staged.
+    fn unstage_container(&self, id: &ContainerId) -> Result<()> {
+        let Some(vroot) = self.cfg.volume_root.as_deref() else {
+            return Ok(());
+        };
+        let marker = match std::fs::read_to_string(self.container_dir(id).join(ROOTFS_POD_MARKER)) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(rt_err("read rootfs owner", &e)),
+        };
+        let Ok(pod) = pod_uid(marker.trim()) else {
+            return Ok(());
+        };
+        unstage_mounts(vroot, &pod, Some(id))
+    }
+
+    fn create_container(
+        &self,
+        mut spec: ContainerSpec,
+        mounts: &[Mount],
+        layers: &[PathBuf],
+    ) -> Result<()> {
         let Some(id) = spec.id else {
             return Err(err(ErrorKind::Invalid, "create container", "missing id"));
         };
         let pod = spec.pod_uid.clone();
         spec.rootfs = self.prepare_rootfs(&id, pod.as_ref(), layers)?;
+        if let Some(pod) = &pod {
+            // After `prepare_rootfs` wrote the pod marker, so a failed
+            // create's `release_rootfs` also unstages.
+            match stage_mounts(self.cfg.volume_root.as_deref(), pod, &id, mounts) {
+                Ok(staged) => spec.mounts = staged,
+                Err(e) => {
+                    self.release_rootfs(&id).ok();
+                    return Err(e);
+                }
+            }
+        }
         let r = self.call(REQUEST_TIMEOUT, |c| c.create_container(spec));
         match tolerate(r, io::ErrorKind::AlreadyExists) {
             Ok(()) => Ok(()),
@@ -2539,7 +2714,8 @@ impl PodRuntime for RtPodRuntime {
         let spec = container_spec(cfg)?;
         require_layers(&cfg.image.layers)?;
         let layers = cfg.image.layers.clone();
-        self.blocking(move |i| i.create_container(spec, &layers))
+        let mounts = cfg.mounts.clone();
+        self.blocking(move |i| i.create_container(spec, &mounts, &layers))
             .await
     }
 
@@ -2713,7 +2889,7 @@ impl PodRuntime for RtPodRuntime {
 
 #[cfg(test)]
 mod tests {
-    use rk_kubelet::runtime::{ImageRef, Mount, container_id};
+    use rk_kubelet::runtime::{ImageRef, container_id};
     use rustkube_rt::api::{ExitReason, ExitVia};
 
     use super::*;
@@ -3001,6 +3177,143 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Config);
         assert!(!dir.join("made").exists(), "nothing created on the host");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn pin_dir(p: &Path) -> rk_kubelet::runtime::VolumeHandle {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            p,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("pin");
+        rk_kubelet::runtime::VolumeHandle::new(fd)
+    }
+
+    /// B3 (`test-sonobuoy-quick`: `systemd-logs` stuck in
+    /// `ContainerCreating`): Sonobuoy's privileged `systemd-logs`
+    /// DaemonSet mounts `hostPath: /` read-write at `/node`, but
+    /// `rustkube-rt` binds only from strictly below its `--volume-root`
+    /// (the kubelet pods directory), so forwarding the host path as is made
+    /// every create fail. Such a mount is staged beneath the volume root
+    /// (pinned identity kept), while the `results` `emptyDir` already
+    /// beneath it is forwarded unchanged.
+    #[test]
+    fn systemd_logs_host_root_mount_is_staged_beneath_the_volume_root() {
+        let base = std::env::temp_dir().join(format!("rk-kubelet-rt-b3-{}", std::process::id()));
+        let vroot = base.join("kubelet").join("pods");
+        let mut cfg = container_cfg();
+        let pod = pod_uid(&cfg.pod_uid).expect("pod uid");
+        let id = cid(&cfg.id).expect("container id");
+        let results = vroot
+            .join(pod.as_str())
+            .join("volumes/kubernetes.io~empty-dir/results");
+        // Stands in for the host's `/`: a failed run must never leave a
+        // clone of the real root mounted under a temporary directory.
+        let host = base.join("host-root");
+        std::fs::create_dir_all(&results).expect("results dir");
+        std::fs::create_dir_all(host.join("var/log/journal")).expect("host dir");
+        // The staging walk refuses group/other-writable ancestors (umask).
+        for d in [
+            base.clone(),
+            base.join("kubelet"),
+            vroot.clone(),
+            vroot.join(pod.as_str()),
+        ] {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        // The real `hostPath: /` mount, and any other path outside the
+        // runtime's volume root, needs staging; kubelet volumes do not.
+        let as_host = |p: &Path| Mount {
+            host_path: p.to_path_buf(),
+            root: None,
+            sub_path: String::new(),
+            container_path: "/node".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: false,
+            create_missing_sub_path: false,
+        };
+        assert!(needs_staging(&as_host(Path::new("/")), &vroot));
+        assert!(needs_staging(&as_host(host.as_path()), &vroot));
+        assert!(
+            needs_staging(&as_host(vroot.as_path()), &vroot),
+            "not strictly below"
+        );
+        assert!(!needs_staging(&as_host(results.as_path()), &vroot));
+
+        cfg.security.privileged = true;
+        cfg.mounts = vec![
+            Mount {
+                root: Some(pin_dir(&host)),
+                ..as_host(host.as_path())
+            },
+            Mount {
+                host_path: results.clone(),
+                root: Some(pin_dir(&results)),
+                sub_path: String::new(),
+                container_path: "/tmp/sonobuoy/results".to_owned(),
+                read_only: false,
+                atomic_writer: false,
+                kubelet_managed: true,
+                create_missing_sub_path: true,
+            },
+        ];
+        let spec = container_spec(&cfg).expect("privileged systemd-logs spec");
+        assert_eq!(spec.capabilities, CAP_ALL);
+
+        // Without a known volume root nothing is staged (legacy behavior).
+        let raw = stage_mounts(None, &pod, &id, &cfg.mounts).expect("unstaged");
+        assert_eq!(raw, spec.mounts);
+        let raw_root = raw.first().expect("root mount");
+        assert_eq!(Path::new(&raw_root.source_root), host);
+
+        let meta = std::fs::metadata(&host).expect("stat host");
+        let staging = pod_staging_dir(&vroot, &pod);
+        match stage_mounts(Some(vroot.as_path()), &pod, &id, &cfg.mounts) {
+            Ok(specs) => {
+                let [node, res] = specs.as_slice() else {
+                    panic!("two mounts: {specs:?}");
+                };
+                let staged = staging.join(id.as_str()).join("0");
+                assert_eq!(Path::new(&node.source_root), staged);
+                assert!(Path::new(&node.source_root).strip_prefix(&vroot).is_ok());
+                assert_eq!(node.container_path, "/node");
+                assert!(!node.read_only && node.sub_path.is_empty());
+                assert_eq!(node.root_identity, Some((meta.dev(), meta.ino())));
+                let seen = std::fs::metadata(&staged).expect("staged root");
+                assert_eq!(
+                    (seen.dev(), seen.ino()),
+                    (meta.dev(), meta.ino()),
+                    "the staged path names the pinned root"
+                );
+                assert!(staged.join("var/log/journal").is_dir());
+                assert_eq!(Path::new(&res.source_root), results);
+                assert_eq!(res, raw.get(1).expect("results"));
+
+                // A retried create re-stages over the earlier staging.
+                stage_mounts(Some(vroot.as_path()), &pod, &id, &cfg.mounts).expect("restage");
+                unstage_mounts(&vroot, &pod, Some(&id)).expect("unstage");
+                assert!(!staging.join(id.as_str()).exists(), "unstaged");
+                assert!(host.join("var/log/journal").is_dir(), "source untouched");
+                unstage_mounts(&vroot, &pod, None).expect("pod unstage");
+            }
+            Err(e) => {
+                // Only the privileged step may fail here: staging the
+                // pinned root needs `CAP_SYS_ADMIN` (new mount API).
+                assert_eq!(e.kind(), ErrorKind::Volume, "{}", e.detail());
+                assert!(
+                    e.detail().contains("cannot stage the pinned volume root"),
+                    "{}",
+                    e.detail()
+                );
+                assert!(!staging.join(id.as_str()).join("0").exists());
+            }
+        }
+        unstage_mounts(&vroot, &pod, None).expect("idempotent");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

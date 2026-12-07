@@ -1817,6 +1817,9 @@ fn init_agent_rt(
         // Negotiated via `Request::Version` (starts false until
         // `rustkube-rt` reports `--isolation full`).
         resource_update: false,
+        // The kubelet pods directory (rt's `--volume-root`):
+        // hostPath mounts outside it are staged beneath it.
+        volume_root: Some(kubelet_root.join("pods")),
         ..RtRuntimeConfig::default()
     }));
     let _ = runtime.probe_capabilities();
