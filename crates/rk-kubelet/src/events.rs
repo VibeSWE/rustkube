@@ -55,6 +55,13 @@ pub mod reason {
     pub const REGISTERED_NODE: &str = "RegisteredNode";
     /// Kubelet started.
     pub const STARTING: &str = "Starting";
+    /// Pod admission rejected because `metadata.labels["kubernetes.io/os"]` does not match node OS
+    /// (upstream `pkg/kubelet/lifecycle/predicate.go:44`).
+    pub const POD_OS_SELECTOR_NODE_LABEL_DOES_NOT_MATCH: &str =
+        "PodOSSelectorNodeLabelDoesNotMatch";
+    /// Pod admission rejected because `spec.os.name` does not match node OS
+    /// (upstream `pkg/kubelet/lifecycle/predicate.go:48`).
+    pub const POD_OS_NOT_SUPPORTED: &str = "PodOSNotSupported";
 }
 
 /// `Normal` / `Warning`.

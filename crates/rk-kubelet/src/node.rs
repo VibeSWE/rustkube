@@ -18,6 +18,11 @@ use crate::api::{NodeObj, Typed, to_time};
 use crate::config::KubeletConfig;
 use crate::error::{Error, Result};
 
+/// Operating system reported by this kubelet (`kubernetes.io/os` and
+/// `status.nodeInfo.operatingSystem`), matching upstream `runtime.GOOS` on Linux
+/// nodes (`pkg/kubelet/lifecycle/predicate.go:280-305`).
+pub const NODE_OS: &str = "linux";
+
 /// Label keys set by the kubelet.
 pub mod labels {
     /// `kubernetes.io/hostname`.
@@ -192,9 +197,9 @@ pub fn node_labels(cfg: &KubeletConfig) -> BTreeMap<String, String> {
     let mut l = cfg.labels.clone();
     let arch = cfg.node_info.architecture.clone();
     l.insert(labels::HOSTNAME.to_owned(), cfg.hostname.clone());
-    l.insert(labels::OS.to_owned(), "linux".to_owned());
+    l.insert(labels::OS.to_owned(), NODE_OS.to_owned());
     l.insert(labels::ARCH.to_owned(), arch.clone());
-    l.insert(labels::BETA_OS.to_owned(), "linux".to_owned());
+    l.insert(labels::BETA_OS.to_owned(), NODE_OS.to_owned());
     l.insert(labels::BETA_ARCH.to_owned(), arch);
     l
 }
@@ -225,7 +230,7 @@ fn node_info(cfg: &KubeletConfig) -> v1::NodeSystemInfo {
         os_image: i.os_image.clone(),
         container_runtime_version: i.container_runtime_version.clone(),
         kubelet_version: i.kubelet_version.clone(),
-        operating_system: "linux".to_owned(),
+        operating_system: NODE_OS.to_owned(),
         architecture: i.architecture.clone(),
         ..v1::NodeSystemInfo::default()
     }
