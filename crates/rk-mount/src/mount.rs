@@ -144,6 +144,41 @@ impl MountPropagation {
             _ => None,
         }
     }
+
+    /// The one authorization policy every layer applies (the kubelet's
+    /// validation, `rustkube-kubelet-rt`, the CRI backend and `rustkube-rt`
+    /// at create, start and in the launcher — defense in depth, fail
+    /// closed). `Err` carries the reason, phrased to follow
+    /// `"mountPropagation <mode> "`:
+    /// * `None` is always allowed;
+    /// * `Bidirectional` (`rshared`: container mounts reach the host)
+    ///   requires a `privileged` container;
+    /// * any propagating mode is refused on a `read_only` mount and in a
+    ///   user-namespaced pod (`hostUsers: false`): a submount that arrives
+    ///   **later** through the peer group / master is created by the kernel
+    ///   without the bind's `MOUNT_ATTR_RDONLY` or `MOUNT_ATTR_IDMAP`, so
+    ///   neither guarantee could be kept for it.
+    ///
+    /// # Errors
+    /// The violated rule.
+    pub const fn authorize(
+        self,
+        privileged: bool,
+        read_only: bool,
+        user_namespaced: bool,
+    ) -> Result<(), &'static str> {
+        match self {
+            Self::None => Ok(()),
+            Self::Bidirectional if !privileged => Err("is available only to privileged containers"),
+            _ if read_only => Err(
+                "is not allowed on a read-only mount (submounts propagated in later would not be read-only)",
+            ),
+            _ if user_namespaced => Err(
+                "is not allowed in a pod with hostUsers: false (submounts propagated in later would not be idmapped)",
+            ),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Per-mount attributes for a published mount.
@@ -912,6 +947,37 @@ mod tests {
         }
         assert_eq!(M::from_code(3), None);
         assert_eq!(M::default(), M::None);
+        // `authorize(privileged, read_only, user_namespaced)`.
+        for (p, privileged, ro, userns, want) in [
+            (M::None, false, true, true, None),
+            (M::HostToContainer, false, false, false, None),
+            (M::HostToContainer, true, false, false, None),
+            (M::HostToContainer, false, true, false, Some("read-only")),
+            (
+                M::HostToContainer,
+                true,
+                false,
+                true,
+                Some("hostUsers: false"),
+            ),
+            (M::Bidirectional, true, false, false, None),
+            (M::Bidirectional, false, false, false, Some("privileged")),
+            (M::Bidirectional, false, true, true, Some("privileged")),
+            (M::Bidirectional, true, true, false, Some("read-only")),
+            (
+                M::Bidirectional,
+                true,
+                false,
+                true,
+                Some("hostUsers: false"),
+            ),
+        ] {
+            match (p.authorize(privileged, ro, userns), want) {
+                (Ok(()), None) => {}
+                (Err(e), Some(w)) => assert!(e.contains(w), "{p:?}: {e}"),
+                (got, want) => panic!("{p:?} {privileged} {ro} {userns}: {got:?} vs {want:?}"),
+            }
+        }
         // `MS_SHARED` / `MS_SLAVE` / `MS_PRIVATE`, always recursive.
         assert_eq!(
             Propagation::RShared.flags(),

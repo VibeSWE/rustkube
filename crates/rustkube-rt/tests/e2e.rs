@@ -712,21 +712,32 @@ impl Drop for Detach {
 /// closed): the `--volume-root` is its own **shared** peer group (inside a
 /// private self-bind of the scratch dir, so nothing leaks into the host's
 /// real peer groups). Per mode, a container mounts a `tmpfs` beneath its
-/// volume, then the host mounts one beneath the source:
+/// volume, then the host mounts one beneath the source and only **then**
+/// publishes a `go-<id>` file (a plain file in the volume directory, seen
+/// in every mode): the container's probe for the host mount runs strictly
+/// after the host mount completed, so a negative result is meaningful.
 ///
-/// * `Bidirectional` (privileged): the container's mount **is** visible on
-///   the host, the host's is visible in the container, `/vol` is `shared:N`;
+/// * `Bidirectional` (explicitly privileged): the container's mount **is**
+///   visible on the host, the host's is visible in the container, `/vol` is
+///   `shared:N`;
 /// * `HostToContainer`: the host's mount propagates in, the container's
 ///   never reaches the host, `/vol` is `master:N` (never `shared:`);
-/// * `None`: neither direction, `/vol` has no `shared:` / `master:`.
+/// * `None`: neither direction, `/vol` is listed without `shared:` /
+///   `master:`.
 ///
-/// rt refuses `Bidirectional` for a non-privileged container and for a
-/// read-only bind at create, and the launcher refuses it on a private
-/// source mount (it could never propagate back).
+/// rt refuses at create: `Bidirectional` without the explicit `privileged`
+/// flag (even with every capability) or on a read-only bind,
+/// `HostToContainer` on a read-only bind, and a `host_path` source outside
+/// its `--allow-host-path`. The launcher refuses a private source mount
+/// (nothing could propagate) and any bind beneath a `Bidirectional` one
+/// (it would land on the host).
+#[allow(clippy::too_many_lines)]
 fn volume_mount_propagation() {
     use rk_mount::MountPropagation as P;
     use rustix::mount::{MountFlags, MountPropagationFlags};
-    let scratch = common::private_tempdir("prop");
+    // Canonical: the launcher checks a `host_path` source's real path
+    // against `--allow-host-path`.
+    let scratch = std::fs::canonicalize(common::private_tempdir("prop")).unwrap();
     let mut mounts = Detach(Vec::new());
     rustix::mount::mount_bind(&scratch, &scratch).unwrap();
     mounts.0.push(scratch.clone());
@@ -743,6 +754,8 @@ fn volume_mount_propagation() {
     let vol = vroot.join("u1/volumes/kubernetes.io~host-path/plugins");
     std::fs::create_dir_all(&vol).unwrap();
     std::fs::set_permissions(&vol, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let vol2 = vroot.join("u1/volumes/kubernetes.io~empty-dir/scratch");
+    std::fs::create_dir_all(&vol2).unwrap();
     // A private submount of the shared root: never a valid
     // `Bidirectional` source.
     let private_vol = vroot.join("u1/volumes/kubernetes.io~host-path/private");
@@ -752,7 +765,8 @@ fn volume_mount_propagation() {
     rustix::mount::mount_change(&private_vol, MountPropagationFlags::PRIVATE).unwrap();
     // A `hostPath` outside `--volume-root` on its own shared mount: how
     // `rustkube-kubelet-rt` forwards a propagating `hostPath` (never staged,
-    // identity-pinned `host_path` grant).
+    // identity-pinned `host_path` grant), authorized by the daemon's
+    // `--allow-host-path`.
     let host_root = scratch.join("host");
     std::fs::create_dir_all(&host_root).unwrap();
     rustix::mount::mount_bind(&host_root, &host_root).unwrap();
@@ -763,7 +777,8 @@ fn volume_mount_propagation() {
     std::fs::set_permissions(&host_vol, std::fs::Permissions::from_mode(0o777)).unwrap();
 
     let vr = vroot.to_string_lossy().into_owned();
-    let mut s = stack("prop", &["--volume-root", &vr]);
+    let hr = host_root.to_string_lossy().into_owned();
+    let mut s = stack("prop", &["--volume-root", &vr, "--allow-host-path", &hr]);
     let mut c = s.client();
     let mut ev = s.client();
     ev.subscribe(0).unwrap();
@@ -774,8 +789,8 @@ fn volume_mount_propagation() {
         propagation: p,
         ..vol_mount(&vol, "", "/vol", ro)
     };
-    let spec_for =
-        |id: &str, caps: u64, m: rustkube_rt::api::MountSpec| rustkube_rt::api::ContainerSpec {
+    let spec_for = |id: &str, privileged: bool, caps: u64, ms: Vec<rustkube_rt::api::MountSpec>| {
+        rustkube_rt::api::ContainerSpec {
             id: Some(ContainerId::new(id).unwrap()),
             pod_uid: Some(pod.clone()),
             name: id.into(),
@@ -783,53 +798,112 @@ fn volume_mount_propagation() {
             rootfs: root.to_string_lossy().into_owned(),
             env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
             capabilities: caps,
-            mounts: vec![m],
+            privileged,
+            mounts: ms,
             ..rustkube_rt::api::ContainerSpec::default()
-        };
+        }
+    };
     const CAP_SYS_ADMIN: u64 = 1 << 21;
     let all = rustkube_rt::launch::PRIVILEGED_CAPS;
 
     // Create-time authorization (before anything is journaled).
-    for (id, caps, ro, why) in [
-        ("bidi-unpriv", CAP_SYS_ADMIN, false, "privileged"),
-        ("bidi-ro", all, true, "read-only"),
+    let outside = rustkube_rt::api::MountSpec {
+        host_path: true,
+        ..vol_mount(&vol, "", "/vol", false)
+    };
+    for (id, privileged, caps, m, why) in [
+        (
+            "bidi-unpriv",
+            false,
+            CAP_SYS_ADMIN,
+            with(P::Bidirectional, false),
+            "privileged",
+        ),
+        // Every capability is not the explicit `privileged` authorization.
+        (
+            "bidi-caps-only",
+            false,
+            all,
+            with(P::Bidirectional, false),
+            "privileged",
+        ),
+        (
+            "bidi-ro",
+            true,
+            all,
+            with(P::Bidirectional, true),
+            "read-only",
+        ),
+        (
+            "h2c-ro",
+            false,
+            CAP_SYS_ADMIN,
+            with(P::HostToContainer, true),
+            "read-only",
+        ),
+        // B3: a caller's `host_path` bit outside `--allow-host-path`.
+        ("hp-outside", true, all, outside, "--allow-host-path"),
     ] {
         let e = c
-            .create_container(spec_for(id, caps, with(P::Bidirectional, ro)))
+            .create_container(spec_for(id, privileged, caps, vec![m]))
             .unwrap_err()
             .to_string();
         println!("RK e2e propagation refused {id}: {e}");
-        assert!(e.contains("Bidirectional") && e.contains(why), "{id}: {e}");
+        assert!(e.contains(why), "{id}: {e}");
     }
     // Launch-time: a private source can never propagate back.
     let bp = ContainerId::new("bidi-private").unwrap();
     c.create_container(spec_for(
         "bidi-private",
+        true,
         all,
-        rustkube_rt::api::MountSpec {
+        vec![rustkube_rt::api::MountSpec {
             propagation: P::Bidirectional,
             ..vol_mount(&private_vol, "", "/vol", false)
-        },
+        }],
     ))
     .unwrap();
     let e = c.start_container(bp).unwrap_err().to_string();
     println!("RK e2e propagation private source refused: {e}");
     assert!(e.contains("source mount to be shared"), "{e}");
+    // Launch-time: no bind beneath a `Bidirectional` one (it would be
+    // published into the host source tree).
+    let bn = ContainerId::new("bidi-nested").unwrap();
+    c.create_container(spec_for(
+        "bidi-nested",
+        true,
+        all,
+        vec![
+            with(P::Bidirectional, false),
+            vol_mount(&vol2, "", "/vol/nested", false),
+        ],
+    ))
+    .unwrap();
+    let e = c.start_container(bn).unwrap_err().to_string();
+    println!("RK e2e propagation nested bind refused: {e}");
+    assert!(e.contains("shared mount"), "{e}");
+    let nested = vol.join("nested");
+    assert!(
+        !(nested.exists() && is_mount_point(&nested)),
+        "nothing reached the host"
+    );
 
+    // `go-$T` is published by the host only after its mount completed.
     let script = "T=$RK_ID; \
         mount -t tmpfs -o size=1m tmpfs /vol/from-ctr-$T && echo x > /vol/from-ctr-$T/marker \
           && echo ctr-mounted || echo CTR_MOUNT_FAILED; \
         echo \"MI:$(awk '$5==\"/vol\" {print}' /proc/self/mountinfo)\"; \
         echo ready; \
-        i=0; while [ $i -lt 6 ]; do [ -f /vol/from-host-$T/marker ] && break; sleep 1; i=$((i+1)); done; \
+        i=0; while [ ! -f /vol/go-$T ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; \
+        [ -f /vol/go-$T ] && echo go-seen || echo GO_MISSING; \
         [ -f /vol/from-host-$T/marker ] && echo host-seen || echo host-not-seen; \
         echo done; sleep 30";
-    for (id, p, caps, host_path) in [
-        ("pbidi", P::Bidirectional, all, false),
-        ("phpbidi", P::Bidirectional, all, true),
-        ("ph2c", P::HostToContainer, CAP_SYS_ADMIN, false),
-        ("phph2c", P::HostToContainer, CAP_SYS_ADMIN, true),
-        ("pnone", P::None, CAP_SYS_ADMIN, false),
+    for (id, p, privileged, caps, host_path) in [
+        ("pbidi", P::Bidirectional, true, all, false),
+        ("phpbidi", P::Bidirectional, true, all, true),
+        ("ph2c", P::HostToContainer, false, CAP_SYS_ADMIN, false),
+        ("phph2c", P::HostToContainer, false, CAP_SYS_ADMIN, true),
+        ("pnone", P::None, false, CAP_SYS_ADMIN, false),
     ] {
         let src = if host_path { &host_vol } else { &vol };
         let ctr_dir = src.join(format!("from-ctr-{id}"));
@@ -841,6 +915,7 @@ fn volume_mount_propagation() {
             sp.rootfs = root.to_string_lossy().into_owned();
             sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
             sp.capabilities = caps;
+            sp.privileged = privileged;
             sp.mounts = vec![rustkube_rt::api::MountSpec {
                 propagation: p,
                 host_path,
@@ -848,23 +923,31 @@ fn volume_mount_propagation() {
             }];
         });
         Stack::wait_log(&mut c, cid, "ready");
-        // Container -> host: only `Bidirectional`.
+        // Container -> host: only `Bidirectional`. The container mounted
+        // before printing `ready`, so the host view is settled here.
         let ctr_on_host = ctr_dir.join("marker").is_file();
         if ctr_on_host {
             mounts.0.push(ctr_dir.clone());
         }
-        // Host -> container: `Bidirectional` and `HostToContainer`.
+        // Host -> container: `Bidirectional` and `HostToContainer`; `mount`
+        // returns once propagation is done, then the barrier is released.
         rustix::mount::mount("tmpfs", &host_dir, "tmpfs", MountFlags::empty(), c"size=1m").unwrap();
         mounts.0.push(host_dir.clone());
         std::fs::write(host_dir.join("marker"), b"host\n").unwrap();
+        std::fs::write(src.join(format!("go-{id}")), b"go\n").unwrap();
         Stack::wait_log(&mut c, cid, "done");
         let text = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
         println!("RK e2e propagation {id} ({}) log:\n{text}", p.as_str());
         assert!(text.contains("ctr-mounted"), "{id}: {text}");
+        assert!(text.contains("go-seen"), "{id}: barrier: {text}");
+        // The container's own `/vol` mountinfo line must really be there
+        // (an empty `MI:` would make every absence check vacuous).
         let mi = text
             .lines()
-            .find(|l| l.contains("MI:"))
-            .unwrap_or_else(|| panic!("{id}: {text}"));
+            .find_map(|l| l.strip_prefix("MI:"))
+            .map(str::trim)
+            .filter(|l| l.split(' ').nth(4) == Some("/vol"))
+            .unwrap_or_else(|| panic!("{id}: no /vol mountinfo line: {text}"));
         let (shared, master) = (mi.contains(" shared:"), mi.contains(" master:"));
         match p {
             P::Bidirectional => {

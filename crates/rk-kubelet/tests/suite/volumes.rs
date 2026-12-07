@@ -854,10 +854,12 @@ fn pvc_bound_csi_volumes_are_planned_and_published_through_the_csi_host() {
 
 /// `mountPropagation` maps `None` / `HostToContainer` / `Bidirectional`
 /// onto `rprivate` / `rslave` / `rshared`; unknown spellings fail closed
-/// instead of silently running with private propagation, and
-/// `Bidirectional` (container mounts propagate into the host) is refused
-/// for a non-privileged container, a read-only mount, or a `hostUsers:
-/// false` pod — independently of API admission (defense-in-depth).
+/// instead of silently running with private propagation, `Bidirectional`
+/// (container mounts propagate into the host) is refused for a
+/// non-privileged container, and any propagating mode is refused on a
+/// read-only mount or in a `hostUsers: false` pod (submounts propagated in
+/// later would be neither read-only nor idmapped) — independently of API
+/// admission (defense-in-depth).
 #[test]
 fn mount_propagation_is_mapped_and_bidirectional_is_privileged_only() {
     use rk_kubelet::ErrorKind;
@@ -870,13 +872,12 @@ fn mount_propagation_is_mapped_and_bidirectional_is_privileged_only() {
         ..v1::VolumeMount::default()
     };
     // (privileged, read_only, user_namespaced): every combination may use
-    // `None` / `HostToContainer`.
+    // `None`.
     let all = [false, true];
     for (v, want, kernel) in [
         (None, M::None, P::RPrivate),
         (Some(""), M::None, P::RPrivate),
         (Some("None"), M::None, P::RPrivate),
-        (Some("HostToContainer"), M::HostToContainer, P::RSlave),
     ] {
         for priv_ in all {
             for ro in all {
@@ -887,6 +888,26 @@ fn mount_propagation_is_mapped_and_bidirectional_is_privileged_only() {
                     assert_eq!(got.propagation(), kernel);
                 }
             }
+        }
+    }
+    // `HostToContainer`: any container, but only writable and without a
+    // user namespace.
+    let h2c = vm(Some("HostToContainer"));
+    for priv_ in all {
+        let got = validate_mount_propagation(&h2c, priv_, false, false).expect("h2c");
+        assert_eq!(got, M::HostToContainer);
+        assert_eq!(got.propagation(), P::RSlave);
+        for (ro, userns, why) in [
+            (true, false, "read-only"),
+            (false, true, "hostUsers: false"),
+            (true, true, "read-only"),
+        ] {
+            let e = validate_mount_propagation(&h2c, priv_, ro, userns).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Config);
+            assert!(
+                e.to_string().contains(why),
+                "h2c {priv_} {ro} {userns}: {e}"
+            );
         }
     }
     let bidi = vm(Some("Bidirectional"));
@@ -989,6 +1010,45 @@ fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
         by("/host"),
         Some(rk_mount::MountPropagation::HostToContainer)
     );
+    // A non-privileged container keeps `HostToContainer`, but never on a
+    // (forced) read-only mount or in a `hostUsers: false` pod.
+    let h2c_only = |c: v1::Container| v1::Container {
+        volume_mounts: c
+            .volume_mounts
+            .into_iter()
+            .filter(|vm| vm.name == "host")
+            .collect(),
+        ..c
+    };
+    let none_ro = std::collections::BTreeSet::new();
+    let h2c = container_mounts(
+        &h2c_only(mk(None, false)),
+        &vols,
+        &none_ro,
+        false,
+        &str::to_owned,
+    )
+    .expect("unprivileged HostToContainer");
+    assert_eq!(
+        h2c.iter().map(|m| m.propagation).collect::<Vec<_>>(),
+        [rk_mount::MountPropagation::HostToContainer]
+    );
+    let forced: std::collections::BTreeSet<String> = std::iter::once("host".to_owned()).collect();
+    for (ro, userns, why) in [
+        (&forced, false, "read-only"),
+        (&none_ro, true, "hostUsers: false"),
+    ] {
+        let e = container_mounts(
+            &h2c_only(mk(None, false)),
+            &vols,
+            ro,
+            userns,
+            &str::to_owned,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.to_string().contains(why), "h2c {why}: {e}");
+    }
     for (c, forced, userns, why) in [
         (mk(None, false), false, false, "privileged"),
         (mk(Some(false), false), false, false, "privileged"),

@@ -1768,17 +1768,16 @@ pub fn validate_sub_path(sub: &str) -> Result<()> {
 /// `HostToContainer` → `rslave`, `Bidirectional` → `rshared`).
 ///
 /// The kubelet never trusts the API server's admission alone
-/// (defense-in-depth, fail closed): `Bidirectional` lets mounts made inside
-/// the container propagate into the **host** mount namespace, so it is
-/// refused unless
-/// * the container is `securityContext.privileged: true` (upstream
-///   `validateMountPropagation`),
-/// * the effective mount is writable (`read_only`: `volumeMounts[].readOnly`
-///   or a kubelet-forced read-only volume — a mount event propagating out of
-///   a read-only bind could never be the requested intent), and
-/// * the pod does not run in a user namespace (`hostUsers: false`: an
-///   idmapped bind is private to the pod's user namespace and must never be
-///   a peer of a host mount).
+/// (defense-in-depth, fail closed) and applies the one policy every layer
+/// shares ([`rk_mount::MountPropagation::authorize`]):
+/// * `Bidirectional` lets mounts made inside the container propagate into
+///   the **host** mount namespace: only for a `securityContext.privileged:
+///   true` container (upstream `validateMountPropagation`);
+/// * any propagating mode is refused when the effective mount is read-only
+///   (`read_only`: `volumeMounts[].readOnly` or a kubelet-forced read-only
+///   volume) or the pod runs in a user namespace (`hostUsers: false`): a
+///   submount propagated in later arrives without the bind's `ro` /
+///   idmapping, so neither guarantee could hold for it.
 ///
 /// Unknown values (including other spellings such as `rshared`) are refused
 /// instead of silently running with private propagation.
@@ -1802,26 +1801,17 @@ pub fn validate_mount_propagation(
             ),
         ));
     };
-    if mode == rk_mount::MountPropagation::Bidirectional {
-        let why = if !privileged {
-            Some("is available only to privileged containers")
-        } else if read_only {
-            Some("is not allowed on a read-only mount")
-        } else if user_namespaced {
-            Some("is not allowed in a pod with hostUsers: false")
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            return Err(err(
+    mode.authorize(privileged, read_only, user_namespaced)
+        .map_err(|why| {
+            err(
                 ErrorKind::Config,
                 format!(
-                    "volumeMount {:?}: mountPropagation \"Bidirectional\" {why}",
-                    vm.name
+                    "volumeMount {:?}: mountPropagation \"{}\" {why}",
+                    vm.name,
+                    mode.as_str()
                 ),
-            ));
-        }
-    }
+            )
+        })?;
     Ok(mode)
 }
 

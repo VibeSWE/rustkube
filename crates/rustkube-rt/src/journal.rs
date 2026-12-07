@@ -611,12 +611,12 @@ fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
         // v2 tail: `log_incomplete`, then tagged stdio flags + mounts (+ optional ext tags).
         w.bool(c.log_incomplete);
         api::enc_spec_tail_v2(w, &c.spec);
-        api::enc_container_ext_tags(w, c.spec.cpu_shares, &c.spec.seccomp_profile);
-    } else if c.spec.cpu_shares > 0 || !c.spec.seccomp_profile.is_unconfined() {
-        // Tagged mounts + trailing cpu_shares / seccomp extensions.
+        api::enc_container_spec_ext_tags(w, &c.spec);
+    } else if api::has_container_ext_tags(&c.spec) {
+        // Tagged mounts + trailing cpu_shares / seccomp / privileged extensions.
         w.bool(c.log_incomplete);
         api::enc_mounts(w, &c.spec.mounts);
-        api::enc_container_ext_tags(w, c.spec.cpu_shares, &c.spec.seccomp_profile);
+        api::enc_container_spec_ext_tags(w, &c.spec);
     } else if api::is_legacy_mount_table(&c.spec.mounts) {
         // `127db85`: the untagged legacy table *before* `log_incomplete`.
         api::enc_mounts_legacy(w, &c.spec.mounts);
@@ -778,11 +778,12 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
             api::dec_spec_tail_v2(&mut r)?
         } else {
             let mounts = api::dec_mounts(&mut r)?;
-            let (cpu_shares, seccomp_profile) = api::dec_container_ext_tags(&mut r)?;
+            let t = api::dec_container_spec_ext_tags(&mut r)?;
             api::SpecTail {
                 mounts,
-                cpu_shares,
-                seccomp_profile,
+                cpu_shares: t.cpu_shares,
+                seccomp_profile: t.seccomp,
+                privileged: t.privileged,
                 ..api::SpecTail::default()
             }
         };
@@ -888,6 +889,7 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             spec.pid_target = tail.pid_target;
             spec.cpu_shares = tail.cpu_shares;
             spec.seccomp_profile = tail.seccomp_profile;
+            spec.privileged = tail.privileged;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -2228,6 +2230,26 @@ mod tests {
             assert_eq!(cur.len(), body.len() + usize::from(flag));
             assert!(cur.starts_with(&body));
             assert_eq!(decode_record(&cur).unwrap(), Record::Container(Box::new(c)));
+        }
+        // The explicit `privileged` authorization survives compaction in
+        // every snapshot tail layout (and is absent when `false`).
+        for tweak in [
+            (|_: &mut ContainerSpec| {}) as fn(&mut ContainerSpec),
+            |s| s.cpu_shares = 512,
+            |s| s.tty = true,
+            |s| s.pid_target = Some(ContainerId::new("t").unwrap()),
+        ] {
+            for privileged in [false, true] {
+                let mut c = rec.clone();
+                tweak(&mut c.spec);
+                c.spec.privileged = privileged;
+                let mut b = Vec::new();
+                assert!(encode_record(
+                    &mut b,
+                    &Record::Container(Box::new(c.clone()))
+                ));
+                assert_eq!(decode_record(&b).unwrap(), Record::Container(Box::new(c)));
+            }
         }
         // Trailing garbage after the flag is still rejected.
         cur.push(0);

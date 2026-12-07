@@ -249,6 +249,10 @@ pub struct LaunchSpec {
     pub no_new_privs: bool,
     /// Capability bitmask to keep (`None` = leave capabilities untouched).
     pub caps: Option<u64>,
+    /// Explicit `privileged: true` authorization (`--privileged`,
+    /// [`crate::api::ContainerSpec::privileged`]): required, with every
+    /// capability, for a `Bidirectional` bind ([`check_mount_propagation`]).
+    pub privileged: bool,
     /// `KEY=VALUE` environment.
     pub env: Vec<OsString>,
     /// Authorized pod-volumes root (`--volume-root`): every mount
@@ -258,6 +262,12 @@ pub struct LaunchSpec {
     /// `(st_dev, st_ino)` of the `--volume-root` directory rt pinned
     /// (`--volume-root-ident`); the fd rt hands over must match it.
     pub volume_root_ident: Option<(u64, u64)>,
+    /// rt's daemon-level `hostPath` authorization (`--allow-host-path`,
+    /// repeatable): every `host_path` bind source must lie at or below one
+    /// of these prefixes, lexically **and** as actually opened
+    /// ([`open_host_path_mount_source`]). Empty refuses every `host_path`
+    /// bind.
+    pub allow_host_paths: Vec<PathBuf>,
     /// Bind mounts (the [`crate::api::MountSpec`] confinement contract).
     pub mounts: Vec<LaunchMount>,
     /// Attach container fd 0 to a stdin pipe handed back to rt (`container`/`init` only).
@@ -482,6 +492,8 @@ impl LaunchSpec {
             }
             "--env" => self.env.push(it.next().ok_or_else(|| bad("--env"))?),
             "--volume-root" => self.volume_root = Some(path(it.next())?),
+            "--allow-host-path" => self.allow_host_paths.push(path(it.next())?),
+            "--privileged" => self.privileged = true,
             "--volume-root-ident" => {
                 let v = it.next().ok_or_else(|| bad("--volume-root-ident"))?;
                 self.volume_root_ident =
@@ -595,6 +607,10 @@ impl LaunchSpec {
             a.push("--volume-root-ident".into());
             a.push(format!("{d}:{i}").into());
         }
+        for p in &self.allow_host_paths {
+            a.push("--allow-host-path".into());
+            a.push(p.as_os_str().to_owned());
+        }
         for m in &self.mounts {
             a.push("--mount".into());
             a.push(m.opts_arg().into());
@@ -621,6 +637,7 @@ impl LaunchSpec {
             ("--pid-target", self.pid_target),
             ("--seccomp-runtime-default", self.seccomp_runtime_default),
             ("--host-network", self.host_network),
+            ("--privileged", self.privileged),
         ] {
             if on {
                 a.push(k.into());
@@ -1916,21 +1933,35 @@ fn path_str<'a>(p: &'a Path, what: &str) -> io::Result<&'a str> {
         .ok_or_else(|| bad(&format!("{what} is not UTF-8")))
 }
 
-/// Opens a kubelet-validated `hostPath` bind source (`m.host_path == true`):
-/// requires normalized absolute `source_root` and mandatory `root_identity`,
-/// opens with `openat2(CWD, source_root, O_PATH|O_CLOEXEC, RESOLVE_NO_MAGICLINKS)`,
-/// verifies `(st_dev, st_ino) == root_identity`, and resolves any `sub_path`
+/// Opens a kubelet-validated `hostPath` bind source (`m.host_path == true`)
+/// under the daemon's `--allow-host-path` authorization (`allow`, B3: the
+/// caller's `host_path` bit alone never reaches outside `--volume-root`):
+/// requires normalized absolute `source_root` at or below an `allow`
+/// prefix and mandatory `root_identity`, opens with `openat2(CWD,
+/// source_root, O_PATH|O_CLOEXEC, RESOLVE_NO_MAGICLINKS)`, requires the
+/// opened inode's **real** path to be at or below an `allow` prefix too (a
+/// symlink on the walk can never redirect it elsewhere), verifies
+/// `(st_dev, st_ino) == root_identity`, and resolves any `sub_path`
 /// strictly beneath that pinned fd (`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`).
 ///
 /// # Errors
 /// Any contract violation or syscall failure; nothing is mounted.
-pub fn open_host_path_mount_source(m: &LaunchMount) -> io::Result<OwnedFd> {
+pub fn open_host_path_mount_source(m: &LaunchMount, allow: &[PathBuf]) -> io::Result<OwnedFd> {
     use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags};
     let (dev, ino) = m
         .root_identity
         .ok_or_else(|| bad(crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION))?;
     if !crate::ids::is_normalized_absolute(&m.source_root) {
         return Err(bad("hostPath source_root must be normalized absolute"));
+    }
+    if !crate::handlers::host_path_allowed(&m.source_root, allow) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "hostPath source_root {} is not below any rt --allow-host-path",
+                m.source_root.display()
+            ),
+        ));
     }
     let root = rustix::fs::openat2(
         CWD,
@@ -1945,6 +1976,17 @@ pub fn open_host_path_mount_source(m: &LaunchMount) -> io::Result<OwnedFd> {
             format!("open hostPath source_root: {e}"),
         )
     })?;
+    let real = fd_link(root.as_fd())?;
+    if !crate::handlers::host_path_allowed(&real, allow) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "hostPath source_root {} resolves to {}, which is not below any rt --allow-host-path",
+                m.source_root.display(),
+                real.display()
+            ),
+        ));
+    }
     if fd_ident(root.as_fd())? != (dev, ino) {
         return Err(bad(
             "hostPath source_root identity changed since the kubelet pinned it",
@@ -1990,7 +2032,11 @@ pub fn open_host_path_mount_source(m: &LaunchMount) -> io::Result<OwnedFd> {
 pub fn open_mount_source(vroot: &PinnedVolumeRoot, m: &LaunchMount) -> io::Result<OwnedFd> {
     use rustix::fs::{FileType, OFlags};
     if m.host_path {
-        return open_host_path_mount_source(m);
+        // Never below `--volume-root` by fiat: only
+        // [`open_host_path_mount_source`] under `--allow-host-path`.
+        return Err(bad(
+            "hostPath mount sources are opened under rt --allow-host-path only",
+        ));
     }
     let (dev, ino) = m
         .root_identity
@@ -2343,55 +2389,59 @@ pub const fn pod_volume_attrs(read_only: bool) -> rk_mount::MountAttrs {
 }
 
 /// Authorization of one bind's `mountPropagation`, shared by rt's create
-/// validation and the launcher itself (defense-in-depth; fail closed):
-/// `Bidirectional` (`rshared`: mounts made in the container propagate into
-/// the host mount namespace) requires a privileged container (`caps` holds
-/// every capability, [`PRIVILEGED_CAPS`] — the set `rustkube-kubelet-rt`
-/// grants exactly `privileged: true`; `None` = capabilities left untouched
-/// is refused), a writable mount, and a sandbox without a user namespace
-/// (`hostUsers: false`: its idmapped binds must never be peers of a host
-/// mount). `None` and `HostToContainer` are allowed for every container.
+/// and start validation and the launcher itself (defense-in-depth; fail
+/// closed), with the one policy every layer applies
+/// ([`rk_mount::MountPropagation::authorize`]):
+/// * `Bidirectional` (`rshared`: mounts made in the container propagate
+///   into the host mount namespace) requires the **explicit** `privileged`
+///   authorization ([`crate::api::ContainerSpec::privileged`]) **and**
+///   `caps` holding every capability ([`PRIVILEGED_CAPS`], what
+///   `rustkube-kubelet-rt` grants exactly `privileged: true`; `None` =
+///   capabilities left untouched is refused) — neither alone suffices;
+/// * any propagating mode (`HostToContainer` too) requires a writable mount
+///   and a sandbox without a user namespace (`hostUsers: false`): a
+///   submount propagated in later is neither read-only nor idmapped.
 ///
 /// # Errors
 /// [`io::ErrorKind::PermissionDenied`] naming the violated rule.
 pub fn check_mount_propagation(
     propagation: rk_mount::MountPropagation,
+    privileged: bool,
     caps: Option<u64>,
     read_only: bool,
     userns: bool,
 ) -> io::Result<()> {
-    if propagation != rk_mount::MountPropagation::Bidirectional {
-        return Ok(());
-    }
-    let why = if caps.is_none_or(|c| c & PRIVILEGED_CAPS != PRIVILEGED_CAPS) {
-        "is available only to privileged containers"
-    } else if read_only {
-        "is not allowed on a read-only mount"
-    } else if userns {
-        "is not allowed in a user-namespaced (hostUsers: false) sandbox"
-    } else {
-        return Ok(());
-    };
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!("mountPropagation Bidirectional {why}"),
-    ))
+    let all_caps = caps.is_some_and(|c| c & PRIVILEGED_CAPS == PRIVILEGED_CAPS);
+    propagation
+        .authorize(privileged && all_caps, read_only, userns)
+        .map_err(|why| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("mountPropagation {} {why}", propagation.as_str()),
+            )
+        })
 }
 
-/// [`check_mount_propagation`] for every bind of `spec` (its `caps`,
-/// `userns` and each mount's `read_only`).
+/// [`check_mount_propagation`] for every bind of `spec` (its explicit
+/// `privileged` flag, `caps`, `userns` and each mount's `read_only`).
 ///
 /// # Errors
 /// The first unauthorized bind.
 pub fn check_launch_propagation(spec: &LaunchSpec) -> io::Result<()> {
     for m in &spec.mounts {
-        check_mount_propagation(m.propagation, spec.caps, m.read_only, spec.userns.is_some())
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("mount {}: {e}", m.container_path.display()),
-                )
-            })?;
+        check_mount_propagation(
+            m.propagation,
+            spec.privileged,
+            spec.caps,
+            m.read_only,
+            spec.userns.is_some(),
+        )
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("mount {}: {e}", m.container_path.display()),
+            )
+        })?;
     }
     Ok(())
 }
@@ -2435,12 +2485,14 @@ pub fn mount_peer_tags(mountinfo: &str, id: u64) -> Option<PeerTags> {
 }
 
 /// Precondition on the **source** mount (where the kubelet pinned the
-/// volume, read before `unshare(CLONE_NEWNS)`): `Bidirectional` needs a
-/// shared source (`shared:N`; a private source has no peer for a container
-/// mount to propagate to), `HostToContainer` a shared or slave one (else no
-/// host mount event could ever reach the container) — like containerd's
-/// `ensureShared` / `ensureSharedOrSlave`. Fail closed instead of
-/// silently running private.
+/// volume, read before `unshare(CLONE_NEWNS)`): both propagating modes need
+/// a **shared** source (`shared:N`). `Bidirectional` needs a peer for a
+/// container mount to propagate to; `HostToContainer` needs a peer group
+/// whose every member's new mounts reach the container's slave — a
+/// slave-only source (`master:N` without `shared:`) would not forward mounts
+/// made on the source mount itself, so it is refused (stricter than
+/// containerd's `ensureSharedOrSlave`). Fail closed instead of silently
+/// running private.
 ///
 /// # Errors
 /// [`io::ErrorKind::InvalidInput`] naming the missing source propagation.
@@ -2450,11 +2502,9 @@ pub fn check_propagation_source(
 ) -> io::Result<()> {
     let (ok, need) = match propagation {
         rk_mount::MountPropagation::None => (true, ""),
-        rk_mount::MountPropagation::HostToContainer => (
-            source.shared.is_some() || source.master.is_some(),
-            "shared or slave",
-        ),
-        rk_mount::MountPropagation::Bidirectional => (source.shared.is_some(), "shared"),
+        rk_mount::MountPropagation::HostToContainer | rk_mount::MountPropagation::Bidirectional => {
+            (source.shared.is_some(), "shared")
+        }
     };
     if ok {
         return Ok(());
@@ -2474,8 +2524,8 @@ pub fn check_propagation_source(
 /// source's peer group (`source`, [`check_propagation_source`]):
 /// * `None`: neither `shared:` nor `master:` — nothing propagates either way;
 /// * `HostToContainer`: no `shared:` (container mounts never leave) and
-///   `master:` equal to the source's peer group (`shared:N`, or the source's
-///   own master when the source is a plain slave) — host mounts flow in;
+///   `master:` equal to the source's peer group (`shared:N`) — host mounts
+///   flow in;
 /// * `Bidirectional`: `shared:N` equal to the source's peer group — mounts
 ///   flow both ways.
 ///
@@ -2489,9 +2539,7 @@ pub fn check_propagation_tags(
     let ok = match propagation {
         rk_mount::MountPropagation::None => attached == PeerTags::default(),
         rk_mount::MountPropagation::HostToContainer => {
-            attached.shared.is_none()
-                && attached.master.is_some()
-                && attached.master == source.shared.or(source.master)
+            source.shared.is_some() && attached.shared.is_none() && attached.master == source.shared
         }
         rk_mount::MountPropagation::Bidirectional => {
             source.shared.is_some() && attached.shared == source.shared
@@ -2671,11 +2719,14 @@ fn bind_source_tags(
 /// host namespace, **before** `unshare(CLONE_NEWNS)` and the container's
 /// `MS_PRIVATE | MS_REC` on `/`, which therefore cannot sever it. The
 /// source's peer-group state is recorded ([`check_propagation_source`]) for
-/// the post-attach proof in [`apply_bind_mounts`].
+/// the post-attach proof in [`apply_bind_mounts`]. A `host_path` source is
+/// opened only under rt's `--allow-host-path` (`allow_host_paths`,
+/// [`open_host_path_mount_source`]).
 fn prepare_bind_mounts(
     vroot: Option<&PinnedVolumeRoot>,
     mounts: &[LaunchMount],
     userns_fd: Option<BorrowedFd<'_>>,
+    allow_host_paths: &[PathBuf],
 ) -> io::Result<Vec<Option<StagedMount>>> {
     use rustix::fs::FileType;
     if mounts.is_empty() {
@@ -2699,7 +2750,10 @@ fn prepare_bind_mounts(
     let mut staged = Vec::with_capacity(mounts.len());
     for m in mounts {
         let fd = if m.host_path {
-            step("open hostPath mount source", open_host_path_mount_source(m))?
+            step(
+                "open hostPath mount source",
+                open_host_path_mount_source(m, allow_host_paths),
+            )?
         } else {
             let vr = vroot.ok_or_else(|| bad("bind mounts require the pinned --volume-root fd"))?;
             step("open mount source", open_mount_source(vr, m))?
@@ -2745,6 +2799,51 @@ fn prepare_bind_mounts(
     Ok(staged)
 }
 
+/// Refuses to attach bind `m` onto `target` when the mount `target` lives
+/// on is a member of a peer group (`shared:N` in the trusted,
+/// container-namespace `mountinfo`) — in practice a `Bidirectional` bind
+/// attached earlier at an ancestor (lexically or through a symlink: `target`
+/// is the already-resolved destination fd). `move_mount` beneath a shared
+/// parent would publish the new bind to every peer, i.e. into the **host**
+/// source tree, where it would outlive the container whatever propagation
+/// the bind itself has. The container rootfs is `rprivate`, so ordinary
+/// destinations always pass.
+///
+/// # Errors
+/// [`io::ErrorKind::PermissionDenied`] for a shared parent;
+/// [`io::ErrorKind::InvalidInput`] when the parent mount is not listed.
+fn check_attach_parent(m: &LaunchMount, target: BorrowedFd<'_>, mi: &OwnedFd) -> io::Result<()> {
+    let parent = rk_mount::mount_id(target).map_err(rk_err("mount target mount id"))?;
+    let info = step("read trusted mountinfo", read_trusted_mountinfo(mi))?;
+    let tags = mount_peer_tags(&info, parent)
+        .ok_or_else(|| bad("bind destination's mount is missing from the trusted mountinfo"))?;
+    check_parent_tags(tags).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("bind {}: {e}", m.container_path.display()),
+        )
+    })
+}
+
+/// The [`check_attach_parent`] rule on the destination mount's
+/// [`PeerTags`]: no `shared:` peer group (a `master:` slave parent is fine:
+/// nothing attached beneath it propagates back to its master).
+///
+/// # Errors
+/// [`io::ErrorKind::PermissionDenied`] for a shared parent.
+pub fn check_parent_tags(parent: PeerTags) -> io::Result<()> {
+    match parent.shared {
+        None => Ok(()),
+        Some(group) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "destination lies on a shared mount (peer group {group}, e.g. inside a \
+                 Bidirectional volume): attaching it would propagate the bind into the host"
+            ),
+        )),
+    }
+}
+
 /// [`check_propagation_tags`] of the attached bind root `mount_id` from the
 /// trusted (container-namespace, pre-pivot) `mountinfo`.
 fn verify_bind_propagation(
@@ -2766,7 +2865,9 @@ fn verify_bind_propagation(
 
 /// Attaches the pre-cloned detached bind trees one at a time in [`next_mount`]
 /// order, **re-resolving** every pending destination after each attach (a child
-/// is resolved only once its lexical and resolved parents are mounted). Each
+/// is resolved only once its lexical and resolved parents are mounted). No
+/// bind is ever attached beneath a shared mount ([`check_attach_parent`]: a
+/// child of a `Bidirectional` volume would otherwise land on the host). Each
 /// detached (recursive) tree is attached onto the pinned destination (its
 /// `mountPropagation` — `MS_PRIVATE` / `MS_SLAVE` / `MS_SHARED`, `MS_REC` —
 /// once more on the detached tree, then `move_mount` below the private
@@ -2805,6 +2906,7 @@ fn apply_bind_mounts(
             "open mount target",
             open_mount_target_for(rootfs, &m.container_path, src.is_dir, userns),
         )?;
+        check_attach_parent(m, target.as_fd(), mi)?;
         let propagation = m.propagation.propagation();
         let (fd, mount_id) = match src.tree {
             StagedTree::Plain(tree) => {
@@ -3468,7 +3570,7 @@ fn build_mounts(
     // re-authorizes every bind's `mountPropagation` itself (privileged,
     // writable, no user namespace for `Bidirectional`).
     check_launch_propagation(spec)?;
-    let mut staged = prepare_bind_mounts(vroot, &spec.mounts, userns_fd)?;
+    let mut staged = prepare_bind_mounts(vroot, &spec.mounts, userns_fd, &spec.allow_host_paths)?;
     const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
     let idmapped_rootfs = match (&spec.rootfs, spec.userns, userns_fd) {
         (Some(root), Some(m), Some(ufd)) => {
@@ -5674,7 +5776,7 @@ mod tests {
         };
         let mounts = [mount("/node", false), mount("/node-ro", true)];
         let mi = open_trusted_mountinfo().unwrap();
-        let mut staged = prepare_bind_mounts(Some(&pin), &mounts, None).unwrap();
+        let mut staged = prepare_bind_mounts(Some(&pin), &mounts, None, &[]).unwrap();
         let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
         let applied = apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi).unwrap();
         assert_eq!(applied.len(), 2);
@@ -5768,39 +5870,57 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Defense-in-depth: the launcher itself refuses `Bidirectional` for a
-    /// non-privileged container, a read-only bind or a user-namespaced
-    /// sandbox; `None` / `HostToContainer` pass for every container.
+    /// Defense-in-depth: the launcher itself refuses `Bidirectional` unless
+    /// the container is **explicitly** privileged and holds every
+    /// capability, and refuses any propagating mode on a read-only bind or in
+    /// a user-namespaced sandbox; `None` passes for every container.
     #[test]
     fn launcher_authorizes_bidirectional_only_for_privileged_writable_host_userns() {
         use rk_mount::MountPropagation as P;
         let all = Some(PRIVILEGED_CAPS);
         let some = Some(PRIVILEGED_CAPS & !(1 << 21)); // no CAP_SYS_ADMIN
-        for p in [P::None, P::HostToContainer] {
+        for privileged in [false, true] {
             for caps in [None, Some(0), some, all] {
                 for ro in [false, true] {
                     for userns in [false, true] {
-                        check_mount_propagation(p, caps, ro, userns).unwrap();
+                        check_mount_propagation(P::None, privileged, caps, ro, userns).unwrap();
                     }
+                }
+                check_mount_propagation(P::HostToContainer, privileged, caps, false, false)
+                    .unwrap();
+                for (ro, userns, why) in [
+                    (true, false, "read-only"),
+                    (false, true, "hostUsers: false"),
+                ] {
+                    let e =
+                        check_mount_propagation(P::HostToContainer, privileged, caps, ro, userns)
+                            .unwrap_err();
+                    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+                    assert!(e.to_string().contains(why), "{e}");
                 }
             }
         }
-        check_mount_propagation(P::Bidirectional, all, false, false).unwrap();
-        check_mount_propagation(P::Bidirectional, Some(u64::MAX), false, false).unwrap();
-        for (caps, ro, userns, why) in [
-            (None, false, false, "privileged"),
-            (Some(0), false, false, "privileged"),
-            (some, false, false, "privileged"),
-            (all, true, false, "read-only"),
-            (all, false, true, "user-namespaced"),
+        check_mount_propagation(P::Bidirectional, true, all, false, false).unwrap();
+        check_mount_propagation(P::Bidirectional, true, Some(u64::MAX), false, false).unwrap();
+        for (privileged, caps, ro, userns, why) in [
+            // Every capability without the explicit flag is not privileged.
+            (false, all, false, false, "privileged"),
+            (false, Some(u64::MAX), false, false, "privileged"),
+            (true, None, false, false, "privileged"),
+            (true, Some(0), false, false, "privileged"),
+            (true, some, false, false, "privileged"),
+            (true, all, true, false, "read-only"),
+            (true, all, false, true, "hostUsers: false"),
         ] {
-            let e = check_mount_propagation(P::Bidirectional, caps, ro, userns).unwrap_err();
+            let e = check_mount_propagation(P::Bidirectional, privileged, caps, ro, userns)
+                .unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
             assert!(e.to_string().contains(why), "{e}");
         }
         let dir = scratch("authz");
         let mut spec = LaunchSpec {
-            caps: some,
+            caps: all,
+            privileged: false,
             mounts: vec![LaunchMount {
                 read_only: false,
                 propagation: P::Bidirectional,
@@ -5810,8 +5930,13 @@ mod tests {
         };
         let e = check_launch_propagation(&spec).unwrap_err();
         assert!(e.to_string().contains("/mnt/x"), "{e}");
+        spec.privileged = true;
+        spec.caps = some;
+        assert!(check_launch_propagation(&spec).is_err());
         spec.caps = all;
         check_launch_propagation(&spec).unwrap();
+        // The explicit flag survives the rt -> launcher CLI.
+        assert_eq!(LaunchSpec::parse(spec.to_args()).unwrap(), spec);
         spec.userns = Some(crate::api::UserNsMapping {
             host_start: 1 << 16,
             length: 1 << 16,
@@ -5848,21 +5973,20 @@ mod tests {
         let shared = t(Some(7), None);
         let shared_slave = t(Some(7), Some(1));
         let slave = t(None, Some(3));
-        // Source preconditions (containerd `ensureShared` /
-        // `ensureSharedOrSlave`).
+        // Source preconditions: both propagating modes need a `shared:`
+        // source (a slave-only source would not forward mounts made on the
+        // source mount itself).
         for src in [private, shared, slave, shared_slave] {
             check_propagation_source(P::None, src).unwrap();
         }
-        for src in [shared, slave, shared_slave] {
-            check_propagation_source(P::HostToContainer, src).unwrap();
-        }
-        assert!(check_propagation_source(P::HostToContainer, private).is_err());
-        for src in [shared, shared_slave] {
-            check_propagation_source(P::Bidirectional, src).unwrap();
-        }
-        for src in [private, slave] {
-            let e = check_propagation_source(P::Bidirectional, src).unwrap_err();
-            assert!(e.to_string().contains("shared"), "{e}");
+        for p in [P::HostToContainer, P::Bidirectional] {
+            for src in [shared, shared_slave] {
+                check_propagation_source(p, src).unwrap();
+            }
+            for src in [private, slave] {
+                let e = check_propagation_source(p, src).unwrap_err();
+                assert!(e.to_string().contains("to be shared"), "{p:?}: {e}");
+            }
         }
         // `None`: never shared, never a slave.
         check_propagation_tags(P::None, shared, private).unwrap();
@@ -5872,7 +5996,7 @@ mod tests {
         // `HostToContainer`: a slave of the source's group, never shared.
         check_propagation_tags(P::HostToContainer, shared, t(None, Some(7))).unwrap();
         check_propagation_tags(P::HostToContainer, shared_slave, t(None, Some(7))).unwrap();
-        check_propagation_tags(P::HostToContainer, slave, t(None, Some(3))).unwrap();
+        assert!(check_propagation_tags(P::HostToContainer, slave, t(None, Some(3))).is_err());
         for bad in [
             private,
             t(Some(7), None),
@@ -5889,6 +6013,16 @@ mod tests {
             assert!(check_propagation_tags(P::Bidirectional, shared, bad).is_err());
         }
         assert!(check_propagation_tags(P::Bidirectional, private, private).is_err());
+        // Attach parents: never a shared mount (a `Bidirectional` volume);
+        // a private or slave parent is fine.
+        for ok in [private, slave, t(None, Some(7))] {
+            check_parent_tags(ok).unwrap();
+        }
+        for bad in [shared, shared_slave] {
+            let e = check_parent_tags(bad).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            assert!(e.to_string().contains("shared mount"), "{e}");
+        }
     }
 
     /// Privileged: the detached-clone sequence (`open_tree` in the source's
@@ -5897,7 +6031,9 @@ mod tests {
     /// shared source mount, proven from `mountinfo` and by real mount
     /// events: `Bidirectional` stays a peer (both directions), `HostToContainer`
     /// becomes a slave (host → bind only), `None` is private (neither). A
-    /// private source is refused for `Bidirectional` / `HostToContainer`.
+    /// private source is refused for `Bidirectional` / `HostToContainer`, and
+    /// no bind is ever attached beneath the `Bidirectional` one (directly or
+    /// through a symlink): it would land in the host source tree.
     #[test]
     fn volume_bind_propagation_modes_follow_the_source_peer_group() {
         use rk_mount::MountPropagation as P;
@@ -5956,18 +6092,21 @@ mod tests {
             mount("/h2c", P::HostToContainer),
             mount("/none", P::None),
         ];
+        // Writable binds: the container side mounts tmpfs below them.
+        assert!(mounts.iter().all(|m| !m.read_only));
         let mi = open_trusted_mountinfo().unwrap();
         let info = read_trusted_mountinfo(&mi).unwrap();
         let src_fd = rustix::fs::open(&vol, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
         let src = source_peer_tags(src_fd.as_fd(), &info).unwrap();
         let group = src.shared.expect("source is shared");
-        let mut staged = prepare_bind_mounts(Some(&pin), &mounts, None).unwrap();
+        let mut staged = prepare_bind_mounts(Some(&pin), &mounts, None, &[]).unwrap();
         for s in staged.iter().flatten().take(2) {
             assert_eq!(s.source, src);
         }
         let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
         let applied = apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi).unwrap();
         assert_eq!(applied.len(), 3);
+        assert!(applied.iter().all(|a| !a.read_only));
         let info = read_trusted_mountinfo(&mi).unwrap();
         let tags_of = |dst: &str| {
             let i = mounts
@@ -6003,6 +6142,29 @@ mod tests {
         assert!(!rootfs.join("none/from-bidi/marker").exists());
         assert!(rootfs.join("h2c/from-bidi/marker").is_file());
 
+        // A later bind beneath the `Bidirectional` one — lexically or via an
+        // in-root symlink — is refused before `move_mount`: it would be
+        // published into the host source (`vol`).
+        std::os::unix::fs::symlink("/bidi", rootfs.join("link")).unwrap();
+        for (dst, p) in [
+            ("/bidi/nested", P::None),
+            ("/bidi/nested-h2c", P::HostToContainer),
+            ("/link/via-symlink", P::None),
+        ] {
+            let child = [mount(dst, p)];
+            let mut st = prepare_bind_mounts(Some(&pin), &child, None, &[]).unwrap();
+            let e = apply_bind_mounts(rootfd.as_fd(), &child, &mut st, None, &mi).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{dst}: {e}");
+            assert!(e.to_string().contains("shared mount"), "{dst}: {e}");
+        }
+        let info = read_trusted_mountinfo(&mi).unwrap();
+        let vol_s = vol.to_string_lossy().into_owned();
+        assert!(
+            !info.lines().any(|l| l.contains(&format!("{vol_s}/nested"))
+                || l.contains(&format!("{vol_s}/via-symlink"))),
+            "nothing reached the host source"
+        );
+
         // A private source fails closed for both propagating modes.
         let private_vol = base.0.join("private/vol");
         std::fs::create_dir_all(&private_vol).unwrap();
@@ -6014,7 +6176,7 @@ mod tests {
                 propagation: p,
                 ..lm(&private_vol, "")
             }];
-            let e = prepare_bind_mounts(Some(&ppin), &m, None).unwrap_err();
+            let e = prepare_bind_mounts(Some(&ppin), &m, None, &[]).unwrap_err();
             assert!(e.to_string().contains("source mount to be"), "{p:?}: {e}");
         }
     }
@@ -6501,7 +6663,11 @@ mod tests {
 
     #[test]
     fn prepare_bind_mounts_checks_vroot_and_build_mounts_checks_rootfs() {
-        assert!(prepare_bind_mounts(None, &[], None).unwrap().is_empty());
+        assert!(
+            prepare_bind_mounts(None, &[], None, &[])
+                .unwrap()
+                .is_empty()
+        );
         let m = LaunchMount {
             source_root: PathBuf::from("/v/pods/u1/volumes/v"),
             sub_path: String::new(),
@@ -6512,7 +6678,7 @@ mod tests {
             host_path: false,
             propagation: Default::default(),
         };
-        let e = prepare_bind_mounts(None, std::slice::from_ref(&m), None).unwrap_err();
+        let e = prepare_bind_mounts(None, std::slice::from_ref(&m), None, &[]).unwrap_err();
         assert!(e.to_string().contains("--volume-root"), "{e}");
         let spec = LaunchSpec {
             mounts: vec![m],
@@ -6521,13 +6687,16 @@ mod tests {
         let e = build_mounts(&spec, None, None, None).unwrap_err();
         assert!(e.to_string().contains("mounts require a rootfs"), "{e}");
 
-        // hostPath mount opens outside --volume-root when root_identity matches,
-        // and rejects mismatched identity or symlink escapes in sub_path.
-        let base = scratch("hostpath-open");
+        // hostPath mount opens outside --volume-root only below a daemon
+        // `--allow-host-path` (lexically and as actually resolved) when
+        // root_identity matches, and rejects mismatched identity or symlink
+        // escapes in sub_path.
+        let base = std::fs::canonicalize(scratch("hostpath-open")).unwrap();
         let dir = base.join("hp");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("ok.txt"), b"hi").unwrap();
         std::os::unix::fs::symlink("/etc", dir.join("escape")).unwrap();
+        let allow = [base.clone()];
         let mut hm = LaunchMount {
             source_root: dir.clone(),
             sub_path: "ok.txt".to_owned(),
@@ -6538,16 +6707,38 @@ mod tests {
             host_path: true,
             propagation: Default::default(),
         };
-        open_host_path_mount_source(&hm).expect("valid hostPath sub_path");
+        open_host_path_mount_source(&hm, &allow).expect("valid hostPath sub_path");
+        // B3: no daemon authorization, or another prefix: refused.
+        for other in [&[][..], &[PathBuf::from("/nonexistent-prefix")][..]] {
+            let e = open_host_path_mount_source(&hm, other).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        }
+        // Never through `open_mount_source` (the `--volume-root` path).
+        let vpin = PinnedVolumeRoot::pin(&base).unwrap();
+        assert!(open_mount_source(&vpin, &hm).is_err());
+        // A symlink inside the allowed prefix cannot redirect the source
+        // outside it (the opened inode's real path is checked too).
+        std::os::unix::fs::symlink("/etc", base.join("to-etc")).unwrap();
+        let redirected = LaunchMount {
+            source_root: base.join("to-etc"),
+            sub_path: String::new(),
+            root_identity: Some(ident(Path::new("/etc"))),
+            ..hm.clone()
+        };
+        let e = open_host_path_mount_source(&redirected, &allow).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().contains("resolves to"), "{e}");
         hm.sub_path = "escape/hosts".to_owned();
-        assert!(open_host_path_mount_source(&hm).is_err());
+        assert!(open_host_path_mount_source(&hm, &allow).is_err());
         hm.sub_path.clear();
         hm.root_identity = Some((0, 0));
-        assert!(open_host_path_mount_source(&hm).is_err());
-        // LaunchSpec CLI roundtrip preserves --host-network and host-path mount flag.
+        assert!(open_host_path_mount_source(&hm, &allow).is_err());
+        // LaunchSpec CLI roundtrip preserves --host-network, the host-path
+        // mount flag and the daemon's --allow-host-path prefixes.
         let round = LaunchSpec {
             host_network: true,
             mounts: vec![hm],
+            allow_host_paths: vec![base.clone(), PathBuf::from("/srv")],
             ..LaunchSpec::default()
         };
         assert_eq!(LaunchSpec::parse(round.to_args()).unwrap(), round);

@@ -333,8 +333,10 @@ pub struct Mount {
     /// kubelet's `--volume-root`, verified by its pinned `root` identity).
     pub is_host_path: bool,
     /// `volumeMounts[].mountPropagation`, already validated by
-    /// [`crate::volumes::validate_mount_propagation`] (`Bidirectional` only
-    /// for a privileged, writable mount of a pod without `hostUsers: false`).
+    /// [`crate::volumes::validate_mount_propagation`]
+    /// ([`MountPropagation::authorize`]: `Bidirectional` only for a
+    /// privileged container; any propagating mode only on a writable mount
+    /// of a pod without `hostUsers: false`).
     /// A propagating mount is never staged ([`Self::stage_host_path`]
     /// refuses it): runtimes clone it from the pinned source itself.
     pub propagation: MountPropagation,

@@ -101,6 +101,16 @@
 //! ([`Mount::stage_host_path`], `open_tree` + `move_mount`) for the
 //! lifetime of the container, and that staged path is handed over instead.
 //!
+//! Exception — propagating `hostPath` (`mountPropagation: HostToContainer`
+//! / `Bidirectional`, e.g. a CSI node plugin's `plugins` / `pods` dirs): a
+//! staged clone is `rprivate`, so it can never be staged. It is handed over
+//! directly by its host path when (1) holds, the CRI runtime itself
+//! resolves that path to the pinned inode
+//! ([`crate::visibility::verify_staged_entry`]), and both proofs hold again
+//! right before `StartContainer` ([`reverify_handed_mount`]); (2) is not
+//! claimed for it. Any other propagating mount (CSI, `emptyDir` outside the
+//! private root) is refused.
+//!
 //! Staging hierarchy: `<owner>` is this backend's persistent identity
 //! ([`CriPodRuntime::owner_key`], a hash of its endpoint, remote handler
 //! and `RuntimeClass` handler), so one backend's cleanup can never detach
@@ -179,10 +189,12 @@ pub const LABEL_RUNTIME_HANDLER: &str = "io.rustkube.runtime-handler";
 /// CRI `MountPropagation` of a kubelet mount (`PROPAGATION_PRIVATE` /
 /// `_HOST_TO_CONTAINER` / `_BIDIRECTIONAL`); the CRI runtime then checks the
 /// host source is shared (or a slave) itself, like containerd's
-/// `ensureShared` / `ensureSharedOrSlave`. Only a mount handed over by its
-/// own private kubelet path can propagate: a propagating mount that would
-/// need staging is refused (`Mount::stage_host_path` never stages one, so
-/// the mount fails closed instead of silently running `rprivate`).
+/// `ensureShared` / `ensureSharedOrSlave`. A propagating mount is never
+/// staged (`Mount::stage_host_path` refuses it: a staged clone is
+/// `rprivate`): it is handed over by its own kubelet-private path, or — a
+/// `hostPath` — directly by its verified host path
+/// ([`CriPodRuntime::handed_mounts`]); anything else fails closed instead of
+/// silently running `rprivate`.
 #[must_use]
 pub fn cri_propagation(p: rk_kubelet::runtime::MountPropagation) -> MountPropagation {
     match p {
@@ -762,8 +774,27 @@ fn digest_mismatch(cfg: &ContainerConfig, img: &Image) -> rk_kubelet::Error {
 
 /// A handed-over mount (its `host_path` the path the runtime receives) and
 /// the kubelet-owned root that path is proven private against
-/// (re-checked right before `StartContainer`).
+/// (re-checked right before `StartContainer`, [`reverify_handed_mount`]).
+/// An **empty** root marks a propagating `hostPath` handed over directly
+/// by its host path (re-proven symlink-free and identity-pinned with
+/// [`Mount::verify_host_path`]).
 pub type HandedMount = (Mount, PathBuf);
+
+/// Re-proves a [`HandedMount`] right before `StartContainer`: a private
+/// kubelet path ([`Mount::verify_private_host_path`] against its root), or —
+/// empty root — a directly handed propagating `hostPath`
+/// ([`Mount::verify_host_path`]: still symlink-free from `/` and still the
+/// pinned inode).
+///
+/// # Errors
+/// [`ErrorKind::Volume`] when the proof fails.
+pub fn reverify_handed_mount(m: &Mount, root: &Path) -> Result<()> {
+    if root.as_os_str().is_empty() {
+        m.verify_host_path()
+    } else {
+        m.verify_private_host_path(root)
+    }
+}
 
 /// [`PodRuntime`] over one CRI v1 endpoint (see the module docs).
 #[derive(Debug)]
@@ -1515,9 +1546,24 @@ impl CriPodRuntime {
     /// [`CriRuntimeConfig::staging_root`] (only when `visibility` proves the
     /// runtime sees staged mounts).
     ///
+    /// `mountPropagation` is re-authorized with the policy every layer
+    /// shares ([`rk_kubelet::runtime::MountPropagation::authorize`]:
+    /// `Bidirectional` only for a privileged container; any propagating mode
+    /// only on a writable mount of a sandbox without a user namespace —
+    /// `user_namespaced` is the sandbox's recorded `hostUsers: false`). A
+    /// propagating mount is never staged (a staged clone is `rprivate`): a
+    /// propagating `hostPath` that is not a kubelet-private path is handed
+    /// over **directly** by its host path, confined as tightly as a path
+    /// can be — [`Mount::verify_host_path`] (symlink-free from `/`, the
+    /// pinned inode), the CRI runtime itself resolving that path to the
+    /// pinned inode ([`crate::visibility::verify_staged_entry`]), and the
+    /// same proofs again right before `StartContainer`
+    /// ([`reverify_handed_mount`]).
+    ///
     /// # Errors
     /// [`ErrorKind::Unsupported`] for a `subPath` mount,
-    /// [`ErrorKind::Config`] for a relative host path,
+    /// [`ErrorKind::Config`] for a relative host path or an unauthorized
+    /// `mountPropagation`,
     /// [`ErrorKind::Volume`] for a host path that no longer names its
     /// pinned root ([`Mount::verify_host_path`]: unpinned, symlinked,
     /// replaced) or that must be staged and cannot be (visibly).
@@ -1525,6 +1571,7 @@ impl CriPodRuntime {
         &self,
         cfg: &ContainerConfig,
         visibility: &StagingVisibility,
+        user_namespaced: bool,
     ) -> Result<(Vec<CriMount>, Vec<HandedMount>)> {
         let mut mounts = Vec::with_capacity(cfg.mounts.len());
         let mut pins = Vec::with_capacity(cfg.mounts.len());
@@ -1545,16 +1592,18 @@ impl CriPodRuntime {
                     format!("volume host path {:?} is not absolute", m.host_path),
                 ));
             }
-            if m.propagation == rk_kubelet::runtime::MountPropagation::Bidirectional
-                && (!cfg.security.privileged || m.read_only)
+            // Defense-in-depth re-check of the kubelet's gate
+            // (`validate_mount_propagation`), with the sandbox's own
+            // `hostUsers: false`.
+            if let Err(why) =
+                m.propagation
+                    .authorize(cfg.security.privileged, m.read_only, user_namespaced)
             {
-                // Defense-in-depth re-check of the kubelet's gate
-                // (`validate_mount_propagation`): `rshared` lets container
-                // mounts reach the host, so only privileged writable binds.
                 return Err(kerr(
                     ErrorKind::Config,
                     format!(
-                        "mountPropagation Bidirectional for {:?} requires a privileged container and a writable mount",
+                        "mountPropagation {} for {:?} {why}",
+                        m.propagation.as_str(),
                         m.container_path
                     ),
                 ));
@@ -1572,8 +1621,16 @@ impl CriPodRuntime {
                     ),
                 ))
             };
+            let propagating = m.propagation != rk_kubelet::runtime::MountPropagation::None;
             let pin = match direct {
                 Ok(()) => (m.clone(), self.cfg.private_root.clone()),
+                // A propagating `hostPath` cannot be staged (`rprivate`
+                // clone): handed over directly, proven above and in the
+                // runtime's own view here (empty root: see `HandedMount`).
+                Err(_) if propagating && m.is_host_path => {
+                    self.verify_direct_host_path(m, visibility)?;
+                    (m.clone(), PathBuf::new())
+                }
                 // Never handed over by path: the pinned inode, staged.
                 Err(why) => {
                     let staged = self
@@ -1601,6 +1658,33 @@ impl CriPodRuntime {
             pins.push(pin);
         }
         Ok((mounts, pins))
+    }
+
+    /// The CRI runtime (the socket's `SO_PEERCRED` peer, from `visibility`)
+    /// must itself resolve the propagating `hostPath` `m`'s host path to
+    /// the pinned inode ([`crate::visibility::verify_staged_entry`]);
+    /// unproven fails closed.
+    fn verify_direct_host_path(&self, m: &Mount, visibility: &StagingVisibility) -> Result<()> {
+        let refuse = |why: String| {
+            kerr(
+                ErrorKind::Volume,
+                format!(
+                    "mountPropagation {} hostPath {:?} cannot be handed to the CRI runtime: {why}",
+                    m.propagation.as_str(),
+                    m.host_path
+                ),
+            )
+        };
+        let pid = match visibility {
+            StagingVisibility::SameNamespace { pid }
+            | StagingVisibility::Propagated { pid, .. } => *pid,
+            StagingVisibility::Unproven(why) => return Err(refuse(why.clone())),
+        };
+        let pinned = m
+            .pinned_id()
+            .ok_or_else(|| refuse("the pinned volume root cannot be identified".to_owned()))?;
+        crate::visibility::verify_staged_entry(self.probe.as_ref(), pid, &m.host_path, pinned)
+            .map_err(refuse)
     }
 
     /// Detaches this backend's staged mounts of `pod_uid` (of its
@@ -1955,7 +2039,9 @@ impl CriPodRuntime {
             StagingVisibility::Unproven("no staged mount was expected".to_owned())
         };
         let created = async {
-            let (mounts, pins) = self.handed_mounts(cfg, &visibility)?;
+            let user_namespaced =
+                sandbox_cfg.user_namespace.is_some() || sandbox_cfg.user_namespace_required;
+            let (mounts, pins) = self.handed_mounts(cfg, &visibility, user_namespaced)?;
             let req = self.container_request(cfg, &sb, &image_id, mounts)?;
             let cri = self.client.create_container(req).await?;
             Ok::<_, rk_kubelet::Error>((cri, pins))
@@ -1985,7 +2071,7 @@ impl CriPodRuntime {
             Some(pins) => {
                 let failed = pins
                     .iter()
-                    .find_map(|(m, root)| m.verify_private_host_path(root).err());
+                    .find_map(|(m, root)| reverify_handed_mount(m, root).err());
                 if let Some(e) = failed {
                     let _gone = self.client.remove_container(&cri).await.is_err();
                     let pod = lock(&self.ids).remove(id).map(|(_, uid)| uid);

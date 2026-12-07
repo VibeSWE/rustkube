@@ -1037,38 +1037,31 @@ pub fn mount_spec(m: &Mount) -> Result<MountSpec> {
 
 /// Defense-in-depth re-check of the kubelet's `mountPropagation` gate
 /// ([`rk_kubelet::volumes::validate_mount_propagation`]) right where the
-/// runtime request is built: `Bidirectional` (`rshared`: mounts made in the
-/// container propagate into the host) is only ever forwarded for a
-/// `privileged` container and a writable mount. `rustkube-rt` checks the
-/// same again (plus `hostUsers: false`) at create and in the launcher.
+/// runtime request is built, with the same shared policy
+/// ([`rk_mount::MountPropagation::authorize`]): `Bidirectional` (`rshared`:
+/// mounts made in the container propagate into the host) only for a
+/// `privileged` container, and any propagating mode only on a writable
+/// mount. The pod's user namespace (`hostUsers: false`) is owned by
+/// `rustkube-rt`'s sandbox, which applies the full policy (including that
+/// half) at create, at start and in the launcher; the explicit
+/// [`ContainerSpec::privileged`] flag carries this authorization there.
 ///
 /// # Errors
-/// [`ErrorKind::Config`] for an unauthorized `Bidirectional` mount.
+/// [`ErrorKind::Config`] for an unauthorized propagating mount.
 pub fn check_mount_propagation(m: &Mount, privileged: bool) -> Result<()> {
-    if m.propagation != rk_mount::MountPropagation::Bidirectional {
-        return Ok(());
-    }
-    if !privileged {
-        return Err(err(
-            ErrorKind::Config,
-            "mountPropagation",
-            &format!(
-                "Bidirectional mount at {:?} is available only to privileged containers",
-                m.container_path
-            ),
-        ));
-    }
-    if m.read_only {
-        return Err(err(
-            ErrorKind::Config,
-            "mountPropagation",
-            &format!(
-                "Bidirectional mount at {:?} is not allowed on a read-only mount",
-                m.container_path
-            ),
-        ));
-    }
-    Ok(())
+    m.propagation
+        .authorize(privileged, m.read_only, false)
+        .map_err(|why| {
+            err(
+                ErrorKind::Config,
+                "mountPropagation",
+                &format!(
+                    "{} mount at {:?} {why}",
+                    m.propagation.as_str(),
+                    m.container_path
+                ),
+            )
+        })
 }
 
 /// Per-pod directory (beneath `<volume_root>/<pod-uid>/`) holding the
@@ -1311,6 +1304,10 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         cpu_shares: cfg.resources.cpu_shares,
         pid_target,
         seccomp_profile,
+        // Explicit privilege authorization (`securityContext.privileged`),
+        // never inferred from the capability mask: `rustkube-rt` requires
+        // it for a `Bidirectional` mount.
+        privileged: s.privileged,
     })
 }
 
@@ -3366,15 +3363,25 @@ mod tests {
             );
         }
         let mut cfg = container_cfg();
-        for p in [P::None, P::HostToContainer] {
-            for privileged in [false, true] {
-                for ro in [false, true] {
-                    cfg.security.privileged = privileged;
-                    cfg.mounts = vec![mount(p, ro)];
-                    let spec = container_spec(&cfg).expect("spec");
-                    assert_eq!(spec.mounts.first().map(|m| m.propagation), Some(p));
-                }
+        for privileged in [false, true] {
+            cfg.security.privileged = privileged;
+            for ro in [false, true] {
+                cfg.mounts = vec![mount(P::None, ro)];
+                let spec = container_spec(&cfg).expect("spec");
+                assert_eq!(spec.mounts.first().map(|m| m.propagation), Some(P::None));
+                assert_eq!(spec.privileged, privileged);
             }
+            cfg.mounts = vec![mount(P::HostToContainer, false)];
+            let spec = container_spec(&cfg).expect("spec");
+            assert_eq!(
+                spec.mounts.first().map(|m| m.propagation),
+                Some(P::HostToContainer)
+            );
+            // Submounts propagated in later would not be read-only.
+            cfg.mounts = vec![mount(P::HostToContainer, true)];
+            let e = container_spec(&cfg).expect_err("read-only HostToContainer");
+            assert_eq!(e.kind(), ErrorKind::Config);
+            assert!(e.detail().contains("read-only"), "{}", e.detail());
         }
         cfg.security.privileged = false;
         cfg.mounts = vec![mount(P::Bidirectional, false)];
@@ -3401,6 +3408,10 @@ mod tests {
             Some(P::Bidirectional)
         );
         assert_eq!(spec.capabilities, CAP_ALL);
+        assert!(
+            spec.privileged,
+            "explicit privilege authorization reaches rt"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

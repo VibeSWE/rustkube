@@ -375,6 +375,14 @@ pub fn anchor_argv(
         // `kubelet_config`): the only tree bind-mount sources may come from.
         "--volume-root".into(),
         disp(&config.data_dir.join("kubelet").join("pods")),
+        // B3 `hostPath` authorization owned by the daemon (never by the
+        // caller's `host_path` bit): only the kubelet root (`<data-dir>/
+        // kubelet`), where the propagating `hostPath` volumes a CSI node
+        // plugin needs live (`plugins`, `pods`, `csi`); every other
+        // `hostPath` is staged beneath `--volume-root` by
+        // `rustkube-kubelet-rt` and never reaches rt as `host_path`.
+        "--allow-host-path".into(),
+        disp(&config.data_dir.join("kubelet")),
         "--cgroup-parent".into(),
         disp(cgroup_parent),
     ])
@@ -2617,6 +2625,8 @@ mod tests {
                 "/var/lib/rk/logs",
                 "--volume-root",
                 "/var/lib/rk/kubelet/pods",
+                "--allow-host-path",
+                "/var/lib/rk/kubelet",
                 "--cgroup-parent",
                 "/sys/fs/cgroup/rk/rk-managed-1-00",
             ]

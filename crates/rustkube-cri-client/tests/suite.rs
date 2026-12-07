@@ -2650,6 +2650,88 @@ async fn host_path_volumes_never_take_the_direct_path() {
     srv.stop().await;
 }
 
+/// A propagating `hostPath` (a CSI node plugin's `plugins` / `pods` dirs)
+/// can never be staged (a staged clone is `rprivate`): with an authorized
+/// `mountPropagation` (the policy every layer shares) it is handed over
+/// **directly** by its verified host path with the CRI propagation, proven
+/// in the runtime's own view and again before `StartContainer`; an
+/// unauthorized one is refused before `CreateContainer`.
+#[tokio::test]
+async fn propagating_host_paths_are_handed_directly_when_authorized() {
+    use rk_kubelet::runtime::MountPropagation as P;
+    let mut srv = MockServer::start("prophp").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    // The sandbox of a pod with a privileged container is privileged.
+    rt.create_sandbox(&SandboxConfig {
+        privileged: true,
+        ..sandbox("u", rt.handler())
+    })
+    .await
+    .expect("sandbox");
+    let mk = |name: &str, p: P, privileged: bool, ro: bool| {
+        let mut c = container("u", name, logs.path());
+        c.security.privileged = privileged;
+        if let Some(m) = c.mounts.first_mut() {
+            m.kubelet_managed = false;
+            m.is_host_path = true;
+            m.read_only = ro;
+            m.propagation = p;
+        }
+        c
+    };
+    for (name, p, privileged, ro, why) in [
+        ("unpriv", P::Bidirectional, false, false, "privileged"),
+        ("bidiro", P::Bidirectional, true, true, "read-only"),
+        ("h2cro", P::HostToContainer, false, true, "read-only"),
+    ] {
+        let e = rt
+            .create_container(&mk(name, p, privileged, ro))
+            .await
+            .expect_err(name);
+        assert_eq!(e.kind(), ErrorKind::Config, "{name}: {e}");
+        assert!(e.detail().contains(why), "{name}: {e}");
+    }
+    assert_eq!(
+        srv.mock.count("CreateContainer"),
+        0,
+        "refused before create"
+    );
+    for (i, (name, p, privileged)) in [
+        ("bidi", P::Bidirectional, true),
+        ("h2c", P::HostToContainer, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let c = mk(name, p, privileged, false);
+        rt.create_container(&c).await.expect(name);
+        let m = srv
+            .mock
+            .st()
+            .create_requests
+            .get(i)
+            .and_then(|r| r.config.as_ref()?.mounts.first().cloned())
+            .expect("mount");
+        assert_eq!(
+            PathBuf::from(&m.host_path),
+            volume_dir(logs.path(), "u", name),
+            "{name}: handed over directly, never staged"
+        );
+        assert_eq!(
+            m.propagation,
+            rustkube_cri_client::runtime::cri_propagation(p) as i32,
+            "{name}"
+        );
+        rt.start_container(&c.id)
+            .await
+            .expect("start re-proves the host path");
+    }
+    rt.remove_sandbox("u").await.expect("remove sandbox");
+    srv.stop().await;
+}
+
 /// Astra R3 P1-7: staging cleanup (run before every container create and
 /// on removal) and setup are anchored at verified directory descriptors: a
 /// symlink planted in a pre-existing staging hierarchy (pod level, or the
