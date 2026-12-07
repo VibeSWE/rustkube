@@ -94,15 +94,15 @@ pub fn reject_if_non_v1(key: &str, resource: &str, raw: &[u8]) -> Result<(), Str
             return Err(format!(
                 "DRA key `{key}` is stored as `{av}` (only `{API_VERSION_V1}` is accepted); \
                  stock Kubernetes v1.37 pins DeviceTaintRule storage to v1beta2, so `kubectl replace` \
-                 cannot rewrite it in-place — delete and recreate DeviceTaintRules after upgrade, \
-                 or export via `kubectl get devicetaintrules -o json` (v1) and import offline"
+                 cannot rewrite it in-place — delete and recreate DeviceTaintRules after cutover, \
+                 or migrate them on a source that stores v1"
             ));
         }
         return Err(format!(
             "DRA key `{key}` is stored as `{av}` (only `{API_VERSION_V1}` is accepted); \
              rewrite DRA objects to storage version v1 on the source cluster \
              (e.g. `kubectl get {resource} -A -o json | kubectl replace -f -`, or storage-version-migrator) \
-             and re-take the snapshot, or export via v1 and import offline"
+             and re-take the etcd snapshot"
         ));
     }
     Ok(())

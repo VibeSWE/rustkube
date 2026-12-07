@@ -44,6 +44,7 @@ rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
 # `ctl pods|ps|logs|exec`: the rt API client + CRI log parser (no protocol copy).
 rustkube-rt.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "sync", "time"] }
 zeroize = "1"

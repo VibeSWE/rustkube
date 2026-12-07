@@ -2009,6 +2009,19 @@ fn dra_beta_and_alpha_envelopes_fail_closed_with_actionable_error() {
         assert_import_rejected_no_store(&root, label, &h, &[key, version, hint]);
     }
 
+    let (code, v, _) = import(&[s(&root.join("pb-v1beta2.db")), "--precheck"]);
+    assert_eq!(code, 6, "{v}");
+    let dtr_reason = v["rejects"][0]["reason"].as_str().unwrap_or("");
+    assert!(
+        dtr_reason.contains("delete and recreate DeviceTaintRules after cutover")
+            && dtr_reason.contains("migrate them on a source that stores v1"),
+        "expected updated DeviceTaintRule cutover route, got: {dtr_reason}"
+    );
+    assert!(
+        !dtr_reason.contains("export via") && !dtr_reason.contains("import offline"),
+        "DeviceTaintRule hint must not suggest JSON export or offline bundle import: {dtr_reason}"
+    );
+
     // JSON bundle carrying any DRA object fails closed as a mandatory reject
     // directing operators to import DRA objects from an etcd snapshot.
     let bundle = json!({
@@ -2372,7 +2385,7 @@ fn migrate_precheck_reports_rejects_skips_and_counts_without_writing() {
     );
 }
 
-fn assert_bundle_mandatory_reject(root: &Path, label: &str, body: &[u8]) {
+fn assert_bundle_mandatory_reject(root: &Path, label: &str, body: &[u8], expected_reason: &str) {
     let f = write_fixture(root, &format!("{label}.json"), body);
     let dd = root.join(format!("data-{label}"));
     let (code, v, _) = import(&[s(&f), "--format", "bundle", "--data-dir", s(&dd)]);
@@ -2382,43 +2395,70 @@ fn assert_bundle_mandatory_reject(root: &Path, label: &str, body: &[u8]) {
         v["rejects"][0]["reason"]
             .as_str()
             .unwrap_or("")
-            .contains(rustkube::migrate::bundle::DRA_BUNDLE_REJECT),
-        "{label}: {v}"
+            .contains(expected_reason),
+        "{label}: expected `{expected_reason}` in {v}"
     );
     assert!(!dd.join("store").exists(), "{label}: no store may exist");
 }
 
-/// R5 item 1 (closes R4-1, R4-2, R4-3): DRA items (big-int, 130-deep v1,
-/// 130-deep v1beta2, duplicate structural fields) in JSON bundles are mandatory
-/// rejects (exit 6, no checkpoint); invalid UTF-8 fails with exit 3 (`Corrupt`);
-/// and a singular CRD/CR named `ShoppingList` with `"items": []` imports and
-/// serves `GET` via `SingleNodeServer`.
+/// R5 item 1 + R6 item 1 (R4-1, R4-2, R4-3): DRA items (big-int, 130-deep v1,
+/// 130-deep v1beta2) and duplicate JSON object keys at any nesting level
+/// (including `"items":[D],"items":[C]`) in JSON bundles are mandatory rejects
+/// (exit 6, no checkpoint, even with `--skip-rejects` and `--precheck`);
+/// invalid UTF-8 fails with exit 3 (`Corrupt`); and a singular CRD/CR named
+/// `ShoppingList` with `"items": []` imports and serves `GET`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dra_bundle_cases_are_mandatory_rejects_and_bundle_reader_handles_shoppinglist_and_utf8() {
     let root = test_dir("import-dra-bundle-r5");
     let deep130 = deep_nested_json(130);
+    let dra_msg = rustkube::migrate::bundle::DRA_BUNDLE_REJECT;
 
     // 1. Big-int v1, 130-deep v1, and 130-deep v1beta2 DRA bundles -> exit 6, mandatory, no store.
     let big_int_bundle = format!(
         r#"{{"apiVersion":"v1","kind":"List","items":[{{"apiVersion":"resource.k8s.io/v1","kind":"DeviceClass","metadata":{{"name":"gpu-big.example.com","uid":"30000000-0000-4000-8000-000000000001","resourceVersion":"11"}},"spec":{{"config":[{{"opaque":{{"driver":"gpu.example.com","parameters":{{"serial":{BIG_INT_LITERAL}}}}}}}]}}}}]}}"#
     );
-    assert_bundle_mandatory_reject(&root, "big-int-v1", big_int_bundle.as_bytes());
+    assert_bundle_mandatory_reject(&root, "big-int-v1", big_int_bundle.as_bytes(), dra_msg);
 
     let deep_v1_bundle = format!(
         r#"{{"apiVersion":"v1","kind":"List","items":[{{"apiVersion":"resource.k8s.io/v1","kind":"DeviceClass","metadata":{{"name":"gpu-deep.example.com","uid":"30000000-0000-4000-8000-000000000002"}},"spec":{{"config":[{{"opaque":{{"driver":"gpu.example.com","parameters":{deep130}}}}}]}}}}]}}"#
     );
-    assert_bundle_mandatory_reject(&root, "deep-v1", deep_v1_bundle.as_bytes());
+    assert_bundle_mandatory_reject(&root, "deep-v1", deep_v1_bundle.as_bytes(), dra_msg);
 
     let deep_beta_bundle = format!(
         r#"{{"apiVersion":"v1","kind":"List","items":[{{"apiVersion":"resource.k8s.io/v1beta2","kind":"DeviceClass","metadata":{{"name":"gpu-deep-beta.example.com","uid":"30000000-0000-4000-8000-000000000003"}},"spec":{{"config":[{{"opaque":{{"driver":"gpu.example.com","parameters":{deep130}}}}}]}}}}]}}"#
     );
-    assert_bundle_mandatory_reject(&root, "deep-beta", deep_beta_bundle.as_bytes());
+    assert_bundle_mandatory_reject(&root, "deep-beta", deep_beta_bundle.as_bytes(), dra_msg);
 
-    // 2. Duplicate structural fields on DRA bundle (`"items":[],"items":[D]` & dup resourceVersion).
+    // 2. R4-2: Duplicate object keys at any nesting level, including `"items":[D],"items":[C]`.
     let dup_dc = r#"{"apiVersion":"resource.k8s.io/v1","kind":"DeviceClass","metadata":{"name":"gpu","uid":"u","resourceVersion":"11","resourceVersion":"12"},"spec":{}}"#;
-    assert_bundle_mandatory_reject(&root, "dup-rv", dup_dc.as_bytes());
-    let dup_list = format!(r#"{{"apiVersion":"v1","kind":"List","items":[],"items":[{dup_dc}]}}"#);
-    assert_bundle_mandatory_reject(&root, "dup-items", dup_list.as_bytes());
+    let valid_cm = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"namespace":"default","name":"c","uid":"30000000-0000-4000-8000-000000000008"},"data":{"k":"v"}}"#;
+    assert_bundle_mandatory_reject(
+        &root,
+        "dup-rv",
+        dup_dc.as_bytes(),
+        "duplicate JSON object key",
+    );
+    let dup_list_dc_first =
+        format!(r#"{{"apiVersion":"v1","kind":"List","items":[{dup_dc}],"items":[{valid_cm}]}}"#);
+    let f_dup = write_fixture(
+        &root,
+        "dup-items-dc-first.json",
+        dup_list_dc_first.as_bytes(),
+    );
+    for (suffix, extra) in [
+        ("plain", &[][..]),
+        ("skip", &["--skip-rejects"][..]),
+        ("precheck", &["--precheck"][..]),
+        ("precheck-skip", &["--precheck", "--skip-rejects"][..]),
+    ] {
+        let dd = root.join(format!("data-dup-{suffix}"));
+        let mut args = vec![s(&f_dup), "--format", "bundle", "--data-dir", s(&dd)];
+        args.extend_from_slice(extra);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 6, "dup-items {suffix} must exit 6: {v}");
+        assert_eq!(v["rejects"][0]["mandatory"], true, "{suffix}: {v}");
+        assert!(!dd.exists(), "dup-items {suffix}: no target dir/store");
+    }
 
     // 3. Invalid UTF-8 byte 0xFF inside a ConfigMap string -> exit 3 (Corrupt), no store.
     let mut bad_utf8 = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"namespace":"default","name":"c","uid":"30000000-0000-4000-8000-000000000009"},"data":{"x":""#.to_vec();
@@ -2617,6 +2657,7 @@ fn events_group_crd_and_apiservice_events() -> (Vec<Ev>, Vec<u8>) {
         "metadata": {
             "name": "v1alpha1.widgets.example.com",
             "uid": "40000000-0000-4000-8000-000000000003",
+            "labels": {"kube-aggregator.kubernetes.io/automanaged": "onstart"},
             "creationTimestamp": "2026-01-02T03:04:05Z"
         },
         "spec": {
@@ -2651,6 +2692,7 @@ fn events_group_crd_and_apiservice_events() -> (Vec<Ev>, Vec<u8>) {
         "metadata": {
             "name": "v1.local.example.com",
             "uid": "40000000-0000-4000-8000-000000000005",
+            "labels": {"kube-aggregator.kubernetes.io/automanaged": "false"},
             "annotations": {"example.com/owner": "platform-team"},
             "creationTimestamp": "2026-01-02T03:04:05Z"
         },
@@ -3000,4 +3042,126 @@ async fn leased_cr_and_crd_skip_and_foreign_default_kubernetes_slice_survives() 
     assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
     assert_eq!(p.report.skipped.len(), 1, "{:?}", p.report.skipped);
     assert_eq!(p.report.builtin_objects, 0);
+}
+
+/// R6 item 3 (R4-6 upstream cutover case): an upstream-shaped
+/// `default/kubernetes` EndpointSlice (only `kubernetes.io/service-name=kubernetes`,
+/// no `managed-by` label, source address `192.0.2.10`) is skipped on import so
+/// destination bootstrap recreates it advertising ONLY the destination API
+/// address (`192.0.2.20`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upstream_default_kubernetes_slice_is_skipped_and_recreated_with_destination_ip() {
+    let root = test_dir("import-upstream-k8s-slice");
+    let upstream_slice = serde_json::to_vec(&json!({
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "kubernetes",
+            "namespace": "default",
+            "uid": "61000000-0000-4000-8000-000000000001",
+            "labels": {"kubernetes.io/service-name": "kubernetes"},
+            "creationTimestamp": "2026-01-02T03:04:05Z"
+        },
+        "addressType": "IPv4",
+        "endpoints": [{"addresses": ["192.0.2.10"], "conditions": {"ready": true}}],
+        "ports": [{"name": "https", "protocol": "TCP", "port": 6443}]
+    }))
+    .unwrap();
+    let snap = write_fixture(
+        &root,
+        "upstream-slice.db",
+        &etcd_snapshot(&[put(
+            5,
+            "/registry/endpointslices/default/kubernetes",
+            upstream_slice,
+        )]),
+    );
+    let dd = root.join("data-dest");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["skipped"], 1, "upstream slice must be skipped: {v}");
+    assert_eq!(v["builtin_objects"], 0, "{v}");
+
+    let mut cfg = rustkube_server_single::ServerConfig::for_tests(&dd);
+    cfg.storage = rustkube_server_single::StorageMode::Durable;
+    cfg.advertise_host = Some("192.0.2.20".to_owned());
+    let server = Box::pin(rustkube_server_single::SingleNodeServer::start(cfg))
+        .await
+        .unwrap();
+    let kc_yaml = std::fs::read_to_string(server.kubeconfig_path())
+        .unwrap()
+        .replace("https://192.0.2.20:", "https://127.0.0.1:");
+    let client_cfg = rk_client_remote::RemoteClientConfig::from_kubeconfig_yaml(&kc_yaml)
+        .unwrap()
+        .with_wire_format(rk_client_remote::WirePreference::JsonOnly);
+    let admin = rk_client_remote::RemoteClient::from_config(client_cfg).unwrap();
+
+    let got: Value = serde_json::from_str(
+        &https_get_raw(
+            &admin,
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes",
+        )
+        .await,
+    )
+    .unwrap();
+    let addrs: Vec<&str> = got["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|ep| ep["addresses"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        addrs,
+        vec!["192.0.2.20"],
+        "destination slice must advertise only 192.0.2.20, not source 192.0.2.10: {got}"
+    );
+    assert_eq!(
+        got["metadata"]["labels"]["endpointslice.kubernetes.io/managed-by"],
+        "rustkube-apiserver"
+    );
+    server.shutdown().await.unwrap();
+}
+
+/// R6 item 4 (R4-B4): DRA keys from `--format sqlite` or an auto-detected Kine
+/// `state.db` are mandatory rejects (exit 6, no store) under both `--precheck`
+/// and import; the identical row in an etcd snapshot passes.
+#[test]
+fn dra_from_kine_sqlite_is_mandatory_reject_while_etcd_snapshot_passes() {
+    let root = test_dir("import-dra-kine-source-gate");
+    let h = vec![put(
+        5,
+        "/registry/deviceclasses/gpu.example.com",
+        DRA_GOLDEN_DEVICECLASS_V1.to_vec(),
+    )];
+    let kine = write_fixture(&root, "state.db", &sqlite_db(&kine_rows(&h)));
+    let etcd = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
+
+    for (label, extra) in [
+        ("auto-precheck", &["--precheck"][..]),
+        ("auto-import", &[][..]),
+        ("auto-skip", &["--skip-rejects"][..]),
+        ("sqlite-import", &["--format", "sqlite"][..]),
+        ("sqlite-precheck", &["--format", "sqlite", "--precheck"][..]),
+    ] {
+        let dd = root.join(format!("data-{label}"));
+        let mut args = vec![s(&kine), "--data-dir", s(&dd)];
+        args.extend_from_slice(extra);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 6, "{label}: expected exit 6, got {v}");
+        assert_eq!(v["rejects"][0]["mandatory"], true, "{label}: {v}");
+        assert!(
+            v["rejects"][0]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("DRA objects import only from an etcd snapshot"),
+            "{label}: {v}"
+        );
+        assert!(!dd.exists(), "{label}: no store/target dir may be written");
+    }
+
+    let dd_ok = root.join("data-etcd-ok");
+    let (code, v, err) = import(&[s(&etcd), "--data-dir", s(&dd_ok)]);
+    assert_eq!(code, 0, "identical etcd snapshot must pass: {v} {err}");
+    assert_eq!(v["builtin_objects"], 1, "{v}");
 }

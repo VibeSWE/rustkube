@@ -64,7 +64,7 @@ use rk_store_api::{INITIAL_REVISION, KvEntry, MAX_REVISION, Revision};
 use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::Value;
 
-use super::source::{Source, SourceKv};
+use super::source::{Format, Source, SourceKv};
 
 /// `rustkube_server_single::authz::KEY_BOOTSTRAP_MARKER` (pinned by a test).
 pub const BOOTSTRAP_MARKER_KEY: &[u8] = b"/registry/rustkube.internal/single-node-bootstrap";
@@ -544,6 +544,7 @@ fn entry(key: Vec<u8>, value: Vec<u8>, c: Revision, m: Revision, version: u64) -
 }
 
 struct Planner {
+    format: Format,
     offset: u64,
     crds: Crds,
     reservations: Reservations,
@@ -628,13 +629,24 @@ impl Planner {
         let rest = key.get(def.prefix.len()..).unwrap_or_default();
         let (ns, name) = split_rest(rest, def.namespaced)?;
         let (c, m, v) = map_revs(kv, self.offset)?;
+        if def.group == "resource.k8s.io" && self.format != Format::Etcd {
+            return Err(format!(
+                "DRA key `{key}` came from a {} source: DRA objects import only from an etcd snapshot",
+                self.format.name()
+            ));
+        }
         if def.id == ResourceId::ApiServices {
             let (svc, d) = decode_typed::<APIService>(&kv.value)?;
             check_meta(&d.meta, ns, name)?;
-            if svc.metadata.label(LABEL_API_SERVICE_AUTOMANAGED).is_some() {
+            let is_automanaged_local = svc.spec.service.is_none()
+                && matches!(
+                    svc.metadata.label(LABEL_API_SERVICE_AUTOMANAGED),
+                    Some("true" | "onstart")
+                );
+            if is_automanaged_local {
                 self.skip(
                     key,
-                    "automanaged APIService (kube-aggregator.kubernetes.io/automanaged); re-created by the server",
+                    "automanaged local APIService (kube-aggregator.kubernetes.io/automanaged); re-created by the server",
                 );
                 return Ok(());
             }
@@ -647,9 +659,8 @@ impl Planner {
         if def.id == ResourceId::EndpointSlices && key == KUBERNETES_ENDPOINTSLICE_KEY {
             let (slice, d) = decode_typed::<EndpointSlice>(&kv.value)?;
             check_meta(&d.meta, ns, name)?;
-            if slice.metadata.label(LABEL_ENDPOINT_SLICE_MANAGED_BY)
-                == Some(KUBERNETES_SLICE_MANAGER)
-            {
+            let managed_by = slice.metadata.label(LABEL_ENDPOINT_SLICE_MANAGED_BY);
+            if managed_by.is_none() || managed_by == Some(KUBERNETES_SLICE_MANAGER) {
                 self.skip(
                     key,
                     "server-owned `default/kubernetes` EndpointSlice (re-created by the server)",
@@ -809,6 +820,7 @@ pub fn plan(src: &Source) -> Plan {
         INITIAL_REVISION
     };
     let mut p = Planner {
+        format: src.format,
         offset,
         crds: Crds::new(),
         reservations: Reservations::new(),
