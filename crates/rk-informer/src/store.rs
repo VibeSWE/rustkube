@@ -517,7 +517,6 @@ struct DeleteOutcome<T> {
 /// Outcome of an atomic store replacement on [`WriterState`].
 struct ReplaceOutcome<T> {
     deltas: Vec<InformerEvent<T>>,
-    flat: BTreeMap<ObjectKey, Arc<T>>,
     snapshot: Arc<CacheSnapshot<T>>,
 }
 
@@ -751,18 +750,12 @@ impl<T: ResourceObject> WriterState<T> {
             ));
         }
 
-        let mut old_flat: BTreeMap<ObjectKey, Arc<T>> = BTreeMap::new();
-        for (ns_arc, bucket) in &self.by_ns {
-            for (name_arc, obj) in bucket.iter() {
-                old_flat.insert(
-                    ObjectKey::from_arcs(Arc::clone(ns_arc), Arc::clone(name_arc)),
-                    Arc::clone(obj),
-                );
-            }
-        }
-
-        let mut next_flat: BTreeMap<ObjectKey, Arc<T>> = BTreeMap::new();
+        // No `old_flat` / `next_flat` materialization: the previous state is
+        // read directly from `self.by_ns` (immutable until the commit below)
+        // and the next state is already `next_by_ns`, so a relist of N objects
+        // builds two B-trees instead of four.
         let mut next_by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket<T>>> = BTreeMap::new();
+        let mut next_len: usize = 0;
         let mut index_keys: Vec<(ObjectKey, bool)> = Vec::with_capacity(incoming.len());
 
         // Delta ORDER is part of the contract: every relist delta that
@@ -781,7 +774,11 @@ impl<T: ResourceObject> WriterState<T> {
         let mut installs: Vec<InformerEvent<T>> = Vec::new();
         let mut replacements: Vec<InformerEvent<T>> = Vec::new();
         for (key, new_obj) in incoming {
-            let (final_obj, retained_old) = match old_flat.get(&key) {
+            let old_obj = self
+                .by_ns
+                .get(key.namespace())
+                .and_then(|bucket| bucket.get(key.name()));
+            let (final_obj, retained_old) = match old_obj {
                 None => {
                     installs.push(InformerEvent::Added(Arc::clone(&new_obj)));
                     (new_obj, false)
@@ -805,15 +802,18 @@ impl<T: ResourceObject> WriterState<T> {
                 .or_insert_with(|| Arc::new(BTreeMap::new()));
             Arc::make_mut(bucket)
                 .insert(Arc::clone(canonical_key.name_arc()), Arc::clone(&final_obj));
-            index_keys.push((canonical_key.clone(), retained_old));
-            next_flat.insert(canonical_key, final_obj);
+            index_keys.push((canonical_key, retained_old));
+            next_len = next_len.saturating_add(1);
         }
 
         let mut deltas = installs;
         deltas.append(&mut replacements);
-        for (old_key, old_obj) in &old_flat {
-            if !next_flat.contains_key(old_key) {
-                deltas.push(InformerEvent::Deleted(Arc::clone(old_obj)));
+        for (ns_arc, bucket) in &self.by_ns {
+            let next_bucket = next_by_ns.get(ns_arc.as_ref());
+            for (name_arc, old_obj) in bucket.iter() {
+                if !next_bucket.is_some_and(|b| b.contains_key(name_arc.as_ref())) {
+                    deltas.push(InformerEvent::Deleted(Arc::clone(old_obj)));
+                }
             }
         }
 
@@ -821,7 +821,7 @@ impl<T: ResourceObject> WriterState<T> {
         let empty_precomputed: BTreeMap<ObjectKey, Vec<String>> = BTreeMap::new();
         for (name, idx) in &mut self.indexes {
             let precomputed = extracted.get(name).unwrap_or(&empty_precomputed);
-            idx.rebuild_from_relist(index_keys.iter().map(|(k, r)| (k.clone(), *r)), precomputed);
+            idx.rebuild_from_relist(index_keys.iter().map(|(k, r)| (k, *r)), precomputed);
         }
 
         let mut relist_keys: RelistKeySet = HashMap::with_capacity(next_by_ns.len());
@@ -834,7 +834,7 @@ impl<T: ResourceObject> WriterState<T> {
         }
 
         self.by_ns = next_by_ns;
-        self.len = next_flat.len();
+        self.len = next_len;
         if !list_rv.is_empty() {
             let rv_arc: Arc<str> = Arc::from(list_rv);
             self.last_rv = Arc::clone(&rv_arc);
@@ -847,11 +847,7 @@ impl<T: ResourceObject> WriterState<T> {
         self.generation = self.generation.saturating_add(1);
         self.relist_generation = self.relist_generation.saturating_add(1);
         let snapshot = self.build_snapshot();
-        Ok(ReplaceOutcome {
-            deltas,
-            flat: next_flat,
-            snapshot,
-        })
+        Ok(ReplaceOutcome { deltas, snapshot })
     }
 
     fn maybe_advance_rv(&mut self, obj_rv: &str, rv_override: Option<&str>) {
@@ -1180,7 +1176,13 @@ impl<T: ResourceObject> IndexerStore<T> {
             let outcome = guard.replace_map(incoming, list_rv, &extracted)?;
             {
                 let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
-                meta_guard.soa.rebuild_from(outcome.flat.iter());
+                meta_guard
+                    .soa
+                    .rebuild_from(outcome.snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
+                        bucket
+                            .iter()
+                            .map(move |(name, obj)| (ns.as_ref(), name.as_ref(), obj))
+                    }));
                 meta_guard.snapshot = Arc::clone(&outcome.snapshot);
             }
             self.snap_tx.send_replace(outcome.snapshot);
