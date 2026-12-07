@@ -14,10 +14,16 @@
 //! Astra 6.2 R2 regressions (mutation before static validation on
 //! `TokenRequest` / custom resource `/scale`, `Equivalent` `/scale` and
 //! `Exact`-binding matching, two-phase `/status` conversion, watch
-//! bookmarks vs parked conversions, bounded LIST conversion batches).
+//! bookmarks vs parked conversions, bounded LIST conversion batches); and
+//! [`conf_admwebhook`]: the `AdmissionWebhook` conformance regressions
+//! (timeout error / `?timeout=` query, defaulting after mutation,
+//! `service.path` validation and webhook-configuration self-protection).
 
 #[path = "admission_r3.rs"]
 mod r3;
+
+#[path = "admission_conf_admwebhook.rs"]
+mod conf_admwebhook;
 
 use core::future::Future;
 use core::pin::Pin;
@@ -124,6 +130,8 @@ pub(crate) struct Mock {
     pub(crate) port: u16,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     hosts: Arc<Mutex<Vec<(String, String)>>>,
+    /// `(path, query)` of every request (query `""` when absent).
+    queries: Arc<Mutex<Vec<(String, String)>>>,
     connections: Arc<AtomicUsize>,
 }
 
@@ -134,6 +142,10 @@ impl Mock {
 
     fn hosts(&self) -> Vec<(String, String)> {
         self.hosts.lock().unwrap().clone()
+    }
+
+    fn queries(&self) -> Vec<(String, String)> {
+        self.queries.lock().unwrap().clone()
     }
 
     pub(crate) fn count(&self, path: &str) -> usize {
@@ -201,9 +213,11 @@ async fn serve_async_on(p: &Pki, bind_addr: SocketAddr, handler: AsyncHandler) -
     let port = addr.port();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let hosts = Arc::new(Mutex::new(Vec::new()));
+    let queries = Arc::new(Mutex::new(Vec::new()));
     let connections = Arc::new(AtomicUsize::new(0));
     let rec = Arc::clone(&calls);
     let rec_hosts = Arc::clone(&hosts);
+    let rec_queries = Arc::clone(&queries);
     let conns = Arc::clone(&connections);
     tokio::spawn(async move {
         loop {
@@ -215,6 +229,7 @@ async fn serve_async_on(p: &Pki, bind_addr: SocketAddr, handler: AsyncHandler) -
             let handler = Arc::clone(&handler);
             let rec = Arc::clone(&rec);
             let rec_hosts = Arc::clone(&rec_hosts);
+            let rec_queries = Arc::clone(&rec_queries);
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
@@ -223,8 +238,11 @@ async fn serve_async_on(p: &Pki, bind_addr: SocketAddr, handler: AsyncHandler) -
                     let handler = Arc::clone(&handler);
                     let rec = Arc::clone(&rec);
                     let rec_hosts = Arc::clone(&rec_hosts);
+                    let rec_queries = Arc::clone(&rec_queries);
                     async move {
                         let path = req.uri().path().to_owned();
+                        let query = req.uri().query().unwrap_or("").to_owned();
+                        rec_queries.lock().unwrap().push((path.clone(), query));
                         let host = req
                             .headers()
                             .get(http::header::HOST)
@@ -258,6 +276,7 @@ async fn serve_async_on(p: &Pki, bind_addr: SocketAddr, handler: AsyncHandler) -
         port,
         calls,
         hosts,
+        queries,
         connections,
     }
 }

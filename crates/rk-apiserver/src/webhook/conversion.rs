@@ -48,13 +48,22 @@ impl<S: KvStore> core::fmt::Debug for WebhookConversionTransport<S> {
 fn target_of(c: &WebhookClientConfig) -> Result<WebhookTarget, CallError> {
     match (&c.url, &c.service) {
         (Some(url), None) => parse_webhook_url(url).map_err(CallError::Trust),
-        (None, Some(s)) => Ok(WebhookTarget::Service {
-            namespace: s.namespace.clone(),
-            name: s.name.clone(),
-            port: u16::try_from(s.port.unwrap_or(443))
-                .map_err(|_bad| CallError::Trust("invalid service port".to_owned()))?,
-            path: s.path.clone().unwrap_or_else(|| "/".to_owned()),
-        }),
+        (None, Some(s)) => {
+            let target = WebhookTarget::Service {
+                namespace: s.namespace.clone(),
+                name: s.name.clone(),
+                port: u16::try_from(s.port.unwrap_or(443))
+                    .map_err(|_bad| CallError::Trust("invalid service port".to_owned()))?,
+                // `""` / unset → `/` (upstream `ValidateWebhookService`).
+                path: match s.path.as_deref() {
+                    None | Some("") => "/".to_owned(),
+                    Some(p) => p.to_owned(),
+                },
+            };
+            // Never send a path the upstream segment rule refuses.
+            target.checked_service_path().map_err(CallError::Trust)?;
+            Ok(target)
+        }
         _ => Err(CallError::Trust(
             "conversion webhook clientConfig must set exactly one of url or service".to_owned(),
         )),
@@ -92,8 +101,7 @@ where
     p.hooks.client.tls_config(ca)?;
     let target = target_of(&client)?;
     let (addrs, server_name) = p.webhook_address(&target).await?;
-    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if left.is_zero() {
+    if deadline <= tokio::time::Instant::now() {
         return Err(deadline_exceeded());
     }
     let ep = Endpoint {
@@ -103,7 +111,8 @@ where
         path: target.path(),
         ca_bundle: ca,
     };
-    p.hooks.client.post(&ep, body, left).await
+    // The same absolute deadline, never a fresh `now + left` budget.
+    p.hooks.client.post_until(&ep, body, deadline).await
 }
 
 impl<S> ConversionTransport for WebhookConversionTransport<S>

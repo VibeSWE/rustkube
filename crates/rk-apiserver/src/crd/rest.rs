@@ -42,8 +42,8 @@ use serde_json::{Map, Value};
 
 use super::convert_ctx::with_conversions;
 use super::object::{
-    Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, encode_storage, field_of,
-    get_path, meta_of, put_status, set_meta, set_path, set_rv, spec_view, splice_storage,
+    CrRetype, Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, encode_storage,
+    field_of, get_path, meta_of, put_status, set_meta, set_path, set_rv, spec_view, splice_storage,
     status_replays, stored_meta, validate,
 };
 use super::terminating_error;
@@ -72,7 +72,7 @@ use crate::ssa::{
     cr_track, manager_or_user_agent,
 };
 use crate::watch::WatchParams;
-use crate::webhook::dispatch::CrVersions;
+use crate::webhook::dispatch::{CrVersions, Retype};
 
 const NO_RETURN: TxnReturnFlags = TxnReturnFlags {
     return_prev: false,
@@ -1209,7 +1209,18 @@ where
             let mut full = full_object(r, obj, meta)?;
             let old_full = old.map(|(o, m)| full_object(r, o, m)).transpose()?;
             let versions = Some(CrVersions { crd: &r.crd });
-            if Box::pin(self.hooks_mutate(&req, &mut full, old_full.as_ref(), versions)).await? {
+            // Structural defaulting at the REQUEST version after every
+            // mutation (upstream's CR `unstructuredDefaulter`).
+            let retype: &dyn Retype = &CrRetype { ver: &r.ver };
+            if Box::pin(self.hooks_mutate_retyped(
+                &req,
+                &mut full,
+                old_full.as_ref(),
+                versions,
+                Some(retype),
+            ))
+            .await?
+            {
                 let m = stored_meta(&full)?;
                 let mut o = with_conversions(|| convert(full.clone(), &r.crd, &r.ver)).await?;
                 set_meta(&mut o, &m)?;

@@ -4591,7 +4591,10 @@ mod admission_config {
         MatchResources, MutatingWebhook, ParamKind, ParamRef, RuleWithOperations, ValidatingWebhook,
     };
     use rk_api_meta::LabelSelector;
-    use rk_api_meta::validation::{ErrorList, FieldError, FieldPath, validate_label_selector};
+    use rk_api_meta::validation::{
+        ErrorList, FieldError, FieldPath, validate_label_selector, webhook_service_path_echo,
+        webhook_service_path_errors,
+    };
 
     use super::types::{
         MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration,
@@ -4639,8 +4642,21 @@ mod admission_config {
         rules: &[RuleWithOperations],
         namespace_selector: Option<&LabelSelector>,
         object_selector: Option<&LabelSelector>,
+        service_path: Option<&str>,
     ) {
         let p = FieldPath::new("webhooks").index(i);
+        // Upstream `ValidateWebhookService` `path` rule: one `Invalid` per
+        // failure (bounded count), valued with the (bounded) path.
+        if let Some(path) = service_path {
+            let found = webhook_service_path_errors(path);
+            if !found.is_empty() {
+                let pp = p.child("clientConfig").child("service").child("path");
+                let shown = webhook_service_path_echo(path);
+                for why in found {
+                    errs.push(FieldError::invalid(&pp, shown.as_str(), why));
+                }
+            }
+        }
         if !name.is_empty() && name.split('.').filter(|s| !s.is_empty()).count() < 3 {
             errs.push(FieldError::invalid(
                 &p.child("name"),
@@ -4691,6 +4707,10 @@ mod admission_config {
                 &w.rules,
                 w.namespace_selector.as_deref(),
                 w.object_selector.as_deref(),
+                w.client_config
+                    .service
+                    .as_ref()
+                    .and_then(|s| s.path.as_deref()),
             );
         }
     }
@@ -4706,6 +4726,10 @@ mod admission_config {
                 &w.rules,
                 w.namespace_selector.as_deref(),
                 w.object_selector.as_deref(),
+                w.client_config
+                    .service
+                    .as_ref()
+                    .and_then(|s| s.path.as_deref()),
             );
         }
     }
