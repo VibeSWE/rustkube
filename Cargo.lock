@@ -2482,7 +2482,6 @@ dependencies = [
  "rustkube-oci",
  "rustkube-rt",
  "rustkube-server-single",
- "serde",
  "serde_json",
  "tokio",
  "zeroize",

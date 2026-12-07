@@ -63,8 +63,6 @@ pub struct SourceReject {
     pub key: String,
     /// Why it was refused.
     pub reason: String,
-    /// When `true`, `--skip-rejects` cannot override this reject.
-    pub mandatory: bool,
 }
 
 /// The live keyspace of one snapshot.

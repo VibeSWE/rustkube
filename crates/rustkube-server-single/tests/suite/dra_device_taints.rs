@@ -426,6 +426,19 @@ async fn dra_delete_returns_deleted_object_except_devicetaintrules() {
         }
     };
 
+    // Discovery on shipped `SingleNodeServer` exposes all five `resource.k8s.io/v1` kinds.
+    let (disc_code, disc_body) = raw_https_get(addr, "/apis/resource.k8s.io/v1", &ca, creds).await;
+    assert_eq!(disc_code, 200, "{disc_body}");
+    for res in [
+        "deviceclasses",
+        "devicetaintrules",
+        "resourceclaims",
+        "resourceclaimtemplates",
+        "resourceslices",
+    ] {
+        assert!(disc_body.contains(res), "missing `{res}` in {disc_body}");
+    }
+
     // Immediate delete of ResourceClaim returns the final ResourceClaim object.
     let claim_url = "/apis/resource.k8s.io/v1/namespaces/default/resourceclaims";
     let created = post(

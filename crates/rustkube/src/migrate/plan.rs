@@ -665,21 +665,17 @@ pub fn plan(src: &Source) -> Plan {
         },
     };
     for r in &src.rejects {
-        if r.mandatory {
-            p.reject_mandatory(&r.key, r.reason.clone());
-        } else {
-            p.reject(&r.key, r.reason.clone());
-        }
+        p.reject(&r.key, r.reason.clone());
     }
     let mut kvs: Vec<&SourceKv> = src.kvs.iter().collect();
     kvs.sort_by(|a, b| a.key.cmp(&b.key));
     let mut rest = Vec::with_capacity(kvs.len());
     for kv in kvs {
-        // DRA gate runs FIRST in pass 1 — before UTF-8, markers, static_skip,
-        // lease/TTL, CRDs, and built-ins — so leased, invalid-UTF-8-suffix,
-        // unserved, or misfiled DRA objects always fail closed (mandatory exit 6).
-        if super::dra::has_dra_storage_prefix(&kv.key) || super::dra::value_has_dra_group(&kv.value)
-        {
+        // DRA storage-prefix gate runs FIRST in pass 1 — before UTF-8, markers,
+        // static_skip, lease/TTL, CRDs, and built-ins — so leased,
+        // invalid-UTF-8-suffix, or unserved DRA keys always fail closed
+        // (mandatory exit 6).
+        if super::dra::has_dra_storage_prefix(&kv.key) {
             let key = String::from_utf8_lossy(&kv.key);
             p.reject_mandatory(&key, super::dra::reject_reason(&key));
             continue;
