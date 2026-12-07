@@ -5003,7 +5003,19 @@ api_kind!(APIService, rk_api_apiregistration::APIServiceList, APISERVICES {
     ) -> Result<Table, WireError> {
         crate::table::api_service(items, list, opts)
     }
-    status_kind!();
+
+    /// `apiServerStrategy.PrepareForUpdate`: the status is kept from the
+    /// stored object, except that a stale `Available=True` / `Local` is
+    /// dropped once `spec.service` is set (a local → Service takeover), so
+    /// nothing reads the remote backend as available before its first probe.
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+        crate::aggregation::validation::clear_stale_local_available(self);
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
+    }
 
     /// `apiServerStrategy.PrepareForCreate`: the status is reset, and a
     /// local `APIService` (`spec.service: null`) is immediately

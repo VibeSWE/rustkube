@@ -104,8 +104,11 @@ Modes (exactly one):
                      `--allow-control` (a baseline run, `counts_for_gate:
                      false`).
   --node-local       boots the shipped release `rustkube server --single-node
-                     --spawn-runtime --enable-metrics-api` (the server's
-                     built-in metrics API is opt-in; `--no-metrics-api` here
+                     --spawn-runtime --allow-insecure-apiservice-tls
+                     --enable-metrics-api` (stock metrics-server's APIService
+                     sets `insecureSkipTLSVerify: true`, which the server
+                     dials only when opted in; its built-in metrics API is
+                     opt-in; `--no-metrics-api` here
                      starts it with `--no-metrics-api` instead) from
                      `--bin-dir` (root, Linux; CNI /
                      nftables helpers shared with tools/coredns-stock/) and
@@ -1603,6 +1606,18 @@ def owned_uid(owned: list[dict[str, Any]], path: str) -> str | None:
 # --- check 1 ---------------------------------------------------------------
 
 
+def service_backed_available(cond: Any) -> bool:
+    """A Service-backed `APIService` is proven Available only by a real
+    discovery probe: `status: True` with a reason other than `Local`. A
+    `Local` reason is the native APIService's condition left over from
+    before the takeover (it never describes the metrics-server backend), so
+    it never counts here. The restore-to-native check (`native_back`)
+    deliberately does NOT use this: a restored native APIService IS
+    `Available=True` / `Local`."""
+    c = cond if isinstance(cond, dict) else {}
+    return c.get("status") == "True" and c.get("reason") != "Local"
+
+
 def judge_available(e: dict[str, Any]) -> list[str]:
     f = []
     if not e.get("owned"):
@@ -1611,6 +1626,8 @@ def judge_available(e: dict[str, Any]) -> list[str]:
         f.append(f"APIService spec.service does not point to {MS_NS}/{MS_NAME}: {e.get('service')!r}")
     if (e.get("condition") or {}).get("status") != "True":
         f.append(f"APIService never became Available=True: {e.get('condition')!r}")
+    if (e.get("condition") or {}).get("status") == "True" and not service_backed_available(e.get("condition")):
+        f.append(f"APIService Available=True only with the stale `Local` reason (no probe of the Service backend): {e.get('condition')!r}")
     return f
 
 
@@ -1636,7 +1653,9 @@ def check_available(ctx: Ctx, owned: list[dict[str, Any]], want: str = "True") -
 
 
 def _cond_is(e: dict[str, Any], want: str) -> dict[str, Any] | None:
-    return e if (e.get("condition") or {}).get("status") == want else None
+    cond = e.get("condition") or {}
+    ok = service_backed_available(cond) if want == "True" else cond.get("status") == want
+    return e if ok else None
 
 
 # --- check 2 ---------------------------------------------------------------
@@ -2205,7 +2224,7 @@ def judge_scale(e: dict[str, Any]) -> list[str]:
         f.append("`kubectl top nodes` still succeeded with metrics-server at 0 replicas")
     if e.get("scale_up_http") != 200:
         f.append(f"scaling metrics-server back to 1 failed: HTTP {e.get('scale_up_http')}")
-    if ((e.get("up") or {}).get("condition") or {}).get("status") != "True" or not (e.get("up") or {}).get("owned"):
+    if not service_backed_available((e.get("up") or {}).get("condition")) or not (e.get("up") or {}).get("owned"):
         f.append(f"APIService did not return to Available=True after scaling back to 1: {(e.get('up') or {}).get('condition')!r}")
     if e.get("up_nodes_http") != 200 or e.get("up_pods_http") != 200:
         f.append(f"metrics endpoints did not recover after scaling back to 1: nodes HTTP {e.get('up_nodes_http')}, pods HTTP {e.get('up_pods_http')}")
@@ -2974,6 +2993,21 @@ def metrics_api_flag(no_metrics_api: bool) -> str:
     return "--no-metrics-api" if no_metrics_api else "--enable-metrics-api"
 
 
+#: Stock, unmodified metrics-server `components.yaml` registers its
+#: `APIService` with `spec.insecureSkipTLSVerify: true`. The shipped server
+#: refuses to dial such an APIService (it would send the front-proxy client
+#: certificate over unverified TLS) unless the operator opts in with this
+#: flag; its default stays `false` (`rustkube-server-single` `cli.rs`). The
+#: node-local cluster this harness launches is that operator.
+INSECURE_APISERVICE_TLS_FLAG = "--allow-insecure-apiservice-tls"
+
+
+def required_server_flags(no_metrics_api: bool) -> list[str]:
+    """Flags `rustkube server --help` must offer before the node-local
+    cluster is launched (refuse early instead of a confusing late failure)."""
+    return [metrics_api_flag(no_metrics_api), INSECURE_APISERVICE_TLS_FLAG]
+
+
 def server_argv(bin_dir: pathlib.Path, run: dict[str, Any], no_metrics_api: bool) -> list[str]:
     argv = [
         str(bin_dir / "rustkube"), "server", "--single-node", "--spawn-runtime",
@@ -2996,12 +3030,17 @@ def server_argv(bin_dir: pathlib.Path, run: dict[str, Any], no_metrics_api: bool
     ]
     if run.get("audit_log"):
         argv.extend(["--audit-log", str(run["audit_log"])])
+    argv.append(INSECURE_APISERVICE_TLS_FLAG)
     argv.append(metrics_api_flag(no_metrics_api))
     return argv
 
 
 def server_supports_flag(help_text: str, flag: str) -> bool:
-    return re.search(rf"(^|\s){re.escape(flag)}(\s|=|,|$)", help_text, re.M) is not None
+    """Whether `--help` lists `flag` as an option: `--flag`, `--flag <V>`,
+    `--flag=V`, `--flag, ...` or an optional value `--flag[=BOOL]` (the
+    shipped `--allow-insecure-apiservice-tls[=BOOL]`), never a longer flag
+    that merely starts with it."""
+    return re.search(rf"(^|\s){re.escape(flag)}(\s|=|,|\[|$)", help_text, re.M) is not None
 
 
 _MOUNT_FIELD_RE = re.compile(rb"(?:[^\\]|\\[0-7]{3})+")
@@ -3445,8 +3484,8 @@ class NodeLocalCluster:
             check((self.bin_dir / b).is_file(), f"missing release binary {self.bin_dir / b}")
         help_res = run_cmd([str(self.bin_dir / "rustkube"), "server", "--help"], dict(os.environ), 30.0)
         help_text = help_res["stdout"] + help_res["stderr"]
-        flag = metrics_api_flag(bool(self.args.no_metrics_api))
-        check(server_supports_flag(help_text, flag), f"`rustkube server --help` does not offer {flag}")
+        for flag in required_server_flags(bool(self.args.no_metrics_api)):
+            check(server_supports_flag(help_text, flag), f"`rustkube server --help` does not offer {flag}")
         check(not cd.nft_table_exists(), "rk-proxy nftables table exists before this run (not ours; refusing)")
         self.rt_dir = make_pinned_tempdir("rkmsa-", pathlib.Path("/run"))
         cg_pin = self.create_owned_cgroup(self.rt_dir.path.name)
@@ -3494,7 +3533,11 @@ class NodeLocalCluster:
 
         cd.wait_until("node Ready", 120.0, 0.5, node_ready)
         log("node-local cluster ready: /readyz, node Ready")
-        return {"node_name": NODE_NAME, "server_metrics_api_flag": metrics_api_flag(bool(self.args.no_metrics_api))}
+        return {
+            "node_name": NODE_NAME,
+            "server_metrics_api_flag": metrics_api_flag(bool(self.args.no_metrics_api)),
+            "server_insecure_apiservice_tls_flag": INSECURE_APISERVICE_TLS_FLAG,
+        }
 
     def stop(self) -> dict[str, Any]:
         """Stop the server and its WHOLE process group (verified gone) BEFORE

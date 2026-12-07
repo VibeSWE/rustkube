@@ -42,6 +42,23 @@ pub fn mark_local_available(a: &mut APIService, now: rk_api_meta::Time) {
         });
 }
 
+/// Main-resource update of a Service-backed `APIService` (`spec.service`
+/// set): drops an `Available` condition still carrying the `Local` reason
+/// (left over from when it was local, e.g. a `spec.service: null` →
+/// metrics-server takeover), so observers see no availability until the
+/// controller's first real discovery probe writes `Passed` /
+/// `FailedDiscoveryCheck` / `ServiceNotFound` / ..., instead of a stale
+/// `Available=True` / `Local` that never described the remote backend.
+/// Every other condition (and a non-`Local` `Available`) is kept.
+pub fn clear_stale_local_available(a: &mut APIService) {
+    if a.spec.service.is_none() {
+        return;
+    }
+    a.status
+        .conditions
+        .retain(|c| !(c.type_ == AVAILABLE && c.reason == "Local"));
+}
+
 /// The name an `APIService` must have: `spec.version + "." + spec.group`
 /// (`v1.` for the legacy core group).
 #[must_use]
@@ -311,5 +328,47 @@ mod tests {
             ("Available", "True", "Local")
         );
         assert_eq!(c.last_transition_time, now);
+    }
+
+    #[test]
+    fn service_backed_update_drops_only_a_stale_local_available() {
+        let now = rk_api_meta::Time::from_unix_seconds(7);
+        let mut l = svc("metrics.k8s.io", "v1beta1");
+        mark_local_available(&mut l, now);
+        l.status.conditions.push(APIServiceCondition {
+            type_: "Other".into(),
+            status: "True".into(),
+            reason: "Local".into(),
+            ..APIServiceCondition::default()
+        });
+        // Still local: nothing is dropped.
+        let mut kept = l.clone();
+        clear_stale_local_available(&mut kept);
+        assert_eq!(kept.status.conditions, l.status.conditions);
+        // Taken over by a Service: the stale `Available` / `Local` goes,
+        // the unrelated condition stays.
+        l.spec.service = Some(Box::new(ServiceReference {
+            namespace: "kube-system".into(),
+            name: "metrics-server".into(),
+            port: Some(443),
+        }));
+        clear_stale_local_available(&mut l);
+        let left: Vec<_> = l
+            .status
+            .conditions
+            .iter()
+            .map(|c| c.type_.as_str())
+            .collect();
+        assert_eq!(left, ["Other"]);
+        // A probed `Available` (any non-`Local` reason) is never dropped.
+        l.status.conditions.push(APIServiceCondition {
+            type_: "Available".into(),
+            status: "False".into(),
+            reason: "FailedDiscoveryCheck".into(),
+            ..APIServiceCondition::default()
+        });
+        let before = l.status.conditions.clone();
+        clear_stale_local_available(&mut l);
+        assert_eq!(l.status.conditions, before);
     }
 }

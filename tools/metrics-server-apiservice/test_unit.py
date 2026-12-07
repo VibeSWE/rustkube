@@ -38,6 +38,7 @@ import test_metrics_server_apiservice as h  # noqa: E402
 HARNESS = HERE / "test_metrics_server_apiservice.py"
 HARNESS_SRC = HARNESS.read_text(encoding="utf-8")
 AUDIT_RS = HERE.parents[1] / "crates" / "rustkube-server-single" / "src" / "audit.rs"
+CLI_RS = HERE.parents[1] / "crates" / "rustkube-server-single" / "src" / "cli.rs"
 
 RUN = "ab" * 12
 NODE = "node-a"
@@ -223,7 +224,13 @@ class FakeCluster(FakeView):
     takeover / after the restore), native_pods_empty_body,
     foreign_v1alpha1_gadget_in_ns (served only in a non-preferred version),
     foreign_writer_during_teardown (a foreign configmap appears in the gate
-    namespace mid-teardown)."""
+    namespace mid-teardown), stale_local_on_takeover (benign for a correct
+    gate: the taken-over APIService keeps the native `Available=True` /
+    `Local` until its first probe, as the server did before it dropped the
+    stale condition on the takeover write), stale_local_forever (the
+    Service-backed APIService only ever reports `Available=True` / `Local`),
+    stale_local_after_scale (after scaling back up it reports `Local`
+    instead of a probed `Passed`)."""
 
     def __init__(self, clock: FakeClock, bugs: tuple[str, ...] = (), native: bool = False, version: dict[str, Any] | None = None, auth_cm: Any = "default") -> None:
         self.fc, self.user = self, "admin"
@@ -314,6 +321,13 @@ class FakeCluster(FakeView):
                 avail = True
             self.was_available = self.was_available or avail
             cond = {"type": "Available", "status": "True" if avail else "False", "reason": "Passed" if avail else "MissingEndpoints", "message": ""}
+            stale = (
+                ("stale_local_on_takeover" in self.bugs and not self.was_available)
+                or "stale_local_forever" in self.bugs
+                or ("stale_local_after_scale" in self.bugs and avail and self.scaled_down_once)
+            )
+            if stale:
+                cond = {"type": "Available", "status": "True", "reason": "Local", "message": "Local APIServices are always available"}
             if "service_rewritten" in self.bugs:
                 a["spec"]["service"] = {"namespace": "kube-system", "name": "local-metrics"}
         else:
@@ -1107,6 +1121,45 @@ class TestGateEndToEnd(unittest.TestCase):
                 self.assertEqual(rep["verdict"], "FAIL")
                 self.assertTrue(any(needle in f for f in rep["failures"]), (bug, rep["failures"]))
                 self.assertEqual(set(fc.objs), set(PREREQ), f"{bug}: teardown must still remove everything")
+
+    def test_service_backed_available_rejects_stale_local(self) -> None:
+        sba = h.service_backed_available
+        self.assertTrue(sba({"status": "True", "reason": "Passed"}))
+        self.assertFalse(sba({"status": "True", "reason": "Local"}))
+        self.assertFalse(sba({"status": "False", "reason": "FailedDiscoveryCheck"}))
+        self.assertFalse(sba(None))
+        ok = {"owned": True, "points_to_stock_service": True, "condition": {"status": "True", "reason": "Passed"}}
+        self.assertEqual(h.judge_available(ok), [])
+        stale = dict(ok, condition={"status": "True", "reason": "Local"})
+        self.assertTrue(any("stale `Local`" in f for f in h.judge_available(stale)))
+        self.assertIsNone(h._cond_is(stale, "True"))
+        self.assertIs(h._cond_is(ok, "True"), ok)
+        down = dict(ok, condition={"status": "False", "reason": "MissingEndpoints"})
+        self.assertIs(h._cond_is(down, "False"), down)
+
+    def test_stale_local_after_takeover_waits_for_the_probe(self) -> None:
+        """The verifier's false `proven` in 0.003s: a taken-over APIService
+        still reporting the native `Available=True` / `Local` is NOT
+        Available; the gate waits for the real probe (`Passed`)."""
+        self.assertTrue(p_stale_local_takeover_waits(h))
+        for native in (False, True):
+            with self.subTest(native=native):
+                fc, ev, rep = run_scenario(bugs=("stale_local_on_takeover",), native=native, require_native_yield=native)
+                self.assertEqual(rep["verdict"], "PASS", rep["failures"])
+                av = ev["checks"]["available"]
+                self.assertEqual(av["condition"]["reason"], "Passed")
+                self.assertGreaterEqual(av["elapsed_s"], 10.0)
+                if native:
+                    # Restoring the native APIService still accepts `Local`.
+                    nr = ev["teardown"]["native_resumed"]
+                    self.assertIs(nr["ok"], True)
+                    self.assertEqual(nr["condition"]["reason"], "Local")
+
+    def test_stale_local_forever_and_after_scale_fail(self) -> None:
+        self.assertTrue(p_stale_local_never_available(h))
+        self.assertTrue(p_bug("stale_local_after_scale")(h))
+        _, _, rep = run_scenario(bugs=("stale_local_after_scale",))
+        self.assertTrue(any("did not return to Available=True" in f for f in rep["failures"]), rep["failures"])
 
     def test_native_that_does_not_resume_fails(self) -> None:
         fc, ev, rep = run_scenario(bugs=("native_no_resume",), native=True)
@@ -1931,8 +1984,15 @@ class TestNodeLocalAndCli(unittest.TestCase):
         self.assertEqual(argv[-1], "--enable-metrics-api")
         self.assertNotIn("--no-metrics-api", argv)
         self.assertNotIn("--disable-builtin-metrics", argv)
+        # Stock metrics-server's APIService is `insecureSkipTLSVerify: true`:
+        # the node-local server must opt in (its default stays false).
+        self.assertEqual(argv.count("--allow-insecure-apiservice-tls"), 1)
+        self.assertEqual(argv[-2], "--allow-insecure-apiservice-tls")
         off = h.server_argv(pathlib.Path("/b"), self.RUN_INFO, True)
         self.assertEqual(off[-1], "--no-metrics-api")
+        self.assertEqual(off.count("--allow-insecure-apiservice-tls"), 1)
+        self.assertEqual(h.required_server_flags(False), ["--enable-metrics-api", "--allow-insecure-apiservice-tls"])
+        self.assertEqual(h.required_server_flags(True), ["--no-metrics-api", "--allow-insecure-apiservice-tls"])
         self.assertNotIn("--enable-metrics-api", off)
         self.assertNotIn("--disable-builtin-metrics", off)
         self.assertEqual(h.metrics_api_flag(False), "--enable-metrics-api")
@@ -1945,6 +2005,15 @@ class TestNodeLocalAndCli(unittest.TestCase):
         self.assertTrue(h.server_supports_flag(help_text, "--no-metrics-api"))
         self.assertFalse(h.server_supports_flag(help_text, "--disable-builtin-metrics"))
         self.assertFalse(h.server_supports_flag("  --no-metrics-api-x", "--no-metrics-api"))
+        self.assertTrue(h.server_supports_flag("  --allow-insecure-apiservice-tls[=BOOL]\n", "--allow-insecure-apiservice-tls"))
+        self.assertFalse(h.server_supports_flag("  --allow-insecure-apiservice-tls-x[=BOOL]\n", "--allow-insecure-apiservice-tls"))
+        self.assertTrue(p_real_help_offers_insecure_apiservice_tls(h))
+
+    def test_server_default_for_insecure_apiservice_tls_stays_false(self) -> None:
+        """The harness opts in explicitly; the shipped default is unchanged."""
+        src = CLI_RS.read_text(encoding="utf-8")
+        self.assertIn('"--allow-insecure-apiservice-tls" =>', src)
+        self.assertIn("front-proxy client cert over unverified TLS (default: false)", src)
 
     def test_mounts_and_workdir_removal(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2295,6 +2364,36 @@ def p_happy(mod: Any) -> bool:
 
 def p_happy_native(mod: Any) -> bool:
     return _verdict(mod, native=True, require_native_yield=True) == "PASS"
+
+
+def p_stale_local_takeover_waits(mod: Any) -> bool:
+    _, ev, rep = run_scenario(mod, bugs=("stale_local_on_takeover",))
+    av = (ev.get("checks") or {}).get("available") or {}
+    return rep["verdict"] == "PASS" and (av.get("condition") or {}).get("reason") == "Passed"
+
+
+def p_stale_local_never_available(mod: Any) -> bool:
+    _, _, rep = run_scenario(mod, bugs=("stale_local_forever",))
+    return (
+        rep["verdict"] == "FAIL"
+        and rep["exit_criteria"]["APIService Available=True"] == "failed"
+        and any("stale `Local`" in f for f in rep["failures"])
+    )
+
+
+def p_node_local_opts_into_insecure_apiservice_tls(mod: Any) -> bool:
+    run = TestNodeLocalAndCli.RUN_INFO
+    return all(mod.server_argv(pathlib.Path("/b"), run, off).count("--allow-insecure-apiservice-tls") == 1 for off in (False, True))
+
+
+def p_insecure_apiservice_tls_preflighted(mod: Any) -> bool:
+    return all("--allow-insecure-apiservice-tls" in mod.required_server_flags(off) for off in (False, True))
+
+
+def p_real_help_offers_insecure_apiservice_tls(mod: Any) -> bool:
+    """The shipped `--help` line (`cli.rs`) is `--allow-insecure-apiservice-tls[=BOOL]`."""
+    help_lines = [ln for ln in CLI_RS.read_text(encoding="utf-8").splitlines() if ln.lstrip().startswith("--allow-insecure-apiservice-tls[")]
+    return len(help_lines) == 1 and mod.server_supports_flag(help_lines[0] + "\n", "--allow-insecure-apiservice-tls")
 
 
 def p_bug(bug: str) -> Callable[[Any], bool]:
@@ -3418,6 +3517,16 @@ MUTATIONS: list[tuple[str, str, str, Callable[[Any], bool]]] = [
     ("r4-review-groups-superset-accepted", "    bad_groups = [r for r in mine if want_groups is None or frozenset(r[\"review\"][\"groups\"]) != want_groups]", "    bad_groups = [r for r in mine if want_groups is None or not want_groups <= frozenset(r[\"review\"][\"groups\"])]", p_r4_widened_review_groups_fail),
     ("r4-review-groups-not-parsed", "        review[\"groups\"] = list(ar[\"groups\"])\n", "        review[\"groups\"] = sorted(expected_sa_groups(ar[\"user\"]) or [])\n", p_r4_empty_review_groups_fail),
     ("r4-front-groups-unchecked", " and r[\"status\"] == 200 and frozenset(r[\"groups\"]) == want_groups]", " and r[\"status\"] == 200]", p_r4_front_groups_checked),
+    # --- stock metrics-server on the node-local release server: insecureSkipTLSVerify opt-in
+    ("node-local-insecure-apiservice-tls-not-passed", "    argv.append(INSECURE_APISERVICE_TLS_FLAG)\n", "", p_node_local_opts_into_insecure_apiservice_tls),
+    ("node-local-insecure-apiservice-tls-not-preflighted", "    return [metrics_api_flag(no_metrics_api), INSECURE_APISERVICE_TLS_FLAG]", "    return [metrics_api_flag(no_metrics_api)]", p_insecure_apiservice_tls_preflighted),
+    ("help-optional-value-flag-unrecognized", "(\\s|=|,|\\[|$)", "(\\s|=|,|$)", p_real_help_offers_insecure_apiservice_tls),
+    # --- a Service-backed APIService is never Available by a stale `Local` reason
+    ("available-poll-accepts-stale-local", '    ok = service_backed_available(cond) if want == "True" else cond.get("status") == want', '    ok = cond.get("status") == want', p_stale_local_takeover_waits),
+    ("available-judge-accepts-stale-local", '== "True" and not service_backed_available(e.get("condition")):\n', '== "True" and False:\n', p_stale_local_never_available),
+    ("service-backed-helper-accepts-local", '    return c.get("status") == "True" and c.get("reason") != "Local"', '    return c.get("status") == "True"', p_stale_local_never_available),
+    ("scale-up-judge-accepts-stale-local", '    if not service_backed_available((e.get("up") or {}).get("condition")) or not',
+     '    if ((e.get("up") or {}).get("condition") or {}).get("status") != "True" or not', p_bug("stale_local_after_scale")),
 ]
 
 
