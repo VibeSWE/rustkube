@@ -76,7 +76,7 @@ async fn host_network_sandbox_request_and_dual_stack_host_ips_survive_restart() 
     assert_eq!(got.status.pod_ip, HOST_IP, "adopted: still the node IP");
     assert_eq!(host_ips(&got), [HOST_IP, HOST_IP6]);
     assert!(h.net.setups().is_empty(), "no CNI ADD after a restart");
-    assert_eq!(h.rt.sandbox_uids(), [uid.clone()]);
+    assert_eq!(h.rt.sandbox_uids(), std::slice::from_ref(&uid));
     assert_eq!(
         h.ops_matching("start app#").len(),
         1,
