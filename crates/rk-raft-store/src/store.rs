@@ -48,8 +48,8 @@ use std::thread::{JoinHandle, ThreadId};
 
 use rk_mvcc_cacher::{MvccCacher, MvccWatch};
 use rk_store_api::{
-    BatchTxnRequest, BatchTxnResponse, KvStore, ListPage, Revision, StoreError, TxnOutcome,
-    TxnRequest,
+    BatchTxnRequest, BatchTxnResponse, KvStore, ListPage, ListPageOpts, Revision, StoreError,
+    TxnOutcome, TxnRequest,
 };
 use rk_wal::{BlockStore, LinuxDirectStore, LinuxStoreConfig};
 
@@ -817,6 +817,19 @@ impl KvStore for RaftStore {
             self.shared
                 .mvcc
                 .list_page_counted(prefix, start_after, limit, at)
+                .map(|c| c.page)
+        }))
+    }
+
+    fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> impl Future<Output = core::result::Result<ListPage, StoreError>> + Send {
+        core::future::ready(self.fence().and_then(|()| {
+            self.shared
+                .mvcc
+                .list_page_counted_opts(prefix, opts)
                 .map(|c| c.page)
         }))
     }

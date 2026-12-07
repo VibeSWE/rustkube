@@ -31,8 +31,8 @@ use rk_crd::table::{TableListMeta, TableOpts};
 use rk_crd::{CompiledCrd, CompiledVersion};
 use rk_meta_soa::LabelSelector;
 use rk_store_api::{
-    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, Revision, StoreError, TxnReturnFlags,
-    WriteOp,
+    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, ListBound, ListPageOpts, Revision,
+    StoreError, TxnReturnFlags, WriteOp,
 };
 use rk_wire::{
     EndpointKind, Negotiated, NegotiationContext, RequestInfo, ServedFormats, Target, Verb,
@@ -54,8 +54,10 @@ use crate::auth::{AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, ListParams, MAX_RETRIES, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
-    encode_continue, mark_as_deleting, parse_rv, rel_key, rv_string, validate_list_params,
+    ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, MAX_RETRIES,
+    REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers, encode_continue,
+    encode_inconsistent_continue, grow_list_fetch_limit, mark_as_deleting, parse_rv, rel_key,
+    rv_string, validate_list_params,
 };
 use crate::quota::{ChargeReq, QuotaCharge};
 use crate::rest::{
@@ -514,11 +516,12 @@ pub(crate) struct CrSelectors {
 
 impl CrSelectors {
     pub(crate) fn parse(ver: &CompiledVersion, label: &str, field: &str) -> ApiResult<Self> {
-        let labels = if label.trim().is_empty() {
+        let labels = if label.is_empty() {
             None
         } else {
-            let sel = LabelSelector::parse(label)
-                .map_err(|e| ApiError::bad_request(format!("unable to parse requirement: {e}")))?;
+            let sel = LabelSelector::parse(label).map_err(|e| {
+                ApiError::bad_request(format!("unable to parse requirement: {}", e.0))
+            })?;
             (!sel.is_everything()).then_some(sel)
         };
         let fields = FieldSelector::parse(field)?;
@@ -1422,62 +1425,101 @@ where
         validate_list_params(p)?;
         let sel = CrSelectors::parse(&r.ver, &p.label_selector, &p.field_selector)?;
         let prefix = r.collection(ns);
-        let (at, mut start_after) = self.list_start(p, &prefix).await?;
+        let (at, start_from) = self.list_start(p, &prefix).await?;
+        let is_continuation = start_from.is_some();
+        let mut require_lease = at.is_some() && is_continuation;
         let limit = usize::try_from(p.limit).unwrap_or(0);
-        let mut items = Vec::new();
-        let mut pinned = at;
-        let mut cont: Option<String> = None;
-        loop {
-            let page_limit = if limit == 0 {
-                0
-            } else {
-                (limit - items.len()).max(1)
-            };
-            let page = self
-                .store
-                .list_page(
-                    prefix.as_bytes(),
-                    start_after.as_deref(),
-                    page_limit,
-                    pinned,
-                )
-                .await
-                .map_err(|e| ApiError::store(r.gr(), "", &e))?;
-            pinned = Some(page.rev);
-            let mut last_key: Option<Bytes> = None;
-            let n = page.entries.len();
-            // One conversion pass per page: a cross-version page of a
-            // `strategy: Webhook` CRD is ONE ConversionReview.
-            let objs = with_conversions(|| {
-                page.entries
-                    .iter()
-                    .map(|e| decode_storage(&e.value, &r.crd, &r.ver, &rv_string(e.mod_rev)))
-                    .collect::<ApiResult<Vec<_>>>()
-            })
-            .await?;
-            for ((i, e), obj) in page.entries.iter().enumerate().zip(objs) {
-                last_key = Some(e.key.clone());
-                if sel.matches(&r.ver, &obj) {
-                    items.push(obj);
-                    if limit > 0 && items.len() >= limit {
-                        if i + 1 < n || page.continue_after.is_some() {
-                            cont = Some(rel_key(&e.key, &prefix));
+        let mut fresh_retries = 0u8;
+        let (pinned, cont, remaining, items) = 'fresh: loop {
+            let mut cursor = start_from.clone();
+            let mut items = Vec::new();
+            let mut pinned = at;
+            let mut cont: Option<String> = None;
+            let mut remaining: Option<u64> = None;
+            // Start at the caller's requested `limit` (`0` = unbounded) and double
+            // on selector-miss refills up to `LIST_REFILL_MAX_LIMIT`
+            // (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:909-916`).
+            let mut fetch_limit = limit;
+            loop {
+                let page = match self
+                    .list_page_with_lease_fallback(
+                        prefix.as_bytes(),
+                        ListPageOpts {
+                            bound: cursor.as_deref().map_or(ListBound::Prefix, ListBound::From),
+                            limit: fetch_limit,
+                            at: pinned,
+                            require_lease,
+                        },
+                        &mut require_lease,
+                    )
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(StoreError::Compacted { .. })
+                        if at.is_none() && fresh_retries < FRESH_LIST_RETRIES =>
+                    {
+                        fresh_retries += 1;
+                        continue 'fresh;
+                    }
+                    Err(e) => {
+                        return Err(
+                            if let (true, StoreError::Compacted { .. }) = (is_continuation, &e) {
+                                let rel = cursor
+                                    .as_deref()
+                                    .map(|b| rel_key(b, &prefix))
+                                    .unwrap_or_default();
+                                ApiError::expired_with_continue(
+                                    CONTINUE_EXPIRED,
+                                    encode_inconsistent_continue(&rel),
+                                )
+                            } else {
+                                ApiError::store(r.gr(), "", &e)
+                            },
+                        );
+                    }
+                };
+                pinned = Some(page.rev);
+                let mut last_key: Option<Bytes> = None;
+                let n = page.entries.len();
+                // One conversion pass per page: a cross-version page of a
+                // `strategy: Webhook` CRD is ONE ConversionReview.
+                let objs = with_conversions(|| {
+                    page.entries
+                        .iter()
+                        .map(|e| decode_storage(&e.value, &r.crd, &r.ver, &rv_string(e.mod_rev)))
+                        .collect::<ApiResult<Vec<_>>>()
+                })
+                .await?;
+                for ((i, e), obj) in page.entries.iter().enumerate().zip(objs) {
+                    last_key = Some(e.key.clone());
+                    if sel.matches(&r.ver, &obj) {
+                        items.push(obj);
+                        if limit > 0 && items.len() >= limit {
+                            if i + 1 < n || page.continue_after.is_some() {
+                                cont = Some(rel_key(&e.key, &prefix));
+                                remaining = page
+                                    .remaining_item_count
+                                    .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
+                if cont.is_some()
+                    || page.continue_after.is_none()
+                    || (limit > 0 && items.len() >= limit)
+                {
+                    break;
+                }
+                cursor = page.continue_after.or(last_key).map(|b| {
+                    let mut next = b.to_vec();
+                    next.push(0);
+                    next
+                });
+                fetch_limit = grow_list_fetch_limit(fetch_limit);
             }
-            if cont.is_some()
-                || page.continue_after.is_none()
-                || (limit > 0 && items.len() >= limit)
-            {
-                break;
-            }
-            start_after = page
-                .continue_after
-                .map(|b| b.to_vec())
-                .or_else(|| last_key.map(|b| b.to_vec()));
-        }
+            break 'fresh (pinned, cont, remaining, items);
+        };
         let rev = pinned.unwrap_or_else(|| self.store.current_revision());
         let mut meta = TableListMeta {
             resource_version: rv_string(rev),
@@ -1485,11 +1527,12 @@ where
         };
         if let Some(start) = cont {
             if sel.is_everything() {
-                meta.remaining_item_count = self.count_after(&prefix, &start, rev).await?;
+                meta.remaining_item_count = remaining
+                    .filter(|&n| n <= REMAINING_COUNT_BUDGET as u64)
+                    .and_then(|n| i64::try_from(n).ok());
             }
             meta.continue_ = encode_continue(rev, &start);
         }
-        let _ = REMAINING_COUNT_BUDGET;
         Ok((meta, items))
     }
 

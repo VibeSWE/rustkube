@@ -12,6 +12,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rk_apiserver::{ApiPipeline, ApiServer, ChainAuthenticator, ServerHandle, TlsConfig};
 use rk_mvcc_cacher::MvccCacher;
+use rk_store_api::KvStore;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -2675,6 +2676,1749 @@ fn r3_p1_1_future_rv_watch_with_i64_max_timeout_returns_504_without_panic() {
             "ResourceVersionTooLarge",
             "{evs:?}"
         );
+
+        srv.shutdown().await;
+    });
+}
+
+#[test]
+fn ls1_expired_continue_returns_inconsistent_token_and_resumes() {
+    rt().block_on(async {
+        let store = MvccCacher::new();
+        let api = ApiPipeline::new(store.clone()).with_crds();
+        let srv = start(api).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let hdrs = [
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ];
+        // Create 8 ConfigMaps c00..c07 in default namespace.
+        for i in 0..8 {
+            let cm = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": format!("c{i:02}")},
+            });
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces/default/configmaps",
+                    &hdrs,
+                    serde_json::to_vec(&cm).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+
+        // Page 1: limit=3 -> [c00, c01, c02] + continue token.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/configmaps?limit=3",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200);
+        let page1: Value = serde_json::from_slice(&body).unwrap();
+        let rev1 = page1["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("page1 rv")
+            .to_owned();
+        let tok1 = page1["metadata"]["continue"]
+            .as_str()
+            .expect("page1 continue token")
+            .to_owned();
+
+        // Evict the 64-entry pin lease via 70 paginated lists at distinct RVs while
+        // keeping rev1 above the compaction floor.
+        for i in 0..70 {
+            let cm = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": format!("churn-{i:03}")},
+            });
+            let _ = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces/kube-public/configmaps",
+                    &hdrs,
+                    serde_json::to_vec(&cm).unwrap(),
+                )
+                .await;
+            let _ = c
+                .req(
+                    "GET",
+                    "/api/v1/namespaces/kube-public/configmaps?limit=1",
+                    &[("accept", "application/json")],
+                    Vec::new(),
+                )
+                .await;
+        }
+
+        // Upstream (`storage/cacher/delegator.go:157`, `storage/etcd3/store.go:885`):
+        // a cache/lease miss falls back to a revision-pinned read at the token's RV
+        // and returns 200 OK at rev1 as long as rev1 is above the compaction floor.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={tok1}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let page_fallback: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page_fallback["metadata"]["resourceVersion"], rev1);
+        let fallback_names: Vec<&str> = page_fallback["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(fallback_names, ["c03", "c04", "c05"]);
+
+        // Once genuinely compacted past rev1, continuing with tok1 returns 410 Expired
+        // with CONTINUE_EXPIRED AND a resumable rv=-1 token in Status.metadata.continue.
+        let head = store.current_revision();
+        let _ = store.compact_sync(head);
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={tok1}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 410, "{}", String::from_utf8_lossy(&body));
+        let st: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(st["reason"], "Expired");
+        assert_eq!(
+            st["message"].as_str().unwrap(),
+            rk_apiserver::pipeline::CONTINUE_EXPIRED
+        );
+        let inc_tok = st["metadata"]["continue"]
+            .as_str()
+            .expect("410 Status must carry metadata.continue");
+        assert_eq!(
+            rk_apiserver::pipeline::decode_continue(inc_tok).unwrap(),
+            (None, "c02\0".to_owned())
+        );
+
+        // Following the inconsistent token resumes from c02 at latest RV.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={inc_tok}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let page2: Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<&str> = page2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["c03", "c04", "c05"]);
+        assert!(page2["metadata"]["continue"].as_str().is_some());
+
+        // Also test forged upstream leading-slash rv=-1 token.
+
+        let forged = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            "{\"v\":\"meta.k8s.io/v1\",\"rv\":-1,\"start\":\"/c02\\u0000\"}",
+        );
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={forged}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let page_forged: Value = serde_json::from_slice(&body).unwrap();
+        let forged_names: Vec<&str> = page_forged["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(forged_names, ["c03", "c04", "c05"]);
+
+        // Clean cursor without trailing NUL seeks inclusively (`cacher/store/store_btree.go:264`):
+        // naming an existing object ("c02") must include "c02" itself, whereas "c02\0" skips it.
+        let clean_forged = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            r#"{"v":"meta.k8s.io/v1","rv":-1,"start":"c02"}"#,
+        );
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={clean_forged}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let page_clean: Value = serde_json::from_slice(&body).unwrap();
+        let clean_names: Vec<&str> = page_clean["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(clean_names, ["c02", "c03", "c04"]);
+
+        // Same inclusive-seek contract on cluster-scoped Namespaces ("default" included).
+        for ns in ["default", "kube-node-lease", "kube-public", "kube-system"] {
+            let obj = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns}});
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces",
+                    &hdrs,
+                    serde_json::to_vec(&obj).unwrap(),
+                )
+                .await;
+            assert!(
+                code == 201 || code == 409,
+                "{ns}: {} {}",
+                code,
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let clean_ns = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            r#"{"v":"meta.k8s.io/v1","rv":-1,"start":"default"}"#,
+        );
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces?limit=2&continue={clean_ns}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let page_ns: Value = serde_json::from_slice(&body).unwrap();
+        let ns_names: Vec<&str> = page_ns["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(ns_names, ["default", "kube-node-lease"]);
+
+        srv.shutdown().await;
+    });
+}
+
+#[test]
+fn ls2_label_selector_gt_lt_list_and_watch() {
+    rt().block_on(async {
+        let store = MvccCacher::new();
+        let api = ApiPipeline::new(store);
+        let srv = start(api).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let hdrs = [
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ];
+        for (name, val) in [("n1", "1"), ("n5", "5"), ("n10", "10"), ("nx", "abc")] {
+            let cm = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": name, "labels": {"num": val}},
+            });
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces/default/configmaps",
+                    &hdrs,
+                    serde_json::to_vec(&cm).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+
+        for (query, want) in [
+            ("num%3E3", vec!["n10", "n5"]),
+            ("num%3C6", vec!["n1", "n5"]),
+            ("num%3E3,num%3C6", vec!["n5"]),
+            ("num%20%3E%203", vec!["n10", "n5"]),
+            ("!num,num%3E1", vec![]),
+        ] {
+            let (code, _, body) = c
+                .req(
+                    "GET",
+                    &format!("/api/v1/namespaces/default/configmaps?labelSelector={query}"),
+                    &[("accept", "application/json")],
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(code, 200, "{query}: {}", String::from_utf8_lossy(&body));
+            let list: Value = serde_json::from_slice(&body).unwrap();
+            let mut names: Vec<&str> = list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|it| it["metadata"]["name"].as_str().unwrap())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, want, "{query}");
+        }
+
+        for (bad, raw_val) in [("num%3Eabc", "abc"), ("num%3E1.5", "1.5"), ("num%3E", "")] {
+            let (code, _, body) = c
+                .req(
+                    "GET",
+                    &format!("/api/v1/namespaces/default/configmaps?labelSelector={bad}"),
+                    &[("accept", "application/json")],
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(code, 400, "{bad}: {}", String::from_utf8_lossy(&body));
+            let st: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                st["message"].as_str().unwrap(),
+                format!(
+                    "unable to parse requirement: values[0]: Invalid value: {raw_val:?}: for 'Gt', 'Lt' operators, the value must be an integer"
+                ),
+                "{bad}: {st}"
+            );
+        }
+
+        // Upstream lexer (`selector.go:517`) only treats ASCII space/tab/CR/LF as
+        // whitespace; NBSP (U+00A0 = %C2%A0) is part of the value and rejected 400.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/configmaps?labelSelector=num%3E%C2%A03",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 400, "NBSP must be rejected: {}", String::from_utf8_lossy(&body));
+        let st_nbsp: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            st_nbsp["message"]
+                .as_str()
+                .unwrap()
+                .contains("for 'Gt', 'Lt' operators, the value must be an integer"),
+            "NBSP message: {st_nbsp}"
+        );
+
+        // Watch path with Gt labelSelector delivers only matching events.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/configmaps?watch=true&labelSelector=num%3E3&timeoutSeconds=1",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let mut watched: Vec<String> = String::from_utf8_lossy(&body)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|ev| ev["type"] == "ADDED")
+            .map(|ev| ev["object"]["metadata"]["name"].as_str().unwrap().to_owned())
+            .collect();
+        watched.sort();
+        assert_eq!(watched, ["n10", "n5"]);
+
+        srv.shutdown().await;
+    });
+}
+
+#[test]
+fn ls3_pod_field_selector_spec_host_and_pod_ips() {
+    rt().block_on(async {
+        let store = MvccCacher::new();
+        let api = ApiPipeline::new(store);
+        let srv = start(api).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let hdrs = [
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ];
+        for (name, node) in [("p1", "node-x"), ("p2", "")] {
+            let mut pod = json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": name},
+                "spec": {"containers": [{"name": "c", "image": "busybox"}]},
+            });
+            if !node.is_empty() {
+                pod["spec"]["nodeName"] = json!(node);
+            }
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces/default/pods",
+                    &hdrs,
+                    serde_json::to_vec(&pod).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+
+        for (query, want) in [
+            ("spec.host%3Dnode-x", vec!["p1"]),
+            ("spec.host%3D", vec!["p2"]),
+            ("status.podIPs%3D", vec!["p1", "p2"]),
+            ("status.podIPs%3D1.2.3.4", vec![]),
+            ("status.podIPs!%3D1.2.3.4", vec!["p1", "p2"]),
+        ] {
+            let (code, _, body) = c
+                .req(
+                    "GET",
+                    &format!("/api/v1/namespaces/default/pods?fieldSelector={query}"),
+                    &[("accept", "application/json")],
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(code, 200, "{query}: {}", String::from_utf8_lossy(&body));
+            let list: Value = serde_json::from_slice(&body).unwrap();
+            let mut names: Vec<&str> = list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|it| it["metadata"]["name"].as_str().unwrap())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, want, "{query}");
+        }
+
+        // Watch path with legacy spec.host fieldSelector.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/pods?watch=true&fieldSelector=spec.host%3Dnode-x&timeoutSeconds=1",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let watched: Vec<String> = String::from_utf8_lossy(&body)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|ev| ev["type"] == "ADDED")
+            .map(|ev| ev["object"]["metadata"]["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(watched, ["p1"]);
+
+        srv.shutdown().await;
+    });
+}
+
+/// R2 P1-1: Following an expired Events or CRD continue recovery token (`rv = -1`)
+/// must never require a lease and must paginate cleanly all the way to the end.
+#[test]
+fn r2_p1_1_expired_events_and_crd_recovery_tokens_complete_to_end() {
+    rt().block_on(async {
+        let store = MvccCacher::new();
+        let api = ApiPipeline::new(store.clone()).with_crds();
+        let srv = start(api).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let hdrs = [
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ];
+
+        // 1. Core v1 Events (which probes `legacy_collection_prefix`).
+        for i in 0..4 {
+            let ev = json!({
+                "apiVersion": "v1",
+                "kind": "Event",
+                "metadata": {"name": format!("ev{i:02}"), "namespace": "default"},
+                "involvedObject": {"kind": "ConfigMap", "name": "cm", "namespace": "default"},
+                "reason": "Test",
+                "message": "hello",
+            });
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces/default/events",
+                    &hdrs,
+                    serde_json::to_vec(&ev).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+
+        // Page 1: limit=1 -> ["ev00"] + continue token.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/events?limit=1",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let p1: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(p1["items"][0]["metadata"]["name"], "ev00");
+        let expired_tok = p1["metadata"]["continue"]
+            .as_str()
+            .expect("events page1 continue")
+            .to_owned();
+
+        // Unpinning without compaction still succeeds at p1_rev (lease-miss fallback),
+        // while compacting past p1_rev yields 410 Expired with rv=-1 recovery token.
+        let p1_rev: u64 = p1["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        store.unpin(rk_store_api::Revision(p1_rev));
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/events?limit=1&continue={expired_tok}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "unpinned events token above floor must succeed: {}", String::from_utf8_lossy(&body));
+
+        let bump = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "compact-bump-ev"}});
+        let (code, _, _) = c
+            .req(
+                "POST",
+                "/api/v1/namespaces/kube-public/configmaps",
+                &hdrs,
+                serde_json::to_vec(&bump).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201);
+        let _ = store.compact_sync(store.current_revision());
+
+        // Requesting with compacted token returns 410 Expired with rv=-1 recovery token.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/events?limit=1&continue={expired_tok}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 410, "{}", String::from_utf8_lossy(&body));
+        let st: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(st["message"], rk_apiserver::pipeline::CONTINUE_EXPIRED);
+        let mut next_tok = st["metadata"]["continue"]
+            .as_str()
+            .expect("events 410 recovery token")
+            .to_owned();
+
+        // Follow the recovery token and all subsequent tokens until the end of the list.
+        let mut got_events = Vec::new();
+        for step in 0..8 {
+            let (code, _, body) = c
+                .req(
+                    "GET",
+                    &format!("/api/v1/namespaces/default/events?limit=1&continue={next_tok}"),
+                    &[("accept", "application/json")],
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(
+                code,
+                200,
+                "events step {step} must not loop 410: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let page: Value = serde_json::from_slice(&body).unwrap();
+            for it in page["items"].as_array().unwrap() {
+                got_events.push(it["metadata"]["name"].as_str().unwrap().to_owned());
+            }
+            match page["metadata"]["continue"].as_str() {
+                Some(t) if !t.is_empty() => next_tok = t.to_owned(),
+                _ => break,
+            }
+        }
+        assert_eq!(got_events, ["ev01", "ev02", "ev03"]);
+
+        // 2. CustomResourceDefinition (`cr_list`) recovery token follows to the end.
+        let crd = json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": "widgets.example.io"},
+            "spec": {
+                "group": "example.io",
+                "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+                "scope": "Namespaced",
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object"}}
+                }]
+            }
+        });
+        let (code, _, body) = c
+            .req(
+                "POST",
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+                &hdrs,
+                serde_json::to_vec(&crd).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        for i in 0..4 {
+            let w = json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": format!("w{i:02}")},
+            });
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/apis/example.io/v1/namespaces/default/widgets",
+                    &hdrs,
+                    serde_json::to_vec(&w).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/apis/example.io/v1/namespaces/default/widgets?limit=1",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let wp1: Value = serde_json::from_slice(&body).unwrap();
+        let w_expired = wp1["metadata"]["continue"].as_str().unwrap().to_owned();
+        let wp1_rev: u64 = wp1["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        store.unpin(rk_store_api::Revision(wp1_rev));
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!(
+                    "/apis/example.io/v1/namespaces/default/widgets?limit=1&continue={w_expired}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "unpinned crd token above floor must succeed: {}", String::from_utf8_lossy(&body));
+
+        let bump2 = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "compact-bump-crd"}});
+        let (code, _, _) = c
+            .req(
+                "POST",
+                "/api/v1/namespaces/kube-public/configmaps",
+                &hdrs,
+                serde_json::to_vec(&bump2).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201);
+        let _ = store.compact_sync(store.current_revision());
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!(
+                    "/apis/example.io/v1/namespaces/default/widgets?limit=1&continue={w_expired}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 410, "{}", String::from_utf8_lossy(&body));
+        let wst: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(wst["message"], rk_apiserver::pipeline::CONTINUE_EXPIRED);
+        let mut w_tok = wst["metadata"]["continue"]
+            .as_str()
+            .expect("crd 410 recovery token")
+            .to_owned();
+
+        let mut got_widgets = Vec::new();
+        for step in 0..8 {
+            let (code, _, body) = c
+                .req(
+                    "GET",
+                    &format!(
+                        "/apis/example.io/v1/namespaces/default/widgets?limit=1&continue={w_tok}"
+                    ),
+                    &[("accept", "application/json")],
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(
+                code,
+                200,
+                "crd step {step} failed: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let page: Value = serde_json::from_slice(&body).unwrap();
+            for it in page["items"].as_array().unwrap() {
+                got_widgets.push(it["metadata"]["name"].as_str().unwrap().to_owned());
+            }
+            match page["metadata"]["continue"].as_str() {
+                Some(t) if !t.is_empty() => w_tok = t.to_owned(),
+                _ => break,
+            }
+        }
+        assert_eq!(got_widgets, ["w01", "w02", "w03"]);
+
+        srv.shutdown().await;
+    });
+}
+
+/// R2 P1-2: `remainingItemCount` must come from the same snapshot read as the
+/// page itself — revoking the lease immediately after the page read must not
+/// trigger a second leased read or turn a succeeded page into a tokenless 410.
+#[test]
+fn r2_p1_2_continuation_computes_remaining_without_second_leased_read() {
+    use rk_store_api::{
+        BatchTxnRequest, BatchTxnResponse, KvEntry, ListBound, ListPage, ListPageOpts, Revision,
+        StoreError, TxnOutcome, TxnRequest,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct RevokeAfterPage {
+        inner: MvccCacher,
+        revoke_next: Arc<AtomicBool>,
+        list_calls: Arc<AtomicUsize>,
+    }
+
+    impl RevokeAfterPage {
+        fn after_list(&self, rev: Revision, is_cont: bool) {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            if is_cont && self.revoke_next.swap(false, Ordering::SeqCst) {
+                self.inner.unpin(rev);
+            }
+        }
+    }
+
+    impl KvStore for RevokeAfterPage {
+        type Watch = <MvccCacher as KvStore>::Watch;
+        fn current_revision(&self) -> Revision {
+            self.inner.current_revision()
+        }
+        fn watch_progress_revision(&self) -> Revision {
+            self.inner.watch_progress_revision()
+        }
+        fn compacted_revision(&self) -> Revision {
+            self.inner.compacted_revision()
+        }
+        async fn read_index(&self) -> Result<Revision, StoreError> {
+            self.inner.read_index().await
+        }
+        async fn get(
+            &self,
+            key: &[u8],
+            at: Option<Revision>,
+        ) -> Result<(Option<KvEntry>, Revision), StoreError> {
+            self.inner.get(key, at).await
+        }
+        async fn list_page(
+            &self,
+            prefix: &[u8],
+            start_after: Option<&[u8]>,
+            limit: usize,
+            at: Option<Revision>,
+        ) -> Result<ListPage, StoreError> {
+            let page = self.inner.list_page(prefix, start_after, limit, at).await?;
+            self.after_list(page.rev, start_after.is_some() && at.is_some());
+            Ok(page)
+        }
+        async fn list_page_opts(
+            &self,
+            prefix: &[u8],
+            opts: ListPageOpts<'_>,
+        ) -> Result<ListPage, StoreError> {
+            let page = self.inner.list_page_opts(prefix, opts).await?;
+            self.after_list(
+                page.rev,
+                !matches!(opts.bound, ListBound::Prefix) && opts.at.is_some(),
+            );
+            Ok(page)
+        }
+        async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
+            self.inner.txn(req).await
+        }
+        async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+            self.inner.batch_txn(req).await
+        }
+        async fn compact(&self, rev: Revision) -> Result<Revision, StoreError> {
+            self.inner.compact(rev).await
+        }
+        fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+            self.inner.subscribe(prefix, from_rev)
+        }
+        fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+            self.inner.watch_list(prefix)
+        }
+        fn subscribe_prefixes(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<Self::Watch, StoreError> {
+            self.inner.subscribe_prefixes(prefixes, from_rev)
+        }
+        fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
+            self.inner.watch_list_prefixes(prefixes)
+        }
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<Self::Watch, StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
+        }
+    }
+
+    rt().block_on(async {
+        let store = RevokeAfterPage {
+            inner: MvccCacher::new(),
+            revoke_next: Arc::new(AtomicBool::new(false)),
+            list_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let srv = ApiServer::new(Arc::new(ApiPipeline::new(store.clone()).with_crds()))
+            .with_bookmark_interval(Duration::from_millis(200))
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let hdrs = [
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ];
+
+        // Built-in ConfigMaps: 5 items, page size 2.
+        for i in 0..5 {
+            let cm = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": format!("m{i:02}")},
+            });
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces/default/configmaps",
+                    &hdrs,
+                    serde_json::to_vec(&cm).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/configmaps?limit=2",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200);
+        let p1: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(p1["metadata"]["remainingItemCount"], 3);
+        let tok1 = p1["metadata"]["continue"].as_str().unwrap().to_owned();
+
+        // Arm lease revocation immediately after page 2's first store read.
+        store.list_calls.store(0, Ordering::SeqCst);
+        store.revoke_next.store(true, Ordering::SeqCst);
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=2&continue={tok1}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(
+            code,
+            200,
+            "must not discard succeeded page: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let p2: Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<&str> = p2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["m02", "m03"]);
+        assert_eq!(p2["metadata"]["remainingItemCount"], 1);
+        assert!(p2["metadata"]["continue"].as_str().is_some());
+        assert_eq!(
+            store.list_calls.load(Ordering::SeqCst),
+            1,
+            "expected a single store list read with no second count_after read"
+        );
+
+        // Same invariant for CustomResourceDefinition (`cr_list`).
+        let crd = json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": "gadgets.example.io"},
+            "spec": {
+                "group": "example.io",
+                "names": {"plural": "gadgets", "singular": "gadget", "kind": "Gadget"},
+                "scope": "Namespaced",
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object"}}
+                }]
+            }
+        });
+        let (code, _, body) = c
+            .req(
+                "POST",
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+                &hdrs,
+                serde_json::to_vec(&crd).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        for i in 0..5 {
+            let g = json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Gadget",
+                "metadata": {"name": format!("g{i:02}")},
+            });
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/apis/example.io/v1/namespaces/default/gadgets",
+                    &hdrs,
+                    serde_json::to_vec(&g).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/apis/example.io/v1/namespaces/default/gadgets?limit=2",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200);
+        let gp1: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(gp1["metadata"]["remainingItemCount"], 3);
+        let gtok1 = gp1["metadata"]["continue"].as_str().unwrap().to_owned();
+
+        store.list_calls.store(0, Ordering::SeqCst);
+        store.revoke_next.store(true, Ordering::SeqCst);
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/apis/example.io/v1/namespaces/default/gadgets?limit=2&continue={gtok1}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(
+            code,
+            200,
+            "CRD must not discard succeeded page: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let gp2: Value = serde_json::from_slice(&body).unwrap();
+        let gnames: Vec<&str> = gp2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(gnames, ["g02", "g03"]);
+        assert_eq!(gp2["metadata"]["remainingItemCount"], 1);
+        assert!(gp2["metadata"]["continue"].as_str().is_some());
+        assert_eq!(
+            store.list_calls.load(Ordering::SeqCst),
+            1,
+            "expected a single CRD store list read with no second count_after read"
+        );
+
+        srv.shutdown().await;
+    });
+}
+
+/// R4 P1-2: Evicting a pagination lease (70+ intervening paginated lists at
+/// distinct RVs while the original RV is still above the compaction floor) must
+/// fall back to a revision-pinned read at the original RV (200 OK), returning
+/// 410 only when the revision is genuinely compacted
+/// (`staging/src/k8s.io/apiserver/pkg/storage/cacher/delegator.go:157`,
+/// `staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:885`).
+#[test]
+fn r4_p1_2_evicted_lease_continues_at_original_rv_until_compacted() {
+    rt().block_on(async {
+        let store = MvccCacher::new();
+        let api = ApiPipeline::new(store.clone());
+        let srv = start(api).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let hdrs = [
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ];
+
+        for i in 0..10 {
+            let cm = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": format!("c{i:02}")},
+                "data": {"v": "initial"},
+            });
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces/default/configmaps",
+                    &hdrs,
+                    serde_json::to_vec(&cm).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+
+        // Page 1: limit=3 -> [c00, c01, c02] at rev1.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/configmaps?limit=3",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200);
+        let page1: Value = serde_json::from_slice(&body).unwrap();
+        let rev1 = page1["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("page1 rv")
+            .to_owned();
+        let tok1 = page1["metadata"]["continue"]
+            .as_str()
+            .expect("page1 continue")
+            .to_owned();
+        assert_eq!(page1["metadata"]["remainingItemCount"], 7);
+
+        // Mutate c03 and add c03a AFTER page 1 to verify snapshot consistency.
+        let cm_new = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "c03a"},
+            "data": {"v": "after-page1"},
+        });
+        let (code, _, body) = c
+            .req(
+                "POST",
+                "/api/v1/namespaces/default/configmaps",
+                &hdrs,
+                serde_json::to_vec(&cm_new).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/configmaps/c03",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200);
+        let mut c03_obj: Value = serde_json::from_slice(&body).unwrap();
+        c03_obj["data"]["v"] = json!("mutated");
+        let (code, _, body) = c
+            .req(
+                "PUT",
+                "/api/v1/namespaces/default/configmaps/c03",
+                &hdrs,
+                serde_json::to_vec(&c03_obj).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+
+        // Issue 75 intervening paginated lists at distinct RVs to evict the
+        // 64-entry pin lease for rev1 while keeping rev1 above compaction floor.
+        for i in 0..75 {
+            let cm = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": format!("churn-{i:03}")},
+            });
+            let (code, _, _) = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces/kube-public/configmaps",
+                    &hdrs,
+                    serde_json::to_vec(&cm).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201);
+            let (code, _, _) = c
+                .req(
+                    "GET",
+                    "/api/v1/namespaces/kube-public/configmaps?limit=1",
+                    &[("accept", "application/json")],
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(code, 200);
+        }
+
+        let rev1_u64: u64 = rev1.parse().unwrap();
+        assert!(
+            rev1_u64 >= store.compacted_revision().get(),
+            "rev1 {rev1_u64} must still be above compaction floor {}",
+            store.compacted_revision().get()
+        );
+
+        // Continuing with tok1 MUST succeed 200 at the original RV rev1 with
+        // the consistent pre-mutation snapshot [c03 (initial), c04, c05].
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={tok1}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(
+            code,
+            200,
+            "evicted lease above compaction floor must return 200: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let page2: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page2["metadata"]["resourceVersion"], rev1);
+        assert_eq!(page2["metadata"]["remainingItemCount"], 4);
+        let items2 = page2["items"].as_array().unwrap();
+        let names2: Vec<&str> = items2
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names2, ["c03", "c04", "c05"]);
+        assert_eq!(items2[0]["data"]["v"], "initial");
+
+        // Now genuinely compact past rev1: tok1 must return 410 Expired with
+        // upstream message and resumable rv=-1 continue token.
+        let head = store.current_revision();
+        let _ = store.compact_sync(head);
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={tok1}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 410, "{}", String::from_utf8_lossy(&body));
+        let st: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(st["reason"], "Expired");
+        assert_eq!(
+            st["message"].as_str().unwrap(),
+            rk_apiserver::pipeline::CONTINUE_EXPIRED
+        );
+        let inc_tok = st["metadata"]["continue"]
+            .as_str()
+            .expect("compacted 410 must carry rv=-1 continue token");
+        assert_eq!(
+            rk_apiserver::pipeline::decode_continue(inc_tok).unwrap(),
+            (None, "c02\0".to_owned())
+        );
+
+        // Following the rv=-1 token resumes at latest RV (sees c03 mutated + c03a).
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("/api/v1/namespaces/default/configmaps?limit=3&continue={inc_tok}"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let page_inc: Value = serde_json::from_slice(&body).unwrap();
+        let inc_items = page_inc["items"].as_array().unwrap();
+        let inc_names: Vec<&str> = inc_items
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(inc_names, ["c03", "c03a", "c04"]);
+        assert_eq!(inc_items[0]["data"]["v"], "mutated");
+
+        srv.shutdown().await;
+    });
+}
+
+/// R5 P1 (rule 6): Filtered LIST continuations that suffer selector misses must
+/// double their internal storage fetch chunk size (capped at 10,000, matching
+/// upstream `staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:909-916`)
+/// instead of fetching 1 row per remaining non-match.
+///
+/// Covers all three refill loops: primary LIST (`ApiPipeline::list`), merged
+/// primary+legacy Events (`PrefixCursor::ensure_buf`), and CR `cr_list`.
+#[test]
+fn r5_filtered_continuation_refill_doubles_storage_chunk_size() {
+    use rk_store_api::{
+        BatchOp, BatchTxnRequest, BatchTxnResponse, ExpectRev, KvEntry, ListPage, ListPageOpts,
+        Revision, StoreError, TxnOutcome, TxnRequest, WriteOp,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct ListCountingStore {
+        inner: MvccCacher,
+        list_calls: Arc<AtomicUsize>,
+    }
+
+    impl KvStore for ListCountingStore {
+        type Watch = <MvccCacher as KvStore>::Watch;
+        fn current_revision(&self) -> Revision {
+            self.inner.current_revision()
+        }
+        fn watch_progress_revision(&self) -> Revision {
+            self.inner.watch_progress_revision()
+        }
+        fn compacted_revision(&self) -> Revision {
+            self.inner.compacted_revision()
+        }
+        async fn read_index(&self) -> Result<Revision, StoreError> {
+            self.inner.read_index().await
+        }
+        async fn get(
+            &self,
+            key: &[u8],
+            at: Option<Revision>,
+        ) -> Result<(Option<KvEntry>, Revision), StoreError> {
+            self.inner.get(key, at).await
+        }
+        async fn list_page(
+            &self,
+            prefix: &[u8],
+            start_after: Option<&[u8]>,
+            limit: usize,
+            at: Option<Revision>,
+        ) -> Result<ListPage, StoreError> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_page(prefix, start_after, limit, at).await
+        }
+        async fn list_page_opts(
+            &self,
+            prefix: &[u8],
+            opts: ListPageOpts<'_>,
+        ) -> Result<ListPage, StoreError> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_page_opts(prefix, opts).await
+        }
+        async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
+            self.inner.txn(req).await
+        }
+        async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+            self.inner.batch_txn(req).await
+        }
+        async fn compact(&self, rev: Revision) -> Result<Revision, StoreError> {
+            self.inner.compact(rev).await
+        }
+        fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+            self.inner.subscribe(prefix, from_rev)
+        }
+        fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+            self.inner.watch_list(prefix)
+        }
+        fn subscribe_prefixes(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<Self::Watch, StoreError> {
+            self.inner.subscribe_prefixes(prefixes, from_rev)
+        }
+        fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
+            self.inner.watch_list_prefixes(prefixes)
+        }
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<Self::Watch, StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
+        }
+    }
+
+    let put_batches = |mvcc: &MvccCacher, mut ops: Vec<BatchOp>| {
+        while !ops.is_empty() {
+            let split = ops.len().min(256);
+            let chunk: Vec<BatchOp> = ops.drain(..split).collect();
+            mvcc.batch_txn_sync(BatchTxnRequest::new(chunk)).unwrap();
+        }
+    };
+
+    rt().block_on(async {
+        let store = ListCountingStore {
+            inner: MvccCacher::new(),
+            list_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let srv = ApiServer::new(Arc::new(ApiPipeline::new(store.clone()).with_crds()))
+            .with_bookmark_interval(Duration::from_millis(200))
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let hdrs = [
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ];
+
+        // -------------------------------------------------------------------
+        // 1. Primary ConfigMap LIST: 1 anchor + 499 matches + 5,000 non-matches
+        //    + 2 trailing matches, evicted lease, limit=500.
+        // -------------------------------------------------------------------
+        let make_cm_op = |ns: &str, name: &str, app: &str| {
+            let cm = rk_api_core::ConfigMap {
+                type_meta: rk_api_meta::TypeMeta::new("v1", "ConfigMap"),
+                metadata: rk_api_meta::ObjectMeta {
+                    name: name.to_owned(),
+                    namespace: ns.to_owned(),
+                    uid: format!("uid-{ns}-{name}"),
+                    labels: Some(BTreeMap::from([("app".to_owned(), app.to_owned())])),
+                    ..rk_api_meta::ObjectMeta::default()
+                },
+                ..rk_api_core::ConfigMap::default()
+            };
+            let mut raw = Vec::new();
+            rk_wire::encode_protobuf(&cm, &mut raw).unwrap();
+            let key = rk_apiserver::registry::CONFIGMAPS.key(ns, name);
+            BatchOp {
+                key: Bytes::from(key.into_bytes()),
+                op: WriteOp::Put {
+                    value: Bytes::from(raw),
+                    rv_offset: None,
+                    ttl_secs: None,
+                },
+                expect: ExpectRev::Any,
+            }
+        };
+
+        let mut cm_ops = Vec::with_capacity(5502);
+        cm_ops.push(make_cm_op("default", "a-0000", "x"));
+        for i in 0..499 {
+            cm_ops.push(make_cm_op("default", &format!("m-{i:04}"), "x"));
+        }
+        for i in 0..5_000 {
+            cm_ops.push(make_cm_op("default", &format!("z-{i:04}"), "other"));
+        }
+        cm_ops.push(make_cm_op("default", "zz-00", "x"));
+        cm_ops.push(make_cm_op("default", "zz-01", "x"));
+        put_batches(&store.inner, cm_ops);
+
+        // Page 1: limit=1 -> ["a-0000"] + continue token at rev1.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dx&limit=1",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let p1: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(p1["items"][0]["metadata"]["name"], "a-0000");
+        let rev1 = p1["metadata"]["resourceVersion"].as_str().unwrap().to_owned();
+        let tok1 = p1["metadata"]["continue"].as_str().unwrap().to_owned();
+
+        // Evict rev1's pin lease via 75 intervening writes + paginated lists in kube-public.
+        for i in 0..75 {
+            store
+                .inner
+                .batch_txn_sync(BatchTxnRequest::new(vec![make_cm_op(
+                    "kube-public",
+                    &format!("churn-{i:03}"),
+                    "churn",
+                )]))
+                .unwrap();
+            let (code, _, _) = c
+                .req(
+                    "GET",
+                    "/api/v1/namespaces/kube-public/configmaps?limit=1",
+                    &[("accept", "application/json")],
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(code, 200);
+        }
+
+        // Page 2 with evicted lease: 499 matches + 5,000 non-matches + zz-00 (500th match).
+        store.list_calls.store(0, Ordering::SeqCst);
+        let overlay_before = store.inner.stats().overlay_reads;
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!(
+                    "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dx&limit=500&continue={tok1}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let calls = store.list_calls.load(Ordering::SeqCst);
+        let overlays = store.inner.stats().overlay_reads - overlay_before;
+        assert!(
+            calls <= 6,
+            "filtered continuation refill must be O(log n) (<= 6 reads), got {calls} calls ({overlays} overlays)"
+        );
+        assert!(
+            overlays <= 6,
+            "filtered continuation overlay reads must be <= 6, got {overlays}"
+        );
+
+        let p2: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(p2["metadata"]["resourceVersion"], rev1);
+        assert!(p2["metadata"].get("remainingItemCount").is_none());
+        let p2_items = p2["items"].as_array().unwrap();
+        assert_eq!(p2_items.len(), 500);
+        assert_eq!(p2_items[0]["metadata"]["name"], "m-0000");
+        assert_eq!(p2_items[498]["metadata"]["name"], "m-0498");
+        assert_eq!(p2_items[499]["metadata"]["name"], "zz-00");
+        let tok2 = p2["metadata"]["continue"]
+            .as_str()
+            .expect("zz-01 remains after zz-00")
+            .to_owned();
+
+        // Page 3: ["zz-01"] and no continue token.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!(
+                    "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dx&limit=500&continue={tok2}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let p3: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(p3["metadata"]["resourceVersion"], rev1);
+        let p3_names: Vec<&str> = p3["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(p3_names, ["zz-01"]);
+        assert!(p3["metadata"].get("continue").is_none());
+
+        // Also verify exact 499 matches + 5,000 non-matches (no trailing match):
+        // returns 499 items, no continue, <= 6 reads.
+        for del in ["zz-00", "zz-01"] {
+            let (code, _, _) = c
+                .req(
+                    "DELETE",
+                    &format!("/api/v1/namespaces/default/configmaps/{del}"),
+                    &hdrs,
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(code, 200);
+        }
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dx&limit=1",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200);
+        let pa: Value = serde_json::from_slice(&body).unwrap();
+        let rev_a: u64 = pa["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let tok_a = pa["metadata"]["continue"].as_str().unwrap().to_owned();
+        store.inner.unpin(Revision(rev_a));
+
+        store.list_calls.store(0, Ordering::SeqCst);
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!(
+                    "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dx&limit=500&continue={tok_a}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let calls_499 = store.list_calls.load(Ordering::SeqCst);
+        assert!(
+            calls_499 <= 6,
+            "499 matches + 5000 non-matches must take <= 6 reads, got {calls_499}"
+        );
+        let pb: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pb["items"].as_array().unwrap().len(), 499);
+        assert!(pb["metadata"].get("continue").is_none());
+
+        // -------------------------------------------------------------------
+        // 2. Events merged primary + legacy (`PrefixCursor::ensure_buf`):
+        //    1 legacy match + 98 primary matches + 1,000 non-matches in each
+        //    prefix + 1 trailing primary match, limit=100.
+        // -------------------------------------------------------------------
+        let make_ev_primary = |name: &str, app: &str| {
+            let ev = rk_api_core::Event {
+                type_meta: rk_api_meta::TypeMeta::new("v1", "Event"),
+                metadata: rk_api_meta::ObjectMeta {
+                    name: name.to_owned(),
+                    namespace: "ev-ns".to_owned(),
+                    uid: format!("uid-evp-{name}"),
+                    labels: Some(BTreeMap::from([("app".to_owned(), app.to_owned())])),
+                    ..rk_api_meta::ObjectMeta::default()
+                },
+                involved_object: rk_api_core::ObjectReference {
+                    api_version: "v1".to_owned(),
+                    kind: "ConfigMap".to_owned(),
+                    name: "cm".to_owned(),
+                    namespace: "ev-ns".to_owned(),
+                    ..rk_api_core::ObjectReference::default()
+                },
+                reason: "Test".to_owned(),
+                message: "m".to_owned(),
+                type_: "Normal".to_owned(),
+                ..rk_api_core::Event::default()
+            };
+            let mut raw = Vec::new();
+            rk_wire::encode_protobuf(&ev, &mut raw).unwrap();
+            BatchOp {
+                key: Bytes::from(format!("/registry/events/ev-ns/{name}").into_bytes()),
+                op: WriteOp::Put {
+                    value: Bytes::from(raw),
+                    rv_offset: None,
+                    ttl_secs: None,
+                },
+                expect: ExpectRev::Any,
+            }
+        };
+        let make_ev_legacy = |name: &str, app: &str| {
+            let ev = rk_api_events::Event {
+                type_meta: rk_api_meta::TypeMeta::new("events.k8s.io/v1", "Event"),
+                metadata: rk_api_meta::ObjectMeta {
+                    name: name.to_owned(),
+                    namespace: "ev-ns".to_owned(),
+                    uid: format!("uid-evl-{name}"),
+                    labels: Some(BTreeMap::from([("app".to_owned(), app.to_owned())])),
+                    ..rk_api_meta::ObjectMeta::default()
+                },
+                event_time: rk_api_meta::MicroTime::from_unix(1_700_000_000, 0),
+                reporting_controller: "legacy.rustkube.dev/ctrl".to_owned(),
+                reporting_instance: "inst-0".to_owned(),
+                action: "Test".to_owned(),
+                reason: "Legacy".to_owned(),
+                regarding: rk_api_core::ObjectReference {
+                    api_version: "v1".to_owned(),
+                    kind: "ConfigMap".to_owned(),
+                    name: "cm".to_owned(),
+                    namespace: "ev-ns".to_owned(),
+                    ..rk_api_core::ObjectReference::default()
+                },
+                note: "legacy".to_owned(),
+                type_: "Normal".to_owned(),
+                ..rk_api_events::Event::default()
+            };
+            let mut raw = Vec::new();
+            rk_wire::encode_protobuf(&ev, &mut raw).unwrap();
+            BatchOp {
+                key: Bytes::from(
+                    format!("/registry/events.k8s.io/events/ev-ns/{name}").into_bytes(),
+                ),
+                op: WriteOp::Put {
+                    value: Bytes::from(raw),
+                    rv_offset: None,
+                    ttl_secs: None,
+                },
+                expect: ExpectRev::Any,
+            }
+        };
+
+        let mut ev_ops = Vec::with_capacity(2102);
+        ev_ops.push(make_ev_legacy("a-0000-leg", "x"));
+        for i in 0..98 {
+            ev_ops.push(make_ev_primary(&format!("m-{i:04}"), "x"));
+        }
+        for i in 0..1_000 {
+            let nm = format!("z-{i:04}");
+            ev_ops.push(make_ev_primary(&nm, "other"));
+            ev_ops.push(make_ev_legacy(&nm, "other"));
+        }
+        ev_ops.push(make_ev_primary("zz-last", "x"));
+        put_batches(&store.inner, ev_ops);
+
+        store.list_calls.store(0, Ordering::SeqCst);
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/ev-ns/events?labelSelector=app%3Dx&limit=100",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let ev_calls = store.list_calls.load(Ordering::SeqCst);
+        assert!(
+            ev_calls <= 12,
+            "merged Events filtered refill must be O(log n) (<= 12 reads across both prefixes), got {ev_calls}"
+        );
+        let ev_list: Value = serde_json::from_slice(&body).unwrap();
+        let ev_items = ev_list["items"].as_array().unwrap();
+        assert_eq!(ev_items.len(), 100);
+        assert_eq!(ev_items[0]["metadata"]["name"], "a-0000-leg");
+        assert_eq!(ev_items[99]["metadata"]["name"], "zz-last");
+        assert!(ev_list["metadata"].get("continue").is_none());
+
+        // -------------------------------------------------------------------
+        // 3. CR `cr_list`: 1 anchor + 99 matches + 1,500 non-matches + 1
+        //    trailing match, evicted lease, limit=100.
+        // -------------------------------------------------------------------
+        let crd = json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": "widgets.r5.example.io"},
+            "spec": {
+                "group": "r5.example.io",
+                "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+                "scope": "Namespaced",
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object"}}
+                }]
+            }
+        });
+        let (code, _, body) = c
+            .req(
+                "POST",
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+                &hdrs,
+                serde_json::to_vec(&crd).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+
+        let cr_prefix = rk_crd::storage_prefix("r5.example.io", "widgets");
+        let make_cr_op = |name: &str, app: &str| {
+            let obj = json!({
+                "apiVersion": "r5.example.io/v1",
+                "kind": "Widget",
+                "metadata": {
+                    "name": name,
+                    "namespace": "default",
+                    "uid": format!("uid-cr-{name}"),
+                    "labels": {"app": app},
+                }
+            });
+            BatchOp {
+                key: Bytes::from(format!("{cr_prefix}default/{name}").into_bytes()),
+                op: WriteOp::Put {
+                    value: Bytes::from(serde_json::to_vec(&obj).unwrap()),
+                    rv_offset: None,
+                    ttl_secs: None,
+                },
+                expect: ExpectRev::Any,
+            }
+        };
+        let mut cr_ops = Vec::with_capacity(1601);
+        cr_ops.push(make_cr_op("a-0000", "x"));
+        for i in 0..99 {
+            cr_ops.push(make_cr_op(&format!("m-{i:04}"), "x"));
+        }
+        for i in 0..1_500 {
+            cr_ops.push(make_cr_op(&format!("z-{i:04}"), "other"));
+        }
+        cr_ops.push(make_cr_op("zz-last", "x"));
+        put_batches(&store.inner, cr_ops);
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/apis/r5.example.io/v1/namespaces/default/widgets?labelSelector=app%3Dx&limit=1",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let wp1: Value = serde_json::from_slice(&body).unwrap();
+        let wrev1_str = wp1["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let wrev1: u64 = wrev1_str.parse().unwrap();
+        let wtok1 = wp1["metadata"]["continue"].as_str().unwrap().to_owned();
+        store.inner.unpin(Revision(wrev1));
+
+        store.list_calls.store(0, Ordering::SeqCst);
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!(
+                    "/apis/r5.example.io/v1/namespaces/default/widgets?labelSelector=app%3Dx&limit=100&continue={wtok1}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let cr_calls = store.list_calls.load(Ordering::SeqCst);
+        assert!(
+            cr_calls <= 7,
+            "CR filtered continuation refill must be O(log n) (<= 7 reads), got {cr_calls}"
+        );
+        let wp2: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(wp2["metadata"]["resourceVersion"], wrev1_str);
+        let wp2_items = wp2["items"].as_array().unwrap();
+        assert_eq!(wp2_items.len(), 100);
+        assert_eq!(wp2_items[0]["metadata"]["name"], "m-0000");
+        assert_eq!(wp2_items[98]["metadata"]["name"], "m-0098");
+        assert_eq!(wp2_items[99]["metadata"]["name"], "zz-last");
+        assert!(wp2["metadata"].get("continue").is_none());
 
         srv.shutdown().await;
     });

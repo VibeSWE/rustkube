@@ -393,6 +393,13 @@ pub trait ApiKind:
         None
     }
 
+    /// Upstream `scheme.AddFieldLabelConversionFunc`: returns the canonical
+    /// selectable field name when `label` is a legacy alias (e.g. Pod
+    /// `spec.host` -> `spec.nodeName`).
+    fn convert_field_label(_label: &str) -> Option<&'static str> {
+        None
+    }
+
     /// Kind-specific field-selector value for `label` (beyond
     /// `metadata.name` / `metadata.namespace`).
     fn field(&self, _label: &str) -> Option<Cow<'_, str>> {
@@ -870,16 +877,31 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
         errs
     }
 
+    /// `pkg/apis/core/v1/conversion.go:34-55`: legacy `spec.host` -> `spec.nodeName`.
+    fn convert_field_label(label: &str) -> Option<&'static str> {
+        (label == "spec.host").then_some("spec.nodeName")
+    }
+
+    /// `pkg/registry/core/pod/strategy.go:533-553` (`ToSelectableFields`) and
+    /// `pkg/apis/core/v1/conversion.go:34-55` (accepts `status.podIPs` and
+    /// maps `spec.host` -> `spec.nodeName`; `ToSelectableFields` leaves
+    /// `status.podIPs` unset so `fields.Set.Get("status.podIPs") == ""`).
     fn field(&self, label: &str) -> Option<Cow<'_, str>> {
         let s = &self.spec;
         Some(match label {
-            "spec.nodeName" => Cow::Borrowed(s.node_name.as_str()),
+            "spec.nodeName" | "spec.host" => Cow::Borrowed(s.node_name.as_str()),
             "spec.restartPolicy" => Cow::Borrowed(s.restart_policy.as_str()),
             "spec.schedulerName" => Cow::Borrowed(s.scheduler_name.as_str()),
             "spec.serviceAccountName" => Cow::Borrowed(s.service_account_name.as_str()),
             "spec.hostNetwork" => bool_str(s.host_network),
             "status.phase" => Cow::Borrowed(self.status.phase.as_str()),
-            "status.podIP" => Cow::Borrowed(self.status.pod_ip.as_str()),
+            "status.podIP" => Cow::Borrowed(
+                self.status
+                    .pod_ips
+                    .first()
+                    .map_or(self.status.pod_ip.as_str(), |p| p.ip.as_str()),
+            ),
+            "status.podIPs" => Cow::Borrowed(""),
             "status.nominatedNodeName" => Cow::Borrowed(self.status.nominated_node_name.as_str()),
             _ => return None,
         })

@@ -108,7 +108,8 @@ const INDEXED: &[(&str, bool)] = &[
 ];
 
 const LKEYS: &[&str] = &["app", "tier", "env"];
-const LVALS: &[&str] = &["web", "db", "a", ""];
+const LVALS: &[&str] = &["web", "db", "a", "", "0", "3", "10"];
+const LINT_VALS: &[&str] = &["0", "1", "3", "5", "10"];
 const NAMESPACES: &[Option<&str>] = &[None, Some("default"), Some("kube")];
 
 /// Labels live before the first `|` of a value: `k=v,k2=v2|payload`.
@@ -299,15 +300,19 @@ fn requirement() -> impl Strategy<Value = Requirement> {
         SelOp::NotIn,
         SelOp::Exists,
         SelOp::DoesNotExist,
+        SelOp::Gt,
+        SelOp::Lt,
     ]);
     (
         prop::sample::select(LKEYS),
         ops,
         prop::collection::vec(prop::sample::select(LVALS), 1..3),
+        prop::sample::select(LINT_VALS),
     )
-        .prop_map(|(k, op, vals)| {
+        .prop_map(|(k, op, vals, int_val)| {
             let vals: Vec<&str> = match op {
                 SelOp::Eq | SelOp::NotEq => vec![vals[0]],
+                SelOp::Gt | SelOp::Lt => vec![int_val],
                 SelOp::In | SelOp::NotIn => vals,
                 SelOp::Exists | SelOp::DoesNotExist => vec![],
             };
@@ -547,18 +552,20 @@ impl Model {
         let more = matching.len() > limit;
         let entries: Vec<KvEntry> = matching.iter().take(limit).map(|e| (*e).clone()).collect();
         let continue_after = more.then(|| entries.last().unwrap().key.clone());
+        let remaining = if more {
+            (matching.len() - limit) as u64
+        } else {
+            0
+        };
         (
             CountedPage {
                 page: ListPage {
                     entries,
                     rev: Revision(at),
                     continue_after,
+                    remaining_item_count: Some(remaining),
                 },
-                remaining_item_count: if more {
-                    (matching.len() - limit) as u64
-                } else {
-                    0
-                },
+                remaining_item_count: remaining,
             },
             more,
         )

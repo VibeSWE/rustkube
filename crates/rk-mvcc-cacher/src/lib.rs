@@ -40,8 +40,8 @@ use bytes::Bytes;
 use rk_meta_soa::LabelSelector;
 use rk_store_api::{
     BatchOpResult, BatchTxnRequest, BatchTxnResponse, Clock, ExpectRev, INITIAL_REVISION, KvEntry,
-    KvStore, ListPage, MAX_REVISION, REVISION_DIGITS, Revision, RevisionError, StoreError,
-    TxnOutcome, TxnRequest, WriteOp,
+    KvStore, ListBound, ListPage, ListPageOpts, MAX_REVISION, REVISION_DIGITS, Revision,
+    RevisionError, StoreError, TxnOutcome, TxnRequest, WriteOp,
 };
 
 use crate::btree::{Tree, prefix_end};
@@ -976,15 +976,43 @@ impl MvccCacher {
         limit: usize,
         at: Option<Revision>,
     ) -> Result<CountedPage, StoreError> {
+        self.list_page_counted_opts(
+            prefix,
+            ListPageOpts {
+                bound: start_after.map_or(ListBound::Prefix, ListBound::After),
+                limit,
+                at,
+                require_lease: start_after.is_some() && at.is_some(),
+            },
+        )
+    }
+
+    /// Atomic, revision-pinned page of `prefix` plus exact `remainingItemCount`
+    /// with explicit cursor bound ([`ListBound::From`] inclusive vs
+    /// [`ListBound::After`] exclusive) and lease enforcement (`require_lease`).
+    ///
+    /// Upstream serves negative-RV continuations from a consistent latest snapshot
+    /// without requiring a lease (`staging/src/k8s.io/apiserver/pkg/storage/cacher/watch_cache.go:428`)
+    /// and seeks inclusively (`key >= continueKey`, `cacher/store/store_btree.go:264`).
+    pub fn list_page_counted_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> Result<CountedPage, StoreError> {
         let head = self.snapshot();
-        let fresh_head = at.is_none();
-        let continuation = start_after.is_some() && at.is_some();
-        let at = self.resolve_at(&head, at)?;
-        let lo = match start_after {
-            Some(s) if s >= prefix => Bound::Excluded(s),
-            _ => Bound::Included(prefix),
+        let fresh_head = opts.at.is_none();
+        let continuation = opts.require_lease && opts.at.is_some();
+        let at = self.resolve_at(&head, opts.at)?;
+        let lo = match opts.bound {
+            ListBound::From(s) if s >= prefix => Bound::Included(s),
+            ListBound::After(s) if s >= prefix => Bound::Excluded(s),
+            ListBound::Prefix | ListBound::From(_) | ListBound::After(_) => Bound::Included(prefix),
         };
-        let limit = if limit == 0 { usize::MAX } else { limit };
+        let limit = if opts.limit == 0 {
+            usize::MAX
+        } else {
+            opts.limit
+        };
         // Fresh head reads use the captured head directly: no pin-table lock.
         let leased = if fresh_head {
             None
@@ -1066,7 +1094,7 @@ impl MvccCacher {
                     let now = self.now();
                     lock(&self.core.pins).renew(at, generation, now, cfg.pin_ttl_ns);
                 }
-                // Fresh page: issue (or refresh) a lease.
+                // Fresh page (or rv<0 inconsistent continuation): issue (or refresh) a lease.
                 _ => {
                     let now = self.now();
                     let mut pins = lock(&self.core.pins);
@@ -1083,13 +1111,15 @@ impl MvccCacher {
         } else {
             None
         };
+        let remaining = remaining as u64;
         Ok(CountedPage {
             page: ListPage {
                 entries,
                 rev: Revision(at),
                 continue_after,
+                remaining_item_count: Some(remaining),
             },
-            remaining_item_count: remaining as u64,
+            remaining_item_count: remaining,
         })
     }
 
@@ -1492,6 +1522,14 @@ impl KvStore for MvccCacher {
     ) -> Result<ListPage, StoreError> {
         self.list_page_counted(prefix, start_after, limit, at)
             .map(|c| c.page)
+    }
+
+    async fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> Result<ListPage, StoreError> {
+        self.list_page_counted_opts(prefix, opts).map(|c| c.page)
     }
 
     async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {

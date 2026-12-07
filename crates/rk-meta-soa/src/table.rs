@@ -160,6 +160,8 @@ struct CompiledReq {
     op: Op,
     /// Interned value symbols (only known symbols; uninterned values can never match).
     values: Vec<SymId>,
+    /// Parsed `i64` threshold for [`Op::Gt`] / [`Op::Lt`].
+    threshold: i64,
 }
 
 /// Result of compiling a selector against the current [`SymbolTable`].
@@ -603,6 +605,7 @@ impl HotMetaTable {
                         op: Op::Exists,
                         // PERF-ALLOW(hot-loop-alloc): Vec::new() is zero-capacity (0 heap allocs) for existence ops
                         values: Vec::new(),
+                        threshold: 0,
                     });
                 }
                 Op::DoesNotExist => {
@@ -613,6 +616,7 @@ impl HotMetaTable {
                             op: Op::DoesNotExist,
                             // PERF-ALLOW(hot-loop-alloc): Vec::new() is zero-capacity (0 heap allocs) for non-existence ops
                             values: Vec::new(),
+                            threshold: 0,
                         });
                     }
                 }
@@ -628,6 +632,7 @@ impl HotMetaTable {
                         key,
                         op: r.op,
                         values: vals,
+                        threshold: 0,
                     });
                 }
                 Op::NotEq | Op::NotIn => {
@@ -643,6 +648,25 @@ impl HotMetaTable {
                         key,
                         op: r.op,
                         values: vals,
+                        threshold: 0,
+                    });
+                }
+                Op::Gt | Op::Lt => {
+                    if key.is_none() {
+                        return CompiledSelector::Unsatisfiable;
+                    }
+                    let [raw] = r.values.as_slice() else {
+                        return CompiledSelector::Unsatisfiable;
+                    };
+                    let Ok(threshold) = raw.parse::<i64>() else {
+                        return CompiledSelector::Unsatisfiable;
+                    };
+                    out.push(CompiledReq {
+                        key,
+                        op: r.op,
+                        // PERF-ALLOW(hot-loop-alloc): Vec::new() is zero-capacity (0 heap allocs) for numeric ops
+                        values: Vec::new(),
+                        threshold,
                     });
                 }
             }
@@ -651,7 +675,7 @@ impl HotMetaTable {
     }
 
     #[inline]
-    fn eval_row(&self, reqs: &[CompiledReq], row: &HotMetaRow) -> bool {
+    fn eval_row(&self, syms: &SymbolTable, reqs: &[CompiledReq], row: &HotMetaRow) -> bool {
         if reqs.is_empty() {
             return true;
         }
@@ -674,6 +698,16 @@ impl HotMetaTable {
                 Op::NotEq | Op::NotIn => value.is_none_or(|v| !in_set(v)),
                 Op::Exists => value.is_some(),
                 Op::DoesNotExist => value.is_none(),
+                Op::Gt => value.is_some_and(|v| {
+                    syms.resolve(v)
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .is_some_and(|n| n > r.threshold)
+                }),
+                Op::Lt => value.is_some_and(|v| {
+                    syms.resolve(v)
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .is_some_and(|n| n < r.threshold)
+                }),
             }
         })
     }
@@ -727,7 +761,7 @@ impl HotMetaTable {
                 continue;
             }
             stats.bloom_candidates += 1;
-            if reqs.is_empty() || self.eval_row(&reqs, row) {
+            if reqs.is_empty() || self.eval_row(syms, &reqs, row) {
                 stats.matched += 1;
                 out.push(i);
             }
@@ -775,7 +809,7 @@ impl HotMetaTable {
                 (row.flags & FLAG_DELETED) == 0
                     && gvk.is_none_or(|g| g == row.gvk)
                     && ns.is_none_or(|n| n == row.ns)
-                    && self.eval_row(&reqs, row)
+                    && self.eval_row(syms, &reqs, row)
             })
             .map(|(i, _)| i)
             .collect()
@@ -1014,5 +1048,51 @@ mod tests {
             p2_names,
             vec![("default", "zeta"), ("kube-system", "coredns")]
         );
+    }
+
+    #[test]
+    fn select_gt_lt_matches_exhaustive() {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        for (name, val) in [("n1", "1"), ("n5", "5"), ("n10", "10"), ("nx", "abc")] {
+            t.upsert(
+                &mut syms,
+                &ObjectMeta {
+                    gvk: 1,
+                    namespace: "default",
+                    name,
+                    labels: &[("num", val)],
+                    mod_rev: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        t.upsert(
+            &mut syms,
+            &ObjectMeta {
+                gvk: 1,
+                namespace: "default",
+                name: "none",
+                labels: &[("other", "99")],
+                mod_rev: 1,
+                ..Default::default()
+            },
+        );
+        for (expr, want) in [
+            ("num>3", vec!["n5", "n10"]),
+            ("num<6", vec!["n1", "n5"]),
+            ("num>3,num<6", vec!["n5"]),
+            ("missing>0", vec![]),
+        ] {
+            let sel = LabelSelector::parse(expr).unwrap();
+            let (got, _) = t.select(&syms, Some(1), Some("default"), &sel);
+            let exh = t.select_exhaustive(&syms, Some(1), Some("default"), &sel);
+            assert_eq!(got, exh, "bloom vs exhaustive for {expr}");
+            let names: Vec<&str> = got
+                .iter()
+                .map(|&i| syms.resolve(t.rows()[i].name).unwrap())
+                .collect();
+            assert_eq!(names, want, "for {expr}");
+        }
     }
 }
