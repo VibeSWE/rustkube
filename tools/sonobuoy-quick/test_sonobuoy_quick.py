@@ -1742,6 +1742,98 @@ def verify_teardown(
         time.sleep(min(interval_s, remaining))
 
 
+# Bounds on the failure diagnostics embedded in the JSON report.
+LEFTOVER_EVENT_LIMIT = 40
+DIAG_MESSAGE_LIMIT = 600
+SERVER_LOG_EXCERPT = 12000
+
+
+def leftover_diagnostics(tools: Tools) -> dict[str, Any]:
+    """Why a teardown did not converge, captured while the server still runs:
+    the Warning events of the Sonobuoy namespace (the kubelet's
+    `FailedKillPod` / `FailedSync` / `FailedUnmount` events carry the error
+    of the teardown step that keeps failing) and every leftover pod's phase,
+    deletion state, finalizers and container states. Best effort: a failed
+    query is recorded, never raised."""
+    out: dict[str, Any] = {}
+
+    def items(*args: str) -> list[dict[str, Any]] | None:
+        res = tools.kubectl_run("get", *args, "-n", SONOBUOY_NS, "-o", "json", timeout=30.0)
+        if not cmd_ok(res):
+            out.setdefault("errors", []).append(describe(res)[:DIAG_MESSAGE_LIMIT])
+            return None
+        try:
+            got = json.loads(res["stdout"]).get("items") or []
+        except (json.JSONDecodeError, AttributeError) as exc:
+            out.setdefault("errors", []).append(f"kubectl get {args[0]}: {exc}")
+            return None
+        return [i for i in got if isinstance(i, dict)]
+
+    events = items("events", "--field-selector", "type=Warning")
+    if events is not None:
+        def when(ev: dict[str, Any]) -> str:
+            return str(ev.get("lastTimestamp") or ev.get("eventTime") or ev.get("firstTimestamp") or "")
+
+        out["warning_events"] = [
+            {
+                "object": f"{(ev.get('involvedObject') or {}).get('kind', '')}/{(ev.get('involvedObject') or {}).get('name', '')}",
+                "reason": ev.get("reason"),
+                "count": ev.get("count"),
+                "last": when(ev),
+                "message": str(ev.get("message") or "")[:DIAG_MESSAGE_LIMIT],
+            }
+            for ev in sorted(events, key=when)[-LEFTOVER_EVENT_LIMIT:]
+        ]
+    pods = items("pods")
+    if pods is not None:
+        out["pods"] = [
+            {
+                "name": (p.get("metadata") or {}).get("name"),
+                "uid": (p.get("metadata") or {}).get("uid"),
+                "phase": (p.get("status") or {}).get("phase"),
+                "deletionTimestamp": (p.get("metadata") or {}).get("deletionTimestamp"),
+                "deletionGracePeriodSeconds": (p.get("metadata") or {}).get("deletionGracePeriodSeconds"),
+                "finalizers": (p.get("metadata") or {}).get("finalizers") or [],
+                "containers": {
+                    str(cs.get("name")): cs.get("state")
+                    for cs in (p.get("status") or {}).get("containerStatuses") or []
+                    if isinstance(cs, dict)
+                },
+            }
+            for p in pods
+        ]
+    return out
+
+
+def verify_teardown_diagnosed(tools: Tools, timeout_s: float, claimed_rbac: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """[`verify_teardown`] plus, when leftovers remain, [`leftover_diagnostics`]."""
+    td = verify_teardown(tools, timeout_s, claimed_rbac=claimed_rbac)
+    if not td.get("verified"):
+        try:
+            td["leftover_diagnostics"] = leftover_diagnostics(tools)
+        except Exception as exc:  # noqa: BLE001 - diagnostics never mask the verdict
+            td["leftover_diagnostics"] = {"errors": [f"{type(exc).__name__}: {exc}"]}
+    return td
+
+
+_SERVER_PROBLEM_RE = re.compile(r"(?i)\b(error|warn(ing)?|fail(ed|ure)?|panic(ked)?)\b")
+
+
+def server_log_excerpt(path: pathlib.Path, limit: int = SERVER_LOG_EXCERPT) -> dict[str, Any]:
+    """Diagnostics for a server that did not stop cleanly (its log lives in
+    the run directory, which the teardown removes): its error / warning /
+    failure lines and its last lines, each bounded by `limit` characters."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return {"error": f"read {path.name}: {exc}"}
+    problems = [line for line in lines if _SERVER_PROBLEM_RE.search(line)]
+    return {
+        "problem_lines": tail("\n".join(problems[-120:]), limit),
+        "tail": tail("\n".join(lines[-80:]), limit),
+    }
+
+
 @dataclasses.dataclass
 class GateOptions:
     allow_control: bool = False
@@ -2708,7 +2800,7 @@ def teardown_sonobuoy(tools: Tools, opts: GateOptions, owner: dict[str, Any] | N
             td["unresolved_rbac"] = td["rbac_revocation"].get("unresolved_rbac") or []
         else:
             log(f"NOT deleting anything: {why}")
-        td.update(verify_teardown(tools, opts.teardown_timeout_s, claimed_rbac=None if exclusive else rbac_claim_names(owner)))
+        td.update(verify_teardown_diagnosed(tools, opts.teardown_timeout_s, None if exclusive else rbac_claim_names(owner)))
         return td
     td["delete_invoked"] = True
     log(f"teardown delete (scope {td['delete_scope']})")
@@ -2725,7 +2817,7 @@ def teardown_sonobuoy(tools: Tools, opts: GateOptions, owner: dict[str, Any] | N
     except (OSError, GateError) as exc:
         td["delete_ok"] = False
         td["delete_error"] = str(exc)
-    td.update(verify_teardown(tools, opts.teardown_timeout_s, claimed_rbac=None if exclusive else rbac_claim_names(owner)))
+    td.update(verify_teardown_diagnosed(tools, opts.teardown_timeout_s, None if exclusive else rbac_claim_names(owner)))
     return td
 
 
@@ -2935,6 +3027,8 @@ class NodeLocalCluster:
             else:
                 td["server_exit"] = "exited-early"
             td["server_rc"] = self.proc.returncode
+            if td.get("server_exit") != "sigterm" or self.proc.returncode != 0:
+                td["server_log"] = server_log_excerpt(self.run_dir / "server.log")
             if self.cd is not None:
                 try:
                     self.cd.record_nft_teardown(td)
