@@ -219,6 +219,19 @@ fn corpus() -> RbacSnapshot {
 }
 
 #[test]
+fn snapshot_build_allocation_budget() {
+    let (snapshot, calls, bytes) = measure_allocs(corpus);
+    eprintln!("rk-authz-eval build: {calls} allocations / {bytes} bytes");
+    assert_eq!(snapshot.stats().bindings, 206);
+    // Measured 5467 before the clone-free bound set and dense role table;
+    // 4600 leaves headroom for allocator/`Vec` growth differences.
+    assert!(
+        calls <= 4600,
+        "snapshot build allocated {calls} times / {bytes} bytes"
+    );
+}
+
+#[test]
 fn steady_state_authorize_is_allocation_free_and_fast() {
     let snapshot = corpus();
     let devs = vec!["system:authenticated".to_owned(), "team-a-devs".to_owned()];
