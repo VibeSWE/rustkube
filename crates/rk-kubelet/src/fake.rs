@@ -1355,6 +1355,9 @@ struct RtState {
     rootfs_cache_reclaims: u64,
     /// One-shot barrier `(entered, release)` held inside `list_leaked_pod_uids`.
     list_leaked_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// `Some(root)`: sandboxes get netns pin files `<root>/<uid>/net`
+    /// ([`FakeRuntime::pin_netns_under`]).
+    netns_root: Option<PathBuf>,
 }
 
 /// Side effect of another actor run when a `create_races` sandbox appears.
@@ -1503,6 +1506,7 @@ impl FakeRuntime {
                     seccomp_localhost: false,
                     rootfs_cache_reclaims: 0,
                     list_leaked_barrier: None,
+                    netns_root: None,
                 }),
                 clock,
                 race_hooks: Mutex::new(HashMap::new()),
@@ -1614,6 +1618,27 @@ impl FakeRuntime {
     /// Scripts every container named `name`.
     pub fn script(&self, name: &str, s: ContainerScript) {
         lock(&self.inner.state).scripts.insert(name.to_owned(), s);
+    }
+
+    /// Models `rustkube-rt`'s netns pins under `root`:
+    /// [`PodRuntime::sandbox_netns`] is `<root>/<uid>/net`, a (non-
+    /// `hostNetwork`) `create_sandbox` creates that pin as an empty regular
+    /// file — exactly what a pin whose `nsfs` bind mount is gone looks like
+    /// (unprivileged tests cannot mount `nsfs`) — and `stop_sandbox` /
+    /// `remove_sandbox` / `release_pod_offline` unpin it (unlink), like
+    /// `rustkube-rt`'s `unpin_sandbox`.
+    pub fn pin_netns_under(&self, root: PathBuf) {
+        lock(&self.inner.state).netns_root = Some(root);
+    }
+
+    fn netns_pin(st: &RtState, pod_uid: &str) -> Option<PathBuf> {
+        st.netns_root.as_ref().map(|r| r.join(pod_uid).join("net"))
+    }
+
+    fn unpin_netns(st: &RtState, pod_uid: &str) {
+        if let Some(pin) = Self::netns_pin(st, pod_uid) {
+            let _gone = std::fs::remove_file(pin).is_err();
+        }
     }
 
     /// `reject = true`: the runtime cannot establish user namespaces (like
@@ -1813,6 +1838,7 @@ impl FakeRuntime {
             )));
         }
         st.sandboxes.remove(pod_uid);
+        Self::unpin_netns(&st, pod_uid);
         // Like `rustkube-rt`: removing the sandbox removes its pod parent
         // cgroup, so a replacement sandbox starts with default limits.
         st.pod_resources.remove(pod_uid);
@@ -2190,7 +2216,14 @@ impl PodRuntime for FakeRuntime {
                 .entry(cfg.pod_uid.clone())
                 .and_modify(|s| s.1 = true)
                 .or_insert_with(|| (cfg.clone(), true, now, Some(cfg.runtime_handler.clone())));
-            Ok(())
+            match Self::netns_pin(&st, &cfg.pod_uid) {
+                Some(pin) if !cfg.host_network => pin
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::write(&pin, b""))
+                    .map_err(|e| rt_err(format!("pin netns {}: {e}", pin.display()))),
+                _ => Ok(()),
+            }
         };
         drop(st);
         ready(out)
@@ -2216,6 +2249,7 @@ impl PodRuntime for FakeRuntime {
             if let Some(s) = st.sandboxes.get_mut(pod_uid) {
                 s.1 = false;
             }
+            Self::unpin_netns(&st, pod_uid);
             st.containers
                 .values()
                 .filter(|c| c.info.pod_uid == pod_uid && c.info.is_running())
@@ -2875,6 +2909,7 @@ impl PodRuntime for FakeRuntime {
             ))));
         }
         st.sandboxes.remove(pod_uid);
+        Self::unpin_netns(&st, pod_uid);
         st.leaked.remove(pod_uid);
         let ids: Vec<String> = st
             .containers
@@ -2925,6 +2960,17 @@ impl PodRuntime for FakeRuntime {
         let (tx, rx) = mpsc::channel(1024);
         lock(&self.inner.state).events = Some(tx);
         Some(rx)
+    }
+
+    /// `<root>/<uid>/net` under [`FakeRuntime::pin_netns_under`]; else the
+    /// `rustkube-rt` default layout.
+    fn sandbox_netns(&self, pod_uid: &str) -> PathBuf {
+        Self::netns_pin(&lock(&self.inner.state), pod_uid).unwrap_or_else(|| {
+            PathBuf::from(crate::runtime::DEFAULT_RUN_DIR)
+                .join("sandboxes")
+                .join(pod_uid)
+                .join("net")
+        })
     }
 }
 

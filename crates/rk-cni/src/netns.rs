@@ -164,6 +164,34 @@ mod libc_like {
     pub(super) const EINVAL: i32 = 22;
 }
 
+/// `NSFS_MAGIC` (`linux/magic.h`): the filesystem of a bind-mounted
+/// namespace pin (and of `open`ed `/proc/<pid>/ns/*` files).
+pub const NSFS_MAGIC: u64 = 0x6e73_6673;
+
+/// `PROC_SUPER_MAGIC` (`linux/magic.h`): a `/proc/<pid>/ns/net` path, which
+/// `statfs` reports as `procfs`.
+pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+
+/// `true` only when `statfs(path)` succeeds AND proves `path` names no
+/// namespace — neither [`NSFS_MAGIC`] nor [`PROC_SUPER_MAGIC`]: e.g. a dead
+/// netns pin, the empty mountpoint file left on `tmpfs` (`0x01021994`) once
+/// its `nsfs` bind mount was detached. This is exactly the check stock
+/// plugins run (`ns.GetNS`: "unknown FS magic"), so such a path can never
+/// succeed as `CNI_NETNS`.
+///
+/// `false` for a namespace, a missing path, or any `statfs` error (an
+/// unprovable state is never guessed to be dead).
+#[must_use]
+pub fn netns_is_proven_dead(path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    match rustix::fs::statfs(path) {
+        Ok(st) => !matches!(u64::try_from(st.f_type), Ok(NSFS_MAGIC | PROC_SUPER_MAGIC)),
+        Err(_) => false,
+    }
+}
+
 /// Execute closure `f` inside the pinned network namespace at `netns_path` on a
 /// dedicated short-lived OS thread, keeping the caller thread's netns untouched.
 pub fn run_in_netns<F, T>(netns_path: &Path, f: F) -> Result<T, CniError>
@@ -223,4 +251,28 @@ fn validate_netns_name(name: &str) -> Result<(), CniError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a path `statfs` PROVES is no namespace is "dead": a plain file
+    /// (a dead pin's empty mountpoint) is; a live `nsfs` / `procfs`
+    /// namespace path, a missing path and the empty path never are.
+    #[test]
+    fn netns_is_proven_dead_only_for_a_proven_non_namespace() {
+        let dir = std::env::temp_dir().join(format!("rk-cni-dead-pin-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let pin = dir.join("net");
+        fs::write(&pin, b"").expect("pin file");
+        assert!(netns_is_proven_dead(&pin), "unmounted pin file");
+        assert!(
+            !netns_is_proven_dead(Path::new("/proc/self/ns/net")),
+            "a live namespace"
+        );
+        assert!(!netns_is_proven_dead(&dir.join("missing")), "missing path");
+        assert!(!netns_is_proven_dead(Path::new("")), "empty path");
+        let _gone = fs::remove_dir_all(&dir).is_err();
+    }
 }
