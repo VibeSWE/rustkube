@@ -385,7 +385,8 @@ where
         Ok(ReconcileAction::Done)
     }
 
-    /// `syncBoundClaim`.
+    /// `syncBoundClaim` (upstream
+    /// `pkg/controller/volume/persistentvolume/pv_controller.go`).
     async fn sync_bound_claim(
         &self,
         pvc: &PersistentVolumeClaim,
@@ -400,9 +401,13 @@ where
             return Ok(ReconcileAction::Done);
         };
         match pv.spec.claim_ref.as_deref() {
-            // Volume unbound (e.g. restored from backup): fix it.
+            // Volume unbound (e.g. restored from backup): repair only for a
+            // live claim — never re-bind an unclaimed PV to a terminating PVC,
+            // because clearing the PVC's finalizers would then cause
+            // `syncVolume` to release and reclaim (Delete) the PV.
+            None if pvc.metadata.deletion_timestamp.is_some() => Ok(ReconcileAction::Done),
             None => self.bind(&pv, pvc).await,
-            Some(r) if r.uid == pvc.metadata.uid => self.bind(&pv, pvc).await,
+            Some(r) if !r.uid.is_empty() && r.uid == pvc.metadata.uid => self.bind(&pv, pvc).await,
             // Two claims are bound to the same volume; this one incorrectly.
             Some(_) => {
                 self.set_claim_phase(pvc, CLAIM_LOST).await?;
@@ -411,8 +416,44 @@ where
         }
     }
 
+    /// Live quorum `GET` of a claim (bypasses the informer cache).
+    async fn live_claim(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<PersistentVolumeClaim>, ControllerError> {
+        match self
+            .ctx
+            .client
+            .get_typed::<PvcObj>(
+                &self.ctx.request,
+                NamespaceScope::namespaced(ns),
+                name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(c) => Ok(Some(c.0)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(client_err(e)),
+        }
+    }
+
     /// `bind`: PV `claimRef`, PV phase, PVC `volumeName` + annotations, PVC
     /// status — each write only when dirty.
+    ///
+    /// Safety guarantee against stale-claim binding: whenever `pv.spec.claimRef`
+    /// must be written (`dirty == true`), we re-verify the claim via a live
+    /// quorum `GET` ([`Self::live_claim`]) immediately before the PV update and
+    /// require that the claim still exists, carries the exact same
+    /// `metadata.uid`, and has no `metadata.deletionTimestamp`. If the claim
+    /// was deleted, started terminating, or was recreated under a new UID after
+    /// matching, we abort before mutating the PV so an `Available`
+    /// `Delete`-policy PV can never acquire a stale `claimRef` and be reclaimed
+    /// by `syncVolume`. Because Kubernetes single-object `PUT` updates cannot
+    /// span both the PV and PVC keys atomically, this quorum re-check closes
+    /// the informer/sync lag window down to the single PV `PUT` round-trip
+    /// while keeping the PV write `resourceVersion`-preconditioned.
     async fn bind(
         &self,
         pv: &PersistentVolume,
@@ -421,6 +462,17 @@ where
         let opts = UpdateOptions::default();
         let (mut new_pv, dirty) = bind_volume_to_claim(pv, pvc);
         if dirty {
+            let Some(live_pvc) = self
+                .live_claim(&pvc.metadata.namespace, &pvc.metadata.name)
+                .await?
+            else {
+                return Ok(ReconcileAction::Done);
+            };
+            if live_pvc.metadata.uid != pvc.metadata.uid
+                || live_pvc.metadata.deletion_timestamp.is_some()
+            {
+                return Ok(ReconcileAction::Done);
+            }
             new_pv = self
                 .ctx
                 .sink

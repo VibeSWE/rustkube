@@ -2740,3 +2740,165 @@ async fn retroactive_default_storage_class_picks_newest_among_multiple_defaults(
 
     stop(h).await;
 }
+
+/// R2 Blocker 1 (data loss): bound-claim repair in `sync_bound_claim` must
+/// skip a finalizer-held terminating `Lost` PVC (`deletionTimestamp` set);
+/// otherwise repair writes the dying PVC's UID onto a replacement Available
+/// `Delete`-policy PV and `syncVolume` releases it for deletion once the
+/// finalizer clears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bound_claim_repair_skips_terminating_lost_pvc() {
+    let server = FakeServer::new();
+    make_ns(&server, "repair").await;
+
+    // Previously-bound Lost PVC held in Terminating by its protection finalizer.
+    let mut claim = pvc("repair", "c-lost", "1Gi", "");
+    "pv-replace".clone_into(&mut claim.spec.volume_name);
+    claim.metadata.annotations = Some(BTreeMap::from([(
+        ANN_BIND_COMPLETED.to_owned(),
+        "yes".to_owned(),
+    )]));
+    claim.metadata.finalizers = vec![PVC_PROTECTION_FINALIZER.to_owned()];
+    let mut claim = server.create_now(claim);
+    "Lost".clone_into(&mut claim.status.phase);
+    server.update_status_now(claim);
+    server.delete_now::<PersistentVolumeClaim>("repair", "c-lost");
+    assert!(
+        pvc_of(&server, "repair", "c-lost")
+            .is_some_and(|c| c.metadata.deletion_timestamp.is_some()),
+        "finalizer-held Lost PVC must remain terminating"
+    );
+
+    // Replacement Available PV with the same name and Delete reclaim policy.
+    let mut replacement = pv("pv-replace", "1Gi", "", None);
+    "Delete".clone_into(&mut replacement.spec.persistent_volume_reclaim_policy);
+    let mut replacement = server.create_now(replacement);
+    "Available".clone_into(&mut replacement.status.phase);
+    server.update_status_now(replacement);
+
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+
+    consistently(
+        "replacement PV stays unclaimed while Lost PVC is terminating",
+        Duration::from_millis(500),
+        || {
+            pv_of(&server, "pv-replace")
+                .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
+        },
+    )
+    .await;
+
+    // Clear the finalizer so the terminating PVC disappears; PV must NOT be
+    // released/reclaimed.
+    let mut clearing = pvc_of(&server, "repair", "c-lost").expect("terminating pvc");
+    clearing.metadata.finalizers.clear();
+    server.update_now(clearing);
+    eventually(&server, "repair", "terminating PVC removed", || {
+        pvc_of(&server, "repair", "c-lost").is_none()
+    })
+    .await;
+
+    consistently(
+        "replacement PV remains Available and unclaimed after finalizer clears",
+        Duration::from_millis(500),
+        || {
+            pv_of(&server, "pv-replace")
+                .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
+        },
+    )
+    .await;
+
+    stop(h).await;
+}
+
+/// R2 Blocker 2 (data loss, immediate PV controller path): an in-flight bind
+/// whose cached PVC was deleted/terminated after matching must re-check the
+/// live PVC before writing `pv.spec.claimRef` and leave the Available
+/// `Delete`-policy PV unclaimed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_bind_aborts_pv_write_when_pvc_deleted_after_matching() {
+    let server = FakeServer::new();
+    make_ns(&server, "race").await;
+    server.create_now(class("imm", "Immediate", "kubernetes.io/no-provisioner"));
+
+    // Create two unbound Immediate PVCs: one held terminating by a finalizer
+    // and one deleted immediately (NotFound).
+    let mut term = pvc("race", "c-term", "1Gi", "imm");
+    term.metadata.finalizers = vec![PVC_PROTECTION_FINALIZER.to_owned()];
+    server.create_now(term);
+    server.create_now(pvc("race", "c-gone", "1Gi", "imm"));
+
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+
+    // Wait until the controller's informer has cached both claims as live Pending.
+    eventually(&server, "race", "claims observed Pending", || {
+        pvc_of(&server, "race", "c-term").is_some_and(|c| c.status.phase == "Pending")
+            && pvc_of(&server, "race", "c-gone").is_some_and(|c| c.status.phase == "Pending")
+    })
+    .await;
+
+    // Barrier: hold PVC watch events so the controller's cache still sees both
+    // claims as live when the matching PV arrives.
+    server.hold_watch_events("", "persistentvolumeclaims");
+
+    // Delete both claims on the live API server before the matching PV arrives.
+    server.delete_now::<PersistentVolumeClaim>("race", "c-term");
+    server.delete_now::<PersistentVolumeClaim>("race", "c-gone");
+    assert!(
+        pvc_of(&server, "race", "c-term").is_some_and(|c| c.metadata.deletion_timestamp.is_some())
+            && pvc_of(&server, "race", "c-gone").is_none()
+    );
+
+    // Now create Available Delete-policy PVs; their watch events wake
+    // PendingClaims and match against the stale cached claims.
+    for name in ["pv-race-1", "pv-race-2"] {
+        let mut v = pv(name, "1Gi", "imm", None);
+        "Delete".clone_into(&mut v.spec.persistent_volume_reclaim_policy);
+        let mut v = server.create_now(v);
+        "Available".clone_into(&mut v.status.phase);
+        server.update_status_now(v);
+    }
+
+    consistently(
+        "in-flight bind aborts PV write when live PVC is terminating or deleted",
+        Duration::from_millis(500),
+        || {
+            ["pv-race-1", "pv-race-2"].iter().all(|name| {
+                pv_of(&server, name)
+                    .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
+            })
+        },
+    )
+    .await;
+
+    server.release_watch_events("", "persistentvolumeclaims");
+    let mut clearing = pvc_of(&server, "race", "c-term").expect("terminating pvc");
+    clearing.metadata.finalizers.clear();
+    server.update_now(clearing);
+    eventually(&server, "race", "c-term removed", || {
+        pvc_of(&server, "race", "c-term").is_none()
+    })
+    .await;
+
+    consistently(
+        "PVs stay Available and unclaimed after watch resumes and finalizer clears",
+        Duration::from_millis(500),
+        || {
+            ["pv-race-1", "pv-race-2"].iter().all(|name| {
+                pv_of(&server, name)
+                    .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
+            })
+        },
+    )
+    .await;
+
+    stop(h).await;
+}
