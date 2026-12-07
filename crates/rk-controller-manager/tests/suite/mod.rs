@@ -25,6 +25,7 @@ mod regress_r7;
 mod regress_r8;
 mod regress_r9;
 mod resourceclaim;
+mod shadow;
 mod storage;
 mod workloads;
 

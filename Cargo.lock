@@ -1807,6 +1807,7 @@ version = "0.0.1"
 dependencies = [
  "rk-admission",
  "rk-api-apps",
+ "rk-api-authorization",
  "rk-api-autoscaling",
  "rk-api-batch",
  "rk-api-certificates",
