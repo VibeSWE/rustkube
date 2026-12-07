@@ -1125,6 +1125,7 @@ impl CriPodRuntime {
             runtime_handler: sb.labels.get(LABEL_RUNTIME_HANDLER).cloned(),
             // Proven only on demand ([`Self::pod_sandbox_impl`]).
             user_namespace: None,
+            user_ns: None,
         }
     }
 
@@ -1202,6 +1203,9 @@ impl CriPodRuntime {
             runtime_handler: self.handler.clone(),
             privileged: ann(ANNOTATION_PRIVILEGED) == Some("true"),
             user_namespace_required: user_namespace.is_some(),
+            user_ns: user_namespace
+                .as_ref()
+                .and_then(UserNamespaceMapping::to_user_ns),
             user_namespace,
         }
     }
@@ -1847,6 +1851,10 @@ impl CriPodRuntime {
         };
         let mut info = self.sandbox_info(pod_uid.to_owned(), &sb);
         info.user_namespace = Box::pin(self.sandbox_user_namespace(&sb)).await?;
+        info.user_ns = info
+            .user_namespace
+            .as_ref()
+            .and_then(UserNamespaceMapping::to_user_ns);
         Ok(Some(info))
     }
 
@@ -2132,6 +2140,10 @@ impl PodRuntime for CriPodRuntime {
         recorded == requested || (self.serves(recorded) && self.serves(requested))
     }
 
+    fn supports_runtime_handler(&self, runtime_handler: &str) -> bool {
+        self.serves(runtime_handler)
+    }
+
     /// `RuntimeService.Status` reports `RuntimeReady: true` (listing
     /// sandboxes alone does not prove the runtime can run pods).
     fn runtime_ready(&self) -> impl core::future::Future<Output = bool> + Send {
@@ -2239,6 +2251,7 @@ mod tests {
             cpu_quota_us: 50_000,
             cpu_period_us: 100_000,
             pids_max: 128,
+            ..ResourceLimits::default()
         });
         assert_eq!(r.memory_limit_in_bytes, 64 << 20);
         assert_eq!((r.cpu_quota, r.cpu_period), (50_000, 100_000));

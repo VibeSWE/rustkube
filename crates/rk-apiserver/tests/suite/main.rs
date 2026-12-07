@@ -72,6 +72,8 @@
 //!   `services/proxy`, `nodes/proxy` through a real mTLS
 //!   `rk-kubelet-streaming` kubelet (WebSocket v5 + SPDY/3.1 tunnels,
 //!   kubelet certificate verification, exact subresource RBAC).
+//! * [`pod_subresources`] — `pods/resize`, `pods/ephemeralcontainers` and
+//!   `hostUsers`: upstream strategies, defaulting and 422 causes.
 //! * [`aggregation`] — `apiregistration.k8s.io/v1` `APIService`s and the
 //!   aggregation layer in front of real mTLS mock extension servers
 //!   (`sample-apiserver` + KEDA external metrics): front-proxy identity,
@@ -119,6 +121,7 @@ mod dra_r5;
 mod http;
 mod loopback;
 mod node_proxy;
+mod pod_subresources;
 mod r3;
 mod r4;
 mod r5;

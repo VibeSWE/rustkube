@@ -154,6 +154,9 @@ pub enum UpdateMode {
     /// `/scale`: the main strategy; admission already ran on the `Scale`
     /// objects (sub-resource `scale`), so the kind admission is skipped.
     Scale,
+    /// `pods/{name}/resize` (`podResizeStrategy`, KEP-1287): only container
+    /// `resources` / `resizePolicy` are writable.
+    Resize,
 }
 
 impl UpdateMode {
@@ -167,6 +170,7 @@ impl UpdateMode {
             Self::Approval => "approval",
             Self::EphemeralContainers => "ephemeralcontainers",
             Self::Scale => "scale",
+            Self::Resize => "resize",
         }
     }
 }
@@ -1812,6 +1816,24 @@ impl<S: KvStore> ApiPipeline<S> {
         if mode != UpdateMode::Scale {
             self.admit_validate::<K>(&a, &new, Some(old), w).await?;
         }
+        if mode == UpdateMode::Resize && self.static_admits() {
+            if let (Some(pod), Some(old_pod)) = (
+                (&new as &dyn core::any::Any).downcast_ref::<rk_api_core::Pod>(),
+                (old as &dyn core::any::Any).downcast_ref::<rk_api_core::Pod>(),
+            ) {
+                let node = if pod.spec.node_name.is_empty() {
+                    None
+                } else {
+                    self.lookup::<rk_api_core::Node>("", &pod.spec.node_name)
+                        .await?
+                };
+                crate::pod_resize_admission::validate_pod_resize_against_node(
+                    pod,
+                    old_pod,
+                    node.as_ref(),
+                )?;
+            }
+        }
         Ok((new, plan))
     }
 
@@ -2975,6 +2997,19 @@ pub(crate) fn prepare_for_update<K: ApiKind>(
         UpdateMode::Status => status_base(old, new, now),
         UpdateMode::Approval => approval_base(old, new, now),
         UpdateMode::EphemeralContainers => ephemeral_containers_base(old, new),
+        UpdateMode::Resize => {
+            // `podResizeStrategy` `PrepareForUpdate`: drop every other change,
+            // then `updatePodGeneration`.
+            let mut n = new;
+            n.prepare_spec_subresource(old, mode);
+            let generation = old.meta().generation;
+            n.meta_mut().generation = if K::DEF.tracks_generation && !n.spec_eq(old) {
+                generation + 1
+            } else {
+                generation
+            };
+            n
+        }
         UpdateMode::Finalize => {
             let mut n = new;
             n.meta_mut().generation = old.meta().generation;
@@ -3004,6 +3039,7 @@ pub(crate) fn validate_update_with<K: ApiKind>(
             _ => new.validate_update(old),
         },
         UpdateMode::Status => new.validate_status_update(old),
+        UpdateMode::Resize => new.validate_spec_subresource(old, mode),
         UpdateMode::Finalize => new.validate_finalize_update(old),
         UpdateMode::Approval => new.validate_approval_update(old),
         UpdateMode::EphemeralContainers => new.validate_ephemeral_containers_update(old),

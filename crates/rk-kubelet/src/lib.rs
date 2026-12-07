@@ -47,7 +47,9 @@
 )]
 
 pub mod adapters;
+pub mod allocation;
 pub mod api;
+pub mod checkpoint;
 pub mod clock;
 pub mod config;
 pub mod context;
@@ -55,6 +57,8 @@ pub mod dns;
 pub mod downward;
 pub mod error;
 pub mod events;
+pub mod eviction;
+pub mod eviction_checkpoint;
 pub mod fake;
 pub mod lease;
 pub mod lifecycle;
@@ -65,6 +69,8 @@ pub mod probes;
 pub mod router;
 pub mod runtime;
 pub mod status;
+pub(crate) mod termination_order;
+pub mod userns;
 pub mod volumes;
 
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, TokioClock};

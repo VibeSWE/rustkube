@@ -48,11 +48,42 @@ pub struct SandboxConfig {
     /// `spec.hostUsers: false`: the pod must run in its own user namespace.
     /// Pod Security Admission relaxes `runAsNonRoot` / `runAsUser` for such
     /// Pods (v1.35+), so a backend that cannot provide one (or got no valid
-    /// [`Self::user_namespace`] mapping) MUST reject the sandbox (fail
-    /// closed), never run the pod in the host user namespace.
+    /// [`Self::user_namespace`] / [`Self::user_ns`] mapping) MUST reject the
+    /// sandbox (fail closed), never run the pod in the host user namespace.
     pub user_namespace_required: bool,
     /// The pod's user-namespace ID mappings (`None` = none allocated).
     pub user_namespace: Option<UserNamespaceMapping>,
+    /// `spec.hostUsers: false`: contiguous pod user-namespace range (KEP-127).
+    /// `None` = the host user namespace (or CRI-only multi-range mapping in
+    /// [`Self::user_namespace`]).
+    pub user_ns: Option<UserNsMapping>,
+}
+
+/// One pod's user-namespace ID mapping: container IDs `0..length` map to
+/// host IDs `host_start..host_start + length` (uids and gids alike, like
+/// upstream's single `idsPerPod` range).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct UserNsMapping {
+    /// First host uid / gid of the range.
+    pub host_start: u32,
+    /// Number of IDs (upstream: 65536 per pod).
+    pub length: u32,
+}
+
+impl UserNsMapping {
+    /// Converts this contiguous range into a [`UserNamespaceMapping`].
+    #[must_use]
+    pub fn to_user_namespace(self) -> UserNamespaceMapping {
+        let entry = IdMapping {
+            host_id: self.host_start,
+            container_id: 0,
+            length: self.length,
+        };
+        UserNamespaceMapping {
+            uids: vec![entry],
+            gids: vec![entry],
+        }
+    }
 }
 
 /// One contiguous user-namespace ID mapping (CRI `IDMapping`): container
@@ -94,6 +125,26 @@ impl UserNamespaceMapping {
             && self.uids.iter().all(ok)
             && self.gids.iter().all(ok)
     }
+
+    /// Extracts a single contiguous 0-based KEP-127 [`UserNsMapping`] when
+    /// UID and GID mappings are both a single matching `[0..length)` range.
+    #[must_use]
+    pub fn to_user_ns(&self) -> Option<UserNsMapping> {
+        let [u] = self.uids.as_slice() else {
+            return None;
+        };
+        let [g] = self.gids.as_slice() else {
+            return None;
+        };
+        if u == g && u.container_id == 0 && self.is_valid() {
+            Some(UserNsMapping {
+                host_start: u.host_id,
+                length: u.length,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 /// Sandbox as listed by the runtime.
@@ -120,6 +171,9 @@ pub struct SandboxInfo {
     /// A `hostUsers: false` pod is only ever adopted into a sandbox that
     /// reports a valid mapping here ([`UserNamespaceMapping::is_valid`]).
     pub user_namespace: Option<UserNamespaceMapping>,
+    /// Verified active contiguous KEP-127 user-namespace ID mapping of this
+    /// sandbox (`None` = host user namespace or unverified pin).
+    pub user_ns: Option<UserNsMapping>,
 }
 
 /// Runtime container state.
@@ -1001,6 +1055,18 @@ impl PrivateDir {
     }
 }
 
+/// Effective seccomp profile resolved from container + pod `securityContext`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum SeccompProfile {
+    /// No seccomp confinement (`Unconfined` or unset).
+    #[default]
+    Unconfined,
+    /// Runtime's default seccomp profile (`RuntimeDefault`).
+    RuntimeDefault,
+    /// Node-local seccomp profile path (`Localhost`).
+    Localhost(String),
+}
+
 /// Process security settings (resolved from pod + container `securityContext`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SecurityConfig {
@@ -1021,6 +1087,8 @@ pub struct SecurityConfig {
     /// `securityContext.procMount: Unmasked`: no masked / read-only `/proc`
     /// paths. `false` (`Default`) applies the upstream default lists.
     pub unmasked_proc_mount: bool,
+    /// Effective seccomp profile (container-or-pod-inherited).
+    pub seccomp_profile: SeccompProfile,
 }
 
 /// cgroup limits.
@@ -1034,6 +1102,8 @@ pub struct ResourceLimits {
     pub cpu_period_us: u32,
     /// `pids.max` (0 = unlimited).
     pub pids_max: u32,
+    /// Cgroup v1-scale CPU shares (`2..=262144`, `0` = unset), mapped to cgroup v2 `cpu.weight`.
+    pub cpu_shares: u64,
 }
 
 /// Resolved image (result of [`ImageService::pull_image`] / [`ImageService::image_status`]).
@@ -1271,6 +1341,10 @@ pub struct ContainerConfig {
     pub stdin_once: bool,
     /// `tty`.
     pub tty: bool,
+    /// Ephemeral container with `targetContainerName`: the id of the
+    /// running container whose **process namespace** this one joins
+    /// (upstream `NamespaceMode_TARGET`). `None` = its own / the pod's.
+    pub pid_target: Option<String>,
 }
 
 /// `ExecSync` result.
@@ -1478,6 +1552,68 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn stop_container(&self, id: &str, grace: Duration) -> impl Future<Output = Result<()>> + Send;
     /// Removes an exited container (`NotFound` is success).
     fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
+    /// `true` if [`Self::update_container_resources`] is implemented: the
+    /// kubelet then reports `containerStatuses[].resources` and admits
+    /// in-place resizes; otherwise every resize is `Infeasible`.
+    fn supports_resource_update(&self) -> bool {
+        false
+    }
+    /// CRI `UpdateContainerResources`: rewrites the cgroup limits of a
+    /// **running** container without restarting it. Must be idempotent, must
+    /// only touch that container's own cgroup, and must fail (leaving the
+    /// previous limits) rather than set a memory limit below current usage.
+    fn update_container_resources(
+        &self,
+        id: &str,
+        limits: &ResourceLimits,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (id, limits);
+        core::future::ready(Err(err(
+            ErrorKind::Runtime,
+            "runtime does not support in-place resource updates",
+        )))
+    }
+    /// Rewrites the parent cgroup limits (`pod-<uid>`) of a pod sandbox for
+    /// pod-level `spec.resources` (KEP-2837 / KEP-1287).
+    fn update_pod_resources(
+        &self,
+        pod_uid: &str,
+        limits: &ResourceLimits,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (pod_uid, limits);
+        core::future::ready(Ok(()))
+    }
+    /// `true` if a pod can run in its own user namespace
+    /// ([`SandboxConfig::user_ns`]). When `false` the kubelet fails a
+    /// `hostUsers: false` pod closed instead of running it on host IDs.
+    fn supports_user_namespaces(&self) -> bool {
+        false
+    }
+    /// `true` if `runtime_handler` (`""` = default handler) is configured and
+    /// supported by this runtime. Default: only the default handler (`""`).
+    fn supports_runtime_handler(&self, runtime_handler: &str) -> bool {
+        runtime_handler.is_empty()
+    }
+    /// `true` if `runtime_handler` (`""` = default handler) supports running a
+    /// pod in its own user namespace (`hostUsers: false`). Default: delegates to
+    /// [`Self::supports_user_namespaces`] for the default handler only.
+    fn supports_user_namespaces_for_handler(&self, runtime_handler: &str) -> bool {
+        runtime_handler.is_empty() && self.supports_user_namespaces()
+    }
+    /// `true` if this runtime can enforce `profile` on containers.
+    /// Default: only [`SeccompProfile::Unconfined`].
+    fn supports_seccomp_profile(&self, profile: &SeccompProfile) -> bool {
+        matches!(profile, SeccompProfile::Unconfined)
+    }
+    /// `true` if [`ContainerConfig::pid_target`] is honoured.
+    fn supports_pid_target(&self) -> bool {
+        false
+    }
+    /// Reclaims runtime-side rootfs cache artifacts (e.g. ComposeFS EROFS images
+    /// and blobs) no longer referenced by any live container. Default: no-op.
+    fn reclaim_rootfs_cache(&self) -> impl Future<Output = Result<usize>> + Send {
+        core::future::ready(Ok(0))
+    }
     /// Lists containers (all pods when `pod_uid` is `None`).
     fn list_containers(
         &self,
@@ -1593,6 +1729,16 @@ pub trait ImageService: Send + Sync + 'static {
     /// ([`ContainerConfig::pull_auth`]). Default: `None` (anonymous).
     fn registry_auth(&self, _image: &str, _pull_secrets: &[Vec<u8>]) -> Option<RegistryAuth> {
         None
+    }
+    /// Reclaims cached images not referenced in `in_use` (image refs or image
+    /// IDs of active pods/containers). Returns the number of images removed.
+    /// Default: no-op (`Ok(0)`).
+    fn reclaim_unused(
+        &self,
+        in_use: &std::collections::HashSet<String>,
+    ) -> impl Future<Output = Result<usize>> + Send {
+        let _ = in_use;
+        core::future::ready(Ok(0))
     }
 }
 

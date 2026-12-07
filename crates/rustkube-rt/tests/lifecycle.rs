@@ -1212,6 +1212,47 @@ fn tty_container_attach_echo_and_resize() {
     println!("RK lifecycle tty_container_attach_echo_and_resize ok");
 }
 
+/// `UpdateContainerResources` preconditions (the cgroup rewrite itself needs
+/// `--isolation full`: `e2e.rs` `resize_in_place`): an unknown id, a container
+/// without a cgroup leaf and an exited container are all refused, and nothing
+/// about the running container changes.
+fn update_resources_preconditions() {
+    let mut s = stack("resize", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let pod = Stack::sandbox(&mut c, "p7", "p7");
+    let ghost = ContainerId::new("ghost").unwrap();
+    let e = c
+        .update_container_resources(ghost, 1 << 20, 0, 0, 0)
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+
+    let a = s.run_sh(
+        &mut c,
+        &pod,
+        "a",
+        "trap 'exit 0' TERM; sleep 30 & wait",
+        |_| {},
+    );
+    let pid = c.container_status(a).unwrap().pid;
+    let e = c
+        .update_container_resources(a, 1 << 20, 0, 0, 0)
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    assert!(e.to_string().contains("no cgroup leaf"), "{e}");
+    let st = c.container_status(a).unwrap();
+    assert_eq!((st.state, st.pid), (ContainerState::Running, pid));
+
+    c.stop_container(a, 2000).unwrap();
+    wait_exit(&mut ev, a, Duration::from_secs(5));
+    let e = c
+        .update_container_resources(a, 1 << 20, 0, 0, 0)
+        .unwrap_err();
+    assert!(e.to_string().contains("container is not running"), "{e}");
+    println!("RK lifecycle update_resources_preconditions ok");
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
@@ -1257,6 +1298,10 @@ fn main() -> ExitCode {
         (
             "tty_container_attach_echo_and_resize",
             tty_container_attach_echo_and_resize,
+        ),
+        (
+            "update_resources_preconditions",
+            update_resources_preconditions,
         ),
     ])
 }

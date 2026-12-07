@@ -967,6 +967,107 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
+    fn supports_resource_update(&self) -> bool {
+        self.default.supports_resource_update()
+    }
+
+    fn update_container_resources(
+        &self,
+        id: &str,
+        limits: &crate::runtime::ResourceLimits,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let limits = *limits;
+        async move {
+            match self.owner_of_container(id).await? {
+                Some(Backend::Default) => {
+                    Box::pin(self.default.update_container_resources(id, &limits)).await
+                }
+                Some(Backend::Alternate(i)) => {
+                    Box::pin(self.alt(i)?.update_container_resources(id, &limits)).await
+                }
+                None => Err(err(
+                    ErrorKind::NotFound,
+                    format!("container {id} not found"),
+                )),
+            }
+        }
+    }
+
+    fn update_pod_resources(
+        &self,
+        pod_uid: &str,
+        limits: &crate::runtime::ResourceLimits,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let limits = *limits;
+        async move {
+            match self.owner_of_pod(pod_uid).await? {
+                Some(Backend::Default) => {
+                    Box::pin(self.default.update_pod_resources(pod_uid, &limits)).await
+                }
+                Some(Backend::Alternate(i)) => {
+                    Box::pin(self.alt(i)?.update_pod_resources(pod_uid, &limits)).await
+                }
+                None => Err(err(
+                    ErrorKind::NotFound,
+                    format!("no runtime owns a sandbox of pod {pod_uid}"),
+                )),
+            }
+        }
+    }
+
+    fn supports_user_namespaces(&self) -> bool {
+        self.default.supports_user_namespaces()
+    }
+
+    fn supports_runtime_handler(&self, runtime_handler: &str) -> bool {
+        self.resolve(runtime_handler).is_some()
+    }
+
+    fn supports_user_namespaces_for_handler(&self, runtime_handler: &str) -> bool {
+        match self.resolve(runtime_handler) {
+            Some(Backend::Default) => self.default.supports_user_namespaces(),
+            Some(Backend::Alternate(i)) => self.alternates.get(i).is_some_and(|(_, a)| {
+                a.supports_user_namespaces_for_handler(runtime_handler)
+                    || a.supports_user_namespaces()
+            }),
+            None => false,
+        }
+    }
+
+    fn supports_seccomp_profile(&self, profile: &crate::runtime::SeccompProfile) -> bool {
+        self.default.supports_seccomp_profile(profile)
+    }
+
+    fn supports_pid_target(&self) -> bool {
+        self.default.supports_pid_target()
+    }
+
+    fn reclaim_rootfs_cache(&self) -> impl Future<Output = Result<usize>> + Send {
+        async move {
+            let mut total = 0usize;
+            let mut first_err = None;
+            for b in self.all() {
+                let r = match b {
+                    Backend::Default => Box::pin(self.default.reclaim_rootfs_cache()).await,
+                    Backend::Alternate(i) => match self.alt(i) {
+                        Ok(a) => Box::pin(a.reclaim_rootfs_cache()).await,
+                        Err(e) => Err(e),
+                    },
+                };
+                match r {
+                    Ok(n) => total = total.saturating_add(n),
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            Ok(total)
+        }
+    }
+
     fn list_containers(
         &self,
         pod_uid: Option<&str>,

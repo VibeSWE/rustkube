@@ -1,0 +1,1960 @@
+//! Resource allocation manager: kubelet admission against node allocatable
+//! and in-place pod resize (KEP-1287). A port of the decision logic of
+//! upstream `pkg/kubelet/allocation/allocation_manager.go` and the
+//! `noderesources` fit check behind `pkg/kubelet/lifecycle/predicate.go`.
+//!
+//! Three per-container resource views exist, exactly as upstream:
+//!
+//! * **desired** — `spec.containers[].resources` of the API object;
+//! * **allocated** — what the kubelet admitted. Containers are always
+//!   created from, and `status.containerStatuses[].allocatedResources`
+//!   reports, the allocation. A resize the node cannot fit *now* stays
+//!   desired-only (`PodResizePending`, reason `Deferred`) and is retried on
+//!   every pod sync;
+//! * **actuated** — what was last written to the container's cgroup
+//!   (`status.containerStatuses[].resources`). `actuated != allocated` on a
+//!   running container is `PodResizeInProgress`.
+//!
+//! State invariants:
+//!
+//! * `admitted` holds the aggregate cpu / memory requests of every pod that
+//!   was admitted and has not terminated; a pod is only admitted (or grown)
+//!   when the sum over all *other* admitted pods plus its own request fits
+//!   node allocatable, so the admitted total never exceeds allocatable
+//!   through this manager;
+//! * allocated and actuated state are checkpointed (`allocated_pods_state`,
+//!   `actuated_pods_state`, the upstream file names) before the decision is
+//!   returned, so a restarted kubelet resumes from what it admitted — never
+//!   from a newer, not yet admitted spec;
+//! * [`AllocationManager::retain`] drops every pod that no longer exists.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rk_api_core::core_v1 as v1;
+use rk_api_meta::Quantity;
+
+use crate::api::PodObj;
+use crate::checkpoint::CheckpointDir;
+use crate::config::NodeResources;
+use crate::error::{ErrorKind, Result, err};
+use crate::status::is_sidecar;
+
+/// Checkpoint of the allocated resources (upstream file name).
+pub const ALLOCATED_FILE: &str = "allocated_pods_state";
+/// Checkpoint of the actuated resources (upstream file name).
+pub const ACTUATED_FILE: &str = "actuated_pods_state";
+/// Upstream `v1.PodReasonInfeasible`.
+pub const REASON_INFEASIBLE: &str = "Infeasible";
+/// Upstream `v1.PodReasonDeferred`.
+pub const REASON_DEFERRED: &str = "Deferred";
+/// Upstream message of `IsInPlacePodVerticalScalingAllowed` on a platform
+/// that cannot resize in place.
+pub const UNSUPPORTED_MESSAGE: &str = "In-place pod resize is not supported on this node";
+
+/// The resizable resources (cpu / memory requests and limits) of one container.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContainerAlloc {
+    /// `requests.cpu`.
+    pub cpu_request: Option<Quantity>,
+    /// `limits.cpu`.
+    pub cpu_limit: Option<Quantity>,
+    /// `requests.memory`.
+    pub memory_request: Option<Quantity>,
+    /// `limits.memory`.
+    pub memory_limit: Option<Quantity>,
+}
+
+fn invalid_quantity(field: &str, q: &Quantity) -> Rejection {
+    Rejection {
+        reason: "InvalidResourceQuantity".to_owned(),
+        message: format!("unrepresentable {field} quantity {:?}", q.as_str()),
+    }
+}
+
+fn try_milli(field: &str, q: Option<&Quantity>) -> std::result::Result<i64, Rejection> {
+    let Some(q) = q else {
+        return Ok(0);
+    };
+    q.as_milli_i64()
+        .filter(|v| *v >= 0)
+        .ok_or_else(|| invalid_quantity(field, q))
+}
+
+fn try_bytes(field: &str, q: Option<&Quantity>) -> std::result::Result<i64, Rejection> {
+    let Some(q) = q else {
+        return Ok(0);
+    };
+    q.as_bytes_i64()
+        .filter(|v| *v >= 0)
+        .ok_or_else(|| invalid_quantity(field, q))
+}
+
+fn checked_add(field: &str, a: i64, b: i64) -> std::result::Result<i64, Rejection> {
+    a.checked_add(b).ok_or_else(|| Rejection {
+        reason: "InvalidResourceQuantity".to_owned(),
+        message: format!("aggregate {field} request overflows i64"),
+    })
+}
+
+fn validate_req_block(
+    prefix: &str,
+    r: &v1::ResourceRequirements,
+) -> std::result::Result<(), Rejection> {
+    if let Some(req) = r.requests.as_ref() {
+        let _ = try_milli(&format!("{prefix}.requests.cpu"), req.get("cpu"))?;
+        let _ = try_bytes(&format!("{prefix}.requests.memory"), req.get("memory"))?;
+    }
+    if let Some(lim) = r.limits.as_ref() {
+        let _ = try_milli(&format!("{prefix}.limits.cpu"), lim.get("cpu"))?;
+        let _ = try_bytes(&format!("{prefix}.limits.memory"), lim.get("memory"))?;
+    }
+    Ok(())
+}
+
+/// Validates that every present `cpu` / `memory` request and limit on `pod`
+/// (containers, init containers, pod-level `spec.resources`, and `spec.overhead`)
+/// is representable in millicores / bytes without overflow or negative values.
+///
+/// # Errors
+/// Any present `cpu` / `memory` quantity fails conversion.
+pub fn validate_pod_quantities(pod: &v1::Pod) -> std::result::Result<(), Rejection> {
+    for c in &pod.spec.init_containers {
+        validate_req_block(&format!("initContainers[{}]", c.name), &c.resources)?;
+    }
+    for c in pod.spec.containers.iter().flatten() {
+        validate_req_block(&format!("containers[{}]", c.name), &c.resources)?;
+    }
+    if let Some(r) = pod.spec.resources.as_deref() {
+        validate_req_block("spec.resources", r)?;
+    }
+    if let Some(o) = pod.spec.overhead.as_ref() {
+        let _ = try_milli("spec.overhead.cpu", o.get("cpu"))?;
+        let _ = try_bytes("spec.overhead.memory", o.get("memory"))?;
+    }
+    Ok(())
+}
+
+fn same_q(a: Option<&Quantity>, b: Option<&Quantity>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => match (a.as_nanos_i128(), b.as_nanos_i128()) {
+            (Some(x), Some(y)) => x == y,
+            _ => a.as_str() == b.as_str(),
+        },
+        _ => false,
+    }
+}
+
+fn put(map: &mut Option<BTreeMap<String, Quantity>>, key: &str, q: Option<&Quantity>) {
+    match q {
+        Some(q) => {
+            map.get_or_insert_with(BTreeMap::new)
+                .insert(key.to_owned(), q.clone());
+        }
+        None => {
+            if let Some(m) = map.as_mut() {
+                m.remove(key);
+            }
+        }
+    }
+}
+
+impl ContainerAlloc {
+    /// The resizable part of `r`.
+    #[must_use]
+    pub fn of(r: &v1::ResourceRequirements) -> Self {
+        let get = |m: &Option<BTreeMap<String, Quantity>>, k: &str| {
+            m.as_ref().and_then(|m| m.get(k)).cloned()
+        };
+        Self {
+            cpu_request: get(&r.requests, "cpu"),
+            cpu_limit: get(&r.limits, "cpu"),
+            memory_request: get(&r.requests, "memory"),
+            memory_limit: get(&r.limits, "memory"),
+        }
+    }
+
+    /// Overwrites the resizable part of `r` (every other resource is immutable).
+    pub fn apply(&self, r: &mut v1::ResourceRequirements) {
+        put(&mut r.requests, "cpu", self.cpu_request.as_ref());
+        put(&mut r.requests, "memory", self.memory_request.as_ref());
+        put(&mut r.limits, "cpu", self.cpu_limit.as_ref());
+        put(&mut r.limits, "memory", self.memory_limit.as_ref());
+    }
+
+    /// Semantic (value) equality, like upstream `apiequality.Semantic`.
+    #[must_use]
+    pub fn same(&self, o: &Self) -> bool {
+        self.same_cpu(o) && self.same_memory(o)
+    }
+
+    /// cpu request and limit are equal.
+    #[must_use]
+    pub fn same_cpu(&self, o: &Self) -> bool {
+        same_q(self.cpu_request.as_ref(), o.cpu_request.as_ref())
+            && same_q(self.cpu_limit.as_ref(), o.cpu_limit.as_ref())
+    }
+
+    /// memory request and limit are equal.
+    #[must_use]
+    pub fn same_memory(&self, o: &Self) -> bool {
+        same_q(self.memory_request.as_ref(), o.memory_request.as_ref())
+            && same_q(self.memory_limit.as_ref(), o.memory_limit.as_ref())
+    }
+
+    /// As `ResourceRequirements` (cpu / memory only).
+    #[must_use]
+    pub fn requirements(&self) -> v1::ResourceRequirements {
+        let mut r = v1::ResourceRequirements::default();
+        self.apply(&mut r);
+        r
+    }
+
+    /// `true` when none of the four resizable cpu/memory fields are set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cpu_request.is_none()
+            && self.cpu_limit.is_none()
+            && self.memory_request.is_none()
+            && self.memory_limit.is_none()
+    }
+
+    fn fields(&self) -> [Option<&Quantity>; 4] {
+        [
+            self.cpu_request.as_ref(),
+            self.cpu_limit.as_ref(),
+            self.memory_request.as_ref(),
+            self.memory_limit.as_ref(),
+        ]
+    }
+}
+
+/// Allocation of every (init and app) container of one pod, by name.
+pub type PodAlloc = BTreeMap<String, ContainerAlloc>;
+
+/// The desired allocation of `pod` (its spec).
+#[must_use]
+pub fn pod_alloc_of(pod: &v1::Pod) -> PodAlloc {
+    pod.spec
+        .init_containers
+        .iter()
+        .chain(pod.spec.containers.iter().flatten())
+        .map(|c| (c.name.clone(), ContainerAlloc::of(&c.resources)))
+        .collect()
+}
+
+fn same_alloc(a: &PodAlloc, b: &PodAlloc) -> bool {
+    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|o| v.same(o)))
+}
+
+/// The desired pod-level resizable resources (`spec.resources`), or `None`
+/// when no pod-level cpu/memory request or limit is set.
+#[must_use]
+pub fn pod_level_alloc_of(pod: &v1::Pod) -> Option<ContainerAlloc> {
+    let r = pod.spec.resources.as_deref()?;
+    let a = ContainerAlloc::of(r);
+    (!a.is_empty()).then_some(a)
+}
+
+fn same_opt_alloc(a: Option<&ContainerAlloc>, b: Option<&ContainerAlloc>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.same(y),
+        _ => false,
+    }
+}
+
+/// Upstream `UpdatePodFromAllocation`: `pod` with every container's
+/// resizable resources replaced by the allocation (the same `Arc` when
+/// nothing differs). Preserves any existing pod-level `spec.resources`.
+#[must_use]
+pub fn update_pod_from_allocation(pod: &Arc<PodObj>, alloc: &PodAlloc) -> Arc<PodObj> {
+    let existing_pod_alloc = pod_level_alloc_of(pod);
+    update_pod_from_allocation_with_pod_level(pod, alloc, existing_pod_alloc.as_ref())
+}
+
+/// Like [`update_pod_from_allocation`], also projecting pod-level
+/// `spec.resources` strictly from the accepted `pod_alloc` — including an
+/// explicitly absent (`None`) pod-level allocation, so an unaccepted/deferred
+/// first pod-level resize never leaks into the projected pod.
+#[must_use]
+pub fn update_pod_from_allocation_with_pod_level(
+    pod: &Arc<PodObj>,
+    alloc: &PodAlloc,
+    pod_alloc: Option<&ContainerAlloc>,
+) -> Arc<PodObj> {
+    let containers_same = same_alloc(&pod_alloc_of(pod), alloc);
+    let pod_same = same_opt_alloc(pod_level_alloc_of(pod).as_ref(), pod_alloc);
+    if containers_same && pod_same {
+        return Arc::clone(pod);
+    }
+    let mut p = (**pod).clone();
+    let spec = &mut p.spec;
+    for c in spec
+        .init_containers
+        .iter_mut()
+        .chain(spec.containers.iter_mut().flatten())
+    {
+        if let Some(a) = alloc.get(&c.name) {
+            a.apply(&mut c.resources);
+        }
+    }
+    match pod_alloc {
+        Some(pa) => {
+            let r = spec
+                .resources
+                .get_or_insert_with(|| Box::new(v1::ResourceRequirements::default()));
+            pa.apply(r);
+        }
+        None => {
+            if let Some(r) = spec.resources.as_deref_mut() {
+                ContainerAlloc::default().apply(r);
+                if r.requests.as_ref().is_none_or(BTreeMap::is_empty)
+                    && r.limits.as_ref().is_none_or(BTreeMap::is_empty)
+                {
+                    spec.resources = None;
+                }
+            }
+        }
+    }
+    Arc::new(p)
+}
+
+/// Fallible upstream `resource.PodRequests` for cpu (milli) and memory (bytes):
+/// rejects unrepresentable or overflowing quantities instead of substituting 0.
+///
+/// # Errors
+/// Any quantity fails conversion or aggregate requests overflow `i64`.
+pub fn try_pod_requests(pod: &v1::Pod) -> std::result::Result<(i64, i64), Rejection> {
+    let req = |prefix: &str, c: &v1::Container| -> std::result::Result<(i64, i64), Rejection> {
+        let r = c.resources.requests.as_ref();
+        Ok((
+            try_milli(
+                &format!("{prefix}[{}].requests.cpu", c.name),
+                r.and_then(|m| m.get("cpu")),
+            )?,
+            try_bytes(
+                &format!("{prefix}[{}].requests.memory", c.name),
+                r.and_then(|m| m.get("memory")),
+            )?,
+        ))
+    };
+    let (mut cpu, mut mem) = (0i64, 0i64);
+    for c in pod.spec.containers.iter().flatten() {
+        let (c_cpu, c_mem) = req("containers", c)?;
+        cpu = checked_add("cpu", cpu, c_cpu)?;
+        mem = checked_add("memory", mem, c_mem)?;
+    }
+    let (mut side_cpu, mut side_mem) = (0i64, 0i64);
+    let (mut init_cpu, mut init_mem) = (0i64, 0i64);
+    for c in &pod.spec.init_containers {
+        let (c_cpu, c_mem) = req("initContainers", c)?;
+        if is_sidecar(c) {
+            side_cpu = checked_add("cpu", side_cpu, c_cpu)?;
+            side_mem = checked_add("memory", side_mem, c_mem)?;
+            init_cpu = init_cpu.max(side_cpu);
+            init_mem = init_mem.max(side_mem);
+        } else {
+            init_cpu = init_cpu.max(checked_add("cpu", c_cpu, side_cpu)?);
+            init_mem = init_mem.max(checked_add("memory", c_mem, side_mem)?);
+        }
+    }
+    cpu = checked_add("cpu", cpu, side_cpu)?.max(init_cpu);
+    mem = checked_add("memory", mem, side_mem)?.max(init_mem);
+    if let Some(r) = pod
+        .spec
+        .resources
+        .as_deref()
+        .and_then(|r| r.requests.as_ref())
+    {
+        if let Some(q) = r.get("cpu") {
+            cpu = try_milli("spec.resources.requests.cpu", Some(q))?;
+        }
+        if let Some(q) = r.get("memory") {
+            mem = try_bytes("spec.resources.requests.memory", Some(q))?;
+        }
+    }
+    if let Some(o) = pod.spec.overhead.as_ref() {
+        cpu = checked_add("cpu", cpu, try_milli("spec.overhead.cpu", o.get("cpu"))?)?;
+        mem = checked_add(
+            "memory",
+            mem,
+            try_bytes("spec.overhead.memory", o.get("memory"))?,
+        )?;
+    }
+    Ok((cpu, mem))
+}
+
+/// Upstream `resource.PodRequests` for cpu (milli) and memory (bytes):
+/// `max(sum(app) + sum(sidecars), max(init_i + sidecars before i))`, or the
+/// pod-level request when set, plus pod overhead. Unrepresentable values
+/// saturate to `i64::MAX` (never `0`).
+#[must_use]
+pub fn pod_requests(pod: &v1::Pod) -> (i64, i64) {
+    try_pod_requests(pod).unwrap_or((i64::MAX, i64::MAX))
+}
+
+/// A pod the node cannot admit (upstream `PodAdmitResult{Admit: false}`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Rejection {
+    /// `OutOfcpu`, `OutOfmemory`, `OutOfpods`, …
+    pub reason: String,
+    /// Upstream `InsufficientResourceError` text.
+    pub message: String,
+}
+
+/// Failure of [`AllocationManager::add_pod`]: either a permanent admission
+/// rejection (insufficient resources / invalid quantity) or a retryable
+/// checkpoint persistence failure (the pod was NOT admitted in memory).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdmitError {
+    /// Permanent admission rejection (`OutOfcpu`, `OutOfmemory`, `OutOfpods`,
+    /// `InvalidResourceQuantity`).
+    Rejected(Rejection),
+    /// Checkpoint write failed; the pod was NOT admitted and admission must be
+    /// retried before starting any container.
+    Persist(String),
+}
+
+impl From<Rejection> for AdmitError {
+    fn from(r: Rejection) -> Self {
+        Self::Rejected(r)
+    }
+}
+
+/// Outcome of [`AllocationManager::resize`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResizeDecision {
+    /// Desired == allocated: nothing to do.
+    Unchanged,
+    /// The allocation was updated and checkpointed to the desired resources.
+    Accepted,
+    /// The resize cannot be allocated (now): `PodResizePending`.
+    Pending {
+        /// [`REASON_DEFERRED`] or [`REASON_INFEASIBLE`].
+        reason: &'static str,
+        /// Human readable cause.
+        message: String,
+    },
+    /// Checkpoint persistence failed; the allocation was rolled back and NOT
+    /// acknowledged, so the caller retries on the next sync.
+    Error(String),
+}
+
+#[derive(Debug, Default)]
+struct State {
+    allocated: BTreeMap<String, PodAlloc>,
+    /// Pod-level `spec.resources` allocation (`R\t...`).
+    pod_allocated: BTreeMap<String, ContainerAlloc>,
+    actuated: BTreeMap<String, PodAlloc>,
+    /// Pod-level `spec.resources` actuated state (`R\t...`).
+    pod_actuated: BTreeMap<String, ContainerAlloc>,
+    /// Containers whose last cgroup update failed and must be reconciled against
+    /// the runtime even if desired resources revert to the last known value (`D\t...`).
+    actuation_dirty: BTreeMap<String, HashSet<String>>,
+    /// Pods whose parent-cgroup update failed and must be reconciled (`DP\t...`).
+    pod_actuation_dirty: HashSet<String>,
+    /// Persisted `RestartContainer` resize obligations: `uid -> container -> old_container_id`
+    /// (`K\t...`). Written BEFORE stopping `old_container_id` and cleared ONLY AFTER
+    /// its replacement container starts, so a kubelet restart after an exit-0 stop
+    /// never completes an `OnFailure` Job prematurely.
+    resize_restart: BTreeMap<String, BTreeMap<String, String>>,
+    /// Aggregate `(cpu milli, memory bytes)` requests of admitted pods.
+    admitted: BTreeMap<String, (i64, i64)>,
+    /// Previous write to `ALLOCATED_FILE` failed and must be retried.
+    allocated_dirty: bool,
+    /// Previous write to `ACTUATED_FILE` failed and must be retried.
+    actuated_dirty: bool,
+}
+
+/// See the module documentation.
+#[derive(Debug)]
+pub struct AllocationManager {
+    cpu_milli: i64,
+    memory_bytes: i64,
+    max_pods: usize,
+    store: Arc<CheckpointDir>,
+    state: Mutex<State>,
+    persist_failures: AtomicU64,
+}
+
+fn insufficient(resource: &str, requested: i64, used: i64, capacity: i64) -> Rejection {
+    Rejection {
+        reason: format!("OutOf{resource}"),
+        message: format!(
+            "Node didn't have enough resource: {resource}, requested: {requested}, used: \
+             {used}, capacity: {capacity}"
+        ),
+    }
+}
+
+fn encode_q(q: Option<&Quantity>) -> &str {
+    q.map_or("-", |q| {
+        if q.as_str().is_empty() {
+            "0"
+        } else {
+            q.as_str()
+        }
+    })
+}
+
+fn decode_q(s: &str) -> Option<Option<Quantity>> {
+    if s == "-" {
+        return Some(None);
+    }
+    Quantity::parse(s).ok().map(Some)
+}
+
+fn encode_allocs(out: &mut String, m: &BTreeMap<String, PodAlloc>) {
+    for (uid, pod) in m {
+        for (name, a) in pod {
+            let [cr, cl, mr, ml] = a.fields().map(encode_q);
+            {
+                let piece = format!("C\t{uid}\t{name}\t{cr}\t{cl}\t{mr}\t{ml}\n");
+                out.push_str(&piece);
+            }
+        }
+    }
+}
+
+fn encode_pod_allocs(out: &mut String, m: &BTreeMap<String, ContainerAlloc>) {
+    for (uid, a) in m {
+        let [cr, cl, mr, ml] = a.fields().map(encode_q);
+        let piece = format!("R\t{uid}\t{cr}\t{cl}\t{mr}\t{ml}\n");
+        out.push_str(&piece);
+    }
+}
+
+fn decode(raw: &[u8]) -> Option<State> {
+    let text = core::str::from_utf8(raw).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "v1" {
+        return None;
+    }
+    let mut st = State::default();
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f.as_slice() {
+            ["P", uid, cpu, mem] => {
+                st.admitted
+                    .insert((*uid).to_owned(), (cpu.parse().ok()?, mem.parse().ok()?));
+            }
+            ["C", uid, name, cr, cl, mr, ml] => {
+                let a = ContainerAlloc {
+                    cpu_request: decode_q(cr)?,
+                    cpu_limit: decode_q(cl)?,
+                    memory_request: decode_q(mr)?,
+                    memory_limit: decode_q(ml)?,
+                };
+                st.allocated
+                    .entry((*uid).to_owned())
+                    .or_default()
+                    .insert((*name).to_owned(), a);
+            }
+            ["R", uid, cr, cl, mr, ml] => {
+                let a = ContainerAlloc {
+                    cpu_request: decode_q(cr)?,
+                    cpu_limit: decode_q(cl)?,
+                    memory_request: decode_q(mr)?,
+                    memory_limit: decode_q(ml)?,
+                };
+                st.pod_allocated.insert((*uid).to_owned(), a);
+            }
+            ["D", uid, name] => {
+                st.actuation_dirty
+                    .entry((*uid).to_owned())
+                    .or_default()
+                    .insert((*name).to_owned());
+            }
+            ["DP", uid] => {
+                st.pod_actuation_dirty.insert((*uid).to_owned());
+            }
+            ["K", uid, name, old_id] => {
+                st.resize_restart
+                    .entry((*uid).to_owned())
+                    .or_default()
+                    .insert((*name).to_owned(), (*old_id).to_owned());
+            }
+            _ => return None,
+        }
+    }
+    Some(st)
+}
+
+impl AllocationManager {
+    /// Builds the manager for a node with `resources`, resuming from the
+    /// checkpoints in `store`. A missing checkpoint starts empty; an
+    /// unreadable or corrupt checkpoint fails closed (`Err`) so the kubelet
+    /// never silently forgets admitted allocations and grants a deferred resize
+    /// without a kernel update.
+    ///
+    /// # Errors
+    /// Either checkpoint file exists but cannot be read or decoded.
+    pub fn new(resources: &NodeResources, store: Arc<CheckpointDir>) -> Result<Self> {
+        let load = |name: &str| -> Result<State> {
+            match store.load(name)? {
+                Some(raw) => decode(&raw).ok_or_else(|| {
+                    err(
+                        ErrorKind::Invalid,
+                        format!("allocation checkpoint {name} is corrupt"),
+                    )
+                }),
+                None => Ok(State::default()),
+            }
+        };
+        let mut state = load(ALLOCATED_FILE)?;
+        let act = load(ACTUATED_FILE)?;
+        state.actuated = act.allocated;
+        state.pod_actuated = act.pod_allocated;
+        state.actuation_dirty = act.actuation_dirty;
+        state.pod_actuation_dirty = act.pod_actuation_dirty;
+        state.resize_restart = act.resize_restart;
+        // Actuated / dirty / restart state of a pod without an allocation is meaningless.
+        let State {
+            allocated,
+            pod_allocated,
+            actuated,
+            pod_actuated,
+            actuation_dirty,
+            pod_actuation_dirty,
+            resize_restart,
+            admitted,
+            ..
+        } = &mut state;
+        pod_allocated.retain(|uid, _| allocated.contains_key(uid));
+        actuated.retain(|uid, _| allocated.contains_key(uid));
+        pod_actuated.retain(|uid, _| allocated.contains_key(uid));
+        actuation_dirty.retain(|uid, _| allocated.contains_key(uid));
+        pod_actuation_dirty.retain(|uid| allocated.contains_key(uid));
+        resize_restart.retain(|uid, _| allocated.contains_key(uid));
+        admitted.retain(|uid, _| allocated.contains_key(uid));
+        Ok(Self {
+            cpu_milli: (resources.cpu_millis - resources.reserved_cpu_millis).max(0),
+            memory_bytes: (resources.memory_bytes - resources.reserved_memory_bytes).max(0),
+            max_pods: usize::try_from(resources.pods).unwrap_or(usize::MAX),
+            store,
+            state: Mutex::new(state),
+            persist_failures: AtomicU64::new(0),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Checkpoint loads / writes that failed since start.
+    #[must_use]
+    pub fn persist_failures(&self) -> u64 {
+        self.persist_failures.load(Ordering::Relaxed)
+    }
+
+    /// Heap bytes held for the tracked pods: every pod UID, container name
+    /// and quantity string, plus the map entries themselves (B-tree node
+    /// slack is not counted). The per-pod memory budget of this module is
+    /// asserted on this figure.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        fn quantity(q: Option<&Quantity>) -> usize {
+            q.map_or(0, |q| q.as_str().len())
+        }
+        fn pods(m: &BTreeMap<String, PodAlloc>) -> usize {
+            m.iter()
+                .map(|(uid, alloc)| {
+                    let containers: usize = alloc
+                        .iter()
+                        .map(|(name, c)| {
+                            core::mem::size_of::<(String, ContainerAlloc)>()
+                                + name.capacity()
+                                + quantity(c.cpu_request.as_ref())
+                                + quantity(c.cpu_limit.as_ref())
+                                + quantity(c.memory_request.as_ref())
+                                + quantity(c.memory_limit.as_ref())
+                        })
+                        .sum();
+                    core::mem::size_of::<(String, PodAlloc)>() + uid.capacity() + containers
+                })
+                .sum()
+        }
+        let st = self.lock();
+        let admitted: usize = st
+            .admitted
+            .keys()
+            .map(|uid| core::mem::size_of::<(String, (i64, i64))>() + uid.capacity())
+            .sum();
+        pods(&st.allocated) + pods(&st.actuated) + admitted
+    }
+
+    fn persist(&self, st: &mut State, allocated: bool) -> Result<()> {
+        let mut out = String::from("v1\n");
+        let name = if allocated {
+            for (uid, (cpu, mem)) in &st.admitted {
+                let piece = format!("P\t{uid}\t{cpu}\t{mem}\n");
+                out.push_str(&piece);
+            }
+            encode_allocs(&mut out, &st.allocated);
+            encode_pod_allocs(&mut out, &st.pod_allocated);
+            ALLOCATED_FILE
+        } else {
+            encode_allocs(&mut out, &st.actuated);
+            encode_pod_allocs(&mut out, &st.pod_actuated);
+            for (uid, names) in &st.actuation_dirty {
+                for cname in names {
+                    let piece = format!("D\t{uid}\t{cname}\n");
+                    out.push_str(&piece);
+                }
+            }
+            for uid in &st.pod_actuation_dirty {
+                let piece = format!("DP\t{uid}\n");
+                out.push_str(&piece);
+            }
+            for (uid, map) in &st.resize_restart {
+                for (cname, old_id) in map {
+                    let piece = format!("K\t{uid}\t{cname}\t{old_id}\n");
+                    out.push_str(&piece);
+                }
+            }
+            ACTUATED_FILE
+        };
+        match self.store.store(name, out.as_bytes()) {
+            Ok(()) => {
+                if allocated {
+                    st.allocated_dirty = false;
+                } else {
+                    st.actuated_dirty = false;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.persist_failures.fetch_add(1, Ordering::Relaxed);
+                if allocated {
+                    st.allocated_dirty = true;
+                } else {
+                    st.actuated_dirty = true;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Upstream `fitsRequest` over the admitted pods other than `uid`.
+    fn fits(
+        &self,
+        st: &State,
+        uid: &str,
+        cpu: i64,
+        mem: i64,
+        adding: bool,
+    ) -> Result<(), Rejection> {
+        let others = st.admitted.iter().filter(|(u, _)| u.as_str() != uid);
+        let (mut used_cpu, mut used_mem, mut count) = (0i64, 0i64, 0usize);
+        for (_, (c, m)) in others {
+            used_cpu = used_cpu.saturating_add(*c);
+            used_mem = used_mem.saturating_add(*m);
+            count += 1;
+        }
+        if adding && count >= self.max_pods {
+            let n = |v: usize| i64::try_from(v).unwrap_or(i64::MAX);
+            return Err(insufficient("pods", 1, n(count), n(self.max_pods)));
+        }
+        if cpu > 0 && cpu > self.cpu_milli.saturating_sub(used_cpu) {
+            return Err(insufficient("cpu", cpu, used_cpu, self.cpu_milli));
+        }
+        if mem > 0 && mem > self.memory_bytes.saturating_sub(used_mem) {
+            return Err(insufficient("memory", mem, used_mem, self.memory_bytes));
+        }
+        Ok(())
+    }
+
+    /// Upstream `AddPod`: admits `pod` at its allocated resources (the
+    /// checkpoint is the source of truth after a kubelet restart; a pod
+    /// that was already admitted is never rejected again) or, for a new
+    /// pod, at its spec resources if they fit and are durably checkpointed.
+    ///
+    /// Persisted to `allocated_pods_state` **before** returning `Ok`: if
+    /// persistence fails, in-memory state is rolled back and
+    /// [`AdmitError::Persist`] is returned so the caller retries.
+    ///
+    /// # Errors
+    /// [`AdmitError::Rejected`] when quantities are invalid or do not fit;
+    /// [`AdmitError::Persist`] when the checkpoint cannot be written.
+    pub fn add_pod(&self, pod: &Arc<PodObj>) -> std::result::Result<PodAlloc, AdmitError> {
+        let uid = pod.metadata.uid.as_str();
+        let mut st = self.lock();
+        if let Some(alloc) = st.allocated.get(uid).cloned() {
+            let pod_alloc = st.pod_allocated.get(uid).cloned();
+            let projected =
+                update_pod_from_allocation_with_pod_level(pod, &alloc, pod_alloc.as_ref());
+            let (cpu, mem) = try_pod_requests(&projected)?;
+            let prev = st.admitted.get(uid).copied();
+            if prev != Some((cpu, mem)) || st.allocated_dirty {
+                let was_dirty = st.allocated_dirty;
+                st.admitted.insert(uid.to_owned(), (cpu, mem));
+                if let Err(e) = self.persist(&mut st, true) {
+                    match prev {
+                        Some(old) => {
+                            st.admitted.insert(uid.to_owned(), old);
+                        }
+                        None => {
+                            st.admitted.remove(uid);
+                        }
+                    }
+                    st.allocated_dirty = was_dirty || prev != Some((cpu, mem));
+                    return Err(AdmitError::Persist(e.to_string()));
+                }
+            }
+            return Ok(alloc);
+        }
+        validate_pod_quantities(pod)?;
+        let (cpu, mem) = try_pod_requests(pod)?;
+        self.fits(&st, uid, cpu, mem, true)?;
+        let alloc = pod_alloc_of(pod);
+        let pod_alloc = pod_level_alloc_of(pod);
+        let was_dirty = st.allocated_dirty;
+        st.allocated.insert(uid.to_owned(), alloc.clone());
+        if let Some(pa) = pod_alloc {
+            st.pod_allocated.insert(uid.to_owned(), pa);
+        }
+        st.admitted.insert(uid.to_owned(), (cpu, mem));
+        if let Err(e) = self.persist(&mut st, true) {
+            st.allocated.remove(uid);
+            st.pod_allocated.remove(uid);
+            st.admitted.remove(uid);
+            st.allocated_dirty = was_dirty;
+            return Err(AdmitError::Persist(e.to_string()));
+        }
+        Ok(alloc)
+    }
+
+    /// Upstream `handlePodResourcesResize`: decides whether the desired
+    /// resources (container and pod-level) of an admitted `pod` can become
+    /// its allocation. `supported` is whether the runtime can update
+    /// resources in place.
+    ///
+    /// Persisted to `allocated_pods_state` **before** returning
+    /// [`ResizeDecision::Accepted`]: on a checkpoint write error the in-memory
+    /// allocation is rolled back and [`ResizeDecision::Error`] is returned.
+    pub fn resize(&self, pod: &Arc<PodObj>, supported: bool) -> ResizeDecision {
+        let uid = pod.metadata.uid.as_str();
+        let mut st = self.lock();
+        let desired = pod_alloc_of(pod);
+        let desired_pod = pod_level_alloc_of(pod);
+        let Some(cur_alloc) = st.allocated.get(uid) else {
+            return ResizeDecision::Unchanged;
+        };
+        let cur_pod = st.pod_allocated.get(uid);
+        if same_alloc(cur_alloc, &desired) && same_opt_alloc(cur_pod, desired_pod.as_ref()) {
+            if st.allocated_dirty {
+                if let Err(e) = self.persist(&mut st, true) {
+                    return ResizeDecision::Error(e.to_string());
+                }
+            }
+            return ResizeDecision::Unchanged;
+        }
+        if !supported {
+            return ResizeDecision::Pending {
+                reason: REASON_INFEASIBLE,
+                message: UNSUPPORTED_MESSAGE.to_owned(),
+            };
+        }
+        if let Err(r) = validate_pod_quantities(pod) {
+            return ResizeDecision::Pending {
+                reason: REASON_INFEASIBLE,
+                message: r.message,
+            };
+        }
+        let (cpu, mem) = match try_pod_requests(pod) {
+            Ok(v) => v,
+            Err(r) => {
+                return ResizeDecision::Pending {
+                    reason: REASON_INFEASIBLE,
+                    message: r.message,
+                };
+            }
+        };
+        if let Err(r) = self.fits(&st, uid, cpu, mem, false) {
+            return ResizeDecision::Pending {
+                reason: REASON_DEFERRED,
+                message: r.message,
+            };
+        }
+        let old_alloc = st.allocated.insert(uid.to_owned(), desired);
+        let old_pod = match desired_pod {
+            Some(pa) => st.pod_allocated.insert(uid.to_owned(), pa),
+            None => st.pod_allocated.remove(uid),
+        };
+        let old_admitted = st.admitted.insert(uid.to_owned(), (cpu, mem));
+        let was_dirty = st.allocated_dirty;
+        if let Err(e) = self.persist(&mut st, true) {
+            if let Some(old) = old_alloc {
+                st.allocated.insert(uid.to_owned(), old);
+            }
+            match old_pod {
+                Some(old) => {
+                    st.pod_allocated.insert(uid.to_owned(), old);
+                }
+                None => {
+                    st.pod_allocated.remove(uid);
+                }
+            }
+            match old_admitted {
+                Some(old) => {
+                    st.admitted.insert(uid.to_owned(), old);
+                }
+                None => {
+                    st.admitted.remove(uid);
+                }
+            }
+            st.allocated_dirty = was_dirty;
+            return ResizeDecision::Error(e.to_string());
+        }
+        ResizeDecision::Accepted
+    }
+
+    /// Snapshot of pod UIDs that currently hold any allocation/actuation record.
+    #[must_use]
+    pub fn uids(&self) -> Vec<String> {
+        let st = self.lock();
+        let mut out: BTreeSet<String> = st.allocated.keys().cloned().collect();
+        out.extend(st.pod_allocated.keys().cloned());
+        out.extend(st.admitted.keys().cloned());
+        out.extend(st.actuated.keys().cloned());
+        out.extend(st.pod_actuated.keys().cloned());
+        out.into_iter().collect()
+    }
+
+    /// The container allocation of pod `uid`.
+    #[must_use]
+    pub fn allocated(&self, uid: &str) -> Option<PodAlloc> {
+        self.lock().allocated.get(uid).cloned()
+    }
+
+    /// The pod-level `spec.resources` allocation of pod `uid`.
+    #[must_use]
+    pub fn pod_level_alloc(&self, uid: &str) -> Option<ContainerAlloc> {
+        self.lock().pod_allocated.get(uid).cloned()
+    }
+
+    /// Last resources confirmed written to container `name`'s cgroup.
+    #[must_use]
+    pub fn actuated(&self, uid: &str, name: &str) -> Option<ContainerAlloc> {
+        self.lock()
+            .actuated
+            .get(uid)
+            .and_then(|p| p.get(name))
+            .cloned()
+    }
+
+    /// Last pod-level resources confirmed written to `pod-<uid>`'s parent cgroup.
+    #[must_use]
+    pub fn pod_level_actuated(&self, uid: &str) -> Option<ContainerAlloc> {
+        self.lock().pod_actuated.get(uid).cloned()
+    }
+
+    /// `true` if container `name`'s last cgroup update failed and requires
+    /// reconciliation against the runtime even when desired == last known.
+    #[must_use]
+    pub fn is_actuation_dirty(&self, uid: &str, name: &str) -> bool {
+        self.lock()
+            .actuation_dirty
+            .get(uid)
+            .is_some_and(|s| s.contains(name))
+    }
+
+    /// `true` if pod `uid`'s parent cgroup update failed and requires
+    /// reconciliation.
+    #[must_use]
+    pub fn is_pod_actuation_dirty(&self, uid: &str) -> bool {
+        self.lock().pod_actuation_dirty.contains(uid)
+    }
+
+    /// Records the resources container `name` now runs with and persists
+    /// `actuated_pods_state`. Always retries persistence while `actuated_dirty`
+    /// is set, even if `a` matches the in-memory value.
+    ///
+    /// # Errors
+    /// Checkpoint write failed (the dirty flag stays armed for retry).
+    pub fn set_actuated(&self, uid: &str, name: &str, a: ContainerAlloc) -> Result<()> {
+        let mut st = self.lock();
+        let dirty_ctr = st
+            .actuation_dirty
+            .get(uid)
+            .is_some_and(|s| s.contains(name));
+        let unchanged = st
+            .actuated
+            .get(uid)
+            .and_then(|p| p.get(name))
+            .is_some_and(|old| *old == a);
+        if unchanged && !dirty_ctr && !st.actuated_dirty {
+            return Ok(());
+        }
+        st.actuated
+            .entry(uid.to_owned())
+            .or_default()
+            .insert(name.to_owned(), a);
+        if let Some(s) = st.actuation_dirty.get_mut(uid) {
+            s.remove(name);
+            if s.is_empty() {
+                st.actuation_dirty.remove(uid);
+            }
+        }
+        self.persist(&mut st, false)
+    }
+
+    /// Marks container `name`'s cgroup actuation state dirty after a runtime
+    /// update failure (optionally clearing the confirmed actuated record when
+    /// a partial write may have altered the kernel limit) and checkpoints
+    /// `actuated_pods_state` so reconciliation survives a revert or restart.
+    ///
+    /// # Errors
+    /// Checkpoint write failed (in-memory invalidation still stays active and
+    /// `actuated_dirty` stays armed for retry).
+    pub fn invalidate_actuated(&self, uid: &str, name: &str, clear_value: bool) -> Result<()> {
+        let mut st = self.lock();
+        if clear_value {
+            if let Some(pod) = st.actuated.get_mut(uid) {
+                pod.remove(name);
+                if pod.is_empty() {
+                    st.actuated.remove(uid);
+                }
+            }
+        }
+        st.actuation_dirty
+            .entry(uid.to_owned())
+            .or_default()
+            .insert(name.to_owned());
+        self.persist(&mut st, false)
+    }
+
+    /// Records confirmed pod-level parent-cgroup actuation and checkpoints it.
+    ///
+    /// # Errors
+    /// Checkpoint write failed.
+    pub fn set_pod_level_actuated(&self, uid: &str, a: ContainerAlloc) -> Result<()> {
+        let mut st = self.lock();
+        let dirty = st.pod_actuation_dirty.contains(uid);
+        let unchanged = st.pod_actuated.get(uid).is_some_and(|old| *old == a);
+        if unchanged && !dirty && !st.actuated_dirty {
+            return Ok(());
+        }
+        st.pod_actuated.insert(uid.to_owned(), a);
+        st.pod_actuation_dirty.remove(uid);
+        self.persist(&mut st, false)
+    }
+
+    /// Marks pod `uid`'s parent-cgroup actuation dirty (and optionally clears
+    /// the confirmed record) after a failed parent cgroup update.
+    ///
+    /// # Errors
+    /// Checkpoint write failed.
+    pub fn invalidate_pod_actuated(&self, uid: &str, clear_value: bool) -> Result<()> {
+        let mut st = self.lock();
+        if clear_value {
+            st.pod_actuated.remove(uid);
+        }
+        st.pod_actuation_dirty.insert(uid.to_owned());
+        self.persist(&mut st, false)
+    }
+
+    /// Forgets pod `uid`'s confirmed pod-level parent-cgroup actuation (and
+    /// any dirty mark) because its sandbox — and with it the pod parent cgroup
+    /// — is being replaced. A fresh parent cgroup starts with the kernel
+    /// defaults (unlimited), so the next sync must treat pod-level limits as
+    /// never applied and actuate them before any container starts.
+    ///
+    /// # Errors
+    /// Checkpoint write failed (in-memory state is rolled back, so the caller
+    /// must not create the replacement sandbox yet).
+    pub fn reset_pod_level_actuation(&self, uid: &str) -> Result<()> {
+        let mut st = self.lock();
+        let old = st.pod_actuated.remove(uid);
+        let old_dirty = st.pod_actuation_dirty.remove(uid);
+        if old.is_none() && !old_dirty && !st.actuated_dirty {
+            return Ok(());
+        }
+        let was_dirty = st.actuated_dirty;
+        if let Err(e) = self.persist(&mut st, false) {
+            if let Some(v) = old {
+                st.pod_actuated.insert(uid.to_owned(), v);
+            }
+            if old_dirty {
+                st.pod_actuation_dirty.insert(uid.to_owned());
+            }
+            st.actuated_dirty = was_dirty;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Persists a `RestartContainer` resize obligation against `old_id` to
+    /// `actuated_pods_state` **before** the container is stopped, so a kubelet
+    /// restart after an exit-0 stop still recreates the container instead of
+    /// completing an `OnFailure` Job.
+    ///
+    /// # Errors
+    /// Checkpoint write failed (in-memory state is rolled back).
+    pub fn record_resize_restart(&self, uid: &str, name: &str, old_id: &str) -> Result<()> {
+        let mut st = self.lock();
+        let prev = st
+            .resize_restart
+            .get(uid)
+            .and_then(|m| m.get(name))
+            .cloned();
+        if prev.as_deref() == Some(old_id) && !st.actuated_dirty {
+            return Ok(());
+        }
+        let was_dirty = st.actuated_dirty;
+        st.resize_restart
+            .entry(uid.to_owned())
+            .or_default()
+            .insert(name.to_owned(), old_id.to_owned());
+        if let Err(e) = self.persist(&mut st, false) {
+            match prev {
+                Some(old) => {
+                    st.resize_restart
+                        .entry(uid.to_owned())
+                        .or_default()
+                        .insert(name.to_owned(), old);
+                }
+                None => {
+                    if let Some(m) = st.resize_restart.get_mut(uid) {
+                        m.remove(name);
+                        if m.is_empty() {
+                            st.resize_restart.remove(uid);
+                        }
+                    }
+                }
+            }
+            st.actuated_dirty = was_dirty;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Clears a persisted `RestartContainer` resize obligation once the
+    /// replacement container has started.
+    ///
+    /// # Errors
+    /// Checkpoint write failed (`actuated_dirty` stays armed for retry).
+    pub fn clear_resize_restart(&self, uid: &str, name: &str) -> Result<()> {
+        let mut st = self.lock();
+        let (removed, empty) = match st.resize_restart.get_mut(uid) {
+            Some(m) => {
+                let had = m.remove(name).is_some();
+                (had, m.is_empty())
+            }
+            None => (false, false),
+        };
+        if empty {
+            st.resize_restart.remove(uid);
+        }
+        if !removed && !st.actuated_dirty {
+            return Ok(());
+        }
+        self.persist(&mut st, false)
+    }
+
+    /// The old container ID that still owes a `RestartContainer` resize restart.
+    #[must_use]
+    pub fn resize_restart_id(&self, uid: &str, name: &str) -> Option<String> {
+        self.lock()
+            .resize_restart
+            .get(uid)
+            .and_then(|m| m.get(name))
+            .cloned()
+    }
+
+    /// `true` if any container of pod `uid` still owes a `RestartContainer`
+    /// resize restart.
+    #[must_use]
+    pub fn has_resize_restart(&self, uid: &str) -> bool {
+        self.lock()
+            .resize_restart
+            .get(uid)
+            .is_some_and(|m| !m.is_empty())
+    }
+
+    /// Upstream `RemovePod`: the pod terminated (or was cleaned up as an
+    /// orphan); its requests no longer count and its checkpoints are dropped.
+    ///
+    /// Rolls back in-memory removal if checkpoint persistence fails so callers
+    /// (such as orphan cleanup) keep the release pending until durable.
+    ///
+    /// # Errors
+    /// Either checkpoint could not be persisted.
+    pub fn remove_pod(&self, uid: &str) -> Result<()> {
+        let mut st = self.lock();
+        let old_alloc = st.allocated.remove(uid);
+        let old_pod_alloc = st.pod_allocated.remove(uid);
+        let old_admitted = st.admitted.remove(uid);
+        let alloc_changed =
+            old_alloc.is_some() || old_pod_alloc.is_some() || old_admitted.is_some();
+        if alloc_changed || st.allocated_dirty {
+            let was_dirty = st.allocated_dirty;
+            if let Err(e) = self.persist(&mut st, true) {
+                if let Some(v) = old_alloc {
+                    st.allocated.insert(uid.to_owned(), v);
+                }
+                if let Some(v) = old_pod_alloc {
+                    st.pod_allocated.insert(uid.to_owned(), v);
+                }
+                if let Some(v) = old_admitted {
+                    st.admitted.insert(uid.to_owned(), v);
+                }
+                st.allocated_dirty = was_dirty;
+                return Err(e);
+            }
+        }
+        let old_act = st.actuated.remove(uid);
+        let old_pod_act = st.pod_actuated.remove(uid);
+        let old_dirty = st.actuation_dirty.remove(uid);
+        let old_pod_dirty = st.pod_actuation_dirty.remove(uid);
+        let old_restart = st.resize_restart.remove(uid);
+        let act_changed = old_act.is_some()
+            || old_pod_act.is_some()
+            || old_dirty.is_some()
+            || old_pod_dirty
+            || old_restart.is_some();
+        if act_changed || st.actuated_dirty {
+            let was_dirty = st.actuated_dirty;
+            if let Err(e) = self.persist(&mut st, false) {
+                if let Some(v) = old_act {
+                    st.actuated.insert(uid.to_owned(), v);
+                }
+                if let Some(v) = old_pod_act {
+                    st.pod_actuated.insert(uid.to_owned(), v);
+                }
+                if let Some(v) = old_dirty {
+                    st.actuation_dirty.insert(uid.to_owned(), v);
+                }
+                if old_pod_dirty {
+                    st.pod_actuation_dirty.insert(uid.to_owned());
+                }
+                if let Some(v) = old_restart {
+                    st.resize_restart.insert(uid.to_owned(), v);
+                }
+                st.actuated_dirty = was_dirty;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Upstream `RemoveOrphanedPods`: forgets every pod not in `known`.
+    ///
+    /// Rolls back in-memory state and returns `Err` if persisting either
+    /// checkpoint fails, so the orphan sweep keeps retrying until durable.
+    ///
+    /// # Errors
+    /// Checkpoint persistence failed.
+    pub fn retain(&self, known: &HashSet<String>) -> Result<()> {
+        let mut st = self.lock();
+        let alloc_changed = st.allocated.keys().any(|u| !known.contains(u))
+            || st.pod_allocated.keys().any(|u| !known.contains(u))
+            || st.admitted.keys().any(|u| !known.contains(u));
+        if alloc_changed || st.allocated_dirty {
+            let snap_alloc = st.allocated.clone();
+            let snap_pod = st.pod_allocated.clone();
+            let snap_adm = st.admitted.clone();
+            let was_dirty = st.allocated_dirty;
+            st.allocated.retain(|u, _| known.contains(u));
+            st.pod_allocated.retain(|u, _| known.contains(u));
+            st.admitted.retain(|u, _| known.contains(u));
+            if let Err(e) = self.persist(&mut st, true) {
+                st.allocated = snap_alloc;
+                st.pod_allocated = snap_pod;
+                st.admitted = snap_adm;
+                st.allocated_dirty = was_dirty;
+                return Err(e);
+            }
+        }
+        let act_changed = st.actuated.keys().any(|u| !known.contains(u))
+            || st.pod_actuated.keys().any(|u| !known.contains(u))
+            || st.actuation_dirty.keys().any(|u| !known.contains(u))
+            || st.pod_actuation_dirty.iter().any(|u| !known.contains(u))
+            || st.resize_restart.keys().any(|u| !known.contains(u));
+        if act_changed || st.actuated_dirty {
+            let snap_act = st.actuated.clone();
+            let snap_pod_act = st.pod_actuated.clone();
+            let snap_dirty = st.actuation_dirty.clone();
+            let snap_pod_dirty = st.pod_actuation_dirty.clone();
+            let snap_restart = st.resize_restart.clone();
+            let was_dirty = st.actuated_dirty;
+            st.actuated.retain(|u, _| known.contains(u));
+            st.pod_actuated.retain(|u, _| known.contains(u));
+            st.actuation_dirty.retain(|u, _| known.contains(u));
+            st.pod_actuation_dirty.retain(|u| known.contains(u));
+            st.resize_restart.retain(|u, _| known.contains(u));
+            if let Err(e) = self.persist(&mut st, false) {
+                st.actuated = snap_act;
+                st.pod_actuated = snap_pod_act;
+                st.actuation_dirty = snap_dirty;
+                st.pod_actuation_dirty = snap_pod_dirty;
+                st.resize_restart = snap_restart;
+                st.actuated_dirty = was_dirty;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// `(cpu milli, memory bytes)` requested by all admitted pods.
+    #[must_use]
+    pub fn admitted_total(&self) -> (i64, i64) {
+        self.lock()
+            .admitted
+            .values()
+            .fold((0, 0), |(c, m), (pc, pm)| {
+                (c.saturating_add(*pc), m.saturating_add(*pm))
+            })
+    }
+}
+
+/// Parses `MemTotal: <N> kB` from `/proc/meminfo` into bytes.
+fn parse_memtotal_bytes(meminfo: &str) -> Option<i64> {
+    for line in meminfo.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kib = rest.split_ascii_whitespace().next()?.parse::<i64>().ok()?;
+        if kib > 0 {
+            return kib.checked_mul(1024);
+        }
+    }
+    None
+}
+
+/// Counts CPUs in a Linux cpulist (`"0-3,6,8-9"` → `7`).
+fn parse_cpuset_count(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut total = 0i64;
+    for part in s.split(',') {
+        let part = part.trim();
+        if let Some((a, b)) = part.split_once('-') {
+            let a: i64 = a.parse().ok()?;
+            let b: i64 = b.parse().ok()?;
+            if b < a {
+                return None;
+            }
+            total = total.checked_add(b - a + 1)?;
+        } else {
+            let _: i64 = part.parse().ok()?;
+            total = total.checked_add(1)?;
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+/// Parses cgroup v2 `cpu.max` (`"<quota> <period>"`) into effective millicores
+/// (`None` when `"max"` or unreadable).
+fn parse_cgroup_cpu_max_millis(s: &str) -> Option<i64> {
+    let mut it = s.split_ascii_whitespace();
+    let quota_str = it.next()?;
+    if quota_str == "max" {
+        return None;
+    }
+    let quota: i64 = quota_str.parse().ok()?;
+    let period: i64 = it.next()?.parse().ok()?;
+    if quota <= 0 || period <= 0 {
+        return None;
+    }
+    let millis = i128::from(quota).checked_mul(1000)? / i128::from(period);
+    i64::try_from(millis.max(1)).ok()
+}
+
+/// Walks every directory from `start` up to (and including) `mount` and collects
+/// the tightest cgroup v2 `(cpu_millis, memory_bytes)` cap along the hierarchy.
+fn cgroup_hierarchy_caps(mount: &Path, start: &Path) -> (Option<i64>, Option<i64>) {
+    let mut cpu_cap: Option<i64> = None;
+    let mut mem_cap: Option<i64> = None;
+    let mut cur = start.to_path_buf();
+    loop {
+        if let Ok(s) = std::fs::read_to_string(cur.join("cpu.max")) {
+            if let Some(m) = parse_cgroup_cpu_max_millis(&s) {
+                cpu_cap = Some(cpu_cap.map_or(m, |c| c.min(m)));
+            }
+        }
+        if let Ok(s) = std::fs::read_to_string(cur.join("cpuset.cpus.effective")) {
+            if let Some(n) = parse_cpuset_count(&s).and_then(|c| c.checked_mul(1000)) {
+                cpu_cap = Some(cpu_cap.map_or(n, |c| c.min(n)));
+            }
+        }
+        if let Ok(s) = std::fs::read_to_string(cur.join("memory.max")) {
+            let trimmed = s.trim();
+            if trimmed != "max" {
+                if let Ok(b) = trimmed.parse::<i64>() {
+                    if b > 0 {
+                        mem_cap = Some(mem_cap.map_or(b, |c| c.min(b)));
+                    }
+                }
+            }
+        }
+        if cur == mount || !cur.pop() || !cur.starts_with(mount) {
+            break;
+        }
+    }
+    (cpu_cap, mem_cap)
+}
+
+/// Reads total filesystem bytes of `path` (or its nearest existing ancestor)
+/// via `statvfs`.
+fn fs_capacity_bytes(path: &Path) -> Option<i64> {
+    let mut cur: Option<&Path> = Some(path);
+    while let Some(p) = cur {
+        if let Ok(st) = rk_mount::rustix::fs::statvfs(p) {
+            let total = u128::from(st.f_blocks).checked_mul(u128::from(st.f_frsize))?;
+            if total > 0 {
+                return i64::try_from(total.min(i64::MAX as u128)).ok();
+            }
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+/// Derives effective [`NodeResources`] from injectable host + cgroup inputs
+/// (unit-testable without host privileges or real cgroupfs).
+#[must_use]
+pub fn detect_host_resources_from(
+    meminfo: Option<&str>,
+    self_cgroup: Option<&str>,
+    cgroup_mount: &Path,
+    cgroup_parent: Option<&Path>,
+    host_cpus: Option<usize>,
+    fs_bytes: Option<i64>,
+) -> NodeResources {
+    let def = NodeResources::default();
+    let mut cpu_millis = host_cpus
+        .and_then(|n| i64::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .and_then(|n| n.checked_mul(1000))
+        .unwrap_or(def.cpu_millis);
+    let mut memory_bytes = meminfo
+        .and_then(parse_memtotal_bytes)
+        .unwrap_or(def.memory_bytes);
+
+    let mut apply_cg = |dir: &Path| {
+        let (cg_cpu, cg_mem) = cgroup_hierarchy_caps(cgroup_mount, dir);
+        if let Some(c) = cg_cpu {
+            cpu_millis = cpu_millis.min(c);
+        }
+        if let Some(m) = cg_mem {
+            memory_bytes = memory_bytes.min(m);
+        }
+    };
+    if let Some(rel) = self_cgroup {
+        let trimmed = rel.trim().trim_start_matches('/');
+        let start = if trimmed.is_empty() {
+            cgroup_mount.to_path_buf()
+        } else {
+            cgroup_mount.join(trimmed)
+        };
+        apply_cg(&start);
+    }
+    if let Some(parent) = cgroup_parent {
+        if parent.starts_with(cgroup_mount) {
+            apply_cg(parent);
+        }
+    }
+
+    let ephemeral_storage_bytes = fs_bytes
+        .filter(|&b| b > 0)
+        .unwrap_or(def.ephemeral_storage_bytes);
+    NodeResources {
+        cpu_millis: cpu_millis.max(1),
+        memory_bytes: memory_bytes.max(1),
+        ephemeral_storage_bytes,
+        pods: def.pods,
+        reserved_cpu_millis: 0,
+        reserved_memory_bytes: 0,
+    }
+}
+
+/// Derives effective [`NodeResources`] from the real Linux host (`/proc/meminfo`,
+/// `available_parallelism`, `statvfs` on `data_dir`) capped by the active
+/// cgroup v2 hierarchy (`/proc/self/cgroup` and optional `cgroup_parent` under
+/// `/sys/fs/cgroup`), falling back per-resource to [`NodeResources::default`]
+/// only when unreadable.
+#[must_use]
+pub fn detect_host_resources(data_dir: &Path, cgroup_parent: Option<&Path>) -> NodeResources {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+    let self_cg = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("0::").map(str::to_owned))
+        });
+    let cpus = std::thread::available_parallelism()
+        .ok()
+        .map(core::num::NonZeroUsize::get);
+    let fs_bytes = fs_capacity_bytes(data_dir);
+    detect_host_resources_from(
+        meminfo.as_deref(),
+        self_cg.as_deref(),
+        Path::new("/sys/fs/cgroup"),
+        cgroup_parent,
+        cpus,
+        fs_bytes,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(s: &str) -> Quantity {
+        Quantity::parse(s).unwrap()
+    }
+
+    fn container(name: &str, cpu: &str, mem: &str) -> v1::Container {
+        let rl = |c: &str, m: &str| {
+            Some(BTreeMap::from([
+                ("cpu".to_owned(), q(c)),
+                ("memory".to_owned(), q(m)),
+            ]))
+        };
+        v1::Container {
+            name: name.to_owned(),
+            resources: v1::ResourceRequirements {
+                requests: rl(cpu, mem),
+                limits: rl(cpu, mem),
+                ..v1::ResourceRequirements::default()
+            },
+            ..v1::Container::default()
+        }
+    }
+
+    fn pod(uid: &str, cs: Vec<v1::Container>) -> Arc<PodObj> {
+        let mut p = v1::Pod::default();
+        p.metadata.uid = uid.to_owned();
+        p.metadata.name = uid.to_owned();
+        p.spec.containers = Some(cs);
+        Arc::new(crate::api::Typed(p))
+    }
+
+    fn node(cpu: i64, mem: i64) -> NodeResources {
+        NodeResources {
+            cpu_millis: cpu,
+            memory_bytes: mem,
+            pods: 3,
+            ..NodeResources::default()
+        }
+    }
+
+    fn mgr(cpu: i64, mem: i64) -> AllocationManager {
+        AllocationManager::new(&node(cpu, mem), Arc::new(CheckpointDir::in_memory())).unwrap()
+    }
+
+    const GI: i64 = 1 << 30;
+
+    /// Per-pod memory of the state this module and [`crate::userns`] add,
+    /// measured on the live managers: 100 admitted two-container pods
+    /// (36-byte UIDs), each with its actuated record and a user-namespace
+    /// range. Budget of the build-graph node: 1 MiB per pod.
+    #[test]
+    fn per_pod_state_is_measured_and_small() {
+        use crate::userns::{USERNS_FILE, UserNsManager};
+        const PODS: usize = 100;
+        let store = Arc::new(CheckpointDir::in_memory());
+        let res = NodeResources {
+            cpu_millis: 1_000_000,
+            memory_bytes: 1 << 50,
+            pods: 110,
+            ..NodeResources::default()
+        };
+        let alloc = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        let userns = UserNsManager::new(110, Arc::clone(&store)).unwrap();
+        let add = |i: usize| {
+            let uid = format!("{i:08x}-0000-4000-8000-000000000000");
+            let cs = vec![
+                container("app", "250m", "256Mi"),
+                container("sidecar", "100m", "64Mi"),
+            ];
+            for (name, c) in alloc.add_pod(&pod(&uid, cs)).unwrap() {
+                alloc.set_actuated(&uid, &name, c).unwrap();
+            }
+            userns.get_or_create(&uid).unwrap();
+        };
+        let measure = || {
+            let disk: usize = [ALLOCATED_FILE, ACTUATED_FILE, USERNS_FILE]
+                .iter()
+                .map(|f| store.load(f).unwrap().map_or(0, |b| b.len()))
+                .sum();
+            (alloc.heap_bytes() + userns.heap_bytes(), disk)
+        };
+        add(0);
+        let (heap_one, disk_one) = measure();
+        for i in 1..=PODS {
+            add(i);
+        }
+        let (heap, disk) = measure();
+        let heap_per_pod = (heap - heap_one) / PODS;
+        let disk_per_pod = (disk - disk_one) / PODS;
+        // The pod worker adds two `Option<PodCondition>` (resize) and a few
+        // flags per pod on top of the manager state.
+        let worker = 2 * core::mem::size_of::<Option<v1::PodCondition>>() + 64;
+        assert!(
+            (256..2048).contains(&(heap_per_pod + worker)),
+            "heap {heap_per_pod} B/pod + worker {worker} B"
+        );
+        assert!(
+            (64..1024).contains(&disk_per_pod),
+            "checkpoint {disk_per_pod} B/pod"
+        );
+    }
+
+    /// Upstream `TestPodRequests`-style cases: sidecars add to every later
+    /// init container and to the app containers.
+    #[test]
+    fn pod_requests_follow_the_upstream_init_and_sidecar_formula() {
+        let mut p = v1::Pod::default();
+        p.spec.containers = Some(vec![container("a", "100m", "100Mi")]);
+        let mut side = container("s", "200m", "50Mi");
+        side.restart_policy = Some("Always".to_owned());
+        p.spec.init_containers = vec![
+            container("i1", "500m", "10Mi"),
+            side,
+            container("i2", "150m", "300Mi"),
+        ];
+        // max(app 100 + sidecar 200, i1 500, i2 150 + sidecar 200) = 500m;
+        // max(100Mi + 50Mi, 10Mi, 300Mi + 50Mi) = 350Mi.
+        assert_eq!(pod_requests(&p), (500, 350 << 20));
+        p.spec.overhead = Some(BTreeMap::from([("cpu".to_owned(), q("50m"))]));
+        assert_eq!(pod_requests(&p).0, 550);
+    }
+
+    #[test]
+    fn admission_rejects_what_does_not_fit_with_the_upstream_message() {
+        let m = mgr(2000, 4 * GI);
+        assert!(
+            m.add_pod(&pod("a", vec![container("c", "1500m", "1Gi")]))
+                .is_ok()
+        );
+        let AdmitError::Rejected(r) = m
+            .add_pod(&pod("b", vec![container("c", "600m", "1Gi")]))
+            .unwrap_err()
+        else {
+            panic!("expected Rejected");
+        };
+        assert_eq!(r.reason, "OutOfcpu");
+        assert_eq!(
+            r.message,
+            "Node didn't have enough resource: cpu, requested: 600, used: 1500, capacity: 2000"
+        );
+        let AdmitError::Rejected(r) = m
+            .add_pod(&pod("b", vec![container("c", "100m", "4Gi")]))
+            .unwrap_err()
+        else {
+            panic!("expected Rejected");
+        };
+        assert_eq!(r.reason, "OutOfmemory");
+        assert_eq!(m.admitted_total(), (1500, GI));
+        // A terminated pod frees its requests.
+        m.remove_pod("a").unwrap();
+        assert!(
+            m.add_pod(&pod("b", vec![container("c", "600m", "1Gi")]))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn admission_enforces_max_pods() {
+        let m = mgr(2000, 4 * GI);
+        for uid in ["a", "b", "c"] {
+            assert!(
+                m.add_pod(&pod(uid, vec![container("c", "1m", "1Mi")]))
+                    .is_ok()
+            );
+        }
+        let AdmitError::Rejected(r) = m
+            .add_pod(&pod("d", vec![container("c", "1m", "1Mi")]))
+            .unwrap_err()
+        else {
+            panic!("expected Rejected");
+        };
+        assert_eq!(r.reason, "OutOfpods");
+    }
+
+    /// Upstream `TestHandlePodResourcesResize` cases: CPU and memory decrease
+    /// (expect InProgress); CPU increase with memory decrease (expect
+    /// InProgress); CPU increase beyond current capacity (expect Deferred);
+    /// memory increase beyond node capacity (expect Deferred); no resize.
+    #[test]
+    fn handle_pod_resources_resize() {
+        let m = mgr(4000, 4 * GI);
+        m.add_pod(&pod("p", vec![container("c1", "1000m", "1Gi")]))
+            .unwrap();
+        m.add_pod(&pod("other", vec![container("c", "2000m", "1Gi")]))
+            .unwrap();
+        let unchanged = pod("p", vec![container("c1", "1", "1Gi")]);
+        assert_eq!(m.resize(&unchanged, true), ResizeDecision::Unchanged);
+
+        let down = pod("p", vec![container("c1", "500m", "500Mi")]);
+        assert_eq!(m.resize(&down, true), ResizeDecision::Accepted);
+        assert_eq!(m.allocated("p").unwrap(), pod_alloc_of(&down));
+
+        let mixed = pod("p", vec![container("c1", "1500m", "256Mi")]);
+        assert_eq!(m.resize(&mixed, true), ResizeDecision::Accepted);
+
+        let too_much_cpu = pod("p", vec![container("c1", "2500m", "256Mi")]);
+        assert_eq!(
+            m.resize(&too_much_cpu, true),
+            ResizeDecision::Pending {
+                reason: REASON_DEFERRED,
+                message: "Node didn't have enough resource: cpu, requested: 2500, used: 2000, \
+                          capacity: 4000"
+                    .to_owned(),
+            }
+        );
+        // A deferred resize never changes the allocation.
+        assert_eq!(m.allocated("p").unwrap(), pod_alloc_of(&mixed));
+
+        let too_much_mem = pod("p", vec![container("c1", "1500m", "8Gi")]);
+        let ResizeDecision::Pending { reason, message } = m.resize(&too_much_mem, true) else {
+            panic!("expected pending");
+        };
+        assert_eq!(reason, REASON_DEFERRED);
+        assert!(message.contains("memory, requested: 8589934592, used: 1073741824"));
+
+        // The deferred resize is admitted once the other pod is gone.
+        m.remove_pod("other").unwrap();
+        assert_eq!(m.resize(&too_much_cpu, true), ResizeDecision::Accepted);
+    }
+
+    #[test]
+    fn a_runtime_without_in_place_updates_makes_resizes_infeasible() {
+        let m = mgr(4000, 4 * GI);
+        m.add_pod(&pod("p", vec![container("c1", "1", "1Gi")]))
+            .unwrap();
+        let up = pod("p", vec![container("c1", "2", "1Gi")]);
+        assert_eq!(
+            m.resize(&up, false),
+            ResizeDecision::Pending {
+                reason: REASON_INFEASIBLE,
+                message: UNSUPPORTED_MESSAGE.to_owned(),
+            }
+        );
+    }
+
+    /// Upstream `TestUpdatePodFromAllocation`.
+    #[test]
+    fn update_pod_from_allocation_overrides_only_resizable_resources() {
+        let mut c = container("c1", "2", "2Gi");
+        c.resources
+            .limits
+            .as_mut()
+            .unwrap()
+            .insert("example.com/gpu".to_owned(), q("1"));
+        let desired = pod("p", vec![c, container("c2", "1", "1Gi")]);
+        let allocated = pod_alloc_of(&pod(
+            "p",
+            vec![container("c1", "1", "1Gi"), container("c2", "1", "1Gi")],
+        ));
+        let got = update_pod_from_allocation(&desired, &allocated);
+        let cs = got.spec.containers.as_ref().unwrap();
+        let c1 = &cs.first().unwrap().resources;
+        assert_eq!(ContainerAlloc::of(c1), *allocated.get("c1").unwrap());
+        assert!(c1.limits.as_ref().unwrap().contains_key("example.com/gpu"));
+        // Nothing to change: the very same object is returned.
+        let same = update_pod_from_allocation(&got, &allocated);
+        assert!(Arc::ptr_eq(&same, &got));
+    }
+
+    /// Blocker 6 unit regression: when the accepted pod-level allocation is
+    /// explicitly absent (`None`), projection strips unaccepted/deferred API
+    /// pod-level cpu/memory resources while preserving non-resizable resources.
+    #[test]
+    fn update_pod_from_allocation_clears_unaccepted_first_pod_level_resize() {
+        let mut desired = (*pod("p", vec![container("c1", "500m", "512Mi")])).clone();
+        let mut reqs = BTreeMap::new();
+        reqs.insert("cpu".to_owned(), q("4"));
+        reqs.insert("memory".to_owned(), q("4Gi"));
+        let mut lims = BTreeMap::new();
+        lims.insert("memory".to_owned(), q("4Gi"));
+        lims.insert("hugepages-2Mi".to_owned(), q("16Mi"));
+        desired.spec.resources = Some(Box::new(v1::ResourceRequirements {
+            requests: Some(reqs),
+            limits: Some(lims),
+            ..v1::ResourceRequirements::default()
+        }));
+        let desired = Arc::new(desired);
+        let allocated = pod_alloc_of(&desired);
+        let projected = update_pod_from_allocation_with_pod_level(&desired, &allocated, None);
+        assert!(
+            pod_level_alloc_of(&projected).is_none(),
+            "deferred first pod-level resize must not leak into projected pod"
+        );
+        assert!(
+            projected
+                .spec
+                .resources
+                .as_deref()
+                .and_then(|r| r.limits.as_ref())
+                .is_some_and(|m| m.contains_key("hugepages-2Mi")),
+            "non-resizable pod-level resource must be preserved"
+        );
+    }
+
+    /// Behaviour across a kubelet restart: the checkpointed allocation (not
+    /// the newer spec) is what the pod is re-admitted with, admitted
+    /// requests still count before any worker re-added its pod, and the
+    /// actuated state survives.
+    #[test]
+    fn allocation_survives_a_kubelet_restart() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        let res = node(4000, 4 * GI);
+        let m = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        let p = pod("p", vec![container("c1", "1", "1Gi")]);
+        m.add_pod(&p).unwrap();
+        m.add_pod(&pod("big", vec![container("c", "2500m", "1Gi")]))
+            .unwrap();
+        m.set_actuated(
+            "p",
+            "c1",
+            ContainerAlloc::of(&container("c1", "1", "1Gi").resources),
+        )
+        .unwrap();
+        drop(m);
+
+        let m = AllocationManager::new(&res, store).unwrap();
+        assert_eq!(m.persist_failures(), 0);
+        assert_eq!(m.admitted_total(), (3500, 2 * GI));
+        // The spec was resized while the kubelet was down: the pod is
+        // admitted with what was allocated, and the resize is deferred
+        // because `big` (not re-added yet) still counts.
+        let resized = pod("p", vec![container("c1", "2", "1Gi")]);
+        let alloc = m.add_pod(&resized).unwrap();
+        assert_eq!(alloc, pod_alloc_of(&p));
+        assert!(matches!(
+            m.resize(&resized, true),
+            ResizeDecision::Pending {
+                reason: REASON_DEFERRED,
+                ..
+            }
+        ));
+        assert_eq!(
+            m.actuated("p", "c1"),
+            Some(ContainerAlloc::of(&container("c1", "1", "1Gi").resources))
+        );
+        // Pods that vanished while the kubelet was down are forgotten.
+        m.retain(&HashSet::from(["p".to_owned()])).unwrap();
+        assert_eq!(m.admitted_total(), (1000, GI));
+        assert_eq!(m.resize(&resized, true), ResizeDecision::Accepted);
+    }
+
+    #[test]
+    fn a_corrupt_checkpoint_fails_closed() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        store
+            .store(ALLOCATED_FILE, b"v1\nC\tp\tc\tnot-a-quantity\t-\t-\t-\n")
+            .unwrap();
+        assert!(AllocationManager::new(&node(1000, GI), Arc::clone(&store)).is_err());
+        store.store(ALLOCATED_FILE, b"v1\n").unwrap();
+        store
+            .store(ACTUATED_FILE, b"v1\nC\tp\tc\tnot-a-quantity\t-\t-\t-\n")
+            .unwrap();
+        assert!(AllocationManager::new(&node(1000, GI), store).is_err());
+    }
+
+    #[test]
+    fn failed_checkpoint_writes_are_not_acknowledged_and_retry_dirty_actuated() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        let res = node(4000, 4 * GI);
+        let m = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        let p = pod("p", vec![container("c1", "1", "1Gi")]);
+        m.add_pod(&p).unwrap();
+
+        // Fail checkpoint writes: add_pod and resize MUST NOT acknowledge or mutate in-memory state.
+        store.set_fail_writes(true);
+        let p2 = pod("p2", vec![container("c1", "500m", "256Mi")]);
+        assert!(matches!(m.add_pod(&p2), Err(AdmitError::Persist(_))));
+        assert!(m.allocated("p2").is_none());
+        assert_eq!(m.admitted_total(), (1000, GI));
+        let up = pod("p", vec![container("c1", "2", "1Gi")]);
+        assert!(matches!(m.resize(&up, true), ResizeDecision::Error(_)));
+        assert_eq!(m.allocated("p").unwrap(), pod_alloc_of(&p));
+        assert_eq!(m.admitted_total(), (1000, GI));
+
+        // Fail actuated write: identical subsequent call MUST retry persistence once writable.
+        let a = ContainerAlloc::of(&container("c1", "1", "1Gi").resources);
+        assert!(m.set_actuated("p", "c1", a.clone()).is_err());
+        store.set_fail_writes(false);
+        assert!(m.set_actuated("p", "c1", a.clone()).is_ok());
+        drop(m);
+
+        // Restart confirms the retried actuated write reached durable storage.
+        let m2 = AllocationManager::new(&res, store).unwrap();
+        assert_eq!(m2.actuated("p", "c1"), Some(a));
+    }
+
+    #[test]
+    fn unrepresentable_quantities_are_rejected_before_admission_and_resize() {
+        let m = mgr(4000, 4 * GI);
+        // Positive CPU quantity overflowing i64 millicores: must NOT become 0.
+        let huge = pod(
+            "huge",
+            vec![container("c1", "99999999999999999999", "64Mi")],
+        );
+        let AdmitError::Rejected(r) = m.add_pod(&huge).unwrap_err() else {
+            panic!("expected Rejected");
+        };
+        assert_eq!(r.reason, "InvalidResourceQuantity");
+        assert_eq!(m.admitted_total(), (0, 0));
+
+        // Valid pod resized to an overflowing memory quantity must be Infeasible.
+        let ok = pod("ok", vec![container("c1", "100m", "64Mi")]);
+        m.add_pod(&ok).unwrap();
+        let huge_mem = pod(
+            "ok",
+            vec![container("c1", "100m", "99999999999999999999999")],
+        );
+        assert!(matches!(
+            m.resize(&huge_mem, true),
+            ResizeDecision::Pending {
+                reason: REASON_INFEASIBLE,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn detect_host_resources_applies_cgroup_v2_caps() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("rk-alloc-cg-{}-{n}", std::process::id()));
+        let sub = root.join("kubepods").join("slice");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("memory.max"), "max\n").unwrap();
+        std::fs::write(
+            root.join("kubepods").join("memory.max"),
+            format!("{}\n", 6 * GI),
+        )
+        .unwrap();
+        std::fs::write(sub.join("cpu.max"), "300000 100000\n").unwrap();
+        let meminfo = "MemTotal:       16777216 kB\nMemFree:         8388608 kB\n";
+
+        let r = detect_host_resources_from(
+            Some(meminfo),
+            Some("/kubepods/slice"),
+            &root,
+            None,
+            Some(8),
+            Some(50 * GI),
+        );
+        assert_eq!(r.cpu_millis, 3000, "capped by cgroup cpu.max");
+        assert_eq!(r.memory_bytes, 6 * GI, "capped by ancestor memory.max");
+        assert_eq!(r.ephemeral_storage_bytes, 50 * GI);
+
+        // Without cgroup caps, full host capacity is derived (not fixed 2 CPU / 4 GiB).
+        let uncapped =
+            detect_host_resources_from(Some(meminfo), None, &root, None, Some(8), Some(50 * GI));
+        assert_eq!(uncapped.cpu_millis, 8000);
+        assert_eq!(uncapped.memory_bytes, 16 * GI);
+        drop(std::fs::remove_dir_all(&root));
+    }
+}

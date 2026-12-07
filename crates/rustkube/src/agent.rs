@@ -1788,12 +1788,93 @@ enum AgentKubelet {
     Rt(Kubelet<AgentRtEnv>),
 }
 
+/// Opens the agent's durable kubelet checkpoint directory and constructs the
+/// `rustkube-rt` runtime adapter with `Request::Version` capability negotiation.
+fn init_agent_rt(
+    cfg: &AgentConfig,
+    kubelet_root: &Path,
+    socket: &Path,
+) -> Result<
+    (
+        Arc<rk_kubelet::checkpoint::CheckpointDir>,
+        Arc<RtPodRuntime>,
+    ),
+    AgentError,
+> {
+    let checkpoints =
+        rk_kubelet::checkpoint::CheckpointDir::open(&kubelet_root.join("checkpoints"))
+            .map_err(|e| agent_err(format!("open kubelet checkpoint directory: {e}")))?;
+    let run_dir = socket
+        .parent()
+        .map_or_else(|| PathBuf::from("/run/rustkube"), Path::to_path_buf);
+    let runtime = Arc::new(RtPodRuntime::new(RtRuntimeConfig {
+        socket: socket.to_path_buf(),
+        run_dir,
+        state_dir: cfg.data_dir.join("kubelet-rt"),
+        event_buffer: 1024,
+        pod_cgroup_parent: None,
+        pod_cgroup_root: None,
+        // Negotiated via `Request::Version` (starts false until
+        // `rustkube-rt` reports `--isolation full`).
+        resource_update: false,
+        ..RtRuntimeConfig::default()
+    }));
+    let _ = runtime.probe_capabilities();
+    Ok((Arc::new(checkpoints), runtime))
+}
+
+/// Installs the host eviction stats provider on a joined agent node so
+/// node-pressure eviction (`memory.available`, `nodefs.*`, `imagefs.*`,
+/// `pid.available`, PSI, and per-pod disk usage) is active on `rustkube agent`.
+fn install_agent_eviction_provider(
+    cfg: &AgentConfig,
+    kcfg: &KubeletConfig,
+    eviction: &rk_kubelet::eviction::EvictionManager,
+    fake: bool,
+) {
+    let node_fs = kcfg.root_dir.clone();
+    let images = cfg.data_dir.join("images");
+    let node_fs_stat = if node_fs.exists() {
+        node_fs.clone()
+    } else {
+        cfg.data_dir.clone()
+    };
+    let image_fs_stat = if images.exists() {
+        images
+    } else {
+        node_fs_stat.clone()
+    };
+    let rt_state_dir = cfg.data_dir.join("kubelet-rt");
+    let log_root = kcfg.log_root.clone();
+    let provider = rk_kubelet::eviction::HostSummaryProvider::new(
+        node_fs_stat,
+        Some(image_fs_stat),
+        move |pod| {
+            if fake {
+                return None;
+            }
+            rustkube_kubelet_rt::pod_eviction_usage(
+                None,
+                &rt_state_dir,
+                &node_fs,
+                &log_root,
+                &pod.metadata.namespace,
+                &pod.metadata.name,
+                &pod.metadata.uid,
+                &[],
+            )
+        },
+    );
+    eviction.set_provider(Arc::new(provider));
+}
+
 impl AgentKubelet {
     fn build(cfg: &AgentConfig, client: RemoteClient) -> Result<Self, AgentError> {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
         kcfg.internal_ips = vec![cfg.node_ip.clone()];
         kcfg.root_dir = cfg.data_dir.join("kubelet");
         kcfg.log_root = cfg.data_dir.join("logs");
+        kcfg.resources = rk_kubelet::allocation::detect_host_resources(&cfg.data_dir, None);
         kcfg.pod_cidr.clone_from(&cfg.pod_cidr);
         kcfg.taints.clone_from(&cfg.taints);
         kcfg.labels.clone_from(&cfg.labels);
@@ -1815,27 +1896,18 @@ impl AgentKubelet {
                     }),
                     clock,
                 };
-                Kubelet::new(deps, kcfg)
-                    .map(Self::Fake)
-                    .map_err(|e| agent_err(format!("init kubelet: {e}")))
+                let kubelet = Kubelet::new(deps, kcfg.clone())
+                    .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
+                install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), true);
+                Ok(Self::Fake(kubelet))
             }
             AgentRuntime::Rt {
                 socket,
                 cni_conf_dir,
                 cni_bin_dir,
             } => {
-                let run_dir = socket
-                    .parent()
-                    .map_or_else(|| PathBuf::from("/run/rustkube"), Path::to_path_buf);
-                let runtime = Arc::new(RtPodRuntime::new(RtRuntimeConfig {
-                    socket: socket.clone(),
-                    run_dir,
-                    state_dir: cfg.data_dir.join("kubelet-rt"),
-                    event_buffer: 1024,
-                    pod_cgroup_parent: None,
-                    pod_cgroup_root: None,
-                    ..RtRuntimeConfig::default()
-                }));
+                let (checkpoints, runtime) = init_agent_rt(cfg, &kcfg.root_dir, socket)?;
+                kcfg.checkpoints = Some(checkpoints);
                 let images = Arc::new(
                     OciImageService::new(cfg.data_dir.join("images"), RegistryConfig::default())
                         .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
@@ -1855,9 +1927,10 @@ impl AgentKubelet {
                     network,
                     clock,
                 };
-                Kubelet::new(deps, kcfg)
-                    .map(Self::Rt)
-                    .map_err(|e| agent_err(format!("init kubelet: {e}")))
+                let kubelet = Kubelet::new(deps, kcfg.clone())
+                    .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
+                install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), false);
+                Ok(Self::Rt(kubelet))
             }
         }
     }
@@ -3398,5 +3471,78 @@ mod tests {
         let e = get().await.unwrap_err().to_string();
         assert!(!refused(&e), "valid rotation refused: {e}");
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_rt_opens_durable_checkpoints_and_starts_fail_closed() {
+        use rk_kubelet::runtime::PodRuntime as _;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p =
+                std::env::temp_dir().join(format!("rk-agent-rt-cap-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        let sock = root.join("missing-rt.sock");
+
+        let mut cfg = AgentConfig::new(
+            BootstrapSource::Kubeconfig(root.join("boot.yaml")),
+            "worker-1",
+        );
+        cfg.data_dir = root.clone();
+        let kubelet_root = root.join("kubelet");
+        let (cp, rt) = init_agent_rt(&cfg, &kubelet_root, &sock).unwrap();
+        assert!(kubelet_root.join("checkpoints").is_dir());
+        cp.store("allocated_pods_state", b"v1\n").unwrap();
+        assert!(
+            kubelet_root
+                .join("checkpoints/allocated_pods_state")
+                .is_file()
+        );
+        // Before `rustkube-rt` reports `--isolation full` via `Version`,
+        // resource_update stays fail-closed (`false`).
+        assert!(!rt.supports_resource_update());
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn agent_installs_eviction_stats_provider() {
+        use rk_kubelet::eviction::{EvictionConfig, EvictionManager, Signal};
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("rk-agent-evict-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        std::fs::create_dir_all(root.join("kubelet/pods/u1/volumes/v")).unwrap();
+        std::fs::create_dir_all(root.join("images")).unwrap();
+        std::fs::write(root.join("kubelet/pods/u1/volumes/v/f"), vec![1u8; 4096]).unwrap();
+        let mut cfg = AgentConfig::new(
+            BootstrapSource::Kubeconfig(root.join("bootstrap.kubeconfig")),
+            "worker-1",
+        );
+        cfg.data_dir = root.clone();
+        let mut kcfg = KubeletConfig::new("worker-1");
+        kcfg.root_dir = root.join("kubelet");
+        kcfg.log_root = root.join("logs");
+        let mgr = EvictionManager::new(EvictionConfig::default());
+        install_agent_eviction_provider(&cfg, &kcfg, &mgr, false);
+        let prov = mgr.provider().expect("agent eviction provider installed");
+        let summary = prov.summary().expect("summary");
+        assert!(summary.observations.contains_key(&Signal::MemoryAvailable));
+        assert!(summary.observations.contains_key(&Signal::NodeFsAvailable));
+        assert!(summary.observations.contains_key(&Signal::ImageFsAvailable));
+        let mut pod = rk_api_core::core_v1::Pod::default();
+        pod.metadata.uid = "u1".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.metadata.name = "p".to_owned();
+        let u = prov.pod_usage(&pod).expect("pod disk usage");
+        assert!(u.disk_bytes.unwrap_or(0) >= 4096);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

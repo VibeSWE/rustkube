@@ -1620,6 +1620,7 @@ mod tests {
                     namespace: ns.to_owned(),
                     hostname: name.to_owned(),
                     share_pid: false,
+                    user_ns: None,
                 },
                 state: SandboxState::Ready,
                 created_ns,
@@ -1707,12 +1708,17 @@ mod tests {
                         generation: 1,
                         pid: 1,
                         exit_info: "fake".into(),
+                        resource_update: false,
                     },
                     Vec::new(),
                 ),
                 Request::ListSandboxes => {
                     let list = st.lock().unwrap().sandboxes.clone();
                     (Response::Sandboxes { list, more: false }, Vec::new())
+                }
+                Request::ListSandboxesV2 => {
+                    let list = st.lock().unwrap().sandboxes.clone();
+                    (Response::SandboxesV2 { list, more: false }, Vec::new())
                 }
                 Request::ListContainers(pod) => {
                     let list = st

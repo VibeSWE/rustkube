@@ -1011,17 +1011,20 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
             privileged: false,
             capabilities: 1 << 10,
             unmasked_proc_mount: false,
+            ..SecurityConfig::default()
         },
         resources: ResourceLimits {
             memory_max: 64 << 20,
             cpu_quota_us: 50_000,
             cpu_period_us: 100_000,
             pids_max: 64,
+            ..ResourceLimits::default()
         },
         log_path: log_path.to_string_lossy().into_owned(),
         stdin: false,
         stdin_once: false,
         tty: false,
+        pid_target: None,
     }
 }
 

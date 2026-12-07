@@ -1251,6 +1251,573 @@ fn orphan_pod_cgroup_and_legacy_leaf() {
     println!("RK e2e orphan ok ghost_removed=1 legacy_leaf_removed=1");
 }
 
+/// In-place resize against a real cgroup v2 leaf: `memory.max` / `cpu.max` of the
+/// running container are rewritten, the process is the same one afterwards, a limit
+/// below the current usage is refused without touching anything, and sibling leaves
+/// are never written.
+fn resize_in_place() {
+    let mut s = stack("resize", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let pod = Stack::sandbox(&mut c, "p9", "resize-host");
+    let script = "trap 'exit 0' TERM; sleep 60 & wait";
+    let a = s.run_sh(&mut c, &pod, "a", script, |sp| sp.memory_max = 64 << 20);
+    let b = s.run_sh(&mut c, &pod, "b", script, |sp| sp.memory_max = 32 << 20);
+    let read = |id: &str, f: &str| {
+        std::fs::read_to_string(leaf(&s, "p9", id).join(f))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(read("a", "memory.max"), (64u64 << 20).to_string());
+    let pid = c.container_status(a).unwrap().pid;
+    let pids_max = read("a", "pids.max");
+    let has_cpu = leaf(&s, "p9", "a").join("cpu.max").exists();
+
+    let quota = if has_cpu { 20_000 } else { 0 };
+    c.update_container_resources(a, 128 << 20, quota, 100_000, 0)
+        .unwrap();
+    assert_eq!(read("a", "memory.max"), (128u64 << 20).to_string());
+    if has_cpu {
+        assert_eq!(read("a", "cpu.max"), "20000 100000");
+    } else {
+        println!("RK e2e resize_in_place cpu=skipped (cpu controller not delegated)");
+        let e = c
+            .update_container_resources(a, 128 << 20, 20_000, 100_000, 0)
+            .unwrap_err();
+        assert!(e.to_string().contains("cpu controller"), "{e}");
+    }
+    // Same process, still running, nothing else in the leaf or its sibling changed.
+    let st = c.container_status(a).unwrap();
+    assert_eq!((st.state, st.pid), (ContainerState::Running, pid));
+    assert_eq!(read("a", "pids.max"), pids_max);
+    assert_eq!(read("b", "memory.max"), (32u64 << 20).to_string());
+
+    // Below current usage: refused, nothing written, container untouched.
+    let e = c.update_container_resources(a, 4096, 0, 0, 0).unwrap_err();
+    assert!(e.to_string().contains("below current usage"), "{e}");
+    assert_eq!(read("a", "memory.max"), (128u64 << 20).to_string());
+    assert_eq!(c.container_status(a).unwrap().pid, pid);
+
+    // Unlimited again.
+    c.update_container_resources(a, 0, 0, 0, 0).unwrap();
+    assert_eq!(read("a", "memory.max"), "max");
+    if has_cpu {
+        assert_eq!(read("a", "cpu.max"), "max 100000");
+    }
+    for id in [a, b] {
+        c.stop_container(id, 2000).unwrap();
+        wait_exit(&mut ev, id, Duration::from_secs(10));
+    }
+    // An exited container is never resized.
+    let e = c
+        .update_container_resources(a, 1 << 30, 0, 0, 0)
+        .unwrap_err();
+    assert!(e.to_string().contains("container is not running"), "{e}");
+    println!("RK e2e resize_in_place ok");
+}
+
+/// Finding 20: ephemeral-container `pid_target` joins the target container's
+/// live PID namespace, and fails clearly when the target is exited or stops
+/// between create and start.
+fn ephemeral_target_pid_namespace() {
+    let mut s = stack("pidtarget", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "pt1", "pidtarget-host");
+
+    let target = s.run_sh(
+        &mut c,
+        &pod,
+        "target",
+        "trap 'exit 0' TERM; sleep 91827 & wait",
+        |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+
+    let probe = "echo SELF_PID=$$; \
+        for p in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < \"$p\" 2>/dev/null; echo; done | \
+        grep -q 91827 && echo TARGET_SEEN || echo TARGET_MISSING; exit 0";
+    let dbg_id = s.run_sh(&mut c, &pod, "debugger", probe, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.pid_target = Some(target);
+    });
+    let ex = wait_exit(&mut ev, dbg_id, Duration::from_secs(15));
+    assert_eq!(exit_of(&ex).code, 0, "debugger exited {ex:?}");
+    let dbg_log = c.container_status(dbg_id).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&dbg_log)
+                .is_ok_and(|t| t.contains("TARGET_SEEN") || t.contains("TARGET_MISSING"))
+        }),
+        "timed out waiting for debugger log at {dbg_log:?}"
+    );
+    let log = std::fs::read_to_string(&dbg_log).unwrap();
+    assert!(
+        log.contains("TARGET_SEEN"),
+        "debugger did not join target PID namespace: {log}"
+    );
+    assert!(
+        log.contains("SELF_PID=") && !log.contains("SELF_PID=1\n") && !log.contains("SELF_PID=1 "),
+        "debugger ran as PID 1 in its own PID namespace instead of target's: {log}"
+    );
+
+    // Target exits between create_container and start_container -> start must fail clearly.
+    let race = ContainerId::new("race").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(race),
+        pod_uid: Some(pod.clone()),
+        name: "race".into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+        rootfs: root.to_string_lossy().into_owned(),
+        env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+        pid_target: Some(target),
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    c.stop_container(target, 2000).unwrap();
+    wait_exit(&mut ev, target, Duration::from_secs(10));
+    let start_err = c.start_container(race).unwrap_err().to_string();
+    assert!(
+        start_err.contains("not running") || start_err.contains("pid_target"),
+        "unexpected start_container error for exited pid_target: {start_err}"
+    );
+
+    // Creating a container targeting an already-exited container fails clearly.
+    let dead = ContainerId::new("dead").unwrap();
+    let create_err = c
+        .create_container(rustkube_rt::api::ContainerSpec {
+            id: Some(dead),
+            pod_uid: Some(pod),
+            name: "dead".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            pid_target: Some(target),
+            ..rustkube_rt::api::ContainerSpec::default()
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        create_err.contains("not running") || create_err.contains("pid_target"),
+        "unexpected create_container error for exited pid_target: {create_err}"
+    );
+    println!("RK e2e ephemeral_target_pid_namespace ok");
+}
+
+/// Highest `<tag><n>` counter in `log` (CRI-prefixed lines).
+fn max_count(log: &str, tag: &str) -> u64 {
+    log.lines()
+        .filter_map(|l| l.rsplit_once(tag).and_then(|(_, n)| n.trim().parse().ok()))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Highest `SCAN <n>` heartbeat the target watcher wrote to `log`: the
+/// number of VALID scans (every visible `/proc` entry actually read).
+fn max_scan(log: &str) -> u64 {
+    max_count(log, "SCAN ")
+}
+
+/// Exact `<tag>` result (`ok` / `errno:N`) of a seccomp probe line in `log`.
+fn probe_value<'a>(log: &'a str, tag: &str) -> Option<&'a str> {
+    log.lines()
+        .find_map(|l| l.rsplit_once(tag).map(|(_, v)| v.trim()))
+}
+
+/// Valid watcher scans that must observe the live debugger BEFORE it may
+/// exit (the debugger blocks on `/rwsub/watch-seen` until then).
+const REQUIRED_PRE_EXIT_SCANS: u64 = 3;
+
+/// Shell probe proving which seccomp decision the kernel applied to the
+/// container itself: `unshare(0)` (always permitted to an unprivileged task,
+/// denied by `RuntimeDefault`) and, on `x86_64`, the same call through the
+/// x32 ABI (`__X32_SYSCALL_BIT | nr`), both as RAW `syscall(2)`s (perl, else
+/// python3 `ctypes`) reporting the kernel's ACTUAL errno — never a guessed
+/// one. Prints `UNSHARE0=ok|errno:N` and (always on `x86_64`)
+/// `X32=ok|errno:N`, or `NO_PROBE_TOOL` when neither interpreter exists
+/// (the caller fails loudly on that).
+fn seccomp_probe_script() -> String {
+    #[cfg(target_arch = "x86_64")]
+    let (nr, x32) = (272u64, Some(0x4000_0000u64 | 272));
+    #[cfg(target_arch = "aarch64")]
+    let (nr, x32) = (97u64, None::<u64>);
+    let x32 = x32.map_or_else(|| "none".to_owned(), |v| v.to_string());
+    format!(
+        "if command -v perl >/dev/null 2>&1; then \
+           perl -e 'for my $c ([\"UNSHARE0\", $ARGV[0]], [\"X32\", $ARGV[1]]) {{ \
+             next if $c->[1] eq \"none\"; my $r = syscall($c->[1] + 0, 0); \
+             print $c->[0], \"=\", ($r == 0 ? \"ok\" : \"errno:\" . ($! + 0)), \"\\n\"; }}' {nr} {x32}; \
+         elif command -v python3 >/dev/null 2>&1; then \
+           python3 -c 'import ctypes, sys; \
+             f = ctypes.CDLL(None, use_errno=True).syscall; f.restype = ctypes.c_long; \
+             [print(n + \"=\" + (\"ok\" if f(ctypes.c_long(int(v)), ctypes.c_long(0)) == 0 \
+               else \"errno:%d\" % ctypes.get_errno())) \
+              for n, v in ((\"UNSHARE0\", sys.argv[1]), (\"X32\", sys.argv[2])) if v != \"none\"]' \
+             {nr} {x32}; \
+         else echo NO_PROBE_TOOL; fi; echo PROBE_DONE"
+    )
+}
+
+/// Blockers 1 & 4 E2E regression (positive evidence, R3 blocker 9):
+/// 1. Targeted ephemeral container startup never exposes a privileged host-view
+///    `rustkube-launch` / UID-0 setup process inside the target PID namespace —
+///    proven by a watcher whose log MUST be readable and show it started before
+///    the launch and kept completing full scans after the payload exited.
+/// 2. `SeccompProfile::RuntimeDefault` is enforced by the runtime's OWN filter:
+///    an unconfined baseline container in the same pod can `unshare(0)` (so no
+///    inherited host filter denies it), while the `RuntimeDefault` targeted
+///    ephemeral container gets `EPERM` for it (and for its x32-ABI variant), on
+///    top of `Seccomp: 2`; unsupported `Localhost` fails closed explicitly.
+#[allow(clippy::too_many_lines)]
+fn ephemeral_target_confinement_and_seccomp() {
+    let mut s = stack("ephem-confine", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "ec1", "ec-host");
+
+    // Baseline: same pod, Unconfined, unprivileged. Its verdicts show what the
+    // host (any inherited filter included) allows without the runtime filter.
+    let baseline_script = format!("{}; exit 0", seccomp_probe_script());
+    let baseline = s.run_sh(&mut c, &pod, "baseline", &baseline_script, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.uid = 1000;
+        sp.gid = 1000;
+        sp.capabilities = 0;
+        sp.no_new_privs = true;
+    });
+    let ex = wait_exit(&mut ev, baseline, Duration::from_secs(15));
+    assert_eq!(exit_of(&ex).code, 0, "baseline exited {ex:?}");
+    let baseline_log_path = c.container_status(baseline).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&baseline_log_path).is_ok_and(|t| t.contains("PROBE_DONE"))
+        }),
+        "timed out waiting for baseline seccomp probe"
+    );
+    let baseline_log = std::fs::read_to_string(&baseline_log_path).unwrap();
+    assert!(
+        !baseline_log.contains("NO_PROBE_TOOL"),
+        "rootfs has neither perl nor unshare to probe seccomp: {baseline_log}"
+    );
+    assert!(
+        baseline_log.contains("UNSHARE0=ok"),
+        "unconfined baseline must be allowed unshare(0) (an inherited host filter \
+         would make the RuntimeDefault check meaningless): {baseline_log}"
+    );
+    // The baseline x32 verdict must be distinguishable from the confined
+    // `errno:1` (`ok` with x32 enabled, `errno:38` ENOSYS without it): an
+    // inherited filter already returning EPERM for x32 would let the
+    // RuntimeDefault x32 assertion pass without the runtime's own guard.
+    #[cfg(target_arch = "x86_64")]
+    assert!(
+        probe_value(&baseline_log, "X32=").is_some_and(|v| v != "errno:1"),
+        "x86_64 unconfined baseline must exercise the x32 ABI without EPERM \
+         (an inherited filter denying x32 makes the x32 check meaningless): {baseline_log}"
+    );
+
+    // Target continuously samples every visible process in its PID namespace
+    // (cmdline + Uid line), checking whether any `rustkube-launch` or UID-0
+    // foreign process ever appears during ephemeral container startup. It
+    // writes WATCH_START once and `SCAN <n>` only after a VALID scan — its
+    // own `/proc/$$/status` and every listed, still-existing `/proc/<pid>`
+    // status AND cmdline were actually read; any failed read of a live entry
+    // (only a vanished PID is a benign race) makes the scan `BLIND <n>`
+    // instead, which neither counts as a scan nor advances the handshake.
+    // Each valid scan that saw the live debugger (marker in its cmdline)
+    // bumps `SAW_DEBUGGER <n>` and publishes the count to the shared `/rwsub`
+    // tmpfs, which the debugger waits on before it may exit.
+    let watcher_script = concat!(
+        "trap 'echo WATCH_STOPPED; exit 0' TERM; ",
+        "echo WATCH_START; v=0; b=0; seen=0; ",
+        "while :; do ",
+        "  ok=1; dbg=0; ",
+        "  me=$(awk '/^Uid:/{print $2}' /proc/$$/status 2>/dev/null || true); ",
+        "  [ -n \"$me\" ] || ok=0; ",
+        "  for p in /proc/[0-9]*; do ",
+        "    [ -d \"$p\" ] || { ok=0; continue; }; ",
+        "    pid=${p#/proc/}; ",
+        "    [ \"$pid\" = \"1\" ] || [ \"$pid\" = \"$$\" ] && continue; ",
+        "    st=$(cat \"$p/status\" 2>/dev/null || true); ",
+        "    if [ -z \"$st\" ]; then [ -d \"$p\" ] && ok=0; continue; fi; ",
+        "    ppid=$(printf '%s\\n' \"$st\" | awk '/^PPid:/{print $2}'); ",
+        "    [ \"$ppid\" = \"1\" ] || [ \"$ppid\" = \"$$\" ] && continue; ",
+        "    uid=$(printf '%s\\n' \"$st\" | awk '/^Uid:/{print $2}'); ",
+        "    cmd=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null) || { [ -d \"$p\" ] && ok=0; continue; }; ",
+        "    case \"$cmd\" in *rustkube-launch*) echo \"LEAK_LAUNCHER pid=$pid uid=$uid cmd=$cmd\" ;; esac; ",
+        "    if [ \"$uid\" = \"0\" ]; then echo \"LEAK_ROOT pid=$pid cmd=$cmd\"; fi; ",
+        "    case \"$cmd\" in *RK_DEBUGGER_MARK*) dbg=1 ;; esac; ",
+        "  done; ",
+        "  if [ \"$ok\" = 1 ]; then ",
+        "    v=$((v+1)); echo \"SCAN $v\"; ",
+        "    if [ \"$dbg\" = 1 ]; then ",
+        "      seen=$((seen+1)); echo \"SAW_DEBUGGER $seen\"; ",
+        "      echo \"$seen\" > /rwsub/.watch-seen.tmp && mv -f /rwsub/.watch-seen.tmp /rwsub/watch-seen; ",
+        "    fi; ",
+        "  else b=$((b+1)); echo \"BLIND $b\"; fi; ",
+        "  sleep 0.01; ",
+        "done"
+    );
+    let target = s.run_sh(&mut c, &pod, "target", watcher_script, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+    });
+    let target_log = c.container_status(target).unwrap().log_path;
+    // The watcher must be observably running BEFORE the launch window opens.
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            std::fs::read_to_string(&target_log)
+                .is_ok_and(|t| t.contains("WATCH_START") && max_scan(&t) >= 2)
+        }),
+        "target watcher never started scanning: {:?}",
+        std::fs::read_to_string(&target_log)
+    );
+    let scans_before_launch = max_scan(&std::fs::read_to_string(&target_log).unwrap());
+
+    // Launch a non-root targeted ephemeral container with dropped caps and
+    // RuntimeDefault seccomp; verify it runs confined with Seccomp: 2 AND that
+    // the runtime's own filter actually denies what the baseline was allowed.
+    // It stays alive (marker in its cmdline) until the watcher published
+    // REQUIRED_PRE_EXIT_SCANS valid scans that observed it, so the required
+    // scans provably happened BEFORE the debugger exits.
+    let probe = format!(
+        "awk '/^(Uid|Seccomp|CapEff):/{{print}}' /proc/self/status; {probe}; \
+         : RK_DEBUGGER_MARK; n=0; \
+         while [ $n -lt 750 ]; do \
+           w=$(cat /rwsub/watch-seen 2>/dev/null || true); \
+           [ \"${{w:-0}}\" -ge {need} ] && break; n=$((n+1)); sleep 0.02; \
+         done; \
+         echo \"WATCHER_SAW=$(cat /rwsub/watch-seen 2>/dev/null || echo 0)\"; exit 0",
+        probe = seccomp_probe_script(),
+        need = REQUIRED_PRE_EXIT_SCANS,
+    );
+    let dbg_id = s.run_sh(&mut c, &pod, "debugger", &probe, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.uid = 1000;
+        sp.gid = 1000;
+        sp.capabilities = 0;
+        sp.no_new_privs = true;
+        sp.pid_target = Some(target);
+        sp.seccomp_profile = rustkube_rt::api::SeccompProfile::RuntimeDefault;
+    });
+    let ex = wait_exit(&mut ev, dbg_id, Duration::from_secs(30));
+    assert_eq!(exit_of(&ex).code, 0, "debugger exited {ex:?}");
+    let dbg_log = c.container_status(dbg_id).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&dbg_log)
+                .is_ok_and(|t| t.contains("PROBE_DONE") && t.contains("WATCHER_SAW="))
+        }),
+        "timed out waiting for debugger seccomp probe"
+    );
+    let log = std::fs::read_to_string(&dbg_log).unwrap();
+    assert!(
+        log.contains("Seccomp:\t2"),
+        "expected Seccomp: 2 (filter mode) in ephemeral container: {log}"
+    );
+    assert!(
+        log.contains("Uid:\t1000\t"),
+        "expected non-root uid 1000 in ephemeral container: {log}"
+    );
+    assert_eq!(
+        probe_value(&log, "UNSHARE0="),
+        Some("errno:1"),
+        "RuntimeDefault must deny unshare(0) with EPERM (baseline allowed it): {log}"
+    );
+    // Never optional on x86_64: an omitted X32 line fails here.
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(
+        probe_value(&log, "X32="),
+        Some("errno:1"),
+        "RuntimeDefault must deny the x32-ABI unshare with EPERM: {log}"
+    );
+    let saw_before_exit = max_count(&log, "WATCHER_SAW=");
+    assert!(
+        saw_before_exit >= REQUIRED_PRE_EXIT_SCANS,
+        "debugger exited before the watcher completed {REQUIRED_PRE_EXIT_SCANS} valid \
+         scans observing it (saw {saw_before_exit}): {log}"
+    );
+
+    // The watcher must have kept completing full scans after the payload
+    // exited, i.e. it observed the whole launch window.
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            std::fs::read_to_string(&target_log)
+                .is_ok_and(|t| max_scan(&t) >= scans_before_launch + 3)
+        }),
+        "target watcher stopped scanning during the launch window"
+    );
+    c.stop_container(target, 2000).unwrap();
+    wait_exit(&mut ev, target, Duration::from_secs(10));
+    let tlog = std::fs::read_to_string(&target_log)
+        .unwrap_or_else(|e| panic!("target watcher log {target_log:?} must be readable: {e}"));
+    assert!(
+        tlog.contains("WATCH_START") && max_scan(&tlog) > scans_before_launch,
+        "target watcher log lacks positive heartbeat evidence: {tlog}"
+    );
+    assert!(
+        max_count(&tlog, "SAW_DEBUGGER ") >= REQUIRED_PRE_EXIT_SCANS,
+        "watcher never validly observed the live debugger: {tlog}"
+    );
+    assert!(
+        !tlog.contains("BLIND "),
+        "watcher had scans whose /proc reads failed (blind during launch): {tlog}"
+    );
+    assert!(
+        !tlog.contains("LEAK_LAUNCHER") && !tlog.contains("LEAK_ROOT"),
+        "target observed privileged setup process in its PID namespace: {tlog}"
+    );
+
+    // Unsupported Localhost seccomp profile must fail container creation explicitly.
+    let bad = ContainerId::new("bad-seccomp").unwrap();
+    let err = c
+        .create_container(rustkube_rt::api::ContainerSpec {
+            id: Some(bad),
+            pod_uid: Some(pod),
+            name: "bad-seccomp".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            seccomp_profile: rustkube_rt::api::SeccompProfile::Localhost("custom.json".into()),
+            ..rustkube_rt::api::ContainerSpec::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+    println!("RK e2e ephemeral_target_confinement_and_seccomp ok");
+}
+
+/// Findings 24 & 25: `hostUsers: false` sandbox runs containers and `exec`
+/// sessions inside the pod's 65536-ID user namespace with idmapped rootfs and
+/// volumes, reports real nsfs pin status, and cleans up userns pins on removal.
+fn userns_idmapped_rootfs_and_volume() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = common::private_tempdir("userns");
+    let vroot = scratch.join("pods");
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("userns", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+
+    let vol = vroot.join("u1/volumes/kubernetes.io~empty-dir/work");
+    std::fs::create_dir_all(&vol).unwrap();
+    std::fs::write(vol.join("seed.txt"), b"from-host\n").unwrap();
+
+    let pod = PodUid::new("pu1").unwrap();
+    let mapping = rustkube_rt::api::UserNsMapping {
+        host_start: 65_536,
+        length: 65_536,
+    };
+    c.create_sandbox(rustkube_rt::api::SandboxSpec {
+        pod_uid: pod.clone(),
+        name: "userns-pod".into(),
+        namespace: "default".into(),
+        hostname: "userns-host".into(),
+        share_pid: false,
+        user_ns: Some(mapping),
+    })
+    .unwrap();
+
+    let listed = c.list_sandboxes().unwrap();
+    let sb = listed.iter().find(|x| x.spec.pod_uid == pod).unwrap();
+    assert_eq!(sb.spec.user_ns, Some(mapping));
+    let sb_dir = s.dir.join("run/sandboxes/pu1");
+    assert!(sb_dir.join("user").exists(), "user nsfs pin missing");
+    assert!(sb_dir.join("userns.map").exists(), "userns.map missing");
+
+    let script = "echo UIDMAP=$(tr -s ' ' < /proc/self/uid_map); \
+        echo GIDMAP=$(tr -s ' ' < /proc/self/gid_map); \
+        echo SEED=$(stat -c '%u:%g' /work/seed.txt); \
+        echo ok > /work/written.txt && chown 1000:1000 /work/written.txt && \
+        echo WRITTEN=$(stat -c '%u:%g' /work/written.txt); \
+        echo READY; trap 'exit 0' TERM; sleep 60 & wait";
+    let app = s.run_sh(&mut c, &pod, "app", script, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.capabilities = 1; // CAP_CHOWN inside the pod userns
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.mounts = vec![vol_mount(&vol, "", "/work", false)];
+    });
+    let app_log = c.container_status(app).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            std::fs::read_to_string(&app_log).is_ok_and(|t| t.contains("READY"))
+        }),
+        "timed out waiting for userns probe ready at {app_log:?}"
+    );
+    let log = std::fs::read_to_string(&app_log).unwrap();
+    assert!(log.contains("0 65536 65536"), "uid/gid map mismatch: {log}");
+    assert!(
+        log.contains("SEED=0:0"),
+        "seed file not idmapped to 0:0: {log}"
+    );
+    assert!(
+        log.contains("WRITTEN=1000:1000"),
+        "written file not 1000:1000 inside container: {log}"
+    );
+
+    // Host-side check: container PID runs at host UID 65536, and the file
+    // chowned to 1000:1000 inside the idmapped mount stores 1000:1000 on disk
+    // (`mapped_fsuid` translates kuid 66536 back to fs_id 1000).
+    let st = c.container_status(app).unwrap();
+    assert_eq!(st.state, ContainerState::Running);
+    let proc_status = std::fs::read_to_string(format!("/proc/{}/status", st.pid)).unwrap();
+    let uid_line = proc_status.lines().find(|l| l.starts_with("Uid:")).unwrap();
+    assert!(
+        uid_line.contains("65536"),
+        "host process not running under mapped host_start 65536: {uid_line}"
+    );
+    let written_meta = std::fs::metadata(vol.join("written.txt")).unwrap();
+    assert_eq!(
+        (written_meta.uid(), written_meta.gid()),
+        (1000, 1000),
+        "host-side on-disk ownership mismatch for idmapped volume write"
+    );
+
+    // `exec` into the userns container also joins the user namespace.
+    let mut sess = c
+        .exec(
+            app,
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "cat /proc/self/uid_map".into(),
+            ],
+            false,
+        )
+        .unwrap();
+    let mut out = String::new();
+    std::fs::File::from(sess.stdio.remove(1))
+        .read_to_string(&mut out)
+        .unwrap();
+    assert_eq!(sess.wait(Duration::from_secs(5)), Some(0));
+    assert!(
+        out.split_whitespace().collect::<Vec<_>>() == ["0", "65536", "65536"],
+        "exec session uid_map mismatch: {out:?}"
+    );
+
+    c.stop_container(app, 2000).unwrap();
+    wait_exit(&mut ev, app, Duration::from_secs(10));
+    c.remove_container(app).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    assert!(
+        !sb_dir.exists(),
+        "sandbox directory with userns pin was not removed: {}",
+        sb_dir.display()
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+    println!("RK e2e userns_idmapped_rootfs_and_volume ok");
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
@@ -1285,6 +1852,19 @@ fn main() -> ExitCode {
         (
             "orphan_pod_cgroup_and_legacy_leaf",
             orphan_pod_cgroup_and_legacy_leaf,
+        ),
+        ("resize_in_place", resize_in_place),
+        (
+            "ephemeral_target_pid_namespace",
+            ephemeral_target_pid_namespace,
+        ),
+        (
+            "ephemeral_target_confinement_and_seccomp",
+            ephemeral_target_confinement_and_seccomp,
+        ),
+        (
+            "userns_idmapped_rootfs_and_volume",
+            userns_idmapped_rootfs_and_volume,
         ),
     ])
 }

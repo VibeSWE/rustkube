@@ -604,10 +604,19 @@ fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
     // P1-5: the most compact layout a released rt wrote for this record
     // (see `dec_container_snapshot_tail`), so compacting a recovered record
     // never grows it past what it was on disk.
-    if api::needs_spec_tail_v2(&c.spec) {
-        // v2 tail: `log_incomplete`, then tagged stdio flags + mounts.
+    if c.spec.pid_target.is_some() {
+        w.bool(c.log_incomplete);
+        api::enc_container_ext_spec(w, &c.spec);
+    } else if api::needs_spec_tail_v2(&c.spec) {
+        // v2 tail: `log_incomplete`, then tagged stdio flags + mounts (+ optional ext tags).
         w.bool(c.log_incomplete);
         api::enc_spec_tail_v2(w, &c.spec);
+        api::enc_container_ext_tags(w, c.spec.cpu_shares, &c.spec.seccomp_profile);
+    } else if c.spec.cpu_shares > 0 || !c.spec.seccomp_profile.is_unconfined() {
+        // Tagged mounts + trailing cpu_shares / seccomp extensions.
+        w.bool(c.log_incomplete);
+        api::enc_mounts(w, &c.spec.mounts);
+        api::enc_container_ext_tags(w, c.spec.cpu_shares, &c.spec.seccomp_profile);
     } else if api::is_legacy_mount_table(&c.spec.mounts) {
         // `127db85`: the untagged legacy table *before* `log_incomplete`.
         api::enc_mounts_legacy(w, &c.spec.mounts);
@@ -763,11 +772,17 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
         let mut r = Reader::new(table);
         let st = if table.is_empty() {
             api::SpecTail::default()
+        } else if table.first() == Some(&api::CONTAINER_EXT_WIRE_V2) {
+            api::dec_container_ext_spec(&mut r)?
         } else if table.first() == Some(&api::SPEC_TAIL_WIRE_V2) {
             api::dec_spec_tail_v2(&mut r)?
         } else {
+            let mounts = api::dec_mounts(&mut r)?;
+            let (cpu_shares, seccomp_profile) = api::dec_container_ext_tags(&mut r)?;
             api::SpecTail {
-                mounts: api::dec_mounts(&mut r)?,
+                mounts,
+                cpu_shares,
+                seccomp_profile,
                 ..api::SpecTail::default()
             }
         };
@@ -792,6 +807,38 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
         Ok(v) => Ok(v),
         Err(e) => legacy(tail).map_err(|_| e),
     }
+}
+
+/// Like [`dec_container_snapshot_tail`], returning `(log_incomplete, mounts,
+/// pid_target, cpu_shares)` for callers expecting the unpacked tuple.
+///
+/// # Errors
+/// No layout matches exactly.
+pub fn dec_container_snapshot_tail_ext(
+    tail: &[u8],
+) -> Result<(bool, Vec<api::MountSpec>, Option<ContainerId>, u64), DecodeError> {
+    dec_container_snapshot_tail(tail).map(|(f, t)| (f, t.mounts, t.pid_target, t.cpu_shares))
+}
+
+/// Decoded extended container snapshot tail fields.
+pub type ContainerSnapshotTailExt = (
+    bool,
+    Vec<api::MountSpec>,
+    Option<ContainerId>,
+    u64,
+    api::SeccompProfile,
+);
+
+/// Like [`dec_container_snapshot_tail_ext`], also returning any trailing
+/// [`api::SeccompProfile`].
+///
+/// # Errors
+/// No layout matches exactly.
+pub fn dec_container_snapshot_tail_ext_full(
+    tail: &[u8],
+) -> Result<ContainerSnapshotTailExt, DecodeError> {
+    dec_container_snapshot_tail(tail)
+        .map(|(f, t)| (f, t.mounts, t.pid_target, t.cpu_shares, t.seccomp_profile))
 }
 
 /// Decodes a record body.
@@ -838,6 +885,9 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             spec.stdin = tail.stdin;
             spec.stdin_once = tail.stdin_once;
             spec.tty = tail.tty;
+            spec.pid_target = tail.pid_target;
+            spec.cpu_shares = tail.cpu_shares;
+            spec.seccomp_profile = tail.seccomp_profile;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -1422,6 +1472,7 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                user_ns: None,
             },
             stopped: false,
             created_ns: 5,
@@ -1758,6 +1809,7 @@ mod tests {
             namespace: "ns".into(),
             hostname: "h".into(),
             share_pid: false,
+            user_ns: None,
         };
         j.append(EventKind::SandboxCreated(Box::new(sb)), 0)
             .unwrap();
@@ -2482,5 +2534,29 @@ mod tests {
         );
         drop(j);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_compaction_preserves_pid_target_and_cpu_shares_together() {
+        let base = tmpdir("pid-target-shares");
+        let dir = base.join("journal");
+        let target = cid("app-0");
+        let mut spec = api::pre_mount_fixtures::spec();
+        spec.id = Some(cid("dbg-0"));
+        spec.pod_uid = Some(PodUid::new("pod-1").unwrap());
+        spec.pid_target = Some(target);
+        spec.cpu_shares = 256;
+
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        j.append(EventKind::ContainerCreated(Box::new(spec)), 1)
+            .unwrap();
+        j.compact().unwrap();
+        drop(j);
+
+        let (reopened, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        let rec = reopened.state().containers.get(&cid("dbg-0")).unwrap();
+        assert_eq!(rec.spec.pid_target, Some(target));
+        assert_eq!(rec.spec.cpu_shares, 256);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

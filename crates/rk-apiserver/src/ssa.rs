@@ -159,10 +159,36 @@ pub(crate) fn check_patch_options(
 /// v1.37.3 applies no ephemeral reset filter and `"ephemeralcontainers"` falls
 /// through to [`FieldScope::All`].
 fn scope<K: ApiKind>(sub: &str) -> FieldScope {
+    use rk_ssa::smd::PathMatcherStep::{Any, Field};
     const STATUS: &[&str] = &["status"];
+    // `podResizeStrategy.GetResetFieldsFilter` (+ pod-level `spec.resources`
+    // for `InPlacePodLevelResourcesVerticalScaling`).
+    const RESIZE_PATHS: &[&[rk_ssa::smd::PathMatcherStep]] = &[
+        &[Field("spec"), Field("containers"), Any, Field("resources")],
+        &[
+            Field("spec"),
+            Field("containers"),
+            Any,
+            Field("resizePolicy"),
+        ],
+        &[
+            Field("spec"),
+            Field("initContainers"),
+            Any,
+            Field("resources"),
+        ],
+        &[
+            Field("spec"),
+            Field("initContainers"),
+            Any,
+            Field("resizePolicy"),
+        ],
+        &[Field("spec"), Field("resources")],
+    ];
     match sub {
         "status" => K::STATUS_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
         "approval" => K::APPROVAL_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
+        "resize" => FieldScope::Include(RESIZE_PATHS),
         "" | "finalize" => {
             if let Some(reset) = K::MAIN_RESET {
                 FieldScope::Reset(reset)

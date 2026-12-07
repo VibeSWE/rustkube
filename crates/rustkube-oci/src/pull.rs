@@ -21,7 +21,7 @@ use crate::manifest::{
 use crate::reference::ImageReference;
 use crate::registry::RegistryClient;
 use crate::store::{
-    ImageStore, LayerMeta, MANIFEST_RECORD_VERSION, PulledImage, StoredManifestRecord,
+    ImageStore, LayerMeta, MANIFEST_RECORD_VERSION, PullPin, PulledImage, StoredManifestRecord,
     VerifiedLayerDescriptor, check_blob_len,
 };
 use crate::unpack::{UnpackOptions, UnpackPrivilegeMode, unpack_layer_file};
@@ -316,22 +316,21 @@ impl ImagePuller {
             .await
     }
 
-    async fn pull_inner(
+    async fn resolve_target_manifest(
         &self,
-        reference: ImageReference,
-        platform: Platform,
-    ) -> Result<(PulledImage, PullAuthOutcome)> {
-        // 1. Fetch top-level manifest or multi-arch image index.
-        let top = self.client.fetch_manifest(&reference, None).await?;
+        reference: &ImageReference,
+        platform: &Platform,
+    ) -> Result<(crate::manifest::ImageManifest, Digest, PullAuthOutcome)> {
+        let top = self.client.fetch_manifest(reference, None).await?;
         let mut auth = top.auth;
         let (manifest, manifest_digest) = match top.document {
             ManifestDocument::Manifest(m) => (m, top.digest),
             ManifestDocument::Index(idx) => {
-                let selected = idx.select_platform(&platform)?;
+                let selected = idx.select_platform(platform)?;
                 let child_digest = selected.digest;
                 let child = self
                     .client
-                    .fetch_manifest(&reference, Some(child_digest))
+                    .fetch_manifest(reference, Some(child_digest))
                     .await?;
                 auth = auth.strongest(child.auth);
                 match child.document {
@@ -352,9 +351,29 @@ impl ImagePuller {
                 manifest.layers.len() as u64,
             ));
         }
+        Ok((manifest, manifest_digest, auth))
+    }
+
+    async fn pull_inner(
+        &self,
+        reference: ImageReference,
+        platform: Platform,
+    ) -> Result<(PulledImage, PullAuthOutcome)> {
+        // 1. Fetch top-level manifest or multi-arch image index.
+        let (manifest, manifest_digest, auth) =
+            self.resolve_target_manifest(&reference, &platform).await?;
+
+        // Pin every digest this pull will create or reuse (config, layer blobs,
+        // layer diff_ids) under the store GC lock BEFORE touching cached layers
+        // and keep the pin alive until AFTER `write_manifest_record` commits.
+        let store_pin = self.store.clone();
+        let pull_pin = tokio::task::spawn_blocking(move || store_pin.begin_pull_pin())
+            .await
+            .map_err(|err| Error::http("begin pull pin join", err.to_string()))??;
 
         // 2. Fetch and verify image configuration blob.
         let config_digest = manifest.config.digest;
+        let pull_pin = pin_digests_blocking(pull_pin, vec![manifest_digest, config_digest]).await?;
         let max_config = self.client.config().max_config_bytes;
         let mut prov = Provenance {
             auth,
@@ -396,6 +415,9 @@ impl ImagePuller {
                 config.rootfs.diff_ids.len()
             )));
         }
+
+        let pull_pin =
+            pin_layer_digests(pull_pin, &manifest.layers, &config.rootfs.diff_ids).await?;
 
         // 3. Download and unpack each layer (deduplicated by blob digest & diff_id)
         //    while enforcing total unpacked bytes across the entire image.
@@ -444,9 +466,16 @@ impl ImagePuller {
             verified_layers,
         };
         let store_rec = self.store.clone();
-        tokio::task::spawn_blocking(move || store_rec.write_manifest_record(&record_key, &record))
-            .await
-            .map_err(|err| Error::http("write manifest record join", err.to_string()))??;
+        // The pull pin MOVES into the blocking writer and is released there
+        // only after the manifest record is durably published: cancelling this
+        // async caller can never drop the pin while the writer still runs.
+        spawn_blocking_pinned(pull_pin, move || {
+            #[cfg(test)]
+            pin_tests::manifest_writer_hook(&record_key);
+            store_rec.write_manifest_record(&record_key, &record)
+        })
+        .await
+        .map_err(|err| Error::http("write manifest record join", err.to_string()))??;
 
         Ok((
             PulledImage {
@@ -703,6 +732,45 @@ impl Provenance {
     }
 }
 
+/// Runs blocking publication `f` on the blocking pool with ownership of `pin`
+/// moved INTO the blocking closure: the pin drops only after `f` returned
+/// (e.g. the manifest record is durably on disk), so dropping / cancelling the
+/// awaiting async caller can never release the pin while `f` may still
+/// publish.
+fn spawn_blocking_pinned<T, F>(pin: PullPin, f: F) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let out = f();
+        drop(pin);
+        out
+    })
+}
+
+async fn pin_digests_blocking(mut pin: PullPin, digests: Vec<Digest>) -> Result<PullPin> {
+    tokio::task::spawn_blocking(move || {
+        pin.pin_digests(&digests)?;
+        Ok(pin)
+    })
+    .await
+    .map_err(|err| Error::http("pin pull digests join", err.to_string()))?
+}
+
+async fn pin_layer_digests(
+    pin: PullPin,
+    layers: &[crate::manifest::Descriptor],
+    diff_ids: &[Digest],
+) -> Result<PullPin> {
+    let mut digests = Vec::with_capacity(layers.len() * 2);
+    for (layer_desc, &diff_id) in layers.iter().zip(diff_ids.iter()) {
+        digests.push(layer_desc.digest);
+        digests.push(diff_id);
+    }
+    pin_digests_blocking(pin, digests).await
+}
+
 /// Builds the canonical `(reference, platform)` cache key used by both
 /// singleflight pull deduplication and `manifests/<hash>.json` persistence.
 #[must_use]
@@ -714,4 +782,255 @@ pub fn platform_record_key(reference: &ImageReference, platform: &Platform) -> S
         platform.architecture,
         platform.variant.as_deref().unwrap_or("")
     )
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    /// Pauses the PRODUCTION manifest writer of the pull whose record key
+    /// contains `key_part` (see [`manifest_writer_hook`]).
+    struct WriterHook {
+        key_part: String,
+        started: std::sync::mpsc::SyncSender<()>,
+        go: std::sync::mpsc::Receiver<()>,
+    }
+
+    static WRITER_HOOK: Mutex<Option<WriterHook>> = Mutex::new(None);
+
+    /// Test seam called inside `pull_inner`'s blocking manifest-writer
+    /// closure, right before `write_manifest_record`: the matching pull's
+    /// writer reports it started and blocks until the test releases it.
+    pub(super) fn manifest_writer_hook(record_key: &str) {
+        let hook = {
+            let mut slot = WRITER_HOOK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot
+                .as_ref()
+                .is_some_and(|h| record_key.contains(h.key_part.as_str()))
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(h) = hook {
+            h.started.send(()).ok();
+            h.go.recv().ok();
+        }
+    }
+
+    /// R4 blocker 6 regression, end to end through [`ImagePuller`]: a real
+    /// pull from a local registry reaches the PRODUCTION manifest writer in
+    /// `pull_inner`; the caller is cancelled while that writer is still
+    /// publishing, and a GC scan (under `gc.lock`, as image GC does) must
+    /// still see the manifest + config digests pinned. Releasing the pin
+    /// before / outside the writer (the pre-R3 shape) fails this test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn image_puller_production_writer_holds_pin_across_cancellation() {
+        use crate::manifest::{MEDIA_TYPE_OCI_CONFIG_V1, MEDIA_TYPE_OCI_MANIFEST_V1};
+        use crate::registry::RegistryConfig;
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper_util::rt::TokioIo;
+
+        let repo = format!("pin/writer-{}", std::process::id());
+        let config =
+            br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#
+                .to_vec();
+        let config_digest = Digest::sha256(&config);
+        let manifest = format!(
+            r#"{{"schemaVersion":2,"mediaType":"{MEDIA_TYPE_OCI_MANIFEST_V1}","config":{{"mediaType":"{MEDIA_TYPE_OCI_CONFIG_V1}","digest":"{config_digest}","size":{}}},"layers":[]}}"#,
+            config.len()
+        )
+        .into_bytes();
+        let manifest_digest = Digest::sha256(&manifest);
+        let routes: Arc<HashMap<String, (&'static str, Vec<u8>)>> = Arc::new(HashMap::from([
+            (
+                format!("/v2/{repo}/manifests/latest"),
+                (MEDIA_TYPE_OCI_MANIFEST_V1, manifest),
+            ),
+            (
+                format!("/v2/{repo}/blobs/{config_digest}"),
+                ("application/octet-stream", config),
+            ),
+        ]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let routes = Arc::clone(&routes);
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(
+                        move |req: http::Request<hyper::body::Incoming>| {
+                            let hit = routes.get(req.uri().path()).cloned();
+                            async move {
+                                match hit {
+                                    Some((ct, body)) => http::Response::builder()
+                                        .status(http::StatusCode::OK)
+                                        .header(http::header::CONTENT_TYPE, ct)
+                                        .body(Full::new(Bytes::from(body))),
+                                    None => http::Response::builder()
+                                        .status(http::StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new())),
+                                }
+                            }
+                        },
+                    );
+                    drop(
+                        hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await,
+                    );
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "rk-oci-pin-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let store = ImageStore::open(&root).expect("open");
+        let client =
+            RegistryClient::new(RegistryConfig::default().with_insecure_registry(addr.to_string()))
+                .expect("client");
+        let puller = Arc::new(ImagePuller::new(client, store.clone()));
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *WRITER_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WriterHook {
+            key_part: repo.clone(),
+            started: started_tx,
+            go: go_rx,
+        });
+        let image_ref = format!("{addr}/{repo}:latest");
+        let platform = Platform::linux_amd64();
+        let caller = {
+            let (puller, image_ref, platform) =
+                (Arc::clone(&puller), image_ref.clone(), platform.clone());
+            tokio::spawn(async move {
+                puller
+                    .pull_for_platform(&image_ref, &platform)
+                    .await
+                    .map(|_| ())
+            })
+        };
+        let started = tokio::task::spawn_blocking(move || {
+            started_rx.recv_timeout(std::time::Duration::from_secs(30))
+        })
+        .await
+        .expect("join");
+        if started.is_err() {
+            // Release a writer that starts right after the timeout BEFORE
+            // awaiting the caller, or both would wait on each other forever.
+            drop(go_tx);
+            let outcome = caller.await;
+            panic!("the production manifest writer never ran: {outcome:?}");
+        }
+
+        // Cancel the async caller while the production writer is mid-publish.
+        caller.abort();
+        assert!(caller.await.is_err(), "caller was cancelled");
+        let pinned = store
+            .acquire_gc_lock()
+            .expect("gc lock")
+            .collect_pinned_hex()
+            .expect("scan");
+        assert!(
+            pinned.contains(&manifest_digest.hex()) && pinned.contains(&config_digest.hex()),
+            "the production writer must hold the pull pin while publishing: {pinned:?}"
+        );
+
+        go_tx.send(()).expect("finish publish");
+        let reference = ImageReference::parse(&image_ref).expect("reference");
+        let record = store.manifest_record_path(&platform_record_key(&reference, &platform));
+        let mut released = false;
+        for _ in 0..500 {
+            let still = store
+                .acquire_gc_lock()
+                .expect("gc lock")
+                .collect_pinned_hex()
+                .expect("scan");
+            if still.is_empty() && record.exists() {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            released,
+            "the writer publishes the record, then releases the pin"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// R3 blocker 8B regression: the pull pin is owned by the blocking
+    /// manifest writer, so dropping (cancelling) the async caller mid-write
+    /// keeps the pin live until the writer finishes publishing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pull_pin_outlives_cancelled_caller_until_blocking_publish_finishes() {
+        let root = std::env::temp_dir().join(format!(
+            "rk-oci-pin-cancel-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let store = ImageStore::open(&root).expect("open");
+        let digest = Digest::sha256(b"manifest-under-publication");
+        let mut pin = store.begin_pull_pin().expect("pin");
+        pin.pin_digests(&[digest]).expect("pin digests");
+        let pinned = |store: &ImageStore| {
+            store
+                .acquire_gc_lock()
+                .expect("gc lock")
+                .collect_pinned_hex()
+                .expect("scan")
+                .contains(&digest.hex())
+        };
+
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(4);
+        let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(4);
+        let caller = tokio::spawn(async move {
+            spawn_blocking_pinned(pin, move || {
+                started_tx.send(()).ok();
+                // The "manifest writer" is still publishing.
+                go_rx.recv().ok();
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv())
+            .await
+            .expect("join")
+            .expect("writer started");
+        // Cancel the async caller while the blocking writer is mid-publish.
+        caller.abort();
+        assert!(caller.await.is_err(), "caller was cancelled");
+        assert!(
+            pinned(&store),
+            "pin must stay live while the blocking writer is still publishing"
+        );
+
+        go_tx.send(()).expect("finish publish");
+        let mut released = false;
+        for _ in 0..500 {
+            if !pinned(&store) {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(released, "pin released once the blocking publish completed");
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

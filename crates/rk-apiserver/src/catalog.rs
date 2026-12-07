@@ -33,7 +33,7 @@ use crate::httpcache::Artifact;
 use crate::openapi::{OpenApiBundle, OpenApiDocs, tables};
 use crate::registry::{
     self, ResourceDef, ResourceId, SUB_APPROVAL, SUB_BINDING, SUB_EPHEMERAL_CONTAINERS,
-    SUB_EVICTION, SUB_FINALIZE, SUB_SCALE, SUB_STATUS,
+    SUB_EVICTION, SUB_FINALIZE, SUB_RESIZE, SUB_SCALE, SUB_STATUS,
 };
 
 /// One served subresource (`pods/status`, `deployments/scale`).
@@ -359,6 +359,9 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
     }
     if d.has(SUB_FINALIZE) {
         subresources.push(sub("finalize", "", "", d.kind, &["update"]));
+    }
+    if d.has(SUB_RESIZE) {
+        subresources.push(sub("resize", "", "", d.kind, &["get", "patch", "update"]));
     }
     if d.has(SUB_SCALE) {
         subresources.push(sub(
@@ -1180,6 +1183,7 @@ mod tests {
                 "log",
                 "portforward",
                 "proxy",
+                "resize",
                 "status"
             ]
         );
@@ -1189,7 +1193,13 @@ mod tests {
         assert!(c.set_connect_subresources(false));
         assert_eq!(
             subs(&c, "pods"),
-            ["binding", "ephemeralcontainers", "eviction", "status"]
+            [
+                "binding",
+                "ephemeralcontainers",
+                "eviction",
+                "resize",
+                "status"
+            ]
         );
         assert!(is_connect_subresource("", "v1", "pods", "exec"));
         assert!(!is_connect_subresource("", "v1", "pods", "status"));
@@ -1204,6 +1214,7 @@ mod tests {
                 "ephemeralcontainers",
                 "eviction",
                 "log",
+                "resize",
                 "status"
             ]
         );
@@ -1215,7 +1226,13 @@ mod tests {
         assert!(c.set_connect_subresource("pods", "log", false));
         assert_eq!(
             subs(&c, "pods"),
-            ["binding", "ephemeralcontainers", "eviction", "status"]
+            [
+                "binding",
+                "ephemeralcontainers",
+                "eviction",
+                "resize",
+                "status"
+            ]
         );
     }
 

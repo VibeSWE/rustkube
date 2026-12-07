@@ -545,14 +545,22 @@ fn referenced(pod: &v1::Pod) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<(S
             }
         }
     }
-    // `env[].valueFrom` / `envFrom` references of every container.
-    let all = pod
+    // `env[].valueFrom` / `envFrom` references of every container
+    // (init, regular, and ephemeral).
+    let env_sources = pod
         .spec
         .init_containers
         .iter()
-        .chain(pod.spec.containers.iter().flatten());
-    for c in all {
-        for e in &c.env {
+        .chain(pod.spec.containers.iter().flatten())
+        .map(|c| (c.env.as_slice(), c.env_from.as_slice()))
+        .chain(pod.spec.ephemeral_containers.iter().map(|ec| {
+            (
+                ec.ephemeral_container_common.env.as_slice(),
+                ec.ephemeral_container_common.env_from.as_slice(),
+            )
+        }));
+    for (env, env_from) in env_sources {
+        for e in env {
             if let Some(vf) = &e.value_from {
                 if let Some(r) = &vf.config_map_key_ref {
                     cms.insert(r.local_object_reference.name.clone());
@@ -562,7 +570,7 @@ fn referenced(pod: &v1::Pod) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<(S
                 }
             }
         }
-        for ef in &c.env_from {
+        for ef in env_from {
             if let Some(r) = &ef.config_map_ref {
                 cms.insert(r.local_object_reference.name.clone());
             }
@@ -2333,6 +2341,78 @@ mod lock_tests {
         assert_eq!(mgr.payload_writes(), before + 1);
         mgr.teardown(uid).expect("teardown");
         let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    #[test]
+    fn referenced_includes_ephemeral_container_env_and_env_from() {
+        let mut pod = v1::Pod::default();
+        pod.spec.containers = Some(vec![v1::Container {
+            name: "app".to_owned(),
+            ..v1::Container::default()
+        }]);
+        pod.spec.ephemeral_containers = vec![v1::EphemeralContainer {
+            ephemeral_container_common: v1::EphemeralContainerCommon {
+                name: "debugger".to_owned(),
+                image: "busybox:latest".to_owned(),
+                env: vec![
+                    v1::EnvVar {
+                        name: "FROM_CM".to_owned(),
+                        value_from: Some(Box::new(v1::EnvVarSource {
+                            config_map_key_ref: Some(Box::new(v1::ConfigMapKeySelector {
+                                local_object_reference: v1::LocalObjectReference {
+                                    name: "eph-only-cm".to_owned(),
+                                },
+                                key: "k".to_owned(),
+                                optional: Some(false),
+                            })),
+                            ..v1::EnvVarSource::default()
+                        })),
+                        ..v1::EnvVar::default()
+                    },
+                    v1::EnvVar {
+                        name: "FROM_SEC".to_owned(),
+                        value_from: Some(Box::new(v1::EnvVarSource {
+                            secret_key_ref: Some(Box::new(v1::SecretKeySelector {
+                                local_object_reference: v1::LocalObjectReference {
+                                    name: "eph-only-sec-key".to_owned(),
+                                },
+                                key: "s".to_owned(),
+                                optional: Some(false),
+                            })),
+                            ..v1::EnvVarSource::default()
+                        })),
+                        ..v1::EnvVar::default()
+                    },
+                ],
+                env_from: vec![
+                    v1::EnvFromSource {
+                        config_map_ref: Some(Box::new(v1::ConfigMapEnvSource {
+                            local_object_reference: v1::LocalObjectReference {
+                                name: "eph-only-cm-from".to_owned(),
+                            },
+                            optional: Some(false),
+                        })),
+                        ..v1::EnvFromSource::default()
+                    },
+                    v1::EnvFromSource {
+                        secret_ref: Some(Box::new(v1::SecretEnvSource {
+                            local_object_reference: v1::LocalObjectReference {
+                                name: "eph-only-sec-from".to_owned(),
+                            },
+                            optional: Some(false),
+                        })),
+                        ..v1::EnvFromSource::default()
+                    },
+                ],
+                ..v1::EphemeralContainerCommon::default()
+            },
+            target_container_name: "app".to_owned(),
+        }];
+        let (cms, secrets, _tokens) = referenced(&pod);
+        assert!(cms.contains("eph-only-cm"), "cms={cms:?}");
+        assert!(cms.contains("eph-only-cm-from"), "cms={cms:?}");
+        assert!(secrets.contains("eph-only-sec-key"), "secrets={secrets:?}");
+        assert!(secrets.contains("eph-only-sec-from"), "secrets={secrets:?}");
     }
 }
 

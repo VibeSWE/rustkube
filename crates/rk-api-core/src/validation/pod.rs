@@ -2071,7 +2071,8 @@ const SUPPORTED_RESIZE_RESOURCES: [&str; 2] = ["cpu", "memory"];
 const SUPPORTED_RESIZE_POLICIES: [&str; 2] = ["NotRequired", "RestartContainer"];
 
 /// `validateResizePolicy` (`pkg/apis/core/validation/validation.go:3742`).
-fn validate_resize_policy(
+#[must_use]
+pub fn validate_resize_policy(
     policy_list: &[ContainerResizePolicy],
     pod_restart_policy: &str,
     path: &FieldPath,
@@ -2292,7 +2293,7 @@ pub fn validate_containers(
         containers,
         vols,
         &empty_claims,
-        "",
+        "Always",
         true,
         PodValidationOptions::POD,
         path,
@@ -4263,7 +4264,12 @@ fn validate_windows(spec: &PodSpec, path: &FieldPath) -> ErrorList {
 /// `validateHostUsers` (`pkg/apis/core/validation/validation.go:4040`).
 /// Note upstream's exact field-path casing (`hostNetwork`, `HostPID`, `HostIPC`,
 /// `<container>.volumeDevices`).
-fn validate_host_users(spec: &PodSpec, opts: PodValidationOptions, path: &FieldPath) -> ErrorList {
+#[must_use]
+pub fn validate_host_users(
+    spec: &PodSpec,
+    opts: PodValidationOptions,
+    path: &FieldPath,
+) -> ErrorList {
     let mut errs = ErrorList::new();
     if spec.host_users != Some(false) {
         return errs;
@@ -4697,7 +4703,7 @@ fn validate_images_trimmed(containers: &[Container], path: &FieldPath) -> ErrorL
 }
 
 /// `validatePodMetadataAndSpec`.
-fn validate_pod_metadata_and_spec(pod: &Pod, opts: PodValidationOptions) -> ErrorList {
+pub(super) fn validate_pod_metadata_and_spec(pod: &Pod, opts: PodValidationOptions) -> ErrorList {
     let mp = FieldPath::new("metadata");
     let sp = FieldPath::new("spec");
     let mut errs = validate_object_meta(&pod.metadata, true, name_is_dns_subdomain, &mp);
