@@ -2613,6 +2613,9 @@
   proposed_by:
   - coordinator
   notes: 'Coordinator addition: cheapest real-world informer stress test across all resource types.'
+  evidence:
+  - "2026-12-07: tools/kube-state-metrics/run.sh --bin-dir <9296be49> --fake-runtime PREP-PASS in 3.1s (kube-state-metrics v2.20.0 sha256 17f9136203a8b2ea83a9defdb97f0a4527cbdeed0a062b0874c727a3b81000fa, zero reflector errors, /var/tmp/rk-logs/ksm-9296be49.json); differential K3s v1.37.2+k3s1 vs RustKube 9296be49 (sha256 958c9e3e, --no-local-csi --fake-runtime) across 16 resource kinds: 110/110 metric families identical (only_k3s=[], only_rk=[], telemetry_errors=[], /var/tmp/rk-logs/ksm-k3s-diff-9296be49.json)."
+  - "2026-12-07T18:06:53Z: started 24h relist-storm soak (rk-ksm-soak24h.service + rk-ksm-soak24h-server.service --no-local-csi --no-proxy --fake-runtime, watch_ok=32 list_err=0 watch_err=0, 30m health timer); flip due 2026-12-08T18:06:53Z."
 - id: tool-import-snapshot
   kind: tooling
   title: '`rustkube migrate import-snapshot` and 28-CRD replay gate'
