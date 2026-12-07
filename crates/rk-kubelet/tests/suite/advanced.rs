@@ -1541,6 +1541,115 @@ async fn cpu_request_only_resize_updates_cpu_shares_without_quota_change() {
     h.kubelet.shutdown().await;
 }
 
+fn runtime_id(h: &Harness, pod_name: &str, c: &str) -> String {
+    let raw = status_of(&h.pod(pod_name).unwrap(), c)
+        .unwrap()
+        .container_id
+        .clone();
+    raw.strip_prefix("rustkube://").unwrap_or(&raw).to_owned()
+}
+
+/// Conformance `Pod InPlace Resize Container burstable pods - extended`
+/// (6 containers / equivalents): a memory-only container starts at the
+/// upstream `MinShares` floor (`cpu.weight = 1`, never the kernel default
+/// `100`), so ADDING a CPU request raises its weight; adding then removing a
+/// CPU limit goes quota -> unlimited (`max 100000`); and an "equivalent"
+/// resize (`2m/10m -> 1m/5m`) completes with the same cgroup values while
+/// `allocatedResources` reports the new quantities.
+#[tokio::test(start_paused = true)]
+async fn resize_adds_requests_and_limits_and_handles_equivalents() {
+    let h = Harness::start().await;
+    let mut mem_only = container("c5");
+    mem_only.resources.requests = list("", "35Mi");
+    let mut cpu_req = container("c1");
+    cpu_req.resources.requests = list("20m", "");
+    let mut eq = container("c6");
+    eq.resources.requests = list("2m", "");
+    eq.resources.limits = list("10m", "");
+    h.create_pod(&pod("web", vec![mem_only, cpu_req, eq]));
+    ready(&h, "web").await;
+    let (c5, c1, c6) = (
+        runtime_id(&h, "web", "c5"),
+        runtime_id(&h, "web", "c1"),
+        runtime_id(&h, "web", "c6"),
+    );
+    let r5 = h.rt.container_resources(&c5).expect("c5 resources");
+    assert_eq!((r5.cpu_quota_us, r5.cpu_shares), (0, 2));
+    let r1 = h.rt.container_resources(&c1).expect("c1 resources");
+    assert_eq!((r1.cpu_quota_us, r1.cpu_shares), (0, 20));
+    let r6 = h.rt.container_resources(&c6).expect("c6 resources");
+    assert_eq!(
+        (r6.cpu_quota_us, r6.cpu_period_us, r6.cpu_shares),
+        (1000, 100_000, 2)
+    );
+
+    update_spec(&h, "web", |spec| {
+        for c in spec.containers.iter_mut().flatten() {
+            match c.name.as_str() {
+                "c5" => c.resources.requests = list("20m", "40Mi"),
+                "c1" => {
+                    c.resources.requests = list("25m", "");
+                    c.resources.limits = list("35m", "");
+                }
+                "c6" => {
+                    c.resources.requests = list("1m", "");
+                    c.resources.limits = list("5m", "");
+                }
+                _ => {}
+            }
+        }
+    });
+    wait_until("resize actuated", Duration::from_secs(30), || {
+        h.pod("web").is_some_and(|p| {
+            allocated_cpu(&p, "c5").as_deref() == Some("20m")
+                && allocated_cpu(&p, "c1").as_deref() == Some("25m")
+                && allocated_cpu(&p, "c6").as_deref() == Some("1m")
+                && cond(&p, "PodResizeInProgress").is_none()
+                && cond(&p, "PodResizePending").is_none()
+        })
+    })
+    .await;
+    let r5b = h.rt.container_resources(&c5).expect("c5 resized");
+    assert_eq!((r5b.cpu_quota_us, r5b.cpu_shares), (0, 20));
+    assert!(
+        r5b.cpu_shares > r5.cpu_shares,
+        "adding a CPU request lowered cpu.weight"
+    );
+    let r1b = h.rt.container_resources(&c1).expect("c1 resized");
+    assert_eq!(
+        (r1b.cpu_quota_us, r1b.cpu_period_us, r1b.cpu_shares),
+        (3500, 100_000, 25)
+    );
+    assert_eq!(h.rt.container_resources(&c6).expect("c6 resized"), r6);
+
+    // Rollback of c1: the CPU limit is removed again -> unlimited quota.
+    update_spec(&h, "web", |spec| {
+        for c in spec.containers.iter_mut().flatten() {
+            if c.name == "c1" {
+                c.resources.requests = list("20m", "");
+                c.resources.limits = None;
+            }
+        }
+    });
+    wait_until("rollback actuated", Duration::from_secs(30), || {
+        h.pod("web").is_some_and(|p| {
+            allocated_cpu(&p, "c1").as_deref() == Some("20m")
+                && cond(&p, "PodResizeInProgress").is_none()
+                && h.rt
+                    .container_resources(&c1)
+                    .is_some_and(|r| r.cpu_quota_us == 0)
+        })
+    })
+    .await;
+    let r1c = h.rt.container_resources(&c1).expect("c1 rolled back");
+    assert_eq!((r1c.cpu_quota_us, r1c.cpu_shares), (0, 20));
+    let p = h.pod("web").unwrap();
+    for c in ["c1", "c5", "c6"] {
+        assert_eq!(status_of(&p, c).unwrap().restart_count, 0, "{c} restarted");
+    }
+    h.kubelet.shutdown().await;
+}
+
 /// Finding 30: a partial cgroup failure invalidates persisted actuation so even
 /// reverting desired resources back to the prior spec across a kubelet restart
 /// reconciles the kernel cgroup.

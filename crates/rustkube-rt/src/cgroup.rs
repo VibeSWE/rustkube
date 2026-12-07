@@ -140,6 +140,24 @@ pub const MIN_CPU_US: u32 = 1_000;
 pub const MAX_CPU_PERIOD_US: u32 = 1_000_000;
 /// Default cgroup v2 `cpu.max` period in microseconds (`100ms`).
 pub const DEFAULT_CPU_PERIOD_US: u32 = 100_000;
+/// Floor of cgroup v1-scale CPU shares (upstream kubelet `cm.MinShares`): what a
+/// container **without** any CPU request or limit is given (`cpu.weight = 1`).
+///
+/// A `cpu_shares` at or below this floor is the BestEffort default, not a
+/// requested bound: it is written when the `cpu` controller is delegated and
+/// skipped (never an error) when it is not — without the controller no
+/// sibling's `cpu.weight` is enforced either, so skipping it cannot hand this
+/// container more CPU than anyone else. Any larger `cpu_shares` (an explicit
+/// CPU request) and every `cpu.max` quota still fail closed with
+/// [`no_cpu_controller`].
+pub const MIN_CPU_SHARES: u64 = 2;
+
+/// `true` when `cpu_shares` is a real CPU request that requires the `cpu`
+/// controller (see [`MIN_CPU_SHARES`]).
+#[must_use]
+pub const fn shares_require_cpu_controller(cpu_shares: u64) -> bool {
+    cpu_shares > MIN_CPU_SHARES
+}
 
 /// Converts Kubernetes / OCI cgroup v1 CPU shares (`2..=262144`, default `1024`)
 /// to cgroup v2 `cpu.weight` (`1..=10000`, default `100`), matching upstream
@@ -216,25 +234,45 @@ pub fn apply_limits(leaf: &Path, l: &LeafLimits) -> io::Result<u32> {
         f |= applied::PIDS_MAX;
     }
     if l.cpu_quota_us > 0 {
-        std::fs::write(leaf.join("cpu.max"), format!("{} {period}", l.cpu_quota_us)).map_err(
-            |e| match e.kind() {
-                io::ErrorKind::NotFound => no_cpu_controller(),
-                _ => e,
-            },
-        )?;
+        write_existing(
+            &leaf.join("cpu.max"),
+            &format!("{} {period}", l.cpu_quota_us),
+        )
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => no_cpu_controller(),
+            _ => e,
+        })?;
         f |= applied::CPU_MAX;
     }
     if l.cpu_shares > 0 {
         let weight = cpu_shares_to_weight(l.cpu_shares);
-        std::fs::write(leaf.join("cpu.weight"), weight.to_string()).map_err(|e| {
-            match e.kind() {
-                io::ErrorKind::NotFound => no_cpu_controller(),
-                _ => e,
-            }
-        })?;
-        f |= applied::CPU_WEIGHT;
+        match write_existing(&leaf.join("cpu.weight"), &weight.to_string()) {
+            Ok(()) => f |= applied::CPU_WEIGHT,
+            // BestEffort floor without a `cpu` controller: nothing to enforce.
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && !shares_require_cpu_controller(l.cpu_shares) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(no_cpu_controller()),
+            Err(e) => return Err(e),
+        }
     }
     Ok(f)
+}
+
+/// Writes `value` into the **existing** interface file `path` (`O_WRONLY |
+/// O_TRUNC | O_NOFOLLOW`, never `O_CREAT`): a controller file that is absent
+/// because the controller is not delegated reports `NotFound` (`ENOENT`)
+/// instead of the `EACCES` kernfs returns for an `O_CREAT` open, and a
+/// symlink is never followed.
+fn write_existing(path: &Path, value: &str) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0))
+        .open(path)?
+        .write_all(value.as_bytes())
 }
 
 /// A resize was refused because the container already uses more memory than the new
@@ -292,9 +330,13 @@ fn read_at(dir: &std::fs::File, name: &str) -> io::Result<String> {
 /// * if a later CPU write still fails after `memory.max` was updated, the
 ///   previous `memory.max` value is rolled back on a best-effort basis and the
 ///   error is returned (the caller still invalidates its actuation record);
-/// * no `cpu` controller in the leaf: an unlimited CPU request with `cpu_shares == 0`
-///   is a no-op; any quota or `cpu_shares > 0` fails with [`no_cpu_controller`]
-///   before `memory.max` is touched.
+/// * no `cpu` controller in the leaf: an unlimited CPU request whose `cpu_shares`
+///   is unset or at the BestEffort floor ([`MIN_CPU_SHARES`]) is a no-op for CPU;
+///   any quota or `cpu_shares > MIN_CPU_SHARES` fails with [`no_cpu_controller`]
+///   before `memory.max` is touched;
+/// * removing a CPU limit (`cpu_quota_us == 0`) writes `max <period>`, removing a
+///   memory limit (`memory_max == 0`) writes `max` — exactly what upstream
+///   kubelet expects back in `cpu.max` / `memory.max`.
 ///
 /// # Errors
 /// The cgroup is gone, parameters are invalid, the memory limit is below
@@ -345,6 +387,12 @@ pub fn update_limits(leaf: &Path, l: &LeafLimits) -> io::Result<()> {
             Ok(f) => {
                 drop(f);
                 Some(cpu_shares_to_weight(l.cpu_shares))
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && !shares_require_cpu_controller(l.cpu_shares) =>
+            {
+                None
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(no_cpu_controller()),
             Err(e) => return Err(e),
@@ -695,6 +743,104 @@ mod tests {
             std::fs::read_to_string(leaf.join("memory.max")).unwrap(),
             "4096"
         );
+    }
+
+    /// The BestEffort shares floor (`MIN_CPU_SHARES`, upstream `MinShares`)
+    /// is written as `cpu.weight = 1` where `+cpu` exists and is a no-op
+    /// without it; a real CPU request or any quota still fails closed. Adding
+    /// / removing CPU and memory limits writes exactly what upstream expects
+    /// back (`<quota> 100000` / `max 100000`, bytes / `max`).
+    #[test]
+    fn best_effort_shares_floor_and_limit_add_remove() {
+        assert!(!shares_require_cpu_controller(0));
+        assert!(!shares_require_cpu_controller(MIN_CPU_SHARES));
+        assert!(shares_require_cpu_controller(MIN_CPU_SHARES + 1));
+        assert_eq!(cpu_shares_to_weight(MIN_CPU_SHARES), 1);
+
+        // No cpu controller (no cpu.* files).
+        let d = ScratchDir::new("floor").unwrap();
+        let leaf = d.path().join("ctr-a");
+        std::fs::create_dir(&leaf).unwrap();
+        std::fs::write(leaf.join("memory.current"), "0\n").unwrap();
+        std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
+        let floor = LeafLimits {
+            memory_max: 4096,
+            cpu_shares: MIN_CPU_SHARES,
+            ..LeafLimits::default()
+        };
+        let bits = apply_limits(&leaf, &floor).unwrap();
+        assert_eq!(bits & applied::CPU_WEIGHT, 0);
+        assert_ne!(bits & applied::MEMORY_MAX, 0);
+        update_limits(&leaf, &floor).unwrap();
+        assert!(!leaf.join("cpu.weight").exists());
+        let req = LeafLimits {
+            cpu_shares: 20,
+            ..LeafLimits::default()
+        };
+        assert_eq!(
+            apply_limits(&leaf, &req).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            update_limits(&leaf, &req).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+
+        // With the cpu controller: floor -> weight 1; request add/raise;
+        // limit add -> equivalent -> remove; memory limit add -> remove.
+        let d = ScratchDir::new("floorcpu").unwrap();
+        let leaf = d.path().join("ctr-b");
+        std::fs::create_dir(&leaf).unwrap();
+        for (n, v) in [
+            ("memory.current", "0\n"),
+            ("memory.max", "max\n"),
+            ("cpu.max", "max 100000\n"),
+            ("cpu.weight", "100\n"),
+        ] {
+            std::fs::write(leaf.join(n), v).unwrap();
+        }
+        let read = |n: &str| std::fs::read_to_string(leaf.join(n)).unwrap();
+        let bits = apply_limits(
+            &leaf,
+            &LeafLimits {
+                cpu_shares: MIN_CPU_SHARES,
+                ..LeafLimits::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(bits & applied::CPU_WEIGHT, 0);
+        assert_eq!(read("cpu.weight"), "1");
+        let l = |memory_max, cpu_quota_us, cpu_shares| LeafLimits {
+            memory_max,
+            cpu_quota_us,
+            cpu_period_us: if cpu_quota_us == 0 {
+                0
+            } else {
+                DEFAULT_CPU_PERIOD_US
+            },
+            cpu_shares,
+            ..LeafLimits::default()
+        };
+        // + CPU request (20m -> 20 shares): weight never decreases.
+        update_limits(&leaf, &l(0, 0, 20)).unwrap();
+        let w20: u64 = read("cpu.weight").parse().unwrap();
+        assert!(w20 >= 1);
+        assert_eq!(read("cpu.max"), "max 100000");
+        // + CPU limit (35m -> 3500 us).
+        update_limits(&leaf, &l(0, 3500, 25)).unwrap();
+        assert_eq!(read("cpu.max"), "3500 100000");
+        // Equivalents: 10m and 5m both floor to the 1000 us minimum quota.
+        update_limits(&leaf, &l(0, 1000, 2)).unwrap();
+        assert_eq!(read("cpu.max"), "1000 100000");
+        assert_eq!(read("cpu.weight"), "1");
+        // Remove the CPU limit.
+        update_limits(&leaf, &l(0, 0, 20)).unwrap();
+        assert_eq!(read("cpu.max"), "max 100000");
+        // + / - memory limit (50Mi).
+        update_limits(&leaf, &l(50 << 20, 0, 20)).unwrap();
+        assert_eq!(read("memory.max"), (50u64 << 20).to_string());
+        update_limits(&leaf, &l(0, 0, 20)).unwrap();
+        assert_eq!(read("memory.max"), "max");
     }
 
     #[test]

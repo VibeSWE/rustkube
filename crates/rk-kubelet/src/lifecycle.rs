@@ -925,12 +925,25 @@ pub fn requirements_limits(r: &v1::ResourceRequirements) -> Result<ResourceLimit
     })
 }
 
-/// cgroup limits from `c.resources` (requests + limits).
+/// cgroup limits from `c.resources` (requests + limits) for one container's
+/// own cgroup.
+///
+/// Like upstream `calculateLinuxResources` (`MilliCPUToShares(0) == MinShares`),
+/// a container with **no** CPU request and no CPU limit gets
+/// [`MIN_CPU_SHARES`] (`cpu.weight = 1`), never the kernel default `100`: a
+/// BestEffort or memory-only container must not out-weigh a container that
+/// requests CPU, and adding a CPU request by in-place resize must never
+/// *lower* its weight. The runtime writes this floor only where the `cpu`
+/// controller is delegated (it never requires `+cpu`).
 ///
 /// # Errors
 /// Any present `cpu` / `memory` quantity is unrepresentable or overflows cgroup units.
 pub fn resource_limits(c: &v1::Container) -> Result<ResourceLimits> {
-    requirements_limits(&c.resources)
+    let mut l = requirements_limits(&c.resources)?;
+    if l.cpu_shares == 0 {
+        l.cpu_shares = MIN_CPU_SHARES;
+    }
+    Ok(l)
 }
 
 /// Pod-level parent-cgroup limits from `spec.resources`.
@@ -1358,11 +1371,22 @@ mod tests {
             name: "app".to_owned(),
             ..v1::Container::default()
         };
-        // Absent quantities -> zeroed defaults.
+        // Absent quantities -> unlimited, and the upstream `MinShares` floor
+        // (`cpu.weight = 1`) for the container's own cgroup; the pod-level
+        // parent keeps `0` (unset).
         let empty = resource_limits(&c).unwrap();
         assert_eq!(empty.memory_max, 0);
         assert_eq!(empty.cpu_quota_us, 0);
-        assert_eq!(empty.cpu_shares, 0);
+        assert_eq!(empty.cpu_period_us, 0);
+        assert_eq!(empty.cpu_shares, MIN_CPU_SHARES);
+        assert_eq!(pod_resource_limits(&c.resources).unwrap().cpu_shares, 0);
+
+        // Memory-only container: still the shares floor (no CPU dimension).
+        c.resources.requests = Some(BTreeMap::from([(
+            "memory".to_owned(),
+            rk_api_meta::Quantity::parse("35Mi").unwrap(),
+        )]));
+        assert_eq!(resource_limits(&c).unwrap().cpu_shares, MIN_CPU_SHARES);
 
         // Request-only CPU computes shares with no quota.
         c.resources.requests = Some(BTreeMap::from([(
@@ -1391,6 +1415,66 @@ mod tests {
             rk_api_meta::Quantity::parse("99999999999999999999").unwrap(),
         )]));
         assert!(resource_limits(&c).is_err());
+    }
+
+    /// Upstream conformance `Pod InPlace Resize Container` cgroup
+    /// expectations (`test/e2e/common/node/framework/cgroups`): `cpu.max`
+    /// quota is `MilliCPUToQuota` (floor `1000`, period `100000`), no limit is
+    /// `max`, and `cpu.weight` follows `MilliCPUToShares` (floor `2`).
+    #[test]
+    fn resize_cgroup_values_match_upstream_conformance_expectations() {
+        use std::collections::BTreeMap;
+        let res = |req: &[(&str, &str)], lim: &[(&str, &str)]| {
+            let m = |kv: &[(&str, &str)]| {
+                (!kv.is_empty()).then(|| {
+                    kv.iter()
+                        .map(|(k, v)| ((*k).to_owned(), rk_api_meta::Quantity::parse(v).unwrap()))
+                        .collect::<BTreeMap<_, _>>()
+                })
+            };
+            let c = v1::Container {
+                name: "c".to_owned(),
+                resources: v1::ResourceRequirements {
+                    requests: m(req),
+                    limits: m(lim),
+                    ..v1::ResourceRequirements::default()
+                },
+                ..v1::Container::default()
+            };
+            resource_limits(&c).unwrap()
+        };
+        // "6 containers": c1 CPU request only -> + CPU limit.
+        let c1_before = res(&[("cpu", "20m")], &[]);
+        assert_eq!((c1_before.cpu_quota_us, c1_before.cpu_shares), (0, 20));
+        let c1_after = res(&[("cpu", "25m")], &[("cpu", "35m")]);
+        assert_eq!(
+            (
+                c1_after.cpu_quota_us,
+                c1_after.cpu_period_us,
+                c1_after.cpu_shares
+            ),
+            (3500, CPU_QUOTA_PERIOD_US, 25)
+        );
+        // c2 memory request only -> + memory limit: CPU stays at the floor.
+        let c2_after = res(&[("memory", "30Mi")], &[("memory", "50Mi")]);
+        assert_eq!(c2_after.memory_max, 50 << 20);
+        assert_eq!(
+            (c2_after.cpu_quota_us, c2_after.cpu_shares),
+            (0, MIN_CPU_SHARES)
+        );
+        // c5 memory only -> + CPU request: shares (and so cpu.weight) never decrease.
+        let c5_before = res(&[("memory", "35Mi")], &[]);
+        let c5_after = res(&[("cpu", "20m"), ("memory", "40Mi")], &[]);
+        assert!(c5_after.cpu_shares >= c5_before.cpu_shares);
+        // Rollback removing the CPU limit -> unlimited quota (`max 100000`).
+        assert_eq!(res(&[("cpu", "20m")], &[]).cpu_quota_us, 0);
+        // "resize with equivalents": 2m/10m -> 1m/5m are the same cgroup values.
+        let eq_before = res(&[("cpu", "2m")], &[("cpu", "10m")]);
+        let eq_after = res(&[("cpu", "1m")], &[("cpu", "5m")]);
+        assert_eq!((eq_before.cpu_quota_us, eq_before.cpu_shares), (1000, 2));
+        assert_eq!(eq_before, eq_after);
+        // Limit-only CPU: shares default to the limit (upstream).
+        assert_eq!(res(&[], &[("cpu", "500m")]).cpu_shares, 512);
     }
 
     #[test]

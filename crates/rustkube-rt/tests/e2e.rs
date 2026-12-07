@@ -1322,6 +1322,152 @@ fn resize_in_place() {
     println!("RK e2e resize_in_place ok");
 }
 
+/// Runs `script` via `exec` in container `id` and returns its trimmed stdout
+/// (exit code must be 0).
+fn exec_out(c: &mut Client, id: ContainerId, script: &str) -> String {
+    let mut x = c
+        .exec(
+            id,
+            vec!["/bin/sh".into(), "-c".into(), script.into()],
+            false,
+        )
+        .unwrap();
+    let err = read_all(x.stdio.remove(2));
+    let out = read_all(x.stdio.remove(1));
+    assert_eq!(x.wait(Duration::from_secs(5)), Some(0), "{script}: {err}");
+    out.trim().to_owned()
+}
+
+/// Conformance `Pod InPlace Resize Container` (upstream e2e reads
+/// `mount -t cgroup2`, then `head -n 1 /sys/fs/cgroup/{cpu.max,cpu.weight,memory.max}`
+/// from **inside** the container): a rootfs container sees exactly its own
+/// leaf, read-only, at `/sys/fs/cgroup` (cgroup namespace root `0::/`), and an
+/// in-place resize — adding, changing and removing CPU / memory limits and
+/// raising the BestEffort `cpu.weight` floor — is visible there live, through
+/// `exec`, with the same process. The payload can never write its own limits.
+fn cgroup2_view_and_live_resize() {
+    let mut s = stack("cgview", &[]);
+    let mut c = s.client();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "p10", "cgview-host");
+    let id = s.run_sh(&mut c, &pod, "a", "while :; do sleep 0.2; done", |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.memory_max = 64 << 20;
+        // BestEffort floor (`MinShares`): never requires `+cpu`.
+        sp.cpu_shares = 2;
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+    });
+    let a = leaf(&s, "p10", "a");
+    let has_cpu = a.join("cpu.max").exists();
+    let pid = c.container_status(id).unwrap().pid;
+
+    let mi = exec_out(&mut c, id, "grep ' /sys/fs/cgroup ' /proc/self/mountinfo");
+    println!("RK e2e cgview mountinfo={mi:?}");
+    assert!(mi.contains(" - cgroup2 "), "{mi}");
+    let opts = mi.split_whitespace().nth(5).unwrap_or_default();
+    for want in ["ro", "nosuid", "nodev", "noexec"] {
+        assert!(opts.split(',').any(|o| o == want), "{want} missing: {mi}");
+    }
+    assert_eq!(exec_out(&mut c, id, "cat /proc/self/cgroup"), "0::/");
+    assert_eq!(
+        exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/memory.max"),
+        (64u64 << 20).to_string()
+    );
+    // The view is the leaf itself: our pid is listed, no sibling or parent leaks.
+    let procs = exec_out(&mut c, id, "cat /sys/fs/cgroup/cgroup.procs");
+    assert!(procs.lines().any(|l| l == "1"), "{procs}");
+    let escape = exec_out(
+        &mut c,
+        id,
+        "echo max > /sys/fs/cgroup/memory.max 2>/dev/null && echo rw || echo ro;          mkdir /sys/fs/cgroup/x 2>/dev/null && echo mk || echo nomk",
+    );
+    assert_eq!(
+        escape,
+        "ro
+nomk"
+    );
+    assert_eq!(
+        std::fs::read_to_string(a.join("memory.max"))
+            .unwrap()
+            .trim(),
+        (64u64 << 20).to_string()
+    );
+
+    if has_cpu {
+        assert_eq!(
+            exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.max"),
+            "max 100000"
+        );
+        assert_eq!(
+            exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.weight"),
+            "1"
+        );
+        // Add a CPU request + limit (c1 of the 6-container case: 25m / 35m).
+        c.update_container_resources(id, 64 << 20, 3500, 100_000, 25)
+            .unwrap();
+        assert_eq!(
+            exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.max"),
+            "3500 100000"
+        );
+        let w: u64 = exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.weight")
+            .parse()
+            .unwrap();
+        assert!(w >= 1, "cpu.weight {w}");
+        // Equivalent resize (5m -> quota floor 1000), then remove the limit.
+        c.update_container_resources(id, 64 << 20, 1000, 100_000, 2)
+            .unwrap();
+        assert_eq!(
+            exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.max"),
+            "1000 100000"
+        );
+        c.update_container_resources(id, 64 << 20, 0, 0, 20)
+            .unwrap();
+        assert_eq!(
+            exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.max"),
+            "max 100000"
+        );
+    } else {
+        println!("RK e2e cgview cpu=skipped (cpu controller not delegated)");
+        // The BestEffort floor is a no-op without `+cpu`; a real request is not.
+        c.update_container_resources(id, 64 << 20, 0, 0, 2).unwrap();
+        let e = c
+            .update_container_resources(id, 64 << 20, 0, 0, 1024)
+            .unwrap_err();
+        assert!(e.to_string().contains("cpu controller"), "{e}");
+    }
+    // Add / remove a memory limit.
+    c.update_container_resources(id, 128 << 20, 0, 0, 2)
+        .unwrap();
+    assert_eq!(
+        exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/memory.max"),
+        (128u64 << 20).to_string()
+    );
+    c.update_container_resources(id, 0, 0, 0, 2).unwrap();
+    assert_eq!(
+        exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/memory.max"),
+        "max"
+    );
+    assert_eq!(c.container_status(id).unwrap().pid, pid);
+
+    // Read-only rootfs: the cgroup2 view stays read-only and present.
+    let ro = s.run_sh(&mut c, &pod, "b", "while :; do sleep 0.2; done", |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.readonly_rootfs = true;
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+    });
+    assert_eq!(
+        exec_out(&mut c, ro, "head -n 1 /sys/fs/cgroup/memory.max"),
+        "max"
+    );
+    assert_eq!(exec_out(&mut c, ro, "cat /proc/self/cgroup"), "0::/");
+
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    drop(root);
+    println!("RK e2e cgroup2_view_and_live_resize ok");
+}
+
 /// Finding 20: ephemeral-container `pid_target` joins the target container's
 /// live PID namespace, and fails clearly when the target is exited or stops
 /// between create and start.
@@ -1983,6 +2129,7 @@ fn main() -> ExitCode {
             orphan_pod_cgroup_and_legacy_leaf,
         ),
         ("resize_in_place", resize_in_place),
+        ("cgroup2_view_and_live_resize", cgroup2_view_and_live_resize),
         (
             "ephemeral_target_pid_namespace",
             ephemeral_target_pid_namespace,
