@@ -79,7 +79,10 @@ fn migrated_local_path_pv_is_published_in_place_without_copy() {
     assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
     assert!(d.volume("pvc-0b1f").is_none());
 
-    // Operator explicitly annotates the PV for ownership handoff.
+    // Even when the input PV carries the ownership-handoff annotation,
+    // `migrate_pv` must NEVER copy it into `spec.csi.volumeAttributes`
+    // (consent must be derived live from the PV's current annotation on each
+    // stage/publish so removing the annotation immediately revokes consent).
     pv.metadata
         .annotations
         .get_or_insert_with(BTreeMap::new)
@@ -91,13 +94,20 @@ fn migrated_local_path_pv_is_published_in_place_without_copy() {
     assert_eq!(m.dir.as_ref().unwrap().pvc_name, "data-web-0");
     assert_eq!(m.csi.driver, DRIVER_NAME);
     assert_eq!(m.csi.volume_handle, "pvc-0b1f");
-    let ctx = m.csi.volume_attributes.clone().unwrap();
+    let mut ctx = m.csi.volume_attributes.clone().unwrap();
     assert_eq!(ctx.get(CTX_PATH).map(String::as_str), dir.to_str());
     assert_eq!(ctx.get(CTX_ORIGIN).map(String::as_str), Some("local-path"));
-    assert_eq!(
-        ctx.get(CTX_OWNERSHIP_HANDOFF).map(String::as_str),
-        Some("true")
+    assert!(
+        !ctx.contains_key(CTX_OWNERSHIP_HANDOFF),
+        "migrate_pv must never copy ownership-handoff into spec.csi.volumeAttributes"
     );
+    let e = d
+        .node_stage_volume(&stage_req("pvc-0b1f", &staging, &ctx))
+        .unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
+
+    // Kubelet derives live consent from the PV's current annotation per RPC.
+    ctx.insert(CTX_OWNERSHIP_HANDOFF.to_owned(), "true".to_owned());
 
     // Kubelet flow: stage at the global path, publish at the pod target.
     d.node_stage_volume(&stage_req("pvc-0b1f", &staging, &ctx))
@@ -385,9 +395,25 @@ fn adopted_delete_policy_delete_and_retain() {
     c.adopted_delete_policy = AdoptedDeletePolicy::Delete;
     let d = LocalDriver::open(c).unwrap();
     d.adopt_local_path("pvc-gone", &gone, 0).unwrap();
-    del(&d, "pvc-gone");
-    assert!(!gone.exists());
-    assert!(lp.is_dir() && keep.is_dir());
+    // Even under AdoptedDeletePolicy::Delete, deletion is refused without
+    // durable ownership handoff.
+    let err = d
+        .delete_volume(&DeleteVolumeRequest {
+            volume_id: "pvc-gone".into(),
+            ..DeleteVolumeRequest::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+    assert!(gone.join("db.sqlite").exists());
+    // Re-adopt / mark handoff on the Ready record (reset phase in a fresh vol)
+    // and verify Delete removes the directory once handed off.
+    let handed_gone = local_path_dir(&lp, "pvc-gone-handed", "d", "gh");
+    d.adopt_local_path("pvc-gone-handed", &handed_gone, 0)
+        .unwrap();
+    d.handoff_adopted_volume("pvc-gone-handed").unwrap();
+    del(&d, "pvc-gone-handed");
+    assert!(!handed_gone.exists());
+    assert!(lp.is_dir() && keep.is_dir() && gone.is_dir());
 }
 
 #[test]
@@ -515,11 +541,16 @@ fn adopted_volume_cannot_be_published_without_explicit_ownership_handoff() {
         .node_stage_volume(&stage_req("pvc-unhanded", &staging, &empty_ctx))
         .expect_err("staging an adopted dir without explicit ownership handoff must fail");
     assert_eq!(stage_err.code(), Code::FailedPrecondition, "{stage_err}");
+    assert!(
+        stage_err.message().contains("ownership handoff"),
+        "{stage_err}"
+    );
 
     let pub_err = d
         .node_publish_volume(&publish_req("pvc-unhanded", &staging, &target, &empty_ctx))
         .expect_err("publishing an adopted dir without explicit ownership handoff must fail");
     assert_eq!(pub_err.code(), Code::FailedPrecondition, "{pub_err}");
+    assert!(pub_err.message().contains("ownership handoff"), "{pub_err}");
     assert!(d.publications().is_empty());
     assert!(dir.join("db.sqlite").exists());
 
@@ -604,4 +635,120 @@ fn legacy_adopted_record_without_handoff_field_decodes_unhanded_and_is_refused()
         .unwrap_err();
     assert_eq!(pub_err.code(), Code::FailedPrecondition, "{pub_err}");
     assert!(d.publications().is_empty());
+}
+
+/// Astra R1 P2 (isolated publish refusal): even when a valid, live stage
+/// publication already exists (so the unstaged-volume check would pass),
+/// `NodePublishVolume` MUST still refuse an adopted volume that lacks
+/// ownership handoff. Removing only the publish handoff check makes this test
+/// fail.
+#[test]
+fn adopted_volume_publish_refused_even_with_valid_existing_stage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    let lp = d.config().local_path_roots[0].canonicalize().unwrap();
+    let dir = local_path_dir(&lp, "pvc-staged-only", "default", "db");
+    d.adopt_local_path("pvc-staged-only", &dir, 0).unwrap();
+    assert!(!d.volume("pvc-staged-only").unwrap().ownership_handed_off);
+
+    let kubelet = tmp.path().join("kubelet");
+    let staging = kubelet.join("globalmount");
+    let target = kubelet.join("pod/mount");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+    // Stage with per-RPC live consent (does NOT set durable ownership_handed_off).
+    let handed_ctx = BTreeMap::from([(CTX_OWNERSHIP_HANDOFF.to_owned(), "true".to_owned())]);
+    d.node_stage_volume(&stage_req("pvc-staged-only", &staging, &handed_ctx))
+        .unwrap();
+    assert_eq!(d.publications().len(), 1);
+    assert!(!d.volume("pvc-staged-only").unwrap().ownership_handed_off);
+
+    // Publish without consent while the valid stage is live: must fail from
+    // the publish ownership-handoff check, not from the unstaged check.
+    let empty_ctx = BTreeMap::new();
+    let pub_err = d
+        .node_publish_volume(&publish_req(
+            "pvc-staged-only",
+            &staging,
+            &target,
+            &empty_ctx,
+        ))
+        .expect_err("publish must refuse unhanded adopted volume even when validly staged");
+    assert_eq!(pub_err.code(), Code::FailedPrecondition, "{pub_err}");
+    assert!(
+        pub_err.message().contains("ownership handoff"),
+        "expected ownership handoff refusal (not unstaged error), got: {pub_err}"
+    );
+    assert!(std::fs::symlink_metadata(&target).is_err());
+    assert_eq!(d.publications().len(), 1);
+}
+
+/// Astra R1 Blocker 4: startup replay of a legacy `Deleting` intent (written
+/// by an earlier binary with `ownershipHandedOff` absent) MUST NEVER delete
+/// adopted data even when the root is enabled and library policy is
+/// `AdoptedDeletePolicy::Delete`; a subsequent `DeleteVolume` retry MUST also
+/// preserve the sentinel bytes.
+#[test]
+fn legacy_deleting_adopted_record_without_handoff_survives_recovery_and_delete_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = portable_config(tmp.path());
+    c.adopted_delete_policy = AdoptedDeletePolicy::Delete;
+    let lp = c.local_path_roots[0].canonicalize().unwrap();
+    let dir = local_path_dir(&lp, "pvc-del-legacy", "default", "db");
+    let sentinel = dir.join("sentinel.txt");
+    std::fs::write(&sentinel, b"must-survive-replay-and-retry").unwrap();
+
+    let d = LocalDriver::open(c.clone()).unwrap();
+    d.adopt_local_path("pvc-del-legacy", &dir, 0).unwrap();
+    drop(d);
+
+    // Mutate the on-disk record to simulate a pre-D-7 `Deleting` intent with
+    // `ownershipHandedOff` absent.
+    let rec_path = c.storage_root.join("state/volumes/pvc-del-legacy.json");
+    let raw = std::fs::read_to_string(&rec_path).unwrap();
+    let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let obj = val.as_object_mut().unwrap();
+    obj.remove("ownershipHandedOff");
+    obj.insert("phase".to_owned(), serde_json::json!("deleting"));
+    std::fs::write(&rec_path, serde_json::to_vec(&val).unwrap()).unwrap();
+
+    // Reopen with root enabled and library policy Delete: startup recovery
+    // must NOT delete the adopted directory.
+    let d = LocalDriver::open(c).unwrap();
+    let report = d.recovery_report();
+    assert!(
+        report.completed_volume_deletes.is_empty(),
+        "unhanded Deleting record must not complete deletion on replay: {report:?}"
+    );
+    assert!(
+        report
+            .pending_cleanups
+            .iter()
+            .any(|(id, why)| id == "pvc-del-legacy" && why.contains("ownership handoff")),
+        "expected pending_cleanups refusal on replay, got: {report:?}"
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"must-survive-replay-and-retry"
+    );
+    assert!(d.volume("pvc-del-legacy").is_some());
+
+    // Delete retry must also fail closed and keep the sentinel intact.
+    let retry_err = d
+        .delete_volume(&DeleteVolumeRequest {
+            volume_id: "pvc-del-legacy".into(),
+            ..DeleteVolumeRequest::default()
+        })
+        .expect_err("delete retry on unhanded adopted volume must be refused");
+    assert_eq!(retry_err.code(), Code::FailedPrecondition, "{retry_err}");
+    assert!(
+        retry_err.message().contains("ownership handoff"),
+        "{retry_err}"
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"must-survive-replay-and-retry"
+    );
+    assert!(d.volume("pvc-del-legacy").is_some());
 }

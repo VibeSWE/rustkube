@@ -774,6 +774,20 @@ async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubele
     cfg.storage = StorageMode::Ephemeral;
     cfg.node_name = NODE.to_owned();
     cfg.enable_controllers = true;
+
+    // D-7a: shipped server MUST refuse `--adopt-k3s-local-path` fail-fast
+    // before touching disk or opening CSI until D-7b operator preflight lands.
+    let mut optin_cfg = cfg.clone();
+    optin_cfg.adopt_k3s_local_path = true;
+    let optin_err = SingleNodeServer::start(optin_cfg)
+        .await
+        .expect_err("shipped server must refuse adopt_k3s_local_path until D-7b")
+        .to_string();
+    assert!(
+        optin_err.contains("adopting K3s local-path storage is not yet supported"),
+        "unexpected adopt_k3s_local_path refusal: {optin_err}"
+    );
+
     let handle = SingleNodeServer::start(cfg).await.unwrap();
     let driver = handle
         .local_csi_driver()
@@ -1264,5 +1278,258 @@ async fn no_local_csi_with_k3s_storage_root_present_starts_disabled() {
     entries.sort();
     assert_eq!(entries, vec!["pvc-sentinel_default_db".to_owned()]);
 
+    handle.shutdown().await.unwrap();
+}
+
+/// Astra R1 Blocker 1: migrate an annotated `rancher.io/local-path` PV via
+/// `migrate_pv`, persist the resulting native CSI PV through the shipped API
+/// server, remove its `local.csi.rustkube.io/ownership-handoff` annotation via
+/// the API, and request a fresh consumer. Both `NodeStageVolume` and
+/// `NodePublishVolume` MUST reject it (even if `spec.csi.volumeAttributes`
+/// contains a stale handoff key) until the annotation is restored via the API.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migrated_csi_pv_requires_live_handoff_annotation_on_stage_and_publish() {
+    use rk_csi_local::local_path::{
+        CTX_OWNERSHIP_HANDOFF, OWNERSHIP_HANDOFF_ANNOTATION, migrate_pv,
+    };
+    use rk_csi_node::Code;
+    use rk_csi_node::csi::{
+        AccessModeKind, NodePublishVolumeRequest, NodeStageVolumeRequest, VolumeCapability,
+    };
+    use rk_kubelet::downward::PodRuntimeFacts;
+    use rk_kubelet::volumes::{fetch_volume_sources, plan_volumes};
+
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().to_path_buf();
+    let lp_root = data.join("local-path-provisioner");
+    let legacy_dir = lp_root.join("pvc-migrated-live_default_mig-claim");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join("sentinel.txt"), b"migrated-data").unwrap();
+
+    let mut cfg = ServerConfig::for_tests(&data);
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = NODE.to_owned();
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let driver = handle
+        .local_csi_driver()
+        .expect("built-in driver open")
+        .clone();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+
+    // Shipped-server discovery check.
+    let (_, discovery_body) = remote
+        .get_path(&admin(), "/apis/storage.k8s.io/v1")
+        .await
+        .expect("storage.k8s.io/v1 discovery");
+    assert!(
+        String::from_utf8_lossy(&discovery_body).contains("storageclasses"),
+        "storage.k8s.io/v1 discovery must list storageclasses"
+    );
+
+    // 1. Migrate an annotated local-path PV: `migrate_pv` must NEVER copy the
+    //    handoff annotation into `spec.csi.volumeAttributes`.
+    let mut source_pv = PersistentVolume {
+        type_meta: PersistentVolume::type_meta(),
+        metadata: ObjectMeta {
+            name: "pvc-migrated-live".to_owned(),
+            annotations: Some(BTreeMap::from([
+                (
+                    "pv.kubernetes.io/provisioned-by".to_owned(),
+                    "rancher.io/local-path".to_owned(),
+                ),
+                (OWNERSHIP_HANDOFF_ANNOTATION.to_owned(), "true".to_owned()),
+            ])),
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeSpec {
+            capacity: Some(BTreeMap::from([(
+                "storage".to_owned(),
+                Quantity::new(16 << 20, Format::BinarySI),
+            )])),
+            persistent_volume_source: PersistentVolumeSource {
+                host_path: Some(Box::new(rk_api_core::HostPathVolumeSource {
+                    path: legacy_dir.to_string_lossy().into_owned(),
+                    type_: Some("DirectoryOrCreate".to_owned()),
+                })),
+                ..PersistentVolumeSource::default()
+            },
+            access_modes: vec!["ReadWriteOnce".to_owned()],
+            persistent_volume_reclaim_policy: "Retain".to_owned(),
+            storage_class_name: "local-path".to_owned(),
+            ..PersistentVolumeSpec::default()
+        },
+        ..PersistentVolume::default()
+    };
+    let migrated = migrate_pv(&source_pv, rk_csi_local::DRIVER_NAME, false).unwrap();
+    assert!(
+        !migrated
+            .csi
+            .volume_attributes
+            .as_ref()
+            .unwrap()
+            .contains_key(CTX_OWNERSHIP_HANDOFF),
+        "migrate_pv must not copy ownership-handoff into spec.csi.volumeAttributes"
+    );
+
+    // 2. Persist the migrated CSI PV (also planting a stale consent key in
+    //    `spec.csi.volumeAttributes` to prove stored attributes cannot grant
+    //    consent once the annotation is removed) + bound PVC via real API calls.
+    let mut pvc = claim("mig-claim", "local-path");
+    pvc.0.spec.volume_name = "pvc-migrated-live".to_owned();
+    create(&remote, &pvc).await;
+    let live_pvc = get::<PvcObj>(&remote, "mig-claim").await.unwrap();
+
+    let mut csi_src = migrated.csi;
+    csi_src
+        .volume_attributes
+        .get_or_insert_with(BTreeMap::new)
+        .insert(CTX_OWNERSHIP_HANDOFF.to_owned(), "true".to_owned());
+    source_pv.spec.persistent_volume_source.host_path = None;
+    source_pv.spec.persistent_volume_source.csi = Some(Box::new(csi_src));
+    source_pv.spec.claim_ref = Some(Box::new(ObjectReference {
+        kind: "PersistentVolumeClaim".to_owned(),
+        api_version: "v1".to_owned(),
+        namespace: NS.to_owned(),
+        name: "mig-claim".to_owned(),
+        uid: live_pvc.0.metadata.uid.clone(),
+        ..ObjectReference::default()
+    }));
+    create(&remote, &LcPvObj(source_pv)).await;
+    let _ = bound(&remote, "mig-claim").await;
+
+    // 3. Remove the ownership-handoff annotation via a real API update.
+    let mut live_pv = get::<LcPvObj>(&remote, "pvc-migrated-live").await.unwrap();
+    live_pv
+        .0
+        .metadata
+        .annotations
+        .as_mut()
+        .unwrap()
+        .remove(OWNERSHIP_HANDOFF_ANNOTATION);
+    remote
+        .update_typed(&admin(), &live_pv, &UpdateOptions::default())
+        .await
+        .expect("remove ownership-handoff annotation via API");
+
+    // 4. Request a fresh consumer: kubelet must strip the stale volumeAttribute
+    //    and both stage AND publish must reject until the annotation is restored.
+    let pod = consumer("mig-reader", "mig-claim").0;
+    let sources = fetch_volume_sources(&remote, &admin(), &pod, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch_volume_sources after removal");
+    let plans =
+        plan_volumes(&pod, &sources, &PodRuntimeFacts::default()).expect("plan_volumes after");
+    let stripped_ctx = match &plans.first().expect("plan").kind {
+        VolumeKind::Csi(v) => v.volume_attributes.clone(),
+        other => panic!("expected Csi plan, got {other:?}"),
+    };
+    assert!(
+        !stripped_ctx.contains_key(CTX_OWNERSHIP_HANDOFF),
+        "kubelet must strip stale consent from spec.csi.volumeAttributes: {stripped_ctx:?}"
+    );
+
+    let kubelet_root = data.join("kubelet");
+    let node_csi = Arc::new(
+        rustkube_server_single::csi::NodeCsi::start_with_driver(
+            driver.clone(),
+            &rustkube_server_single::csi::csi_root(&kubelet_root),
+            &rustkube_server_single::csi::plugins_registry_dir(&kubelet_root),
+            NODE,
+        )
+        .expect("node CSI")
+        .with_timeout(Duration::from_secs(3)),
+    );
+    let host = Arc::clone(&node_csi) as Arc<dyn rk_kubelet::volumes::CsiVolumeHost>;
+    let mgr = Arc::new(HostVolumeManager::new(&kubelet_root, false).with_csi(host));
+
+    // Reject through the full kubelet VolumeManager path (stage).
+    let m = Arc::clone(&mgr);
+    let refused = tokio::task::spawn_blocking(move || m.setup("pod-mig-revoked", &plans))
+        .await
+        .unwrap()
+        .expect_err("fresh consumer after annotation removal must be refused");
+    assert!(
+        refused.to_string().contains("ownership handoff"),
+        "expected ownership handoff refusal, got: {refused}"
+    );
+    let m = Arc::clone(&mgr);
+    tokio::task::spawn_blocking(move || m.teardown("pod-mig-revoked"))
+        .await
+        .unwrap()
+        .expect("teardown revoked");
+
+    // Verify BOTH direct NodeStageVolume AND NodePublishVolume reject with the
+    // kubelet-derived volume_context.
+    let csi_dir = rustkube_server_single::csi::csi_root(&kubelet_root);
+    let stage_path = csi_dir.join("mig-direct-stage");
+    let pub_path = csi_dir.join("mig-direct-pub/mount");
+    std::fs::create_dir_all(&stage_path).unwrap();
+    std::fs::create_dir_all(pub_path.parent().unwrap()).unwrap();
+    let cap = VolumeCapability::mount("", Vec::new(), AccessModeKind::SingleNodeWriter);
+    let stage_err = driver
+        .node_stage_volume(&NodeStageVolumeRequest {
+            volume_id: "pvc-migrated-live".to_owned(),
+            staging_target_path: stage_path.to_string_lossy().into_owned(),
+            volume_capability: Some(cap.clone()),
+            volume_context: stripped_ctx.clone(),
+            ..NodeStageVolumeRequest::default()
+        })
+        .expect_err("NodeStageVolume must reject without live annotation");
+    assert_eq!(stage_err.code(), Code::FailedPrecondition, "{stage_err}");
+    assert!(
+        stage_err.message().contains("ownership handoff"),
+        "{stage_err}"
+    );
+    let pub_err = driver
+        .node_publish_volume(&NodePublishVolumeRequest {
+            volume_id: "pvc-migrated-live".to_owned(),
+            staging_target_path: stage_path.to_string_lossy().into_owned(),
+            target_path: pub_path.to_string_lossy().into_owned(),
+            volume_capability: Some(cap),
+            volume_context: stripped_ctx,
+            ..NodePublishVolumeRequest::default()
+        })
+        .expect_err("NodePublishVolume must reject without live annotation");
+    assert_eq!(pub_err.code(), Code::FailedPrecondition, "{pub_err}");
+    assert!(pub_err.message().contains("ownership handoff"), "{pub_err}");
+
+    // 5. Restore the annotation via the API -> fresh consumer mounts zero-copy.
+    let mut restored_pv = get::<LcPvObj>(&remote, "pvc-migrated-live").await.unwrap();
+    restored_pv
+        .0
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(OWNERSHIP_HANDOFF_ANNOTATION.to_owned(), "true".to_owned());
+    remote
+        .update_typed(&admin(), &restored_pv, &UpdateOptions::default())
+        .await
+        .expect("restore ownership-handoff annotation via API");
+
+    let sources = fetch_volume_sources(&remote, &admin(), &pod, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch_volume_sources after restore");
+    let plans =
+        plan_volumes(&pod, &sources, &PodRuntimeFacts::default()).expect("plan_volumes restored");
+    let m = Arc::clone(&mgr);
+    let vols = tokio::task::spawn_blocking(move || m.setup("pod-mig-restored", &plans))
+        .await
+        .unwrap()
+        .expect("mount after restoring annotation");
+    let mounted = vols.paths.get("data").cloned().expect("published path");
+    assert_eq!(ino(&mounted), ino(&legacy_dir));
+    assert_eq!(
+        std::fs::read(mounted.join("sentinel.txt")).unwrap(),
+        b"migrated-data"
+    );
+    let m = Arc::clone(&mgr);
+    tokio::task::spawn_blocking(move || m.teardown("pod-mig-restored"))
+        .await
+        .unwrap()
+        .expect("teardown restored");
+
+    node_csi.shutdown();
     handle.shutdown().await.unwrap();
 }
