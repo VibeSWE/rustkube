@@ -1023,3 +1023,120 @@ fn claim_source_adopts_rancher_local_path_hostpath_and_local_pvs() {
         ClaimSource::Unsupported(_)
     ));
 }
+
+/// B3: the exact volume shape of Sonobuoy's `systemd-logs` DaemonSet pod
+/// (`sonobuoy/systemd-logs:v0.4`; `hostNetwork` / `hostPID` / `hostIPC`,
+/// a privileged plugin container mounting `hostPath: {path: /}` (no
+/// `type`) read-write at `/node`, the `sonobuoy-worker` sidecar on a
+/// `results` `emptyDir`) plans, sets up and maps onto pinned mounts: the
+/// root mount is a pinned, unmanaged handle on `/` itself (so the runtime
+/// adapter stages it instead of handing over the path), the `results`
+/// volume a kubelet-managed one.
+#[test]
+fn sonobuoy_systemd_logs_root_host_path_plans_and_pins_slash() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use rk_kubelet::volumes::{VolumeKind, VolumeSources, container_mounts};
+
+    let mut plugin = container("systemd-logs");
+    plugin.security_context = Some(Box::new(v1::SecurityContext {
+        privileged: Some(true),
+        ..v1::SecurityContext::default()
+    }));
+    plugin.volume_mounts = vec![v1::VolumeMount {
+        name: "root".to_owned(),
+        mount_path: "/node".to_owned(),
+        read_only: false,
+        ..v1::VolumeMount::default()
+    }];
+    let mut worker = container("sonobuoy-worker");
+    worker.volume_mounts = vec![v1::VolumeMount {
+        name: "results".to_owned(),
+        mount_path: "/tmp/sonobuoy/results".to_owned(),
+        ..v1::VolumeMount::default()
+    }];
+    let mut p = pod(
+        "sonobuoy-systemd-logs",
+        vec![plugin.clone(), worker.clone()],
+    );
+    p.spec.host_network = true;
+    p.spec.host_pid = true;
+    p.spec.host_ipc = true;
+    p.spec.dns_policy = "ClusterFirstWithHostNet".to_owned();
+    p.spec.volumes = vec![
+        vol(
+            "root",
+            v1::VolumeSource {
+                host_path: Some(Box::new(v1::HostPathVolumeSource {
+                    path: "/".to_owned(),
+                    type_: None,
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "results",
+            v1::VolumeSource {
+                empty_dir: Some(Box::default()),
+                ..v1::VolumeSource::default()
+            },
+        ),
+    ];
+
+    let plans =
+        plan_volumes(&p, &VolumeSources::default(), &PodRuntimeFacts::default()).expect("plans");
+    let root_plan = plans
+        .iter()
+        .find(|pl| pl.name == "root")
+        .expect("root plan");
+    assert_eq!(
+        root_plan.kind,
+        VolumeKind::HostPath {
+            path: "/".to_owned(),
+            type_: String::new(),
+        },
+        "hostPath / is planned untyped"
+    );
+
+    let root = scratch("systemd-logs");
+    let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
+    let vols = mgr
+        .setup("pod-systemd-logs-1", &plans)
+        .expect("setup of hostPath / never fails");
+    assert!(!vols.kubelet_managed.contains("root"));
+    assert!(vols.kubelet_managed.contains("results"));
+
+    let none = std::collections::BTreeSet::new();
+    let node = container_mounts(&plugin, &vols, &none, &str::to_owned).expect("plugin mounts");
+    let [node] = node.as_slice() else {
+        panic!("one /node mount: {node:?}");
+    };
+    assert_eq!(node.host_path, PathBuf::from("/"));
+    assert_eq!(node.container_path, "/node");
+    assert!(node.sub_path.is_empty() && !node.read_only && !node.kubelet_managed);
+    node.verify_host_path()
+        .expect("the pinned root still names /");
+    let slash = std::fs::metadata("/").expect("stat /");
+    assert_eq!(node.pinned_id(), Some((slash.dev(), slash.ino())));
+    drop(node.open_source().expect("whole-volume bind source"));
+
+    let results = container_mounts(&worker, &vols, &none, &str::to_owned).expect("worker mounts");
+    let [results] = results.as_slice() else {
+        panic!("one results mount: {results:?}");
+    };
+    assert!(results.kubelet_managed);
+    assert!(
+        results
+            .host_path
+            .starts_with(root.join("kubelet").join("pods")),
+        "{:?}",
+        results.host_path
+    );
+
+    mgr.teardown("pod-systemd-logs-1").expect("teardown");
+    assert!(
+        std::path::Path::new("/").is_dir(),
+        "teardown never touches the hostPath root"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}

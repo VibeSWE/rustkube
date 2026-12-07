@@ -1834,6 +1834,9 @@ impl AgentKubelet {
                     event_buffer: 1024,
                     pod_cgroup_parent: None,
                     pod_cgroup_root: None,
+                    // The kubelet pods directory (rt's `--volume-root`):
+                    // hostPath mounts outside it are staged beneath it.
+                    volume_root: Some(kcfg.root_dir.join("pods")),
                     ..RtRuntimeConfig::default()
                 }));
                 let images = Arc::new(

@@ -3315,6 +3315,9 @@ where
                 event_buffer: 1024,
                 pod_cgroup_parent: config.rt_pod_cgroup_parent.clone(),
                 pod_cgroup_root: config.rt_pod_cgroup_root.clone(),
+                // `managed_rt::anchor_argv`'s `--volume-root`: hostPath
+                // mounts outside it are staged beneath it.
+                volume_root: Some(kcfg.root_dir.join("pods")),
                 ..RtRuntimeConfig::default()
             };
             let runtime = Arc::new(RtPodRuntime::new(rt_cfg));
