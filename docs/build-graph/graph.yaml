@@ -2892,7 +2892,8 @@
   title: DefaultPreemption (PDB-aware) and DRA
   phase: 3
   track: '05'
-  status: done
+  status: todo
+  reopened: "Held 2026-12-06 on served-surface gate: tools/served-surface/surface.json assigns resource.k8s.io/v1/* to rk-scheduler-preemption-dra, and resource.k8s.io/v1/devicetaintrules{,/status} (KEP-5055) are not yet served."
   depends_on:
   - rk-scheduler-core
   - rk-controllers-storage
