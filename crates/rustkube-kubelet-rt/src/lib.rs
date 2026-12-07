@@ -1095,7 +1095,8 @@ fn container_staging_dir(volume_root: &Path, pod: &PodUid, id: &ContainerId) -> 
             &path.to_string_lossy(),
         )
     };
-    let root = PrivateDir::open_root(&path, true)?.ok_or_else(missing)?;
+    let mut root = PrivateDir::open_root(&path, true)?.ok_or_else(missing)?;
+    root.ensure_private_mount()?;
     root.remove_staging_child(id.as_str())?;
     root.child(id.as_str(), true)?.ok_or_else(missing)
 }
@@ -1179,6 +1180,7 @@ pub fn unstage_mounts(volume_root: &Path, pod: &PodUid, id: Option<&ContainerId>
             dir.remove_staging_child(name)?;
         }
     }
+    dir.unmount_if_mount_root(&volume_root.join(pod.as_str()))?;
     Ok(())
 }
 

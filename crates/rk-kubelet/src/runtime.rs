@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use crate::error::{ErrorKind, Result, err};
+use crate::error::{Error, ErrorKind, Result, err};
 
 /// Sandbox creation request.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -522,9 +522,7 @@ impl Mount {
     /// or when the mount cannot be staged (no `CAP_SYS_ADMIN`, no new mount
     /// API); nothing is left behind on failure.
     pub fn stage_host_path(&self, dir: &PrivateDir, name: &str) -> Result<PathBuf> {
-        use rk_mount::rustix::fs::{
-            AtFlags, FileType, Mode, OFlags, fstat, mkdirat, openat, unlinkat,
-        };
+        use rk_mount::rustix::fs::{FileType, fstat};
         let Some(root) = &self.root else {
             return Err(err(
                 ErrorKind::Volume,
@@ -550,38 +548,100 @@ impl Mount {
         };
         let st = fstat(root).map_err(|e| stage_err("fstat pinned root", &e))?;
         let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
-        let target = if is_dir {
-            mkdirat(dir, name, Mode::from_raw_mode(0o700))
-                .map_err(|e| stage_err("mkdir mount point", &e))?;
-            openat(dir, name, dir_path_flags(), Mode::empty())
+        let mut private_dir_fd: Option<OwnedFd> = None;
+        let mut ops = RealStageOps {
+            dir_fd: dir.as_fd(),
+            private_dir_fd: &mut private_dir_fd,
+            root: root.as_fd(),
+            name,
+            is_dir,
+            stage_err: &stage_err,
+        };
+        stage_with_private_root(&mut ops)?;
+        drop(private_dir_fd);
+        Ok(dir.path().join(name))
+    }
+}
+
+/// Internal seam for [`Mount::stage_host_path`] and
+/// [`PrivateDir::ensure_private_mount`]: proves the staging directory is never
+/// on a shared mount before any clone is attached beneath it.
+trait StageMountOps {
+    fn dir_is_shared(&mut self) -> Result<bool>;
+    fn make_dir_private(&mut self) -> Result<()>;
+    fn attach_clone(&mut self) -> Result<()>;
+}
+
+fn stage_with_private_root(ops: &mut impl StageMountOps) -> Result<()> {
+    if ops.dir_is_shared()? {
+        ops.make_dir_private()?;
+    }
+    ops.attach_clone()
+}
+
+struct RealStageOps<'a, F> {
+    dir_fd: BorrowedFd<'a>,
+    private_dir_fd: &'a mut Option<OwnedFd>,
+    root: BorrowedFd<'a>,
+    name: &'a str,
+    is_dir: bool,
+    stage_err: &'a F,
+}
+
+impl<F: Fn(&str, &dyn core::fmt::Display) -> Error> StageMountOps for RealStageOps<'_, F> {
+    fn dir_is_shared(&mut self) -> Result<bool> {
+        match rk_mount::is_mount_shared(self.dir_fd) {
+            Ok(shared) => Ok(shared),
+            Err(rk_mount::Error::Unsupported { .. }) => Ok(true),
+            Err(e) => Err((self.stage_err)("check staging propagation", &e)),
+        }
+    }
+
+    fn make_dir_private(&mut self) -> Result<()> {
+        let m = rk_mount::make_private_mount(self.dir_fd)
+            .map_err(|e| (self.stage_err)("privatize staging directory", &e))?;
+        *self.private_dir_fd = Some(m.into_fd());
+        Ok(())
+    }
+
+    fn attach_clone(&mut self) -> Result<()> {
+        use rk_mount::rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, unlinkat};
+        let active_dir = self
+            .private_dir_fd
+            .as_ref()
+            .map_or(self.dir_fd, AsFd::as_fd);
+        let target = if self.is_dir {
+            mkdirat(active_dir, self.name, Mode::from_raw_mode(0o700))
+                .map_err(|e| (self.stage_err)("mkdir mount point", &e))?;
+            openat(active_dir, self.name, dir_path_flags(), Mode::empty())
         } else {
             openat(
-                dir,
-                name,
+                active_dir,
+                self.name,
                 OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::from_raw_mode(0o600),
             )
         };
-        let flags = if is_dir {
+        let flags = if self.is_dir {
             AtFlags::REMOVEDIR
         } else {
             AtFlags::empty()
         };
         let attached = target
-            .map_err(|e| stage_err("open mount point", &e))
+            .map_err(|e| (self.stage_err)("open mount point", &e))
             .and_then(|t| {
-                rk_mount::clone_tree(root, true)
+                rk_mount::clone_tree(self.root, true)
                     .and_then(|tree| tree.attach(&t, &rk_mount::MountAttrs::default()))
-                    .map_err(|e| stage_err("bind", &e))
+                    .map_err(|e| (self.stage_err)("bind", &e))
             });
         match attached {
             // The mount stays attached after its fd is closed.
             Ok(m) => {
                 drop(m.into_fd());
-                Ok(dir.path().join(name))
+                Ok(())
             }
             Err(e) => {
-                let _gone = unlinkat(dir, name, flags).is_err();
+                let _gone = unlinkat(active_dir, self.name, flags).is_err();
                 Err(e)
             }
         }
@@ -1035,6 +1095,85 @@ impl PrivateDir {
         }
     }
 
+    /// Ensures this directory lives on a non-shared mount by self-binding it
+    /// onto itself and marking the attached mount `MS_PRIVATE | MS_REC` once,
+    /// idempotently.
+    ///
+    /// Replacing `self.fd` with the attached mount descriptor ensures every
+    /// subsequent child lookup and `move_mount` beneath `self` happens on the
+    /// private mount (zero peers to propagate to), without ever changing
+    /// propagation on a detached `OPEN_TREE_CLONE` fd (which Linux >= 6.16
+    /// rejects with `EINVAL`).
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] if the shared check or self-bind privatization
+    /// fails.
+    pub fn ensure_private_mount(&mut self) -> Result<()> {
+        let is_shared = match rk_mount::is_mount_shared(self.fd.as_fd()) {
+            Ok(shared) => shared,
+            Err(rk_mount::Error::Unsupported { .. }) => true,
+            Err(e) => {
+                return Err(err(
+                    ErrorKind::Volume,
+                    format!(
+                        "cannot stage the pinned volume root at {}: check staging propagation: {e}",
+                        self.path.display()
+                    ),
+                ));
+            }
+        };
+        if !is_shared {
+            return Ok(());
+        }
+        let attached = rk_mount::make_private_mount(self.fd.as_fd()).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!(
+                    "cannot stage the pinned volume root at {}: privatize staging root: {e}",
+                    self.path.display()
+                ),
+            )
+        })?;
+        self.fd = attached.into_fd();
+        Ok(())
+    }
+
+    /// Lazily detaches this directory's own private mount (created by
+    /// [`Self::ensure_private_mount`]) iff it is a distinct mount root from
+    /// `parent_path`. Safe to call during pod teardown so removing the pod
+    /// directory never fails with `EBUSY`.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] if detaching fails unexpectedly.
+    pub fn unmount_if_mount_root(&self, parent_path: &Path) -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+
+        use rk_mount::rustix::fs::{CWD, Mode, openat};
+        use rk_mount::rustix::io::Errno;
+        use rk_mount::rustix::mount::{UnmountFlags, unmount};
+        let parent = match openat(CWD, parent_path, dir_path_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(e) => {
+                return Err(err(
+                    ErrorKind::Volume,
+                    format!("open staging parent {}: {e}", parent_path.display()),
+                ));
+            }
+        };
+        let Ok(true) = rk_mount::is_mount_root(&parent, &self.fd) else {
+            return Ok(());
+        };
+        let anchored = format!("/proc/self/fd/{}", self.fd.as_raw_fd());
+        match unmount(&anchored, UnmountFlags::DETACH) {
+            Ok(()) | Err(Errno::INVAL | Errno::NOENT | Errno::PERM) => Ok(()),
+            Err(e) => Err(err(
+                ErrorKind::Volume,
+                format!("unmount staging root {}: {e}", self.path.display()),
+            )),
+        }
+    }
+
     /// Unstages ([`Self::unstage_entries`]) and removes the private child
     /// directory `name`; a missing child is success.
     ///
@@ -1042,11 +1181,25 @@ impl PrivateDir {
     /// [`ErrorKind::Volume`] if it is not private or cannot be emptied /
     /// removed.
     pub fn remove_staging_child(&self, name: &str) -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+
+        use rk_mount::rustix::io::Errno;
+        use rk_mount::rustix::mount::{UnmountFlags, unmount};
         let Some(child) = self.child(name, false)? else {
             return Ok(());
         };
         child.unstage_entries()?;
         drop(child);
+        let anchored = PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd())).join(name);
+        match unmount(&anchored, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW) {
+            Ok(()) | Err(Errno::INVAL | Errno::NOENT | Errno::PERM) => {}
+            Err(e) => {
+                return Err(err(
+                    ErrorKind::Volume,
+                    format!("unmount {}: {e}", self.path.join(name).display()),
+                ));
+            }
+        }
         let c = std::ffi::CString::new(name)
             .map_err(|e| err(ErrorKind::Volume, format!("{}: {e}", self.path.display())))?;
         self.unlink(&c, true).map_err(|e| {
@@ -2106,5 +2259,256 @@ mod tests {
         assert_eq!(parse_attempt(&container_id("u", "c", 17)), 17);
         assert_eq!(parse_attempt("foreign"), 0);
         assert!(a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+    }
+
+    /// Astra R4 Blocker (pure unit seam test): staging beneath a shared mount
+    /// makes the staging root its own private mount BEFORE attaching the clone,
+    /// is idempotent once private, and fails closed without attaching if
+    /// privatization fails.
+    #[test]
+    fn staging_root_is_made_private_once_before_attach() {
+        #[derive(Debug, Eq, PartialEq)]
+        enum Op {
+            CheckShared(bool),
+            MakePrivateMount,
+            AttachClone,
+        }
+        struct MockStage {
+            shared: bool,
+            fail_privatize: bool,
+            log: Vec<Op>,
+        }
+        impl StageMountOps for MockStage {
+            fn dir_is_shared(&mut self) -> Result<bool> {
+                self.log.push(Op::CheckShared(self.shared));
+                Ok(self.shared)
+            }
+
+            fn make_dir_private(&mut self) -> Result<()> {
+                self.log.push(Op::MakePrivateMount);
+                if self.fail_privatize {
+                    return Err(err(ErrorKind::Volume, "privatize failed"));
+                }
+                self.shared = false;
+                Ok(())
+            }
+
+            fn attach_clone(&mut self) -> Result<()> {
+                self.log.push(Op::AttachClone);
+                Ok(())
+            }
+        }
+
+        // First attach under a shared parent: privatize staging root, then attach.
+        let mut ops = MockStage {
+            shared: true,
+            fail_privatize: false,
+            log: Vec::new(),
+        };
+        stage_with_private_root(&mut ops).expect("first stage succeeds");
+        assert_eq!(
+            ops.log,
+            vec![Op::CheckShared(true), Op::MakePrivateMount, Op::AttachClone]
+        );
+
+        // Second attach (now private): idempotent — no redundant self-bind.
+        ops.log.clear();
+        stage_with_private_root(&mut ops).expect("second stage succeeds");
+        assert_eq!(ops.log, vec![Op::CheckShared(false), Op::AttachClone]);
+
+        // Privatization failure fails closed: attach is never attempted.
+        let mut failing = MockStage {
+            shared: true,
+            fail_privatize: true,
+            log: Vec::new(),
+        };
+        assert!(stage_with_private_root(&mut failing).is_err());
+        assert_eq!(
+            failing.log,
+            vec![Op::CheckShared(true), Op::MakePrivateMount]
+        );
+    }
+
+    /// Astra R4 Blocker (kernel test): staging a shared hostPath beneath a
+    /// **shared** parent (`base`, peered with `peer`) makes the staging root a
+    /// private mount once (idempotently) BEFORE `move_mount`, so `peer` never
+    /// receives the staged mount or any host submount beneath `shared_src`.
+    /// Fails (never skips) under `RK_REQUIRE_USERNS=1`.
+    #[test]
+    fn stage_host_path_under_shared_parent_never_propagates_to_peer() {
+        use std::process::{Command, Stdio};
+        const INNER: &str = "RK_KUBELET_STAGE_SHARED_PARENT_INNER";
+        const NAME: &str =
+            "runtime::tests::stage_host_path_under_shared_parent_never_propagates_to_peer";
+        if std::env::var_os(INNER).is_some() {
+            stage_shared_parent_inner();
+            return;
+        }
+        let flag = if rk_mount::rustix::process::geteuid().is_root()
+            && Command::new("unshare")
+                .args(["-m", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            Some("-m")
+        } else if Command::new("unshare")
+            .args(["-Urm", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            Some("-Urm")
+        } else {
+            None
+        };
+        let Some(flag) = flag else {
+            let require = std::env::var_os("RK_REQUIRE_USERNS").is_some()
+                || std::env::var_os("RK_REQUIRE_PRIVILEGED").is_some();
+            assert!(
+                !require,
+                "{NAME}: RK_REQUIRE_USERNS/RK_REQUIRE_PRIVILEGED is set but neither `unshare -m` (root) nor `unshare -Urm` is permitted"
+            );
+            #[allow(clippy::print_stderr)]
+            {
+                eprintln!("SKIP {NAME}: neither root nor `unshare -Urm` is permitted here");
+            }
+            return;
+        };
+        let out = Command::new("unshare")
+            .args([flag, "--"])
+            .arg(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(INNER, "1")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn unshare");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "inner run of {NAME} failed ({}):\n{text}",
+            out.status
+        );
+    }
+
+    fn stage_shared_parent_inner() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use rk_mount::rustix::fs::{Mode, OFlags};
+        use rk_mount::rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
+        use rk_mount::{MountAttrs, Propagation, TmpfsOptions, clone_tree, mount_tmpfs};
+
+        let root_dir =
+            std::env::temp_dir().join(format!("rk-kubelet-stage-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&root_dir).expect("mkdir");
+        rk_mount::rustix::mount::mount("tmpfs", &root_dir, "tmpfs", MountFlags::empty(), None)
+            .expect("mount private tmpfs");
+        rk_mount::rustix::mount::mount_change(
+            &root_dir,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .expect("make tmpfs private");
+        std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        for d in ["shared_src", "base", "peer"] {
+            std::fs::create_dir(root_dir.join(d)).expect("mkdir");
+        }
+        let shared_opts = TmpfsOptions {
+            size_bytes: Some(1 << 20),
+            mode: 0o755,
+            attrs: MountAttrs::hardened().with_propagation(Propagation::RShared),
+            ..TmpfsOptions::default()
+        };
+        let open_dir = |p: &Path| {
+            rk_mount::rustix::fs::open(p, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+                .expect("open")
+        };
+        let shared_src = mount_tmpfs(open_dir(&root_dir.join("shared_src")), &shared_opts)
+            .expect("mount shared_src")
+            .mount;
+        std::fs::create_dir(root_dir.join("shared_src/sub")).expect("mkdir sub");
+        let base = mount_tmpfs(open_dir(&root_dir.join("base")), &shared_opts)
+            .expect("mount base")
+            .mount;
+        let peer = clone_tree(base.root(), false)
+            .expect("clone base")
+            .attach(
+                open_dir(&root_dir.join("peer")),
+                &MountAttrs::hardened().with_propagation(Propagation::RShared),
+            )
+            .expect("attach peer");
+
+        let staging_path = root_dir.join("base/staging");
+        let mut staging = PrivateDir::open_root(&staging_path, true)
+            .expect("open staging")
+            .expect("staging dir");
+        assert!(rk_mount::is_mount_shared(&staging).expect("shared check"));
+        staging.ensure_private_mount().expect("privatize staging");
+        assert!(!rk_mount::is_mount_shared(&staging).expect("private check"));
+        let mnt_id_before = rk_mount::mount_id(&staging).expect("mount_id");
+        staging.ensure_private_mount().expect("idempotent");
+        assert_eq!(rk_mount::mount_id(&staging).expect("id"), mnt_id_before);
+
+        let m = Mount {
+            host_path: root_dir.join("shared_src"),
+            root: Some(VolumeHandle::new(open_dir(&root_dir.join("shared_src")))),
+            sub_path: String::new(),
+            container_path: "/mnt/shared".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: false,
+            create_missing_sub_path: false,
+            is_host_path: true,
+        };
+        assert_eq!(
+            m.stage_host_path(&staging, "0").expect("stage_host_path"),
+            staging_path.join("0")
+        );
+
+        let host_sub = mount_tmpfs(
+            open_dir(&root_dir.join("shared_src/sub")),
+            &TmpfsOptions {
+                size_bytes: Some(1 << 20),
+                ..TmpfsOptions::default()
+            },
+        )
+        .expect("mount host sub")
+        .mount;
+        std::fs::write(root_dir.join("shared_src/sub/host_only"), b"secret").expect("write");
+
+        let mi = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+        let peer_entry = root_dir.join("peer/staging/0");
+        let peer_entry_str = peer_entry.to_string_lossy();
+        assert!(
+            !mi.lines()
+                .any(|l| l.split(' ').nth(4) == Some(peer_entry_str.as_ref())),
+            "staged mount leaked onto peer mount {peer_entry_str}:\n{mi}"
+        );
+        assert!(!root_dir.join("base/staging/0/sub/host_only").exists());
+        assert!(!root_dir.join("peer/staging/0/sub/host_only").exists());
+
+        staging.unstage_entries().expect("unstage entries");
+        staging
+            .unmount_if_mount_root(&root_dir.join("base"))
+            .expect("unmount staging root");
+        drop(staging);
+        let _detached =
+            rk_mount::rustix::mount::unmount(root_dir.join("peer/staging"), UnmountFlags::DETACH)
+                .is_ok();
+        host_sub.unmount().expect("unmount host_sub");
+        peer.unmount().expect("unmount peer");
+        base.unmount().expect("unmount base");
+        shared_src.unmount().expect("unmount shared_src");
+        rk_mount::rustix::mount::unmount(&root_dir, UnmountFlags::DETACH)
+            .expect("unmount root tmpfs");
+        let _rm = std::fs::remove_dir_all(&root_dir).is_ok();
     }
 }

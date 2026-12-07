@@ -496,25 +496,40 @@ impl SharedFixture {
         }
     }
 
-    /// The clone attached on `base/target` is private after `attach` and does
-    /// not receive later host submounts created beneath `shared_src`.
-    fn assert_attached_private(&self) {
+    /// The clone attached on `base/target` is private, any peer copy at
+    /// `peer/target` is NOT in `shared_src`'s peer group (or does not exist at
+    /// all), and no host submount created beneath `shared_src` leaks to either.
+    fn assert_private_at_move_time(&self) {
         let line = mountinfo_line(&self.t.join("base/target")).unwrap();
         assert!(
             !line.contains(" shared:") && !line.contains(" master:"),
             "attached RPrivate clone kept a peer group: {line}"
         );
-        assert!(
-            !self.t.join("base/target/sub2/host_only").exists(),
-            "host submount propagated to base/target/sub2/host_only"
-        );
+        if let Some(copy) = mountinfo_line(&self.t.join("peer/target")) {
+            assert_ne!(
+                peer_group(&copy),
+                Some(self.src_group.as_str()),
+                "clone propagated into peer/target with shared_src's peer group: {copy}"
+            );
+        }
+        for leaked in [
+            "base/target/sub/host_only",
+            "peer/target/sub/host_only",
+            "base/target/sub2/host_only",
+            "peer/target/sub2/host_only",
+        ] {
+            assert!(
+                !self.t.join(leaked).exists(),
+                "host submount propagated to {leaked}"
+            );
+        }
     }
 
     fn teardown(self, attached: rk_mount::AttachedMount) {
         attached.unmount().unwrap();
-        // Unmounting below the shared `base` propagates to `peer` (then
-        // `EINVAL`: not a mount point); a leftover copy would keep the temp
-        // dir busy.
+        // Unmounting below the shared `base` may leave an empty-dir peer copy
+        // on `peer/target` (or `EINVAL` if nothing propagated); detach it so
+        // the temp dir is never kept busy.
         if let Err(e) =
             rk_mount::rustix::mount::unmount(self.t.join("peer/target"), UnmountFlags::DETACH)
         {
@@ -527,86 +542,178 @@ impl SharedFixture {
     }
 }
 
-/// Astra R3 Blocker #1 (Linux >= 6.16): [`rk_mount::DetachedTree::attach`]
-/// never changes propagation on a detached `OPEN_TREE_CLONE` fd (Linux >= 6.16
-/// rejects detached propagation changes with `EINVAL`), and instead applies
-/// `RPrivate`, `RSlave`, or `RShared` strictly after `move_mount`.
-#[test]
-fn attach_sets_propagation_after_move_mount() {
-    if !privileged("attach_sets_propagation_after_move_mount") {
+fn run_in_mount_ns(test_name: &str, inner_env: &str, body: impl FnOnce()) {
+    use std::process::{Command, Stdio};
+    if std::env::var_os(inner_env).is_some() {
+        body();
         return;
     }
-    let f = SharedFixture::new("bind-shared-attached");
-    for d in ["priv_target", "slave_target", "shared_target"] {
-        std::fs::create_dir(f.t.join(d)).unwrap();
-    }
-    let rshared = MountAttrs::hardened().with_propagation(Propagation::RShared);
-    let master_of_src = format!("master:{}", f.src_group.trim_start_matches("shared:"));
-
-    // RPrivate attach on a private parent severs the source's peer group.
-    let priv_attached = clone_tree(f.shared_src.root(), false)
-        .unwrap()
-        .attach(f.t.open("priv_target"), &MountAttrs::hardened())
-        .unwrap();
-    let line = mountinfo_line(&f.t.join("priv_target")).unwrap();
-    assert!(
-        !line.contains(" shared:") && !line.contains(" master:"),
-        "RPrivate attach kept a peer group: {line}"
-    );
-
-    // RPrivate attach even beneath a shared parent (`base`) ends up private.
-    let attached = clone_tree(f.shared_src.root(), false)
-        .unwrap()
-        .attach(f.t.open("base/target"), &MountAttrs::hardened())
-        .unwrap();
-    let host_sub2 = host_submount(&f.t.join("shared_src/sub2"));
-    f.assert_attached_private();
-    assert!(
-        !f.t.join("priv_target/sub2/host_only").exists(),
-        "host submount leaked into RPrivate mount"
-    );
-
-    // `RSlave` (Kubernetes `HostToContainer`) keeps receiving from the source
-    // (`master:`) without remaining a peer (`shared:`).
-    let slave = clone_tree(f.shared_src.root(), false)
-        .unwrap()
-        .attach(
-            f.t.open("slave_target"),
-            &MountAttrs::hardened().with_propagation(Propagation::RSlave),
-        )
-        .unwrap();
-    let line = mountinfo_line(&f.t.join("slave_target")).unwrap();
-    assert!(
-        line.split(' ').any(|field| field == master_of_src) && !line.contains(" shared:"),
-        "RSlave clone must be a slave, not a peer: {line}"
-    );
-
-    // `RShared` keeps the attached mount shared.
-    let shared = clone_tree(f.shared_src.root(), false)
-        .unwrap()
-        .attach(f.t.open("shared_target"), &rshared)
-        .unwrap();
-    let line = mountinfo_line(&f.t.join("shared_target")).unwrap();
-    assert!(
-        peer_group(&line).is_some(),
-        "RShared attach must be shared: {line}"
-    );
-
-    let host_sub3 = host_submount(&f.t.join("shared_src/sub3"));
-    assert!(
-        f.t.join("slave_target/sub3/host_only").exists(),
-        "a slave clone still receives host submounts"
+    let flag = if rk_mount::rustix::process::geteuid().is_root()
+        && Command::new("unshare")
+            .args(["-m", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        Some("-m")
+    } else if Command::new("unshare")
+        .args(["-Urm", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        Some("-Urm")
+    } else {
+        None
+    };
+    let Some(flag) = flag else {
+        let require = std::env::var_os("RK_REQUIRE_USERNS").is_some()
+            || std::env::var_os("RK_REQUIRE_PRIVILEGED").is_some();
+        assert!(
+            !require,
+            "{test_name}: RK_REQUIRE_USERNS/RK_REQUIRE_PRIVILEGED is set but neither `unshare -m` (root) nor `unshare -Urm` is permitted"
+        );
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!("SKIP {test_name}: neither root nor `unshare -Urm` is permitted here");
+        }
+        return;
+    };
+    let out = Command::new("unshare")
+        .args([flag, "--"])
+        .arg(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env(inner_env, "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn unshare");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        !f.t.join("priv_target/sub3/host_only").exists(),
-        "a private clone must not receive later host submounts"
+        out.status.success() && text.contains("1 passed"),
+        "inner run of {test_name} failed ({}):\n{text}",
+        out.status
     );
+}
 
-    shared.unmount().unwrap();
-    slave.unmount().unwrap();
-    priv_attached.unmount().unwrap();
-    for m in [host_sub3, host_sub2] {
-        m.unmount().unwrap();
-    }
-    f.teardown(attached);
+/// Astra R4 Blocker: attaching a clone of a shared mount (`shared_src`) with
+/// `RPrivate` onto a target beneath a **shared** parent (`base`, peered with
+/// `peer`) must never leak `shared_src`'s peer group or host submounts into
+/// `peer/target` — and must work on Linux >= 6.16 without changing propagation
+/// on a detached fd. Fails (never skips) under `RK_REQUIRE_USERNS=1`.
+#[test]
+fn attach_makes_shared_clone_private_without_peer_leak() {
+    run_in_mount_ns(
+        "mounts::attach_makes_shared_clone_private_without_peer_leak",
+        "RK_MOUNT_TEST_SHARED_PEER_INNER",
+        || {
+            let f = SharedFixture::new("bind-shared-no-peer-leak");
+            let attached = clone_tree(f.shared_src.root(), false)
+                .unwrap()
+                .attach(f.t.open("base/target"), &MountAttrs::hardened())
+                .unwrap();
+            let host_sub = host_submount(&f.t.join("shared_src/sub"));
+            let host_sub2 = host_submount(&f.t.join("shared_src/sub2"));
+            f.assert_private_at_move_time();
+            host_sub2.unmount().unwrap();
+            host_sub.unmount().unwrap();
+            f.teardown(attached);
+        },
+    );
+}
+
+/// Astra R3/R4: [`rk_mount::DetachedTree::attach`] never changes propagation
+/// on a detached `OPEN_TREE_CLONE` fd (Linux >= 6.16 rejects detached
+/// propagation changes with `EINVAL`), isolates shared parents before
+/// `move_mount`, and applies `RPrivate`, `RSlave`, or `RShared` after attach.
+#[test]
+fn attach_sets_propagation_after_move_mount() {
+    run_in_mount_ns(
+        "mounts::attach_sets_propagation_after_move_mount",
+        "RK_MOUNT_TEST_PROP_AFTER_INNER",
+        || {
+            let f = SharedFixture::new("bind-shared-attached");
+            for d in ["priv_target", "slave_target", "shared_target"] {
+                std::fs::create_dir(f.t.join(d)).unwrap();
+            }
+            let rshared = MountAttrs::hardened().with_propagation(Propagation::RShared);
+            let master_of_src = format!("master:{}", f.src_group.trim_start_matches("shared:"));
+
+            // RPrivate attach on a private parent severs the source's peer group.
+            let priv_attached = clone_tree(f.shared_src.root(), false)
+                .unwrap()
+                .attach(f.t.open("priv_target"), &MountAttrs::hardened())
+                .unwrap();
+            let line = mountinfo_line(&f.t.join("priv_target")).unwrap();
+            assert!(
+                !line.contains(" shared:") && !line.contains(" master:"),
+                "RPrivate attach kept a peer group: {line}"
+            );
+
+            // RPrivate attach beneath a shared parent (`base`) isolates `base/target`
+            // so neither `base/target` nor `peer/target` joins `shared_src`'s group.
+            let attached = clone_tree(f.shared_src.root(), false)
+                .unwrap()
+                .attach(f.t.open("base/target"), &MountAttrs::hardened())
+                .unwrap();
+            let host_sub = host_submount(&f.t.join("shared_src/sub"));
+            let host_sub2 = host_submount(&f.t.join("shared_src/sub2"));
+            f.assert_private_at_move_time();
+            assert!(
+                !f.t.join("priv_target/sub2/host_only").exists(),
+                "host submount leaked into RPrivate mount"
+            );
+
+            // `RSlave` (Kubernetes `HostToContainer`) keeps receiving from the source
+            // (`master:`) without remaining a peer (`shared:`).
+            let slave = clone_tree(f.shared_src.root(), false)
+                .unwrap()
+                .attach(
+                    f.t.open("slave_target"),
+                    &MountAttrs::hardened().with_propagation(Propagation::RSlave),
+                )
+                .unwrap();
+            let line = mountinfo_line(&f.t.join("slave_target")).unwrap();
+            assert!(
+                line.split(' ').any(|field| field == master_of_src) && !line.contains(" shared:"),
+                "RSlave clone must be a slave, not a peer: {line}"
+            );
+
+            // `RShared` keeps the attached mount shared.
+            let shared = clone_tree(f.shared_src.root(), false)
+                .unwrap()
+                .attach(f.t.open("shared_target"), &rshared)
+                .unwrap();
+            let line = mountinfo_line(&f.t.join("shared_target")).unwrap();
+            assert!(
+                peer_group(&line).is_some(),
+                "RShared attach must be shared: {line}"
+            );
+
+            let host_sub3 = host_submount(&f.t.join("shared_src/sub3"));
+            assert!(
+                f.t.join("slave_target/sub3/host_only").exists(),
+                "a slave clone still receives host submounts"
+            );
+            assert!(
+                !f.t.join("priv_target/sub3/host_only").exists(),
+                "a private clone must not receive later host submounts"
+            );
+
+            shared.unmount().unwrap();
+            slave.unmount().unwrap();
+            priv_attached.unmount().unwrap();
+            for m in [host_sub3, host_sub2, host_sub] {
+                m.unmount().unwrap();
+            }
+            f.teardown(attached);
+        },
+    );
 }

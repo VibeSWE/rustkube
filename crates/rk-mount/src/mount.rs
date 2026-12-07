@@ -341,8 +341,12 @@ impl DetachedTree {
     /// detached: a detached `OPEN_TREE_CLONE` tree lives in an anonymous mount
     /// namespace, and Linux >= 6.16 rejects `mount(MS_PRIVATE|MS_SLAVE|MS_SHARED)`
     /// on detached mounts with `EINVAL` (`fs/namespace.c` `do_change_type`).
-    /// Propagation is applied immediately after `move_mount` on the attached
-    /// mount (with rollback on failure).
+    /// When `target` lives on a **shared** mount and `attrs.propagation` is not
+    /// [`Propagation::RShared`], `target` is first isolated behind its own
+    /// private self-bind mount ([`make_private_mount`]) so `move_mount` never
+    /// propagates the still-shared source clone to peers of `target`'s parent.
+    /// Propagation is then applied immediately after `move_mount` on the
+    /// attached mount (with rollback on failure).
     ///
     /// Flags already in effect on the source mount (`ro`, `noexec`, ...) are
     /// preserved; see [`AttachedMount::remount_bind`].
@@ -355,6 +359,7 @@ impl DetachedTree {
         let mut ops = RealAttachOps {
             fd: Some(self.fd),
             target: target.as_fd(),
+            private_guard: None,
             attached: None,
         };
         attach_with_ops(self.recursive, *attrs, &mut ops)?;
@@ -365,6 +370,68 @@ impl DetachedTree {
     }
 }
 
+/// Returns `true` when the mount `fd` lives on carries a `shared:<group>` tag
+/// in `/proc/self/mountinfo` (so `move_mount` beneath it propagates to peers).
+///
+/// # Errors
+/// [`Error::Unsupported`] if the mount ID or `/proc/self/mountinfo` entry
+/// cannot be read; [`Error::Sys`] on syscall failure.
+pub fn is_mount_shared(fd: impl AsFd) -> Result<bool> {
+    let fd = fd.as_fd();
+    let id = match mount_id(fd) {
+        Ok(id) => id,
+        Err(Error::Unsupported { .. }) => fdinfo_mount_id(fd).ok_or(Error::Unsupported {
+            what: "mount ID for /proc/self/mountinfo shared check",
+            errno: Errno::NOSYS,
+        })?,
+        Err(e) => return Err(e),
+    };
+    let info = std::fs::read("/proc/self/mountinfo").map_err(|io_err| Error::Unsupported {
+        what: "read /proc/self/mountinfo for shared check",
+        errno: io_err
+            .raw_os_error()
+            .map_or(Errno::NOENT, Errno::from_raw_os_error),
+    })?;
+    mountinfo_bytes_is_shared(&info, id).ok_or(Error::Unsupported {
+        what: "mount entry missing from /proc/self/mountinfo",
+        errno: Errno::NOENT,
+    })
+}
+
+/// Self-binds `target` onto itself and marks the **attached** mount
+/// `MS_PRIVATE | MS_REC`, returning its pinned [`AttachedMount`].
+///
+/// Used before attaching a clone beneath a shared parent (e.g. a kubelet
+/// staging root on a systemd host where `/` is `shared:1`): because the
+/// self-bind clones only `target` itself (never any volume source) and turns
+/// private immediately after `move_mount` (no detached propagation change,
+/// compatible with Linux >= 6.16), subsequent `move_mount`s under the returned
+/// mount fd have zero peers to propagate to.
+///
+/// # Errors
+/// [`Error::Unsupported`] without the new mount API; otherwise [`Error::Sys`]
+/// (or [`Error::RollbackFailed`] if privatization and rollback both fail).
+pub fn make_private_mount(target: impl AsFd) -> Result<AttachedMount> {
+    let target = target.as_fd();
+    let tree = clone_tree(target, false)?;
+    mount::move_mount(
+        &tree.fd,
+        "",
+        target,
+        "",
+        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+    )
+    .map_err(map_mount_api_err("move_mount"))?;
+    let attached = AttachedMount {
+        fd: tree.fd,
+        private_guard: None,
+    };
+    if let Err(e) = attached.set_propagation(Propagation::RPrivate) {
+        return Err(rollback(attached, e));
+    }
+    Ok(attached)
+}
+
 /// Internal seam for [`DetachedTree::attach`] so unit tests can assert the
 /// exact kernel syscall ordering without needing `CAP_SYS_ADMIN`.
 trait AttachOps {
@@ -373,6 +440,8 @@ trait AttachOps {
     /// never call it.
     #[allow(dead_code)]
     fn set_detached_propagation(&mut self, propagation: Propagation) -> Result<()>;
+    fn target_is_shared(&mut self) -> Result<bool>;
+    fn isolate_shared_target(&mut self) -> Result<()>;
     fn move_mount(&mut self) -> Result<()>;
     fn remount_bind(&mut self, attrs: MountAttrs) -> Result<()>;
     fn set_attached_propagation(&mut self, propagation: Propagation) -> Result<()>;
@@ -386,7 +455,12 @@ fn attach_with_ops(recursive: bool, attrs: MountAttrs, ops: &mut impl AttachOps)
             errno: Errno::OPNOTSUPP,
         });
     }
-    ops.move_mount()?;
+    if attrs.propagation != Propagation::RShared && ops.target_is_shared()? {
+        ops.isolate_shared_target()?;
+    }
+    if let Err(e) = ops.move_mount() {
+        return Err(ops.rollback(e));
+    }
     if let Err(e) = ops
         .remount_bind(attrs)
         .and_then(|()| ops.set_attached_propagation(attrs.propagation))
@@ -399,6 +473,7 @@ fn attach_with_ops(recursive: bool, attrs: MountAttrs, ops: &mut impl AttachOps)
 struct RealAttachOps<'a> {
     fd: Option<OwnedFd>,
     target: BorrowedFd<'a>,
+    private_guard: Option<OwnedFd>,
     attached: Option<AttachedMount>,
 }
 
@@ -410,20 +485,40 @@ impl AttachOps for RealAttachOps<'_> {
         })
     }
 
+    fn target_is_shared(&mut self) -> Result<bool> {
+        match is_mount_shared(self.target) {
+            Ok(shared) => Ok(shared),
+            // Fail closed: if mountinfo cannot prove the target is non-shared,
+            // isolate it before attaching.
+            Err(Error::Unsupported { .. }) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn isolate_shared_target(&mut self) -> Result<()> {
+        let guard = make_private_mount(self.target)?;
+        self.private_guard = Some(guard.into_fd());
+        Ok(())
+    }
+
     fn move_mount(&mut self) -> Result<()> {
         let fd = self.fd.take().ok_or(Error::Sys {
             op: "move_mount",
             errno: Errno::BADF,
         })?;
+        let dest = self.private_guard.as_ref().map_or(self.target, AsFd::as_fd);
         mount::move_mount(
             &fd,
             "",
-            self.target,
+            dest,
             "",
             MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
         )
         .map_err(map_mount_api_err("move_mount"))?;
-        self.attached = Some(AttachedMount { fd });
+        self.attached = Some(AttachedMount {
+            fd,
+            private_guard: self.private_guard.take(),
+        });
         Ok(())
     }
 
@@ -448,10 +543,19 @@ impl AttachOps for RealAttachOps<'_> {
     }
 
     fn rollback(&mut self, cause: Error) -> Error {
-        match self.attached.take() {
-            Some(attached) => rollback(attached, cause),
-            None => cause,
+        if let Some(attached) = self.attached.take() {
+            return rollback(attached, cause);
         }
+        if let Some(guard) = self.private_guard.take() {
+            return rollback(
+                AttachedMount {
+                    fd: guard,
+                    private_guard: None,
+                },
+                cause,
+            );
+        }
+        cause
     }
 }
 
@@ -459,6 +563,9 @@ impl AttachOps for RealAttachOps<'_> {
 #[derive(Debug)]
 pub struct AttachedMount {
     fd: OwnedFd,
+    /// Optional private self-bind guard created beneath `fd` when attaching
+    /// onto a shared parent mount; detached alongside `fd` on [`Self::unmount`].
+    private_guard: Option<OwnedFd>,
 }
 
 impl AttachedMount {
@@ -495,13 +602,19 @@ impl AttachedMount {
     }
 
     /// Lazily detaches the pinned mount (`umount2(MNT_DETACH)` on its magic
-    /// link). Open fds into it stay valid until closed.
+    /// link), plus any private self-bind guard created beneath it. Open fds
+    /// into it stay valid until closed.
     ///
     /// # Errors
     /// [`Error::Sys`].
     pub fn unmount(self) -> Result<()> {
         mount::unmount(proc_fd_path(self.root()), UnmountFlags::DETACH)
-            .map_err(Error::sys("umount2(MNT_DETACH)"))
+            .map_err(Error::sys("umount2(MNT_DETACH)"))?;
+        if let Some(guard) = self.private_guard {
+            mount::unmount(proc_fd_path(guard.as_fd()), UnmountFlags::DETACH)
+                .map_err(Error::sys("umount2(MNT_DETACH) private guard"))?;
+        }
+        Ok(())
     }
 
     /// Consumes `self` without unmounting, returning the pinned fd.
@@ -635,7 +748,10 @@ pub fn mount_tmpfs(target: impl AsFd, opts: &TmpfsOptions) -> Result<TmpfsMount>
         MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
     )
     .map_err(map_mount_api_err("move_mount"))?;
-    let mount = AttachedMount { fd: mnt };
+    let mount = AttachedMount {
+        fd: mnt,
+        private_guard: None,
+    };
     if let Err(e) = mount.set_propagation(opts.attrs.propagation) {
         return Err(rollback(mount, e));
     }
@@ -666,6 +782,22 @@ fn mountinfo_bytes_has_noswap(info: &[u8], id: u64) -> bool {
                 .nth(3)
         })
         .is_some_and(|opts| opts.split(|&b| b == b',').any(|o| o == b"noswap"))
+}
+
+/// Byte-level `/proc/self/mountinfo` check: `Some(true)` if mount `id` carries
+/// a `shared:<group>` optional field (fields 6.. up to `-`), `Some(false)` if
+/// the mount is present without `shared:`, `None` if `id` is absent.
+fn mountinfo_bytes_is_shared(info: &[u8], id: u64) -> Option<bool> {
+    let id = id.to_string();
+    let line = info
+        .split(|&b| b == b'\n')
+        .find(|line| line.split(|&b| b == b' ').next() == Some(id.as_bytes()))?;
+    Some(
+        line.split(|&b| b == b' ')
+            .skip(6)
+            .take_while(|field| *field != b"-")
+            .any(|field| field.starts_with(b"shared:")),
+    )
 }
 
 /// Checks that an existing tmpfs (statted via `fstatvfs`) satisfies `want`:
@@ -761,7 +893,10 @@ impl TmpfsMount {
         )
         .map_err(Error::sys("openat(tmpfs root)"))?;
         Ok(Some(Self {
-            mount: AttachedMount { fd },
+            mount: AttachedMount {
+                fd,
+                private_guard: None,
+            },
             noswap,
         }))
     }
@@ -867,6 +1002,7 @@ mod tests {
     #[derive(Debug, Eq, PartialEq)]
     enum MockAttachOp {
         DetachedPropagation(Propagation),
+        IsolateSharedTarget,
         MoveMount,
         RemountBind,
         AttachedPropagation(Propagation),
@@ -875,8 +1011,22 @@ mod tests {
 
     struct MockAttachOps {
         log: Vec<MockAttachOp>,
+        target_shared: bool,
+        fail_move_mount: bool,
         fail_attached_prop: bool,
         fail_rollback: bool,
+    }
+
+    impl MockAttachOps {
+        fn new(target_shared: bool) -> Self {
+            Self {
+                log: Vec::new(),
+                target_shared,
+                fail_move_mount: false,
+                fail_attached_prop: false,
+                fail_rollback: false,
+            }
+        }
     }
 
     impl AttachOps for MockAttachOps {
@@ -890,9 +1040,25 @@ mod tests {
             })
         }
 
+        fn target_is_shared(&mut self) -> Result<bool> {
+            Ok(self.target_shared)
+        }
+
+        fn isolate_shared_target(&mut self) -> Result<()> {
+            self.log.push(MockAttachOp::IsolateSharedTarget);
+            Ok(())
+        }
+
         fn move_mount(&mut self) -> Result<()> {
             self.log.push(MockAttachOp::MoveMount);
-            Ok(())
+            if self.fail_move_mount {
+                Err(Error::Sys {
+                    op: "move_mount",
+                    errno: Errno::INVAL,
+                })
+            } else {
+                Ok(())
+            }
         }
 
         fn remount_bind(&mut self, _attrs: MountAttrs) -> Result<()> {
@@ -929,11 +1095,26 @@ mod tests {
         }
     }
 
-    /// Astra R3 Blocker #1 (Linux >= 6.16): `DetachedTree::attach` must never
-    /// issue a propagation change on a detached (`OPEN_TREE_CLONE`) fd; the
-    /// kernel rejects `mount(MS_PRIVATE|MS_SLAVE|MS_SHARED)` on anonymous
-    /// mount namespaces with `EINVAL`. Propagation is set strictly after
-    /// `move_mount`, with rollback on failure.
+    #[test]
+    fn mountinfo_bytes_is_shared_handles_optional_fields_and_non_utf8() {
+        const INFO: &[u8] = b"\
+10 1 0:1 / /caf\xe9\xff rw - ext4 /dev/vda1 rw\n\
+20 1 0:2 / /shared rw shared:7 - tmpfs tmpfs rw\n\
+21 1 0:3 / /slave rw master:7 - tmpfs tmpfs rw\n\
+22 1 0:4 / /both rw shared:9 master:7 - tmpfs tmpfs rw\n\
+23 1 0:5 / /shared:99 rw - tmpfs tmpfs rw\n";
+        assert_eq!(mountinfo_bytes_is_shared(INFO, 10), Some(false));
+        assert_eq!(mountinfo_bytes_is_shared(INFO, 20), Some(true));
+        assert_eq!(mountinfo_bytes_is_shared(INFO, 21), Some(false));
+        assert_eq!(mountinfo_bytes_is_shared(INFO, 22), Some(true));
+        assert_eq!(mountinfo_bytes_is_shared(INFO, 23), Some(false));
+        assert_eq!(mountinfo_bytes_is_shared(INFO, 999), None);
+    }
+
+    /// Astra R3/R4 Blocker #1 (Linux >= 6.16 + shared parent isolation):
+    /// `DetachedTree::attach` must never change propagation on a detached fd,
+    /// isolates any shared target behind a private mount BEFORE `move_mount`
+    /// for non-shared attaches, and rolls back cleanly on error.
     #[test]
     fn attach_never_changes_propagation_on_detached_fd() {
         for prop in [
@@ -942,43 +1123,65 @@ mod tests {
             Propagation::RShared,
         ] {
             for recursive in [false, true] {
-                let mut ops = MockAttachOps {
-                    log: Vec::new(),
-                    fail_attached_prop: false,
-                    fail_rollback: false,
-                };
+                let mut priv_ops = MockAttachOps::new(false);
                 let attrs = MountAttrs::hardened().with_propagation(prop);
-                attach_with_ops(recursive, attrs, &mut ops)
-                    .expect("attach must succeed on Linux >= 6.16 without detached propagation");
+                attach_with_ops(recursive, attrs, &mut priv_ops)
+                    .expect("private-target attach must succeed without detached propagation");
                 assert_eq!(
-                    ops.log,
+                    priv_ops.log,
                     vec![
                         MockAttachOp::MoveMount,
                         MockAttachOp::RemountBind,
                         MockAttachOp::AttachedPropagation(prop),
                     ],
-                    "recursive={recursive} prop={prop:?}"
+                    "private target recursive={recursive} prop={prop:?}"
+                );
+
+                let mut shared_ops = MockAttachOps::new(true);
+                attach_with_ops(recursive, attrs, &mut shared_ops)
+                    .expect("shared-target attach must isolate target before move_mount");
+                let expected = if prop == Propagation::RShared {
+                    vec![
+                        MockAttachOp::MoveMount,
+                        MockAttachOp::RemountBind,
+                        MockAttachOp::AttachedPropagation(prop),
+                    ]
+                } else {
+                    vec![
+                        MockAttachOp::IsolateSharedTarget,
+                        MockAttachOp::MoveMount,
+                        MockAttachOp::RemountBind,
+                        MockAttachOp::AttachedPropagation(prop),
+                    ]
+                };
+                assert_eq!(
+                    shared_ops.log, expected,
+                    "shared target recursive={recursive} prop={prop:?}"
                 );
             }
         }
 
-        // Recursive read-only is refused before any syscall.
-        let mut ro_ops = MockAttachOps {
-            log: Vec::new(),
-            fail_attached_prop: false,
-            fail_rollback: false,
-        };
+        let mut ro_ops = MockAttachOps::new(true);
         let err =
             attach_with_ops(true, MountAttrs::hardened().read_only(true), &mut ro_ops).unwrap_err();
         assert!(matches!(err, Error::Unsupported { .. }), "{err}");
         assert!(ro_ops.log.is_empty());
 
-        // Failure in post-attach propagation rolls back cleanly.
-        let mut rb_ops = MockAttachOps {
-            log: Vec::new(),
-            fail_attached_prop: true,
-            fail_rollback: false,
-        };
+        let mut mv_fail = MockAttachOps::new(true);
+        mv_fail.fail_move_mount = true;
+        let err = attach_with_ops(false, MountAttrs::hardened(), &mut mv_fail).unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::INVAL));
+        assert_eq!(
+            mv_fail.log,
+            vec![
+                MockAttachOp::IsolateSharedTarget,
+                MockAttachOp::MoveMount,
+                MockAttachOp::Rollback,
+            ]
+        );
+
+        let mut rb_ops = MockAttachOps::new(false);
+        rb_ops.fail_attached_prop = true;
         let err = attach_with_ops(false, MountAttrs::hardened(), &mut rb_ops).unwrap_err();
         assert_eq!(err.errno(), Some(Errno::PERM));
         assert_eq!(
@@ -991,12 +1194,9 @@ mod tests {
             ]
         );
 
-        // Rollback failure surfaces Error::RollbackFailed.
-        let mut rb_fail = MockAttachOps {
-            log: Vec::new(),
-            fail_attached_prop: true,
-            fail_rollback: true,
-        };
+        let mut rb_fail = MockAttachOps::new(false);
+        rb_fail.fail_attached_prop = true;
+        rb_fail.fail_rollback = true;
         let err = attach_with_ops(false, MountAttrs::hardened(), &mut rb_fail).unwrap_err();
         assert!(matches!(err, Error::RollbackFailed { .. }), "{err}");
     }
