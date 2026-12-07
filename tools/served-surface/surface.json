@@ -1964,13 +1964,6 @@
     }
   },
   "missing": [
-    "admissionregistration.k8s.io/v1/mutatingadmissionpolicies",
-    "admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings",
-    "admissionregistration.k8s.io/v1/mutatingwebhookconfigurations",
-    "admissionregistration.k8s.io/v1/validatingadmissionpolicies",
-    "admissionregistration.k8s.io/v1/validatingadmissionpolicies/status",
-    "admissionregistration.k8s.io/v1/validatingadmissionpolicybindings",
-    "admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
     "autoscaling/v2/horizontalpodautoscalers",
     "autoscaling/v2/horizontalpodautoscalers/status",
     "batch/v1/cronjobs",
@@ -1985,7 +1978,6 @@
     "resource.k8s.io/v1/devicetaintrules",
     "resource.k8s.io/v1/devicetaintrules/status",
     "storagemigration.k8s.io/v1/storageversionmigrations",
-    "storagemigration.k8s.io/v1/storageversionmigrations/status",
-    "v1/pods/resize"
+    "storagemigration.k8s.io/v1/storageversionmigrations/status"
   ]
 }
