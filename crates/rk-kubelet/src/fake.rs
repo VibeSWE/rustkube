@@ -1623,20 +1623,72 @@ impl FakeRuntime {
     /// Models `rustkube-rt`'s netns pins under `root`:
     /// [`PodRuntime::sandbox_netns`] is `<root>/<uid>/net`, a (non-
     /// `hostNetwork`) `create_sandbox` creates that pin as an empty regular
-    /// file — exactly what a pin whose `nsfs` bind mount is gone looks like
-    /// (unprivileged tests cannot mount `nsfs`) — and `stop_sandbox` /
+    /// file BEFORE the sandbox is published — exactly what a DETACHED pin
+    /// (its `nsfs` bind mount gone) looks like; unprivileged tests cannot
+    /// mount `nsfs` — and `stop_sandbox` /
     /// `remove_sandbox` / `release_pod_offline` unpin it (unlink), like
     /// `rustkube-rt`'s `unpin_sandbox`.
     pub fn pin_netns_under(&self, root: PathBuf) {
         lock(&self.inner.state).netns_root = Some(root);
     }
 
-    fn netns_pin(st: &RtState, pod_uid: &str) -> Option<PathBuf> {
-        st.netns_root.as_ref().map(|r| r.join(pod_uid).join("net"))
+    /// The pin of `pod_uid` under [`Self::pin_netns_under`]'s root (`Ok(None)`
+    /// without one). `Err` unless `pod_uid` is exactly ONE normal path
+    /// component (no `/`, `.`, `..`, NUL or empty): no filesystem operation
+    /// ever reaches outside `<root>/<uid>/`.
+    fn netns_pin(st: &RtState, pod_uid: &str) -> Result<Option<PathBuf>> {
+        let Some(root) = &st.netns_root else {
+            return Ok(None);
+        };
+        let mut comps = std::path::Path::new(pod_uid).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(c)), None)
+                if c == std::ffi::OsStr::new(pod_uid) && !pod_uid.contains('\0') =>
+            {
+                Ok(Some(root.join(pod_uid).join("net")))
+            }
+            _ => Err(err(
+                ErrorKind::Invalid,
+                format!("pod uid {pod_uid:?} is not a single path component"),
+            )),
+        }
+    }
+
+    /// Creates the (non-`hostNetwork`) sandbox's pin: an exclusively created
+    /// empty regular file; an already existing REGULAR file (a sandbox
+    /// re-created over its pin) is kept, anything else (a planted symlink)
+    /// fails.
+    fn pin_netns(st: &RtState, cfg: &SandboxConfig) -> Result<()> {
+        if cfg.host_network {
+            return Ok(());
+        }
+        let Some(pin) = Self::netns_pin(st, &cfg.pod_uid)? else {
+            return Ok(());
+        };
+        pin.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&pin)
+                {
+                    Ok(_) => Ok(()),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::AlreadyExists
+                            && std::fs::symlink_metadata(&pin)
+                                .is_ok_and(|m| m.file_type().is_file()) =>
+                    {
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            })
+            .map_err(|e| rt_err(format!("pin netns {}: {e}", pin.display())))
     }
 
     fn unpin_netns(st: &RtState, pod_uid: &str) {
-        if let Some(pin) = Self::netns_pin(st, pod_uid) {
+        if let Ok(Some(pin)) = Self::netns_pin(st, pod_uid) {
             let _gone = std::fs::remove_file(pin).is_err();
         }
     }
@@ -2211,19 +2263,15 @@ impl PodRuntime for FakeRuntime {
                     cfg.pod_uid
                 ),
             ))
+        } else if let Err(e) = Self::pin_netns(&st, cfg) {
+            // Never published: no sandbox without its pin.
+            Err(e)
         } else {
             st.sandboxes
                 .entry(cfg.pod_uid.clone())
                 .and_modify(|s| s.1 = true)
                 .or_insert_with(|| (cfg.clone(), true, now, Some(cfg.runtime_handler.clone())));
-            match Self::netns_pin(&st, &cfg.pod_uid) {
-                Some(pin) if !cfg.host_network => pin
-                    .parent()
-                    .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|()| std::fs::write(&pin, b""))
-                    .map_err(|e| rt_err(format!("pin netns {}: {e}", pin.display()))),
-                _ => Ok(()),
-            }
+            Ok(())
         };
         drop(st);
         ready(out)
@@ -2962,15 +3010,18 @@ impl PodRuntime for FakeRuntime {
         Some(rx)
     }
 
-    /// `<root>/<uid>/net` under [`FakeRuntime::pin_netns_under`]; else the
-    /// `rustkube-rt` default layout.
+    /// `<root>/<uid>/net` under [`FakeRuntime::pin_netns_under`] (empty —
+    /// refused by `ADD` — for a uid that is not one path component); else
+    /// the `rustkube-rt` default layout.
     fn sandbox_netns(&self, pod_uid: &str) -> PathBuf {
-        Self::netns_pin(&lock(&self.inner.state), pod_uid).unwrap_or_else(|| {
-            PathBuf::from(crate::runtime::DEFAULT_RUN_DIR)
+        match Self::netns_pin(&lock(&self.inner.state), pod_uid) {
+            Ok(Some(pin)) => pin,
+            Ok(None) => PathBuf::from(crate::runtime::DEFAULT_RUN_DIR)
                 .join("sandboxes")
                 .join(pod_uid)
-                .join("net")
-        })
+                .join("net"),
+            Err(_) => PathBuf::new(),
+        }
     }
 }
 

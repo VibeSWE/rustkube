@@ -2,20 +2,22 @@
 //! test binary): a sandbox netns pin whose `nsfs` bind mount is already
 //! gone — only the empty mountpoint FILE left (`tmpfs`, `0x01021994`) —
 //! must never wedge pod teardown. Stock plugins (`ptp`'s `ns.GetNS`) reject
-//! such a `CNI_NETNS` with "unknown FS magic"; `rk-cni` then retries that
-//! plugin's `DEL` once without `CNI_NETNS`, so IPAM is released, the CNI
+//! such a `CNI_NETNS` with "unknown FS magic" on every retry; `rk-cni`
+//! classifies the pin ONCE before the `DEL` chain and omits `CNI_NETNS`
+//! for a detached pin, so each plugin runs once, IPAM is released, the CNI
 //! journal record retired, and the sandbox stopped (pin unlinked) — for a
 //! terminal `restartPolicy: Never` pod (`Failed` / `Succeeded`), its API
 //! deletion, and the owned-runtime shutdown teardown (online and offline).
 //!
-//! [`FakeRuntime::pin_netns_under`] makes every pin a regular file: exactly
-//! the dead-pin state (unprivileged tests cannot mount `nsfs`).
+//! `FakeRuntime::pin_netns_under` makes every pin a regular file: exactly
+//! the detached-pin state (unprivileged tests cannot mount `nsfs`).
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
 use rk_kubelet::fake::{ContainerScript, FakeApiServer};
+use rk_kubelet::runtime::{PodRuntime as _, SandboxConfig};
 
 use crate::harness::{NS, container, pod, wait_until};
 use crate::regressions_r5::api_ready;
@@ -45,7 +47,7 @@ ADD)
 DEL)
   rm -f "{lease}"
   if [ -n "$CNI_NETNS" ]; then
-    magic=$(stat -f -c %t "$CNI_NETNS" 2>/dev/null) || magic=missing
+    magic=$(stat -L -f -c %t "$CNI_NETNS" 2>/dev/null) || magic=missing
     case "$magic" in
       6e736673|9fa0|missing) ;;
       *) echo "{{\"cniVersion\":\"1.1.0\",\"code\":999,\"msg\":\"unknown FS magic on $CNI_NETNS: $magic\"}}"; exit 1 ;;
@@ -88,18 +90,17 @@ fn phase(api: &FakeApiServer) -> String {
         .unwrap_or_default()
 }
 
-/// The network of `uid` was released through the dead pin exactly once:
-/// the first `DEL` carried the pin and was retried WITHOUT `CNI_NETNS`;
-/// every later (idempotent) `DEL` — the pin is unlinked by then — omits
-/// it too. The lease and the committed journal record are gone, the
-/// sandbox was stopped (pin unlinked) and no teardown error was recorded.
+/// The network of `uid` was released although its pin was detached: no
+/// `DEL` ever carried the detached pin (omitted up front — the plugin's
+/// "unknown FS magic" never happened); later idempotent `DEL`s (the pin
+/// is unlinked by then) omit it too. The lease and the committed journal
+/// record are gone, the sandbox was stopped (pin unlinked) and no
+/// teardown error was recorded.
 fn assert_released_through_dead_pin(fx: &CniFixture, uid: &str) {
     let dels = dels(fx);
-    let shown = format!("DEL|{}", pin(fx, uid).display());
-    assert_eq!(dels.first(), Some(&shown), "{dels:?}");
     assert!(
-        dels.len() >= 2 && dels.iter().skip(1).all(|l| l == "DEL|<unset>"),
-        "the dead pin is passed once, then DEL runs without CNI_NETNS: {dels:?}"
+        !dels.is_empty() && dels.iter().all(|l| l == "DEL|<unset>"),
+        "every DEL omits the detached pin: {dels:?}"
     );
     assert!(!lease(fx).exists(), "IPAM lease released");
     assert!(
@@ -216,4 +217,52 @@ async fn owned_runtime_shutdown_teardown_succeeds_with_a_dead_netns_pin() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_shutdown_teardown_succeeds_with_a_dead_netns_pin() {
     shutdown_teardown_of_a_running_pod("dead-pin-offline", true).await;
+}
+
+/// The fake's pins never reach outside their root: a pod uid that is not
+/// exactly one normal path component is refused by `create_sandbox`, the
+/// sandbox is NOT published, nothing is created, and its `sandbox_netns`
+/// is empty (refused by `ADD`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fake_netns_pins_refuse_uids_that_are_not_one_path_component() {
+    let fx = dead_pin_fixture("dead-pin-uid");
+    for bad in [
+        "../escape",
+        "a/b",
+        "..",
+        ".",
+        "",
+        "/abs",
+        "nul\0uid",
+        "trail/",
+    ] {
+        let res = fx
+            .rt
+            .create_sandbox(&SandboxConfig {
+                pod_uid: bad.to_owned(),
+                name: "web".to_owned(),
+                namespace: NS.to_owned(),
+                ..SandboxConfig::default()
+            })
+            .await;
+        assert!(res.is_err(), "uid {bad:?} refused");
+        assert!(
+            fx.rt.sandbox_uids().iter().all(|u| u != bad),
+            "uid {bad:?} never published"
+        );
+        assert_eq!(fx.rt.sandbox_netns(bad), PathBuf::new(), "{bad:?}");
+    }
+    assert!(!fx.dir.join("escape").exists(), "nothing created outside");
+    assert!(!fx.dir.join("sandboxes").exists(), "nothing created inside");
+    fx.rt
+        .create_sandbox(&SandboxConfig {
+            pod_uid: "good-uid".to_owned(),
+            name: "web".to_owned(),
+            namespace: NS.to_owned(),
+            ..SandboxConfig::default()
+        })
+        .await
+        .expect("a one-component uid is pinned");
+    assert!(pin(&fx, "good-uid").is_file(), "pin created");
+    assert_eq!(fx.rt.sandbox_uids(), vec!["good-uid".to_owned()]);
 }

@@ -172,23 +172,52 @@ pub const NSFS_MAGIC: u64 = 0x6e73_6673;
 /// `statfs` reports as `procfs`.
 pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
-/// `true` only when `statfs(path)` succeeds AND proves `path` names no
-/// namespace — neither [`NSFS_MAGIC`] nor [`PROC_SUPER_MAGIC`]: e.g. a dead
-/// netns pin, the empty mountpoint file left on `tmpfs` (`0x01021994`) once
-/// its `nsfs` bind mount was detached. This is exactly the check stock
-/// plugins run (`ns.GetNS`: "unknown FS magic"), so such a path can never
-/// succeed as `CNI_NETNS`.
-///
-/// `false` for a namespace, a missing path, or any `statfs` error (an
-/// unprovable state is never guessed to be dead).
+/// How a `DEL` hands a netns path to plugins as `CNI_NETNS`, decided ONCE,
+/// before the reverse chain runs ([`classify_del_netns`]): every plugin is
+/// then invoked at most once per chain attempt with the same decision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DelNetns {
+    /// `statfs` (which follows symlinks, so a live `/proc/<pid>/ns/net`
+    /// reports `nsfs`) says [`NSFS_MAGIC`] or [`PROC_SUPER_MAGIC`]: a live
+    /// namespace — passed.
+    Namespace,
+    /// `statfs` failed for any reason other than a missing path (e.g.
+    /// `EACCES`, `ELOOP`): the state is unprovable, so the path is passed
+    /// and the plugin reports the real problem — never masked as "gone".
+    Unprovable,
+    /// Empty path, or `statfs` answered `ENOENT` / `ENOTDIR`: the namespace
+    /// is gone — omitted (CNI: `DEL` still releases IPAM / host state).
+    Missing,
+    /// `statfs` succeeded and PROVES the path names no namespace: a
+    /// detached pin, the empty mountpoint file an `nsfs` bind mount leaves
+    /// behind (e.g. on `tmpfs`, `0x01021994`). Every stock plugin
+    /// (`ns.GetNS`: "unknown FS magic") would reject it on every retry —
+    /// omitted, exactly like a missing path.
+    Detached,
+}
+
+impl DelNetns {
+    /// Whether `DEL` passes the path as `CNI_NETNS`.
+    #[must_use]
+    pub const fn passes(self) -> bool {
+        matches!(self, Self::Namespace | Self::Unprovable)
+    }
+}
+
+/// Classifies `path` for `DEL` ([`DelNetns`]). Read-only (`statfs`): never
+/// opens, creates or modifies anything at `path`.
 #[must_use]
-pub fn netns_is_proven_dead(path: &Path) -> bool {
+pub fn classify_del_netns(path: &Path) -> DelNetns {
     if path.as_os_str().is_empty() {
-        return false;
+        return DelNetns::Missing;
     }
     match rustix::fs::statfs(path) {
-        Ok(st) => !matches!(u64::try_from(st.f_type), Ok(NSFS_MAGIC | PROC_SUPER_MAGIC)),
-        Err(_) => false,
+        Ok(st) => match u64::try_from(st.f_type) {
+            Ok(NSFS_MAGIC | PROC_SUPER_MAGIC) => DelNetns::Namespace,
+            _ => DelNetns::Detached,
+        },
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => DelNetns::Missing,
+        Err(_) => DelNetns::Unprovable,
     }
 }
 
@@ -255,24 +284,76 @@ fn validate_netns_name(name: &str) -> Result<(), CniError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
 
-    /// Only a path `statfs` PROVES is no namespace is "dead": a plain file
-    /// (a dead pin's empty mountpoint) is; a live `nsfs` / `procfs`
-    /// namespace path, a missing path and the empty path never are.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// A fresh directory this test exclusively created (`create_dir`, never
+    /// reusing an existing path), so nothing below follows a planted link.
+    fn exclusive_dir() -> PathBuf {
+        loop {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let p = std::env::temp_dir().join(format!(
+                "rk-cni-netns-{}-{nanos}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&p) {
+                Ok(()) => return p,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("create {}: {e}", p.display()),
+            }
+        }
+    }
+
+    /// Live namespaces pass, missing paths and detached pins are omitted,
+    /// and an unprovable lookup (`EACCES`) is passed — never guessed gone.
     #[test]
-    fn netns_is_proven_dead_only_for_a_proven_non_namespace() {
-        let dir = std::env::temp_dir().join(format!("rk-cni-dead-pin-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("mkdir");
+    fn classify_del_netns_distinguishes_live_missing_detached_and_unprovable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = exclusive_dir();
         let pin = dir.join("net");
-        fs::write(&pin, b"").expect("pin file");
-        assert!(netns_is_proven_dead(&pin), "unmounted pin file");
-        assert!(
-            !netns_is_proven_dead(Path::new("/proc/self/ns/net")),
-            "a live namespace"
+        drop(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&pin)
+                .expect("pin file"),
         );
-        assert!(!netns_is_proven_dead(&dir.join("missing")), "missing path");
-        assert!(!netns_is_proven_dead(Path::new("")), "empty path");
-        let _gone = fs::remove_dir_all(&dir).is_err();
+        assert_eq!(classify_del_netns(&pin), DelNetns::Detached);
+        assert_eq!(
+            classify_del_netns(Path::new("/proc/self/ns/net")),
+            DelNetns::Namespace
+        );
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("/proc/self/ns/net", &link).expect("symlink");
+        assert_eq!(classify_del_netns(&link), DelNetns::Namespace);
+        assert_eq!(classify_del_netns(&dir.join("missing")), DelNetns::Missing);
+        assert_eq!(classify_del_netns(&pin.join("below")), DelNetns::Missing);
+        assert_eq!(classify_del_netns(Path::new("")), DelNetns::Missing);
+        assert!(DelNetns::Namespace.passes() && DelNetns::Unprovable.passes());
+        assert!(!DelNetns::Missing.passes() && !DelNetns::Detached.passes());
+
+        let locked = dir.join("locked");
+        fs::create_dir(&locked).expect("mkdir locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
+        // CAP_DAC_OVERRIDE (a root test run) can still search it: then
+        // there is no permission error to observe.
+        if fs::read_dir(&locked).is_err() {
+            assert_eq!(
+                classify_del_netns(&locked.join("net")),
+                DelNetns::Unprovable,
+                "EACCES is never mistaken for a missing path"
+            );
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("chmod back");
+        fs::remove_dir(&locked).expect("rmdir locked");
+        fs::remove_file(&link).expect("rm link");
+        fs::remove_file(&pin).expect("rm pin");
+        fs::remove_dir(&dir).expect("rmdir");
     }
 }

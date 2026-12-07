@@ -24,7 +24,7 @@ use crate::mtu::{
     apply_plugin_config_mtu, apply_pod_route_mtu_clamp, resolve_mtu_plan,
     validate_network_for_underlay_with_flannel_conf,
 };
-use crate::netns::{DEFAULT_NETNS_DIR, NetnsManager, netns_is_proven_dead};
+use crate::netns::{DEFAULT_NETNS_DIR, NetnsManager, classify_del_netns};
 use crate::types::{Attachment, CniCommand, CniResult, CniVersion, ValidAttachment, VersionInfo};
 
 /// Default CNI configuration directory.
@@ -428,11 +428,10 @@ impl CniRuntime {
     /// Detach a sandbox from `config` by executing the plugin chain in **strict
     /// reverse order** (`N-1` down to `0`), persisting a durable `.deleting` intent
     /// before teardown and replaying saved journaled `config_list`, `prevResult`,
-    /// `pod_args`, `runtime_config`, and `netns` (omitting `CNI_NETNS` if the
-    /// netns path no longer exists). A plugin that rejects a `CNI_NETNS` which
-    /// `statfs` proves is no namespace (a dead pin: the empty mountpoint file
-    /// of a detached `nsfs` bind mount, [`crate::netns_is_proven_dead`]) is
-    /// retried once without it, so IPAM is still released.
+    /// `pod_args`, `runtime_config`, and `netns` (omitting `CNI_NETNS` when the
+    /// netns path is missing or a detached pin — the empty mountpoint file of
+    /// a gone `nsfs` bind mount — as decided once per attempt by
+    /// [`crate::classify_del_netns`]; a live or unprovable path is passed).
     ///
     /// Normal `DEL` stops on the first plugin error, retaining journal records so
     /// retries or [`Self::recover_pending`] can complete teardown cleanly.
@@ -1031,19 +1030,23 @@ impl CniRuntime {
         }
         let max_idx = from_idx.min(config.plugins.len() - 1);
 
-        // For DEL, omit `CNI_NETNS` when the path is empty OR no longer exists on disk
-        // so plugins (like `bridge` / `host-local`) tear down IPAM cleanly after netns removal.
-        let netns_opt = if !attachment.netns.as_os_str().is_empty() && attachment.netns.exists() {
-            Some(attachment.netns.to_string_lossy().into_owned())
-        } else {
-            None
-        };
+        // Decided ONCE, before the chain (each plugin runs at most once per
+        // attempt; CNI: the reverse chain halts on its first error): a live
+        // namespace (or an unprovable lookup, e.g. `EACCES`) is passed; an
+        // empty / missing path (`ENOENT` / `ENOTDIR`) or a DETACHED pin —
+        // the empty mountpoint file of a gone `nsfs` bind mount, which every
+        // stock plugin rejects ("unknown FS magic") on every retry — is
+        // omitted, so plugins (`ptp` / `bridge` / `host-local`) still release
+        // IPAM and host-side state for a namespace that no longer exists.
+        let netns_opt = classify_del_netns(&attachment.netns)
+            .passes()
+            .then(|| attachment.netns.to_string_lossy().into_owned());
 
         let mut first_err: Option<CniError> = None;
 
         // Strict reverse order: max_idx down to 0!
         for (idx, plugin) in config.plugins[..=max_idx].iter().enumerate().rev() {
-            let run = |netns: Option<&str>| -> Result<(), CniError> {
+            let step_res = (|| {
                 let stdin_bytes = config.build_plugin_stdin(
                     plugin,
                     prev_result,
@@ -1053,35 +1056,14 @@ impl CniRuntime {
                 let env = ExecEnv {
                     command: CniCommand::Del,
                     container_id: Some(&attachment.container_id),
-                    netns,
+                    netns: netns_opt.as_deref(),
                     ifname: Some(&attachment.ifname),
                     cni_args: Some(cni_args),
                 };
                 self.executor
                     .exec(&plugin.plugin_type, &env, &stdin_bytes)?;
                 Ok(())
-            };
-            // A dead netns pin (its `nsfs` bind mount already detached, only
-            // the empty mountpoint file left — e.g. on `tmpfs`) still
-            // "exists", but names no namespace: every reference plugin
-            // (`ns.GetNS`) fails `DEL` with "unknown FS magic", forever. Only
-            // when the plugin itself rejected the call (`PluginFailed`) AND
-            // `statfs` PROVES the path is not a namespace is that plugin's
-            // `DEL` retried once without `CNI_NETNS` (CNI spec: `DEL` of a
-            // gone namespace still releases IPAM / host-side state). A live
-            // (or unprovable) namespace, a timeout or a missing plugin never
-            // retries: its error is the real one. `ADD` / `CHECK` never get
-            // here (they always require a namespace).
-            let step_res = match run(netns_opt.as_deref()) {
-                Err(e)
-                    if matches!(e.kind(), CniErrorKind::PluginFailed(_))
-                        && netns_opt.is_some()
-                        && netns_is_proven_dead(&attachment.netns) =>
-                {
-                    run(None)
-                }
-                other => other,
-            };
+            })();
 
             match step_res {
                 Ok(()) => {
