@@ -1476,11 +1476,61 @@ pub fn open_pod_pid_ns_and_proc(dir: &Path) -> io::Result<(OwnedFd, OwnedFd)> {
             ),
         )
     })?;
+    // Astra R2 P1-4: never join a pod PID namespace whose PID 1 is not
+    // mount-confined (a pre-upgrade reaper in the host mount namespace).
+    check_reaper_mount_ns(tree.as_fd())?;
     step(
         "shared pid: make detached /proc private",
         sys::mount_setattr_attrs(tree.as_fd(), 0, sys::MS_PRIVATE, true),
     )?;
     Ok((pid_ns, tree))
+}
+
+/// Astra R2 P1-4: the pod reaper (`<proc>/1`, `proc_root` a procfs root of
+/// the pod PID namespace) must run in its own private mount namespace
+/// ([`confine_pidns_init`]), never the caller's: a reaper still sharing the
+/// rt / launcher mount namespace (one spawned before the confinement
+/// existed) would hand a container with `CAP_SYS_ADMIN` + `CAP_SYS_PTRACE`
+/// the host mounts through `/proc/1/ns/mnt` / `/proc/1/root`. Returns the
+/// reaper's mount-namespace identity.
+///
+/// # Errors
+/// The reaper shares the caller's mount namespace, or an open failure.
+fn check_reaper_mount_ns(proc_root: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
+    use rustix::fs::{Mode, OFlags};
+    let mnt = step(
+        "shared pid: <sandbox>/proc/1/ns/mnt",
+        rustix::fs::openat(
+            proc_root,
+            "1/ns/mnt",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ),
+    )?;
+    let own = rustix::fs::open(
+        "/proc/self/ns/mnt",
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let ident = fd_ident(mnt.as_fd())?;
+    if ident == fd_ident(own.as_fd())? {
+        return Err(bad(
+            "shared pid: the pod reaper shares the caller's mount namespace \
+             (unconfined / pre-upgrade reaper)",
+        ));
+    }
+    Ok(ident)
+}
+
+/// Astra R2 P1-3: the `NSpid:` line of a `/proc/<pid>/status` names the
+/// task's pid in each nested PID namespace, outermost first; `true` when the
+/// innermost one is `1` (the task is PID 1 of its own PID namespace).
+fn nspid_innermost_is_init(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("NSpid:"))
+        .and_then(|v| v.split_whitespace().last())
+        == Some("1")
 }
 
 /// Opens the sandbox's user-namespace pin (`<sandbox>/user`) beneath the
@@ -1564,8 +1614,15 @@ pub fn check_pid_ns_owner(sb: BorrowedFd<'_>, pid_ns: BorrowedFd<'_>) -> io::Res
 /// * `<dir>/proc` is a procfs root (`PROC_SUPER_MAGIC`) whose `1/ns/pid` is
 ///   **that** namespace — i.e. its PID 1 (the reaper) is alive (a dead
 ///   reaper leaves no `1`);
+/// * that PID 1 runs in its own mount namespace, not the caller's
+///   ([`check_reaper_mount_ns`], Astra R2 P1-4 — a pre-upgrade unconfined
+///   reaper reports NotReady and is recreated);
 /// * with `leaf`: the reaper leaf holds exactly one process, and that
-///   process (host `/proc/<pid>/ns/pid`) lives in the pinned namespace.
+///   process IS `<dir>/proc/1` (Astra R2 P1-3): its host
+///   `/proc/<pid>/ns/pid` is the pinned namespace, its innermost `NSpid` is
+///   `1` (PID 1 of that namespace is unique) and its mount namespace is
+///   `<dir>/proc/1`'s — all read through one `/proc/<pid>` directory fd, so
+///   a reused pid can never be mistaken for it.
 ///
 /// # Errors
 /// The first failed check.
@@ -1604,6 +1661,7 @@ pub fn verify_pod_pid_ns(dir: &Path, leaf: Option<&Path>) -> io::Result<()> {
             "shared pid: <sandbox>/proc is not the pinned namespace's procfs",
         ));
     }
+    let reaper_mnt = check_reaper_mount_ns(proc_dir.as_fd())?;
     if let Some(leaf) = leaf {
         let procs = std::fs::read_to_string(leaf.join("cgroup.procs"))?;
         let mut pids = procs.split_whitespace();
@@ -1615,14 +1673,29 @@ pub fn verify_pod_pid_ns(dir: &Path, leaf: Option<&Path>) -> io::Result<()> {
         let pid: u32 = pid
             .parse()
             .map_err(|_| bad("shared pid: malformed reaper leaf cgroup.procs"))?;
-        let reaper_ns = rustix::fs::open(
-            format!("/proc/{pid}/ns/pid"),
-            OFlags::RDONLY | OFlags::CLOEXEC,
+        let pdir = rustix::fs::open(
+            format!("/proc/{pid}"),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
-        if fd_ident(reaper_ns.as_fd())? != ns {
+        let at = |name: &str| {
+            rustix::fs::openat(&pdir, name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+        };
+        if fd_ident(at("ns/pid")?.as_fd())? != ns {
             return Err(bad(
                 "shared pid: the reaper leaf's process is not in the pod namespace",
+            ));
+        }
+        let mut status = String::new();
+        std::io::Read::read_to_string(&mut std::fs::File::from(at("status")?), &mut status)?;
+        if !nspid_innermost_is_init(&status) {
+            return Err(bad(
+                "shared pid: the reaper leaf's process is not PID 1 of the pod namespace",
+            ));
+        }
+        if fd_ident(at("ns/mnt")?.as_fd())? != reaper_mnt {
+            return Err(bad(
+                "shared pid: the reaper leaf's process is not <sandbox>/proc/1",
             ));
         }
     }
@@ -6873,7 +6946,7 @@ pub fn pin_pod_pid_ns(dir: &Path, leaf: Option<&Path>, userns: bool) -> io::Resu
             rustix::net::SocketFlags::CLOEXEC,
             None,
         )?;
-        let reaper = match user_pin {
+        let mut reaper = match user_pin {
             None => spawn_reaper_direct(theirs)?,
             Some(user) => spawn_reaper_in_userns(user, theirs)?,
         };
@@ -6888,6 +6961,16 @@ pub fn pin_pod_pid_ns(dir: &Path, leaf: Option<&Path>, userns: bool) -> io::Resu
                     )?;
                 }
             }
+            // Astra R2 P1-5: `raw_pid` was still the reaper while placed
+            // (its parent — this launcher or the waiting `pidns-stage` —
+            // has not reaped it); prove it is still alive, and only then
+            // let the stage go.
+            if wait_readable(Some(pidfd.as_fd()), 0) {
+                return Err(io::Error::other(
+                    "pidns-init exited before its cgroup placement was verified",
+                ));
+            }
+            ReaperStage::release(&mut reaper.stage)?;
             if !wait_readable(Some(ours.as_fd()), INIT_STATUS_TIMEOUT_SECS * 1000) {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -6976,14 +7059,17 @@ pub fn pin_pod_pid_ns(dir: &Path, leaf: Option<&Path>, userns: bool) -> io::Resu
                 ),
             )?;
             drop((target, proc_tree));
-            // Re-verified through the pinned sandbox dir, as every container
-            // launcher will open it.
-            drop(open_pod_pid_ns_and_proc(dir)?);
             let _ = rustix::io::write(&ours, b"D")?;
             recv_sync_byte(ours.as_fd(), b'R', "pidns-init confinement")?;
             if wait_readable(Some(pidfd.as_fd()), 0) {
                 return Err(io::Error::other("pidns-init exited after confinement"));
             }
+            // Re-verified through the pinned sandbox dir, as every container
+            // launcher will open it — after the confinement, since the join
+            // check requires the reaper's private mount namespace (Astra R2
+            // P1-4) — and, with a leaf, exactly as readiness will (P1-3).
+            drop(open_pod_pid_ns_and_proc(dir)?);
+            verify_pod_pid_ns(dir, leaf.as_ref().map(|l| l.leaf.as_path()))?;
             Ok(())
         })();
         match r {
@@ -7014,18 +7100,62 @@ struct Reaper {
     /// pidfd of the reaper (never a reused pid).
     pidfd: OwnedFd,
     /// Our own child (host-user-namespace sandbox); `None` when the
-    /// `pidns-stage` spawned it (that stage already exited: the reaper was
-    /// reparented to the anchor, which reaps it).
+    /// `pidns-stage` spawned it.
     child: Option<Child>,
+    /// Astra R2 P1-5: the `pidns-stage` that spawned the reaper (userns
+    /// path), still alive as the reaper's parent — so the reaper's pid can
+    /// never be reaped and reused — until [`ReaperStage::release`] acks
+    /// that the launcher placed it in its cgroup leaf and found its pidfd
+    /// still alive. Only then does the stage exit (the reaper reparents to
+    /// the anchor, which reaps it).
+    stage: Option<ReaperStage>,
+}
+
+/// A live `pidns-stage` waiting for the launcher's placement ack.
+struct ReaperStage {
+    child: Child,
+    /// The stage's `report` socket (its stdout): the ack (`A`) goes here;
+    /// EOF tells the stage to kill + reap the reaper and exit.
+    report: OwnedFd,
+}
+
+impl ReaperStage {
+    /// Releases a waiting `pidns-stage` (`None`: the direct path, no-op):
+    /// sends the placement ack and reaps the stage, which must exit
+    /// cleanly. Call only once the reaper's `cgroup.procs` placement is
+    /// written and its pidfd re-checked alive (Astra R2 P1-5).
+    ///
+    /// # Errors
+    /// Ack write failure or a stage that failed.
+    fn release(slot: &mut Option<Self>) -> io::Result<()> {
+        let Some(mut st) = slot.take() else {
+            return Ok(());
+        };
+        let sent = rustix::io::write(&st.report, b"A");
+        drop(st.report);
+        let status = st.child.wait()?;
+        sent?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "pidns-stage exited with {status} after the placement ack"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Reaper {
     /// `SIGKILL`s the reaper (its whole namespace dies with it) and, when it
-    /// is our child, reaps it; returns `err`.
+    /// is our child, reaps it (a still-waiting stage reaps it instead: EOF
+    /// on its `report` socket); returns `err`.
     fn kill(mut self, err: io::Error) -> io::Error {
         let _ = rustix::process::pidfd_send_signal(&self.pidfd, rustix::process::Signal::KILL);
         if let Some(c) = self.child.as_mut() {
             let _ = c.wait();
+        }
+        if let Some(mut st) = self.stage.take() {
+            drop(st.report);
+            let _ = st.child.wait();
         }
         err
     }
@@ -7050,6 +7180,7 @@ fn spawn_reaper_direct(control: OwnedFd) -> io::Result<Reaper> {
             pid: pid.as_raw_nonzero().get(),
             pidfd,
             child: Some(child),
+            stage: None,
         }),
         Err(e) => Err(kill_child(&mut child, e.into())),
     }
@@ -7101,33 +7232,39 @@ fn spawn_reaper_in_userns(user: OwnedFd, control: OwnedFd) -> io::Result<Reaper>
             ),
         ));
     }
-    let rec = recv_launcher_record(report.as_fd());
-    let st = stage.wait();
-    let pidfd = match rec? {
-        Some(LauncherRecord::Msg(m, mut fds)) if m.op == Op::Launched && fds.count() == 1 => fds
-            .take1()
-            .ok_or_else(|| bad("pidns-stage: reaper pidfd missing"))?,
-        Some(LauncherRecord::Error(msg)) => {
-            return Err(io::Error::other(format!("pidns-stage: {msg}")));
+    // Astra R2 P1-5: the stage is NOT reaped here — it stays the reaper's
+    // parent (so the reaper's pid stays pinned even if it dies) until
+    // `pin_pod_pid_ns` placed it in its leaf and acks.
+    let pidfd = match recv_launcher_record(report.as_fd()) {
+        Ok(Some(LauncherRecord::Msg(m, mut fds))) if m.op == Op::Launched && fds.count() == 1 => {
+            fds.take1()
         }
-        _ => {
-            return Err(io::Error::other(format!(
-                "pidns-stage did not report the reaper (exit {st:?})"
-            )));
+        Ok(Some(LauncherRecord::Error(msg))) => {
+            return Err(kill_child(
+                &mut stage,
+                io::Error::other(format!("pidns-stage: {msg}")),
+            ));
         }
+        Ok(_) => None,
+        Err(e) => return Err(kill_child(&mut stage, e)),
+    };
+    let Some(pidfd) = pidfd else {
+        return Err(kill_child(
+            &mut stage,
+            bad("pidns-stage did not report the reaper pidfd"),
+        ));
     };
     let reaper = Reaper {
         pid: 0,
         pidfd,
         child: None,
+        stage: Some(ReaperStage {
+            child: stage,
+            report,
+        }),
     };
-    let pid = match pidfd_pid(reaper.pidfd.as_fd()) {
-        Ok(pid) => pid,
-        Err(e) => return Err(reaper.kill(e)),
-    };
-    match st {
-        Ok(s) if s.success() => Ok(Reaper { pid, ..reaper }),
-        Ok(s) => Err(reaper.kill(io::Error::other(format!("pidns-stage exited with {s}")))),
+    match pidfd_pid(reaper.pidfd.as_fd()) {
+        Ok(pid) => Ok(Reaper { pid, ..reaper }),
         Err(e) => Err(reaper.kill(e)),
     }
 }
@@ -7159,10 +7296,14 @@ fn pidfd_pid(pidfd: BorrowedFd<'_>) -> io::Result<i32> {
 /// user namespace owns. stdin is the reaper's control socket (inherited by
 /// the reaper); stdout (`report`) carries one `Launched` record with the
 /// reaper's pidfd (taken while it is still our child: never a reused pid).
-/// Exits without waiting: the reaper is reparented to the anchor.
+/// Astra R2 P1-5: it then stays alive — the reaper's parent, never reaping
+/// it, so its pid cannot be reused — until the launcher acks (`A` on
+/// `report`) that the reaper is in its cgroup leaf and still alive, and
+/// exits without waiting (the reaper reparents to the anchor). EOF or
+/// anything else instead of the ack kills and reaps the reaper.
 ///
 /// # Errors
-/// Spawn / report failure (reported on `report`).
+/// Spawn / report failure (reported on `report`), or no ack.
 pub fn run_pidns_stage(report: BorrowedFd<'_>) -> io::Result<()> {
     if rustix::process::getpid().as_raw_nonzero().get() == 1 {
         return Err(bad("pidns-stage must not be PID 1"));
@@ -7179,6 +7320,9 @@ pub fn run_pidns_stage(report: BorrowedFd<'_>) -> io::Result<()> {
         Err(e) => return Err(kill_child(&mut child, e.into())),
     };
     if let Err(e) = wire::send(report, &Msg::bare(Op::Launched), &[pidfd.as_fd()]) {
+        return Err(kill_child(&mut child, e));
+    }
+    if let Err(e) = recv_sync_byte(report, b'A', "the launcher's reaper placement ack") {
         return Err(kill_child(&mut child, e));
     }
     drop(child);
@@ -11123,6 +11267,79 @@ mod tests {
         assert!(verify_pod_pid_ns(&dir, Some(&dir.join("no-leaf"))).is_err());
         assert_eq!(unpin_sandbox(&dir), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra R2 P1-3 / P1-4 / P1-5: the reaper identity (`NSpid` innermost
+    /// `1`), the reaper mount-namespace confinement gate and the userns
+    /// stage's placement ack.
+    #[test]
+    fn reaper_identity_mount_confinement_and_stage_ack() {
+        use rustix::fs::{Mode, OFlags};
+        // P1-3: `NSpid` innermost pid.
+        assert!(nspid_innermost_is_init(
+            "Name:\tx\nNSpid:\t4242\t1\nNSgid:\t1\n"
+        ));
+        assert!(!nspid_innermost_is_init("NSpid:\t4242\t7\n"));
+        assert!(!nspid_innermost_is_init("NSpid:\t1 \t17\n"));
+        assert!(nspid_innermost_is_init("NSpid:\t1\n"));
+        assert!(!nspid_innermost_is_init("Pid:\t1\n"));
+        // P1-4: a "procfs" whose PID 1 shares the caller's mount namespace
+        // (a symlink stands in for an unconfined reaper's `1/ns/mnt`).
+        let dir = scratch("reapermnt");
+        std::fs::create_dir_all(dir.join("1/ns")).unwrap();
+        std::os::unix::fs::symlink("/proc/self/ns/mnt", dir.join("1/ns/mnt")).unwrap();
+        let root = rustix::fs::open(
+            &dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let e = check_reaper_mount_ns(root.as_fd()).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("shares the caller's mount namespace"),
+            "{e}"
+        );
+        std::fs::remove_file(dir.join("1/ns/mnt")).unwrap();
+        assert!(
+            check_reaper_mount_ns(root.as_fd()).is_err(),
+            "missing: fail closed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let src = include_str!("launch.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap();
+        // P1-4: joins and readiness both gate on it.
+        assert!(
+            fn_body(src, "pub fn open_pod_pid_ns_and_proc(")
+                .contains("check_reaper_mount_ns(tree.as_fd())?;")
+        );
+        let verify = fn_body(src, "pub fn verify_pod_pid_ns(");
+        for needle in [
+            "check_reaper_mount_ns(proc_dir.as_fd())?",
+            "nspid_innermost_is_init(&status)",
+            "fd_ident(at(\"ns/mnt\")?.as_fd())? != reaper_mnt",
+        ] {
+            assert!(verify.contains(needle), "{needle}");
+        }
+        // P1-5: the stage is released only after placement + liveness, and
+        // never reaped before; the stage waits for that ack.
+        let pin = fn_body(src, "pub fn pin_pod_pid_ns(");
+        let join = pin.find("cgroup::join_pid_at(d, raw_pid)").unwrap();
+        let alive = pin
+            .find("exited before its cgroup placement was verified")
+            .unwrap();
+        let release = pin
+            .find("ReaperStage::release(&mut reaper.stage)?;")
+            .unwrap();
+        assert!(join < alive && alive < release);
+        let confined = pin.find("recv_sync_byte(ours.as_fd(), b'R'").unwrap();
+        let rejoin = pin.find("drop(open_pod_pid_ns_and_proc(dir)?);").unwrap();
+        assert!(confined < rejoin, "join check only after confinement");
+        assert!(!fn_body(src, "fn spawn_reaper_in_userns(").contains("stage.wait()"));
+        let stage = fn_body(src, "pub fn run_pidns_stage(");
+        let ack = stage.find("recv_sync_byte(report, b'A'").unwrap();
+        assert!(ack < stage.find("drop(child);").unwrap());
     }
 
     /// Astra R1 P1-6: `--share-pid` without `--isolation full` is refused

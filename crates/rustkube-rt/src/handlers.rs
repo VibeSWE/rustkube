@@ -968,7 +968,14 @@ impl Rt {
                 .map_err(|why| api_err(ErrorCode::InvalidArgument, why))?;
             check_userns_propagation(&spec)?;
         }
-        if let Some(target_id) = spec.pid_target {
+        let mut spec = spec;
+        // Astra R2 P2-1: POD (`share_pid`) / NODE (`host_pid`) PID
+        // namespace precedence is applied BEFORE the target lookup — the
+        // target is ignored (and not journaled), so an exited target never
+        // fails a debug container in a shared / host PID sandbox.
+        if sb.spec.share_pid || sb.spec.host_pid {
+            spec.pid_target = None;
+        } else if let Some(target_id) = spec.pid_target {
             let live_ok = self.live(&target_id).is_some_and(|l| {
                 l.phase == crate::supervise::Phase::Running && l.pod.as_ref() == Some(&pod)
             });
@@ -979,7 +986,6 @@ impl Rt {
                 ));
             }
         }
-        let mut spec = spec;
         if spec.log_path.is_empty() {
             spec.log_path = self
                 .default_log_path(&pod, &id)
@@ -1031,7 +1037,14 @@ impl Rt {
                 Err(api_err(ErrorCode::NotFound, "no such container")),
             );
         }
-        if !self.begin_stop(&id, grace_ms) {
+        // Astra R2 P1-7: an exited container whose own leaf still holds
+        // (or failed to kill) workers is not stopped yet — wait for the
+        // tick-driven cleanup instead of answering `Ok` now.
+        let began = self.begin_stop(&id, grace_ms);
+        let unfinished = self
+            .live(&id)
+            .is_some_and(|l| l.phase != crate::supervise::Phase::Done || l.leaf_cleanup_pending);
+        if !began && !unfinished {
             return self.reply(i, req_id, Response::Ok, Vec::new());
         }
         self.waiters.push(Waiter {
@@ -1383,8 +1396,22 @@ impl Rt {
     /// [`REAPER_TEARDOWN_TIMEOUT`]), then the leaf is removed. `Ok("absent")`
     /// when there is no leaf (not a shared-PID pod, or already torn down);
     /// `Err` unless the leaf is provably gone.
+    ///
+    /// Astra R2 P1-6: a runtime reopened under a weaker `--isolation` still
+    /// tears down (or proves absent) the reaper of a journaled `share_pid`
+    /// sandbox — created under `full` — under the configured cgroup parent,
+    /// instead of reporting it absent unchecked; only a non-`full` runtime
+    /// with no journaled shared-PID sandbox for `pod` (which can never have
+    /// spawned a reaper) short-circuits.
     pub(crate) fn teardown_pidns_init(&self, pod: &PodUid) -> Result<&'static str, String> {
-        if self.cfg.isolation != Isolation::Full {
+        if self.cfg.isolation != Isolation::Full
+            && !self
+                .journal
+                .state()
+                .sandboxes
+                .get(pod)
+                .is_some_and(|s| s.spec.share_pid)
+        {
             return Ok("absent");
         }
         let Ok(leaf) = ids::pidns_init_leaf(&self.cfg.cgroup_parent, pod) else {
@@ -2159,6 +2186,23 @@ mod tests {
         );
         assert_eq!(state(&plain), SandboxState::Ready);
 
+        // Astra R2 P2-1: POD precedence before the target lookup — a debug
+        // container naming a missing / exited target is accepted in the
+        // shared-PID sandbox (target dropped), refused in a private one.
+        let debug = |id: &str, pod: &PodUid| ContainerSpec {
+            id: ContainerId::new(id),
+            pod_uid: Some(pod.clone()),
+            argv: vec!["/bin/sh".into()],
+            pid_target: ContainerId::new("exited-target"),
+            ..ContainerSpec::default()
+        };
+        rt.create_container(debug("dbg-sp", &sp)).unwrap();
+        let journaled = &rt.journal.state().containers[&ContainerId::new("dbg-sp").unwrap()];
+        assert_eq!(journaled.spec.pid_target, None);
+        let (code, msg) = rt.create_container(debug("dbg-pl", &plain)).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(msg.contains("not running"), "{msg}");
+
         let leaf = ids::pidns_init_leaf(&rt.cfg.cgroup_parent, &sp).unwrap();
         std::fs::create_dir_all(&leaf).unwrap();
         std::fs::write(leaf.join("cgroup.procs"), b"").unwrap();
@@ -2168,10 +2212,35 @@ mod tests {
             assert_eq!(code, ErrorCode::Unavailable, "{msg}");
             assert!(msg.contains("reaper"), "{msg}");
         }
+        // Astra R2 P1-6: reopened under `--isolation none`, the journaled
+        // shared-PID sandbox's reaper leaf is still verified, never
+        // reported absent unchecked.
+        rt.cfg.isolation = Isolation::None;
+        let (code, msg) = rt.finish_stop_sandbox(&sp).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        assert!(rt.teardown_pidns_init(&sp).is_err());
+        assert_eq!(rt.teardown_pidns_init(&plain), Ok("absent"));
+        rt.cfg.isolation = Isolation::Full;
+        // Astra R2 P2-2: a recovery-time failure stays queued for the
+        // background retry until the teardown completes; entries for a
+        // sandbox that is gone (or not stopped) are dropped untouched.
+        let gone = PodUid::new("gone").unwrap();
+        rt.stop_retry_pods
+            .extend([sp.clone(), gone.clone(), plain.clone()]);
+        rt.retry_stopped_sandboxes();
+        assert_eq!(rt.stop_retry_pods.iter().collect::<Vec<_>>(), [&sp]);
         std::fs::remove_file(leaf.join("cgroup.procs")).unwrap();
         std::fs::remove_dir(&leaf).unwrap();
+        rt.retry_stopped_sandboxes();
+        assert!(rt.stop_retry_pods.is_empty());
         rt.finish_stop_sandbox(&sp).unwrap();
         assert_eq!(rt.teardown_pidns_init(&sp), Ok("absent"));
+        rt.cfg.isolation = Isolation::None;
+        assert_eq!(
+            rt.teardown_pidns_init(&sp),
+            Ok("absent"),
+            "leaf proven gone"
+        );
         drop(rt);
         drop(std::fs::remove_dir_all(&dir));
     }

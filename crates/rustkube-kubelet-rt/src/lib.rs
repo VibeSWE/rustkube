@@ -1424,6 +1424,12 @@ pub fn container_info(s: &ContainerStatus) -> ContainerInfo {
     }
 }
 
+/// `(hostNetwork, hostPID, hostIPC, shareProcessNamespace)` of a sandbox
+/// spec — what an `AlreadyExists` sandbox must match to be reused.
+fn namespace_modes(s: &SandboxSpec) -> (bool, bool, bool, bool) {
+    (s.host_network, s.host_pid, s.host_ipc, s.share_pid)
+}
+
 /// Maps a runtime sandbox status (without adapter-persisted handler metadata;
 /// `runtime_handler` is `None` / unknown provenance).
 #[must_use]
@@ -1450,9 +1456,11 @@ pub fn sandbox_info_with_handler(
         runtime_handler,
         user_namespace: user_ns.map(rk_kubelet::runtime::UserNsMapping::to_user_namespace),
         user_ns,
-        host_pid: s.spec.host_pid,
-        host_ipc: s.spec.host_ipc,
-        share_pid: s.spec.share_pid,
+        // The rt journal records the spec the namespaces were built from.
+        host_pid: Some(s.spec.host_pid),
+        host_ipc: Some(s.spec.host_ipc),
+        share_pid: Some(s.spec.share_pid),
+        host_network: Some(s.spec.host_network),
     }
 }
 
@@ -2955,6 +2963,7 @@ impl PodRuntime for RtPodRuntime {
         let handler = cfg.runtime_handler.clone();
         let sysctls = sysctl::plan(&cfg.sysctls, cfg.host_network, cfg.host_ipc)?;
         let user_namespace = spec.user_ns.is_some();
+        let modes = namespace_modes(&spec);
         self.blocking(move |i| {
             let uid = spec.pod_uid.clone();
             if spec.host_network {
@@ -2967,7 +2976,27 @@ impl PodRuntime for RtPodRuntime {
                 Ok(()) => i.write_sandbox_handler(&uid, &handler)?,
                 // Do NOT overwrite provenance for an already-existing sandbox
                 // (e.g. a legacy sandbox created without handler metadata).
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                // Astra R2 P1-1: but never reuse one whose recorded
+                // namespace modes differ from this request.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let list = i
+                        .call(REQUEST_TIMEOUT, Client::list_sandboxes)
+                        .map_err(|e| rt_err("list sandboxes", &e))?;
+                    if let Some(found) = list.iter().find(|s| s.spec.pod_uid == uid) {
+                        let have = namespace_modes(&found.spec);
+                        if have != modes {
+                            return Err(err(
+                                ErrorKind::Runtime,
+                                "create sandbox",
+                                &format!(
+                                    "existing sandbox namespace modes \
+                                     (hostNetwork, hostPID, hostIPC, shareProcessNamespace) \
+                                     {have:?} differ from the request {modes:?}"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 Err(e) => return Err(rt_err("create sandbox", &e)),
             }
             if sysctls.is_empty() {
@@ -3372,7 +3401,10 @@ mod tests {
         });
         assert_eq!(info.user_ns, Some(mapping));
         // Astra R1 P1-5: the journaled namespace modes are the observed ones.
-        assert!(!info.host_pid && !info.host_ipc && !info.share_pid);
+        assert_eq!(
+            (info.host_pid, info.host_ipc, info.share_pid),
+            (Some(false), Some(false), Some(false))
+        );
         for (hp, hi, sp) in [(true, true, false), (false, false, true)] {
             let info = sandbox_info(&SandboxStatus {
                 spec: rustkube_rt::api::SandboxSpec {
@@ -3389,8 +3421,23 @@ mod tests {
                 state: SandboxState::Ready,
                 created_ns: 1,
             });
-            assert_eq!((info.host_pid, info.host_ipc, info.share_pid), (hp, hi, sp));
+            assert_eq!(
+                (info.host_pid, info.host_ipc, info.share_pid),
+                (Some(hp), Some(hi), Some(sp))
+            );
         }
+        // Astra R2 P1-1: an `AlreadyExists` sandbox is reused only when its
+        // recorded modes equal the request's (searched in non-test source).
+        let src = include_str!("lib.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or_default();
+        let exists = src
+            .split("Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {\n                    let list")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(
+            exists.contains("if have != modes {"),
+            "modes compared on AlreadyExists"
+        );
 
         sb.user_ns = Some(rk_kubelet::runtime::UserNsMapping {
             host_start: 0,

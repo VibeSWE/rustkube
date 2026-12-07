@@ -284,6 +284,10 @@ pub struct Rt {
     /// Pod cgroups whose `rmdir` hit `EBUSY` (`RemoveSandbox`): retried every
     /// [`BUSY_RETRY`].
     pub(crate) busy_pods: BTreeMap<PodUid, PathBuf>,
+    /// Astra R2 P2-2: stopped sandboxes whose teardown (pod PID-namespace
+    /// reaper + namespace / procfs pins) did not complete at recovery:
+    /// retried every [`BUSY_RETRY`] until it does (or the sandbox is gone).
+    pub(crate) stop_retry_pods: BTreeSet<PodUid>,
     pub(crate) last_busy_retry: Instant,
     /// Outbound anchor records waiting for `EPOLLOUT` (see module docs).
     pub(crate) anchor_out: VecDeque<(Msg, Option<OwnedFd>)>,
@@ -504,6 +508,7 @@ impl Rt {
             waiters: Vec::new(),
             busy_leaves: BTreeMap::new(),
             busy_pods: BTreeMap::new(),
+            stop_retry_pods: BTreeSet::new(),
             last_busy_retry: Instant::now(),
             anchor_out: VecDeque::new(),
             anchor_want_out: false,
@@ -693,9 +698,11 @@ impl Rt {
         }
         let orphan_sandboxes = self.sweep_orphan_sandboxes(run_dir_fd);
         let orphan_pod_cgroups = self.sweep_orphan_pod_cgroups();
-        // Astra R1 P1-3: a `StopPodSandbox` that crashed after journaling
-        // `SandboxStopped` may have left its pod PID-namespace reaper alive:
-        // finish (and verify) that teardown now, not only on the retry.
+        // Astra R1 P1-3 / R2 P2-2: a `StopPodSandbox` that crashed after
+        // journaling `SandboxStopped` may have left its pod PID-namespace
+        // reaper alive and its namespace / procfs pins mounted: run the full
+        // stopped-sandbox teardown now (reaper + every pin), and keep each
+        // failure for the background retry instead of only logging it.
         let stopped: Vec<PodUid> = self
             .journal
             .state()
@@ -705,9 +712,9 @@ impl Rt {
             .map(|(p, _)| p.clone())
             .collect();
         for pod in stopped {
-            let r = self.teardown_pidns_init(&pod);
-            if r != Ok("absent") {
-                emit!("RK rt recovery_stopped_sandbox_reaper pod={pod} result={r:?}");
+            if let Err((_, why)) = self.finish_stop_sandbox(&pod) {
+                emit!("RK rt recovery_stopped_sandbox_teardown pod={pod} error=\"{why}\" retry=1");
+                self.stop_retry_pods.insert(pod);
             }
         }
         // Crash-window exits resolve now (bounded by the pending deadline).
@@ -870,14 +877,39 @@ impl Rt {
         self.remove_pod_cgroup(pod, dir)
     }
 
+    /// Astra R2 P2-2: one pass over [`Self::stop_retry_pods`]. An entry
+    /// whose sandbox is gone or no longer stopped is dropped untouched; a
+    /// completed teardown drops it; a failure stays queued.
+    pub(crate) fn retry_stopped_sandboxes(&mut self) {
+        let pods: Vec<PodUid> = self.stop_retry_pods.iter().cloned().collect();
+        for pod in pods {
+            let stopped = self.journal.state().sandboxes.get(&pod).map(|s| s.stopped);
+            if stopped != Some(true) {
+                self.stop_retry_pods.remove(&pod);
+                continue;
+            }
+            if self.finish_stop_sandbox(&pod).is_ok() {
+                self.stop_retry_pods.remove(&pod);
+                emit!("RK rt stopped_sandbox_teardown_retry pod={pod} result=done");
+            }
+        }
+    }
+
+    /// `true` while anything waits for the [`BUSY_RETRY`] safety net.
+    fn retry_pending(&self) -> bool {
+        !self.busy_leaves.is_empty()
+            || !self.busy_pods.is_empty()
+            || !self.stop_retry_pods.is_empty()
+    }
+
     /// Safety net for a missed `populated 0` wakeup: retries every parked leaf and pod
-    /// cgroup at most once per [`BUSY_RETRY`].
+    /// cgroup (and every incomplete stopped-sandbox teardown) at most once per
+    /// [`BUSY_RETRY`].
     fn retry_busy(&mut self) {
-        if (self.busy_leaves.is_empty() && self.busy_pods.is_empty())
-            || self.last_busy_retry.elapsed() < BUSY_RETRY
-        {
+        if !self.retry_pending() || self.last_busy_retry.elapsed() < BUSY_RETRY {
             return;
         }
+        self.retry_stopped_sandboxes();
         self.last_busy_retry = Instant::now();
         let leaves: Vec<ContainerId> = self.busy_leaves.keys().copied().collect();
         for id in leaves {
@@ -1054,10 +1086,11 @@ impl Rt {
 
     pub(crate) fn timeout(&self) -> Option<Duration> {
         let now = Instant::now();
-        let mut t: Option<Duration> = (!self.busy_leaves.is_empty() || !self.busy_pods.is_empty())
+        let mut t: Option<Duration> = self
+            .retry_pending()
             .then(|| BUSY_RETRY.saturating_sub(self.last_busy_retry.elapsed()));
         for l in self.slots.iter().flatten() {
-            let d = if l.exit_pending().is_some() {
+            let d = if l.exit_pending().is_some() || l.leaf_cleanup_pending {
                 Some(PENDING_TICK)
             } else {
                 let persist = l.needs_log_persist().then(|| {
@@ -1152,6 +1185,7 @@ impl Rt {
             }
             self.stop_deadline(i);
             self.try_resolve(i);
+            self.retry_leaf_cleanup(i);
             self.retry_log_persist(i);
             self.maybe_finalize(i);
         }
@@ -1434,6 +1468,29 @@ pub(crate) mod testkit {
 mod tests {
     use super::*;
     use crate::api::ContainerState as S;
+
+    /// Astra R2 P2-2 (source guard): restart recovery runs the FULL
+    /// stopped-sandbox teardown (`finish_stop_sandbox`: reaper + pins) and
+    /// queues each failure for the background retry, which `retry_busy`
+    /// (every tick) drives.
+    #[test]
+    fn recovery_runs_full_stopped_sandbox_teardown_with_retry() {
+        let src = include_str!("rt.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or_default();
+        let recovery = src
+            .split("R2 P2-2: a `StopPodSandbox` that crashed")
+            .nth(1)
+            .and_then(|s| s.split("Crash-window exits").next())
+            .unwrap_or_default();
+        assert!(recovery.contains("self.finish_stop_sandbox(&pod)"));
+        assert!(recovery.contains("self.stop_retry_pods.insert(pod)"));
+        assert!(!recovery.contains("teardown_pidns_init"));
+        let retry = src
+            .split("fn retry_busy(&mut self)")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(retry.contains("self.retry_stopped_sandboxes();"));
+    }
 
     #[test]
     fn tags_roundtrip() {

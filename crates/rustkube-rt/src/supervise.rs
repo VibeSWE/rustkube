@@ -136,6 +136,13 @@ pub struct Live {
     /// A failed `ContainerExited` append was already reported (no log spam on retry).
     pub(crate) exit_append_failed: bool,
     pub(crate) leaf: Option<PathBuf>,
+    /// Astra R2 P1-7: the exit is journaled (`Phase::Done`) but this
+    /// container's own leaf is not provably empty yet (`cgroup.kill`
+    /// failed, or killed workers are still exiting). Retried every tick
+    /// ([`Rt::retry_leaf_cleanup`]) independently of pipe EOF; while set,
+    /// `StopContainer` (`WaitFor::Exit`) is not satisfied, the pod counts
+    /// as running and the slot is not finalized.
+    pub(crate) leaf_cleanup_pending: bool,
     pub(crate) stop_deadline: Option<Instant>,
     pub(crate) recovered: bool,
 }
@@ -506,6 +513,7 @@ impl Rt {
                 log_persist_retry_at: None,
                 exit_append_failed: false,
                 leaf,
+                leaf_cleanup_pending: false,
                 stop_deadline: None,
                 recovered,
             });
@@ -573,7 +581,8 @@ impl Rt {
             let _ = epoll::delete(ep, &l.pidfd);
             l.phase = Phase::Done;
             l.stdin = None;
-            let leftovers = kill_leaf_leftovers(l.leaf.as_deref());
+            let (leftovers, pending) = kill_leaf_leftovers(l.leaf.as_deref());
+            l.leaf_cleanup_pending = pending;
             if leftovers != "none" {
                 emit!(
                     "RK rt exit_leftovers id={} pid={} leaf={leftovers}",
@@ -668,7 +677,9 @@ impl Rt {
             l.phase = Phase::Done;
             l.stop_deadline = None;
             l.stdin = None;
-            leftovers = kill_leaf_leftovers(l.leaf.as_deref());
+            let (r, pending) = kill_leaf_leftovers(l.leaf.as_deref());
+            l.leaf_cleanup_pending = pending;
+            leftovers = r;
         }
         emit!(
             "RK rt exited id={id} pid={pid} {status} code={} reason={} via={} oom_kills={} ioctl={outcome:?} anchor_status={anchor_status:?} leaf_leftovers={leftovers} waited_us={}",
@@ -857,14 +868,35 @@ impl Rt {
         true
     }
 
-    /// Exited + both pipes at EOF ⇒ release the anchor slot, drop every fd, remove the
-    /// leaf (or park it until `populated 0`).
+    /// Astra R2 P1-7: retries an incomplete container-leaf cleanup (see
+    /// [`Live::leaf_cleanup_pending`]) — every tick, whatever the pipes do —
+    /// until the leaf is provably empty (or gone).
+    pub(crate) fn retry_leaf_cleanup(&mut self, i: usize) {
+        let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) else {
+            return;
+        };
+        if !l.leaf_cleanup_pending {
+            return;
+        }
+        let (r, pending) = kill_leaf_leftovers(l.leaf.as_deref());
+        l.leaf_cleanup_pending = pending;
+        if !pending {
+            emit!(
+                "RK rt exit_leftovers_cleared id={} pid={} leaf={r}",
+                l.id,
+                l.pid
+            );
+        }
+    }
+
+    /// Exited + leaf provably empty + both pipes at EOF ⇒ release the anchor slot,
+    /// drop every fd, remove the leaf (or park it until `populated 0`).
     pub(crate) fn maybe_finalize(&mut self, i: usize) {
-        let done = self
-            .slots
-            .get(i)
-            .and_then(Option::as_ref)
-            .is_some_and(|l| l.phase == Phase::Done && l.streams.iter().all(Option::is_none));
+        let done = self.slots.get(i).and_then(Option::as_ref).is_some_and(|l| {
+            l.phase == Phase::Done
+                && !l.leaf_cleanup_pending
+                && l.streams.iter().all(Option::is_none)
+        });
         if !done {
             return;
         }
@@ -1796,7 +1828,11 @@ impl Rt {
         let waiters = std::mem::take(&mut self.waiters);
         for w in waiters {
             let ready = match &w.what {
-                WaitFor::Exit(id) => self.live(id).is_none_or(|l| l.phase == Phase::Done),
+                // Astra R2 P1-7: not before the container's own leaf is
+                // provably empty.
+                WaitFor::Exit(id) => self
+                    .live(id)
+                    .is_none_or(|l| l.phase == Phase::Done && !l.leaf_cleanup_pending),
                 WaitFor::PodStopped(pod) => !self.pod_has_running(pod),
             };
             if !ready {
@@ -1817,10 +1853,9 @@ impl Rt {
     }
 
     pub(crate) fn pod_has_running(&self, pod: &PodUid) -> bool {
-        self.slots
-            .iter()
-            .flatten()
-            .any(|l| l.pod.as_ref() == Some(pod) && l.phase != Phase::Done)
+        self.slots.iter().flatten().any(|l| {
+            l.pod.as_ref() == Some(pod) && (l.phase != Phase::Done || l.leaf_cleanup_pending)
+        })
     }
 }
 
@@ -1835,15 +1870,21 @@ impl Rt {
 /// does the same for containers without their own PID namespace. Sibling
 /// containers and the pod reaper live in other leaves and are untouched;
 /// the leaf itself is removed (or parked until `populated 0`) when the
-/// slot is finalized. Returns a log token.
-fn kill_leaf_leftovers(leaf: Option<&std::path::Path>) -> &'static str {
+/// slot is finalized. Returns a log token and — Astra R2 P1-7 — whether the
+/// cleanup is still incomplete (`cgroup.kill` failed, or the leaf is still
+/// populated by killed workers that have not exited yet): the caller keeps
+/// retrying until it is not.
+fn kill_leaf_leftovers(leaf: Option<&std::path::Path>) -> (&'static str, bool) {
     let Some(leaf) = leaf else {
-        return "none";
+        return ("none", false);
     };
-    match cgroup::kill_all(leaf) {
-        Ok(()) => "killed",
-        Err(e) if e.kind() == io::ErrorKind::NotFound => "gone",
-        Err(_) => "error",
+    // The proof is an EMPTY leaf (`populated 0`) or a gone one — never
+    // merely a successful `cgroup.kill` write.
+    let killed = cgroup::kill_all(leaf).is_ok();
+    match cgroup::read_cgroup_events(leaf) {
+        Ok(ev) if !ev.populated => (if killed { "killed" } else { "empty" }, false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => ("gone", false),
+        _ => (if killed { "killing" } else { "error" }, true),
     }
 }
 
@@ -2596,6 +2637,7 @@ mod tests {
             log: None,
             attach: Vec::new(),
             leaf: None,
+            leaf_cleanup_pending: false,
             phase: Phase::Running,
             anchor_status: None,
             stop_deadline: None,
@@ -2698,9 +2740,25 @@ mod tests {
     /// gone / absent is a no-op.
     #[test]
     fn entrypoint_exit_kills_its_leaf_leftovers() {
-        assert_eq!(kill_leaf_leftovers(None), "none");
-        let gone = tmpdir("leftovers").join("ctr-x");
-        assert_eq!(kill_leaf_leftovers(Some(&gone)), "gone");
+        assert_eq!(kill_leaf_leftovers(None), ("none", false));
+        let dir = tmpdir("leftovers");
+        let gone = dir.join("ctr-x");
+        assert_eq!(kill_leaf_leftovers(Some(&gone)), ("gone", false));
+        // Astra R2 P1-7: a leaf that is still populated after `cgroup.kill`
+        // (a plain directory with regular files stands in for one) stays
+        // pending — retried, never treated as done — until it is empty.
+        let stuck = dir.join("ctr-stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        assert_eq!(
+            kill_leaf_leftovers(Some(&stuck)),
+            ("error", true),
+            "no cgroup.kill"
+        );
+        std::fs::write(stuck.join("cgroup.kill"), "").unwrap();
+        assert_eq!(kill_leaf_leftovers(Some(&stuck)), ("killing", true));
+        std::fs::write(stuck.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        assert_eq!(kill_leaf_leftovers(Some(&stuck)), ("killed", false));
         let src = include_str!("supervise.rs");
         for f in [
             "pub(crate) fn try_resolve(",
@@ -2714,6 +2772,19 @@ mod tests {
                 .find("kill_leaf_leftovers(l.leaf.as_deref())")
                 .expect("kills leftovers");
             assert!(done < kill, "{f}: leftovers killed once Done");
+            assert!(body.contains("l.leaf_cleanup_pending = pending;"), "{f}");
         }
+        // Astra R2 P1-7: the pending cleanup gates StopContainer, the pod's
+        // "running" view and finalization, and is retried every tick.
+        let src = src.split("#[cfg(test)]").next().unwrap();
+        for needle in [
+            ".is_none_or(|l| l.phase == Phase::Done && !l.leaf_cleanup_pending)",
+            "(l.phase != Phase::Done || l.leaf_cleanup_pending)",
+            "&& !l.leaf_cleanup_pending\n                && l.streams.iter().all(Option::is_none)",
+        ] {
+            assert!(src.contains(needle), "{needle}");
+        }
+        let rt_src = include_str!("rt.rs");
+        assert!(rt_src.contains("self.retry_leaf_cleanup(i);"));
     }
 }

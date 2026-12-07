@@ -2660,8 +2660,12 @@ fn shm_mark() -> String {
     format!("rk-e2e-shm-{}", std::process::id())
 }
 
-/// Host processes whose command line contains `needle`.
-fn host_procs_with(needle: &str) -> usize {
+/// Host processes whose argv is EXACTLY `cmd` split on spaces (`argv[0]`
+/// compared by basename): `"sleep 91829"` counts the `sleep 91829` worker
+/// itself, never the `sh -c '... sleep 91829 & wait'` that forked it (Astra
+/// R2 P2-3: a whole-cmdline substring match double-counted it).
+fn host_procs_with(cmd: &str) -> usize {
+    let want: Vec<&str> = cmd.split(' ').collect();
     std::fs::read_dir("/proc")
         .unwrap()
         .flatten()
@@ -2671,14 +2675,38 @@ fn host_procs_with(needle: &str) -> usize {
                 .bytes()
                 .all(|b| b.is_ascii_digit())
         })
-        .filter(|e| {
-            std::fs::read(e.path().join("cmdline")).is_ok_and(|c| {
-                String::from_utf8_lossy(&c)
-                    .replace('\0', " ")
-                    .contains(needle)
-            })
-        })
+        .filter(|e| std::fs::read(e.path().join("cmdline")).is_ok_and(|c| argv_is(&c, &want)))
         .count()
+}
+
+/// `true` when the NUL-separated `cmdline` is exactly `want` (`argv[0]` by
+/// basename).
+fn argv_is(cmdline: &[u8], want: &[&str]) -> bool {
+    let argv: Vec<String> = cmdline
+        .split(|&b| b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    // A trailing NUL terminates the last argument.
+    let argv = argv.strip_suffix(&[String::new()]).unwrap_or(&argv);
+    argv.len() == want.len()
+        && argv.iter().zip(want).enumerate().all(|(k, (a, w))| {
+            if k == 0 {
+                a.rsplit('/').next() == Some(*w)
+            } else {
+                a == w
+            }
+        })
+}
+
+/// [`argv_is`] self-check (this binary runs without the libtest harness:
+/// called from `shared_pid_namespace_sandbox`).
+fn argv_is_matches_exact_argv_only() {
+    let w = ["sleep", "91829"];
+    assert!(argv_is(b"sleep\091829\0", &w));
+    assert!(argv_is(b"/bin/sleep\091829\0", &w));
+    assert!(!argv_is(b"sh\0-c\0sleep 91829 & wait\0", &w));
+    assert!(!argv_is(b"sleep\0918290\0", &w));
+    assert!(!argv_is(b"sleep\091829\0x\0", &w));
 }
 
 /// Runs [`PID_PROBE`] in `pod` (rootfs, non-privileged, no capabilities;
@@ -2725,6 +2753,7 @@ fn run_pid_probe(
 /// reaper, the namespace and both pins down. `hostPID` with it is refused.
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn shared_pid_namespace_sandbox() {
+    argv_is_matches_exact_argv_only();
     let mut s = stack("sharepid", &[]);
     let mut c = s.client();
     let mut ev = s.client();
@@ -2858,14 +2887,18 @@ fn shared_pid_namespace_sandbox() {
         "worker started"
     );
     c.stop_container(t, 30_000).unwrap();
-    let ex = wait_exit(&mut ev, t, Duration::from_secs(10));
-    assert_eq!(exit_of(&ex).code, 0, "entrypoint honoured SIGTERM: {ex:?}");
-    assert!(
-        wait_until(Duration::from_secs(5), || host_procs_with("sleep 91834")
-            == 0
-            && host_procs_with("sleep 91835") == 0),
+    // Astra R2 P1-7: `StopContainer` answers only once the container's own
+    // leaf is provably empty — no worker may be left at that point.
+    assert_eq!(
+        (
+            host_procs_with("sleep 91834"),
+            host_procs_with("sleep 91835")
+        ),
+        (0, 0),
         "workers outlived StopContainer of their (non-PID-1) entrypoint"
     );
+    let ex = wait_exit(&mut ev, t, Duration::from_secs(10));
+    assert_eq!(exit_of(&ex).code, 0, "entrypoint honoured SIGTERM: {ex:?}");
     assert!(
         wait_until(Duration::from_secs(10), || !leaf(&s, "sp", "sp-t").exists()),
         "stopped container's leaf emptied and removed"

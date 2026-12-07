@@ -33,7 +33,7 @@ use rk_kubelet::fake::FakeRuntime;
 use rk_kubelet::router::Backend;
 use rk_kubelet::runtime::{
     ContainerConfig, ContainerRunState, IdMapping, ImageRef, Mount, PodRuntime, RegistryAuth,
-    ResourceLimits, SandboxConfig, SecurityConfig, UserNamespaceMapping, VolumeHandle,
+    ResourceLimits, SandboxConfig, SandboxInfo, SecurityConfig, UserNamespaceMapping, VolumeHandle,
     container_id, fnv1a64,
 };
 use rustkube_cri_client::proto::{
@@ -3591,12 +3591,15 @@ async fn runtime_ready_follows_the_runtime_ready_condition() {
     srv.stop().await;
 }
 
-/// Astra R1 P1-5: the PID / IPC namespace modes recorded at
-/// `RunPodSandbox` (annotations) come back as the observed modes of
-/// `SandboxInfo`, which the kubelet compares with the pod before adopting
-/// or keeping a sandbox; a sandbox without them reports `false`.
+/// Astra R1 P1-5 / R2 P1-2: the observed PID / IPC / network namespace
+/// modes of `SandboxInfo` come from the runtime's own record
+/// (`PodSandboxStatus.linux.namespaces.options`), never from the creation
+/// annotations: a sandbox whose status reports other modes than its
+/// annotations claim is reported with the STATUS modes, and one whose
+/// status omits the namespace options reports every mode as unknown
+/// (`None`), which the kubelet never treats as private / `false`.
 #[tokio::test]
-async fn sandbox_info_reports_recorded_namespace_modes() {
+async fn sandbox_info_reports_status_namespace_modes() {
     let srv = MockServer::start("nsmodes").await;
     let logs = TempDir::new("logs");
     let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
@@ -3609,6 +3612,7 @@ async fn sandbox_info_reports_recorded_namespace_modes() {
     .expect("host-namespace sandbox");
     rt.create_sandbox(&SandboxConfig {
         share_pid: true,
+        host_network: true,
         ..sandbox("sp", rt.handler())
     })
     .await
@@ -3616,12 +3620,45 @@ async fn sandbox_info_reports_recorded_namespace_modes() {
     rt.create_sandbox(&sandbox("pl", rt.handler()))
         .await
         .expect("plain sandbox");
-    let list = rt.list_sandboxes().await.expect("list");
-    let modes = |uid: &str| {
-        let s = list.iter().find(|s| s.pod_uid == uid).expect(uid);
-        (s.host_pid, s.host_ipc, s.share_pid)
+    let modes = |s: Option<SandboxInfo>| {
+        let s = s.expect("sandbox");
+        (s.host_pid, s.host_ipc, s.share_pid, s.host_network)
     };
-    assert_eq!(modes("hp"), (true, true, false));
-    assert_eq!(modes("sp"), (false, false, true));
-    assert_eq!(modes("pl"), (false, false, false));
+    let observed = |uid: &'static str| rt.pod_sandbox(uid, rt.handler());
+    let (t, f) = (Some(true), Some(false));
+    assert_eq!(modes(observed("hp").await.expect("hp")), (t, t, f, f));
+    assert_eq!(modes(observed("sp").await.expect("sp")), (f, f, t, t));
+    assert_eq!(modes(observed("pl").await.expect("pl")), (f, f, f, f));
+
+    // The runtime's record wins over the (forgeable) creation annotations:
+    // `hp`'s status now says private PID / IPC namespaces.
+    {
+        let mut st = srv.mock.st();
+        let id = st
+            .sandboxes
+            .values()
+            .find(|s| s.labels.get("io.kubernetes.pod.uid").map(String::as_str) == Some("hp"))
+            .map(|s| s.id.clone())
+            .expect("hp id");
+        let ns = st.sandbox_ns.get_mut(&id).expect("hp namespace options");
+        ns.pid = NamespaceMode::Container as i32;
+        ns.ipc = NamespaceMode::Pod as i32;
+    }
+    assert_eq!(modes(observed("hp").await.expect("hp")), (f, f, f, f));
+
+    // No reported namespace options: unknown, never `false`.
+    srv.mock.st().hide_sandbox_namespaces = true;
+    assert_eq!(
+        modes(observed("pl").await.expect("pl")),
+        (None, None, None, None)
+    );
+    srv.mock.st().hide_sandbox_namespaces = false;
+
+    // A listing carries no status: unknown there too.
+    let list = rt.list_sandboxes().await.expect("list");
+    assert!(
+        list.iter()
+            .all(|s| s.host_pid.is_none() && s.host_ipc.is_none() && s.share_pid.is_none()),
+        "{list:?}"
+    );
 }

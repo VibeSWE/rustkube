@@ -2117,7 +2117,10 @@ impl<E: KubeletEnv> Worker<E> {
                     &follow_up,
                     &cfg.runtime_handler,
                     cfg.user_namespace_required,
-                    |s, req| rt.sandbox_matches_handler(s, req),
+                    // Astra R2 P1-1: a mode mismatch is positively stale.
+                    |s, req| {
+                        rt.sandbox_matches_handler(s, req) && sandbox_namespace_modes_match(&pod, s)
+                    },
                 ) {
                     let mode = if cfg.user_namespace_required
                         && matches!(&follow_up, Ok(Some(s)) if !sandbox_has_user_namespace(s))
@@ -2195,6 +2198,15 @@ impl<E: KubeletEnv> Worker<E> {
                              Pod requires {:?}; refusing to adopt it",
                             s.runtime_handler, cfg.runtime_handler
                         ),
+                    ));
+                }
+                // Astra R2 P1-1: an `AlreadyExists` sandbox with other
+                // PID / IPC modes never reaches CNI `ADD` or a container
+                // start (the stale follow-up below then tears it down).
+                if !sandbox_namespace_modes_match(&self.pod, &s) {
+                    return Err(err(
+                        ErrorKind::Runtime,
+                        namespace_modes_mismatch(&self.pod, &s),
                     ));
                 }
                 if cfg.user_namespace_required && !sandbox_has_user_namespace(&s) {
@@ -3151,7 +3163,14 @@ impl<E: KubeletEnv> Worker<E> {
                 }
             }
             let c = rk_api_core::validation::ephemeral_as_container(common);
-            if !ec.target_container_name.is_empty() {
+            // Astra R2 P2-1: upstream PID namespace precedence — `hostPID`
+            // (NODE) and `shareProcessNamespace` (POD) win over
+            // `targetContainerName`, so the target is never looked up (an
+            // exited target must not block the debug container) and never
+            // sent to the runtime.
+            if pod_level_pid_namespace(&pod) {
+                self.st.pid_targets.remove(&common.name);
+            } else if !ec.target_container_name.is_empty() {
                 let target = groups
                     .get(&ec.target_container_name)
                     .and_then(|g| g.current.as_ref())
@@ -5366,23 +5385,46 @@ fn has_image_volumes(pod: &v1::Pod) -> bool {
 /// private-PID sandbox for a `hostPID` node-debug pod, or a host-PID one
 /// for a regular pod); a mismatch is recreated.
 pub(crate) fn sandbox_namespace_modes_match(pod: &v1::Pod, s: &SandboxInfo) -> bool {
-    s.host_pid == pod.spec.host_pid
-        && s.host_ipc == pod.spec.host_ipc
-        && s.share_pid == pod.spec.share_process_namespace.unwrap_or(false)
+    // Astra R2 P1-2: an unknown (`None`) mode never matches — neither
+    // `false` nor `true` — so an unreported mode fails closed.
+    s.host_pid == Some(pod.spec.host_pid)
+        && s.host_ipc == Some(pod.spec.host_ipc)
+        && s.share_pid == Some(pod.spec.share_process_namespace.unwrap_or(false))
+        && s.host_network == Some(pod.spec.host_network)
+}
+
+/// `true` when every container of `pod` shares one pod-level PID namespace
+/// (`hostPID`: the node's; `shareProcessNamespace`: the pod's) — the
+/// upstream NODE / POD modes that take precedence over an ephemeral
+/// container's `targetContainerName`.
+fn pod_level_pid_namespace(pod: &v1::Pod) -> bool {
+    pod.spec.host_pid || pod.spec.share_process_namespace == Some(true)
 }
 
 /// Event text for a [`sandbox_namespace_modes_match`] mismatch.
 fn namespace_modes_mismatch(pod: &v1::Pod, s: &SandboxInfo) -> String {
     format!(
-        "sandbox namespace modes (hostPID={}, hostIPC={}, shareProcessNamespace={}) do not match \
-         the pod (hostPID={}, hostIPC={}, shareProcessNamespace={})",
-        s.host_pid,
-        s.host_ipc,
-        s.share_pid,
+        "sandbox namespace modes (hostPID={}, hostIPC={}, shareProcessNamespace={}, \
+         hostNetwork={}) do not match the pod (hostPID={}, hostIPC={}, \
+         shareProcessNamespace={}, hostNetwork={})",
+        mode_text(s.host_pid),
+        mode_text(s.host_ipc),
+        mode_text(s.share_pid),
+        mode_text(s.host_network),
         pod.spec.host_pid,
         pod.spec.host_ipc,
-        pod.spec.share_process_namespace.unwrap_or(false)
+        pod.spec.share_process_namespace.unwrap_or(false),
+        pod.spec.host_network
     )
+}
+
+/// `true` / `false` / `unknown` for a [`namespace_modes_mismatch`] event.
+fn mode_text(m: Option<bool>) -> &'static str {
+    match m {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    }
 }
 
 /// The sandbox request of `pod` (uid `uid`), carrying every isolation
@@ -5513,9 +5555,10 @@ mod tests {
             runtime_handler: Some(String::new()),
             user_namespace: None,
             user_ns: None,
-            host_pid,
-            host_ipc,
-            share_pid,
+            host_pid: Some(host_pid),
+            host_ipc: Some(host_ipc),
+            share_pid: Some(share_pid),
+            host_network: Some(false),
         };
         let mut pod = v1::Pod::default();
         assert!(sandbox_namespace_modes_match(
@@ -5563,6 +5606,23 @@ mod tests {
                 && why.contains("shareProcessNamespace=true"),
             "{why}"
         );
+        // Astra R2 P1-2: an unknown mode matches neither `false` nor `true`.
+        let pod = v1::Pod::default();
+        for unknown in 0..4 {
+            let mut s = info(false, false, false);
+            match unknown {
+                0 => s.host_pid = None,
+                1 => s.host_ipc = None,
+                2 => s.share_pid = None,
+                _ => s.host_network = None,
+            }
+            assert!(!sandbox_namespace_modes_match(&pod, &s), "{unknown}");
+            assert!(namespace_modes_mismatch(&pod, &s).contains("=unknown"));
+        }
+        // ... and a hostNetwork mismatch is a mismatch too.
+        let mut hn = info(false, false, false);
+        hn.host_network = Some(true);
+        assert!(!sandbox_namespace_modes_match(&pod, &hn));
     }
 
     fn info(name: &str, attempt: u32) -> ContainerInfo {
@@ -5592,9 +5652,10 @@ mod tests {
             runtime_handler: h.map(str::to_owned),
             user_namespace: None,
             user_ns: None,
-            host_pid: false,
-            host_ipc: false,
-            share_pid: false,
+            host_pid: Some(false),
+            host_ipc: Some(false),
+            share_pid: Some(false),
+            host_network: Some(false),
         };
         assert!(sandbox_matches_required_handler(&sb(Some("")), ""));
         assert!(sandbox_matches_required_handler(&sb(None), ""));
@@ -5625,9 +5686,10 @@ mod tests {
             runtime_handler: h.map(str::to_owned),
             user_namespace: None,
             user_ns: None,
-            host_pid: false,
-            host_ipc: false,
-            share_pid: false,
+            host_pid: Some(false),
+            host_ipc: Some(false),
+            share_pid: Some(false),
+            host_network: Some(false),
         };
         assert!(!post_create_sandbox_confirmed_stale(&Ok(None), "runsc"));
         assert!(!post_create_sandbox_confirmed_stale(

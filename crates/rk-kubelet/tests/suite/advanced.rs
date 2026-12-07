@@ -968,6 +968,44 @@ async fn ephemeral_container_starts_once_in_the_running_pod() {
     h.kubelet.shutdown().await;
 }
 
+/// Astra R2 P2-1: `hostPID` (NODE) and `shareProcessNamespace` (POD) take
+/// precedence over `targetContainerName` BEFORE the target lookup: with the
+/// target exited, the debug container still starts (no
+/// `CreateContainerConfigError`) and no `pid_target` reaches the runtime.
+#[tokio::test(start_paused = true)]
+async fn pod_level_pid_namespace_ignores_an_exited_debug_target() {
+    for host_pid in [false, true] {
+        let h = Harness::start().await;
+        let mut p = pod("web", vec![container("app"), container("keep")]);
+        p.spec.restart_policy = "Never".to_owned();
+        if host_pid {
+            p.spec.host_pid = true;
+        } else {
+            p.spec.share_process_namespace = Some(true);
+        }
+        let uid = h.create_pod(&p).metadata.uid;
+        ready(&h, "web").await;
+        let app_id = h.containers_named(&uid, "app").first().unwrap().id.clone();
+        h.rt.crash(&app_id, 0);
+        wait_until("target exited", Duration::from_secs(30), || {
+            h.pod("web")
+                .is_some_and(|p| status_of(&p, "app").is_some_and(|s| s.state.terminated.is_some()))
+        })
+        .await;
+
+        add_debugger(&h, "app");
+        wait_until("debugger running", Duration::from_secs(30), || {
+            h.pod("web")
+                .is_some_and(|p| eph_status(&p).is_some_and(|s| s.state.running.is_some()))
+        })
+        .await;
+        let dbg = h.containers_named(&uid, "debugger");
+        let cfg = h.rt.container_config(&dbg.first().unwrap().id).unwrap();
+        assert_eq!(cfg.pid_target, None, "hostPID={host_pid}");
+        h.kubelet.shutdown().await;
+    }
+}
+
 /// A runtime that cannot join another container's pid namespace still runs
 /// the debugger in the pod (network / volumes), says so, and a running
 /// ephemeral container is stopped with the pod.

@@ -708,6 +708,63 @@ pub fn reported_user_namespace(st: &PodSandboxStatus) -> Option<UserNamespaceMap
         .map(mapping_of)
 }
 
+/// Observed namespace modes of a sandbox, from the runtime's own record
+/// (`PodSandboxStatus.linux.namespaces.options`), never from creation-time
+/// annotations (Astra R2 P1-2). `None` = unknown: options not reported, or
+/// a mode (e.g. `TARGET`, an unknown enum value) that has no pod-level
+/// meaning — the kubelet never treats it as private / `false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReportedNamespaceModes {
+    /// `pid == NODE`.
+    pub host_pid: Option<bool>,
+    /// `ipc == NODE`.
+    pub host_ipc: Option<bool>,
+    /// `pid == POD` (`shareProcessNamespace`).
+    pub share_pid: Option<bool>,
+    /// `network == NODE`.
+    pub host_network: Option<bool>,
+}
+
+/// [`ReportedNamespaceModes`] of a `PodSandboxStatus`.
+#[must_use]
+pub fn reported_namespace_modes(st: &PodSandboxStatus) -> ReportedNamespaceModes {
+    let Some(o) = st
+        .linux
+        .as_ref()
+        .and_then(|l| l.namespaces.as_ref())
+        .and_then(|n| n.options.as_ref())
+    else {
+        return ReportedNamespaceModes::default();
+    };
+    let mode = |v: i32| {
+        [
+            NamespaceMode::Pod,
+            NamespaceMode::Container,
+            NamespaceMode::Node,
+            NamespaceMode::Target,
+        ]
+        .into_iter()
+        .find(|m| *m as i32 == v)
+    };
+    let (host_pid, share_pid) = match mode(o.pid) {
+        Some(NamespaceMode::Node) => (Some(true), Some(false)),
+        Some(NamespaceMode::Pod) => (Some(false), Some(true)),
+        Some(NamespaceMode::Container) => (Some(false), Some(false)),
+        Some(NamespaceMode::Target) | None => (None, None),
+    };
+    let node_or_pod = |v: i32| match mode(v) {
+        Some(NamespaceMode::Node) => Some(true),
+        Some(NamespaceMode::Pod) => Some(false),
+        Some(NamespaceMode::Container | NamespaceMode::Target) | None => None,
+    };
+    ReportedNamespaceModes {
+        host_pid,
+        host_ipc: node_or_pod(o.ipc),
+        share_pid,
+        host_network: node_or_pod(o.network),
+    }
+}
+
 /// Persistent staging owner of a backend ([`CriPodRuntime::owner_key`]).
 fn backend_owner_key(endpoint: &CriEndpoint, handler: &str) -> String {
     let ep = endpoint.to_string();
@@ -1249,7 +1306,6 @@ impl CriPodRuntime {
 
     fn sandbox_info(&self, pod_uid: String, sb: &PodSandbox) -> SandboxInfo {
         let meta = sb.metadata.clone().unwrap_or_default();
-        let ann = |k: &str| sb.annotations.get(k).map(String::as_str) == Some("true");
         SandboxInfo {
             pod_uid,
             name: meta.name,
@@ -1263,12 +1319,13 @@ impl CriPodRuntime {
             // Proven only on demand ([`Self::pod_sandbox_impl`]).
             user_namespace: None,
             user_ns: None,
-            // Recorded at creation ([`Self::sandbox_config`]); a sandbox
-            // without the annotations (older adapter) reports `false`, so a
-            // hostPID / hostIPC / shared-PID pod recreates it.
-            host_pid: ann(ANNOTATION_HOST_PID),
-            host_ipc: ann(ANNOTATION_HOST_IPC),
-            share_pid: ann(ANNOTATION_SHARE_PID),
+            // Astra R2 P1-2: observed only from the runtime's
+            // `PodSandboxStatus` ([`Self::pod_sandbox_impl`]), never from
+            // creation annotations; unknown here (a listing).
+            host_pid: None,
+            host_ipc: None,
+            share_pid: None,
+            host_network: None,
         }
     }
 
@@ -2081,6 +2138,17 @@ impl CriPodRuntime {
             return Ok(None);
         };
         let mut info = self.sandbox_info(pod_uid.to_owned(), &sb);
+        // Astra R2 P1-2: the namespace modes the runtime actually reports.
+        let status = self.client.pod_sandbox_status(&sb.id).await?;
+        let modes = status
+            .status
+            .as_ref()
+            .map(reported_namespace_modes)
+            .unwrap_or_default();
+        info.host_pid = modes.host_pid;
+        info.host_ipc = modes.host_ipc;
+        info.share_pid = modes.share_pid;
+        info.host_network = modes.host_network;
         info.user_namespace = Box::pin(self.sandbox_user_namespace(&sb)).await?;
         info.user_ns = info
             .user_namespace
@@ -2526,6 +2594,68 @@ mod tests {
         let plain = pod_namespace_options(&SandboxConfig::default());
         assert_eq!(plain.pid, NamespaceMode::Container as i32);
         assert_eq!(plain.ipc, NamespaceMode::Pod as i32);
+    }
+
+    /// Astra R2 P1-2: status namespace options map to observed modes;
+    /// absent options and `TARGET` / unknown values stay unknown.
+    #[test]
+    fn reported_namespace_modes_preserve_unknown() {
+        use crate::proto::{LinuxPodSandboxStatus, Namespace};
+        let status = |o: Option<NamespaceOption>| PodSandboxStatus {
+            linux: Some(LinuxPodSandboxStatus {
+                namespaces: Some(Namespace { options: o }),
+            }),
+            ..PodSandboxStatus::default()
+        };
+        let opts = |network: NamespaceMode, pid: i32, ipc: i32| NamespaceOption {
+            network: network as i32,
+            pid,
+            ipc,
+            ..NamespaceOption::default()
+        };
+        let (t, f) = (Some(true), Some(false));
+        let m = reported_namespace_modes(&status(Some(opts(
+            NamespaceMode::Node,
+            NamespaceMode::Node as i32,
+            NamespaceMode::Node as i32,
+        ))));
+        assert_eq!(
+            (m.host_pid, m.host_ipc, m.share_pid, m.host_network),
+            (t, t, f, t)
+        );
+        let m = reported_namespace_modes(&status(Some(opts(
+            NamespaceMode::Pod,
+            NamespaceMode::Pod as i32,
+            NamespaceMode::Pod as i32,
+        ))));
+        assert_eq!(
+            (m.host_pid, m.host_ipc, m.share_pid, m.host_network),
+            (f, f, t, f)
+        );
+        let m = reported_namespace_modes(&status(Some(opts(
+            NamespaceMode::Pod,
+            NamespaceMode::Container as i32,
+            NamespaceMode::Pod as i32,
+        ))));
+        assert_eq!(
+            (m.host_pid, m.host_ipc, m.share_pid, m.host_network),
+            (f, f, f, f)
+        );
+        // TARGET PID / CONTAINER IPC / out-of-range values: unknown.
+        let m = reported_namespace_modes(&status(Some(opts(
+            NamespaceMode::Container,
+            NamespaceMode::Target as i32,
+            99,
+        ))));
+        assert_eq!(m, ReportedNamespaceModes::default());
+        assert_eq!(
+            reported_namespace_modes(&status(None)),
+            ReportedNamespaceModes::default()
+        );
+        assert_eq!(
+            reported_namespace_modes(&PodSandboxStatus::default()),
+            ReportedNamespaceModes::default()
+        );
     }
 
     #[test]

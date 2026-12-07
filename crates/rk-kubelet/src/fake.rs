@@ -1324,6 +1324,9 @@ struct RtState {
     /// Pod UID -> provenance of a Ready sandbox that "appears" (created by
     /// another actor) right before that pod's next `create_sandbox` runs.
     create_races: BTreeMap<String, Option<String>>,
+    /// Pod UID -> `(host_pid, host_ipc, share_pid)` of the `create_races`
+    /// sandbox (default: the request's own modes).
+    race_modes: BTreeMap<String, (bool, bool, bool)>,
     /// Remaining injected transient `list_sandboxes` failures.
     fail_list_sandboxes: u32,
     /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
@@ -1494,6 +1497,7 @@ impl FakeRuntime {
                     hold_log_drain: HashSet::new(),
                     unknown_log_drain: HashSet::new(),
                     create_races: BTreeMap::new(),
+                    race_modes: BTreeMap::new(),
                     fail_list_sandboxes: 0,
                     reject_user_namespaces: false,
                     omit_user_namespace_in_list: false,
@@ -1863,6 +1867,16 @@ impl FakeRuntime {
             .insert(pod_uid.to_owned(), handler);
     }
 
+    /// [`Self::race_sandbox_on_next_create`] (default handler), but the
+    /// raced sandbox has the given `(host_pid, host_ipc, share_pid)`
+    /// namespace modes instead of the request's.
+    pub fn race_sandbox_modes_on_next_create(&self, pod_uid: &str, modes: (bool, bool, bool)) {
+        let mut st = lock(&self.inner.state);
+        st.race_modes.insert(pod_uid.to_owned(), modes);
+        st.create_races
+            .insert(pod_uid.to_owned(), Some(String::new()));
+    }
+
     /// [`Self::race_sandbox_on_next_create`], and the racing actor also runs
     /// `hook` right after its sandbox appeared (e.g. attaches the pod network
     /// via [`FakeNetwork::attach_out_of_band`]).
@@ -2227,6 +2241,11 @@ impl PodRuntime for FakeRuntime {
             RtInner::op(&mut st, format!("race_sandbox {}", cfg.pod_uid));
             let mut raced = cfg.clone();
             raced.runtime_handler = handler.clone().unwrap_or_default();
+            if let Some((hp, hi, sp)) = st.race_modes.remove(&cfg.pod_uid) {
+                raced.host_pid = hp;
+                raced.host_ipc = hi;
+                raced.share_pid = sp;
+            }
             st.sandboxes
                 .entry(cfg.pod_uid.clone())
                 .or_insert((raced, true, now, handler));
@@ -2477,9 +2496,10 @@ impl PodRuntime for FakeRuntime {
                                         .and_then(crate::runtime::UserNamespaceMapping::to_user_ns)
                                 })
                             },
-                            host_pid: cfg.host_pid,
-                            host_ipc: cfg.host_ipc,
-                            share_pid: cfg.share_pid,
+                            host_pid: Some(cfg.host_pid),
+                            host_ipc: Some(cfg.host_ipc),
+                            share_pid: Some(cfg.share_pid),
+                            host_network: Some(cfg.host_network),
                         })
                         .collect()))
                 }
@@ -2524,9 +2544,10 @@ impl PodRuntime for FakeRuntime {
                             .as_ref()
                             .and_then(crate::runtime::UserNamespaceMapping::to_user_ns)
                     }),
-                    host_pid: cfg.host_pid,
-                    host_ipc: cfg.host_ipc,
-                    share_pid: cfg.share_pid,
+                    host_pid: Some(cfg.host_pid),
+                    host_ipc: Some(cfg.host_ipc),
+                    share_pid: Some(cfg.share_pid),
+                    host_network: Some(cfg.host_network),
                 },
             )))
         };

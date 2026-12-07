@@ -711,3 +711,52 @@ async fn host_pid_ipc_pod_never_adopts_a_mismatched_sandbox() {
     );
     h.kubelet.shutdown().await;
 }
+/// Astra R2 P1-1: an idempotent `create_sandbox` that returns a sandbox
+/// raced into existence with OTHER namespace modes (private PID / IPC for a
+/// `hostPID` + `hostIPC` pod, or no shared PID namespace for a
+/// `shareProcessNamespace` pod) is refused by the post-create verification
+/// and torn down BEFORE any CNI `ADD` or container start, then re-created.
+#[tokio::test(start_paused = true)]
+async fn post_create_namespace_mode_mismatch_never_reaches_cni_or_start() {
+    let h = Harness::start().await;
+    h.net.log_ops_to(Arc::clone(&h.rt));
+    for (name, host, share) in [("race-host", true, false), ("race-share", false, true)] {
+        let uid = format!("uid-{name}");
+        let app = format!("app-{name}");
+        h.rt.race_sandbox_modes_on_next_create(&uid, (false, false, false));
+        let mut p = pod(name, vec![container(&app)]);
+        p.spec.host_pid = host;
+        p.spec.host_ipc = host;
+        p.spec.share_process_namespace = Some(share);
+        h.api.force_next_uid("pods", &uid);
+        let _created = h.create_pod(&p);
+        wait_until(
+            "re-created with the pod's modes",
+            Duration::from_secs(120),
+            || {
+                h.pod(name).is_some_and(|p| p.status.phase == "Running")
+                    && h.rt.sandbox_config(&uid).is_some_and(|c| {
+                        c.host_pid == host && c.host_ipc == host && c.share_pid == share
+                    })
+            },
+        )
+        .await;
+        let ops = h.rt.op_names();
+        let first = |prefix: String| ops.iter().position(|o| o.starts_with(&prefix));
+        let raced_at = first(format!("race_sandbox {uid}")).expect("race injected");
+        let removed_at = first(format!("remove_sandbox {uid}")).expect("mismatch torn down");
+        let add_at = first(format!("cni_add {uid}")).expect("network attached eventually");
+        let start_at = first(format!("start {app}#")).expect("container started eventually");
+        assert!(raced_at < removed_at, "{name}: {ops:?}");
+        assert!(
+            removed_at < add_at,
+            "{name}: CNI ADD on a mismatched sandbox: {ops:?}"
+        );
+        assert!(
+            removed_at < start_at,
+            "{name}: started in a mismatched sandbox: {ops:?}"
+        );
+        assert!(h.has_event("FailedCreatePodSandBox", "namespace modes"));
+    }
+    h.kubelet.shutdown().await;
+}
