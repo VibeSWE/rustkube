@@ -109,6 +109,8 @@ pub struct CsiVolume {
     /// `VolumeAttachment.status.attachmentMetadata` passed as CSI
     /// `publish_context` into `NodeStageVolume` and `NodePublishVolume`.
     pub publish_context: BTreeMap<String, String>,
+    /// PV `spec.volumeMode: Block` (raw block `volume_capability`).
+    pub block: bool,
 }
 
 /// How a pod's `persistentVolumeClaim` resolved.
@@ -149,9 +151,9 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
         Vec::new()
     }
     /// CSI `NodeExpandVolume` of the published volume `volume_name` of
-    /// `pod_uid` to `required_bytes` (see
-    /// [`crate::volume_expansion`]); hosts that cannot expand answer
-    /// [`CsiExpandOutcome::NotSupported`] (the default).
+    /// `pod_uid` to `required_bytes` with the resolved `nodeExpandSecretRef`
+    /// `secrets` (see [`crate::volume_expansion`]); hosts that cannot expand
+    /// answer [`CsiExpandOutcome::NotSupported`] (the default).
     ///
     /// # Errors
     /// [`ErrorKind::Volume`] for retryable failures (transport, non-final
@@ -161,6 +163,7 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
         _pod_uid: &str,
         _volume_name: &str,
         _required_bytes: i64,
+        _secrets: &BTreeMap<String, String>,
     ) -> Result<CsiExpandOutcome> {
         Ok(CsiExpandOutcome::NotSupported)
     }
@@ -406,6 +409,7 @@ pub trait VolumeManager: Send + Sync + 'static {
         _pod_uid: &str,
         _volume_name: &str,
         _required_bytes: i64,
+        _secrets: &BTreeMap<String, String>,
     ) -> Result<CsiExpandOutcome> {
         Ok(CsiExpandOutcome::NotSupported)
     }
@@ -851,6 +855,7 @@ fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<Csi
         access_modes: pv.spec.access_modes.clone(),
         mount_options: pv.spec.mount_options.clone(),
         publish_context: BTreeMap::new(),
+        block: false,
     })
 }
 
@@ -868,6 +873,7 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
             access_modes: pv.spec.access_modes.clone(),
             mount_options: pv.spec.mount_options.clone(),
             publish_context: BTreeMap::new(),
+            block: pv.spec.volume_mode.as_deref() == Some("Block"),
         });
     }
     if let Some(adopted) = local_path_csi_volume(pv_name, pv) {
@@ -3485,6 +3491,7 @@ impl VolumeManager for HostVolumeManager {
         pod_uid: &str,
         volume_name: &str,
         required_bytes: i64,
+        secrets: &BTreeMap<String, String>,
     ) -> Result<CsiExpandOutcome> {
         // Like `publish`, never under a lock stripe (a CSI RPC may take
         // minutes): the pod's own worker is the only caller and runs its
@@ -3492,7 +3499,7 @@ impl VolumeManager for HostVolumeManager {
         let Some(CsiHost(host)) = &self.csi else {
             return Ok(CsiExpandOutcome::NotSupported);
         };
-        host.expand(pod_uid, volume_name, required_bytes)
+        host.expand(pod_uid, volume_name, required_bytes, secrets)
     }
 
     fn recorded_image_volumes(&self, pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {

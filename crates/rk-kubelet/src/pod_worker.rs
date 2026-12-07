@@ -73,7 +73,9 @@ use crate::status::{
     regular_containers_done, rejected_pod_status, restart_policy,
 };
 use crate::termination_order::TerminationOrdering;
-use crate::volume_expansion::{ClaimVolume, ExpansionReport, claim_volumes, expand_claim_volume};
+use crate::volume_expansion::{
+    ClaimVolume, ExpansionReport, NodeExpansionMemo, claim_volumes, expand_claim_volume,
+};
 use crate::volumes::{
     ImageVolume, PodVolumes, VolumeManager, VolumeSources, container_mounts,
     fetch_volume_sources_with, forced_read_only, plan_volumes,
@@ -584,10 +586,10 @@ struct PodState {
     /// owed after the last fresh volume setup: the sandbox (and so every
     /// container) waits for it, like upstream's uncertain mount.
     mount_expansion_pending: bool,
-    /// Per pod volume: target size of a terminal node-expansion outcome
-    /// (read-only, unsupported, `FAILED_PRECONDITION`) not retried while
-    /// the target is unchanged.
-    expansion_settled: HashMap<String, i64>,
+    /// Per pod volume: node-local expansion memory of the current
+    /// publication (size applied on this node, terminal outcomes, final
+    /// errors); reset by every fresh volume setup.
+    expansion: HashMap<String, NodeExpansionMemo>,
     /// Per pod volume: last online node-expansion error reported (an
     /// unchanged error is not re-recorded on every refresh).
     expansion_error: HashMap<String, String>,
@@ -1716,7 +1718,7 @@ impl<E: KubeletEnv> Worker<E> {
         // the setup below persisted the ownership records (the GC roots):
         // image GC never sweeps a layer pulled for a volume in between.
         let sh = Arc::clone(&self.sh);
-        let _publication = if has_image_volumes(&self.pod) {
+        let publication = if has_image_volumes(&self.pod) {
             Some(sh.image_gc_gate.read().await)
         } else {
             None
@@ -1793,6 +1795,10 @@ impl<E: KubeletEnv> Worker<E> {
                 self.st.volumes_refresh_at =
                     Some(Instant::now() + self.sh.config.volume_refresh_interval);
                 self.st.mount_expansion_pending = true;
+                self.st.expansion.clear();
+                // The ownership records are persisted: release the image-GC
+                // gate before any (minutes-long) expansion RPC / API retry.
+                drop(publication);
                 Ok(Box::pin(self.expand_on_mount()).await)
             }
             Err(e) => {
@@ -1844,26 +1850,28 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let mut first: Option<Error> = None;
         for vol in claim_volumes(&self.pod, &sources) {
-            let settled = self.st.expansion_settled.get(&vol.volume).copied();
+            let mut memo = self.st.expansion.remove(&vol.volume).unwrap_or_default();
             let (vols, uid, name) = (
                 Arc::clone(&self.sh.deps.volumes),
                 self.uid.clone(),
                 vol.volume.clone(),
             );
-            let expand = move |bytes: i64| {
+            let expand = move |bytes: i64, secrets: BTreeMap<String, String>| {
                 let (vols, uid, name) = (Arc::clone(&vols), uid.clone(), name.clone());
                 async move {
-                    tokio::task::spawn_blocking(move || vols.expand_csi(&uid, &name, bytes))
-                        .await
-                        .map_err(|e| err(ErrorKind::Volume, format!("volume expansion task: {e}")))
-                        .and_then(|r| r)
+                    tokio::task::spawn_blocking(move || {
+                        vols.expand_csi(&uid, &name, bytes, &secrets)
+                    })
+                    .await
+                    .map_err(|e| err(ErrorKind::Volume, format!("volume expansion task: {e}")))
+                    .and_then(|r| r)
                 }
             };
             let now = self.sh.deps.clock.now();
-            let client = &*self.sh.deps.client;
-            let res =
-                Box::pin(expand_claim_volume(client, &self.sh.ctx, &vol, settled, now, expand))
-                    .await;
+            let (client, ctx) = (&*self.sh.deps.client, &self.sh.ctx);
+            let fut = expand_claim_volume(client, ctx, &vol, &mut memo, now, expand);
+            let res = Box::pin(fut).await;
+            self.st.expansion.insert(vol.volume.clone(), memo);
             match res {
                 Ok(report) => {
                     self.st.expansion_error.remove(&vol.volume);
@@ -1894,13 +1902,9 @@ impl<E: KubeletEnv> Worker<E> {
         first.map_or(Ok(()), Err)
     }
 
-    /// Events + memo for one [`ExpansionReport`] (upstream
+    /// Events for one [`ExpansionReport`] (upstream
     /// `FileSystemResizeSuccessful` / `FileSystemResizeFailed`).
     async fn report_expansion(&mut self, vol: &ClaimVolume, report: &ExpansionReport) {
-        match report.settled_target() {
-            Some(t) => self.st.expansion_settled.insert(vol.volume.clone(), t),
-            None => self.st.expansion_settled.remove(&vol.volume),
-        };
         let pv = &vol.csi.pv_name;
         let (ty, why, msg) = match report {
             ExpansionReport::Expanded { .. } => (

@@ -325,6 +325,7 @@ pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
         access_mode: Some(access_mode(&v.access_modes, v.read_only)),
         volume_attributes: v.volume_attributes.clone(),
         publish_context: v.publish_context.clone(),
+        block: v.block,
         ..CsiVolumeSpec::default()
     })
 }
@@ -649,6 +650,7 @@ impl CsiVolumeHost for NodeCsi {
         pod_uid: &str,
         volume_name: &str,
         required_bytes: i64,
+        secrets: &BTreeMap<String, String>,
     ) -> Result<CsiExpandOutcome, Error> {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
         // Upstream `csiTimeout` bounds the RPC (the driver keeps its own
@@ -656,7 +658,7 @@ impl CsiVolumeHost for NodeCsi {
         let expanded = self.runtime.block_on(tokio::time::timeout(
             self.timeout,
             self.manager
-                .expand_pod_volume(&uid, volume_name, required_bytes),
+                .expand_pod_volume(&uid, volume_name, required_bytes, secrets.clone()),
         ));
         match expanded {
             Ok(result) => expand_outcome(result),
@@ -1238,10 +1240,13 @@ mod tests {
             })),
         }];
         let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
+        let grow = |secrets: BTreeMap<String, String>| {
+            let m = Arc::clone(&mgr);
+            blocking(move || m.expand_csi("uid-grow", "data", GI2, &secrets))
+        };
 
         // Not published yet: retryable, no RPC.
-        let m = Arc::clone(&mgr);
-        let early = blocking(move || m.expand_csi("uid-grow", "data", GI2)).await;
+        let early = grow(BTreeMap::new()).await;
         assert!(early.is_err(), "unpublished volume: {early:?}");
         assert!(driver.expand_requests().is_empty());
 
@@ -1249,8 +1254,8 @@ mod tests {
         blocking(move || m.setup("uid-grow", &plan))
             .await
             .expect("setup");
-        let m = Arc::clone(&mgr);
-        let out = blocking(move || m.expand_csi("uid-grow", "data", GI2)).await;
+        let secrets = BTreeMap::from([("csi.storage.k8s.io/x".to_owned(), "v".to_owned())]);
+        let out = grow(secrets.clone()).await;
         assert_eq!(out.expect("expand"), CsiExpandOutcome::Expanded);
         let stage = driver.stage_requests().pop().expect("stage request");
         let publish = driver.publish_requests().pop().expect("publish request");
@@ -1280,7 +1285,7 @@ mod tests {
             req.volume_capability, publish.volume_capability,
             "same access mode / fsType / mount flags as the publication"
         );
-        assert!(req.secrets.is_empty());
+        assert_eq!(req.secrets, secrets, "nodeExpandSecretRef secrets");
 
         // Final vs retryable gRPC codes (upstream isFinalError / inUseError /
         // isInfeasibleError).
@@ -1294,8 +1299,7 @@ mod tests {
             (Code::Unavailable, None),
         ] {
             driver.inject(NODE_EXPAND_VOLUME, Fault::Fail(code, "boom".to_owned()));
-            let m = Arc::clone(&mgr);
-            let got = blocking(move || m.expand_csi("uid-grow", "data", GI2)).await;
+            let got = grow(BTreeMap::new()).await;
             match (want, &got) {
                 (Some(class), Ok(CsiExpandOutcome::Failed { class: c, message })) => {
                     assert_eq!(*c, class, "{code:?}");
@@ -1310,11 +1314,36 @@ mod tests {
         blocking(move || m.teardown("uid-grow"))
             .await
             .expect("teardown");
-        let m = Arc::clone(&mgr);
-        let gone = blocking(move || m.expand_csi("uid-grow", "data", GI2)).await;
+        let gone = grow(BTreeMap::new()).await;
         assert!(gone.is_err(), "torn-down volume: {gone:?}");
         assert_eq!(driver.expand_requests().len(), 5);
         csi.shutdown();
+    }
+
+    #[test]
+    fn volume_spec_keeps_raw_block_mode() {
+        let fs = CsiVolume {
+            pv_name: "pv-b".to_owned(),
+            driver: "d".to_owned(),
+            volume_handle: "h".to_owned(),
+            ..CsiVolume::default()
+        };
+        let block = CsiVolume {
+            block: true,
+            ..fs.clone()
+        };
+        let csi_of = |v: &CsiVolume| match volume_spec(v) {
+            VolumeSpec::Csi(c) => c,
+            other => panic!("not CSI: {other:?}"),
+        };
+        assert!(!csi_of(&fs).block);
+        let spec = csi_of(&block);
+        assert!(spec.block, "volumeMode: Block survives the adapter");
+        assert_ne!(
+            spec.capability(None),
+            csi_of(&fs).capability(None),
+            "raw block volume_capability (publish and NodeExpandVolume)"
+        );
     }
 
     #[test]
