@@ -479,7 +479,7 @@ fn copied_add(n: usize) {
 /// Bytes copied since the last call, resetting the counter.
 #[cfg(test)]
 fn copied_take() -> usize {
-    COPIED.with(|c| c.take())
+    COPIED.with(core::cell::Cell::take)
 }
 
 impl<'a> Reader<'a> {
@@ -680,6 +680,34 @@ mod tests {
         fn header_agrees_with_decode(raw in prop::collection::vec(any::<u8>(), 0..512)) {
             let h = LogEntry::header(&raw).ok();
             let d = LogEntry::decode(&raw).ok().map(|e| (e.term, e.index));
+            prop_assert_eq!(h, d);
+        }
+
+        /// Same agreement on malformed bodies that still carry a valid CRC (random
+        /// bytes almost never pass the CRC, so the test above mostly compares `BadCrc`):
+        /// overwrite one byte, truncate or extend the body, reseal, and require the
+        /// same verdict and the same error text.
+        #[test]
+        fn header_agrees_with_decode_on_resealed_mutations(
+            e in entry_strategy(),
+            at in any::<prop::sample::Index>(),
+            byte in any::<u8>(),
+            cut in any::<prop::sample::Index>(),
+            extra in prop::collection::vec(any::<u8>(), 0..4),
+        ) {
+            let mut buf = Vec::new();
+            e.encode_into(&mut buf).unwrap();
+            let mut body = buf[..buf.len() - CRC_LEN].to_vec();
+            let i = at.index(body.len());
+            body[i] = byte;
+            body.truncate(cut.index(body.len() + 1).max(i));
+            body.extend_from_slice(&extra);
+            let crc = crc32c(&body);
+            body.extend_from_slice(&crc.to_le_bytes());
+            let h = LogEntry::header(&body).map_err(|err| err.to_string());
+            let d = LogEntry::decode(&body)
+                .map(|e| (e.term, e.index))
+                .map_err(|err| err.to_string());
             prop_assert_eq!(h, d);
         }
 
