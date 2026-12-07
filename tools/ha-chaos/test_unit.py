@@ -163,6 +163,7 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(a.scenario_list, ["partition", "leader-kill"])
         for bad in (["--bin-dir", "/x", "--scenarios", "nope"],
                     ["--bin-dir", "/x", "--stall-seconds", "0"],
+                    ["--bin-dir", "/x", "--raft-tick-ms", "0"],
                     ["--bin-dir", "/x", "--stale-writes", "0"]):
             with self.assertRaises(SystemExit):
                 mod.parse_args(bad)
@@ -881,6 +882,7 @@ class TestGateEligibility(unittest.TestCase):
             (["--stall-p95-ms", "300"], None, "--stall-p95-ms"),
             (["--failover-sla-seconds", "9"], None, "--failover-sla-seconds"),
             (["--partition-seconds", "0.5"], None, "--partition-seconds"),
+            (["--raft-tick-ms", "200"], None, "--raft-tick-ms"),
             ([], lambda r: r.update(server_evidence={"ok": False}), "evidence"),
             ([], lambda r: r.pop("server_evidence"), "evidence"),
             ([], lambda r: r.update(global_verified=False), "global verification"),
@@ -1019,16 +1021,21 @@ class TestFixedStallSchedule(unittest.TestCase):
                 c.sigcont = lambda i: events.append(("cont", i, time.monotonic()))  # type: ignore
                 c.status = lambda i, timeout=2.0: {"role": "follower"}  # type: ignore
                 c.wait_converged = lambda *a, **k: 0.0  # type: ignore
+                # raft_tick_ms=1: derived budget 1.04 s > --stall-seconds 0.4, so the
+                # leader is held for the derived window, never the shorter stall.
                 args = mod.parse_args(["--bin-dir", d, "--stall-seconds", "0.4",
+                                       "--raft-tick-ms", "1",
                                        "--warmup-seconds", "0.15", "--settle-seconds", "0.05"])
+                window = mod.leader_stall_window_seconds(0.4, 1)
+                self.assertAlmostEqual(window, 1.04)
                 ctx = mod.Ctx(c, args)
                 with self.assertRaises(mod.GateError):
                     mod.scenario_leader_stall(ctx)
                 kinds = [e[0] for e in events]
                 self.assertEqual(kinds, ["stop", "cont"])
                 held = events[1][2] - events[0][2]
-                self.assertGreaterEqual(held, 0.38)
-                self.assertLess(held, 0.4 + mod.MAX_RESUME_LATENESS_SECONDS,
+                self.assertGreaterEqual(held, window - 0.02)
+                self.assertLess(held, window + mod.MAX_RESUME_LATENESS_SECONDS,
                                 "SIGCONT was delayed past the fixed stall deadline")
         finally:
             fc.close()
@@ -1057,14 +1064,143 @@ class TestFixedStallSchedule(unittest.TestCase):
     def test_verify_leader_stall_uses_the_fixed_budget(self) -> None:
         ok = {"leader_after": 2, "stalled_voter": 1, "election_seconds": 1.2,
               "first_majority_ack_seconds": 1.5}
-        mod.verify_leader_stall(ok, 2.0, 5.0)
+        mod.verify_leader_stall(ok, 2.0, 2.0)
         for bad in ({"election_seconds": None}, {"election_seconds": 2.5},
                     {"first_majority_ack_seconds": None},
-                    {"first_majority_ack_seconds": 4.0}, {"leader_after": 1}):
+                    {"first_majority_ack_seconds": 4.0}, {"leader_after": 1},
+                    {"scheduled_stall_seconds": 1.9}):
             m = dict(ok)
             m.update(bad)
             with self.assertRaises(mod.GateError):
-                mod.verify_leader_stall(m, 2.0, 5.0)
+                mod.verify_leader_stall(m, 2.0, 2.0)
+        # A window shorter than the budget is a harness misconfiguration, never a PASS.
+        with self.assertRaises(mod.GateError):
+            mod.verify_leader_stall(ok, 2.0, 1.9)
+
+
+class TestLeaderStallBudget(unittest.TestCase):
+    """B2: the leader-stall election deadline / SIGSTOP window derive from the Raft
+    tick (PreVote dropped under the stopped leader's lease + a full randomized retry,
+    as in etcd-raft), never from `--stall-seconds` / `--failover-sla-seconds`."""
+
+    def test_mirrors_rk_raft_store_node_config(self) -> None:
+        self.assertEqual(mod.RAFT_ELECTION_TICKS, 10)
+        self.assertEqual(mod.DEFAULT_RAFT_TICK_MS, 100)
+        self.assertEqual(mod.LEADER_STALL_SLACK_SECONDS, 1.0)
+
+    def test_derived_budget_for_default_and_custom_ticks(self) -> None:
+        for tick, emax, budget in ((100, 2.0, 5.0), (50, 1.0, 3.0), (200, 4.0, 9.0),
+                                   (25, 0.5, 2.0), (1, 0.02, 1.04)):
+            self.assertAlmostEqual(mod.election_max_seconds(tick), emax, msg=tick)
+            self.assertAlmostEqual(mod.leader_stall_budget_seconds(tick), budget, msg=tick)
+        self.assertAlmostEqual(mod.leader_stall_budget_seconds(100, election_ticks=5), 3.0)
+
+    def test_window_is_never_shorter_than_stall_or_budget(self) -> None:
+        self.assertEqual(mod.leader_stall_window_seconds(2.0, 100), 5.0)
+        self.assertEqual(mod.leader_stall_window_seconds(2.0, 50), 3.0)
+        self.assertEqual(mod.leader_stall_window_seconds(7.5, 100), 7.5)
+        self.assertEqual(mod.leader_stall_window_seconds(2.0, 25), 2.0)
+
+    def test_regression_prevote_retry_failover_passes_within_derived_budget(self) -> None:
+        a = mod.parse_args(["--bin-dir", "/x"])
+        budget = mod.leader_stall_budget_seconds(a.raft_tick_ms)
+        window = mod.leader_stall_window_seconds(a.stall_seconds, a.raft_tick_ms)
+        self.assertEqual((budget, window), (5.0, 5.0))
+        m = {"leader_after": 2, "stalled_voter": 1, "election_seconds": 2.8,
+             "first_majority_ack_seconds": 3.1, "scheduled_stall_seconds": window}
+        mod.verify_leader_stall(m, budget, window)
+        # The pre-fix fixed 2 s window (min(stall, SLA)) rejects the same legal failover.
+        with self.assertRaises(mod.GateError):
+            mod.verify_leader_stall(m, min(a.stall_seconds, a.failover_sla_seconds),
+                                    a.stall_seconds)
+
+    def test_exceeding_the_derived_budget_still_fails(self) -> None:
+        ok = {"leader_after": 2, "stalled_voter": 1, "election_seconds": 2.8,
+              "first_majority_ack_seconds": 3.1, "scheduled_stall_seconds": 5.0}
+        for bad in ({"election_seconds": 5.2}, {"first_majority_ack_seconds": 5.2},
+                    {"election_seconds": None}, {"first_majority_ack_seconds": None},
+                    {"leader_after": 1}, {"leader_after": 0},
+                    {"scheduled_stall_seconds": 2.0}):
+            m = dict(ok)
+            m.update(bad)
+            with self.assertRaises(mod.GateError, msg=bad):
+                mod.verify_leader_stall(m, 5.0, 5.0)
+        # A custom tick scales the budget both ways: 50 ms -> 3.0 s.
+        tight = dict(ok, election_seconds=3.2, first_majority_ack_seconds=3.3,
+                     scheduled_stall_seconds=3.0)
+        with self.assertRaises(mod.GateError):
+            mod.verify_leader_stall(tight, mod.leader_stall_budget_seconds(50),
+                                    mod.leader_stall_window_seconds(2.0, 50))
+
+    def test_leader_stall_ignores_the_failover_sla(self) -> None:
+        captured: dict = {}
+
+        def fake_stall(ctx, name, target, how, stall_seconds=None):  # type: ignore
+            captured.update(name=name, target=target, how=how, stall_seconds=stall_seconds)
+            return None, {"leader_after": 3, "stalled_voter": 1, "election_seconds": 4.1,
+                          "first_majority_ack_seconds": 4.4,
+                          "scheduled_stall_seconds": stall_seconds}
+
+        a = mod.parse_args(["--bin-dir", "/x", "--failover-sla-seconds", "3"])
+        with mock.patch.object(mod, "_stall", fake_stall):
+            m = mod.scenario_leader_stall(mod.Ctx(None, a))  # type: ignore[arg-type]
+        self.assertEqual(captured, {"name": "leader-stall", "target": "leader",
+                                    "how": "sigstop", "stall_seconds": 5.0})
+        self.assertEqual(m["leader_stall_budget_seconds"], 5.0)
+        self.assertEqual(m["leader_stall_window_seconds"], 5.0)
+        self.assertEqual(m["election_max_seconds"], 2.0)
+        self.assertEqual(m["raft_tick_ms"], 100)
+        late = {"leader_after": 3, "stalled_voter": 1, "election_seconds": 5.2,
+                "first_majority_ack_seconds": 5.3}
+        with mock.patch.object(mod, "_stall", lambda *x, **k: (None, dict(late))):
+            with self.assertRaises(mod.GateError):
+                mod.scenario_leader_stall(mod.Ctx(None, a))  # type: ignore[arg-type]
+
+    def test_other_scenarios_keep_their_deadlines(self) -> None:
+        captured: list = []
+
+        def fake_stall(ctx, name, target, how, stall_seconds=None):  # type: ignore
+            captured.append((name, target, how, stall_seconds))
+            return None, {}
+
+        a = mod.parse_args(["--bin-dir", "/x"])
+        with mock.patch.object(mod, "_stall", fake_stall):
+            mod.scenario_process_stall(mod.Ctx(None, a))  # type: ignore[arg-type]
+        # process-stall still stalls for exactly --stall-seconds (no override).
+        self.assertEqual(captured, [("process-stall", "follower", "sigstop", None)])
+        self.assertEqual(a.stall_seconds, mod.GATE_MIN_STALL_SECONDS)
+        self.assertEqual(a.failover_sla_seconds, 5.0)
+        self.assertLessEqual(a.failover_sla_seconds, mod.GATE_MAX_FAILOVER_SLA_SECONDS)
+
+    def test_leader_kill_still_enforces_failover_sla(self) -> None:
+        def fake_run(ctx, name, fault):  # type: ignore
+            return None, {"election_seconds": 3.2, "first_ack_after_kill_seconds": 3.3}
+
+        a = mod.parse_args(["--bin-dir", "/x", "--failover-sla-seconds", "3"])
+        ctx = mod.Ctx(None, a)  # type: ignore[arg-type]
+        with mock.patch.object(mod, "run_with_workload", fake_run):
+            with self.assertRaisesRegex(mod.GateError, r"leader-kill: re-election took 3.2s"):
+                mod.scenario_leader_kill(ctx)
+
+    def test_defaults_are_gate_eligible_and_slow_tick_is_not(self) -> None:
+        a = mod.parse_args(["--bin-dir", "/x"])
+        ok, ex = mod.gate_eligibility(_full_report(), a)
+        self.assertTrue(ok, ex)
+        a = mod.parse_args(["--bin-dir", "/x", "--raft-tick-ms", "200"])
+        ok, ex = mod.gate_eligibility(_full_report(), a)
+        self.assertFalse(ok)
+        self.assertTrue(any("--raft-tick-ms 200" in x and "9.0s" in x for x in ex), ex)
+
+    def test_run_sh_parses_and_passes_no_loosening_defaults(self) -> None:
+        sh = TOOLS_DIR / "run.sh"
+        r = subprocess.run(["bash", "-n", str(sh)], capture_output=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        code = "\n".join(ln for ln in sh.read_text().splitlines()
+                         if not ln.lstrip().startswith("#"))
+        self.assertIn('exec python3 "$script_dir/test_ha_chaos.py" "$@"', code)
+        for flag in ("--raft-tick-ms", "--stall-seconds", "--failover-sla-seconds",
+                     "--stall-p95-ms", "--partition-seconds"):
+            self.assertNotIn(flag, code, f"run.sh must not override {flag}")
 
 
 class _StubVoter:
@@ -1941,7 +2077,7 @@ class TestLeaderStallMajorityProbe(unittest.TestCase):
                         "acknowledged probes must be required to converge")
         mod.verify_leader_stall({"leader_after": 2, "stalled_voter": 1,
                                  "election_seconds": elected,
-                                 "first_majority_ack_seconds": first_ack}, 2.0, 5.0)
+                                 "first_majority_ack_seconds": first_ack}, 2.0, 2.0)
 
     def test_no_majority_ack_still_fails(self) -> None:
         wl, elected, first_ack, _ = self._run(False, 0.5)
@@ -1950,7 +2086,7 @@ class TestLeaderStallMajorityProbe(unittest.TestCase):
         with self.assertRaises(mod.GateError):
             mod.verify_leader_stall({"leader_after": 2, "stalled_voter": 1,
                                      "election_seconds": 0.3,
-                                     "first_majority_ack_seconds": first_ack}, 0.5, 5.0)
+                                     "first_majority_ack_seconds": first_ack}, 0.5, 0.5)
 
 
 class StallFakeCluster(FakeCluster):
@@ -2034,7 +2170,9 @@ class TestLeaderStallProgressCountsMajorityProbe(unittest.TestCase):
                 c.sigcont = fc.sigcont  # type: ignore[method-assign]
                 c.status = lambda i, timeout=2.0: {"role": "follower"}  # type: ignore
                 c.wait_converged = lambda *a, **k: 0.0  # type: ignore
+                # raft_tick_ms=25: derived budget = 2 * 0.5 + 1 = 2.0 s = the window.
                 args = mod.parse_args(["--bin-dir", d, "--stall-seconds", "2",
+                                       "--raft-tick-ms", "25",
                                        "--warmup-seconds", "0.3", "--settle-seconds", "0.1"])
                 ctx = mod.Ctx(c, args)
                 m = mod.scenario_leader_stall(ctx)
@@ -2051,6 +2189,10 @@ class TestLeaderStallProgressCountsMajorityProbe(unittest.TestCase):
         self.assertIsNotNone(m["first_majority_ack_seconds"])
         self.assertLessEqual(m["first_majority_ack_seconds"], 2.0)
         self.assertEqual(m["leader_after"], 2)
+        self.assertEqual(m["leader_stall_budget_seconds"], 2.0)
+        self.assertEqual(m["leader_stall_window_seconds"], 2.0)
+        self.assertEqual(m["scheduled_stall_seconds"], 2.0)
+        self.assertEqual(m["raft_tick_ms"], 25)
         # The writer's latency series is its own: the write that sat on the stopped
         # leader through SIGCONT is in it, the probe acks are not.
         self.assertGreaterEqual(m["max_ms"], 1900.0)
