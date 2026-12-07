@@ -532,7 +532,7 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
 /// `rk-apiserver`'s own HTTPS server: the pipeline's extra headers (`ETag`,
 /// `Vary`, `Cache-Control`, **`Content-Encoding`**, `Location`, `Expires`)
 /// are forwarded, and `304 Not Modified` carries no body and no
-/// `Content-Type` (`HEAD` bodies are dropped once, in [`handle`]).
+/// `Content-Type` (`head`-classified bodies are dropped once, in [`handle`]).
 fn full(r: RestResponse) -> Response<ResBody> {
     let not_modified = r.code == 304;
     let body = if not_modified {
@@ -562,20 +562,46 @@ fn full(r: RestResponse) -> Response<ResBody> {
     resp
 }
 
-/// `HEAD`: drops a complete body, keeping the `GET` representation's
-/// `Content-Length` (no HTTP/2 DATA frame is ever sent).
-fn strip_head_body(mut resp: Response<ResBody>) -> Response<ResBody> {
+/// Drops any response body when the request's classified authorization verb
+/// is `head`.
+///
+/// For canonical `HEAD` (`preserve_content_length == true`), keeps the `GET`
+/// representation's `Content-Length` on buffered bodies (RFC 9110 §9.3.2; no
+/// HTTP/2 DATA frame is ever sent). For non-canonical spellings classified as
+/// `head` (e.g. `head`, `Head`, `hEaD`), HTTP framing layers only treat exact
+/// `HEAD` as bodiless, so framing headers are normalized to `Content-Length: 0`
+/// (omitted on `1xx`/`204`/`304`) alongside the empty body so zero body bytes
+/// are emitted cleanly on the wire.
+fn strip_head_body(
+    mut resp: Response<ResBody>,
+    preserve_content_length: bool,
+) -> Response<ResBody> {
     let status = resp.status();
-    // A bodiless response (`304`, or a `HEAD` watch whose `GET` would be an
-    // unbounded stream) gets no `Content-Length`.
-    let len = match resp.body_mut() {
-        ResBody::Full(body) => body.take().map(|b| b.len()),
-        ResBody::Stream(_) | ResBody::Proxied(_) => None,
+    let has_body_length = !status.is_informational()
+        && status != StatusCode::NO_CONTENT
+        && status != StatusCode::NOT_MODIFIED;
+    // Always drop buffered, streamed, and proxied bodies so no handler can
+    // ever emit body bytes on the wire for a `head`-classified request.
+    let (len, dropped_stream) = match core::mem::replace(resp.body_mut(), ResBody::Full(None)) {
+        ResBody::Full(body) => (body.map(|b| b.len()), false),
+        ResBody::Stream(_) | ResBody::Proxied(_) => (None, true),
     };
-    if let Some(len) = len {
-        if status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
+    if dropped_stream {
+        resp.headers_mut().remove(http::header::TRANSFER_ENCODING);
+    }
+    if preserve_content_length {
+        if let Some(len) = len {
+            if has_body_length {
+                resp.headers_mut()
+                    .insert(CONTENT_LENGTH, HeaderValue::from(len));
+            }
+        }
+    } else {
+        resp.headers_mut().remove(CONTENT_LENGTH);
+        resp.headers_mut().remove(http::header::TRANSFER_ENCODING);
+        if has_body_length {
             resp.headers_mut()
-                .insert(CONTENT_LENGTH, HeaderValue::from(len));
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
         }
     }
     resp
@@ -709,7 +735,8 @@ fn handle_metrics(
     // upstream and `rustkube-server-single` has no `--profiling` flag to
     // disable it), reset the metrics registry and return `"metrics reset\n"`.
     // Any other authorized method serves the Prometheus/OpenMetrics scrape
-    // (`HEAD` body is stripped by `strip_head_body` in `handle`).
+    // (any `head`-classified method's body is stripped by `strip_head_body` in
+    // `handle`; non-canonical `head` spellings skip encoding altogether).
     let verb = rk_wire::non_resource_verb(raw_method);
     if let Some(denied) = authorize_non_resource(authz, identity, raw_method, "/metrics", accept) {
         return *denied;
@@ -729,14 +756,23 @@ fn handle_metrics(
     } else {
         Format::PrometheusText004
     };
-    let mut encoder = MetricsEncoder::new().with_format(format);
-    let mut out = String::new();
-    let body = encoder.encode_to_string(rk_metrics::global(), &mut out);
     let ct = if format == Format::OpenMetrics100 {
         rk_metrics::OPENMETRICS_CONTENT_TYPE
     } else {
         PROMETHEUS_CONTENT_TYPE
     };
+    if verb == "head" && raw_method != "HEAD" {
+        let resp = full(RestResponse {
+            code: 200,
+            content_type: ct,
+            body: Vec::new(),
+            ..RestResponse::default()
+        });
+        return (resp, 200, String::new());
+    }
+    let mut encoder = MetricsEncoder::new().with_format(format);
+    let mut out = String::new();
+    let body = encoder.encode_to_string(rk_metrics::global(), &mut out);
     let resp = full(RestResponse {
         code: 200,
         content_type: ct,
@@ -1236,7 +1272,7 @@ where
         // `HEAD` never streams (matches `rk-apiserver`): the watch is dropped
         // (cancelling it) and only its headers are sent — no `pump` task, no
         // HTTP/2 DATA frame.
-        RestReply::Watch(w) if method == Method::Head => {
+        RestReply::Watch(w) if rk_wire::non_resource_verb(raw_method) == "head" => {
             let ct = w.content_type;
             drop(w);
             if let Some(p) = permit.as_ref() {
@@ -1493,7 +1529,8 @@ where
 {
     let started = StdInstant::now();
     let raw_method = req.method().as_str().to_owned();
-    let is_head = req.method() == http::Method::HEAD;
+    let is_canonical_head = req.method() == http::Method::HEAD;
+    let is_head_verb = rk_wire::non_resource_verb(&raw_method) == "head";
     let method = Method::parse(&raw_method);
     let target = req
         .uri()
@@ -1516,8 +1553,8 @@ where
     let completion =
         build_audit_completion(captured, &mut outcome, &raw_method, &target, path, duration);
     shared.audit.record_completion(completion);
-    if is_head {
-        strip_head_body(outcome.response)
+    if is_head_verb {
+        strip_head_body(outcome.response, is_canonical_head)
     } else {
         outcome.response
     }
