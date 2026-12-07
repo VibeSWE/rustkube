@@ -16,13 +16,30 @@ Options:
   --no-metrics                 Disable dedicated metrics listener
   --node-name <NAME>           Kubernetes Node name (default: rustkube-node)
   --node-ip <IP>               Node InternalIP (default: 127.0.0.1)
-  --service-cidr <CIDR>        Service ClusterIP range (default: 10.96.0.0/12)
+  --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
+                               logs, exec, attach, port-forward and nodes/proxy to
+                               the API server (default: 0 = ephemeral; upstream uses 10250)
+  --proxy-backend-ca <PATH>    PEM CA bundle that https pod/service/node backends of */proxy
+                               may chain to, besides the cluster CA (always verified)
+  --service-cidr <CIDR[,CIDR]> Service ClusterIP range, single or dual-stack v4,v6 (default: 10.96.0.0/12)
+  --service-cluster-ip-range <CIDR[,CIDR]>
+                               Alias for --service-cidr (upstream kube-apiserver flag name)
+  --service-node-port-range <RANGE>
+                               Inclusive Service NodePort range, e.g. 30000-32767 (default: 30000-32767)
   --pod-cidr <CIDR>            Pod network CIDR (default: 10.244.0.0/16)
   --cluster-dns <IP>           Cluster DNS IP for pod /etc/resolv.conf (default: 10.96.0.10)
   --cluster-domain <DOMAIN>    Cluster DNS domain suffix (default: cluster.local)
   --resolv-conf <PATH>         Host resolv.conf for dnsPolicy=Default (default: /etc/resolv.conf)
   --no-controllers             Disable in-process rk-controller-manager core controllers
   --no-proxy                   Disable in-process rk-proxy nftables service proxy
+  --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
+                               socket-LB fast path over nftables; falls back to nftables
+                               when BPF is unavailable)
+  --proxy-bpf-pin-root <PATH>  Absolute bpffs root for hybrid socket-LB pins (default:
+                               /sys/fs/bpf/rustkube-proxy; node dir = <PATH>/<encoded node>)
+  --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1 (kubectl top)
+  --no-aggregation             Do not serve apiregistration.k8s.io APIServices (no aggregated
+                               extension API servers; built-in groups stay served)
   --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
   --ephemeral                  Use volatile in-memory storage instead of durable RaftStore
   --kms-key-file <PATH>        Encrypt Secrets at rest via rk-crypto-kms LocalKms (0600 32B/64-hex KEK)
@@ -40,8 +57,11 @@ Options:
   --spawn-runtime              Start and own rustkube-anchor + rustkube-rt (stopped, with
                                every container, on shutdown)
   --runtime-bin-dir <PATH>     Dir of rustkube-anchor/-rt/-launch (default: this binary's dir)
-  --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); the server
-                               creates and owns <PATH>/rk-managed-<pid>-<nonce> for its pods
+  --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); with
+                               --spawn-runtime the server creates and owns
+                               <PATH>/rk-managed-<pid>-<nonce> for its pods; with an external
+                               --runtime-socket runtime, that runtime's --cgroup-parent (read
+                               by the built-in metrics.k8s.io for container usage)
   --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d)
   --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
@@ -51,6 +71,8 @@ Options:
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
   --wal-slots <N>              Number of WAL ring slots (default: 4 single-node, 8 HA)
   --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
+  --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
+  --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
   --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
                                keep renewing their certs, but no new node can enroll
   --bootstrap-token <ID.SECRET>
@@ -63,6 +85,25 @@ Options:
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
+  --service-account-issuer <URL>
+                               ServiceAccount token issuer, repeatable: the first signs
+                               new tokens, all are accepted (default:
+                               https://kubernetes.default.svc.cluster.local)
+  --service-account-jwks-uri <URL>
+                               jwks_uri advertised at /.well-known/openid-configuration
+                               (default: https://<external host>:<port>/openid/v1/jwks;
+                               empty derives from the external address)
+  --allow-insecure-apiservice-tls[=BOOL]
+                               Dial APIServices with insecureSkipTLSVerify: true, sending the
+                               front-proxy client cert over unverified TLS (default: false)
+  --psa-exempt-usernames <A,B> Pod Security Admission: exempt authenticated usernames
+                               (comma-separated, repeatable)
+  --psa-exempt-namespaces <A,B>
+                               Pod Security Admission: exempt namespaces (comma-separated,
+                               repeatable)
+  --psa-exempt-runtime-classes <A,B>
+                               Pod Security Admission: exempt spec.runtimeClassName values
+                               (comma-separated, repeatable)
   -h, --help                   Show this help message
 
 HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-cluster`, or `--ha-voter`):
