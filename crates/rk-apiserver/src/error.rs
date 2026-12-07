@@ -166,10 +166,10 @@ impl ApiError {
 
     /// A PUT whose body `metadata.uid` names another object: the storage UID
     /// precondition (`rest.defaultUpdatedObjectInfo.Preconditions`,
-    /// `registry/rest/update.go:201`) fails in `storage.Preconditions.Check`
-    /// (`storage/interfaces.go:145`) with `ErrCodeInvalidObj`, which
+    /// `registry/rest/update.go:201-202`) fails in `storage.Preconditions.Check`
+    /// (`storage/interfaces.go:145`) with `ErrCodeInvalidObj` (`4`), which
     /// `storeerr.InterpretUpdateError` reports as `errors.NewConflict` on the
-    /// resource. `key` is the object's etcd key; `have` is empty when the
+    /// resource. `key` is the object's etcd/storage key; `have` is empty when the
     /// object does not exist (create-on-update).
     #[cold]
     #[inline(never)]
@@ -279,10 +279,12 @@ impl ApiError {
     }
 
     /// `responsewriters.ErrorToAPIStatus`
-    /// (`apiserver/pkg/endpoints/handlers/responsewriters/status.go:72-80`):
-    /// HTTP 500 with `reason: ""` (`StatusReasonUnknown`) and raw error text
-    /// when an unwrapped error (such as SMP / SSA version conversion) escapes
-    /// a REST handler.
+    /// (`apiserver/pkg/endpoints/handlers/responsewriters/status.go:60-81` at
+    /// v1.37.3): HTTP `500` with `reason: ""` (`StatusReasonUnknown`) and raw
+    /// error text when an unwrapped non-`StatusError` (such as SMP / SSA
+    /// version conversion or `strconv.ParseUint` from
+    /// `APIObjectVersioner.ObjectResourceVersion` during `Store.Update`)
+    /// escapes a REST handler.
     #[cold]
     #[inline(never)]
     #[must_use]
