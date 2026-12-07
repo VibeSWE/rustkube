@@ -1763,37 +1763,88 @@ pub fn validate_sub_path(sub: &str) -> Result<()> {
     Ok(())
 }
 
-/// Only `mountPropagation: None` (the default; private binds) is
-/// implemented: `HostToContainer` / `Bidirectional` (and unknown values)
-/// are rejected instead of silently running with private propagation.
+/// Validates `volumeMounts[].mountPropagation` for one container and maps it
+/// onto [`rk_mount::MountPropagation`] (`None` → `rprivate`,
+/// `HostToContainer` → `rslave`, `Bidirectional` → `rshared`).
+///
+/// The kubelet never trusts the API server's admission alone
+/// (defense-in-depth, fail closed): `Bidirectional` lets mounts made inside
+/// the container propagate into the **host** mount namespace, so it is
+/// refused unless
+/// * the container is `securityContext.privileged: true` (upstream
+///   `validateMountPropagation`),
+/// * the effective mount is writable (`read_only`: `volumeMounts[].readOnly`
+///   or a kubelet-forced read-only volume — a mount event propagating out of
+///   a read-only bind could never be the requested intent), and
+/// * the pod does not run in a user namespace (`hostUsers: false`: an
+///   idmapped bind is private to the pod's user namespace and must never be
+///   a peer of a host mount).
+///
+/// Unknown values (including other spellings such as `rshared`) are refused
+/// instead of silently running with private propagation.
 ///
 /// # Errors
 /// [`ErrorKind::Config`].
-pub fn validate_mount_propagation(vm: &v1::VolumeMount) -> Result<()> {
-    match vm.mount_propagation.as_deref() {
-        None | Some("" | "None") => Ok(()),
-        Some(other) => Err(err(
+pub fn validate_mount_propagation(
+    vm: &v1::VolumeMount,
+    privileged: bool,
+    read_only: bool,
+    user_namespaced: bool,
+) -> Result<rk_mount::MountPropagation> {
+    let raw = vm.mount_propagation.as_deref();
+    let Some(mode) = rk_mount::MountPropagation::parse(raw) else {
+        return Err(err(
             ErrorKind::Config,
             format!(
-                "volumeMount {:?}: mountPropagation {other:?} is not supported (only \"None\")",
-                vm.name
+                "volumeMount {:?}: mountPropagation {:?} is not supported (supported: \"None\", \"HostToContainer\", \"Bidirectional\")",
+                vm.name,
+                raw.unwrap_or_default()
             ),
-        )),
+        ));
+    };
+    if mode == rk_mount::MountPropagation::Bidirectional {
+        let why = if !privileged {
+            Some("is available only to privileged containers")
+        } else if read_only {
+            Some("is not allowed on a read-only mount")
+        } else if user_namespaced {
+            Some("is not allowed in a pod with hostUsers: false")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(err(
+                ErrorKind::Config,
+                format!(
+                    "volumeMount {:?}: mountPropagation \"Bidirectional\" {why}",
+                    vm.name
+                ),
+            ));
+        }
     }
+    Ok(mode)
 }
 
 /// Maps a container's `volumeMounts` onto runtime [`Mount`]s. Volumes in
 /// `read_only` ([`forced_read_only`]) are always bound read-only.
+/// `user_namespaced` is the pod's `hostUsers: false`
+/// ([`validate_mount_propagation`]).
 ///
 /// # Errors
 /// [`ErrorKind::Config`] for unknown volumes / bad `subPath` / unsupported
-/// `mountPropagation`.
+/// or unauthorized `mountPropagation`.
 pub fn container_mounts(
     c: &v1::Container,
     vols: &PodVolumes,
     read_only: &BTreeSet<String>,
+    user_namespaced: bool,
     expand_env: &dyn Fn(&str) -> String,
 ) -> Result<Vec<Mount>> {
+    let privileged = c
+        .security_context
+        .as_deref()
+        .and_then(|s| s.privileged)
+        .unwrap_or(false);
     c.volume_mounts
         .iter()
         .map(|vm| {
@@ -1809,7 +1860,9 @@ pub fn container_mounts(
                 expand_env(&vm.sub_path_expr)
             };
             validate_sub_path(&sub)?;
-            validate_mount_propagation(vm)?;
+            let effective_ro = vm.read_only || read_only.contains(&vm.name);
+            let propagation =
+                validate_mount_propagation(vm, privileged, effective_ro, user_namespaced)?;
             if !vm.mount_path.starts_with('/') {
                 return Err(err(
                     ErrorKind::Config,
@@ -1821,11 +1874,12 @@ pub fn container_mounts(
                 root: vols.handles.get(&vm.name).cloned(),
                 sub_path: sub,
                 container_path: vm.mount_path.clone(),
-                read_only: vm.read_only || read_only.contains(&vm.name),
+                read_only: effective_ro,
                 atomic_writer: read_only.contains(&vm.name),
                 kubelet_managed: vols.managed.contains(&vm.name),
                 create_missing_sub_path: vols.kubelet_managed.contains(&vm.name),
                 is_host_path: vols.host_paths.contains(&vm.name),
+                propagation,
             })
         })
         .collect()
@@ -3590,8 +3644,8 @@ mod managed_tests {
                 ..v1::VolumeMount::default()
             });
         }
-        let mounts =
-            container_mounts(&c, &vols, &BTreeSet::new(), &|s| s.to_owned()).expect("mounts");
+        let mounts = container_mounts(&c, &vols, &BTreeSet::new(), false, &|s| s.to_owned())
+            .expect("mounts");
         let managed: Vec<(&str, bool)> = mounts
             .iter()
             .map(|m| (m.container_path.as_str(), m.kubelet_managed))

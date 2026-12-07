@@ -1339,6 +1339,7 @@ mod tests {
             subpath_symlinks_beneath: false,
             root_identity: Some((1, 2)),
             host_path: false,
+            propagation: Default::default(),
         }];
         let mut buf = Vec::new();
         assert!(encode_record(

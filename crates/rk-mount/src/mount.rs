@@ -64,6 +64,88 @@ impl Propagation {
     }
 }
 
+/// Kubernetes `volumeMounts[].mountPropagation` (`core/v1.MountPropagationMode`),
+/// the single mapping shared by the kubelet, its runtime adapters and
+/// `rustkube-rt`. [`Self::propagation`] is the recursive kernel propagation
+/// type each mode is published with:
+///
+/// | Kubernetes | [`Propagation`] | host → container | container → host |
+/// | :--- | :--- | :---: | :---: |
+/// | `None` (default) | [`Propagation::RPrivate`] | no | no |
+/// | `HostToContainer` | [`Propagation::RSlave`] | yes | no |
+/// | `Bidirectional` | [`Propagation::RShared`] | yes | yes |
+///
+/// `Bidirectional` is privileged-only (upstream `validateMountPropagation`);
+/// every layer that publishes it re-checks that itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MountPropagation {
+    /// `None`: private binds, nothing propagates either way.
+    #[default]
+    None,
+    /// `HostToContainer`: host mounts beneath the source propagate into the
+    /// container; mounts made in the container never reach the host.
+    HostToContainer,
+    /// `Bidirectional`: as `HostToContainer`, and mounts made in the
+    /// container beneath the volume propagate back to the host (CSI node
+    /// plugins, FUSE mounters).
+    Bidirectional,
+}
+
+impl MountPropagation {
+    /// Parses the API value; an unset or empty field is `None` (the
+    /// upstream default). Values are case-sensitive, like the API enum.
+    #[must_use]
+    pub fn parse(v: Option<&str>) -> Option<Self> {
+        match v {
+            None | Some("" | "None") => Some(Self::None),
+            Some("HostToContainer") => Some(Self::HostToContainer),
+            Some("Bidirectional") => Some(Self::Bidirectional),
+            Some(_) => None,
+        }
+    }
+
+    /// The API spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::HostToContainer => "HostToContainer",
+            Self::Bidirectional => "Bidirectional",
+        }
+    }
+
+    /// The recursive kernel propagation type of the published bind.
+    #[must_use]
+    pub const fn propagation(self) -> Propagation {
+        match self {
+            Self::None => Propagation::RPrivate,
+            Self::HostToContainer => Propagation::RSlave,
+            Self::Bidirectional => Propagation::RShared,
+        }
+    }
+
+    /// Wire code (`0` / `1` / `2`), the CRI `MountPropagation` numbering.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::HostToContainer => 1,
+            Self::Bidirectional => 2,
+        }
+    }
+
+    /// Inverse of [`Self::code`]; unknown codes are `None` (fail closed).
+    #[must_use]
+    pub const fn from_code(c: u8) -> Option<Self> {
+        match c {
+            0 => Some(Self::None),
+            1 => Some(Self::HostToContainer),
+            2 => Some(Self::Bidirectional),
+            _ => None,
+        }
+    }
+}
+
 /// Per-mount attributes for a published mount.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MountAttrs {
@@ -792,6 +874,57 @@ mod tests {
             b"5 1 0:9 / /noswap rw,noswap - tmpfs noswap rw\n",
             5
         ));
+    }
+
+    #[test]
+    fn mount_propagation_maps_api_values_onto_kernel_types() {
+        use MountPropagation as M;
+        for (v, want, prop) in [
+            (None, M::None, Propagation::RPrivate),
+            (Some(""), M::None, Propagation::RPrivate),
+            (Some("None"), M::None, Propagation::RPrivate),
+            (
+                Some("HostToContainer"),
+                M::HostToContainer,
+                Propagation::RSlave,
+            ),
+            (
+                Some("Bidirectional"),
+                M::Bidirectional,
+                Propagation::RShared,
+            ),
+        ] {
+            let got = M::parse(v).expect("known value");
+            assert_eq!(got, want);
+            assert_eq!(got.propagation(), prop);
+            assert_eq!(M::from_code(got.code()), Some(got));
+            assert_eq!(M::parse(Some(got.as_str())), Some(got));
+        }
+        for bad in [
+            "none",
+            "bidirectional",
+            "rshared",
+            "rslave",
+            "Private",
+            " None",
+        ] {
+            assert_eq!(M::parse(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(M::from_code(3), None);
+        assert_eq!(M::default(), M::None);
+        // `MS_SHARED` / `MS_SLAVE` / `MS_PRIVATE`, always recursive.
+        assert_eq!(
+            Propagation::RShared.flags(),
+            MountPropagationFlags::SHARED | MountPropagationFlags::REC
+        );
+        assert_eq!(
+            Propagation::RSlave.flags(),
+            MountPropagationFlags::DOWNSTREAM | MountPropagationFlags::REC
+        );
+        assert_eq!(
+            Propagation::RPrivate.flags(),
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC
+        );
     }
 
     #[test]

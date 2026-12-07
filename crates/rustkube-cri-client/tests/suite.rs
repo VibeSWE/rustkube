@@ -1002,6 +1002,7 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
             kubelet_managed: true,
             create_missing_sub_path: true,
             is_host_path: false,
+            propagation: Default::default(),
         }],
         security: SecurityConfig {
             uid: 1000,

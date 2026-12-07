@@ -44,9 +44,9 @@ pub use fsgroup::{
     requires_permission_change,
 };
 pub use mount::{
-    AttachedMount, DetachedTree, MountAttrs, NoSwap, Propagation, ST_NOSYMFOLLOW, TMPFS_MAGIC,
-    TmpfsMount, TmpfsOptions, bind_subpath, clone_tree, inherited_mount_flags, is_mount_root,
-    mount_flags_from_statvfs, mount_id, mount_tmpfs,
+    AttachedMount, DetachedTree, MountAttrs, MountPropagation, NoSwap, Propagation, ST_NOSYMFOLLOW,
+    TMPFS_MAGIC, TmpfsMount, TmpfsOptions, bind_subpath, clone_tree, inherited_mount_flags,
+    is_mount_root, mount_flags_from_statvfs, mount_id, mount_tmpfs,
 };
 pub use resolve::{
     MAX_COMPONENT_LEN, MAX_PATH_LEN, Resolved, ensure_dir_beneath, ensure_dir_beneath_strict,

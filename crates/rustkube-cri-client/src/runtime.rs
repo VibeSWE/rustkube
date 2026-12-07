@@ -155,9 +155,9 @@ use crate::proto::{
     ContainerState, ContainerStatus, CreateContainerRequest, ExecRequest,
     IdMapping as CriIdMapping, Image, ImageSpec, Int64Value, KeyValue, LinuxContainerConfig,
     LinuxContainerResources, LinuxContainerSecurityContext, LinuxPodSandboxConfig,
-    LinuxSandboxSecurityContext, Mount as CriMount, NamespaceMode, NamespaceOption, PodSandbox,
-    PodSandboxConfig, PodSandboxFilter, PodSandboxMetadata, PodSandboxState, PodSandboxStatus,
-    UserNamespace,
+    LinuxSandboxSecurityContext, Mount as CriMount, MountPropagation, NamespaceMode,
+    NamespaceOption, PodSandbox, PodSandboxConfig, PodSandboxFilter, PodSandboxMetadata,
+    PodSandboxState, PodSandboxStatus, UserNamespace,
 };
 use crate::visibility::{MountNamespaceProbe, ProcMountNamespaceProbe, StagingVisibility};
 
@@ -176,6 +176,26 @@ pub const LABEL_CONTAINER_ID: &str = "io.rustkube.container-id";
 /// Handler provenance: the `RuntimeClass` handler of the backend that
 /// created the sandbox / container ([`CriPodRuntime::handler`]).
 pub const LABEL_RUNTIME_HANDLER: &str = "io.rustkube.runtime-handler";
+/// CRI `MountPropagation` of a kubelet mount (`PROPAGATION_PRIVATE` /
+/// `_HOST_TO_CONTAINER` / `_BIDIRECTIONAL`); the CRI runtime then checks the
+/// host source is shared (or a slave) itself, like containerd's
+/// `ensureShared` / `ensureSharedOrSlave`. Only a mount handed over by its
+/// own private kubelet path can propagate: a propagating mount that would
+/// need staging is refused (`Mount::stage_host_path` never stages one, so
+/// the mount fails closed instead of silently running `rprivate`).
+#[must_use]
+pub fn cri_propagation(p: rk_kubelet::runtime::MountPropagation) -> MountPropagation {
+    match p {
+        rk_kubelet::runtime::MountPropagation::None => MountPropagation::PropagationPrivate,
+        rk_kubelet::runtime::MountPropagation::HostToContainer => {
+            MountPropagation::PropagationHostToContainer
+        }
+        rk_kubelet::runtime::MountPropagation::Bidirectional => {
+            MountPropagation::PropagationBidirectional
+        }
+    }
+}
+
 /// Sandbox annotation: the sandbox is privileged ([`SandboxConfig::privileged`]).
 pub const ANNOTATION_PRIVILEGED: &str = "io.rustkube.privileged";
 /// Sandbox annotation: `spec.hostNetwork` (`"true"` / `"false"`).
@@ -1525,6 +1545,20 @@ impl CriPodRuntime {
                     format!("volume host path {:?} is not absolute", m.host_path),
                 ));
             }
+            if m.propagation == rk_kubelet::runtime::MountPropagation::Bidirectional
+                && (!cfg.security.privileged || m.read_only)
+            {
+                // Defense-in-depth re-check of the kubelet's gate
+                // (`validate_mount_propagation`): `rshared` lets container
+                // mounts reach the host, so only privileged writable binds.
+                return Err(kerr(
+                    ErrorKind::Config,
+                    format!(
+                        "mountPropagation Bidirectional for {:?} requires a privileged container and a writable mount",
+                        m.container_path
+                    ),
+                ));
+            }
             // The path names the pinned root right now, symlink-free.
             m.verify_host_path()?;
             let direct = if m.kubelet_managed {
@@ -1561,6 +1595,7 @@ impl CriPodRuntime {
                 container_path: m.container_path.clone(),
                 host_path: pin.0.host_path.to_string_lossy().into_owned(),
                 readonly: m.read_only,
+                propagation: cri_propagation(m.propagation) as i32,
                 ..CriMount::default()
             });
             pins.push(pin);

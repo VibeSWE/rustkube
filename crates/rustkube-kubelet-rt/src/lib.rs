@@ -46,6 +46,12 @@
 //!   from beneath its `--volume-root` ([`RtRuntimeConfig::volume_root`]):
 //!   a `hostPath` outside it (e.g. the `/` root mount of Sonobuoy's
 //!   `systemd-logs` DaemonSet) is first staged there ([`stage_mounts`]).
+//! * `mountPropagation` rides each [`MountSpec`]: `HostToContainer` /
+//!   `Bidirectional` (the latter re-checked as privileged-only and writable,
+//!   [`check_mount_propagation`]) are never staged — a propagating
+//!   `hostPath` is forwarded as an identity-pinned `host_path` grant
+//!   ([`propagating_host_path_spec`]) — and `rustkube-rt` re-authorizes and
+//!   proves the resulting peer-group relation itself.
 //! * `shareProcessNamespace` is forwarded and rejected by `rustkube-rt` itself.
 //! * On kernels without `PIDFD_INFO_EXIT` (`< 6.15`) an exec's exit status is
 //!   not published and `exec_sync` reports `timed_out`.
@@ -1025,7 +1031,44 @@ pub fn mount_spec(m: &Mount) -> Result<MountSpec> {
         subpath_symlinks_beneath: m.atomic_writer,
         root_identity: Some((st.st_dev, st.st_ino)),
         host_path: m.is_host_path,
+        propagation: m.propagation,
     })
+}
+
+/// Defense-in-depth re-check of the kubelet's `mountPropagation` gate
+/// ([`rk_kubelet::volumes::validate_mount_propagation`]) right where the
+/// runtime request is built: `Bidirectional` (`rshared`: mounts made in the
+/// container propagate into the host) is only ever forwarded for a
+/// `privileged` container and a writable mount. `rustkube-rt` checks the
+/// same again (plus `hostUsers: false`) at create and in the launcher.
+///
+/// # Errors
+/// [`ErrorKind::Config`] for an unauthorized `Bidirectional` mount.
+pub fn check_mount_propagation(m: &Mount, privileged: bool) -> Result<()> {
+    if m.propagation != rk_mount::MountPropagation::Bidirectional {
+        return Ok(());
+    }
+    if !privileged {
+        return Err(err(
+            ErrorKind::Config,
+            "mountPropagation",
+            &format!(
+                "Bidirectional mount at {:?} is available only to privileged containers",
+                m.container_path
+            ),
+        ));
+    }
+    if m.read_only {
+        return Err(err(
+            ErrorKind::Config,
+            "mountPropagation",
+            &format!(
+                "Bidirectional mount at {:?} is not allowed on a read-only mount",
+                m.container_path
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Per-pod directory (beneath `<volume_root>/<pod-uid>/`) holding the
@@ -1079,7 +1122,8 @@ fn container_staging_dir(volume_root: &Path, pod: &PodUid, id: &ContainerId) -> 
 /// ([`Mount::stage_host_path`]: `open_tree` clone + `move_mount`, never a
 /// path lookup) at `<volume_root>/<pod-uid>/`[`STAGING_DIR`]`/<id>/<n>` and
 /// forwarded from there, with the pinned root's identity. Undone by
-/// [`unstage_mounts`].
+/// [`unstage_mounts`]. A propagating (`HostToContainer` / `Bidirectional`)
+/// `hostPath` is forwarded unstaged instead ([`propagating_host_path_spec`]).
 ///
 /// # Errors
 /// As [`mount_spec`], plus [`ErrorKind::Volume`] when the staging directory
@@ -1098,6 +1142,10 @@ pub fn stage_mounts(
             out.push(mount_spec(m)?);
             continue;
         };
+        if m.propagation != rk_mount::MountPropagation::None {
+            out.push(propagating_host_path_spec(m)?);
+            continue;
+        }
         // Fail fast (unpinned root, escaping or missing `subPath`) before
         // anything is staged.
         drop(m.open_source()?);
@@ -1119,6 +1167,38 @@ pub fn stage_mounts(
         out.push(mount_spec(&staged)?);
     }
     Ok(out)
+}
+
+/// A `HostToContainer` / `Bidirectional` mount outside the runtime's
+/// `--volume-root` is **not** staged: a staged clone that kept the source's
+/// peer group would sit, host-visible, inside (typically) the very tree it
+/// clones (`hostPath: /`, the kubelet root, the pods directory itself), and
+/// every later staging would propagate into it again — exponential mount
+/// growth on the host ([`Mount::stage_host_path`] refuses it). Only a
+/// kubelet-validated `hostPath` qualifies: it is forwarded as an
+/// identity-pinned [`MountSpec::host_path`] grant ([`mount_spec`]), which the
+/// launcher re-opens (`openat2(RESOLVE_NO_MAGICLINKS)`), checks against the
+/// pinned `(st_dev, st_ino)` and clones (`open_tree`) in its own namespace —
+/// never attached on the host. Anything else fails closed.
+///
+/// # Errors
+/// [`ErrorKind::Volume`] for a non-`hostPath` mount outside the volume root;
+/// otherwise as [`mount_spec`].
+pub fn propagating_host_path_spec(m: &Mount) -> Result<MountSpec> {
+    if !m.is_host_path {
+        return Err(err(
+            ErrorKind::Volume,
+            "mountPropagation",
+            &format!(
+                "{} mount at {:?} lies outside the runtime's volume root and is not a hostPath",
+                m.propagation.as_str(),
+                m.container_path
+            ),
+        ));
+    }
+    let spec = mount_spec(m)?;
+    debug_assert!(spec.host_path && spec.propagation == m.propagation);
+    Ok(spec)
 }
 
 /// Detaches and removes the mounts [`stage_mounts`] staged for container
@@ -1179,6 +1259,7 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
     };
     let mut mounts = Vec::with_capacity(cfg.mounts.len());
     for m in &cfg.mounts {
+        check_mount_propagation(m, cfg.security.privileged)?;
         mounts.push(mount_spec(m)?);
     }
     let s = &cfg.security;
@@ -3245,10 +3326,81 @@ mod tests {
             kubelet_managed: false,
             create_missing_sub_path: false,
             is_host_path: true,
+            propagation: Default::default(),
         };
         let e = mount_spec(&m).expect_err("missing hostPath subPath");
         assert_eq!(e.kind(), ErrorKind::Config);
         assert!(!dir.join("made").exists(), "nothing created on the host");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `mountPropagation` reaches `rustkube-rt`'s `MountSpec` unchanged, and
+    /// `container_spec` re-checks the kubelet's `Bidirectional` gate
+    /// (defense-in-depth): non-privileged or read-only `Bidirectional`
+    /// mounts never leave the adapter, while `None` / `HostToContainer` are
+    /// forwarded for any container.
+    #[test]
+    fn mount_propagation_is_forwarded_and_bidirectional_is_privileged_only() {
+        use rk_mount::MountPropagation as P;
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-prop-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("volume dir");
+        let mount = |propagation: P, read_only: bool| Mount {
+            host_path: dir.clone(),
+            root: Some(pin_dir(&dir)),
+            sub_path: String::new(),
+            container_path: "/plugins".to_owned(),
+            read_only,
+            atomic_writer: false,
+            kubelet_managed: true,
+            create_missing_sub_path: false,
+            is_host_path: false,
+            propagation,
+        };
+        for p in [P::None, P::HostToContainer, P::Bidirectional] {
+            assert_eq!(
+                mount_spec(&mount(p, false))
+                    .expect("mount spec")
+                    .propagation,
+                p
+            );
+        }
+        let mut cfg = container_cfg();
+        for p in [P::None, P::HostToContainer] {
+            for privileged in [false, true] {
+                for ro in [false, true] {
+                    cfg.security.privileged = privileged;
+                    cfg.mounts = vec![mount(p, ro)];
+                    let spec = container_spec(&cfg).expect("spec");
+                    assert_eq!(spec.mounts.first().map(|m| m.propagation), Some(p));
+                }
+            }
+        }
+        cfg.security.privileged = false;
+        cfg.mounts = vec![mount(P::Bidirectional, false)];
+        let e = container_spec(&cfg).expect_err("non-privileged Bidirectional");
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.detail().contains("privileged"), "{}", e.detail());
+        // A non-privileged container holding every capability is still not
+        // `privileged: true`.
+        cfg.security.capabilities = CAP_ALL;
+        assert_eq!(
+            container_spec(&cfg)
+                .expect_err("caps are not privileged")
+                .kind(),
+            ErrorKind::Config
+        );
+        cfg.security.privileged = true;
+        cfg.mounts = vec![mount(P::Bidirectional, true)];
+        let e = container_spec(&cfg).expect_err("read-only Bidirectional");
+        assert!(e.detail().contains("read-only"), "{}", e.detail());
+        cfg.mounts = vec![mount(P::Bidirectional, false)];
+        let spec = container_spec(&cfg).expect("privileged Bidirectional");
+        assert_eq!(
+            spec.mounts.first().map(|m| m.propagation),
+            Some(P::Bidirectional)
+        );
+        assert_eq!(spec.capabilities, CAP_ALL);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3261,6 +3413,76 @@ mod tests {
         )
         .expect("pin");
         rk_kubelet::runtime::VolumeHandle::new(fd)
+    }
+
+    /// A propagating `hostPath` outside the runtime's volume root (the
+    /// SeaweedFS CSI node plugin's `Bidirectional` kubelet pods directory,
+    /// a `HostToContainer` `hostPath: /`) is never staged — a staged
+    /// peer / slave clone inside the tree it clones would re-propagate into
+    /// itself on every later staging — but forwarded as an identity-pinned
+    /// `host_path` grant with its propagation; nothing is created under the
+    /// staging directory. A propagating mount outside the volume root that
+    /// is not a `hostPath` fails closed, and `stage_host_path` itself
+    /// refuses any propagating mount.
+    #[test]
+    fn propagating_host_path_is_forwarded_unstaged() {
+        use rk_mount::MountPropagation as P;
+        use std::os::unix::fs::MetadataExt as _;
+        let base =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-prop-hp-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let vroot = base.join("kubelet").join("pods");
+        let host = base.join("host-root");
+        std::fs::create_dir_all(&vroot).expect("vroot");
+        std::fs::create_dir_all(&host).expect("host");
+        let cfg = container_cfg();
+        let pod = pod_uid(&cfg.pod_uid).expect("pod uid");
+        let id = cid(&cfg.id).expect("container id");
+        let meta = std::fs::metadata(&vroot).expect("stat vroot");
+        // `hostPath: <kubelet root>/pods` is the volume root itself.
+        let mount = |p: &Path, propagation: P, is_host_path: bool| Mount {
+            host_path: p.to_path_buf(),
+            root: Some(pin_dir(p)),
+            sub_path: String::new(),
+            container_path: "/var/lib/kubelet/pods".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: false,
+            create_missing_sub_path: false,
+            is_host_path,
+            propagation,
+        };
+        for p in [P::HostToContainer, P::Bidirectional] {
+            let m = mount(&vroot, p, true);
+            assert!(needs_staging(&m, &vroot));
+            let specs = stage_mounts(Some(vroot.as_path()), &pod, &id, std::slice::from_ref(&m))
+                .expect("forwarded");
+            let [spec] = specs.as_slice() else {
+                panic!("one mount: {specs:?}");
+            };
+            assert_eq!(Path::new(&spec.source_root), vroot);
+            assert!(spec.host_path, "identity-pinned hostPath grant");
+            assert_eq!(spec.propagation, p);
+            assert_eq!(spec.root_identity, Some((meta.dev(), meta.ino())));
+            assert!(
+                !pod_staging_dir(&vroot, &pod).exists(),
+                "nothing staged for {p:?}"
+            );
+            // Not a hostPath: refused instead of staged or forwarded.
+            let e = stage_mounts(Some(vroot.as_path()), &pod, &id, &[mount(&host, p, false)])
+                .expect_err("non-hostPath outside the volume root");
+            assert_eq!(e.kind(), ErrorKind::Volume);
+            // The staging primitive itself never stages a propagating mount.
+            let dir = rk_kubelet::runtime::PrivateDir::open_root(&base, true)
+                .ok()
+                .flatten();
+            if let Some(dir) = dir {
+                let e = m.stage_host_path(&dir, "0").expect_err("propagating stage");
+                assert!(e.detail().contains("cannot be staged"), "{}", e.detail());
+                assert!(!base.join("0").exists());
+            }
+        }
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// B3 (`test-sonobuoy-quick`: `systemd-logs` stuck in
@@ -3309,6 +3531,7 @@ mod tests {
             kubelet_managed: false,
             create_missing_sub_path: false,
             is_host_path: true,
+            propagation: Default::default(),
         };
         assert!(needs_staging(&as_host(Path::new("/")), &vroot));
         assert!(needs_staging(&as_host(host.as_path()), &vroot));
@@ -3334,6 +3557,7 @@ mod tests {
                 kubelet_managed: true,
                 create_missing_sub_path: true,
                 is_host_path: false,
+                propagation: Default::default(),
             },
         ];
         let spec = container_spec(&cfg).expect("privileged systemd-logs spec");
@@ -3405,6 +3629,7 @@ mod tests {
             kubelet_managed: false,
             create_missing_sub_path: false,
             is_host_path: false,
+            propagation: Default::default(),
         });
         let e = container_spec(&cfg).expect_err("unpinned mount");
         assert_eq!(e.kind(), ErrorKind::Volume, "unpinned mounts fail closed");

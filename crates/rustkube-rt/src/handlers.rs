@@ -133,6 +133,18 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
             // the payload rely on; no volume may shadow any part of it.
             return bad("mount container_path must not be /proc or below it");
         }
+        // `Bidirectional` (container mounts reach the host) only for a
+        // privileged (every capability) container's writable mount; the
+        // sandbox's user namespace is checked in `create_container` and the
+        // launcher re-checks everything.
+        if let Err(e) = crate::launch::check_mount_propagation(
+            m.propagation,
+            Some(s.capabilities),
+            m.read_only,
+            false,
+        ) {
+            return Err(api_err(ErrorCode::InvalidArgument, e.to_string()));
+        }
     }
     let mut dsts: Vec<&str> = s.mounts.iter().map(|m| m.container_path.as_str()).collect();
     dsts.sort_unstable();
@@ -163,6 +175,24 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
         return bad(
             "request too large to journal: event or compacted snapshot record exceeds MAX_RECORD",
         );
+    }
+    Ok(())
+}
+
+/// A user-namespaced (`hostUsers: false`) sandbox never gets a
+/// `Bidirectional` bind ([`crate::launch::check_mount_propagation`]).
+///
+/// # Errors
+/// `InvalidArgument`.
+pub fn check_userns_propagation(s: &ContainerSpec) -> Result<(), ApiErr> {
+    for m in &s.mounts {
+        crate::launch::check_mount_propagation(
+            m.propagation,
+            Some(s.capabilities),
+            m.read_only,
+            true,
+        )
+        .map_err(|e| api_err(ErrorCode::InvalidArgument, e.to_string()))?;
     }
     Ok(())
 }
@@ -803,6 +833,7 @@ impl Rt {
         if let Some(m) = sb.spec.user_ns {
             crate::userns::validate_container_ids(m, spec.uid, spec.gid, &spec.groups)
                 .map_err(|why| api_err(ErrorCode::InvalidArgument, why))?;
+            check_userns_propagation(&spec)?;
         }
         if let Some(target_id) = spec.pid_target {
             let live_ok = self.live(&target_id).is_some_and(|l| {
@@ -1479,6 +1510,7 @@ mod tests {
             subpath_symlinks_beneath: false,
             root_identity: Some((1, 2)),
             host_path: false,
+            propagation: Default::default(),
         };
         let mut s = spec();
         s.rootfs = "/rootfs".into();
@@ -1506,6 +1538,51 @@ mod tests {
         // `/procfoo` is not under `/proc`.
         s.mounts = vec![mount("/procfoo")];
         validate_container_spec(&s, Isolation::Full).unwrap();
+    }
+
+    /// rt refuses an unauthorized `Bidirectional` bind at create (before
+    /// anything is journaled): it needs every capability (`privileged`) and
+    /// a writable mount, and never rides a user-namespaced sandbox;
+    /// `None` / `HostToContainer` are accepted for any container.
+    #[test]
+    fn mount_propagation_is_authorized_at_create() {
+        use rk_mount::MountPropagation as P;
+        let mount = |p: P, ro: bool| MountSpec {
+            source_root: "/v/pods/u/volumes/x/y".into(),
+            sub_path: String::new(),
+            container_path: "/plugins".into(),
+            read_only: ro,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+            host_path: false,
+            propagation: p,
+        };
+        let mut s = spec();
+        s.rootfs = "/rootfs".into();
+        for p in [P::None, P::HostToContainer] {
+            for caps in [0, crate::launch::PRIVILEGED_CAPS] {
+                for ro in [false, true] {
+                    s.capabilities = caps;
+                    s.mounts = vec![mount(p, ro)];
+                    validate_container_spec(&s, Isolation::Full).unwrap();
+                    check_userns_propagation(&s).unwrap();
+                }
+            }
+        }
+        s.capabilities = crate::launch::PRIVILEGED_CAPS & !(1 << 21);
+        s.mounts = vec![mount(P::Bidirectional, false)];
+        let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
+        assert_eq!(code, ErrorCode::InvalidArgument);
+        assert!(msg.contains("privileged"), "{msg}");
+        s.capabilities = crate::launch::PRIVILEGED_CAPS;
+        s.mounts = vec![mount(P::Bidirectional, true)];
+        let (_, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
+        assert!(msg.contains("read-only"), "{msg}");
+        s.mounts = vec![mount(P::Bidirectional, false)];
+        validate_container_spec(&s, Isolation::Full).unwrap();
+        let (code, msg) = check_userns_propagation(&s).unwrap_err();
+        assert_eq!(code, ErrorCode::InvalidArgument);
+        assert!(msg.contains("user-namespaced"), "{msg}");
     }
 
     #[test]
@@ -1560,6 +1637,7 @@ mod tests {
             subpath_symlinks_beneath: false,
             root_identity: Some((1, 2)),
             host_path: true,
+            propagation: Default::default(),
         }];
         validate_mount_roots(&cs, Some(Path::new("/var/lib/rk/kubelet/pods"))).unwrap();
         validate_mount_roots(&cs, None).unwrap();

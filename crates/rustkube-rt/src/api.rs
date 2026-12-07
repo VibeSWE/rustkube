@@ -184,6 +184,16 @@ pub struct MountSpec {
     /// [`Self::root_identity`] (`openat2(RESOLVE_NO_MAGICLINKS)` + `fstat`)
     /// at every launch.
     pub host_path: bool,
+    /// `volumeMounts[].mountPropagation` (flags bits 2-3 of the tagged
+    /// mount table, [`mount_flags`]): `None` binds `rprivate`,
+    /// `HostToContainer` `rslave` (the source's peer group as master),
+    /// `Bidirectional` `rshared` (a peer of the source's peer group).
+    /// `Bidirectional` is refused at create unless the container holds every
+    /// capability (`privileged`, [`crate::launch::PRIVILEGED_CAPS`]), the
+    /// mount is writable and the sandbox has no user namespace; the launcher
+    /// re-checks all of it and proves the resulting peer-group relation from
+    /// the trusted `mountinfo` before the payload runs.
+    pub propagation: rk_mount::MountPropagation,
 }
 
 impl MountSpec {
@@ -961,7 +971,8 @@ pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
 
 /// P1-5: `true` for a **non-empty** mount table made only of path-only
 /// grants exactly as `127db85` encoded them (no `sub_path`, no
-/// `subpath_symlinks_beneath`, no `root_identity`) — i.e. what
+/// `subpath_symlinks_beneath`, no `root_identity`, no `host_path`, no
+/// `mountPropagation`) — i.e. what
 /// [`dec_mounts_legacy`] produces. Such a table is re-encoded in that same
 /// compact layout ([`enc_mounts_legacy`]), never grown into the tagged one.
 #[must_use]
@@ -972,6 +983,7 @@ pub fn is_legacy_mount_table(mounts: &[MountSpec]) -> bool {
                 && m.sub_path.is_empty()
                 && !m.subpath_symlinks_beneath
                 && !m.host_path
+                && m.propagation == rk_mount::MountPropagation::None
         })
 }
 
@@ -1200,10 +1212,18 @@ fn enc_mounts_body(w: &mut Writer<'_>, mounts: &[MountSpec]) {
 /// Per-mount flags byte of the tagged mount table: bit 0 =
 /// `subpath_symlinks_beneath` (so `0` / `1` stay byte-identical to the
 /// released bool), bit 1 = [`MountSpec::host_path`] (a strict-bool decoder
-/// of an older runtime refuses it: fail closed).
+/// of an older runtime refuses it: fail closed), bits 2-3 =
+/// [`MountSpec::propagation`] ([`rk_mount::MountPropagation::code`]: `None`
+/// keeps every released byte unchanged; an older runtime refuses any other
+/// value instead of silently binding it `rprivate`).
 fn mount_flags(m: &MountSpec) -> u8 {
-    u8::from(m.subpath_symlinks_beneath) | (u8::from(m.host_path) << 1)
+    u8::from(m.subpath_symlinks_beneath)
+        | (u8::from(m.host_path) << 1)
+        | (m.propagation.code() << 2)
 }
+
+/// Mask of every defined [`mount_flags`] bit.
+const MOUNT_FLAGS_MASK: u8 = 0b1111;
 
 /// Encodes exit info (also used by the journal).
 pub fn enc_exit(w: &mut Writer<'_>, e: &ExitInfo) {
@@ -1844,6 +1864,7 @@ pub fn dec_mounts_legacy(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeErr
             subpath_symlinks_beneath: false,
             root_identity: None,
             host_path: false,
+            propagation: Default::default(),
         });
     }
     Ok(mounts)
@@ -1920,9 +1941,11 @@ fn dec_mounts_body(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
         let read_only = r.bool()?;
         // See [`mount_flags`].
         let flags = r.u8()?;
-        if flags > 0b11 {
+        if flags & !MOUNT_FLAGS_MASK != 0 {
             return Err(DecodeError("mount flags"));
         }
+        let propagation = rk_mount::MountPropagation::from_code((flags >> 2) & 0b11)
+            .ok_or(DecodeError("mount propagation"))?;
         mounts.push(MountSpec {
             source_root,
             sub_path,
@@ -1931,6 +1954,7 @@ fn dec_mounts_body(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
             subpath_symlinks_beneath: (flags & 1) != 0,
             root_identity: r.opt(|r| Ok((r.u64()?, r.u64()?)))?,
             host_path: (flags & 2) != 0,
+            propagation,
         });
     }
     Ok(mounts)
@@ -2571,6 +2595,7 @@ pub(crate) mod pre_mount_fixtures {
             subpath_symlinks_beneath: false,
             root_identity: None,
             host_path: false,
+            propagation: Default::default(),
         }
     }
 
@@ -2760,6 +2785,7 @@ mod tests {
                 subpath_symlinks_beneath: true,
                 root_identity: Some((0x803, 4242)),
                 host_path: false,
+                propagation: Default::default(),
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -3083,6 +3109,7 @@ mod tests {
             subpath_symlinks_beneath: false,
             root_identity: Some((1, 2)),
             host_path: false,
+            propagation: Default::default(),
         });
         let c_req2 = Frame::Request {
             req_id: 4,
@@ -3161,6 +3188,7 @@ mod tests {
                     subpath_symlinks_beneath: false,
                     root_identity: Some((11, 42)),
                     host_path: false,
+                    propagation: Default::default(),
                 }];
             }
             let frame = Frame::Request {
@@ -3362,6 +3390,7 @@ mod tests {
                 subpath_symlinks_beneath: false,
                 root_identity: Some((10, 20)),
                 host_path: true,
+                propagation: Default::default(),
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/p/volumes/v".into(),
@@ -3371,6 +3400,7 @@ mod tests {
                 subpath_symlinks_beneath: false,
                 root_identity: Some((10, 21)),
                 host_path: false,
+                propagation: Default::default(),
             },
         ];
         let req = Frame::Request {
@@ -3406,5 +3436,72 @@ mod tests {
         assert_eq!(new.last(), Some(&0b10));
         let last = [*new.last().unwrap()];
         assert!(Reader::new(&last).bool().is_err());
+    }
+
+    /// `mountPropagation` rides bits 2-3 of the mount flags byte: `None`
+    /// keeps the released bytes, `HostToContainer` / `Bidirectional`
+    /// round-trip through every mount-table layout, and the unused code `3`
+    /// or any higher bit is rejected (never guessed as `rprivate`).
+    #[test]
+    fn mount_propagation_wire_roundtrip_and_strict_decode() {
+        use rk_mount::MountPropagation as P;
+        let mount = |p: P, host_path: bool| MountSpec {
+            source_root: "/var/lib/rk/kubelet/pods/p/volumes/v".into(),
+            sub_path: String::new(),
+            container_path: "/plugins".into(),
+            read_only: false,
+            subpath_symlinks_beneath: true,
+            root_identity: Some((10, 21)),
+            host_path,
+            propagation: p,
+        };
+        let mut spec = ContainerSpec {
+            id: Some(ContainerId::new("c-prop").unwrap()),
+            pod_uid: Some(PodUid::new("p-prop").unwrap()),
+            argv: vec!["/bin/true".into()],
+            rootfs: "/r".into(),
+            mounts: vec![
+                mount(P::None, false),
+                mount(P::HostToContainer, true),
+                mount(P::Bidirectional, false),
+                mount(P::Bidirectional, true),
+            ],
+            ..ContainerSpec::default()
+        };
+        let req = Frame::Request {
+            req_id: 7,
+            req: Request::CreateContainer(Box::new(spec.clone())),
+        };
+        assert_eq!(rt(&req), req);
+        spec.stdin = true;
+        let req = Frame::Request {
+            req_id: 8,
+            req: Request::CreateContainer(Box::new(spec.clone())),
+        };
+        assert_eq!(rt(&req), req);
+
+        let flags_of = |p: P, host_path: bool| {
+            let mut buf = Vec::new();
+            enc_mounts(&mut Writer::new(&mut buf), &[mount(p, host_path)]);
+            dec_mounts(&mut Reader::new(&buf)).unwrap();
+            // version, count (u32), 3 length-prefixed strings, read_only,
+            // then the flags byte.
+            let m = mount(p, host_path);
+            let at = 1 + 4 + (4 + m.source_root.len()) + 4 + (4 + m.container_path.len()) + 1;
+            (buf, at)
+        };
+        let (none, at) = flags_of(P::None, false);
+        assert_eq!(none.get(at), Some(&0b01), "None: released byte");
+        let (h2c, _) = flags_of(P::HostToContainer, true);
+        assert_eq!(h2c.get(at), Some(&0b0111));
+        let (bidi, _) = flags_of(P::Bidirectional, false);
+        assert_eq!(bidi.get(at), Some(&0b1001));
+        for bad in [0b1101_u8, 0b1111, 0b1_0000, 0x80] {
+            let mut b = bidi.clone();
+            if let Some(f) = b.get_mut(at) {
+                *f = bad;
+            }
+            assert!(dec_mounts(&mut Reader::new(&b)).is_err(), "{bad:#b}");
+        }
     }
 }

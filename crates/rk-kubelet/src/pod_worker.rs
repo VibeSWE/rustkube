@@ -3338,8 +3338,13 @@ impl<E: KubeletEnv> Worker<E> {
         let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let empty = PodVolumes::default();
         let vols = self.st.volumes.as_ref().unwrap_or(&empty);
-        let mut mounts =
-            container_mounts(c, vols, &forced_read_only(pod), &|s| expand(s, &lookup))?;
+        let mut mounts = container_mounts(
+            c,
+            vols,
+            &forced_read_only(pod),
+            pod.spec.host_users == Some(false),
+            &|s| expand(s, &lookup),
+        )?;
         if let Some((host_path, handle)) = &self.st.resolv_conf {
             if !mounts
                 .iter()
@@ -3356,6 +3361,7 @@ impl<E: KubeletEnv> Worker<E> {
                     kubelet_managed: true,
                     create_missing_sub_path: false,
                     is_host_path: false,
+                    propagation: rk_mount::MountPropagation::None,
                 });
             }
         }
@@ -3372,6 +3378,7 @@ impl<E: KubeletEnv> Worker<E> {
                     kubelet_managed: true,
                     create_missing_sub_path: false,
                     is_host_path: false,
+                    propagation: rk_mount::MountPropagation::None,
                 });
             }
         }
