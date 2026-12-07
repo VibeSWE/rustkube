@@ -517,6 +517,14 @@ fn op_delete<T: FakeKind>(
             m.deletion_grace_period_seconds = Some(g);
             store_obj(st, key, current, LogKind::Modified).map(DeleteResult::Object)
         }
+        None if !current.meta().finalizers.is_empty() => {
+            let m = current.meta_mut();
+            if m.deletion_timestamp.is_none() {
+                m.deletion_timestamp = Some(to_time(now));
+            }
+            m.deletion_grace_period_seconds = Some(0);
+            store_obj(st, key, current, LogKind::Modified).map(DeleteResult::Object)
+        }
         None => store_obj(st, key, current, LogKind::Deleted).map(DeleteResult::Object),
     }
 }

@@ -812,9 +812,7 @@ impl<E: KubeletEnv> Worker<E> {
         self.refresh();
         if !self.should_terminate() {
             if let Err((why, msg)) = admit_pod(&self.pod) {
-                if Box::pin(self.reject_pod(why, msg)).await {
-                    Box::pin(self.finish()).await;
-                }
+                Box::pin(self.handle_os_rejection(why, msg)).await;
                 return;
             }
         }
@@ -855,21 +853,71 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    /// Rejects a pod at kubelet admission without ever invoking the runtime,
-    /// volume manager, or network plugin.
+    /// Handles a pod-OS admission rejection: if pre-existing runtime state
+    /// (container, sandbox, or network attachment) already exists (e.g. across
+    /// a kubelet restart/upgrade), tears it down through the normal terminate
+    /// path before reaching `Terminated`/`finish` (upstream
+    /// `pkg/kubelet/kubelet.go` `HandlePodAdditions`/`rejectPod` + pod worker
+    /// terminating flow); otherwise records `Failed` via [`Self::reject_pod`]
+    /// without touching the runtime.
+    async fn handle_os_rejection(&mut self, why: &str, msg: &str) {
+        if self.has_existing_runtime_state().await {
+            self.record("", EventType::Warning, why, msg).await;
+            let now = self.sh.deps.clock.now();
+            if self.st.start_time.is_none() {
+                self.st.start_time = Some(
+                    self.pod
+                        .status
+                        .start_time
+                        .filter(|t| !t.is_zero())
+                        .unwrap_or_else(|| to_time(now)),
+                );
+            }
+            self.st.sandbox_attempted = true;
+            self.st.failed = Some((why.to_owned(), format!("Pod was rejected: {msg}")));
+            self.st.terminal = true;
+            if Box::pin(self.terminate()).await {
+                Box::pin(self.finish()).await;
+            }
+            return;
+        }
+        if Box::pin(self.reject_pod(why, msg)).await {
+            Box::pin(self.finish()).await;
+        }
+    }
+
+    /// `true` if any sandbox, container, or non-host network attachment
+    /// already exists for this pod (or if observing the runtime fails, failing
+    /// closed so pre-upgrade runtime state is never left running).
+    async fn has_existing_runtime_state(&self) -> bool {
+        let has_containers = match self.sh.deps.runtime.list_containers(Some(&self.uid)).await {
+            Ok(list) => !list.is_empty(),
+            Err(_) => true,
+        };
+        if has_containers {
+            return true;
+        }
+        if !matches!(self.observe_sandbox().await, Ok(None)) {
+            return true;
+        }
+        !self.pod.spec.host_network && self.network_attached().await
+    }
+
+    /// Rejects a pod at kubelet admission when no runtime state exists, without
+    /// ever invoking the runtime, volume manager, or network plugin.
     ///
     /// Mirrors upstream `pkg/kubelet/kubelet.go:2640-2648,2919-2931`
-    /// (`Kubelet.rejectPod` + `HandlePodAdditions`). Returns `false` if kubelet
-    /// shutdown interrupted status recording before completion.
+    /// (`Kubelet.rejectPod` + `HandlePodAdditions`). Keeps retrying the
+    /// `Failed` status write with bounded back-off even when a deletion
+    /// timestamp is present (e.g. held by a finalizer), setting
+    /// `recorded_terminal` only after the write succeeds. Returns `false` if
+    /// kubelet shutdown interrupted status recording before completion.
     async fn reject_pod(&mut self, why: &str, msg: &str) -> bool {
         self.record("", EventType::Warning, why, msg).await;
         let mut delay = defaults::CLEANUP_RETRY_INITIAL;
         loop {
             self.refresh();
-            if self.removed
-                || self.st.recorded_terminal
-                || self.pod.metadata.deletion_timestamp.is_some()
-            {
+            if self.removed || self.st.recorded_terminal {
                 break;
             }
             let pod = Arc::clone(&self.pod);
@@ -880,6 +928,7 @@ impl<E: KubeletEnv> Worker<E> {
                     break;
                 }
                 Ok(crate::status::StatusWrite::Updated | crate::status::StatusWrite::Unchanged) => {
+                    self.st.recorded_terminal = true;
                     break;
                 }
                 Err(e) => {
@@ -893,7 +942,6 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         self.st.terminal = true;
-        self.st.recorded_terminal = true;
         self.sh
             .registry
             .set_stage(&self.uid, WorkerStage::Terminated);

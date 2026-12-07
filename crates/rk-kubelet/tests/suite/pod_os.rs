@@ -7,8 +7,15 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
+use rk_api_meta::Status;
+use rk_client_api::ClientError;
+use rk_kubelet::WorkerStage;
+use rk_kubelet::fake::FakeVerb;
+use rk_kubelet::runtime::{
+    ContainerConfig, ContainerRunState, PodRuntime as _, SandboxConfig, container_id,
+};
 
-use crate::harness::{Harness, condition, container, pod, wait_until};
+use crate::harness::{Harness, condition, config, container, pod, wait_until};
 
 fn scheduled_pod(name: &str) -> v1::Pod {
     let mut p = pod(name, vec![container("app")]);
@@ -196,6 +203,201 @@ async fn pod_os_linux_and_unset_admitted() {
         })
         .await;
     }
+
+    h.kubelet.shutdown().await;
+}
+
+/// P0 fix-forward: a pre-upgrade OS-mismatched pod that already has a running
+/// container/sandbox in the runtime must go through the normal terminate path
+/// (stop containers, then stop the sandbox) BEFORE publishing `Failed` or
+/// reaching `Terminated`.
+#[tokio::test(start_paused = true)]
+async fn pod_os_pre_upgrade_running_container_stopped_before_terminated() {
+    let h = Harness::build(config());
+
+    let mut win = scheduled_pod("win-pre");
+    win.spec.os = Some(Box::new(v1::PodOS {
+        name: "windows".to_owned(),
+    }));
+    win.status.phase = "Running".to_owned();
+    let created = h.create_pod(&win);
+    let uid = created.metadata.uid.clone();
+
+    // Seed pre-upgrade runtime state: live sandbox + running container.
+    h.rt.create_sandbox(&SandboxConfig {
+        pod_uid: uid.clone(),
+        name: "win-pre".to_owned(),
+        namespace: "default".to_owned(),
+        ..SandboxConfig::default()
+    })
+    .await
+    .expect("seed sandbox");
+    let cid = container_id(&uid, "app", 0);
+    h.rt.create_container(&ContainerConfig {
+        pod_uid: uid.clone(),
+        name: "app".to_owned(),
+        id: cid.clone(),
+        ..ContainerConfig::default()
+    })
+    .await
+    .expect("seed container");
+    h.rt.start_container(&cid).await.expect("start seeded");
+    assert_eq!(h.rt.sandbox_ready(&uid), Some(true));
+    assert!(
+        h.rt.containers()
+            .iter()
+            .any(|c| c.id == cid && c.state == ContainerRunState::Running)
+    );
+
+    // Fail the first stop attempt so we can observe the mid-teardown state
+    // while the container is still alive: the worker MUST NOT publish `Failed`
+    // or reach `Terminated` until the container actually stops.
+    h.rt.fail_stops("app", 1);
+
+    h.kubelet.start().await.expect("start kubelet");
+
+    wait_until(
+        "first container stop failed",
+        Duration::from_secs(30),
+        || h.has_event("FailedKillPod", "error killing container app"),
+    )
+    .await;
+
+    let still_running =
+        h.rt.containers()
+            .into_iter()
+            .find(|c| c.id == cid)
+            .expect("seeded container record");
+    assert_eq!(
+        still_running.state,
+        ContainerRunState::Running,
+        "container must still be Running after failed stop attempt"
+    );
+    let during = h.pod("win-pre").expect("win-pre pod during failed kill");
+    assert_eq!(
+        during.status.phase, "Running",
+        "API pod phase must stay Running (not Failed) while pre-upgrade container is still running"
+    );
+    assert_ne!(
+        h.kubelet.stage(&uid),
+        Some(WorkerStage::Terminated),
+        "worker must not reach Terminated while container is still running"
+    );
+
+    // Let the retry succeed and verify the container stops before the sandbox
+    // and the pod transitions to Failed/PodOSNotSupported.
+    wait_until(
+        "pre-upgrade win pod Terminated",
+        Duration::from_secs(30),
+        || h.kubelet.stage(&uid) == Some(WorkerStage::Terminated),
+    )
+    .await;
+
+    let c =
+        h.rt.containers()
+            .into_iter()
+            .find(|c| c.id == cid)
+            .expect("seeded container record");
+    assert_eq!(
+        c.state,
+        ContainerRunState::Exited,
+        "pre-upgrade running container must be stopped before Terminated"
+    );
+    let stop_c = h.op_index("stop app#0").expect("container stop op");
+    let stop_sb = h
+        .op_index(&format!("stop_sandbox {uid}"))
+        .expect("sandbox stop op");
+    assert!(
+        stop_c < stop_sb,
+        "container must stop before sandbox: {:?}",
+        h.rt.ops()
+    );
+    assert_eq!(h.rt.sandbox_ready(&uid), Some(false));
+
+    let p = h.pod("win-pre").expect("win-pre pod");
+    assert_eq!(p.status.phase, "Failed");
+    assert_eq!(p.status.reason, "PodOSNotSupported");
+    assert_eq!(
+        p.status.message,
+        "Pod was rejected: Failed to admit pod as the OS field doesn't match node OS"
+    );
+    assert!(h.has_event(
+        "PodOSNotSupported",
+        "Failed to admit pod as the OS field doesn't match node OS"
+    ));
+
+    h.kubelet.shutdown().await;
+}
+
+/// P1 fix-forward: a deletion timestamp must not break the rejection status
+/// retry loop before `Failed`/`PodOSNotSupported` is actually persisted; with
+/// a finalizer holding the pod, the retained object must still reach `Failed`
+/// once status writes recover.
+#[tokio::test(start_paused = true)]
+async fn pod_os_rejection_retries_status_while_deleting_with_finalizer() {
+    let h = Harness::start().await;
+
+    // Fail the first two UpdateStatus writes so the first happens before
+    // deletion is requested and the second proves retry continues after
+    // deletionTimestamp is set.
+    for _ in 0..2 {
+        h.api.inject_fault(
+            FakeVerb::UpdateStatus,
+            "pods",
+            ClientError::from_status(Status::internal_error("boom")),
+        );
+    }
+
+    let mut win = scheduled_pod("win-fin");
+    win.metadata.finalizers = vec!["test.rustkube.io/hold".to_owned()];
+    win.spec.os = Some(Box::new(v1::PodOS {
+        name: "windows".to_owned(),
+    }));
+    win.status.phase = "Pending".to_owned();
+    h.create_pod(&win);
+
+    wait_until(
+        "first rejection status write failed",
+        Duration::from_secs(10),
+        || h.has_event("FailedSync", "boom"),
+    )
+    .await;
+    assert_eq!(
+        h.pod("win-fin").expect("win-fin").status.phase,
+        "Pending",
+        "pod must still be Pending after initial status write failure"
+    );
+
+    // Request deletion while a finalizer retains the pod.
+    h.api
+        .delete::<v1::Pod>("default", "win-fin", Some(30))
+        .expect("delete win-fin");
+    assert!(
+        h.pod("win-fin")
+            .expect("retained by finalizer")
+            .metadata
+            .deletion_timestamp
+            .is_some()
+    );
+
+    // After status writes recover (the 2 injected faults are consumed), the
+    // retained pod must reach Failed/PodOSNotSupported.
+    wait_until(
+        "finalizer-retained pod reaches Failed",
+        Duration::from_secs(30),
+        || h.pod("win-fin").is_some_and(|p| p.status.phase == "Failed"),
+    )
+    .await;
+
+    let p = h.pod("win-fin").expect("win-fin retained by finalizer");
+    assert!(p.metadata.deletion_timestamp.is_some());
+    assert_eq!(p.metadata.finalizers, vec!["test.rustkube.io/hold"]);
+    assert_eq!(p.status.phase, "Failed");
+    assert_eq!(p.status.reason, "PodOSNotSupported");
+    assert_eq!(
+        p.status.message,
+        "Pod was rejected: Failed to admit pod as the OS field doesn't match node OS"
+    );
 
     h.kubelet.shutdown().await;
 }
