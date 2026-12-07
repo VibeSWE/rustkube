@@ -391,14 +391,30 @@ impl<S: KvStore> ApiPipeline<S> {
             }
             st.loaded.store(true, Ordering::Release);
         }
-        let want_fs = st.apf.flow_schema_statuses();
-        let want_pl = st.apf.priority_level_statuses();
+        // Read statuses AND the object UIDs they were computed for from ONE
+        // snapshot, and only write a desired condition onto the object with
+        // that exact UID: a `FlowSchema` / `PriorityLevelConfiguration`
+        // deleted and recreated under the same name never receives the
+        // deleted object's `lastTransitionTime` (the next reload recomputes
+        // it for the new UID).
+        let (want_fs, want_fs_uids, want_pl, want_pl_uids) = {
+            let snap = st.apf.snapshot();
+            let c = snap.classifier();
+            (
+                c.flow_schema_statuses().clone(),
+                c.flow_schema_status_uids().clone(),
+                c.priority_level_statuses().clone(),
+                c.priority_level_status_uids().clone(),
+            )
+        };
         let id = controller_identity();
         let mut w = WriteOpts::new(&id, false);
         w.tracking = Tracking::Update(CONSUMER_FIELD_MANAGER);
         for fs in fss {
-            let Some(desired_cond) = want_fs
+            let Some(desired_cond) = want_fs_uids
                 .get(&fs.metadata.name)
+                .filter(|uid| **uid == fs.metadata.uid)
+                .and_then(|_| want_fs.get(&fs.metadata.name))
                 .and_then(|s| s.conditions.iter().find(|c| c.type_ == CONDITION_DANGLING))
             else {
                 continue;
@@ -417,11 +433,16 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         for pl in pls {
-            let Some(desired_cond) = want_pl.get(&pl.metadata.name).and_then(|s| {
-                s.conditions
-                    .iter()
-                    .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
-            }) else {
+            let Some(desired_cond) = want_pl_uids
+                .get(&pl.metadata.name)
+                .filter(|uid| **uid == pl.metadata.uid)
+                .and_then(|_| want_pl.get(&pl.metadata.name))
+                .and_then(|s| {
+                    s.conditions
+                        .iter()
+                        .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+                })
+            else {
                 continue;
             };
             let Some(merged) = merge_owned_pl_condition(&pl.status, desired_cond) else {

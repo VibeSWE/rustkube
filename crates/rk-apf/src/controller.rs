@@ -204,12 +204,8 @@ impl ApfController {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let prev = self.store.load();
-        let classifier = CompiledClassifier::compile_with_prev(
-            flow_schemas,
-            priority_levels,
-            prev.classifier.flow_schema_statuses(),
-            prev.classifier.priority_level_statuses(),
-        );
+        let classifier =
+            CompiledClassifier::compile_with_prev(flow_schemas, priority_levels, &prev.classifier);
         let level_handles = self.pool.reconfigure(classifier.priority_levels());
         let next_gen = prev.generation.saturating_add(1);
         let next = Arc::new(ApfSnapshot {
