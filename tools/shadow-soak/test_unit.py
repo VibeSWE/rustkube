@@ -7826,6 +7826,19 @@ class R10VoterListenerOwnershipTests(VoterHelpers):
         self.assertEqual(state, "fail", why)
         self.assertIn("MainPID unprovable", why)
 
+    def test_active_without_main_pid_fails_closed(self) -> None:
+        plan = self.plan(bind_host="127.0.0.1")
+        n1 = plan.nodes[0]
+        unit = f"{n1.unit}.service"
+        host = self.hosts[()]
+        host["units"][unit] = "active"
+        host["listen"][unit] = plan.api_port
+        host["listen_addr"][unit] = "127.0.0.1"
+        host["pids"][unit] = 0
+        state, why = ss._voter_poll(self.w.env(), plan, n1)
+        self.assertEqual(state, "fail", why)
+        self.assertIn("has no MainPID", why)
+
     def test_owner_field_parsed_strictly(self) -> None:
         rows, _ = ss.parse_ss_owned_listeners(
             SS_HEADER + 'tcp LISTEN 0 4096 127.0.0.1:26543 0.0.0.0:* users:(("a b",pid=7,fd=3),("c",pid=8,fd=4))\n'
