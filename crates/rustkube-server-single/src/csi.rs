@@ -14,7 +14,11 @@
 //! dropping its registration socket into `<kubelet-root>/plugins_registry`)
 //! are discovered by an `rk-csi-node` [`PluginWatcher`] feeding the same
 //! [`CsiPluginRegistry`] that [`HybridBackend`] routes every non-built-in
-//! driver through; the watcher lives and stops with [`NodeCsi`].
+//! driver through; the watcher lives and stops with [`NodeCsi`]. Started
+//! with an API client ([`NodeCsi::start_with_driver_synced`], what the
+//! server does), every registered external driver is also published into
+//! the node's `CSINode` (and removed again on deregistration) by
+//! [`crate::csi_node_sync`] before the registration is acknowledged.
 //!
 //! Unprivileged start-up keeps working: the driver falls back to the
 //! portable backend (no btrfs) and symlink publications (no
@@ -29,13 +33,20 @@ use std::time::Duration;
 
 use rk_csi_local::{HybridBackend, LocalDriver, LocalDriverConfig, PublicationKind, PublishMode};
 use rk_csi_node::csi::{AccessModeKind, NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest};
-use rk_csi_node::{CsiPluginRegistry, PluginWatcher, PluginWatcherConfig, PluginWatcherHandle};
+use rk_csi_node::{
+    CsiPluginRegistry, PluginWatcher, PluginWatcherConfig, PluginWatcherHandle, RegistrationHook,
+};
 use rk_kubelet::error::{Error, ErrorKind};
 use rk_kubelet::volumes::{CsiVolume, CsiVolumeHost};
+use rk_store_api::KvStore;
 use rk_volume_manager::{
     CsiRegistryBackend, CsiVolumeSpec, MountInfoSource, MountTable, PodUid, PodVolumes,
     ProcSelfMountInfo, UniqueVolumeName, VolumeManager, VolumeManagerConfig, VolumeSpec,
 };
+use tokio::task::JoinHandle;
+
+use crate::audit::AuditingLoopback;
+use crate::csi_node_sync::CsiNodeSync;
 
 /// How long one publish / unpublish waits before the kubelet retries.
 pub const CSI_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -153,6 +164,16 @@ impl MountInfoSource for NodeMounts {
     }
 }
 
+/// A spawned background task, aborted when dropped.
+#[derive(Debug)]
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The node's CSI stack (see the module docs).
 pub struct NodeCsi {
     driver: LocalDriver,
@@ -161,6 +182,9 @@ pub struct NodeCsi {
     registry: CsiPluginRegistry,
     /// The running plugin watcher (taken by [`Self::shutdown`]).
     watcher: Mutex<Option<PluginWatcherHandle>>,
+    /// The `CSINode` convergence loop, when started with a client (taken
+    /// by [`Self::shutdown`]).
+    csi_node_sync: Mutex<Option<AbortOnDrop>>,
     plugins_dir: PathBuf,
     runtime: tokio::runtime::Handle,
     root: PathBuf,
@@ -244,12 +268,66 @@ impl NodeCsi {
         plugins_dir: &Path,
         node_name: &str,
     ) -> Result<Self, String> {
+        Self::start_inner(
+            driver,
+            csi_root,
+            plugins_dir,
+            node_name,
+            CsiPluginRegistry::new(),
+            None,
+        )
+    }
+
+    /// [`Self::start_with_driver`] that also publishes registered external
+    /// drivers into `CSINode/<node_name>` through the server's loopback (as
+    /// `system:node:<node_name>`, see [`crate::csi_node_sync`]): a driver is
+    /// acknowledged to its `node-driver-registrar` only once published, and
+    /// removed again when it deregisters.
+    ///
+    /// # Errors
+    /// Registration-directory or volume-manager start-up failures, or an
+    /// invalid node name.
+    pub fn start_with_driver_synced<S>(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        loopback: AuditingLoopback<S>,
+    ) -> Result<Self, String>
+    where
+        S: KvStore + 'static,
+        S::Watch: 'static,
+    {
+        let registry = CsiPluginRegistry::new();
+        let sync = CsiNodeSync::for_loopback(loopback, node_name, registry.clone())?;
+        let csi = Self::start_inner(
+            driver,
+            csi_root,
+            plugins_dir,
+            node_name,
+            registry,
+            Some(sync.hook()),
+        )?;
+        let task = csi.runtime.spawn(sync.run());
+        *csi.csi_node_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(AbortOnDrop(task));
+        Ok(csi)
+    }
+
+    fn start_inner(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        registry: CsiPluginRegistry,
+        hook: Option<Arc<dyn RegistrationHook>>,
+    ) -> Result<Self, String> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|e| format!("the CSI volume manager needs a Tokio runtime: {e}"))?;
         for dir in [csi_root, plugins_dir] {
             std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
-        let registry = CsiPluginRegistry::new();
         let backend = HybridBackend::new(driver.clone(), CsiRegistryBackend::new(registry.clone()));
         let manager = VolumeManager::new(
             VolumeManagerConfig::new(csi_root, node_name),
@@ -259,7 +337,12 @@ impl NodeCsi {
         .map_err(|e| format!("start the CSI volume manager: {e}"))?;
         let watcher = {
             let _entered = runtime.enter();
-            PluginWatcher::new(PluginWatcherConfig::new(plugins_dir), registry.clone()).spawn()
+            let w = PluginWatcher::new(PluginWatcherConfig::new(plugins_dir), registry.clone());
+            match hook {
+                Some(hook) => w.with_registration_hook(hook),
+                None => w,
+            }
+            .spawn()
         };
         Ok(Self {
             root: manager.paths().root().to_path_buf(),
@@ -267,6 +350,7 @@ impl NodeCsi {
             manager,
             registry,
             watcher: Mutex::new(Some(watcher)),
+            csi_node_sync: Mutex::new(None),
             plugins_dir: plugins_dir.to_path_buf(),
             runtime,
             known: Mutex::new(BTreeSet::new()),
@@ -306,9 +390,25 @@ impl NodeCsi {
         self
     }
 
-    /// Stops the plugin watcher (no further registrations) and the volume
-    /// manager's actors. Idempotent.
+    /// Whether registered external drivers are published into `CSINode`
+    /// ([`Self::start_with_driver_synced`], until [`Self::shutdown`]).
+    #[must_use]
+    pub fn syncs_csi_node(&self) -> bool {
+        self.csi_node_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Stops the plugin watcher (no further registrations), the `CSINode`
+    /// sync and the volume manager's actors. Idempotent.
     pub fn shutdown(&self) {
+        drop(
+            self.csi_node_sync
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
         let watcher = self
             .watcher
             .lock()
@@ -504,6 +604,41 @@ pub fn node_csi_host(
         &plugins_registry_dir(kubelet_root),
         node_name,
     ) {
+        Ok(csi) => {
+            let csi = Arc::new(csi);
+            (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))
+        }
+        Err(why) => (Arc::new(UnavailableCsi(why)), None),
+    }
+}
+
+/// [`node_csi_host_with`] that also publishes external drivers into the
+/// node's `CSINode` through the server's `loopback`
+/// ([`NodeCsi::start_with_driver_synced`]); what the server's production
+/// kubelets use.
+#[must_use]
+pub fn node_csi_host_synced<S>(
+    local: &LocalCsi,
+    kubelet_root: &Path,
+    node_name: &str,
+    loopback: AuditingLoopback<S>,
+) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>)
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let started = match local {
+        LocalCsi::Ready(driver) => NodeCsi::start_with_driver_synced(
+            driver.clone(),
+            &csi_root(kubelet_root),
+            &plugins_registry_dir(kubelet_root),
+            node_name,
+            loopback,
+        ),
+        LocalCsi::Failed(why) => Err(why.to_string()),
+        LocalCsi::Disabled => Err(format!("{} is disabled", rk_csi_local::DRIVER_NAME)),
+    };
+    match started {
         Ok(csi) => {
             let csi = Arc::new(csi);
             (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))

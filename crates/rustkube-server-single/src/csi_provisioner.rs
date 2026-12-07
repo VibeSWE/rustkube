@@ -2603,6 +2603,35 @@ mod tests {
     }
 
     #[test]
+    fn csi_node_with_driver_preserves_external_drivers_verbatim() {
+        // What `crate::csi_node_sync` publishes for external drivers.
+        let ext = |name: &str, id: &str| CSINodeDriver {
+            name: name.to_owned(),
+            node_id: id.to_owned(),
+            topology_keys: Some(vec!["topology.example.com/zone".to_owned()]),
+            allocatable: Some(Box::new(rk_api_storage::VolumeNodeResources {
+                count: Some(7),
+            })),
+        };
+        let mut live = csi_node_with_driver(None, "n1").expect("created");
+        live.metadata.resource_version = "42".to_owned();
+        live.metadata.annotations = Some(BTreeMap::from([("k".to_owned(), "v".to_owned())]));
+        // External drivers registered before the built-in entry was (re-)added.
+        live.spec.drivers = Some(vec![ext("a.csi", "a"), ext("b.csi", "b")]);
+        let merged = csi_node_with_driver(Some(&live), "n1").expect("adds the built-in");
+        let drivers = merged.spec.drivers.clone().unwrap_or_default();
+        assert_eq!(drivers.len(), 3);
+        assert_eq!(drivers[0], ext("a.csi", "a"));
+        assert_eq!(drivers[1], ext("b.csi", "b"));
+        assert_eq!(drivers[2].name, DRIVER_NAME);
+        // Optimistic concurrency: the update carries the read version.
+        assert_eq!(merged.metadata.resource_version, "42");
+        assert_eq!(merged.metadata.annotations, live.metadata.annotations);
+        // Already listed: no write at all (external entries untouched).
+        assert!(csi_node_with_driver(Some(&merged), "n1").is_none());
+    }
+
+    #[test]
     fn retries_back_off_and_report_each_message_once() {
         let mut r = Retries::default();
         assert!(r.ready("k"));
