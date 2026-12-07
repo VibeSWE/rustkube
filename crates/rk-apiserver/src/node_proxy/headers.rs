@@ -200,13 +200,119 @@ pub fn tokens(h: &HeaderMap, name: &HeaderName) -> Vec<String> {
         .collect()
 }
 
+/// Cleans an already percent-decoded path (Go `URL.Path` semantics) like Go
+/// `path.Join` while preserving a trailing slash: `.` and `..` segments are
+/// resolved without climbing above `/`, and empty segments collapse.
+#[must_use]
+pub fn clean_decoded_path(decoded: &str) -> String {
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    let mut out = String::with_capacity(decoded.len() + 1);
+    for s in &segs {
+        out.push('/');
+        out.push_str(s);
+    }
+    let trailing = decoded.len() > 1 && decoded.ends_with('/');
+    if out.is_empty() || trailing {
+        out.push('/');
+    }
+    out
+}
+
+/// Decodes a raw proxied path suffix into the canonical Go `URL.Path` form
+/// used for `CONNECT` admission (`*ProxyOptions.path`, matching upstream
+/// `k8s.io/apiserver/pkg/endpoints/request/requestinfo.go:135` and
+/// `handlers/get.go:150`): every valid `%XX` escape (including `:`, `/`,
+/// spaces, etc.) is percent-decoded in a single pass, then `.` / `..` / empty
+/// segments are cleaned via [`clean_decoded_path`].
+///
+/// # Errors
+/// `400` for raw or percent-encoded ASCII control characters, malformed
+/// percent-encoding, or non-UTF-8 sequences.
+pub fn decode_admission_path(raw: &str) -> ApiResult<String> {
+    let b = raw.as_bytes();
+    if b.iter().any(u8::is_ascii_control) {
+        return Err(ApiError::bad_request("invalid characters in proxy path"));
+    }
+    let mut decoded = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        if c == b'%' {
+            let v = b
+                .get(i + 1)
+                .and_then(|&h| hex(h))
+                .zip(b.get(i + 2).and_then(|&l| hex(l)));
+            let Some((hi, lo)) = v else {
+                return Err(ApiError::bad_request(
+                    "malformed percent-encoding in proxy path",
+                ));
+            };
+            i += 3;
+            let d = (hi << 4) | lo;
+            if d.is_ascii_control() {
+                return Err(ApiError::bad_request("invalid characters in proxy path"));
+            }
+            decoded.push(d);
+        } else {
+            i += 1;
+            decoded.push(c);
+        }
+    }
+    let s = String::from_utf8(decoded)
+        .map_err(|e| ApiError::bad_request(format!("invalid utf-8 in proxy path: {e}")))?;
+    Ok(clean_decoded_path(&s))
+}
+
+/// Percent-encodes a decoded proxy path into a valid RFC 3986 origin-form URI
+/// path (matching Go `url.URL.EscapedPath()`), used when mutating `CONNECT`
+/// admission rewrites `*ProxyOptions.path`.
+#[must_use]
+pub fn encode_wire_path(decoded: &str) -> String {
+    let cleaned = clean_decoded_path(decoded);
+    let mut out = String::with_capacity(cleaned.len());
+    for byte in cleaned.bytes() {
+        let is_pchar_or_slash = is_unreserved_byte(byte)
+            || matches!(
+                byte,
+                b'/' | b':'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            );
+        if is_pchar_or_slash {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(upper_hex_digit(byte >> 4)));
+            out.push(char::from(upper_hex_digit(byte & 0x0f)));
+        }
+    }
+    out
+}
+
 /// Cleans the raw proxied path suffix (`""` or `/…`) into an absolute
-/// origin-form path: `.` / `..` segments (also `%2e`-encoded) are resolved
-/// without ever climbing above `/`, RFC 3986 unreserved percent-escapes
-/// (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) are decoded and remaining valid
-/// escapes are canonicalized to uppercase `%XX` so path-based admission sees
-/// the same canonical path as the backend, empty segments collapse, and a
-/// trailing slash is preserved (upstream `JoinPreservingTrailingSlash`).
+/// origin-form wire path forwarded to the backend: `.` / `..` segments (also
+/// `%2e`-encoded) are resolved without ever climbing above `/`, RFC 3986
+/// unreserved percent-escapes are normalized while non-unreserved escapes stay
+/// escaped on the wire, empty segments collapse, and a trailing slash is
+/// preserved (upstream `JoinPreservingTrailingSlash`).
 ///
 /// # Errors
 /// `400` for control bytes, backslashes, encoded `/` / `\`, or malformed
@@ -1097,21 +1203,39 @@ mod tests {
     }
 
     #[test]
-    fn clean_path_normalizes_percent_encoded_unreserved_chars() {
+    fn decode_admission_path_matches_go_url_path_semantics() {
         assert_eq!(
-            clean_path("/%61dmin").unwrap(),
-            clean_path("/admin").unwrap()
+            decode_admission_path("/%61dmin").unwrap(),
+            decode_admission_path("/admin").unwrap()
         );
-        assert_eq!(clean_path("/%61dmin").unwrap(), "/admin");
+        assert_eq!(decode_admission_path("/%61dmin").unwrap(), "/admin");
         assert_eq!(
-            clean_path("/foo%2dbar%5fbaz%7e1%2e0").unwrap(),
+            decode_admission_path("/reports/v1%3Asummary").unwrap(),
+            "/reports/v1:summary"
+        );
+        assert_eq!(
+            decode_admission_path("/reports/v1%3asummary").unwrap(),
+            decode_admission_path("/reports/v1:summary").unwrap()
+        );
+        assert_eq!(
+            decode_admission_path("/foo%2dbar%5fbaz%7e1%2e0").unwrap(),
             "/foo-bar_baz~1.0"
         );
-        assert_eq!(clean_path("/a%3ab/%3f%20x").unwrap(), "/a%3Ab/%3F%20x");
-        assert_eq!(clean_path("/%41%5a%30%39/%2e%2e/%62").unwrap(), "/b");
-        // Normalization is idempotent.
-        let once = clean_path("/%61dmin/a%3ab/").unwrap();
-        assert_eq!(clean_path(&once).unwrap(), once);
+        assert_eq!(decode_admission_path("/a%3ab/%3f%20x").unwrap(), "/a:b/? x");
+        assert_eq!(decode_admission_path("/a%2fb").unwrap(), "/a/b");
+        assert_eq!(decode_admission_path("/a%2f..%2fb").unwrap(), "/b");
+        assert_eq!(
+            decode_admission_path("/%41%5a%30%39/%2e%2e/%62").unwrap(),
+            "/b"
+        );
+        // Single-pass decoding: `%253A` becomes `%3A` and is NOT double-decoded.
+        let once = decode_admission_path("/a%253Ab").unwrap();
+        assert_eq!(once, "/a%3Ab");
+        assert_eq!(clean_decoded_path(&once), "/a%3Ab");
+        // Malformed escapes and control characters are rejected with 400.
+        for bad in ["/%zz", "/a%00b", "/a\u{7}"] {
+            assert_eq!(decode_admission_path(bad).unwrap_err().code(), 400, "{bad}");
+        }
     }
 
     #[test]
