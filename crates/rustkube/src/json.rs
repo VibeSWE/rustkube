@@ -73,6 +73,14 @@ impl Obj {
         self
     }
 
+    /// A signed number member.
+    #[must_use]
+    pub fn int(mut self, k: &str, v: i64) -> Self {
+        self.key(k);
+        self.buf.push_str(&v.to_string());
+        self
+    }
+
     /// A boolean member.
     #[must_use]
     pub fn bool(mut self, k: &str, v: bool) -> Self {
@@ -121,9 +129,10 @@ mod tests {
         let o = Obj::new()
             .str("s", "x")
             .num("n", 7)
+            .int("i", -3)
             .bool("b", false)
             .raw("a", &array(["1".to_owned(), "null".to_owned()]))
             .finish();
-        assert_eq!(o, r#"{"s":"x","n":7,"b":false,"a":[1,null]}"#);
+        assert_eq!(o, r#"{"s":"x","n":7,"i":-3,"b":false,"a":[1,null]}"#);
     }
 }
