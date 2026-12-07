@@ -101,6 +101,31 @@ struct TermVolume {
     ident: Option<(u64, u64)>,
 }
 
+/// `m` re-rooted at its resolved bind target `fd` (from
+/// [`Mount::open_source`]): the pinned root becomes that very inode, the
+/// `subPath` is folded into [`Mount::host_path`] and emptied. Every runtime
+/// then verifies the target's own `(st_dev, st_ino)` at bind time
+/// (`rustkube-rt` `root_identity`, CRI staging of the pinned fd) instead of
+/// re-resolving the `subPath` after the kubelet identified it.
+///
+/// Only for non-atomic-writer mounts, whose `subPath` resolved strictly
+/// (`RESOLVE_NO_SYMLINKS`), so the folded path stays symlink-free; an
+/// atomic-writer (ConfigMap / Secret / projected) mount is read-only and
+/// written only by the kubelet, and is returned unchanged — as is a mount
+/// without `subPath`, whose pinned root already is the target.
+fn pin_bind_target(m: &Mount, fd: std::os::fd::OwnedFd) -> Mount {
+    if m.atomic_writer || m.sub_path.is_empty() {
+        return m.clone();
+    }
+    Mount {
+        host_path: m.host_path.join(&m.sub_path),
+        root: Some(VolumeHandle::new(fd)),
+        sub_path: String::new(),
+        create_missing_sub_path: false,
+        ..m.clone()
+    }
+}
+
 /// Where an exited incarnation's termination message is read from.
 enum TermSource {
     /// No file: no `terminationMessagePath` (or no valid file name).
@@ -3444,7 +3469,7 @@ impl<E: KubeletEnv> Worker<E> {
         let service = Box::pin(self.service_env()).await?;
         let termination_log = Box::pin(self.termination_log(c, attempt)).await?;
         let own = termination_log.as_ref().map(|(_, h)| h.clone());
-        let cfg = self.build_config(
+        let mut cfg = self.build_config(
             c,
             attempt,
             image,
@@ -3456,18 +3481,18 @@ impl<E: KubeletEnv> Worker<E> {
         // Upstream reads the termination message from the first mount at
         // `terminationMessagePath`: when that is a pod volume (the kubelet's
         // own bind was skipped), record it so status reads where the
-        // container actually wrote.
+        // container actually wrote — and hand the runtime that mount pinned
+        // to the very inode recorded.
         if let Some(file) = crate::termination::file_name(&c.name, attempt) {
             let first = cfg
                 .mounts
-                .iter()
+                .iter_mut()
                 .find(|m| m.container_path == c.termination_message_path);
             // Ours only if it is the very handle the kubelet just created.
             let ours = |m: &Mount| own.is_some() && m.root == own;
             match first {
                 Some(m) if !c.termination_message_path.is_empty() && !ours(m) => {
-                    let m = m.clone();
-                    Box::pin(self.record_term_source(file, m)).await?;
+                    *m = Box::pin(self.record_term_source(file, m.clone())).await?;
                 }
                 _ => {
                     self.st.term_sources.remove(&file);
@@ -3480,16 +3505,22 @@ impl<E: KubeletEnv> Worker<E> {
     /// Records (in memory, and durably via
     /// [`VolumeManager::write_termination_source`] **before** the container
     /// is created) that incarnation `file` writes its termination message to
-    /// volume mount `m`: the volume, the resolved `subPath` (so a
+    /// volume mount `mount`: the volume, the resolved `subPath` (so a
     /// `subPathExpr` survives a kubelet restart) and the identity of the
     /// inode that is bind-mounted (so a file swapped in at the same name is
     /// never read as the message). A mount that is no pod volume (nothing to
     /// re-resolve after a restart) is kept in memory only.
     ///
+    /// Returns the mount to hand the runtime: pinned to that very inode
+    /// ([`pin_bind_target`]), so the runtime's bind-time identity check
+    /// (`root_identity`) proves the exact recorded inode and no file swapped
+    /// in between creation and bind can be mounted instead.
+    ///
     /// # Errors
-    /// The durable record could not be written (the container is not
-    /// created; retried).
-    async fn record_term_source(&mut self, file: String, mount: Mount) -> Result<()> {
+    /// The target cannot be resolved or identified, or the durable record
+    /// could not be written: the container is not created (retried) rather
+    /// than started without a recorded identity.
+    async fn record_term_source(&mut self, file: String, mount: Mount) -> Result<Mount> {
         let volume = self.st.volumes.as_ref().and_then(|pv| {
             pv.handles
                 .iter()
@@ -3498,21 +3529,27 @@ impl<E: KubeletEnv> Worker<E> {
         });
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
-        let (m, f) = (mount.clone(), file.clone());
-        let ident = tokio::task::spawn_blocking(move || {
-            let ident = m
-                .open_source()
-                .ok()
-                .and_then(|fd| crate::termination::ident_of(&fd).ok());
+        let f = file.clone();
+        let (bound, ident) = tokio::task::spawn_blocking(move || {
+            let fd = mount.open_source()?;
+            let ident = crate::termination::ident_of(&fd).map_err(|e| {
+                err(
+                    ErrorKind::Volume,
+                    format!(
+                        "identify the termination-message mount {:?}: {e}",
+                        mount.container_path
+                    ),
+                )
+            })?;
             if let Some(volume) = volume {
                 let rec = crate::termination::SourceRecord {
                     volume,
-                    sub_path: m.sub_path.clone(),
-                    ident,
+                    sub_path: mount.sub_path.clone(),
+                    ident: Some(ident),
                 };
                 vols.write_termination_source(&uid, &f, rec.encode().as_bytes())?;
             }
-            Ok::<_, Error>(ident)
+            Ok::<_, Error>((pin_bind_target(&mount, fd), ident))
         })
         .await
         .map_err(|e| {
@@ -3521,10 +3558,14 @@ impl<E: KubeletEnv> Worker<E> {
                 format!("termination-message source task: {e}"),
             )
         })??;
-        self.st
-            .term_sources
-            .insert(file, TermVolume { mount, ident });
-        Ok(())
+        self.st.term_sources.insert(
+            file,
+            TermVolume {
+                mount: bound.clone(),
+                ident: Some(ident),
+            },
+        );
+        Ok(bound)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4308,6 +4349,32 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// Before a deleting pod's exited container records and logs are removed:
+    /// waits while the runtime still drains an exited container's output
+    /// (`logs_drained == Some(false)`), re-listing every
+    /// [`TERM_LOG_DRAIN_POLL`] and bounded by [`TERM_LOG_DRAIN_WAIT`] — the
+    /// same budget as a terminal status. This also covers an API pod that is
+    /// already gone (no status left to publish), whose cleanup would
+    /// otherwise delete logs mid-drain. After the bound (a runtime that never
+    /// reports the drain cannot wedge deletion), or when the runtime cannot
+    /// be listed (the removal then fails and is retried), it proceeds.
+    async fn wait_logs_drained(&self) {
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        let deadline = Instant::now() + TERM_LOG_DRAIN_WAIT;
+        loop {
+            let draining = match rt.list_containers(Some(&self.uid)).await {
+                Ok(list) => list
+                    .iter()
+                    .any(|c| c.state == ContainerRunState::Exited && c.logs_drained == Some(false)),
+                Err(_) => false,
+            };
+            if !draining || Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(TERM_LOG_DRAIN_POLL).await;
+        }
+    }
+
     /// Releases the writable container filesystems of a completed (not yet
     /// deleted) pod once ([`PodRuntime::release_container_filesystems`]):
     /// the stopped sandbox, exited container records and logs stay until
@@ -4332,10 +4399,14 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     /// Removes the runtime sandbox (and its exited container records) and the
-    /// pod's CRI log directory `<log_root>/<ns>_<name>_<uid>` on pod deletion.
+    /// pod's CRI log directory `<log_root>/<ns>_<name>_<uid>` on pod deletion
+    /// — only after the bounded log-drain wait ([`Self::wait_logs_drained`]).
     /// Tracks each step independently so a transient failure on one never
     /// double-runs the other on retry.
     async fn remove_sandbox_and_logs(&mut self) -> bool {
+        if !self.st.sandbox_removed {
+            Box::pin(self.wait_logs_drained()).await;
+        }
         if !self.st.sandbox_removed {
             let rt = Arc::clone(&self.sh.deps.runtime);
             if let Err(e) = rt.remove_sandbox(&self.uid).await {

@@ -3176,14 +3176,17 @@ fn check_termination_file(file: &str) -> Result<()> {
     }
 }
 
-/// Atomically publishes `data` as `name` in the kubelet-private `dir`: an
-/// exclusively created temporary (any stale one unlinked, never followed),
-/// `fsync`ed, then `renameat` over `name` — a reader sees the previous
-/// record or the complete new one, never a torn write.
+/// Atomically and durably publishes `data` as `name` in the kubelet-private
+/// `dir`: an exclusively created temporary (any stale one unlinked, never
+/// followed), `fsync`ed, then `renameat` over `name`, then the directory
+/// itself `fsync`ed (through a readable descriptor of `"."` relative to its
+/// pinned fd: no path lookup) — a reader, also after a crash or power
+/// loss, sees the previous record or the complete new one, never a torn
+/// write or a lost rename.
 fn publish_private_record(dir: &PrivateDir, name: &str, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    use rk_mount::rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+    use rk_mount::rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, unlinkat};
     use rk_mount::rustix::io::Errno;
 
     let tmp_name = format!(".{name}.tmp");
@@ -3201,6 +3204,13 @@ fn publish_private_record(dir: &PrivateDir, name: &str, data: &[u8]) -> std::io:
     tmp.write_all(data)?;
     tmp.sync_all()?;
     renameat(dir, tmp_name.as_str(), dir, name)?;
+    let rd = openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    fsync(&rd)?;
     Ok(())
 }
 

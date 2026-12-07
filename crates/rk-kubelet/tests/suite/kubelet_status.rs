@@ -549,22 +549,23 @@ async fn termination_message_from_volume_mounted_at_the_path() {
         .filter(|m| m.container_path == "/dev/termination-log")
         .collect();
     assert_eq!(at_path.len(), 1, "exactly one bind at the path");
-    assert!(
-        at_path
-            .iter()
-            .all(|m| m.sub_path == "msg" && m.is_host_path)
-    );
+    // Handed to the runtime pinned to the resolved file itself (its
+    // identity is what the runtime verifies at bind time).
+    assert!(at_path.iter().all(|m| m.sub_path.is_empty()
+        && m.host_path == host.join("msg")
+        && m.is_host_path
+        && m.pinned_id().is_some()));
     h.kubelet.shutdown().await;
     std::fs::remove_dir_all(&host).ok();
 }
 
-/// Astra R2 (R1 #6): the inode bind-mounted at `terminationMessagePath` is
-/// recorded when the container is created; a file swapped in at the same
-/// name afterwards is never read as the message.
-#[tokio::test(start_paused = true)]
-async fn termination_message_volume_file_replaced_after_creation_is_refused() {
-    let host = term_volume_host("swap");
-    let h = Harness::start().await;
+/// Creates a pod mounting `msg` of a fresh host directory at
+/// `terminationMessagePath`, swaps the file (same name, new inode) after the
+/// container was created — optionally restarting the kubelet — and returns
+/// the published message.
+async fn swapped_termination_file_message(name: &str, restart: bool) -> String {
+    let host = term_volume_host(name);
+    let mut h = Harness::start().await;
     h.vols.with_termination_log_mounts();
     h.vols.with_pinned_host_paths();
     h.rt.script(
@@ -572,26 +573,65 @@ async fn termination_message_volume_file_replaced_after_creation_is_refused() {
         ContainerScript::exits_after(Duration::from_secs(30), 0),
     );
     let created = h.create_pod(&term_volume_pod(
-        "term-swap",
+        name,
         &host,
         v1::VolumeMount {
             sub_path: "msg".to_owned(),
             ..v1::VolumeMount::default()
         },
     ));
-    wait_created(&h, &created.metadata.uid).await;
+    let uid = created.metadata.uid.clone();
+    wait_created(&h, &uid).await;
+    // The runtime was handed the recorded inode itself.
+    let cfg =
+        h.rt.container_config(&container_id(&uid, "app", 0))
+            .expect("config");
+    let ident = |f: &std::fs::File| {
+        use std::os::unix::fs::MetadataExt as _;
+        let md = f.metadata().unwrap();
+        (md.dev(), md.ino())
+    };
     // The original stays open, so its inode number cannot be reused.
     let orig = std::fs::File::open(host.join("msg")).unwrap();
+    assert!(
+        cfg.mounts
+            .iter()
+            .any(|m| m.container_path == "/dev/termination-log"
+                && m.pinned_id() == Some(ident(&orig)))
+    );
     std::fs::remove_file(host.join("msg")).unwrap();
     std::fs::write(host.join("msg"), b"planted").unwrap();
-    let msg = terminated_message(&h, "term-swap", "app", "Succeeded").await;
+    if restart {
+        h.restart_kubelet().await;
+    }
+    let msg = terminated_message(&h, name, "app", "Succeeded").await;
+    drop(orig);
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&host).ok();
+    msg
+}
+
+/// Astra R2/R3 (R1 #6): the inode bind-mounted at `terminationMessagePath`
+/// is pinned and recorded when the container is created; a file swapped in
+/// at the same name afterwards is never read as the message — the pinned
+/// (mounted) inode is read instead.
+#[tokio::test(start_paused = true)]
+async fn termination_message_volume_file_swapped_after_creation_is_not_read() {
+    assert_eq!(
+        swapped_termination_file_message("term-swap", false).await,
+        "from-volume"
+    );
+}
+
+/// Astra R2/R3 (R1 #6): after a kubelet restart the source is restored from
+/// its durable record, whose recorded identity refuses the swapped file.
+#[tokio::test(start_paused = true)]
+async fn termination_message_volume_file_swapped_before_a_restart_is_refused() {
+    let msg = swapped_termination_file_message("term-swap-rs", true).await;
     assert!(
         !msg.contains("planted") && msg.contains("replaced"),
         "{msg}"
     );
-    drop(orig);
-    h.kubelet.shutdown().await;
-    std::fs::remove_dir_all(&host).ok();
 }
 
 /// Astra R2 (R1 #6): a `subPathExpr` mount at `terminationMessagePath` is
@@ -631,7 +671,7 @@ async fn termination_message_volume_with_sub_path_expr_survives_a_kubelet_restar
     assert!(
         cfg.mounts
             .iter()
-            .any(|m| m.container_path == "/dev/termination-log" && m.sub_path == "msg")
+            .any(|m| m.container_path == "/dev/termination-log" && m.host_path == host.join("msg"))
     );
     h.restart_kubelet().await;
     assert_eq!(
@@ -691,6 +731,57 @@ async fn deadline_cleanup_waits_for_the_container_log_to_drain() {
         terminated_message(&h, "term-dl", "app", "Failed").await,
         "DONE"
     );
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&logs).ok();
+}
+
+/// Astra R3 (R1 #7): a pod already gone from the API (no status left to
+/// publish) still has its container logs kept until the runtime drained
+/// them (bounded), never deleted mid-drain.
+#[tokio::test(start_paused = true)]
+async fn removed_pod_cleanup_waits_for_the_container_log_to_drain() {
+    let mut cfg = config();
+    let logs = std::env::temp_dir().join(format!(
+        "rk-kubelet-suite-termlog-{}-removed",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&logs).ok();
+    cfg.log_root = logs.clone();
+    let h = Harness::start_with(cfg).await;
+    let created = h.create_pod(&pod("term-gone", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    let id = container_id(&uid, "app", 0);
+    h.rt.hold_log_drain(&id);
+    let pod_logs = logs.join(format!("{NS}_term-gone_{uid}"));
+    std::fs::create_dir_all(pod_logs.join("app")).unwrap();
+    std::fs::write(
+        pod_logs.join("app").join("0.log"),
+        b"2026-12-07T00:00:00.000000000Z stdout P partial\n".as_slice(),
+    )
+    .unwrap();
+    wait_created(&h, &uid).await;
+    h.api
+        .delete::<v1::Pod>(NS, "term-gone", Some(0))
+        .expect("delete");
+    wait_until("app stopped", Duration::from_secs(30), || {
+        let cs = h.containers_named(&uid, "app");
+        !cs.is_empty()
+            && cs.iter().all(|c| {
+                c.state == rk_kubelet::runtime::ContainerRunState::Exited
+                    && c.logs_drained == Some(false)
+            })
+    })
+    .await;
+    // Within the bounded drain wait: logs and container records stay.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(h.pod("term-gone").is_none(), "API pod removed");
+    assert!(pod_logs.exists(), "logs removed while still draining");
+    assert!(h.ops_matching(&format!("remove_sandbox {uid}")).is_empty());
+    h.rt.finish_log_drain(&id);
+    wait_until("logs removed", Duration::from_secs(30), || {
+        !pod_logs.exists()
+    })
+    .await;
     h.kubelet.shutdown().await;
     std::fs::remove_dir_all(&logs).ok();
 }
