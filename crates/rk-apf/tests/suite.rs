@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use http::{HeaderMap, Request, StatusCode};
 use proptest::prelude::*;
 use rk_apf::{
-    ApfConfig, ApfController, CONDITION_DANGLING, CONDITION_FLOW_SCHEMA_REFERENCE,
+    ApfConfig, ApfController, CONDITION_CONCURRENCY_SHARED, CONDITION_DANGLING,
     CONDITION_STATUS_FALSE, CONDITION_STATUS_TRUE, DISTINGUISHER_BY_USER, Dealer, FS_CATCH_ALL,
     FS_EXEMPT, FS_GLOBAL_DEFAULT, FS_KUBE_CONTROLLER_MANAGER, FS_KUBE_SCHEDULER,
     FS_KUBE_SYSTEM_SERVICE_ACCOUNTS, FS_PROBES, FS_SERVICE_ACCOUNTS, FS_SYSTEM_LEADER_ELECTION,
@@ -280,15 +280,15 @@ fn bootstrap_completeness_ordering_uids_and_status_conditions() {
         assert!(!cond.last_transition_time.is_zero());
     }
 
-    // Every bootstrap PriorityLevelConfiguration has `FlowSchemaReference=True (Referenced)`.
+    // Every bootstrap PriorityLevelConfiguration has `ConcurrencyShared=True (Referenced)`.
     let pl_statuses = ctrl.priority_level_statuses();
     assert_eq!(pl_statuses.len(), 8);
     for (name, status) in &pl_statuses {
         let cond = status
             .conditions
             .iter()
-            .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
-            .unwrap_or_else(|| panic!("missing FlowSchemaReference condition on {name}"));
+            .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+            .unwrap_or_else(|| panic!("missing ConcurrencyShared condition on {name}"));
         assert_eq!(cond.status, CONDITION_STATUS_TRUE);
         assert_eq!(cond.reason, REASON_REFERENCED);
         assert!(!cond.last_transition_time.is_zero());
@@ -326,8 +326,8 @@ fn dangling_flow_schema_and_unreferenced_priority_level_conditions() {
     let orphan_cond = pl_statuses["orphan-pl"]
         .conditions
         .iter()
-        .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
-        .expect("FlowSchemaReference condition");
+        .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+        .expect("ConcurrencyShared condition");
     assert_eq!(orphan_cond.status, CONDITION_STATUS_FALSE);
     assert_eq!(orphan_cond.reason, REASON_UNREFERENCED);
 
@@ -876,7 +876,7 @@ fn status_conditions_preserve_unrelated_conditions_and_last_transition_time() {
                 message: "keep me".to_owned(),
             },
             PriorityLevelConfigurationCondition {
-                type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
+                type_: CONDITION_CONCURRENCY_SHARED.to_owned(),
                 status: CONDITION_STATUS_TRUE.to_owned(),
                 last_transition_time: old_time,
                 reason: REASON_REFERENCED.to_owned(),
@@ -915,13 +915,13 @@ fn status_conditions_preserve_unrelated_conditions_and_last_transition_time() {
     let pl_ref = pl_st
         .conditions
         .iter()
-        .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
-        .expect("FlowSchemaReference");
+        .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+        .expect("ConcurrencyShared");
     assert_eq!(pl_ref.status, CONDITION_STATUS_TRUE);
     assert_eq!(pl_ref.last_transition_time, old_time);
 
     // Now flip statuses: remove `my-pl` -> `my-fs` flips `Dangling: False -> True`,
-    // and add an unreferenced copy of `my-pl` without `my-fs` -> `FlowSchemaReference: True -> False`.
+    // and add an unreferenced copy of `my-pl` without `my-fs` -> `ConcurrencyShared: True -> False`.
     ctrl.reload(&[fs], &[]);
     let fs_flipped = &ctrl.flow_schema_statuses()["my-fs"];
     assert!(
@@ -950,11 +950,137 @@ fn status_conditions_preserve_unrelated_conditions_and_last_transition_time() {
     let ref_flipped = pl_flipped
         .conditions
         .iter()
-        .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
-        .expect("FlowSchemaReference");
+        .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+        .expect("ConcurrencyShared");
     assert_eq!(ref_flipped.status, CONDITION_STATUS_FALSE);
     assert_ne!(ref_flipped.last_transition_time, old_time);
     assert!(!ref_flipped.last_transition_time.is_zero());
+}
+
+/// Astra R2 P1 #1: a `FlowSchema` / `PriorityLevelConfiguration` deleted and
+/// recreated under the SAME name (new `metadata.uid`) between reconciliations,
+/// with an identical condition value, must get a FRESH `lastTransitionTime`
+/// (never the deleted object's), while a same-UID re-reconcile still
+/// preserves it.
+#[test]
+fn r2_p1_1_recreated_object_with_new_uid_never_inherits_last_transition_time() {
+    let old_time = Time::from_unix_seconds(1_700_000_000);
+
+    let mut fs = custom_user_fs("re-fs", "re-pl", 50, "alice", Some(DISTINGUISHER_BY_USER));
+    fs.status = FlowSchemaStatus {
+        conditions: vec![FlowSchemaCondition {
+            type_: CONDITION_DANGLING.to_owned(),
+            status: CONDITION_STATUS_FALSE.to_owned(),
+            last_transition_time: old_time,
+            reason: REASON_FOUND.to_owned(),
+            message: "old".to_owned(),
+        }],
+    };
+    let mut pl = custom_limited_queue_pl("re-pl", 10, 0, Some(0), 8, 2, 10);
+    pl.status = PriorityLevelConfigurationStatus {
+        conditions: vec![PriorityLevelConfigurationCondition {
+            type_: CONDITION_CONCURRENCY_SHARED.to_owned(),
+            status: CONDITION_STATUS_TRUE.to_owned(),
+            last_transition_time: old_time,
+            reason: REASON_REFERENCED.to_owned(),
+            message: "old".to_owned(),
+        }],
+    };
+
+    let fs_time = |ctrl: &ApfController| {
+        let st = &ctrl.flow_schema_statuses()["re-fs"];
+        let c = st
+            .conditions
+            .iter()
+            .find(|c| c.type_ == CONDITION_DANGLING)
+            .expect("Dangling");
+        assert_eq!(c.status, CONDITION_STATUS_FALSE);
+        c.last_transition_time
+    };
+    let pl_time = |ctrl: &ApfController| {
+        let st = &ctrl.priority_level_statuses()["re-pl"];
+        let c = st
+            .conditions
+            .iter()
+            .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
+            .expect("ConcurrencyShared");
+        assert_eq!(c.status, CONDITION_STATUS_TRUE);
+        c.last_transition_time
+    };
+
+    let ctrl = ApfController::new(ApfConfig::default(), &[fs.clone()], &[pl.clone()]);
+    assert_eq!(fs_time(&ctrl), old_time);
+    assert_eq!(pl_time(&ctrl), old_time);
+
+    // Same-UID re-reconcile (no persisted status on the input) -> preserved.
+    let mut fs_same = fs;
+    fs_same.status = FlowSchemaStatus::default();
+    let mut pl_same = pl;
+    pl_same.status = PriorityLevelConfigurationStatus::default();
+    ctrl.reload(&[fs_same.clone()], &[pl_same.clone()]);
+    assert_eq!(fs_time(&ctrl), old_time);
+    assert_eq!(pl_time(&ctrl), old_time);
+
+    // Delete + recreate BOTH under the same names with new UIDs and the same
+    // condition values -> fresh `lastTransitionTime`, never the old UID's.
+    let mut fs_new = fs_same.clone();
+    fs_new.metadata.uid = "11111111-2222-3333-4444-555555555555".to_owned();
+    let mut pl_new = pl_same.clone();
+    pl_new.metadata.uid = "66666666-7777-8888-9999-aaaaaaaaaaaa".to_owned();
+    assert_ne!(fs_new.metadata.uid, fs_same.metadata.uid);
+    assert_ne!(pl_new.metadata.uid, pl_same.metadata.uid);
+    ctrl.reload(&[fs_new.clone()], &[pl_new.clone()]);
+    let fs_fresh = fs_time(&ctrl);
+    let pl_fresh = pl_time(&ctrl);
+    assert_ne!(
+        fs_fresh, old_time,
+        "recreated FlowSchema inherited old UID's time"
+    );
+    assert_ne!(pl_fresh, old_time, "recreated PLC inherited old UID's time");
+    assert!(!fs_fresh.is_zero());
+    assert!(!pl_fresh.is_zero());
+    let snap = ctrl.snapshot();
+    assert_eq!(
+        snap.classifier().flow_schema_status_uids()["re-fs"],
+        fs_new.metadata.uid
+    );
+    assert_eq!(
+        snap.classifier().priority_level_status_uids()["re-pl"],
+        pl_new.metadata.uid
+    );
+    drop(snap);
+
+    // Recreating only the PLC (FlowSchema keeps its UID) refreshes only the PLC.
+    let mut pl_third = pl_new.clone();
+    pl_third.metadata.uid = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff".to_owned();
+    let mut pl_old_again = pl_new.clone();
+    pl_old_again.metadata.uid = pl_same.metadata.uid.clone();
+    pl_old_again.status = PriorityLevelConfigurationStatus {
+        conditions: vec![PriorityLevelConfigurationCondition {
+            type_: CONDITION_CONCURRENCY_SHARED.to_owned(),
+            status: CONDITION_STATUS_TRUE.to_owned(),
+            last_transition_time: old_time,
+            reason: REASON_REFERENCED.to_owned(),
+            message: "old".to_owned(),
+        }],
+    };
+    ctrl.reload(&[fs_new.clone()], &[pl_old_again]);
+    assert_eq!(pl_time(&ctrl), old_time);
+    ctrl.reload(&[fs_new.clone()], &[pl_third]);
+    assert_ne!(
+        pl_time(&ctrl),
+        old_time,
+        "PLC recreated again inherited time"
+    );
+    assert_eq!(
+        fs_time(&ctrl),
+        fs_fresh,
+        "same-UID FlowSchema must keep its time"
+    );
+
+    // Same-UID re-reconcile of the recreated objects keeps their own time.
+    ctrl.reload(&[fs_new], &[pl_new]);
+    assert_eq!(fs_time(&ctrl), fs_fresh);
 }
 
 // ---------------------------------------------------------------------------
@@ -2863,7 +2989,7 @@ fn r3_p2_classifier_ordering_non_resource_case_namespace_subresources_and_status
     let mut pl_with_stale_status = pl_ref;
     pl_with_stale_status.status = PriorityLevelConfigurationStatus {
         conditions: vec![PriorityLevelConfigurationCondition {
-            type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
+            type_: CONDITION_CONCURRENCY_SHARED.to_owned(),
             status: CONDITION_STATUS_TRUE.to_owned(),
             last_transition_time: fixed_t0,
             reason: REASON_REFERENCED.to_owned(),
@@ -2890,6 +3016,45 @@ fn r3_p2_classifier_ordering_non_resource_case_namespace_subresources_and_status
     let pl_cond = &st_ctrl.priority_level_statuses()["ref-pl"].conditions[0];
     assert_eq!(pl_cond.status, CONDITION_STATUS_TRUE);
     assert_eq!(pl_cond.last_transition_time, fixed_t0);
+
+    // Restart idempotence: a fresh bootstrap controller (`with_bootstrap`)
+    // already holds an in-memory `catch-all` status stamped at startup `now`,
+    // yet reloading persisted bootstrap objects with an earlier matching
+    // `last_transition_time` MUST preserve the persisted timestamp rather than
+    // overwriting it with the restart time.
+    let restart_ctrl = ApfController::with_bootstrap(ApfConfig::default());
+    let mut persisted_fs = bootstrap_flow_schemas();
+    let mut persisted_pl = bootstrap_priority_level_configurations();
+    let persisted_t0 = Time::from_unix_seconds(1_700_000_123);
+    for fs in &mut persisted_fs {
+        fs.status = FlowSchemaStatus {
+            conditions: vec![FlowSchemaCondition {
+                type_: CONDITION_DANGLING.to_owned(),
+                status: CONDITION_STATUS_FALSE.to_owned(),
+                last_transition_time: persisted_t0,
+                reason: REASON_FOUND.to_owned(),
+                message: String::new(),
+            }],
+        };
+    }
+    for pl in &mut persisted_pl {
+        pl.status = PriorityLevelConfigurationStatus {
+            conditions: vec![PriorityLevelConfigurationCondition {
+                type_: CONDITION_CONCURRENCY_SHARED.to_owned(),
+                status: CONDITION_STATUS_TRUE.to_owned(),
+                last_transition_time: persisted_t0,
+                reason: REASON_REFERENCED.to_owned(),
+                message: String::new(),
+            }],
+        };
+    }
+    restart_ctrl.reload(&persisted_fs, &persisted_pl);
+    let ca_fs = &restart_ctrl.flow_schema_statuses()[FS_CATCH_ALL].conditions[0];
+    assert_eq!(ca_fs.status, CONDITION_STATUS_FALSE);
+    assert_eq!(ca_fs.last_transition_time, persisted_t0);
+    let ca_pl = &restart_ctrl.priority_level_statuses()[PL_CATCH_ALL].conditions[0];
+    assert_eq!(ca_pl.status, CONDITION_STATUS_TRUE);
+    assert_eq!(ca_pl.last_transition_time, persisted_t0);
 }
 
 /// R3 P2: Exempt lendable seats contribute to borrowable pool, `MAX_PACKED_SEATS`

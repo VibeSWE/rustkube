@@ -65,7 +65,7 @@ use crate::lease_fence::LeaseFencedClient;
 use crate::server::{
     ComponentHealthTracker, ComponentTaskGuard, ENDPOINTSLICE_WORKERS,
     default_service_cidr_reconciler_loopback, kubernetes_service_endpoints_loopback,
-    start_core_controllers,
+    run_flowcontrol, start_core_controllers,
 };
 use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
 use crate::store::{EncryptionMarkerCheck, ServerStore, check_or_init_encryption_marker};
@@ -491,6 +491,34 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
             agg_backoff = (agg_backoff * 2).min(HA_BOOTSTRAP_RETRY_MAX);
         }
     }
+
+    // Maintain bootstrap FlowSchemas / PriorityLevelConfigurations and load
+    // them into live APF before flipping `/readyz` to `200 ok`, retrying across
+    // transient leader elections until cancelled.
+    {
+        let mut apf_backoff = HA_BOOTSTRAP_POLL;
+        loop {
+            let apf_res = tokio::select! {
+                () = bg_signal.cancelled() => {
+                    drain_join_set(&mut tasks).await;
+                    return;
+                }
+                r = Box::pin(pipeline.flowcontrol_pass(true)) => r,
+            };
+            if apf_res.is_ok() {
+                break;
+            }
+            tokio::select! {
+                () = bg_signal.cancelled() => {
+                    drain_join_set(&mut tasks).await;
+                    return;
+                }
+                () = tokio::time::sleep(apf_backoff) => {}
+            }
+            apf_backoff = (apf_backoff * 2).min(HA_BOOTSTRAP_RETRY_MAX);
+        }
+    }
+    tasks.spawn(run_flowcontrol(Arc::clone(&pipeline), bg_signal.clone()));
 
     // Flip `/readyz` from `503` -> `200 ok` on this voter (both leader and
     // followers serve linearizable ReadIndex reads and watches).

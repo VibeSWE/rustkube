@@ -18250,3 +18250,34 @@ async fn psa_proc_mount_unmasked_with_host_users_false_through_shipped_https() {
 
     handle.shutdown().await.unwrap();
 }
+
+/// Astra R1 P1-3: startup MUST fail before opening HTTPS if the initial
+/// persisted APF policy load fails (e.g. a corrupt persisted `FlowSchema`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apf_startup_fails_when_initial_persisted_policy_load_fails() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Durable;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let corrupt_key = b"/registry/flowschemas/corrupt-apf-entry";
+    handle
+        .store()
+        .txn(TxnRequest::put(
+            corrupt_key.as_slice(),
+            b"\xff\xff\xff\xff\x00corrupt-protobuf".as_slice(),
+        ))
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
+
+    let mut restart_cfg = ServerConfig::for_tests(dir.path());
+    restart_cfg.storage = StorageMode::Durable;
+    let err = SingleNodeServer::start(restart_cfg)
+        .await
+        .expect_err("startup must fail when initial persisted APF policy load fails");
+    assert_eq!(err.kind(), ErrorKind::Server);
+    assert!(
+        err.message().contains("initial APF policy load"),
+        "unexpected startup error: {err}"
+    );
+}

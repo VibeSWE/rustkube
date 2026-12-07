@@ -56,6 +56,8 @@ fn sandbox(uid: &str, name: &str, state: SandboxState, created_ns: u64) -> Sandb
             namespace: "default".to_owned(),
             hostname: name.to_owned(),
             share_pid: false,
+            host_network: false,
+            user_ns: None,
         },
         state,
         created_ns,
@@ -218,6 +220,7 @@ fn answer(
             generation: 1,
             pid: 1,
             exit_info: "PIDFD_INFO_EXIT".to_owned(),
+            resource_update: false,
         },
         Request::ListSandboxes => Response::Sandboxes {
             list: sb.to_vec(),

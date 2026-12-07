@@ -2260,7 +2260,7 @@ mod tests {
                 d.v3_hash("apis/apps/v1").unwrap()
             )
         );
-        assert!(d.v3("apis/flowcontrol.apiserver.k8s.io/v1").is_none());
+        assert!(d.v3("apis/storagemigration.k8s.io/v1").is_none());
         // Cached per snapshot.
         assert!(Arc::ptr_eq(&d, &docs(&snap).unwrap()));
     }

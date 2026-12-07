@@ -1971,10 +1971,6 @@
     "certificates.k8s.io/v1/clustertrustbundles",
     "certificates.k8s.io/v1/podcertificaterequests",
     "certificates.k8s.io/v1/podcertificaterequests/status",
-    "flowcontrol.apiserver.k8s.io/v1/flowschemas",
-    "flowcontrol.apiserver.k8s.io/v1/flowschemas/status",
-    "flowcontrol.apiserver.k8s.io/v1/prioritylevelconfigurations",
-    "flowcontrol.apiserver.k8s.io/v1/prioritylevelconfigurations/status",
     "storagemigration.k8s.io/v1/storageversionmigrations",
     "storagemigration.k8s.io/v1/storageversionmigrations/status"
   ]

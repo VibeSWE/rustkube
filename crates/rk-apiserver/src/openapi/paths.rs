@@ -1764,7 +1764,7 @@ mod tests {
         let keys = v3_keys(&snap);
         assert!(keys.contains(&"api/v1".to_owned()));
         assert!(keys.contains(&"apis/apps/v1".to_owned()));
-        assert!(Scope::v3(&snap, "apis/flowcontrol.apiserver.k8s.io/v1").is_none());
+        assert!(Scope::v3(&snap, "apis/storagemigration.k8s.io/v1").is_none());
         let doc = build_v3(&snap, &Scope::v3(&snap, "apis/apps/v1").unwrap());
         assert_eq!(doc["openapi"], "3.0.0");
         assert!(doc["paths"].get("/apis/apps/v1/").is_some());

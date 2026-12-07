@@ -48,11 +48,12 @@ use rk_apiserver::alloc::{owner_token, reservation_keys};
 use rk_apiserver::kind::types::{
     APIService, CSIDriver, CSINode, CSIStorageCapacity, CertificateSigningRequest, ClusterRole,
     ClusterRoleBinding, ConfigMap, ControllerRevision, CustomResourceDefinition, DaemonSet,
-    Deployment, DeviceClass, DeviceTaintRule, EndpointSlice, Endpoints, Event, EventV1,
+    Deployment, DeviceClass, DeviceTaintRule, EndpointSlice, Endpoints, Event, EventV1, FlowSchema,
     HorizontalPodAutoscaler, IPAddress, Ingress, IngressClass, Job, Lease, LimitRange,
     MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration,
     Namespace, NetworkPolicy, Node, PersistentVolume, PersistentVolumeClaim, Pod,
-    PodDisruptionBudget, PodTemplate, PriorityClass, ReplicaSet, ReplicationController,
+    PodDisruptionBudget, PodTemplate, PriorityClass, PriorityLevelConfiguration, ReplicaSet,
+    ReplicationController,
     ResourceClaim, ResourceClaimTemplate, ResourceQuota, ResourceSlice, Role, RoleBinding,
     RuntimeClass, Secret, Service, ServiceAccount, ServiceCIDR, StatefulSet, StorageClass,
     ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding, ValidatingWebhookConfiguration,
@@ -367,6 +368,8 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         ResourceId::ResourceClaimTemplates => go!(ResourceClaimTemplate),
         ResourceId::ResourceSlices => go!(ResourceSlice),
         ResourceId::DeviceTaintRules => go!(DeviceTaintRule),
+        ResourceId::FlowSchemas => go!(FlowSchema),
+        ResourceId::PriorityLevelConfigurations => go!(PriorityLevelConfiguration),
     }
 }
 

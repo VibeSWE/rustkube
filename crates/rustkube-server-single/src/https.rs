@@ -29,11 +29,12 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
+use rk_apf::{ApfController, ApfError, Permit, WorkEstimate};
 use rk_apiserver::node_proxy::ProxyRoute;
 use rk_apiserver::rest::{WatchResponse, error_response};
 use rk_apiserver::server::{
-    BOOKMARK_INTERVAL, BodyError, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT, MAX_BODY_BYTES,
-    ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT, extract_authorization_header,
+    BOOKMARK_INTERVAL, BodyError, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT,
+    MAX_BODY_BYTES, ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT, extract_authorization_header,
     next_bookmark_time, watch_deadline,
 };
 use rk_apiserver::{
@@ -116,6 +117,10 @@ struct Shared<S: KvStore> {
     /// (`pods/{log,exec,attach,portforward,proxy}`, `services/proxy`,
     /// `nodes/proxy`) are relayed (see [`crate::node_proxy`]).
     node_proxy: Option<Arc<NodeProxy>>,
+    /// Live API Priority and Fairness (`None` on the metrics-only listener).
+    apf: Option<Arc<ApfController>>,
+    /// Per-request body read deadline (`408 Request Timeout`).
+    body_read_timeout: Duration,
     stop: watch::Receiver<Option<Instant>>,
 }
 
@@ -346,6 +351,7 @@ pub(crate) fn serve_https<S>(
     admission_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
     node_proxy: Option<Arc<NodeProxy>>,
+    apf: Option<Arc<ApfController>>,
 ) -> Result<HttpsHandle, ServerError>
 where
     S: KvStore + 'static,
@@ -365,6 +371,8 @@ where
         admission_syncer_healthy,
         metrics_only,
         node_proxy,
+        apf,
+        body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
         stop: stop_rx,
     });
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(rustls_cfg));
@@ -574,7 +582,7 @@ fn strip_head_body(mut resp: Response<ResBody>) -> Response<ResBody> {
     resp
 }
 
-async fn read_body(req: Request<Incoming>) -> Result<Bytes, ApiError> {
+async fn read_body(req: Request<Incoming>, timeout: Duration) -> Result<Bytes, ApiError> {
     let declared = req
         .headers()
         .get(CONTENT_LENGTH)
@@ -583,20 +591,23 @@ async fn read_body(req: Request<Incoming>) -> Result<Bytes, ApiError> {
     if declared.is_some_and(|n| n > MAX_BODY_BYTES) {
         return Err(too_large());
     }
-    match Limited::new(req.into_body(), MAX_BODY_BYTES)
-        .collect()
-        .await
+    match tokio::time::timeout(
+        timeout,
+        Limited::new(req.into_body(), MAX_BODY_BYTES).collect(),
+    )
+    .await
     {
-        Ok(c) => Ok(c.to_bytes()),
-        Err(e)
+        Ok(Ok(c)) => Ok(c.to_bytes()),
+        Ok(Err(e))
             if e.downcast_ref::<http_body_util::LengthLimitError>()
                 .is_some() =>
         {
             Err(too_large())
         }
-        Err(e) => Err(ApiError::bad_request(format!(
+        Ok(Err(e)) => Err(ApiError::bad_request(format!(
             "error reading request body: {e}"
         ))),
+        Err(_elapsed) => Err(body_timeout()),
     }
 }
 
@@ -607,6 +618,16 @@ fn too_large() -> ApiError {
         413,
         "RequestEntityTooLarge",
         "the server has received a request that is too large",
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn body_timeout() -> ApiError {
+    ApiError::from_status(rk_api_meta::Status::failure(
+        408,
+        "Timeout",
+        "request body read timed out",
     ))
 }
 
@@ -853,6 +874,15 @@ fn handle_readyz_not_ready(
     (resp, 503, reason_detail.to_owned())
 }
 
+/// Negotiation headers of one request.
+struct ReqHeaders {
+    accept: String,
+    content_type: String,
+    user_agent: String,
+    if_none_match: String,
+    accept_encoding: String,
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_inner<S>(
     shared: &Arc<Shared<S>>,
@@ -866,17 +896,20 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let accept = header_list(&req, &http::header::ACCEPT);
-    let content_type = header(&req, CONTENT_TYPE).to_owned();
-    let user_agent = header(&req, http::header::USER_AGENT).to_owned();
-    let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);
-    let accept_encoding = header_list(&req, &http::header::ACCEPT_ENCODING);
+    let hdrs = ReqHeaders {
+        accept: header_list(&req, &http::header::ACCEPT),
+        content_type: header(&req, CONTENT_TYPE).to_owned(),
+        user_agent: header(&req, http::header::USER_AGENT).to_owned(),
+        if_none_match: header_list(&req, &http::header::IF_NONE_MATCH),
+        accept_encoding: header_list(&req, &http::header::ACCEPT_ENCODING),
+    };
+    let accept = hdrs.accept.as_str();
 
     // Defense-in-depth: never serve external HTTPS traffic until persisted RBAC is authoritative.
     if !shared.rbac_authoritative.load(Ordering::Acquire) {
         let msg = "server RBAC policy not yet loaded".to_owned();
         let resp = full(error_response(
-            &accept,
+            accept,
             &ApiError::from_status(rk_api_meta::Status::failure(
                 503,
                 "ServiceUnavailable",
@@ -918,13 +951,13 @@ where
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
     };
-    let identity = match shared.authn.authenticate(&creds).await {
+    let identity: Identity = match shared.authn.authenticate(&creds).await {
         Ok(caller) => {
             if let Some(e) = imp_err {
                 let code = e.code();
                 let reason = e.status().message.clone();
                 return HandleOutcome {
-                    response: full(error_response(&accept, &e)),
+                    response: full(error_response(accept, &e)),
                     identity: Some(caller),
                     status_code: code,
                     reason,
@@ -939,7 +972,7 @@ where
                         let code = e.code();
                         let reason = e.status().message.clone();
                         return HandleOutcome {
-                            response: full(error_response(&accept, &e)),
+                            response: full(error_response(accept, &e)),
                             identity: Some(caller),
                             status_code: code,
                             reason,
@@ -952,7 +985,7 @@ where
             let code = e.code();
             let reason = e.status().message.clone();
             return HandleOutcome {
-                response: full(error_response(&accept, &e)),
+                response: full(error_response(accept, &e)),
                 identity: None,
                 status_code: code,
                 reason,
@@ -960,12 +993,103 @@ where
         }
     };
 
+    // API Priority and Fairness (upstream `WithPriorityAndFairness`: after
+    // authentication + impersonation, before authorization). Long-running
+    // non-watch requests are served untracked; every tracked response —
+    // including `403`s and errors — carries both `X-Kubernetes-PF-*` UIDs.
+    let mut permit: Option<Permit> = None;
+    if let Some(apf) = shared.apf.as_ref() {
+        if let Some(info) = rk_apiserver::flowcontrol::apf_request(
+            req.method().as_str(),
+            method,
+            target,
+            req.uri(),
+            &identity,
+        ) {
+            // Defense-in-depth: never admit tracked traffic under bootstrap
+            // placeholder UIDs/policy before persisted APF policy is loaded.
+            if shared.pipeline.flowcontrol_apf().is_some() && !shared.pipeline.flowcontrol_loaded()
+            {
+                let msg = "server APF policy not yet loaded".to_owned();
+                let resp = full(error_response(
+                    accept,
+                    &ApiError::from_status(rk_api_meta::Status::failure(
+                        503,
+                        "ServiceUnavailable",
+                        msg.clone(),
+                    )),
+                ));
+                return HandleOutcome {
+                    response: resp,
+                    identity: Some(identity),
+                    status_code: 503,
+                    reason: msg,
+                };
+            }
+            match apf.acquire(&info, WorkEstimate::single()).await {
+                Ok(p) => permit = Some(p),
+                Err(err) => return apf_rejected(&err, identity),
+            }
+        }
+    }
+    let mut outcome = Box::pin(handle_admitted(
+        shared,
+        req,
+        method,
+        target,
+        path,
+        &hdrs,
+        identity,
+        &mut permit,
+    ))
+    .await;
+    if let Some(p) = permit {
+        p.write_http_headers(outcome.response.headers_mut());
+    }
+    outcome
+}
+
+/// `429 Too Many Requests` (`Retry-After` + both PF UID headers).
+#[cold]
+#[inline(never)]
+fn apf_rejected(err: &ApfError, identity: Identity) -> HandleOutcome {
+    let (parts, body) = err.to_status_json_response().into_parts();
+    let mut response = Response::new(ResBody::Full(Some(Bytes::from(body))));
+    *response.status_mut() = parts.status;
+    *response.headers_mut() = parts.headers;
+    HandleOutcome {
+        response,
+        identity: Some(identity),
+        status_code: parts.status.as_u16(),
+        reason: err.to_string(),
+    }
+}
+
+/// Everything after APF admission. A watch takes `permit` (its seats are
+/// held until the initial events are sent); otherwise the caller stamps
+/// the PF headers and releases it.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_admitted<S>(
+    shared: &Arc<Shared<S>>,
+    req: Request<Incoming>,
+    method: Method,
+    target: &str,
+    path: &str,
+    hdrs: &ReqHeaders,
+    identity: Identity,
+    permit: &mut Option<Permit>,
+) -> HandleOutcome
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let accept = hdrs.accept.as_str();
     let mut decoded_path_buf = Vec::new();
     let decoded_path = rk_wire::url::decode_path(path, &mut decoded_path_buf).unwrap_or(path);
 
     if decoded_path == "/metrics" {
         let (response, status_code, reason) =
-            handle_metrics(&*shared.authz, &identity, method, &accept);
+            handle_metrics(&*shared.authz, &identity, method, accept);
         return HandleOutcome {
             response,
             identity: Some(identity),
@@ -980,7 +1104,7 @@ where
                 &*shared.authz,
                 &identity,
                 method,
-                &accept,
+                accept,
             ))
             .await;
             return HandleOutcome {
@@ -996,7 +1120,7 @@ where
         let code = err.code();
         let reason = err.status().message.clone();
         return HandleOutcome {
-            response: full(error_response(&accept, &err)),
+            response: full(error_response(accept, &err)),
             identity: Some(identity),
             status_code: code,
             reason,
@@ -1009,7 +1133,7 @@ where
                 &identity,
                 method,
                 decoded_path,
-                &accept,
+                accept,
                 detail,
             );
             return HandleOutcome {
@@ -1025,7 +1149,7 @@ where
                 &identity,
                 method,
                 decoded_path,
-                &accept,
+                accept,
                 "admission-syncer failed: admission configuration snapshot degraded",
             );
             return HandleOutcome {
@@ -1042,7 +1166,7 @@ where
     // `APIService`'s group-version to its extension API server, both before any
     // request body is read and before pre-body `authorize_request`.
     let (identity, req) =
-        match Box::pin(try_proxy_request(shared, path, &accept, identity, req)).await {
+        match Box::pin(try_proxy_request(shared, path, accept, identity, req)).await {
             ProxyDispatch::Handled(outcome) => return outcome,
             ProxyDispatch::PassThrough(identity, req) => (identity, req),
         };
@@ -1061,13 +1185,13 @@ where
             drop(req);
             Bytes::new()
         }
-        Ok(PreBodyDecision::Allow) => match read_body(req).await {
+        Ok(PreBodyDecision::Allow) => match read_body(req, shared.body_read_timeout).await {
             Ok(b) => b,
             Err(e) => {
                 let code = e.code();
                 let reason = e.status().message.clone();
                 return HandleOutcome {
-                    response: full(error_response(&accept, &e)),
+                    response: full(error_response(accept, &e)),
                     identity: Some(identity),
                     status_code: code,
                     reason,
@@ -1078,7 +1202,7 @@ where
             let code = e.code();
             let reason = e.status().message.clone();
             return HandleOutcome {
-                response: full(error_response(&accept, &e)),
+                response: full(error_response(accept, &e)),
                 identity: Some(identity),
                 status_code: code,
                 reason,
@@ -1088,14 +1212,14 @@ where
     let rest = RestRequest {
         method,
         target,
-        accept: &accept,
-        content_type: &content_type,
+        accept,
+        content_type: &hdrs.content_type,
         body: &body,
         identity: &identity,
-        user_agent: &user_agent,
+        user_agent: &hdrs.user_agent,
         raw_items: false,
-        if_none_match: &if_none_match,
-        accept_encoding: &accept_encoding,
+        if_none_match: &hdrs.if_none_match,
+        accept_encoding: &hdrs.accept_encoding,
     };
     match shared.pipeline.handle(&rest).await {
         RestReply::Response(r) => {
@@ -1117,7 +1241,7 @@ where
             let code = err.code();
             let reason = err.status().message.clone();
             HandleOutcome {
-                response: full(error_response(&accept, &err)),
+                response: full(error_response(accept, &err)),
                 identity: Some(identity),
                 status_code: code,
                 reason,
@@ -1129,6 +1253,9 @@ where
         RestReply::Watch(w) if method == Method::Head => {
             let ct = w.content_type;
             drop(w);
+            if let Some(p) = permit.as_ref() {
+                p.finish_watch_init();
+            }
             HandleOutcome {
                 response: watch_headers(ct, ResBody::Full(None)),
                 identity: Some(identity),
@@ -1137,7 +1264,7 @@ where
             }
         }
         RestReply::Watch(w) => HandleOutcome {
-            response: stream_watch(w, shared),
+            response: stream_watch(w, shared, permit.take()),
             identity: Some(identity),
             status_code: 200,
             reason: String::new(),
@@ -1320,18 +1447,38 @@ where
     }
 }
 
-fn stream_watch<S: KvStore>(w: WatchResponse, shared: &Shared<S>) -> Response<ResBody> {
+/// Streams a watch. An APF `permit` stamps the PF headers and keeps its
+/// watch-init seats until the initial events are sent (released at once
+/// when there are none).
+fn stream_watch<S: KvStore>(
+    w: WatchResponse,
+    shared: &Shared<S>,
+    permit: Option<Permit>,
+) -> Response<ResBody> {
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
     let ct = w.content_type;
     let pipeline = Arc::clone(&shared.pipeline);
+    let mut resp_headers = http::HeaderMap::new();
+    let init_permit = permit.and_then(|p| {
+        p.write_http_headers(&mut resp_headers);
+        if w.stream.initial_events_done() {
+            p.finish_watch_init();
+            None
+        } else {
+            Some(p)
+        }
+    });
     tokio::spawn(pump(
         w,
         tx,
         move || pipeline.store().watch_progress_revision(),
         BOOKMARK_INTERVAL,
         shared.stop.clone(),
+        init_permit,
     ));
-    watch_headers(ct, ResBody::Stream(rx))
+    let mut resp = watch_headers(ct, ResBody::Stream(rx));
+    resp.headers_mut().extend(resp_headers);
+    resp
 }
 
 /// A `200` watch response carrying `body` (the event stream, or nothing
@@ -1363,12 +1510,17 @@ enum Step {
     Stop,
 }
 
+/// Pumps watch frames. `init_permit` (APF watch-init seats) is released as
+/// soon as the initial events are done (handling both hidden and visible
+/// `k8s.io/initial-events-end` bookmarks even when live events are already
+/// buffered), or when the stream ends.
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
     progress: impl Fn() -> Revision + Send + 'static,
     every: Duration,
     mut stop: watch::Receiver<Option<Instant>>,
+    mut init_permit: Option<Permit>,
 ) {
     // Capture the watch deadline once at start (upstream `get.go:281`), keeping
     // the original timeout budget across any WatchList `WaitFresh` wait, and
@@ -1388,10 +1540,18 @@ async fn pump(
         let step = tokio::select! {
             ev = core::future::poll_fn(|cx| match w.stream.poll_out(cx) {
                 Poll::Ready(ev) => Poll::Ready(Step::Event(ev)),
-                Poll::Pending if !timer_armed && !w.stream.is_waiting_fresh() => {
-                    Poll::Ready(Step::FreshReady)
+                Poll::Pending => {
+                    if init_permit.is_some() && w.stream.initial_events_done() {
+                        if let Some(permit) = init_permit.take() {
+                            permit.finish_watch_init();
+                        }
+                    }
+                    if !timer_armed && !w.stream.is_waiting_fresh() {
+                        Poll::Ready(Step::FreshReady)
+                    } else {
+                        Poll::Pending
+                    }
                 }
-                Poll::Pending => Poll::Pending,
             }) => ev,
             () = &mut bm_sleep, if timer_armed && next_bm.is_some() => Step::Tick,
             () = &mut deadline, if timer_armed && has_deadline => Step::Stop,
@@ -1435,6 +1595,18 @@ async fn pump(
             Step::Event(None) | Step::Stop => break,
         };
         let terminal = ev.event == EventType::Error;
+        let initial_end = ev.initial_events_end;
+        // A single poll may consume a *hidden* initial-events-end bookmark
+        // and return the first live event; the snapshot is then already
+        // complete, so release the watch-init seat BEFORE that live frame's
+        // (possibly stalled) send. A visible `k8s.io/initial-events-end`
+        // bookmark is delivered first and releases the seat right after its
+        // send below.
+        if !initial_end && init_permit.is_some() && w.stream.initial_events_done() {
+            if let Some(permit) = init_permit.take() {
+                permit.finish_watch_init();
+            }
+        }
         let mut buf = Vec::with_capacity(ev.body.len() + 32);
         if !frame(w.format, &ev, &mut buf) {
             break;
@@ -1446,6 +1618,11 @@ async fn pump(
         };
         if !sent || terminal {
             break;
+        }
+        if initial_end {
+            if let Some(permit) = init_permit.take() {
+                permit.finish_watch_init();
+            }
         }
     }
 }
@@ -1887,6 +2064,7 @@ mod tests {
             move || p_clone.store().watch_progress_revision(),
             Duration::from_millis(20),
             stop_rx,
+            None,
         ));
 
         let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -1940,6 +2118,7 @@ mod tests {
             },
             Duration::from_millis(15),
             stop_rx,
+            None,
         ));
         // Wait until at least two ticks have invoked the progress callback: by
         // the time tick #2 runs, tick #1's `progress_bookmark_at` (and any send
@@ -1978,5 +2157,503 @@ mod tests {
         );
         stop_tx.send(Some(Instant::now())).expect("signal stop");
         pump_task.await.expect("pump task finished");
+    }
+
+    struct FixedTokenAuthn;
+
+    impl Authenticator for FixedTokenAuthn {
+        fn authenticate<'a>(
+            &'a self,
+            creds: &'a Credentials<'a>,
+        ) -> rk_apiserver::auth::AuthFuture<'a> {
+            let authz = creds.authorization.map(str::to_owned);
+            Box::pin(async move {
+                match authz.as_deref() {
+                    Some("Bearer bob-token") => {
+                        Ok(Identity::new("bob")
+                            .with_group(rk_client_api::GROUP_SYSTEM_AUTHENTICATED))
+                    }
+                    _ => Ok(Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS)),
+                }
+            })
+        }
+    }
+
+    fn open_ephemeral_store() -> rk_raft_store::RaftStore {
+        let geo = rk_wal::Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let mem_wal = rk_wal::MemStore::new(geo).expect("mem wal");
+        let (store, _report) = rk_raft_store::RaftStore::open(
+            mem_wal,
+            rk_raft_store::MemCheckpointStore::default(),
+            rk_raft_store::RaftConfig::default(),
+        )
+        .expect("open ephemeral store");
+        store
+    }
+
+    fn bob_one_seat_apf(queue: bool, wait_limit: Duration) -> Arc<ApfController> {
+        use rk_apf::rk_api_flowcontrol::{
+            FlowSchema, FlowSchemaSpec, LimitResponse, LimitedPriorityLevelConfiguration,
+            PolicyRulesWithSubjects, PriorityLevelConfiguration,
+            PriorityLevelConfigurationReference, PriorityLevelConfigurationSpec,
+            QueuingConfiguration, ResourcePolicyRule, Subject, UserSubject,
+        };
+        use rk_api_meta::ObjectMeta;
+
+        let limit_response = if queue {
+            LimitResponse {
+                type_: rk_apf::LIMIT_RESPONSE_QUEUE.to_owned(),
+                queuing: Some(Box::new(QueuingConfiguration {
+                    queues: 4,
+                    hand_size: 1,
+                    queue_length_limit: 4,
+                })),
+            }
+        } else {
+            LimitResponse {
+                type_: rk_apf::LIMIT_RESPONSE_REJECT.to_owned(),
+                queuing: None,
+            }
+        };
+        let bob_pl = PriorityLevelConfiguration {
+            type_meta: PriorityLevelConfiguration::type_meta(),
+            metadata: ObjectMeta {
+                name: "bob-pl".to_owned(),
+                uid: rk_apf::priority_level_uid("bob-pl"),
+                ..ObjectMeta::default()
+            },
+            spec: PriorityLevelConfigurationSpec {
+                type_: rk_apf::PRIORITY_LEVEL_TYPE_LIMITED.to_owned(),
+                limited: Some(Box::new(LimitedPriorityLevelConfiguration {
+                    nominal_concurrency_shares: Some(1),
+                    limit_response,
+                    lendable_percent: Some(0),
+                    borrowing_limit_percent: Some(0),
+                })),
+                exempt: None,
+            },
+            ..PriorityLevelConfiguration::default()
+        };
+        let zero_catch_all = PriorityLevelConfiguration {
+            type_meta: PriorityLevelConfiguration::type_meta(),
+            metadata: ObjectMeta {
+                name: rk_apf::PL_CATCH_ALL.to_owned(),
+                uid: rk_apf::priority_level_uid(rk_apf::PL_CATCH_ALL),
+                ..ObjectMeta::default()
+            },
+            spec: PriorityLevelConfigurationSpec {
+                type_: rk_apf::PRIORITY_LEVEL_TYPE_LIMITED.to_owned(),
+                limited: Some(Box::new(LimitedPriorityLevelConfiguration {
+                    nominal_concurrency_shares: Some(0),
+                    limit_response: LimitResponse {
+                        type_: rk_apf::LIMIT_RESPONSE_REJECT.to_owned(),
+                        queuing: None,
+                    },
+                    lendable_percent: Some(0),
+                    borrowing_limit_percent: Some(0),
+                })),
+                exempt: None,
+            },
+            ..PriorityLevelConfiguration::default()
+        };
+        let bob_fs = FlowSchema {
+            type_meta: FlowSchema::type_meta(),
+            metadata: ObjectMeta {
+                name: "bob-fs".to_owned(),
+                uid: rk_apf::flow_schema_uid("bob-fs"),
+                ..ObjectMeta::default()
+            },
+            spec: FlowSchemaSpec {
+                priority_level_configuration: PriorityLevelConfigurationReference {
+                    name: "bob-pl".to_owned(),
+                },
+                matching_precedence: 50,
+                distinguisher_method: None,
+                rules: vec![PolicyRulesWithSubjects {
+                    subjects: Some(vec![Subject {
+                        kind: "User".to_owned(),
+                        user: Some(Box::new(UserSubject {
+                            name: "bob".to_owned(),
+                        })),
+                        group: None,
+                        service_account: None,
+                    }]),
+                    resource_rules: vec![ResourcePolicyRule {
+                        verbs: Some(vec!["*".to_owned()]),
+                        api_groups: Some(vec!["*".to_owned()]),
+                        resources: Some(vec!["*".to_owned()]),
+                        cluster_scope: true,
+                        namespaces: Some(vec!["*".to_owned()]),
+                    }],
+                    non_resource_rules: Vec::new(),
+                }],
+            },
+            ..FlowSchema::default()
+        };
+        Arc::new(ApfController::new(
+            rk_apf::ApfConfig {
+                max_requests_inflight: 1,
+                max_mutating_requests_inflight: 0,
+                request_wait_limit: wait_limit,
+                default_retry_after_secs: 1,
+                apiserver_metrics: None,
+            },
+            &[rk_apf::mandatory_exempt_flow_schema(), bob_fs],
+            &[
+                rk_apf::mandatory_exempt_priority_level(),
+                bob_pl,
+                zero_catch_all,
+            ],
+        ))
+    }
+
+    async fn spawn_test_conn_server(
+        pipeline: Arc<ApiPipeline<rk_raft_store::RaftStore>>,
+        apf: Arc<ApfController>,
+        body_read_timeout: Duration,
+    ) -> (
+        SocketAddr,
+        oneshot::Sender<()>,
+        watch::Sender<Option<Instant>>,
+        JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let shared = Arc::new(Shared {
+            pipeline,
+            authn: Arc::new(FixedTokenAuthn),
+            authz: Arc::new(rk_apiserver::AlwaysAllow),
+            audit: Arc::new(AuditSink::new(64, None).expect("audit sink")),
+            rbac_authoritative: Arc::new(AtomicBool::new(true)),
+            rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
+            ha_store: None,
+            admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
+            metrics_only: false,
+            node_proxy: None,
+            apf: Some(apf),
+            body_read_timeout,
+            stop: stop_rx,
+        });
+        let task = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => break,
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else { continue; };
+                        drop(stream.set_nodelay(true));
+                        let shared = Arc::clone(&shared);
+                        // PERF-ALLOW(spawn-in-loop): test accept loop
+                        conns.push(tokio::spawn(async move {
+                            Box::pin(serve_conn(TokioIo::new(stream), Vec::new(), shared)).await;
+                        }));
+                    }
+                }
+            }
+            for h in conns {
+                h.abort();
+            }
+        });
+        (addr, shutdown_tx, stop_tx, task)
+    }
+
+    async fn open_h2_small_window(
+        addr: SocketAddr,
+        path: &str,
+        auth: &str,
+    ) -> http::Response<Incoming> {
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .adaptive_window(false)
+            .initial_stream_window_size(4096)
+            .handshake(TokioIo::new(tcp))
+            .await
+            .expect("h2 handshake");
+        tokio::spawn(conn);
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("http://{addr}{path}"))
+            .header("host", addr.to_string())
+            .header("authorization", auth)
+            .header("accept", "application/json")
+            .body(http_body_util::Full::new(Bytes::new()))
+            .expect("build request");
+        tokio::time::timeout(Duration::from_secs(5), sender.send_request(req))
+            .await
+            .expect("send request timeout")
+            .expect("send request")
+    }
+
+    async fn read_watch_events(
+        body: &mut Incoming,
+        buf: &mut Vec<u8>,
+        n: usize,
+    ) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(n);
+        loop {
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                out.push(serde_json::from_slice(&line).expect("json watch event"));
+                if out.len() == n {
+                    return out;
+                }
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                .await
+                .expect("watch frame timeout")
+                .expect("watch frame present")
+                .expect("watch frame ok");
+            if let Ok(d) = frame.into_data() {
+                buf.extend_from_slice(&d);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_request_body_times_out_and_releases_apf_seat() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let store = open_ephemeral_store();
+        let pipeline = Arc::new(ApiPipeline::new(store.clone()));
+        let apf = bob_one_seat_apf(false, Duration::from_millis(100));
+        let (addr, shutdown_tx, stop_tx, task) =
+            spawn_test_conn_server(pipeline, Arc::clone(&apf), Duration::from_millis(150)).await;
+
+        let cms = "/api/v1/namespaces/ns/configmaps";
+        let mut raw = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req_bytes = format!(
+            "POST {cms} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer bob-token\r\n\
+             Accept: application/json\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 100\r\n\
+             \r\n\
+             {{\"partial\":"
+        );
+        raw.write_all(req_bytes.as_bytes())
+            .await
+            .expect("write partial request");
+        raw.flush().await.expect("flush");
+
+        let mut resp_buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), raw.read_to_end(&mut resp_buf))
+            .await
+            .expect("stalled request body must time out promptly")
+            .expect("read 408 response");
+        let resp_text = String::from_utf8(resp_buf).expect("UTF-8 HTTP response");
+        let (head, body) = resp_text
+            .split_once("\r\n\r\n")
+            .expect("valid HTTP response framing");
+        assert!(
+            head.starts_with("HTTP/1.1 408 "),
+            "expected 408 Request Timeout, got: {head}"
+        );
+        let head_lower = head.to_ascii_lowercase();
+        assert!(
+            head_lower.contains(&format!(
+                "x-kubernetes-pf-flowschema-uid: {}",
+                rk_apf::flow_schema_uid("bob-fs")
+            )),
+            "missing FlowSchema UID header on 408 response: {head}"
+        );
+        assert!(
+            head_lower.contains(&format!(
+                "x-kubernetes-pf-prioritylevel-uid: {}",
+                rk_apf::priority_level_uid("bob-pl")
+            )),
+            "missing PriorityLevel UID header on 408 response: {head}"
+        );
+        let status: serde_json::Value = serde_json::from_str(body).expect("Status JSON");
+        assert_eq!(status["kind"], "Status");
+        assert_eq!(status["code"], 408);
+        assert_eq!(status["reason"], "Timeout");
+
+        // The APF seat MUST be freed cleanly so a subsequent request gets 200.
+        assert_eq!(apf.metrics().current_seats_in_use, 0);
+        let resp = open_h2_small_window(addr, cms, "Bearer bob-token").await;
+        assert_eq!(resp.status().as_u16(), 200);
+        drop(resp.into_body().collect().await);
+        assert_eq!(apf.metrics().current_seats_in_use, 0);
+
+        stop_tx.send_replace(Some(Instant::now()));
+        let _ignored = shutdown_tx.send(());
+        let _joined = task.await;
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .expect("shutdown store");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_releases_init_seat_when_live_events_buffered_after_snapshot() {
+        let store = open_ephemeral_store();
+        let pipeline = Arc::new(ApiPipeline::new(store.clone()));
+        let apf = bob_one_seat_apf(true, Duration::from_secs(2));
+        let payload = "x".repeat(2048);
+        let admin_id = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
+        let write_opts = rk_apiserver::WriteOpts::new(&admin_id, false);
+        let make_cm = |name: String| {
+            let mut cm = rk_api_core::ConfigMap::default();
+            cm.metadata.name = name;
+            cm.data = Some(std::collections::BTreeMap::from([(
+                "blob".to_owned(),
+                payload.clone(),
+            )]));
+            cm
+        };
+
+        let snapshot_count = 100usize;
+        for i in 0..snapshot_count {
+            pipeline
+                .create::<rk_api_core::ConfigMap>(
+                    "ns",
+                    make_cm(format!("snap-{i:03}")),
+                    &write_opts,
+                )
+                .await
+                .expect("create snapshot cm");
+        }
+
+        let (addr, shutdown_tx, stop_tx, task) = spawn_test_conn_server(
+            Arc::clone(&pipeline),
+            Arc::clone(&apf),
+            DEFAULT_BODY_READ_TIMEOUT,
+        )
+        .await;
+        let cms = "/api/v1/namespaces/ns/configmaps";
+
+        // Cover BOTH hidden-snapshot watch and visible `k8s.io/initial-events-end`
+        // bookmark watch with live events already buffered behind the snapshot.
+        let mut live_seq = 0usize;
+        for (query, extra_bookmark) in [
+            ("?watch=true&timeoutSeconds=30", 0usize),
+            (
+                "?watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true&timeoutSeconds=30",
+                1usize,
+            ),
+        ] {
+            let expected_initial = snapshot_count + live_seq + extra_bookmark;
+            let watch =
+                open_h2_small_window(addr, &format!("{cms}{query}"), "Bearer bob-token").await;
+            assert_eq!(watch.status().as_u16(), 200);
+            assert_eq!(apf.level_stats("bob-pl").expect("stats").seats_in_use, 1);
+
+            for _ in 0..120 {
+                pipeline
+                    .create::<rk_api_core::ConfigMap>(
+                        "ns",
+                        make_cm(format!("live-{live_seq:04}")),
+                        &write_opts,
+                    )
+                    .await
+                    .expect("create live cm");
+                live_seq += 1;
+            }
+            assert_eq!(
+                apf.level_stats("bob-pl").expect("stats").seats_in_use,
+                1,
+                "seat must remain held while initial snapshot is still draining ({query})"
+            );
+
+            let mut body = watch.into_body();
+            let mut buf = Vec::new();
+            let init_evs = read_watch_events(&mut body, &mut buf, expected_initial).await;
+            if extra_bookmark == 1 {
+                assert_eq!(
+                    init_evs.last().expect("bookmark")["type"],
+                    "BOOKMARK",
+                    "visible watch-list must deliver initial-events-end bookmark"
+                );
+            }
+
+            // Stop reading so the buffered live frames stall on the slow reader.
+            // The watch-init seat MUST already be released so a second request
+            // on the 1-seat level succeeds promptly.
+            let resp = tokio::time::timeout(
+                Duration::from_secs(3),
+                open_h2_small_window(addr, &format!("{cms}/snap-000"), "Bearer bob-token"),
+            )
+            .await
+            .expect("init seat must be released even when live events are immediately ready");
+            assert_eq!(
+                resp.status().as_u16(),
+                200,
+                "second request must not be blocked/rejected after snapshot end ({query})"
+            );
+            drop(resp.into_body().collect().await);
+            assert_eq!(apf.metrics().current_seats_in_use, 0);
+
+            // The watch is still live and delivers buffered live events.
+            let live = read_watch_events(&mut body, &mut buf, 1).await;
+            assert_eq!(live[0]["type"], "ADDED");
+            drop(body);
+        }
+
+        stop_tx.send_replace(Some(Instant::now()));
+        let _ignored = shutdown_tx.send(());
+        let _joined = task.await;
+        assert_eq!(apf.metrics().current_seats_in_use, 0);
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .expect("shutdown store");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn https_refuses_tracked_traffic_before_apf_policy_loaded() {
+        let store = open_ephemeral_store();
+        let apf = Arc::new(ApfController::with_bootstrap(rk_apf::ApfConfig::default()));
+        let pipeline = Arc::new(ApiPipeline::new(store.clone()).with_flowcontrol(Arc::clone(&apf)));
+        assert!(!pipeline.flowcontrol_loaded());
+
+        let (addr, shutdown_tx, stop_tx, task) = spawn_test_conn_server(
+            Arc::clone(&pipeline),
+            Arc::clone(&apf),
+            DEFAULT_BODY_READ_TIMEOUT,
+        )
+        .await;
+
+        // Before persisted APF policy is loaded, tracked requests MUST be
+        // refused with 503 instead of admitting under bootstrap placeholder UIDs.
+        let before = open_h2_small_window(addr, "/api/v1/namespaces", "Bearer admin").await;
+        assert_eq!(before.status().as_u16(), 503);
+        drop(before.into_body().collect().await);
+
+        // Once initial persisted policy load completes, requests succeed with stored UIDs.
+        pipeline
+            .flowcontrol_pass(true)
+            .await
+            .expect("initial flowcontrol pass");
+        assert!(pipeline.flowcontrol_loaded());
+
+        let stored_exempt_fs = pipeline
+            .lookup::<rk_apf::rk_api_flowcontrol::FlowSchema>("", rk_apf::FS_EXEMPT)
+            .await
+            .expect("lookup exempt fs")
+            .expect("exempt fs exists");
+        let after = open_h2_small_window(addr, "/api/v1/namespaces", "Bearer admin").await;
+        assert_eq!(after.status().as_u16(), 200);
+        assert_eq!(
+            after
+                .headers()
+                .get(rk_apf::HEADER_FLOW_SCHEMA_UID)
+                .and_then(|v| v.to_str().ok()),
+            Some(stored_exempt_fs.metadata.uid.as_str())
+        );
+        drop(after.into_body().collect().await);
+
+        stop_tx.send_replace(Some(Instant::now()));
+        let _ignored = shutdown_tx.send(());
+        let _joined = task.await;
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .expect("shutdown store");
     }
 }

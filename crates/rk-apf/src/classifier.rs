@@ -1,5 +1,5 @@
 //! Compiled `FlowSchema` classifier, Kubernetes APF policy rule matching,
-//! distinguisher computation, and `Dangling` / `FlowSchemaReference` status
+//! distinguisher computation, and `Dangling` / `ConcurrencyShared` status
 //! condition evaluation.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +15,7 @@ use rk_api_meta::Time;
 use rk_client_api::SERVICE_ACCOUNT_USER_PREFIX;
 
 use crate::bootstrap::{
-    CONDITION_DANGLING, CONDITION_FLOW_SCHEMA_REFERENCE, CONDITION_STATUS_FALSE,
+    CONDITION_CONCURRENCY_SHARED, CONDITION_DANGLING, CONDITION_STATUS_FALSE,
     CONDITION_STATUS_TRUE, DISTINGUISHER_BY_NAMESPACE, DISTINGUISHER_BY_USER, FS_CATCH_ALL,
     FS_EXEMPT, LIMIT_RESPONSE_QUEUE, LIMIT_RESPONSE_REJECT, PL_CATCH_ALL, PL_EXEMPT,
     PRIORITY_LEVEL_TYPE_EXEMPT, REASON_FOUND, REASON_NOT_FOUND, REASON_REFERENCED,
@@ -171,6 +171,44 @@ pub struct CompiledClassifier {
     fallback_pl_index: usize,
     flow_schema_statuses: BTreeMap<String, FlowSchemaStatus>,
     priority_level_statuses: BTreeMap<String, PriorityLevelConfigurationStatus>,
+    /// `metadata.uid` of the object each [`Self::flow_schema_statuses`] entry
+    /// was computed for, so a deleted-and-recreated `FlowSchema` never
+    /// inherits the old object's `lastTransitionTime`.
+    flow_schema_status_uids: BTreeMap<String, String>,
+    /// `metadata.uid` of the object each [`Self::priority_level_statuses`]
+    /// entry was computed for (same purpose as `flow_schema_status_uids`).
+    priority_level_status_uids: BTreeMap<String, String>,
+}
+
+/// Previous-snapshot condition statuses keyed by `(name, uid)`.
+#[derive(Clone, Copy)]
+struct PrevStatuses<'a> {
+    fs: &'a BTreeMap<String, FlowSchemaStatus>,
+    fs_uids: &'a BTreeMap<String, String>,
+    pl: &'a BTreeMap<String, PriorityLevelConfigurationStatus>,
+    pl_uids: &'a BTreeMap<String, String>,
+}
+
+impl<'a> PrevStatuses<'a> {
+    /// Previous `FlowSchemaStatus` for `name`, only when it was computed for
+    /// the SAME object `uid` (never across delete + recreate).
+    fn flow_schema(self, name: &str, uid: &str) -> Option<&'a FlowSchemaStatus> {
+        if self.fs_uids.get(name).map(String::as_str) == Some(uid) {
+            self.fs.get(name)
+        } else {
+            None
+        }
+    }
+
+    /// Previous `PriorityLevelConfigurationStatus` for `name`, only when it
+    /// was computed for the SAME object `uid` (never across delete + recreate).
+    fn priority_level(self, name: &str, uid: &str) -> Option<&'a PriorityLevelConfigurationStatus> {
+        if self.pl_uids.get(name).map(String::as_str) == Some(uid) {
+            self.pl.get(name)
+        } else {
+            None
+        }
+    }
 }
 
 impl CompiledClassifier {
@@ -178,35 +216,34 @@ impl CompiledClassifier {
     /// immutable classifier sorted by `(matchingPrecedence, name)`, always
     /// synthesizing missing mandatory `exempt` and `catch-all` levels and
     /// schemas (matching upstream Kubernetes `apf_controller.go`), and computes
-    /// `Dangling` and `FlowSchemaReference` status conditions.
+    /// `Dangling` and `ConcurrencyShared` status conditions.
     #[must_use]
     pub fn compile(
         flow_schemas: &[FlowSchema],
         priority_levels: &[PriorityLevelConfiguration],
     ) -> Self {
-        Self::compile_at(
-            flow_schemas,
-            priority_levels,
-            None,
-            None,
-            current_meta_time(),
-        )
+        Self::compile_at(flow_schemas, priority_levels, None, current_meta_time())
     }
 
     /// Compiles a new snapshot carrying forward previous `lastTransitionTime`
-    /// when a condition's `status` is unchanged across reloads.
+    /// when a condition's `status` is unchanged across reloads of the SAME
+    /// object (matched by `(name, metadata.uid)`, so a deleted-and-recreated
+    /// object with a new UID always gets a fresh `lastTransitionTime`).
     #[must_use]
     pub(crate) fn compile_with_prev(
         flow_schemas: &[FlowSchema],
         priority_levels: &[PriorityLevelConfiguration],
-        prev_fs_statuses: &BTreeMap<String, FlowSchemaStatus>,
-        prev_pl_statuses: &BTreeMap<String, PriorityLevelConfigurationStatus>,
+        prev: &Self,
     ) -> Self {
         Self::compile_at(
             flow_schemas,
             priority_levels,
-            Some(prev_fs_statuses),
-            Some(prev_pl_statuses),
+            Some(PrevStatuses {
+                fs: &prev.flow_schema_statuses,
+                fs_uids: &prev.flow_schema_status_uids,
+                pl: &prev.priority_level_statuses,
+                pl_uids: &prev.priority_level_status_uids,
+            }),
             current_meta_time(),
         )
     }
@@ -214,8 +251,7 @@ impl CompiledClassifier {
     fn compile_at(
         flow_schemas: &[FlowSchema],
         priority_levels: &[PriorityLevelConfiguration],
-        prev_fs_statuses: Option<&BTreeMap<String, FlowSchemaStatus>>,
-        prev_pl_statuses: Option<&BTreeMap<String, PriorityLevelConfigurationStatus>>,
+        prev: Option<PrevStatuses<'_>>,
         now: Time,
     ) -> Self {
         let mut pl_map: BTreeMap<String, &PriorityLevelConfiguration> = BTreeMap::new();
@@ -261,11 +297,19 @@ impl CompiledClassifier {
             &pl_indices,
             exempt_pl_index,
             fallback_pl_index,
-            prev_fs_statuses,
+            prev,
             now,
         );
         let priority_level_statuses =
-            build_priority_level_statuses(&pl_map, &bundle.referenced_pls, prev_pl_statuses, now);
+            build_priority_level_statuses(&pl_map, &bundle.referenced_pls, prev, now);
+        let flow_schema_status_uids = fs_map
+            .iter()
+            .map(|(name, fs)| (name.clone(), fs.metadata.uid.clone()))
+            .collect();
+        let priority_level_status_uids = pl_map
+            .iter()
+            .map(|(name, pl)| (name.clone(), pl.metadata.uid.clone()))
+            .collect();
 
         Self {
             priority_levels: compiled_pls,
@@ -276,6 +320,8 @@ impl CompiledClassifier {
             fallback_pl_index,
             flow_schema_statuses: bundle.flow_schema_statuses,
             priority_level_statuses,
+            flow_schema_status_uids,
+            priority_level_status_uids,
         }
     }
 
@@ -302,12 +348,28 @@ impl CompiledClassifier {
         &self.flow_schema_statuses
     }
 
-    /// Returns computed `PriorityLevelConfigurationStatus` (`FlowSchemaReference`
+    /// Returns computed `PriorityLevelConfigurationStatus` (`ConcurrencyShared`
     /// condition) per configured priority level name.
     #[inline]
     #[must_use]
     pub fn priority_level_statuses(&self) -> &BTreeMap<String, PriorityLevelConfigurationStatus> {
         &self.priority_level_statuses
+    }
+
+    /// Returns the `metadata.uid` of the `FlowSchema` each
+    /// [`Self::flow_schema_statuses`] entry was computed for.
+    #[inline]
+    #[must_use]
+    pub fn flow_schema_status_uids(&self) -> &BTreeMap<String, String> {
+        &self.flow_schema_status_uids
+    }
+
+    /// Returns the `metadata.uid` of the `PriorityLevelConfiguration` each
+    /// [`Self::priority_level_statuses`] entry was computed for.
+    #[inline]
+    #[must_use]
+    pub fn priority_level_status_uids(&self) -> &BTreeMap<String, String> {
+        &self.priority_level_status_uids
     }
 
     /// Classifies `req` against active `FlowSchema`s in `(matchingPrecedence, name)`
@@ -395,7 +457,7 @@ fn compile_flow_schemas(
     pl_indices: &BTreeMap<String, usize>,
     exempt_pl_index: usize,
     catch_all_pl_index: usize,
-    prev_fs_statuses: Option<&BTreeMap<String, FlowSchemaStatus>>,
+    prev: Option<PrevStatuses<'_>>,
     now: Time,
 ) -> CompiledFlowSchemasBundle {
     let mut referenced_pls: BTreeSet<String> = BTreeSet::new();
@@ -431,7 +493,7 @@ fn compile_flow_schemas(
 
         let status = merge_flow_schema_condition(
             &fs.status,
-            prev_fs_statuses.and_then(|m| m.get(name)),
+            prev.and_then(|p| p.flow_schema(name, &fs.metadata.uid)),
             desired_status,
             desired_reason,
             desired_message,
@@ -511,13 +573,15 @@ fn merge_flow_schema_condition(
 
     if let Some(pos) = existing_pos {
         if let Some(cond) = conditions.get_mut(pos) {
-            if let Some(prev_time) = prev_matching_time {
+            if cond.status == desired_status && !cond.last_transition_time.is_zero() {
+                // Persisted status already matches `desired_status` with a real
+                // transition timestamp: keep it so a fresh in-memory bootstrap
+                // snapshot never rewrites stored statuses across a restart.
+            } else if let Some(prev_time) = prev_matching_time {
                 cond.status = desired_status.to_owned();
                 cond.last_transition_time = prev_time;
-            } else if cond.status != desired_status {
+            } else {
                 cond.status = desired_status.to_owned();
-                cond.last_transition_time = now;
-            } else if cond.last_transition_time.is_zero() {
                 cond.last_transition_time = now;
             }
             cond.reason = desired_reason.to_owned();
@@ -539,7 +603,7 @@ fn merge_flow_schema_condition(
 fn build_priority_level_statuses(
     pl_map: &BTreeMap<String, &PriorityLevelConfiguration>,
     referenced_pls: &BTreeSet<String>,
-    prev_pl_statuses: Option<&BTreeMap<String, PriorityLevelConfigurationStatus>>,
+    prev: Option<PrevStatuses<'_>>,
     now: Time,
 ) -> BTreeMap<String, PriorityLevelConfigurationStatus> {
     let mut statuses = BTreeMap::new();
@@ -564,7 +628,7 @@ fn build_priority_level_statuses(
 
         let status = merge_priority_level_condition(
             &pl.status,
-            prev_pl_statuses.and_then(|m| m.get(name)),
+            prev.and_then(|p| p.priority_level(name, &pl.metadata.uid)),
             desired_status,
             desired_reason,
             desired_message,
@@ -586,12 +650,12 @@ fn merge_priority_level_condition(
     let mut conditions = input_status.conditions.clone();
     let existing_pos = conditions
         .iter()
-        .position(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE);
+        .position(|c| c.type_ == CONDITION_CONCURRENCY_SHARED);
 
     let prev_cond = prev_status.and_then(|s| {
         s.conditions
             .iter()
-            .find(|c| c.type_ == CONDITION_FLOW_SCHEMA_REFERENCE)
+            .find(|c| c.type_ == CONDITION_CONCURRENCY_SHARED)
     });
     let prev_matching_time = prev_cond.and_then(|prev| {
         (prev.status == desired_status && !prev.last_transition_time.is_zero())
@@ -600,13 +664,15 @@ fn merge_priority_level_condition(
 
     if let Some(pos) = existing_pos {
         if let Some(cond) = conditions.get_mut(pos) {
-            if let Some(prev_time) = prev_matching_time {
+            if cond.status == desired_status && !cond.last_transition_time.is_zero() {
+                // Persisted status already matches `desired_status` with a real
+                // transition timestamp: keep it so a fresh in-memory bootstrap
+                // snapshot never rewrites stored statuses across a restart.
+            } else if let Some(prev_time) = prev_matching_time {
                 cond.status = desired_status.to_owned();
                 cond.last_transition_time = prev_time;
-            } else if cond.status != desired_status {
+            } else {
                 cond.status = desired_status.to_owned();
-                cond.last_transition_time = now;
-            } else if cond.last_transition_time.is_zero() {
                 cond.last_transition_time = now;
             }
             cond.reason = desired_reason.to_owned();
@@ -614,7 +680,7 @@ fn merge_priority_level_condition(
         }
     } else {
         conditions.push(PriorityLevelConfigurationCondition {
-            type_: CONDITION_FLOW_SCHEMA_REFERENCE.to_owned(),
+            type_: CONDITION_CONCURRENCY_SHARED.to_owned(),
             status: desired_status.to_owned(),
             last_transition_time: prev_matching_time.unwrap_or(now),
             reason: desired_reason.to_owned(),
