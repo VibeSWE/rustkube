@@ -918,19 +918,18 @@ impl BitStack {
     }
 }
 
-/// `string ws ':' ws` at `s[i]`; returns the index of the member value.
-fn key_colon(s: &[u8], i: usize) -> Result<usize, ScanErr> {
+/// `string ws ':' ws` at `s[i]`; returns the end of the key token and the
+/// index of the member value, so callers never scan the key twice.
+fn key_colon(s: &[u8], i: usize) -> Result<(usize, usize), ScanErr> {
     if s.get(i) != Some(&b'"') {
         return Err(ScanErr::Syntax("expected object key"));
     }
-    let i = skip_ws(
-        s,
-        scan_string(s, i).ok_or(ScanErr::Syntax("invalid string"))?,
-    );
+    let key_end = scan_string(s, i).ok_or(ScanErr::Syntax("invalid string"))?;
+    let i = skip_ws(s, key_end);
     if s.get(i) != Some(&b':') {
         return Err(ScanErr::Syntax("expected ':' after object key"));
     }
-    Ok(skip_ws(s, i + 1))
+    Ok((key_end, skip_ws(s, i + 1)))
 }
 
 /// Consumes one value or opens a container; `Ok(true)` when positioned at the
@@ -966,7 +965,7 @@ fn start_value(s: &[u8], i: &mut usize, st: &mut BitStack, limit: usize) -> Resu
         return Ok(false);
     }
     if obj {
-        *i = key_colon(s, *i)?;
+        *i = key_colon(s, *i)?.1;
     }
     Ok(true)
 }
@@ -979,7 +978,7 @@ fn finish_values(s: &[u8], i: &mut usize, st: &mut BitStack) -> Result<bool, Sca
         let obj = st.top_is_object();
         match (s.get(*i).copied(), obj) {
             (Some(b','), true) => {
-                *i = key_colon(s, skip_ws(s, *i + 1))?;
+                *i = key_colon(s, skip_ws(s, *i + 1))?.1;
                 return Ok(false);
             }
             (Some(b','), false) => {
@@ -1546,13 +1545,12 @@ impl<'a> Reader<'a> {
             self.peek();
         }
         let start = self.i;
-        let Ok(value_at) = key_colon(self.s, start) else {
+        let Ok((key_end, value_at)) = key_colon(self.s, start) else {
             self.syntax("expected object key");
             return None;
         };
-        let end = scan_string(self.s, start).unwrap_or(start);
         self.i = value_at;
-        Some((start, end))
+        Some((start, key_end))
     }
 
     /// Advances to the next array element; `false` after the closing `]`.
@@ -2116,17 +2114,19 @@ impl ValueVisitorMut for Reader<'_> {
             return;
         }
         let start = self.i;
-        let Some(end) = scan_string(self.s, start) else {
-            self.syntax("invalid string literal");
-            return;
-        };
-        self.i = end;
-        if !self.expect_enclosing_delimiter() {
-            return;
-        }
-        v.clear();
-        if decode_json_string(self.s, start, v).is_err() {
-            self.syntax("invalid string literal");
+        // One input pass: `decode_json_string` both validates the token and
+        // unescapes it, into the scratch key so `v` stays untouched when the
+        // enclosing delimiter turns out to be invalid.
+        self.key.clear();
+        match decode_json_string(self.s, start, &mut self.key) {
+            Ok(end) => {
+                self.i = end;
+                if self.expect_enclosing_delimiter() {
+                    v.clear();
+                    v.push_str(&self.key);
+                }
+            }
+            Err(_) => self.syntax("invalid string literal"),
         }
     }
     fn bytes(&mut self, v: &mut Vec<u8>) {

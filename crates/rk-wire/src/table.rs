@@ -593,8 +593,14 @@ pub fn selector_string(sel: Option<&LabelSelector>) -> Option<String> {
         reqs.push((&e.key, requirement(&e.key, &e.operator, &e.values)));
     }
     reqs.sort_by(|a, b| a.0.cmp(b.0));
-    let parts: Vec<&str> = reqs.iter().map(|(_, s)| s.as_str()).collect();
-    Some(parts.join(","))
+    let mut out = String::new();
+    for (i, (_, r)) in reqs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(r);
+    }
+    Some(out)
 }
 
 /// `labels.Requirement.String()`.
@@ -616,7 +622,12 @@ fn requirement(key: &str, op: &str, values: &[String]) -> String {
     if parens {
         s.push('(');
     }
-    s.push_str(&sorted.join(","));
+    for (i, v) in sorted.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(v);
+    }
     if parens {
         s.push(')');
     }
@@ -635,9 +646,20 @@ pub fn format_label_selector(sel: Option<&LabelSelector>) -> String {
 
 /// `layoutContainerCells`: comma-joined names and images.
 fn container_cells(containers: &[Container]) -> (String, String) {
-    let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
-    let images: Vec<&str> = containers.iter().map(|c| c.image.as_str()).collect();
-    (names.join(","), images.join(","))
+    let seps = containers.len().saturating_sub(1);
+    let names_len = containers.iter().map(|c| c.name.len()).sum::<usize>() + seps;
+    let images_len = containers.iter().map(|c| c.image.len()).sum::<usize>() + seps;
+    let mut names = String::with_capacity(names_len);
+    let mut images = String::with_capacity(images_len);
+    for (i, c) in containers.iter().enumerate() {
+        if i > 0 {
+            names.push(',');
+            images.push(',');
+        }
+        names.push_str(&c.name);
+        images.push_str(&c.image);
+    }
+    (names, images)
 }
 
 /// Returns `s` when non-empty, otherwise `placeholder`.
