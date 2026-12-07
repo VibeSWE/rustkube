@@ -1014,13 +1014,16 @@ impl<S: KvStore> ApiPipeline<S> {
             // Already defaulted after the last change (`TypedRetype`).
             let mut next: K = from_value(&cur).map_err(|e| mutated_invalid(&e))?;
             next.stamp_type_meta();
-            if a.sub.is_empty() && crate::rbac::gc_guarded(&next) {
-                let (url_name, old) = match a.op {
-                    AdmissionOperation::Update => (a.name, old),
-                    _ => ("", None),
-                };
-                Box::pin(self.check_rbac_write::<K>(a.ns, url_name, old, &next, w.identity))
-                    .await?;
+            // For `Create` (including create-via-PUT), `ApiPipeline::create_via`
+            // runs `check_rbac_write` once immediately after `admit_mutate`
+            // returns, preserving the URL request name on create-via-PUT
+            // (upstream `pkg/registry/rbac/*/policybased/storage.go:80`) and
+            // enforcing GC-only writer confinement on `gc_guarded` kinds.
+            if a.sub.is_empty()
+                && a.op == AdmissionOperation::Update
+                && crate::rbac::gc_guarded(&next)
+            {
+                Box::pin(self.check_rbac_write::<K>(a.ns, a.name, old, &next, w.identity)).await?;
             }
             *obj = next;
         }
