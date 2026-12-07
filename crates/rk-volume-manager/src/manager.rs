@@ -1776,12 +1776,12 @@ impl<B: VolumeBackend> VolumeManager<B> {
         let st = self.shared.lock();
         st.asw
             .iter()
-            .filter_map(|(key, vol)| {
-                (vol.plugin == VolumePlugin::Csi
+            .filter(|(_, vol)| {
+                vol.plugin == VolumePlugin::Csi
                     && !vol.is_empty()
-                    && vol.csi.as_ref().is_some_and(|c| !c.ephemeral))
-                .then(|| key.as_str().to_owned())
+                    && vol.csi.as_ref().is_some_and(|c| !c.ephemeral)
             })
+            .map(|(key, _)| key.as_str().to_owned())
             .collect()
     }
 

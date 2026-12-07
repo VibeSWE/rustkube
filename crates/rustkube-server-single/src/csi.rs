@@ -757,7 +757,7 @@ mod tests {
         // Delay NodeUnstageVolume: volumes_in_use MUST keep the volume through
         // unpublish AND unstage until teardown finishes.
         driver.inject(
-            "NodeUnstageVolume",
+            rk_csi_node::csi::NODE_UNSTAGE_VOLUME,
             Fault::Delay(Duration::from_millis(400)),
         );
         let m = Arc::clone(&mgr);

@@ -1039,8 +1039,10 @@ mod tests {
         // Valid CSI inlineVolumeSpec passes validation.
         let mut good_inline = va("inline-ok");
         good_inline.spec.source.persistent_volume_name = None;
-        let mut pv_spec = PersistentVolumeSpec::default();
-        pv_spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        let mut pv_spec = PersistentVolumeSpec {
+            access_modes: vec!["ReadWriteOnce".to_owned()],
+            ..PersistentVolumeSpec::default()
+        };
         pv_spec.persistent_volume_source.csi =
             Some(Box::new(rk_api_core::core_v1::CSIPersistentVolumeSource {
                 driver: "csi.example.com".to_owned(),

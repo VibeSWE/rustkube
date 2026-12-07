@@ -604,28 +604,6 @@ fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// Returns the least-privilege `ClusterRole` for the in-process core
-/// controller manager, derived from exactly what [`CORE_CONTROLLERS`] do:
-///
-/// * **GarbageCollector** watches *every* registry kind
-///   ([`rk_controller_manager::registry::BUILTIN_RESOURCES`]: typed informers
-///   plus metadata monitors) and patches/updates/deletes dependents and
-///   owners: `get list watch patch update delete` on each.
-/// * **Namespace** empties a terminating namespace by `deletecollection`
-///   (then `list`) of every namespaced registry kind — including
-///   `podtemplates`, `secrets`, `roles` and `rolebindings` — and writes
-///   `namespaces/finalize` + `namespaces/status`.
-/// * RBAC objects are never created, updated or patched (no escalation
-///   surface): `roles`/`rolebindings` only add `delete`/`deletecollection`
-///   (namespace cleanup); cluster-scoped RBAC stays read-only.
-/// * `create` is granted only for [`CONTROLLER_MANAGER_CREATES`] (no
-///   cluster-wide `create` on jobs, networkpolicies, ...).
-/// * **Storage** (PV binder, PVC / PV protection, attach-detach): PVs and
-///   PVCs are registry kinds (covered above); `storage.k8s.io`
-///   [`CONTROLLER_MANAGER_STORAGE_READS`] are read-only except
-///   `volumeattachments` create ([`CONTROLLER_MANAGER_CREATES`]) and delete
-///   ([`CONTROLLER_MANAGER_STORAGE_DELETES`]); PV / PVC / Node status are in
-///   [`CONTROLLER_MANAGER_SUBRESOURCES`].
 /// Frozen pre-storage `BUILTIN_RESOURCES` snapshot used solely by
 /// [`controller_manager_cluster_role_v4`] so expanding
 /// [`rk_controller_manager::registry::BUILTIN_RESOURCES`] never alters the
@@ -726,6 +704,28 @@ const BUILTIN_RESOURCES_V4: &[(&str, &str, &str, &str, bool)] = &[
     ),
 ];
 
+/// Returns the least-privilege `ClusterRole` for the in-process core
+/// controller manager, derived from exactly what [`CORE_CONTROLLERS`] do:
+///
+/// * **GarbageCollector** watches *every* registry kind
+///   ([`rk_controller_manager::registry::BUILTIN_RESOURCES`]: typed informers
+///   plus metadata monitors) and patches/updates/deletes dependents and
+///   owners: `get list watch patch update delete` on each.
+/// * **Namespace** empties a terminating namespace by `deletecollection`
+///   (then `list`) of every namespaced registry kind — including
+///   `podtemplates`, `secrets`, `roles` and `rolebindings` — and writes
+///   `namespaces/finalize` + `namespaces/status`.
+/// * RBAC objects are never created, updated or patched (no escalation
+///   surface): `roles`/`rolebindings` only add `delete`/`deletecollection`
+///   (namespace cleanup); cluster-scoped RBAC stays read-only.
+/// * `create` is granted only for [`CONTROLLER_MANAGER_CREATES`] (no
+///   cluster-wide `create` on jobs, networkpolicies, ...).
+/// * **Storage** (PV binder, PVC / PV protection, attach-detach): PVs and
+///   PVCs are registry kinds (covered above); `storage.k8s.io`
+///   [`CONTROLLER_MANAGER_STORAGE_READS`] are read-only except
+///   `volumeattachments` create ([`CONTROLLER_MANAGER_CREATES`]) and delete
+///   ([`CONTROLLER_MANAGER_STORAGE_DELETES`]); PV / PVC / Node status are in
+///   [`CONTROLLER_MANAGER_SUBRESOURCES`].
 #[must_use]
 pub fn controller_manager_cluster_role() -> ClusterRole {
     derive_controller_manager_cluster_role(

@@ -437,7 +437,7 @@ async fn controllers_storage_binder_wffc_protection_and_attach_run_in_the_server
 
     let unique = format!("kubernetes.io/csi/{driver}^vol-1");
     let unique_ref = unique.as_str();
-    let csi_pod = eventually(
+    let csi_pod = Box::pin(eventually(
         "csi-consumer Running and volume in Node.status.volumesInUse",
         move || async move {
             let pod = get::<PodObj>(r, "csi-consumer").await?;
@@ -452,7 +452,7 @@ async fn controllers_storage_binder_wffc_protection_and_attach_run_in_the_server
                 .any(|v| v == unique_ref)
                 .then_some(pod)
         },
-    )
+    ))
     .await;
     let fake = handle.fake_kubelet().expect("fake kubelet handles");
     let plans = fake
