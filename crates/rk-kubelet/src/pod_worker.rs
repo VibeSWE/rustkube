@@ -1752,6 +1752,12 @@ impl<E: KubeletEnv> Worker<E> {
     /// its waiting state, like upstream; the sync is retried (after the
     /// pull back-off). An empty `reference` or an unknown `pullPolicy` is
     /// never pulled.
+    ///
+    /// A volume the node still records for this pod UID
+    /// ([`VolumeManager::recorded_image_volumes`]: a kubelet restart under
+    /// a surviving pod) is ADOPTED as recorded — never re-pulled, even with
+    /// `pullPolicy: Always` — so every container of one pod UID sees one
+    /// image generation, as upstream (which pulls once per volume setup).
     async fn resolve_image_volumes(&mut self) -> Result<Option<BTreeMap<String, ImageVolume>>> {
         let wanted: Vec<(String, v1::ImageVolumeSource)> = self
             .pod
@@ -1765,8 +1771,33 @@ impl<E: KubeletEnv> Worker<E> {
                     .map(|i| (v.name.clone(), i.clone()))
             })
             .collect();
+        let recorded = if wanted.is_empty() {
+            BTreeMap::new()
+        } else {
+            let vols = Arc::clone(&self.sh.deps.volumes);
+            let uid = self.uid.clone();
+            let read = tokio::task::spawn_blocking(move || vols.recorded_image_volumes(&uid))
+                .await
+                .map_err(|e| err(ErrorKind::Volume, format!("image volume records task: {e}")))
+                .and_then(|r| r);
+            match read {
+                Ok(r) => r,
+                Err(e) => {
+                    // Unreadable records: never guess a generation.
+                    let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                    self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                        .await;
+                    self.retry_sandbox();
+                    return Ok(None);
+                }
+            }
+        };
         let mut out = BTreeMap::new();
         for (name, src) in wanted {
+            if let Some(adopted) = recorded.get(&name).filter(|r| r.reference == src.reference) {
+                out.insert(name, adopted.clone());
+                continue;
+            }
             let policy = crate::lifecycle::image_volume_pull_policy(&src);
             let outcome = match policy {
                 _ if src.reference.trim().is_empty() => ImageOutcome::Waiting(
@@ -5310,6 +5341,7 @@ fn sandbox_config(uid: &str, pod: &v1::Pod, runtime_handler: String) -> SandboxC
         user_namespace: None,
         user_ns: None,
         sysctls: crate::sysctl::pod_sysctls(pod),
+        port_mappings: crate::allocation::pod_port_mappings(pod),
     }
 }
 

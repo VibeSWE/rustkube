@@ -327,6 +327,26 @@ pub trait VolumeManager: Send + Sync + 'static {
     fn volumes_in_use(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The `image` volumes (KEP-4639) of `pod_uid` the node still records
+    /// as mounted, by volume name: a restarted kubelet adopts exactly these
+    /// generations instead of re-pulling (and replacing) them under the
+    /// pod's running containers.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] (unreadable records: fail closed).
+    fn recorded_image_volumes(&self, _pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {
+        Ok(BTreeMap::new())
+    }
+    /// Image-GC roots of every recorded `image` volume on the node — live
+    /// pods and orphans whose teardown has not finished alike: reference,
+    /// image ID (manifest digest) and every layer `sha256:<diff_id>`
+    /// ([`crate::image_volume::gc_roots`]).
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`]: the caller must then skip image GC.
+    fn image_volume_gc_roots(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Lifetime facts of one bound service-account token.
@@ -2098,6 +2118,9 @@ enum Prepared {
 #[derive(Debug)]
 pub struct HostVolumeManager {
     pods_dir: PathBuf,
+    /// The kubelet image store (`rustkube-oci`) whose layers `image`
+    /// volumes stack ([`Self::with_image_store_root`]).
+    image_store_root: PathBuf,
     memory_backed: bool,
     locks: [Mutex<StripeState>; VOLUME_LOCK_STRIPES],
     payload_writes: std::sync::atomic::AtomicU64,
@@ -2184,6 +2207,11 @@ struct KindMarkers<'a> {
     /// [`crate::image_volume::IMAGE_VOLUME_BASE_DIR`] (setup only): the
     /// verified-empty bottom layer of the pod's image-volume overlays.
     image_base: Option<&'a std::fs::File>,
+    /// [`crate::image_volume::IMAGE_VOLUME_RECORDS_DIR`]: the kubelet's
+    /// record of every image-volume mount it owns.
+    image_records: Option<&'a std::fs::File>,
+    /// The pinned image store root (setup only).
+    image_store: Option<&'a std::fs::File>,
 }
 
 /// Records `name` in the kind-marker directory `markers` (idempotent; never
@@ -2328,6 +2356,130 @@ fn detach_decision(
     }
 }
 
+/// The kubelet's record of image volume `name` when the pod has records
+/// (`Ok(None)`: none, or `name` cannot be a volume name).
+fn image_record_of(
+    markers: KindMarkers<'_>,
+    name: &str,
+) -> Result<Option<crate::image_volume::ImageVolumeRecord>> {
+    let Some(records) = markers.image_records else {
+        return Ok(None);
+    };
+    if rk_projected::validate_volume_name(name).is_err() {
+        return Ok(None);
+    }
+    crate::image_volume::read_record(records, name)
+}
+
+/// Teardown decision for a volume entry the kubelet recorded as an image
+/// volume: only the exact recorded overlay is ever detached (pod deletion)
+/// or kept for adoption (shutdown release: no Secret bytes, and the next
+/// setup adopts the same generation). Any other mount on it is foreign:
+/// kept, never detached, and the pass fails (recorded in `failed`).
+fn image_detach_decision<M: MountTable>(
+    mounts: &M,
+    mode: TeardownMode,
+    mounted: Option<&std::os::fd::OwnedFd>,
+    rec: &crate::image_volume::ImageVolumeRecord,
+    name: &str,
+    failed: &mut Option<Error>,
+) -> bool {
+    let Some(vol) = mounted else {
+        return false;
+    };
+    if mounts.owns_image_mount(vol, rec) {
+        return mode == TeardownMode::PodDeletion;
+    }
+    if failed.is_none() {
+        *failed = Some(err(
+            ErrorKind::Volume,
+            format!(
+                "image volume {name:?}: the mount does not match the kubelet's record (refusing to detach a foreign mount)"
+            ),
+        ));
+    }
+    false
+}
+
+/// The configured pods root (the trust anchor every pod directory is
+/// resolved beneath): created when `create`, `Ok(None)` when absent.
+fn open_pods_root(pods_dir: &Path, create: bool) -> Result<Option<std::fs::File>> {
+    use rk_mount::rustix::fs::{Mode, OFlags, open};
+    use rk_mount::rustix::io::Errno;
+    if create {
+        std::fs::create_dir_all(pods_dir).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("mkdir {}: {e}", pods_dir.display()),
+            )
+        })?;
+    }
+    match open(
+        pods_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(std::fs::File::from(fd))),
+        Err(e) if e == Errno::NOENT && !create => Ok(None),
+        Err(e) => Err(err(
+            ErrorKind::Volume,
+            format!("open {}: {e}", pods_dir.display()),
+        )),
+    }
+}
+
+/// The directory `parent/name` (one validated component, never a symlink):
+/// created with `mode` when missing and `create` is given, `Ok(None)` when
+/// absent otherwise.
+fn child_dir(
+    parent: &std::fs::File,
+    name: &str,
+    create: Option<u32>,
+) -> Result<Option<std::fs::File>> {
+    use rk_mount::rustix::fs::{Mode, OFlags, mkdirat, openat};
+    use rk_mount::rustix::io::Errno;
+    rk_projected::validate_volume_name(name)
+        .map_err(|e| err(ErrorKind::Volume, format!("directory {name:?}: {e}")))?;
+    if let Some(mode) = create {
+        match mkdirat(parent, name, Mode::from_raw_mode(mode)) {
+            Ok(()) => {}
+            Err(e) if e == Errno::EXIST => {}
+            Err(e) => {
+                return Err(err(ErrorKind::Volume, format!("mkdir {name}: {e}")));
+            }
+        }
+    }
+    // An existing entry is opened like `File::open` but never through a
+    // symlink: a non-directory there fails every lookup beneath it.
+    let flags = if create.is_some() {
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    } else {
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+    };
+    match openat(parent, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(Some(std::fs::File::from(fd))),
+        Err(e) if e == Errno::NOENT && create.is_none() => Ok(None),
+        Err(e) => Err(err(ErrorKind::Volume, format!("open {name}: {e}"))),
+    }
+}
+
+/// [`child_dir`] that creates the directory (`mode`) when missing.
+fn ensure_child_dir(parent: &std::fs::File, name: &str, mode: u32) -> Result<std::fs::File> {
+    child_dir(parent, name, Some(mode))?
+        .ok_or_else(|| err(ErrorKind::Volume, format!("open {name}: missing")))
+}
+
+/// The existing kubelet-owned directories of one pod, every one pinned
+/// beneath the pods root ([`child_dir`]); `None` where absent.
+#[derive(Debug, Default)]
+struct PodDirs {
+    root: Option<std::fs::File>,
+    volumes: Option<std::fs::File>,
+    payload: Option<std::fs::File>,
+    empty_dir: Option<std::fs::File>,
+    image_records: Option<std::fs::File>,
+}
+
 /// The mount-table side of a teardown pass, statically dispatched: the
 /// kernel ([`KernelMounts`]) in production, an in-memory table in the
 /// unprivileged unit tests (which therefore always run every assertion).
@@ -2340,8 +2492,23 @@ trait MountTable {
         vol: &std::os::fd::OwnedFd,
         path: &Path,
     ) -> bool;
-    /// Lazily (`MNT_DETACH`) unmounts the mount at `path`.
-    fn detach(&self, path: &Path) -> core::result::Result<(), rk_mount::rustix::io::Errno>;
+    /// Lazily (`MNT_DETACH`) unmounts the mount `vol` pins (at host
+    /// `path`), through the pinned fd — never by re-resolving the path.
+    fn detach(
+        &self,
+        vol: &std::os::fd::OwnedFd,
+        path: &Path,
+    ) -> core::result::Result<(), rk_mount::rustix::io::Errno>;
+    /// Whether `vol` pins exactly the kubelet-owned image-volume overlay
+    /// `rec` records ([`crate::image_volume::record_matches_mount`]).
+    fn owns_image_mount(
+        &self,
+        vol: &std::os::fd::OwnedFd,
+        rec: &crate::image_volume::ImageVolumeRecord,
+    ) -> bool {
+        use std::os::fd::AsFd as _;
+        crate::image_volume::record_matches_mount(vol.as_fd(), rec)
+    }
 }
 
 /// [`MountTable`] over the kernel (mount-root check, `umount2(2)`).
@@ -2358,8 +2525,13 @@ impl MountTable for KernelMounts {
         rk_mount::is_mount_root(parent, vol).unwrap_or(false)
     }
 
-    fn detach(&self, path: &Path) -> core::result::Result<(), rk_mount::rustix::io::Errno> {
-        rk_mount::rustix::mount::unmount(path, rk_mount::rustix::mount::UnmountFlags::DETACH)
+    fn detach(
+        &self,
+        vol: &std::os::fd::OwnedFd,
+        _path: &Path,
+    ) -> core::result::Result<(), rk_mount::rustix::io::Errno> {
+        use std::os::fd::AsFd as _;
+        crate::image_volume::detach_fd(vol.as_fd())
     }
 }
 
@@ -2370,11 +2542,25 @@ impl HostVolumeManager {
     pub fn new(root_dir: &Path, memory_backed: bool) -> Self {
         Self {
             pods_dir: root_dir.join("pods"),
+            // The rustkube data-dir layout: `<data>/kubelet` next to the
+            // image store `<data>/images`.
+            image_store_root: root_dir
+                .parent()
+                .map_or_else(|| root_dir.join("images"), |data| data.join("images")),
             memory_backed,
             locks: core::array::from_fn(|_| Mutex::new(StripeState::default())),
             payload_writes: std::sync::atomic::AtomicU64::new(0),
             csi: None,
         }
+    }
+
+    /// The image store root `image` volume layers must live in (default:
+    /// `images` next to the kubelet root directory, the rustkube data-dir
+    /// layout). Every layer is opened beneath it, never by its own path.
+    #[must_use]
+    pub fn with_image_store_root(mut self, root: &Path) -> Self {
+        root.clone_into(&mut self.image_store_root);
+        self
     }
 
     /// Publishes `persistentVolumeClaim` (CSI PV) volumes through `host`;
@@ -2568,13 +2754,27 @@ impl HostVolumeManager {
                 pin_child(parent, name)
             }
             (VolumeKind::Image(iv), _) => {
-                let Some(base) = markers.image_base else {
+                let (Some(base), Some(records), Some(store)) = (
+                    markers.image_base,
+                    markers.image_records,
+                    markers.image_store,
+                ) else {
                     return Err(err(
                         ErrorKind::Volume,
-                        format!("volume {name:?}: no image-volume base layer"),
+                        format!("volume {name:?}: image-volume directories not prepared"),
                     ));
                 };
-                crate::image_volume::mount_image_volume(parent, base, name, &iv.layers)
+                crate::image_volume::mount_image_volume(
+                    crate::image_volume::ImageVolumeDirs {
+                        volumes: parent,
+                        records,
+                        base,
+                        store,
+                        store_root: &self.image_store_root,
+                    },
+                    name,
+                    iv,
+                )
             }
             (VolumeKind::Payload { memory, .. }, Some(validated)) => {
                 // Kubelet-owned kind metadata first: a tmpfs is never mounted
@@ -2747,16 +2947,34 @@ impl HostVolumeManager {
                 let is_mount = vol
                     .as_ref()
                     .is_some_and(|d| mounts.is_mount_root(parent, d, scratch.as_path()));
-                if detach_decision(
-                    mode,
-                    is_mount,
-                    markers,
-                    trusted_memory_empty_dirs,
-                    name,
-                    &mut lookup_failed,
-                ) {
+                let detach = match image_record_of(markers, name) {
+                    Ok(None) => detach_decision(
+                        mode,
+                        is_mount,
+                        markers,
+                        trusted_memory_empty_dirs,
+                        name,
+                        &mut lookup_failed,
+                    ),
+                    Ok(Some(rec)) => image_detach_decision(
+                        mounts,
+                        mode,
+                        vol.as_ref().filter(|_| is_mount),
+                        &rec,
+                        name,
+                        &mut lookup_failed,
+                    ),
+                    // An unreadable record keeps that mount and fails the pass.
+                    Err(e) => {
+                        if is_mount && lookup_failed.is_none() {
+                            lookup_failed = Some(e);
+                        }
+                        false
+                    }
+                };
+                if let (true, Some(v)) = (detach, vol.as_ref()) {
                     mounts
-                        .detach(scratch.as_path())
+                        .detach(v, scratch.as_path())
                         .map_err(|e| err(ErrorKind::Volume, format!("umount {name}: {e}")))?;
                     detached = detached.saturating_add(1);
                 }
@@ -2796,29 +3014,25 @@ impl HostVolumeManager {
     ) -> Result<usize> {
         let dir = self.volumes_dir(pod_uid)?;
         let pod_dir = self.pods_dir.join(pod_uid);
-        let payload_dir = pod_dir.join(PAYLOAD_MARKERS_DIR);
-        let empty_dir_dir = pod_dir.join(EMPTY_DIR_MARKERS_DIR);
         let mut dirents = vec![core::mem::MaybeUninit::<u8>::uninit(); TEARDOWN_DIRENT_BUF];
         let mut scratch = PathBuf::with_capacity(dir.as_os_str().len().saturating_add(258));
         let mut state = self.stripe(pod_uid);
-        let parent = open_dir_if_exists(&dir);
-        let payload = open_dir_if_exists(&payload_dir);
-        let empty_dir = open_dir_if_exists(&empty_dir_dir);
-        let (parent, payload, empty_dir) = match (parent, payload, empty_dir) {
-            (Ok(p), Ok(m), Ok(e)) => (p, m, e),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+        let dirs = match self.existing_pod_dirs(pod_uid) {
+            Ok(d) => d,
+            Err(e) => {
                 drop(state);
                 return Err(e);
             }
         };
         let markers = KindMarkers {
-            payload: payload.as_ref(),
-            empty_dir: empty_dir.as_ref(),
-            image_base: None,
+            payload: dirs.payload.as_ref(),
+            empty_dir: dirs.empty_dir.as_ref(),
+            image_records: dirs.image_records.as_ref(),
+            ..KindMarkers::default()
         };
         let out = Self::teardown_locked(
             mounts,
-            parent.as_ref(),
+            dirs.volumes.as_ref(),
             markers,
             trusted_memory_empty_dirs,
             &dir,
@@ -2859,44 +3073,35 @@ impl HostVolumeManager {
         let mut dirents = vec![core::mem::MaybeUninit::<u8>::uninit(); TEARDOWN_DIRENT_BUF];
         let mut scratch = PathBuf::with_capacity(dir.as_os_str().len().saturating_add(258));
         let mut state = self.stripe(pod_uid);
-        let parent = open_dir_if_exists(&dir);
-        let root = open_dir_if_exists(&self.pods_dir);
-        let (parent, root) = match (parent, root) {
-            (Ok(p), Ok(r)) => (p, r),
-            (Err(e), _) | (_, Err(e)) => {
+        let dirs = match self.existing_pod_dirs(pod_uid) {
+            Ok(d) => d,
+            Err(e) => {
                 drop(state);
                 return Err(e);
             }
         };
-        // Pod deletion detaches every mount: no kind metadata needed.
+        // Pod deletion detaches every mount (no kind metadata needed) —
+        // except that an image volume is only ever detached when it is
+        // exactly the overlay the kubelet recorded.
+        let markers = KindMarkers {
+            image_records: dirs.image_records.as_ref(),
+            ..KindMarkers::default()
+        };
         let out = Self::teardown_locked(
             mounts,
-            parent.as_ref(),
-            KindMarkers::default(),
+            dirs.volumes.as_ref(),
+            markers,
             &BTreeSet::new(),
             &dir,
             &mut scratch,
             &mut dirents,
-            root.as_ref(),
+            dirs.root.as_ref(),
             pod_uid,
             &pod_dir,
             &mut state,
         );
         drop(state);
         out
-    }
-}
-
-/// Opens a directory; `Ok(None)` when it does not exist (nothing to tear
-/// down), any other failure is an error (never silently skipped).
-fn open_dir_if_exists(path: &Path) -> Result<Option<std::fs::File>> {
-    match std::fs::File::open(path) {
-        Ok(f) => Ok(Some(f)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(err(
-            ErrorKind::Volume,
-            format!("open {}: {e}", path.display()),
-        )),
     }
 }
 
@@ -2907,19 +3112,64 @@ fn pin_child(parent: &std::fs::File, name: &str) -> Result<std::os::fd::OwnedFd>
         .map_err(|e| err(ErrorKind::Volume, format!("pin volume {name:?}: {e}")))
 }
 
+/// Creates (when `needed`) and opens the pod's kind-marker directory
+/// `<pod>/<sub>` ([`PAYLOAD_MARKERS_DIR`] / [`EMPTY_DIR_MARKERS_DIR`]).
+fn marker_dir(pod: &std::fs::File, sub: &str, needed: bool) -> Result<Option<std::fs::File>> {
+    if !needed {
+        return Ok(None);
+    }
+    ensure_child_dir(pod, sub, 0o755).map(Some)
+}
+
 impl HostVolumeManager {
-    /// Creates (when `needed`) and opens the pod's kind-marker directory
-    /// `<pod>/<sub>` ([`PAYLOAD_MARKERS_DIR`] / [`EMPTY_DIR_MARKERS_DIR`]).
-    fn marker_dir(&self, pod_uid: &str, sub: &str, needed: bool) -> Result<Option<std::fs::File>> {
-        if !needed {
-            return Ok(None);
+    /// The pod's existing kubelet-owned directories, pinned beneath the
+    /// pods root ([`PodDirs`]).
+    fn existing_pod_dirs(&self, pod_uid: &str) -> Result<PodDirs> {
+        let mut out = PodDirs::default();
+        let Some(root) = open_pods_root(&self.pods_dir, false)? else {
+            return Ok(out);
+        };
+        let pod = child_dir(&root, pod_uid, None)?;
+        out.root = Some(root);
+        let Some(pod) = pod else {
+            return Ok(out);
+        };
+        out.volumes = child_dir(&pod, "volumes", None)?;
+        out.payload = child_dir(&pod, PAYLOAD_MARKERS_DIR, None)?;
+        out.empty_dir = child_dir(&pod, EMPTY_DIR_MARKERS_DIR, None)?;
+        out.image_records = child_dir(&pod, crate::image_volume::IMAGE_VOLUME_RECORDS_DIR, None)?;
+        Ok(out)
+    }
+
+    /// The configured image store root (the trust anchor every image
+    /// volume layer is resolved beneath).
+    fn open_image_store(&self) -> Result<std::fs::File> {
+        use rk_mount::rustix::fs::{Mode, OFlags, open};
+        open(
+            &self.image_store_root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(std::fs::File::from)
+        .map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("open image store {}: {e}", self.image_store_root.display()),
+            )
+        })
+    }
+
+    /// Every [`crate::image_volume::ImageVolumeRecord`] of `pod_uid` (none
+    /// when the pod has no directory or no records).
+    fn image_records_of(
+        &self,
+        pod_uid: &str,
+    ) -> Result<BTreeMap<String, crate::image_volume::ImageVolumeRecord>> {
+        self.volumes_dir(pod_uid)?;
+        match self.existing_pod_dirs(pod_uid)?.image_records {
+            Some(records) => crate::image_volume::read_records(&records),
+            None => Ok(BTreeMap::new()),
         }
-        let path = self.pods_dir.join(pod_uid).join(sub);
-        std::fs::create_dir_all(&path)
-            .map_err(|e| err(ErrorKind::Volume, format!("mkdir {}: {e}", path.display())))?;
-        std::fs::File::open(&path)
-            .map(Some)
-            .map_err(|e| err(ErrorKind::Volume, format!("open {}: {e}", path.display())))
     }
 
     /// Setup of the locally materialised kinds (everything but CSI).
@@ -2928,51 +3178,49 @@ impl HostVolumeManager {
         // payload validation, fingerprints, host-path and existing-volume
         // handles — happens before taking the stripe.
         let dir = self.volumes_dir(pod_uid)?;
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| err(ErrorKind::Volume, format!("mkdir {}: {e}", dir.display())))?;
-        let parent = std::fs::File::open(&dir)
-            .map_err(|e| err(ErrorKind::Volume, format!("open {}: {e}", dir.display())))?;
+        // Every pod directory is pinned component by component beneath the
+        // configured pods root (never through a symlink).
+        let root = open_pods_root(&self.pods_dir, true)?
+            .ok_or_else(|| err(ErrorKind::Volume, "pods root is missing"))?;
+        let pod = ensure_child_dir(&root, pod_uid, 0o755)?;
+        let parent = ensure_child_dir(&pod, "volumes", 0o755)?;
         // Kubelet-owned kind markers (outside every volume mount).
-        let payload_markers = self.marker_dir(
-            pod_uid,
+        let payload_markers = marker_dir(
+            &pod,
             PAYLOAD_MARKERS_DIR,
             plans
                 .iter()
                 .any(|p| matches!(p.kind, VolumeKind::Payload { .. })),
         )?;
-        let empty_dir_markers = self.marker_dir(
-            pod_uid,
+        let empty_dir_markers = marker_dir(
+            &pod,
             EMPTY_DIR_MARKERS_DIR,
             plans
                 .iter()
                 .any(|p| matches!(p.kind, VolumeKind::EmptyDir { memory: true, .. })),
         )?;
-        let image_base = if plans.iter().any(|p| matches!(p.kind, VolumeKind::Image(_))) {
-            // The pod dir itself is never a symlink (fail closed).
-            let pod_dir = self.pods_dir.join(pod_uid);
-            let pod = rk_mount::rustix::fs::open(
-                &pod_dir,
-                rk_mount::rustix::fs::OFlags::RDONLY
-                    | rk_mount::rustix::fs::OFlags::DIRECTORY
-                    | rk_mount::rustix::fs::OFlags::NOFOLLOW
-                    | rk_mount::rustix::fs::OFlags::CLOEXEC,
-                rk_mount::rustix::fs::Mode::empty(),
-            )
-            .map(std::fs::File::from)
-            .map_err(|e| {
-                err(
-                    ErrorKind::Volume,
-                    format!("open {}: {e}", pod_dir.display()),
+        // `image` volumes: the pod's empty base layer, its kubelet-private
+        // mount records and the pinned image store.
+        let (image_base, image_records, image_store) =
+            if plans.iter().any(|p| matches!(p.kind, VolumeKind::Image(_))) {
+                (
+                    Some(crate::image_volume::open_image_volume_base(&pod)?),
+                    Some(ensure_child_dir(
+                        &pod,
+                        crate::image_volume::IMAGE_VOLUME_RECORDS_DIR,
+                        0o700,
+                    )?),
+                    Some(self.open_image_store()?),
                 )
-            })?;
-            Some(crate::image_volume::open_image_volume_base(&pod)?)
-        } else {
-            None
-        };
+            } else {
+                (None, None, None)
+            };
         let markers = KindMarkers {
             payload: payload_markers.as_ref(),
             empty_dir: empty_dir_markers.as_ref(),
             image_base: image_base.as_ref(),
+            image_records: image_records.as_ref(),
+            image_store: image_store.as_ref(),
         };
         let paths: Vec<(String, PathBuf)> = plans
             .iter()
@@ -3050,6 +3298,28 @@ impl VolumeManager for HostVolumeManager {
         self.csi
             .as_ref()
             .map_or_else(Vec::new, |CsiHost(host)| host.volumes_in_use())
+    }
+
+    fn recorded_image_volumes(&self, pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {
+        Ok(self
+            .image_records_of(pod_uid)?
+            .into_iter()
+            .map(|(name, rec)| (name, rec.volume))
+            .collect())
+    }
+
+    fn image_volume_gc_roots(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for uid in self.list_pods()? {
+            // Only kubelet-created pod directories can carry records.
+            if rk_projected::validate_volume_name(&uid).is_err() {
+                continue;
+            }
+            for rec in self.image_records_of(&uid)?.values() {
+                out.extend(crate::image_volume::gc_roots(&rec.volume));
+            }
+        }
+        Ok(out)
     }
 
     /// Pod UIDs with a volume directory. Only a missing pods directory is
@@ -4156,7 +4426,11 @@ mod shutdown_plan_tests {
             self.mounted(path)
         }
 
-        fn detach(&self, path: &Path) -> core::result::Result<(), rk_mount::rustix::io::Errno> {
+        fn detach(
+            &self,
+            _vol: &std::os::fd::OwnedFd,
+            path: &Path,
+        ) -> core::result::Result<(), rk_mount::rustix::io::Errno> {
             if self.0.borrow_mut().remove(path) {
                 Ok(())
             } else {

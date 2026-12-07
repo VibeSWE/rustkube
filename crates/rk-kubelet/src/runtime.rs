@@ -64,6 +64,12 @@ pub struct SandboxConfig {
     /// fails the sandbox (fail closed) when it cannot — never by writing
     /// the node's namespaces.
     pub sysctls: Vec<(String, String)>,
+    /// The pod's validated `hostPort` forwards
+    /// ([`crate::allocation::pod_port_mappings`]), handed to a CRI runtime
+    /// as `PodSandboxConfig.port_mappings` exactly as admitted (empty for
+    /// `hostNetwork` pods). The node-owned runtime installs them through
+    /// CNI ([`NetworkAttachment::port_mappings`]).
+    pub port_mappings: Vec<HostPortMapping>,
 }
 
 /// One pod's user-namespace ID mapping: container IDs `0..length` map to

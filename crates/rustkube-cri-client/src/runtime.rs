@@ -151,9 +151,10 @@ use std::time::Duration;
 use rk_kubelet::ErrorKind;
 use rk_kubelet::router::RuntimeRouter;
 use rk_kubelet::runtime::{
-    ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, IdMapping, Mount,
-    PodRuntime, PrivateDir, RegistryAuth, ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo,
-    SecurityConfig, UserNamespaceMapping, check_private_path, fnv1a64,
+    ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, HostPortMapping,
+    IdMapping, Mount, PodRuntime, PortProtocol, PrivateDir, RegistryAuth, ResourceLimits,
+    RuntimeEvent, SandboxConfig, SandboxInfo, SecurityConfig, UserNamespaceMapping,
+    check_private_path, fnv1a64,
 };
 use tokio::sync::mpsc;
 
@@ -167,7 +168,7 @@ use crate::proto::{
     LinuxContainerResources, LinuxContainerSecurityContext, LinuxPodSandboxConfig,
     LinuxSandboxSecurityContext, Mount as CriMount, MountPropagation, NamespaceMode,
     NamespaceOption, PodSandbox, PodSandboxConfig, PodSandboxFilter, PodSandboxMetadata,
-    PodSandboxState, PodSandboxStatus, UserNamespace,
+    PodSandboxState, PodSandboxStatus, PortMapping, Protocol, UserNamespace,
 };
 use crate::visibility::{MountNamespaceProbe, ProcMountNamespaceProbe, StagingVisibility};
 
@@ -219,6 +220,10 @@ pub const ANNOTATION_HOSTNAME: &str = "io.rustkube.hostname";
 /// Sandbox annotation: the pod user-namespace mapping
 /// ([`encode_user_namespace`]); absent = the host user namespace.
 pub const ANNOTATION_USERNS: &str = "io.rustkube.userns";
+/// Sandbox annotation: the sandbox's `hostPort` forwards
+/// ([`encode_port_mappings`]), so `CreateContainer` carries the very
+/// `PodSandboxConfig.port_mappings` the sandbox was created with.
+pub const ANNOTATION_PORT_MAPPINGS: &str = "io.rustkube.port-mappings";
 
 /// Default [`CriRuntimeConfig::private_root`]: the kubelet's default
 /// `root_dir` (pod volume directories live beneath it).
@@ -569,6 +574,72 @@ pub fn decode_user_namespace(s: &str) -> Option<UserNamespaceMapping> {
         uids: decode_ids(u.strip_prefix("uids=")?)?,
         gids: decode_ids(g.strip_prefix("gids=")?)?,
     })
+}
+
+/// CRI `PortMapping` of a kubelet-validated `hostPort` forward.
+#[must_use]
+pub fn cri_port_mapping(m: &HostPortMapping) -> PortMapping {
+    let protocol = match m.protocol {
+        PortProtocol::Tcp => Protocol::Tcp,
+        PortProtocol::Udp => Protocol::Udp,
+        PortProtocol::Sctp => Protocol::Sctp,
+    };
+    PortMapping {
+        protocol: protocol as i32,
+        container_port: i32::from(m.container_port),
+        host_port: i32::from(m.host_port),
+        host_ip: m.host_ip.clone(),
+    }
+}
+
+/// [`ANNOTATION_PORT_MAPPINGS`] value:
+/// `<proto>/<hostPort>/<containerPort>/<hostIP>` entries joined by `,`.
+#[must_use]
+pub fn encode_port_mappings(ms: &[HostPortMapping]) -> String {
+    ms.iter()
+        .map(|m| {
+            format!(
+                "{}/{}/{}/{}",
+                m.protocol.as_cni_str(),
+                m.host_port,
+                m.container_port,
+                m.host_ip
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Strict inverse of [`encode_port_mappings`] (`None` if any entry is
+/// malformed: zero ports, an unknown protocol or a non-IP host address).
+#[must_use]
+pub fn decode_port_mappings(s: &str) -> Option<Vec<HostPortMapping>> {
+    if s.is_empty() {
+        return Some(Vec::new());
+    }
+    s.split(',')
+        .map(|e| {
+            let mut it = e.splitn(4, '/');
+            let protocol = match it.next()? {
+                "tcp" => PortProtocol::Tcp,
+                "udp" => PortProtocol::Udp,
+                "sctp" => PortProtocol::Sctp,
+                _ => return None,
+            };
+            let host_port: u16 = it.next()?.parse().ok().filter(|p| *p != 0)?;
+            let container_port: u16 = it.next()?.parse().ok().filter(|p| *p != 0)?;
+            let host_ip = it.next()?;
+            if !host_ip.is_empty() && host_ip.parse::<std::net::IpAddr>().is_err() {
+                return None;
+            }
+            Some(HostPortMapping {
+                host_port,
+                container_port,
+                protocol,
+                host_ip: host_ip.to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// CRI `AuthConfig` of a kubelet-resolved registry credential.
@@ -1204,6 +1275,12 @@ impl CriPodRuntime {
         if let Some(m) = &cfg.user_namespace {
             annotations.insert(ANNOTATION_USERNS.to_owned(), encode_user_namespace(m));
         }
+        if !cfg.port_mappings.is_empty() {
+            annotations.insert(
+                ANNOTATION_PORT_MAPPINGS.to_owned(),
+                encode_port_mappings(&cfg.port_mappings),
+            );
+        }
         PodSandboxConfig {
             metadata: Some(PodSandboxMetadata {
                 name: cfg.name.clone(),
@@ -1225,6 +1302,8 @@ impl CriPodRuntime {
             )
             .to_string_lossy()
             .into_owned(),
+            // The kubelet-validated `hostPort` forwards, exactly as admitted.
+            port_mappings: cfg.port_mappings.iter().map(cri_port_mapping).collect(),
             labels,
             annotations,
             linux: Some(LinuxPodSandboxConfig {
@@ -1262,6 +1341,10 @@ impl CriPodRuntime {
             user_namespace,
             // Applied at creation; not recorded on the sandbox.
             sysctls: Vec::new(),
+            // Recorded at creation; a malformed record is no forward at all.
+            port_mappings: ann(ANNOTATION_PORT_MAPPINGS)
+                .and_then(decode_port_mappings)
+                .unwrap_or_default(),
         }
     }
 
@@ -2524,6 +2607,61 @@ mod tests {
             pod_namespace_options(&SandboxConfig::default())
                 .userns_options
                 .is_none()
+        );
+    }
+
+    /// `hostPort` forwards map 1:1 onto CRI `PortMapping`s and survive the
+    /// sandbox annotation round trip exactly; anything malformed decodes to
+    /// nothing (never a widened or guessed forward).
+    #[test]
+    fn port_mappings_map_to_cri_and_round_trip() {
+        let ms = vec![
+            HostPortMapping {
+                host_port: 54323,
+                container_port: 8080,
+                protocol: PortProtocol::Tcp,
+                host_ip: "127.0.0.1".to_owned(),
+            },
+            HostPortMapping {
+                host_port: 54323,
+                container_port: 8080,
+                protocol: PortProtocol::Udp,
+                host_ip: "fd00::4".to_owned(),
+            },
+            HostPortMapping {
+                host_port: 9000,
+                container_port: 9001,
+                protocol: PortProtocol::Sctp,
+                host_ip: String::new(),
+            },
+        ];
+        let enc = encode_port_mappings(&ms);
+        assert_eq!(
+            enc,
+            "tcp/54323/8080/127.0.0.1,udp/54323/8080/fd00::4,sctp/9000/9001/"
+        );
+        assert_eq!(decode_port_mappings(&enc), Some(ms.clone()));
+        assert_eq!(decode_port_mappings(""), Some(Vec::new()));
+        for bad in [
+            "tcp/0/80/",
+            "tcp/80/0/",
+            "TCP/80/80/",
+            "tcp/80/80/not-an-ip",
+            "tcp/70000/80/",
+            "tcp/80/80",
+            "tcp/80/80/,",
+        ] {
+            assert_eq!(decode_port_mappings(bad), None, "{bad:?}");
+        }
+        let cri = cri_port_mapping(&ms[1]);
+        assert_eq!(
+            (
+                cri.protocol,
+                cri.host_port,
+                cri.container_port,
+                cri.host_ip.as_str()
+            ),
+            (Protocol::Udp as i32, 54323, 8080, "fd00::4")
         );
     }
 

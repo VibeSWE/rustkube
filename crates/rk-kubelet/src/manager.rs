@@ -254,8 +254,17 @@ async fn reclaim_node_disk<E: KubeletEnv>(
     }
 
     // 2. Reclaim unused cached images (upstream `DeleteUnusedImages`).
-    let in_use = active_image_refs(sh, active);
-    let _gc = sh.deps.images.reclaim_unused(&in_use).await.is_err();
+    //    The persisted image-volume records (manifest reference, image ID
+    //    and every lower-layer digest) are GC roots too: they survive a
+    //    kubelet restart and the pod object's deletion until orphan teardown
+    //    has detached the overlay. If they cannot be read, image GC is
+    //    skipped (fail closed: never reclaim a layer under a live mount).
+    let mut in_use = active_image_refs(sh, active);
+    let vols = Arc::clone(&sh.deps.volumes);
+    if let Ok(Ok(roots)) = tokio::task::spawn_blocking(move || vols.image_volume_gc_roots()).await {
+        in_use.extend(roots);
+        let _gc = sh.deps.images.reclaim_unused(&in_use).await.is_err();
+    }
     // 3. Reclaim runtime-side rootfs cache artifacts (ComposeFS EROFS images
     //    and blobs) no longer referenced by any live container.
     let _cfs_gc = sh.deps.runtime.reclaim_rootfs_cache().await.is_err();

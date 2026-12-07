@@ -177,6 +177,31 @@ pub struct LinuxPodSandboxConfig {
     pub sysctls: BTreeMap<String, String>,
 }
 
+/// CRI `Protocol` of a [`PortMapping`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum Protocol {
+    /// `TCP`.
+    Tcp = 0,
+    /// `UDP`.
+    Udp = 1,
+    /// `SCTP`.
+    Sctp = 2,
+}
+
+/// `PortMapping`: one `hostPort` forward of the sandbox.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct PortMapping {
+    #[prost(enumeration = "Protocol", tag = "1")]
+    pub protocol: i32,
+    #[prost(int32, tag = "2")]
+    pub container_port: i32,
+    #[prost(int32, tag = "3")]
+    pub host_port: i32,
+    #[prost(string, tag = "4")]
+    pub host_ip: String,
+}
+
 /// `PodSandboxConfig`.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct PodSandboxConfig {
@@ -186,6 +211,8 @@ pub struct PodSandboxConfig {
     pub hostname: String,
     #[prost(string, tag = "3")]
     pub log_directory: String,
+    #[prost(message, repeated, tag = "5")]
+    pub port_mappings: Vec<PortMapping>,
     #[prost(btree_map = "string, string", tag = "6")]
     pub labels: BTreeMap<String, String>,
     #[prost(btree_map = "string, string", tag = "7")]

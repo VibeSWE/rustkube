@@ -3160,6 +3160,10 @@ pub struct FakeVolumes {
     /// [`Self::with_pinned_host_paths`]: `hostPath` volumes get a real
     /// pinned `O_PATH` handle on their (existing) host path.
     pin_host_paths: Mutex<bool>,
+    /// Recorded `image` volumes by pod UID (like the host manager's
+    /// records: written by setup, kept across a simulated kubelet restart,
+    /// dropped by teardown).
+    image_records: Mutex<BTreeMap<String, BTreeMap<String, crate::volumes::ImageVolume>>>,
 }
 
 impl FakeVolumes {
@@ -3270,6 +3274,14 @@ impl VolumeManager for FakeVolumes {
         }
         lock(&self.active).insert(pod_uid.to_owned(), plans.to_vec());
         *lock(&self.setups).entry(pod_uid.to_owned()).or_insert(0) += 1;
+        for p in plans {
+            if let VolumeKind::Image(iv) = &p.kind {
+                lock(&self.image_records)
+                    .entry(pod_uid.to_owned())
+                    .or_default()
+                    .insert(p.name.clone(), iv.as_ref().clone());
+            }
+        }
         let mut handles = BTreeMap::new();
         if *lock(&self.pin_host_paths) {
             use rk_mount::rustix::fs::{CWD, Mode, OFlags, openat};
@@ -3346,8 +3358,27 @@ impl VolumeManager for FakeVolumes {
             }
         }
         lock(&self.active).remove(pod_uid);
+        lock(&self.image_records).remove(pod_uid);
         lock(&self.teardowns).push(pod_uid.to_owned());
         Ok(())
+    }
+
+    fn recorded_image_volumes(
+        &self,
+        pod_uid: &str,
+    ) -> Result<BTreeMap<String, crate::volumes::ImageVolume>> {
+        Ok(lock(&self.image_records)
+            .get(pod_uid)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn image_volume_gc_roots(&self) -> Result<Vec<String>> {
+        Ok(lock(&self.image_records)
+            .values()
+            .flat_map(BTreeMap::values)
+            .flat_map(crate::image_volume::gc_roots)
+            .collect())
     }
 
     fn release_memory_volumes(

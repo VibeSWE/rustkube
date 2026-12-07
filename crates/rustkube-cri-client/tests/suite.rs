@@ -1388,6 +1388,84 @@ async fn host_network_and_shared_pid_map_to_cri_namespaces() {
     srv.stop().await;
 }
 
+/// Conformance `HostPort … same hostPort but different hostIP and
+/// protocol`: a CRI runtime receives exactly the kubelet-validated
+/// `(host_ip, host_port, container_port, protocol)` forwards in
+/// `RunPodSandbox`, and `CreateContainer` carries the very same sandbox
+/// `port_mappings` (rebuilt from the sandbox record, never re-derived).
+#[tokio::test]
+async fn host_port_mappings_reach_run_pod_sandbox_and_create_container() {
+    use rk_kubelet::runtime::{HostPortMapping, PortProtocol};
+    use rustkube_cri_client::proto::{PortMapping, Protocol};
+    let mut srv = MockServer::start("ports").await;
+    let logs = TempDir::new("logs");
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+    let mut sb = sandbox("uid-p", rt.handler());
+    sb.port_mappings = vec![
+        HostPortMapping {
+            host_port: 54323,
+            container_port: 8080,
+            protocol: PortProtocol::Tcp,
+            host_ip: "127.0.0.1".to_owned(),
+        },
+        HostPortMapping {
+            host_port: 54323,
+            container_port: 8080,
+            protocol: PortProtocol::Udp,
+            host_ip: "192.168.104.4".to_owned(),
+        },
+        HostPortMapping {
+            host_port: 9000,
+            container_port: 9001,
+            protocol: PortProtocol::Sctp,
+            host_ip: String::new(),
+        },
+    ];
+    rt.create_sandbox(&sb).await.expect("sandbox");
+    let want = vec![
+        PortMapping {
+            protocol: Protocol::Tcp as i32,
+            container_port: 8080,
+            host_port: 54323,
+            host_ip: "127.0.0.1".to_owned(),
+        },
+        PortMapping {
+            protocol: Protocol::Udp as i32,
+            container_port: 8080,
+            host_port: 54323,
+            host_ip: "192.168.104.4".to_owned(),
+        },
+        PortMapping {
+            protocol: Protocol::Sctp as i32,
+            container_port: 9001,
+            host_port: 9000,
+            host_ip: String::new(),
+        },
+    ];
+    let run = srv.mock.st().run_requests.first().cloned().expect("run");
+    assert_eq!(run.config.expect("config").port_mappings, want);
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let c = container("uid-p", "app", logs.path());
+    rt.create_container(&c).await.expect("create");
+    let create = srv
+        .mock
+        .st()
+        .create_requests
+        .first()
+        .cloned()
+        .expect("create");
+    assert_eq!(
+        create.sandbox_config.expect("sandbox config").port_mappings,
+        want
+    );
+    // A sandbox without forwards carries none.
+    let plain = sandbox("uid-q", rt.handler());
+    rt.create_sandbox(&plain).await.expect("plain sandbox");
+    let run = srv.mock.st().run_requests.get(1).cloned().expect("run");
+    assert!(run.config.expect("config").port_mappings.is_empty());
+    srv.stop().await;
+}
+
 #[tokio::test]
 async fn cri_handlers_are_routed_and_unknown_handlers_fail_closed() {
     let mut a = MockServer::start("route-a").await;

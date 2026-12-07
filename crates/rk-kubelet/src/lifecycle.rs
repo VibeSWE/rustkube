@@ -139,17 +139,20 @@ pub fn pull_policy(c: &v1::Container) -> &str {
 }
 
 /// Upstream defaulting of an omitted pull policy (`SetDefaults_Container`,
-/// `SetDefaults_ImageVolumeSource`): a digest reference → `IfNotPresent`;
-/// no tag or the `:latest` tag → `Always`; any other tag → `IfNotPresent`.
+/// `SetDefaults_ImageVolumeSource`, both via `parsers.ParseImageName`):
+/// the `:latest` tag → `Always`, even next to a digest
+/// (`repo:latest@sha256:…`); neither tag nor digest (implicitly `latest`)
+/// → `Always`; any other tag, or a digest without a tag → `IfNotPresent`.
 #[must_use]
 pub fn default_pull_policy(img: &str) -> &'static str {
-    if img.contains('@') {
-        return "IfNotPresent";
-    }
-    let last = img.rsplit('/').next().unwrap_or(img);
-    match last.split_once(':') {
-        None | Some((_, "latest")) => "Always",
-        Some(_) => "IfNotPresent",
+    let (name, digest) = match img.split_once('@') {
+        Some((name, digest)) => (name, Some(digest)),
+        None => (img, None),
+    };
+    let last = name.rsplit('/').next().unwrap_or(name);
+    match (last.split_once(':'), digest) {
+        (Some((_, "latest")), _) | (None, None) => "Always",
+        _ => "IfNotPresent",
     }
 }
 
@@ -1310,6 +1313,16 @@ mod tests {
             image_volume_pull_policy(&src("img@sha256:00", "")),
             Some("IfNotPresent")
         );
+        // Upstream `ParseImageName`: a `latest` tag wins over a digest.
+        for (img, want) in [
+            ("repo:latest@sha256:00", "Always"),
+            ("registry:5000/repo:latest@sha256:00", "Always"),
+            ("registry:5000/repo@sha256:00", "IfNotPresent"),
+            ("repo:1.8@sha256:00", "IfNotPresent"),
+        ] {
+            assert_eq!(default_pull_policy(img), want, "{img}");
+            assert_eq!(image_volume_pull_policy(&src(img, "")), Some(want), "{img}");
+        }
         assert_eq!(image_volume_pull_policy(&src(kitten, "always")), None);
         assert_eq!(image_volume_pull_policy(&src(kitten, "Sometimes")), None);
     }

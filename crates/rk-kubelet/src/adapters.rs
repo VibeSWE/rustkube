@@ -1474,6 +1474,12 @@ fn reclaim_oci_store_unused(
         Ok(pinned) => referenced_hex.extend(pinned),
         Err(_) => any_unparseable = true,
     }
+    // Every `sha256:<hex>` named by a GC root is pinned directly: the
+    // persisted image-volume records name each lower layer of a mounted
+    // overlay, which must survive even after its manifest is retired.
+    for root in in_use {
+        collect_sha256_hex(root, &mut referenced_hex);
+    }
     let entries = match std::fs::read_dir(&manifests_dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
@@ -2008,7 +2014,7 @@ exit 0
             r#"{"cniVersion":"1.1.0","name":"net-a","plugins":[{"type":"plug-main"},{"type":"plug-pm","capabilities":{"portMappings":true}}]}"#,
         )
         .expect("conflist");
-        let net = CniNetwork::new(CniRuntime::new(cfg));
+        let net = CniNetwork::new(CniRuntime::new(cfg.clone()));
         let uid = "pod-hostport";
         let att = NetworkAttachment {
             port_mappings: vec![
@@ -2049,13 +2055,25 @@ exit 0
             !main.contains("portMappings"),
             "capability-less plugin got portMappings: {main}"
         );
-        // Teardown knowing only the UID (no mappings): the journal replays them.
+        // The exact `portMappings` array (no nested arrays inside its objects).
+        fn port_mappings_array(line: &str) -> &str {
+            let key = "\"portMappings\":[";
+            let start = line.find(key).expect("portMappings key");
+            let rest = line.get(start..).expect("portMappings slice");
+            let end = rest.find(']').expect("portMappings end");
+            rest.get(..=end).expect("portMappings array")
+        }
+        let add_pm = port_mappings_array(add).to_owned();
+        // Teardown from a freshly constructed adapter (a restarted kubelet)
+        // knowing only the UID: the on-disk journal replays the exact array.
+        let net = CniNetwork::new(CniRuntime::new(cfg));
         net.teardown(&natt(&dir, uid)).await.expect("DEL");
         let pm = std::fs::read_to_string(&pm_log).expect("portmap log");
         let del = pm.lines().find(|l| l.starts_with("DEL ")).expect("DEL");
-        assert!(
-            del.contains("\"hostIP\":\"127.0.0.1\"") && del.contains("\"protocol\":\"udp\""),
-            "DEL must replay the journaled portMappings: {del}"
+        assert_eq!(
+            port_mappings_array(del),
+            add_pm,
+            "DEL must replay the journaled portMappings verbatim: {del}"
         );
         assert!(!net.attached(uid).await.expect("attached"));
         let _c = std::fs::remove_dir_all(&dir).is_err();
@@ -2923,6 +2941,48 @@ exit 0
             root.join("blobs/sha256").join(&inflight_blob).exists(),
             "in-flight pull blob with no manifest yet must not be deleted"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A layer named only by an image-volume GC root (`sha256:<diff_id>`)
+    /// survives while the manifest that pulled it is reclaimed: the
+    /// read-only overlay of a still-mounted image volume keeps its lowers.
+    #[tokio::test]
+    async fn oci_reclaim_unused_keeps_layers_pinned_by_image_volume_roots() {
+        use std::collections::HashSet;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("rk-oci-ivroot-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        let _store = ImageStore::open(&root).expect("open store");
+        let mounted = "1".repeat(64);
+        let gone = "2".repeat(64);
+        let cfg = "3".repeat(64);
+        std::fs::create_dir_all(root.join("layers/sha256").join(&mounted)).unwrap();
+        std::fs::create_dir_all(root.join("layers/sha256").join(&gone)).unwrap();
+        std::fs::write(root.join("blobs/sha256").join(&cfg), b"cfg").unwrap();
+        std::fs::write(
+            root.join("manifests/vol.json"),
+            format!(
+                r#"{{"reference":"registry.local/vol:1","manifest_digest":"sha256:{cfg}","config_digest":"sha256:{cfg}","diff_ids":["sha256:{mounted}","sha256:{gone}"]}}"#
+            ),
+        )
+        .unwrap();
+        let svc = OciImageService::new(&root, RegistryConfig::default()).unwrap();
+        // The pod object is gone; only the persisted record's layer root is.
+        let in_use = HashSet::from([format!("sha256:{mounted}")]);
+        assert_eq!(svc.reclaim_unused(&in_use).await.unwrap(), 1);
+        assert!(!root.join("manifests/vol.json").exists());
+        assert!(
+            root.join("layers/sha256").join(&mounted).exists(),
+            "a lower layer of a mounted image volume must never be reclaimed"
+        );
+        assert!(!root.join("layers/sha256").join(&gone).exists());
+        assert!(!root.join("blobs/sha256").join(&cfg).exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

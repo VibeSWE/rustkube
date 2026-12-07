@@ -488,9 +488,32 @@ pub const MSG_NODE_PORTS: &str =
 /// Upstream `framework.DefaultBindAllHostIP`.
 const BIND_ALL_HOST_IP: &str = "0.0.0.0";
 
+/// A `containerPorts[].hostIP`, parsed ONCE ([`parse_host_ip`]) for both
+/// admission ([`host_ports`]) and forwarding ([`pod_port_mappings`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostIp {
+    /// Omitted (`""`): every host address.
+    Omitted,
+    /// An IP literal. `0.0.0.0` and `::` stay explicit (each keeps its
+    /// address family).
+    Ip(std::net::IpAddr),
+}
+
+/// Parses a `hostIP`: only the empty string is [`HostIp::Omitted`];
+/// anything else must be exactly an IP literal — surrounding or
+/// whitespace-only input, a host name, … are `None`.
+#[must_use]
+pub fn parse_host_ip(raw: &str) -> Option<HostIp> {
+    if raw.is_empty() {
+        return Some(HostIp::Omitted);
+    }
+    raw.parse::<std::net::IpAddr>().ok().map(HostIp::Ip)
+}
+
 /// One `(hostIP, protocol, hostPort)` a pod binds on the node, sanitized like
 /// upstream `HostPortInfo.sanitize` (empty IP = `0.0.0.0`, empty protocol =
-/// `TCP`).
+/// `TCP`), its IP canonicalised by [`parse_host_ip`] (an unparseable one
+/// counts as `0.0.0.0`: it conflicts with every address — fail closed).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostPort {
     ip: String,
@@ -521,10 +544,9 @@ pub fn host_ports(pod: &v1::Pod) -> Vec<HostPort> {
         .flat_map(|c| c.ports.iter())
         .filter(|p| p.host_port > 0)
         .map(|p| HostPort {
-            ip: if p.host_ip.is_empty() {
-                BIND_ALL_HOST_IP.to_owned()
-            } else {
-                p.host_ip.clone()
+            ip: match parse_host_ip(&p.host_ip) {
+                Some(HostIp::Ip(ip)) => ip.to_string(),
+                Some(HostIp::Omitted) | None => BIND_ALL_HOST_IP.to_owned(),
             },
             protocol: if p.protocol.is_empty() {
                 "TCP".to_owned()
@@ -547,11 +569,13 @@ pub fn host_ports(pod: &v1::Pod) -> Vec<HostPort> {
 /// protocol each get their own forward (the CNI plugin keys its rules by the
 /// sandbox, never by port). Fail closed: an entry whose `hostPort` /
 /// `containerPort` is outside `1..=65535`, whose protocol is not
-/// `TCP` / `UDP` / `SCTP`, or whose `hostIP` is not an IP literal is
-/// **not** forwarded (never widened to a wildcard or another protocol).
-/// `0.0.0.0` / `::` are canonicalised to the empty (every-address) host IP,
-/// and exact duplicates are dropped. `hostNetwork` pods get none (the
-/// container binds the host port itself; CNI is never called).
+/// `TCP` / `UDP` / `SCTP`, or whose `hostIP` is not exactly an IP literal
+/// ([`parse_host_ip`], the parser admission uses too) is **not** forwarded
+/// (never widened to a wildcard or another protocol). Only an omitted
+/// `hostIP` becomes the empty (every-address) host IP; explicit `0.0.0.0`
+/// and `::` are passed on as such, so `portmap` keeps their address family
+/// on dual-stack pods. Exact duplicates are dropped. `hostNetwork` pods get
+/// none (the container binds the host port itself; CNI is never called).
 #[must_use]
 pub fn pod_port_mappings(pod: &v1::Pod) -> Vec<crate::runtime::HostPortMapping> {
     use crate::runtime::{HostPortMapping, PortProtocol};
@@ -573,13 +597,10 @@ pub fn pod_port_mappings(pod: &v1::Pod) -> Vec<crate::runtime::HostPortMapping> 
         let Some(protocol) = PortProtocol::parse(&p.protocol) else {
             continue;
         };
-        let host_ip = match p.host_ip.trim() {
-            "" => String::new(),
-            raw => match raw.parse::<std::net::IpAddr>() {
-                Ok(ip) if ip.is_unspecified() => String::new(),
-                Ok(ip) => ip.to_string(),
-                Err(_) => continue,
-            },
+        let host_ip = match parse_host_ip(&p.host_ip) {
+            Some(HostIp::Omitted) => String::new(),
+            Some(HostIp::Ip(ip)) => ip.to_string(),
+            None => continue,
         };
         let m = HostPortMapping {
             host_port,
@@ -1990,19 +2011,64 @@ mod tests {
             pod_port_mappings(&one("192.168.104.4", "UDP")),
             vec![mapping("192.168.104.4", Udp, 54323, 8080)]
         );
-        // Omitted / wildcard host IPs mean every address; empty protocol = TCP.
-        for ip in ["", "0.0.0.0", "::", " 0.0.0.0 "] {
+        // Only an omitted host IP means every address; explicit wildcards
+        // keep their literal (and address family); empty protocol = TCP.
+        for (ip, want) in [("", ""), ("0.0.0.0", "0.0.0.0"), ("::", "::")] {
             assert_eq!(
                 pod_port_mappings(&one(ip, "")),
-                vec![mapping("", Tcp, 54323, 8080)],
+                vec![mapping(want, Tcp, 54323, 8080)],
                 "{ip:?}"
             );
+        }
+        // Whitespace is never trimmed into an address: not forwarded.
+        for ip in [" 0.0.0.0 ", " ", "\t", "127.0.0.1 "] {
+            assert!(pod_port_mappings(&one(ip, "")).is_empty(), "{ip:?}");
         }
         // IPv6 literals are canonicalised.
         assert_eq!(
             pod_port_mappings(&one("fd00:0::1", "UDP")),
             vec![mapping("fd00::1", Udp, 54323, 8080)]
         );
+    }
+
+    /// Admission and forwarding parse `hostIP` identically
+    /// ([`parse_host_ip`]): the same canonical address, and an input
+    /// forwarding refuses is admitted as the all-addresses wildcard (it
+    /// conflicts with every address on that port).
+    #[test]
+    fn host_ip_is_parsed_identically_for_admission_and_forwarding() {
+        assert_eq!(parse_host_ip(""), Some(HostIp::Omitted));
+        assert_eq!(
+            parse_host_ip("::"),
+            Some(HostIp::Ip(std::net::Ipv6Addr::UNSPECIFIED.into()))
+        );
+        for bad in [" ", " 0.0.0.0", "0.0.0.0 ", "localhost", "10.0.0.1/32"] {
+            assert_eq!(parse_host_ip(bad), None, "{bad:?}");
+        }
+        let one = |ip: &str| -> v1::Pod {
+            let mut c = container("c", "1m", "1Mi");
+            c.ports = vec![v1::ContainerPort {
+                host_ip: ip.to_owned(),
+                host_port: 54323,
+                container_port: 8080,
+                ..v1::ContainerPort::default()
+            }];
+            (*pod("p", vec![c])).0.clone()
+        };
+        let ips =
+            |ip: &str| -> Vec<String> { host_ports(&one(ip)).into_iter().map(|h| h.ip).collect() };
+        assert_eq!(ips("fd00:0::1"), ["fd00::1"]);
+        assert_eq!(
+            pod_port_mappings(&one("fd00:0::1"))
+                .into_iter()
+                .map(|m| m.host_ip)
+                .collect::<Vec<_>>(),
+            ["fd00::1"]
+        );
+        assert_eq!(ips(""), [BIND_ALL_HOST_IP]);
+        assert_eq!(ips(" 127.0.0.1"), [BIND_ALL_HOST_IP], "fail closed");
+        assert!(pod_port_mappings(&one(" 127.0.0.1")).is_empty());
+        assert_eq!(ips("::"), ["::"]);
     }
 
     /// Fail closed: only well-formed `hostPort > 0` entries are forwarded;
