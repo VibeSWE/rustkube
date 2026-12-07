@@ -24231,3 +24231,333 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
 
     h.shutdown().await.unwrap();
 }
+
+/// Sends a raw HTTP/1.1 request over TLS with `Connection: close` and returns
+/// `(status_code, wire_body_bytes)` where `wire_body_bytes` are the exact bytes
+/// transmitted on the wire after `\r\n\r\n` until EOF.
+async fn raw_tls_wire_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    ca_pem: &str,
+    extra_headers: &[(&str, &str)],
+) -> (u16, Vec<u8>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for der in ca_ders {
+        roots.add(CertificateDer::from(der)).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let server_name = ServerName::try_from("localhost").unwrap();
+    let mut tls = connector.connect(server_name, tcp).await.unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
+        addr.port()
+    );
+    for (k, v) in extra_headers {
+        req.push_str(k);
+        req.push_str(": ");
+        req.push_str(v);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    tls.write_all(req.as_bytes()).await.unwrap();
+    tls.flush().await.unwrap();
+    let mut raw = Vec::new();
+    let _ = tls.read_to_end(&mut raw).await;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("valid HTTP/1.1 response header terminator");
+    let head_bytes = raw.get(..sep).unwrap();
+    let head = std::str::from_utf8(head_bytes).unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let wire_body = raw.get(sep + 4..).unwrap_or_default().to_vec();
+    (status, wire_body)
+}
+
+/// Astra R9 #3 regression: body suppression must follow the exact same method
+/// classification (`rk_wire::non_resource_verb`) used for RBAC authorization.
+///
+/// For a `head`-only identity, every method spelling classified as `head` must
+/// produce ZERO response-body bytes on the wire (across both the main API
+/// listener and dedicated `--metrics-bind-addr`, plus `/metrics/slis` and
+/// `/readyz/ping`), `GET` must be denied (`403`), and an authorized `GET`
+/// reader must still receive real metric samples.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_head_body_suppression_follows_authz_verb_classifier() {
+    const ALL_HEAD_SPELLINGS: [&str; 16] = [
+        "HEAD", "HEAd", "HEaD", "HEad", "HeAD", "HeAd", "HeaD", "Head", "hEAD", "hEAd", "hEaD",
+        "hEad", "heAD", "heAd", "heaD", "head",
+    ];
+    for spelling in ALL_HEAD_SPELLINGS {
+        assert_eq!(
+            rk_wire::non_resource_verb(spelling),
+            "head",
+            "expected classifier to map {spelling:?} to verb \"head\""
+        );
+    }
+
+    let dir = TempDir::new().unwrap();
+    let cfg = durable_cfg(dir.path(), "metrics-head-node");
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = h.local_addr();
+    let metrics_addr = h
+        .metrics_addr()
+        .expect("dedicated metrics listener enabled");
+    let kc_yaml = std::fs::read_to_string(h.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // Shipped-server discovery + readiness probe (also seeds apiserver and SLI metrics).
+    let (code, body) = raw_https_get(addr, "/api", &kc.ca_cert_pem, admin).await;
+    assert_eq!(code, 200, "GET /api discovery: {body}");
+    assert!(body.contains("APIVersions"), "{body}");
+    let (code, body) = raw_https_get(addr, "/apis", &kc.ca_cert_pem, admin).await;
+    assert_eq!(code, 200, "GET /apis discovery: {body}");
+    assert!(body.contains("APIGroupList"), "{body}");
+    let (code, body) = raw_https_get(addr, "/readyz", &kc.ca_cert_pem, admin).await;
+    assert_eq!(code, 200, "GET /readyz: {body}");
+
+    // Create namespace + two ServiceAccounts: one `head`-only, one `get`-only.
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces",
+        &kc.ca_cert_pem,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"mhead"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+
+    for (sa, verb) in [("metrics-head-only", "head"), ("metrics-get-only", "get")] {
+        let (code, body) = raw_https_post_json(
+            addr,
+            "/api/v1/namespaces/mhead/serviceaccounts",
+            &kc.ca_cert_pem,
+            admin,
+            &format!(
+                r#"{{"apiVersion":"v1","kind":"ServiceAccount","metadata":{{"name":"{sa}"}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        let (code, body) = raw_https_post_json(
+            addr,
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+            &kc.ca_cert_pem,
+            admin,
+            &format!(
+                r#"{{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{{"name":"r10-{sa}"}},"rules":[{{"nonResourceURLs":["/metrics","/metrics/slis","/readyz/ping"],"verbs":["{verb}"]}}]}}"#
+            ),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        let (code, body) = raw_https_post_json(
+            addr,
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+            &kc.ca_cert_pem,
+            admin,
+            &format!(
+                r#"{{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{{"name":"r10-{sa}"}},"roleRef":{{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"r10-{sa}"}},"subjects":[{{"kind":"ServiceAccount","name":"{sa}","namespace":"mhead"}}]}}"#
+            ),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+    }
+
+    let mut bearers = Vec::new();
+    for sa in ["metrics-head-only", "metrics-get-only"] {
+        let (code, body) = raw_https_post_json(
+            addr,
+            &format!("/api/v1/namespaces/mhead/serviceaccounts/{sa}/token"),
+            &kc.ca_cert_pem,
+            admin,
+            r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        bearers.push(format!("Bearer {}", v["status"]["token"].as_str().unwrap()));
+    }
+    let head_bearer = bearers.remove(0);
+    let get_bearer = bearers.remove(0);
+
+    // 1. Head-only identity: every spelling mapped to `head` returns 200 with
+    //    ZERO response-body bytes on the wire on BOTH API and metrics listeners.
+    for listener in [addr, metrics_addr] {
+        for spelling in ALL_HEAD_SPELLINGS {
+            let (status, wire_body) = raw_tls_wire_request(
+                listener,
+                spelling,
+                "/metrics",
+                &kc.ca_cert_pem,
+                &[("Authorization", &head_bearer)],
+            )
+            .await;
+            assert_eq!(
+                status, 200,
+                "{spelling} /metrics on {listener} must succeed for head-only SA"
+            );
+            assert!(
+                wire_body.is_empty(),
+                "{spelling} /metrics on {listener} leaked {} response-body bytes to head-only SA: {:?}",
+                wire_body.len(),
+                String::from_utf8_lossy(
+                    wire_body
+                        .get(..wire_body.len().min(120))
+                        .unwrap_or_default()
+                )
+            );
+            // Also verify clean HTTP/1.1 framing through hyper client.
+            let (code, _headers, body) = raw_https_exchange(
+                listener,
+                spelling,
+                "/metrics",
+                &kc.ca_cert_pem,
+                None,
+                &[("Authorization", &head_bearer)],
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 200, "hyper {spelling} /metrics on {listener}");
+            assert!(
+                body.is_empty(),
+                "hyper {spelling} /metrics on {listener} leaked {} bytes",
+                body.len()
+            );
+        }
+
+        // GET /metrics is denied for the head-only identity.
+        let (code, body) = raw_https_request(
+            listener,
+            "GET",
+            "/metrics",
+            &kc.ca_cert_pem,
+            None,
+            &[("Authorization", &head_bearer)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            code, 403,
+            "GET /metrics on {listener} must be denied for head-only SA: {body}"
+        );
+        assert!(body.contains("cannot get path \\\"/metrics\\\""), "{body}");
+    }
+
+    // Also verify other body-producing non-resource handlers (/metrics/slis,
+    // /readyz/ping) suppress wire body bytes for non-canonical `head` spellings.
+    for path in ["/metrics/slis", "/readyz/ping"] {
+        for spelling in ["HEAD", "head", "Head", "hEaD"] {
+            let (status, wire_body) = raw_tls_wire_request(
+                addr,
+                spelling,
+                path,
+                &kc.ca_cert_pem,
+                &[("Authorization", &head_bearer)],
+            )
+            .await;
+            assert_eq!(
+                status, 200,
+                "{spelling} {path} must succeed for head-only SA"
+            );
+            assert!(
+                wire_body.is_empty(),
+                "{spelling} {path} leaked {} bytes to head-only SA",
+                wire_body.len()
+            );
+        }
+        let (code, body) = raw_https_request(
+            addr,
+            "GET",
+            path,
+            &kc.ca_cert_pem,
+            None,
+            &[("Authorization", &head_bearer)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            code, 403,
+            "GET {path} must be denied for head-only SA: {body}"
+        );
+    }
+
+    // 2. Authorized GET reader still receives real samples on both listeners
+    //    and on /metrics/slis, while HEAD/head are denied with 0 wire bytes.
+    for listener in [addr, metrics_addr] {
+        let (code, body) = raw_https_request(
+            listener,
+            "GET",
+            "/metrics",
+            &kc.ca_cert_pem,
+            None,
+            &[("Authorization", &get_bearer)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            code, 200,
+            "GET /metrics on {listener} for get-only SA must return 200: {body}"
+        );
+        assert!(
+            body.contains("# HELP") && body.contains("apiserver_request_total"),
+            "expected Prometheus samples on {listener}, got: {body}"
+        );
+        for spelling in ["HEAD", "head"] {
+            let (status, wire_body) = raw_tls_wire_request(
+                listener,
+                spelling,
+                "/metrics",
+                &kc.ca_cert_pem,
+                &[("Authorization", &get_bearer)],
+            )
+            .await;
+            assert_eq!(
+                status, 403,
+                "{spelling} /metrics on {listener} must be 403 for get-only SA"
+            );
+            assert!(
+                wire_body.is_empty(),
+                "403 to {spelling} /metrics on {listener} must still carry 0 wire body bytes"
+            );
+        }
+    }
+    let (code, body) = raw_https_request(
+        addr,
+        "GET",
+        "/metrics/slis",
+        &kc.ca_cert_pem,
+        None,
+        &[("Authorization", &get_bearer)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "GET /metrics/slis for get-only SA: {body}");
+    assert!(
+        body.contains("kubernetes_healthcheck"),
+        "expected SLI samples, got: {body}"
+    );
+
+    h.shutdown().await.unwrap();
+}

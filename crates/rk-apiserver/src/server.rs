@@ -818,6 +818,54 @@ fn apf_rejected_response(err: &ApfError, head: bool) -> Response<ResBody> {
     resp
 }
 
+/// Drops any response body when the request's classified authorization verb is
+/// `head`, matching `rustkube-server-single`'s HTTPS listener.
+///
+/// Canonical `HEAD` (`preserve_content_length == true`) retains any
+/// representation `Content-Length` on buffered/already-stripped responses
+/// (RFC 9110 §9.3.2); non-canonical spellings (`head`, `Head`, `hEaD`, …)
+/// normalize framing headers to `Content-Length: 0` (omitted on
+/// `1xx`/`204`/`304`) with an empty body so HTTP/1.1 and HTTP/2 emit zero body
+/// bytes cleanly.
+fn strip_head_body(
+    mut resp: Response<ResBody>,
+    preserve_content_length: bool,
+) -> Response<ResBody> {
+    let status = resp.status();
+    let has_body_length = !status.is_informational()
+        && status != StatusCode::NO_CONTENT
+        && status != StatusCode::NOT_MODIFIED;
+    let empty_body = if preserve_content_length {
+        ResBody::Empty
+    } else {
+        ResBody::Full(None)
+    };
+    let (len, dropped_stream) = match core::mem::replace(resp.body_mut(), empty_body) {
+        ResBody::Full(body) => (body.map(|b| b.len()), false),
+        ResBody::Stream(_) | ResBody::Proxied(_) => (None, true),
+        ResBody::Empty => (None, false),
+    };
+    if dropped_stream {
+        resp.headers_mut().remove(http::header::TRANSFER_ENCODING);
+    }
+    if preserve_content_length {
+        if let Some(len) = len {
+            if has_body_length {
+                resp.headers_mut()
+                    .insert(CONTENT_LENGTH, HeaderValue::from(len));
+            }
+        }
+    } else {
+        resp.headers_mut().remove(CONTENT_LENGTH);
+        resp.headers_mut().remove(http::header::TRANSFER_ENCODING);
+        if has_body_length {
+            resp.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        }
+    }
+    resp
+}
+
 /// Every impersonation header (`Impersonate-User`, `-Uid`, `-Group`,
 /// `-Extra-*`) starts with this (lower-cased) prefix.
 const IMPERSONATE_PREFIX: &str = "impersonate-";
@@ -859,6 +907,7 @@ where
         .path_and_query()
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let head = method == Method::Head;
+    let is_head_verb = rk_wire::non_resource_verb(&raw_method) == "head";
     let accept = header_list(&req, &http::header::ACCEPT);
     let content_type = header(&req, CONTENT_TYPE).to_owned();
     let user_agent = header(&req, http::header::USER_AGENT).to_owned();
@@ -906,7 +955,10 @@ where
         if_none_match: &if_none_match,
         accept_encoding: &accept_encoding,
     };
-    let (resp, dry_run) = handle_request(&shared, &certs, req, &meta).await;
+    let (mut resp, dry_run) = handle_request(&shared, &certs, req, &meta).await;
+    if is_head_verb {
+        resp = strip_head_body(resp, head);
+    }
     if let (Some(obs), Some(method_str)) = (&shared.observer, observed_method) {
         let response_upgrade = resp_header(&resp, http::header::UPGRADE);
         let protocol = {
