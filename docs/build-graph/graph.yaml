@@ -2446,7 +2446,7 @@
   title: Stock metrics-server through APIService aggregation
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-aggregation
   - rustkube-agent-join
@@ -2463,6 +2463,8 @@
   proposed_by:
   - coordinator
   notes: 'Coordinator addition: proves the aggregation layer KEDA also relies on, with a sig-maintained server.'
+  evidence:
+  - "2026-12-07: tools/metrics-server-apiservice/run.sh --node-local PASS (verdict=PASS, counts_for_gate=True, failures=[], all 4 exit criteria proven in 75s against stock metrics-server v0.9.1 + kubectl v1.37.3 on root cgroup v2 test node; t3/wave5-batch @ 9296be49, rustkube-server-single sha256 958c9e3e2a6194d72c5f5698d0cc2085070ebc4335372e06b450604cc916e6ad, log /var/tmp/rk-logs/metrics-server-9296be49-20261207-111143.log)."
 - id: test-kubectl-top
   kind: test-gate
   title: kubectl top node/pod
