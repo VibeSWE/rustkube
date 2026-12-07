@@ -1030,6 +1030,8 @@
   - fable
   - neon
   notes: Gets parity evidence with zero risk and without reconfiguring K3s; the real swap is a later optional gate.
+  evidence:
+  - "2026-12-07T15:03:17Z: started 7-day (168h) continuous live read-only shadow soak (rk-shadow-controllers-soak7d.service, CPUQuota=50%, MemoryMax=512M, 30m health timer) against isolated test K3s v1.37.2+k3s1 using t3/wave5-batch @ 3e6dad9f release rustkube (sha256 0b3651ea98eb093bd313c893860abc8df47ae6c2f588ada4db0ad842ffa4cf74; initial 12.6 MiB RSS, --rbac-preflight required, prior 20s live proof zero-diff 0 writes); flip due 2026-12-14T15:03:17Z."
 - id: k3s-interop-dogfood
   kind: milestone
   title: RustKube components dogfooded inside the K3s cluster
