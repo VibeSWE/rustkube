@@ -819,7 +819,8 @@ async fn pod_deletion_drops_cached_volume_handles_before_teardown() {
     });
     p.spec
         .containers
-        .first_mut()
+        .as_mut()
+        .and_then(|c| c.first_mut())
         .expect("container")
         .volume_mounts
         .push(v1::VolumeMount {
