@@ -32,6 +32,75 @@ import test_upgrade_rollback as tur  # noqa: E402
 FIXTURE = HERE.parent.parent / "crates" / "rk-raft-store" / "tests" / "format_golden" / "v2"
 
 
+def run_mocked_gate(root: pathlib.Path, extra: list[str], write_hook: Any = None) -> tuple[int, pathlib.Path]:
+    """Runs `tur.main` through a fully mocked single-node pass (`PASS_SCOPED`) with `--keep`,
+    routing every report write through `write_hook(dest, report, real_write)` when given.
+    Returns `(exit_code, work_dir)`."""
+    fake_bin = root / tur.SERVER_BIN
+    fake_bin.write_text("#!/bin/sh\necho rustkube-test\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    work_root = root / "work-root"
+    fake_client = mock.MagicMock()
+    fake_client.ok.return_value = {
+        "metadata": {"name": "cm", "resourceVersion": "50"},
+        "spec": {"color": "blue"},
+    }
+    ck = [fi.Checkpoint("checkpoint-00000000000000000005.chk", 5, 2, 0, 1, 5, 5, 0, 1, 64)]
+    reps = [
+        fi.StoreReport(
+            segments=[fi.Segment("seg-0000.wal", 0, 2, 0, 10, 1, 1, 4096, 1, last, term, last + 1)],
+            unused_slots=[],
+            checkpoints=ck,
+        )
+        for last, term in ((10, 2), (20, 3), (30, 4), (30, 4))
+    ]
+    states = [
+        tur.State(objects={"/a": obj(rv=rv)}, kinds={"/a": "configmap"}, crd=True)
+        for rv in ("10", "20", "30")
+    ]
+    real_write = tur.atomic_write_json
+
+    def write(dest: pathlib.Path, report: dict[str, Any]) -> None:
+        if write_hook is None:
+            real_write(dest, report)
+        else:
+            write_hook(dest, report, real_write)
+
+    with (
+        mock.patch.object(tur, "binary_identity", return_value={"path": str(fake_bin), "version": "0.1", "sha256": "a" * 64}),
+        mock.patch.object(tur.Boot, "start"),
+        mock.patch.object(tur.Boot, "wait_ready", return_value=fake_client),
+        mock.patch.object(tur.Boot, "stop_clean"),
+        mock.patch.object(tur.Boot, "kill", return_value=[]),
+        mock.patch.object(tur, "crd_api_served", return_value=True),
+        mock.patch.object(tur, "populate"),
+        mock.patch.object(tur, "list_rv", side_effect=["9", "19"]),
+        mock.patch.object(tur, "bump_configmap", side_effect=[10, 15, 20, 25]),
+        mock.patch.object(tur, "capture", side_effect=states),
+        mock.patch.object(tur, "verify_state"),
+        mock.patch.object(tur, "check_watch_continuity"),
+        mock.patch.object(tur, "inspect", side_effect=reps),
+        mock.patch.object(tur, "run_negative", return_value=[]),
+        mock.patch.object(tur, "run_compatible_minor", return_value={"minor": 1, "objects": 1}),
+        mock.patch.object(tur, "find_leaked_mounts", return_value=[]),
+        mock.patch.object(tur, "atomic_write_json", side_effect=write),
+        mock.patch("sys.stdout", io.StringIO()),
+    ):
+        rc = tur.main(["--bin-dir-n", str(root), "--work-root", str(work_root), "--keep", *extra])
+    work_dirs = sorted(work_root.glob("run-*"))
+    if len(work_dirs) != 1:
+        raise AssertionError(f"expected exactly one kept work dir, got {work_dirs}")
+    return rc, work_dirs[0]
+
+
+def no_pass_on_disk(path: pathlib.Path) -> bool:
+    """True when `path` is absent or holds no passing verdict anywhere in its bytes."""
+    if not path.exists():
+        return True
+    text = path.read_text(encoding="utf-8")
+    return "PASS_SCOPED" not in text and json.loads(text)["result"] not in ("PASS", "PASS_SCOPED")
+
+
 class Crc32cTest(unittest.TestCase):
     def test_rfc3720_vectors(self) -> None:
         self.assertEqual(fi.crc32c(b"123456789"), 0xE3069283)
@@ -644,6 +713,80 @@ class GateHardeningTest(unittest.TestCase):
             work_report = pathlib.Path(persisted["work_dir"]) / "report.json"
             self.assertTrue(work_report.is_file())
             self.assertEqual(json.loads(work_report.read_text(encoding="utf-8"))["result"], "FAIL")
+
+    def test_mocked_gate_baseline_passes_scoped_with_keep(self) -> None:
+        # Positive control for the publication tests below: unhooked run is PASS_SCOPED.
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            report_out = root / "final-report.json"
+            rc, work = run_mocked_gate(root, ["--report-out", str(report_out)])
+            self.assertEqual(rc, 0)
+            for path in (report_out, work / "report.json"):
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["result"], "PASS_SCOPED")
+
+    def test_sigterm_during_final_report_publication_fails_and_persists_no_pass(self) -> None:
+        # SIGTERM delivered while writing the 1st (`--report-out`) or 2nd (work-dir) report:
+        # the gate must exit 128+SIGTERM and NO report file may keep PASS_SCOPED.
+        for trigger_at in (0, 1):
+            with self.subTest(trigger_at=trigger_at), tempfile.TemporaryDirectory() as d:
+                root = pathlib.Path(d)
+                report_out = root / "final-report.json"
+                calls: list[pathlib.Path] = []
+
+                def hook(dest: pathlib.Path, report: dict[str, Any], real: Any) -> None:
+                    if len(calls) == trigger_at:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    calls.append(dest)
+                    real(dest, report)
+
+                rc, work = run_mocked_gate(root, ["--report-out", str(report_out)], hook)
+                self.assertEqual(rc, 128 + int(signal.SIGTERM))
+                self.assertEqual(rc, 143)
+                self.assertGreaterEqual(len(calls), 2, "both reports must have been published")
+                for path in (report_out, work / "report.json"):
+                    self.assertTrue(path.is_file(), f"{path} must hold the FAIL verdict")
+                    self.assertTrue(no_pass_on_disk(path), f"{path} kept a passing verdict")
+                    persisted = json.loads(path.read_text(encoding="utf-8"))
+                    self.assertEqual(persisted["result"], "FAIL")
+                    self.assertFalse(persisted["counts_for_gate"])
+                    self.assertIn("signal", persisted["error"])
+
+    def test_report_write_failure_with_keep_never_leaves_pass_in_work_report(self) -> None:
+        # Injected write failure on `--report-out` (written first) or on the work-dir copy
+        # (written after `--report-out` already holds PASS_SCOPED): exit 1, and no report
+        # file anywhere may keep PASS_SCOPED.
+        for fail_on in ("report-out", "work"):
+            with self.subTest(fail_on=fail_on), tempfile.TemporaryDirectory() as d:
+                root = pathlib.Path(d)
+                report_out = root / "final-report.json"
+                failed: list[pathlib.Path] = []
+
+                def hook(dest: pathlib.Path, report: dict[str, Any], real: Any) -> None:
+                    is_target = dest == report_out if fail_on == "report-out" else dest.parent != root
+                    if is_target and not failed:
+                        failed.append(dest)
+                        raise tur.GateError(f"failed to write report {dest}: [Errno 28] ENOSPC")
+                    real(dest, report)
+
+                rc, work = run_mocked_gate(root, ["--report-out", str(report_out)], hook)
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(failed), 1)
+                work_report = work / "report.json"
+                self.assertTrue(no_pass_on_disk(work_report))
+                self.assertTrue(no_pass_on_disk(report_out))
+                if fail_on == "report-out":
+                    self.assertTrue(work_report.is_file(), "--keep must retain work/report.json")
+                    self.assertNotIn("PASS_SCOPED", work_report.read_text(encoding="utf-8"))
+                    self.assertFalse(report_out.exists())
+                    evidence = work_report
+                else:
+                    self.assertFalse(work_report.exists())
+                    self.assertTrue(report_out.is_file(), "published PASS must be downgraded, not lost")
+                    evidence = report_out
+                persisted = json.loads(evidence.read_text(encoding="utf-8"))
+                self.assertEqual(persisted["result"], "FAIL")
+                self.assertFalse(persisted["counts_for_gate"])
+                self.assertTrue(any("ENOSPC" in e for e in persisted.get("cleanup_errors", [])))
 
     def test_signal_during_boot_start_and_second_signal_during_kill_exits_pgrp(self) -> None:
         with tempfile.TemporaryDirectory() as d:

@@ -198,6 +198,87 @@ def atomic_write_json(dest: pathlib.Path, report: dict[str, Any]) -> None:
         os.close(dir_fd)
 
 
+PASSING_RESULTS = ("PASS", "PASS_SCOPED")
+# Report files that currently hold a passing verdict, and the report object they hold. Any
+# non-zero gate exit retracts them (`retract_published_pass`), so a passing report never
+# survives beside a failing exit status.
+_PUBLISHED_PASS: list[pathlib.Path] = []
+_PUBLISHED_REPORT: dict[str, Any] | None = None
+
+
+def _mark_fail(report: dict[str, Any], reason: str) -> None:
+    report["result"] = "FAIL"
+    report["counts_for_gate"] = False
+    report.setdefault("error", reason)
+
+
+@contextlib.contextmanager
+def _signals_blocked() -> Iterator[None]:
+    """Block SIGTERM/SIGINT at the OS level for a short, child-free critical section (never
+    across `Popen`), so a default-disposition signal cannot kill us mid-retraction."""
+    sigs = {signal.SIGTERM, signal.SIGINT}
+    mask = getattr(signal, "pthread_sigmask", None)
+    old = mask(signal.SIG_BLOCK, sigs) if mask is not None else None
+    try:
+        yield
+    finally:
+        if mask is not None and old is not None:
+            mask(signal.SIG_SETMASK, old)
+
+
+def retract_published_pass(reason: str) -> None:
+    """Downgrade every report file published with a passing verdict to `FAIL` (`reason`);
+    a file that cannot be rewritten is unlinked so no passing verdict survives."""
+    global _PUBLISHED_REPORT
+    with _signals_blocked():
+        report = _PUBLISHED_REPORT
+        paths = list(_PUBLISHED_PASS)
+        _PUBLISHED_PASS.clear()
+        _PUBLISHED_REPORT = None
+        if report is None or not paths:
+            return
+        _mark_fail(report, reason)
+        for path in paths:
+            try:
+                atomic_write_json(path, report)
+                continue
+            except (GateError, OSError) as e:
+                log(f"CLEANUP ERROR: cannot downgrade passing report {path}: {e}; unlinking it")
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log(f"CLEANUP ERROR: cannot unlink passing report {path}: {e}")
+
+
+def publish_reports(report: dict[str, Any], targets: list[pathlib.Path]) -> list[str]:
+    """Write `report` to each target in order (`--report-out` first, then the work-dir copy).
+
+    If a write fails while the verdict is passing, the verdict is downgraded to `FAIL`
+    BEFORE any later target is written, and every target already holding the passing
+    verdict is retracted, so no report file ever keeps a passing verdict beside a failing
+    exit. Returns the write errors (never raises)."""
+    global _PUBLISHED_REPORT
+    errors: list[str] = []
+    for path in targets:
+        try:
+            atomic_write_json(path, report)
+        except (GateError, OSError) as e:
+            msg = f"cannot write report {path}: {e}"
+            log(f"CLEANUP ERROR: {msg}")
+            errors.append(msg)
+            if report.get("result") in PASSING_RESULTS:
+                report["cleanup_errors"] = list(errors)
+                _mark_fail(report, msg)
+                retract_published_pass(msg)
+            continue
+        if report.get("result") in PASSING_RESULTS:
+            _PUBLISHED_REPORT = report
+            _PUBLISHED_PASS.append(path)
+    return errors
+
+
 def _refuse_non_regular_target(name: str, dir_fd: int, display: pathlib.Path) -> None:
     try:
         st = os.lstat(name, dir_fd=dir_fd)
@@ -1261,40 +1342,48 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                         report["error"] = f"interrupted by signal {teardown_sig}"
                     if cleanup_errors:
                         report["cleanup_errors"] = list(cleanup_errors)
-                if work.exists():
-                    try:
-                        atomic_write_json(work / "report.json", report)
-                    except GateError as e:
-                        log(f"CLEANUP ERROR: {e}")
-                        cleanup_errors.append(str(e))
-                        report["result"] = "FAIL"
-                        report["counts_for_gate"] = False
-                        report["cleanup_errors"] = list(cleanup_errors)
+                # Publish `--report-out` FIRST, then the work-dir copy; signals stay deferred
+                # across publication and are re-checked AFTER it, so a signal delivered at any
+                # point before the verdict is sealed fails the gate and retracts a published
+                # passing verdict.
+                targets: list[pathlib.Path] = []
                 if args.report_out is not None:
-                    if run_exc is None and teardown_sig is None:
-                        atomic_write_json(args.report_out, report)
-                    else:
-                        try:
-                            atomic_write_json(args.report_out, report)
-                        except GateError as e:
-                            log(f"CLEANUP ERROR: {e}")
-            if run_exc is None:
-                if teardown_sig is not None:
-                    raise SignalInterrupt(teardown_sig)
-                if cleanup_errors:
-                    raise GateError("cleanup failed:\n  " + "\n  ".join(cleanup_errors))
+                    targets.append(args.report_out)
+                if work.exists():
+                    targets.append(work / "report.json")
+                publish_errors = publish_reports(report, targets)
+                cleanup_errors.extend(publish_errors)
+                if run_exc is None and teardown_sig is None and _PENDING_SIGNAL is not None:
+                    teardown_sig = _PENDING_SIGNAL
+                    _PENDING_SIGNAL = None
+                    reason = f"interrupted by signal {teardown_sig} during report publication"
+                    log(f"FAIL: {reason}")
+                    _mark_fail(report, reason)
+                    retract_published_pass(reason)
+                # Raise while signals are still deferred: no window between the final check
+                # and the failing exit.
+                if run_exc is None:
+                    if teardown_sig is not None:
+                        raise SignalInterrupt(teardown_sig)
+                    if cleanup_errors:
+                        raise GateError("cleanup failed:\n  " + "\n  ".join(cleanup_errors))
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _PUBLISHED_REPORT
+    _PUBLISHED_PASS.clear()
+    _PUBLISHED_REPORT = None
     try:
         args = parse_args(argv)
         t0 = time.monotonic()
         report = run(args)
     except SignalInterrupt as e:
+        retract_published_pass(str(e))
         log(f"FAIL: {e}")
         print(f"FAIL {GATE}: {e}")
         return 128 + e.signum
     except GateError as e:
+        retract_published_pass(str(e))
         log(f"FAIL: {e}")
         print(f"FAIL {GATE}: {str(e).splitlines()[0]}")
         return 1

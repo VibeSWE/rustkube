@@ -437,26 +437,32 @@ enum ForeignRkhs {
     Indeterminate,
 }
 
+/// Whether the last 4 bytes of `buf` are a valid whole-file CRC32C of everything before them.
+fn trailing_crc_ok(buf: &[u8]) -> bool {
+    let Some(split) = buf.len().checked_sub(4).filter(|&s| s >= 8) else {
+        return false;
+    };
+    match (buf.get(..split), buf.get(split..).and_then(read_u32_le)) {
+        (Some(body), Some(crc)) => rk_wal::crc32c(body) == crc,
+        _ => false,
+    }
+}
+
 /// Classifies a `"RKHS"` buffer with an unrecognized version or flag bit: distinguishes
 /// genuine version/flag bit rot of a v1 envelope (`BitRotV1`) and short truncated garbage
 /// (`Truncated`) from valid-CRC or unrecognized future envelopes (`ValidCrc` /
 /// `Indeterminate`, both preserved fail-closed).
+///
+/// Every positive integrity proof (v1 CRCs, whole-file trailing CRC, extended-header zstd
+/// CRCs) is checked BEFORE a failed v1 CRC is treated as bit rot: a future envelope that
+/// merely happens to parse with v1 field lengths but carries a valid trailing CRC must
+/// never be classified `BitRotV1` (prunable).
 #[cold]
 #[inline(never)]
 fn classify_foreign_rkhs(buf: &[u8], flags: u16) -> ForeignRkhs {
-    match check_v1_layout(buf, flags) {
-        V1Layout::ValidCrc => return ForeignRkhs::ValidCrc,
-        V1Layout::BadCrc => return ForeignRkhs::BitRotV1,
-        V1Layout::NotV1 => {}
-    }
-    if let Some(split) = buf.len().checked_sub(4).filter(|&s| s >= 8) {
-        let trailing_ok = match (buf.get(..split), buf.get(split..).and_then(read_u32_le)) {
-            (Some(body), Some(crc)) => rk_wal::crc32c(body) == crc,
-            _ => false,
-        };
-        if trailing_ok {
-            return ForeignRkhs::ValidCrc;
-        }
+    let v1 = check_v1_layout(buf, flags);
+    if matches!(v1, V1Layout::ValidCrc) || trailing_crc_ok(buf) {
+        return ForeignRkhs::ValidCrc;
     }
     let mut probes = 0usize;
     for (i, w) in buf.windows(4).enumerate() {
@@ -483,6 +489,9 @@ fn classify_foreign_rkhs(buf: &[u8], flags: u16) -> ForeignRkhs {
         if matched {
             return ForeignRkhs::ValidCrc;
         }
+    }
+    if matches!(v1, V1Layout::BadCrc) {
+        return ForeignRkhs::BitRotV1;
     }
     if buf.len() < MIN_RKHS_ENVELOPE_LEN {
         ForeignRkhs::Truncated
@@ -1484,6 +1493,54 @@ mod tests {
             decode_snapshot_meta(&rotted).unwrap_err(),
             CodecError::BadCrc
         );
+    }
+
+    #[test]
+    fn future_rkhs_with_v1_lengths_and_valid_trailing_crc_is_never_pruned() {
+        let m = sample(3);
+        let snap = m.snapshot();
+        let older = encode_snapshot(&lmeta(5), snap.revision(), Revision(0), &snap, 1).unwrap();
+        let good = encode_snapshot(&lmeta(10), snap.revision(), Revision(0), &snap, 1).unwrap();
+        let newer = encode_snapshot(&lmeta(20), snap.revision(), Revision(0), &snap, 1).unwrap();
+
+        // Future v2 envelope reusing v1 field lengths (parses structurally as v1 to the exact
+        // end) whose v1 header & payload CRCs fail, but whose last 4 bytes are a valid
+        // whole-file trailing CRC32C.
+        let mut future = good.bytes.to_vec();
+        future[4..6].copy_from_slice(&2u16.to_le_bytes());
+        let body = future.len() - 4;
+        let tcrc = rk_wal::crc32c(&future[..body]);
+        future[body..].copy_from_slice(&tcrc.to_le_bytes());
+        let flags = u16::from_le_bytes([future[6], future[7]]);
+        assert!(
+            matches!(check_v1_layout(&future, flags), V1Layout::BadCrc),
+            "fixture must parse with v1 lengths and fail v1 CRCs"
+        );
+        assert!(trailing_crc_ok(&future));
+        assert_eq!(
+            decode_snapshot_meta(&future).unwrap_err(),
+            CodecError::BadVersion(2)
+        );
+
+        // Newest file is the future snapshot above an older valid one.
+        let mut store = MemCheckpointStore::default();
+        store.publish(5, &older.bytes).unwrap();
+        store.publish(10, &future).unwrap();
+        let e = load_snapshots(&mut store, 7, 1 << 30, 1 << 30).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "newest: {e}");
+        assert_eq!(store.list().unwrap(), vec![5, 10], "newest: file deleted");
+        assert_eq!(store.read(10, 1 << 30).unwrap(), future);
+        assert_eq!(store.read(5, 1 << 30).unwrap(), older.bytes.as_ref());
+
+        // Older future snapshot below a newer valid one: still refuses, zero deletes.
+        let mut store = MemCheckpointStore::default();
+        store.publish(20, &newer.bytes).unwrap();
+        store.publish(10, &future).unwrap();
+        let e = load_snapshots(&mut store, 7, 1 << 30, 1 << 30).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "older: {e}");
+        assert_eq!(store.list().unwrap(), vec![10, 20], "older: file deleted");
+        assert_eq!(store.read(10, 1 << 30).unwrap(), future);
+        assert_eq!(store.read(20, 1 << 30).unwrap(), newer.bytes.as_ref());
     }
 
     #[test]

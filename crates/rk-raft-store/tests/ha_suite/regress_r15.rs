@@ -17,13 +17,13 @@
 use rk_mvcc_cacher::MvccCacher;
 use rk_raft_store::ha::conf::Membership;
 use rk_raft_store::ha::lineage;
-use rk_raft_store::ha::log::RaftLog;
+use rk_raft_store::ha::log::{HaEntry, RaftLog};
 use rk_raft_store::ha::msg::{Message, MsgBody};
 use rk_raft_store::ha::node::{HardState, NodeConfig, NodeState, RaftNode};
 use rk_raft_store::ha::persist::{HARD_STATE_INDEX, load_hard_state};
 use rk_raft_store::ha::snapshot::{SNAPSHOT_MAGIC, decode_snapshot_meta, encode_snapshot};
-use rk_raft_store::ha::{HaConfig, Replica};
-use rk_raft_store::{CheckpointStore, EntryKind, ErrorKind, LogEntry};
+use rk_raft_store::ha::{ConfChange, HaConfig, Replica};
+use rk_raft_store::{CheckpointStore, CodecError, EntryKind, ErrorKind, LogEntry};
 use rk_store_api::KvStore;
 use rk_wal::{BatchBuf, ChainBreakPolicy, EngineOptions, WalEngine, WalRecordKind};
 
@@ -678,4 +678,110 @@ fn ha_open_under_truncate_to_prefix_detects_future_entry_before_scrubbing() {
         ck.list().unwrap().is_empty(),
         "no sidecar or snapshot written"
     );
+}
+
+/// Re-seals `raw` (an `RE` / `RC` entry) with format version byte `version` and a valid
+/// trailing CRC32C, producing a CRC-valid future-format entry.
+fn reseal_future(mut raw: Vec<u8>, version: u8) -> Vec<u8> {
+    raw[2] = version;
+    let body = raw.len() - 4;
+    let crc = rk_wal::crc32c(&raw[..body]);
+    raw[body..].copy_from_slice(&crc.to_le_bytes());
+    raw
+}
+
+/// Commits each record in its own WAL open so every record lands in a fresh slot.
+fn commit_one_per_slot(disk: &Disk, records: &[&[u8]]) {
+    for rec in records {
+        let mut wal = WalEngine::open(disk.clone(), EngineOptions::default()).unwrap();
+        let mut b = BatchBuf::new();
+        assert!(b.push(WalRecordKind::Entry, rec));
+        wal.commit(&b).unwrap();
+    }
+}
+
+/// Astra R3 P1 #4 regression (`rk-wal` orphan payload validator): a known WAL record kind
+/// (`Entry`) carrying a CRC-valid future `RE` (v2) or `RC` (v3) payload that lives ONLY in
+/// an orphan segment (past the committed prefix, so plain replay never visits it) must make
+/// `Replica::open` under `TruncateToPrefix` refuse with `UnsupportedFormat` BEFORE any
+/// prepare/scrub: zero WAL writes, every slot byte-identical. Removing the orphan-record
+/// validation in `WalEngine::open_checked` lets the scrub erase the future record and turns
+/// this test red.
+#[test]
+fn ha_open_refuses_future_entry_hidden_in_orphan_segment_without_scrubbing() {
+    let entry = |index: u64| {
+        let mut out = Vec::new();
+        LogEntry {
+            term: 1,
+            index,
+            kind: EntryKind::Noop,
+        }
+        .encode_into(&mut out)
+        .unwrap();
+        out
+    };
+    let future_re = reseal_future(entry(3), 2);
+    assert_eq!(
+        LogEntry::decode(&future_re).unwrap_err(),
+        CodecError::BadVersion(2),
+        "fixture must be a CRC-valid future RE"
+    );
+    let m1 = Membership::with_voters(&[1])
+        .apply(ConfChange::AddLearner(4))
+        .unwrap();
+    let conf = HaEntry::conf(1, 3, ConfChange::AddLearner(4), &m1);
+    let future_rc = reseal_future(conf.raw.to_vec(), 3);
+    assert_eq!(
+        HaEntry::from_raw(future_rc.clone().into()).unwrap_err(),
+        CodecError::BadVersion(3),
+        "fixture must be a CRC-valid future RC"
+    );
+    let (noop1, noop2) = (entry(1), entry(2));
+
+    for (label, future) in [("RE v2", &future_re), ("RC v3", &future_rc)] {
+        // slot 0 = [1], slot 1 = [2], slot 2 = [3: future]. Bit rot in slot 1's header
+        // breaks the chain, so the committed prefix is slot 0 only and slot 2 is an orphan.
+        let disk = Disk::new(16 * 1024, 4);
+        commit_one_per_slot(
+            &disk,
+            &[noop1.as_slice(), noop2.as_slice(), future.as_slice()],
+        );
+        disk.store().image_mut(1).unwrap()[9] ^= 1;
+
+        {
+            let ro = WalEngine::open_read_only(disk.clone(), ChainBreakPolicy::TruncateToPrefix)
+                .unwrap();
+            assert_eq!(ro.durable_index(), 1, "{label}: prefix must stop at slot 0");
+            assert_eq!(
+                ro.recovery().orphan_segments,
+                1,
+                "{label}: future record must sit in an orphan segment"
+            );
+        }
+
+        let before_images = disk.store().images().to_vec();
+        let before_writes = disk.store().writes();
+        let mut ck = SimCkpts::default();
+        let mut cfg = HaConfig::new(CLUSTER, 1, &[1]);
+        cfg.node.boot_nonce = 1;
+        cfg.chain_break = ChainBreakPolicy::TruncateToPrefix;
+        cfg.max_entry_bytes = 4096;
+
+        let e = Replica::open(cfg, disk.clone(), &mut ck).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{label}: {e}");
+        assert_eq!(
+            disk.store().writes(),
+            before_writes,
+            "{label}: zero WAL writes before rejecting the orphan's future entry"
+        );
+        assert_eq!(
+            disk.store().images(),
+            before_images.as_slice(),
+            "{label}: orphan and damaged slots must not be scrubbed"
+        );
+        assert!(
+            ck.list().unwrap().is_empty(),
+            "{label}: no sidecar or snapshot written"
+        );
+    }
 }
