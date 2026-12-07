@@ -323,15 +323,16 @@ pub fn build_rt_volume_manager_with(config: &ServerConfig, local: &LocalCsi) -> 
 
 /// [`build_rt_volume_manager_with`] whose CSI host also publishes external
 /// CSI drivers (registered through `plugins_registry`) into the node's
-/// `CSINode` through `client` ([`crate::csi_node_sync`]): what the
-/// production `rt` / `cri` kubelets use.
-fn build_rt_volume_manager_synced<C>(
+/// `CSINode` through the server's `loopback` ([`crate::csi_node_sync`]):
+/// what the production `rt` / `cri` kubelets use.
+fn build_rt_volume_manager_synced<S>(
     config: &ServerConfig,
     local: &LocalCsi,
-    client: C,
+    loopback: AuditingLoopback<S>,
 ) -> HostVolumeManager
 where
-    C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
+    S: KvStore + 'static,
+    S::Watch: 'static,
 {
     let kcfg = build_kubelet_config(config, None);
     let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
@@ -339,7 +340,7 @@ where
         return volumes;
     }
     let (host, _) =
-        crate::csi::node_csi_host_synced(local, &kcfg.root_dir, &config.node_name, client);
+        crate::csi::node_csi_host_synced(local, &kcfg.root_dir, &config.node_name, loopback);
     volumes.with_csi(host)
 }
 

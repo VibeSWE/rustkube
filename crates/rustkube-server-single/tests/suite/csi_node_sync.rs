@@ -12,9 +12,12 @@
 //! * deregistration removes only that driver; a deleted `CSINode` is healed
 //!   (provisioner + sync converge without clobbering each other); a plugin
 //!   claiming the built-in name is refused; stale entries from a previous
-//!   run are pruned after restart while live drivers stay;
-//! * racing writers (genuine `409 Conflict`), transient API failures and
-//!   definite rejections never drop or corrupt other drivers' entries.
+//!   run are pruned after restart while live drivers stay, but only once no
+//!   registration socket awaits a transient retry.
+//!
+//! Conflict / outage / `413` / restore fault injection lives in the crate's
+//! own `csi_node_sync::server_tests` (the sync constructor that accepts an
+//! arbitrary client is crate-internal).
 
 use super::*;
 use std::collections::BTreeSet;
@@ -22,15 +25,12 @@ use std::future::Future;
 use std::path::Path;
 
 use rk_api_storage::{CSINode, CSINodeDriver};
-use rk_client_api::{
-    CollectionRef, DeleteCollectionOptions, DeleteCollectionResult, DeleteResult, ListResult,
-    RawObject, WatchOptions,
-};
 use rk_controller_manager::Kube;
+use rk_csi_node::Code;
+use rk_csi_node::csi::NODE_GET_INFO;
 use rk_csi_node::mock::{GrpcServerHandle, MockCsiConfig, MockCsiDriver, MockRegistrar};
-use rk_csi_node::{CsiNodeClient, CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver};
 use rustkube_server_single::csi::{NodeCsi, csi_root, plugins_registry_dir};
-use rustkube_server_single::csi_node_sync::{ANN_NODE_ID, CsiNodeSync};
+use rustkube_server_single::csi_node_sync::ANN_NODE_ID;
 
 const NODE: &str = "csi-sync-node";
 const BUILTIN: &str = "local.csi.rustkube.io";
@@ -134,6 +134,7 @@ async fn start_server(data: &Path) -> (ServerHandle, RemoteClient, CSINodeDriver
 struct Plugin {
     registrar: MockRegistrar,
     reg: Option<GrpcServerHandle>,
+    driver: MockCsiDriver,
     _csi: GrpcServerHandle,
 }
 
@@ -155,7 +156,8 @@ fn install_plugin(
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect();
-    let csi = MockCsiDriver::new(cfg).serve(&endpoint).unwrap();
+    let driver = MockCsiDriver::new(cfg);
+    let csi = driver.serve(&endpoint).unwrap();
     let registrar = MockRegistrar::csi(name, &endpoint);
     let reg = registrar
         .serve(&reg_dir.join(format!("{name}-reg.sock")))
@@ -163,6 +165,7 @@ fn install_plugin(
     Plugin {
         registrar,
         reg: Some(reg),
+        driver,
         _csi: csi,
     }
 }
@@ -181,6 +184,7 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     const SWFS: &str = "seaweedfs-csi-driver";
     const OTHER: &str = "b.csi.example.com";
     const TOPO_KEY: &str = "topology.seaweedfs.example/dc";
+    const WARMING: &str = "w.csi.example.com";
     let dir = TempDir::new().unwrap();
     let data = dir.path().to_path_buf();
     let (handle, remote, builtin) = start_server(&data).await;
@@ -303,8 +307,10 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     drop(forged);
 
     // 6. Restart: a stale external entry left behind while no sync ran is
-    //    pruned once the new watcher's initial scan completed; the live
-    //    driver re-registers and stays.
+    //    pruned only once the new watcher is settled (initial scan done and
+    //    no socket awaiting a transient retry — Astra R1 P1-3: here a
+    //    driver whose `NodeGetInfo` is still warming up); the live driver
+    //    re-registers and stays.
     csi.shutdown();
     assert!(!csi.syncs_csi_node());
     drop(csi);
@@ -321,383 +327,40 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
         .update_typed(&admin(), &Kube::new(live), &UpdateOptions::default())
         .await
         .expect("plant stale entry");
+    let warming = install_plugin(&plugins, &reg_dir, WARMING, "w-1", 0, &[]);
+    warming
+        .driver
+        .fail_next(NODE_GET_INFO, Code::Unavailable, "warming up", 100_000);
     let csi = start();
-    let c = eventually("stale entry pruned after restart", move || async move {
+    let rc = &csi;
+    eventually("the live driver re-registers", move || async move {
+        rc.plugin_registry().get(OTHER).map(drop)
+    })
+    .await;
+    // Several transient retries of the warming socket later, the stale
+    // entry is still published: no pruning while unsettled.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let c = csi_node(r).await.unwrap();
+    assert!(names(&c).contains("stale.csi.example.com"), "{c:?}");
+    assert_eq!(find(&c, OTHER), Some(b.clone()));
+    assert!(rc.plugin_registry().get(WARMING).is_none());
+    warming.driver.clear_faults();
+    eventually("the warmed-up driver registers", move || async move {
+        rc.plugin_registry().get(WARMING).map(drop)
+    })
+    .await;
+    let c = eventually("stale entry pruned once settled", move || async move {
         csi_node(r)
             .await
             .filter(|c| !names(c).contains("stale.csi.example.com"))
     })
     .await;
-    assert_eq!(names(&c), set(&[BUILTIN, OTHER]));
+    assert_eq!(names(&c), set(&[BUILTIN, OTHER, WARMING]));
     assert_eq!(find(&c, OTHER), Some(b));
     assert!(csi.plugin_registry().get(OTHER).is_some());
 
     csi.shutdown();
     drop(other);
-    handle.shutdown().await.unwrap();
-}
-
-// ------------------------------------------------------------ fault injection
-
-#[derive(Default)]
-struct Faults {
-    /// Racing writes still to inject before `csinodes` updates.
-    races: AtomicUsize,
-    /// Racing writes performed.
-    raced: AtomicUsize,
-    /// Fail every `csinodes` update with a transport error.
-    outage: AtomicBool,
-    /// `csinodes` update attempts that reached the wrapper.
-    updates: AtomicUsize,
-}
-
-/// Loopback wrapper: before a `csinodes` update it can let a concurrent
-/// writer add another driver first (the update then carries a stale
-/// `resourceVersion`: a genuine `409` from the apiserver), or simulate an
-/// apiserver outage for `csinodes` updates.
-#[derive(Clone)]
-struct Racing<C> {
-    inner: C,
-    faults: Arc<Faults>,
-}
-
-impl<C: RkClient> RkClient for Racing<C> {
-    type Watch = C::Watch;
-    type TypedWatch<T: ResourceObject> = C::TypedWatch<T>;
-
-    fn preferred_format(&self) -> ContentFormat {
-        self.inner.preferred_format()
-    }
-
-    fn get(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        opts: &GetOptions,
-    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        self.inner.get(ctx, target, opts)
-    }
-
-    fn list(
-        &self,
-        ctx: &RequestContext,
-        collection: &CollectionRef,
-        opts: &ListOptions,
-    ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
-        self.inner.list(ctx, collection, opts)
-    }
-
-    fn create(
-        &self,
-        ctx: &RequestContext,
-        collection: &CollectionRef,
-        body: EncodedBody,
-        opts: &CreateOptions,
-    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        self.inner.create(ctx, collection, body, opts)
-    }
-
-    fn update(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        body: EncodedBody,
-        opts: &UpdateOptions,
-    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        let csinodes = target.gvr.resource == "csinodes";
-        async move {
-            if csinodes {
-                self.faults.updates.fetch_add(1, Ordering::SeqCst);
-                if self.faults.outage.load(Ordering::SeqCst) {
-                    return Err(ClientError::transport("simulated apiserver outage"));
-                }
-                let race = self
-                    .faults
-                    .races
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                    .is_ok();
-                if race {
-                    let i = self.faults.raced.fetch_add(1, Ordering::SeqCst);
-                    let mut live = self
-                        .inner
-                        .get_typed::<Kube<CSINode>>(
-                            ctx,
-                            NamespaceScope::Cluster,
-                            &target.name,
-                            &GetOptions::default(),
-                        )
-                        .await?;
-                    live.0
-                        .spec
-                        .drivers
-                        .get_or_insert_with(Vec::new)
-                        .push(CSINodeDriver {
-                            name: format!("race-{i}.csi.example.com"),
-                            node_id: format!("race-{i}"),
-                            ..CSINodeDriver::default()
-                        });
-                    self.inner
-                        .update_typed(ctx, &live, &UpdateOptions::default())
-                        .await?;
-                }
-            }
-            self.inner.update(ctx, target, body, opts).await
-        }
-    }
-
-    fn patch(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        patch: PatchBody,
-        opts: &PatchOptions,
-    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        self.inner.patch(ctx, target, patch, opts)
-    }
-
-    fn delete(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        opts: &DeleteOptions,
-    ) -> impl Future<Output = Result<DeleteResult<RawObject>, ClientError>> + Send {
-        self.inner.delete(ctx, target, opts)
-    }
-
-    fn delete_collection(
-        &self,
-        ctx: &RequestContext,
-        collection: &CollectionRef,
-        opts: &DeleteCollectionOptions,
-    ) -> impl Future<Output = Result<DeleteCollectionResult, ClientError>> + Send {
-        self.inner.delete_collection(ctx, collection, opts)
-    }
-
-    fn watch(
-        &self,
-        ctx: &RequestContext,
-        collection: &CollectionRef,
-        opts: &WatchOptions,
-    ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
-        self.inner.watch(ctx, collection, opts)
-    }
-
-    fn get_subresource(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        subresource: &Subresource,
-        opts: &GetOptions,
-    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        self.inner.get_subresource(ctx, target, subresource, opts)
-    }
-
-    fn update_subresource(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        subresource: &Subresource,
-        body: EncodedBody,
-        opts: &UpdateOptions,
-    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        self.inner
-            .update_subresource(ctx, target, subresource, body, opts)
-    }
-
-    fn patch_subresource(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        subresource: &Subresource,
-        patch: PatchBody,
-        opts: &PatchOptions,
-    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        self.inner
-            .patch_subresource(ctx, target, subresource, patch, opts)
-    }
-
-    fn create_subresource(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        subresource: &Subresource,
-        body: EncodedBody,
-        opts: &CreateOptions,
-    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        self.inner
-            .create_subresource(ctx, target, subresource, body, opts)
-    }
-
-    fn watch_typed<T: ResourceObject>(
-        &self,
-        ctx: &RequestContext,
-        namespace: NamespaceScope,
-        opts: &WatchOptions,
-    ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
-        self.inner.watch_typed(ctx, namespace, opts)
-    }
-}
-
-fn registered(
-    name: &str,
-    node_id: &str,
-    max: Option<i64>,
-    topology: &[(&str, &str)],
-) -> RegisteredCsiDriver {
-    RegisteredCsiDriver {
-        name: name.to_owned(),
-        endpoint: PathBuf::from("/nonexistent/csi.sock"),
-        registration_socket: PathBuf::from(format!("/nonexistent/{name}-reg.sock")),
-        supported_versions: vec!["1.0.0".to_owned()],
-        vendor_version: String::new(),
-        node_id: node_id.to_owned(),
-        max_volumes_per_node: max,
-        topology: topology
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect(),
-        capabilities: NodeCapabilities::STAGE_UNSTAGE_VOLUME,
-        client: CsiNodeClient::new("/nonexistent/csi.sock", Duration::from_secs(1)),
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
-    let dir = TempDir::new().unwrap();
-    let data = dir.path().to_path_buf();
-    let (handle, remote, builtin) = start_server(&data).await;
-    let r = &remote;
-    let faults = Arc::new(Faults::default());
-    let client = Racing {
-        inner: handle.loopback(),
-        faults: Arc::clone(&faults),
-    };
-    let registry = CsiPluginRegistry::new();
-    let sync = CsiNodeSync::new(client, NODE, registry.clone()).unwrap();
-
-    // 1. Two racing writers in a row: each of our PUTs carries a stale
-    //    resourceVersion (genuine 409); the retry re-reads and merges.
-    faults.races.store(2, Ordering::SeqCst);
-    let a = registered(
-        "a.csi.example.com",
-        "a-1",
-        Some(3),
-        &[("topology.example.com/rack", "r1")],
-    );
-    registry.register(a.clone());
-    assert!(
-        Box::pin(sync.install(&a))
-            .await
-            .expect("install despite conflicts")
-    );
-    assert_eq!(faults.raced.load(Ordering::SeqCst), 2);
-    assert!(
-        faults.updates.load(Ordering::SeqCst) >= 3,
-        "retried after 409s"
-    );
-    let c = csi_node(r).await.unwrap();
-    assert_eq!(
-        names(&c),
-        set(&[
-            BUILTIN,
-            "race-0.csi.example.com",
-            "race-1.csi.example.com",
-            "a.csi.example.com"
-        ])
-    );
-    assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
-    assert_eq!(find(&c, "a.csi.example.com"), Some(a.to_csi_node_driver()));
-
-    // 2. Re-registration with a new node id: removed, then re-added (the
-    //    in-place change would fail `ValidateCSINodeUpdate`).
-    let a2 = registered(
-        "a.csi.example.com",
-        "a-2",
-        Some(5),
-        &[("topology.example.com/rack", "r1")],
-    );
-    registry.register(a2.clone());
-    assert!(Box::pin(sync.install(&a2)).await.expect("node id change"));
-    let c = csi_node(r).await.unwrap();
-    assert_eq!(find(&c, "a.csi.example.com"), Some(a2.to_csi_node_driver()));
-    assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
-    assert!(names(&c).contains("race-1.csi.example.com"));
-
-    // 3. Apiserver outage for CSINode writes: a bounded, transient failure;
-    //    CSINode untouched.
-    let before = csi_node(r).await.unwrap();
-    faults.outage.store(true, Ordering::SeqCst);
-    let b = registered("b.csi.example.com", "b-1", None, &[]);
-    registry.register(b.clone());
-    let err = Box::pin(sync.install(&b)).await.expect_err("outage");
-    assert!(err.is_transient(), "{err}");
-    assert!(
-        err.message().contains("simulated apiserver outage"),
-        "{err}"
-    );
-    assert_eq!(csi_node(r).await.unwrap().spec, before.spec);
-    faults.outage.store(false, Ordering::SeqCst);
-
-    // 4. Definite rejection (an invalid topology label key: Node validation
-    //    refuses it): not transient, nothing written anywhere.
-    let bad = registered(
-        "bad.csi.example.com",
-        "x",
-        None,
-        &[("not a valid key!", "v")],
-    );
-    registry.register(bad.clone());
-    let err = Box::pin(sync.install(&bad))
-        .await
-        .expect_err("invalid label");
-    assert!(!err.is_transient(), "{err}");
-    let c = csi_node(r).await.unwrap();
-    assert!(!names(&c).contains("bad.csi.example.com"));
-    assert!(!node_ids(&node(r).await.unwrap()).contains_key("bad.csi.example.com"));
-    registry.deregister("bad.csi.example.com", None);
-
-    // 5. Uninstall removes exactly that driver; others (built-in, racing
-    //    writers' entries, other externals) stay.
-    assert!(
-        Box::pin(sync.install(&b))
-            .await
-            .expect("b after the outage")
-    );
-    registry.deregister("a.csi.example.com", None);
-    assert!(
-        Box::pin(sync.uninstall("a.csi.example.com"))
-            .await
-            .expect("uninstall")
-    );
-    let c = csi_node(r).await.unwrap();
-    assert_eq!(
-        names(&c),
-        set(&[
-            BUILTIN,
-            "race-0.csi.example.com",
-            "race-1.csi.example.com",
-            "b.csi.example.com"
-        ])
-    );
-    assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
-    // A registered driver is never uninstalled; the built-in never.
-    assert!(!Box::pin(sync.uninstall("b.csi.example.com")).await.unwrap());
-    assert!(!Box::pin(sync.uninstall(BUILTIN)).await.unwrap());
-    assert_eq!(names(&csi_node(r).await.unwrap()), names(&c));
-
-    // 6. A full pass with pruning removes every unregistered external entry
-    //    (the racing writers' too) but never the built-in one.
-    let mut removals = BTreeSet::new();
-    let errors = Box::pin(sync.pass(true, &mut removals)).await;
-    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
-    assert!(removals.is_empty());
-    let c = csi_node(r).await.unwrap();
-    assert_eq!(names(&c), set(&[BUILTIN, "b.csi.example.com"]));
-    assert_eq!(find(&c, BUILTIN), Some(builtin));
-    assert_eq!(
-        node_ids(&node(r).await.unwrap()),
-        BTreeMap::from([("b.csi.example.com".to_owned(), "b-1".to_owned())])
-    );
-
+    drop(warming);
     handle.shutdown().await.unwrap();
 }

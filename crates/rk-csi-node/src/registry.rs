@@ -185,13 +185,22 @@ impl CsiPluginRegistry {
 
     /// Inserts (or replaces) a driver; returns the replaced entry.
     pub fn register(&self, driver: RegisteredCsiDriver) -> Option<Arc<RegisteredCsiDriver>> {
+        self.register_arc(Arc::new(driver))
+    }
+
+    /// [`Self::register`] of an already shared entry (e.g. a validated
+    /// candidate, or a replaced entry being restored).
+    pub fn register_arc(
+        &self,
+        driver: Arc<RegisteredCsiDriver>,
+    ) -> Option<Arc<RegisteredCsiDriver>> {
         let name = driver.name.clone();
         let old = self
             .inner
             .drivers
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.clone(), Arc::new(driver));
+            .insert(name.clone(), driver);
         self.bump(RegistryEvent::Registered(name));
         old
     }

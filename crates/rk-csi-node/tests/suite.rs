@@ -774,28 +774,50 @@ async fn stale_registry_entries_are_deregistered_on_startup() {
 }
 
 /// Scripted [`RegistrationHook`]: fails the first `fail` calls with
-/// `code`, records every driver it saw (and whether it was already in the
-/// registry at that point).
+/// `code` (or every call for a candidate whose node id is `reject_node_id`,
+/// or hangs forever for `hang_node_id`), and records every candidate it saw
+/// (and whether its name was already in the registry at that point).
 struct ScriptedHook {
     registry: CsiPluginRegistry,
     fail: AtomicUsize,
     code: Code,
+    reject_node_id: Option<String>,
+    hang_node_id: Option<String>,
     seen: Mutex<Vec<(String, String, bool)>>,
 }
 
+impl ScriptedHook {
+    fn new(registry: &CsiPluginRegistry, fail: usize, code: Code) -> Self {
+        Self {
+            registry: registry.clone(),
+            fail: AtomicUsize::new(fail),
+            code,
+            reject_node_id: None,
+            hang_node_id: None,
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+}
+
 impl RegistrationHook for ScriptedHook {
-    fn on_registered(&self, driver: Arc<RegisteredCsiDriver>) -> HookFuture {
-        let in_registry = self.registry.get(&driver.name).is_some();
-        self.seen
-            .lock()
-            .unwrap()
-            .push((driver.name.clone(), driver.node_id.clone(), in_registry));
-        let failing = self
-            .fail
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
+    fn before_commit(&self, candidate: Arc<RegisteredCsiDriver>) -> HookFuture {
+        let committed = self.registry.get(&candidate.name);
+        self.seen.lock().unwrap().push((
+            candidate.name.clone(),
+            candidate.node_id.clone(),
+            committed.is_some_and(|d| Arc::ptr_eq(&d, &candidate)),
+        ));
+        let hang = self.hang_node_id.as_deref() == Some(candidate.node_id.as_str());
+        let failing = self.reject_node_id.as_deref() == Some(candidate.node_id.as_str())
+            || self
+                .fail
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
         let code = self.code;
         Box::pin(async move {
+            if hang {
+                std::future::pending::<()>().await;
+            }
             if failing {
                 Err(Status::new(
                     code,
@@ -808,40 +830,43 @@ impl RegistrationHook for ScriptedHook {
     }
 }
 
+async fn wait_settled(rx: &mut tokio::sync::watch::Receiver<bool>, want: bool) {
+    tokio::time::timeout(T, rx.wait_for(|s| *s == want))
+        .await
+        .unwrap_or_else(|_| panic!("settled never became {want}"))
+        .expect("watcher alive");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn registration_hook_gates_the_acknowledgement_and_rolls_back() {
+async fn registration_hook_gates_the_acknowledgement_and_the_commit() {
     let e = env();
     let csi_sock = e.plugin_dir.join("h.sock");
     let _csi = mock_driver("h.csi").serve(&csi_sock).unwrap();
     let registry = CsiPluginRegistry::new();
-    let hook = Arc::new(ScriptedHook {
-        registry: registry.clone(),
-        fail: AtomicUsize::new(2),
-        code: Code::Unavailable,
-        seen: Mutex::new(Vec::new()),
-    });
+    let hook = Arc::new(ScriptedHook::new(&registry, 2, Code::Unavailable));
     let watcher = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
         .with_registration_hook(hook.clone());
-    let mut synced = watcher.synced();
+    let mut settled = watcher.settled();
     let mut rx = watcher.subscribe();
     let handle = watcher.spawn();
-    // Empty directory: the initial scan completes right away.
-    tokio::time::timeout(T, synced.wait_for(|s| *s))
-        .await
-        .expect("initial scan completes")
-        .expect("watcher alive");
-    assert!(*handle.synced().borrow());
+    // Empty directory: settled right after the initial scan.
+    wait_settled(&mut settled, true).await;
+    assert!(*handle.settled().borrow());
 
     let registrar = MockRegistrar::csi("h.csi", &csi_sock);
     let _reg = registrar.serve(&e.reg_dir.join("h-reg.sock")).unwrap();
-    // A failing hook is reported to the plugin, rolled back, then retried
-    // (transient) until it succeeds.
+    // A failing hook is reported to the plugin and never committed, then
+    // retried (transient) until it succeeds.
     let error = match wait_event(&mut rx, |e| matches!(e, WatcherEvent::Rejected { .. })).await {
         WatcherEvent::Rejected { error, .. } => error,
         other => panic!("not a rejection: {other:?}"),
     };
     assert!(error.contains("apiserver says no"), "{error}");
     assert!(error.contains("h.csi"), "{error}");
+    assert!(
+        registry.get("h.csi").is_none(),
+        "rejected candidate not committed"
+    );
     wait_event(
         &mut rx,
         |e| matches!(e, WatcherEvent::Registered { driver, .. } if driver == "h.csi"),
@@ -854,9 +879,10 @@ async fn registration_hook_gates_the_acknowledgement_and_rolls_back() {
     assert_eq!(seen.len(), 3, "{seen:?}");
     assert!(
         seen.iter()
-            .all(|(n, id, in_reg)| n == "h.csi" && id == "node-a" && *in_reg),
-        "the hook sees the registered driver: {seen:?}"
+            .all(|(n, id, committed)| n == "h.csi" && id == "node-a" && !*committed),
+        "the hook sees an uncommitted candidate: {seen:?}"
     );
+    wait_settled(&mut settled, true).await;
     handle.shutdown().await;
 }
 
@@ -866,12 +892,11 @@ async fn permanent_hook_failure_is_not_acknowledged_nor_retried() {
     let csi_sock = e.plugin_dir.join("p.sock");
     let _csi = mock_driver("perm.csi").serve(&csi_sock).unwrap();
     let registry = CsiPluginRegistry::new();
-    let hook = Arc::new(ScriptedHook {
-        registry: registry.clone(),
-        fail: AtomicUsize::new(usize::MAX),
-        code: Code::FailedPrecondition,
-        seen: Mutex::new(Vec::new()),
-    });
+    let hook = Arc::new(ScriptedHook::new(
+        &registry,
+        usize::MAX,
+        Code::FailedPrecondition,
+    ));
     let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
         .with_registration_hook(hook.clone())
         .spawn();
@@ -880,10 +905,130 @@ async fn permanent_hook_failure_is_not_acknowledged_nor_retried() {
     let st = registrar.wait_for_status(T).await.unwrap();
     assert!(!st.plugin_registered);
     assert!(st.error.contains("apiserver says no"), "{}", st.error);
-    // Rolled back and (non-transient) not retried on this socket inode.
+    // Never committed and (non-transient) not retried on this socket inode;
+    // a permanent rejection does not hold `settled` back.
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(registry.is_empty());
     assert_eq!(hook.seen.lock().unwrap().len(), 1);
+    assert!(*handle.settled().borrow());
+    handle.shutdown().await;
+}
+
+/// Astra R1 P1-1: a re-registration of a working driver (new socket, new
+/// node id) whose hook rejects it never evicts the working entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_replacement_keeps_the_working_driver() {
+    let e = env();
+    let good_sock = e.plugin_dir.join("good.sock");
+    let _good = mock_driver("w.csi").serve(&good_sock).unwrap();
+    let bad_sock = e.plugin_dir.join("bad.sock");
+    let mut bad_cfg = MockCsiConfig::new("w.csi");
+    bad_cfg.node_id = "replacement".into();
+    let _bad = MockCsiDriver::new(bad_cfg).serve(&bad_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let mut hook = ScriptedHook::new(&registry, 0, Code::FailedPrecondition);
+    hook.reject_node_id = Some("replacement".into());
+    let hook = Arc::new(hook);
+    let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
+        .with_registration_hook(hook.clone())
+        .spawn();
+    let good = MockRegistrar::csi("w.csi", &good_sock);
+    let _good_reg = good.serve(&e.reg_dir.join("w-good.sock")).unwrap();
+    assert!(good.wait_for_status(T).await.unwrap().plugin_registered);
+    let working = registry.get("w.csi").expect("working driver");
+    assert_eq!(working.node_id, "node-a");
+
+    let bad = MockRegistrar::csi("w.csi", &bad_sock);
+    let _bad_reg = bad.serve(&e.reg_dir.join("w-bad.sock")).unwrap();
+    let st = bad.wait_for_status(T).await.unwrap();
+    assert!(!st.plugin_registered, "{st:?}");
+    // The working registration stayed committed the whole time.
+    let now = registry.get("w.csi").expect("still registered");
+    assert!(Arc::ptr_eq(&now, &working));
+    assert_eq!(now.registration_socket, e.reg_dir.join("w-good.sock"));
+    handle.shutdown().await;
+}
+
+/// Astra R1 P2-4: a stalled hook is cut off by `hook_timeout` (transient,
+/// retried), the committed driver is preserved and other plugins still
+/// register meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hook_timeout_preserves_the_committed_driver() {
+    let e = env();
+    let good_sock = e.plugin_dir.join("good.sock");
+    let _good = mock_driver("t.csi").serve(&good_sock).unwrap();
+    let slow_sock = e.plugin_dir.join("slow.sock");
+    let mut slow_cfg = MockCsiConfig::new("t.csi");
+    slow_cfg.node_id = "slow".into();
+    let _slow = MockCsiDriver::new(slow_cfg).serve(&slow_sock).unwrap();
+    let other_sock = e.plugin_dir.join("other.sock");
+    let _other = mock_driver("o.csi").serve(&other_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let mut hook = ScriptedHook::new(&registry, 0, Code::Unavailable);
+    hook.hang_node_id = Some("slow".into());
+    let mut cfg = watcher_config(&e.reg_dir);
+    cfg.hook_timeout = Duration::from_millis(300);
+    let watcher = PluginWatcher::new(cfg, registry.clone()).with_registration_hook(Arc::new(hook));
+    let mut rx = watcher.subscribe();
+    let mut settled = watcher.settled();
+    let handle = watcher.spawn();
+    let good = MockRegistrar::csi("t.csi", &good_sock);
+    let _good_reg = good.serve(&e.reg_dir.join("t-good.sock")).unwrap();
+    assert!(good.wait_for_status(T).await.unwrap().plugin_registered);
+    let working = registry.get("t.csi").unwrap();
+
+    let slow = MockRegistrar::csi("t.csi", &slow_sock);
+    let _slow_reg = slow.serve(&e.reg_dir.join("t-slow.sock")).unwrap();
+    let error = match wait_event(
+        &mut rx,
+        |e| matches!(e, WatcherEvent::Rejected { socket, .. } if socket.ends_with("t-slow.sock")),
+    )
+    .await
+    {
+        WatcherEvent::Rejected { error, .. } => error,
+        other => panic!("not a rejection: {other:?}"),
+    };
+    assert!(error.contains("timed out"), "{error}");
+    assert!(Arc::ptr_eq(&registry.get("t.csi").unwrap(), &working));
+    // Transient: the stalled socket keeps `settled` false while retrying.
+    wait_settled(&mut settled, false).await;
+    // The watcher is not wedged: another plugin registers meanwhile.
+    let other = MockRegistrar::csi("o.csi", &other_sock);
+    let _other_reg = other.serve(&e.reg_dir.join("o-reg.sock")).unwrap();
+    assert!(other.wait_for_status(T).await.unwrap().plugin_registered);
+    assert!(Arc::ptr_eq(&registry.get("t.csi").unwrap(), &working));
+    handle.shutdown().await;
+}
+
+/// Astra R1 P1-3: a socket awaiting a retry after a transient handshake
+/// failure (its driver name never revealed) keeps the watcher unsettled,
+/// even right after the initial scan; it settles once that socket resolves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_transient_socket_keeps_the_watcher_unsettled() {
+    let e = env();
+    let csi_sock = e.plugin_dir.join("f.sock");
+    let driver = mock_driver("f.csi");
+    let _csi = driver.serve(&csi_sock).unwrap();
+    driver.fail_next(
+        NODE_GET_INFO,
+        Code::Unavailable,
+        "driver warming up",
+        100_000,
+    );
+    let registrar = MockRegistrar::csi("f.csi", &csi_sock);
+    let _reg = registrar.serve(&e.reg_dir.join("f-reg.sock")).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let watcher = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone());
+    let mut settled = watcher.settled();
+    let handle = watcher.spawn();
+    // Initial scan done (the socket was handshaken and failed), still not
+    // settled while it retries.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(registry.is_empty());
+    assert!(!*settled.borrow_and_update());
+    driver.clear_faults();
+    assert!(registry.wait_for_driver("f.csi", T).await.is_some());
+    wait_settled(&mut settled, true).await;
     handle.shutdown().await;
 }
 

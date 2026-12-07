@@ -31,7 +31,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rk_client_api::RkClient;
 use rk_csi_local::{HybridBackend, LocalDriver, LocalDriverConfig, PublicationKind, PublishMode};
 use rk_csi_node::csi::{AccessModeKind, NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest};
 use rk_csi_node::{
@@ -39,12 +38,14 @@ use rk_csi_node::{
 };
 use rk_kubelet::error::{Error, ErrorKind};
 use rk_kubelet::volumes::{CsiVolume, CsiVolumeHost};
+use rk_store_api::KvStore;
 use rk_volume_manager::{
     CsiRegistryBackend, CsiVolumeSpec, MountInfoSource, MountTable, PodUid, PodVolumes,
     ProcSelfMountInfo, UniqueVolumeName, VolumeManager, VolumeManagerConfig, VolumeSpec,
 };
 use tokio::task::JoinHandle;
 
+use crate::audit::AuditingLoopback;
 use crate::csi_node_sync::CsiNodeSync;
 
 /// How long one publish / unpublish waits before the kubelet retries.
@@ -278,7 +279,7 @@ impl NodeCsi {
     }
 
     /// [`Self::start_with_driver`] that also publishes registered external
-    /// drivers into `CSINode/<node_name>` through `client` (as
+    /// drivers into `CSINode/<node_name>` through the server's loopback (as
     /// `system:node:<node_name>`, see [`crate::csi_node_sync`]): a driver is
     /// acknowledged to its `node-driver-registrar` only once published, and
     /// removed again when it deregisters.
@@ -286,18 +287,19 @@ impl NodeCsi {
     /// # Errors
     /// Registration-directory or volume-manager start-up failures, or an
     /// invalid node name.
-    pub fn start_with_driver_synced<C>(
+    pub fn start_with_driver_synced<S>(
         driver: LocalDriver,
         csi_root: &Path,
         plugins_dir: &Path,
         node_name: &str,
-        client: C,
+        loopback: AuditingLoopback<S>,
     ) -> Result<Self, String>
     where
-        C: RkClient + Clone + Send + Sync + 'static,
+        S: KvStore + 'static,
+        S::Watch: 'static,
     {
         let registry = CsiPluginRegistry::new();
-        let sync = CsiNodeSync::new(client, node_name, registry.clone())?;
+        let sync = CsiNodeSync::for_loopback(loopback, node_name, registry.clone())?;
         let csi = Self::start_inner(
             driver,
             csi_root,
@@ -306,14 +308,14 @@ impl NodeCsi {
             registry,
             Some(sync.hook()),
         )?;
-        let synced = csi
+        let settled = csi
             .watcher
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(PluginWatcherHandle::synced)
+            .map(PluginWatcherHandle::settled)
             .ok_or("the plugin watcher is not running")?;
-        let task = csi.runtime.spawn(sync.run(synced));
+        let task = csi.runtime.spawn(sync.run(settled));
         *csi.csi_node_sync
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(AbortOnDrop(task));
@@ -618,17 +620,19 @@ pub fn node_csi_host(
 }
 
 /// [`node_csi_host_with`] that also publishes external drivers into the
-/// node's `CSINode` through `client` ([`NodeCsi::start_with_driver_synced`]);
-/// what the server's production kubelets use.
+/// node's `CSINode` through the server's `loopback`
+/// ([`NodeCsi::start_with_driver_synced`]); what the server's production
+/// kubelets use.
 #[must_use]
-pub fn node_csi_host_synced<C>(
+pub fn node_csi_host_synced<S>(
     local: &LocalCsi,
     kubelet_root: &Path,
     node_name: &str,
-    client: C,
+    loopback: AuditingLoopback<S>,
 ) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>)
 where
-    C: RkClient + Clone + Send + Sync + 'static,
+    S: KvStore + 'static,
+    S::Watch: 'static,
 {
     let started = match local {
         LocalCsi::Ready(driver) => NodeCsi::start_with_driver_synced(
@@ -636,7 +640,7 @@ where
             &csi_root(kubelet_root),
             &plugins_registry_dir(kubelet_root),
             node_name,
-            client,
+            loopback,
         ),
         LocalCsi::Failed(why) => Err(why.to_string()),
         LocalCsi::Disabled => Err(format!("{} is disabled", rk_csi_local::DRIVER_NAME)),

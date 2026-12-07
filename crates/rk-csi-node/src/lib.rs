@@ -50,6 +50,6 @@ pub use client::{CsiNodeClient, DEFAULT_RPC_TIMEOUT, RegistrationClient};
 pub use registry::{CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver, RegistryEvent};
 pub use status::{Code, Status};
 pub use watcher::{
-    DEFAULT_PLUGINS_REGISTRY_DIR, HookFuture, PluginWatcher, PluginWatcherConfig,
-    PluginWatcherHandle, RegistrationHook, WatcherEvent,
+    DEFAULT_HOOK_TIMEOUT, DEFAULT_PLUGINS_REGISTRY_DIR, HookFuture, PluginWatcher,
+    PluginWatcherConfig, PluginWatcherHandle, RegistrationHook, WatcherEvent,
 };
