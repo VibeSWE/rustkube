@@ -57,12 +57,11 @@ const _: () = assert!(core::mem::size_of::<HaEntry>() <= 64);
 impl HaEntry {
     /// Encodes a state-machine entry.
     pub fn store(term: u64, index: u64, kind: EntryKind) -> Result<Self, CodecError> {
-        let mut out = Vec::new();
-        LogEntry { term, index, kind }.encode_into(&mut out)?;
+        let raw = LogEntry { term, index, kind }.encode_to_vec()?;
         Ok(HaEntry {
             term,
             index,
-            raw: Bytes::from(out),
+            raw: Bytes::from(raw),
         })
     }
 
@@ -92,10 +91,7 @@ impl HaEntry {
                 let c = decode_conf(&raw)?;
                 (c.term, c.index)
             }
-            Some(_) => {
-                let e = LogEntry::decode(&raw)?;
-                (e.term, e.index)
-            }
+            Some(_) => LogEntry::header(&raw)?,
             None => return Err(CodecError::Truncated),
         };
         Ok(HaEntry { term, index, raw })
@@ -110,7 +106,7 @@ impl HaEntry {
                 Ok(())
             }
             Some(_) => {
-                LogEntry::decode(raw)?;
+                let _ = LogEntry::header(raw)?;
                 Ok(())
             }
             None => Err(CodecError::Truncated),
@@ -277,9 +273,10 @@ impl RaftLog {
         let Some(start) = self.slot(lo) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let start = start.min(self.entries.len());
+        let mut out = Vec::with_capacity(max_entries.min(self.entries.len() - start));
         let mut bytes = 0usize;
-        for e in self.entries.range(start.min(self.entries.len())..) {
+        for e in self.entries.range(start..) {
             if !out.is_empty() && (out.len() >= max_entries || bytes + e.len() > max_bytes) {
                 break;
             }

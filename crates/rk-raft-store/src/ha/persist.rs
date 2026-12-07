@@ -963,7 +963,9 @@ impl<S: BlockStore> WalWriter<S> {
                 return Err(too_large());
             }
         }
+        let mut max_raft = job.reset.map_or(0, |r| r.0);
         for e in &job.entries {
+            max_raft = max_raft.max(e.index);
             if !self.batch.push(WalRecordKind::Entry, &e.raw) {
                 return Err(too_large());
             }
@@ -982,13 +984,7 @@ impl<S: BlockStore> WalWriter<S> {
                     wal_last: info.last_index,
                     reset: job.reset.map(|r| r.0),
                     first: job.entries.first().map(|e| e.index),
-                    max_raft: job
-                        .entries
-                        .iter()
-                        .map(|e| e.index)
-                        .chain(job.reset.map(|r| r.0))
-                        .max()
-                        .unwrap_or(0),
+                    max_raft,
                 })
             }
             Err(e) if e.kind() == WalErrorKind::RingFull && !self.wal.is_poisoned() => {
