@@ -369,14 +369,16 @@ pub fn cri_tail(raw: &[u8], skip_first: bool) -> Vec<u8> {
     if lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
     }
-    if skip_first && !lines.is_empty() {
-        lines.remove(0);
-    }
-    let from = lines
+    let slice = if skip_first {
+        lines.get(1..).unwrap_or_default()
+    } else {
+        &lines
+    };
+    let from = slice
         .len()
         .saturating_sub(MAX_CONTAINER_TERMINATION_MESSAGE_LOG_LINES);
     let mut out: Vec<u8> = Vec::new();
-    for line in lines.get(from..).unwrap_or_default() {
+    for line in slice.get(from..).unwrap_or_default() {
         // Unparsable lines are skipped (upstream `ReadLogs` logs and continues).
         if let Some((full, payload)) = parse_cri_record(line) {
             out.extend_from_slice(payload);
