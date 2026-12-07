@@ -3567,6 +3567,53 @@ mod tests {
     /// staging directory. A propagating mount outside the volume root that
     /// is not a `hostPath` fails closed, and `stage_host_path` itself
     /// refuses any propagating mount.
+    /// KEP-4639 image volumes live in the kubelet's private image-volume
+    /// root INSIDE the pods directory
+    /// (`<volume root>/.image-volumes-root/<uid>/<name>`): strictly below
+    /// the runtime's `--volume-root`, so [`stage_mounts`] passes them
+    /// straight through — the pinned overlay is bound directly, with no
+    /// `rustkube-rt-staging` clone.
+    #[test]
+    fn image_volume_root_inside_pods_is_never_staged() {
+        use std::os::unix::fs::MetadataExt as _;
+        let base =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-imgvol-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let vroot = base.join("kubelet").join("pods");
+        let cfg = container_cfg();
+        let pod = pod_uid(&cfg.pod_uid).expect("pod uid");
+        let id = cid(&cfg.id).expect("container id");
+        let vol = vroot
+            .join(".image-volumes-root")
+            .join(pod.as_str())
+            .join("data");
+        std::fs::create_dir_all(&vol).expect("image volume dir");
+        let meta = std::fs::metadata(&vol).expect("stat");
+        let m = Mount {
+            host_path: vol.clone(),
+            root: Some(pin_dir(&vol)),
+            sub_path: String::new(),
+            container_path: "/data".to_owned(),
+            read_only: true,
+            atomic_writer: false,
+            kubelet_managed: false,
+            create_missing_sub_path: false,
+            is_host_path: false,
+            propagation: Default::default(),
+        };
+        assert!(!needs_staging(&m, &vroot));
+        let specs = stage_mounts(Some(vroot.as_path()), &pod, &id, std::slice::from_ref(&m))
+            .expect("passed through");
+        let [spec] = specs.as_slice() else {
+            panic!("one mount: {specs:?}");
+        };
+        assert_eq!(Path::new(&spec.source_root), vol);
+        assert!(spec.read_only && !spec.host_path);
+        assert_eq!(spec.root_identity, Some((meta.dev(), meta.ino())));
+        assert!(!pod_staging_dir(&vroot, &pod).exists(), "nothing staged");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     #[test]
     fn propagating_host_path_is_forwarded_unstaged() {
         use rk_mount::MountPropagation as P;

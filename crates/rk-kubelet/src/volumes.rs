@@ -2121,8 +2121,9 @@ pub struct HostVolumeManager {
     /// The kubelet image store (`rustkube-oci`) whose layers `image`
     /// volumes stack ([`Self::with_image_store_root`]).
     image_store_root: PathBuf,
-    /// `<root_dir>/`[`crate::image_volume::IMAGE_VOLUME_ROOT_DIR`]: the
-    /// private kubelet-level mount every image-volume overlay lives below.
+    /// `<pods_dir>/`[`crate::image_volume::IMAGE_VOLUME_ROOT_DIR`]: the
+    /// private kubelet-level mount every image-volume overlay lives below
+    /// (inside the runtime's `--volume-root`: bound unstaged).
     image_root: PathBuf,
     /// Serialises establishing [`Self::image_root`].
     image_root_lock: Mutex<()>,
@@ -2500,7 +2501,9 @@ impl HostVolumeManager {
             image_store_root: root_dir
                 .parent()
                 .map_or_else(|| root_dir.join("images"), |data| data.join("images")),
-            image_root: root_dir.join(crate::image_volume::IMAGE_VOLUME_ROOT_DIR),
+            image_root: root_dir
+                .join("pods")
+                .join(crate::image_volume::IMAGE_VOLUME_ROOT_DIR),
             image_root_lock: Mutex::new(()),
             memory_backed,
             locks: core::array::from_fn(|_| Mutex::new(StripeState::default())),
@@ -2601,6 +2604,14 @@ impl HostVolumeManager {
     fn volumes_dir(&self, pod_uid: &str) -> Result<PathBuf> {
         rk_projected::validate_volume_name(pod_uid)
             .map_err(|e| err(ErrorKind::Invalid, format!("pod uid {pod_uid:?}: {e}")))?;
+        // Dot entries of the pods directory are kubelet-internal
+        // (`.image-volumes-root`), never a pod.
+        if pod_uid.starts_with('.') {
+            return Err(err(
+                ErrorKind::Invalid,
+                format!("pod uid {pod_uid:?}: reserved name"),
+            ));
+        }
         Ok(self.pods_dir.join(pod_uid).join("volumes"))
     }
 
@@ -2821,7 +2832,11 @@ impl HostVolumeManager {
                             };
                             // No resolvable `..data` right after the write:
                             // nothing to reuse safely (rewritten next time).
-                            if let (Some((dev, ino)), Some(data)) = (dev_ino(&fd), data) {
+                            // Never for an image volume (it is never reused,
+                            // and teardown does not enumerate it there).
+                            if let (true, Some((dev, ino)), Some(data)) =
+                                (reusable, dev_ino(&fd), data)
+                            {
                                 state.written.insert(
                                     key,
                                     Written {
@@ -2976,7 +2991,12 @@ impl HostVolumeManager {
         };
         // Recorded image overlays are kept (the next setup adopts them);
         // a foreign mount there fails the release (after the rest of it).
-        let images = self.teardown_image_volumes(pod_uid, dirs.image_records.as_ref(), false);
+        let images = Self::teardown_image_volumes(
+            dirs.root.as_ref(),
+            pod_uid,
+            dirs.image_records.as_ref(),
+            false,
+        );
         let markers = KindMarkers {
             payload: dirs.payload.as_ref(),
             empty_dir: dirs.empty_dir.as_ref(),
@@ -3035,7 +3055,12 @@ impl HostVolumeManager {
         // Image volumes first, strictly: only the exact recorded overlays
         // are unmounted; any other mount fails the deletion BEFORE anything
         // else is touched, and the pod directory (with its records) is kept.
-        let images = match self.teardown_image_volumes(pod_uid, dirs.image_records.as_ref(), true) {
+        let images = match Self::teardown_image_volumes(
+            dirs.root.as_ref(),
+            pod_uid,
+            dirs.image_records.as_ref(),
+            true,
+        ) {
             Ok(n) => n,
             Err(e) => {
                 drop(state);
@@ -3101,14 +3126,32 @@ impl HostVolumeManager {
     /// The kubelet's private node-level image-volume root, established once
     /// (serialised) before the first overlay is attached
     /// ([`crate::image_volume::ensure_private_image_root`]).
-    fn private_image_root(&self) -> Result<std::fs::File> {
+    fn private_image_root(&self, pods: &std::fs::File) -> Result<std::fs::File> {
         let guard = self
             .image_root_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = crate::image_volume::ensure_private_image_root(&self.image_root);
+        let root = crate::image_volume::ensure_private_image_root(pods);
         drop(guard);
         root
+    }
+
+    /// [`Self::teardown_image_volumes`] without changing anything (under
+    /// the stripe): fails when any image-volume mount of the pod is not
+    /// exactly its recorded overlay.
+    fn verify_image_volumes(&self, pod_uid: &str) -> Result<()> {
+        self.volumes_dir(pod_uid)?;
+        let state = self.stripe(pod_uid);
+        let res = self.existing_pod_dirs(pod_uid).and_then(|dirs| {
+            Self::teardown_image_volumes(
+                dirs.root.as_ref(),
+                pod_uid,
+                dirs.image_records.as_ref(),
+                false,
+            )
+        });
+        drop(state);
+        res.map(|_| ())
     }
 
     /// The strict image-volume pass of a teardown (under the stripe, BEFORE
@@ -3120,28 +3163,26 @@ impl HostVolumeManager {
     /// pass without detaching it (never a generic unmount). On a clean pod
     /// deletion pass the pod's image-volume directory is removed. Returns
     /// the number of overlays unmounted.
+    ///
+    /// The root is opened beneath the pinned pods root `pods` exactly like
+    /// setup does ([`crate::image_volume::open_trusted_image_root`]:
+    /// `O_DIRECTORY | O_NOFOLLOW`, kubelet-owned): a symlinked root fails
+    /// every teardown closed — nothing outside it is ever enumerated or
+    /// removed.
     fn teardown_image_volumes(
-        &self,
+        pods: Option<&std::fs::File>,
         pod_uid: &str,
         records: Option<&std::fs::File>,
         detach: bool,
     ) -> Result<usize> {
-        use rk_mount::rustix::fs::{Mode, OFlags, RawDir, open};
-        use rk_mount::rustix::io::Errno;
-        let root = match open(
-            &self.image_root,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => std::fs::File::from(fd),
-            Err(e) if e == Errno::NOENT => return Ok(0),
-            Err(e) => {
-                return Err(err(
-                    ErrorKind::Volume,
-                    format!("open {}: {e}", self.image_root.display()),
-                ));
-            }
+        use rk_mount::rustix::fs::RawDir;
+        let Some(pods) = pods else {
+            return Ok(0);
         };
+        let Some(root) = crate::image_volume::open_trusted_image_root(pods)? else {
+            return Ok(0);
+        };
+        let root = std::fs::File::from(root);
         let Some(pod) = child_dir(&root, pod_uid, None)? else {
             return Ok(0);
         };
@@ -3263,7 +3304,7 @@ impl HostVolumeManager {
                     // `<image-volume root>/<uid>` (0700) on the private
                     // kubelet-level root mount.
                     Some(ensure_child_dir(
-                        &self.private_image_root()?,
+                        &self.private_image_root(&root)?,
                         pod_uid,
                         0o700,
                     )?),
@@ -3345,6 +3386,10 @@ impl VolumeManager for HostVolumeManager {
     }
 
     fn teardown(&self, pod_uid: &str) -> Result<()> {
+        // The strict image-volume ownership check first (nothing changed):
+        // a foreign image mount fails the deletion BEFORE the pod loses
+        // its CSI publications.
+        self.verify_image_volumes(pod_uid)?;
         // CSI publications first: the pod directory is only removed once
         // nothing is published for the pod any more.
         if let Some(CsiHost(host)) = &self.csi {
@@ -3410,8 +3455,12 @@ impl VolumeManager for HostVolumeManager {
                     format!("list pod volume dirs {}: {e}", self.pods_dir.display()),
                 )
             })?;
+            // `.image-volumes-root` (and any other dot entry) is never a
+            // pod UID: never an orphan candidate.
             if let Ok(name) = entry.file_name().into_string() {
-                out.push(name);
+                if !name.starts_with('.') {
+                    out.push(name);
+                }
             }
         }
         Ok(out)
@@ -3837,6 +3886,43 @@ mod token_tests {
 #[cfg(test)]
 mod lock_tests {
     use super::*;
+
+    /// A symlinked image-volume root is never followed: teardown opens it
+    /// `O_DIRECTORY | O_NOFOLLOW` beneath the pinned pods root exactly like
+    /// setup, so it fails closed — for pods that never had an image volume
+    /// too — and the symlink target is neither enumerated nor removed. The
+    /// root is never listed as a pod.
+    #[test]
+    fn teardown_refuses_a_symlinked_image_volume_root() {
+        let base =
+            std::env::temp_dir().join(format!("rk-kubelet-imgroot-ln-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&base).is_err();
+        let kubelet = base.join("kubelet");
+        let pods = kubelet.join("pods");
+        let target = base.join("elsewhere");
+        std::fs::create_dir_all(pods.join("pod-a")).expect("pod dir");
+        std::fs::create_dir_all(target.join("pod-a/volume")).expect("target");
+        std::fs::write(target.join("pod-a/volume/keep"), b"x").expect("keep");
+        std::os::unix::fs::symlink(
+            &target,
+            pods.join(crate::image_volume::IMAGE_VOLUME_ROOT_DIR),
+        )
+        .expect("symlink");
+        let mgr = HostVolumeManager::new(&kubelet, false);
+        assert!(mgr.teardown("pod-a").is_err(), "symlinked root refused");
+        assert!(
+            mgr.teardown("never-had-images").is_err(),
+            "refused for every pod"
+        );
+        assert_eq!(
+            std::fs::read(target.join("pod-a/volume/keep")).expect("untouched"),
+            b"x"
+        );
+        assert!(pods.join("pod-a").exists(), "the pod directory is kept");
+        assert_eq!(mgr.list_pods().expect("pods"), vec!["pod-a".to_owned()]);
+        assert!(mgr.teardown(".image-volumes-root").is_err(), "never a pod");
+        let _cleanup = std::fs::remove_dir_all(&base).is_err();
+    }
 
     #[test]
     fn volume_locks_are_per_pod_stripes_and_survive_concurrent_pods() {
