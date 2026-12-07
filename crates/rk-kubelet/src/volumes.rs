@@ -43,7 +43,7 @@ use crate::api::{
 };
 use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
 use crate::error::{Error, ErrorKind, Result, err};
-use crate::runtime::{Mount, VolumeHandle};
+use crate::runtime::{Mount, PrivateDir, VolumeHandle};
 
 /// What to materialise for one pod volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,6 +246,64 @@ pub trait VolumeManager: Send + Sync + 'static {
         _name: &str,
         _content: &[u8],
     ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        Ok(None)
+    }
+    /// Creates the **fresh, empty** termination-message file of one
+    /// container incarnation (upstream `makeMounts`), `<root>/pods/<pod_uid>/`
+    /// [`crate::termination::TERMINATION_LOG_DIR`]`/<file>`, mode `0666` so a
+    /// non-root container can write it through its bind mount, and returns
+    /// its host path and pinned handle — the exclusively creating descriptor
+    /// itself, whose `(st_dev, st_ino)` is recorded for
+    /// [`Self::read_termination_log`] (`None` = not supported: the container
+    /// gets no termination-message mount). The directory is kubelet-private
+    /// ([`PrivateDir`]). Any existing entry of that name (a stale file of a
+    /// crashed attempt, a planted symlink) is unlinked, never followed or
+    /// reused. Cleaned up by [`Self::teardown`].
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn create_termination_log(
+        &self,
+        _pod_uid: &str,
+        _file: &str,
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        Ok(None)
+    }
+    /// Reads at most the last `max` bytes of a file created by
+    /// [`Self::create_termination_log`] ([`crate::termination::read_tail_at`]:
+    /// no symlink is followed, only a regular file is read, and only while
+    /// the name still names the inode recorded at creation). `Ok(None)` when
+    /// it was never created.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn read_termination_log(
+        &self,
+        _pod_uid: &str,
+        _file: &str,
+        _max: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    /// Durably (atomically, kubelet-private, next to the incarnation's
+    /// termination-message file) records `record` — an encoded
+    /// [`crate::termination::SourceRecord`] — as where incarnation `file`
+    /// writes its termination message, before its container is created.
+    /// Removed by the next [`Self::create_termination_log`] of `file` and by
+    /// [`Self::teardown`]. The default persists nothing (a restarted kubelet
+    /// then reports the source unknown).
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn write_termination_source(&self, _pod_uid: &str, _file: &str, _record: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    /// The record of [`Self::write_termination_source`] (`Ok(None)` when
+    /// none was written).
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn read_termination_source(&self, _pod_uid: &str, _file: &str) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
     /// Unique volume names (`kubernetes.io/csi/<driver>^<handle>`) currently
@@ -2977,6 +3035,213 @@ impl VolumeManager for HostVolumeManager {
         let fd = pin_child(&pod_dir, name)?;
         Ok(Some((final_path, VolumeHandle::new(fd))))
     }
+
+    fn create_termination_log(
+        &self,
+        pod_uid: &str,
+        file: &str,
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        use rk_mount::rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, unlinkat};
+        use rk_mount::rustix::io::Errno;
+
+        check_termination_file(file)?;
+        let vol_err = |what: &str, e: &dyn core::fmt::Display| {
+            err(
+                ErrorKind::Volume,
+                format!("{what} termination-message file {pod_uid}/{file}: {e}"),
+            )
+        };
+        let Some(dir) = self.termination_log_dir(pod_uid, true)? else {
+            return Err(vol_err("open directory of", &"missing"));
+        };
+        let ident_name = format!("{file}{}", crate::termination::IDENT_SUFFIX);
+        let source_name = format!("{file}{}", crate::termination::SOURCE_SUFFIX);
+        // A stale file (an attempt that crashed before its container was
+        // created) or anything planted in its place is unlinked, never
+        // opened: the new incarnation always starts from an empty file (and
+        // without a stale source record).
+        for name in [file, ident_name.as_str(), source_name.as_str()] {
+            match unlinkat(&dir, name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(e) => return Err(vol_err("remove stale", &e)),
+            }
+        }
+        let fd = openat(
+            &dir,
+            file,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|e| vol_err("create", &e))?;
+        // `fchmod` on the fd: the umask can never narrow it and no path is
+        // re-resolved (upstream `Chmod(containerLogPath, 0666)`).
+        fchmod(
+            &fd,
+            Mode::from_raw_mode(crate::termination::TERMINATION_LOG_MODE),
+        )
+        .map_err(|e| vol_err("chmod", &e))?;
+        // The identity of the exclusively created inode, from its own fd:
+        // recorded (atomically, kubelet-private) so every later status read
+        // — also after a kubelet restart — reads exactly this inode.
+        let ident = crate::termination::ident_of(&fd).map_err(|e| vol_err("fstat", &e))?;
+        publish_private_record(
+            &dir,
+            &ident_name,
+            crate::termination::encode_ident(ident).as_bytes(),
+        )
+        .map_err(|e| vol_err("write identity record of", &e))?;
+        // The creating descriptor itself is the pin: no reopen by path.
+        Ok(Some((dir.path().join(file), VolumeHandle::new(fd))))
+    }
+
+    fn read_termination_log(
+        &self,
+        pod_uid: &str,
+        file: &str,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        use rk_mount::rustix::fs::{AtFlags, statat};
+        use rk_mount::rustix::io::Errno;
+
+        check_termination_file(file)?;
+        let vol_err = |what: &str, e: &dyn core::fmt::Display| {
+            err(
+                ErrorKind::Volume,
+                format!("{what} termination-message file {pod_uid}/{file}: {e}"),
+            )
+        };
+        let Some(dir) = self.termination_log_dir(pod_uid, false)? else {
+            return Ok(None);
+        };
+        let ident_name = format!("{file}{}", crate::termination::IDENT_SUFFIX);
+        let ident = crate::termination::read_tail_at(&dir, &ident_name, 64, None)
+            .map_err(|e| vol_err("read identity record of", &e))?;
+        let Some(raw) = ident else {
+            // No record: only a file that was never created is acceptable.
+            return match statat(&dir, file, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => Ok(None),
+                Ok(_) => Err(vol_err("unverifiable (no identity record)", &"refused")),
+                Err(e) => Err(vol_err("stat", &e)),
+            };
+        };
+        let Some(want) = crate::termination::parse_ident(&raw) else {
+            return Err(vol_err("malformed identity record of", &"refused"));
+        };
+        crate::termination::read_tail_at(&dir, file, max, Some(want))
+            .map_err(|e| vol_err("read", &e))
+    }
+
+    fn write_termination_source(&self, pod_uid: &str, file: &str, record: &[u8]) -> Result<()> {
+        check_termination_file(file)?;
+        let Some(dir) = self.termination_log_dir(pod_uid, true)? else {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("termination-message directory of {pod_uid} is missing"),
+            ));
+        };
+        let name = format!("{file}{}", crate::termination::SOURCE_SUFFIX);
+        publish_private_record(&dir, &name, record).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("record termination-message source {pod_uid}/{file}: {e}"),
+            )
+        })
+    }
+
+    fn read_termination_source(&self, pod_uid: &str, file: &str) -> Result<Option<Vec<u8>>> {
+        check_termination_file(file)?;
+        let Some(dir) = self.termination_log_dir(pod_uid, false)? else {
+            return Ok(None);
+        };
+        let name = format!("{file}{}", crate::termination::SOURCE_SUFFIX);
+        crate::termination::read_tail_at(&dir, &name, 64 * 1024, None).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("read termination-message source {pod_uid}/{file}: {e}"),
+            )
+        })
+    }
+}
+
+/// Refuses a termination-message file name [`crate::termination::file_name`]
+/// cannot produce (never a path, never a record name).
+fn check_termination_file(file: &str) -> Result<()> {
+    if crate::termination::is_file_name(file) {
+        Ok(())
+    } else {
+        Err(err(
+            ErrorKind::Volume,
+            format!("invalid termination-message file {file:?}"),
+        ))
+    }
+}
+
+/// Atomically and durably publishes `data` as `name` in the kubelet-private
+/// `dir`: an exclusively created temporary (any stale one unlinked, never
+/// followed), `fsync`ed, then `renameat` over `name`, then the directory
+/// itself `fsync`ed (through a readable descriptor of `"."` relative to its
+/// pinned fd: no path lookup) — a reader, also after a crash or power
+/// loss, sees the previous record or the complete new one, never a torn
+/// write or a lost rename.
+fn publish_private_record(dir: &PrivateDir, name: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    use rk_mount::rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, unlinkat};
+    use rk_mount::rustix::io::Errno;
+
+    let tmp_name = format!(".{name}.tmp");
+    match unlinkat(dir, tmp_name.as_str(), AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let tmp = openat(
+        dir,
+        tmp_name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    let mut tmp = std::fs::File::from(tmp);
+    tmp.write_all(data)?;
+    tmp.sync_all()?;
+    renameat(dir, tmp_name.as_str(), dir, name)?;
+    let rd = openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    fsync(&rd)?;
+    Ok(())
+}
+
+impl HostVolumeManager {
+    /// Opens (creating when `create`) `<pods>/<pod_uid>/`
+    /// [`crate::termination::TERMINATION_LOG_DIR`] as a kubelet-private
+    /// directory ([`PrivateDir::open_root`]): the whole walk from `/` is
+    /// proven symlink-free and owned by root / the kubelet, and the directory
+    /// itself is the kubelet's `0700` before anything is created, unlinked
+    /// or read in it. `Ok(None)` when it does not exist (and not `create`).
+    fn termination_log_dir(&self, pod_uid: &str, create: bool) -> Result<Option<PrivateDir>> {
+        if !crate::runtime::is_component(pod_uid) {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("invalid pod uid {pod_uid:?}"),
+            ));
+        }
+        let pod_dir = self.pods_dir.join(pod_uid);
+        if create {
+            std::fs::create_dir_all(&pod_dir).map_err(|e| {
+                err(
+                    ErrorKind::Volume,
+                    format!("mkdir {}: {e}", pod_dir.display()),
+                )
+            })?;
+        }
+        PrivateDir::open_root(
+            &pod_dir.join(crate::termination::TERMINATION_LOG_DIR),
+            create,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -3605,6 +3870,116 @@ mod managed_tests {
         );
         mgr.teardown("pod-m").expect("teardown");
         let _cleanup = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    /// Termination-message files: created exclusively `0666` in a
+    /// kubelet-private `0700` directory, pinned by the creating fd, and read
+    /// back only while the name still names that very inode.
+    #[test]
+    fn termination_log_files_keep_their_created_identity() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("rk-kubelet-term-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let mgr = HostVolumeManager::new(&root, false);
+        let max = crate::termination::MAX_CONTAINER_TERMINATION_MESSAGE_LENGTH;
+        assert_eq!(
+            mgr.read_termination_log("pod-t", "app.0", max)
+                .expect("none"),
+            None
+        );
+        let (path, handle) = mgr
+            .create_termination_log("pod-t", "app.0")
+            .expect("create")
+            .expect("supported");
+        let dir = root.join("pods").join("pod-t").join("termination-log");
+        assert_eq!(path, dir.join("app.0"));
+        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o7777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o666);
+        assert_eq!(
+            crate::termination::ident_of(&handle).expect("ident"),
+            crate::termination::ident_of(&std::fs::File::open(&path).expect("open"))
+                .expect("ident")
+        );
+        assert_eq!(
+            mgr.read_termination_log("pod-t", "app.0", max)
+                .expect("empty"),
+            Some(Vec::new())
+        );
+        std::fs::write(&path, b"OK").expect("container writes");
+        assert_eq!(
+            mgr.read_termination_log("pod-t", "app.0", max)
+                .expect("read")
+                .as_deref(),
+            Some(&b"OK"[..])
+        );
+        // A replacement inode at the same name is refused, as is a symlink.
+        std::fs::remove_file(&path).expect("unlink");
+        std::fs::write(&path, b"planted").expect("plant");
+        assert!(mgr.read_termination_log("pod-t", "app.0", max).is_err());
+        std::fs::remove_file(&path).expect("unlink");
+        std::os::unix::fs::symlink("/etc/hostname", &path).expect("symlink");
+        assert!(mgr.read_termination_log("pod-t", "app.0", max).is_err());
+        // A file without an identity record is unverifiable.
+        std::fs::remove_file(&path).expect("unlink");
+        std::fs::write(dir.join("app.1"), b"x").expect("plant");
+        assert!(mgr.read_termination_log("pod-t", "app.1", max).is_err());
+        // A fresh attempt replaces whatever is at its name.
+        mgr.create_termination_log("pod-t", "app.1")
+            .expect("recreate");
+        assert_eq!(
+            mgr.read_termination_log("pod-t", "app.1", max)
+                .expect("fresh"),
+            Some(Vec::new())
+        );
+        // An incarnation's source record round-trips and is dropped by the
+        // next creation of its file.
+        assert_eq!(
+            mgr.read_termination_source("pod-t", "app.1").expect("none"),
+            None
+        );
+        mgr.write_termination_source("pod-t", "app.1", b"rec")
+            .expect("record");
+        assert_eq!(
+            mgr.read_termination_source("pod-t", "app.1")
+                .expect("rec")
+                .as_deref(),
+            Some(&b"rec"[..])
+        );
+        mgr.create_termination_log("pod-t", "app.1")
+            .expect("recreate");
+        assert_eq!(
+            mgr.read_termination_source("pod-t", "app.1")
+                .expect("dropped"),
+            None
+        );
+        for bad in ["../x.0", "app", "app.0.ident", "app.0.source", "app.0/x"] {
+            assert!(
+                mgr.write_termination_source("pod-t", bad, b"r").is_err(),
+                "{bad}"
+            );
+            assert!(mgr.read_termination_source("pod-t", bad).is_err(), "{bad}");
+            assert!(mgr.create_termination_log("pod-t", bad).is_err(), "{bad}");
+            assert!(
+                mgr.read_termination_log("pod-t", bad, max).is_err(),
+                "{bad}"
+            );
+        }
+        // A symlinked termination-log directory is refused.
+        std::fs::create_dir_all(root.join("elsewhere")).expect("mkdir");
+        std::fs::create_dir_all(root.join("pods").join("pod-s")).expect("mkdir");
+        std::os::unix::fs::symlink(
+            root.join("elsewhere"),
+            root.join("pods").join("pod-s").join("termination-log"),
+        )
+        .expect("symlink");
+        assert!(mgr.create_termination_log("pod-s", "app.0").is_err());
+        assert!(!root.join("elsewhere").join("app.0").exists());
+        drop(handle);
+        mgr.teardown("pod-t").expect("teardown");
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(&root).ok();
     }
 }
 

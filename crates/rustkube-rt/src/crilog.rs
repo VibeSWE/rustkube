@@ -182,14 +182,21 @@ impl LineSplitter {
         }
     }
 
-    /// EOF: flushes an unterminated tail as a full record (an empty `F` record closes
-    /// a line whose last bytes were already flushed as `P`).
+    /// EOF: flushes an unterminated tail as a **partial** (`P`) record, like
+    /// containerd's CRI logger (`redirectLogs`: "readLine only returns error when
+    /// the message doesn't end with a newline, in that case it should be treated
+    /// as a partial line"). The output never ended with `\n`, so no `F` record
+    /// (which a CRI reader expands to `content + "\n"`) may claim it did: the
+    /// kubelet's `FallbackToLogsOnError` termination message of
+    /// `echo -n DONE; false` must be `DONE`, not `DONE\n`. A line whose last
+    /// bytes were already flushed as `P` likewise stays partial (nothing more is
+    /// written).
     pub fn finish(&mut self, out: &mut Vec<u8>, ts: SystemTime, stream: StreamKind) {
-        if !self.partial.is_empty() || self.open_partial {
-            push_cri_line(out, ts, stream, true, &self.partial);
+        if !self.partial.is_empty() {
+            push_cri_line(out, ts, stream, false, &self.partial);
             self.partial.clear();
-            self.open_partial = false;
         }
+        self.open_partial = false;
         self.partial.shrink_to(0);
     }
 
@@ -619,9 +626,33 @@ mod tests {
         );
         out.clear();
         s.finish(&mut out, UNIX_EPOCH, StreamKind::Stderr);
+        // An unterminated EOF tail is a `P` record (containerd semantics).
         assert_eq!(
             parse_cri_line(&out[..out.len() - 1]).unwrap(),
-            (StreamKind::Stderr, true, &b"cc"[..])
+            (StreamKind::Stderr, false, &b"cc"[..])
+        );
+        // A line already flushed as `P` gets no fabricated closing `F`.
+        out.clear();
+        s.feed(&mut out, UNIX_EPOCH, StreamKind::Stderr, &big);
+        out.clear();
+        s.feed(&mut out, UNIX_EPOCH, StreamKind::Stderr, b"\n");
+        assert_eq!(
+            parse_cri_line(&out[..out.len() - 1]).unwrap(),
+            (StreamKind::Stderr, true, &b"aaaaaaaaaa"[..])
+        );
+        out.clear();
+        s.feed(
+            &mut out,
+            UNIX_EPOCH,
+            StreamKind::Stderr,
+            &big[..MAX_PARTIAL],
+        );
+        assert_eq!(s.pending(), 0);
+        out.clear();
+        s.finish(&mut out, UNIX_EPOCH, StreamKind::Stderr);
+        assert!(
+            out.is_empty(),
+            "no closing record for an already-flushed partial"
         );
     }
 
@@ -944,12 +975,9 @@ mod tests {
                     cur.clear();
                 }
             }
-            prop_assert!(cur.is_empty());
-            let mut expect = data.clone();
-            if !expect.is_empty() && expect.last() != Some(&b'\n') {
-                expect.push(b'\n');
-            }
-            prop_assert_eq!(rebuilt, expect);
+            // A trailing unterminated tail stays partial: byte-exact round trip.
+            rebuilt.extend_from_slice(&cur);
+            prop_assert_eq!(rebuilt, data);
         }
     }
 }

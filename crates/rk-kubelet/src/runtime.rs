@@ -57,6 +57,13 @@ pub struct SandboxConfig {
     /// `None` = the host user namespace (or CRI-only multi-range mapping in
     /// [`Self::user_namespace`]).
     pub user_ns: Option<UserNsMapping>,
+    /// `securityContext.sysctls` admitted by the kubelet
+    /// ([`crate::sysctl::admit`]): normalized dotted names and values, in
+    /// spec order. A backend writes them inside the sandbox's **own** IPC /
+    /// network namespaces before [`PodRuntime::create_sandbox`] returns, and
+    /// fails the sandbox (fail closed) when it cannot — never by writing
+    /// the node's namespaces.
+    pub sysctls: Vec<(String, String)>,
 }
 
 /// One pod's user-namespace ID mapping: container IDs `0..length` map to

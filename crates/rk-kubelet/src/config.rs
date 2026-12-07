@@ -171,6 +171,10 @@ pub struct KubeletConfig {
     pub checkpoints: Option<std::sync::Arc<crate::checkpoint::CheckpointDir>>,
     /// Node-pressure eviction thresholds and timing.
     pub eviction: crate::eviction::EvictionConfig,
+    /// `--allowed-unsafe-sysctls`: patterns (exact names, or prefixes ending
+    /// in `*`) of **namespaced** sysctls pods may set beyond
+    /// [`crate::sysctl::SAFE_SYSCTLS`] (default: none).
+    pub allowed_unsafe_sysctls: Vec<String>,
 }
 
 impl KubeletConfig {
@@ -216,6 +220,7 @@ impl KubeletConfig {
             kubernetes_service_port: None,
             checkpoints: None,
             eviction: crate::eviction::EvictionConfig::default(),
+            allowed_unsafe_sysctls: Vec::new(),
         }
     }
 

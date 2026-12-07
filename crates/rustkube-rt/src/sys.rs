@@ -6,6 +6,8 @@
 //! * `ioctl(pidfd, PIDFD_GET_INFO, &mut pidfd_info)` (Linux 6.13+, `PIDFD_INFO_EXIT`
 //!   since 6.15) — rustix has no typed wrapper, and `rustix::ioctl::ioctl` is `unsafe`
 //!   because the caller vouches for the opcode/struct pairing.
+//! * `ioctl(nsfd, NS_GET_USERNS)` — the owning user namespace of a namespace fd
+//!   ([`ns_get_userns`]); same reason (no typed rustix wrapper, `ioctl` is `unsafe`).
 //! * `unshare(2)` — `rustix::thread::unshare` is deprecated in favour of
 //!   `unshare_unsafe`, because `CLONE_FILES` can strand fds created by other threads.
 //! * [`spawn_forked`] — `CommandExt::pre_exec`: `rustkube-launch exec` `fork`s
@@ -698,9 +700,81 @@ fn mount_setattr_raw(
     }
 }
 
+/// `NSIO` (`include/uapi/linux/nsfs.h`).
+const NSIO: u8 = 0xb7;
+/// `NS_GET_USERNS = _IO(NSIO, 0x1)`.
+const NS_GET_USERNS: rustix::ioctl::Opcode = opcode::none(NSIO, 0x1);
+/// The raw `NS_GET_USERNS` request number (pinned by a `const` assert).
+#[allow(clippy::cast_lossless, clippy::unnecessary_cast)]
+pub const NS_GET_USERNS_OPCODE: u64 = NS_GET_USERNS as u64;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const _: () = assert!(NS_GET_USERNS_OPCODE == 0xb701);
+
+/// `ioctl(ns_fd, NS_GET_USERNS)`: no argument, a new fd as return value.
+struct NsGetUserns;
+
+// SAFETY: `NS_GET_USERNS` (`_IO(0xb7, 1)`) takes no argument (the null
+// pointer is ignored) and touches no userspace memory; on success its return
+// value is a fresh `O_CLOEXEC` descriptor of the owning user namespace that
+// nothing else owns.
+unsafe impl rustix::ioctl::Ioctl for NsGetUserns {
+    type Output = std::os::fd::OwnedFd;
+    const IS_MUTATING: bool = false;
+
+    fn opcode(&self) -> rustix::ioctl::Opcode {
+        NS_GET_USERNS
+    }
+
+    fn as_ptr(&mut self) -> *mut core::ffi::c_void {
+        core::ptr::null_mut()
+    }
+
+    unsafe fn output_from_ptr(
+        out: rustix::ioctl::IoctlOutput,
+        _: *mut core::ffi::c_void,
+    ) -> rustix::io::Result<Self::Output> {
+        use std::os::fd::FromRawFd as _;
+        // SAFETY: `out` is the return value of a successful `NS_GET_USERNS`:
+        // a newly allocated descriptor this call exclusively owns.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(out) })
+    }
+}
+
+/// The user namespace owning the namespace `ns` (an nsfs fd such as an
+/// `ipc` / `net` pin): `ioctl(ns, NS_GET_USERNS)`.
+///
+/// # Errors
+/// `ENOTTY` / `EINVAL` for a descriptor that is not a namespace, `EPERM`
+/// when the owner is outside the caller's user namespace.
+pub fn ns_get_userns<Fd: AsFd>(ns: Fd) -> io::Result<std::os::fd::OwnedFd> {
+    loop {
+        // SAFETY: see `impl Ioctl for NsGetUserns`; `ns` is a live borrowed fd.
+        match unsafe { ioctl(ns.as_fd(), NsGetUserns) } {
+            Ok(fd) => return Ok(fd),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ns_get_userns_returns_the_owner_of_our_namespaces() {
+        let ident = |fd: std::os::fd::BorrowedFd<'_>| {
+            let st = rustix::fs::fstat(fd).unwrap();
+            (st.st_dev, st.st_ino)
+        };
+        let ipc = std::fs::File::open("/proc/thread-self/ns/ipc").unwrap();
+        let user = std::fs::File::open("/proc/thread-self/ns/user").unwrap();
+        let owner = ns_get_userns(&ipc).unwrap();
+        assert_eq!(ident(owner.as_fd()), ident(user.as_fd()));
+        // Not a namespace descriptor: refused, never misread.
+        let plain = std::fs::File::open("/proc/self/status").unwrap();
+        assert!(ns_get_userns(&plain).is_err());
+    }
 
     #[test]
     fn thread_count_reads_proc() {

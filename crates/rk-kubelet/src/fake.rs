@@ -52,7 +52,7 @@ use crate::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, ImageAccess,
     ImageRef, ImageService, LeakedRootfsInventory, NetworkAttachment, PodIps, PodNetwork,
     PodRuntime, RegistryAuth, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo,
-    TeardownHold, fnv1a64, parse_attempt,
+    TeardownHold, VolumeHandle, fnv1a64, parse_attempt,
 };
 use crate::volumes::{PodVolumes, VolumeKind, VolumeManager, VolumePlan};
 
@@ -148,6 +148,7 @@ impl FakeKind for v1::Node {
 impl FakeKind for v1::Event {}
 impl FakeKind for v1::ConfigMap {}
 impl FakeKind for v1::Secret {}
+impl FakeKind for v1::Service {}
 impl FakeKind for v1::PersistentVolumeClaim {
     fn copy_status_from(&mut self, other: &Self) -> bool {
         self.status = other.status.clone();
@@ -562,6 +563,7 @@ macro_rules! dispatch {
             "events" => $f::<v1::Event>($($arg),*),
             "configmaps" => $f::<v1::ConfigMap>($($arg),*),
             "secrets" => $f::<v1::Secret>($($arg),*),
+            "services" => $f::<v1::Service>($($arg),*),
             "persistentvolumeclaims" => $f::<v1::PersistentVolumeClaim>($($arg),*),
             "persistentvolumes" => $f::<v1::PersistentVolume>($($arg),*),
             "leases" => $f::<Lease>($($arg),*),
@@ -3096,6 +3098,18 @@ pub struct FakeVolumes {
     /// The trusted memory `emptyDir` names each release received (latest
     /// per pod UID).
     memory_release_trusted: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    /// Termination-message files `(pod_uid, file)` → contents (what the
+    /// container "wrote").
+    termination_logs: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    /// [`VolumeManager::write_termination_source`] records (they survive a
+    /// simulated kubelet restart, like the host manager's files).
+    termination_sources: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    /// [`Self::with_termination_log_mounts`]: hand out a (synthetic) pinned
+    /// handle so the container config carries the termination-message mount.
+    termination_log_mounts: Mutex<bool>,
+    /// [`Self::with_pinned_host_paths`]: `hostPath` volumes get a real
+    /// pinned `O_PATH` handle on their (existing) host path.
+    pin_host_paths: Mutex<bool>,
 }
 
 impl FakeVolumes {
@@ -3124,6 +3138,31 @@ impl FakeVolumes {
     #[must_use]
     pub fn memory_release_trusted(&self, pod_uid: &str) -> Option<BTreeSet<String>> {
         lock(&self.memory_release_trusted).get(pod_uid).cloned()
+    }
+
+    /// Termination-message files created so far (`(pod_uid, file)`, sorted).
+    #[must_use]
+    pub fn termination_logs(&self) -> Vec<(String, String)> {
+        lock(&self.termination_logs).keys().cloned().collect()
+    }
+
+    /// Simulates the container writing `data` to its termination-message
+    /// file `file` (see [`crate::termination::file_name`]).
+    pub fn write_termination_log(&self, pod_uid: &str, file: &str, data: &[u8]) {
+        lock(&self.termination_logs).insert((pod_uid.to_owned(), file.to_owned()), data.to_vec());
+    }
+
+    /// Makes [`VolumeManager::create_termination_log`] return a host path
+    /// with a synthetic pinned handle (`/dev/null`), so container configs
+    /// carry the termination-message bind mount.
+    pub fn with_termination_log_mounts(&self) {
+        *lock(&self.termination_log_mounts) = true;
+    }
+
+    /// Makes `setup` pin every existing `hostPath` volume root (`O_PATH`),
+    /// like the host manager, so mounts of it resolve real host files.
+    pub fn with_pinned_host_paths(&self) {
+        *lock(&self.pin_host_paths) = true;
     }
 
     /// Fails the next `n` setups.
@@ -3181,8 +3220,24 @@ impl VolumeManager for FakeVolumes {
         }
         lock(&self.active).insert(pod_uid.to_owned(), plans.to_vec());
         *lock(&self.setups).entry(pod_uid.to_owned()).or_insert(0) += 1;
+        let mut handles = BTreeMap::new();
+        if *lock(&self.pin_host_paths) {
+            use rk_mount::rustix::fs::{CWD, Mode, OFlags, openat};
+            for p in plans {
+                if let crate::volumes::VolumeKind::HostPath { path, .. } = &p.kind {
+                    if let Ok(fd) = openat(
+                        CWD,
+                        path.as_str(),
+                        OFlags::PATH | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        handles.insert(p.name.clone(), VolumeHandle::new(fd));
+                    }
+                }
+            }
+        }
         Ok(PodVolumes {
-            handles: BTreeMap::new(),
+            handles,
             managed: plans
                 .iter()
                 .filter(|p| p.kubelet_managed())
@@ -3257,6 +3312,54 @@ impl VolumeManager for FakeVolumes {
         lock(&self.memory_release_trusted)
             .insert(pod_uid.to_owned(), trusted_memory_empty_dirs.clone());
         Ok(n)
+    }
+
+    fn create_termination_log(
+        &self,
+        pod_uid: &str,
+        file: &str,
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        lock(&self.termination_logs).insert((pod_uid.to_owned(), file.to_owned()), Vec::new());
+        lock(&self.termination_sources).remove(&(pod_uid.to_owned(), file.to_owned()));
+        if !*lock(&self.termination_log_mounts) {
+            return Ok(None);
+        }
+        let fd = std::fs::File::open("/dev/null")
+            .map_err(|e| err(ErrorKind::Volume, format!("open /dev/null: {e}")))?;
+        Ok(Some((
+            PathBuf::from(format!(
+                "/fake/pods/{pod_uid}/{}/{file}",
+                crate::termination::TERMINATION_LOG_DIR
+            )),
+            VolumeHandle::new(fd.into()),
+        )))
+    }
+
+    fn read_termination_log(
+        &self,
+        pod_uid: &str,
+        file: &str,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(lock(&self.termination_logs)
+            .get(&(pod_uid.to_owned(), file.to_owned()))
+            .map(|d| {
+                d.get(d.len().saturating_sub(max)..)
+                    .unwrap_or_default()
+                    .to_vec()
+            }))
+    }
+
+    fn write_termination_source(&self, pod_uid: &str, file: &str, record: &[u8]) -> Result<()> {
+        lock(&self.termination_sources)
+            .insert((pod_uid.to_owned(), file.to_owned()), record.to_vec());
+        Ok(())
+    }
+
+    fn read_termination_source(&self, pod_uid: &str, file: &str) -> Result<Option<Vec<u8>>> {
+        Ok(lock(&self.termination_sources)
+            .get(&(pod_uid.to_owned(), file.to_owned()))
+            .cloned())
     }
 
     fn volumes_in_use(&self) -> Vec<String> {

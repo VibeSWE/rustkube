@@ -15,6 +15,7 @@ mod harness;
 mod advanced;
 
 mod containers;
+mod kubelet_status;
 mod lifecycle;
 mod network;
 mod node_lease;

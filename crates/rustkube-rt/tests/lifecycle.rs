@@ -81,7 +81,8 @@ fn lifecycle_exit_codes_logs_stop_exec() {
         .collect();
     assert!(recs.iter().any(|(_, full, m)| *full && *m == b"hello"));
     assert!(recs.iter().any(|(_, full, m)| *full && *m == b"oops"));
-    assert!(recs.iter().any(|(_, full, m)| *full && *m == b"tail"));
+    // The unterminated tail is a partial record (containerd CRI semantics).
+    assert!(recs.iter().any(|(_, full, m)| !*full && *m == b"tail"));
     let mode = std::fs::metadata(&st.log_path)
         .unwrap()
         .permissions()

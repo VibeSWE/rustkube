@@ -172,6 +172,9 @@ pub struct LinuxPodSandboxConfig {
     pub cgroup_parent: String,
     #[prost(message, optional, tag = "2")]
     pub security_context: Option<LinuxSandboxSecurityContext>,
+    /// Pod `securityContext.sysctls` the runtime applies in the sandbox.
+    #[prost(btree_map = "string, string", tag = "3")]
+    pub sysctls: BTreeMap<String, String>,
 }
 
 /// `PodSandboxConfig`.

@@ -69,6 +69,8 @@ pub mod probes;
 pub mod router;
 pub mod runtime;
 pub mod status;
+pub mod sysctl;
+pub mod termination;
 pub(crate) mod termination_order;
 pub mod userns;
 pub mod volumes;
