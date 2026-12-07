@@ -3182,6 +3182,11 @@ impl HostVolumeManager {
         let Some(root) = crate::image_volume::open_trusted_image_root(pods)? else {
             return Ok(0);
         };
+        // A mounted root must be the kubelet's own self-bind BEFORE an
+        // absent `<uid>` below it is trusted (a foreign mount covering the
+        // root fails the pass — before CSI unpublish and before the pod
+        // directory and its records are removed).
+        crate::image_volume::verify_image_root(pods, &root)?;
         let root = std::fs::File::from(root);
         // `RESOLVE_NO_XDEV`: a mount covering `<root>/<uid>` (even an empty
         // one) fails the pass — and so the pre-CSI verify-only pass —

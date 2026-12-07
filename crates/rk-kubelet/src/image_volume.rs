@@ -316,6 +316,8 @@ pub struct MountInfo<'a> {
     /// `major:minor` of the filesystem (field 3).
     pub dev: &'a str,
     /// Root of the mount within its filesystem (field 4), octal-escaped.
+    /// Opaque here: usually a path, but e.g. `nsfs` rows print
+    /// `net:[4026531833]`; path checks belong to the caller.
     pub root: &'a str,
     /// Mount point (field 5), octal-escaped as the kernel prints it
     /// ([`escape_mountinfo_path`]).
@@ -337,7 +339,7 @@ impl<'a> MountInfo<'a> {
         let id = fields.next()?.parse().ok()?;
         let parent = fields.next()?.parse().ok()?;
         let dev = fields.next().filter(|d| d.contains(':'))?;
-        let root = fields.next().filter(|r| r.starts_with('/'))?;
+        let root = fields.next().filter(|r| !r.is_empty())?;
         let mountpoint = fields.next().filter(|m| m.starts_with('/'))?;
         let mount_opts = fields.next()?;
         let shared = fields.any(|f| f.starts_with("shared:"));
@@ -1247,6 +1249,11 @@ fn verify_root_bind(pods: &std::fs::File, dir: BorrowedFd<'_>) -> Result<(u64, b
     let Some(below) = below else {
         return Err(foreign("the pods root is not below its own mount point"));
     };
+    // Only these two mounts' roots must be paths (`MountInfo::root` is
+    // opaque in general).
+    if !parent.root.starts_with('/') || !me.root.starts_with('/') {
+        return Err(foreign("a non-path mount root"));
+    }
     let base = if parent.root == "/" { "" } else { parent.root };
     let want_root = format!("{base}{below}/{IMAGE_VOLUME_ROOT_DIR}");
     let want_point = format!("{pods_at}/{IMAGE_VOLUME_ROOT_DIR}");
@@ -1259,6 +1266,22 @@ fn verify_root_bind(pods: &std::fs::File, dir: BorrowedFd<'_>) -> Result<(u64, b
         return Err(foreign("another mount"));
     }
     Ok((id, me.shared))
+}
+
+/// Teardown's check of the image-volume root `root` (as opened by
+/// [`open_trusted_image_root`]): when it is a mount root it must be exactly
+/// the kubelet's self-bind (`verify_root_bind`; whatever its propagation —
+/// nothing is changed). A foreign mount covering the root (even a
+/// kubelet-owned `0700`/`0750` tmpfs) fails the pass BEFORE anything below
+/// it — an absent `<uid>` included — is trusted.
+///
+/// # Errors
+/// [`ErrorKind::Volume`].
+pub fn verify_image_root(pods: &std::fs::File, root: &OwnedFd) -> Result<()> {
+    if rk_mount::is_mount_root(pods, root).map_err(|e| root_err("mount-root check", &e))? {
+        verify_root_bind(pods, root.as_fd())?;
+    }
+    Ok(())
 }
 
 /// Opens (creating it `0700`) the kubelet's image-volume root beneath the
@@ -1861,6 +1884,15 @@ mod tests {
         assert!(!ovl.shared && ovl.read_only() && ovl.fs_type == "overlay");
         let slave = MountInfo::parse("7 1 0:5 / /x rw master:3 - tmpfs tmpfs rw").expect("parse");
         assert!(!slave.shared, "a pure slave never propagates out");
+        // Real CNI hosts: `nsfs` rows carry a non-path root.
+        let nsfs = MountInfo::parse(
+            "600 28 0:4 net:[4026531833] /run/netns/cni-1 rw shared:300 - nsfs nsfs rw",
+        )
+        .expect("nsfs row");
+        assert_eq!(
+            (nsfs.root, nsfs.mountpoint, nsfs.fs_type),
+            ("net:[4026531833]", "/run/netns/cni-1", "nsfs")
+        );
         let spaced = MountInfo::parse("8 7 0:6 / /a\\040b\\134c rw - tmpfs t rw").expect("parse");
         assert_eq!(spaced.mountpoint, escape_mountinfo_path("/a b\\c"));
         assert_eq!(escape_mountinfo_path("/x\ty\nz"), "/x\\011y\\012z");
@@ -1869,7 +1901,7 @@ mod tests {
             "x 1 0:5 / /x rw - tmpfs t rw",
             "7 1 0:5 / /x rw tmpfs t rw",
             "7 1 0:5 / /x rw - ",
-            "7 1 0:5 x /x rw - tmpfs t rw",
+            "7 1 0:5  /x rw - tmpfs t rw",
             "7 1 05 / /x rw - tmpfs t rw",
         ] {
             assert_eq!(MountInfo::parse(bad), None, "{bad:?}");
@@ -2147,6 +2179,20 @@ mod privileged_tests {
         rustix::mount::mount_change(image_root, MountPropagationFlags::PRIVATE).expect("private");
         assert!(mgr.setup(uid, plans).is_err(), "private foreign root mount");
         assert_eq!(mode_of(image_root), 0o750, "mode untouched");
+        // Teardown (the pre-CSI verify-only pass and the deletion pass)
+        // never trusts an absent `<uid>` below a foreign root mount: the
+        // kubelet-owned `0750` tmpfs fails it and the pod directory and
+        // its records are kept.
+        let pod_dir = image_root.with_file_name(uid);
+        assert!(
+            !image_root.join(uid).exists(),
+            "<uid> is absent below the cover"
+        );
+        assert!(mgr.teardown(uid).is_err(), "covered root: teardown refused");
+        assert!(
+            pod_dir.join(IMAGE_VOLUME_RECORDS_DIR).is_dir(),
+            "the pod directory and its records are kept"
+        );
         assert_eq!(mounts_at(image_root), 1, "nothing bound over it");
         rustix::mount::unmount(image_root, UnmountFlags::empty()).expect("drop foreign");
         // Same filesystem, same parent mount, but another directory.
