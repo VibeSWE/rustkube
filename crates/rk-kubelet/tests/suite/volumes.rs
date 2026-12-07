@@ -1144,6 +1144,7 @@ fn claim_source_adopts_rancher_local_path_hostpath_and_local_pvs() {
             )]));
         }
         pv.spec.storage_class_name = class.to_owned();
+        pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
         pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
         if let Some(hp) = host_path {
             pv.spec.persistent_volume_source.host_path = Some(Box::new(v1::HostPathVolumeSource {
@@ -1225,6 +1226,7 @@ fn claim_source_adopts_rancher_local_path_hostpath_and_local_pvs() {
     // annotation is `"true"`.
     let mut csi_pv = v1::PersistentVolume::default();
     csi_pv.metadata.name = "pvc-csi-stale".to_owned();
+    csi_pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
     csi_pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
         driver: "local.csi.rustkube.io".to_owned(),
         volume_handle: "pvc-csi-stale".to_owned(),
@@ -2149,5 +2151,117 @@ fn image_volumes_plan_only_resolved_images_and_are_forced_read_only() {
         mounts
             .iter()
             .all(|m| m.read_only && !m.atomic_writer && !m.create_missing_sub_path)
+    );
+}
+
+/// D-7b Item 5 (R1 B3): kubelet `claim_source` must refuse to adopt any
+/// `rancher.io/local-path` PV (hostPath, local, or migrated `spec.csi` with
+/// `origin=local-path`) whose `persistentVolumeReclaimPolicy != Retain`, while
+/// accepting `Retain` local-path PVs and non-adopted provisioned CSI PVs with
+/// `Delete`, and rejecting classless `spec.local` PVs without class/provisioner
+/// annotation.
+#[test]
+fn claim_source_refuses_non_retain_local_path_pv_and_migrated_csi_pv() {
+    use rk_kubelet::volumes::{ClaimSource, claim_source};
+
+    let mut hp_delete = v1::PersistentVolume::default();
+    hp_delete.metadata.name = "pvc-del-hp".to_owned();
+    hp_delete.spec.storage_class_name = "local-path".to_owned();
+    hp_delete.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
+    hp_delete.spec.persistent_volume_source.host_path = Some(Box::new(v1::HostPathVolumeSource {
+        path: "/var/lib/rancher/k3s/storage/pvc-del-hp_default_db".to_owned(),
+        type_: Some("DirectoryOrCreate".to_owned()),
+    }));
+    match claim_source("pvc-del-hp", &hp_delete) {
+        ClaimSource::Unsupported(why) => {
+            assert!(why.contains("Retain"), "expected Retain refusal: {why}");
+        }
+        other => panic!("Delete local-path hostPath PV must be refused, got {other:?}"),
+    }
+
+    let mut local_unset = v1::PersistentVolume::default();
+    local_unset.metadata.name = "pvc-unset-local".to_owned();
+    local_unset.metadata.annotations = Some(BTreeMap::from([(
+        "pv.kubernetes.io/provisioned-by".to_owned(),
+        "rancher.io/local-path".to_owned(),
+    )]));
+    local_unset.spec.persistent_volume_source.local = Some(Box::new(v1::LocalVolumeSource {
+        path: "/var/lib/rancher/k3s/storage/pvc-unset-local_default_db".to_owned(),
+        fs_type: None,
+    }));
+    match claim_source("pvc-unset-local", &local_unset) {
+        ClaimSource::Unsupported(why) => {
+            assert!(why.contains("Retain"), "expected Retain refusal: {why}");
+        }
+        other => panic!("unset-reclaim local-path PV must be refused, got {other:?}"),
+    }
+
+    // Migrated `spec.csi` PV carrying `local.csi.rustkube.io/origin=local-path`
+    // with `Delete` must also be refused.
+    let mut csi_adopted_del = v1::PersistentVolume::default();
+    csi_adopted_del.metadata.name = "pvc-csi-del".to_owned();
+    csi_adopted_del.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
+    csi_adopted_del.spec.persistent_volume_source.csi =
+        Some(Box::new(v1::CSIPersistentVolumeSource {
+            driver: "local.csi.rustkube.io".to_owned(),
+            volume_handle: "pvc-csi-del".to_owned(),
+            volume_attributes: Some(BTreeMap::from([
+                (
+                    "local.csi.rustkube.io/origin".to_owned(),
+                    "local-path".to_owned(),
+                ),
+                (
+                    "local.csi.rustkube.io/path".to_owned(),
+                    "/var/lib/rancher/k3s/storage/pvc-csi-del_default_db".to_owned(),
+                ),
+            ])),
+            ..v1::CSIPersistentVolumeSource::default()
+        }));
+    match claim_source("pvc-csi-del", &csi_adopted_del) {
+        ClaimSource::Unsupported(why) => {
+            assert!(why.contains("Retain"), "expected Retain refusal: {why}");
+        }
+        other => panic!("Delete adopted CSI PV must be refused, got {other:?}"),
+    }
+
+    // Normal dynamically-provisioned `local.csi.rustkube.io` PV with `Delete`
+    // remains accepted.
+    let mut csi_prov_del = csi_adopted_del.clone();
+    csi_prov_del
+        .spec
+        .persistent_volume_source
+        .csi
+        .as_mut()
+        .unwrap()
+        .volume_attributes
+        .as_mut()
+        .unwrap()
+        .insert(
+            "local.csi.rustkube.io/origin".to_owned(),
+            "provisioned".to_owned(),
+        );
+    assert!(
+        matches!(
+            claim_source("pvc-csi-prov", &csi_prov_del),
+            ClaimSource::Csi(_)
+        ),
+        "provisioned Delete CSI PV must still be accepted"
+    );
+
+    // Classless `spec.local` PV with Retain (no class, no provisioner
+    // annotation) is not adoptable by local.csi.rustkube.io.
+    let mut classless_local = v1::PersistentVolume::default();
+    classless_local.metadata.name = "pv-classless".to_owned();
+    classless_local.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+    classless_local.spec.persistent_volume_source.local = Some(Box::new(v1::LocalVolumeSource {
+        path: "/mnt/nvme/static-1".to_owned(),
+        fs_type: None,
+    }));
+    assert!(
+        matches!(
+            claim_source("pv-classless", &classless_local),
+            ClaimSource::Unsupported(_)
+        ),
+        "classless spec.local PV must return Unsupported"
     );
 }

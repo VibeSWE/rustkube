@@ -112,12 +112,32 @@ pub fn local_driver_config(data_dir: &Path, node_name: &str, csi_root: &Path) ->
     )
 }
 
+/// Resolves a possibly relative `--data-dir` against the current working
+/// directory and strips benign `.` components (without following symlinks or
+/// rewriting `..`, which `ConfinedRoot` rejects fail-closed).
+fn resolve_abs_data_dir(data_dir: &Path) -> io::Result<PathBuf> {
+    let joined = if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(data_dir)
+    };
+    let mut clean = PathBuf::new();
+    for c in joined.components() {
+        if !matches!(c, std::path::Component::CurDir) {
+            clean.push(c.as_os_str());
+        }
+    }
+    Ok(clean)
+}
+
 /// [`local_driver_config`] driven by `config` (honors
 /// [`crate::ServerConfig::adopt_k3s_local_path`]).
 #[must_use]
 pub fn local_driver_config_for(config: &crate::ServerConfig, csi_root: &Path) -> LocalDriverConfig {
+    let data_dir =
+        resolve_abs_data_dir(&config.data_dir).unwrap_or_else(|_| config.data_dir.clone());
     local_driver_config_with_options(
-        &config.data_dir,
+        &data_dir,
         &config.node_name,
         csi_root,
         config.adopt_k3s_local_path,
@@ -125,45 +145,153 @@ pub fn local_driver_config_for(config: &crate::ServerConfig, csi_root: &Path) ->
     )
 }
 
+/// Read-only preflight query returning every blocking adopted local-path
+/// publication under `<data-dir>/csi-local/state` whose root is not enabled
+/// (or whose volume record is quarantined or missing).
+///
+/// Mutates nothing: no unmount, no delete, no record rewrite, no directory
+/// creation. Returns an empty list when `--disable-agent` or `--no-local-csi`
+/// is set or when no CSI state exists yet.
+///
+/// # Errors
+/// [`crate::ServerError`] (`Config`) on unreadable, symlinked, or corrupt CSI
+/// state, or if a relative `--data-dir` cannot be resolved against the working
+/// directory.
+pub fn run_csi_preflight(
+    config: &crate::ServerConfig,
+) -> Result<Vec<rk_csi_local::AdoptedPublicationOutsideRoot>, crate::ServerError> {
+    if config.disable_agent || !config.local_csi {
+        return Ok(Vec::new());
+    }
+    let data_dir = resolve_abs_data_dir(&config.data_dir).map_err(|e| {
+        crate::ServerError::new(
+            crate::ErrorKind::Config,
+            format!("resolve --data-dir {}: {e}", config.data_dir.display()),
+        )
+    })?;
+    let kubelet_root = data_dir.join("kubelet");
+    let root = csi_root(&kubelet_root);
+    let driver_cfg = local_driver_config_with_options(
+        &data_dir,
+        &config.node_name,
+        &root,
+        config.adopt_k3s_local_path,
+        &config.k3s_storage_root,
+    );
+    rk_csi_local::recovery::adopted_publications_at_storage_root(
+        &driver_cfg.storage_root,
+        driver_cfg.storage_base.as_deref(),
+        &driver_cfg.local_path_roots,
+    )
+    .map_err(|e| crate::ServerError::new(crate::ErrorKind::Config, e.message().to_owned()))
+}
+
 /// Read-only startup preflight run before PKI, store, runtime, or kubelet
 /// initialization: fails closed when `<data-dir>/csi-local/state` still holds
 /// a recorded writable publication or stage for an adopted
 /// `rancher.io/local-path` volume whose local-path root is no longer enabled
-/// (e.g. upgrading from a wave5 node that adopted K3s storage with a consumer
-/// still live).
+/// (or whose volume record is quarantined or missing).
+///
+/// Skipped when `--disable-agent` or `--no-local-csi` is set (no built-in CSI
+/// driver is started). Accepts relative `--data-dir` paths.
 ///
 /// Mutates nothing: no unmount, no delete, no record rewrite. A missing
 /// `csi-local` or `state` directory (fresh node) passes.
 ///
 /// # Errors
 /// [`crate::ServerError`] (`Config`) naming every blocking volume id, its
-/// source path, and every recorded publication/stage target with drain
-/// instructions, or reporting an unreadable/symlinked state directory.
+/// source path, and every recorded publication/stage target with drain and
+/// offline recovery instructions, or reporting an unreadable/symlinked state
+/// directory.
 pub fn check_startup_csi_preflight(config: &crate::ServerConfig) -> Result<(), crate::ServerError> {
-    if config.disable_agent {
+    if config.disable_agent || !config.local_csi {
         return Ok(());
     }
-    let kubelet_root = config.data_dir.join("kubelet");
-    let root = csi_root(&kubelet_root);
-    let driver_cfg = local_driver_config_for(config, &root);
-    let enabled_roots: &[PathBuf] = if config.local_csi {
-        &driver_cfg.local_path_roots
-    } else {
-        &[]
+    let data_dir = resolve_abs_data_dir(&config.data_dir).map_err(|e| {
+        crate::ServerError::new(
+            crate::ErrorKind::Config,
+            format!("resolve --data-dir {}: {e}", config.data_dir.display()),
+        )
+    })?;
+    let active = run_csi_preflight(config)?;
+    if active.is_empty() {
+        return Ok(());
+    }
+    let msg = rk_csi_local::format_adopted_publications_refusal(&active, Some(&data_dir));
+    crate::log::error(
+        "csi-local",
+        "startup_preflight_blocked",
+        format!("error={}", crate::log::quote_value(&msg)),
+    );
+    Err(crate::ServerError::new(crate::ErrorKind::Config, msg))
+}
+
+/// Acquires the same non-blocking exclusive `flock` a running server holds on
+/// `<data-dir>/store/wal` so offline CSI maintenance never races a live server.
+fn lock_stopped_server_wal(data_dir: &Path) -> Result<Option<std::fs::File>, crate::ServerError> {
+    let wal = data_dir.join("store").join("wal");
+    let file = match std::fs::File::open(&wal) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(crate::ServerError::new(
+                crate::ErrorKind::Config,
+                format!("open {} to confirm server is stopped: {e}", wal.display()),
+            ));
+        }
     };
-    rk_csi_local::recovery::check_storage_root_adopted_publications(
-        &driver_cfg.storage_root,
-        driver_cfg.storage_base.as_deref(),
-        enabled_roots,
-    )
-    .map_err(|e| {
-        crate::log::error(
-            "csi-local",
-            "startup_preflight_blocked",
-            format!("error={}", crate::log::quote_value(e.message())),
-        );
-        crate::ServerError::new(crate::ErrorKind::Config, e.message().to_owned())
-    })
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(crate::ServerError::new(
+            crate::ErrorKind::Config,
+            format!(
+                "{} is locked by a running server; stop rustkube-server-single before running \
+                 csi-clear-stale-publication",
+                wal.display()
+            ),
+        )),
+        Err(e) => Err(crate::ServerError::new(
+            crate::ErrorKind::Config,
+            format!("lock {} to confirm server is stopped: {e}", wal.display()),
+        )),
+    }
+}
+
+/// Offline operator recovery (`rustkube-server-single csi-clear-stale-publication`):
+/// after verifying the server is stopped and the operator explicitly confirmed
+/// all consumers are stopped (`confirm_consumers_stopped == true`), clears ONLY
+/// the single named stale publication `(volume_id, target)` from
+/// `<data-dir>/csi-local/state/publications.json`, preserving all other
+/// publication records, all volume/quarantine records, and all source data.
+///
+/// # Errors
+/// [`crate::ServerError`] (`Config`) when confirmation is missing, the server
+/// is still running, the target still appears live on disk, or the entry is
+/// not found.
+pub fn clear_stale_csi_publication(
+    data_dir: &Path,
+    volume_id: &str,
+    target: &Path,
+    confirm_consumers_stopped: bool,
+) -> Result<(rk_csi_local::PublicationRecord, usize), crate::ServerError> {
+    if !confirm_consumers_stopped {
+        return Err(crate::ServerError::new(
+            crate::ErrorKind::Config,
+            "refusing to clear stale publication without --confirm-consumers-stopped: \
+             verify that all consumers across every mount namespace are stopped while the \
+             server is stopped, then re-run with --confirm-consumers-stopped",
+        ));
+    }
+    let abs_data_dir = resolve_abs_data_dir(data_dir).map_err(|e| {
+        crate::ServerError::new(
+            crate::ErrorKind::Config,
+            format!("resolve --data-dir {}: {e}", data_dir.display()),
+        )
+    })?;
+    let _wal_lock = lock_stopped_server_wal(&abs_data_dir)?;
+    let storage_root = abs_data_dir.join("csi-local");
+    rk_csi_local::clear_stale_publication(&storage_root, Some(&abs_data_dir), volume_id, target)
+        .map_err(|e| crate::ServerError::new(crate::ErrorKind::Config, e.message().to_owned()))
 }
 
 /// Internal builder and test seam for [`local_driver_config_for`], allowing an
@@ -284,14 +412,24 @@ impl LocalCsi {
             return Self::Disabled;
         }
         if !config.adopt_k3s_local_path {
-            if let Err(why) = check_k3s_storage_root_absent(k3s_root) {
-                return Self::Failed(why);
+            match check_k3s_storage_root_absent(k3s_root) {
+                Ok(()) => {}
+                Err(why) => return Self::Failed(why),
             }
         }
-        let kubelet_root = config.data_dir.join("kubelet");
+        let abs_data_dir = match resolve_abs_data_dir(&config.data_dir) {
+            Ok(d) => d,
+            Err(e) => {
+                return Self::Failed(Arc::from(format!(
+                    "resolve --data-dir {}: {e}",
+                    config.data_dir.display()
+                )));
+            }
+        };
+        let kubelet_root = abs_data_dir.join("kubelet");
         let root = csi_root(&kubelet_root);
         let cfg = local_driver_config_with_options(
-            &config.data_dir,
+            &abs_data_dir,
             &config.node_name,
             &root,
             config.adopt_k3s_local_path,

@@ -1189,12 +1189,23 @@ impl LocalDriver {
         ) {
             Ok(existing_root) => match open_dir_no_follow(existing_root.fd(), "state") {
                 Ok(state_fd) => {
-                    let state_path = crate::confine::real_path_unhooked(state_fd.as_fd())?;
+                    let state_path = existing_root.path().join("state");
+                    let vol_dirs = vec![
+                        config.storage_root.join("volumes"),
+                        existing_root.path().join("volumes"),
+                    ];
                     if upgrade_gate {
-                        crate::recovery::check_upgrade_ready(&state_path)?;
+                        crate::recovery::check_upgrade_ready_at(state_fd.as_fd(), &state_path)?;
                     }
-                    crate::recovery::check_no_adopted_publications_outside_enabled_roots(
+                    let data_dir = config
+                        .storage_base
+                        .as_deref()
+                        .or_else(|| config.storage_root.parent());
+                    crate::recovery::check_no_adopted_publications_outside_enabled_roots_at(
+                        state_fd.as_fd(),
                         &state_path,
+                        &vol_dirs,
+                        data_dir,
                         &config.local_path_roots,
                     )?;
                 }

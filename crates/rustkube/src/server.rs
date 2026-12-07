@@ -47,13 +47,15 @@ pub fn server_program(self_exe: Option<&Path>) -> Result<PathBuf, String> {
     Ok(program)
 }
 
-/// The server argv (excluding argv\[0\]) for `rustkube <args>`: `server …` and
-/// `ha-pki …` are passed through unchanged; a bare `--single-node …` gets
-/// `server` prepended.
+/// The server argv (excluding argv\[0\]) for `rustkube <args>`: `server …`,
+/// `ha-pki …`, `preflight …`, and `csi-clear-stale-publication …` are passed
+/// through unchanged; a bare `--single-node …` gets `server` prepended.
 #[must_use]
 pub fn server_args(args: &[OsString]) -> Vec<OsString> {
     let mut v = Vec::with_capacity(args.len() + 1);
-    if args.first().is_none_or(|a| a != "server" && a != "ha-pki") {
+    if args.first().is_none_or(|a| {
+        a != "server" && a != "ha-pki" && a != "preflight" && a != "csi-clear-stale-publication"
+    }) {
         v.push(OsString::from("server"));
     }
     v.extend(args.iter().cloned());
@@ -61,11 +63,16 @@ pub fn server_args(args: &[OsString]) -> Vec<OsString> {
 }
 
 /// `true` when `args` (excluding argv\[0\]) select the server (`server`,
-/// `--single-node`, or `ha-pki`).
+/// `--single-node`, `ha-pki`, `preflight`, or `csi-clear-stale-publication`).
 #[must_use]
 pub fn is_server_invocation(args: &[OsString]) -> bool {
-    args.first()
-        .is_some_and(|a| a == "server" || a == "--single-node" || a == "ha-pki")
+    args.first().is_some_and(|a| {
+        a == "server"
+            || a == "--single-node"
+            || a == "ha-pki"
+            || a == "preflight"
+            || a == "csi-clear-stale-publication"
+    })
 }
 
 /// Replaces this process with `rustkube-server-single` (Unix) or runs it to
