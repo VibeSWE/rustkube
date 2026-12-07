@@ -111,6 +111,56 @@ def parse_id_map(text: str) -> tuple[int, int, int]:
     return int(parts[0]), int(parts[1]), int(parts[2])
 
 
+# In-container probe scripts. The hermetic gate image
+# (`tools/first-pod-single-node/oci_registry.py build`) ships `/bin/busybox`
+# plus ONLY the `APPLETS` symlinks (sh, sleep, cat, ls, ...): `stat`, `tr`,
+# `chown` etc. resolve to `sh: ...: not found`. Probes therefore use those
+# applets, ash builtins (`printf`, `echo`, `for`), or an explicit
+# `/bin/busybox <applet>`; `test_unit.py` lints every script against the image.
+
+# Dumps `/proc/1/cmdline` then every `/proc/<pid>/cmdline` as `path:argv`
+# (argv still NUL-separated; decoded host-side by `decode_cmdline_dump`).
+TARGET_PID_PROBE_SH = (
+    "cat /proc/1/cmdline; echo; "
+    "for p in /proc/[0-9]*/cmdline; do "
+    "  printf '%s:' \"$p\"; cat \"$p\" 2>/dev/null; echo; "
+    "done"
+)
+
+# `ls -lnd` prints numeric `uid gid` as fields 3-4 (busybox and coreutils).
+USERNS_VOLUME_PROBE_SH = (
+    "ls -lnd /work && "
+    "echo idmap-ok > /work/probe.txt && "
+    "/bin/busybox chown 1000:1000 /work/probe.txt && "
+    "ls -lnd /work/probe.txt"
+)
+
+
+def decode_cmdline_dump(out: str) -> str:
+    """Renders NUL-separated `/proc/*/cmdline` argv as space-separated text."""
+    return out.replace("\0", " ")
+
+
+def parse_ls_ln_owner(line: str) -> str:
+    """Returns `uid:gid` from one `ls -ln` / `ls -lnd` long-listing line."""
+    parts = line.split()
+    check(
+        len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit(),
+        f"malformed `ls -ln` line: {line!r}",
+    )
+    return f"{parts[2]}:{parts[3]}"
+
+
+def parse_status_ids(text: str, key: str) -> tuple[int, int, int, int]:
+    """Parses the `Uid:` / `Gid:` (real, effective, saved, fs) line of `/proc/<pid>/status`."""
+    for line in text.splitlines():
+        if line.startswith(f"{key}:"):
+            vals = [int(x) for x in line.split()[1:5]]
+            check(len(vals) == 4, f"malformed {key} line in /proc status: {line!r}")
+            return vals[0], vals[1], vals[2], vals[3]
+    raise CheckFailed(f"no {key}: line in /proc status")
+
+
 def find_host_pid_for_marker(marker: str) -> int | None:
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
@@ -126,12 +176,7 @@ def find_host_pid_for_marker(marker: str) -> int | None:
 
 def host_proc_uids(pid: int) -> tuple[int, int, int, int]:
     text = pathlib.Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
-    for line in text.splitlines():
-        if line.startswith("Uid:"):
-            vals = [int(x) for x in line.split()[1:5]]
-            check(len(vals) == 4, f"malformed Uid line in /proc/{pid}/status: {line!r}")
-            return vals[0], vals[1], vals[2], vals[3]
-    raise CheckFailed(f"no Uid: line in /proc/{pid}/status")
+    return parse_status_ids(text, "Uid")
 
 
 class RealRuntimeContext:
@@ -310,12 +355,6 @@ def check_ephemeral_target_pid_namespace(ctx: Any) -> dict[str, Any]:
 
         # Verify debugger shares app's PID namespace: PID 1 cmdline and `sleep 91827`
         # from `app` must be visible in `/proc` inside `debugger`.
-        probe_sh = (
-            "cat /proc/1/cmdline | tr '\\0' ' '; echo; "
-            "for p in /proc/[0-9]*/cmdline; do "
-            "  printf '%s:' \"$p\"; tr '\\0' ' ' < \"$p\" 2>/dev/null; echo; "
-            "done"
-        )
         out = ctx.kc(
             "exec",
             name,
@@ -327,8 +366,9 @@ def check_ephemeral_target_pid_namespace(ctx: Any) -> dict[str, Any]:
             "/bin/busybox",
             "sh",
             "-c",
-            probe_sh,
+            TARGET_PID_PROBE_SH,
         ).stdout
+        out = decode_cmdline_dump(out)
         check(
             "91827" in out,
             f"debugger did not see target container's `sleep 91827` process in /proc:\n{out}",
@@ -401,6 +441,14 @@ def check_userns_idmapped_pod(ctx: Any) -> dict[str, Any]:
         gid_map_raw = ctx.kc(
             "exec", name, "-n", ns, "-c", "app", "--", "/bin/busybox", "cat", "/proc/self/gid_map"
         ).stdout
+        status_raw = ctx.kc(
+            "exec", name, "-n", ns, "-c", "app", "--", "/bin/busybox", "cat", "/proc/self/status"
+        ).stdout
+        check(
+            parse_status_ids(status_raw, "Uid")[:2] == (0, 0)
+            and parse_status_ids(status_raw, "Gid")[:2] == (0, 0),
+            f"container process is not uid/gid 0 inside its user namespace: {status_raw!r}",
+        )
         inside_u, host_u, len_u = parse_id_map(uid_map_raw)
         inside_g, host_g, len_g = parse_id_map(gid_map_raw)
         check(
@@ -425,15 +473,15 @@ def check_userns_idmapped_pod(ctx: Any) -> dict[str, Any]:
             "/bin/busybox",
             "sh",
             "-c",
-            "stat -c '%u:%g' /work && "
-            "echo idmap-ok > /work/probe.txt && "
-            "chown 1000:1000 /work/probe.txt && "
-            "stat -c '%u:%g' /work/probe.txt",
+            USERNS_VOLUME_PROBE_SH,
         ).stdout.splitlines()
+        vol_probe = [ln for ln in vol_probe if ln.strip()]
         check(len(vol_probe) >= 2, f"unexpected volume probe output: {vol_probe!r}")
-        check(vol_probe[0].strip() == "0:0", f"/work not 0:0 inside container: {vol_probe[0]!r}")
+        work_owner = parse_ls_ln_owner(vol_probe[0])
+        probe_owner = parse_ls_ln_owner(vol_probe[1])
+        check(work_owner == "0:0", f"/work not 0:0 inside container: {vol_probe[0]!r}")
         check(
-            vol_probe[1].strip() == "1000:1000",
+            probe_owner == "1000:1000",
             f"/work/probe.txt not 1000:1000 inside container: {vol_probe[1]!r}",
         )
 

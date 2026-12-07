@@ -10,9 +10,11 @@ temporary directory trees.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
+import shlex
 import signal
 import stat
 import subprocess
@@ -23,6 +25,8 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from typing import Any
+from unittest import mock
 
 TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 RUN_SH = TOOLS_DIR / "run.sh"
@@ -585,6 +589,185 @@ class TestWorkDirTeardownAndComposeFsOpts(unittest.TestCase):
         ):
             with self.assertRaises(real_runtime_checks.CheckFailed):
                 real_runtime_checks.verify_composefs_overlay_opts(bad_opts)
+
+
+def _load_image_applets() -> frozenset[str]:
+    """`APPLETS` symlinked into the hermetic gate image by `oci_registry.py build`."""
+    path = TOOLS_DIR.parent / "first-pod-single-node" / "oci_registry.py"
+    spec = importlib.util.spec_from_file_location("rk_oci_registry_for_lint", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return frozenset(m.APPLETS)
+
+
+IMAGE_APPLETS = _load_image_applets()
+# busybox ash builtins / keywords that never need an applet symlink.
+_ASH_BUILTINS = frozenset(
+    {"echo", "printf", "trap", "wait", "exit", "cd", "test", "[", "true", "false", ":", "read", "set", "export", "kill"}
+)
+_SH_KEYWORDS = frozenset({"do", "then", "else", "elif", "done", "fi", "!", "{", "}"})
+_SH_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "(", ")", ";;"})
+
+
+def shell_command_words(script: str) -> list[str]:
+    """First word of every simple command in a one-line `sh -c` script."""
+    lex = shlex.shlex(script, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    words: list[str] = []
+    expect_cmd, in_for_head = True, False
+    for tok in lex:
+        if tok in _SH_SEPARATORS:
+            expect_cmd, in_for_head = True, False
+        elif in_for_head or not expect_cmd or tok in _SH_KEYWORDS:
+            continue
+        elif tok == "for":
+            in_for_head = True
+        else:
+            words.append(tok)
+            expect_cmd = False
+    return words
+
+
+def unavailable_in_image(argv0: str) -> bool:
+    """`True` if `argv0` would be `not found` inside the hermetic busybox image."""
+    if argv0 in _ASH_BUILTINS or argv0 in IMAGE_APPLETS or argv0 == "/bin/busybox":
+        return False
+    return not (argv0.startswith("/bin/") and argv0[len("/bin/"):] in IMAGE_APPLETS)
+
+
+def image_lint(argv: list[str]) -> list[str]:
+    """Commands in a container argv (direct or via `sh -c`) the image lacks."""
+    bad = [argv[0]] if argv and unavailable_in_image(argv[0]) else []
+    for i, a in enumerate(argv[:-1]):
+        if a == "-c" and i >= 1 and argv[i - 1] in ("sh", "/bin/sh"):
+            bad += [w for w in shell_command_words(argv[i + 1]) if unavailable_in_image(w)]
+    return bad
+
+
+class _ImageEmulatingCtx:
+    """Fake real-runtime ctx: records every container argv and rejects any
+    command the hermetic gate image cannot run (as busybox `sh` would)."""
+
+    namespace = "default"
+    image = "busybox:local"
+
+    def __init__(self, exec_out: dict[str, str], pods_dir: pathlib.Path) -> None:
+        self.exec_out = exec_out
+        self.pods_dir = pods_dir
+        self.state_dir = pods_dir
+        self.run_dir = pods_dir
+        self.not_found: list[str] = []
+
+    def _lint(self, argv: list[str]) -> None:
+        self.not_found += image_lint(argv)
+
+    def apply(self, manifest: dict[str, Any]) -> None:
+        for c in manifest["spec"]["containers"]:
+            self._lint(list(c.get("command", [])))
+
+    def apply_rejected(self, _manifest: dict[str, Any]) -> str:
+        return "spec.hostUsers: Forbidden: hostNetwork requires hostUsers"
+
+    def delete_and_wait(self, _name: str, timeout: float = 60.0) -> None:
+        return None
+
+    def wait_ready(self, _name: str, timeout: float = 90.0) -> dict[str, Any]:
+        return {"metadata": {"uid": "pod-uid-1"}}
+
+    def pod(self, _name: str) -> dict[str, Any]:
+        return {
+            "status": {
+                "containerStatuses": [{"name": "app", "restartCount": 0}],
+                "ephemeralContainerStatuses": [{"name": "debugger", "state": {"running": {}}}],
+            }
+        }
+
+    def events(self, reason: str | None = None) -> list[dict[str, Any]]:
+        return []
+
+    def kc(self, *args: str, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        argv = list(args[args.index("--") + 1:]) if "--" in args else []
+        self._lint(argv)
+        key = argv[-1] if argv else ""
+        return subprocess.CompletedProcess(list(args), 0, self.exec_out.get(key, ""), "")
+
+
+class TestRealProbesRunInHermeticImage(unittest.TestCase):
+    """Regression: on rk-test-node-2 `userns/id-mapped-pod` died on
+    `sh: stat: not found` and `ephemeral/target-process-namespace` saw empty
+    `/proc/*/cmdline` because `tr` is not an applet of the gate image."""
+
+    def test_linter_flags_applets_missing_from_image(self) -> None:
+        self.assertEqual(
+            image_lint(["/bin/busybox", "sh", "-c", "stat -c '%u' /w && chown 1:1 /w | tr a b; cat /x"]),
+            ["stat", "chown", "tr"],
+        )
+        self.assertEqual(
+            image_lint(["/bin/busybox", "sh", "-c", "for p in /proc/[0-9]*/x; do printf '%s' \"$p\"; done"]),
+            [],
+        )
+        self.assertEqual(image_lint(["/bin/busybox", "sh", "-c", "/bin/busybox chown 1:1 /w"]), [])
+        self.assertEqual(image_lint(["stat", "/w"]), ["stat"])
+
+    def test_ephemeral_target_probe_uses_only_image_applets_and_sees_target(self) -> None:
+        import real_runtime_checks as rrc  # type: ignore[import-not-found]
+
+        dump = (
+            "/bin/busybox\0sh\0-c\0trap 'exit 0' TERM\0\n"
+            "/proc/1/cmdline:/bin/busybox\0sh\0-c\0trap 'exit 0' TERM\0\n"
+            "/proc/7/cmdline:/bin/busybox\0sleep\0" "91827\0#rk-target-pid-marker-91827\0\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            ctx = _ImageEmulatingCtx({rrc.TARGET_PID_PROBE_SH: dump}, pathlib.Path(td))
+            detail = rrc.check_ephemeral_target_pid_namespace(ctx)
+        self.assertEqual(ctx.not_found, [], "probe uses commands absent from the gate image")
+        self.assertTrue(all("\0" not in ln for ln in detail["proc_sample"]))
+        self.assertIn("/proc/7/cmdline:/bin/busybox sleep 91827", "\n".join(detail["proc_sample"]))
+        # Without the target's processes (own PID namespace), the check still fails.
+        with tempfile.TemporaryDirectory() as td:
+            ctx = _ImageEmulatingCtx({rrc.TARGET_PID_PROBE_SH: "/proc/1/cmdline:/bin/busybox\0sleep\0100000\0\n"}, pathlib.Path(td))
+            with self.assertRaises(rrc.CheckFailed):
+                rrc.check_ephemeral_target_pid_namespace(ctx)
+
+    def test_userns_probe_uses_only_image_applets_and_parses_ls_ln(self) -> None:
+        import real_runtime_checks as rrc  # type: ignore[import-not-found]
+
+        status = "Name:\tcat\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n"
+        out = {
+            "/proc/self/uid_map": "         0     131072      65536\n",
+            "/proc/self/gid_map": "         0     131072      65536\n",
+            "/proc/self/status": status,
+            rrc.USERNS_VOLUME_PROBE_SH: (
+                "drwxrwxrwx    2 0        0               60 Dec  6 12:00 /work\n"
+                "-rw-r--r--    1 1000     1000             9 Dec  6 12:00 /work/probe.txt\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            vol = pathlib.Path(td) / "pod-uid-1" / "volumes" / "work"
+            vol.mkdir(parents=True)
+            (vol / "probe.txt").write_text("idmap-ok\n", encoding="utf-8")
+            ctx = _ImageEmulatingCtx(out, pathlib.Path(td))
+            fake_st = os.stat_result((0o100644, 0, 0, 1, 1000, 1000, 9, 0, 0, 0))
+            real_stat = os.stat
+            with (
+                mock.patch.object(rrc, "find_host_pid_for_marker", return_value=4242),
+                mock.patch.object(rrc, "host_proc_uids", return_value=(131072, 131072, 131072, 131072)),
+                mock.patch.object(
+                    rrc.os, "stat", side_effect=lambda p, *a, **k: fake_st if str(p).endswith("probe.txt") else real_stat(p, *a, **k)
+                ),
+            ):
+                detail = rrc.check_userns_idmapped_pod(ctx)
+        self.assertEqual(ctx.not_found, [], "probe uses commands absent from the gate image")
+        self.assertEqual((detail["host_start"], detail["host_file_uid"]), (131072, 1000))
+        self.assertEqual(rrc.parse_ls_ln_owner(out[rrc.USERNS_VOLUME_PROBE_SH].splitlines()[1]), "1000:1000")
+        with self.assertRaises(rrc.CheckFailed):
+            rrc.parse_ls_ln_owner("ls: /work: No such file or directory")
+        bad = dict(out, **{"/proc/self/status": "Uid:\t65534\t65534\t65534\t65534\nGid:\t0\t0\t0\t0\n"})
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(rrc.CheckFailed):
+                rrc.check_userns_idmapped_pod(_ImageEmulatingCtx(bad, pathlib.Path(td)))
 
 
 if __name__ == "__main__":
