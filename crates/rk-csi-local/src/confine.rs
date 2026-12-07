@@ -319,6 +319,10 @@ pub fn real_path(fd: BorrowedFd<'_>) -> Result<PathBuf, Status> {
             std::io::Error::from_raw_os_error(errno),
         ));
     }
+    real_path_unhooked(fd)
+}
+
+pub(crate) fn real_path_unhooked(fd: BorrowedFd<'_>) -> Result<PathBuf, Status> {
     let p = std::fs::read_link(fd_path(fd))
         .map_err(|e| error::internal("readlink /proc/self/fd", e))?;
     if !p.is_absolute() || p.to_string_lossy().ends_with(" (deleted)") {
@@ -377,6 +381,155 @@ pub fn validate_id(what: &str, id: &str) -> Result<(), Status> {
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn symlink_or_not_dir(what: &(impl core::fmt::Display + ?Sized)) -> Status {
+    error::status(
+        rk_csi_node::Code::FailedPrecondition,
+        format!("refusing symlink or non-directory at {what}"),
+    )
+}
+
+fn validate_clean_abs(path: &Path) -> Result<Vec<&str>, Status> {
+    if !path.is_absolute() {
+        return Err(error::invalid(format!(
+            "path {} must be absolute",
+            path.display()
+        )));
+    }
+    let mut parts = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::RootDir => {}
+            Component::Normal(s) => {
+                parts.push(s.to_str().ok_or_else(|| {
+                    error::invalid(format!("path {} is not UTF-8", path.display()))
+                })?);
+            }
+            Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
+                return Err(error::invalid(format!(
+                    "path {} must not contain '.' or '..' components",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(parts)
+}
+
+fn validate_single_component(name: &str) -> Result<(), Status> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(error::invalid(format!(
+            "directory component {name:?} must be a single path segment"
+        )));
+    }
+    Ok(())
+}
+
+/// Opens an existing single-component subdirectory `name` beneath `parent`
+/// with `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`. Symlinks and
+/// non-directories fail with `FAILED_PRECONDITION`; missing entries fail
+/// with `NOT_FOUND`.
+///
+/// # Errors
+/// `INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`, or I/O errors.
+pub fn open_dir_no_follow(parent: BorrowedFd<'_>, name: &str) -> Result<OwnedFd, Status> {
+    validate_single_component(name)?;
+    match fs::openat(
+        parent,
+        name,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(fd),
+        Err(rk_mount::Errno::LOOP | rk_mount::Errno::NOTDIR) => Err(symlink_or_not_dir(name)),
+        Err(e) => Err(error::io(&format!("open {name}"), &e.into())),
+    }
+}
+
+/// Opens or creates a single-component subdirectory `name` beneath `parent`
+/// using `mkdirat` + `openat(O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+/// Never follows symlinks (neither pre-existing nor raced).
+///
+/// # Errors
+/// `INVALID_ARGUMENT`, `FAILED_PRECONDITION` for a symlink or non-directory,
+/// or I/O errors.
+pub fn ensure_dir_no_follow(
+    parent: BorrowedFd<'_>,
+    name: &str,
+    mode: Mode,
+) -> Result<OwnedFd, Status> {
+    validate_single_component(name)?;
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match fs::openat(parent, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(fd),
+        Err(rk_mount::Errno::NOENT) => {
+            match fs::mkdirat(parent, name, mode) {
+                Ok(()) | Err(rk_mount::Errno::EXIST) => {}
+                Err(e) => return Err(error::io(&format!("mkdir {name}"), &e.into())),
+            }
+            match fs::openat(parent, name, flags, Mode::empty()) {
+                Ok(fd) => Ok(fd),
+                Err(rk_mount::Errno::LOOP | rk_mount::Errno::NOTDIR) => {
+                    Err(symlink_or_not_dir(name))
+                }
+                Err(e) => Err(error::io(&format!("open {name}"), &e.into())),
+            }
+        }
+        Err(rk_mount::Errno::LOOP | rk_mount::Errno::NOTDIR) => Err(symlink_or_not_dir(name)),
+        Err(e) => Err(error::io(&format!("open {name}"), &e.into())),
+    }
+}
+
+/// Opens (or creates missing tail components of) `dir` without following a
+/// symlink at `dir` itself or any created/traversed ancestor beneath its
+/// deepest existing directory.
+fn open_anchor_no_follow(dir: &Path, create: bool) -> Result<OwnedFd, Status> {
+    let _ = validate_clean_abs(dir)?;
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match fs::open(dir, flags, Mode::empty()) {
+        Ok(fd) => return Ok(fd),
+        Err(rk_mount::Errno::LOOP | rk_mount::Errno::NOTDIR) => {
+            return Err(symlink_or_not_dir(&dir.display()));
+        }
+        Err(rk_mount::Errno::NOENT) if create => {}
+        Err(e) => return Err(error::io(&format!("open {}", dir.display()), &e.into())),
+    }
+    // Walk upward until an existing ancestor is opened with `O_NOFOLLOW`,
+    // then create missing tail components one by one via `ensure_dir_no_follow`.
+    let mut missing: Vec<&str> = Vec::new();
+    let mut cur = dir;
+    let base_fd = loop {
+        let Some(name) = cur.file_name().and_then(|n| n.to_str()) else {
+            return Err(error::io(
+                &format!("open {}", cur.display()),
+                &std::io::Error::from(std::io::ErrorKind::NotFound),
+            ));
+        };
+        missing.push(name);
+        let Some(parent) = cur.parent() else {
+            return Err(error::io(
+                &format!("open {}", cur.display()),
+                &std::io::Error::from(std::io::ErrorKind::NotFound),
+            ));
+        };
+        cur = parent;
+        match fs::open(cur, flags, Mode::empty()) {
+            Ok(fd) => break fd,
+            Err(rk_mount::Errno::NOENT) => continue,
+            Err(rk_mount::Errno::LOOP | rk_mount::Errno::NOTDIR) => {
+                return Err(symlink_or_not_dir(&cur.display()));
+            }
+            Err(e) => return Err(error::io(&format!("open {}", cur.display()), &e.into())),
+        }
+    };
+    let mut fd = base_fd;
+    for comp in missing.into_iter().rev() {
+        fd = ensure_dir_no_follow(fd.as_fd(), comp, Mode::from_raw_mode(0o755))?;
+    }
+    Ok(fd)
+}
+
 /// A base directory pinned by an `O_PATH | O_DIRECTORY` fd.
 #[derive(Debug)]
 pub struct ConfinedRoot {
@@ -405,6 +558,86 @@ impl ConfinedRoot {
             path: canonical,
             fd,
         })
+    }
+
+    /// Opens (creating when `create`) `path` without following symlinks:
+    /// every component from `base` (when given) down to `path`, as well as
+    /// `path` itself, is opened with `O_PATH | O_DIRECTORY | O_NOFOLLOW`.
+    /// Never canonicalizes a symlinked storage root outside `base`.
+    ///
+    /// # Errors
+    /// `FAILED_PRECONDITION` when `path` (or any component beneath `base`)
+    /// is a symlink or non-directory, `PERMISSION_DENIED` when `path` is not
+    /// beneath `base`, `NOT_FOUND` when `!create` and missing, or I/O errors.
+    pub fn open_no_follow(path: &Path, base: Option<&Path>, create: bool) -> Result<Self, Status> {
+        let _ = validate_clean_abs(path)?;
+        let fd = match base {
+            Some(base) => {
+                let _ = validate_clean_abs(base)?;
+                let rel = path.strip_prefix(base).map_err(|_outside| {
+                    error::status(
+                        rk_csi_node::Code::PermissionDenied,
+                        format!(
+                            "path {} is outside base directory {}",
+                            path.display(),
+                            base.display()
+                        ),
+                    )
+                })?;
+                let base_fd = open_anchor_no_follow(base, create)?;
+                let base_real = real_path_unhooked(base_fd.as_fd())?;
+                let mut cur = base_fd;
+                let mut depth = 0usize;
+                for c in rel.components() {
+                    let Component::Normal(seg) = c else {
+                        return Err(error::invalid(format!(
+                            "path {} has non-normal relative component",
+                            path.display()
+                        )));
+                    };
+                    let seg = seg.to_str().ok_or_else(|| {
+                        error::invalid(format!("path {} is not UTF-8", path.display()))
+                    })?;
+                    cur = if create {
+                        ensure_dir_no_follow(cur.as_fd(), seg, Mode::from_raw_mode(0o755))?
+                    } else {
+                        open_dir_no_follow(cur.as_fd(), seg)?
+                    };
+                    depth += 1;
+                }
+                let canon = real_path_unhooked(cur.as_fd())?;
+                if !canon.starts_with(&base_real) || (depth > 0 && canon == base_real) {
+                    return Err(error::status(
+                        rk_csi_node::Code::PermissionDenied,
+                        format!(
+                            "path {} resolved to {} outside base {}",
+                            path.display(),
+                            canon.display(),
+                            base_real.display()
+                        ),
+                    ));
+                }
+                return Ok(Self {
+                    path: canon,
+                    fd: cur,
+                });
+            }
+            None => open_anchor_no_follow(path, create)?,
+        };
+        let canonical = real_path_unhooked(fd.as_fd())?;
+        Ok(Self {
+            path: canonical,
+            fd,
+        })
+    }
+
+    /// Opens or creates a single-component subdirectory `name` beneath this
+    /// root without following symlinks (`O_PATH | O_DIRECTORY | O_NOFOLLOW`).
+    ///
+    /// # Errors
+    /// As [`ensure_dir_no_follow`].
+    pub fn ensure_subdir(&self, name: &str, mode: Mode) -> Result<OwnedFd, Status> {
+        ensure_dir_no_follow(self.fd(), name, mode)
     }
 
     /// Canonical absolute path.
@@ -887,5 +1120,36 @@ mod tests {
             root.open_dir("missing").unwrap_err().code(),
             rk_csi_node::Code::NotFound
         );
+    }
+
+    #[test]
+    fn open_no_follow_refuses_symlinked_storage_root_and_subdir_before_creating_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // `<data-dir>/csi-local` is a symlink pointing outside `data_dir`.
+        let csi_local = data_dir.join("csi-local");
+        std::os::unix::fs::symlink(&outside, &csi_local).unwrap();
+        let err = ConfinedRoot::open_no_follow(&csi_local, Some(&data_dir), true).unwrap_err();
+        assert_eq!(err.code(), rk_csi_node::Code::FailedPrecondition, "{err}");
+        let err2 = ConfinedRoot::open_no_follow(&csi_local, None, true).unwrap_err();
+        assert_eq!(err2.code(), rk_csi_node::Code::FailedPrecondition, "{err2}");
+        assert!(
+            std::fs::read_dir(&outside).unwrap().next().is_none(),
+            "nothing created in symlink target"
+        );
+
+        // Once replaced with a real directory, a symlinked `volumes` subdir is also refused.
+        std::fs::remove_file(&csi_local).unwrap();
+        let root = ConfinedRoot::open_no_follow(&csi_local, Some(&data_dir), true).unwrap();
+        std::os::unix::fs::symlink(&outside, root.path().join("volumes")).unwrap();
+        let err = root
+            .ensure_subdir("volumes", Mode::from_raw_mode(0o755))
+            .unwrap_err();
+        assert_eq!(err.code(), rk_csi_node::Code::FailedPrecondition, "{err}");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
     }
 }

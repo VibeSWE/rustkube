@@ -997,6 +997,7 @@ fn bootstrap_marker_matches_the_server() {
             authz::KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER,
             node_role::KEY_NODE_ROLE_MIGRATION_MARKER,
             authz::KEY_DRA_PDB_RBAC_MIGRATED,
+            authz::KEY_LOCAL_CSI_RBAC_MARKER,
         ]
     );
 }

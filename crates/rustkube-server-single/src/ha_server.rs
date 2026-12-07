@@ -36,7 +36,9 @@ use rk_controller_manager::endpointslice::{
 use rk_controller_runtime::{LeaseElector, LeaseTerm};
 use rk_informer::{ShutdownController, ShutdownSignal};
 use rk_raft_store::ha::HaRaftStore;
-use rk_scheduler::{DraOptions, PreemptionOptions, Scheduler, SchedulerOptions};
+use rk_scheduler::{
+    DraOptions, PreemptionOptions, Scheduler, SchedulerOptions, VolumeBindingOptions,
+};
 use rk_store_api::KvStore as _;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -63,8 +65,9 @@ use crate::server::{
     default_service_cidr_reconciler_loopback, kubernetes_service_endpoints_loopback,
     start_core_controllers,
 };
-use crate::storage_protection::start_storage_protection_controllers;
+use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
 use crate::store::{EncryptionMarkerCheck, ServerStore, check_or_init_encryption_marker};
+use crate::volume_controllers::{VolumeControllersHandle, start_volume_controllers};
 
 /// Lease name for the HA controller-manager (upstream Kubernetes standard).
 pub const CONTROLLER_MANAGER_LEASE_NAME: &str = "kube-controller-manager";
@@ -190,6 +193,7 @@ pub(crate) fn build_ha_electors(
         (!config.disable_agent && config.agent_join.is_none()).then(|| config.node_name.clone());
     let scheduler_options = SchedulerOptions {
         allowed_node,
+        volume_binding: Some(VolumeBindingOptions::default()),
         preemption: Some(PreemptionOptions {
             watch_pdbs: true,
             watch_priority_classes: false,
@@ -696,41 +700,71 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
         ));
     }
 
-    let (core_mgr, storage_protection) = if args.config.enable_controllers {
-        match start_core_controllers(&args.config, &fenced, &args.pipeline, &args.root_ca_pem) {
-            Ok(mgr) => match start_storage_protection_controllers(&fenced) {
-                Ok(sp) => {
-                    args.component_health
-                        .attach_controller_manager(vec![mgr.liveness(), sp.liveness()]);
-                    (Some(mgr), Some(sp))
-                }
-                Err(_start_failed) => {
-                    let _report = Box::pin(mgr.shutdown()).await;
-                    term.revoke();
-                    (None, None)
-                }
-            },
-            Err(_start_failed) => {
-                // Never hold the Lease without running the controllers: give
-                // it up so a healthy standby can take over.
-                term.revoke();
-                (None, None)
-            }
-        }
-    } else {
-        (None, None)
-    };
+    let controllers = TermControllers::start(&args, &fenced, &term).await;
 
     // Wait until this Lease term is revoked, expires, or server shutdown fires.
     term.wait_until_lost().await;
     term_ctl.shutdown();
-    if let Some(sp) = storage_protection {
-        Box::pin(sp.shutdown()).await;
-    }
-    if let Some(mgr) = core_mgr {
-        let _report = Box::pin(mgr.shutdown()).await;
-    }
+    controllers.shutdown().await;
     while term_tasks.join_next().await.is_some() {}
+}
+
+type HaFencedClient = LeaseFencedClient<AuditingLoopback<ServerStore>>;
+
+#[derive(Default)]
+struct TermControllers {
+    core_mgr: Option<rk_controller_manager::ManagerHandle>,
+    storage_protection: Option<StorageProtectionHandle<HaFencedClient>>,
+    volume_controllers: Option<VolumeControllersHandle<HaFencedClient>>,
+}
+
+impl TermControllers {
+    async fn start(args: &ControllerTermArgs, fenced: &HaFencedClient, term: &LeaseTerm) -> Self {
+        if !args.config.enable_controllers {
+            return Self::default();
+        }
+        let Ok(mgr) =
+            start_core_controllers(&args.config, fenced, &args.pipeline, &args.root_ca_pem)
+        else {
+            // Never hold the Lease without running the controllers: give
+            // it up so a healthy standby can take over.
+            term.revoke();
+            return Self::default();
+        };
+        let Ok(sp) = start_storage_protection_controllers(fenced) else {
+            let _report = Box::pin(mgr.shutdown()).await;
+            term.revoke();
+            return Self::default();
+        };
+        let Ok(vc) = start_volume_controllers(fenced) else {
+            Box::pin(sp.shutdown()).await;
+            let _report = Box::pin(mgr.shutdown()).await;
+            term.revoke();
+            return Self::default();
+        };
+        args.component_health.attach_controller_manager(vec![
+            mgr.liveness(),
+            sp.liveness(),
+            vc.liveness(),
+        ]);
+        Self {
+            core_mgr: Some(mgr),
+            storage_protection: Some(sp),
+            volume_controllers: Some(vc),
+        }
+    }
+
+    async fn shutdown(self) {
+        if let Some(vc) = self.volume_controllers {
+            Box::pin(vc.shutdown()).await;
+        }
+        if let Some(sp) = self.storage_protection {
+            Box::pin(sp.shutdown()).await;
+        }
+        if let Some(mgr) = self.core_mgr {
+            let _report = Box::pin(mgr.shutdown()).await;
+        }
+    }
 }
 
 async fn drain_join_set(tasks: &mut JoinSet<()>) {

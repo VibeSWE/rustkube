@@ -197,6 +197,11 @@ test_obj!(
     true
 );
 
+// Uses `test_obj!` (above) and the helpers below.
+mod controllers_storage;
+// Uses `test_obj!` (above) and the helpers below.
+mod csi_local;
+
 fn node_is_ready(n: &Node) -> bool {
     n.status
         .conditions
@@ -4364,8 +4369,12 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
             .unwrap();
     }
 
-    // 3. Create a Pod referencing `referenced-pvc` and wait for scheduling to `pvc-node`.
+    // 3. Create a Pod referencing `referenced-pvc`, bound to `pvc-node`
+    //    directly: the claim is never bound to a volume, so the scheduler's
+    //    `VolumeBinding` plugin (rk-controllers-storage) rightly refuses to
+    //    schedule it ("unbound immediate PersistentVolumeClaims").
     let mut pod = sample_pod("default", "pvc-consumer");
+    pod.0.spec.node_name = "pvc-node".to_owned();
     pod.0.spec.volumes = vec![Volume {
         name: "data".to_owned(),
         volume_source: VolumeSource {

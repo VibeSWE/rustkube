@@ -1042,3 +1042,343 @@ fn unresolved_attachment_slot_never_collides_with_a_literal_handle() {
     b.set_attachment(name, None);
     assert!(b.volume_limits_ok(&p, n, &PodVolumes::default()));
 }
+
+/// Astra R1 P1-7: `find_matching_volume` checks PVC label selectors even for a
+/// pre-bound PV (`spec.claimRef` pointing to the claim).
+#[test]
+fn prebound_pv_must_still_satisfy_claim_selector() {
+    let mut claim = pvc("c-sel", "5Gi", "std");
+    claim.spec.selector = Some(Box::new(LabelSelector {
+        match_labels: Some(labels(&[("tier", "gold")])),
+        match_expressions: Vec::new(),
+    }));
+    let mut wrong_labels = pv("pv-pre-wrong", "5Gi", "std", &["ReadWriteOnce"]);
+    wrong_labels.spec.claim_ref = claim_ref(&claim, "");
+    wrong_labels.metadata.labels = Some(labels(&[("tier", "silver")]));
+    let none = |_: &str| false;
+    assert!(
+        find_matching_volume(&claim, [&wrong_labels], None, &none, false).is_none(),
+        "pre-bound PV with non-matching labels must not satisfy selector"
+    );
+    let mut right_labels = wrong_labels.clone();
+    right_labels.metadata.labels = Some(labels(&[("tier", "gold")]));
+    let matched = find_matching_volume(&claim, [&wrong_labels, &right_labels], None, &none, false);
+    assert_eq!(
+        matched.map(|v| v.metadata.name.as_str()),
+        Some("pv-pre-wrong")
+    );
+}
+
+/// Astra R1 P1-8: when `local.csi.rustkube.io` is a registered `CSIDriver`,
+/// `rancher.io/local-path` `WaitForFirstConsumer` claims only schedule onto
+/// nodes whose `CSINode` advertises `local.csi.rustkube.io` (never an agent
+/// node without the local driver).
+#[test]
+fn local_path_wffc_requires_local_csi_driver_on_node() {
+    let mut b = VolumeBinder::default();
+    let mut lp_sc = StorageClass {
+        metadata: ObjectMeta {
+            name: "local-path".to_owned(),
+            annotations: Some(labels(&[(
+                rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS,
+                "true",
+            )])),
+            ..ObjectMeta::default()
+        },
+        provisioner: rk_volume_binding::LOCAL_PATH_PROVISIONER.to_owned(),
+        volume_binding_mode: Some(rk_volume_binding::BINDING_WAIT_FOR_FIRST_CONSUMER.to_owned()),
+        ..StorageClass::default()
+    };
+    lp_sc.reclaim_policy = Some("Delete".to_owned());
+    b.set_class("local-path", Some(Arc::new(lp_sc)));
+    b.set_csi_driver(
+        rk_volume_binding::LOCAL_CSI_DRIVER,
+        Some(Arc::new(CSIDriver {
+            metadata: ObjectMeta {
+                name: rk_volume_binding::LOCAL_CSI_DRIVER.to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: CSIDriverSpec {
+                attach_required: Some(false),
+                ..CSIDriverSpec::default()
+            },
+            ..CSIDriver::default()
+        })),
+    );
+    b.set_csi_node(
+        "server-node",
+        Some(Arc::new(csi_node(
+            "server-node",
+            rk_volume_binding::LOCAL_CSI_DRIVER,
+            10,
+        ))),
+    );
+    // Agent node has no local.csi.rustkube.io CSINode entry.
+    b.set_csi_node("agent-node", None);
+
+    // Omitted storageClassName (`None`) resolves to unique default `local-path` (P1-5).
+    let mut omitted = pvc("c-omitted", "1Gi", "local-path");
+    omitted.spec.storage_class_name = None;
+    b.upsert_pvc(Arc::new(omitted));
+    let p = named_pod("p-lp", "uid-p-lp", &["c-omitted"]);
+    let claims = b
+        .pod_claims(&p)
+        .expect("omitted class resolves to WFFC default class")
+        .expect("has claims");
+    assert_eq!(claims.delay.len(), 1);
+
+    let empty = BTreeMap::new();
+    let agent = NodeView {
+        name: "agent-node",
+        labels: &empty,
+    };
+    let (agent_reasons, _) = b.find_pod_volumes(&claims, agent);
+    assert!(
+        agent_reasons.contains(ConflictReasons::BIND_CONFLICT),
+        "agent node without local CSI driver must be rejected: {agent_reasons:?}"
+    );
+    let server = NodeView {
+        name: "server-node",
+        labels: &empty,
+    };
+    let (server_reasons, server_vols) = b.find_pod_volumes(&claims, server);
+    assert!(
+        server_reasons.is_empty() && server_vols.dynamic_provisions.len() == 1,
+        "server node with local CSI driver must be accepted: {server_reasons:?}"
+    );
+
+    // Explicit `Some("")` opts out of default class resolution (P1-5).
+    let mut optout = pvc("c-optout", "1Gi", "");
+    optout.spec.storage_class_name = Some(String::new());
+    b.upsert_pvc(Arc::new(optout));
+    let p_opt = named_pod("p-opt", "uid-p-opt", &["c-optout"]);
+    assert!(
+        matches!(b.pod_claims(&p_opt), Err(PreFilterError::UnboundImmediate)),
+        "explicit empty storageClassName must stay opted out of WFFC default class"
+    );
+}
+
+/// Astra R2 P1-7: static PVs (both local CSI and adopted Rancher `local-path`
+/// `hostPath`/`local` PVs) and already-bound PVs MUST verify CSI driver
+/// availability on the candidate node (`CSINode`), so an agent without
+/// `local.csi.rustkube.io` is never selected even when a static PV satisfies
+/// a `WaitForFirstConsumer` claim.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn static_and_bound_local_path_pvs_require_driver_on_node() {
+    let mut b = VolumeBinder::default();
+    let mut lp_sc = StorageClass {
+        metadata: ObjectMeta {
+            name: "local-path".to_owned(),
+            annotations: Some(labels(&[(
+                rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS,
+                "true",
+            )])),
+            ..ObjectMeta::default()
+        },
+        provisioner: rk_volume_binding::LOCAL_PATH_PROVISIONER.to_owned(),
+        volume_binding_mode: Some(rk_volume_binding::BINDING_WAIT_FOR_FIRST_CONSUMER.to_owned()),
+        ..StorageClass::default()
+    };
+    lp_sc.reclaim_policy = Some("Delete".to_owned());
+    b.set_class("local-path", Some(Arc::new(lp_sc)));
+    b.set_csi_driver(
+        rk_volume_binding::LOCAL_CSI_DRIVER,
+        Some(Arc::new(CSIDriver {
+            metadata: ObjectMeta {
+                name: rk_volume_binding::LOCAL_CSI_DRIVER.to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: CSIDriverSpec {
+                attach_required: Some(false),
+                ..CSIDriverSpec::default()
+            },
+            ..CSIDriver::default()
+        })),
+    );
+    b.set_csi_node(
+        "server-node",
+        Some(Arc::new(csi_node(
+            "server-node",
+            rk_volume_binding::LOCAL_CSI_DRIVER,
+            10,
+        ))),
+    );
+    b.set_csi_node("agent-node", None);
+
+    let empty = BTreeMap::new();
+    let agent = NodeView {
+        name: "agent-node",
+        labels: &empty,
+    };
+    let server = NodeView {
+        name: "server-node",
+        labels: &empty,
+    };
+
+    // Case 1: Static Available `local.csi.rustkube.io` PV matching WFFC claim.
+    let mut static_csi = pv("pv-static-csi", "1Gi", "local-path", &["ReadWriteOnce"]);
+    static_csi
+        .spec
+        .persistent_volume_source
+        .csi
+        .as_deref_mut()
+        .unwrap()
+        .driver = rk_volume_binding::LOCAL_CSI_DRIVER.to_owned();
+    b.upsert_pv(Arc::new(static_csi));
+    b.upsert_pvc(Arc::new(pvc("c-static-csi", "1Gi", "local-path")));
+    let claims = b
+        .pod_claims(&named_pod("p-sc", "uid-p-sc", &["c-static-csi"]))
+        .unwrap()
+        .unwrap();
+    let (agent_reasons, agent_vols) = b.find_pod_volumes(&claims, agent);
+    assert!(
+        !agent_reasons.is_empty() && agent_vols.static_bindings.is_empty(),
+        "agent without local CSI driver must NOT match static local CSI PV: {agent_reasons:?}"
+    );
+    let (server_reasons, server_vols) = b.find_pod_volumes(&claims, server);
+    assert!(
+        server_reasons.is_empty() && server_vols.static_bindings.len() == 1,
+        "server with local CSI driver must match static local CSI PV: {server_reasons:?}"
+    );
+
+    // Case 2: Static Available adopted Rancher `local-path` hostPath PV (no CSI source).
+    b.remove_pv("pv-static-csi");
+    let mut static_hp = pv("pv-static-hp", "1Gi", "local-path", &["ReadWriteOnce"]);
+    static_hp.spec.persistent_volume_source.csi = None;
+    static_hp.spec.persistent_volume_source.host_path =
+        Some(Box::new(rk_api_core::HostPathVolumeSource {
+            path: "/opt/local-path-provisioner/pv-static-hp_ns_c".to_owned(),
+            type_: Some("DirectoryOrCreate".to_owned()),
+        }));
+    static_hp.metadata.annotations = Some(labels(&[(
+        rk_volume_binding::ANN_DYNAMICALLY_PROVISIONED,
+        rk_volume_binding::LOCAL_PATH_PROVISIONER,
+    )]));
+    b.upsert_pv(Arc::new(static_hp.clone()));
+    let (agent_reasons, agent_vols) = b.find_pod_volumes(&claims, agent);
+    assert!(
+        !agent_reasons.is_empty() && agent_vols.static_bindings.is_empty(),
+        "agent without local CSI driver must NOT match static adopted local-path PV: {agent_reasons:?}"
+    );
+    let (server_reasons, server_vols) = b.find_pod_volumes(&claims, server);
+    assert!(
+        server_reasons.is_empty() && server_vols.static_bindings.len() == 1,
+        "server with local CSI driver must match static adopted local-path PV: {server_reasons:?}"
+    );
+
+    // Case 3: Already-bound adopted Rancher `local-path` PV without nodeAffinity.
+    let bound_claim = pvc("c-bound-hp", "1Gi", "local-path");
+    let mut bound_pv = static_hp;
+    bound_pv.metadata.name = "pv-bound-hp".to_owned();
+    let (bound_pv, bound_claim) = fully_bound(&bound_pv, &bound_claim);
+    b.upsert_pv(Arc::new(bound_pv));
+    b.upsert_pvc(Arc::new(bound_claim));
+    let bound_claims = b
+        .pod_claims(&named_pod("p-bh", "uid-p-bh", &["c-bound-hp"]))
+        .unwrap()
+        .unwrap();
+    let (agent_reasons, _) = b.find_pod_volumes(&bound_claims, agent);
+    assert!(
+        agent_reasons.contains(ConflictReasons::NODE_CONFLICT),
+        "agent without local CSI driver must be rejected for bound local-path PV: {agent_reasons:?}"
+    );
+    let (server_reasons, _) = b.find_pod_volumes(&bound_claims, server);
+    assert!(
+        server_reasons.is_empty(),
+        "server with local CSI driver must accept bound local-path PV: {server_reasons:?}"
+    );
+}
+
+/// Astra R3 P1-3: with NO cluster-wide `CSIDriver` object registered for
+/// `local.csi.rustkube.io` (deleted, or not yet restored), a bound PV that
+/// explicitly names the built-in node-local driver is still only placed on
+/// nodes whose `CSINode` advertises `local.csi.rustkube.io`: an agent
+/// without the registration is rejected, the server node is accepted.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn bound_local_csi_pv_requires_csi_node_even_without_csi_driver_object() {
+    let mut b = VolumeBinder::default();
+    b.set_class(
+        "local-csi",
+        Some(Arc::new(class(
+            "local-csi",
+            "Immediate",
+            rk_volume_binding::LOCAL_CSI_DRIVER,
+        ))),
+    );
+    // Deliberately no `set_csi_driver(LOCAL_CSI_DRIVER, ..)`.
+    b.set_csi_node(
+        "server-node",
+        Some(Arc::new(csi_node(
+            "server-node",
+            rk_volume_binding::LOCAL_CSI_DRIVER,
+            10,
+        ))),
+    );
+    b.set_csi_node(
+        "agent-node",
+        Some(Arc::new(csi_node("agent-node", "csi.example.com", 10))),
+    );
+
+    let mut local_pv = pv("pv-local", "1Gi", "local-csi", &["ReadWriteOnce"]);
+    local_pv
+        .spec
+        .persistent_volume_source
+        .csi
+        .as_deref_mut()
+        .unwrap()
+        .driver = rk_volume_binding::LOCAL_CSI_DRIVER.to_owned();
+    let (bound_pv, bound_claim) = fully_bound(&local_pv, &pvc("c-local", "1Gi", "local-csi"));
+    b.upsert_pv(Arc::new(bound_pv));
+    b.upsert_pvc(Arc::new(bound_claim));
+    let claims = b
+        .pod_claims(&named_pod("p-local", "uid-p-local", &["c-local"]))
+        .unwrap()
+        .unwrap();
+
+    let empty = BTreeMap::new();
+    let agent = NodeView {
+        name: "agent-node",
+        labels: &empty,
+    };
+    let unregistered = NodeView {
+        name: "bare-node",
+        labels: &empty,
+    };
+    let server = NodeView {
+        name: "server-node",
+        labels: &empty,
+    };
+    let (agent_reasons, _) = b.find_pod_volumes(&claims, agent);
+    assert!(
+        agent_reasons.contains(ConflictReasons::NODE_CONFLICT),
+        "agent whose CSINode lacks local.csi.rustkube.io must be rejected: {agent_reasons:?}"
+    );
+    let (bare_reasons, _) = b.find_pod_volumes(&claims, unregistered);
+    assert!(
+        bare_reasons.contains(ConflictReasons::NODE_CONFLICT),
+        "node without any CSINode must be rejected: {bare_reasons:?}"
+    );
+    let (server_reasons, _) = b.find_pod_volumes(&claims, server);
+    assert!(
+        server_reasons.is_empty(),
+        "node advertising local.csi.rustkube.io must be accepted: {server_reasons:?}"
+    );
+
+    // External third-party drivers keep upstream behavior: no `CSIDriver`
+    // object means no `CSINode` requirement.
+    let ext_pv = pv("pv-ext", "1Gi", "ext", &["ReadWriteOnce"]);
+    let (ext_pv, ext_claim) = fully_bound(&ext_pv, &pvc("c-ext", "1Gi", "ext"));
+    b.upsert_pv(Arc::new(ext_pv));
+    b.upsert_pvc(Arc::new(ext_claim));
+    let ext_claims = b
+        .pod_claims(&named_pod("p-ext", "uid-p-ext", &["c-ext"]))
+        .unwrap()
+        .unwrap();
+    let (bare_ext, _) = b.find_pod_volumes(&ext_claims, unregistered);
+    assert!(
+        bare_ext.is_empty(),
+        "external driver without CSIDriver object must not require CSINode: {bare_ext:?}"
+    );
+}

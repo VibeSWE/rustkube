@@ -32,6 +32,7 @@ use rk_client_api::{
     NamespaceScope, Preconditions, RequestContext, ResourceObject, RkClient,
     USER_AGENT_KUBE_APISERVER, USER_AGENT_KUBE_CONTROLLER_MANAGER, UpdateOptions,
 };
+use rk_controller_manager::Kube;
 use rk_informer::ShutdownSignal;
 #[cfg(test)]
 use rk_raft_store::RaftStore;
@@ -44,12 +45,14 @@ use crate::authz::{
     ROLE_RESOURCE_CLAIM_CONTROLLER, ROLE_SA_CONTROLLER,
     apiserver_kubelet_client_cluster_role_binding, bootstrap_cluster_role_bindings_for_mode,
     bootstrap_cluster_roles, bootstrap_identity, has_dra_pdb_rbac_migrated,
-    has_persisted_cluster_roles, narrow_r1_service_account_rules, rbac_syncer_identity,
-    read_bootstrap_rbac_migration_marker, read_kubelet_client_migration_marker,
+    has_persisted_cluster_roles, local_csi_provisioner_cluster_role,
+    local_csi_provisioner_cluster_role_binding, narrow_r1_service_account_rules,
+    rbac_syncer_identity, read_bootstrap_rbac_migration_marker,
+    read_kubelet_client_migration_marker, read_local_csi_rbac_marker,
     resourceclaim_controller_cluster_role, resourceclaim_controller_cluster_role_binding,
     strip_node_scoped_resources, strip_r1_bootstrap_role_grants, write_bootstrap_marker,
     write_bootstrap_rbac_migration_marker, write_dra_pdb_rbac_migrated,
-    write_kubelet_client_migration_marker,
+    write_kubelet_client_migration_marker, write_local_csi_rbac_marker,
 };
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
@@ -1363,6 +1366,54 @@ pub(crate) async fn migrate_r1_bootstrap_cluster_role<C: RkClient, S: KvStore>(
     write_bootstrap_rbac_migration_marker(store, MIGRATION_V1_BOOTSTRAP_ROLE_NARROW).await
 }
 
+/// One-time grant of the in-process `local.csi.rustkube.io` provisioner's
+/// `ClusterRole` / `ClusterRoleBinding`
+/// ([`crate::authz::local_csi_provisioner_cluster_role`]): created if absent
+/// on any boot (fresh, restart, or upgrade of a store that predates the
+/// provisioner) until [`crate::authz::KEY_LOCAL_CSI_RBAC_MARKER`] records it,
+/// then never again — an administrator who later deletes or narrows them
+/// keeps that decision (the provisioner then simply gets `403`s).
+///
+/// # Errors
+/// [`ServerError`] on API or storage failure.
+pub(crate) async fn grant_local_csi_provisioner_rbac<C: RkClient, S: KvStore>(
+    client: &C,
+    ctx: &RequestContext,
+    store: &S,
+    enabled: bool,
+) -> Result<(), ServerError> {
+    if !enabled || read_local_csi_rbac_marker(store).await?.is_some() {
+        return Ok(());
+    }
+    let role = local_csi_provisioner_cluster_role();
+    let label = format!("ClusterRole/{}", role.metadata.name);
+    create_if_absent(client, ctx, &ClusterRoleObj(role), &label).await?;
+    let binding = local_csi_provisioner_cluster_role_binding();
+    let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
+    create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
+    write_local_csi_rbac_marker(store).await
+}
+
+/// The built-in `local.csi.rustkube.io` objects: the `local-path`
+/// (K3s-compatible default) and `local-csi` StorageClasses plus the
+/// CSIDriver, created if absent on every boot (an administrator's edits are
+/// kept; like K3s, a deleted one comes back on restart).
+///
+/// # Errors
+/// [`ServerError`] on API failure.
+async fn create_local_csi_objects<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+) -> Result<(), ServerError> {
+    for sc in crate::csi_provisioner::default_storage_classes() {
+        let label = format!("StorageClass/{}", sc.metadata.name);
+        create_if_absent(client, ctx, &Kube::new(sc), &label).await?;
+    }
+    let d = crate::csi_provisioner::csi_driver_object();
+    let label = format!("CSIDriver/{}", d.metadata.name);
+    create_if_absent(client, ctx, &Kube::new(d), &label).await
+}
+
 /// Reconciles `ClusterRoleBinding/system:node` so that the server-managed node
 /// subject matches ONLY the active `system:node:<node-name>`, replacing any
 /// stale previous `system:node:*` subject on node-name change.
@@ -1768,6 +1819,12 @@ where
             create_if_absent(&c, &ctx, &pc, &label).await
         });
     }
+    // Built-in `local.csi.rustkube.io` StorageClasses + CSIDriver.
+    if config.local_csi {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        wave2.spawn(async move { create_local_csi_objects(&c, &ctx).await });
+    }
     if plan == BootstrapPlan::UpgradePreMarker {
         // Narrow ONLY the PERSISTED `ClusterRole/system:node` rules in place (if
         // it still exists); never replace them with compiled defaults (which
@@ -1870,6 +1927,9 @@ where
     // Wave 5: the ordered one-time RBAC migrations, on EVERY plan (a full
     // bootstrap included: it only created what was absent above).
     crate::rbac_migration::run(client, &ctx, store).await?;
+    // Wave 5a: the built-in `local.csi.rustkube.io` provisioner's own
+    // one-time grant, on its own marker (`KEY_LOCAL_CSI_RBAC_MARKER`).
+    grant_local_csi_provisioner_rbac(client, &ctx, store, config.local_csi).await?;
 
     // Wave 5b: independent one-time RBAC migrations for clusters bootstrapped
     // before R2 narrowed `ClusterRole/system:rk-bootstrap` or before the API

@@ -42,6 +42,7 @@ use crate::config::ServerConfig;
 use crate::error::ServerError;
 use crate::log;
 use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
+use crate::volume_controllers::{VolumeControllersHandle, start_volume_controllers};
 
 #[cfg(target_os = "linux")]
 use crate::config::RuntimeMode;
@@ -65,6 +66,7 @@ where
 {
     controller_mgr: Option<Box<ManagerHandle>>,
     storage_protection: Option<Box<StorageProtectionHandle<AuditingLoopback<S>>>>,
+    volume_controllers: Option<Box<VolumeControllersHandle<AuditingLoopback<S>>>>,
     #[cfg(target_os = "linux")]
     proxy: Option<Box<ProxyRuntime>>,
 }
@@ -99,13 +101,14 @@ where
         Self {
             controller_mgr: None,
             storage_protection: None,
+            volume_controllers: None,
             #[cfg(target_os = "linux")]
             proxy: None,
         }
     }
 
     /// Live liveness flags for the running controller-manager tasks (core
-    /// controller manager + storage-protection controllers).
+    /// controller manager, storage-protection and volume controllers).
     pub(crate) fn controller_liveness(&self) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         let mut out = Vec::new();
         if let Some(cm) = &self.controller_mgr {
@@ -113,6 +116,9 @@ where
         }
         if let Some(sp) = &self.storage_protection {
             out.push(sp.liveness());
+        }
+        if let Some(vc) = &self.volume_controllers {
+            out.push(vc.liveness());
         }
         out
     }
@@ -166,6 +172,13 @@ where
             }
             match start_storage_protection_controllers(loopback) {
                 Ok(h) => addons.storage_protection = Some(Box::new(h)),
+                Err(e) => {
+                    let _teardown = Box::pin(addons.stop()).await;
+                    return Err(e);
+                }
+            }
+            match start_volume_controllers(loopback) {
+                Ok(h) => addons.volume_controllers = Some(Box::new(h)),
                 Err(e) => {
                     let _teardown = Box::pin(addons.stop()).await;
                     return Err(e);
@@ -256,6 +269,9 @@ where
     /// removed, or the run loop lost its applier (the table is then left in
     /// place, never deleted through a fresh applier).
     pub(crate) async fn stop(mut self) -> Result<(), ServerError> {
+        if let Some(vc) = self.volume_controllers.take() {
+            Box::pin(vc.shutdown()).await;
+        }
         if let Some(sp) = self.storage_protection.take() {
             Box::pin(sp.shutdown()).await;
         }

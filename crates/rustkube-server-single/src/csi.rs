@@ -53,15 +53,86 @@ pub fn plugins_registry_dir(kubelet_root: &Path) -> PathBuf {
     kubelet_root.join("plugins_registry")
 }
 
-/// Driver configuration of the node: storage under `<data-dir>/csi-local`,
-/// targets confined to `csi_root`, existing local-path roots adopted.
+/// Driver configuration of the node: storage under `<data-dir>/csi-local`
+/// (confined to `data_dir` without following symlinks), targets confined to
+/// `csi_root`, existing local-path roots adopted.
 #[must_use]
 pub fn local_driver_config(data_dir: &Path, node_name: &str, csi_root: &Path) -> LocalDriverConfig {
     let mut c = LocalDriverConfig::new(node_name, data_dir.join("csi-local"));
+    c.storage_base = Some(data_dir.to_path_buf());
     c.allowed_target_roots = vec![csi_root.to_path_buf()];
-    // Only roots that exist on this host (`/opt/local-path-provisioner`).
-    c.local_path_roots.retain(|p| p.is_dir());
+    // Standard Rancher/K3s local-path roots plus a per-data-dir root for
+    // unprivileged installations/tests; only real (non-symlink), readable
+    // directories (a root-owned `/var/lib/rancher/k3s/storage` on the host
+    // must not break unprivileged startup).
+    for extra in [
+        PathBuf::from("/var/lib/rancher/k3s/storage"),
+        data_dir.join("local-path-provisioner"),
+    ] {
+        if !c.local_path_roots.contains(&extra) {
+            c.local_path_roots.push(extra);
+        }
+    }
+    c.local_path_roots.retain(|p| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            && std::fs::read_dir(p).is_ok()
+    });
     c
+}
+
+/// The node's built-in driver, opened **once** per server process and
+/// shared by the node CSI stack ([`NodeCsi`]) and the in-process
+/// provisioner ([`crate::csi_provisioner`]): two driver instances over one
+/// storage root would each keep their own in-memory volume tables.
+#[derive(Clone)]
+pub enum LocalCsi {
+    /// `--no-local-csi`.
+    Disabled,
+    /// The opened driver.
+    Ready(LocalDriver),
+    /// Why the driver could not be opened (CSI volumes then fail their setup
+    /// with this reason; nothing is provisioned).
+    Failed(Arc<str>),
+}
+
+impl core::fmt::Debug for LocalCsi {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("LocalCsi::Disabled"),
+            Self::Ready(d) => f.debug_tuple("LocalCsi::Ready").field(&d.name()).finish(),
+            Self::Failed(why) => f.debug_tuple("LocalCsi::Failed").field(why).finish(),
+        }
+    }
+}
+
+impl LocalCsi {
+    /// Opens the driver of `config` (crash recovery included) under
+    /// `<data-dir>/csi-local`, targets confined to `<kubelet-root>/csi`.
+    #[must_use]
+    pub fn open(config: &crate::ServerConfig) -> Self {
+        if !config.local_csi || config.disable_agent {
+            return Self::Disabled;
+        }
+        let kubelet_root = config.data_dir.join("kubelet");
+        let root = csi_root(&kubelet_root);
+        let cfg = local_driver_config(&config.data_dir, &config.node_name, &root);
+        match LocalDriver::open(cfg) {
+            Ok(d) => Self::Ready(d),
+            Err(e) => Self::Failed(Arc::from(format!(
+                "open {}: {e}",
+                rk_csi_local::DRIVER_NAME
+            ))),
+        }
+    }
+
+    /// The opened driver.
+    #[must_use]
+    pub const fn driver(&self) -> Option<&LocalDriver> {
+        match self {
+            Self::Ready(d) => Some(d),
+            Self::Disabled | Self::Failed(_) => None,
+        }
+    }
 }
 
 type Backend = HybridBackend<CsiRegistryBackend>;
@@ -154,13 +225,29 @@ impl NodeCsi {
         plugins_dir: &Path,
         node_name: &str,
     ) -> Result<Self, String> {
-        let runtime = tokio::runtime::Handle::try_current()
-            .map_err(|e| format!("the CSI volume manager needs a Tokio runtime: {e}"))?;
         for dir in [csi_root, plugins_dir] {
             std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
         let driver = LocalDriver::open(config)
             .map_err(|e| format!("open {}: {e}", rk_csi_local::DRIVER_NAME))?;
+        Self::start_with_driver(driver, csi_root, plugins_dir, node_name)
+    }
+
+    /// [`Self::start`] over an already opened (shared) driver.
+    ///
+    /// # Errors
+    /// Registration-directory or volume-manager start-up failures.
+    pub fn start_with_driver(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+    ) -> Result<Self, String> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|e| format!("the CSI volume manager needs a Tokio runtime: {e}"))?;
+        for dir in [csi_root, plugins_dir] {
+            std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        }
         let registry = CsiPluginRegistry::new();
         let backend = HybridBackend::new(driver.clone(), CsiRegistryBackend::new(registry.clone()));
         let manager = VolumeManager::new(
@@ -415,6 +502,33 @@ pub fn node_csi_host(
     }
 }
 
+/// [`node_csi_host`] over the server's shared [`LocalCsi`] driver (never a
+/// second driver instance on the same storage root).
+#[must_use]
+pub fn node_csi_host_with(
+    local: &LocalCsi,
+    kubelet_root: &Path,
+    node_name: &str,
+) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>) {
+    let started = match local {
+        LocalCsi::Ready(driver) => NodeCsi::start_with_driver(
+            driver.clone(),
+            &csi_root(kubelet_root),
+            &plugins_registry_dir(kubelet_root),
+            node_name,
+        ),
+        LocalCsi::Failed(why) => Err(why.to_string()),
+        LocalCsi::Disabled => Err(format!("{} is disabled", rk_csi_local::DRIVER_NAME)),
+    };
+    match started {
+        Ok(csi) => {
+            let csi = Arc::new(csi);
+            (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))
+        }
+        Err(why) => (Arc::new(UnavailableCsi(why)), None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::MetadataExt;
@@ -657,5 +771,50 @@ mod tests {
             .expect_err("unavailable");
         assert!(e.detail().contains("storage root unusable"), "{e}");
         host.unpublish("uid").expect("nothing to tear down");
+    }
+
+    /// Astra R1 P1-4: `<data-dir>/csi-local` (or `<data-dir>/csi-local/volumes`)
+    /// being a symlink to another directory must fail `LocalCsi::open` before
+    /// creating anything in the symlink target.
+    #[test]
+    fn local_csi_open_refuses_symlinked_csi_local_and_volumes_dirs() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, data.join("csi-local")).expect("symlink");
+
+        let cfg = crate::ServerConfig::new(&data);
+        let opened = LocalCsi::open(&cfg);
+        assert!(
+            matches!(opened, LocalCsi::Failed(_)),
+            "symlinked csi-local must be refused, got {opened:?}"
+        );
+        assert!(
+            std::fs::read_dir(&outside)
+                .expect("read outside")
+                .next()
+                .is_none(),
+            "startup must not create anything in the symlink target"
+        );
+
+        // Replace with real `csi-local` dir, but plant a symlink at `volumes`.
+        std::fs::remove_file(data.join("csi-local")).expect("rm link");
+        std::fs::create_dir_all(data.join("csi-local")).expect("mkdir csi-local");
+        std::os::unix::fs::symlink(&outside, data.join("csi-local").join("volumes"))
+            .expect("symlink volumes");
+        let opened2 = LocalCsi::open(&cfg);
+        assert!(
+            matches!(opened2, LocalCsi::Failed(_)),
+            "symlinked csi-local/volumes must be refused, got {opened2:?}"
+        );
+        assert!(
+            std::fs::read_dir(&outside)
+                .expect("read outside")
+                .next()
+                .is_none(),
+            "startup must not create anything in symlinked volumes target"
+        );
     }
 }

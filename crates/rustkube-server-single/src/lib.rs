@@ -45,6 +45,7 @@ pub mod controllers;
 #[cfg(feature = "cri")]
 pub mod cri;
 pub mod csi;
+pub mod csi_provisioner;
 pub mod error;
 pub mod ha_server;
 pub mod ha_voter;
@@ -66,6 +67,7 @@ pub mod reseal;
 pub mod server;
 pub mod storage_protection;
 pub mod store;
+pub mod volume_controllers;
 
 #[cfg(target_os = "linux")]
 pub use addons::{describe_socket_lb_wiring, proxy_controller_config};

@@ -72,16 +72,17 @@ pub const BOOTSTRAP_MARKER_IN_PROGRESS: &[u8] = b"in-progress";
 /// bootstrap marker ([`BOOTSTRAP_MARKER_KEY`]) and every one-time RBAC migration
 /// marker (`rustkube_server_single::authz::{KEY_RBAC_MIGRATION_MARKER,
 /// KEY_KUBELET_CLIENT_RBAC_MIGRATION, KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER,
-/// KEY_DRA_PDB_RBAC_MIGRATED}`, `node_role::KEY_NODE_ROLE_MIGRATION_MARKER`;
-/// pinned by a test). Each records a grant applied once; dropping it would
-/// re-apply the grant on first boot.
-pub const SERVER_MARKER_KEYS: [&[u8]; 6] = [
+/// KEY_DRA_PDB_RBAC_MIGRATED, KEY_LOCAL_CSI_RBAC_MARKER}`,
+/// `node_role::KEY_NODE_ROLE_MIGRATION_MARKER`; pinned by a test). Each records
+/// a grant applied once; dropping it would re-apply the grant on first boot.
+pub const SERVER_MARKER_KEYS: [&[u8]; 7] = [
     BOOTSTRAP_MARKER_KEY,
     b"/registry/rustkube.internal/single-node-rbac-migration",
     b"/registry/rustkube.internal/single-node-kubelet-client-rbac-migration",
     b"/registry/rustkube.internal/single-node-bootstrap-rbac-migration",
     b"/registry/rustkube.internal/single-node-node-role-migration",
     b"/registry/rustkube.internal/single-node-dra-pdb-rbac",
+    b"/registry/rustkube.internal/single-node-local-csi-provisioner-rbac",
 ];
 
 /// The exact key of the API server's etcd health probe (`<prefix>/health`).

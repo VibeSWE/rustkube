@@ -27,10 +27,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rk_csi_node::{Code, Status};
-use rk_mount::rustix::fs::{AtFlags, OFlags, RenameFlags, renameat_with, unlinkat};
+use rk_mount::rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, renameat_with, unlinkat};
 
 use crate::btrfs::{Btrfs, CommandRunner, SystemRunner};
-use crate::confine::{ConfinedRoot, InodeId, identity_of_fd, overlaps, real_path, validate_id};
+use crate::confine::{
+    ConfinedRoot, InodeId, identity_of_fd, open_dir_no_follow, overlaps, validate_id,
+};
 use crate::error;
 use crate::local_path::{DEFAULT_LOCAL_PATH_ROOT, LocalPathDir};
 use crate::publish::PublishMode;
@@ -75,6 +77,9 @@ pub struct LocalDriverConfig {
     pub node_id: String,
     /// Storage root: `volumes/`, `snapshots/` and `state/` live here.
     pub storage_root: PathBuf,
+    /// Optional ancestor directory that [`Self::storage_root`] must live
+    /// beneath without traversing any symlink (e.g. the server's `data_dir`).
+    pub storage_base: Option<PathBuf>,
     /// `rancher.io/local-path` base directories whose PV directories may be
     /// adopted in place ([`DEFAULT_LOCAL_PATH_ROOT`]). Missing roots are
     /// ignored.
@@ -120,6 +125,7 @@ impl LocalDriverConfig {
             driver_name: DRIVER_NAME.to_owned(),
             node_id: node_id.to_owned(),
             storage_root: storage_root.into(),
+            storage_base: None,
             local_path_roots: vec![PathBuf::from(DEFAULT_LOCAL_PATH_ROOT)],
             allowed_target_roots: vec![PathBuf::from(DEFAULT_KUBELET_ROOT)],
             backend: BackendSelection::Auto,
@@ -404,6 +410,15 @@ fn not_owned(abs: &Path, why: &str) -> Status {
             abs.display()
         ),
     )
+}
+
+struct OpenedLocalPath<'a> {
+    root: &'a ConfinedRoot,
+    _fd: OwnedFd,
+    canon: PathBuf,
+    identity: InodeId,
+    fsid: u64,
+    subvol_uuid: Option<String>,
 }
 
 impl Inner {
@@ -720,22 +735,12 @@ impl Inner {
         )
     }
 
-    /// Adopts an existing directory `abs` (beneath a configured local-path
-    /// root) in place as volume `id`. Nothing is copied or modified: only a
-    /// record carrying the directory's identity is written.
-    ///
-    /// Serialized by the adoption lock and exclusive: the directory must
-    /// not be (or overlap — be an ancestor or descendant of) the directory
-    /// of any other volume, nor overlap the driver's storage root. The
-    /// record stores the canonical, symlink-free path of the pinned inode.
-    pub(crate) fn adopt(
-        &self,
-        id: &str,
-        abs: &Path,
-        capacity_bytes: u64,
-        from_scan: bool,
-    ) -> Result<VolumeRecord, Status> {
-        validate_id("volume id", id)?;
+    /// Opens and verifies a candidate `rancher.io/local-path` directory `abs`
+    /// strictly beneath one of the configured `local_path_roots` (without
+    /// following escapes or touching the driver's own storage root), returning
+    /// its pinned root, open fd, canonical path, persistent identity, and
+    /// btrfs subvolume UUID (if any).
+    fn open_local_path_source(&self, abs: &Path) -> Result<OpenedLocalPath<'_>, Status> {
         if !abs.is_absolute()
             || abs.components().any(|c| {
                 matches!(
@@ -770,7 +775,7 @@ impl Inner {
         // publish re-verifies it. A root whose UUID cannot be read is not
         // adopted.
         let subvol_uuid = self.storage.subvolume_root_uuid(fd.as_fd())?;
-        let canon = real_path(fd.as_fd())?;
+        let canon = crate::confine::real_path_unhooked(fd.as_fd())?;
         if !canon.starts_with(root.path()) || canon == root.path() {
             return Err(error::status(
                 Code::PermissionDenied,
@@ -791,6 +796,40 @@ impl Inner {
                 ),
             ));
         }
+        Ok(OpenedLocalPath {
+            root,
+            _fd: fd,
+            canon,
+            identity,
+            fsid,
+            subvol_uuid,
+        })
+    }
+
+    /// Adopts an existing directory `abs` (beneath a configured local-path
+    /// root) in place as volume `id`. Nothing is copied or modified: only a
+    /// record carrying the directory's identity is written.
+    ///
+    /// Serialized by the adoption lock and exclusive: the directory must
+    /// not be (or overlap — be an ancestor or descendant of) the directory
+    /// of any other volume, nor overlap the driver's storage root. The
+    /// record stores the canonical, symlink-free path of the pinned inode.
+    pub(crate) fn adopt(
+        &self,
+        id: &str,
+        abs: &Path,
+        capacity_bytes: u64,
+        from_scan: bool,
+    ) -> Result<VolumeRecord, Status> {
+        validate_id("volume id", id)?;
+        let OpenedLocalPath {
+            root,
+            _fd,
+            canon,
+            identity,
+            fsid,
+            subvol_uuid,
+        } = self.open_local_path_source(abs)?;
         let _adopting = self
             .adopt_lock
             .lock()
@@ -825,6 +864,10 @@ impl Inner {
             created_unix: now().0,
             staging: None,
             subvol_uuid,
+            claim_uid: None,
+            pv_uid: None,
+            uncommitted: false,
+            publish_attempted: false,
         };
         self.store.put_volume(&rec)?;
         let was_retained = {
@@ -917,11 +960,69 @@ impl Inner {
     /// Volume `id` from the tables, or lazily adopted from a node call's
     /// `volume_context` (`local.csi.rustkube.io/path` beneath a local-path
     /// root) for statically migrated PVs.
+    ///
+    /// When `local.csi.rustkube.io/origin == "local-path"`, the requested
+    /// directory is ALWAYS opened under an allowed local-path root and its
+    /// canonical path + persistent identity verified against any existing
+    /// record for `id`, so a restored same-name PV pointing to directory B
+    /// can never silently mount retained directory A.
     pub(crate) fn resolve_volume(
         &self,
         id: &str,
         ctx: &BTreeMap<String, String>,
     ) -> Result<VolumeRecord, Status> {
+        let origin = ctx.get(crate::local_path::CTX_ORIGIN).map(String::as_str);
+        if origin == Some("local-path") {
+            let Some(path) = ctx.get(crate::local_path::CTX_PATH) else {
+                return Err(error::invalid(format!(
+                    "local-path volume {id} requires {}",
+                    crate::local_path::CTX_PATH
+                )));
+            };
+            let OpenedLocalPath {
+                canon,
+                identity,
+                fsid,
+                subvol_uuid,
+                ..
+            } = self.open_local_path_source(Path::new(path))?;
+            if let Some(rec) = self.tables().volumes.get(id).cloned() {
+                return match rec.phase {
+                    Phase::Ready => {
+                        let same_inode = identity.matches_persistent(fsid, rec.identity, rec.fsid);
+                        let same_subvol = rec.subvol_uuid == subvol_uuid;
+                        if !rec.origin.is_adopted()
+                            || rec.path != canon
+                            || !same_inode
+                            || !same_subvol
+                        {
+                            return Err(error::status(
+                                Code::FailedPrecondition,
+                                format!(
+                                    "volume {id} is already recorded at {} (origin {}, identity {:?}), \
+                                     refusing to publish requested local-path {} (identity {:?})",
+                                    rec.path.display(),
+                                    rec.origin.as_str(),
+                                    rec.identity,
+                                    canon.display(),
+                                    identity
+                                ),
+                            ));
+                        }
+                        Ok(rec)
+                    }
+                    Phase::Creating | Phase::Deleting => Err(error::status(
+                        Code::Aborted,
+                        format!("volume {id} is being created or deleted"),
+                    )),
+                };
+            }
+            let cap = ctx
+                .get(crate::local_path::CTX_CAPACITY)
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            return self.adopt(id, Path::new(path), cap, false);
+        }
         if let Some(rec) = self.tables().volumes.get(id).cloned() {
             return match rec.phase {
                 Phase::Ready => Ok(rec),
@@ -931,17 +1032,7 @@ impl Inner {
                 )),
             };
         }
-        let origin = ctx.get(crate::local_path::CTX_ORIGIN).map(String::as_str);
-        match (ctx.get(crate::local_path::CTX_PATH), origin) {
-            (Some(path), Some("local-path")) => {
-                let cap = ctx
-                    .get(crate::local_path::CTX_CAPACITY)
-                    .and_then(|c| c.parse().ok())
-                    .unwrap_or(0);
-                self.adopt(id, Path::new(path), cap, false)
-            }
-            _ => Err(error::not_found(format!("volume {id} does not exist"))),
-        }
+        Err(error::not_found(format!("volume {id} does not exist")))
     }
 
     /// Persists the current publication table.
@@ -1026,12 +1117,32 @@ impl LocalDriver {
                 "allowed_target_roots must name at least one absolute directory",
             ));
         }
-        // Read-only, before anything is created, taken over or mutated: an
-        // incomplete legacy record keeps the previous driver serving.
-        if upgrade_gate {
-            crate::recovery::check_upgrade_ready(&config.storage_root.join("state"))?;
+        // Read-only probe before anything is created, taken over or mutated:
+        // refuses a symlinked storage root / state dir immediately, and lets
+        // an incomplete legacy record keep the previous driver serving.
+        match ConfinedRoot::open_no_follow(
+            &config.storage_root,
+            config.storage_base.as_deref(),
+            false,
+        ) {
+            Ok(existing_root) => match open_dir_no_follow(existing_root.fd(), "state") {
+                Ok(state_fd) => {
+                    if upgrade_gate {
+                        let state_path = crate::confine::real_path_unhooked(state_fd.as_fd())?;
+                        crate::recovery::check_upgrade_ready(&state_path)?;
+                    }
+                }
+                Err(e) if e.code() == Code::NotFound => {}
+                Err(e) => return Err(e),
+            },
+            Err(e) if e.code() == Code::NotFound => {}
+            Err(e) => return Err(e),
         }
-        let root = ConfinedRoot::open(&config.storage_root, true)?;
+        let root = ConfinedRoot::open_no_follow(
+            &config.storage_root,
+            config.storage_base.as_deref(),
+            true,
+        )?;
         let btrfs = Btrfs::new(runner, &config.btrfs_program);
         let storage = Storage::init(
             root.path(),
@@ -1040,17 +1151,17 @@ impl LocalDriver {
             config.require_quota,
             config.snapshot_copy_fallback,
         )?;
+        let dir_mode = Mode::from_raw_mode(0o755);
+        drop(root.ensure_subdir("volumes", dir_mode)?);
+        drop(root.ensure_subdir("snapshots", dir_mode)?);
         let volumes_dir = root.path().join("volumes");
         let snapshots_dir = root.path().join("snapshots");
-        for d in [&volumes_dir, &snapshots_dir] {
-            std::fs::create_dir_all(d).map_err(|e| error::io("create storage dir", &e))?;
-        }
-        let store = StateStore::open(&root.path().join("state"))?;
+        let store = StateStore::open_at(root.fd(), "state")?;
         let trash = crate::storage::open_trash_root(root.fd())?;
         let local_path_roots = config
             .local_path_roots
             .iter()
-            .filter_map(|p| ConfinedRoot::open(p, false).ok())
+            .filter_map(|p| ConfinedRoot::open_no_follow(p, None, false).ok())
             .collect();
         let publish_mode = config.publish_mode.resolve();
         let permits = config.max_blocking_ops.max(1);

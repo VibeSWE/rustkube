@@ -37,11 +37,19 @@ pub const CTX_ORIGIN: &str = "local.csi.rustkube.io/origin";
 pub const CTX_BACKEND: &str = "local.csi.rustkube.io/backend";
 /// Volume-context key carrying the capacity of an adopted volume.
 pub const CTX_CAPACITY: &str = "local.csi.rustkube.io/capacity-bytes";
+/// Volume-context key carrying the originating PVC UID recorded at creation.
+pub const CTX_CLAIM_UID: &str = "local.csi.rustkube.io/claim-uid";
 
 /// `CreateVolume` parameter (external-provisioner `--extra-create-metadata`).
 pub const PARAM_PVC_NAME: &str = "csi.storage.k8s.io/pvc/name";
 /// `CreateVolume` parameter (external-provisioner `--extra-create-metadata`).
 pub const PARAM_PVC_NAMESPACE: &str = "csi.storage.k8s.io/pvc/namespace";
+/// `CreateVolume` parameter binding the volume to its originating PVC UID.
+pub const PARAM_CLAIM_UID: &str = "local.csi.rustkube.io/claim-uid";
+/// `CreateVolume` parameter marking a newly created volume as uncommitted until
+/// its PersistentVolume object is published and bound via
+/// [`crate::LocalDriver::commit_volume_owner`].
+pub const PARAM_UNCOMMITTED: &str = "local.csi.rustkube.io/uncommitted";
 
 /// A parsed `<pv-name>_<namespace>_<pvc-name>` directory name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

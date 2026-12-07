@@ -247,7 +247,7 @@ pub const MIGRATION_V6_CONTROLLER_IDENTITIES: &[u8] = b"v6-controller-identities
 /// ([`storage_protection_cluster_role`]) once. The ordered table of all
 /// migrations is [`crate::rbac_migration::MIGRATIONS`].
 pub const MIGRATION_V7_STORAGE_PROTECTION: &[u8] = b"v7-storage-protection";
-/// Migration marker (current): on top of
+/// Migration marker: on top of
 /// [`MIGRATION_V7_STORAGE_PROTECTION`], an **exact** v5 controller-manager
 /// `ClusterRole` ([`crate::rbac_migration::controller_manager_rules_v5`]) was
 /// upgraded in place to the role that also covers the DaemonSet,
@@ -258,6 +258,15 @@ pub const MIGRATION_V7_STORAGE_PROTECTION: &[u8] = b"v7-storage-protection";
 /// subresources, and `get` on `*/scale`). Administrator deletions and
 /// customisations are preserved, as before.
 pub const MIGRATION_V8_WORKLOAD_CONTROLLERS: &[u8] = b"v8-workload-controllers";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V8_WORKLOAD_CONTROLLERS`], the PV / PVC binder and the CSI
+/// attach-detach controller ([`crate::volume_controllers`]) were granted
+/// their own narrowly scoped, revocable role
+/// ([`volume_controllers_cluster_role`]) once — the V7 pattern: a separate
+/// identity, so the shared `system:rk-controller-manager` role is never
+/// patched for them. Administrator deletions and customisations are
+/// preserved, as before.
+pub const MIGRATION_V9_VOLUME_CONTROLLERS: &[u8] = b"v9-volume-controllers";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -371,6 +380,51 @@ pub async fn write_rbac_migration_marker<S: KvStore>(
     }
 }
 
+/// Server-private key recording that the in-process `local.csi.rustkube.io`
+/// provisioner's `ClusterRole` / `ClusterRoleBinding`
+/// ([`local_csi_provisioner_cluster_role`]) were granted once (outside all
+/// Kubernetes API prefixes). Present ⇒ never granted again, so an admin who
+/// deletes or narrows them keeps that decision.
+pub const KEY_LOCAL_CSI_RBAC_MARKER: &[u8] =
+    b"/registry/rustkube.internal/single-node-local-csi-provisioner-rbac";
+/// Payload of [`KEY_LOCAL_CSI_RBAC_MARKER`].
+pub const MIGRATION_V1_LOCAL_CSI_PROVISIONER: &[u8] = b"v1-local-csi-provisioner";
+
+/// Reads [`KEY_LOCAL_CSI_RBAC_MARKER`] (`None` when never written).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_local_csi_rbac_marker<S: KvStore>(
+    store: &S,
+) -> Result<Option<Vec<u8>>, ServerError> {
+    store
+        .get(KEY_LOCAL_CSI_RBAC_MARKER, None)
+        .await
+        .map(|(entry, _)| entry.map(|e| e.value.to_vec()))
+        .map_err(|e| err_storage(format!("read local CSI RBAC marker: {e}")))
+}
+
+/// Persists [`MIGRATION_V1_LOCAL_CSI_PROVISIONER`] under
+/// [`KEY_LOCAL_CSI_RBAC_MARKER`].
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn write_local_csi_rbac_marker<S: KvStore>(store: &S) -> Result<(), ServerError> {
+    match store
+        .txn(TxnRequest::put(
+            KEY_LOCAL_CSI_RBAC_MARKER,
+            MIGRATION_V1_LOCAL_CSI_PROVISIONER.to_vec(),
+        ))
+        .await
+        .map_err(|e| err_storage(format!("write local CSI RBAC marker: {e}")))?
+    {
+        TxnOutcome::Committed { .. } => Ok(()),
+        TxnOutcome::Conflict { .. } => Err(err_storage(
+            "unexpected conflict writing local CSI RBAC marker",
+        )),
+    }
+}
+
 /// Server-private key recording one-time upgrade migrations of
 /// `ClusterRole/system:rk-bootstrap` (outside all Kubernetes API prefixes).
 pub const KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER: &[u8] =
@@ -472,6 +526,9 @@ pub const ROLE_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-control
 /// `ClusterRole` (and binding) of
 /// [`crate::storage_protection::STORAGE_PROTECTION_USER`].
 pub const ROLE_STORAGE_PROTECTION: &str = crate::storage_protection::STORAGE_PROTECTION_USER;
+/// `ClusterRole` (and binding) of
+/// [`crate::volume_controllers::VOLUME_CONTROLLERS_USER`].
+pub const ROLE_VOLUME_CONTROLLERS: &str = crate::volume_controllers::VOLUME_CONTROLLERS_USER;
 
 /// `CN` of the unprivileged client certificate the API server presents to kubelets
 /// (upstream kubeadm `certlist.go:320`, never in `system:masters`).
@@ -824,6 +881,59 @@ pub fn bootstrap_cluster_role() -> ClusterRole {
         ]),
         aggregation_rule: None,
     }
+}
+
+/// Least-privilege `ClusterRole` of the in-process `local.csi.rustkube.io` /
+/// `rancher.io/local-path` provisioner (upstream `external-provisioner-runner`
+/// narrowed to what [`crate::csi_provisioner`] does): PVs
+/// `get/list/watch/create/update/delete` (provision, finalizer, reclaim),
+/// PVCs and StorageClasses read-only, its node's `CSINode`
+/// `get/create/update`, Nodes `get` (the `CSINode` owner reference), and
+/// Events `create`. No Secrets, no Pods, no PVC writes, no `patch`.
+#[must_use]
+pub fn local_csi_provisioner_cluster_role() -> ClusterRole {
+    let rule = |verbs: &[&str], group: &str, resources: &[&str]| PolicyRule {
+        verbs: Some(strs(verbs)),
+        api_groups: vec![group.to_owned()],
+        resources: strs(resources),
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    };
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(crate::csi_provisioner::ROLE_LOCAL_CSI_PROVISIONER),
+        rules: Some(vec![
+            rule(
+                &["create", "delete", "get", "list", "update", "watch"],
+                "",
+                &["persistentvolumes"],
+            ),
+            rule(&["get", "list", "watch"], "", &["persistentvolumeclaims"]),
+            rule(&["get"], "", &["nodes"]),
+            rule(&["create"], "", &["events"]),
+            rule(
+                &["get", "list", "watch"],
+                "storage.k8s.io",
+                &["storageclasses"],
+            ),
+            rule(
+                &["create", "get", "update"],
+                "storage.k8s.io",
+                &["csinodes"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds `User("system:rk-local-csi-provisioner")` to
+/// [`local_csi_provisioner_cluster_role`].
+#[must_use]
+pub fn local_csi_provisioner_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        crate::csi_provisioner::ROLE_LOCAL_CSI_PROVISIONER,
+        crate::csi_provisioner::USER_LOCAL_CSI_PROVISIONER,
+    )
 }
 
 /// Returns the `ClusterRoleBinding` binding `User("system:rk-bootstrap")`.
@@ -1275,6 +1385,67 @@ pub fn storage_protection_cluster_role_binding() -> ClusterRoleBinding {
     )
 }
 
+/// Narrowly scoped, revocable `ClusterRole` of the in-process PV / PVC
+/// binder and CSI attach-detach controller
+/// ([`crate::volume_controllers::VOLUME_CONTROLLERS_USER`]): exactly what
+/// the two controllers read and write, the shape of upstream's
+/// `persistent-volume-binder` / `attachdetach-controller` roles narrowed to
+/// what this server runs (no provisioning, recycling, events or secrets).
+///
+/// * PVs / PVCs: `get`, `list`, `watch`, `update` (bind, `claimRef`,
+///   annotations); their `status`: `update` (phases).
+/// * Pods, Nodes: `get`, `list`, `watch`; `nodes/status`: `patch`, `update`
+///   (`volumesAttached`).
+/// * `storage.k8s.io` StorageClasses, CSIDrivers, CSINodes: read-only;
+///   VolumeAttachments: read, `create`, `delete` (never `update`: the
+///   external attacher owns the status).
+///
+/// Nothing the storage-protection controllers' own role
+/// ([`storage_protection_cluster_role`]) holds for its finalizers
+/// (VolumeAttributesClasses, events) is granted here.
+#[must_use]
+pub fn volume_controllers_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_VOLUME_CONTROLLERS),
+        rules: Some(vec![
+            wildcard_rule(
+                &["get", "list", "update", "watch"],
+                &[""],
+                &["persistentvolumeclaims", "persistentvolumes"],
+            ),
+            wildcard_rule(
+                &["update"],
+                &[""],
+                &["persistentvolumeclaims/status", "persistentvolumes/status"],
+            ),
+            wildcard_rule(&["get", "list", "watch"], &[""], &["nodes", "pods"]),
+            wildcard_rule(&["patch", "update"], &[""], &["nodes/status"]),
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &["storage.k8s.io"],
+                &["csidrivers", "csinodes", "storageclasses"],
+            ),
+            wildcard_rule(
+                &["create", "delete", "get", "list", "watch"],
+                &["storage.k8s.io"],
+                &["volumeattachments"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`volume_controllers_cluster_role`] to
+/// [`crate::volume_controllers::VOLUME_CONTROLLERS_USER`].
+#[must_use]
+pub fn volume_controllers_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        ROLE_VOLUME_CONTROLLERS,
+        crate::volume_controllers::VOLUME_CONTROLLERS_USER,
+    )
+}
+
 fn is_node_graph_scoped_resource(resource: &str) -> bool {
     let base = resource.split_once('/').map_or(resource, |(b, _)| b);
     matches!(
@@ -1630,6 +1801,16 @@ impl BootstrapPhaseAuthorizer {
                         .iter()
                         .any(|(n, _)| *n == res.name)
             }
+            // The built-in `local.csi.rustkube.io` StorageClasses and CSIDriver
+            // (`crate::csi_provisioner`), by name only.
+            ("storage.k8s.io", "storageclasses", "", "create") => {
+                res.name.is_empty() || is_local_csi_class(res.name)
+            }
+            ("storage.k8s.io", "storageclasses", "", "get") => is_local_csi_class(res.name),
+            ("storage.k8s.io", "csidrivers", "", "create") => {
+                res.name.is_empty() || res.name == rk_csi_local::DRIVER_NAME
+            }
+            ("storage.k8s.io", "csidrivers", "", "get") => res.name == rk_csi_local::DRIVER_NAME,
             ("", "namespaces" | "serviceaccounts", "", "create" | "get")
             | (
                 "rbac.authorization.k8s.io",
@@ -1643,6 +1824,11 @@ impl BootstrapPhaseAuthorizer {
             _ => false,
         }
     }
+}
+
+fn is_local_csi_class(name: &str) -> bool {
+    name == crate::csi_provisioner::STORAGE_CLASS_LOCAL_PATH
+        || name == crate::csi_provisioner::STORAGE_CLASS_LOCAL_CSI
 }
 
 impl RbacTraitAuthorizer for BootstrapPhaseAuthorizer {

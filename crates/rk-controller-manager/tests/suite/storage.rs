@@ -2283,3 +2283,170 @@ async fn detach_keeps_a_fenced_reservation_until_the_fence_elapsed() {
     .await;
     stop(h).await;
 }
+
+/// Astra R1 P1-5: a PVC with omitted `spec.storageClassName` (`None`) resolves
+/// to the unique default `StorageClass` (`is-default-class: "true"`), while an
+/// explicit `Some("")` stays opted out and never receives the default class.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn omitted_storage_class_resolves_to_unique_default_while_empty_opts_out() {
+    let server = FakeServer::new();
+    make_ns(&server, "defsc").await;
+    let mut sc = class("local-path", "Immediate", "rancher.io/local-path");
+    sc.metadata.annotations = Some(BTreeMap::from([(
+        rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS.to_owned(),
+        "true".to_owned(),
+    )]));
+    server.create_now(sc);
+
+    let mut omitted = pvc("defsc", "c-omitted", "1Gi", "");
+    omitted.spec.storage_class_name = None;
+    server.create_now(omitted);
+
+    let mut optout = pvc("defsc", "c-optout", "1Gi", "");
+    optout.spec.storage_class_name = Some(String::new());
+    server.create_now(optout);
+
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+    eventually(
+        &server,
+        "defsc",
+        "omitted PVC assigned default class",
+        || {
+            pvc_of(&server, "defsc", "c-omitted").is_some_and(|c| {
+                c.spec.storage_class_name.as_deref() == Some("local-path")
+                    && c.metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get(ANN_STORAGE_PROVISIONER))
+                        .map(String::as_str)
+                        == Some("rancher.io/local-path")
+            })
+        },
+    )
+    .await;
+    consistently(
+        "explicit empty storageClassName stays opted out",
+        Duration::from_millis(400),
+        || {
+            pvc_of(&server, "defsc", "c-optout").is_some_and(|c| {
+                c.spec.storage_class_name.as_deref() == Some("")
+                    && c.metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get(ANN_STORAGE_PROVISIONER))
+                        .is_none()
+            })
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// Astra R2 P1-6: named PVCs (`spec.volumeName` set) resolve the unique default
+/// StorageClass when `spec.storageClassName` is omitted (while keeping explicit
+/// `Some("")` opted out) AND enforce `spec.selector` before binding a named PV
+/// even when the PV carries a matching `claimRef`.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_pvc_resolves_default_class_and_enforces_selector() {
+    let server = FakeServer::new();
+    make_ns(&server, "named").await;
+    let mut sc = class("local-path", "Immediate", "kubernetes.io/no-provisioner");
+    sc.metadata.annotations = Some(BTreeMap::from([(
+        rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS.to_owned(),
+        "true".to_owned(),
+    )]));
+    server.create_now(sc);
+
+    // 1. Named PVC with omitted storageClassName binds to an Available PV in
+    // the default class once default-class assignment runs.
+    server.create_now(pv("pv-def-named", "1Gi", "local-path", None));
+    let mut omitted_named = pvc("named", "c-omitted-named", "1Gi", "");
+    omitted_named.spec.storage_class_name = None;
+    "pv-def-named".clone_into(&mut omitted_named.spec.volume_name);
+    server.create_now(omitted_named);
+
+    // 2. Named PVC with explicit empty storageClassName ("") opts out of
+    // default class assignment and stays Pending against a default-class PV.
+    server.create_now(pv("pv-def-optout", "1Gi", "local-path", None));
+    let mut optout_named = pvc("named", "c-optout-named", "1Gi", "");
+    optout_named.spec.storage_class_name = Some(String::new());
+    "pv-def-optout".clone_into(&mut optout_named.spec.volume_name);
+    server.create_now(optout_named);
+
+    // 3. Named PVC with a label selector pointing at a pre-bound PV (matching
+    // `claimRef`) whose labels fail the selector must NOT bind until labels match.
+    let mut sel_claim = pvc("named", "c-sel-named", "1Gi", "local-path");
+    "pv-prebound-sel".clone_into(&mut sel_claim.spec.volume_name);
+    sel_claim.spec.selector = Some(Box::new(rk_api_meta::LabelSelector {
+        match_labels: Some(labels(&[("tier", "gold")])),
+        match_expressions: Vec::new(),
+    }));
+    let created_sel = server.create_now(sel_claim);
+
+    let mut prebound = pv("pv-prebound-sel", "1Gi", "local-path", None);
+    prebound.metadata.labels = Some(labels(&[("tier", "silver")]));
+    prebound.spec.claim_ref = Some(Box::new(ObjectReference {
+        namespace: "named".to_owned(),
+        name: "c-sel-named".to_owned(),
+        uid: created_sel.metadata.uid.clone(),
+        ..ObjectReference::default()
+    }));
+    server.create_now(prebound);
+
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+
+    eventually(
+        &server,
+        "named",
+        "omitted-class named PVC assigned default class and Bound",
+        || {
+            pvc_of(&server, "named", "c-omitted-named").is_some_and(|c| {
+                c.spec.storage_class_name.as_deref() == Some("local-path")
+                    && c.status.phase == "Bound"
+                    && c.spec.volume_name == "pv-def-named"
+            }) && pv_of(&server, "pv-def-named").is_some_and(|p| p.status.phase == "Bound")
+        },
+    )
+    .await;
+
+    consistently(
+        "explicit empty class opt-out and mismatched selector named PVCs stay Pending",
+        Duration::from_millis(500),
+        || {
+            pvc_of(&server, "named", "c-optout-named").is_some_and(|c| {
+                c.spec.storage_class_name.as_deref() == Some("") && c.status.phase == "Pending"
+            }) && pvc_of(&server, "named", "c-sel-named")
+                .is_some_and(|c| c.status.phase == "Pending")
+                && !pvc_of(&server, "named", "c-sel-named")
+                    .is_some_and(|c| has_annotation(&c.metadata, ANN_BIND_COMPLETED))
+        },
+    )
+    .await;
+
+    // Updating the pre-bound PV's labels to satisfy the selector allows binding.
+    let mut fixed_pv = pv_of(&server, "pv-prebound-sel").unwrap();
+    fixed_pv.metadata.labels = Some(labels(&[("tier", "gold")]));
+    server.update_now(fixed_pv);
+    eventually(
+        &server,
+        "named",
+        "named PVC with matching selector now Bound",
+        || {
+            pvc_of(&server, "named", "c-sel-named").is_some_and(|c| {
+                c.status.phase == "Bound" && c.spec.volume_name == "pv-prebound-sel"
+            }) && pv_of(&server, "pv-prebound-sel").is_some_and(|p| p.status.phase == "Bound")
+        },
+    )
+    .await;
+
+    stop(h).await;
+}

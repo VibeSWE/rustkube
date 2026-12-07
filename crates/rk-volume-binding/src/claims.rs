@@ -7,8 +7,9 @@ use rk_api_meta::{ObjectMeta, Quantity};
 use rk_api_storage::StorageClass;
 
 use crate::consts::{
-    ANN_BETA_STORAGE_CLASS, ANN_BIND_COMPLETED, ANN_BOUND_BY_CONTROLLER,
-    BINDING_WAIT_FOR_FIRST_CONSUMER, RESOURCE_STORAGE, VOLUME_MODE_FILESYSTEM,
+    ANN_BETA_DEFAULT_STORAGE_CLASS, ANN_BETA_STORAGE_CLASS, ANN_BIND_COMPLETED,
+    ANN_BOUND_BY_CONTROLLER, ANN_DEFAULT_STORAGE_CLASS, BINDING_WAIT_FOR_FIRST_CONSUMER,
+    RESOURCE_STORAGE, VOLUME_MODE_FILESYSTEM,
 };
 
 /// Annotation value, if present.
@@ -54,6 +55,42 @@ pub fn claim_class(pvc: &PersistentVolumeClaim) -> &str {
         return c;
     }
     pvc.spec.storage_class_name.as_deref().unwrap_or("")
+}
+
+/// `true` when `pvc` omitted both `spec.storageClassName` (`None`) and the
+/// beta storage-class annotation (so it should resolve to the unique default
+/// `StorageClass`). An explicit `Some("")` opts out and returns `false`.
+#[must_use]
+pub fn claim_wants_default_class(pvc: &PersistentVolumeClaim) -> bool {
+    pvc.spec.storage_class_name.is_none()
+        && annotation(&pvc.metadata, ANN_BETA_STORAGE_CLASS).is_none()
+}
+
+/// `true` when `sc` is marked as a default `StorageClass` via
+/// `storageclass.kubernetes.io/is-default-class: "true"` (or its beta twin).
+#[must_use]
+pub fn is_default_storage_class(sc: &StorageClass) -> bool {
+    annotation(&sc.metadata, ANN_DEFAULT_STORAGE_CLASS) == Some("true")
+        || annotation(&sc.metadata, ANN_BETA_DEFAULT_STORAGE_CLASS) == Some("true")
+}
+
+/// Returns the unique default `StorageClass` in `classes` (`None` when zero
+/// or more than one class is marked default).
+#[must_use]
+pub fn default_storage_class<'a, I>(classes: I) -> Option<&'a StorageClass>
+where
+    I: IntoIterator<Item = &'a StorageClass>,
+{
+    let mut found: Option<&'a StorageClass> = None;
+    for sc in classes {
+        if is_default_storage_class(sc) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(sc);
+        }
+    }
+    found
 }
 
 /// `GetPersistentVolumeClass`: the beta annotation wins, then
