@@ -50,6 +50,8 @@ pub fn isolation_violation(s: &ContainerSpec, iso: Isolation) -> Option<&'static
         (s.capabilities != 0, "capability set"),
         (s.pid_target.is_some(), "pid_target"),
         (!s.seccomp_profile.is_unconfined(), "seccompProfile"),
+        (s.privileged, "privileged"),
+        (s.unmasked_proc_mount, "procMount"),
     ]
     .into_iter()
     .find_map(|(set, field)| set.then_some(field))

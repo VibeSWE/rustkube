@@ -377,6 +377,8 @@ pub fn launch_spec(
                 spec.seccomp_profile,
                 crate::api::SeccompProfile::RuntimeDefault
             ),
+        privileged: full && spec.privileged,
+        unmasked_proc_mount: full && spec.unmasked_proc_mount,
     }
 }
 

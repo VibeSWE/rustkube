@@ -1903,12 +1903,18 @@ fn host_network_sandbox() {
     assert!(got.ends_with(&format!(" uts={node} end")), "{got}");
     assert_ne!(got, want, "ipc stays private: {got}");
 
-    // Astra R1 BLOCKER #1: a default (euid 0, non-privileged) hostNetwork
-    // container sees the node's `/proc/sys/net` read-only; a privileged one
-    // (every capability) keeps it writable like upstream (kube-proxy, CNI).
+    // Astra R1 BLOCKER #1 + R2 Blocker #3: a default (euid 0, non-privileged)
+    // hostNetwork container — even with `capabilities.add: [ALL]` — sees the
+    // node's `/proc/sys/net` read-only; only `privileged: true` keeps it
+    // writable like upstream (kube-proxy, CNI).
     let ro = s.run_sh(&mut c, &pod, "hn-sysctl", SYSCTL_PROBE, |_| {});
     assert_eq!(sysctl_verdict(&mut c, ro), "ro end");
+    let ro_all = s.run_sh(&mut c, &pod, "hn-sysctl-allcaps", SYSCTL_PROBE, |sp| {
+        sp.capabilities = rustkube_rt::launch::PRIVILEGED_CAPS;
+    });
+    assert_eq!(sysctl_verdict(&mut c, ro_all), "ro end");
     let rw = s.run_sh(&mut c, &pod, "hn-sysctl-priv", SYSCTL_PROBE, |sp| {
+        sp.privileged = true;
         sp.capabilities = rustkube_rt::launch::PRIVILEGED_CAPS;
     });
     assert_eq!(sysctl_verdict(&mut c, rw), "rw end");

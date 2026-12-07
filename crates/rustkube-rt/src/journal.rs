@@ -604,6 +604,7 @@ fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
     // P1-5: the most compact layout a released rt wrote for this record
     // (see `dec_container_snapshot_tail`), so compacting a recovered record
     // never grows it past what it was on disk.
+    let sec_flags = api::security_flags_of(&c.spec);
     if c.spec.pid_target.is_some() {
         w.bool(c.log_incomplete);
         api::enc_container_ext_spec(w, &c.spec);
@@ -611,12 +612,24 @@ fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
         // v2 tail: `log_incomplete`, then tagged stdio flags + mounts (+ optional ext tags).
         w.bool(c.log_incomplete);
         api::enc_spec_tail_v2(w, &c.spec);
-        api::enc_container_ext_tags(w, c.spec.cpu_shares, &c.spec.seccomp_profile);
-    } else if c.spec.cpu_shares > 0 || !c.spec.seccomp_profile.is_unconfined() {
-        // Tagged mounts + trailing cpu_shares / seccomp extensions.
+        api::enc_container_ext_tags_all(
+            w,
+            c.spec.cpu_shares,
+            &c.spec.seccomp_profile,
+            0,
+            sec_flags,
+        );
+    } else if c.spec.cpu_shares > 0 || !c.spec.seccomp_profile.is_unconfined() || sec_flags != 0 {
+        // Tagged mounts + trailing cpu_shares / seccomp / security extensions.
         w.bool(c.log_incomplete);
         api::enc_mounts(w, &c.spec.mounts);
-        api::enc_container_ext_tags(w, c.spec.cpu_shares, &c.spec.seccomp_profile);
+        api::enc_container_ext_tags_all(
+            w,
+            c.spec.cpu_shares,
+            &c.spec.seccomp_profile,
+            0,
+            sec_flags,
+        );
     } else if api::is_legacy_mount_table(&c.spec.mounts) {
         // `127db85`: the untagged legacy table *before* `log_incomplete`.
         api::enc_mounts_legacy(w, &c.spec.mounts);
@@ -778,11 +791,13 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
             api::dec_spec_tail_v2(&mut r)?
         } else {
             let mounts = api::dec_mounts(&mut r)?;
-            let (cpu_shares, seccomp_profile) = api::dec_container_ext_tags(&mut r)?;
+            let tags = api::dec_container_ext_tags_all(&mut r, false)?;
             api::SpecTail {
                 mounts,
-                cpu_shares,
-                seccomp_profile,
+                cpu_shares: tags.cpu_shares,
+                seccomp_profile: tags.seccomp_profile,
+                privileged: tags.privileged,
+                unmasked_proc_mount: tags.unmasked_proc_mount,
                 ..api::SpecTail::default()
             }
         };
@@ -888,6 +903,8 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             spec.pid_target = tail.pid_target;
             spec.cpu_shares = tail.cpu_shares;
             spec.seccomp_profile = tail.seccomp_profile;
+            spec.privileged = tail.privileged;
+            spec.unmasked_proc_mount = tail.unmasked_proc_mount;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
