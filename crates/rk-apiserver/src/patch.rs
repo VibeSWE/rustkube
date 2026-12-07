@@ -54,7 +54,7 @@ impl PatchKind {
 /// a descriptor answers a strategic merge patch with `415` (the custom
 /// resource contract), loses `managedFields` tracking and fails server-side
 /// apply.
-pub static SERVED_GROUPS: [GroupTables; 21] = [
+pub static SERVED_GROUPS: [GroupTables; 22] = [
     group_tables!(rk_api_meta::generated::meta_v1),
     group_tables!(rk_api_core::generated::core_v1),
     group_tables!(rk_api_apps::generated::apps_v1),
