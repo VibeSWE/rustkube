@@ -3052,7 +3052,7 @@ mod tests {
             Err(SummaryError::TooLarge),
             "stops right after the node"
         );
-        assert!(MAX_SUMMARY_BYTES >= 16 * 1024 * 1024);
+        const { assert!(MAX_SUMMARY_BYTES >= 16 * 1024 * 1024) };
     }
 
     /// One oversized pod (a huge escaped name) never grows the buffer past
