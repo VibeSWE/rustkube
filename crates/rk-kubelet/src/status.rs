@@ -779,6 +779,8 @@ pub fn status_differs(a: &v1::PodStatus, b: &v1::PodStatus) -> bool {
     // A new `PodStatus` field must be added to the comparison below: the
     // generated field count changing fails this build on purpose.
     const _: () = assert!(<v1::PodStatus as rk_api_meta::schema::Message>::FIELD_COUNT == 22);
+    // Same lock for `PodCondition`: 7 fields, all compared below except `last_probe_time`.
+    const _: () = assert!(<v1::PodCondition as rk_api_meta::schema::Message>::FIELD_COUNT == 7);
     a.observed_generation != b.observed_generation
         || a.phase != b.phase
         || a.message != b.message
