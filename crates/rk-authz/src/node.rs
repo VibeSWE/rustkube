@@ -26,6 +26,10 @@
 //! `spec.nodeName` entry per attachment
 //! ([`NodeGraph::upsert_volume_attachment`]).
 //!
+//! It also records the owning node (`spec.nodeName`) of every
+//! `PodCertificateRequest` ([`NodeGraph::upsert_pod_certificate_request`]),
+//! so a node may only `get` / `delete` its own requests.
+//!
 //! Every mutation is `O(edges of the changed object)`: a Pod upsert removes
 //! the Pod's previous edges and adds its new ones; a PVC / PV upsert replaces
 //! one map entry. Reads take a shared [`RwLock`] and perform only `&str`
@@ -55,6 +59,10 @@
 //!   node's attachment, whose `status.attachmentMetadata` is driver-supplied;
 //! * `nodes` / `nodes/status` writes (`update`, `patch`, `delete`) only on
 //!   the node's own object;
+//! * `certificates.k8s.io` `podcertificaterequests`: `create` (bound by
+//!   `NodeRestriction`), named `get` / `delete` only of requests whose
+//!   `spec.nodeName` is the node (graph lookup), and `list` / `watch` only
+//!   with a field selector pinning `spec.nodeName=<node>`;
 //! * everything else: upstream `NodeRules()` (pods / services / endpoints /
 //!   endpointslices / nodes reads, mirror-pod create/delete, `pods/status`,
 //!   `pods/eviction`, events, CSRs, …).
@@ -288,6 +296,8 @@ struct GraphInner {
     pvs: HashMap<String, PvInfo>,
     /// `VolumeAttachment` name -> `spec.nodeName`.
     attachments: HashMap<String, String>,
+    /// `PodCertificateRequest` namespace -> name -> `spec.nodeName`.
+    pcrs: HashMap<String, HashMap<String, String>>,
 }
 
 impl GraphInner {
@@ -405,6 +415,14 @@ pub enum GraphObject<'a> {
     },
     /// Cluster-scoped PersistentVolume.
     PersistentVolume {
+        /// Name.
+        name: &'a str,
+    },
+    /// Namespaced `PodCertificateRequest` (reachable only from the node
+    /// named by its `spec.nodeName`).
+    PodCertificateRequest {
+        /// Namespace.
+        namespace: &'a str,
         /// Name.
         name: &'a str,
     },
@@ -567,9 +585,29 @@ impl NodeGraph {
         self.write().attachments.remove(name);
     }
 
+    /// Adds or replaces the `PodCertificateRequest` `namespace/name` owned by
+    /// `node_name` (its `spec.nodeName`; an empty node owns nothing).
+    pub fn upsert_pod_certificate_request(&self, namespace: &str, name: &str, node_name: &str) {
+        let mut g = self.write();
+        if node_name.is_empty() {
+            remove_pcr(&mut g.pcrs, namespace, name);
+            return;
+        }
+        g.pcrs
+            .entry(namespace.to_owned())
+            .or_default()
+            .insert(name.to_owned(), node_name.to_owned());
+    }
+
+    /// Removes the `PodCertificateRequest` `namespace/name`.
+    pub fn delete_pod_certificate_request(&self, namespace: &str, name: &str) {
+        remove_pcr(&mut self.write().pcrs, namespace, name);
+    }
+
     /// Replaces the whole graph (initial list / relist). `VolumeAttachment`
-    /// entries are dropped with the rest: re-add them with
-    /// [`Self::upsert_volume_attachment`].
+    /// and `PodCertificateRequest` entries are dropped with the rest: re-add
+    /// them with [`Self::upsert_volume_attachment`] /
+    /// [`Self::upsert_pod_certificate_request`].
     pub fn replace_all<'a>(
         &self,
         pods: impl IntoIterator<Item = &'a Pod>,
@@ -631,6 +669,13 @@ impl NodeGraph {
             // own attachments.
             return g.attachments.get(name).is_some_and(|n| n == node);
         }
+        if let GraphObject::PodCertificateRequest { namespace, name } = object {
+            return g
+                .pcrs
+                .get(namespace)
+                .and_then(|m| m.get(name))
+                .is_some_and(|owner| owner == node);
+        }
         let Some(edges) = g.nodes.get(node) else {
             return false;
         };
@@ -652,7 +697,19 @@ impl NodeGraph {
             GraphObject::ServiceAccount { namespace, name } => {
                 ns_contains(&edges.service_accounts, namespace, name)
             }
-            GraphObject::VolumeAttachment { .. } => false,
+            // Answered above, independent of the node's Pod edges.
+            GraphObject::VolumeAttachment { .. } | GraphObject::PodCertificateRequest { .. } => {
+                false
+            }
+        }
+    }
+}
+
+fn remove_pcr(map: &mut HashMap<String, HashMap<String, String>>, ns: &str, name: &str) {
+    if let Some(inner) = map.get_mut(ns) {
+        inner.remove(name);
+        if inner.is_empty() {
+            map.remove(ns);
         }
     }
 }
@@ -697,6 +754,12 @@ pub fn node_rules() -> Vec<Rule> {
         Rule::new(["create", "get", "list", "watch"])
             .groups(["certificates.k8s.io"])
             .resources(["certificatesigningrequests"]),
+        Rule::new(READ)
+            .groups(["certificates.k8s.io"])
+            .resources(["clustertrustbundles"]),
+        Rule::new(["create", "get", "list", "watch", "delete"])
+            .groups(["certificates.k8s.io"])
+            .resources(["podcertificaterequests"]),
         Rule::new(["get", "create", "update", "patch", "delete"])
             .groups(["coordination.k8s.io"])
             .resources(["leases"]),
@@ -793,8 +856,9 @@ impl NodeAuthorizer {
     /// `true` when `attrs` is a request of a served node identity whose
     /// decision depends on the graph (core-group `secrets`, `configmaps`,
     /// `persistentvolumeclaims` (+`/status`), `persistentvolumes`,
-    /// `serviceaccounts` (+`/token`) and `storage.k8s.io`
-    /// `volumeattachments`): exactly the requests a stale graph could decide
+    /// `serviceaccounts` (+`/token`), `storage.k8s.io` `volumeattachments` and
+    /// named `certificates.k8s.io` `podcertificaterequests` `get` / `delete`):
+    /// exactly the requests a stale graph could decide
     /// wrongly.
     #[must_use]
     pub fn is_graph_gated(&self, attrs: &Attributes<'_>) -> bool {
@@ -811,6 +875,11 @@ impl NodeAuthorizer {
                     | "serviceaccounts"
             ),
             "storage.k8s.io" => res.resource == "volumeattachments",
+            "certificates.k8s.io" => {
+                !self.graph_only
+                    && res.resource == "podcertificaterequests"
+                    && matches!(attrs.request.verb, "get" | "delete")
+            }
             _ => false,
         };
         gated && self.node_name(attrs).is_some()
@@ -938,7 +1007,62 @@ impl NodeAuthorizer {
             {
                 (NO, "can only modify the node object of the requesting node")
             }
+            ("certificates.k8s.io", "podcertificaterequests", "") => {
+                self.pod_certificate_request(node, attrs, res.name)
+            }
+            ("certificates.k8s.io", "podcertificaterequests", _) => {
+                (NO, "subresource access is not allowed for nodes")
+            }
             _ => self.rules_allow(attrs),
+        }
+    }
+
+    /// `podcertificaterequests`: `create` is left to the rules (and bound by
+    /// `NodeRestriction` admission); `get` / `delete` need a named request
+    /// whose `spec.nodeName` is `node`; `list` / `watch` need a field
+    /// selector pinning `spec.nodeName=<node>`. A node never reads or
+    /// deletes another node's requests.
+    fn pod_certificate_request(&self, node: &str, attrs: &Attributes<'_>, name: &str) -> Verdict {
+        match attrs.request.verb {
+            "create" => self.rules_allow(attrs),
+            "get" | "delete" => {
+                if name.is_empty() {
+                    return (
+                        NO,
+                        "can only get or delete individual podcertificaterequests",
+                    );
+                }
+                let object = GraphObject::PodCertificateRequest {
+                    namespace: attrs.request.namespace,
+                    name,
+                };
+                if self.graph.has_path(node, object) {
+                    self.rules_allow(attrs)
+                } else {
+                    (
+                        NO,
+                        "can only access podcertificaterequests of the requesting node",
+                    )
+                }
+            }
+            "list" | "watch" => {
+                if crate::selectors::field_selector_pins(
+                    attrs.field_selector,
+                    "spec.nodeName",
+                    node,
+                ) {
+                    self.rules_allow(attrs)
+                } else {
+                    (
+                        NO,
+                        "can only list or watch podcertificaterequests with fieldSelector spec.nodeName=<node>",
+                    )
+                }
+            }
+            _ => (
+                NO,
+                "can only create, get, list, watch, or delete podcertificaterequests",
+            ),
         }
     }
 
@@ -1581,5 +1705,106 @@ mod tests {
         );
         let scoped = NodeAuthorizer::new(graph).with_scope(NodeScope::Only(vec!["b".to_owned()]));
         assert_eq!(decide(&scoped, u, &g, "get", "", node("a")), NO);
+    }
+
+    #[test]
+    fn pod_certificate_requests_are_node_scoped() {
+        let graph = Arc::new(NodeGraph::new());
+        let authz = NodeAuthorizer::new(Arc::clone(&graph));
+        let nodes = vec![GROUP_SYSTEM_NODES.to_owned()];
+        let pcr = |n| ResourceAttrs::new("certificates.k8s.io", "podcertificaterequests").name(n);
+        graph.upsert_pod_certificate_request("ns", "mine", "a");
+        graph.upsert_pod_certificate_request("ns", "theirs", "b");
+        // Own-node named get / delete are allowed; cross-node ones are not.
+        for verb in ["get", "delete"] {
+            assert_eq!(
+                decide(&authz, "system:node:a", &nodes, verb, "ns", pcr("mine")),
+                Decision::Allow,
+                "{verb}"
+            );
+            assert_eq!(
+                decide(&authz, "system:node:a", &nodes, verb, "ns", pcr("theirs")),
+                Decision::NoOpinion,
+                "{verb}"
+            );
+            assert_eq!(
+                decide(&authz, "system:node:a", &nodes, verb, "other", pcr("mine")),
+                Decision::NoOpinion,
+                "{verb}"
+            );
+            assert_eq!(
+                decide(&authz, "system:node:a", &nodes, verb, "ns", pcr("")),
+                Decision::NoOpinion,
+                "{verb}"
+            );
+        }
+        assert!(authz.is_graph_gated(&Attributes::new(AuthzRequest {
+            user: UserInfo::new("system:node:a", &nodes),
+            verb: "get",
+            namespace: "ns",
+            target: Target::Resource(pcr("mine")),
+        })));
+        // Ownership follows the object: a delete revokes access.
+        graph.delete_pod_certificate_request("ns", "mine");
+        assert_eq!(
+            decide(&authz, "system:node:a", &nodes, "get", "ns", pcr("mine")),
+            Decision::NoOpinion
+        );
+        // `create` stays rule-allowed (bound by NodeRestriction admission).
+        assert_eq!(
+            decide(&authz, "system:node:a", &nodes, "create", "ns", pcr("")),
+            Decision::Allow
+        );
+        // Subresources and other verbs are never allowed.
+        assert_eq!(
+            decide(
+                &authz,
+                "system:node:b",
+                &nodes,
+                "get",
+                "ns",
+                pcr("theirs").subresource("status")
+            ),
+            Decision::NoOpinion
+        );
+        assert_eq!(
+            decide(
+                &authz,
+                "system:node:b",
+                &nodes,
+                "update",
+                "ns",
+                pcr("theirs")
+            ),
+            Decision::NoOpinion
+        );
+
+        // list / watch need a field selector pinning spec.nodeName to the caller.
+        let own = rk_api_authorization::FieldSelectorAttributes {
+            raw_selector: "spec.nodeName=a".to_owned(),
+            requirements: Vec::new(),
+        };
+        let other = rk_api_authorization::FieldSelectorAttributes {
+            raw_selector: "spec.nodeName=b".to_owned(),
+            requirements: Vec::new(),
+        };
+        for verb in ["list", "watch"] {
+            for ns in ["ns", ""] {
+                let list = |sel: Option<&rk_api_authorization::FieldSelectorAttributes>| {
+                    let mut attrs = Attributes::new(AuthzRequest {
+                        user: UserInfo::new("system:node:a", &nodes),
+                        verb,
+                        namespace: ns,
+                        target: Target::Resource(pcr("")),
+                    });
+                    attrs.field_selector = sel;
+                    attrs.field_selector_status = crate::selectors::field_selector_status(sel);
+                    authz.decide(&attrs)
+                };
+                assert_eq!(list(Some(&own)), Decision::Allow, "{verb} {ns:?}");
+                assert_eq!(list(Some(&other)), Decision::NoOpinion, "{verb} {ns:?}");
+                assert_eq!(list(None), Decision::NoOpinion, "{verb} {ns:?}");
+            }
+        }
     }
 }

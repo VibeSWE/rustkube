@@ -418,6 +418,7 @@ fn whole_file_host_path_binds_with_an_empty_sub_path() {
         atomic_writer: false,
         kubelet_managed: false,
         create_missing_sub_path: false,
+        is_host_path: true,
     };
     let fd = mount("").open_source().expect("whole-file bind source");
     let got = std::fs::File::from(fd).metadata().expect("fstat");
@@ -468,6 +469,7 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
         atomic_writer: false,
         kubelet_managed: false,
         create_missing_sub_path: vols.kubelet_managed.contains("data"),
+        is_host_path: false,
     };
     assert!(
         vols.kubelet_managed.contains("data"),
@@ -634,6 +636,7 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
         atomic_writer: false,
         kubelet_managed: false,
         create_missing_sub_path: false,
+        is_host_path: true,
     };
     assert_eq!(
         hand.open_source().map_err(|e| e.kind()).err(),
@@ -699,6 +702,7 @@ fn nested_writable_sub_path_creation_preserves_setgid() {
         atomic_writer: false,
         kubelet_managed: true,
         create_missing_sub_path: true,
+        is_host_path: false,
     };
     m.open_source().expect("nested subPath auto-mkdir");
     for p in ["a", "a/b", "a/b/c"] {
@@ -1307,4 +1311,163 @@ async fn csi_claim_waits_for_volume_attachment_and_forwards_attachment_metadata(
         src2.claims.get("local-data"),
         Some(ClaimSource::Csi(c)) if c.publish_context.is_empty()
     ));
+}
+
+#[test]
+fn plan_projected_cluster_trust_bundle_and_pod_certificate_semantics() {
+    use rk_api_core::core_v1 as v1;
+    use rk_api_meta::LabelSelector;
+    use rk_kubelet::downward::PodRuntimeFacts;
+    use rk_kubelet::volumes::{
+        ClusterTrustBundleEntry, PodCertState, VolumeKind, VolumeSources, plan_volumes,
+    };
+
+    let cert_a = "-----BEGIN CERTIFICATE-----\nQUFBQQ==\n-----END CERTIFICATE-----\n";
+    let cert_b = "-----BEGIN CERTIFICATE-----\nQkJCQg==\n-----END CERTIFICATE-----\n";
+
+    // 1. By signerName + empty {} selector combines all matching CTBs (including >100).
+    let mut entries = Vec::new();
+    for i in 0..105 {
+        entries.push(ClusterTrustBundleEntry {
+            name: format!("example.com:s:b-{i}"),
+            signer_name: "example.com/s".to_owned(),
+            labels: BTreeMap::from([("idx".to_owned(), i.to_string())]),
+            trust_bundle: if i % 2 == 0 {
+                cert_a.to_owned()
+            } else {
+                cert_b.to_owned()
+            },
+        });
+    }
+    let sources = VolumeSources {
+        cluster_trust_bundles_by_name: BTreeMap::from([(
+            "named".to_owned(),
+            Some(cert_a.to_owned()),
+        )]),
+        cluster_trust_bundles_list: Some(entries),
+        pod_certificates: BTreeMap::from([(
+            ("creds".to_owned(), 0),
+            PodCertState {
+                pcr_name: "pcr-1".to_owned(),
+                key_pem: "-----BEGIN PRIVATE KEY-----\nS0VZ\n-----END PRIVATE KEY-----\n"
+                    .to_owned(),
+                certificate_chain: Some(cert_a.to_owned()),
+                refresh_at: None,
+                pending: None,
+            },
+        )]),
+        ..VolumeSources::default()
+    };
+
+    let mut pod = v1::Pod::default();
+    pod.metadata.name = "p".to_owned();
+    pod.metadata.namespace = "default".to_owned();
+    pod.spec.volumes = vec![
+        v1::Volume {
+            name: "ctb-all".to_owned(),
+            volume_source: v1::VolumeSource {
+                projected: Some(Box::new(v1::ProjectedVolumeSource {
+                    sources: Some(vec![
+                        v1::VolumeProjection {
+                            cluster_trust_bundle: Some(Box::new(
+                                v1::ClusterTrustBundleProjection {
+                                    signer_name: Some("example.com/s".to_owned()),
+                                    label_selector: Some(Box::new(LabelSelector::default())),
+                                    path: "all.pem".to_owned(),
+                                    ..v1::ClusterTrustBundleProjection::default()
+                                },
+                            )),
+                            ..v1::VolumeProjection::default()
+                        },
+                        v1::VolumeProjection {
+                            cluster_trust_bundle: Some(Box::new(
+                                v1::ClusterTrustBundleProjection {
+                                    name: Some("named".to_owned()),
+                                    path: "single.pem".to_owned(),
+                                    ..v1::ClusterTrustBundleProjection::default()
+                                },
+                            )),
+                            ..v1::VolumeProjection::default()
+                        },
+                        // Nil labelSelector + optional=true matches nothing and writes empty file.
+                        v1::VolumeProjection {
+                            cluster_trust_bundle: Some(Box::new(
+                                v1::ClusterTrustBundleProjection {
+                                    signer_name: Some("example.com/s".to_owned()),
+                                    label_selector: None,
+                                    optional: Some(true),
+                                    path: "empty.pem".to_owned(),
+                                    ..v1::ClusterTrustBundleProjection::default()
+                                },
+                            )),
+                            ..v1::VolumeProjection::default()
+                        },
+                    ]),
+                    ..v1::ProjectedVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        },
+        v1::Volume {
+            name: "creds".to_owned(),
+            volume_source: v1::VolumeSource {
+                projected: Some(Box::new(v1::ProjectedVolumeSource {
+                    sources: Some(vec![v1::VolumeProjection {
+                        pod_certificate: Some(Box::new(v1::PodCertificateProjection {
+                            signer_name: "example.com/s".to_owned(),
+                            key_type: "ECDSAP256".to_owned(),
+                            credential_bundle_path: "cred.pem".to_owned(),
+                            ..v1::PodCertificateProjection::default()
+                        })),
+                        ..v1::VolumeProjection::default()
+                    }]),
+                    ..v1::ProjectedVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        },
+    ];
+
+    let plans = plan_volumes(&pod, &sources, &PodRuntimeFacts::default()).expect("plan");
+    let VolumeKind::Payload { payload, .. } = &plans[0].kind else {
+        panic!("expected projected payload");
+    };
+    let all_pem = std::str::from_utf8(&payload["all.pem"].data).unwrap();
+    assert_eq!(all_pem.matches("BEGIN CERTIFICATE").count(), 2);
+    assert!(
+        std::str::from_utf8(&payload["single.pem"].data)
+            .unwrap()
+            .contains("QUFBQQ==")
+    );
+    assert!(payload["empty.pem"].data.is_empty());
+
+    let VolumeKind::Payload { payload: cp, .. } = &plans[1].kind else {
+        panic!("expected podCertificate payload");
+    };
+    let cred = std::str::from_utf8(&cp["cred.pem"].data).unwrap();
+    assert!(cred.contains("BEGIN PRIVATE KEY"));
+    assert!(cred.contains("BEGIN CERTIFICATE"));
+
+    // 2. Nil labelSelector + optional=false MUST fail so the pod does not start.
+    let mut pod_fail = v1::Pod::default();
+    pod_fail.spec.volumes = vec![v1::Volume {
+        name: "ctb-req".to_owned(),
+        volume_source: v1::VolumeSource {
+            projected: Some(Box::new(v1::ProjectedVolumeSource {
+                sources: Some(vec![v1::VolumeProjection {
+                    cluster_trust_bundle: Some(Box::new(v1::ClusterTrustBundleProjection {
+                        signer_name: Some("example.com/s".to_owned()),
+                        label_selector: None,
+                        optional: Some(false),
+                        path: "req.pem".to_owned(),
+                        ..v1::ClusterTrustBundleProjection::default()
+                    })),
+                    ..v1::VolumeProjection::default()
+                }]),
+                ..v1::ProjectedVolumeSource::default()
+            })),
+            ..v1::VolumeSource::default()
+        },
+    }];
+    assert!(plan_volumes(&pod_fail, &sources, &PodRuntimeFacts::default()).is_err());
 }

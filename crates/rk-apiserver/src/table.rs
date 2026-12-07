@@ -8,6 +8,7 @@
 
 use rk_api_apiregistration::APIService;
 use rk_api_autoscaling::{HorizontalPodAutoscaler, autoscaling_v2};
+use rk_api_certificates::{ClusterTrustBundle, PodCertificateRequest};
 use rk_api_events::Event as EventV1;
 use rk_api_flowcontrol::{FlowSchema, PriorityLevelConfiguration};
 use rk_api_meta::{ListMeta, Table};
@@ -1125,6 +1126,73 @@ pub(crate) fn priority_level_configuration(
         }
         row.push_str(&since(&pl.metadata.creation_timestamp, now));
     })
+}
+
+// ===========================================================================
+// certificates.k8s.io/v1 ClusterTrustBundle & PodCertificateRequest
+// ===========================================================================
+
+const CLUSTER_TRUST_BUNDLE_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "SignerName",
+        "string",
+        "signerName indicates the associated signer, if any.",
+    ),
+    AGE,
+];
+
+/// Server-side `Table` for `certificates.k8s.io/v1` `ClusterTrustBundle`.
+pub(crate) fn cluster_trust_bundle(
+    items: &[ClusterTrustBundle],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(
+        items,
+        list,
+        CLUSTER_TRUST_BUNDLE_COLUMNS,
+        opts,
+        |ctb, now, row| {
+            row.push_str(&ctb.metadata.name);
+            let signer = if ctb.spec.signer_name.is_empty() {
+                "<none>"
+            } else {
+                ctb.spec.signer_name.as_str()
+            };
+            row.push_str(signer);
+            row.push_str(&since(&ctb.metadata.creation_timestamp, now));
+        },
+    )
+}
+
+const POD_CERTIFICATE_REQUEST_COLUMNS: &[Column] = &[
+    NAME,
+    col("SignerName", "string", "Requested signer name."),
+    col("PodName", "string", "Pod name requesting the certificate."),
+    col("NodeName", "string", "Node name running the pod."),
+    AGE,
+];
+
+/// Server-side `Table` for `certificates.k8s.io/v1` `PodCertificateRequest`.
+pub(crate) fn pod_certificate_request(
+    items: &[PodCertificateRequest],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(
+        items,
+        list,
+        POD_CERTIFICATE_REQUEST_COLUMNS,
+        opts,
+        |pcr, now, row| {
+            row.push_str(&pcr.metadata.name);
+            row.push_str(&pcr.spec.signer_name);
+            row.push_str(&pcr.spec.pod_name);
+            row.push_str(&pcr.spec.node_name);
+            row.push_str(&since(&pcr.metadata.creation_timestamp, now));
+        },
+    )
 }
 
 // ===========================================================================

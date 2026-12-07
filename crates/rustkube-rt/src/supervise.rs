@@ -358,6 +358,7 @@ pub fn launch_spec(
                     read_only: m.read_only,
                     subpath_symlinks_beneath: m.subpath_symlinks_beneath,
                     root_identity: m.root_identity,
+                    host_path: m.host_path,
                 })
                 .collect()
         } else {
@@ -1272,14 +1273,14 @@ impl Rt {
             .pod_uid
             .clone()
             .ok_or_else(|| api_err(ErrorCode::InvalidArgument, "no pod"))?;
-        let sb_user_ns = match self
+        let (sb_user_ns, sandbox_host_network) = match self
             .journal
             .state()
             .sandboxes
             .get(&pod)
             .filter(|s| !s.stopped)
         {
-            Some(s) => s.spec.user_ns,
+            Some(s) => (s.spec.user_ns, s.spec.host_network),
             None => {
                 return Err(api_err(
                     ErrorCode::FailedPrecondition,
@@ -1322,7 +1323,7 @@ impl Rt {
         // about to RUN under before any launcher exists.
         self.persist_active_isolation(&id)?;
         // P1-1/P1-4: legacy path-only grants never launch, and every launch
-        // with mounts gets a dup of the retained `--volume-root` pin.
+        // with non-hostPath mounts gets a dup of the retained `--volume-root` pin.
         let vroot = if spec.mounts.is_empty() || self.cfg.isolation != Isolation::Full {
             None
         } else {
@@ -1336,12 +1337,15 @@ impl Rt {
                     crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION,
                 ));
             }
-            let pin = self.pinned_volume_root()?;
-            let fd = pin
-                .fd()
-                .try_clone_to_owned()
-                .map_err(|e| api_err(ErrorCode::Internal, format!("dup --volume-root pin: {e}")))?;
-            Some((fd, pin.ident()))
+            if spec.mounts.iter().any(|m| !m.host_path) {
+                let pin = self.pinned_volume_root()?;
+                let fd = pin.fd().try_clone_to_owned().map_err(|e| {
+                    api_err(ErrorCode::Internal, format!("dup --volume-root pin: {e}"))
+                })?;
+                Some((fd, pin.ident()))
+            } else {
+                None
+            }
         };
         let leaf = self.leaf_for(&pod, &id);
         if let Some(l) = &leaf {
@@ -1374,13 +1378,7 @@ impl Rt {
         // `hostNetwork` comes from the journaled sandbox record (also for
         // launches pending across an rt restart): such a sandbox has no `net`
         // pin, so the container stays in the host network namespace.
-        ls.host_network = ls.sandbox.is_some()
-            && self
-                .journal
-                .state()
-                .sandboxes
-                .get(&pod)
-                .is_some_and(|sb| sb.spec.host_network);
+        ls.host_network = ls.sandbox.is_some() && sandbox_host_network;
         // The launcher re-opens every mount source beneath this root (pinned fd,
         // `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) at every launch, including
         // launches still pending after an rt restart.
@@ -2088,6 +2086,7 @@ mod tests {
                 read_only: true,
                 subpath_symlinks_beneath: true,
                 root_identity: Some((2049, 77)),
+                host_path: false,
             },
             crate::api::MountSpec {
                 source_root: "/v/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -2096,6 +2095,7 @@ mod tests {
                 read_only: false,
                 subpath_symlinks_beneath: false,
                 root_identity: None,
+                host_path: false,
             },
         ];
         let mut ls = launch_spec(&with_mounts, id, Isolation::Full, None, None);
@@ -2136,6 +2136,7 @@ mod tests {
                 read_only: false,
                 subpath_symlinks_beneath: false,
                 root_identity: Some((1, 2)),
+                host_path: false,
             }],
             ..ContainerSpec::default()
         };

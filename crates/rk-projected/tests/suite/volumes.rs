@@ -417,3 +417,107 @@ fn host_path_char_device_bind_is_not_nodev() {
     }
     m.unmount().unwrap();
 }
+
+#[test]
+fn projected_cluster_trust_bundle_and_pod_certificate_payloads() {
+    use rk_projected::{
+        ClusterTrustBundleProjection, DEFAULT_MODE, Error, PodCertificateProjection,
+        ProjectionSource, cluster_trust_bundle_payload, deduplicate_pem_certificates,
+        pod_certificate_payload, projected_payload,
+    };
+
+    let cert_a = "-----BEGIN CERTIFICATE-----\nQUFBQQ==\n-----END CERTIFICATE-----\n";
+    let cert_b = "-----BEGIN CERTIFICATE-----\nQkJCQg==\n-----END CERTIFICATE-----\n";
+    let dup_a = "-----BEGIN CERTIFICATE-----\n  QUFBQQ== \n-----END CERTIFICATE-----\n";
+
+    // Deduplication removes duplicates across bundles and produces canonical sorted PEM.
+    let merged = deduplicate_pem_certificates(&[cert_b, cert_a, dup_a]);
+    let merged_str = std::str::from_utf8(&merged).unwrap();
+    assert_eq!(merged_str.matches("BEGIN CERTIFICATE").count(), 2);
+    assert!(merged_str.find("QUFBQQ==").unwrap() < merged_str.find("QkJCQg==").unwrap());
+
+    // Missing non-optional CTB errors; optional CTB writes an empty file.
+    let err = cluster_trust_bundle_payload(
+        &ClusterTrustBundleProjection {
+            label: "missing",
+            path: "ca.crt",
+            bundles: &[],
+            optional: false,
+            fs_user: None,
+        },
+        DEFAULT_MODE,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::MissingObject {
+            kind: "ClusterTrustBundle",
+            ..
+        }
+    ));
+
+    let opt_payload = cluster_trust_bundle_payload(
+        &ClusterTrustBundleProjection {
+            label: "missing",
+            path: "ca.crt",
+            bundles: &[],
+            optional: true,
+            fs_user: None,
+        },
+        DEFAULT_MODE,
+        None,
+    )
+    .unwrap();
+    assert_eq!(opt_payload["ca.crt"].data, b"");
+
+    // PodCertificate renders credentialBundlePath, keyPath, and certificateChainPath.
+    let key_pem = "-----BEGIN PRIVATE KEY-----\nS0VZ\n-----END PRIVATE KEY-----\n";
+    let pc = PodCertificateProjection {
+        signer_name: "example.com/signer",
+        key_pem,
+        certificate_chain_pem: cert_a,
+        credential_bundle_path: "bundle.pem",
+        key_path: "tls.key",
+        certificate_chain_path: "tls.crt",
+        fs_user: Some(1000),
+    };
+    let pc_payload = pod_certificate_payload(&pc, DEFAULT_MODE, None, None).unwrap();
+    assert_eq!(pc_payload["tls.key"].mode, 0o600);
+    assert_eq!(pc_payload["tls.key"].fs_user, Some(1000));
+    assert_eq!(pc_payload["bundle.pem"].mode, 0o600);
+    assert!(
+        std::str::from_utf8(&pc_payload["bundle.pem"].data)
+            .unwrap()
+            .contains("PRIVATE KEY")
+    );
+    assert!(
+        std::str::from_utf8(&pc_payload["bundle.pem"].data)
+            .unwrap()
+            .contains("CERTIFICATE")
+    );
+    assert_eq!(pc_payload["tls.crt"].mode, DEFAULT_MODE);
+
+    // Combined projected_payload merges CTB + PodCertificate cleanly.
+    let ctb_bundles = [cert_a, cert_b];
+    let combined = projected_payload(
+        &[
+            ProjectionSource::ClusterTrustBundle(ClusterTrustBundleProjection {
+                label: "example.com/signer",
+                path: "trust.pem",
+                bundles: &ctb_bundles,
+                optional: false,
+                fs_user: None,
+            }),
+            ProjectionSource::PodCertificate(pc),
+        ],
+        DEFAULT_MODE,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(combined.payload.contains_key("trust.pem"));
+    assert!(combined.payload.contains_key("bundle.pem"));
+    assert!(combined.payload.contains_key("tls.key"));
+    assert!(combined.payload.contains_key("tls.crt"));
+}

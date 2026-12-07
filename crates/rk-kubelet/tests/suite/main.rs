@@ -18,6 +18,7 @@ mod containers;
 mod lifecycle;
 mod network;
 mod node_lease;
+mod pod_certificate;
 mod pod_os;
 mod probes;
 mod regressions;

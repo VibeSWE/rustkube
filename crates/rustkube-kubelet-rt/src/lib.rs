@@ -886,6 +886,10 @@ pub fn is_native_handler(handler: &str) -> bool {
 /// forwarding `hostNetwork` (`SandboxSpec::host_network`, no pod network
 /// namespace) and KEP-127 `user_ns` mappings after range validation.
 ///
+/// For `hostNetwork: true` pods whose hostname was not explicitly overridden
+/// (`cfg.hostname == cfg.name`), passes an empty hostname so the runtime
+/// preserves the host's hostname.
+///
 /// # Errors
 /// [`ErrorKind::Config`] for a `RuntimeClass` handler `rustkube-rt` does not
 /// serve (upstream containerd wording, before the runtime is contacted), for
@@ -955,11 +959,16 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
         }
         (None, None) => None,
     };
+    let hostname = if cfg.host_network && (cfg.hostname.is_empty() || cfg.hostname == cfg.name) {
+        String::new()
+    } else {
+        cfg.hostname.clone()
+    };
     Ok(SandboxSpec {
         pod_uid: pod_uid(&cfg.pod_uid)?,
         name: cfg.name.clone(),
         namespace: cfg.namespace.clone(),
-        hostname: cfg.hostname.clone(),
+        hostname,
         share_pid: cfg.share_pid,
         host_network: cfg.host_network,
         user_ns,
@@ -1015,6 +1024,7 @@ pub fn mount_spec(m: &Mount) -> Result<MountSpec> {
         read_only: m.read_only,
         subpath_symlinks_beneath: m.atomic_writer,
         root_identity: Some((st.st_dev, st.st_ino)),
+        host_path: m.is_host_path,
     })
 }
 
@@ -1103,6 +1113,7 @@ pub fn stage_mounts(
         };
         let staged = Mount {
             host_path: m.stage_host_path(d, &idx.to_string())?,
+            is_host_path: false,
             ..m.clone()
         };
         out.push(mount_spec(&staged)?);
@@ -3233,6 +3244,7 @@ mod tests {
             atomic_writer: false,
             kubelet_managed: false,
             create_missing_sub_path: false,
+            is_host_path: true,
         };
         let e = mount_spec(&m).expect_err("missing hostPath subPath");
         assert_eq!(e.kind(), ErrorKind::Config);
@@ -3296,6 +3308,7 @@ mod tests {
             atomic_writer: false,
             kubelet_managed: false,
             create_missing_sub_path: false,
+            is_host_path: true,
         };
         assert!(needs_staging(&as_host(Path::new("/")), &vroot));
         assert!(needs_staging(&as_host(host.as_path()), &vroot));
@@ -3320,6 +3333,7 @@ mod tests {
                 atomic_writer: false,
                 kubelet_managed: true,
                 create_missing_sub_path: true,
+                is_host_path: false,
             },
         ];
         let spec = container_spec(&cfg).expect("privileged systemd-logs spec");
@@ -3390,6 +3404,7 @@ mod tests {
             atomic_writer: false,
             kubelet_managed: false,
             create_missing_sub_path: false,
+            is_host_path: false,
         });
         let e = container_spec(&cfg).expect_err("unpinned mount");
         assert_eq!(e.kind(), ErrorKind::Volume, "unpinned mounts fail closed");
@@ -3422,6 +3437,29 @@ mod tests {
                 .kind(),
             ErrorKind::Config
         );
+        let sb_default_host = SandboxConfig {
+            pod_uid: "uid-1".to_owned(),
+            name: "host-pod".to_owned(),
+            hostname: "host-pod".to_owned(),
+            host_network: true,
+            ..SandboxConfig::default()
+        };
+        let mapped = sandbox_spec(&sb_default_host).expect("hostNetwork supported");
+        assert!(mapped.host_network);
+        assert!(
+            mapped.hostname.is_empty(),
+            "hostNetwork pod without explicit hostname preserves host hostname"
+        );
+        let sb_custom = SandboxConfig {
+            pod_uid: "uid-1".to_owned(),
+            name: "host-pod".to_owned(),
+            hostname: "custom-host".to_owned(),
+            host_network: true,
+            ..SandboxConfig::default()
+        };
+        let mapped_custom = sandbox_spec(&sb_custom).expect("hostNetwork with custom hostname");
+        assert!(mapped_custom.host_network);
+        assert_eq!(mapped_custom.hostname, "custom-host");
         let sb = SandboxConfig {
             pod_uid: "bad/uid".to_owned(),
             ..SandboxConfig::default()

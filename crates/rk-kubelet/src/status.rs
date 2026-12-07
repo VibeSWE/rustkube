@@ -192,7 +192,7 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
         .map(|v| {
             (
                 v.sidecar,
-                restarting(v, container_status(v, "PodInitializing")),
+                restarting(v, init_container_status(v, "PodInitializing")),
             )
         })
         .collect();
@@ -364,7 +364,20 @@ fn waiting_state(reason: &str, message: &str) -> v1::ContainerState {
     }
 }
 
+fn init_container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerStatus {
+    container_status_inner(v, default_waiting, true)
+}
+
 fn container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerStatus {
+    container_status_inner(v, default_waiting, false)
+}
+
+fn container_status_inner(
+    v: &ContainerView,
+    default_waiting: &str,
+    is_init: bool,
+) -> v1::ContainerStatus {
+    let regular_init = is_init && !v.sidecar;
     let mut st = v1::ContainerStatus {
         allocated_resources: v.allocated.clone(),
         name: v.spec.name.clone(),
@@ -403,8 +416,17 @@ fn container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerSt
                         })),
                         ..v1::ContainerState::default()
                     };
-                    st.started = Some(v.started);
-                    st.ready = v.ready;
+                    if regular_init {
+                        // Upstream `prober_manager.UpdatePodStatus`: a
+                        // regular (non-restartable) init container always
+                        // reports `started: false` and is never ready
+                        // while running.
+                        st.started = Some(false);
+                        st.ready = false;
+                    } else {
+                        st.started = Some(v.started);
+                        st.ready = v.ready;
+                    }
                     st.resources = v.resources.clone().map(Box::new);
                 }
                 ContainerRunState::Exited => {
@@ -415,11 +437,15 @@ fn container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerSt
                             terminated: Some(Box::new(terminated(c))),
                             ..v1::ContainerState::default()
                         };
+                        st.ready = false;
                     } else {
                         st.state = v1::ContainerState {
                             terminated: Some(Box::new(terminated(c))),
                             ..v1::ContainerState::default()
                         };
+                        // Upstream `kubelet_pods.go`: a regular init container is
+                        // reported `ready: true` once it terminates with exitCode 0.
+                        st.ready = regular_init && c.succeeded();
                     }
                     st.started = Some(false);
                 }
@@ -507,12 +533,35 @@ fn pod_conditions(
         "",
         "",
     )];
+    let init_msg = format!("containers with incomplete status: {}", names(&incomplete));
     if terminal {
-        conds.push(condition("Initialized", init_done, "PodCompleted", ""));
-        conds.push(condition("ContainersReady", false, "PodCompleted", ""));
-        conds.push(condition("Ready", false, "PodCompleted", ""));
+        // Upstream `GeneratePodInitializedCondition`: a Failed pod whose init
+        // containers never finished reports `ContainersNotInitialized`, never
+        // `PodCompleted`.
+        conds.push(condition(
+            "Initialized",
+            incomplete.is_empty(),
+            "ContainersNotInitialized",
+            &init_msg,
+        ));
+        let pod_succeeded = init_done
+            && input.failed.is_none()
+            && !input.app.is_empty()
+            && input.app.iter().all(ContainerView::succeeded);
+        if pod_succeeded {
+            conds.push(condition("ContainersReady", false, "PodCompleted", ""));
+            conds.push(condition("Ready", false, "PodCompleted", ""));
+        } else {
+            let msg = format!("containers with unready status: {}", names(&unready));
+            let reason = if unready.is_empty() {
+                "PodFailed"
+            } else {
+                "ContainersNotReady"
+            };
+            conds.push(condition("ContainersReady", false, reason, &msg));
+            conds.push(condition("Ready", false, reason, &msg));
+        }
     } else {
-        let init_msg = format!("containers with incomplete status: {}", names(&incomplete));
         conds.push(condition(
             "Initialized",
             incomplete.is_empty(),
@@ -645,7 +694,7 @@ pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime
     let init_statuses: Vec<v1::ContainerStatus> = input
         .init
         .iter()
-        .map(|v| container_status(v, "PodInitializing"))
+        .map(|v| init_container_status(v, "PodInitializing"))
         .collect();
     let init_done = any_regular_container_started(input)
         || input.init.iter().all(|v| {
@@ -1627,5 +1676,166 @@ mod tests {
             (dt_final.reason.as_str(), dt_final.message.as_str()),
             ("TerminationByKubelet", "low memory")
         );
+    }
+
+    #[test]
+    fn init_container_status_transitions_and_conditions() {
+        let mut pod = v1::Pod::default();
+        pod.spec.restart_policy = "Always".to_owned();
+
+        // 1. Waiting regular init container: ready=false, started=false, Initialized=False (ContainersNotInitialized).
+        let waiting_input = PodStatusInput {
+            init: vec![ContainerView {
+                spec: ctr("init1"),
+                image_id: "img://init".to_owned(),
+                ..ContainerView::default()
+            }],
+            app: vec![ContainerView {
+                spec: ctr("app"),
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let st = compute_pod_status(&pod, &waiting_input, SystemTime::UNIX_EPOCH);
+        assert_eq!(st.phase, "Pending");
+        assert_eq!(st.init_container_statuses.len(), 1);
+        let init0 = st.init_container_statuses.first().expect("init0");
+        assert!(!init0.ready);
+        assert_eq!(init0.started, Some(false));
+        assert_eq!(
+            init0.state.waiting.as_ref().map(|w| w.reason.as_str()),
+            Some("PodInitializing")
+        );
+        let init_cond = st
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Initialized")
+            .unwrap();
+        assert_eq!(init_cond.status, "False");
+        assert_eq!(init_cond.reason, "ContainersNotInitialized");
+
+        // 2. Running regular init container: ready=false, started=false, state=Running.
+        let running_input = PodStatusInput {
+            init: vec![ContainerView {
+                spec: ctr("init1"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                image_id: "img://init".to_owned(),
+                ..ContainerView::default()
+            }],
+            app: vec![ContainerView {
+                spec: ctr("app"),
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let st = compute_pod_status(&pod, &running_input, SystemTime::UNIX_EPOCH);
+        let init0 = st.init_container_statuses.first().expect("init0");
+        assert!(!init0.ready);
+        assert_eq!(init0.started, Some(false));
+        assert!(init0.state.running.is_some());
+
+        // 3. Completed regular init container (exitCode 0): ready=true, started=false, state=Terminated.
+        let mut init_done_info = info(ContainerRunState::Exited, Some(0));
+        init_done_info.attempt = 2;
+        let done_input = PodStatusInput {
+            init: vec![ContainerView {
+                spec: ctr("init1"),
+                current: Some(init_done_info),
+                image_id: "img://init".to_owned(),
+                ..ContainerView::default()
+            }],
+            app: vec![ContainerView {
+                spec: ctr("app"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let st = compute_pod_status(&pod, &done_input, SystemTime::UNIX_EPOCH);
+        assert_eq!(st.phase, "Running");
+        let is = st.init_container_statuses.first().expect("init0");
+        assert!(is.ready, "completed init container must be Ready");
+        assert_eq!(is.started, Some(false));
+        assert_eq!(is.restart_count, 2);
+        assert_eq!(is.image_id, "img://init");
+        assert_eq!(is.container_id, "rustkube://k1-0");
+        let term = is.state.terminated.as_ref().expect("terminated");
+        assert_eq!(term.exit_code, 0);
+        assert_eq!(term.reason, "Completed");
+        let init_cond = st
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Initialized")
+            .unwrap();
+        assert_eq!(init_cond.status, "True");
+    }
+
+    #[test]
+    fn failed_init_and_native_sidecar_status() {
+        let mut pod = v1::Pod::default();
+        pod.spec.restart_policy = "Always".to_owned();
+
+        // 4. Failed regular init container on RestartNever pod: phase=Failed,
+        //    init.ready=false, Initialized=False with reason ContainersNotInitialized (NOT PodCompleted!).
+        let mut never_pod = v1::Pod::default();
+        never_pod.spec.restart_policy = "Never".to_owned();
+        let failed_input = PodStatusInput {
+            init: vec![ContainerView {
+                spec: ctr("init1"),
+                current: Some(info(ContainerRunState::Exited, Some(1))),
+                ..ContainerView::default()
+            }],
+            app: vec![ContainerView {
+                spec: ctr("app"),
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let st = compute_pod_status(&never_pod, &failed_input, SystemTime::UNIX_EPOCH);
+        assert_eq!(st.phase, "Failed");
+        assert!(!st.init_container_statuses.first().expect("init0").ready);
+        let init_cond = st
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Initialized")
+            .unwrap();
+        assert_eq!(init_cond.status, "False");
+        assert_eq!(init_cond.reason, "ContainersNotInitialized");
+        assert!(init_cond.message.contains("init1"));
+
+        // 5. Native sidecar init container (restartPolicy: Always): reports started=Some(true) and ready=true while running.
+        let sidecar_input = PodStatusInput {
+            init: vec![ContainerView {
+                spec: ctr("sidecar"),
+                sidecar: true,
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                image_id: "img://sidecar".to_owned(),
+                ..ContainerView::default()
+            }],
+            app: vec![ContainerView {
+                spec: ctr("app"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let st = compute_pod_status(&pod, &sidecar_input, SystemTime::UNIX_EPOCH);
+        assert_eq!(st.phase, "Running");
+        let sidecar0 = st.init_container_statuses.first().expect("sidecar0");
+        assert!(sidecar0.ready);
+        assert_eq!(sidecar0.started, Some(true));
     }
 }

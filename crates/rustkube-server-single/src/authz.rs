@@ -42,7 +42,7 @@ use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 
 use crate::error::{ServerError, err_auth, err_storage};
 use crate::node_graph::{
-    NodeGraphFeed, PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS, PREFIX_VOLUME_ATTACHMENTS,
+    NodeGraphFeed, PREFIX_PCRS, PREFIX_PODS, PREFIX_PVCS, PREFIX_PVS, PREFIX_VOLUME_ATTACHMENTS,
 };
 use crate::store::ControlPlaneStore;
 
@@ -2126,13 +2126,16 @@ impl RbacTraitAuthorizer for BootstrapPhaseAuthorizer {
 /// ConfigMaps, PVCs, generic ephemeral PVCs, reciprocally bound PVs, the PVs'
 /// node-side CSI Secrets and ServiceAccounts (`get` and `token`). A
 /// `volumeattachments` request reads only the VolumeAttachments
-/// (`attachments`): their edge to a node does not depend on Pods.
+/// (`attachments`): their edge to a node does not depend on Pods. A
+/// `podcertificaterequests` request (`pcrs`) instead loads only the
+/// namespace's `PodCertificateRequest` owners.
 fn snapshot_graph<S: ControlPlaneStore>(
     store: &S,
     node: &str,
     namespace: &str,
     all_ns: bool,
     attachments: bool,
+    pcrs: bool,
 ) -> NodeGraph
 where
     S::Watch: 'static,
@@ -2140,6 +2143,17 @@ where
     let snap = store.mvcc_snapshot();
     let graph = NodeGraph::new();
     let opts = rk_wire::DecodeOptions::default();
+    if pcrs {
+        let prefix = [PREFIX_PCRS, namespace.as_bytes(), b"/".as_slice()].concat();
+        for e in snap.iter_prefix(&prefix) {
+            if let Ok(pcr) = rk_wire::decode_protobuf::<rk_api_certificates::PodCertificateRequest>(
+                &e.value, &opts,
+            ) {
+                crate::node_graph::upsert_pcr(&graph, &pcr);
+            }
+        }
+        return graph;
+    }
     if attachments {
         for e in snap.iter_prefix(PREFIX_VOLUME_ATTACHMENTS) {
             if let Ok(va) =
@@ -2218,12 +2232,14 @@ where
                 .unwrap_or_default();
             let all_ns = matches!(r.resource, "secrets" | "persistentvolumes");
             let attachments = r.resource == "volumeattachments";
+            let pcrs = r.resource == "podcertificaterequests";
             let graph = snapshot_graph(
                 &self.store,
                 node,
                 attrs.request.namespace,
                 all_ns,
                 attachments,
+                pcrs,
             );
             let mut res =
                 RbacTraitAuthorizer::explain(&self.node.with_graph(Arc::new(graph)), attrs);

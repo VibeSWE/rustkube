@@ -1,13 +1,15 @@
 //! Store-fed [`NodeGraph`] maintenance for the Node authorizer.
 //!
-//! [`run_node_graph_feeder`] runs ONE `watch_list` over the Pod, PVC, PV and
-//! VolumeAttachment key prefixes and applies every event to the shared [`NodeGraph`] in
-//! O(edges of the changed object). The graph's applied revision only
-//! advances on completed store revisions (never mid-batch).
+//! [`run_node_graph_feeder`] runs ONE `watch_list` over the Pod, PVC, PV,
+//! VolumeAttachment and `PodCertificateRequest` key prefixes and applies
+//! every event to the shared [`NodeGraph`] in O(edges of the changed
+//! object). The graph's applied revision only advances on completed store
+//! revisions (never mid-batch).
 //!
 //! [`NodeGraphFeed::is_current`] compares that applied revision with the
-//! feeder watch's [`WatchProbe`] — the newest Pod / PVC / PV / VolumeAttachment revision the
-//! store matched to it, recorded before the write is acknowledged — so
+//! feeder watch's [`WatchProbe`] — the newest Pod / PVC / PV /
+//! VolumeAttachment / PCR revision the store matched to it, recorded before
+//! the write is acknowledged — so
 //! [`crate::authz`] knows *exactly* when the graph may be stale (and only
 //! then pays for an authoritative single-snapshot check); unrelated writes
 //! (Lease heartbeats, Events, …) never make it look stale. Any cursor fault
@@ -16,6 +18,7 @@
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
+use rk_api_certificates::PodCertificateRequest;
 use rk_api_core::{PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_api_storage::VolumeAttachment;
 use rk_authz::NodeGraph;
@@ -52,9 +55,9 @@ impl NodeGraphFeed {
         *self.probe.write().unwrap_or_else(PoisonError::into_inner) = probe;
     }
 
-    /// `true` iff the graph has applied every **acknowledged** Pod / PVC / PV
-    /// write: it finished its initial sync, its watch is alive, and its
-    /// applied revision is at least the newest revision the store matched to
+    /// `true` iff the graph has applied every **acknowledged** Pod / PVC / PV /
+    /// VolumeAttachment / PCR write: it finished its initial sync, its watch
+    /// is alive, and its applied revision is at least the newest revision the store matched to
     /// that watch. `false` during startup, relists and while events are
     /// queued but not yet applied.
     #[must_use]
@@ -79,6 +82,9 @@ pub const PREFIX_PVCS: &[u8] = b"/registry/persistentvolumeclaims/";
 pub const PREFIX_PVS: &[u8] = b"/registry/persistentvolumes/";
 /// VolumeAttachment key prefix (`/registry/volumeattachments/<name>`).
 pub const PREFIX_VOLUME_ATTACHMENTS: &[u8] = b"/registry/volumeattachments/";
+/// `PodCertificateRequest` key prefix
+/// (`/registry/podcertificaterequests/<ns>/<name>`).
+pub const PREFIX_PCRS: &[u8] = b"/registry/podcertificaterequests/";
 
 /// Pause between relist attempts after a cursor fault.
 const RELIST_BACKOFF: Duration = Duration::from_millis(100);
@@ -113,12 +119,26 @@ fn apply_upsert(graph: &NodeGraph, entry: &KvEntry) {
             Ok(va) => apply_volume_attachment(graph, &va),
             Err(_) => apply_delete(graph, key),
         }
+    } else if key.starts_with(PREFIX_PCRS) {
+        match rk_wire::decode_protobuf::<PodCertificateRequest>(&entry.value, &opts) {
+            Ok(pcr) => upsert_pcr(graph, &pcr),
+            Err(_) => apply_delete(graph, key),
+        }
     }
 }
 
 /// Records the attachment -> node edge of `va` (`spec.nodeName`).
 pub(crate) fn apply_volume_attachment(graph: &NodeGraph, va: &VolumeAttachment) {
     graph.upsert_volume_attachment(&va.metadata.name, &va.spec.node_name);
+}
+
+/// Records `pcr`'s owning node (`spec.nodeName`) in `graph`.
+pub fn upsert_pcr(graph: &NodeGraph, pcr: &PodCertificateRequest) {
+    graph.upsert_pod_certificate_request(
+        &pcr.metadata.namespace,
+        &pcr.metadata.name,
+        &pcr.spec.node_name,
+    );
 }
 
 /// Applies a deletion of `key` (also used for undecodable values: an
@@ -128,6 +148,8 @@ fn apply_delete(graph: &NodeGraph, key: &[u8]) {
         graph.delete_pod(ns, name);
     } else if let Some((ns, name)) = ns_name(key, PREFIX_PVCS) {
         graph.delete_pvc(ns, name);
+    } else if let Some((ns, name)) = ns_name(key, PREFIX_PCRS) {
+        graph.delete_pod_certificate_request(ns, name);
     } else if let Some(name) = key
         .strip_prefix(PREFIX_PVS)
         .and_then(|n| core::str::from_utf8(n).ok())
@@ -159,6 +181,7 @@ pub async fn run_node_graph_feeder<S>(
             PREFIX_PVCS,
             PREFIX_PVS,
             PREFIX_VOLUME_ATTACHMENTS,
+            PREFIX_PCRS,
         ]) {
             feed.set_probe(Some(probe));
             let mut synced = false;

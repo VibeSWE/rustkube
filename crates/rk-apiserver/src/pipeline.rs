@@ -1568,6 +1568,9 @@ impl<S: KvStore> ApiPipeline<S> {
             && !obj.meta().generate_name.is_empty();
         self.prepare_create(&mut obj, w.tracking.is_on());
         obj.stamp_requester(w.identity);
+        if let Some((verb, signer)) = obj.create_signer_permission() {
+            self.authorize_signer(verb, signer, w.identity)?;
+        }
         let requested = obj.service().is_some().then(|| obj.clone());
         let mut plan = self.allocate_and_validate(a, &mut obj, w).await?;
         let (mut renames, mut reallocs) = (0, 0);
@@ -3959,6 +3962,14 @@ pub(crate) fn validate_update_with<K: ApiKind>(
 #[cold]
 #[inline(never)]
 fn signer_forbidden(verb: &str, signer: &str) -> ApiError {
+    if verb == "attest" {
+        // Upstream `ClusterTrustBundleAttest`.
+        return ApiError::forbidden(
+            crate::error::gr("certificates.k8s.io", "clustertrustbundles"),
+            "",
+            &format!("user not permitted to attest for signerName {signer:?}"),
+        );
+    }
     let action = if verb == "approve" { "approve" } else { "sign" };
     ApiError::forbidden(
         crate::error::gr("certificates.k8s.io", "certificatesigningrequests"),

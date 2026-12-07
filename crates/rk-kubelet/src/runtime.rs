@@ -325,6 +325,9 @@ pub struct Mount {
     /// the kubelet never writes beneath a host directory before the runtime
     /// authorised the mount.
     pub create_missing_sub_path: bool,
+    /// `true` when backed by a `hostPath` volume (may live outside the
+    /// kubelet's `--volume-root`, verified by its pinned `root` identity).
+    pub is_host_path: bool,
 }
 
 /// Permission bits a created `subPath` component inherits from its volume

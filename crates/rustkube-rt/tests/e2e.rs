@@ -468,6 +468,7 @@ fn vol_mount(src: &Path, sub: &str, dst: &str, ro: bool) -> rustkube_rt::api::Mo
         read_only: ro,
         subpath_symlinks_beneath: false,
         root_identity: Some((m.dev(), m.ino())),
+        host_path: false,
     }
 }
 

@@ -4096,3 +4096,325 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn runtime_class_admission_rejects_missing_and_merges_overhead_and_scheduling() {
+    let chain = AdmissionChain::with_config(AdmissionConfig::only(BuiltinPlugin::RuntimeClass));
+    let mut state = FakeClusterState::with_defaults();
+
+    // Missing RuntimeClass -> 403 Forbidden.
+    let mut pod = make_pod(
+        "default",
+        "rc-pod",
+        vec![simple_container("app", "busybox")],
+    );
+    pod.spec.runtime_class_name = Some("missing".to_owned());
+    let attrs = AdmissionAttributes::for_pod(
+        "default",
+        "rc-pod",
+        AdmissionOperation::Create,
+        Identity::apiserver(),
+    );
+    let mut obj = AdmissionObject::pod(pod.clone());
+    let err = chain
+        .admit(&attrs, &mut obj, None, &state)
+        .expect_err("missing RuntimeClass must be forbidden");
+    assert!(err.is_forbidden());
+    assert_eq!(err.status_code(), 403);
+
+    // Overhead without RuntimeClass -> 403 Forbidden.
+    let mut ov_pod = make_pod(
+        "default",
+        "ov-pod",
+        vec![simple_container("app", "busybox")],
+    );
+    ov_pod.spec.overhead = Some(res_map(&[("cpu", "100m")]));
+    let mut ov_obj = AdmissionObject::pod(ov_pod);
+    assert!(
+        chain
+            .admit(&attrs, &mut ov_obj, None, &state)
+            .expect_err("overhead without RuntimeClass must be forbidden")
+            .is_forbidden()
+    );
+
+    // Register RuntimeClass with overhead + scheduling.
+    state.add_runtime_class(
+        rk_admission::RuntimeClassInfo::new("gvisor", "runsc")
+            .with_overhead(Some(res_map(&[("cpu", "150m"), ("memory", "64Mi")])))
+            .with_scheduling(
+                Some(BTreeMap::from([(
+                    "sandbox".to_owned(),
+                    "gvisor".to_owned(),
+                )])),
+                vec![Toleration {
+                    key: "sandbox".to_owned(),
+                    operator: "Equal".to_owned(),
+                    value: "gvisor".to_owned(),
+                    effect: "NoSchedule".to_owned(),
+                    toleration_seconds: None,
+                }],
+            ),
+    );
+
+    // Admitting Pod merges overhead, nodeSelector, and tolerations idempotently.
+    let mut pod = make_pod(
+        "default",
+        "gv-pod",
+        vec![simple_container("app", "busybox")],
+    );
+    pod.spec.runtime_class_name = Some("gvisor".to_owned());
+    pod.spec.node_selector = Some(BTreeMap::from([("tier".to_owned(), "web".to_owned())]));
+    let mut obj = AdmissionObject::pod(pod);
+    chain
+        .admit(&attrs, &mut obj, None, &state)
+        .expect("RuntimeClass admission must succeed");
+    let once = obj.clone();
+    chain
+        .admit(&attrs, &mut obj, None, &state)
+        .expect("RuntimeClass admission must be idempotent");
+    assert_eq!(obj, once);
+    let p = obj.as_pod().expect("pod");
+    assert_eq!(
+        p.spec
+            .overhead
+            .as_ref()
+            .and_then(|m| m.get("cpu"))
+            .map(Quantity::as_str),
+        Some("150m")
+    );
+    assert_eq!(
+        p.spec
+            .node_selector
+            .as_ref()
+            .and_then(|m| m.get("sandbox"))
+            .map(String::as_str),
+        Some("gvisor")
+    );
+    assert_eq!(p.spec.tolerations.len(), 1);
+
+    // Conflicting nodeSelector value -> 403 Forbidden.
+    let mut conflict = make_pod(
+        "default",
+        "conflict-pod",
+        vec![simple_container("app", "busybox")],
+    );
+    conflict.spec.runtime_class_name = Some("gvisor".to_owned());
+    conflict.spec.node_selector =
+        Some(BTreeMap::from([("sandbox".to_owned(), "other".to_owned())]));
+    let mut cobj = AdmissionObject::pod(conflict);
+    assert!(
+        chain
+            .admit(&attrs, &mut cobj, None, &state)
+            .expect_err("conflicting nodeSelector must be forbidden")
+            .is_forbidden()
+    );
+
+    // Mismatched explicit overhead -> 403 Forbidden.
+    let mut bad_ov = make_pod(
+        "default",
+        "bad-ov-pod",
+        vec![simple_container("app", "busybox")],
+    );
+    bad_ov.spec.runtime_class_name = Some("gvisor".to_owned());
+    bad_ov.spec.overhead = Some(res_map(&[("cpu", "999m")]));
+    let mut bobj = AdmissionObject::pod(bad_ov);
+    assert!(
+        chain
+            .admit(&attrs, &mut bobj, None, &state)
+            .expect_err("mismatched overhead must be forbidden")
+            .is_forbidden()
+    );
+}
+
+/// Mutation applied to an otherwise-valid PCR to forge one bound identity.
+type PcrSpoof = fn(&mut rk_api_certificates::PodCertificateRequest);
+
+/// A `podCertificate` projected volume for `example.com/signer` (ED25519,
+/// 2h), as the kubelet's PCRs in these tests request.
+fn pod_certificate_volume() -> Volume {
+    use rk_api_core::core_v1::PodCertificateProjection;
+    Volume {
+        name: "creds".to_owned(),
+        volume_source: VolumeSource {
+            projected: Some(Box::new(ProjectedVolumeSource {
+                sources: Some(vec![VolumeProjection {
+                    pod_certificate: Some(Box::new(PodCertificateProjection {
+                        signer_name: "example.com/signer".to_owned(),
+                        key_type: "ED25519".to_owned(),
+                        max_expiration_seconds: Some(7200),
+                        credential_bundle_path: "creds.pem".to_owned(),
+                        ..PodCertificateProjection::default()
+                    })),
+                    ..VolumeProjection::default()
+                }]),
+                ..ProjectedVolumeSource::default()
+            })),
+            ..VolumeSource::default()
+        },
+    }
+}
+
+/// A bound pod `default/<name>` (uid `<uid>`) on `node-1` using the
+/// `default` ServiceAccount.
+fn pcr_pod(name: &str, uid: &str, volumes: Vec<Volume>) -> Pod {
+    let mut p = make_pod("default", name, vec![simple_container("app", "busybox")]);
+    p.metadata.uid = uid.to_owned();
+    p.spec.node_name = "node-1".to_owned();
+    p.spec.service_account_name = "default".to_owned();
+    p.spec.volumes = volumes;
+    p
+}
+
+#[test]
+fn node_restriction_validates_pod_certificate_request_binding() {
+    use rk_api_certificates::{PodCertificateRequest, PodCertificateRequestSpec};
+
+    let chain = AdmissionChain::with_config(AdmissionConfig::only(BuiltinPlugin::NodeRestriction));
+    let mut state = FakeClusterState::with_defaults();
+    // The Pod declares the `podCertificate` projection the PCR fulfils.
+    state.add_pod(pcr_pod(
+        "pod-a",
+        "pod-uid-a",
+        vec![pod_certificate_volume()],
+    ));
+    // Same identity shape, but no `podCertificate` projection at all.
+    state.add_pod(pcr_pod("pod-plain", "pod-uid-plain", Vec::new()));
+    // A mirror (static) Pod declaring the projection.
+    let mut mirror = pcr_pod(
+        "pod-mirror",
+        "pod-uid-mirror",
+        vec![pod_certificate_volume()],
+    );
+    mirror.metadata.annotations = Some(std::collections::BTreeMap::from([(
+        "kubernetes.io/config.mirror".to_owned(),
+        "hash".to_owned(),
+    )]));
+    state.add_pod(mirror);
+    let mut n = make_node("node-1", &[]);
+    n.metadata.uid = "node-uid-1".to_owned();
+    state.add_node(n);
+
+    let pcr_gvr = GroupVersionResource::new("certificates.k8s.io", "v1", "podcertificaterequests");
+    let node1 = Identity::node("node-1").expect("node1");
+    let node2 = Identity::node("node-2").expect("node2");
+
+    let valid_pcr = PodCertificateRequest {
+        metadata: ObjectMeta {
+            name: "pcr-1".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: PodCertificateRequestSpec {
+            signer_name: "example.com/signer".to_owned(),
+            pod_name: "pod-a".to_owned(),
+            pod_uid: "pod-uid-a".to_owned(),
+            service_account_name: "default".to_owned(),
+            // `FakeClusterState::with_defaults` seeds `default/default` with UID `sa-default`.
+            service_account_uid: "sa-default".to_owned(),
+            node_name: "node-1".to_owned(),
+            node_uid: "node-uid-1".to_owned(),
+            max_expiration_seconds: Some(7200),
+            stub_pkc_s10_request: Some(
+                rk_authn::generate_stub_pkcs10_request("ED25519")
+                    .expect("ED25519 stub")
+                    .csr_der,
+            ),
+            ..PodCertificateRequestSpec::default()
+        },
+        ..PodCertificateRequest::default()
+    };
+
+    // Matching node caller can create PCR for its own scheduled pod.
+    let attrs = AdmissionAttributes::new(pcr_gvr.clone(), AdmissionOperation::Create, node1)
+        .with_namespace("default")
+        .with_name("pcr-1");
+    let mut obj = AdmissionObject::pod_certificate_request(valid_pcr.clone());
+    chain
+        .admit(&attrs, &mut obj, None, &state)
+        .expect("bound node PCR create must succeed");
+
+    // Different node caller is rejected 403.
+    let attrs_other = AdmissionAttributes::new(pcr_gvr.clone(), AdmissionOperation::Create, node2)
+        .with_namespace("default")
+        .with_name("pcr-1");
+    let mut obj_other = AdmissionObject::pod_certificate_request(valid_pcr.clone());
+    assert!(
+        chain
+            .admit(&attrs_other, &mut obj_other, None, &state)
+            .expect_err("other node must be forbidden")
+            .is_forbidden()
+    );
+
+    // Every identity the request names must match live state; spoofed UIDs
+    // and missing Node / ServiceAccount objects fail closed.
+    let node1 = Identity::node("node-1").expect("node1");
+    let attrs = AdmissionAttributes::new(pcr_gvr, AdmissionOperation::Create, node1)
+        .with_namespace("default")
+        .with_name("pcr-1");
+    let spoofs: [(&str, PcrSpoof); 11] = [
+        ("pod UID", |p| p.spec.pod_uid = "other-pod-uid".to_owned()),
+        ("ServiceAccount UID", |p| {
+            p.spec.service_account_uid = "other-sa-uid".to_owned();
+        }),
+        ("node UID", |p| {
+            p.spec.node_uid = "other-node-uid".to_owned();
+        }),
+        ("empty node UID", |p| p.spec.node_uid.clear()),
+        // Matching UIDs never let a node pick a signer the Pod did not request.
+        ("signer the pod never requested", |p| {
+            p.spec.signer_name = "evil.example.com/signer".to_owned();
+        }),
+        ("key type the pod did not request", |p| {
+            p.spec.stub_pkc_s10_request = Some(
+                rk_authn::generate_stub_pkcs10_request("ECDSAP256")
+                    .expect("P-256 stub")
+                    .csr_der,
+            );
+        }),
+        ("unverifiable stub", |p| {
+            p.spec.stub_pkc_s10_request = Some(vec![1, 2, 3]);
+        }),
+        ("missing stub", |p| p.spec.stub_pkc_s10_request = None),
+        ("maxExpirationSeconds the pod did not request", |p| {
+            p.spec.max_expiration_seconds = Some(3600);
+        }),
+        ("pod without a podCertificate projection", |p| {
+            p.spec.pod_name = "pod-plain".to_owned();
+            p.spec.pod_uid = "pod-uid-plain".to_owned();
+        }),
+        ("mirror pod", |p| {
+            p.spec.pod_name = "pod-mirror".to_owned();
+            p.spec.pod_uid = "pod-uid-mirror".to_owned();
+        }),
+    ];
+    for (what, spoof) in spoofs {
+        let mut pcr = valid_pcr.clone();
+        spoof(&mut pcr);
+        let mut obj = AdmissionObject::pod_certificate_request(pcr);
+        assert!(
+            chain
+                .admit(&attrs, &mut obj, None, &state)
+                .expect_err(what)
+                .is_forbidden(),
+            "{what}"
+        );
+    }
+    let mut no_node = state.clone();
+    no_node.remove_node("node-1");
+    let mut obj = AdmissionObject::pod_certificate_request(valid_pcr.clone());
+    assert!(
+        chain
+            .admit(&attrs, &mut obj, None, &no_node)
+            .expect_err("missing node must fail closed")
+            .is_forbidden()
+    );
+    let mut no_sa = state.clone();
+    no_sa.remove_service_account("default", "default");
+    let mut obj = AdmissionObject::pod_certificate_request(valid_pcr);
+    assert!(
+        chain
+            .admit(&attrs, &mut obj, None, &no_sa)
+            .expect_err("missing ServiceAccount must fail closed")
+            .is_forbidden()
+    );
+}

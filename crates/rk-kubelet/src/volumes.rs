@@ -23,17 +23,23 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use rk_api_authentication::{BoundObjectReference, TokenRequest, TokenRequestSpec};
+use rk_api_certificates::{PodCertificateRequest, PodCertificateRequestSpec};
 use rk_api_core::core_v1 as v1;
-use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient};
+use rk_api_meta::{ObjectMeta, OwnerReference};
+use rk_client_api::{
+    CreateOptions, GetOptions, ListOptions, NamespaceScope, RequestContext, RkClient,
+};
 use rk_projected::{
-    ConfigMapData, ConfigMapProjection, DEFAULT_MODE, DEFAULT_TOKEN_EXPIRATION_SECONDS,
-    DownwardApiField, DownwardApiItem, KeyToPath, Payload, PodMetadata, ProjectionSource,
-    SecretData, SecretProjection, ServiceAccountTokenProjection,
+    ClusterTrustBundleProjection, ConfigMapData, ConfigMapProjection, DEFAULT_MODE,
+    DEFAULT_TOKEN_EXPIRATION_SECONDS, DownwardApiField, DownwardApiItem, KeyToPath, Payload,
+    PodCertificateProjection, PodMetadata, ProjectionSource, SecretData, SecretProjection,
+    ServiceAccountTokenProjection,
 };
 
 use crate::api::{
-    ConfigMapObj, CsiDriverObj, PvObj, PvcObj, SecretObj, TokenRequestObj, Typed,
-    VolumeAttachmentObj, time_to_system,
+    ClusterTrustBundleObj, ConfigMapObj, CsiDriverObj, NodeObj, PodCertificateRequestObj, PvObj,
+    PvcObj, SecretObj, ServiceAccountObj, TokenRequestObj, Typed, VolumeAttachmentObj,
+    time_to_system,
 };
 use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
 use crate::error::{Error, ErrorKind, Result, err};
@@ -175,6 +181,9 @@ pub struct PodVolumes {
     /// never listed, so the kubelet never writes beneath a host directory
     /// the runtime has not authorised (`rustkube-rt --volume-root`).
     pub kubelet_managed: BTreeSet<String>,
+    /// Names of volumes backed by `hostPath` (whose source root may live
+    /// outside `--volume-root`).
+    pub host_paths: BTreeSet<String>,
 }
 
 /// Volume materialisation boundary (synchronous, fd-only filesystem work).
@@ -277,6 +286,76 @@ pub fn token_refresh_at(issued_at: SystemTime, expires: SystemTime) -> SystemTim
     issued_at + granted.mul_f64(0.8)
 }
 
+/// One `certificates.k8s.io/v1` `ClusterTrustBundle` snapshot for label/signer
+/// projected volume matching.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ClusterTrustBundleEntry {
+    /// `metadata.name`.
+    pub name: String,
+    /// `spec.signerName`.
+    pub signer_name: String,
+    /// `metadata.labels`.
+    pub labels: BTreeMap<String, String>,
+    /// `spec.trustBundle` PEM.
+    pub trust_bundle: String,
+}
+
+/// Key identifying one `podCertificate` source in a pod (`(volume_name, source_index)`).
+pub type PodCertKey = (String, usize);
+
+/// Kubelet-tracked state for one projected `podCertificate` source.
+///
+/// The private key never leaves the kubelet except into the pod's
+/// projected volume (atomic writer, no symlink following); it is redacted
+/// from `Debug` output.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct PodCertState {
+    /// Name of the `PodCertificateRequest` whose credentials are served (or,
+    /// before the first issuance, the one awaiting issuance).
+    pub pcr_name: String,
+    /// PKCS#8 PEM private key matching that PCR's `stubPKCS10Request`.
+    pub key_pem: String,
+    /// Issued PEM certificate chain (`None` while waiting for signer issuance).
+    pub certificate_chain: Option<String>,
+    /// Next certificate refresh deadline (`status.beginRefreshAt` or 80% of TTL).
+    pub refresh_at: Option<SystemTime>,
+    /// Rotation in flight: the replacement request and its fresh key. The
+    /// served `key_pem` / `certificate_chain` stay in place (and on disk)
+    /// until the replacement is issued, so a slow signer never takes a
+    /// running pod's credentials away.
+    pub pending: Option<PendingPodCert>,
+}
+
+/// A `PodCertificateRequest` created to rotate already issued credentials.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct PendingPodCert {
+    /// Name of the replacement `PodCertificateRequest`.
+    pub pcr_name: String,
+    /// PKCS#8 PEM private key matching its `stubPKCS10Request`.
+    pub key_pem: String,
+}
+
+impl core::fmt::Debug for PodCertState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PodCertState")
+            .field("pcr_name", &self.pcr_name)
+            .field("key_pem", &"[REDACTED]")
+            .field("certificate_chain", &self.certificate_chain.is_some())
+            .field("refresh_at", &self.refresh_at)
+            .field("pending", &self.pending)
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for PendingPodCert {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingPodCert")
+            .field("pcr_name", &self.pcr_name)
+            .field("key_pem", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// API objects referenced by a pod's volumes and container environment.
 #[derive(Clone, Debug, Default)]
 pub struct VolumeSources {
@@ -290,13 +369,29 @@ pub struct VolumeSources {
     pub token_lifetimes: BTreeMap<(String, i64), TokenLifetime>,
     /// `persistentVolumeClaim` resolutions by claim name.
     pub claims: BTreeMap<String, ClaimSource>,
+    /// `ClusterTrustBundle` PEMs fetched by explicit `name` (`None` = not found).
+    pub cluster_trust_bundles_by_name: BTreeMap<String, Option<String>>,
+    /// Cluster-wide `ClusterTrustBundle` list (fetched when any source selects
+    /// by `signerName`).
+    pub cluster_trust_bundles_list: Option<Vec<ClusterTrustBundleEntry>>,
+    /// In-flight and issued `podCertificate` sources keyed by `(volume_name, source_index)`.
+    pub pod_certificates: BTreeMap<PodCertKey, PodCertState>,
 }
 
 impl VolumeSources {
-    /// Earliest token refresh deadline (`None` = no projected tokens).
+    /// Earliest token or pod-certificate refresh deadline (`None` = none scheduled).
     #[must_use]
     pub fn next_token_refresh(&self) -> Option<SystemTime> {
-        self.token_lifetimes.values().map(|l| l.refresh_at).min()
+        let token_min = self.token_lifetimes.values().map(|l| l.refresh_at).min();
+        let cert_min = self
+            .pod_certificates
+            .values()
+            .filter_map(|c| c.refresh_at)
+            .min();
+        match (token_min, cert_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -833,7 +928,393 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
         );
         out.tokens.insert(key, resp.0.status.token.into_bytes());
     }
+    fetch_cluster_trust_bundles(client, ctx, pod, &mut out).await?;
+    fetch_pod_certificates(client, ctx, pod, sa, prev, now, refresh_tokens, &mut out).await?;
     Ok(out)
+}
+
+fn ctb_refs(pod: &v1::Pod) -> (BTreeSet<String>, bool) {
+    let mut by_name = BTreeSet::new();
+    let mut needs_list = false;
+    for vol in &pod.spec.volumes {
+        let Some(p) = &vol.volume_source.projected else {
+            continue;
+        };
+        for proj in p.sources.iter().flatten() {
+            let Some(ctb) = &proj.cluster_trust_bundle else {
+                continue;
+            };
+            if let Some(name) = ctb.name.as_deref().filter(|s| !s.is_empty()) {
+                by_name.insert(name.to_owned());
+            } else if ctb.signer_name.as_deref().is_some_and(|s| !s.is_empty()) {
+                needs_list = true;
+            }
+        }
+    }
+    (by_name, needs_list)
+}
+
+async fn fetch_cluster_trust_bundles<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    pod: &v1::Pod,
+    out: &mut VolumeSources,
+) -> Result<()> {
+    let (by_name, needs_list) = ctb_refs(pod);
+    for name in by_name {
+        match client
+            .get_typed::<ClusterTrustBundleObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                &name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(ctb) => {
+                out.cluster_trust_bundles_by_name
+                    .insert(name, Some(ctb.0.spec.trust_bundle));
+            }
+            Err(e) if e.is_not_found() => {
+                out.cluster_trust_bundles_by_name.insert(name, None);
+            }
+            Err(e) => return Err(Error::api("get clustertrustbundle", e)),
+        }
+    }
+    if needs_list {
+        let list = client
+            .list_typed::<ClusterTrustBundleObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                &ListOptions::default(),
+            )
+            .await
+            .map_err(|e| Error::api("list clustertrustbundles", e))?;
+        let entries = list
+            .items
+            .into_iter()
+            .map(|ctb| ClusterTrustBundleEntry {
+                name: ctb.0.metadata.name,
+                signer_name: ctb.0.spec.signer_name,
+                labels: ctb.0.metadata.labels.unwrap_or_default(),
+                trust_bundle: ctb.0.spec.trust_bundle,
+            })
+            .collect();
+        out.cluster_trust_bundles_list = Some(entries);
+    }
+    Ok(())
+}
+
+/// Re-poll interval of a pending `PodCertificateRequest` rotation (served
+/// via the refresh deadline, so a slow signer never spins the pod worker).
+pub const PCR_ROTATION_POLL: Duration = Duration::from_secs(10);
+
+/// `generateName` of a pod's `PodCertificateRequest`s (upstream kubelet
+/// `podcertificate` manager: `req-<pod>-`).
+fn pcr_generate_name(pod_name: &str) -> String {
+    format!("req-{pod_name}-")
+}
+
+fn pcr_is_terminal_failure(pcr: &PodCertificateRequest) -> bool {
+    pcr.status.conditions.iter().any(|c| {
+        c.status == "True" && matches!(c.type_.as_str(), "Denied" | "Failed" | "UnsupportedKeyType")
+    })
+}
+
+/// Issued: an `Issued=True` condition AND a non-empty `certificateChain`.
+/// Either alone is an inconsistent state (the apiserver refuses both), so
+/// the request stays pending rather than projecting an unconfirmed chain.
+fn pcr_is_issued(pcr: &PodCertificateRequest) -> bool {
+    !pcr.status.certificate_chain.is_empty()
+        && pcr
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.status == "True" && c.type_ == "Issued")
+}
+
+fn pcr_refresh_at(pcr: &PodCertificateRequest, now: SystemTime) -> Option<SystemTime> {
+    if let Some(t) = pcr
+        .status
+        .begin_refresh_at
+        .as_ref()
+        .and_then(time_to_system)
+    {
+        return Some(t);
+    }
+    pcr.status
+        .not_after
+        .as_ref()
+        .and_then(time_to_system)
+        .map(|exp| token_refresh_at(now, exp))
+}
+
+/// What a poll of one in-flight `PodCertificateRequest` found.
+enum PcrPoll {
+    /// Issued: the chain and its refresh deadline.
+    Issued(String, Option<SystemTime>),
+    /// Still waiting for the signer.
+    Pending,
+    /// Gone or terminally failed: a fresh request (with a fresh key) is needed.
+    Retry,
+}
+
+async fn poll_pcr<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    ns: &str,
+    name: &str,
+    now: SystemTime,
+) -> Result<PcrPoll> {
+    match client
+        .get_typed::<PodCertificateRequestObj>(
+            ctx,
+            NamespaceScope::namespaced(ns),
+            name,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(pcr) if pcr_is_issued(&pcr.0) => {
+            let refresh_at = pcr_refresh_at(&pcr.0, now);
+            Ok(PcrPoll::Issued(pcr.0.status.certificate_chain, refresh_at))
+        }
+        Ok(pcr) if pcr_is_terminal_failure(&pcr.0) => Ok(PcrPoll::Retry),
+        Ok(_) => Ok(PcrPoll::Pending),
+        Err(e) if e.is_not_found() => Ok(PcrPoll::Retry),
+        Err(e) => Err(Error::api("get podcertificaterequest", e)),
+    }
+}
+
+/// Lazily resolved identities a `PodCertificateRequest` binds to (the
+/// apiserver's `NodeRestriction` pins both UIDs to live objects, so a
+/// missing ServiceAccount or Node fails the volume instead of minting a
+/// request that names an unprovable identity).
+struct PcrBinding<'a> {
+    pod: &'a v1::Pod,
+    sa_name: &'a str,
+    sa_uid: Option<String>,
+    node_uid: Option<String>,
+}
+
+impl PcrBinding<'_> {
+    async fn sa_uid<C: RkClient>(&mut self, client: &C, ctx: &RequestContext) -> Result<String> {
+        if let Some(u) = &self.sa_uid {
+            return Ok(u.clone());
+        }
+        let ns = self.pod.metadata.namespace.as_str();
+        let sa = client
+            .get_typed::<ServiceAccountObj>(
+                ctx,
+                NamespaceScope::namespaced(ns),
+                self.sa_name,
+                &GetOptions::default(),
+            )
+            .await
+            .map_err(|e| Error::api("get serviceaccount for podCertificate", e))?;
+        if sa.0.metadata.uid.is_empty() {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("serviceaccount {ns}/{} has no UID", self.sa_name),
+            ));
+        }
+        self.sa_uid = Some(sa.0.metadata.uid.clone());
+        Ok(sa.0.metadata.uid)
+    }
+
+    async fn node_uid<C: RkClient>(&mut self, client: &C, ctx: &RequestContext) -> Result<String> {
+        if let Some(u) = &self.node_uid {
+            return Ok(u.clone());
+        }
+        let node_name = self.pod.spec.node_name.as_str();
+        if node_name.is_empty() {
+            return Err(err(
+                ErrorKind::Volume,
+                "podCertificate volumes need a pod bound to a node",
+            ));
+        }
+        let node = client
+            .get_typed::<NodeObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                node_name,
+                &GetOptions::default(),
+            )
+            .await
+            .map_err(|e| Error::api("get node for podCertificate", e))?;
+        if node.0.metadata.uid.is_empty() {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("node {node_name} has no UID"),
+            ));
+        }
+        self.node_uid = Some(node.0.metadata.uid.clone());
+        Ok(node.0.metadata.uid)
+    }
+
+    /// Creates a fresh `PodCertificateRequest` (new key, server-generated
+    /// name, owned by the pod so it is garbage-collected with it). Never
+    /// adopts an existing request: its key would not be ours.
+    async fn create<C: RkClient>(
+        &mut self,
+        client: &C,
+        ctx: &RequestContext,
+        pc: &v1::PodCertificateProjection,
+        now: SystemTime,
+    ) -> Result<PodCertState> {
+        let service_account_uid = self.sa_uid(client, ctx).await?;
+        let node_uid = self.node_uid(client, ctx).await?;
+        let pod = self.pod;
+        let stub = rk_authn::generate_stub_pkcs10_request(&pc.key_type).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("podCertificate key generation ({}): {e}", pc.key_type),
+            )
+        })?;
+        let pcr = Typed(PodCertificateRequest {
+            metadata: ObjectMeta {
+                generate_name: pcr_generate_name(&pod.metadata.name),
+                namespace: pod.metadata.namespace.clone(),
+                owner_references: vec![OwnerReference {
+                    api_version: "v1".to_owned(),
+                    kind: "Pod".to_owned(),
+                    name: pod.metadata.name.clone(),
+                    uid: pod.metadata.uid.clone(),
+                    ..OwnerReference::default()
+                }],
+                ..ObjectMeta::default()
+            },
+            spec: PodCertificateRequestSpec {
+                signer_name: pc.signer_name.clone(),
+                pod_name: pod.metadata.name.clone(),
+                pod_uid: pod.metadata.uid.clone(),
+                service_account_name: self.sa_name.to_owned(),
+                service_account_uid,
+                node_name: pod.spec.node_name.clone(),
+                node_uid,
+                max_expiration_seconds: pc.max_expiration_seconds,
+                stub_pkc_s10_request: Some(stub.csr_der),
+                unverified_user_annotations: pc.user_annotations.clone(),
+            },
+            ..PodCertificateRequest::default()
+        });
+        let created = client
+            .create_typed::<PodCertificateRequestObj>(ctx, &pcr, &CreateOptions::default())
+            .await
+            .map_err(|e| Error::api("create podcertificaterequest", e))?;
+        let chain = (!created.0.status.certificate_chain.is_empty())
+            .then(|| created.0.status.certificate_chain.clone());
+        let refresh_at = chain.as_ref().and_then(|_| pcr_refresh_at(&created.0, now));
+        Ok(PodCertState {
+            pcr_name: created.0.metadata.name,
+            key_pem: (*stub.key_pem).clone(),
+            certificate_chain: chain,
+            refresh_at,
+            pending: None,
+        })
+    }
+}
+
+/// Requests, polls and rotates the credentials of every `podCertificate`
+/// projected source of `pod` (upstream kubelet `podcertificate` manager).
+#[allow(clippy::too_many_arguments)]
+async fn fetch_pod_certificates<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    pod: &v1::Pod,
+    sa_name: &str,
+    prev: Option<&VolumeSources>,
+    now: SystemTime,
+    refresh_tokens: bool,
+    out: &mut VolumeSources,
+) -> Result<()> {
+    let mut specs: Vec<(String, usize, &v1::PodCertificateProjection)> = Vec::new();
+    for vol in &pod.spec.volumes {
+        let Some(p) = &vol.volume_source.projected else {
+            continue;
+        };
+        for (si, proj) in p.sources.iter().flatten().enumerate() {
+            if let Some(pc) = proj.pod_certificate.as_deref() {
+                specs.push((vol.name.clone(), si, pc));
+            }
+        }
+    }
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let ns = pod.metadata.namespace.as_str();
+    let mut binding = PcrBinding {
+        pod,
+        sa_name,
+        sa_uid: None,
+        node_uid: None,
+    };
+    for (vol_name, si, pc) in specs {
+        let key = (vol_name, si);
+        let Some(mut st) = prev.and_then(|p| p.pod_certificates.get(&key)).cloned() else {
+            let fresh = Box::pin(binding.create(client, ctx, pc, now)).await?;
+            out.pod_certificates.insert(key, fresh);
+            continue;
+        };
+        if st.certificate_chain.is_none() {
+            // First issuance still in flight.
+            st = match poll_pcr(client, ctx, ns, &st.pcr_name, now).await? {
+                PcrPoll::Issued(chain, refresh_at) => PodCertState {
+                    certificate_chain: Some(chain),
+                    refresh_at,
+                    pending: None,
+                    ..st
+                },
+                PcrPoll::Pending => st,
+                PcrPoll::Retry => Box::pin(binding.create(client, ctx, pc, now)).await?,
+            };
+            out.pod_certificates.insert(key, st);
+            continue;
+        }
+        if let Some(p) = st.pending.take() {
+            match poll_pcr(client, ctx, ns, &p.pcr_name, now).await? {
+                PcrPoll::Issued(chain, refresh_at) => {
+                    // Swap in the rotated key and chain together.
+                    out.pod_certificates.insert(
+                        key,
+                        PodCertState {
+                            pcr_name: p.pcr_name,
+                            key_pem: p.key_pem,
+                            certificate_chain: Some(chain),
+                            refresh_at,
+                            pending: None,
+                        },
+                    );
+                    continue;
+                }
+                PcrPoll::Pending => {
+                    st.pending = Some(p);
+                    st.refresh_at = Some(now + PCR_ROTATION_POLL);
+                    out.pod_certificates.insert(key, st);
+                    continue;
+                }
+                // The replacement failed: keep serving, re-request below.
+                PcrPoll::Retry => {}
+            }
+        }
+        if refresh_tokens && st.refresh_at.is_some_and(|r| now >= r) {
+            let fresh = Box::pin(binding.create(client, ctx, pc, now)).await?;
+            st = if fresh.certificate_chain.is_some() {
+                fresh
+            } else {
+                PodCertState {
+                    pending: Some(PendingPodCert {
+                        pcr_name: fresh.pcr_name,
+                        key_pem: fresh.key_pem,
+                    }),
+                    refresh_at: Some(now + PCR_ROTATION_POLL),
+                    ..st
+                }
+            };
+        }
+        out.pod_certificates.insert(key, st);
+    }
+    Ok(())
 }
 
 /// Volumes whose contents the kubelet owns (`secret`, `configMap`,
@@ -940,6 +1421,76 @@ fn fs_group(pod: &v1::Pod) -> Option<u32> {
         .and_then(|g| u32::try_from(g).ok())
 }
 
+/// `(label, PEM bundles)` a `clusterTrustBundle` projection source selects.
+fn select_trust_bundles(
+    name: &str,
+    ctb: &v1::ClusterTrustBundleProjection,
+    sources: &VolumeSources,
+) -> Result<(String, Vec<String>)> {
+    let mut label = String::new();
+    let mut bundles = Vec::new();
+    if let Some(bundle_name) = ctb.name.as_deref().filter(|s| !s.is_empty()) {
+        label = bundle_name.to_owned();
+        if let Some(Some(pem)) = sources.cluster_trust_bundles_by_name.get(bundle_name) {
+            bundles.push(pem.clone());
+        }
+    } else if let Some(signer) = ctb.signer_name.as_deref().filter(|s| !s.is_empty()) {
+        label = signer.to_owned();
+        // Upstream Kubernetes: a nil `labelSelector` matches NOTHING;
+        // an empty `{}` `labelSelector` matches ALL bundles of `signerName`.
+        if let Some(sel) = ctb.label_selector.as_deref() {
+            if let Some(all) = &sources.cluster_trust_bundles_list {
+                for entry in all {
+                    if entry.signer_name != signer {
+                        continue;
+                    }
+                    let matched = sel.matches(&entry.labels).map_err(|e| {
+                        err(
+                            ErrorKind::Volume,
+                            format!(
+                                "volume {name:?}: invalid clusterTrustBundle labelSelector: {e}"
+                            ),
+                        )
+                    })?;
+                    if matched {
+                        bundles.push(entry.trust_bundle.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok((label, bundles))
+}
+
+/// `(key PEM, chain PEM)` for an issued `podCertificate` projection source.
+fn issued_pod_certificate(
+    name: &str,
+    src_idx: usize,
+    pc: &v1::PodCertificateProjection,
+    sources: &VolumeSources,
+) -> Result<(String, String)> {
+    let key = (name.to_owned(), src_idx);
+    let Some(state) = sources.pod_certificates.get(&key) else {
+        return Err(err(
+            ErrorKind::Volume,
+            format!(
+                "volume {name:?}: podCertificate for signer {:?} not requested yet",
+                pc.signer_name
+            ),
+        ));
+    };
+    let Some(chain) = &state.certificate_chain else {
+        return Err(err(
+            ErrorKind::Volume,
+            format!(
+                "volume {name:?}: waiting for PodCertificateRequest {:?} issuance (signer {:?})",
+                state.pcr_name, pc.signer_name
+            ),
+        ));
+    };
+    Ok((state.key_pem.clone(), chain.clone()))
+}
+
 fn plan_projected(
     pod: &v1::Pod,
     name: &str,
@@ -953,13 +1504,19 @@ fn plan_projected(
         items: Vec<KeyToPath>,
         dapi: Vec<DownwardApiItem>,
         token: Option<(ServiceAccountTokenProjection, Vec<u8>)>,
+        ctb_label: String,
+        ctb_bundles: Vec<String>,
+        pod_cert: Option<(String, String)>,
     }
     let mut owned = Vec::new();
-    for proj in p.sources.iter().flatten() {
+    for (src_idx, proj) in p.sources.iter().flatten().enumerate() {
         let mut o = Owned {
             items: Vec::new(),
             dapi: Vec::new(),
             token: None,
+            ctb_label: String::new(),
+            ctb_bundles: Vec::new(),
+            pod_cert: None,
         };
         if let Some(cm) = &proj.config_map {
             o.items = key_to_paths(&cm.items);
@@ -984,13 +1541,21 @@ fn plan_projected(
                 },
                 token,
             ));
+        } else if let Some(ctb) = proj.cluster_trust_bundle.as_deref() {
+            (o.ctb_label, o.ctb_bundles) = select_trust_bundles(name, ctb, sources)?;
+        } else if let Some(pc) = proj.pod_certificate.as_deref() {
+            o.pod_cert = Some(issued_pod_certificate(name, src_idx, pc, sources)?);
         }
         owned.push(o);
     }
+    let ctb_refs: Vec<Vec<&str>> = owned
+        .iter()
+        .map(|o| o.ctb_bundles.iter().map(String::as_str).collect())
+        .collect();
     let fsu = fs_user(pod);
     let fsg = fs_group(pod);
     let mut srcs = Vec::new();
-    for (proj, o) in p.sources.iter().flatten().zip(&owned) {
+    for ((proj, o), ctb_slices) in p.sources.iter().flatten().zip(&owned).zip(&ctb_refs) {
         if let Some(cm) = &proj.config_map {
             let name = cm.local_object_reference.name.as_str();
             srcs.push(ProjectionSource::ConfigMap(ConfigMapProjection {
@@ -1019,6 +1584,28 @@ fn plan_projected(
                 fs_user: fsu,
                 fs_group: fsg,
             });
+        } else if let Some(ctb) = proj.cluster_trust_bundle.as_deref() {
+            srcs.push(ProjectionSource::ClusterTrustBundle(
+                ClusterTrustBundleProjection {
+                    label: &o.ctb_label,
+                    path: &ctb.path,
+                    bundles: ctb_slices,
+                    optional: ctb.optional.unwrap_or(false),
+                    fs_user: ctb.user.and_then(|u| u32::try_from(u).ok()),
+                },
+            ));
+        } else if let Some(pc) = proj.pod_certificate.as_deref() {
+            if let Some((key_pem, chain_pem)) = &o.pod_cert {
+                srcs.push(ProjectionSource::PodCertificate(PodCertificateProjection {
+                    signer_name: &pc.signer_name,
+                    key_pem,
+                    certificate_chain_pem: chain_pem,
+                    credential_bundle_path: &pc.credential_bundle_path,
+                    key_path: &pc.key_path,
+                    certificate_chain_path: &pc.certificate_chain_path,
+                    fs_user: pc.user.and_then(|u| u32::try_from(u).ok()),
+                }));
+            }
         }
     }
     rk_projected::projected_payload(&srcs, default_mode(p.default_mode), fsu, fsg)
@@ -1229,6 +1816,7 @@ pub fn container_mounts(
                 atomic_writer: read_only.contains(&vm.name),
                 kubelet_managed: vols.managed.contains(&vm.name),
                 create_missing_sub_path: vols.kubelet_managed.contains(&vm.name),
+                is_host_path: vols.host_paths.contains(&vm.name),
             })
         })
         .collect()
@@ -2210,7 +2798,10 @@ impl HostVolumeManager {
                 .collect(),
             ..PodVolumes::default()
         };
-        for ((name, path), fd) in paths.into_iter().zip(fds) {
+        for ((plan, (name, path)), fd) in plans.iter().zip(paths).zip(fds) {
+            if matches!(plan.kind, VolumeKind::HostPath { .. }) {
+                out.host_paths.insert(name.clone());
+            }
             out.handles.insert(name.clone(), VolumeHandle::new(fd));
             out.paths.insert(name, path);
         }

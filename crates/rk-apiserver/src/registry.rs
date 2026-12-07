@@ -1,4 +1,4 @@
-//! Built-in resource registry (54 resources over 16 API groups).
+//! Built-in resource registry (56 resources over 16 API groups).
 //!
 //! One `'static` [`ResourceDef`] per served `group/version/resource`, carrying
 //! everything the request pipeline needs that is not typed behaviour: scope,
@@ -68,6 +68,8 @@ pub enum ResourceId {
     HorizontalPodAutoscalers,
     PriorityClasses,
     CertificateSigningRequests,
+    ClusterTrustBundles,
+    PodCertificateRequests,
     // ---- served-surface additions (kept together; see `ALL`) --------------
     /// `batch/v1` `jobs`.
     Jobs,
@@ -475,6 +477,18 @@ def!(CERTIFICATESIGNINGREQUESTS, CertificateSigningRequests, "certificates.k8s.i
     prefix = "/registry/certificatesigningrequests/", sub = SUB_STATUS | SUB_APPROVAL,
     gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["csr"],
     fields = ["spec.signerName"]);
+def!(CLUSTERTRUSTBUNDLES, ClusterTrustBundles, "certificates.k8s.io", "v1",
+    "clustertrustbundles", "clustertrustbundle", "ClusterTrustBundle",
+    "ClusterTrustBundleList", ns = false,
+    prefix = "/registry/clustertrustbundles/", sub = 0,
+    gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [],
+    fields = ["spec.signerName"]);
+def!(PODCERTIFICATEREQUESTS, PodCertificateRequests, "certificates.k8s.io", "v1",
+    "podcertificaterequests", "podcertificaterequest", "PodCertificateRequest",
+    "PodCertificateRequestList", ns = true,
+    prefix = "/registry/podcertificaterequests/", sub = SUB_STATUS,
+    gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [],
+    fields = ["spec.signerName", "spec.nodeName"]);
 
 // ---- batch/v1 ----------------------------------------------------------------
 // `cronjobs` stay unserved: their owner node (`rk-controllers-rest`) is not
@@ -665,7 +679,7 @@ def!(DEVICETAINTRULES, DeviceTaintRules, "resource.k8s.io", "v1", "devicetaintru
     cou = false, uu = false, ttl = 0, short = [], fields = []);
 
 /// Every registered resource in discovery order.
-pub static ALL: [&ResourceDef; 54] = [
+pub static ALL: [&ResourceDef; 56] = [
     &PODS,
     &SERVICES,
     &ENDPOINTS,
@@ -702,6 +716,8 @@ pub static ALL: [&ResourceDef; 54] = [
     &HORIZONTALPODAUTOSCALERS,
     &PRIORITYCLASSES,
     &CERTIFICATESIGNINGREQUESTS,
+    &CLUSTERTRUSTBUNDLES,
+    &PODCERTIFICATEREQUESTS,
     // Served-surface additions.
     &JOBS,
     &STORAGECLASSES,
@@ -975,6 +991,14 @@ macro_rules! with_kind {
             }
             __Rid::CertificateSigningRequests => {
                 type $K = $crate::kind::types::CertificateSigningRequest;
+                $body
+            }
+            __Rid::ClusterTrustBundles => {
+                type $K = $crate::kind::types::ClusterTrustBundle;
+                $body
+            }
+            __Rid::PodCertificateRequests => {
+                type $K = $crate::kind::types::PodCertificateRequest;
                 $body
             }
             __Rid::Jobs => {

@@ -1964,9 +1964,6 @@
     }
   },
   "missing": [
-    "certificates.k8s.io/v1/clustertrustbundles",
-    "certificates.k8s.io/v1/podcertificaterequests",
-    "certificates.k8s.io/v1/podcertificaterequests/status",
     "storagemigration.k8s.io/v1/storageversionmigrations",
     "storagemigration.k8s.io/v1/storageversionmigrations/status"
   ]

@@ -4244,3 +4244,252 @@ fn rest_json_patch_matches_upstream_evanphx_v4() {
         }
     }
 }
+
+#[test]
+fn cluster_trust_bundle_and_pod_certificate_request_api_lifecycle() {
+    let a = api();
+    let ca = rk_authn::ClusterCa::generate(
+        &rk_authn::CaBootstrapConfig::default(),
+        &rk_authn::SystemClock,
+    )
+    .expect("generate ca");
+    let cert_pem = ca.cert_pem();
+
+    // Discovery exposes both clustertrustbundles and podcertificaterequests on certificates.k8s.io/v1.
+    let (c, disc) = req(&a, Method::Get, "/apis/certificates.k8s.io/v1", Value::Null);
+    assert_eq!(c, 200, "{disc}");
+    let names: Vec<&str> = disc["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert!(names.contains(&"clustertrustbundles"), "{names:?}");
+    assert!(names.contains(&"podcertificaterequests"), "{names:?}");
+    assert!(
+        names.contains(&"podcertificaterequests/status"),
+        "{names:?}"
+    );
+
+    // ClusterTrustBundle without signerName (no colon allowed in name).
+    let ctbs = "/apis/certificates.k8s.io/v1/clustertrustbundles";
+    let bad_colon = json!({
+        "apiVersion": "certificates.k8s.io/v1",
+        "kind": "ClusterTrustBundle",
+        "metadata": {"name": "bad:name"},
+        "spec": {"trustBundle": cert_pem}
+    });
+    assert_eq!(req(&a, Method::Post, ctbs, bad_colon).0, 422);
+
+    let signer_ctb = json!({
+        "apiVersion": "certificates.k8s.io/v1",
+        "kind": "ClusterTrustBundle",
+        "metadata": {
+            "name": "example.com:signer:bundle-1",
+            "labels": {"env": "prod"}
+        },
+        "spec": {
+            "signerName": "example.com/signer",
+            "trustBundle": cert_pem
+        }
+    });
+    let (c, created) = req(&a, Method::Post, ctbs, signer_ctb);
+    assert_eq!(c, 201, "{created}");
+    assert_eq!(created["metadata"]["name"], "example.com:signer:bundle-1");
+
+    // Signer prefix mismatch is rejected.
+    let wrong_prefix = json!({
+        "apiVersion": "certificates.k8s.io/v1",
+        "kind": "ClusterTrustBundle",
+        "metadata": {"name": "other.com:signer:bundle-2"},
+        "spec": {"signerName": "example.com/signer", "trustBundle": cert_pem}
+    });
+    assert_eq!(req(&a, Method::Post, ctbs, wrong_prefix).0, 422);
+
+    // Invalid PEM is rejected.
+    let bad_pem = json!({
+        "apiVersion": "certificates.k8s.io/v1",
+        "kind": "ClusterTrustBundle",
+        "metadata": {"name": "plain-bundle"},
+        "spec": {"trustBundle": "not-a-cert"}
+    });
+    assert_eq!(req(&a, Method::Post, ctbs, bad_pem).0, 422);
+
+    // Field selector on spec.signerName works.
+    let (c, list) = req(
+        &a,
+        Method::Get,
+        &format!("{ctbs}?fieldSelector=spec.signerName=example.com/signer"),
+        Value::Null,
+    );
+    assert_eq!(c, 200, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+
+    // SignerName is immutable on update.
+    let mut upd = created.clone();
+    upd["spec"]["signerName"] = json!("example.com/other");
+    assert_eq!(
+        req(
+            &a,
+            Method::Put,
+            &format!("{ctbs}/example.com:signer:bundle-1"),
+            upd
+        )
+        .0,
+        422
+    );
+
+    // PodCertificateRequest CRUD, default maxExpirationSeconds=86400, and /status issuance.
+    let pcrs = "/apis/certificates.k8s.io/v1/namespaces/ns/podcertificaterequests";
+    let stub = rk_authn::generate_stub_pkcs10_request("ECDSAP256").expect("stub pkcs10");
+    let pcr_body = json!({
+        "apiVersion": "certificates.k8s.io/v1",
+        "kind": "PodCertificateRequest",
+        "metadata": {"name": "pcr-1"},
+        "spec": {
+            "signerName": "example.com/signer",
+            "podName": "app-1",
+            "podUID": "pod-uid-1",
+            "serviceAccountName": "default",
+            "serviceAccountUID": "sa-uid-1",
+            "nodeName": "node-1",
+            "nodeUID": "node-uid-1",
+            "stubPKCS10Request": base64_std(&stub.csr_der)
+        }
+    });
+    let (c, created_pcr) = req(&a, Method::Post, pcrs, pcr_body);
+    assert_eq!(c, 201, "{created_pcr}");
+    assert_eq!(created_pcr["spec"]["maxExpirationSeconds"], 86400);
+
+    // Issue a leaf certifying the stub's key via /status (the CA's own
+    // certificate is refused: it does not certify that key).
+    let mut ca_as_leaf = created_pcr.clone();
+    ca_as_leaf["status"] = json!({"certificateChain": cert_pem});
+    assert_eq!(
+        req(&a, Method::Put, &format!("{pcrs}/pcr-1/status"), ca_as_leaf).0,
+        422
+    );
+    let stub_key = rk_authn::verify_pkcs10_der(&stub.csr_der).expect("stub key");
+    let mut leaf_spec =
+        rk_authn::LeafCertSpec::server("app-1", vec!["app-1.ns.pod".to_owned()], Vec::new());
+    leaf_spec.not_before_skew_secs = 0;
+    leaf_spec.validity_secs = 7200;
+    let leaf = ca
+        .sign_public_key(&leaf_spec, &stub_key, &rk_authn::SystemClock)
+        .expect("sign stub key");
+    let ts = |secs: i64| {
+        let mut out = Vec::new();
+        rk_api_meta::Time::from_unix_seconds(secs).write_rfc3339(&mut out);
+        String::from_utf8(out).expect("utf8")
+    };
+    let mut status_upd = created_pcr.clone();
+    status_upd["status"] = json!({
+        "certificateChain": leaf.cert_pem,
+        "notBefore": ts(leaf.not_before_unix),
+        "beginRefreshAt": ts(leaf.not_before_unix + 3600),
+        "notAfter": ts(leaf.not_after_unix),
+        "conditions": [{
+            "type": "Issued",
+            "status": "True",
+            "reason": "Issued",
+            "message": "issued",
+            "lastTransitionTime": "2026-12-06T00:00:00Z"
+        }]
+    });
+    let (c, issued) = req(&a, Method::Put, &format!("{pcrs}/pcr-1/status"), status_upd);
+    assert_eq!(c, 200, "{issued}");
+    assert_eq!(issued["status"]["certificateChain"], leaf.cert_pem);
+}
+
+fn base64_std(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let at = |idx: u32| char::from(TABLE.get(idx as usize).copied().unwrap_or(b'A'));
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk.first().copied().unwrap_or(0));
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(at((n >> 18) & 0x3f));
+        out.push(at((n >> 12) & 0x3f));
+        out.push(if chunk.len() > 1 {
+            at((n >> 6) & 0x3f)
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { at(n & 0x3f) } else { '=' });
+    }
+    out
+}
+
+#[test]
+fn runtime_class_api_and_pod_admission_e2e() {
+    let a = with_plugins(&[BuiltinPlugin::RuntimeClass]);
+    let rcs = "/apis/node.k8s.io/v1/runtimeclasses";
+
+    // Discovery exposes node.k8s.io/v1 runtimeclasses.
+    let (c, disc) = req(&a, Method::Get, "/apis/node.k8s.io/v1", Value::Null);
+    assert_eq!(c, 200, "{disc}");
+    assert!(
+        disc["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "runtimeclasses"),
+        "{disc}"
+    );
+
+    // Pod requesting a non-existent RuntimeClass is rejected 403 Forbidden.
+    let mut missing_rc_pod = pod("p-missing", "");
+    missing_rc_pod["spec"]["runtimeClassName"] = json!("nonexistent-rc");
+    let (c, err) = req(&a, Method::Post, PODS, missing_rc_pod);
+    assert_eq!(c, 403, "{err}");
+
+    // Create a RuntimeClass with overhead + scheduling.
+    let rc_body = json!({
+        "apiVersion": "node.k8s.io/v1",
+        "kind": "RuntimeClass",
+        "metadata": {"name": "kata"},
+        "handler": "kata-runtime",
+        "overhead": {"podFixed": {"cpu": "250m", "memory": "120Mi"}},
+        "scheduling": {
+            "nodeSelector": {"runtime": "kata"},
+            "tolerations": [{"key": "kata", "operator": "Equal", "value": "true", "effect": "NoSchedule"}]
+        }
+    });
+    let (c, created_rc) = req(&a, Method::Post, rcs, rc_body);
+    assert_eq!(c, 201, "{created_rc}");
+
+    // Handler is immutable on update.
+    let mut bad_upd = created_rc.clone();
+    bad_upd["handler"] = json!("other-handler");
+    assert_eq!(req(&a, Method::Put, &format!("{rcs}/kata"), bad_upd).0, 422);
+
+    // Pod requesting "kata" is admitted with merged overhead, nodeSelector, and tolerations.
+    let mut rc_pod = pod("p-kata", "");
+    rc_pod["spec"]["runtimeClassName"] = json!("kata");
+    rc_pod["spec"]["nodeSelector"] = json!({"zone": "us-a"});
+    let (c, admitted) = req(&a, Method::Post, PODS, rc_pod);
+    assert_eq!(c, 201, "{admitted}");
+    assert_eq!(admitted["spec"]["overhead"]["cpu"], "250m");
+    assert_eq!(admitted["spec"]["overhead"]["memory"], "120Mi");
+    assert_eq!(admitted["spec"]["nodeSelector"]["runtime"], "kata");
+    assert_eq!(admitted["spec"]["nodeSelector"]["zone"], "us-a");
+    assert!(
+        admitted["spec"]["tolerations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["key"] == "kata" && t["effect"] == "NoSchedule"),
+        "{admitted}"
+    );
+
+    // Deleting the RuntimeClass causes subsequent Pods requesting it to be rejected 403.
+    assert_eq!(
+        req(&a, Method::Delete, &format!("{rcs}/kata"), Value::Null).0,
+        200
+    );
+    let mut after_del = pod("p-kata-2", "");
+    after_del["spec"]["runtimeClassName"] = json!("kata");
+    assert_eq!(req(&a, Method::Post, PODS, after_del).0, 403);
+}

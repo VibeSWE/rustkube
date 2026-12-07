@@ -272,7 +272,8 @@ pub struct LaunchSpec {
     /// applies the client's first channel-4 resize before the exec'd process
     /// runs; `stty size` would otherwise fail with `stty: standard input`).
     pub tty_size: Option<(u16, u16)>,
-    /// Sandbox hostname (`sandbox` only).
+    /// Sandbox hostname (`sandbox` only; `None` preserves host hostname for
+    /// `hostNetwork` pods).
     pub hostname: Option<String>,
     /// Payload argv.
     pub argv: Vec<OsString>,
@@ -301,26 +302,41 @@ pub struct LaunchMount {
     pub subpath_symlinks_beneath: bool,
     /// Expected `(st_dev, st_ino)` of `source_root`.
     pub root_identity: Option<(u64, u64)>,
+    /// Kubelet-validated `hostPath` volume (may lie outside `--volume-root`;
+    /// still identity-verified against `root_identity`).
+    pub host_path: bool,
 }
 
 impl LaunchMount {
     fn opts_arg(&self) -> &'static str {
-        match (self.read_only, self.subpath_symlinks_beneath) {
-            (true, false) => "ro",
-            (false, false) => "rw",
-            (true, true) => "ro,symlinks-beneath",
-            (false, true) => "rw,symlinks-beneath",
+        match (
+            self.read_only,
+            self.subpath_symlinks_beneath,
+            self.host_path,
+        ) {
+            (true, false, false) => "ro",
+            (false, false, false) => "rw",
+            (true, true, false) => "ro,symlinks-beneath",
+            (false, true, false) => "rw,symlinks-beneath",
+            (true, false, true) => "ro,host-path",
+            (false, false, true) => "rw,host-path",
+            (true, true, true) => "ro,symlinks-beneath,host-path",
+            (false, true, true) => "rw,symlinks-beneath,host-path",
         }
     }
 
     fn parse_args(it: &mut dyn Iterator<Item = OsString>) -> io::Result<Self> {
         let mut next = |what: &str| it.next().ok_or_else(|| bad(what));
         let opts = next("--mount opts")?;
-        let (read_only, subpath_symlinks_beneath) = match opts.to_str() {
-            Some("ro") => (true, false),
-            Some("rw") => (false, false),
-            Some("ro,symlinks-beneath") => (true, true),
-            Some("rw,symlinks-beneath") => (false, true),
+        let (read_only, subpath_symlinks_beneath, host_path) = match opts.to_str() {
+            Some("ro") => (true, false, false),
+            Some("rw") => (false, false, false),
+            Some("ro,symlinks-beneath") => (true, true, false),
+            Some("rw,symlinks-beneath") => (false, true, false),
+            Some("ro,host-path") => (true, false, true),
+            Some("rw,host-path") => (false, false, true),
+            Some("ro,symlinks-beneath,host-path") => (true, true, true),
+            Some("rw,symlinks-beneath,host-path") => (false, true, true),
             _ => return Err(bad("bad --mount opts")),
         };
         let source_root = PathBuf::from(next("--mount source_root")?);
@@ -341,6 +357,7 @@ impl LaunchMount {
             read_only,
             subpath_symlinks_beneath,
             root_identity,
+            host_path,
         })
     }
 }
@@ -981,7 +998,8 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
         return Err(bad("--isolation none cannot use rootfs/cgroup/sandbox"));
     }
     // P1-1: the pinned `--volume-root` fd comes from rt, never from a path walk.
-    let vroot = if spec.mounts.is_empty() {
+    let needs_vroot = spec.mounts.iter().any(|m| !m.host_path);
+    let vroot = if !needs_vroot {
         None
     } else {
         Some(receive_volume_root(sock, spec, id)?)
@@ -1860,6 +1878,58 @@ fn path_str<'a>(p: &'a Path, what: &str) -> io::Result<&'a str> {
         .ok_or_else(|| bad(&format!("{what} is not UTF-8")))
 }
 
+/// Opens a kubelet-validated `hostPath` bind source (`m.host_path == true`):
+/// requires normalized absolute `source_root` and mandatory `root_identity`,
+/// opens with `openat2(CWD, source_root, O_PATH|O_CLOEXEC, RESOLVE_NO_MAGICLINKS)`,
+/// verifies `(st_dev, st_ino) == root_identity`, and resolves any `sub_path`
+/// strictly beneath that pinned fd (`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`).
+///
+/// # Errors
+/// Any contract violation or syscall failure; nothing is mounted.
+pub fn open_host_path_mount_source(m: &LaunchMount) -> io::Result<OwnedFd> {
+    use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags};
+    let (dev, ino) = m
+        .root_identity
+        .ok_or_else(|| bad(crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION))?;
+    if !crate::ids::is_normalized_absolute(&m.source_root) {
+        return Err(bad("hostPath source_root must be normalized absolute"));
+    }
+    let root = rustix::fs::openat2(
+        CWD,
+        &m.source_root,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("open hostPath source_root: {e}"),
+        )
+    })?;
+    if fd_ident(root.as_fd())? != (dev, ino) {
+        return Err(bad(
+            "hostPath source_root identity changed since the kubelet pinned it",
+        ));
+    }
+    if m.sub_path.is_empty() {
+        return Ok(root);
+    }
+    if !crate::handlers::is_strict_relative(&m.sub_path) {
+        return Err(bad("mount sub_path must be strictly relative without '..'"));
+    }
+    let src = rk_mount::resolve_subpath_beneath_strict(&root, &m.sub_path)
+        .map(rk_mount::Resolved::into_fd)
+        .map_err(rk_err(
+            "open hostPath sub_path (RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)",
+        ))?;
+    let st = rustix::fs::fstat(&src)?;
+    if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
+        return Err(bad("mount source must not be a symlink"));
+    }
+    Ok(src)
+}
+
 /// Opens the bind source of `m` strictly descriptor-relative (P0 host
 /// isolation; see [`crate::api::MountSpec`]):
 ///
@@ -1881,6 +1951,9 @@ fn path_str<'a>(p: &'a Path, what: &str) -> io::Result<&'a str> {
 /// Any violation of the contract; nothing is mounted.
 pub fn open_mount_source(vroot: &PinnedVolumeRoot, m: &LaunchMount) -> io::Result<OwnedFd> {
     use rustix::fs::{FileType, OFlags};
+    if m.host_path {
+        return open_host_path_mount_source(m);
+    }
     let (dev, ino) = m
         .root_identity
         .ok_or_else(|| bad(crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION))?;
@@ -2341,10 +2414,18 @@ fn prepare_bind_mounts(
     if mounts.is_empty() {
         return Ok(Vec::new());
     }
-    let vroot = vroot.ok_or_else(|| bad("bind mounts require the pinned --volume-root fd"))?;
+    let needs_vroot = mounts.iter().any(|m| !m.host_path);
+    if needs_vroot && vroot.is_none() {
+        return Err(bad("bind mounts require the pinned --volume-root fd"));
+    }
     let mut staged = Vec::with_capacity(mounts.len());
     for m in mounts {
-        let fd = step("open mount source", open_mount_source(vroot, m))?;
+        let fd = if m.host_path {
+            step("open hostPath mount source", open_host_path_mount_source(m))?
+        } else {
+            let vr = vroot.ok_or_else(|| bad("bind mounts require the pinned --volume-root fd"))?;
+            step("open mount source", open_mount_source(vr, m))?
+        };
         let is_dir =
             FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) == FileType::Directory;
         let tree = match userns_fd {
@@ -3882,7 +3963,7 @@ fn prepare_init(
     if spec.iso() == Isolation::Full {
         // P1-1: the launcher hands over rt's pinned `--volume-root` fd
         // (`SCM_RIGHTS`, `CLOEXEC`: it never reaches the payload).
-        let vroot = if spec.mounts.is_empty() {
+        let vroot = if !spec.mounts.iter().any(|m| !m.host_path) {
             None
         } else {
             let id = spec.id.ok_or_else(|| bad("missing --id"))?;
@@ -4865,6 +4946,7 @@ mod tests {
             root_identity: Some(
                 std::fs::symlink_metadata(source_root).map_or((0, 0), |m| (m.dev(), m.ino())),
             ),
+            host_path: false,
         }
     }
 
@@ -5796,6 +5878,7 @@ mod tests {
             read_only: true,
             root_identity: Some((1, 2)),
             subpath_symlinks_beneath: false,
+            host_path: false,
         };
         let e = prepare_bind_mounts(None, std::slice::from_ref(&m), None).unwrap_err();
         assert!(e.to_string().contains("--volume-root"), "{e}");
@@ -5805,6 +5888,37 @@ mod tests {
         };
         let e = build_mounts(&spec, None, None, None).unwrap_err();
         assert!(e.to_string().contains("mounts require a rootfs"), "{e}");
+
+        // hostPath mount opens outside --volume-root when root_identity matches,
+        // and rejects mismatched identity or symlink escapes in sub_path.
+        let base = scratch("hostpath-open");
+        let dir = base.join("hp");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ok.txt"), b"hi").unwrap();
+        std::os::unix::fs::symlink("/etc", dir.join("escape")).unwrap();
+        let mut hm = LaunchMount {
+            source_root: dir.clone(),
+            sub_path: "ok.txt".to_owned(),
+            container_path: PathBuf::from("/mnt/ok.txt"),
+            read_only: true,
+            subpath_symlinks_beneath: false,
+            root_identity: Some(ident(&dir)),
+            host_path: true,
+        };
+        open_host_path_mount_source(&hm).expect("valid hostPath sub_path");
+        hm.sub_path = "escape/hosts".to_owned();
+        assert!(open_host_path_mount_source(&hm).is_err());
+        hm.sub_path.clear();
+        hm.root_identity = Some((0, 0));
+        assert!(open_host_path_mount_source(&hm).is_err());
+        // LaunchSpec CLI roundtrip preserves --host-network and host-path mount flag.
+        let round = LaunchSpec {
+            host_network: true,
+            mounts: vec![hm],
+            ..LaunchSpec::default()
+        };
+        assert_eq!(LaunchSpec::parse(round.to_args()).unwrap(), round);
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

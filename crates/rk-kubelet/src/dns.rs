@@ -368,6 +368,121 @@ pub fn render_pod_resolv_conf(
     Ok(Some(format_resolv_conf(&out)))
 }
 
+/// Reads the host `/etc/hosts` file (used for `hostNetwork: true` pods when no
+/// kubelet-managed hosts file is generated).
+#[must_use]
+pub fn read_host_etc_hosts(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+/// Renders the kubelet-managed `/etc/hosts` file for `pod` (upstream
+/// `pkg/kubelet/kubelet_pods.go:hostsEntries` + `hostsEntriesFromHostAliases`).
+///
+/// * For non-`hostNetwork` pods: writes the standard header
+///   (`# Kubernetes-managed hosts file.`), IPv4/IPv6 loopback entries, one
+///   entry per non-empty IP in `pod_ips` with the pod's FQDN (when
+///   `spec.subdomain` is set) and hostname, followed by every entry in
+///   `spec.hostAliases` in declaration order.
+/// * For `hostNetwork: true` pods (upstream `nodeHostsFileContent`): the
+///   `# Kubernetes-managed hosts file (host network).` header, the host's
+///   `/etc/hosts` verbatim, then the `spec.hostAliases` entries; `None` when
+///   the host file could not be read (the container keeps its image's file).
+#[must_use]
+pub fn render_pod_hosts(
+    pod: &v1::Pod,
+    pod_ips: &[String],
+    cfg: &KubeletConfig,
+    host_etc_hosts: Option<&str>,
+) -> Option<String> {
+    use core::fmt::Write as _;
+
+    if pod.spec.host_network {
+        let host = host_etc_hosts?;
+        let mut out = String::with_capacity(host.len() + 64);
+        out.push_str(MANAGED_HOSTS_HEADER_HOST_NETWORK);
+        out.push_str(host);
+        push_host_aliases(&mut out, pod);
+        return Some(out);
+    }
+
+    // Upstream `managedHostsFileContent` (no `fe00::3` line).
+    let mut out = String::from(
+        "# Kubernetes-managed hosts file.\n\
+         127.0.0.1\tlocalhost\n\
+         ::1\tlocalhost ip6-localhost ip6-loopback\n\
+         fe00::0\tip6-localnet\n\
+         fe00::0\tip6-mcastprefix\n\
+         fe00::1\tip6-allnodes\n\
+         fe00::2\tip6-allrouters\n",
+    );
+
+    let hostname = if pod.spec.hostname.is_empty() {
+        pod.metadata.name.as_str()
+    } else {
+        pod.spec.hostname.as_str()
+    };
+    let subdomain = pod.spec.subdomain.as_str();
+    let ns = if pod.metadata.namespace.is_empty() {
+        "default"
+    } else {
+        pod.metadata.namespace.as_str()
+    };
+    let domain = cfg.cluster_domain.trim().trim_end_matches('.');
+    let fqdn = if !hostname.is_empty() && !subdomain.is_empty() {
+        if domain.is_empty() {
+            Some(format!("{hostname}.{subdomain}.{ns}.svc"))
+        } else {
+            Some(format!("{hostname}.{subdomain}.{ns}.svc.{domain}"))
+        }
+    } else {
+        None
+    };
+
+    if !hostname.is_empty() {
+        for ip in pod_ips {
+            let ip = ip.trim();
+            if ip.is_empty() {
+                continue;
+            }
+            if let Some(fqdn) = &fqdn {
+                let _ok = writeln!(out, "{ip}\t{fqdn}\t{hostname}");
+            } else {
+                let _ok = writeln!(out, "{ip}\t{hostname}");
+            }
+        }
+    }
+
+    push_host_aliases(&mut out, pod);
+    Some(out)
+}
+
+/// Header of a `hostNetwork` pod's kubelet-managed `/etc/hosts` (upstream
+/// `managedHostsHeaderWithHostNetwork`; deliberately NOT prefixed by the
+/// pod-network header, which the conformance suite keys on).
+pub const MANAGED_HOSTS_HEADER_HOST_NETWORK: &str =
+    "# Kubernetes-managed hosts file (host network).\n";
+
+/// Upstream `hostsEntriesFromHostAliases`.
+fn push_host_aliases(out: &mut String, pod: &v1::Pod) {
+    use core::fmt::Write as _;
+    let mut aliases = pod
+        .spec
+        .host_aliases
+        .iter()
+        .filter(|a| !a.ip.trim().is_empty() && !a.hostnames.is_empty())
+        .peekable();
+    if aliases.peek().is_none() {
+        return;
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("\n# Entries added by HostAliases.\n");
+    for alias in aliases {
+        let _ok = writeln!(out, "{}\t{}", alias.ip.trim(), alias.hostnames.join("\t"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +768,78 @@ mod tests {
         ] {
             assert!(!is_valid_dns_domain(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn render_pod_hosts_includes_loopback_pod_fqdn_and_host_aliases() {
+        let mut pod = pod_in("prod", "ClusterFirst");
+        pod.metadata.name = "web-0".to_owned();
+        pod.spec.hostname = "custom-host".to_owned();
+        pod.spec.subdomain = "headless".to_owned();
+        pod.spec.host_aliases = vec![
+            v1::HostAlias {
+                ip: "127.0.0.1".to_owned(),
+                hostnames: vec!["foo.local".to_owned(), "bar.local".to_owned()],
+            },
+            v1::HostAlias {
+                ip: "10.1.2.3".to_owned(),
+                hostnames: vec!["foo.remote".to_owned()],
+            },
+        ];
+        let rendered = render_pod_hosts(
+            &pod,
+            &["10.244.0.5".to_owned(), "fd00::5".to_owned()],
+            &kubelet_cfg(),
+            None,
+        )
+        .expect("managed hosts");
+        assert!(rendered.starts_with("# Kubernetes-managed hosts file.\n"));
+        assert!(rendered.contains("127.0.0.1\tlocalhost\n"));
+        assert!(rendered.contains("::1\tlocalhost ip6-localhost ip6-loopback\n"));
+        assert!(
+            rendered
+                .contains("10.244.0.5\tcustom-host.headless.prod.svc.cluster.local\tcustom-host\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered
+                .contains("fd00::5\tcustom-host.headless.prod.svc.cluster.local\tcustom-host\n"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("# Entries added by HostAliases.\n"));
+        let idx1 = rendered
+            .find("127.0.0.1\tfoo.local\tbar.local\n")
+            .expect("alias 1");
+        let idx2 = rendered.find("10.1.2.3\tfoo.remote\n").expect("alias 2");
+        assert!(idx1 < idx2, "hostAliases preserve order");
+
+        assert!(!rendered.contains("fe00::3"), "{rendered}");
+
+        // hostNetwork pods get the host-network header, the host's
+        // /etc/hosts verbatim, then the hostAliases entries (upstream
+        // `nodeHostsFileContent`); never the pod-network header.
+        pod.spec.host_network = true;
+        let host_raw = "127.0.0.1 localhost host-node";
+        let hn = render_pod_hosts(
+            &pod,
+            &["192.168.1.10".to_owned()],
+            &kubelet_cfg(),
+            Some(host_raw),
+        )
+        .expect("host-network hosts");
+        assert_eq!(
+            hn,
+            "# Kubernetes-managed hosts file (host network).\n\
+             127.0.0.1 localhost host-node\n\
+             \n# Entries added by HostAliases.\n\
+             127.0.0.1\tfoo.local\tbar.local\n\
+             10.1.2.3\tfoo.remote\n"
+        );
+        assert!(!hn.contains("# Kubernetes-managed hosts file.\n"));
+        assert_eq!(
+            render_pod_hosts(&pod, &[], &kubelet_cfg(), None),
+            None,
+            "unreadable host file: leave the image's /etc/hosts alone"
+        );
     }
 }

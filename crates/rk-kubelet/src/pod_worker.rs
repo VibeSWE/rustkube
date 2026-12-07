@@ -45,7 +45,10 @@ use crate::allocation::{
 use crate::api::{PodObj, RuntimeClassObj, SecretObj, system_time_ns, time_to_system, to_time};
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
-use crate::dns::{read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_resolv_conf};
+use crate::dns::{
+    read_host_etc_hosts, read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_hosts,
+    render_pod_resolv_conf,
+};
 use crate::downward::{PodRuntimeFacts, expand};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventTarget, EventType, reason};
@@ -430,6 +433,11 @@ struct PodState {
     volumes: Option<PodVolumes>,
     /// Materialised per-pod `/etc/resolv.conf` `(host_path, pinned_handle)`.
     resolv_conf: Option<(PathBuf, VolumeHandle)>,
+    /// Materialised per-pod `/etc/hosts` `(host_path, pinned_handle)`.
+    etc_hosts: Option<(PathBuf, VolumeHandle)>,
+    /// Pod IPs `etc_hosts` was rendered for: a re-created sandbox with new
+    /// IPs re-renders it instead of serving stale entries.
+    etc_hosts_ips: Option<Vec<String>>,
     /// Sources **as materialised** by the last successful `vols.setup`
     /// (token refresh deadlines included): a freshly fetched token only
     /// lands here once it is on disk.
@@ -1486,6 +1494,15 @@ impl<E: KubeletEnv> Worker<E> {
         let plans = match planned {
             Ok(p) => p,
             Err(e) => {
+                // Preserve any newly created in-flight PodCertificateRequests so
+                // the next retry polls them instead of creating duplicates.
+                if !pending.pod_certificates.is_empty() {
+                    let mut next = self.st.sources.as_deref().cloned().unwrap_or_default();
+                    for (k, v) in &pending.pod_certificates {
+                        next.pod_certificates.insert(k.clone(), v.clone());
+                    }
+                    self.st.sources = Some(Arc::new(next));
+                }
                 let msg = format!("MountVolume.SetUp failed: {}", e.detail());
                 self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
                     .await;
@@ -1792,6 +1809,41 @@ impl<E: KubeletEnv> Worker<E> {
             self.st.pod_ips.clone_from(&self.sh.config.internal_ips);
         } else if !Box::pin(self.ensure_network(adopted)).await {
             return Ok(false);
+        }
+        if self.st.etc_hosts_ips.as_ref() != Some(&self.st.pod_ips) {
+            let vols = Arc::clone(&self.sh.deps.volumes);
+            let uid = self.uid.clone();
+            let pod_snapshot = Arc::clone(&self.pod);
+            let pod_ips = self.st.pod_ips.clone();
+            let pod_ips_rendered = pod_ips.clone();
+            let kubelet_cfg = self.sh.config.clone();
+            let hosts_res = tokio::task::spawn_blocking(move || {
+                let host_etc = if pod_snapshot.spec.host_network {
+                    read_host_etc_hosts(std::path::Path::new("/etc/hosts"))
+                } else {
+                    None
+                };
+                match render_pod_hosts(&pod_snapshot, &pod_ips, &kubelet_cfg, host_etc.as_deref()) {
+                    Some(content) => vols.write_pod_file(&uid, "etc-hosts", content.as_bytes()),
+                    None => Ok(None),
+                }
+            })
+            .await
+            .map_err(|e| err(ErrorKind::Volume, format!("etc-hosts task: {e}")))
+            .and_then(|r| r);
+            match hosts_res {
+                Ok(hosts_file) => {
+                    self.st.etc_hosts = hosts_file;
+                    self.st.etc_hosts_ips = Some(pod_ips_rendered);
+                }
+                Err(e) => {
+                    let msg = format!("CreateEtcHosts failed: {}", e.detail());
+                    self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                        .await;
+                    self.retry_sandbox();
+                    return Ok(false);
+                }
+            }
         }
         self.st.sandbox_ready = true;
         self.st.sandbox_retry_at = None;
@@ -3255,6 +3307,23 @@ impl<E: KubeletEnv> Worker<E> {
                     // Rendered by the kubelet into its pod directory.
                     kubelet_managed: true,
                     create_missing_sub_path: false,
+                    is_host_path: false,
+                });
+            }
+        }
+        if let Some((host_path, handle)) = &self.st.etc_hosts {
+            if !mounts.iter().any(|m| m.container_path == "/etc/hosts") {
+                mounts.push(Mount {
+                    host_path: host_path.clone(),
+                    root: Some(handle.clone()),
+                    sub_path: String::new(),
+                    container_path: "/etc/hosts".to_owned(),
+                    read_only: false,
+                    atomic_writer: false,
+                    // Rendered by the kubelet into its pod directory.
+                    kubelet_managed: true,
+                    create_missing_sub_path: false,
+                    is_host_path: false,
                 });
             }
         }

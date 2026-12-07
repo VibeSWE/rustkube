@@ -184,14 +184,17 @@ pub fn is_strict_relative(p: &str) -> bool {
                 .all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= 255))
 }
 
-/// Mounts are only accepted when rt has a `--volume-root` and every
-/// `source_root` lies strictly below it (re-checked by the launcher on the
-/// pinned `--volume-root` fd at every launch, including recovered ones).
+/// Non-`host_path` mounts are only accepted when rt has a `--volume-root` and
+/// every such `source_root` lies strictly below it (re-checked by the launcher
+/// on the pinned `--volume-root` fd at every launch, including recovered ones).
+/// Kubelet-validated `host_path` mounts (`m.host_path == true`) may lie outside
+/// `--volume-root` and are verified against their mandatory pinned
+/// `root_identity` at launch time.
 ///
 /// # Errors
 /// `InvalidArgument` with the reason.
 pub fn validate_mount_roots(s: &ContainerSpec, volume_root: Option<&Path>) -> Result<(), ApiErr> {
-    if s.mounts.is_empty() {
+    if !s.mounts.iter().any(|m| !m.host_path) {
         return Ok(());
     }
     let Some(root) = volume_root else {
@@ -200,7 +203,7 @@ pub fn validate_mount_roots(s: &ContainerSpec, volume_root: Option<&Path>) -> Re
             "mounts require rt --volume-root (none configured: bind mounts disabled)",
         ));
     };
-    for m in &s.mounts {
+    for m in s.mounts.iter().filter(|m| !m.host_path) {
         if !ids::is_strictly_below(Path::new(&m.source_root), root) {
             return Err(api_err(
                 ErrorCode::InvalidArgument,
@@ -214,7 +217,8 @@ pub fn validate_mount_roots(s: &ContainerSpec, volume_root: Option<&Path>) -> Re
     Ok(())
 }
 
-/// Validates a sandbox spec (hostname: `[A-Za-z0-9.-]{1,64}`).
+/// Validates a sandbox spec (hostname: `[A-Za-z0-9.-]{1,64}`, or empty when
+/// `host_network` is true to preserve the host's hostname).
 ///
 /// # Errors
 /// `InvalidArgument` / `Unsupported`.
@@ -225,8 +229,16 @@ pub fn validate_sandbox_spec(s: &SandboxSpec) -> Result<(), ApiErr> {
             "shared pid namespace is not supported",
         ));
     }
+    if s.host_network && s.user_ns.is_some() {
+        // Upstream forbids `hostNetwork` with `hostUsers: false`.
+        return Err(api_err(
+            ErrorCode::InvalidArgument,
+            "host network sandbox cannot use a pod user namespace",
+        ));
+    }
     let h = s.hostname.as_bytes();
-    if h.is_empty()
+    // An empty hostname under `hostNetwork` keeps the host's hostname.
+    if (h.is_empty() && !s.host_network)
         || h.len() > 64
         || !h
             .iter()
@@ -238,12 +250,6 @@ pub fn validate_sandbox_spec(s: &SandboxSpec) -> Result<(), ApiErr> {
         ));
     }
     if let Some(u) = s.user_ns {
-        if s.host_network {
-            return Err(api_err(
-                ErrorCode::InvalidArgument,
-                "hostNetwork cannot be combined with a user namespace",
-            ));
-        }
         if let Err(why) = crate::userns::validate_mapping(u) {
             return Err(api_err(ErrorCode::InvalidArgument, why));
         }
@@ -1081,7 +1087,7 @@ impl Rt {
             isolation: Some(self.cfg.isolation),
             sandbox: Some(dir.to_path_buf()),
             host_network: sb.host_network,
-            hostname: Some(sb.hostname.clone()),
+            hostname: (!sb.hostname.is_empty()).then(|| sb.hostname.clone()),
             userns: sb.user_ns,
             ..LaunchSpec::default()
         };
@@ -1472,6 +1478,7 @@ mod tests {
             read_only: false,
             subpath_symlinks_beneath: false,
             root_identity: Some((1, 2)),
+            host_path: false,
         };
         let mut s = spec();
         s.rootfs = "/rootfs".into();
@@ -1535,6 +1542,29 @@ mod tests {
             validate_sandbox_spec(&s).unwrap_err().0,
             ErrorCode::Unsupported
         );
+        // hostNetwork allows an empty hostname (preserves host hostname).
+        s.share_pid = false;
+        s.host_network = true;
+        s.hostname.clear();
+        assert!(validate_sandbox_spec(&s).is_ok());
+
+        // hostPath mounts are accepted outside --volume-root when pinned, while
+        // regular mounts outside --volume-root remain rejected.
+        let mut cs = spec();
+        cs.rootfs = "/rootfs".into();
+        cs.mounts = vec![crate::api::MountSpec {
+            source_root: "/etc/hosts".into(),
+            sub_path: String::new(),
+            container_path: "/etc/hosts".into(),
+            read_only: false,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+            host_path: true,
+        }];
+        validate_mount_roots(&cs, Some(Path::new("/var/lib/rk/kubelet/pods"))).unwrap();
+        validate_mount_roots(&cs, None).unwrap();
+        cs.mounts[0].host_path = false;
+        assert!(validate_mount_roots(&cs, Some(Path::new("/var/lib/rk/kubelet/pods"))).is_err());
     }
 
     /// B4: a `hostNetwork` sandbox is created (never `Unsupported`), reported

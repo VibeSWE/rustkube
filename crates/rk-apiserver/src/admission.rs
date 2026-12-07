@@ -437,6 +437,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
             }
         }
+        if let Some(pcr) = obj.as_pod_certificate_request() {
+            Box::pin(self.snapshot_pod_certificate_request(ns, pcr, &mut snap)).await?;
+        }
         if let Some(pod) = pod {
             self.populate_pod_snapshot(&mut snap, ns, pod).await?;
         }
@@ -550,6 +553,40 @@ impl<S: KvStore> ApiPipeline<S> {
                     .map(|tr| tr.audience)
                     .collect();
                 snap.csi_driver_audiences.insert(driver_name, auds);
+            }
+        }
+        Ok(())
+    }
+
+    /// Live Pod / Node / ServiceAccount a `PodCertificateRequest` names, for
+    /// `NodeRestriction`'s binding checks.
+    async fn snapshot_pod_certificate_request(
+        &self,
+        ns: &str,
+        pcr: &rk_api_certificates::PodCertificateRequest,
+        snap: &mut Snapshot,
+    ) -> ApiResult<()> {
+        if !pcr.spec.pod_name.is_empty() && !ns.is_empty() {
+            if let Some(bound_pod) = Box::pin(self.lookup::<Pod>(ns, &pcr.spec.pod_name)).await? {
+                snap.pod = Some((ns.to_owned(), pcr.spec.pod_name.clone(), bound_pod));
+            }
+        }
+        if !pcr.spec.node_name.is_empty() {
+            snap.node = Box::pin(self.lookup::<Node>("", &pcr.spec.node_name))
+                .await?
+                .map(Box::new);
+        }
+        // `NodeRestriction` pins `spec.serviceAccountUID` to the live
+        // ServiceAccount.
+        if !pcr.spec.service_account_name.is_empty() && !ns.is_empty() {
+            if let Some(sa) =
+                Box::pin(self.lookup::<ServiceAccount>(ns, &pcr.spec.service_account_name)).await?
+            {
+                snap.service_account = Some((
+                    ns.to_owned(),
+                    pcr.spec.service_account_name.clone(),
+                    ServiceAccountInfo::from_service_account(&sa),
+                ));
             }
         }
         Ok(())

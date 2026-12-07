@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use rk_api_authentication::TokenRequest;
+use rk_api_certificates::{ClusterTrustBundle, PodCertificateRequest};
 use rk_api_coordination::Lease;
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::{GroupResource, ListMeta, Status};
@@ -160,9 +161,17 @@ impl FakeKind for v1::PersistentVolume {
     }
 }
 impl FakeKind for Lease {}
+impl FakeKind for v1::ServiceAccount {}
+impl FakeKind for ClusterTrustBundle {}
 impl FakeKind for RuntimeClass {}
 impl FakeKind for CSIDriver {}
 impl FakeKind for VolumeAttachment {
+    fn copy_status_from(&mut self, other: &Self) -> bool {
+        self.status = other.status.clone();
+        true
+    }
+}
+impl FakeKind for PodCertificateRequest {
     fn copy_status_from(&mut self, other: &Self) -> bool {
         self.status = other.status.clone();
         true
@@ -548,6 +557,9 @@ macro_rules! dispatch {
             "persistentvolumeclaims" => $f::<v1::PersistentVolumeClaim>($($arg),*),
             "persistentvolumes" => $f::<v1::PersistentVolume>($($arg),*),
             "leases" => $f::<Lease>($($arg),*),
+            "serviceaccounts" => $f::<v1::ServiceAccount>($($arg),*),
+            "clustertrustbundles" => $f::<ClusterTrustBundle>($($arg),*),
+            "podcertificaterequests" => $f::<PodCertificateRequest>($($arg),*),
             "runtimeclasses" => $f::<RuntimeClass>($($arg),*),
             "csidrivers" => $f::<CSIDriver>($($arg),*),
             "volumeattachments" => $f::<VolumeAttachment>($($arg),*),
@@ -3173,13 +3185,19 @@ impl VolumeManager for FakeVolumes {
                 .filter(|p| !matches!(p.kind, VolumeKind::HostPath { .. }))
                 .map(|p| p.name.clone())
                 .collect(),
+            host_paths: plans
+                .iter()
+                .filter(|p| matches!(p.kind, VolumeKind::HostPath { .. }))
+                .map(|p| p.name.clone())
+                .collect(),
             paths: plans
                 .iter()
                 .map(|p| {
-                    (
-                        p.name.clone(),
-                        PathBuf::from(format!("/fake/pods/{pod_uid}/volumes/{}", p.name)),
-                    )
+                    let path = match &p.kind {
+                        crate::volumes::VolumeKind::HostPath { path, .. } => PathBuf::from(path),
+                        _ => PathBuf::from(format!("/fake/pods/{pod_uid}/volumes/{}", p.name)),
+                    };
+                    (p.name.clone(), path)
                 })
                 .collect(),
         })

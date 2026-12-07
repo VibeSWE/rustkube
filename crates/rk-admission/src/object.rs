@@ -11,7 +11,7 @@ use rk_api_authorization::{
 };
 use rk_api_autoscaling::Scale;
 use rk_api_batch::{CronJob, Job};
-use rk_api_certificates::CertificateSigningRequest;
+use rk_api_certificates::{CertificateSigningRequest, PodCertificateRequest};
 use rk_api_coordination::Lease;
 use rk_api_core::{
     Binding, ConfigMap, Namespace, Node, NodeProxyOptions, PersistentVolumeClaim, Pod,
@@ -390,6 +390,8 @@ pub enum AdmissionObject {
     PriorityClass(Box<PriorityClass>),
     /// `certificates.k8s.io/v1` `CertificateSigningRequest`.
     CertificateSigningRequest(Box<CertificateSigningRequest>),
+    /// `certificates.k8s.io/v1` `PodCertificateRequest`.
+    PodCertificateRequest(Box<PodCertificateRequest>),
     /// `networking.k8s.io/v1` `Ingress`.
     Ingress(Box<Ingress>),
     /// `apps/v1` `Deployment`.
@@ -543,6 +545,12 @@ impl AdmissionObject {
         Self::CertificateSigningRequest(Box::new(csr))
     }
 
+    /// Wraps a [`PodCertificateRequest`].
+    #[must_use]
+    pub fn pod_certificate_request(pcr: PodCertificateRequest) -> Self {
+        Self::PodCertificateRequest(Box::new(pcr))
+    }
+
     /// Wraps a `networking.k8s.io/v1` [`Ingress`].
     #[must_use]
     pub fn ingress(ingress: Ingress) -> Self {
@@ -687,6 +695,7 @@ impl AdmissionObject {
             Self::Eviction(o) => &o.metadata,
             Self::PriorityClass(o) => &o.metadata,
             Self::CertificateSigningRequest(o) => &o.metadata,
+            Self::PodCertificateRequest(o) => &o.metadata,
             Self::Ingress(o) => &o.metadata,
             Self::Deployment(o) => &o.metadata,
             Self::ReplicaSet(o) => &o.metadata,
@@ -728,6 +737,7 @@ impl AdmissionObject {
             Self::Eviction(o) => &mut o.metadata,
             Self::PriorityClass(o) => &mut o.metadata,
             Self::CertificateSigningRequest(o) => &mut o.metadata,
+            Self::PodCertificateRequest(o) => &mut o.metadata,
             Self::Ingress(o) => &mut o.metadata,
             Self::Deployment(o) => &mut o.metadata,
             Self::ReplicaSet(o) => &mut o.metadata,
@@ -974,6 +984,16 @@ impl AdmissionObject {
         }
     }
 
+    /// Returns `Some(&PodCertificateRequest)` for a PCR.
+    #[inline]
+    #[must_use]
+    pub fn as_pod_certificate_request(&self) -> Option<&PodCertificateRequest> {
+        match self {
+            Self::PodCertificateRequest(p) => Some(p),
+            _ => None,
+        }
+    }
+
     /// Returns `Some(&Ingress)` for a `networking.k8s.io/v1` `Ingress`.
     #[inline]
     #[must_use]
@@ -1132,6 +1152,12 @@ impl From<DaemonSet> for AdmissionObject {
 impl From<CertificateSigningRequest> for AdmissionObject {
     fn from(v: CertificateSigningRequest) -> Self {
         Self::certificate_signing_request(v)
+    }
+}
+
+impl From<PodCertificateRequest> for AdmissionObject {
+    fn from(v: PodCertificateRequest) -> Self {
+        Self::pod_certificate_request(v)
     }
 }
 

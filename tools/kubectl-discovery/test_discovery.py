@@ -105,11 +105,9 @@ UNSERVED_CORE_RESOURCES: frozenset[str] = frozenset({"bindings", "componentstatu
 # Resources of a served named group-version that upstream v1.37.3 serves and
 # RustKube does not yet (owning build-graph node not `done`): projected out of
 # the frozen golden together with their subresources.
-# `batch/v1` `cronjobs` and `certificates.k8s.io/v1` `clustertrustbundles` /
-# `podcertificaterequests`: owned by `rk-controllers-rest` (todo).
+# `batch/v1` `cronjobs`: owned by `rk-controllers-rest` (todo).
 UNSERVED_GROUP_RESOURCES: dict[str, frozenset[str]] = {
     "batch/v1": frozenset({"cronjobs"}),
-    "certificates.k8s.io/v1": frozenset({"clustertrustbundles", "podcertificaterequests"}),
 }
 
 # Explicit group-version projections where K3s v1.37.3 prefers a newer version

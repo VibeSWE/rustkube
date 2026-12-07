@@ -45,7 +45,9 @@ pub mod types {
     /// `autoscaling/v2` `HorizontalPodAutoscaler` (the storage version).
     pub use rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler as HorizontalPodAutoscalerV2;
     pub use rk_api_batch::{CronJob, Job};
-    pub use rk_api_certificates::CertificateSigningRequest;
+    pub use rk_api_certificates::{
+        CertificateSigningRequest, ClusterTrustBundle, PodCertificateRequest,
+    };
     pub use rk_api_coordination::Lease;
     pub use rk_api_core::{
         ConfigMap, Endpoints, Event, LimitRange, Namespace, Node, PersistentVolume,
@@ -393,6 +395,14 @@ pub trait ApiKind:
         _old: &Self,
         _mode: crate::pipeline::UpdateMode,
     ) -> Option<(&'static str, &'s str)> {
+        None
+    }
+
+    /// [`Self::signer_permission`] for CREATE: `Some((verb, signerName))`
+    /// when creating `self` additionally requires `verb` on
+    /// `certificates.k8s.io` `signers/<signerName>` (upstream
+    /// `ClusterTrustBundleAttest`: `attest`).
+    fn create_signer_permission(&self) -> Option<(&'static str, &str)> {
         None
     }
 
@@ -2864,6 +2874,582 @@ api_kind!(CertificateSigningRequest, rk_api_certificates::CertificateSigningRequ
     fn field(&self, label: &str) -> Option<Cow<'_, str>> {
         match label {
             "spec.signerName" => Some(Cow::Borrowed(self.spec.signer_name.as_str())),
+            _ => None,
+        }
+    }
+});
+
+/// Validates a `certificates.k8s.io` signer name (`<domain>/<path>`).
+fn validate_cert_signer_name(signer: &str, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if signer.len() > 571 {
+        errs.push(FieldError::too_long(path, 571));
+    }
+    match signer.split_once('/') {
+        None => errs.push(FieldError::invalid(
+            path,
+            signer,
+            "must be a fully qualified domain and path of the form 'example.com/signer-name'",
+        )),
+        Some((domain, seg)) => {
+            if domain.is_empty()
+                || seg.is_empty()
+                || !domain.contains('.')
+                || !name_is_dns_subdomain(domain, false).is_empty()
+            {
+                errs.push(FieldError::invalid(
+                    path,
+                    signer,
+                    "must be a fully qualified domain and path of the form 'example.com/signer-name'",
+                ));
+            } else if seg.len() > 512
+                || seg.contains("..")
+                || seg.contains("//")
+                || seg.starts_with('/')
+                || seg.ends_with('/')
+                || !seg.bytes().all(|b| {
+                    b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'-' | b'.' | b'_' | b'/')
+                })
+            {
+                errs.push(FieldError::invalid(
+                    path,
+                    signer,
+                    "signerName path contains invalid characters",
+                ));
+            }
+        }
+    }
+    errs
+}
+
+/// Stateless name validator for `ClusterTrustBundle` metadata (`:` allowed when
+/// prefixed by a signer name; exact signer-prefix coupling is checked in
+/// [`validate_cluster_trust_bundle`]).
+fn cluster_trust_bundle_name_fn(name: &str, prefix: bool) -> Vec<String> {
+    if name.len() > 253 {
+        return vec!["must be no more than 253 characters".to_owned()];
+    }
+    match name.rfind(':') {
+        Some(0) => {
+            vec!["ClusterTrustBundle without signer name must not have \":\" in its name".into()]
+        }
+        Some(split) => {
+            let rest = name.get(split + 1..).unwrap_or_default();
+            if prefix && rest.is_empty() {
+                Vec::new()
+            } else {
+                name_is_dns_subdomain(rest, prefix)
+            }
+        }
+        None => name_is_dns_subdomain(name, prefix),
+    }
+}
+
+/// Maximum size of `ClusterTrustBundle.spec.trustBundle` (1 MiB, upstream limit).
+const MAX_TRUST_BUNDLE_BYTES: usize = 1024 * 1024;
+const MAX_TRUST_BUNDLE_BYTES_I64: i64 = 1024 * 1024;
+
+/// Validates a PEM certificate list: non-empty, <= 1 MiB, strictly PEM
+/// `CERTIFICATE` blocks, each a valid X.509 certificate, no duplicates.
+/// With `require_ca` (`ClusterTrustBundle.spec.trustBundle`), every
+/// certificate must also assert Basic Constraints `cA: TRUE`: an end-entity
+/// certificate is never a trust anchor. Issued `certificateChain`s pass
+/// `false` (their leaf is an end-entity certificate).
+fn validate_trust_bundle_pem(bundle: &str, path: &FieldPath, require_ca: bool) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if bundle.is_empty() {
+        errs.push(FieldError::required(path, "must not be empty"));
+        return errs;
+    }
+    if bundle.len() > MAX_TRUST_BUNDLE_BYTES {
+        errs.push(FieldError::too_long(path, MAX_TRUST_BUNDLE_BYTES_I64));
+        return errs;
+    }
+    match rk_authn::decode_pem_all(bundle, "CERTIFICATE") {
+        Err(e) => errs.push(FieldError::invalid(
+            path,
+            "<redacted>",
+            format!("must contain only valid PEM CERTIFICATE blocks: {e}"),
+        )),
+        Ok(ders) => {
+            if ders.is_empty() {
+                errs.push(FieldError::invalid(
+                    path,
+                    "<redacted>",
+                    "must contain at least one PEM CERTIFICATE block",
+                ));
+                return errs;
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for (i, der) in ders.iter().enumerate() {
+                match rk_authn::parse_certificate(der) {
+                    Err(e) => {
+                        errs.push(FieldError::invalid(
+                            path,
+                            "<redacted>",
+                            format!("certificate {i} is invalid X.509: {e}"),
+                        ));
+                        continue;
+                    }
+                    Ok(cert) if require_ca && !cert.is_ca() => {
+                        errs.push(FieldError::invalid(
+                            path,
+                            "<redacted>",
+                            format!(
+                                "certificate {i} is not a CA certificate (Basic Constraints cA must be TRUE)"
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                }
+                if !seen.insert(der.as_slice()) {
+                    errs.push(FieldError::duplicate(path, format!("certificate[{i}]")));
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Upstream `ValidateClusterTrustBundle`.
+fn validate_cluster_trust_bundle(ctb: &ClusterTrustBundle) -> ErrorList {
+    let meta_path = FieldPath::new("metadata");
+    let mut errs = validate_object_meta(
+        &ctb.metadata,
+        false,
+        cluster_trust_bundle_name_fn,
+        &meta_path,
+    );
+    let spec = FieldPath::new("spec");
+    let signer = ctb.spec.signer_name.as_str();
+    if signer.is_empty() {
+        if ctb.metadata.name.contains(':') {
+            errs.push(FieldError::invalid(
+                &meta_path.child("name"),
+                &ctb.metadata.name,
+                "ClusterTrustBundle without signer name must not have \":\" in its name",
+            ));
+        }
+    } else {
+        errs.append(validate_cert_signer_name(signer, &spec.child("signerName")));
+        let expected_prefix = format!("{}:", signer.replace('/', ":"));
+        if !ctb.metadata.name.is_empty() {
+            match ctb.metadata.name.strip_prefix(expected_prefix.as_str()) {
+                None => errs.push(FieldError::invalid(
+                    &meta_path.child("name"),
+                    &ctb.metadata.name,
+                    format!(
+                        "ClusterTrustBundle for signerName {signer} must be named with prefix {expected_prefix}"
+                    ),
+                )),
+                Some("") => errs.push(FieldError::invalid(
+                    &meta_path.child("name"),
+                    &ctb.metadata.name,
+                    "must have a non-empty suffix after the signerName prefix",
+                )),
+                Some(rest) => {
+                    for msg in name_is_dns_subdomain(rest, false) {
+                        errs.push(FieldError::invalid(
+                            &meta_path.child("name"),
+                            &ctb.metadata.name,
+                            msg,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    errs.append(validate_trust_bundle_pem(
+        &ctb.spec.trust_bundle,
+        &spec.child("trustBundle"),
+        true,
+    ));
+    errs
+}
+
+/// Upstream `ValidateClusterTrustBundleUpdate`.
+fn validate_cluster_trust_bundle_update(
+    new: &ClusterTrustBundle,
+    old: &ClusterTrustBundle,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let spec = FieldPath::new("spec");
+    if new.spec.signer_name != old.spec.signer_name {
+        errs.push(FieldError::immutable(
+            &spec.child("signerName"),
+            &new.spec.signer_name,
+        ));
+    }
+    errs.append(validate_trust_bundle_pem(
+        &new.spec.trust_bundle,
+        &spec.child("trustBundle"),
+        true,
+    ));
+    errs
+}
+
+api_kind!(ClusterTrustBundle, rk_api_certificates::ClusterTrustBundleList, CLUSTERTRUSTBUNDLES {
+    validators!(validate_cluster_trust_bundle, validate_cluster_trust_bundle_update);
+
+    /// Upstream `ClusterTrustBundleAttest` admission
+    /// (`plugin/pkg/admission/certificates/ctbattest`): publishing trust
+    /// anchors for a `signerName` requires `attest` on that signer.
+    fn create_signer_permission(&self) -> Option<(&'static str, &str)> {
+        let signer = self.spec.signer_name.as_str();
+        (!signer.is_empty()).then_some(("attest", signer))
+    }
+
+    /// Updates that leave both `spec` and `metadata.labels` unchanged skip
+    /// the attest check (storage migration / GC finalizer writes). A
+    /// label-only change still needs `attest`: `clusterTrustBundle`
+    /// projections select bundles by label, so relabelling decides which
+    /// trust anchors reach Pods.
+    fn signer_permission<'s>(
+        &'s self,
+        old: &Self,
+        _mode: crate::pipeline::UpdateMode,
+    ) -> Option<(&'static str, &'s str)> {
+        let signer = self.spec.signer_name.as_str();
+        let anchors_change =
+            self.spec != old.spec || self.metadata.labels != old.metadata.labels;
+        (!signer.is_empty() && anchors_change).then_some(("attest", signer))
+    }
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::cluster_trust_bundle(items, list, opts)
+    }
+    fn field(&self, label: &str) -> Option<Cow<'_, str>> {
+        match label {
+            "spec.signerName" => Some(Cow::Borrowed(self.spec.signer_name.as_str())),
+            _ => None,
+        }
+    }
+});
+
+/// Default `PodCertificateRequest.spec.maxExpirationSeconds` (24h).
+const DEFAULT_PCR_MAX_EXPIRATION_SECONDS: i32 = 86_400;
+/// Minimum `PodCertificateRequest.spec.maxExpirationSeconds` (1h).
+const MIN_PCR_MAX_EXPIRATION_SECONDS: i32 = 3_600;
+/// Maximum `PodCertificateRequest.spec.maxExpirationSeconds` (91 days).
+const MAX_PCR_MAX_EXPIRATION_SECONDS: i32 = 91 * 24 * 60 * 60;
+/// Maximum `maxExpirationSeconds` for `kubernetes.io/*` signers
+/// (`certificates.KubernetesMaxMaxExpirationSeconds`, 24h).
+const KUBERNETES_MAX_PCR_MAX_EXPIRATION_SECONDS: i32 = 86_400;
+
+/// Upstream `certificates.IsKubernetesSignerName`: the signer's domain is
+/// `kubernetes.io` or a subdomain of it.
+fn is_kubernetes_signer_name(signer: &str) -> bool {
+    let host = signer.split_once('/').map_or(signer, |(h, _)| h);
+    host == "kubernetes.io" || host.ends_with(".kubernetes.io")
+}
+
+fn apply_defaults_pcr(pcr: &mut PodCertificateRequest) {
+    if pcr.spec.max_expiration_seconds.is_none() {
+        pcr.spec.max_expiration_seconds = Some(DEFAULT_PCR_MAX_EXPIRATION_SECONDS);
+    }
+}
+
+/// Upstream `ValidatePodCertificateRequestCreate`.
+fn validate_pcr(pcr: &PodCertificateRequest) -> ErrorList {
+    let mut errs = validate_meta::<PodCertificateRequest>(&pcr.metadata);
+    let spec = FieldPath::new("spec");
+    if pcr.spec.signer_name.is_empty() {
+        errs.push(FieldError::required(&spec.child("signerName"), ""));
+    } else {
+        errs.append(validate_cert_signer_name(
+            &pcr.spec.signer_name,
+            &spec.child("signerName"),
+        ));
+    }
+    for (field, val) in [
+        ("podName", pcr.spec.pod_name.as_str()),
+        ("podUID", pcr.spec.pod_uid.as_str()),
+        ("serviceAccountName", pcr.spec.service_account_name.as_str()),
+        ("serviceAccountUID", pcr.spec.service_account_uid.as_str()),
+        ("nodeName", pcr.spec.node_name.as_str()),
+        ("nodeUID", pcr.spec.node_uid.as_str()),
+    ] {
+        if val.is_empty() {
+            errs.push(FieldError::required(&spec.child(field), ""));
+        }
+    }
+    match pcr
+        .spec
+        .stub_pkc_s10_request
+        .as_deref()
+        .filter(|b| !b.is_empty())
+    {
+        None => errs.push(FieldError::required(&spec.child("stubPKCS10Request"), "")),
+        // Proof of possession: the stub must be a well-formed PKCS#10 request
+        // self-signed by the key the signer will certify.
+        // The key must also be one of the `podCertificate` key types the
+        // kubelet generates (`rk_authn::POD_CERTIFICATE_KEY_TYPES`), the same
+        // set Pod validation accepts.
+        Some(der) => {
+            if let Err(e) = rk_authn::verify_pkcs10_der(der) {
+                errs.push(FieldError::invalid(
+                    &spec.child("stubPKCS10Request"),
+                    "<redacted>",
+                    format!("must be a valid, self-signed PKCS#10 request: {e}"),
+                ));
+            } else if let Err(e) = rk_authn::pkcs10_pod_certificate_key_type(der) {
+                errs.push(FieldError::invalid(
+                    &spec.child("stubPKCS10Request"),
+                    "<redacted>",
+                    format!("unsupported key type: {e}"),
+                ));
+            }
+        }
+    }
+    errs.append(rk_api_meta::validation::validate_annotations(
+        pcr.spec.unverified_user_annotations.as_ref(),
+        &spec.child("unverifiedUserAnnotations"),
+    ));
+    if let Some(secs) = pcr.spec.max_expiration_seconds {
+        let ep = spec.child("maxExpirationSeconds");
+        if secs < MIN_PCR_MAX_EXPIRATION_SECONDS {
+            errs.push(FieldError::invalid(
+                &ep,
+                i64::from(secs),
+                "may not specify a duration less than 3600 seconds (1 hour)",
+            ));
+        }
+        if secs > MAX_PCR_MAX_EXPIRATION_SECONDS {
+            errs.push(FieldError::invalid(
+                &ep,
+                i64::from(secs),
+                "may not specify a duration greater than 7862400 seconds (91 days)",
+            ));
+        } else if is_kubernetes_signer_name(&pcr.spec.signer_name)
+            && secs > KUBERNETES_MAX_PCR_MAX_EXPIRATION_SECONDS
+        {
+            errs.push(FieldError::invalid(
+                &ep,
+                i64::from(secs),
+                "may not specify a duration greater than 86400 seconds (24 hours) for kubernetes.io signers",
+            ));
+        }
+    }
+    errs
+}
+
+/// Upstream `ValidatePodCertificateRequestUpdate`.
+fn validate_pcr_update(new: &PodCertificateRequest, old: &PodCertificateRequest) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    if new.spec != old.spec {
+        errs.push(FieldError::immutable(&FieldPath::new("spec"), ""));
+    }
+    errs
+}
+
+/// `PodCertificateRequest` condition types that end the request without
+/// issuance.
+const PCR_TERMINAL_CONDITIONS: [&str; 3] = ["Denied", "Failed", "UnsupportedKeyType"];
+
+fn pcr_terminal(status: &rk_api_certificates::PodCertificateRequestStatus) -> bool {
+    status
+        .conditions
+        .iter()
+        .any(|c| c.status == "True" && PCR_TERMINAL_CONDITIONS.contains(&c.type_.as_str()))
+}
+
+/// Whether `status` carries an `Issued=True` condition.
+fn pcr_issued(status: &rk_api_certificates::PodCertificateRequestStatus) -> bool {
+    status
+        .conditions
+        .iter()
+        .any(|c| c.status == "True" && c.type_ == "Issued")
+}
+
+/// Upstream `ValidatePodCertificateRequestStatusUpdate`: a request is decided
+/// once (issued, or a terminal `Denied` / `Failed` / `UnsupportedKeyType`
+/// condition), and an issued `certificateChain` must certify the key of
+/// `spec.stubPKCS10Request` with `notBefore` / `notAfter` matching the leaf,
+/// a lifetime in `[1h, spec.maxExpirationSeconds]` and `beginRefreshAt`
+/// inside the validity window.
+fn validate_pcr_status_update(
+    new: &PodCertificateRequest,
+    old: &PodCertificateRequest,
+) -> ErrorList {
+    let mut errs = validate_pcr_update(new, old);
+    let status = FieldPath::new("status");
+    let decided = !old.status.certificate_chain.is_empty() || pcr_terminal(&old.status);
+    if decided && new.status != old.status {
+        errs.push(FieldError::forbidden(
+            &status,
+            "status may not be modified once the request is issued, denied or failed",
+        ));
+        return errs;
+    }
+    // `Issued=True` iff a certificateChain is present: a chain without the
+    // condition, or the condition without a chain, is an inconsistent
+    // issuance state that consumers (the kubelet) must never observe.
+    let issued = pcr_issued(&new.status);
+    if new.status.certificate_chain.is_empty() {
+        if issued {
+            errs.push(FieldError::invalid(
+                &status.child("certificateChain"),
+                "",
+                "must be set when the Issued condition is True",
+            ));
+        }
+        return errs;
+    }
+    if !issued {
+        errs.push(FieldError::invalid(
+            &status.child("conditions"),
+            "<redacted>",
+            "an Issued=True condition is required when certificateChain is set",
+        ));
+    }
+    if pcr_terminal(&new.status) {
+        errs.push(FieldError::forbidden(
+            &status.child("conditions"),
+            "an issued request may not carry a Denied, Failed or UnsupportedKeyType condition",
+        ));
+    }
+    let chain_path = status.child("certificateChain");
+    let chain_errs = validate_trust_bundle_pem(&new.status.certificate_chain, &chain_path, false);
+    if !chain_errs.is_empty() {
+        errs.append(chain_errs);
+        return errs;
+    }
+    errs.append(validate_pcr_issued_leaf(new, &status, &chain_path));
+    errs
+}
+
+/// The issued half of [`validate_pcr_status_update`]: the leaf of a
+/// well-formed `certificateChain` certifies the stub's key, and the status
+/// times match it and the requested lifetime.
+fn validate_pcr_issued_leaf(
+    new: &PodCertificateRequest,
+    status: &FieldPath,
+    chain_path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let leaf = rk_authn::decode_pem_all(&new.status.certificate_chain, "CERTIFICATE")
+        .ok()
+        .and_then(|ders| ders.into_iter().next())
+        .and_then(|der| rk_authn::parse_certificate(&der).ok());
+    let Some(leaf) = leaf else {
+        errs.push(FieldError::invalid(
+            chain_path,
+            "<redacted>",
+            "leaf certificate could not be parsed",
+        ));
+        return errs;
+    };
+    let stub_key = new
+        .spec
+        .stub_pkc_s10_request
+        .as_deref()
+        .and_then(|der| rk_authn::verify_pkcs10_der(der).ok());
+    if stub_key.as_deref() != Some(leaf.subject_public_key.as_slice()) {
+        errs.push(FieldError::invalid(
+            chain_path,
+            "<redacted>",
+            "leaf certificate does not certify the public key of spec.stubPKCS10Request",
+        ));
+    }
+    let times = [
+        ("notBefore", new.status.not_before),
+        ("beginRefreshAt", new.status.begin_refresh_at),
+        ("notAfter", new.status.not_after),
+    ];
+    let mut secs = [0_i64; 3];
+    for ((field, t), out) in times.iter().zip(secs.iter_mut()) {
+        match t {
+            Some(t) if !t.is_zero() => *out = t.unix_seconds(),
+            _ => {
+                errs.push(FieldError::required(
+                    &status.child(field),
+                    "must be set when certificateChain is issued",
+                ));
+                return errs;
+            }
+        }
+    }
+    let [not_before, begin_refresh, not_after] = secs;
+    if not_before != leaf.not_before_unix {
+        errs.push(FieldError::invalid(
+            &status.child("notBefore"),
+            not_before,
+            "must match the NotBefore of the leaf certificate",
+        ));
+    }
+    if not_after != leaf.not_after_unix {
+        errs.push(FieldError::invalid(
+            &status.child("notAfter"),
+            not_after,
+            "must match the NotAfter of the leaf certificate",
+        ));
+    }
+    let lifetime = not_after.saturating_sub(not_before);
+    let max = i64::from(
+        new.spec
+            .max_expiration_seconds
+            .unwrap_or(DEFAULT_PCR_MAX_EXPIRATION_SECONDS),
+    );
+    if lifetime < i64::from(MIN_PCR_MAX_EXPIRATION_SECONDS) || lifetime > max {
+        errs.push(FieldError::invalid(
+            chain_path,
+            "<redacted>",
+            format!(
+                "leaf certificate lifetime ({lifetime}s) must be between 3600s and spec.maxExpirationSeconds ({max}s)"
+            ),
+        ));
+    }
+    if begin_refresh < not_before || begin_refresh > not_after {
+        errs.push(FieldError::invalid(
+            &status.child("beginRefreshAt"),
+            begin_refresh,
+            "must lie between notBefore and notAfter",
+        ));
+    }
+    errs
+}
+
+api_kind!(PodCertificateRequest, rk_api_certificates::PodCertificateRequestList, PODCERTIFICATEREQUESTS {
+    defaults!(apply_defaults_pcr);
+    validators!(validate_pcr, validate_pcr_update);
+    status_kind!(reset);
+    admission_variant!(PodCertificateRequest);
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        validate_pcr_status_update(self, old)
+    }
+
+    /// Upstream `podcertificaterequest` status strategy: every `/status`
+    /// write (issuing, denying or failing a request) requires `sign` on
+    /// `signers/<spec.signerName>`.
+    fn signer_permission<'s>(
+        &'s self,
+        _old: &Self,
+        mode: crate::pipeline::UpdateMode,
+    ) -> Option<(&'static str, &'s str)> {
+        (mode == crate::pipeline::UpdateMode::Status)
+            .then_some(("sign", self.spec.signer_name.as_str()))
+    }
+
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::pod_certificate_request(items, list, opts)
+    }
+
+    fn field(&self, label: &str) -> Option<Cow<'_, str>> {
+        match label {
+            "spec.signerName" => Some(Cow::Borrowed(self.spec.signer_name.as_str())),
+            "spec.nodeName" => Some(Cow::Borrowed(self.spec.node_name.as_str())),
             _ => None,
         }
     }

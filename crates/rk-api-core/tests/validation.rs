@@ -1740,6 +1740,65 @@ fn projected_pod_certificate() {
     );
 }
 
+/// Conformance `[sig-auth] Projected PodCertificate ... MaxExpirationSeconds
+/// validations` and `UserAnnotations` bounds on the Pod's projection.
+#[test]
+fn projected_pod_certificate_max_expiration_and_user_annotations() {
+    let with = |c: PodCertificateProjection| {
+        with_projection(VolumeProjection {
+            pod_certificate: Some(Box::new(c)),
+            ..VolumeProjection::default()
+        })
+    };
+    let pp = format!("{SRC0}.podCertificate");
+    let ok = PodCertificateProjection {
+        signer_name: "example.com/my-signer".into(),
+        key_type: "ED25519".into(),
+        credential_bundle_path: "creds.pem".into(),
+        ..PodCertificateProjection::default()
+    };
+    // Conformance `MaxExpirationSeconds validations`: exact `[1h, 91d]`
+    // bounds for non-`kubernetes.io` signers.
+    for ok_secs in [3600, 86_400, 7_862_400] {
+        assert_valid(&with(PodCertificateProjection {
+            max_expiration_seconds: Some(ok_secs),
+            ..ok.clone()
+        }));
+    }
+    for bad_secs in [3599, 7_862_401, 0, -1, i32::MAX] {
+        assert_only(
+            &with(PodCertificateProjection {
+                max_expiration_seconds: Some(bad_secs),
+                ..ok.clone()
+            }),
+            T::Invalid,
+            &format!("{pp}.maxExpirationSeconds"),
+        );
+    }
+    // `userAnnotations` (SPIFFE path conformance) are annotation-shaped.
+    assert_valid(&with(PodCertificateProjection {
+        user_annotations: Some(std::collections::BTreeMap::from([
+            (
+                "spiffe.example.com/path".to_owned(),
+                "/ns/a/sa/b".to_owned(),
+            ),
+            ("plain-key".to_owned(), String::new()),
+        ])),
+        ..ok.clone()
+    }));
+    assert_only(
+        &with(PodCertificateProjection {
+            user_annotations: Some(std::collections::BTreeMap::from([(
+                "bad key!".to_owned(),
+                "v".to_owned(),
+            )])),
+            ..ok.clone()
+        }),
+        T::Invalid,
+        &format!("{pp}.userAnnotations"),
+    );
+}
+
 fn windows_options(host_process: Option<bool>) -> Option<Box<WindowsSecurityContextOptions>> {
     Some(Box::new(WindowsSecurityContextOptions {
         host_process,

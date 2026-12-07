@@ -2970,15 +2970,12 @@ fn validate_cluster_trust_bundle_projection(
     errs
 }
 
-/// `PodCertificateProjection.keyType` values.
-const POD_CERTIFICATE_KEY_TYPES: [&str; 6] = [
-    "RSA3072",
-    "RSA4096",
-    "ECDSAP256",
-    "ECDSAP384",
-    "ECDSAP521",
-    "ED25519",
-];
+/// `PodCertificateProjection.keyType` values: exactly the key types the
+/// kubelet can generate (`rk_authn::POD_CERTIFICATE_KEY_TYPES`, pinned
+/// equal by the `rk-apiserver` `pod_certificate` suite). Upstream also lists
+/// `RSA3072`, `RSA4096` and `ECDSAP521`; `ring` cannot generate those, so
+/// they are refused here instead of producing Pods that can never mount.
+const POD_CERTIFICATE_KEY_TYPES: [&str; 3] = ["ECDSAP256", "ECDSAP384", "ED25519"];
 
 /// `certificates.MaxMaxExpirationSeconds` (91 days).
 const MAX_MAX_EXPIRATION_SECONDS: i32 = 91 * 24 * 60 * 60;
@@ -2987,10 +2984,13 @@ const KUBERNETES_MAX_MAX_EXPIRATION_SECONDS: i32 = 24 * 60 * 60;
 
 /// The scalar part of the `podCertificate` arm of
 /// `validateProjectionSources`: a valid `signerName`, a supported
-/// `keyType`, `user` and `maxExpirationSeconds` bounds. The output paths
+/// `keyType`, `user`, `maxExpirationSeconds` bounds (`[3600, 91d]`, or
+/// `[3600, 24h]` for `kubernetes.io/` signers) and `userAnnotations`
+/// (annotation-style qualified-name keys, 256 KiB total; copied verbatim to
+/// `PodCertificateRequest.spec.unverifiedUserAnnotations`). The output paths
 /// (at least one of `credentialBundlePath` / `keyPath` /
 /// `certificateChainPath`) are checked by the caller, which also tracks
-/// duplicates. `userAnnotations` keys are not yet checked.
+/// duplicates.
 fn validate_pod_certificate_projection(c: &PodCertificateProjection, pp: &FieldPath) -> ErrorList {
     let mut errs = validate_signer_name(&c.signer_name, &pp.child("signerName"));
     errs.append(validate_id(c.user, &pp.child("user")));
@@ -3023,6 +3023,10 @@ fn validate_pod_certificate_projection(c: &PodCertificateProjection, pp: &FieldP
             ));
         }
     }
+    errs.append(validate_annotations(
+        c.user_annotations.as_ref(),
+        &pp.child("userAnnotations"),
+    ));
     errs
 }
 

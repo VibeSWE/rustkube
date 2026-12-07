@@ -179,6 +179,11 @@ pub struct MountSpec {
     /// launch: `None` only survives decoding of `127db85` journal/snapshot
     /// records ([`dec_mounts_legacy`]) and is refused at create and start.
     pub root_identity: Option<(u64, u64)>,
+    /// `true` for a kubelet-validated `hostPath` volume whose `source_root`
+    /// may live outside `--volume-root`; still verified against
+    /// [`Self::root_identity`] (`openat2(RESOLVE_NO_MAGICLINKS)` + `fstat`)
+    /// at every launch.
+    pub host_path: bool,
 }
 
 impl MountSpec {
@@ -963,7 +968,10 @@ pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
 pub fn is_legacy_mount_table(mounts: &[MountSpec]) -> bool {
     !mounts.is_empty()
         && mounts.iter().all(|m| {
-            m.root_identity.is_none() && m.sub_path.is_empty() && !m.subpath_symlinks_beneath
+            m.root_identity.is_none()
+                && m.sub_path.is_empty()
+                && !m.subpath_symlinks_beneath
+                && !m.host_path
         })
 }
 
@@ -1181,12 +1189,20 @@ fn enc_mounts_body(w: &mut Writer<'_>, mounts: &[MountSpec]) {
         w.str(&m.sub_path);
         w.str(&m.container_path);
         w.bool(m.read_only);
-        w.bool(m.subpath_symlinks_beneath);
+        w.u8(mount_flags(m));
         w.opt(m.root_identity.as_ref(), |w, (dev, ino)| {
             w.u64(*dev);
             w.u64(*ino);
         });
     }
+}
+
+/// Per-mount flags byte of the tagged mount table: bit 0 =
+/// `subpath_symlinks_beneath` (so `0` / `1` stay byte-identical to the
+/// released bool), bit 1 = [`MountSpec::host_path`] (a strict-bool decoder
+/// of an older runtime refuses it: fail closed).
+fn mount_flags(m: &MountSpec) -> u8 {
+    u8::from(m.subpath_symlinks_beneath) | (u8::from(m.host_path) << 1)
 }
 
 /// Encodes exit info (also used by the journal).
@@ -1827,6 +1843,7 @@ pub fn dec_mounts_legacy(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeErr
             read_only: r.bool()?,
             subpath_symlinks_beneath: false,
             root_identity: None,
+            host_path: false,
         });
     }
     Ok(mounts)
@@ -1893,17 +1910,27 @@ pub fn dec_mounts(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
 }
 
 fn dec_mounts_body(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
-    // Minimum entry: 3 empty strings (4-byte lengths) + 2 bools + opt tag.
+    // Minimum entry: 3 empty strings (4-byte lengths) + bool + flags + opt tag.
     let nm = r.len(15)?;
     let mut mounts = Vec::with_capacity(nm);
     for _ in 0..nm {
+        let source_root = r.string()?;
+        let sub_path = r.string()?;
+        let container_path = r.string()?;
+        let read_only = r.bool()?;
+        // See [`mount_flags`].
+        let flags = r.u8()?;
+        if flags > 0b11 {
+            return Err(DecodeError("mount flags"));
+        }
         mounts.push(MountSpec {
-            source_root: r.string()?,
-            sub_path: r.string()?,
-            container_path: r.string()?,
-            read_only: r.bool()?,
-            subpath_symlinks_beneath: r.bool()?,
+            source_root,
+            sub_path,
+            container_path,
+            read_only,
+            subpath_symlinks_beneath: (flags & 1) != 0,
             root_identity: r.opt(|r| Ok((r.u64()?, r.u64()?)))?,
+            host_path: (flags & 2) != 0,
         });
     }
     Ok(mounts)
@@ -2543,6 +2570,7 @@ pub(crate) mod pre_mount_fixtures {
             read_only: true,
             subpath_symlinks_beneath: false,
             root_identity: None,
+            host_path: false,
         }
     }
 
@@ -2728,6 +2756,7 @@ mod tests {
                 read_only: true,
                 subpath_symlinks_beneath: true,
                 root_identity: Some((0x803, 4242)),
+                host_path: false,
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -3050,6 +3079,7 @@ mod tests {
             read_only: true,
             subpath_symlinks_beneath: false,
             root_identity: Some((1, 2)),
+            host_path: false,
         });
         let c_req2 = Frame::Request {
             req_id: 4,
@@ -3127,6 +3157,7 @@ mod tests {
                     read_only: false,
                     subpath_symlinks_beneath: false,
                     root_identity: Some((11, 42)),
+                    host_path: false,
                 }];
             }
             let frame = Frame::Request {
@@ -3299,5 +3330,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn host_network_and_host_path_mount_wire_roundtrip() {
+        let hn = SandboxSpec {
+            pod_uid: PodUid::new("pod-hn").unwrap(),
+            name: "hn".into(),
+            namespace: "default".into(),
+            hostname: String::new(),
+            share_pid: false,
+            user_ns: None,
+            host_network: true,
+        };
+        let sb = Frame::Request {
+            req_id: 1,
+            req: Request::CreateSandbox(Box::new(hn.clone())),
+        };
+        assert_eq!(rt(&sb), sb);
+
+        let mut spec = super::pre_mount_fixtures::spec();
+        spec.mounts = vec![
+            MountSpec {
+                source_root: "/etc/hosts".into(),
+                sub_path: String::new(),
+                container_path: "/etc/hosts".into(),
+                read_only: false,
+                subpath_symlinks_beneath: false,
+                root_identity: Some((10, 20)),
+                host_path: true,
+            },
+            MountSpec {
+                source_root: "/var/lib/rk/kubelet/pods/p/volumes/v".into(),
+                sub_path: "sub".into(),
+                container_path: "/mnt/v".into(),
+                read_only: true,
+                subpath_symlinks_beneath: false,
+                root_identity: Some((10, 21)),
+                host_path: false,
+            },
+        ];
+        let req = Frame::Request {
+            req_id: 2,
+            req: Request::CreateContainer(Box::new(spec.clone())),
+        };
+        assert_eq!(rt(&req), req);
+        // The flag rides every tail layout (spec tail v2, container ext v2).
+        let mut stdio = spec.clone();
+        stdio.stdin = true;
+        let mut ext = spec;
+        ext.pid_target = Some(ContainerId::new("target-0").unwrap());
+        for (id, s) in [(3, stdio), (4, ext)] {
+            let req = Frame::Request {
+                req_id: id,
+                req: Request::CreateContainer(Box::new(s)),
+            };
+            assert_eq!(rt(&req), req);
+        }
+
+        // Unset flags keep the released bytes: an older strict-bool decoder
+        // reads them, and refuses (fails closed on) a set one.
+        let plain = SandboxSpec {
+            host_network: false,
+            ..hn.clone()
+        };
+        let mut old = Vec::new();
+        enc_sandbox_spec_base(&mut Writer::new(&mut old), &plain);
+        let mut new = Vec::new();
+        enc_sandbox_spec_base(&mut Writer::new(&mut new), &hn);
+        assert_eq!(old.len(), new.len());
+        assert_eq!(old.last(), Some(&0));
+        assert_eq!(new.last(), Some(&0b10));
+        let last = [*new.last().unwrap()];
+        assert!(Reader::new(&last).bool().is_err());
     }
 }

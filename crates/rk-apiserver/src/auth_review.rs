@@ -1673,21 +1673,20 @@ pub(crate) mod tests {
             )
             .await
             .expect("sa");
-        let secret = pipe
-            .create::<Secret>(
-                "demo",
-                Secret {
-                    metadata: ObjectMeta {
-                        name: "bound-sec".to_owned(),
-                        namespace: "demo".to_owned(),
-                        ..ObjectMeta::default()
-                    },
-                    ..Secret::default()
+        let secret = Box::pin(pipe.create::<Secret>(
+            "demo",
+            Secret {
+                metadata: ObjectMeta {
+                    name: "bound-sec".to_owned(),
+                    namespace: "demo".to_owned(),
+                    ..ObjectMeta::default()
                 },
-                &opts,
-            )
-            .await
-            .expect("secret");
+                ..Secret::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("secret");
 
         // P2-1: Empty spec.token rejected with 422 Invalid.
         let r_empty = pipe
@@ -2617,21 +2616,20 @@ pub(crate) mod tests {
             )
             .await
             .expect("sa");
-        let secret = pipe
-            .create::<Secret>(
-                "demo",
-                Secret {
-                    metadata: ObjectMeta {
-                        name: "bound-sec".to_owned(),
-                        namespace: "demo".to_owned(),
-                        ..ObjectMeta::default()
-                    },
-                    ..Secret::default()
+        let secret = Box::pin(pipe.create::<Secret>(
+            "demo",
+            Secret {
+                metadata: ObjectMeta {
+                    name: "bound-sec".to_owned(),
+                    namespace: "demo".to_owned(),
+                    ..ObjectMeta::default()
                 },
-                &opts,
-            )
-            .await
-            .expect("secret");
+                ..Secret::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("secret");
 
         // Issue a Secret-bound token while both objects exist in `pipe`'s store.
         let tr_body = serde_json::json!({

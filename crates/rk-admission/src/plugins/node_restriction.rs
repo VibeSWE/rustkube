@@ -28,6 +28,7 @@
 
 use std::collections::BTreeMap;
 
+use rk_api_certificates::PodCertificateRequest;
 use rk_api_core::{Node, Pod, VolumeSource};
 use rk_api_meta::GroupResource;
 use rk_client_api::{GROUP_SYSTEM_NODES, NODE_USER_PREFIX};
@@ -155,7 +156,7 @@ pub fn admit(
     if (attrs.gvr.group.as_str(), attrs.gvr.resource.as_str())
         == ("certificates.k8s.io", "podcertificaterequests")
     {
-        return admit_pod_certificate_request(attrs, obj);
+        return admit_pod_certificate_request(attrs, obj, old_obj, state, caller_node);
     }
 
     if attrs.operation == AdmissionOperation::Connect {
@@ -1195,18 +1196,172 @@ fn admit_csr(
     Ok(())
 }
 
-/// Fail-closed handler for `certificates.k8s.io/podcertificaterequests` (upstream
-/// `noderestriction/admission.go:864-945`) until full node/Pod/SA/signer binding
-/// verification is wired.
+/// Restricts `certificates.k8s.io/podcertificaterequests` operations by node
+/// callers (upstream `noderestriction/admission.go`):
+/// * `Create`: only allowed when `spec.nodeName == caller_node`, the bound Pod
+///   exists in the request namespace scheduled to `caller_node` with matching
+///   `podUID` and `serviceAccountName`, is NOT a mirror Pod (a static Pod
+///   manifest is node-authored, so it may not mint workload identities), and
+///   declares a `podCertificate` projected volume source this request
+///   fulfils ([`pod_requests_certificate`]: same `signerName`, a stub key of
+///   its `keyType`, and its `maxExpirationSeconds` when set); the
+///   ServiceAccount exists with UID `spec.serviceAccountUID`, and the Node
+///   exists with UID `spec.nodeUID`. Every lookup fails closed: a node may
+///   never mint a request naming an identity, or a signer, it cannot prove.
+/// * `Delete`: only allowed when `old_obj` is a typed PCR owned by `caller_node`.
+/// * All other operations (`Update`, `Connect`, untyped objects): fail closed `403`.
 fn admit_pod_certificate_request(
     attrs: &AdmissionAttributes,
     obj: &AdmissionObject,
+    old_obj: Option<&AdmissionObject>,
+    state: &dyn ClusterStateLookup,
+    caller_node: &str,
 ) -> Result<(), AdmissionError> {
     let name = attrs.effective_name(obj);
-    Err(AdmissionError::forbidden(
-        PLUGIN_NAME,
-        GroupResource::new("certificates.k8s.io", "podcertificaterequests"),
-        name,
-        "PodCertificateRequest feature gate is disabled",
-    ))
+    let gr = GroupResource::new("certificates.k8s.io", "podcertificaterequests");
+    let forbidden = |msg: &str| AdmissionError::forbidden(PLUGIN_NAME, gr, name, msg);
+
+    if attrs.has_subresource() {
+        return Err(forbidden(
+            "node is not allowed to modify PodCertificateRequest subresources",
+        ));
+    }
+
+    match attrs.operation {
+        AdmissionOperation::Create => {
+            let Some(pcr) = obj.as_pod_certificate_request() else {
+                return Err(forbidden(
+                    "unexpected object type for PodCertificateRequest",
+                ));
+            };
+            if pcr.spec.node_name != caller_node {
+                return Err(forbidden(&format!(
+                    "node {caller_node:?} can only create PodCertificateRequests for itself, not {:?}",
+                    pcr.spec.node_name
+                )));
+            }
+            let Some(pod) = state.get_pod(&attrs.namespace, &pcr.spec.pod_name) else {
+                return Err(forbidden(&format!(
+                    "pod {}/{} not found",
+                    attrs.namespace, pcr.spec.pod_name
+                )));
+            };
+            if pod.spec.node_name != caller_node {
+                return Err(forbidden(&format!(
+                    "pod {}/{} is not scheduled to node {caller_node:?}",
+                    attrs.namespace, pcr.spec.pod_name
+                )));
+            }
+            if pod.metadata.uid.is_empty() || pod.metadata.uid != pcr.spec.pod_uid {
+                return Err(forbidden(
+                    "PodCertificateRequest spec.podUID does not match pod UID",
+                ));
+            }
+            pod_certificate_source(&pod, pcr, &attrs.namespace).map_err(|m| forbidden(&m))?;
+            let pod_sa = if pod.spec.service_account_name.is_empty() {
+                "default"
+            } else {
+                pod.spec.service_account_name.as_str()
+            };
+            if pcr.spec.service_account_name != pod_sa {
+                return Err(forbidden(
+                    "PodCertificateRequest spec.serviceAccountName does not match pod ServiceAccount",
+                ));
+            }
+            match state.get_service_account(&attrs.namespace, pod_sa) {
+                Some(sa) if !sa.uid.is_empty() && sa.uid == pcr.spec.service_account_uid => {}
+                Some(_) => {
+                    return Err(forbidden(
+                        "PodCertificateRequest spec.serviceAccountUID does not match ServiceAccount UID",
+                    ));
+                }
+                None => {
+                    return Err(forbidden(&format!(
+                        "serviceaccount {}/{pod_sa} not found",
+                        attrs.namespace
+                    )));
+                }
+            }
+            match state.get_node(caller_node) {
+                Some(node)
+                    if !node.metadata.uid.is_empty() && node.metadata.uid == pcr.spec.node_uid =>
+                {
+                    Ok(())
+                }
+                Some(_) => Err(forbidden(
+                    "PodCertificateRequest spec.nodeUID does not match node UID",
+                )),
+                None => Err(forbidden(&format!("node {caller_node:?} not found"))),
+            }
+        }
+        AdmissionOperation::Delete => {
+            let Some(old_pcr) = old_obj.and_then(AdmissionObject::as_pod_certificate_request)
+            else {
+                return Err(forbidden(
+                    "node is not allowed to delete unverified PodCertificateRequest",
+                ));
+            };
+            if old_pcr.spec.node_name != caller_node {
+                return Err(forbidden(&format!(
+                    "node {caller_node:?} can only delete PodCertificateRequests for itself"
+                )));
+            }
+            Ok(())
+        }
+        AdmissionOperation::Update | AdmissionOperation::Connect => Err(forbidden(
+            "node is not allowed to perform this operation on PodCertificateRequest",
+        )),
+    }
+}
+
+/// The bound Pod may receive `pcr`: it is not a mirror Pod (a static Pod
+/// manifest is node-authored, so it may not mint workload identities) and
+/// [`pod_requests_certificate`] holds. `Err` carries the denial message.
+fn pod_certificate_source(
+    pod: &Pod,
+    pcr: &PodCertificateRequest,
+    namespace: &str,
+) -> Result<(), String> {
+    if is_mirror_pod(pod) {
+        return Err(format!(
+            "node may not request pod certificates for mirror pod {namespace}/{}",
+            pcr.spec.pod_name
+        ));
+    }
+    if !pod_requests_certificate(pod, pcr) {
+        return Err(format!(
+            "pod {namespace}/{} does not declare a podCertificate projected volume for signer {:?} matching this request's key type and maxExpirationSeconds",
+            pcr.spec.pod_name, pcr.spec.signer_name
+        ));
+    }
+    Ok(())
+}
+
+/// `true` when `pod` declares a `podCertificate` projected volume source
+/// that `pcr` fulfils: the same `signerName`, a (verified) stub key of the
+/// projection's `keyType`, and, when the projection sets one, the same
+/// `maxExpirationSeconds`. Matching UIDs alone never let a node request a
+/// certificate from a signer, or of a shape, the Pod did not ask for.
+fn pod_requests_certificate(pod: &Pod, pcr: &PodCertificateRequest) -> bool {
+    let key_type = pcr
+        .spec
+        .stub_pkc_s10_request
+        .as_deref()
+        .and_then(|der| rk_authn::pkcs10_pod_certificate_key_type(der).ok());
+    let Some(key_type) = key_type else {
+        return false;
+    };
+    pod.spec
+        .volumes
+        .iter()
+        .filter_map(|v| v.volume_source.projected.as_deref())
+        .flat_map(|p| p.sources.iter().flatten())
+        .filter_map(|s| s.pod_certificate.as_deref())
+        .any(|pc| {
+            pc.signer_name == pcr.spec.signer_name
+                && pc.key_type == key_type
+                && pc
+                    .max_expiration_seconds
+                    .is_none_or(|m| pcr.spec.max_expiration_seconds == Some(m))
+        })
 }
