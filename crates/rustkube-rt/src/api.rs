@@ -274,15 +274,6 @@ pub struct ContainerSpec {
     pub pid_target: Option<ContainerId>,
     /// Effective seccomp profile (container-or-pod-inherited).
     pub seccomp_profile: SeccompProfile,
-    /// Explicit Kubernetes `securityContext.privileged: true`. Container `/proc`,
-    /// `/sys`, and recursive volume kernel pseudo-fs hardening keys strictly on
-    /// this bit — never on the capability bitmask (`capabilities.add: [ALL]`
-    /// with `privileged: false` remains hardened).
-    pub privileged: bool,
-    /// Explicit Kubernetes `securityContext.procMount: Unmasked` (gated by Pod
-    /// Security Admission): skips default `/proc` and `/sys` masking/readonly
-    /// paths while keeping volume kernel pseudo-fs hardening unless `privileged`.
-    pub unmasked_proc_mount: bool,
 }
 
 /// Container lifecycle state.
@@ -838,26 +829,6 @@ pub const SECCOMP_WIRE_TAG: u8 = 0xC2;
 /// Optional trailing extension tag for stdio flags (`stdin`/`stdin_once`/`tty`)
 /// when carried on a [`CONTAINER_EXT_WIRE_V2`] tail.
 pub const STDIO_FLAGS_WIRE_TAG: u8 = 0xC3;
-/// Optional trailing extension tag for explicit container security flags
-/// (`privileged`, `unmasked_proc_mount`).
-pub const SECURITY_FLAGS_WIRE_TAG: u8 = 0xC4;
-
-const SECURITY_FLAG_PRIVILEGED: u8 = 1 << 0;
-const SECURITY_FLAG_UNMASKED_PROC_MOUNT: u8 = 1 << 1;
-const SECURITY_FLAG_MASK: u8 = SECURITY_FLAG_PRIVILEGED | SECURITY_FLAG_UNMASKED_PROC_MOUNT;
-
-/// Bitmask of explicit container security flags for [`SECURITY_FLAGS_WIRE_TAG`].
-#[must_use]
-pub const fn security_flags_of(s: &ContainerSpec) -> u8 {
-    let mut flags = 0u8;
-    if s.privileged {
-        flags |= SECURITY_FLAG_PRIVILEGED;
-    }
-    if s.unmasked_proc_mount {
-        flags |= SECURITY_FLAG_UNMASKED_PROC_MOUNT;
-    }
-    flags
-}
 
 fn stdio_flags_of(s: &ContainerSpec) -> u8 {
     let mut flags = 0u8;
@@ -885,18 +856,6 @@ pub fn enc_container_ext_tags_with_stdio(
     seccomp: &SeccompProfile,
     stdio_flags: u8,
 ) {
-    enc_container_ext_tags_all(w, cpu_shares, seccomp, stdio_flags, 0);
-}
-
-/// Encodes all optional trailing container extension tags (`cpu_shares`,
-/// `seccomp_profile`, optional stdio flags, and explicit `security_flags`).
-pub fn enc_container_ext_tags_all(
-    w: &mut Writer<'_>,
-    cpu_shares: u64,
-    seccomp: &SeccompProfile,
-    stdio_flags: u8,
-    security_flags: u8,
-) {
     if cpu_shares > 0 {
         w.u8(CPU_SHARES_WIRE_TAG);
         w.u64(cpu_shares);
@@ -917,25 +876,6 @@ pub fn enc_container_ext_tags_all(
         w.u8(STDIO_FLAGS_WIRE_TAG);
         w.u8(stdio_flags);
     }
-    if security_flags != 0 {
-        w.u8(SECURITY_FLAGS_WIRE_TAG);
-        w.u8(security_flags);
-    }
-}
-
-/// Decoded optional trailing extension tags of a [`ContainerSpec`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ContainerExtTags {
-    /// Cgroup v1-scale CPU shares.
-    pub cpu_shares: u64,
-    /// Effective seccomp profile.
-    pub seccomp_profile: SeccompProfile,
-    /// Stdio flags (`SPEC_FLAG_*`).
-    pub stdio_flags: u8,
-    /// Explicit `privileged: true`.
-    pub privileged: bool,
-    /// Explicit `procMount: Unmasked`.
-    pub unmasked_proc_mount: bool,
 }
 
 /// Decodes optional trailing container extension tags (`cpu_shares`, `seccomp_profile`).
@@ -943,64 +883,51 @@ pub struct ContainerExtTags {
 /// # Errors
 /// Malformed or duplicated/out-of-order extension tags.
 pub fn dec_container_ext_tags(r: &mut Reader<'_>) -> Result<(u64, SeccompProfile), DecodeError> {
-    let tags = dec_container_ext_tags_all(r, false)?;
-    debug_assert_eq!(tags.stdio_flags, 0);
-    Ok((tags.cpu_shares, tags.seccomp_profile))
+    let (shares, seccomp, stdio) = dec_container_ext_tags_with_stdio(r, false)?;
+    debug_assert_eq!(stdio, 0);
+    Ok((shares, seccomp))
 }
 
-/// Decodes all optional trailing container extension tags (including
-/// [`SECURITY_FLAGS_WIRE_TAG`], and [`STDIO_FLAGS_WIRE_TAG`] when `allow_stdio`).
-///
-/// # Errors
-/// Malformed, duplicated, or out-of-order extension tags.
-pub fn dec_container_ext_tags_all(
+fn dec_container_ext_tags_with_stdio(
     r: &mut Reader<'_>,
     allow_stdio: bool,
-) -> Result<ContainerExtTags, DecodeError> {
-    let mut out = ContainerExtTags::default();
+) -> Result<(u64, SeccompProfile, u8), DecodeError> {
+    let mut shares = 0u64;
+    let mut seccomp = SeccompProfile::Unconfined;
+    let mut stdio = 0u8;
     let mut saw_shares = false;
     let mut saw_seccomp = false;
     let mut saw_stdio = false;
-    let mut saw_sec = false;
     while r.remaining() > 0 {
         match r.u8()? {
-            CPU_SHARES_WIRE_TAG if !saw_shares && !saw_seccomp && !saw_stdio && !saw_sec => {
+            CPU_SHARES_WIRE_TAG if !saw_shares && !saw_seccomp && !saw_stdio => {
                 let s = r.u64()?;
                 if s == 0 {
                     return Err(DecodeError("zero cpu_shares ext"));
                 }
-                out.cpu_shares = s;
+                shares = s;
                 saw_shares = true;
             }
-            SECCOMP_WIRE_TAG if !saw_seccomp && !saw_stdio && !saw_sec => {
-                out.seccomp_profile = match r.u8()? {
+            SECCOMP_WIRE_TAG if !saw_seccomp && !saw_stdio => {
+                seccomp = match r.u8()? {
                     1 => SeccompProfile::RuntimeDefault,
                     2 => SeccompProfile::Localhost(r.string()?),
                     _ => return Err(DecodeError("seccomp profile kind")),
                 };
                 saw_seccomp = true;
             }
-            STDIO_FLAGS_WIRE_TAG if allow_stdio && !saw_stdio && !saw_sec => {
+            STDIO_FLAGS_WIRE_TAG if allow_stdio && !saw_stdio => {
                 let flags = r.u8()?;
                 if flags == 0 || (flags & !SPEC_FLAG_MASK) != 0 {
                     return Err(DecodeError("spec tail flags"));
                 }
-                out.stdio_flags = flags;
+                stdio = flags;
                 saw_stdio = true;
-            }
-            SECURITY_FLAGS_WIRE_TAG if !saw_sec => {
-                let flags = r.u8()?;
-                if flags == 0 || (flags & !SECURITY_FLAG_MASK) != 0 {
-                    return Err(DecodeError("container security flags"));
-                }
-                out.privileged = (flags & SECURITY_FLAG_PRIVILEGED) != 0;
-                out.unmasked_proc_mount = (flags & SECURITY_FLAG_UNMASKED_PROC_MOUNT) != 0;
-                saw_sec = true;
             }
             _ => return Err(DecodeError("container ext tag")),
         }
     }
-    Ok(out)
+    Ok((shares, seccomp, stdio))
 }
 
 fn enc_sandbox_spec_tail(w: &mut Writer<'_>, s: &SandboxSpec) {
@@ -1015,17 +942,20 @@ fn enc_sandbox_spec_tail(w: &mut Writer<'_>, s: &SandboxSpec) {
 /// then the trailing extension/mount table in its most compact released layout.
 pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
     enc_container_spec_fields(w, s);
-    let sec_flags = security_flags_of(s);
-    if s.pid_target.is_some() {
-        enc_container_ext_spec(w, s);
+    if let Some(target) = s.pid_target {
+        enc_container_ext_v2_with_stdio(
+            w,
+            &s.mounts,
+            Some(target),
+            s.cpu_shares,
+            &s.seccomp_profile,
+            stdio_flags_of(s),
+        );
     } else if needs_spec_tail_v2(s) {
         enc_spec_tail_v2(w, s);
-        enc_container_ext_tags_all(w, s.cpu_shares, &s.seccomp_profile, 0, sec_flags);
-    } else if s.cpu_shares > 0 || !s.seccomp_profile.is_unconfined() || sec_flags != 0 {
-        enc_mounts(w, &s.mounts);
-        enc_container_ext_tags_all(w, s.cpu_shares, &s.seccomp_profile, 0, sec_flags);
+        enc_container_ext_tags(w, s.cpu_shares, &s.seccomp_profile);
     } else {
-        enc_mounts_tail(w, &s.mounts);
+        enc_container_tail_full(w, &s.mounts, None, s.cpu_shares, &s.seccomp_profile);
     }
 }
 
@@ -1115,10 +1045,6 @@ pub struct SpecTail {
     pub cpu_shares: u64,
     /// Effective seccomp profile.
     pub seccomp_profile: SeccompProfile,
-    /// Explicit `privileged: true`.
-    pub privileged: bool,
-    /// Explicit `procMount: Unmasked`.
-    pub unmasked_proc_mount: bool,
 }
 
 /// Encodes the trailing mounts + optional `pid_target` + optional `cpu_shares`
@@ -1203,15 +1129,13 @@ pub fn enc_container_ext_v2_with_stdio(
 
 /// Encodes [`CONTAINER_EXT_WIRE_V2`] directly from a [`ContainerSpec`].
 pub fn enc_container_ext_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
-    w.u8(CONTAINER_EXT_WIRE_V2);
-    enc_mounts_body(w, &s.mounts);
-    w.opt(s.pid_target.as_ref(), enc_id);
-    enc_container_ext_tags_all(
+    enc_container_ext_v2_with_stdio(
         w,
+        &s.mounts,
+        s.pid_target,
         s.cpu_shares,
         &s.seccomp_profile,
         stdio_flags_of(s),
-        security_flags_of(s),
     );
 }
 
@@ -1728,8 +1652,6 @@ pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeErr
     spec.pid_target = tail.pid_target;
     spec.cpu_shares = tail.cpu_shares;
     spec.seccomp_profile = tail.seccomp_profile;
-    spec.privileged = tail.privileged;
-    spec.unmasked_proc_mount = tail.unmasked_proc_mount;
     Ok(spec)
 }
 
@@ -1756,13 +1678,11 @@ pub fn dec_spec_tail(tail: &[u8]) -> Result<SpecTail, DecodeError> {
         Err(v2_err) => {
             let tagged = dec_exact(tail, |r| {
                 let mounts = dec_mounts(r)?;
-                let tags = dec_container_ext_tags_all(r, false)?;
+                let (cpu_shares, seccomp_profile) = dec_container_ext_tags(r)?;
                 Ok(SpecTail {
                     mounts,
-                    cpu_shares: tags.cpu_shares,
-                    seccomp_profile: tags.seccomp_profile,
-                    privileged: tags.privileged,
-                    unmasked_proc_mount: tags.unmasked_proc_mount,
+                    cpu_shares,
+                    seccomp_profile,
                     ..SpecTail::default()
                 })
             });
@@ -1800,17 +1720,15 @@ pub fn dec_spec_tail_v2(r: &mut Reader<'_>) -> Result<SpecTail, DecodeError> {
         return Err(DecodeError("spec tail flags"));
     }
     let mounts = dec_mounts_body(r)?;
-    let tags = dec_container_ext_tags_all(r, false)?;
+    let (cpu_shares, seccomp_profile) = dec_container_ext_tags(r)?;
     Ok(SpecTail {
         mounts,
         stdin: (flags & SPEC_FLAG_STDIN) != 0,
         stdin_once: (flags & SPEC_FLAG_STDIN_ONCE) != 0,
         tty: (flags & SPEC_FLAG_TTY) != 0,
         pid_target: None,
-        cpu_shares: tags.cpu_shares,
-        seccomp_profile: tags.seccomp_profile,
-        privileged: tags.privileged,
-        unmasked_proc_mount: tags.unmasked_proc_mount,
+        cpu_shares,
+        seccomp_profile,
     })
 }
 
@@ -1827,18 +1745,15 @@ pub fn dec_container_ext_spec(r: &mut Reader<'_>) -> Result<SpecTail, DecodeErro
     if pid_target.is_none() {
         return Err(DecodeError("container ext v2 requires pid_target"));
     }
-    let tags = dec_container_ext_tags_all(r, true)?;
-    let flags = tags.stdio_flags;
+    let (cpu_shares, seccomp_profile, flags) = dec_container_ext_tags_with_stdio(r, true)?;
     Ok(SpecTail {
         mounts,
         stdin: (flags & SPEC_FLAG_STDIN) != 0,
         stdin_once: (flags & SPEC_FLAG_STDIN_ONCE) != 0,
         tty: (flags & SPEC_FLAG_TTY) != 0,
         pid_target,
-        cpu_shares: tags.cpu_shares,
-        seccomp_profile: tags.seccomp_profile,
-        privileged: tags.privileged,
-        unmasked_proc_mount: tags.unmasked_proc_mount,
+        cpu_shares,
+        seccomp_profile,
     })
 }
 
@@ -1980,8 +1895,6 @@ pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, Deco
         cpu_shares: 0,
         pid_target: None,
         seccomp_profile: SeccompProfile::Unconfined,
-        privileged: false,
-        unmasked_proc_mount: false,
     })
 }
 
@@ -2370,8 +2283,6 @@ pub(crate) mod strategies {
                     cpu_shares: 0,
                     pid_target: None,
                     seccomp_profile: SeccompProfile::Unconfined,
-                    privileged: false,
-                    unmasked_proc_mount: false,
                 },
             )
     }
@@ -2702,8 +2613,6 @@ pub(crate) mod pre_mount_fixtures {
             cpu_shares: 0,
             pid_target: None,
             seccomp_profile: SeccompProfile::Unconfined,
-            privileged: false,
-            unmasked_proc_mount: false,
         }
     }
 }
@@ -2756,10 +2665,7 @@ mod tests {
             );
             for host_network in [false, true] {
                 let s = spec(share_pid, host_network);
-                assert_eq!(
-                    dec_sandbox_spec_base(&mut Reader::new(&enc(&s))).unwrap(),
-                    s
-                );
+                assert_eq!(dec_sandbox_spec_base(&mut Reader::new(&enc(&s))).unwrap(), s);
             }
         }
         let mut bad = enc(&spec(true, true));
@@ -3497,36 +3403,5 @@ mod tests {
         assert_eq!(new.last(), Some(&0b10));
         let last = [*new.last().unwrap()];
         assert!(Reader::new(&last).bool().is_err());
-    }
-
-    #[test]
-    fn container_spec_roundtrips_privileged_and_unmasked_proc_mount() {
-        for (privileged, unmasked_proc_mount) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
-            for (stdin, pid_target) in [
-                (false, None),
-                (true, None),
-                (false, Some(ContainerId::new("target-0").unwrap())),
-                (true, Some(ContainerId::new("target-0").unwrap())),
-            ] {
-                let s = ContainerSpec {
-                    id: ContainerId::new("ctr-1"),
-                    pod_uid: PodUid::new("pod-1"),
-                    name: "app".into(),
-                    argv: vec!["/bin/true".into()],
-                    stdin,
-                    pid_target,
-                    privileged,
-                    unmasked_proc_mount,
-                    ..ContainerSpec::default()
-                };
-                let req = Frame::Request {
-                    req_id: 9,
-                    req: Request::CreateContainer(Box::new(s)),
-                };
-                assert_eq!(rt(&req), req);
-            }
-        }
     }
 }

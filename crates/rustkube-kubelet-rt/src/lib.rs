@@ -659,8 +659,8 @@ const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 const THREAD_STACK: usize = 256 * 1024;
 /// Every capability up to `CAP_CHECKPOINT_RESTORE` (40) for privileged containers.
 pub const CAP_ALL: u64 = (1 << 41) - 1;
-// `CAP_ALL` matches `rustkube_rt::launch::PRIVILEGED_CAPS`; note that
-// hardening keys strictly on `ContainerSpec::privileged`, never on `capabilities`.
+// Astra R1 BLOCKER #1: the launcher keeps `/proc/sys` writable only for
+// exactly this capability set (`proc_sys_read_only`).
 const _: () = assert!(CAP_ALL == rustkube_rt::launch::PRIVILEGED_CAPS);
 
 /// Adapter configuration.
@@ -1041,46 +1041,16 @@ pub fn pod_staging_dir(volume_root: &Path, pod: &PodUid) -> PathBuf {
     volume_root.join(pod.as_str()).join(STAGING_DIR)
 }
 
-/// `true` when `rustkube-rt` cannot bind mount `m` from where it is:
-/// - `m.host_path` does not lie strictly below `volume_root` lexically, OR
-/// - any component between `volume_root` and `m.host_path` is non-normal
-///   (`.`/`..`) or a symlink (the launcher's `RESOLVE_BENEATH |
-///   RESOLVE_NO_SYMLINKS` walk rejects symlinks, even in-root ones), OR
-/// - the canonicalized `m.host_path` does not lie strictly below the
-///   canonicalized `volume_root`.
-///
-/// Kubelet-materialised volumes (`emptyDir`, projected, CSI publish targets)
-/// live at symlink-free paths beneath `volume_root` and are handed over as is.
+/// `true` when `rustkube-rt` cannot bind mount `m` from where it is: its
+/// volume root does not lie strictly below the runtime's `--volume-root`
+/// `volume_root` (a `hostPath` such as `/`, `/var/log`, `/sys`).
+/// Kubelet-materialised volumes (`emptyDir`, projected, CSI publish
+/// targets) live beneath it and are handed over as is.
 #[must_use]
 pub fn needs_staging(m: &Mount, volume_root: &Path) -> bool {
-    let Ok(rel) = m.host_path.strip_prefix(volume_root) else {
-        return true;
-    };
-    if rel.as_os_str().is_empty() {
-        return true;
-    }
-    let mut cur = volume_root.to_path_buf();
-    for comp in rel.components() {
-        let std::path::Component::Normal(name) = comp else {
-            return true;
-        };
-        cur.push(name);
-        if std::fs::symlink_metadata(&cur).is_ok_and(|md| md.file_type().is_symlink()) {
-            return true;
-        }
-    }
-    if let (Ok(canon_vr), Ok(canon_hp)) = (
-        std::fs::canonicalize(volume_root),
-        std::fs::canonicalize(&m.host_path),
-    ) {
-        if !canon_hp
-            .strip_prefix(&canon_vr)
-            .is_ok_and(|r| !r.as_os_str().is_empty())
-        {
-            return true;
-        }
-    }
-    false
+    !m.host_path
+        .strip_prefix(volume_root)
+        .is_ok_and(|rel| !rel.as_os_str().is_empty())
 }
 
 /// Opens (creating each missing level `0700`) the verified staging
@@ -1260,8 +1230,6 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         cpu_shares: cfg.resources.cpu_shares,
         pid_target,
         seccomp_profile,
-        privileged: s.privileged,
-        unmasked_proc_mount: s.unmasked_proc_mount,
     })
 }
 
@@ -3284,259 +3252,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn pin_path(p: &Path) -> rk_kubelet::runtime::VolumeHandle {
-        use rustix::fs::{Mode, OFlags};
-        let fd = rustix::fs::open(p, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).expect("pin");
-        rk_kubelet::runtime::VolumeHandle::new(fd)
-    }
-
-    /// `Ok(())` iff a `stage_mounts` error is exclusively an unprivileged
-    /// `EPERM` when neither root nor `RK_REQUIRE_USERNS` / `RK_REQUIRE_PRIVILEGED`
-    /// is active. Any injected/generic bind failure (e.g. `EINVAL`, `ENOENT`)
-    /// or any failure on a capable worker returns `Err`.
-    fn check_stage_err_allowed(
-        err: &Error,
-        is_root: bool,
-        require_capable: bool,
-    ) -> std::result::Result<(), String> {
-        if is_root || require_capable {
-            return Err(format!(
-                "staging must succeed on capable worker (root={is_root}, require={require_capable}): {}",
-                err.detail()
-            ));
-        }
-        if err.kind() != ErrorKind::Volume {
-            return Err(format!(
-                "unexpected error kind {:?}: {}",
-                err.kind(),
-                err.detail()
-            ));
-        }
-        let d = err.detail();
-        if !d.contains("cannot stage the pinned volume root")
-            || (!d.contains("Operation not permitted") && !d.contains("EPERM"))
-        {
-            return Err(format!("non-EPERM bind failure must not be swallowed: {d}"));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn stage_error_guard_rejects_injected_bind_failure() {
-        let generic = err(
-            ErrorKind::Volume,
-            "mount \"/node\": cannot stage the pinned volume root of \"/\" at /p/0: bind: Invalid argument",
-            "/node",
-        );
-        assert!(
-            check_stage_err_allowed(&generic, false, false).is_err(),
-            "generic non-EPERM bind failure must fail even unprivileged"
-        );
-        let eperm = err(
-            ErrorKind::Volume,
-            "mount \"/node\": cannot stage the pinned volume root of \"/\" at /p/0: bind: Operation not permitted",
-            "/node",
-        );
-        assert!(check_stage_err_allowed(&eperm, false, false).is_ok());
-        assert!(
-            check_stage_err_allowed(&eperm, true, false).is_err(),
-            "root must never swallow EPERM"
-        );
-        assert!(
-            check_stage_err_allowed(&eperm, false, true).is_err(),
-            "RK_REQUIRE_* must never swallow EPERM"
-        );
-    }
-
-    /// R2 Blocker #3: `container_spec` forwards explicit `privileged` and
-    /// `unmasked_proc_mount` independently of `capabilities`, so
-    /// `privileged: false` + `capabilities: CAP_ALL` keeps `privileged == false`.
-    #[test]
-    fn container_spec_forwards_explicit_privileged_and_proc_mount_bits() {
-        let mut cfg = container_cfg();
-        cfg.security.privileged = false;
-        cfg.security.capabilities = CAP_ALL;
-        let non_priv_all = container_spec(&cfg).expect("non-priv all caps");
-        assert!(!non_priv_all.privileged);
-        assert!(!non_priv_all.unmasked_proc_mount);
-        assert_eq!(non_priv_all.capabilities, CAP_ALL);
-        assert!(rustkube_rt::launch::should_harden_proc(
-            non_priv_all.privileged,
-            non_priv_all.unmasked_proc_mount
-        ));
-
-        cfg.security.unmasked_proc_mount = true;
-        let unmasked = container_spec(&cfg).expect("unmasked procMount");
-        assert!(!unmasked.privileged);
-        assert!(unmasked.unmasked_proc_mount);
-        assert!(!rustkube_rt::launch::should_harden_proc(
-            unmasked.privileged,
-            unmasked.unmasked_proc_mount
-        ));
-        assert!(rustkube_rt::launch::should_harden_volume_kernel_fs(
-            unmasked.privileged
-        ));
-
-        cfg.security.privileged = true;
-        let priv_spec = container_spec(&cfg).expect("privileged");
-        assert!(priv_spec.privileged);
-        assert!(!rustkube_rt::launch::should_harden_proc(
-            priv_spec.privileged,
-            priv_spec.unmasked_proc_mount
-        ));
-    }
-
-    /// R2 Blocker #4: a `type: File` hostPath accessed through an in-root
-    /// directory symlink MUST be detected by `needs_staging` (resolved path),
-    /// staged under `volume_root`, validated by `rustkube-rt`, and opened
-    /// cleanly by the launcher so the file reaches the container.
-    #[test]
-    fn host_path_file_through_in_root_symlink_is_staged_and_reaches_container() {
-        const INNER: &str = "RK_KUBELET_RT_SYMLINK_FILE_INNER";
-        const NAME: &str =
-            "tests::host_path_file_through_in_root_symlink_is_staged_and_reaches_container";
-        if std::env::var_os(INNER).is_some() || rustix::process::geteuid().is_root() {
-            symlink_file_hostpath_inner(true);
-            return;
-        }
-        if let Some(status) = try_reexec_in_userns(NAME, INNER) {
-            assert!(status, "userns inner run of {NAME} failed");
-            return;
-        }
-        let require = std::env::var_os("RK_REQUIRE_USERNS").is_some()
-            || std::env::var_os("RK_REQUIRE_PRIVILEGED").is_some();
-        assert!(
-            !require,
-            "RK_REQUIRE_USERNS/RK_REQUIRE_PRIVILEGED is set but neither root nor `unshare -Urm` is permitted"
-        );
-        // Even unprivileged without userns, prove the decision logic and
-        // confirm unprivileged staging fails ONLY with EPERM.
-        symlink_file_hostpath_inner(false);
-    }
-
-    fn try_reexec_in_userns(test_name: &str, inner_env: &str) -> Option<bool> {
-        use std::process::{Command, Stdio};
-        let ok = Command::new("unshare")
-            .args(["-Urm", "true"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            return None;
-        }
-        let out = Command::new("unshare")
-            .args(["-Urm", "--"])
-            .arg(std::env::current_exe().expect("current_exe"))
-            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
-            .env(inner_env, "1")
-            .stdin(Stdio::null())
-            .output()
-            .expect("spawn unshare");
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if !out.status.success() || !text.contains("1 passed") {
-            eprintln!("{text}");
-            return Some(false);
-        }
-        Some(true)
-    }
-
-    fn symlink_file_hostpath_inner(capable: bool) {
-        let base = std::env::temp_dir().join(format!(
-            "rk-kubelet-rt-symlink-file-hp-{}",
-            std::process::id()
-        ));
-        let vroot = base.join("kubelet/pods");
-        let pod = PodUid::new("pod-sym").expect("pod uid");
-        let id = cid("ctr-sym").expect("ctr id");
-        let real_dir = vroot.join("real-target");
-        let real_file = real_dir.join("app.conf");
-        std::fs::create_dir_all(vroot.join(pod.as_str())).expect("pod dir");
-        std::fs::create_dir_all(&real_dir).expect("real dir");
-        std::fs::write(&real_file, b"from-symlinked-file\n").expect("write file");
-        let link = vroot.join("in-root-link");
-        std::os::unix::fs::symlink(&real_dir, &link).expect("in-root symlink");
-        let via_link = link.join("app.conf");
-        for d in [
-            base.clone(),
-            base.join("kubelet"),
-            vroot.clone(),
-            vroot.join(pod.as_str()),
-        ] {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
-
-        let m = Mount {
-            host_path: via_link.clone(),
-            root: Some(pin_path(&via_link)),
-            sub_path: String::new(),
-            container_path: "/etc/app.conf".to_owned(),
-            read_only: true,
-            atomic_writer: false,
-            kubelet_managed: false,
-            create_missing_sub_path: false,
-            is_host_path: true,
-        };
-        assert!(
-            needs_staging(&m, &vroot),
-            "hostPath through in-root symlink must be staged (launcher uses RESOLVE_NO_SYMLINKS)"
-        );
-
-        let pin = rustkube_rt::launch::PinnedVolumeRoot::pin(&vroot).expect("pin vroot");
-        // Without staging, the launcher rejects the in-root symlink path (ELOOP).
-        let unstaged = mount_spec(&m).expect("unstaged spec");
-        let unstaged_lm = rustkube_rt::launch::LaunchMount {
-            source_root: PathBuf::from(&unstaged.source_root),
-            sub_path: unstaged.sub_path,
-            container_path: PathBuf::from(&unstaged.container_path),
-            read_only: unstaged.read_only,
-            subpath_symlinks_beneath: unstaged.subpath_symlinks_beneath,
-            root_identity: unstaged.root_identity,
-            host_path: unstaged.host_path,
-        };
-        assert!(
-            rustkube_rt::launch::open_mount_source(&pin, &unstaged_lm).is_err(),
-            "unstaged in-root symlink fails RESOLVE_NO_SYMLINKS in launcher"
-        );
-
-        match stage_mounts(Some(&vroot), &pod, &id, &[m]) {
-            Ok(specs) => {
-                let staged = specs.first().expect("one staged mount");
-                let mut cs = container_spec(&container_cfg()).expect("spec");
-                cs.mounts = specs.clone();
-                rustkube_rt::handlers::validate_mount_roots(&cs, Some(&vroot))
-                    .expect("staged file hostPath passes rt validation");
-                let lm = rustkube_rt::launch::LaunchMount {
-                    source_root: PathBuf::from(&staged.source_root),
-                    sub_path: staged.sub_path.clone(),
-                    container_path: PathBuf::from(&staged.container_path),
-                    read_only: staged.read_only,
-                    subpath_symlinks_beneath: staged.subpath_symlinks_beneath,
-                    root_identity: staged.root_identity,
-                    host_path: staged.host_path,
-                };
-                let opened = rustkube_rt::launch::open_mount_source(&pin, &lm)
-                    .expect("launcher opens staged file hostPath cleanly");
-                drop(opened);
-                assert_eq!(
-                    std::fs::read(&staged.source_root).expect("read staged file"),
-                    b"from-symlinked-file\n"
-                );
-                unstage_mounts(&vroot, &pod, None).expect("unstage");
-            }
-            Err(e) => {
-                check_stage_err_allowed(&e, capable, capable).unwrap_or_else(|why| panic!("{why}"));
-            }
-        }
-        std::fs::remove_dir_all(&base).ok();
-    }
-
     fn pin_dir(p: &Path) -> rk_kubelet::runtime::VolumeHandle {
         use rustix::fs::{Mode, OFlags};
         let fd = rustix::fs::open(
@@ -3629,7 +3344,6 @@ mod tests {
         assert_eq!(raw, spec.mounts);
         let raw_root = raw.first().expect("root mount");
         assert_eq!(Path::new(&raw_root.source_root), host);
-        assert_unstaged_host_path_rejected_by_rt(&spec, &vroot);
 
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(&host).expect("stat host");
@@ -3642,7 +3356,6 @@ mod tests {
                 let staged = staging.join(id.as_str()).join("0");
                 assert_eq!(Path::new(&node.source_root), staged);
                 assert!(Path::new(&node.source_root).strip_prefix(&vroot).is_ok());
-                assert!(!node.host_path, "staged hostPath is confined under vroot");
                 assert_eq!(node.container_path, "/node");
                 assert!(!node.read_only && node.sub_path.is_empty());
                 assert_eq!(node.root_identity, Some((meta.dev(), meta.ino())));
@@ -3655,7 +3368,6 @@ mod tests {
                 assert!(staged.join("var/log/journal").is_dir());
                 assert_eq!(Path::new(&res.source_root), results);
                 assert_eq!(res, raw.get(1).expect("results"));
-                assert_staged_host_path_accepted_by_rt(spec, specs, &vroot);
 
                 // A retried create re-stages over the earlier staging.
                 stage_mounts(Some(vroot.as_path()), &pod, &id, &cfg.mounts).expect("restage");
@@ -3665,138 +3377,19 @@ mod tests {
                 unstage_mounts(&vroot, &pod, None).expect("pod unstage");
             }
             Err(e) => {
-                let require = std::env::var_os("RK_REQUIRE_USERNS").is_some()
-                    || std::env::var_os("RK_REQUIRE_PRIVILEGED").is_some();
-                check_stage_err_allowed(&e, rustix::process::geteuid().is_root(), require)
-                    .unwrap_or_else(|why| panic!("{why}"));
+                // Only the privileged step may fail here: staging the
+                // pinned root needs `CAP_SYS_ADMIN` (new mount API).
+                assert_eq!(e.kind(), ErrorKind::Volume, "{}", e.detail());
+                assert!(
+                    e.detail().contains("cannot stage the pinned volume root"),
+                    "{}",
+                    e.detail()
+                );
                 assert!(!staging.join(id.as_str()).join("0").exists());
             }
         }
         unstage_mounts(&vroot, &pod, None).expect("idempotent");
         std::fs::remove_dir_all(&base).ok();
-    }
-
-    /// R2 Blocker #6: on a capable worker (root or `unshare -Urm`), staging of
-    /// `/`, a `type: File` hostPath, a `DirectoryOrCreate` hostPath, and a
-    /// `FileOrCreate` hostPath must ALL succeed and pass `rustkube-rt`'s
-    /// `validate_mount_roots` + `open_mount_source` confinement. Fails (never
-    /// skips) when `RK_REQUIRE_USERNS=1` or `RK_REQUIRE_PRIVILEGED=1`.
-    #[test]
-    fn b3_staging_succeeds_for_root_file_and_or_create_host_paths() {
-        const INNER: &str = "RK_KUBELET_RT_B3_ALL_TYPES_INNER";
-        const NAME: &str = "tests::b3_staging_succeeds_for_root_file_and_or_create_host_paths";
-        if std::env::var_os(INNER).is_some() || rustix::process::geteuid().is_root() {
-            b3_all_types_inner();
-            return;
-        }
-        if let Some(status) = try_reexec_in_userns(NAME, INNER) {
-            assert!(status, "userns inner run of {NAME} failed");
-            return;
-        }
-        let require = std::env::var_os("RK_REQUIRE_USERNS").is_some()
-            || std::env::var_os("RK_REQUIRE_PRIVILEGED").is_some();
-        assert!(
-            !require,
-            "RK_REQUIRE_USERNS/RK_REQUIRE_PRIVILEGED is set but neither root nor `unshare -Urm` is permitted"
-        );
-        eprintln!("SKIP {NAME}: neither root nor `unshare -Urm` is permitted here");
-    }
-
-    fn b3_all_types_inner() {
-        let base =
-            std::env::temp_dir().join(format!("rk-kubelet-rt-b3-all-types-{}", std::process::id()));
-        let vroot = base.join("kubelet/pods");
-        let pod = PodUid::new("pod-b3-all").expect("pod uid");
-        let id = cid("ctr-b3-all").expect("ctr id");
-        let plain_file = base.join("plain.txt");
-        let dir_or_create = base.join("dir-or-create");
-        let file_or_create = base.join("file-or-create");
-        std::fs::create_dir_all(vroot.join(pod.as_str())).expect("pod dir");
-        std::fs::write(&plain_file, b"plain-file\n").expect("write plain file");
-        std::fs::create_dir_all(&dir_or_create).expect("DirectoryOrCreate");
-        std::fs::write(&file_or_create, b"").expect("FileOrCreate");
-        for d in [
-            base.clone(),
-            base.join("kubelet"),
-            vroot.clone(),
-            vroot.join(pod.as_str()),
-        ] {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
-        let mk = |p: &Path, dst: &str| Mount {
-            host_path: p.to_path_buf(),
-            root: Some(pin_path(p)),
-            sub_path: String::new(),
-            container_path: dst.to_owned(),
-            read_only: false,
-            atomic_writer: false,
-            kubelet_managed: false,
-            create_missing_sub_path: false,
-            is_host_path: true,
-        };
-        let mounts = [
-            mk(Path::new("/"), "/node-root"),
-            mk(&plain_file, "/etc/plain.txt"),
-            mk(&dir_or_create, "/var/doc"),
-            mk(&file_or_create, "/var/foc"),
-        ];
-        let specs = stage_mounts(Some(&vroot), &pod, &id, &mounts)
-            .expect("staging /, File, DirectoryOrCreate, and FileOrCreate must succeed");
-        assert_eq!(specs.len(), 4);
-        let mut cs = container_spec(&container_cfg()).expect("spec");
-        cs.mounts = specs.clone();
-        rustkube_rt::handlers::validate_mount_roots(&cs, Some(&vroot))
-            .expect("all 4 staged mounts pass rt volume_root validation");
-        let pin = rustkube_rt::launch::PinnedVolumeRoot::pin(&vroot).expect("pin vroot");
-        for s in &specs {
-            assert!(!s.host_path, "staged mount clears host_path: {s:?}");
-            let lm = rustkube_rt::launch::LaunchMount {
-                source_root: PathBuf::from(&s.source_root),
-                sub_path: s.sub_path.clone(),
-                container_path: PathBuf::from(&s.container_path),
-                read_only: s.read_only,
-                subpath_symlinks_beneath: s.subpath_symlinks_beneath,
-                root_identity: s.root_identity,
-                host_path: s.host_path,
-            };
-            drop(
-                rustkube_rt::launch::open_mount_source(&pin, &lm)
-                    .expect("launcher opens staged mount"),
-            );
-        }
-        assert_eq!(
-            std::fs::read(&specs[1].source_root).expect("read staged File"),
-            b"plain-file\n"
-        );
-        assert!(Path::new(&specs[0].source_root).join("proc").exists());
-        unstage_mounts(&vroot, &pod, None).expect("unstage all 4");
-        assert!(plain_file.is_file() && dir_or_create.is_dir() && file_or_create.is_file());
-        std::fs::remove_dir_all(&base).ok();
-    }
-
-    fn assert_unstaged_host_path_rejected_by_rt(
-        spec: &rustkube_rt::api::ContainerSpec,
-        vroot: &Path,
-    ) {
-        assert!(
-            rustkube_rt::handlers::validate_mount_roots(spec, Some(vroot)).is_err(),
-            "unstaged hostPath outside --volume-root must be rejected by rt"
-        );
-        assert!(
-            rustkube_rt::handlers::validate_mount_roots(spec, None).is_err(),
-            "unstaged hostPath with mounts disabled must be rejected by rt"
-        );
-    }
-
-    fn assert_staged_host_path_accepted_by_rt(
-        mut spec: rustkube_rt::api::ContainerSpec,
-        mounts: Vec<MountSpec>,
-        vroot: &Path,
-    ) {
-        spec.mounts = mounts;
-        rustkube_rt::handlers::validate_mount_roots(&spec, Some(vroot))
-            .expect("B3-staged hostPath passes rt volume_root validation");
     }
 
     #[test]

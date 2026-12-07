@@ -377,8 +377,6 @@ pub fn launch_spec(
                 spec.seccomp_profile,
                 crate::api::SeccompProfile::RuntimeDefault
             ),
-        privileged: full && spec.privileged,
-        unmasked_proc_mount: full && spec.unmasked_proc_mount,
     }
 }
 
@@ -1325,8 +1323,7 @@ impl Rt {
         // about to RUN under before any launcher exists.
         self.persist_active_isolation(&id)?;
         // P1-1/P1-4: legacy path-only grants never launch, and every launch
-        // with mounts (including staged `hostPath` mounts) gets a dup of the
-        // retained `--volume-root` pin.
+        // with non-hostPath mounts gets a dup of the retained `--volume-root` pin.
         let vroot = if spec.mounts.is_empty() || self.cfg.isolation != Isolation::Full {
             None
         } else {
@@ -1340,12 +1337,15 @@ impl Rt {
                     crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION,
                 ));
             }
-            let pin = self.pinned_volume_root()?;
-            let fd = pin
-                .fd()
-                .try_clone_to_owned()
-                .map_err(|e| api_err(ErrorCode::Internal, format!("dup --volume-root pin: {e}")))?;
-            Some((fd, pin.ident()))
+            if spec.mounts.iter().any(|m| !m.host_path) {
+                let pin = self.pinned_volume_root()?;
+                let fd = pin.fd().try_clone_to_owned().map_err(|e| {
+                    api_err(ErrorCode::Internal, format!("dup --volume-root pin: {e}"))
+                })?;
+                Some((fd, pin.ident()))
+            } else {
+                None
+            }
         };
         let leaf = self.leaf_for(&pod, &id);
         if let Some(l) = &leaf {
