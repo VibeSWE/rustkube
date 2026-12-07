@@ -670,7 +670,7 @@ impl AdmissionPlugin for ConnectAdmission {
             "mutate:{}:{}:{kind}",
             attrs.gvr.resource, attrs.name
         ));
-        if attrs.name.contains("pathguard") {
+        if attrs.name.contains("pathguard") || attrs.name.contains("summary") {
             if let Some(
                 ConnectOptions::PodProxy(rk_api_core::PodProxyOptions { path, .. })
                 | ConnectOptions::ServiceProxy(rk_api_core::ServiceProxyOptions { path, .. })
@@ -763,6 +763,27 @@ impl AdmissionPlugin for ConnectAdmission {
                     attrs,
                     "DenyProxyPath",
                     &format!("proxy path {path:?} is not under /allowed/"),
+                ));
+            }
+        }
+        if attrs.name.contains("summary") {
+            let path = match obj.as_connect() {
+                Some(
+                    ConnectOptions::PodProxy(rk_api_core::PodProxyOptions { path, .. })
+                    | ConnectOptions::ServiceProxy(rk_api_core::ServiceProxyOptions { path, .. })
+                    | ConnectOptions::NodeProxy(rk_api_core::NodeProxyOptions { path, .. }),
+                ) => path.as_str(),
+                _ => "",
+            };
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("validate-path:{}:{path}", attrs.name));
+            if attrs.name.contains("denysummary") && path == "/reports/v1:summary" {
+                return Err(deny(
+                    attrs,
+                    "DenySummaryPath",
+                    &format!("proxy path {path:?} is denied"),
                 ));
             }
         }
@@ -6342,6 +6363,166 @@ async fn connect_admission_normalizes_percent_encoded_unreserved_proxy_paths() {
         vec![
             "validate-path:pathguard-norm:/secret/keys".to_owned(),
             "validate-path:pathguard-norm:/secret/keys".to_owned(),
+        ]
+    );
+}
+
+/// R8 #2: CONNECT admission evaluates the Go-decoded `URL.Path` (decoding
+/// `%3A` -> `:` and other percent-escapes, not only unreserved chars), while
+/// forwarding the backend wire bytes unchanged. Literal `/reports/v1:summary`
+/// and escaped `/reports/v1%3Asummary` produce the exact same admission object,
+/// and when a validator denies `/reports/v1:summary`, both return 403 and the
+/// backend request counter stays 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_admission_decodes_colon_escaped_proxy_path_like_go_url_path() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            let hits_bg = Arc::clone(&hits_bg);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                    let hits_bg = Arc::clone(&hits_bg);
+                    async move {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let raw_target = req.uri().path().to_owned();
+                        // Simulate a Go `net/http` backend routing on decoded `URL.Path`.
+                        let decoded = raw_target.replace("%3A", ":").replace("%3a", ":");
+                        let (status, body) = if decoded == "/reports/v1:summary" {
+                            (
+                                StatusCode::OK,
+                                json!({
+                                    "handler": "v1-summary",
+                                    "decoded": decoded,
+                                    "raw_target": raw_target,
+                                }),
+                            )
+                        } else {
+                            (StatusCode::NOT_FOUND, json!({"raw_target": raw_target}))
+                        };
+                        let mut resp = Response::new(Full::new(Bytes::from(
+                            serde_json::to_vec(&body).unwrap(),
+                        )));
+                        *resp.status_mut() = status;
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                drop(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(s), svc)
+                        .await,
+                );
+            });
+        }
+    });
+
+    let rig = Rig::start().await;
+    rig.add_pod_at(
+        "allow-summary",
+        Some(NODE),
+        &[("app", &[("http", port)])],
+        Ipv4Addr::LOCALHOST,
+    )
+    .await;
+    rig.add_pod_at(
+        "denysummary-pod",
+        Some(NODE),
+        &[("app", &[("http", port)])],
+        Ipv4Addr::LOCALHOST,
+    )
+    .await;
+
+    // 1. Allowed pod: literal and `%3A`-escaped GET produce identical admission
+    //    objects (`/reports/v1:summary`), both reach the handler, and the
+    //    escaped wire bytes forwarded to the backend stay unchanged.
+    rig.connects.lock().unwrap().clear();
+    let (c1, _, b1) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/allow-summary/proxy/reports/v1:summary",
+            &[],
+            b"",
+        )
+        .await;
+    let (c2, _, b2) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/allow-summary/proxy/reports/v1%3Asummary",
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(c1, StatusCode::OK, "{}", String::from_utf8_lossy(&b1));
+    assert_eq!(c2, StatusCode::OK, "{}", String::from_utf8_lossy(&b2));
+    let j1: Value = serde_json::from_slice(&b1).unwrap();
+    let j2: Value = serde_json::from_slice(&b2).unwrap();
+    assert_eq!(j1["handler"], "v1-summary");
+    assert_eq!(j2["handler"], "v1-summary");
+    assert_eq!(j1["raw_target"], "/reports/v1:summary");
+    assert_eq!(j2["raw_target"], "/reports/v1%3Asummary");
+    let seen_allow: Vec<String> = rig
+        .connects
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.starts_with("validate-path:allow-summary:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        seen_allow,
+        vec![
+            "validate-path:allow-summary:/reports/v1:summary".to_owned(),
+            "validate-path:allow-summary:/reports/v1:summary".to_owned(),
+        ]
+    );
+
+    // 2. Validator denying `/reports/v1:summary`: both literal and `%3A`-escaped
+    //    spellings produce the exact same admission object, both return 403,
+    //    and the backend request counter stays 0.
+    rig.connects.lock().unwrap().clear();
+    hits.store(0, Ordering::SeqCst);
+    let (d1, _, _) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/denysummary-pod/proxy/reports/v1:summary",
+            &[],
+            b"",
+        )
+        .await;
+    let (d2, _, _) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/denysummary-pod/proxy/reports/v1%3Asummary",
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(d1, StatusCode::FORBIDDEN);
+    assert_eq!(d2, StatusCode::FORBIDDEN);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "denied proxy requests must never reach the backend"
+    );
+    let seen_deny: Vec<String> = rig
+        .connects
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.starts_with("validate-path:denysummary-pod:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        seen_deny,
+        vec![
+            "validate-path:denysummary-pod:/reports/v1:summary".to_owned(),
+            "validate-path:denysummary-pod:/reports/v1:summary".to_owned(),
         ]
     );
 }

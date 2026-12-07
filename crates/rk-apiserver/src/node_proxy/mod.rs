@@ -169,7 +169,10 @@ enum Decoded {
     /// `*ProxyOptions`: the backend path (the URL rest after `…/proxy/`,
     /// without its leading `/`, like upstream's joined request parts).
     Proxy {
+        /// Canonical Go `URL.Path` (fully percent-decoded) seen by `CONNECT` admission.
         path: String,
+        /// Original raw wire suffix (`route.rest`) when admission did not mutate `path`.
+        raw_wire_path: Option<String>,
     },
 }
 
@@ -180,10 +183,12 @@ impl Decoded {
             ProxyKind::PodExec => Self::Stream(StreamOptions::parse(q, true)?),
             ProxyKind::PodAttach => Self::Stream(StreamOptions::parse(q, false)?),
             ProxyKind::PodPortForward => Self::PortForward(PortForwardOptions::parse(q)?),
-            // Canonical before admission: a validator approving
-            // `allowed/../secret` would otherwise admit `/secret`.
+            // Canonical Go `URL.Path` before admission: a validator approving
+            // `allowed/../secret` or denying `/reports/v1:summary` sees the
+            // exact fully percent-decoded path a Go backend routes on.
             ProxyKind::PodProxy | ProxyKind::ServiceProxy | ProxyKind::NodeProxy => Self::Proxy {
                 path: proxy_path(&route.rest)?,
+                raw_wire_path: Some(route.rest.clone()),
             },
         })
     }
@@ -195,19 +200,19 @@ impl Decoded {
             (ProxyKind::PodExec, Self::Stream(o)) => o.to_connect(true),
             (ProxyKind::PodAttach, Self::Stream(o)) => o.to_connect(false),
             (ProxyKind::PodPortForward, Self::PortForward(o)) => o.to_connect(),
-            (ProxyKind::PodProxy, Self::Proxy { path: p }) => {
+            (ProxyKind::PodProxy, Self::Proxy { path: p, .. }) => {
                 ConnectOptions::PodProxy(PodProxyOptions {
                     type_meta: options::type_meta("PodProxyOptions"),
                     path: p.clone(),
                 })
             }
-            (ProxyKind::ServiceProxy, Self::Proxy { path: p }) => {
+            (ProxyKind::ServiceProxy, Self::Proxy { path: p, .. }) => {
                 ConnectOptions::ServiceProxy(ServiceProxyOptions {
                     type_meta: options::type_meta("ServiceProxyOptions"),
                     path: p.clone(),
                 })
             }
-            (ProxyKind::NodeProxy, Self::Proxy { path: p }) => {
+            (ProxyKind::NodeProxy, Self::Proxy { path: p, .. }) => {
                 ConnectOptions::NodeProxy(NodeProxyOptions {
                     type_meta: options::type_meta("NodeProxyOptions"),
                     path: p.clone(),
@@ -218,7 +223,10 @@ impl Decoded {
     }
 
     /// The admitted (possibly mutated) options, re-validated.
-    fn from_connect(o: ConnectOptions) -> ApiResult<Self> {
+    fn from_connect(
+        o: ConnectOptions,
+        orig_proxy: Option<(String, Option<String>)>,
+    ) -> ApiResult<Self> {
         Ok(match o {
             o @ (ConnectOptions::PodExec(_) | ConnectOptions::PodAttach(_)) => {
                 Self::Stream(StreamOptions::from_connect(o)?)
@@ -228,29 +236,29 @@ impl Decoded {
             }
             ConnectOptions::PodProxy(PodProxyOptions { path, .. })
             | ConnectOptions::ServiceProxy(ServiceProxyOptions { path, .. })
-            | ConnectOptions::NodeProxy(NodeProxyOptions { path, .. }) => Self::Proxy {
-                path: proxy_path(&path)?,
-            },
+            | ConnectOptions::NodeProxy(NodeProxyOptions { path, .. }) => {
+                let canonical = proxy_decoded_path(&path)?;
+                let raw_wire_path = match orig_proxy {
+                    Some((orig_path, raw)) if orig_path == canonical => raw,
+                    _ => None,
+                };
+                Self::Proxy {
+                    path: canonical,
+                    raw_wire_path,
+                }
+            }
         })
     }
 }
 
-/// The canonical `*ProxyOptions.path` of a raw proxied suffix (`""`, `/…` or
-/// an admission-supplied `…`), matching upstream
-/// `k8s.io/apiserver/pkg/endpoints/handlers/get.go:150-163`:
+/// The canonical decoded `*ProxyOptions.path` of a raw proxied suffix (`""` or
+/// `/…`), matching upstream Go `URL.Path` + `handlers/get.go:150-163`:
 ///
 /// * Empty bare root (`…/proxy`) stays `""` so bare-root `301` redirection and
 ///   admission agree.
-/// * Non-empty subpaths preserve their leading `/` (`/reports/today`,
-///   `/reports/today/`, `/`), cleaned via [`headers::clean_path`] (dot segments
-///   resolved, empty segments collapsed, trailing slash kept).
-/// * Idempotent, so mutating admission, validating admission, and the backend
-///   request all see the exact same path.
-///
-/// A literal `?` / `#` (or any ASCII control character) is a `400`: a
-/// request path never carries one (they arrive percent-encoded), so only a
-/// mutating plugin can introduce it — and the backend request would parse
-/// it as a query / fragment that validators never saw as such.
+/// * Non-empty subpaths preserve their leading `/` (`/reports/v1:summary`,
+///   `/reports/today/`, `/`), fully percent-decoded in a single pass and dot-
+///   cleaned via [`headers::decode_admission_path`].
 fn proxy_path(raw: &str) -> ApiResult<String> {
     if raw
         .bytes()
@@ -263,7 +271,25 @@ fn proxy_path(raw: &str) -> ApiResult<String> {
     if raw.is_empty() {
         return Ok(String::new());
     }
-    headers::clean_path(&format!("/{raw}"))
+    headers::decode_admission_path(&format!("/{raw}"))
+}
+
+/// Re-canonicalizes an already-decoded `*ProxyOptions.path` (without double-
+/// decoding `%XX`), rejecting literal `?` / `#` / control characters that a
+/// mutating plugin could otherwise smuggle into the backend request.
+fn proxy_decoded_path(decoded: &str) -> ApiResult<String> {
+    if decoded
+        .bytes()
+        .any(|b| b == b'?' || b == b'#' || b.is_ascii_control())
+    {
+        return Err(ApiError::bad_request(
+            "invalid characters in proxy path (literal '?', '#' or a control character)",
+        ));
+    }
+    if decoded.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(headers::clean_decoded_path(&format!("/{decoded}")))
 }
 
 /// Re-canonicalizes admitted `*ProxyOptions` between mutating and
@@ -274,9 +300,19 @@ fn canonical_connect(o: &mut ConnectOptions) -> ApiResult<()> {
     | ConnectOptions::ServiceProxy(ServiceProxyOptions { path, .. })
     | ConnectOptions::NodeProxy(NodeProxyOptions { path, .. }) = o
     {
-        *path = proxy_path(path)?;
+        *path = proxy_decoded_path(path)?;
     }
     Ok(())
+}
+
+/// Computes the HTTP origin-form wire path forwarded to the backend: preserves
+/// the original cleaned wire bytes when admission did not mutate the path, or
+/// RFC-3986 encodes the mutated decoded path.
+fn backend_proxy_path(path: &str, raw_wire_path: Option<&str>) -> ApiResult<String> {
+    match raw_wire_path {
+        Some(raw) => headers::clean_path(&format!("/{raw}")),
+        None => Ok(headers::encode_wire_path(path)),
+    }
 }
 
 /// Internal header carrying the API-resolved Pod UID on upstream kubelet `/containerLogs`
@@ -471,13 +507,20 @@ impl NodeProxy {
                 route.id.as_str(),
                 route.kind.subresource(),
             );
+            let orig_proxy = match &opts {
+                Decoded::Proxy {
+                    path,
+                    raw_wire_path,
+                } => Some((path.clone(), raw_wire_path.clone())),
+                _ => None,
+            };
             // The admitted (possibly mutated) options drive everything that
             // follows: container selection, the kubelet path / query, the
             // channel set, the forwarded ports and the proxied path.
             let admitted =
                 Box::pin(p.admit_connect(def, target, connect, identity, canonical_connect))
                     .await?;
-            opts = Decoded::from_connect(admitted)?;
+            opts = Decoded::from_connect(admitted, orig_proxy)?;
         }
         let Some(loc) =
             Box::pin(self.locate(p, &route, &opts, &raw_query, upgrade.is_some())).await?
@@ -492,7 +535,7 @@ impl NodeProxy {
         if route.kind.is_streaming() && upgrade.is_none() {
             return Err(ApiError::bad_request("Upgrade request required"));
         }
-        let bare_root = matches!(&opts, Decoded::Proxy { path } if path.is_empty());
+        let bare_root = matches!(&opts, Decoded::Proxy { path, .. } if path.is_empty());
         if bare_root && upgrade.is_none() && (method == Method::GET || method == Method::HEAD) {
             let mut r = Response::new(ResBody::Empty);
             *r.status_mut() = StatusCode::MOVED_PERMANENTLY;
@@ -904,7 +947,13 @@ impl NodeProxy {
                 };
                 located_kubelet(k, path, &o.kubelet_query(), None)
             }
-            (ProxyKind::PodProxy, Decoded::Proxy { path }) => {
+            (
+                ProxyKind::PodProxy,
+                Decoded::Proxy {
+                    path,
+                    raw_wire_path,
+                },
+            ) => {
                 let pod = target::get_pod(p, ns, snp.name).await?;
                 target::guard_host_network(&pod, allow)?;
                 let (ip, port) = target::pod_proxy_target(&pod, snp.scheme, snp.port)?;
@@ -919,13 +968,19 @@ impl NodeProxy {
                 self.dialer.validate_proxyable(&up).await?;
                 located_backend(
                     up,
-                    headers::clean_path(&format!("/{path}"))?,
+                    backend_proxy_path(path, raw_wire_path.as_deref())?,
                     raw_query,
                     format!("/api/v1/namespaces/{ns}/pods/{}/proxy", route.id),
                     is_upgrade,
                 )
             }
-            (ProxyKind::ServiceProxy, Decoded::Proxy { path }) => {
+            (
+                ProxyKind::ServiceProxy,
+                Decoded::Proxy {
+                    path,
+                    raw_wire_path,
+                },
+            ) => {
                 let (ip, port) = target::service_target(p, ns, snp.name, snp.port, allow).await?;
                 let up = Upstream {
                     via: Via::Endpoint {
@@ -938,20 +993,26 @@ impl NodeProxy {
                 self.dialer.validate_proxyable(&up).await?;
                 located_backend(
                     up,
-                    headers::clean_path(&format!("/{path}"))?,
+                    backend_proxy_path(path, raw_wire_path.as_deref())?,
                     raw_query,
                     format!("/api/v1/namespaces/{ns}/services/{}/proxy", route.id),
                     is_upgrade,
                 )
             }
-            (ProxyKind::NodeProxy, Decoded::Proxy { path }) => {
+            (
+                ProxyKind::NodeProxy,
+                Decoded::Proxy {
+                    path,
+                    raw_wire_path,
+                },
+            ) => {
                 let k = self.kubelet_of(p, snp.name).await?;
                 let up = target::node_proxy_target(&k.node, (k.host, k.port), snp.scheme, snp.port);
                 // Upstream `node/strategy.go:274`: validate before bare-root `301`.
                 self.dialer.validate_proxyable(&up).await?;
                 located_backend(
                     up,
-                    headers::clean_path(&format!("/{path}"))?,
+                    backend_proxy_path(path, raw_wire_path.as_deref())?,
                     raw_query,
                     format!("/api/v1/nodes/{}/proxy", route.id),
                     is_upgrade,
@@ -1742,6 +1803,11 @@ mod tests {
         assert_eq!(proxy_path("/reports/today/").unwrap(), "/reports/today/");
         assert_eq!(proxy_path("reports/today").unwrap(), "/reports/today");
         assert_eq!(proxy_path("/allowed/../secret").unwrap(), "/secret");
+        assert_eq!(
+            proxy_path("/reports/v1%3Asummary").unwrap(),
+            "/reports/v1:summary"
+        );
+        assert_eq!(proxy_path("/a%2f..%2fb").unwrap(), "/b");
     }
 
     #[test]
