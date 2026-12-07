@@ -3631,6 +3631,7 @@ where
         controllers: CORE_CONTROLLERS
             .into_iter()
             .chain(crate::authz::REST_CONTROLLERS)
+            .chain([ControllerName::StorageVersionMigrator])
             .collect(),
         root_ca_pem: Some(root_ca_pem.to_owned()),
         request: RequestContext::new(controller_manager_identity())
@@ -3647,6 +3648,13 @@ where
             (
                 ControllerName::Namespace,
                 RequestContext::new(crate::authz::namespace_controller_identity())
+                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            ),
+            // KEP-4192 (GA, default-on upstream in v1.37): upstream's own
+            // `storage-version-migrator-controller` identity (V13 grant).
+            (
+                ControllerName::StorageVersionMigrator,
+                RequestContext::new(crate::authz::storage_version_migrator_controller_identity())
                     .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
             ),
         ],

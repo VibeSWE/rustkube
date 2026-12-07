@@ -188,7 +188,27 @@ impl<'a> WriteOpts<'a> {
             patch: false,
         }
     }
+
+    /// `true` for a write of the storage version migrator
+    /// ([`STORAGE_VERSION_MIGRATOR_USER`]): a storage migration rewrite that
+    /// must reach the store even when its decoded bytes equal the stored
+    /// ones. The store layer below the pipeline re-encrypts every put under
+    /// the CURRENT KMS write key (the pipeline only ever sees plaintext, so
+    /// a Secret still sealed under a rotated key compares equal), which is
+    /// exactly what the rewrite exists for (upstream `GuaranteedUpdate`
+    /// writes when the transformer reports the stored value `stale`).
+    #[must_use]
+    pub fn storage_rewrite(&self) -> bool {
+        self.identity.username == STORAGE_VERSION_MIGRATOR_USER
+    }
 }
+
+/// Username of upstream's storage version migrator
+/// (`system:controller:storage-version-migrator-controller`, KEP-4192).
+/// Its updates are never elided as byte-identical no-ops
+/// ([`WriteOpts::storage_rewrite`]).
+pub const STORAGE_VERSION_MIGRATOR_USER: &str =
+    "system:controller:storage-version-migrator-controller";
 
 /// Extra compare-only store preconditions committed atomically with ONE
 /// create of the object stored under [`Self::key`].
@@ -2685,6 +2705,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let migrating = entry_key != key;
         let noop = !migrating
             && self.cfg.elide_noop_updates
+            && !w.storage_rewrite()
             && value == entry.value
             && plan.ops.iter().all(|o| o.op.is_check());
         if w.dry_run || noop {

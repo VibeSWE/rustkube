@@ -70,6 +70,7 @@ pub mod types {
         CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment,
         VolumeAttributesClass,
     };
+    pub use rk_api_storagemigration::StorageVersionMigration;
 }
 
 use types::*;
@@ -7600,6 +7601,151 @@ api_kind!(DeviceTaintRule, rk_api_resource::DeviceTaintRuleList, DEVICETAINTRULE
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         validate_device_taint_rule_status_update(self, old)
+    }
+});
+
+// ---------------------------------------------------------------------------
+// storagemigration.k8s.io/v1
+// ---------------------------------------------------------------------------
+
+/// `storagemigration.MigrationRunning`.
+pub const SVM_CONDITION_RUNNING: &str = "Running";
+/// `storagemigration.MigrationSucceeded`.
+pub const SVM_CONDITION_SUCCEEDED: &str = "Succeeded";
+/// `storagemigration.MigrationFailed`.
+pub const SVM_CONDITION_FAILED: &str = "Failed";
+
+/// Upstream `isConditionTrue` of the storage version migration validation.
+fn svm_condition_true(svm: &StorageVersionMigration, type_: &str) -> bool {
+    svm.status
+        .conditions
+        .iter()
+        .any(|c| c.type_ == type_ && c.status == "True")
+}
+
+/// `ValidateStorageVersionMigration` (create): DNS-subdomain name and a
+/// required `spec.resource.resource` (`spec.resource.group` may be empty:
+/// the legacy core group).
+pub fn validate_storage_version_migration(svm: &StorageVersionMigration) -> ErrorList {
+    let mut errs = validate_object_meta(
+        &svm.metadata,
+        false,
+        name_is_dns_subdomain,
+        &FieldPath::new("metadata"),
+    );
+    if svm.spec.resource.resource.is_empty() {
+        errs.push(FieldError::required(
+            &FieldPath::new("spec").child("resource").child("resource"),
+            "resource is required",
+        ));
+    }
+    errs
+}
+
+/// `ValidateStorageVersionMigrationUpdate`: the create rules,
+/// `ValidateObjectMetaUpdate`, and an immutable `spec.resource` (the group
+/// and resource being migrated never change).
+pub fn validate_storage_version_migration_update(
+    new: &StorageVersionMigration,
+    old: &StorageVersionMigration,
+) -> ErrorList {
+    let mut errs = validate_storage_version_migration(new);
+    errs.append(validate_object_meta_update(
+        &new.metadata,
+        &old.metadata,
+        &FieldPath::new("metadata"),
+    ));
+    let path = FieldPath::new("spec").child("resource");
+    let (n, o) = (&new.spec.resource, &old.spec.resource);
+    if n.group != o.group {
+        errs.push(FieldError::invalid(
+            &path.child("group"),
+            n.group.as_str(),
+            "field is immutable",
+        ));
+    }
+    if n.resource != o.resource {
+        errs.push(FieldError::invalid(
+            &path.child("resource"),
+            n.resource.as_str(),
+            "field is immutable",
+        ));
+    }
+    errs
+}
+
+/// `ValidateStorageVersionMigrationStatusUpdate`: `ValidateObjectMetaUpdate`,
+/// a `status.resourceVersion` that never changes once set, at most one of
+/// `Succeeded` / `Failed` true, `Running` false once either is true, neither
+/// terminal condition ever reverted, and `metav1validation.ValidateConditions`.
+pub fn validate_storage_version_migration_status_update(
+    new: &StorageVersionMigration,
+    old: &StorageVersionMigration,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let status = FieldPath::new("status");
+    if !old.status.resource_version.is_empty()
+        && new.status.resource_version != old.status.resource_version
+    {
+        errs.push(FieldError::invalid(
+            &status.child("resourceVersion"),
+            new.status.resource_version.as_str(),
+            "field is immutable",
+        ));
+    }
+    let conditions = status.child("conditions");
+    let succeeded = svm_condition_true(new, SVM_CONDITION_SUCCEEDED);
+    let failed = svm_condition_true(new, SVM_CONDITION_FAILED);
+    let running = svm_condition_true(new, SVM_CONDITION_RUNNING);
+    if succeeded && failed {
+        errs.push(FieldError::invalid(
+            &conditions,
+            SVM_CONDITION_SUCCEEDED,
+            "Both success and failed conditions cannot be true at the same time",
+        ));
+    }
+    if running && (succeeded || failed) {
+        errs.push(FieldError::invalid(
+            &conditions,
+            SVM_CONDITION_RUNNING,
+            "Running condition cannot be true when success or failed conditions are true",
+        ));
+    }
+    if svm_condition_true(old, SVM_CONDITION_SUCCEEDED) && !succeeded {
+        errs.push(FieldError::invalid(
+            &conditions,
+            SVM_CONDITION_SUCCEEDED,
+            "Success condition cannot be set to false once it is true",
+        ));
+    }
+    if svm_condition_true(old, SVM_CONDITION_FAILED) && !failed {
+        errs.push(FieldError::invalid(
+            &conditions,
+            SVM_CONDITION_FAILED,
+            "Failed condition cannot be set to false once it is true",
+        ));
+    }
+    dra_conditions(&new.status.conditions, &conditions, &mut errs);
+    errs
+}
+
+// `storageversionmigration` strategy (KEP-4192): the status is reset on
+// create and kept on main updates; `/status` keeps `spec`. No printer
+// columns upstream (the default `Name` / `Created At` table).
+api_kind!(StorageVersionMigration, rk_api_storagemigration::StorageVersionMigrationList, STORAGEVERSIONMIGRATIONS {
+    validators!(
+        validate_storage_version_migration,
+        validate_storage_version_migration_update
+    );
+    default_table!();
+    status_kind!(reset);
+
+    /// `storageVersionMigrationStatusStrategy`: `spec` is reset.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        validate_storage_version_migration_status_update(self, old)
     }
 });
 

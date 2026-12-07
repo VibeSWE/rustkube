@@ -1,4 +1,4 @@
-//! Built-in resource registry (56 resources over 16 API groups).
+//! Built-in resource registry (57 resources over 17 API groups).
 //!
 //! One `'static` [`ResourceDef`] per served `group/version/resource`, carrying
 //! everything the request pipeline needs that is not typed behaviour: scope,
@@ -106,6 +106,8 @@ pub enum ResourceId {
     /// `autoscaling/v2` `horizontalpodautoscalers` (cohabits with, and is
     /// the storage version of, `autoscaling/v1`).
     HorizontalPodAutoscalersV2,
+    /// `storagemigration.k8s.io/v1` `storageversionmigrations` (KEP-4192).
+    StorageVersionMigrations,
     /// `apiextensions.k8s.io/v1` `customresourcedefinitions` (opt-in:
     /// served only by a pipeline built with CRDs enabled, never in
     /// [`ALL`]).
@@ -203,6 +205,7 @@ impl ResourceDef {
             ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
             ("apiregistration.k8s.io", _) => "apiregistration.k8s.io/v1",
             ("resource.k8s.io", _) => "resource.k8s.io/v1",
+            ("storagemigration.k8s.io", _) => "storagemigration.k8s.io/v1",
             _ => "",
         }
     }
@@ -753,8 +756,19 @@ def!(DEVICETAINTRULES, DeviceTaintRules, "resource.k8s.io", "v1", "devicetaintru
     prefix = "/registry/devicetaintrules/", sub = SUB_STATUS, gen = true, ret = false,
     cou = false, uu = false, ttl = 0, short = [], fields = []);
 
+// ---- storagemigration.k8s.io/v1 -------------------------------------------------
+// Upstream `pkg/registry/storagemigration/storageversionmigration` (KEP-4192,
+// GA in v1.37): cluster-scoped, a `/status` subresource that keeps `spec`,
+// no `metadata.generation` tracking, and `AllowUnconditionalUpdate() ==
+// false` (a PUT must carry `metadata.resourceVersion`).
+def!(STORAGEVERSIONMIGRATIONS, StorageVersionMigrations, "storagemigration.k8s.io", "v1",
+    "storageversionmigrations", "storageversionmigration", "StorageVersionMigration",
+    "StorageVersionMigrationList", ns = false, prefix = "/registry/storageversionmigrations/",
+    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = false, ttl = 0, short = [],
+    fields = []);
+
 /// Every registered resource in discovery order.
-pub static ALL: [&ResourceDef; 56] = [
+pub static ALL: [&ResourceDef; 57] = [
     &PODS,
     &SERVICES,
     &ENDPOINTS,
@@ -812,10 +826,11 @@ pub static ALL: [&ResourceDef; 56] = [
     &PRIORITYLEVELCONFIGURATIONS,
     &CRONJOBS,
     &HORIZONTALPODAUTOSCALERS_V2,
+    &STORAGEVERSIONMIGRATIONS,
 ];
 
 /// Served API groups (preferred version first), in discovery order.
-pub static GROUPS: [(&str, &str); 17] = [
+pub static GROUPS: [(&str, &str); 18] = [
     ("apps", "v1"),
     ("events.k8s.io", "v1"),
     ("autoscaling", "v2"),
@@ -832,6 +847,7 @@ pub static GROUPS: [(&str, &str); 17] = [
     ("storage.k8s.io", "v1"),
     ("node.k8s.io", "v1"),
     ("flowcontrol.apiserver.k8s.io", "v1"),
+    ("storagemigration.k8s.io", "v1"),
     ("", "v1"),
 ];
 
@@ -1146,6 +1162,10 @@ macro_rules! with_kind {
             }
             __Rid::HorizontalPodAutoscalersV2 => {
                 type $K = $crate::kind::types::HorizontalPodAutoscalerV2;
+                $body
+            }
+            __Rid::StorageVersionMigrations => {
+                type $K = $crate::kind::types::StorageVersionMigration;
                 $body
             }
             __Rid::CustomResourceDefinitions => {

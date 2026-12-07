@@ -24,6 +24,7 @@ use rk_api_meta::{ObjectMeta, PartialObjectMetadata, TypeMeta};
 use rk_api_policy::PodDisruptionBudget;
 use rk_api_resource::{DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, ResourceSlice};
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
+use rk_api_storagemigration::StorageVersionMigration;
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ResourceObject,
 };
@@ -335,6 +336,15 @@ api_kind!(
     "resource.k8s.io/v1",
     "DeviceTaintRule",
     "devicetaintrules",
+    false
+);
+api_kind!(
+    StorageVersionMigration,
+    "storagemigration.k8s.io",
+    "v1",
+    "storagemigration.k8s.io/v1",
+    "StorageVersionMigration",
+    "storageversionmigrations",
     false
 );
 

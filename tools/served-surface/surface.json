@@ -1963,8 +1963,5 @@
       "*": "rk-controllers-rest"
     }
   },
-  "missing": [
-    "storagemigration.k8s.io/v1/storageversionmigrations",
-    "storagemigration.k8s.io/v1/storageversionmigrations/status"
-  ]
+  "missing": []
 }

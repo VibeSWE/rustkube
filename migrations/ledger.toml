@@ -21,3 +21,4 @@
 10 = "v10-device-taint-eviction"
 11 = "v11-controllers-rest"
 12 = "v12-csr-autoapprove"
+13 = "v13-storage-version-migrator"

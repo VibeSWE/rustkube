@@ -48,6 +48,10 @@
 //! * **[`csr`] (agent join):** `certificates.k8s.io/v1` kubelet CSR
 //!   auto-approver (`nodeclient` / `selfnodeclient` policy) and cluster-CA
 //!   signer for `kube-apiserver-client-kubelet` / `kubelet-serving`.
+//! * **[`storageversionmigrator::StorageVersionMigrator`] (opt-in):**
+//!   `storagemigration.k8s.io/v1` `StorageVersionMigration`s: the resource's
+//!   current list `resourceVersion` is stamped, then `Succeeded` (or
+//!   `Failed` for a resource that is not served).
 //! * **[`manager::ControllerManager`]:** unified runner with shared
 //!   informers, optional fenced leader election, per-controller graceful
 //!   shutdown, and `--dry-run`.
@@ -91,6 +95,7 @@ pub mod serviceaccount;
 pub mod shadow;
 pub mod sink;
 pub mod storage;
+pub mod storageversionmigrator;
 pub mod template_hash;
 pub mod util;
 pub mod workloads;
@@ -124,4 +129,5 @@ pub use storage::{
     AttachDetachController, PersistentVolumeController, PvProtectionController,
     PvcProtectionController,
 };
+pub use storageversionmigrator::StorageVersionMigrator;
 pub use util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder, RecordedEvent};

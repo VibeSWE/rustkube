@@ -117,8 +117,8 @@ pub use node_proxy::{KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy,
 pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
     ApiPipeline, Clock, CommitObserver, CreatePreconditions, DeleteOutcome, ListParams,
-    PipelineConfig, Readiness, StorageCommit, SystemClock, UpdateMode, WriteOpts,
-    with_create_preconditions,
+    PipelineConfig, Readiness, STORAGE_VERSION_MIGRATOR_USER, StorageCommit, SystemClock,
+    UpdateMode, WriteOpts, with_create_preconditions,
 };
 pub use registry::{ResourceDef, ResourceId};
 pub use rest::{

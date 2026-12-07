@@ -78,6 +78,7 @@ pub static SERVED_GROUPS: [GroupTables; 21] = [
     // Opt-in `resource.k8s.io/v1` (`with_dynamic_resources`): the DRA CRUD
     // conformance specs patch every kind with a strategic merge patch.
     group_tables!(rk_api_resource::generated::resource_v1),
+    group_tables!(rk_api_storagemigration::generated::storagemigration_v1),
 ];
 
 /// Strategic-merge registry over [`SERVED_GROUPS`].

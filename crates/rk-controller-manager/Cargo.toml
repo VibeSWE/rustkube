@@ -23,6 +23,8 @@ rk-api-meta.workspace = true
 rk-api-policy.workspace = true
 rk-api-resource.workspace = true
 rk-api-storage.workspace = true
+# `storagemigration.k8s.io/v1` (the storage version migrator).
+rk-api-storagemigration.workspace = true
 rk-authn.workspace = true
 rk-client-api.workspace = true
 rk-controller-runtime.workspace = true
