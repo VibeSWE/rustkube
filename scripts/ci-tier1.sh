@@ -222,6 +222,10 @@ run_step "kubectl-top release stage syntax check" env PYTHONPYCACHEPREFIX="$py_c
 run_step "kubectl-top release unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-top/test_release_unit.py
 run_step "kubectl-top release unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-top/test_release_unit.py
 run_step "kubectl-top release unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-top/test_release_unit.py
+run_step "kubectl-debug syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-debug/test_kubectl_debug.py tools/kubectl-debug/test_unit.py
+run_step "kubectl-debug run.sh syntax check" bash -n tools/kubectl-debug/run.sh
+run_step "kubectl-debug unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-debug/test_unit.py
+run_step "kubectl-debug unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-debug/test_unit.py
 run_step "served-surface unit tests (fixture + comparison)" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/served-surface/test_unit.py
 run_step "served-surface syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/served-surface/test_served_surface.py tools/served-surface/record_upstream.py
 run_step "served-surface run.sh syntax check" bash -n tools/served-surface/run.sh
