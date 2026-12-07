@@ -1,0 +1,1042 @@
+#!/usr/bin/env python3
+"""Offline unit tests for tools/two-node-cluster (no cluster, no ssh, no root).
+
+    python3 -m unittest discover -s tools/two-node-cluster -p 'test_*.py' -v
+    python3 -O -m unittest discover -s tools/two-node-cluster -p 'test_*.py' -v
+
+The end-to-end driver tests run the real `main()` against a fake runner that
+decodes each node-side program (`python3 -I -` on stdin) and answers like the
+two nodes would, so check ordering, known-gap handling and teardown ordering
+are observed exactly as the harness performs them.
+"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import errno
+import io
+import ipaddress
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+
+import two_node_cluster as t  # noqa: E402
+
+A, B = "node-a.test", "node-b.test"
+BASE_ARGS = [
+    "--server-host", A,
+    "--agent-host", B,
+    "--server-bin-dir", "/opt/rk/bin",
+    "--agent-bin-dir", "/opt/rk/bin",
+    "--server-cni-bin-dir", "/opt/rk/cni",
+    "--agent-cni-bin-dir", "/opt/rk/cni",
+    "--run-id", "abcd1234",
+]
+
+
+def args(cmd: str = "run", *extra: str) -> list[str]:
+    return [cmd, *BASE_ARGS, *extra]
+
+
+def plan(**kw) -> t.Plan:
+    base = dict(
+        run_id="abcd1234",
+        server_host=A,
+        agent_host=B,
+        server_bin_dir="/opt/rk/bin",
+        agent_bin_dir="/opt/rk/bin",
+        server_cni_bin_dir="/opt/rk/cni",
+        agent_cni_bin_dir="/opt/rk/cni",
+        server_ip="192.0.2.10",
+        agent_ip="192.0.2.11",
+    )
+    base.update(kw)
+    return t.Plan(**base)
+
+
+def parse(argv: list[str]):
+    a = t.build_parser().parse_args(argv)
+    return a, t.plan_from_args(a)
+
+
+def errors(argv: list[str]) -> list[str]:
+    a, p = parse(argv)
+    return t.validate_args(a, p)
+
+
+def source_flags(path: Path, *, stop_at_tests: bool = True) -> set[str]:
+    text = path.read_text(encoding="utf-8")
+    if stop_at_tests and "#[cfg(test)]" in text:
+        text = text.split("#[cfg(test)]", 1)[0]
+    return set(re.findall(r'"(--[a-z0-9][a-z0-9-]*)"', text))
+
+
+def flags_of(argv: list[str]) -> list[str]:
+    return [a.split("=", 1)[0] for a in argv if a.startswith("--") and a != "--"]
+
+
+# --------------------------------------------------------------------------
+
+
+class CliValidation(unittest.TestCase):
+    def test_defaults_are_valid(self):
+        self.assertEqual(errors(args()), [])
+        self.assertEqual(errors(args("up")), [])
+        self.assertEqual(errors(args("plan")), [])
+
+    def test_required_flags(self):
+        for missing in ("--server-host", "--agent-host", "--server-bin-dir", "--agent-bin-dir", "--server-cni-bin-dir", "--agent-cni-bin-dir"):
+            argv = list(BASE_ARGS)
+            i = argv.index(missing)
+            del argv[i : i + 2]
+            with self.subTest(missing=missing), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                t.build_parser().parse_args(["run", *argv])
+
+    def test_teardown_needs_run_id_and_valid_hosts(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            t.build_parser().parse_args(["teardown", "--server-host", A, "--agent-host", B])
+        self.assertEqual(errors(["teardown", "--server-host", A, "--agent-host", B, "--run-id", "abcd1234"]), [])
+        self.assertTrue(errors(["teardown", "--server-host", A, "--agent-host", B, "--run-id", "ABCD"]))
+        self.assertTrue(errors(["teardown", "--server-host=-oProxyCommand=x", "--agent-host", B, "--run-id", "abcd1234"]))
+
+    def test_bad_run_id_hosts_and_paths(self):
+        self.assertTrue(any("run id" in e for e in errors([*args(), "--run-id", "Bad_ID"])))
+        self.assertTrue(errors(["run", *[x if x != B else A for x in BASE_ARGS]]))  # same node twice
+        self.assertTrue(any("host" in e for e in errors(["run", "--server-host=-oProxyCommand=sh", *BASE_ARGS[2:]])))
+        self.assertTrue(any("absolute" in e for e in errors(["run", *[x if x != "/opt/rk/cni" else "cni" for x in BASE_ARGS]])))
+
+    def test_local_hosts_allowed_together(self):
+        argv = ["run", *[("local" if x in (A, B) else x) for x in BASE_ARGS]]
+        self.assertEqual(errors(argv), [])
+
+    def test_port_collisions_rejected(self):
+        for flag, port in (("--api-port", "6443"), ("--api-port", "10250"), ("--kubelet-port", "10250"), ("--metrics-port", "10260"),
+                           ("--api-port", "29500"), ("--api-port", "31000"), ("--metrics-port", "40000"), ("--api-port", "80")):
+            with self.subTest(flag=flag, port=port):
+                self.assertTrue(errors(args("run", flag, port)), f"{flag} {port} accepted")
+        self.assertTrue(any("distinct" in e for e in errors(args("run", "--api-port", "17000", "--metrics-port", "17000"))))
+
+    def test_node_port_range(self):
+        self.assertTrue(any("overlaps K3s" in e for e in errors(args("run", "--node-port-range", "30000-30100"))))
+        self.assertTrue(errors(args("run", "--node-port-range", "500-600")))
+        self.assertTrue(errors(args("run", "--node-port-range", "29999-29000")))
+        self.assertTrue(errors(args("run", "--node-port-range", "x")))
+
+    def test_cidr_collisions_rejected(self):
+        cases = [
+            ("--cluster-cidr", "10.42.0.0/16"),  # K3s pods
+            ("--service-cidr", "10.43.0.0/16"),  # K3s services
+            ("--service-cidr", "10.96.0.0/12"),  # RustKube default (nightly)
+            ("--cluster-cidr", "10.244.0.0/16"),
+            ("--service-cidr", "10.247.0.0/16"),  # == cluster cidr
+            ("--agent-pod-cidr", "10.247.0.0/24"),  # == server pod cidr
+            ("--agent-pod-cidr", "10.200.1.0/24"),  # outside cluster cidr
+            ("--cluster-dns", "10.247.0.10"),
+            ("--cluster-dns", "10.248.0.0"),
+            ("--server-pod-cidr", "10.247.0.0/30"),
+            ("--cluster-cidr", "fd00::/64"),
+            ("--server-pod-cidr", "10.247.0.1/24"),  # host bits set
+        ]
+        for flag, val in cases:
+            with self.subTest(flag=flag, val=val):
+                self.assertTrue(errors(args("run", flag, val)), f"{flag} {val} accepted")
+        self.assertTrue(errors(args("run", "--k3s-cidrs", "10.247.0.0/16")))
+
+    def test_node_ips(self):
+        self.assertTrue(errors(args("run", "--server-ip", "10.247.0.5")))
+        self.assertTrue(errors(args("run", "--server-ip", "192.0.2.1", "--agent-ip", "192.0.2.1")))
+        self.assertTrue(errors(args("run", "--agent-ip", "fe80::1")))
+        self.assertEqual(errors(args("run", "--server-ip", "192.0.2.1", "--agent-ip", "192.0.2.2")), [])
+
+    def test_remote_base_rejections(self):
+        for base in ("/", "relative", "/var/lib/rancher/x", "/var/lib", "/tmp/rk", "/var/tmp/rk", "/var/lib/kubelet", "/var/lib/cni/x",
+                     "/etc/cni", "/run/k3s/x", "/var/lib/rustkube", "/var/lib/rk/../rancher", "/opt", "/var/lib/rk-two-node/"):
+            with self.subTest(base=base):
+                self.assertTrue(errors(args("run", "--remote-base", base)), base)
+        self.assertEqual(errors(args("run", "--remote-base", "/srv/rk2n")), [])
+
+    def test_hook_flags(self):
+        self.assertTrue(any("e2e-test" in e for e in errors(args("run", "--conformance-focus", "multinode"))))
+        self.assertEqual(errors(args("run", "--conformance-focus", "multinode", "--e2e-test", "/opt/e2e.test")), [])
+        self.assertTrue(errors(args("run", "--keep-alive-secs", "5")))
+        self.assertTrue(errors(args("up", "--keep-alive")))
+        self.assertEqual(errors(args("run", "--keep-alive", "--keep-alive-secs", "5", "--run-cmd", "true")), [])
+
+    def test_ssh_options_cannot_weaken_host_keys(self):
+        for o in ("StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null", "ProxyCommand=sh -c x", "LocalCommand=x"):
+            with self.subTest(o=o):
+                self.assertTrue(errors(args("run", "--ssh-option", o)))
+        self.assertEqual(errors(args("run", "--ssh-option", "ConnectTimeout=5")), [])
+
+    def test_image_validation(self):
+        self.assertEqual(t.plan_violations(plan(image="registry.k8s.io/e2e-test-images/busybox:1.36.1-1")), [])
+        for bad in ("Busybox", "busybox;rm", "busy box", ""):
+            self.assertTrue(t.plan_violations(plan(image=bad)), bad)
+
+    def test_multinode_focus_matches_exactly_the_two_specs(self):
+        rx = re.compile(t.multinode_focus())
+        for spec in t.MULTINODE_SPECS:
+            self.assertTrue(rx.search(spec), spec)
+        self.assertFalse(rx.search("[sig-apps] Daemon set should run and stop simple daemon [Conformance]"))
+        self.assertEqual(t.resolve_focus("multinode"), t.multinode_focus())
+        self.assertEqual(t.resolve_focus("Foo"), "Foo")
+        self.assertIsNone(t.resolve_focus(None))
+
+
+class FlagsMatchShippedBinaries(unittest.TestCase):
+    """Every flag the harness renders is parsed by today's binaries."""
+
+    def test_server_flags(self):
+        known = source_flags(REPO / "crates/rustkube-server-single/src/cli.rs")
+        used = set(flags_of(t.server_argv(plan(resolv_conf="/etc/resolv.conf"))))
+        self.assertTrue(used, "no flags rendered")
+        self.assertEqual(used - known, set())
+        for f in ("--enable-agent-join", "--bootstrap-token-file", "--advertise-host", "--kubelet-port", "--cni-conf-dir", "--pod-cidr", "--spawn-runtime"):
+            self.assertIn(f, used)
+
+    def test_agent_flags(self):
+        known = source_flags(REPO / "crates/rustkube/src/agent.rs")
+        for proxy in (True, False):
+            used = set(flags_of(t.agent_argv(plan(agent_proxy=proxy))))
+            self.assertEqual(used - known, set())
+        self.assertNotIn("--kubelet-port", known, "agent grew --kubelet-port: wire it in and drop the known gap")
+        self.assertNotIn("--spawn-runtime", flags_of(t.agent_argv(plan())))
+
+    def test_runtime_flags(self):
+        argv = t.rt_argv(plan())
+        sep = argv.index("--")
+        anchor_known = source_flags(REPO / "crates/rustkube-anchor/src/bin/rustkube-anchor.rs", stop_at_tests=False)
+        rt_known = source_flags(REPO / "crates/rustkube-rt/src/rt.rs")
+        self.assertEqual(set(flags_of(argv[:sep])) - anchor_known, set())
+        self.assertEqual(set(flags_of(argv[sep + 1 :])) - rt_known, set())
+        self.assertTrue(argv[sep + 1].endswith("/rustkube-rt"))
+
+    def test_server_single_has_no_agent_subcommand(self):
+        main_rs = (REPO / "crates/rustkube-server-single/src/cli.rs").read_text(encoding="utf-8")
+        self.assertNotIn('"agent" =>', main_rs, "rustkube-server-single grew `agent`: the harness uses `rustkube agent`")
+        self.assertEqual(t.agent_argv(plan())[:2], ["/opt/rk/bin/rustkube", "agent"])
+
+    def test_agent_advertised_kubelet_port_is_the_k3s_one(self):
+        cfg = (REPO / "crates/rk-kubelet/src/config.rs").read_text(encoding="utf-8")
+        m = re.search(r"pub const KUBELET_PORT: i32 = (\d+);", cfg)
+        self.assertIsNotNone(m)
+        self.assertEqual(int(m.group(1)), t.AGENT_ADVERTISED_KUBELET_PORT)
+        self.assertIn(t.AGENT_ADVERTISED_KUBELET_PORT, t.K3S_TCP_PORTS)
+
+    def test_proxy_table_name_matches_rk_proxy(self):
+        src = (REPO / "crates/rk-proxy-nft/src/transaction.rs").read_text(encoding="utf-8")
+        self.assertIn(f'pub const RUSTKUBE_TABLE: &str = "{t.PROXY_TABLE[1]}";', src)
+
+
+class Rendering(unittest.TestCase):
+    def setUp(self):
+        self.p = plan()
+
+    def test_server_argv_values(self):
+        argv = t.server_argv(self.p)
+        kv = dict(zip(argv[2:], argv[3:]))
+        self.assertEqual(argv[:4], ["/opt/rk/bin/rustkube-server-single", "server", "--single-node", "--spawn-runtime"])
+        self.assertEqual(kv["--bind-addr"], "192.0.2.10:16443")
+        self.assertEqual(kv["--advertise-host"], "192.0.2.10")
+        self.assertEqual(kv["--metrics-bind-addr"], "127.0.0.1:16260")
+        self.assertEqual(kv["--kubelet-port"], "20250")
+        self.assertEqual(kv["--pod-cidr"], "10.247.0.0/24")
+        self.assertEqual(kv["--service-cidr"], "10.248.0.0/16")
+        self.assertEqual(kv["--service-node-port-range"], "29000-29999")
+        self.assertEqual(kv["--rt-cgroup-parent"], "/sys/fs/cgroup/rk2n-abcd1234-server")
+        self.assertTrue(kv["--runtime-socket"].endswith("/rt/rt.sock"))
+        self.assertNotIn("--bootstrap-token", argv, "token must never be on argv")
+        for path_flag in ("--data-dir", "--runtime-socket", "--cni-conf-dir", "--bootstrap-token-file"):
+            self.assertTrue(kv[path_flag].startswith(self.p.workdir("server") + "/"), path_flag)
+
+    def test_agent_and_rt_argv(self):
+        argv = t.agent_argv(self.p)
+        kv = dict(zip(argv[2:], argv[3:]))
+        self.assertEqual(kv["--node-ip"], "192.0.2.11")
+        self.assertEqual(kv["--pod-cidr"], "10.247.1.0/24")
+        self.assertNotIn("--bootstrap-token", argv)
+        for f in ("--bootstrap-kubeconfig", "--data-dir", "--runtime-socket", "--cni-conf-dir"):
+            self.assertTrue(kv[f].startswith(self.p.workdir("agent") + "/"), f)
+        self.assertIn("--enable-proxy", argv)
+        self.assertIn("--disable-proxy", t.agent_argv(plan(agent_proxy=False)))
+        rt = t.rt_argv(self.p)
+        rkv = dict(zip(rt, rt[1:]))
+        self.assertEqual(rkv["--socket"], "rk2n-abcd1234-agent")
+        self.assertEqual(rkv["--anchor"], "rk2n-abcd1234-agent")
+        self.assertEqual(rkv["--run-dir"] + "/rt.sock", kv["--runtime-socket"])
+        self.assertEqual(rkv["--volume-root"], rkv["--allow-host-path"] + "/pods")
+        self.assertEqual(rkv["--cgroup-parent"], "/sys/fs/cgroup/rk2n-abcd1234-agent")
+        self.assertEqual(rkv["--allow-host-path"], kv["--data-dir"] + "/kubelet")
+
+    def test_unknown_ip_refused(self):
+        with self.assertRaises(t.HarnessError):
+            t.server_argv(plan(server_ip=None))
+        with self.assertRaises(t.HarnessError):
+            t.agent_argv(plan(agent_ip=None))
+
+    def test_cni_conflist_is_private_and_bridgeless(self):
+        for role in t.ROLES:
+            c = t.cni_conflist(self.p.pod_cidr(role), self.p.paths(role)["cni_ipam_dir"])
+            types = [pl["type"] for pl in c["plugins"]]
+            self.assertEqual(types, ["ptp", "loopback"])
+            self.assertNotIn("bridge", types)
+            self.assertNotIn("portmap", types)
+            self.assertNotIn(c["name"], ("cbr0", "k8s-pod-network", "flannel"))
+            ptp = c["plugins"][0]
+            self.assertIs(ptp["ipMasq"], False)
+            self.assertTrue(ptp["ipam"]["dataDir"].startswith(self.p.workdir(role) + "/"))
+            net = ipaddress.ip_network(ptp["ipam"]["ranges"][0][0]["subnet"])
+            self.assertEqual(str(net), self.p.pod_cidr(role))
+            self.assertIn(ipaddress.ip_address(ptp["ipam"]["ranges"][0][0]["gateway"]), net)
+
+    def test_bootstrap_kubeconfig(self):
+        kc = t.bootstrap_kubeconfig("https://192.0.2.10:16443", b"PEM", "abcdef.0123456789abcdef", "rk2n-x-wk")
+        self.assertIn('server: "https://192.0.2.10:16443"', kc)
+        self.assertIn('token: "abcdef.0123456789abcdef"', kc)
+        self.assertIn("certificate-authority-data: UEVN", kc)
+        self.assertIn("current-context: rk2n", kc)
+
+    def test_tokens_and_run_ids(self):
+        for _ in range(50):
+            self.assertRegex(t.new_bootstrap_token(), r"^[a-z0-9]{6}\.[a-z0-9]{16}$")
+            self.assertRegex(t.new_run_id(), t.RUN_ID_RE)
+
+    def test_systemd_run_argv(self):
+        argv = t.systemd_run_argv("rk2n-abcd1234-agent-rt.service", ["/bin/x", "a b"], "/w/l.log", "/w", "desc")
+        self.assertEqual(argv[0], "systemd-run")
+        self.assertIn("--collect", argv)
+        self.assertIn("--property=KillMode=control-group", argv)
+        self.assertEqual(argv[argv.index("--") + 1 :], ["/bin/x", "a b"])
+        with self.assertRaises(t.HarnessError):
+            t.systemd_run_argv("k3s.service", ["/bin/x"], "/w/l", "/w", "d")
+
+    def test_routes_tagged(self):
+        self.assertEqual(t.route_add_argv("10.247.1.0/24", "192.0.2.11", "eth0")[-2:], ["proto", "247"])
+        self.assertEqual(t.route_del_argv("10.247.1.0/24"), ["ip", "route", "del", "10.247.1.0/24", "proto", "247"])
+
+    def test_names_and_paths_are_run_scoped(self):
+        p = self.p
+        for role in t.ROLES:
+            for k, v in p.paths(role).items():
+                self.assertTrue(v.startswith(p.workdir(role) + "/") or v == p.workdir(role), (role, k, v))
+                for fp in t.FOREIGN_PATHS:
+                    self.assertFalse(t.is_within(v, fp), (role, k, v, fp))
+            for u in p.units(role):
+                self.assertTrue(u.startswith(f"rk2n-abcd1234-{role}-") and u.endswith(".service"))
+            self.assertTrue(p.cgroup(role).startswith("/sys/fs/cgroup/rk2n-abcd1234-"))
+        self.assertNotEqual(p.node_name("server"), p.node_name("agent"))
+        self.assertNotEqual(p.workdir("server"), p.workdir("agent"))
+        self.assertEqual(p.units("agent"), ["rk2n-abcd1234-agent-agent.service", "rk2n-abcd1234-agent-rt.service"])
+
+    def test_hooks(self):
+        argv = t.run_cmd_argv(self.p, "kubectl get nodes")
+        self.assertEqual(argv[:2], ["env", "-i"])
+        self.assertEqual(argv[-3:], ["bash", "-c", "kubectl get nodes"])
+        env = dict(a.split("=", 1) for a in argv[2:-3])
+        self.assertEqual(env["KUBECONFIG"], self.p.paths("server")["admin_kubeconfig"])
+        self.assertEqual(env["RK2N_AGENT_NODE"], "rk2n-abcd1234-wk")
+        c = t.conformance_argv(plan(e2e_test="/opt/e2e.test"), t.multinode_focus())
+        self.assertIn("/opt/e2e.test", c)
+        self.assertIn("--provider=skeleton", c)
+        self.assertIn(f"--ginkgo.focus={t.multinode_focus()}", c)
+        with self.assertRaises(t.HarnessError):
+            t.conformance_argv(self.p, "x")
+
+    def test_plan_subcommand_offline(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = t.main(args("plan", "--conformance-focus", "multinode", "--e2e-test", "/opt/e2e.test", "--run-cmd", "true"))
+        self.assertEqual(rc, 0)
+        doc = json.loads(out.getvalue())
+        self.assertEqual(doc["run_id"], "abcd1234")
+        self.assertIn("<server-ip>:16443", " ".join(doc["server_argv"]))
+        self.assertNotIn(A, out.getvalue())
+        self.assertNotIn(B, out.getvalue())
+
+
+class SshAndRemoteProgram(unittest.TestCase):
+    def test_ssh_argv(self):
+        argv = t.ssh_argv(A, ["-o", "ConnectTimeout=5"], ["sudo", "-n", "python3", "-I", "-"])
+        self.assertEqual(argv[0], "ssh")
+        self.assertIn("BatchMode=yes", argv)
+        self.assertFalse(any("StrictHostKeyChecking" in a for a in argv))
+        self.assertEqual(argv[-3:-1], [A, "--"])
+        self.assertEqual(shlex.split(argv[-1]), ["sudo", "-n", "python3", "-I", "-"])
+        with self.assertRaises(t.HarnessError):
+            t.ssh_argv("-oProxyCommand=x", [], ["true"])
+
+    def test_remote_quoting_round_trips(self):
+        nasty = ["env", "-i", "A=1", "bash", "-c", "echo 'x y' \"$HOME\"; rm -rf / # not run"]
+        argv = t.host_argv(A, [], nasty)
+        self.assertEqual(shlex.split(argv[-1]), ["sudo", "-n", *nasty])
+
+    def test_local_host(self):
+        self.assertEqual(t.host_argv("local", [], ["python3", "-I", "-"]), ["sudo", "-n", "python3", "-I", "-"])
+        self.assertEqual(t.host_argv("local", [], ["true"], sudo=False), ["true"])
+
+    def test_parse_result(self):
+        self.assertEqual(t.parse_result('noise\nRK2N-RESULT {"ok": true, "result": 1}\n'), {"ok": True, "result": 1})
+        self.assertIsNone(t.parse_result("RK2N-RESULT {bad"))
+        self.assertIsNone(t.parse_result("nothing"))
+
+    def test_remote_program_executes_under_python_isolated(self):
+        """The real program text (this file + trailer) under `python3 -I -`:
+        the CLI main must NOT run, the op must, and secrets stay off argv."""
+        src = (HERE / "two_node_cluster.py").read_text(encoding="utf-8")
+        payload = {"plan": plan().to_dict(), "token": "abcdef.0123456789abcdef"}
+        prog = t.remote_program(src, "no-such-op", payload)
+        r = subprocess.run([sys.executable, "-I", "-"], input=prog, capture_output=True, text=True, timeout=60)
+        res = t.parse_result(r.stdout)
+        self.assertIsNotNone(res, r.stderr)
+        self.assertFalse(res["ok"])
+        self.assertIn("unknown op", res["error"])
+        self.assertEqual(r.returncode, 1)
+        prog = t.remote_program(src, "facts", {"plan": plan().to_dict(), "role": "server"})
+        r = subprocess.run([sys.executable, "-I", "-"], input=prog, capture_output=True, text=True, timeout=60)
+        res = t.parse_result(r.stdout)
+        self.assertIsNotNone(res, r.stderr)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["result"]["role"], "server")
+
+
+class NodeParsers(unittest.TestCase):
+    TCP = (
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 00000000:192B 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1\n"  # 6443 LISTEN
+        "   1: 0100007F:280A 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2\n"  # 10250 LISTEN
+        "   2: 0100007F:4E20 0100007F:9C40 01 00000000:00000000 00:00000000 00000000     0        0 3\n"  # 20000 ESTABLISHED
+    )
+
+    def test_listening_ports(self):
+        self.assertEqual(t.listening_tcp_ports(self.TCP), {6443, 10250})
+        self.assertEqual(t.listening_tcp_ports("header\ngarbage line\n"), set())
+        self.assertEqual(t.bound_udp_ports("h\n   0: 00000000:2118 00000000:0000 07 0 0 0\n"), {8472})
+
+    def test_overlapping_routes(self):
+        routes = [
+            {"dst": "default", "gateway": "192.0.2.1", "dev": "eth0"},
+            {"dst": "10.42.0.0/24", "dev": "cni0", "protocol": "kernel"},
+            {"dst": "10.42.1.0/24", "dev": "flannel.1", "gateway": "10.42.1.0"},
+            {"dst": "10.247.1.0/24", "dev": "eth0", "protocol": "247"},
+            {"dst": "10.248.3.4", "dev": "lo", "type": "local", "table": "local"},
+            {"dst": "fd00::/64", "dev": "eth0"},
+            "junk",
+        ]
+        hits = t.overlapping_routes(routes, ["10.247.0.0/16", "10.248.0.0/16"])
+        self.assertEqual(len(hits), 2)
+        self.assertTrue(hits[0].startswith("10.247.1.0/24"))
+        self.assertEqual(t.overlapping_routes(routes, ["10.250.0.0/16"]), [])
+        self.assertEqual(t.overlapping_routes("not a list", ["10.0.0.0/8"]), [])
+
+    def test_addrs(self):
+        addrs = [
+            {"ifname": "lo", "addr_info": [{"family": "inet", "local": "127.0.0.1", "prefixlen": 8, "scope": "host"}]},
+            {"ifname": "eth0", "addr_info": [{"family": "inet6", "local": "fe80::1", "prefixlen": 64}, {"family": "inet", "local": "192.0.2.10", "prefixlen": 24, "scope": "global"}]},
+            {"ifname": "cni0", "addr_info": [{"family": "inet", "local": "10.42.0.1", "prefixlen": 24, "scope": "global"}]},
+        ]
+        self.assertEqual(t.iface_ipv4(addrs, "eth0"), "192.0.2.10")
+        self.assertIsNone(t.iface_ipv4(addrs, "eth1"))
+        self.assertEqual(t.overlapping_addrs(addrs, ["10.247.0.0/16"]), [])
+        self.assertEqual(t.overlapping_addrs(addrs, ["10.42.0.0/16"]), ["cni0: 10.42.0.1/24"])
+
+    def test_route_is_direct(self):
+        self.assertEqual(t.route_is_direct([{"dst": "192.0.2.11", "dev": "eth0", "prefsrc": "192.0.2.10"}], "eth0")[0], True)
+        ok, why = t.route_is_direct([{"dst": "198.51.100.7", "gateway": "192.0.2.1", "dev": "eth0"}], "eth0")
+        self.assertFalse(ok)
+        self.assertIn("gateway", why)
+        self.assertFalse(t.route_is_direct([{"dst": "198.18.0.2", "dev": "tailscale0"}], "eth0")[0])
+        self.assertFalse(t.route_is_direct([], "eth0")[0])
+
+    def test_proxy_table_and_route_ownership(self):
+        self.assertTrue(t.proxy_table_listed("table ip filter\ntable inet rustkube_proxy\n"))
+        self.assertFalse(t.proxy_table_listed("table inet rustkube_proxy_x\ntable ip nat\n"))
+        self.assertTrue(t.our_route_present([{"dst": "10.247.1.0/24", "protocol": "247"}], "10.247.1.0/24"))
+        self.assertTrue(t.our_route_present([{"dst": "10.247.1.0/24", "protocol": 247}], "10.247.1.0/24"))
+        self.assertFalse(t.our_route_present([{"dst": "10.247.1.0/24", "protocol": "boot"}], "10.247.1.0/24"))
+        self.assertFalse(t.our_route_present([{"dst": "10.247.2.0/24", "protocol": "247"}], "10.247.1.0/24"))
+
+    def test_safe_dir_chain(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = t.safe_dir_chain(d)  # owned by the test user (or root in CI): never by uid 0 AND 0755 chain under /tmp
+            self.assertIsNotNone(bad)
+
+
+class Invariants(unittest.TestCase):
+    def test_default_plan_clean(self):
+        self.assertEqual(t.plan_violations(plan()), [])
+
+    def test_defaults_avoid_k3s_and_rustkube(self):
+        p = plan()
+        for port in (p.api_port, p.metrics_port, p.kubelet_port):
+            self.assertNotIn(port, t.K3S_TCP_PORTS)
+            self.assertNotIn(port, t.RUSTKUBE_DEFAULT_TCP_PORTS)
+        mine = [ipaddress.ip_network(c) for c in (p.cluster_cidr, p.service_cidr)]
+        for other in (*t.K3S_DEFAULT_CIDRS, *t.RUSTKUBE_DEFAULT_CIDRS):
+            for m in mine:
+                self.assertFalse(m.overlaps(ipaddress.ip_network(other)), (m, other))
+        self.assertFalse(t.ranges_overlap(t.parse_port_range(p.node_port_range), t.parse_port_range(p.k3s_node_port_range)))
+
+    def test_coexistence_matrix_covers_every_shared_resource(self):
+        rows = {r[0]: r for r in t.COEXISTENCE}
+        for need in ("api-port", "kubelet-port", "metrics-healthz", "netfilter", "cni-conf-dir", "cni-plugins", "cni-ipam-state",
+                     "pod-cidr", "routes", "runtime", "kubelet-state", "cgroups", "sysctls", "node-ports", "mounts", "netns"):
+            self.assertIn(need, rows)
+        gaps = [r for r in t.COEXISTENCE if r[3].startswith("gap")]
+        self.assertEqual([g[0] for g in gaps], ["kubelet-port"])
+        for r in t.COEXISTENCE:
+            self.assertEqual(len(r), 4)
+            self.assertTrue(all(isinstance(x, str) and x for x in r))
+
+
+class Mounts(unittest.TestCase):
+    @staticmethod
+    def mi(*points: str) -> bytes:
+        return b"".join(f"{i} 1 0:1 / {p} rw - tmpfs tmpfs rw\n".encode() for i, p in enumerate(points, 30))
+
+    def test_strictly_under_order_and_siblings(self):
+        raw = self.mi("/w/rk2n-x", "/w/rk2n-x/a", "/w/rk2n-x/a/b", "/w/rk2n-x2/c", "/w/rk2n-x/a", "/other", "/w/rk2n-x/a/../e")
+        self.assertEqual(t.mounts_strictly_under(b"/w/rk2n-x", raw), [b"/w/rk2n-x/a/b", b"/w/rk2n-x/a", b"/w/rk2n-x/a"])
+        self.assertEqual(t.mounts_strictly_under(b"/", raw), [])
+        self.assertEqual(t.mounts_strictly_under(b"/w/rk2n-x/", raw), [])
+        self.assertEqual(t.mounts_strictly_under(b"rel", raw), [])
+
+    def test_octal_escapes(self):
+        raw = self.mi("/w/rk2n-x/with\\040space")
+        self.assertEqual(t.mounts_strictly_under(b"/w/rk2n-x", raw), [b"/w/rk2n-x/with space"])
+
+    def test_detach_deepest_first_never_outside_never_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.realpath(d) + "/rk2n-abcd1234-agent"
+            os.makedirs(f"{root}/a/b")
+            os.makedirs(f"{root}/real")
+            os.symlink(f"{root}/real", f"{root}/link")
+            mounted = [root + "/a", root + "/a/b", root + "/link/x", d + "/rk2n-abcd1234-agent-sibling/x", "/etc"]
+            calls: list[bytes] = []
+
+            def mountinfo():
+                return self.mi(*mounted)
+
+            def umount(p: bytes) -> int:
+                calls.append(p)
+                mounted.remove(os.fsdecode(p))
+                return 0
+
+            clear, warns = t.detach_mounts_under(root, mountinfo=mountinfo, umount=umount)
+            self.assertEqual(calls, [os.fsencode(root + "/a/b"), os.fsencode(root + "/a")])
+            self.assertFalse(clear)  # the symlinked one is refused and remains
+            self.assertTrue(any("symlink" in w for w in warns))
+            self.assertIn("/etc", mounted)
+
+    def test_detach_fail_safe(self):
+        self.assertEqual(t.detach_mounts_under("/w/x", mountinfo=lambda: None)[0], False)
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.realpath(d)
+            os.makedirs(root + "/m")
+            ok, warns = t.detach_mounts_under(root, mountinfo=lambda: self.mi(root + "/m"), umount=lambda p: errno.EPERM)
+            self.assertFalse(ok)
+            self.assertTrue(any("Operation not permitted" in w for w in warns))
+            calls = []
+            seq = [self.mi(root + "/m"), b""]
+            ok, _ = t.detach_mounts_under(root, mountinfo=lambda: seq.pop(0) if seq else b"", umount=lambda p: calls.append(p) or errno.EINVAL)
+            self.assertTrue(ok)
+
+
+class Teardown(unittest.TestCase):
+    def test_step_order(self):
+        a = t.teardown_steps("agent")
+        s = t.teardown_steps("server")
+        self.assertEqual(a[:2], ["stop:agent", "stop:rt"])  # kubelet before its runtime
+        self.assertEqual(s[0], "stop:server")
+        for steps in (a, s):
+            self.assertLess(steps.index("kill-cgroup"), steps.index("mounts"))
+            self.assertLess(steps.index("mounts"), steps.index("workdir"))
+            self.assertEqual(steps[-1], "verify")
+            self.assertTrue(all(st.startswith("stop:") for st in steps[: steps.index("kill-cgroup")]))
+        self.assertIn("sysctl", s)
+        self.assertNotIn("sysctl", a)
+
+    def test_kill_cgroup_refuses_foreign(self):
+        for bad in ("/sys/fs/cgroup/kubepods", "/sys/fs/cgroup/rk2n-abcd1234-agent/../kubepods", "/sys/fs/cgroup/rk2n-zzzz9999-agent", "/sys/fs/cgroup"):
+            with self.subTest(bad=bad), self.assertRaises(t.HarnessError):
+                t._kill_cgroup(bad, "abcd1234")
+
+    def _sandbox(self, d: str, state: dict | None, mounts: list[str] | None = None):
+        """A fake node: base dir, workdir with state, cgroup dir; returns patches."""
+        base = os.path.realpath(d) + "/base/rk-two-node"
+        p = plan(remote_base=base)
+        role = "agent"
+        wd = p.workdir(role)
+        os.makedirs(wd + "/agent-data/kubelet/pods")
+        if state is not None:
+            Path(wd, "state.json").write_text(json.dumps(state))
+        cg_root = Path(d) / "cgroup"
+        cg = cg_root / f"rk2n-{p.run_id}-{role}"
+        (cg / "pod-x").mkdir(parents=True)
+        calls: list[list[str]] = []
+        routes = {"present": True}
+        tables = {"present": True}
+
+        def fake_sh(argv, **kw):
+            calls.append(list(argv))
+            if argv[:3] == ["nft", "list", "tables"]:
+                return 0, ("table inet rustkube_proxy\n" if tables["present"] else "table ip filter\n"), ""
+            if argv[:3] == ["nft", "delete", "table"]:
+                tables["present"] = False
+                return 0, "", ""
+            if argv[:4] == ["ip", "-j", "route", "show"]:
+                return 0, json.dumps([{"dst": argv[4], "protocol": "247"}] if routes["present"] else []), ""
+            if argv[:3] == ["ip", "route", "del"]:
+                routes["present"] = False
+                return 0, "", ""
+            return 0, "", ""
+
+        mi = [m for m in (mounts or [])]
+        patches = [
+            mock.patch.object(t, "sh", side_effect=fake_sh),
+            mock.patch.object(t, "unit_state", return_value=("not-found", "inactive")),
+            mock.patch.object(t, "CGROUP_ROOT", cg_root),
+            mock.patch.object(t, "read_mountinfo", side_effect=lambda: Mounts.mi(*mi)),
+            mock.patch.object(t, "stray_processes", return_value=[]),
+        ]
+        return p, role, wd, cg, calls, patches, tables
+
+    def run_teardown(self, *a, **kw):
+        with tempfile.TemporaryDirectory() as d:
+            p, role, wd, cg, calls, patches, tables = self._sandbox(d, *a, **kw)
+            with contextlib.ExitStack() as st:
+                for pt in patches:
+                    st.enter_context(pt)
+                # cgroup.kill does not exist in a plain dir: _kill_cgroup then rmdirs bottom-up.
+                res = t.node_teardown(p, role)
+            return res, calls, os.path.exists(wd), cg.exists(), tables
+
+    def test_full_teardown_owned(self):
+        res, calls, wd_left, cg_left, tables = self.run_teardown({"run_id": "abcd1234", "role": "agent", "owns_proxy_table": True})
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(wd_left)
+        self.assertFalse(cg_left)
+        self.assertIn(["nft", "delete", "table", "inet", "rustkube_proxy"], calls)
+        self.assertIn(["ip", "route", "del", "10.247.0.0/24", "proto", "247"], calls)  # agent deletes its route to A's pods
+        self.assertEqual(list(res["steps"]), t.teardown_steps("agent"))
+
+    def test_foreign_proxy_table_is_kept(self):
+        res, calls, *_ = self.run_teardown({"run_id": "abcd1234", "role": "agent", "owns_proxy_table": False})
+        self.assertNotIn(["nft", "delete", "table", "inet", "rustkube_proxy"], calls)
+        self.assertFalse(res["ok"])
+        self.assertIn("kept", res["steps"]["nft-table"])
+        res, calls, *_ = self.run_teardown(None)  # no state at all: never delete
+        self.assertNotIn(["nft", "delete", "table", "inet", "rustkube_proxy"], calls)
+
+    def test_recorded_plan_cidrs_win(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = os.path.realpath(d) + "/base/rk-two-node"
+            rec = plan(remote_base=base, server_pod_cidr="10.250.7.0/24", cluster_cidr="10.250.0.0/16", agent_pod_cidr="10.250.8.0/24")
+            flags = plan(remote_base=base)
+            q = t.plan_for_teardown(flags, "agent", {"plan": rec.to_dict(), "role": "agent"})
+            self.assertEqual(q.server_pod_cidr, "10.250.7.0/24")
+            other = plan(remote_base=base, run_id="zzzz9999").to_dict()
+            self.assertIs(t.plan_for_teardown(flags, "agent", {"plan": other, "role": "agent"}), flags)
+            self.assertIs(t.plan_for_teardown(flags, "server", {"plan": rec.to_dict(), "role": "agent"}), flags)
+            self.assertIs(t.plan_for_teardown(flags, "agent", {"plan": {"bogus": 1}, "role": "agent"}), flags)
+
+    def test_lingering_mount_keeps_workdir(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, role, wd, cg, calls, patches, _ = self._sandbox(d, {"run_id": "abcd1234", "role": "agent", "owns_proxy_table": True})
+            stuck = wd + "/agent-data/kubelet/pods"
+            patches[3] = mock.patch.object(t, "read_mountinfo", side_effect=lambda: Mounts.mi(stuck))
+            with contextlib.ExitStack() as st:
+                for pt in patches:
+                    st.enter_context(pt)
+                st.enter_context(mock.patch.object(t, "_umount2_detach", return_value=errno.EBUSY))
+                res = t.node_teardown(p, role)
+            self.assertFalse(res["ok"])
+            self.assertTrue(os.path.isdir(wd), "workdir must stay while mounts remain (rmtree would descend)")
+            self.assertTrue(any("mounts remain" in x for x in res["problems"]))
+            self.assertFalse(cg.exists())  # later steps still ran
+
+    def test_remove_workdir_refuses_foreign(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = os.path.realpath(d)
+            p = plan(remote_base=base)
+            os.makedirs(base + "/elsewhere")
+            os.symlink(base + "/elsewhere", p.workdir("agent"))
+            with self.assertRaises(t.HarnessError):
+                t._remove_workdir(p, "agent")
+            self.assertTrue(os.path.isdir(base + "/elsewhere"))
+
+    def test_stray_processes(self):
+        with tempfile.TemporaryDirectory() as d:
+            proc = Path(d)
+            p = plan()
+            for pid, cg, cmd in (
+                (101, "0::/system.slice/rk2n-abcd1234-agent-rt.service\n", b"rustkube-anchor\0--socket\0x"),
+                (102, "0::/rk2n-abcd1234-agent/pod-1/ctr-2\n", b"sleep\0003600"),
+                (103, "0::/kubepods/besteffort/pod9\n", b"pause"),
+                (104, "0::/user.slice\n", (p.workdir("agent") + "/x").encode()),
+                (105, "0::/system.slice/k3s.service\n", b"k3s\0server"),
+            ):
+                (proc / str(pid)).mkdir()
+                (proc / str(pid) / "cgroup").write_text(cg)
+                (proc / str(pid) / "cmdline").write_bytes(cmd)
+            found = t.stray_processes(p, "agent", proc_root=proc)
+            self.assertEqual(sorted(int(x.split(":")[0]) for x in found), [101, 102, 104])
+
+
+class ReadinessChecks(unittest.TestCase):
+    def node(self, name, ip, cidr, ready="True", taints=None):
+        return {
+            "metadata": {"name": name},
+            "spec": {"podCIDR": cidr, **({"taints": taints} if taints else {})},
+            "status": {"conditions": [{"type": "Ready", "status": ready}], "addresses": [{"type": "InternalIP", "address": ip}]},
+        }
+
+    def nodes(self, **over):
+        p = plan()
+        items = [self.node(p.node_name("server"), p.server_ip, p.server_pod_cidr), self.node(p.node_name("agent"), p.agent_ip, p.agent_pod_cidr)]
+        for k, v in over.items():
+            items[1][k] = v
+        return p, {"items": items}
+
+    def test_nodes_ready(self):
+        p, n = self.nodes()
+        self.assertIn("Ready", t.check_nodes(n, p))
+
+    def test_nodes_failures(self):
+        p = plan()
+        bad = [
+            {"items": [self.node(p.node_name("server"), p.server_ip, p.server_pod_cidr)]},
+            {"items": [self.node(p.node_name("server"), p.server_ip, p.server_pod_cidr), self.node(p.node_name("agent"), p.agent_ip, p.agent_pod_cidr, ready="False")]},
+            {"items": [self.node(p.node_name("server"), p.server_ip, p.server_pod_cidr), self.node(p.node_name("agent"), "127.0.0.1", p.agent_pod_cidr)]},
+            {"items": [self.node(p.node_name("server"), p.server_ip, p.server_pod_cidr), self.node(p.node_name("agent"), p.agent_ip, "10.42.0.0/24")]},
+            {"items": [self.node(p.node_name("server"), p.server_ip, p.server_pod_cidr), self.node(p.node_name("agent"), p.agent_ip, p.agent_pod_cidr, taints=[{"key": "x", "effect": "NoSchedule"}])]},
+        ]
+        for i, n in enumerate(bad):
+            with self.subTest(i=i), self.assertRaises(t.HarnessError):
+                t.check_nodes(n, p)
+        ok = {"items": [self.node(p.node_name("server"), p.server_ip, p.server_pod_cidr), self.node(p.node_name("agent"), p.agent_ip, p.agent_pod_cidr, taints=[{"key": "x", "effect": "PreferNoSchedule"}])]}
+        t.check_nodes(ok, p)
+
+    def pod(self, node, phase="Running", ready="True", ip="10.247.1.5"):
+        return {"spec": {"nodeName": node}, "status": {"phase": phase, "podIP": ip, "conditions": [{"type": "Ready", "status": ready}]}}
+
+    def test_pod_checks(self):
+        self.assertIn("10.247.1.5", t.check_pod_running(self.pod("b"), "x", "b"))
+        for pod in (None, self.pod("a"), self.pod("b", ready="False"), self.pod("b", phase="Pending")):
+            with self.assertRaises(t.HarnessError):
+                t.check_pod_running(pod, "x", "b")
+        self.assertIsNone(t.check_pod_succeeded(self.pod("b"), "x", "b"))
+        self.assertIn("Succeeded", t.check_pod_succeeded(self.pod("b", phase="Succeeded"), "x", "b"))
+        with self.assertRaises(t.FatalCheck):
+            t.check_pod_succeeded(self.pod("b", phase="Failed"), "x", "b")
+        with self.assertRaises(t.HarnessError):
+            t.check_pod_succeeded(self.pod("a", phase="Succeeded"), "x", "b")
+        self.assertEqual(t.pod_ip(self.pod("b")), "10.247.1.5")
+        with self.assertRaises(t.HarnessError):
+            t.pod_ip({"status": {}})
+
+    def test_discovery(self):
+        self.assertIn("group-versions", t.check_discovery("v1\napps/v1\ncertificates.k8s.io/v1\ncoordination.k8s.io/v1\n"))
+        with self.assertRaises(t.HarnessError):
+            t.check_discovery("v1\napps/v1\n")
+
+    def test_wait_does_not_retry_fatal(self):
+        cl = t.Cluster(plan(), [], runner=object(), source="")
+        n = {"calls": 0}
+
+        def fn():
+            n["calls"] += 1
+            raise t.FatalCheck("pod Failed")
+
+        with self.assertRaises(t.FatalCheck):
+            cl.wait("x", fn, timeout=60, interval=0)
+        self.assertEqual(n["calls"], 1)
+        with mock.patch.object(t.time, "sleep"):
+            with self.assertRaises(t.HarnessError):
+                cl.wait("y", lambda: None, timeout=0, interval=0)
+
+
+class Manifests(unittest.TestCase):
+    def test_placement(self):
+        s = t.sleeper_pod("ns", "sleep-b", "rk2n-x-wk", "nodeSelector", "busybox:1.36", "abcd1234")
+        self.assertEqual(s["spec"]["nodeSelector"], {"kubernetes.io/hostname": "rk2n-x-wk"})
+        self.assertNotIn("nodeName", s["spec"])
+        w = t.web_pod("ns", "web-a", "rk2n-x-cp", "busybox:1.36", "abcd1234")
+        self.assertEqual(w["spec"]["nodeName"], "rk2n-x-cp")
+        self.assertIn(t.WEB_MARKER, w["spec"]["containers"][0]["command"][2])
+        with self.assertRaises(t.HarnessError):
+            t._pod("ns", "x", "n", "affinity", "img", "r", "true", "Always")
+
+    def test_probe(self):
+        pr = t.probe_pod("ns", "api-direct-b", "rk2n-x-wk", "busybox:1.36", "abcd1234", "https://192.0.2.10:16443/version", "HTTP/")
+        env = {e["name"]: e["value"] for e in pr["spec"]["containers"][0]["env"]}
+        self.assertEqual(env["RK2N_URL"], "https://192.0.2.10:16443/version")
+        self.assertEqual(pr["spec"]["restartPolicy"], "Never")
+        svc = t.probe_pod("ns", "api-svc-b", "n", "busybox:1.36", "abcd1234", None, "HTTP/")
+        self.assertNotIn("RK2N_URL", {e["name"] for e in svc["spec"]["containers"][0]["env"]})
+        self.assertIn("KUBERNETES_SERVICE_HOST", t.PROBE_SCRIPT)
+        for bad in ("http://x;rm -rf /:80/", "https://$(id):1/", "ftp://1.2.3.4:21/"):
+            with self.assertRaises(t.HarnessError):
+                t.probe_pod("ns", "p", "n", "img", "r", bad, "x")
+
+    def test_probe_script_is_valid_sh(self):
+        if not os.path.exists("/bin/sh"):
+            self.skipTest("no /bin/sh")
+        r = subprocess.run(["/bin/sh", "-n", "-c", t.PROBE_SCRIPT], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+# --------------------------------------------------------------------------
+# End-to-end driver against a fake two-node runner.
+# --------------------------------------------------------------------------
+
+TRAILER = re.compile(r"raise SystemExit\(_node_entry\((.*)\)\)\n?$", re.S)
+
+
+class FakeNodes(t.Runner):
+    """Answers node-side programs like nodes A and B would."""
+
+    def __init__(self, *, fail_op: tuple[str, str] | None = None, agent_streaming: bool = False, interrupt_on_sleep: bool = False):
+        self.calls: list[tuple[str, str]] = []
+        self.kubectl_calls: list[list[str]] = []
+        self.applied: dict[str, dict] = {}
+        self.fail_op = fail_op
+        self.agent_streaming = agent_streaming
+        self.passthrough: list[list[str]] = []
+        self.argvs: list[list[str]] = []
+        self.tokens: list[str] = []
+
+    @property
+    def secret_seen_on_argv(self) -> bool:
+        return any(tok in a for tok in self.tokens for argv in self.argvs for a in argv)
+
+    @staticmethod
+    def host_of(argv: list[str]) -> str:
+        return argv[argv.index("--") - 1] if "--" in argv else "local"
+
+    def run(self, argv, *, input_text=None, timeout=300, capture=True):
+        self.argvs.append(list(argv))
+        role = "server" if self.host_of(argv) == A else "agent"
+        if not capture:
+            self.passthrough.append(argv)
+            return 0, "", ""
+        m = TRAILER.search((input_text or "").rstrip("\n").splitlines()[-1])
+        assert m, "program has no trailer"
+        req = json.loads(ast.literal_eval(m.group(1)))
+        op, pl = req["op"], req["payload"]
+        self.calls.append((role, op))
+        if self.fail_op == (role, op):
+            return 1, t.RESULT_MARK + json.dumps({"ok": False, "error": "boom"}) + "\n", ""
+        p = t.Plan.from_dict(pl["plan"])
+        res = self.answer(role, op, pl, p)
+        return 0, "log line\n" + t.RESULT_MARK + json.dumps({"ok": True, "result": res}) + "\n", ""
+
+    def answer(self, role, op, pl, p):
+        if op == "facts":
+            return {"role": role, "ip": "192.0.2.10" if role == "server" else "192.0.2.11"}
+        if op == "preflight":
+            return {"ok": True, "violations": [], "warnings": [], "facts": {"role": role}}
+        if op == "up-server":
+            assert re.fullmatch(r"[a-z0-9]{6}\.[a-z0-9]{16}", pl["token"]) and t.RUN_ID_RE.match(p.run_id)
+            self.tokens.append(pl["token"])
+            return {"ca_b64": "UEVN", "admin_kubeconfig": "/x"}
+        if op == "up-agent":
+            assert pl["ca_b64"] == "UEVN"
+            return {"started": True}
+        if op == "teardown":
+            return {"ok": True, "steps": {s: "ok" for s in t.teardown_steps(role)}, "problems": []}
+        if op == "kubectl":
+            return self.kubectl(p, pl["args"], pl.get("stdin"))
+        raise AssertionError(op)
+
+    def kubectl(self, p, a, stdin):
+        self.kubectl_calls.append(a)
+        ok = lambda out="": {"rc": 0, "stdout": out, "stderr": ""}  # noqa: E731
+        if a == ["api-versions"]:
+            return ok("v1\napps/v1\ncertificates.k8s.io/v1\ncoordination.k8s.io/v1\n")
+        if a[:2] == ["get", "nodes"]:
+            rc = ReadinessChecks()
+            return ok(json.dumps({"items": [rc.node(p.node_name("server"), p.server_ip, p.server_pod_cidr), rc.node(p.node_name("agent"), p.agent_ip, p.agent_pod_cidr)]}))
+        if a[0] == "apply":
+            doc = json.loads(stdin)
+            for item in doc.get("items", [doc]):
+                self.applied[item["metadata"]["name"]] = item
+            return ok()
+        if "serviceaccount" in a:
+            return ok()
+        if a[2:4] == ["get", "pods"]:
+            items = []
+            for i, (name, m) in enumerate(self.applied.items()):
+                if m["kind"] != "Pod":
+                    continue
+                node = m["spec"].get("nodeName") or m["spec"]["nodeSelector"]["kubernetes.io/hostname"]
+                phase = "Succeeded" if m["spec"]["restartPolicy"] == "Never" else "Running"
+                items.append({"metadata": {"name": name}, "spec": {"nodeName": node}, "status": {"phase": phase, "podIP": f"10.247.{0 if node.endswith('cp') else 1}.{i + 2}", "conditions": [{"type": "Ready", "status": "True"}]}})
+            return ok(json.dumps({"items": items}))
+        if a[2] == "logs":
+            if a[3] == "sleep-b" and not self.agent_streaming:
+                return {"rc": 1, "stdout": "", "stderr": "error: x509: certificate signed by unknown authority"}
+            return ok(t.SLEEPER_MARKER + "\n")
+        if a[2] == "exec":
+            return ok("rk2n-exec-ok\n")
+        if a[0] == "delete":
+            return ok()
+        raise AssertionError(a)
+
+
+class DriverEndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.saved = {s: signal.getsignal(s) for s in t.SIGNALS}
+        self.tmp = tempfile.TemporaryDirectory()
+        self.report = os.path.join(self.tmp.name, "report.json")
+
+    def tearDown(self):
+        for s, h in self.saved.items():
+            signal.signal(s, h)
+        self.tmp.cleanup()
+
+    def go(self, runner, *extra, cmd="run"):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = t.main(args(cmd, "--report", self.report, *extra), runner=runner)
+        rep = json.loads(Path(self.report).read_text())
+        return rc, rep, err.getvalue()
+
+    def test_happy_path(self):
+        fr = FakeNodes()
+        rc, rep, _ = self.go(fr, "--run-cmd", "kubectl get nodes", "--conformance-focus", "multinode", "--e2e-test", "/opt/e2e.test")
+        self.assertEqual(rc, 0, rep)
+        self.assertEqual(rep["verdict"], "pass")
+        st = {c["name"]: c["status"] for c in rep["checks"]}
+        for need in ("plan-invariants", "preflight-server", "preflight-agent", "server-ready", "agent-started", "discovery", "nodes-ready",
+                     "schedule-nodeselector", "schedule-nodename", "pod-to-api-direct-a", "pod-to-api-direct-b", "pod-to-api-service-a",
+                     "pod-to-api-service-b", "pod-network-a-to-b", "pod-network-b-to-a", "logs-exec-server-node", "run-cmd", "conformance"):
+            self.assertEqual(st.get(need), "pass", need)
+        self.assertEqual(st["logs-exec-agent-node"], "known-gap")
+        ops = fr.calls
+        self.assertLess(ops.index(("server", "up-server")), ops.index(("agent", "up-agent")))
+        td = [c for c in ops if c[1] == "teardown"]
+        self.assertEqual(td, [("agent", "teardown"), ("server", "teardown")])
+        self.assertLess(fr.kubectl_calls.index(["delete", "namespace", "rk2n-abcd1234", "--wait=true", "--timeout=60s", "--ignore-not-found"]), len(fr.kubectl_calls))
+        self.assertEqual(len(fr.tokens), 1)
+        self.assertFalse(fr.secret_seen_on_argv)
+        self.assertNotIn(fr.tokens[0], json.dumps(rep))
+        self.assertEqual(len(fr.passthrough), 2)
+        self.assertIn("bash", fr.passthrough[0][-1])
+        self.assertIn("--provider=skeleton", fr.passthrough[1][-1])
+        # cross-node probes target the OTHER node's web pod IP
+        b_url = {e["name"]: e["value"] for e in fr.applied["net-b-to-a"]["spec"]["containers"][0]["env"]}["RK2N_URL"]
+        self.assertTrue(b_url.startswith("http://10.247.0."))
+        self.assertEqual(fr.applied["net-b-to-a"]["spec"]["nodeName"], "rk2n-abcd1234-wk")
+        self.assertNotIn(A, json.dumps(rep))
+        self.assertEqual(rep["teardown_ok"], True)
+
+    def test_agent_streaming_passes_when_it_works(self):
+        rc, rep, _ = self.go(FakeNodes(agent_streaming=True))
+        self.assertEqual(rc, 0)
+        self.assertEqual({c["name"]: c["status"] for c in rep["checks"]}["logs-exec-agent-node"], "pass")
+
+    def test_no_agent_proxy_skips_service_probe_on_b(self):
+        fr = FakeNodes()
+        rc, rep, _ = self.go(fr, "--no-agent-proxy")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("api-svc-b", fr.applied)
+        self.assertNotIn("pod-to-api-service-b", {c["name"] for c in rep["checks"]})
+
+    def test_preflight_failure_starts_and_tears_down_nothing(self):
+        fr = FakeNodes(fail_op=("agent", "preflight"))
+        rc, rep, _ = self.go(fr)
+        self.assertEqual(rc, 1)
+        self.assertNotIn(("server", "up-server"), fr.calls)
+        self.assertFalse([c for c in fr.calls if c[1] == "teardown"])
+        self.assertEqual(rep["verdict"], "fail")
+
+    def test_server_up_failure_still_tears_down_both(self):
+        fr = FakeNodes(fail_op=("server", "up-server"))
+        rc, rep, _ = self.go(fr)
+        self.assertEqual(rc, 1)
+        self.assertNotIn(("agent", "up-agent"), fr.calls)
+        self.assertEqual([c for c in fr.calls if c[1] == "teardown"], [("agent", "teardown"), ("server", "teardown")])
+
+    def test_agent_teardown_failure_still_tears_down_server(self):
+        fr = FakeNodes(fail_op=("agent", "teardown"))
+        rc, rep, _ = self.go(fr)
+        self.assertEqual(rc, 1)
+        self.assertIn(("server", "teardown"), fr.calls)
+        self.assertFalse(rep["teardown_ok"])
+        self.assertEqual(rep["verdict"], "fail")
+
+    def test_up_leaves_cluster_running(self):
+        fr = FakeNodes()
+        rc, rep, err = self.go(fr, cmd="up")
+        self.assertEqual(rc, 0)
+        self.assertFalse([c for c in fr.calls if c[1] == "teardown"])
+        self.assertIn("left running", err)
+
+    def test_keep_alive_signal_tears_down(self):
+        fr = FakeNodes()
+
+        def sig(_secs):
+            raise t.Interrupted(signal.SIGTERM)
+
+        with mock.patch.object(t.time, "sleep", side_effect=sig):
+            rc, rep, _ = self.go(fr, "--keep-alive")
+        self.assertEqual(rc, 0, rep)
+        self.assertEqual([c for c in fr.calls if c[1] == "teardown"], [("agent", "teardown"), ("server", "teardown")])
+
+    def test_signal_mid_checks_is_a_failure_with_teardown(self):
+        fr = FakeNodes()
+        orig = fr.kubectl
+
+        def boom(p, a, stdin):
+            if a[:2] == ["get", "nodes"]:
+                raise t.Interrupted(signal.SIGINT)
+            return orig(p, a, stdin)
+
+        fr.kubectl = boom
+        rc, rep, _ = self.go(fr)
+        self.assertEqual(rc, 1)
+        self.assertEqual(rep["verdict"], "fail")
+        self.assertEqual([c for c in fr.calls if c[1] == "teardown"], [("agent", "teardown"), ("server", "teardown")])
+
+    def test_teardown_subcommand(self):
+        fr = FakeNodes()
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = t.main(["teardown", "--server-host", A, "--agent-host", B, "--run-id", "abcd1234", "--report", self.report], runner=fr)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c for c in fr.calls if c[1] == "teardown"], [("agent", "teardown"), ("server", "teardown")])
+
+    def test_invalid_args_exit_2_without_touching_nodes(self):
+        fr = FakeNodes()
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = t.main(args("run", "--api-port", "6443"), runner=fr)
+        self.assertEqual(rc, 2)
+        self.assertEqual(fr.calls, [])
+
+
+class RepoHygiene(unittest.TestCase):
+    def test_no_fleet_names_or_private_ips_committed(self):
+        for f in (HERE / "two_node_cluster.py", HERE / "run.sh", HERE / "test_unit.py"):
+            text = f.read_text(encoding="utf-8")
+            banned = "|".join(("rk-" + "test-" + "node", "rk-" + "test-" + "k3s", "mini" + "-pc", r"192\.168\.\d+\.\d+", r"\b100\.\d+\.\d+\.\d+"))
+            self.assertNotRegex(text, banned, f.name)
+
+    def test_run_sh_is_executable_and_never_builds(self):
+        sh_text = (HERE / "run.sh").read_text(encoding="utf-8")
+        self.assertTrue(os.access(HERE / "run.sh", os.X_OK))
+        self.assertNotRegex(sh_text, r"(?m)^[^#]*\bcargo\b")
+
+
+if __name__ == "__main__":
+    unittest.main()
