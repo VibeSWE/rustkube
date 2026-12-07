@@ -16,6 +16,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rk_wal::device::{SegmentName, parse_segment_name};
 use rk_wal::frame::{Expect, Records, decode_frame, encode_frame, split_frame_payload};
 use rk_wal::{
     BLOCK, BatchBuf, EngineOptions, Geometry, MemStore, Wal, WalEngine, WalErrorKind,
@@ -178,6 +179,25 @@ fn codec_and_engine_steady_state() {
         crc32c_append(crc32c(&data[..1000]), &data[1000..])
     });
     assert_eq!(crc, crc32c(&data));
+
+    // --- segment-name parsing (open path) -------------------------------------------------
+    // The canonical check used to build `format!("{slot:04}")`, one heap String per directory
+    // entry; it now formats into a stack buffer.
+    let names: [(&[u8], Option<SegmentName>); 6] = [
+        (b"seg-0000.wal", Some(SegmentName::Slot(0))),
+        (b"seg-0007.wal", Some(SegmentName::Slot(7))),
+        (b"seg-12345.wal", Some(SegmentName::Slot(12345))),
+        (b"seg-00005.wal", Some(SegmentName::NonCanonical)),
+        (b"seg-00x0.wal", Some(SegmentName::NonCanonical)),
+        (b"notes.txt", None),
+    ];
+    assert_zero_allocs("parse_segment_name", || {
+        assert!(
+            names
+                .iter()
+                .all(|(raw, want)| parse_segment_name(raw) == *want)
+        );
+    });
 
     // --- frame encode / decode / record iteration / batch reuse ----------------------------
     let mut batch = BatchBuf::with_capacity(16 * 1024);

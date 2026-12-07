@@ -369,6 +369,37 @@ pub enum SegmentName {
     NonCanonical,
 }
 
+/// Stack-only `fmt::Write` sink: the canonical-name check formats `slot` without the heap
+/// allocation `format!` would do for every directory entry at open.
+struct NameBuf<'a> {
+    buf: &'a mut [u8],
+    at: usize,
+}
+
+impl core::fmt::Write for NameBuf<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.at.checked_add(s.len()).ok_or(core::fmt::Error)?;
+        let dst = self.buf.get_mut(self.at..end).ok_or(core::fmt::Error)?;
+        dst.copy_from_slice(s.as_bytes());
+        self.at = end;
+        Ok(())
+    }
+}
+
+/// `d == format!("{slot:04}")` without allocating (`d` holds only ASCII digits).
+fn canonical_segment_digits(d: &str, slot: u32) -> bool {
+    let mut tmp = [0u8; 10];
+    let mut w = NameBuf {
+        buf: &mut tmp,
+        at: 0,
+    };
+    if core::fmt::write(&mut w, format_args!("{slot:04}")).is_err() {
+        return false;
+    }
+    let at = w.at;
+    tmp.get(..at) == Some(d.as_bytes())
+}
+
 /// Parses a directory entry name on **raw bytes**; `None` for files unrelated to the ring.
 #[must_use]
 pub fn parse_segment_name(raw: &[u8]) -> Option<SegmentName> {
@@ -378,7 +409,11 @@ pub fn parse_segment_name(raw: &[u8]) -> Option<SegmentName> {
     let slot = core::str::from_utf8(digits)
         .ok()
         .filter(|d| d.len() >= 4 && d.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|d| d.parse::<u32>().ok().filter(|s| format!("{s:04}") == d));
+        .and_then(|d| {
+            d.parse::<u32>()
+                .ok()
+                .filter(|&s| canonical_segment_digits(d, s))
+        });
     Some(slot.map_or(SegmentName::NonCanonical, SegmentName::Slot))
 }
 
@@ -442,7 +477,10 @@ pub fn zero_fill_new(f: &mut File, len: u64, want_nocow: bool) -> Result<Option<
     } else {
         clear_nocow(&*f)
     };
-    let chunk = vec![0u8; 1 << 20];
+    // One shared read-only zero chunk (in .bss): the old `vec![0u8; 1 << 20]` heap-allocated
+    // and zeroed a fresh MiB for every created segment / probe file.
+    static ZEROS: [u8; 1 << 20] = [0u8; 1 << 20];
+    let chunk = &ZEROS;
     let mut left = len;
     while left > 0 {
         let n = usize::try_from(left.min(chunk.len() as u64)).unwrap_or(chunk.len());
