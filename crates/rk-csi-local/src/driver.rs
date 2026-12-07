@@ -1189,10 +1189,14 @@ impl LocalDriver {
         ) {
             Ok(existing_root) => match open_dir_no_follow(existing_root.fd(), "state") {
                 Ok(state_fd) => {
+                    let state_path = crate::confine::real_path_unhooked(state_fd.as_fd())?;
                     if upgrade_gate {
-                        let state_path = crate::confine::real_path_unhooked(state_fd.as_fd())?;
                         crate::recovery::check_upgrade_ready(&state_path)?;
                     }
+                    crate::recovery::check_no_adopted_publications_outside_enabled_roots(
+                        &state_path,
+                        &config.local_path_roots,
+                    )?;
                 }
                 Err(e) if e.code() == Code::NotFound => {}
                 Err(e) => return Err(e),
