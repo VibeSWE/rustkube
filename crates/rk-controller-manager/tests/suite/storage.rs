@@ -869,6 +869,71 @@ async fn missing_pv_attachment_survives_restart_until_unmounted() {
     stop(h).await;
 }
 
+/// served-surface `storage.k8s.io`: a user-created / external
+/// `VolumeAttachment` (not named `csi-<sha256>`) is never deleted by the
+/// attach/detach controller -- not even on a node that does not exist --
+/// while a stale controller-owned `csi-<sha256>` attachment on that same
+/// missing node is still force-detached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unowned_volume_attachment_is_never_detached() {
+    let server = FakeServer::new();
+    make_ns(&server, "own").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    let external = |name: &str, node: &str| {
+        let mut va = VolumeAttachment {
+            metadata: meta("", name),
+            ..VolumeAttachment::default()
+        };
+        va.spec.attacher = DRIVER.to_owned();
+        va.spec.node_name = node.to_owned();
+        va.spec.source.persistent_volume_name = Some(format!("{name}-pv"));
+        server.create_now(va)
+    };
+    // `kubectl create` of a standalone attachment on a missing node.
+    external("surface-va", "node-a");
+    // An external attachment on an existing node whose volume is unknown.
+    external("external-va", FAKE_NODE);
+    // Stale controller-owned attachment on the same missing node.
+    let stale = va_for("stale", "node-a");
+    let stale_name = stale.metadata.name.clone();
+    server.create_now(stale);
+    let h = start(&server, ad_config()).await;
+    eventually(
+        &server,
+        "own",
+        "stale csi-* attachment force-detached",
+        || {
+            !attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == stale_name)
+        },
+    )
+    .await;
+    consistently(
+        "user / external attachments are never deleted",
+        Duration::from_millis(900),
+        || {
+            let vas = attachments(&server);
+            ["surface-va", "external-va"].iter().all(|n| {
+                vas.iter()
+                    .any(|va| va.metadata.name == *n && va.metadata.deletion_timestamp.is_none())
+            })
+        },
+    )
+    .await;
+    // A later change to the user attachment still never deletes it.
+    let mut va = server.get::<VolumeAttachment>("", "surface-va").unwrap();
+    va.status.attached = true;
+    server.update_status_now(va);
+    consistently(
+        "updated user attachment stays",
+        Duration::from_millis(400),
+        || server.get::<VolumeAttachment>("", "surface-va").is_some(),
+    )
+    .await;
+    stop(h).await;
+}
+
 /// R1 P1-4: a `ReadWriteOnce` volume is never attached to a second node
 /// while its attachment on the first node exists; it moves once detached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
