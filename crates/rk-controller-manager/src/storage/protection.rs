@@ -5,14 +5,13 @@
 //!   every live claim; once the claim is being deleted the finalizer is
 //!   removed only when no pod uses it — checked against the informer cache
 //!   AND a live quorum `LIST` of the namespace's pods (a pod created just
-//!   before the deletion must never lose its volume). Matching upstream
-//!   v1.37.3 `pvc_protection_controller.go` (`isPodUsingPVC`), a pod uses a
-//!   claim only when it is scheduled (`!spec.nodeName.is_empty()`), not
-//!   terminal (`Succeeded` / `Failed`: the kubelet has torn its volumes down),
-//!   and references the claim directly or through a generic ephemeral volume
-//!   it owns; an unscheduled `Pending` pod can never be scheduled onto a
-//!   deleting claim (`VolumeBinding` rejects it) and therefore never blocks
-//!   deletion.
+//!   before the deletion must never lose its volume). Uses upstream
+//!   `podUsesPVCForDeletion` (`pvc_protection_controller.go:457`): only
+//!   scheduled pods (`spec.nodeName != ""`) hold a terminating claim;
+//!   direct PVC references hold it even if the scheduled pod is terminal
+//!   (`Succeeded` / `Failed`) until the pod is deleted, whereas generic
+//!   ephemeral volumes owned by the pod are released once the pod is shut
+//!   down (`deletionTimestamp != nil && deletionGracePeriodSeconds == 0`).
 //! * [`PvProtectionController`]: adds `kubernetes.io/pv-protection` to
 //!   every live volume and removes it once a deleted volume is no longer
 //!   `Bound`.
@@ -27,7 +26,7 @@ use rk_controller_runtime::{
 use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use rk_volume_binding::{
     PV_PROTECTION_FINALIZER, PVC_PROTECTION_FINALIZER, VOLUME_BOUND, claim_is_for_pod,
-    has_finalizer, pod_claim_names, pod_is_terminal,
+    has_finalizer, pod_claim_names,
 };
 
 use super::{PodObj, PvObj, PvcObj};
@@ -69,19 +68,25 @@ async fn write<S: WriteSink, T: ApiKind>(
     }
 }
 
-/// `isPodUsingPVC` (upstream v1.37.3 `pvc_protection_controller.go`): only a
-/// non-terminal, scheduled pod (`!spec.nodeName.is_empty()`) holds a deleting
-/// claim.
+/// Upstream `podIsShutDown` (`pvc_protection_controller.go:490`): `true` when
+/// kubelet finished tearing the pod down (or it was force-deleted).
+fn pod_is_shut_down(pod: &Pod) -> bool {
+    pod.metadata.deletion_timestamp.is_some()
+        && pod.metadata.deletion_grace_period_seconds == Some(0)
+}
+
+/// Upstream `podUsesPVCForDeletion` (`pvc_protection_controller.go:457`):
+/// only scheduled pods (`spec.nodeName != ""`) protect a terminating PVC;
+/// direct PVC references protect even while terminal until deleted, whereas
+/// generic ephemeral volumes release once [`pod_is_shut_down`].
 fn pod_uses_claim(pod: &Pod, pvc: &PersistentVolumeClaim) -> bool {
-    if pod_is_terminal(pod)
-        || pod.spec.node_name.is_empty()
-        || pod.metadata.namespace != pvc.metadata.namespace
-    {
+    if pod.metadata.namespace != pvc.metadata.namespace || pod.spec.node_name.is_empty() {
         return false;
     }
-    pod_claim_names(pod)
-        .iter()
-        .any(|c| c.claim == pvc.metadata.name && (!c.ephemeral || claim_is_for_pod(pod, pvc)))
+    pod_claim_names(pod).iter().any(|c| {
+        c.claim == pvc.metadata.name
+            && (!c.ephemeral || (!pod_is_shut_down(pod) && claim_is_for_pod(pod, pvc)))
+    })
 }
 
 /// The `kubernetes.io/pvc-protection` controller (keyed `namespace/name`).
@@ -271,5 +276,119 @@ where
         _ctx: &ReconcileContext,
     ) -> Result<ReconcileAction, ControllerError> {
         Box::pin(self.sync(key.name())).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_core::{
+        EphemeralVolumeSource, PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate,
+        PersistentVolumeClaimVolumeSource, Volume, VolumeSource,
+    };
+    use rk_api_meta::{OwnerReference, Time};
+
+    fn pvc(name: &str) -> PersistentVolumeClaim {
+        PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                namespace: "default".to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..PersistentVolumeClaim::default()
+        }
+    }
+
+    fn direct_pod(name: &str, claim: &str, node: &str, phase: &str) -> Pod {
+        let mut p = Pod::default();
+        p.metadata.name = name.to_owned();
+        p.metadata.namespace = "default".to_owned();
+        p.spec.node_name = node.to_owned();
+        p.status.phase = phase.to_owned();
+        p.spec.volumes.push(Volume {
+            name: "v".to_owned(),
+            volume_source: VolumeSource {
+                persistent_volume_claim: Some(Box::new(PersistentVolumeClaimVolumeSource {
+                    claim_name: claim.to_owned(),
+                    read_only: false,
+                })),
+                ..VolumeSource::default()
+            },
+        });
+        p
+    }
+
+    fn ephemeral_pair(pod_name: &str, vol_name: &str, node: &str) -> (Pod, PersistentVolumeClaim) {
+        let mut p = Pod::default();
+        p.metadata.name = pod_name.to_owned();
+        p.metadata.namespace = "default".to_owned();
+        p.metadata.uid = "pod-uid-1".to_owned();
+        p.spec.node_name = node.to_owned();
+        p.status.phase = "Running".to_owned();
+        p.spec.volumes.push(Volume {
+            name: vol_name.to_owned(),
+            volume_source: VolumeSource {
+                ephemeral: Some(Box::new(EphemeralVolumeSource {
+                    volume_claim_template: Some(Box::new(PersistentVolumeClaimTemplate {
+                        spec: PersistentVolumeClaimSpec::default(),
+                        ..PersistentVolumeClaimTemplate::default()
+                    })),
+                })),
+                ..VolumeSource::default()
+            },
+        });
+        let mut c = pvc(&format!("{pod_name}-{vol_name}"));
+        c.metadata.owner_references.push(OwnerReference {
+            api_version: "v1".to_owned(),
+            kind: "Pod".to_owned(),
+            name: pod_name.to_owned(),
+            uid: "pod-uid-1".to_owned(),
+            controller: Some(true),
+            block_owner_deletion: Some(true),
+        });
+        (p, c)
+    }
+
+    /// R2 P1-3: upstream `podUsesPVCForDeletion` predicate (`pvc_protection_controller.go:457`).
+    #[test]
+    fn r2_p1_3_pvc_protection_upstream_lifecycle_predicate() {
+        let claim = pvc("data");
+        // 1. Scheduled terminal Pod (Succeeded/Failed) still protects a direct PVC.
+        let succ = direct_pod("done", "data", "node-a", "Succeeded");
+        assert!(
+            pod_uses_claim(&succ, &claim),
+            "scheduled Succeeded pod must still protect direct PVC until deleted"
+        );
+        let failed = direct_pod("err", "data", "node-a", "Failed");
+        assert!(
+            pod_uses_claim(&failed, &claim),
+            "scheduled Failed pod must still protect direct PVC until deleted"
+        );
+
+        // 2. Unscheduled Pending Pod must NOT hold a terminating PVC.
+        let unscheduled = direct_pod("pend", "data", "", "Pending");
+        assert!(
+            !pod_uses_claim(&unscheduled, &claim),
+            "unscheduled Pending pod must not hold terminating PVC"
+        );
+
+        // 3. Generic ephemeral volume: scheduled active pod protects it, but
+        //    once pod is shut down (deletionTimestamp + gracePeriod=0) it releases it.
+        let (mut eph_pod, eph_claim) = ephemeral_pair("ep", "scratch", "node-a");
+        assert!(pod_uses_claim(&eph_pod, &eph_claim));
+        eph_pod.metadata.deletion_timestamp = Some(Time::from_unix_seconds(1_700_000_000));
+        eph_pod.metadata.deletion_grace_period_seconds = Some(30);
+        assert!(
+            pod_uses_claim(&eph_pod, &eph_claim),
+            "deleting ephemeral pod with non-zero grace period still uses PVC"
+        );
+        eph_pod.metadata.deletion_grace_period_seconds = Some(0);
+        assert!(
+            !pod_uses_claim(&eph_pod, &eph_claim),
+            "shut-down pod (deletionTimestamp + grace=0) must release generic ephemeral PVC"
+        );
+        // Unscheduled ephemeral pod never holds the PVC.
+        let (eph_unsched, eph_claim2) = ephemeral_pair("ep2", "scratch", "");
+        assert!(!pod_uses_claim(&eph_unsched, &eph_claim2));
     }
 }

@@ -47,9 +47,10 @@ use rk_apiserver::ApiKind;
 use rk_apiserver::alloc::{owner_token, reservation_keys};
 use rk_apiserver::kind::types::{
     APIService, CSIDriver, CSINode, CSIStorageCapacity, CertificateSigningRequest, ClusterRole,
-    ClusterRoleBinding, ConfigMap, ControllerRevision, CustomResourceDefinition, DaemonSet,
-    Deployment, DeviceClass, DeviceTaintRule, EndpointSlice, Endpoints, Event, EventV1, FlowSchema,
-    HorizontalPodAutoscaler, IPAddress, Ingress, IngressClass, Job, Lease, LimitRange,
+    ClusterRoleBinding, ConfigMap, ControllerRevision, CronJob, CustomResourceDefinition,
+    DaemonSet, Deployment, DeviceClass, DeviceTaintRule, EndpointSlice, Endpoints, Event, EventV1,
+    FlowSchema, HorizontalPodAutoscaler, HorizontalPodAutoscalerV2, IPAddress, Ingress,
+    IngressClass, Job, Lease, LimitRange,
     MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration,
     Namespace, NetworkPolicy, Node, PersistentVolume, PersistentVolumeClaim, Pod,
     PodDisruptionBudget, PodTemplate, PriorityClass, PriorityLevelConfiguration, ReplicaSet,
@@ -370,6 +371,8 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         ResourceId::DeviceTaintRules => go!(DeviceTaintRule),
         ResourceId::FlowSchemas => go!(FlowSchema),
         ResourceId::PriorityLevelConfigurations => go!(PriorityLevelConfiguration),
+        ResourceId::CronJobs => go!(CronJob),
+        ResourceId::HorizontalPodAutoscalersV2 => go!(HorizontalPodAutoscalerV2),
     }
 }
 

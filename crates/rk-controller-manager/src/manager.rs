@@ -54,10 +54,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
-use rk_api_batch::Job;
+use rk_api_batch::{CronJob, Job};
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Namespace, Node, Pod, ReplicationController, Secret, Service, ServiceAccount,
+    ConfigMap, Endpoints, Namespace, Node, Pod, ReplicationController, ResourceQuota, Secret,
+    Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_policy::PodDisruptionBudget;
@@ -79,14 +80,21 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::deployment::DeploymentController;
+use crate::endpoints::{EndpointsController, EndpointsInformers};
 use crate::endpointslice::{DEFAULT_MAX_ENDPOINTS_PER_SLICE, EndpointSliceController};
+use crate::endpointslice_mirroring::{
+    EndpointSliceMirroringController, EndpointSliceMirroringInformers,
+};
 use crate::gc::{GarbageCollector, GcKey, GcState, watch_kind};
 use crate::gc_monitor;
 use crate::namespace::{DEFAULT_CONTENT_REQUEUE, NamespaceController};
+use crate::podautoscaler::metrics::{MetricsFetch, RestMetricsClient};
+use crate::podautoscaler::{HorizontalController, HpaInformers, HpaObj};
 use crate::registry::{RegisterHookGuard, ResourceRegistry};
 use crate::replicaset::ReplicaSetController;
 use crate::resource::{ApiKind, Kube};
 use crate::resourceclaim::{ResourceClaimController, ResourceClaimInformers};
+use crate::resourcequota::{QuotaInformers, ResourceQuotaController};
 use crate::rootca::RootCaPublisher;
 use crate::serviceaccount::ServiceAccountController;
 use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, TermSlot};
@@ -102,12 +110,71 @@ use crate::util::{
 use crate::workloads::disruption::DEFAULT_DELETION_TIMEOUT;
 use crate::workloads::nodelifecycle::NODE_LEASE_NAMESPACE;
 use crate::workloads::{
-    DaemonSetController, DaemonSetInformers, DisruptionController, DisruptionInformers,
-    JobController, JobInformers, NodeLifecycleConfig, NodeLifecycleController,
-    NodeLifecycleInformers, StatefulSetController, StatefulSetInformers,
+    CronJobController, CronJobInformers, DaemonSetController, DaemonSetInformers,
+    DisruptionController, DisruptionInformers, JobController, JobInformers, NodeLifecycleConfig,
+    NodeLifecycleController, NodeLifecycleInformers, ReplicationControllerController,
+    ReplicationControllerInformers, StatefulSetController, StatefulSetInformers,
 };
 
 /// Controllers the manager can run (upstream `--controllers` names).
+///
+/// # Inventory against upstream `kube-controller-manager` v1.37.3
+///
+/// Every controller upstream registers (`cmd/kube-controller-manager/names`),
+/// by what this crate does about it.
+///
+/// **Run by this manager** (a [`ControllerName`] variant):
+/// `replicaset`, `deployment`, `endpointslice`, `namespace`,
+/// `serviceaccount`, `root-ca-certificate-publisher`, `garbage-collector`,
+/// `daemonset`, `statefulset`, `job`, `cronjob` (`rk-controllers-rest`),
+/// `horizontal-pod-autoscaler` (`rk-controllers-rest`), `resourcequota`
+/// (`rk-controllers-rest`; usage recalculation only — RustKube has no
+/// quota admission plugin, so nothing enforces `hard`), `disruption`,
+/// `node-lifecycle`, `persistentvolume-binder`,
+/// `persistentvolumeclaim-protection`, `persistentvolume-protection`,
+/// `persistentvolume-attach-detach`, `replicationcontroller`
+/// (`rk-controllers-rest`), `endpoints` (`rk-controllers-rest`),
+/// `endpointslice-mirroring` (`rk-controllers-rest`).
+///
+/// **Covered inside another controller here:**
+/// * `ttl-after-finished` — the `job` controller deletes finished Jobs
+///   (`workloads::job`);
+/// * `taint-eviction` — part of `node-lifecycle` (`workloads::nodelifecycle`);
+/// * `certificatesigningrequest-approving`, `-signing` and `-cleaner` —
+///   [`crate::csr`], started by the embedding server with its CA (not a
+///   variant: the signer needs key material the manager config never
+///   carries). Signers: `kubernetes.io/kube-apiserver-client-kubelet` and
+///   `kubernetes.io/kubelet-serving`.
+///
+/// **Not implemented (owned by this node, `rk-controllers-rest`; still to
+/// do):** `pod-garbage-collector`,
+/// `clusterrole-aggregation`, `ttl` (node TTL annotation),
+/// `serviceaccount-token` and `legacy-serviceaccount-token-cleaner`
+/// (legacy Secret-based tokens), `ephemeral-volume`,
+/// `persistentvolume-expander`, `validatingadmissionpolicy-status`,
+/// `service-cidr`, and the `kubernetes.io/kube-apiserver-client` CSR
+/// signer. (`kubernetes.io/legacy-unknown` is intentionally excluded for new
+/// CSRs: upstream v1 validation rejects new `legacy-unknown` requests and
+/// retains the name only for compatibility with pre-v1 stored data.)
+///
+/// **Left out on purpose:**
+/// * `bootstrap-signer`, `token-cleaner` — disabled by default upstream
+///   (kubeadm `cluster-info` flow; agent join uses its own token store);
+/// * `node-ipam` — one node, the pod CIDR is server configuration; the
+///   multi-node allocator belongs to the networking node of the graph;
+/// * `storageversion-garbage-collector`, `storage-version-migrator` — one
+///   API server, one storage version per kind;
+/// * `resourceclaim`, `resourcepoolstatusrequest`, `device-taint-eviction`
+///   — Dynamic Resource Allocation, whose API group is not served;
+/// * `podgroup-protection`, `podcertificaterequest-cleaner`,
+///   `kube-apiserver-serving-clustertrustbundle-publisher`,
+///   `volumeattributesclass-protection`, `selinux-warning` — guard API
+///   kinds (PodGroup, PodCertificateRequest, ClusterTrustBundle,
+///   VolumeAttributesClass) or a kubelet feature (SELinux mount
+///   relabeling) that this server does not have;
+/// * cloud-provider controllers (`cloud-node`, `cloud-node-lifecycle`,
+///   `service-lb`, `node-route`) — not part of `kube-controller-manager`
+///   since the cloud-controller-manager split.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum ControllerName {
     /// `replicaset`.
@@ -140,6 +207,12 @@ pub enum ControllerName {
     StatefulSet,
     /// `job` (also runs TTL-after-finished cleanup).
     Job,
+    /// `cronjob` (`batch/v1` CronJobs: creates Jobs on schedule).
+    CronJob,
+    /// `horizontal-pod-autoscaler` (`autoscaling/v2`).
+    HorizontalPodAutoscaler,
+    /// `resourcequota` (recalculates `ResourceQuota.status`).
+    ResourceQuota,
     /// `disruption` (PodDisruptionBudget status).
     Disruption,
     /// `node-lifecycle` (node health, condition taints, taint eviction).
@@ -148,11 +221,17 @@ pub enum ControllerName {
     /// cleanup, deallocation, and delete-protection finalizer; opt-in because
     /// `resource.k8s.io/v1` is opt-in on the API server).
     ResourceClaim,
+    /// `replicationcontroller` (`core/v1` ReplicationController).
+    ReplicationController,
+    /// `endpoints` (legacy `core/v1` selector-backed Endpoints).
+    Endpoints,
+    /// `endpointslice-mirroring` (mirrors selector-less `v1` Endpoints into `EndpointSlice`s).
+    EndpointSliceMirroring,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 24] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -163,6 +242,9 @@ impl ControllerName {
         Self::DaemonSet,
         Self::StatefulSet,
         Self::Job,
+        Self::CronJob,
+        Self::HorizontalPodAutoscaler,
+        Self::ResourceQuota,
         Self::Disruption,
         Self::NodeLifecycle,
         Self::PersistentVolumeBinder,
@@ -171,6 +253,9 @@ impl ControllerName {
         Self::VacProtection,
         Self::AttachDetach,
         Self::ResourceClaim,
+        Self::ReplicationController,
+        Self::Endpoints,
+        Self::EndpointSliceMirroring,
     ];
 
     /// Controllers enabled by default and by `--controllers=*`. The Track 09
@@ -178,7 +263,7 @@ impl ControllerName {
     /// attach/detach controller watch `storage.k8s.io/v1` kinds, which an API
     /// server without the storage group cannot serve (their caches would
     /// never sync).
-    pub const DEFAULT: [Self; 12] = [
+    pub const DEFAULT: [Self; 18] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -189,8 +274,14 @@ impl ControllerName {
         Self::DaemonSet,
         Self::StatefulSet,
         Self::Job,
+        Self::CronJob,
+        Self::HorizontalPodAutoscaler,
+        Self::ResourceQuota,
         Self::Disruption,
         Self::NodeLifecycle,
+        Self::ReplicationController,
+        Self::Endpoints,
+        Self::EndpointSliceMirroring,
     ];
 
     /// `true` for the Track 09 storage controllers.
@@ -225,9 +316,15 @@ impl ControllerName {
             Self::DaemonSet => "daemonset-controller",
             Self::StatefulSet => "statefulset-controller",
             Self::Job => "job-controller",
+            Self::CronJob => "cronjob-controller",
+            Self::HorizontalPodAutoscaler => "horizontal-pod-autoscaler-controller",
+            Self::ResourceQuota => "resourcequota-controller",
             Self::Disruption => "disruption-controller",
             Self::NodeLifecycle => "node-lifecycle-controller",
             Self::ResourceClaim => "resourceclaim-controller",
+            Self::ReplicationController => "replicationcontroller-controller",
+            Self::Endpoints => "endpoints-controller",
+            Self::EndpointSliceMirroring => "endpointslice-mirroring-controller",
         }
     }
 
@@ -293,6 +390,11 @@ pub struct ControllerManagerConfig {
     pub node_lifecycle: NodeLifecycleConfig,
     /// Disruption: how long an eviction's `disruptedPods` entry lasts.
     pub pdb_deletion_timeout: Duration,
+    /// HPA: transport for the metrics APIs. `None` reads them through the
+    /// manager's client; a server embedding the manager passes a fetch over
+    /// its own HTTP surface so aggregated (external / custom) metrics APIs
+    /// are reachable.
+    pub hpa_metrics: Option<MetricsFetch>,
 }
 
 /// Default [`ControllerManagerConfig::lease_shutdown_grace`].
@@ -318,6 +420,7 @@ impl Default for ControllerManagerConfig {
             ambiguous_create_fence: DEFAULT_AMBIGUOUS_CREATE_FENCE,
             node_lifecycle: NodeLifecycleConfig::default(),
             pdb_deletion_timeout: DEFAULT_DELETION_TIMEOUT,
+            hpa_metrics: None,
         }
     }
 }
@@ -729,8 +832,12 @@ struct WorkloadInformers {
     statefulsets: Option<SharedIndexInformer<Kube<StatefulSet>>>,
     pvcs: Option<SharedIndexInformer<PvcObj>>,
     jobs: Option<SharedIndexInformer<Kube<Job>>>,
+    cronjobs: Option<SharedIndexInformer<Kube<CronJob>>>,
+    hpas: Option<SharedIndexInformer<HpaObj>>,
+    quotas: Option<SharedIndexInformer<Kube<ResourceQuota>>>,
     pdbs: Option<SharedIndexInformer<Kube<PodDisruptionBudget>>>,
     rcs: Option<SharedIndexInformer<Kube<ReplicationController>>>,
+    endpoints: Option<SharedIndexInformer<Kube<Endpoints>>>,
     /// `kube-node-lease` Leases (NodeLifecycle heartbeats).
     node_leases: Option<SharedIndexInformer<Kube<Lease>>>,
 }
@@ -746,17 +853,28 @@ impl WorkloadInformers {
             on(ControllerName::StatefulSet),
         );
         let pdb = on(ControllerName::Disruption);
+        let quota = on(ControllerName::ResourceQuota);
+        let rc = on(ControllerName::ReplicationController);
+        let ep = on(ControllerName::Endpoints) || on(ControllerName::EndpointSliceMirroring);
         let opt = |want: bool| want.then_some(());
         Ok(Self {
             revisions: opt(ds || sts).map(|()| f.informer()).transpose()?,
             daemonsets: opt(ds).map(|()| f.informer()).transpose()?,
             statefulsets: opt(sts || pdb).map(|()| f.informer()).transpose()?,
-            pvcs: opt(sts).map(|()| f.informer()).transpose()?,
-            jobs: opt(on(ControllerName::Job))
+            pvcs: opt(sts || quota).map(|()| f.informer()).transpose()?,
+            jobs: opt(on(ControllerName::Job) || on(ControllerName::CronJob))
                 .map(|()| f.informer())
                 .transpose()?,
+            cronjobs: opt(on(ControllerName::CronJob))
+                .map(|()| f.informer())
+                .transpose()?,
+            hpas: opt(on(ControllerName::HorizontalPodAutoscaler))
+                .map(|()| f.informer())
+                .transpose()?,
+            quotas: opt(quota).map(|()| f.informer()).transpose()?,
             pdbs: opt(pdb).map(|()| f.informer()).transpose()?,
-            rcs: opt(pdb).map(|()| f.informer()).transpose()?,
+            rcs: opt(pdb || quota || rc).map(|()| f.informer()).transpose()?,
+            endpoints: opt(ep).map(|()| f.informer()).transpose()?,
             node_leases: opt(on(ControllerName::NodeLifecycle))
                 .map(|()| {
                     f.informer_with(
@@ -1053,6 +1171,9 @@ where
                 ControllerName::DaemonSet
                 | ControllerName::StatefulSet
                 | ControllerName::Job
+                | ControllerName::CronJob
+                | ControllerName::HorizontalPodAutoscaler
+                | ControllerName::ResourceQuota
                 | ControllerName::Disruption
                 | ControllerName::NodeLifecycle => {
                     build_workload(name, &ctrl_ctx, config, inf, cfg)?
@@ -1064,6 +1185,11 @@ where
                         .ok_or_else(|| missing_informer(name))?;
                     let r = ResourceClaimController::new(ctrl_ctx, rc_inf);
                     entry_arc(name, r.into_controller(config, rc_inf)?)
+                }
+                ControllerName::ReplicationController
+                | ControllerName::Endpoints
+                | ControllerName::EndpointSliceMirroring => {
+                    build_conformance(name, &ctrl_ctx, config, inf, cfg)?
                 }
                 storage => build_storage(storage, &ctrl_ctx, config, inf, cfg)?,
             };
@@ -1379,6 +1505,53 @@ where
             e.pre_term = Some(Arc::new(reset));
             e
         }
+        ControllerName::CronJob => {
+            let i = CronJobInformers {
+                cronjobs: w.cronjobs.clone().ok_or_else(missing)?,
+                jobs: w.jobs.clone().ok_or_else(missing)?,
+            };
+            entry_arc(
+                name,
+                CronJobController::new(ctx.clone(), &i).into_controller(config, &i)?,
+            )
+        }
+        ControllerName::HorizontalPodAutoscaler => {
+            let i = HpaInformers {
+                hpas: w.hpas.clone().ok_or_else(missing)?,
+                pods: inf.pods.clone(),
+            };
+            let metrics = cfg.hpa_metrics.clone().map_or_else(
+                || {
+                    RestMetricsClient::from_client(
+                        ctx.client.clone(),
+                        ctx.request.clone(),
+                        cfg.registry.clone(),
+                    )
+                },
+                |fetch| RestMetricsClient::new(fetch, cfg.registry.clone()),
+            );
+            entry_arc(
+                name,
+                HorizontalController::new(ctx.clone(), &i, metrics, cfg.registry.clone())
+                    .into_controller(config, &i)?,
+            )
+        }
+        ControllerName::ResourceQuota => {
+            let i = QuotaInformers {
+                quotas: w.quotas.clone().ok_or_else(missing)?,
+                pods: inf.pods.clone(),
+                services: inf.svcs.clone(),
+                claims: w.pvcs.clone().ok_or_else(missing)?,
+                config_maps: inf.cms.clone(),
+                secrets: inf.secrets.clone(),
+                replication_controllers: w.rcs.clone().ok_or_else(missing)?,
+            };
+            entry(
+                name,
+                ResourceQuotaController::new(ctx.clone(), &i, cfg.registry.clone())
+                    .into_controller(config, &i)?,
+            )
+        }
         ControllerName::Disruption => {
             let i = DisruptionInformers {
                 pdbs: w.pdbs.clone().ok_or_else(missing)?,
@@ -1401,6 +1574,56 @@ where
             };
             let r = NodeLifecycleController::new(ctx.clone(), &i, cfg.node_lifecycle.clone());
             entry_arc(name, r.into_controller(config, &i)?)
+        }
+    })
+}
+
+/// Builds one conformance controller (ReplicationController, Endpoints,
+/// EndpointSliceMirroring).
+fn build_conformance<C, F>(
+    name: ControllerName,
+    ctx: &ControllerContext<C, ManagerWriteSink<C, F>>,
+    config: ControllerConfig,
+    inf: &Informers,
+    cfg: &ControllerManagerConfig,
+) -> Result<Entry, ControllerError>
+where
+    C: RkClient + Clone + 'static,
+    F: FencedCollectionWriteClient + Clone + 'static,
+{
+    let w = &inf.workloads;
+    let missing = || missing_workload_informer(name);
+    Ok(match name {
+        ControllerName::ReplicationController => {
+            let expectations =
+                ControllerExpectations::with_ttl(DEFAULT_EXPECTATIONS_TIMEOUT, cfg.clock.clone())?;
+            let i = ReplicationControllerInformers {
+                replication_controllers: w.rcs.clone().ok_or_else(missing)?,
+                pods: inf.pods.clone(),
+            };
+            let r = ReplicationControllerController::new(ctx.clone(), &i, expectations);
+            let reset = r.term_reset_hook();
+            let mut e = entry(name, r.into_controller(config, &i)?);
+            e.pre_term = Some(Arc::new(reset));
+            e
+        }
+        ControllerName::Endpoints => {
+            let i = EndpointsInformers {
+                services: inf.svcs.clone(),
+                pods: inf.pods.clone(),
+                endpoints: w.endpoints.clone().ok_or_else(missing)?,
+            };
+            let r = EndpointsController::new(ctx.clone(), &i);
+            entry(name, r.into_controller(config, &i)?)
+        }
+        _ => {
+            let i = EndpointSliceMirroringInformers {
+                endpoints: w.endpoints.clone().ok_or_else(missing)?,
+                slices: inf.slices.clone(),
+                services: inf.svcs.clone(),
+            };
+            let r = EndpointSliceMirroringController::new(ctx.clone(), &i);
+            entry(name, r.into_controller(config, &i)?)
         }
     })
 }
@@ -1912,6 +2135,7 @@ mod tests {
             ControllerName::DaemonSet,
             ControllerName::StatefulSet,
             ControllerName::Job,
+            ControllerName::CronJob,
             ControllerName::Disruption,
             ControllerName::NodeLifecycle,
         ] {

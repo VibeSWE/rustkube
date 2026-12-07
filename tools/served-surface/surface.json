@@ -1964,10 +1964,6 @@
     }
   },
   "missing": [
-    "autoscaling/v2/horizontalpodautoscalers",
-    "autoscaling/v2/horizontalpodautoscalers/status",
-    "batch/v1/cronjobs",
-    "batch/v1/cronjobs/status",
     "certificates.k8s.io/v1/clustertrustbundles",
     "certificates.k8s.io/v1/podcertificaterequests",
     "certificates.k8s.io/v1/podcertificaterequests/status",

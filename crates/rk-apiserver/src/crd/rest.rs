@@ -54,8 +54,8 @@ use crate::auth::{AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, MAX_RETRIES,
-    REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers, encode_continue,
+    ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, MAX_RETRIES, NS_FENCE_ATTEMPTS,
+    NamespaceFence, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers, encode_continue,
     encode_inconsistent_continue, grow_list_fetch_limit, mark_as_deleting, parse_rv, rel_key,
     rv_string, validate_list_params,
 };
@@ -104,6 +104,9 @@ enum PutOutcome {
     /// The object and CRD are both unchanged, but a side op (e.g. a
     /// `ResourceQuota` or namespace quota generation key) raced.
     SideConflict,
+    /// A create's namespace moved off its [`NamespaceFence`] (see
+    /// [`ApiPipeline::cr_create`]): nothing was written; re-admit.
+    NamespaceChanged,
 }
 
 /// What one cleanup pass ([`ApiPipeline::delete_all_custom_resources`])
@@ -894,6 +897,7 @@ where
         side: &[BatchOp],
         mode: Fence,
         quota: Option<&CrQuota<'_>>,
+        ns_fence: Option<&NamespaceFence>,
     ) -> ApiResult<PutOutcome> {
         let mut crd = Arc::clone(&r.crd);
         let mut ver = Arc::clone(&r.ver);
@@ -922,7 +926,7 @@ where
                 None => QuotaCharge::none(),
             };
             let mut ops = Vec::with_capacity(
-                2 + usize::from(lease_fence.is_some()) + side.len() + charge.ops.len(),
+                3 + usize::from(lease_fence.is_some()) + side.len() + charge.ops.len(),
             );
             ops.push(BatchOp {
                 key: Bytes::copy_from_slice(key.as_bytes()),
@@ -942,6 +946,12 @@ where
             }
             ops.extend_from_slice(side);
             ops.extend(charge.ops.iter().cloned());
+            if let Some(f) = ns_fence {
+                ops.push(BatchOp::check(
+                    Bytes::copy_from_slice(f.key.as_bytes()),
+                    f.expect,
+                ));
+            }
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
             let committed = self.store.batch_txn(req).await;
             drop(charge);
@@ -959,6 +969,11 @@ where
                 f.ensure_live(r.gr(), name)?;
                 if self.fence_lost(f).await? {
                     return Err(crate::fence::fence_conflict(r.gr(), name));
+                }
+            }
+            if let Some(f) = ns_fence {
+                if !self.cr_namespace_unchanged(r, name, f).await? {
+                    return Ok(PutOutcome::NamespaceChanged);
                 }
             }
             if mode == Fence::Strict {
@@ -1011,6 +1026,29 @@ where
             };
         }
         Err(ApiError::conflict_modified(r.gr(), name).storage_race())
+    }
+
+    /// Whether the namespace a create fenced (see [`Self::cr_put`]) is
+    /// still at the fenced revision (or still absent).
+    #[cold]
+    #[inline(never)]
+    async fn cr_namespace_unchanged(
+        &self,
+        r: &CrRef,
+        name: &str,
+        f: &NamespaceFence,
+    ) -> ApiResult<bool> {
+        let (cur, _) = self
+            .store
+            .get(f.key.as_bytes(), None)
+            .await
+            .map_err(|e| ApiError::store(r.gr(), name, &e))?;
+        let cur = cur.map(|e| e.mod_rev);
+        Ok(match f.expect {
+            ExpectRev::Any => true,
+            ExpectRev::Absent => cur.is_none(),
+            ExpectRev::Exact(rev) => cur == Some(rev),
+        })
     }
 
     /// The live CRD behind a stale snapshot entry, re-pointed at its
@@ -1190,6 +1228,7 @@ where
             ns: &meta.namespace,
             name,
             sub: "",
+            ns_pin: None,
         };
         let opts = w.opts(id);
         if self.static_admits() {
@@ -1236,6 +1275,7 @@ where
             ns,
             name,
             sub: "scale",
+            ns_pin: None,
         };
         let old_ao = AdmissionObject::scale(old.clone());
         let opts = w.opts(id);
@@ -1618,11 +1658,22 @@ where
 
     /// CREATE: mutating admission, `BeforeCreate`, validation, validating
     /// admission and the fenced `RetryGenerateName` store write.
+    ///
+    /// A namespaced create (admitted, not a dry run) reads its namespace
+    /// ONCE, exactly like a built-in create (`ApiPipeline::create`):
+    /// admission (`NamespaceLifecycle`) evaluates that pinned read and the
+    /// create transaction asserts the namespace's storage revision next to
+    /// the object and CRD revisions. A namespace that started terminating,
+    /// or was finalized and deleted, between admission and commit fails the
+    /// commit atomically; the whole create is re-admitted against the fresh
+    /// namespace and rejected (`403` terminating / `404` gone), so no
+    /// orphaned custom resource survives. Benign namespace updates merely
+    /// retry (a bounded number of times, then `409`).
     pub(crate) async fn cr_create(
         &self,
         r: &CrRef,
         ns: &str,
-        mut obj: Value,
+        obj: Value,
         mut meta: ObjectMeta,
         w: CrWrite<'_>,
     ) -> ApiResult<Value> {
@@ -1636,12 +1687,66 @@ where
             }
             meta.resource_version.clear();
         }
+        for _ in 1..NS_FENCE_ATTEMPTS {
+            let Some(fence) = self.cr_namespace_fence(r, ns, w).await? else {
+                return Box::pin(self.cr_create_admitted(r, ns, obj, meta, w, None))
+                    .await?
+                    .ok_or_else(|| cr_namespace_kept_changing(r, ns));
+            };
+            let attempt = Box::pin(self.cr_create_admitted(
+                r,
+                ns,
+                obj.clone(),
+                meta.clone(),
+                w,
+                Some(&fence),
+            ))
+            .await?;
+            if let Some(out) = attempt {
+                return Ok(out);
+            }
+        }
+        let fence = self.cr_namespace_fence(r, ns, w).await?;
+        Box::pin(self.cr_create_admitted(r, ns, obj, meta, w, fence.as_ref()))
+            .await?
+            .ok_or_else(|| cr_namespace_kept_changing(r, ns))
+    }
+
+    /// The namespace fence of a custom-resource create in `ns` (see
+    /// [`Self::cr_create`]); `None` for cluster-scoped CRDs, dry runs,
+    /// unadmitted internal writes and pipelines without built-in admission
+    /// (nothing consults the namespace then).
+    async fn cr_namespace_fence(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Option<NamespaceFence>> {
+        if !r.crd.namespaced || w.dry_run || w.identity.is_none() {
+            return Ok(None);
+        }
+        self.namespace_fence_in(r.gr(), ns).await
+    }
+
+    /// One attempt of [`Self::cr_create`]; `Ok(None)` when the namespace
+    /// moved off `ns_fence` before the commit (nothing was written;
+    /// re-admit).
+    async fn cr_create_admitted(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        mut obj: Value,
+        mut meta: ObjectMeta,
+        w: CrWrite<'_>,
+        ns_fence: Option<&NamespaceFence>,
+    ) -> ApiResult<Option<Value>> {
         let name = meta.name.clone();
         let a = Admit {
             op: AdmissionOperation::Create,
             ns,
             name: &name,
             sub: "",
+            ns_pin: ns_fence.map(|f| &f.pin),
         };
         self.cr_admit_mutate(r, &a, &mut obj, &mut meta, None, w)
             .await?;
@@ -1682,11 +1787,13 @@ where
         }
         validate(&r.crd, &r.ver, &obj, &meta, None)?;
         self.cr_admit_validate(r, &a, &obj, &meta, None, w).await?;
-        Box::pin(self.cr_store_create(r, obj, meta, generated, w.dry_run)).await
+        Box::pin(self.cr_store_create(r, obj, meta, generated, w.dry_run, ns_fence)).await
     }
 
     /// Commits a validated custom-resource create with `ResourceQuota` count
     /// charging and bounded retries on `generateName` or quota races.
+    /// `Ok(None)`: the namespace moved off `ns_fence` (nothing was written;
+    /// re-admit, see [`Self::cr_create`]).
     async fn cr_store_create(
         &self,
         r: &CrRef,
@@ -1694,7 +1801,8 @@ where
         mut meta: ObjectMeta,
         generated: bool,
         dry_run: bool,
-    ) -> ApiResult<Value> {
+        ns_fence: Option<&NamespaceFence>,
+    ) -> ApiResult<Option<Value>> {
         let (mut renames, mut quota_races) = (0usize, 0usize);
         loop {
             let key = r.key(&meta.namespace, &meta.name);
@@ -1725,7 +1833,7 @@ where
                 if self.cr_entry(r, &key, &meta.name).await?.is_some() {
                     return Err(ApiError::already_exists(r.gr(), &meta.name));
                 }
-                return Ok(obj);
+                return Ok(Some(obj));
             }
             // The count charge is evaluated inside `cr_put`, after the
             // storage encoding's conversion webhook call (never under the
@@ -1741,6 +1849,7 @@ where
                     &[],
                     Fence::Create,
                     quota.as_ref(),
+                    ns_fence,
                 )
                 .await?;
             match res {
@@ -1749,8 +1858,9 @@ where
                         obj = o;
                     }
                     set_rv(&mut obj, &rv_string(put.rev));
-                    return Ok(obj);
+                    return Ok(Some(obj));
                 }
+                PutOutcome::NamespaceChanged => return Ok(None),
                 PutOutcome::SideConflict => {
                     quota_races += 1;
                     if quota_races >= ALLOC_ATTEMPTS {
@@ -1833,6 +1943,7 @@ where
             ns,
             name,
             sub,
+            ns_pin: None,
         };
         let (mut new, mut nmeta) = (new, nmeta);
         if sub != "scale" {
@@ -1942,6 +2053,7 @@ where
                             &charge.ops,
                             Fence::Write,
                             None,
+                            None,
                         )
                         .await?;
                     drop(charge);
@@ -1950,7 +2062,8 @@ where
                             deleted = true;
                             break;
                         }
-                        PutOutcome::SideConflict => {}
+                        // No namespace fence on an update: unreachable.
+                        PutOutcome::SideConflict | PutOutcome::NamespaceChanged => {}
                         PutOutcome::ObjectConflict => {
                             return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
                         }
@@ -1993,6 +2106,7 @@ where
                 Some(&entry.value),
                 &[],
                 Fence::Write,
+                None,
                 None,
             )
             .await?
@@ -2457,11 +2571,14 @@ where
                             &[],
                             Fence::Write,
                             None,
+                            None,
                         )
                         .await?
                     {
                         PutOutcome::Committed(put) => set_rv(&mut obj, &rv_string(put.rev)),
-                        PutOutcome::ObjectConflict | PutOutcome::SideConflict => continue,
+                        PutOutcome::ObjectConflict
+                        | PutOutcome::SideConflict
+                        | PutOutcome::NamespaceChanged => continue,
                     }
                 }
                 return Ok((obj, false));
@@ -2491,6 +2608,7 @@ where
                         None,
                         &charge.ops,
                         Fence::Write,
+                        None,
                         None,
                     )
                     .await?;
@@ -2645,6 +2763,7 @@ where
                         &charge.ops,
                         Fence::Strict,
                         None,
+                        None,
                     )
                     .await?;
                 drop(charge);
@@ -2667,6 +2786,7 @@ where
                     None,
                     &[],
                     Fence::Strict,
+                    None,
                     None,
                 )
                 .await?
@@ -2700,6 +2820,18 @@ fn isolated_prefix(crd: &CompiledCrd) -> ApiResult<String> {
         return Err(foreign_prefix(&prefix, &crd.name));
     }
     Ok(prefix)
+}
+
+/// `409` after [`NS_FENCE_ATTEMPTS`] namespace changes during one
+/// custom-resource create.
+#[cold]
+#[inline(never)]
+fn cr_namespace_kept_changing(r: &CrRef, ns: &str) -> ApiError {
+    ApiError::conflict(
+        r.gr(),
+        ns,
+        "the namespace kept changing while the object was being created; retry",
+    )
 }
 
 #[cold]

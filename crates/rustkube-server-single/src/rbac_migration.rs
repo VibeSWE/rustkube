@@ -25,6 +25,12 @@
 //!         // function narrows/extends `rules` in place and returns whether
 //!         // it changed anything; it MUST be idempotent.
 //!         Step::Edit { role: "system:node", edit: narrow_volume_attachment_reads },
+//!         // A NEW role + binding whose binding may only ever bind the role's
+//!         // exact default (fail closed on a conflicting existing object).
+//!         Step::FencedGrant { role: my_cluster_role, binding: my_cluster_role_binding },
+//!         // A binding to an EXISTING stock bootstrap role, created only while
+//!         // that role is exactly stock (skipped with a warning otherwise).
+//!         Step::VerifiedBinding { binding: my_node_binding },
 //!     ],
 //! },
 //! ```
@@ -63,17 +69,23 @@ use crate::authz::{
     MIGRATION_V3_CONTROLLER_MANAGER, MIGRATION_V4_CONTROLLER_MANAGER,
     MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V6_CONTROLLER_IDENTITIES,
     MIGRATION_V7_STORAGE_PROTECTION, MIGRATION_V8_WORKLOAD_CONTROLLERS,
-    MIGRATION_V9_VOLUME_CONTROLLERS, MIGRATION_V10_DEVICE_TAINT_EVICTION, ROLE_CONTROLLER_MANAGER,
+    MIGRATION_V9_VOLUME_CONTROLLERS, MIGRATION_V10_DEVICE_TAINT_EVICTION,
+    MIGRATION_V11_CONTROLLERS_REST, MIGRATION_V12_CSR_AUTOAPPROVE, ROLE_CONTROLLER_MANAGER,
     controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    controller_manager_cluster_role_r1, device_taint_eviction_controller_cluster_role,
+    controller_manager_cluster_role_r1, controller_manager_rest_cluster_role,
+    controller_manager_rest_cluster_role_binding, device_taint_eviction_controller_cluster_role,
     device_taint_eviction_controller_cluster_role_binding, garbage_collector_cluster_role,
     garbage_collector_cluster_role_binding, namespace_controller_cluster_role,
-    namespace_controller_cluster_role_binding, read_rbac_migration_marker,
+    namespace_controller_cluster_role_binding, node_autoapprove_bootstrap_cluster_role_binding,
+    node_autoapprove_rotation_cluster_role_binding, read_rbac_migration_marker,
     storage_protection_cluster_role, storage_protection_cluster_role_binding,
     volume_controllers_cluster_role, volume_controllers_cluster_role_binding,
     write_rbac_migration_marker,
 };
-use crate::bootstrap::{ClusterRoleBindingObj, ClusterRoleObj};
+use crate::bootstrap::{
+    ClusterRoleBindingObj, ClusterRoleObj, ensure_fenced_role_grant,
+    ensure_verified_csr_autoapprove_binding,
+};
 use crate::error::{ServerError, err_bootstrap};
 
 /// One step of a [`Row`] (see the module documentation).
@@ -104,6 +116,29 @@ pub enum Step {
         role: &'static str,
         /// Idempotent rule-wise edit.
         edit: fn(&mut Vec<PolicyRule>) -> bool,
+    },
+    /// First grant of a built-in `ClusterRole` whose binding may only bind
+    /// the role's EXACT default: an absent role is created; the binding is
+    /// created through the audited bootstrap API fenced on the storage
+    /// revision at which the role was verified to carry exactly `role`'s
+    /// rules (no `aggregationRule`). An existing role or binding that
+    /// differs from its default fails the start closed (nothing written,
+    /// marker not recorded): see [`crate::bootstrap::ensure_fenced_role_grant`].
+    FencedGrant {
+        /// The role's current default.
+        role: fn() -> ClusterRole,
+        /// The binding's default.
+        binding: fn() -> ClusterRoleBinding,
+    },
+    /// A binding to an EXISTING stock bootstrap `ClusterRole`, created
+    /// (audited, fenced on the target role's verified storage revision) only
+    /// while that role carries exactly its stock rules with no
+    /// `aggregationRule`; a widened, aggregated or absent target is skipped
+    /// with a warning and an existing binding is left as it is: see
+    /// [`crate::bootstrap::ensure_verified_csr_autoapprove_binding`].
+    VerifiedBinding {
+        /// The binding's default.
+        binding: fn() -> ClusterRoleBinding,
     },
 }
 
@@ -205,6 +240,32 @@ pub const MIGRATIONS: &[Row] = &[
             role: device_taint_eviction_controller_cluster_role,
             binding: device_taint_eviction_controller_cluster_role_binding,
         }],
+    },
+    // The `rk-controllers-rest` controllers (CronJob, HPA, ResourceQuota,
+    // ReplicationController, Endpoints, EndpointSlice mirroring) run in the
+    // server: their additive role (the V9 pattern — the controller-manager
+    // role is not patched), bound only while it is exactly stock.
+    Row {
+        marker: MIGRATION_V11_CONTROLLERS_REST,
+        steps: &[Step::FencedGrant {
+            role: controller_manager_rest_cluster_role,
+            binding: controller_manager_rest_cluster_role_binding,
+        }],
+    },
+    // The in-process CSR approver auto-approves kubelet client certificates
+    // through these revocable bindings to the stock `nodeclient` /
+    // `selfnodeclient` bootstrap roles, each created only while its target
+    // role is exactly stock.
+    Row {
+        marker: MIGRATION_V12_CSR_AUTOAPPROVE,
+        steps: &[
+            Step::VerifiedBinding {
+                binding: node_autoapprove_rotation_cluster_role_binding,
+            },
+            Step::VerifiedBinding {
+                binding: node_autoapprove_bootstrap_cluster_role_binding,
+            },
+        ],
     },
 ];
 
@@ -547,16 +608,17 @@ pub(crate) async fn run<C: RkClient, S: KvStore>(
     };
     for row in MIGRATIONS.iter().skip(start) {
         for step in row.steps {
-            apply(client, ctx, step).await?;
+            apply(client, ctx, store, step).await?;
         }
         write_rbac_migration_marker(store, row.marker).await?;
     }
     Ok(())
 }
 
-async fn apply<C: RkClient>(
+async fn apply<C: RkClient, S: KvStore>(
     client: &C,
     ctx: &RequestContext,
+    store: &S,
     step: &Step,
 ) -> Result<(), ServerError> {
     match *step {
@@ -589,6 +651,25 @@ async fn apply<C: RkClient>(
                     RuleEdit::Unchanged
                 }
             })
+            .await?;
+        }
+        Step::FencedGrant { role, binding } => {
+            Box::pin(ensure_fenced_role_grant(
+                client,
+                ctx,
+                store,
+                &role(),
+                &binding(),
+            ))
+            .await?;
+        }
+        Step::VerifiedBinding { binding } => {
+            Box::pin(ensure_verified_csr_autoapprove_binding(
+                client,
+                ctx,
+                store,
+                &binding(),
+            ))
             .await?;
         }
     }
@@ -690,16 +771,22 @@ mod tests {
                 b"v8-workload-controllers",
                 b"v9-volume-controllers",
                 b"v10-device-taint-eviction",
+                b"v11-controllers-rest",
+                b"v12-csr-autoapprove",
             ]
         );
-        assert_eq!(latest_marker(), b"v10-device-taint-eviction");
+        assert_eq!(latest_marker(), b"v12-csr-autoapprove");
         assert_eq!(
-            position(Some(b"v9-volume-controllers")),
+            position(Some(b"v11-controllers-rest")),
             Position::Next(MIGRATIONS.len() - 1)
         );
         assert_eq!(
-            position(Some(b"v8-workload-controllers")),
+            position(Some(b"v10-device-taint-eviction")),
             Position::Next(MIGRATIONS.len() - 2)
+        );
+        assert_eq!(
+            position(Some(b"v9-volume-controllers")),
+            Position::Next(MIGRATIONS.len() - 3)
         );
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
@@ -708,7 +795,16 @@ mod tests {
             position(Some(latest_marker())),
             Position::Next(MIGRATIONS.len())
         );
-        assert_eq!(position(Some(b"v10-from-the-future")), Position::Unknown);
+        assert_eq!(position(Some(b"v13-from-the-future")), Position::Unknown);
+        // The markers of the unmerged `rk-controllers-rest` drafts were never
+        // shipped on this line: unknown, so nothing runs over them.
+        for draft in [
+            &b"v5-controller-manager-rest"[..],
+            b"v6-controllers-rest-rbac",
+            b"v7-controller-manager-gc",
+        ] {
+            assert_eq!(position(Some(draft)), Position::Unknown);
+        }
         // The rejected rk-csi-local draft marker (a controller-manager role
         // patch) was never shipped: unknown, so nothing runs over it.
         assert_eq!(
@@ -851,8 +947,10 @@ mod tests {
         use crate::authz::{
             ROLE_DEVICE_TAINT_EVICTION_CONTROLLER, USER_DEVICE_TAINT_EVICTION_CONTROLLER,
         };
-        let row = MIGRATIONS.last().unwrap();
-        assert_eq!(row.marker, MIGRATION_V10_DEVICE_TAINT_EVICTION);
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V10_DEVICE_TAINT_EVICTION)
+            .unwrap();
         assert_eq!(row.steps.len(), 1);
         let Some(Step::Grant { role, binding }) = row.steps.first().copied() else {
             panic!("V10 must be a single Grant step");

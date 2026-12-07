@@ -989,7 +989,7 @@ async fn admission_adds_protection_finalizers_before_any_reconcile() {
 /// unscheduled `Pending` pod (`spec.nodeName == ""`) never holds a deleting
 /// claim (the scheduler refuses to schedule onto a deleting claim, so holding
 /// would deadlock), while a scheduled pod (`!spec.nodeName.is_empty()`) still
-/// holds it until the pod is deleted or terminal.
+/// holds it until the pod is deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unscheduled_pending_pod_releases_deleting_pvc_while_scheduled_pod_holds_it() {
     let server = FakeServer::new();
@@ -1050,6 +1050,74 @@ async fn unscheduled_pending_pod_releases_deleting_pvc_while_scheduled_pod_holds
         "pend",
         "claim released once the scheduled pod is gone",
         || pvc_of(&server, "pend", "sched").is_none(),
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R2 P1-3: upstream `podUsesPVCForDeletion` lifecycle predicate:
+/// an unscheduled `Pending` pod does NOT hold a terminating PVC, while a
+/// scheduled terminal (`Succeeded`) pod still holds a direct PVC until the
+/// pod is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unscheduled_pending_pod_releases_and_scheduled_terminal_holds_claim() {
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "pend").await;
+    server.create_now(pvc("pend", "unsched-data", "1Gi", "std"));
+    server.create_now(pvc("pend", "term-data", "1Gi", "std"));
+    let h = start(&server, storage_config(&[ControllerName::PvcProtection])).await;
+    eventually(&server, "pend", "both claims protected", || {
+        ["unsched-data", "term-data"].iter().all(|name| {
+            pvc_of(&server, "pend", name).is_some_and(|c| {
+                c.metadata
+                    .finalizers
+                    .iter()
+                    .any(|f| f == PVC_PROTECTION_FINALIZER)
+            })
+        })
+    })
+    .await;
+
+    // 1. Unscheduled Pending pod does NOT block PVC deletion.
+    server.create_now(pod_with_claims("pend", "waiting", &["unsched-data"]));
+    assert!(
+        server
+            .get::<Pod>("pend", "waiting")
+            .is_some_and(|p| p.spec.node_name.is_empty()),
+        "pod is unscheduled"
+    );
+    server.delete_now::<PersistentVolumeClaim>("pend", "unsched-data");
+    eventually(
+        &server,
+        "pend",
+        "claim of an unscheduled Pending pod is released",
+        || pvc_of(&server, "pend", "unsched-data").is_none(),
+    )
+    .await;
+
+    // 2. Scheduled terminal (Succeeded) pod STILL holds its direct PVC until deleted.
+    let mut done_pod = pod_with_claims("pend", "done", &["term-data"]);
+    done_pod.spec.node_name = "node-a".to_owned();
+    done_pod.status.phase = "Succeeded".to_owned();
+    let created = server.create_now(done_pod);
+    let mut with_status = created;
+    with_status.status.phase = "Succeeded".to_owned();
+    server.update_status_now(with_status);
+
+    server.delete_now::<PersistentVolumeClaim>("pend", "term-data");
+    consistently(
+        "scheduled Succeeded pod still holds direct PVC",
+        Duration::from_millis(500),
+        || pvc_of(&server, "pend", "term-data").is_some(),
+    )
+    .await;
+    server.delete_now::<Pod>("pend", "done");
+    eventually(
+        &server,
+        "pend",
+        "claim released once the scheduled terminal pod is gone",
+        || pvc_of(&server, "pend", "term-data").is_none(),
     )
     .await;
     stop(h).await;

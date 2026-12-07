@@ -19,6 +19,7 @@ rk-api-apps.workspace = true
 rk-api-authentication.workspace = true
 rk-api-authorization.workspace = true
 rk-api-autoscaling.workspace = true
+rk-api-batch.workspace = true
 rk-api-certificates.workspace = true
 rk-api-coordination.workspace = true
 rk-api-discovery.workspace = true
@@ -30,7 +31,6 @@ rk-api-rbac.workspace = true
 rk-api-scheduling.workspace = true
 # Served-surface groups: `batch/v1` Jobs, `storage.k8s.io/v1`, `node.k8s.io/v1`,
 # and `resource.k8s.io/v1` `ResourceClaim` (opt-in `with_dynamic_resources`).
-rk-api-batch.workspace = true
 rk-api-storage.workspace = true
 rk-api-node.workspace = true
 rk-api-resource.workspace = true
