@@ -18,33 +18,34 @@
 //!   overlayfs would show as plain files, resurrecting deleted content) is
 //!   refused — on a fresh pull and on cache reuse alike, since the check is
 //!   made on the pinned layer directory at mount time;
-//! * **claimed, then shielded**: the name is recorded as an image volume
-//!   ([`ImageVolumeRecord::claim`]) before anything is mounted on it; the
-//!   kubelet-owned `0700` volume directory is then self-bound
-//!   (`open_tree(OPEN_TREE_CLONE)`) as a **private shield** — recorded
-//!   before the attach, made `MS_PRIVATE` right after it — and overlays are
-//!   only ever attached below that shield, so their `move_mount` can never
-//!   propagate peer copies into a shared host mount group;
+//! * **private destination, never per-pod propagation**: overlays live in
+//!   `<kubelet root>/`[`IMAGE_VOLUME_ROOT_DIR`]`/<uid>/<name>` — ONE
+//!   persistent kubelet-level `MS_PRIVATE` self-bind of a `0700`
+//!   kubelet-owned directory, created once before the first overlay
+//!   ([`ensure_private_image_root`]) and never detached; right before every
+//!   `move_mount` the destination mount is re-verified to have no `shared:`
+//!   peer group in `/proc/self/mountinfo` (fail closed), so no per-pod
+//!   mount can ever propagate a copy into, or leak from, a shared group;
 //! * **verified before publication**: the overlay is built with the mount
 //!   API (`fsopen("overlay")` + `fsconfig` with the pinned layer fds —
 //!   falling back to `/proc/self/fd` strings and then a legacy `lowerdir=`
 //!   on `EINVAL` / `EOPNOTSUPP`, e.g. Linux 6.1 — +
 //!   `fsmount(MOUNT_ATTR_RDONLY | NOSUID | NODEV)`), has no
-//!   `upperdir`/`workdir` (the kernel forces `SB_RDONLY`), and is verified
-//!   on the still-detached mount fd (overlayfs, `ro,nosuid,nodev` via
-//!   `fstatvfs`) before `move_mount` attaches it onto the pinned shield,
-//!   then re-verified as the top mount. Any failure detaches it again —
-//!   only after re-verifying it is the current top mount; a failing
-//!   rollback is reported with the cause, never discarded;
-//! * **kubelet-owned mounts only**: an [`ImageVolumeRecord`] (mount IDs and
-//!   root `(st_dev, st_ino)` of the shield and the overlay, reference,
-//!   image ID and layers) is written atomically to the kubelet-private
-//!   `<pod>/image-volumes/<name>` BEFORE each mount is published. Warm
-//!   re-setup, adoption after a kubelet restart and pod deletion only ever
-//!   touch the CURRENT top mount when it is exactly a recorded one (and
-//!   unmount it through that pinned fd, never by path); any other mount
-//!   found on an image volume — even on a claimed name the kubelet never
-//!   mounted — is refused and never detached (fail closed);
+//!   `upperdir`/`workdir` (the kernel forces `SB_RDONLY`), and EVERY check
+//!   (overlayfs magic, `ro,nosuid,nodev`, root directory) runs on the
+//!   still-detached `fsmount` fd: a failure just drops it. After the attach
+//!   it is re-verified as the current top mount;
+//! * **kubelet-owned mounts only**: an [`ImageVolumeRecord`] (unique mount
+//!   ID where the kernel has `STATX_MNT_ID_UNIQUE`, `mountinfo` ID, root
+//!   `(st_dev, st_ino)`, reference, image ID and layers; at most 64 KiB) is
+//!   written atomically to the kubelet-private `<pod>/image-volumes/<name>`
+//!   — as a bare claim when setup reaches the volume, then BEFORE the
+//!   overlay is published. Warm re-setup, adoption after a kubelet restart
+//!   and pod deletion only ever touch the CURRENT top mount when it is
+//!   exactly the recorded overlay ([`unmount_verified`]); every entry of a
+//!   pod's image-volume directory goes through that check — a mount there
+//!   without a matching record (even one setup never reached) is refused
+//!   and never detached (fail closed);
 //! * **one generation per pod UID**: a recorded mount is adopted by the next
 //!   setup (kubelet restart) instead of being re-pulled and replaced, the
 //!   record survives the node-shutdown release, and its manifest / layer
@@ -102,8 +103,15 @@ pub const IMAGE_VOLUME_BASE_DIR: &str = "image-volume-base";
 /// directory.
 pub const IMAGE_VOLUME_RECORDS_DIR: &str = "image-volumes";
 
+/// The kubelet's node-level image-volume root (under the kubelet root
+/// directory, `0700`): ONE persistent private self-bind
+/// ([`ensure_private_image_root`]) holding one `0700` directory per pod UID
+/// with that pod's overlay mount points. Nothing but image volumes ever
+/// lives there, so pod deletion checks every entry against its record.
+pub const IMAGE_VOLUME_ROOT_DIR: &str = "image-volumes-root";
+
 /// First line of every encoded [`ImageVolumeRecord`].
-const RECORD_HEADER: &str = "rustkube-image-volume v2";
+const RECORD_HEADER: &str = "rustkube-image-volume v3";
 
 /// Largest record file read back.
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
@@ -237,9 +245,8 @@ fn dev_ino(fd: BorrowedFd<'_>) -> core::result::Result<(u64, u64), Errno> {
 }
 
 /// Lazily detaches the mount whose root `fd` pins, through its magic link
-/// (the pinned mount itself; no path is resolved again). Image volumes only
-/// ever call it on a top mount just re-pinned and verified
-/// ([`release_image_volume`]).
+/// (generic, non-image volumes). Image volumes never use it: see
+/// [`unmount_verified`].
 ///
 /// # Errors
 /// The `umount2(2)` errno.
@@ -247,29 +254,127 @@ pub fn detach_fd(fd: BorrowedFd<'_>) -> core::result::Result<(), Errno> {
     rustix::mount::unmount(proc_fd(fd), UnmountFlags::DETACH)
 }
 
-/// The kubelet's ownership record of image volume `name`, kept in
-/// `<pod>/`[`IMAGE_VOLUME_RECORDS_DIR`]`/<name>`. It is written as a bare
-/// **claim** (no mount IDs) before anything is mounted on the name, then
-/// updated BEFORE each kubelet mount becomes reachable: first the private
-/// **shield** (a self-bind of the `0700` volume directory, made
-/// `MS_PRIVATE` before anything is attached below it), then the overlay
-/// stacked on the shield's root. A mount ID of `0` means "none".
+/// `STATX_MNT_ID_UNIQUE` (Linux >= 6.8; not yet named by `rustix` 1.1).
+const STATX_MNT_ID_UNIQUE: rustix::fs::StatxFlags =
+    rustix::fs::StatxFlags::from_bits_retain(0x4000);
+
+/// The never-reused 64-bit mount ID (`statx(STATX_MNT_ID_UNIQUE)`) of the
+/// mount `fd` lives on, `None` before Linux 6.8.
+#[must_use]
+pub fn unique_mount_id(fd: BorrowedFd<'_>) -> Option<u64> {
+    let stx = rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, STATX_MNT_ID_UNIQUE).ok()?;
+    rustix::fs::StatxFlags::from_bits_retain(stx.stx_mask)
+        .contains(STATX_MNT_ID_UNIQUE)
+        .then_some(stx.stx_mnt_id)
+}
+
+/// Which kernel mount-ID namespace [`ImageVolumeRecord::mount_id`] is in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MountIdKind {
+    /// `STATX_MNT_ID_UNIQUE`: never reused (Linux >= 6.8).
+    Unique,
+    /// `STATX_MNT_ID` (the `/proc/self/mountinfo` ID): reusable after an
+    /// unmount, so it is only ever trusted together with the root
+    /// `(st_dev, st_ino)`, overlayfs magic and `mountinfo` checks.
+    #[default]
+    Legacy,
+}
+
+impl MountIdKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unique => "unique",
+            Self::Legacy => "legacy",
+        }
+    }
+}
+
+/// `(kind, id of that kind, mountinfo ID)` of the mount `fd` lives on.
+fn mount_identity(fd: BorrowedFd<'_>, name: &str) -> Result<(MountIdKind, u64, u64)> {
+    let legacy = rk_mount::mount_id(fd).map_err(|e| {
+        err(
+            ErrorKind::Volume,
+            format!("image volume {name:?}: mount id: {e}"),
+        )
+    })?;
+    Ok(match unique_mount_id(fd) {
+        Some(unique) => (MountIdKind::Unique, unique, legacy),
+        None => (MountIdKind::Legacy, legacy, legacy),
+    })
+}
+
+/// One parsed `/proc/self/mountinfo` line (`proc(5)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountInfo<'a> {
+    /// Mount ID (field 1).
+    pub id: u64,
+    /// Per-mount options (field 6), e.g. `ro,nosuid,nodev,relatime`.
+    pub mount_opts: &'a str,
+    /// Whether an optional field names a `shared:` peer group.
+    pub shared: bool,
+    /// Filesystem type (first field after `-`).
+    pub fs_type: &'a str,
+}
+
+impl<'a> MountInfo<'a> {
+    /// Parses one line; `None` when malformed.
+    #[must_use]
+    pub fn parse(line: &'a str) -> Option<Self> {
+        let (head, tail) = line.split_once(" - ")?;
+        let mut fields = head.split(' ');
+        let id = fields.next()?.parse().ok()?;
+        let mut fields = fields.skip(4);
+        let mount_opts = fields.next()?;
+        let shared = fields.any(|f| f.starts_with("shared:"));
+        let fs_type = tail.split(' ').next().filter(|t| !t.is_empty())?;
+        Some(Self {
+            id,
+            mount_opts,
+            shared,
+            fs_type,
+        })
+    }
+
+    /// Whether the per-mount options include `ro`.
+    #[must_use]
+    pub fn read_only(&self) -> bool {
+        self.mount_opts.split(',').any(|o| o == "ro")
+    }
+}
+
+/// `f` over the `/proc/self/mountinfo` entry of mount `id` (`None`: no
+/// such mount, or an unreadable / malformed table — callers fail closed).
+fn with_mountinfo<T>(id: u64, f: impl FnOnce(&MountInfo<'_>) -> T) -> Option<T> {
+    let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let mut found = None;
+    for line in table.lines() {
+        let info = MountInfo::parse(line)?;
+        if info.id == id {
+            found = Some(info);
+        }
+    }
+    found.as_ref().map(f)
+}
+
+/// The kubelet's ownership record of image volume `name`, kept in the
+/// kubelet-private `<pod>/`[`IMAGE_VOLUME_RECORDS_DIR`]`/<name>`. It is
+/// written as a bare **claim** (no mount) when setup first reaches the
+/// volume, and updated BEFORE the overlay becomes reachable. A
+/// `mount_id` of `0` means "no overlay".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageVolumeRecord {
     /// The resolved image generation the overlay stacks.
     pub volume: ImageVolume,
-    /// Mount ID (`statx(STATX_MNT_ID)`) of the overlay (`0`: none).
+    /// The namespace of [`Self::mount_id`].
+    pub mount_id_kind: MountIdKind,
+    /// Mount ID of the overlay (`0`: none).
     pub mount_id: u64,
+    /// Its `/proc/self/mountinfo` ID (`STATX_MNT_ID`).
+    pub legacy_mount_id: u64,
     /// `st_dev` of the overlay root.
     pub dev: u64,
     /// `st_ino` of the overlay root.
     pub ino: u64,
-    /// Mount ID of the private shield bind (`0`: none).
-    pub shield_id: u64,
-    /// `st_dev` of the shield root (the volume directory).
-    pub shield_dev: u64,
-    /// `st_ino` of the shield root.
-    pub shield_ino: u64,
 }
 
 fn record_field<'a>(line: Option<&'a str>, key: &str) -> Option<&'a str> {
@@ -291,26 +396,10 @@ impl ImageVolumeRecord {
         }
     }
 
-    /// This record without its overlay (detached).
+    /// This record without its overlay (detached / never attached).
     #[must_use]
     pub fn without_overlay(&self) -> Self {
-        Self {
-            mount_id: 0,
-            dev: 0,
-            ino: 0,
-            ..self.clone()
-        }
-    }
-
-    /// This record without its shield (detached).
-    #[must_use]
-    pub fn without_shield(&self) -> Self {
-        Self {
-            shield_id: 0,
-            shield_dev: 0,
-            shield_ino: 0,
-            ..self.clone()
-        }
+        Self::claim(self.volume.clone())
     }
 
     /// Whether an overlay is recorded as attached.
@@ -332,12 +421,11 @@ impl ImageVolumeRecord {
             RECORD_HEADER.to_owned(),
             format!("reference {}", v.reference),
             format!("image_id {}", v.image_id),
+            format!("mount_id_kind {}", self.mount_id_kind.as_str()),
             format!("mount_id {}", self.mount_id),
+            format!("legacy_mount_id {}", self.legacy_mount_id),
             format!("dev {}", self.dev),
             format!("ino {}", self.ino),
-            format!("shield_id {}", self.shield_id),
-            format!("shield_dev {}", self.shield_dev),
-            format!("shield_ino {}", self.shield_ino),
         ];
         for l in &v.layers {
             layer_hex(l)?;
@@ -359,10 +447,14 @@ impl ImageVolumeRecord {
         }
         let reference = record_field(lines.next(), "reference")?.to_owned();
         let image_id = record_field(lines.next(), "image_id")?.to_owned();
+        let mount_id_kind = match record_field(lines.next(), "mount_id_kind")? {
+            "unique" => MountIdKind::Unique,
+            "legacy" => MountIdKind::Legacy,
+            _ => return None,
+        };
         let mut num = |key: &str| record_field(lines.next(), key)?.parse::<u64>().ok();
-        let (mount_id, dev, ino) = (num("mount_id")?, num("dev")?, num("ino")?);
-        let (shield_id, shield_dev, shield_ino) =
-            (num("shield_id")?, num("shield_dev")?, num("shield_ino")?);
+        let (mount_id, legacy_mount_id) = (num("mount_id")?, num("legacy_mount_id")?);
+        let (dev, ino) = (num("dev")?, num("ino")?);
         let mut layers = Vec::new();
         for l in lines {
             let layer = PathBuf::from(record_field(Some(l), "layer")?);
@@ -381,12 +473,11 @@ impl ImageVolumeRecord {
                 image_id,
                 layers,
             },
+            mount_id_kind,
             mount_id,
+            legacy_mount_id,
             dev,
             ino,
-            shield_id,
-            shield_dev,
-            shield_ino,
         })
     }
 }
@@ -463,6 +554,17 @@ pub fn write_record(records: &std::fs::File, name: &str, rec: &ImageVolumeRecord
             format!("image volume {name:?}: the record cannot be encoded"),
         )
     })?;
+    // Never write what the reader would refuse ([`read_record`]'s cap):
+    // checked before any write — and so before any `move_mount`.
+    if !u64::try_from(text.len()).is_ok_and(|n| n <= MAX_RECORD_BYTES) {
+        return Err(err(
+            ErrorKind::Volume,
+            format!(
+                "image volume {name:?}: the record ({} bytes) exceeds {MAX_RECORD_BYTES} bytes",
+                text.len()
+            ),
+        ));
+    }
     let tmp = format!(".{name}.tmp");
     match unlinkat(records, tmp.as_str(), AtFlags::empty()) {
         Ok(()) => {}
@@ -542,24 +644,28 @@ pub fn read_records(records: &std::fs::File) -> Result<BTreeMap<String, ImageVol
 }
 
 /// Whether `fd` pins the root of exactly the overlay mount `rec` records:
-/// same (non-zero) mount ID, same root `(st_dev, st_ino)`, overlayfs, and
-/// still `ro,nosuid,nodev`.
+/// the same (non-zero) mount ID — never reused when it is a
+/// `STATX_MNT_ID_UNIQUE` — and `mountinfo` ID, the same root
+/// `(st_dev, st_ino)`, `OVERLAYFS_SUPER_MAGIC`, effective `ro,nosuid,nodev`
+/// (`fstatvfs`), and a `/proc/self/mountinfo` entry of type `overlay` with
+/// the `ro` mount option.
 #[must_use]
 pub fn record_matches_mount(fd: BorrowedFd<'_>, rec: &ImageVolumeRecord) -> bool {
+    let id_matches = match rec.mount_id_kind {
+        MountIdKind::Unique => unique_mount_id(fd) == Some(rec.mount_id),
+        MountIdKind::Legacy => {
+            unique_mount_id(fd).is_none() && rk_mount::mount_id(fd).ok() == Some(rec.mount_id)
+        }
+    };
     rec.mount_id != 0
-        && rk_mount::mount_id(fd).ok() == Some(rec.mount_id)
+        && id_matches
+        && rk_mount::mount_id(fd).ok() == Some(rec.legacy_mount_id)
         && dev_ino(fd).ok() == Some((rec.dev, rec.ino))
         && is_overlay(fd)
         && rustix::fs::fstatvfs(fd).is_ok_and(|v| check_image_volume_flags(v.f_flag).is_ok())
-}
-
-/// Whether `fd` pins the root of exactly the private shield bind `rec`
-/// records (same non-zero mount ID and root identity).
-#[must_use]
-pub fn record_matches_shield(fd: BorrowedFd<'_>, rec: &ImageVolumeRecord) -> bool {
-    rec.shield_id != 0
-        && rk_mount::mount_id(fd).ok() == Some(rec.shield_id)
-        && dev_ino(fd).ok() == Some((rec.shield_dev, rec.shield_ino))
+        && with_mountinfo(rec.legacy_mount_id, |m| {
+            m.fs_type == "overlay" && m.read_only()
+        }) == Some(true)
 }
 
 /// Opens (creating it `0555` when missing) the pod's
@@ -891,60 +997,196 @@ enum Top {
     Unmounted,
     /// Exactly the recorded overlay ([`record_matches_mount`]).
     Overlay,
-    /// Exactly the recorded private shield ([`record_matches_shield`]).
-    Shield,
     /// Anything else: never used, never detached.
     Foreign,
 }
 
 fn classify(
-    volumes: &std::fs::File,
+    mounts: &std::fs::File,
     top: &OwnedFd,
-    rec: &ImageVolumeRecord,
+    rec: Option<&ImageVolumeRecord>,
     name: &str,
 ) -> Result<Top> {
-    if !is_mount_root(volumes, top, name)? {
+    if !is_mount_root(mounts, top, name)? {
         return Ok(Top::Unmounted);
     }
-    Ok(if record_matches_mount(top.as_fd(), rec) {
-        Top::Overlay
-    } else if record_matches_shield(top.as_fd(), rec) {
-        Top::Shield
-    } else {
-        Top::Foreign
+    Ok(match rec {
+        Some(rec) if record_matches_mount(top.as_fd(), rec) => Top::Overlay,
+        _ => Top::Foreign,
     })
 }
 
-/// Detaches the CURRENT top mount of `volumes/name` (re-pinned by name
-/// right now) only when it is exactly the kubelet-owned mount `want` says
-/// it is (mount ID + root identity), through that very pinned fd. With
-/// the shield private no peer propagation can stack anything on it; any
-/// other top mount is refused and nothing is unmounted (fail closed).
-fn detach_top(
-    volumes: &std::fs::File,
-    name: &str,
-    want: Top,
-    rec: &ImageVolumeRecord,
-) -> Result<()> {
-    let top = pin_target(volumes, name)?;
-    let found = classify(volumes, &top, rec, name)?;
-    if found != want {
+/// Pins whatever is currently at `mounts/name` (`O_PATH | O_NOFOLLOW`, one
+/// component: never through a symlink); `None` when absent.
+fn pin_entry(mounts: &std::fs::File, name: &str) -> Result<Option<OwnedFd>> {
+    match openat(
+        mounts,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(e) if e == Errno::NOENT => Ok(None),
+        Err(e) => Err(sys_err(name, "pin volume", e)),
+    }
+}
+
+/// Unmounts the recorded overlay at `mounts/name` — and only it.
+///
+/// Linux has no fd-based unmount (`umount2(2)` takes a path; `ksys_umount`
+/// resolves it), so this is the tightest guard the kernel API allows:
+/// * the parent `mounts` directory is the kubelet-owned `0700` per-pod
+///   directory on the kubelet's private image-volume root mount
+///   ([`ensure_private_image_root`]): no peer propagation can ever stack a
+///   mount on it, and no unprivileged process can reach or swap it;
+/// * the CURRENT top mount at `mounts/name` is re-pinned and must be exactly
+///   the recorded overlay ([`record_matches_mount`]: unique mount ID where
+///   the kernel has one, `mountinfo` ID, root identity, overlayfs, `ro`);
+/// * the path handed to `umount2` is the pinned parent's
+///   `/proc/self/fd/<n>` link plus the single final component, with
+///   `UMOUNT_NOFOLLOW` (the final component is never followed);
+/// * afterwards the directory must no longer be a mount root (nothing else
+///   was below or above it).
+///
+/// Anything else fails closed and `umount2` is never called.
+///
+/// # Errors
+/// [`ErrorKind::Volume`].
+pub fn unmount_verified(mounts: &std::fs::File, name: &str, rec: &ImageVolumeRecord) -> Result<()> {
+    rk_projected::validate_volume_name(name)
+        .map_err(|e| err(ErrorKind::Volume, format!("image volume {name:?}: {e}")))?;
+    let Some(top) = pin_entry(mounts, name)? else {
+        return Err(err(
+            ErrorKind::Volume,
+            format!("image volume {name:?}: nothing to unmount"),
+        ));
+    };
+    let found = classify(mounts, &top, Some(rec), name)?;
+    if found != Top::Overlay {
         return Err(err(
             ErrorKind::Volume,
             format!(
-                "image volume {name:?}: the current top mount is {found:?}, not the kubelet's {want:?} (refusing to detach)"
+                "image volume {name:?}: the current top mount is {found:?}, not the kubelet's recorded overlay (refusing to unmount)"
             ),
         ));
     }
-    detach_fd(top.as_fd()).map_err(|e| sys_err(name, "detach", e))
+    let path = format!("{}/{name}", proc_fd(mounts.as_fd()));
+    rustix::mount::unmount(path.as_str(), UnmountFlags::DETACH | UnmountFlags::NOFOLLOW)
+        .map_err(|e| sys_err(name, "umount2", e))?;
+    if let Some(after) = pin_entry(mounts, name)? {
+        if is_mount_root(mounts, &after, name)? {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("image volume {name:?}: still a mount point after unmounting the overlay"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Opens (creating it `0700`) the kubelet's node-level image-volume root
+/// `root` and makes it the ONE persistent kubelet-level mount every image
+/// volume is attached below: a self-bind of the kubelet-owned `0700`
+/// directory, made `MS_PRIVATE` and verified non-shared in
+/// `/proc/self/mountinfo`. It is created once per boot (before the first
+/// overlay is ever attached), never per pod and never detached, so no
+/// per-pod mount ever touches a shared peer group. Callers serialise it.
+///
+/// # Errors
+/// [`ErrorKind::Volume`].
+pub fn ensure_private_image_root(root: &Path) -> Result<std::fs::File> {
+    use rustix::mount::OpenTreeFlags;
+    use std::os::unix::fs::DirBuilderExt as _;
+    let io = |what: &str, e: &dyn core::fmt::Display| {
+        err(
+            ErrorKind::Volume,
+            format!("image-volume root {}: {what}: {e}", root.display()),
+        )
+    };
+    let parent_path = root.parent().ok_or_else(|| io("path", &"has no parent"))?;
+    std::fs::create_dir_all(parent_path).map_err(|e| io("mkdir parent", &e))?;
+    match std::fs::DirBuilder::new().mode(0o700).create(root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(io("mkdir", &e)),
+    }
+    let open = |p: &Path| {
+        rustix::fs::open(
+            p,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| io("open", &e))
+    };
+    let parent = open(parent_path)?;
+    let mut dir = open(root)?;
+    let st = fstat(&dir).map_err(|e| io("stat", &e))?;
+    if st.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(io("owner", &"not kubelet-owned"));
+    }
+    if st.st_mode & 0o077 != 0 {
+        rustix::fs::fchmod(&dir, Mode::from_raw_mode(0o700)).map_err(|e| io("chmod 0700", &e))?;
+    }
+    let mounted = rk_mount::is_mount_root(&parent, &dir).map_err(|e| io("mount-root check", &e))?;
+    if !mounted {
+        let bind = rustix::mount::open_tree(
+            &dir,
+            "",
+            OpenTreeFlags::OPEN_TREE_CLONE
+                | OpenTreeFlags::OPEN_TREE_CLOEXEC
+                | OpenTreeFlags::AT_EMPTY_PATH,
+        )
+        .map_err(|e| io("open_tree", &e))?;
+        rustix::mount::move_mount(
+            &bind,
+            "",
+            &dir,
+            "",
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+        )
+        .map_err(|e| io("move_mount", &e))?;
+        dir = open(root)?;
+    }
+    rustix::mount::mount_change(proc_fd(dir.as_fd()), MountPropagationFlags::PRIVATE)
+        .map_err(|e| io("make private", &e))?;
+    let id = rk_mount::mount_id(&dir).map_err(|e| io("mount id", &e))?;
+    if !rk_mount::is_mount_root(&parent, &dir).map_err(|e| io("mount-root check", &e))?
+        || with_mountinfo(id, |m| m.shared) != Some(false)
+    {
+        return Err(io("propagation", &"not a private kubelet mount"));
+    }
+    Ok(std::fs::File::from(dir))
+}
+
+/// Fails closed unless the mount `target` lives on (the destination parent
+/// of the next `move_mount`) has NO `shared:` peer group in
+/// `/proc/self/mountinfo`: attaching below it can never propagate a copy.
+fn verify_unshared(target: BorrowedFd<'_>, name: &str) -> Result<()> {
+    let id = rk_mount::mount_id(target).map_err(|e| {
+        err(
+            ErrorKind::Volume,
+            format!("image volume {name:?}: mount id: {e}"),
+        )
+    })?;
+    if with_mountinfo(id, |m| m.shared) == Some(false) {
+        Ok(())
+    } else {
+        Err(err(
+            ErrorKind::Volume,
+            format!(
+                "image volume {name:?}: the destination mount is shared or unknown (refusing to attach)"
+            ),
+        ))
+    }
 }
 
 /// The pinned kubelet-owned directories an image volume is materialised
 /// with.
 #[derive(Clone, Copy, Debug)]
 pub struct ImageVolumeDirs<'a> {
-    /// `<pod>/volumes`: the volume's mount point lives here.
-    pub volumes: &'a std::fs::File,
+    /// `<image-volume root>/<pod uid>` (`0700`, on the private image-volume
+    /// root mount): the volume's mount point lives here.
+    pub mounts: &'a std::fs::File,
     /// `<pod>/`[`IMAGE_VOLUME_RECORDS_DIR`].
     pub records: &'a std::fs::File,
     /// `<pod>/`[`IMAGE_VOLUME_BASE_DIR`] ([`open_image_volume_base`]).
@@ -955,114 +1197,15 @@ pub struct ImageVolumeDirs<'a> {
     pub store_root: &'a Path,
 }
 
-/// Publishes the private shield on the bare volume directory `target`
-/// (pinned, nothing mounted on it): a self-bind (`open_tree(OPEN_TREE_CLONE)`)
-/// of the kubelet-owned `0700` directory, recorded before the attach, made
-/// `MS_PRIVATE` right after it and re-verified as the top mount. Overlays
-/// are only ever attached below it, so `move_mount` of an overlay never
-/// propagates into a shared host peer group. Returns the pinned shield
-/// root.
-fn publish_shield(
-    dirs: ImageVolumeDirs<'_>,
-    name: &str,
-    target: &OwnedFd,
-    rec: &mut ImageVolumeRecord,
-) -> Result<OwnedFd> {
-    use rustix::mount::OpenTreeFlags;
-    // The bare directory: kubelet-owned, never group / other accessible.
-    let dir = rk_mount::open_beneath_no_symlinks(
-        dirs.volumes,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-    )
-    .map_err(|e| {
-        err(
-            ErrorKind::Volume,
-            format!("image volume {name:?}: open volume directory: {e}"),
-        )
-    })?;
-    let st = fstat(&dir).map_err(|e| sys_err(name, "stat volume directory", e))?;
-    if st.st_uid != rustix::process::geteuid().as_raw()
-        || dev_ino(dir.as_fd()).ok() != dev_ino(target.as_fd()).ok()
-    {
-        return Err(err(
-            ErrorKind::Volume,
-            format!("image volume {name:?}: the volume directory is not kubelet-owned"),
-        ));
-    }
-    if st.st_mode & 0o077 != 0 {
-        rustix::fs::fchmod(&dir, Mode::from_raw_mode(0o700))
-            .map_err(|e| sys_err(name, "chmod volume directory 0700", e))?;
-    }
-    let shield = rustix::mount::open_tree(
-        target,
-        "",
-        OpenTreeFlags::OPEN_TREE_CLONE
-            | OpenTreeFlags::OPEN_TREE_CLOEXEC
-            | OpenTreeFlags::AT_EMPTY_PATH,
-    )
-    .map_err(|e| sys_err(name, "open_tree(shield)", e))?;
-    rec.shield_id = rk_mount::mount_id(&shield).map_err(|e| {
-        err(
-            ErrorKind::Volume,
-            format!("image volume {name:?}: shield mount id: {e}"),
-        )
-    })?;
-    (rec.shield_dev, rec.shield_ino) =
-        dev_ino(shield.as_fd()).map_err(|e| sys_err(name, "stat shield", e))?;
-    // Recorded BEFORE it becomes reachable.
-    write_record(dirs.records, name, rec)?;
-    if let Err(e) = rustix::mount::move_mount(
-        &shield,
-        "",
-        target,
-        "",
-        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
-    ) {
-        // Never attached: dropping `shield` dissolves it.
-        *rec = rec.without_shield();
-        return Err(with_cleanup(
-            sys_err(name, "move_mount(shield)", e),
-            write_record(dirs.records, name, rec),
-        ));
-    }
-    // Leave the parent's peer group before anything is attached below it.
-    let published =
-        rustix::mount::mount_change(proc_fd(shield.as_fd()), MountPropagationFlags::PRIVATE)
-            .map_err(|e| sys_err(name, "make shield private", e))
-            .and_then(|()| {
-                let top = pin_target(dirs.volumes, name)?;
-                if classify(dirs.volumes, &top, rec, name)? == Top::Shield {
-                    Ok(top)
-                } else {
-                    Err(err(
-                        ErrorKind::Volume,
-                        format!("image volume {name:?}: the published shield is not the top mount"),
-                    ))
-                }
-            });
-    match published {
-        Ok(top) => Ok(top),
-        Err(cause) => match detach_top(dirs.volumes, name, Top::Shield, rec) {
-            Ok(()) => {
-                *rec = rec.without_shield();
-                Err(with_cleanup(cause, write_record(dirs.records, name, rec)))
-            }
-            // The record stays: teardown re-verifies before detaching.
-            Err(e) => Err(with_cleanup(cause, Err(e))),
-        },
-    }
-}
-
-/// Mounts image volume `name` read-only at `volumes/name` and returns the
+/// Mounts image volume `name` read-only at `mounts/name` and returns the
 /// pinned `O_PATH` handle on its root. See the module documentation for the
-/// invariants. The name is claimed (recorded) before anything is mounted
-/// on it. The recorded overlay of the same image generation is adopted
-/// (after re-pinning and re-checking every layer, exactly like a fresh
-/// mount); the recorded overlay of another generation is detached (only
-/// after re-verifying it is the current top mount); any other mount is
-/// refused. On any failure after publication the new mount is detached
-/// again (verified first); nothing half-verified is left attached.
+/// invariants. The name is claimed (recorded) first. The recorded overlay
+/// of the same image generation is adopted (after re-pinning and
+/// re-checking every layer, exactly like a fresh mount); the recorded
+/// overlay of another generation is unmounted ([`unmount_verified`]); any
+/// other mount is refused. Everything about the new overlay is verified on
+/// the still-detached `fsmount` fd (a failure just drops it); only a
+/// failed post-attach re-verification needs a (verified) unmount.
 ///
 /// # Errors
 /// [`ErrorKind::Volume`].
@@ -1074,8 +1217,7 @@ pub fn mount_image_volume(
     validate_image_layers(name, &iv.layers)?;
     rk_projected::validate_volume_name(name)
         .map_err(|e| err(ErrorKind::Volume, format!("image volume {name:?}: {e}")))?;
-    // 1. Claim the name before anything can be mounted on it: pod deletion
-    //    never treats what is found there as an ordinary volume.
+    // 1. Claim the name.
     let mut rec = if let Some(rec) = read_record(dirs.records, name)? {
         rec
     } else {
@@ -1091,149 +1233,136 @@ pub fn mount_image_volume(
     let mut lowers: Vec<BorrowedFd<'_>> = pinned.iter().map(AsFd::as_fd).collect();
     lowers.push(dirs.base.as_fd());
     // 3. The kubelet-private target directory: adopt, replace or refuse.
-    match mkdirat(dirs.volumes, name, Mode::from_raw_mode(0o700)) {
+    match mkdirat(dirs.mounts, name, Mode::from_raw_mode(0o700)) {
         Ok(()) => {}
         Err(e) if e == Errno::EXIST => {}
         Err(e) => return Err(sys_err(name, "mkdir", e)),
     }
-    let mut top = pin_target(dirs.volumes, name)?;
-    let mut found = classify(dirs.volumes, &top, &rec, name)?;
-    if found == Top::Overlay {
-        if rec.volume == *iv {
-            // The same generation (kubelet restart / warm re-setup).
-            rustix::mount::mount_change(
-                proc_fd(top.as_fd()),
-                MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
-            )
-            .map_err(|e| sys_err(name, "make adopted mount rprivate", e))?;
-            return Ok(top);
+    let mut top = pin_target(dirs.mounts, name)?;
+    match classify(dirs.mounts, &top, Some(&rec), name)? {
+        Top::Overlay if rec.volume == *iv => return Ok(top),
+        Top::Overlay => {
+            // The kubelet's own overlay of another generation.
+            unmount_verified(dirs.mounts, name, &rec)?;
+            rec = rec.without_overlay();
+            write_record(dirs.records, name, &rec)?;
+            top = pin_target(dirs.mounts, name)?;
+            if classify(dirs.mounts, &top, Some(&rec), name)? != Top::Unmounted {
+                return Err(foreign_mount(name));
+            }
         }
-        // The kubelet's own overlay of another generation: replace it.
-        detach_top(dirs.volumes, name, Top::Overlay, &rec)?;
-        rec = rec.without_overlay();
-        write_record(dirs.records, name, &rec)?;
-        top = pin_target(dirs.volumes, name)?;
-        found = classify(dirs.volumes, &top, &rec, name)?;
+        Top::Unmounted => {}
+        Top::Foreign => return Err(foreign_mount(name)),
     }
-    let shield = match found {
-        Top::Unmounted => publish_shield(dirs, name, &top, &mut rec)?,
-        Top::Shield => {
-            rustix::mount::mount_change(proc_fd(top.as_fd()), MountPropagationFlags::PRIVATE)
-                .map_err(|e| sys_err(name, "make shield private", e))?;
-            top
-        }
-        Top::Overlay | Top::Foreign => return Err(foreign_mount(name)),
-    };
-    // 4. Create and verify the overlay while it is still detached.
-    let mnt = new_overlay(name, &lowers)?;
-    verify_overlay_root(mnt.as_fd(), name)?;
-    let mount_id = rk_mount::mount_id(&mnt).map_err(|e| {
+    let dir = rk_mount::open_beneath_no_symlinks(
+        dirs.mounts,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+    )
+    .map_err(|e| {
         err(
             ErrorKind::Volume,
-            format!("image volume {name:?}: mount id: {e}"),
+            format!("image volume {name:?}: open volume directory: {e}"),
         )
     })?;
+    let st = fstat(&dir).map_err(|e| sys_err(name, "stat volume directory", e))?;
+    if st.st_uid != rustix::process::geteuid().as_raw()
+        || dev_ino(dir.as_fd()).ok() != dev_ino(top.as_fd()).ok()
+    {
+        return Err(err(
+            ErrorKind::Volume,
+            format!("image volume {name:?}: the volume directory is not kubelet-owned"),
+        ));
+    }
+    if st.st_mode & 0o077 != 0 {
+        rustix::fs::fchmod(&dir, Mode::from_raw_mode(0o700))
+            .map_err(|e| sys_err(name, "chmod volume directory 0700", e))?;
+    }
+    // 4. Create the overlay and verify EVERYTHING on the detached fd: any
+    //    failure here just drops it (nothing to unmount).
+    let mnt = new_overlay(name, &lowers)?;
+    verify_overlay_root(mnt.as_fd(), name)?;
+    let (mount_id_kind, mount_id, legacy_mount_id) = mount_identity(mnt.as_fd(), name)?;
     let (dev, ino) = dev_ino(mnt.as_fd()).map_err(|e| sys_err(name, "stat overlay", e))?;
     let rec = ImageVolumeRecord {
         volume: iv.clone(),
+        mount_id_kind,
         mount_id,
+        legacy_mount_id,
         dev,
         ino,
-        ..rec
     };
-    // 5. Record ownership BEFORE the mount becomes reachable.
+    // 5. Record ownership BEFORE the mount becomes reachable (the 64 KiB
+    //    record cap is enforced here, before any attach).
     write_record(dirs.records, name, &rec)?;
-    // 6. Publish onto the private shield's root (no propagation).
-    if let Err(e) = rustix::mount::move_mount(
-        &mnt,
-        "",
-        &shield,
-        "",
-        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
-    ) {
+    // 6. Publish below a verified non-shared mount: the detached overlay
+    //    is private and stays private (no peer group to join).
+    let attached = verify_unshared(top.as_fd(), name).and_then(|()| {
+        rustix::mount::move_mount(
+            &mnt,
+            "",
+            &top,
+            "",
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+        )
+        .map_err(|e| sys_err(name, "move_mount", e))
+    });
+    if let Err(cause) = attached {
         // Never attached: dropping `mnt` dissolves it.
         return Err(with_cleanup(
-            sys_err(name, "move_mount", e),
+            cause,
             write_record(dirs.records, name, &rec.without_overlay()),
         ));
     }
-    // 7. Private (recursively), then re-pin by name: it must be exactly the
-    //    recorded overlay.
-    let published = rustix::mount::mount_change(
-        proc_fd(mnt.as_fd()),
-        MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
-    )
-    .map_err(|e| sys_err(name, "make mount rprivate", e))
-    .and_then(|()| {
-        let root = pin_target(dirs.volumes, name)?;
-        if classify(dirs.volumes, &root, &rec, name)? == Top::Overlay {
-            Ok(root)
-        } else {
-            Err(err(
-                ErrorKind::Volume,
-                format!(
-                    "image volume {name:?}: the published volume is not the overlay just created"
-                ),
-            ))
-        }
-    });
-    match published {
-        Ok(root) => Ok(root),
-        Err(cause) => match detach_top(dirs.volumes, name, Top::Overlay, &rec) {
-            Ok(()) => Err(with_cleanup(
-                cause,
-                write_record(dirs.records, name, &rec.without_overlay()),
-            )),
-            // The record stays: teardown re-verifies before detaching.
-            Err(e) => Err(with_cleanup(cause, Err(e))),
-        },
+    drop(mnt);
+    // 7. Re-pin by name: it must be exactly the recorded overlay.
+    let root = pin_target(dirs.mounts, name)?;
+    if classify(dirs.mounts, &root, Some(&rec), name)? == Top::Overlay {
+        return Ok(root);
+    }
+    let cause = err(
+        ErrorKind::Volume,
+        format!("image volume {name:?}: the published volume is not the overlay just created"),
+    );
+    match unmount_verified(dirs.mounts, name, &rec) {
+        Ok(()) => Err(with_cleanup(
+            cause,
+            write_record(dirs.records, name, &rec.without_overlay()),
+        )),
+        // The record stays: teardown re-verifies before unmounting.
+        Err(e) => Err(with_cleanup(cause, Err(e))),
     }
 }
 
-/// Teardown of the recorded image volume `name` (pod deletion: `detach`;
-/// node-shutdown release: keep). Top-down, each step re-pins the CURRENT
-/// top mount of `volumes/name` and acts only when it is exactly the
-/// recorded overlay or shield (detached through that pinned fd on pod
-/// deletion, kept otherwise); any other mount — including one found on a
-/// claimed name before the kubelet mounted anything — is refused: nothing
-/// is detached and the pass fails (the pod directory is kept). Returns the
-/// number of mounts detached.
+/// Teardown of the image volume entry `mounts/name` (pod deletion:
+/// `detach`; node-shutdown release: keep). Every entry of a pod's
+/// image-volume directory is an image volume — recorded or not — so a
+/// mount there is only ever the recorded overlay (unmounted through
+/// [`unmount_verified`] on pod deletion, kept otherwise); any other mount,
+/// or a mount without a valid record (e.g. setup failed before reaching
+/// this volume), is refused: nothing is unmounted and the pass fails (the
+/// pod directory is kept). Returns the number of mounts detached.
 ///
 /// # Errors
 /// [`ErrorKind::Volume`].
 pub fn release_image_volume(
-    volumes: &std::fs::File,
+    mounts: &std::fs::File,
     name: &str,
-    rec: &ImageVolumeRecord,
+    rec: Option<&ImageVolumeRecord>,
     detach: bool,
 ) -> Result<usize> {
-    let mut detached = 0usize;
-    // At most the overlay and the shield are kubelet-owned.
-    for _ in 0..3 {
-        let top = match openat(
-            volumes,
-            name,
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(e) if e == Errno::NOENT => return Ok(detached),
-            Err(e) => return Err(sys_err(name, "pin volume", e)),
-        };
-        match classify(volumes, &top, rec, name)? {
-            Top::Unmounted => return Ok(detached),
-            Top::Foreign => return Err(foreign_mount(name)),
-            Top::Overlay | Top::Shield if !detach => return Ok(detached),
-            Top::Overlay | Top::Shield => {
-                detach_fd(top.as_fd()).map_err(|e| sys_err(name, "detach", e))?;
-                detached = detached.saturating_add(1);
-            }
-        }
+    let Some(top) = pin_entry(mounts, name)? else {
+        return Ok(0);
+    };
+    match classify(mounts, &top, rec, name)? {
+        Top::Unmounted => Ok(0),
+        Top::Foreign => Err(foreign_mount(name)),
+        Top::Overlay if !detach => Ok(0),
+        Top::Overlay => match rec {
+            Some(rec) => unmount_verified(mounts, name, rec).map(|()| 1),
+            None => Err(foreign_mount(name)),
+        },
     }
-    Err(err(
-        ErrorKind::Volume,
-        format!("image volume {name:?}: still mounted after detaching the kubelet's mounts"),
-    ))
 }
 
 /// Pure check of an image volume's effective mount flags: `ST_RDONLY`,
@@ -1297,12 +1426,11 @@ mod tests {
                     )),
                 ],
             },
+            mount_id_kind: MountIdKind::Unique,
             mount_id: 4242,
+            legacy_mount_id: 17,
             dev: 77,
             ino: 2,
-            shield_id: 4241,
-            shield_dev: 76,
-            shield_ino: 3,
         }
     }
 
@@ -1375,8 +1503,10 @@ mod tests {
             text.replace("mount_id 4242", "mount_id x"),
             text.replace("dev 77\n", ""),
             text.replace("layer /var", "layer var"),
-            text.replace("shield_id 4241", "shield_id -1"),
-            text.lines().take(9).collect::<Vec<_>>().join("\n"),
+            text.replace("legacy_mount_id 17", "legacy_mount_id -1"),
+            text.replace("mount_id_kind unique", "mount_id_kind other"),
+            text.replace("mount_id_kind unique\n", ""),
+            text.lines().take(8).collect::<Vec<_>>().join("\n"),
             format!("{text}junk\n"),
             // Only strict `layers/sha256/<hex>/rootfs` layer paths decode.
             text.replace("/rootfs\n", "/rootfs/..\n"),
@@ -1393,16 +1523,73 @@ mod tests {
         bad_layer.volume.layers.push(PathBuf::from("/etc"));
         assert_eq!(bad_layer.encode(), None);
         let claim = ImageVolumeRecord::claim(rec.volume.clone());
-        assert!(!claim.has_overlay() && claim.shield_id == 0);
+        assert!(!claim.has_overlay() && claim.legacy_mount_id == 0);
         assert_eq!(
             ImageVolumeRecord::decode(&claim.encode().expect("claim")),
-            Some(claim)
+            Some(claim.clone())
         );
-        assert_eq!(rec.without_overlay().mount_id, 0);
-        assert_eq!(rec.without_shield().shield_id, 0);
+        assert_eq!(rec.without_overlay(), claim);
+        let mut legacy = rec.clone();
+        legacy.mount_id_kind = MountIdKind::Legacy;
+        assert_eq!(
+            ImageVolumeRecord::decode(&legacy.encode().expect("legacy")),
+            Some(legacy)
+        );
         let mut empty = rec;
         empty.volume.layers.clear();
         assert_eq!(empty.encode(), None);
+    }
+
+    /// The writer enforces the reader's 64 KiB cap BEFORE writing anything
+    /// (and so before any overlay is attached): an oversized record is
+    /// rejected cleanly and no file (nor temp file) is created.
+    #[test]
+    fn oversized_records_are_rejected_before_write() {
+        let root = scratch("oversized");
+        let dir = std::fs::File::open(&root).expect("open");
+        let long = format!("/{}", "d".repeat(500));
+        let mut rec = record();
+        rec.volume.layers = (0..MAX_IMAGE_VOLUME_LAYERS)
+            .map(|i| PathBuf::from(format!("{long}/images/layers/sha256/{i:064x}/rootfs")))
+            .collect();
+        let text = rec.encode().expect("representable");
+        assert!(u64::try_from(text.len()).expect("len") > MAX_RECORD_BYTES);
+        let e = write_record(&dir, "volume", &rec).expect_err("oversized");
+        assert!(e.detail().contains("exceeds"), "{}", e.detail());
+        assert_eq!(
+            std::fs::read_dir(&root).expect("ls").count(),
+            0,
+            "nothing written"
+        );
+        let _cleanup = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    /// `/proc/self/mountinfo` lines: ID, per-mount options, `shared:` peer
+    /// group and filesystem type.
+    #[test]
+    fn mountinfo_lines_parse_strictly() {
+        let shared = MountInfo::parse(
+            "36 35 98:0 /mnt1 /mnt/a rw,noatime master:1 shared:7 - ext3 /dev/root rw,errors=continue",
+        )
+        .expect("parse");
+        assert_eq!(shared.id, 36);
+        assert!(shared.shared && !shared.read_only());
+        assert_eq!(shared.fs_type, "ext3");
+        let ovl = MountInfo::parse(
+            "512 40 0:77 / /var/lib/k/image-volumes-root/u/v ro,nosuid,nodev,relatime - overlay overlay ro,lowerdir+=x",
+        )
+        .expect("parse");
+        assert!(!ovl.shared && ovl.read_only() && ovl.fs_type == "overlay");
+        let slave = MountInfo::parse("7 1 0:5 / /x rw master:3 - tmpfs tmpfs rw").expect("parse");
+        assert!(!slave.shared, "a pure slave never propagates out");
+        for bad in [
+            "",
+            "x 1 0:5 / /x rw - tmpfs t rw",
+            "7 1 0:5 / /x rw tmpfs t rw",
+            "7 1 0:5 / /x rw - ",
+        ] {
+            assert_eq!(MountInfo::parse(bad), None, "{bad:?}");
+        }
     }
 
     /// The manifest digest and every layer `diff_id` are GC roots.
@@ -1681,10 +1868,22 @@ mod privileged_tests {
         let uid = "pod-image-volume";
         let pod_dir = root.join("kubelet/pods").join(uid);
         let vols_dir = pod_dir.join("volumes");
-        let (vol, one) = (vols_dir.join("volume"), vols_dir.join("single"));
+        let image_root = root.join("kubelet").join(IMAGE_VOLUME_ROOT_DIR);
+        let pod_mounts = image_root.join(uid);
+        let (vol, one) = (pod_mounts.join("volume"), pod_mounts.join("single"));
 
         let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
         let v = mgr.setup(uid, &plans).expect("setup");
+        assert_eq!(v.paths.get("volume"), Some(&vol), "below the image root");
+        // ONE persistent private kubelet-level root mount (0700).
+        assert_eq!(mounts_at(&image_root), 1);
+        assert_eq!(
+            fstat(std::fs::File::open(&image_root).expect("root"))
+                .expect("st")
+                .st_mode
+                & 0o777,
+            0o700
+        );
         assert_eq!(
             v.images,
             BTreeSet::from(["single".to_owned(), "volume".to_owned()])
@@ -1714,17 +1913,19 @@ mod privileged_tests {
             assert_ne!(fstat(h.as_fd()).expect("st").st_dev, vols_dev, "own device");
             let rec = recs.get(name).expect("rec");
             assert!(record_matches_mount(h.as_fd(), rec));
-            assert!(
-                rec.shield_id != 0 && rec.shield_id != rec.mount_id,
-                "shielded"
+            assert_eq!(
+                rec.mount_id_kind == MountIdKind::Unique,
+                unique_mount_id(h.as_fd()).is_some()
             );
         }
-        // The shield is a private self-bind of the `0700` volume directory.
+        // Neither the root nor any overlay is ever in a shared peer group.
         let info = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
-        let want = vol.to_str().expect("utf-8");
-        for l in info.lines().filter(|l| l.split(' ').nth(4) == Some(want)) {
-            let optional = l.split(" - ").next().unwrap_or_default();
-            assert!(!optional.contains("shared:"), "never shared: {l}");
+        for path in [&image_root, &vol, &one] {
+            let want = path.to_str().expect("utf-8");
+            for l in info.lines().filter(|l| l.split(' ').nth(4) == Some(want)) {
+                let m = MountInfo::parse(l).expect("mountinfo line");
+                assert!(!m.shared, "never shared: {l}");
+            }
         }
         assert_eq!(mgr.recorded_image_volumes(uid).expect("recorded").len(), 2);
         let roots = mgr.image_volume_gc_roots().expect("gc roots");
@@ -1779,11 +1980,15 @@ mod privileged_tests {
                 "{prop} on an image volume"
             );
         }
-        // Idempotent re-setup reuses the very mounts (nothing stacked):
-        // shield + overlay per volume.
+        // Idempotent re-setup reuses the very mounts (nothing stacked).
         let again = mgr.setup(uid, &plans).expect("re-setup");
         assert_eq!(root_id(&again, "volume"), root_id(&v, "volume"));
-        assert_eq!((mounts_at(&vol), mounts_at(&one)), (2, 2));
+        assert_eq!((mounts_at(&vol), mounts_at(&one)), (1, 1));
+        assert_eq!(
+            mounts_at(&image_root),
+            1,
+            "the root mount is never re-bound"
+        );
         // A warm cache hit re-verifies the record like an adoption: a bind
         // of the overlay stacked on it (same root dev/ino, another mount
         // ID) is foreign — refused, never used.
@@ -1800,7 +2005,7 @@ mod privileged_tests {
         }
         assert!(mgr.setup(uid, &plans).is_err(), "same-inode bind refused");
         rustix::mount::unmount(&vol, UnmountFlags::empty()).expect("drop bind");
-        assert_eq!(mounts_at(&vol), 2);
+        assert_eq!(mounts_at(&vol), 1);
         // The node-shutdown release keeps the recorded overlays, and a
         // restarted kubelet (no cache) ADOPTS them: same generation, same
         // mount, nothing replaced under running containers.
@@ -1809,11 +2014,11 @@ mod privileged_tests {
                 .expect("release"),
             0
         );
-        assert_eq!((mounts_at(&vol), mounts_at(&one)), (2, 2));
+        assert_eq!((mounts_at(&vol), mounts_at(&one)), (1, 1));
         let restarted = HostVolumeManager::new(&root.join("kubelet"), false);
         let adopted = restarted.setup(uid, &plans).expect("restart setup");
         assert_eq!(root_id(&adopted, "volume"), root_id(&v, "volume"));
-        assert_eq!((mounts_at(&vol), mounts_at(&one)), (2, 2));
+        assert_eq!((mounts_at(&vol), mounts_at(&one)), (1, 1));
         // A foreign mount stacked on an image volume is refused — never
         // used, never detached — by setup and teardown alike.
         rustix::mount::mount(
@@ -1829,7 +2034,7 @@ mod privileged_tests {
         assert!(fresh.teardown(uid).is_err(), "foreign mount not detached");
         assert_eq!(
             mounts_at(&vol),
-            3,
+            2,
             "nothing below the foreign mount detached"
         );
         assert!(pod_dir.exists(), "the pod directory is kept");
@@ -1841,7 +2046,7 @@ mod privileged_tests {
         ];
         let replaced = fresh.setup(uid, &next).expect("new generation");
         assert_ne!(root_id(&replaced, "volume"), root_id(&v, "volume"));
-        assert_eq!(mounts_at(&vol), 2, "same shield, new overlay");
+        assert_eq!(mounts_at(&vol), 1, "one overlay, the new one");
         assert!(!vol.join("dir/file").exists(), "the old generation is gone");
         // Fallback `.wh.*` layers are refused on any setup.
         let wh = layer(&store, 'd', true);
@@ -1855,7 +2060,8 @@ mod privileged_tests {
         drop((v, again, adopted, replaced));
         fresh.teardown(uid).expect("teardown");
         assert_eq!((mounts_at(&vol), mounts_at(&one)), (0, 0));
-        assert!(!pod_dir.exists());
+        assert!(!pod_dir.exists() && !pod_mounts.exists());
+        assert_eq!(mounts_at(&image_root), 1, "the root mount persists");
         assert_eq!(std::fs::read_to_string(top.join("file")).expect("r"), "2");
         assert_eq!(
             std::fs::read_to_string(base.join("dir/file")).expect("r"),
@@ -1875,14 +2081,19 @@ mod privileged_tests {
         first_setup_foreign_mount_is_never_detached(root, &plans);
     }
 
-    /// A foreign mount already on an image volume's directory at the FIRST
-    /// setup (no kubelet mount ever made): setup refuses it, and pod
-    /// deletion neither falls back to a generic unmount nor removes the pod
-    /// directory — the claim marks the name as an image volume.
+    /// Volume 1 fails setup, so setup never reaches (never claims) image
+    /// volume 2, which already carries a foreign mount: pod deletion still
+    /// runs EVERY entry of the pod's image-volume directory through the
+    /// strict ownership check — it never falls back to a generic unmount —
+    /// refuses to detach it and keeps the pod directory.
     fn first_setup_foreign_mount_is_never_detached(root: &Path, plans: &[VolumePlan]) {
         let uid = "pod-foreign-first";
         let pod_dir = root.join("kubelet/pods").join(uid);
-        let vol = pod_dir.join("volumes/volume");
+        let vol = root
+            .join("kubelet")
+            .join(IMAGE_VOLUME_ROOT_DIR)
+            .join(uid)
+            .join("volume");
         std::fs::create_dir_all(&vol).expect("mkdir");
         rustix::mount::mount(
             "tmpfs",
@@ -1892,20 +2103,24 @@ mod privileged_tests {
             None::<&std::ffi::CStr>,
         )
         .expect("foreign tmpfs");
+        let store = root.join("images");
+        let mut failing = vec![plan("broken", vec![layer(&store, 'e', true)])];
+        failing.extend(plans.iter().cloned());
         let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
-        assert!(mgr.setup(uid, plans).is_err(), "foreign mount refused");
+        assert!(mgr.setup(uid, &failing).is_err(), "volume 1 fails setup");
         let records = std::fs::File::open(pod_dir.join(IMAGE_VOLUME_RECORDS_DIR)).expect("rec");
-        let claim = read_record(&records, "volume")
-            .expect("read")
-            .expect("claimed");
-        assert!(!claim.has_overlay() && claim.shield_id == 0);
+        assert_eq!(
+            read_record(&records, "volume").expect("read"),
+            None,
+            "volume 2 was never reached"
+        );
         assert!(mgr.teardown(uid).is_err(), "never detached on pod deletion");
         assert_eq!(mounts_at(&vol), 1);
         assert!(pod_dir.exists(), "the pod directory is kept");
         rustix::mount::unmount(&vol, UnmountFlags::empty()).expect("drop foreign");
         mgr.teardown(uid)
             .expect("teardown once the foreign mount is gone");
-        assert!(!pod_dir.exists());
+        assert!(!pod_dir.exists() && !vol.exists());
     }
 
     #[test]
