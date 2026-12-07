@@ -1280,8 +1280,8 @@ async fn b4_fixfwd_4_cr_list_refill_does_not_convert_past_page_limit() {
     assert!(!tok.is_empty());
     assert_eq!(
         *seen.lock().unwrap(),
-        vec!["a".to_owned(), "c".to_owned()],
-        "only matching in-page rows [a, c] may be sent to webhook, never b or d"
+        vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+        "in-page candidates [a, b, c] are converted before selector filtering, never row d past limit=2"
     );
 
     seen.lock().unwrap().clear();
@@ -1302,4 +1302,352 @@ async fn b4_fixfwd_4_cr_list_refill_does_not_convert_past_page_limit() {
         r2.body
     );
     assert_eq!(*seen.lock().unwrap(), vec!["d".to_owned()]);
+}
+
+/// B4 R2 Blocker (a): `DELETE .../v2/.../widgets?labelSelector=app=old` must
+/// evaluate `labelSelector` AFTER webhook conversion to `v2`. Stored `v1`
+/// Widget `a` has `app=old`, webhook returns `app=new` in `v2`: upstream leaves
+/// `a` intact (`v2` filtered LIST is empty and `GET a` still returns `200`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b4_r2_a_cr_delete_collection_filters_after_conversion() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|_, review| {
+            let desired = review["request"]["desiredAPIVersion"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let objs: Vec<Value> = review["request"]["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| {
+                    let mut o = o.clone();
+                    o["apiVersion"] = json!(desired);
+                    if desired.ends_with("/v2")
+                        && o["metadata"]["labels"]["app"].as_str() == Some("old")
+                    {
+                        o["metadata"]["labels"]["app"] = json!("new");
+                    }
+                    o
+                })
+                .collect();
+            ok(json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "ConversionReview",
+                "response": {
+                    "uid": review["request"]["uid"],
+                    "result": {"status": "Success"},
+                    "convertedObjects": objs
+                }
+            }))
+        }),
+    )
+    .await;
+    let api = Arc::new(pipeline(&p, mock.port, true));
+    api.enable_conversion_webhooks().unwrap();
+
+    let group = "b4r2a.example.io";
+    let crd = crd_two_versions(
+        (group, "widgets"),
+        "Widget",
+        &conversion_spec(&mock, &ca_b64(&p)),
+    );
+    assert_eq!(req(&api, Method::Post, CRDS, &crd).await.code, 201);
+
+    let v1 = format!("/apis/{group}/v1/namespaces/default/widgets");
+    let v2 = format!("/apis/{group}/v2/namespaces/default/widgets");
+    let w = json!({
+        "apiVersion": format!("{group}/v1"),
+        "kind": "Widget",
+        "metadata": {"name": "a", "namespace": "default", "labels": {"app": "old"}},
+        "spec": {"size": 1}
+    });
+    assert_eq!(req(&api, Method::Post, &v1, &w).await.code, 201);
+
+    // Filtered DeleteCollection on v2 with app=old must NOT delete `a` (which is app=new in v2).
+    let del = req(
+        &api,
+        Method::Delete,
+        &format!("{v2}?labelSelector=app%3Dold"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(del.code, 200, "{}", del.body);
+    assert_eq!(
+        del.body["items"].as_array().unwrap().len(),
+        0,
+        "DeleteCollection must not delete widget whose v2 converted label is app=new: {}",
+        del.body
+    );
+
+    let list_v2 = req(
+        &api,
+        Method::Get,
+        &format!("{v2}?labelSelector=app%3Dold"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(list_v2.code, 200, "{}", list_v2.body);
+    assert_eq!(
+        list_v2.body["items"].as_array().unwrap().len(),
+        0,
+        "v2 filtered LIST for app=old must be empty: {}",
+        list_v2.body
+    );
+
+    let get_v1 = req(&api, Method::Get, &format!("{v1}/a"), &Value::Null).await;
+    assert_eq!(
+        get_v1.code, 200,
+        "widget `a` must still exist (200) after non-matching v2 DeleteCollection: {}",
+        get_v1.body
+    );
+    let get_v2 = req(&api, Method::Get, &format!("{v2}/a"), &Value::Null).await;
+    assert_eq!(get_v2.code, 200, "{}", get_v2.body);
+    assert_eq!(get_v2.body["metadata"]["labels"]["app"], "new");
+}
+
+/// B4 R2 Blocker (b): inverse of (a) — stored `v1` Widget `a` has `app=new`,
+/// conversion webhook returns `app=old` in `v2`; `GET .../v2/.../widgets?labelSelector=app=old`
+/// must return `[a]`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b4_r2_b_cr_list_matches_webhook_converted_label() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|_, review| {
+            let desired = review["request"]["desiredAPIVersion"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let objs: Vec<Value> = review["request"]["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| {
+                    let mut o = o.clone();
+                    o["apiVersion"] = json!(desired);
+                    if desired.ends_with("/v2")
+                        && o["metadata"]["labels"]["app"].as_str() == Some("new")
+                    {
+                        o["metadata"]["labels"]["app"] = json!("old");
+                    }
+                    o
+                })
+                .collect();
+            ok(json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "ConversionReview",
+                "response": {
+                    "uid": review["request"]["uid"],
+                    "result": {"status": "Success"},
+                    "convertedObjects": objs
+                }
+            }))
+        }),
+    )
+    .await;
+    let api = Arc::new(pipeline(&p, mock.port, true));
+    api.enable_conversion_webhooks().unwrap();
+
+    let group = "b4r2b.example.io";
+    let crd = crd_two_versions(
+        (group, "widgets"),
+        "Widget",
+        &conversion_spec(&mock, &ca_b64(&p)),
+    );
+    assert_eq!(req(&api, Method::Post, CRDS, &crd).await.code, 201);
+
+    let v1 = format!("/apis/{group}/v1/namespaces/default/widgets");
+    let v2 = format!("/apis/{group}/v2/namespaces/default/widgets");
+    let w = json!({
+        "apiVersion": format!("{group}/v1"),
+        "kind": "Widget",
+        "metadata": {"name": "a", "namespace": "default", "labels": {"app": "new"}},
+        "spec": {"size": 1}
+    });
+    assert_eq!(req(&api, Method::Post, &v1, &w).await.code, 201);
+
+    let list_v2 = req(
+        &api,
+        Method::Get,
+        &format!("{v2}?labelSelector=app%3Dold"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(list_v2.code, 200, "{}", list_v2.body);
+    let items = list_v2.body["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        1,
+        "v2 LIST must match webhook-converted label app=old: {}",
+        list_v2.body
+    );
+    assert_eq!(items[0]["metadata"]["name"], "a");
+    assert_eq!(items[0]["metadata"]["labels"]["app"], "old");
+    assert_eq!(items[0]["apiVersion"], format!("{group}/v2"));
+}
+
+/// B4 R2 Blocker (c): CRD `selectableFields` (`fieldSelector`) combined with
+/// `labelSelector` must evaluate BOTH selectors AFTER conversion to `v2` (both
+/// for LIST and for DeleteCollection).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b4_r2_c_cr_list_and_delete_collection_filter_selectable_fields_after_conversion() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|_, review| {
+            let desired = review["request"]["desiredAPIVersion"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let objs: Vec<Value> = review["request"]["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| {
+                    let mut o = o.clone();
+                    o["apiVersion"] = json!(desired);
+                    if desired.ends_with("/v2") {
+                        match o["metadata"]["name"].as_str() {
+                            Some("a") => {
+                                o["metadata"]["labels"]["app"] = json!("old");
+                                o["spec"]["color"] = json!("blue");
+                            }
+                            Some("b") => {
+                                o["metadata"]["labels"]["app"] = json!("new");
+                                o["spec"]["color"] = json!("blue");
+                            }
+                            _ => {}
+                        }
+                    }
+                    o
+                })
+                .collect();
+            ok(json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "ConversionReview",
+                "response": {
+                    "uid": review["request"]["uid"],
+                    "result": {"status": "Success"},
+                    "convertedObjects": objs
+                }
+            }))
+        }),
+    )
+    .await;
+    let api = Arc::new(pipeline(&p, mock.port, true));
+    api.enable_conversion_webhooks().unwrap();
+
+    let group = "b4r2c.example.io";
+    let schema = json!({
+        "openAPIV3Schema": {
+            "type": "object",
+            "properties": {
+                "spec": {
+                    "type": "object",
+                    "properties": {
+                        "size": {"type": "integer"},
+                        "color": {"type": "string"}
+                    }
+                }
+            }
+        }
+    });
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": format!("widgets.{group}")},
+        "spec": {
+            "group": group,
+            "scope": "Namespaced",
+            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+            "versions": [
+                {"name": "v1", "served": true, "storage": true, "schema": schema},
+                {
+                    "name": "v2",
+                    "served": true,
+                    "storage": false,
+                    "schema": schema,
+                    "selectableFields": [{"jsonPath": ".spec.color"}]
+                }
+            ],
+            "conversion": conversion_spec(&mock, &ca_b64(&p))["conversion"]
+        }
+    });
+    let r = req(&api, Method::Post, CRDS, &crd).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+
+    let v1 = format!("/apis/{group}/v1/namespaces/default/widgets");
+    let v2 = format!("/apis/{group}/v2/namespaces/default/widgets");
+    // `a`: stored app=new, color=red -> v2 app=old, color=blue (matches query)
+    // `b`: stored app=old, color=blue -> v2 app=new, color=blue (must NOT match query)
+    for (name, app, color) in [("a", "new", "red"), ("b", "old", "blue")] {
+        let w = json!({
+            "apiVersion": format!("{group}/v1"),
+            "kind": "Widget",
+            "metadata": {"name": name, "namespace": "default", "labels": {"app": app}},
+            "spec": {"size": 1, "color": color}
+        });
+        assert_eq!(req(&api, Method::Post, &v1, &w).await.code, 201);
+    }
+
+    // Combined labelSelector + selectableFields fieldSelector must return only `a`.
+    let q = "labelSelector=app%3Dold&fieldSelector=spec.color%3Dblue";
+    let list = req(&api, Method::Get, &format!("{v2}?{q}"), &Value::Null).await;
+    assert_eq!(list.code, 200, "{}", list.body);
+    let names: Vec<&str> = list.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["a"],
+        "v2 LIST with labelSelector + selectableFields must match post-conversion object `a`, not `b`: {}",
+        list.body
+    );
+
+    // DeleteCollection with the same query must delete `a` and leave `b` intact.
+    let del = req(&api, Method::Delete, &format!("{v2}?{q}"), &json!({})).await;
+    assert_eq!(del.code, 200, "{}", del.body);
+    let del_names: Vec<&str> = del.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(del_names, vec!["a"], "{}", del.body);
+    assert_eq!(
+        req(&api, Method::Get, &format!("{v1}/a"), &Value::Null)
+            .await
+            .code,
+        404
+    );
+    assert_eq!(
+        req(&api, Method::Get, &format!("{v1}/b"), &Value::Null)
+            .await
+            .code,
+        200,
+        "widget `b` must remain intact"
+    );
+
+    // Pure fieldSelector DeleteCollection for stored color=red (v2 color=blue) leaves `b` intact.
+    let del_red = req(
+        &api,
+        Method::Delete,
+        &format!("{v2}?fieldSelector=spec.color%3Dred"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(del_red.code, 200, "{}", del_red.body);
+    assert_eq!(del_red.body["items"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        req(&api, Method::Get, &format!("{v1}/b"), &Value::Null)
+            .await
+            .code,
+        200
+    );
 }
