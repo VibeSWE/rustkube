@@ -938,20 +938,28 @@ impl<T: ResourceObject> IndexerStore<T> {
         }
     }
 
-    /// Captures all current cached objects together with the current `EventHub`
-    /// subscriber list atomically under `writer` (used for local periodic resync).
-    pub(crate) fn snapshot_all_and_capture(
+    /// Captures all current cached objects as [`InformerEvent::Resync`] events
+    /// together with the current `EventHub` subscriber list atomically under
+    /// `writer` (used for local periodic resync).
+    ///
+    /// Builds the event vector directly (one `Vec`, not an intermediate
+    /// `Vec<Arc<T>>`), and captures the subscriber list first so a resync pass
+    /// with no subscribers clones no objects at all.
+    pub(crate) fn snapshot_resync_and_capture(
         &self,
         hub: &EventHub<T>,
-    ) -> (Vec<Arc<T>>, DispatchTargets<T>) {
+    ) -> (Vec<InformerEvent<T>>, DispatchTargets<T>) {
         let guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let targets = hub.snapshot_targets();
+        if targets.is_empty() {
+            return (Vec::new(), targets);
+        }
         let mut out = Vec::with_capacity(guard.len);
         for bucket in guard.by_ns.values() {
             for obj in bucket.values() {
-                out.push(Arc::clone(obj));
+                out.push(InformerEvent::Resync(Arc::clone(obj)));
             }
         }
-        let targets = hub.snapshot_targets();
         (out, targets)
     }
 
