@@ -1982,13 +1982,8 @@
     "flowcontrol.apiserver.k8s.io/v1/flowschemas/status",
     "flowcontrol.apiserver.k8s.io/v1/prioritylevelconfigurations",
     "flowcontrol.apiserver.k8s.io/v1/prioritylevelconfigurations/status",
-    "resource.k8s.io/v1/deviceclasses",
     "resource.k8s.io/v1/devicetaintrules",
     "resource.k8s.io/v1/devicetaintrules/status",
-    "resource.k8s.io/v1/resourceclaims",
-    "resource.k8s.io/v1/resourceclaims/status",
-    "resource.k8s.io/v1/resourceclaimtemplates",
-    "resource.k8s.io/v1/resourceslices",
     "storagemigration.k8s.io/v1/storageversionmigrations",
     "storagemigration.k8s.io/v1/storageversionmigrations/status",
     "v1/pods/resize"
