@@ -32,9 +32,9 @@ use rk_kubelet::ErrorKind;
 use rk_kubelet::fake::FakeRuntime;
 use rk_kubelet::router::Backend;
 use rk_kubelet::runtime::{
-    ContainerConfig, ContainerRunState, IdMapping, ImageRef, Mount, PodRuntime, RegistryAuth,
-    ResourceLimits, SandboxConfig, SandboxInfo, SecurityConfig, UserNamespaceMapping, VolumeHandle,
-    container_id, fnv1a64,
+    ContainerConfig, ContainerRunState, IdMapping, ImageRef, Mount, PodNamespaceModes, PodRuntime,
+    RegistryAuth, ResourceLimits, SandboxConfig, SandboxInfo, SecurityConfig, UserNamespaceMapping,
+    VolumeHandle, container_id, fnv1a64,
 };
 use rustkube_cri_client::proto::{
     AttachRequest, AttachResponse, AuthConfig, Container, ContainerFilter, ContainerState,
@@ -1027,6 +1027,7 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
         stdin_once: false,
         tty: false,
         pid_target: None,
+        pod_namespaces: Some(PodNamespaceModes::default()),
     }
 }
 
@@ -1360,9 +1361,17 @@ async fn host_network_and_shared_pid_map_to_cri_namespaces() {
         (ns.network, ns.pid),
         (NamespaceMode::Node as i32, NamespaceMode::Pod as i32)
     );
-    // Containers inherit the sandbox namespaces (rebuilt from annotations).
+    // Containers get the sandbox's verified namespaces (its status checked
+    // against the Pod's requested modes).
     srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
-    let c = container("uid-h", "app", logs.path());
+    let c = ContainerConfig {
+        pod_namespaces: Some(PodNamespaceModes {
+            host_network: true,
+            share_pid: true,
+            ..PodNamespaceModes::default()
+        }),
+        ..container("uid-h", "app", logs.path())
+    };
     rt.create_container(&c).await.expect("create");
     assert_eq!(
         srv.mock.count("PullImage"),
@@ -3649,14 +3658,48 @@ async fn sandbox_info_reports_status_namespace_modes() {
     // options — the discrepancy with the requested hostPID / hostIPC modes
     // fails closed; a consistent sandbox passes its reported options on.
     srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let req = |host_pid, host_ipc, share_pid, host_network| {
+        Some(PodNamespaceModes {
+            host_network,
+            host_pid,
+            host_ipc,
+            share_pid,
+        })
+    };
     let e = rt
-        .create_container(&container("hp", "app", logs.path()))
+        .create_container(&ContainerConfig {
+            pod_namespaces: req(true, true, false, false),
+            ..container("hp", "app", logs.path())
+        })
         .await
         .expect_err("namespace discrepancy");
     assert!(e.detail().contains("namespace modes"), "{e}");
-    rt.create_container(&container("sp", "app", logs.path()))
+    // Astra R4 P1-1: verified against the POD's requested modes, not the
+    // sandbox's own record — a sandbox whose status and annotations agree
+    // (private namespaces) is refused for a Pod requesting hostPID, and a
+    // container without requested modes is refused outright.
+    let e = rt
+        .create_container(&ContainerConfig {
+            pod_namespaces: req(true, false, false, false),
+            ..container("pl", "app", logs.path())
+        })
         .await
-        .expect("consistent sandbox");
+        .expect_err("pod requests hostPID, sandbox is private");
+    assert!(e.detail().contains("its Pod requests"), "{e}");
+    let e = rt
+        .create_container(&ContainerConfig {
+            pod_namespaces: None,
+            ..container("pl", "app", logs.path())
+        })
+        .await
+        .expect_err("unknown requested modes");
+    assert!(e.detail().contains("requested namespace"), "{e}");
+    rt.create_container(&ContainerConfig {
+        pod_namespaces: req(false, false, true, true),
+        ..container("sp", "app", logs.path())
+    })
+    .await
+    .expect("consistent sandbox");
     let cns = srv
         .mock
         .st()

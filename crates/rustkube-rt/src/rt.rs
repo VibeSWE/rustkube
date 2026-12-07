@@ -304,6 +304,12 @@ pub struct Rt {
     /// released strictly beneath it ([`Rt::unpin_sandbox_pinned`]), never by
     /// walking `cfg.run_dir` again. `None` only before [`run`] sets it.
     pub(crate) run_dir_fd: Option<OwnedFd>,
+    /// Astra R4 P1-5: the sandbox directory each `CreateSandbox` of this
+    /// process created beneath [`Self::run_dir_fd`] — the very descriptor
+    /// the launcher pinned the namespaces into — reused by its rollback and
+    /// by the stopped-sandbox teardown ([`Rt::unpin_sandbox_pinned`]).
+    /// Dropped once the directory is removed.
+    pub(crate) sandbox_dirs: BTreeMap<PodUid, OwnedFd>,
     pub(crate) last_busy_retry: Instant,
     /// Outbound anchor records waiting for `EPOLLOUT` (see module docs).
     pub(crate) anchor_out: VecDeque<(Msg, Option<OwnedFd>)>,
@@ -527,6 +533,7 @@ impl Rt {
             busy_pods: BTreeMap::new(),
             stop_retry_pods: BTreeSet::new(),
             run_dir_fd: None,
+            sandbox_dirs: BTreeMap::new(),
             last_busy_retry: Instant::now(),
             anchor_out: VecDeque::new(),
             anchor_want_out: false,
@@ -714,6 +721,7 @@ impl Rt {
             );
             self.append(EventKind::ContainerExited { id: *id, exit })?;
         }
+        let slotless_leaves = self.reclaim_slotless_leaves(&seen);
         let orphan_sandboxes = self.sweep_orphan_sandboxes(run_dir_fd);
         let orphan_pod_cgroups = self.sweep_orphan_pod_cgroups();
         // Astra R1 P1-3 / R2 P2-2: a `StopPodSandbox` that crashed after
@@ -751,7 +759,7 @@ impl Rt {
             self.resolve_blocking(i);
         }
         emit!(
-            "RK rt recovery_done gen={} entries={} adopted={adopted} uncommitted_rolled_back={uncommitted} drained={drained} killed_untracked={killed} lost={} crash_window_exits={crash_window_exits} reaped_during_replay={} orphan_sandboxes={orphan_sandboxes} orphan_pod_cgroups={orphan_pod_cgroups} anchor_capacity={capacity} head_seq={} took_us={}",
+            "RK rt recovery_done gen={} entries={} adopted={adopted} uncommitted_rolled_back={uncommitted} drained={drained} killed_untracked={killed} lost={} slotless_leaves_parked={slotless_leaves} crash_window_exits={crash_window_exits} reaped_during_replay={} orphan_sandboxes={orphan_sandboxes} orphan_pod_cgroups={orphan_pod_cgroups} anchor_capacity={capacity} head_seq={} took_us={}",
             self.cfg.generation,
             seen.len(),
             lost.len(),
@@ -760,6 +768,42 @@ impl Rt {
             t0.elapsed().as_micros()
         );
         Ok(())
+    }
+
+    /// Astra R4 P1-2: the in-memory [`Self::busy_leaves`] are lost on restart.
+    /// Every journaled container WITHOUT a live anchor entry (`seen`) that is
+    /// not `Running` (those are handled as lost) — e.g. one already recovered
+    /// as lost by an earlier restart whose leaf had not drained yet — gets its
+    /// existing leaf (or one that cannot be inspected) `cgroup.kill`ed and
+    /// removed, or parked again in `busy_leaves`, so `StopContainer`,
+    /// `RemoveContainer` and `pod_has_running` keep waiting for it. Returns how
+    /// many were parked.
+    pub(crate) fn reclaim_slotless_leaves(&mut self, seen: &BTreeSet<ContainerId>) -> u32 {
+        let slotless: Vec<(ContainerId, PodUid)> = self
+            .journal
+            .state()
+            .containers
+            .iter()
+            .filter(|(id, c)| c.state != crate::api::ContainerState::Running && !seen.contains(*id))
+            .filter_map(|(id, c)| c.spec.pod_uid.clone().map(|p| (*id, p)))
+            .collect();
+        let mut parked = 0u32;
+        for (id, pod) in slotless {
+            let Some(leaf) = self.existing_leaf_for(&pod, &id) else {
+                continue;
+            };
+            if std::fs::symlink_metadata(&leaf).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            let _ = crate::cgroup::kill_all(&leaf);
+            let r = self.remove_leaf(id, leaf);
+            if self.busy_leaves.contains_key(&id) {
+                parked += 1;
+            }
+            emit!("RK rt recovery_slotless_leaf id={id} result={r}");
+        }
+        parked
     }
 
     /// Removes `<run_dir>/sandboxes/<pod>` directories (unpinning their namespaces)
@@ -1409,12 +1453,23 @@ impl Rt {
     /// only a leaf that actually exists on disk (a weaker mode never creates one),
     /// so `StopContainer` / recovery still kill its workers and wait for it to
     /// empty.
+    ///
+    /// Astra R4 P1-4: only a leaf that is provably absent (`ENOENT`) — or not a
+    /// directory — is `None` there; an `EACCES` / I/O error keeps the path, so
+    /// the cleanup obligation of an adopted `full`-isolation container is
+    /// tracked (fail closed) instead of silently dropped.
     pub(crate) fn existing_leaf_for(&self, pod: &PodUid, id: &ContainerId) -> Option<PathBuf> {
         let leaf = crate::ids::resolve_existing_leaf(&self.cfg.cgroup_parent, pod, id).ok()?;
-        if self.cfg.isolation != Isolation::Full
-            && !std::fs::symlink_metadata(&leaf).is_ok_and(|m| m.file_type().is_dir())
-        {
-            return None;
+        if self.cfg.isolation != Isolation::Full {
+            match std::fs::symlink_metadata(&leaf) {
+                Ok(m) if m.file_type().is_dir() => {}
+                Ok(_) => return None,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+                Err(e) => emit!(
+                    "RK rt leaf_unverifiable id={id} path={} error=\"{e}\" tracked=1",
+                    leaf.display()
+                ),
+            }
         }
         if leaf.file_name().and_then(|n| n.to_str()) == Some(id.as_str()) {
             emit!("RK rt legacy_leaf id={id} path={}", leaf.display());
@@ -1423,17 +1478,23 @@ impl Rt {
     }
 
     /// Astra R3 P1-5 / P2-1: releases every namespace / procfs pin of `pod`'s
-    /// sandbox strictly through the pinned run dir
-    /// (`openat(run_dir_fd, "sandboxes/<pod>", O_DIRECTORY | O_NOFOLLOW)`, then
-    /// [`crate::launch::unpin_sandbox_at_checked`]) and, with `remove_dir`, removes
-    /// the then-empty directory (`unlinkat(.., AT_REMOVEDIR)`, best effort). `Ok(0)`
-    /// when there is no sandbox directory.
+    /// sandbox strictly through the pinned run dir and, with `remove_dir`,
+    /// removes the then-empty directory (`unlinkat(.., AT_REMOVEDIR)`, best
+    /// effort). `Ok(0)` when there is no sandbox directory.
+    ///
+    /// Astra R4 P1-5: the directory is the very descriptor `CreateSandbox`
+    /// created and handed the launcher ([`Self::sandbox_dirs`]) whenever this
+    /// process created it; otherwise (after a restart) it is opened
+    /// `openat(run_dir_fd, "sandboxes/<pod>", O_DIRECTORY | O_NOFOLLOW)`. The
+    /// pins go through [`crate::launch::unpin_sandbox_at_checked`] on that
+    /// descriptor; the directory entry is only removed while it still IS
+    /// that directory (same `(st_dev, st_ino)`).
     ///
     /// # Errors
     /// The run dir is not pinned, an open failure, or a pin that is still mounted
     /// / present.
     pub(crate) fn unpin_sandbox_pinned(
-        &self,
+        &mut self,
         pod: &PodUid,
         remove_dir: bool,
     ) -> Result<usize, String> {
@@ -1443,19 +1504,36 @@ impl Rt {
         };
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let sandboxes = match rustix::fs::openat(run, SANDBOXES_DIR, flags, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return Ok(0),
+            Ok(fd) => Some(fd),
+            Err(rustix::io::Errno::NOENT) => None,
             Err(e) => return Err(format!("open <run_dir>/{SANDBOXES_DIR}: {e}")),
         };
-        let dir = match rustix::fs::openat(&sandboxes, pod.as_str(), flags, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return Ok(0),
-            Err(e) => return Err(format!("open <run_dir>/{SANDBOXES_DIR}/{pod}: {e}")),
+        let dir = match (self.sandbox_dirs.get(pod), &sandboxes) {
+            (Some(fd), _) => fd
+                .try_clone()
+                .map_err(|e| format!("dup pinned sandbox dir of {pod}: {e}"))?,
+            (None, None) => return Ok(0),
+            (None, Some(sb)) => match rustix::fs::openat(sb, pod.as_str(), flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => return Ok(0),
+                Err(e) => return Err(format!("open <run_dir>/{SANDBOXES_DIR}/{pod}: {e}")),
+            },
         };
         let n = crate::launch::unpin_sandbox_at_checked(dir.as_fd()).map_err(|(_, why)| why)?;
-        drop(dir);
         if remove_dir {
-            let _ = rustix::fs::unlinkat(&sandboxes, pod.as_str(), AtFlags::REMOVEDIR);
+            if let Some(sb) = &sandboxes {
+                let same = match (
+                    rustix::fs::fstat(&dir),
+                    rustix::fs::statat(sb, pod.as_str(), AtFlags::SYMLINK_NOFOLLOW),
+                ) {
+                    (Ok(a), Ok(b)) => (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino),
+                    _ => false,
+                };
+                if same {
+                    let _ = rustix::fs::unlinkat(sb, pod.as_str(), AtFlags::REMOVEDIR);
+                }
+            }
+            self.sandbox_dirs.remove(pod);
         }
         Ok(n)
     }
@@ -1479,11 +1557,6 @@ impl Rt {
             epoll::EventData::new_u64(t),
             epoll::EventFlags::IN,
         )?)
-    }
-
-    /// Run-dir path helper used by sandboxes.
-    pub(crate) fn run_dir(&self) -> &Path {
-        &self.cfg.run_dir
     }
 }
 

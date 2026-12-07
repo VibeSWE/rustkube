@@ -64,8 +64,8 @@ use crate::lifecycle::{
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
     ContainerConfig, ContainerInfo, ContainerRunState, ImageRef, ImageService, Mount,
-    NetworkAttachment, PodNetwork, PodRuntime, RegistryAuth, SandboxConfig, SandboxInfo,
-    TeardownHold, VolumeHandle, container_id, redact_credentials,
+    NetworkAttachment, PodNamespaceModes, PodNetwork, PodRuntime, RegistryAuth, SandboxConfig,
+    SandboxInfo, TeardownHold, VolumeHandle, container_id, redact_credentials,
 };
 use crate::status::{
     ContainerView, PodStatusInput, compute_pod_status, is_sidecar, is_terminal_phase,
@@ -1402,13 +1402,19 @@ impl<E: KubeletEnv> Worker<E> {
             && observed
                 .as_ref()
                 .is_some_and(|s| !sandbox_has_user_namespace(s));
+        // Astra R4 P2-2: the stale sandbox's OBSERVED `hostNetwork` decides
+        // its CNI `DEL` (`None` = unknown keeps it), never the Pod's.
+        let observed_hn = observed
+            .as_ref()
+            .map_or(Some(self.pod.spec.host_network), |s| s.host_network);
         if let Some(s) = observed.as_ref().filter(|s| s.ready) {
             if userns_missing {
                 let msg = "Failed to create pod sandbox: running sandbox has no pod user namespace \
                            for hostUsers: false; refusing to start containers in it";
                 self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, msg)
                     .await;
-                self.invalidate_sandbox_with(KillMode::Forced).await;
+                self.invalidate_sandbox_with(KillMode::Forced, observed_hn)
+                    .await;
                 return Ok(());
             }
             if self.st.runtime_handler.is_none() {
@@ -1436,7 +1442,7 @@ impl<E: KubeletEnv> Worker<E> {
                 );
                 self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
                     .await;
-                self.invalidate_sandbox().await;
+                self.invalidate_sandbox(observed_hn).await;
                 return Ok(());
             }
             if self.sandbox_user_ns_matches(s, &required) {
@@ -1455,7 +1461,7 @@ impl<E: KubeletEnv> Worker<E> {
         } else {
             KillMode::graceful(&self.pod)
         };
-        self.invalidate_sandbox_with(mode).await;
+        self.invalidate_sandbox_with(mode, observed_hn).await;
         Ok(())
     }
 
@@ -1465,12 +1471,21 @@ impl<E: KubeletEnv> Worker<E> {
     /// (`initialized` is reset). A failed CNI `DEL` keeps the old sandbox
     /// (and its netns) and is retried with back-off — `ADD` never runs over
     /// a stale attachment. Returns `true` once the old sandbox is gone.
-    async fn invalidate_sandbox(&mut self) -> bool {
-        self.invalidate_sandbox_with(KillMode::graceful(&self.pod))
+    ///
+    /// `sandbox_host_network` is the OBSERVED `hostNetwork` of the sandbox
+    /// being released (`None` = unknown): CNI `DEL` is skipped only for a
+    /// sandbox observed `Some(true)` (Astra R4 P2-2) — never decided by the
+    /// Pod's own spec.
+    async fn invalidate_sandbox(&mut self, sandbox_host_network: Option<bool>) -> bool {
+        self.invalidate_sandbox_with(KillMode::graceful(&self.pod), sandbox_host_network)
             .await
     }
 
-    async fn invalidate_sandbox_with(&mut self, mode: KillMode) -> bool {
+    async fn invalidate_sandbox_with(
+        &mut self,
+        mode: KillMode,
+        sandbox_host_network: Option<bool>,
+    ) -> bool {
         self.st.sandbox_ready = false;
         self.st.pod_ips.clear();
         self.st.initialized = false;
@@ -1482,8 +1497,7 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         self.st.post_started.clear();
-        let hn = Some(self.pod.spec.host_network);
-        if Box::pin(self.release_stale_sandbox(mode, hn)).await {
+        if Box::pin(self.release_stale_sandbox(mode, sandbox_host_network)).await {
             true
         } else {
             self.retry_sandbox();
@@ -2283,7 +2297,12 @@ impl<E: KubeletEnv> Worker<E> {
                 // tear down any pre-existing sandbox so a previous kubelet's
                 // sandbox never stays running under the wrong handler while
                 // RuntimeClass or volume setup retries.
-                if e.kind() != ErrorKind::Api && self.observe_sandbox().await?.is_some() {
+                let stale = if e.kind() == ErrorKind::Api {
+                    None
+                } else {
+                    self.observe_sandbox().await?
+                };
+                if let Some(old) = stale {
                     self.record(
                         "",
                         EventType::Normal,
@@ -2291,7 +2310,7 @@ impl<E: KubeletEnv> Worker<E> {
                         "Pod sandbox changed, it will be killed and re-created.",
                     )
                     .await;
-                    let _released = Box::pin(self.invalidate_sandbox()).await;
+                    let _released = Box::pin(self.invalidate_sandbox(old.host_network)).await;
                 }
                 let msg = format!("Failed to create pod sandbox: {}", e.detail());
                 self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
@@ -2344,7 +2363,7 @@ impl<E: KubeletEnv> Worker<E> {
                 } else {
                     KillMode::graceful(&pod)
                 };
-                if !Box::pin(self.invalidate_sandbox_with(mode)).await {
+                if !Box::pin(self.invalidate_sandbox_with(mode, s.host_network)).await {
                     return Ok(None);
                 }
             }
@@ -3993,6 +4012,7 @@ impl<E: KubeletEnv> Worker<E> {
             stdin_once: c.stdin_once,
             tty: c.tty,
             pid_target: self.st.pid_targets.get(&c.name).cloned(),
+            pod_namespaces: Some(pod_namespace_modes(pod)),
         })
     }
 
@@ -5450,6 +5470,18 @@ fn mode_text(m: Option<bool>) -> &'static str {
     }
 }
 
+/// The namespace modes `pod` requests ([`sandbox_config`] carries the same
+/// ones), handed to the runtime with every container so it can verify the
+/// sandbox against the Pod itself.
+fn pod_namespace_modes(pod: &v1::Pod) -> PodNamespaceModes {
+    PodNamespaceModes {
+        host_network: pod.spec.host_network,
+        host_pid: pod.spec.host_pid,
+        host_ipc: pod.spec.host_ipc,
+        share_pid: pod.spec.share_process_namespace.unwrap_or(false),
+    }
+}
+
 /// The sandbox request of `pod` (uid `uid`), carrying every isolation
 /// requirement the runtime must honour or refuse (`hostNetwork`, `hostPID`,
 /// `hostIPC`, `shareProcessNamespace`, `runtimeClassName`, `privileged`,
@@ -5541,6 +5573,59 @@ mod tests {
         assert!(cfg.user_namespace.is_none());
         assert_eq!(cfg.pod_uid, "u");
         assert_eq!(cfg.hostname, "web");
+    }
+
+    /// Astra R4 P1-1: every container carries the Pod's requested namespace
+    /// modes (the runtime verifies the sandbox against them).
+    #[test]
+    fn pod_namespace_modes_follow_the_pod_spec() {
+        let mut pod = v1::Pod::default();
+        assert_eq!(pod_namespace_modes(&pod), PodNamespaceModes::default());
+        pod.spec.host_network = true;
+        pod.spec.host_ipc = true;
+        pod.spec.share_process_namespace = Some(true);
+        assert_eq!(
+            pod_namespace_modes(&pod),
+            PodNamespaceModes {
+                host_network: true,
+                host_pid: false,
+                host_ipc: true,
+                share_pid: true,
+            }
+        );
+        let src = include_str!("pod_worker.rs");
+        let src = src
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        assert!(src.contains("pod_namespaces: Some(pod_namespace_modes(pod)),"));
+    }
+
+    /// Astra R4 P2-2 (source guard): every stale-sandbox invalidation passes
+    /// the OBSERVED sandbox `hostNetwork` on — never the Pod's spec — so a
+    /// hostNetwork Pod tearing down a pod-network leftover still runs CNI
+    /// `DEL`.
+    #[test]
+    fn stale_sandbox_invalidation_uses_observed_host_network() {
+        let src = include_str!("pod_worker.rs");
+        let src = src
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        let body = src
+            .split("async fn invalidate_sandbox_with(")
+            .nth(1)
+            .and_then(|b| b.split("\n    }\n").next())
+            .unwrap_or_default();
+        assert!(body.contains("release_stale_sandbox(mode, sandbox_host_network)"));
+        assert!(!body.contains("self.pod.spec.host_network"));
+        for needle in [
+            "self.invalidate_sandbox_with(mode, s.host_network)",
+            "self.invalidate_sandbox(old.host_network)",
+            "self.invalidate_sandbox_with(mode, observed_hn)",
+        ] {
+            assert!(src.contains(needle), "{needle}");
+        }
     }
 
     /// `kubectl debug node/…` (`hostPID` / `hostIPC` / `hostNetwork`) and

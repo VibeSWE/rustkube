@@ -152,8 +152,8 @@ use rk_kubelet::ErrorKind;
 use rk_kubelet::router::RuntimeRouter;
 use rk_kubelet::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, HostPortMapping,
-    IdMapping, Mount, PodRuntime, PortProtocol, PrivateDir, RegistryAuth, ResourceLimits,
-    RuntimeEvent, SandboxConfig, SandboxInfo, SecurityConfig, UserNamespaceMapping,
+    IdMapping, Mount, PodNamespaceModes, PodRuntime, PortProtocol, PrivateDir, RegistryAuth,
+    ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo, SecurityConfig, UserNamespaceMapping,
     check_private_path, fnv1a64,
 };
 use tokio::sync::mpsc;
@@ -545,6 +545,19 @@ pub fn pod_namespace_options(cfg: &SandboxConfig) -> NamespaceOption {
         ns.ipc = NamespaceMode::Node as i32;
     }
     ns
+}
+
+/// CRI `(network, pid, ipc)` modes a Pod requesting `m` must run in —
+/// [`pod_namespace_options`] without the sandbox record.
+#[must_use]
+pub fn requested_namespace_options(m: PodNamespaceModes) -> (i32, i32, i32) {
+    let ns = namespace_options(m.host_network, m.share_pid);
+    let node = NamespaceMode::Node as i32;
+    (
+        ns.network,
+        if m.host_pid { node } else { ns.pid },
+        if m.host_ipc { node } else { ns.ipc },
+    )
 }
 
 fn encode_ids(v: &[IdMapping]) -> String {
@@ -1906,25 +1919,39 @@ impl CriPodRuntime {
         }
     }
 
-    /// Astra R3 P1-2: the container namespace options for sandbox `sb`,
-    /// taken from the runtime's own record of it
-    /// (`PodSandboxStatus.linux.namespaces.options`, fetched now for that
-    /// sandbox id) — never from its creation annotations alone. The status
-    /// must report options whose network / PID / IPC modes equal the ones
-    /// the sandbox was requested with (`sandbox_cfg`); anything else
-    /// (unreported, `TARGET`, a discrepancy) fails closed. The user
-    /// namespace is the requested one (proven separately by
-    /// [`Self::check_container_user_namespace`]).
+    /// Astra R3 P1-2 / R4 P1-1: the container namespace options for
+    /// sandbox `sb` (the one selected for the container's pod, whose status
+    /// is fetched now by its id), taken from the runtime's own record of it
+    /// (`PodSandboxStatus.linux.namespaces.options`). Its network / PID /
+    /// IPC modes must equal the ones the **Pod** requests (`requested`,
+    /// [`ContainerConfig::pod_namespaces`]) — never the ones reconstructed
+    /// from the sandbox's own creation annotations, which a stale or forged
+    /// sandbox could carry consistently with a wrong status. Unknown
+    /// requested modes, unreported options, `TARGET` or any discrepancy
+    /// fail closed. The user namespace is the sandbox's (proven separately
+    /// by [`Self::check_container_user_namespace`]).
     ///
     /// # Errors
-    /// CRI failure, or unreported / mismatching namespace options.
+    /// CRI failure, unknown requested modes, or unreported / mismatching
+    /// namespace options.
     async fn verified_namespace_options(
         &self,
         sb: &PodSandbox,
+        requested: Option<PodNamespaceModes>,
         sandbox_cfg: &SandboxConfig,
     ) -> Result<NamespaceOption> {
+        let Some(requested) = requested else {
+            return Err(kerr(
+                ErrorKind::Runtime,
+                format!(
+                    "the container for sandbox {} does not carry its Pod's requested namespace \
+                     modes; refusing to create it",
+                    sb.id
+                ),
+            ));
+        };
+        let want = requested_namespace_options(requested);
         let st = self.client.pod_sandbox_status(&sb.id).await?;
-        let want = pod_namespace_options(sandbox_cfg);
         let reported = st
             .status
             .as_ref()
@@ -1941,13 +1968,13 @@ impl CriPodRuntime {
                 ),
             ));
         };
-        if (o.network, o.pid, o.ipc) != (want.network, want.pid, want.ipc) {
+        if (o.network, o.pid, o.ipc) != want {
             return Err(kerr(
                 ErrorKind::Runtime,
                 format!(
                     "sandbox {} reports namespace modes (network, pid, ipc) = ({}, {}, {}) \
-                     but was requested with ({}, {}, {}); refusing to create a container in it",
-                    sb.id, o.network, o.pid, o.ipc, want.network, want.pid, want.ipc
+                     but its Pod requests {want:?}; refusing to create a container in it",
+                    sb.id, o.network, o.pid, o.ipc
                 ),
             ));
         }
@@ -1956,7 +1983,7 @@ impl CriPodRuntime {
             pid: o.pid,
             ipc: o.ipc,
             target_id: String::new(),
-            userns_options: want.userns_options,
+            userns_options: sandbox_cfg.user_namespace.as_ref().map(user_namespace),
         })
     }
 
@@ -2260,7 +2287,9 @@ impl CriPodRuntime {
         };
         let sandbox_cfg = self.sandbox_config_of(&sb);
         Box::pin(self.check_container_user_namespace(cfg, &sb, &sandbox_cfg)).await?;
-        let namespaces = Box::pin(self.verified_namespace_options(&sb, &sandbox_cfg)).await?;
+        let namespaces =
+            Box::pin(self.verified_namespace_options(&sb, cfg.pod_namespaces, &sandbox_cfg))
+                .await?;
         let attempt = sb.metadata.as_ref().map_or(0, |m| m.attempt);
         let sandbox_config = self.sandbox_config(&sandbox_cfg, attempt);
         let image_id = Box::pin(self.ensure_image(cfg, &sandbox_config)).await?;
@@ -2601,6 +2630,34 @@ pub fn cri_router<D: PodRuntime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Astra R4 P1-1: the modes a Pod's container is verified against are
+    /// exactly the ones its sandbox was requested with, for every
+    /// combination of `hostNetwork` / `hostPID` / `hostIPC` /
+    /// `shareProcessNamespace`.
+    #[test]
+    fn requested_namespace_options_match_the_sandbox_request() {
+        for bits in 0u8..16 {
+            let m = PodNamespaceModes {
+                host_network: bits & 1 != 0,
+                host_pid: bits & 2 != 0,
+                host_ipc: bits & 4 != 0,
+                share_pid: bits & 8 != 0,
+            };
+            let sb = pod_namespace_options(&SandboxConfig {
+                host_network: m.host_network,
+                host_pid: m.host_pid,
+                host_ipc: m.host_ipc,
+                share_pid: m.share_pid,
+                ..SandboxConfig::default()
+            });
+            assert_eq!(
+                requested_namespace_options(m),
+                (sb.network, sb.pid, sb.ipc),
+                "{m:?}"
+            );
+        }
+    }
 
     #[test]
     fn capability_bits_map_to_names() {

@@ -1184,13 +1184,31 @@ impl Rt {
                 ));
             }
         }
-        let leaf = pod.as_ref().and_then(|p| self.existing_leaf_for(p, id));
+        // Astra R4 P1-3: the leaf goes BEFORE the record. A leaf still parked
+        // (a recovered / lost container's leftovers, or an `rmdir` that hit
+        // `EBUSY`) gets one synchronous kill + removal pass; still pending ⇒ a
+        // retryable refusal that keeps the id reserved, so a replacement with
+        // the same pod + container id can never join the old leaf (and be
+        // killed by its background retry).
+        let leaf = self
+            .busy_leaves
+            .get(id)
+            .cloned()
+            .or_else(|| pod.as_ref().and_then(|p| self.existing_leaf_for(p, id)));
+        if let Some(leaf) = leaf {
+            let _ = crate::cgroup::kill_all(&leaf);
+            let r = self.remove_leaf(*id, leaf);
+            if self.busy_leaves.contains_key(id) {
+                emit!("RK rt remove_container_leaf_pending id={id} result={r}");
+                return Err(api_err(
+                    ErrorCode::Unavailable,
+                    "container cgroup cleanup still in progress; retry",
+                ));
+            }
+        }
         self.append(EventKind::ContainerRemoved(*id))
             .map_err(|e| journal_err(&e))?;
         self.iso_ledger.forget(id);
-        if let Some(leaf) = leaf {
-            let _ = self.remove_leaf(*id, leaf);
-        }
         self.log_incomplete.remove(id);
         Ok(())
     }
@@ -1233,10 +1251,6 @@ impl Rt {
         let dir = self
             .sandbox_path(pod)
             .ok_or_else(|| api_err(ErrorCode::InvalidArgument, "bad pod uid"))?;
-        let internal = |e: std::io::Error| api_err(ErrorCode::Internal, e.to_string());
-        let parent = self.run_dir().join("sandboxes");
-        crate::journal::prepare_private_dir(&parent).map_err(internal)?;
-        crate::journal::prepare_private_dir(&dir).map_err(internal)?;
         let pod_cg = if self.cfg.isolation == Isolation::Full {
             Some(
                 ids::pod_cgroup(&self.cfg.cgroup_parent, pod)
@@ -1245,11 +1259,28 @@ impl Rt {
         } else {
             None
         };
+        let internal = |e: std::io::Error| api_err(ErrorCode::Internal, e.to_string());
+        // Astra R4 P1-5: `<run_dir>/sandboxes/<pod>` is created and opened
+        // beneath the PINNED run dir, never by walking `cfg.run_dir`; that
+        // descriptor is what the launcher pins into, what the rollback below
+        // and the stopped-sandbox teardown unpin through
+        // ([`Rt::unpin_sandbox_pinned`]).
+        let sb_fd = {
+            let run = self
+                .run_dir_fd
+                .as_ref()
+                .ok_or_else(|| api_err(ErrorCode::Internal, "run dir is not pinned"))?;
+            let sandboxes = crate::journal::prepare_private_dir_at(run, crate::rt::SANDBOXES_DIR)
+                .map_err(internal)?;
+            crate::journal::prepare_private_dir_at(&sandboxes, pod.as_str()).map_err(internal)?
+        };
+        self.sandbox_dirs
+            .insert(pod.clone(), sb_fd.try_clone().map_err(internal)?);
         // Every failure below undoes what was set up: pins, sandbox dir, pod cgroup.
         let res = (|| -> Result<(), ApiErr> {
             if let Some(cg) = &pod_cg {
                 crate::cgroup::prepare_delegating(cg).map_err(internal)?;
-                self.pin_namespaces(&dir, spec).map_err(|e| {
+                self.pin_namespaces(&sb_fd, spec).map_err(|e| {
                     api_err(ErrorCode::Internal, format!("sandbox namespaces: {e}"))
                 })?;
             }
@@ -1286,7 +1317,11 @@ impl Rt {
     /// `shareProcessNamespace`, the pod PID namespace + its reaper in
     /// [`ids::pidns_init_leaf`], [`launch::pin_pod_pid_ns`]). `hostPID` needs
     /// nothing at sandbox level: each container launch skips `CLONE_NEWPID`.
-    fn pin_namespaces(&self, dir: &Path, sb: &SandboxSpec) -> std::io::Result<()> {
+    ///
+    /// Astra R4 P1-5: the launcher gets the pinned sandbox directory `dir`
+    /// itself as its stdin and `--sandbox` [`launch::SANDBOX_STDIN_DIR`], so
+    /// every pin (and its own rollback) lands in exactly that directory.
+    fn pin_namespaces(&self, dir: &OwnedFd, sb: &SandboxSpec) -> std::io::Result<()> {
         let reaper_leaf = if sb.share_pid {
             Some(
                 ids::pidns_init_leaf(&self.cfg.cgroup_parent, &sb.pod_uid)
@@ -1297,7 +1332,7 @@ impl Rt {
         };
         let spec = LaunchSpec {
             isolation: Some(self.cfg.isolation),
-            sandbox: Some(dir.to_path_buf()),
+            sandbox: Some(PathBuf::from(launch::SANDBOX_STDIN_DIR)),
             host_network: sb.host_network,
             host_ipc: sb.host_ipc,
             share_pid: sb.share_pid,
@@ -1310,7 +1345,7 @@ impl Rt {
             .arg("sandbox")
             .args(spec.to_args())
             .env_clear()
-            .stdin(Stdio::null())
+            .stdin(Stdio::from(dir.try_clone()?))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()?;
@@ -1367,6 +1402,21 @@ impl Rt {
             self.append(EventKind::SandboxStopped(pod.clone()))
                 .map_err(|e| journal_err(&e))?;
         }
+        // Astra R4 P2-1: `SandboxStopped` is durable from here on — an
+        // incomplete teardown is queued for the background retry
+        // (`retry_busy`), not only at startup recovery.
+        let res = self.finish_stopped_teardown(pod, already);
+        if res.is_err() {
+            self.stop_retry_pods.insert(pod.clone());
+        } else {
+            self.stop_retry_pods.remove(pod);
+        }
+        res
+    }
+
+    /// The teardown half of [`Self::finish_stop_sandbox`] once `SandboxStopped`
+    /// is journaled: the reaper, then every pin.
+    fn finish_stopped_teardown(&mut self, pod: &PodUid, already: bool) -> Result<(), ApiErr> {
         let reaper = self.teardown_pidns_init(pod);
         // Astra R3 P1-5 / P2-1: through the pinned run dir, failures kept.
         let pins = self.unpin_sandbox_pinned(pod, false);
@@ -2287,14 +2337,120 @@ mod tests {
             "{msg}"
         );
         assert!(!sb.join("uts").exists(), "the removable pin went");
+        // Astra R4 P2-1: a live failure after `SandboxStopped` is queued for
+        // the background retry, and dequeued once the teardown completes.
+        assert!(rt.stop_retry_pods.contains(&pod));
         std::fs::remove_dir(sb.join("net").join("stuck")).unwrap();
         std::fs::remove_dir(sb.join("net")).unwrap();
         rt.finish_stop_sandbox(&pod).unwrap();
+        assert!(!rt.stop_retry_pods.contains(&pod));
         rt.remove_sandbox(&pod).unwrap();
         assert!(!sb.exists(), "removed through the pinned run dir");
         // No pinned run dir: fail closed.
         rt.run_dir_fd = None;
         assert!(rt.unpin_sandbox_pinned(&pod, false).is_err());
+        drop(rt);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Astra R4 P1-5: `CreateSandbox` creates its directory beneath the
+    /// pinned run dir and keeps that descriptor; teardown and removal go
+    /// through it — a directory swapped in at `<run_dir>/sandboxes/<pod>`
+    /// afterwards is never unpinned or removed.
+    #[test]
+    fn sandbox_dir_anchored_to_the_descriptor_created_beneath_the_pinned_run_dir() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("sbanchor");
+        let pod = PodUid::new("sa").unwrap();
+        let spec = SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        };
+        rt.create_sandbox(&spec).unwrap();
+        assert!(rt.sandbox_dirs.contains_key(&pod));
+        let sb = rt.sandbox_path(&pod).unwrap();
+        assert!(sb.is_dir());
+        let moved = sb.with_extension("moved");
+        std::fs::rename(&sb, &moved).unwrap();
+        std::fs::create_dir(&sb).unwrap();
+        std::fs::write(sb.join("uts"), b"").unwrap();
+        rt.remove_sandbox(&pod).unwrap();
+        assert!(!rt.sandbox_dirs.contains_key(&pod));
+        assert!(
+            sb.join("uts").exists(),
+            "the swapped-in directory is untouched"
+        );
+        assert!(moved.is_dir(), "the created directory is only unpinned");
+        // No pinned run dir: creation fails closed.
+        rt.run_dir_fd = None;
+        let (code, msg) = rt
+            .create_sandbox(&SandboxSpec {
+                pod_uid: PodUid::new("sb2").unwrap(),
+                ..spec
+            })
+            .unwrap_err();
+        assert_eq!(code, ErrorCode::Internal, "{msg}");
+        drop(rt);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Astra R4 P1-2 / P1-3: a slot-less container record's still-populated
+    /// leaf is parked again by restart recovery; `RemoveContainer` refuses
+    /// (`Unavailable`) while it is pending — the record, and so the id, stay
+    /// reserved — and succeeds once the leaf is gone.
+    #[test]
+    fn parked_leaf_rebuilt_on_recovery_and_blocks_remove_container() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("parkrm");
+        let pod = PodUid::new("pr").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        })))
+        .unwrap();
+        let id = ContainerId::new("pc").unwrap();
+        rt.create_container(ContainerSpec {
+            id: Some(id),
+            pod_uid: Some(pod.clone()),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        })
+        .unwrap();
+        let leaf = ids::container_leaf(&rt.cfg.cgroup_parent, &pod, &id).unwrap();
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(leaf.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        std::fs::write(leaf.join("cgroup.kill"), "").unwrap();
+        assert!(rt.busy_leaves.is_empty(), "lost with the previous process");
+        assert_eq!(
+            rt.reclaim_slotless_leaves(&std::collections::BTreeSet::new()),
+            1
+        );
+        assert!(rt.busy_leaves.contains_key(&id) && rt.leaf_still_populated(&id));
+        assert!(rt.pod_has_running(&pod));
+        let (code, msg) = rt.remove_container(&id).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        assert!(
+            rt.journal.state().containers.contains_key(&id),
+            "id reserved"
+        );
+        // Drained: the kernel drops the leaf's files with its last process.
+        std::fs::remove_file(leaf.join("cgroup.events")).unwrap();
+        std::fs::remove_file(leaf.join("cgroup.kill")).unwrap();
+        rt.remove_container(&id).unwrap();
+        assert!(!rt.journal.state().containers.contains_key(&id));
+        assert!(!rt.busy_leaves.contains_key(&id) && !leaf.exists());
         drop(rt);
         drop(std::fs::remove_dir_all(&dir));
     }

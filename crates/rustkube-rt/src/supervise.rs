@@ -1019,8 +1019,13 @@ impl Rt {
         }
     }
 
+    /// One retry of a parked leaf: `cgroup.kill` whatever is still in it (a
+    /// parked leaf only ever belongs to a finished / lost container, and its id
+    /// stays reserved while it is parked — `RemoveContainer` refuses — so no
+    /// replacement can have joined it), then `rmdir`.
     pub(crate) fn retry_busy_leaf(&mut self, id: &ContainerId) {
         if let Some(leaf) = self.busy_leaves.get(id).cloned() {
+            let _ = cgroup::kill_all(&leaf);
             let r = self.remove_leaf(*id, leaf);
             emit!("RK rt leaf_retry id={id} result={r}");
         }
@@ -2791,6 +2796,22 @@ mod tests {
         std::fs::write(leaf.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
         assert!(!rt.leaf_still_populated(&id));
         assert!(!rt.pod_has_running(&pod));
+        // Astra R4 P1-4: a leaf that cannot be inspected (`EACCES`) is still
+        // tracked under `none` — only `ENOENT` means absent. (Root bypasses
+        // the permission bits: that case is skipped there.)
+        if !rustix::process::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let pod_dir = leaf.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&pod_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(
+                rt.existing_leaf_for(&pod, &id).as_deref(),
+                Some(leaf.as_path()),
+                "unverifiable leaf stays tracked"
+            );
+            std::fs::set_permissions(&pod_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::remove_dir_all(&leaf).unwrap();
+        assert_eq!(rt.existing_leaf_for(&pod, &id), None, "ENOENT: absent");
         drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
     }

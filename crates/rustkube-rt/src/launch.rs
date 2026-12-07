@@ -6693,8 +6693,18 @@ pub fn run_sandbox(
         }
         return Ok(());
     }
+    // Astra R4 P1-5: a failure undoes the pins through the directory
+    // pinned here, never by re-walking `dir`.
+    let sb = rustix::fs::open(
+        dir,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
     if let Some(m) = userns {
-        return run_sandbox_with_userns(dir, hostname, m);
+        return run_sandbox_with_userns(dir, sb.as_fd(), hostname, m);
     }
     let mut uf = UnshareFlags::NEWUTS;
     if !host_ipc {
@@ -6720,7 +6730,7 @@ pub fn run_sandbox(
                     .map_err(io::Error::from)
             });
         if let Err(e) = res {
-            unpin_sandbox(dir);
+            unpin_sandbox_at(sb.as_fd());
             return Err(io::Error::new(e.kind(), format!("pin {name}: {e}")));
         }
     }
@@ -6764,6 +6774,7 @@ fn recv_sync_byte(sock: BorrowedFd<'_>, expected: u8, what: &str) -> io::Result<
 /// (`user`, `net`, `ipc`, `uts`) and writes `userns.map` atomically.
 fn run_sandbox_with_userns(
     dir: &Path,
+    sb: BorrowedFd<'_>,
     hostname: &str,
     m: crate::api::UserNsMapping,
 ) -> io::Result<()> {
@@ -6826,7 +6837,7 @@ fn run_sandbox_with_userns(
     if let Err(e) = res {
         let _ = child.kill();
         let _ = child.wait();
-        unpin_sandbox(dir);
+        unpin_sandbox_at(sb);
         return Err(e);
     }
     Ok(())
@@ -7634,6 +7645,59 @@ fn confine_pidns_init() -> io::Result<()> {
     expect_nondumpable("after pidns-init confinement")
 }
 
+/// Astra R4 P1-5: the `--sandbox` value rt passes to `rustkube-launch
+/// sandbox` together with the sandbox directory it created beneath its
+/// pinned run dir as the launcher's **stdin**: every pin path
+/// (`<dir>/<ns>`) then resolves through that very descriptor (the
+/// `/proc/self/fd/0` magic link), never through a pathname walk of the run
+/// dir. The trailing `.` keeps `O_NOFOLLOW` opens of the directory itself
+/// working.
+pub const SANDBOX_STDIN_DIR: &str = "/proc/self/fd/0/.";
+
+/// `sandbox` mode: [`run_sandbox`], then (`--share-pid`) [`pin_pod_pid_ns`].
+/// The sandbox directory is pinned first (for [`SANDBOX_STDIN_DIR`]: stdin
+/// must BE a directory) and any failure undoes every pin through that
+/// pinned descriptor ([`unpin_sandbox_at`]); rt rolls back too.
+fn run_sandbox_mode(d: &Path, spec: &LaunchSpec) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    if d == Path::new(SANDBOX_STDIN_DIR) {
+        let st = rustix::fs::fstat(io::stdin())?;
+        if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::Directory {
+            return Err(bad(
+                "--sandbox /proc/self/fd/0/.: stdin is not the pinned sandbox directory",
+            ));
+        }
+    }
+    let sb = rustix::fs::open(
+        d,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let res = run_sandbox(
+        d,
+        spec.hostname.as_deref().unwrap_or("pod"),
+        spec.iso(),
+        spec.userns,
+        spec.host_network,
+        spec.host_ipc,
+    )
+    .and_then(|()| {
+        if !spec.share_pid {
+            return Ok(());
+        }
+        // Astra R1 P1-6: never a silent fallback to the host PID namespace.
+        if spec.iso() != Isolation::Full {
+            return Err(bad("shareProcessNamespace requires --isolation full"));
+        }
+        // Last: the pod PID namespace + its reaper.
+        pin_pod_pid_ns(d, spec.cgroup.as_deref(), spec.userns.is_some())
+    });
+    if res.is_err() {
+        unpin_sandbox_at(sb.as_fd());
+    }
+    res
+}
+
 /// Unmounts and removes the sandbox's ns pins (idempotent); returns pins removed.
 /// A `hostNetwork` (`hostIPC`) sandbox has no `net` (`ipc`) pin: that entry is
 /// an `ENOENT` no-op (never the host's namespace — only `<dir>/<ns>` is ever
@@ -7722,29 +7786,7 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
         Some("exec") => run_exec(io::stdin().as_fd(), &spec),
         Some("init") => return run_init(&spec),
         Some("sandbox") => match &spec.sandbox {
-            Some(d) => run_sandbox(
-                d,
-                spec.hostname.as_deref().unwrap_or("pod"),
-                spec.iso(),
-                spec.userns,
-                spec.host_network,
-                spec.host_ipc,
-            )
-            .and_then(|()| {
-                if !spec.share_pid {
-                    return Ok(());
-                }
-                // Astra R1 P1-6: never a silent fallback to the host PID
-                // namespace.
-                if spec.iso() != Isolation::Full {
-                    return Err(bad("shareProcessNamespace requires --isolation full"));
-                }
-                // Last: the pod PID namespace + its reaper. Failure undoes
-                // every pin made above too (rt also rolls back).
-                pin_pod_pid_ns(d, spec.cgroup.as_deref(), spec.userns.is_some()).inspect_err(|_| {
-                    unpin_sandbox(d);
-                })
-            }),
+            Some(d) => run_sandbox_mode(d, &spec),
             None => Err(bad("sandbox needs --sandbox DIR")),
         },
         Some("pidns-init") => run_pidns_init(io::stdin().as_fd()),

@@ -1367,6 +1367,23 @@ fn redact_auth_schemes(msg: &str) -> String {
     out
 }
 
+/// The namespace modes a Pod requests (`hostNetwork`, `hostPID`,
+/// `hostIPC`, `shareProcessNamespace`), carried on every
+/// [`ContainerConfig`] so a runtime can verify the sandbox it is about to
+/// create the container in against the **Pod** — never against the
+/// sandbox's own (forgeable) creation record.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PodNamespaceModes {
+    /// `hostNetwork`.
+    pub host_network: bool,
+    /// `hostPID`.
+    pub host_pid: bool,
+    /// `hostIPC`.
+    pub host_ipc: bool,
+    /// `shareProcessNamespace`.
+    pub share_pid: bool,
+}
+
 /// Container creation request.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContainerConfig {
@@ -1417,6 +1434,9 @@ pub struct ContainerConfig {
     /// running container whose **process namespace** this one joins
     /// (upstream `NamespaceMode_TARGET`). `None` = its own / the pod's.
     pub pid_target: Option<String>,
+    /// The owning Pod's requested namespace modes. `None` = unknown: a
+    /// runtime that must verify the sandbox's modes refuses the container.
+    pub pod_namespaces: Option<PodNamespaceModes>,
 }
 
 /// `ExecSync` result.
