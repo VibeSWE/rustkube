@@ -363,6 +363,7 @@ pub fn launch_spec(
                     root_identity: m.root_identity,
                     host_path: m.host_path,
                     propagation: m.propagation,
+                    devices: m.devices,
                 })
                 .collect()
         } else {
@@ -1315,6 +1316,21 @@ impl Rt {
                 sb_user_ns.is_some(),
             )
             .map_err(|e| api_err(ErrorCode::FailedPrecondition, e.to_string()))?;
+            // Device nodes (no `nodev`): explicitly privileged, every
+            // capability, no user namespace — re-authorized at every start
+            // (also for a journal-recovered spec); the launcher checks again.
+            crate::launch::check_mount_devices(
+                m.devices,
+                spec.privileged,
+                Some(spec.capabilities),
+                sb_user_ns.is_some(),
+            )
+            .map_err(|e| {
+                api_err(
+                    ErrorCode::FailedPrecondition,
+                    format!("mount {}: {e}", m.container_path),
+                )
+            })?;
         }
         let target_pid_handoff = match spec.pid_target {
             Some(target_id) => {
@@ -2124,6 +2140,7 @@ mod tests {
                 root_identity: Some((2049, 77)),
                 host_path: false,
                 propagation: Default::default(),
+                devices: false,
             },
             crate::api::MountSpec {
                 source_root: "/v/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -2134,6 +2151,7 @@ mod tests {
                 root_identity: None,
                 host_path: false,
                 propagation: Default::default(),
+                devices: false,
             },
         ];
         let mut ls = launch_spec(&with_mounts, id, Isolation::Full, None, None);
@@ -2176,6 +2194,7 @@ mod tests {
                 root_identity: Some((1, 2)),
                 host_path: false,
                 propagation: Default::default(),
+                devices: false,
             }],
             ..ContainerSpec::default()
         };
