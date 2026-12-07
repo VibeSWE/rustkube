@@ -2488,6 +2488,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn lease_less_event_survives_checkpoint_and_wal_reopen_while_leased_event_expires() {
         use bytes::Bytes;
         use rk_store_api::{ExpectRev, TxnReturnFlags, WriteOp};
