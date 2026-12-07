@@ -6089,6 +6089,7 @@ fn spawn_confined_pid_target_payload(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn prepare_init(
     spec: &LaunchSpec,
     status: Option<&OwnedFd>,

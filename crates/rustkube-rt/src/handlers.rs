@@ -2103,6 +2103,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn sandbox_spec_validation() {
         let mut s = SandboxSpec {
             pod_uid: PodUid::new("p1").unwrap(),

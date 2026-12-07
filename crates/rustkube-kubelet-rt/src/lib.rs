@@ -2470,7 +2470,7 @@ impl Inner {
             let Ok(uid) = pod_uid(&name) else {
                 continue;
             };
-            if let Err(e) = unstage_mounts(vroot, &uid, None) {
+            if let Err(e) = cleanup_legacy_staging_mounts(vroot, &uid, None) {
                 first_err.get_or_insert(e);
             }
         }
