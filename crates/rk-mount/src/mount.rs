@@ -370,6 +370,31 @@ impl DetachedTree {
     }
 }
 
+/// `STATX_MNT_ID_UNIQUE` (`0x4000`, Linux >= 6.8): 64-bit monotonic,
+/// non-recyclable mount ID returned in `statx.stx_mnt_id`.
+const STATX_MNT_ID_UNIQUE_BIT: u32 = 0x4000;
+
+/// Non-recyclable 64-bit mount ID (`statx(STATX_MNT_ID_UNIQUE)`, Linux >= 6.8)
+/// of the mount `fd` lives on.
+///
+/// Fails closed with [`Error::Unsupported`] on kernels without
+/// `STATX_MNT_ID_UNIQUE` (never falling back to recyclable legacy mount IDs).
+///
+/// # Errors
+/// [`Error::Unsupported`] before Linux 6.8; [`Error::Sys`] otherwise.
+pub fn mount_id_unique(fd: impl AsFd) -> Result<u64> {
+    let mask = StatxFlags::from_bits_retain(STATX_MNT_ID_UNIQUE_BIT);
+    let stx = fs::statx(fd, "", AtFlags::EMPTY_PATH, mask)
+        .map_err(Error::sys("statx(STATX_MNT_ID_UNIQUE)"))?;
+    if (stx.stx_mask & STATX_MNT_ID_UNIQUE_BIT) == 0 {
+        return Err(Error::Unsupported {
+            what: "statx(STATX_MNT_ID_UNIQUE) (Linux >= 6.8)",
+            errno: Errno::NOSYS,
+        });
+    }
+    Ok(stx.stx_mnt_id)
+}
+
 /// Mount ID of `fd` from `statx(STATX_MNT_ID)` (Linux >= 5.8), falling back
 /// to `/proc/self/fdinfo/<fd>` `mnt_id:` on older kernels.
 ///
@@ -386,6 +411,27 @@ pub fn mount_id_any(fd: impl AsFd) -> Result<u64> {
         }),
         Err(e) => Err(e),
     }
+}
+
+/// Returns `true` if `/proc/self/mountinfo` contains any descendant mount
+/// beneath the mount `fd` lives on (any entry whose `parent_id` equals `fd`'s
+/// mount ID).
+///
+/// # Errors
+/// [`Error::Unsupported`] if the mount ID or `/proc/self/mountinfo` entry
+/// cannot be read; [`Error::Sys`] on syscall failure.
+pub fn mount_has_descendants(fd: impl AsFd) -> Result<bool> {
+    let id = mount_id_any(fd)?;
+    let info = std::fs::read("/proc/self/mountinfo").map_err(|io_err| Error::Unsupported {
+        what: "read /proc/self/mountinfo for descendant check",
+        errno: io_err
+            .raw_os_error()
+            .map_or(Errno::NOENT, Errno::from_raw_os_error),
+    })?;
+    mountinfo_bytes_has_descendants(&info, id).ok_or(Error::Unsupported {
+        what: "mount entry missing from /proc/self/mountinfo",
+        errno: Errno::NOENT,
+    })
 }
 
 /// Returns `true` when the mount `fd` lives on carries a `shared:<group>` tag
@@ -810,6 +856,31 @@ fn mountinfo_bytes_is_shared(info: &[u8], id: u64) -> Option<bool> {
     )
 }
 
+/// Byte-level `/proc/self/mountinfo` descendant check: returns `Some(true)` if
+/// `ancestor_id` exists in `info` and at least one other mount entry has
+/// `parent_id == ancestor_id` (which is true iff any direct or nested
+/// descendant exists), `Some(false)` if `ancestor_id` exists with zero
+/// descendants, and `None` if `ancestor_id` is absent.
+fn mountinfo_bytes_has_descendants(info: &[u8], ancestor_id: u64) -> Option<bool> {
+    let id = ancestor_id.to_string();
+    let id_bytes = id.as_bytes();
+    let mut found_ancestor = false;
+    let mut has_child = false;
+    for line in info.split(|&b| b == b'\n') {
+        let mut fields = line.split(|&b| b == b' ');
+        let Some(mnt) = fields.next() else { continue };
+        let Some(parent) = fields.next() else {
+            continue;
+        };
+        if mnt == id_bytes {
+            found_ancestor = true;
+        } else if parent == id_bytes {
+            has_child = true;
+        }
+    }
+    found_ancestor.then_some(has_child)
+}
+
 /// Checks that an existing tmpfs (statted via `fstatvfs`) satisfies `want`:
 /// every requested per-mount flag is in effect and its capacity does not
 /// exceed the requested `size=` cap (tmpfs rounds `size=` up to whole
@@ -1119,6 +1190,22 @@ mod tests {
         assert_eq!(mountinfo_bytes_is_shared(INFO, 22), Some(true));
         assert_eq!(mountinfo_bytes_is_shared(INFO, 23), Some(false));
         assert_eq!(mountinfo_bytes_is_shared(INFO, 999), None);
+    }
+
+    #[test]
+    fn mountinfo_bytes_has_descendants_detects_children_and_missing_ancestor() {
+        const INFO: &[u8] = b"\
+10 1 0:1 / /caf\xe9\xff rw - ext4 /dev/vda1 rw\n\
+20 10 0:2 / /stage rw - tmpfs tmpfs rw\n\
+21 20 0:3 / /stage/foreign rw - tmpfs tmpfs rw\n\
+22 21 0:4 / /stage/foreign/sub rw - tmpfs tmpfs rw\n\
+30 10 0:5 / /stage-leaf rw - tmpfs tmpfs rw\n";
+        assert_eq!(mountinfo_bytes_has_descendants(INFO, 10), Some(true));
+        assert_eq!(mountinfo_bytes_has_descendants(INFO, 20), Some(true));
+        assert_eq!(mountinfo_bytes_has_descendants(INFO, 21), Some(true));
+        assert_eq!(mountinfo_bytes_has_descendants(INFO, 22), Some(false));
+        assert_eq!(mountinfo_bytes_has_descendants(INFO, 30), Some(false));
+        assert_eq!(mountinfo_bytes_has_descendants(INFO, 999), None);
     }
 
     /// Astra R3/R4 Blocker #1 (Linux >= 6.16 + shared parent isolation):

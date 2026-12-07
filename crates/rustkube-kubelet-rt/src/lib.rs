@@ -1172,6 +1172,13 @@ pub fn unstage_mounts(volume_root: &Path, pod: &PodUid, id: Option<&ContainerId>
     let Some(dir) = PrivateDir::open_root(&path, false)? else {
         return Ok(());
     };
+    let pod_dir = volume_root.join(pod.as_str());
+    // Blocker (2): prove ownership of the staging root BEFORE touching any
+    // child directory or file inside it. If the host mounted a foreign
+    // filesystem here, leave both the mount and its contents untouched.
+    if !dir.is_owned_or_plain_dir(&pod_dir)? {
+        return Ok(());
+    }
     if let Some(id) = id {
         return dir.remove_staging_child(id.as_str());
     }
@@ -1180,7 +1187,7 @@ pub fn unstage_mounts(volume_root: &Path, pod: &PodUid, id: Option<&ContainerId>
             dir.remove_staging_child(name)?;
         }
     }
-    dir.unmount_if_owned(&volume_root.join(pod.as_str()))?;
+    dir.unmount_if_owned(&pod_dir)?;
     Ok(())
 }
 
@@ -3639,8 +3646,9 @@ mod tests {
         .expect("make test tmpfs private");
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
-        // 1. Pre-mount a private, owner-only 0700 tmpfs at
-        //    `<pods>/<uid>/rustkube-rt-staging` (owned by the host, not us).
+        // 1. Blocker (2): pre-mount a private, owner-only 0700 host tmpfs at
+        //    `<pods>/<uid>/rustkube-rt-staging` holding a kubelet-owned 0700
+        //    dir `c1` with a sentinel file inside.
         let vroot = base.join("pods");
         let pod = PodUid::new("pod-host-premounted").expect("pod uid");
         let pod_dir = vroot.join(pod.as_str());
@@ -3658,6 +3666,12 @@ mod tests {
         .expect("make host tmpfs private");
         std::fs::set_permissions(&staging_dir, std::fs::Permissions::from_mode(0o700))
             .expect("chmod 0700");
+        let host_sub = staging_dir.join("c1");
+        std::fs::create_dir(&host_sub).expect("mkdir c1");
+        std::fs::set_permissions(&host_sub, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod c1 0700");
+        let sentinel = host_sub.join("sentinel");
+        std::fs::write(&sentinel, b"host-sentinel").expect("write sentinel");
 
         let open_dir = |p: &Path| {
             rk_mount::rustix::fs::open(
@@ -3675,11 +3689,10 @@ mod tests {
             "host mount has no kubelet ownership sidecar"
         );
 
-        // 2. Simulate kubelet restart (reopen from scratch) and call pod
-        //    teardown `unstage_mounts(..., None)`.
+        // 2. Simulate kubelet restart and call pod teardown `unstage_mounts(..., None)`.
         unstage_mounts(&vroot, &pod, None).expect("unstage_mounts succeeds");
 
-        // 3. The original host mount ID MUST SURVIVE untouched.
+        // 3. BOTH the original host mount ID AND `c1/sentinel` MUST SURVIVE!
         let after_mnt_id = rk_mount::mount_id_any(open_dir(&staging_dir)).expect("after mnt_id");
         assert_eq!(
             after_mnt_id, host_mnt_id,
@@ -3690,15 +3703,170 @@ mod tests {
                 .expect("mount_root"),
             "host-premounted tmpfs must remain mounted"
         );
+        assert_eq!(
+            std::fs::read(&sentinel).expect("host sentinel inside 0700 dir must survive"),
+            b"host-sentinel"
+        );
 
-        // 4. Positive counterpart: an owned staging self-bind created by
-        //    `stage_mounts` IS recorded and cleanly detached across restart.
+        // 4. Blocker (1) & (3) kernel checks + positive owned teardown.
+        verify_recycled_legacy_id_survives(&base);
+        verify_owned_ancestor_preserves_foreign_child(&base);
         verify_owned_staging_detached_on_teardown(&base);
 
         rk_mount::rustix::mount::unmount(&staging_dir, UnmountFlags::DETACH)
             .expect("unmount host tmpfs");
         rk_mount::rustix::mount::unmount(&base, UnmountFlags::DETACH).expect("unmount base");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Blocker (1) kernel proof: a replacement mount with the SAME legacy
+    /// mount ID (or stale boot_id / v1 sidecar) survives `unstage_mounts`.
+    fn verify_recycled_legacy_id_survives(base: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use rk_mount::rustix::fs::{Mode, OFlags};
+        use rk_mount::rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
+
+        let open_dir = |p: &Path| {
+            rk_mount::rustix::fs::open(
+                p,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open dir")
+        };
+        let vroot = base.join("recycled-pods");
+        let pod = PodUid::new("pod-recycled").expect("pod");
+        let pod_dir = vroot.join(pod.as_str());
+        let staging = pod_staging_dir(&vroot, &pod);
+        std::fs::create_dir_all(&staging).expect("mkdir");
+        for d in [&vroot, &pod_dir] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        rk_mount::rustix::mount::mount("tmpfs", &staging, "tmpfs", MountFlags::empty(), None)
+            .expect("mount replacement");
+        rk_mount::rustix::mount::mount_change(
+            &staging,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .expect("private");
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700)).expect("0700");
+
+        let fd = open_dir(&staging);
+        let legacy_id = rk_mount::mount_id_any(&fd).expect("legacy id");
+        let unique_id = rk_mount::mount_id_unique(&fd).expect("unique id >= 6.8");
+        let st = rk_mount::rustix::fs::fstat(&fd).expect("fstat");
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .expect("boot_id")
+            .trim()
+            .to_owned();
+        let sidecar = pod_dir.join(rk_kubelet::runtime::STAGING_ROOT_MNT_ID_FILE);
+        // Same legacy_id + boot_id + dev/ino, but stale unique_mnt_id (recycled!).
+        std::fs::write(
+            &sidecar,
+            format!(
+                "v2 {boot_id} {} {legacy_id} {} {}\n",
+                unique_id.wrapping_sub(1),
+                st.st_dev,
+                st.st_ino
+            ),
+        )
+        .expect("write stale v2 sidecar");
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).expect("0600");
+        drop(fd);
+
+        unstage_mounts(&vroot, &pod, None).expect("unstage_mounts");
+        assert_eq!(
+            rk_mount::mount_id_unique(open_dir(&staging)).expect("after"),
+            unique_id,
+            "replacement mount sharing legacy ID must survive"
+        );
+        rk_mount::rustix::mount::unmount(&staging, UnmountFlags::DETACH).expect("unmount");
+    }
+
+    /// Blocker (3) kernel proof: an owned staging root with a foreign child
+    /// mount is NOT lazy-detached on pod teardown; the foreign child remains
+    /// mounted and visible.
+    fn verify_owned_ancestor_preserves_foreign_child(base: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use rk_mount::rustix::fs::{Mode, OFlags};
+        use rk_mount::rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
+
+        let open_dir = |p: &Path| {
+            rk_mount::rustix::fs::open(
+                p,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open dir")
+        };
+        let shared_root = base.join("foreign-desc-pods");
+        std::fs::create_dir_all(&shared_root).expect("mkdir");
+        rk_mount::rustix::mount::mount("tmpfs", &shared_root, "tmpfs", MountFlags::empty(), None)
+            .expect("mount shared_root");
+        rk_mount::rustix::mount::mount_change(
+            &shared_root,
+            MountPropagationFlags::SHARED | MountPropagationFlags::REC,
+        )
+        .expect("make shared");
+        std::fs::set_permissions(&shared_root, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let pod = PodUid::new("pod-foreign-child").expect("pod");
+        let id = cid("ctr-owned").expect("ctr");
+        let outside = base.join("outside-desc");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        std::fs::create_dir_all(shared_root.join(pod.as_str())).expect("mkdir pod");
+        std::fs::set_permissions(
+            shared_root.join(pod.as_str()),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod");
+        let m = Mount {
+            host_path: outside.clone(),
+            root: Some(pin_dir(&outside)),
+            sub_path: String::new(),
+            container_path: "/mnt/out".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: false,
+            create_missing_sub_path: false,
+            is_host_path: true,
+        };
+        stage_mounts(Some(&shared_root), &pod, &id, &[m]).expect("stage_mounts");
+        let staging = pod_staging_dir(&shared_root, &pod);
+        let owned_root_unique = rk_mount::mount_id_unique(open_dir(&staging)).expect("owned uid");
+
+        // Mount a foreign 0700 tmpfs as a child beneath our owned staging root.
+        let foreign = staging.join("foreign");
+        std::fs::create_dir(&foreign).expect("mkdir foreign");
+        rk_mount::rustix::mount::mount("tmpfs", &foreign, "tmpfs", MountFlags::empty(), None)
+            .expect("mount foreign child");
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o700)).expect("0700");
+        std::fs::write(foreign.join("keep"), b"foreign-data").expect("write foreign keep");
+        let foreign_uid = rk_mount::mount_id_unique(open_dir(&foreign)).expect("foreign uid");
+
+        unstage_mounts(&shared_root, &pod, None).expect("unstage_mounts");
+
+        // Owned staging root must NOT be lazy-detached, and foreign child +
+        // its sentinel file must remain visible!
+        assert_eq!(
+            rk_mount::mount_id_unique(open_dir(&staging)).expect("staging still mounted"),
+            owned_root_unique,
+            "owned staging root with foreign child mount must not be detached"
+        );
+        assert_eq!(
+            rk_mount::mount_id_unique(open_dir(&foreign)).expect("foreign still mounted"),
+            foreign_uid
+        );
+        assert_eq!(
+            std::fs::read(foreign.join("keep")).expect("foreign data still visible"),
+            b"foreign-data"
+        );
+
+        rk_mount::rustix::mount::unmount(&foreign, UnmountFlags::DETACH).expect("unmount foreign");
+        rk_mount::rustix::mount::unmount(&staging, UnmountFlags::DETACH).expect("unmount staging");
+        rk_mount::rustix::mount::unmount(&shared_root, UnmountFlags::DETACH).expect("unmount root");
     }
 
     fn verify_owned_staging_detached_on_teardown(base: &Path) {

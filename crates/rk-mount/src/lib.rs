@@ -46,8 +46,8 @@ pub use fsgroup::{
 pub use mount::{
     AttachedMount, DetachedTree, MountAttrs, NoSwap, Propagation, ST_NOSYMFOLLOW, TMPFS_MAGIC,
     TmpfsMount, TmpfsOptions, bind_subpath, clone_tree, inherited_mount_flags, is_mount_root,
-    is_mount_shared, make_private_mount, mount_flags_from_statvfs, mount_id, mount_id_any,
-    mount_tmpfs,
+    is_mount_shared, make_private_mount, mount_flags_from_statvfs, mount_has_descendants, mount_id,
+    mount_id_any, mount_id_unique, mount_tmpfs,
 };
 pub use resolve::{
     MAX_COMPONENT_LEN, MAX_PATH_LEN, Resolved, ensure_dir_beneath, ensure_dir_beneath_strict,
