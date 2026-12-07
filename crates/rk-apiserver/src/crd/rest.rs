@@ -2774,7 +2774,9 @@ where
                     // with the delete transaction's revision (for named DELETE;
                     // `DeleteCollection` returns items as originally listed).
                     PutOutcome::Committed(put) => set_rv(&mut obj, &rv_string(put.rev)),
-                    PutOutcome::ObjectConflict | PutOutcome::SideConflict => continue,
+                    PutOutcome::ObjectConflict
+                    | PutOutcome::SideConflict
+                    | PutOutcome::NamespaceChanged => continue,
                 }
             }
             return Ok((obj, true));

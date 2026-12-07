@@ -300,19 +300,24 @@ impl ResourceDef {
             // `pkg/apis/core/v1/conversion.go:34-55` (Pod), `:75-87` (ReplicationController),
             // `:267-289` (Event), `:304-316` (Secret), `:318-331` (Service);
             // `pkg/apis/events/v1/conversion.go:63-86` (events.k8s.io Event);
-            // `pkg/apis/batch/v1/conversion.go` (Job: `status.successful`).
+            // `pkg/apis/batch/v1/conversion.go` (Job: `status.successful`);
+            // `pkg/apis/certificates/v1/conversion.go` (PodCertificateRequest).
             R::Pods
             | R::ReplicationControllers
             | R::Events
             | R::Secrets
             | R::Services
             | R::EventsV1
-            | R::Jobs => FieldLabelConversion::Custom { namespace: true },
+            | R::Jobs
+            | R::PodCertificateRequests => FieldLabelConversion::Custom { namespace: true },
             // `pkg/apis/core/v1/conversion.go:60-72` (Node), `:291-302` (Namespace);
-            // `pkg/apis/certificates/v1/conversion.go:30-41` (CertificateSigningRequest).
-            R::Nodes | R::Namespaces | R::CertificateSigningRequests => {
-                FieldLabelConversion::Custom { namespace: false }
-            }
+            // `pkg/apis/certificates/v1/conversion.go:30-41` (CertificateSigningRequest, ClusterTrustBundle);
+            // `pkg/apis/resource/v1/conversion.go` (ResourceSlice).
+            R::Nodes
+            | R::Namespaces
+            | R::CertificateSigningRequests
+            | R::ClusterTrustBundles
+            | R::ResourceSlices => FieldLabelConversion::Custom { namespace: false },
             _ => FieldLabelConversion::Default,
         }
     }
