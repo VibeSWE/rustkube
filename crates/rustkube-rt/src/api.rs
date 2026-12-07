@@ -25,14 +25,19 @@ pub const API_VERSION_V1: u8 = 1;
 /// Wire protocol version 2 (appends `logs_drained` to `ContainerStatus` in
 /// `Status`, `Containers`, and `SnapshotChunk` responses).
 pub const API_VERSION_V2: u8 = 2;
+/// Wire protocol version 3 (supports `SCM_RIGHTS` pinned mount source fds on
+/// `CreateContainer` via [`MountSpec::source_fd`] / [`MOUNT_FLAG_SOURCE_FD`]).
+pub const API_VERSION_V3: u8 = 3;
 /// Highest API version supported by this build.
-pub const API_VERSION: u8 = API_VERSION_V2;
+pub const API_VERSION: u8 = API_VERSION_V3;
 /// Max frame size (header + body).
 pub const MAX_FRAME: usize = 128 * 1024;
 /// Header size.
 pub const HEADER_LEN: usize = 9;
-/// Max fds attached to one API frame (`Exec`: pidfd, stdin, stdout, stderr).
-pub const MAX_API_FDS: usize = 4;
+/// Max fds attached to one API frame (up to 64 pinned `hostPath` mount source
+/// fds on `CreateContainer`, or 4 exec fds on `Exec`; well below Linux's
+/// `SCM_MAX_FD` of 253).
+pub const MAX_API_FDS: usize = 64;
 
 const _: () = assert!(core::mem::size_of::<Event>() <= 128);
 const _: () = assert!(core::mem::size_of::<Request>() <= 128);
@@ -210,10 +215,11 @@ pub struct MountSpec {
     /// launch: `None` only survives decoding of `127db85` journal/snapshot
     /// records ([`dec_mounts_legacy`]) and is refused at create and start.
     pub root_identity: Option<(u64, u64)>,
-    /// `true` for a kubelet-validated `hostPath` volume whose `source_root`
-    /// may live outside `--volume-root`; still verified against
-    /// [`Self::root_identity`] (`openat2(RESOLVE_NO_MAGICLINKS)` + `fstat`)
-    /// at every launch.
+    /// `true` for a kubelet-validated `hostPath` volume. `rustkube-rt` never
+    /// opens a `hostPath` by pathname: a `host_path` mount MUST arrive with
+    /// [`Self::source_fd`] `= true` and its pinned `O_PATH` fd over
+    /// `SCM_RIGHTS` on [`Request::CreateContainer`]; a path-only `host_path`
+    /// (`source_fd == false`) is refused (no `--volume-root` exemption).
     pub host_path: bool,
     /// `volumeMounts[].mountPropagation` (flags bits 2-3 of the tagged
     /// mount table, [`mount_flags`]): `None` binds `rprivate`,
@@ -239,12 +245,21 @@ pub struct MountSpec {
     /// other bind stays `nodev,nosuid`.
     ///
     /// Trust boundary: rt enforces the `privileged` / capability / user
-    /// namespace rules above and source confinement (`--volume-root`,
-    /// `--allow-host-path`), but trusts its privileged CRI client
-    /// (`rustkube-kubelet-rt`) for the volume **kind** — a staged `hostPath`
-    /// is forwarded as `host_path: false` beneath `--volume-root`, so only
-    /// the client can (and does) restrict this bit to `hostPath` volumes.
+    /// namespace rules above and strict source confinement (`--volume-root`
+    /// for path-based mounts, passed `SCM_RIGHTS` fds for `hostPath`), while
+    /// trusting its privileged CRI client (`rustkube-kubelet-rt`) to restrict
+    /// this bit to kubelet-authorized `hostPath` volumes.
     pub devices: bool,
+    /// `true` when the bind source is supplied as a pinned file descriptor
+    /// passed via `SCM_RIGHTS` with [`Request::CreateContainer`] (the upstream
+    /// runc model: kubelet authorizes and opens the `hostPath`, and
+    /// `rustkube-rt` only `open_tree`s the received fd, never opening host
+    /// paths outside `--volume-root`).
+    ///
+    /// Wire: bit 5 ([`MOUNT_FLAG_SOURCE_FD`]) of [`mount_flags`], requiring
+    /// [`API_VERSION_V3`] on the control socket. Pre-v3 journal records have
+    /// bit 5 clear (`source_fd: false`).
+    pub source_fd: bool,
 }
 
 impl MountSpec {
@@ -826,11 +841,11 @@ pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) -> bool {
 }
 
 /// Encodes a frame into `out` (cleared first) using wire protocol `version`
-/// ([`API_VERSION_V1`] or [`API_VERSION_V2`]). Returns `false` if `version` is
+/// ([`API_VERSION_V1`]..=[`API_VERSION_V3`]). Returns `false` if `version` is
 /// unsupported, any field was clamped, or the encoded frame exceeds [`MAX_FRAME`].
 pub fn encode_frame_version(out: &mut Vec<u8>, version: u8, frame: &Frame) -> bool {
     out.clear();
-    if version != API_VERSION_V1 && version != API_VERSION_V2 {
+    if !matches!(version, API_VERSION_V1..=API_VERSION_V3) {
         return false;
     }
     let (kind, req_id) = match frame {
@@ -1148,6 +1163,7 @@ pub fn is_legacy_mount_table(mounts: &[MountSpec]) -> bool {
                 && m.sub_path.is_empty()
                 && !m.subpath_symlinks_beneath
                 && !m.host_path
+                && !m.source_fd
                 && m.propagation == rk_mount::MountPropagation::None
                 && !m.devices
         })
@@ -1383,6 +1399,10 @@ fn enc_mounts_body(w: &mut Writer<'_>, mounts: &[MountSpec]) {
     }
 }
 
+/// Per-mount flags byte bit 5: [`MountSpec::source_fd`] (pinned bind source
+/// passed over `SCM_RIGHTS` with [`Request::CreateContainer`]).
+pub const MOUNT_FLAG_SOURCE_FD: u8 = 1 << 5;
+
 /// Per-mount flags byte of the tagged mount table: bit 0 =
 /// `subpath_symlinks_beneath` (so `0` / `1` stay byte-identical to the
 /// released bool), bit 1 = [`MountSpec::host_path`] (a strict-bool decoder
@@ -1391,16 +1411,19 @@ fn enc_mounts_body(w: &mut Writer<'_>, mounts: &[MountSpec]) {
 /// keeps every released byte unchanged; an older runtime refuses any other
 /// value instead of silently binding it `rprivate`), bit 4 =
 /// [`MountSpec::devices`] (`false` keeps every released byte unchanged; an
-/// older runtime refuses the bit instead of silently binding `nodev`).
+/// older runtime refuses the bit instead of silently binding `nodev`), bit 5 =
+/// [`MountSpec::source_fd`] ([`MOUNT_FLAG_SOURCE_FD`]: an older runtime
+/// refuses it instead of opening any host path).
 fn mount_flags(m: &MountSpec) -> u8 {
     u8::from(m.subpath_symlinks_beneath)
         | (u8::from(m.host_path) << 1)
         | (m.propagation.code() << 2)
         | (u8::from(m.devices) << 4)
+        | (u8::from(m.source_fd) << 5)
 }
 
 /// Mask of every defined [`mount_flags`] bit.
-const MOUNT_FLAGS_MASK: u8 = 0b1_1111;
+const MOUNT_FLAGS_MASK: u8 = 0b11_1111;
 
 /// Encodes exit info (also used by the journal).
 pub fn enc_exit(w: &mut Writer<'_>, e: &ExitInfo) {
@@ -1728,7 +1751,7 @@ fn enc_response(w: &mut Writer<'_>, r: &Response, version: u8) {
 // Decoding
 // ---------------------------------------------------------------------------
 
-/// Decodes one frame (accepting both [`API_VERSION_V1`] and [`API_VERSION_V2`]).
+/// Decodes one frame (accepting [`API_VERSION_V1`]..=[`API_VERSION_V3`]).
 ///
 /// # Errors
 /// Bad magic/version/kind, truncated or malformed body, trailing bytes, oversize.
@@ -1753,7 +1776,7 @@ pub fn decode_frame_version(buf: &[u8]) -> Result<(u8, Frame), DecodeError> {
     if [m0, m1, m2] != FRAME_MAGIC {
         return Err(DecodeError("magic"));
     }
-    if ver != API_VERSION_V1 && ver != API_VERSION_V2 {
+    if !matches!(ver, API_VERSION_V1..=API_VERSION_V3) {
         return Err(DecodeError("api version"));
     }
     let req_id = u32::from_le_bytes([r0, r1, r2, r3]);
@@ -2054,6 +2077,7 @@ pub fn dec_mounts_legacy(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeErr
             host_path: false,
             propagation: Default::default(),
             devices: false,
+            source_fd: false,
         });
     }
     Ok(mounts)
@@ -2147,6 +2171,7 @@ fn dec_mounts_body(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
             host_path: (flags & 2) != 0,
             propagation,
             devices: (flags & 0b1_0000) != 0,
+            source_fd: (flags & MOUNT_FLAG_SOURCE_FD) != 0,
         });
     }
     Ok(mounts)
@@ -2794,6 +2819,7 @@ pub(crate) mod pre_mount_fixtures {
             host_path: false,
             propagation: Default::default(),
             devices: false,
+            source_fd: false,
         }
     }
 
@@ -3045,6 +3071,7 @@ mod tests {
                 host_path: false,
                 propagation: Default::default(),
                 devices: false,
+                source_fd: false,
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -3374,6 +3401,7 @@ mod tests {
             host_path: false,
             propagation: Default::default(),
             devices: false,
+            source_fd: false,
         });
         let c_req2 = Frame::Request {
             req_id: 4,
@@ -3407,7 +3435,7 @@ mod tests {
         /// canonically at their wire version.
         #[test]
         fn decode_arbitrary_never_panics(
-            ver in API_VERSION_V1..=API_VERSION_V2,
+            ver in API_VERSION_V1..=API_VERSION_V3,
             kind in 1u8..=3,
             body in proptest::collection::vec(any::<u8>(), 0..256),
         ) {
@@ -3454,6 +3482,7 @@ mod tests {
                     host_path: false,
                     propagation: Default::default(),
                     devices: false,
+                    source_fd: false,
                 }];
             }
             let frame = Frame::Request {
@@ -3661,6 +3690,7 @@ mod tests {
                 host_path: true,
                 propagation: Default::default(),
                 devices: false,
+                source_fd: true,
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/p/volumes/v".into(),
@@ -3672,6 +3702,7 @@ mod tests {
                 host_path: false,
                 propagation: Default::default(),
                 devices: false,
+                source_fd: false,
             },
         ];
         let req = Frame::Request {
@@ -3718,7 +3749,7 @@ mod tests {
     #[test]
     fn mount_propagation_wire_roundtrip_and_strict_decode() {
         use rk_mount::MountPropagation as P;
-        let mount = |p: P, host_path: bool| MountSpec {
+        let mount = |p: P, host_path: bool, source_fd: bool| MountSpec {
             source_root: "/var/lib/rk/kubelet/pods/p/volumes/v".into(),
             sub_path: String::new(),
             container_path: "/plugins".into(),
@@ -3728,6 +3759,7 @@ mod tests {
             host_path,
             propagation: p,
             devices: false,
+            source_fd,
         };
         let mut spec = ContainerSpec {
             id: Some(ContainerId::new("c-prop").unwrap()),
@@ -3735,10 +3767,10 @@ mod tests {
             argv: vec!["/bin/true".into()],
             rootfs: "/r".into(),
             mounts: vec![
-                mount(P::None, false),
-                mount(P::HostToContainer, true),
-                mount(P::Bidirectional, false),
-                mount(P::Bidirectional, true),
+                mount(P::None, false, false),
+                mount(P::HostToContainer, true, true),
+                mount(P::Bidirectional, false, false),
+                mount(P::Bidirectional, true, true),
             ],
             ..ContainerSpec::default()
         };
@@ -3754,23 +3786,28 @@ mod tests {
         };
         assert_eq!(rt(&req), req);
 
-        let flags_of = |p: P, host_path: bool| {
+        let flags_of = |p: P, host_path: bool, source_fd: bool| {
             let mut buf = Vec::new();
-            enc_mounts(&mut Writer::new(&mut buf), &[mount(p, host_path)]);
+            enc_mounts(
+                &mut Writer::new(&mut buf),
+                &[mount(p, host_path, source_fd)],
+            );
             dec_mounts(&mut Reader::new(&buf)).unwrap();
             // version, count (u32), 3 length-prefixed strings, read_only,
             // then the flags byte.
-            let m = mount(p, host_path);
+            let m = mount(p, host_path, source_fd);
             let at = 1 + 4 + (4 + m.source_root.len()) + 4 + (4 + m.container_path.len()) + 1;
             (buf, at)
         };
-        let (none, at) = flags_of(P::None, false);
+        let (none, at) = flags_of(P::None, false, false);
         assert_eq!(none.get(at), Some(&0b01), "None: released byte");
-        let (h2c, _) = flags_of(P::HostToContainer, true);
+        let (h2c, _) = flags_of(P::HostToContainer, true, false);
         assert_eq!(h2c.get(at), Some(&0b0111));
-        let (bidi, _) = flags_of(P::Bidirectional, false);
+        let (h2c_fd, _) = flags_of(P::HostToContainer, true, true);
+        assert_eq!(h2c_fd.get(at), Some(&0b10_0111));
+        let (bidi, _) = flags_of(P::Bidirectional, false, false);
         assert_eq!(bidi.get(at), Some(&0b1001));
-        for bad in [0b1101_u8, 0b1111, 0b1_1101, 0b10_0000, 0x80] {
+        for bad in [0b1101_u8, 0b1111, 0b1_1101, 0b10_1101, 0b100_0000, 0x80] {
             let mut b = bidi.clone();
             if let Some(f) = b.get_mut(at) {
                 *f = bad;
@@ -3785,16 +3822,17 @@ mod tests {
     /// and a higher bit is still rejected.
     #[test]
     fn mount_devices_wire_roundtrip_and_strict_decode() {
-        let mount = |devices: bool| MountSpec {
-            source_root: "/var/lib/rk/kubelet/pods/p/rustkube-rt-staging/c/3".into(),
+        let mount = |devices: bool, source_fd: bool| MountSpec {
+            source_root: "/dev".into(),
             sub_path: String::new(),
             container_path: "/dev".into(),
             read_only: false,
             subpath_symlinks_beneath: false,
             root_identity: Some((5, 6)),
-            host_path: false,
+            host_path: source_fd,
             propagation: rk_mount::MountPropagation::None,
             devices,
+            source_fd,
         };
         let spec = ContainerSpec {
             id: Some(ContainerId::new("c-dev").unwrap()),
@@ -3803,7 +3841,7 @@ mod tests {
             rootfs: "/r".into(),
             privileged: true,
             capabilities: crate::launch::PRIVILEGED_CAPS,
-            mounts: vec![mount(false), mount(true)],
+            mounts: vec![mount(false, false), mount(true, false), mount(true, true)],
             ..ContainerSpec::default()
         };
         let req = Frame::Request {
@@ -3811,25 +3849,30 @@ mod tests {
             req: Request::CreateContainer(Box::new(spec)),
         };
         assert_eq!(rt(&req), req);
-        let byte = |devices: bool| {
-            let m = mount(devices);
+        let byte = |devices: bool, source_fd: bool| {
+            let m = mount(devices, source_fd);
             let mut buf = Vec::new();
             enc_mounts(&mut Writer::new(&mut buf), std::slice::from_ref(&m));
             assert_eq!(dec_mounts(&mut Reader::new(&buf)).unwrap(), vec![m.clone()]);
             let at = 1 + 4 + (4 + m.source_root.len()) + 4 + (4 + m.container_path.len()) + 1;
             (buf.get(at).copied(), buf, at)
         };
-        assert_eq!(byte(false).0, Some(0), "devices=false: released byte");
-        let (flag, buf, at) = byte(true);
+        assert_eq!(
+            byte(false, false).0,
+            Some(0),
+            "devices=false: released byte"
+        );
+        let (flag, buf, at) = byte(true, false);
         assert_eq!(flag, Some(0b1_0000));
+        assert_eq!(byte(true, true).0, Some(0b11_0010));
         let mut b = buf.clone();
         if let Some(f) = b.get_mut(at) {
-            *f = 0b11_0000;
+            *f = 0b101_0000;
         }
         assert!(dec_mounts(&mut Reader::new(&b)).is_err());
         let legacy = MountSpec {
             root_identity: None,
-            ..mount(true)
+            ..mount(true, false)
         };
         assert!(!is_legacy_mount_table(std::slice::from_ref(&legacy)));
         assert!(is_legacy_mount_table(&[MountSpec {

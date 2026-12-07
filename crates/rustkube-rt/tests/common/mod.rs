@@ -416,6 +416,20 @@ impl Stack {
         script: &str,
         tweak: impl FnOnce(&mut ContainerSpec),
     ) -> ContainerId {
+        self.run_sh_with_fds(c, pod, id, script, &[], tweak)
+    }
+
+    /// Like [`Self::run_sh`], attaching `SCM_RIGHTS` mount source fds to
+    /// `CreateContainer`.
+    pub fn run_sh_with_fds(
+        &mut self,
+        c: &mut Client,
+        pod: &PodUid,
+        id: &str,
+        script: &str,
+        fds: &[std::os::fd::BorrowedFd<'_>],
+        tweak: impl FnOnce(&mut ContainerSpec),
+    ) -> ContainerId {
         let cid = ContainerId::new(id).unwrap();
         let mut spec = ContainerSpec {
             id: Some(cid),
@@ -429,7 +443,7 @@ impl Stack {
             ..ContainerSpec::default()
         };
         tweak(&mut spec);
-        c.create_container(spec).unwrap();
+        c.create_container_with_fds(spec, fds).unwrap();
         c.start_container(cid).unwrap();
         let st = c.container_status(cid).unwrap();
         self.track(st.pid);

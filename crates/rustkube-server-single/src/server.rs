@@ -3936,8 +3936,11 @@ where
         // Managed rt runs `--isolation full` in the instance-owned
         // cgroup subtree; external rt negotiates capability via Version.
         resource_update: config.managed_runtime.is_some(),
-        // `managed_rt::anchor_argv`'s `--volume-root`: hostPath
-        // mounts outside it are staged beneath it.
+        // `managed_rt::anchor_argv`'s `--volume-root`: non-hostPath pod
+        // volumes stay confined beneath it; kubelet-authorized hostPath
+        // volumes are passed as pinned `O_PATH` fds over `SCM_RIGHTS`
+        // (while legacy pre-upgrade `rustkube-rt-staging` mounts are still
+        // detached on pod deletion).
         volume_root: Some(kcfg.root_dir.join("pods")),
         ..RtRuntimeConfig::default()
     };

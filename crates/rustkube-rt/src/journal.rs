@@ -1345,6 +1345,7 @@ mod tests {
             host_path: false,
             propagation: Default::default(),
             devices: false,
+            source_fd: false,
         }];
         let mut buf = Vec::new();
         assert!(encode_record(
