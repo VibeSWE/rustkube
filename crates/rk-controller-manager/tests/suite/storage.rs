@@ -3140,56 +3140,46 @@ async fn omitted_class_pvc_assigned_class_b_after_prebind_get_leaves_pv_a_no_uid
     stop(h).await;
 }
 
-/// R3 Blocker defense-in-depth: if any path still leaves a stray
-/// controller-bound (`bound-by-controller`) `claimRef.uid` on an `Available`
-/// `Delete`-policy PV that was never `Bound` (and not dynamically provisioned),
-/// `syncVolume` must unbind it back to `Available` rather than marking it
-/// `Released` for deletion (both when the claim vanished and when the claim
-/// was assigned another class).
+/// R4 Blocker (data exposure, upstream `pv_controller.go:664-690`): a restored
+/// previously-bound `Retain` static PV POSTed back into the cluster arrives
+/// with `status.phase == Pending`, `pv.kubernetes.io/bound-by-controller: yes`,
+/// and its old `spec.claimRef` UID whose owner PVC is gone. `syncVolume` MUST
+/// transition it to `Released` keeping the old `claimRef` UID — NEVER clear
+/// `claimRef` and let a matching PVC in another namespace bind the retained
+/// data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stray_never_bound_controller_claimref_is_unbound_not_released() {
+async fn restored_retain_pv_with_gone_claim_uid_becomes_released_not_rebound_cross_namespace() {
     let server = FakeServer::new();
-    make_ns(&server, "stray").await;
+    make_ns(&server, "tenant-a").await;
+    make_ns(&server, "tenant-b").await;
+    server.create_now(class(
+        "retain-sc",
+        "Immediate",
+        "kubernetes.io/no-provisioner",
+    ));
 
-    // Case A: stray controller reservation on Available Delete PV whose PVC vanished.
-    let mut stray_gone = pv("pv-stray-gone", "1Gi", "class-a", None);
-    "Delete".clone_into(&mut stray_gone.spec.persistent_volume_reclaim_policy);
-    stray_gone.metadata.annotations = Some(BTreeMap::from([(
+    // Restored Retain PV (POST resets status.phase to Pending) with old
+    // bound-by-controller annotation and claimRef UID from deleted tenant-a PVC.
+    let mut restored = pv("pv-restored-retain", "1Gi", "retain-sc", None);
+    "Retain".clone_into(&mut restored.spec.persistent_volume_reclaim_policy);
+    restored.metadata.annotations = Some(BTreeMap::from([(
         ANN_BOUND_BY_CONTROLLER.to_owned(),
         "yes".to_owned(),
     )]));
-    stray_gone.spec.claim_ref = Some(Box::new(ObjectReference {
+    restored.spec.claim_ref = Some(Box::new(ObjectReference {
         kind: "PersistentVolumeClaim".to_owned(),
-        namespace: "stray".to_owned(),
-        name: "vanished".to_owned(),
-        uid: "uid-vanished".to_owned(),
+        namespace: "tenant-a".to_owned(),
+        name: "secret-data".to_owned(),
+        uid: "uid-tenant-a-gone".to_owned(),
         api_version: "v1".to_owned(),
         ..ObjectReference::default()
     }));
-    let mut stray_gone = server.create_now(stray_gone);
-    "Available".clone_into(&mut stray_gone.status.phase);
-    server.update_status_now(stray_gone);
+    let mut restored = server.create_now(restored);
+    "Pending".clone_into(&mut restored.status.phase);
+    server.update_status_now(restored);
 
-    // Case B: stray controller reservation on Available class-a PV whose live
-    // unbound PVC has class-b.
-    let live_b = server.create_now(pvc("stray", "c-class-b", "1Gi", "class-b"));
-    let mut stray_mismatch = pv("pv-stray-mismatch", "1Gi", "class-a", None);
-    "Delete".clone_into(&mut stray_mismatch.spec.persistent_volume_reclaim_policy);
-    stray_mismatch.metadata.annotations = Some(BTreeMap::from([(
-        ANN_BOUND_BY_CONTROLLER.to_owned(),
-        "yes".to_owned(),
-    )]));
-    stray_mismatch.spec.claim_ref = Some(Box::new(ObjectReference {
-        kind: "PersistentVolumeClaim".to_owned(),
-        namespace: "stray".to_owned(),
-        name: "c-class-b".to_owned(),
-        uid: live_b.metadata.uid.clone(),
-        api_version: "v1".to_owned(),
-        ..ObjectReference::default()
-    }));
-    let mut stray_mismatch = server.create_now(stray_mismatch);
-    "Available".clone_into(&mut stray_mismatch.status.phase);
-    server.update_status_now(stray_mismatch);
+    // Matching PVC in ANOTHER namespace must NOT steal the retained PV.
+    server.create_now(pvc("tenant-b", "attacker-claim", "1Gi", "retain-sc"));
 
     let h = start(
         &server,
@@ -3199,13 +3189,34 @@ async fn stray_never_bound_controller_claimref_is_unbound_not_released() {
 
     eventually(
         &server,
-        "stray",
-        "stray never-bound controller reservations cleared back to Available",
+        "tenant-b",
+        "restored Retain PV transitions to Released keeping tenant-a claimRef UID",
         || {
-            pv_of(&server, "pv-stray-gone")
-                .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
-                && pv_of(&server, "pv-stray-mismatch")
-                    .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
+            pv_of(&server, "pv-restored-retain").is_some_and(|p| {
+                p.status.phase == "Released"
+                    && p.spec.claim_ref.as_deref().is_some_and(|r| {
+                        r.namespace == "tenant-a"
+                            && r.name == "secret-data"
+                            && r.uid == "uid-tenant-a-gone"
+                    })
+            })
+        },
+    )
+    .await;
+
+    consistently(
+        "restored Retain PV stays Released with tenant-a UID and never binds to tenant-b PVC",
+        Duration::from_millis(500),
+        || {
+            pv_of(&server, "pv-restored-retain").is_some_and(|p| {
+                p.status.phase == "Released"
+                    && p.spec.claim_ref.as_deref().is_some_and(|r| {
+                        r.namespace == "tenant-a"
+                            && r.name == "secret-data"
+                            && r.uid == "uid-tenant-a-gone"
+                    })
+            }) && pvc_of(&server, "tenant-b", "attacker-claim")
+                .is_some_and(|c| c.spec.volume_name.is_empty() && c.status.phase == "Pending")
         },
     )
     .await;

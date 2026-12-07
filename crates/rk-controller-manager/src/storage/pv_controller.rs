@@ -538,20 +538,11 @@ where
         let claim = self
             .referenced_claim(&cref.namespace, &cref.name, &cref.uid)
             .await?;
-        // A controller/scheduler reservation (`bound-by-controller`, not
-        // dynamically provisioned) on a PV that has never reached `Bound`
-        // (nor `Released`/`Failed`) was never bound to its claim. Never
-        // transition such a stray reservation to `Released` / Delete reclaim:
-        // unbind it back to `Available` instead.
-        let never_bound_ctrl_reservation = has_annotation(&pv.metadata, ANN_BOUND_BY_CONTROLLER)
-            && !has_annotation(&pv.metadata, ANN_DYNAMICALLY_PROVISIONED)
-            && pv.status.phase != VOLUME_BOUND
-            && pv.status.phase != VOLUME_RELEASED
-            && pv.status.phase != VOLUME_FAILED;
         let Some(pvc) = claim else {
-            if never_bound_ctrl_reservation {
-                return self.unbind_volume(&pv).await;
-            }
+            // Upstream `pv_controller.go:664-690`: once the referenced claim
+            // is confirmed gone from cache and apiserver, always transition
+            // the PV to `Released` keeping `claimRef` intact (never unbind a
+            // restored `Pending` Retain PV back to `Available`).
             let pv = if pv.status.phase == VOLUME_RELEASED || pv.status.phase == VOLUME_FAILED {
                 pv.0.clone()
             } else {
@@ -560,12 +551,6 @@ where
             return self.reclaim(&pv).await;
         };
         if pvc.spec.volume_name.is_empty() {
-            if never_bound_ctrl_reservation
-                && (pvc.metadata.deletion_timestamp.is_some()
-                    || (!claim_wants_default_class(&pvc) && pv_class(&pv) != claim_class(&pvc)))
-            {
-                return self.unbind_volume(&pv).await;
-            }
             // Binding in progress: the claim sync completes it.
             return Ok(ReconcileAction::Done);
         }
