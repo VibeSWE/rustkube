@@ -112,6 +112,36 @@ struct Msg {
 
 const NIL: &str = "<nil>";
 
+/// Appends `n` in decimal to `out` without allocating (the spew dump prints
+/// every integer and every `[]uint8` element, so `to_string()` here was one
+/// heap allocation per formatted value).
+pub(super) fn write_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0_u8; 20];
+    let mut len = 0;
+    loop {
+        let digit = u8::try_from(n % 10).unwrap_or(0);
+        n /= 10;
+        if let Some(slot) = buf.get_mut(len) {
+            *slot = b'0' + digit;
+        }
+        len += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    for &b in buf.iter().take(len).rev() {
+        out.push(char::from(b));
+    }
+}
+
+/// Appends `v` in decimal to `out` without allocating.
+pub(super) fn write_i64(out: &mut String, v: i64) {
+    if v < 0 {
+        out.push('-');
+    }
+    write_u64(out, v.unsigned_abs());
+}
+
 /// Upstream `controller.ComputeHash(template, collisionCount)`.
 #[must_use]
 pub fn compute_hash(template: &PodTemplateSpec, collision_count: Option<i32>) -> String {
@@ -281,7 +311,7 @@ fn write_bare(
         } else {
             "false"
         }),
-        Kind::Int => out.push_str(&v.and_then(Value::as_i64).unwrap_or(0).to_string()),
+        Kind::Int => write_i64(out, v.and_then(Value::as_i64).unwrap_or(0)),
         Kind::Msg(m) => write_struct(out, m, v.and_then(Value::as_object), fields_v1_raws),
         // A non-pointer quantity always crosses protobuf as `String()`, which
         // is "0" for the zero value.
@@ -299,7 +329,7 @@ fn write_bare(
             out.push_str("{Type:(intstr.Type)");
             out.push_str(if ty == 1 { "1" } else { "0" });
             out.push_str(" IntVal:(int32)");
-            out.push_str(&int_val.to_string());
+            write_i64(out, int_val);
             out.push_str(" StrVal:(string)");
             out.push_str(str_val);
             out.push('}');
@@ -322,7 +352,7 @@ fn write_bare(
                         if i > 0 {
                             out.push(' ');
                         }
-                        out.push_str(&b.to_string());
+                        write_u64(out, u64::from(*b));
                     }
                     out.push(']');
                 }
@@ -346,7 +376,7 @@ fn write_time(out: &mut String, rfc3339: Option<&str>) {
         None => out.push_str("0 ext:(int64)0 loc:(*time.Location)<nil>}}"),
         Some(t) => {
             out.push_str("0 ext:(int64)");
-            out.push_str(&t.unix_seconds().saturating_add(62_135_596_800).to_string());
+            write_i64(out, t.unix_seconds().saturating_add(62_135_596_800));
             out.push_str(
                 " loc:(*time.Location){name:(string)UTC zone:([]time.zone)<nil> \
                  tx:([]time.zoneTrans)<nil> extend:(string) cacheStart:(int64)0 \

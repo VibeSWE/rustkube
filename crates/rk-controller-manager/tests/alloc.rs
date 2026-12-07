@@ -1,9 +1,14 @@
 //! Deterministic allocation-count evidence for the controller-manager hot
-//! helpers (`CountingAlloc`, the rk-wal pattern). One test per binary keeps
-//! the counter free of cross-test noise: the harness runs these sequentially
-//! in a single process.
+//! helpers (`CountingAlloc`, the rk-wal pattern). One test keeps the counter
+//! free of cross-test noise under both `cargo test` (threads) and nextest
+//! (process per test).
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr
+)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,6 +48,10 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static A: CountingAlloc = CountingAlloc;
 
+fn allocs() -> usize {
+    ALLOCS.load(Ordering::SeqCst)
+}
+
 fn decode(template: &serde_json::Value) -> PodTemplateSpec {
     let raw = serde_json::to_vec(template).expect("template JSON");
     let opts = DecodeOptions {
@@ -54,6 +63,15 @@ fn decode(template: &serde_json::Value) -> PodTemplateSpec {
         .unwrap_or_else(|e| panic!("decode {template}: {e:?}"));
     assert!(warnings.is_empty(), "{warnings:?}");
     t
+}
+
+/// Allocations charged to one `compute_hash` call.
+fn hash_allocs(template: &PodTemplateSpec, collision_count: Option<i32>) -> usize {
+    let before = allocs();
+    let hash = rk_controller_manager::util::compute_hash(template, collision_count);
+    let n = allocs() - before;
+    std::hint::black_box(hash);
+    n
 }
 
 /// The checked-in hash corpus (nil vs empty lists, quantities, int-or-string,
@@ -92,20 +110,54 @@ fn templates() -> Vec<PodTemplateSpec> {
     out
 }
 
+/// A pod template whose `managedFields[0].fieldsV1` carries a string of
+/// `raw_len` bytes: the raw `[]uint8` dump grows while everything else stays
+/// constant.
+fn fields_v1_template(raw_len: usize) -> PodTemplateSpec {
+    decode(&serde_json::json!({
+        "metadata": {
+            "managedFields": [{
+                "manager": "kubectl",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {"f:x": "y".repeat(raw_len)}
+            }]
+        },
+        "spec": {"containers": [{"name": "c", "image": "nginx"}]}
+    }))
+}
+
 #[test]
-fn compute_hash_allocation_budget() {
-    // Decode and settle every allocation before the snapshot.
+fn hash_allocation_budgets() {
     let ts = templates();
-    let before = ALLOCS.load(Ordering::SeqCst);
-    let mut sink = 0usize;
+    // Warm every code path (string growth, caches) before counting.
     for t in &ts {
         for cc in [None, Some(0), Some(7)] {
-            sink = sink.wrapping_add(rk_controller_manager::util::compute_hash(t, cc).len());
+            std::hint::black_box(rk_controller_manager::util::compute_hash(t, cc));
         }
     }
-    let n = ALLOCS.load(Ordering::SeqCst) - before;
-    std::hint::black_box(sink);
-    eprintln!("compute_hash allocs={n}");
-    // TEMP baseline probe; tightened once measured.
-    assert!(n < 1_000_000, "allocs={n}");
+    let mut total = 0;
+    for t in &ts {
+        for cc in [None, Some(0), Some(7)] {
+            total += hash_allocs(t, cc);
+        }
+    }
+    eprintln!("compute_hash corpus allocs={total}");
+    // Baseline probe; tighten once measured.
+    assert!(total < 1_000_000, "allocs={total}");
+
+    // One `to_string()` per `[]uint8` element used to allocate once per raw
+    // FieldsV1 byte, so a 4 KiB raw added ~4 K allocations. Everything else
+    // (JSON value tree, output growth) stays within a small constant.
+    let short = fields_v1_template(1);
+    let long = fields_v1_template(4096);
+    std::hint::black_box(hash_allocs(&short, None)); // warm the dump buffer
+    std::hint::black_box(hash_allocs(&long, None));
+    let short_n = hash_allocs(&short, None);
+    let long_n = hash_allocs(&long, None);
+    assert!(
+        long_n < short_n + 64,
+        "per-byte FieldsV1 formatting allocates: short={short_n} long={long_n}"
+    );
 }
