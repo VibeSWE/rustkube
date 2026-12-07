@@ -56,8 +56,8 @@ use rk_apiserver::kind::types::{
     PodTemplate, PriorityClass, PriorityLevelConfiguration, ReplicaSet, ReplicationController,
     ResourceClaim, ResourceClaimTemplate, ResourceQuota, ResourceSlice, Role, RoleBinding,
     RuntimeClass, Secret, Service, ServiceAccount, ServiceCIDR, StatefulSet, StorageClass,
-    ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding, ValidatingWebhookConfiguration,
-    VolumeAttachment, VolumeAttributesClass,
+    StorageVersionMigration, ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
+    ValidatingWebhookConfiguration, VolumeAttachment, VolumeAttributesClass,
 };
 use rk_apiserver::registry::{self, ResourceDef, ResourceId};
 use rk_crd::compile::{CompiledCrd, compile_crd};
@@ -370,6 +370,7 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         ResourceId::ResourceClaimTemplates => go!(ResourceClaimTemplate),
         ResourceId::ResourceSlices => go!(ResourceSlice),
         ResourceId::DeviceTaintRules => go!(DeviceTaintRule),
+        ResourceId::StorageVersionMigrations => go!(StorageVersionMigration),
         ResourceId::FlowSchemas => go!(FlowSchema),
         ResourceId::PriorityLevelConfigurations => go!(PriorityLevelConfiguration),
         ResourceId::CronJobs => go!(CronJob),

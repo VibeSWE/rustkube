@@ -63,6 +63,7 @@ use rk_api_core::{
 use rk_api_discovery::EndpointSlice;
 use rk_api_policy::PodDisruptionBudget;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
+use rk_api_storagemigration::StorageVersionMigration;
 use rk_client_api::{
     CreateOptions, GroupVersionResource, Identity, NamespaceScope, PatchBody, PatchOptions,
     RequestContext, ResourceObject, RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER,
@@ -103,6 +104,7 @@ use crate::storage::{
     DEFAULT_MAX_WAIT_FOR_UNMOUNT, PersistentVolumeController, PvObj, PvProtectionController,
     PvcObj, PvcProtectionController, VacProtectionController,
 };
+use crate::storageversionmigrator::StorageVersionMigrator;
 use crate::util::{
     ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventCorrelator, EventRecorder,
     EventSourceObjectSpamFilter, RecordedEvent, is_not_found,
@@ -134,7 +136,9 @@ use crate::workloads::{
 /// `persistentvolumeclaim-protection`, `persistentvolume-protection`,
 /// `persistentvolume-attach-detach`, `replicationcontroller`
 /// (`rk-controllers-rest`), `endpoints` (`rk-controllers-rest`),
-/// `endpointslice-mirroring` (`rk-controllers-rest`).
+/// `endpointslice-mirroring` (`rk-controllers-rest`),
+/// `storage-version-migrator` (`rk-controllers-rest`; opt-in, see
+/// [`crate::storageversionmigrator`]).
 ///
 /// **Covered inside another controller here:**
 /// * `ttl-after-finished` — the `job` controller deletes finished Jobs
@@ -162,8 +166,8 @@ use crate::workloads::{
 ///   (kubeadm `cluster-info` flow; agent join uses its own token store);
 /// * `node-ipam` — one node, the pod CIDR is server configuration; the
 ///   multi-node allocator belongs to the networking node of the graph;
-/// * `storageversion-garbage-collector`, `storage-version-migrator` — one
-///   API server, one storage version per kind;
+/// * `storageversion-garbage-collector` — one API server, one storage
+///   version per kind (no `internal.apiserver.k8s.io` `StorageVersion`s);
 /// * `resourceclaim`, `resourcepoolstatusrequest`, `device-taint-eviction`
 ///   — Dynamic Resource Allocation, whose API group is not served;
 /// * `podgroup-protection`, `podcertificaterequest-cleaner`,
@@ -227,11 +231,15 @@ pub enum ControllerName {
     Endpoints,
     /// `endpointslice-mirroring` (mirrors selector-less `v1` Endpoints into `EndpointSlice`s).
     EndpointSliceMirroring,
+    /// `storage-version-migrator` (`storagemigration.k8s.io/v1`
+    /// `StorageVersionMigration`s; opt-in: it watches a group an API server
+    /// may not serve).
+    StorageVersionMigrator,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -256,6 +264,7 @@ impl ControllerName {
         Self::ReplicationController,
         Self::Endpoints,
         Self::EndpointSliceMirroring,
+        Self::StorageVersionMigrator,
     ];
 
     /// Controllers enabled by default and by `--controllers=*`. The Track 09
@@ -325,6 +334,7 @@ impl ControllerName {
             Self::ReplicationController => "replicationcontroller-controller",
             Self::Endpoints => "endpoints-controller",
             Self::EndpointSliceMirroring => "endpointslice-mirroring-controller",
+            Self::StorageVersionMigrator => crate::storageversionmigrator::CONTROLLER_NAME,
         }
     }
 
@@ -820,6 +830,9 @@ struct Informers {
     workloads: WorkloadInformers,
     /// DRA `ResourceClaim` caches, created only when `ResourceClaim` is enabled.
     resourceclaim: Option<ResourceClaimInformers>,
+    /// `StorageVersionMigration`s, created only when the storage version
+    /// migrator is enabled (listed and watched as that controller).
+    svms: Option<SharedIndexInformer<Kube<StorageVersionMigration>>>,
 }
 
 /// Workload-controller caches (each kind only when a controller needs it,
@@ -972,6 +985,15 @@ impl Informers {
         } else {
             None
         };
+        let svms = if cfg.is_enabled(ControllerName::StorageVersionMigrator) {
+            Some(
+                f.informer_with(InformerConfig::default().with_request_context(
+                    cfg.request_for(ControllerName::StorageVersionMigrator),
+                ))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             pods,
             rss: f.informer()?,
@@ -986,6 +1008,7 @@ impl Informers {
             storage,
             workloads,
             resourceclaim,
+            svms,
         })
     }
 }
@@ -1190,6 +1213,11 @@ where
                 | ControllerName::Endpoints
                 | ControllerName::EndpointSliceMirroring => {
                     build_conformance(name, &ctrl_ctx, config, inf, cfg)?
+                }
+                ControllerName::StorageVersionMigrator => {
+                    let svms = inf.svms.as_ref().ok_or_else(|| missing_informer(name))?;
+                    let m = StorageVersionMigrator::new(ctrl_ctx, svms, cfg.registry.clone());
+                    entry(name, m.into_controller(config, svms)?)
                 }
                 storage => build_storage(storage, &ctrl_ctx, config, inf, cfg)?,
             };
@@ -2145,7 +2173,7 @@ mod tests {
         assert!(!without.contains(&ControllerName::NodeLifecycle));
         assert!(star.iter().all(|c| !c.is_storage()));
         let with = parse_controllers(
-            "*,persistentvolume-binder,persistentvolumeclaim-protection,persistentvolume-protection,volumeattributesclass-protection,persistentvolume-attach-detach,resourceclaim",
+            "*,persistentvolume-binder,persistentvolumeclaim-protection,persistentvolume-protection,volumeattributesclass-protection,persistentvolume-attach-detach,resourceclaim,storage-version-migrator",
         )
         .unwrap_or_default();
         assert_eq!(with, ControllerName::ALL.to_vec());

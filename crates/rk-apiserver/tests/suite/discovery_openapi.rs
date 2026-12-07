@@ -280,6 +280,7 @@ fn legacy_discovery_documents_match_upstream() {
             "node.k8s.io",
             "discovery.k8s.io",
             "flowcontrol.apiserver.k8s.io",
+            "storagemigration.k8s.io",
         ]
     );
     let core = body_json(&get(&api, "/api/v1", "application/json", ""));
@@ -341,7 +342,18 @@ fn legacy_discovery_documents_match_upstream() {
     assert_eq!(
         get(
             &api,
-            "/apis/storagemigration.k8s.io",
+            "/apis/internal.apiserver.k8s.io",
+            "application/json",
+            ""
+        )
+        .code,
+        404
+    );
+    // `storagemigration.k8s.io` serves `v1` only (`v1beta1` is off upstream).
+    assert_eq!(
+        get(
+            &api,
+            "/apis/storagemigration.k8s.io/v1beta1",
             "application/json",
             ""
         )
@@ -434,9 +446,13 @@ fn openapi_v2_json_protobuf_gzip_and_304() {
     let containers = &doc["definitions"]["io.k8s.api.core.v1.PodSpec"]["properties"]["containers"];
     assert_eq!(containers["x-kubernetes-patch-strategy"], "merge");
     assert_eq!(containers["x-kubernetes-patch-merge-key"], "name");
+    assert_eq!(
+        doc["definitions"]["io.k8s.api.storagemigration.v1.StorageVersionMigration"]["x-kubernetes-group-version-kind"],
+        json!([{"group": "storagemigration.k8s.io", "kind": "StorageVersionMigration", "version": "v1"}])
+    );
     assert!(
         doc["definitions"]
-            .get("io.k8s.api.storagemigration.v1.StorageVersionMigration")
+            .get("io.k8s.api.storagemigration.v1beta1.StorageVersionMigration")
             .is_none()
     );
     // Alias media type and 304 variants.
@@ -591,7 +607,8 @@ fn openapi_v3_index_hash_immutable_and_404() {
     ] {
         assert!(paths.contains_key(k), "{k}");
     }
-    assert!(!paths.contains_key("apis/storagemigration.k8s.io/v1"));
+    assert!(paths.contains_key("apis/storagemigration.k8s.io/v1"));
+    assert!(!paths.contains_key("apis/storagemigration.k8s.io/v1beta1"));
     let url = paths["apis/apps/v1"]["serverRelativeURL"]
         .as_str()
         .unwrap()
@@ -634,7 +651,7 @@ fn openapi_v3_index_hash_immutable_and_404() {
     assert_eq!(
         get(
             &api,
-            "/openapi/v3/apis/storagemigration.k8s.io/v1",
+            "/openapi/v3/apis/storagemigration.k8s.io/v1beta1",
             "application/json",
             ""
         )
@@ -667,21 +684,21 @@ fn gz(data: &[u8]) -> Vec<u8> {
 }
 
 /// A bundle shaped like a full upstream dump: the built-in v2 document plus
-/// unserved `storagemigration.k8s.io/v1` paths / definitions and an upstream-only description.
+/// unserved `storagemigration.k8s.io/v1beta1` paths / definitions and an upstream-only description.
 fn upstream_like_bundle() -> Vec<u8> {
     let api = api();
     let mut v2 = body_json(&get(&api, "/openapi/v2", "application/json", ""));
-    v2["paths"]["/apis/storagemigration.k8s.io/v1/storageversionmigrations"] = json!({
-        "get": { "operationId": "listStoragemigrationV1StorageVersionMigration", "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.storagemigration.v1.StorageVersionMigrationList" } } } }
+    v2["paths"]["/apis/storagemigration.k8s.io/v1beta1/storageversionmigrations"] = json!({
+        "get": { "operationId": "listStoragemigrationV1beta1StorageVersionMigration", "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.storagemigration.v1beta1.StorageVersionMigrationList" } } } }
     });
-    v2["definitions"]["io.k8s.api.storagemigration.v1.StorageVersionMigrationList"] = json!({
+    v2["definitions"]["io.k8s.api.storagemigration.v1beta1.StorageVersionMigrationList"] = json!({
         "type": "object",
-        "properties": { "items": { "type": "array", "items": { "$ref": "#/definitions/io.k8s.api.storagemigration.v1.StorageVersionMigration" } } },
-        "x-kubernetes-group-version-kind": [{ "group": "storagemigration.k8s.io", "kind": "StorageVersionMigrationList", "version": "v1" }]
+        "properties": { "items": { "type": "array", "items": { "$ref": "#/definitions/io.k8s.api.storagemigration.v1beta1.StorageVersionMigration" } } },
+        "x-kubernetes-group-version-kind": [{ "group": "storagemigration.k8s.io", "kind": "StorageVersionMigrationList", "version": "v1beta1" }]
     });
-    v2["definitions"]["io.k8s.api.storagemigration.v1.StorageVersionMigration"] = json!({
+    v2["definitions"]["io.k8s.api.storagemigration.v1beta1.StorageVersionMigration"] = json!({
         "type": "object",
-        "x-kubernetes-group-version-kind": [{ "group": "storagemigration.k8s.io", "kind": "StorageVersionMigration", "version": "v1" }]
+        "x-kubernetes-group-version-kind": [{ "group": "storagemigration.k8s.io", "kind": "StorageVersionMigration", "version": "v1beta1" }]
     });
     v2["definitions"]["io.k8s.api.core.v1.Pod"]["description"] =
         json!("Pod is a collection of containers that can run on a host.");
@@ -695,7 +712,7 @@ fn upstream_like_bundle() -> Vec<u8> {
         "openapi_v2": v2,
         "openapi_v3": {
             "apis/apps/v1": apps_v3,
-            "apis/storagemigration.k8s.io/v1": { "openapi": "3.0.0", "info": { "title": "Kubernetes", "version": "v1.37.3" }, "paths": {} }
+            "apis/storagemigration.k8s.io/v1beta1": { "openapi": "3.0.0", "info": { "title": "Kubernetes", "version": "v1.37.3" }, "paths": {} }
         }
     });
     gz(&serde_json::to_vec(&bundle).unwrap())
@@ -706,24 +723,24 @@ fn external_openapi_bundle_is_pruned_and_served() {
     let bundle = OpenApiBundle::from_gzip(&upstream_like_bundle()).unwrap();
     let api = api().with_openapi_bundle(bundle);
     let doc = body_json(&get(&api, "/openapi/v2", "application/json", ""));
-    // Upstream text kept, unserved storagemigration.k8s.io/v1 pruned.
+    // Upstream text kept, unserved storagemigration.k8s.io/v1beta1 pruned.
     assert_eq!(
         doc["definitions"]["io.k8s.api.core.v1.Pod"]["description"],
         "Pod is a collection of containers that can run on a host."
     );
     assert!(
         doc["paths"]
-            .get("/apis/storagemigration.k8s.io/v1/storageversionmigrations")
+            .get("/apis/storagemigration.k8s.io/v1beta1/storageversionmigrations")
             .is_none()
     );
     assert!(
         doc["definitions"]
-            .get("io.k8s.api.storagemigration.v1.StorageVersionMigration")
+            .get("io.k8s.api.storagemigration.v1beta1.StorageVersionMigration")
             .is_none()
     );
     assert!(
         doc["definitions"]
-            .get("io.k8s.api.storagemigration.v1.StorageVersionMigrationList")
+            .get("io.k8s.api.storagemigration.v1beta1.StorageVersionMigrationList")
             .is_none()
     );
     assert!(
@@ -744,17 +761,23 @@ fn external_openapi_bundle_is_pruned_and_served() {
         str_of(pod, 4),
         "Pod is a collection of containers that can run on a host."
     );
-    // v3: bundled apps/v1 served, unserved storagemigration.k8s.io/v1 not indexed, core
+    // v3: bundled apps/v1 served, unserved storagemigration.k8s.io/v1beta1 not indexed, core
     // generated (not in the bundle).
     let idx = body_json(&get(&api, "/openapi/v3", "application/json", ""));
     assert!(
         idx["paths"]
-            .get("apis/storagemigration.k8s.io/v1")
+            .get("apis/storagemigration.k8s.io/v1beta1")
             .is_none()
     );
     assert!(idx["paths"].get("api/v1").is_some());
     assert_eq!(
-        get(&api, "/openapi/v3/apis/storagemigration.k8s.io/v1", "", "").code,
+        get(
+            &api,
+            "/openapi/v3/apis/storagemigration.k8s.io/v1beta1",
+            "",
+            ""
+        )
+        .code,
         404
     );
 }

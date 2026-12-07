@@ -206,6 +206,8 @@ mod controllers_storage;
 mod csi_local;
 // DeviceTaintRules (KEP-5055) over HTTPS; uses the helpers below.
 mod dra_device_taints;
+// StorageVersionMigrations (KEP-4192) over HTTPS; uses the helpers below.
+mod storage_version_migrations;
 
 fn node_is_ready(n: &Node) -> bool {
     n.status

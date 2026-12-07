@@ -1818,6 +1818,7 @@ dependencies = [
  "rk-api-policy",
  "rk-api-resource",
  "rk-api-storage",
+ "rk-api-storagemigration",
  "rk-authn",
  "rk-client-api",
  "rk-controller-runtime",

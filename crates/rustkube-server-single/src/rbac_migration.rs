@@ -70,7 +70,8 @@ use crate::authz::{
     MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V6_CONTROLLER_IDENTITIES,
     MIGRATION_V7_STORAGE_PROTECTION, MIGRATION_V8_WORKLOAD_CONTROLLERS,
     MIGRATION_V9_VOLUME_CONTROLLERS, MIGRATION_V10_DEVICE_TAINT_EVICTION,
-    MIGRATION_V11_CONTROLLERS_REST, MIGRATION_V12_CSR_AUTOAPPROVE, ROLE_CONTROLLER_MANAGER,
+    MIGRATION_V11_CONTROLLERS_REST, MIGRATION_V12_CSR_AUTOAPPROVE,
+    MIGRATION_V13_STORAGE_VERSION_MIGRATOR, ROLE_CONTROLLER_MANAGER,
     controller_manager_cluster_role, controller_manager_cluster_role_binding,
     controller_manager_cluster_role_r1, controller_manager_rest_cluster_role,
     controller_manager_rest_cluster_role_binding, device_taint_eviction_controller_cluster_role,
@@ -79,8 +80,9 @@ use crate::authz::{
     namespace_controller_cluster_role_binding, node_autoapprove_bootstrap_cluster_role_binding,
     node_autoapprove_rotation_cluster_role_binding, read_rbac_migration_marker,
     storage_protection_cluster_role, storage_protection_cluster_role_binding,
-    volume_controllers_cluster_role, volume_controllers_cluster_role_binding,
-    write_rbac_migration_marker,
+    storage_version_migrator_controller_cluster_role,
+    storage_version_migrator_controller_cluster_role_binding, volume_controllers_cluster_role,
+    volume_controllers_cluster_role_binding, write_rbac_migration_marker,
 };
 use crate::bootstrap::{
     ClusterRoleBindingObj, ClusterRoleObj, ensure_fenced_role_grant,
@@ -266,6 +268,17 @@ pub const MIGRATIONS: &[Row] = &[
                 binding: node_autoapprove_bootstrap_cluster_role_binding,
             },
         ],
+    },
+    // The storage version migrator (KEP-4192, GA and default-on upstream in
+    // v1.37) runs in the server under upstream's own
+    // `system:controller:storage-version-migrator-controller` identity: a
+    // separate, revocable grant (the V7 / V9 / V10 pattern).
+    Row {
+        marker: MIGRATION_V13_STORAGE_VERSION_MIGRATOR,
+        steps: &[Step::Grant {
+            role: storage_version_migrator_controller_cluster_role,
+            binding: storage_version_migrator_controller_cluster_role_binding,
+        }],
     },
 ];
 
@@ -773,20 +786,25 @@ mod tests {
                 b"v10-device-taint-eviction",
                 b"v11-controllers-rest",
                 b"v12-csr-autoapprove",
+                b"v13-storage-version-migrator",
             ]
         );
-        assert_eq!(latest_marker(), b"v12-csr-autoapprove");
+        assert_eq!(latest_marker(), b"v13-storage-version-migrator");
         assert_eq!(
-            position(Some(b"v11-controllers-rest")),
+            position(Some(b"v12-csr-autoapprove")),
             Position::Next(MIGRATIONS.len() - 1)
         );
         assert_eq!(
-            position(Some(b"v10-device-taint-eviction")),
+            position(Some(b"v11-controllers-rest")),
             Position::Next(MIGRATIONS.len() - 2)
         );
         assert_eq!(
-            position(Some(b"v9-volume-controllers")),
+            position(Some(b"v10-device-taint-eviction")),
             Position::Next(MIGRATIONS.len() - 3)
+        );
+        assert_eq!(
+            position(Some(b"v9-volume-controllers")),
+            Position::Next(MIGRATIONS.len() - 4)
         );
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
@@ -795,7 +813,7 @@ mod tests {
             position(Some(latest_marker())),
             Position::Next(MIGRATIONS.len())
         );
-        assert_eq!(position(Some(b"v13-from-the-future")), Position::Unknown);
+        assert_eq!(position(Some(b"v14-from-the-future")), Position::Unknown);
         // The markers of the unmerged `rk-controllers-rest` drafts were never
         // shipped on this line: unknown, so nothing runs over them.
         for draft in [
@@ -999,6 +1017,82 @@ mod tests {
             for v in rule.verbs.iter().flatten() {
                 assert!(!matches!(v.as_str(), "*" | "escalate" | "bind"), "{rule:?}");
             }
+        }
+        assert_eq!(
+            controller_manager_cluster_role().rules,
+            Some(controller_manager_rules_v8())
+        );
+    }
+
+    /// V13 is a pure `Grant` of upstream's
+    /// `system:controller:storage-version-migrator-controller` role
+    /// (KEP-4192): `list` / `patch` on every resource, the CRD reads and
+    /// status patch, `storageversionmigrations/status` updates, and the
+    /// controller's own reads of `storageversionmigrations`; nothing else,
+    /// and no other role is touched.
+    #[test]
+    fn v13_grants_only_upstreams_storage_version_migrator_role() {
+        use crate::authz::{
+            ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER, USER_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+        };
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V13_STORAGE_VERSION_MIGRATOR)
+            .unwrap();
+        assert_eq!(row.steps.len(), 1);
+        let Some(Step::Grant { role, binding }) = row.steps.first().copied() else {
+            panic!("V13 must be a single Grant step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER);
+        assert_eq!(
+            binding.role_ref.name,
+            ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER
+        );
+        assert_eq!(
+            binding.subjects.first().map(|s| s.name.as_str()),
+            Some(USER_STORAGE_VERSION_MIGRATOR_CONTROLLER)
+        );
+        let rules = role.rules.unwrap();
+        let allows = |verb: &str, group: &str, res: &str| {
+            rules.iter().any(|r| {
+                r.verbs.iter().flatten().any(|v| v == verb)
+                    && r.api_groups.iter().any(|g| g == group)
+                    && r.resources.iter().any(|x| x == res)
+            })
+        };
+        assert!(allows("list", "*", "*"));
+        assert!(allows("patch", "*", "*"));
+        assert!(allows(
+            "update",
+            "storagemigration.k8s.io",
+            "storageversionmigrations/status"
+        ));
+        for verb in ["get", "list", "watch"] {
+            assert!(allows(
+                verb,
+                "storagemigration.k8s.io",
+                "storageversionmigrations"
+            ));
+        }
+        assert!(allows(
+            "get",
+            "apiextensions.k8s.io",
+            "customresourcedefinitions"
+        ));
+        for verb in ["create", "delete", "deletecollection", "update"] {
+            assert!(!allows(verb, "*", "*"), "unexpected {verb} */*");
+        }
+        for rule in &rules {
+            for v in rule.verbs.iter().flatten() {
+                assert!(
+                    !matches!(v.as_str(), "*" | "escalate" | "bind" | "impersonate"),
+                    "{rule:?}"
+                );
+            }
+            let mut sorted = rule.verbs.clone().unwrap_or_default();
+            sorted.sort();
+            assert_eq!(rule.verbs.as_deref(), Some(sorted.as_slice()), "{rule:?}");
         }
         assert_eq!(
             controller_manager_cluster_role().rules,

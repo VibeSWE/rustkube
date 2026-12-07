@@ -96,6 +96,10 @@
 //! * [`dra_taint_rules`] — `resource.k8s.io/v1` `devicetaintrules` and
 //!   `devicetaintrules/status` (KEP-5055): discovery, CRUD, generation and
 //!   `timeAdded` tracking, status-only `/status` writes and validation.
+//! * [`storage_version_migrations`] — `storagemigration.k8s.io/v1`
+//!   `storageversionmigrations` and `/status` (KEP-4192): discovery, CRUD,
+//!   watch, immutable `spec.resource`, status-only `/status` writes and the
+//!   upstream status-update rules.
 //! * [`controllers_rest_r8`] — regression tests for the Astra R7 review of
 //!   `rk-controllers-rest` (single pinned namespace read for create
 //!   admission + commit, for built-in AND custom-resource creates; the
@@ -153,4 +157,5 @@ mod served_r2;
 mod ssa;
 mod ssa_r1;
 mod ssa_r2;
+mod storage_version_migrations;
 mod watch_parity;

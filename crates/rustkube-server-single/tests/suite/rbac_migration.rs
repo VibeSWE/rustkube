@@ -312,8 +312,8 @@ fn cases() -> Vec<Case> {
     const V8: &[u8] = b"v8-workload-controllers";
     const V9: &[u8] = b"v9-volume-controllers";
     const V10: &[u8] = b"v10-device-taint-eviction";
-    const LATEST: &[u8] = b"v12-csr-autoapprove";
-    const FUTURE: &[u8] = b"v13-written-by-a-newer-server";
+    const LATEST: &[u8] = b"v13-storage-version-migrator";
+    const FUTURE: &[u8] = b"v14-written-by-a-newer-server";
     let r1 = fixture_rules("controller-manager-role.127db85.json");
     let v4 = fixture_rules("controller-manager-role.381ebd1.json");
     let v5 = fixture_rules("controller-manager-role.bbdcad8.json");
@@ -634,7 +634,7 @@ fn cases() -> Vec<Case> {
             Some(LATEST),
         ),
         case(
-            "v9 store: the v8 role is not touched (v10..v12 grant only their own roles)",
+            "v9 store: the v8 role is not touched (v10..v13 grant only their own roles)",
             steady,
             Some(V9),
             &now,
@@ -646,7 +646,7 @@ fn cases() -> Vec<Case> {
             Some(LATEST),
         ),
         case(
-            "v10 store: the v8 role is not touched (v11..v12 grant only their own roles)",
+            "v10 store: the v8 role is not touched (v11..v13 grant only their own roles)",
             steady,
             Some(V10),
             &now,

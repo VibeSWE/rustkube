@@ -3314,7 +3314,7 @@ mod tests {
                 "/api/v1/namespaces/{namespace}/pods": { "get": { "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.core.v1.PodList" } } }, "parameters": [{ "$ref": "#/parameters/limit-1NfNmdNH" }] } },
                 "/api/v1/namespaces/{namespace}/pods/{name}/log": { "get": { "responses": {} } },
                 "/api/v1/componentstatuses": { "get": { "responses": {} } },
-                "/apis/storagemigration.k8s.io/v1/storageversionmigrations": { "get": { "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.storagemigration.v1.StorageVersionMigrationList" } } } } },
+                "/apis/storagemigration.k8s.io/v1beta1/storageversionmigrations": { "get": { "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.storagemigration.v1beta1.StorageVersionMigrationList" } } } } },
                 "/apis/apps/v1/namespaces/{namespace}/deployments/{name}/scale": { "get": { "responses": {} } },
                 "/logs/": { "get": { "responses": {} } }
             },
@@ -3325,11 +3325,11 @@ mod tests {
             "definitions": {
                 "io.k8s.api.core.v1.PodList": { "type": "object", "properties": { "items": { "type": "array", "items": { "$ref": "#/definitions/io.k8s.api.core.v1.Pod" } } } },
                 "io.k8s.api.core.v1.Pod": { "type": "object", "x-kubernetes-group-version-kind": [{ "group": "", "kind": "Pod", "version": "v1" }] },
-                "io.k8s.api.storagemigration.v1.StorageVersionMigrationList": { "type": "object" },
-                "io.k8s.api.storagemigration.v1.StorageVersionMigration": { "type": "object", "x-kubernetes-group-version-kind": [{ "group": "storagemigration.k8s.io", "kind": "StorageVersionMigration", "version": "v1" }] },
+                "io.k8s.api.storagemigration.v1beta1.StorageVersionMigrationList": { "type": "object" },
+                "io.k8s.api.storagemigration.v1beta1.StorageVersionMigration": { "type": "object", "x-kubernetes-group-version-kind": [{ "group": "storagemigration.k8s.io", "kind": "StorageVersionMigration", "version": "v1beta1" }] },
                 "io.k8s.apimachinery.pkg.apis.meta.v1.DeleteOptions": { "type": "object", "x-kubernetes-group-version-kind": [
                     { "group": "", "kind": "DeleteOptions", "version": "v1" },
-                    { "group": "storagemigration.k8s.io", "kind": "DeleteOptions", "version": "v1" }
+                    { "group": "storagemigration.k8s.io", "kind": "DeleteOptions", "version": "v1beta1" }
                 ] }
             }
         })
@@ -3389,7 +3389,7 @@ mod tests {
         for gone in [
             "/api/v1/namespaces/{namespace}/pods/{name}/log",
             "/api/v1/componentstatuses",
-            "/apis/storagemigration.k8s.io/v1/storageversionmigrations",
+            "/apis/storagemigration.k8s.io/v1beta1/storageversionmigrations",
             "/logs/",
         ] {
             assert!(!paths.contains_key(gone), "{gone}");
@@ -3397,8 +3397,10 @@ mod tests {
         let defs = p["definitions"].as_object().unwrap();
         assert!(defs.contains_key("io.k8s.api.core.v1.Pod"));
         assert!(defs.contains_key("io.k8s.api.core.v1.PodList"));
-        assert!(!defs.contains_key("io.k8s.api.storagemigration.v1.StorageVersionMigration"));
-        assert!(!defs.contains_key("io.k8s.api.storagemigration.v1.StorageVersionMigrationList"));
+        assert!(!defs.contains_key("io.k8s.api.storagemigration.v1beta1.StorageVersionMigration"));
+        assert!(
+            !defs.contains_key("io.k8s.api.storagemigration.v1beta1.StorageVersionMigrationList")
+        );
         assert_eq!(
             defs["io.k8s.apimachinery.pkg.apis.meta.v1.DeleteOptions"][GVK_EXT],
             json!([{ "group": "", "kind": "DeleteOptions", "version": "v1" }])
@@ -3482,7 +3484,10 @@ mod tests {
             ("/api/v1/namespaces/{namespace}/pods/{name}/binding", true),
             ("/api/v1/namespaces/{namespace}/pods/{name}/exec", false),
             ("/apis/apps/", true),
-            ("/apis/storagemigration.k8s.io/", false),
+            // A served group, its unserved beta version, an unserved group.
+            ("/apis/storagemigration.k8s.io/", true),
+            ("/apis/storagemigration.k8s.io/v1beta1/", false),
+            ("/apis/internal.apiserver.k8s.io/", false),
             ("/apis/apps/v1beta1/", false),
             ("/version/", true),
             ("/.well-known/openid-configuration/", false),

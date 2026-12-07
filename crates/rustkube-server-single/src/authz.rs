@@ -287,7 +287,7 @@ pub const MIGRATION_V10_DEVICE_TAINT_EVICTION: &[u8] = b"v10-device-taint-evicti
 /// binding fails the start without writing anything. Administrator
 /// deletions and customisations are preserved, as before.
 pub const MIGRATION_V11_CONTROLLERS_REST: &[u8] = b"v11-controllers-rest";
-/// Migration marker (current): on top of
+/// Migration marker: on top of
 /// [`MIGRATION_V11_CONTROLLERS_REST`], the revocable CSR auto-approval
 /// bindings ([`BINDING_NODE_AUTOAPPROVE_ROTATION`],
 /// [`BINDING_NODE_AUTOAPPROVE_BOOTSTRAP`]) were created once, each ONLY
@@ -297,6 +297,15 @@ pub const MIGRATION_V11_CONTROLLERS_REST: &[u8] = b"v11-controllers-rest";
 /// deleted target is skipped with a warning. Administrator revocations are
 /// preserved, as before.
 pub const MIGRATION_V12_CSR_AUTOAPPROVE: &[u8] = b"v12-csr-autoapprove";
+/// Migration marker (current): on top of [`MIGRATION_V12_CSR_AUTOAPPROVE`],
+/// the storage version migrator
+/// ([`rk_controller_manager::storageversionmigrator`], KEP-4192, GA and
+/// default-on upstream in v1.37) was granted upstream's
+/// `system:controller:storage-version-migrator-controller` role and binding
+/// ([`storage_version_migrator_controller_cluster_role`]) once — the V7 /
+/// V9 / V10 pattern: its own identity, never a patch of a shared role.
+/// Administrator deletions and customisations are preserved, as before.
+pub const MIGRATION_V13_STORAGE_VERSION_MIGRATOR: &[u8] = b"v13-storage-version-migrator";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -538,6 +547,14 @@ pub const USER_DEVICE_TAINT_EVICTION_CONTROLLER: &str =
 pub const ROLE_DEVICE_TAINT_EVICTION_CONTROLLER: &str =
     "system:controller:device-taint-eviction-controller";
 
+/// Username of the in-process storage version migrator (upstream
+/// `system:controller:storage-version-migrator-controller`).
+pub const USER_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
+    "system:controller:storage-version-migrator-controller";
+/// ClusterRole / ClusterRoleBinding name for the storage version migrator.
+pub const ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
+    "system:controller:storage-version-migrator-controller";
+
 /// Username of the in-process RBAC snapshot syncer.
 pub const USER_RBAC_SYNCER: &str = "system:rk-rbac-syncer";
 /// ClusterRole / ClusterRoleBinding name for the RBAC snapshot syncer.
@@ -644,6 +661,13 @@ pub fn resourceclaim_controller_identity() -> Identity {
 #[must_use]
 pub fn device_taint_eviction_controller_identity() -> Identity {
     Identity::new(USER_DEVICE_TAINT_EVICTION_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process storage version migrator
+/// ([`storage_version_migrator_controller_cluster_role`]).
+#[must_use]
+pub fn storage_version_migrator_controller_identity() -> Identity {
+    Identity::new(USER_STORAGE_VERSION_MIGRATOR_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
 }
 
 fn rbac_meta(name: &str) -> ObjectMeta {
@@ -1707,6 +1731,61 @@ pub fn device_taint_eviction_controller_cluster_role_binding() -> ClusterRoleBin
     single_user_binding(
         ROLE_DEVICE_TAINT_EVICTION_CONTROLLER,
         USER_DEVICE_TAINT_EVICTION_CONTROLLER,
+    )
+}
+
+/// `ClusterRole/system:controller:storage-version-migrator-controller`,
+/// rule for rule upstream v1.37.3 `bootstrappolicy/controller_policy.go`:
+///
+/// ```text
+/// NewRule("list", "patch").Groups("*").Resources("*")
+/// NewRule("get").Groups("apiextensions.k8s.io").Resources("customresourcedefinitions")
+/// NewRule("patch").Groups("apiextensions.k8s.io").Resources("customresourcedefinitions/status")
+/// NewRule("update").Groups("storagemigration.k8s.io").Resources("storageversionmigrations/status")
+/// ```
+///
+/// plus `get` / `list` / `watch` on `storageversionmigrations`: upstream
+/// reads them through the kube-controller-manager's shared informers, this
+/// server lists and watches them as the controller itself.
+#[must_use]
+pub fn storage_version_migrator_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER),
+        rules: Some(vec![
+            wildcard_rule(&["list", "patch"], &["*"], &["*"]),
+            wildcard_rule(
+                &["get"],
+                &["apiextensions.k8s.io"],
+                &["customresourcedefinitions"],
+            ),
+            wildcard_rule(
+                &["patch"],
+                &["apiextensions.k8s.io"],
+                &["customresourcedefinitions/status"],
+            ),
+            wildcard_rule(
+                &["update"],
+                &["storagemigration.k8s.io"],
+                &["storageversionmigrations/status"],
+            ),
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &["storagemigration.k8s.io"],
+                &["storageversionmigrations"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`storage_version_migrator_controller_cluster_role`] to
+/// [`USER_STORAGE_VERSION_MIGRATOR_CONTROLLER`].
+#[must_use]
+pub fn storage_version_migrator_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+        USER_STORAGE_VERSION_MIGRATOR_CONTROLLER,
     )
 }
 
