@@ -4,12 +4,17 @@
 //! `resourceclaims`, `resourceclaimtemplates`, `resourceslices`,
 //! `devicetaintrules`) as `resource.k8s.io/v1`.
 //!
-//! Import fails **closed** (exit 6, no checkpoint written) on:
+//! Import fails **closed** (exit 6, mandatory data-integrity reject, no
+//! checkpoint written, not overridable by `--skip-rejects`) on:
 //! * Any non-`v1` DRA envelope (`resource.k8s.io/v1beta1`, `v1beta2`,
-//!   `v1alpha3`, etc.), with an actionable message telling the operator how to
-//!   rewrite objects to storage version `v1` on the source cluster.
-//! * Any unknown protobuf field tag (such as historical k8s v1.36 `Device` tag
-//!   13 `nodeAllocatableResourceMappings`) or unknown JSON field, via
+//!   `v1alpha3`, etc.), with an actionable message naming the key, its stored
+//!   `apiVersion`, and the real migration route (including noting that stock
+//!   Kubernetes v1.37 pins `DeviceTaintRule` storage to `v1beta2`).
+//! * Any DRA envelope with a missing/empty `apiVersion` or `kind`.
+//! * Any unknown protobuf field tag (including on `runtime.Unknown`, its
+//!   `TypeMeta`, the `RawExtension` wrapper, and nested messages such as
+//!   historical `Device` tag 13 `nodeAllocatableResourceMappings`) via
+//!   [`rk_wire::decode_protobuf_strict`], or any unknown JSON field via
 //!   [`FieldValidation::Strict`].
 //!
 //! Opaque driver `parameters` (`runtime.RawExtension`) are carried by `rk-wire`
@@ -28,8 +33,9 @@ pub const API_VERSION_V1: &str = "resource.k8s.io/v1";
 /// Prefix of every `resource.k8s.io/*` API version.
 const DRA_GROUP_PREFIX: &str = "resource.k8s.io/";
 
-/// Strict decode options used for all DRA objects (rejects both unknown
-/// protobuf tags and unknown JSON fields).
+/// Strict decode options used for all DRA objects (rejects unknown JSON fields
+/// and, when paired with [`rk_wire::decode_protobuf_strict`], unknown protobuf
+/// tags).
 #[must_use]
 pub fn strict_opts() -> DecodeOptions {
     DecodeOptions {
@@ -72,21 +78,31 @@ pub fn probe_api_version(raw: &[u8]) -> Option<String> {
 }
 
 /// Fails closed with an actionable remediation message when `raw` is stored
-/// under a non-`v1` `resource.k8s.io/*` API version.
+/// under a non-`v1` `resource.k8s.io/*` API version or omits `apiVersion`.
 ///
 /// # Errors
-/// Returns an error naming `key`, its stored `apiVersion`, and the `kubectl` /
-/// `storage-version-migrator` remediation when `raw` is a beta/alpha DRA
-/// envelope.
+/// Returns a mandatory-reject diagnostic naming `key`, its stored `apiVersion`
+/// (or that `apiVersion` is missing), and the real remediation route.
 pub fn reject_if_non_v1(key: &str, resource: &str, raw: &[u8]) -> Result<(), String> {
-    if let Some(av) = probe_api_version(raw)
-        && is_non_v1_dra_version(&av)
-    {
+    let Some(av) = probe_api_version(raw) else {
+        return Err(format!(
+            "DRA key `{key}` is missing apiVersion (only `{API_VERSION_V1}` is accepted)"
+        ));
+    };
+    if is_non_v1_dra_version(&av) {
+        if resource == "devicetaintrules" {
+            return Err(format!(
+                "DRA key `{key}` is stored as `{av}` (only `{API_VERSION_V1}` is accepted); \
+                 stock Kubernetes v1.37 pins DeviceTaintRule storage to v1beta2, so `kubectl replace` \
+                 cannot rewrite it in-place — delete and recreate DeviceTaintRules after upgrade, \
+                 or export via `kubectl get devicetaintrules -o json` (v1) and import offline"
+            ));
+        }
         return Err(format!(
             "DRA key `{key}` is stored as `{av}` (only `{API_VERSION_V1}` is accepted); \
              rewrite DRA objects to storage version v1 on the source cluster \
              (e.g. `kubectl get {resource} -A -o json | kubectl replace -f -`, or storage-version-migrator) \
-             and re-take the snapshot"
+             and re-take the snapshot, or export via v1 and import offline"
         ));
     }
     Ok(())

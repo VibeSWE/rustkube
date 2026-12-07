@@ -100,6 +100,61 @@ func spliceTag13IntoFirstDevice(envelope []byte) ([]byte, error) {
 	return append([]byte("k8s\x00"), body...), nil
 }
 
+// spliceTag7IntoFirstRawExt splices an extra varint field tag 7 (0x38 0x01)
+// onto the `runtime.RawExtension` wrapper message at
+// `spec(2).config[0](2).deviceConfiguration(1).opaque(1).parameters(2)`,
+// leaving the opaque field-1 JSON payload untouched.
+func spliceTag7IntoFirstRawExt(envelope []byte) ([]byte, error) {
+	if !bytes.HasPrefix(envelope, []byte("k8s\x00")) {
+		return nil, fmt.Errorf("missing k8s\\0 prefix")
+	}
+	var unk runtime.Unknown
+	if err := unk.Unmarshal(envelope[4:]); err != nil {
+		return nil, fmt.Errorf("unmarshal Unknown: %w", err)
+	}
+	extraTag7 := []byte{0x38, 0x01} // field 7, wire type 0 (varint), value 1
+	patchedRaw, err := patchLenDelimField(unk.Raw, 2, func(spec []byte) ([]byte, error) {
+		return patchLenDelimField(spec, 2, func(cfg []byte) ([]byte, error) {
+			return patchLenDelimField(cfg, 1, func(dc []byte) ([]byte, error) {
+				return patchLenDelimField(dc, 1, func(op []byte) ([]byte, error) {
+					return patchLenDelimField(op, 2, func(rawExt []byte) ([]byte, error) {
+						out := make([]byte, 0, len(rawExt)+len(extraTag7))
+						out = append(out, rawExt...)
+						out = append(out, extraTag7...)
+						return out, nil
+					})
+				})
+			})
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	unk.Raw = patchedRaw
+	body, err := unk.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte("k8s\x00"), body...), nil
+}
+
+// clearEnvelopeVersion clears `TypeMeta.APIVersion` on a `k8s\0` envelope.
+func clearEnvelopeVersion(envelope []byte) ([]byte, error) {
+	if !bytes.HasPrefix(envelope, []byte("k8s\x00")) {
+		return nil, fmt.Errorf("missing k8s\\0 prefix")
+	}
+	var unk runtime.Unknown
+	if err := unk.Unmarshal(envelope[4:]); err != nil {
+		return nil, err
+	}
+	unk.TypeMeta.APIVersion = ""
+	body, err := unk.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte("k8s\x00"), body...), nil
+}
+
 func patchLenDelimField(msg []byte, wantField uint64, patch func([]byte) ([]byte, error)) ([]byte, error) {
 	var out []byte
 	i := 0
@@ -198,7 +253,7 @@ func main() {
 	}
 
 	// 1. v1 DeviceClass with big-integer (18446744073709551617) and 130-deep opaque parameters.
-	write("deviceclass_v1.pb", &resourcev1.DeviceClass{
+	dcBytes := write("deviceclass_v1.pb", &resourcev1.DeviceClass{
 		TypeMeta: metav1.TypeMeta{APIVersion: "resource.k8s.io/v1", Kind: "DeviceClass"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              "gpu.example.com",
@@ -393,7 +448,8 @@ func main() {
 		},
 	})
 
-	// 6. Historical unknown tag 13 (`nodeAllocatableResourceMappings`) on a v1 ResourceSlice.
+	// 6. Historical unknown tag 13 (`nodeAllocatableResourceMappings`) on a v1 ResourceSlice,
+	//    plus extra tag 7 on RawExtension wrapper and empty-version envelope on v1 DeviceClass.
 	tag13Slice, err := spliceTag13IntoFirstDevice(sliceBytes)
 	if err != nil {
 		panic(err)
@@ -402,6 +458,24 @@ func main() {
 		panic(err)
 	}
 	fmt.Printf("wrote resourceslice_v1_unknown_tag13.pb (%d bytes)\n", len(tag13Slice))
+
+	rawExtTag7, err := spliceTag7IntoFirstRawExt(dcBytes)
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "deviceclass_v1_rawext_wrapper_tag7.pb"), rawExtTag7, 0o644); err != nil {
+		panic(err)
+	}
+	fmt.Printf("wrote deviceclass_v1_rawext_wrapper_tag7.pb (%d bytes)\n", len(rawExtTag7))
+
+	emptyVer, err := clearEnvelopeVersion(dcBytes)
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "deviceclass_v1_empty_version.pb"), emptyVer, 0o644); err != nil {
+		panic(err)
+	}
+	fmt.Printf("wrote deviceclass_v1_empty_version.pb (%d bytes)\n", len(emptyVer))
 
 	// 7-9. Beta / alpha envelopes (one per non-v1 version) — all must fail closed with exit 6.
 	write("resourceclaim_v1beta1.pb", &resourcev1beta1.ResourceClaim{

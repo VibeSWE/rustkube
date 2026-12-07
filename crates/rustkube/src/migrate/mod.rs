@@ -227,6 +227,22 @@ pub fn import(
         encoded,
         written: None,
     };
+    let mandatory = outcome
+        .plan
+        .report
+        .rejects
+        .iter()
+        .filter(|r| r.mandatory)
+        .count();
+    if mandatory > 0 {
+        let e = Error::new(
+            ErrorKind::Rejected,
+            format!(
+                "{mandatory} mandatory data-integrity reject(s) cannot be overridden by --skip-rejects; nothing was written"
+            ),
+        );
+        return Err((e, Some(Box::new(outcome))));
+    }
     if !outcome.plan.report.rejects.is_empty() && !opts.skip_rejects {
         let n = outcome.plan.report.rejects.len();
         let e = Error::new(
@@ -324,12 +340,14 @@ fn options(p: &Parsed) -> Result<(Options, PathBuf), String> {
     Ok((opts, data_dir))
 }
 
-fn items_json(items: &[plan::Item]) -> String {
+fn items_json(items: &[plan::Item], include_mandatory: bool) -> String {
     json::array(items.iter().map(|i| {
-        Obj::new()
-            .str("key", &i.key)
-            .str("reason", &i.reason)
-            .finish()
+        let obj = Obj::new().str("key", &i.key).str("reason", &i.reason);
+        if include_mandatory {
+            obj.bool("mandatory", i.mandatory).finish()
+        } else {
+            obj.finish()
+        }
     }))
 }
 
@@ -401,8 +419,8 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
             "notes",
             &json::array(o.notes.iter().map(|c| json::string(c))),
         )
-        .raw("skipped_keys", &items_json(&r.skipped))
-        .raw("rejects", &items_json(&r.rejects))
+        .raw("skipped_keys", &items_json(&r.skipped, false))
+        .raw("rejects", &items_json(&r.rejects, true))
         .finish()
 }
 
@@ -488,7 +506,11 @@ fn print_outcome(
         writeln!(out, "  skipped {}: {}", i.key, i.reason)?;
     }
     for i in &r.rejects {
-        writeln!(out, "  REJECTED {}: {}", i.key, i.reason)?;
+        if i.mandatory {
+            writeln!(out, "  REJECTED [mandatory] {}: {}", i.key, i.reason)?;
+        } else {
+            writeln!(out, "  REJECTED {}: {}", i.key, i.reason)?;
+        }
     }
     Ok(())
 }

@@ -105,6 +105,11 @@ pub struct Item {
     pub key: String,
     /// Why.
     pub reason: String,
+    /// When `true`, this reject is a mandatory data-integrity failure (such as
+    /// a non-v1 DRA envelope, strict unknown DRA tag/field, missing DRA
+    /// `apiVersion`, or corrupt built-in/CRD object) that `--skip-rejects`
+    /// cannot override.
+    pub mandatory: bool,
 }
 
 /// What the planner did, per category.
@@ -169,8 +174,13 @@ fn storage_opts() -> DecodeOptions {
 }
 
 /// Why `key` is not portable, if it is not.
+///
+/// Only genuinely regenerable keys are listed here; CRD lookup runs before
+/// `static_skip`, so a CRD-owned key (e.g. `widgets.events.k8s.io`) is never
+/// skipped, and `APIService` objects are inspected individually (skipping only
+/// local `spec.service == null` registrations while preserving remote ones).
 fn static_skip(key: &str) -> Option<&'static str> {
-    const RULES: [(&str, &str); 6] = [
+    const RULES: [(&str, &str); 5] = [
         (
             "/registry/rustkube.internal/",
             "server-private RustKube state (re-seeded on import)",
@@ -185,14 +195,13 @@ fn static_skip(key: &str) -> Option<&'static str> {
         ),
         ("/registry/events/", "Events are TTL-bound and not migrated"),
         (
-            "/registry/events.k8s.io/",
+            "/registry/events.k8s.io/events/",
             "Events are TTL-bound and not migrated",
         ),
-        (
-            "/registry/apiregistration.k8s.io/",
-            "APIService registrations are re-created by the server (re-register aggregated APIs)",
-        ),
     ];
+    if key == "compact_rev_key" {
+        return Some("kine compaction revision marker");
+    }
     if !key.starts_with("/registry/") {
         return Some("not a Kubernetes API object key (e.g. K3s bootstrap data)");
     }
@@ -334,16 +343,63 @@ fn decode_typed_with<K: ApiKind>(raw: &[u8], opts: &DecodeOptions) -> Result<(K,
 }
 
 /// Decodes a `resource.k8s.io/v1` DRA built-in value strictly:
-/// * Any non-`v1` envelope (`v1beta1`, `v1beta2`, `v1alpha3`, etc.) fails
-///   closed with an actionable rewrite message naming `key` and its version.
-/// * Any unknown protobuf tag or unknown JSON field fails closed via
+/// * Any non-`v1` envelope (`v1beta1`, `v1beta2`, `v1alpha3`, etc.) or missing
+///   `apiVersion` fails closed with an actionable diagnostic naming `key`.
+/// * Protobuf envelopes use migrate-only [`rk_wire::decode_protobuf_strict`],
+///   rejecting empty `apiVersion`/`kind` and any unknown tag on
+///   `runtime.Unknown`, `TypeMeta`, `RawExtension` wrappers, or message bodies.
+/// * JSON values require explicit matching `apiVersion` and `kind` (never
+///   stamping `v1` onto a missing version) and reject unknown fields via
 ///   [`FieldValidation::Strict`].
 /// * Opaque driver `parameters` (`RawExtension`) stay raw bytes (no
 ///   `serde_json::Value` round-trip).
 fn decode_dra<K: ApiKind>(key: &str, raw: &[u8]) -> Result<Decoded, String> {
     super::dra::reject_if_non_v1(key, K::DEF.resource, raw)?;
     let opts = super::dra::strict_opts();
-    decode_typed_with::<K>(raw, &opts).map(|(_, d)| d)
+    if raw.starts_with(b"k8s\0") {
+        let obj: K = rk_wire::decode_protobuf_strict(raw, &opts)
+            .map_err(|e| format!("protobuf decode: {e}"))?;
+        let meta = obj.meta().clone();
+        return Ok(Decoded {
+            value: raw.to_vec(),
+            meta,
+            transcoded: false,
+        });
+    }
+    if raw.starts_with(b"k8s:enc:") {
+        return Err(
+            "encrypted at rest (`k8s:enc:`): decrypt the source (or migrate with its keys) first"
+                .to_owned(),
+        );
+    }
+    if raw.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err("value is neither a Kubernetes protobuf envelope nor JSON".to_owned());
+    }
+    let mut warnings = Vec::new();
+    let mut obj: K =
+        rk_wire::decode_json(raw, &opts, &mut warnings).map_err(|e| format!("JSON decode: {e}"))?;
+    let tm = obj.type_meta_mut();
+    let want = K::DEF.api_version();
+    if tm.api_version != want || tm.kind != K::DEF.kind {
+        return Err(format!(
+            "DRA key `{key}` stored as {:?} {:?}, expected `{want}` `{}`",
+            tm.api_version,
+            tm.kind,
+            K::DEF.kind
+        ));
+    }
+    obj.meta_mut().resource_version.clear();
+    let mut out = Vec::with_capacity(raw.len());
+    obj.encode_for_storage(&mut out)
+        .map_err(|e| format!("protobuf encode: {e}"))?;
+    let back: K = rk_wire::decode_protobuf_strict(&out, &opts)
+        .map_err(|e| format!("transcoded value does not decode: {e}"))?;
+    let meta = back.meta().clone();
+    Ok(Decoded {
+        value: out,
+        meta,
+        transcoded: true,
+    })
 }
 
 /// Decodes a built-in value with the served kind's own storage codec.
@@ -475,10 +531,27 @@ struct Planner {
 }
 
 impl Planner {
-    fn reject(&mut self, key: &str, reason: impl Into<String>) {
+    fn skip(&mut self, key: &str, reason: impl Into<String>) {
+        self.report.skipped.push(Item {
+            key: key.to_owned(),
+            reason: reason.into(),
+            mandatory: false,
+        });
+    }
+
+    fn reject_mandatory(&mut self, key: &str, reason: impl Into<String>) {
         self.report.rejects.push(Item {
             key: key.to_owned(),
             reason: reason.into(),
+            mandatory: true,
+        });
+    }
+
+    fn reject_skippable(&mut self, key: &str, reason: impl Into<String>) {
+        self.report.rejects.push(Item {
+            key: key.to_owned(),
+            reason: reason.into(),
+            mandatory: false,
         });
     }
 
@@ -532,6 +605,22 @@ impl Planner {
         let rest = key.get(def.prefix.len()..).unwrap_or_default();
         let (ns, name) = split_rest(rest, def.namespaced)?;
         let (c, m, v) = map_revs(kv, self.offset)?;
+        if def.id == ResourceId::ApiServices {
+            let (svc, d) = decode_typed::<APIService>(&kv.value)?;
+            check_meta(&d.meta, ns, name)?;
+            if svc.spec.service.is_none() {
+                self.skip(
+                    key,
+                    "local APIService (spec.service == null); re-created by the server",
+                );
+                return Ok(());
+            }
+            self.note_value(d.transcoded);
+            self.entries.push(entry(kv.key.clone(), d.value, c, m, v));
+            self.report.builtin_objects += 1;
+            self.count(format!("{}.{}", def.resource, def.group));
+            return Ok(());
+        }
         let d = decode_builtin(def.id, key, &kv.value)?;
         check_meta(&d.meta, ns, name)?;
         if def.id == ResourceId::Services {
@@ -638,20 +727,33 @@ impl Planner {
     }
 
     fn other(&mut self, kv: &SourceKv, key: &str) {
-        if let Some(def) = builtin_def(key, &kv.value) {
-            if let Err(e) = self.builtin(kv, key, def) {
-                self.reject(key, e);
+        // Classification order (B3): CRD lookup runs BEFORE `static_skip` so
+        // custom resources in built-in groups (e.g. `widgets.events.k8s.io`)
+        // are never discarded by skip rules.
+        if let Some(res) = self.custom(kv, key) {
+            if let Err(e) = res {
+                self.reject_skippable(key, e);
             }
             return;
         }
-        match self.custom(kv, key) {
-            Some(Ok(())) => {}
-            Some(Err(e)) => self.reject(key, e),
-            None => self.reject(
-                key,
-                "no served resource or imported CustomResourceDefinition owns this key",
-            ),
+        if let Some(reason) = static_skip(key) {
+            self.skip(key, reason);
+            return;
         }
+        if kv.lease != 0 {
+            self.skip(key, "bound to an etcd lease (TTL); not migrated");
+            return;
+        }
+        if let Some(def) = builtin_def(key, &kv.value) {
+            if let Err(e) = self.builtin(kv, key, def) {
+                self.reject_mandatory(key, e);
+            }
+            return;
+        }
+        self.reject_skippable(
+            key,
+            "no served resource or imported CustomResourceDefinition owns this key",
+        );
     }
 }
 
@@ -677,31 +779,21 @@ pub fn plan(src: &Source) -> Plan {
         },
     };
     for r in &src.rejects {
-        p.reject(&r.key, r.reason.clone());
+        p.reject_skippable(&r.key, r.reason.clone());
     }
     let mut kvs: Vec<&SourceKv> = src.kvs.iter().collect();
     kvs.sort_by(|a, b| a.key.cmp(&b.key));
     let mut rest = Vec::with_capacity(kvs.len());
     for kv in kvs {
         let Ok(key) = core::str::from_utf8(&kv.key) else {
-            p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8");
+            p.reject_mandatory(&String::from_utf8_lossy(&kv.key), "key is not UTF-8");
             continue;
         };
         if SERVER_MARKER_KEYS.contains(&kv.key.as_slice()) {
             p.markers.insert(kv.key.clone(), kv.clone());
-        } else if let Some(reason) = static_skip(key) {
-            p.report.skipped.push(Item {
-                key: key.to_owned(),
-                reason: reason.to_owned(),
-            });
-        } else if kv.lease != 0 {
-            p.report.skipped.push(Item {
-                key: key.to_owned(),
-                reason: "bound to an etcd lease (TTL); not migrated".to_owned(),
-            });
         } else if key.starts_with(rk_crd::CRD_PREFIX) {
             if let Err(e) = p.crd(kv, key) {
-                p.reject(key, e);
+                p.reject_mandatory(key, e);
             }
         } else {
             rest.push((kv, key));

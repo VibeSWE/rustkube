@@ -54,8 +54,8 @@ pub use partial::{
     encode_partial_protobuf, to_partial, to_partial_list,
 };
 pub use protobuf::{
-    Unknown, decode_protobuf, decode_protobuf_body, encode_protobuf, encode_protobuf_as,
-    encode_protobuf_body, parse_unknown,
+    Unknown, decode_protobuf, decode_protobuf_body, decode_protobuf_strict, encode_protobuf,
+    encode_protobuf_as, encode_protobuf_body, parse_unknown,
 };
 pub use scratch::ScratchBuf;
 pub use table::{
