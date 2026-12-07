@@ -3213,6 +3213,85 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(self.verdict_of(d / "release" / "report.json"), "FAIL")
         self.assertFalse((d / "report.json").exists())
 
+    def test_run_sh_uses_cargo_target_dir_over_stale_checkout_target(self) -> None:
+        """Blocker 5: when RK_SERVER_BIN is unset, run.sh must launch the newly
+        built binary from CARGO_TARGET_DIR (or cargo metadata target_directory),
+        never a stale executable left in <repo>/target/release."""
+        def setup_repo(d: Path) -> None:
+            repo = d / "repo"
+            stale_rel = repo / "target" / "release"
+            stale_rel.mkdir(parents=True)
+            for b in ("rustkube-server-single", *RT_BINS):
+                p = stale_rel / b
+                p.write_text("#!/bin/sh\necho stale\n")
+                os.chmod(p, 0o755)
+            # Shim `git` so run.sh resolves repo_root to `d / "repo"`.
+            git_shim = d / "shims" / "git"
+            git_shim.write_text(f"#!/bin/sh\nprintf '%s\\n' '{repo}'\n")
+            os.chmod(git_shim, 0o755)
+            # Shim `cargo`: `build` writes fresh executables into the active
+            # target dir; `metadata` reports a non-default target_directory.
+            meta_target = d / "meta-target"
+            cargo_shim = d / "shims" / "cargo"
+            cargo_shim.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                'if [ "${1:-}" = "metadata" ]; then\n'
+                f'  printf \'{{"target_directory":"{meta_target}"}}\\n\'\n'
+                "  exit 0\n"
+                "fi\n"
+                'if [ "${1:-}" = "build" ]; then\n'
+                f'  td="${{CARGO_TARGET_DIR:-{meta_target}}}"\n'
+                '  case "$td" in /*) ;; *) td="$PWD/$td" ;; esac\n'
+                '  mkdir -p "$td/release"\n'
+                '  for b in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do\n'
+                '    printf "#!/bin/sh\\necho fresh\\n" > "$td/release/$b"\n'
+                '    chmod 0755 "$td/release/$b"\n'
+                "  done\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"
+            )
+            os.chmod(cargo_shim, 0o755)
+
+        # 1. Absolute CARGO_TARGET_DIR overrides stale <repo>/target/release.
+        abs_td = Path(tempfile.mkdtemp(prefix="rk-np-ext-target-"))
+        self.addCleanup(shutil.rmtree, abs_td, True)
+        r, d = self.run_sh(
+            {"RK_SERVER_BIN": "", "CARGO_TARGET_DIR": str(abs_td)},
+            setup_repo,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = (d / "python3.argv").read_text().splitlines()
+        pairs = {argv[i]: argv[i + 1] for i in range(1, len(argv) - 1) if argv[i].startswith("--")}
+        self.assertEqual(pairs["--server-bin"], str(abs_td / "release" / "rustkube-server-single"))
+        self.assertEqual(pairs["--runtime-bin-dir"], str(abs_td / "release"))
+
+        # 2. Relative CARGO_TARGET_DIR resolves relative to repo_root (where cargo build runs).
+        r, d = self.run_sh(
+            {"RK_SERVER_BIN": "", "CARGO_TARGET_DIR": "rel-target"},
+            setup_repo,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = (d / "python3.argv").read_text().splitlines()
+        pairs = {argv[i]: argv[i + 1] for i in range(1, len(argv) - 1) if argv[i].startswith("--")}
+        self.assertEqual(
+            pairs["--server-bin"],
+            str(d / "repo" / "rel-target" / "release" / "rustkube-server-single"),
+        )
+        self.assertEqual(pairs["--runtime-bin-dir"], str(d / "repo" / "rel-target" / "release"))
+
+        # 3. Unset CARGO_TARGET_DIR with cargo metadata target_directory (e.g. .cargo/config.toml).
+        r, d = self.run_sh({"RK_SERVER_BIN": ""}, setup_repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = (d / "python3.argv").read_text().splitlines()
+        pairs = {argv[i]: argv[i + 1] for i in range(1, len(argv) - 1) if argv[i].startswith("--")}
+        self.assertEqual(
+            pairs["--server-bin"],
+            str(d / "meta-target" / "release" / "rustkube-server-single"),
+        )
+        self.assertEqual(pairs["--runtime-bin-dir"], str(d / "meta-target" / "release"))
+
     def test_relative_paths_follow_symlinks_before_dotdot(self) -> None:
         """R6 P1 (Astra's repro): `os.path.abspath` collapsed `current/..`
         to `.`; with `current -> release/bin` the gate must write the FAIL of
