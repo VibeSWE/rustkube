@@ -327,7 +327,7 @@
   title: Phase 0 spikes complete
   phase: 0
   track: ops
-  status: todo
+  status: done
   depends_on:
   - spike-nvme-wal
   - spike-raft-lib
@@ -347,8 +347,7 @@
   - fable
   - neon
   - astra
-  notes: Deliberately NOT a dependency of Phase 1 crates; each crate depends only on the spike it needs so the apigen and runtime work start as
-    soon as their own spike lands.
+  notes: 'Deliberately NOT a dependency of Phase 1 crates; each crate depends only on the spike it needs so the apigen and runtime work start as soon as their own spike lands. Done 2026-12-07: all 6 depends_on done (spike-nvme-wal b740888, spike-raft-lib e534d5f, spike-apigen-wire, spike-runtime-3proc 801ec2b, spike-tailscale-hybrid-proxy 000c0f3, workspace-ci-guardrails); all 5 Phase-0 spikes have measured go/no-go results in graph.yaml (zero in unknown) and docs/architecture/decisions.md is frozen by cargo xtask doc-lint.'
 - id: ops-upstream-suite-baselines
   kind: ops
   title: Upstream linearizability suites baselined on stock Kubernetes
@@ -1854,7 +1853,7 @@
   dogfood: homelab-test-node
   proposed_by:
   - fable
-  notes: Extra milestone carrying the roadmap's Phase 1 memory exit gate.
+  notes: 'Extra milestone carrying the roadmap''s Phase 1 memory exit gate. 48h soak started 2026-12-07T22:54Z (keep todo until 2026-12-09T22:54Z) on release 6684ec6f (rustkube-server-single sha256: 09fc8a5f..., --single-node --no-local-csi --spawn-runtime --proxy-mode nftables --wal-fdatasync, 10 real workload pods + ClusterIP verified). Measured baseline: idle RSS 50.78 MiB (<= 90 MiB), incremental RAM per pod +0.334 MiB/pod (< 1 MiB/pod over +20 cached pods).'
 - id: rk-api-groups-rest
   kind: crate
   title: Remaining API groups (batch, autoscaling, policy, networking, storage, apiextensions, admissionregistration, resource, ...)
@@ -2298,7 +2297,7 @@
   - fable
   - neon
   - astra
-  notes: 'HA correctness is proven by its own gates plus 24 h of shadow; verified full backups (tested via ops-k3s-restore-drill) protect homelab data before cutover.'
+  notes: 'HA correctness is proven by its own gates plus 24 h of shadow; verified full backups (tested via ops-k3s-restore-drill) protect homelab data before cutover. Harness PASS at 6684ec6f (tools/three-node-ha/run.sh: 25s, 914 API / 106 kubectl ops, 0 failed, SIGKILL failover 2.691s, rejoin 0.404s) and cross-commit rolling upgrade 58aa88ae -> 6684ec6f PASS (25s, 912 API / 106 kubectl ops, 0 failed, failover 2.612s, rejoin 0.403s); keep todo pending 24h 3-voter shadow soak.'
 - id: rk-controllers-workloads
   kind: crate
   title: StatefulSet, DaemonSet, Job, Disruption (PDB), NodeLifecycle controllers
