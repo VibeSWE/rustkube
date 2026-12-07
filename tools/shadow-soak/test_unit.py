@@ -6802,8 +6802,9 @@ class R7UnitNameRuleTests(WatchdogHelpers):
 # Astra R8 P1 blockers (shadow soak #3)
 # ---------------------------------------------------------------------------
 
-#: The merged ``rustkube-server-ha`` commit whose USAGE the fixture copies.
-HA_CLI_COMMIT = "07d55e46"
+#: The merged ``rustkube-server-ha`` CLI as of the latest wave5-batch ``cli.rs`` USAGE change
+#: (rebased R10): the commit whose USAGE the fixture copies.
+HA_CLI_COMMIT = "ea993274"
 USAGE_OPEN = 'pub const USAGE: &str = "\\\n'
 
 
@@ -6829,7 +6830,7 @@ class R8HaUsageFixtureTests(unittest.TestCase):
     def test_fixture_is_byte_identical_to_the_merged_ha_usage(self) -> None:
         usage = usage_from_cli_rs(self.shipped_cli_rs())
         self.assertIn("--ha-cluster", usage)
-        self.assertEqual(len(usage.splitlines()), 137)
+        self.assertEqual(len(usage.splitlines()), 165)
         self.assertEqual(SERVER_HELP, usage)
         self.assertEqual(set(ss.VOTER_REQUIRED_SERVER_FLAGS) - ss.parse_usage_flags(usage), set())
 
