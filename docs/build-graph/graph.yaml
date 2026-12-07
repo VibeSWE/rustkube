@@ -2017,8 +2017,7 @@
   title: API Priority and Fairness
   phase: 2
   track: '04'
-  status: todo
-  reopened: "Reopened 2026-12-05 under the shipped-server definition of done (release rustkube-server-single at bbdcad8 on top of 381ebd1): flowcontrol.apiserver.k8s.io/v1 is not in discovery."
+  status: done
   depends_on:
   - rk-apiserver-core
   - rk-api-groups-rest
@@ -2034,6 +2033,8 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-07: release verification at bb6af61b (rustkube-server-single sha256 4fb4012a) PASS — tools/apf/run.sh 1/1 in 28s with pinned kubectl v1.37.3 (flowcontrol.apiserver.k8s.io/v1 discovery, 11 FlowSchemas + 8 PriorityLevelConfigurations exact v1.37.3 specs, X-Kubernetes-PF-* headers matching stored UIDs, bootstrap ensurer & edit semantics, non-starvation 36 raw + 14 kubectl leader-election 2xx max 0.519s while apf-gate-tiny shed 173/1412 and catch-all served 1358). Log: /var/tmp/rk-logs/gboat-gates-bb6af61b-20261207-000730.log."
 - id: rk-crypto-kms
   kind: crate
   title: Secrets encryption at rest (AEAD, KMS v2 envelope)
@@ -2908,8 +2909,7 @@
   title: DefaultPreemption (PDB-aware) and DRA
   phase: 3
   track: '05'
-  status: todo
-  reopened: "Held 2026-12-06 on served-surface gate: tools/served-surface/surface.json assigns resource.k8s.io/v1/* to rk-scheduler-preemption-dra, and resource.k8s.io/v1/devicetaintrules{,/status} (KEP-5055) are not yet served."
+  status: done
   depends_on:
   - rk-scheduler-core
   - rk-controllers-storage
@@ -2928,6 +2928,7 @@
   evidence:
   - "2026-12-06: landed on t3/wave5-batch at 0d4adec3 (rebased R12 a0a4784b, Astra R12 APPROVED; 9 crates + --features cri + MSRV 1.85.0 + rk-cel 127 + rk-scheduler 205 + rk-controller-manager 27 + rk-apiserver 35 + server-single 11 DRA/preemption/HA tests green)."
   - "2026-12-06: release verification at d65b71df PASS in 3s with pinned kubectl v1.37.3 — resource.k8s.io/v1 discovery (4 kinds), CEL structured-parameter DRA allocation (DeviceClass + ResourceSlice + ResourceClaimTemplate -> gpu-0, claimStatuses=1), PDB-aware preemption (expendable victim evicted, minAvailable=1 protected victim preserved, nominatedNodeName set), clean SIGTERM exit 0."
+  - "2026-12-07: release verification at bb6af61b (rustkube-server-single sha256 4fb4012a) PASS — PYTHONOPTIMIZE=1 tools/dra-device-taints/run.sh 5/5 (discovery, crud-status-validation, no-schedule-allocation, no-execute-eviction, deletecollection) in 19s with pinned kubectl v1.37.3; resource.k8s.io/v1/devicetaintrules served (served-surface missing=0 for resource.k8s.io/v1/*). Log: /var/tmp/rk-logs/gboat-gates-bb6af61b-20261207-000730.log."
 - id: rk-kubelet-advanced
   kind: crate
   title: Ephemeral containers, native sidecars, in-place resize, eviction, userns, ComposeFS
