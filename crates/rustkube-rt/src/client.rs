@@ -1423,6 +1423,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn mixed_version_client_falls_back_to_v1_list_sandboxes_and_snapshot() {
         let dir =
             std::env::temp_dir().join(format!("rk-rt-client-v1-compat-{}", std::process::id()));
