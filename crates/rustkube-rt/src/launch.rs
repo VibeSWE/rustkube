@@ -2876,13 +2876,75 @@ fn verify_volume_flags(fd: &OwnedFd, read_only: bool) -> io::Result<()> {
     check_volume_flags(rustix::fs::fstatvfs(fd)?.f_flag, read_only)
 }
 
-/// Either a plain detached tree (`rk_mount::DetachedTree`) or an idmapped
-/// detached tree (`open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)` +
+/// Detached `open_tree(OPEN_TREE_CLONE)` mount tree waiting to be attached
+/// inside the container's mount namespace.
+///
+/// Propagation is never changed while detached (Linux >= 6.16 rejects
+/// `mount(MS_PRIVATE|MS_SLAVE|MS_SHARED)` on an unattached tree with
+/// `EINVAL`); instead [`Self::attach`] `move_mount`s beneath an already
+/// private container target (checked by [`check_attach_parent`]) and applies
+/// recursive propagation immediately after attaching.
+#[derive(Debug)]
+struct DetachedTreeFd(OwnedFd);
+
+impl DetachedTreeFd {
+    fn clone_recursive(source: BorrowedFd<'_>) -> io::Result<Self> {
+        use rustix::mount::OpenTreeFlags;
+        let fd = rustix::mount::open_tree(
+            source,
+            "",
+            OpenTreeFlags::AT_EMPTY_PATH
+                | OpenTreeFlags::OPEN_TREE_CLONE
+                | OpenTreeFlags::OPEN_TREE_CLOEXEC
+                | OpenTreeFlags::AT_RECURSIVE,
+        )
+        .map_err(|e| {
+            io::Error::new(
+                io::Error::from(e).kind(),
+                format!("bind mount (open_tree): {e}"),
+            )
+        })?;
+        Ok(Self(fd))
+    }
+
+    fn attach(
+        self,
+        target: &OwnedFd,
+        propagation: rk_mount::Propagation,
+    ) -> io::Result<(OwnedFd, u64)> {
+        use rustix::mount::MoveMountFlags;
+        step(
+            "move_mount volume",
+            rustix::mount::move_mount(
+                self.0.as_fd(),
+                "",
+                target.as_fd(),
+                "",
+                MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+            ),
+        )?;
+        if let Err(e) = rustix::mount::mount_change(
+            proc_fd_path(self.0.as_fd()),
+            propagation_flags(propagation),
+        ) {
+            let _ = rustix::mount::unmount(proc_fd_path(self.0.as_fd()), UnmountFlags::DETACH);
+            return Err(io::Error::new(
+                io::Error::from(e).kind(),
+                format!("set attached bind propagation ({propagation:?}): {e}"),
+            ));
+        }
+        let mount_id = rk_mount::mount_id(&self.0).map_err(rk_err("mount id"))?;
+        Ok((self.0, mount_id))
+    }
+}
+
+/// Either a plain detached tree or an idmapped detached tree
+/// (`open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)` +
 /// `mount_setattr(MOUNT_ATTR_IDMAP)`).
 #[derive(Debug)]
 enum StagedTree {
-    Plain(rk_mount::DetachedTree),
-    Idmapped(OwnedFd),
+    Plain(DetachedTreeFd),
+    Idmapped(DetachedTreeFd),
 }
 
 /// A bind mount source opened beneath [`PinnedVolumeRoot`] and cloned
@@ -2906,18 +2968,18 @@ struct StagedMount {
     source: PeerTags,
 }
 
-/// Clones `source` into a detached mount with the recursive `propagation`
-/// (`rprivate` for the rootfs and `None` volumes, `rslave` for a
-/// `HostToContainer` volume) and installs `MOUNT_ATTR_IDMAP`
+/// Clones `source` into a detached mount and installs `MOUNT_ATTR_IDMAP`
 /// (+ `extra_attr_set`) targeting `userns_fd` before it is ever attached.
-/// When `recursive` is true (container rootfs), submounts are cloned and
-/// idmapped recursively (`AT_RECURSIVE`), matching `mount_bind_recursive`.
+/// When `recursive` is true (container rootfs and volume binds), submounts are
+/// cloned and idmapped recursively (`AT_RECURSIVE`), matching
+/// `mount_bind_recursive`. Propagation is set immediately *after* `move_mount`
+/// inside the container's already-`rprivate` mount namespace so Linux >= 6.16
+/// never sees a detached propagation change (`EINVAL`).
 fn clone_idmapped_tree(
     source: BorrowedFd<'_>,
     userns_fd: BorrowedFd<'_>,
     extra_attr_set: u64,
     recursive: bool,
-    propagation: rk_mount::Propagation,
     what: &str,
 ) -> io::Result<OwnedFd> {
     use rustix::mount::OpenTreeFlags;
@@ -2933,13 +2995,6 @@ fn clone_idmapped_tree(
             format!("{what}: open_tree(OPEN_TREE_CLONE): {e}"),
         )
     })?;
-    rustix::mount::mount_change(proc_fd_path(tree.as_fd()), propagation_flags(propagation))
-        .map_err(|e| {
-            io::Error::new(
-                io::Error::from(e).kind(),
-                format!("{what}: set detached tree propagation ({propagation:?}): {e}"),
-            )
-        })?;
     let idmap_res = if recursive {
         sys::mount_setattr_idmap_recursive(tree.as_fd(), userns_fd, extra_attr_set)
     } else {
@@ -3056,7 +3111,6 @@ fn prepare_bind_mounts(
         let is_dir =
             FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) == FileType::Directory;
         let source = bind_source_tags(m, fd.as_fd(), host_mountinfo.as_deref())?;
-        let propagation = m.propagation.propagation();
         let tree = match userns_fd {
             Some(ufd) => {
                 let mut attrs = sys::MOUNT_ATTR_NODEV | sys::MOUNT_ATTR_NOSUID;
@@ -3068,22 +3122,15 @@ fn prepare_bind_mounts(
                     m.source_root.display(),
                     m.container_path.display()
                 );
-                StagedTree::Idmapped(clone_idmapped_tree(
+                StagedTree::Idmapped(DetachedTreeFd(clone_idmapped_tree(
                     fd.as_fd(),
                     ufd,
                     attrs,
                     true,
-                    propagation,
                     &what,
-                )?)
+                )?))
             }
-            None => {
-                let tree =
-                    rk_mount::clone_tree(&fd, true).map_err(rk_err("bind mount (open_tree)"))?;
-                tree.set_propagation(propagation)
-                    .map_err(rk_err("bind mount (propagation on detached tree)"))?;
-                StagedTree::Plain(tree)
-            }
+            None => StagedTree::Plain(DetachedTreeFd::clone_recursive(fd.as_fd())?),
         };
         staged.push(Some(StagedMount {
             tree,
@@ -3222,40 +3269,13 @@ fn apply_bind_mounts(
         check_attach_parent(m, target.as_fd(), mi)?;
         let propagation = m.propagation.propagation();
         let (fd, mount_id) = match src.tree {
-            StagedTree::Plain(tree) => {
-                // `ro` is applied per mount by `harden_volume_tree` (a recursive
-                // clone cannot be attached read-only without `mount_setattr`).
-                let attached = tree
-                    .attach(
-                        &target,
-                        &pod_volume_attrs(false).with_propagation(propagation),
-                    )
-                    .map_err(rk_err("bind mount (set propagation + move_mount)"))?;
-                let mount_id = rk_mount::mount_id(attached.root()).map_err(rk_err("mount id"))?;
-                (attached.into_fd(), mount_id)
-            }
-            StagedTree::Idmapped(tree) => {
-                use rustix::mount::MoveMountFlags;
-                step(
-                    "set idmapped bind propagation",
-                    rustix::mount::mount_change(
-                        proc_fd_path(tree.as_fd()),
-                        propagation_flags(propagation),
-                    ),
-                )?;
-                step(
-                    "move_mount idmapped volume",
-                    rustix::mount::move_mount(
-                        tree.as_fd(),
-                        "",
-                        target.as_fd(),
-                        "",
-                        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH
-                            | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
-                    ),
-                )?;
-                let mount_id = rk_mount::mount_id(&tree).map_err(rk_err("mount id"))?;
-                (tree, mount_id)
+            StagedTree::Plain(tree) | StagedTree::Idmapped(tree) => {
+                // Attach inside the container's already-`rprivate` mount
+                // namespace first, then apply recursive propagation (Linux >=
+                // 6.16 rejects propagation changes on detached fds with
+                // `EINVAL`); `ro`/`nodev`/`nosuid` are applied per mount by
+                // `harden_volume_tree`.
+                tree.attach(&target, propagation)?
             }
         };
         let tree_ids = harden_volume_tree(fd.as_fd(), mount_id, mi, m.read_only, harden_kernel_fs)?;
@@ -4024,6 +4044,13 @@ fn setup_rootfs(
                 MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
             ),
         )?;
+        step(
+            "make idmapped rootfs private",
+            rustix::mount::mount_change(
+                proc_fd_path(tree.as_fd()),
+                MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+            ),
+        )?;
     } else {
         step(
             "bind rootfs",
@@ -4208,7 +4235,6 @@ fn build_mounts(
                     ufd,
                     sys::MOUNT_ATTR_NODEV,
                     true,
-                    rk_mount::Propagation::RPrivate,
                     &what,
                 )?)
             }
@@ -8078,6 +8104,229 @@ mod tests {
         for &(fstype, expect_ro) in table {
             assert_fstype_hardening_matches_verifiers(fstype, expect_ro);
         }
+    }
+
+    /// Astra R2 #1 regression guard: no bind-mount or idmapped-rootfs helper in
+    /// `launch.rs` changes propagation on a detached `open_tree(OPEN_TREE_CLONE)`
+    /// fd (Linux >= 6.16 rejects that with `EINVAL`). Propagation is applied
+    /// only AFTER `move_mount` attaches the tree inside the already-private
+    /// container mount namespace.
+    #[test]
+    fn detached_bind_clones_never_change_propagation_before_attach() {
+        let src = include_str!("launch.rs");
+        for sig in ["fn clone_idmapped_tree(", "fn prepare_bind_mounts("] {
+            let body = fn_body(src, sig);
+            assert!(
+                !body.contains("set_propagation(") && !body.contains("mount_change("),
+                "{sig} must not change propagation on a detached open_tree clone:\n{body}"
+            );
+        }
+        let apply = fn_body(src, "fn apply_bind_mounts(");
+        assert!(
+            !apply.contains("pod_volume_attrs("),
+            "apply_bind_mounts must not delegate to rk_mount::DetachedTree::attach (sets propagation on detached fd)"
+        );
+        assert!(
+            !apply.contains("set_propagation("),
+            "apply_bind_mounts must not call set_propagation on a detached fd"
+        );
+        let detached_impl = fn_body(src, "impl DetachedTreeFd {");
+        let mv = detached_impl
+            .find("rustix::mount::move_mount(")
+            .expect("DetachedTreeFd::attach must call move_mount");
+        let prop = detached_impl
+            .find("rustix::mount::mount_change(")
+            .expect("DetachedTreeFd::attach must set propagation after attach");
+        assert!(
+            mv < prop,
+            "DetachedTreeFd::attach must call move_mount before mount_change"
+        );
+        let rootfs = fn_body(src, "fn setup_rootfs(");
+        let rootfs_mv = rootfs
+            .find("attach idmapped rootfs")
+            .expect("setup_rootfs attaches idmapped rootfs");
+        let rootfs_prop = rootfs
+            .find("make idmapped rootfs private")
+            .expect("setup_rootfs privatizes idmapped rootfs after move_mount");
+        assert!(
+            rootfs_mv < rootfs_prop,
+            "setup_rootfs must call move_mount before mount_change on idmapped rootfs"
+        );
+    }
+
+    fn memory_emptydir_propagation_inner() {
+        use rk_mount::MountPropagation as P;
+        struct Detach(PathBuf, bool);
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
+                    return;
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut base = Detach(scratch("mem-emptydir-prop"), false);
+        rustix::mount::mount("tmpfs", &base.0, "tmpfs", MountFlags::empty(), None).unwrap();
+        base.1 = true;
+        rustix::mount::mount_change(
+            &base.0,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .unwrap();
+
+        // Shared host-side volume root containing a memory-backed emptyDir (`tmpfs`).
+        let vroot = base.0.join("pods");
+        std::fs::create_dir_all(&vroot).unwrap();
+        rustix::mount::mount_bind(&vroot, &vroot).unwrap();
+        rustix::mount::mount_change(&vroot, MountPropagationFlags::SHARED).unwrap();
+        let mem_vol = vroot.join("u1/volumes/empty-dir/mem");
+        std::fs::create_dir_all(&mem_vol).unwrap();
+        rustix::mount::mount("tmpfs", &mem_vol, "tmpfs", MountFlags::empty(), None).unwrap();
+        rustix::mount::mount_change(&mem_vol, MountPropagationFlags::SHARED).unwrap();
+
+        let rootfs = base.0.join("rootfs");
+        std::fs::create_dir_all(rootfs.join("mem-none")).unwrap();
+        std::fs::create_dir_all(rootfs.join("mem-h2c")).unwrap();
+
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+        let mounts = [
+            LaunchMount {
+                container_path: PathBuf::from("/mem-none"),
+                read_only: false,
+                propagation: P::None,
+                ..lm(&mem_vol, "")
+            },
+            LaunchMount {
+                container_path: PathBuf::from("/mem-h2c"),
+                read_only: false,
+                propagation: P::HostToContainer,
+                ..lm(&mem_vol, "")
+            },
+        ];
+        let mi = open_trusted_mountinfo().unwrap();
+        let info = read_trusted_mountinfo(&mi).unwrap();
+        let src_fd = rustix::fs::open(&mem_vol, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        let src = source_peer_tags(src_fd.as_fd(), &info).unwrap();
+        let group = src.shared.expect("memory emptyDir source is shared");
+
+        let mut staged = prepare_bind_mounts(Some(&pin), &mounts, None, &[]).unwrap();
+        let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        let applied = apply_bind_mounts(
+            rootfd.as_fd(),
+            &mounts,
+            &mut staged,
+            None,
+            &mi,
+            should_harden_volume_kernel_fs(false),
+        )
+        .expect("memory emptyDir binds must attach cleanly on Linux >= 6.16");
+        assert_eq!(applied.len(), 2);
+
+        // Both binds are writable and backed by the memory emptyDir.
+        std::fs::write(rootfs.join("mem-none/from-none"), b"ok-none")
+            .expect("mem-none must be writable");
+        std::fs::write(rootfs.join("mem-h2c/from-h2c"), b"ok-h2c")
+            .expect("mem-h2c must be writable");
+        assert_eq!(
+            std::fs::read(mem_vol.join("from-none")).unwrap(),
+            b"ok-none"
+        );
+        assert_eq!(std::fs::read(mem_vol.join("from-h2c")).unwrap(), b"ok-h2c");
+
+        // Requested propagation is enforced on the attached mounts.
+        let info = read_trusted_mountinfo(&mi).unwrap();
+        let tags_of = |dst: &str| {
+            let i = mounts
+                .iter()
+                .position(|m| m.container_path == Path::new(dst))
+                .unwrap();
+            let a = applied.iter().find(|a| a.index == i).unwrap();
+            mount_peer_tags(&info, a.mount_id).unwrap()
+        };
+        assert_eq!(tags_of("/mem-none"), PeerTags::default());
+        assert_eq!(
+            tags_of("/mem-h2c"),
+            PeerTags {
+                shared: None,
+                master: Some(group),
+            }
+        );
+
+        // Host -> container propagation reaches `/mem-h2c` only, never `/mem-none`.
+        let sub = mem_vol.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        rustix::mount::mount("tmpfs", &sub, "tmpfs", MountFlags::empty(), None).unwrap();
+        std::fs::write(sub.join("m"), b"1").unwrap();
+        assert!(rootfs.join("mem-h2c/sub/m").is_file());
+        assert!(!rootfs.join("mem-none/sub/m").exists());
+    }
+
+    /// Astra R2 #1 (real kernel): a memory-backed `emptyDir` (`tmpfs`) volume
+    /// mounts writable with the requested propagation (`None` and
+    /// `HostToContainer`) without changing propagation on a detached clone
+    /// (which Linux >= 6.16 rejects with `EINVAL`). Fails (never skips) under
+    /// `RK_REQUIRE_USERNS=1`.
+    #[test]
+    fn memory_emptydir_volume_mounts_writable_with_requested_propagation() {
+        use std::process::{Command, Stdio};
+        const INNER: &str = "RK_RT_TEST_MEM_EMPTYDIR_PROP_INNER";
+        const NAME: &str =
+            "launch::tests::memory_emptydir_volume_mounts_writable_with_requested_propagation";
+        if std::env::var_os(INNER).is_some() {
+            memory_emptydir_propagation_inner();
+            return;
+        }
+        let unshare_flag = if rustix::process::geteuid().is_root()
+            && Command::new("unshare")
+                .args(["-mnpf", "--mount-proc", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            Some("-mnpf")
+        } else if Command::new("unshare")
+            .args(["-Urmnpf", "--mount-proc", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            Some("-Urmnpf")
+        } else {
+            None
+        };
+        let Some(unshare_flag) = unshare_flag else {
+            assert!(
+                std::env::var_os("RK_REQUIRE_USERNS").is_none(),
+                "RK_REQUIRE_USERNS is set but `unshare -Urmnpf --mount-proc` is not permitted"
+            );
+            eprintln!(
+                "SKIP memory_emptydir_volume_mounts_writable_with_requested_propagation: \
+                 `unshare -Urmnpf --mount-proc` is not permitted here"
+            );
+            return;
+        };
+        let out = Command::new("unshare")
+            .args([unshare_flag, "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(INNER, "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "inner run failed ({}):\n{text}",
+            out.status
+        );
     }
 
     /// Audit2 P0 + R2 Blocker #1 pure unit test: `volume_mount_hardened_for`
