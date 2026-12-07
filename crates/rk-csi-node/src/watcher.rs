@@ -573,7 +573,9 @@ impl PluginWatcher {
     /// Converges tracking for `path` given its current socket inode
     /// (`replaced`: the previous socket at `path` was unlinked meanwhile).
     /// A new socket at a tracked path is handshaken while the registration
-    /// of the previous one stays committed ([`Self::add`] swaps it).
+    /// of the previous one stays committed ([`Self::add`] swaps it); so is a
+    /// socket at an untracked path the registry already holds a driver for
+    /// (a watcher restarted over an existing registry).
     async fn observe(&mut self, path: PathBuf, ino: Option<u64>, replaced: bool) {
         match (self.tracked.get(&path).map(|t| t.ino), ino) {
             (Some(old), Some(new)) if old == new && !replaced => {}
@@ -581,7 +583,10 @@ impl PluginWatcher {
                 let prior = self.tracked.remove(&path).and_then(|t| t.driver.or(t.kept));
                 self.add(path, new, prior).await;
             }
-            (None, Some(new)) => self.add(path, new, None).await,
+            (None, Some(new)) => {
+                let prior = self.registered_through(&path);
+                self.add(path, new, prior).await;
+            }
             (Some(_), None) => self.remove(&path),
             (None, None) => {}
         }
@@ -594,6 +599,15 @@ impl PluginWatcher {
         for driver in [t.driver, t.kept].into_iter().flatten() {
             self.deregister_from(driver, path);
         }
+    }
+
+    /// The registered driver announced through the socket at `path`, if any.
+    fn registered_through(&self, path: &Path) -> Option<String> {
+        self.registry.names().into_iter().find(|name| {
+            self.registry
+                .get(name)
+                .is_some_and(|d| d.registration_socket == path)
+        })
     }
 
     /// Deregisters `driver` if it is still registered through `path`.

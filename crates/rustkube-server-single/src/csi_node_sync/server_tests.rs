@@ -34,7 +34,7 @@ use rk_csi_node::{
 };
 use tempfile::TempDir;
 
-use super::CsiNodeSync;
+use super::{CsiNodeSync, UninstallOutcome};
 use crate::{ServerConfig, ServerHandle, SingleNodeServer, StorageMode};
 
 const NODE: &str = "csi-sync-node";
@@ -514,10 +514,11 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
             .expect("b after the outage")
     );
     registry.deregister("a.csi.example.com", None);
-    assert!(
+    assert_eq!(
         Box::pin(sync.uninstall("a.csi.example.com"))
             .await
-            .expect("uninstall")
+            .expect("uninstall"),
+        UninstallOutcome::Done { wrote: true }
     );
     let c = csi_node(r).await.unwrap();
     let expected = set(&[
@@ -529,8 +530,14 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
     assert_eq!(names(&c), expected);
     assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
     // A registered driver is never uninstalled; the built-in never.
-    assert!(!Box::pin(sync.uninstall("b.csi.example.com")).await.unwrap());
-    assert!(!Box::pin(sync.uninstall(BUILTIN)).await.unwrap());
+    assert_eq!(
+        Box::pin(sync.uninstall("b.csi.example.com")).await.unwrap(),
+        UninstallOutcome::Registered
+    );
+    assert_eq!(
+        Box::pin(sync.uninstall(BUILTIN)).await.unwrap(),
+        UninstallOutcome::Done { wrote: false }
+    );
 
     // 7. A full pass re-applies registered drivers and removes only the
     //    drivers seen deregistering: entries of drivers that never
@@ -553,11 +560,15 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
     handle.shutdown().await.unwrap();
 }
 
-/// Astra R1 P1-2 / R2 P1-4: an invalid candidate (`nodeID` over 256 bytes)
-/// is refused before anything is written; while a candidate the hook
-/// published awaits its commit, the loop never re-applies the registry's
-/// older entry over it, and afterwards it re-applies what is registered
-/// (read under the operation lock).
+/// Astra R1 P1-2 / R2 P1-4 / R3 P1-1, P1-2, P2-1: an invalid candidate
+/// (`nodeID` over 256 bytes) is refused before anything is written; while a
+/// candidate the hook published awaits its commit, the loop never
+/// re-applies the registry's older entry over it (not even after a delayed
+/// `Registered` event of that older registration), and afterwards it
+/// re-applies what is registered (read under the operation lock). A
+/// deregistration whose event was lost (`Lagged`) is still removed; a
+/// removal deferred by a pending candidate is retried once that candidate
+/// is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_loop_never_republishes_an_older_registration() {
     let dir = TempDir::new().unwrap();
@@ -604,6 +615,20 @@ async fn the_loop_never_republishes_an_older_registration() {
         Some(want.clone()),
         "not overwritten by the older registration"
     );
+    // A delayed `Registered` event of the older registration does not end
+    // the protection of the newer, uncommitted candidate.
+    sync.observe(
+        RegistryEvent::Registered("a.csi.example.com".to_owned()),
+        &mut removals,
+    );
+    assert!(sync.inner.is_pending("a.csi.example.com"));
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert_eq!(
+        find(&csi_node(r).await.unwrap(), "a.csi.example.com"),
+        Some(want.clone()),
+        "attach limit 9 not overwritten by the older limit 3"
+    );
     // Committed: the loop sees the event and re-applies the new entry.
     registry.register_arc(Arc::clone(&a9));
     sync.observe(
@@ -617,6 +642,38 @@ async fn the_loop_never_republishes_an_older_registration() {
     assert_eq!(faults.updates(), updates, "already converged");
     let c = csi_node(r).await.unwrap();
     assert_eq!(find(&c, "a.csi.example.com"), Some(want));
+    assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
+
+    // Deregistered, but the event is lost (`Lagged`: never observed): the
+    // next pass still removes it, as a driver known registered earlier.
+    assert!(registry.deregister("a.csi.example.com", None));
+    let mut removals = BTreeSet::new();
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert!(removals.is_empty());
+    assert!(!sync.inner.known().contains("a.csi.example.com"));
+    assert!(!names(&csi_node(r).await.unwrap()).contains("a.csi.example.com"));
+
+    // A removal while a candidate of that name awaits its commit is
+    // deferred (kept for the next pass), not dropped ...
+    let d = Arc::new(registered("d.csi.example.com", "d-1", None, &[]));
+    sync.before_commit(Arc::clone(&d)).await.expect("published");
+    assert_eq!(
+        Box::pin(sync.uninstall("d.csi.example.com")).await.unwrap(),
+        UninstallOutcome::Deferred
+    );
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert_eq!(removals, set(&["d.csi.example.com"]));
+    assert!(names(&csi_node(r).await.unwrap()).contains("d.csi.example.com"));
+    // ... so once that candidate is gone without committing (its hook
+    // failed / timed out / the grace expired), the next pass removes it.
+    sync.inner.pending().remove("d.csi.example.com");
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert!(removals.is_empty());
+    let c = csi_node(r).await.unwrap();
+    assert!(!names(&c).contains("d.csi.example.com"));
     assert_eq!(find(&c, BUILTIN), Some(builtin));
 
     handle.shutdown().await.unwrap();

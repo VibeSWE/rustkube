@@ -33,10 +33,13 @@
 //! * **Convergence.** A background loop re-applies the registered drivers on
 //!   every registry change and every [`RESYNC`] (a deleted or edited
 //!   `CSINode` is healed), reading each driver from the registry inside the
-//!   operation lock (never a stale snapshot over a newer publication), and
-//!   removes drivers that deregistered. Entries of drivers that are not
-//!   registered are otherwise left alone (no start-up pruning). Failures are
-//!   logged (once per distinct error) and retried with capped backoff.
+//!   operation lock (never a stale snapshot over a newer publication, nor
+//!   over a hook-published candidate awaiting its commit), and removes
+//!   drivers that deregistered: seen through `Deregistered` events or, should
+//!   events be lost, as drivers registered earlier in this process lifetime
+//!   that are no longer in the registry. Entries of drivers never registered
+//!   in this process lifetime are left alone (no start-up pruning). Failures
+//!   are logged (once per distinct error) and retried with capped backoff.
 //! * **Least privilege.** Writes use the node's own `system:node:<node>`
 //!   identity through the in-process loopback (the only transport that takes
 //!   the caller identity from the request context, hence the only public
@@ -351,54 +354,117 @@ struct SyncInner<C> {
     /// Serializes operations: the hook's publication, the loop's
     /// re-application (which reads the registry under it) and removals.
     op: AsyncMutex<()>,
-    /// Candidates the hook published that the watcher has not committed
-    /// yet: neither removed nor overwritten by the registry's older entry
-    /// meanwhile.
-    pending: Mutex<BTreeMap<String, Instant>>,
+    /// Candidates the hook is publishing / published that the watcher has
+    /// not committed yet: neither removed nor overwritten by the registry's
+    /// older entry meanwhile.
+    pending: Mutex<BTreeMap<String, Pending>>,
+    /// External drivers seen registered during this process lifetime (never
+    /// entries found published at start-up): one that is no longer in the
+    /// registry is removed even if its `Deregistered` event was lost
+    /// (`Lagged`), and leaves this set once its removal completed.
+    known: Mutex<BTreeSet<String>>,
+}
+
+/// A candidate the hook is publishing / published.
+struct Pending {
+    /// The exact candidate (the `Arc` the watcher commits).
+    candidate: Arc<RegisteredCsiDriver>,
+    since: Instant,
 }
 
 impl<C> SyncInner<C> {
-    fn pending(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Instant>> {
+    fn pending(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Pending>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn known(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a candidate of `name` still awaits its commit. The marker is
+    /// dropped once the registry holds exactly that candidate (a
+    /// `Registered` event of an earlier registration of the same name does
+    /// not count), or after [`PENDING_GRACE`].
     fn is_pending(&self, name: &str) -> bool {
         let mut pending = self.pending();
-        pending.retain(|_, since| since.elapsed() < PENDING_GRACE);
-        pending.contains_key(name)
+        pending.retain(|_, p| p.since.elapsed() < PENDING_GRACE);
+        let Some(p) = pending.get(name) else {
+            return false;
+        };
+        let committed = self
+            .registry
+            .get(name)
+            .is_some_and(|d| Arc::ptr_eq(&d, &p.candidate));
+        if committed {
+            pending.remove(name);
+        }
+        !committed
     }
 }
 
 /// Marks a candidate pending for the duration of the hook; dropped without
-/// [`Self::keep`] (failure, timeout, cancellation) it unmarks it.
+/// [`Self::keep`] (failure, timeout, cancellation) it unmarks it (if it is
+/// still the marked candidate).
 struct PendingGuard<C> {
     inner: Arc<SyncInner<C>>,
-    name: String,
+    candidate: Arc<RegisteredCsiDriver>,
     keep: bool,
 }
 
 impl<C> PendingGuard<C> {
-    fn new(inner: &Arc<SyncInner<C>>, name: &str) -> Self {
-        inner.pending().insert(name.to_owned(), Instant::now());
+    fn new(inner: &Arc<SyncInner<C>>, candidate: &Arc<RegisteredCsiDriver>) -> Self {
+        inner.pending().insert(
+            candidate.name.clone(),
+            Pending {
+                candidate: Arc::clone(candidate),
+                since: Instant::now(),
+            },
+        );
         Self {
             inner: Arc::clone(inner),
-            name: name.to_owned(),
+            candidate: Arc::clone(candidate),
             keep: false,
         }
     }
 
-    /// Published: stays pending until the watcher commits it.
+    /// Published: stays pending until the watcher commits it, and is known
+    /// registered from now on.
     fn keep(mut self) {
         self.keep = true;
+        self.inner.known().insert(self.candidate.name.clone());
     }
 }
 
 impl<C> Drop for PendingGuard<C> {
     fn drop(&mut self) {
-        if !self.keep {
-            self.inner.pending().remove(&self.name);
+        if self.keep {
+            return;
+        }
+        let mut pending = self.inner.pending();
+        let ours = pending
+            .get(&self.candidate.name)
+            .is_some_and(|p| Arc::ptr_eq(&p.candidate, &self.candidate));
+        if ours {
+            pending.remove(&self.candidate.name);
         }
     }
+}
+
+/// What [`CsiNodeSync::uninstall`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UninstallOutcome {
+    /// Converged: no entry of the driver is published (`wrote`: this call
+    /// removed it). Built-in drivers are never removed and report
+    /// `Done { wrote: false }`.
+    Done {
+        /// Whether this call removed the entry.
+        wrote: bool,
+    },
+    /// The driver is registered (again): nothing to remove.
+    Registered,
+    /// A candidate of that name is being published / awaits its commit:
+    /// retry later (it is removed then if that candidate never commits).
+    Deferred,
 }
 
 /// Synchronizes a [`CsiPluginRegistry`] into this node's `CSINode` (see the
@@ -463,6 +529,7 @@ where
                 registry,
                 op: AsyncMutex::new(()),
                 pending: Mutex::new(BTreeMap::new()),
+                known: Mutex::new(BTreeSet::new()),
             }),
         })
     }
@@ -616,31 +683,42 @@ where
     }
 
     /// Removes an external driver that is not registered (any more) from
-    /// `CSINode`. A driver that is registered (or being published) by the
-    /// time the operation runs is left alone (`Ok(false)`).
+    /// `CSINode`. A driver that is registered by the time the operation
+    /// runs is left alone ([`UninstallOutcome::Registered`]); one whose
+    /// candidate is being published / awaits its commit is
+    /// [`UninstallOutcome::Deferred`].
     ///
     /// # Errors
     /// API failures.
-    pub async fn uninstall(&self, name: &str) -> Result<bool, SyncError> {
+    pub async fn uninstall(&self, name: &str) -> Result<UninstallOutcome, SyncError> {
         if is_builtin_driver(name) {
-            return Ok(false);
+            return Ok(UninstallOutcome::Done { wrote: false });
         }
         let _op = self.inner.op.lock().await;
-        if self.inner.registry.get(name).is_some() || self.inner.is_pending(name) {
-            return Ok(false);
+        if self.inner.registry.get(name).is_some() {
+            return Ok(UninstallOutcome::Registered);
         }
-        Box::pin(self.update_csi_node(|existing| Ok(remove_driver(existing, name)))).await
+        if self.inner.is_pending(name) {
+            return Ok(UninstallOutcome::Deferred);
+        }
+        let wrote =
+            Box::pin(self.update_csi_node(|existing| Ok(remove_driver(existing, name)))).await?;
+        Ok(UninstallOutcome::Done { wrote })
     }
 
     /// One convergence pass: re-applies every registered external driver
-    /// and removes `removals` (drivers seen deregistering). Returns the
-    /// per-driver errors; successfully removed names leave `removals`.
+    /// and removes `removals` (drivers seen deregistering) plus every driver
+    /// known registered during this process lifetime that no longer is
+    /// (covers lost `Deregistered` events). Returns the per-driver errors;
+    /// a name leaves `removals` once its removal is done (or it registered
+    /// again), and stays while deferred or failing.
     pub async fn pass(&self, removals: &mut BTreeSet<String>) -> BTreeMap<String, SyncError> {
         let mut errors = BTreeMap::new();
         for name in self.inner.registry.names() {
             if is_builtin_driver(&name) {
                 continue;
             }
+            self.inner.known().insert(name.clone());
             match Box::pin(self.reapply(&name)).await {
                 Ok(true) => log::info(
                     "csi-node-sync",
@@ -657,9 +735,21 @@ where
                 }
             }
         }
+        removals.extend(
+            self.inner
+                .known()
+                .iter()
+                .filter(|n| self.inner.registry.get(n).is_none())
+                .cloned(),
+        );
         for name in std::mem::take(removals) {
             match Box::pin(self.uninstall(&name)).await {
-                Ok(wrote) => {
+                Ok(UninstallOutcome::Registered) => {}
+                Ok(UninstallOutcome::Deferred) => {
+                    removals.insert(name);
+                }
+                Ok(UninstallOutcome::Done { wrote }) => {
+                    self.inner.known().remove(&name);
                     if wrote {
                         log::info(
                             "csi-node-sync",
@@ -703,6 +793,8 @@ where
                 () = tokio::time::sleep(wait) => {}
                 ev = events.recv() => match ev {
                     Ok(ev) => self.observe(ev, &mut removals),
+                    // Lost events: the next pass re-derives removals from
+                    // the known drivers missing from the registry.
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
@@ -716,9 +808,13 @@ where
 
     fn observe(&self, ev: RegistryEvent, removals: &mut BTreeSet<String>) {
         match ev {
-            // Committed: no longer needs the pending protection.
             RegistryEvent::Registered(name) => {
-                self.inner.pending().remove(&name);
+                if !is_builtin_driver(&name) {
+                    self.inner.known().insert(name.clone());
+                }
+                // Drops the pending marker iff the registry now holds that
+                // exact candidate (not on an earlier registration's event).
+                self.inner.is_pending(&name);
             }
             RegistryEvent::Deregistered(name) => {
                 removals.insert(name);
@@ -773,7 +869,7 @@ where
     fn before_commit(&self, candidate: Arc<RegisteredCsiDriver>) -> HookFuture {
         let sync = self.clone();
         Box::pin(async move {
-            let pending = PendingGuard::new(&sync.inner, &candidate.name);
+            let pending = PendingGuard::new(&sync.inner, &candidate);
             match Box::pin(sync.install(&candidate)).await {
                 Ok(_) => {
                     pending.keep();
