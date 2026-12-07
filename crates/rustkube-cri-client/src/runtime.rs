@@ -162,13 +162,13 @@ use crate::client::{CriClient, CriTimeouts};
 use crate::endpoint::{CriEndpoint, EndpointError, HandlerSpec};
 use crate::error::CriError;
 use crate::proto::{
-    AttachRequest, AuthConfig, Capability, Container, ContainerFilter, ContainerMetadata,
-    ContainerState, ContainerStatus, CreateContainerRequest, ExecRequest,
+    AttachRequest, AuthConfig, Capability, CgroupDriver, Container, ContainerFilter,
+    ContainerMetadata, ContainerState, ContainerStatus, CreateContainerRequest, ExecRequest,
     IdMapping as CriIdMapping, Image, ImageSpec, Int64Value, KeyValue, LinuxContainerConfig,
     LinuxContainerResources, LinuxContainerSecurityContext, LinuxPodSandboxConfig,
     LinuxSandboxSecurityContext, Mount as CriMount, MountPropagation, NamespaceMode,
     NamespaceOption, PodSandbox, PodSandboxConfig, PodSandboxFilter, PodSandboxMetadata,
-    PodSandboxState, PodSandboxStatus, PortMapping, Protocol, UserNamespace,
+    PodSandboxState, PodSandboxStatus, PortMapping, Protocol, RuntimeConfigResponse, UserNamespace,
 };
 use crate::visibility::{MountNamespaceProbe, ProcMountNamespaceProbe, StagingVisibility};
 
@@ -318,6 +318,41 @@ pub const CAPABILITY_NAMES: [&str; 41] = [
     "CAP_CHECKPOINT_RESTORE",
 ];
 
+/// `LinuxPodSandboxConfig.cgroup_parent` sent to a runtime whose CRI
+/// `RuntimeConfig` reports the **systemd** cgroup driver when
+/// [`CriRuntimeConfig::cgroup_parent`] is empty (upstream kubelet's
+/// systemd-driver pod root).
+///
+/// containerd's CRI plugin (`getCgroupsPath`, `sandbox_run_linux.go` /
+/// `container_create_linux.go`) maps a parent whose last path element ends
+/// in `.slice` to the runc systemd form `<slice>:cri-containerd:<id>`
+/// (here `kubepods.slice:cri-containerd:<id>`: runc asks systemd for a
+/// transient `cri-containerd-<id>.scope` in `kubepods.slice`, which systemd
+/// creates on demand). With an empty parent containerd keeps its default
+/// cgroupfs path `/k8s.io/<id>`, which runc's systemd driver rejects
+/// (`expected cgroupsPath to be of format "slice:prefix:name"`). One
+/// shared slice (no per-pod `kubepods-pod<uid>.slice`) needs no unit-name
+/// sanitisation of pod UIDs and leaves no empty per-pod slices behind.
+pub const SYSTEMD_DEFAULT_CGROUP_PARENT: &str = "kubepods.slice";
+
+/// Cgroup parent implied by a CRI `RuntimeConfig` answer when none is
+/// configured (upstream kubelet `getCgroupDriverFromCRI`): `systemd` →
+/// [`SYSTEMD_DEFAULT_CGROUP_PARENT`]; `cgroupfs`, or no `linux` section
+/// (the runtime states no driver) → `""` (the runtime default).
+///
+/// # Errors
+/// The raw value of an unknown cgroup driver (upstream fails closed too).
+pub fn cgroup_parent_for_runtime_config(resp: RuntimeConfigResponse) -> Result<&'static str, i32> {
+    let Some(linux) = resp.linux else {
+        return Ok("");
+    };
+    match CgroupDriver::try_from(linux.cgroup_driver) {
+        Ok(CgroupDriver::Systemd) => Ok(SYSTEMD_DEFAULT_CGROUP_PARENT),
+        Ok(CgroupDriver::Cgroupfs) => Ok(""),
+        Err(_unknown) => Err(linux.cgroup_driver),
+    }
+}
+
 /// Node-side configuration of a [`CriPodRuntime`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CriRuntimeConfig {
@@ -325,7 +360,11 @@ pub struct CriRuntimeConfig {
     /// `<log_root>/<namespace>_<name>_<uid>` (the directory the kubelet's
     /// `ContainerConfig::log_path` lives in).
     pub log_root: PathBuf,
-    /// `LinuxPodSandboxConfig.cgroup_parent` (empty = runtime default).
+    /// `LinuxPodSandboxConfig.cgroup_parent`, sent as is when non-empty.
+    /// Empty = derived once from the runtime's CRI `RuntimeConfig` cgroup
+    /// driver ([`cgroup_parent_for_runtime_config`]): systemd →
+    /// [`SYSTEMD_DEFAULT_CGROUP_PARENT`], cgroupfs / unstated /
+    /// `Unimplemented` → `""` (the runtime default).
     pub cgroup_parent: String,
     /// Call deadlines.
     pub timeouts: CriTimeouts,
@@ -972,6 +1011,10 @@ pub struct CriPodRuntime {
     /// Kubelet container id → pod UID of a removed container whose staged
     /// mounts could not be detached yet (a retried removal detaches them).
     unstage_pending: Mutex<HashMap<String, String>>,
+    /// Cgroup parent derived from the runtime's `RuntimeConfig` (only when
+    /// [`CriRuntimeConfig::cgroup_parent`] is empty); set once, on the first
+    /// definitive answer ([`Self::resolve_cgroup_parent`]).
+    detected_cgroup_parent: OnceLock<&'static str>,
 }
 
 impl CriPodRuntime {
@@ -997,6 +1040,7 @@ impl CriPodRuntime {
             ids: Mutex::new(HashMap::new()),
             pins: Mutex::new(HashMap::new()),
             unstage_pending: Mutex::new(HashMap::new()),
+            detected_cgroup_parent: OnceLock::new(),
         }
     }
 
@@ -1066,6 +1110,45 @@ impl CriPodRuntime {
     #[must_use]
     pub fn serves(&self, handler: &str) -> bool {
         handler == self.handler || (self.serves_default && handler.is_empty())
+    }
+
+    /// The `LinuxPodSandboxConfig.cgroup_parent` this backend sends: the
+    /// configured [`CriRuntimeConfig::cgroup_parent`], else the one derived
+    /// from the runtime's `RuntimeConfig` (`""` until derived).
+    #[must_use]
+    pub fn cgroup_parent(&self) -> &str {
+        if self.cfg.cgroup_parent.is_empty() {
+            self.detected_cgroup_parent.get().copied().unwrap_or("")
+        } else {
+            &self.cfg.cgroup_parent
+        }
+    }
+
+    /// Derives [`Self::cgroup_parent`] from the runtime's CRI
+    /// `RuntimeConfig` once, when none is configured. A runtime without the
+    /// RPC (`Unimplemented`) keeps the runtime default `""`; any other
+    /// failure is returned uncached, so the next sandbox / container
+    /// creation asks again instead of sending a parent the runtime may
+    /// reject.
+    ///
+    /// # Errors
+    /// The failed `RuntimeConfig` call, or an unknown cgroup driver.
+    pub async fn resolve_cgroup_parent(&self) -> Result<&str> {
+        if self.cfg.cgroup_parent.is_empty() && self.detected_cgroup_parent.get().is_none() {
+            let detected = match self.client.runtime_config().await {
+                Ok(resp) => cgroup_parent_for_runtime_config(resp).map_err(|d| {
+                    kerr(
+                        ErrorKind::Runtime,
+                        format!("the CRI runtime reported an unknown cgroup driver {d}"),
+                    )
+                })?,
+                Err(e) if e.code() == tonic::Code::Unimplemented => "",
+                Err(e) => return Err(e.into()),
+            };
+            // A concurrent resolution stored the same answer first.
+            let _raced = self.detected_cgroup_parent.set(detected).is_err();
+        }
+        Ok(self.cgroup_parent())
     }
 
     /// Fails closed for a handler this backend does not serve.
@@ -1400,7 +1483,7 @@ impl CriPodRuntime {
             labels,
             annotations,
             linux: Some(LinuxPodSandboxConfig {
-                cgroup_parent: self.cfg.cgroup_parent.clone(),
+                cgroup_parent: self.cgroup_parent().to_owned(),
                 security_context: Some(LinuxSandboxSecurityContext {
                     namespace_options: Some(pod_namespace_options(cfg)),
                     // Upstream `HasPrivilegedContainer`: containerd refuses a
@@ -2130,6 +2213,7 @@ impl CriPodRuntime {
             return Ok(());
         }
         let attempt = Box::pin(self.creation_attempt(&cfg.pod_uid)).await?;
+        Box::pin(self.resolve_cgroup_parent()).await?;
         let config = self.sandbox_config(cfg, attempt);
         let remote = self.client.endpoint().remote_handler().to_owned();
         self.client.run_pod_sandbox(config, &remote).await?;
@@ -2300,6 +2384,9 @@ impl CriPodRuntime {
         let namespaces =
             Box::pin(self.verified_namespace_options(&sb, cfg.pod_namespaces, &sandbox_cfg))
                 .await?;
+        // containerd derives the container's cgroup from the sandbox
+        // config's parent: it must match the one the sandbox ran with.
+        Box::pin(self.resolve_cgroup_parent()).await?;
         let attempt = sb.metadata.as_ref().map_or(0, |m| m.attempt);
         let sandbox_config = self.sandbox_config(&sandbox_cfg, attempt);
         let image_id = Box::pin(self.ensure_image(cfg, &sandbox_config)).await?;
@@ -2960,5 +3047,73 @@ mod tests {
         let out = exec_output(&big, b"err");
         assert_eq!(out.len(), EXEC_OUTPUT_LIMIT + 3);
         assert!(out.ends_with(b"err"));
+    }
+
+    /// CRI v1 wire format (upstream `api.proto`): `RuntimeConfigRequest {}`,
+    /// `RuntimeConfigResponse { LinuxRuntimeConfiguration linux = 1; }`,
+    /// `LinuxRuntimeConfiguration { CgroupDriver cgroup_driver = 1; }`,
+    /// `enum CgroupDriver { SYSTEMD = 0; CGROUPFS = 1; }`.
+    #[test]
+    fn runtime_config_wire_format_round_trips() {
+        use crate::proto::{LinuxRuntimeConfiguration, RuntimeConfigRequest};
+        use prost::Message;
+
+        assert_eq!(CgroupDriver::Systemd as i32, 0);
+        assert_eq!(CgroupDriver::Cgroupfs as i32, 1);
+        assert!(RuntimeConfigRequest {}.encode_to_vec().is_empty());
+
+        let resp = |d: Option<i32>| RuntimeConfigResponse {
+            linux: d.map(|cgroup_driver| LinuxRuntimeConfiguration { cgroup_driver }),
+        };
+        let cases: [(Option<i32>, &[u8]); 3] = [
+            // Field 1 (LEN) holding field 1 (VARINT) = 1.
+            (
+                Some(CgroupDriver::Cgroupfs as i32),
+                &[0x0a, 0x02, 0x08, 0x01],
+            ),
+            // SYSTEMD is the proto3 default: an empty but present `linux`.
+            (Some(CgroupDriver::Systemd as i32), &[0x0a, 0x00]),
+            // No `linux` section at all.
+            (None, &[]),
+        ];
+        for (driver, wire) in cases {
+            let msg = resp(driver);
+            assert_eq!(msg.encode_to_vec(), wire, "{driver:?}");
+            assert_eq!(
+                RuntimeConfigResponse::decode(wire).expect("decode"),
+                msg,
+                "{driver:?}"
+            );
+        }
+        // Unknown fields (a newer runtime) are skipped.
+        let newer = [0x0a, 0x04, 0x08, 0x01, 0x10, 0x05, 0x12, 0x00];
+        assert_eq!(
+            RuntimeConfigResponse::decode(newer.as_slice()).expect("decode newer"),
+            resp(Some(CgroupDriver::Cgroupfs as i32))
+        );
+    }
+
+    #[test]
+    fn cgroup_parent_follows_the_runtime_cgroup_driver() {
+        use crate::proto::LinuxRuntimeConfiguration;
+
+        let resp = |d: Option<i32>| RuntimeConfigResponse {
+            linux: d.map(|cgroup_driver| LinuxRuntimeConfiguration { cgroup_driver }),
+        };
+        assert_eq!(
+            cgroup_parent_for_runtime_config(resp(Some(0))),
+            Ok("kubepods.slice")
+        );
+        assert_eq!(cgroup_parent_for_runtime_config(resp(Some(1))), Ok(""));
+        assert_eq!(cgroup_parent_for_runtime_config(resp(None)), Ok(""));
+        assert_eq!(cgroup_parent_for_runtime_config(resp(Some(9))), Err(9));
+        // containerd `getCgroupsPath`: a parent whose base ends in `.slice`
+        // becomes `<base>:cri-containerd:<id>` (runc's systemd form).
+        assert!(
+            std::path::Path::new(SYSTEMD_DEFAULT_CGROUP_PARENT)
+                .file_name()
+                .and_then(|b| b.to_str())
+                .is_some_and(|b| b.ends_with(".slice") && !b.contains('/'))
+        );
     }
 }

@@ -381,7 +381,6 @@ impl Mock {
                         options: st.sandbox_ns.get(&sb.id).cloned(),
                     }),
                 }),
-                ..PodSandboxStatus::default()
             }),
             ..PodSandboxStatusResponse::default()
         })

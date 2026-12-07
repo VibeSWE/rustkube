@@ -37,24 +37,26 @@ use rk_kubelet::runtime::{
     VolumeHandle, container_id, fnv1a64,
 };
 use rustkube_cri_client::proto::{
-    AttachRequest, AttachResponse, AuthConfig, Container, ContainerFilter, ContainerState,
-    ContainerStatus, ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
-    CreateContainerResponse, ExecRequest, ExecResponse, ExecSyncRequest, ExecSyncResponse, Image,
-    ImageStatusRequest, ImageStatusResponse, ListContainersRequest, ListContainersResponse,
-    ListImagesRequest, ListImagesResponse, ListPodSandboxRequest, ListPodSandboxResponse,
-    NamespaceMode, PodIp, PodSandbox, PodSandboxNetworkStatus, PodSandboxState, PodSandboxStatus,
-    PodSandboxStatusRequest, PodSandboxStatusResponse, PortForwardRequest, PortForwardResponse,
-    PullImageRequest, PullImageResponse, RemoveContainerRequest, RemoveContainerResponse,
-    RemoveImageRequest, RemoveImageResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
-    RunPodSandboxRequest, RunPodSandboxResponse, RuntimeCondition, RuntimeFeatures, RuntimeHandler,
-    RuntimeHandlerFeatures, RuntimeStatus, StartContainerRequest, StartContainerResponse,
-    StatusRequest, StatusResponse, StopContainerRequest, StopContainerResponse,
-    StopPodSandboxRequest, StopPodSandboxResponse, UserNamespace, VersionRequest, VersionResponse,
-    image_service, runtime_service,
+    AttachRequest, AttachResponse, AuthConfig, CgroupDriver, Container, ContainerFilter,
+    ContainerState, ContainerStatus, ContainerStatusRequest, ContainerStatusResponse,
+    CreateContainerRequest, CreateContainerResponse, ExecRequest, ExecResponse, ExecSyncRequest,
+    ExecSyncResponse, Image, ImageStatusRequest, ImageStatusResponse, LinuxRuntimeConfiguration,
+    ListContainersRequest, ListContainersResponse, ListImagesRequest, ListImagesResponse,
+    ListPodSandboxRequest, ListPodSandboxResponse, NamespaceMode, PodIp, PodSandbox,
+    PodSandboxNetworkStatus, PodSandboxState, PodSandboxStatus, PodSandboxStatusRequest,
+    PodSandboxStatusResponse, PortForwardRequest, PortForwardResponse, PullImageRequest,
+    PullImageResponse, RemoveContainerRequest, RemoveContainerResponse, RemoveImageRequest,
+    RemoveImageResponse, RemovePodSandboxRequest, RemovePodSandboxResponse, RunPodSandboxRequest,
+    RunPodSandboxResponse, RuntimeCondition, RuntimeConfigRequest, RuntimeConfigResponse,
+    RuntimeFeatures, RuntimeHandler, RuntimeHandlerFeatures, RuntimeStatus, StartContainerRequest,
+    StartContainerResponse, StatusRequest, StatusResponse, StopContainerRequest,
+    StopContainerResponse, StopPodSandboxRequest, StopPodSandboxResponse, UserNamespace,
+    VersionRequest, VersionResponse, image_service, runtime_service,
 };
 use rustkube_cri_client::runtime::{
     ANNOTATION_PRIVILEGED, ANNOTATION_USERNS, DEFAULT_MASKED_PATHS, DEFAULT_READONLY_PATHS,
     LABEL_CONTAINER_ID, LABEL_CONTAINER_NAME, LABEL_MANAGED, LABEL_POD_UID, LABEL_RUNTIME_HANDLER,
+    SYSTEMD_DEFAULT_CGROUP_PARENT,
 };
 use rustkube_cri_client::{
     CriClient, CriEndpoint, CriPodRuntime, CriRuntimeConfig, CriTimeouts, HandlerSpec,
@@ -146,6 +148,9 @@ struct MockState {
     sandbox_ns: HashMap<String, rustkube_cri_client::proto::NamespaceOption>,
     /// A denied pull echoes the request's credential in its error.
     pull_echoes_auth: bool,
+    /// `RuntimeConfig` answer (`None` = `Unimplemented`, a runtime
+    /// predating the RPC).
+    runtime_config: Option<RuntimeConfigResponse>,
 }
 
 #[derive(Default)]
@@ -319,6 +324,12 @@ impl Mock {
             runtime_version: "1.0.0".to_owned(),
             runtime_api_version: "v1".to_owned(),
         })
+    }
+
+    fn runtime_config(&self, _r: RuntimeConfigRequest) -> Result<RuntimeConfigResponse, Status> {
+        self.st()
+            .runtime_config
+            .ok_or_else(|| Status::unimplemented("unknown method RuntimeConfig"))
     }
 
     fn run_pod_sandbox(&self, r: RunPodSandboxRequest) -> Result<RunPodSandboxResponse, Status> {
@@ -790,6 +801,9 @@ async fn route(mock: Arc<Mock>, req: http::Request<BoxBody>) -> http::Response<B
     match path.as_str() {
         runtime_service::VERSION => unary(mock, &path, Call::Sync(Mock::version), req).await,
         runtime_service::STATUS => unary(mock, &path, Call::Sync(Mock::status), req).await,
+        runtime_service::RUNTIME_CONFIG => {
+            unary(mock, &path, Call::Sync(Mock::runtime_config), req).await
+        }
         runtime_service::RUN_POD_SANDBOX => {
             unary(mock, &path, Call::Sync(Mock::run_pod_sandbox), req).await
         }
@@ -3750,4 +3764,180 @@ async fn sandbox_info_reports_status_namespace_modes() {
             .all(|s| s.host_pid.is_none() && s.host_ipc.is_none() && s.share_pid.is_none()),
         "{list:?}"
     );
+}
+
+// ============================================================================
+// Cgroup parent derived from CRI `RuntimeConfig` (systemd-cgroup containerd)
+// ============================================================================
+
+/// [`runtime_config`] with no configured cgroup parent (auto-detect).
+fn auto_cgroup_config(log_root: &Path) -> CriRuntimeConfig {
+    CriRuntimeConfig {
+        cgroup_parent: String::new(),
+        ..runtime_config(log_root)
+    }
+}
+
+fn driver(d: CgroupDriver) -> Option<RuntimeConfigResponse> {
+    Some(RuntimeConfigResponse {
+        linux: Some(LinuxRuntimeConfiguration {
+            cgroup_driver: d as i32,
+        }),
+    })
+}
+
+/// `cgroup_parent` of every `RunPodSandbox` the mock received.
+fn run_cgroup_parents(mock: &Mock) -> Vec<String> {
+    mock.st()
+        .run_requests
+        .iter()
+        .map(|r| {
+            r.config
+                .as_ref()
+                .and_then(|c| c.linux.as_ref())
+                .map(|l| l.cgroup_parent.clone())
+                .expect("linux sandbox config")
+        })
+        .collect()
+}
+
+/// Real-containerd `test-crictl` blocker: a `SystemdCgroup = true`
+/// runtime rejects the default `/k8s.io/<id>` path, so with no configured
+/// parent a systemd-driver runtime gets `kubepods.slice` for every sandbox
+/// AND in the sandbox config of `CreateContainer` (containerd derives the
+/// container's `kubepods.slice:cri-containerd:<id>` from it). The driver is
+/// asked once.
+#[tokio::test]
+async fn systemd_driver_runtime_gets_the_kubepods_slice_parent() {
+    let mut srv = MockServer::start("cg-systemd").await;
+    srv.mock.st().runtime_config = driver(CgroupDriver::Systemd);
+    let logs = TempDir::new("logs");
+    let rt =
+        CriPodRuntime::connect(srv.endpoint(), auto_cgroup_config(logs.path())).expect("connect");
+    assert_eq!(rt.cgroup_parent(), "", "not derived before first use");
+    rt.create_sandbox(&sandbox("uid-a", rt.handler()))
+        .await
+        .expect("sandbox a");
+    rt.create_sandbox(&sandbox("uid-b", rt.handler()))
+        .await
+        .expect("sandbox b");
+    assert_eq!(SYSTEMD_DEFAULT_CGROUP_PARENT, "kubepods.slice");
+    assert_eq!(
+        run_cgroup_parents(&srv.mock),
+        ["kubepods.slice", "kubepods.slice"]
+    );
+    assert_eq!(rt.cgroup_parent(), "kubepods.slice");
+    let calls = srv.mock.calls();
+    let pos = |m: &str| calls.iter().position(|c| c == m);
+    assert!(pos("RuntimeConfig") < pos("RunPodSandbox"), "{calls:?}");
+
+    rt.create_container(&container("uid-a", "app", logs.path()))
+        .await
+        .expect("create container");
+    let create = srv
+        .mock
+        .st()
+        .create_requests
+        .first()
+        .cloned()
+        .expect("create");
+    let parent = create
+        .sandbox_config
+        .and_then(|c| c.linux)
+        .map(|l| l.cgroup_parent);
+    assert_eq!(parent.as_deref(), Some("kubepods.slice"));
+    assert_eq!(srv.mock.count("RuntimeConfig"), 1, "cached: {calls:?}");
+    srv.stop().await;
+}
+
+/// A cgroupfs-driver runtime, one stating no driver (no `linux`), and one
+/// predating the RPC (`Unimplemented`) all keep the runtime default `""`
+/// — asked once, never failing the sandbox.
+#[tokio::test]
+async fn non_systemd_or_legacy_runtime_keeps_the_runtime_default_parent() {
+    let cases = [
+        ("cg-cgroupfs", driver(CgroupDriver::Cgroupfs)),
+        ("cg-nolinux", Some(RuntimeConfigResponse { linux: None })),
+        ("cg-unimpl", None),
+    ];
+    for (tag, answer) in cases {
+        let mut srv = MockServer::start(tag).await;
+        srv.mock.st().runtime_config = answer;
+        let logs = TempDir::new("logs");
+        let rt = CriPodRuntime::connect(srv.endpoint(), auto_cgroup_config(logs.path()))
+            .expect("connect");
+        rt.create_sandbox(&sandbox("uid-a", rt.handler()))
+            .await
+            .expect("sandbox a");
+        rt.create_sandbox(&sandbox("uid-b", rt.handler()))
+            .await
+            .expect("sandbox b");
+        assert_eq!(run_cgroup_parents(&srv.mock), ["", ""], "{tag}");
+        assert_eq!(rt.cgroup_parent(), "", "{tag}");
+        assert_eq!(srv.mock.count("RuntimeConfig"), 1, "{tag}: asked once");
+        srv.stop().await;
+    }
+}
+
+/// A configured parent is sent as is; `RuntimeConfig` is never asked.
+#[tokio::test]
+async fn configured_cgroup_parent_overrides_runtime_config_detection() {
+    let mut srv = MockServer::start("cg-explicit").await;
+    srv.mock.st().runtime_config = driver(CgroupDriver::Systemd);
+    let logs = TempDir::new("logs");
+    let cfg = CriRuntimeConfig {
+        cgroup_parent: "rustkube.slice".to_owned(),
+        ..runtime_config(logs.path())
+    };
+    let rt = CriPodRuntime::connect(srv.endpoint(), cfg).expect("connect");
+    assert_eq!(rt.cgroup_parent(), "rustkube.slice");
+    rt.create_sandbox(&sandbox("uid-a", rt.handler()))
+        .await
+        .expect("sandbox");
+    assert_eq!(run_cgroup_parents(&srv.mock), ["rustkube.slice"]);
+    assert_eq!(srv.mock.count("RuntimeConfig"), 0);
+    srv.stop().await;
+}
+
+/// A transient `RuntimeConfig` failure fails the sandbox creation
+/// (retryable, nothing sent) instead of caching the runtime default a
+/// systemd runtime would reject; the retry asks again. An unknown driver
+/// fails closed (upstream kubelet too).
+#[tokio::test]
+async fn runtime_config_failures_are_not_cached() {
+    let mut srv = MockServer::start("cg-transient").await;
+    srv.mock.st().runtime_config = driver(CgroupDriver::Systemd);
+    srv.mock
+        .fail("RuntimeConfig", Status::unavailable("starting up"));
+    let logs = TempDir::new("logs");
+    let rt =
+        CriPodRuntime::connect(srv.endpoint(), auto_cgroup_config(logs.path())).expect("connect");
+    let err = rt
+        .create_sandbox(&sandbox("uid-a", rt.handler()))
+        .await
+        .expect_err("transient RuntimeConfig failure");
+    assert_eq!(err.kind(), ErrorKind::Runtime, "{err}");
+    assert_eq!(srv.mock.count("RunPodSandbox"), 0);
+    assert_eq!(rt.cgroup_parent(), "", "failure not cached");
+    rt.create_sandbox(&sandbox("uid-a", rt.handler()))
+        .await
+        .expect("retried sandbox");
+    assert_eq!(run_cgroup_parents(&srv.mock), ["kubepods.slice"]);
+    assert_eq!(srv.mock.count("RuntimeConfig"), 2);
+    srv.stop().await;
+
+    let mut srv = MockServer::start("cg-unknown").await;
+    srv.mock.st().runtime_config = Some(RuntimeConfigResponse {
+        linux: Some(LinuxRuntimeConfiguration { cgroup_driver: 7 }),
+    });
+    let logs = TempDir::new("logs");
+    let rt =
+        CriPodRuntime::connect(srv.endpoint(), auto_cgroup_config(logs.path())).expect("connect");
+    let err = rt
+        .create_sandbox(&sandbox("uid-a", rt.handler()))
+        .await
+        .expect_err("unknown cgroup driver");
+    assert!(err.to_string().contains("unknown cgroup driver 7"), "{err}");
+    assert_eq!(srv.mock.count("RunPodSandbox"), 0);
+    srv.stop().await;
 }

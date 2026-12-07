@@ -34,10 +34,10 @@ use crate::proto::{
     PodSandboxStatusRequest, PodSandboxStatusResponse, PortForwardRequest, PortForwardResponse,
     PullImageRequest, PullImageResponse, RemoveContainerRequest, RemoveContainerResponse,
     RemoveImageRequest, RemoveImageResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
-    RunPodSandboxRequest, RunPodSandboxResponse, StartContainerRequest, StartContainerResponse,
-    StatusRequest, StatusResponse, StopContainerRequest, StopContainerResponse,
-    StopPodSandboxRequest, StopPodSandboxResponse, VersionRequest, VersionResponse, image_service,
-    runtime_service,
+    RunPodSandboxRequest, RunPodSandboxResponse, RuntimeConfigRequest, RuntimeConfigResponse,
+    StartContainerRequest, StartContainerResponse, StatusRequest, StatusResponse,
+    StopContainerRequest, StopContainerResponse, StopPodSandboxRequest, StopPodSandboxResponse,
+    VersionRequest, VersionResponse, image_service, runtime_service,
 };
 
 /// CRI API version this client speaks.
@@ -239,6 +239,16 @@ impl CriClient {
     /// See [`Self::unary`].
     pub async fn status(&self, verbose: bool) -> Result<StatusResponse, CriError> {
         self.call(runtime_service::STATUS, StatusRequest { verbose })
+            .await
+    }
+
+    /// `RuntimeConfig`: the runtime's global configuration (its cgroup
+    /// driver). Runtimes predating the RPC answer `Unimplemented`.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn runtime_config(&self) -> Result<RuntimeConfigResponse, CriError> {
+        self.call(runtime_service::RUNTIME_CONFIG, RuntimeConfigRequest {})
             .await
     }
 
