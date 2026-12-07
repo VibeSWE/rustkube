@@ -175,14 +175,41 @@ def _mount_points(data):
     return points
 
 
-def _mounts_at_or_below(path):
-    # mount points AT or BELOW the canonical path; unreadable mountinfo = refuse
+def _read_mount_points():
+    # every mount point of this mount namespace; unreadable mountinfo = refuse
     try:
         with open(_MOUNTINFO, "rb") as fh:
             data = fh.read()
     except OSError as exc:
         raise OSError(errno.EPERM, "cannot read %s (%s); refusing" % (_MOUNTINFO, exc))
-    return [m for m in _mount_points(data) if m == path or m.startswith(path.rstrip("/") + "/")]
+    return _mount_points(data)
+
+
+def _mounts_at_or_below(path):
+    # mount points AT or BELOW the canonical path; unreadable mountinfo = refuse
+    return [m for m in _read_mount_points() if m == path or m.startswith(path.rstrip("/") + "/")]
+
+
+def _mounts_between(home, target):
+    # mount points ON the path strictly below home and above target
+    # ($HOME/rk-shadow itself, every intermediate directory): a bind-mounted
+    # $HOME/rk-shadow puts the target AND its parent on the same foreign mount
+    home = home.rstrip("/")
+    comps = target[len(home) + 1:].split("/")[:-1]
+    between = set(home + "/" + "/".join(comps[:i + 1]) for i in range(len(comps)))
+    return [m for m in _read_mount_points() if m.rstrip("/") in between]
+
+
+def _below_home_refusal(fd, path, home_dev, home_mnt):
+    # every component below the trusted $HOME fd (rk-shadow, every
+    # intermediate, the target) must be on $HOME's OWN mount: same st_dev AND
+    # same mnt_id as the $HOME fd opened first - never just its parent's
+    if os.fstat(fd).st_dev != home_dev:
+        return "refused: %s crosses a mount boundary below $HOME (st_dev differs from $HOME); nothing deleted" % path
+    if _fd_mnt_id(fd) != home_mnt:
+        return ("refused: %s crosses a mount boundary below $HOME (mnt_id differs from $HOME: bind mount); "
+                "nothing deleted" % path)
+    return ""
 
 
 def _lstat_at(name, dfd):
@@ -251,9 +278,11 @@ def purge_tree_nofollow(canon_home, rel):
         return 1, "refused: dir_fd / O_NOFOLLOW deletion is unsupported on this platform"
     fds = []
     walked = ""
+    nhome = len(comps) - len(rel)  # components of canon_home: fds[nhome] is the trusted $HOME fd
+    home_dev = home_mnt = None
     try:
         fds.append(os.open("/", _DIR_FLAGS))
-        for comp in comps[:-1]:
+        for depth, comp in enumerate(comps[:-1], 1):
             walked += "/" + comp
             try:
                 fds.append(_open_dir_nofollow(comp, fds[-1]))
@@ -263,6 +292,12 @@ def purge_tree_nofollow(canon_home, rel):
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     return 1, "refused: %s is a symlink or not a directory; refusing to purge through it" % walked
                 raise
+            if depth == nhome:
+                home_dev, home_mnt = os.fstat(fds[-1]).st_dev, _fd_mnt_id(fds[-1])
+            elif depth > nhome:
+                why = _below_home_refusal(fds[-1], walked, home_dev, home_mnt)
+                if why:
+                    return 1, why
         leaf = comps[-1]
         target = walked + "/" + leaf
         try:
@@ -291,6 +326,12 @@ def purge_tree_nofollow(canon_home, rel):
         mnt = _fd_mnt_id(lfd)
         if mnt != _fd_mnt_id(fds[-2]):
             return 1, "refused: %s is a mount point / bind mount (mnt_id differs from its parent); nothing deleted" % target
+        why = _below_home_refusal(lfd, target, home_dev, home_mnt)
+        if why:
+            return 1, why
+        mounted = _mounts_between("/" + "/".join(comps[:nhome]), target)
+        if mounted:
+            return 1, "refused: mount point(s) between $HOME and %s: %r; nothing deleted" % (target, mounted[:4])
         mounted = _mounts_at_or_below(target)
         if mounted:
             return 1, "refused: mount point(s) at or below %s: %r; nothing deleted" % (target, mounted[:4])

@@ -4905,7 +4905,7 @@ class VoterHelpers(Base):
             os.makedirs(d)
         for prefix, home in (((), self.home), (tuple(REMOTE[2]), "/home/op"), (tuple(REMOTE[3]), "/home/op")):
             self.hosts[prefix] = {"uid": "1000", "home": home, "ss": SS_CLEAN, "ss_rc": 0, "help": SERVER_HELP,
-                                  "units": {}, "listen": {}, "stay_active": set(),
+                                  "units": {}, "listen": {}, "listen_addr": {}, "pids": {}, "stay_active": set(),
                                   "machine_id": f"machine-id:{len(self.hosts)}",
                                   "path_map": {} if not prefix else {"/home/op": self.rhomes[int(prefix[-1][5])]}}
         self.voter_calls: list[tuple[tuple[str, ...], list[str]]] = []
@@ -4982,6 +4982,19 @@ class VoterHelpers(Base):
             listen = "".join(f"tcp   LISTEN 0      4096           0.0.0.0:{port}        0.0.0.0:*\n"
                              for u, port in host["listen"].items() if host["units"].get(u) == "active" and quorate)
             return host["ss_rc"], host["ss"] + listen, ("ss: cannot open netlink" if host["ss_rc"] else "")
+        if inner == ["ss", "-ltnup"]:
+            # R10: the readiness probe sees the EXACT bind address and the
+            # owning pid (`listen_as`: unit -> (addr, pid) overrides model a
+            # wrong address / a foreign owner; `extra_listen`: extra rows)
+            quorate = len(self.running_voters()) >= getattr(self, "quorum_gate", 0)
+            rows = []
+            for u, port in host["listen"].items():
+                if host["units"].get(u) == "active" and quorate:
+                    addr, pid = host.get("listen_as", {}).get(u, (host["listen_addr"][u], host["pids"][u]))
+                    rows.append(f"tcp   LISTEN 0      4096   {addr}:{port}   0.0.0.0:*    "
+                                f'users:(("rustkube-server",pid={pid},fd=9))\n')
+            return (host["ss_rc"], host["ss"] + "".join(rows) + host.get("extra_listen", ""),
+                    ("ss: cannot open netlink" if host["ss_rc"] else ""))
         if inner[:1] == [ss.WATCHDOG_DEFAULT_PYTHON] and inner[3:4] == ["watchdog-arm"]:
             rc = host.get("arm_rc", 0)
             return rc, json.dumps({"ok": rc == 0}), ("refusing to arm: K3s is not healthy" if rc else "")
@@ -5016,6 +5029,11 @@ class VoterHelpers(Base):
                 return 0, "", ""
             if verb == "reset-failed":
                 return 0, "", ""
+            if verb == "show" and inner[3:5] == ["--property=MainPID", "--"]:
+                if host.get("show_rc"):
+                    return host["show_rc"], "", "Failed to get properties: Connection timed out"
+                live = host["units"].get(unit) == "active"
+                return 0, f"MainPID={host['pids'].get(unit, 0) if live else 0}\n", ""
             return 1, "", "unsupported"
         if inner[0] == "systemd-run":
             unit = next(a.split("=", 1)[1] for a in inner if a.startswith("--unit="))
@@ -5027,8 +5045,10 @@ class VoterHelpers(Base):
             elif kind == ".service":  # accepted by systemd, then exits during initialization
                 host["units"][unit + kind] = "failed"
             bind = next((inner[i + 1] for i, a in enumerate(inner[:-1]) if a == ss.VOTER_API_BIND_FLAG), None)
+            host["pids"][unit + kind] = 4000 + 10 * len(self.voter_calls)
             if bind and not host.get("no_listen"):
                 host["listen"][unit + kind] = int(bind.rpartition(":")[2])
+                host["listen_addr"][unit + kind] = bind.rpartition(":")[0]
             return 0, f"Running {'timer as unit' if kind == '.timer' else 'as unit'}: {unit}{kind}\n", ""
         if inner[0] in ("mkdir", "rm"):
             return 0, "", ""
@@ -7291,6 +7311,8 @@ class R9FreshQuorumDeployTests(VoterHelpers):
         n1 = plan.nodes[0]
         self.hosts[()]["units"][f"{n1.unit}.service"] = "active"
         self.hosts[()]["listen"][f"{n1.unit}.service"] = plan.api_port
+        self.hosts[()]["listen_addr"][f"{n1.unit}.service"] = plan.bind_host
+        self.hosts[()]["pids"][f"{n1.unit}.service"] = 4242
         ups = ss.verify_voters_started(self.w.env(), plan, [n1])
         self.assertFalse(ups[-1].ok)
         self.assertIn("not proven up", ups[0].detail)
@@ -7590,6 +7612,264 @@ class R9PurgeMountTests(R8PurgeDirFdTests):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertFalse(os.path.lexists(self.target))
         self.assert_outside_intact()
+
+
+
+def _userns_nested_ok() -> bool:
+    # a bind mount made as namespace-root, then the script run as an
+    # UNPRIVILEGED uid (nested user namespace) so kill-switch.sh's
+    # EUID==0 refusal does not fire
+    if not USERNS_MOUNT:
+        return False
+    try:
+        proc = subprocess.run(["unshare", "-rm", "unshare", "--user", f"--map-user={os.getuid()}",
+                               f"--map-group={os.getgid()}", "sh", "-c", "test \"$(id -u)\" != 0"],
+                              capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+USERNS_NESTED = _userns_nested_ok()
+
+
+class R10PurgeHomeMountTests(R8PurgeDirFdTests):
+    """R10 BLOCKER #1: a bind-mounted ``$HOME/rk-shadow`` puts the target AND
+    its parent on the SAME foreign mount (equal mnt_id), so a parent-only
+    comparison accepts it and deletes into the bind source. The remover opens
+    the trusted ``$HOME`` fd first and requires EVERY component below it
+    (rk-shadow, intermediates, target) to share $HOME's st_dev AND mnt_id;
+    /proc/self/mountinfo mount points between $HOME and the target refuse too."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.target = os.path.join(self.h, "rk-shadow", "n1")
+
+    def tree(self) -> list[tuple[str, tuple[str, ...], tuple[str, ...]]]:
+        return [(d, tuple(sorted(ds)), tuple(sorted(fs))) for d, ds, fs in sorted(os.walk(self.target))]
+
+    def patched(self, **over: Any) -> Any:
+        saved = {k: ss._HOST[k] for k in over}
+        ss._HOST.update(over)
+        self.addCleanup(ss._HOST.update, saved)
+
+    def fake_bind_tree(self, root: str) -> None:
+        """`root` AND everything below it report ONE foreign mount id: a
+        same-filesystem bind mount of `root` (same st_dev)."""
+        orig = ss._HOST["_fd_mnt_id"]
+        inside = {(os.stat(d).st_dev, os.stat(d).st_ino) for d, _, _ in os.walk(root)}
+
+        def mnt_id(fd: int) -> int:
+            fst = os.fstat(fd)
+            return 999_999 if (fst.st_dev, fst.st_ino) in inside else orig(fd)
+        self.patched(_fd_mnt_id=mnt_id)
+
+    def test_bind_mounted_rk_shadow_refused_by_home_mnt_id(self) -> None:
+        self.fake_bind_tree(os.path.join(self.h, "rk-shadow"))
+        before = self.tree()
+        rc, detail = ss.purge_tree_nofollow(self.h, ["rk-shadow", "n1"])
+        self.assertEqual(rc, 1, detail)
+        self.assertIn("crosses a mount boundary below $HOME (mnt_id differs from $HOME", detail)
+        self.assertIn("/rk-shadow", detail)
+        self.assertEqual(self.tree(), before, "zero files unlinked")
+        self.assert_outside_intact()
+
+    def test_bind_mounted_intermediate_below_rk_shadow_refused(self) -> None:
+        # deeper target: rk-shadow/n1/store; n1 (an intermediate) is the bind
+        self.fake_bind_tree(self.target)
+        rc, detail = ss.purge_tree_nofollow(self.h, ["rk-shadow", "n1", "store"])
+        self.assertEqual(rc, 1, detail)
+        self.assertIn("rk-shadow/n1 crosses a mount boundary below $HOME", detail)
+        self.assertTrue(os.path.isfile(os.path.join(self.target, "store", "sub", "wal")))
+
+    def test_rk_shadow_mount_point_in_mountinfo_refused(self) -> None:
+        rks = os.path.join(self.h, "rk-shadow").replace(" ", "\\040")
+        mi = os.path.join(self.tmp, "mountinfo")
+        self._w(mi, f"22 1 0:21 / / rw - ext4 /dev/root rw\n36 22 0:21 /elsewhere {rks} rw - ext4 /dev/root rw\n")
+        self.patched(_MOUNTINFO=mi)
+        before = self.tree()
+        rc, detail = ss.purge_tree_nofollow(self.h, ["rk-shadow", "n1"])
+        self.assertEqual(rc, 1, detail)
+        self.assertIn("between $HOME and", detail)
+        self.assertEqual(self.tree(), before)
+
+    def test_home_itself_on_another_mount_is_fine(self) -> None:
+        # only components BELOW $HOME are compared: $HOME may be its own mount
+        orig = ss._HOST["_fd_mnt_id"]
+        hst = os.stat(self.h)
+        rks = os.path.join(self.h, "rk-shadow")
+        inside = {(os.stat(d).st_dev, os.stat(d).st_ino) for d, _, _ in os.walk(self.h)}
+
+        def mnt_id(fd: int) -> int:
+            fst = os.fstat(fd)
+            return 424_242 if (fst.st_dev, fst.st_ino) in inside else orig(fd)
+        self.patched(_fd_mnt_id=mnt_id)
+        self.assertTrue(os.path.isdir(rks) and hst.st_ino)
+        rc, detail = ss.purge_tree_nofollow(self.h, ["rk-shadow", "n1"])
+        self.assertEqual(rc, 0, detail)
+        self.assertFalse(os.path.lexists(self.target))
+        self.assert_outside_intact()
+
+    def run_ns(self, setup: str, src: str = "") -> subprocess.CompletedProcess[str]:
+        script = setup + ' && exec "$1" -I -c "$2" purge "$3" "$4"'
+        return subprocess.run(["unshare", "-rm", "sh", "-c", script, "sh", sys.executable, src or ss.HOST_HELPERS_PY,
+                               self.h, self.target],
+                              capture_output=True, text=True, timeout=60,
+                              env={"HOME": self.h, "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                                   "SRC": self.outside, "RKS": os.path.join(self.h, "rk-shadow")})
+
+    @unittest.skipUnless(USERNS_MOUNT, "needs unprivileged user+mount namespaces (unshare -rm)")
+    def test_real_bind_mounted_rk_shadow_refused(self) -> None:
+        # the bind source holds n1/ (canary + deep/c2): an unfixed remover
+        # deletes them through $HOME/rk-shadow/n1
+        proc = self.run_ns('mount --bind "$SRC" "$RKS"')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("crosses a mount boundary below $HOME", json.loads(proc.stdout)["detail"])
+        self.assert_outside_intact()
+        # the mountinfo check alone (fd check neutered) refuses too
+        src = ss.HOST_HELPERS_PY.replace("def _below_home_refusal(fd, path, home_dev, home_mnt):\n",
+                                         "def _below_home_refusal(fd, path, home_dev, home_mnt):\n    return \"\"\n")
+        self.assertNotEqual(src, ss.HOST_HELPERS_PY)
+        proc = self.run_ns('mount --bind "$SRC" "$RKS"', src)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("between $HOME and", json.loads(proc.stdout)["detail"])
+        self.assert_outside_intact()
+
+
+class R10KillSwitchHomeMountTests(unittest.TestCase):
+    """R10 BLOCKER #1 via the REAL ``kill-switch.sh --purge-data``: a
+    bind-mounted ``$HOME/rk-shadow`` is refused and the bind source kept."""
+
+    SCRIPT = KillSwitchShellTests.SCRIPT
+    setUp = KillSwitchShellTests.setUp
+    _exe = KillSwitchShellTests._exe
+
+    @unittest.skipUnless(USERNS_NESTED, "needs nested unprivileged user+mount namespaces (unshare --map-user)")
+    def test_real_bind_mounted_rk_shadow_refused_by_kill_switch(self) -> None:
+        src = os.path.join(self.tmp, "bind-src")
+        os.makedirs(os.path.join(src, "node-1", "deep"))
+        canary = os.path.join(src, "node-1", "deep", "canary")
+        with open(canary, "w") as fh:
+            fh.write("precious")
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": self.home, "STILL_ACTIVE": "", "ACTIVATING": "",
+               "STOP_FAIL": "", "LIST_FAIL": "", "MANAGER_DOWN": "", "ABSENT": "", "ABSENT_RC": "4",
+               "SHOWENV_FAIL": "", "EXTRA_UNITS": "", "SRC": src, "RKS": os.path.join(self.home, "rk-shadow")}
+        script = ('mount --bind "$SRC" "$RKS" && exec unshare --user --map-user="$2" --map-group="$3" '
+                  'bash "$1" --purge-data node-1')
+        proc = subprocess.run(["unshare", "-rm", "sh", "-c", script, "sh", self.SCRIPT, str(os.getuid()),
+                               str(os.getgid())], capture_output=True, text=True, env=env, timeout=60)
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn("crosses a mount boundary below $HOME", out)
+        self.assertIn("purge of", out)
+        self.assertEqual(read(canary), "precious", "bind source untouched")
+        self.assertTrue(os.path.isdir(os.path.join(self.home, "rk-shadow", "node-1", "store")))
+
+
+
+class R10VoterListenerOwnershipTests(VoterHelpers):
+    """R10 BLOCKER #2: readiness needs a TCP listener on EXACTLY the voter's
+    configured ``bind_host:api_port`` OWNED by the unit's MainPID. A listener
+    on 127.0.0.2:PORT, a wildcard the voter was not configured with, or one
+    owned by another process never proves a 127.0.0.1-configured voter up."""
+
+    def poll_with(self, bind_host: str, addr: str, pid_delta: int = 0) -> tuple[str, str]:
+        plan = self.plan(bind_host=bind_host)
+        n1 = plan.nodes[0]
+        unit = f"{n1.unit}.service"
+        host = self.hosts[()]
+        host["units"][unit] = "active"
+        host["listen"][unit] = plan.api_port
+        host["listen_addr"][unit] = bind_host
+        host["pids"][unit] = 4242
+        host["listen_as"] = {unit: (addr, 4242 + pid_delta)}
+        return ss._voter_poll(self.w.env(), plan, n1)
+
+    def test_exact_address_owned_by_main_pid_is_up(self) -> None:
+        state, why = self.poll_with("127.0.0.1", "127.0.0.1")
+        self.assertEqual(state, "up", why)
+        self.assertIn("MainPID 4242", why)
+
+    def test_listener_on_127_0_0_2_does_not_satisfy_127_0_0_1(self) -> None:
+        state, why = self.poll_with("127.0.0.1", "127.0.0.2")
+        self.assertEqual(state, "wait", why)
+        self.assertIn("no listener on exactly 127.0.0.1:", why)
+
+    def test_listener_owned_by_another_pid_does_not_satisfy(self) -> None:
+        state, why = self.poll_with("127.0.0.1", "127.0.0.1", pid_delta=1)
+        self.assertEqual(state, "wait", why)
+        self.assertIn("owned by MainPID 4242", why)
+
+    def test_unattributed_listener_does_not_satisfy(self) -> None:
+        plan = self.plan(bind_host="127.0.0.1")
+        n1 = plan.nodes[0]
+        unit = f"{n1.unit}.service"
+        self.hosts[()]["units"][unit] = "active"
+        self.hosts[()]["pids"][unit] = 4242
+        self.hosts[()]["extra_listen"] = f"tcp   LISTEN 0      4096   127.0.0.1:{plan.api_port}   0.0.0.0:*\n"
+        state, why = ss._voter_poll(self.w.env(), plan, n1)
+        self.assertEqual(state, "wait", why)
+
+    def test_wildcards_match_only_when_configured(self) -> None:
+        for bind_host, addr, want in (("127.0.0.1", "0.0.0.0", "wait"), ("127.0.0.1", "*", "wait"),
+                                      ("127.0.0.1", "[::]", "wait"), ("0.0.0.0", "0.0.0.0", "up"),
+                                      ("0.0.0.0", "*", "wait"), ("0.0.0.0", "127.0.0.1", "wait"),
+                                      ("::", "[::]", "up"), ("::", "*", "up"), ("::", "0.0.0.0", "wait"),
+                                      ("::1", "[::1]", "up"), ("::1", "[::1%lo]", "wait")):
+            with self.subTest(bind_host=bind_host, addr=addr):
+                self.assertEqual(self.poll_with(bind_host, addr)[0], want)
+
+    def test_main_pid_unprovable_fails_closed(self) -> None:
+        self.hosts[()]["show_rc"] = 1
+        state, why = self.poll_with("127.0.0.1", "127.0.0.1")
+        self.assertEqual(state, "fail", why)
+        self.assertIn("MainPID unprovable", why)
+
+    def test_owner_field_parsed_strictly(self) -> None:
+        rows, _ = ss.parse_ss_owned_listeners(
+            SS_HEADER + 'tcp LISTEN 0 4096 127.0.0.1:26543 0.0.0.0:* users:(("a b",pid=7,fd=3),("c",pid=8,fd=4))\n'
+            'tcp LISTEN 0 4096 127.0.0.1:26544 0.0.0.0:* users:(("x",pid=9,fd=1),("y",pid=7,fd=1)")\n'
+            'tcp LISTEN 0 4096 127.0.0.1:26545 0.0.0.0:*\n')
+        assert rows is not None
+        self.assertEqual([(h, p, sorted(pids)) for _, h, p, pids in rows],
+                         [("127.0.0.1", 26543, [7, 8]), ("127.0.0.1", 26544, []), ("127.0.0.1", 26545, [])])
+        self.assertIsNone(ss.parse_ss_owned_listeners("garbage\n")[0])
+
+    def test_voter_deploy_with_wrong_listener_rolls_back(self) -> None:
+        # node-1's API port is held on 127.0.0.2 (same port), node-1 configured 127.0.0.1
+        self.hosts[()]["listen_as"] = {"rk-shadow-node-1.service": ("127.0.0.2", 1)}
+        rc, doc, err = self.voter_cmd("voter-deploy", voters=self.voters(bind_host="127.0.0.1"))
+        self.assertEqual(rc, 1, json.dumps(doc, indent=1) + err)
+        steps = {s["name"]: s for s in doc["steps"]}
+        self.assertFalse(steps["node-1:startup"]["ok"])
+        self.assertIn("no listener on exactly 127.0.0.1:", steps["node-1:startup"]["detail"])
+        self.assertFalse(steps["voters:startup"]["ok"])
+        self.assertEqual(self.running_voters(), [])
+
+    def test_bind_host_must_be_an_ip_literal(self) -> None:
+        with self.assertRaisesRegex(ss.SoakError, "IP literal"):
+            self.plan(bind_host="localhost")
+
+
+class R10LocalCsiRejectionTests(VoterHelpers):
+    """R10 D-7 belt-and-braces: a voter never carries ``--local-csi`` (bare
+    or ``=value``) and the composed argv always carries ``--disable-agent``."""
+
+    def test_local_csi_rejected_in_extra_args(self) -> None:
+        for extra in (["--local-csi"], ["--local-csi=true"], ["--local-csi=false"]):
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(ss.SoakError, "--local-csi"):
+                    self.plan(extra_args=extra)
+
+    def test_validator_rejects_local_csi_and_requires_disable_agent(self) -> None:
+        plan = self.plan()
+        argv = ss.voter_launch_argv(plan, plan.nodes[0])
+        self.assertEqual(ss.voter_argv_problems(argv), [])
+        self.assertIn(ss.VOTER_DISABLE_AGENT_FLAG, argv)
+        for bad in ([*argv, "--local-csi"], [*argv, "--local-csi=1"]):
+            self.assertTrue([p for p in ss.voter_argv_problems(bad) if "--local-csi" in p], bad)
+        no_agent = [a for a in argv if a != ss.VOTER_DISABLE_AGENT_FLAG]
+        self.assertTrue([p for p in ss.voter_argv_problems(no_agent) if ss.VOTER_DISABLE_AGENT_FLAG in p])
 
 
 if __name__ == "__main__":

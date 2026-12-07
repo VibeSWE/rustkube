@@ -564,7 +564,10 @@ VOTER_HARNESS_SERVER_FLAGS = VOTER_REQUIRED_SERVER_FLAGS
 #: volatile storage).
 VOTER_FORBIDDEN_SERVER_FLAGS = ("--spawn-runtime", "--enable-agent-join", "--bootstrap-token",
                                 "--bootstrap-token-file", "--metrics-bind-addr", "--ha-voter", "--single-node",
-                                "--ephemeral", "--fake-runtime", "--allow-volatile-wal")
+                                "--ephemeral", "--fake-runtime", "--allow-volatile-wal",
+                                # D-7: a voter never serves the node-local CSI driver
+                                # (agent-side; --disable-agent is asserted separately)
+                                "--local-csi")
 VOTER_SERVER_BIN_NAMES = ("rustkube-server-single", "rustkube")
 #: Startup verification after `systemd-run` (exit 0 only means systemd
 #: ACCEPTED the transient unit): poll every VOTER_STARTUP_POLL_SECS, at most
@@ -765,14 +768,41 @@ def _mount_points(data):
     return points
 
 
-def _mounts_at_or_below(path):
-    # mount points AT or BELOW the canonical path; unreadable mountinfo = refuse
+def _read_mount_points():
+    # every mount point of this mount namespace; unreadable mountinfo = refuse
     try:
         with open(_MOUNTINFO, "rb") as fh:
             data = fh.read()
     except OSError as exc:
         raise OSError(errno.EPERM, "cannot read %s (%s); refusing" % (_MOUNTINFO, exc))
-    return [m for m in _mount_points(data) if m == path or m.startswith(path.rstrip("/") + "/")]
+    return _mount_points(data)
+
+
+def _mounts_at_or_below(path):
+    # mount points AT or BELOW the canonical path; unreadable mountinfo = refuse
+    return [m for m in _read_mount_points() if m == path or m.startswith(path.rstrip("/") + "/")]
+
+
+def _mounts_between(home, target):
+    # mount points ON the path strictly below home and above target
+    # ($HOME/rk-shadow itself, every intermediate directory): a bind-mounted
+    # $HOME/rk-shadow puts the target AND its parent on the same foreign mount
+    home = home.rstrip("/")
+    comps = target[len(home) + 1:].split("/")[:-1]
+    between = set(home + "/" + "/".join(comps[:i + 1]) for i in range(len(comps)))
+    return [m for m in _read_mount_points() if m.rstrip("/") in between]
+
+
+def _below_home_refusal(fd, path, home_dev, home_mnt):
+    # every component below the trusted $HOME fd (rk-shadow, every
+    # intermediate, the target) must be on $HOME's OWN mount: same st_dev AND
+    # same mnt_id as the $HOME fd opened first - never just its parent's
+    if os.fstat(fd).st_dev != home_dev:
+        return "refused: %s crosses a mount boundary below $HOME (st_dev differs from $HOME); nothing deleted" % path
+    if _fd_mnt_id(fd) != home_mnt:
+        return ("refused: %s crosses a mount boundary below $HOME (mnt_id differs from $HOME: bind mount); "
+                "nothing deleted" % path)
+    return ""
 
 
 def _lstat_at(name, dfd):
@@ -841,9 +871,11 @@ def purge_tree_nofollow(canon_home, rel):
         return 1, "refused: dir_fd / O_NOFOLLOW deletion is unsupported on this platform"
     fds = []
     walked = ""
+    nhome = len(comps) - len(rel)  # components of canon_home: fds[nhome] is the trusted $HOME fd
+    home_dev = home_mnt = None
     try:
         fds.append(os.open("/", _DIR_FLAGS))
-        for comp in comps[:-1]:
+        for depth, comp in enumerate(comps[:-1], 1):
             walked += "/" + comp
             try:
                 fds.append(_open_dir_nofollow(comp, fds[-1]))
@@ -853,6 +885,12 @@ def purge_tree_nofollow(canon_home, rel):
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     return 1, "refused: %s is a symlink or not a directory; refusing to purge through it" % walked
                 raise
+            if depth == nhome:
+                home_dev, home_mnt = os.fstat(fds[-1]).st_dev, _fd_mnt_id(fds[-1])
+            elif depth > nhome:
+                why = _below_home_refusal(fds[-1], walked, home_dev, home_mnt)
+                if why:
+                    return 1, why
         leaf = comps[-1]
         target = walked + "/" + leaf
         try:
@@ -881,6 +919,12 @@ def purge_tree_nofollow(canon_home, rel):
         mnt = _fd_mnt_id(lfd)
         if mnt != _fd_mnt_id(fds[-2]):
             return 1, "refused: %s is a mount point / bind mount (mnt_id differs from its parent); nothing deleted" % target
+        why = _below_home_refusal(lfd, target, home_dev, home_mnt)
+        if why:
+            return 1, why
+        mounted = _mounts_between("/" + "/".join(comps[:nhome]), target)
+        if mounted:
+            return 1, "refused: mount point(s) between $HOME and %s: %r; nothing deleted" % (target, mounted[:4])
         mounted = _mounts_at_or_below(target)
         if mounted:
             return 1, "refused: mount point(s) at or below %s: %r; nothing deleted" % (target, mounted[:4])
@@ -5253,6 +5297,9 @@ def parse_voter_plan(cfg: Any, status_addr: Any) -> VoterPlan:
     bind_host = cfg.get("bind_host", "0.0.0.0")
     if not _clean_str(bind_host) or any(c.isspace() for c in bind_host):
         raise SoakError("voters.bind_host must be a non-empty string without whitespace")
+    if _ss_host_ip(bind_host) is None:
+        raise SoakError(f"voters.bind_host {bind_host!r} must be an IP literal (readiness matches the EXACT "
+                        "listener address)")
     reserved = set(VOTER_HARNESS_SERVER_FLAGS) | set(VOTER_FORBIDDEN_SERVER_FLAGS)
     for arg in extra:
         flag = arg.split("=", 1)[0]
@@ -5857,9 +5904,72 @@ def start_watchdog_timer(env: Env, plan: VoterPlan, node: VoterNode) -> Check:
     return Check(f"{node.name}:watchdog_timer", True, f"{detail}; {timer} active")
 
 
+#: ``ss`` socket-owner field: ``users:(("<comm>",pid=<n>,fd=<n>),...)``.
+#: Parsed STRICTLY: a comm containing ``"`` (which could fake a
+#: ``,pid=<n>,`` sequence) makes the whole field unparseable = no owner.
+_SS_USERS_RE = re.compile(r'users:\((?:\("[^"]*",pid=[0-9]+,fd=[0-9]+\),?)+\)')
+_SS_PID_RE = re.compile(r'\("[^"]*",pid=([0-9]+),fd=[0-9]+\)')
+
+
+def parse_ss_owned_listeners(text: str) -> tuple[Optional[list[tuple[str, str, int, frozenset[int]]]], str]:
+    """``ss -ltnup`` -> ``[(proto, local_host, port, owner_pids)]`` for every
+    listening TCP / bound UDP socket. ``owner_pids`` is empty when ``ss``
+    could not attribute the socket (another user's process, or an
+    unparseable owner field): such a socket NEVER proves a voter up. Missing
+    header or an unparseable row -> ``(None, reason)`` (fail closed)."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[0].split()[:1] != ["Netid"]:
+        return None, "`ss -ltnup` output has no `Netid` header (unreadable)"
+    out: list[tuple[str, str, int, frozenset[int]]] = []
+    for line in lines[1:]:
+        cols = line.split(None, 6)
+        if len(cols) < 6 or cols[0] not in ("tcp", "udp"):
+            return None, f"unparseable `ss -ltnup` row {line[:160]!r}"
+        host, sep, port = cols[4].rpartition(":")
+        if not sep or not host or not re.fullmatch(r"[0-9]{1,5}", port):
+            return None, f"unparseable local address in `ss -ltnup` row {line[:160]!r}"
+        owner = cols[6].strip() if len(cols) > 6 else ""
+        pids = frozenset(int(p) for p in _SS_PID_RE.findall(owner)) if _SS_USERS_RE.fullmatch(owner) else frozenset()
+        out.append((cols[0], host, int(port), pids))
+    return out, ""
+
+
+def _ss_host_ip(host: str) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    h = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        return ipaddress.ip_address(h)
+    except ValueError:
+        return None
+
+
+def listen_addr_matches(configured: str, local: str) -> bool:
+    """Is an ``ss`` local address (host part) EXACTLY the voter's configured
+    bind host? ``127.0.0.1`` never matches ``127.0.0.2`` nor a wildcard; a
+    wildcard matches only when the wildcard itself is configured
+    (``0.0.0.0`` <-> ``0.0.0.0``; ``::`` <-> ``[::]`` / ``*`` (ss's dual-stack
+    wildcard)). A scoped (``%iface``) listener is never the configured one."""
+    cfg = _ss_host_ip(configured)
+    if local == "*":
+        return cfg is not None and cfg.version == 6 and cfg.is_unspecified
+    loc = _ss_host_ip(local)
+    if cfg is None or loc is None:
+        return False
+    return cfg == loc
+
+
+def voter_main_pid_argv(node: VoterNode, unit: str) -> list[str]:
+    """`systemctl --user show --property=MainPID -- <rk-shadow-* unit>` (read-only)."""
+    if not KILL_SWITCH_UNIT.match(unit):
+        raise SoakError(f"refusing to touch unit {unit!r}: only rk-shadow-* user units")
+    return node_argv(node, ["systemctl", "--user", "show", "--property=MainPID", "--", unit])
+
+
 def _voter_poll(env: Env, plan: VoterPlan, node: VoterNode) -> tuple[str, str]:
     """ONE readiness poll of ONE launched voter: ``("up", why)`` = ``active``
-    with its API (HTTPS) port LISTENing on its host; ``("wait", why)`` =
+    with a TCP listener on EXACTLY its configured ``bind_host:api_port``
+    (:func:`listen_addr_matches`) OWNED by the unit's ``MainPID`` (``ss -p``
+    socket owner): a listener on another address of the same port, or one
+    owned by any other process, never counts (R10); ``("wait", why)`` =
     ``activating`` / ``reloading``, or ``active`` but not listening yet (an HA
     voter binds HTTPS only after its quorum-backed startup check, i.e. once
     a majority of voters runs); ``("fail", why)`` = exited (``inactive`` /
@@ -5874,14 +5984,28 @@ def _voter_poll(env: Env, plan: VoterPlan, node: VoterNode) -> tuple[str, str]:
         return "wait", f"{unit} still {state}"
     if not confirmed_active(rc, out):
         return "fail", f"{unit} state unprovable (is-active exited {rc}: {(state or err.strip())[:120]!r}); refusing"
-    src, sout, serr = env.run(node_argv(node, ["ss", "-ltnu"]), 30.0)
-    listeners, perr = parse_ss_listeners(sout) if src == 0 else (None, f"`ss -ltnu` exited {src}: "
-                                                                        f"{(serr or sout).strip()[:120]}")
-    if listeners is None:
+    prc, pout, perr0 = env.run(voter_main_pid_argv(node, unit), 30.0)
+    pid_s = next((ln.partition("=")[2].strip() for ln in pout.splitlines() if ln.startswith("MainPID=")), "")
+    if prc != 0 or not re.fullmatch(r"[0-9]{1,10}", pid_s):
+        return "fail", (f"{unit} MainPID unprovable (`systemctl --user show` exited {prc}: "
+                        f"{(perr0.strip() or pout.strip())[:120]!r}); refusing")
+    main_pid = int(pid_s)
+    if main_pid == 0:
+        return "fail", f"{unit} is active but has no MainPID; refusing"
+    want = f"{plan.bind_host}:{plan.api_port}"
+    src, sout, serr = env.run(node_argv(node, ["ss", "-ltnup"]), 30.0)
+    rows, perr = parse_ss_owned_listeners(sout) if src == 0 else (None, f"`ss -ltnup` exited {src}: "
+                                                                         f"{(serr or sout).strip()[:120]}")
+    if rows is None:
         return "fail", f"cannot prove {unit} listening: {perr} (fail closed)"
-    if any(d.startswith("tcp ") for d in listeners.get(plan.api_port, [])):
-        return "up", f"{unit} active, API port {plan.api_port} listening"
-    return "wait", f"{unit} active but API port {plan.api_port} not listening yet"
+    on_port = [r for r in rows if r[0] == "tcp" and r[2] == plan.api_port]
+    if any(listen_addr_matches(plan.bind_host, h) and main_pid in pids for _, h, _, pids in on_port):
+        return "up", f"{unit} active, MainPID {main_pid} listening on {want}"
+    if on_port:
+        seen = [f"{h}:{p} pids={sorted(pids)}" for _, h, p, pids in on_port][:4]
+        return "wait", (f"{unit} active but no listener on exactly {want} owned by MainPID {main_pid} "
+                        f"(port {plan.api_port} held by {seen})")
+    return "wait", f"{unit} active but {want} not listening yet"
 
 
 def verify_voters_started(env: Env, plan: VoterPlan, nodes: list[VoterNode]) -> list[Check]:
