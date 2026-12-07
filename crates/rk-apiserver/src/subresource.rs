@@ -17,7 +17,10 @@
 //!   `unhealthyPodEvictionPolicy` (`AlwaysAllow`, or the default
 //!   `IfHealthyBudget` when `currentHealthy >= desiredHealthy > 0`), a
 //!   conflict then surfacing as `429 TooManyRequests` unless the client
-//!   supplied its own `resourceVersion` precondition.
+//!   supplied its own `resourceVersion` precondition. Every non-dry-run
+//!   delete is preceded by the upstream `addConditionAndDeletePod` write of
+//!   `DisruptionTarget=True` (`EvictionByEvictionAPI`), so a Job's
+//!   `podFailurePolicy` can recognise (and `Ignore`) the evicted pod.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -336,6 +339,43 @@ fn pin_resource_version(opts: &mut DeleteOptions, rv: &str) {
     opts.preconditions
         .get_or_insert_with(|| Box::new(Preconditions::default()))
         .resource_version = Some(rv.to_owned());
+}
+
+/// `DisruptionTarget` reason written by the eviction subresource.
+pub const EVICTION_BY_EVICTION_API: &str = "EvictionByEvictionAPI";
+
+/// Upstream `addConditionAndDeletePod`'s `conditionAppender`
+/// (`podutil.UpdatePodCondition`): sets `DisruptionTarget=True` with reason
+/// [`EVICTION_BY_EVICTION_API`] and message `Eviction API: evicting`,
+/// `observedGeneration` = the pod's `generation`. `lastTransitionTime` is
+/// `now` for a new condition or a status change, else kept. `false` when the
+/// pod already carries the identical condition (nothing to write).
+///
+/// A Job's `podFailurePolicy` matches this condition (`onPodConditions`), so
+/// an evicted pod's failure can be `Ignore`d instead of counted against
+/// `backoffLimit`.
+pub fn add_eviction_disruption_target(pod: &mut Pod, now: rk_api_meta::Time) -> bool {
+    let generation = pod.metadata.generation;
+    let mut cond = PodCondition {
+        type_: "DisruptionTarget".to_owned(),
+        observed_generation: generation,
+        status: "True".to_owned(),
+        last_transition_time: now,
+        reason: EVICTION_BY_EVICTION_API.to_owned(),
+        message: "Eviction API: evicting".to_owned(),
+        ..PodCondition::default()
+    };
+    let conds = &mut pod.status.conditions;
+    let Some(old) = conds.iter_mut().find(|c| c.type_ == cond.type_) else {
+        conds.push(cond);
+        return true;
+    };
+    if old.status == cond.status {
+        cond.last_transition_time = old.last_transition_time;
+    }
+    let changed = *old != cond;
+    *old = cond;
+    changed
 }
 
 /// `canIgnorePDB`.
@@ -715,13 +755,13 @@ impl<S: KvStore> ApiPipeline<S> {
                 pin_resource_version(&mut opts, &pod.metadata.resource_version);
             }
             if can_ignore_pdb(&pod) {
-                match Box::pin(self.delete_with::<Pod>(ns, name, &opts, &wo, false)).await {
+                match Box::pin(self.add_condition_and_delete_pod(ns, name, &opts, &wo)).await {
                     Err(e) if e.code() == 409 && !user_rv => continue,
                     r => return r.map(drop),
                 }
             }
             let Some((entry, pdb)) = self.pod_pdb(ns, &pod).await? else {
-                match Box::pin(self.delete_with::<Pod>(ns, name, &opts, &wo, false)).await {
+                match Box::pin(self.add_condition_and_delete_pod(ns, name, &opts, &wo)).await {
                     Err(e) if e.code() == 409 && !user_rv => continue,
                     r => return r.map(drop),
                 }
@@ -755,7 +795,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     charged.insert(pdb_id);
                 }
             }
-            match Box::pin(self.delete_with::<Pod>(ns, name, &opts, &wo, false)).await {
+            match Box::pin(self.add_condition_and_delete_pod(ns, name, &opts, &wo)).await {
                 Err(e) if e.code() == 409 && unhealthy_ok && !user_rv => {
                     return Err(ApiError::disruption_budget(&format!(
                         "The disruption budget {pdb_name} is still being processed by the server."
@@ -768,6 +808,56 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         Err(ApiError::conflict_modified(qr::<Pod>(), name))
+    }
+
+    /// Upstream `addConditionAndDeletePod`: unless dry-run, first writes
+    /// `DisruptionTarget=True` / [`EVICTION_BY_EVICTION_API`]
+    /// ([`add_eviction_disruption_target`]) onto the latest pod — after
+    /// re-checking `opts` preconditions (`uid` / `resourceVersion`) against
+    /// that very version, CAS-pinned to it — then deletes the pod. A
+    /// `resourceVersion` precondition is advanced to the condition write's
+    /// revision (upstream "bump the resource version, since we are the one
+    /// who modified it"). A lost CAS race or a failed precondition is a
+    /// `409` the caller re-evaluates exactly like a conflicting delete.
+    async fn add_condition_and_delete_pod(
+        &self,
+        ns: &str,
+        name: &str,
+        opts: &DeleteOptions,
+        wo: &WriteOpts<'_>,
+    ) -> ApiResult<crate::pipeline::DeleteOutcome<Pod>> {
+        let mut bumped = None;
+        if !wo.dry_run {
+            let (entry, mut pod) = self.fetch_obj::<Pod>(ns, name).await?;
+            check_preconditions(&pod, opts)?;
+            if add_eviction_disruption_target(&mut pod, self.now()) {
+                let key = registry::PODS.key(ns, name);
+                let value = encode_stored(&mut pod)?;
+                let Some(rev) = self
+                    .write::<Pod>(
+                        name,
+                        &key,
+                        ExpectRev::Exact(entry.mod_rev),
+                        crate::pipeline::put_value::<Pod>(value),
+                    )
+                    .await?
+                else {
+                    return Err(ApiError::conflict_modified(qr::<Pod>(), name));
+                };
+                let pinned = opts
+                    .preconditions
+                    .as_ref()
+                    .and_then(|p| p.resource_version.as_deref())
+                    .is_some_and(|rv| !rv.is_empty());
+                if pinned {
+                    let mut o = opts.clone();
+                    pin_resource_version(&mut o, &rv_string(rev));
+                    bumped = Some(o);
+                }
+            }
+        }
+        let opts = bumped.as_ref().unwrap_or(opts);
+        Box::pin(self.delete_with::<Pod>(ns, name, opts, wo, false)).await
     }
 
     /// The single PodDisruptionBudget selecting `pod` (`500` for several).
@@ -875,6 +965,38 @@ mod tests {
             ..PodCondition::default()
         });
         p
+    }
+
+    /// `podutil.UpdatePodCondition` semantics of the eviction's
+    /// `DisruptionTarget`: added once, idempotent (no write, transition time
+    /// kept), and a `False` condition flipped with a fresh transition time.
+    #[test]
+    fn eviction_disruption_target_follows_update_pod_condition() {
+        let (t0, t1) = (Time::from_unix_seconds(100), Time::from_unix_seconds(200));
+        let mut p = Pod::default();
+        p.metadata.generation = 3;
+        assert!(add_eviction_disruption_target(&mut p, t0));
+        let c = p.status.conditions.first().cloned().unwrap_or_default();
+        assert_eq!(
+            (c.type_.as_str(), c.status.as_str(), c.reason.as_str()),
+            ("DisruptionTarget", "True", EVICTION_BY_EVICTION_API)
+        );
+        assert_eq!(c.message, "Eviction API: evicting");
+        assert_eq!((c.last_transition_time, c.observed_generation), (t0, 3));
+        assert!(!add_eviction_disruption_target(&mut p, t1));
+        assert_eq!(p.status.conditions, vec![c]);
+
+        let mut p = Pod::default();
+        p.status.conditions.push(PodCondition {
+            type_: "DisruptionTarget".to_owned(),
+            status: "False".to_owned(),
+            last_transition_time: t0,
+            ..PodCondition::default()
+        });
+        assert!(add_eviction_disruption_target(&mut p, t1));
+        assert_eq!(p.status.conditions.len(), 1);
+        let c = p.status.conditions.first().cloned().unwrap_or_default();
+        assert_eq!((c.status.as_str(), c.last_transition_time), ("True", t1));
     }
 
     /// The DRA claim cleanup lease blocks `pods/binding` only while it is

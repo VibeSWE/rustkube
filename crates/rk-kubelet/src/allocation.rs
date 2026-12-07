@@ -26,7 +26,10 @@
 //!   `actuated_pods_state`, the upstream file names) before the decision is
 //!   returned, so a restarted kubelet resumes from what it admitted — never
 //!   from a newer, not yet admitted spec;
-//! * [`AllocationManager::retain`] drops every pod that no longer exists.
+//! * [`AllocationManager::retain`] drops every pod that no longer exists;
+//! * a new pod whose `hostPort` collides with one bound by another admitted,
+//!   not yet terminated pod is rejected (`NodePorts`, upstream
+//!   `generalFilter` → `nodeports.fitsPorts`), after the resource fit.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -400,7 +403,7 @@ pub fn pod_requests(pod: &v1::Pod) -> (i64, i64) {
 /// A pod the node cannot admit (upstream `PodAdmitResult{Admit: false}`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Rejection {
-    /// `OutOfcpu`, `OutOfmemory`, `OutOfpods`, …
+    /// `OutOfcpu`, `OutOfmemory`, `OutOfpods`, `NodePorts`, …
     pub reason: String,
     /// Upstream `InsufficientResourceError` text.
     pub message: String,
@@ -464,10 +467,93 @@ struct State {
     resize_restart: BTreeMap<String, BTreeMap<String, String>>,
     /// Aggregate `(cpu milli, memory bytes)` requests of admitted pods.
     admitted: BTreeMap<String, (i64, i64)>,
+    /// Host ports bound by admitted pods (only pods that have any). Not
+    /// checkpointed: a restarted kubelet re-admits every allocated pod
+    /// through [`AllocationManager::add_pod`], which re-registers them.
+    host_ports: BTreeMap<String, Vec<HostPort>>,
     /// Previous write to `ALLOCATED_FILE` failed and must be retried.
     allocated_dirty: bool,
     /// Previous write to `ACTUATED_FILE` failed and must be retried.
     actuated_dirty: bool,
+}
+
+/// Upstream `nodeports.Name`: the admission rejection reason of a pod whose
+/// `hostPort` is already bound by another admitted pod.
+pub const REASON_NODE_PORTS: &str = "NodePorts";
+
+/// Upstream `PredicateFailureError{NodePorts, nodeports.ErrReason}.Error()`.
+pub const MSG_NODE_PORTS: &str =
+    "Predicate NodePorts failed: node(s) didn't have free ports for the requested pod ports";
+
+/// Upstream `framework.DefaultBindAllHostIP`.
+const BIND_ALL_HOST_IP: &str = "0.0.0.0";
+
+/// One `(hostIP, protocol, hostPort)` a pod binds on the node, sanitized like
+/// upstream `HostPortInfo.sanitize` (empty IP = `0.0.0.0`, empty protocol =
+/// `TCP`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostPort {
+    ip: String,
+    protocol: String,
+    port: i32,
+}
+
+impl HostPort {
+    /// Upstream `HostPortInfo.CheckConflict`: a wildcard IP conflicts with
+    /// the same `(protocol, port)` on any IP; a specific IP conflicts with
+    /// the same IP or the wildcard.
+    fn conflicts(&self, other: &Self) -> bool {
+        self.port == other.port
+            && self.protocol == other.protocol
+            && (self.ip == other.ip || self.ip == BIND_ALL_HOST_IP || other.ip == BIND_ALL_HOST_IP)
+    }
+}
+
+/// Upstream `schedutil.GetHostPorts`: every `hostPort > 0` of the app
+/// containers and of the restartable (sidecar) init containers, which run
+/// for the pod's whole life.
+#[must_use]
+pub fn host_ports(pod: &v1::Pod) -> Vec<HostPort> {
+    let sidecars = pod.spec.init_containers.iter().filter(|c| is_sidecar(c));
+    let apps = pod.spec.containers.iter().flatten();
+    sidecars
+        .chain(apps)
+        .flat_map(|c| c.ports.iter())
+        .filter(|p| p.host_port > 0)
+        .map(|p| HostPort {
+            ip: if p.host_ip.is_empty() {
+                BIND_ALL_HOST_IP.to_owned()
+            } else {
+                p.host_ip.clone()
+            },
+            protocol: if p.protocol.is_empty() {
+                "TCP".to_owned()
+            } else {
+                p.protocol.clone()
+            },
+            port: p.host_port,
+        })
+        .collect()
+}
+
+/// Upstream `nodeports.fitsPorts` over the admitted pods other than `uid`.
+fn host_ports_conflict(st: &State, uid: &str, want: &[HostPort]) -> bool {
+    !want.is_empty()
+        && st
+            .host_ports
+            .iter()
+            .filter(|(u, _)| u.as_str() != uid)
+            .flat_map(|(_, used)| used.iter())
+            .any(|used| want.iter().any(|w| w.conflicts(used)))
+}
+
+/// Records the host ports `uid` binds (no entry for a pod without any).
+fn register_host_ports(st: &mut State, uid: &str, ports: Vec<HostPort>) {
+    if ports.is_empty() {
+        st.host_ports.remove(uid);
+    } else {
+        st.host_ports.insert(uid.to_owned(), ports);
+    }
 }
 
 /// See the module documentation.
@@ -684,7 +770,19 @@ impl AllocationManager {
             .keys()
             .map(|uid| core::mem::size_of::<(String, (i64, i64))>() + uid.capacity())
             .sum();
-        pods(&st.allocated) + pods(&st.actuated) + admitted
+        let ports: usize = st
+            .host_ports
+            .iter()
+            .map(|(uid, ps)| {
+                core::mem::size_of::<(String, Vec<HostPort>)>()
+                    + uid.capacity()
+                    + ps.capacity() * core::mem::size_of::<HostPort>()
+                    + ps.iter()
+                        .map(|p| p.ip.capacity() + p.protocol.capacity())
+                        .sum::<usize>()
+            })
+            .sum();
+        pods(&st.allocated) + pods(&st.actuated) + admitted + ports
     }
 
     fn persist(&self, st: &mut State, allocated: bool) -> Result<()> {
@@ -805,11 +903,23 @@ impl AllocationManager {
                     return Err(AdmitError::Persist(e.to_string()));
                 }
             }
+            // Restarted kubelet: the checkpoint carries no host ports, so the
+            // re-admitted pod re-claims its own (host ports are immutable).
+            if !st.host_ports.contains_key(uid) {
+                register_host_ports(&mut st, uid, host_ports(pod));
+            }
             return Ok(alloc);
         }
         validate_pod_quantities(pod)?;
         let (cpu, mem) = try_pod_requests(pod)?;
         self.fits(&st, uid, cpu, mem, true)?;
+        let ports = host_ports(pod);
+        if host_ports_conflict(&st, uid, &ports) {
+            return Err(AdmitError::Rejected(Rejection {
+                reason: REASON_NODE_PORTS.to_owned(),
+                message: MSG_NODE_PORTS.to_owned(),
+            }));
+        }
         let alloc = pod_alloc_of(pod);
         let pod_alloc = pod_level_alloc_of(pod);
         let was_dirty = st.allocated_dirty;
@@ -825,6 +935,7 @@ impl AllocationManager {
             st.allocated_dirty = was_dirty;
             return Err(AdmitError::Persist(e.to_string()));
         }
+        register_host_ports(&mut st, uid, ports);
         Ok(alloc)
     }
 
@@ -1207,6 +1318,7 @@ impl AllocationManager {
                 return Err(e);
             }
         }
+        st.host_ports.remove(uid);
         let old_act = st.actuated.remove(uid);
         let old_pod_act = st.pod_actuated.remove(uid);
         let old_dirty = st.actuation_dirty.remove(uid);
@@ -1270,6 +1382,7 @@ impl AllocationManager {
                 return Err(e);
             }
         }
+        st.host_ports.retain(|u, _| known.contains(u));
         let act_changed = st.actuated.keys().any(|u| !known.contains(u))
             || st.pod_actuated.keys().any(|u| !known.contains(u))
             || st.actuation_dirty.keys().any(|u| !known.contains(u))
@@ -1678,6 +1791,98 @@ mod tests {
             panic!("expected Rejected");
         };
         assert_eq!(r.reason, "OutOfpods");
+    }
+
+    fn port_pod(uid: &str, ports: &[(&str, &str, i32)], sidecar: Option<i32>) -> Arc<PodObj> {
+        let mut c = container("c", "1m", "1Mi");
+        c.ports = ports
+            .iter()
+            .map(|&(ip, proto, port)| v1::ContainerPort {
+                host_ip: ip.to_owned(),
+                protocol: proto.to_owned(),
+                host_port: port,
+                container_port: 80,
+                ..v1::ContainerPort::default()
+            })
+            .collect();
+        let mut p = (*pod(uid, vec![c])).clone();
+        for (name, restart, port) in [
+            ("sidecar", Some("Always"), sidecar),
+            ("init", None, Some(7000)),
+        ] {
+            let Some(port) = port else { continue };
+            let mut ic = container(name, "1m", "1Mi");
+            ic.restart_policy = restart.map(str::to_owned);
+            ic.ports = vec![v1::ContainerPort {
+                host_port: port,
+                container_port: port,
+                ..v1::ContainerPort::default()
+            }];
+            p.0.spec.init_containers.push(ic);
+        }
+        Arc::new(p)
+    }
+
+    fn node_ports_rejected(m: &AllocationManager, p: &Arc<PodObj>) -> bool {
+        match m.add_pod(p) {
+            Err(AdmitError::Rejected(r)) => {
+                assert_eq!(r.reason, REASON_NODE_PORTS);
+                assert_eq!(r.message, MSG_NODE_PORTS);
+                true
+            }
+            Ok(_) => false,
+            Err(e) => panic!("unexpected {e:?}"),
+        }
+    }
+
+    fn np(m: &AllocationManager, uid: &str, ports: &[(&str, &str, i32)]) -> bool {
+        node_ports_rejected(m, &port_pod(uid, ports, None))
+    }
+
+    /// Conformance `[sig-apps] StatefulSet … Should recreate evicted
+    /// statefulset`: a pod pinned (`nodeName`) to a node where another
+    /// admitted pod already binds its `hostPort` is rejected at kubelet
+    /// admission (`NodePorts`, upstream `HostPortInfo.CheckConflict`
+    /// semantics) so the StatefulSet controller sees it `Failed` and
+    /// recreates it; once the holder terminates the port is free again.
+    #[test]
+    fn admission_rejects_conflicting_host_ports() {
+        let res = NodeResources {
+            pods: 110,
+            ..node(4000, 4 * GI)
+        };
+        let store = Arc::new(CheckpointDir::in_memory());
+        let m = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        // Empty IP / protocol sanitize to 0.0.0.0 / TCP.
+        assert!(!np(&m, "holder", &[("", "", 21017)]));
+        assert!(np(&m, "ss-0", &[("", "TCP", 21017)]));
+        assert!(np(&m, "ip", &[("10.0.0.1", "", 21017)]));
+        // Another protocol does not conflict; re-admitting the holder never
+        // conflicts with itself.
+        assert!(!np(&m, "udp", &[("", "UDP", 21017)]));
+        assert!(!np(&m, "holder", &[("", "", 21017)]));
+        // Specific IPs conflict only with the same IP or the wildcard.
+        assert!(!np(&m, "a1", &[("10.0.0.1", "TCP", 8080)]));
+        assert!(!np(&m, "a2", &[("10.0.0.2", "TCP", 8080)]));
+        assert!(np(&m, "a3", &[("10.0.0.2", "TCP", 8080)]));
+        assert!(np(&m, "any", &[("", "TCP", 8080)]));
+        // A restartable (sidecar) init container's host port counts; a
+        // plain init container's (7000 in every `port_pod`) does not.
+        assert!(!node_ports_rejected(&m, &port_pod("side", &[], Some(9000))));
+        assert!(np(&m, "side2", &[("", "", 9000)]));
+        // Pods without host ports are never NodePorts-rejected.
+        assert!(!np(&m, "plain", &[]));
+        // A rejected pod never held the port; a terminated holder frees it.
+        m.remove_pod("holder").unwrap();
+        assert!(!np(&m, "ss-0b", &[("", "", 21017)]));
+        drop(m);
+
+        // After a kubelet restart the re-admitted pod re-claims its port.
+        let m = AllocationManager::new(&res, store).unwrap();
+        assert!(!np(&m, "ss-0b", &[("", "", 21017)]));
+        assert!(np(&m, "late", &[("", "", 21017)]));
+        m.retain(&HashSet::new()).unwrap();
+        assert!(!np(&m, "late", &[("", "", 21017)]));
     }
 
     /// Upstream `TestHandlePodResourcesResize` cases: CPU and memory decrease
