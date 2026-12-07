@@ -85,7 +85,7 @@ AGENT_BINS = ("rustkube", "rustkube-anchor", "rustkube-rt", "rustkube-launch")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 PROC = Path("/proc")
 DEFAULT_REMOTE_BASE = "/var/lib/rk-two-node"
-DEFAULT_IMAGE = "busybox:1.37"
+DEFAULT_IMAGE = "docker.io/library/alpine:3.21"
 
 DEFAULT_API_PORT = 16443
 DEFAULT_METRICS_PORT = 16260
@@ -1736,7 +1736,9 @@ def sleeper_pod(ns: str, name: str, node: str, how: str, image: str, run_id: str
 
 
 def web_pod(ns: str, name: str, node: str, image: str, run_id: str) -> dict:
-    script = f"mkdir -p /tmp/w && echo {WEB_MARKER} > /tmp/w/index.html && exec httpd -f -p 8080 -h /tmp/w"
+    # `alpine:3.21` has working TLS `wget` against rustls (unlike busybox's
+    # `ssl_client`) and BusyBox `nc -lk -p 8080 -e` (Alpine omits `httpd`).
+    script = f"exec nc -lk -p 8080 -e sh -c 'printf \"HTTP/1.0 200 OK\\r\\nConnection: close\\r\\n\\r\\n{WEB_MARKER}\\n\"'"
     return _pod(ns, name, node, "nodeName", image, run_id, script, "Always")
 
 
