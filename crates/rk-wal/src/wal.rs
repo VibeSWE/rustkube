@@ -330,8 +330,9 @@ impl<S: BlockStore> Wal<S> {
         }
         st.spare = batch;
         let release = Self::scratch_round(&mut st, big);
-        self.cv.notify_all();
         drop(st);
+        // Wake with the state lock released: woken waiters do not queue behind this leader.
+        self.cv.notify_all();
         if release {
             eng.release_scratch();
         }
