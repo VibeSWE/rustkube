@@ -218,15 +218,16 @@ async fn hybrid_backend_mounts_adopted_local_path_pv_in_process_without_copy() {
     let lp = d.config().local_path_roots[0].canonicalize().unwrap();
     let dir = local_path_dir(&lp, "pvc-9c2", "shop", "orders");
     let before = fingerprint(&dir);
-    let mut pv = local_path_pv("pvc-9c2", dir.to_str().unwrap(), "node-a");
-    pv.metadata
-        .annotations
-        .get_or_insert_with(std::collections::BTreeMap::new)
-        .insert(
-            rk_csi_local::local_path::OWNERSHIP_HANDOFF_ANNOTATION.to_owned(),
-            "true".to_owned(),
-        );
+    let pv = local_path_pv("pvc-9c2", dir.to_str().unwrap(), "node-a");
     let m = migrate_pv(&pv, DRIVER_NAME, false).unwrap();
+    assert!(
+        !m.csi
+            .volume_attributes
+            .as_ref()
+            .unwrap()
+            .contains_key(rk_csi_local::local_path::CTX_OWNERSHIP_HANDOFF),
+        "migrate_pv must never synthesize ownership-handoff in spec.csi.volumeAttributes"
+    );
 
     let backend = HybridBackend::new(d.clone(), CsiRegistryBackend::new(CsiPluginRegistry::new()));
     // Foreign drivers are routed to the registry backend (unregistered here).
@@ -249,9 +250,20 @@ async fn hybrid_backend_mounts_adopted_local_path_pv_in_process_without_copy() {
     )
     .unwrap();
     let p = PodUid::new("pod-lp").unwrap();
+    let mut spec = CsiVolumeSpec::from_persistent_volume(
+        "pvc-9c2",
+        &m.csi,
+        AccessModeKind::SingleNodeWriter,
+        &[],
+        false,
+    );
+    // Simulate kubelet deriving live consent from the PV's current annotation.
+    spec.volume_attributes.insert(
+        rk_csi_local::local_path::CTX_OWNERSHIP_HANDOFF.to_owned(),
+        "true".to_owned(),
+    );
     mgr.add_pod(
-        &PodVolumes::new(p.clone(), "shop", "web-0")
-            .with_volume("orders", pv_spec("pvc-9c2", &m.csi)),
+        &PodVolumes::new(p.clone(), "shop", "web-0").with_volume("orders", VolumeSpec::Csi(spec)),
     )
     .unwrap();
     mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
