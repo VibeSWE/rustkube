@@ -43,7 +43,7 @@
 
 use core::fmt::Write;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
@@ -346,6 +346,9 @@ pub struct CollectCtx {
     deadline: Instant,
     budget: Cell<usize>,
     used: Cell<usize>,
+    /// Successful deadline checks left before the context counts as
+    /// expired ([`Self::expire_after_checks`]); `None` = wall clock only.
+    checks_left: Cell<Option<usize>>,
 }
 
 impl CollectCtx {
@@ -363,7 +366,18 @@ impl CollectCtx {
             deadline,
             budget: Cell::new(fs_entries),
             used: Cell::new(0),
+            checks_left: Cell::new(None),
         }
+    }
+
+    /// Deterministic expiry for tests: after `checks` successful
+    /// [`Self::check`] calls the context counts as past its deadline (in
+    /// addition to the wall clock), so a test can expire a collection at an
+    /// exact point, e.g. in the middle of a container loop.
+    #[must_use]
+    pub fn expire_after_checks(self, checks: usize) -> Self {
+        self.checks_left.set(Some(checks));
+        self
     }
 
     /// The request options.
@@ -384,9 +398,15 @@ impl CollectCtx {
     /// [`SummaryError::DeadlineExceeded`].
     pub fn check(&self) -> Result<(), SummaryError> {
         if Instant::now() >= self.deadline {
-            Err(SummaryError::DeadlineExceeded)
-        } else {
-            Ok(())
+            return Err(SummaryError::DeadlineExceeded);
+        }
+        match self.checks_left.get() {
+            Some(0) => Err(SummaryError::DeadlineExceeded),
+            Some(n) => {
+                self.checks_left.set(Some(n - 1));
+                Ok(())
+            }
+            None => Ok(()),
         }
     }
 
@@ -1171,7 +1191,7 @@ pub struct DiskUsage {
 struct Walk<'a> {
     ctx: &'a CollectCtx,
     dev: u64,
-    seen: HashSet<(u64, u64)>,
+    seen: BTreeSet<(u64, u64)>,
     entries: usize,
     max_entries: usize,
     usage: DiskUsage,
@@ -1261,7 +1281,7 @@ pub fn du_fd(
     let mut walk = Walk {
         ctx,
         dev: id.0,
-        seen: HashSet::from([id]),
+        seen: BTreeSet::from([id]),
         entries: 0,
         max_entries,
         usage: DiskUsage {
@@ -1744,11 +1764,11 @@ impl SummaryCollector {
         let mut pod_raws: Vec<(Raw, Vec<Raw>)> = Vec::with_capacity(pods.len());
         for p in pods {
             ctx.check()?;
-            let ctrs: Vec<Raw> = p
-                .containers
-                .iter()
-                .map(|c| self.container_raw(&c.usage))
-                .collect();
+            let mut ctrs: Vec<Raw> = Vec::with_capacity(p.containers.len());
+            for c in &p.containers {
+                ctx.check()?;
+                ctrs.push(self.container_raw(&c.usage));
+            }
             let mut pod = match &p.cgroup_rel_path {
                 Some(rel) => self.read_cgroup(rel),
                 None => Raw::default(),
@@ -2015,6 +2035,8 @@ impl SummaryCollector {
         let mut cgroups: Vec<(String, Vec<u32>)> = Vec::new();
         let mut containers = Vec::with_capacity(p.containers.len());
         for (c, raw) in p.containers.iter().zip(ctrs) {
+            // Every container, whether or not it has a log directory.
+            ctx.check()?;
             let mut logs = None;
             if full {
                 if let ContainerUsage::Cgroup(rel) = &c.usage {
@@ -2799,6 +2821,30 @@ mod tests {
             du_fd(fd.as_fd(), 1_000, &expired),
             Err(SummaryError::DeadlineExceeded)
         );
+    }
+
+    /// A deadline that passes in the MIDDLE of a container loop (after the
+    /// pod-level checks succeeded) stops the collection there: first in the
+    /// raw CPU / memory loop, then in the per-container assembly loop.
+    #[test]
+    fn deadline_expiring_mid_container_loop_stops_collection() {
+        let fx = fixture();
+        let c = SummaryCollector::new(fx.paths.clone());
+        // cpu+memory only (no walks): checks are start, pod, ctr a, ctr b
+        // (raw loop), pod (assembly), ctr a, ctr b (assembly), end = 8.
+        let run = |checks: usize| {
+            let ctx = ctx_with(ONLY).expire_after_checks(checks);
+            c.collect_at("n1", &fx.pods, &ctx, 1_800_000_000, Instant::now())
+        };
+        assert!(run(8).is_ok(), "8 checks complete the collection");
+        // 3 checks: start + pod + ctr a pass, ctr b (raw loop) fails.
+        assert_eq!(run(3), Err(SummaryError::DeadlineExceeded));
+        // 6 checks: the raw loop and the pod assembly check pass, ctr b of the
+        // assembly loop fails.
+        assert_eq!(run(6), Err(SummaryError::DeadlineExceeded));
+        for n in 0..8 {
+            assert_eq!(run(n), Err(SummaryError::DeadlineExceeded), "{n} checks");
+        }
     }
 
     /// Every walk of one request draws from one shared entry budget.

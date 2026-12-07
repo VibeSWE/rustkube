@@ -50,6 +50,7 @@
 //! kubelet volume directories itself, fd-confined below the pinned log root
 //! and pods directory — what the OpenTelemetry `kubeletstats` receiver reads.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -646,9 +647,39 @@ pub fn summary_pods(
             .zip(rt_uid.as_ref())
             .and_then(|(parent, u)| pod_cgroup(parent, u).ok())
             .map(|d| rel_to(&layout.cgroup_root, &d));
+        // Raw statuses, the deadline checked for EACH before any work on it
+        // (spec lookup through a name map, never a scan per status).
+        let regular: BTreeMap<&str, &Container> = p
+            .spec
+            .containers
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        let init: BTreeMap<&str, &Container> = p
+            .spec
+            .init_containers
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        let st = &p.status;
+        let statuses = st
+            .container_statuses
+            .iter()
+            .map(|cs| (regular.get(cs.name.as_str()).copied(), cs))
+            .chain(
+                st.init_container_statuses
+                    .iter()
+                    .map(|cs| (init.get(cs.name.as_str()).copied(), cs)),
+            )
+            .chain(st.ephemeral_container_statuses.iter().map(|cs| (None, cs)));
         let mut containers = Vec::new();
-        for c in running_containers(p) {
+        for (spec, cs) in statuses {
             ctx.check()?;
+            let Some(c) = running_container(spec, cs) else {
+                continue;
+            };
             let usage = match mode {
                 UsageMode::Fake => {
                     let (cpu_ns, memory_bytes) = fake_usage(&c, now_ms);
@@ -1224,7 +1255,8 @@ mod tests {
     }
 
     /// The `/stats/summary` inventory honours the request deadline inside
-    /// its per-pod / per-container resolution loop.
+    /// its per-pod / per-container resolution loop, including a deadline that
+    /// passes in the middle of the container loop.
     #[test]
     fn summary_pods_check_the_request_deadline() {
         let layout = SummaryLayout {
@@ -1247,6 +1279,21 @@ mod tests {
         assert_eq!(
             summary_pods(&pods, "n1", &UsageMode::Fake, &layout, 2_000_000, &expired),
             Err(SummaryError::DeadlineExceeded)
+        );
+        // Checks: the pod, then one per raw container status (2). Three
+        // succeed; two (pod + first container) expire before the second.
+        let after = |n: usize| {
+            CollectCtx::new(
+                rk_kubelet_streaming::summary::SummaryOptions::default(),
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .expire_after_checks(n)
+        };
+        assert!(summary_pods(&pods, "n1", &UsageMode::Fake, &layout, 2_000_000, &after(3)).is_ok());
+        assert_eq!(
+            summary_pods(&pods, "n1", &UsageMode::Fake, &layout, 2_000_000, &after(2)),
+            Err(SummaryError::DeadlineExceeded),
+            "deadline passing mid container loop"
         );
     }
 }
