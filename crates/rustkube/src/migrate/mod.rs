@@ -54,8 +54,10 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
   validated (built-ins with the API server's storage codecs, custom resources against
   their CRD's structural schema). uids, labels, specs and statuses are preserved;
   revisions keep their order (resourceVersion = 1000000000000 + source revision).
-  Events, lease-bound keys, allocator state and server-owned default/kubernetes
-  objects are skipped (listed); unrecognized or unserved keys fail closed (exit 6).
+  Events, lease-bound keys, allocator state, server-owned default/kubernetes and
+  unserved built-in resources are skipped (listed); DRA keys require an etcd v1
+  snapshot (non-v1, unserved DRA, or non-etcd DRA keys fail closed as mandatory
+  rejects, exit 6).
 
       --data-dir DIR            target data dir: absent or empty unless --force
                                 (optional when --precheck is set)

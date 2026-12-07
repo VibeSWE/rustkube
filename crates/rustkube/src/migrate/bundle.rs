@@ -208,31 +208,22 @@ fn flatten(doc: Value, out: &mut Vec<Value>, depth: usize) -> Result<(), Error> 
                 flatten(d, out, depth + 1)?;
             }
         }
-        Value::Object(mut o) => {
-            // Kubernetes Lists never carry `metadata.name`; a singular custom
-            // resource whose kind ends in `List` (e.g. `ShoppingList`) does.
-            let has_name = o
-                .get("metadata")
-                .and_then(|m| m.get("name"))
-                .and_then(Value::as_str)
-                .is_some_and(|n| !n.is_empty());
-            let is_list = !has_name
-                && o.get("kind")
+        Value::Object(mut o) => match o.remove("items") {
+            Some(Value::Array(a))
+                if o.get("kind")
                     .and_then(Value::as_str)
-                    .is_some_and(|k| k.ends_with("List"));
-            match o.remove("items") {
-                Some(Value::Array(a)) if is_list => {
-                    for d in a {
-                        flatten(d, out, depth + 1)?;
-                    }
+                    .is_some_and(|k| k.ends_with("List")) =>
+            {
+                for d in a {
+                    flatten(d, out, depth + 1)?;
                 }
-                Some(other) => {
-                    o.insert("items".to_owned(), other);
-                    out.push(Value::Object(o));
-                }
-                None => out.push(Value::Object(o)),
             }
-        }
+            Some(other) => {
+                o.insert("items".to_owned(), other);
+                out.push(Value::Object(o));
+            }
+            None => out.push(Value::Object(o)),
+        },
         _ => {
             return Err(Error::new(
                 ErrorKind::Corrupt,
@@ -268,7 +259,11 @@ fn builtin(api_version: &str, kind: &str) -> Option<&'static ResourceDef> {
     {
         return Some(&registry::HORIZONTALPODAUTOSCALERS);
     }
-    registry::served(true, true, false).find(|d| d.kind == kind && d.api_version() == api_version)
+    registry::ALL
+        .iter()
+        .copied()
+        .chain([&registry::CUSTOMRESOURCEDEFINITIONS])
+        .find(|d| d.kind == kind && d.api_version() == api_version)
 }
 
 /// Failure from mapping a bundle item to a storage key.
