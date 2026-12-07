@@ -5276,5 +5276,75 @@ class OptimizeAndRedactionTests(unittest.TestCase):
                 self.assertNotIn(needle, text, f"{path.name}: contains {needle!r}")
 
 
+
+class FailureDiagnosticsTests(unittest.TestCase):
+    """A teardown that never converges and a server that does not exit 0 on
+    SIGTERM must leave evidence in the report: the run directory (and the
+    server log in it) is removed by the teardown."""
+
+    def test_leftover_diagnostics_capture_warning_events_and_pod_state(self) -> None:
+        events = {"items": [
+            {"involvedObject": {"kind": "Pod", "name": "sonobuoy"}, "reason": "FailedKillPod", "count": 7,
+             "lastTimestamp": "2026-12-07T09:20:00Z", "message": "stop sandbox: " + "x" * 2000},
+            {"involvedObject": {"kind": "Pod", "name": "sonobuoy"}, "reason": "FailedSync", "count": 1,
+             "lastTimestamp": "2026-12-07T09:17:00Z", "message": "error syncing pod"},
+        ]}
+        pods = {"items": [{
+            "metadata": {"name": "sonobuoy", "uid": "u1", "deletionTimestamp": "2026-12-07T09:16:46Z",
+                         "deletionGracePeriodSeconds": 30},
+            "status": {"phase": "Failed", "containerStatuses": [
+                {"name": "kube-sonobuoy", "state": {"terminated": {"exitCode": 2}}}]},
+        }]}
+        seen: list[tuple[str, ...]] = []
+
+        class Tools:
+            def kubectl_run(self, *args: str, timeout: float = 60.0) -> dict[str, Any]:
+                seen.append(args)
+                doc = events if args[1] == "events" else pods
+                return {"argv": ["kubectl", *args], "rc": 0, "stdout": json.dumps(doc), "stderr": "", "timed_out": False}
+
+        diag = sq.leftover_diagnostics(Tools())  # type: ignore[arg-type]
+        self.assertIn(("get", "events", "--field-selector", "type=Warning", "-n", sq.SONOBUOY_NS, "-o", "json"), seen)
+        self.assertEqual([e["reason"] for e in diag["warning_events"]], ["FailedSync", "FailedKillPod"], "oldest first")
+        self.assertEqual(len(diag["warning_events"][1]["message"]), sq.DIAG_MESSAGE_LIMIT)
+        self.assertEqual(diag["pods"][0]["phase"], "Failed")
+        self.assertEqual(diag["pods"][0]["deletionGracePeriodSeconds"], 30)
+        self.assertEqual(diag["pods"][0]["containers"], {"kube-sonobuoy": {"terminated": {"exitCode": 2}}})
+        self.assertNotIn("errors", diag)
+
+    def test_leftover_diagnostics_record_query_failures(self) -> None:
+        class Tools:
+            def kubectl_run(self, *args: str, timeout: float = 60.0) -> dict[str, Any]:
+                return {"argv": ["kubectl", *args], "rc": 1, "stdout": "", "stderr": "connection refused", "timed_out": False}
+
+        diag = sq.leftover_diagnostics(Tools())  # type: ignore[arg-type]
+        self.assertEqual(len(diag["errors"]), 2)
+        self.assertNotIn("pods", diag)
+
+    def test_verified_teardown_runs_no_diagnostics(self) -> None:
+        with mock.patch.object(sq, "verify_teardown", return_value={"verified": True, "leftovers": []}), \
+                mock.patch.object(sq, "leftover_diagnostics", side_effect=AssertionError("must not run")):
+            self.assertEqual(sq.verify_teardown_diagnosed(None, 1.0, None), {"verified": True, "leftovers": []})  # type: ignore[arg-type]
+        with mock.patch.object(sq, "verify_teardown", return_value={"verified": False, "leftovers": ["namespace: x"]}), \
+                mock.patch.object(sq, "leftover_diagnostics", side_effect=RuntimeError("boom")):
+            td = sq.verify_teardown_diagnosed(None, 1.0, None)  # type: ignore[arg-type]
+        self.assertFalse(td["verified"])
+        self.assertEqual(td["leftover_diagnostics"], {"errors": ["RuntimeError: boom"]})
+
+    def test_server_log_excerpt_keeps_problem_lines_and_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            log = pathlib.Path(d) / "server.log"
+            lines = [f"info line {i}" for i in range(500)]
+            lines[10] = "ts=1 level=error component=kubelet event=stop_failed error=\"remove sandbox: busy\""
+            lines[20] = "error: shutdown failed: kubelet teardown"
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            ex = sq.server_log_excerpt(log)
+            self.assertIn("stop_failed", ex["problem_lines"])
+            self.assertIn("shutdown failed", ex["problem_lines"])
+            self.assertNotIn("info line 5\n", ex["problem_lines"])
+            self.assertTrue(ex["tail"].endswith("info line 499"))
+            self.assertIn("error", sq.server_log_excerpt(pathlib.Path(d) / "missing.log"))
+
+
 if __name__ == "__main__":
     unittest.main()

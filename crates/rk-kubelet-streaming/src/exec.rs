@@ -979,7 +979,7 @@ async fn pump_pty(
     let done_fut = async move {
         let out_fut = async move {
             if opts.stdout {
-                pump_fd_out(&reader_io, Channel::Stdout, &out_tx).await;
+                pump_fd_out(&reader_io, Channel::Stdout, &out_tx, None).await;
             }
         };
         let ((), exit_res) = tokio::join!(out_fut, exit);
@@ -1158,17 +1158,24 @@ async fn pump_pipes(
         .transpose()
         .map_err(crate::error::BackendError::from)?;
 
+    // An attached TTY's output is interactive: never delayed. Plain pipes coalesce a
+    // burst's back-to-back writes into one frame ([`PIPE_OUTPUT_COALESCE`]).
+    let out_coalesce = if master.is_some() {
+        None
+    } else {
+        Some(PIPE_OUTPUT_COALESCE)
+    };
     let out_tx = tx.clone();
     let err_tx = tx.clone();
     let done_fut = async move {
         let out_fut = async move {
             if let Some(fd) = stdout_io {
-                pump_fd_out(&fd, Channel::Stdout, &out_tx).await;
+                pump_fd_out(&fd, Channel::Stdout, &out_tx, out_coalesce).await;
             }
         };
         let err_fut = async move {
             if let Some(fd) = stderr_io {
-                pump_fd_out(&fd, Channel::Stderr, &err_tx).await;
+                pump_fd_out(&fd, Channel::Stderr, &err_tx, Some(PIPE_OUTPUT_COALESCE)).await;
             }
         };
         let ((), (), exit_res) = tokio::join!(out_fut, err_fut, exit);
@@ -1270,21 +1277,79 @@ async fn drain_fd(fd: Option<FdIo>) {
     }
 }
 
-async fn pump_fd_out(fd: &FdIo, channel: Channel, tx: &mpsc::Sender<ChannelMsg>) {
-    let mut buf = vec![0u8; IO_CHUNK_BYTES];
-    loop {
-        match fd.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let slice = buf.get(..n).unwrap_or_default();
-                if tx
-                    .send(ChannelMsg::Data(channel, Bytes::copy_from_slice(slice)))
-                    .await
-                    .is_err()
-                {
-                    break;
+/// Pipe (non-TTY) output read within this window of a burst's first read
+/// rides the same frame.
+///
+/// A program's last writes before it exits are typically separate `write(2)`s
+/// microseconds apart, e.g. `gzip.Writer.Close` flushes the final deflate block
+/// and only then writes the 8-byte CRC32/ISIZE trailer. A reader that wakes
+/// between the two would otherwise ship the trailer as its own frame. Consumers
+/// such as `sonobuoy retrieve` stop at the tar EOF inside the gzip stream and then
+/// reject any non-zero byte still unread on the exec stdout pipe ("non-zero data
+/// (byte N) read after tar EOF"). They only work when the stream's tail arrives in
+/// the same frame as the data before it. Upstream's multi-hop CRI path
+/// (shim → fifo → containerd → kubelet) coalesces those writes in practice.
+/// This window gives the single-hop fd pump the same tail framing. Interactive
+/// TTY output is never delayed ([`pump_pty`] passes no window).
+pub(crate) const PIPE_OUTPUT_COALESCE: Duration = Duration::from_millis(5);
+
+/// Largest coalesced pipe-output frame (upstream `io.Copy` buffer size).
+const PIPE_OUTPUT_FRAME_BYTES: usize = 32 * 1024;
+
+/// Forwards `fd` to EOF as `channel` data, byte-exact: every byte read is sent once,
+/// in order, and nothing else is ever added to the channel.
+///
+/// With `coalesce`, after a burst's first read the pump keeps reading for up to
+/// that long (or until [`PIPE_OUTPUT_FRAME_BYTES`] are buffered, or EOF), so
+/// back-to-back writes, notably a program's final writes before it exits, leave
+/// as one frame ([`PIPE_OUTPUT_COALESCE`]).
+async fn pump_fd_out(
+    fd: &FdIo,
+    channel: Channel,
+    tx: &mpsc::Sender<ChannelMsg>,
+    coalesce: Option<Duration>,
+) {
+    let Some(window) = coalesce else {
+        let mut buf = vec![0u8; IO_CHUNK_BYTES];
+        loop {
+            match fd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let slice = buf.get(..n).unwrap_or_default();
+                    if tx
+                        .send(ChannelMsg::Data(channel, Bytes::copy_from_slice(slice)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
+        }
+        return;
+    };
+    let mut buf = vec![0u8; PIPE_OUTPUT_FRAME_BYTES];
+    loop {
+        let mut filled = match fd.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        let mut eof = false;
+        let deadline = tokio::time::Instant::now() + window;
+        while let Some(room) = buf.get_mut(filled..).filter(|r| !r.is_empty()) {
+            // `FdIo::read` is cancel safe: the syscall runs inside one poll.
+            match tokio::time::timeout_at(deadline, fd.read(room)).await {
+                Err(_elapsed) => break,
+                Ok(Ok(0) | Err(_)) => {
+                    eof = true;
+                    break;
+                }
+                Ok(Ok(n)) => filled += n,
+            }
+        }
+        let frame = Bytes::copy_from_slice(buf.get(..filled).unwrap_or_default());
+        if tx.send(ChannelMsg::Data(channel, frame)).await.is_err() || eof {
+            return;
         }
     }
 }
@@ -1525,6 +1590,109 @@ mod tests {
             }
         }
         assert_eq!(stdout_bytes, b"out-marker\n");
+    }
+
+    /// `sonobuoy retrieve` regression ("non-zero data \r (byte 13) read after tar
+    /// EOF"): `/sonobuoy splat` writes a gzip'd tar to exec stdout, and its final
+    /// deflate flush and 8-byte gzip trailer are separate `write(2)`s. Stdout must
+    /// be byte-exact (every byte once, in order, nothing appended after the
+    /// end-of-archive NUL blocks). The trailer must leave in the same frame as the
+    /// bytes before it, never alone, because the client stops reading at tar EOF
+    /// and rejects any non-zero byte still unread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pipe_stdout_is_byte_exact_and_never_strands_the_trailing_write() {
+        use std::os::fd::OwnedFd;
+
+        fn write_all(fd: &OwnedFd, mut data: &[u8]) {
+            while !data.is_empty() {
+                let n = rustix::io::write(fd, data).expect("write pipe");
+                data = data.get(n..).unwrap_or_default();
+            }
+        }
+
+        // Pseudo-binary body (every byte value, NULs, `\n`, `\r`), then a final
+        // "deflate block" ending in two 512-byte NUL tar EOF blocks, then the
+        // trailer as its own write.
+        let body: Vec<u8> = (0..20_000u32)
+            .map(|i| u8::try_from((i * 7 + i / 3) % 256).unwrap_or(0))
+            .collect();
+        let mut last_block: Vec<u8> = (0..300u32)
+            .map(|i| u8::try_from((i * 13) % 256).unwrap_or(0))
+            .collect();
+        last_block.extend_from_slice(&[0u8; 1024]);
+        let trailer: [u8; 8] = [0x0d, 0x0a, 0xff, 0x00, 0x01, 0x80, 0x0d, 0x7f];
+        let mut expected = body.clone();
+        expected.extend_from_slice(&last_block);
+        expected.extend_from_slice(&trailer);
+
+        let (out_r, out_w) = rustix::pipe::pipe().expect("pipe");
+        let (written_tx, written_rx) = tokio::sync::oneshot::channel::<()>();
+        let (body_w, last_w) = (body.clone(), last_block.clone());
+        std::thread::spawn(move || {
+            // Small writes like Go's flate bit writer (~240 B each).
+            for chunk in body_w.chunks(240) {
+                write_all(&out_w, chunk);
+            }
+            // Let the pump flush the body, then the program's final writes.
+            std::thread::sleep(Duration::from_millis(60));
+            for chunk in last_w.chunks(240) {
+                write_all(&out_w, chunk);
+            }
+            write_all(&out_w, &trailer);
+            drop(out_w); // the process exits: EOF
+            let _sent = written_tx.send(());
+        });
+        let exit: crate::backend::ExitFuture = Box::pin(async move {
+            drop(written_rx.await);
+            Ok(0)
+        });
+        let (tx, mut out_rx) = mpsc::channel(4096);
+        let (_stdin_tx, stdin_rx) = mpsc::channel(1);
+        let opts = StreamOptions {
+            stdin: false,
+            stdout: true,
+            stderr: false,
+            tty: false,
+        };
+        let code = tokio::time::timeout(
+            Duration::from_secs(30),
+            pump_pipes(
+                PipeStdio {
+                    stdin: None,
+                    stdout: Some(out_r),
+                    stderr: None,
+                    tty_master: None,
+                },
+                opts,
+                exit,
+                &tx,
+                stdin_rx,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("pipe exec must finish")
+        .expect("exit");
+        assert_eq!(code, 0);
+        drop(tx);
+        let mut frames: Vec<Bytes> = Vec::new();
+        while let Some(msg) = out_rx.recv().await {
+            match msg {
+                ChannelMsg::Data(Channel::Stdout, b) => frames.push(b),
+                other => panic!("unexpected message on a stdout-only exec: {other:?}"),
+            }
+        }
+        let got: Vec<u8> = frames.iter().flat_map(|f| f.iter().copied()).collect();
+        assert_eq!(got.len(), expected.len(), "stdout byte count");
+        assert!(got == expected, "stdout must be byte-exact");
+        assert!(frames.iter().all(|f| !f.is_empty()), "no empty frames");
+        let last = frames.last().expect("at least one frame");
+        assert!(
+            last.ends_with(&trailer) && last.len() >= last_block.len() + trailer.len(),
+            "the trailing write must share a frame with the final block (last frame {} B)",
+            last.len()
+        );
     }
 
     async fn collect_ws_exec_no_255<R: AsyncRead + Unpin>(
