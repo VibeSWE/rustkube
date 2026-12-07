@@ -1906,9 +1906,64 @@ impl CriPodRuntime {
         }
     }
 
+    /// Astra R3 P1-2: the container namespace options for sandbox `sb`,
+    /// taken from the runtime's own record of it
+    /// (`PodSandboxStatus.linux.namespaces.options`, fetched now for that
+    /// sandbox id) — never from its creation annotations alone. The status
+    /// must report options whose network / PID / IPC modes equal the ones
+    /// the sandbox was requested with (`sandbox_cfg`); anything else
+    /// (unreported, `TARGET`, a discrepancy) fails closed. The user
+    /// namespace is the requested one (proven separately by
+    /// [`Self::check_container_user_namespace`]).
+    ///
+    /// # Errors
+    /// CRI failure, or unreported / mismatching namespace options.
+    async fn verified_namespace_options(
+        &self,
+        sb: &PodSandbox,
+        sandbox_cfg: &SandboxConfig,
+    ) -> Result<NamespaceOption> {
+        let st = self.client.pod_sandbox_status(&sb.id).await?;
+        let want = pod_namespace_options(sandbox_cfg);
+        let reported = st
+            .status
+            .as_ref()
+            .and_then(|s| s.linux.as_ref())
+            .and_then(|l| l.namespaces.as_ref())
+            .and_then(|n| n.options.as_ref());
+        let Some(o) = reported else {
+            return Err(kerr(
+                ErrorKind::Runtime,
+                format!(
+                    "sandbox {} does not report its namespace options (PodSandboxStatus \
+                     linux.namespaces.options); refusing to create a container in it",
+                    sb.id
+                ),
+            ));
+        };
+        if (o.network, o.pid, o.ipc) != (want.network, want.pid, want.ipc) {
+            return Err(kerr(
+                ErrorKind::Runtime,
+                format!(
+                    "sandbox {} reports namespace modes (network, pid, ipc) = ({}, {}, {}) \
+                     but was requested with ({}, {}, {}); refusing to create a container in it",
+                    sb.id, o.network, o.pid, o.ipc, want.network, want.pid, want.ipc
+                ),
+            ));
+        }
+        Ok(NamespaceOption {
+            network: o.network,
+            pid: o.pid,
+            ipc: o.ipc,
+            target_id: String::new(),
+            userns_options: want.userns_options,
+        })
+    }
+
     /// Builds the CRI `CreateContainerRequest` for `cfg` in sandbox `sb`,
     /// creating it from runtime image id `image_ref` with the handed-over
-    /// `mounts` ([`Self::handed_mounts`]).
+    /// `mounts` ([`Self::handed_mounts`]) and the sandbox's verified
+    /// `namespaces` ([`Self::verified_namespace_options`]).
     ///
     /// # Errors
     /// [`ErrorKind::Config`] for a log path outside the sandbox log
@@ -1919,6 +1974,7 @@ impl CriPodRuntime {
         sb: &PodSandbox,
         image_ref: &str,
         mounts: Vec<CriMount>,
+        namespaces: NamespaceOption,
     ) -> Result<CreateContainerRequest> {
         let sandbox_cfg = self.sandbox_config_of(sb);
         let attempt = sb.metadata.as_ref().map_or(0, |m| m.attempt);
@@ -1979,10 +2035,7 @@ impl CriPodRuntime {
             tty: cfg.tty,
             linux: Some(LinuxContainerConfig {
                 resources: Some(linux_resources(&cfg.resources)),
-                security_context: Some(security_context(
-                    &cfg.security,
-                    pod_namespace_options(&sandbox_cfg),
-                )),
+                security_context: Some(security_context(&cfg.security, namespaces)),
             }),
             ..crate::proto::ContainerConfig::default()
         };
@@ -2207,6 +2260,7 @@ impl CriPodRuntime {
         };
         let sandbox_cfg = self.sandbox_config_of(&sb);
         Box::pin(self.check_container_user_namespace(cfg, &sb, &sandbox_cfg)).await?;
+        let namespaces = Box::pin(self.verified_namespace_options(&sb, &sandbox_cfg)).await?;
         let attempt = sb.metadata.as_ref().map_or(0, |m| m.attempt);
         let sandbox_config = self.sandbox_config(&sandbox_cfg, attempt);
         let image_id = Box::pin(self.ensure_image(cfg, &sandbox_config)).await?;
@@ -2222,7 +2276,7 @@ impl CriPodRuntime {
             let user_namespaced =
                 sandbox_cfg.user_namespace.is_some() || sandbox_cfg.user_namespace_required;
             let (mounts, pins) = self.handed_mounts(cfg, &visibility, user_namespaced)?;
-            let req = self.container_request(cfg, &sb, &image_id, mounts)?;
+            let req = self.container_request(cfg, &sb, &image_id, mounts, namespaces)?;
             let cri = self.client.create_container(req).await?;
             Ok::<_, rk_kubelet::Error>((cri, pins))
         };

@@ -718,12 +718,52 @@ async fn host_pid_ipc_pod_never_adopts_a_mismatched_sandbox() {
 /// and torn down BEFORE any CNI `ADD` or container start, then re-created.
 #[tokio::test(start_paused = true)]
 async fn post_create_namespace_mode_mismatch_never_reaches_cni_or_start() {
+    post_create_mode_mismatch_cases().await;
+}
+
+/// Astra R3 P2-2: a `hostNetwork` pod whose raced sandbox was created in
+/// the POD network (observed `host_network = Some(false)`) is torn down
+/// with an idempotent CNI `DEL` (the leftover may hold a CNI IP) before
+/// `remove_sandbox`, then re-created in the host network (no `ADD`).
+#[tokio::test(start_paused = true)]
+async fn stale_pod_network_sandbox_of_host_network_pod_gets_cni_del() {
+    let h = Harness::start().await;
+    h.net.log_ops_to(Arc::clone(&h.rt));
+    let name = "race-hostnet";
+    let uid = format!("uid-{name}");
+    h.rt.race_sandbox_modes_on_next_create(&uid, (false, false, false, false));
+    let mut p = pod(name, vec![container("app")]);
+    p.spec.host_network = true;
+    h.api.force_next_uid("pods", &uid);
+    let _created = h.create_pod(&p);
+    wait_until(
+        "re-created in the host network",
+        Duration::from_secs(120),
+        || {
+            h.pod(name).is_some_and(|p| p.status.phase == "Running")
+                && h.rt.sandbox_config(&uid).is_some_and(|c| c.host_network)
+        },
+    )
+    .await;
+    let ops = h.rt.op_names();
+    let first = |prefix: String| ops.iter().position(|o| o.starts_with(&prefix));
+    let del_at = first(format!("cni_del {uid}")).expect("CNI DEL of the pod-network leftover");
+    let removed_at = first(format!("remove_sandbox {uid}")).expect("leftover torn down");
+    assert!(del_at < removed_at, "{ops:?}");
+    assert!(
+        first(format!("cni_add {uid}")).is_none(),
+        "hostNetwork: no ADD: {ops:?}"
+    );
+    h.kubelet.shutdown().await;
+}
+
+async fn post_create_mode_mismatch_cases() {
     let h = Harness::start().await;
     h.net.log_ops_to(Arc::clone(&h.rt));
     for (name, host, share) in [("race-host", true, false), ("race-share", false, true)] {
         let uid = format!("uid-{name}");
         let app = format!("app-{name}");
-        h.rt.race_sandbox_modes_on_next_create(&uid, (false, false, false));
+        h.rt.race_sandbox_modes_on_next_create(&uid, (false, false, false, false));
         let mut p = pod(name, vec![container(&app)]);
         p.spec.host_pid = host;
         p.spec.host_ipc = host;

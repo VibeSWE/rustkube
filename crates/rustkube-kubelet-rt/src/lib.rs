@@ -2982,19 +2982,28 @@ impl PodRuntime for RtPodRuntime {
                     let list = i
                         .call(REQUEST_TIMEOUT, Client::list_sandboxes)
                         .map_err(|e| rt_err("list sandboxes", &e))?;
-                    if let Some(found) = list.iter().find(|s| s.spec.pod_uid == uid) {
-                        let have = namespace_modes(&found.spec);
-                        if have != modes {
-                            return Err(err(
-                                ErrorKind::Runtime,
-                                "create sandbox",
-                                &format!(
-                                    "existing sandbox namespace modes \
-                                     (hostNetwork, hostPID, hostIPC, shareProcessNamespace) \
-                                     {have:?} differ from the request {modes:?}"
-                                ),
-                            ));
-                        }
+                    // Astra R3 P2-3: a conflicting sandbox that vanished
+                    // before it could be verified is never assumed to be
+                    // ours: retryable error, never `Ok(())`.
+                    let Some(found) = list.iter().find(|s| s.spec.pod_uid == uid) else {
+                        return Err(err(
+                            ErrorKind::Runtime,
+                            "create sandbox",
+                            "the runtime reported an existing sandbox that is gone before \
+                             its namespace modes could be verified; retry",
+                        ));
+                    };
+                    let have = namespace_modes(&found.spec);
+                    if have != modes {
+                        return Err(err(
+                            ErrorKind::Runtime,
+                            "create sandbox",
+                            &format!(
+                                "existing sandbox namespace modes \
+                                 (hostNetwork, hostPID, hostIPC, shareProcessNamespace) \
+                                 {have:?} differ from the request {modes:?}"
+                            ),
+                        ));
                     }
                 }
                 Err(e) => return Err(rt_err("create sandbox", &e)),
@@ -3437,6 +3446,15 @@ mod tests {
         assert!(
             exists.contains("if have != modes {"),
             "modes compared on AlreadyExists"
+        );
+        // Astra R3 P2-3: a vanished conflicting sandbox is an error.
+        let missing = exists.find("let Some(found) = list").unwrap_or(usize::MAX);
+        let retry = exists
+            .find("its namespace modes could be verified; retry")
+            .unwrap_or(0);
+        assert!(
+            missing < retry,
+            "vanished sandbox returns a retryable error"
         );
 
         sb.user_ns = Some(rk_kubelet::runtime::UserNsMapping {

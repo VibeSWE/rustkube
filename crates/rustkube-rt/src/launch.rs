@@ -7322,11 +7322,38 @@ pub fn run_pidns_stage(report: BorrowedFd<'_>) -> io::Result<()> {
     if let Err(e) = wire::send(report, &Msg::bare(Op::Launched), &[pidfd.as_fd()]) {
         return Err(kill_child(&mut child, e));
     }
-    if let Err(e) = recv_sync_byte(report, b'A', "the launcher's reaper placement ack") {
+    if let Err(e) = wait_placement_ack(report) {
         return Err(kill_child(&mut child, e));
     }
     drop(child);
     Ok(())
+}
+
+/// Astra R3 P1-1: blocks — with NO timeout — on `report` until the
+/// launcher acks the reaper's cgroup placement (`A`), or disconnects (EOF:
+/// it failed or crashed) / sends anything else / the read fails. The stage
+/// therefore never kills (and reaps) the reaper while the launcher still
+/// holds the socket and may yet place it; the launcher's own deadlines
+/// bound the wait (it kills the stage or closes the socket).
+///
+/// # Errors
+/// Anything but the ack.
+fn wait_placement_ack(report: BorrowedFd<'_>) -> io::Result<()> {
+    let mut buf = [0u8; 16];
+    let n = loop {
+        match rustix::io::read(report, &mut buf) {
+            Err(rustix::io::Errno::INTR) => {}
+            r => break r?,
+        }
+    };
+    match buf.get(..n) {
+        Some([b'A']) => Ok(()),
+        Some([]) => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "launcher disconnected before acking the reaper placement",
+        )),
+        _ => Err(bad("unexpected record instead of the reaper placement ack")),
+    }
 }
 
 /// Creates the reaper's cgroup leaf **fresh** (`EEXIST` is refused: a stale
@@ -7368,20 +7395,61 @@ fn create_pidns_init_leaf(path: &Path) -> io::Result<LeafGuard> {
 /// Detaches and removes `<dir>/proc` and `<dir>/pid` through the pinned
 /// sandbox directory (idempotent); returns how many were unmounted.
 fn unpin_pod_pid_ns_at(dir: BorrowedFd<'_>) -> usize {
-    use std::os::fd::AsRawFd as _;
-    let mut n = 0;
-    for (name, flags) in [
+    let mut errs = Vec::new();
+    unpin_pod_pid_ns_checked(dir, &mut errs)
+}
+
+/// [`unpin_pod_pid_ns_at`], recording every failure in `errs`.
+fn unpin_pod_pid_ns_checked(dir: BorrowedFd<'_>, errs: &mut Vec<String>) -> usize {
+    [
         (PROC_PIN_NAME, rustix::fs::AtFlags::REMOVEDIR),
         (PID_PIN_NAME, rustix::fs::AtFlags::empty()),
-    ] {
-        let p = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
-        if rustix::mount::unmount(p.as_str(), UnmountFlags::DETACH | UnmountFlags::NOFOLLOW).is_ok()
-        {
-            n += 1;
+    ]
+    .into_iter()
+    .filter(|(name, flags)| unpin_one_at(dir, name, *flags, errs))
+    .count()
+}
+
+/// Astra R3 P2-1: releases the pin `name` beneath the pinned directory
+/// `dir`: absent (`ENOENT`) is done; a pin on another device than `dir`
+/// (an nsfs / procfs mount) is detached through
+/// `/proc/self/fd/<dir>/<name>` (lazy; `EINVAL` = no longer a mount point);
+/// then it is removed (`unlinkat(dir, name, flags)`, `ENOENT` fine). Every
+/// other failure is recorded in `errs` — a pin that is still mounted or
+/// still present is never reported released (a same-device bind mount
+/// still fails the unlink with `EBUSY`). Returns whether a mount was
+/// detached.
+fn unpin_one_at(
+    dir: BorrowedFd<'_>,
+    name: &str,
+    flags: rustix::fs::AtFlags,
+    errs: &mut Vec<String>,
+) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let st = match rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(rustix::io::Errno::NOENT) => return false,
+        Err(e) => {
+            errs.push(format!("stat <sandbox>/{name}: {e}"));
+            return false;
         }
-        let _ = rustix::fs::unlinkat(dir, name, flags);
+    };
+    let mounted = !rustix::fs::fstat(dir).is_ok_and(|d| d.st_dev == st.st_dev);
+    let p = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
+    let unmounted = mounted
+        && match rustix::mount::unmount(p.as_str(), UnmountFlags::DETACH | UnmountFlags::NOFOLLOW) {
+            Ok(()) => true,
+            Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOENT) => false,
+            Err(e) => {
+                errs.push(format!("unmount <sandbox>/{name}: {e}"));
+                false
+            }
+        };
+    match rustix::fs::unlinkat(dir, name, flags) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => errs.push(format!("remove <sandbox>/{name}: {e}")),
     }
-    n
+    unmounted
 }
 
 /// `pidns-init` mode ([`pin_pod_pid_ns`]'s child): PID 1 of a fresh pod PID
@@ -7602,23 +7670,40 @@ pub fn unpin_sandbox(dir: &Path) -> usize {
 /// the pinned directory itself — and its pin file removed with
 /// `unlinkat(dir, <ns>)`. Returns how many namespaces were unmounted.
 pub fn unpin_sandbox_at(dir: BorrowedFd<'_>) -> usize {
-    use std::os::fd::AsRawFd as _;
-    let mut n = unpin_pod_pid_ns_at(dir);
-    for name in ["net", "ipc", "uts", crate::userns::USERNS_PIN_NAME] {
-        let p = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
-        if rustix::mount::unmount(p.as_str(), UnmountFlags::DETACH | UnmountFlags::NOFOLLOW).is_ok()
-        {
-            n += 1;
-        }
-        let _ = rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty());
+    match unpin_sandbox_at_checked(dir) {
+        Ok(n) | Err((n, _)) => n,
     }
-    let _ = rustix::fs::unlinkat(
-        dir,
-        crate::userns::USERNS_MAP_FILE,
-        rustix::fs::AtFlags::empty(),
-    );
-    let _ = rustix::fs::unlinkat(dir, ".userns.map.tmp", rustix::fs::AtFlags::empty());
-    n
+}
+
+/// Astra R3 P2-1: [`unpin_sandbox_at`] that reports failures: `Ok(n)` only
+/// once every pin (and the userns map files) is provably gone; otherwise
+/// `Err((n, why))` listing each pin that failed to unmount or unlink, so
+/// the caller keeps the sandbox queued for a retry.
+///
+/// # Errors
+/// `(unmounted, description)` of the failed pins.
+pub fn unpin_sandbox_at_checked(dir: BorrowedFd<'_>) -> Result<usize, (usize, String)> {
+    let mut errs = Vec::new();
+    let mut n = unpin_pod_pid_ns_checked(dir, &mut errs);
+    for name in ["net", "ipc", "uts", crate::userns::USERNS_PIN_NAME] {
+        n += usize::from(unpin_one_at(
+            dir,
+            name,
+            rustix::fs::AtFlags::empty(),
+            &mut errs,
+        ));
+    }
+    for name in [crate::userns::USERNS_MAP_FILE, ".userns.map.tmp"] {
+        match rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => errs.push(format!("remove <sandbox>/{name}: {e}")),
+        }
+    }
+    if errs.is_empty() {
+        Ok(n)
+    } else {
+        Err((n, errs.join("; ")))
+    }
 }
 
 /// Binary entry point: dispatches on the mode word; returns the process exit code.
@@ -11338,8 +11423,35 @@ mod tests {
         assert!(confined < rejoin, "join check only after confinement");
         assert!(!fn_body(src, "fn spawn_reaper_in_userns(").contains("stage.wait()"));
         let stage = fn_body(src, "pub fn run_pidns_stage(");
-        let ack = stage.find("recv_sync_byte(report, b'A'").unwrap();
+        let ack = stage.find("wait_placement_ack(report)").unwrap();
         assert!(ack < stage.find("drop(child);").unwrap());
+        // Astra R3 P1-1: no timeout on the ack wait.
+        let wait = fn_body(src, "fn wait_placement_ack(");
+        assert!(!wait.contains("wait_readable") && !wait.contains("TIMEOUT"));
+    }
+
+    /// Astra R3 P2-1: a pin that cannot be released is reported, never
+    /// discarded; absent pins and plain files are fine.
+    #[test]
+    fn unpin_sandbox_at_checked_reports_failures() {
+        use rustix::fs::{Mode, OFlags};
+        let dir = scratch("unpinchk");
+        std::fs::write(dir.join("ipc"), b"").unwrap();
+        std::fs::create_dir_all(dir.join("net").join("x")).unwrap();
+        let fd = rustix::fs::open(
+            &dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let (n, why) = unpin_sandbox_at_checked(fd.as_fd()).unwrap_err();
+        assert_eq!(n, 0);
+        assert!(why.contains("<sandbox>/net"), "{why}");
+        assert!(!dir.join("ipc").exists());
+        std::fs::remove_dir(dir.join("net").join("x")).unwrap();
+        std::fs::remove_dir(dir.join("net")).unwrap();
+        assert_eq!(unpin_sandbox_at_checked(fd.as_fd()), Ok(0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Astra R1 P1-6: `--share-pid` without `--isolation full` is refused

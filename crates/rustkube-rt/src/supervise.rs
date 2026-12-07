@@ -1830,9 +1830,13 @@ impl Rt {
             let ready = match &w.what {
                 // Astra R2 P1-7: not before the container's own leaf is
                 // provably empty.
-                WaitFor::Exit(id) => self
-                    .live(id)
-                    .is_none_or(|l| l.phase == Phase::Done && !l.leaf_cleanup_pending),
+                // R3 P1-4: nor while a recovered (slot-less) container's
+                // parked leaf is still populated.
+                WaitFor::Exit(id) => {
+                    self.live(id)
+                        .is_none_or(|l| l.phase == Phase::Done && !l.leaf_cleanup_pending)
+                        && !self.leaf_still_populated(id)
+                }
                 WaitFor::PodStopped(pod) => !self.pod_has_running(pod),
             };
             if !ready {
@@ -1853,9 +1857,26 @@ impl Rt {
     }
 
     pub(crate) fn pod_has_running(&self, pod: &PodUid) -> bool {
+        let pod_cg = crate::ids::pod_cgroup(&self.cfg.cgroup_parent, pod).ok();
         self.slots.iter().flatten().any(|l| {
             l.pod.as_ref() == Some(pod) && (l.phase != Phase::Done || l.leaf_cleanup_pending)
+        }) || self.busy_leaves.values().any(|leaf| {
+            // Astra R3 P1-4: a parked leaf of this pod (e.g. a container
+            // recovered without a live slot) that still holds workers.
+            pod_cg
+                .as_deref()
+                .is_some_and(|pc| leaf.parent() == Some(pc))
+                && leaf_populated(leaf)
         })
+    }
+
+    /// Astra R3 P1-4: container `id`'s leaf is parked in `busy_leaves` (a
+    /// recovered container without a live slot, or a finalized one whose
+    /// `rmdir` hit `EBUSY`) and still populated — it is not stopped yet.
+    pub(crate) fn leaf_still_populated(&self, id: &ContainerId) -> bool {
+        self.busy_leaves
+            .get(id)
+            .is_some_and(|leaf| leaf_populated(leaf))
     }
 }
 
@@ -1885,6 +1906,16 @@ fn kill_leaf_leftovers(leaf: Option<&std::path::Path>) -> (&'static str, bool) {
         Ok(ev) if !ev.populated => (if killed { "killed" } else { "empty" }, false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => ("gone", false),
         _ => (if killed { "killing" } else { "error" }, true),
+    }
+}
+
+/// `true` unless `leaf` provably holds no process: `populated 0`, or gone.
+/// An unreadable `cgroup.events` of an existing leaf counts as populated
+/// (fail closed).
+fn leaf_populated(leaf: &std::path::Path) -> bool {
+    match cgroup::read_cgroup_events(leaf) {
+        Ok(ev) => ev.populated,
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
     }
 }
 
@@ -2732,6 +2763,36 @@ mod tests {
         ] {
             assert!(src.contains(needle), "{needle}");
         }
+    }
+
+    /// Astra R3 P1-3 / P1-4: under `--isolation none` an existing leaf of
+    /// a container launched under `full` is still resolved; a parked
+    /// populated leaf (recovered container, no live slot) keeps that
+    /// container stopping and its pod running until it is empty.
+    #[test]
+    fn recovered_leaf_resolved_under_none_and_gates_stop() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("recleaf");
+        let pod = PodUid::new("rp").unwrap();
+        let id = ContainerId::new("rc").unwrap();
+        assert_eq!(rt.cfg.isolation, Isolation::None);
+        assert_eq!(rt.existing_leaf_for(&pod, &id), None, "no leaf on disk");
+        let leaf = crate::ids::container_leaf(&rt.cfg.cgroup_parent, &pod, &id).unwrap();
+        std::fs::create_dir_all(&leaf).unwrap();
+        assert_eq!(
+            rt.existing_leaf_for(&pod, &id).as_deref(),
+            Some(leaf.as_path())
+        );
+
+        std::fs::write(leaf.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        rt.busy_leaves.insert(id, leaf.clone());
+        assert!(rt.leaf_still_populated(&id));
+        assert!(rt.pod_has_running(&pod));
+        assert!(!rt.pod_has_running(&PodUid::new("other").unwrap()));
+        std::fs::write(leaf.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        assert!(!rt.leaf_still_populated(&id));
+        assert!(!rt.pod_has_running(&pod));
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Astra R1 P1-1: every path that marks an entrypoint exit `Done`

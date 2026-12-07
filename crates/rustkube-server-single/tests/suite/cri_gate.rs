@@ -222,6 +222,9 @@ async fn start_registry() -> Registry {
 struct MockState {
     seq: u64,
     sandboxes: BTreeMap<String, PodSandbox>,
+    /// Namespace options each `RunPodSandbox` requested, echoed back in
+    /// `PodSandboxStatus.linux` like a real runtime does.
+    sandbox_ns: BTreeMap<String, rustkube_cri_client::proto::NamespaceOption>,
     containers: BTreeMap<String, (Container, ContainerStatus)>,
     images: Vec<Image>,
     /// Every mount any `CreateContainer` request handed over.
@@ -306,6 +309,14 @@ impl Mock {
             .ok_or_else(|| Status::invalid_argument("config is required"))?;
         let mut st = self.st();
         let id = Self::next_id(&mut st, "sb");
+        if let Some(ns) = cfg
+            .linux
+            .as_ref()
+            .and_then(|l| l.security_context.as_ref())
+            .and_then(|s| s.namespace_options.clone())
+        {
+            st.sandbox_ns.insert(id.clone(), ns);
+        }
         st.sandboxes.insert(
             id.clone(),
             PodSandbox {
@@ -337,6 +348,7 @@ impl Mock {
     ) -> Result<RemovePodSandboxResponse, Status> {
         let mut st = self.st();
         st.sandboxes.remove(&r.pod_sandbox_id);
+        st.sandbox_ns.remove(&r.pod_sandbox_id);
         st.containers
             .retain(|_, (c, _)| c.pod_sandbox_id != r.pod_sandbox_id);
         Ok(RemovePodSandboxResponse {})
@@ -364,6 +376,11 @@ impl Mock {
                 labels: sb.labels.clone(),
                 annotations: sb.annotations.clone(),
                 runtime_handler: sb.runtime_handler.clone(),
+                linux: Some(rustkube_cri_client::proto::LinuxPodSandboxStatus {
+                    namespaces: Some(rustkube_cri_client::proto::Namespace {
+                        options: st.sandbox_ns.get(&sb.id).cloned(),
+                    }),
+                }),
                 ..PodSandboxStatus::default()
             }),
             ..PodSandboxStatusResponse::default()

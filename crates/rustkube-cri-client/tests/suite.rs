@@ -3645,6 +3645,37 @@ async fn sandbox_info_reports_status_namespace_modes() {
         ns.ipc = NamespaceMode::Pod as i32;
     }
     assert_eq!(modes(observed("hp").await.expect("hp")), (f, f, f, f));
+    // Astra R3 P1-2: containers get the sandbox's VERIFIED namespace
+    // options — the discrepancy with the requested hostPID / hostIPC modes
+    // fails closed; a consistent sandbox passes its reported options on.
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let e = rt
+        .create_container(&container("hp", "app", logs.path()))
+        .await
+        .expect_err("namespace discrepancy");
+    assert!(e.detail().contains("namespace modes"), "{e}");
+    rt.create_container(&container("sp", "app", logs.path()))
+        .await
+        .expect("consistent sandbox");
+    let cns = srv
+        .mock
+        .st()
+        .create_requests
+        .last()
+        .cloned()
+        .and_then(|c| c.config)
+        .and_then(|c| c.linux)
+        .and_then(|l| l.security_context)
+        .and_then(|s| s.namespace_options)
+        .expect("container ns");
+    assert_eq!(
+        (cns.network, cns.pid, cns.ipc),
+        (
+            NamespaceMode::Node as i32,
+            NamespaceMode::Pod as i32,
+            NamespaceMode::Pod as i32
+        )
+    );
 
     // No reported namespace options: unknown, never `false`.
     srv.mock.st().hide_sandbox_namespaces = true;

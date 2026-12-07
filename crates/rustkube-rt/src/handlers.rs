@@ -1043,7 +1043,8 @@ impl Rt {
         let began = self.begin_stop(&id, grace_ms);
         let unfinished = self
             .live(&id)
-            .is_some_and(|l| l.phase != crate::supervise::Phase::Done || l.leaf_cleanup_pending);
+            .is_some_and(|l| l.phase != crate::supervise::Phase::Done || l.leaf_cleanup_pending)
+            || self.leaf_still_populated(&id);
         if !began && !unfinished {
             return self.reply(i, req_id, Response::Ok, Vec::new());
         }
@@ -1260,8 +1261,7 @@ impl Rt {
             // A reaper the launcher left running (journal append failed after
             // a successful pin) dies first: its PID namespace goes with it.
             let reaper = self.teardown_pidns_init(pod);
-            launch::unpin_sandbox(&dir);
-            let _ = std::fs::remove_dir(&dir);
+            let _ = self.unpin_sandbox_pinned(pod, true);
             emit!("RK rt sandbox_create_rollback pod={pod} pidns_init={reaper:?}");
             if let Some(cg) = pod_cg {
                 let r = self.remove_pod_cgroup(pod.clone(), cg);
@@ -1368,12 +1368,16 @@ impl Rt {
                 .map_err(|e| journal_err(&e))?;
         }
         let reaper = self.teardown_pidns_init(pod);
-        let unpinned = self
-            .sandbox_path(pod)
-            .map_or(0, |d| launch::unpin_sandbox(&d));
-        if !already || reaper != Ok("absent") || unpinned > 0 {
+        // Astra R3 P1-5 / P2-1: through the pinned run dir, failures kept.
+        let pins = self.unpin_sandbox_pinned(pod, false);
+        let unpinned = pins.as_ref().copied().unwrap_or(0);
+        if !already || reaper != Ok("absent") || unpinned > 0 || pins.is_err() {
             emit!(
-                "RK rt sandbox_stopped pod={pod} ns_unpinned={unpinned} pidns_init={} retry={}",
+                "RK rt sandbox_stopped pod={pod} ns_unpinned={unpinned} pins={} pidns_init={} retry={}",
+                match &pins {
+                    Ok(_) => "released".to_owned(),
+                    Err(e) => format!("error({e})"),
+                },
                 match &reaper {
                     Ok(r) => (*r).to_owned(),
                     Err(e) => format!("error({e})"),
@@ -1381,10 +1385,16 @@ impl Rt {
                 u8::from(already)
             );
         }
-        reaper.map(drop).map_err(|why| {
-            api_err(
+        if let Err(why) = reaper {
+            return Err(api_err(
                 ErrorCode::Unavailable,
                 format!("pod PID-namespace reaper teardown incomplete: {why}"),
+            ));
+        }
+        pins.map(drop).map_err(|why| {
+            api_err(
+                ErrorCode::Unavailable,
+                format!("sandbox namespace pins not released: {why}"),
             )
         })
     }
@@ -1414,9 +1424,10 @@ impl Rt {
         {
             return Ok("absent");
         }
-        let Ok(leaf) = ids::pidns_init_leaf(&self.cfg.cgroup_parent, pod) else {
-            return Ok("absent");
-        };
+        // Astra R3 P2-4: a path that cannot be built is an error, never
+        // "absent" (`--cgroup-parent` is validated at startup).
+        let leaf = ids::pidns_init_leaf(&self.cfg.cgroup_parent, pod)
+            .map_err(|e| format!("reaper leaf path: {e}"))?;
         let dir = match crate::cgroup::open_cgroup_dir(&leaf) {
             Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok("absent"),
@@ -1478,10 +1489,9 @@ impl Rt {
         }
         self.append(EventKind::SandboxRemoved(pod.clone()))
             .map_err(|e| journal_err(&e))?;
-        if let Some(d) = self.sandbox_path(pod) {
-            launch::unpin_sandbox(&d);
-            let _ = std::fs::remove_dir(&d);
-        }
+        // Pins were released (and verified) by `finish_stop_sandbox` above;
+        // descriptor-relative removal of the directory (Astra R3 P1-5).
+        let _ = self.unpin_sandbox_pinned(pod, true);
         let mut pod_cgroup = "none";
         if self.cfg.isolation == Isolation::Full {
             if let Ok(p) = ids::pod_cgroup(&self.cfg.cgroup_parent, pod) {
@@ -2241,6 +2251,50 @@ mod tests {
             Ok("absent"),
             "leaf proven gone"
         );
+        drop(rt);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Astra R3 P1-5 / P2-1: stopped-sandbox teardown releases pins only
+    /// through the pinned run dir and reports a pin it could not remove
+    /// (`Unavailable`, retried) instead of discarding the failure; without a
+    /// pinned run dir it fails closed.
+    #[test]
+    fn stopped_sandbox_pins_released_through_pinned_run_dir() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("pinsfd");
+        let pod = PodUid::new("pp").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        })))
+        .unwrap();
+        rt.append(EventKind::SandboxStopped(pod.clone())).unwrap();
+        let sb = rt.sandbox_path(&pod).unwrap();
+        // A "pin" that cannot be removed (a non-empty directory at `net`).
+        std::fs::create_dir_all(sb.join("net").join("stuck")).unwrap();
+        std::fs::write(sb.join("uts"), b"").unwrap();
+        let (code, msg) = rt.finish_stop_sandbox(&pod).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        assert!(
+            msg.contains("pins not released") && msg.contains("net"),
+            "{msg}"
+        );
+        assert!(!sb.join("uts").exists(), "the removable pin went");
+        std::fs::remove_dir(sb.join("net").join("stuck")).unwrap();
+        std::fs::remove_dir(sb.join("net")).unwrap();
+        rt.finish_stop_sandbox(&pod).unwrap();
+        rt.remove_sandbox(&pod).unwrap();
+        assert!(!sb.exists(), "removed through the pinned run dir");
+        // No pinned run dir: fail closed.
+        rt.run_dir_fd = None;
+        assert!(rt.unpin_sandbox_pinned(&pod, false).is_err());
         drop(rt);
         drop(std::fs::remove_dir_all(&dir));
     }

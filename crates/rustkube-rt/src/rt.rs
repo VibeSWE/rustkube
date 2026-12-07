@@ -202,7 +202,19 @@ impl RtConfig {
             "--isolation" => {
                 self.isolation = Isolation::parse(&s).ok_or_else(|| bad("bad --isolation"))?;
             }
-            "--cgroup-parent" => self.cgroup_parent = PathBuf::from(v),
+            "--cgroup-parent" => {
+                // Astra R3 P2-4: every leaf / pod cgroup path is built
+                // beneath it (`ids::child_path`), which requires a
+                // normalized absolute parent — refused at startup, never
+                // discovered as an "absent" leaf at teardown.
+                let p = PathBuf::from(v);
+                if !crate::ids::is_normalized_absolute(&p) || p == Path::new("/") {
+                    return Err(bad(
+                        "--cgroup-parent must be a normalized absolute non-root path",
+                    ));
+                }
+                self.cgroup_parent = p;
+            }
             "--log-root" => self.log_root = PathBuf::from(v),
             "--volume-root" => {
                 let p = PathBuf::from(v);
@@ -288,6 +300,10 @@ pub struct Rt {
     /// reaper + namespace / procfs pins) did not complete at recovery:
     /// retried every [`BUSY_RETRY`] until it does (or the sandbox is gone).
     pub(crate) stop_retry_pods: BTreeSet<PodUid>,
+    /// Astra R3 P1-5: the PINNED run dir ([`open_run_dir`]); sandbox pins are
+    /// released strictly beneath it ([`Rt::unpin_sandbox_pinned`]), never by
+    /// walking `cfg.run_dir` again. `None` only before [`run`] sets it.
+    pub(crate) run_dir_fd: Option<OwnedFd>,
     pub(crate) last_busy_retry: Instant,
     /// Outbound anchor records waiting for `EPOLLOUT` (see module docs).
     pub(crate) anchor_out: VecDeque<(Msg, Option<OwnedFd>)>,
@@ -386,6 +402,7 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
             rt.cfg.cgroup_parent.display()
         );
     }
+    rt.run_dir_fd = Some(run_dir_fd.try_clone()?);
     rt.recover(run_dir_fd.as_fd())?;
     rt.bind_api(&run_dir_fd)?;
     emit!(
@@ -509,6 +526,7 @@ impl Rt {
             busy_leaves: BTreeMap::new(),
             busy_pods: BTreeMap::new(),
             stop_retry_pods: BTreeSet::new(),
+            run_dir_fd: None,
             last_busy_retry: Instant::now(),
             anchor_out: VecDeque::new(),
             anchor_want_out: false,
@@ -1384,15 +1402,62 @@ impl Rt {
 
     /// Leaf of an existing (adopted / recovered / removed) container: `ctr-<id>`, or
     /// an existing pre-R2 `<id>` leaf ([`crate::ids::resolve_existing_leaf`]).
+    ///
+    /// Astra R3 P1-3: the CURRENT `--isolation` does not decide it — a container
+    /// launched under `full` keeps its leaf (and maybe workers) when rt restarts
+    /// under a weaker mode. Under `full` the path is returned as before; otherwise
+    /// only a leaf that actually exists on disk (a weaker mode never creates one),
+    /// so `StopContainer` / recovery still kill its workers and wait for it to
+    /// empty.
     pub(crate) fn existing_leaf_for(&self, pod: &PodUid, id: &ContainerId) -> Option<PathBuf> {
-        if self.cfg.isolation != Isolation::Full {
+        let leaf = crate::ids::resolve_existing_leaf(&self.cfg.cgroup_parent, pod, id).ok()?;
+        if self.cfg.isolation != Isolation::Full
+            && !std::fs::symlink_metadata(&leaf).is_ok_and(|m| m.file_type().is_dir())
+        {
             return None;
         }
-        let leaf = crate::ids::resolve_existing_leaf(&self.cfg.cgroup_parent, pod, id).ok()?;
         if leaf.file_name().and_then(|n| n.to_str()) == Some(id.as_str()) {
             emit!("RK rt legacy_leaf id={id} path={}", leaf.display());
         }
         Some(leaf)
+    }
+
+    /// Astra R3 P1-5 / P2-1: releases every namespace / procfs pin of `pod`'s
+    /// sandbox strictly through the pinned run dir
+    /// (`openat(run_dir_fd, "sandboxes/<pod>", O_DIRECTORY | O_NOFOLLOW)`, then
+    /// [`crate::launch::unpin_sandbox_at_checked`]) and, with `remove_dir`, removes
+    /// the then-empty directory (`unlinkat(.., AT_REMOVEDIR)`, best effort). `Ok(0)`
+    /// when there is no sandbox directory.
+    ///
+    /// # Errors
+    /// The run dir is not pinned, an open failure, or a pin that is still mounted
+    /// / present.
+    pub(crate) fn unpin_sandbox_pinned(
+        &self,
+        pod: &PodUid,
+        remove_dir: bool,
+    ) -> Result<usize, String> {
+        use rustix::fs::{AtFlags, Mode, OFlags};
+        let Some(run) = self.run_dir_fd.as_ref() else {
+            return Err("run dir is not pinned".to_owned());
+        };
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let sandboxes = match rustix::fs::openat(run, SANDBOXES_DIR, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(0),
+            Err(e) => return Err(format!("open <run_dir>/{SANDBOXES_DIR}: {e}")),
+        };
+        let dir = match rustix::fs::openat(&sandboxes, pod.as_str(), flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(0),
+            Err(e) => return Err(format!("open <run_dir>/{SANDBOXES_DIR}/{pod}: {e}")),
+        };
+        let n = crate::launch::unpin_sandbox_at_checked(dir.as_fd()).map_err(|(_, why)| why)?;
+        drop(dir);
+        if remove_dir {
+            let _ = rustix::fs::unlinkat(&sandboxes, pod.as_str(), AtFlags::REMOVEDIR);
+        }
+        Ok(n)
     }
 
     /// Sandbox ns-pin directory.
@@ -1459,7 +1524,15 @@ pub(crate) mod testkit {
             None,
         )
         .unwrap();
-        let rt = Rt::assemble(cfg, ExitInfoSupport::Supported, journal, ours).unwrap();
+        let mut rt = Rt::assemble(cfg, ExitInfoSupport::Supported, journal, ours).unwrap();
+        rt.run_dir_fd = Some(
+            rustix::fs::open(
+                &dir,
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap(),
+        );
         (rt, peer, dir)
     }
 }
@@ -1555,6 +1628,21 @@ mod tests {
         assert!(c.allow_host_paths.is_empty());
         assert!(RtConfig::parse(vec!["--anchor".into(), "a".into()], 1).is_err());
         assert!(RtConfig::parse(vec!["--bogus".into(), "x".into()], 1).is_err());
+        // Astra R3 P2-4: `--cgroup-parent` must be normalized + absolute.
+        for bad_parent in ["rel/cg", "/sys/fs/cgroup/../x", "/sys/fs/cgroup/./x", "/"] {
+            let a: Vec<OsString> = [
+                "--anchor",
+                "a",
+                "--run-dir",
+                "/run/rk",
+                "--cgroup-parent",
+                bad_parent,
+            ]
+            .iter()
+            .map(OsString::from)
+            .collect();
+            assert!(RtConfig::parse(a, 1).is_err(), "{bad_parent}");
+        }
         let with = |extra: &[&str]| {
             let mut a: Vec<OsString> = ["--anchor", "a", "--run-dir", "/run/rk"]
                 .iter()

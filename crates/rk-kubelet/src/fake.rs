@@ -1324,9 +1324,9 @@ struct RtState {
     /// Pod UID -> provenance of a Ready sandbox that "appears" (created by
     /// another actor) right before that pod's next `create_sandbox` runs.
     create_races: BTreeMap<String, Option<String>>,
-    /// Pod UID -> `(host_pid, host_ipc, share_pid)` of the `create_races`
-    /// sandbox (default: the request's own modes).
-    race_modes: BTreeMap<String, (bool, bool, bool)>,
+    /// Pod UID -> `(host_pid, host_ipc, share_pid, host_network)` of the
+    /// `create_races` sandbox (default: the request's own modes).
+    race_modes: BTreeMap<String, (bool, bool, bool, bool)>,
     /// Remaining injected transient `list_sandboxes` failures.
     fail_list_sandboxes: u32,
     /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
@@ -1868,9 +1868,13 @@ impl FakeRuntime {
     }
 
     /// [`Self::race_sandbox_on_next_create`] (default handler), but the
-    /// raced sandbox has the given `(host_pid, host_ipc, share_pid)`
-    /// namespace modes instead of the request's.
-    pub fn race_sandbox_modes_on_next_create(&self, pod_uid: &str, modes: (bool, bool, bool)) {
+    /// raced sandbox has the given `(host_pid, host_ipc, share_pid,
+    /// host_network)` namespace modes instead of the request's.
+    pub fn race_sandbox_modes_on_next_create(
+        &self,
+        pod_uid: &str,
+        modes: (bool, bool, bool, bool),
+    ) {
         let mut st = lock(&self.inner.state);
         st.race_modes.insert(pod_uid.to_owned(), modes);
         st.create_races
@@ -2241,10 +2245,11 @@ impl PodRuntime for FakeRuntime {
             RtInner::op(&mut st, format!("race_sandbox {}", cfg.pod_uid));
             let mut raced = cfg.clone();
             raced.runtime_handler = handler.clone().unwrap_or_default();
-            if let Some((hp, hi, sp)) = st.race_modes.remove(&cfg.pod_uid) {
+            if let Some((hp, hi, sp, hn)) = st.race_modes.remove(&cfg.pod_uid) {
                 raced.host_pid = hp;
                 raced.host_ipc = hi;
                 raced.share_pid = sp;
+                raced.host_network = hn;
             }
             st.sandboxes
                 .entry(cfg.pod_uid.clone())

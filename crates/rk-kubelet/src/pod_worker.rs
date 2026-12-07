@@ -1482,7 +1482,8 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         self.st.post_started.clear();
-        if Box::pin(self.release_stale_sandbox(mode)).await {
+        let hn = Some(self.pod.spec.host_network);
+        if Box::pin(self.release_stale_sandbox(mode, hn)).await {
             true
         } else {
             self.retry_sandbox();
@@ -1509,7 +1510,18 @@ impl<E: KubeletEnv> Worker<E> {
     /// Pod's isolation ([`Self::refuse_sandbox`]): its containers are
     /// `SIGKILL`ed at once (zero grace, no `preStop`), never kept running
     /// for the Pod's `terminationGracePeriodSeconds`.
-    async fn release_stale_sandbox(&mut self, mode: KillMode) -> bool {
+    ///
+    /// `sandbox_host_network`: the OBSERVED network mode of the sandbox being
+    /// released (Astra R3 P2-2) — CNI `DEL` is skipped only for a sandbox
+    /// observed in the host network namespace (`Some(true)`); a pod-network
+    /// (`Some(false)`) or unknown (`None`) one always gets the idempotent
+    /// `DEL`, even for a `hostNetwork` pod (e.g. a mismatched leftover that
+    /// was CNI-attached), so CNI IPs never leak.
+    async fn release_stale_sandbox(
+        &mut self,
+        mode: KillMode,
+        sandbox_host_network: Option<bool>,
+    ) -> bool {
         let rt = Arc::clone(&self.sh.deps.runtime);
         let pod = Arc::clone(&self.pod);
         let host = self.probe_host();
@@ -1543,11 +1555,11 @@ impl<E: KubeletEnv> Worker<E> {
                 return false;
             }
         }
-        // Idempotent CNI `DEL` whenever the pod uses the pod network — even
-        // with no committed result / journal entry left (`attached` = false:
-        // the journal was lost or wiped): the plugins (IPAM) may still hold
-        // an allocation for this sandbox, and `DEL` of nothing is a no-op.
-        if !self.pod.spec.host_network {
+        // Idempotent CNI `DEL` whenever the sandbox may use the pod network —
+        // even with no committed result / journal entry left (`attached` =
+        // false: the journal was lost or wiped): the plugins (IPAM) may still
+        // hold an allocation for this sandbox, and `DEL` of nothing is a no-op.
+        if sandbox_host_network != Some(true) {
             let att = self.attachment();
             if let Err(e) = self.sh.deps.network.teardown(&att).await {
                 let msg = format!("failed to tear down pod network: {}", e.detail());
@@ -2057,8 +2069,11 @@ impl<E: KubeletEnv> Worker<E> {
             } else {
                 KillMode::graceful(&pod)
             };
+            let hn = observed
+                .as_ref()
+                .map_or(Some(pod.spec.host_network), |s| s.host_network);
             if (observed.is_some() || stale_net)
-                && !Box::pin(self.release_stale_sandbox(kill_mode)).await
+                && !Box::pin(self.release_stale_sandbox(kill_mode, hn)).await
             {
                 self.retry_sandbox();
                 return Ok(false);
@@ -2129,7 +2144,12 @@ impl<E: KubeletEnv> Worker<E> {
                     } else {
                         KillMode::graceful(&pod)
                     };
-                    let _released = Box::pin(self.release_stale_sandbox(mode)).await;
+                    let hn = match &follow_up {
+                        Ok(Some(s)) => s.host_network,
+                        Ok(None) => Some(pod.spec.host_network),
+                        Err(_) => None,
+                    };
+                    let _released = Box::pin(self.release_stale_sandbox(mode, hn)).await;
                 }
                 self.retry_sandbox();
                 return Ok(false);
@@ -2356,7 +2376,7 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         self.st.post_started.clear();
-        if !Box::pin(self.release_stale_sandbox(KillMode::Forced)).await {
+        if !Box::pin(self.release_stale_sandbox(KillMode::Forced, s.host_network)).await {
             self.retry_sandbox();
             return Ok(EvictOutcome::Retry);
         }
@@ -2399,7 +2419,10 @@ impl<E: KubeletEnv> Worker<E> {
             // namespace while `hostUsers: false` is required) is killed at
             // once — never left running for the Pod-selected
             // `terminationGracePeriodSeconds`, and no `preStop` runs in it.
-            let _released = Box::pin(self.release_stale_sandbox(KillMode::Forced)).await;
+            let hn = observed
+                .as_ref()
+                .map_or(Some(self.pod.spec.host_network), |s| s.host_network);
+            let _released = Box::pin(self.release_stale_sandbox(KillMode::Forced, hn)).await;
         }
         let msg = format!("Failed to create pod sandbox: {e}");
         self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
