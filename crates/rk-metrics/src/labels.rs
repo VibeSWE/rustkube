@@ -484,10 +484,16 @@ impl<T, const K: usize> LabeledTable<T, K> {
     }
 
     /// Stores a validated `id` as the hint for `cache_idx` (relaxed: hints are re-checked).
+    ///
+    /// Load-before-store: the hit path only reads, so a hot slot's cache line stays
+    /// shared across cores; it is written only when the hint actually changes.
     #[inline]
     fn remember(&self, cache_idx: usize, id: SeriesId) {
         if let Some(slot) = self.lookup_cache.get(cache_idx) {
-            slot.store(id.0 + 1, Ordering::Relaxed);
+            let hint = id.0 + 1;
+            if slot.load(Ordering::Relaxed) != hint {
+                slot.store(hint, Ordering::Relaxed);
+            }
         }
     }
 
