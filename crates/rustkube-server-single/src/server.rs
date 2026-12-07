@@ -3659,6 +3659,12 @@ where
             ),
         ],
         registry,
+        // Match upstream `kube-controller-manager` default `GCIgnoredResources`
+        // (`cmd/kube-controller-manager/app/options/options.go:241-246`,
+        // `pkg/controller/garbagecollector/graph_builder.go:411-421`): GC
+        // neither monitors nor graphs `""/events` or `events.k8s.io/events`,
+        // while `registry` (and therefore Namespace deletion) keeps them.
+        gc_ignored_resources: rk_controller_manager::default_ignored_resources(),
         node_lifecycle: node_lifecycle_config(config),
         hpa_metrics,
         ..ControllerManagerConfig::default()
