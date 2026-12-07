@@ -974,6 +974,7 @@ where
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
     };
+    let mut repair_only = false;
     let identity: Identity = match shared.authn.authenticate(&creds).await {
         Ok(caller) => {
             if let Some(e) = imp_err {
@@ -995,6 +996,13 @@ where
                 {
                     PolicyGate::Open => Ok(()),
                     PolicyGate::AdmissionOnly => fresh.admission_ready(),
+                    // Before admission is installed only a break-glass delete of an
+                    // entry that really fails to decode is served (checked once the
+                    // body is read: `break_glass_repair_body`).
+                    PolicyGate::Repair => {
+                        repair_only = fresh.admission_ready().is_err();
+                        Ok(())
+                    }
                     PolicyGate::Full => Box::pin(fresh.ensure_fresh()).await,
                 };
                 if let Err(why) = gated {
@@ -1087,6 +1095,7 @@ where
         &hdrs,
         identity,
         &mut permit,
+        repair_only,
     ))
     .await;
     if let Some(p) = permit {
@@ -1126,8 +1135,13 @@ fn needs_fresh_policy(method: Method, path: &str, headers: &http::HeaderMap) -> 
 /// Which part of an HA voter's [`RbacFreshness`] gate a request must pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PolicyGate {
-    /// Not gated (reads; a master's corrupt-RBAC repair `DELETE`).
+    /// Not gated (reads).
     Open,
+    /// A non-impersonating `system:masters` `DELETE` of a NAMED RBAC object: served
+    /// like [`Self::AdmissionOnly`] once admission is installed; before that ONLY as
+    /// an explicit break-glass repair of an entry that fails to decode
+    /// ([`break_glass_repair_body`]), everything else `503`.
+    Repair,
     /// Only the initial admission configuration gate: a non-impersonating
     /// `system:masters` caller is authorized without RBAC (freshness moot), but its
     /// ordinary writes never bypass persisted validating policies / webhooks.
@@ -1138,9 +1152,10 @@ enum PolicyGate {
 
 /// The gate for this request: every [`needs_fresh_policy`] request passes the whole
 /// gate, except from an authenticated `system:masters` caller that impersonates
-/// nobody — whose `DELETE` of an RBAC object (the documented corrupt-RBAC repair,
-/// which must stay possible while bringup waits) is open, and whose other mutations
-/// / connect requests wait only for the admission configuration.
+/// nobody — whose `DELETE` of a named RBAC object may be the documented corrupt-RBAC
+/// repair (which must stay possible while bringup waits, [`PolicyGate::Repair`]),
+/// and whose other mutations / connect requests (collection deletes included) wait
+/// only for the admission configuration.
 fn policy_gate(
     method: Method,
     path: &str,
@@ -1152,15 +1167,160 @@ fn policy_gate(
         PolicyGate::Open
     } else if !unimpersonated_master(caller, impersonating) {
         PolicyGate::Full
-    } else if method == Method::Delete && path.starts_with(RBAC_API_PREFIX) {
-        PolicyGate::Open
+    } else if method == Method::Delete && RbacRepairTarget::parse(path).is_some() {
+        PolicyGate::Repair
     } else {
         PolicyGate::AdmissionOnly
     }
 }
 
-/// Path prefix of the RBAC API group (the objects of the corrupt-RBAC repair path).
-const RBAC_API_PREFIX: &str = "/apis/rbac.authorization.k8s.io/";
+/// Why a master request is refused before admission is installed when it is not a
+/// break-glass repair of a corrupt RBAC object.
+const NOT_A_REPAIR: &str = "initial admission configuration not installed yet (only a \
+     break-glass DELETE of an undecodable named RBAC object is served)";
+
+/// The RBAC kinds of the corrupt-RBAC repair path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RbacRepairKind {
+    ClusterRoles,
+    ClusterRoleBindings,
+    Roles,
+    RoleBindings,
+}
+
+/// A NAMED RBAC object addressed by a request path (never a collection).
+#[derive(Debug, PartialEq, Eq)]
+struct RbacRepairTarget {
+    kind: RbacRepairKind,
+    namespace: String,
+    name: String,
+}
+
+impl RbacRepairTarget {
+    /// `/apis/rbac.authorization.k8s.io/v1/{clusterroles,clusterrolebindings}/<name>`
+    /// or `/apis/rbac.authorization.k8s.io/v1/namespaces/<ns>/{roles,rolebindings}/<name>`
+    /// (percent-decoded; no empty / dot segments, no subresource, no collection).
+    fn parse(path: &str) -> Option<Self> {
+        let mut buf = Vec::new();
+        let decoded = rk_wire::url::decode_path(path, &mut buf).ok()?;
+        let rest = decoded.strip_prefix("/apis/rbac.authorization.k8s.io/v1/")?;
+        let segs: Vec<&str> = rest.split('/').collect();
+        if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+            return None;
+        }
+        let (namespace, resource, name) = match segs.as_slice() {
+            [resource, name] => ("", *resource, *name),
+            ["namespaces", ns, resource, name] => (*ns, *resource, *name),
+            _ => return None,
+        };
+        let kind = match (namespace.is_empty(), resource) {
+            (true, "clusterroles") => RbacRepairKind::ClusterRoles,
+            (true, "clusterrolebindings") => RbacRepairKind::ClusterRoleBindings,
+            (false, "roles") => RbacRepairKind::Roles,
+            (false, "rolebindings") => RbacRepairKind::RoleBindings,
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+        })
+    }
+
+    /// The object's storage key (the one the pipeline's `DELETE` reads first).
+    fn key(&self) -> String {
+        use rk_apiserver::ApiKind;
+        let def = match self.kind {
+            RbacRepairKind::ClusterRoles => rk_api_rbac::ClusterRole::DEF,
+            RbacRepairKind::ClusterRoleBindings => rk_api_rbac::ClusterRoleBinding::DEF,
+            RbacRepairKind::Roles => rk_api_rbac::Role::DEF,
+            RbacRepairKind::RoleBindings => rk_api_rbac::RoleBinding::DEF,
+        };
+        def.key(&self.namespace, &self.name)
+    }
+
+    /// Whether `raw` decodes exactly as the pipeline's stored-object read decodes it
+    /// (`decode_from_storage`, unknown fields ignored, no length cap).
+    fn decodes(&self, raw: &[u8]) -> bool {
+        use rk_apiserver::ApiKind;
+        let opts = rk_wire::DecodeOptions {
+            validation: rk_wire::FieldValidation::Ignore,
+            max_len: usize::MAX,
+            ..rk_wire::DecodeOptions::default()
+        };
+        match self.kind {
+            RbacRepairKind::ClusterRoles => {
+                rk_api_rbac::ClusterRole::decode_from_storage(raw, &opts).is_ok()
+            }
+            RbacRepairKind::ClusterRoleBindings => {
+                rk_api_rbac::ClusterRoleBinding::decode_from_storage(raw, &opts).is_ok()
+            }
+            RbacRepairKind::Roles => rk_api_rbac::Role::decode_from_storage(raw, &opts).is_ok(),
+            RbacRepairKind::RoleBindings => {
+                rk_api_rbac::RoleBinding::decode_from_storage(raw, &opts).is_ok()
+            }
+        }
+    }
+}
+
+/// Before admission is installed, a non-impersonating master's named RBAC `DELETE`
+/// is served only as an explicit break-glass repair of an entry that really fails to
+/// decode: a JSON `DeleteOptions` body with
+/// `ignoreStoreReadErrorWithClusterBreakingPotential: true` (the only place the
+/// server honors it), and a stored entry at the object's key that does NOT decode.
+/// The returned body pins `preconditions.resourceVersion` to that corrupt entry's
+/// revision, so if the key holds a decodable object by the time the pipeline reads
+/// it (a concurrent rewrite, or a stale local read here), the pipeline's
+/// precondition check refuses (`409`) instead of deleting a healthy object without
+/// admission. Anything else: `Err` (`503` + `Retry-After: 1`).
+async fn break_glass_repair_body<S: KvStore>(
+    store: &S,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<Bytes, &'static str> {
+    use serde_json::{Map, Value};
+    let target = RbacRepairTarget::parse(path).ok_or(NOT_A_REPAIR)?;
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    if !mime.eq_ignore_ascii_case("application/json") {
+        return Err(NOT_A_REPAIR);
+    }
+    let Ok(Value::Object(mut opts)) = serde_json::from_slice::<Value>(body) else {
+        return Err(NOT_A_REPAIR);
+    };
+    if opts.get("ignoreStoreReadErrorWithClusterBreakingPotential") != Some(&Value::Bool(true)) {
+        return Err(NOT_A_REPAIR);
+    }
+    let key = target.key();
+    let (entry, _) = store
+        .get(key.as_bytes(), None)
+        .await
+        .map_err(|_| NOT_A_REPAIR)?;
+    let entry = entry.ok_or(NOT_A_REPAIR)?;
+    if target.decodes(&entry.value) {
+        return Err(NOT_A_REPAIR);
+    }
+    let rv = rk_apiserver::pipeline::rv_string(entry.mod_rev);
+    let pre = opts.entry("preconditions").or_insert(Value::Null);
+    if pre.is_null() {
+        *pre = Value::Object(Map::new());
+    }
+    let Value::Object(pre) = pre else {
+        return Err(NOT_A_REPAIR);
+    };
+    let already_pinned = match pre.get("resourceVersion") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(given)) if *given == rv => true,
+        // A caller precondition naming another revision is not this corrupt entry.
+        Some(_) => return Err(NOT_A_REPAIR),
+    };
+    if !already_pinned {
+        pre.insert("resourceVersion".to_owned(), Value::String(rv));
+    }
+    serde_json::to_vec(&opts)
+        .map(Bytes::from)
+        .map_err(|_| NOT_A_REPAIR)
+}
 
 /// An authenticated `system:masters` caller acting as itself (no impersonation).
 fn unimpersonated_master(caller: &Identity, impersonating: bool) -> bool {
@@ -1205,6 +1365,7 @@ async fn handle_admitted<S>(
     hdrs: &ReqHeaders,
     identity: Identity,
     permit: &mut Option<Permit>,
+    repair_only: bool,
 ) -> HandleOutcome
 where
     S: KvStore + 'static,
@@ -1335,6 +1496,21 @@ where
                 reason,
             };
         }
+    };
+    let body = if repair_only {
+        match Box::pin(break_glass_repair_body(
+            shared.pipeline.store(),
+            path,
+            &hdrs.content_type,
+            &body,
+        ))
+        .await
+        {
+            Ok(pinned) => pinned,
+            Err(why) => return rbac_not_fresh(accept, identity, why),
+        }
+    } else {
+        body
     };
     let rest = RestRequest {
         method,
@@ -1805,7 +1981,22 @@ mod tests {
         let master = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
         let user = Identity::new("alice").with_group("system:authenticated");
         let gate = |m, p, who: &Identity, imp| policy_gate(m, p, &none, who, imp);
-        assert_eq!(gate(Method::Delete, crb, &master, false), PolicyGate::Open);
+        assert_eq!(
+            gate(Method::Delete, crb, &master, false),
+            PolicyGate::Repair
+        );
+        // Collection deletes are never repairs (RBAC or not).
+        for coll in [
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/d/rolebindings",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/",
+        ] {
+            assert_eq!(
+                gate(Method::Delete, coll, &master, false),
+                PolicyGate::AdmissionOnly,
+                "{coll}"
+            );
+        }
         for m in [Method::Post, Method::Put, Method::Patch, Method::Delete] {
             assert_eq!(
                 gate(m, cms, &master, false),
@@ -1829,6 +2020,34 @@ mod tests {
         assert_eq!(gate(Method::Post, cms, &user, false), PolicyGate::Full);
         assert_eq!(gate(Method::Get, crb, &user, false), PolicyGate::Open);
         assert_eq!(gate(Method::Get, cms, &master, false), PolicyGate::Open);
+
+        // Only NAMED RBAC objects are repair targets.
+        let named = |p| RbacRepairTarget::parse(p).map(|t| (t.kind, t.namespace, t.name));
+        assert_eq!(
+            named(crb),
+            Some((
+                RbacRepairKind::ClusterRoleBindings,
+                String::new(),
+                "broken".to_owned()
+            ))
+        );
+        assert_eq!(
+            named("/apis/rbac.authorization.k8s.io/v1/namespaces/d/roles/system%3Ar"),
+            Some((RbacRepairKind::Roles, "d".to_owned(), "system:r".to_owned()))
+        );
+        for p in [
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/x/status",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/d/roles",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/d/clusterroles/x",
+            "/apis/rbac.authorization.k8s.io/v1/roles/x",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/..",
+            "/apis/rbac.authorization.k8s.io/v1beta1/clusterroles/x",
+            "/api/v1/namespaces/d/configmaps/x",
+        ] {
+            assert_eq!(named(p), None, "{p}");
+        }
 
         let out = rbac_not_fresh(
             "application/json",
@@ -2940,11 +3159,13 @@ mod tests {
         (status, hdrs, String::from_utf8_lossy(&raw).into_owned())
     }
 
-    /// Astra R4: the documented corrupt-RBAC repair works through the HA HTTPS
+    /// Astra R4/R6: the documented corrupt-RBAC repair works through the HA HTTPS
     /// handler while bringup is still waiting — no Raft leader, no installed
     /// admission configuration, persisted APF policy not loaded — for a
-    /// non-impersonating `system:masters` caller (break-glass `DELETE`), while
-    /// everyone else (and a master impersonating someone) gets `503` +
+    /// non-impersonating `system:masters` caller (break-glass `DELETE` of an
+    /// undecodable named object), while everyone else (and a master impersonating
+    /// someone), an ordinary master write, a master delete of a healthy RBAC object
+    /// (break-glass flag or not) and an RBAC collection delete get `503` +
     /// `Retry-After: 1`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn corrupt_rbac_repair_delete_passes_the_ha_gates_during_bringup() {
@@ -2962,6 +3183,28 @@ mod tests {
         let apf = Arc::new(ApfController::with_bootstrap(rk_apf::ApfConfig::default()));
         let pipeline = Arc::new(ApiPipeline::new(store.clone()).with_flowcontrol(Arc::clone(&apf)));
         assert!(!pipeline.flowcontrol_loaded());
+        let healthy_key = b"/registry/clusterroles/healthy-role";
+        {
+            let admin_id = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
+            let mut role = rk_api_rbac::ClusterRole::default();
+            role.metadata.name = "healthy-role".to_owned();
+            pipeline
+                .create::<rk_api_rbac::ClusterRole>(
+                    "",
+                    role,
+                    &rk_apiserver::WriteOpts::new(&admin_id, false),
+                )
+                .await
+                .expect("seed healthy RBAC object");
+        }
+        assert!(
+            store
+                .get(healthy_key.as_slice(), None)
+                .await
+                .expect("get")
+                .0
+                .is_some()
+        );
 
         let mut ha = rk_raft_store::ha::HaConfig::new(0x7e57, 1, &[1, 2, 3]);
         ha.max_entry_bytes = 64 << 10;
@@ -3042,7 +3285,60 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("1")
         );
-        // The master's own break-glass RBAC repair goes through.
+        // Before admission is installed a master may NOT delete a healthy (decodable)
+        // named RBAC object — not even with the break-glass flag — nor run an RBAC
+        // collection delete: `503` + `Retry-After: 1`, objects preserved.
+        for (what, target, payload) in [
+            (
+                "healthy named DELETE (break-glass)",
+                "/apis/rbac.authorization.k8s.io/v1/clusterroles/healthy-role",
+                break_glass.as_slice(),
+            ),
+            (
+                "healthy named DELETE",
+                "/apis/rbac.authorization.k8s.io/v1/clusterroles/healthy-role",
+                b"".as_slice(),
+            ),
+            (
+                "corrupt named DELETE without break-glass",
+                path,
+                br#"{"kind":"DeleteOptions","apiVersion":"v1"}"#.as_slice(),
+            ),
+            (
+                "collection DELETE",
+                "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+                b"".as_slice(),
+            ),
+            (
+                "collection DELETE (break-glass)",
+                "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+                break_glass.as_slice(),
+            ),
+        ] {
+            let (code, hdrs, body) = send_h2(
+                addr,
+                "DELETE",
+                target,
+                &[("authorization", "Bearer admin")],
+                payload,
+            )
+            .await;
+            assert_eq!(code, 503, "{what}: {body}");
+            assert_eq!(
+                hdrs.get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{what}"
+            );
+        }
+        for key in [healthy_key.as_slice(), corrupt_key.as_slice()] {
+            assert!(
+                store.get(key, None).await.expect("get").0.is_some(),
+                "{} must be preserved",
+                String::from_utf8_lossy(key)
+            );
+        }
+        // The master's own break-glass repair of the corrupt object goes through.
         let (code, _, body) = send_h2(
             addr,
             "DELETE",
@@ -3060,6 +3356,15 @@ mod tests {
                 .0
                 .is_none(),
             "corrupt entry must be gone"
+        );
+        assert!(
+            store
+                .get(healthy_key.as_slice(), None)
+                .await
+                .expect("get")
+                .0
+                .is_some(),
+            "healthy RBAC object must be preserved"
         );
         assert!(!admission_installed.load(Ordering::Acquire));
 

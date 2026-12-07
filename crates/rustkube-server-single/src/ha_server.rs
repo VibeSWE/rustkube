@@ -973,10 +973,11 @@ const RBAC_PREFIXES: [&[u8]; 4] = [
 /// a local leadership hint: a partitioned ex-leader must never admit stale policy
 /// after a failover). Every request is refused until this voter installed its
 /// persisted admission configuration. An authenticated, non-impersonating
-/// `system:masters` caller (authorized without RBAC) skips the freshness barrier: its
-/// `DELETE` of an RBAC object (the corrupt-RBAC repair path) is never gated, its other
-/// writes and connect requests wait for the admission configuration only. Anything
-/// else (no quorum, timeout, storage error) fails closed: `503` + `Retry-After`.
+/// `system:masters` caller (authorized without RBAC) skips the freshness barrier, and
+/// waits for the admission configuration only — except its explicit break-glass
+/// `DELETE` of a named RBAC object whose stored entry fails to decode (the corrupt-RBAC
+/// repair path, see `https::break_glass_repair_body`). Anything else (no quorum,
+/// timeout, storage error) fails closed: `503` + `Retry-After`.
 pub(crate) struct RbacFreshness {
     ha: Arc<HaRaftStore>,
     publisher: Arc<RbacSnapshotPublisher>,
