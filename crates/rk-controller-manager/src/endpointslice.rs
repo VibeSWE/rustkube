@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use rk_api_core::{Node, ObjectReference, Pod, Service, ServicePort};
 use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
-use rk_api_meta::{DeleteOptions, Preconditions};
 use rk_client_api::{CreateOptions, NamespaceScope, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -26,6 +25,7 @@ use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use crate::resource::Kube;
 use crate::util::{
     ControllerContext, is_conflict, is_not_found, is_pod_ready, labels_contain, new_controller_ref,
+    observed_delete_options,
 };
 
 /// `kubernetes.io/service-name`.
@@ -506,16 +506,14 @@ where
             .collect()
     }
 
-    /// Deletes a stale slice with a `uid` precondition so a same-name slice
-    /// recreated after the cache snapshot is never deleted.
-    async fn delete_slice(&self, slice: &EndpointSlice) -> Result<(), ControllerError> {
-        let opts = DeleteOptions {
-            preconditions: Some(Box::new(Preconditions {
-                uid: Some(slice.metadata.uid.clone()),
-                resource_version: None,
-            })),
-            ..DeleteOptions::default()
-        };
+    /// Deletes a stale slice pinned to exactly the observed object (`uid`
+    /// AND `resourceVersion`), so neither a same-name slice recreated after
+    /// the cache snapshot nor a slice whose `managed-by` / `service-name`
+    /// labels were rewritten under the same UID is ever deleted. `Ok(false)`
+    /// on `409` (changed since observed): the caller requeues and re-evaluates
+    /// ownership from fresh state.
+    async fn delete_slice(&self, slice: &EndpointSlice) -> Result<bool, ControllerError> {
+        let opts = observed_delete_options(&slice.metadata);
         match self
             .ctx
             .sink
@@ -527,8 +525,9 @@ where
             )
             .await
         {
-            Ok(_) => Ok(()),
-            Err(e) if is_not_found(&e) || is_conflict(&e) => Ok(()),
+            Ok(_) => Ok(true),
+            Err(e) if is_not_found(&e) => Ok(true),
+            Err(e) if is_conflict(&e) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -557,10 +556,13 @@ where
             .get(key.namespace(), key.name())
             .filter(|s| s.metadata.deletion_timestamp.is_none() && service_wants_slices(s));
         let Some(svc) = svc else {
+            let mut action = ReconcileAction::Done;
             for slice in &existing {
-                self.delete_slice(slice).await?;
+                if !self.delete_slice(slice).await? {
+                    action = ReconcileAction::Requeue;
+                }
             }
-            return Ok(ReconcileAction::Done);
+            return Ok(action);
         };
         let pods = self.pod_lister.list_namespace(key.namespace());
         let node_lister = &self.node_lister;
@@ -619,8 +621,12 @@ where
                 .create_typed(&self.ctx.request, &slice, &CreateOptions::default())
                 .await?;
         }
+        let mut action = ReconcileAction::Done;
         for stale in unmatched_existing {
-            self.delete_slice(&stale).await?;
+            if !self.delete_slice(&stale).await? {
+                // Changed since observed: re-evaluate ownership next sync.
+                action = ReconcileAction::Requeue;
+            }
         }
         if missing_node > 0 {
             // Upstream returns an error so the Service is retried until the
@@ -630,7 +636,7 @@ where
                 svc.metadata.namespace, svc.metadata.name
             )));
         }
-        Ok(ReconcileAction::Done)
+        Ok(action)
     }
 }
 

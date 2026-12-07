@@ -93,6 +93,11 @@
 //! * [`dra_taint_rules`] — `resource.k8s.io/v1` `devicetaintrules` and
 //!   `devicetaintrules/status` (KEP-5055): discovery, CRUD, generation and
 //!   `timeAdded` tracking, status-only `/status` writes and validation.
+//! * [`controllers_rest_r8`] — regression tests for the Astra R7 review of
+//!   `rk-controllers-rest` (single pinned namespace read for create
+//!   admission + commit, for built-in AND custom-resource creates; the
+//!   GC-only RBAC writer can neither make an owner reference blocking nor
+//!   change `managedFields`).
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -117,6 +122,7 @@ mod audit2_meta;
 mod common;
 mod compat;
 mod conformance;
+mod controllers_rest_r8;
 mod crd;
 mod crd_r2;
 mod crd_r3;

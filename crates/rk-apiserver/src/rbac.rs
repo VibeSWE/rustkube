@@ -10,6 +10,7 @@
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rk_api_apiregistration::APIService;
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_authz::RbacObjectCache;
 use rk_authz::escalation::{
@@ -24,7 +25,8 @@ use rk_store_api::{KvStore, Revision, StoreError};
 use crate::auth::AuthzBridge;
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{ApiKind, RbacObject};
-use crate::pipeline::{ApiPipeline, MAX_RETRIES};
+use crate::pipeline::{ApiPipeline, FINALIZER_FOREGROUND, FINALIZER_ORPHAN, MAX_RETRIES, qr};
+use crate::registry::ResourceId;
 
 /// Monotonic RBAC snapshot publication and dirty-retry state for an
 /// [`ApiPipeline`].
@@ -281,8 +283,42 @@ impl<S: KvStore> ApiPipeline<S> {
         Err(rbac_refresh_unavailable())
     }
 
+    /// GC-only writer guard (see `ApiPipeline::with_gc_only_rbac_writer`)
+    /// on the caller's object BEFORE field tracking: an UPDATE / PATCH /
+    /// apply of a GC-guarded object ([`gc_guarded`]: RBAC objects and
+    /// `apiservices.apiregistration.k8s.io`) by that identity must carry exactly the
+    /// stored `metadata.managedFields`. Any caller-directed change —
+    /// overwriting, clearing (`managedFields: []`) or reshaping field
+    /// ownership, or an apply (whose merge rewrites ownership) — is `403`;
+    /// the server's own tracking of the permitted finalizer /
+    /// ownerReference removal runs afterwards and is not affected.
+    pub(crate) fn check_gc_only_rbac_managed_fields<K: ApiKind>(
+        &self,
+        url_name: &str,
+        old: &K,
+        incoming: &K,
+        identity: &Identity,
+    ) -> ApiResult<()> {
+        if !gc_guarded(incoming) || !self.gc_only_rbac_writers.contains(&identity.username) {
+            return Ok(());
+        }
+        if same_managed_fields(&old.meta().managed_fields, &incoming.meta().managed_fields) {
+            Ok(())
+        } else {
+            Err(gc_only_writer_forbidden::<K>(url_name))
+        }
+    }
+
     /// Policy-based RBAC write check: `old = None` on CREATE (`url_name` is
     /// then ignored), the stored object on UPDATE / PATCH.
+    ///
+    /// A GC-only writer (see `ApiPipeline::with_gc_only_rbac_writer`) is
+    /// also confined here on `apiservices.apiregistration.k8s.io`: it may
+    /// only remove garbage-collection metadata of a stored `APIService`;
+    /// any create, or any `spec` (backend `service`, `caBundle`,
+    /// `insecureSkipTLSVerify`, group / version / priorities) or other
+    /// non-GC change, is `403 Forbidden`, so a compromised controller
+    /// manager can never redirect an aggregated API.
     pub(crate) async fn check_rbac_write<K: ApiKind>(
         &self,
         ns: &str,
@@ -291,9 +327,28 @@ impl<S: KvStore> ApiPipeline<S> {
         new: &K,
         identity: &Identity,
     ) -> ApiResult<()> {
+        if K::DEF.id == ResourceId::ApiServices {
+            if !self.gc_only_rbac_writers.contains(&identity.username) {
+                return Ok(());
+            }
+            // A GC-only writer may never re-point an aggregated API.
+            let (o, n) = (old.and_then(as_api_service), as_api_service(new));
+            return match (o, n) {
+                (Some(o), Some(n)) if api_service_gc_removal_only(o, n) => Ok(()),
+                _ => Err(gc_only_writer_forbidden::<K>(url_name)),
+            };
+        }
         let Some(obj) = new.rbac() else {
             return Ok(());
         };
+        if self.gc_only_rbac_writers.contains(&identity.username) {
+            // A GC-only writer may never grant, widen or re-target anything
+            // (see `ApiPipeline::with_gc_only_rbac_writer`).
+            return match old.and_then(ApiKind::rbac) {
+                Some(o) if gc_metadata_removal_only(o, obj) => Ok(()),
+                _ => Err(gc_only_writer_forbidden::<K>(url_name)),
+            };
+        }
         self.ensure_rbac_fresh().await?;
         let snap = self.rbac_snapshot().await?;
         let authz = AuthzBridge(&*self.authz);
@@ -324,4 +379,147 @@ impl<S: KvStore> ApiPipeline<S> {
         };
         r.map_err(|e| forbidden(&e))
     }
+}
+
+/// `true` when `new` differs from `old` ONLY by removed
+/// `foregroundDeletion` / `orphan` finalizers, removed `ownerReferences`
+/// entries and retained references that STOP blocking (`blockOwnerDeletion`
+/// `true -> false / unset`, the garbage collector's unblock; never
+/// `unset / false -> true`), plus the fields a write itself maintains
+/// (`resourceVersion`, `selfLink` and the server-tracked `managedFields`;
+/// caller-directed `managedFields` changes are rejected earlier by
+/// [`ApiPipeline::check_gc_only_rbac_managed_fields`]): `rules`,
+/// `aggregationRule`, `subjects` and `roleRef` are unchanged.
+fn gc_metadata_removal_only(old: RbacObject<'_>, new: RbacObject<'_>) -> bool {
+    let (om, nm) = match (old, new) {
+        (RbacObject::Role(o), RbacObject::Role(n)) if o.rules == n.rules => {
+            (&o.metadata, &n.metadata)
+        }
+        (RbacObject::ClusterRole(o), RbacObject::ClusterRole(n))
+            if o.rules == n.rules && o.aggregation_rule == n.aggregation_rule =>
+        {
+            (&o.metadata, &n.metadata)
+        }
+        (RbacObject::RoleBinding(o), RbacObject::RoleBinding(n))
+            if o.subjects == n.subjects && o.role_ref == n.role_ref =>
+        {
+            (&o.metadata, &n.metadata)
+        }
+        (RbacObject::ClusterRoleBinding(o), RbacObject::ClusterRoleBinding(n))
+            if o.subjects == n.subjects && o.role_ref == n.role_ref =>
+        {
+            (&o.metadata, &n.metadata)
+        }
+        _ => return false,
+    };
+    gc_meta_removal_only(om, nm)
+}
+
+/// `true` for the kinds a GC-only writer is confined on (see
+/// [`ApiPipeline::check_rbac_write`]): the four RBAC kinds and
+/// `apiservices.apiregistration.k8s.io`.
+pub(crate) fn gc_guarded<K: ApiKind>(obj: &K) -> bool {
+    K::DEF.id == ResourceId::ApiServices || obj.rbac().is_some()
+}
+
+/// `obj` as an [`APIService`] (`None` for every other kind).
+fn as_api_service<K: ApiKind>(obj: &K) -> Option<&APIService> {
+    (obj as &dyn core::any::Any).downcast_ref::<APIService>()
+}
+
+/// `true` when `new` differs from the stored `old` ONLY by the garbage
+/// collector's metadata removal ([`gc_meta_removal_only`]): `spec` — the
+/// backend `service`, `caBundle`, `insecureSkipTLSVerify`, `group`,
+/// `version` and priorities — is unchanged. (`status` is never written
+/// through the main resource: the update strategy keeps the stored one.)
+fn api_service_gc_removal_only(old: &APIService, new: &APIService) -> bool {
+    old.spec == new.spec && gc_meta_removal_only(&old.metadata, &new.metadata)
+}
+
+fn gc_meta_removal_only(old: &rk_api_meta::ObjectMeta, new: &rk_api_meta::ObjectMeta) -> bool {
+    // Only the garbage collector's own finalizers may go; no finalizer may
+    // be added.
+    let finalizers_shrink = new.finalizers.iter().all(|f| old.finalizers.contains(f))
+        && old
+            .finalizers
+            .iter()
+            .filter(|f| !new.finalizers.contains(f))
+            .all(|f| f == FINALIZER_FOREGROUND || f == FINALIZER_ORPHAN);
+    let owners_shrink = new.owner_references.iter().all(|r| {
+        old.owner_references.iter().any(|o| {
+            o.uid == r.uid
+                && o.api_version == r.api_version
+                && o.kind == r.kind
+                && o.name == r.name
+                && o.controller == r.controller
+                && (r.block_owner_deletion != Some(true) || o.block_owner_deletion == Some(true))
+        })
+    });
+    if !(finalizers_shrink && owners_shrink) {
+        return false;
+    }
+    let mut copy = new.clone();
+    copy.finalizers.clone_from(&old.finalizers);
+    copy.owner_references.clone_from(&old.owner_references);
+    copy.resource_version.clone_from(&old.resource_version);
+    copy.managed_fields.clone_from(&old.managed_fields);
+    copy.self_link.clone_from(&old.self_link);
+    copy == *old
+}
+
+/// `managedFields` equality modulo encoding: a JSON / merge PATCH
+/// round-trips the stored entries through JSON, which may re-order or
+/// re-escape the opaque `fieldsV1` bytes (or transcode CBOR), so each field
+/// set is compared as its canonical JSON value.
+fn same_managed_fields(
+    old: &[rk_api_meta::ManagedFieldsEntry],
+    new: &[rk_api_meta::ManagedFieldsEntry],
+) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(o, n)| {
+            o.manager == n.manager
+                && o.operation == n.operation
+                && o.api_version == n.api_version
+                && o.time == n.time
+                && o.fields_type == n.fields_type
+                && o.subresource == n.subresource
+                && same_fields_v1(o.fields_v1.as_ref(), n.fields_v1.as_ref())
+        })
+}
+
+fn same_fields_v1(
+    old: Option<&rk_api_meta::FieldsV1>,
+    new: Option<&rk_api_meta::FieldsV1>,
+) -> bool {
+    fn raw(f: Option<&rk_api_meta::FieldsV1>) -> &[u8] {
+        f.map_or(&[], rk_api_meta::FieldsV1::raw)
+    }
+    if raw(old) == raw(new) {
+        return true;
+    }
+    let canonical = |f: Option<&rk_api_meta::FieldsV1>| -> Option<serde_json::Value> {
+        let mut out = Vec::new();
+        if let Some(f) = f {
+            f.write_json(&mut out).ok()?;
+        } else {
+            out.extend_from_slice(b"null");
+        }
+        serde_json::from_slice(&out).ok()
+    };
+    match (canonical(old), canonical(new)) {
+        (Some(o), Some(n)) => o == n,
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn gc_only_writer_forbidden<K: ApiKind>(name: &str) -> ApiError {
+    ApiError::forbidden(
+        qr::<K>(),
+        name,
+        "this identity may only remove garbage-collection finalizers or ownerReferences \
+         (or stop them blocking owner deletion) of RBAC objects and APIServices, never \
+         change their spec, rules, subjects, roleRef or managedFields",
+    )
 }

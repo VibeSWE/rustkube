@@ -12,9 +12,10 @@
 //!   the upstream `IsKubeletClientCSR` / `IsKubeletServingCSR` checks
 //!   (`pkg/apis/certificates/helpers.go`) the approver and signer share.
 //!
-//! Only ECDSA P-256 / `ecdsa-with-SHA256` requests are accepted: the single
-//! `ring` stack (ADR-020) and the cluster CA both use that curve, and it is
-//! the upstream kubelet's default key type.
+//! Accepted PKCS#10 key and signature algorithms: ECDSA P-256 / P-384
+//! (SHA-256 / SHA-384), RSA PKCS#1 v1.5 (2048–8192 bit, SHA-256 / 384 / 512),
+//! and Ed25519 (matching [`verify_pkcs10_pem`] and the cluster CA signer's
+//! [`crate::ClusterCa::sign_spki`]).
 
 use std::net::IpAddr;
 
@@ -127,8 +128,14 @@ pub struct ParsedCsr {
     pub subject_cn: Option<String>,
     /// Subject `O` values in request order.
     pub subject_orgs: Vec<String>,
-    /// 65-byte uncompressed P-256 public key point (signature verified).
+    /// Raw public key bytes from the `SubjectPublicKeyInfo` BIT STRING
+    /// (signature verified: e.g. 65-byte uncompressed P-256 point, DER
+    /// `RSAPublicKey`, or 32-byte Ed25519 key).
     pub public_key: Vec<u8>,
+    /// Complete DER-encoded `SubjectPublicKeyInfo` (`SEQUENCE { algorithm,
+    /// subjectPublicKey }`), signature verified and ready for
+    /// [`crate::ClusterCa::sign_spki`].
+    pub spki_der: Vec<u8>,
     /// Requested SAN `dNSName`s.
     pub dns_names: Vec<String>,
     /// Requested SAN `iPAddress`es.
@@ -270,7 +277,7 @@ pub fn parse_csr_pem(pem: &[u8]) -> AuthResult<ParsedCsr> {
 /// Decodes the first PEM block (`CERTIFICATE REQUEST`, ignoring any preamble,
 /// trailing PEM blocks, or non-UTF-8 bytes outside the block, matching
 /// upstream `pkg/apis/certificates/helpers.go:ParseCSR`), strictly parses its
-/// PKCS#10 DER, and verifies its `ecdsa-with-SHA256` P-256 self-signature.
+/// PKCS#10 DER, and verifies its self-signature (see [`parse_csr_der`]).
 ///
 /// # Errors
 /// [`AuthError`] when the PEM, DER, algorithm, key, or signature is invalid.
@@ -279,68 +286,27 @@ pub fn parse_csr_pem_first(pem: &[u8]) -> AuthResult<ParsedCsr> {
     parse_csr_der(&der_bytes)
 }
 
-/// Strictly parses a DER request and verifies its `ecdsa-with-SHA256`
-/// signature with the embedded P-256 key.
+/// Strictly parses a DER request and verifies its self-signature with the
+/// embedded public key (ECDSA P-256 / P-384 with SHA-256 / SHA-384, RSA
+/// PKCS#1 v1.5 2048–8192 bit with SHA-256 / 384 / 512, or Ed25519).
 ///
 /// # Errors
 /// [`AuthError`] when the DER, algorithm, key, or signature is invalid.
 pub fn parse_csr_der(der_bytes: &[u8]) -> AuthResult<ParsedCsr> {
-    if der_bytes.is_empty() || der_bytes.len() > MAX_CSR_DER_BYTES {
-        return Err(AuthError::invalid_certificate(
-            "CSR DER is empty or exceeds size limit",
-        ));
-    }
-    let mut outer = DerReader::new(der_bytes);
-    let csr_body = outer.expect_tag(TAG_SEQUENCE)?;
-    outer.ensure_empty()?;
-    let mut csr = DerReader::new(csr_body);
-    let (cri_body, cri_raw) = csr.expect_tag_with_raw(TAG_SEQUENCE)?;
-    let sig_alg = csr.expect_tag(TAG_SEQUENCE)?;
-    let sig_bits = csr.expect_tag(TAG_BIT_STRING)?;
-    csr.ensure_empty()?;
-
-    let mut alg = DerReader::new(sig_alg);
-    if alg.expect_tag(TAG_OID)? != OID_ECDSA_WITH_SHA256 {
-        return Err(AuthError::invalid_certificate(
-            "CSR signature algorithm must be ecdsa-with-SHA256",
-        ));
-    }
-    expect_alg_params(&mut alg, false)?;
-    let (&unused, sig) = sig_bits
-        .split_first()
-        .ok_or_else(|| AuthError::invalid_certificate("empty CSR signature"))?;
-    if unused != 0 {
-        return Err(AuthError::invalid_certificate(
-            "non-zero unused bits in CSR signature",
-        ));
-    }
-
-    let mut cri = DerReader::new(cri_body);
-    if cri.expect_tag(TAG_INTEGER)? != [0] {
-        return Err(AuthError::invalid_certificate("unsupported CSR version"));
-    }
-    let subject = cri.expect_tag(TAG_SEQUENCE)?;
-    let spki = cri.expect_tag(TAG_SEQUENCE)?;
-    let attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
-    cri.ensure_empty()?;
-    validate_attributes(attributes)?;
-
-    let public_key = parse_p256_spki(spki)?;
-    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &public_key)
-        .verify(cri_raw, sig)
-        .map_err(|_err| AuthError::invalid_certificate("CSR signature verification failed"))?;
-
-    let (subject_cn, subject_orgs) = parse_subject(subject)?;
+    let mut env = parse_pkcs10_envelope(der_bytes)?;
+    verify_envelope_signature(&mut env)?;
+    let (subject_cn, subject_orgs) = parse_subject(env.subject)?;
     let mut parsed = ParsedCsr {
         subject_cn,
         subject_orgs,
-        public_key,
+        public_key: env.public_key.to_vec(),
+        spki_der: env.spki_raw.to_vec(),
         dns_names: Vec::new(),
         ip_addresses: Vec::new(),
         has_other_sans: false,
         requests_ca: false,
     };
-    parse_attributes(attributes, &mut parsed)?;
+    parse_attributes(env.attributes, &mut parsed)?;
     Ok(parsed)
 }
 
@@ -361,6 +327,10 @@ fn decode_csr_pem_first(pem: &[u8]) -> AuthResult<Vec<u8>> {
 struct Pkcs10Envelope<'a> {
     cri_raw: &'a [u8],
     subject: &'a [u8],
+    /// Complete DER `SubjectPublicKeyInfo` TLV.
+    spki_raw: &'a [u8],
+    /// Body of the `[0]` attributes field (already [`validate_attributes`]-checked).
+    attributes: &'a [u8],
     key_oid: &'a [u8],
     key_alg_params: DerReader<'a>,
     public_key: &'a [u8],
@@ -403,7 +373,7 @@ fn parse_pkcs10_envelope(der_bytes: &[u8]) -> AuthResult<Pkcs10Envelope<'_>> {
         return Err(AuthError::invalid_certificate("unsupported CSR version"));
     }
     let subject = cri.expect_tag(TAG_SEQUENCE)?;
-    let spki = cri.expect_tag(TAG_SEQUENCE)?;
+    let (spki, spki_raw) = cri.expect_tag_with_raw(TAG_SEQUENCE)?;
     let attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
     cri.ensure_empty()?;
     validate_attributes(attributes)?;
@@ -431,6 +401,8 @@ fn parse_pkcs10_envelope(der_bytes: &[u8]) -> AuthResult<Pkcs10Envelope<'_>> {
     Ok(Pkcs10Envelope {
         cri_raw,
         subject,
+        spki_raw,
+        attributes,
         key_oid,
         key_alg_params,
         public_key,
@@ -483,7 +455,12 @@ pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
     let der_bytes = decode_csr_pem_first(pem)?;
     let mut env = parse_pkcs10_envelope(&der_bytes)?;
     parse_subject(env.subject)?;
+    verify_envelope_signature(&mut env)
+}
 
+/// Verifies the envelope's self-signature over `CertificationRequestInfo`
+/// with its embedded key (the algorithm matrix of [`verify_pkcs10_pem`]).
+fn verify_envelope_signature(env: &mut Pkcs10Envelope<'_>) -> AuthResult<()> {
     let curve = if env.key_oid == OID_ID_EC_PUBLIC_KEY {
         Some(env.key_alg_params.expect_tag(TAG_OID)?)
     } else {
@@ -689,31 +666,6 @@ fn parse_csr_extension(ext: &[u8]) -> AuthResult<(&[u8], &[u8])> {
 #[inline(never)]
 fn unsupported_csr_algorithm() -> AuthError {
     AuthError::invalid_certificate("unsupported CSR public key / signature algorithm")
-}
-
-fn parse_p256_spki(spki: &[u8]) -> AuthResult<Vec<u8>> {
-    let mut r = DerReader::new(spki);
-    let alg = r.expect_tag(TAG_SEQUENCE)?;
-    let bits = r.expect_tag(TAG_BIT_STRING)?;
-    r.ensure_empty()?;
-    let mut ar = DerReader::new(alg);
-    let key_oid = ar.expect_tag(TAG_OID)?;
-    let curve = ar.expect_tag(TAG_OID)?;
-    ar.ensure_empty()?;
-    if key_oid != OID_ID_EC_PUBLIC_KEY || curve != OID_PRIME256V1 {
-        return Err(AuthError::invalid_certificate(
-            "CSR public key must be ECDSA P-256",
-        ));
-    }
-    let (&unused, point) = bits
-        .split_first()
-        .ok_or_else(|| AuthError::invalid_certificate("empty CSR public key"))?;
-    if unused != 0 || point.len() != 65 || point.first() != Some(&0x04) {
-        return Err(AuthError::invalid_certificate(
-            "CSR public key must be an uncompressed P-256 point",
-        ));
-    }
-    Ok(point.to_vec())
 }
 
 fn parse_subject(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>)> {

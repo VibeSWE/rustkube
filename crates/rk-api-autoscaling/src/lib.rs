@@ -23,6 +23,7 @@
 )]
 
 pub mod defaults;
+pub mod validation;
 #[rustfmt::skip]
 #[allow(
     clippy::cast_possible_truncation,

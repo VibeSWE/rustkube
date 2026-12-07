@@ -10,8 +10,8 @@ use rk_api_meta::Time;
 use rk_authn::csr::usages;
 use rk_authn::{
     CaBootstrapConfig, ClusterCa, EXTRA_CLIENT_CERT_PUBKEY_SHA256, EXTRA_CLIENT_CERT_SHA256,
-    LeafCertSpec, SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SystemClock, generate_node_client_csr,
-    public_key_sha256_hex, sha256_hex,
+    KeyUsageBits, LeafCertSpec, SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SystemClock, decode_pem_all,
+    generate_node_client_csr, parse_certificate, public_key_sha256_hex, sha256_hex,
 };
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
@@ -21,8 +21,8 @@ use rk_client_api::{
 use rk_controller_manager::csr::{
     CLAIM_NAMESPACE, CertFingerprint, ClaimIssuer, CsrControllerConfig, CsrObj, ExtendOutcome,
     IssuedRecord, MAX_CLAIM_FINGERPRINTS, NodeClaim, PinError, PinRequest,
-    REASON_NODE_IDENTITY_CLAIMED, claim_name, extend_claim, is_approved, pin_installed_certificate,
-    reconcile_csr_at, request_sha256,
+    REASON_NODE_IDENTITY_CLAIMED, SignOutcome, claim_name, extend_claim, is_approved,
+    pin_installed_certificate, reconcile_csr_at, request_sha256, sign_request,
 };
 
 use super::*;
@@ -1007,4 +1007,583 @@ async fn interrupted_self_renewal_after_presented_expiry_recovers_exact_pem_and_
         "takeover generation must block old generation recovery: {:?}",
         t_done.0.status.conditions
     );
+}
+
+/// Thin [`RkClient`] wrapper that grants `SubjectAccessReview` for custom
+/// non-default groups (`custom:provisioners` -> `nodeclient`,
+/// `custom:nodes` -> `selfnodeclient`) to simulate RBAC-granted SAR auto-approval
+/// outside `system:nodes` and `system:bootstrappers`.
+struct CustomSarClient<C> {
+    inner: C,
+}
+
+impl<C: RkClient> RkClient for CustomSarClient<C> {
+    type Watch = C::Watch;
+    type TypedWatch<T: rk_client_api::ResourceObject> = C::TypedWatch<T>;
+
+    fn preferred_format(&self) -> ContentFormat {
+        self.inner.preferred_format()
+    }
+
+    fn get(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &GetOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.get(ctx, target, opts)
+    }
+
+    fn list(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
+        self.inner.list(ctx, collection, opts)
+    }
+
+    fn create(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        let is_sar = collection.gvr.group == "authorization.k8s.io"
+            && collection.gvr.resource == "subjectaccessreviews";
+        async move {
+            if is_sar {
+                use rk_client_api::ResourceObject as _;
+                let mut sar = Kube::<rk_api_authorization::SubjectAccessReview>::decode(&body)?;
+                if let Some(ra) = sar.0.spec.resource_attributes.as_deref() {
+                    let allowed = match (
+                        ra.group.as_str(),
+                        ra.resource.as_str(),
+                        ra.subresource.as_str(),
+                        ra.verb.as_str(),
+                    ) {
+                        (
+                            "certificates.k8s.io",
+                            "certificatesigningrequests",
+                            "nodeclient",
+                            "create",
+                        ) => sar.0.spec.groups.iter().any(|g| g == "custom:provisioners"),
+                        (
+                            "certificates.k8s.io",
+                            "certificatesigningrequests",
+                            "selfnodeclient",
+                            "create",
+                        ) => sar.0.spec.groups.iter().any(|g| g == "custom:nodes"),
+                        _ => false,
+                    };
+                    sar.0.status.allowed = allowed;
+                }
+                let encoded = sar.encode(ContentFormat::Json)?;
+                return Ok(RawObject {
+                    body: encoded,
+                    resource_version: String::new(),
+                });
+            }
+            self.inner.create(ctx, collection, body, opts).await
+        }
+    }
+
+    fn update(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.update(ctx, target, body, opts)
+    }
+
+    fn patch(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.patch(ctx, target, patch, opts)
+    }
+
+    fn delete(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &DeleteOptions,
+    ) -> impl Future<Output = Result<DeleteResult<RawObject>, ClientError>> + Send {
+        self.inner.delete(ctx, target, opts)
+    }
+
+    fn delete_collection(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &DeleteCollectionOptions,
+    ) -> impl Future<Output = Result<DeleteCollectionResult, ClientError>> + Send {
+        self.inner.delete_collection(ctx, collection, opts)
+    }
+
+    fn watch(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
+        self.inner.watch(ctx, collection, opts)
+    }
+
+    fn get_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        opts: &GetOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.get_subresource(ctx, target, subresource, opts)
+    }
+
+    fn update_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner
+            .update_subresource(ctx, target, subresource, body, opts)
+    }
+
+    fn patch_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner
+            .patch_subresource(ctx, target, subresource, patch, opts)
+    }
+
+    fn create_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner
+            .create_subresource(ctx, target, subresource, body, opts)
+    }
+
+    fn watch_typed<T: rk_client_api::ResourceObject>(
+        &self,
+        ctx: &RequestContext,
+        namespace: NamespaceScope,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
+        self.inner.watch_typed(ctx, namespace, opts)
+    }
+}
+
+/// R3b P1-4: a requester outside `system:nodes` and `system:bootstrappers`
+/// auto-approved via SubjectAccessReview (`nodeclient` or `selfnodeclient`)
+/// whose signing retries after `/approval` succeeds MUST preserve its exact
+/// auto-approval path and re-validate claims — NEVER falling back to
+/// `ClaimIssuer::Operator` when the claim changes incompatibly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3b_p1_4_sar_auto_approved_retry_never_falls_back_to_operator() {
+    let server = FakeServer::new();
+    make_ns(&server, CLAIM_NAMESPACE).await;
+    let ctx = RequestContext::default();
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    let cfg = CsrControllerConfig {
+        max_duration: Duration::from_secs(7200),
+        ..CsrControllerConfig::default()
+    };
+    let now = unix_now();
+    let sar_client = CustomSarClient {
+        inner: server.clone(),
+    };
+    let crashing = FailCsrStatus {
+        inner: CustomSarClient {
+            inner: server.clone(),
+        },
+    };
+
+    // --- Case 1: `nodeclient` SAR requester outside `system:bootstrappers` ---
+    let boot_node = "node-sar-boot";
+    let boot_req = generate_node_client_csr(boot_node).unwrap();
+    let boot_csr = CertificateSigningRequest {
+        metadata: ObjectMeta {
+            name: "c-sar-boot".to_owned(),
+            creation_timestamp: Time::from_unix_seconds(now),
+            ..ObjectMeta::default()
+        },
+        spec: CertificateSigningRequestSpec {
+            request: Some(boot_req.csr_pem.into_bytes()),
+            signer_name: SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned(),
+            usages: vec![
+                usages::DIGITAL_SIGNATURE.to_owned(),
+                usages::CLIENT_AUTH.to_owned(),
+            ],
+            username: "provisioner-bot".to_owned(),
+            groups: vec!["custom:provisioners".to_owned()],
+            expiration_seconds: Some(7200),
+            ..CertificateSigningRequestSpec::default()
+        },
+        ..CertificateSigningRequest::default()
+    };
+    server
+        .create_typed(&ctx, &Kube(boot_csr), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    // Pass 1: SAR auto-approves (`nodeclient`) and acquires claim, then crashes before `/status`.
+    assert!(
+        !Box::pin(reconcile_csr_at(
+            &crashing,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-sar-boot",
+            now,
+        ))
+        .await
+    );
+    let mid_boot: CsrObj = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Cluster,
+            "c-sar-boot",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        is_approved(&mid_boot.0) && mid_boot.0.status.certificate.is_none(),
+        "Pass 1 must have persisted /approval before crashing on /status"
+    );
+
+    // Replace the claim with a different live owner before Pass 2 retries signing.
+    let boot_cname = claim_name(boot_node).unwrap();
+    let mid_boot_cm: Kube<ConfigMap> = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned()),
+            &boot_cname,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let other_claim = NodeClaim {
+        node: boot_node.to_owned(),
+        csr_uid: "uid-different-owner".to_owned(),
+        expires_at: now + 20_000,
+        claimed_at: now + 1,
+        owner_generation: 2,
+        owner_public_key: "deadbeef".to_owned(),
+        cert_fingerprints: Vec::new(),
+        fingerprints_tracked: true,
+        legacy_owner_migration_pending: false,
+        issued_recoveries: BTreeMap::new(),
+    };
+    let mut other_cm = Kube(other_claim.to_config_map(&boot_cname));
+    other_cm.0.metadata = mid_boot_cm.0.metadata.clone();
+    server
+        .update_typed(&ctx, &other_cm, &UpdateOptions::default())
+        .await
+        .unwrap();
+
+    // Pass 2: retry signing MUST NOT fall back to ClaimIssuer::Operator; it must fail!
+    assert!(
+        Box::pin(reconcile_csr_at(
+            &sar_client,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-sar-boot",
+            now + 10,
+        ))
+        .await
+    );
+    let done_boot: CsrObj = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Cluster,
+            "c-sar-boot",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        done_boot.0.status.certificate.is_none(),
+        "SAR bootstrap retry must not issue certificate when claim owner changed"
+    );
+    assert!(
+        done_boot
+            .0
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Failed" && c.reason == REASON_NODE_IDENTITY_CLAIMED),
+        "expected Failed({REASON_NODE_IDENTITY_CLAIMED}), got {:?}",
+        done_boot.0.status.conditions
+    );
+    let final_boot_cm: Kube<ConfigMap> = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned()),
+            &boot_cname,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let final_boot_claim = NodeClaim::from_config_map(&final_boot_cm.0).unwrap();
+    assert_eq!(final_boot_claim.csr_uid, "uid-different-owner");
+    assert!(
+        final_boot_claim.cert_fingerprints.is_empty(),
+        "incompatible claim must not record a certificate fingerprint"
+    );
+
+    // --- Case 2: `selfnodeclient` SAR requester outside `system:nodes` ---
+    let self_node = "node-sar-self";
+    let old_key = generate_node_client_csr(self_node).unwrap();
+    let old_cert = ca
+        .sign_public_key(
+            &LeafCertSpec::client(
+                format!("system:node:{self_node}"),
+                vec!["system:nodes".to_owned()],
+            )
+            .with_validity_secs(3600),
+            &old_key.public_key,
+            &SystemClock,
+        )
+        .unwrap();
+    let presented_fp = cert_sha256(&old_cert.cert_pem);
+    let presented_key_fp = public_key_sha256_hex(&old_key.public_key);
+    let self_cname = claim_name(self_node).unwrap();
+    let gen1_claim = NodeClaim {
+        node: self_node.to_owned(),
+        csr_uid: "uid-self-gen1".to_owned(),
+        expires_at: old_cert.not_after_unix,
+        claimed_at: now - 100,
+        owner_generation: 1,
+        owner_public_key: String::new(),
+        cert_fingerprints: vec![CertFingerprint {
+            sha256: presented_fp.clone(),
+            not_after: old_cert.not_after_unix,
+        }],
+        fingerprints_tracked: true,
+        legacy_owner_migration_pending: false,
+        issued_recoveries: BTreeMap::new(),
+    };
+    server
+        .create_typed(
+            &ctx,
+            &Kube(gen1_claim.to_config_map(&self_cname)),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let renew_req = generate_node_client_csr(self_node).unwrap();
+    let mut self_csr = self_renewal_csr(
+        "c-sar-self",
+        self_node,
+        renew_req.csr_pem,
+        &presented_fp,
+        &presented_key_fp,
+        now,
+        false,
+    );
+    // Requester outside `system:nodes` (uses `custom:nodes` authorized via SAR).
+    self_csr.spec.groups = vec!["custom:nodes".to_owned()];
+    server
+        .create_typed(&ctx, &Kube(self_csr), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    // Pass 1: SAR auto-approves (`selfnodeclient`), crashes before `/status`.
+    assert!(
+        !Box::pin(reconcile_csr_at(
+            &crashing,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-sar-self",
+            now,
+        ))
+        .await
+    );
+    let mid_self: CsrObj = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Cluster,
+            "c-sar-self",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(is_approved(&mid_self.0) && mid_self.0.status.certificate.is_none());
+
+    // Advance claim to generation 2 (new owner, clears old fingerprints & recoveries).
+    let mid_self_cm: Kube<ConfigMap> = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned()),
+            &self_cname,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let gen2_claim = NodeClaim {
+        node: self_node.to_owned(),
+        csr_uid: "uid-self-gen2".to_owned(),
+        expires_at: now + 20_000,
+        claimed_at: now + 5,
+        owner_generation: 2,
+        owner_public_key: String::new(),
+        cert_fingerprints: Vec::new(),
+        fingerprints_tracked: true,
+        legacy_owner_migration_pending: false,
+        issued_recoveries: BTreeMap::new(),
+    };
+    let mut gen2_cm = Kube(gen2_claim.to_config_map(&self_cname));
+    gen2_cm.0.metadata = mid_self_cm.0.metadata.clone();
+    server
+        .update_typed(&ctx, &gen2_cm, &UpdateOptions::default())
+        .await
+        .unwrap();
+
+    // Pass 2: retry MUST reject as stale self-renewal, NOT fall back to Operator!
+    assert!(
+        Box::pin(reconcile_csr_at(
+            &sar_client,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-sar-self",
+            now + 10,
+        ))
+        .await
+    );
+    let done_self: CsrObj = server
+        .get_typed(
+            &ctx,
+            NamespaceScope::Cluster,
+            "c-sar-self",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        done_self.0.status.certificate.is_none(),
+        "SAR self-renewal retry must not issue certificate after claim generation changed"
+    );
+    assert!(
+        done_self
+            .0
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Failed" && c.reason == REASON_NODE_IDENTITY_CLAIMED),
+        "expected Failed({REASON_NODE_IDENTITY_CLAIMED}), got {:?}",
+        done_self.0.status.conditions
+    );
+}
+
+/// Astra R2 P2-2: signing an approved RSA kubelet client CSR that requests
+/// `["digital signature", "key encipherment", "client auth"]` preserves BOTH
+/// `DIGITAL_SIGNATURE` and `KEY_ENCIPHERMENT` in the issued X.509 `KeyUsage`
+/// extension (while a CSR without `"key encipherment"` emits `DIGITAL_SIGNATURE`
+/// only).
+#[test]
+fn r3_p2_2_sign_request_rsa_client_csr_preserves_key_encipherment_usage() {
+    const RSA_CLIENT_CSR: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----
+MIICfTCCAWUCAQAwODEVMBMGA1UECgwMc3lzdGVtOm5vZGVzMR8wHQYDVQQDDBZz
+eXN0ZW06bm9kZTpyc2EtY2xpZW50MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIB
+CgKCAQEApRxRD2U/TaF5a0NKFsZ/OE1Fhfz0xnQ4WiMqDb+xm+br12B+/N+2bmtQ
+Tslm4dfM2wDyjJDs08PmN9VkgDYfc/x7AHXLmjMsqOg/t7dfKDTfKlC64A6fl2/8
+qbT+aLr0gSKWVBI3f6E/DRo2nZ9jQ9PaLtAZpfv7lk+RXEDs0k+WLUotE09Ci/7S
+XfoYOjL13IW5mLbluPueusC29ORXM0GHiFkvR11g16iO+UpaIHgwBuI6esDDeima
+uWzJoF0nDxcBV2RzWRX/G01DRFylnSaWOW8C7BTbBYjOsSmIkxXVb27yGJvwNYHa
+Azb6pll2KwoJeB29nkUyx5OXHbuYMQIDAQABoAAwDQYJKoZIhvcNAQELBQADggEB
+AIYryohgBQS4IYM4bcE6Q+gfFgvzT5DUCEk3T9LjpCx77uGx6y7as1u7MQqAI7j+
++bD9ecCnLTvNtifiFRgJxx3U/leq96xiOA5KwQaqEQTRjQmROg31EFhu5pv70v7P
+jaUxokKsau9QED1WcNAKJhxSZfDaU5fbvaIFWre0vr+MRcVCoAgmdNpxfHxTuaKT
+iVZhC/bYjH176BBX+I2ePkUdCKx+Y3GwTaBrG7SQ7yFE87ttxLqYCgsarPa5ZRec
+P5ann1Z+iq2r96AARg7/DODIUVUGbd+elUNa8BV+ct8gObJOm9fr7R3zvIvHpKBV
+RPPQmKgK1hVAWDdJEwFW0OE=
+-----END CERTIFICATE REQUEST-----
+";
+
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    let cfg = CsrControllerConfig::default();
+
+    let rsa_csr = CertificateSigningRequest {
+        spec: CertificateSigningRequestSpec {
+            request: Some(RSA_CLIENT_CSR.as_bytes().to_vec()),
+            signer_name: SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned(),
+            usages: vec![
+                usages::DIGITAL_SIGNATURE.to_owned(),
+                usages::KEY_ENCIPHERMENT.to_owned(),
+                usages::CLIENT_AUTH.to_owned(),
+            ],
+            ..CertificateSigningRequestSpec::default()
+        },
+        ..CertificateSigningRequest::default()
+    };
+
+    let cert_pem = match sign_request(&ca, &rsa_csr, &cfg) {
+        SignOutcome::Issued { pem, .. } => pem,
+        other => panic!("expected SignOutcome::Issued for RSA client CSR, got {other:?}"),
+    };
+    let cert_der = decode_pem_all(&cert_pem, "CERTIFICATE")
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("issued PEM must contain a certificate");
+    let parsed = parse_certificate(&cert_der).expect("parse issued RSA client cert");
+    assert_eq!(parsed.subject_cn.as_deref(), Some("system:node:rsa-client"));
+    assert!(parsed.has_key_usage_extension());
+    assert!(
+        parsed.key_usage().contains(KeyUsageBits::DIGITAL_SIGNATURE),
+        "expected DIGITAL_SIGNATURE in {:?}",
+        parsed.key_usage()
+    );
+    assert!(
+        parsed.key_usage().contains(KeyUsageBits::KEY_ENCIPHERMENT),
+        "expected KEY_ENCIPHERMENT in {:?}",
+        parsed.key_usage()
+    );
+    assert_eq!(
+        parsed.key_usage(),
+        KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_ENCIPHERMENT
+    );
+
+    // Without "key encipherment" requested, only DIGITAL_SIGNATURE is emitted.
+    let mut ds_only_csr = rsa_csr;
+    ds_only_csr.spec.usages = vec![
+        usages::DIGITAL_SIGNATURE.to_owned(),
+        usages::CLIENT_AUTH.to_owned(),
+    ];
+    let ds_only_pem = match sign_request(&ca, &ds_only_csr, &cfg) {
+        SignOutcome::Issued { pem, .. } => pem,
+        other => panic!("expected SignOutcome::Issued, got {other:?}"),
+    };
+    let ds_only_der = decode_pem_all(&ds_only_pem, "CERTIFICATE")
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("issued PEM must contain a certificate");
+    let ds_only_parsed = parse_certificate(&ds_only_der).expect("parse ds-only cert");
+    assert_eq!(ds_only_parsed.key_usage(), KeyUsageBits::DIGITAL_SIGNATURE);
 }

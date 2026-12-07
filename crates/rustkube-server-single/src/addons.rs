@@ -138,6 +138,7 @@ where
         config: &ServerConfig,
         loopback: &AuditingLoopback<S>,
         root_ca_pem: &str,
+        hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
         cancel: &mut ShutdownSignal,
         deadline: tokio::time::Instant,
     ) -> Result<Self, ServerError> {
@@ -148,6 +149,7 @@ where
                 loopback,
                 loopback.inner().pipeline(),
                 root_ca_pem,
+                hpa_metrics,
             ) {
                 Ok(mgr) => {
                     let names: Vec<&str> = crate::authz::CORE_CONTROLLERS

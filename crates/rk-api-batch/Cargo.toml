@@ -1,6 +1,6 @@
 [package]
 name = "rk-api-batch"
-description = "Tier 0: generated batch/v1 API types and descriptor tables plus upstream-exact Job defaulting and validation (zero async, zero I/O)."
+description = "Tier 0: generated batch/v1 API types and descriptor tables plus upstream-exact Job defaulting and validation and cron schedules (zero async, zero I/O)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

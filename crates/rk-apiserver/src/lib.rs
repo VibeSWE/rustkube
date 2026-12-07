@@ -64,6 +64,7 @@ pub mod dra;
 pub mod error;
 pub mod fence;
 pub mod flowcontrol;
+pub(crate) mod hpa;
 pub mod httpcache;
 pub mod kind;
 pub mod legacy_core;
@@ -115,8 +116,8 @@ pub use loopback::{LoopbackClient, LoopbackWatch};
 pub use node_proxy::{KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig};
 pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
-    ApiPipeline, Clock, DeleteOutcome, ListParams, PipelineConfig, Readiness, SystemClock,
-    UpdateMode, WriteOpts,
+    ApiPipeline, Clock, CreatePreconditions, DeleteOutcome, ListParams, PipelineConfig, Readiness,
+    SystemClock, UpdateMode, WriteOpts, with_create_preconditions,
 };
 pub use registry::{ResourceDef, ResourceId};
 pub use rest::{
