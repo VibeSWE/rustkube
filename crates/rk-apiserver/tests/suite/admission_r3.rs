@@ -1651,3 +1651,210 @@ async fn b4_r2_c_cr_list_and_delete_collection_filter_selectable_fields_after_co
         200
     );
 }
+
+/// B4 R3 Blocker (rule 2): an exact-name CR LIST authorized for Widget `a`
+/// alone (`GET .../v2/namespaces/default/widgets?fieldSelector=metadata.name=a`)
+/// must narrow by immutable storage identity (`metadata.name` / `metadata.namespace`,
+/// taking the single-key path per upstream `registry/generic/registry/store.go:482`)
+/// BEFORE webhook conversion so another object's conversion rejection (`d`)
+/// never leaks as a 500 to a caller who only has permission on `a`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b4_r3_exact_name_list_does_not_convert_unauthorized_objects() {
+    struct BearerUserAuthn;
+    impl rk_apiserver::Authenticator for BearerUserAuthn {
+        fn authenticate<'a>(
+            &'a self,
+            creds: &'a rk_apiserver::Credentials<'a>,
+        ) -> rk_apiserver::auth::AuthFuture<'a> {
+            let auth = creds.authorization.map(str::to_owned);
+            Box::pin(async move {
+                match auth.as_deref() {
+                    Some("Bearer admin-tok") => Ok(Identity::new("system:admin")
+                        .with_group(rk_client_api::GROUP_SYSTEM_MASTERS)),
+                    Some("Bearer alice-tok") => Ok(Identity::new("alice")),
+                    _ => Err(rk_apiserver::ApiError::unauthorized("unauthorized")),
+                }
+            })
+        }
+    }
+
+    struct WidgetAOnlyAuthz;
+    impl Authorizer for WidgetAOnlyAuthz {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+            if a.identity.username == "system:admin" {
+                return Decision::Allow;
+            }
+            if a.identity.username == "alice"
+                && a.verb == "list"
+                && a.api_group == "b4ff.example.com"
+                && a.resource == "widgets"
+                && a.namespace == "default"
+                && a.name == "a"
+            {
+                Decision::Allow
+            } else {
+                Decision::Deny("forbidden".to_owned())
+            }
+        }
+    }
+
+    async fn http_req(
+        addr: SocketAddr,
+        token: &str,
+        method: &str,
+        target: &str,
+        body: &Value,
+    ) -> (u16, Value) {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let raw = if body.is_null() {
+            Bytes::new()
+        } else {
+            Bytes::from(serde_json::to_vec(body).unwrap())
+        };
+        let req = hyper::Request::builder()
+            .method(method)
+            .uri(target)
+            .header("host", addr.to_string())
+            .header("accept", "application/json")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Full::new(raw))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        conn_task.abort();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            panic!(
+                "invalid json (status {status}): {e}: {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        (status, parsed)
+    }
+
+    let p = pki();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_h = Arc::clone(&seen);
+    let mock = serve(
+        &p,
+        Arc::new(move |_, review| {
+            let uid = review["request"]["uid"].clone();
+            for obj in review["request"]["objects"].as_array().unwrap() {
+                let name = obj["metadata"]["name"].as_str().unwrap_or("").to_owned();
+                seen_h.lock().unwrap().push(name.clone());
+                if name == "d" {
+                    return ok(json!({
+                        "apiVersion": "apiextensions.k8s.io/v1",
+                        "kind": "ConversionReview",
+                        "response": {
+                            "uid": uid,
+                            "result": {"status": "Failure", "message": "webhook rejects d"}
+                        }
+                    }));
+                }
+            }
+            ok(converting(review))
+        }),
+    )
+    .await;
+
+    let api = Arc::new(pipeline(&p, mock.port, true).with_authorizer(WidgetAOnlyAuthz));
+    api.enable_conversion_webhooks().unwrap();
+    let srv = rk_apiserver::ApiServer::new(Arc::clone(&api))
+        .with_authenticator(BearerUserAuthn)
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = srv.local_addr();
+
+    let group = "b4ff.example.com";
+    let crd = crd_two_versions(
+        (group, "widgets"),
+        "Widget",
+        &conversion_spec(&mock, &ca_b64(&p)),
+    );
+    let (code, body) = http_req(addr, "admin-tok", "POST", CRDS, &crd).await;
+    assert_eq!(code, 201, "{body}");
+
+    let v1 = format!("/apis/{group}/v1/namespaces/default/widgets");
+    let v2 = format!("/apis/{group}/v2/namespaces/default/widgets");
+    for (name, app) in [("a", "x"), ("b", "other"), ("c", "x"), ("d", "x")] {
+        let w = json!({
+            "apiVersion": format!("{group}/v1"),
+            "kind": "Widget",
+            "metadata": {"name": name, "namespace": "default", "labels": {"app": app}},
+            "spec": {"size": 1}
+        });
+        let (code, body) = http_req(addr, "admin-tok", "POST", &v1, &w).await;
+        assert_eq!(code, 201, "create {name}: {body}");
+    }
+
+    // Unrestricted list by alice is forbidden by authz (403).
+    let (code, body) = http_req(addr, "alice-tok", "GET", &v2, &Value::Null).await;
+    assert_eq!(code, 403, "unrestricted list must be denied: {body}");
+
+    // Exact-name LIST for `a` by alice (authorized on `a` only) over real HTTP.
+    seen.lock().unwrap().clear();
+    let (code, body) = http_req(
+        addr,
+        "alice-tok",
+        "GET",
+        &format!("{v2}?fieldSelector=metadata.name%3Da"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(
+        code, 200,
+        "exact-name LIST on `a` must return 200 without converting `d`: {body}"
+    );
+    let names: Vec<&str> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["a"], "{body}");
+    assert_eq!(body["items"][0]["apiVersion"], format!("{group}/v2"));
+    assert!(body["metadata"].get("continue").is_none(), "{body}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["a".to_owned()],
+        "webhook must receive ONLY `a`, never unauthorized widgets b/c/d"
+    );
+
+    // Exact-name DeleteCollection on `a` must likewise convert ONLY `a` (never `d`).
+    seen.lock().unwrap().clear();
+    let (code, body) = http_req(
+        addr,
+        "admin-tok",
+        "DELETE",
+        &format!("{v2}?fieldSelector=metadata.name%3Da"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        code, 200,
+        "exact-name DeleteCollection on `a` must not convert `d`: {body}"
+    );
+    let dc_names: Vec<&str> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(dc_names, vec!["a"], "{body}");
+    let dc_seen = seen.lock().unwrap().clone();
+    assert!(
+        !dc_seen.is_empty() && dc_seen.iter().all(|n| n == "a"),
+        "DeleteCollection webhook must receive ONLY `a` (list + per-item delete), got: {dc_seen:?}"
+    );
+
+    srv.shutdown().await;
+}
