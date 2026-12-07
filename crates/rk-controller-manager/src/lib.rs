@@ -51,6 +51,11 @@
 //! * **[`manager::ControllerManager`]:** unified runner with shared
 //!   informers, optional fenced leader election, per-controller graceful
 //!   shutdown, and `--dry-run`.
+//! * **[`shadow`] (`--shadow-read-only`):** the Deployment, ReplicaSet and
+//!   EndpointSlice controllers against a live cluster through a fail-closed
+//!   read-only client gate, diffing their intended writes against what the
+//!   cluster's own controller manager wrote (per-controller semantic report,
+//!   read-only RBAC manifest + self access / rules review preflight).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -78,6 +83,7 @@ pub mod resource;
 pub mod resourceclaim;
 pub mod rootca;
 pub mod serviceaccount;
+pub mod shadow;
 pub mod sink;
 pub mod storage;
 pub mod util;

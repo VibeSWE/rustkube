@@ -11,11 +11,16 @@
 //! rustkube server --single-node [OPTIONS]     (also: rustkube --single-node [OPTIONS])
 //! rustkube agent --server URL --ca-cert PEM --bootstrap-token ID.SECRET --node-name NAME [OPTIONS]
 //! rustkube scheduler --kubeconfig PATH [--scheduler-name rustkube] [--shadow-default-scheduler] [OPTIONS]
+//! rustkube controller-manager --shadow-read-only --kubeconfig FILE [OPTIONS]
 //! ```
 //!
 //! `scheduler` runs `rk-scheduler` against an existing cluster as a secondary
 //! scheduler (`schedulerName: rustkube`) plus a read-only shadow of the
 //! default scheduler (see [`scheduler`]).
+//!
+//! `controller-manager --shadow-read-only` runs the RustKube Deployment /
+//! ReplicaSet / EndpointSlice controllers against a live cluster without ever
+//! writing to it and reports per-controller semantic diffs (see [`shadow`]).
 //!
 //! `agent` joins this host as a remote worker node (see [`agent`]): kubelet TLS
 //! bootstrap through a `certificates.k8s.io/v1` CSR, an mTLS kubelet, and live
@@ -59,6 +64,7 @@ pub mod json;
 pub mod migrate;
 pub mod scheduler;
 pub mod server;
+pub mod shadow;
 pub mod snapshot;
 
 /// Exit code of a usage error.
@@ -75,6 +81,7 @@ commands:
   ha-pki --out DIR [--voters 1,2,3]         mint shared cluster PKI + Raft peer mTLS identities
   agent [OPTIONS]                           join a control plane as a worker node
   scheduler [OPTIONS]                       secondary scheduler + read-only shadow mode
+  controller-manager --shadow-read-only …   read-only controller shadow diff against a live cluster
 
 run `rustkube ctl snapshot --help` or `rustkube migrate --help` for details.
 ";
@@ -129,6 +136,7 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         Some((cmd, rest)) if cmd == "agent" => agent::run(rest, out, err),
         Some((cmd, rest)) if cmd == "migrate" => migrate::run(rest, out, err),
         Some((cmd, rest)) if cmd == "scheduler" => scheduler::run(rest, out, err),
+        Some((cmd, rest)) if cmd == "controller-manager" => shadow::run(rest, out, err),
         Some((h, _)) if h == "-h" || h == "--help" || h == "help" => help(out, USAGE),
         Some((v, _)) if v == "--version" || v == "version" => {
             help(out, concat!("rustkube ", env!("CARGO_PKG_VERSION"), "\n"))
