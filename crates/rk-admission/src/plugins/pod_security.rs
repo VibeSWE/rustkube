@@ -781,10 +781,21 @@ fn check_privileged(cs: &[C<'_>]) -> Option<Violation> {
     })
 }
 
-/// `procMount` (baseline).
-fn check_proc_mount(spec: &PodSpec, cs: &[C<'_>], v: Version) -> Option<Violation> {
-    // User-namespaced Pods may unmask /proc (upstream relaxation, v1.35+).
-    if v.at_least(35) && spec.host_users == Some(false) {
+/// `procMount` (baseline; v1.35+ relaxes for user-namespaced pods) and
+/// `procMount_restricted` (restricted; v1.35+ overrides baseline to keep
+/// forbidding non-`Default` `procMount` unconditionally).
+///
+/// Upstream: `k8s.io/pod-security-admission@v0.37.3/policy/check_procMount_baseline.go:48-106`,
+/// `policy/check_procMount_restricted.go:40-56`.
+fn check_proc_mount(
+    spec: &PodSpec,
+    cs: &[C<'_>],
+    v: Version,
+    restricted: bool,
+) -> Option<Violation> {
+    // Baseline v1.35+ relaxes procMount for user-namespaced Pods (`hostUsers: false`);
+    // Restricted overrides this check (`procMount_restricted`) to keep forbidding Unmasked.
+    if !restricted && v.at_least(35) && spec.host_users == Some(false) {
         return None;
     }
     let mut bad = Vec::new();
@@ -1246,7 +1257,7 @@ pub fn evaluate(lv: LevelVersion, meta: &ObjectMeta, spec: &PodSpec) -> Vec<Viol
     push(check_host_ports(&cs));
     push(check_host_probes_and_lifecycle(&cs, v));
     push(check_privileged(&cs));
-    push(check_proc_mount(spec, &cs, v));
+    push(check_proc_mount(spec, &cs, v, restricted));
     if restricted {
         push(check_restricted_volumes(spec));
         push(check_run_as_non_root(spec, &cs, v));

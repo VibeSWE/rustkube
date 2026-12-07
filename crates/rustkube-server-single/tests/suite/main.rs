@@ -15627,3 +15627,109 @@ async fn pod_os_windows_rejected_by_in_process_kubelet_through_shipped_https() {
 
     handle.shutdown().await.unwrap();
 }
+
+/// D-2: Shipped-server proof that `procMount: Unmasked` with `hostUsers: false`
+/// is denied (403) under `restricted` PSA while allowed (201) under `baseline`
+/// (upstream `k8s.io/pod-security-admission@v0.37.3/policy/check_procMount_restricted.go:40-56`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn psa_proc_mount_unmasked_with_host_users_false_through_shipped_https() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let (st, disc) = raw_https_get(handle.local_addr(), "/api/v1", &ca_pem, admin).await;
+    assert_eq!(st, 200, "discovery /api/v1: {disc}");
+    assert!(disc.contains("\"name\":\"pods\""));
+
+    let pod_body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "userns-unmasked"},
+        "spec": {
+            "hostUsers": false,
+            "automountServiceAccountToken": false,
+            "securityContext": {
+                "runAsNonRoot": true,
+                "seccompProfile": {"type": "RuntimeDefault"}
+            },
+            "containers": [{
+                "name": "c",
+                "image": "busybox",
+                "securityContext": {
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": {"drop": ["ALL"]},
+                    "procMount": "Unmasked"
+                }
+            }]
+        }
+    })
+    .to_string();
+
+    for (ns, level, want) in [
+        ("psa-procmount-restricted", "restricted", 403_u16),
+        ("psa-procmount-baseline", "baseline", 201_u16),
+    ] {
+        let ns_body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": ns,
+                "labels": {"pod-security.kubernetes.io/enforce": level}
+            }
+        })
+        .to_string();
+        let (st, body) = raw_https_post_json(
+            handle.local_addr(),
+            "/api/v1/namespaces",
+            &ca_pem,
+            admin,
+            &ns_body,
+        )
+        .await;
+        assert_eq!(st, 201, "create namespace {ns}: {body}");
+
+        let sa_body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {"name": "default", "namespace": ns}
+        })
+        .to_string();
+        let (st, _) = raw_https_post_json(
+            handle.local_addr(),
+            &format!("/api/v1/namespaces/{ns}/serviceaccounts"),
+            &ca_pem,
+            admin,
+            &sa_body,
+        )
+        .await;
+        assert!(st == 201 || st == 409, "ensure default SA in {ns}: {st}");
+
+        let (st, body) = raw_https_post_json(
+            handle.local_addr(),
+            &format!("/api/v1/namespaces/{ns}/pods"),
+            &ca_pem,
+            admin,
+            &pod_body,
+        )
+        .await;
+        assert_eq!(st, want, "userns procMount=Unmasked in {ns}: {body}");
+        if want == 403 {
+            let err_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let msg = err_json["message"].as_str().unwrap_or_default();
+            let expected = "procMount (container \"c\" must not set securityContext.procMount to \"Unmasked\")";
+            assert!(
+                msg.contains("violates PodSecurity \"restricted:latest\"")
+                    && msg.contains(expected),
+                "unexpected 403 body: {body}"
+            );
+        }
+    }
+
+    handle.shutdown().await.unwrap();
+}

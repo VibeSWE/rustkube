@@ -1314,3 +1314,59 @@ fn limit_range_r2_item_defaults_follow_upstream() {
     assert_eq!(empty.default, None, "empty maps stay absent");
     assert_eq!(empty.default_request, None);
 }
+
+/// D-2: Upstream `CheckProcMountRestricted` overrides baseline's v1.35+
+/// `hostUsers: false` relaxation, so `procMount: Unmasked` remains forbidden
+/// under `restricted` even for user-namespaced pods, while `baseline` v1.35+
+/// allows it (upstream `k8s.io/pod-security-admission@v0.37.3/policy/check_procMount_restricted.go:40-56`
+/// and `policy/check_procMount_baseline.go:48-106`).
+#[test]
+fn psa_proc_mount_unmasked_forbidden_under_restricted_with_host_users_false() {
+    let p = restricted(|s| {
+        s["hostUsers"] = json!(false);
+        s["containers"][0]["securityContext"]["procMount"] = json!("Unmasked");
+    });
+    let expected =
+        "procMount (container \"c\" must not set securityContext.procMount to \"Unmasked\")";
+
+    // Baseline: < v1.35 forbids; v1.35+ / latest relaxes for userns pods.
+    assert_eq!(eval(Level::Baseline, Version::v1(34), &p), expected);
+    assert_eq!(eval(Level::Baseline, Version::v1(35), &p), "");
+    assert_eq!(eval(Level::Baseline, LATEST, &p), "");
+
+    // Restricted: unconditionally forbids across v1.34, v1.35, and latest.
+    assert_eq!(eval(Level::Restricted, Version::v1(34), &p), expected);
+    assert_eq!(eval(Level::Restricted, Version::v1(35), &p), expected);
+    assert_eq!(eval(Level::Restricted, LATEST, &p), expected);
+
+    // End-to-end through the PodSecurity admission chain.
+    let chain = psa_chain();
+    let obj = AdmissionObject::pod(p);
+    let st_restricted = psa_state(&[(ENFORCE_LEVEL_LABEL, "restricted")]);
+    let err = chain
+        .admit_validate(
+            &pod_attrs(AdmissionOperation::Create),
+            &obj,
+            None,
+            &st_restricted,
+        )
+        .unwrap_err();
+    assert_eq!(err.status_code(), 403);
+    assert!(
+        err.to_status().message.contains(expected),
+        "unexpected restricted error: {}",
+        err.to_status().message
+    );
+
+    let st_baseline = psa_state(&[(ENFORCE_LEVEL_LABEL, "baseline")]);
+    assert!(
+        chain
+            .admit_validate(
+                &pod_attrs(AdmissionOperation::Create),
+                &obj,
+                None,
+                &st_baseline,
+            )
+            .is_ok()
+    );
+}
