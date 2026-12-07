@@ -39,12 +39,13 @@ use crate::assume::{AssumeCache, AssumeOwner};
 use crate::attach::volume_attachment_name;
 use crate::claims::{
     annotation, bind_volume_to_claim, claim_class, claim_is_for_pod, claim_request_nanos,
-    claim_wants_default_class, default_storage_class, is_claim_fully_bound, is_delay_binding_mode,
-    is_volume_bound_to_claim, pod_claim_names, pv_capacity_nanos, pv_class, set_annotation,
+    claim_wants_default_class, default_storage_class, has_annotation, is_claim_fully_bound,
+    is_delay_binding_mode, is_volume_bound_to_claim, pod_claim_names, pv_capacity_nanos, pv_class,
+    set_annotation,
 };
 use crate::consts::{
-    ANN_DYNAMICALLY_PROVISIONED, ANN_SELECTED_NODE, CLAIM_BOUND, CLAIM_LOST,
-    ERR_REASON_BIND_CONFLICT, ERR_REASON_MAX_VOLUME_COUNT, ERR_REASON_NODE_CONFLICT,
+    ANN_BOUND_BY_CONTROLLER, ANN_DYNAMICALLY_PROVISIONED, ANN_SELECTED_NODE, CLAIM_BOUND,
+    CLAIM_LOST, ERR_REASON_BIND_CONFLICT, ERR_REASON_MAX_VOLUME_COUNT, ERR_REASON_NODE_CONFLICT,
     ERR_REASON_NOT_ENOUGH_SPACE, ERR_REASON_PV_NOT_EXIST, ERR_UNBOUND_IMMEDIATE, LOCAL_CSI_DRIVER,
     LOCAL_PATH_PROVISIONER, NOT_SUPPORTED_PROVISIONER, RESOURCE_STORAGE, VOLUME_BOUND,
 };
@@ -707,13 +708,36 @@ impl VolumeBinder {
         }
     }
 
+    /// Whether the built-in node-local CSI driver (`local.csi.rustkube.io`) is
+    /// active in this cluster: either its cluster-wide `CSIDriver` object exists
+    /// or at least one node's `CSINode` advertises `local.csi.rustkube.io`.
+    ///
+    /// Checking `CSINode` presence in addition to `CSIDriver` ensures that
+    /// deleting the cluster-wide `CSIDriver` object while the node plugin stays
+    /// registered never disables local-driver node filtering for shimmed
+    /// `rancher.io/local-path` claims or adopted PVs (which would otherwise
+    /// select an agent without the plugin and stall in `WrongNode`), while
+    /// preserving upstream / K3s behavior on `--no-local-csi` clusters where
+    /// neither exists.
+    fn local_csi_active(&self) -> bool {
+        self.csi_drivers.contains_key(LOCAL_CSI_DRIVER)
+            || self.csi_nodes.values().any(|n| {
+                n.spec
+                    .drivers
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|d| d.name == LOCAL_CSI_DRIVER)
+            })
+    }
+
     /// Maps a shimmed provisioner (`rancher.io/local-path`) onto the built-in
-    /// CSI driver (`local.csi.rustkube.io`) when that `CSIDriver` is present,
-    /// so nodes without the local driver in their `CSINode` are never selected
-    /// for `local-path` `WaitForFirstConsumer` claims.
+    /// CSI driver (`local.csi.rustkube.io`) when the built-in driver is active
+    /// ([`Self::local_csi_active`]), so nodes without the local driver in
+    /// their `CSINode` are never selected for `local-path`
+    /// `WaitForFirstConsumer` claims.
     fn effective_csi_driver<'a>(&self, provisioner: &'a str) -> &'a str {
-        if provisioner == LOCAL_PATH_PROVISIONER && self.csi_drivers.contains_key(LOCAL_CSI_DRIVER)
-        {
+        if provisioner == LOCAL_PATH_PROVISIONER && self.local_csi_active() {
             LOCAL_CSI_DRIVER
         } else {
             provisioner
@@ -723,15 +747,13 @@ impl VolumeBinder {
     /// CSI driver required on `node` to mount `pv` (if any): `spec.csi.driver`
     /// (mapped through [`Self::effective_csi_driver`]), or `LOCAL_CSI_DRIVER`
     /// for an adopted `rancher.io/local-path` `hostPath` / `local` PV when the
-    /// built-in local CSI driver is registered.
+    /// built-in local CSI driver is active ([`Self::local_csi_active`]).
     fn pv_csi_driver<'a>(&self, pv: &'a PersistentVolume) -> Option<&'a str> {
         let src = &pv.spec.persistent_volume_source;
         if let Some(csi) = src.csi.as_deref().filter(|c| !c.driver.is_empty()) {
             return Some(self.effective_csi_driver(&csi.driver));
         }
-        if (src.host_path.is_some() || src.local.is_some())
-            && self.csi_drivers.contains_key(LOCAL_CSI_DRIVER)
-        {
+        if (src.host_path.is_some() || src.local.is_some()) && self.local_csi_active() {
             let provisioned_by = annotation(&pv.metadata, ANN_DYNAMICALLY_PROVISIONED);
             let is_local_path = provisioned_by == Some(LOCAL_PATH_PROVISIONER)
                 || pv.spec.storage_class_name == "local-path"
@@ -1354,6 +1376,18 @@ pub fn check_static_binding(
         return BindingCheck::Failed(format!(
             "pv {:?} is bound to another claim",
             pv.metadata.name
+        ));
+    }
+    if !claim_wants_default_class(pvc)
+        && has_annotation(&pv.metadata, ANN_BOUND_BY_CONTROLLER)
+        && claim_class(pvc) != pv_class(pv)
+    {
+        return BindingCheck::Failed(format!(
+            "claim {:?} class {:?} does not match controller-bound pv {:?} class {:?}",
+            pvc.metadata.name,
+            claim_class(pvc),
+            pv.metadata.name,
+            pv_class(pv)
         ));
     }
     if !is_claim_fully_bound(pvc) {
