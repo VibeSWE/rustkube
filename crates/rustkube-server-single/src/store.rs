@@ -23,8 +23,8 @@ use rk_mvcc_cacher::{MvccWatch, Snapshot};
 use rk_raft_store::ha::HaRaftStore;
 use rk_raft_store::{RaftStore, WatchProbe};
 use rk_store_api::{
-    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
-    TxnOutcome, TxnRequest, WatchCursor, WatchEvent, check_batch_object_size,
+    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListBound, ListPage, ListPageOpts,
+    Revision, StoreError, TxnOutcome, TxnRequest, WatchCursor, WatchEvent, check_batch_object_size,
     check_txn_object_size,
 };
 use zeroize::Zeroizing;
@@ -947,6 +947,14 @@ impl KvStore for HaStoreHandle {
         self.0.list_page(prefix, start_after, limit, at)
     }
 
+    fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        self.0.list_page_opts(prefix, opts)
+    }
+
     fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
         self.0.txn(req)
     }
@@ -1376,6 +1384,42 @@ impl KvStore for ServerStore {
                     e.list_page(&prefix, start_after.as_deref(), limit, at)
                         .await
                 }
+            }
+        }
+    }
+
+    fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        let store = self.clone();
+        let prefix = prefix.to_vec();
+        let owned_cursor = match opts.bound {
+            ListBound::Prefix => None,
+            ListBound::From(s) => Some((true, s.to_vec())),
+            ListBound::After(s) => Some((false, s.to_vec())),
+        };
+        let limit = opts.limit;
+        let at = opts.at;
+        let require_lease = opts.require_lease;
+        async move {
+            let bound = match owned_cursor.as_ref() {
+                None => ListBound::Prefix,
+                Some((true, s)) => ListBound::From(s.as_slice()),
+                Some((false, s)) => ListBound::After(s.as_slice()),
+            };
+            let opts = ListPageOpts {
+                bound,
+                limit,
+                at,
+                require_lease,
+            };
+            match store {
+                Self::Single(s) => s.list_page_opts(&prefix, opts).await,
+                Self::SingleEncrypted(e) => e.list_page_opts(&prefix, opts).await,
+                Self::Ha(h) => h.list_page_opts(&prefix, opts).await,
+                Self::HaEncrypted(e) => e.list_page_opts(&prefix, opts).await,
             }
         }
     }
@@ -2106,5 +2150,295 @@ mod tests {
             let (absent, _) = store.get(xk.as_bytes(), None).await.unwrap();
             assert!(absent.is_none(), "{mode}: never applied");
         }
+    }
+
+    fn mem_ha() -> HaStoreHandle {
+        struct NoPeers;
+        impl rk_raft_store::ha::RaftTransport for NoPeers {
+            fn send(&self, _msg: rk_raft_store::ha::Message) {}
+        }
+
+        let geo = rk_wal::Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let mut ha = rk_raft_store::ha::HaConfig::new(1, 1, &[1]);
+        ha.checkpoint_every_entries = 0;
+        let mut cfg = rk_raft_store::ha::HaStoreConfig::new(ha);
+        cfg.tick = Duration::from_millis(5);
+        let store = HaRaftStore::open(
+            cfg,
+            rk_wal::MemStore::new(geo).unwrap(),
+            rk_raft_store::MemCheckpointStore::default(),
+            |_| Ok(NoPeers),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while store.status().unwrap().role != rk_raft_store::ha::Role::Leader {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "single-voter HaRaftStore failed to elect leader"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        HaStoreHandle::new(store)
+    }
+
+    /// B4 fix-forward P1-2: production `ServerStore` (all variants) and
+    /// `HaStoreHandle` must delegate `KvStore::list_page_opts` instead of
+    /// inheriting the default, so a clean inclusive `ListBound::From(b)` does
+    /// not turn into an exclusive seek and silently skip key `b`.
+    #[tokio::test]
+    async fn b4_fixfwd_2_server_store_and_ha_handle_honor_inclusive_from_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. ServerStore::Single (plain) and ServerStore::SingleEncrypted.
+        for (label, store) in [
+            ("single-plain", ServerStore::single(mem_raft(), None)),
+            (
+                "single-encrypted",
+                ServerStore::single(
+                    mem_raft(),
+                    Some(kms_with_key(dir.path(), "b4ff2.key", 0x33)),
+                ),
+            ),
+        ] {
+            for k in ["/p/a", "/p/b", "/p/c"] {
+                store
+                    .txn(TxnRequest::create(k.as_bytes().to_vec(), b"v".to_vec()))
+                    .await
+                    .unwrap();
+            }
+            // Pin `rev` via a limit=1 list so both leased and unleased reads are tested.
+            let rev = store.list_page(b"/p/", None, 1, None).await.unwrap().rev;
+            for require_lease in [true, false] {
+                let page = store
+                    .list_page_opts(
+                        b"/p/",
+                        ListPageOpts {
+                            bound: ListBound::From(b"/p/b"),
+                            limit: 2,
+                            at: Some(rev),
+                            require_lease,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let keys: Vec<&[u8]> = page.entries.iter().map(|e| e.key.as_ref()).collect();
+                assert_eq!(
+                    keys,
+                    [b"/p/b".as_slice(), b"/p/c".as_slice()],
+                    "{label} (require_lease={require_lease}): clean inclusive ListBound::From(b) must return b"
+                );
+            }
+        }
+
+        // 2. HaStoreHandle directly + ServerStore::Ha wrapper.
+        let handle = mem_ha();
+        for k in ["/p/a", "/p/b", "/p/c"] {
+            handle
+                .txn(TxnRequest::create(k.as_bytes().to_vec(), b"v".to_vec()))
+                .await
+                .unwrap();
+        }
+        let rev = handle.list_page(b"/p/", None, 1, None).await.unwrap().rev;
+        for require_lease in [true, false] {
+            let page = handle
+                .list_page_opts(
+                    b"/p/",
+                    ListPageOpts {
+                        bound: ListBound::From(b"/p/b"),
+                        limit: 2,
+                        at: Some(rev),
+                        require_lease,
+                    },
+                )
+                .await
+                .unwrap();
+            let keys: Vec<&[u8]> = page.entries.iter().map(|e| e.key.as_ref()).collect();
+            assert_eq!(
+                keys,
+                [b"/p/b".as_slice(), b"/p/c".as_slice()],
+                "HaStoreHandle (require_lease={require_lease}): clean inclusive ListBound::From(b) must return b"
+            );
+            let ha_server = ServerStore::Ha(handle.clone());
+            let page = ha_server
+                .list_page_opts(
+                    b"/p/",
+                    ListPageOpts {
+                        bound: ListBound::From(b"/p/b"),
+                        limit: 2,
+                        at: Some(rev),
+                        require_lease,
+                    },
+                )
+                .await
+                .unwrap();
+            let keys: Vec<&[u8]> = page.entries.iter().map(|e| e.key.as_ref()).collect();
+            assert_eq!(
+                keys,
+                [b"/p/b".as_slice(), b"/p/c".as_slice()],
+                "ServerStore::Ha (require_lease={require_lease}): clean inclusive ListBound::From(b) must return b"
+            );
+        }
+        handle.inner().shutdown();
+    }
+
+    /// B4 fix-forward P1-3: `ServerStore` (and `HaStoreHandle`) must forward
+    /// `require_lease = false` through `list_page_opts` so `ApiPipeline<ServerStore>`
+    /// returns `200` (not `410`) when a continuation's pin lease is evicted
+    /// while the revision is still retained in the delta ring.
+    #[tokio::test]
+    async fn b4_fixfwd_3_server_store_api_pipeline_continues_after_lease_eviction() {
+        let store = ServerStore::single(mem_raft(), None);
+        let api = rk_apiserver::ApiPipeline::new(store.clone());
+        let admin_id =
+            rk_client_api::Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
+        let write_opts = rk_apiserver::WriteOpts::new(&admin_id, false);
+
+        for i in 0..10 {
+            let cm = rk_api_core::ConfigMap {
+                type_meta: rk_api_meta::TypeMeta::new("v1", "ConfigMap"),
+                metadata: rk_api_meta::ObjectMeta {
+                    name: format!("c{i:02}"),
+                    namespace: "default".to_owned(),
+                    ..rk_api_meta::ObjectMeta::default()
+                },
+                ..rk_api_core::ConfigMap::default()
+            };
+            api.create::<rk_api_core::ConfigMap>("default", cm, &write_opts)
+                .await
+                .unwrap();
+        }
+
+        // Page 1: limit=3 -> [c00, c01, c02] at rev1 with continue token.
+        let (meta1, items1) = api
+            .list::<rk_api_core::ConfigMap>(
+                "default",
+                &rk_apiserver::ListParams {
+                    limit: 3,
+                    ..rk_apiserver::ListParams::default()
+                },
+            )
+            .await
+            .unwrap();
+        let names1: Vec<&str> = items1.iter().map(|c| c.metadata.name.as_str()).collect();
+        assert_eq!(names1, ["c00", "c01", "c02"]);
+        assert!(!meta1.continue_.is_empty());
+
+        // Evict rev1's pin lease (default max 64 pins) via 75 writes + paginated
+        // lists in kube-public while rev1 stays well within the delta ring.
+        for i in 0..75 {
+            let cm = rk_api_core::ConfigMap {
+                type_meta: rk_api_meta::TypeMeta::new("v1", "ConfigMap"),
+                metadata: rk_api_meta::ObjectMeta {
+                    name: format!("evict-{i:03}"),
+                    namespace: "kube-public".to_owned(),
+                    ..rk_api_meta::ObjectMeta::default()
+                },
+                ..rk_api_core::ConfigMap::default()
+            };
+            api.create::<rk_api_core::ConfigMap>("kube-public", cm, &write_opts)
+                .await
+                .unwrap();
+            let _ = api
+                .list::<rk_api_core::ConfigMap>(
+                    "kube-public",
+                    &rk_apiserver::ListParams {
+                        limit: 1,
+                        ..rk_apiserver::ListParams::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        // Page 2 must fall back to require_lease=false and succeed (200), not 410!
+        let (meta2, items2) = api
+            .list::<rk_api_core::ConfigMap>(
+                "default",
+                &rk_apiserver::ListParams {
+                    limit: 3,
+                    continue_token: meta1.continue_.clone(),
+                    ..rk_apiserver::ListParams::default()
+                },
+            )
+            .await
+            .expect("ApiPipeline<ServerStore> must return 200 (not 410) after lease eviction");
+        assert_eq!(meta2.resource_version, meta1.resource_version);
+        let names2: Vec<&str> = items2.iter().map(|c| c.metadata.name.as_str()).collect();
+        assert_eq!(names2, ["c03", "c04", "c05"]);
+
+        // Also verify HaStoreHandle + ServerStore::Ha honor require_lease=false
+        // after lease eviction while the revision is still retained.
+        let ha_handle = mem_ha();
+        let ha_store = ServerStore::Ha(ha_handle.clone());
+        let ha_api = rk_apiserver::ApiPipeline::new(ha_store);
+        for i in 0..6 {
+            let cm = rk_api_core::ConfigMap {
+                type_meta: rk_api_meta::TypeMeta::new("v1", "ConfigMap"),
+                metadata: rk_api_meta::ObjectMeta {
+                    name: format!("h{i:02}"),
+                    namespace: "default".to_owned(),
+                    ..rk_api_meta::ObjectMeta::default()
+                },
+                ..rk_api_core::ConfigMap::default()
+            };
+            ha_api
+                .create::<rk_api_core::ConfigMap>("default", cm, &write_opts)
+                .await
+                .unwrap();
+        }
+        let (hm1, hitems1) = ha_api
+            .list::<rk_api_core::ConfigMap>(
+                "default",
+                &rk_apiserver::ListParams {
+                    limit: 2,
+                    ..rk_apiserver::ListParams::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hitems1.len(), 2);
+        for i in 0..75 {
+            let cm = rk_api_core::ConfigMap {
+                type_meta: rk_api_meta::TypeMeta::new("v1", "ConfigMap"),
+                metadata: rk_api_meta::ObjectMeta {
+                    name: format!("ha-evict-{i:03}"),
+                    namespace: "kube-public".to_owned(),
+                    ..rk_api_meta::ObjectMeta::default()
+                },
+                ..rk_api_core::ConfigMap::default()
+            };
+            ha_api
+                .create::<rk_api_core::ConfigMap>("kube-public", cm, &write_opts)
+                .await
+                .unwrap();
+            let _ = ha_api
+                .list::<rk_api_core::ConfigMap>(
+                    "kube-public",
+                    &rk_apiserver::ListParams {
+                        limit: 1,
+                        ..rk_apiserver::ListParams::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let (hm2, hitems2) = ha_api
+            .list::<rk_api_core::ConfigMap>(
+                "default",
+                &rk_apiserver::ListParams {
+                    limit: 2,
+                    continue_token: hm1.continue_.clone(),
+                    ..rk_apiserver::ListParams::default()
+                },
+            )
+            .await
+            .expect("ApiPipeline<ServerStore::Ha> must return 200 (not 410) after lease eviction");
+        assert_eq!(hm2.resource_version, hm1.resource_version);
+        let hnames2: Vec<&str> = hitems2.iter().map(|c| c.metadata.name.as_str()).collect();
+        assert_eq!(hnames2, ["h02", "h03"]);
+        ha_handle.inner().shutdown();
     }
 }

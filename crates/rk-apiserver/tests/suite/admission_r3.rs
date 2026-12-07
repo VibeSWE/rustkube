@@ -1192,3 +1192,114 @@ async fn cr_quota_charge_never_holds_quota_lock_across_conversion_webhook() {
         r.body
     );
 }
+
+/// B4 fix-forward P1-4: CR LIST refill must decode, filter, and convert rows
+/// one at a time and stop once `items.len() >= limit`
+/// (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:1065-1079`).
+/// Rows: `a` (match), `b` (miss), `c` (match), `d` (match, conversion webhook
+/// rejects `d`) with `labelSelector=app=x&limit=2`. Read #1 fetches `[a, b]`
+/// (1 match, 1 miss); doubled refill fetches `[c, d]`; page 1 must return
+/// `200 [a, c]` with `continue` resuming after `c` (never converting `d`),
+/// and page 2 reaches `d` and returns `500`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b4_fixfwd_4_cr_list_refill_does_not_convert_past_page_limit() {
+    let p = pki();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_h = Arc::clone(&seen);
+    let mock = serve(
+        &p,
+        Arc::new(move |_, review| {
+            let uid = review["request"]["uid"].clone();
+            for obj in review["request"]["objects"].as_array().unwrap() {
+                let name = obj["metadata"]["name"].as_str().unwrap_or("").to_owned();
+                seen_h.lock().unwrap().push(name.clone());
+                if name == "d" {
+                    return ok(json!({
+                        "apiVersion": "apiextensions.k8s.io/v1",
+                        "kind": "ConversionReview",
+                        "response": {
+                            "uid": uid,
+                            "result": {"status": "Failure", "message": "webhook rejects d"}
+                        }
+                    }));
+                }
+            }
+            ok(converting(review))
+        }),
+    )
+    .await;
+    let api = Arc::new(pipeline(&p, mock.port, true));
+    api.enable_conversion_webhooks().unwrap();
+
+    let group = "b4ff.example.com";
+    let crd = crd_two_versions(
+        (group, "widgets"),
+        "Widget",
+        &conversion_spec(&mock, &ca_b64(&p)),
+    );
+    let r = req(&api, Method::Post, CRDS, &crd).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+
+    let v1 = format!("/apis/{group}/v1/namespaces/default/widgets");
+    let v2 = format!("/apis/{group}/v2/namespaces/default/widgets");
+    for (name, app) in [("a", "x"), ("b", "other"), ("c", "x"), ("d", "x")] {
+        let w = json!({
+            "apiVersion": format!("{group}/v1"),
+            "kind": "Widget",
+            "metadata": {"name": name, "namespace": "default", "labels": {"app": app}},
+            "spec": {"size": 1}
+        });
+        let r = req(&api, Method::Post, &v1, &w).await;
+        assert_eq!(r.code, 201, "create {name}: {}", r.body);
+    }
+
+    seen.lock().unwrap().clear();
+    let r1 = req(
+        &api,
+        Method::Get,
+        &format!("{v2}?labelSelector=app%3Dx&limit=2"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(
+        r1.code, 200,
+        "page 1 must not convert past limit=2 (row d): {}",
+        r1.body
+    );
+    let names: Vec<&str> = r1.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["a", "c"], "{}", r1.body);
+    let tok = r1.body["metadata"]["continue"]
+        .as_str()
+        .expect("continue token must resume after c")
+        .to_owned();
+    assert!(!tok.is_empty());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["a".to_owned(), "c".to_owned()],
+        "only matching in-page rows [a, c] may be sent to webhook, never b or d"
+    );
+
+    seen.lock().unwrap().clear();
+    let r2 = req(
+        &api,
+        Method::Get,
+        &format!("{v2}?labelSelector=app%3Dx&limit=2&continue={tok}"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(r2.code, 500, "page 2 must reach d and fail: {}", r2.body);
+    assert!(
+        r2.body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("webhook rejects d"),
+        "{}",
+        r2.body
+    );
+    assert_eq!(*seen.lock().unwrap(), vec!["d".to_owned()]);
+}
