@@ -22,12 +22,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
-use rk_api_batch::Job;
+use rk_api_batch::{CronJob, Job};
 use rk_api_certificates::CertificateSigningRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, PodCondition,
-    PodIP, ReplicationController, Secret, Service, ServiceAccount,
+    ConfigMap, Endpoints, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
+    PodCondition, PodIP, ReplicationController, ResourceQuota, Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::{
@@ -140,6 +140,7 @@ obj_impl!(Pod, status);
 obj_impl!(ReplicaSet, status);
 obj_impl!(Deployment, deployment);
 obj_impl!(Service, status);
+obj_impl!(Endpoints,);
 obj_impl!(Node, status);
 obj_impl!(Namespace, status);
 obj_impl!(Lease, spec);
@@ -159,7 +160,13 @@ obj_impl!(StatefulSet, status);
 obj_impl!(DaemonSet, status);
 obj_impl!(ControllerRevision,);
 obj_impl!(Job, status);
+obj_impl!(CronJob, status);
+obj_impl!(
+    rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler,
+    status
+);
 obj_impl!(ReplicationController, status);
+obj_impl!(ResourceQuota, status);
 obj_impl!(PodDisruptionBudget, status);
 obj_impl!(CertificateSigningRequest, status);
 obj_impl!(ResourceClaim, status);
@@ -594,6 +601,7 @@ impl FakeServer {
         };
         reg("", "pods", decode_box::<Pod>, true);
         reg("", "services", decode_box::<Service>, true);
+        reg("", "endpoints", decode_box::<Endpoints>, true);
         reg("", "nodes", decode_box::<Node>, false);
         reg("", "namespaces", decode_box::<Namespace>, false);
         reg("", "configmaps", decode_box::<ConfigMap>, true);
@@ -617,12 +625,20 @@ impl FakeServer {
             true,
         );
         reg("batch", "jobs", decode_box::<Job>, true);
+        reg("batch", "cronjobs", decode_box::<CronJob>, true);
+        reg(
+            "autoscaling",
+            "horizontalpodautoscalers",
+            decode_box::<rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler>,
+            true,
+        );
         reg(
             "",
             "replicationcontrollers",
             decode_box::<ReplicationController>,
             true,
         );
+        reg("", "resourcequotas", decode_box::<ResourceQuota>, true);
         reg(
             "policy",
             "poddisruptionbudgets",
@@ -2755,6 +2771,44 @@ impl RkClient for FakeServer {
         body: EncodedBody,
         _opts: &CreateOptions,
     ) -> Result<RawObject, ClientError> {
+        if collection.gvr.group == "authorization.k8s.io"
+            && collection.gvr.resource == "subjectaccessreviews"
+        {
+            let mut sar = Kube::<rk_api_authorization::SubjectAccessReview>::decode(&body)?;
+            if let Some(ra) = sar.0.spec.resource_attributes.as_deref() {
+                let allowed = match (
+                    ra.group.as_str(),
+                    ra.resource.as_str(),
+                    ra.subresource.as_str(),
+                    ra.verb.as_str(),
+                ) {
+                    (
+                        "certificates.k8s.io",
+                        "certificatesigningrequests",
+                        "selfnodeclient",
+                        "create",
+                    ) => sar.0.spec.groups.iter().any(|g| g == "system:nodes"),
+                    (
+                        "certificates.k8s.io",
+                        "certificatesigningrequests",
+                        "nodeclient",
+                        "create",
+                    ) => sar
+                        .0
+                        .spec
+                        .groups
+                        .iter()
+                        .any(|g| g == "system:bootstrappers"),
+                    _ => false,
+                };
+                sar.0.status.allowed = allowed;
+            }
+            let encoded = sar.encode(ContentFormat::Json)?;
+            return Ok(RawObject {
+                body: encoded,
+                resource_version: String::new(),
+            });
+        }
         Box::pin(self.park_create(collection)).await;
         plain(self.create_faulted(collection, &body, None))
     }

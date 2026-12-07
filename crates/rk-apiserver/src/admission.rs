@@ -141,6 +141,24 @@ pub(crate) struct Admit<'a> {
     pub(crate) ns: &'a str,
     pub(crate) name: &'a str,
     pub(crate) sub: &'a str,
+    /// A create's namespace pinned at the single storage read its commit
+    /// compares against (see `ApiPipeline::create`): admission evaluates
+    /// exactly this state instead of re-reading the namespace, so
+    /// `NamespaceLifecycle` can never admit a namespace the commit fence
+    /// did not observe. `None`: read the namespace live.
+    pub(crate) ns_pin: Option<&'a NamespacePin>,
+}
+
+/// The namespace state a create was admitted against, read once together
+/// with the storage revision its create transaction asserts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NamespacePin {
+    /// Lifecycle state of the namespace at the pinned revision; `None`
+    /// when it was absent (`NamespaceLifecycle` then rejects with `404`).
+    pub(crate) state: Option<NamespaceState>,
+    /// `metadata.labels` of the namespace at the same pinned read
+    /// (`PodSecurity` evaluates them in place of a live re-read).
+    pub(crate) labels: Option<BTreeMap<String, String>>,
 }
 
 /// Prefetched, read-only cluster state for one admission call.
@@ -352,9 +370,15 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         obj: &AdmissionObject,
         prefetch_ingress_classes: bool,
+        pin: Option<&NamespacePin>,
     ) -> ApiResult<Snapshot> {
         let mut snap = Snapshot::default();
-        if !ns.is_empty() {
+        if let Some(pin) = pin {
+            if let Some(state) = pin.state {
+                snap.namespace = Some((ns.to_owned(), state));
+                snap.namespace_labels.clone_from(&pin.labels);
+            }
+        } else if !ns.is_empty() {
             if let Some(n) = self.lookup::<Namespace>("", ns).await? {
                 snap.namespace = Some((ns.to_owned(), NamespaceState::from_namespace(&n)));
                 snap.namespace_labels = n.metadata.labels;
@@ -588,7 +612,8 @@ impl<S: KvStore> ApiPipeline<S> {
                 && chain
                     .config()
                     .is_enabled(BuiltinPlugin::DefaultIngressClass);
-            let snap = Box::pin(self.snapshot(a.ns, obj, prefetch_ingress_classes)).await?;
+            let snap =
+                Box::pin(self.snapshot(a.ns, obj, prefetch_ingress_classes, a.ns_pin)).await?;
             match chain.admit_mutate(&attrs, obj, old, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {
@@ -643,7 +668,7 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = &self.cfg.admission {
-            let snap = Box::pin(self.snapshot(a.ns, obj, false)).await?;
+            let snap = Box::pin(self.snapshot(a.ns, obj, false, a.ns_pin)).await?;
             match chain.admit_validate(&attrs, obj, old, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {
@@ -715,6 +740,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub: "",
+            ns_pin: None,
         };
         if self.static_admits() {
             let old = obj.to_admission();
@@ -823,6 +849,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub,
+            ns_pin: None,
         };
         let mut obj = obj;
         self.admit_mutate_raw(&registry::PODS, &a, &mut obj, None, w)
@@ -853,6 +880,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub: "token",
+            ns_pin: None,
         };
         let def = &registry::SERVICEACCOUNTS;
         let mut tr = tr;
@@ -914,7 +942,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .with_name(obj.metadata().name.as_str())
             .with_dry_run(w.dry_run);
         if let Some(chain) = &self.cfg.admission {
-            let snap = Box::pin(self.snapshot(ns, &obj, false)).await?;
+            let snap = Box::pin(self.snapshot(ns, &obj, false, None)).await?;
             match chain.admit_mutate(&attrs, &mut obj, None, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {
@@ -927,7 +955,7 @@ impl<S: KvStore> ApiPipeline<S> {
             p.admit(&attrs, &mut obj, None).map_err(|e| rejected(&e))?;
         }
         if let Some(chain) = &self.cfg.admission {
-            let snap = Box::pin(self.snapshot(ns, &obj, false)).await?;
+            let snap = Box::pin(self.snapshot(ns, &obj, false, None)).await?;
             match chain.admit_validate(&attrs, &obj, None, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {
@@ -976,6 +1004,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub,
+            ns_pin: None,
         };
         let w = WriteOpts::new(identity, false);
         let kind = options.kind();

@@ -51,8 +51,9 @@ use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS,
     DefaultServiceCidrReconcilerAuthorizer, KubernetesServiceEndpointsAuthorizer,
     KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, StartupRbac,
-    build_authorizer_with, controller_manager_identity, load_rbac_for_startup,
-    load_rbac_snapshot_from_store, node_controller_identity, write_bootstrap_marker,
+    USER_CONTROLLER_MANAGER, USER_GARBAGE_COLLECTOR, build_authorizer_full,
+    controller_manager_identity, load_rbac_for_startup, load_rbac_snapshot_from_store,
+    node_controller_identity, write_bootstrap_marker,
 };
 use crate::bootstrap::{
     BootstrapOutcome, bootstrap_cluster_with_outcome, run_default_service_cidr_reconciler,
@@ -582,12 +583,13 @@ where
         external: rbac_authz,
         internal_bootstrap: bootstrap_authz,
         node_graph,
-    } = match build_authorizer_with(
+    } = match build_authorizer_full(
         store.clone(),
         config.node_name.clone(),
         Arc::clone(&rbac_syncer_healthy),
         Arc::clone(&bootstrap_reconciled),
         agent_join,
+        config.csr_controller_config().is_some(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -909,8 +911,7 @@ where
         }
     };
     let csr_ca = match config
-        .agent_join
-        .as_ref()
+        .csr_controller_config()
         .map(|_| pki.signing_ca())
         .transpose()
     {
@@ -1169,6 +1170,14 @@ where
         }));
     }
 
+    let hpa_metrics = match resolve_hpa_metrics(&config, &pki, actual_addr) {
+        Ok(f) => f,
+        Err(e) => {
+            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+            return Err(e);
+        }
+    };
+
     let controllers_leading = Arc::new(AtomicBool::new(true));
     let scheduler_leading = Arc::new(AtomicBool::new(true));
 
@@ -1223,6 +1232,7 @@ where
             scheduler,
             local_csi.clone(),
             pki.ca_cert_pem().to_owned(),
+            hpa_metrics,
             kubelet.clone(),
             Arc::clone(&pipeline),
             Arc::clone(&component_health),
@@ -1379,6 +1389,7 @@ where
         &config,
         &loopback,
         pki.ca_cert_pem(),
+        hpa_metrics,
         &mut shutdown,
         init_deadline,
     ))
@@ -1878,12 +1889,13 @@ async fn start_ha_control_plane(
         external: rbac_authz,
         internal_bootstrap: bootstrap_authz,
         node_graph,
-    } = match build_authorizer_with(
+    } = match build_authorizer_full(
         store.clone(),
         config.node_name.clone(),
         Arc::clone(&rbac_syncer_healthy),
         Arc::clone(&bootstrap_reconciled),
         agent_join,
+        config.csr_controller_config().is_some(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -2034,8 +2046,7 @@ async fn start_ha_control_plane(
         }
     };
     let csr_ca = match config
-        .agent_join
-        .as_ref()
+        .csr_controller_config()
         .map(|_| pki.signing_ca())
         .transpose()
     {
@@ -2121,6 +2132,16 @@ async fn start_ha_control_plane(
         },
         None => None,
     };
+    // The resolved HPA metrics transport travels with the config into every
+    // Lease term's controller manager.
+    let mut ha_config = config.clone();
+    ha_config.hpa_metrics = match resolve_hpa_metrics(&config, &pki, actual_addr) {
+        Ok(f) => f,
+        Err(e) => {
+            cleanup_listeners(api_https, metrics_https, store).await;
+            return Err(e);
+        }
+    };
 
     let bg_shutdown = ShutdownController::new();
     let compaction_metrics = Arc::new(CompactionMetrics::new());
@@ -2149,7 +2170,7 @@ async fn start_ha_control_plane(
     }
     bg_tasks.push(tokio::spawn(Box::pin(run_ha_bringup(Box::new(
         HaBringupArgs {
-            config: config.clone(),
+            config: ha_config,
             ha_store,
             store: store.clone(),
             pipeline: Arc::clone(&pipeline),
@@ -2664,6 +2685,7 @@ async fn degraded_bringup<S>(
     scheduler: Scheduler<AuditingLoopback<S>>,
     local_csi: LocalCsi,
     root_ca_pem: String,
+    hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
     kubelet: Option<Arc<KubeletInstance<S>>>,
     pipeline: Arc<ApiPipeline<S>>,
     component_health: Arc<ComponentHealthTracker>,
@@ -2756,6 +2778,7 @@ where
             &config,
             &loopback,
             &root_ca_pem,
+            hpa_metrics.clone(),
             &mut cancel,
             deadline,
         ))
@@ -2836,6 +2859,215 @@ where
         }
     }
     (tasks, addons)
+}
+
+fn percent_encode_query(input: &str, out: &mut String) {
+    use core::fmt::Write as _;
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ignored = write!(out, "%{b:02X}");
+        }
+    }
+}
+
+/// Validates and decodes a Kubernetes metrics list response (`PodMetricsList`,
+/// `MetricValueList`, or `ExternalMetricValueList`) from an adapter or
+/// built-in metrics API. Never coerces arbitrary JSON objects into a single
+/// zero-valued item.
+fn decode_metrics_list_response(api: &str, bytes: &[u8]) -> Result<Vec<serde_json::Value>, String> {
+    let expected_kind = match api {
+        "resource" => "PodMetricsList",
+        "custom" => "MetricValueList",
+        "external" => "ExternalMetricValueList",
+        other => return Err(format!("unknown metrics API class {other:?}")),
+    };
+    let val: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("decode metrics JSON: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err(format!(
+            "malformed metrics response: expected JSON object with kind {expected_kind}"
+        ));
+    };
+    let kind = obj
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if kind != expected_kind {
+        return Err(format!(
+            "unexpected metrics response kind {kind:?} (expected {expected_kind:?})"
+        ));
+    }
+    match obj.get("items") {
+        Some(serde_json::Value::Array(items)) => Ok(items.clone()),
+        Some(serde_json::Value::Null) => Ok(Vec::new()),
+        _ => Err(format!(
+            "malformed {expected_kind} response: missing or non-array items field"
+        )),
+    }
+}
+
+async fn https_get_json_mtls(
+    connector: tokio_rustls::TlsConnector,
+    connect_addr: SocketAddr,
+    uri: &str,
+) -> Result<bytes::Bytes, String> {
+    use http_body_util::{BodyExt as _, Empty, Limited};
+    use rustls_pki_types::ServerName;
+
+    let tcp = tokio::net::TcpStream::connect(connect_addr)
+        .await
+        .map_err(|e| format!("connect metrics API: {e}"))?;
+    let sni = ServerName::try_from("localhost").map_err(|e| format!("metrics API SNI: {e}"))?;
+    let tls = connector
+        .connect(sni, tcp)
+        .await
+        .map_err(|e| format!("TLS handshake metrics API: {e}"))?;
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+            .await
+            .map_err(|e| format!("HTTP handshake metrics API: {e}"))?;
+    let driver = tokio::spawn(async move {
+        let _res = conn.await;
+    });
+    let req = http::Request::builder()
+        .method(http::Method::GET)
+        .uri(uri)
+        .header(http::header::HOST, "localhost")
+        .header(http::header::ACCEPT, "application/json")
+        .body(Empty::<bytes::Bytes>::new())
+        .map_err(|e| format!("build metrics request: {e}"))?;
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| format!("send metrics request: {e}"))?;
+    let status = resp.status();
+    let bytes = Limited::new(resp.into_body(), rk_apiserver::server::MAX_BODY_BYTES)
+        .collect()
+        .await
+        .map_err(|e| format!("read metrics response: {e}"))?
+        .to_bytes();
+    driver.abort();
+    if !status.is_success() {
+        let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| {
+                v.get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+        return Err(format!("HTTP {}: {detail}", status.as_u16()));
+    }
+    Ok(bytes)
+}
+
+/// The HPA metrics transport of the in-process controller manager: the
+/// configured [`ServerConfig::hpa_metrics`], else — when the controllers run —
+/// [`build_hpa_metrics_fetch`] against this server's own API listener.
+fn resolve_hpa_metrics(
+    config: &ServerConfig,
+    pki: &ClusterPki,
+    api_addr: SocketAddr,
+) -> Result<Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>, ServerError> {
+    match (&config.hpa_metrics, config.enable_controllers) {
+        (Some(f), _) => Ok(Some(f.clone())),
+        (None, true) => build_hpa_metrics_fetch(pki, api_addr).map(Some),
+        (None, false) => Ok(None),
+    }
+}
+
+/// Default HPA metrics transport for the shipped server: sends authenticated
+/// mTLS HTTPS `GET`s as `system:rk-controller-manager` to the server's own
+/// HTTPS listener so aggregated `metrics.k8s.io`, `custom.metrics.k8s.io`, and
+/// `external.metrics.k8s.io` `APIService`s are reachable through the full
+/// authn -> RBAC -> aggregation-proxy path.
+fn build_hpa_metrics_fetch(
+    pki: &ClusterPki,
+    api_addr: SocketAddr,
+) -> Result<rk_controller_manager::podautoscaler::metrics::MetricsFetch, ServerError> {
+    use rk_controller_manager::podautoscaler::metrics::{
+        CustomVersionFuture, MetricsFetch, MetricsFetchFuture, MetricsQuery,
+        select_custom_metrics_version,
+    };
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let leaf = pki.issue_client_cert(USER_CONTROLLER_MANAGER, Vec::new())?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(pki.ca_cert_der().to_vec()))
+        .map_err(|e| err_server(format!("hpa metrics client CA: {e}")))?;
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| err_server(format!("hpa metrics TLS versions: {e}")))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from(leaf.cert_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_pkcs8_der.to_vec())),
+        )
+        .map_err(|e| err_server(format!("hpa metrics client cert: {e}")))?;
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let connect_ip = match api_addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    let connect_addr = SocketAddr::new(connect_ip, api_addr.port());
+    let disc_connector = connector.clone();
+
+    Ok(MetricsFetch::new(move |q: MetricsQuery| {
+        let connector = connector.clone();
+        let fut: MetricsFetchFuture = Box::pin(async move {
+            let mut uri = if q.namespace.is_empty() {
+                format!("/apis/{}/{}/{}", q.group, q.version, q.path)
+            } else {
+                format!(
+                    "/apis/{}/{}/namespaces/{}/{}",
+                    q.group, q.version, q.namespace, q.path
+                )
+            };
+            let mut sep = '?';
+            if !q.label_selector.is_empty() {
+                uri.push(sep);
+                uri.push_str("labelSelector=");
+                percent_encode_query(&q.label_selector, &mut uri);
+                sep = '&';
+            }
+            if !q.metric_label_selector.is_empty() {
+                uri.push(sep);
+                uri.push_str("metricLabelSelector=");
+                percent_encode_query(&q.metric_label_selector, &mut uri);
+            }
+            let bytes = tokio::time::timeout(
+                Duration::from_secs(10),
+                https_get_json_mtls(connector, connect_addr, &uri),
+            )
+            .await
+            .map_err(|e| format!("metrics API request timed out: {e}"))??;
+            decode_metrics_list_response(q.api, &bytes)
+        });
+        fut
+    })
+    .with_custom_version_discovery(move || {
+        let connector = disc_connector.clone();
+        let fut: CustomVersionFuture = Box::pin(async move {
+            let bytes = tokio::time::timeout(
+                Duration::from_secs(10),
+                https_get_json_mtls(connector, connect_addr, "/apis/custom.metrics.k8s.io"),
+            )
+            .await
+            .map_err(|e| format!("custom metrics discovery timed out: {e}"))??;
+            let doc: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("decode custom metrics discovery JSON: {e}"))?;
+            select_custom_metrics_version(&doc)
+        });
+        fut
+    }))
 }
 
 /// Parses the configured kubelet TLS-bootstrap tokens.
@@ -2950,6 +3182,15 @@ where
         })
         .with_service_alloc(service_alloc)
         .with_authorizer(authz)
+        // The in-process garbage collector holds `patch` / `update` on RBAC
+        // objects and APIServices ONLY to clear `foregroundDeletion` /
+        // `orphan` finalizers (and dangling ownerReferences): any other RBAC
+        // write by it (rules, aggregationRule, subjects, roleRef, a create)
+        // is rejected, and its `patch` / `update` on APIServices can never
+        // change their `spec` (aggregated backend, caBundle). The controller
+        // manager identity gets the same confinement.
+        .with_gc_only_rbac_writer(USER_GARBAGE_COLLECTOR)
+        .with_gc_only_rbac_writer(USER_CONTROLLER_MANAGER)
 }
 
 /// The local node's `metrics.k8s.io` source: cgroup v2 usage under
@@ -3265,6 +3506,7 @@ pub(crate) fn start_core_controllers<C, S>(
     loopback: &C,
     pipeline: &Arc<ApiPipeline<S>>,
     root_ca_pem: &str,
+    hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
 ) -> Result<ManagerHandle, ServerError>
 where
     C: RkClient + Clone + 'static,
@@ -3285,7 +3527,10 @@ where
     let cfg = ControllerManagerConfig {
         // NEVER `ServiceAccount`: `run_default_sa_controller` is the single
         // owner of `default` ServiceAccounts (see `CORE_CONTROLLERS`).
-        controllers: CORE_CONTROLLERS.to_vec(),
+        controllers: CORE_CONTROLLERS
+            .into_iter()
+            .chain(crate::authz::REST_CONTROLLERS)
+            .collect(),
         root_ca_pem: Some(root_ca_pem.to_owned()),
         request: RequestContext::new(controller_manager_identity())
             .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
@@ -3306,6 +3551,7 @@ where
         ],
         registry,
         node_lifecycle: node_lifecycle_config(config),
+        hpa_metrics,
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)
@@ -3889,5 +4135,49 @@ mod eviction_provider_tests {
         );
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod metrics_decode_tests {
+    use super::decode_metrics_list_response;
+
+    #[test]
+    fn r2_p1_8_decode_metrics_list_validates_kind_and_items_shape() {
+        let valid_ext = br#"{"kind":"ExternalMetricValueList","items":[{"value":"5"}]}"#;
+        assert_eq!(
+            decode_metrics_list_response("external", valid_ext)
+                .unwrap()
+                .len(),
+            1
+        );
+        let valid_null = br#"{"kind":"PodMetricsList","items":null}"#;
+        assert!(
+            decode_metrics_list_response("resource", valid_null)
+                .unwrap()
+                .is_empty()
+        );
+        // Wrong kind (e.g. Status or PodMetricsList for external) must error, never become 1 item.
+        assert!(
+            decode_metrics_list_response(
+                "external",
+                br#"{"kind":"Status","status":"Failure","message":"oops"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            decode_metrics_list_response("external", br#"{"kind":"PodMetricsList","items":[]}"#)
+                .is_err()
+        );
+        assert!(decode_metrics_list_response("external", br#"{"foo":"bar"}"#).is_err());
+        // Non-array items field or missing items field must error.
+        assert!(
+            decode_metrics_list_response(
+                "external",
+                br#"{"kind":"ExternalMetricValueList","items":"bad"}"#
+            )
+            .is_err()
+        );
+        assert!(decode_metrics_list_response("custom", br#"{"kind":"MetricValueList"}"#).is_err());
     }
 }

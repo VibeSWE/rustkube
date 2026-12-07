@@ -1,4 +1,4 @@
-//! Built-in resource registry (42 resources over 12 API groups).
+//! Built-in resource registry (52 resources over 12 API groups).
 //!
 //! One `'static` [`ResourceDef`] per served `group/version/resource`, carrying
 //! everything the request pipeline needs that is not typed behaviour: scope,
@@ -97,6 +97,11 @@ pub enum ResourceId {
     MutatingAdmissionPolicies,
     /// `admissionregistration.k8s.io/v1` `mutatingadmissionpolicybindings`.
     MutatingAdmissionPolicyBindings,
+    /// `batch/v1` `cronjobs`.
+    CronJobs,
+    /// `autoscaling/v2` `horizontalpodautoscalers` (cohabits with, and is
+    /// the storage version of, `autoscaling/v1`).
+    HorizontalPodAutoscalersV2,
     /// `apiextensions.k8s.io/v1` `customresourcedefinitions` (opt-in:
     /// served only by a pipeline built with CRDs enabled, never in
     /// [`ALL`]).
@@ -179,6 +184,7 @@ impl ResourceDef {
             ("rbac.authorization.k8s.io", _) => "rbac.authorization.k8s.io/v1",
             ("networking.k8s.io", _) => "networking.k8s.io/v1",
             ("policy", _) => "policy/v1",
+            ("autoscaling", "v2") => "autoscaling/v2",
             ("autoscaling", _) => "autoscaling/v1",
             ("scheduling.k8s.io", _) => "scheduling.k8s.io/v1",
             ("certificates.k8s.io", _) => "certificates.k8s.io/v1",
@@ -434,7 +440,19 @@ def!(PODDISRUPTIONBUDGETS, PodDisruptionBudgets, "policy", "v1", "poddisruptionb
 def!(HORIZONTALPODAUTOSCALERS, HorizontalPodAutoscalers, "autoscaling", "v1",
     "horizontalpodautoscalers", "horizontalpodautoscaler", "HorizontalPodAutoscaler",
     "HorizontalPodAutoscalerList", ns = true, prefix = "/registry/horizontalpodautoscalers/",
-    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["hpa"], fields = []);
+    sub = SUB_STATUS, gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["hpa"], fields = []);
+// `autoscaling/v2` is the preferred and the storage version; both versions
+// share one storage prefix and convert on the way in and out
+// (`pkg/apis/autoscaling/v1/conversion.go`).
+def!(HORIZONTALPODAUTOSCALERS_V2, HorizontalPodAutoscalersV2, "autoscaling", "v2",
+    "horizontalpodautoscalers", "horizontalpodautoscaler", "HorizontalPodAutoscaler",
+    "HorizontalPodAutoscalerList", ns = true, prefix = "/registry/horizontalpodautoscalers/",
+    sub = SUB_STATUS, gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["hpa"], fields = []);
+
+// ---- batch/v1 ----------------------------------------------------------------
+def!(CRONJOBS, CronJobs, "batch", "v1", "cronjobs", "cronjob", "CronJob", "CronJobList",
+    ns = true, prefix = "/registry/cronjobs/", sub = SUB_STATUS, gen = true, ret = false,
+    cou = false, uu = true, ttl = 0, short = ["cj"], fields = []);
 
 // ---- scheduling.k8s.io/v1 ----------------------------------------------------
 def!(PRIORITYCLASSES, PriorityClasses, "scheduling.k8s.io", "v1", "priorityclasses",
@@ -616,7 +634,7 @@ def!(RESOURCESLICES, ResourceSlices, "resource.k8s.io", "v1", "resourceslices",
     fields = ["spec.nodeName", "spec.driver", "spec.pool.name"]);
 
 /// Every registered resource in discovery order.
-pub static ALL: [&ResourceDef; 50] = [
+pub static ALL: [&ResourceDef; 52] = [
     &PODS,
     &SERVICES,
     &ENDPOINTS,
@@ -668,12 +686,15 @@ pub static ALL: [&ResourceDef; 50] = [
     &VALIDATINGADMISSIONPOLICIES,
     &VALIDATINGADMISSIONPOLICYBINDINGS,
     &VALIDATINGWEBHOOKCONFIGURATIONS,
+    &CRONJOBS,
+    &HORIZONTALPODAUTOSCALERS_V2,
 ];
 
 /// Served API groups (preferred version first), in discovery order.
-pub static GROUPS: [(&str, &str); 15] = [
+pub static GROUPS: [(&str, &str); 16] = [
     ("apps", "v1"),
     ("events.k8s.io", "v1"),
+    ("autoscaling", "v2"),
     ("autoscaling", "v1"),
     ("policy", "v1"),
     ("rbac.authorization.k8s.io", "v1"),
@@ -975,6 +996,14 @@ macro_rules! with_kind {
             }
             __Rid::MutatingAdmissionPolicyBindings => {
                 type $K = $crate::kind::types::MutatingAdmissionPolicyBinding;
+                $body
+            }
+            __Rid::CronJobs => {
+                type $K = $crate::kind::types::CronJob;
+                $body
+            }
+            __Rid::HorizontalPodAutoscalersV2 => {
+                type $K = $crate::kind::types::HorizontalPodAutoscalerV2;
                 $body
             }
             __Rid::CustomResourceDefinitions => {

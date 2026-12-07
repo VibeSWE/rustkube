@@ -743,9 +743,13 @@ impl TermControllers {
         if !args.config.enable_controllers {
             return Self::default();
         }
-        let Ok(mgr) =
-            start_core_controllers(&args.config, fenced, &args.pipeline, &args.root_ca_pem)
-        else {
+        let Ok(mgr) = start_core_controllers(
+            &args.config,
+            fenced,
+            &args.pipeline,
+            &args.root_ca_pem,
+            args.config.hpa_metrics.clone(),
+        ) else {
             // Never hold the Lease without running the controllers: give
             // it up so a healthy standby can take over.
             term.revoke();

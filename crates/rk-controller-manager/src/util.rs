@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
 use rk_api_core::{Event, EventSource, ObjectReference, Pod, PodTemplateSpec};
-use rk_api_meta::{IntOrString, LabelSelector, ObjectMeta, OwnerReference, Time};
+use rk_api_meta::{
+    DeleteOptions, IntOrString, LabelSelector, ObjectMeta, OwnerReference, Preconditions, Time,
+};
 use rk_client_api::{ClientError, RequestContext};
 use rk_controller_runtime::{ControllerError, RuntimeClock};
 use tokio::sync::mpsc;
@@ -234,6 +236,26 @@ pub fn is_already_exists(err: &ControllerError) -> bool {
 #[must_use]
 pub fn is_conflict(err: &ControllerError) -> bool {
     err.client_error().is_some_and(ClientError::is_conflict)
+}
+
+/// `DeleteOptions` whose preconditions pin exactly the observed object:
+/// its `metadata.uid` AND `metadata.resourceVersion` (each only when known).
+///
+/// A delete decided from a cached ownership check (labels,
+/// `ownerReferences`, ...) then fails with `409 Conflict` as soon as the
+/// object changed after it was observed — even when its UID is unchanged —
+/// so the caller re-evaluates ownership against fresh state instead of
+/// deleting an object that was relabeled, orphaned or reparented meanwhile.
+#[must_use]
+pub fn observed_delete_options(meta: &ObjectMeta) -> DeleteOptions {
+    let known = |v: &str| (!v.is_empty()).then(|| v.to_owned());
+    DeleteOptions {
+        preconditions: Some(Box::new(Preconditions {
+            uid: known(&meta.uid),
+            resource_version: known(&meta.resource_version),
+        })),
+        ..DeleteOptions::default()
+    }
 }
 
 /// `true` if a controller error wraps a client `Forbidden` (any cause:

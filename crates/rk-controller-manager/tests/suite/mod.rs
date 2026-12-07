@@ -10,6 +10,7 @@
     clippy::large_futures
 )]
 
+mod conformance_controllers;
 mod csr_pin;
 mod fake;
 mod regress;
@@ -24,6 +25,7 @@ mod regress_r6;
 mod regress_r7;
 mod regress_r8;
 mod regress_r9;
+mod regress_rest_r6;
 mod resourceclaim;
 mod shadow;
 mod storage;

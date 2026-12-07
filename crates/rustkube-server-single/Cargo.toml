@@ -32,7 +32,7 @@ bytes.workspace = true
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 rk-admission.workspace = true
 rk-api-certificates.workspace = true
@@ -93,6 +93,9 @@ hyper = { version = "1", features = ["client", "http1", "http2"] }
 # on a real Unix socket; dev-only, never in a shipped closure.
 prost = "0.13"
 rk-api-admissionregistration.workspace = true
+rk-api-apps.workspace = true
+rk-api-autoscaling.workspace = true
+rk-api-batch.workspace = true
 rk-client-api = { workspace = true, features = ["testutil"] }
 rk-mvcc-cacher.workspace = true
 rk-client-remote.workspace = true

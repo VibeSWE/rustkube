@@ -28,7 +28,8 @@ use crate::core_v1::{
     EphemeralContainerCommon, HTTPGetAction, Lifecycle, LifecycleHandler, LimitRange,
     LimitRangeItem, Namespace, Node, PersistentVolume, PersistentVolumeClaim, PersistentVolumeSpec,
     Pod, PodIP, PodSecurityContext, PodSpec, PodStatus, PodTemplate, PodTemplateSpec, Probe,
-    ResourceRequirements, Secret, Service, SessionAffinityConfig, Volume, VolumeSource,
+    ReplicationController, ResourceRequirements, Secret, Service, SessionAffinityConfig, Volume,
+    VolumeSource,
 };
 
 /// `v1.DefaultSchedulerName`.
@@ -1142,6 +1143,28 @@ pub fn apply_defaults_persistent_volume(pv: &mut PersistentVolume) {
     if let Some(x) = src.scale_io.as_deref_mut() {
         set_if_empty(&mut x.storage_mode, "ThinProvisioned");
         set_if_empty(&mut x.fs_type, "xfs");
+    }
+}
+
+/// `SetDefaults_ReplicationController`: defaults `spec.replicas = 1`, copies
+/// `spec.template.metadata.labels` into `spec.selector` and `metadata.labels`
+/// when empty, and runs [`apply_defaults_pod_template_spec`] on the template.
+pub fn apply_defaults_replication_controller(rc: &mut ReplicationController) {
+    if rc.spec.replicas.is_none() {
+        rc.spec.replicas = Some(1);
+    }
+    if let Some(tmpl) = rc.spec.template.as_deref_mut() {
+        apply_defaults_pod_template_spec(tmpl);
+        if let Some(labels) = tmpl.metadata.labels.clone() {
+            if !labels.is_empty() {
+                if rc.spec.selector.as_ref().is_none_or(BTreeMap::is_empty) {
+                    rc.spec.selector = Some(labels.clone());
+                }
+                if rc.metadata.labels.as_ref().is_none_or(BTreeMap::is_empty) {
+                    rc.metadata.labels = Some(labels);
+                }
+            }
+        }
     }
 }
 

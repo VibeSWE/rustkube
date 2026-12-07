@@ -310,8 +310,8 @@ fn cases() -> Vec<Case> {
     const V6: &[u8] = b"v6-controller-identities";
     const V7: &[u8] = b"v7-storage-protection";
     const V8: &[u8] = b"v8-workload-controllers";
-    const V9: &[u8] = b"v9-volume-controllers";
-    const FUTURE: &[u8] = b"v10-written-by-a-newer-server";
+    const LATEST: &[u8] = b"v11-csr-autoapprove";
+    const FUTURE: &[u8] = b"v12-written-by-a-newer-server";
     let r1 = fixture_rules("controller-manager-role.127db85.json");
     let v4 = fixture_rules("controller-manager-role.381ebd1.json");
     let v5 = fixture_rules("controller-manager-role.bbdcad8.json");
@@ -360,7 +360,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "pre-controller-manager store (v2-complete, MigrateV3): granted once",
@@ -372,7 +372,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "127db85 store, untouched R1 role: R1 -> v4 -> v5",
@@ -384,7 +384,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "127db85 store, operator-edited R1 role: preserved",
@@ -396,7 +396,7 @@ fn cases() -> Vec<Case> {
             &rules(&edited(&r1)),
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         // --- v3 marker: `12500f7` (granted, R1 not upgraded) ---------------
         case(
@@ -409,7 +409,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "12500f7 store with its own (v4) role: v4 -> v5",
@@ -421,7 +421,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "12500f7 store, role and binding deleted by the operator: not recreated",
@@ -433,7 +433,7 @@ fn cases() -> Vec<Case> {
             &absent,
             false,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "12500f7 store, operator-edited role: preserved",
@@ -445,7 +445,7 @@ fn cases() -> Vec<Case> {
             &rules(&edited(&v4)),
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         // --- v4 marker: `381ebd1` -----------------------------------------
         case(
@@ -458,7 +458,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "381ebd1 store whose operator put the R1 rules back: preserved (R1 only matches before v4)",
@@ -470,7 +470,7 @@ fn cases() -> Vec<Case> {
             &rules(&r1),
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "381ebd1 store, operator-edited role: preserved",
@@ -482,7 +482,7 @@ fn cases() -> Vec<Case> {
             &rules(&edited(&v4)),
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "381ebd1 store, role deleted by the operator: not recreated",
@@ -494,7 +494,7 @@ fn cases() -> Vec<Case> {
             &absent,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         // --- v5 marker: `bbdcad8` -----------------------------------------
         case(
@@ -507,7 +507,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "bbdcad8 store whose operator went back to the v4 rules: preserved",
@@ -519,7 +519,7 @@ fn cases() -> Vec<Case> {
             &rules(&v4),
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "bbdcad8 store, operator-edited role: preserved",
@@ -531,7 +531,7 @@ fn cases() -> Vec<Case> {
             &rules(&edited(&v5)),
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         // --- v6 store: v7 and v8 still to apply ----------------------------
         case(
@@ -544,7 +544,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "v6 store: operator deleted the controller identities and narrowed the role: kept on v8",
@@ -556,7 +556,7 @@ fn cases() -> Vec<Case> {
             &rules(&v4),
             false,
             false,
-            Some(V9),
+            Some(LATEST),
         ),
         // --- v7 -> v8 upgrade: the workload controllers' grants ----------
         case(
@@ -569,7 +569,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "v7 store, operator-edited v5 role: preserved",
@@ -581,7 +581,7 @@ fn cases() -> Vec<Case> {
             &rules(&edited(&v5)),
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "v7 store whose operator went back to the v4 rules: preserved (v4 only matches before v5)",
@@ -593,7 +593,7 @@ fn cases() -> Vec<Case> {
             &rules(&v4),
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "v7 store, role deleted by the operator: not recreated",
@@ -605,7 +605,7 @@ fn cases() -> Vec<Case> {
             &absent,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "v8 store: the v8 role is not touched (v9 grants only its own role)",
@@ -617,7 +617,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "v8 store, operator-edited v8 role: preserved by v9",
@@ -629,7 +629,7 @@ fn cases() -> Vec<Case> {
             &rules(&edited(&v8_rules())),
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         // --- a marker this server does not know ----------------------------
         case(
@@ -667,7 +667,7 @@ fn cases() -> Vec<Case> {
             &rules(&edited(&v5)),
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "resumed full bootstrap started by a 381ebd1 server: v4 -> v5",
@@ -679,7 +679,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "resumed full bootstrap, nothing created yet: created",
@@ -691,7 +691,7 @@ fn cases() -> Vec<Case> {
             &now,
             true,
             true,
-            Some(V9),
+            Some(LATEST),
         ),
         case(
             "resumed full bootstrap under an unknown marker: the role survives",
@@ -855,8 +855,9 @@ async fn role_migration_table_preserves_operator_edits_for_every_plan() {
     }
 }
 
-/// rk-csi-local (R6): the upgrade from a store at the previous last marker
-/// (`v8-workload-controllers`) to [`latest_marker`] (`v9-volume-controllers`).
+/// rk-csi-local (R6): the upgrade from a store at the v8 marker
+/// (`v8-workload-controllers`) through `v9-volume-controllers` to
+/// [`latest_marker`].
 ///
 /// The v9 row only GRANTS the PV binder / attach-detach controllers' own
 /// role and binding (created only when absent), so every operator decision
@@ -869,7 +870,6 @@ async fn role_migration_table_preserves_operator_edits_for_every_plan() {
 async fn v8_store_upgrades_to_v9_volume_controllers_preserving_operator_choices() {
     const V8: &[u8] = b"v8-workload-controllers";
     const V9: &[u8] = b"v9-volume-controllers";
-    assert_eq!(latest_marker(), V9);
     let dir = TempDir::new().unwrap();
     let durable = || {
         let mut cfg = ServerConfig::for_tests(dir.path());
@@ -946,7 +946,7 @@ async fn v8_store_upgrades_to_v9_volume_controllers_preserving_operator_choices(
         ),
     ];
 
-    // Fresh boot: the role and binding exist at their default, v9 recorded.
+    // Fresh boot: the role and binding exist at their default, latest recorded.
     let mut h = Some(SingleNodeServer::start(durable()).await.unwrap());
     {
         let srv = h.as_ref().unwrap();
@@ -955,7 +955,10 @@ async fn v8_store_upgrades_to_v9_volume_controllers_preserving_operator_choices(
         assert!(binding_exists(&remote, ROLE_VOLUME_CONTROLLERS).await);
         assert_eq!(
             bootstrap_and_migration_markers(srv.store()).await,
-            (Some(MARKER_V3_COMPLETE.to_vec()), Some(V9.to_vec()))
+            (
+                Some(MARKER_V3_COMPLETE.to_vec()),
+                Some(latest_marker().to_vec())
+            )
         );
     }
 
@@ -1021,7 +1024,10 @@ async fn v8_store_upgrades_to_v9_volume_controllers_preserving_operator_choices(
             );
             assert_eq!(
                 bootstrap_and_migration_markers(cur.store()).await,
-                (Some(MARKER_V3_COMPLETE.to_vec()), Some(V9.to_vec())),
+                (
+                    Some(MARKER_V3_COMPLETE.to_vec()),
+                    Some(latest_marker().to_vec())
+                ),
                 "{name}: markers ({boot})"
             );
             if boot == "upgrade boot" {

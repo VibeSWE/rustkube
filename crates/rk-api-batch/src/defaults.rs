@@ -1,15 +1,18 @@
-//! `batch/v1` defaulting: port of `k8s.io/kubernetes/pkg/apis/batch/v1`
-//! `SetDefaults_Job` (Kubernetes v1.37.3) plus the generated
-//! `SetObjectDefaults_Job` walk into the pod template
-//! (`rk_api_core::defaults`).
+//! `batch/v1` defaulting: ports of `k8s.io/kubernetes/pkg/apis/batch/v1`
+//! `SetDefaults_Job`, `SetDefaults_CronJob` and
+//! `SetDefaults_PodFailurePolicyOnPodConditionsPattern` (Kubernetes
+//! v1.37.3) plus the generated `SetObjectDefaults_*` walk into the pod
+//! template (`rk_api_core::defaults`).
 //!
-//! [`apply_defaults_job`] is idempotent and only fills unset fields.
+//! Every function is idempotent and only fills unset fields. As upstream,
+//! `SetDefaults_Job` is **not** applied to a CronJob's `jobTemplate` (the
+//! Job created from it is defaulted when it is created).
 
 use std::collections::BTreeMap;
 
 use rk_api_core::defaults::apply_defaults_pod_template_spec;
 
-use crate::batch_v1::Job;
+use crate::batch_v1::{CronJob, Job, JobSpec};
 
 /// Default `spec.backoffLimit`.
 pub const DEFAULT_BACKOFF_LIMIT: i32 = 6;
@@ -21,6 +24,16 @@ pub const COMPLETION_MODE_INDEXED: &str = "Indexed";
 pub const POD_REPLACEMENT_FAILED: &str = "Failed";
 /// `batch.TerminatingOrFailed` pod replacement policy.
 pub const POD_REPLACEMENT_TERMINATING_OR_FAILED: &str = "TerminatingOrFailed";
+/// `batch.AllowConcurrent`.
+pub const CONCURRENCY_ALLOW: &str = "Allow";
+/// `batch.ForbidConcurrent`.
+pub const CONCURRENCY_FORBID: &str = "Forbid";
+/// `batch.ReplaceConcurrent`.
+pub const CONCURRENCY_REPLACE: &str = "Replace";
+/// Default `CronJob.spec.successfulJobsHistoryLimit`.
+pub const DEFAULT_SUCCESSFUL_JOBS_HISTORY_LIMIT: i32 = 3;
+/// Default `CronJob.spec.failedJobsHistoryLimit`.
+pub const DEFAULT_FAILED_JOBS_HISTORY_LIMIT: i32 = 1;
 
 fn set_if_none<T>(slot: &mut Option<T>, value: T) {
     if slot.is_none() {
@@ -67,6 +80,13 @@ pub fn apply_defaults_job(job: &mut Job) {
         spec.pod_replacement_policy = Some(policy.to_owned());
     }
     set_if_none(&mut spec.manual_selector, false);
+    apply_object_defaults_job_spec(spec);
+}
+
+/// The generated walk shared by Job and CronJob: every
+/// `podFailurePolicy.rules[*].onPodConditions[*].status` defaults to
+/// `True`, then the pod template defaults.
+fn apply_object_defaults_job_spec(spec: &mut JobSpec) {
     if let Some(policy) = spec.pod_failure_policy.as_deref_mut() {
         for rule in policy.rules.iter_mut().flatten() {
             for pattern in &mut rule.on_pod_conditions {
@@ -77,6 +97,26 @@ pub fn apply_defaults_job(job: &mut Job) {
         }
     }
     apply_defaults_pod_template_spec(&mut spec.template);
+}
+
+/// `SetObjectDefaults_CronJob`: `concurrencyPolicy: Allow`, `suspend:
+/// false`, `successfulJobsHistoryLimit: 3`, `failedJobsHistoryLimit: 1`,
+/// then the job template's nested defaults.
+pub fn apply_defaults_cron_job(cj: &mut CronJob) {
+    let spec = &mut cj.spec;
+    if spec.concurrency_policy.is_empty() {
+        CONCURRENCY_ALLOW.clone_into(&mut spec.concurrency_policy);
+    }
+    set_if_none(&mut spec.suspend, false);
+    set_if_none(
+        &mut spec.successful_jobs_history_limit,
+        DEFAULT_SUCCESSFUL_JOBS_HISTORY_LIMIT,
+    );
+    set_if_none(
+        &mut spec.failed_jobs_history_limit,
+        DEFAULT_FAILED_JOBS_HISTORY_LIMIT,
+    );
+    apply_object_defaults_job_spec(&mut spec.job_template.spec);
 }
 
 #[cfg(test)]
@@ -150,5 +190,31 @@ mod tests {
                 .status,
             "True"
         );
+    }
+
+    /// `TestSetDefaultCronJob`: empty spec and "nothing to default".
+    #[test]
+    fn set_default_cron_job() {
+        let mut cj = CronJob::default();
+        apply_defaults_cron_job(&mut cj);
+        assert_eq!(cj.spec.concurrency_policy, "Allow");
+        assert_eq!(cj.spec.suspend, Some(false));
+        assert_eq!(cj.spec.successful_jobs_history_limit, Some(3));
+        assert_eq!(cj.spec.failed_jobs_history_limit, Some(1));
+        // The embedded job spec is NOT run through SetDefaults_Job.
+        assert_eq!(cj.spec.job_template.spec.completions, None);
+        assert_eq!(cj.spec.job_template.spec.backoff_limit, None);
+
+        let mut cj = CronJob::default();
+        "Forbid".clone_into(&mut cj.spec.concurrency_policy);
+        cj.spec.suspend = Some(true);
+        cj.spec.successful_jobs_history_limit = Some(5);
+        cj.spec.failed_jobs_history_limit = Some(0);
+        let want = cj.spec.clone();
+        apply_defaults_cron_job(&mut cj);
+        assert_eq!(cj.spec.concurrency_policy, want.concurrency_policy);
+        assert_eq!(cj.spec.suspend, Some(true));
+        assert_eq!(cj.spec.successful_jobs_history_limit, Some(5));
+        assert_eq!(cj.spec.failed_jobs_history_limit, Some(0));
     }
 }

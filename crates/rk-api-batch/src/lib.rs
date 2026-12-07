@@ -6,12 +6,18 @@
 //! * Every primary-version generated type is re-exported at the crate root; each
 //!   served kind carries `API_VERSION` / `KIND` / `PLURAL` / `NAMESPACED` and
 //!   `type_meta()`.
-//! * [`defaults`]: the upstream `SetDefaults_Job` port (idempotent).
+//! * [`defaults`]: the upstream `SetDefaults_Job` / `SetDefaults_CronJob`
+//!   ports (idempotent).
 //! * [`validation`]: upstream `ValidateJobCreate` / `ValidateJobUpdate` /
-//!   `ValidateJobUpdateStatus` ports plus the Job strategy's selector
+//!   `ValidateJobUpdateStatus` / `ValidateCronJobCreate` /
+//!   `ValidateCronJobUpdate` ports plus the Job strategy's selector
 //!   generation, returning `rk_api_meta::validation::ErrorList`.
+//! * [`cron`]: the `robfig/cron` standard schedule parser and `Next`
+//!   upstream vendors, shared by `spec.schedule` validation and the CronJob
+//!   controller; [`tz`]: Go `time.LoadLocation` over the host's zoneinfo.
 //!
-//! Zero async, zero I/O, zero `unsafe`.
+//! Zero async, zero `unsafe`. The only I/O is [`tz::Location::load`] reading
+//! the host's time-zone database.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -35,6 +41,9 @@ pub mod warnings;
     clippy::cast_possible_wrap
 )]
 pub mod generated;
+
+pub mod cron;
+pub mod tz;
 
 pub use generated::batch_v1;
 pub use generated::batch_v1::{

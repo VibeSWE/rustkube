@@ -11,6 +11,7 @@ publish.workspace = true
 # `cargo xtask dep-lint`), zero HTTP/TLS crates.
 [dependencies]
 rk-api-apps.workspace = true
+rk-api-authorization.workspace = true
 rk-api-autoscaling.workspace = true
 # Shadow-mode RBAC preflight (`SelfSubjectAccessReview`).
 rk-api-authorization.workspace = true
@@ -27,6 +28,8 @@ rk-authn.workspace = true
 rk-client-api.workspace = true
 rk-controller-runtime.workspace = true
 rk-informer.workspace = true
+# HPA: the scale target's string label selector (`labels.Parse`).
+rk-meta-soa.workspace = true
 rk-volume-binding.workspace = true
 rk-wire.workspace = true
 # Node-identity claim recovery records (`issuedRecoveries` JSON map).

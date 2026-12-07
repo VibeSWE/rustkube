@@ -85,6 +85,11 @@
 //! * [`dra_r4`] — regression tests for the `rk-scheduler-preemption-dra` R4
 //!   review findings on `resource.k8s.io/v1` (create / update / `/status`
 //!   validation, generation tracking, `ResourceSlice` field selectors).
+//! * [`controllers_rest_r8`] — regression tests for the Astra R7 review of
+//!   `rk-controllers-rest` (single pinned namespace read for create
+//!   admission + commit, for built-in AND custom-resource creates; the
+//!   GC-only RBAC writer can neither make an owner reference blocking nor
+//!   change `managedFields`).
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -108,6 +113,7 @@ mod aggregation;
 mod common;
 mod compat;
 mod conformance;
+mod controllers_rest_r8;
 mod crd;
 mod crd_r2;
 mod crd_r3;

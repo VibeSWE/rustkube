@@ -258,7 +258,7 @@ pub const MIGRATION_V7_STORAGE_PROTECTION: &[u8] = b"v7-storage-protection";
 /// subresources, and `get` on `*/scale`). Administrator deletions and
 /// customisations are preserved, as before.
 pub const MIGRATION_V8_WORKLOAD_CONTROLLERS: &[u8] = b"v8-workload-controllers";
-/// Migration marker (current): on top of
+/// Migration marker: on top of
 /// [`MIGRATION_V8_WORKLOAD_CONTROLLERS`], the PV / PVC binder and the CSI
 /// attach-detach controller ([`crate::volume_controllers`]) were granted
 /// their own narrowly scoped, revocable role
@@ -267,6 +267,27 @@ pub const MIGRATION_V8_WORKLOAD_CONTROLLERS: &[u8] = b"v8-workload-controllers";
 /// patched for them. Administrator deletions and customisations are
 /// preserved, as before.
 pub const MIGRATION_V9_VOLUME_CONTROLLERS: &[u8] = b"v9-volume-controllers";
+/// Migration marker: on top of [`MIGRATION_V9_VOLUME_CONTROLLERS`], the
+/// `rk-controllers-rest` controllers ([`REST_CONTROLLERS`]) were granted
+/// the **additive** [`ROLE_CONTROLLER_MANAGER_REST`] `ClusterRole` +
+/// `ClusterRoleBinding` once (the V9 pattern: the shared
+/// `system:rk-controller-manager` role is never patched for them). The
+/// binding is created through the audited bootstrap API, fenced on the
+/// storage revision at which the role was verified to carry exactly its
+/// stock rules (no `aggregationRule`); a conflicting pre-existing role or
+/// binding fails the start without writing anything. Administrator
+/// deletions and customisations are preserved, as before.
+pub const MIGRATION_V10_CONTROLLERS_REST: &[u8] = b"v10-controllers-rest";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V10_CONTROLLERS_REST`], the revocable CSR auto-approval
+/// bindings ([`BINDING_NODE_AUTOAPPROVE_ROTATION`],
+/// [`BINDING_NODE_AUTOAPPROVE_BOOTSTRAP`]) were created once, each ONLY
+/// while its target bootstrap `ClusterRole` still carries its exact stock
+/// rules with no `aggregationRule` (verified in storage and fenced on that
+/// `mod_rev` through the audited bootstrap API); a widened, aggregated or
+/// deleted target is skipped with a warning. Administrator revocations are
+/// preserved, as before.
+pub const MIGRATION_V11_CSR_AUTOAPPROVE: &[u8] = b"v11-csr-autoapprove";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -538,6 +559,10 @@ pub const ROLE_KUBELET_API_ADMIN: &str = "system:kubelet-api-admin";
 /// Upstream kubeadm ClusterRoleBinding (`tlsbootstrap.go:138`) binding
 /// [`USER_APISERVER_KUBELET_CLIENT`] to [`ROLE_KUBELET_API_ADMIN`].
 pub const BINDING_APISERVER_KUBELET_CLIENT: &str = "kubeadm:apiserver-kubelet-client";
+/// Additive `ClusterRole` / `ClusterRoleBinding` carrying what the
+/// `rk-controllers-rest` controllers ([`REST_CONTROLLERS`]) need on top of
+/// [`ROLE_CONTROLLER_MANAGER`].
+pub const ROLE_CONTROLLER_MANAGER_REST: &str = "system:rk-controller-manager:controllers-rest";
 
 pub(crate) const PREFIX_CLUSTERROLES: &[u8] = b"/registry/clusterroles/";
 pub(crate) const PREFIX_CLUSTERROLEBINDINGS: &[u8] = b"/registry/clusterrolebindings/";
@@ -965,6 +990,155 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
     rk_controller_manager::ControllerName::Disruption,
     rk_controller_manager::ControllerName::NodeLifecycle,
 ];
+
+/// The `rk-controllers-rest` controllers `rustkube-server-single` runs
+/// in-process next to [`CORE_CONTROLLERS`], authorised by the additive
+/// [`controller_manager_rest_cluster_role`] (the Job controller is already a
+/// [`CORE_CONTROLLERS`] member, and the PVC / PV protection controllers run
+/// under their own identity, [`crate::storage_protection`]):
+///
+/// * `CronJob` (`batch/v1`; a CronJob's Jobs run, finish and age out of the
+///   history limits with the core Job controller);
+/// * `HorizontalPodAutoscaler` (`autoscaling/v2`): reads the metrics APIs
+///   through [`crate::config::ServerConfig::hpa_metrics`] (default:
+///   authenticated mTLS HTTPS against the server's own API listener,
+///   reaching aggregated `metrics.k8s.io`, `custom.metrics.k8s.io` and
+///   `external.metrics.k8s.io` `APIService`s);
+/// * `ResourceQuota`: recalculates `ResourceQuota.status`;
+/// * `ReplicationController`: reconciles `core/v1` ReplicationControllers;
+/// * `Endpoints`: reconciles selector-backed legacy `core/v1` Endpoints;
+/// * `EndpointSliceMirroring`: mirrors selector-less `core/v1` Endpoints into
+///   `discovery.k8s.io/v1` `EndpointSlice`s.
+pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 6] = [
+    rk_controller_manager::ControllerName::CronJob,
+    rk_controller_manager::ControllerName::HorizontalPodAutoscaler,
+    rk_controller_manager::ControllerName::ResourceQuota,
+    rk_controller_manager::ControllerName::ReplicationController,
+    rk_controller_manager::ControllerName::Endpoints,
+    rk_controller_manager::ControllerName::EndpointSliceMirroring,
+];
+
+/// Returns the additive `ClusterRole` of [`REST_CONTROLLERS`] (bound to the
+/// same `User("system:rk-controller-manager")`). Everything it lists is
+/// something [`controller_manager_cluster_role`] does not already grant
+/// (that role carries `get list watch patch update delete` on every
+/// registry kind):
+///
+/// * CronJob creates `jobs` and writes `cronjobs/status`; Job writes
+///   `jobs/status` (upstream `system:controller:cronjob-controller` /
+///   `job-controller`);
+/// * PVC / PV protection only `update` claims and volumes (already
+///   granted), so they add nothing here;
+/// * HPA (upstream `system:controller:horizontal-pod-autoscaler`) writes
+///   `horizontalpodautoscalers/status`, reads and writes `*/scale` of any
+///   group, lists `metrics.k8s.io` `pods` and reads every
+///   `custom.metrics.k8s.io` / `external.metrics.k8s.io` resource;
+/// * ResourceQuota (upstream `system:controller:resourcequota-controller`)
+///   writes `resourcequotas/status`; listing what it counts is already
+///   granted.
+#[must_use]
+pub fn controller_manager_rest_cluster_role() -> ClusterRole {
+    let rule = |verbs: &[&str], group: &str, resources: &[&str]| PolicyRule {
+        verbs: Some(strs(verbs)),
+        api_groups: vec![group.to_owned()],
+        resources: strs(resources),
+        resource_names: Vec::new(),
+        non_resource_urls: Vec::new(),
+    };
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_CONTROLLER_MANAGER_REST),
+        rules: Some(vec![
+            rule(&["create"], "batch", &["jobs"]),
+            rule(
+                &["patch", "update"],
+                "batch",
+                &["cronjobs/status", "jobs/status"],
+            ),
+            rule(
+                &["patch", "update"],
+                "autoscaling",
+                &["horizontalpodautoscalers/status"],
+            ),
+            rule(&["get", "update"], "*", &["*/scale"]),
+            rule(&["list"], "metrics.k8s.io", &["pods"]),
+            rule(&["get", "list"], "custom.metrics.k8s.io", &["*"]),
+            rule(&["get", "list"], "external.metrics.k8s.io", &["*"]),
+            rule(&["update"], "", &["resourcequotas/status"]),
+            rule(&["create"], "", &["endpoints"]),
+            rule(&["patch", "update"], "", &["replicationcontrollers/status"]),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Returns the expected stock bootstrap `ClusterRole` referenced by a CSR
+/// auto-approval `ClusterRoleBinding` (`selfnodeclient` / `nodeclient`), or
+/// `None` if `name` is not one of those stock roles.
+#[must_use]
+pub fn expected_csr_autoapprove_target_role(name: &str) -> Option<ClusterRole> {
+    rbac_bootstrap::cluster_roles()
+        .into_iter()
+        .find(|cr| cr.metadata.name == name)
+}
+
+/// Name of the revocable RBAC `ClusterRoleBinding` granting `system:nodes`
+/// `create certificatesigningrequests/selfnodeclient` (kubelet client
+/// certificate rotation).
+pub const BINDING_NODE_AUTOAPPROVE_ROTATION: &str =
+    "system:rk-node-autoapprove-certificate-rotation";
+/// Name of the revocable RBAC `ClusterRoleBinding` granting
+/// `system:bootstrappers` `create certificatesigningrequests/nodeclient`
+/// (kubelet TLS bootstrap).
+pub const BINDING_NODE_AUTOAPPROVE_BOOTSTRAP: &str = "system:rk-node-autoapprove-bootstrap";
+
+/// Returns the revocable `ClusterRoleBinding` allowing `system:nodes` to pass
+/// the CSR approver's `selfnodeclient` `SubjectAccessReview`.
+#[must_use]
+pub fn node_autoapprove_rotation_cluster_role_binding() -> ClusterRoleBinding {
+    ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: rbac_meta(BINDING_NODE_AUTOAPPROVE_ROTATION),
+        subjects: vec![Subject {
+            kind: "Group".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: "system:nodes".to_owned(),
+            namespace: String::new(),
+        }],
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: "system:certificates.k8s.io:certificatesigningrequests:selfnodeclient".to_owned(),
+        },
+    }
+}
+
+/// Returns the revocable `ClusterRoleBinding` allowing `system:bootstrappers`
+/// to pass the CSR approver's `nodeclient` `SubjectAccessReview`.
+#[must_use]
+pub fn node_autoapprove_bootstrap_cluster_role_binding() -> ClusterRoleBinding {
+    ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: rbac_meta(BINDING_NODE_AUTOAPPROVE_BOOTSTRAP),
+        subjects: vec![Subject {
+            kind: "Group".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: rk_authn::GROUP_SYSTEM_BOOTSTRAPPERS.to_owned(),
+            namespace: String::new(),
+        }],
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: "system:certificates.k8s.io:certificatesigningrequests:nodeclient".to_owned(),
+        },
+    }
+}
+
+/// Returns the `ClusterRoleBinding` of [`controller_manager_rest_cluster_role`].
+#[must_use]
+pub fn controller_manager_rest_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_CONTROLLER_MANAGER_REST, USER_CONTROLLER_MANAGER)
+}
 
 /// `(group, resource)` objects some [`CORE_CONTROLLERS`] member **creates**
 /// (the only `create` grants): ReplicaSet / Job / DaemonSet / StatefulSet →
@@ -2104,6 +2278,9 @@ impl AgentJoinAuthorizer {
             ("certificates.k8s.io", "certificatesigningrequests", "approval" | "status") => {
                 user.name == CSR_CONTROLLER_USER && matches!(verb, "get" | "update" | "patch")
             }
+            ("authorization.k8s.io", "subjectaccessreviews", "") => {
+                user.name == CSR_CONTROLLER_USER && verb == "create"
+            }
             ("certificates.k8s.io", "signers", "") => {
                 user.name == CSR_CONTROLLER_USER
                     && matches!(verb, "approve" | "sign")
@@ -2132,6 +2309,49 @@ impl RbacTraitAuthorizer for AgentJoinAuthorizer {
             AuthorizerResult {
                 decision: RbacDecision::Allow,
                 reason: "allowed by agent-join authorizer".to_owned(),
+                error: String::new(),
+            }
+        } else {
+            AuthorizerResult::bare(RbacDecision::NoOpinion)
+        }
+    }
+
+    fn rules_for(
+        &self,
+        _user: &rk_authz::Subject<'_>,
+        _namespace: &str,
+    ) -> rk_authz::RuleResolution {
+        rk_authz::RuleResolution::default()
+    }
+}
+
+/// The `system:controller:certificate-controller` half of
+/// [`AgentJoinAuthorizer`] alone, for a server that runs the in-process CSR
+/// approver / signer without agent-join (`rk-controllers-rest`): exactly the
+/// grants keyed on [`CSR_CONTROLLER_USER`], nothing for bootstrap tokens,
+/// worker nodes or the agent-join EndpointSlice controller.
+struct CsrControllerAuthorizer;
+
+impl CsrControllerAuthorizer {
+    fn allowed(attrs: &Attributes<'_>) -> bool {
+        attrs.request.user.name == CSR_CONTROLLER_USER && AgentJoinAuthorizer::allowed(attrs)
+    }
+}
+
+impl RbacTraitAuthorizer for CsrControllerAuthorizer {
+    fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
+        if Self::allowed(attrs) {
+            RbacDecision::Allow
+        } else {
+            RbacDecision::NoOpinion
+        }
+    }
+
+    fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
+        if Self::allowed(attrs) {
+            AuthorizerResult {
+                decision: RbacDecision::Allow,
+                reason: "allowed by certificate-controller authorizer".to_owned(),
                 error: String::new(),
             }
         } else {
@@ -2570,6 +2790,35 @@ where
     S: ControlPlaneStore,
     S::Watch: 'static,
 {
+    build_authorizer_full(
+        store,
+        local_node_name,
+        rbac_healthy,
+        bootstrap_reconciled,
+        agent_join,
+        false,
+    )
+}
+
+/// [`build_authorizer_with`], additionally granting the in-process CSR
+/// approver / signer its code-defined permissions when `csr_controller` is
+/// set without agent-join ([`CsrControllerAuthorizer`]; agent-join mode
+/// already carries them).
+///
+/// # Errors
+/// [`ServerError`] if authorizer chain construction fails.
+pub fn build_authorizer_full<S>(
+    store: S,
+    local_node_name: String,
+    rbac_healthy: Arc<AtomicBool>,
+    bootstrap_reconciled: Arc<AtomicBool>,
+    agent_join: bool,
+    csr_controller: bool,
+) -> Result<AuthorizerSet, ServerError>
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
     let empty_snapshot = RbacObjectCache::new().compile();
     let snapshot_store = Arc::new(SnapshotStore::new(empty_snapshot));
     let bootstrap_gate = BootstrapPhaseGate::new();
@@ -2606,6 +2855,10 @@ where
         let join: Arc<dyn RbacTraitAuthorizer> = Arc::new(AgentJoinAuthorizer);
         external.push(("agent-join".to_owned(), Arc::clone(&join)));
         internal.push(("agent-join".to_owned(), join));
+    } else if csr_controller {
+        let csr: Arc<dyn RbacTraitAuthorizer> = Arc::new(CsrControllerAuthorizer);
+        external.push(("certificate-controller".to_owned(), Arc::clone(&csr)));
+        internal.push(("certificate-controller".to_owned(), csr));
     }
     external.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
     internal.push(("rbac".to_owned(), rbac_authz as _));
