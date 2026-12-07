@@ -588,20 +588,20 @@ async fn termination_message_from_volume_survives_list_containers_failure_during
     })
     .await;
 
-    // Force `list_containers` to fail continuously and delete the pod:
-    // deletion enters `teardown()` directly, stops the container, and then
-    // fails inside `write_terminating_status` (`messages_final == false`).
+    // Arm `list_containers` failures once `stop_sandbox` runs for this pod so
+    // `kill_pod` succeeds, `stop_sandbox` completes, and the ensuing
+    // `write_terminating_status` listing fails (`messages_final == false`).
     // Without the `if !messages_final` guard, teardown would drop volume
     // handles and run `vols.teardown(&uid)` on this pass.
-    h.rt.fail_list_containers(u32::MAX);
+    h.rt.fail_list_containers_after_stop_sandbox(&uid, u32::MAX);
     h.api
         .delete::<v1::Pod>(NS, "term-vol-retry", Some(0))
         .expect("delete");
-    wait_until("sandbox stopped during teardown", Duration::from_secs(30), || {
-        h.rt.op_names()
-            .iter()
-            .any(|o| o == &format!("stop_sandbox {uid}"))
-    })
+    wait_until(
+        "write_terminating_status failed on list_containers",
+        Duration::from_secs(30),
+        || h.rt.list_containers_failures() >= 1,
+    )
     .await;
     tokio::time::advance(Duration::from_secs(5)).await;
     tokio::task::yield_now().await;

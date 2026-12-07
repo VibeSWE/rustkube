@@ -1330,6 +1330,8 @@ struct RtState {
     /// Remaining injected transient `list_sandboxes` failures.
     fail_list_sandboxes: u32,
     fail_list_containers: u32,
+    list_containers_failures: u32,
+    arm_fail_list_containers_on_stop: HashMap<String, u32>,
     /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
     /// `check_sandbox` / `create_sandbox` (see
     /// [`FakeRuntime::reject_user_namespaces`]). Default `false`: the fake
@@ -1501,6 +1503,8 @@ impl FakeRuntime {
                     race_modes: BTreeMap::new(),
                     fail_list_sandboxes: 0,
                     fail_list_containers: 0,
+                    list_containers_failures: 0,
+                    arm_fail_list_containers_on_stop: HashMap::new(),
                     reject_user_namespaces: false,
                     omit_user_namespace_in_list: false,
                     pod_resources: HashMap::new(),
@@ -1770,6 +1774,21 @@ impl FakeRuntime {
     /// observation error).
     pub fn fail_list_containers(&self, n: u32) {
         lock(&self.inner.state).fail_list_containers = n;
+    }
+
+    /// Arms `fail_list_containers(n)` once when `stop_sandbox(pod_uid)` runs,
+    /// allowing `kill_pod` to succeed and forcing the subsequent
+    /// `write_terminating_status` container listing to fail.
+    pub fn fail_list_containers_after_stop_sandbox(&self, pod_uid: &str, n: u32) {
+        lock(&self.inner.state)
+            .arm_fail_list_containers_on_stop
+            .insert(pod_uid.to_owned(), n);
+    }
+
+    /// Number of injected `list_containers` failures observed so far.
+    #[must_use]
+    pub fn list_containers_failures(&self) -> u32 {
+        lock(&self.inner.state).list_containers_failures
     }
 
     /// Inserts a Running container out of band (another actor started it in
@@ -2376,6 +2395,9 @@ impl PodRuntime for FakeRuntime {
         let running: Vec<String> = {
             let mut st = lock(&self.inner.state);
             RtInner::op(&mut st, format!("stop_sandbox {pod_uid}"));
+            if let Some(n) = st.arm_fail_list_containers_on_stop.remove(pod_uid) {
+                st.fail_list_containers = n;
+            }
             if let Some(s) = st.sandboxes.get_mut(pod_uid) {
                 s.1 = false;
             }
@@ -2929,6 +2951,7 @@ impl PodRuntime for FakeRuntime {
         st.list_calls += 1;
         if st.fail_list_containers > 0 {
             st.fail_list_containers -= 1;
+            st.list_containers_failures += 1;
             drop(st);
             return ready(Err(err(
                 ErrorKind::Runtime,
