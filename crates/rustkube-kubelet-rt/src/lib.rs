@@ -3270,6 +3270,7 @@ mod tests {
         let raw_root = raw.first().expect("root mount");
         assert_eq!(Path::new(&raw_root.source_root), host);
 
+        use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(&host).expect("stat host");
         let staging = pod_staging_dir(&vroot, &pod);
         match stage_mounts(Some(vroot.as_path()), &pod, &id, &cfg.mounts) {
@@ -4341,6 +4342,7 @@ mod tests {
                 pod_cgroup_root: None,
                 supported_runtime_handlers: std::collections::BTreeSet::new(),
                 resource_update: false,
+                volume_root: None,
             });
             assert!(!rt.supports_resource_update());
             let negotiated = rt.probe_capabilities();
