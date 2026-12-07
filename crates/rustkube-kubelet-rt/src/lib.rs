@@ -2968,7 +2968,9 @@ mod tests {
         assert!(!rt.sandbox_host_network("pod-cni").await.expect("read"));
         assert!(!rt.sandbox_host_network("pod-none").await.expect("read"));
         let hold: TeardownHold = Arc::new(());
-        rt.release_pod_offline("pod-hn", hold).await.expect("release");
+        rt.release_pod_offline("pod-hn", hold)
+            .await
+            .expect("release");
         assert!(!rt.sandbox_host_network("pod-hn").await.expect("read"));
         std::fs::remove_dir_all(&dir).ok();
     }

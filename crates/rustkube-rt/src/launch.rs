@@ -1970,9 +1970,8 @@ pub fn make_proc_sys_readonly(proc: BorrowedFd<'_>) -> io::Result<()> {
     if bind_id == sys_id {
         return Err(bad("/proc/sys bind mount did not take effect"));
     }
-    let flags = readonly_remount_flags(
-        rk_mount::inherited_mount_flags(&sys).map_err(rk_err("fstatvfs"))?,
-    );
+    let flags =
+        readonly_remount_flags(rk_mount::inherited_mount_flags(&sys).map_err(rk_err("fstatvfs"))?);
     step(
         "remount /proc/sys read-only",
         rustix::mount::mount_remount(proc_fd_path(sys.as_fd()), flags, ""),
