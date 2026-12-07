@@ -75,9 +75,9 @@ pub fn parse_ledger(text: &str) -> Result<Ledger, String> {
         let (key, value) = line
             .split_once('=')
             .ok_or_else(|| format!("{}: expected `<id> = \"<marker>\"`", at()))?;
-        let id: u32 = key.trim().parse().map_err(|_| {
+        let id: u32 = key.trim().parse().map_err(|e| {
             format!(
-                "{}: id `{}` is not a non-negative integer",
+                "{}: id `{}` is not a non-negative integer ({e})",
                 at(),
                 key.trim()
             )
@@ -92,10 +92,11 @@ pub fn parse_ledger(text: &str) -> Result<Ledger, String> {
             .ok_or_else(|| format!("{}: entry outside a [table]", at()))?;
         let entries = out.entry(name.clone()).or_default();
         if let Some(&(last, _)) = entries.last() {
-            if id <= last {
+            if id != last.saturating_add(1) {
                 return Err(format!(
-                    "{}: [{name}] id {id} after {last}: ids are strictly increasing and never reused",
-                    at()
+                    "{}: [{name}] id {id} after {last}: ids must be consecutive (expected {}) and never skipped or reused",
+                    at(),
+                    last.saturating_add(1)
                 ));
             }
         }
@@ -209,6 +210,114 @@ pub fn check_against(ledger: &Ledger, rows: &[(String, String)]) -> Result<usize
     }
 }
 
+/// Checks that `current` is an append-only evolution of `base`:
+/// - every `(id, marker)` present in `base` stays present in `current`;
+/// - a `withdrawn` entry can never be reused for a different marker;
+/// - a live reservation may transition to `withdrawn` ONLY if it is not
+///   already applied in `applied_rows`, and may never be renamed in place.
+///
+/// # Errors
+/// Every append-only violation, one per line.
+pub fn check_append_only(
+    base: &Ledger,
+    current: &Ledger,
+    applied_rows: &[(String, String)],
+) -> Result<(), String> {
+    let applied: BTreeSet<&str> = applied_rows.iter().map(|(_, m)| m.as_str()).collect();
+    let mut errors = Vec::new();
+    for (table, base_entries) in base {
+        let cur_map: BTreeMap<u32, &str> = current
+            .get(table)
+            .map(|v| v.iter().map(|(id, m)| (*id, m.as_str())).collect())
+            .unwrap_or_default();
+        for (id, base_marker) in base_entries {
+            match cur_map.get(id).copied() {
+                None => errors.push(format!(
+                    "[{table}] id {id} ({base_marker:?}) was removed from {LEDGER_PATH}: reservations are append-only"
+                )),
+                Some(cur) if cur == base_marker => {}
+                Some(cur) if base_marker == WITHDRAWN => errors.push(format!(
+                    "[{table}] id {id} was {WITHDRAWN:?} and cannot be reused as {cur:?}"
+                )),
+                Some(cur) if cur == WITHDRAWN => {
+                    if table == "rbac" && applied.contains(base_marker.as_str()) {
+                        errors.push(format!(
+                            "[{table}] id {id} ({base_marker:?}) is already applied in MIGRATIONS and cannot be withdrawn"
+                        ));
+                    }
+                }
+                Some(cur) => errors.push(format!(
+                    "[{table}] id {id} changed from {base_marker:?} to {cur:?}: reservations cannot be renamed or reused"
+                )),
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+/// Reads `migrations/ledger.toml` at a git revision if it exists there.
+fn git_ledger_at(root: &Path, rev: &str) -> Result<Option<Ledger>, String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["show", &format!("{rev}:{LEDGER_PATH}")])
+        .output();
+    let Ok(out) = out else {
+        return Ok(None);
+    };
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8(out.stdout)
+        .map_err(|e| format!("{rev}:{LEDGER_PATH} is not valid UTF-8: {e}"))?;
+    parse_ledger(&text).map(Some)
+}
+
+/// Resolves ancestor revisions (`HEAD~1` and the merge-base with `main` /
+/// `origin/main` / `t3/wave5-batch` if present) to enforce append-only history.
+fn ancestor_ledgers(root: &Path) -> Result<Vec<Ledger>, String> {
+    let mut revs = Vec::new();
+    for candidate in ["origin/main", "main", "t3/wave5-batch"] {
+        if let Ok(out) = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["merge-base", "HEAD", candidate])
+            .output()
+        {
+            if out.status.success() {
+                let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !sha.is_empty() && !revs.contains(&sha) {
+                    revs.push(sha);
+                }
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--verify", "HEAD~1"])
+        .output()
+    {
+        if out.status.success() {
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !sha.is_empty() && !revs.contains(&sha) {
+                revs.push(sha);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for rev in revs {
+        if let Some(ledger) = git_ledger_at(root, &rev)? {
+            out.push(ledger);
+        }
+    }
+    Ok(out)
+}
+
 /// Runs the check over the repository at `root`; returns a one-line report.
 ///
 /// # Errors
@@ -218,6 +327,9 @@ pub fn check(root: &Path) -> Result<String, String> {
         |rel: &str| std::fs::read_to_string(root.join(rel)).map_err(|e| format!("read {rel}: {e}"));
     let ledger = parse_ledger(&read(LEDGER_PATH)?)?;
     let rows = table_markers(&read(TABLE_PATH)?, &read(AUTHZ_PATH)?)?;
+    for base in ancestor_ledgers(root)? {
+        check_append_only(&base, &ledger, &rows)?;
+    }
     let pending = check_against(&ledger, &rows)?;
     Ok(format!(
         "{LEDGER_PATH}: {} RBAC migration row(s) follow the ledger; {pending} reservation(s) pending",
@@ -245,6 +357,7 @@ mod tests {
         for bad in [
             "[rbac]\n4 = \"v4-a\"\n4 = \"v4-b\"\n",
             "[rbac]\n4 = \"v4-a\"\n3 = \"v3-b\"\n",
+            "[rbac]\n3 = \"v3-a\"\n5 = \"v5-b\"\n",
             "[rbac]\n4 = \"v5-a\"\n",
             "[rbac]\n4 = \"v4-\"\n",
             "[rbac]\n4 = \"v4-Up\"\n",
@@ -309,6 +422,48 @@ mod tests {
         );
         assert!(
             table_markers(&table.replace("MIGRATION_V3_A,", "MIGRATION_V3_X,"), authz).is_err()
+        );
+    }
+
+    #[test]
+    fn append_only_blocks_reuse_and_applied_withdrawals() {
+        let base =
+            parse_ledger("[rbac]\n3 = \"v3-a\"\n4 = \"withdrawn\"\n5 = \"v5-pending\"\n").unwrap();
+        let applied = rows(&[("MIGRATION_V3_A", "v3-a")]);
+        // Appending v6 is allowed.
+        let ok_append = parse_ledger(
+            "[rbac]\n3 = \"v3-a\"\n4 = \"withdrawn\"\n5 = \"v5-pending\"\n6 = \"v6-next\"\n",
+        )
+        .unwrap();
+        assert!(check_append_only(&base, &ok_append, &applied).is_ok());
+        // Withdrawing an unapplied pending reservation is allowed.
+        let ok_withdraw =
+            parse_ledger("[rbac]\n3 = \"v3-a\"\n4 = \"withdrawn\"\n5 = \"withdrawn\"\n").unwrap();
+        assert!(check_append_only(&base, &ok_withdraw, &applied).is_ok());
+        // Reusing a withdrawn id is rejected.
+        let bad_reuse =
+            parse_ledger("[rbac]\n3 = \"v3-a\"\n4 = \"v4-reused\"\n5 = \"v5-pending\"\n").unwrap();
+        assert!(
+            check_append_only(&base, &bad_reuse, &applied)
+                .unwrap_err()
+                .contains("cannot be reused")
+        );
+        // Renaming a pending reservation in place is rejected.
+        let bad_rename =
+            parse_ledger("[rbac]\n3 = \"v3-a\"\n4 = \"withdrawn\"\n5 = \"v5-other\"\n").unwrap();
+        assert!(
+            check_append_only(&base, &bad_rename, &applied)
+                .unwrap_err()
+                .contains("cannot be renamed")
+        );
+        // Withdrawing an already-applied row is rejected.
+        let bad_withdraw_applied =
+            parse_ledger("[rbac]\n3 = \"withdrawn\"\n4 = \"withdrawn\"\n5 = \"v5-pending\"\n")
+                .unwrap();
+        assert!(
+            check_append_only(&base, &bad_withdraw_applied, &applied)
+                .unwrap_err()
+                .contains("already applied")
         );
     }
 

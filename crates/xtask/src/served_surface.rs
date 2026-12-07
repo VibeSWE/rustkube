@@ -262,7 +262,11 @@ pub fn merge3(base: &str, ours: &str, theirs: &str) -> Result<Merged, String> {
     } else if a.head == o_head {
         (b.head, 0)
     } else {
-        merge_file_text(o_head, &a.head, &b.head)?
+        // Both branches edited content outside `missing` (`upstream` or
+        // `owners`): always signal a conflict so metadata divergence requires
+        // explicit review even when line edits do not overlap.
+        let (merged_head, c) = merge_file_text(o_head, &a.head, &b.head)?;
+        (merged_head, c.max(1))
     };
     if conflicts > 0 {
         return Ok(Merged {
@@ -278,20 +282,48 @@ pub fn merge3(base: &str, ours: &str, theirs: &str) -> Result<Merged, String> {
     })
 }
 
+/// RAII guard for an atomically created private (`0o700`) temporary directory.
+struct PrivateTempDir(PathBuf);
+
+impl PrivateTempDir {
+    fn new(prefix: &str) -> Result<Self, String> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        for attempt in 0u32..1024 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = base.join(format!("{prefix}-{pid}-{nanos}-{attempt}"));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create private temp dir {}: {e}", dir.display())),
+            }
+        }
+        Err(format!("exhausted private temp dir attempts for {prefix}"))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
 /// `git merge-file -p` of three texts; returns `(merged, conflicts)`.
 fn merge_file_text(base: &str, ours: &str, theirs: &str) -> Result<(String, usize), String> {
-    let dir = std::env::temp_dir().join(format!(
-        "rk-served-surface-merge-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let result = merge_file_in(&dir, base, ours, theirs);
-    // Best effort: a leftover temp dir is harmless.
-    std::fs::remove_dir_all(&dir).ok();
-    result
+    let dir = PrivateTempDir::new("rk-served-surface-merge")?;
+    merge_file_in(dir.path(), base, ours, theirs)
 }
 
 fn merge_file_in(
@@ -425,8 +457,8 @@ fn git(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
 /// the snapshot it wrote (its pass/fail status is irrelevant here: a fixture
 /// that still lists a served key fails it by design).
 fn boot_snapshot(root: &Path) -> Result<String, String> {
-    let out = std::env::temp_dir().join(format!("rk-served-surface-{}.json", std::process::id()));
-    std::fs::remove_file(&out).ok();
+    let dir = PrivateTempDir::new("rk-served-surface-boot")?;
+    let out = dir.path().join("snapshot.json");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
         .current_dir(root)
@@ -450,7 +482,6 @@ fn boot_snapshot(root: &Path) -> Result<String, String> {
             out.display()
         )
     })?;
-    std::fs::remove_file(&out).ok();
     Ok(snapshot)
 }
 
@@ -702,6 +733,11 @@ mod tests {
         let m = merge3(&o, &b, &c).unwrap();
         assert_eq!(m.conflicts, 1);
         assert!(m.text.contains("<<<<<<< ours"));
+        // Even non-overlapping two-sided edits outside `missing` (`upstream`
+        // vs `owners`) must conflict rather than silently auto-merge.
+        let upstream_edit = o.replace("\"jobs\": {}", "\"jobs\": {},\n        \"extra\": {}");
+        let m2 = merge3(&o, &upstream_edit, &b).unwrap();
+        assert!(m2.conflicts >= 1, "divergent metadata must conflict");
     }
 
     #[test]

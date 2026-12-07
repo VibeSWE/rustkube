@@ -788,7 +788,11 @@ mod tests {
             let id: u32 = id.trim().parse().expect("integer id");
             let value = value.split(" #").next().unwrap().trim().trim_matches('"');
             if let Some(&(last, _)) = reserved.last() {
-                assert!(id > last, "ledger ids strictly increase: {last} then {id}");
+                assert_eq!(
+                    id,
+                    last + 1,
+                    "ledger ids must be consecutive without skips: {last} then {id}"
+                );
             }
             reserved.push((id, value.to_owned()));
         }
