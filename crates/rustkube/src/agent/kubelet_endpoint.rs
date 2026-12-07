@@ -661,10 +661,12 @@ impl KubeletAuthorizer for SarAuthorizer {
         attrs: AuthzAttrs<'a>,
     ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            let (ctx, sar) = (enroll_ctx(), Kube::new(kubelet_sar(identity, &attrs)));
-            let review = self
-                .client
-                .create_typed(&ctx, &sar, &CreateOptions::default());
+            let (ctx, sar, opts) = (
+                enroll_ctx(),
+                Kube::new(kubelet_sar(identity, &attrs)),
+                CreateOptions::default(),
+            );
+            let review = self.client.create_typed(&ctx, &sar, &opts);
             match tokio::time::timeout(SAR_TIMEOUT, review).await {
                 Ok(Ok(reply)) => reply.0.status.allowed && !reply.0.status.denied,
                 _ => false,
@@ -1008,7 +1010,7 @@ mod tests {
             );
         }
         // Signed by another CA (e.g. the cluster CA was replaced): miss.
-        let other = ca();
+        let other = tests::ca();
         install_serving_cert(
             &data,
             &signed_serving(&other, &generated, ip),

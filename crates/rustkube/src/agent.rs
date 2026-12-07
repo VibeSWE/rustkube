@@ -2920,7 +2920,7 @@ fn report_endpoint(
     match state {
         EndpointState::Pending => {}
         EndpointState::Disabled(why) => {
-            drop(writeln!(out, "rustkube agent: no kubelet endpoint ({why})"))
+            drop(writeln!(out, "rustkube agent: no kubelet endpoint ({why})"));
         }
         EndpointState::Serving(addr) => {
             drop(writeln!(

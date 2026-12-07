@@ -1701,10 +1701,13 @@ async fn serving_requests_stay_pending_until_an_operator_approves_them() {
         "{:?}",
         signed.status
     );
-    let pem = signed
-        .status
-        .certificate
-        .expect("operator-approved: signed");
+    let pem = String::from_utf8(
+        signed
+            .status
+            .certificate
+            .expect("operator-approved: signed"),
+    )
+    .unwrap();
     let der = decode_pem_all(&pem, "CERTIFICATE").unwrap().remove(0);
     let leaf = parse_certificate(&der).unwrap();
     assert_eq!(leaf.subject_cn.as_deref(), Some("system:node:sv-a"));

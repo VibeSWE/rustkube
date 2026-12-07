@@ -87,7 +87,7 @@ async fn request(
         .await
         .map_err(|e| format!("write: {e}"))?;
     let mut buf = Vec::new();
-    let mut chunk = [0_u8; 4096];
+    let mut chunk = vec![0_u8; 4096];
     loop {
         match s.read(&mut chunk).await {
             Ok(0) => break,
@@ -587,7 +587,7 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
         ("ep-star", &["*"], vec![node_ip]),
     ];
     for (name, dns, ips) in &foreign {
-        submit_serving_csr(&node_client, name, NODE, dns, ips).await;
+        Box::pin(submit_serving_csr(&node_client, name, NODE, dns, ips)).await;
     }
     tokio::time::sleep(Duration::from_millis(1500)).await;
     for (name, ..) in &foreign {
@@ -737,8 +737,7 @@ async fn kubeconfig_agent_endpoint_trusts_only_its_client_ca_file() {
     explicit.kubelet_port = Some(0);
     let e = Box::pin(start_agent(explicit))
         .await
-        .err()
-        .expect("--kubelet-port without --client-ca-file")
+        .expect_err("--kubelet-port without --client-ca-file")
         .to_string();
     assert!(e.contains("--client-ca-file"), "{e}");
     // … and no port means a cleanly disabled endpoint (nothing reserved).
