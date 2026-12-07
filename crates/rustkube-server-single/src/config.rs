@@ -634,6 +634,17 @@ pub struct ServerConfig {
     /// `--node-memory`, `--max-pods`, `--system-reserved-*`). Unset fields are
     /// derived from the host and its active cgroup v2 hierarchy.
     pub node_resources: NodeResourceOverrides,
+    /// Optional explicit PEM client certificate chain presented by the API
+    /// server when dialing admission / conversion webhooks over mTLS
+    /// (`--admission-webhook-client-cert`). Must be paired with
+    /// [`Self::admission_webhook_client_key`]. When unset, a dedicated cluster
+    /// CA-signed webhook client identity (`pki/webhook-client.{crt,key}`) is
+    /// minted and presented automatically.
+    pub admission_webhook_client_cert: Option<PathBuf>,
+    /// Optional explicit PEM private key matching
+    /// [`Self::admission_webhook_client_cert`] (`--admission-webhook-client-key`;
+    /// regular file with no group/other permissions).
+    pub admission_webhook_client_key: Option<PathBuf>,
 }
 
 /// Optional explicit node resource capacity and reservation overrides applied
@@ -854,6 +865,8 @@ impl ServerConfig {
             kms: None,
             ha: None,
             node_resources: NodeResourceOverrides::default(),
+            admission_webhook_client_cert: None,
+            admission_webhook_client_key: None,
         }
     }
 
@@ -1179,6 +1192,13 @@ impl ServerConfig {
         if self.compaction.retention > rk_apiserver::MAX_COMPACTION_DURATION {
             return Err(err_config(
                 "--compaction-retention exceeds maximum supported duration (365d)",
+            ));
+        }
+        if self.admission_webhook_client_cert.is_some()
+            != self.admission_webhook_client_key.is_some()
+        {
+            return Err(err_config(
+                "--admission-webhook-client-cert and --admission-webhook-client-key must be set together",
             ));
         }
         Ok(())

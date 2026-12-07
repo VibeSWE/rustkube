@@ -179,6 +179,10 @@ Options:
   --max-pods <N>               Override max pods on this node (default: 110)
   --system-reserved-cpu <QTY>  CPU reserved from node allocatable (default: 0)
   --system-reserved-memory <Q> Memory reserved from node allocatable (default: 0)
+  --admission-webhook-client-cert <PATH>
+                               PEM client cert chain presented to mTLS webhooks
+  --admission-webhook-client-key <PATH>
+                               PEM private key for --admission-webhook-client-cert (0600)
   -h, --help                   Show this help message
 
 HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-cluster`, or `--ha-voter`):
@@ -368,6 +372,14 @@ fn apply_extra_flag(
                 ))));
             }
             cfg.proxy_bpf_pin_root = root;
+            Some(Ok(()))
+        }
+        "--admission-webhook-client-cert" => {
+            cfg.admission_webhook_client_cert = Some(PathBuf::from(value));
+            Some(Ok(()))
+        }
+        "--admission-webhook-client-key" => {
+            cfg.admission_webhook_client_key = Some(PathBuf::from(value));
             Some(Ok(()))
         }
         _ => None,
@@ -2314,5 +2326,33 @@ mod tests {
         assert!(parse(&["--node-memory", "-1Gi"]).is_err());
         assert!(parse(&["--max-pods", "0"]).is_err());
         assert!(parse(&["--system-reserved-cpu", "not-a-qty"]).is_err());
+    }
+
+    #[test]
+    fn admission_webhook_client_cert_and_key_require_pair() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        assert!(parse(&["--admission-webhook-client-cert", "/tmp/c.crt"]).is_err());
+        assert!(parse(&["--admission-webhook-client-key", "/tmp/c.key"]).is_err());
+        let Command::RunSingleNode(cfg) = parse(&[
+            "--admission-webhook-client-cert",
+            "/tmp/c.crt",
+            "--admission-webhook-client-key",
+            "/tmp/c.key",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(
+            cfg.admission_webhook_client_cert.as_deref(),
+            Some(std::path::Path::new("/tmp/c.crt"))
+        );
+        assert_eq!(
+            cfg.admission_webhook_client_key.as_deref(),
+            Some(std::path::Path::new("/tmp/c.key"))
+        );
     }
 }

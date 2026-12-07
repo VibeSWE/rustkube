@@ -1,4 +1,4 @@
-//! Built-in resource registry (36 resources over 11 API groups).
+//! Built-in resource registry (42 resources over 12 API groups).
 //!
 //! One `'static` [`ResourceDef`] per served `group/version/resource`, carrying
 //! everything the request pipeline needs that is not typed behaviour: scope,
@@ -85,6 +85,18 @@ pub enum ResourceId {
     VolumeAttributesClasses,
     /// `node.k8s.io/v1` `runtimeclasses`.
     RuntimeClasses,
+    /// `admissionregistration.k8s.io/v1` `mutatingwebhookconfigurations`.
+    MutatingWebhookConfigurations,
+    /// `admissionregistration.k8s.io/v1` `validatingwebhookconfigurations`.
+    ValidatingWebhookConfigurations,
+    /// `admissionregistration.k8s.io/v1` `validatingadmissionpolicies`.
+    ValidatingAdmissionPolicies,
+    /// `admissionregistration.k8s.io/v1` `validatingadmissionpolicybindings`.
+    ValidatingAdmissionPolicyBindings,
+    /// `admissionregistration.k8s.io/v1` `mutatingadmissionpolicies`.
+    MutatingAdmissionPolicies,
+    /// `admissionregistration.k8s.io/v1` `mutatingadmissionpolicybindings`.
+    MutatingAdmissionPolicyBindings,
     /// `apiextensions.k8s.io/v1` `customresourcedefinitions` (opt-in:
     /// served only by a pipeline built with CRDs enabled, never in
     /// [`ALL`]).
@@ -173,6 +185,7 @@ impl ResourceDef {
             ("batch", _) => "batch/v1",
             ("storage.k8s.io", _) => "storage.k8s.io/v1",
             ("node.k8s.io", _) => "node.k8s.io/v1",
+            ("admissionregistration.k8s.io", _) => "admissionregistration.k8s.io/v1",
             ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
             ("apiregistration.k8s.io", _) => "apiregistration.k8s.io/v1",
             ("resource.k8s.io", _) => "resource.k8s.io/v1",
@@ -473,6 +486,91 @@ def!(RUNTIMECLASSES, RuntimeClasses, "node.k8s.io", "v1", "runtimeclasses", "run
     "RuntimeClass", "RuntimeClassList", ns = false, prefix = "/registry/runtimeclasses/", sub = 0,
     gen = false, ret = false, cou = true, uu = false, ttl = 0, short = [], fields = []);
 
+// ---- admissionregistration.k8s.io/v1 ------------------------------------------
+// Upstream storage `pkg/registry/admissionregistration/**/storage`: generic
+// stores under `/registry/<resource>/<name>`; every strategy tracks
+// `metadata.generation` (bumped on spec / `webhooks` changes), disallows
+// unconditional PUT updates (`AllowUnconditionalUpdate() = false`), and only
+// `validatingadmissionpolicies` serves `/status` (`status.typeChecking`).
+def!(MUTATINGWEBHOOKCONFIGURATIONS, MutatingWebhookConfigurations,
+    "admissionregistration.k8s.io", "v1", "mutatingwebhookconfigurations",
+    "mutatingwebhookconfiguration", "MutatingWebhookConfiguration",
+    "MutatingWebhookConfigurationList", ns = false,
+    prefix = "/registry/mutatingwebhookconfigurations/", sub = 0, gen = true, ret = false,
+    cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(VALIDATINGWEBHOOKCONFIGURATIONS, ValidatingWebhookConfigurations,
+    "admissionregistration.k8s.io", "v1", "validatingwebhookconfigurations",
+    "validatingwebhookconfiguration", "ValidatingWebhookConfiguration",
+    "ValidatingWebhookConfigurationList", ns = false,
+    prefix = "/registry/validatingwebhookconfigurations/", sub = 0, gen = true, ret = false,
+    cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(VALIDATINGADMISSIONPOLICIES, ValidatingAdmissionPolicies,
+    "admissionregistration.k8s.io", "v1", "validatingadmissionpolicies",
+    "validatingadmissionpolicy", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyList",
+    ns = false, prefix = "/registry/validatingadmissionpolicies/", sub = SUB_STATUS, gen = true,
+    ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(VALIDATINGADMISSIONPOLICYBINDINGS, ValidatingAdmissionPolicyBindings,
+    "admissionregistration.k8s.io", "v1", "validatingadmissionpolicybindings",
+    "validatingadmissionpolicybinding", "ValidatingAdmissionPolicyBinding",
+    "ValidatingAdmissionPolicyBindingList", ns = false,
+    prefix = "/registry/validatingadmissionpolicybindings/", sub = 0, gen = true, ret = false,
+    cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(MUTATINGADMISSIONPOLICIES, MutatingAdmissionPolicies,
+    "admissionregistration.k8s.io", "v1", "mutatingadmissionpolicies",
+    "mutatingadmissionpolicy", "MutatingAdmissionPolicy", "MutatingAdmissionPolicyList",
+    ns = false, prefix = "/registry/mutatingadmissionpolicies/", sub = 0, gen = true,
+    ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(MUTATINGADMISSIONPOLICYBINDINGS, MutatingAdmissionPolicyBindings,
+    "admissionregistration.k8s.io", "v1", "mutatingadmissionpolicybindings",
+    "mutatingadmissionpolicybinding", "MutatingAdmissionPolicyBinding",
+    "MutatingAdmissionPolicyBindingList", ns = false,
+    prefix = "/registry/mutatingadmissionpolicybindings/", sub = 0, gen = true, ret = false,
+    cou = false, uu = false, ttl = 0, short = [], fields = []);
+
+/// The six `admissionregistration.k8s.io/v1` resources whose objects
+/// configure dynamic admission. Upstream webhook
+/// `IsExemptAdmissionConfigurationResource`: requests on all six never reach
+/// admission webhooks (a broken webhook can always be repaired).
+pub static ADMISSION_CONFIGURATION: [&ResourceDef; 6] = [
+    &MUTATINGWEBHOOKCONFIGURATIONS,
+    &VALIDATINGWEBHOOKCONFIGURATIONS,
+    &VALIDATINGADMISSIONPOLICIES,
+    &VALIDATINGADMISSIONPOLICYBINDINGS,
+    &MUTATINGADMISSIONPOLICIES,
+    &MUTATINGADMISSIONPOLICYBINDINGS,
+];
+
+/// The four `admissionregistration.k8s.io/v1` policy and binding resources.
+/// Upstream `policy/generic/plugin.go` `IsExemptAdmissionConfigurationResource`:
+/// CEL admission policies exempt only these four resources so VAP/MAP can
+/// protect `ValidatingWebhookConfiguration` and `MutatingWebhookConfiguration`.
+pub static ADMISSION_POLICY_CONFIGURATION: [&ResourceDef; 4] = [
+    &VALIDATINGADMISSIONPOLICIES,
+    &VALIDATINGADMISSIONPOLICYBINDINGS,
+    &MUTATINGADMISSIONPOLICIES,
+    &MUTATINGADMISSIONPOLICYBINDINGS,
+];
+
+/// Whether `group` / `resource` is an [`ADMISSION_CONFIGURATION`] resource
+/// (exempt from dynamic admission webhooks).
+#[must_use]
+pub fn is_admission_configuration(group: &str, resource: &str) -> bool {
+    group == "admissionregistration.k8s.io"
+        && ADMISSION_CONFIGURATION
+            .iter()
+            .any(|d| d.resource == resource)
+}
+
+/// Whether `group` / `resource` is an [`ADMISSION_POLICY_CONFIGURATION`]
+/// resource (exempt from CEL admission policies).
+#[must_use]
+pub fn is_admission_policy_configuration(group: &str, resource: &str) -> bool {
+    group == "admissionregistration.k8s.io"
+        && ADMISSION_POLICY_CONFIGURATION
+            .iter()
+            .any(|d| d.resource == resource)
+}
+
 // ---- apiextensions.k8s.io/v1 (opt-in) ---------------------------------------
 def!(CUSTOMRESOURCEDEFINITIONS, CustomResourceDefinitions, "apiextensions.k8s.io", "v1",
     "customresourcedefinitions", "customresourcedefinition", "CustomResourceDefinition",
@@ -518,7 +616,7 @@ def!(RESOURCESLICES, ResourceSlices, "resource.k8s.io", "v1", "resourceslices",
     fields = ["spec.nodeName", "spec.driver", "spec.pool.name"]);
 
 /// Every registered resource in discovery order.
-pub static ALL: [&ResourceDef; 44] = [
+pub static ALL: [&ResourceDef; 50] = [
     &PODS,
     &SERVICES,
     &ENDPOINTS,
@@ -564,10 +662,16 @@ pub static ALL: [&ResourceDef; 44] = [
     &VOLUMEATTACHMENTS,
     &VOLUMEATTRIBUTESCLASSES,
     &RUNTIMECLASSES,
+    &MUTATINGADMISSIONPOLICIES,
+    &MUTATINGADMISSIONPOLICYBINDINGS,
+    &MUTATINGWEBHOOKCONFIGURATIONS,
+    &VALIDATINGADMISSIONPOLICIES,
+    &VALIDATINGADMISSIONPOLICYBINDINGS,
+    &VALIDATINGWEBHOOKCONFIGURATIONS,
 ];
 
 /// Served API groups (preferred version first), in discovery order.
-pub static GROUPS: [(&str, &str); 14] = [
+pub static GROUPS: [(&str, &str); 15] = [
     ("apps", "v1"),
     ("events.k8s.io", "v1"),
     ("autoscaling", "v1"),
@@ -575,6 +679,7 @@ pub static GROUPS: [(&str, &str); 14] = [
     ("rbac.authorization.k8s.io", "v1"),
     ("certificates.k8s.io", "v1"),
     ("networking.k8s.io", "v1"),
+    ("admissionregistration.k8s.io", "v1"),
     ("coordination.k8s.io", "v1"),
     ("discovery.k8s.io", "v1"),
     ("scheduling.k8s.io", "v1"),
@@ -848,6 +953,30 @@ macro_rules! with_kind {
                 type $K = $crate::kind::types::RuntimeClass;
                 $body
             }
+            __Rid::MutatingWebhookConfigurations => {
+                type $K = $crate::kind::types::MutatingWebhookConfiguration;
+                $body
+            }
+            __Rid::ValidatingWebhookConfigurations => {
+                type $K = $crate::kind::types::ValidatingWebhookConfiguration;
+                $body
+            }
+            __Rid::ValidatingAdmissionPolicies => {
+                type $K = $crate::kind::types::ValidatingAdmissionPolicy;
+                $body
+            }
+            __Rid::ValidatingAdmissionPolicyBindings => {
+                type $K = $crate::kind::types::ValidatingAdmissionPolicyBinding;
+                $body
+            }
+            __Rid::MutatingAdmissionPolicies => {
+                type $K = $crate::kind::types::MutatingAdmissionPolicy;
+                $body
+            }
+            __Rid::MutatingAdmissionPolicyBindings => {
+                type $K = $crate::kind::types::MutatingAdmissionPolicyBinding;
+                $body
+            }
             __Rid::CustomResourceDefinitions => {
                 type $K = $crate::kind::types::CustomResourceDefinition;
                 $body
@@ -903,5 +1032,18 @@ mod tests {
         assert_eq!(PODS.collection_prefix("a"), "/registry/pods/a/");
         assert!(PODS.supports_field("spec.nodeName") && !PODS.supports_field("spec.bogus"));
         assert!(lookup("", "v1", "bogus").is_none());
+        for d in ADMISSION_CONFIGURATION {
+            assert!(ALL.iter().any(|a| core::ptr::eq(*a, d)), "{}", d.resource);
+            assert!(is_admission_configuration(d.group, d.resource));
+            assert_eq!(d.api_version(), "admissionregistration.k8s.io/v1");
+        }
+        assert!(!is_admission_configuration(
+            "admissionregistration.k8s.io",
+            "pods"
+        ));
+        assert!(!is_admission_configuration(
+            "",
+            "validatingwebhookconfigurations"
+        ));
     }
 }

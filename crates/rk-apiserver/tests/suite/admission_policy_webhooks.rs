@@ -40,7 +40,8 @@ use rk_api_meta::schema::Message;
 use rk_apiserver::rest::{RestReply, RestRequest};
 use rk_apiserver::webhook::{Endpoint, WebhookClient};
 use rk_apiserver::{
-    ApiPipeline, Authorizer, AuthzAttributes, ClientIdentity, Decision, WebhookOptions,
+    ApiPipeline, Authorizer, AuthzAttributes, ClientIdentity, Decision, StoredAdmissionConfig,
+    WebhookOptions,
 };
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, SignedCertificate, SystemClock};
 use rk_client_api::Identity;
@@ -2596,5 +2597,1316 @@ async fn dual_stack_localhost_admission_and_conversion_fallback() {
             assert_eq!(r.body["spec"]["size"], 11);
             assert_eq!(v6_mock.count("/convert"), 1);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// admissionregistration.k8s.io/v1 REST storage
+// ---------------------------------------------------------------------------
+
+const AR: &str = "/apis/admissionregistration.k8s.io/v1";
+
+/// `admissionregistration.k8s.io/v1` is served through REST: objects are
+/// defaulted (`SetDefaults_*`), validated with the engine's own compile step
+/// (`422` for configurations the engine would refuse) and generation
+/// tracked; writes on them are exempt from webhooks and policies (upstream
+/// `IsExemptAdmissionConfigurationResource`: a deny-everything policy can
+/// still be removed); and the stored objects install through
+/// [`ApiPipeline::install_stored_admission_config`], where an unusable
+/// `caBundle` fails each call under `failurePolicy` (never trusted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admissionregistration_rest_storage_and_exemption() {
+    let p = pki();
+    let api = pipeline(&p, 1, true);
+    let vaps = format!("{AR}/validatingadmissionpolicies");
+    let vapbs = format!("{AR}/validatingadmissionpolicybindings");
+    let vwcs = format!("{AR}/validatingwebhookconfigurations");
+
+    // Defaulting + generation on create.
+    let deny_all = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy",
+        "metadata": {"name": "deny-all"},
+        "spec": {
+            "matchConstraints": {"resourceRules": [{"operations": ["*"], "apiGroups": ["*"],
+                                                     "apiVersions": ["*"], "resources": ["*"]}]},
+            "validations": [{"expression": "false", "message": "denied by deny-all"}]
+        }
+    });
+    let pol = req(&api, Method::Post, &vaps, &deny_all).await;
+    assert_eq!(pol.code, 201, "{}", pol.body);
+    assert_eq!(pol.body["spec"]["failurePolicy"], "Fail");
+    assert_eq!(
+        pol.body["spec"]["matchConstraints"]["matchPolicy"],
+        "Equivalent"
+    );
+    assert_eq!(
+        pol.body["spec"]["matchConstraints"]["resourceRules"][0]["scope"],
+        "*"
+    );
+    assert_eq!(pol.body["metadata"]["generation"], 1);
+    let bind = req(
+        &api,
+        Method::Post,
+        &vapbs,
+        &json!({"apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingAdmissionPolicyBinding",
+                "metadata": {"name": "deny-all-binding"},
+                "spec": {"policyName": "deny-all", "validationActions": ["Deny"]}}),
+    )
+    .await;
+    assert_eq!(bind.code, 201, "{}", bind.body);
+
+    // Validation: what the engine refuses is never stored.
+    let bad_cel = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy",
+        "metadata": {"name": "bad-cel"},
+        "spec": {"matchConstraints": {"resourceRules": cm_rule()},
+                 "validations": [{"expression": "object.data.("}]}
+    });
+    let r = req(&api, Method::Post, &vaps, &bad_cel).await;
+    assert_eq!(r.code, 422, "{}", r.body);
+    let mut no_side_effects = webhook(
+        "deny.rk.example.com",
+        json!({"url": "https://10.96.0.50/x", "caBundle": ca_b64(&p)}),
+        &json!({}),
+    );
+    no_side_effects
+        .as_object_mut()
+        .unwrap()
+        .remove("sideEffects");
+    let short_name = webhook(
+        "deny",
+        json!({"url": "https://10.96.0.50/x", "caBundle": ca_b64(&p)}),
+        &json!({}),
+    );
+    for (hook, field) in [
+        (no_side_effects, "webhooks[0].sideEffects"),
+        (short_name, "webhooks[0].name"),
+    ] {
+        let r = req(
+            &api,
+            Method::Post,
+            &vwcs,
+            &json!({"apiVersion": "admissionregistration.k8s.io/v1",
+                    "kind": "ValidatingWebhookConfiguration",
+                    "metadata": {"name": "bad"}, "webhooks": [hook]}),
+        )
+        .await;
+        assert_eq!(r.code, 422, "{}", r.body);
+        assert!(
+            r.body["message"].as_str().unwrap().contains(field),
+            "{}",
+            r.body
+        );
+    }
+
+    // A webhook with an EMPTY caBundle is stored (upstream API validation
+    // does not parse it) and installed, but every call fails closed.
+    let empty_ca = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingWebhookConfiguration",
+        "metadata": {"name": "empty-ca"},
+        "webhooks": [webhook(
+            "empty-ca.rk.example.com",
+            json!({"url": format!("https://{SVC_IP}/x")}),
+            &json!({"failurePolicy": "Fail"}),
+        )]
+    });
+    let vwc = req(&api, Method::Post, &vwcs, &empty_ca).await;
+    assert_eq!(vwc.code, 201, "{}", vwc.body);
+    assert_eq!(vwc.body["webhooks"][0]["timeoutSeconds"], 5);
+    assert_eq!(vwc.body["webhooks"][0]["matchPolicy"], "Equivalent");
+    assert_eq!(vwc.body["webhooks"][0]["objectSelector"], json!({}));
+
+    // Install what is stored: the deny-all policy now rejects configmaps.
+    let stored = StoredAdmissionConfig {
+        validating_policies: vec![decode(&pol.body)],
+        validating_bindings: vec![decode(&bind.body)],
+        ..StoredAdmissionConfig::default()
+    };
+    assert!(api.install_stored_admission_config(&stored).is_empty());
+    let r = req(&api, Method::Post, CMS, &cm("x", &json!({}))).await;
+    assert_eq!(r.code, 422, "{}", r.body);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("denied by deny-all"),
+        "{}",
+        r.body
+    );
+
+    // Upstream `policy/generic/plugin.go`: CEL policies DO apply to
+    // ValidatingWebhookConfiguration / MutatingWebhookConfiguration (so
+    // deny-all rejects patching `empty-ca`), while the 4 policy/binding
+    // resources ARE exempt so the deny-all policy + binding can always be
+    // removed.
+    let denied_vwc = req(
+        &api,
+        Method::Patch,
+        &format!("{vwcs}/empty-ca"),
+        &json!({"metadata": {"labels": {"a": "b"}}}),
+    )
+    .await;
+    assert_eq!(denied_vwc.code, 422, "{}", denied_vwc.body);
+    assert!(
+        denied_vwc.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("denied by deny-all"),
+        "{}",
+        denied_vwc.body
+    );
+    for path in [
+        format!("{vapbs}/deny-all-binding"),
+        format!("{vaps}/deny-all"),
+    ] {
+        let r = req(&api, Method::Delete, &path, &Value::Null).await;
+        assert_eq!(r.code, 200, "{path}: {}", r.body);
+    }
+
+    // Uninstall deny-all: generation tracks `webhooks` changes only.
+    assert!(
+        api.install_stored_admission_config(&StoredAdmissionConfig::default())
+            .is_empty()
+    );
+    let lbl = req(
+        &api,
+        Method::Patch,
+        &format!("{vwcs}/empty-ca"),
+        &json!({"metadata": {"labels": {"a": "b"}}}),
+    )
+    .await;
+    assert_eq!(lbl.code, 200, "{}", lbl.body);
+    assert_eq!(lbl.body["metadata"]["generation"], 1);
+    let mut hooks = vwc.body["webhooks"].clone();
+    hooks[0]["timeoutSeconds"] = json!(7);
+    let upd = req(
+        &api,
+        Method::Patch,
+        &format!("{vwcs}/empty-ca"),
+        &json!({"webhooks": hooks}),
+    )
+    .await;
+    assert_eq!(upd.code, 200, "{}", upd.body);
+    assert_eq!(upd.body["metadata"]["generation"], 2);
+
+    // The empty-caBundle webhook fails closed per call (Fail), not at install.
+    let stored = StoredAdmissionConfig {
+        validating_webhooks: vec![decode(&upd.body)],
+        ..StoredAdmissionConfig::default()
+    };
+    assert!(api.install_stored_admission_config(&stored).is_empty());
+    let r = req(&api, Method::Post, CMS, &cm("y", &json!({}))).await;
+    assert_eq!(r.code, 500, "{}", r.body);
+    let msg = r.body["message"].as_str().unwrap();
+    assert!(
+        msg.contains("failed calling webhook \"empty-ca.rk.example.com\"")
+            && msg.contains("caBundle is empty"),
+        "{msg}"
+    );
+
+    // Nothing stored: dynamic admission is inactive again.
+    assert!(
+        api.install_stored_admission_config(&StoredAdmissionConfig::default())
+            .is_empty()
+    );
+    assert!(!api.admission_hooks().active());
+    let r = req(&api, Method::Post, CMS, &cm("z", &json!({}))).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+}
+
+async fn ssa_as(api: &ApiPipeline<MvccCacher>, id: &Identity, target: &str, body: &Value) -> Resp {
+    let raw = serde_json::to_vec(body).unwrap();
+    let reply = api
+        .handle(&RestRequest {
+            method: Method::Patch,
+            target,
+            accept: "application/json",
+            content_type: "application/apply-patch+yaml",
+            body: &raw,
+            identity: id,
+            user_agent: "",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        })
+        .await;
+    match reply {
+        RestReply::Response(r) => Resp {
+            code: r.code,
+            body: serde_json::from_slice(&r.body).unwrap_or(Value::Null),
+            warnings: r.warnings,
+        },
+        _ => panic!("unexpected streaming reply"),
+    }
+}
+
+/// P1-1 regression: writing VAP/MAP with `spec.paramKind` requires `get` on
+/// the referenced parameter kind; writing VAPBinding/MAPBinding with
+/// `spec.paramRef` requires `get` (when `name` is set) or `list` (when
+/// `selector` is set) at the referenced scope — enforced across CREATE,
+/// UPDATE, PATCH, and Server-Side Apply whenever `paramKind`, `paramRef`, or
+/// `policyName` changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn param_read_authorization_on_policy_and_binding_writes() {
+    struct ScopedAuthz;
+    impl Authorizer for ScopedAuthz {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+            if a.identity.groups.iter().any(|g| g == "system:masters") {
+                return Decision::Allow;
+            }
+            if a.api_group == "admissionregistration.k8s.io" {
+                return Decision::Allow;
+            }
+            // `policy-writer` can ONLY `get` configmaps in namespace `team-a`
+            // (NO secrets, NO cluster-wide configmaps, NO `list` on configmaps).
+            if a.identity.username == "policy-writer"
+                && a.api_group.is_empty()
+                && a.resource == "configmaps"
+                && a.namespace == "team-a"
+                && a.verb == "get"
+            {
+                return Decision::Allow;
+            }
+            Decision::Deny(format!(
+                "forbidden: {} cannot {} {} in ns {:?}",
+                a.identity.username, a.verb, a.resource, a.namespace
+            ))
+        }
+    }
+
+    let api = ApiPipeline::new(MvccCacher::new()).with_authorizer(ScopedAuthz);
+    let admin = Identity::new("system:admin").with_group("system:masters");
+    let writer = Identity::new("policy-writer");
+    let vaps = format!("{AR}/validatingadmissionpolicies");
+    let vapbs = format!("{AR}/validatingadmissionpolicybindings");
+    let maps = format!("{AR}/mutatingadmissionpolicies");
+    let mapbs = format!("{AR}/mutatingadmissionpolicybindings");
+
+    let vap_body = |name: &str, pk: Option<Value>| {
+        let mut spec = json!({
+            "matchConstraints": {"resourceRules": cm_rule()},
+            "validations": [{"expression": "true"}]
+        });
+        if let Some(pk) = pk {
+            spec["paramKind"] = pk;
+        }
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": {"name": name},
+            "spec": spec
+        })
+    };
+    let map_body = |name: &str, pk: Option<Value>| {
+        let mut spec = json!({
+            "matchConstraints": {"resourceRules": cm_rule()},
+            "reinvocationPolicy": "Never",
+            "mutations": [{
+                "patchType": "ApplyConfiguration",
+                "applyConfiguration": {"expression": "Object{}"}
+            }]
+        });
+        if let Some(pk) = pk {
+            spec["paramKind"] = pk;
+        }
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingAdmissionPolicy",
+            "metadata": {"name": name},
+            "spec": spec
+        })
+    };
+
+    // 1. Policy `paramKind`: unauthorized CREATE / UPDATE / PATCH / SSA -> 403.
+    let secret_pk = json!({"apiVersion": "v1", "kind": "Secret"});
+    assert_eq!(
+        req_as(
+            &api,
+            &writer,
+            Method::Post,
+            &vaps,
+            &vap_body("p-sec", Some(secret_pk.clone()))
+        )
+        .await
+        .code,
+        403
+    );
+    assert_eq!(
+        req_as(
+            &api,
+            &writer,
+            Method::Post,
+            &maps,
+            &map_body("m-sec", Some(secret_pk.clone()))
+        )
+        .await
+        .code,
+        403
+    );
+    assert_eq!(
+        ssa_as(
+            &api,
+            &writer,
+            &format!("{vaps}/p-sec-ssa?fieldManager=test"),
+            &vap_body("p-sec-ssa", Some(secret_pk.clone())),
+        )
+        .await
+        .code,
+        403
+    );
+
+    // Writer creates VAP/MAP without paramKind (201), then tries to add
+    // paramKind via PUT, PATCH, and SSA -> 403 on all three.
+    let created_vap = req_as(
+        &api,
+        &writer,
+        Method::Post,
+        &vaps,
+        &vap_body("p-plain", None),
+    )
+    .await;
+    assert_eq!(created_vap.code, 201, "{}", created_vap.body);
+    let mut put_vap = created_vap.body.clone();
+    put_vap["spec"]["paramKind"] = secret_pk.clone();
+    assert_eq!(
+        req_as(
+            &api,
+            &writer,
+            Method::Put,
+            &format!("{vaps}/p-plain"),
+            &put_vap
+        )
+        .await
+        .code,
+        403
+    );
+    assert_eq!(
+        req_as(
+            &api,
+            &writer,
+            Method::Patch,
+            &format!("{vaps}/p-plain"),
+            &json!({"spec": {"paramKind": secret_pk}})
+        )
+        .await
+        .code,
+        403
+    );
+    assert_eq!(
+        ssa_as(
+            &api,
+            &writer,
+            &format!("{vaps}/p-plain?fieldManager=test&force=true"),
+            &vap_body("p-plain", Some(secret_pk.clone())),
+        )
+        .await
+        .code,
+        403
+    );
+
+    let created_map = req_as(
+        &api,
+        &writer,
+        Method::Post,
+        &maps,
+        &map_body("m-plain", None),
+    )
+    .await;
+    assert_eq!(created_map.code, 201, "{}", created_map.body);
+    assert_eq!(
+        req_as(
+            &api,
+            &writer,
+            Method::Patch,
+            &format!("{maps}/m-plain"),
+            &json!({"spec": {"paramKind": secret_pk}})
+        )
+        .await
+        .code,
+        403
+    );
+
+    // Admin creates policies with paramKind Secret and ConfigMap.
+    let cm_pk = json!({"apiVersion": "v1", "kind": "ConfigMap"});
+    assert_eq!(
+        req_as(
+            &api,
+            &admin,
+            Method::Post,
+            &vaps,
+            &vap_body("pol-secret", Some(secret_pk.clone()))
+        )
+        .await
+        .code,
+        201
+    );
+    assert_eq!(
+        req_as(
+            &api,
+            &admin,
+            Method::Post,
+            &vaps,
+            &vap_body("pol-cm", Some(cm_pk.clone()))
+        )
+        .await
+        .code,
+        201
+    );
+    assert_eq!(
+        req_as(
+            &api,
+            &admin,
+            Method::Post,
+            &maps,
+            &map_body("mpol-secret", Some(secret_pk))
+        )
+        .await
+        .code,
+        201
+    );
+    assert_eq!(
+        req_as(
+            &api,
+            &admin,
+            Method::Post,
+            &maps,
+            &map_body("mpol-cm", Some(cm_pk))
+        )
+        .await
+        .code,
+        201
+    );
+
+    // Unchanged `paramKind` update by writer succeeds (label-only patch).
+    assert_eq!(
+        req_as(
+            &api,
+            &writer,
+            Method::Patch,
+            &format!("{vaps}/pol-secret"),
+            &json!({"metadata": {"labels": {"touched": "yes"}}})
+        )
+        .await
+        .code,
+        200
+    );
+
+    // 2. Binding `paramRef`: unauthorized CREATE -> 403 (wrong resource,
+    //    wrong namespace, cluster-wide omitted namespace, or selector without
+    //    `list` permission).
+    let vapb_body = |name: &str, policy: &str, pr: Value| {
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": {"name": name},
+            "spec": {"policyName": policy, "validationActions": ["Deny"], "paramRef": pr}
+        })
+    };
+    let mapb_body = |name: &str, policy: &str, pr: Value| {
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingAdmissionPolicyBinding",
+            "metadata": {"name": name},
+            "spec": {"policyName": policy, "paramRef": pr}
+        })
+    };
+    for bad in [
+        vapb_body(
+            "b-sec",
+            "pol-secret",
+            json!({"name": "s1", "namespace": "team-a"}),
+        ),
+        vapb_body(
+            "b-ns",
+            "pol-cm",
+            json!({"name": "c1", "namespace": "team-b"}),
+        ),
+        vapb_body("b-allns", "pol-cm", json!({"name": "c1"})),
+        vapb_body(
+            "b-sel",
+            "pol-cm",
+            json!({"namespace": "team-a", "selector": {"matchLabels": {"a": "b"}}}),
+        ),
+    ] {
+        assert_eq!(
+            req_as(&api, &writer, Method::Post, &vapbs, &bad).await.code,
+            403,
+            "expected 403 for {bad}"
+        );
+    }
+    assert_eq!(
+        req_as(
+            &api,
+            &writer,
+            Method::Post,
+            &mapbs,
+            &mapb_body(
+                "mb-sec",
+                "mpol-secret",
+                json!({"name": "s1", "namespace": "team-a"})
+            ),
+        )
+        .await
+        .code,
+        403
+    );
+
+    // Authorized binding CREATE (`get` configmaps in `team-a`) succeeds!
+    let ok_bind = req_as(
+        &api,
+        &writer,
+        Method::Post,
+        &vapbs,
+        &vapb_body(
+            "b-ok",
+            "pol-cm",
+            json!({"name": "c1", "namespace": "team-a"}),
+        ),
+    )
+    .await;
+    assert_eq!(ok_bind.code, 201, "{}", ok_bind.body);
+
+    // Switching `policyName` to `pol-secret` (keeping `paramRef` unchanged!)
+    // must be rejected with 403 on PUT, PATCH, and SSA.
+    let mut put_bind = ok_bind.body.clone();
+    put_bind["spec"]["policyName"] = json!("pol-secret");
+    assert_eq!(
+        req_as(
+            &api,
+            &writer,
+            Method::Put,
+            &format!("{vapbs}/b-ok"),
+            &put_bind
+        )
+        .await
+        .code,
+        403
+    );
+    assert_eq!(
+        req_as(
+            &api,
+            &writer,
+            Method::Patch,
+            &format!("{vapbs}/b-ok"),
+            &json!({"spec": {"policyName": "pol-secret"}})
+        )
+        .await
+        .code,
+        403
+    );
+    assert_eq!(
+        ssa_as(
+            &api,
+            &writer,
+            &format!("{vapbs}/b-ok?fieldManager=test&force=true"),
+            &vapb_body(
+                "b-ok",
+                "pol-secret",
+                json!({"name": "c1", "namespace": "team-a"})
+            ),
+        )
+        .await
+        .code,
+        403
+    );
+
+    // Changing `paramRef` to an unauthorized namespace or to `selector` -> 403.
+    assert_eq!(
+        req_as(
+            &api,
+            &writer,
+            Method::Patch,
+            &format!("{vapbs}/b-ok"),
+            &json!({"spec": {"paramRef": {"name": "c1", "namespace": "team-b"}}})
+        )
+        .await
+        .code,
+        403
+    );
+    assert_eq!(
+        ssa_as(
+            &api,
+            &writer,
+            &format!("{vapbs}/b-ok?fieldManager=test&force=true"),
+            &vapb_body(
+                "b-ok",
+                "pol-cm",
+                json!({"namespace": "team-a", "selector": {"matchLabels": {"a": "b"}}}),
+            ),
+        )
+        .await
+        .code,
+        403
+    );
+
+    // Same for MutatingAdmissionPolicyBinding: create authorized, then
+    // switching `policyName` to `mpol-secret` -> 403.
+    let ok_mbind = req_as(
+        &api,
+        &writer,
+        Method::Post,
+        &mapbs,
+        &mapb_body(
+            "mb-ok",
+            "mpol-cm",
+            json!({"name": "c1", "namespace": "team-a"}),
+        ),
+    )
+    .await;
+    assert_eq!(ok_mbind.code, 201, "{}", ok_mbind.body);
+    assert_eq!(
+        req_as(
+            &api,
+            &writer,
+            Method::Patch,
+            &format!("{mapbs}/mb-ok"),
+            &json!({"spec": {"policyName": "mpol-secret"}})
+        )
+        .await
+        .code,
+        403
+    );
+}
+
+/// P1-2 regression: VAP/MAP protect `ValidatingWebhookConfiguration` and
+/// `MutatingWebhookConfiguration` across CREATE, UPDATE, and DELETE, while
+/// stored webhooks continue to exempt all 6 admissionregistration resources.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cel_policy_protects_webhook_configurations_while_webhooks_stay_exempt() {
+    let p = pki();
+    let api = pipeline(&p, 1, true);
+    let vwcs = format!("{AR}/validatingwebhookconfigurations");
+    let vaps = format!("{AR}/validatingadmissionpolicies");
+    let vapbs = format!("{AR}/validatingadmissionpolicybindings");
+
+    let require_label: ValidatingAdmissionPolicy = decode(&json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": {"name": "require-approved-vwc"},
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "operations": ["CREATE", "UPDATE"],
+                    "apiGroups": ["admissionregistration.k8s.io"],
+                    "apiVersions": ["v1"],
+                    "resources": ["validatingwebhookconfigurations"]
+                }]
+            },
+            "validations": [{
+                "expression": "has(object.metadata.labels) && 'approved' in object.metadata.labels && object.metadata.labels['approved'] == 'true'",
+                "message": "webhook config requires label approved=true"
+            }]
+        }
+    }));
+    let block_delete: ValidatingAdmissionPolicy = decode(&json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": {"name": "protect-vwc-delete"},
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "operations": ["DELETE"],
+                    "apiGroups": ["admissionregistration.k8s.io"],
+                    "apiVersions": ["v1"],
+                    "resources": ["validatingwebhookconfigurations"]
+                }]
+            },
+            "validations": [{
+                "expression": "!(has(oldObject.metadata.labels) && 'protected' in oldObject.metadata.labels)",
+                "message": "protected webhook config cannot be deleted"
+            }]
+        }
+    }));
+    let b1: ValidatingAdmissionPolicyBinding = decode(&json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": {"name": "require-approved-vwc-b"},
+        "spec": {"policyName": "require-approved-vwc", "validationActions": ["Deny"]}
+    }));
+    let b2: ValidatingAdmissionPolicyBinding = decode(&json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": {"name": "protect-vwc-delete-b"},
+        "spec": {"policyName": "protect-vwc-delete", "validationActions": ["Deny"]}
+    }));
+    // Also install a broken Fail-closed webhook matching `*/*` to prove
+    // webhooks STILL exempt all 6 admissionregistration resources.
+    let broken_wh: ValidatingWebhookConfiguration = decode(&json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingWebhookConfiguration",
+        "metadata": {"name": "broken-star"},
+        "webhooks": [webhook(
+            "broken.rk.example.com",
+            json!({"url": format!("https://{SVC_IP}/x")}),
+            &json!({
+                "failurePolicy": "Fail",
+                "rules": [{"operations": ["*"], "apiGroups": ["*"], "apiVersions": ["*"], "resources": ["*"]}]
+            }),
+        )]
+    }));
+    let stored = StoredAdmissionConfig {
+        validating_webhooks: vec![broken_wh],
+        validating_policies: vec![require_label, block_delete],
+        validating_bindings: vec![b1, b2],
+        ..StoredAdmissionConfig::default()
+    };
+    assert!(api.install_stored_admission_config(&stored).is_empty());
+
+    let mk_vwc = |name: &str, labels: Value| {
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": {"name": name, "labels": labels},
+            "webhooks": [webhook(
+                "target.rk.example.com",
+                json!({"url": format!("https://{SVC_IP}/x"), "caBundle": ca_b64(&p)}),
+                &json!({}),
+            )]
+        })
+    };
+
+    // Unlabeled ValidatingWebhookConfiguration rejected by VAP!
+    let r = req(&api, Method::Post, &vwcs, &mk_vwc("unlabeled", json!({}))).await;
+    assert_eq!(r.code, 422, "{}", r.body);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("webhook config requires label approved=true"),
+        "{}",
+        r.body
+    );
+
+    // Labeled ValidatingWebhookConfiguration succeeds (and broken webhook did
+    // NOT block it because webhooks exempt all 6 admissionregistration kinds!).
+    let r = req(
+        &api,
+        Method::Post,
+        &vwcs,
+        &mk_vwc("labeled", json!({"approved": "true", "protected": "yes"})),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+
+    // Removing the required label via PATCH is rejected by VAP.
+    let r = req(
+        &api,
+        Method::Patch,
+        &format!("{vwcs}/labeled"),
+        &json!({"metadata": {"labels": {"approved": null}}}),
+    )
+    .await;
+    assert_eq!(r.code, 422, "{}", r.body);
+
+    // DELETE of protected ValidatingWebhookConfiguration is rejected by VAP!
+    let r = req(
+        &api,
+        Method::Delete,
+        &format!("{vwcs}/labeled"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(r.code, 422, "{}", r.body);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("protected webhook config cannot be deleted"),
+        "{}",
+        r.body
+    );
+
+    // Meanwhile, writing a policy/binding still succeeds (exempt from both
+    // webhooks and policies).
+    let r = req(
+        &api,
+        Method::Post,
+        &vaps,
+        &json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": {"name": "exempt-pol"},
+            "spec": {"matchConstraints": {"resourceRules": cm_rule()}, "validations": [{"expression": "true"}]}
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let r = req(
+        &api,
+        Method::Post,
+        &vapbs,
+        &json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": {"name": "exempt-bind"},
+            "spec": {"policyName": "exempt-pol", "validationActions": ["Deny"]}
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+}
+
+/// P1-3 regression: invalid match rules (`operations: ["CRETAE"]`, invalid
+/// scopes, bad resource wildcards, invalid selectors) are rejected with
+/// field-specific 422 Invalid on CREATE and UPDATE across all 6 kinds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_match_rules_rejected_with_422() {
+    let p = pki();
+    let api = pipeline(&p, 1, true);
+    let vwcs = format!("{AR}/validatingwebhookconfigurations");
+    let mwcs = format!("{AR}/mutatingwebhookconfigurations");
+    let vaps = format!("{AR}/validatingadmissionpolicies");
+    let vapbs = format!("{AR}/validatingadmissionpolicybindings");
+    let maps = format!("{AR}/mutatingadmissionpolicies");
+    let mapbs = format!("{AR}/mutatingadmissionpolicybindings");
+
+    let bad_rules = [
+        (
+            json!({"operations": ["CRETAE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"]}),
+            "operations[0]",
+        ),
+        (
+            json!({"operations": ["*", "CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"]}),
+            "operations",
+        ),
+        (
+            json!({"operations": ["CREATE"], "apiGroups": ["*", "apps"], "apiVersions": ["v1"], "resources": ["configmaps"]}),
+            "apiGroups",
+        ),
+        (
+            json!({"operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["*", "v1"], "resources": ["configmaps"]}),
+            "apiVersions",
+        ),
+        (
+            json!({"operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["*/*", "configmaps"]}),
+            "resources",
+        ),
+        (
+            json!({"operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["pod*"]}),
+            "resources[0]",
+        ),
+        (
+            json!({"operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"], "scope": "Bogus"}),
+            "scope",
+        ),
+    ];
+
+    for (rule, field) in &bad_rules {
+        let vwc_body = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": {"name": "bad-rule-vwc"},
+            "webhooks": [webhook(
+                "bad.rk.example.com",
+                json!({"url": format!("https://{SVC_IP}/x"), "caBundle": ca_b64(&p)}),
+                &json!({"rules": [rule]}),
+            )]
+        });
+        let r = req(&api, Method::Post, &vwcs, &vwc_body).await;
+        assert_eq!(r.code, 422, "VWC {rule}: {}", r.body);
+        assert!(
+            r.body["message"].as_str().unwrap().contains(field),
+            "expected {field} in {}",
+            r.body
+        );
+
+        let vap_body = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": {"name": "bad-rule-vap"},
+            "spec": {
+                "matchConstraints": {"resourceRules": [rule]},
+                "validations": [{"expression": "true"}]
+            }
+        });
+        let r = req(&api, Method::Post, &vaps, &vap_body).await;
+        assert_eq!(r.code, 422, "VAP {rule}: {}", r.body);
+        assert!(
+            r.body["message"].as_str().unwrap().contains(field),
+            "expected {field} in {}",
+            r.body
+        );
+    }
+
+    // Also verify MWC, MAP, VAPBinding, and MAPBinding reject `operations: ["CRETAE"]`
+    // and invalid label selectors, plus UPDATE rejection.
+    let cretae = json!({"operations": ["CRETAE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"]});
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            &mwcs,
+            &json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingWebhookConfiguration",
+                "metadata": {"name": "bad-mwc"},
+                "webhooks": [webhook(
+                    "bad.rk.example.com",
+                    json!({"url": format!("https://{SVC_IP}/x"), "caBundle": ca_b64(&p)}),
+                    &json!({"rules": [cretae]}),
+                )]
+            })
+        )
+        .await
+        .code,
+        422
+    );
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            &maps,
+            &json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingAdmissionPolicy",
+                "metadata": {"name": "bad-map"},
+                "spec": {
+                    "matchConstraints": {"resourceRules": [cretae]},
+                    "reinvocationPolicy": "Never",
+                    "mutations": [{"patchType": "ApplyConfiguration", "applyConfiguration": {"expression": "Object{}"}}]
+                }
+            })
+        )
+        .await
+        .code,
+        422
+    );
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            &vapbs,
+            &json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingAdmissionPolicyBinding",
+                "metadata": {"name": "bad-vapb"},
+                "spec": {
+                    "policyName": "p",
+                    "validationActions": ["Deny"],
+                    "matchResources": {"resourceRules": [cretae]}
+                }
+            })
+        )
+        .await
+        .code,
+        422
+    );
+    assert_eq!(
+        req(
+            &api,
+            Method::Post,
+            &mapbs,
+            &json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingAdmissionPolicyBinding",
+                "metadata": {"name": "bad-mapb"},
+                "spec": {
+                    "policyName": "p",
+                    "matchResources": {
+                        "namespaceSelector": {"matchExpressions": [{"key": "a", "operator": "InvalidOp", "values": ["b"]}]}
+                    }
+                }
+            })
+        )
+        .await
+        .code,
+        422
+    );
+
+    // UPDATE with invalid rule rejected with 422.
+    let ok_vap = req(
+        &api,
+        Method::Post,
+        &vaps,
+        &json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": {"name": "upd-vap"},
+            "spec": {"matchConstraints": {"resourceRules": cm_rule()}, "validations": [{"expression": "true"}]}
+        }),
+    )
+    .await;
+    assert_eq!(ok_vap.code, 201, "{}", ok_vap.body);
+    let mut bad_upd = ok_vap.body.clone();
+    bad_upd["spec"]["matchConstraints"]["resourceRules"][0]["operations"] = json!(["CRETAE"]);
+    let r = req(&api, Method::Put, &format!("{vaps}/upd-vap"), &bad_upd).await;
+    assert_eq!(r.code, 422, "{}", r.body);
+}
+
+/// P1-4 regression: CEL expressions with wrong result type (`expression: "42"`,
+/// non-string `messageExpression`, non-bool `matchConditions`, scalar MAP
+/// mutations) and invalid `auditAnnotations` expressions are rejected with 422
+/// at CREATE and UPDATE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cel_wrong_result_type_and_invalid_audit_annotations_rejected_with_422() {
+    let p = pki();
+    let api = pipeline(&p, 1, true);
+    let vaps = format!("{AR}/validatingadmissionpolicies");
+    let maps = format!("{AR}/mutatingadmissionpolicies");
+    let vwcs = format!("{AR}/validatingwebhookconfigurations");
+
+    let bad_vaps = [
+        (
+            "non-bool-int",
+            json!({
+                "matchConstraints": {"resourceRules": cm_rule()},
+                "validations": [{"expression": "42"}]
+            }),
+            "validations[0].expression",
+        ),
+        (
+            "non-bool-str",
+            json!({
+                "matchConstraints": {"resourceRules": cm_rule()},
+                "validations": [{"expression": "'hello'"}]
+            }),
+            "validations[0].expression",
+        ),
+        (
+            "non-string-msg",
+            json!({
+                "matchConstraints": {"resourceRules": cm_rule()},
+                "validations": [{"expression": "true", "messageExpression": "42"}]
+            }),
+            "validations[0].messageExpression",
+        ),
+        (
+            "non-bool-mc",
+            json!({
+                "matchConstraints": {"resourceRules": cm_rule()},
+                "matchConditions": [{"name": "c", "expression": "42"}],
+                "validations": [{"expression": "true"}]
+            }),
+            "matchConditions[0].expression",
+        ),
+        (
+            "syntax-audit",
+            json!({
+                "matchConstraints": {"resourceRules": cm_rule()},
+                "validations": [{"expression": "true"}],
+                "auditAnnotations": [{"key": "k", "valueExpression": "object.data.("}]
+            }),
+            "auditAnnotations[0].valueExpression",
+        ),
+        (
+            "non-string-audit",
+            json!({
+                "matchConstraints": {"resourceRules": cm_rule()},
+                "validations": [{"expression": "true"}],
+                "auditAnnotations": [{"key": "k", "valueExpression": "42"}]
+            }),
+            "auditAnnotations[0].valueExpression",
+        ),
+    ];
+
+    for (name, spec, want_field) in &bad_vaps {
+        let body = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": {"name": name},
+            "spec": spec
+        });
+        let r = req(&api, Method::Post, &vaps, &body).await;
+        assert_eq!(r.code, 422, "{name}: {}", r.body);
+        assert!(
+            r.body["message"].as_str().unwrap().contains(want_field),
+            "{name}: expected {want_field} in {}",
+            r.body
+        );
+    }
+
+    // UPDATE to `expression: "42"` or invalid `auditAnnotations` -> 422.
+    let ok_vap = req(
+        &api,
+        Method::Post,
+        &vaps,
+        &json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": {"name": "good-vap"},
+            "spec": {
+                "matchConstraints": {"resourceRules": cm_rule()},
+                "validations": [{"expression": "true"}]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ok_vap.code, 201, "{}", ok_vap.body);
+    let mut bad_upd = ok_vap.body.clone();
+    bad_upd["spec"]["validations"][0]["expression"] = json!("42");
+    assert_eq!(
+        req(&api, Method::Put, &format!("{vaps}/good-vap"), &bad_upd)
+            .await
+            .code,
+        422
+    );
+    let mut bad_audit_upd = ok_vap.body.clone();
+    bad_audit_upd["spec"]["auditAnnotations"] =
+        json!([{"key": "k", "valueExpression": "object.data.("}]);
+    assert_eq!(
+        req(
+            &api,
+            Method::Put,
+            &format!("{vaps}/good-vap"),
+            &bad_audit_upd
+        )
+        .await
+        .code,
+        422
+    );
+
+    // Webhook matchConditions non-bool -> 422.
+    let r = req(
+        &api,
+        Method::Post,
+        &vwcs,
+        &json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": {"name": "bad-mc-vwc"},
+            "webhooks": [webhook(
+                "mc.rk.example.com",
+                json!({"url": format!("https://{SVC_IP}/x"), "caBundle": ca_b64(&p)}),
+                &json!({"matchConditions": [{"name": "c", "expression": "42"}]}),
+            )]
+        }),
+    )
+    .await;
+    assert_eq!(r.code, 422, "{}", r.body);
+
+    // MAP non-object ApplyConfiguration and non-list JSONPatch -> 422.
+    for mutation in [
+        json!({"patchType": "ApplyConfiguration", "applyConfiguration": {"expression": "42"}}),
+        json!({"patchType": "JSONPatch", "jsonPatch": {"expression": "42"}}),
+    ] {
+        let r = req(
+            &api,
+            Method::Post,
+            &maps,
+            &json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingAdmissionPolicy",
+                "metadata": {"name": "bad-map-type"},
+                "spec": {
+                    "matchConstraints": {"resourceRules": cm_rule()},
+                    "reinvocationPolicy": "Never",
+                    "mutations": [mutation]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(r.code, 422, "{mutation}: {}", r.body);
+    }
+}
+
+/// P1-5 regression: all 6 admissionregistration resources disallow
+/// unconditional PUT (`uu = false`): versionless PUT returns 422 Invalid and
+/// stale `resourceVersion` PUT returns 409 Conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admissionregistration_disallows_unconditional_put() {
+    let p = pki();
+    let api = pipeline(&p, 1, true);
+    let hook = webhook(
+        "uu.rk.example.com",
+        json!({"url": format!("https://{SVC_IP}/x"), "caBundle": ca_b64(&p)}),
+        &json!({}),
+    );
+    let cases = [
+        (
+            "mutatingwebhookconfigurations",
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingWebhookConfiguration",
+                "metadata": {"name": "uu-mwc"},
+                "webhooks": [hook.clone()]
+            }),
+        ),
+        (
+            "validatingwebhookconfigurations",
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingWebhookConfiguration",
+                "metadata": {"name": "uu-vwc"},
+                "webhooks": [hook]
+            }),
+        ),
+        (
+            "validatingadmissionpolicies",
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingAdmissionPolicy",
+                "metadata": {"name": "uu-vap"},
+                "spec": {"matchConstraints": {"resourceRules": cm_rule()}, "validations": [{"expression": "true"}]}
+            }),
+        ),
+        (
+            "validatingadmissionpolicybindings",
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingAdmissionPolicyBinding",
+                "metadata": {"name": "uu-vapb"},
+                "spec": {"policyName": "uu-vap", "validationActions": ["Deny"]}
+            }),
+        ),
+        (
+            "mutatingadmissionpolicies",
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingAdmissionPolicy",
+                "metadata": {"name": "uu-map"},
+                "spec": {
+                    "matchConstraints": {"resourceRules": cm_rule()},
+                    "reinvocationPolicy": "Never",
+                    "mutations": [{"patchType": "ApplyConfiguration", "applyConfiguration": {"expression": "Object{}"}}]
+                }
+            }),
+        ),
+        (
+            "mutatingadmissionpolicybindings",
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingAdmissionPolicyBinding",
+                "metadata": {"name": "uu-mapb"},
+                "spec": {"policyName": "uu-map"}
+            }),
+        ),
+    ];
+
+    for (res, body) in cases {
+        let name = body["metadata"]["name"].as_str().unwrap();
+        let col = format!("{AR}/{res}");
+        let item = format!("{col}/{name}");
+        let created = req(&api, Method::Post, &col, &body).await;
+        assert_eq!(created.code, 201, "{res}: {}", created.body);
+        let rv1 = created.body["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Versionless PUT -> 422 Invalid.
+        let mut no_rv = created.body.clone();
+        no_rv["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resourceVersion");
+        no_rv["metadata"]["labels"] = json!({"step": "no-rv"});
+        let r = req(&api, Method::Put, &item, &no_rv).await;
+        assert_eq!(r.code, 422, "{res} versionless PUT: {}", r.body);
+
+        // Matching resourceVersion PUT -> 200 OK.
+        let mut good_put = created.body.clone();
+        good_put["metadata"]["labels"] = json!({"step": "v2"});
+        let r = req(&api, Method::Put, &item, &good_put).await;
+        assert_eq!(r.code, 200, "{res} versioned PUT: {}", r.body);
+
+        // Stale resourceVersion PUT -> 409 Conflict.
+        let mut stale_put = created.body.clone();
+        stale_put["metadata"]["resourceVersion"] = json!(rv1);
+        stale_put["metadata"]["labels"] = json!({"step": "stale"});
+        let r = req(&api, Method::Put, &item, &stale_put).await;
+        assert_eq!(r.code, 409, "{res} stale PUT: {}", r.body);
     }
 }

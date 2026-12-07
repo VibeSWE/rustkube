@@ -43,6 +43,7 @@ use rk_store_api::KvStore as _;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
+use crate::admission_sync::run_admission_config_sync;
 use crate::audit::{AuditSink, AuditingLoopback};
 use crate::authz::{
     BootstrapPhaseGate, BootstrapPlan, StartupRbac, load_rbac_for_startup,
@@ -260,6 +261,7 @@ pub(crate) struct HaBringupArgs {
     pub(crate) bootstrap_gate: BootstrapPhaseGate,
     pub(crate) rbac_publisher: Arc<RbacSnapshotPublisher>,
     pub(crate) rbac_syncer_healthy: Arc<AtomicBool>,
+    pub(crate) admission_syncer_healthy: Arc<AtomicBool>,
     pub(crate) bootstrap_reconciled: Arc<AtomicBool>,
     pub(crate) controllers_leading: Arc<AtomicBool>,
     pub(crate) scheduler_leading: Arc<AtomicBool>,
@@ -287,6 +289,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         bootstrap_gate,
         rbac_publisher,
         rbac_syncer_healthy,
+        admission_syncer_healthy,
         bootstrap_reconciled,
         controllers_leading,
         scheduler_leading,
@@ -435,6 +438,23 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
             drain_join_set(&mut tasks).await;
             return;
         }
+    }
+
+    let (admission_tx, admission_rx) = oneshot::channel();
+    tasks.spawn(run_admission_config_sync(
+        store.clone(),
+        Arc::clone(&pipeline),
+        Arc::clone(&admission_syncer_healthy),
+        Some(admission_tx),
+        bg_signal.clone(),
+    ));
+    let admission_ok = tokio::select! {
+        () = bg_signal.cancelled() => false,
+        res = admission_rx => matches!(res, Ok(true)),
+    };
+    if !admission_ok {
+        drain_join_set(&mut tasks).await;
+        return;
     }
 
     // Reload persisted CRDs and reconcile any uninitialized ResourceQuotas

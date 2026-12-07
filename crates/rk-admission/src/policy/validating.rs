@@ -79,6 +79,17 @@ pub struct CompiledValidatingPolicy {
     pub error: Option<String>,
 }
 
+impl CompiledValidatingPolicy {
+    /// Compile errors on `spec.auditAnnotations[*].valueExpression` (kept
+    /// separate from [`Self::error`] so a pre-existing stored policy's
+    /// validations still run, while REST validation surfaces and rejects them).
+    pub fn audit_annotation_errors(&self) -> impl Iterator<Item = &str> {
+        self.audit_annotations
+            .iter()
+            .filter_map(|(_, r)| r.as_ref().err().map(String::as_str))
+    }
+}
+
 fn reason_code(reason: &str) -> Result<i32, String> {
     match reason {
         "" | "Invalid" => Ok(422),
@@ -120,7 +131,7 @@ pub fn compile_match_conditions(
                 c.name
             ));
         }
-        let e = cel::compile(&c.expression, visible_vars)
+        let e = cel::compile_bool(&c.expression, visible_vars)
             .map_err(|e| format!("matchConditions[{i}].expression: {e}"))?;
         out.push((c.name.clone(), e));
     }
@@ -147,13 +158,13 @@ fn compile_spec(
         );
     }
     for (i, v) in s.validations.iter().enumerate() {
-        let expr = cel::compile(&v.expression, &names)
+        let expr = cel::compile_bool(&v.expression, &names)
             .map_err(|e| format!("spec.validations[{i}].expression: {e}"))?;
         let message_expr = if v.message_expression.is_empty() {
             None
         } else {
             Some(
-                cel::compile(&v.message_expression, &names)
+                cel::compile_string(&v.message_expression, &names)
                     .map_err(|e| format!("spec.validations[{i}].messageExpression: {e}"))?,
             )
         };
@@ -173,7 +184,7 @@ fn compile_spec(
                 a.key
             ));
         }
-        let e = cel::compile(&a.value_expression, &names)
+        let e = cel::compile_string_or_null(&a.value_expression, &names)
             .map_err(|e| format!("spec.auditAnnotations[{i}].valueExpression: {e}"));
         out.audit_annotations.push((a.key.clone(), e));
     }

@@ -49,11 +49,13 @@ use rk_apiserver::kind::types::{
     APIService, CSIDriver, CSINode, CSIStorageCapacity, CertificateSigningRequest, ClusterRole,
     ClusterRoleBinding, ConfigMap, ControllerRevision, CustomResourceDefinition, DaemonSet,
     Deployment, DeviceClass, EndpointSlice, Endpoints, Event, EventV1, HorizontalPodAutoscaler,
-    IPAddress, Ingress, IngressClass, Job, Lease, LimitRange, Namespace, NetworkPolicy, Node,
+    IPAddress, Ingress, IngressClass, Job, Lease, LimitRange, MutatingAdmissionPolicy,
+    MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration, Namespace, NetworkPolicy, Node,
     PersistentVolume, PersistentVolumeClaim, Pod, PodDisruptionBudget, PodTemplate, PriorityClass,
     ReplicaSet, ReplicationController, ResourceClaim, ResourceClaimTemplate, ResourceQuota,
     ResourceSlice, Role, RoleBinding, RuntimeClass, Secret, Service, ServiceAccount, ServiceCIDR,
-    StatefulSet, StorageClass, VolumeAttachment, VolumeAttributesClass,
+    StatefulSet, StorageClass, ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
+    ValidatingWebhookConfiguration, VolumeAttachment, VolumeAttributesClass,
 };
 use rk_apiserver::registry::{self, ResourceDef, ResourceId};
 use rk_crd::compile::{CompiledCrd, compile_crd};
@@ -351,6 +353,12 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         ResourceId::VolumeAttachments => go!(VolumeAttachment),
         ResourceId::VolumeAttributesClasses => go!(VolumeAttributesClass),
         ResourceId::RuntimeClasses => go!(RuntimeClass),
+        ResourceId::MutatingWebhookConfigurations => go!(MutatingWebhookConfiguration),
+        ResourceId::ValidatingWebhookConfigurations => go!(ValidatingWebhookConfiguration),
+        ResourceId::ValidatingAdmissionPolicies => go!(ValidatingAdmissionPolicy),
+        ResourceId::ValidatingAdmissionPolicyBindings => go!(ValidatingAdmissionPolicyBinding),
+        ResourceId::MutatingAdmissionPolicies => go!(MutatingAdmissionPolicy),
+        ResourceId::MutatingAdmissionPolicyBindings => go!(MutatingAdmissionPolicyBinding),
         ResourceId::CustomResourceDefinitions => go!(CustomResourceDefinition),
         ResourceId::ApiServices => go!(APIService),
         ResourceId::DeviceClasses => go!(DeviceClass),

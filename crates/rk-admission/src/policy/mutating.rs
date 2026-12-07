@@ -97,8 +97,12 @@ fn compile_spec(
                 ));
             }
         };
-        let e = cel::compile(src, &names)
-            .map_err(|e| format!("spec.mutations[{i}].expression: {e}"))?;
+        let e = match ty {
+            PatchType::ApplyConfiguration => cel::compile_apply_configuration(src, &names)
+                .map_err(|e| format!("spec.mutations[{i}].applyConfiguration.expression: {e}"))?,
+            PatchType::JsonPatch => cel::compile_json_patch(src, &names)
+                .map_err(|e| format!("spec.mutations[{i}].jsonPatch.expression: {e}"))?,
+        };
         out.mutations.push((ty, e));
     }
     Ok(())

@@ -127,6 +127,127 @@ pub fn compile(src: &str, visible: &[String]) -> Result<CompiledExpr, String> {
     })
 }
 
+/// Human-readable CEL type name for validation diagnostics.
+fn type_name(ty: &CelType) -> &'static str {
+    match ty {
+        CelType::Dyn => "dyn",
+        CelType::Null => "null",
+        CelType::Bool => "bool",
+        CelType::Int => "int",
+        CelType::Uint => "uint",
+        CelType::Double => "double",
+        CelType::String { .. } => "string",
+        CelType::Bytes { .. } => "bytes",
+        CelType::Duration => "google.protobuf.Duration",
+        CelType::Timestamp => "google.protobuf.Timestamp",
+        CelType::Quantity => "kubernetes.Quantity",
+        CelType::Semver => "kubernetes.Semver",
+        CelType::Url => "kubernetes.URL",
+        CelType::Ip => "kubernetes.IP",
+        CelType::Cidr => "kubernetes.CIDR",
+        CelType::Format => "kubernetes.Format",
+        CelType::Type => "type",
+        CelType::IntOrString => "int_or_string",
+        CelType::Optional(_) => "optional_type",
+        CelType::List(_) => "list",
+        CelType::Map(_) => "map",
+        CelType::Object(_) => "object",
+    }
+}
+
+/// Compiles `src` and verifies its static result type is `bool` (or `dyn`).
+///
+/// # Errors
+/// A syntax/type error or a statically non-boolean result type.
+pub fn compile_bool(src: &str, visible: &[String]) -> Result<CompiledExpr, String> {
+    let expr = compile(src, visible)?;
+    let ty = expr.program.result_type();
+    if !matches!(ty, CelType::Bool | CelType::Dyn) {
+        return Err(format!(
+            "compilation failed: must evaluate to bool, got {}",
+            type_name(ty)
+        ));
+    }
+    Ok(expr)
+}
+
+/// Compiles `src` and verifies its static result type is `string` (or `dyn`).
+///
+/// # Errors
+/// A syntax/type error or a statically non-string result type.
+pub fn compile_string(src: &str, visible: &[String]) -> Result<CompiledExpr, String> {
+    let expr = compile(src, visible)?;
+    let ty = expr.program.result_type();
+    if !matches!(ty, CelType::String { .. } | CelType::Dyn) {
+        return Err(format!(
+            "compilation failed: must evaluate to string, got {}",
+            type_name(ty)
+        ));
+    }
+    Ok(expr)
+}
+
+/// Compiles `src` and verifies its static result type is `string` or `null`
+/// (or `dyn`), as required for `auditAnnotations[*].valueExpression`.
+///
+/// # Errors
+/// A syntax/type error or a statically incompatible result type.
+pub fn compile_string_or_null(src: &str, visible: &[String]) -> Result<CompiledExpr, String> {
+    let expr = compile(src, visible)?;
+    let ty = expr.program.result_type();
+    if !matches!(ty, CelType::String { .. } | CelType::Null | CelType::Dyn) {
+        return Err(format!(
+            "compilation failed: must evaluate to string or null, got {}",
+            type_name(ty)
+        ));
+    }
+    Ok(expr)
+}
+
+/// Compiles an `ApplyConfiguration` mutation expression, verifying its static
+/// result type can yield an object (`Object{…}` / map / object / dyn).
+///
+/// # Errors
+/// A syntax/type error or a statically non-object result type.
+pub fn compile_apply_configuration(src: &str, visible: &[String]) -> Result<CompiledExpr, String> {
+    let expr = compile(src, visible)?;
+    let ty = expr.program.result_type();
+    let ok = match ty {
+        CelType::Map(_) | CelType::Object(_) | CelType::Dyn => true,
+        CelType::Optional(inner) => {
+            matches!(
+                inner.as_ref(),
+                CelType::Map(_) | CelType::Object(_) | CelType::Dyn
+            )
+        }
+        _ => false,
+    };
+    if !ok {
+        return Err(format!(
+            "compilation failed: must evaluate to Object, got {}",
+            type_name(ty)
+        ));
+    }
+    Ok(expr)
+}
+
+/// Compiles a `JSONPatch` mutation expression, verifying its static result
+/// type can yield a list of patch operations (`list` / `dyn`).
+///
+/// # Errors
+/// A syntax/type error or a statically non-list result type.
+pub fn compile_json_patch(src: &str, visible: &[String]) -> Result<CompiledExpr, String> {
+    let expr = compile(src, visible)?;
+    let ty = expr.program.result_type();
+    if !matches!(ty, CelType::List(_) | CelType::Dyn) {
+        return Err(format!(
+            "compilation failed: must evaluate to list, got {}",
+            type_name(ty)
+        ));
+    }
+    Ok(expr)
+}
+
 /// Compiles `spec.variables` in order (each sees only its predecessors).
 ///
 /// # Errors

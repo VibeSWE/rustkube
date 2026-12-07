@@ -17881,3 +17881,94 @@ async fn r7_p1_12_disruption_controller_discovers_custom_scale_crd_owner() {
 
     handle.shutdown().await.unwrap();
 }
+
+/// P1-6 integration regression: a corrupt stored admissionregistration object
+/// at startup keeps `SingleNodeServer` unready (`/readyz` 503) without
+/// publishing a partial snapshot until the corrupt entry is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_admission_config_keeps_server_unready_until_repaired() {
+    use rk_apiserver::kind::ApiKind as _;
+    use rk_apiserver::registry::{VALIDATINGADMISSIONPOLICIES, VALIDATINGADMISSIONPOLICYBINDINGS};
+    use rk_store_api::{BatchOp, BatchTxnRequest, KvStore as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ServerConfig::for_tests(dir.path());
+
+    // 1. Clean first boot: store 1 valid VAP + binding plus 1 corrupt VAP.
+    let handle = SingleNodeServer::start(cfg.clone()).await.unwrap();
+    assert!(handle.is_ready());
+    let mut pol = rk_api_admissionregistration::ValidatingAdmissionPolicy::default();
+    pol.metadata.name = "good-pol".to_owned();
+    pol.spec.failure_policy = Some("Fail".to_owned());
+    pol.spec
+        .validations
+        .push(rk_api_admissionregistration::Validation {
+            expression: "true".to_owned(),
+            ..Default::default()
+        });
+    let mut bind = rk_api_admissionregistration::ValidatingAdmissionPolicyBinding::default();
+    bind.metadata.name = "good-bind".to_owned();
+    bind.spec.policy_name = "good-pol".to_owned();
+    bind.spec.validation_actions = vec!["Deny".to_owned()];
+    let mut pol_raw = Vec::new();
+    let mut bind_raw = Vec::new();
+    pol.stamp_type_meta();
+    pol.encode_for_storage(&mut pol_raw).unwrap();
+    bind.stamp_type_meta();
+    bind.encode_for_storage(&mut bind_raw).unwrap();
+    let corrupt_key = VALIDATINGADMISSIONPOLICIES.key("", "corrupt-pol");
+    handle
+        .store()
+        .batch_txn(BatchTxnRequest::new(vec![
+            BatchOp::put(VALIDATINGADMISSIONPOLICIES.key("", "good-pol"), pol_raw),
+            BatchOp::put(
+                VALIDATINGADMISSIONPOLICYBINDINGS.key("", "good-bind"),
+                bind_raw,
+            ),
+            BatchOp::put(corrupt_key.clone(), b"\xff\xff not protobuf".to_vec()),
+        ]))
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
+
+    // 2. Restart with corrupt admission entry: server MUST boot unready with
+    //    no partial admission snapshot installed.
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    assert!(
+        !handle.is_ready(),
+        "corrupt admission config at startup must keep server unready"
+    );
+    assert!(!handle.admission_syncer_healthy().load(Ordering::Acquire));
+    assert!(
+        !handle.pipeline().admission_hooks().active(),
+        "corrupt startup must not install a partial admission snapshot"
+    );
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let (code, body) = raw_https_get(handle.local_addr(), "/readyz", &ca_pem, admin_creds).await;
+    assert_eq!(code, 503, "expected /readyz 503 while corrupt: {body}");
+
+    // 3. Delete the corrupt entry: syncer decodes the complete clean snapshot,
+    //    installs the valid policy, and bringup flips `/readyz` to 200.
+    handle
+        .store()
+        .batch_txn(BatchTxnRequest::new(vec![BatchOp::delete(corrupt_key)]))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !handle.is_ready() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server never became ready after corrupt admission entry was deleted"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(handle.admission_syncer_healthy().load(Ordering::Acquire));
+    assert!(handle.pipeline().admission_hooks().active());
+    let (code, body) = raw_https_get(handle.local_addr(), "/readyz", &ca_pem, admin_creds).await;
+    assert_eq!(code, 200, "expected /readyz 200 after repair: {body}");
+
+    handle.shutdown().await.unwrap();
+}

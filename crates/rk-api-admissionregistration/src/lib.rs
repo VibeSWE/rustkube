@@ -29,6 +29,8 @@
 )]
 pub mod generated;
 
+pub mod defaults;
+
 pub use generated::admissionregistration_v1;
 pub use generated::admissionregistration_v1::{
     ApplyConfiguration, AuditAnnotation, ExpressionWarning, JSONPatch, MatchCondition,

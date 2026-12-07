@@ -43,6 +43,9 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::addons::Addons;
+use crate::admission_sync::{
+    AdmissionLoadOutcome, load_admission_config, run_admission_config_sync,
+};
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS,
@@ -366,6 +369,7 @@ where
     audit: Arc<AuditSink>,
     compaction_metrics: Arc<CompactionMetrics>,
     rbac_syncer_healthy: Arc<AtomicBool>,
+    admission_syncer_healthy: Arc<AtomicBool>,
     bootstrap_reconciled: Arc<AtomicBool>,
     bootstrap_gate: BootstrapPhaseGate,
     controllers_leading: Arc<AtomicBool>,
@@ -615,6 +619,13 @@ where
             return Err(e);
         }
     };
+    let webhook_identity = match pki.webhook_client_identity(&config) {
+        Ok(id) => id,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
     // `apiextensions.k8s.io/v1` CustomResourceDefinitions and the custom
     // resources they declare, `resource.k8s.io/v1` (DRA), the two storage-less
     // legacy core resources (`bindings` and the deprecated `componentstatuses`),
@@ -639,6 +650,10 @@ where
             new_pipeline(&store, service_alloc, audited_authz, &config.psa_exemptions)
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_webhook_options(rk_apiserver::WebhookOptions {
+                    client_identity: Some(webhook_identity),
+                    ..rk_apiserver::WebhookOptions::default()
+                })
                 .with_crds()
                 .with_dynamic_resources()
                 .with_legacy_core_apis(Arc::new(move || {
@@ -848,7 +863,24 @@ where
     bootstrap_reconciled.store(!degraded_rbac, Ordering::Release);
     let rbac_authoritative = Arc::new(AtomicBool::new(true));
 
-    // 6b. Initialize any pre-existing ResourceQuotas whose `spec.hard` is
+    // 6b. Install the persisted `admissionregistration.k8s.io/v1`
+    //     configuration (admission policies + webhooks) into the external
+    //     pipeline BEFORE any HTTPS accept: the first external request is
+    //     already admitted under it. If ANY stored object fails to decode,
+    //     NO partial snapshot is published and the server boots DEGRADED
+    //     (`/readyz` 503) until `run_admission_config_sync` (step 8)
+    //     decodes a complete usable snapshot cleanly.
+    let degraded_admission = match load_admission_config(&store, pipeline.as_ref()).await {
+        Ok(AdmissionLoadOutcome::Loaded) => false,
+        Ok(AdmissionLoadOutcome::Corrupt(_)) => true,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(err_storage(format!("load admission configuration: {e}")));
+        }
+    };
+    let admission_syncer_healthy = Arc::new(AtomicBool::new(!degraded_admission));
+
+    // 6c. Initialize any pre-existing ResourceQuotas whose `spec.hard` is
     //     populated while `status.hard` is empty (e.g. after an upgrade or
     //     restart) before accepting external HTTPS traffic. On-demand
     //     reconciliation inside `ApiPipeline::quota_charge` also enforces
@@ -945,6 +977,7 @@ where
         Arc::clone(&rbac_authoritative),
         Arc::clone(&rbac_syncer_healthy),
         store.ha_store().cloned(),
+        Arc::clone(&admission_syncer_healthy),
         false,
         Some(node_proxy),
     ) {
@@ -975,6 +1008,7 @@ where
             Arc::clone(&rbac_authoritative),
             Arc::clone(&rbac_syncer_healthy),
             store.ha_store().cloned(),
+            Arc::clone(&admission_syncer_healthy),
             true,
             None,
         ) {
@@ -1030,6 +1064,7 @@ where
     let rbac_source = make_rbac_source(&store);
     let rbac_publisher = Arc::new(RbacSnapshotPublisher::new(snapshot_store));
     let (rbac_ready_tx, rbac_ready_rx) = oneshot::channel();
+    let (admission_ready_tx, admission_ready_rx) = oneshot::channel();
     let (node_init_tx, node_init_rx) = oneshot::channel();
     let bg_shutdown = ShutdownController::new();
     let compaction_metrics = Arc::new(CompactionMetrics::new());
@@ -1041,6 +1076,13 @@ where
         Some(rbac_ready_tx),
         bg_shutdown.signal(),
     ))];
+    bg_tasks.push(tokio::spawn(run_admission_config_sync(
+        store.clone(),
+        Arc::clone(&pipeline),
+        Arc::clone(&admission_syncer_healthy),
+        Some(admission_ready_tx),
+        bg_shutdown.signal(),
+    )));
     let node_graph_sig = bg_shutdown.signal();
     let node_graph_store = store.clone();
     bg_tasks.push(tokio::spawn(async move {
@@ -1130,15 +1172,22 @@ where
     let controllers_leading = Arc::new(AtomicBool::new(true));
     let scheduler_leading = Arc::new(AtomicBool::new(true));
 
-    // Degraded (corrupt RBAC at boot): HTTPS is already serving; return the
-    // not-ready handle NOW and finish bringup in the background once the
-    // syncer loads a clean snapshot after the admin repair.
-    if degraded_rbac {
-        log::warn(
-            "server",
-            "degraded",
-            "reason=\"corrupt persisted RBAC; /readyz 503 until repaired\"",
-        );
+    // Degraded (corrupt RBAC or corrupt admission configuration at boot):
+    // HTTPS is already serving; return the not-ready handle NOW and finish
+    // bringup in the background once both syncers load clean snapshots after
+    // admin repair.
+    if degraded_rbac || degraded_admission {
+        let reason = match (degraded_rbac, degraded_admission) {
+            (true, true) => {
+                "reason=\"corrupt persisted RBAC and admission configuration; /readyz 503 until repaired\""
+            }
+            (true, false) => "reason=\"corrupt persisted RBAC; /readyz 503 until repaired\"",
+            (false, true) => {
+                "reason=\"corrupt persisted admission configuration; /readyz 503 until repaired\""
+            }
+            (false, false) => "",
+        };
+        log::warn("server", "degraded", reason);
         let (kubelet, kubelet_endpoint) = match kubelet_setup {
             Some(setup) => match build_kubelet(&config, loopback.clone(), setup, &local_csi) {
                 Ok((k, endpoint)) => (Some(Arc::new(k)), Some(endpoint)),
@@ -1156,20 +1205,21 @@ where
             },
             None => (None, None),
         };
+        let deferred = degraded_rbac.then(|| DeferredBootstrap {
+            store: store.clone(),
+            loopback: bootstrap_loopback,
+            audit: Arc::clone(&audit),
+            gate: bootstrap_gate.clone(),
+            apiserver_port: actual_addr.port(),
+            initial_plan: bootstrap_plan,
+            publisher: rbac_publisher,
+            reconciled: Arc::clone(&bootstrap_reconciled),
+        });
         let bringup_ctl = ShutdownController::new();
         let bringup = tokio::spawn(degraded_bringup(
             config.clone(),
             loopback.clone(),
-            DeferredBootstrap {
-                store: store.clone(),
-                loopback: bootstrap_loopback,
-                audit: Arc::clone(&audit),
-                gate: bootstrap_gate.clone(),
-                apiserver_port: actual_addr.port(),
-                initial_plan: bootstrap_plan,
-                publisher: rbac_publisher,
-                reconciled: Arc::clone(&bootstrap_reconciled),
-            },
+            deferred,
             scheduler,
             local_csi.clone(),
             pki.ca_cert_pem().to_owned(),
@@ -1177,6 +1227,7 @@ where
             Arc::clone(&pipeline),
             Arc::clone(&component_health),
             rbac_ready_rx,
+            admission_ready_rx,
             bg_shutdown.signal(),
             bringup_ctl.signal(),
         ));
@@ -1195,6 +1246,7 @@ where
             audit,
             compaction_metrics,
             rbac_syncer_healthy,
+            admission_syncer_healthy,
             bootstrap_reconciled,
             bootstrap_gate,
             controllers_leading,
@@ -1215,9 +1267,10 @@ where
 
     // Wait for the live RBAC syncer's initial consistent snapshot FIRST (the
     // RBAC authorizer fails closed while the syncer is unhealthy, e.g. during
-    // transient initial-sync retries), THEN start the node/SA controllers and
-    // wait for the initial abandoned-node reconciliation (all cancellable and
-    // bounded by `startup_timeout`).
+    // transient initial-sync retries), THEN wait for the admission config
+    // syncer, THEN start the node/SA controllers and wait for the initial
+    // abandoned-node reconciliation (all cancellable and bounded by
+    // `startup_timeout`).
     let init_deadline = tokio::time::Instant::now() + config.startup_timeout;
     let rbac_ready = tokio::select! {
         () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during RBAC syncer sync")),
@@ -1231,6 +1284,24 @@ where
     if let Err(e) = rbac_ready {
         log::error(
             "rbac-syncer",
+            "start_failed",
+            format!("error={}", log::quote_value(&e.to_string())),
+        );
+        cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+        return Err(e);
+    }
+    let admission_ready = tokio::select! {
+        () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during admission config sync")),
+        () = tokio::time::sleep_until(init_deadline) => Err(err_server("timed out waiting for admission config initial snapshot sync")),
+        res = admission_ready_rx => if matches!(res, Ok(true)) {
+            Ok(())
+        } else {
+            Err(err_server("admission config sync failed initial snapshot sync"))
+        },
+    };
+    if let Err(e) = admission_ready {
+        log::error(
+            "admission-syncer",
             "start_failed",
             format!("error={}", log::quote_value(&e.to_string())),
         );
@@ -1458,6 +1529,7 @@ where
         audit,
         compaction_metrics,
         rbac_syncer_healthy,
+        admission_syncer_healthy,
         bootstrap_reconciled,
         bootstrap_gate,
         controllers_leading,
@@ -1621,6 +1693,12 @@ where
     #[must_use]
     pub fn rbac_syncer_healthy(&self) -> &Arc<AtomicBool> {
         &self.rbac_syncer_healthy
+    }
+
+    /// Health flag controlled by the live admission configuration syncer (`false` degrades `/readyz` to `503`).
+    #[must_use]
+    pub fn admission_syncer_healthy(&self) -> &Arc<AtomicBool> {
+        &self.admission_syncer_healthy
     }
 
     /// `false` while a degraded boot's deferred bootstrap has not yet
@@ -1791,6 +1869,7 @@ async fn start_ha_control_plane(
     // 2. Build fail-closed authorizers, audit sink, and `ApiPipeline<ServerStore>`
     //    with `with_auth_apis()` + `with_crds()` + shared SA token issuer.
     let rbac_syncer_healthy = Arc::new(AtomicBool::new(false));
+    let admission_syncer_healthy = Arc::new(AtomicBool::new(false));
     let bootstrap_reconciled = Arc::new(AtomicBool::new(false));
     let agent_join = config.agent_join.is_some();
     let AuthorizerSet {
@@ -1832,6 +1911,13 @@ async fn start_ha_control_plane(
             return Err(e);
         }
     };
+    let webhook_identity = match pki.webhook_client_identity(&config) {
+        Ok(id) => id,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
     let metrics_api = config
         .enable_metrics_api
         .then(crate::node_metrics::metrics_api);
@@ -1846,6 +1932,10 @@ async fn start_ha_control_plane(
             new_pipeline(&store, service_alloc, audited_authz, &config.psa_exemptions)
                 .with_auth_apis()
                 .with_token_issuer(Arc::clone(&sa_issuer))
+                .with_webhook_options(rk_apiserver::WebhookOptions {
+                    client_identity: Some(webhook_identity),
+                    ..rk_apiserver::WebhookOptions::default()
+                })
                 .with_crds()
                 .with_dynamic_resources()
                 .with_legacy_core_apis(Arc::new(move || {
@@ -1997,6 +2087,7 @@ async fn start_ha_control_plane(
         Arc::clone(&rbac_authoritative),
         Arc::clone(&rbac_syncer_healthy),
         Some(Arc::clone(&ha_store)),
+        Arc::clone(&admission_syncer_healthy),
         false,
         Some(node_proxy),
     ) {
@@ -2018,6 +2109,7 @@ async fn start_ha_control_plane(
             Arc::clone(&rbac_authoritative),
             Arc::clone(&rbac_syncer_healthy),
             Some(Arc::clone(&ha_store)),
+            Arc::clone(&admission_syncer_healthy),
             true,
             None,
         ) {
@@ -2067,6 +2159,7 @@ async fn start_ha_control_plane(
             bootstrap_gate: bootstrap_gate.clone(),
             rbac_publisher,
             rbac_syncer_healthy: Arc::clone(&rbac_syncer_healthy),
+            admission_syncer_healthy: Arc::clone(&admission_syncer_healthy),
             bootstrap_reconciled: Arc::clone(&bootstrap_reconciled),
             controllers_leading: Arc::clone(&controllers_leading),
             scheduler_leading: Arc::clone(&scheduler_leading),
@@ -2094,6 +2187,7 @@ async fn start_ha_control_plane(
         audit,
         compaction_metrics,
         rbac_syncer_healthy,
+        admission_syncer_healthy,
         bootstrap_reconciled,
         bootstrap_gate,
         controllers_leading,
@@ -2566,7 +2660,7 @@ where
 async fn degraded_bringup<S>(
     config: ServerConfig,
     loopback: AuditingLoopback<S>,
-    deferred: DeferredBootstrap<S>,
+    deferred: Option<DeferredBootstrap<S>>,
     scheduler: Scheduler<AuditingLoopback<S>>,
     local_csi: LocalCsi,
     root_ca_pem: String,
@@ -2574,6 +2668,7 @@ async fn degraded_bringup<S>(
     pipeline: Arc<ApiPipeline<S>>,
     component_health: Arc<ComponentHealthTracker>,
     rbac_ready_rx: oneshot::Receiver<bool>,
+    admission_ready_rx: oneshot::Receiver<bool>,
     bg_signal: ShutdownSignal,
     mut cancel: ShutdownSignal,
 ) -> BringupOutput<S>
@@ -2589,32 +2684,42 @@ where
     if !rbac_ok {
         return (tasks, Addons::none());
     }
-
-    // Stage 1: deferred bootstrap (skipped before HTTPS on a degraded boot)
-    // + post-bootstrap RBAC publication + `bootstrap_reconciled = true`.
-    let Some(outcome) = Box::pin(deferred.run(&config, &mut cancel)).await else {
-        return (tasks, Addons::none());
+    let admission_ok = tokio::select! {
+        () = cancel.cancelled() => false,
+        res = admission_ready_rx => matches!(res, Ok(true)),
     };
-    if let Some(pending) = outcome.pending_kubernetes_slice {
-        let slice_loopback = kubernetes_slice_reconciler_loopback(&deferred.store, &deferred.audit);
-        tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
-            deferred.store.clone(),
-            slice_loopback,
-            pending,
-            bg_signal.clone(),
-        )));
+    if !admission_ok {
+        return (tasks, Addons::none());
     }
-    {
-        let cidr_loopback =
-            default_service_cidr_reconciler_loopback(&deferred.store, &deferred.audit);
-        tasks.push(tokio::spawn(run_default_service_cidr_reconciler(
-            deferred.store.clone(),
-            cidr_loopback,
-            config.default_service_cidrs(),
-            bg_signal.clone(),
-        )));
+
+    // Stage 1: deferred bootstrap (skipped before HTTPS on a corrupt-RBAC boot)
+    // + post-bootstrap RBAC publication + `bootstrap_reconciled = true`.
+    if let Some(deferred) = deferred {
+        let Some(outcome) = Box::pin(deferred.run(&config, &mut cancel)).await else {
+            return (tasks, Addons::none());
+        };
+        if let Some(pending) = outcome.pending_kubernetes_slice {
+            let slice_loopback =
+                kubernetes_slice_reconciler_loopback(&deferred.store, &deferred.audit);
+            tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
+                deferred.store.clone(),
+                slice_loopback,
+                pending,
+                bg_signal.clone(),
+            )));
+        }
+        {
+            let cidr_loopback =
+                default_service_cidr_reconciler_loopback(&deferred.store, &deferred.audit);
+            tasks.push(tokio::spawn(run_default_service_cidr_reconciler(
+                deferred.store.clone(),
+                cidr_loopback,
+                config.default_service_cidrs(),
+                bg_signal.clone(),
+            )));
+        }
+        drop(deferred);
     }
-    drop(deferred);
 
     // Stage 2: controllers + initial abandoned-node reconciliation (BEFORE the scheduler).
     tasks.push(spawn_sa_controller(&config, &loopback, &bg_signal));

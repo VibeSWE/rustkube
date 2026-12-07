@@ -36,6 +36,7 @@
 )]
 
 mod addons;
+pub mod admission_sync;
 pub mod audit;
 pub mod authz;
 pub mod bootstrap;

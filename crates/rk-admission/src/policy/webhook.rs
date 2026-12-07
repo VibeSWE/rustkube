@@ -25,13 +25,14 @@ use rk_api_admissionregistration::{
     MatchCondition, MutatingWebhook, MutatingWebhookConfiguration, RuleWithOperations,
     ValidatingWebhook, ValidatingWebhookConfiguration, WebhookClientConfig,
 };
+use rk_api_meta::validation::{ErrorList, FieldPath};
 use rk_api_meta::{LabelSelector, Status};
 use serde_json::{Map, Value, json};
 
 use super::cel::{Activation, CompiledExpr, Evaluator};
 use super::matching::{
     MatchInputs, RequestAttrs, namespace_selector_matches, object_selector_matches,
-    rules_match_version,
+    rules_match_version, validate_rule_with_operations,
 };
 use super::validating::{compile_match_conditions, eval_match_conditions};
 use super::{FailurePolicy, MatchPolicy, ReinvocationPolicy};
@@ -339,6 +340,14 @@ fn compile_common(
     {
         sel.validate()
             .map_err(|e| format!("selector: Invalid value: {e}"))?;
+    }
+    let mut rule_errs = ErrorList::new();
+    let rules_path = FieldPath::new("rules");
+    for (i, r) in c.rules.iter().enumerate() {
+        validate_rule_with_operations(r, &rules_path.index(i), &mut rule_errs);
+    }
+    if let Some(first) = rule_errs.iter().next() {
+        return Err(first.to_string());
     }
     Ok(CompiledWebhook {
         name: c.name.to_owned(),

@@ -318,7 +318,17 @@ impl<S: KvStore> ApiPipeline<S> {
         versions: Option<CrVersions<'_>>,
     ) -> ApiResult<bool> {
         let set = self.hooks.load();
-        if !set.has_mutating() {
+        let pols: &[MutatingPolicyHook] = if exempt_policy(req) {
+            &[]
+        } else {
+            set.mutating_policies.hooks()
+        };
+        let webhooks = if exempt_webhook(req) {
+            &[]
+        } else {
+            set.mutating_webhooks.as_slice()
+        };
+        if pols.is_empty() && webhooks.is_empty() {
             return Ok(false);
         }
         let ns = self.hook_namespace(&req.namespace).await?;
@@ -326,9 +336,8 @@ impl<S: KvStore> ApiPipeline<S> {
             labels: ns.as_ref().map(|(l, _)| l),
             object: ns.as_ref().map(|(_, v)| v),
         };
-        let pols = set.mutating_policies.hooks();
         let mut reinvocation: Vec<_> = pols.iter().map(MutatingPolicyHook::reinvocation).collect();
-        reinvocation.extend(set.mutating_webhooks.iter().map(|w| w.reinvocation));
+        reinvocation.extend(webhooks.iter().map(|w| w.reinvocation));
         let total = reinvocation.len();
         let mut tracker = ReinvocationTracker::new(reinvocation);
         let mut params = ParamSnapshot::default();
@@ -345,10 +354,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 let outcome = if let Some(h) = pols.get(i) {
                     Box::pin(self.invoke_policy(h, req, &ns, object, old, &mut params, versions))
                         .await?
-                } else if let Some(w) = i
-                    .checked_sub(pols.len())
-                    .and_then(|j| set.mutating_webhooks.get(j))
-                {
+                } else if let Some(w) = i.checked_sub(pols.len()).and_then(|j| webhooks.get(j)) {
                     Box::pin(self.invoke_mutating_webhook(
                         w,
                         req,
@@ -636,7 +642,9 @@ impl<S: KvStore> ApiPipeline<S> {
         versions: Option<CrVersions<'_>>,
     ) -> ApiResult<()> {
         let set = self.hooks.load();
-        if !set.has_validating() {
+        let run_policies = !exempt_policy(req) && !set.validating_policies.is_empty();
+        let run_webhooks = !exempt_webhook(req) && !set.validating_webhooks.is_empty();
+        if !run_policies && !run_webhooks {
             return Ok(());
         }
         let ns = self.hook_namespace(&req.namespace).await?;
@@ -652,22 +660,38 @@ impl<S: KvStore> ApiPipeline<S> {
         };
         let mut audit = Audit::default();
         let r = self
-            .validate_all(&set, &inp, &ns, versions, &mut audit)
+            .validate_all(
+                &set,
+                &inp,
+                &ns,
+                versions,
+                run_policies,
+                run_webhooks,
+                &mut audit,
+            )
             .await;
         self.record(req, audit);
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn validate_all(
         &self,
         set: &HookSet,
         inp: &MatchInputs<'_>,
         ns: &Ns<'_>,
         versions: Option<CrVersions<'_>>,
+        run_policies: bool,
+        run_webhooks: bool,
         audit: &mut Audit,
     ) -> ApiResult<()> {
         let req = inp.req;
-        Box::pin(self.validate_policies(set, inp, ns.object, versions, audit)).await?;
+        if run_policies {
+            Box::pin(self.validate_policies(set, inp, ns.object, versions, audit)).await?;
+        }
+        if !run_webhooks {
+            return Ok(());
+        }
         for w in &set.validating_webhooks {
             let Some(version) = Self::webhook_version(w, inp)? else {
                 continue;
@@ -775,7 +799,7 @@ impl<S: KvStore> ApiPipeline<S> {
         versions: Option<CrVersions<'_>>,
     ) -> ApiResult<()> {
         let set = self.hooks.load();
-        if !set.mutating_webhooks.is_empty() {
+        if !exempt_webhook(req) && !set.mutating_webhooks.is_empty() {
             let nsv = self.hook_namespace(&req.namespace).await?;
             let ns = Ns {
                 labels: nsv.as_ref().map(|(l, _)| l),
@@ -879,6 +903,21 @@ impl<S: KvStore> ApiPipeline<S> {
         let old = typed_value(stored)?;
         self.hooks_delete(&req, &old, None).await
     }
+}
+
+/// Upstream webhook `IsExemptAdmissionConfigurationResource`: requests on all
+/// six `admissionregistration.k8s.io` configuration resources never reach
+/// admission webhooks.
+fn exempt_webhook(req: &RequestAttrs) -> bool {
+    crate::registry::is_admission_configuration(&req.group, &req.resource)
+}
+
+/// Upstream `policy/generic/plugin.go` `IsExemptAdmissionConfigurationResource`:
+/// requests on the four policy / binding resources never reach CEL admission
+/// policies, while `ValidatingWebhookConfiguration` and
+/// `MutatingWebhookConfiguration` remain subject to VAP/MAP.
+fn exempt_policy(req: &RequestAttrs) -> bool {
+    crate::registry::is_admission_policy_configuration(&req.group, &req.resource)
 }
 
 fn typed_value<K: ApiKind>(obj: &K) -> ApiResult<Value> {

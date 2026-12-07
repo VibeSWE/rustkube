@@ -122,6 +122,33 @@ impl Clone for ClientIdentity {
     }
 }
 
+impl ClientIdentity {
+    /// Parses and cryptographically validates a PEM-encoded client certificate
+    /// chain and private key (PKCS#8, SEC1 EC, or PKCS#1 RSA) for webhook mTLS.
+    ///
+    /// # Errors
+    /// Missing/malformed PEM blocks or a certificate/private-key mismatch.
+    pub fn from_pem_bytes(cert_pem: &[u8], key_pem: &[u8]) -> Result<Self, String> {
+        let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("parse webhook client certificate PEM: {e}"))?;
+        if chain.is_empty() {
+            return Err("webhook client certificate PEM contains no certificates".to_owned());
+        }
+        let key = PrivateKeyDer::from_pem_slice(key_pem)
+            .map_err(|e| format!("parse webhook client private key PEM: {e}"))?;
+        // Fail fast if the private key does not match the leaf certificate or
+        // uses an unsupported algorithm.
+        let _verified = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("webhook client TLS config: {e}"))?
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_client_auth_cert(chain.clone(), key.clone_key())
+            .map_err(|e| format!("validate webhook client certificate/key pair: {e}"))?;
+        Ok(Self { chain, key })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PoolKey {
     addr: SocketAddr,

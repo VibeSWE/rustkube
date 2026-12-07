@@ -110,6 +110,7 @@ struct Shared<S: KvStore> {
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
     ha_store: Option<Arc<HaRaftStore>>,
+    admission_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
     /// `Some` on the API listener: where the connect subresources
     /// (`pods/{log,exec,attach,portforward,proxy}`, `services/proxy`,
@@ -342,6 +343,7 @@ pub(crate) fn serve_https<S>(
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
     ha_store: Option<Arc<HaRaftStore>>,
+    admission_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
     node_proxy: Option<Arc<NodeProxy>>,
 ) -> Result<HttpsHandle, ServerError>
@@ -360,6 +362,7 @@ where
         rbac_authoritative,
         rbac_syncer_healthy,
         ha_store,
+        admission_syncer_healthy,
         metrics_only,
         node_proxy,
         stop: stop_rx,
@@ -1008,6 +1011,22 @@ where
                 decoded_path,
                 &accept,
                 detail,
+            );
+            return HandleOutcome {
+                response,
+                identity: Some(identity),
+                status_code,
+                reason,
+            };
+        }
+        if !shared.admission_syncer_healthy.load(Ordering::Acquire) {
+            let (response, status_code, reason) = handle_readyz_not_ready(
+                &*shared.authz,
+                &identity,
+                method,
+                decoded_path,
+                &accept,
+                "admission-syncer failed: admission configuration snapshot degraded",
             );
             return HandleOutcome {
                 response,

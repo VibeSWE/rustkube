@@ -50,7 +50,7 @@ use crate::admission::Admit;
 use crate::alloc::{ALLOC_ATTEMPTS, Reserve, SvcPlan, alloc_exhausted};
 use crate::auth::{AlwaysAllow, Authorizer, AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult, gr};
-use crate::kind::{ApiKind, LifecycleDelete};
+use crate::kind::{AdmissionParamObject, ApiKind, LifecycleDelete};
 use crate::quota::ChargeReq;
 use crate::registry::ResourceId;
 use crate::selector::Selectors;
@@ -1261,6 +1261,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let name = obj.meta().name.clone();
         self.check_rbac_write::<K>(ns, "", None, &obj, w.identity)
             .await?;
+        Box::pin(self.check_admission_param_write::<K>(None, &obj, w.identity)).await?;
         let a = Admit {
             op: AdmissionOperation::Create,
             ns,
@@ -1644,6 +1645,8 @@ impl<S: KvStore> ApiPipeline<S> {
             if mode == UpdateMode::Main {
                 self.check_rbac_write::<K>(ns, name, Some(&old), &attempt, w.identity)
                     .await?;
+                Box::pin(self.check_admission_param_write::<K>(Some(&old), &attempt, w.identity))
+                    .await?;
             }
             let (mut new, mut plan) = match self
                 .prepare_update(ns, name, &old, attempt, mode, w)
@@ -1887,6 +1890,217 @@ impl<S: KvStore> ApiPipeline<S> {
                 path: "",
             },
         )
+    }
+
+    /// Upstream `validatingadmissionpolicy/authz.go`,
+    /// `validatingadmissionpolicybinding/authz.go`,
+    /// `mutatingadmissionpolicy/authz.go`,
+    /// `mutatingadmissionpolicybinding/authz.go`:
+    ///
+    /// * Writing a policy with `spec.paramKind` (on CREATE, or on
+    ///   UPDATE/PATCH/Apply whenever `paramKind` changes) requires `get`
+    ///   authorization on the referenced parameter kind.
+    /// * Writing a binding with `spec.paramRef` (on CREATE, or on
+    ///   UPDATE/PATCH/Apply whenever `paramRef` or `policyName` changes)
+    ///   requires `get` (when `name` is set) or `list` (when `selector` is
+    ///   set) authorization on the referenced policy's `paramKind` at the
+    ///   referenced scope.
+    pub(crate) async fn check_admission_param_write<K: ApiKind>(
+        &self,
+        old: Option<&K>,
+        new: &K,
+        identity: &Identity,
+    ) -> ApiResult<()> {
+        let Some(obj) = new.admission_param() else {
+            return Ok(());
+        };
+        let old_obj = old.and_then(ApiKind::admission_param);
+        match obj {
+            AdmissionParamObject::ValidatingPolicy(_) | AdmissionParamObject::MutatingPolicy(_) => {
+                let new_pk = match obj {
+                    AdmissionParamObject::ValidatingPolicy(p) => p.spec.param_kind.as_deref(),
+                    AdmissionParamObject::MutatingPolicy(p) => p.spec.param_kind.as_deref(),
+                    AdmissionParamObject::ValidatingBinding(_)
+                    | AdmissionParamObject::MutatingBinding(_) => None,
+                };
+                let old_pk = old_obj.and_then(|o| match o {
+                    AdmissionParamObject::ValidatingPolicy(p) => p.spec.param_kind.as_deref(),
+                    AdmissionParamObject::MutatingPolicy(p) => p.spec.param_kind.as_deref(),
+                    AdmissionParamObject::ValidatingBinding(_)
+                    | AdmissionParamObject::MutatingBinding(_) => None,
+                });
+                let unchanged = old_obj.is_some() && old_pk == new_pk;
+                if !unchanged {
+                    if let Some(pk) = new_pk {
+                        self.authorize_param_kind_get(pk, identity).await?;
+                    }
+                }
+            }
+            AdmissionParamObject::ValidatingBinding(n) => {
+                let unchanged = matches!(
+                    old_obj,
+                    Some(AdmissionParamObject::ValidatingBinding(o))
+                        if n.spec.param_ref == o.spec.param_ref
+                            && n.spec.policy_name == o.spec.policy_name
+                );
+                if !unchanged {
+                    if let Some(pr) = n.spec.param_ref.as_deref() {
+                        let pk = self
+                            .lookup_param_kind::<rk_api_admissionregistration::ValidatingAdmissionPolicy>(
+                                &n.spec.policy_name,
+                                |p| p.spec.param_kind.as_deref().cloned(),
+                            )
+                            .await?;
+                        self.authorize_param_ref_read(pk.as_ref(), pr, identity)
+                            .await?;
+                    }
+                }
+            }
+            AdmissionParamObject::MutatingBinding(n) => {
+                let unchanged = matches!(
+                    old_obj,
+                    Some(AdmissionParamObject::MutatingBinding(o))
+                        if n.spec.param_ref == o.spec.param_ref
+                            && n.spec.policy_name == o.spec.policy_name
+                );
+                if !unchanged {
+                    if let Some(pr) = n.spec.param_ref.as_deref() {
+                        let pk = self
+                            .lookup_param_kind::<rk_api_admissionregistration::MutatingAdmissionPolicy>(
+                                &n.spec.policy_name,
+                                |p| p.spec.param_kind.as_deref().cloned(),
+                            )
+                            .await?;
+                        self.authorize_param_ref_read(pk.as_ref(), pr, identity)
+                            .await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn lookup_param_kind<P: ApiKind>(
+        &self,
+        policy_name: &str,
+        extract: fn(&P) -> Option<rk_api_admissionregistration::ParamKind>,
+    ) -> ApiResult<Option<rk_api_admissionregistration::ParamKind>> {
+        if policy_name.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .lookup::<P>("", policy_name)
+            .await?
+            .and_then(|p| extract(&p)))
+    }
+
+    fn resolve_param_kind_gvr(
+        &self,
+        pk: &rk_api_admissionregistration::ParamKind,
+    ) -> (String, String, Option<bool>) {
+        if pk.api_version.is_empty() {
+            return ("*".to_owned(), "*".to_owned(), None);
+        }
+        let (group, version) = pk
+            .api_version
+            .rsplit_once('/')
+            .unwrap_or(("", pk.api_version.as_str()));
+        if let Some(d) = crate::registry::ALL
+            .iter()
+            .find(|d| d.group == group && d.version == version && d.kind == pk.kind)
+        {
+            return (
+                d.group.to_owned(),
+                d.resource.to_owned(),
+                Some(d.namespaced),
+            );
+        }
+        if let Some(st) = &self.crds {
+            let snap = st.registry.load();
+            if let Some(c) = snap.iter().find(|c| {
+                c.established
+                    && c.group == group
+                    && c.names.kind == pk.kind
+                    && c.served_version(version).is_some()
+            }) {
+                return (c.group.clone(), c.names.plural.clone(), Some(c.namespaced));
+            }
+        }
+        (group.to_owned(), "*".to_owned(), None)
+    }
+
+    async fn authorize_param_kind_get(
+        &self,
+        pk: &rk_api_admissionregistration::ParamKind,
+        identity: &Identity,
+    ) -> ApiResult<()> {
+        self.ensure_rbac_fresh().await?;
+        let (group, resource, _) = self.resolve_param_kind_gvr(pk);
+        check(
+            &*self.authz,
+            &AuthzAttributes {
+                identity,
+                verb: "get",
+                resource_request: true,
+                api_group: &group,
+                resource: &resource,
+                subresource: "",
+                namespace: "",
+                name: "",
+                path: "",
+            },
+        )
+    }
+
+    async fn authorize_param_ref_read(
+        &self,
+        pk: Option<&rk_api_admissionregistration::ParamKind>,
+        pr: &rk_api_admissionregistration::ParamRef,
+        identity: &Identity,
+    ) -> ApiResult<()> {
+        self.ensure_rbac_fresh().await?;
+        let (group, resource, namespaced) = match pk {
+            Some(pk) => self.resolve_param_kind_gvr(pk),
+            None => ("*".to_owned(), "*".to_owned(), None),
+        };
+        let ns = if namespaced == Some(false) {
+            ""
+        } else {
+            pr.namespace.as_str()
+        };
+        if !pr.name.is_empty() && pr.name != "*" {
+            check(
+                &*self.authz,
+                &AuthzAttributes {
+                    identity,
+                    verb: "get",
+                    resource_request: true,
+                    api_group: &group,
+                    resource: &resource,
+                    subresource: "",
+                    namespace: ns,
+                    name: &pr.name,
+                    path: "",
+                },
+            )?;
+        }
+        if pr.selector.is_some() || pr.name.is_empty() || pr.name == "*" {
+            check(
+                &*self.authz,
+                &AuthzAttributes {
+                    identity,
+                    verb: "list",
+                    resource_request: true,
+                    api_group: &group,
+                    resource: &resource,
+                    subresource: "",
+                    namespace: ns,
+                    name: "",
+                    path: "",
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// Writes `new` over `entry` (or deletes it when the last finalizer of a

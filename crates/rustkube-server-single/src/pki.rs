@@ -50,6 +50,8 @@ use crate::error::{ServerError, err_cancelled, err_io, err_pki};
 
 /// Admin client certificate Common Name (`CN=kubernetes-admin`).
 pub const ADMIN_COMMON_NAME: &str = "kubernetes-admin";
+/// Dedicated webhook mTLS client certificate Common Name.
+pub const WEBHOOK_CLIENT_COMMON_NAME: &str = "system:kube-apiserver-webhook-client";
 /// Kubeconfig cluster name.
 pub const CLUSTER_NAME: &str = "rustkube";
 /// Kubeconfig context name.
@@ -372,6 +374,8 @@ pub struct ClusterPki {
     apiserver_key_pkcs8_der: Zeroizing<Vec<u8>>,
     admin_cert_pem: String,
     admin_key_pem: Zeroizing<String>,
+    webhook_client_cert_der: Vec<u8>,
+    webhook_client_key_pkcs8_der: Zeroizing<Vec<u8>>,
     sa_signing_key: SigningKey,
     front_proxy: FrontProxyPki,
 }
@@ -453,6 +457,8 @@ impl ClusterPki {
         };
 
         let (admin_cert_pem, admin_key_pem) = load_or_issue_admin(&dir, &ca, clock)?;
+        let (webhook_client_cert_der, webhook_client_key_pkcs8_der) =
+            load_or_issue_webhook_client(&dir, &ca, clock)?;
         let sa_signing_key = load_or_create_sa_key(&dir)?;
         let front_proxy = load_or_bootstrap_front_proxy(&dir, clock)?;
 
@@ -462,6 +468,8 @@ impl ClusterPki {
             apiserver_key_pkcs8_der,
             admin_cert_pem,
             admin_key_pem,
+            webhook_client_cert_der,
+            webhook_client_key_pkcs8_der,
             sa_signing_key,
             front_proxy,
         })
@@ -551,6 +559,8 @@ impl ClusterPki {
             clock,
         )?;
         let (admin_cert_pem, admin_key_pem) = load_provisioned_admin(&dir, &ca, clock)?;
+        let (webhook_client_cert_der, webhook_client_key_pkcs8_der) =
+            load_or_issue_webhook_client(&dir, &ca, clock)?;
         let sa_signing_key = load_existing_sa_key(&dir)?;
         let front_proxy = load_or_bootstrap_front_proxy(&dir, clock)?;
         Ok(Self {
@@ -559,6 +569,8 @@ impl ClusterPki {
             apiserver_key_pkcs8_der,
             admin_cert_pem,
             admin_key_pem,
+            webhook_client_cert_der,
+            webhook_client_key_pkcs8_der,
             sa_signing_key,
             front_proxy,
         })
@@ -792,6 +804,42 @@ impl ClusterPki {
         write_secret_file_atomic(path, yaml.as_bytes())
             .map_err(|e| err_pki(format!("write admin kubeconfig {}: {e}", path.display())))?;
         Ok(kc)
+    }
+
+    /// Builds the webhook mTLS [`rk_apiserver::ClientIdentity`]: loads the
+    /// explicit `--admission-webhook-client-cert` /
+    /// `--admission-webhook-client-key` pair when configured, otherwise returns
+    /// the dedicated cluster-CA-signed `webhook-client` identity
+    /// (`CN=system:kube-apiserver-webhook-client`).
+    ///
+    /// # Errors
+    /// [`ServerError`] if configured files are missing, symlinked, overly
+    /// permissive, malformed, or mismatched.
+    pub fn webhook_client_identity(
+        &self,
+        config: &ServerConfig,
+    ) -> Result<rk_apiserver::ClientIdentity, ServerError> {
+        if let (Some(cert_path), Some(key_path)) = (
+            config.admission_webhook_client_cert.as_deref(),
+            config.admission_webhook_client_key.as_deref(),
+        ) {
+            validate_public_file(cert_path)?;
+            validate_secret_file(key_path)?;
+            let cert_pem = fs::read(cert_path)
+                .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
+            let key_pem = Zeroizing::new(
+                fs::read(key_path)
+                    .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
+            );
+            return rk_apiserver::ClientIdentity::from_pem_bytes(&cert_pem, &key_pem)
+                .map_err(err_pki);
+        }
+        Ok(rk_apiserver::ClientIdentity {
+            chain: vec![CertificateDer::from(self.webhook_client_cert_der.clone())],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                self.webhook_client_key_pkcs8_der.as_slice().to_vec(),
+            )),
+        })
     }
 
     /// Signs a custom client certificate under the cluster CA (useful for
@@ -1441,6 +1489,66 @@ fn front_proxy_ca_cert_missing(ca_cert_path: &Path, ca_key_path: &Path) -> Serve
     ))
 }
 
+fn load_or_issue_webhook_client(
+    dir: &Path,
+    ca: &ClusterCa,
+    clock: SystemClock,
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), ServerError> {
+    let cert_path = dir.join("webhook-client.crt");
+    let key_path = dir.join("webhook-client.key");
+
+    let cert_exists = path_entry_exists(&cert_path)?;
+    let key_exists = path_entry_exists(&key_path)?;
+    if key_exists {
+        validate_secret_file(&key_path)?;
+    }
+    if cert_exists {
+        validate_public_file(&cert_path)?;
+    }
+
+    if cert_exists && key_exists {
+        let cert_pem = fs::read_to_string(&cert_path)
+            .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
+        let key_pem = Zeroizing::new(
+            fs::read_to_string(&key_path)
+                .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
+        );
+        let probe = AdminKubeconfig {
+            cluster_name: CLUSTER_NAME.to_owned(),
+            server_url: "https://127.0.0.1:6443".to_owned(),
+            context_name: CONTEXT_NAME.to_owned(),
+            user_name: WEBHOOK_CLIENT_COMMON_NAME.to_owned(),
+            ca_cert_pem: ca.cert_pem().to_owned(),
+            client_cert_pem: cert_pem.clone(),
+            client_key_pem: key_pem.clone(),
+        };
+        if let Ok(identity) = probe.verify(&clock) {
+            if identity.username == WEBHOOK_CLIENT_COMMON_NAME
+                && identity.groups.iter().all(|g| g == "system:authenticated")
+            {
+                if let (Ok(certs), Ok(key_der)) = (
+                    decode_pem_all(&cert_pem, "CERTIFICATE"),
+                    decode_pem_single_secret(&key_pem, "PRIVATE KEY"),
+                ) {
+                    if let Some(leaf) = certs.into_iter().next() {
+                        return Ok((leaf, key_der));
+                    }
+                }
+            }
+        }
+    }
+
+    let spec = LeafCertSpec::client(WEBHOOK_CLIENT_COMMON_NAME, Vec::new());
+    let signed = ca
+        .sign_leaf(&spec, &clock)
+        .map_err(|e| err_pki(format!("sign webhook client cert: {e}")))?;
+    write_secret_file_atomic(&key_path, signed.key_pem.as_bytes())
+        .map_err(|e| err_pki(format!("write {}: {e}", key_path.display())))?;
+    write_public_file_atomic(&cert_path, signed.cert_pem.as_bytes())
+        .map_err(|e| err_pki(format!("write {}: {e}", cert_path.display())))?;
+    Ok((signed.cert_der, signed.key_pkcs8_der))
+}
+
 fn load_or_create_sa_key(dir: &Path) -> Result<SigningKey, ServerError> {
     let path = dir.join("sa.key");
     if path_entry_exists(&path)? {
@@ -1702,5 +1810,60 @@ mod tests {
         let err = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap_err();
         assert!(err.to_string().contains("ca.key"), "{err}");
         assert_eq!(fs::read(pki_dir.join("ca.crt")).unwrap(), ca_before);
+    }
+
+    #[test]
+    fn webhook_client_identity_auto_minted_and_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ServerConfig::for_tests(dir.path());
+        let pki = ClusterPki::load_or_bootstrap(&cfg).unwrap();
+
+        // Auto-minted dedicated webhook client cert is persisted and reused.
+        let cert_path = cfg.pki_dir().join("webhook-client.crt");
+        let key_path = cfg.pki_dir().join("webhook-client.key");
+        assert!(cert_path.is_file());
+        assert!(key_path.is_file());
+        let id1 = pki.webhook_client_identity(&cfg).unwrap();
+        assert_eq!(id1.chain.len(), 1);
+        let leaf1 = id1.chain.first().unwrap().as_ref();
+        let parsed = parse_certificate(leaf1).unwrap();
+        assert_eq!(
+            parsed.subject_cn.as_deref(),
+            Some(WEBHOOK_CLIENT_COMMON_NAME)
+        );
+        assert!(parsed.subject_orgs.is_empty());
+
+        let cert_bytes = fs::read(&cert_path).unwrap();
+        let pki2 = ClusterPki::load_or_bootstrap(&cfg).unwrap();
+        assert_eq!(fs::read(&cert_path).unwrap(), cert_bytes);
+        let id2 = pki2.webhook_client_identity(&cfg).unwrap();
+        assert_eq!(id2.chain.first().unwrap().as_ref(), leaf1);
+
+        // Explicit flag override loads a distinct client cert/key pair.
+        let custom = pki
+            .issue_client_cert("custom-webhook-client", Vec::new())
+            .unwrap();
+        let custom_cert = dir.path().join("custom.crt");
+        let custom_key = dir.path().join("custom.key");
+        write_public_file_atomic(&custom_cert, custom.cert_pem.as_bytes()).unwrap();
+        write_secret_file_atomic(&custom_key, custom.key_pem.as_bytes()).unwrap();
+
+        let mut cfg_override = cfg.clone();
+        cfg_override.admission_webhook_client_cert = Some(custom_cert.clone());
+        cfg_override.admission_webhook_client_key = Some(custom_key.clone());
+        let id3 = pki.webhook_client_identity(&cfg_override).unwrap();
+        assert_eq!(
+            id3.chain.first().unwrap().as_ref(),
+            custom.cert_der.as_slice()
+        );
+
+        // Mismatched cert/key override fails fast at startup.
+        let other = pki
+            .issue_client_cert("other-webhook-client", Vec::new())
+            .unwrap();
+        let bad_key = dir.path().join("other.key");
+        write_secret_file_atomic(&bad_key, other.key_pem.as_bytes()).unwrap();
+        cfg_override.admission_webhook_client_key = Some(bad_key);
+        assert!(pki.webhook_client_identity(&cfg_override).is_err());
     }
 }

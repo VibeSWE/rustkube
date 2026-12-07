@@ -33,6 +33,11 @@ use crate::registry::{self, ResourceDef};
 
 /// Concrete Rust types of every registered kind (the `with_kind!` targets).
 pub mod types {
+    pub use rk_api_admissionregistration::{
+        MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration,
+        ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
+        ValidatingWebhookConfiguration,
+    };
     pub use rk_api_apiextensions::CustomResourceDefinition;
     pub use rk_api_apiregistration::APIService;
     pub use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
@@ -98,6 +103,20 @@ pub enum RbacObject<'a> {
     RoleBinding(&'a RoleBinding),
     /// `clusterrolebindings`.
     ClusterRoleBinding(&'a ClusterRoleBinding),
+}
+
+/// An admission policy or binding whose writes need parameter-read
+/// authorization (`spec.paramKind` on policies, `spec.paramRef` on bindings).
+#[derive(Clone, Copy, Debug)]
+pub enum AdmissionParamObject<'a> {
+    /// `validatingadmissionpolicies`.
+    ValidatingPolicy(&'a ValidatingAdmissionPolicy),
+    /// `mutatingadmissionpolicies`.
+    MutatingPolicy(&'a MutatingAdmissionPolicy),
+    /// `validatingadmissionpolicybindings`.
+    ValidatingBinding(&'a ValidatingAdmissionPolicyBinding),
+    /// `mutatingadmissionpolicybindings`.
+    MutatingBinding(&'a MutatingAdmissionPolicyBinding),
 }
 
 /// Typed REST strategy of one served kind.
@@ -336,6 +355,12 @@ pub trait ApiKind:
     /// that read the namespace or consult the authorizer (`ResourceClaim`
     /// and `ResourceClaimTemplate` only).
     fn dra(&self) -> Option<crate::dra::DraObject<'_>> {
+        None
+    }
+
+    /// The admission policy / binding view of this object for parameter-read
+    /// authorization checks.
+    fn admission_param(&self) -> Option<AdmissionParamObject<'_>> {
         None
     }
 
@@ -3618,6 +3643,391 @@ api_kind!(
             "CustomResourceDefinition marked for deletion; CustomResource deletion will begin soon",
             now,
         );
+    }
+});
+
+// ---------------------------------------------------------------------------
+// admissionregistration.k8s.io/v1
+// ---------------------------------------------------------------------------
+
+/// `admissionregistration.k8s.io/v1` validation (`pkg/apis/admissionregistration/validation`):
+/// object metadata plus the same compile-time checks the dynamic admission
+/// engine applies when it installs the object (`rk_admission::policy`), so
+/// every stored configuration is one the live engine accepts.
+mod admission_config {
+    use rk_admission::policy::{matching, mutating, validating, webhook};
+    use rk_api_admissionregistration::{
+        MatchResources, MutatingWebhook, ParamKind, ParamRef, RuleWithOperations, ValidatingWebhook,
+    };
+    use rk_api_meta::LabelSelector;
+    use rk_api_meta::validation::{ErrorList, FieldError, FieldPath, validate_label_selector};
+
+    use super::types::{
+        MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration,
+        ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
+        ValidatingWebhookConfiguration,
+    };
+    use super::{ApiKind, validate_meta, validate_object_meta_update};
+
+    /// `v1` `sideEffects` (required; `Some` / `Unknown` are `v1beta1` only).
+    const SIDE_EFFECTS_V1: &[&str] = &["None", "NoneOnDryRun"];
+    /// Valid `paramRef.parameterNotFoundAction` values.
+    const PARAM_NOT_FOUND_ACTIONS: &[&str] = &["Allow", "Deny"];
+
+    /// Reports an engine compile error on its specific nested field path when
+    /// prefixed with `<path>: <detail>` (or `<name>: <path>: <detail>`),
+    /// otherwise on `default_field`.
+    fn engine_err(errs: &mut ErrorList, default_field: &str, msg: &str) {
+        let trimmed = msg
+            .split_once(": ")
+            .filter(|(_, rest)| rest.starts_with("spec.") || rest.starts_with("webhooks["))
+            .map_or(msg, |(_, rest)| rest);
+        if let Some((path, detail)) = trimmed.split_once(": ") {
+            if path.starts_with("spec.") || path.starts_with("webhooks[") || path == "spec" {
+                errs.push(FieldError::invalid(&FieldPath::new(path), "", detail));
+                return;
+            }
+        }
+        errs.push(FieldError::invalid(&FieldPath::new(default_field), "", msg));
+    }
+
+    fn engine(errs: &mut ErrorList, field: &str, r: Result<(), String>) {
+        if let Err(e) = r {
+            engine_err(errs, field, &e);
+        }
+    }
+
+    /// Validates a single webhook's v1 rules, match rules and label selectors.
+    #[allow(clippy::too_many_arguments)]
+    fn webhook_v1(
+        errs: &mut ErrorList,
+        i: usize,
+        name: &str,
+        side_effects: Option<&str>,
+        review_versions: Option<&[String]>,
+        rules: &[RuleWithOperations],
+        namespace_selector: Option<&LabelSelector>,
+        object_selector: Option<&LabelSelector>,
+    ) {
+        let p = FieldPath::new("webhooks").index(i);
+        if !name.is_empty() && name.split('.').filter(|s| !s.is_empty()).count() < 3 {
+            errs.push(FieldError::invalid(
+                &p.child("name"),
+                name,
+                "should be a domain with at least three segments separated by dots",
+            ));
+        }
+        match side_effects {
+            None => errs.push(FieldError::required(
+                &p.child("sideEffects"),
+                "must specify one of None, NoneOnDryRun",
+            )),
+            Some(v) if !SIDE_EFFECTS_V1.contains(&v) => errs.push(FieldError::not_supported(
+                &p.child("sideEffects"),
+                v,
+                SIDE_EFFECTS_V1,
+            )),
+            Some(_) => {}
+        }
+        if review_versions.is_none_or(<[String]>::is_empty) {
+            errs.push(FieldError::required(
+                &p.child("admissionReviewVersions"),
+                "must specify one of v1, v1beta1",
+            ));
+        }
+        let rules_path = p.child("rules");
+        for (ri, r) in rules.iter().enumerate() {
+            matching::validate_rule_with_operations(r, &rules_path.index(ri), errs);
+        }
+        errs.append(validate_label_selector(
+            namespace_selector,
+            &p.child("namespaceSelector"),
+        ));
+        errs.append(validate_label_selector(
+            object_selector,
+            &p.child("objectSelector"),
+        ));
+    }
+
+    fn mutating_webhooks(ws: &[MutatingWebhook], errs: &mut ErrorList) {
+        for (i, w) in ws.iter().enumerate() {
+            webhook_v1(
+                errs,
+                i,
+                &w.name,
+                w.side_effects.as_deref(),
+                w.admission_review_versions.as_deref(),
+                &w.rules,
+                w.namespace_selector.as_deref(),
+                w.object_selector.as_deref(),
+            );
+        }
+    }
+
+    fn validating_webhooks(ws: &[ValidatingWebhook], errs: &mut ErrorList) {
+        for (i, w) in ws.iter().enumerate() {
+            webhook_v1(
+                errs,
+                i,
+                &w.name,
+                w.side_effects.as_deref(),
+                w.admission_review_versions.as_deref(),
+                &w.rules,
+                w.namespace_selector.as_deref(),
+                w.object_selector.as_deref(),
+            );
+        }
+    }
+
+    /// `spec.paramKind` validation.
+    fn param_kind(errs: &mut ErrorList, pk: Option<&ParamKind>) {
+        let Some(pk) = pk else {
+            return;
+        };
+        let p = FieldPath::new("spec").child("paramKind");
+        if pk.api_version.is_empty() {
+            errs.push(FieldError::required(&p.child("apiVersion"), ""));
+        }
+        if pk.kind.is_empty() {
+            errs.push(FieldError::required(&p.child("kind"), ""));
+        }
+    }
+
+    /// `spec.paramRef` validation.
+    fn param_ref(errs: &mut ErrorList, pr: Option<&ParamRef>) {
+        let Some(pr) = pr else {
+            return;
+        };
+        let p = FieldPath::new("spec").child("paramRef");
+        if !pr.name.is_empty() && pr.selector.is_some() {
+            errs.push(FieldError::invalid(
+                &p,
+                "",
+                "name and selector are mutually exclusive",
+            ));
+        } else if pr.name.is_empty() && pr.selector.is_none() {
+            errs.push(FieldError::required(
+                &p,
+                "one of name or selector must be set",
+            ));
+        }
+        errs.append(validate_label_selector(
+            pr.selector.as_deref(),
+            &p.child("selector"),
+        ));
+        if let Some(action) = pr.parameter_not_found_action.as_deref() {
+            if !PARAM_NOT_FOUND_ACTIONS.contains(&action) {
+                errs.push(FieldError::not_supported(
+                    &p.child("parameterNotFoundAction"),
+                    action,
+                    PARAM_NOT_FOUND_ACTIONS,
+                ));
+            }
+        }
+    }
+
+    /// `matchConstraints` of a policy: required, with valid `resourceRules`,
+    /// `excludeResourceRules`, `matchPolicy` and label selectors.
+    fn match_constraints(errs: &mut ErrorList, m: Option<&MatchResources>) {
+        let p = FieldPath::new("spec").child("matchConstraints");
+        match m {
+            None => errs.push(FieldError::required(&p, "")),
+            Some(m) => matching::validate_match_resources(m, &p, true, errs),
+        }
+    }
+
+    /// `matchResources` of a binding: optional, but when set every selector
+    /// and rule must be valid.
+    fn match_resources(errs: &mut ErrorList, m: Option<&MatchResources>) {
+        if let Some(m) = m {
+            let p = FieldPath::new("spec").child("matchResources");
+            matching::validate_match_resources(m, &p, false, errs);
+        }
+    }
+
+    fn update<K: ApiKind>(new: &K, old: &K, validate: fn(&K) -> ErrorList) -> ErrorList {
+        let mut errs =
+            validate_object_meta_update(new.meta(), old.meta(), &FieldPath::new("metadata"));
+        errs.append(validate(new));
+        errs
+    }
+
+    pub(super) fn mwc(c: &MutatingWebhookConfiguration) -> ErrorList {
+        let mut errs = validate_meta::<MutatingWebhookConfiguration>(&c.metadata);
+        mutating_webhooks(&c.webhooks, &mut errs);
+        if errs.is_empty() {
+            engine(
+                &mut errs,
+                "webhooks",
+                webhook::compile_mutating(c).map(drop),
+            );
+        }
+        errs
+    }
+
+    pub(super) fn mwc_update(
+        n: &MutatingWebhookConfiguration,
+        o: &MutatingWebhookConfiguration,
+    ) -> ErrorList {
+        update(n, o, mwc)
+    }
+
+    pub(super) fn vwc(c: &ValidatingWebhookConfiguration) -> ErrorList {
+        let mut errs = validate_meta::<ValidatingWebhookConfiguration>(&c.metadata);
+        validating_webhooks(&c.webhooks, &mut errs);
+        if errs.is_empty() {
+            engine(
+                &mut errs,
+                "webhooks",
+                webhook::compile_validating(c).map(drop),
+            );
+        }
+        errs
+    }
+
+    pub(super) fn vwc_update(
+        n: &ValidatingWebhookConfiguration,
+        o: &ValidatingWebhookConfiguration,
+    ) -> ErrorList {
+        update(n, o, vwc)
+    }
+
+    pub(super) fn vap(p: &ValidatingAdmissionPolicy) -> ErrorList {
+        let mut errs = validate_meta::<ValidatingAdmissionPolicy>(&p.metadata);
+        param_kind(&mut errs, p.spec.param_kind.as_deref());
+        match_constraints(&mut errs, p.spec.match_constraints.as_deref());
+        let compiled = validating::compile_policy(p);
+        if let Some(e) = compiled.error.as_deref() {
+            engine_err(&mut errs, "spec", e);
+        }
+        for e in compiled.audit_annotation_errors() {
+            engine_err(&mut errs, "spec", e);
+        }
+        errs
+    }
+
+    pub(super) fn vap_update(
+        n: &ValidatingAdmissionPolicy,
+        o: &ValidatingAdmissionPolicy,
+    ) -> ErrorList {
+        update(n, o, vap)
+    }
+
+    pub(super) fn vapb(b: &ValidatingAdmissionPolicyBinding) -> ErrorList {
+        let mut errs = validate_meta::<ValidatingAdmissionPolicyBinding>(&b.metadata);
+        param_ref(&mut errs, b.spec.param_ref.as_deref());
+        match_resources(&mut errs, b.spec.match_resources.as_deref());
+        engine(&mut errs, "spec", validating::compile_binding(b).map(drop));
+        errs
+    }
+
+    pub(super) fn vapb_update(
+        n: &ValidatingAdmissionPolicyBinding,
+        o: &ValidatingAdmissionPolicyBinding,
+    ) -> ErrorList {
+        update(n, o, vapb)
+    }
+
+    pub(super) fn map(p: &MutatingAdmissionPolicy) -> ErrorList {
+        let mut errs = validate_meta::<MutatingAdmissionPolicy>(&p.metadata);
+        param_kind(&mut errs, p.spec.param_kind.as_deref());
+        match_constraints(&mut errs, p.spec.match_constraints.as_deref());
+        let compiled = mutating::compile_policy(p);
+        if let Some(e) = compiled.error.as_deref() {
+            engine_err(&mut errs, "spec", e);
+        }
+        errs
+    }
+
+    pub(super) fn map_update(
+        n: &MutatingAdmissionPolicy,
+        o: &MutatingAdmissionPolicy,
+    ) -> ErrorList {
+        update(n, o, map)
+    }
+
+    pub(super) fn mapb(b: &MutatingAdmissionPolicyBinding) -> ErrorList {
+        let mut errs = validate_meta::<MutatingAdmissionPolicyBinding>(&b.metadata);
+        param_ref(&mut errs, b.spec.param_ref.as_deref());
+        match_resources(&mut errs, b.spec.match_resources.as_deref());
+        engine(&mut errs, "spec", mutating::compile_binding(b).map(drop));
+        errs
+    }
+
+    pub(super) fn mapb_update(
+        n: &MutatingAdmissionPolicyBinding,
+        o: &MutatingAdmissionPolicyBinding,
+    ) -> ErrorList {
+        update(n, o, mapb)
+    }
+}
+
+api_kind!(MutatingWebhookConfiguration, rk_api_admissionregistration::MutatingWebhookConfigurationList, MUTATINGWEBHOOKCONFIGURATIONS {
+    defaults!(rk_api_admissionregistration::defaults::apply_defaults_mutating_webhook_configuration);
+    validators!(admission_config::mwc, admission_config::mwc_update);
+    default_table!();
+
+    /// `mutatingWebhookConfigurationStrategy`: any `webhooks` change bumps
+    /// `metadata.generation`.
+    fn spec_eq(&self, old: &Self) -> bool {
+        self.webhooks == old.webhooks
+    }
+});
+
+api_kind!(ValidatingWebhookConfiguration, rk_api_admissionregistration::ValidatingWebhookConfigurationList, VALIDATINGWEBHOOKCONFIGURATIONS {
+    defaults!(rk_api_admissionregistration::defaults::apply_defaults_validating_webhook_configuration);
+    validators!(admission_config::vwc, admission_config::vwc_update);
+    default_table!();
+
+    /// `validatingWebhookConfigurationStrategy`: any `webhooks` change bumps
+    /// `metadata.generation`.
+    fn spec_eq(&self, old: &Self) -> bool {
+        self.webhooks == old.webhooks
+    }
+});
+
+api_kind!(ValidatingAdmissionPolicy, rk_api_admissionregistration::ValidatingAdmissionPolicyList, VALIDATINGADMISSIONPOLICIES {
+    defaults!(rk_api_admissionregistration::defaults::apply_defaults_validating_admission_policy);
+    validators!(admission_config::vap, admission_config::vap_update);
+    default_table!();
+    status_kind!(reset);
+    spec_eq!();
+
+    fn admission_param(&self) -> Option<AdmissionParamObject<'_>> {
+        Some(AdmissionParamObject::ValidatingPolicy(self))
+    }
+});
+
+api_kind!(ValidatingAdmissionPolicyBinding, rk_api_admissionregistration::ValidatingAdmissionPolicyBindingList, VALIDATINGADMISSIONPOLICYBINDINGS {
+    defaults!(rk_api_admissionregistration::defaults::apply_defaults_validating_admission_policy_binding);
+    validators!(admission_config::vapb, admission_config::vapb_update);
+    default_table!();
+    spec_eq!();
+
+    fn admission_param(&self) -> Option<AdmissionParamObject<'_>> {
+        Some(AdmissionParamObject::ValidatingBinding(self))
+    }
+});
+
+api_kind!(MutatingAdmissionPolicy, rk_api_admissionregistration::MutatingAdmissionPolicyList, MUTATINGADMISSIONPOLICIES {
+    defaults!(rk_api_admissionregistration::defaults::apply_defaults_mutating_admission_policy);
+    validators!(admission_config::map, admission_config::map_update);
+    default_table!();
+    spec_eq!();
+
+    fn admission_param(&self) -> Option<AdmissionParamObject<'_>> {
+        Some(AdmissionParamObject::MutatingPolicy(self))
+    }
+});
+
+api_kind!(MutatingAdmissionPolicyBinding, rk_api_admissionregistration::MutatingAdmissionPolicyBindingList, MUTATINGADMISSIONPOLICYBINDINGS {
+    defaults!(rk_api_admissionregistration::defaults::apply_defaults_mutating_admission_policy_binding);
+    validators!(admission_config::mapb, admission_config::mapb_update);
+    default_table!();
+    spec_eq!();
+
+    fn admission_param(&self) -> Option<AdmissionParamObject<'_>> {
+        Some(AdmissionParamObject::MutatingBinding(self))
     }
 });
 

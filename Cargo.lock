@@ -2563,6 +2563,7 @@ dependencies = [
  "prost 0.13.5",
  "ring",
  "rk-admission",
+ "rk-api-admissionregistration",
  "rk-api-certificates",
  "rk-api-coordination",
  "rk-api-core",

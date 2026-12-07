@@ -7,10 +7,13 @@
 //! `matchResources` (`resourceRules` + `resourceNames`,
 //! `excludeResourceRules`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rk_api_admissionregistration::{MatchResources, NamedRuleWithOperations, RuleWithOperations};
 use rk_api_meta::LabelSelector;
+use rk_api_meta::validation::{
+    BadValue, ErrorList, FieldError, FieldPath, validate_label_selector,
+};
 use rk_client_api::Identity;
 use serde_json::Value;
 
@@ -357,6 +360,255 @@ pub fn match_resources_version(
         .iter()
         .any(|r| named_rule_version(r, policy, inp.req).is_some());
     Ok(included.filter(|_| !excluded))
+}
+
+/// Upstream `supportedOperations` (`validation.go`).
+const SUPPORTED_OPERATIONS: &[&str] = &["CREATE", "UPDATE", "DELETE", "CONNECT", "*"];
+/// Upstream `supportedScopes` (`validation.go`).
+const SUPPORTED_SCOPES: &[&str] = &["Cluster", "Namespaced", "*"];
+/// Upstream `supportedMatchPolicies` (`validation.go`).
+const SUPPORTED_MATCH_POLICIES: &[&str] = &["Exact", "Equivalent"];
+
+/// Validates a single `RuleWithOperations` matching upstream
+/// `pkg/apis/admissionregistration/validation/validation.go:validateRuleWithOperations`.
+pub fn validate_rule_with_operations(
+    rwo: &RuleWithOperations,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let ops_path = path.child("operations");
+    if rwo.operations.is_empty() {
+        errs.push(FieldError::required(&ops_path, ""));
+    } else {
+        if rwo.operations.len() > 1 && rwo.operations.iter().any(|o| o == "*") {
+            errs.push(FieldError::invalid(
+                &ops_path,
+                BadValue::string_list(Some(&rwo.operations)),
+                "if '*' is present, must not specify other operations",
+            ));
+        }
+        for (i, op) in rwo.operations.iter().enumerate() {
+            if !SUPPORTED_OPERATIONS.contains(&op.as_str()) {
+                errs.push(FieldError::not_supported(
+                    &ops_path.index(i),
+                    op.as_str(),
+                    SUPPORTED_OPERATIONS,
+                ));
+            }
+        }
+    }
+
+    let r = &rwo.rule;
+    let groups_path = path.child("apiGroups");
+    if r.api_groups.is_empty() {
+        errs.push(FieldError::required(&groups_path, ""));
+    } else if r.api_groups.len() > 1 && r.api_groups.iter().any(|g| g == "*") {
+        errs.push(FieldError::invalid(
+            &groups_path,
+            BadValue::string_list(Some(&r.api_groups)),
+            "if '*' is present, must not specify other API groups",
+        ));
+    }
+
+    let versions_path = path.child("apiVersions");
+    if r.api_versions.is_empty() {
+        errs.push(FieldError::required(&versions_path, ""));
+    } else {
+        if r.api_versions.len() > 1 && r.api_versions.iter().any(|v| v == "*") {
+            errs.push(FieldError::invalid(
+                &versions_path,
+                BadValue::string_list(Some(&r.api_versions)),
+                "if '*' is present, must not specify other API versions",
+            ));
+        }
+        for (i, v) in r.api_versions.iter().enumerate() {
+            if v.is_empty() {
+                errs.push(FieldError::required(&versions_path.index(i), ""));
+            }
+        }
+    }
+
+    validate_rule_resources(&r.resources, &path.child("resources"), errs);
+
+    if let Some(scope) = r.scope.as_deref() {
+        if !SUPPORTED_SCOPES.contains(&scope) {
+            errs.push(FieldError::not_supported(
+                &path.child("scope"),
+                scope,
+                SUPPORTED_SCOPES,
+            ));
+        }
+    }
+}
+
+/// Validates `Rule.resources` matching upstream `validateResources` (wildcard
+/// and subresource syntax + wildcard combination exclusivity).
+fn validate_rule_resources(resources: &[String], path: &FieldPath, errs: &mut ErrorList) {
+    if resources.is_empty() {
+        errs.push(FieldError::required(path, ""));
+        return;
+    }
+    let mut resources_with_wildcard_sub: BTreeSet<&str> = BTreeSet::new();
+    let mut subresources_with_wildcard_res: BTreeSet<&str> = BTreeSet::new();
+    let mut has_star_star = false;
+    let mut star_count = 0usize;
+    let mut has_non_sub_other = false;
+
+    for (i, raw) in resources.iter().enumerate() {
+        let Some((res, sub)) = parse_and_validate_resource(raw, &path.index(i), errs) else {
+            continue;
+        };
+        match (res, sub) {
+            ("*", Some("*")) => has_star_star = true,
+            ("*", None) => star_count += 1,
+            ("*", Some(s)) => {
+                subresources_with_wildcard_res.insert(s);
+            }
+            (r, Some("*")) => {
+                resources_with_wildcard_sub.insert(r);
+            }
+            (_, None) => has_non_sub_other = true,
+            (_, Some(_)) => {}
+        }
+    }
+
+    if has_star_star && resources.len() > 1 {
+        errs.push(FieldError::invalid(
+            path,
+            BadValue::string_list(Some(resources)),
+            "if '*/*' is present, must not specify other resources",
+        ));
+    }
+    if star_count > 0 && (has_non_sub_other || star_count > 1) {
+        errs.push(FieldError::invalid(
+            path,
+            BadValue::string_list(Some(resources)),
+            "if '*' is present, must not specify other resources without subresources",
+        ));
+    }
+    check_resource_wildcard_overlaps(
+        resources,
+        path,
+        &resources_with_wildcard_sub,
+        &subresources_with_wildcard_res,
+        errs,
+    );
+}
+
+fn parse_and_validate_resource<'a>(
+    raw: &'a str,
+    item_path: &FieldPath,
+    errs: &mut ErrorList,
+) -> Option<(&'a str, Option<&'a str>)> {
+    if raw.is_empty() {
+        errs.push(FieldError::required(item_path, ""));
+        return None;
+    }
+    let (res, sub) = match raw.split_once('/') {
+        Some((a, b)) => (a, Some(b)),
+        None => (raw, None),
+    };
+    if res.is_empty() || sub.is_some_and(|s| s.is_empty() || s.contains('/')) {
+        errs.push(FieldError::invalid(
+            item_path,
+            raw,
+            "must specify resource or resource/subresource",
+        ));
+        return None;
+    }
+    if (res.contains('*') && res != "*") || sub.is_some_and(|s| s.contains('*') && s != "*") {
+        errs.push(FieldError::invalid(
+            item_path,
+            raw,
+            "wildcard '*' cannot be combined with other characters",
+        ));
+        return None;
+    }
+    Some((res, sub))
+}
+
+fn check_resource_wildcard_overlaps(
+    resources: &[String],
+    path: &FieldPath,
+    resources_with_wildcard_sub: &BTreeSet<&str>,
+    subresources_with_wildcard_res: &BTreeSet<&str>,
+    errs: &mut ErrorList,
+) {
+    for (i, raw) in resources.iter().enumerate() {
+        let (res, sub) = match raw.split_once('/') {
+            Some((a, b)) => (a, Some(b)),
+            None => (raw.as_str(), None),
+        };
+        if res != "*" && sub != Some("*") && resources_with_wildcard_sub.contains(res) {
+            errs.push(FieldError::invalid(
+                &path.index(i),
+                raw.as_str(),
+                format!("if '{res}/*' is present, must not specify '{raw}'"),
+            ));
+        }
+        if res != "*" {
+            if let Some(s) = sub.filter(|&s| s != "*" && subresources_with_wildcard_res.contains(s))
+            {
+                errs.push(FieldError::invalid(
+                    &path.index(i),
+                    raw.as_str(),
+                    format!("if '*/{s}' is present, must not specify '{raw}'"),
+                ));
+            }
+        }
+    }
+}
+
+/// Validates a `NamedRuleWithOperations`.
+pub fn validate_named_rule_with_operations(
+    nr: &NamedRuleWithOperations,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    validate_rule_with_operations(&nr.rule_with_operations, path, errs);
+    let names_path = path.child("resourceNames");
+    for (i, name) in nr.resource_names.iter().enumerate() {
+        if name.is_empty() {
+            errs.push(FieldError::required(&names_path.index(i), ""));
+        }
+    }
+}
+
+/// Validates a policy `matchConstraints` or binding `matchResources`.
+pub fn validate_match_resources(
+    mr: &MatchResources,
+    path: &FieldPath,
+    require_resource_rules: bool,
+    errs: &mut ErrorList,
+) {
+    errs.append(validate_label_selector(
+        mr.namespace_selector.as_deref(),
+        &path.child("namespaceSelector"),
+    ));
+    errs.append(validate_label_selector(
+        mr.object_selector.as_deref(),
+        &path.child("objectSelector"),
+    ));
+    if let Some(mp) = mr.match_policy.as_deref() {
+        if !SUPPORTED_MATCH_POLICIES.contains(&mp) {
+            errs.push(FieldError::not_supported(
+                &path.child("matchPolicy"),
+                mp,
+                SUPPORTED_MATCH_POLICIES,
+            ));
+        }
+    }
+    let rr_path = path.child("resourceRules");
+    if require_resource_rules && mr.resource_rules.is_empty() {
+        errs.push(FieldError::required(&rr_path, ""));
+    }
+    for (i, r) in mr.resource_rules.iter().enumerate() {
+        validate_named_rule_with_operations(r, &rr_path.index(i), errs);
+    }
+    let ex_path = path.child("excludeResourceRules");
+    for (i, r) in mr.exclude_resource_rules.iter().enumerate() {
+        validate_named_rule_with_operations(r, &ex_path.index(i), errs);
+    }
 }
 
 #[cfg(test)]

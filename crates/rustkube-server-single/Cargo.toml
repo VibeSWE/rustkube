@@ -92,7 +92,9 @@ hyper = { version = "1", features = ["client", "http1", "http2"] }
 # The `--features cri` gate test serves a mock CRI v1 runtime (`tonic` server)
 # on a real Unix socket; dev-only, never in a shipped closure.
 prost = "0.13"
+rk-api-admissionregistration.workspace = true
 rk-client-api = { workspace = true, features = ["testutil"] }
+rk-mvcc-cacher.workspace = true
 rk-client-remote.workspace = true
 rk-volume-binding.workspace = true
 # The runtime's real CRI log writer and wire protocol (tested by log-follower
