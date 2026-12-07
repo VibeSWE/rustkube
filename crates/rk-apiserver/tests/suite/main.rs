@@ -139,6 +139,7 @@ mod csr_signer;
 mod discovery_openapi;
 mod dra_r4;
 mod dra_r5;
+mod dra_smp;
 mod dra_taint_rules;
 mod flowcontrol;
 mod http;
