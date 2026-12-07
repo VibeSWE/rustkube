@@ -65,7 +65,7 @@ use rk_store_api::Revision;
 
 use crate::checkpoint::{
     CHECKPOINT_MAGIC, Checkpoint, CheckpointMeta, CheckpointStore, check_checkpoint_format,
-    decode_checkpoint, encode_checkpoint,
+    decode_checkpoint, encode_checkpoint_with_ttls,
 };
 use crate::codec::CodecError;
 use crate::error::{ErrorKind, Result, codec_err, err, io_err};
@@ -184,6 +184,28 @@ pub fn encode_bounded(
     level: i32,
     limits: SnapshotLimits,
 ) -> Result<SnapshotBlob> {
+    encode_bounded_with_ttls(
+        meta,
+        current_rev,
+        compacted_rev,
+        snapshot,
+        None,
+        level,
+        limits,
+    )
+}
+
+/// [`encode_bounded`] preserving live per-key TTL metadata in the inner
+/// checkpoint (`CHECKPOINT_FLAG_TTLS`) when `ttls` is non-empty.
+pub(crate) fn encode_bounded_with_ttls(
+    meta: &HaSnapMeta,
+    current_rev: Revision,
+    compacted_rev: Revision,
+    snapshot: &Snapshot,
+    ttls: Option<&BTreeMap<Bytes, u32>>,
+    level: i32,
+    limits: SnapshotLimits,
+) -> Result<SnapshotBlob> {
     let ck = CheckpointMeta {
         term: meta.term,
         applied_index: meta.index,
@@ -192,7 +214,7 @@ pub fn encode_bounded(
     };
     let mut raw = Vec::with_capacity(64 + snapshot.len() * 64);
     let mut entries = snapshot.iter_prefix(b"").map(|e| &**e);
-    encode_checkpoint(&ck, &mut entries, &mut raw)
+    encode_checkpoint_with_ttls(&ck, &mut entries, ttls, &mut raw)
         .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "encode snapshot", e))?;
     let raw_len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
     if raw_len > limits.max_raw {
@@ -646,6 +668,7 @@ pub struct SnapshotTask {
     pub(crate) current_rev: Revision,
     pub(crate) compacted_rev: Revision,
     pub(crate) snapshot: Arc<Snapshot>,
+    pub(crate) ttls: Option<Arc<BTreeMap<Bytes, u32>>>,
     pub(crate) level: i32,
     pub(crate) keep: Vec<u64>,
     pub(crate) gate: Arc<AtomicU64>,
@@ -693,11 +716,12 @@ impl SnapshotTask {
         if self.meta.index < self.gate.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let blob = encode_bounded(
+        let blob = encode_bounded_with_ttls(
             &self.meta,
             self.current_rev,
             self.compacted_rev,
             &self.snapshot,
+            self.ttls.as_deref(),
             self.level,
             self.limits,
         )?;
@@ -976,7 +1000,7 @@ mod tests {
     use rk_store_api::TxnRequest;
 
     use super::*;
-    use crate::checkpoint::MemCheckpointStore;
+    use crate::checkpoint::{MemCheckpointStore, encode_checkpoint};
 
     fn sample(n: usize) -> MvccCacher {
         let m = MvccCacher::new();

@@ -674,21 +674,26 @@ where
     let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<St>>| {
         let this = this.clone();
         let health = Arc::clone(&component_health);
-        let mut external =
-            new_pipeline(&store, service_alloc, audited_authz, &config.psa_exemptions)
-                .with_auth_apis()
-                .with_token_issuer(Arc::clone(&sa_issuer))
-                .with_flowcontrol(Arc::clone(&apf))
-                .with_webhook_options(rk_apiserver::WebhookOptions {
-                    client_identity: Some(webhook_identity),
-                    ..rk_apiserver::WebhookOptions::default()
-                })
-                .with_crds()
-                .with_dynamic_resources()
-                .with_legacy_core_apis(Arc::new(move || {
-                    let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
-                    health.snapshot(store_fenced)
-                }));
+        let mut external = new_pipeline(
+            &store,
+            service_alloc,
+            audited_authz,
+            &config.psa_exemptions,
+            config.event_ttl,
+        )
+        .with_auth_apis()
+        .with_token_issuer(Arc::clone(&sa_issuer))
+        .with_flowcontrol(Arc::clone(&apf))
+        .with_webhook_options(rk_apiserver::WebhookOptions {
+            client_identity: Some(webhook_identity),
+            ..rk_apiserver::WebhookOptions::default()
+        })
+        .with_crds()
+        .with_dynamic_resources()
+        .with_legacy_core_apis(Arc::new(move || {
+            let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
+            health.snapshot(store_fenced)
+        }));
         // Install the aggregation layer BEFORE the built-in metrics API so
         // `v1beta1.metrics.k8s.io` registers as a local `onstart` APIService
         // that a user APIService (metrics-server) can take over — and hand
@@ -738,6 +743,7 @@ where
         service_alloc,
         AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
         &config.psa_exemptions,
+        config.event_ttl,
     ));
     bootstrap_pipeline.mark_not_ready();
     let bootstrap_loopback =
@@ -2020,21 +2026,26 @@ async fn start_ha_control_plane(
     let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<ServerStore>>| {
         let this = this.clone();
         let health = Arc::clone(&component_health);
-        let mut external =
-            new_pipeline(&store, service_alloc, audited_authz, &config.psa_exemptions)
-                .with_auth_apis()
-                .with_token_issuer(Arc::clone(&sa_issuer))
-                .with_flowcontrol(Arc::clone(&apf))
-                .with_webhook_options(rk_apiserver::WebhookOptions {
-                    client_identity: Some(webhook_identity),
-                    ..rk_apiserver::WebhookOptions::default()
-                })
-                .with_crds()
-                .with_dynamic_resources()
-                .with_legacy_core_apis(Arc::new(move || {
-                    let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
-                    health.snapshot(store_fenced)
-                }));
+        let mut external = new_pipeline(
+            &store,
+            service_alloc,
+            audited_authz,
+            &config.psa_exemptions,
+            config.event_ttl,
+        )
+        .with_auth_apis()
+        .with_token_issuer(Arc::clone(&sa_issuer))
+        .with_flowcontrol(Arc::clone(&apf))
+        .with_webhook_options(rk_apiserver::WebhookOptions {
+            client_identity: Some(webhook_identity),
+            ..rk_apiserver::WebhookOptions::default()
+        })
+        .with_crds()
+        .with_dynamic_resources()
+        .with_legacy_core_apis(Arc::new(move || {
+            let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
+            health.snapshot(store_fenced)
+        }));
         if config.enable_aggregation {
             let mut agg_cfg = pki
                 .aggregation_config()
@@ -2064,6 +2075,7 @@ async fn start_ha_control_plane(
         service_alloc,
         AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
         &config.psa_exemptions,
+        config.event_ttl,
     ));
     bootstrap_pipeline.mark_not_ready();
     let bootstrap_loopback =
@@ -2392,6 +2404,7 @@ async fn prepare_pki_and_storage(
 pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError> {
     let store_dir = config.store_dir();
     let wal_tuning = config.wal;
+    let raft_cfg = RaftConfig::default();
     match config.storage {
         StorageMode::Durable => {
             let wal_dir = store_dir.join("wal");
@@ -2406,7 +2419,7 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
                 WalSync::Fdatasync => SyncChoice::Fixed(SyncMode::BufferedFdatasync),
             };
             wal_cfg.allow_volatile = wal_tuning.allow_volatile;
-            let (store, _report) = RaftStore::open_linux(wal_cfg, ckpt_dir, RaftConfig::default())
+            let (store, _report) = RaftStore::open_linux(wal_cfg, ckpt_dir, raft_cfg)
                 .map_err(|e| err_storage(format!("open durable RaftStore: {e}")))?;
             Ok(store)
         }
@@ -2417,12 +2430,9 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
             };
             let mem_wal =
                 MemStore::new(geo).map_err(|e| err_storage(format!("create MemStore: {e}")))?;
-            let (store, _report) = RaftStore::open(
-                mem_wal,
-                MemCheckpointStore::default(),
-                RaftConfig::default(),
-            )
-            .map_err(|e| err_storage(format!("open ephemeral RaftStore: {e}")))?;
+            let (store, _report) =
+                RaftStore::open(mem_wal, MemCheckpointStore::default(), raft_cfg)
+                    .map_err(|e| err_storage(format!("open ephemeral RaftStore: {e}")))?;
             Ok(store)
         }
     }
@@ -3280,6 +3290,7 @@ fn new_pipeline<S>(
     service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
     authz: impl rk_apiserver::Authorizer + 'static,
     psa: &PodSecurityExemptions,
+    event_ttl: Duration,
 ) -> ApiPipeline<S>
 where
     S: KvStore + Clone,
@@ -3293,6 +3304,7 @@ where
             elide_noop_updates: true,
             admission: Some(AdmissionChain::with_config(admission)),
         })
+        .with_event_ttl(event_ttl)
         .with_service_alloc(service_alloc)
         .with_authorizer(authz)
         // The in-process garbage collector holds `patch` / `update` on RBAC
@@ -3365,6 +3377,7 @@ where
         AuditingAuthorizer::new(KubernetesSliceReconcilerAuthorizer, Arc::clone(audit)),
         // Only ever writes `default/kubernetes` EndpointSlices.
         &PodSecurityExemptions::default(),
+        crate::config::DEFAULT_EVENT_TTL,
     ));
     slice_pipeline.mark_not_ready();
     AuditingLoopback::new(LoopbackClient::new(slice_pipeline), Arc::clone(audit))
@@ -3389,6 +3402,7 @@ where
         AuditingAuthorizer::new(DefaultServiceCidrReconcilerAuthorizer, Arc::clone(audit)),
         // Only ever writes the cluster-scoped `kubernetes` ServiceCIDR.
         &PodSecurityExemptions::default(),
+        crate::config::DEFAULT_EVENT_TTL,
     ));
     cidr_pipeline.mark_not_ready();
     AuditingLoopback::new(LoopbackClient::new(cidr_pipeline), Arc::clone(audit))
@@ -3413,6 +3427,7 @@ where
         service_alloc,
         AuditingAuthorizer::new(KubernetesServiceEndpointsAuthorizer, Arc::clone(audit)),
         &PodSecurityExemptions::default(),
+        crate::config::DEFAULT_EVENT_TTL,
     ));
     pipeline.mark_not_ready();
     AuditingLoopback::new(LoopbackClient::new(pipeline), Arc::clone(audit))

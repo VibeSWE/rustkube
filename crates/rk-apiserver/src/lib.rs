@@ -118,9 +118,10 @@ pub use node_proxy::{
 };
 pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
-    ApiPipeline, Clock, CommitObserver, CreatePreconditions, DeleteOutcome, ListParams,
-    PipelineConfig, Readiness, STORAGE_VERSION_MIGRATOR_USER, StorageCommit, SystemClock,
-    UpdateMode, WriteOpts, with_create_preconditions,
+    ApiPipeline, Clock, CommitObserver, CreatePreconditions, DEFAULT_EVENT_TTL,
+    DEFAULT_EVENT_TTL_SECS, DeleteOutcome, ListParams, PipelineConfig, Readiness,
+    STORAGE_VERSION_MIGRATOR_USER, StorageCommit, SystemClock, UpdateMode, WriteOpts,
+    with_create_preconditions,
 };
 pub use registry::{ResourceDef, ResourceId};
 pub use rest::{

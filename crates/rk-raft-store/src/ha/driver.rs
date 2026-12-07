@@ -115,9 +115,11 @@ pub struct HaDriver<T: RaftTransport, K: RaftClock> {
 
 impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
     /// Wraps an opened replica; ticks every `tick_ms` of `clock`.
-    pub fn new(replica: Replica, transport: T, clock: K, tick_ms: u64) -> Self {
+    pub fn new(mut replica: Replica, transport: T, clock: K, tick_ms: u64) -> Self {
+        let now = clock.now_ms();
+        replica.set_now_ms(now);
         let tick_ms = tick_ms.max(1);
-        let next_tick = clock.now_ms() + tick_ms;
+        let next_tick = now + tick_ms;
         HaDriver {
             replica,
             transport,
@@ -180,6 +182,7 @@ impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
     /// Runs due ticks, advances the replica, sends its messages; returns the rest.
     pub fn poll(&mut self, ckpts: &mut dyn CheckpointStore) -> DriverOutput {
         let now = self.clock.now_ms();
+        self.replica.set_now_ms(now);
         if now >= self.next_tick {
             let behind = (now - self.next_tick) / self.tick_ms + 1;
             // After a long stall, fire a bounded burst instead of hundreds of ticks.

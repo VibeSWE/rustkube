@@ -179,6 +179,41 @@ class GoldenFixtureTest(unittest.TestCase):
         with self.assertRaisesRegex(fi.FormatError, "checkpoint CRC mismatch"):
             fi.inspect_store(self.store)
 
+    def test_flags_one_missing_ttl_table_is_rejected_and_valid_accepted(self) -> None:
+        import struct
+
+        ck = next((self.store / "ckpt").glob("*.chk"))
+        original = ck.read_bytes()
+
+        # Setting flags=1 without a TTL table and resealing CRC must fail closed.
+        fi.rewrite_checkpoint_header(ck, flags=1)
+        with self.assertRaisesRegex(fi.FormatError, "TTL"):
+            fi.inspect_store(self.store)
+
+        # Appending a valid TTL table (1 record: entry index 0, ttl 60s) with flags=1
+        # and resealing CRC must be accepted.
+        body = bytearray(original[:-4])
+        struct.pack_into("<H", body, 6, 1)
+        body += struct.pack("<QQI", 1, 0, 60)
+        valid_flags1 = bytes(body) + struct.pack("<I", fi.crc32c(bytes(body)))
+        ck.write_bytes(valid_flags1)
+        rep = fi.inspect_store(self.store)
+        self.assertEqual([c.flags for c in rep.checkpoints], [1])
+
+        # Trailing byte after a valid TTL table must be rejected.
+        bad_trail = bytes(body) + b"\x00"
+        ck.write_bytes(bad_trail + struct.pack("<I", fi.crc32c(bad_trail)))
+        with self.assertRaisesRegex(fi.FormatError, "trailing"):
+            fi.inspect_store(self.store)
+
+        # Zero TTL duration in a TTL record must be rejected.
+        bad_zero = bytearray(original[:-4])
+        struct.pack_into("<H", bad_zero, 6, 1)
+        bad_zero += struct.pack("<QQI", 1, 0, 0)
+        ck.write_bytes(bytes(bad_zero) + struct.pack("<I", fi.crc32c(bytes(bad_zero))))
+        with self.assertRaisesRegex(fi.FormatError, "TTL"):
+            fi.inspect_store(self.store)
+
     def test_torn_frame_in_the_live_tail_is_rejected(self) -> None:
         rep = fi.inspect_store(self.store)
         newest = max(rep.segments, key=lambda s: s.epoch)
