@@ -110,6 +110,20 @@ pub struct Item {
     pub mandatory: bool,
 }
 
+/// One `ClusterTrustBundle` converted from `certificates.k8s.io/v1beta1` to
+/// `certificates.k8s.io/v1` during import planning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvertedClusterTrustBundle {
+    /// The source key (`/registry/clustertrustbundles/<name>`).
+    pub key: String,
+    /// `metadata.name`.
+    pub name: String,
+    /// `spec.signerName` (empty when the bundle is not tied to a signer).
+    pub signer_name: String,
+    /// Source storage version (`certificates.k8s.io/v1beta1`).
+    pub from_version: String,
+}
+
 /// What the planner did, per category.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
@@ -129,6 +143,9 @@ pub struct Report {
     pub passthrough: u64,
     /// JSON values transcoded to the storage protobuf.
     pub transcoded: u64,
+    /// `ClusterTrustBundle`s converted from `certificates.k8s.io/v1beta1` to
+    /// `certificates.k8s.io/v1`.
+    pub converted_cluster_trust_bundles: Vec<ConvertedClusterTrustBundle>,
     /// Not portable (with reasons).
     pub skipped: Vec<Item>,
     /// Not importable faithfully (with reasons).
@@ -244,6 +261,7 @@ struct Decoded {
     value: Vec<u8>,
     meta: ObjectMeta,
     transcoded: bool,
+    converted_ctb: Option<super::ctb::ConvertedBundle>,
 }
 
 fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
@@ -258,6 +276,7 @@ fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
                 value: raw.to_vec(),
                 meta,
                 transcoded: false,
+                converted_ctb: None,
             },
         ));
     }
@@ -298,6 +317,7 @@ fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
             value: out,
             meta,
             transcoded: true,
+            converted_ctb: None,
         },
     ))
 }
@@ -349,7 +369,15 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         },
         ResourceId::PriorityClasses => go!(PriorityClass),
         ResourceId::CertificateSigningRequests => go!(CertificateSigningRequest),
-        ResourceId::ClusterTrustBundles => go!(ClusterTrustBundle),
+        ResourceId::ClusterTrustBundles => match super::ctb::v1beta1_as_v1_storage(raw)? {
+            Some((v1, value, info)) => Ok(Decoded {
+                value,
+                meta: v1.metadata,
+                transcoded: true,
+                converted_ctb: Some(info),
+            }),
+            None => go!(ClusterTrustBundle),
+        },
         ResourceId::PodCertificateRequests => go!(PodCertificateRequest),
         ResourceId::Jobs => go!(Job),
         ResourceId::StorageClasses => go!(StorageClass),
@@ -509,6 +537,16 @@ impl Planner {
         check_meta(&d.meta, ns, name)?;
         if def.id == ResourceId::Services {
             self.reserve(&d.value, c, m)?;
+        }
+        if let Some(info) = d.converted_ctb {
+            self.report
+                .converted_cluster_trust_bundles
+                .push(ConvertedClusterTrustBundle {
+                    key: key.to_owned(),
+                    name: info.name,
+                    signer_name: info.signer_name,
+                    from_version: info.from_version,
+                });
         }
         self.note_value(d.transcoded);
         self.entries.push(entry(kv.key.clone(), d.value, c, m, v));
@@ -766,6 +804,9 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
     seed_markers(&mut p, head);
     p.entries.sort_by(|a, b| a.key.cmp(&b.key));
     p.entries.dedup_by(|a, b| a.key == b.key);
+    p.report
+        .converted_cluster_trust_bundles
+        .sort_by(|a, b| a.key.cmp(&b.key));
     p.report.skipped.sort_by(|a, b| a.key.cmp(&b.key));
     p.report.rejects.sort_by(|a, b| a.key.cmp(&b.key));
     let compacted = if src.compacted_rev == 0 {

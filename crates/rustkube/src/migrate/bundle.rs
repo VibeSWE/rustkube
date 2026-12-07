@@ -108,6 +108,12 @@ fn builtin(api_version: &str, kind: &str) -> Option<&'static ResourceDef> {
     {
         return Some(&registry::HORIZONTALPODAUTOSCALERS);
     }
+    // Upstream v1.37 stores ClusterTrustBundle as `certificates.k8s.io/v1beta1`;
+    // the planner converts it to the served `certificates.k8s.io/v1`.
+    if api_version == super::ctb::API_VERSION_V1BETA1 && kind == registry::CLUSTERTRUSTBUNDLES.kind
+    {
+        return Some(&registry::CLUSTERTRUSTBUNDLES);
+    }
     registry::ALL
         .iter()
         .copied()

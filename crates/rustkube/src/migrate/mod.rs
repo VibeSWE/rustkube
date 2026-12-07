@@ -30,6 +30,7 @@ use crate::{help, usage_or_json, wants_json};
 
 pub mod bolt;
 pub mod bundle;
+pub mod ctb;
 pub mod dra;
 pub mod hpa;
 pub mod plan;
@@ -352,6 +353,17 @@ fn items_json(items: &[plan::Item], include_mandatory: bool) -> String {
     }))
 }
 
+fn converted_ctbs_json(items: &[plan::ConvertedClusterTrustBundle]) -> String {
+    json::array(items.iter().map(|c| {
+        Obj::new()
+            .str("key", &c.key)
+            .str("name", &c.name)
+            .str("signer_name", &c.signer_name)
+            .str("from_version", &c.from_version)
+            .finish()
+    }))
+}
+
 fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error>) -> String {
     let r = &o.plan.report;
     let mut res = Obj::new();
@@ -420,6 +432,10 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
             "notes",
             &json::array(o.notes.iter().map(|c| json::string(c))),
         )
+        .raw(
+            "converted_cluster_trust_bundles",
+            &converted_ctbs_json(&r.converted_cluster_trust_bundles),
+        )
         .raw("skipped_keys", &items_json(&r.skipped, false))
         .raw("rejects", &items_json(&r.rejects, true))
         .finish()
@@ -430,6 +446,29 @@ struct OutputCtx<'a> {
     data_dir: &'a Path,
     as_json: bool,
     precheck: bool,
+}
+
+fn write_converted_ctbs(
+    out: &mut dyn Write,
+    converted: &[plan::ConvertedClusterTrustBundle],
+) -> std::io::Result<()> {
+    write!(
+        out,
+        "      {} converted from {}: ",
+        converted.len(),
+        ctb::API_VERSION_V1BETA1,
+    )?;
+    for (idx, c) in converted.iter().enumerate() {
+        if idx > 0 {
+            write!(out, ", ")?;
+        }
+        if c.signer_name.is_empty() {
+            write!(out, "{} (signerName=<none>)", c.name)?;
+        } else {
+            write!(out, "{} (signerName={})", c.name, c.signer_name)?;
+        }
+    }
+    writeln!(out)
 }
 
 fn print_outcome(
@@ -487,6 +526,11 @@ fn print_outcome(
         writeln!(out, "  per-kind counts:")?;
         for (res, count) in &r.resources {
             writeln!(out, "    {res}: {count}")?;
+            if res == "clustertrustbundles.certificates.k8s.io"
+                && !r.converted_cluster_trust_bundles.is_empty()
+            {
+                write_converted_ctbs(out, &r.converted_cluster_trust_bundles)?;
+            }
         }
     }
     writeln!(

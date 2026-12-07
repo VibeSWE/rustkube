@@ -1661,3 +1661,573 @@ fn crd_in_resource_k8s_io_group_imports_from_etcd_kine_and_bundle() {
         assert_eq!(got["metadata"]["uid"], cr_uid, "{label}: {got}");
     }
 }
+
+// ---------------------------------------------------------------- ClusterTrustBundle v1beta1
+
+const CTB_SERVING_PB: &[u8] =
+    include_bytes!("../fixtures/ctb_v1beta1/ctb_apiserver_serving_v1beta1.pb");
+const CTB_SERVING_JSON: &[u8] =
+    include_bytes!("../fixtures/ctb_v1beta1/ctb_apiserver_serving_v1beta1.json");
+const CTB_USER_PB: &[u8] = include_bytes!("../fixtures/ctb_v1beta1/ctb_user_nosigner_v1beta1.pb");
+const CTB_USER_JSON: &[u8] =
+    include_bytes!("../fixtures/ctb_v1beta1/ctb_user_nosigner_v1beta1.json");
+const PCR_V1BETA1_PB: &[u8] = include_bytes!("../fixtures/ctb_v1beta1/pcr_v1beta1.pb");
+const PCR_V1BETA1_JSON: &[u8] = include_bytes!("../fixtures/ctb_v1beta1/pcr_v1beta1.json");
+const SVM_V1BETA1_PB: &[u8] = include_bytes!("../fixtures/ctb_v1beta1/svm_v1beta1.pb");
+const SVM_V1BETA1_JSON: &[u8] = include_bytes!("../fixtures/ctb_v1beta1/svm_v1beta1.json");
+
+fn pb_len_field(tag: u32, payload: &[u8], out: &mut Vec<u8>) {
+    pb_varint(u64::from((tag << 3) | 2), out);
+    pb_varint(payload.len() as u64, out);
+    out.extend_from_slice(payload);
+}
+
+fn wrap_k8s_unknown(api_version: &str, kind: &str, raw: &[u8]) -> Vec<u8> {
+    let mut tm = Vec::new();
+    if !api_version.is_empty() {
+        pb_len_field(1, api_version.as_bytes(), &mut tm);
+    }
+    if !kind.is_empty() {
+        pb_len_field(2, kind.as_bytes(), &mut tm);
+    }
+    let mut out = b"k8s\0".to_vec();
+    pb_len_field(1, &tm, &mut out);
+    pb_len_field(2, raw, &mut out);
+    out
+}
+
+/// Stock K3s / upstream v1.37 `ClusterTrustBundle` stored as
+/// `certificates.k8s.io/v1beta1` (upstream-generated protobuf envelope in etcd
+/// and JSON in Kine, plus JSON bundle) alongside ordinary bootstrap keys must
+/// import via `rustkube migrate import-snapshot` and be served by the shipped
+/// `rustkube-server-single` at `/apis/certificates.k8s.io/v1/clustertrustbundles/<name>`
+/// with byte-identical `signerName` and `trustBundle` and preserved metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctb_v1beta1_etcd_protobuf_and_kine_json_import_and_serve_v1() {
+    use rk_client_api::RequestContext;
+    use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
+    use rustkube_server_single::{ServerConfig, SingleNodeServer};
+
+    let root = test_dir("import-ctb-v1beta1-serve");
+    let serving_doc: Value = serde_json::from_slice(CTB_SERVING_JSON).unwrap();
+    let user_doc: Value = serde_json::from_slice(CTB_USER_JSON).unwrap();
+
+    let serving_name = serving_doc["metadata"]["name"].as_str().unwrap();
+    let serving_uid = serving_doc["metadata"]["uid"].as_str().unwrap();
+    let serving_signer = serving_doc["spec"]["signerName"].as_str().unwrap();
+    let serving_pem = serving_doc["spec"]["trustBundle"].as_str().unwrap();
+    let user_name = user_doc["metadata"]["name"].as_str().unwrap();
+    let user_uid = user_doc["metadata"]["uid"].as_str().unwrap();
+    let user_pem = user_doc["spec"]["trustBundle"].as_str().unwrap();
+
+    let serving_key = format!("/registry/clustertrustbundles/{serving_name}");
+    let user_key = format!("/registry/clustertrustbundles/{user_name}");
+
+    let base_history = |serving_val: Vec<u8>, user_val: Vec<u8>| -> Vec<Ev> {
+        vec![
+            put(
+                2,
+                "/registry/namespaces/demo",
+                serde_json::to_vec(&json!({
+                    "apiVersion": "v1",
+                    "kind": "Namespace",
+                    "metadata": {
+                        "name": "demo",
+                        "uid": "a0000000-0000-4000-8000-000000000004",
+                        "creationTimestamp": "2026-01-02T03:04:05Z"
+                    },
+                    "spec": {"finalizers": ["kubernetes"]},
+                    "status": {"phase": "Active"}
+                }))
+                .unwrap(),
+            ),
+            put(
+                3,
+                "/registry/configmaps/default/plain",
+                serde_json::to_vec(&json!({
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {
+                        "name": "plain",
+                        "namespace": "default",
+                        "uid": "a0000000-0000-4000-8000-000000000006",
+                        "creationTimestamp": "2026-01-02T03:04:05Z"
+                    },
+                    "data": {"k": "v"}
+                }))
+                .unwrap(),
+            ),
+            put(4, "/bootstrap/0123abcd", b"k3s-bootstrap".to_vec()),
+            put(5, &serving_key, serving_val),
+            put(6, &user_key, user_val),
+            put(
+                7,
+                "/registry/services/specs/default/kubernetes",
+                b"{}".to_vec(),
+            ),
+            put(8, "/registry/ranges/serviceips", b"{}".to_vec()),
+            Ev {
+                rev: 9,
+                key: "/registry/events/demo/ev1".to_owned(),
+                op: Op::Put(b"{}".to_vec()),
+                lease: 7,
+            },
+        ]
+    };
+
+    let etcd_snap = write_fixture(
+        &root,
+        "ctb-etcd.db",
+        &etcd_snapshot(&base_history(CTB_SERVING_PB.to_vec(), CTB_USER_PB.to_vec())),
+    );
+    let kine_snap = write_fixture(
+        &root,
+        "ctb-kine.db",
+        &sqlite_db(&kine_rows(&base_history(
+            CTB_SERVING_JSON.to_vec(),
+            CTB_USER_JSON.to_vec(),
+        ))),
+    );
+
+    for (label, snap) in [("etcd-protobuf", &etcd_snap), ("kine-json", &kine_snap)] {
+        let dd = root.join(format!("dd-{label}"));
+        let (code, v, err) = import(&[s(snap), "--data-dir", s(&dd)]);
+        assert_eq!(code, 0, "{label}: import failed: {v}\n{err}");
+        assert_eq!(v["rejected"], 0, "{label}: {v}");
+        assert_eq!(
+            v["resources"]["clustertrustbundles.certificates.k8s.io"], 2,
+            "{label}: {v}"
+        );
+
+        let server = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(dd)))
+            .await
+            .unwrap_or_else(|e| panic!("{label}: SingleNodeServer::start failed: {e}"));
+        let cfg = RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+            .unwrap()
+            .with_wire_format(WirePreference::JsonOnly);
+        let admin = RemoteClient::from_config(cfg).unwrap();
+        let ctx = RequestContext::default();
+
+        // 1. Shipped-server discovery check for certificates.k8s.io/v1.
+        let (_fmt, disc_bytes) = admin
+            .get_path(&ctx, "/apis/certificates.k8s.io/v1")
+            .await
+            .unwrap_or_else(|e| panic!("{label}: discovery GET failed: {e}"));
+        let disc: Value = serde_json::from_slice(&disc_bytes).unwrap();
+        let has_ctb = disc["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "clustertrustbundles" && r["kind"] == "ClusterTrustBundle");
+        assert!(
+            has_ctb,
+            "{label}: discovery missing clustertrustbundles: {disc}"
+        );
+
+        // 2. Real authenticated client GET of the converted serving bundle.
+        let path = format!("/apis/certificates.k8s.io/v1/clustertrustbundles/{serving_name}");
+        let (_fmt, body) = admin
+            .get_path(&ctx, &path)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: GET {path} failed: {e}"));
+        let got: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            got["apiVersion"], "certificates.k8s.io/v1",
+            "{label}: {got}"
+        );
+        assert_eq!(got["kind"], "ClusterTrustBundle", "{label}: {got}");
+        assert_eq!(got["metadata"]["name"], serving_name, "{label}: {got}");
+        assert_eq!(got["metadata"]["uid"], serving_uid, "{label}: {got}");
+        assert_eq!(
+            got["metadata"]["creationTimestamp"], "2026-01-02T03:04:05Z",
+            "{label}: {got}"
+        );
+        assert_eq!(got["metadata"]["generation"], 1, "{label}: {got}");
+        assert_eq!(
+            got["metadata"]["resourceVersion"],
+            (INITIAL_REVISION + 5).to_string(),
+            "{label}: {got}"
+        );
+        assert_eq!(
+            got["metadata"]["labels"], serving_doc["metadata"]["labels"],
+            "{label}: {got}"
+        );
+        assert_eq!(
+            got["metadata"]["annotations"], serving_doc["metadata"]["annotations"],
+            "{label}: {got}"
+        );
+        assert_eq!(
+            got["metadata"]["ownerReferences"], serving_doc["metadata"]["ownerReferences"],
+            "{label}: {got}"
+        );
+        assert_eq!(
+            got["metadata"]["managedFields"], serving_doc["metadata"]["managedFields"],
+            "{label}: {got}"
+        );
+        assert_eq!(
+            got["spec"]["signerName"].as_str().unwrap().as_bytes(),
+            serving_signer.as_bytes(),
+            "{label}: signerName not byte-identical"
+        );
+        assert_eq!(
+            got["spec"]["trustBundle"].as_str().unwrap().as_bytes(),
+            serving_pem.as_bytes(),
+            "{label}: trustBundle not byte-identical"
+        );
+
+        // 3. Real authenticated client GET of the signer-less user bundle.
+        let user_path = format!("/apis/certificates.k8s.io/v1/clustertrustbundles/{user_name}");
+        let (_fmt, user_body) = admin
+            .get_path(&ctx, &user_path)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: GET {user_path} failed: {e}"));
+        let got_user: Value = serde_json::from_slice(&user_body).unwrap();
+        assert_eq!(
+            got_user["apiVersion"], "certificates.k8s.io/v1",
+            "{label}: {got_user}"
+        );
+        assert_eq!(got_user["metadata"]["uid"], user_uid, "{label}: {got_user}");
+        assert_eq!(
+            got_user["spec"]["signerName"].as_str().unwrap_or(""),
+            "",
+            "{label}: {got_user}"
+        );
+        assert_eq!(
+            got_user["spec"]["trustBundle"].as_str().unwrap().as_bytes(),
+            user_pem.as_bytes(),
+            "{label}: user trustBundle not byte-identical"
+        );
+
+        server.shutdown().await.unwrap();
+    }
+
+    // Also verify JSON bundle import accepts certificates.k8s.io/v1beta1 ClusterTrustBundle.
+    let bundle_path = write_fixture(
+        &root,
+        "ctb-bundle.json",
+        &serde_json::to_vec(&json!({
+            "apiVersion": "v1",
+            "kind": "List",
+            "items": [serving_doc]
+        }))
+        .unwrap(),
+    );
+    let dd_bundle = root.join("dd-bundle");
+    let (code, v, err) = import(&[
+        s(&bundle_path),
+        "--format",
+        "bundle",
+        "--data-dir",
+        s(&dd_bundle),
+    ]);
+    assert_eq!(code, 0, "bundle import failed: {v}\n{err}");
+    assert_eq!(
+        v["resources"]["clustertrustbundles.certificates.k8s.io"], 1,
+        "{v}"
+    );
+}
+
+/// `--precheck` exits 0 when `certificates.k8s.io/v1beta1` ClusterTrustBundles
+/// are present, shows the per-kind ClusterTrustBundle count, and flags the
+/// conversion with count + name + signerName without writing anything.
+#[test]
+fn ctb_v1beta1_precheck_flags_converted_bundles_and_exits_zero() {
+    let root = test_dir("import-ctb-v1beta1-precheck");
+    let serving_doc: Value = serde_json::from_slice(CTB_SERVING_JSON).unwrap();
+    let user_doc: Value = serde_json::from_slice(CTB_USER_JSON).unwrap();
+    let serving_name = serving_doc["metadata"]["name"].as_str().unwrap();
+    let serving_signer = serving_doc["spec"]["signerName"].as_str().unwrap();
+    let user_name = user_doc["metadata"]["name"].as_str().unwrap();
+
+    let cm = configmap_pb("default", "ok-cm", "50000000-0000-4000-8000-000000000001");
+    let single_snap = write_fixture(
+        &root,
+        "single-ctb.db",
+        &etcd_snapshot(&[
+            put(5, "/registry/configmaps/default/ok-cm", cm.clone()),
+            put(
+                6,
+                &format!("/registry/clustertrustbundles/{serving_name}"),
+                CTB_SERVING_PB.to_vec(),
+            ),
+        ]),
+    );
+    let dd_unused = root.join("untouched-precheck");
+    let o = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&single_snap),
+        "--data-dir",
+        s(&dd_unused),
+        "--precheck",
+    ]);
+    assert_eq!(
+        o.code, 0,
+        "precheck with v1beta1 CTB must exit 0:\n{}\n{}",
+        o.stdout, o.stderr
+    );
+    assert!(!dd_unused.exists(), "precheck must not create target dir");
+    for needle in [
+        "precheck (nothing written)",
+        "0 rejected",
+        "per-kind counts:",
+        "clustertrustbundles.certificates.k8s.io: 1",
+        "1 converted from certificates.k8s.io/v1beta1",
+        serving_name,
+        serving_signer,
+    ] {
+        assert!(
+            o.stdout.contains(needle),
+            "precheck output missing `{needle}`:\n{}",
+            o.stdout
+        );
+    }
+    let conv_line = o
+        .stdout
+        .lines()
+        .find(|l| l.contains("converted from certificates.k8s.io/v1beta1"))
+        .unwrap_or_else(|| panic!("missing conversion line in:\n{}", o.stdout));
+    assert!(
+        conv_line.contains("1 converted from certificates.k8s.io/v1beta1")
+            && conv_line.contains(serving_name)
+            && conv_line.contains(serving_signer),
+        "conversion line missing count/name/signerName: {conv_line}"
+    );
+
+    // JSON precheck report also records converted bundles.
+    let (code, j, err) = import(&[s(&single_snap), "--precheck"]);
+    assert_eq!(code, 0, "{j}\n{err}");
+    assert_eq!(j["ok"], true, "{j}");
+    assert_eq!(j["rejected"], 0, "{j}");
+    assert_eq!(j["resources"]["clustertrustbundles.certificates.k8s.io"], 1);
+    let convs = j["converted_cluster_trust_bundles"].as_array().unwrap();
+    assert_eq!(convs.len(), 1, "{j}");
+    assert_eq!(convs[0]["name"], serving_name);
+    assert_eq!(convs[0]["signer_name"], serving_signer);
+    assert_eq!(convs[0]["from_version"], "certificates.k8s.io/v1beta1");
+
+    // Two bundles (one with signerName, one signer-less) without --data-dir.
+    let multi_snap = write_fixture(
+        &root,
+        "multi-ctb.db",
+        &etcd_snapshot(&[
+            put(5, "/registry/configmaps/default/ok-cm", cm),
+            put(
+                6,
+                &format!("/registry/clustertrustbundles/{serving_name}"),
+                CTB_SERVING_PB.to_vec(),
+            ),
+            put(
+                7,
+                &format!("/registry/clustertrustbundles/{user_name}"),
+                CTB_USER_PB.to_vec(),
+            ),
+        ]),
+    );
+    let o2 = cli(&["migrate", "import-snapshot", s(&multi_snap), "--precheck"]);
+    assert_eq!(o2.code, 0, "{}\n{}", o2.stdout, o2.stderr);
+    assert!(
+        o2.stdout
+            .contains("clustertrustbundles.certificates.k8s.io: 2"),
+        "{}",
+        o2.stdout
+    );
+    let conv_line2 = o2
+        .stdout
+        .lines()
+        .find(|l| l.contains("2 converted from certificates.k8s.io/v1beta1"))
+        .unwrap_or_else(|| panic!("missing multi conversion line in:\n{}", o2.stdout));
+    assert!(
+        conv_line2.contains(serving_name)
+            && conv_line2.contains(serving_signer)
+            && conv_line2.contains(user_name),
+        "multi conversion line incomplete: {conv_line2}"
+    );
+}
+
+/// Anything in a `certificates.k8s.io/v1beta1` ClusterTrustBundle envelope or
+/// payload that `v1` cannot represent must fail closed (exit 6, nothing
+/// written) instead of being silently dropped.
+#[test]
+fn ctb_v1beta1_unrepresentable_fields_fail_closed() {
+    let root = test_dir("import-ctb-v1beta1-fail-closed");
+    let serving_doc: Value = serde_json::from_slice(CTB_SERVING_JSON).unwrap();
+    let serving_name = serving_doc["metadata"]["name"].as_str().unwrap();
+    let key = format!("/registry/clustertrustbundles/{serving_name}");
+
+    let u = rk_wire::parse_unknown(CTB_SERVING_PB).unwrap();
+
+    // 1. Unknown tag 99 on runtime.Unknown protobuf envelope.
+    let mut bad_env_tag = CTB_SERVING_PB.to_vec();
+    pb_varint((99 << 3) | 0, &mut bad_env_tag);
+    pb_varint(1, &mut bad_env_tag);
+
+    // 2. Non-empty contentEncoding ("gzip") on runtime.Unknown envelope.
+    let mut bad_encoding = CTB_SERVING_PB.to_vec();
+    pb_len_field(3, b"gzip", &mut bad_encoding);
+
+    // 3. Unknown tag 99 on ClusterTrustBundle protobuf body.
+    let mut body_extra_tag = u.raw.to_vec();
+    pb_varint((99 << 3) | 0, &mut body_extra_tag);
+    pb_varint(1, &mut body_extra_tag);
+    let bad_body_tag = wrap_k8s_unknown(
+        "certificates.k8s.io/v1beta1",
+        "ClusterTrustBundle",
+        &body_extra_tag,
+    );
+
+    // 4. Unknown tag 99 inside ClusterTrustBundleSpec (appended as second spec field).
+    let mut extra_spec = Vec::new();
+    pb_len_field(99, b"beta-only-data", &mut extra_spec);
+    let mut body_extra_spec = u.raw.to_vec();
+    pb_len_field(2, &extra_spec, &mut body_extra_spec);
+    let bad_spec_tag = wrap_k8s_unknown(
+        "certificates.k8s.io/v1beta1",
+        "ClusterTrustBundle",
+        &body_extra_spec,
+    );
+
+    // 5. Unknown tag 99 inside ObjectMeta (appended as second metadata field).
+    let mut extra_meta = Vec::new();
+    pb_varint((99 << 3) | 0, &mut extra_meta);
+    pb_varint(7, &mut extra_meta);
+    let mut body_extra_meta = u.raw.to_vec();
+    pb_len_field(1, &extra_meta, &mut body_extra_meta);
+    let bad_meta_tag = wrap_k8s_unknown(
+        "certificates.k8s.io/v1beta1",
+        "ClusterTrustBundle",
+        &body_extra_meta,
+    );
+
+    // 6. Wrong kind inside v1beta1 protobuf envelope.
+    let bad_pb_kind = wrap_k8s_unknown("certificates.k8s.io/v1beta1", "OtherKind", u.raw);
+
+    // 7. Unknown top-level field in JSON v1beta1 ClusterTrustBundle.
+    let mut bad_json_top = serving_doc.clone();
+    bad_json_top["status"] = json!({"phase": "Active"});
+    let bad_json_top_bytes = serde_json::to_vec(&bad_json_top).unwrap();
+
+    // 8. Unknown spec field in JSON v1beta1 ClusterTrustBundle.
+    let mut bad_json_spec = serving_doc.clone();
+    bad_json_spec["spec"]["betaOnlyField"] = json!("must-not-drop");
+    let bad_json_spec_bytes = serde_json::to_vec(&bad_json_spec).unwrap();
+
+    // 9. Wrong kind in JSON v1beta1 ClusterTrustBundle.
+    let mut bad_json_kind = serving_doc;
+    bad_json_kind["kind"] = json!("WrongKind");
+    let bad_json_kind_bytes = serde_json::to_vec(&bad_json_kind).unwrap();
+
+    let cases: [(&str, Vec<u8>, &str); 9] = [
+        ("pb-unknown-env-tag", bad_env_tag, "99"),
+        ("pb-content-encoding", bad_encoding, "contentEncoding"),
+        ("pb-unknown-body-tag", bad_body_tag, "99"),
+        ("pb-unknown-spec-tag", bad_spec_tag, "99"),
+        ("pb-unknown-meta-tag", bad_meta_tag, "99"),
+        ("pb-wrong-kind", bad_pb_kind, "OtherKind"),
+        ("json-unknown-top-field", bad_json_top_bytes, "status"),
+        (
+            "json-unknown-spec-field",
+            bad_json_spec_bytes,
+            "betaOnlyField",
+        ),
+        ("json-wrong-kind", bad_json_kind_bytes, "WrongKind"),
+    ];
+
+    for (label, raw, want_substr) in cases {
+        let snap = write_fixture(
+            &root,
+            &format!("{label}.db"),
+            &etcd_snapshot(&[put(5, &key, raw)]),
+        );
+        let dd = root.join(format!("dd-{label}"));
+        let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd)]);
+        assert_eq!(code, 6, "{label}: expected exit 6, got {v}");
+        assert!(!dd.exists(), "{label}: target dir must remain absent");
+        let reason = v["rejects"][0]["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains(want_substr),
+            "{label}: reject reason should mention `{want_substr}`, got: {reason}"
+        );
+    }
+}
+
+/// Out-of-scope beta/alpha stored forms (`PodCertificateRequest`
+/// `certificates.k8s.io/v1beta1`, `StorageVersionMigration`
+/// `storagemigration.k8s.io/v1beta1` and `v1alpha1`) must continue to fail
+/// closed with exit 6 and a clear actionable message.
+#[test]
+fn pcr_and_svm_beta_still_fail_closed_with_clear_message() {
+    let root = test_dir("import-pcr-svm-beta-reject");
+    let svm_v1alpha1_json = serde_json::to_vec(&json!({
+        "apiVersion": "storagemigration.k8s.io/v1alpha1",
+        "kind": "StorageVersionMigration",
+        "metadata": {
+            "name": "migrate-secrets-alpha",
+            "uid": "c7b00000-0000-4000-8000-000000000005",
+            "creationTimestamp": "2026-01-02T03:04:05Z"
+        },
+        "spec": {
+            "resource": {"group": "", "version": "v1", "resource": "secrets"}
+        }
+    }))
+    .unwrap();
+
+    let cases: [(&str, &str, &[u8], &str, &str); 5] = [
+        (
+            "pcr-v1beta1-pb",
+            "/registry/podcertificaterequests/default/pcr-beta",
+            PCR_V1BETA1_PB,
+            "certificates.k8s.io/v1beta1",
+            "certificates.k8s.io/v1",
+        ),
+        (
+            "pcr-v1beta1-json",
+            "/registry/podcertificaterequests/default/pcr-beta",
+            PCR_V1BETA1_JSON,
+            "certificates.k8s.io/v1beta1",
+            "certificates.k8s.io/v1",
+        ),
+        (
+            "svm-v1beta1-pb",
+            "/registry/storageversionmigrations/migrate-secrets-beta",
+            SVM_V1BETA1_PB,
+            "storagemigration.k8s.io/v1beta1",
+            "storagemigration.k8s.io/v1",
+        ),
+        (
+            "svm-v1beta1-json",
+            "/registry/storageversionmigrations/migrate-secrets-beta",
+            SVM_V1BETA1_JSON,
+            "storagemigration.k8s.io/v1beta1",
+            "storagemigration.k8s.io/v1",
+        ),
+        (
+            "svm-v1alpha1-json",
+            "/registry/storageversionmigrations/migrate-secrets-alpha",
+            &svm_v1alpha1_json,
+            "storagemigration.k8s.io/v1alpha1",
+            "storagemigration.k8s.io/v1",
+        ),
+    ];
+
+    for (label, key, bytes, want_stored, want_expected) in cases {
+        let snap = write_fixture(
+            &root,
+            &format!("{label}.db"),
+            &etcd_snapshot(&[put(5, key, bytes.to_vec())]),
+        );
+        for (mode, extra) in [("precheck", &["--precheck"][..]), ("import", &[][..])] {
+            let dd = root.join(format!("dd-{label}-{mode}"));
+            let mut args = vec![s(&snap), "--data-dir", s(&dd)];
+            args.extend_from_slice(extra);
+            let (code, v, _) = import(&args);
+            assert_eq!(code, 6, "{label}/{mode}: expected exit 6, got {v}");
+            assert!(!dd.exists(), "{label}/{mode}: target dir must stay absent");
+            let reason = v["rejects"][0]["reason"].as_str().unwrap_or("");
+            assert!(
+                reason.contains(want_stored) && reason.contains(want_expected),
+                "{label}/{mode}: expected `{want_stored}` + `{want_expected}` in reason, got: {reason}"
+            );
+        }
+    }
+}
