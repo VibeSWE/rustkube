@@ -651,13 +651,21 @@ impl LeafGuard {
         if let Some(orig) = &self.original {
             let _ = std::fs::write(orig.join("cgroup.procs"), "0");
         }
-        let _ = match &self.dir {
-            Some(dir) => cgroup::kill_all_at(dir),
-            None => cgroup::kill_all(&self.leaf),
+        // Astra R2 #4: never a path-based `cgroup.kill`. Without a pin the
+        // launcher never joined the leaf, so it holds no process of ours:
+        // one plain `rmdir` (refused by the kernel unless empty) is all.
+        let Some(dir) = &self.dir else {
+            let _ = std::fs::remove_dir(&self.leaf);
+            return;
         };
+        let _ = cgroup::kill_all_at(dir);
         for _ in 0..200 {
-            if cgroup::try_remove(&self.leaf).is_ok_and(|r| r != cgroup::Removal::Busy) {
-                return;
+            match cgroup::try_remove_pinned(&self.leaf, dir) {
+                Ok(cgroup::Removal::Busy) => {}
+                Ok(_) => return,
+                // The path no longer names our leaf: never remove anything else.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => return,
+                Err(_) => {}
             }
             wait_readable(None, 5);
         }
@@ -1915,6 +1923,29 @@ pub fn check_container_cgroup2(
     check_cgroup2_mount_flags(flags)
 }
 
+/// A volume is never attached onto a kernel-interface filesystem the
+/// launcher mounted for the container: the **pinned** target fd's `f_type`
+/// must be neither `sysfs` (`SYSFS_MAGIC`) nor `cgroup2`
+/// (`CGROUP2_SUPER_MAGIC`) — directory or single file alike.
+///
+/// # Errors
+/// The target lies on sysfs or cgroup2.
+pub fn check_bind_target_fs(f_type: i64, dst: &Path) -> io::Result<()> {
+    let fs = match f_type {
+        CGROUP2_SUPER_MAGIC => "cgroup2 (/sys/fs/cgroup)",
+        SYSFS_MAGIC => "sysfs (/sys)",
+        _ => return Ok(()),
+    };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "mount destination {} lies on the container's {fs}: volumes never cover \
+             kernel interfaces",
+            dst.display()
+        ),
+    ))
+}
+
 /// `true` if the container destination with normal components `comps` is
 /// `/sys`, `/sys/fs`, or `/sys/fs/cgroup` / below it: a volume there would
 /// cover (or land inside) the container's read-only `cgroup2` view, so it is
@@ -2685,6 +2716,13 @@ fn apply_bind_mounts(
             "open mount target",
             open_mount_target_for(rootfs, &m.container_path, src.is_dir, userns),
         )?;
+        // Astra R2 #3: inspect the ALREADY-PINNED target right before the
+        // attach (no path re-walk, so a swapped symlink cannot redirect it):
+        // never onto sysfs or the `cgroup2` view, incl. a single interface
+        // file such as `/sys/fs/cgroup/cpu.max`.
+        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+        let target_fs = rustix::fs::fstatfs(&target)?.f_type as i64;
+        check_bind_target_fs(target_fs, &m.container_path)?;
         let (fd, mount_id) = match src.tree {
             StagedTree::Plain(tree) => {
                 // `ro` is applied per mount by `harden_volume_tree` (a recursive
@@ -6615,6 +6653,35 @@ mod tests {
             !join.contains("leaf.join("),
             "no path re-resolution:\n{join}"
         );
+        // Astra R2 #3: the pinned target is inspected between open and attach.
+        let open_at = binds.find("open_mount_target_for(").expect("open target");
+        let check_at = binds.find("check_bind_target_fs(").expect("fd fs check");
+        let attach_at = binds.find(".attach(&target").expect("attach");
+        assert!(open_at < check_at && check_at < attach_at);
+        assert!(binds.contains("fstatfs(&target)"));
+        // Astra R2 #4: rollback never kills through the path.
+        let rollback = fn_body(src, "    fn rollback(&self)");
+        let end = rollback.find("\n    }\n").unwrap_or(rollback.len());
+        let rollback = rollback.get(..end).unwrap_or_default();
+        assert!(!rollback.contains("kill_all(&"), "{rollback}");
+        assert!(rollback.contains("cgroup::kill_all_at(dir)"));
+        assert!(rollback.contains("cgroup::try_remove_pinned(&self.leaf, dir)"));
+        assert!(!rollback.contains("cgroup::try_remove(&"), "{rollback}");
+    }
+
+    /// Astra R2 #3: volumes never land on sysfs / cgroup2 (checked on the
+    /// pinned target fd's `f_type`).
+    #[test]
+    fn bind_target_on_kernel_interface_fs_is_refused() {
+        let dst = Path::new("/sys/fs/cgroup/cpu.max");
+        let e = check_bind_target_fs(CGROUP2_SUPER_MAGIC, dst).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("cgroup2"), "{e}");
+        let e = check_bind_target_fs(SYSFS_MAGIC, Path::new("/sys/kernel")).unwrap_err();
+        assert!(e.to_string().contains("sysfs"), "{e}");
+        for ok in [rk_mount::TMPFS_MAGIC, PROC_SUPER_MAGIC, 0x794C_7630, 0xEF53] {
+            check_bind_target_fs(ok, Path::new("/data")).unwrap();
+        }
     }
 
     /// Astra R1 #3: which destinations cover the container's `cgroup2` view,

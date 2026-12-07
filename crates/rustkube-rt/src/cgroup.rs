@@ -483,12 +483,14 @@ pub fn has_controller(controllers: &str, name: &str) -> bool {
     controllers.split_ascii_whitespace().any(|c| c == name)
 }
 
-/// Writes `1` to `<dir>/cgroup.kill` (SIGKILLs every process in the subtree).
+/// Writes `1` to `<dir>/cgroup.kill` (SIGKILLs every process in the subtree)
+/// through [`open_cgroup_dir`] + [`kill_all_at`]: `O_NOFOLLOW`, never
+/// `O_CREAT` (a missing `cgroup.kill` is `NotFound`, nothing is created).
 ///
 /// # Errors
 /// Write failure (e.g. kernel < 5.14 or dir gone).
 pub fn kill_all(dir: &Path) -> io::Result<()> {
-    std::fs::write(dir.join("cgroup.kill"), "1")
+    kill_all_at(&open_cgroup_dir(dir)?)
 }
 
 /// Outcome of [`try_remove`].
@@ -513,6 +515,38 @@ pub fn try_remove(dir: &Path) -> io::Result<Removal> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Removal::Absent),
         Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
             let _ = kill_all(dir);
+            Ok(Removal::Busy)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// [`try_remove`] for a cgroup directory pinned by `dir` ([`open_cgroup_dir`]):
+/// `path` must still name **that** directory (`lstat` vs `fstat` `(dev, ino)`;
+/// a mismatch is `InvalidData` and nothing is removed), and on `EBUSY` the
+/// `cgroup.kill` write goes through the pin ([`kill_all_at`]), never the path.
+///
+/// # Errors
+/// Identity mismatch or unexpected `stat` / `rmdir` failure.
+pub fn try_remove_pinned(path: &Path, dir: &std::fs::File) -> io::Result<Removal> {
+    use rustix::fs::{AtFlags, CWD};
+    let st = match rustix::fs::statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(rustix::io::Errno::NOENT) => return Ok(Removal::Absent),
+        Err(e) => return Err(e.into()),
+    };
+    let pin = rustix::fs::fstat(dir)?;
+    if (st.st_dev, st.st_ino) != (pin.st_dev, pin.st_ino) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cgroup path no longer names the pinned directory",
+        ));
+    }
+    match std::fs::remove_dir(path) {
+        Ok(()) => Ok(Removal::Removed),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Removal::Absent),
+        Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+            let _ = kill_all_at(dir);
             Ok(Removal::Busy)
         }
         Err(e) => Err(e),
@@ -907,6 +941,40 @@ mod tests {
         assert!(open_cgroup_dir(&link).is_err());
         let dir = open_cgroup_dir(&leaf).unwrap();
         join_target_is_descriptor_relative(&dir, &leaf);
+    }
+
+    /// Astra R2 #4: path-based `kill_all` never creates `cgroup.kill`, and
+    /// `try_remove_pinned` only removes the directory it pinned.
+    #[test]
+    fn kill_and_remove_never_create_and_respect_the_pin() {
+        let d = ScratchDir::new("pinrm").unwrap();
+        let leaf = d.path().join("ctr-a");
+        std::fs::create_dir(&leaf).unwrap();
+        assert_eq!(kill_all(&leaf).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!leaf.join("cgroup.kill").exists(), "never O_CREAT");
+        let link = d.path().join("ctr-link");
+        std::os::unix::fs::symlink(&leaf, &link).unwrap();
+        assert!(kill_all(&link).is_err(), "never follows a symlinked dir");
+
+        // The path was swapped for another directory: nothing is removed.
+        let dir = open_cgroup_dir(&leaf).unwrap();
+        let moved = d.path().join("ctr-a.moved");
+        std::fs::rename(&leaf, &moved).unwrap();
+        std::fs::create_dir(&leaf).unwrap();
+        let e = try_remove_pinned(&leaf, &dir).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(leaf.is_dir() && moved.is_dir());
+        // A symlink at the path is never the pinned directory.
+        std::fs::remove_dir(&leaf).unwrap();
+        std::os::unix::fs::symlink(&moved, &leaf).unwrap();
+        assert_eq!(
+            try_remove_pinned(&leaf, &dir).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::remove_file(&leaf).unwrap();
+        // The pinned directory itself: removed, then absent.
+        assert_eq!(try_remove_pinned(&moved, &dir).unwrap(), Removal::Removed);
+        assert_eq!(try_remove_pinned(&moved, &dir).unwrap(), Removal::Absent);
     }
 
     /// `join_procs` / `kill_all_at` write the pinned directory's own files.

@@ -572,6 +572,23 @@ fn check_volume_rejections(
         println!("RK e2e volume_bind_mounts cgroup alias {dst} refused: {err}");
         assert!(err.contains("/sys/fs/cgroup"), "{err}");
     }
+    // Astra R2 #3: a destination on sysfs that is neither `/sys/fs/cgroup`
+    // lexically nor after resolution is still refused on the pinned target's
+    // `f_type` right before the attach.
+    let onsys = ContainerId::new("vsys").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(onsys),
+        pod_uid: Some(pod.clone()),
+        name: "vsys".into(),
+        argv: vec!["/bin/true".into()],
+        rootfs: root.to_string_lossy().into_owned(),
+        mounts: vec![vol_mount(rw_vol, "", "/sys/kernel", false)],
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    let err = c.start_container(onsys).unwrap_err().to_string();
+    println!("RK e2e volume_bind_mounts sysfs target refused: {err}");
+    assert!(err.contains("sysfs"), "{err}");
     // `/proc` / cgroup-view destinations and sources outside --volume-root:
     // refused at create.
     for (src, dst) in [
