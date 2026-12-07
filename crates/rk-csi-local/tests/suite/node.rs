@@ -672,6 +672,7 @@ fn adopted_btrfs_subvolume_records_and_enforces_its_uuid() {
     let (d, fake) = crate::common::fake_btrfs(tmp.path());
     let p = local_path_subvolume(&d, &fake, "pv-a");
     let rec = d.adopt_local_path("pv-a", &p, MIB).unwrap();
+    d.handoff_adopted_volume("pv-a").unwrap();
     let uuid = rec
         .subvol_uuid
         .clone()
@@ -698,6 +699,7 @@ fn adopted_btrfs_subvolume_records_and_enforces_its_uuid() {
             .subvol_uuid
             .is_none()
     );
+    d.handoff_adopted_volume("pv-plain").unwrap();
     staged(&d, &k, "pv-plain");
     // Replaced in place: same (st_dev, st_ino), new UUID.
     fake.replace_subvolume_in_place(&p);
@@ -734,9 +736,14 @@ fn delete(d: &LocalDriver, id: &str) -> Result<(), rk_csi_node::Status> {
 fn legacy_btrfs_record_without_uuid_is_abnormal_never_backfilled_and_refused() {
     for replaced in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
-        let (d, fake) = crate::common::fake_btrfs(tmp.path());
+        let fake = rk_csi_local::testing::FakeBtrfs::new();
+        let mut c = crate::common::portable_config(tmp.path());
+        c.backend = rk_csi_local::BackendSelection::Btrfs;
+        c.adopted_delete_policy = rk_csi_local::AdoptedDeletePolicy::Delete;
+        let d = LocalDriver::open_with_runner(c, std::sync::Arc::new(fake.clone())).unwrap();
         let p = local_path_subvolume(&d, &fake, "pv-b");
-        let rec = d.adopt_local_path("pv-b", &p, MIB).unwrap();
+        let _ = d.adopt_local_path("pv-b", &p, MIB).unwrap();
+        let rec = d.handoff_adopted_volume("pv-b").unwrap();
         assert_ne!(rec.fsid, 0, "statvfs f_fsid of the test filesystem");
         // Staged while the record still carried its UUID.
         let k = tmp.path().join("kubelet");
@@ -832,7 +839,8 @@ fn legacy_btrfs_record_without_provable_identity_is_abnormal_and_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let (d, fake) = crate::common::fake_btrfs(tmp.path());
         let p = local_path_subvolume(&d, &fake, "pv-c");
-        let rec = d.adopt_local_path("pv-c", &p, MIB).unwrap();
+        let _ = d.adopt_local_path("pv-c", &p, MIB).unwrap();
+        let rec = d.handoff_adopted_volume("pv-c").unwrap();
         // Staged while the record still carried its UUID.
         let k = tmp.path().join("kubelet");
         let (staging, target) = staged(&d, &k, "pv-c");
@@ -895,6 +903,10 @@ fn local_path_adoption_verifies_requested_directory_against_existing_record() {
             (
                 rk_csi_local::local_path::CTX_PATH.to_owned(),
                 p.to_string_lossy().into_owned(),
+            ),
+            (
+                rk_csi_local::local_path::CTX_OWNERSHIP_HANDOFF.to_owned(),
+                "true".to_owned(),
             ),
         ])
     };
