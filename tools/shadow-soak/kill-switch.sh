@@ -25,8 +25,12 @@ set -euo pipefail
 
 # THE shared stop rule (shadow_soak.KILL_SWITCH_UNIT_ERE: ANY valid rk-shadow-*
 # unit name, so units an older renderer created are stopped too): a test proves
-# this is byte-identical to the Python stop filter. Node names stay strict.
-unit_re='^rk-shadow-[A-Za-z0-9_.:@-]+\.(service|timer)$'
+# this is byte-identical to the Python stop filter. It includes the backslash:
+# systemd-escape names (rk-shadow-mirror-qa\x20soak.service) are valid units;
+# they are only ever read with `IFS= read -r`, passed as ONE quoted word after
+# `--` and printed with printf %s (never word-split, never backslash-
+# interpreted). Node names stay strict.
+unit_re='^rk-shadow-[A-Za-z0-9_.:@\\-]+\.(service|timer)$'
 node_re='^[a-z0-9][a-z0-9.-]{0,62}$'
 
 die() { echo "kill-switch: $*" >&2; exit 2; }
@@ -129,23 +133,108 @@ def _dir_fd_supported():
             and os.stat in os.supports_dir_fd and os.scandir in os.supports_fd)
 
 
-def _rmtree_at(dfd, dev):
+_FDINFO = "/proc/self/fdinfo/%d"
+_MOUNTINFO = "/proc/self/mountinfo"
+
+
+def _fd_mnt_id(fd):
+    # the kernel's mount id of an OPEN fd (`mnt_id:` in /proc/self/fdinfo):
+    # it differs across a bind mount even on the SAME filesystem (same
+    # st_dev); unreadable = refuse (fail closed), never guessed
+    try:
+        with open(_FDINFO % fd, encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("mnt_id:"):
+                    return int(line.split(":", 1)[1])
+    except (OSError, ValueError):
+        pass
+    raise OSError(errno.EPERM, "cannot read the mount id of an open directory (%s); refusing" % (_FDINFO % fd))
+
+
+def _unoctal(raw):
+    # mountinfo path escapes: \040 space, \011 tab, \012 newline, \134 backslash
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        if raw[i] == 92 and len(raw) >= i + 4 and all(48 <= c <= 55 for c in raw[i + 1:i + 4]):
+            out.append(int(raw[i + 1:i + 4], 8) & 0xFF)
+            i += 4
+        else:
+            out.append(raw[i])
+            i += 1
+    return os.fsdecode(bytes(out))
+
+
+def _mount_points(data):
+    # every mount point (field 5) of a /proc/self/mountinfo document (bytes)
+    points = []
+    for line in data.split(b"\n"):
+        fields = line.split(b" ")
+        if len(fields) >= 5:
+            points.append(_unoctal(fields[4]))
+    return points
+
+
+def _mounts_at_or_below(path):
+    # mount points AT or BELOW the canonical path; unreadable mountinfo = refuse
+    try:
+        with open(_MOUNTINFO, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        raise OSError(errno.EPERM, "cannot read %s (%s); refusing" % (_MOUNTINFO, exc))
+    return [m for m in _mount_points(data) if m == path or m.startswith(path.rstrip("/") + "/")]
+
+
+def _lstat_at(name, dfd):
+    return os.stat(name, dir_fd=dfd, follow_symlinks=False)
+
+
+def _enter_dir(name, dfd, st, dev, mnt):
+    # open child directory `name` of dfd (O_NOFOLLOW) only when it is the very
+    # directory just lstat'ed AND on the target's own mount: same st_dev AND
+    # same mnt_id (a nested bind mount of the same filesystem is refused)
+    if st.st_dev != dev:
+        raise OSError(errno.EXDEV, "refusing to enter another filesystem", name)
+    cfd = _open_dir_nofollow(name, dfd)  # ELOOP if swapped for a symlink since the stat
+    try:
+        cst = os.fstat(cfd)
+        if (cst.st_dev, cst.st_ino) != (st.st_dev, st.st_ino):
+            raise OSError(errno.ESTALE, "directory swapped during purge", name)
+        if _fd_mnt_id(cfd) != mnt:
+            raise OSError(errno.EXDEV, "refusing to enter a mount point / bind mount (mnt_id differs)", name)
+    except BaseException:
+        os.close(cfd)
+        raise
+    return cfd
+
+
+def _scan_at(dfd, dev, mnt):
+    # READ-ONLY pre-walk: proves every directory below dfd is on the target's
+    # own mount BEFORE anything is unlinked (a nested mount = nothing deleted)
+    with os.scandir(dfd) as it:
+        names = [de.name for de in it]
+    for name in names:
+        st = _lstat_at(name, dfd)
+        if stat.S_ISDIR(st.st_mode):
+            cfd = _enter_dir(name, dfd, st, dev, mnt)
+            try:
+                _scan_at(cfd, dev, mnt)
+            finally:
+                os.close(cfd)
+
+
+def _rmtree_at(dfd, dev, mnt):
     # every child of the OPEN directory dfd, by name relative to dfd only
     with os.scandir(dfd) as it:
         names = [de.name for de in it]
     for name in names:
-        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        st = _lstat_at(name, dfd)
         if not stat.S_ISDIR(st.st_mode):
             os.unlink(name, dir_fd=dfd)  # files AND symlinks: a symlink is removed, never followed
             continue
-        if st.st_dev != dev:
-            raise OSError(errno.EXDEV, "refusing to enter another filesystem", name)
-        cfd = _open_dir_nofollow(name, dfd)  # ELOOP if swapped for a symlink since the stat
+        cfd = _enter_dir(name, dfd, st, dev, mnt)
         try:
-            cst = os.fstat(cfd)
-            if (cst.st_dev, cst.st_ino) != (st.st_dev, st.st_ino):
-                raise OSError(errno.ESTALE, "directory swapped during purge", name)
-            _rmtree_at(cfd, dev)
+            _rmtree_at(cfd, dev, mnt)
         finally:
             os.close(cfd)
         os.rmdir(name, dir_fd=dfd)
@@ -192,7 +281,24 @@ def purge_tree_nofollow(canon_home, rel):
         lst = os.fstat(lfd)
         if (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino):
             return 1, "refused: %s swapped during purge" % target
-        _rmtree_at(lfd, lst.st_dev)
+        # mount checks BEFORE anything is unlinked: the target must sit on its
+        # parent's own mount (st_dev AND mnt_id: a bind-mounted target of the
+        # same filesystem is refused), no mount point may lie at/below it
+        # (/proc/self/mountinfo), and every subdirectory must be on that same
+        # mount (read-only pre-walk; re-checked while deleting)
+        if lst.st_dev != os.fstat(fds[-2]).st_dev:
+            return 1, "refused: %s is a mount point (st_dev differs from its parent); nothing deleted" % target
+        mnt = _fd_mnt_id(lfd)
+        if mnt != _fd_mnt_id(fds[-2]):
+            return 1, "refused: %s is a mount point / bind mount (mnt_id differs from its parent); nothing deleted" % target
+        mounted = _mounts_at_or_below(target)
+        if mounted:
+            return 1, "refused: mount point(s) at or below %s: %r; nothing deleted" % (target, mounted[:4])
+        try:
+            _scan_at(lfd, lst.st_dev, mnt)
+        except OSError as exc:
+            return 1, "refused: %s spans another mount (%s); nothing deleted" % (target, exc)
+        _rmtree_at(lfd, lst.st_dev, mnt)
         os.rmdir(leaf, dir_fd=fds[-2])
     except OSError as exc:
         return 1, "purge of %s/%s failed part-way (nothing outside it touched): %s" % (
@@ -240,9 +346,13 @@ if ((list_st != 0)); then
   safe=0
   rc=1
 fi
-while read -r first second _rest; do
-  [[ ${first:-} == "●" || ${first:-} == "*" ]] && first=$second
-  [[ ${first:-} =~ $unit_re ]] && units+=("$first")
+while IFS= read -r line; do
+  # split on blanks only: unit names never contain whitespace (systemd escapes
+  # it as \x20), and `read -r -a` keeps every backslash literally
+  read -r -a words <<< "$line" || true
+  first=${words[0]:-}
+  [[ $first == "●" || $first == "*" ]] && first=${words[1]:-}
+  [[ $first =~ $unit_re ]] && units+=("$first")
 done <<< "$listing"
 
 declare -A seen=()
@@ -253,15 +363,15 @@ for u in "${units[@]}"; do
   stop_st=0
   systemctl --user stop -- "$u" || stop_st=$?
   if ((stop_st != 0 && stop_st != 5)); then  # 5 = unit not loaded: nothing to stop
-    echo "kill-switch: systemctl --user stop ${u} exited ${stop_st}" >&2
+    printf 'kill-switch: systemctl --user stop %s exited %s\n' "$u" "$stop_st" >&2
     safe=0
     rc=1
   fi
   systemctl --user reset-failed -- "$u" 2>/dev/null || true  # best effort: never decides anything
   if confirmed_inactive "$u"; then
-    echo "stopped ${u}"
+    printf 'stopped %s\n' "$u"
   else
-    echo "kill-switch: ${u} is STILL active (or its state is unprovable)" >&2
+    printf 'kill-switch: %s is STILL active (or its state is unprovable)\n' "$u" >&2
     safe=0
     rc=1
   fi

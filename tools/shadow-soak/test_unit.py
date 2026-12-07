@@ -4975,8 +4975,12 @@ class VoterHelpers(Base):
         if inner == ["printenv", "HOME"]:
             return 0, host["home"] + "\n", ""
         if inner == ["ss", "-ltnu"]:
+            # `quorum_gate` (R9): like the shipped HA server, a voter binds its
+            # HTTPS listener only once that many voters run (quorum-backed
+            # encryption-marker check before the bind)
+            quorate = len(self.running_voters()) >= getattr(self, "quorum_gate", 0)
             listen = "".join(f"tcp   LISTEN 0      4096           0.0.0.0:{port}        0.0.0.0:*\n"
-                             for u, port in host["listen"].items() if host["units"].get(u) == "active")
+                             for u, port in host["listen"].items() if host["units"].get(u) == "active" and quorate)
             return host["ss_rc"], host["ss"] + listen, ("ss: cannot open netlink" if host["ss_rc"] else "")
         if inner[:1] == [ss.WATCHDOG_DEFAULT_PYTHON] and inner[3:4] == ["watchdog-arm"]:
             rc = host.get("arm_rc", 0)
@@ -5874,7 +5878,7 @@ class KillSwitchShellTests(unittest.TestCase):
         self.log = os.path.join(self.tmp, "calls.log")
         self.script = self.SCRIPT
         self._exe("systemctl", f"""#!/bin/sh
-echo "systemctl $*" >> "{self.log}"
+printf '%s\\n' "systemctl $*" >> "{self.log}"
 if [ -n "$MANAGER_DOWN" ]; then
   echo "Failed to connect to bus: No medium found" >&2
   exit 1
@@ -5887,7 +5891,7 @@ case "$*" in
       'rk-shadow-mirror.service loaded failed failed mirror' \\
       '● rk-shadow-soak-health.timer loaded active waiting timer' \\
       'containerd.service loaded active running containerd'
-    for u in $EXTRA_UNITS; do echo "$u loaded active running extra"; done
+    for u in $EXTRA_UNITS; do printf '%s loaded active running extra\\n' "$u"; done
     exit 0 ;;
   *show-environment*)
     if [ -n "$SHOWENV_FAIL" ]; then echo "Failed to connect to bus: No medium found" >&2; exit 1; fi
@@ -6910,17 +6914,18 @@ class R8KillSwitchShellExit4Tests(KillSwitchShellTests):
 
 
 class R8VoterStartupVerificationTests(VoterHelpers):
-    """R8 P1 #3: `systemd-run` exit 0 only means the unit was ACCEPTED: each
-    voter must come up (active + API port listening, stable) or every voter
-    started on this and earlier hosts is rolled back and deploy fails."""
+    """R8 P1 #3 (+ R9 #1/#2): `systemd-run` exit 0 only means the unit was
+    ACCEPTED: after ALL voters are launched the whole set must come up
+    (active + API port listening, stable) or every launched voter is rolled
+    back and deploy fails."""
 
     def test_healthy_deploy_proves_every_voter_up(self) -> None:
         rc, doc, err = self.voter_cmd("voter-deploy")
         self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
         ups = {s["name"]: s for s in doc["steps"] if s["name"].endswith(":startup")}
-        self.assertEqual(set(ups), {"node-1:startup", "node-2:startup", "node-3:startup"})
+        self.assertEqual(set(ups), {"node-1:startup", "node-2:startup", "node-3:startup", "voters:startup"})
         self.assertTrue(all(s["ok"] and "listening" in s["detail"] for s in ups.values()), ups)
-        self.assertEqual(len(self.w.slept), 3 * (ss.VOTER_STARTUP_STABLE_POLLS - 1))
+        self.assertEqual(len(self.w.slept), ss.VOTER_STARTUP_STABLE_POLLS - 1, "one whole-set stability window")
 
     def test_voter_exiting_during_init_rolls_back_all_and_fails(self) -> None:
         self.hosts[tuple(REMOTE[2])]["dead.service"] = True  # systemd-run 0, then e.g. missing PKI
@@ -6930,9 +6935,9 @@ class R8VoterStartupVerificationTests(VoterHelpers):
         step = {s["name"]: s for s in doc["steps"]}["node-2:startup"]
         self.assertFalse(step["ok"])
         self.assertIn("exited during startup", step["detail"])
-        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2"])
+        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2", "rk-shadow-node-3"])
         self.assertEqual(self.running_voters(), [])
-        self.assertEqual(len(self.launches()), 2, "node-3 never launched")
+        self.assertEqual(len(self.launches()), 3, "every voter launched before any readiness wait")
 
     def test_voter_dying_after_first_poll_is_caught(self) -> None:
         self.hosts[tuple(REMOTE[3])]["dies_after_poll"] = {"rk-shadow-node-3.service": 1}
@@ -6949,7 +6954,7 @@ class R8VoterStartupVerificationTests(VoterHelpers):
         step = {s["name"]: s for s in doc["steps"]}["node-1:startup"]
         self.assertIn("not proven up", step["detail"])
         self.assertEqual(len(self.w.slept), ss.VOTER_STARTUP_POLLS - 1, "bounded")
-        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1"])
+        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2", "rk-shadow-node-3"])
         self.assertEqual(self.running_voters(), [])
 
     def test_unprovable_state_fails_closed(self) -> None:
@@ -7246,6 +7251,345 @@ class R8LegacyMirrorKillSwitchTests(VoterHelpers):
         bad = {s["name"] for s in doc["steps"] if not s["ok"]}
         self.assertEqual(bad, {"node-2:list-units", "node-2:purge"})
         self.assertTrue(os.path.isdir(d))
+
+
+
+# == Astra R9 blockers ======================================================
+
+
+class R9FreshQuorumDeployTests(VoterHelpers):
+    """R9 #1/#2: an HA voter binds HTTPS only once a quorum runs, so EVERY
+    voter is launched before any readiness wait; the WHOLE set is then
+    verified (all active + listening, stable) and any voter failing at any
+    point rolls back all of them (exit 1, ok=false)."""
+
+    VOTERS = ["rk-shadow-node-1.service", "rk-shadow-node-2.service", "rk-shadow-node-3.service"]
+
+    def voter_launch_idx(self) -> list[int]:
+        return [i for i, (_, a) in enumerate(self.voter_calls)
+                if a[:1] == ["systemd-run"] and f"--unit={ss.WATCHDOG_UNIT}" not in a]
+
+    def test_fresh_three_voter_deploy_succeeds_with_quorum_gated_https(self) -> None:
+        self.quorum_gate = 2
+        rc, doc, err = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(sorted(self.running_voters()), self.VOTERS)
+        self.assertEqual(doc["rolled_back"], [])
+        launches = self.voter_launch_idx()
+        self.assertEqual(len(launches), 3)
+        polls = [i for i, (_, a) in enumerate(self.voter_calls)
+                 if a[:3] == ["systemctl", "--user", "is-active"] and a[-1] in self.VOTERS and i > launches[0]]
+        self.assertTrue(polls)
+        self.assertGreater(min(polls), max(launches), "no readiness wait before every voter is launched")
+        self.assertTrue({s["name"]: s for s in doc["steps"]}["voters:startup"]["ok"])
+
+    def test_per_voter_wait_deadlocks_under_the_quorum_gate(self) -> None:
+        # the pre-R9 shape: wait for voter 1 alone before launching voter 2
+        self.quorum_gate = 2
+        plan = self.plan()
+        n1 = plan.nodes[0]
+        self.hosts[()]["units"][f"{n1.unit}.service"] = "active"
+        self.hosts[()]["listen"][f"{n1.unit}.service"] = plan.api_port
+        ups = ss.verify_voters_started(self.w.env(), plan, [n1])
+        self.assertFalse(ups[-1].ok)
+        self.assertIn("not proven up", ups[0].detail)
+        self.assertEqual(len(self.w.slept), ss.VOTER_STARTUP_POLLS - 1, "bounded")
+
+    def test_voter_dying_after_its_first_poll_rolls_back_every_voter(self) -> None:
+        for gate in (0, 2):
+            with self.subTest(quorum_gate=gate):
+                for h in self.hosts.values():
+                    h["units"].clear()
+                    h["listen"].clear()
+                self.quorum_gate = gate
+                # voter 1 passes its first readiness poll, then fails while 2/3 stabilize
+                self.hosts[()]["dies_after_poll"] = {"rk-shadow-node-1.service": 1}
+                rc, doc, _ = self.voter_cmd("voter-deploy")
+                self.assertEqual(rc, 1)
+                self.assertFalse(doc["ok"])
+                steps = {s["name"]: s for s in doc["steps"]}
+                self.assertFalse(steps["node-1:startup"]["ok"])
+                self.assertIn("exited during startup", steps["node-1:startup"]["detail"])
+                self.assertFalse(steps["voters:startup"]["ok"])
+                self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2", "rk-shadow-node-3"])
+                self.assertEqual(self.running_voters(), [])
+
+    def test_later_voter_dying_after_set_was_up_once_is_caught(self) -> None:
+        # all three up in poll 1, voter 3 gone in poll 2: never ok=true
+        self.hosts[tuple(REMOTE[3])]["dies_after_poll"] = {"rk-shadow-node-3.service": 0}
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2", "rk-shadow-node-3"])
+        self.assertEqual(self.running_voters(), [])
+
+    def test_launch_failure_rolls_back_before_any_readiness_wait(self) -> None:
+        self.hosts[tuple(REMOTE[2])]["fail.service"] = True
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2"])
+        self.assertNotIn("voters:startup", {s["name"] for s in doc["steps"]})
+        self.assertEqual(len(self.voter_launch_idx()), 2, "node-3 never launched after node-2's launch failed")
+        self.assertEqual(self.running_voters(), [])
+
+
+class R9PreflightManagerProbeTests(VoterHelpers):
+    """R9 #3: `is-active` exit 4 + `inactive` is accepted by voter-preflight
+    only while the user manager is PROVEN reachable (show-environment)."""
+
+    def showenv_calls(self) -> list[tuple[str, ...]]:
+        return [p for p, a in self.voter_calls if a == ["systemctl", "--user", "show-environment"]]
+
+    def test_exit4_inactive_with_unreachable_manager_fails_preflight(self) -> None:
+        self.hosts[tuple(REMOTE[2])]["showenv_fail"] = True
+        rc, doc, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual(rc, 1)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(self.failed(doc), {"node-2:unit_not_running"})
+        self.assertIn("user manager unreachable", self.vchecks(doc)["node-2:unit_not_running"]["detail"])
+        self.assertIn(tuple(REMOTE[2]), self.showenv_calls())
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.launches(), [])
+
+    def test_exit4_inactive_with_reachable_manager_passes(self) -> None:
+        rc, doc, err = self.voter_cmd("voter-preflight")
+        self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
+        for n in (1, 2, 3):
+            c = self.vchecks(doc)[f"node-{n}:unit_not_running"]
+            self.assertTrue(c["ok"])
+            self.assertIn("exited 4", c["detail"])
+        self.assertEqual(set(self.showenv_calls()), {(), tuple(REMOTE[2]), tuple(REMOTE[3])})
+
+    def test_exit3_also_needs_the_manager(self) -> None:
+        self.hosts[()]["absent_rc"] = 3
+        self.hosts[()]["showenv_fail"] = True
+        rc, doc, _ = self.voter_cmd("voter-preflight")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.failed(doc), {"node-1:unit_not_running"})
+
+
+ESCAPED_UNIT = r"rk-shadow-mirror-qa\x20soak.service"
+
+
+class R9EscapedUnitNameRuleTests(unittest.TestCase):
+    """R9 #4: systemd-escape names (backslash-xHH escapes) are valid units and are
+    in the stop class of BOTH kill switches; unsafe characters stay out."""
+
+    def bash_matches(self, name: str) -> bool:
+        text = read(os.path.join(HERE, "kill-switch.sh"))
+        line = next(ln for ln in text.splitlines() if ln.startswith("unit_re="))
+        proc = subprocess.run(["bash", "-c", f'{line}\n[[ $1 =~ $unit_re ]]', "x", name], timeout=30)
+        return proc.returncode == 0
+
+    def test_escaped_names_matched_unsafe_refused(self) -> None:
+        for name in (ESCAPED_UNIT, r"rk-shadow-a\x2db.timer", r"rk-shadow-node\x2d1.service"):
+            with self.subTest(name=name):
+                self.assertTrue(ss.KILL_SWITCH_UNIT.match(name))
+                self.assertTrue(self.bash_matches(name))
+        self.assertTrue(ss.MIRROR_STOP_UNIT_NAME.match(ESCAPED_UNIT))
+        for name in ("rk-shadow-a b.service", "rk-shadow-a/b.service", "rk-shadow-a\tb.service",
+                     "rk-shadow-a\x00b.service", "rk-shadow-a\x1bb.service", "rk-shadow-a\nb.service",
+                     "rk-shadow-a$b.service", "rk-shadow-a'b.service", "rk-shadow-a;b.service", "k3s.service"):
+            with self.subTest(name=name):
+                self.assertFalse(ss.KILL_SWITCH_UNIT.match(name))
+                if "\x00" not in name:
+                    self.assertFalse(self.bash_matches(name))
+
+    def test_remote_stop_is_one_quoted_word(self) -> None:
+        node = ss.VoterNode("node-2", tuple(REMOTE[2]), "/home/op", "/home/op/rk-shadow/node-2", {})
+        argv = ss.user_systemctl(node, "stop", ESCAPED_UNIT)
+        self.assertEqual(shlex.split(argv[-1]), ["systemctl", "--user", "stop", "--", ESCAPED_UNIT])
+
+
+class R9EscapedUnitKillSwitchTests(R8LegacyMirrorKillSwitchTests):
+    """R9 #4 (Python kill-switch): the escaped unit is discovered and stopped
+    on every host (re-runs the R8 discovery tests with the escaped name)."""
+
+    LEGACY = ESCAPED_UNIT
+
+    def test_escaped_unit_never_left_running(self) -> None:
+        for prefix in self.hosts:
+            self.hosts[prefix]["units"][ESCAPED_UNIT] = "active"
+        rc, doc, err = self.voter_cmd("kill-switch")
+        self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
+        self.assertEqual([h["units"][ESCAPED_UNIT] for h in self.hosts.values()], ["inactive"] * 3)
+        remote = [a for p, a in self.voter_calls if p == tuple(REMOTE[2]) and a[:3] == ["systemctl", "--user", "stop"]]
+        self.assertIn(["systemctl", "--user", "stop", "--", ESCAPED_UNIT], remote)
+
+
+class R9EscapedUnitWideTeardownTests(R8WideTeardownMatchTests):
+    """R9 #4 (watchdog trip + kill-switch.sh): re-runs the R8 wide-teardown
+    tests with the escaped unit name."""
+
+    LEGACY = ESCAPED_UNIT
+
+
+class R9KillSwitchShellEscapedTests(KillSwitchShellTests):
+    """R9 #4 (kill-switch.sh): an escaped unit is read with `IFS= read -r`,
+    stopped by its EXACT name and reported, never skipped."""
+
+    def test_escaped_unit_stopped_by_exact_name(self) -> None:
+        other = r"rk-shadow-node\x2d9.timer"
+        rc, out, calls = self.run_ks("node-1", EXTRA_UNITS=f"{ESCAPED_UNIT} {other}")
+        self.assertEqual(rc, 0, out)
+        stops = [c.split(" -- ", 1)[1] for c in calls if c.startswith("systemctl --user stop")]
+        self.assertIn(ESCAPED_UNIT, stops)
+        self.assertIn(other, stops)
+        self.assertIn(f"stopped {ESCAPED_UNIT}", out.splitlines())
+        self.assertIn(f"systemctl --user is-active -- {ESCAPED_UNIT}", calls)
+
+    def test_escaped_unit_still_active_fails(self) -> None:
+        rc, out, _ = self.run_ks("node-1", EXTRA_UNITS=ESCAPED_UNIT, STILL_ACTIVE="rk-shadow-node-1.service")
+        self.assertEqual(rc, 1, out)
+
+
+def _userns_mount_ok() -> bool:
+    if not sys.platform.startswith("linux") or shutil.which("unshare") is None or shutil.which("mount") is None:
+        return False
+    try:
+        proc = subprocess.run(["unshare", "-rm", "true"], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+USERNS_MOUNT = _userns_mount_ok()
+
+
+class R9PurgeMountTests(R8PurgeDirFdTests):
+    """R9 #5: the shared remover never deletes through a mount: the target
+    must share its parent's st_dev AND mnt_id (a same-filesystem bind mount
+    has the same st_dev), no mount point may lie at/below it
+    (/proc/self/mountinfo) and every subdirectory must be on the target's
+    own mount (read-only pre-walk BEFORE any unlink). Unreadable mount ids
+    / mountinfo refuse."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.target = os.path.join(self.h, "rk-shadow", "n1")
+        # many files beside the subtrees: whatever order scandir yields, a
+        # remover without the read-only pre-walk unlinks some before it
+        # reaches a nested mount
+        for i in range(16):
+            self._w(os.path.join(self.target, f"f{i:02d}"), "x")
+        for i in range(8):
+            self._w(os.path.join(self.target, "store", f"g{i:02d}"), "x")
+
+    def tree(self) -> list[tuple[str, tuple[str, ...], tuple[str, ...]]]:
+        return [(d, tuple(sorted(ds)), tuple(sorted(fs))) for d, ds, fs in sorted(os.walk(self.target))]
+
+    def patched(self, **over: Any) -> Any:
+        saved = {k: ss._HOST[k] for k in over}
+        ss._HOST.update(over)
+        self.addCleanup(ss._HOST.update, saved)
+
+    def fake_bind(self, path: str) -> None:
+        """`path` reports another mount id (a bind mount of the SAME filesystem: same st_dev)."""
+        orig = ss._HOST["_fd_mnt_id"]
+        st = os.stat(path)
+
+        def mnt_id(fd: int) -> int:
+            fst = os.fstat(fd)
+            return 999_999 if (fst.st_dev, fst.st_ino) == (st.st_dev, st.st_ino) else orig(fd)
+        self.patched(_fd_mnt_id=mnt_id)
+
+    def assert_refused_untouched(self, needle: str) -> None:
+        before = self.tree()
+        rc, detail = ss.purge_tree_nofollow(self.h, ["rk-shadow", "n1"])
+        self.assertEqual(rc, 1, detail)
+        self.assertIn(needle, detail)
+        self.assertEqual(self.tree(), before, "zero files unlinked")
+        self.assert_outside_intact()
+
+    def test_real_mount_ids_read_from_fdinfo(self) -> None:
+        a = os.open(self.h, os.O_RDONLY | os.O_DIRECTORY)
+        b = os.open(self.target, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            self.assertIsInstance(ss._HOST["_fd_mnt_id"](a), int)
+            self.assertEqual(ss._HOST["_fd_mnt_id"](a), ss._HOST["_fd_mnt_id"](b))
+        finally:
+            os.close(a)
+            os.close(b)
+
+    def test_bind_mounted_target_same_st_dev_refused(self) -> None:
+        self.fake_bind(self.target)
+        self.assert_refused_untouched("mnt_id differs from its parent")
+
+    def test_nested_same_fs_bind_mount_refused_before_any_unlink(self) -> None:
+        self.fake_bind(os.path.join(self.target, "store", "sub"))
+        self.assert_refused_untouched("spans another mount")
+
+    def test_mount_point_below_target_in_mountinfo_refused(self) -> None:
+        sub = os.path.join(self.target, "store", "sub").replace(" ", "\\040")
+        mi = self._file("mountinfo", f"22 1 0:21 / / rw - ext4 /dev/root rw\n"
+                                      f"36 22 0:21 /elsewhere {sub} rw,relatime - ext4 /dev/root rw\n")
+        self.patched(_MOUNTINFO=mi)
+        self.assert_refused_untouched("mount point(s) at or below")
+
+    def test_mountinfo_octal_escapes_parsed(self) -> None:
+        pts = ss._HOST["_mount_points"](b"1 0 0:1 / / rw - x y rw\n"
+                                        b"2 1 0:1 / /a\\040b\\011c\\134d\\012e rw - x y rw\n\n")
+        self.assertEqual(pts, ["/", "/a b\tc\\d\ne"])
+
+    def test_unreadable_mount_id_fails_closed(self) -> None:
+        self.patched(_FDINFO=os.path.join(self.tmp, "no-such-fdinfo", "%d"))
+        self.assert_refused_untouched("cannot read the mount id")
+
+    def test_unreadable_mountinfo_fails_closed(self) -> None:
+        self.patched(_MOUNTINFO=os.path.join(self.tmp, "no-such-mountinfo"))
+        self.assert_refused_untouched("cannot read")
+
+    def run_in_mount_ns(self, setup: str, src: str = "") -> subprocess.CompletedProcess[str]:
+        # real bind / tmpfs mounts in a private user+mount namespace, then the
+        # shipped helper exactly as a voter host runs it
+        script = setup + ' && exec "$1" -I -c "$2" purge "$3" "$4"'
+        return subprocess.run(["unshare", "-rm", "sh", "-c", script, "sh", sys.executable, src or ss.HOST_HELPERS_PY,
+                               self.h, self.target],
+                              capture_output=True, text=True, timeout=60,
+                              env={"HOME": self.h, "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                                   "SRC": os.path.join(self.outside, "n1"), "T": self.target,
+                                   "NESTED": os.path.join(self.target, "store", "sub")})
+
+    @unittest.skipUnless(USERNS_MOUNT, "needs unprivileged user+mount namespaces (unshare -rm)")
+    def test_real_bind_mounted_target_refused(self) -> None:
+        before = self.tree()
+        proc = self.run_in_mount_ns('mount --bind "$SRC" "$T"')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("mnt_id differs", json.loads(proc.stdout)["detail"])
+        self.assert_outside_intact()
+        self.assertEqual(self.tree(), before)
+
+    @unittest.skipUnless(USERNS_MOUNT, "needs unprivileged user+mount namespaces (unshare -rm)")
+    def test_real_nested_bind_mount_refused(self) -> None:
+        before = self.tree()
+        proc = self.run_in_mount_ns('mount --bind "$SRC" "$NESTED"')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("at or below", json.loads(proc.stdout)["detail"])
+        # the mnt_id pre-walk alone (mountinfo check removed) refuses too
+        src = ss.HOST_HELPERS_PY.replace("        mounted = _mounts_at_or_below(target)\n", "        mounted = []\n")
+        self.assertNotEqual(src, ss.HOST_HELPERS_PY)
+        proc = self.run_in_mount_ns('mount --bind "$SRC" "$NESTED"', src)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("spans another mount", json.loads(proc.stdout)["detail"])
+        self.assert_outside_intact()
+        self.assertEqual(self.tree(), before)
+
+    @unittest.skipUnless(USERNS_MOUNT, "needs unprivileged user+mount namespaces (unshare -rm)")
+    def test_real_tmpfs_target_refused(self) -> None:
+        proc = self.run_in_mount_ns('mount -t tmpfs none "$T"')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("st_dev differs from its parent", json.loads(proc.stdout)["detail"])
+        self.assertTrue(os.path.isfile(os.path.join(self.target, "store", "sub", "wal")))
+
+    @unittest.skipUnless(USERNS_MOUNT, "needs unprivileged user+mount namespaces (unshare -rm)")
+    def test_real_namespace_plain_tree_still_purged(self) -> None:
+        proc = self.run_in_mount_ns("true")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(os.path.lexists(self.target))
+        self.assert_outside_intact()
 
 
 if __name__ == "__main__":

@@ -489,7 +489,12 @@ SHADOW_UNIT_CHARS = "a-z0-9"
 #: units: ANY valid systemd unit-name character, so a unit an older
 #: renderer created (e.g. R7's ``rk-shadow-mirror-A_B.service``) can never
 #: survive a shutdown. A strict superset of :data:`SHADOW_UNIT_CHARS`.
-SHADOW_STOP_UNIT_CHARS = "A-Za-z0-9_.:@-"
+#: It includes the backslash (R9): ``systemd-escape`` names such as
+#: ``rk-shadow-mirror-qa\x20soak.service`` are valid unit names and must be
+#: found and stopped too (passed only as one argv word / shell-quoted, never
+#: word-split or backslash-interpreted). Whitespace, ``/``, NUL and control
+#: characters stay excluded.
+SHADOW_STOP_UNIT_CHARS = r"A-Za-z0-9_.:@\\-"
 #: The ONLY executable name the harness renders, starts, scans for and rolls
 #: back (:func:`validate_mirror_bin_name`): `render-unit`, `start-verified`,
 #: `preflight` and `rollback` all apply the identical rule, and the
@@ -718,23 +723,108 @@ def _dir_fd_supported():
             and os.stat in os.supports_dir_fd and os.scandir in os.supports_fd)
 
 
-def _rmtree_at(dfd, dev):
+_FDINFO = "/proc/self/fdinfo/%d"
+_MOUNTINFO = "/proc/self/mountinfo"
+
+
+def _fd_mnt_id(fd):
+    # the kernel's mount id of an OPEN fd (`mnt_id:` in /proc/self/fdinfo):
+    # it differs across a bind mount even on the SAME filesystem (same
+    # st_dev); unreadable = refuse (fail closed), never guessed
+    try:
+        with open(_FDINFO % fd, encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("mnt_id:"):
+                    return int(line.split(":", 1)[1])
+    except (OSError, ValueError):
+        pass
+    raise OSError(errno.EPERM, "cannot read the mount id of an open directory (%s); refusing" % (_FDINFO % fd))
+
+
+def _unoctal(raw):
+    # mountinfo path escapes: \040 space, \011 tab, \012 newline, \134 backslash
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        if raw[i] == 92 and len(raw) >= i + 4 and all(48 <= c <= 55 for c in raw[i + 1:i + 4]):
+            out.append(int(raw[i + 1:i + 4], 8) & 0xFF)
+            i += 4
+        else:
+            out.append(raw[i])
+            i += 1
+    return os.fsdecode(bytes(out))
+
+
+def _mount_points(data):
+    # every mount point (field 5) of a /proc/self/mountinfo document (bytes)
+    points = []
+    for line in data.split(b"\n"):
+        fields = line.split(b" ")
+        if len(fields) >= 5:
+            points.append(_unoctal(fields[4]))
+    return points
+
+
+def _mounts_at_or_below(path):
+    # mount points AT or BELOW the canonical path; unreadable mountinfo = refuse
+    try:
+        with open(_MOUNTINFO, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        raise OSError(errno.EPERM, "cannot read %s (%s); refusing" % (_MOUNTINFO, exc))
+    return [m for m in _mount_points(data) if m == path or m.startswith(path.rstrip("/") + "/")]
+
+
+def _lstat_at(name, dfd):
+    return os.stat(name, dir_fd=dfd, follow_symlinks=False)
+
+
+def _enter_dir(name, dfd, st, dev, mnt):
+    # open child directory `name` of dfd (O_NOFOLLOW) only when it is the very
+    # directory just lstat'ed AND on the target's own mount: same st_dev AND
+    # same mnt_id (a nested bind mount of the same filesystem is refused)
+    if st.st_dev != dev:
+        raise OSError(errno.EXDEV, "refusing to enter another filesystem", name)
+    cfd = _open_dir_nofollow(name, dfd)  # ELOOP if swapped for a symlink since the stat
+    try:
+        cst = os.fstat(cfd)
+        if (cst.st_dev, cst.st_ino) != (st.st_dev, st.st_ino):
+            raise OSError(errno.ESTALE, "directory swapped during purge", name)
+        if _fd_mnt_id(cfd) != mnt:
+            raise OSError(errno.EXDEV, "refusing to enter a mount point / bind mount (mnt_id differs)", name)
+    except BaseException:
+        os.close(cfd)
+        raise
+    return cfd
+
+
+def _scan_at(dfd, dev, mnt):
+    # READ-ONLY pre-walk: proves every directory below dfd is on the target's
+    # own mount BEFORE anything is unlinked (a nested mount = nothing deleted)
+    with os.scandir(dfd) as it:
+        names = [de.name for de in it]
+    for name in names:
+        st = _lstat_at(name, dfd)
+        if stat.S_ISDIR(st.st_mode):
+            cfd = _enter_dir(name, dfd, st, dev, mnt)
+            try:
+                _scan_at(cfd, dev, mnt)
+            finally:
+                os.close(cfd)
+
+
+def _rmtree_at(dfd, dev, mnt):
     # every child of the OPEN directory dfd, by name relative to dfd only
     with os.scandir(dfd) as it:
         names = [de.name for de in it]
     for name in names:
-        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        st = _lstat_at(name, dfd)
         if not stat.S_ISDIR(st.st_mode):
             os.unlink(name, dir_fd=dfd)  # files AND symlinks: a symlink is removed, never followed
             continue
-        if st.st_dev != dev:
-            raise OSError(errno.EXDEV, "refusing to enter another filesystem", name)
-        cfd = _open_dir_nofollow(name, dfd)  # ELOOP if swapped for a symlink since the stat
+        cfd = _enter_dir(name, dfd, st, dev, mnt)
         try:
-            cst = os.fstat(cfd)
-            if (cst.st_dev, cst.st_ino) != (st.st_dev, st.st_ino):
-                raise OSError(errno.ESTALE, "directory swapped during purge", name)
-            _rmtree_at(cfd, dev)
+            _rmtree_at(cfd, dev, mnt)
         finally:
             os.close(cfd)
         os.rmdir(name, dir_fd=dfd)
@@ -781,7 +871,24 @@ def purge_tree_nofollow(canon_home, rel):
         lst = os.fstat(lfd)
         if (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino):
             return 1, "refused: %s swapped during purge" % target
-        _rmtree_at(lfd, lst.st_dev)
+        # mount checks BEFORE anything is unlinked: the target must sit on its
+        # parent's own mount (st_dev AND mnt_id: a bind-mounted target of the
+        # same filesystem is refused), no mount point may lie at/below it
+        # (/proc/self/mountinfo), and every subdirectory must be on that same
+        # mount (read-only pre-walk; re-checked while deleting)
+        if lst.st_dev != os.fstat(fds[-2]).st_dev:
+            return 1, "refused: %s is a mount point (st_dev differs from its parent); nothing deleted" % target
+        mnt = _fd_mnt_id(lfd)
+        if mnt != _fd_mnt_id(fds[-2]):
+            return 1, "refused: %s is a mount point / bind mount (mnt_id differs from its parent); nothing deleted" % target
+        mounted = _mounts_at_or_below(target)
+        if mounted:
+            return 1, "refused: mount point(s) at or below %s: %r; nothing deleted" % (target, mounted[:4])
+        try:
+            _scan_at(lfd, lst.st_dev, mnt)
+        except OSError as exc:
+            return 1, "refused: %s spans another mount (%s); nothing deleted" % (target, exc)
+        _rmtree_at(lfd, lst.st_dev, mnt)
         os.rmdir(leaf, dir_fd=fds[-2])
     except OSError as exc:
         return 1, "purge of %s/%s failed part-way (nothing outside it touched): %s" % (
@@ -5594,12 +5701,20 @@ def check_server_help(env: Env, plan: VoterPlan, node: VoterNode) -> Check:
 
 
 def check_unit_inactive(env: Env, node: VoterNode) -> Check:
+    """The voter unit is not running: ``is-active`` exit 3/4 + ``inactive``
+    AND (R9) the user manager that answered is PROVEN reachable
+    (:func:`user_manager_reachable`, the same ``show-environment`` probe
+    teardown uses) - an exit 4 ``inactive`` from a dead bus is never proof."""
     rc, out, err = env.run(user_systemctl(node, "is-active", f"{node.unit}.service"), 30.0)
     state = out.strip()
     ok = rc in IS_ACTIVE_STOPPED_EXITS and state == "inactive"
+    detail = f"{node.unit}.service is {state or (err or '').strip()[:120]!r} (is-active exited {rc})"
+    if ok:
+        reachable, why = user_manager_reachable(env, node)
+        if not reachable:
+            ok, detail = False, f"{detail}; {why}: not proof the unit is stopped (fail closed)"
     return Check(f"{node.name}:unit_not_running", ok,
-                 f"{node.unit}.service is {state or (err or '').strip()[:120]!r}"
-                 + ("" if ok else "; refusing to start a second voter (run kill-switch first)"))
+                 detail + ("" if ok else "; refusing to start a second voter (run kill-switch first)"))
 
 
 def voter_guardrail_checks(ns: argparse.Namespace, env: Env, plan: VoterPlan) -> list[Check]:
@@ -5742,56 +5857,90 @@ def start_watchdog_timer(env: Env, plan: VoterPlan, node: VoterNode) -> Check:
     return Check(f"{node.name}:watchdog_timer", True, f"{detail}; {timer} active")
 
 
-def verify_voter_started(env: Env, plan: VoterPlan, node: VoterNode) -> Check:
-    """Bounded startup verification of ONE just-submitted voter unit: it must
-    be ``active`` (``is-active`` exit 0) with its API port LISTENing on its
-    host (``ss -ltnu`` there) in :data:`VOTER_STARTUP_STABLE_POLLS`
-    consecutive polls :data:`VOTER_STARTUP_POLL_SECS` apart (so a voter that
-    binds and then dies during initialization is caught). ``inactive`` /
-    ``failed`` fails immediately; ``activating`` keeps waiting; anything else
-    (unreachable manager, unknown state, unreadable ``ss``) fails closed."""
+def _voter_poll(env: Env, plan: VoterPlan, node: VoterNode) -> tuple[str, str]:
+    """ONE readiness poll of ONE launched voter: ``("up", why)`` = ``active``
+    with its API (HTTPS) port LISTENing on its host; ``("wait", why)`` =
+    ``activating`` / ``reloading``, or ``active`` but not listening yet (an HA
+    voter binds HTTPS only after its quorum-backed startup check, i.e. once
+    a majority of voters runs); ``("fail", why)`` = exited (``inactive`` /
+    ``failed``) or an unprovable state / unreadable ``ss`` (fail closed)."""
     unit = f"{node.unit}.service"
-    name = f"{node.name}:startup"
+    rc, out, err = env.run(user_systemctl(node, "is-active", unit), 30.0)
+    state = out.strip()
+    if confirmed_inactive(rc, out):
+        return "fail", (f"{unit} exited during startup (is-active exited {rc}: {state!r}); "
+                        "check its journal (`journalctl --user -u " + unit + "`)")
+    if state in ("activating", "reloading") and rc != 1:
+        return "wait", f"{unit} still {state}"
+    if not confirmed_active(rc, out):
+        return "fail", f"{unit} state unprovable (is-active exited {rc}: {(state or err.strip())[:120]!r}); refusing"
+    src, sout, serr = env.run(node_argv(node, ["ss", "-ltnu"]), 30.0)
+    listeners, perr = parse_ss_listeners(sout) if src == 0 else (None, f"`ss -ltnu` exited {src}: "
+                                                                        f"{(serr or sout).strip()[:120]}")
+    if listeners is None:
+        return "fail", f"cannot prove {unit} listening: {perr} (fail closed)"
+    if any(d.startswith("tcp ") for d in listeners.get(plan.api_port, [])):
+        return "up", f"{unit} active, API port {plan.api_port} listening"
+    return "wait", f"{unit} active but API port {plan.api_port} not listening yet"
+
+
+def verify_voters_started(env: Env, plan: VoterPlan, nodes: list[VoterNode]) -> list[Check]:
+    """Bounded startup verification of the WHOLE launched voter set (R9): run
+    only after EVERY voter was submitted - a fresh HA voter binds its HTTPS
+    listener only once a quorum of voters runs, so a per-voter wait before
+    launching the next one deadlocks. Each poll (every
+    :data:`VOTER_STARTUP_POLL_SECS`, at most :data:`VOTER_STARTUP_POLLS`)
+    checks EVERY voter (:func:`_voter_poll`); success needs ALL voters
+    ``active`` + listening in the same poll for
+    :data:`VOTER_STARTUP_STABLE_POLLS` consecutive polls, so a voter that
+    came up and then died while the others stabilized is caught. ANY voter
+    exiting or becoming unprovable fails at once; the deadline fails too.
+    Returns one ``<node>:startup`` check per voter plus ``voters:startup``
+    (the set verdict, ok only when every voter is proven up)."""
     stable = 0
-    last = "never polled"
+    last: dict[str, tuple[str, str]] = {n.name: ("wait", "never polled") for n in nodes}
     for attempt in range(VOTER_STARTUP_POLLS):
         if attempt:
             env.sleep(VOTER_STARTUP_POLL_SECS)
-        rc, out, err = env.run(user_systemctl(node, "is-active", unit), 30.0)
-        state = out.strip()
-        if confirmed_inactive(rc, out):
-            return Check(name, False, f"{unit} exited during startup (is-active exited {rc}: {state!r}); "
-                                      "check its journal (`journalctl --user -u " + unit + "`)")
-        if state in ("activating", "reloading") and rc != 1:
-            stable, last = 0, f"{unit} still {state}"
-            continue
-        if not confirmed_active(rc, out):
-            return Check(name, False, f"{unit} state unprovable (is-active exited {rc}: "
-                                      f"{(state or err.strip())[:120]!r}); refusing")
-        src, sout, serr = env.run(node_argv(node, ["ss", "-ltnu"]), 30.0)
-        listeners, perr = parse_ss_listeners(sout) if src == 0 else (None, f"`ss -ltnu` exited {src}: "
-                                                                            f"{(serr or sout).strip()[:120]}")
-        if listeners is None:
-            return Check(name, False, f"cannot prove {unit} listening: {perr} (fail closed)")
-        if any(d.startswith("tcp ") for d in listeners.get(plan.api_port, [])):
+        for node in nodes:
+            last[node.name] = _voter_poll(env, plan, node)
+            if last[node.name][0] == "fail":
+                break
+        failed = [n for n in nodes if last[n.name][0] == "fail"]
+        if failed:
+            bad = failed[0].name
+            return [*(Check(f"{n.name}:startup", n.name != bad and last[n.name][0] == "up",
+                            last[n.name][1] if n.name == bad else
+                            f"{last[n.name][1]}; voter set aborted: {bad} failed") for n in nodes),
+                    Check("voters:startup", False, f"{bad} failed during startup: {last[bad][1]}")]
+        if all(last[n.name][0] == "up" for n in nodes):
             stable += 1
-            last = f"{unit} active, API port {plan.api_port} listening ({stable}/{VOTER_STARTUP_STABLE_POLLS})"
             if stable >= VOTER_STARTUP_STABLE_POLLS:
-                return Check(name, True, last)
+                return [*(Check(f"{n.name}:startup", True,
+                                f"{last[n.name][1]} ({stable}/{VOTER_STARTUP_STABLE_POLLS} whole-set polls)")
+                          for n in nodes),
+                        Check("voters:startup", True, f"all {len(nodes)} voters active + listening in "
+                                                      f"{stable} consecutive polls")]
         else:
-            stable, last = 0, f"{unit} active but API port {plan.api_port} not listening yet"
-    return Check(name, False, f"not proven up within {VOTER_STARTUP_POLLS} polls x {VOTER_STARTUP_POLL_SECS:g}s: "
-                              f"{last}; refusing")
+            stable = 0
+    return [*(Check(f"{n.name}:startup", False,
+                    f"not proven up within {VOTER_STARTUP_POLLS} polls x {VOTER_STARTUP_POLL_SECS:g}s: "
+                    f"{last[n.name][1]}; refusing") for n in nodes),
+            Check("voters:startup", False, "voter set not proven up (all active + listening, stable) within "
+                                           f"{VOTER_STARTUP_POLLS} polls; refusing")]
 
 
 def cmd_voter_deploy(ns: argparse.Namespace, env: Env) -> int:
     """voter-preflight; only when EVERY check passes, start the voters. Per
     host: data dir, ``watchdog-arm`` (K3s baseline before any voter can
     disturb K3s), the watchdog timer - started AND proven active - and only
-    THEN the voter, so no voter ever runs unmonitored; each voter must then
-    pass :func:`verify_voter_started` (active + API port listening, stable).
-    Any failed step stops (and proves inactive) every voter this run started
-    on this and every earlier host."""
+    THEN the voter, so no voter ever runs unmonitored. EVERY voter is
+    launched (each ``systemd-run`` must succeed) BEFORE any readiness wait
+    (R9: an HA voter binds HTTPS only once a quorum runs), then the WHOLE
+    set must pass :func:`verify_voters_started` (all active + listening,
+    stable). Any failed step - a launch, a voter exiting at any point, an
+    unprovable state, the deadline - stops (and proves inactive) EVERY voter
+    this run launched, and deploy exits non-zero with ``ok=false``."""
     plan = _voter_plan(ns)
     checks = voter_guardrail_checks(ns, env, plan)
     ok = all(c.ok for c in checks)
@@ -5799,6 +5948,7 @@ def cmd_voter_deploy(ns: argparse.Namespace, env: Env) -> int:
     voters_up: list[VoterNode] = []
     steps: list[Check] = []
     failed = False
+    proven = False
     if ok and not _strict_bool(ns, "dry_run"):
         for node in plan.nodes:
             argv = voter_launch_argv(plan, node)
@@ -5831,22 +5981,24 @@ def cmd_voter_deploy(ns: argparse.Namespace, env: Env) -> int:
             if rc != 0:
                 failed = True
                 break
-            # systemd-run 0 = unit ACCEPTED, not running: prove it came up
-            up = verify_voter_started(env, plan, node)
-            steps.append(up)
-            if not up.ok:
-                failed = True
-                break
             started.append(node.unit)
+            # NO per-voter readiness wait here: readiness is proven for the WHOLE set below
+        if not failed:
+            # systemd-run 0 = unit ACCEPTED, not running: prove the whole set up
+            ups = verify_voters_started(env, plan, voters_up)
+            steps += ups
+            failed = not all(c.ok for c in ups)
+            proven = not failed and len(voters_up) == len(plan.nodes)
     rolled_back: list[str] = []
     if failed:
-        # never leave a part-deployed (sub-quorum) voter set running
+        # never leave a part-deployed (sub-quorum) or half-failed voter set running
         for node in voters_up:
             rb = stop_user_unit(env, node, f"{node.unit}.service", f"{node.name}:rollback:")
             steps += rb
             if all(c.ok for c in rb):
                 rolled_back.append(node.unit)
-    deployed = ok and not failed and not _strict_bool(ns, "dry_run") and len(started) == 2 * len(plan.nodes)
+    deployed = (ok and proven and not failed and not _strict_bool(ns, "dry_run")
+                and len(started) == 2 * len(plan.nodes) and all(c.ok for c in steps))
     env.out(json.dumps({"schema": VOTER_SCHEMA, "mode": "voter-deploy", "ok": deployed or (ok and ns.dry_run),
                         "dry_run": ns.dry_run, "preflight_ok": ok, "started": started, "rolled_back": rolled_back,
                         "launch": {n.name: node_argv(n, voter_launch_argv(plan, n)) for n in plan.nodes},
