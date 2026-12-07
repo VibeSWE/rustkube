@@ -43,6 +43,7 @@ use super::{
 
 mod a2_r2;
 mod cd4;
+mod conf_workloads;
 mod r2;
 mod r3;
 mod r4;

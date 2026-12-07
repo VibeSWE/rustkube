@@ -776,6 +776,75 @@ fn unhealthy_pod_eviction_policy() {
     );
 }
 
+fn disruption_target(a: &Api, name: &str) -> Option<Value> {
+    let (_, o) = req(a, Method::Get, &format!("{PODS}/{name}"), Value::Null);
+    o["status"]["conditions"]
+        .as_array()
+        .and_then(|cs| cs.iter().find(|c| c["type"] == "DisruptionTarget"))
+        .cloned()
+}
+
+/// Conformance `[sig-apps] Job should allow to use a pod failure policy to
+/// ignore failure matching on DisruptionTarget condition`: upstream
+/// `addConditionAndDeletePod` stamps `DisruptionTarget=True` /
+/// `EvictionByEvictionAPI` on the pod BEFORE deleting it, so the Job's
+/// `onPodConditions` rule can `Ignore` the evicted pod's failure. A dry
+/// run writes nothing; a matching client `resourceVersion` precondition
+/// still succeeds (the delete is re-pinned to the condition write).
+#[test]
+fn eviction_marks_disruption_target_before_deleting() {
+    // No budget: condition written, pod gracefully deleted.
+    let a = api();
+    assert_eq!(req(&a, Method::Post, PODS, pod("p", "n1")).0, 201);
+    set_pod_status(&a, "p", true);
+    let (c, o) = evict(&a, "p", Value::Null);
+    assert_eq!(c, 201, "{o}");
+    let (_, p) = req(&a, Method::Get, &format!("{PODS}/p"), Value::Null);
+    assert!(p["metadata"]["deletionTimestamp"].is_string(), "{p}");
+    let dt = disruption_target(&a, "p").expect("DisruptionTarget condition");
+    assert_eq!(dt["status"], "True", "{dt}");
+    assert_eq!(dt["reason"], "EvictionByEvictionAPI", "{dt}");
+    assert_eq!(dt["message"], "Eviction API: evicting", "{dt}");
+    assert!(dt["lastTransitionTime"].is_string(), "{dt}");
+    // Evicting the already-terminating pod again keeps the condition as is.
+    let (c, o) = evict(&a, "p", Value::Null);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(disruption_target(&a, "p"), Some(dt));
+
+    // With a budget: charged once, condition written.
+    let a = api();
+    assert_eq!(req(&a, Method::Post, PODS, pod("p", "n1")).0, 201);
+    set_pod_status(&a, "p", true);
+    make_pdb(&a, "b", None, 1, 2, 1);
+    let (c, o) = evict(&a, "p", Value::Null);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(disruptions_allowed(&a, "b"), 0);
+    assert!(disruption_target(&a, "p").is_some());
+
+    // A client `resourceVersion` precondition matching the pod still
+    // evicts: the delete is pinned to the condition write's revision.
+    let a = api();
+    assert_eq!(req(&a, Method::Post, PODS, pod("p", "n1")).0, 201);
+    set_pod_status(&a, "p", true);
+    let (_, p) = req(&a, Method::Get, &format!("{PODS}/p"), Value::Null);
+    let rv = p["metadata"]["resourceVersion"].clone();
+    let (c, o) = evict(&a, "p", json!({"preconditions": {"resourceVersion": rv}}));
+    assert_eq!(c, 201, "{o}");
+    let (_, p) = req(&a, Method::Get, &format!("{PODS}/p"), Value::Null);
+    assert!(p["metadata"]["deletionTimestamp"].is_string(), "{p}");
+    assert!(disruption_target(&a, "p").is_some());
+
+    // Dry run: neither the condition nor the delete is persisted.
+    let a = api();
+    assert_eq!(req(&a, Method::Post, PODS, pod("p", "n1")).0, 201);
+    set_pod_status(&a, "p", true);
+    let (c, o) = evict(&a, "p", json!({"dryRun": ["All"]}));
+    assert_eq!(c, 201, "{o}");
+    let (_, p) = req(&a, Method::Get, &format!("{PODS}/p"), Value::Null);
+    assert!(p["metadata"]["deletionTimestamp"].is_null(), "{p}");
+    assert!(disruption_target(&a, "p").is_none());
+}
+
 // ---------------------------------------------------------------------------
 // P1.10 PATCH engines (REST level)
 // ---------------------------------------------------------------------------
