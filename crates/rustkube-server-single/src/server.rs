@@ -731,7 +731,7 @@ where
     //    DEGRADED (empty snapshot, RBAC fail-closed, `/readyz` 503) so a
     //    `system:masters` admin can repair it over HTTPS.
     let (bootstrap_plan, boot_degraded) = match load_rbac_for_startup(&store).await {
-        Ok(StartupRbac::Loaded(persisted_rbac, plan)) => {
+        Ok(StartupRbac::Loaded(persisted_rbac, plan, _rev)) => {
             snapshot_store.store(persisted_rbac.compile());
             (plan, false)
         }
@@ -850,7 +850,7 @@ where
         true
     } else {
         match load_rbac_for_startup(&store).await {
-            Ok(StartupRbac::Loaded(authoritative_rbac, _)) => {
+            Ok(StartupRbac::Loaded(authoritative_rbac, _, _)) => {
                 snapshot_store.store(authoritative_rbac.compile());
                 false
             }

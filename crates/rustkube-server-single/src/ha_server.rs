@@ -349,10 +349,10 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         };
         let migrations_pending = matches!(
             startup_rbac,
-            Ok(StartupRbac::Loaded(_, BootstrapPlan::Steady))
+            Ok(StartupRbac::Loaded(_, BootstrapPlan::Steady, _))
         ) && Box::pin(rbac_migrations_pending(&store)).await;
         match startup_rbac {
-            Ok(StartupRbac::Loaded(_rbac, BootstrapPlan::Steady)) if migrations_pending => {
+            Ok(StartupRbac::Loaded(_rbac, BootstrapPlan::Steady, _)) if migrations_pending => {
                 // An already bootstrapped cluster restarted on a binary with
                 // newer one-time RBAC migrations (`rbac_migration::MIGRATIONS`,
                 // e.g. the grants of controllers this binary runs): ONLY the
@@ -380,7 +380,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                     };
                 }
             }
-            Ok(StartupRbac::Loaded(mut rbac, BootstrapPlan::Steady)) => {
+            Ok(StartupRbac::Loaded(mut rbac, BootstrapPlan::Steady, loaded_rev)) => {
                 // Already bootstrapped (steady-state follower or cluster restart).
                 // Under `--disable-agent` the loaded snapshot must NOT still bind
                 // a retired `system:node:<name>` credential (an R1 cluster first
@@ -388,7 +388,8 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                 // EVERY voter (leader included) re-loads until the replicated
                 // binding is observed clean before publishing / readiness.
                 if retired_node_subjects(&mut rbac, &config) == 0 {
-                    let loaded_rev = store.current_revision();
+                    // Published under the exact revision the loader pinned (never a
+                    // later head it did not read).
                     rbac_publisher.publish(&rbac, loaded_rev);
                     bootstrap_reconciled.store(true, Ordering::Release);
                     break;
@@ -407,7 +408,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                     };
                 }
             }
-            Ok(StartupRbac::Loaded(_rbac, plan)) => {
+            Ok(StartupRbac::Loaded(_rbac, plan, _)) => {
                 // Cluster needs first-boot / upgrade bootstrap: ONLY the Raft leader
                 // writes so followers never race or error with NotLeader.
                 if ha_store.leader_hint() == ha_store.id() {
@@ -971,10 +972,11 @@ const RBAC_PREFIXES: [&[u8]; 4] = [
 /// The Raft leader runs the same quorum-backed barrier as a follower (no shortcut on
 /// a local leadership hint: a partitioned ex-leader must never admit stale policy
 /// after a failover). Every request is refused until this voter installed its
-/// persisted admission configuration, except an authenticated, non-impersonating
-/// `system:masters` caller (authorized without RBAC; keeps the corrupt-RBAC repair
-/// path open during bringup). Anything else (no quorum, timeout, storage error) fails closed:
-/// `503` + `Retry-After`.
+/// persisted admission configuration. An authenticated, non-impersonating
+/// `system:masters` caller (authorized without RBAC) skips the freshness barrier: its
+/// `DELETE` of an RBAC object (the corrupt-RBAC repair path) is never gated, its other
+/// writes and connect requests wait for the admission configuration only. Anything
+/// else (no quorum, timeout, storage error) fails closed: `503` + `Retry-After`.
 pub(crate) struct RbacFreshness {
     ha: Arc<HaRaftStore>,
     publisher: Arc<RbacSnapshotPublisher>,
@@ -1013,14 +1015,22 @@ impl RbacFreshness {
             .is_some_and(|p| p >= need)
     }
 
+    /// `Ok` once this voter installed its initial persisted admission configuration
+    /// (until then every gated request answers `503`).
+    pub(crate) fn admission_ready(&self) -> Result<(), &'static str> {
+        if self.admission_installed.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err("initial admission configuration not installed yet")
+        }
+    }
+
     /// `Ok` once this voter installed its admission configuration and the RBAC
     /// snapshot it authorizes with is at least as new as a linearizable read issued
     /// now (leader or follower); `Err` (a reason, answer `503`) when that cannot be
     /// established in time.
     pub(crate) async fn ensure_fresh(&self) -> Result<(), &'static str> {
-        if !self.admission_installed.load(Ordering::Acquire) {
-            return Err("initial admission configuration not installed yet");
-        }
+        self.admission_ready()?;
         // Leader and follower alike: a quorum-backed ReadIndex, never an unverified
         // local leadership hint (a partitioned ex-leader must not admit stale policy).
         tokio::time::timeout(RBAC_FRESH_TIMEOUT, self.barrier())

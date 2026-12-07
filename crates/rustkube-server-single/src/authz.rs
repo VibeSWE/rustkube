@@ -2679,7 +2679,7 @@ pub async fn load_rbac_from_store_consistent<S: KvStore>(
     store: &S,
 ) -> Result<(RbacObjectCache, BootstrapPlan), ServerError> {
     match load_rbac_consistent_inner(store, false).await? {
-        StartupRbac::Loaded(cache, plan) => Ok((cache, plan)),
+        StartupRbac::Loaded(cache, plan, _rev) => Ok((cache, plan)),
         StartupRbac::Corrupt { detail, .. } => Err(err_storage(detail)),
     }
 }
@@ -2687,8 +2687,10 @@ pub async fn load_rbac_from_store_consistent<S: KvStore>(
 /// Outcome of [`load_rbac_for_startup`].
 #[derive(Debug)]
 pub enum StartupRbac {
-    /// Authoritative RBAC snapshot + plan read at ONE consistent revision.
-    Loaded(RbacObjectCache, BootstrapPlan),
+    /// Authoritative RBAC snapshot + plan read at ONE consistent revision — the
+    /// exact pinned revision the loader read at (publish under it, never a later
+    /// one).
+    Loaded(RbacObjectCache, BootstrapPlan, Revision),
     /// A persisted RBAC entry is undecodable: the server boots DEGRADED (empty
     /// snapshot, RBAC fail-closed, `/readyz` `503`) with HTTPS bound so a
     /// `system:masters` admin can break-glass delete it.
@@ -2783,7 +2785,7 @@ async fn load_rbac_consistent_inner<S: KvStore>(
                 for rb in rbs {
                     cache.upsert_role_binding(rb);
                 }
-                return Ok(StartupRbac::Loaded(cache, plan));
+                return Ok(StartupRbac::Loaded(cache, plan, rev));
             }
             Err(SnapshotLoadError::Store(e @ StoreError::Compacted { .. })) => {
                 last_err = Some(e);

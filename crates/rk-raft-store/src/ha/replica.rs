@@ -2095,10 +2095,10 @@ impl Replica {
     /// Takes the queued writes that may be dispatched now (in order), leaving the
     /// parked ones queued.
     fn take_dispatchable(&mut self) -> Vec<FwdItem> {
-        let (ready, parked): (Vec<_>, VecDeque<_>) = core::mem::take(&mut self.fwd_queue)
+        let (ready, parked): (Vec<_>, Vec<_>) = core::mem::take(&mut self.fwd_queue)
             .into_iter()
             .partition(|i| !i.parked);
-        self.fwd_queue = parked;
+        self.fwd_queue = parked.into();
         ready
     }
 

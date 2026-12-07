@@ -991,10 +991,14 @@ where
             // as a linearizable read, and only once this voter installed its
             // persisted admission configuration (`RbacFreshness`).
             if let Some(fresh) = &shared.rbac_fresh {
-                if policy_gate_applies(method, path, req.headers(), &caller, !imp.is_empty()) {
-                    if let Err(why) = Box::pin(fresh.ensure_fresh()).await {
-                        return rbac_not_fresh(accept, caller, why);
-                    }
+                let gated = match policy_gate(method, path, req.headers(), &caller, !imp.is_empty())
+                {
+                    PolicyGate::Open => Ok(()),
+                    PolicyGate::AdmissionOnly => fresh.admission_ready(),
+                    PolicyGate::Full => Box::pin(fresh.ensure_fresh()).await,
+                };
+                if let Err(why) = gated {
+                    return rbac_not_fresh(accept, caller, why);
                 }
             }
             if imp.is_empty() {
@@ -1119,20 +1123,44 @@ fn needs_fresh_policy(method: Method, path: &str, headers: &http::HeaderMap) -> 
         || ProxyRoute::parse(path).is_some()
 }
 
-/// Whether an HA voter's [`RbacFreshness`] gate applies to this request: every
-/// [`needs_fresh_policy`] request, except one from an authenticated
-/// `system:masters` caller that impersonates nobody (authorized without RBAC, so
-/// RBAC freshness is moot, and the documented repair path for corrupt persisted RBAC
-/// must stay open while the voter is still bringing up its admission configuration).
-fn policy_gate_applies(
+/// Which part of an HA voter's [`RbacFreshness`] gate a request must pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PolicyGate {
+    /// Not gated (reads; a master's corrupt-RBAC repair `DELETE`).
+    Open,
+    /// Only the initial admission configuration gate: a non-impersonating
+    /// `system:masters` caller is authorized without RBAC (freshness moot), but its
+    /// ordinary writes never bypass persisted validating policies / webhooks.
+    AdmissionOnly,
+    /// Admission gate + linearizable RBAC freshness barrier.
+    Full,
+}
+
+/// The gate for this request: every [`needs_fresh_policy`] request passes the whole
+/// gate, except from an authenticated `system:masters` caller that impersonates
+/// nobody — whose `DELETE` of an RBAC object (the documented corrupt-RBAC repair,
+/// which must stay possible while bringup waits) is open, and whose other mutations
+/// / connect requests wait only for the admission configuration.
+fn policy_gate(
     method: Method,
     path: &str,
     headers: &http::HeaderMap,
     caller: &Identity,
     impersonating: bool,
-) -> bool {
-    !unimpersonated_master(caller, impersonating) && needs_fresh_policy(method, path, headers)
+) -> PolicyGate {
+    if !needs_fresh_policy(method, path, headers) {
+        PolicyGate::Open
+    } else if !unimpersonated_master(caller, impersonating) {
+        PolicyGate::Full
+    } else if method == Method::Delete && path.starts_with(RBAC_API_PREFIX) {
+        PolicyGate::Open
+    } else {
+        PolicyGate::AdmissionOnly
+    }
 }
+
+/// Path prefix of the RBAC API group (the objects of the corrupt-RBAC repair path).
+const RBAC_API_PREFIX: &str = "/apis/rbac.authorization.k8s.io/";
 
 /// An authenticated `system:masters` caller acting as itself (no impersonation).
 fn unimpersonated_master(caller: &Identity, impersonating: bool) -> bool {
@@ -1764,45 +1792,43 @@ mod tests {
         }
     }
 
-    /// `system:masters` (not impersonating) passes the HA startup admission / RBAC
-    /// freshness gate — the corrupt-RBAC repair `DELETE` works during bringup — while
-    /// every other caller (or a master impersonating one) gets `503` +
-    /// `Retry-After: 1`.
+    /// The HA policy gate: a non-impersonating `system:masters` caller's RBAC repair
+    /// `DELETE` is open during bringup, its other writes / connect requests wait for
+    /// the admission configuration, and every other caller (or a master
+    /// impersonating one) passes the whole gate — `503` + `Retry-After: 1` until then.
     #[test]
     fn masters_pass_the_policy_gate_everyone_else_gets_503() {
         let none = http::HeaderMap::new();
         let crb = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/broken";
+        let cms = "/api/v1/namespaces/d/configmaps";
+        let exec = "/api/v1/namespaces/d/pods/p/exec";
         let master = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
         let user = Identity::new("alice").with_group("system:authenticated");
-        assert!(!policy_gate_applies(
-            Method::Delete,
-            crb,
-            &none,
-            &master,
-            false
-        ));
-        assert!(!policy_gate_applies(
-            Method::Get,
-            "/api/v1/namespaces/d/pods/p/exec",
-            &none,
-            &master,
-            false
-        ));
-        assert!(policy_gate_applies(
-            Method::Delete,
-            crb,
-            &none,
-            &master,
-            true
-        ));
-        assert!(policy_gate_applies(
-            Method::Delete,
-            crb,
-            &none,
-            &user,
-            false
-        ));
-        assert!(!policy_gate_applies(Method::Get, crb, &none, &user, false));
+        let gate = |m, p, who: &Identity, imp| policy_gate(m, p, &none, who, imp);
+        assert_eq!(gate(Method::Delete, crb, &master, false), PolicyGate::Open);
+        for m in [Method::Post, Method::Put, Method::Patch, Method::Delete] {
+            assert_eq!(
+                gate(m, cms, &master, false),
+                PolicyGate::AdmissionOnly,
+                "{m:?}"
+            );
+        }
+        for m in [Method::Post, Method::Put, Method::Patch] {
+            assert_eq!(
+                gate(m, crb, &master, false),
+                PolicyGate::AdmissionOnly,
+                "{m:?}"
+            );
+        }
+        assert_eq!(
+            gate(Method::Get, exec, &master, false),
+            PolicyGate::AdmissionOnly
+        );
+        assert_eq!(gate(Method::Delete, crb, &master, true), PolicyGate::Full);
+        assert_eq!(gate(Method::Delete, crb, &user, false), PolicyGate::Full);
+        assert_eq!(gate(Method::Post, cms, &user, false), PolicyGate::Full);
+        assert_eq!(gate(Method::Get, crb, &user, false), PolicyGate::Open);
+        assert_eq!(gate(Method::Get, cms, &master, false), PolicyGate::Open);
 
         let out = rbac_not_fresh(
             "application/json",
@@ -3001,7 +3027,22 @@ mod tests {
         )
         .await;
         assert_eq!(code, 503, "{body}");
-        // The master's own break-glass repair goes through.
+        // An ordinary master write waits for the admission configuration.
+        let (code, hdrs, body) = send_h2(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &[("authorization", "Bearer admin")],
+            br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"early"}}"#,
+        )
+        .await;
+        assert_eq!(code, 503, "ordinary master POST during bringup: {body}");
+        assert_eq!(
+            hdrs.get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        // The master's own break-glass RBAC repair goes through.
         let (code, _, body) = send_h2(
             addr,
             "DELETE",
