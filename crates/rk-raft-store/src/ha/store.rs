@@ -986,9 +986,12 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
     }
 
     /// A write queued for forwarding whose client went away (its future dropped: this
-    /// loop holds the only reference to its one-shot) is dropped before it is ever
-    /// sent, releasing its forwarding budget. A write already sent is never cancelled
-    /// (the leader may commit it).
+    /// loop holds the only reference to its one-shot) is dropped before it is
+    /// dispatched, releasing its forwarding budget. Runs right before every
+    /// [`HaDriver::poll`]: a write re-queued during an advance (re-routed after a
+    /// refusal, or a deposed leader's own) stays parked until the next one, so it is
+    /// checked here before any dispatch. A write in flight is never cancelled (the
+    /// leader may commit it).
     fn cancel_abandoned_forwards(&mut self) {
         let pending = &self.pending;
         let abandoned: Vec<ReqId> = self

@@ -236,6 +236,28 @@ impl RbacSnapshotPublisher {
         *published = Some(rev);
         true
     }
+
+    /// Certifies — atomically with the revision check every [`Self::publish`] makes —
+    /// that the live snapshot is current through `through`: the caller proved the
+    /// RBAC objects did not change in `(basis, through]` and `basis <=` the published
+    /// revision. The published revision then advances to `through` (no recompile), so
+    /// any snapshot loaded below it is rejected as stale. `false` (nothing changed)
+    /// when nothing at or above `basis` is published.
+    pub fn certify_current(&self, basis: Revision, through: Revision) -> bool {
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match *published {
+            Some(p) if p >= basis => {
+                if p < through {
+                    *published = Some(through);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 type RbacWatchQuad<K> = (

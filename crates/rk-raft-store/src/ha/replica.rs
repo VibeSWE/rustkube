@@ -425,6 +425,11 @@ struct FwdItem {
     id: ReqId,
     enc: Bytes,
     age: u32,
+    /// Re-queued during this [`Replica::advance`] (re-routed after a refusal, or a
+    /// deposed leader's own write): not dispatched before the next one, so the driver
+    /// re-checks first whether its client is still there
+    /// ([`Replica::cancel_queued_forward`]).
+    parked: bool,
 }
 
 /// A write forwarded to `to` as the leader of `term`, waiting for its answer and then
@@ -436,6 +441,9 @@ struct FwdWait {
     /// The term the attempt was addressed to (a refusal must certify exactly it).
     term: u64,
     answer: Option<(u64, ProposalOutcome)>,
+    /// Bytes charged to the forwarding budget: the encoded request until answered,
+    /// then the retained answer (its encoded size) until resolved.
+    charged: usize,
 }
 
 /// A forwarded write this leader serves under a remote-tagged id.
@@ -1694,7 +1702,7 @@ impl Replica {
         match req {
             Request::Read => self.read_barrier(id, None, (0, 0)),
             Request::Transfer(target) => self.transfer(id, target),
-            Request::Propose(p) if !self.node.is_leader() => self.route_write(id, p, 0),
+            Request::Propose(p) if !self.node.is_leader() => self.route_write(id, p, 0, false),
             req @ (Request::Propose(_) | Request::Conf { .. }) => {
                 if !self.node.is_leader() {
                     self.respond_err(id, &req, NOT_LEADER);
@@ -1745,6 +1753,11 @@ impl Replica {
                 // since the newest, re-encode that one for transfer ([`Self::maybe_snapshot`]).
                 self.force_snapshot = true;
                 self.transfer_wanted = true;
+            }
+            // Writes re-queued by the previous advance were visible to the driver's
+            // abandonment check since: dispatchable now.
+            for item in &mut self.fwd_queue {
+                item.parked = false;
             }
             loop {
                 let events = self.node.take_events();
@@ -1908,7 +1921,7 @@ impl Replica {
     fn reroute_waiting(&mut self) {
         for (id, req, age) in core::mem::take(&mut self.waiting) {
             match req {
-                Request::Propose(p) => self.route_write(id, p, age),
+                Request::Propose(p) => self.route_write(id, p, age, true),
                 other => self.respond_err(id, &other, NOT_LEADER),
             }
         }
@@ -1928,7 +1941,7 @@ impl Replica {
     /// [`HaConfig::forward_writes`] allows it (this replica a voter, the write within
     /// the forwarding budget), else `503`. A forwarded write is never forwarded again:
     /// its origin re-routes it.
-    fn route_write(&mut self, id: ReqId, p: Proposal, age: u32) {
+    fn route_write(&mut self, id: ReqId, p: Proposal, age: u32, parked: bool) {
         if !self.cfg.forward_writes
             || is_remote(id)
             || !self.node.membership().is_voter(self.node.id())
@@ -1954,6 +1967,7 @@ impl Replica {
             id,
             enc: Bytes::from(buf),
             age,
+            parked,
         });
     }
 
@@ -1973,9 +1987,11 @@ impl Replica {
         self.fwd_queue.iter().map(|i| i.id)
     }
 
-    /// Drops a queued, never-sent forwarded write (its client went away): it is never
-    /// sent, its budget is released and it is answered `503`. `false` when `id` is not
-    /// queued (already sent, answered, or never forwarded).
+    /// Drops a queued forwarded write (its client went away) — one never sent, or one
+    /// re-queued after a refusal certificate (never staged): it is not dispatched, its
+    /// budget is released and it is answered `503`. `false` when `id` is not queued
+    /// (in flight, answered, or never forwarded). Re-queued writes stay parked until
+    /// the next [`Self::advance`], so the driver always gets to check first.
     pub fn cancel_queued_forward(&mut self, id: ReqId) -> bool {
         let Some(pos) = self.fwd_queue.iter().position(|i| i.id == id) else {
             return false;
@@ -2032,8 +2048,8 @@ impl Replica {
         }
         if self.node.is_leader() {
             // Became the leader meanwhile: stage locally, in arrival order (never sent,
-            // so nothing else can stage them).
-            for item in core::mem::take(&mut self.fwd_queue) {
+            // so nothing else can stage them); parked ones on the next advance.
+            for item in self.take_dispatchable() {
                 self.fwd_release(&item.enc);
                 match fwd::decode_proposal(&item.enc) {
                     Ok(p) => self
@@ -2054,7 +2070,7 @@ impl Replica {
         self.maybe_probe();
         match self.cap(leader, term) {
             FwdCap::Capable { .. } => {
-                for item in core::mem::take(&mut self.fwd_queue) {
+                for item in self.take_dispatchable() {
                     self.send_forward_write(leader, item);
                 }
             }
@@ -2069,6 +2085,16 @@ impl Replica {
         }
     }
 
+    /// Takes the queued writes that may be dispatched now (in order), leaving the
+    /// parked ones queued.
+    fn take_dispatchable(&mut self) -> Vec<FwdItem> {
+        let (ready, parked): (Vec<_>, VecDeque<_>) = core::mem::take(&mut self.fwd_queue)
+            .into_iter()
+            .partition(|i| !i.parked);
+        self.fwd_queue = parked;
+        ready
+    }
+
     /// Sends a held write to `leader` as the leader of this replica's current term (the
     /// frame's term, recorded: only a refusal certificate of exactly it re-routes).
     fn send_forward_write(&mut self, leader: NodeId, item: FwdItem) {
@@ -2076,6 +2102,7 @@ impl Replica {
         let ctx = self.fwd_ctx;
         let term = self.node.send_forward(leader, ctx, item.enc.clone());
         self.stats.writes_forwarded += 1;
+        let charged = item.enc.len();
         self.fwd_inflight.insert(
             ctx,
             FwdWait {
@@ -2083,6 +2110,7 @@ impl Replica {
                 to: leader,
                 term,
                 answer: None,
+                charged,
             },
         );
     }
@@ -2119,7 +2147,10 @@ impl Replica {
                 self.fwd_refused = Some((from, sent_term));
                 if let Some(w) = self.fwd_inflight.remove(&ctx) {
                     self.stats.forwards_rerouted += 1;
-                    self.fwd_queue.push_back(w.item);
+                    // Still charged its encoded bytes (`charged == enc.len()`).
+                    let mut item = w.item;
+                    item.parked = true;
+                    self.fwd_queue.push_back(item);
                 }
                 return;
             }
@@ -2134,9 +2165,15 @@ impl Replica {
             Ok(fwd::Reply::Refused { .. }) | Err(_) => Err(StoreError::UncertainWrite),
         };
         if let Some(w) = self.fwd_inflight.get_mut(&ctx) {
-            let enc = core::mem::take(&mut w.item.enc);
+            // The request bytes are no longer needed; the retained answer is charged
+            // instead until the waiter resolves.
+            drop(core::mem::take(&mut w.item.enc));
+            let before = core::mem::replace(&mut w.charged, data.len());
             w.answer = Some((index, outcome));
-            self.fwd_held_bytes = self.fwd_held_bytes.saturating_sub(enc.len());
+            self.fwd_held_bytes = self
+                .fwd_held_bytes
+                .saturating_sub(before)
+                .saturating_add(data.len());
         }
     }
 
@@ -2151,7 +2188,7 @@ impl Replica {
             .collect();
         for ctx in done {
             if let Some(w) = self.fwd_inflight.remove(&ctx) {
-                self.fwd_release(&w.item.enc);
+                self.fwd_held_bytes = self.fwd_held_bytes.saturating_sub(w.charged);
                 if let Some((_, o)) = w.answer {
                     self.responses.push((w.item.id, Response::Proposal(o)));
                 }
@@ -2308,7 +2345,7 @@ impl Replica {
         }
         for ctx in expired {
             if let Some(w) = self.fwd_inflight.remove(&ctx) {
-                self.fwd_release(&w.item.enc);
+                self.fwd_held_bytes = self.fwd_held_bytes.saturating_sub(w.charged);
                 self.stats.proposal_timeouts += 1;
                 self.responses.push((
                     w.item.id,
@@ -3514,6 +3551,9 @@ mod forward_budget_tests {
         let mut cfg = HaConfig::new(0x5_4a91, id, &[1, 2, 3]);
         cfg.node.boot_nonce = 7;
         cfg.forward_writes = true;
+        // A 64 KiB WAL segment admits entries up to 8 KiB (`Replica::open` refuses
+        // the 512 KiB default).
+        cfg.max_entry_bytes = 8 << 10;
         let wal = MemStore::new(Geometry {
             segment_len: 64 << 10,
             slots: 4,
@@ -3597,6 +3637,76 @@ mod forward_budget_tests {
         );
         assert!(out.iter().all(|(id, _)| *id != 2));
         assert!(r.cancel_queued_forward(2));
+        assert_eq!(r.fwd_held_bytes, 0);
+    }
+
+    #[test]
+    fn a_requeued_write_waits_one_advance_for_the_abandonment_check() {
+        let (mut r, mut ck) = follower(2);
+        r.submit(1, put(1));
+        r.fwd_queue.front_mut().unwrap().parked = true;
+        let held = r.fwd_held_bytes;
+        // Parked: nothing dispatches it in this advance (`take_dispatchable`).
+        assert!(r.take_dispatchable().is_empty());
+        assert_eq!(r.queued_forwards().collect::<Vec<_>>(), vec![1]);
+        // The driver sees it queued and cancels it before it is ever dispatched.
+        assert!(r.cancel_queued_forward(1));
+        assert_eq!(r.fwd_held_bytes, 0);
+        assert!(held > 0);
+        let out = answers(&mut r, &mut ck);
+        assert!(
+            out.iter()
+                .any(|(id, resp)| *id == 1 && *resp == Response::Proposal(Err(FWD_CANCELLED))),
+            "{out:?}"
+        );
+        // An unparked write is dispatchable; `advance` unparks the rest.
+        r.submit(2, put(2));
+        r.fwd_queue.front_mut().unwrap().parked = true;
+        let _ = answers(&mut r, &mut ck);
+        assert!(r.fwd_queue.iter().all(|i| !i.parked));
+        assert_eq!(r.take_dispatchable().len(), 1);
+    }
+
+    #[test]
+    fn a_retained_answer_is_charged_until_its_waiter_resolves() {
+        let (mut r, _ck) = follower(2);
+        r.submit(1, put(1));
+        let item = r.fwd_queue.pop_front().unwrap();
+        let req_len = item.enc.len();
+        assert_eq!(r.fwd_held_bytes, req_len);
+        r.fwd_inflight.insert(
+            9,
+            FwdWait {
+                item,
+                to: 1,
+                term: 0,
+                answer: None,
+                charged: req_len,
+            },
+        );
+        let reply = fwd::encode_reply(
+            &Err(StoreError::Transient(fwd::GENERIC_TRANSIENT)),
+            MAX_FORWARD_BYTES,
+        );
+        // Not yet applied locally (index far ahead): the answer is retained.
+        r.forward_answered(1, 9, u64::MAX, &reply);
+        assert_eq!(r.fwd_held_bytes, reply.len());
+        assert_eq!(r.fwd_inflight.get(&9).map(|w| w.charged), Some(reply.len()));
+        assert!(
+            r.fwd_inflight
+                .get(&9)
+                .is_some_and(|w| w.item.enc.is_empty())
+        );
+        // Resolving the waiter releases the charge.
+        r.fwd_inflight
+            .get_mut(&9)
+            .unwrap()
+            .answer
+            .as_mut()
+            .unwrap()
+            .0 = 0;
+        r.resolve_forwards();
+        assert!(r.fwd_inflight.is_empty());
         assert_eq!(r.fwd_held_bytes, 0);
     }
 

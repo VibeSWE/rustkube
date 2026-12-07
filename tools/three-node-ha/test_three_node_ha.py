@@ -306,6 +306,20 @@ class OpLog:
         }
 
 
+def conflict_readback(status: int, got: str | None, value: str) -> str:
+    """Verdict on the read-back after a create answered `409` / `AlreadyExists`.
+
+    Probe names are unique per operation and probes are never deleted, so the
+    conflict proves the object exists: `"ok"` when it carries this operation's
+    value, `STALE_READ` (an integrity violation) for a definitive `404` or a
+    different value, `"unknown"` for anything non-definitive (retry)."""
+    if status == 200:
+        return "ok" if got == value else STALE_READ
+    if status == 404:
+        return STALE_READ
+    return "unknown"
+
+
 def integrity_violations(window: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Failures of a window that are integrity violations (an acknowledged write read
     back missing or with another value): never tolerated, in any phase."""
@@ -369,6 +383,16 @@ def transfer_expected(stopping_binary: str, base: Path, upgrade: Path | None) ->
     if upgrade is None:
         return stopping_binary == str(base)
     return stopping_binary == str(upgrade)
+
+
+def kubectl_get_status(res: subprocess.CompletedProcess[str]) -> int:
+    """HTTP-like status of a `kubectl get`: `200` on success, `404` for a
+    definitive `NotFound`, else `0` (unknown)."""
+    if res.returncode == 0:
+        return 200
+    if "NotFound" in (res.stderr or ""):
+        return 404
+    return 0
 
 
 def ring_from(voters: list[int], start: int) -> list[int]:
@@ -534,11 +558,20 @@ class Cluster:
                 return True
             if code == 409:
                 # Only an earlier ambiguous attempt of THIS op can have created it.
-                gcode, got = self._api_get_value(vid, name)
-                if gcode == 200 and got == value:
+                try:
+                    gcode, got = self._api_get_value(vid, name)
+                except OSError as e:
+                    gcode, got = 0, str(e)
+                verdict = conflict_readback(gcode, got, value)
+                if verdict == "ok":
                     return True
-                last = f"409 and stored value {got!r} (GET {gcode})"
-                break
+                if verdict == STALE_READ:
+                    self.api_log.fail(time.monotonic(), f"api-{STALE_READ}", f"{name} on voter {vid}: 409 then GET {gcode} {got!r}")
+                    return False
+                last = f"409 and GET {gcode} {got!r}"
+                self.api_log.retried()
+                time.sleep(0.05)
+                continue
             last = f"voter {vid}: {code} {raw[:160]!r}"
             if 400 <= code < 500 and code != 429:
                 break
@@ -626,14 +659,21 @@ class Cluster:
             err = res.stderr.strip()
             if kind == "write" and "AlreadyExists" in err:
                 get = self.kubectl(vid, ["get", "configmap", name, "-o", "json"])
+                status = kubectl_get_status(get)
                 try:
-                    got = cm_value(json.loads(get.stdout)) if get.returncode == 0 else None
+                    got = cm_value(json.loads(get.stdout)) if status == 200 else None
                 except ValueError:
-                    got = None
-                if got == value:
+                    status, got = 0, None
+                verdict = conflict_readback(status, got, value)
+                if verdict == "ok":
                     return True
-                last = f"AlreadyExists with value {got!r}"
-                break
+                if verdict == STALE_READ:
+                    self.kubectl_log.fail(time.monotonic(), f"kubectl-{STALE_READ}", f"{name} on voter {vid}: AlreadyExists then {status} {got!r}")
+                    return False
+                last = f"AlreadyExists and get rc={get.returncode} {get.stderr.strip()[:160]}"
+                self.kubectl_log.retried()
+                time.sleep(0.1)
+                continue
             if kind == "read" and "NotFound" in err:
                 self.kubectl_log.fail(time.monotonic(), f"kubectl-{STALE_READ}", f"{name} on voter {vid}: NotFound")
                 return False

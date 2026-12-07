@@ -986,6 +986,17 @@ where
                     reason,
                 };
             }
+            // HA voter: a mutation or a connect / upgrade subresource is authorized
+            // (impersonation included) only against an RBAC snapshot at least as new
+            // as a linearizable read, and only once this voter installed its
+            // persisted admission configuration (`RbacFreshness`).
+            if let Some(fresh) = &shared.rbac_fresh {
+                if needs_fresh_policy(method, path, req.headers()) {
+                    if let Err(why) = Box::pin(fresh.ensure_fresh()).await {
+                        return rbac_not_fresh(accept, caller, why);
+                    }
+                }
+            }
             if imp.is_empty() {
                 caller
             } else {
@@ -1088,8 +1099,21 @@ fn apf_rejected(err: &ApfError, identity: Identity) -> HandleOutcome {
     }
 }
 
+/// Requests an HA voter serves only behind [`RbacFreshness`]: every mutating verb,
+/// every connect subresource (`pods/{exec,attach,portforward,log,proxy}`,
+/// `services/proxy`, `nodes/proxy` — `GET` included: an exec / attach / portforward
+/// upgrade is a `GET`), any HTTP upgrade and any other method (`CONNECT`).
+fn needs_fresh_policy(method: Method, path: &str, headers: &http::HeaderMap) -> bool {
+    matches!(
+        method,
+        Method::Post | Method::Put | Method::Patch | Method::Delete | Method::Other
+    ) || headers.contains_key(http::header::UPGRADE)
+        || ProxyRoute::parse(path).is_some()
+}
+
 /// `503 Service Unavailable` + `Retry-After: 1`: the follower RBAC freshness barrier
-/// could not be established ([`RbacFreshness`]).
+/// (or the initial admission configuration gate) could not be passed
+/// ([`RbacFreshness`]).
 #[cold]
 #[inline(never)]
 fn rbac_not_fresh(accept: &str, identity: Identity, why: &'static str) -> HandleOutcome {
@@ -1201,20 +1225,6 @@ where
                 status_code,
                 reason,
             };
-        }
-    }
-
-    // A Raft follower authorizes a mutation only against an RBAC snapshot at least
-    // as new as a linearizable read (a grant revoked on the leader never writes
-    // through a lagging follower).
-    if let Some(fresh) = &shared.rbac_fresh {
-        if matches!(
-            method,
-            Method::Post | Method::Put | Method::Patch | Method::Delete
-        ) {
-            if let Err(why) = Box::pin(fresh.ensure_fresh()).await {
-                return rbac_not_fresh(accept, identity, why);
-            }
         }
     }
 
@@ -1688,6 +1698,39 @@ async fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The HA policy barrier covers every mutation and every connect / upgrade
+    /// subresource — `GET` exec / attach / portforward included — but no plain read.
+    #[test]
+    fn fresh_policy_covers_mutations_and_connect_subresources() {
+        let none = http::HeaderMap::new();
+        let cm = "/api/v1/namespaces/default/configmaps";
+        for m in [
+            Method::Post,
+            Method::Put,
+            Method::Patch,
+            Method::Delete,
+            Method::Other,
+        ] {
+            assert!(needs_fresh_policy(m, cm, &none), "{m:?}");
+        }
+        for sub in ["exec", "attach", "portforward", "log", "proxy/healthz"] {
+            let path = format!("/api/v1/namespaces/default/pods/p/{sub}");
+            assert!(needs_fresh_policy(Method::Get, &path, &none), "{path}");
+        }
+        assert!(needs_fresh_policy(
+            Method::Get,
+            "/api/v1/nodes/n1/proxy/stats",
+            &none
+        ));
+        let mut upgrade = http::HeaderMap::new();
+        upgrade.insert(http::header::UPGRADE, HeaderValue::from_static("SPDY/3.1"));
+        assert!(needs_fresh_policy(Method::Get, cm, &upgrade));
+        for m in [Method::Get, Method::Head, Method::Options] {
+            assert!(!needs_fresh_policy(m, cm, &none), "{m:?}");
+            assert!(!needs_fresh_policy(m, "/readyz", &none), "{m:?}");
+        }
+    }
     use rustls::server::danger::ClientCertVerifier as _;
     use rustls_pki_types::{CertificateDer, UnixTime};
 

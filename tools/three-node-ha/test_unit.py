@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -230,6 +232,56 @@ class Verdicts(unittest.TestCase):
         probs = g.raft_sample_problems(samples, {"rolling": (0.0, 1.0), "sigkill": (4.0, 5.0)})
         self.assertEqual(len(probs), 1)
         self.assertIn("sigkill", probs[0])
+
+
+class ConflictReadback(unittest.TestCase):
+    def test_conflict_then_missing_or_foreign_value_is_an_integrity_violation(self) -> None:
+        self.assertEqual(g.conflict_readback(200, "v", "v"), "ok")
+        self.assertEqual(g.conflict_readback(200, "other", "v"), g.STALE_READ)
+        self.assertEqual(g.conflict_readback(200, None, "v"), g.STALE_READ)
+        self.assertEqual(g.conflict_readback(404, None, "v"), g.STALE_READ)
+        for status in (0, 500, 503, 504, 429):
+            self.assertEqual(g.conflict_readback(status, None, "v"), "unknown")
+
+    def test_kubectl_get_status(self) -> None:
+        cp = subprocess.CompletedProcess
+        self.assertEqual(g.kubectl_get_status(cp([], 0, "{}", "")), 200)
+        nf = 'Error from server (NotFound): configmaps "x" not found'
+        self.assertEqual(g.kubectl_get_status(cp([], 1, "", nf)), 404)
+        self.assertEqual(g.kubectl_get_status(cp([], 1, "", "connection refused")), 0)
+        self.assertEqual(g.kubectl_get_status(cp([], 124, "", "timeout")), 0)
+
+    def test_both_probers_record_a_stale_read_after_a_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            c = g.Cluster(root, root / "server", root / "kubectl", None)
+            c.set_up(1, True)
+            # API prober: create -> 409, read-back -> 404.
+            calls: list[str] = []
+
+            def api(vid: int, method: str, path: str, body: bytes | None = None) -> tuple[int, bytes]:
+                calls.append(method)
+                return (409, b"") if method == "POST" else (404, b"")
+
+            c._api = api  # type: ignore[method-assign]
+            self.assertFalse(c._api_write(1, "probe-api-000001", "v"))
+            self.assertEqual(calls, ["POST", "GET"])
+            bad = g.integrity_violations(c.api_log.window(0.0, time.monotonic() + 1))
+            self.assertEqual(len(bad), 1)
+            # kubectl prober: AlreadyExists -> get returns another value.
+            other = json.dumps(g.probe_cm_manifest("probe-kubectl-00001", "foreign"))
+
+            def kubectl(vid: int, args: list[str], stdin_text: str | None = None, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+                if args[0] == "create":
+                    return subprocess.CompletedProcess(args, 1, "", "Error from server (AlreadyExists): exists")
+                return subprocess.CompletedProcess(args, 0, other, "")
+
+            c.kubectl = kubectl  # type: ignore[method-assign]
+            ok = c._kubectl_op(1, "write", "probe-kubectl-00001", "mine", ["create", "-f", "-"], "{}")
+            self.assertFalse(ok)
+            bad = g.integrity_violations(c.kubectl_log.window(0.0, time.monotonic() + 1))
+            self.assertEqual(len(bad), 1)
+            self.assertIn("AlreadyExists", bad[0]["detail"])
 
 
 class UpgradeMode(unittest.TestCase):

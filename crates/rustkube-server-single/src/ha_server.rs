@@ -285,6 +285,9 @@ pub(crate) struct HaBringupArgs {
     pub(crate) rbac_syncer_healthy: Arc<AtomicBool>,
     pub(crate) admission_syncer_healthy: Arc<AtomicBool>,
     pub(crate) bootstrap_reconciled: Arc<AtomicBool>,
+    /// Latched once the initial persisted admission configuration is installed (gates
+    /// mutations, [`RbacFreshness`]).
+    pub(crate) admission_installed: Arc<AtomicBool>,
     pub(crate) controllers_leading: Arc<AtomicBool>,
     pub(crate) scheduler_leading: Arc<AtomicBool>,
     pub(crate) component_health: Arc<ComponentHealthTracker>,
@@ -313,6 +316,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         rbac_syncer_healthy,
         admission_syncer_healthy,
         bootstrap_reconciled,
+        admission_installed,
         controllers_leading,
         scheduler_leading,
         component_health,
@@ -510,6 +514,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         drain_join_set(&mut tasks).await;
         return;
     }
+    admission_installed.store(true, Ordering::Release);
 
     // Reload persisted CRDs and reconcile any uninitialized ResourceQuotas
     // before flipping `/readyz` to `200 ok`.
@@ -942,31 +947,40 @@ const RBAC_PREFIXES: [&[u8]; 4] = [
     PREFIX_ROLEBINDINGS,
 ];
 
-/// Linearizable RBAC freshness barrier for mutating requests served by a Raft
-/// follower (Astra R1 P1 of `three-node-ha`).
+/// Linearizable RBAC freshness barrier (plus the initial admission configuration
+/// gate) for the requests an HA voter authorizes only against current policy:
+/// mutations and connect / upgrade subresources (Astra R1/R2 of `three-node-ha`).
 ///
 /// A follower's RBAC snapshot follows its own (possibly lagging) apply stream, and a
 /// write it forwards is staged by the leader without re-authorization: authorizing it
-/// against that snapshot could let a grant already revoked on the leader still
-/// write. Before authorizing, the follower therefore takes a ReadIndex `need`
-/// (linearizable: every write acknowledged before this request is applied locally
-/// once it returns) and requires the published RBAC snapshot to reflect at least
-/// `need`:
+/// (or the impersonation it carries) against that snapshot could let a grant already
+/// revoked on the leader still act. Before authentication-time impersonation and
+/// authorization, the voter therefore takes a ReadIndex `need` (linearizable: every
+/// write acknowledged before this request is applied locally once it returns) and
+/// requires the published RBAC snapshot to reflect at least `need`:
 ///
 /// * published at `>= need`: fresh;
 /// * else (single-flight) the RBAC objects live at `need` are compared with those of
 ///   the published revision `p` — none modified after `p` and the same count means the
-///   identical set (a key alive at `need` with `mod_rev <= p` is unchanged since `p`),
-///   so the snapshot is fresh through `need` without a reload;
+///   identical set (a key alive at `need` with `mod_rev <= p` is unchanged since `p`) —
+///   and the publisher's revision advances to `need` atomically with its stale-check
+///   ([`RbacSnapshotPublisher::certify_current`]), so the RBAC syncer can never
+///   install an older snapshot afterwards;
 /// * else the snapshot is reloaded at a ReadIndex `>= need` and published.
 ///
-/// Anything else (no quorum, timeout, storage error) fails closed: `503` + `Retry-After`.
-/// The Raft leader is exempt (its own writes are the newest RBAC state it stages).
+/// A Raft leader runs the barrier once per leadership term (a new leader's snapshot
+/// may predate policy committed by its predecessor) and skips it afterwards in that
+/// term. Every request is refused until this voter installed its persisted admission
+/// configuration. Anything else (no quorum, timeout, storage error) fails closed:
+/// `503` + `Retry-After`.
 pub(crate) struct RbacFreshness {
     ha: Arc<HaRaftStore>,
     publisher: Arc<RbacSnapshotPublisher>,
-    /// A revision through which the published snapshot is verified current.
-    fresh_through: std::sync::atomic::AtomicU64,
+    /// Set once this voter installed its initial persisted admission configuration.
+    admission_installed: Arc<AtomicBool>,
+    /// The Raft term in which this voter, as the leader, completed a barrier (`0`:
+    /// none).
+    leader_term: std::sync::atomic::AtomicU64,
     /// Single-flight slot: `(revision, RBAC object count at it)` of the last published
     /// revision counted.
     counted: tokio::sync::Mutex<Option<(Revision, u64)>>,
@@ -975,17 +989,23 @@ pub(crate) struct RbacFreshness {
 impl std::fmt::Debug for RbacFreshness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RbacFreshness")
-            .field("fresh_through", &self.fresh_through)
+            .field("admission_installed", &self.admission_installed)
+            .field("leader_term", &self.leader_term)
             .finish_non_exhaustive()
     }
 }
 
 impl RbacFreshness {
-    pub(crate) fn new(ha: Arc<HaRaftStore>, publisher: Arc<RbacSnapshotPublisher>) -> Self {
+    pub(crate) fn new(
+        ha: Arc<HaRaftStore>,
+        publisher: Arc<RbacSnapshotPublisher>,
+        admission_installed: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             ha,
             publisher,
-            fresh_through: std::sync::atomic::AtomicU64::new(0),
+            admission_installed,
+            leader_term: std::sync::atomic::AtomicU64::new(0),
             counted: tokio::sync::Mutex::new(None),
         }
     }
@@ -994,19 +1014,28 @@ impl RbacFreshness {
         self.publisher
             .published_revision()
             .is_some_and(|p| p >= need)
-            || self.fresh_through.load(Ordering::Acquire) >= need.get()
     }
 
-    /// `Ok` once the RBAC snapshot this replica authorizes with is at least as new as
-    /// a linearizable read issued now (immediately on the Raft leader); `Err` (a
-    /// reason, answer `503`) when that cannot be established in time.
+    /// `Ok` once this voter installed its admission configuration and the RBAC
+    /// snapshot it authorizes with is at least as new as a linearizable read issued
+    /// now (on the leader: once per leadership term); `Err` (a reason, answer `503`)
+    /// when that cannot be established in time.
     pub(crate) async fn ensure_fresh(&self) -> Result<(), &'static str> {
-        if self.ha.leader_hint() == self.ha.id() {
+        if !self.admission_installed.load(Ordering::Acquire) {
+            return Err("initial admission configuration not installed yet");
+        }
+        let term = self.ha.term_hint();
+        let leading = self.ha.leader_hint() == self.ha.id();
+        if leading && term != 0 && self.leader_term.load(Ordering::Acquire) == term {
             return Ok(());
         }
         tokio::time::timeout(RBAC_FRESH_TIMEOUT, self.barrier())
             .await
-            .unwrap_or(Err("RBAC freshness barrier timed out"))
+            .unwrap_or(Err("RBAC freshness barrier timed out"))?;
+        if leading && self.ha.leader_hint() == self.ha.id() && self.ha.term_hint() == term {
+            self.leader_term.store(term, Ordering::Release);
+        }
+        Ok(())
     }
 
     async fn barrier(&self) -> Result<(), &'static str> {
@@ -1030,8 +1059,7 @@ impl RbacFreshness {
             if let Some(base) = base {
                 *counted = Some((p, base));
                 if let Ok((n, newest)) = rbac_digest(&*self.ha, need).await {
-                    if n == base && newest <= p {
-                        self.fresh_through.fetch_max(need.get(), Ordering::AcqRel);
+                    if n == base && newest <= p && self.publisher.certify_current(p, need) {
                         return Ok(());
                     }
                 }
@@ -1041,7 +1069,7 @@ impl RbacFreshness {
             .await
             .map_err(|_| "RBAC freshness barrier: snapshot reload failed")?;
         self.publisher.publish(&cache, rev);
-        if rev >= need {
+        if self.fresh_for(need) {
             Ok(())
         } else {
             Err("RBAC freshness barrier: reload behind the read index")

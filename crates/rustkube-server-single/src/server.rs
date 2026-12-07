@@ -2139,9 +2139,11 @@ async fn start_ha_control_plane(
     let rbac_publisher = Arc::new(RbacSnapshotPublisher::new(snapshot_store));
     // Followers authorize mutations only against an RBAC snapshot at least as new as
     // a linearizable read (`RbacFreshness`).
+    let admission_installed = Arc::new(AtomicBool::new(false));
     let rbac_fresh = Arc::new(RbacFreshness::new(
         Arc::clone(&ha_store),
         Arc::clone(&rbac_publisher),
+        Arc::clone(&admission_installed),
     ));
     let api_https = match serve_https(
         api_listener,
@@ -2241,6 +2243,7 @@ async fn start_ha_control_plane(
             rbac_syncer_healthy: Arc::clone(&rbac_syncer_healthy),
             admission_syncer_healthy: Arc::clone(&admission_syncer_healthy),
             bootstrap_reconciled: Arc::clone(&bootstrap_reconciled),
+            admission_installed,
             controllers_leading: Arc::clone(&controllers_leading),
             scheduler_leading: Arc::clone(&scheduler_leading),
             component_health: Arc::clone(&component_health),
