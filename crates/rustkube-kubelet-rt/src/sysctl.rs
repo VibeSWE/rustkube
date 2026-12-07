@@ -70,12 +70,19 @@ fn rt_err(what: &str, e: &dyn core::fmt::Display) -> Error {
 }
 
 /// Validates `sysctls` (normalized names) for a sandbox with
-/// (`host_network = false`) or without a network namespace of its own.
+/// (`host_network = false`) or without a network namespace of its own, and
+/// with (`host_ipc = false`) or without an IPC namespace of its own.
 ///
 /// # Errors
 /// [`ErrorKind::Config`] for a non-namespaced, user-namespace or malformed
-/// name, a bad value, or a network sysctl of a `hostNetwork` sandbox.
-pub fn plan(sysctls: &[(String, String)], host_network: bool) -> Result<Vec<SysctlWrite>> {
+/// name, a bad value, a network sysctl of a `hostNetwork` sandbox, or an IPC
+/// sysctl of a `hostIPC` sandbox (it would rewrite the node's IPC namespace;
+/// upstream kubelet: "not allowed with host ipc enabled").
+pub fn plan(
+    sysctls: &[(String, String)],
+    host_network: bool,
+    host_ipc: bool,
+) -> Result<Vec<SysctlWrite>> {
     sysctls
         .iter()
         .map(|(name, value)| {
@@ -93,6 +100,11 @@ pub fn plan(sysctls: &[(String, String)], host_network: bool) -> Result<Vec<Sysc
             if ns == Namespace::Net && host_network {
                 return Err(invalid(format!(
                     "sysctl {name:?} not allowed with host Net enabled"
+                )));
+            }
+            if ns == Namespace::Ipc && host_ipc {
+                return Err(invalid(format!(
+                    "sysctl {name:?} not allowed with host IPC enabled"
                 )));
             }
             if !valid_value(value) {
@@ -326,6 +338,7 @@ mod tests {
                 kv("kernel.domainname", "example"),
             ],
             false,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -363,19 +376,34 @@ mod tests {
             kv("kernel.shm_rmid_forced", "1\n0"),
             kv("kernel.shm_rmid_forced", "1\r"),
         ] {
-            assert!(plan(std::slice::from_ref(&bad), false).is_err(), "{bad:?}");
+            assert!(
+                plan(std::slice::from_ref(&bad), false, false).is_err(),
+                "{bad:?}"
+            );
         }
-        let e = plan(&[kv("net.ipv4.tcp_syncookies", "1")], true).unwrap_err();
+        let e = plan(&[kv("net.ipv4.tcp_syncookies", "1")], true, false).unwrap_err();
         assert!(e.detail().contains("host Net"), "{e}");
         // IPC sysctls stay allowed: a `hostNetwork` sandbox still has its own ipc ns.
-        assert!(plan(&[kv("kernel.shm_rmid_forced", "1")], true).is_ok());
+        assert!(plan(&[kv("kernel.shm_rmid_forced", "1")], true, false).is_ok());
+        // `hostIPC`: no IPC namespace of its own, so IPC sysctls (they would
+        // rewrite the node's) are refused while net / uts ones stay allowed.
+        for ipc in [
+            "kernel.shm_rmid_forced",
+            "kernel.msgmax",
+            "fs.mqueue.msg_max",
+        ] {
+            let e = plan(&[kv(ipc, "1")], false, true).unwrap_err();
+            assert!(e.detail().contains("host IPC"), "{ipc}: {e}");
+        }
+        assert!(plan(&[kv("net.ipv4.tcp_syncookies", "1")], false, true).is_ok());
+        assert!(plan(&[kv("kernel.domainname", "x")], true, true).is_ok());
     }
 
     #[test]
     fn apply_refuses_missing_planted_and_symlinked_pins() {
         let dir = scratch("pins");
         let sb = dir.join("sandboxes").join("pod-1");
-        let w = || plan(&[kv("kernel.shm_rmid_forced", "1")], false).unwrap();
+        let w = || plan(&[kv("kernel.shm_rmid_forced", "1")], false, false).unwrap();
         let e = apply(&dir, "pod-1", false, w()).unwrap_err();
         assert!(e.detail().contains("open sandbox namespace pin"), "{e}");
         // A planted regular file is not an nsfs pin.

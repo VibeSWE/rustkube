@@ -244,6 +244,21 @@ pub fn join_procs(dir: &std::fs::File) -> io::Result<()> {
     write_at(dir, "cgroup.procs", "0")
 }
 
+/// Moves process `pid` (a raw pid of the caller's PID namespace) into the
+/// cgroup pinned by `dir` (`cgroup.procs` ← `pid`, descriptor-relative).
+///
+/// # Errors
+/// `pid <= 0` or a write failure.
+pub fn join_pid_at(dir: &std::fs::File, pid: i32) -> io::Result<()> {
+    if pid <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cgroup.procs: invalid pid",
+        ));
+    }
+    write_at(dir, "cgroup.procs", &pid.to_string())
+}
+
 /// Writes `1` to `cgroup.kill` of the cgroup pinned by `dir`.
 ///
 /// # Errors

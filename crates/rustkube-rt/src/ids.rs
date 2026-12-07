@@ -169,6 +169,22 @@ pub fn pod_cgroup(cgroup_parent: &Path, pod: &PodUid) -> Result<PathBuf, &'stati
     child_path(cgroup_parent, &name)
 }
 
+/// Name of the pod cgroup leaf holding a `shareProcessNamespace` sandbox's
+/// PID-namespace reaper (`rustkube-launch pidns-init`). `@` is outside the
+/// [`ContainerId`] alphabet and no cgroupfs control file contains it, so it
+/// can never alias a container leaf (`ctr-<id>`), a pre-R2 bare `<id>`
+/// leaf, or a pod cgroup control file.
+pub const PIDNS_INIT_LEAF: &str = "@pidns-init";
+
+/// cgroup v2 leaf of a shared-PID sandbox's reaper:
+/// `<cgroup_parent>/pod-<uid>/@pidns-init` ([`PIDNS_INIT_LEAF`]).
+///
+/// # Errors
+/// See [`child_path`].
+pub fn pidns_init_leaf(cgroup_parent: &Path, pod: &PodUid) -> Result<PathBuf, &'static str> {
+    child_path(&pod_cgroup(cgroup_parent, pod)?, PIDNS_INIT_LEAF)
+}
+
 /// Sandbox directory: `<run_dir>/sandboxes/<uid>`.
 ///
 /// # Errors
@@ -181,6 +197,23 @@ pub fn sandbox_dir(run_dir: &Path, pod: &PodUid) -> Result<PathBuf, &'static str
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// The reaper leaf never aliases a container leaf, a legacy bare-id
+    /// leaf, or a cgroupfs control file.
+    #[test]
+    fn pidns_init_leaf_never_aliases_a_container_leaf() {
+        let pod = PodUid::new("pod-1").unwrap();
+        let parent = Path::new("/sys/fs/cgroup/rk");
+        let leaf = pidns_init_leaf(parent, &pod).unwrap();
+        assert_eq!(leaf, Path::new("/sys/fs/cgroup/rk/pod-pod-1/@pidns-init"));
+        assert!(ContainerId::new(PIDNS_INIT_LEAF).is_none());
+        assert!(ContainerId::new("pidns-init").is_some_and(|id| {
+            container_leaf(parent, &pod, &id).unwrap() != leaf
+                && legacy_container_leaf(parent, &pod, &id).is_none_or(|l| l != leaf)
+        }));
+        assert!(!PIDNS_INIT_LEAF.starts_with(LEAF_PREFIX));
+        assert!(!PIDNS_INIT_LEAF.contains('.') && !PIDNS_INIT_LEAF.contains('/'));
+    }
 
     #[test]
     fn pod_uid_validation() {

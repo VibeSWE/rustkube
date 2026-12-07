@@ -920,13 +920,31 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
     }
     let wants_user_ns =
         cfg.user_namespace_required || cfg.user_ns.is_some() || cfg.user_namespace.is_some();
-    if cfg.host_network && wants_user_ns {
-        // KEP-127: a pod user namespace requires pod-owned net/ipc/pid
-        // namespaces, so `hostNetwork` + `hostUsers: false` is invalid.
+    // KEP-127: a pod user namespace requires pod-owned net/ipc/pid
+    // namespaces, so `hostNetwork` / `hostPID` / `hostIPC` + `hostUsers:
+    // false` is invalid (upstream Pod validation forbids all three).
+    for (on, field) in [
+        (cfg.host_network, "hostNetwork"),
+        (cfg.host_pid, "hostPID"),
+        (cfg.host_ipc, "hostIPC"),
+    ] {
+        if on && wants_user_ns {
+            return Err(Error::new(
+                ErrorKind::Config,
+                format!(
+                    "pod {}: {field} cannot be combined with hostUsers: false",
+                    cfg.pod_uid
+                ),
+            ));
+        }
+    }
+    if cfg.host_pid && cfg.share_pid {
+        // Upstream `validateHostNetwork`/`ValidatePodSpec`:
+        // "ShareProcessNamespace and HostPID cannot both be enabled".
         return Err(Error::new(
             ErrorKind::Config,
             format!(
-                "pod {}: hostNetwork cannot be combined with hostUsers: false",
+                "pod {}: shareProcessNamespace and hostPID cannot both be enabled",
                 cfg.pod_uid
             ),
         ));
@@ -972,7 +990,7 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
     };
     // Fail closed before the runtime is contacted: only namespaced,
     // well-formed sysctls this sandbox owns the namespace of.
-    sysctl::plan(&cfg.sysctls, cfg.host_network)?;
+    sysctl::plan(&cfg.sysctls, cfg.host_network, cfg.host_ipc)?;
     let hostname = if cfg.host_network && (cfg.hostname.is_empty() || cfg.hostname == cfg.name) {
         String::new()
     } else {
@@ -985,6 +1003,8 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
         hostname,
         share_pid: cfg.share_pid,
         host_network: cfg.host_network,
+        host_pid: cfg.host_pid,
+        host_ipc: cfg.host_ipc,
         user_ns,
     })
 }
@@ -2930,7 +2950,7 @@ impl PodRuntime for RtPodRuntime {
         // dispatch is actually implemented in `rustkube-rt`.
         let spec = sandbox_spec(cfg)?;
         let handler = cfg.runtime_handler.clone();
-        let sysctls = sysctl::plan(&cfg.sysctls, cfg.host_network)?;
+        let sysctls = sysctl::plan(&cfg.sysctls, cfg.host_network, cfg.host_ipc)?;
         let user_namespace = spec.user_ns.is_some();
         self.blocking(move |i| {
             let uid = spec.pod_uid.clone();
@@ -2972,6 +2992,8 @@ impl PodRuntime for RtPodRuntime {
     fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
         let mut check_cfg = cfg.clone();
         if !check_cfg.host_network
+            && !check_cfg.host_pid
+            && !check_cfg.host_ipc
             && check_cfg.user_namespace_required
             && check_cfg.user_ns.is_none()
             && check_cfg.user_namespace.is_none()
@@ -4056,6 +4078,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn unsupported_shapes_are_rejected_explicitly() {
         let mut cfg = container_cfg();
         cfg.mounts.push(Mount {
@@ -4124,6 +4147,75 @@ mod tests {
         let mapped_custom = sandbox_spec(&sb_custom).expect("hostNetwork with custom hostname");
         assert!(mapped_custom.host_network);
         assert_eq!(mapped_custom.hostname, "custom-host");
+        // `kubectl debug node/…` / `--copy-to`: `hostPID`, `hostIPC` and
+        // `shareProcessNamespace` are forwarded verbatim …
+        for (host_pid, host_ipc, share_pid) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+            (false, true, true),
+        ] {
+            let sb = SandboxConfig {
+                pod_uid: "uid-hp".to_owned(),
+                hostname: "dbg".to_owned(),
+                host_pid,
+                host_ipc,
+                share_pid,
+                ..SandboxConfig::default()
+            };
+            let spec = sandbox_spec(&sb).expect("host pid/ipc / shared pid sandbox");
+            assert_eq!(
+                (spec.host_pid, spec.host_ipc, spec.share_pid),
+                (host_pid, host_ipc, share_pid)
+            );
+        }
+        // … but `hostPID` + `shareProcessNamespace` and `hostPID` /
+        // `hostIPC` + `hostUsers: false` fail closed before any launch.
+        let both = SandboxConfig {
+            pod_uid: "uid-hp".to_owned(),
+            hostname: "dbg".to_owned(),
+            host_pid: true,
+            share_pid: true,
+            ..SandboxConfig::default()
+        };
+        let e = sandbox_spec(&both).expect_err("hostPID + shareProcessNamespace");
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.to_string().contains("hostPID"), "{e}");
+        for (host_pid, host_ipc, field) in [(true, false, "hostPID"), (false, true, "hostIPC")] {
+            let sb = SandboxConfig {
+                pod_uid: "uid-hp".to_owned(),
+                hostname: "dbg".to_owned(),
+                host_pid,
+                host_ipc,
+                user_namespace_required: true,
+                user_ns: Some(rk_kubelet::runtime::UserNsMapping {
+                    host_start: 65_536,
+                    length: 65_536,
+                }),
+                ..SandboxConfig::default()
+            };
+            let e = sandbox_spec(&sb).expect_err("host namespace + hostUsers: false");
+            assert_eq!(e.kind(), ErrorKind::Config);
+            assert!(e.to_string().contains(field), "{e}");
+            // The pre-adoption check never relaxes it either.
+            let unmapped = SandboxConfig {
+                user_ns: None,
+                ..sb.clone()
+            };
+            let rt = RtPodRuntime::new(RtRuntimeConfig::default());
+            assert!(rt.check_sandbox(&unmapped).is_err(), "{field}");
+        }
+        // A `hostIPC` sandbox owns no IPC namespace: IPC sysctls are refused.
+        let ipc_sysctl = SandboxConfig {
+            pod_uid: "uid-hp".to_owned(),
+            hostname: "dbg".to_owned(),
+            host_ipc: true,
+            sysctls: vec![("kernel.shm_rmid_forced".to_owned(), "1".to_owned())],
+            ..SandboxConfig::default()
+        };
+        let e = sandbox_spec(&ipc_sysctl).expect_err("ipc sysctl with hostIPC");
+        assert!(e.to_string().contains("host IPC"), "{e}");
         let sb = SandboxConfig {
             pod_uid: "bad/uid".to_owned(),
             ..SandboxConfig::default()

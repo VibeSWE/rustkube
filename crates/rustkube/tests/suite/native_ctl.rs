@@ -57,6 +57,8 @@ fn sandbox(uid: &str, name: &str, state: SandboxState, created_ns: u64) -> Sandb
             hostname: name.to_owned(),
             share_pid: false,
             host_network: false,
+            host_pid: false,
+            host_ipc: false,
             user_ns: None,
         },
         state,

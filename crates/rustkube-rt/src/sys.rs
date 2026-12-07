@@ -10,6 +10,9 @@
 //!   ([`ns_get_userns`]); same reason (no typed rustix wrapper, `ioctl` is `unsafe`).
 //! * `unshare(2)` — `rustix::thread::unshare` is deprecated in favour of
 //!   `unshare_unsafe`, because `CLONE_FILES` can strand fds created by other threads.
+//! * `signal(SIGCHLD, SIG_IGN)` ([`ignore_sigchld`]) — rustix 1.1.6 exposes
+//!   `sigaction` only through its unstable `runtime` module; the shared-PID
+//!   pod reaper needs the kernel's auto-reap disposition and nothing else.
 //! * [`spawn_forked`] — `CommandExt::pre_exec`: `rustkube-launch exec` `fork`s
 //!   **itself** (no intermediate `execve` of a helper) and runs a setup hook in the
 //!   child — `setns(mnt)`, `chdir`, identity — right before the user command's
@@ -261,11 +264,38 @@ pub struct MountAttrRaw {
 const _: () = assert!(std::mem::size_of::<MountAttrRaw>() == 32);
 
 unsafe extern "C" {
+    fn signal(signum: core::ffi::c_int, handler: usize) -> usize;
     fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
     fn setfsuid(fsuid: u32) -> core::ffi::c_int;
     fn setfsgid(fsgid: u32) -> core::ffi::c_int;
     fn prctl(option: core::ffi::c_int, ...) -> core::ffi::c_int;
     fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
+}
+
+/// `SIGCHLD` (`asm-generic/signal.h`, all supported architectures).
+const SIGCHLD: core::ffi::c_int = 17;
+/// `SIG_IGN` (`(__sighandler_t)1`).
+const SIG_IGN: usize = 1;
+/// `SIG_ERR` (`(__sighandler_t)-1`).
+const SIG_ERR: usize = usize::MAX;
+
+/// Sets `SIGCHLD` to `SIG_IGN` for the calling process: children (and, for
+/// a PID-namespace init, every orphan reparented to it) are reaped by the
+/// kernel on exit (POSIX.1-2001 `SA_NOCLDWAIT` semantics) — the
+/// shared-PID pod reaper's whole job, with no handler code at all.
+///
+/// # Errors
+/// `signal(2)` failure.
+pub fn ignore_sigchld() -> io::Result<()> {
+    // SAFETY: installs the kernel-handled `SIG_IGN` disposition — no Rust (or
+    // any user) code ever runs in signal context, so there is no
+    // async-signal-safety or reentrancy obligation; `signal` only reads its
+    // two integer arguments.
+    let prev = unsafe { signal(SIGCHLD, SIG_IGN) };
+    if prev == SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Closes a raw file descriptor inside a freshly forked `pre_exec` child hook
@@ -789,6 +819,55 @@ pub fn ns_get_userns<Fd: AsFd>(ns: Fd) -> io::Result<std::os::fd::OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`ignore_sigchld`] makes the kernel reap exited children (no zombie is
+    /// ever left for `waitpid`). Runs in a re-executed copy of this test
+    /// binary: the disposition is process-wide and would break every other
+    /// test's `Command::wait` here.
+    #[test]
+    #[allow(clippy::zombie_processes)] // the point: the kernel reaps it
+    fn ignore_sigchld_auto_reaps_children() {
+        use std::process::{Command, Stdio};
+        const INNER: &str = "RK_RT_TEST_IGNORE_SIGCHLD_INNER";
+        const NAME: &str = "sys::tests::ignore_sigchld_auto_reaps_children";
+        if std::env::var_os(INNER).is_some() {
+            ignore_sigchld().unwrap();
+            let child = Command::new("true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let gone = (0..200).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                !std::path::Path::new(&format!("/proc/{pid}")).exists()
+            });
+            assert!(gone, "child {pid} stayed a zombie with SIGCHLD ignored");
+            // Nothing left to wait for: the kernel already reaped it.
+            assert_eq!(
+                rustix::process::wait(rustix::process::WaitOptions::NOHANG)
+                    .map(|r| r.map(|(p, _)| p.as_raw_nonzero().get())),
+                Err(rustix::io::Errno::CHILD)
+            );
+            return;
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(INNER, "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "inner run failed ({}):\n{text}",
+            out.status
+        );
+    }
 
     #[test]
     fn ns_get_userns_returns_the_owner_of_our_namespaces() {

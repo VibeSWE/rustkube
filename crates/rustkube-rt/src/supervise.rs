@@ -373,6 +373,9 @@ pub fn launch_spec(
         tty: spec.tty,
         tty_size: None,
         host_network: false,
+        host_ipc: false,
+        host_pid: false,
+        share_pid: false,
         hostname: None,
         argv: spec.argv.iter().map(OsString::from).collect(),
         userns: None,
@@ -1278,14 +1281,14 @@ impl Rt {
             .pod_uid
             .clone()
             .ok_or_else(|| api_err(ErrorCode::InvalidArgument, "no pod"))?;
-        let (sb_user_ns, sandbox_host_network) = match self
+        let (sb_user_ns, sb_spec) = match self
             .journal
             .state()
             .sandboxes
             .get(&pod)
             .filter(|s| !s.stopped)
         {
-            Some(s) => (s.spec.user_ns, s.spec.host_network),
+            Some(s) => (s.spec.user_ns, s.spec.clone()),
             None => {
                 return Err(api_err(
                     ErrorCode::FailedPrecondition,
@@ -1424,10 +1427,21 @@ impl Rt {
         }
         let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf.clone(), sandbox);
         ls.userns = sb_user_ns.filter(|_| self.cfg.isolation == Isolation::Full);
-        // `hostNetwork` comes from the journaled sandbox record (also for
-        // launches pending across an rt restart): such a sandbox has no `net`
-        // pin, so the container stays in the host network namespace.
-        ls.host_network = ls.sandbox.is_some() && sandbox_host_network;
+        // `hostNetwork` / `hostIPC` / `hostPID` / `shareProcessNamespace`
+        // come from the journaled sandbox record (also for launches pending
+        // across an rt restart): a host-network / host-IPC sandbox has no
+        // `net` / `ipc` pin, so the container stays in the host's namespace.
+        // A `pid_target` (ephemeral `targetContainerName`) wins over the
+        // pod-level PID mode — the target already lives in the pod's (or
+        // host's) PID namespace — so the launcher gets exactly one mode.
+        let in_sandbox = ls.sandbox.is_some();
+        ls.host_network = in_sandbox && sb_spec.host_network;
+        ls.host_ipc = in_sandbox && sb_spec.host_ipc;
+        let pod_pid_mode = in_sandbox && !ls.pid_target;
+        ls.share_pid = pod_pid_mode && sb_spec.share_pid;
+        ls.host_pid = pod_pid_mode && sb_spec.host_pid;
+        ls.check_pid_mode()
+            .map_err(|e| api_err(ErrorCode::FailedPrecondition, e.to_string()))?;
         // The launcher re-opens every mount source beneath this root (pinned fd,
         // `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) at every launch, including
         // launches still pending after an rt restart.
@@ -1972,6 +1986,8 @@ mod tests {
                 hostname: "h".into(),
                 share_pid: false,
                 host_network: false,
+                host_pid: false,
+                host_ipc: false,
                 user_ns: None,
             })),
             EventKind::ContainerCreated(Box::new(spec)),
@@ -2207,6 +2223,8 @@ mod tests {
                 hostname: "h".into(),
                 share_pid: false,
                 host_network: false,
+                host_pid: false,
+                host_ipc: false,
                 user_ns: None,
             })),
             EventKind::ContainerCreated(Box::new(full.clone())),
@@ -2280,6 +2298,8 @@ mod tests {
                 hostname: "h".into(),
                 share_pid: false,
                 host_network: false,
+                host_pid: false,
+                host_ipc: false,
                 user_ns: None,
             },
         )))

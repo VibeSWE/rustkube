@@ -399,6 +399,8 @@ impl Stack {
             hostname: host.into(),
             share_pid: false,
             host_network: false,
+            host_pid: false,
+            host_ipc: false,
             user_ns: None,
         })
         .unwrap();
@@ -455,7 +457,14 @@ pub fn wait_exit(c: &mut Client, id: ContainerId, timeout: Duration) -> Event {
 fn umount_tree(dir: &Path) {
     if let Ok(rd) = fs::read_dir(dir) {
         for pod in rd.flatten() {
-            for ns in ["net", "ipc", "uts", rustkube_rt::userns::USERNS_PIN_NAME] {
+            for ns in [
+                rustkube_rt::launch::PROC_PIN_NAME,
+                rustkube_rt::launch::PID_PIN_NAME,
+                "net",
+                "ipc",
+                "uts",
+                rustkube_rt::userns::USERNS_PIN_NAME,
+            ] {
                 let _ = rustix::mount::unmount(
                     pod.path().join(ns),
                     rustix::mount::UnmountFlags::DETACH,

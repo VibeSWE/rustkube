@@ -5341,8 +5341,9 @@ pub(crate) async fn teardown_pod_offline<E: KubeletEnv, C: Send + Sync + 'static
 }
 
 /// The sandbox request of `pod` (uid `uid`), carrying every isolation
-/// requirement the runtime must honour or refuse (`hostNetwork`,
-/// `shareProcessNamespace`, `runtimeClassName`, `privileged`, `hostUsers: false`).
+/// requirement the runtime must honour or refuse (`hostNetwork`, `hostPID`,
+/// `hostIPC`, `shareProcessNamespace`, `runtimeClassName`, `privileged`,
+/// `hostUsers: false`).
 /// Whether `pod` declares any KEP-4639 `image` volume.
 fn has_image_volumes(pod: &v1::Pod) -> bool {
     pod.spec
@@ -5359,6 +5360,8 @@ fn sandbox_config(uid: &str, pod: &v1::Pod, runtime_handler: String) -> SandboxC
         hostname: pod_hostname(pod),
         host_network: pod.spec.host_network,
         share_pid: pod.spec.share_process_namespace.unwrap_or(false),
+        host_pid: pod.spec.host_pid,
+        host_ipc: pod.spec.host_ipc,
         runtime_handler,
         privileged: has_privileged_container(pod),
         user_namespace_required: pod.spec.host_users == Some(false),
@@ -5436,6 +5439,27 @@ mod tests {
         assert!(cfg.user_namespace.is_none());
         assert_eq!(cfg.pod_uid, "u");
         assert_eq!(cfg.hostname, "web");
+    }
+
+    /// `kubectl debug node/…` (`hostPID` / `hostIPC` / `hostNetwork`) and
+    /// `kubectl debug --copy-to` (`shareProcessNamespace`) reach the runtime
+    /// verbatim — never dropped on the way to the sandbox request.
+    #[test]
+    fn sandbox_config_carries_host_pid_ipc_and_shared_pid() {
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "node-debugger".to_owned();
+        let cfg = sandbox_config("u", &pod, String::new());
+        assert!(!cfg.host_pid && !cfg.host_ipc && !cfg.share_pid && !cfg.host_network);
+        pod.spec.host_pid = true;
+        pod.spec.host_ipc = true;
+        pod.spec.host_network = true;
+        let cfg = sandbox_config("u", &pod, String::new());
+        assert!(cfg.host_pid && cfg.host_ipc && cfg.host_network && !cfg.share_pid);
+        let mut copy = v1::Pod::default();
+        copy.metadata.name = "app-copy".to_owned();
+        copy.spec.share_process_namespace = Some(true);
+        let cfg = sandbox_config("u", &copy, String::new());
+        assert!(cfg.share_pid && !cfg.host_pid && !cfg.host_ipc);
     }
 
     fn info(name: &str, attempt: u32) -> ContainerInfo {

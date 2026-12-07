@@ -72,6 +72,25 @@
 //!   only `ipc`/`uts` are created and pinned (the UTS hostname is the node's),
 //!   and `container` mode with `--host-network` joins only those two pins, so
 //!   the payload stays in the host network namespace ([`pinned_namespaces`]).
+//!   `--host-ipc` (`spec.hostIPC`) likewise never creates, pins or joins an
+//!   `ipc` namespace. With `--share-pid` (`spec.shareProcessNamespace`) it
+//!   additionally creates ONE pod PID namespace ([`pin_pod_pid_ns`]): its PID 1
+//!   is a resident `pidns-init` reaper (below), the namespace is pinned at
+//!   `<dir>/pid` (nsfs) and a procfs of it at `<dir>/proc`.
+//! * `pidns-init` (internal) — PID 1 of a `--share-pid` sandbox's PID namespace
+//!   ([`run_pidns_init`]): creates the namespace's procfs (`fsopen("proc")`,
+//!   detached) and hands it to the sandbox launcher, then confines itself
+//!   for good — `chroot` into an empty read-only detached tmpfs, every
+//!   capability set (bounding included) emptied, uid/gid [`PIDNS_INIT_ID`],
+//!   `no_new_privs`, non-dumpable, `SIGCHLD` ignored (orphans reparented to
+//!   it are auto-reaped by the kernel) — and sleeps until `cgroup.kill`ed.
+//!
+//! PID namespace of a `container` payload (`init` mode), exactly one of:
+//! `--pid-target` (the target's, joined by the fork below), `--share-pid` (the
+//! pod's pinned one: same confined fork-into-namespace path, the procfs is a
+//! private clone of `<dir>/proc`), `--host-pid` (none: the payload stays in the
+//! host PID namespace and gets a fresh host-PID `/proc`, still hardened unless
+//! privileged / `procMount: Unmasked`), or a fresh `unshare(CLONE_NEWPID)`.
 //!
 //! Rollback: any failure after the payload exists (`init` error, `pidfd_open`, the
 //! `Launched` send) `SIGKILL`s and reaps it, moves the launcher back to its original
@@ -149,11 +168,15 @@ pub mod applied {
     pub const PID_TARGET: u32 = 1 << 14;
     /// Installed `RuntimeDefault` seccomp BPF filter.
     pub const SECCOMP: u32 = 1 << 15;
+    /// Joined the pod's shared PID namespace (`shareProcessNamespace`).
+    pub const PID_SHARED: u32 = 1 << 16;
+    /// Stayed in the host PID namespace (`hostPID`): no `CLONE_NEWPID`.
+    pub const HOST_PID: u32 = 1 << 17;
 
     /// Human-readable list of all applied bits.
     #[must_use]
     pub fn describe(f: u32) -> String {
-        const NAMES: [(u32, &str); 15] = [
+        const NAMES: [(u32, &str); 17] = [
             (NET, "net"),
             (UTS, "uts"),
             (IPC, "ipc"),
@@ -169,6 +192,8 @@ pub mod applied {
             (USER, "user"),
             (PID_TARGET, "pid-target"),
             (SECCOMP, "seccomp"),
+            (PID_SHARED, "pid-shared"),
+            (HOST_PID, "host-pid"),
         ];
         let v: Vec<&str> = NAMES
             .iter()
@@ -197,15 +222,29 @@ pub const SANDBOX_NAMESPACES: [(&str, LinkNameSpaceType); 3] = [
 ];
 
 /// The namespaces a sandbox actually pins (and its containers join):
-/// [`SANDBOX_NAMESPACES`], minus `net` for a `hostNetwork` sandbox, which
-/// stays in the host network namespace. `ipc` / `uts` are always private.
+/// [`SANDBOX_NAMESPACES`], minus `net` for a `hostNetwork` sandbox and `ipc`
+/// for a `hostIPC` one, which stay in the host's namespace. `uts` is always
+/// private.
 pub fn pinned_namespaces(
     host_network: bool,
+    host_ipc: bool,
 ) -> impl Iterator<Item = (&'static str, LinkNameSpaceType)> {
     SANDBOX_NAMESPACES
         .into_iter()
-        .filter(move |&(name, _)| !(host_network && name == "net"))
+        .filter(move |&(name, _)| !(host_network && name == "net") && !(host_ipc && name == "ipc"))
 }
+
+/// Name of a `--share-pid` sandbox's pinned PID namespace (nsfs bind mount)
+/// inside `<sandbox_dir>`.
+pub const PID_PIN_NAME: &str = "pid";
+/// Name of a `--share-pid` sandbox's procfs mount point (a procfs of the
+/// pinned PID namespace) inside `<sandbox_dir>`.
+pub const PROC_PIN_NAME: &str = "proc";
+/// uid / gid the pod PID-namespace reaper drops to (the upstream `pause`
+/// image's `65535`): never root, never a mapped pod user.
+pub const PIDNS_INIT_ID: u32 = 65_535;
+/// `statfs(2)` `f_type` of nsfs (namespace pins, `/proc/<pid>/ns/*`).
+pub const NSFS_MAGIC: i64 = 0x6e73_6673;
 /// `Launched.aux` bit of an `exec` session (bit 0 is `tty`): every
 /// `PR_GET_DUMPABLE == 0` checkpoint passed — before `setns(pid)`, before `fork`, in
 /// the child after `fork`, after `setns(mnt)`, after `setgid`, after `setuid` and
@@ -231,6 +270,18 @@ pub struct LaunchSpec {
     /// `hostNetwork` sandbox (`sandbox` / `container` modes): no `net`
     /// namespace is created, pinned or joined ([`pinned_namespaces`]).
     pub host_network: bool,
+    /// `hostIPC` sandbox (`sandbox` / `container` modes): no `ipc`
+    /// namespace is created, pinned or joined ([`pinned_namespaces`]).
+    pub host_ipc: bool,
+    /// `hostPID` (`container` mode): no `CLONE_NEWPID`; the payload stays in
+    /// the host PID namespace. Exclusive with [`Self::share_pid`] /
+    /// [`Self::pid_target`].
+    pub host_pid: bool,
+    /// `shareProcessNamespace` (`sandbox` mode: create + pin the pod PID
+    /// namespace and its reaper, [`pin_pod_pid_ns`]; `container` / `init`
+    /// modes: join the pinned one through the confined fork path).
+    /// Exclusive with [`Self::host_pid`] / [`Self::pid_target`].
+    pub share_pid: bool,
     /// cgroup leaf path.
     pub cgroup: Option<PathBuf>,
     /// Leaf limits.
@@ -458,6 +509,31 @@ impl LaunchSpec {
         self.isolation.unwrap_or(Isolation::Full)
     }
 
+    /// The payload joins an **existing, populated** PID namespace (a
+    /// `--pid-target` container's or the pod's `--share-pid` one): `init`
+    /// then stays in the host PID namespace for every privileged setup step
+    /// and forks the already-confined payload into it
+    /// ([`spawn_confined_pid_target_payload`]).
+    #[must_use]
+    pub fn joins_existing_pid_ns(&self) -> bool {
+        self.pid_target || self.share_pid
+    }
+
+    /// At most one PID-namespace mode (`--pid-target`, `--share-pid`,
+    /// `--host-pid`) is requested.
+    ///
+    /// # Errors
+    /// Two or more modes (`InvalidInput`).
+    pub fn check_pid_mode(&self) -> io::Result<()> {
+        let n = u8::from(self.pid_target) + u8::from(self.share_pid) + u8::from(self.host_pid);
+        if n > 1 {
+            return Err(bad(
+                "--pid-target, --share-pid and --host-pid are mutually exclusive",
+            ));
+        }
+        Ok(())
+    }
+
     /// Parses launcher flags (everything after the mode word).
     ///
     /// # Errors
@@ -545,6 +621,9 @@ impl LaunchSpec {
             "--pid-target" => self.pid_target = true,
             "--seccomp-runtime-default" => self.seccomp_runtime_default = true,
             "--host-network" => self.host_network = true,
+            "--host-ipc" => self.host_ipc = true,
+            "--host-pid" => self.host_pid = true,
+            "--share-pid" => self.share_pid = true,
             "--tty-size" => {
                 let v = it.next().ok_or_else(|| bad("--tty-size"))?;
                 self.tty_size = Some(parse_tty_size(&v).ok_or_else(|| bad("bad --tty-size"))?);
@@ -657,6 +736,9 @@ impl LaunchSpec {
             ("--pid-target", self.pid_target),
             ("--seccomp-runtime-default", self.seccomp_runtime_default),
             ("--host-network", self.host_network),
+            ("--host-ipc", self.host_ipc),
+            ("--host-pid", self.host_pid),
+            ("--share-pid", self.share_pid),
             ("--privileged", self.privileged),
             ("--unmasked-proc-mount", self.unmasked_proc_mount),
         ] {
@@ -749,11 +831,12 @@ impl LeafGuard {
 }
 
 /// Joins the sandbox's pinned namespaces ([`pinned_namespaces`]): a missing
-/// pin fails the launch (a non-`hostNetwork` container never silently runs
-/// in the host network namespace); a `hostNetwork` container skips `net`.
-fn join_sandbox(dir: &Path, host_network: bool) -> io::Result<u32> {
+/// pin fails the launch (a non-`hostNetwork` / non-`hostIPC` container never
+/// silently runs in the host network / IPC namespace); a `hostNetwork`
+/// container skips `net`, a `hostIPC` one skips `ipc`.
+fn join_sandbox(dir: &Path, host_network: bool, host_ipc: bool) -> io::Result<u32> {
     let mut f = 0;
-    for (name, ty) in pinned_namespaces(host_network) {
+    for (name, ty) in pinned_namespaces(host_network, host_ipc) {
         let fd = rustix::fs::open(
             dir.join(name),
             rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
@@ -1097,6 +1180,10 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
     if !full && (spec.rootfs.is_some() || spec.cgroup.is_some() || spec.sandbox.is_some()) {
         return Err(bad("--isolation none cannot use rootfs/cgroup/sandbox"));
     }
+    spec.check_pid_mode()?;
+    if full && spec.share_pid && spec.sandbox.is_none() {
+        return Err(bad("--share-pid requires --sandbox"));
+    }
     // P1-1: the pinned `--volume-root` fd comes from rt, never from a path walk.
     let needs_vroot = spec.mounts.iter().any(|m| !m.host_path);
     let vroot = if !needs_vroot {
@@ -1275,6 +1362,114 @@ fn open_target_pid_and_mnt_ns(
         ));
     }
     Ok((pid_ns, mnt_ns))
+}
+
+/// Opens `<sandbox>/pid` beneath the pinned sandbox directory `sb`
+/// (`O_NOFOLLOW`: a planted symlink is never followed) and verifies it is an
+/// nsfs pin (`NSFS_MAGIC`, a planted regular file is refused) of a namespace
+/// distinct from the caller's own PID namespace (never the host's). Its
+/// type (PID) is enforced by the eventual `setns(.., CLONE_NEWPID)` and by
+/// [`validate_cloned_proc`].
+///
+/// # Errors
+/// Missing, non-nsfs or host pin.
+pub fn open_pid_ns_pin(sb: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    let pin = rustix::fs::openat(
+        sb,
+        PID_PIN_NAME,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("shared pid: open <sandbox>/{PID_PIN_NAME}: {e}"),
+        )
+    })?;
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let f_type = rustix::fs::fstatfs(&pin)?.f_type as i64;
+    if f_type != NSFS_MAGIC {
+        return Err(bad(
+            "shared pid: <sandbox>/pid is not an nsfs namespace pin",
+        ));
+    }
+    let own = rustix::fs::open(
+        "/proc/self/ns/pid",
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    if fd_ident(pin.as_fd())? == fd_ident(own.as_fd())? {
+        return Err(bad(
+            "shared pid: <sandbox>/pid is the caller's own (host) PID namespace",
+        ));
+    }
+    Ok(pin)
+}
+
+/// `shareProcessNamespace`: opens the sandbox's pinned pod PID namespace
+/// (`<dir>/pid`, [`open_pid_ns_pin`]) and a private, non-recursive detached
+/// clone (`open_tree(OPEN_TREE_CLONE)`) of its procfs (`<dir>/proc`), both
+/// strictly beneath the sandbox directory pinned once (`O_DIRECTORY |
+/// O_NOFOLLOW`). The clone must be a procfs root whose PID 1 lives in exactly
+/// that namespace ([`validate_cloned_proc`]) — which also proves the pod
+/// reaper is alive (a dead PID 1 leaves no `1/ns/pid`). Never joins the
+/// namespace in the caller: `init` forks the confined payload into it.
+///
+/// # Errors
+/// Missing / planted / foreign pins, a dead reaper, or any open failure.
+pub fn open_pod_pid_ns_and_proc(dir: &Path) -> io::Result<(OwnedFd, OwnedFd)> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::mount::OpenTreeFlags;
+    let sb = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("shared pid: open sandbox dir {}: {e}", dir.display()),
+        )
+    })?;
+    let pid_ns = open_pid_ns_pin(sb.as_fd())?;
+    let proc_dir = rustix::fs::openat(
+        &sb,
+        PROC_PIN_NAME,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("shared pid: open <sandbox>/{PROC_PIN_NAME}: {e}"),
+        )
+    })?;
+    let tree = step(
+        "shared pid: open_tree(<sandbox>/proc)",
+        rustix::mount::open_tree(
+            &proc_dir,
+            "",
+            OpenTreeFlags::AT_EMPTY_PATH
+                | OpenTreeFlags::OPEN_TREE_CLONE
+                | OpenTreeFlags::OPEN_TREE_CLOEXEC,
+        ),
+    )?;
+    drop(proc_dir);
+    validate_cloned_proc(tree.as_fd(), pid_ns.as_fd()).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "shared pid: <sandbox>/proc is not the live pod PID namespace's procfs \
+                 (pod reaper gone?): {e}"
+            ),
+        )
+    })?;
+    step(
+        "shared pid: make detached /proc private",
+        sys::mount_setattr_attrs(tree.as_fd(), 0, sys::MS_PRIVATE, true),
+    )?;
+    Ok((pid_ns, tree))
 }
 
 /// Root inode number of Linux procfs (`PROC_ROOT_INO`).
@@ -1563,6 +1758,7 @@ fn receive_pid_target_init_handoff(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn launch_payload(
     sock: BorrowedFd<'_>,
     spec: &LaunchSpec,
@@ -1578,9 +1774,22 @@ fn launch_payload(
     let mut pid_target_handoff: Option<(OwnedFd, OwnedFd)> = None;
     if full {
         if let Some(dir) = &spec.sandbox {
-            f |= join_sandbox(dir, spec.host_network)?;
+            f |= join_sandbox(dir, spec.host_network, spec.host_ipc)?;
         }
-        if let Some((tpid, tpidfd)) = pid_target {
+        if let (true, Some(dir)) = (spec.share_pid, &spec.sandbox) {
+            // `shareProcessNamespace`: the pod's pinned PID namespace and a
+            // private clone of its procfs, both verified against each other
+            // (and the namespace against the host's) while still in the host
+            // PID namespace. `init` forks the confined payload into it exactly
+            // like a `--pid-target` ephemeral container.
+            pid_target_handoff = Some(open_pod_pid_ns_and_proc(dir)?);
+            f |= applied::PID | applied::PID_SHARED;
+        } else if spec.host_pid {
+            // `hostPID`: no `CLONE_NEWPID` — `init`'s fresh `/proc` (below)
+            // is a host-PID procfs, still hardened for a non-privileged
+            // container (`should_harden_proc`).
+            f |= applied::HOST_PID;
+        } else if let Some((tpid, tpidfd)) = pid_target {
             // P0: NEVER enter the populated target PID namespace before spawning
             // `init`! Open the target's PID + mount namespace fds and clone a
             // verified detached `/proc` while staying in the host PID namespace.
@@ -4510,8 +4719,9 @@ fn build_mounts(
     let proc_id = rk_mount::mount_id(&proc).map_err(rk_err("mount id"))?;
     check_container_proc(proc_type, proc_id, setup.as_ref().map(|s| s.proc_mount_id))?;
     let check_proc = should_harden_proc(spec.privileged, spec.unmasked_proc_mount);
-    let check_mounts =
-        should_harden_volume_kernel_fs(spec.privileged) && setup.is_some() && !spec.pid_target;
+    let check_mounts = should_harden_volume_kernel_fs(spec.privileged)
+        && setup.is_some()
+        && !spec.joins_existing_pid_ns();
     if check_proc || check_mounts {
         verify_post_pivot_proc_mounts(
             slash.as_fd(),
@@ -5409,20 +5619,36 @@ fn open_sandbox_userns(
     })
 }
 
-/// Forks the already-confined ephemeral payload into `target_pid_ns` (which
-/// `init` set as `pid_ns_for_children` while staying in the host PID namespace),
-/// hands `(raw_pid, pidfd)` back to the launcher, and waits for commit ACK.
+/// Forks the already-confined payload into the joined PID namespace (a
+/// `--pid-target` container's or the pod's `--share-pid` one, which `init` set
+/// as `pid_ns_for_children` while staying in the host PID namespace), hands
+/// `(raw_pid, pidfd)` back to the launcher, and waits for commit ACK.
+///
+/// A `tty` payload becomes the leader of its **own** session with the pty
+/// slave (its fd 0) as controlling terminal, in the forked child: `init`
+/// exits right after the commit, and had `init` itself been the session
+/// leader owning the terminal, its exit would `SIGHUP` the payload's
+/// (foreground) process group — `kubectl debug -it --target` exiting 129
+/// with empty attach output and empty logs.
 fn spawn_confined_pid_target_payload(
     st: BorrowedFd<'_>,
     id: ContainerId,
     mut cmd: Command,
     proc_task: BorrowedFd<'_>,
+    tty: bool,
 ) -> io::Result<()> {
     let status_raw = std::os::fd::AsRawFd::as_raw_fd(&st);
     // `init` stays in the host PID namespace under the target's procfs: the
     // single-thread check reads the trusted task handle, never `/proc/self`.
     let mut child = sys::spawn_forked_at(&mut cmd, proc_task, move || {
         sys::close_raw_fd_in_child(status_raw);
+        if tty {
+            // Raw syscalls only (async-signal-safe, zero allocation).
+            rustix::process::setsid()
+                .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+            rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())
+                .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+        }
         check_nondumpable(ChildStage::BeforeExec).map_err(|e| io::Error::from_raw_os_error(e.errno))
     })?;
     let pid = Pid::from_child(&child);
@@ -5453,7 +5679,7 @@ fn prepare_init(
     // unshares / pivots: in `pid_target` mode the container's `/proc` is the
     // TARGET's procfs and `init` stays in the host PID namespace, so every
     // later `/proc/self/...` (uid_map, gid_map, setgroups) would be `ENOENT`.
-    let proc_task = if spec.userns.is_some() || spec.pid_target {
+    let proc_task = if spec.userns.is_some() || spec.joins_existing_pid_ns() {
         Some(crate::userns::open_trusted_proc_task()?)
     } else {
         None
@@ -5478,7 +5704,7 @@ fn prepare_init(
             let st = status.ok_or_else(|| bad("no launcher status channel"))?;
             Some(receive_volume_root(st.as_fd(), spec, id)?)
         };
-        let proc_tree = if spec.pid_target {
+        let proc_tree = if spec.joins_existing_pid_ns() {
             let id = spec.id.ok_or_else(|| bad("missing --id"))?;
             let st = status.ok_or_else(|| bad("no launcher status channel"))?;
             let (pid_ns, ptree) = receive_pid_target_init_handoff(st.as_fd(), id)?;
@@ -5547,11 +5773,18 @@ fn prepare_init(
         )?;
         step("stdin=tty", rustix::stdio::dup2_stdin(&slave))?;
         drop(slave);
-        step("setsid", rustix::process::setsid())?;
-        step(
-            "TIOCSCTTY",
-            rustix::process::ioctl_tiocsctty(rustix::stdio::stdin()),
-        )?;
+        // An `init` that forks the payload into an existing PID namespace
+        // (`--pid-target` / `--share-pid`) exits after the commit: it must
+        // never own the terminal (its exit would `SIGHUP` the payload), so
+        // the forked payload takes the session + terminal itself
+        // (`spawn_confined_pid_target_payload`).
+        if !(spec.joins_existing_pid_ns() && spec.iso() == Isolation::Full) {
+            step("setsid", rustix::process::setsid())?;
+            step(
+                "TIOCSCTTY",
+                rustix::process::ioctl_tiocsctty(rustix::stdio::stdin()),
+            )?;
+        }
     } else if spec.stdin {
         let id = spec.id.ok_or_else(|| bad("missing --id"))?;
         let st = status
@@ -5584,7 +5817,7 @@ fn prepare_init(
 pub fn run_init(spec: &LaunchSpec) -> u8 {
     // fd 0 is the status socket: keep a CLOEXEC dup (vanishes on successful execve).
     let status = rustix::io::fcntl_dupfd_cloexec(io::stdin(), 3).ok();
-    let confined_pid_target = spec.pid_target && spec.iso() == Isolation::Full;
+    let confined_pid_target = spec.joins_existing_pid_ns() && spec.iso() == Isolation::Full;
     match prepare_init(spec, status.as_ref()) {
         Ok((identity, cmd, proc_task)) if confined_pid_target => {
             let spawn_res = (|| -> io::Result<()> {
@@ -5603,7 +5836,7 @@ pub fn run_init(spec: &LaunchSpec) -> u8 {
                 let task = proc_task
                     .as_ref()
                     .ok_or_else(|| bad("missing trusted proc handle"))?;
-                spawn_confined_pid_target_payload(st.as_fd(), id, cmd, task.as_fd())
+                spawn_confined_pid_target_payload(st.as_fd(), id, cmd, task.as_fd(), spec.tty)
             })();
             match spawn_res {
                 Ok(()) => 0,
@@ -6131,6 +6364,9 @@ fn set_loopback_up() -> io::Result<()> {
 /// hostNetwork pods see the node hostname), set inside the private UTS
 /// namespace so no container can rename the host.
 ///
+/// `host_ipc` (`spec.hostIPC`): no `CLONE_NEWIPC` and no `ipc` pin. Both are
+/// refused with a user namespace (upstream `hostUsers: false` validation).
+///
 /// # Errors
 /// Any failure (partial pins are undone).
 pub fn run_sandbox(
@@ -6139,9 +6375,13 @@ pub fn run_sandbox(
     iso: Isolation,
     userns: Option<crate::api::UserNsMapping>,
     host_network: bool,
+    host_ipc: bool,
 ) -> io::Result<()> {
     if host_network && userns.is_some() {
         return Err(bad("hostNetwork cannot be combined with a user namespace"));
+    }
+    if host_ipc && userns.is_some() {
+        return Err(bad("hostIPC cannot be combined with a user namespace"));
     }
     if iso == Isolation::None {
         if userns.is_some() {
@@ -6152,18 +6392,20 @@ pub fn run_sandbox(
     if let Some(m) = userns {
         return run_sandbox_with_userns(dir, hostname, m);
     }
+    let mut uf = UnshareFlags::NEWUTS;
+    if !host_ipc {
+        uf |= UnshareFlags::NEWIPC;
+    }
     if host_network {
         let node = rustix::system::uname().nodename().to_bytes().to_vec();
-        sys::unshare_namespaces(UnshareFlags::NEWIPC | UnshareFlags::NEWUTS)?;
+        sys::unshare_namespaces(uf)?;
         rustix::system::sethostname(&node)?;
     } else {
-        sys::unshare_namespaces(
-            UnshareFlags::NEWNET | UnshareFlags::NEWIPC | UnshareFlags::NEWUTS,
-        )?;
+        sys::unshare_namespaces(uf | UnshareFlags::NEWNET)?;
         step("bring loopback lo UP", set_loopback_up())?;
         rustix::system::sethostname(hostname.as_bytes())?;
     }
-    for (name, _) in pinned_namespaces(host_network) {
+    for (name, _) in pinned_namespaces(host_network, host_ipc) {
         let target = dir.join(name);
         let res = std::fs::OpenOptions::new()
             .create_new(true)
@@ -6332,12 +6574,423 @@ fn run_sandbox_userns_child(sock: BorrowedFd<'_>, hostname: &str) -> io::Result<
     inner
 }
 
+/// `shareProcessNamespace` (`sandbox --share-pid`, run **last**, after every
+/// other pin): creates the pod PID namespace and its resident reaper.
+///
+/// `unshare(CLONE_NEWPID)` (affects children only) and spawns
+/// `/proc/self/exe pidns-init` ([`run_pidns_init`]) as PID 1 of the new
+/// namespace with `stdin` = a `SOCK_SEQPACKET` control socket and null
+/// `stdout`/`stderr` (rt's `output()` never waits on the reaper). While the
+/// namespace holds **nothing but** the still-privileged reaper:
+///
+/// 1. with `leaf` (`--cgroup`, rt passes [`crate::ids::pidns_init_leaf`]):
+///    creates that leaf fresh (an existing one is refused: a stale reaper is
+///    never adopted), pins it and writes `pids.max = 1`, then moves the reaper
+///    into it by pid (`cgroup.procs`, through the pin) — `StopPodSandbox`
+///    `cgroup.kill`s exactly that leaf;
+/// 2. receives the reaper's detached procfs (`SCM_RIGHTS`), opens the
+///    namespace through `/proc/<pid>/ns/pid` proved live by the reaper's
+///    pidfd before and after, refuses the caller's own (host) namespace and
+///    requires the procfs to be that namespace's ([`validate_cloned_proc`]);
+/// 3. bind-pins the verified namespace fd at `<dir>/pid` and re-verifies the
+///    pin (`NSFS_MAGIC` + identity), attaches the procfs at `<dir>/proc`
+///    (`move_mount`, fd-to-fd, onto a fresh directory created beneath the
+///    pinned sandbox directory) and re-verifies it the same way;
+/// 4. releases the reaper to confine itself and returns only once it
+///    confirmed (`R`) — so no container can join the namespace before its
+///    PID 1 is unprivileged — and is still alive.
+///
+/// Any failure `SIGKILL`s + reaps the reaper (the namespace dies with it),
+/// unmounts both pins and removes the leaf. On success the launcher exits
+/// without waiting: the reaper reparents to the anchor (subreaper).
+///
+/// # Errors
+/// Any step above.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+pub fn pin_pod_pid_ns(dir: &Path, leaf: Option<&Path>) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::mount::MoveMountFlags;
+    let sb = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let host_pid_ns = rustix::fs::open(
+        "/proc/self/ns/pid",
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let leaf = match leaf {
+        Some(p) => Some(create_pidns_init_leaf(p)?),
+        None => None,
+    };
+    let res = (|| -> io::Result<Child> {
+        sys::unshare_namespaces(UnshareFlags::NEWPID)?;
+        let (ours, theirs) = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )?;
+        let mut cmd = Command::new("/proc/self/exe");
+        cmd.arg("pidns-init")
+            .env_clear()
+            .stdin(Stdio::from(theirs))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn()?;
+        drop(cmd);
+        let r = (|| -> io::Result<()> {
+            let pid = Pid::from_child(&child);
+            let raw_pid = pid.as_raw_nonzero().get();
+            let pidfd = rustix::process::pidfd_open(pid, PidfdFlags::empty())?;
+            if let Some(l) = &leaf {
+                if let Some(d) = &l.dir {
+                    step(
+                        "move pod pid-namespace reaper into its leaf",
+                        cgroup::join_pid_at(d, raw_pid),
+                    )?;
+                }
+            }
+            if !wait_readable(Some(ours.as_fd()), INIT_STATUS_TIMEOUT_SECS * 1000) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "pidns-init did not hand over its procfs",
+                ));
+            }
+            let proc_tree = match recv_launcher_record(ours.as_fd())? {
+                Some(LauncherRecord::Msg(m, mut fds))
+                    if m.op == Op::Launched && fds.count() == 1 =>
+                {
+                    fds.take1()
+                        .ok_or_else(|| bad("pidns-init procfs fd missing"))?
+                }
+                Some(LauncherRecord::Error(msg)) => {
+                    return Err(io::Error::other(format!("pidns-init: {msg}")));
+                }
+                Some(_) => return Err(bad("unexpected record from pidns-init")),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "pidns-init exited before handing over its procfs",
+                    ));
+                }
+            };
+            let pdir = rustix::fs::open(
+                format!("/proc/{raw_pid}"),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            if wait_readable(Some(pidfd.as_fd()), 0) {
+                return Err(io::Error::other("pidns-init exited before pinning"));
+            }
+            let pid_ns = rustix::fs::openat(
+                &pdir,
+                "ns/pid",
+                OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            if wait_readable(Some(pidfd.as_fd()), 0) {
+                return Err(io::Error::other("pidns-init exited while pinning"));
+            }
+            drop(pdir);
+            let ns_ident = fd_ident(pid_ns.as_fd())?;
+            if ns_ident == fd_ident(host_pid_ns.as_fd())? {
+                return Err(bad("pidns-init is not in a new PID namespace"));
+            }
+            validate_cloned_proc(proc_tree.as_fd(), pid_ns.as_fd())?;
+            // `<dir>/pid`: bind of the verified namespace fd itself.
+            let pin = dir.join(PID_PIN_NAME);
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&pin)?;
+            step(
+                "pin pod pid namespace",
+                rustix::mount::mount_bind(
+                    format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pid_ns)),
+                    &pin,
+                ),
+            )?;
+            let pinned = open_pid_ns_pin(sb.as_fd())?;
+            if fd_ident(pinned.as_fd())? != ns_ident {
+                return Err(bad("<sandbox>/pid does not pin the reaper's PID namespace"));
+            }
+            // `<dir>/proc`: the reaper's procfs, attached fd-to-fd.
+            step(
+                "mkdir <sandbox>/proc",
+                rustix::fs::mkdirat(&sb, PROC_PIN_NAME, Mode::from_raw_mode(0o555)),
+            )?;
+            let target = rustix::fs::openat(
+                &sb,
+                PROC_PIN_NAME,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            step(
+                "attach pod procfs",
+                rustix::mount::move_mount(
+                    proc_tree.as_fd(),
+                    "",
+                    target.as_fd(),
+                    "",
+                    MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH
+                        | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+                ),
+            )?;
+            drop((target, proc_tree));
+            // Re-verified through the pinned sandbox dir, as every container
+            // launcher will open it.
+            drop(open_pod_pid_ns_and_proc(dir)?);
+            let _ = rustix::io::write(&ours, b"D")?;
+            recv_sync_byte(ours.as_fd(), b'R', "pidns-init confinement")?;
+            if wait_readable(Some(pidfd.as_fd()), 0) {
+                return Err(io::Error::other("pidns-init exited after confinement"));
+            }
+            Ok(())
+        })();
+        match r {
+            Ok(()) => Ok(child),
+            Err(e) => Err(kill_child(&mut child, e)),
+        }
+    })();
+    match res {
+        // Never waited: the anchor (subreaper) inherits the reaper.
+        Ok(child) => {
+            drop(child);
+            Ok(())
+        }
+        Err(e) => {
+            unpin_pod_pid_ns_at(sb.as_fd());
+            if let Some(l) = &leaf {
+                l.rollback();
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Creates the reaper's cgroup leaf **fresh** (`EEXIST` is refused: a stale
+/// reaper is never adopted), pins it and caps it at `pids.max = 1` (the
+/// reaper never forks). The returned guard's rollback `cgroup.kill`s and
+/// removes the leaf through the pin.
+fn create_pidns_init_leaf(path: &Path) -> io::Result<LeafGuard> {
+    std::fs::create_dir(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "create pod pid-namespace reaper leaf {}: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    let mut guard = LeafGuard {
+        leaf: path.to_path_buf(),
+        dir: None,
+        original: None,
+    };
+    let limited = cgroup::open_cgroup_dir(path).and_then(|d| {
+        let d = guard.dir.insert(d);
+        cgroup::apply_limits_at(
+            d,
+            &LeafLimits {
+                pids_max: 1,
+                ..LeafLimits::default()
+            },
+        )
+    });
+    if let Err(e) = limited {
+        guard.rollback();
+        return Err(e);
+    }
+    Ok(guard)
+}
+
+/// Detaches and removes `<dir>/proc` and `<dir>/pid` through the pinned
+/// sandbox directory (idempotent); returns how many were unmounted.
+fn unpin_pod_pid_ns_at(dir: BorrowedFd<'_>) -> usize {
+    use std::os::fd::AsRawFd as _;
+    let mut n = 0;
+    for (name, flags) in [
+        (PROC_PIN_NAME, rustix::fs::AtFlags::REMOVEDIR),
+        (PID_PIN_NAME, rustix::fs::AtFlags::empty()),
+    ] {
+        let p = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
+        if rustix::mount::unmount(p.as_str(), UnmountFlags::DETACH | UnmountFlags::NOFOLLOW).is_ok()
+        {
+            n += 1;
+        }
+        let _ = rustix::fs::unlinkat(dir, name, flags);
+    }
+    n
+}
+
+/// `pidns-init` mode ([`pin_pod_pid_ns`]'s child): PID 1 of a fresh pod PID
+/// namespace. Creates that namespace's procfs (`fsopen("proc")` binds the
+/// caller's **active** PID namespace) as a detached `nosuid,nodev,noexec`
+/// mount and hands it over `sock`; after the parent pinned everything (`D`)
+/// it confines itself for good ([`confine_pidns_init`]), confirms (`R`),
+/// drops the control socket and sleeps forever — killed only by
+/// `cgroup.kill` / `SIGKILL` from the host, which tears the whole pod PID
+/// namespace down with it.
+///
+/// # Errors
+/// Not PID 1, or any setup step; reported on `sock` before exiting.
+pub fn run_pidns_init(sock: BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::mount::{FsMountFlags, FsOpenFlags, MountAttrFlags};
+    if rustix::process::getpid().as_raw_nonzero().get() != 1 {
+        return Err(bad("pidns-init must be PID 1 of a fresh PID namespace"));
+    }
+    let _ = rustix::process::setsid();
+    let fs = step(
+        "fsopen(proc)",
+        rustix::mount::fsopen("proc", FsOpenFlags::FSOPEN_CLOEXEC),
+    )?;
+    step(
+        "fsconfig(proc, create)",
+        rustix::mount::fsconfig_create(&fs),
+    )?;
+    let mnt = step(
+        "fsmount(proc)",
+        rustix::mount::fsmount(
+            &fs,
+            FsMountFlags::FSMOUNT_CLOEXEC,
+            MountAttrFlags::MOUNT_ATTR_NOSUID
+                | MountAttrFlags::MOUNT_ATTR_NODEV
+                | MountAttrFlags::MOUNT_ATTR_NOEXEC,
+        ),
+    )?;
+    drop(fs);
+    wire::send(sock, &Msg::bare(Op::Launched), &[mnt.as_fd()])?;
+    drop(mnt);
+    recv_sync_byte(sock, b'D', "pod pid namespace pins")?;
+    // Opened before the chroot: replaces the control socket as fd 0.
+    let devnull = rustix::fs::open("/dev/null", OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())?;
+    confine_pidns_init()?;
+    let _ = rustix::io::write(sock, b"R")?;
+    // The control socket (fd 0) is the last fd to the parent: drop it.
+    let _ = rustix::stdio::dup2_stdin(&devnull);
+    let _ = rustix::stdio::dup2_stdout(&devnull);
+    let _ = rustix::stdio::dup2_stderr(&devnull);
+    drop(devnull);
+    loop {
+        // No fds, no timeout: only `SIGKILL` ends this. `SIGCHLD` is
+        // ignored (auto-reap), so nothing else ever interrupts it.
+        let _ = rustix::event::poll(&mut [], None);
+    }
+}
+
+/// Confines the pod PID-namespace reaper for good (all as PID 1, while
+/// still root, in this order): `chroot` into an empty, read-only,
+/// `nosuid,nodev,noexec` detached tmpfs (`/proc/1/root|cwd` show nothing
+/// of the host), every capability dropped from the bounding set, groups /
+/// gid / uid [`PIDNS_INIT_ID`], every remaining capability set emptied,
+/// `no_new_privs`, non-dumpable (after the uid change, which resets it) and
+/// `SIGCHLD` ignored ([`sys::ignore_sigchld`]); then verifies uid, gid,
+/// capabilities and dumpability.
+///
+/// # Errors
+/// Any step or verification.
+fn confine_pidns_init() -> io::Result<()> {
+    use rustix::mount::{FsMountFlags, FsOpenFlags, MountAttrFlags};
+    // Read while `/proc` is still reachable (before the chroot).
+    let last = last_cap();
+    let fs = step(
+        "fsopen(tmpfs)",
+        rustix::mount::fsopen("tmpfs", FsOpenFlags::FSOPEN_CLOEXEC),
+    )?;
+    step(
+        "fsconfig(tmpfs, size)",
+        rustix::mount::fsconfig_set_string(&fs, "size", "4k"),
+    )?;
+    step(
+        "fsconfig(tmpfs, mode)",
+        rustix::mount::fsconfig_set_string(&fs, "mode", "0555"),
+    )?;
+    step(
+        "fsconfig(tmpfs, create)",
+        rustix::mount::fsconfig_create(&fs),
+    )?;
+    let root = step(
+        "fsmount(tmpfs)",
+        rustix::mount::fsmount(
+            &fs,
+            FsMountFlags::FSMOUNT_CLOEXEC,
+            MountAttrFlags::MOUNT_ATTR_RDONLY
+                | MountAttrFlags::MOUNT_ATTR_NOSUID
+                | MountAttrFlags::MOUNT_ATTR_NODEV
+                | MountAttrFlags::MOUNT_ATTR_NOEXEC,
+        ),
+    )?;
+    drop(fs);
+    step("fchdir(empty root)", rustix::process::fchdir(&root))?;
+    step("chroot(empty root)", rustix::process::chroot("."))?;
+    step("chdir(/)", rustix::process::chdir("/"))?;
+    drop(root);
+    for bit in 0..=last {
+        let cap = CapabilitySet::from_bits_retain(1u64 << bit);
+        step(
+            "drop bounding capability",
+            rustix::thread::remove_capability_from_bounding_set(cap),
+        )?;
+    }
+    let id_gid = rustix::process::Gid::from_raw(PIDNS_INIT_ID);
+    let id_uid = rustix::process::Uid::from_raw(PIDNS_INIT_ID);
+    step("setgroups([])", rustix::thread::set_thread_groups(&[]))?;
+    step("setgid", rustix::thread::set_thread_gid(id_gid))?;
+    step("setuid", rustix::thread::set_thread_uid(id_uid))?;
+    step(
+        "capset(empty)",
+        rustix::thread::set_capabilities(
+            None,
+            CapabilitySets {
+                effective: CapabilitySet::empty(),
+                permitted: CapabilitySet::empty(),
+                inheritable: CapabilitySet::empty(),
+            },
+        ),
+    )?;
+    step("no_new_privs", rustix::thread::set_no_new_privs(true))?;
+    step(
+        "set non-dumpable",
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable),
+    )?;
+    step("ignore SIGCHLD", sys::ignore_sigchld())?;
+    let caps = step("capget", rustix::thread::capabilities(None))?;
+    if rustix::process::getuid() != id_uid
+        || rustix::process::geteuid() != id_uid
+        || rustix::process::getgid() != id_gid
+        || rustix::process::getegid() != id_gid
+        || !caps.effective.is_empty()
+        || !caps.permitted.is_empty()
+        || !caps.inheritable.is_empty()
+        || !rustix::thread::no_new_privs().unwrap_or(false)
+    {
+        return Err(bad("pidns-init kept privileges after confinement"));
+    }
+    expect_nondumpable("after pidns-init confinement")
+}
+
 /// Unmounts and removes the sandbox's ns pins (idempotent); returns pins removed.
-/// A `hostNetwork` sandbox has no `net` pin: that entry is an `ENOENT` no-op
-/// (never the host's network namespace — only `<dir>/net` is ever touched).
+/// A `hostNetwork` (`hostIPC`) sandbox has no `net` (`ipc`) pin: that entry is
+/// an `ENOENT` no-op (never the host's namespace — only `<dir>/<ns>` is ever
+/// touched). A `shareProcessNamespace` sandbox's `<dir>/proc` procfs and
+/// `<dir>/pid` pin go first (the reaper itself is `cgroup.kill`ed by rt).
 pub fn unpin_sandbox(dir: &Path) -> usize {
     let mut n = 0;
-    for name in ["net", "ipc", "uts", crate::userns::USERNS_PIN_NAME] {
+    let proc_dir = dir.join(PROC_PIN_NAME);
+    if rustix::mount::unmount(&proc_dir, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW).is_ok() {
+        n += 1;
+    }
+    let _ = std::fs::remove_dir(&proc_dir);
+    for name in [
+        PID_PIN_NAME,
+        "net",
+        "ipc",
+        "uts",
+        crate::userns::USERNS_PIN_NAME,
+    ] {
         let p = dir.join(name);
         if rustix::mount::unmount(&p, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW).is_ok() {
             n += 1;
@@ -6356,7 +7009,7 @@ pub fn unpin_sandbox(dir: &Path) -> usize {
 /// `unlinkat(dir, <ns>)`. Returns how many namespaces were unmounted.
 pub fn unpin_sandbox_at(dir: BorrowedFd<'_>) -> usize {
     use std::os::fd::AsRawFd as _;
-    let mut n = 0;
+    let mut n = unpin_pod_pid_ns_at(dir);
     for name in ["net", "ipc", "uts", crate::userns::USERNS_PIN_NAME] {
         let p = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
         if rustix::mount::unmount(p.as_str(), UnmountFlags::DETACH | UnmountFlags::NOFOLLOW).is_ok()
@@ -6396,9 +7049,21 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
                 spec.iso(),
                 spec.userns,
                 spec.host_network,
-            ),
+                spec.host_ipc,
+            )
+            .and_then(|()| {
+                if !(spec.share_pid && spec.iso() == Isolation::Full) {
+                    return Ok(());
+                }
+                // Last: the pod PID namespace + its reaper. Failure undoes
+                // every pin made above too (rt also rolls back).
+                pin_pod_pid_ns(d, spec.cgroup.as_deref()).inspect_err(|_| {
+                    unpin_sandbox(d);
+                })
+            }),
             None => Err(bad("sandbox needs --sandbox DIR")),
         },
+        Some("pidns-init") => run_pidns_init(io::stdin().as_fd()),
         Some("sandbox-userns") => run_sandbox_userns_child(
             io::stdin().as_fd(),
             spec.hostname.as_deref().unwrap_or("pod"),
@@ -6412,7 +7077,10 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
         Ok(()) => 0,
         Err(e) => {
             // P1-7: rt reads this structured report instead of a bare EOF.
-            if matches!(mode.to_str(), Some("container" | "exec" | "clone-proc")) {
+            if matches!(
+                mode.to_str(),
+                Some("container" | "exec" | "clone-proc" | "pidns-init")
+            ) {
                 report_launch_error(io::stdin().as_fd(), &e);
             }
             let _ = writeln!(io::stderr(), "rustkube-launch: {e}");
@@ -7847,9 +8515,26 @@ mod tests {
             .unwrap();
         assert!(hn.host_network);
         assert_eq!(LaunchSpec::parse(hn.to_args()).unwrap(), hn);
-        let names = |h| pinned_namespaces(h).map(|(n, _)| n).collect::<Vec<_>>();
-        assert_eq!(names(false), ["net", "ipc", "uts"]);
-        assert_eq!(names(true), ["ipc", "uts"]);
+        let names = |h, i| pinned_namespaces(h, i).map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(names(false, false), ["net", "ipc", "uts"]);
+        assert_eq!(names(true, false), ["ipc", "uts"]);
+        // `hostIPC` drops only the `ipc` pin; `uts` is always private.
+        assert_eq!(names(false, true), ["net", "uts"]);
+        assert_eq!(names(true, true), ["uts"]);
+        // `--host-ipc` / `--host-pid` / `--share-pid` round-trip.
+        for flag in ["--host-ipc", "--host-pid", "--share-pid"] {
+            let p = LaunchSpec::parse(os(&["--sandbox", "/run/sb/p", flag, "--", "x"])).unwrap();
+            assert_eq!(
+                (p.host_ipc, p.host_pid, p.share_pid),
+                (
+                    flag == "--host-ipc",
+                    flag == "--host-pid",
+                    flag == "--share-pid"
+                )
+            );
+            assert_eq!(LaunchSpec::parse(p.to_args()).unwrap(), p);
+            p.check_pid_mode().unwrap();
+        }
         assert!(LaunchSpec::parse(os(&["--volume-root-ident", "a:b"])).is_err());
         // The initial exec pty size round-trips; zero / malformed sizes are refused.
         let t =
@@ -8133,7 +8818,7 @@ mod tests {
     /// user + mount namespace.
     fn sandbox_loopback_inner() {
         let dir = scratch("sandbox-lo");
-        run_sandbox(&dir, "lo-host", Isolation::Full, None, false).unwrap();
+        run_sandbox(&dir, "lo-host", Isolation::Full, None, false, false).unwrap();
         // This thread now lives in the sandbox's net/ipc/uts namespaces.
         assert_eq!(rustix::system::uname().nodename().to_bytes(), b"lo-host");
         loopback_roundtrip().expect("loopback must work in the sandbox netns");
@@ -8144,7 +8829,7 @@ mod tests {
         let hn = scratch("sandbox-hostnet");
         let net_before = std::fs::read_link("/proc/thread-self/ns/net").unwrap();
         let ipc_before = std::fs::read_link("/proc/thread-self/ns/ipc").unwrap();
-        run_sandbox(&hn, "ignored-pod-name", Isolation::Full, None, true).unwrap();
+        run_sandbox(&hn, "ignored-pod-name", Isolation::Full, None, true, false).unwrap();
         assert_eq!(
             std::fs::read_link("/proc/thread-self/ns/net").unwrap(),
             net_before
@@ -8159,6 +8844,38 @@ mod tests {
         loopback_roundtrip().expect("host-network sandbox keeps a working lo");
         assert_eq!(unpin_sandbox(&hn), 2, "only ipc/uts were pinned");
         let _ = std::fs::remove_dir_all(&hn);
+
+        // `hostIPC` (+ `hostNetwork`): neither net nor ipc is created or
+        // pinned; only `uts` is fresh.
+        let hi = scratch("sandbox-hostipc");
+        let net_before = std::fs::read_link("/proc/thread-self/ns/net").unwrap();
+        let ipc_before = std::fs::read_link("/proc/thread-self/ns/ipc").unwrap();
+        let uts_before = std::fs::read_link("/proc/thread-self/ns/uts").unwrap();
+        run_sandbox(&hi, "ignored-pod-name", Isolation::Full, None, true, true).unwrap();
+        assert_eq!(
+            std::fs::read_link("/proc/thread-self/ns/net").unwrap(),
+            net_before
+        );
+        assert_eq!(
+            std::fs::read_link("/proc/thread-self/ns/ipc").unwrap(),
+            ipc_before,
+            "hostIPC creates no ipc namespace"
+        );
+        assert_ne!(
+            std::fs::read_link("/proc/thread-self/ns/uts").unwrap(),
+            uts_before
+        );
+        assert!(!hi.join("net").exists() && !hi.join("ipc").exists());
+        assert!(hi.join("uts").exists());
+        assert_eq!(unpin_sandbox(&hi), 1, "only uts was pinned");
+        let _ = std::fs::remove_dir_all(&hi);
+        // `hostIPC` with a user namespace is refused before anything happens.
+        let m = crate::api::UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        };
+        let e = run_sandbox(&hi, "x", Isolation::Full, Some(m), false, true).unwrap_err();
+        assert!(e.to_string().contains("hostIPC"), "{e}");
 
         // Control: a bare `unshare(CLONE_NEWNET)` leaves `lo` DOWN, which the
         // probe detects, and `set_loopback_up` alone repairs it.
@@ -9796,6 +10513,136 @@ mod tests {
         assert!(e.to_string().contains("shadowed"), "{e}");
         // Writable after the read-only remount pass: refused.
         assert!(check_container_cgroup2(CGROUP2_SUPER_MAGIC, 7, 7, ro - F::RDONLY).is_err());
+    }
+
+    /// PID-namespace modes are mutually exclusive at the launcher too
+    /// (defense in depth behind rt's sandbox validation), and only
+    /// `--pid-target` / `--share-pid` take the confined fork-into-namespace
+    /// path.
+    #[test]
+    fn pid_namespace_modes_are_exclusive() {
+        let base = LaunchSpec {
+            id: ContainerId::new("pm1"),
+            sandbox: Some(PathBuf::from("/run/sb/p")),
+            argv: vec![OsString::from("/bin/true")],
+            ..LaunchSpec::default()
+        };
+        assert!(!base.joins_existing_pid_ns());
+        base.check_pid_mode().unwrap();
+        for (t, s, h) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let spec = LaunchSpec {
+                pid_target: t,
+                share_pid: s,
+                host_pid: h,
+                ..base.clone()
+            };
+            let e = spec.check_pid_mode().unwrap_err();
+            assert!(e.to_string().contains("mutually exclusive"), "{e}");
+            // `container` mode refuses before touching anything.
+            let (a, _b) = rustix::net::socketpair(
+                rustix::net::AddressFamily::UNIX,
+                rustix::net::SocketType::SEQPACKET,
+                rustix::net::SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            let e = run_container(a.as_fd(), &spec).unwrap_err();
+            assert!(e.to_string().contains("mutually exclusive"), "{e}");
+        }
+        for (t, s, h, joins) in [
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, true, false),
+        ] {
+            let spec = LaunchSpec {
+                pid_target: t,
+                share_pid: s,
+                host_pid: h,
+                ..base.clone()
+            };
+            spec.check_pid_mode().unwrap();
+            assert_eq!(spec.joins_existing_pid_ns(), joins);
+        }
+        assert!(applied::describe(applied::PID_SHARED | applied::HOST_PID).contains("pid-shared"));
+        assert!(applied::describe(applied::HOST_PID).contains("host-pid"));
+    }
+
+    /// The shared-PID pins are opened strictly beneath the sandbox dir and
+    /// verified: missing, planted (regular file / directory) and symlinked
+    /// pins all fail closed — never the caller's own PID namespace.
+    #[test]
+    fn pod_pid_ns_pins_fail_closed() {
+        use rustix::fs::{Mode, OFlags};
+        let dir = scratch("pidpin");
+        let e = open_pod_pid_ns_and_proc(&dir).unwrap_err();
+        assert!(e.to_string().contains("<sandbox>/pid"), "{e}");
+        let sb = rustix::fs::open(
+            &dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        // Planted regular file: not nsfs.
+        std::fs::write(dir.join(PID_PIN_NAME), b"").unwrap();
+        let e = open_pid_ns_pin(sb.as_fd()).unwrap_err();
+        assert!(e.to_string().contains("not an nsfs"), "{e}");
+        // Symlink to the host's own PID namespace: never followed.
+        std::fs::remove_file(dir.join(PID_PIN_NAME)).unwrap();
+        std::os::unix::fs::symlink("/proc/self/ns/pid", dir.join(PID_PIN_NAME)).unwrap();
+        assert!(
+            open_pid_ns_pin(sb.as_fd()).is_err(),
+            "symlinked pin followed"
+        );
+        // A planted `proc` that is no procfs never yields a /proc.
+        std::fs::create_dir(dir.join(PROC_PIN_NAME)).unwrap();
+        assert!(open_pod_pid_ns_and_proc(&dir).is_err());
+        // Teardown removes the planted entries (nothing mounted: 0 unmounts).
+        assert_eq!(unpin_sandbox(&dir), 0);
+        assert!(!dir.join(PID_PIN_NAME).exists() && !dir.join(PROC_PIN_NAME).exists());
+        // `pidns-init` refuses to run as anything but PID 1.
+        let (a, _b) = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let e = run_pidns_init(a.as_fd()).unwrap_err();
+        assert!(e.to_string().contains("PID 1"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bug 3 (`kubectl debug -it --target`: exit 129, empty attach + logs):
+    /// an `init` that forks the payload into an existing PID namespace and
+    /// then exits must never own the pty — the forked payload takes the
+    /// session and controlling terminal itself, in the child hook.
+    #[test]
+    fn confined_fork_payload_owns_its_tty_session() {
+        let src = include_str!("launch.rs");
+        let init = fn_body(src, "fn prepare_init(");
+        let gate = init
+            .find("if !(spec.joins_existing_pid_ns() && spec.iso() == Isolation::Full)")
+            .expect("init skips setsid/TIOCSCTTY for the confined fork path");
+        let setsid = init.find("step(\"setsid\"").expect("init setsid");
+        assert!(gate < setsid, "setsid must sit behind the gate:\n{init}");
+        let spawn = fn_body(src, "fn spawn_confined_pid_target_payload(");
+        let hook = spawn.find("sys::spawn_forked_at(").expect("fork");
+        let s = spawn
+            .find("rustix::process::setsid()")
+            .expect("child setsid");
+        let t = spawn
+            .find("rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())")
+            .expect("child TIOCSCTTY");
+        assert!(hook < s && s < t, "{spawn}");
+        let run = fn_body(src, "pub fn run_init(");
+        assert!(run.contains(
+            "spawn_confined_pid_target_payload(st.as_fd(), id, cmd, task.as_fd(), spec.tty)"
+        ));
     }
 
     /// R3 blocker 1 regression guard: the `clone-proc` helper (runs after

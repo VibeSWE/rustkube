@@ -2361,6 +2361,8 @@ fn userns_idmapped_rootfs_and_volume() {
         hostname: "userns-host".into(),
         share_pid: false,
         host_network: false,
+        host_pid: false,
+        host_ipc: false,
         user_ns: Some(mapping),
     })
     .unwrap();
@@ -2510,6 +2512,8 @@ fn host_network_sandbox() {
         hostname: "hn-pod".into(),
         share_pid: false,
         host_network: true,
+        host_pid: false,
+        host_ipc: false,
         user_ns: None,
     })
     .unwrap();
@@ -2585,6 +2589,390 @@ fn host_network_sandbox() {
     );
 }
 
+/// Reads `fd` until `needle` shows up, EOF, or `timeout`.
+fn read_until(fd: std::os::fd::OwnedFd, needle: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    let mut f = std::fs::File::from(fd);
+    let mut got = Vec::new();
+    let mut buf = [0_u8; 512];
+    while Instant::now() < deadline && !String::from_utf8_lossy(&got).contains(needle) {
+        let ready = {
+            let mut p = [rustix::event::PollFd::new(&f, rustix::event::PollFlags::IN)];
+            let ts = rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 200_000_000,
+            };
+            rustix::event::poll(&mut p, Some(&ts)).unwrap_or(0)
+        };
+        if ready == 0 {
+            continue;
+        }
+        match f.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(buf.get(..n).unwrap_or_default()),
+        }
+    }
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+/// `field:` of `/proc/<pid>/status`, whitespace-normalized.
+fn status_field(pid: i32, key: &str) -> String {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
+}
+
+/// Probe of the shared-PID / hostPID cases: who the container sees.
+const PID_PROBE: &str = "echo \"SELF_PID=$$\"; \
+    echo \"PIDNS=$(readlink /proc/self/ns/pid) IPCNS=$(readlink /proc/self/ns/ipc)\"; \
+    for p in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < \"$p\" 2>/dev/null; echo; done > /rwsub/cmdlines; \
+    grep -q \"sleep $PEER_MARK\" /rwsub/cmdlines && echo PEER_SEEN || echo PEER_MISSING; \
+    tr '\\0' ' ' < /proc/1/cmdline | grep -q pidns-init && echo PID1_REAPER || echo PID1_OTHER; \
+    ls /proc/1/root/ >/dev/null 2>&1 && echo PID1_ROOT_OPEN || echo PID1_ROOT_DENIED; \
+    [ -d \"/proc/$HOST_MARK\" ] && echo HOST_PIDS_VISIBLE || echo HOST_PIDS_HIDDEN; \
+    [ -s /proc/kcore ] && echo KCORE_VISIBLE || echo KCORE_MASKED; \
+    [ -w /proc/sys/kernel/sysrq ] && echo PROC_SYS_RW || echo PROC_SYS_RO; \
+    sh -c 'sleep 0.2 & exit 0'; sleep 1; z=0; \
+    for st in /proc/[0-9]*/stat; do set -- $(cat \"$st\" 2>/dev/null); [ \"$3\" = Z ] && z=$((z+1)); done; \
+    echo \"ZOMBIES=$z\"; echo probe-end";
+
+/// Runs [`PID_PROBE`] in `pod` (rootfs, non-privileged, no capabilities) and
+/// returns its log once complete.
+fn run_pid_probe(
+    s: &mut Stack,
+    c: &mut Client,
+    ev: &mut Client,
+    pod: &PodUid,
+    id: &str,
+    root: &Path,
+    peer_mark: &str,
+) -> String {
+    let rootfs = root.to_string_lossy().into_owned();
+    let cid = s.run_sh(c, pod, id, PID_PROBE, |sp| {
+        sp.rootfs = rootfs;
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.env.push(format!("PEER_MARK={peer_mark}"));
+        sp.env.push(format!("HOST_MARK={}", std::process::id()));
+    });
+    let ex = wait_exit(ev, cid, Duration::from_secs(20));
+    assert_eq!(exit_of(&ex).code, 0, "{id} exited {ex:?}");
+    let path = c.container_status(cid).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || std::fs::read_to_string(&path)
+            .is_ok_and(|t| t.contains("probe-end"))),
+        "no probe-end in {path:?}"
+    );
+    std::fs::read_to_string(&path).unwrap()
+}
+
+/// `kubectl debug --copy-to` (`--share-processes` defaults to true, i.e.
+/// `shareProcessNamespace: true`): ONE pod PID namespace whose PID 1 is the
+/// confined `pidns-init` reaper — uid/gid 65535, every capability set
+/// (bounding included) empty, `no_new_privs`, its `/proc/1/root` closed to a
+/// non-privileged container, alone in a `pids.max = 1` leaf. Two containers
+/// see each other's processes, neither is PID 1, orphans are reaped (no
+/// zombie), the mode survives an rt restart, and `StopPodSandbox` tears the
+/// reaper, the namespace and both pins down. `hostPID` with it is refused.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn shared_pid_namespace_sandbox() {
+    let mut s = stack("sharepid", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let host_pid = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    let spec = |pod: &str| SandboxSpec {
+        pod_uid: PodUid::new(pod).unwrap(),
+        name: pod.into(),
+        namespace: "default".into(),
+        hostname: format!("{pod}-host"),
+        share_pid: true,
+        host_network: false,
+        host_pid: false,
+        host_ipc: false,
+        user_ns: None,
+    };
+    // `hostPID` + `shareProcessNamespace`: refused, nothing created.
+    let e = c
+        .create_sandbox(SandboxSpec {
+            host_pid: true,
+            ..spec("sp-bad")
+        })
+        .unwrap_err();
+    assert!(e.to_string().contains("hostPID"), "{e}");
+    assert!(!s.run_dir.join("sandboxes/sp-bad").exists());
+
+    let pod = PodUid::new("sp").unwrap();
+    c.create_sandbox(spec("sp")).unwrap();
+    let dir = s.run_dir.join("sandboxes").join("sp");
+    assert!(dir.join("pid").exists(), "pod pid namespace pinned");
+    assert!(dir.join("proc/1").exists(), "pod procfs pinned");
+    let reaper_leaf = s
+        .cgroup
+        .as_ref()
+        .unwrap()
+        .join("pod-sp")
+        .join(rustkube_rt::ids::PIDNS_INIT_LEAF);
+    assert_eq!(
+        std::fs::read_to_string(reaper_leaf.join("pids.max"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    let procs = std::fs::read_to_string(reaper_leaf.join("cgroup.procs")).unwrap();
+    let reaper: Vec<i32> = procs.lines().map(|l| l.trim().parse().unwrap()).collect();
+    assert_eq!(reaper.len(), 1, "exactly the reaper: {procs}");
+    let rp = reaper.first().copied().unwrap();
+    assert_eq!(status_field(rp, "Uid:"), "65535 65535 65535 65535");
+    assert_eq!(status_field(rp, "Gid:"), "65535 65535 65535 65535");
+    assert_eq!(status_field(rp, "Groups:"), "");
+    for cap in ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"] {
+        assert_eq!(status_field(rp, cap), "0000000000000000", "{cap}");
+    }
+    assert_eq!(status_field(rp, "NoNewPrivs:"), "1");
+    assert!(
+        status_field(rp, "NSpid:").ends_with(" 1"),
+        "reaper is PID 1 of the pod namespace"
+    );
+    let pod_pid_ns = std::fs::read_link(format!("/proc/{rp}/ns/pid")).unwrap();
+    assert_ne!(pod_pid_ns, host_pid, "never the host PID namespace");
+
+    let rootfs = root.to_string_lossy().into_owned();
+    let a = s.run_sh(
+        &mut c,
+        &pod,
+        "sp-a",
+        "trap 'exit 0' TERM; sleep 91829 & wait",
+        |sp| {
+            sp.rootfs = rootfs.clone();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    let a_pid = c.container_status(a).unwrap().pid;
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{a_pid}/ns/pid")).unwrap(),
+        pod_pid_ns,
+        "container A joined the pod PID namespace"
+    );
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "sp-b", &root, "91829");
+    let pidns_want = format!("PIDNS={}", pod_pid_ns.display());
+    for want in [
+        "PEER_SEEN",
+        "PID1_REAPER",
+        "PID1_ROOT_DENIED",
+        "HOST_PIDS_HIDDEN",
+        "KCORE_MASKED",
+        "PROC_SYS_RO",
+        "ZOMBIES=0",
+        pidns_want.as_str(),
+    ] {
+        assert!(log.contains(want), "missing {want}: {log}");
+    }
+    assert!(
+        !log.contains("SELF_PID=1\n"),
+        "no container is PID 1: {log}"
+    );
+
+    // Restart: `share_pid` comes back from the journal.
+    s.kill_rt(&mut c);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "sp-c", &root, "91829");
+    assert!(
+        log.contains("PEER_SEEN") && log.contains("PID1_REAPER"),
+        "{log}"
+    );
+
+    c.stop_sandbox(&pod, 0).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || !Path::new(&format!(
+            "/proc/{rp}"
+        ))
+        .exists()),
+        "reaper {rp} survived StopPodSandbox"
+    );
+    assert!(!dir.join("pid").exists() && !dir.join("proc").exists());
+    c.remove_sandbox(&pod).unwrap();
+    assert!(!dir.exists(), "shared-pid sandbox dir removed");
+    assert!(
+        wait_until(Duration::from_secs(10), || !reaper_leaf.exists()),
+        "reaper leaf removed"
+    );
+    println!("RK e2e shared_pid_namespace_sandbox ok");
+}
+
+/// `kubectl debug node/<name>` (`hostPID` + `hostIPC` + `hostNetwork`): the
+/// containers stay in the host PID / IPC / network namespaces (no `pid` /
+/// `ipc` / `net` pin), see host PIDs, yet a non-privileged one keeps the
+/// default `/proc` masks (`kcore`) and a read-only `/proc/sys`; a regular
+/// sandbox keeps isolated namespaces; the mode survives an rt restart; and
+/// `hostPID` / `hostIPC` with a pod user namespace are refused.
+fn host_pid_and_ipc_sandbox() {
+    let mut s = stack("hostpid", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let host_pid = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    let host_ipc = std::fs::read_link("/proc/self/ns/ipc").unwrap();
+    let spec = |pod: &str, host: bool| SandboxSpec {
+        pod_uid: PodUid::new(pod).unwrap(),
+        name: pod.into(),
+        namespace: "default".into(),
+        hostname: format!("{pod}-host"),
+        share_pid: false,
+        host_network: host,
+        host_pid: host,
+        host_ipc: host,
+        user_ns: None,
+    };
+    for (hp, hi) in [(true, false), (false, true)] {
+        let e = c
+            .create_sandbox(SandboxSpec {
+                host_network: false,
+                host_pid: hp,
+                host_ipc: hi,
+                user_ns: Some(rustkube_rt::api::UserNsMapping {
+                    host_start: 65_536,
+                    length: 65_536,
+                }),
+                ..spec("hp-bad", false)
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("user namespace"), "{e}");
+    }
+
+    let pod = PodUid::new("hp").unwrap();
+    c.create_sandbox(spec("hp", true)).unwrap();
+    let dir = s.run_dir.join("sandboxes").join("hp");
+    for pin in ["net", "ipc", "pid", "proc"] {
+        assert!(
+            !dir.join(pin).exists(),
+            "host-namespace sandbox pinned {pin}"
+        );
+    }
+    assert!(dir.join("uts").exists());
+    let sb = c.list_sandboxes().unwrap();
+    assert!(
+        sb.iter()
+            .any(|x| x.spec.pod_uid == pod && x.spec.host_pid && x.spec.host_ipc),
+        "host_pid / host_ipc journaled: {sb:?}"
+    );
+    let want_ns = format!("PIDNS={} IPCNS={}", host_pid.display(), host_ipc.display());
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "hp-a", &root, "none");
+    for want in [
+        want_ns.as_str(),
+        "HOST_PIDS_VISIBLE",
+        "PID1_OTHER",
+        "KCORE_MASKED",
+        "PROC_SYS_RO",
+    ] {
+        assert!(log.contains(want), "missing {want}: {log}");
+    }
+    assert!(!log.contains("SELF_PID=1\n"), "{log}");
+
+    // Control: a regular sandbox keeps its own pid / ipc namespaces.
+    let reg = PodUid::new("hp-reg").unwrap();
+    c.create_sandbox(spec("hp-reg", false)).unwrap();
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &reg, "hp-r", &root, "none");
+    assert!(
+        !log.contains(&format!("PIDNS={} ", host_pid.display())),
+        "{log}"
+    );
+    assert!(
+        !log.contains(&format!("IPCNS={}", host_ipc.display())),
+        "{log}"
+    );
+    assert!(log.contains("HOST_PIDS_HIDDEN"), "{log}");
+
+    // Restart: `host_pid` / `host_ipc` come back from the journal.
+    s.kill_rt(&mut c);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "hp-b", &root, "none");
+    assert!(log.contains(&want_ns), "{log}");
+
+    for p in [&pod, &reg] {
+        c.stop_sandbox(p, 0).unwrap();
+        c.remove_sandbox(p).unwrap();
+    }
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read_link("/proc/self/ns/ipc").unwrap(), host_ipc);
+    println!("RK e2e host_pid_and_ipc_sandbox ok");
+}
+
+/// Bug 3 (`kubectl debug -it --target=app`: exit 129 with empty attach
+/// output AND empty logs): a `tty` + `stdin` ephemeral container joining a
+/// target's PID namespace owns its terminal session — interactive input
+/// reaches it through attach, its output reaches both the attach stream and
+/// the CRI log, and it exits with its own code (never `SIGHUP`ed when the
+/// host-PID-namespace `init` exits after the commit).
+fn ephemeral_target_tty_attach_and_logs() {
+    let mut s = stack("pidtty", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let rootfs = root.to_string_lossy().into_owned();
+    let pod = Stack::sandbox(&mut c, "ptt", "ptt-host");
+    let target = s.run_sh(
+        &mut c,
+        &pod,
+        "app",
+        "trap 'exit 0' TERM; sleep 91830 & wait",
+        |sp| {
+            sp.rootfs = rootfs.clone();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    let script = "[ -t 0 ] && [ -t 1 ] && echo IS_TTY; \
+        echo \"SID_OK=$( [ \"$(cut -d' ' -f6 /proc/$$/stat)\" = \"$$\" ] && echo 1 || echo 0)\"; \
+        read line; echo \"GOT=$line\"; \
+        for p in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < \"$p\" 2>/dev/null; echo; done | \
+        grep -q 91830 && echo TARGET_PIDNS_OK; exit 7";
+    let dbg = s.run_sh(&mut c, &pod, "dbg1", script, |sp| {
+        sp.rootfs = rootfs.clone();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.tty = true;
+        sp.stdin = true;
+        sp.pid_target = Some(target);
+    });
+    // Pre-fix the payload was SIGHUPed (exit 129) before printing anything.
+    Stack::wait_log(&mut c, dbg, "SID_OK=");
+    let at = c.attach_streams(dbg, true).unwrap();
+    let stdin = at
+        .stdin
+        .expect("tty + stdin: attach stdin is the pty master");
+    rustix::io::write(&stdin, b"hello-from-attach\n").unwrap();
+    let out = read_until(at.stdout, "TARGET_PIDNS_OK", Duration::from_secs(15));
+    let ex = wait_exit(&mut ev, dbg, Duration::from_secs(15));
+    assert_eq!(
+        (exit_of(&ex).code, exit_of(&ex).signal),
+        (7, 0),
+        "ephemeral tty payload was signalled (SIGHUP = 129): {ex:?}\nattach: {out:?}"
+    );
+    for want in ["GOT=hello-from-attach", "TARGET_PIDNS_OK"] {
+        assert!(out.contains(want), "attach output missing {want}: {out:?}");
+    }
+    let path = c.container_status(dbg).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || std::fs::read_to_string(&path)
+            .is_ok_and(|t| t.contains("TARGET_PIDNS_OK"))),
+        "CRI log of the ephemeral container is empty/incomplete: {:?}",
+        std::fs::read_to_string(&path)
+    );
+    let log = std::fs::read_to_string(&path).unwrap();
+    for want in ["IS_TTY", "SID_OK=1", "GOT=hello-from-attach"] {
+        assert!(log.contains(want), "CRI log missing {want}: {log}");
+    }
+    println!("RK e2e ephemeral_target_tty_attach_and_logs ok");
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
@@ -2637,5 +3025,11 @@ fn main() -> ExitCode {
             userns_idmapped_rootfs_and_volume,
         ),
         ("host_network_sandbox", host_network_sandbox),
+        ("shared_pid_namespace_sandbox", shared_pid_namespace_sandbox),
+        ("host_pid_and_ipc_sandbox", host_pid_and_ipc_sandbox),
+        (
+            "ephemeral_target_tty_attach_and_logs",
+            ephemeral_target_tty_attach_and_logs,
+        ),
     ])
 }

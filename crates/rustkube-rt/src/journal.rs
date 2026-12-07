@@ -1480,6 +1480,8 @@ mod tests {
                 hostname: "h".into(),
                 share_pid: false,
                 host_network: false,
+                host_pid: false,
+                host_ipc: false,
                 user_ns: None,
             },
             stopped: false,
@@ -1818,6 +1820,8 @@ mod tests {
             hostname: "h".into(),
             share_pid: false,
             host_network: false,
+            host_pid: false,
+            host_ipc: false,
             user_ns: None,
         };
         j.append(EventKind::SandboxCreated(Box::new(sb)), 0)

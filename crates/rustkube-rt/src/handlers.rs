@@ -336,20 +336,39 @@ pub fn host_path_allowed(source_root: &Path, allow_host_paths: &[PathBuf]) -> bo
 /// Validates a sandbox spec (hostname: `[A-Za-z0-9.-]{1,64}`, or empty when
 /// `host_network` is true to preserve the host's hostname).
 ///
+/// Host-namespace policy (fail closed, mirrors upstream Pod validation /
+/// KEP-127): `hostNetwork`, `hostPID` and `hostIPC` are each refused with a
+/// pod user namespace (`hostUsers: false`), and `hostPID` is refused with
+/// `shareProcessNamespace`.
+///
 /// # Errors
-/// `InvalidArgument` / `Unsupported`.
+/// `InvalidArgument`.
 pub fn validate_sandbox_spec(s: &SandboxSpec) -> Result<(), ApiErr> {
-    if s.share_pid {
-        return Err(api_err(
-            ErrorCode::Unsupported,
-            "shared pid namespace is not supported",
-        ));
+    if s.user_ns.is_some() {
+        // Upstream forbids every host namespace with `hostUsers: false`.
+        for (on, msg) in [
+            (
+                s.host_network,
+                "host network sandbox cannot use a pod user namespace",
+            ),
+            (
+                s.host_pid,
+                "host pid sandbox cannot use a pod user namespace",
+            ),
+            (
+                s.host_ipc,
+                "host ipc sandbox cannot use a pod user namespace",
+            ),
+        ] {
+            if on {
+                return Err(api_err(ErrorCode::InvalidArgument, msg));
+            }
+        }
     }
-    if s.host_network && s.user_ns.is_some() {
-        // Upstream forbids `hostNetwork` with `hostUsers: false`.
+    if s.host_pid && s.share_pid {
         return Err(api_err(
             ErrorCode::InvalidArgument,
-            "host network sandbox cannot use a pod user namespace",
+            "shareProcessNamespace and hostPID cannot both be enabled",
         ));
     }
     let h = s.hostname.as_bytes();
@@ -1188,8 +1207,12 @@ impl Rt {
             Ok(())
         })();
         if let Err(e) = res {
+            // A reaper the launcher left running (journal append failed after
+            // a successful pin) dies first: its PID namespace goes with it.
+            let reaper = self.kill_pidns_init(pod);
             launch::unpin_sandbox(&dir);
             let _ = std::fs::remove_dir(&dir);
+            emit!("RK rt sandbox_create_rollback pod={pod} pidns_init={reaper}");
             if let Some(cg) = pod_cg {
                 let r = self.remove_pod_cgroup(pod.clone(), cg);
                 emit!("RK rt sandbox_create_rolled_back pod={pod} pod_cgroup={r}");
@@ -1197,21 +1220,57 @@ impl Rt {
             return Err(e);
         }
         emit!(
-            "RK rt sandbox_created pod={pod} dir={} host_network={}",
+            "RK rt sandbox_created pod={pod} dir={} host_network={} host_pid={} host_ipc={} share_pid={}",
             dir.display(),
-            spec.host_network
+            spec.host_network,
+            spec.host_pid,
+            spec.host_ipc,
+            spec.share_pid
         );
         Ok(())
     }
 
+    /// `cgroup.kill`s a `shareProcessNamespace` sandbox's reaper leaf
+    /// ([`ids::pidns_init_leaf`]): its PID 1 dying tears the whole pod PID
+    /// namespace down (every process left in it is `SIGKILL`ed by the
+    /// kernel). Path-only, never a pid: survives rt restarts and pid reuse.
+    /// No leaf (no shared PID namespace) is a no-op. Returns a log token.
+    pub(crate) fn kill_pidns_init(&self, pod: &PodUid) -> &'static str {
+        if self.cfg.isolation != Isolation::Full {
+            return "none";
+        }
+        let Ok(leaf) = ids::pidns_init_leaf(&self.cfg.cgroup_parent, pod) else {
+            return "none";
+        };
+        match crate::cgroup::kill_all(&leaf) {
+            Ok(()) => "killed",
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "none",
+            Err(_) => "error",
+        }
+    }
+
     /// Runs `rustkube-launch sandbox` (fresh net/ipc/uts, plus user when
     /// `user_ns` is `Some`, pinned by nsfs bind mounts; `hostNetwork`:
-    /// ipc/uts only, the pod keeps the host netns).
+    /// no net, `hostIPC`: no ipc — the pod keeps the host's; and, for
+    /// `shareProcessNamespace`, the pod PID namespace + its reaper in
+    /// [`ids::pidns_init_leaf`], [`launch::pin_pod_pid_ns`]). `hostPID` needs
+    /// nothing at sandbox level: each container launch skips `CLONE_NEWPID`.
     fn pin_namespaces(&self, dir: &Path, sb: &SandboxSpec) -> std::io::Result<()> {
+        let reaper_leaf = if sb.share_pid {
+            Some(
+                ids::pidns_init_leaf(&self.cfg.cgroup_parent, &sb.pod_uid)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+            )
+        } else {
+            None
+        };
         let spec = LaunchSpec {
             isolation: Some(self.cfg.isolation),
             sandbox: Some(dir.to_path_buf()),
             host_network: sb.host_network,
+            host_ipc: sb.host_ipc,
+            share_pid: sb.share_pid,
+            cgroup: reaper_leaf,
             hostname: (!sb.hostname.is_empty()).then(|| sb.hostname.clone()),
             userns: sb.user_ns,
             ..LaunchSpec::default()
@@ -1273,10 +1332,11 @@ impl Rt {
         }
         self.append(EventKind::SandboxStopped(pod.clone()))
             .map_err(|e| journal_err(&e))?;
+        let reaper = self.kill_pidns_init(pod);
         let unpinned = self
             .sandbox_path(pod)
             .map_or(0, |d| launch::unpin_sandbox(&d));
-        emit!("RK rt sandbox_stopped pod={pod} ns_unpinned={unpinned}");
+        emit!("RK rt sandbox_stopped pod={pod} ns_unpinned={unpinned} pidns_init={reaper}");
         Ok(())
     }
 
@@ -1342,6 +1402,8 @@ mod tests {
             hostname: "h".into(),
             share_pid: false,
             host_network: false,
+            host_pid: false,
+            host_ipc: false,
             user_ns: None,
         })
         .unwrap();
@@ -1392,6 +1454,8 @@ mod tests {
             hostname: "h".into(),
             share_pid: false,
             host_network: false,
+            host_pid: false,
+            host_ipc: false,
             user_ns: None,
         };
         let (code, msg) = rt.create_sandbox(&spec).unwrap_err();
@@ -1786,6 +1850,8 @@ mod tests {
             hostname: "web-0.example".into(),
             share_pid: false,
             host_network: false,
+            host_pid: false,
+            host_ipc: false,
             user_ns: None,
         };
         assert!(validate_sandbox_spec(&s).is_ok());
@@ -1806,11 +1872,46 @@ mod tests {
             ErrorCode::InvalidArgument
         );
         s.user_ns = None;
+        // `kubectl debug --copy-to` (`--share-processes` defaults to true):
+        // a pod-scoped shared PID namespace is served.
         s.share_pid = true;
-        assert_eq!(
-            validate_sandbox_spec(&s).unwrap_err().0,
-            ErrorCode::Unsupported
-        );
+        assert!(validate_sandbox_spec(&s).is_ok(), "shareProcessNamespace");
+        // `hostPID` + `shareProcessNamespace` is refused (upstream).
+        s.host_pid = true;
+        let e = validate_sandbox_spec(&s).unwrap_err();
+        assert_eq!(e.0, ErrorCode::InvalidArgument);
+        assert!(e.1.contains("hostPID"), "{}", e.1);
+        // `hostPID` / `hostIPC` (`kubectl debug node/…`) are served alone …
+        s.share_pid = false;
+        assert!(validate_sandbox_spec(&s).is_ok(), "hostPID");
+        s.host_ipc = true;
+        assert!(validate_sandbox_spec(&s).is_ok(), "hostPID + hostIPC");
+        // … but each is refused with a pod user namespace.
+        s.host_network = false;
+        s.hostname = "h".into();
+        for (host_pid, host_ipc) in [(true, false), (false, true), (true, true)] {
+            s.host_pid = host_pid;
+            s.host_ipc = host_ipc;
+            s.user_ns = Some(crate::api::UserNsMapping {
+                host_start: 65_536,
+                length: 65_536,
+            });
+            let e = validate_sandbox_spec(&s).unwrap_err();
+            assert_eq!(e.0, ErrorCode::InvalidArgument, "{host_pid} {host_ipc}");
+            assert!(e.1.contains("user namespace"), "{}", e.1);
+            s.user_ns = None;
+            assert!(validate_sandbox_spec(&s).is_ok());
+        }
+        // A shared PID namespace composes with a pod user namespace.
+        s.host_pid = false;
+        s.host_ipc = false;
+        s.share_pid = true;
+        s.user_ns = Some(crate::api::UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        });
+        assert!(validate_sandbox_spec(&s).is_ok(), "share_pid + userns");
+        s.user_ns = None;
         // hostNetwork allows an empty hostname (preserves host hostname).
         s.share_pid = false;
         s.host_network = true;
@@ -1879,6 +1980,8 @@ mod tests {
             hostname: "h".into(),
             share_pid: false,
             host_network: true,
+            host_pid: false,
+            host_ipc: false,
             user_ns: None,
         };
         let (mut rt, _peer, dir) = crate::rt::testkit::rt("hostnet");
@@ -1931,6 +2034,8 @@ mod tests {
                     hostname: "h".into(),
                     share_pid: false,
                     host_network: false,
+                    host_pid: false,
+                    host_ipc: false,
                     user_ns: None,
                 },
                 state: SandboxState::Ready,
@@ -1969,6 +2074,8 @@ mod tests {
             hostname: "h".into(),
             share_pid: false,
             host_network: false,
+            host_pid: false,
+            host_ipc: false,
             user_ns: Some(crate::api::UserNsMapping {
                 host_start: 65_536,
                 length: 65_536,
@@ -2007,6 +2114,8 @@ mod tests {
             hostname: "h".into(),
             share_pid: false,
             host_network: false,
+            host_pid: false,
+            host_ipc: false,
             user_ns: Some(crate::api::UserNsMapping {
                 host_start: 65_536,
                 length: 65_536,

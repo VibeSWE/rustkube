@@ -33,8 +33,18 @@ pub struct SandboxConfig {
     pub hostname: String,
     /// `spec.hostNetwork`: the sandbox joins the host network namespace.
     pub host_network: bool,
-    /// `spec.shareProcessNamespace`.
+    /// `spec.shareProcessNamespace`: every container of the pod joins one
+    /// pod-scoped PID namespace (CRI `NamespaceMode::POD`).
     pub share_pid: bool,
+    /// `spec.hostPID`: every container stays in the node's PID namespace
+    /// (CRI `NamespaceMode::NODE`). A backend MUST refuse it together with
+    /// [`Self::share_pid`] or a pod user namespace (fail closed), never run
+    /// the pod in an isolated PID namespace instead.
+    pub host_pid: bool,
+    /// `spec.hostIPC`: every container stays in the node's IPC namespace
+    /// (CRI `NamespaceMode::NODE`). A backend MUST refuse it together with a
+    /// pod user namespace (fail closed).
+    pub host_ipc: bool,
     /// Runtime handler of the pod's `RuntimeClass` (`spec.runtimeClassName`
     /// resolved through `node.k8s.io/v1` `RuntimeClass.handler`); empty for
     /// the node's default runtime. Routed by [`crate::router::RuntimeRouter`].

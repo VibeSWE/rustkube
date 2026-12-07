@@ -1687,6 +1687,8 @@ mod tests {
                     hostname: name.to_owned(),
                     share_pid: false,
                     host_network: false,
+                    host_pid: false,
+                    host_ipc: false,
                     user_ns: None,
                 },
                 state: SandboxState::Ready,

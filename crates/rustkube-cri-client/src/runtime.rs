@@ -215,6 +215,10 @@ pub const ANNOTATION_PRIVILEGED: &str = "io.rustkube.privileged";
 pub const ANNOTATION_HOST_NETWORK: &str = "io.rustkube.host-network";
 /// Sandbox annotation: `spec.shareProcessNamespace`.
 pub const ANNOTATION_SHARE_PID: &str = "io.rustkube.share-pid";
+/// Sandbox annotation: `spec.hostPID`.
+pub const ANNOTATION_HOST_PID: &str = "io.rustkube.host-pid";
+/// Sandbox annotation: `spec.hostIPC`.
+pub const ANNOTATION_HOST_IPC: &str = "io.rustkube.host-ipc";
 /// Sandbox annotation: the requested hostname.
 pub const ANNOTATION_HOSTNAME: &str = "io.rustkube.hostname";
 /// Sandbox annotation: the pod user-namespace mapping
@@ -524,13 +528,23 @@ pub fn user_namespace(m: &UserNamespaceMapping) -> UserNamespace {
 }
 
 /// Namespace modes of a pod and its containers: [`namespace_options`]
-/// plus its user namespace (`userns_options`) when it has a mapping.
+/// plus its user namespace (`userns_options`) when it has a mapping, and
+/// `NODE` pid / ipc for `hostPID` / `hostIPC` (upstream
+/// `namespacesForPod`: `hostPID` wins over `shareProcessNamespace`, which
+/// Pod validation forbids together anyway).
 #[must_use]
 pub fn pod_namespace_options(cfg: &SandboxConfig) -> NamespaceOption {
-    NamespaceOption {
+    let mut ns = NamespaceOption {
         userns_options: cfg.user_namespace.as_ref().map(user_namespace),
         ..namespace_options(cfg.host_network, cfg.share_pid)
+    };
+    if cfg.host_pid {
+        ns.pid = NamespaceMode::Node as i32;
     }
+    if cfg.host_ipc {
+        ns.ipc = NamespaceMode::Node as i32;
+    }
+    ns
 }
 
 fn encode_ids(v: &[IdMapping]) -> String {
@@ -1269,6 +1283,8 @@ impl CriPodRuntime {
         let mut annotations = BTreeMap::from([
             (ANNOTATION_HOST_NETWORK.to_owned(), flag(cfg.host_network)),
             (ANNOTATION_SHARE_PID.to_owned(), flag(cfg.share_pid)),
+            (ANNOTATION_HOST_PID.to_owned(), flag(cfg.host_pid)),
+            (ANNOTATION_HOST_IPC.to_owned(), flag(cfg.host_ipc)),
             (ANNOTATION_HOSTNAME.to_owned(), cfg.hostname.clone()),
             (ANNOTATION_PRIVILEGED.to_owned(), flag(cfg.privileged)),
         ]);
@@ -1332,6 +1348,8 @@ impl CriPodRuntime {
             hostname: ann(ANNOTATION_HOSTNAME).unwrap_or_default().to_owned(),
             host_network: ann(ANNOTATION_HOST_NETWORK) == Some("true"),
             share_pid: ann(ANNOTATION_SHARE_PID) == Some("true"),
+            host_pid: ann(ANNOTATION_HOST_PID) == Some("true"),
+            host_ipc: ann(ANNOTATION_HOST_IPC) == Some("true"),
             runtime_handler: self.handler.clone(),
             privileged: ann(ANNOTATION_PRIVILEGED) == Some("true"),
             user_namespace_required: user_namespace.is_some(),
@@ -2488,6 +2506,19 @@ mod tests {
         let pod = namespace_options(false, false);
         assert_eq!(pod.network, NamespaceMode::Pod as i32);
         assert_eq!(pod.pid, NamespaceMode::Container as i32);
+
+        // `hostPID` / `hostIPC` map to `NODE`; unset they keep the defaults.
+        let node = pod_namespace_options(&SandboxConfig {
+            host_pid: true,
+            host_ipc: true,
+            ..SandboxConfig::default()
+        });
+        assert_eq!(node.pid, NamespaceMode::Node as i32);
+        assert_eq!(node.ipc, NamespaceMode::Node as i32);
+        assert_eq!(node.network, NamespaceMode::Pod as i32);
+        let plain = pod_namespace_options(&SandboxConfig::default());
+        assert_eq!(plain.pid, NamespaceMode::Container as i32);
+        assert_eq!(plain.ipc, NamespaceMode::Pod as i32);
     }
 
     #[test]

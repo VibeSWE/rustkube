@@ -757,6 +757,9 @@ impl Rt {
                 Err(_) => continue,
             };
             let _ = rustix::fs::unlinkat(&sandboxes, pod.as_str(), AtFlags::REMOVEDIR);
+            // An orphaned shared-PID reaper keeps its leaf (and the pod
+            // cgroup) populated: kill it so the pod cgroup can go.
+            let _ = self.kill_pidns_init(&pod);
             if self.cfg.isolation == Isolation::Full {
                 if let Ok(cg) = crate::ids::pod_cgroup(&self.cfg.cgroup_parent, &pod) {
                     self.remove_pod_cgroup(pod.clone(), cg);

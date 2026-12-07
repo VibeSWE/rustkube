@@ -2286,6 +2286,16 @@ impl PodRuntime for FakeRuntime {
                 ErrorKind::Invalid,
                 "user namespaces are incompatible with hostNetwork",
             ))
+        } else if cfg.user_ns.is_some() && (cfg.host_pid || cfg.host_ipc) {
+            Err(err(
+                ErrorKind::Invalid,
+                "user namespaces are incompatible with hostPID / hostIPC",
+            ))
+        } else if cfg.host_pid && cfg.share_pid {
+            Err(err(
+                ErrorKind::Invalid,
+                "shareProcessNamespace and hostPID cannot both be enabled",
+            ))
         } else if let Some(u) = cfg.user_ns.filter(|u| {
             u.length == 0 || u.host_start == 0 || u.host_start.checked_add(u.length).is_none()
         }) {
