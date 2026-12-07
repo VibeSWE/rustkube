@@ -695,14 +695,15 @@ where
             return Ok(UninstallOutcome::Done { wrote: false });
         }
         let _op = self.inner.op.lock().await;
-        if self.inner.registry.get(name).is_some() {
-            return Ok(UninstallOutcome::Registered);
-        }
         if self.inner.is_pending(name) {
             return Ok(UninstallOutcome::Deferred);
         }
+        if self.inner.registry.get(name).is_some() {
+            return Ok(UninstallOutcome::Registered);
+        }
         let wrote =
             Box::pin(self.update_csi_node(|existing| Ok(remove_driver(existing, name)))).await?;
+        self.inner.known().remove(name);
         Ok(UninstallOutcome::Done { wrote })
     }
 
@@ -749,7 +750,6 @@ where
                     removals.insert(name);
                 }
                 Ok(UninstallOutcome::Done { wrote }) => {
-                    self.inner.known().remove(&name);
                     if wrote {
                         log::info(
                             "csi-node-sync",
