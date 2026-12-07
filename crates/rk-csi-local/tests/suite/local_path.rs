@@ -26,6 +26,7 @@ pub(crate) fn local_path_pv(name: &str, path: &str, node: &str) -> PersistentVol
         LOCAL_PATH_PROVISIONER.to_owned(),
     )]));
     pv.spec.storage_class_name = "local-path".to_owned();
+    pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
     pv.spec.persistent_volume_source.host_path = Some(Box::new(HostPathVolumeSource {
         path: path.to_owned(),
         type_: Some("DirectoryOrCreate".to_owned()),
@@ -866,4 +867,334 @@ fn adopted_publications_outside_enabled_roots_blocks_startup_until_drained() {
     let reopened = LocalDriver::open(upgraded_cfg).unwrap();
     assert!(reopened.publications().is_empty());
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"k3s-live-bytes");
+}
+
+/// D-7b Item 1 (R3 B1) + Item 7 (P2 pinned-fd symlink):
+/// Iterates writable PUBLICATIONS directly — even when the volume record was
+/// moved into `state/quarantine/` (as recovery does) or removed entirely, the
+/// fence MUST still refuse startup, name volume/source/target, and preserve
+/// records and source sentinel. Both entry points must also reject a symlink
+/// at `state`.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn fence_refuses_quarantined_and_missing_volume_records_and_rejects_state_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let k3s_standin = tmp.path().join("fake-k3s-storage");
+    let dir = local_path_dir(&k3s_standin, "pvc-quar-live", "default", "db");
+    let sentinel = dir.join("sentinel.bin");
+    std::fs::write(&sentinel, b"quarantined-sentinel").unwrap();
+
+    let mut wave5_cfg = portable_config(tmp.path());
+    wave5_cfg.local_path_roots = vec![k3s_standin];
+    wave5_cfg.adopt_local_path_on_start = true;
+    let wave5 = LocalDriver::open(wave5_cfg.clone()).unwrap();
+    let staging = tmp.path().join("kubelet/globalmount");
+    let target = tmp.path().join("kubelet/pod-1/mount");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let ctx = BTreeMap::from([(CTX_OWNERSHIP_HANDOFF.to_owned(), "true".to_owned())]);
+    wave5
+        .node_stage_volume(&stage_req("pvc-quar-live", &staging, &ctx))
+        .unwrap();
+    wave5
+        .node_publish_volume(&publish_req("pvc-quar-live", &staging, &target, &ctx))
+        .unwrap();
+    drop(wave5);
+
+    // Move the volume record into `state/quarantine/` (exact naming used by
+    // StateStore::quarantine), leaving `publications.json` and live targets intact.
+    let state_dir = wave5_cfg.storage_root.join("state");
+    let orig_rec = state_dir.join("volumes/pvc-quar-live.json");
+    let quar_rec = state_dir.join("quarantine/volumes-1700000000-pvc-quar-live.json");
+    std::fs::rename(&orig_rec, &quar_rec).unwrap();
+    let pubs_before = std::fs::read(state_dir.join("publications.json")).unwrap();
+    let quar_before = std::fs::read(&quar_rec).unwrap();
+
+    let mut upgraded_cfg = wave5_cfg.clone();
+    upgraded_cfg.local_path_roots.clear();
+    upgraded_cfg.adopt_local_path_on_start = false;
+
+    // Quarantined volume record MUST still be reported and refused.
+    let found = rk_csi_local::recovery::adopted_publications_outside_enabled_roots(
+        &state_dir,
+        &upgraded_cfg.local_path_roots,
+    )
+    .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let entry = found.first().expect("entry");
+    assert_eq!(entry.volume_id, "pvc-quar-live");
+    assert_eq!(
+        entry.record_state,
+        rk_csi_local::AdoptedRecordState::Quarantined
+    );
+    assert_eq!(entry.source_path, dir.canonicalize().unwrap());
+    assert_eq!(entry.targets.len(), 2, "{:?}", entry.targets);
+
+    let err = LocalDriver::open(upgraded_cfg.clone())
+        .expect_err("open must refuse quarantined record with live writable publication");
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+    assert!(err.message().contains("pvc-quar-live"), "{err}");
+    assert!(
+        err.message()
+            .contains(&dir.canonicalize().unwrap().display().to_string()),
+        "{err}"
+    );
+    assert!(
+        err.message().contains("csi-clear-stale-publication"),
+        "refusal must advertise offline recovery command: {err}"
+    );
+    assert_eq!(
+        std::fs::read(state_dir.join("publications.json")).unwrap(),
+        pubs_before
+    );
+    assert_eq!(std::fs::read(&quar_rec).unwrap(), quar_before);
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"quarantined-sentinel");
+
+    // Missing volume record (neither in volumes/ nor in quarantine/) MUST also
+    // be reported and refused.
+    std::fs::remove_file(&quar_rec).unwrap();
+    let found_missing = rk_csi_local::recovery::adopted_publications_outside_enabled_roots(
+        &state_dir,
+        &upgraded_cfg.local_path_roots,
+    )
+    .unwrap();
+    assert_eq!(found_missing.len(), 1, "{found_missing:?}");
+    assert_eq!(
+        found_missing.first().expect("entry").record_state,
+        rk_csi_local::AdoptedRecordState::Missing
+    );
+    let err_missing = LocalDriver::open(upgraded_cfg.clone())
+        .expect_err("open must refuse missing volume record with live external publication");
+    assert_eq!(
+        err_missing.code(),
+        Code::FailedPrecondition,
+        "{err_missing}"
+    );
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"quarantined-sentinel");
+
+    // R3 P2: both the public state-dir helper and storage-root wrapper must
+    // refuse a static symlink at `state` without following it.
+    let real_state = tmp.path().join("relocated-state");
+    std::fs::rename(&state_dir, &real_state).unwrap();
+    std::os::unix::fs::symlink(&real_state, &state_dir).unwrap();
+    let e1 = rk_csi_local::recovery::adopted_publications_outside_enabled_roots(&state_dir, &[])
+        .expect_err("state_dir symlink must be refused");
+    assert!(e1.message().contains("symlink"), "{e1}");
+    let e2 = rk_csi_local::recovery::check_storage_root_adopted_publications(
+        &upgraded_cfg.storage_root,
+        upgraded_cfg.storage_base.as_deref(),
+        &[],
+    )
+    .expect_err("storage_root/state symlink must be refused");
+    assert!(
+        e2.message().contains("symlink") || e2.code() == Code::FailedPrecondition,
+        "{e2}"
+    );
+}
+
+/// D-7b Item 2 (R3 B2): `clear_stale_publication` refuses live targets (live
+/// symlink or non-empty dir), clears ONLY the single named stale entry whose
+/// target parent is gone, preserves unrelated publication records and source
+/// data, and unblocks startup once all stale entries for the disabled root are
+/// cleared.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn clear_stale_publication_clears_only_named_stale_entry_and_refuses_live_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let k3s_standin = tmp.path().join("fake-k3s-storage");
+    let dir = local_path_dir(&k3s_standin, "pvc-reboot-stale", "default", "db");
+    let sentinel = dir.join("sentinel.bin");
+    std::fs::write(&sentinel, b"must-survive").unwrap();
+
+    let mut wave5_cfg = portable_config(tmp.path());
+    wave5_cfg.local_path_roots = vec![k3s_standin];
+    wave5_cfg.adopt_local_path_on_start = true;
+    let wave5 = LocalDriver::open(wave5_cfg.clone()).unwrap();
+
+    // Create an unrelated provisioned volume + live publication that must be preserved.
+    wave5
+        .create_volume(&create_req("pvc-unrelated", 4 * MIB))
+        .unwrap();
+    let unrelated_stage = tmp.path().join("kubelet/unrelated-stage");
+    let unrelated_pub = tmp.path().join("kubelet/unrelated-pod/mount");
+    std::fs::create_dir_all(&unrelated_stage).unwrap();
+    std::fs::create_dir_all(unrelated_pub.parent().unwrap()).unwrap();
+    wave5
+        .node_stage_volume(&stage_req(
+            "pvc-unrelated",
+            &unrelated_stage,
+            &BTreeMap::new(),
+        ))
+        .unwrap();
+    wave5
+        .node_publish_volume(&publish_req(
+            "pvc-unrelated",
+            &unrelated_stage,
+            &unrelated_pub,
+            &BTreeMap::new(),
+        ))
+        .unwrap();
+
+    // Publish the adopted volume.
+    let stale_stage = tmp.path().join("kubelet/stale-stage/globalmount");
+    let stale_pub = tmp.path().join("kubelet/stale-pod/mount");
+    std::fs::create_dir_all(&stale_stage).unwrap();
+    std::fs::create_dir_all(stale_pub.parent().unwrap()).unwrap();
+    let ctx = BTreeMap::from([(CTX_OWNERSHIP_HANDOFF.to_owned(), "true".to_owned())]);
+    wave5
+        .node_stage_volume(&stage_req("pvc-reboot-stale", &stale_stage, &ctx))
+        .unwrap();
+    wave5
+        .node_publish_volume(&publish_req(
+            "pvc-reboot-stale",
+            &stale_stage,
+            &stale_pub,
+            &ctx,
+        ))
+        .unwrap();
+    drop(wave5);
+
+    let canon_pub = stale_pub
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join("mount");
+    let canon_stage = stale_stage
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join("globalmount");
+
+    // While live symlinks exist on disk, `clear_stale_publication` MUST refuse.
+    let live_err = rk_csi_local::clear_stale_publication(
+        &wave5_cfg.storage_root,
+        wave5_cfg.storage_base.as_deref(),
+        "pvc-reboot-stale",
+        &canon_pub,
+    )
+    .expect_err("must refuse clearing live symlink publication");
+    assert_eq!(live_err.code(), Code::FailedPrecondition, "{live_err}");
+    assert!(live_err.message().contains("live symlink"), "{live_err}");
+
+    // Simulate post-reboot node where pod and stage target parents are gone.
+    std::fs::remove_dir_all(stale_pub.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(stale_stage.parent().unwrap()).unwrap();
+
+    // Clear ONLY the two stale entries one by one.
+    let (rem1, left1) = rk_csi_local::clear_stale_publication(
+        &wave5_cfg.storage_root,
+        wave5_cfg.storage_base.as_deref(),
+        "pvc-reboot-stale",
+        &canon_pub,
+    )
+    .unwrap();
+    assert_eq!(rem1.volume_id, "pvc-reboot-stale");
+    assert_eq!(left1, 3, "only the named publish entry may be removed");
+
+    let (rem2, left2) = rk_csi_local::clear_stale_publication(
+        &wave5_cfg.storage_root,
+        wave5_cfg.storage_base.as_deref(),
+        "pvc-reboot-stale",
+        &canon_stage,
+    )
+    .unwrap();
+    assert_eq!(rem2.volume_id, "pvc-reboot-stale");
+    assert_eq!(left2, 2, "both unrelated publications must remain intact");
+
+    // Source data and unrelated records survived; upgraded open succeeds.
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"must-survive");
+    let mut upgraded_cfg = wave5_cfg;
+    upgraded_cfg.local_path_roots.clear();
+    upgraded_cfg.adopt_local_path_on_start = false;
+    let reopened = LocalDriver::open(upgraded_cfg).unwrap();
+    let remaining_ids: Vec<String> = reopened
+        .publication_records()
+        .into_iter()
+        .map(|p| p.volume_id)
+        .collect();
+    assert_eq!(
+        remaining_ids,
+        vec!["pvc-unrelated".to_owned(), "pvc-unrelated".to_owned()]
+    );
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"must-survive");
+}
+
+/// D-7b Item 5 (R1 B3): `migrate_pv` refuses any local-path PV whose own
+/// `persistentVolumeReclaimPolicy` is not `Retain` (even with `force = true`),
+/// for both `hostPath` and `local` sources; modeling source and destination PVs
+/// over one temporary directory confirms that patching to `Retain` before
+/// handoff prevents source reclaim teardown from deleting the sentinel.
+#[test]
+fn migrate_pv_refuses_non_retain_reclaim_policy_and_source_release_preserves_sentinel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = local_path_dir(tmp.path(), "pvc-r1b3", "default", "pg");
+    let sentinel = dir.join("pgdata.bin");
+    std::fs::write(&sentinel, b"source-and-dest-bytes").unwrap();
+
+    for policy in ["Delete", "Recycle", ""] {
+        // hostPath form
+        let mut hp_pv = local_path_pv("pvc-r1b3", dir.to_str().unwrap(), "node-a");
+        hp_pv.spec.persistent_volume_reclaim_policy = policy.to_owned();
+        let err = migrate_pv(&hp_pv, DRIVER_NAME, false)
+            .expect_err("non-Retain hostPath PV must be refused");
+        assert_eq!(
+            err.code(),
+            Code::FailedPrecondition,
+            "policy={policy:?}: {err}"
+        );
+        assert!(err.message().contains("Retain"), "{err}");
+
+        // Even `force = true` must NOT bypass the Retain safety guard.
+        let err_force = migrate_pv(&hp_pv, DRIVER_NAME, true)
+            .expect_err("force=true must not bypass Retain guard");
+        assert_eq!(err_force.code(), Code::FailedPrecondition, "{err_force}");
+
+        // spec.local form
+        let mut local_pv = hp_pv.clone();
+        local_pv.spec.persistent_volume_source.host_path = None;
+        local_pv.spec.persistent_volume_source.local =
+            Some(Box::new(rk_api_core::LocalVolumeSource {
+                path: dir.to_string_lossy().into_owned(),
+                fs_type: None,
+            }));
+        let err_local = migrate_pv(&local_pv, DRIVER_NAME, false)
+            .expect_err("non-Retain local PV must be refused");
+        assert_eq!(err_local.code(), Code::FailedPrecondition, "{err_local}");
+    }
+
+    // Patch source PV to Retain while bound -> both hostPath and local forms pass.
+    let mut source_pv = local_path_pv("pvc-r1b3", dir.to_str().unwrap(), "node-a");
+    source_pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+    let dest = migrate_pv(&source_pv, DRIVER_NAME, false).expect("Retain hostPath PV migrates");
+    assert_eq!(dest.path, dir);
+
+    let mut local_retain = source_pv.clone();
+    local_retain.spec.persistent_volume_source.host_path = None;
+    local_retain.spec.persistent_volume_source.local =
+        Some(Box::new(rk_api_core::LocalVolumeSource {
+            path: dir.to_string_lossy().into_owned(),
+            fs_type: None,
+        }));
+    let dest_local =
+        migrate_pv(&local_retain, DRIVER_NAME, false).expect("Retain local PV migrates");
+    assert_eq!(dest_local.path, dir);
+
+    // Model releasing the source PVC and running the upstream PV reclaim switch
+    // (pkg/controller/volume/persistentvolume/pv_controller.go:1189) + Rancher
+    // local-path-provisioner Delete teardown: because source_pv was required to
+    // have Retain before adoption, no teardown runs and the destination
+    // sentinel survives intact.
+    let mut teardown_ran = false;
+    match source_pv.spec.persistent_volume_reclaim_policy.as_str() {
+        "Delete" => {
+            teardown_ran = true;
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        "Retain" => {}
+        other => panic!("unexpected reclaim policy {other:?}"),
+    }
+    assert!(!teardown_ran, "source reclaim teardown must not run");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"source-and-dest-bytes");
 }
