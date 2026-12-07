@@ -46,8 +46,10 @@ use tokio::task::JoinSet;
 use crate::admission_sync::run_admission_config_sync;
 use crate::audit::{AuditSink, AuditingLoopback};
 use crate::authz::{
-    BootstrapPhaseGate, BootstrapPlan, StartupRbac, load_rbac_for_startup,
-    load_rbac_snapshot_from_store, read_rbac_migration_marker,
+    BootstrapPhaseGate, BootstrapPlan, MIGRATION_V1_CONTROLLER_ROLES, StartupRbac,
+    WAVE5_IN_PROCESS_CONTROLLER_ROLES, load_rbac_for_startup, load_rbac_snapshot_from_store,
+    read_preserved_legacy_controller_roles, read_rbac_controller_roles_marker,
+    read_rbac_migration_marker,
 };
 use crate::bootstrap::{
     bootstrap_cluster_with_outcome, reconcile_kubernetes_service_endpoints,
@@ -56,8 +58,8 @@ use crate::bootstrap::{
 };
 use crate::config::{HaClusterConfig, ServerConfig};
 use crate::controllers::{
-    NodeHealthOwner, RbacSnapshotPublisher, run_default_sa_controller,
-    run_device_taint_eviction_controller, run_node_controller_with_join,
+    NodeHealthOwner, RbacSnapshotPublisher, run_clusterrole_aggregation_controller,
+    run_default_sa_controller, run_device_taint_eviction_controller, run_node_controller_with_join,
     run_rbac_syncer_with_source, run_resourceclaim_controller,
 };
 use crate::error::{ServerError, err_cancelled, err_config, err_storage};
@@ -71,14 +73,76 @@ use crate::storage_protection::{StorageProtectionHandle, start_storage_protectio
 use crate::store::{EncryptionMarkerCheck, ServerStore, check_or_init_encryption_marker};
 use crate::volume_controllers::{VolumeControllersHandle, start_volume_controllers};
 
-/// `true` while the store's RBAC migration marker is behind this binary's
-/// [`crate::rbac_migration::latest_marker`] (an unreadable marker counts as
-/// pending: the caller re-checks after its backoff).
-async fn rbac_migrations_pending<S: rk_store_api::KvStore>(store: &S) -> bool {
-    match read_rbac_migration_marker(store).await {
-        Ok(marker) => crate::rbac_migration::pending(marker.as_deref()),
-        Err(_) => true,
+/// `true` while the store's RBAC migrations or upstream controller RBAC
+/// reconciliation are behind this binary (an unreadable marker or preserved
+/// skip set counts as pending: the caller re-checks after its backoff).
+///
+/// Checks both the numbered RBAC migration marker and the controller-roles
+/// migration marker, and — unless either marker is from a newer unknown binary
+/// — verifies that:
+/// 1. any persisted preserved-legacy skip entry whose legacy `ClusterRole` AND
+///    `ClusterRoleBinding` are both gone triggers a steady reconcile to expire
+///    the skip entry (matching single-node startup);
+/// 2. every non-skipped, non-wave5-shared upstream controller `ClusterRole`
+///    and `ClusterRoleBinding` is present in `rbac` before flipping `/readyz`
+///    ready (preventing a crash after marker commit before Wave 6 from letting
+///    a successor report ready with missing stock controller bindings).
+async fn rbac_migrations_pending<S: rk_store_api::KvStore>(
+    store: &S,
+    rbac: &RbacObjectCache,
+) -> bool {
+    let Ok(marker) = read_rbac_migration_marker(store).await else {
+        return true;
+    };
+    if crate::rbac_migration::pending(marker.as_deref()) {
+        return true;
     }
+    let rbac_marker_unknown = matches!(
+        crate::rbac_migration::position(marker.as_deref()),
+        crate::rbac_migration::Position::Unknown
+    );
+
+    let Ok(ctrl_marker) = read_rbac_controller_roles_marker(store).await else {
+        return true;
+    };
+    let ctrl_marker_unknown = match ctrl_marker.as_deref() {
+        None => return true,
+        Some(v) if v == MIGRATION_V1_CONTROLLER_ROLES => false,
+        Some(_) => true,
+    };
+
+    if rbac_marker_unknown || ctrl_marker_unknown {
+        return false;
+    }
+
+    let Ok(skip) = read_preserved_legacy_controller_roles(store).await else {
+        return true;
+    };
+    // If an operator deleted both preserved legacy objects, trigger a steady
+    // bootstrap pass to expire the skip entry and reconcile upstream defaults.
+    for name in &skip {
+        if !rbac.contains_cluster_role(name) && !rbac.contains_cluster_role_binding(name) {
+            return true;
+        }
+    }
+
+    for expected in rk_authz::bootstrap::controller_roles() {
+        if !skip.contains(&expected.metadata.name)
+            && !WAVE5_IN_PROCESS_CONTROLLER_ROLES.contains(&expected.metadata.name.as_str())
+            && !rbac.contains_cluster_role(&expected.metadata.name)
+        {
+            return true;
+        }
+    }
+    for expected in rk_authz::bootstrap::controller_role_bindings() {
+        if !skip.contains(&expected.metadata.name)
+            && !WAVE5_IN_PROCESS_CONTROLLER_ROLES.contains(&expected.metadata.name.as_str())
+            && !rbac.contains_cluster_role_binding(&expected.metadata.name)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Lease name for the HA controller-manager (upstream Kubernetes standard).
@@ -332,10 +396,12 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
             }
             res = Box::pin(load_rbac_for_startup(&store)) => res,
         };
-        let migrations_pending = matches!(
-            startup_rbac,
-            Ok(StartupRbac::Loaded(_, BootstrapPlan::Steady))
-        ) && Box::pin(rbac_migrations_pending(&store)).await;
+        let migrations_pending = match &startup_rbac {
+            Ok(StartupRbac::Loaded(rbac, BootstrapPlan::Steady)) => {
+                Box::pin(rbac_migrations_pending(&store, rbac)).await
+            }
+            _ => false,
+        };
         match startup_rbac {
             Ok(StartupRbac::Loaded(_rbac, BootstrapPlan::Steady)) if migrations_pending => {
                 // An already bootstrapped cluster restarted on a binary with
@@ -747,6 +813,12 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
 
     // DRA device taint eviction controller (KEP-5055, default-on upstream).
     term_tasks.spawn(run_device_taint_eviction_controller(
+        fenced.clone(),
+        term_sig.clone(),
+    ));
+
+    // ClusterRole aggregation controller (upstream default-on).
+    term_tasks.spawn(run_clusterrole_aggregation_controller(
         fenced.clone(),
         term_sig.clone(),
     ));

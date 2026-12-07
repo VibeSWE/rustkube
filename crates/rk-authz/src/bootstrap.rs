@@ -7,7 +7,11 @@
 //! and the `rbac.authorization.kubernetes.io/autoupdate: "true"` annotation.
 //! `admin` / `edit` / `view` are aggregated (`aggregate-to-*` labels) exactly
 //! as upstream, so they only gain rules once [`crate::aggregation`] runs.
-//! Per-controller `system:controller:*` roles are out of scope here.
+//! The per-controller `system:controller:*` roles and their `ServiceAccount`
+//! bindings (`controller_policy.go`) live in [`controller_roles`] /
+//! [`controller_role_bindings`].
+
+mod controller;
 
 use std::collections::BTreeMap;
 
@@ -34,6 +38,8 @@ const POLICY: &str = "policy";
 const RBAC: &str = "rbac.authorization.k8s.io";
 const RESOURCE: &str = "resource.k8s.io";
 const STORAGE: &str = "storage.k8s.io";
+
+pub use controller::{CONTROLLER_ROLE_PREFIX, controller_role_bindings, controller_roles};
 
 const READ: &[&str] = &["get", "list", "watch"];
 const READ_UPDATE: &[&str] = &["get", "list", "watch", "update", "patch"];
@@ -1098,6 +1104,153 @@ mod tests {
             assert!(sorted(&r.resources), "{r:?}");
             assert!(sorted(&r.resource_names), "{r:?}");
             assert!(sorted(&r.non_resource_urls), "{r:?}");
+        }
+    }
+
+    fn yaml_scalar(s: &str) -> String {
+        if s.is_empty() {
+            "\"\"".to_owned()
+        } else if matches!(s, "true" | "false") {
+            format!("\"{s}\"")
+        } else if s.starts_with('*') {
+            format!("'{s}'")
+        } else {
+            s.to_owned()
+        }
+    }
+
+    fn write_meta_yaml(out: &mut String, meta: &ObjectMeta) {
+        use core::fmt::Write as _;
+        out.push_str("  metadata:\n");
+        if let Some(anns) = &meta.annotations {
+            if !anns.is_empty() {
+                out.push_str("    annotations:\n");
+                for (k, v) in anns {
+                    writeln!(out, "      {k}: {}", yaml_scalar(v)).unwrap();
+                }
+            }
+        }
+        if let Some(labels) = &meta.labels {
+            if !labels.is_empty() {
+                out.push_str("    labels:\n");
+                for (k, v) in labels {
+                    writeln!(out, "      {k}: {}", yaml_scalar(v)).unwrap();
+                }
+            }
+        }
+        writeln!(out, "    name: {}", yaml_scalar(&meta.name)).unwrap();
+    }
+
+    fn render_controller_roles_yaml(mut roles: Vec<ClusterRole>) -> String {
+        use core::fmt::Write as _;
+        roles.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+        let mut out = String::from("apiVersion: v1\nitems:\n");
+        for cr in &roles {
+            writeln!(out, "- apiVersion: {}", cr.type_meta.api_version).unwrap();
+            writeln!(out, "  kind: {}", cr.type_meta.kind).unwrap();
+            write_meta_yaml(&mut out, &cr.metadata);
+            out.push_str("  rules:\n");
+            for r in cr.rules.as_deref().unwrap_or_default() {
+                let mut first = true;
+                let mut write_list = |key: &str, items: &[String]| {
+                    if items.is_empty() {
+                        return;
+                    }
+                    let prefix = if first { "  - " } else { "    " };
+                    first = false;
+                    writeln!(out, "{prefix}{key}:").unwrap();
+                    for item in items {
+                        writeln!(out, "    - {}", yaml_scalar(item)).unwrap();
+                    }
+                };
+                write_list("apiGroups", &r.api_groups);
+                write_list("nonResourceURLs", &r.non_resource_urls);
+                write_list("resourceNames", &r.resource_names);
+                write_list("resources", &r.resources);
+                write_list("verbs", r.verbs.as_deref().unwrap_or_default());
+            }
+        }
+        out.push_str("kind: List\nmetadata: {}\n");
+        out
+    }
+
+    fn render_controller_role_bindings_yaml(mut bindings: Vec<ClusterRoleBinding>) -> String {
+        use core::fmt::Write as _;
+        bindings.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+        let mut out = String::from("apiVersion: v1\nitems:\n");
+        for crb in &bindings {
+            writeln!(out, "- apiVersion: {}", crb.type_meta.api_version).unwrap();
+            writeln!(out, "  kind: {}", crb.type_meta.kind).unwrap();
+            write_meta_yaml(&mut out, &crb.metadata);
+            out.push_str("  roleRef:\n");
+            writeln!(
+                out,
+                "    apiGroup: {}",
+                yaml_scalar(&crb.role_ref.api_group)
+            )
+            .unwrap();
+            writeln!(out, "    kind: {}", yaml_scalar(&crb.role_ref.kind)).unwrap();
+            writeln!(out, "    name: {}", yaml_scalar(&crb.role_ref.name)).unwrap();
+            out.push_str("  subjects:\n");
+            for s in &crb.subjects {
+                let mut first = true;
+                let mut write_field = |key: &str, val: &str| {
+                    if val.is_empty() {
+                        return;
+                    }
+                    let prefix = if first { "  - " } else { "    " };
+                    first = false;
+                    writeln!(out, "{prefix}{key}: {}", yaml_scalar(val)).unwrap();
+                };
+                write_field("apiGroup", &s.api_group);
+                write_field("kind", &s.kind);
+                write_field("name", &s.name);
+                write_field("namespace", &s.namespace);
+            }
+        }
+        out.push_str("kind: List\nmetadata: {}\n");
+        out
+    }
+
+    /// RB1 (P2-b): byte-for-byte golden comparison of `ControllerRoles()` and
+    /// `ControllerRoleBindings()` against upstream v1.37.3
+    /// `plugin/pkg/auth/authorizer/rbac/bootstrappolicy/testdata/controller-roles.yaml`
+    /// and `controller-role-bindings.yaml` (`policy_test.go:218-248`).
+    #[test]
+    fn controller_roles_match_upstream_golden() {
+        let crs = controller_roles();
+        let crbs = controller_role_bindings();
+        assert!(
+            crs.windows(2)
+                .all(|w| matches!(w, [a, b] if a.metadata.name < b.metadata.name)),
+            "sorted by name, unique"
+        );
+        assert!(
+            cluster_roles()
+                .iter()
+                .all(|c| !c.metadata.name.starts_with(CONTROLLER_ROLE_PREFIX)),
+            "controller roles are not part of ClusterRoles()"
+        );
+        let got_roles = render_controller_roles_yaml(crs);
+        let want_roles = include_str!("bootstrap/testdata/controller-roles.yaml");
+        if got_roles != want_roles {
+            for (i, (g, w)) in got_roles.lines().zip(want_roles.lines()).enumerate() {
+                assert_eq!(g, w, "controller-roles.yaml mismatch at line {}", i + 1);
+            }
+            assert_eq!(got_roles, want_roles);
+        }
+        let got_bindings = render_controller_role_bindings_yaml(crbs);
+        let want_bindings = include_str!("bootstrap/testdata/controller-role-bindings.yaml");
+        if got_bindings != want_bindings {
+            for (i, (g, w)) in got_bindings.lines().zip(want_bindings.lines()).enumerate() {
+                assert_eq!(
+                    g,
+                    w,
+                    "controller-role-bindings.yaml mismatch at line {}",
+                    i + 1
+                );
+            }
+            assert_eq!(got_bindings, want_bindings);
         }
     }
 

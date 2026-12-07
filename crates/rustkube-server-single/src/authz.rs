@@ -10,9 +10,23 @@
 //!   (`namespaces`, `serviceaccounts`, `services`).
 //! * `system:rk-rbac-syncer` — read-only `get/list/watch` on the four
 //!   `rbac.authorization.k8s.io` resources only.
-//! * `system:controller:node-controller` — `nodes`, `nodes/status`, `events` only.
-//! * `system:controller:serviceaccount-controller` — `get/list/watch` on
-//!   `namespaces` and `get/list/watch/create` on `serviceaccounts` only.
+//! * `system:controller:node-controller` (User, via
+//!   `ClusterRole/system:rk-node-controller`) — `get/list/update/watch` on
+//!   `nodes` and `update` on `nodes/status` only.
+//! * `system:controller:serviceaccount-controller` (User, via
+//!   `ClusterRole/system:rk-serviceaccount-controller`) — `list/watch` on
+//!   `namespaces` and `create/list/watch` on `serviceaccounts` only.
+//! * `system:rk-clusterrole-aggregation-controller` — `escalate`, `list`,
+//!   `watch`, `patch` on `clusterroles` only (never `update` or `get`, which
+//!   stay on upstream's `ServiceAccount kube-system/clusterrole-aggregation-controller`).
+//!
+//! The upstream per-controller `system:controller:*` `ClusterRole`s and their
+//! `ServiceAccount kube-system/<controller>` bindings
+//! ([`rk_authz::bootstrap::controller_roles`]) are created and union-reconciled
+//! at every normal start (upstream `storage_rbac.go:208-260`) for real upstream
+//! components (e.g. `kube-controller-manager --use-service-account-credentials`);
+//! RustKube's in-process controllers keep their own `system:rk-*` roles, so the
+//! two never share an object.
 //! * `system:node:<node-name>` — unrestricted cluster-wide `secrets` /
 //!   `configmaps` / `persistentvolumeclaims` / `persistentvolumes` reads are
 //!   stripped from `ClusterRole/system:node` (as is `serviceaccounts`); the
@@ -22,7 +36,7 @@
 //!   Node authorizer permits a named `get` ONLY of an attachment whose
 //!   `spec.nodeName` is `<node-name>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -38,7 +52,9 @@ use rk_authz::{
     RbacObjectCache, ResourceAttrs, SnapshotStore, Target, UserInfo, bootstrap as rbac_bootstrap,
 };
 use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity, NODE_USER_PREFIX};
-use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
+use rk_store_api::{
+    BatchOp, BatchTxnRequest, ExpectRev, KvStore, Revision, StoreError, TxnOutcome, TxnRequest,
+};
 
 use crate::error::{ServerError, err_auth, err_storage};
 use crate::node_graph::{
@@ -388,6 +404,216 @@ pub async fn write_dra_pdb_rbac_migrated<S: KvStore>(store: &S) -> Result<(), Se
     }
 }
 
+/// Server-private key recording the one-time move of the in-process
+/// controllers' roles out of upstream's `system:controller:` namespace and
+/// the grant of the in-process clusterrole-aggregation controller (a key of
+/// its own, so it composes with the linear [`KEY_RBAC_MIGRATION_MARKER`]
+/// chain).
+pub const KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER: &[u8] =
+    b"/registry/rustkube.internal/single-node-rbac-controller-roles-migration";
+/// Server-private key recording newline-separated legacy controller names
+/// (e.g. `system:controller:node-controller`) that the one-time migration
+/// classified as admin-customised and preserved untouched, so Wave 6
+/// (`reconcile_upstream_controller_rbac`) continues to skip them across
+/// subsequent restarts rather than reconciling them as upstream defaults.
+pub const KEY_RBAC_PRESERVED_LEGACY_CONTROLLER_ROLES: &[u8] =
+    b"/registry/rustkube.internal/single-node-rbac-preserved-legacy-controllers";
+/// Migration marker: [`LEGACY_ROLE_NODE_CONTROLLER`] /
+/// [`LEGACY_ROLE_SA_CONTROLLER`] were carried over to [`ROLE_NODE_CONTROLLER`]
+/// / [`ROLE_SA_CONTROLLER`] and [`ROLE_CLUSTERROLE_AGGREGATION`] was granted
+/// once. Present ⇒ never re-applied (administrator deletions stand).
+pub const MIGRATION_V1_CONTROLLER_ROLES: &[u8] = b"v1-upstream-controller-roles";
+
+/// Reads [`KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER`] together with its
+/// MVCC `mod_rev` (`None` when never written), for compare-and-swap updates.
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_rbac_controller_roles_marker_with_rev<S: KvStore>(
+    store: &S,
+) -> Result<Option<(Vec<u8>, Revision)>, ServerError> {
+    store
+        .get(KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER, None)
+        .await
+        .map(|(entry, _)| entry.map(|e| (e.value.to_vec(), e.mod_rev)))
+        .map_err(|e| err_storage(format!("read RBAC controller-roles migration marker: {e}")))
+}
+
+/// Reads [`KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER`] (`None` when never
+/// written).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_rbac_controller_roles_marker<S: KvStore>(
+    store: &S,
+) -> Result<Option<Vec<u8>>, ServerError> {
+    read_rbac_controller_roles_marker_with_rev(store)
+        .await
+        .map(|opt| opt.map(|(v, _)| v))
+}
+
+/// Reads the persisted set of legacy controller names preserved as
+/// admin-customised during [`MIGRATION_V1_CONTROLLER_ROLES`] together with
+/// its MVCC `mod_rev` (`None` when never written).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_preserved_legacy_controller_roles_with_rev<S: KvStore>(
+    store: &S,
+) -> Result<(BTreeSet<String>, Option<Revision>), ServerError> {
+    let (entry, _) = store
+        .get(KEY_RBAC_PRESERVED_LEGACY_CONTROLLER_ROLES, None)
+        .await
+        .map_err(|e| err_storage(format!("read preserved legacy controller roles: {e}")))?;
+    Ok(match entry {
+        None => (BTreeSet::new(), None),
+        Some(e) => {
+            let names = core::str::from_utf8(e.value.as_ref())
+                .unwrap_or("")
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect();
+            (names, Some(e.mod_rev))
+        }
+    })
+}
+
+/// Reads the persisted set of legacy controller names preserved as
+/// admin-customised during [`MIGRATION_V1_CONTROLLER_ROLES`] (empty when
+/// never written).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn read_preserved_legacy_controller_roles<S: KvStore>(
+    store: &S,
+) -> Result<BTreeSet<String>, ServerError> {
+    read_preserved_legacy_controller_roles_with_rev(store)
+        .await
+        .map(|(names, _)| names)
+}
+
+/// Atomically updates (or deletes when empty)
+/// [`KEY_RBAC_PRESERVED_LEGACY_CONTROLLER_ROLES`] guarded by BOTH a
+/// compare-only check that [`KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER`] is
+/// still at `marker_rev` (never modifying or downgrading the marker) and the
+/// observed `preserved_rev` of the preserved-legacy key.
+///
+/// Returns `Ok(Ok(()))` when committed, or `Ok(Err(current_marker))` on
+/// precondition conflict so callers can re-classify and retry.
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn cas_preserved_legacy_controller_roles_with_marker_check<S: KvStore>(
+    store: &S,
+    marker_rev: Revision,
+    preserved_rev: Option<Revision>,
+    preserved_legacy: &BTreeSet<String>,
+) -> Result<Result<(), Option<(Vec<u8>, Revision)>>, ServerError> {
+    let preserved_expect = preserved_rev.map_or(ExpectRev::Absent, ExpectRev::Exact);
+    let mutation = if preserved_legacy.is_empty() {
+        BatchOp::delete(KEY_RBAC_PRESERVED_LEGACY_CONTROLLER_ROLES).with_expect(preserved_expect)
+    } else {
+        let encoded = preserved_legacy
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes();
+        BatchOp::put(KEY_RBAC_PRESERVED_LEGACY_CONTROLLER_ROLES, encoded)
+            .with_expect(preserved_expect)
+    };
+    let ops = vec![
+        BatchOp::check(
+            KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER,
+            ExpectRev::Exact(marker_rev),
+        ),
+        mutation,
+    ];
+    match store.batch_txn(BatchTxnRequest::new(ops)).await {
+        Ok(_) => Ok(Ok(())),
+        Err(StoreError::Conflict { .. }) => {
+            let current = read_rbac_controller_roles_marker_with_rev(store).await?;
+            Ok(Err(current))
+        }
+        Err(e) => Err(err_storage(format!(
+            "compare-and-swap preserved legacy controller roles: {e}"
+        ))),
+    }
+}
+
+/// Atomically commits [`KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER`] (guarded
+/// by `expect_rev`: `Absent` when `None`, else `Exact(rev)`) together with
+/// [`KEY_RBAC_PRESERVED_LEGACY_CONTROLLER_ROLES`] in one single MVCC batch
+/// transaction.
+///
+/// Returns `Ok(Ok(()))` when committed, or `Ok(Err(current))` on precondition
+/// conflict (with zero mutations applied to either key) so callers never
+/// overwrite or downgrade a concurrently written newer marker.
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn cas_rbac_controller_roles_marker_with_preserved<S: KvStore>(
+    store: &S,
+    expect_rev: Option<Revision>,
+    payload: &[u8],
+    preserved_legacy: &BTreeSet<String>,
+) -> Result<Result<(), Option<(Vec<u8>, Revision)>>, ServerError> {
+    let marker_expect = expect_rev.map_or(ExpectRev::Absent, ExpectRev::Exact);
+    let mut ops = Vec::with_capacity(2);
+    ops.push(
+        BatchOp::put(KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER, payload.to_vec())
+            .with_expect(marker_expect),
+    );
+    if preserved_legacy.is_empty() {
+        ops.push(BatchOp::delete(KEY_RBAC_PRESERVED_LEGACY_CONTROLLER_ROLES));
+    } else {
+        let encoded = preserved_legacy
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes();
+        ops.push(BatchOp::put(
+            KEY_RBAC_PRESERVED_LEGACY_CONTROLLER_ROLES,
+            encoded,
+        ));
+    }
+    match store.batch_txn(BatchTxnRequest::new(ops)).await {
+        Ok(_) => Ok(Ok(())),
+        Err(StoreError::Conflict { .. }) => {
+            let current = read_rbac_controller_roles_marker_with_rev(store).await?;
+            Ok(Err(current))
+        }
+        Err(e) => Err(err_storage(format!(
+            "compare-and-swap RBAC controller-roles migration marker: {e}"
+        ))),
+    }
+}
+
+/// Persists `payload` under [`KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER`].
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn write_rbac_controller_roles_marker<S: KvStore>(
+    store: &S,
+    payload: &[u8],
+) -> Result<(), ServerError> {
+    match store
+        .txn(TxnRequest::put(
+            KEY_RBAC_CONTROLLER_ROLES_MIGRATION_MARKER,
+            payload.to_vec(),
+        ))
+        .await
+        .map_err(|e| err_storage(format!("write RBAC controller-roles migration marker: {e}")))?
+    {
+        TxnOutcome::Committed { .. } => Ok(()),
+        TxnOutcome::Conflict { .. } => Err(err_storage(
+            "unexpected conflict writing RBAC controller-roles migration marker",
+        )),
+    }
+}
+
 /// Reads [`KEY_RBAC_MIGRATION_MARKER`] (`None` when never written).
 ///
 /// # Errors
@@ -528,13 +754,27 @@ pub async fn has_persisted_cluster_roles<S: KvStore>(store: &S) -> Result<bool, 
 
 /// Username of the in-process single-node lifecycle/taint controller.
 pub const USER_NODE_CONTROLLER: &str = "system:controller:node-controller";
-/// ClusterRole / ClusterRoleBinding name for the node lifecycle controller.
-pub const ROLE_NODE_CONTROLLER: &str = "system:controller:node-controller";
+/// ClusterRole / ClusterRoleBinding name for the node lifecycle controller
+/// (outside upstream's `system:controller:` names, whose
+/// `system:controller:node-controller` binds `ServiceAccount
+/// kube-system/node-controller` with different rules).
+pub const ROLE_NODE_CONTROLLER: &str = "system:rk-node-controller";
+/// Name the node lifecycle controller's role / binding had before the
+/// upstream controller roles were bootstrapped (migrated once).
+pub const LEGACY_ROLE_NODE_CONTROLLER: &str = "system:controller:node-controller";
 
 /// Username of the in-process default ServiceAccount controller.
 pub const USER_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
 /// ClusterRole / ClusterRoleBinding name for the default ServiceAccount controller.
-pub const ROLE_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
+pub const ROLE_SA_CONTROLLER: &str = "system:rk-serviceaccount-controller";
+/// Name the default ServiceAccount controller's role / binding had before
+/// the upstream controller roles were bootstrapped (migrated once).
+pub const LEGACY_ROLE_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
+
+/// Username of the in-process clusterrole-aggregation controller.
+pub const USER_CLUSTERROLE_AGGREGATION: &str = "system:rk-clusterrole-aggregation-controller";
+/// ClusterRole / ClusterRoleBinding name for the clusterrole-aggregation controller.
+pub const ROLE_CLUSTERROLE_AGGREGATION: &str = "system:rk-clusterrole-aggregation-controller";
 
 /// Username of the in-process DRA ResourceClaim lifecycle controller.
 pub const USER_RESOURCE_CLAIM_CONTROLLER: &str = "system:controller:resource-claim-controller";
@@ -583,6 +823,23 @@ pub const ROLE_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-coll
 pub const USER_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
 /// `ClusterRole` (and binding) of [`USER_NAMESPACE_CONTROLLER`].
 pub const ROLE_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
+
+/// Upstream `system:controller:*` names that remain owned by wave5's in-process
+/// `User`-bound RBAC migrations (`V6` GC/Namespace, DRA `ResourceClaim`, `V10`
+/// `DeviceTaintEviction`, `V13` `StorageVersionMigrator`) until a separate
+/// private-identity migration moves them to `system:rk-*`.
+///
+/// Wave 6 (`reconcile_upstream_controller_rbac`) and HA readiness checks skip
+/// these five names so operator deletions of V6/DRA roles are preserved,
+/// `V13`'s fenced grant never collides, and legacy extra verbs are never
+/// unioned onto upstream `ServiceAccount` bindings.
+pub const WAVE5_IN_PROCESS_CONTROLLER_ROLES: &[&str] = &[
+    ROLE_GARBAGE_COLLECTOR,
+    ROLE_NAMESPACE_CONTROLLER,
+    ROLE_RESOURCE_CLAIM_CONTROLLER,
+    ROLE_DEVICE_TAINT_EVICTION_CONTROLLER,
+    ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+];
 /// `ClusterRole` (and binding) of
 /// [`crate::storage_protection::STORAGE_PROTECTION_USER`].
 pub const ROLE_STORAGE_PROTECTION: &str = crate::storage_protection::STORAGE_PROTECTION_USER;
@@ -632,6 +889,12 @@ pub fn node_controller_identity() -> Identity {
 #[must_use]
 pub fn serviceaccount_controller_identity() -> Identity {
     Identity::new(USER_SA_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process clusterrole-aggregation controller.
+#[must_use]
+pub fn clusterrole_aggregation_identity() -> Identity {
+    Identity::new(USER_CLUSTERROLE_AGGREGATION).with_group(GROUP_SYSTEM_AUTHENTICATED)
 }
 
 /// Least-privilege identity for the in-process core controller manager.
@@ -706,13 +969,47 @@ fn single_user_binding(name: &str, username: &str) -> ClusterRoleBinding {
     }
 }
 
-/// Returns the `ClusterRole` granting the in-process node-lifecycle controller
-/// permission to reconcile Node taints and `spec.podCIDR` (never bypassing RBAC).
+/// Returns the least-privilege `ClusterRole` for the in-process node-lifecycle
+/// controller: `get/list/update/watch` on `nodes` and `update` on
+/// `nodes/status` ONLY (unused `events` writes and `patch` grants dropped).
 #[must_use]
 pub fn node_controller_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_NODE_CONTROLLER),
+        rules: Some(vec![
+            PolicyRule {
+                verbs: Some(vec![
+                    "get".to_owned(),
+                    "list".to_owned(),
+                    "update".to_owned(),
+                    "watch".to_owned(),
+                ]),
+                api_groups: vec![String::new()],
+                resources: vec!["nodes".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec!["update".to_owned()]),
+                api_groups: vec![String::new()],
+                resources: vec!["nodes/status".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Frozen pre-RB1 shipped `ClusterRole/system:controller:node-controller`
+/// (compared byte-for-byte during [`MIGRATION_V1_CONTROLLER_ROLES`] so any
+/// rule or metadata customisation is preserved).
+#[must_use]
+pub fn legacy_node_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(LEGACY_ROLE_NODE_CONTROLLER),
         rules: Some(vec![
             PolicyRule {
                 verbs: Some(vec![
@@ -743,19 +1040,58 @@ pub fn node_controller_cluster_role() -> ClusterRole {
     }
 }
 
-/// Returns the `ClusterRoleBinding` binding `User("system:controller:node-controller")`.
+/// Frozen pre-RB1 shipped `ClusterRoleBinding/system:controller:node-controller`.
+#[must_use]
+pub fn legacy_node_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(LEGACY_ROLE_NODE_CONTROLLER, USER_NODE_CONTROLLER)
+}
+
+/// Returns the `ClusterRoleBinding` [`ROLE_NODE_CONTROLLER`] binding
+/// `User("system:controller:node-controller")`.
 #[must_use]
 pub fn node_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_NODE_CONTROLLER, USER_NODE_CONTROLLER)
 }
 
-/// Returns the narrow `ClusterRole` for the default-ServiceAccount controller:
-/// `get/list/watch` on `namespaces` and `get/list/watch/create` on `serviceaccounts` ONLY.
+/// Returns the least-privilege `ClusterRole` for the default-ServiceAccount
+/// controller: `list/watch` on `namespaces` and `create/list/watch` on
+/// `serviceaccounts` ONLY (unused direct `get` grants dropped).
 #[must_use]
 pub fn sa_controller_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: rbac_meta(ROLE_SA_CONTROLLER),
+        rules: Some(vec![
+            PolicyRule {
+                verbs: Some(vec!["list".to_owned(), "watch".to_owned()]),
+                api_groups: vec![String::new()],
+                resources: vec!["namespaces".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "list".to_owned(),
+                    "watch".to_owned(),
+                ]),
+                api_groups: vec![String::new()],
+                resources: vec!["serviceaccounts".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Frozen pre-RB1 shipped `ClusterRole/system:controller:serviceaccount-controller`
+/// (compared byte-for-byte during [`MIGRATION_V1_CONTROLLER_ROLES`]).
+#[must_use]
+pub fn legacy_sa_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(LEGACY_ROLE_SA_CONTROLLER),
         rules: Some(vec![
             PolicyRule {
                 verbs: Some(vec![
@@ -785,7 +1121,14 @@ pub fn sa_controller_cluster_role() -> ClusterRole {
     }
 }
 
-/// Returns the `ClusterRoleBinding` binding `User("system:controller:serviceaccount-controller")`.
+/// Frozen pre-RB1 shipped `ClusterRoleBinding/system:controller:serviceaccount-controller`.
+#[must_use]
+pub fn legacy_sa_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(LEGACY_ROLE_SA_CONTROLLER, USER_SA_CONTROLLER)
+}
+
+/// Returns the `ClusterRoleBinding` [`ROLE_SA_CONTROLLER`] binding
+/// `User("system:controller:serviceaccount-controller")`.
 #[must_use]
 pub fn sa_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_SA_CONTROLLER, USER_SA_CONTROLLER)
@@ -884,6 +1227,41 @@ pub fn resourceclaim_controller_cluster_role_binding() -> ClusterRoleBinding {
         ROLE_RESOURCE_CLAIM_CONTROLLER,
         USER_RESOURCE_CLAIM_CONTROLLER,
     )
+}
+
+/// Returns the least-privilege `ClusterRole` of the in-process
+/// clusterrole-aggregation controller: ONLY `list`/`watch` (informer), `patch`
+/// (server-side apply), and `escalate` (writing arbitrary aggregated rules) on
+/// `rbac.authorization.k8s.io/clusterroles` (never `update` or `get`, which
+/// stay on upstream's `system:controller:clusterrole-aggregation-controller`
+/// role bound to `ServiceAccount kube-system/clusterrole-aggregation-controller`,
+/// `controller_policy.go:50,84-89`).
+#[must_use]
+pub fn clusterrole_aggregation_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_CLUSTERROLE_AGGREGATION),
+        rules: Some(vec![PolicyRule {
+            verbs: Some(vec![
+                "escalate".to_owned(),
+                "list".to_owned(),
+                "patch".to_owned(),
+                "watch".to_owned(),
+            ]),
+            api_groups: vec!["rbac.authorization.k8s.io".to_owned()],
+            resources: vec!["clusterroles".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        }]),
+        aggregation_rule: None,
+    }
+}
+
+/// Returns the `ClusterRoleBinding` binding
+/// `User("system:rk-clusterrole-aggregation-controller")`.
+#[must_use]
+pub fn clusterrole_aggregation_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_CLUSTERROLE_AGGREGATION, USER_CLUSTERROLE_AGGREGATION)
 }
 
 /// Returns the read-only `ClusterRole` for the live RBAC snapshot syncer:
@@ -1963,8 +2341,13 @@ pub fn strip_r1_bootstrap_role_grants(rules: &mut Vec<PolicyRule>) -> bool {
 ///   as `persistentvolumeclaims/status`) stripped from `system:node` (enforced
 ///   instead by the graph-backed Node authorizer per Pod binding);
 /// * dedicated least-privilege roles for `system:controller:node-controller`,
-///   `system:controller:serviceaccount-controller`, `system:rk-rbac-syncer`,
+///   `system:controller:serviceaccount-controller`,
+///   `system:rk-clusterrole-aggregation-controller`, `system:rk-rbac-syncer`,
 ///   and `system:rk-bootstrap`.
+///
+/// The upstream `system:controller:*` roles are NOT here: they are
+/// created once and union-reconciled at every start
+/// (`crate::bootstrap::reconcile_upstream_controller_rbac`).
 #[must_use]
 pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     let mut roles = rbac_bootstrap::cluster_roles();
@@ -1980,6 +2363,7 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     roles.push(resourceclaim_controller_cluster_role());
     roles.push(rbac_syncer_cluster_role());
     roles.push(bootstrap_cluster_role());
+    roles.push(clusterrole_aggregation_cluster_role());
     roles
 }
 
@@ -2046,6 +2430,7 @@ pub fn bootstrap_cluster_role_bindings_for_mode(
     bindings.push(rbac_syncer_cluster_role_binding());
     bindings.push(bootstrap_cluster_role_binding());
     bindings.push(apiserver_kubelet_client_cluster_role_binding());
+    bindings.push(clusterrole_aggregation_cluster_role_binding());
     bindings
 }
 
@@ -2167,6 +2552,13 @@ impl BootstrapPhaseAuthorizer {
             )
             | ("rbac.authorization.k8s.io", "clusterroles" | "roles", "", "bind" | "escalate") => {
                 true
+            }
+            // Upstream bootstrap-policy reconciliation recreates a
+            // `ClusterRoleBinding` whose immutable `roleRef` changed, and
+            // the one-time controller-role migration removes the untouched
+            // legacy RustKube objects (both precondition-guarded).
+            ("rbac.authorization.k8s.io", "clusterroles" | "clusterrolebindings", "", "delete") => {
+                attrs.request.namespace.is_empty() && !res.name.is_empty()
             }
             _ => false,
         }

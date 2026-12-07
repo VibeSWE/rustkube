@@ -15,6 +15,7 @@ mod compaction;
 mod conformance_controllers;
 mod ha_server;
 mod ha_voter;
+mod rbac_controllers;
 mod regress_rest_r7;
 mod regress_rest_r8;
 mod service_cidr_bootstrap;
@@ -3120,7 +3121,7 @@ async fn p2_8_default_sa_controller_recreates_deleted_sa_and_retries_backoff() {
         .get_typed::<CrObj>(
             &ctx,
             NamespaceScope::Cluster,
-            "system:controller:serviceaccount-controller",
+            "system:rk-serviceaccount-controller",
             &GetOptions::default(),
         )
         .await
@@ -3195,7 +3196,7 @@ async fn p2_8_default_sa_controller_recreates_deleted_sa_and_retries_backoff() {
         .get_typed::<CrObj>(
             &ctx,
             NamespaceScope::Cluster,
-            "system:controller:serviceaccount-controller",
+            "system:rk-serviceaccount-controller",
             &GetOptions::default(),
         )
         .await
@@ -3359,7 +3360,7 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
     for role in [
         "system:node",
         "system:rk-rbac-syncer",
-        "system:controller:node-controller",
+        "system:rk-node-controller",
         "system:discovery",
     ] {
         remote1

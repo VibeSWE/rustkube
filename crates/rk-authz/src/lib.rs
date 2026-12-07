@@ -16,7 +16,12 @@
 //!   `Role`s / `RoleBinding`s (`cluster-admin`, `admin`, `edit`, `view`,
 //!   `system:node`, `system:kube-scheduler`, `system:kube-controller-manager`,
 //!   `system:discovery`, `system:basic-user`, `system:public-info-viewer`,
-//!   `system:service-account-issuer-discovery`, …).
+//!   `system:service-account-issuer-discovery`, …) plus the 41 upstream
+//!   per-controller `system:controller:*` roles and their `kube-system`
+//!   ServiceAccount bindings ([`bootstrap::controller_roles`]).
+//! * [`reconcile`]: upstream bootstrap-policy auto-reconciliation decisions
+//!   (union mode: add missing permissions / subjects, honour
+//!   `rbac.authorization.kubernetes.io/autoupdate: "false"`).
 //! * [`sar`]: [`Authorizer`] trait over full [`Attributes`], default-deny
 //!   [`AuthorizerChain`] (first `Allow` / `Deny` wins, named reasons, rule
 //!   resolver union) with the first-in-chain [`PrivilegedGroups`]
@@ -53,6 +58,7 @@ pub mod bootstrap;
 pub mod compile;
 pub mod escalation;
 pub mod node;
+pub mod reconcile;
 pub mod sar;
 pub mod selectors;
 
