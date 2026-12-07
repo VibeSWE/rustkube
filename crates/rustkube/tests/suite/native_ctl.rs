@@ -3,14 +3,20 @@
 //! codec + `rustkube_rt::transport`), so the CLI runs the very client the kubelet
 //! links. Pins the `test-crictl` native contract (`tools/crictl/test_crictl.py`):
 //! JSON shapes, stream separation, `--tail`/`--timestamps`, verbatim exec exit codes
-//! and clean non-zero failures.
+//! and clean non-zero failures; plus the Astra R1 regressions: `exec` returns after
+//! the command exits even while a background child keeps writing, `exec -it` with
+//! piped stdin delivers EOF through the pty, and `logs` refuses (never follows or
+//! blocks on) symlinks and FIFOs.
 
 use std::fs;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
 
+use rustkube::native::{LogOpts, write_logs as replay_logs};
 use rustkube_rt::api::{
     self, ContainerState, ContainerStatus, ErrorCode, ExitInfo, ExitReason, ExitVia, Frame,
     Request, Response, SandboxSpec, SandboxState, SandboxStatus,
@@ -122,6 +128,8 @@ fn start(tag: &str) -> FakeRt {
     let dir = std::env::temp_dir().join(format!("rkctl-{tag}-{}", std::process::id()));
     drop(fs::remove_dir_all(&dir));
     fs::create_dir_all(&dir).unwrap();
+    // `ctl logs` refuses symlinks anywhere on the log path (e.g. a linked TMPDIR).
+    let dir = fs::canonicalize(&dir).unwrap();
     let live = write_logs(&dir);
     let sandboxes = vec![
         sandbox(POD_A, "web", SandboxState::Ready, 2),
@@ -152,25 +160,44 @@ fn start(tag: &str) -> FakeRt {
     FakeRt { dir, sock }
 }
 
-/// Spawns `argv` on the host for `ExecOwned`: `(pid, [pidfd, stdin, stdout, stderr])`;
+/// Spawns `argv` on the host for `ExecOwned`: `(pid, [pidfd, stdin, stdout, stderr])`,
+/// or `(pid, [pidfd, pty_master])` with `tty` (stdio on a fresh pty slave, like rt);
 /// a reaper thread publishes the exit status on the pidfd.
-fn spawn_exec(argv: &[String]) -> (i32, Vec<OwnedFd>) {
-    let (cmd, args) = argv.split_first().unwrap();
-    let mut child = Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+fn spawn_exec(argv: &[String], tty: bool) -> (i32, Vec<OwnedFd>) {
+    let (prog, args) = argv.split_first().unwrap();
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    let master = if tty {
+        use rustix::pty::OpenptFlags;
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+        let master = rustix::pty::openpt(flags).unwrap();
+        rustix::pty::grantpt(&master).unwrap();
+        rustix::pty::unlockpt(&master).unwrap();
+        let slave = rustix::pty::ioctl_tiocgptpeer(&master, flags).unwrap();
+        cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        Some(master)
+    } else {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        None
+    };
+    let mut child = cmd.spawn().unwrap();
+    // Our slave copies: the master must see EOF once the command's side closes.
+    drop(cmd);
     let pid = rustix::process::Pid::from_child(&child);
     let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
-    let fds = vec![
-        pidfd,
-        OwnedFd::from(child.stdin.take().unwrap()),
-        OwnedFd::from(child.stdout.take().unwrap()),
-        OwnedFd::from(child.stderr.take().unwrap()),
-    ];
+    let mut fds = vec![pidfd];
+    match master {
+        Some(m) => fds.push(m),
+        None => fds.extend([
+            OwnedFd::from(child.stdin.take().unwrap()),
+            OwnedFd::from(child.stdout.take().unwrap()),
+            OwnedFd::from(child.stderr.take().unwrap()),
+        ]),
+    }
     std::thread::spawn(move || drop(child.wait()));
     (pid.as_raw_nonzero().get(), fds)
 }
@@ -218,12 +245,11 @@ fn answer(
         Request::ExecAck { exec_req_id: 0 } => err(ErrorCode::NotFound, "probe"),
         Request::ExecAck { .. } => Response::Ok,
         Request::ExecOwned { id, argv, tty } => {
-            if tty || !cs.iter().any(|c| c.id == id) {
-                err(ErrorCode::NotFound, "no such container")
-            } else {
-                let (pid, fds) = spawn_exec(&argv);
+            if cs.iter().any(|c| c.id == id) {
+                let (pid, fds) = spawn_exec(&argv, tty);
                 return (vec![Response::Exec { pid, tty }], fds);
             }
+            err(ErrorCode::NotFound, "no such container")
         }
         _ => err(ErrorCode::Unsupported, "fake rt"),
     };
@@ -599,4 +625,212 @@ fn exec_separates_streams_and_propagates_the_exit_code() {
         assert_eq!(st.stdout, b"RK_OUT_FAIL\n");
         assert_eq!(st.stderr, b"RK_ERR_FAIL\n");
     }
+}
+
+fn exit_info_supported() -> bool {
+    exitinfo::probe(Command::new("sh").args(["-c", "exit 7"]), 7)
+        .is_ok_and(|p| p.support == ExitInfoSupport::Supported)
+}
+
+/// Runs the real `rustkube` binary with `stdin` piped in; `None` (after killing it)
+/// when it is still running after `limit`.
+fn run_bin(args: &[&str], stdin: &[u8], limit: Duration) -> Option<Output> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(stdin).unwrap();
+    drop(input); // local EOF
+    let deadline = Instant::now() + limit;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            drop(child.kill());
+            drop(child.wait());
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Some(child.wait_with_output().unwrap())
+}
+
+/// Astra R1 BLOCKER #1: the drain deadline is checked on every chunk, so `exec`
+/// returns ~`EXIT_DRAIN_GRACE` (2 s) after the command exits even though a
+/// background child keeps the output busy (a write every 20 ms for >= 30 s, never
+/// pausing the 100 ms the old code waited for). The limit allows ~4 s more for the
+/// exit-status probe on kernels without `PIDFD_INFO_EXIT`.
+#[test]
+fn exec_returns_after_exit_while_a_background_child_keeps_writing() {
+    let rt = start("chatty");
+    let script = "(i=0; while [ $i -lt 1500 ]; do echo rk-bg-tick; sleep 0.02; \
+                  i=$((i+1)); done) & echo RK_MAIN_DONE; exit 0";
+    let t0 = Instant::now();
+    let o = cli(&[
+        "ctl",
+        "exec",
+        "--runtime-socket",
+        rt.sock(),
+        "c-run-1",
+        "--",
+        "sh",
+        "-c",
+        script,
+    ]);
+    let took = t0.elapsed();
+    assert!(
+        took < Duration::from_secs(15),
+        "exec stayed open {took:?} after the command exited"
+    );
+    assert!(o.stdout.contains("RK_MAIN_DONE\n"), "{o:?}");
+    assert!(o.stdout.contains("rk-bg-tick"), "{o:?}");
+    if exit_info_supported() {
+        assert_eq!(o.code, 0, "{o:?}");
+    }
+}
+
+/// Astra R1 BLOCKER #2: `exec -it` with piped stdin forwards the end of input as
+/// the terminal's VEOF (twice after an unterminated partial line), so a command
+/// reading to EOF finishes instead of hanging on the still-open pty master.
+#[test]
+fn exec_tty_forwards_piped_stdin_eof() {
+    let rt = start("ttyeof");
+    let s = rt.sock();
+    for input in [&b"line-1\npartial"[..], &b"line-1\nline-2\n"[..], &b""[..]] {
+        let o = run_bin(
+            &[
+                "ctl",
+                "exec",
+                "-it",
+                "--runtime-socket",
+                s,
+                "c-run-1",
+                "--",
+                "sh",
+                "-c",
+                "n=$(wc -l); echo RK_EOF_SEEN lines=$n",
+            ],
+            input,
+            Duration::from_secs(15),
+        )
+        .unwrap_or_else(|| {
+            panic!(
+                "`ctl exec -it` hung after stdin EOF (input {:?})",
+                String::from_utf8_lossy(input)
+            )
+        });
+        let out = String::from_utf8_lossy(&o.stdout);
+        // `wc -l` counts newlines: the partial line arrives without one.
+        let lines = input.iter().filter(|&&b| b == b'\n').count();
+        assert!(
+            out.contains(&format!("RK_EOF_SEEN lines={lines}")),
+            "input {input:?}: {o:?}"
+        );
+        if exit_info_supported() {
+            assert_eq!(o.status.code(), Some(0), "{o:?}");
+        }
+    }
+}
+
+/// `ctl logs` replay with a watchdog: `Err` rather than a hang when it blocks.
+fn logs_or_hang(live: &Path) -> (io::Result<()>, String, String) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let path = live.to_path_buf();
+    std::thread::spawn(move || {
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let r = replay_logs(&path, LogOpts::default(), &mut o, &mut e);
+        drop(tx.send((r, o, e)));
+    });
+    let (r, o, e) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("`ctl logs` blocked on {}", live.display()));
+    (
+        r,
+        String::from_utf8(o).unwrap(),
+        String::from_utf8(e).unwrap(),
+    )
+}
+
+fn mkfifo(p: &Path) {
+    let st = Command::new("mkfifo").arg(p).status().unwrap();
+    assert!(st.success(), "mkfifo {}", p.display());
+}
+
+/// Astra R1 BLOCKER #3: the log directory is pinned with no symlink on its path and
+/// every file is opened `O_NOFOLLOW | O_NONBLOCK` + `fstat` S_IFREG: symlinks are
+/// refused (never followed to their target) and FIFOs are refused without blocking.
+#[test]
+fn logs_refuse_symlinks_and_fifos_without_following_or_blocking() {
+    let root = std::env::temp_dir().join(format!("rkctl-logsafe-{}", std::process::id()));
+    drop(fs::remove_dir_all(&root));
+    fs::create_dir_all(&root).unwrap();
+    let root = fs::canonicalize(&root).unwrap();
+    let secret = root.join("secret");
+    fs::write(
+        &secret,
+        "2026-12-06T00:00:01.000000100Z stdout F RK_SECRET_LEAKED\n",
+    )
+    .unwrap();
+    let ok_line = "2026-12-06T00:00:02.000000200Z stdout F rk-ok\n";
+    let suffix = crilog::rotation_suffix(SystemTime::now());
+
+    // Sanity: a regular live file replays.
+    let good = root.join("good");
+    fs::create_dir_all(&good).unwrap();
+    fs::write(good.join("0.log"), ok_line).unwrap();
+    let (r, o, _) = logs_or_hang(&good.join("0.log"));
+    r.unwrap();
+    assert_eq!(o, "rk-ok\n");
+
+    // The live file is a symlink to another file.
+    let d = root.join("live-link");
+    fs::create_dir_all(&d).unwrap();
+    std::os::unix::fs::symlink(&secret, d.join("0.log")).unwrap();
+    // A rotated sibling is a symlink (live file regular).
+    let d2 = root.join("rot-link");
+    fs::create_dir_all(&d2).unwrap();
+    fs::write(d2.join("0.log"), ok_line).unwrap();
+    std::os::unix::fs::symlink(&secret, d2.join(format!("0.log.{suffix}"))).unwrap();
+    // The log directory itself is reached through a symlink.
+    std::os::unix::fs::symlink(&good, root.join("dir-link")).unwrap();
+    for live in [
+        d.join("0.log"),
+        d2.join("0.log"),
+        root.join("dir-link").join("0.log"),
+    ] {
+        let (r, o, e) = logs_or_hang(&live);
+        let Err(msg) = r else {
+            panic!("{} must be refused: {o:?}", live.display());
+        };
+        assert!(
+            !o.contains("RK_SECRET") && !e.contains("RK_SECRET"),
+            "{}: symlink followed: {o:?}",
+            live.display()
+        );
+        assert!(
+            msg.to_string().contains("refusing"),
+            "{}: {msg}",
+            live.display()
+        );
+    }
+
+    // A FIFO as the live file, and as a rotated sibling: refused, never opened
+    // blocking (a FIFO with no writer would stall a plain `open` forever).
+    let f = root.join("live-fifo");
+    fs::create_dir_all(&f).unwrap();
+    mkfifo(&f.join("0.log"));
+    let f2 = root.join("rot-fifo");
+    fs::create_dir_all(&f2).unwrap();
+    fs::write(f2.join("0.log"), ok_line).unwrap();
+    mkfifo(&f2.join(format!("0.log.{suffix}")));
+    for live in [f.join("0.log"), f2.join("0.log")] {
+        let (r, _, _) = logs_or_hang(&live);
+        let Err(msg) = r else {
+            panic!("{} must be refused", live.display());
+        };
+        assert!(msg.to_string().contains("not a regular file"), "{msg}");
+    }
+    drop(fs::remove_dir_all(&root));
 }

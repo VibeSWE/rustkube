@@ -33,13 +33,17 @@
 //! the one `{"ok":false,"error":{"kind","exit_code","message"}}` object on stdout.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::io::Errno;
 use rustkube_rt::api::{ContainerState, ContainerStatus, ExitInfo, SandboxState, SandboxStatus};
 use rustkube_rt::client::{Client, ExecSession};
 use rustkube_rt::crilog::{self, StreamKind};
@@ -61,6 +65,12 @@ pub const SUBCOMMANDS: [&str; 4] = ["pods", "ps", "logs", "exec"];
 /// How long `exec` keeps draining output after the process exited (a background
 /// child may hold the pipes open forever).
 const EXIT_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Longest `exec` output wait before re-checking the process (and drain deadline).
+const EXEC_POLL: Duration = Duration::from_millis(100);
+
+/// The default terminal `VEOF` (`^D`).
+const CTRL_D: u8 = 0x04;
 
 /// `ctl pods --help`.
 pub const PODS_USAGE: &str = "\
@@ -651,24 +661,120 @@ fn emit(line: &LogLine, ts: bool, out: &mut dyn Write, err: &mut dyn Write) -> i
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn refused(path: &Path, name: &OsStr, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "refusing log entry `{}` under {}: {why}",
+            name.to_string_lossy(),
+            path.display()
+        ),
+    )
+}
+
+/// Opens directory `dir` one component at a time with `O_NOFOLLOW`: a symlink
+/// anywhere on the path (or a `..` component) is refused rather than followed. The
+/// returned fd pins the directory every log file is then opened relative to.
+fn open_dir_nofollow(dir: &Path) -> io::Result<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let start = if dir.is_absolute() { "/" } else { "." };
+    let mut cur = rustix::fs::open(start, flags, Mode::empty())?;
+    for comp in dir.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => {
+                cur = match rustix::fs::openat(&cur, name, flags, Mode::empty()) {
+                    Ok(fd) => fd,
+                    Err(e) if e == Errno::LOOP || e == Errno::NOTDIR => {
+                        return Err(refused(dir, name, "a symlink or not a directory"));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(refused(dir, comp.as_os_str(), "`..` in the log path"));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Opens log file `name` relative to the pinned `dir` without following a symlink
+/// or blocking (`O_NOFOLLOW | O_NONBLOCK`, so a FIFO cannot stall `ctl logs`), and
+/// only if `fstat` says it is a regular file. `Ok(None)`: it does not exist.
+fn open_log_file(dir: &OwnedFd, path: &Path, name: &OsStr) -> io::Result<Option<File>> {
+    let not_regular = |ft: FileType| refused(path, name, &format!("not a regular file ({ft:?})"));
+    // Pre-check: never even open a device or FIFO entry.
+    let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(e) if e == Errno::NOENT => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let ft = FileType::from_raw_mode(st.st_mode);
+    if ft != FileType::RegularFile {
+        return Err(not_regular(ft));
+    }
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let fd = match rustix::fs::openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(e) if e == Errno::NOENT => return Ok(None),
+        Err(e) if e == Errno::LOOP => return Err(refused(path, name, "a symlink")),
+        Err(e) => return Err(e.into()),
+    };
+    // Authoritative check on the opened fd (the entry may have been swapped).
+    let ft = FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode);
+    if ft != FileType::RegularFile {
+        return Err(not_regular(ft));
+    }
+    Ok(Some(File::from(fd)))
+}
+
 /// Replays the CRI log at `live` (rotated siblings oldest first, then `live`):
 /// `stdout` lines to `out`, `stderr` lines to `err`. Missing files are empty;
 /// malformed records are skipped.
 ///
+/// The log directory is pinned by an fd opened with no symlink on its path, and
+/// each file is opened relative to it with `O_NOFOLLOW | O_NONBLOCK` and must
+/// `fstat` as a regular file: symlinks, FIFOs and devices are refused (an error),
+/// never followed or blocked on.
+///
 /// # Errors
-/// Reading a log file or writing the output failed.
+/// A log entry is refused, or reading a log file or writing the output failed.
 pub fn write_logs(
     live: &Path,
     opts: LogOpts,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> io::Result<()> {
-    let mut files = match crilog::rotated_files(live) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+    let Some(live_name) = live.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("log path {} names no file", live.display()),
+        ));
+    };
+    let parent = match live.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = match open_dir_nofollow(parent) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    files.push(live.to_path_buf());
+    // Exact `<live>.<suffix>` rotations; the suffix sorts chronologically.
+    let mut names: Vec<OsString> = Vec::new();
+    for e in rustix::fs::Dir::read_from(&dir)? {
+        let e = e?;
+        let n = OsStr::from_bytes(e.file_name().to_bytes());
+        if crilog::is_rotation_of(live_name, n) {
+            names.push(n.to_os_string());
+        }
+    }
+    names.sort_unstable();
+    names.push(live_name.to_os_string());
     let mut ring: VecDeque<LogLine> = VecDeque::new();
     let mut sink = |line: LogLine| -> io::Result<()> {
         match opts.tail {
@@ -684,11 +790,9 @@ pub fn write_logs(
         }
     };
     let mut pending: [Option<LogLine>; 2] = [None, None];
-    for f in &files {
-        let file = match File::open(f) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+    for name in &names {
+        let Some(file) = open_log_file(&dir, parent, name)? else {
+            continue;
         };
         read_records(BufReader::new(file), &mut pending, &mut sink)?;
     }
@@ -844,10 +948,7 @@ fn pump_exec(
     };
     match stdin_w {
         Some(w) if forward_stdin => {
-            drop(std::thread::spawn(move || {
-                let mut f = File::from(w);
-                drop(io::copy(&mut io::stdin().lock(), &mut f));
-            }));
+            drop(std::thread::spawn(move || copy_stdin(w, tty)));
         }
         // Not forwarded: closing our end is EOF for the command.
         other => drop(other),
@@ -859,7 +960,20 @@ fn pump_exec(
     drop(tx);
     let mut grace: Option<Instant> = None;
     loop {
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        // Checked before EVERY receive, not only when output pauses: a background
+        // child that keeps writing must not hold `exec` open past the grace.
+        let now = Instant::now();
+        if grace.is_none() && rustkube_rt::util::wait_readable(&session.pidfd, Duration::ZERO) {
+            grace = Some(now + EXIT_DRAIN_GRACE);
+        }
+        let wait = match grace {
+            None => EXEC_POLL,
+            Some(deadline) => match deadline.checked_duration_since(now) {
+                Some(left) if !left.is_zero() => left.min(EXEC_POLL),
+                _ => return Ok(()),
+            },
+        };
+        match rx.recv_timeout(wait) {
             Ok((kind, chunk)) => {
                 let w: &mut dyn Write = match kind {
                     StreamKind::Stdout => &mut *out,
@@ -869,16 +983,63 @@ fn pump_exec(
                 w.flush()?;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(mpsc::RecvTimeoutError::Timeout) => match grace {
-                Some(deadline) if Instant::now() >= deadline => return Ok(()),
-                Some(_) => {}
-                None => {
-                    if rustkube_rt::util::wait_readable(&session.pidfd, Duration::ZERO) {
-                        grace = Some(Instant::now() + EXIT_DRAIN_GRACE);
-                    }
-                }
-            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+    }
+}
+
+/// Copies this process' stdin to the command's input `w`. On a pipe, closing `w`
+/// is the command's EOF; a pty master stays open through the output reader, so on
+/// a terminal session the end of input is forwarded as the terminal's EOF
+/// character instead (see [`tty_eof_bytes`]).
+fn copy_stdin(w: OwnedFd, tty: bool) {
+    let mut f = File::from(w);
+    let mut stdin = io::stdin().lock();
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut last: Option<u8> = None;
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = buf.get(..n).unwrap_or_default();
+                if f.write_all(chunk).is_err() {
+                    return;
+                }
+                last = chunk.last().copied().or(last);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    if tty {
+        drop(f.write_all(&tty_eof_bytes(canonical_veof(&f), last)));
+    }
+}
+
+/// `Some(VEOF)` when the terminal behind pty master `f` is in canonical mode (the
+/// line discipline turns `VEOF` into end-of-file), `None` in raw mode. An
+/// unreadable mode counts as the default: canonical with `^D`.
+fn canonical_veof(f: &File) -> Option<u8> {
+    use rustix::termios::{LocalModes, SpecialCodeIndex};
+    use std::ops::Index;
+    match rustix::termios::tcgetattr(f) {
+        Ok(t) if t.local_modes.contains(LocalModes::ICANON) => {
+            Some(*t.special_codes.index(SpecialCodeIndex::VEOF))
+        }
+        Ok(_) => None,
+        Err(_) => Some(CTRL_D),
+    }
+}
+
+/// The bytes that end a terminal session's input. In canonical mode `VEOF` at the
+/// start of a line is a zero-length read; after an unterminated partial line a
+/// first `VEOF` only hands that line to the reader, so a second one is needed. A
+/// raw-mode program gets the conventional `^D`.
+fn tty_eof_bytes(canon_veof: Option<u8>, last: Option<u8>) -> Vec<u8> {
+    match (canon_veof, last) {
+        (Some(veof), Some(b)) if b != b'\n' && b != b'\r' && b != veof => vec![veof, veof],
+        (Some(veof), _) => vec![veof],
+        (None, _) => vec![CTRL_D],
     }
 }
 
@@ -913,6 +1074,17 @@ mod tests {
         let p = parse(&v(&["--tail=-1", "-t", "c"]), LOGS, false).expect("parse");
         assert_eq!(p.get("--tail"), Some("-1"));
         assert!(p.has("--timestamps"));
+    }
+
+    #[test]
+    fn tty_eof_flushes_a_partial_line_first() {
+        assert_eq!(tty_eof_bytes(Some(CTRL_D), None), vec![CTRL_D]);
+        assert_eq!(tty_eof_bytes(Some(CTRL_D), Some(b'\n')), vec![CTRL_D]);
+        assert_eq!(
+            tty_eof_bytes(Some(CTRL_D), Some(b'x')),
+            vec![CTRL_D, CTRL_D]
+        );
+        assert_eq!(tty_eof_bytes(None, Some(b'x')), vec![CTRL_D]);
     }
 
     #[test]

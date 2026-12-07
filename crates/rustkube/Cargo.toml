@@ -38,7 +38,8 @@ rk-scheduler.workspace = true
 rk-schema.workspace = true
 rk-store-api.workspace = true
 rk-wire.workspace = true
-rustix.workspace = true
+# `termios`: `ctl exec -t` reads the pty mode to forward stdin EOF as VEOF.
+rustix = { workspace = true, features = ["termios"] }
 rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
 # `ctl pods|ps|logs|exec`: the rt API client + CRI log parser (no protocol copy).
@@ -52,6 +53,8 @@ rk-api-coordination.workspace = true
 rk-api-core.workspace = true
 rk-api-discovery.workspace = true
 rk-wal.workspace = true
+# `pty`: the fake rt runs `ctl exec -t` commands on a real pseudo-terminal.
+rustix = { workspace = true, features = ["pty"] }
 rustkube-server-single.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
 
