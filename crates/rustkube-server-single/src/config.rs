@@ -488,8 +488,13 @@ pub struct ServerConfig {
     /// with a real node runtime (any [`RuntimeMode`] but `Fake`).
     pub enable_proxy: bool,
     /// Serve the built-in `metrics.k8s.io/v1beta1` (`NodeMetrics` /
-    /// `PodMetrics` of the local node, [`crate::node_metrics`]); default on,
-    /// `--no-metrics-api` turns it off.
+    /// `PodMetrics` of the local node, [`crate::node_metrics`]). Default
+    /// **off** (opt in with `--enable-metrics-api`): the group is then absent
+    /// from discovery / OpenAPI (the served surface matches upstream
+    /// kube-apiserver) and no local `onstart` `v1beta1.metrics.k8s.io`
+    /// APIService exists, so an external metrics-server `APIService` is
+    /// served purely through the aggregation layer. `--no-metrics-api`
+    /// forces it off (last wins).
     pub enable_metrics_api: bool,
     /// `rk-proxy` dataplane mode (`--proxy-mode`): nftables-only (default) or
     /// `hybrid` (cgroup socket-LB fast path on top of nftables, degrading to
@@ -767,7 +772,7 @@ impl ServerConfig {
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             enable_controllers: true,
             enable_proxy: true,
-            enable_metrics_api: true,
+            enable_metrics_api: false,
             proxy_mode: rk_proxy::ProxyMode::Nftables,
             proxy_bpf_pin_root: PathBuf::from(rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT),
             runtime: RuntimeMode::Rt {

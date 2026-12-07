@@ -14393,6 +14393,7 @@ async fn tls_connect_h1(
 /// discovery, live `NodeMetrics` of the local node (host cgroup v2 root),
 /// exact `--fake-runtime` `PodMetrics` (requests as usage), RBAC `403` for a
 /// user without metrics access, and `--no-metrics-api` removes the group.
+/// The built-in group is opt-in (`--enable-metrics-api`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn metrics_api_serves_node_and_pod_metrics_over_https() {
     const GV: &str = "/apis/metrics.k8s.io/v1beta1";
@@ -14400,6 +14401,7 @@ async fn metrics_api_serves_node_and_pod_metrics_over_https() {
     let mut cfg = ServerConfig::for_tests(dir.path());
     cfg.storage = StorageMode::Ephemeral;
     cfg.node_name = "metrics-node".to_owned();
+    cfg.enable_metrics_api = true;
     let handle = SingleNodeServer::start(cfg).await.unwrap();
     let addr = handle.local_addr();
     let ca_pem = handle.pki().ca_cert_pem().to_owned();
@@ -14792,7 +14794,8 @@ fn item_names(v: &serde_json::Value) -> Vec<String> {
 /// metrics API over through the real HTTPS listener — requests proxied with
 /// the caller's identity, discovery from the extension — and deleting the
 /// APIService restores built-in serving. `--no-aggregation` removes
-/// `apiregistration.k8s.io`.
+/// `apiregistration.k8s.io`. Both servers opt in to the built-in
+/// (`--enable-metrics-api`; default off).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn metrics_apiservice_takes_over_and_restores_builtin_over_https() {
     const APISERVICE: &str = "/apis/apiregistration.k8s.io/v1/apiservices/v1beta1.metrics.k8s.io";
@@ -14802,6 +14805,7 @@ async fn metrics_apiservice_takes_over_and_restores_builtin_over_https() {
     let mut cfg = ServerConfig::for_tests(dir.path());
     cfg.storage = StorageMode::Ephemeral;
     cfg.node_name = "agg-node".to_owned();
+    cfg.enable_metrics_api = true;
     // Upstream endpoint resolution never dials loopback; the mock listens
     // there, so the Service resolves statically (the Service must exist).
     cfg.aggregation_resolver = Some(Arc::new(rk_apiserver::StaticResolver::new().with(
@@ -14968,6 +14972,7 @@ async fn metrics_apiservice_takes_over_and_restores_builtin_over_https() {
     let mut cfg2 = ServerConfig::for_tests(dir2.path());
     cfg2.storage = StorageMode::Ephemeral;
     cfg2.enable_aggregation = false;
+    cfg2.enable_metrics_api = true;
     let h2 = SingleNodeServer::start(cfg2).await.unwrap();
     let ca2 = h2.pki().ca_cert_pem().to_owned();
     let a2 = h2
@@ -15003,6 +15008,8 @@ async fn aggregated_apiservice_websocket_upgrade_is_spliced_over_https() {
     let mut cfg = ServerConfig::for_tests(dir.path());
     cfg.storage = StorageMode::Ephemeral;
     cfg.node_name = "upgrade-node".to_owned();
+    // Takes over the built-in's local `onstart` APIService (opt-in).
+    cfg.enable_metrics_api = true;
     cfg.aggregation_resolver = Some(Arc::new(rk_apiserver::StaticResolver::new().with(
         "kube-system",
         "metrics-server",
@@ -15132,6 +15139,223 @@ async fn aggregated_apiservice_websocket_upgrade_is_spliced_over_https() {
     );
     drop(io);
     handle.shutdown().await.unwrap();
+}
+
+/// B1 regression: the built-in `metrics.k8s.io/v1beta1` is OFF by default.
+/// The default `ServerConfig` keeps `metrics.k8s.io` out of `/apis`,
+/// OpenAPI v2 / v3 and the APIService list (no local `onstart`
+/// `v1beta1.metrics.k8s.io`), so an external metrics-server `APIService`
+/// is created (not taken over) and served purely through the aggregation
+/// layer — `Available=True/Passed`, never `MissingEndpoints` — and deleting
+/// it removes the group again. Opting in (`enable_metrics_api = true`,
+/// `--enable-metrics-api`) serves the built-in group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_api_is_off_by_default_and_external_apiservice_owns_the_group() {
+    const APISERVICES: &str = "/apis/apiregistration.k8s.io/v1/apiservices";
+    const APISERVICE: &str = "/apis/apiregistration.k8s.io/v1/apiservices/v1beta1.metrics.k8s.io";
+    const NODES: &str = "/apis/metrics.k8s.io/v1beta1/nodes";
+    let has_metrics_group = |apis: &serde_json::Value| {
+        apis["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|g| g["name"] == "metrics.k8s.io")
+    };
+    let ext = MockMetricsServer::start().await;
+    let dir = TempDir::new().unwrap();
+    assert!(!ServerConfig::new(dir.path()).enable_metrics_api);
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    assert!(!cfg.enable_metrics_api, "built-in metrics.k8s.io is opt-in");
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "default-node".to_owned();
+    cfg.aggregation_resolver = Some(Arc::new(rk_apiserver::StaticResolver::new().with(
+        "kube-system",
+        "metrics-server",
+        rk_apiserver::Target {
+            host: "127.0.0.1".to_owned(),
+            port: ext.addr.port(),
+        },
+    )));
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let admin = handle
+        .pki()
+        .issue_client_cert("metrics-admin", vec!["system:masters".to_owned()])
+        .unwrap();
+    let admin_key = admin.key_pem.to_string();
+    let admin = Some((admin.cert_pem.as_str(), admin_key.as_str()));
+    let get = |path: &'static str| {
+        let ca_pem = ca_pem.clone();
+        async move {
+            let (code, body) = raw_https_get(addr, path, &ca_pem, admin).await;
+            (
+                code,
+                serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default(),
+            )
+        }
+    };
+
+    // Autoregistration has run (`v1.apps` is local), yet there is no local
+    // `v1beta1.metrics.k8s.io` and the group is in no discovery document.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (code, _) = get("/apis/apiregistration.k8s.io/v1/apiservices/v1.apps").await;
+        if code == 200 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no local v1.apps: {code}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (code, list) = get(APISERVICES).await;
+    assert_eq!(code, 200, "{list}");
+    assert!(
+        !item_names(&list)
+            .iter()
+            .any(|n| n == "v1beta1.metrics.k8s.io"),
+        "{list}"
+    );
+    let (code, a) = get(APISERVICE).await;
+    assert_eq!(code, 404, "{a}");
+    let (code, apis) = get("/apis").await;
+    assert_eq!(code, 200);
+    assert!(!has_metrics_group(&apis), "{apis}");
+    let (code, rl) = get(MOCK_GV).await;
+    assert_eq!(code, 404, "{rl}");
+    let (code, v2) = get("/openapi/v2").await;
+    assert_eq!(code, 200);
+    let v2_paths = v2["paths"].as_object().unwrap();
+    assert!(
+        !v2_paths
+            .keys()
+            .any(|k| k.starts_with("/apis/metrics.k8s.io/")),
+        "metrics.k8s.io in /openapi/v2"
+    );
+    let (code, v3) = get("/openapi/v3").await;
+    assert_eq!(code, 200);
+    assert!(
+        v3["paths"].get("apis/metrics.k8s.io/v1beta1").is_none(),
+        "{v3}"
+    );
+
+    // metrics-server's Service + APIService: created fresh, no collision.
+    let svc = serde_json::json!({"apiVersion": "v1", "kind": "Service",
+        "metadata": {"name": "metrics-server", "namespace": "kube-system"},
+        "spec": {"ports": [{"name": "https", "port": 443, "targetPort": 4443}]}});
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/kube-system/services",
+        &ca_pem,
+        admin,
+        &svc.to_string(),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let apiservice = serde_json::json!({"apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": {"name": "v1beta1.metrics.k8s.io", "labels": {"k8s-app": "metrics-server"}},
+        "spec": {"group": "metrics.k8s.io", "version": "v1beta1",
+            "groupPriorityMinimum": 100, "versionPriority": 100,
+            "service": {"namespace": "kube-system", "name": "metrics-server", "port": 443},
+            "caBundle": base64_std(ext.ca_pem.as_bytes())}});
+    let (code, body) =
+        raw_https_post_json(addr, APISERVICES, &ca_pem, admin, &apiservice.to_string()).await;
+    assert_eq!(code, 201, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let (code, v) = get(NODES).await;
+        if code == 200 && item_names(&v) == ["remote-node"] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never proxied: {code} {v}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        ext.saw("metrics-admin", NODES),
+        "proxied as the caller: {:?}",
+        ext.seen.lock().unwrap()
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let a = loop {
+        let (code, a) = get(APISERVICE).await;
+        let passed = a["status"]["conditions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c["type"] == "Available" && c["status"] == "True" && c["reason"] == "Passed");
+        if code == 200 && passed {
+            break a;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never Available/Passed: {code} {a}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(!a.to_string().contains("MissingEndpoints"), "{a}");
+    assert!(
+        a["metadata"]["labels"]
+            .get("kube-aggregator.kubernetes.io/automanaged")
+            .is_none(),
+        "{a}"
+    );
+    let (code, apis) = get("/apis").await;
+    assert_eq!(code, 200);
+    assert!(
+        has_metrics_group(&apis),
+        "aggregated group discoverable: {apis}"
+    );
+    let (code, rl) = get(MOCK_GV).await;
+    assert_eq!(code, 200, "{rl}");
+    assert_eq!(
+        rl["resources"][0]["categories"],
+        serde_json::json!(["remote"])
+    );
+
+    // Deleting it removes the group: there is no built-in to fall back to.
+    let (code, body) = raw_https_request(addr, "DELETE", APISERVICE, &ca_pem, admin, &[])
+        .await
+        .unwrap();
+    assert_eq!(code, 200, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (code, v) = get(NODES).await;
+        if code == 404 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "group still served: {code} {v}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    handle.shutdown().await.unwrap();
+
+    // Opt in: the built-in group is discoverable and served.
+    let dir2 = TempDir::new().unwrap();
+    let mut cfg2 = ServerConfig::for_tests(dir2.path());
+    cfg2.storage = StorageMode::Ephemeral;
+    cfg2.enable_metrics_api = true;
+    let h2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let ca2 = h2.pki().ca_cert_pem().to_owned();
+    let a2 = h2
+        .pki()
+        .issue_client_cert("metrics-admin", vec!["system:masters".to_owned()])
+        .unwrap();
+    let a2_key = a2.key_pem.to_string();
+    let a2 = Some((a2.cert_pem.as_str(), a2_key.as_str()));
+    let (code, body) = raw_https_get(h2.local_addr(), "/apis", &ca2, a2).await;
+    assert_eq!(code, 200);
+    let apis: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(has_metrics_group(&apis), "{apis}");
+    let (code, body) = raw_https_get(h2.local_addr(), MOCK_GV, &ca2, a2).await;
+    assert_eq!(code, 200, "{body}");
+    let rl: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let names: Vec<_> = rl["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert_eq!(names, ["nodes", "pods"]);
+    h2.shutdown().await.unwrap();
 }
 
 /// Astra R1 P1 #3: `PodMetrics` (through the local node source and the

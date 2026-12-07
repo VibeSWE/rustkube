@@ -263,6 +263,8 @@ class RealRuntime(unittest.TestCase):
                             Path("/w/net.d"), Path("/w/cni"), "127.0.0.1:5000", 6443, 10260)
         self.assertEqual(cmd[:4], ["/b/rustkube-server-single", "server", "--single-node", "--spawn-runtime"])
         self.assertNotIn("--fake-runtime", cmd)
+        self.assertIn("--enable-metrics-api", cmd)
+        self.assertNotIn("--no-metrics-api", cmd)
 
         def flag(name: str) -> str:
             return cmd[cmd.index(name) + 1]

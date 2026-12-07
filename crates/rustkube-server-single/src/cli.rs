@@ -88,7 +88,9 @@ Options:
                                when BPF is unavailable)
   --proxy-bpf-pin-root <PATH>  Absolute bpffs root for hybrid socket-LB pins (default:
                                /sys/fs/bpf/rustkube-proxy; node dir = <PATH>/<encoded node>)
-  --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1 (kubectl top)
+  --enable-metrics-api         Serve the built-in metrics.k8s.io/v1beta1 (kubectl top) from
+                               the local node (default: off; use metrics-server instead)
+  --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1 (default)
   --no-aggregation             Do not serve apiregistration.k8s.io APIServices (no aggregated
                                extension API servers; built-in groups stay served)
   --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
@@ -677,6 +679,7 @@ where
             "--no-metrics" => no_metrics = switch()?,
             "--no-controllers" => state.cfg.enable_controllers = !switch()?,
             "--no-proxy" => state.cfg.enable_proxy = !switch()?,
+            "--enable-metrics-api" => state.cfg.enable_metrics_api = switch()?,
             "--no-metrics-api" => state.cfg.enable_metrics_api = !switch()?,
             "--no-aggregation" => state.cfg.enable_aggregation = !switch()?,
             "--fake-runtime" => state.fake_runtime = switch()?,
@@ -1437,6 +1440,29 @@ mod tests {
         assert!(parse(&[]), "aggregation is on by default");
         assert!(!parse(&["--no-aggregation"]));
         assert!(parse(&["--no-aggregation", "--no-aggregation=false"]));
+    }
+
+    #[test]
+    fn metrics_api_is_opt_in() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime"];
+            v.extend_from_slice(extra);
+            match parse_args(v).unwrap() {
+                Command::RunSingleNode(cfg) => cfg.enable_metrics_api,
+                _ => panic!("expected RunSingleNode"),
+            }
+        };
+        assert!(!parse(&[]), "built-in metrics.k8s.io is off by default");
+        assert!(!ServerConfig::new(DEFAULT_DATA_DIR).enable_metrics_api);
+        assert!(parse(&["--enable-metrics-api"]));
+        assert!(parse(&["--enable-metrics-api=true"]));
+        assert!(!parse(&[
+            "--enable-metrics-api",
+            "--enable-metrics-api=false"
+        ]));
+        assert!(!parse(&["--no-metrics-api"]));
+        assert!(!parse(&["--enable-metrics-api", "--no-metrics-api"]));
+        assert!(parse(&["--no-metrics-api", "--enable-metrics-api"]));
     }
 
     #[test]
