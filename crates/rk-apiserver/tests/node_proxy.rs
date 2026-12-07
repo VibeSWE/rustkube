@@ -2090,7 +2090,10 @@ async fn kubelet_requests_name_the_resolved_pod_uid() {
     )
     .await;
     assert_eq!(o.status, status::Outcome::Success);
-    let (p1, p2) = (line_echo_server(b"P1:").await, line_echo_server(b"P2:").await);
+    let (p1, p2) = (
+        line_echo_server(b"P1:").await,
+        line_echo_server(b"P2:").await,
+    );
     let (got0, _) = ws_v4_port_forward(
         &rig,
         "/api/v1/namespaces/default/pods/web/portforward",
@@ -5934,4 +5937,246 @@ async fn upgraded_proxy_omits_raw_query_and_preserves_cors() {
         vec!["/socket?format=json".to_owned(), "/socket".to_owned()]
     );
     rig.wait_tunnels_closed().await;
+}
+
+/// R6-1: when both `ApiPipeline.aggregation` and `NodeProxyConfig.request_header_identity`
+/// configure distinct custom front-proxy identity header names, proxied requests
+/// strip the UNION of both sets (never dropping `request_header_identity`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_strips_union_of_aggregation_and_node_proxy_identity_headers() {
+    let ca = new_ca();
+    let port = http_backend().await;
+    let mut agg_cfg = rk_apiserver::AggregationConfig::generate("").unwrap();
+    agg_cfg.requestheader_username_headers = vec!["X-Agg-User".to_owned()];
+    agg_cfg.requestheader_group_headers = vec!["X-Agg-Group".to_owned()];
+    agg_cfg.requestheader_uid_headers = vec!["X-Agg-Uid".to_owned()];
+    agg_cfg.requestheader_extra_headers_prefix = vec!["X-Agg-Extra-".to_owned()];
+
+    let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()).with_aggregation(agg_cfg));
+    let proxy = Arc::new(
+        NodeProxy::new(NodeProxyConfig {
+            kubelet: KubeletClientConfig {
+                ca: vec![CertificateDer::from(ca.cert_der().to_vec())],
+                ..KubeletClientConfig::default()
+            },
+            allow_non_global_unicast: true,
+            request_header_identity: Some(rk_apiserver::IdentityHeaders::new(
+                &["X-Proxy-User".to_owned()],
+                &["X-Proxy-Group".to_owned()],
+                &["X-Proxy-Uid".to_owned()],
+                &["X-Proxy-Extra-".to_owned()],
+            )),
+            ..NodeProxyConfig::default()
+        })
+        .unwrap(),
+    );
+    let api = ApiServer::new(Arc::clone(&pipeline))
+        .with_node_proxy(proxy)
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = api.local_addr();
+
+    let send_req = |method: &'static str,
+                    path: &'static str,
+                    hdrs: Vec<(&'static str, &'static str)>,
+                    body: Vec<u8>| async move {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut s, conn) = client_http1::handshake(TokioIo::new(tcp)).await.unwrap();
+        tokio::spawn(conn);
+        let mut b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost");
+        for (k, v) in hdrs {
+            b = b.header(k, v);
+        }
+        let r = s
+            .send_request(b.body(Full::new(Bytes::from(body))).unwrap())
+            .await
+            .unwrap();
+        let code = r.status();
+        let bytes = r.into_body().collect().await.unwrap().to_bytes();
+        (code, bytes)
+    };
+
+    let pod = json!({
+        "metadata": {"name": "union-echo", "namespace": "default"},
+        "spec": {
+            "nodeName": NODE,
+            "containers": [{
+                "name": "app",
+                "image": "app:v1",
+                "ports": [{"name": "http", "containerPort": port}]
+            }]
+        }
+    });
+    let (code, created_body) = send_req(
+        "POST",
+        "/api/v1/namespaces/default/pods",
+        vec![("content-type", "application/json")],
+        serde_json::to_vec(&pod).unwrap(),
+    )
+    .await;
+    assert!(
+        code.is_success(),
+        "{code}: {}",
+        String::from_utf8_lossy(&created_body)
+    );
+    let mut created: Value = serde_json::from_slice(&created_body).unwrap();
+    created["status"] = json!({
+        "phase": "Running",
+        "podIP": "127.0.0.1",
+        "podIPs": [{"ip": "127.0.0.1"}]
+    });
+    let (code, status_body) = send_req(
+        "PUT",
+        "/api/v1/namespaces/default/pods/union-echo/status",
+        vec![("content-type", "application/json")],
+        serde_json::to_vec(&created).unwrap(),
+    )
+    .await;
+    assert!(
+        code.is_success(),
+        "{code}: {}",
+        String::from_utf8_lossy(&status_body)
+    );
+
+    let (code, body) = send_req(
+        "GET",
+        "/api/v1/namespaces/default/pods/union-echo/proxy/headers",
+        vec![
+            ("X-Agg-User", "agg-alice"),
+            ("X-Agg-Group", "agg-admins"),
+            ("X-Agg-Uid", "agg-uid-1"),
+            ("X-Agg-Extra-Role", "cluster-admin"),
+            ("X-Proxy-User", "proxy-bob"),
+            ("X-Proxy-Group", "proxy-admins"),
+            ("X-Proxy-Uid", "proxy-uid-2"),
+            ("X-Proxy-Extra-Scope", "write"),
+            ("X-Remote-User", "default-user"),
+            ("X-Remote-Uid", "default-uid"),
+            ("X-Keep", "ok"),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let echo: Value = serde_json::from_slice(&body).unwrap();
+    let hdrs = echo["headers"].as_object().unwrap();
+    for stripped in [
+        "x-agg-user",
+        "x-agg-group",
+        "x-agg-uid",
+        "x-agg-extra-role",
+        "x-proxy-user",
+        "x-proxy-group",
+        "x-proxy-uid",
+        "x-proxy-extra-scope",
+        "x-remote-user",
+        "x-remote-uid",
+    ] {
+        assert!(
+            !hdrs.contains_key(stripped),
+            "identity header {stripped} leaked to backend: {hdrs:?}"
+        );
+    }
+    assert_eq!(hdrs["x-keep"], "ok");
+    api.shutdown().await;
+}
+
+/// R6-2: equivalent percent-encoded unreserved proxy path spellings produce
+/// identical `ProxyOptions.path` values and identical CONNECT admission
+/// decisions (as well as identical canonical backend request paths).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_admission_normalizes_percent_encoded_unreserved_proxy_paths() {
+    let rig = Rig::start().await;
+    let port = http_backend().await;
+    rig.add_pod_at(
+        "pathguard-norm",
+        Some(NODE),
+        &[("app", &[("http", port)])],
+        Ipv4Addr::LOCALHOST,
+    )
+    .await;
+
+    // Allowed pair: literal vs percent-encoded unreserved chars.
+    rig.connects.lock().unwrap().clear();
+    let (c1, _, b1) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/pathguard-norm/proxy/allowed/reports",
+            &[],
+            b"",
+        )
+        .await;
+    let (c2, _, b2) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/pathguard-norm/proxy/%61llowed/%72eports",
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(c1, StatusCode::OK, "{}", String::from_utf8_lossy(&b1));
+    assert_eq!(c2, StatusCode::OK, "{}", String::from_utf8_lossy(&b2));
+    let j1: Value = serde_json::from_slice(&b1).unwrap();
+    let j2: Value = serde_json::from_slice(&b2).unwrap();
+    assert_eq!(j1["target"], "/allowed/reports");
+    assert_eq!(j2["target"], "/allowed/reports");
+    let seen_allowed: Vec<String> = rig
+        .connects
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.starts_with("validate-path:pathguard-norm:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        seen_allowed,
+        vec![
+            "validate-path:pathguard-norm:/allowed/reports".to_owned(),
+            "validate-path:pathguard-norm:/allowed/reports".to_owned(),
+        ]
+    );
+
+    // Denied pair: literal vs percent-encoded unreserved chars.
+    rig.connects.lock().unwrap().clear();
+    let (d1, _, _) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/pathguard-norm/proxy/secret/keys",
+            &[],
+            b"",
+        )
+        .await;
+    let (d2, _, _) = rig
+        .call(
+            Some("proxier"),
+            "GET",
+            "/api/v1/namespaces/default/pods/pathguard-norm/proxy/%73ecret/%6beys",
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(d1, StatusCode::FORBIDDEN);
+    assert_eq!(d2, StatusCode::FORBIDDEN);
+    let seen_denied: Vec<String> = rig
+        .connects
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.starts_with("validate-path:pathguard-norm:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        seen_denied,
+        vec![
+            "validate-path:pathguard-norm:/secret/keys".to_owned(),
+            "validate-path:pathguard-norm:/secret/keys".to_owned(),
+        ]
+    );
 }
