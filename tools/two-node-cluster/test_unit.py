@@ -312,13 +312,57 @@ class Rendering(unittest.TestCase):
         self.assertEqual(kv["--cgroup-parent"], rkv["--cgroup-parent"])
         self.assertEqual(rkv["--allow-host-path"], kv["--data-dir"] + "/kubelet")
 
-    def test_serving_approve_args(self):
-        self.assertEqual(t.serving_approve_args("csr-x"), ["certificate", "approve", "csr-x"])
+    def test_serving_approve_args_and_payload(self):
+        self.assertEqual(
+            t.serving_approve_args("csr-x"),
+            ["replace", "--raw", "/apis/certificates.k8s.io/v1/certificatesigningrequests/csr-x/approval", "-f", "-"],
+        )
+        with self.assertRaises(t.HarnessError):
+            t.serving_approve_args("../bad")
+        item = serving_csr_item("csr-x", "rk2n-abcd1234-wk", "192.0.2.11", uid="u-1", rv="42")
+        payload = t.serving_approve_payload(item)
+        self.assertEqual(payload["apiVersion"], "certificates.k8s.io/v1")
+        self.assertEqual(payload["kind"], "CertificateSigningRequest")
+        self.assertEqual(payload["metadata"]["uid"], "u-1")
+        self.assertEqual(payload["metadata"]["resourceVersion"], "42")
+        self.assertEqual(payload["status"]["conditions"][-1]["type"], "Approved")
+        self.assertEqual(payload["status"]["conditions"][-1]["status"], "True")
+
+    def test_csr_identity_rejects_multi_pem_and_malformed_extensions(self):
+        good = fake_serving_csr_pem(["system:node:wk"], ["wk"], ["192.0.2.11"])
+        evil = fake_serving_csr_pem(["system:node:wk"], ["evil.example"], ["192.0.2.10"])
+        # Multi-block PEM, leading/trailing text, inline marker: all refused.
+        for bad_pem in (
+            good + evil,
+            evil + good,
+            b"prefix\n" + good,
+            good + b"suffix\n",
+            b"junk " + good,
+            good.replace(b"\n", b"\r"),
+        ):
+            with self.assertRaises(t.HarnessError):
+                t.csr_identity(bad_pem)
+        # Trailing field appended inside the SAN Extension SEQUENCE (OID, extnValue, trailing OCTET STRING)
+        # must be rejected so harness and signer cannot read different SANs.
+        name = _der(0x31, _der(0x30, _der(0x06, bytes.fromhex("550403")) + _der(0x0C, b"system:node:wk")))
+        evil_san = _der(0x30, _der(0x82, b"evil.example") + _der(0x87, ipaddress.ip_address("192.0.2.10").packed))
+        good_san = _der(0x30, _der(0x82, b"wk") + _der(0x87, ipaddress.ip_address("192.0.2.11").packed))
+        trailing_ext = _der(0x30, _der(0x06, bytes.fromhex("551d11")) + _der(0x04, evil_san) + _der(0x04, good_san))
+        dup_ext = _der(0x30, _der(0x06, bytes.fromhex("551d11")) + _der(0x04, good_san)) * 2
+        for exts in (trailing_ext, dup_ext):
+            attr = _der(0x30, _der(0x06, bytes.fromhex("2a864886f70d01090e")) + _der(0x31, _der(0x30, exts)))
+            spki = _der(0x30, _der(0x30, _der(0x06, bytes.fromhex("2a8648ce3d0201"))) + _der(0x03, b"\x00\x04"))
+            info = _der(0x30, _der(0x02, b"\x00") + _der(0x30, name) + spki + _der(0xA0, attr))
+            req = _der(0x30, info + _der(0x30, _der(0x06, bytes.fromhex("2a8648ce3d040302"))) + _der(0x03, b"\x00\x30\x00"))
+            b64 = base64.b64encode(req).decode()
+            pem = f"-----BEGIN CERTIFICATE REQUEST-----\n{b64}\n-----END CERTIFICATE REQUEST-----\n".encode()
+            with self.assertRaises(t.HarnessError):
+                t.csr_identity(pem)
 
     def test_pending_serving_csr_is_checked_before_approval(self):
         node, ip = "rk2n-abcd1234-wk", "192.0.2.11"
         good = serving_csr_item("csr-b", node, ip)
-        self.assertEqual(t.pending_serving_csr([good], node, ip), "csr-b")
+        self.assertEqual(t.pending_serving_csr([good], node, ip)["metadata"]["name"], "csr-b")
         # Not (yet) there, decided, another signer or requester: skipped.
         approved = serving_csr_item("csr-old", node, ip)
         approved["status"] = {"conditions": [{"type": "Approved", "status": "True"}]}
@@ -327,7 +371,13 @@ class Rendering(unittest.TestCase):
         other = serving_csr_item("csr-other", "rk2n-abcd1234-cp", "192.0.2.10")
         self.assertIsNone(t.pending_serving_csr([], node, ip))
         self.assertIsNone(t.pending_serving_csr([approved, client, other], node, ip))
-        self.assertEqual(t.pending_serving_csr([approved, client, other, good], node, ip), "csr-b")
+        self.assertEqual(t.pending_serving_csr([approved, client, other, good], node, ip)["metadata"]["name"], "csr-b")
+        # Missing uid or resourceVersion is fatal (cannot bind approval safely).
+        for missing in ("uid", "resourceVersion"):
+            bad_meta = serving_csr_item("csr-nometa", node, ip)
+            bad_meta["metadata"].pop(missing)
+            with self.assertRaises(t.FatalCheck, msg=missing):
+                t.pending_serving_csr([bad_meta], node, ip)
         # Anything but exactly CN=system:node:<B>, DNS <B>, IP <B's IP>: never approved.
         for kw in (
             {"cns": ["system:node:rk2n-abcd1234-cp"]},
@@ -926,7 +976,17 @@ def fake_serving_csr_pem(cns: list[str], dns: list[str], ips: list[str]) -> byte
     return f"-----BEGIN CERTIFICATE REQUEST-----\n{lines}\n-----END CERTIFICATE REQUEST-----\n".encode()
 
 
-def serving_csr_item(name: str, node: str, ip: str, *, cns=None, dns=None, ips=None) -> dict:
+def serving_csr_item(
+    name: str,
+    node: str,
+    ip: str,
+    *,
+    cns=None,
+    dns=None,
+    ips=None,
+    uid: str = "uid-csr-b",
+    rv: str = "101",
+) -> dict:
     """`kubectl get certificatesigningrequests -o json` item: `node`'s
     pending kubelet serving CSR (subject / SANs overridable)."""
     pem = fake_serving_csr_pem(
@@ -935,7 +995,7 @@ def serving_csr_item(name: str, node: str, ip: str, *, cns=None, dns=None, ips=N
         [ip] if ips is None else ips,
     )
     return {
-        "metadata": {"name": name},
+        "metadata": {"name": name, "uid": uid, "resourceVersion": rv},
         "spec": {"signerName": t.SIGNER_KUBELET_SERVING, "username": f"system:node:{node}", "request": base64.b64encode(pem).decode()},
         "status": {},
     }
@@ -944,14 +1004,26 @@ def serving_csr_item(name: str, node: str, ip: str, *, cns=None, dns=None, ips=N
 class FakeNodes(t.Runner):
     """Answers node-side programs like nodes A and B would."""
 
-    def __init__(self, *, fail_op: tuple[str, str] | None = None, agent_streaming: bool = True, logs_failures: int = 0, interrupt_on_sleep: bool = False):
+    def __init__(
+        self,
+        *,
+        fail_op: tuple[str, str] | None = None,
+        agent_streaming: bool = True,
+        logs_failures: int = 0,
+        approve_conflicts: int = 0,
+        replacement_bad_after_conflict: bool = False,
+        interrupt_on_sleep: bool = False,
+    ):
         self.calls: list[tuple[str, str]] = []
         self.kubectl_calls: list[list[str]] = []
         self.applied: dict[str, dict] = {}
         self.fail_op = fail_op
         self.agent_streaming = agent_streaming
-        # `kubectl certificate approve` of node B's serving CSR happened.
+        # UID+RV-bound `/approval` PUT of node B's serving CSR happened.
         self.serving_approved = False
+        self.approve_conflicts = approve_conflicts
+        self.replacement_bad_after_conflict = replacement_bad_after_conflict
+        self.csr_generation = 0
         # `kubectl logs sleep-b` fails this many times first (serving cert
         # not approved / installed yet).
         self.logs_failures = logs_failures
@@ -1008,14 +1080,27 @@ class FakeNodes(t.Runner):
         if a == ["api-versions"]:
             return ok("v1\napps/v1\ncertificates.k8s.io/v1\ncoordination.k8s.io/v1\n")
         if a[:2] == ["get", "certificatesigningrequests"]:
-            items = [serving_csr_item("csr-b", p.node_name("agent"), p.agent_ip)]
+            uid = f"uid-csr-b-{self.csr_generation}"
+            rv = str(101 + self.csr_generation)
+            kw = {"dns": ["evil.example"]} if (self.replacement_bad_after_conflict and self.csr_generation > 0) else {}
+            items = [serving_csr_item("csr-b", p.node_name("agent"), p.agent_ip, uid=uid, rv=rv, **kw)]
             if self.serving_approved:
                 items[0]["status"] = {"conditions": [{"type": "Approved", "status": "True"}]}
             return ok(json.dumps({"items": items}))
-        if a[:2] == ["certificate", "approve"]:
+        if a[:2] == ["replace", "--raw"]:
             assert a == t.serving_approve_args("csr-b"), a
+            body = json.loads(stdin)
+            want_uid = f"uid-csr-b-{self.csr_generation}"
+            want_rv = str(101 + self.csr_generation)
+            assert body["metadata"]["uid"] == want_uid, body["metadata"]
+            assert body["metadata"]["resourceVersion"] == want_rv, body["metadata"]
+            assert body["status"]["conditions"][-1]["type"] == "Approved"
+            if self.approve_conflicts > 0:
+                self.approve_conflicts -= 1
+                self.csr_generation += 1
+                return {"rc": 1, "stdout": "", "stderr": "Error from server (Conflict): UID precondition failed"}
             self.serving_approved = True
-            return ok("certificatesigningrequest.certificates.k8s.io/csr-b approved\n")
+            return ok(json.dumps(body))
         if a[:2] == ["get", "--raw"]:
             assert a[2] == f"/api/v1/nodes/{p.node_name('agent')}/proxy/metrics/resource", a
             return ok(resource_metrics_text(p.namespace(), "sleep-b"))
@@ -1083,10 +1168,10 @@ class DriverEndToEnd(unittest.TestCase):
         # any node-B streaming; exec follows logs; metrics follow both.
         kc = fr.kubectl_calls
         first = lambda pred: next(i for i, a in enumerate(kc) if pred(a))  # noqa: E731
-        approve = first(lambda a: a[:2] == ["certificate", "approve"])
+        approve = first(lambda a: a[:2] == ["replace", "--raw"])
         self.assertLess(first(lambda a: a[:2] == ["get", "nodes"]), first(lambda a: a[:2] == ["get", "certificatesigningrequests"]))
         self.assertLess(first(lambda a: a[:2] == ["get", "certificatesigningrequests"]), approve)
-        self.assertEqual(sum(a[:2] == ["certificate", "approve"] for a in kc), 1)
+        self.assertEqual(sum(a[:2] == ["replace", "--raw"] for a in kc), 1)
         logs_b = first(lambda a: a[2:4] == ["logs", "sleep-b"])
         self.assertLess(approve, logs_b)
         self.assertLess(logs_b, first(lambda a: a[2:4] == ["exec", "sleep-b"]))
@@ -1117,6 +1202,26 @@ class DriverEndToEnd(unittest.TestCase):
         self.assertEqual({c["name"]: c["status"] for c in rep["checks"]}["logs-exec-agent-node"], "pass")
         self.assertEqual(sum(1 for a in fr.kubectl_calls if a[2:4] == ["logs", "sleep-b"]), 3)
         self.assertEqual(sum(1 for a in fr.kubectl_calls if a[2:4] == ["exec", "sleep-b"]), 1)
+
+    def test_serving_approval_retries_and_revalidates_after_conflict(self):
+        # Transient 409 Conflict (CSR recreated with a new UID/RV): harness re-lists,
+        # re-validates, and approves the new UID/RV.
+        fr = FakeNodes(approve_conflicts=1)
+        with mock.patch.object(t.time, "sleep"):
+            rc, rep, _ = self.go(fr)
+        self.assertEqual(rc, 0, rep)
+        self.assertEqual({c["name"]: c["status"] for c in rep["checks"]}["agent-serving-approval"], "pass")
+        self.assertEqual(sum(1 for a in fr.kubectl_calls if a[:2] == ["replace", "--raw"]), 2)
+        self.assertGreaterEqual(sum(1 for a in fr.kubectl_calls if a[:2] == ["get", "certificatesigningrequests"]), 2)
+        # If the replacement CSR under the same name carries bad SANs, re-validation fails fatally
+        # and does NOT send a second approval PUT.
+        bad = FakeNodes(approve_conflicts=1, replacement_bad_after_conflict=True)
+        with mock.patch.object(t.time, "sleep"):
+            rc, rep, _ = self.go(bad)
+        self.assertEqual(rc, 1, rep)
+        self.assertEqual({c["name"]: c["status"] for c in rep["checks"]}["agent-serving-approval"], "fail")
+        self.assertEqual(sum(1 for a in bad.kubectl_calls if a[:2] == ["replace", "--raw"]), 1)
+        self.assertFalse(bad.serving_approved)
 
     def test_agent_streaming_is_required(self):
         fr = FakeNodes(agent_streaming=False)

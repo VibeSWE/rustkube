@@ -32,7 +32,7 @@ K3s's kubelet on 10250). As upstream, the control plane never auto-approves
 a kubelet serving CSR: once node B is Ready the harness, as cluster admin,
 waits for node B's pending `kubernetes.io/kubelet-serving` CSR, checks its
 decoded subject (`CN=system:node:<B>`) and SANs (exactly `<B>` and node B's
-IP), and runs `kubectl certificate approve` (`pending_serving_csr`).
+IP), and submits a UID+resourceVersion-bound `/approval` update (`pending_serving_csr`).
 
 Teardown (always, also on SIGINT/SIGTERM/SIGHUP and via `teardown`) runs
 agent before server; per node: stop units, `cgroup.kill` the run's cgroup,
@@ -1597,13 +1597,18 @@ class Cluster:
         self.check("nodes-ready", lambda: self.wait("both nodes Ready", lambda: check_nodes(self.kjson("get", "nodes"), p), timeout=240, interval=3))
 
         def approve_serving_csr() -> str:
-            def pending() -> str | None:
+            def inspect_and_approve() -> str | None:
                 items = self.kjson("get", "certificatesigningrequests").get("items", [])
-                return pending_serving_csr(items, names["agent"], p.agent_ip)
+                csr = pending_serving_csr(items, names["agent"], p.agent_ip)
+                if csr is None:
+                    return None
+                name = csr["metadata"]["name"]
+                uid = csr["metadata"]["uid"]
+                rv = csr["metadata"]["resourceVersion"]
+                self.kubectl(*serving_approve_args(name), stdin=json.dumps(serving_approve_payload(csr)))
+                return f"approved {name} (uid={uid}, rv={rv}, CN=system:node:{names['agent']}, SANs {names['agent']}, {p.agent_ip})"
 
-            name = self.wait(f"{names['agent']} kubelet-serving CSR", pending, timeout=SERVING_CSR_WAIT_SECS, interval=3)
-            self.kubectl(*serving_approve_args(name))
-            return f"approved {name} (CN=system:node:{names['agent']}, SANs {names['agent']}, {p.agent_ip})"
+            return self.wait(f"{names['agent']} kubelet-serving CSR", inspect_and_approve, timeout=SERVING_CSR_WAIT_SECS, interval=3)
 
         self.check("agent-serving-approval", approve_serving_csr)
         ns = p.namespace()
@@ -1823,16 +1828,19 @@ def _cond(obj: dict, ty: str) -> str:
 
 def _der_tlvs(buf: bytes) -> list[tuple[int, bytes]]:
     """The DER TLVs `(tag, contents)` concatenated in `buf` (single-byte tags,
-    definite lengths)."""
+    minimal definite lengths)."""
     out, i = [], 0
     while i < len(buf):
         expect(i + 2 <= len(buf), "truncated DER")
         tag, n = buf[i], buf[i + 1]
+        expect((tag & 0x1F) != 0x1F, "multi-byte DER tag not supported")
         i += 2
         if n & 0x80:
             k = n & 0x7F
             expect(1 <= k <= 4 and i + k <= len(buf), "invalid DER length")
+            expect(buf[i] != 0, "non-minimal DER length")
             n = int.from_bytes(buf[i : i + k], "big")
+            expect(n >= 0x80, "non-minimal DER length")
             i += k
         expect(i + n <= len(buf), "truncated DER")
         out.append((tag, buf[i : i + n]))
@@ -1843,66 +1851,118 @@ def _der_tlvs(buf: bytes) -> list[tuple[int, bytes]]:
 _OID_CN = bytes.fromhex("550403")  # 2.5.4.3
 _OID_EXTENSION_REQUEST = bytes.fromhex("2a864886f70d01090e")  # 1.2.840.113549.1.9.14
 _OID_SAN = bytes.fromhex("551d11")  # 2.5.29.17
+_PEM_CSR_BEGIN = "-----BEGIN CERTIFICATE REQUEST-----"
+_PEM_CSR_END = "-----END CERTIFICATE REQUEST-----"
+_CSR_NAME_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
+
+
+def _canonical_ip_str(raw: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    mapped = getattr(raw, "ipv4_mapped", None)
+    return str(mapped if mapped is not None else raw)
+
+
+def _decode_single_csr_pem(pem: bytes) -> bytes:
+    """Decode exactly one canonical CERTIFICATE REQUEST PEM block consuming the
+    entire input (matching the signer's line-boundary rules with no extra blocks
+    or surrounding payload)."""
+    try:
+        text = pem.decode("ascii")
+    except UnicodeDecodeError as e:
+        raise HarnessError(f"non-ASCII PEM: {e}") from e
+    norm = text.replace("\r\n", "\n")
+    expect("\r" not in norm, "bare CR in PEM")
+    lines = norm.split("\n")
+    while lines and lines[0] == "":
+        lines.pop(0)
+    while lines and lines[-1] == "":
+        lines.pop()
+    expect(len(lines) >= 3 and lines[0] == _PEM_CSR_BEGIN and lines[-1] == _PEM_CSR_END, "expected exactly one canonical CERTIFICATE REQUEST PEM block")
+    body = lines[1:-1]
+    for ln in body:
+        expect(re.fullmatch(r"[A-Za-z0-9+/=]+", ln), "invalid PEM body line")
+    try:
+        der = base64.b64decode("".join(body), validate=True)
+    except ValueError as e:
+        raise HarnessError(f"invalid PEM body: {e}") from e
+    expect(der, "empty PEM body")
+    return der
 
 
 def csr_identity(pem: bytes) -> tuple[list[str], list[str], list[str]]:
-    """`(subject CNs, DNS SANs, IP SANs)` of a PEM PKCS#10 request. The
-    signature is not checked here (the control plane verifies it before
-    signing); any SAN type other than DNS / IP is refused."""
-    m = re.search(rb"-----BEGIN CERTIFICATE REQUEST-----(.*?)-----END CERTIFICATE REQUEST-----", pem, re.S)
-    expect(m, "no CERTIFICATE REQUEST PEM block")
-    try:
-        der = base64.b64decode(b"".join(m.group(1).split()), validate=True)
-    except ValueError as e:
-        raise HarnessError(f"invalid PEM body: {e}") from e
+    """`(subject CNs, DNS SANs, IP SANs)` of a single canonical PEM PKCS#10
+    request. The signature is not checked here (the control plane verifies it
+    before signing); malformed DER arity/tags, duplicate SAN extensions, and
+    any SAN type other than DNS / IP are refused."""
+    der = _decode_single_csr_pem(pem)
     outer = _der_tlvs(der)
     expect(len(outer) == 1 and outer[0][0] == 0x30, "not a PKCS#10 request")
     req = _der_tlvs(outer[0][1])
-    expect(len(req) == 3 and req[0][0] == 0x30, "not a PKCS#10 request")
+    expect(len(req) == 3 and req[0][0] == 0x30 and req[1][0] == 0x30 and req[2][0] == 0x03, "not a PKCS#10 request")
     info = _der_tlvs(req[0][1])
-    expect(len(info) >= 3 and info[1][0] == 0x30, "invalid certificationRequestInfo")
+    expect(len(info) in (3, 4) and info[0][0] == 0x02 and info[1][0] == 0x30 and info[2][0] == 0x30, "invalid certificationRequestInfo")
     cns: list[str] = []
-    for _set, rdn in _der_tlvs(info[1][1]):
-        for _seq, atv in _der_tlvs(rdn):
+    for rtag, rdn in _der_tlvs(info[1][1]):
+        expect(rtag == 0x31, "invalid RDN SET")
+        for atag, atv in _der_tlvs(rdn):
+            expect(atag == 0x30, "invalid AttributeTypeAndValue SEQUENCE")
             parts = _der_tlvs(atv)
-            if len(parts) == 2 and parts[0] == (0x06, _OID_CN):
+            expect(len(parts) == 2 and parts[0][0] == 0x06, "invalid AttributeTypeAndValue")
+            if parts[0][1] == _OID_CN:
                 cns.append(parts[1][1].decode("utf-8"))
     dns: list[str] = []
     ips: list[str] = []
-    for tag, attrs in info[3:]:
-        if tag != 0xA0:
-            continue
-        for _seq, attr in _der_tlvs(attrs):
+    seen_san = False
+    if len(info) == 4:
+        expect(info[3][0] == 0xA0, "invalid certificationRequestInfo attributes tag")
+        for atag, attr in _der_tlvs(info[3][1]):
+            expect(atag == 0x30, "invalid PKCS#10 attribute")
             parts = _der_tlvs(attr)
-            if len(parts) != 2 or parts[0] != (0x06, _OID_EXTENSION_REQUEST):
+            expect(len(parts) == 2 and parts[0][0] == 0x06 and parts[1][0] == 0x31, "invalid PKCS#10 attribute fields")
+            if parts[0][1] != _OID_EXTENSION_REQUEST:
                 continue
-            for _seq2, exts in _der_tlvs(parts[1][1]):
-                for _seq3, ext in _der_tlvs(exts):
-                    e = _der_tlvs(ext)
-                    if not e or e[0] != (0x06, _OID_SAN):
-                        continue
-                    names = _der_tlvs(e[-1][1])
-                    expect(len(names) == 1 and names[0][0] == 0x30, "invalid subjectAltName")
-                    for gtag, v in _der_tlvs(names[0][1]):
-                        if gtag == 0x82:
-                            dns.append(v.decode("ascii"))
-                        elif gtag == 0x87:
-                            expect(len(v) in (4, 16), "invalid iPAddress SAN")
-                            ips.append(str(ipaddress.ip_address(v)))
-                        else:
-                            raise HarnessError(f"unexpected subjectAltName type {gtag:#x}")
+            ext_sets = _der_tlvs(parts[1][1])
+            expect(len(ext_sets) == 1 and ext_sets[0][0] == 0x30, "invalid extensionRequest value")
+            for etag, ext in _der_tlvs(ext_sets[0][1]):
+                expect(etag == 0x30, "invalid Extension SEQUENCE")
+                e = _der_tlvs(ext)
+                if len(e) == 2:
+                    expect(e[0][0] == 0x06 and e[1][0] == 0x04, "invalid Extension fields")
+                    extn_val = e[1][1]
+                elif len(e) == 3:
+                    expect(
+                        e[0][0] == 0x06 and e[1][0] == 0x01 and len(e[1][1]) == 1 and e[1][1][0] in (0x00, 0xFF) and e[2][0] == 0x04,
+                        "invalid critical Extension fields",
+                    )
+                    extn_val = e[2][1]
+                else:
+                    raise HarnessError(f"invalid Extension field count {len(e)}")
+                if e[0][1] != _OID_SAN:
+                    continue
+                expect(not seen_san, "duplicate subjectAltName extension")
+                seen_san = True
+                names = _der_tlvs(extn_val)
+                expect(len(names) == 1 and names[0][0] == 0x30, "invalid subjectAltName")
+                for gtag, v in _der_tlvs(names[0][1]):
+                    if gtag == 0x82:
+                        dns.append(v.decode("ascii"))
+                    elif gtag == 0x87:
+                        expect(len(v) in (4, 16), "invalid iPAddress SAN")
+                        ips.append(_canonical_ip_str(ipaddress.ip_address(v)))
+                    else:
+                        raise HarnessError(f"unexpected subjectAltName type {gtag:#x}")
     return cns, dns, ips
 
 
-def pending_serving_csr(items: list[dict], node: str, node_ip: str | None) -> str | None:
-    """Name of `node`'s pending (undecided) kubelet serving CSR among `items`
-    (`spec.signerName` kubelet-serving, `spec.username` `system:node:<node>`)
-    once it exists. Its decoded request must name exactly
-    `CN=system:node:<node>` and the SANs `<node>` (DNS) and `node_ip` (IP);
-    anything else is a `FatalCheck`: the harness never approves it."""
+def pending_serving_csr(items: list[dict], node: str, node_ip: str | None) -> dict | None:
+    """Validated pending (undecided) kubelet serving CSR object for `node`
+    among `items` (`spec.signerName` kubelet-serving, `spec.username`
+    `system:node:<node>`) once it exists. Its decoded request must name exactly
+    `CN=system:node:<node>` and the SANs `<node>` (DNS) and `node_ip` (IP), and
+    its metadata must carry `name`, `uid`, and `resourceVersion`; anything else
+    is a `FatalCheck`: the harness never approves it."""
     expect(node_ip, "agent IP unknown")
     user = f"system:node:{node}"
-    want_ip = str(ipaddress.ip_address(node_ip))
+    want_ip = _canonical_ip_str(ipaddress.ip_address(node_ip))
     for c in items:
         spec = c.get("spec") or {}
         if spec.get("signerName") != SIGNER_KUBELET_SERVING or spec.get("username") != user:
@@ -1910,20 +1970,49 @@ def pending_serving_csr(items: list[dict], node: str, node_ip: str | None) -> st
         status = c.get("status") or {}
         if status.get("conditions") or status.get("certificate"):
             continue
-        name = (c.get("metadata") or {}).get("name") or "?"
+        meta = c.get("metadata") or {}
+        name = meta.get("name") or ""
+        uid = meta.get("uid") or ""
+        rv = meta.get("resourceVersion") or ""
+        if not (_CSR_NAME_RE.fullmatch(name) and uid and rv):
+            raise FatalCheck(f"refusing to approve CSR with incomplete metadata: name={name!r} uid={uid!r} rv={rv!r}")
         try:
             cns, dns, ips = csr_identity(base64.b64decode(spec.get("request") or "", validate=True))
         except (HarnessError, ValueError, IndexError) as e:
             raise FatalCheck(f"refusing to approve {name}: undecodable request: {e}") from e
         if cns != [user] or dns != [node] or ips != [want_ip]:
             raise FatalCheck(f"refusing to approve {name}: CN {cns}, DNS {dns}, IP {ips}; want CN [{user}], DNS [{node}], IP [{want_ip}]")
-        return name
+        return c
     return None
 
 
 def serving_approve_args(name: str) -> list[str]:
-    """kubectl args approving CSR `name` as cluster admin."""
-    return ["certificate", "approve", name]
+    """kubectl args PUTting the UID+RV-bound `/approval` update for CSR `name`."""
+    expect(_CSR_NAME_RE.fullmatch(name), f"invalid CSR name {name!r}")
+    return ["replace", "--raw", f"/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}/approval", "-f", "-"]
+
+
+def serving_approve_payload(csr: dict) -> dict:
+    """`/approval` PUT payload preserving the inspected CSR's `uid` and
+    `resourceVersion` so a deleted-and-recreated CSR of the same name fails with
+    409 Conflict instead of inheriting approval."""
+    out = json.loads(json.dumps(csr))
+    meta = out.get("metadata") or {}
+    expect(meta.get("name") and meta.get("uid") and meta.get("resourceVersion"), "CSR approval requires name, uid, and resourceVersion")
+    out.setdefault("apiVersion", "certificates.k8s.io/v1")
+    out.setdefault("kind", "CertificateSigningRequest")
+    st = out.setdefault("status", {})
+    conds = list(st.get("conditions") or [])
+    conds.append(
+        {
+            "type": "Approved",
+            "status": "True",
+            "reason": "TwoNodeClusterHarness",
+            "message": "approved after verifying subject CN and SANs",
+        }
+    )
+    st["conditions"] = conds
+    return out
 
 
 def check_resource_metrics(text: str, ns: str, pod: str) -> str:
