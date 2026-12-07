@@ -1206,14 +1206,17 @@ async fn emit_batch_with_limit<S: KvStore>(
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> SendOutcome {
     let batch_max_rev = batch.iter().map(|e| e.rev().get()).max().unwrap_or(0);
-    let mut out_events: Vec<mvccpb::Event> = Vec::new();
+    let mut out_events: Vec<mvccpb::Event> = Vec::with_capacity(batch.len());
     let mut out_bytes = 0usize;
     let mut out_max_rev = 0u64;
+    // Reused across revision groups: the common case is one revision per group,
+    // so a fresh `Vec` per group would allocate per event.
+    let mut rev_events: Vec<mvccpb::Event> = Vec::new();
 
     let mut i = 0usize;
     while i < batch.len() {
         let rev = batch[i].rev().get();
-        let mut rev_events = Vec::new();
+        rev_events.clear();
         let mut rev_bytes = 0usize;
         while i < batch.len() && batch[i].rev().get() == rev {
             if let Some(proto_ev) = convert_watch_event(ctx, &batch[i], last_notified_rev) {
@@ -1247,13 +1250,14 @@ async fn emit_batch_with_limit<S: KvStore>(
         }
 
         if rev_bytes <= max_response_bytes {
-            out_events.extend(rev_events);
+            out_events.append(&mut rev_events);
             out_bytes = out_bytes.saturating_add(rev_bytes);
             out_max_rev = out_max_rev.max(rev);
         } else {
             // Single revision alone exceeds `max_response_bytes`: emit non-final
             // chunks with `fragment: true` and the final chunk with `fragment: false`.
-            let chunks = split_single_revision_chunks(rev_events, max_response_bytes);
+            let chunks =
+                split_single_revision_chunks(std::mem::take(&mut rev_events), max_response_bytes);
             let total_chunks = chunks.len();
             let header_rev = rev.max(*last_notified_rev);
             for (idx, chunk) in chunks.into_iter().enumerate() {
