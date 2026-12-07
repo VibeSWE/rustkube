@@ -261,6 +261,9 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) reaping: Mutex<HashSet<String>>,
     /// Signalled whenever [`Self::reaping`] shrinks.
     pub(crate) reaped: Notify,
+    /// Signalled whenever active CSI volumes change (wakes `node_status_loop`
+    /// so `Node.status.volumesInUse` is published promptly).
+    pub(crate) volumes_changed: Notify,
     /// Held for the whole of every orphan sweep: sweeps never overlap, so a
     /// pass can never clear the `pending` flag a failed sibling just set.
     pub(crate) sweep_lock: tokio::sync::Mutex<()>,

@@ -1066,12 +1066,19 @@ pub fn controller_manager_cluster_role() -> ClusterRole {
 
 fn derive_controller_manager_cluster_role(subresources: &[(&str, &str)]) -> ClusterRole {
     const RBAC: &str = "rbac.authorization.k8s.io";
+    const STORAGE: &str = "storage.k8s.io";
     let mut by_group: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
     let mut rbac_ns = Vec::new();
     let mut rbac_cluster = Vec::new();
     for &(group, _version, resource, _kind, namespaced) in
         rk_controller_manager::registry::BUILTIN_RESOURCES
     {
+        // `storage.k8s.io` is covered by dedicated roles: V6 GC / Namespace
+        // (`*/*`), V7 storage-protection, and V9 volume-controllers — keep
+        // `system:rk-controller-manager` at its frozen V8 rule set.
+        if group == STORAGE {
+            continue;
+        }
         if group == RBAC {
             if namespaced {
                 rbac_ns.push(resource);
@@ -3039,8 +3046,22 @@ mod tests {
             "clusterroles",
             "delete"
         ));
-        // Every registry kind is watchable (GC monitors + typed informers).
-        for &(g, _, r, _, _) in rk_controller_manager::registry::BUILTIN_RESOURCES {
+        // Every non-storage registry kind is watchable on the controller-manager
+        // role; `storage.k8s.io` is covered by dedicated V6/V7/V9 roles.
+        let ns_role = namespace_controller_cluster_role();
+        let gc_role = garbage_collector_cluster_role();
+        for &(g, _, r, _, ns) in rk_controller_manager::registry::BUILTIN_RESOURCES {
+            if g == "storage.k8s.io" {
+                assert!(role_allows(&gc_role, g, r, "watch"), "gc watch {g}/{r}");
+                assert!(role_allows(&gc_role, g, r, "list"), "gc list {g}/{r}");
+                if ns {
+                    assert!(
+                        role_allows(&ns_role, g, r, "deletecollection"),
+                        "ns deletecollection {g}/{r}"
+                    );
+                }
+                continue;
+            }
             assert!(role_allows(&role, g, r, "watch"), "watch {g}/{r}");
             assert!(role_allows(&role, g, r, "list"), "list {g}/{r}");
         }

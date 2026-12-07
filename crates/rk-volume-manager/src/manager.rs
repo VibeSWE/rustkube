@@ -1768,6 +1768,23 @@ impl<B: VolumeBackend> VolumeManager<B> {
         st.asw.iter().map(|(k, v)| self.status_of(k, v)).collect()
     }
 
+    /// CSI unique volume names (`kubernetes.io/csi/<driver>^<handle>`)
+    /// currently active on this node (staged, published, or mid-teardown /
+    /// unpublishing / unstaging), sorted and deduplicated.
+    #[must_use]
+    pub fn csi_volumes_in_use(&self) -> Vec<String> {
+        let st = self.shared.lock();
+        st.asw
+            .iter()
+            .filter(|(_, vol)| {
+                vol.plugin == VolumePlugin::Csi
+                    && !vol.is_empty()
+                    && vol.csi.as_ref().is_some_and(|c| !c.ephemeral)
+            })
+            .map(|(key, _)| key.as_str().to_owned())
+            .collect()
+    }
+
     fn status_of(&self, key: &UniqueVolumeName, v: &crate::state::ActualVolume) -> VolumeStatus {
         VolumeStatus {
             key: key.clone(),

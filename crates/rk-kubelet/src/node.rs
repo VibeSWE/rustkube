@@ -532,6 +532,29 @@ impl NodeStatusReporter {
         health: HealthSnapshot,
         now: SystemTime,
     ) -> Result<NodeStatusOutcome> {
+        self.sync_with_volumes(client, ctx, cfg, health, now, &[])
+            .await
+    }
+
+    /// Like [`Self::sync`], populating `Node.status.volumesInUse` from the
+    /// kubelet's actual active mounted/staged/unmounting CSI volumes (sorted
+    /// and deduplicated) rather than copying stale `volumesInUse` from the
+    /// stored `Node`.
+    ///
+    /// # Errors
+    /// API failures.
+    pub async fn sync_with_volumes<C: RkClient>(
+        &mut self,
+        client: &C,
+        ctx: &RequestContext,
+        cfg: &KubeletConfig,
+        health: HealthSnapshot,
+        now: SystemTime,
+        volumes_in_use: &[String],
+    ) -> Result<NodeStatusOutcome> {
+        let mut in_use = volumes_in_use.to_vec();
+        in_use.sort();
+        in_use.dedup();
         let mut last_err = None;
         for _ in 0..5 {
             let mut node: NodeObj = client
@@ -551,6 +574,7 @@ impl NodeStatusReporter {
             status.addresses = addresses(cfg);
             status.node_info = node_info(cfg);
             status.daemon_endpoints.kubelet_endpoint.port = cfg.kubelet_port;
+            status.volumes_in_use.clone_from(&in_use);
             let effective_now = monotonic_heartbeat_time(&node.0.status.conditions, now);
             status.conditions = merge_conditions(&node.0.status.conditions, health, effective_now);
             let due = self.last.as_ref().is_none_or(|(at, prev)| {

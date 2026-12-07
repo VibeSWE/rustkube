@@ -13,6 +13,7 @@ use rk_api_meta::schema::Message;
 use rk_api_meta::wellknown::{MicroTime, Time};
 use rk_api_meta::{ObjectMeta, TypeMeta};
 use rk_api_node::RuntimeClass;
+use rk_api_storage::{CSIDriver, VolumeAttachment};
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ResourceObject,
 };
@@ -102,6 +103,22 @@ kube_kind!(
     "RuntimeClass",
     false
 );
+kube_kind!(
+    CSIDriver,
+    "storage.k8s.io",
+    "v1",
+    "csidrivers",
+    "CSIDriver",
+    false
+);
+kube_kind!(
+    VolumeAttachment,
+    "storage.k8s.io",
+    "v1",
+    "volumeattachments",
+    "VolumeAttachment",
+    false
+);
 
 /// A generated API object usable with every typed [`rk_client_api::RkClient`] verb.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -127,6 +144,10 @@ pub type PvObj = Typed<v1::PersistentVolume>;
 pub type TokenRequestObj = Typed<TokenRequest>;
 /// `Typed<RuntimeClass>` (`node.k8s.io/v1`).
 pub type RuntimeClassObj = Typed<RuntimeClass>;
+/// `Typed<CSIDriver>`.
+pub type CsiDriverObj = Typed<CSIDriver>;
+/// `Typed<VolumeAttachment>`.
+pub type VolumeAttachmentObj = Typed<VolumeAttachment>;
 
 impl<T> Deref for Typed<T> {
     type Target = T;

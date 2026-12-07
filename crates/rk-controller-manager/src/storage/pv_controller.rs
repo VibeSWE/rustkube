@@ -279,9 +279,10 @@ where
         // StorageClass onto unbound claims created with omitted
         // `spec.storageClassName` (both unnamed and named `spec.volumeName`
         // claims) so matching, scheduling and provisioning all agree on the
-        // class name, while explicit `Some("")` stays opted out.
+        // class name, while explicit `Some("")` stays opted out and deleting
+        // claims are untouched.
         let assigned;
-        let pvc = if claim_wants_default_class(pvc) {
+        let pvc = if claim_wants_default_class(pvc) && pvc.metadata.deletion_timestamp.is_none() {
             if let Some(sc) = class.as_deref() {
                 let mut c = pvc.clone();
                 c.spec.storage_class_name = Some(sc.metadata.name.clone());

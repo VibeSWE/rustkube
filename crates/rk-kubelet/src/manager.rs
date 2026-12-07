@@ -419,6 +419,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             shutdown: shutdown_rx,
             reaping: Mutex::new(HashSet::new()),
             reaped: tokio::sync::Notify::new(),
+            volumes_changed: tokio::sync::Notify::new(),
             sweep_lock: tokio::sync::Mutex::new(()),
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             deps,
@@ -1497,13 +1498,15 @@ async fn node_status_loop<E: KubeletEnv>(
     loop {
         check_health(&sh, &health).await;
         let snap = health.snapshot();
+        let in_use = sh.deps.volumes.volumes_in_use();
         let out = reporter
-            .sync(
+            .sync_with_volumes(
                 &*sh.deps.client,
                 &sh.ctx,
                 &sh.config,
                 snap,
                 sh.deps.clock.now(),
+                &in_use,
             )
             .await;
         match out {
@@ -1533,6 +1536,7 @@ async fn node_status_loop<E: KubeletEnv>(
         tokio::select! {
             () = tokio::time::sleep(sh.config.node_status_update_frequency) => {}
             () = health.changed() => {}
+            () = sh.volumes_changed.notified() => {}
             _ = stop.changed() => return,
         }
     }
