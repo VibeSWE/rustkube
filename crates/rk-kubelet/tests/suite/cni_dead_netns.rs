@@ -266,3 +266,54 @@ async fn fake_netns_pins_refuse_uids_that_are_not_one_path_component() {
     assert!(pin(&fx, "good-uid").is_file(), "pin created");
     assert_eq!(fx.rt.sandbox_uids(), vec!["good-uid".to_owned()]);
 }
+
+/// `<root>/<uid>` planted as a symlink to a directory OUTSIDE the pin root
+/// is never followed: `create_sandbox` fails and does not publish the
+/// sandbox, no `net` pin appears in the external directory, and
+/// `stop_sandbox` / `remove_sandbox` never unlink an external `net`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fake_netns_pins_never_follow_a_symlinked_uid_directory() {
+    let fx = dead_pin_fixture("dead-pin-uid-link");
+    let root = fx.dir.join("sandboxes");
+    std::fs::create_dir(&root).expect("pin root");
+
+    // Create through a planted `<root>/<uid>` link.
+    let outside = fx.dir.join("outside-create");
+    std::fs::create_dir(&outside).expect("external dir");
+    std::os::unix::fs::symlink(&outside, root.join("linked-uid")).expect("plant link");
+    let res = fx
+        .rt
+        .create_sandbox(&SandboxConfig {
+            pod_uid: "linked-uid".to_owned(),
+            name: "web".to_owned(),
+            namespace: NS.to_owned(),
+            ..SandboxConfig::default()
+        })
+        .await;
+    assert!(res.is_err(), "a symlinked uid directory is refused");
+    assert!(
+        fx.rt.sandbox_uids().iter().all(|u| u != "linked-uid"),
+        "never published"
+    );
+    assert!(
+        !outside.join("net").exists(),
+        "no pin created in the external directory"
+    );
+
+    // Unpin through a planted `<root>/<uid>` link.
+    let victim_dir = fx.dir.join("outside-remove");
+    std::fs::create_dir(&victim_dir).expect("external dir");
+    let victim = victim_dir.join("net");
+    std::fs::write(&victim, b"keep").expect("external file");
+    std::os::unix::fs::symlink(&victim_dir, root.join("victim-uid")).expect("plant link");
+    fx.rt
+        .stop_sandbox("victim-uid", Duration::ZERO)
+        .await
+        .expect("stop");
+    let _absent = fx.rt.remove_sandbox("victim-uid").await.is_err();
+    assert_eq!(
+        std::fs::read(&victim).expect("external file kept"),
+        b"keep",
+        "no external `net` unlinked"
+    );
+}

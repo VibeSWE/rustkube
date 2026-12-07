@@ -1654,42 +1654,82 @@ impl FakeRuntime {
         }
     }
 
-    /// Creates the (non-`hostNetwork`) sandbox's pin: an exclusively created
-    /// empty regular file; an already existing REGULAR file (a sandbox
-    /// re-created over its pin) is kept, anything else (a planted symlink)
-    /// fails.
+    /// Opens `<root>/<uid>` fd-anchored: `<root>` with `O_DIRECTORY`, then
+    /// (`create`: `mkdirat`, `EEXIST` tolerated) `openat(root, uid,
+    /// O_DIRECTORY | O_NOFOLLOW)` — a `<uid>` that is a symlink (or anything
+    /// but a directory) is refused, so no pin is ever created or removed
+    /// outside the root. `uid` must already be validated ([`Self::netns_pin`]).
+    fn open_pin_dir(
+        root: &std::path::Path,
+        uid: &str,
+        create: bool,
+    ) -> std::io::Result<std::os::fd::OwnedFd> {
+        use rk_mount::rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+        let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        if create {
+            std::fs::create_dir_all(root)?;
+        }
+        let root_fd = openat(CWD, root, dir, Mode::empty())?;
+        if create {
+            match mkdirat(&root_fd, uid, Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(rk_mount::rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(openat(
+            &root_fd,
+            uid,
+            dir | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?)
+    }
+
+    /// Creates the (non-`hostNetwork`) sandbox's pin, anchored on the
+    /// verified `<root>/<uid>` dirfd ([`Self::open_pin_dir`]):
+    /// `openat(O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)`; an already
+    /// existing `net` (a sandbox re-created over its pin) is kept only when
+    /// `fstatat(AT_SYMLINK_NOFOLLOW)` shows a REGULAR file — a planted
+    /// symlink or anything else fails.
     fn pin_netns(st: &RtState, cfg: &SandboxConfig) -> Result<()> {
+        use rk_mount::rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
         if cfg.host_network {
             return Ok(());
         }
-        let Some(pin) = Self::netns_pin(st, &cfg.pod_uid)? else {
+        let (Some(root), Some(pin)) = (&st.netns_root, Self::netns_pin(st, &cfg.pod_uid)?) else {
             return Ok(());
         };
-        pin.parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| {
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&pin)
-                {
-                    Ok(_) => Ok(()),
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::AlreadyExists
-                            && std::fs::symlink_metadata(&pin)
-                                .is_ok_and(|m| m.file_type().is_file()) =>
-                    {
+        let made = Self::open_pin_dir(root, &cfg.pod_uid, true).and_then(|dir| {
+            match openat(
+                &dir,
+                "net",
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(_) => Ok(()),
+                Err(rk_mount::rustix::io::Errno::EXIST) => {
+                    let meta = statat(&dir, "net", AtFlags::SYMLINK_NOFOLLOW)?;
+                    if FileType::from_raw_mode(meta.st_mode) == FileType::RegularFile {
                         Ok(())
+                    } else {
+                        Err(std::io::Error::other("existing pin is not a regular file"))
                     }
-                    Err(e) => Err(e),
                 }
-            })
-            .map_err(|e| rt_err(format!("pin netns {}: {e}", pin.display())))
+                Err(e) => Err(e.into()),
+            }
+        });
+        made.map_err(|e| rt_err(format!("pin netns {}: {e}", pin.display())))
     }
 
+    /// Unpins (`unlinkat(<root>/<uid> dirfd, "net")`) through the verified
+    /// `O_NOFOLLOW` dirfd ([`Self::open_pin_dir`]); never follows a link.
     fn unpin_netns(st: &RtState, pod_uid: &str) {
-        if let Ok(Some(pin)) = Self::netns_pin(st, pod_uid) {
-            let _gone = std::fs::remove_file(pin).is_err();
+        let (Some(root), Ok(Some(_))) = (&st.netns_root, Self::netns_pin(st, pod_uid)) else {
+            return;
+        };
+        if let Ok(dir) = Self::open_pin_dir(root, pod_uid, false) {
+            let _gone =
+                rk_mount::rustix::fs::unlinkat(&dir, "net", rk_mount::rustix::fs::AtFlags::empty())
+                    .is_err();
         }
     }
 
