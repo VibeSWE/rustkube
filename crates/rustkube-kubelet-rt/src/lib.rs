@@ -27,9 +27,12 @@
 //!   `SIGKILL`s the exec'd process through its pidfd on timeout.
 //!
 //! # Known gaps of the Phase-1 `rustkube-rt` wire protocol
-//! * `SandboxSpec` has no host-network flag: `hostNetwork` pods are rejected
-//!   with [`ErrorKind::Unsupported`] (the kubelet reports
-//!   `FailedCreatePodSandBox` and backs off).
+//! * `hostNetwork` pods are forwarded as `SandboxSpec::host_network`:
+//!   `rustkube-rt` creates no network namespace for them (no `net` pin; the
+//!   containers stay in the host network namespace, ipc/uts stay private),
+//!   and `rk-kubelet` skips CNI and reports the node IP as `podIP(s)`. An
+//!   older `rustkube-rt` rejects the flag as a malformed request (fail
+//!   closed), never silently creating a pod network namespace.
 //! * `SandboxSpec` cannot request a user namespace: `hostUsers: false` pods
 //!   (which Pod Security Admission admits with root UIDs on the premise of
 //!   user-namespace isolation) are refused with [`ErrorKind::Config`] before
@@ -653,6 +656,9 @@ const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 const THREAD_STACK: usize = 256 * 1024;
 /// Every capability up to `CAP_CHECKPOINT_RESTORE` (40) for privileged containers.
 pub const CAP_ALL: u64 = (1 << 41) - 1;
+// Astra R1 BLOCKER #1: the launcher keeps `/proc/sys` writable only for
+// exactly this capability set (`proc_sys_read_only`).
+const _: () = assert!(CAP_ALL == rustkube_rt::launch::PRIVILEGED_CAPS);
 
 /// Adapter configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -866,14 +872,15 @@ pub fn is_native_handler(handler: &str) -> bool {
 }
 
 /// Maps a kubelet sandbox request onto `rustkube-rt`'s `SandboxSpec`,
-/// forwarding KEP-127 `user_ns` mappings after range validation.
+/// forwarding `hostNetwork` (`SandboxSpec::host_network`, no pod network
+/// namespace) and KEP-127 `user_ns` mappings after range validation.
 ///
 /// # Errors
 /// [`ErrorKind::Config`] for a `RuntimeClass` handler `rustkube-rt` does not
-/// serve (upstream containerd wording, before the runtime is contacted) or
-/// for `hostUsers: false` without a valid contiguous mapping,
-/// [`ErrorKind::Unsupported`] for `hostNetwork`, [`ErrorKind::Invalid`] for a
-/// UID `rustkube-rt` cannot use as a path component or an invalid user
+/// serve (upstream containerd wording, before the runtime is contacted), for
+/// `hostUsers: false` without a valid contiguous mapping, or for combining
+/// `hostNetwork` with `hostUsers: false` (KEP-127); [`ErrorKind::Invalid`]
+/// for a UID `rustkube-rt` cannot use as a path component or an invalid user
 /// namespace range.
 pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
     if !is_native_handler(&cfg.runtime_handler) {
@@ -885,11 +892,17 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
             ),
         ));
     }
-    if cfg.host_network {
-        return Err(err(
-            ErrorKind::Unsupported,
-            "hostNetwork",
-            "rustkube-rt sandboxes always own a network namespace",
+    let wants_user_ns =
+        cfg.user_namespace_required || cfg.user_ns.is_some() || cfg.user_namespace.is_some();
+    if cfg.host_network && wants_user_ns {
+        // KEP-127: a pod user namespace requires pod-owned net/ipc/pid
+        // namespaces, so `hostNetwork` + `hostUsers: false` is invalid.
+        return Err(Error::new(
+            ErrorKind::Config,
+            format!(
+                "pod {}: hostNetwork cannot be combined with hostUsers: false",
+                cfg.pod_uid
+            ),
         ));
     }
     let user_ns = match (cfg.user_ns, cfg.user_namespace.as_ref()) {
@@ -937,6 +950,7 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
         namespace: cfg.namespace.clone(),
         hostname: cfg.hostname.clone(),
         share_pid: cfg.share_pid,
+        host_network: cfg.host_network,
         user_ns,
     })
 }
@@ -1438,6 +1452,32 @@ impl Inner {
         std::fs::read_to_string(self.sandbox_handler_path(uid)).ok()
     }
 
+    fn sandbox_host_network_path(&self, uid: &PodUid) -> PathBuf {
+        self.sandbox_meta_dir(uid).join("host-network")
+    }
+
+    /// Astra R1 BLOCKER #2: durably records that `uid`'s sandbox runs in the
+    /// host network namespace, **before** the sandbox is requested (a crash
+    /// in between never leaves a hostNetwork sandbox unrecorded). Lives with
+    /// the handler provenance and is removed with it.
+    fn write_sandbox_host_network(&self, uid: &PodUid) -> Result<()> {
+        let dir = self.sandbox_meta_dir(uid);
+        std::fs::create_dir_all(&dir).map_err(|e| rt_err("create sandbox metadata dir", &e))?;
+        std::fs::write(self.sandbox_host_network_path(uid), b"1\n")
+            .map_err(|e| rt_err("write sandbox host-network marker", &e))
+    }
+
+    /// Whether the host-network marker of `uid` exists (on-host state only:
+    /// answers with the runtime down). An unreadable marker is an error,
+    /// never a guess.
+    fn read_sandbox_host_network(&self, uid: &PodUid) -> Result<bool> {
+        match std::fs::symlink_metadata(self.sandbox_host_network_path(uid)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(rt_err("read sandbox host-network marker", &e)),
+        }
+    }
+
     /// Removes persisted handler metadata for `uid` (best-effort idempotent).
     fn remove_sandbox_handler(&self, uid: &PodUid) {
         drop(std::fs::remove_dir_all(self.sandbox_meta_dir(uid)));
@@ -1876,11 +1916,14 @@ impl Inner {
             .collect();
         let r = self.call(REQUEST_TIMEOUT, |c| c.remove_sandbox(uid));
         tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("remove sandbox", &e))?;
-        self.remove_sandbox_handler(uid);
         // Listed containers *and* every rootfs still tracked on disk for the
         // pod: a release that failed on an earlier attempt (when the runtime
         // record was already gone) is retried until it succeeds.
-        self.release_pod_rootfs(uid, &ids)
+        self.release_pod_rootfs(uid, &ids)?;
+        // Last: a retried teardown still finds the host-network marker
+        // (Astra R1 BLOCKER #2: never a CNI `DEL` on the retry).
+        self.remove_sandbox_handler(uid);
+        Ok(())
     }
 
     /// Releases (unmounts + deletes) the writable overlay rootfs — upper
@@ -2105,7 +2148,6 @@ impl Inner {
         if let Err(e) = self.release_pod_rootfs(uid, &[]) {
             first.get_or_insert(e);
         }
-        self.remove_sandbox_handler(uid);
         if let Some(root) = &self.cfg.pod_cgroup_root {
             // Relative to the PINNED root fd only: never the pathname.
             match pod_cgroup_name(uid) {
@@ -2130,7 +2172,14 @@ impl Inner {
                 }
             }
         }
-        first.map_or(Ok(()), Err)
+        if let Some(e) = first {
+            return Err(e);
+        }
+        // Last, and only once everything else is released: a retried offline
+        // teardown still finds the host-network marker (Astra R1 BLOCKER #2:
+        // never a CNI `DEL` on the retry).
+        self.remove_sandbox_handler(uid);
+        Ok(())
     }
 
     fn exec(&self, id: ContainerId, cmd: Vec<String>, timeout: Duration) -> Result<ExecResult> {
@@ -2439,6 +2488,9 @@ impl PodRuntime for RtPodRuntime {
         let handler = cfg.runtime_handler.clone();
         self.blocking(move |i| {
             let uid = spec.pod_uid.clone();
+            if spec.host_network {
+                i.write_sandbox_host_network(&uid)?;
+            }
             match i.call(REQUEST_TIMEOUT, |c| c.create_sandbox(spec)) {
                 Ok(()) => i.write_sandbox_handler(&uid, &handler),
                 // Do NOT overwrite provenance for an already-existing sandbox
@@ -2451,14 +2503,15 @@ impl PodRuntime for RtPodRuntime {
     }
 
     /// Pre-adoption isolation check: rejects unsupported runtime handlers,
-    /// `hostNetwork`, invalid pod UIDs, or any invalid pre-populated user
-    /// namespace mapping. A `hostUsers: false` pod whose mapping has not yet
-    /// been allocated by the kubelet is accepted here because `rustkube-rt`
-    /// supports user namespaces and [`Self::create_sandbox`] still requires a
-    /// valid mapping before launch.
+    /// `hostNetwork` + `hostUsers: false` (KEP-127), invalid pod UIDs, or any
+    /// invalid pre-populated user namespace mapping. A `hostUsers: false` pod
+    /// whose mapping has not yet been allocated by the kubelet is accepted
+    /// here because `rustkube-rt` supports user namespaces and
+    /// [`Self::create_sandbox`] still requires a valid mapping before launch.
     fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
         let mut check_cfg = cfg.clone();
-        if check_cfg.user_namespace_required
+        if !check_cfg.host_network
+            && check_cfg.user_namespace_required
             && check_cfg.user_ns.is_none()
             && check_cfg.user_namespace.is_none()
         {
@@ -2672,6 +2725,14 @@ impl PodRuntime for RtPodRuntime {
     async fn kill_pod_offline(&self, pod: &str, hold: TeardownHold) -> Result<()> {
         let uid = pod_uid(pod)?;
         self.blocking_held(hold, move |i| i.kill_pod_offline(&uid))
+            .await
+    }
+
+    /// The adapter's on-host host-network marker (written before the
+    /// sandbox was requested): never contacts `rustkube-rt`.
+    async fn sandbox_host_network(&self, pod: &str) -> Result<bool> {
+        let uid = pod_uid(pod)?;
+        self.blocking(move |i| i.read_sandbox_host_network(&uid))
             .await
     }
 
@@ -3026,14 +3087,26 @@ mod tests {
             ErrorKind::Invalid
         );
 
-        let sb = SandboxConfig {
+        // B4: `hostNetwork` is forwarded (never `Unsupported`) …
+        let mut sb = SandboxConfig {
             pod_uid: "uid-1".to_owned(),
+            hostname: "web-0".to_owned(),
             host_network: true,
             ..SandboxConfig::default()
         };
+        let spec = sandbox_spec(&sb).expect("hostNetwork sandbox");
+        assert!(spec.host_network && !spec.share_pid);
+        assert_eq!(spec.hostname, "web-0");
+        sb.host_network = false;
+        assert!(!sandbox_spec(&sb).expect("pod-network sandbox").host_network);
+        // … but never combined with `hostUsers: false` (KEP-127).
+        sb.host_network = true;
+        sb.user_namespace_required = true;
         assert_eq!(
-            sandbox_spec(&sb).expect_err("hostNetwork").kind(),
-            ErrorKind::Unsupported
+            sandbox_spec(&sb)
+                .expect_err("hostNetwork + hostUsers")
+                .kind(),
+            ErrorKind::Config
         );
         let sb = SandboxConfig {
             pod_uid: "bad/uid".to_owned(),
@@ -3948,6 +4021,41 @@ mod tests {
             ..cfg
         };
         assert!(sandbox_spec(&default_cfg).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Astra R1 BLOCKER #2: a hostNetwork sandbox request durably records
+    /// the host-network marker BEFORE contacting `rustkube-rt` (here: an
+    /// absent socket, the create fails), [`PodRuntime::sandbox_host_network`]
+    /// reads it with the runtime down, a regular sandbox has none, and the
+    /// offline release clears it.
+    #[tokio::test]
+    async fn host_network_marker_survives_a_dead_runtime_and_is_released() {
+        let dir = std::env::temp_dir().join(format!("rk-rt-hostnet-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            run_dir: dir.join("run"),
+            state_dir: dir.join("state"),
+            ..RtRuntimeConfig::default()
+        });
+        let cfg = |uid: &str, host_network: bool| SandboxConfig {
+            pod_uid: uid.to_owned(),
+            name: uid.to_owned(),
+            namespace: "default".to_owned(),
+            host_network,
+            ..SandboxConfig::default()
+        };
+        assert!(rt.create_sandbox(&cfg("pod-hn", true)).await.is_err());
+        assert!(rt.create_sandbox(&cfg("pod-cni", false)).await.is_err());
+        assert!(rt.sandbox_host_network("pod-hn").await.expect("read"));
+        assert!(!rt.sandbox_host_network("pod-cni").await.expect("read"));
+        assert!(!rt.sandbox_host_network("pod-none").await.expect("read"));
+        let hold: TeardownHold = Arc::new(());
+        rt.release_pod_offline("pod-hn", hold)
+            .await
+            .expect("release");
+        assert!(!rt.sandbox_host_network("pod-hn").await.expect("read"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -1172,6 +1172,19 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
+    fn sandbox_host_network(&self, pod_uid: &str) -> impl Future<Output = Result<bool>> + Send {
+        async move {
+            // Offline-safe like `kill_pod_offline`: only the recorded owner,
+            // else the default runtime's on-host state; never a probe.
+            match self.pod_backend(pod_uid) {
+                Some(Backend::Alternate(i)) => {
+                    Box::pin(self.alt(i)?.sandbox_host_network(pod_uid)).await
+                }
+                _ => Box::pin(self.default.sandbox_host_network(pod_uid)).await,
+            }
+        }
+    }
+
     fn sandbox_ips(
         &self,
         pod_uid: &str,

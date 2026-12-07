@@ -2775,6 +2775,16 @@ impl PodRuntime for FakeRuntime {
         ready(Ok(()))
     }
 
+    /// The recorded `hostNetwork` flag of a held sandbox — on-host state,
+    /// so it answers while the runtime is unhealthy too.
+    fn sandbox_host_network(&self, pod_uid: &str) -> impl Future<Output = Result<bool>> + Send {
+        let host_network = lock(&self.inner.state)
+            .sandboxes
+            .get(pod_uid)
+            .is_some_and(|(cfg, ..)| cfg.host_network);
+        ready(Ok(host_network))
+    }
+
     fn sandbox_ips(
         &self,
         pod_uid: &str,

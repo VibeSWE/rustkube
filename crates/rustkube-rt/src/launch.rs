@@ -66,6 +66,10 @@
 //! * `sandbox` — `unshare(NET|IPC|UTS)`, brings loopback `lo` UP via `NETLINK_ROUTE`,
 //!   `sethostname`, and bind-mounts `/proc/self/ns/{net,ipc,uts}` onto
 //!   `<dir>/{net,ipc,uts}` (`nsfs` pins: zero pause processes), then exits.
+//!   With `--host-network` (`spec.hostNetwork`) it never passes `CLONE_NEWNET`:
+//!   only `ipc`/`uts` are created and pinned (the UTS hostname is the node's),
+//!   and `container` mode with `--host-network` joins only those two pins, so
+//!   the payload stays in the host network namespace ([`pinned_namespaces`]).
 //!
 //! Rollback: any failure after the payload exists (`init` error, `pidfd_open`, the
 //! `Launched` send) `SIGKILL`s and reaps it, moves the launcher back to its original
@@ -189,6 +193,17 @@ pub const SANDBOX_NAMESPACES: [(&str, LinkNameSpaceType); 3] = [
     ("ipc", LinkNameSpaceType::InterProcessCommunication),
     ("uts", LinkNameSpaceType::HostNameAndNISDomainName),
 ];
+
+/// The namespaces a sandbox actually pins (and its containers join):
+/// [`SANDBOX_NAMESPACES`], minus `net` for a `hostNetwork` sandbox, which
+/// stays in the host network namespace. `ipc` / `uts` are always private.
+pub fn pinned_namespaces(
+    host_network: bool,
+) -> impl Iterator<Item = (&'static str, LinkNameSpaceType)> {
+    SANDBOX_NAMESPACES
+        .into_iter()
+        .filter(move |&(name, _)| !(host_network && name == "net"))
+}
 /// `Launched.aux` bit of an `exec` session (bit 0 is `tty`): every
 /// `PR_GET_DUMPABLE == 0` checkpoint passed — before `setns(pid)`, before `fork`, in
 /// the child after `fork`, after `setns(mnt)`, after `setgid`, after `setuid` and
@@ -211,6 +226,9 @@ pub struct LaunchSpec {
     pub isolation: Option<Isolation>,
     /// Sandbox dir holding pinned `net`/`ipc`/`uts` ns files.
     pub sandbox: Option<PathBuf>,
+    /// `hostNetwork` sandbox (`sandbox` / `container` modes): no `net`
+    /// namespace is created, pinned or joined ([`pinned_namespaces`]).
+    pub host_network: bool,
     /// cgroup leaf path.
     pub cgroup: Option<PathBuf>,
     /// Leaf limits.
@@ -439,6 +457,7 @@ impl LaunchSpec {
             }
             "--pid-target" => self.pid_target = true,
             "--seccomp-runtime-default" => self.seccomp_runtime_default = true,
+            "--host-network" => self.host_network = true,
             "--tty-size" => {
                 let v = it.next().ok_or_else(|| bad("--tty-size"))?;
                 self.tty_size = Some(parse_tty_size(&v).ok_or_else(|| bad("bad --tty-size"))?);
@@ -546,6 +565,7 @@ impl LaunchSpec {
             ("--tty", self.tty),
             ("--pid-target", self.pid_target),
             ("--seccomp-runtime-default", self.seccomp_runtime_default),
+            ("--host-network", self.host_network),
         ] {
             if on {
                 a.push(k.into());
@@ -611,16 +631,24 @@ impl LeafGuard {
     }
 }
 
-fn join_sandbox(dir: &Path) -> io::Result<u32> {
+/// Joins the sandbox's pinned namespaces ([`pinned_namespaces`]): a missing
+/// pin fails the launch (a non-`hostNetwork` container never silently runs
+/// in the host network namespace); a `hostNetwork` container skips `net`.
+fn join_sandbox(dir: &Path, host_network: bool) -> io::Result<u32> {
     let mut f = 0;
-    for (k, (name, ty)) in SANDBOX_NAMESPACES.iter().enumerate() {
+    for (name, ty) in pinned_namespaces(host_network) {
         let fd = rustix::fs::open(
             dir.join(name),
             rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )?;
-        rustix::thread::move_into_link_name_space(fd.as_fd(), Some(*ty))?;
-        f |= 1 << k;
+        rustix::thread::move_into_link_name_space(fd.as_fd(), Some(ty))?;
+        f |= match name {
+            "net" => applied::NET,
+            "ipc" => applied::IPC,
+            "uts" => applied::UTS,
+            _ => 0,
+        };
     }
     Ok(f)
 }
@@ -1432,7 +1460,7 @@ fn launch_payload(
     let mut pid_target_handoff: Option<(OwnedFd, OwnedFd)> = None;
     if full {
         if let Some(dir) = &spec.sandbox {
-            f |= join_sandbox(dir)?;
+            f |= join_sandbox(dir, spec.host_network)?;
         }
         if let Some((tpid, tpidfd)) = pid_target {
             // P0: NEVER enter the populated target PID namespace before spawning
@@ -2566,6 +2594,91 @@ pub fn check_root_nodev(f: rustix::fs::StatVfsMountFlags) -> io::Result<()> {
     }
 }
 
+/// Every capability up to `CAP_CHECKPOINT_RESTORE` (40): the full set
+/// `rustkube-kubelet-rt` grants a `privileged: true` container (its
+/// `CAP_ALL`). Only a container holding all of them is treated as
+/// privileged by [`proc_sys_read_only`].
+pub const PRIVILEGED_CAPS: u64 = (1 << 41) - 1;
+
+/// Astra R1 BLOCKER #1 (B4): `procMount: Default` hardening — whether the
+/// container's `/proc/sys` is bind-remounted read-only before the payload
+/// runs (upstream `defaultReadonlyPaths` / OCI `readonlyPaths` `/proc/sys`).
+///
+/// Every non-privileged container gets it; it is load-bearing for a
+/// `hostNetwork` container, whose `/proc/sys/net` is the **node's** network
+/// namespace: an euid-0 payload passes `net_ctl_permissions` even with no
+/// capabilities and could otherwise rewrite node-wide network sysctls. A
+/// privileged container (every capability, [`PRIVILEGED_CAPS`]) keeps a
+/// writable `/proc/sys` like upstream (`kube-proxy`, CNI daemons); `None`
+/// (capabilities left untouched) is hardened too (fail closed).
+#[must_use]
+pub const fn proc_sys_read_only(caps: Option<u64>) -> bool {
+    match caps {
+        Some(c) => c & PRIVILEGED_CAPS != PRIVILEGED_CAPS,
+        None => true,
+    }
+}
+
+/// `ST_RDONLY` check of the container's `/proc/sys` mount.
+///
+/// # Errors
+/// `/proc/sys` is writable.
+pub fn check_proc_sys_readonly(f: rustix::fs::StatVfsMountFlags) -> io::Result<()> {
+    if f.contains(rustix::fs::StatVfsMountFlags::RDONLY) {
+        Ok(())
+    } else {
+        Err(bad(
+            "container /proc/sys is not ST_RDONLY (a hostNetwork payload could \
+             rewrite node network sysctls)",
+        ))
+    }
+}
+
+/// Bind-mounts the `sys` directory of the freshly mounted container procfs
+/// `proc` onto itself and hardens that bind `MOUNT_ATTR_RDONLY` (keeping its
+/// inherited `nosuid,nodev,noexec`), then verifies `ST_RDONLY` on the new
+/// mount's own fd. Purely fd-based (`open_tree` + `mount_setattr` +
+/// `move_mount`) so it also works in no-rootfs `pid_target` mode where
+/// `/proc/self/fd/N` is `ENOENT`; `sys` is always opened beneath `proc` with
+/// `RESOLVE_NO_SYMLINKS` and must still be procfs.
+///
+/// # Errors
+/// Any open / mount step, or a `/proc/sys` that is still writable.
+pub fn make_proc_sys_readonly(proc: BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::mount::{MoveMountFlags, OpenTreeFlags};
+    let (sys, sys_id) = reopen_mounted(proc, "sys", PROC_SUPER_MAGIC)?;
+    let tree = step(
+        "clone /proc/sys",
+        rustix::mount::open_tree(
+            sys.as_fd(),
+            "",
+            OpenTreeFlags::AT_EMPTY_PATH
+                | OpenTreeFlags::OPEN_TREE_CLONE
+                | OpenTreeFlags::OPEN_TREE_CLOEXEC,
+        ),
+    )?;
+    step(
+        "remount /proc/sys read-only",
+        sys::mount_setattr_attrs(tree.as_fd(), sys::MOUNT_ATTR_RDONLY, 0, false),
+    )?;
+    step(
+        "bind /proc/sys",
+        rustix::mount::move_mount(
+            tree.as_fd(),
+            "",
+            sys.as_fd(),
+            "",
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+        ),
+    )?;
+    drop((tree, sys));
+    let (sys, bind_id) = reopen_mounted(proc, "sys", PROC_SUPER_MAGIC)?;
+    if bind_id == sys_id {
+        return Err(bad("/proc/sys bind mount did not take effect"));
+    }
+    check_proc_sys_readonly(rustix::fs::fstatvfs(&sys)?.f_flag)
+}
+
 /// `statfs(2)` + mount-id check of the container's `/proc` (P1-1).
 ///
 /// # Errors
@@ -2725,10 +2838,14 @@ fn setup_rootfs(
             ),
         )?;
     }
-    let (_, proc_mount_id) = step(
+    let (proc_fd, proc_mount_id) = step(
         "verify /proc",
         reopen_mounted(rootfd.as_fd(), "proc", PROC_SUPER_MAGIC),
     )?;
+    if proc_sys_read_only(spec.caps) {
+        make_proc_sys_readonly(proc_fd.as_fd())?;
+    }
+    drop(proc_fd);
     setup_dev(rootfd.as_fd(), spec.userns)?;
     if let Some(sys) = step(
         "pin /sys",
@@ -2899,6 +3016,13 @@ fn build_mounts(
         }
         None => {
             mount_host_proc(proc_tree)?;
+            if proc_sys_read_only(spec.caps) {
+                let proc = step(
+                    "open /proc",
+                    rustix::fs::open("/proc", PIN_DIR, Mode::empty()),
+                )?;
+                make_proc_sys_readonly(proc.as_fd())?;
+            }
             None
         }
     };
@@ -2911,6 +3035,12 @@ fn build_mounts(
     let proc_type = rustix::fs::fstatfs(&proc)?.f_type as i64;
     let proc_id = rk_mount::mount_id(&proc).map_err(rk_err("mount id"))?;
     check_container_proc(proc_type, proc_id, setup.as_ref().map(|s| s.proc_mount_id))?;
+    if proc_sys_read_only(spec.caps) {
+        // Astra R1 BLOCKER #1: re-verified on the container's own `/proc`.
+        let sys = rk_mount::open_beneath_no_symlinks(&proc, "sys", PIN_DIR)
+            .map_err(rk_err("open container /proc/sys"))?;
+        check_proc_sys_readonly(rustix::fs::fstatvfs(&sys)?.f_flag)?;
+    }
     let Some(setup) = setup else {
         return Ok(());
     };
@@ -4295,6 +4425,12 @@ fn set_loopback_up() -> io::Result<()> {
 /// dialing its own `:8080`); it is brought UP here, before the namespace is
 /// pinned, so no container ever joins a sandbox without a working loopback.
 ///
+/// `host_network` (`spec.hostNetwork`): no `CLONE_NEWNET` and no `net` pin —
+/// the pod uses the host network namespace (and its already-UP `lo`). `ipc`
+/// and `uts` stay private; the UTS hostname is the node's own (upstream
+/// hostNetwork pods see the node hostname), set inside the private UTS
+/// namespace so no container can rename the host.
+///
 /// # Errors
 /// Any failure (partial pins are undone).
 pub fn run_sandbox(
@@ -4302,7 +4438,11 @@ pub fn run_sandbox(
     hostname: &str,
     iso: Isolation,
     userns: Option<crate::api::UserNsMapping>,
+    host_network: bool,
 ) -> io::Result<()> {
+    if host_network && userns.is_some() {
+        return Err(bad("hostNetwork cannot be combined with a user namespace"));
+    }
     if iso == Isolation::None {
         if userns.is_some() {
             return Err(bad("user namespaces require --isolation full"));
@@ -4312,10 +4452,18 @@ pub fn run_sandbox(
     if let Some(m) = userns {
         return run_sandbox_with_userns(dir, hostname, m);
     }
-    sys::unshare_namespaces(UnshareFlags::NEWNET | UnshareFlags::NEWIPC | UnshareFlags::NEWUTS)?;
-    step("bring loopback lo UP", set_loopback_up())?;
-    rustix::system::sethostname(hostname.as_bytes())?;
-    for (name, _) in SANDBOX_NAMESPACES {
+    if host_network {
+        let node = rustix::system::uname().nodename().to_bytes().to_vec();
+        sys::unshare_namespaces(UnshareFlags::NEWIPC | UnshareFlags::NEWUTS)?;
+        rustix::system::sethostname(&node)?;
+    } else {
+        sys::unshare_namespaces(
+            UnshareFlags::NEWNET | UnshareFlags::NEWIPC | UnshareFlags::NEWUTS,
+        )?;
+        step("bring loopback lo UP", set_loopback_up())?;
+        rustix::system::sethostname(hostname.as_bytes())?;
+    }
+    for (name, _) in pinned_namespaces(host_network) {
         let target = dir.join(name);
         let res = std::fs::OpenOptions::new()
             .create_new(true)
@@ -4485,6 +4633,8 @@ fn run_sandbox_userns_child(sock: BorrowedFd<'_>, hostname: &str) -> io::Result<
 }
 
 /// Unmounts and removes the sandbox's ns pins (idempotent); returns pins removed.
+/// A `hostNetwork` sandbox has no `net` pin: that entry is an `ENOENT` no-op
+/// (never the host's network namespace — only `<dir>/net` is ever touched).
 pub fn unpin_sandbox(dir: &Path) -> usize {
     let mut n = 0;
     for name in ["net", "ipc", "uts", crate::userns::USERNS_PIN_NAME] {
@@ -4545,6 +4695,7 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
                 spec.hostname.as_deref().unwrap_or("pod"),
                 spec.iso(),
                 spec.userns,
+                spec.host_network,
             ),
             None => Err(bad("sandbox needs --sandbox DIR")),
         },
@@ -5306,6 +5457,14 @@ mod tests {
         assert!(LaunchSpec::parse(os(&["--bogus"])).is_err());
         assert!(LaunchSpec::parse(os(&["--caps", "zz"])).is_err());
         assert!(LaunchSpec::parse(os(&["--volume-root-ident", "1"])).is_err());
+        // B4: `--host-network` round-trips and drops only the `net` pin.
+        let hn = LaunchSpec::parse(os(&["--sandbox", "/run/sb/p", "--host-network", "--", "x"]))
+            .unwrap();
+        assert!(hn.host_network);
+        assert_eq!(LaunchSpec::parse(hn.to_args()).unwrap(), hn);
+        let names = |h| pinned_namespaces(h).map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(names(false), ["net", "ipc", "uts"]);
+        assert_eq!(names(true), ["ipc", "uts"]);
         assert!(LaunchSpec::parse(os(&["--volume-root-ident", "a:b"])).is_err());
         // The initial exec pty size round-trips; zero / malformed sizes are refused.
         let t =
@@ -5524,11 +5683,32 @@ mod tests {
     /// user + mount namespace.
     fn sandbox_loopback_inner() {
         let dir = scratch("sandbox-lo");
-        run_sandbox(&dir, "lo-host", Isolation::Full, None).unwrap();
+        run_sandbox(&dir, "lo-host", Isolation::Full, None, false).unwrap();
         // This thread now lives in the sandbox's net/ipc/uts namespaces.
         assert_eq!(rustix::system::uname().nodename().to_bytes(), b"lo-host");
         loopback_roundtrip().expect("loopback must work in the sandbox netns");
         assert_eq!(unpin_sandbox(&dir), SANDBOX_NAMESPACES.len());
+
+        // B4 `hostNetwork`: no new netns (the caller's stays, `lo` already
+        // UP), no `net` pin; ipc/uts are fresh and keep the caller's hostname.
+        let hn = scratch("sandbox-hostnet");
+        let net_before = std::fs::read_link("/proc/thread-self/ns/net").unwrap();
+        let ipc_before = std::fs::read_link("/proc/thread-self/ns/ipc").unwrap();
+        run_sandbox(&hn, "ignored-pod-name", Isolation::Full, None, true).unwrap();
+        assert_eq!(
+            std::fs::read_link("/proc/thread-self/ns/net").unwrap(),
+            net_before
+        );
+        assert_ne!(
+            std::fs::read_link("/proc/thread-self/ns/ipc").unwrap(),
+            ipc_before
+        );
+        assert_eq!(rustix::system::uname().nodename().to_bytes(), b"lo-host");
+        assert!(!hn.join("net").exists(), "hostNetwork pins no netns");
+        assert!(hn.join("ipc").exists() && hn.join("uts").exists());
+        loopback_roundtrip().expect("host-network sandbox keeps a working lo");
+        assert_eq!(unpin_sandbox(&hn), 2, "only ipc/uts were pinned");
+        let _ = std::fs::remove_dir_all(&hn);
 
         // Control: a bare `unshare(CLONE_NEWNET)` leaves `lo` DOWN, which the
         // probe detects, and `set_loopback_up` alone repairs it.
@@ -5588,6 +5768,115 @@ mod tests {
         eprintln!("run_sandbox_brings_loopback_up: verified in a fresh user+net namespace");
     }
 
+    /// Astra R1 BLOCKER #1 policy: every non-privileged container — the
+    /// default `hostNetwork` container included — gets a read-only
+    /// `/proc/sys`; only the full privileged capability set keeps it writable.
+    #[test]
+    fn proc_sys_read_only_unless_privileged() {
+        use rustix::fs::StatVfsMountFlags as F;
+        let host_net = LaunchSpec {
+            host_network: true,
+            caps: Some(0),
+            ..LaunchSpec::default()
+        };
+        assert!(proc_sys_read_only(host_net.caps));
+        assert!(proc_sys_read_only(None));
+        assert!(proc_sys_read_only(Some(1 << 12)), "CAP_NET_ADMIN alone");
+        assert!(proc_sys_read_only(Some(1 << 21)), "CAP_SYS_ADMIN alone");
+        assert!(proc_sys_read_only(Some(PRIVILEGED_CAPS & !(1 << 40))));
+        assert!(!proc_sys_read_only(Some(PRIVILEGED_CAPS)));
+        assert!(!proc_sys_read_only(Some(u64::MAX)));
+        assert!(check_proc_sys_readonly(F::NOSUID | F::NODEV).is_err());
+        assert!(check_proc_sys_readonly(F::RDONLY | F::NOSUID).is_ok());
+    }
+
+    /// Inner body of [`host_network_proc_sys_net_is_read_only`]: runs as
+    /// root of fresh user + mount + pid + **net** namespaces, i.e. exactly a
+    /// euid-0 payload whose `/proc/sys/net` is its (here: throwaway)
+    /// network namespace — what a `hostNetwork` container sees of the node.
+    fn proc_sys_readonly_inner() {
+        let dir = scratch("proc-sys-ro");
+        rustix::mount::mount(
+            "proc",
+            &dir,
+            "proc",
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            None,
+        )
+        .unwrap();
+        let knob = dir.join("sys/net/ipv4/ip_forward");
+        let v = std::fs::read(&knob).unwrap();
+        // Control: without the hardening euid 0 rewrites the net sysctl.
+        std::fs::write(&knob, &v).expect("default procfs /proc/sys/net is writable");
+        let proc = rustix::fs::open(&dir, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        make_proc_sys_readonly(proc.as_fd()).unwrap();
+        let e = std::fs::write(&knob, &v).expect_err("/proc/sys/net must be read-only");
+        assert_eq!(
+            e.raw_os_error(),
+            Some(rustix::io::Errno::ROFS.raw_os_error()),
+            "{e}"
+        );
+        let sys = rk_mount::open_beneath_no_symlinks(&proc, "sys", PIN_DIR).unwrap();
+        check_proc_sys_readonly(rustix::fs::fstatvfs(&sys).unwrap().f_flag).unwrap();
+        assert_eq!(std::fs::read(&knob).unwrap(), v, "still readable");
+        assert!(dir.join("self/status").exists(), "rest of /proc unaffected");
+        drop((sys, proc));
+        rustix::mount::unmount(&dir, UnmountFlags::DETACH).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra R1 BLOCKER #1 (real kernel): [`make_proc_sys_readonly`] — what
+    /// the launcher applies to every non-privileged container's fresh
+    /// procfs — turns a writable `/proc/sys/net` knob into `EROFS`. Needs
+    /// `CAP_SYS_ADMIN`, so the test re-executes itself under `unshare
+    /// -Urmnpf` and self-skips where that (or a fresh procfs) is not
+    /// permitted.
+    #[test]
+    fn host_network_proc_sys_net_is_read_only() {
+        use std::process::{Command, Stdio};
+        const INNER: &str = "RK_RT_TEST_PROC_SYS_RO_INNER";
+        const NAME: &str = "launch::tests::host_network_proc_sys_net_is_read_only";
+        if std::env::var_os(INNER).is_some() {
+            proc_sys_readonly_inner();
+            return;
+        }
+        let userns = Command::new("unshare")
+            .args(["-Urmnpf", "--mount-proc", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !userns.is_ok_and(|s| s.success()) {
+            assert!(
+                std::env::var_os("RK_REQUIRE_USERNS").is_none(),
+                "RK_REQUIRE_USERNS is set but `unshare -Urmnpf --mount-proc` is not permitted"
+            );
+            eprintln!(
+                "SKIP host_network_proc_sys_net_is_read_only: \
+                 `unshare -Urmnpf --mount-proc` is not permitted here"
+            );
+            return;
+        }
+        let out = Command::new("unshare")
+            .args(["-Urmnpf", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(INNER, "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "inner run failed ({}):\n{text}",
+            out.status
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -5597,6 +5886,7 @@ mod tests {
             mem in any::<u64>(), pids in any::<u32>(), uid in proptest::option::of(any::<u32>()),
             caps in proptest::option::of(any::<u64>()), env in proptest::collection::vec("[A-Z]{1,3}=[ -~]{0,6}", 0..3),
             argv in proptest::collection::vec("[ -~]{0,6}", 1..3), ro in any::<bool>(), tty in any::<bool>(),
+            host_network in any::<bool>(),
         ) {
             let s = LaunchSpec {
                 id: ContainerId::new("c1"),
@@ -5609,6 +5899,7 @@ mod tests {
                 argv: argv.into_iter().map(OsString::from).collect(),
                 readonly_rootfs: ro,
                 tty,
+                host_network,
                 ..LaunchSpec::default()
             };
             prop_assert_eq!(LaunchSpec::parse(s.to_args()).unwrap(), s);

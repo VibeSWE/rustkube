@@ -4,8 +4,9 @@
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
+use rk_kubelet::runtime::{PodRuntime, SandboxConfig};
 
-use crate::harness::{HOST_IP, Harness, container, pod, wait_until};
+use crate::harness::{HOST_IP, Harness, config, container, pod, wait_until};
 
 #[tokio::test(start_paused = true)]
 async fn host_network_pods_skip_cni_and_use_the_host_ip() {
@@ -32,6 +33,66 @@ async fn host_network_pods_skip_cni_and_use_the_host_ip() {
     .await;
     assert!(
         !h.net.teardowns().contains(&created.metadata.uid),
+        "no CNI DEL for hostNetwork"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// B4 (cutover blocker): the `hostNetwork` flag reaches the runtime's
+/// sandbox request (so `rustkube-rt` creates no netns), the pod never touches
+/// CNI (`ADD` / `CHECK`-style status / `DEL`), and every node InternalIP is
+/// reported as `podIP` / `podIPs` (upstream: dual-stack host IPs, in order)
+/// — also after a kubelet restart adopts the running sandbox.
+#[tokio::test(start_paused = true)]
+async fn host_network_sandbox_request_and_dual_stack_host_ips_survive_restart() {
+    const HOST_IP6: &str = "fd00::10";
+    let mut cfg = config();
+    cfg.internal_ips = vec![HOST_IP.to_owned(), HOST_IP6.to_owned()];
+    let mut h = Harness::start_with(cfg).await;
+    let mut p = pod("hostnet-ds", vec![container("app")]);
+    p.spec.host_network = true;
+    p.spec.dns_policy = "ClusterFirstWithHostNet".to_owned();
+    let uid = h.create_pod(&p).metadata.uid;
+    let host_ips =
+        |p: &v1::Pod| -> Vec<String> { p.status.pod_ips.iter().map(|ip| ip.ip.clone()).collect() };
+    wait_until("running", Duration::from_secs(10), || {
+        h.pod("hostnet-ds")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let req = h.rt.sandbox_request(&uid).expect("sandbox requested");
+    assert!(req.host_network, "hostNetwork reaches the runtime: {req:?}");
+    assert!(h.rt.sandbox_config(&uid).is_some_and(|c| c.host_network));
+    let got = h.pod("hostnet-ds").expect("pod");
+    assert_eq!(got.status.pod_ip, HOST_IP);
+    assert_eq!(host_ips(&got), [HOST_IP, HOST_IP6]);
+    assert_eq!(got.status.host_ip, HOST_IP);
+    assert!(h.net.setups().is_empty(), "no CNI ADD for hostNetwork");
+    assert!(!h.net.attached().contains(&uid), "no CNI attachment");
+
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let got = h.pod("hostnet-ds").expect("pod");
+    assert_eq!(got.status.phase, "Running");
+    assert_eq!(got.status.pod_ip, HOST_IP, "adopted: still the node IP");
+    assert_eq!(host_ips(&got), [HOST_IP, HOST_IP6]);
+    assert!(h.net.setups().is_empty(), "no CNI ADD after a restart");
+    assert_eq!(h.rt.sandbox_uids(), std::slice::from_ref(&uid));
+    assert_eq!(
+        h.ops_matching("start app#").len(),
+        1,
+        "sandbox + container adopted, not recreated"
+    );
+
+    h.api
+        .delete::<v1::Pod>("default", "hostnet-ds", Some(1))
+        .expect("delete");
+    wait_until("deleted", Duration::from_secs(10), || {
+        h.pod("hostnet-ds").is_none()
+    })
+    .await;
+    assert!(
+        !h.net.teardowns().contains(&uid),
         "no CNI DEL for hostNetwork"
     );
     h.kubelet.shutdown().await;
@@ -111,4 +172,96 @@ async fn sandbox_and_volume_failures_are_retried() {
         "injected sandbox creation failure"
     ));
     h.kubelet.shutdown().await;
+}
+
+/// Astra R1 BLOCKER #2 (a) + (c): the orphan sweep (no Pod object to
+/// consult) releases an API-less **hostNetwork** sandbox with ZERO CNI
+/// `DEL` calls — a `DEL` without an attachment record would run the node's
+/// default plugin chain — while a regular orphan sandbox next to it still
+/// gets its `DEL`.
+#[tokio::test(start_paused = true)]
+async fn orphan_host_network_sandbox_cleanup_never_calls_cni_del() {
+    let h = Harness::start().await;
+    for (uid, host_network) in [("orphan-hn", true), ("orphan-cni", false)] {
+        h.rt.create_sandbox(&SandboxConfig {
+            pod_uid: uid.to_owned(),
+            name: uid.to_owned(),
+            namespace: "default".to_owned(),
+            host_network,
+            ..SandboxConfig::default()
+        })
+        .await
+        .expect("sandbox");
+    }
+    assert_eq!(h.kubelet.recover_existing_pods().await.expect("sweep"), 2);
+    let dels = h.net.teardowns();
+    assert!(
+        !dels.iter().any(|u| u == "orphan-hn"),
+        "no CNI DEL for a hostNetwork orphan: {dels:?}"
+    );
+    assert!(
+        dels.iter().any(|u| u == "orphan-cni"),
+        "a regular orphan still gets its CNI DEL: {dels:?}"
+    );
+    assert!(h.rt.sandbox_uids().is_empty(), "both sandboxes released");
+    h.kubelet.shutdown().await;
+}
+
+/// Runs a hostNetwork and a regular pod, stops the kubelet, then runs the
+/// owned-runtime shutdown teardown — with the runtime alive or (offline
+/// path) dead — and returns `(hostNetwork uid, regular uid, DEL calls)`.
+async fn shutdown_teardown_dels(dead_runtime: bool) -> (String, String, Vec<String>) {
+    let h = Harness::start().await;
+    let mut hn = pod("hostnet", vec![container("app")]);
+    hn.spec.host_network = true;
+    let hn_uid = h.create_pod(&hn).metadata.uid;
+    let cni_uid = h
+        .create_pod(&pod("cni", vec![container("app")]))
+        .metadata
+        .uid;
+    let running = |name: &str| h.pod(name).is_some_and(|p| p.status.phase == "Running");
+    wait_until("both running", Duration::from_secs(10), || {
+        running("hostnet") && running("cni")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    assert!(h.net.attached().contains(&cni_uid));
+    if dead_runtime {
+        h.rt.set_healthy(false);
+    }
+    let released = h
+        .kubelet
+        .teardown_all_pods_for_shutdown()
+        .await
+        .expect("shutdown teardown");
+    assert_eq!(released, 2);
+    assert!(h.rt.sandbox_uids().is_empty(), "both sandboxes released");
+    if dead_runtime {
+        let ops = h.rt.op_names();
+        assert!(
+            ops.contains(&format!("release_pod_offline {hn_uid}")),
+            "offline path: {ops:?}"
+        );
+    }
+    (hn_uid, cni_uid, h.net.teardowns())
+}
+
+/// Astra R1 BLOCKER #2 (b) + (c), runtime alive: the owned-runtime shutdown
+/// teardown never calls CNI `DEL` for a hostNetwork sandbox, but still does
+/// for a regular one.
+#[tokio::test(start_paused = true)]
+async fn shutdown_teardown_skips_cni_del_for_host_network_pods() {
+    let (hn, cni, dels) = shutdown_teardown_dels(false).await;
+    assert!(!dels.contains(&hn), "no CNI DEL for hostNetwork: {dels:?}");
+    assert!(dels.contains(&cni), "regular pod still DELs: {dels:?}");
+}
+
+/// Astra R1 BLOCKER #2 (b) + (c), runtime dead: the OFFLINE shutdown
+/// teardown keeps the sandbox's network mode (on-host record, no runtime
+/// call) and skips CNI `DEL` for the hostNetwork pod only.
+#[tokio::test(start_paused = true)]
+async fn offline_shutdown_teardown_skips_cni_del_for_host_network_pods() {
+    let (hn, cni, dels) = shutdown_teardown_dels(true).await;
+    assert!(!dels.contains(&hn), "no CNI DEL for hostNetwork: {dels:?}");
+    assert!(dels.contains(&cni), "regular pod still DELs: {dels:?}");
 }

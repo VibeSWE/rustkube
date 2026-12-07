@@ -366,6 +366,7 @@ pub fn launch_spec(
         stdin: spec.stdin,
         tty: spec.tty,
         tty_size: None,
+        host_network: false,
         hostname: None,
         argv: spec.argv.iter().map(OsString::from).collect(),
         userns: None,
@@ -1370,6 +1371,16 @@ impl Rt {
         }
         let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf.clone(), sandbox);
         ls.userns = sb_user_ns.filter(|_| self.cfg.isolation == Isolation::Full);
+        // `hostNetwork` comes from the journaled sandbox record (also for
+        // launches pending across an rt restart): such a sandbox has no `net`
+        // pin, so the container stays in the host network namespace.
+        ls.host_network = ls.sandbox.is_some()
+            && self
+                .journal
+                .state()
+                .sandboxes
+                .get(&pod)
+                .is_some_and(|sb| sb.spec.host_network);
         // The launcher re-opens every mount source beneath this root (pinned fd,
         // `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) at every launch, including
         // launches still pending after an rt restart.
@@ -1910,6 +1921,7 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                host_network: false,
                 user_ns: None,
             })),
             EventKind::ContainerCreated(Box::new(spec)),
@@ -2135,6 +2147,7 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                host_network: false,
                 user_ns: None,
             })),
             EventKind::ContainerCreated(Box::new(full.clone())),
@@ -2207,6 +2220,7 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                host_network: false,
                 user_ns: None,
             },
         )))

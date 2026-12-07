@@ -1472,6 +1472,7 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                host_network: false,
                 user_ns: None,
             },
             stopped: false,
@@ -1809,6 +1810,7 @@ mod tests {
             namespace: "ns".into(),
             hostname: "h".into(),
             share_pid: false,
+            host_network: false,
             user_ns: None,
         };
         j.append(EventKind::SandboxCreated(Box::new(sb)), 0)

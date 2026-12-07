@@ -112,9 +112,27 @@ pub struct SandboxSpec {
     /// `spec.shareProcessNamespace`: needs a resident pid-namespace reaper (pause);
     /// rejected with [`ErrorCode::Unsupported`] by this build.
     pub share_pid: bool,
+    /// `spec.hostNetwork`: the sandbox creates **no** network namespace —
+    /// its containers stay in the host network namespace (no `net` pin is
+    /// created, joined or unpinned). IPC / UTS stay private to the sandbox
+    /// (the UTS hostname is the node's, like upstream), and every container
+    /// still gets its own pid / mount / cgroup namespaces.
+    ///
+    /// Wire: bit 1 of the flags byte that used to be the bare `share_pid`
+    /// bool ([`SANDBOX_FLAG_HOST_NETWORK`]), so an older `rustkube-rt`
+    /// rejects a host-network request as malformed (fail closed) instead of
+    /// silently creating a pod network namespace, and every pre-existing
+    /// journal record decodes unchanged (`host_network: false`).
+    pub host_network: bool,
     /// `spec.hostUsers: false`: per-pod user namespace ID range (`None` = host userns).
     pub user_ns: Option<UserNsMapping>,
 }
+
+/// [`SandboxSpec`] flags byte: `spec.shareProcessNamespace`.
+pub const SANDBOX_FLAG_SHARE_PID: u8 = 1 << 0;
+/// [`SandboxSpec`] flags byte: `spec.hostNetwork`.
+pub const SANDBOX_FLAG_HOST_NETWORK: u8 = 1 << 1;
+const SANDBOX_FLAG_MASK: u8 = SANDBOX_FLAG_SHARE_PID | SANDBOX_FLAG_HOST_NETWORK;
 
 /// Bind mount applied inside a container's mount namespace before `pivot_root`.
 ///
@@ -784,7 +802,14 @@ fn enc_sandbox_spec_base(w: &mut Writer<'_>, s: &SandboxSpec) {
     w.str(&s.name);
     w.str(&s.namespace);
     w.str(&s.hostname);
-    w.bool(s.share_pid);
+    let mut flags = 0u8;
+    if s.share_pid {
+        flags |= SANDBOX_FLAG_SHARE_PID;
+    }
+    if s.host_network {
+        flags |= SANDBOX_FLAG_HOST_NETWORK;
+    }
+    w.u8(flags);
 }
 
 /// Optional trailing extension tag for `ContainerSpec::cpu_shares`.
@@ -1556,12 +1581,22 @@ fn dec_user_ns(r: &mut Reader<'_>) -> Result<UserNsMapping, DecodeError> {
 }
 
 fn dec_sandbox_spec_base(r: &mut Reader<'_>) -> Result<SandboxSpec, DecodeError> {
+    let pod_uid = dec_pod(r)?;
+    let name = r.string()?;
+    let namespace = r.string()?;
+    let hostname = r.string()?;
+    // Formerly a bare `share_pid` bool (0/1): those bytes decode unchanged.
+    let flags = r.u8()?;
+    if flags & !SANDBOX_FLAG_MASK != 0 {
+        return Err(DecodeError("sandbox flags"));
+    }
     Ok(SandboxSpec {
-        pod_uid: dec_pod(r)?,
-        name: r.string()?,
-        namespace: r.string()?,
-        hostname: r.string()?,
-        share_pid: r.bool()?,
+        pod_uid,
+        name,
+        namespace,
+        hostname,
+        share_pid: flags & SANDBOX_FLAG_SHARE_PID != 0,
+        host_network: flags & SANDBOX_FLAG_HOST_NETWORK != 0,
         user_ns: None,
     })
 }
@@ -2226,15 +2261,17 @@ pub(crate) mod strategies {
                 pod(),
                 ".{0,8}",
                 any::<bool>(),
+                any::<bool>(),
                 proptest::option::of((any::<u32>(), any::<u32>()))
             )
-                .prop_map(|(p, h, s, u)| EventKind::SandboxCreated(Box::new(
+                .prop_map(|(p, h, s, hn, u)| EventKind::SandboxCreated(Box::new(
                     SandboxSpec {
                         pod_uid: p,
                         name: "n".into(),
                         namespace: "ns".into(),
                         hostname: h,
                         share_pid: s,
+                        host_network: hn,
                         user_ns: u.map(|(host_start, length)| UserNsMapping { host_start, length }),
                     }
                 ))),
@@ -2559,6 +2596,57 @@ mod tests {
         decode_frame(&buf).unwrap()
     }
 
+    /// B4: `host_network` rides bit 1 of the former `share_pid` bool byte:
+    /// legacy `0`/`1` bytes decode unchanged, both flags round-trip, and an
+    /// unknown bit is rejected (never guessed).
+    #[test]
+    fn sandbox_spec_flags_byte_is_backward_compatible() {
+        let spec = |share_pid, host_network| SandboxSpec {
+            pod_uid: PodUid::new("pod-1").unwrap(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid,
+            host_network,
+            user_ns: None,
+        };
+        let enc = |s: &SandboxSpec| {
+            let mut b = Vec::new();
+            enc_sandbox_spec_base(&mut Writer::new(&mut b), s);
+            b
+        };
+        for share_pid in [false, true] {
+            let mut legacy = Vec::new();
+            {
+                let mut w = Writer::new(&mut legacy);
+                enc_pod(&mut w, &PodUid::new("pod-1").unwrap());
+                w.str("n");
+                w.str("ns");
+                w.str("h");
+                w.bool(share_pid);
+            }
+            assert_eq!(enc(&spec(share_pid, false)), legacy);
+            assert_eq!(
+                dec_sandbox_spec_base(&mut Reader::new(&legacy)).unwrap(),
+                spec(share_pid, false)
+            );
+            for host_network in [false, true] {
+                let s = spec(share_pid, host_network);
+                assert_eq!(dec_sandbox_spec_base(&mut Reader::new(&enc(&s))).unwrap(), s);
+            }
+        }
+        let mut bad = enc(&spec(true, true));
+        if let Some(last) = bad.last_mut() {
+            *last |= 1 << 2;
+        }
+        assert!(dec_sandbox_spec_base(&mut Reader::new(&bad)).is_err());
+        let f = Frame::Request {
+            req_id: 3,
+            req: Request::CreateSandbox(Box::new(spec(false, true))),
+        };
+        assert_eq!(rt(&f), f);
+    }
+
     #[test]
     fn pre_mount_create_request_decodes_with_empty_mounts() {
         use super::pre_mount_fixtures as fx;
@@ -2731,6 +2819,7 @@ mod tests {
                 namespace: "default".into(),
                 hostname: "web".into(),
                 share_pid: false,
+                host_network: false,
                 user_ns: None,
             },
             state: SandboxState::Ready,
@@ -2908,6 +2997,7 @@ mod tests {
             namespace: "ns".into(),
             hostname: "h".into(),
             share_pid: false,
+            host_network: false,
             user_ns: Some(m),
         };
         let req = Frame::Request {
@@ -3060,6 +3150,7 @@ mod tests {
             namespace: "default".into(),
             hostname: "web-host".into(),
             share_pid: true,
+            host_network: false,
             user_ns: None,
         };
         let sb_status = SandboxStatus {
