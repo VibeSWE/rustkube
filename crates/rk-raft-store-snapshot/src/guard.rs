@@ -138,4 +138,7 @@ impl CheckpointStore for GuardedCheckpoints {
     fn sync(&mut self) -> io::Result<()> {
         self.inner.sync()
     }
+    fn sweep_tmp(&mut self) -> io::Result<()> {
+        self.inner.sweep_tmp()
+    }
 }

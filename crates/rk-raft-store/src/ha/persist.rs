@@ -421,6 +421,45 @@ fn decode_mark(buf: &[u8]) -> core::result::Result<(u64, u64), CodecError> {
     Ok(v)
 }
 
+fn is_unsupported_ha_entry(raw: &[u8], e: CodecError) -> bool {
+    if raw.starts_with(b"RC") {
+        matches!(e, CodecError::BadVersion(v) if v > 2) || matches!(e, CodecError::BadTag(_))
+    } else {
+        e.is_unsupported_format()
+    }
+}
+
+/// Maps an HA WAL entry decode error: CRC-valid future format versions / unknown tags
+/// refuse with [`ErrorKind::UnsupportedFormat`], while genuinely corrupt bytes and legacy
+/// pre-release `"RC"` versions (`< 2`) stay [`ErrorKind::EntryCorrupt`].
+#[cold]
+#[inline(never)]
+fn decode_ha_entry_err(raw: &[u8], e: CodecError) -> Error {
+    if is_unsupported_ha_entry(raw, e) {
+        codec_err(
+            ErrorKind::UnsupportedFormat,
+            "HA log entry was written in another on-disk format (a newer RustKube); \
+             refusing to start (nothing modified): run the newer binary again",
+            e,
+        )
+    } else {
+        codec_err(ErrorKind::EntryCorrupt, "decode HA WAL record", e)
+    }
+}
+
+/// Pre-scrub format check run under the store lock before `rk-wal` prepares or scrubs
+/// any slot: surfaces CRC-valid future `RE`/`RC` entries as
+/// [`ErrorKind::UnsupportedFormat`] with zero writes.
+fn check_ha_entry_format(rec: RecordRef<'_>) -> Result<()> {
+    if rec.kind != WalRecordKind::Entry {
+        return Ok(());
+    }
+    match HaEntry::check_format(rec.data) {
+        Err(e) if is_unsupported_ha_entry(rec.data, e) => Err(decode_ha_entry_err(rec.data, e)),
+        Ok(()) | Err(_) => Ok(()),
+    }
+}
+
 struct ReplayState {
     log: RaftLog,
     hs: HardState,
@@ -503,7 +542,8 @@ impl ReplayState {
                 self.overwrite_span(rec.index, self.base.0);
             }
             WalRecordKind::Entry => {
-                let e = HaEntry::from_raw(Bytes::copy_from_slice(rec.data)).map_err(corrupt)?;
+                let e = HaEntry::from_raw(Bytes::copy_from_slice(rec.data))
+                    .map_err(|err| decode_ha_entry_err(rec.data, err))?;
                 if e.raw.get(..2) == Some(b"RC".as_slice()) {
                     self.saw_ha_only = true;
                 }
@@ -658,7 +698,9 @@ impl<S: BlockStore> WalWriter<S> {
                         }
                     },
                     WalRecordKind::Entry => {
-                        match HaEntry::from_raw(Bytes::copy_from_slice(rec.data)).map_err(corrupt) {
+                        match HaEntry::from_raw(Bytes::copy_from_slice(rec.data))
+                            .map_err(|err| decode_ha_entry_err(rec.data, err))
+                        {
                             Ok(e) => {
                                 let idx = e.index;
                                 if out.snapshot.is_some_and(|(s, _)| idx <= s) {
@@ -705,7 +747,23 @@ impl<S: BlockStore> WalWriter<S> {
             chain_break,
             compacted_index: floor,
         };
-        let mut wal = WalEngine::open(store, opts).map_err(|e| wal_err("open HA WAL", e))?;
+        let mut format_err: Option<Error> = None;
+        let wal = WalEngine::open_checked(store, opts, |rec| match check_ha_entry_format(rec) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(e) => {
+                format_err = Some(e);
+                ControlFlow::Break(())
+            }
+        })
+        .map_err(|e| wal_err("open HA WAL", e))?;
+        let Some(mut wal) = wal else {
+            return Err(format_err.unwrap_or_else(|| {
+                err(
+                    ErrorKind::UnsupportedFormat,
+                    "unsupported HA WAL entry format",
+                )
+            }));
+        };
         let mut st = ReplayState {
             log: RaftLog::new(base.0, base.1),
             hs: HardState::default(),

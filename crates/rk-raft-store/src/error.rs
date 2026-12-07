@@ -64,6 +64,11 @@ pub enum ErrorKind {
     ForeignCheckpoint,
     /// The HA peer transport (TLS identity, listener, connection) failed.
     Transport,
+    /// A WAL segment, checkpoint or log entry was written in another on-disk format
+    /// version (a newer RustKube before a rollback). Refused at open before anything is
+    /// pruned, scrubbed or written; the WAL refusal keeps its [`Error::wal`] source
+    /// ([`rk_wal::WalErrorKind::UnsupportedFormat`]).
+    UnsupportedFormat,
 }
 
 impl ErrorKind {
@@ -82,6 +87,7 @@ impl ErrorKind {
             Self::VolatileFs => "volatile-fs",
             Self::ForeignCheckpoint => "foreign-checkpoint",
             Self::Transport => "transport",
+            Self::UnsupportedFormat => "unsupported-format",
         }
     }
 }
@@ -116,14 +122,15 @@ pub(crate) fn err(kind: ErrorKind, detail: &'static str) -> Error {
 }
 
 /// Wraps a WAL error: [`ErrorKind::Wal`], except a volatile-filesystem refusal, which is
-/// [`ErrorKind::VolatileFs`] (the same kind a volatile checkpoint directory gets).
+/// [`ErrorKind::VolatileFs`] (the same kind a volatile checkpoint directory gets), and an
+/// unsupported on-disk format, which is [`ErrorKind::UnsupportedFormat`].
 #[cold]
 #[inline(never)]
 pub(crate) fn wal_err(detail: &'static str, e: WalError) -> Error {
-    let kind = if e.kind() == WalErrorKind::VolatileFs {
-        ErrorKind::VolatileFs
-    } else {
-        ErrorKind::Wal
+    let kind = match e.kind() {
+        WalErrorKind::VolatileFs => ErrorKind::VolatileFs,
+        WalErrorKind::UnsupportedFormat => ErrorKind::UnsupportedFormat,
+        _ => ErrorKind::Wal,
     };
     Error(Box::new(Inner {
         kind,

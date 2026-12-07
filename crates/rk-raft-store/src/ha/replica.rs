@@ -117,7 +117,7 @@ use crate::ha::persist::{
 use crate::ha::snapshot::{
     HaSnapMeta, RunOutcome, SnapshotBlob, SnapshotLimits, SnapshotRun, SnapshotTask,
     carries_local_membership_flags, decode_snapshot, decode_snapshot_meta, encode_bounded,
-    load_snapshots, publish_blob, rewrite_local_meta, rewrite_min_replay_lsn, rewrite_wal_floor,
+    publish_blob, rewrite_local_meta, rewrite_min_replay_lsn, rewrite_wal_floor, scan_snapshots,
     wire_blob,
 };
 use crate::raft::{
@@ -532,6 +532,9 @@ struct Base {
     compacted_rev: Revision,
     blob: Option<Arc<SnapshotBlob>>,
     retained: BTreeMap<u64, u64>,
+    /// Genuinely corrupt (CRC/magic/structure) checkpoints skipped during `scan_snapshots`;
+    /// removed only once the WAL open, replay and config checks have all succeeded.
+    skipped: Vec<u64>,
     wal_floor: u64,
     published_upgrade_snapshot: bool,
     /// Persisted lineage (sidecar or authoritative snapshot), then the resolved one.
@@ -593,6 +596,13 @@ impl Replica {
     ) -> Result<Option<u64>> {
         let needs_upgrade_snapshot = Self::finalize_base(cfg, base, rec)?;
         Self::validate_wal_limits(cfg, limits)?;
+        ckpts
+            .sweep_tmp()
+            .map_err(|e| io_err("sweep stale .tmp", e))?;
+        for &bad in &base.skipped {
+            drop(ckpts.remove(bad));
+        }
+        base.skipped.clear();
         if needs_upgrade_snapshot {
             let floor = Self::publish_single_node_upgrade_snapshot(cfg, base, rec, ckpts)?;
             return Ok(Some(floor));
@@ -653,7 +663,7 @@ impl Replica {
         let sidecar = load_hard_state(ckpts)?;
         // Pre-upgrade snapshots (up to the legacy cap) always recover; only new
         // publications and transfers obey `max_snapshot_file_bytes`.
-        let loaded = load_snapshots(
+        let loaded = scan_snapshots(
             ckpts,
             cfg.node.cluster_id,
             cfg.max_snapshot_file_bytes.max(MAX_RECOVERY_SNAPSHOT_BYTES),
@@ -709,6 +719,7 @@ impl Replica {
                     compacted_rev: ck.meta.compacted_rev,
                     blob,
                     retained: loaded.retained,
+                    skipped: loaded.skipped,
                     wal_floor,
                     published_upgrade_snapshot: false,
                     lineage_id,
@@ -738,6 +749,7 @@ impl Replica {
                     mvcc,
                     blob: None,
                     retained: loaded.retained,
+                    skipped: loaded.skipped,
                     wal_floor,
                     published_upgrade_snapshot: false,
                     lineage_id: sidecar.lineage_id,

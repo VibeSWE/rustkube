@@ -50,7 +50,7 @@
 use core::ops::ControlFlow;
 use std::collections::VecDeque;
 
-use crate::error::{Result, WalError, WalErrorKind, err};
+use crate::error::{Result, WalError, WalErrorKind, err, unsupported_format};
 use crate::frame::{
     BLOCK, BLOCK_U64, BatchBuf, FRAME_HEADER_LEN, FrameError, FrameHeader, HeaderState,
     MAX_FRAME_BYTES, RecordRef, Records, SegmentHeader, classify_segment_header, decode_frame,
@@ -185,6 +185,54 @@ impl<S: BlockStore> WalEngine<S> {
         Ok(eng)
     }
 
+    /// Like [`Self::open`], but streams every surviving record in the recovered chain (and
+    /// every independently readable record in orphan segments) to `validate` **before**
+    /// [`BlockStore::prepare_for_writes`] or any slot scrub. If `validate` returns
+    /// [`ControlFlow::Break`], open stops immediately with zero bytes written and returns
+    /// `Ok(None)`.
+    pub fn open_checked(
+        store: S,
+        opts: EngineOptions,
+        mut validate: impl FnMut(RecordRef<'_>) -> ControlFlow<()>,
+    ) -> Result<Option<Self>> {
+        let mut eng = Self::recovered(store, opts.chain_break)?;
+        let reset_to = eng.check_compaction_floor(opts.compacted_index)?;
+        eng.compacted_index = opts.compacted_index;
+        let from = eng.first_index();
+        let to = eng.durable_index();
+        if from <= to {
+            let mut aborted = false;
+            eng.replay(from, to, |rec| {
+                if validate(rec).is_break() {
+                    aborted = true;
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })?;
+            if aborted {
+                return Ok(None);
+            }
+        }
+        let slots = eng.geo.slots;
+        for slot in 0..slots {
+            let SlotState::Orphan(h) = eng.slot_state(slot) else {
+                continue;
+            };
+            if eng.scan_orphan_records(&h, &mut validate)? {
+                return Ok(None);
+            }
+        }
+        eng.store.prepare_for_writes()?;
+        eng.scrub_slots(reset_to.is_some())?;
+        if let Some(next) = reset_to {
+            eng.chain.clear();
+            eng.next_index = next;
+        }
+        eng.buf.shrink_idle();
+        Ok(Some(eng))
+    }
+
     /// Read-only inspection (offline tooling): recovers the ring exactly like
     /// [`Self::open`] but performs **no** compaction-floor check, never calls
     /// [`BlockStore::prepare_for_writes`], and never scrubs or writes a byte. Its
@@ -273,6 +321,7 @@ impl<S: BlockStore> WalEngine<S> {
                 {
                     candidates.push((h.epoch, slot, h));
                 }
+                HeaderState::Unsupported(v) => return Err(unsupported_format(Some(v))),
                 HeaderState::Valid(_) | HeaderState::Corrupt => {
                     corrupt = corrupt.saturating_add(1);
                     self.set_slot(slot, SlotState::Corrupt);
@@ -291,11 +340,18 @@ impl<S: BlockStore> WalEngine<S> {
                 h.epoch > p.epoch && h.base_seq == p.next_seq && h.base_index == p.next_index
             });
             if !continues || rep.orphan_segments > 0 {
+                let (_, stop, _) = self.scan_segment(&h)?;
+                if let StopReason::Frame(FrameError::UnknownRecordKind(_)) = stop {
+                    return Err(unsupported_format(None));
+                }
                 rep.orphan_segments = rep.orphan_segments.saturating_add(1);
                 self.set_slot(slot, SlotState::Orphan(h));
                 continue;
             }
             let (info, stop, frames) = self.scan_segment(&h)?;
+            if let StopReason::Frame(FrameError::UnknownRecordKind(_)) = stop {
+                return Err(unsupported_format(None));
+            }
             if prev.is_none() {
                 rep.first_index = info.base_index;
             }
@@ -366,6 +422,38 @@ impl<S: BlockStore> WalEngine<S> {
                     frames = frames.saturating_add(1);
                 }
                 Step::Stop(stop) => return Ok((info, stop, frames)),
+            }
+        }
+    }
+
+    /// Streams every independently readable record of orphan segment `h` to `f` without
+    /// modifying engine state or media. Returns `true` if `f` requested an early stop.
+    fn scan_orphan_records(
+        &mut self,
+        h: &SegmentHeader,
+        f: &mut impl FnMut(RecordRef<'_>) -> ControlFlow<()>,
+    ) -> Result<bool> {
+        let mut at = SegmentInfo::activated(h);
+        let mut win = Window::default();
+        loop {
+            let off = at.end_offset;
+            match self.read_frame(&mut win, at.slot, off, &at)? {
+                Step::Frame(fh) => {
+                    at.advance(&fh);
+                    let plen = usize::try_from(fh.payload_len).unwrap_or(0);
+                    let frame = win.view(
+                        self.buf.as_slice(),
+                        off,
+                        FRAME_HEADER_LEN.saturating_add(plen),
+                    );
+                    let payload = frame.get(FRAME_HEADER_LEN..).unwrap_or_default();
+                    for rec in Records::new(payload, fh.first_index) {
+                        if f(rec).is_break() {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Step::Stop(_) => return Ok(false),
             }
         }
     }

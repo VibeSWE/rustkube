@@ -8,19 +8,29 @@
 //!         | crc32c u32                      (bytes = len u32, raw; little-endian)
 //! ```
 //!
+//! **Version contract** (N ↔ N+1 upgrade / rollback): `version` is the incompatible format
+//! version (v1 and v2 are read, v2 is written) and `flags` must be zero. Both sit under the
+//! CRC, so a CRC-valid file with another version or a flag set was written by another
+//! (newer) binary: [`load_latest`] refuses it with [`ErrorKind::UnsupportedFormat`] before
+//! anything is synced, pruned or replayed — it is never skipped as "corrupt" and then
+//! deleted, which would let a rollback destroy the newer binary's checkpoint. The bytes this
+//! build writes are pinned by `tests/format_golden/` (committed fixtures, run by `linux_e2e`).
+//!
 //! Entries are in strictly ascending key order (the snapshot's order); the decoder
 //! enforces it, so a checkpoint can never smuggle in a duplicate key.
 //!
 //! **Publication protocol** ([`DirCheckpointStore::publish`]): write
 //! `checkpoint-<index>.tmp` → `sync_all` → `rename` to `checkpoint-<index>.chk` →
 //! `fsync(dir)`. A crash leaves either no `.chk` or a complete one; leftover `.tmp`
-//! files are never read and are swept on open (only once the caller holds the store's
-//! exclusive lock, see [`DirCheckpointStore::open_with`]). A crash between the
-//! `rename` and the `fsync(dir)` can leave a `.chk` that is visible but not yet durable,
-//! so every open re-`fsync`s the directory ([`CheckpointStore::sync`]) **before** any
-//! discovered checkpoint becomes the WAL recovery floor. Reads are bounded by
+//! files are never read and are swept via [`CheckpointStore::sweep_tmp`] only after
+//! compatibility validation succeeds under the store's exclusive lock. A crash between
+//! the `rename` and the `fsync(dir)` can leave a `.chk` that is visible but not yet
+//! durable, so every open re-`fsync`s the directory ([`CheckpointStore::sync`]) **before**
+//! any discovered checkpoint becomes the WAL recovery floor. Reads are bounded by
 //! [`crate::RaftConfig::max_checkpoint_bytes`] (checked against the file length before a
-//! byte is read), so a huge corrupt or sparse file is skipped without exhausting memory.
+//! byte is read): a huge non-checkpoint sparse file is skipped after an 8-byte magic
+//! peek without exhausting memory, while an oversized file carrying checkpoint magic or
+//! an unreadable file refuses open so an uninspected file is never deleted.
 //! A `.chk` that fails its CRC (bit rot, a
 //! filesystem that broke the protocol) is skipped by [`load_latest`], which falls back
 //! to the next-newest valid checkpoint — the store retains
@@ -170,8 +180,9 @@ pub fn decode_checkpoint(buf: &[u8]) -> core::result::Result<Checkpoint, CodecEr
     if version != CHECKPOINT_VERSION_V1 && version != CHECKPOINT_VERSION_V2 {
         return Err(CodecError::BadVersion(version));
     }
-    if r.u16()? != 0 {
-        return Err(CodecError::Invalid("unknown checkpoint flags"));
+    let flags = r.u16()?;
+    if flags != 0 {
+        return Err(CodecError::BadFlags(flags));
     }
     let term = r.u64()?;
     let applied_index = r.u64()?;
@@ -245,6 +256,14 @@ pub trait CheckpointStore {
     /// Raw bytes of the checkpoint at `index`, failing (`InvalidData`) **without
     /// reading it into memory** when it is longer than `max_len` bytes.
     fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>>;
+    /// Reads at most the first `len` bytes of the checkpoint at `index` without loading
+    /// the whole file into memory (used when [`Self::read`] reports an oversized file to
+    /// distinguish non-checkpoint garbage such as a sparse zero file from an oversized
+    /// checkpoint whose format cannot be verified within the memory limit). Default:
+    /// `Ok(None)` (caller cannot inspect the header and fails closed).
+    fn read_prefix(&mut self, _index: u64, _len: usize) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
     /// Atomically and durably publish `bytes` as the checkpoint at `index` (replacing one
     /// already there). A failure after the file may have become visible is reported as an
     /// [`AmbiguousPublish`] ([`is_ambiguous_publish`]); any other error means nothing
@@ -256,6 +275,13 @@ pub trait CheckpointStore {
     /// between a `rename` and its directory `fsync`). Recovery calls it before trusting
     /// any listed checkpoint as the WAL floor. Default: nothing to do.
     fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    /// Unlinks leftover temporary checkpoint files (`.tmp`) and durably syncs the
+    /// directory. Store open calls this **only after** checkpoint and WAL compatibility
+    /// validation succeed under the exclusive store lock, so a refused open never mutates
+    /// the checkpoint directory. Default: nothing to do.
+    fn sweep_tmp(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -273,6 +299,9 @@ impl<C: CheckpointStore + ?Sized> CheckpointStore for &mut C {
     fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>> {
         (**self).read(index, max_len)
     }
+    fn read_prefix(&mut self, index: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
+        (**self).read_prefix(index, len)
+    }
     fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
         (**self).publish(index, bytes)
     }
@@ -281,6 +310,9 @@ impl<C: CheckpointStore + ?Sized> CheckpointStore for &mut C {
     }
     fn sync(&mut self) -> io::Result<()> {
         (**self).sync()
+    }
+    fn sweep_tmp(&mut self) -> io::Result<()> {
+        (**self).sweep_tmp()
     }
 }
 
@@ -323,14 +355,26 @@ pub fn is_ambiguous_publish(e: &io::Error) -> bool {
     matches!(e.get_ref(), Some(inner) if inner.is::<AmbiguousPublish>())
 }
 
+#[derive(Debug)]
+struct TooLarge;
+
+impl core::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("checkpoint exceeds max_checkpoint_bytes")
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
 /// The `InvalidData` error of a checkpoint longer than the configured bound.
 #[cold]
 #[inline(never)]
 pub(crate) fn too_large() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "checkpoint exceeds max_checkpoint_bytes",
-    )
+    io::Error::new(io::ErrorKind::InvalidData, TooLarge)
+}
+
+fn is_too_large(e: &io::Error) -> bool {
+    matches!(e.get_ref(), Some(inner) if inner.is::<TooLarge>())
 }
 
 /// Volatile in-memory checkpoint store (unit tests; never durable).
@@ -376,6 +420,14 @@ impl CheckpointStore for MemCheckpointStore {
             return Err(too_large());
         }
         Ok(f.clone())
+    }
+    fn read_prefix(&mut self, index: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
+        let f = self
+            .files
+            .get(&index)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let take = f.len().min(len);
+        Ok(Some(f.get(..take).unwrap_or_default().to_vec()))
     }
     fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
         self.files.insert(index, bytes.to_vec());
@@ -470,15 +522,14 @@ impl DirCheckpointStore {
 
     /// Takes the **already opened** checkpoint directory `fd` (`display` only names it in
     /// diagnostics; it is never resolved): refuses a volatile filesystem unless
-    /// `opts.allow_volatile` ([`ErrorKind::VolatileFs`]), sweeps stale `.tmp` files and
-    /// **always** `fsync`s the directory, so a `.chk` whose `rename` was not yet durable
-    /// when a previous run crashed is durable before recovery trusts it as the WAL floor.
-    /// The caller owns the leaf's durable creation (its parent `fsync`).
+    /// `opts.allow_volatile` ([`ErrorKind::VolatileFs`]) and `fsync`s the directory so a
+    /// `.chk` whose `rename` was not yet durable when a previous run crashed is durable
+    /// before recovery trusts it as the WAL floor. The caller owns the leaf's durable
+    /// creation (its parent `fsync`).
     ///
-    /// **Exclusivity:** the sweep unlinks every `.tmp`, so the caller must already own
-    /// the store exclusively — [`crate::RaftStore::open_linux`] takes `rk-wal`'s
-    /// exclusive `flock` first, so a rejected second opener never reaches this and can
-    /// never unlink the active writer's in-flight temp file.
+    /// Leftover `.tmp` files are **not** unlinked here: call [`CheckpointStore::sweep_tmp`]
+    /// only after checkpoint and WAL format validation succeed under the exclusive store
+    /// lock so a refused open never modifies the checkpoint directory.
     pub fn open_pinned(
         fd: OwnedFd,
         display: impl Into<PathBuf>,
@@ -497,16 +548,6 @@ impl DirCheckpointStore {
             fd,
             owner: 0,
         };
-        for (name, is_tmp) in store
-            .names()
-            .map_err(|e| io_err("read checkpoint dir", e))?
-        {
-            if is_tmp {
-                store
-                    .unlink(&name)
-                    .map_err(|e| io_err("sweep stale .tmp", e))?;
-            }
-        }
         store
             .sync_dir()
             .map_err(|e| io_err("fsync checkpoint dir", e))?;
@@ -598,6 +639,28 @@ impl CheckpointStore for DirCheckpointStore {
         Ok(buf)
     }
 
+    fn read_prefix(&mut self, index: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
+        let name = checkpoint_file_name(index, false);
+        let f = File::from(rustix::fs::openat(
+            &self.fd,
+            name.as_str(),
+            FILE_RDONLY,
+            Mode::empty(),
+        )?);
+        let m = f.metadata()?;
+        if !m.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint is not a regular file",
+            ));
+        }
+        let want = u64::try_from(len).unwrap_or(u64::MAX);
+        let cap = len.min(usize::try_from(m.len()).unwrap_or(len));
+        let mut buf = Vec::with_capacity(cap);
+        f.take(want).read_to_end(&mut buf)?;
+        Ok(Some(buf))
+    }
+
     fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
         let tmp = checkpoint_file_name(index, true);
         let target = checkpoint_file_name(index, false);
@@ -648,6 +711,51 @@ impl CheckpointStore for DirCheckpointStore {
     fn sync(&mut self) -> io::Result<()> {
         self.sync_dir()
     }
+
+    fn sweep_tmp(&mut self) -> io::Result<()> {
+        let mut swept = false;
+        for (name, is_tmp) in self.names()? {
+            if is_tmp {
+                self.unlink(&name)?;
+                swept = true;
+            }
+        }
+        if swept {
+            self.sync_dir()?;
+        }
+        Ok(())
+    }
+}
+
+/// Verifies the trailing CRC32C and header format (magic, version, flags) of a
+/// checkpoint buffer without allocating or decoding its entry table.
+pub(crate) fn check_checkpoint_format(buf: &[u8]) -> core::result::Result<(), CodecError> {
+    let mut r = Reader::checked(buf)?;
+    if r.take(4)? != CHECKPOINT_MAGIC {
+        return Err(CodecError::BadMagic);
+    }
+    let version = r.u16()?;
+    if version != CHECKPOINT_VERSION_V1 && version != CHECKPOINT_VERSION_V2 {
+        return Err(CodecError::BadVersion(version));
+    }
+    let flags = r.u16()?;
+    if flags != 0 {
+        return Err(CodecError::BadFlags(flags));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn unsupported_checkpoint_format(e: CodecError) -> crate::error::Error {
+    codec_err(
+        ErrorKind::UnsupportedFormat,
+        "checkpoint was written in another on-disk format (a newer RustKube); \
+         refusing to start (nothing modified): run the newer binary again, or \
+         restore a snapshot taken with this version (this build reads checkpoint \
+         format v1-v2)",
+        e,
+    )
 }
 
 /// What [`load_latest`] found.
@@ -660,14 +768,57 @@ pub struct LoadedCheckpoints {
     /// Published checkpoints skipped because they failed verification or could not be
     /// read (newest first).
     pub skipped: Vec<u64>,
-    /// Checkpoints older than every retained one, never read (descending): prunable.
+    /// Checkpoints older than every retained one (descending): prunable after open
+    /// verifies that none of them carries an unsupported on-disk format.
     pub stale: Vec<u64>,
 }
 
-/// Picks the highest-index checkpoint that reads and verifies, skipping corrupt,
-/// unreadable or oversized (`> max_bytes`, never read into memory) ones, and collects the
-/// newest `retain` (at least one) valid checkpoints; everything older is reported
-/// [`LoadedCheckpoints::stale`] without being read.
+/// HA snapshot envelope magic (`"RKHS"`): checked during bounded oversize peeks so an
+/// oversized HA snapshot is never misclassified as non-checkpoint garbage.
+const HA_SNAPSHOT_MAGIC: [u8; 4] = *b"RKHS";
+
+enum ReadOutcome {
+    Bytes(Vec<u8>),
+    Missing,
+    OversizeNonCheckpoint,
+}
+
+fn read_for_scan(
+    store: &mut dyn CheckpointStore,
+    index: u64,
+    max_bytes: u64,
+) -> Result<ReadOutcome> {
+    match store.read(index, max_bytes) {
+        Ok(raw) => Ok(ReadOutcome::Bytes(raw)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ReadOutcome::Missing),
+        Err(e) if is_too_large(&e) => match store.read_prefix(index, 8) {
+            Ok(Some(prefix))
+                if prefix.get(..4) != Some(&CHECKPOINT_MAGIC)
+                    && prefix.get(..4) != Some(&HA_SNAPSHOT_MAGIC) =>
+            {
+                Ok(ReadOutcome::OversizeNonCheckpoint)
+            }
+            Ok(_) => Err(io_err(
+                "checkpoint exceeds max_checkpoint_bytes; refusing open without modifying \
+                 checkpoints",
+                e,
+            )),
+            Err(pe) if pe.kind() == io::ErrorKind::NotFound => Ok(ReadOutcome::Missing),
+            Err(pe) => Err(io_err("read checkpoint header", pe)),
+        },
+        Err(e) => Err(io_err("read checkpoint", e)),
+    }
+}
+
+/// Picks the highest-index checkpoint that reads and verifies, skipping genuinely corrupt
+/// ones (and non-checkpoint oversized files proven by an 8-byte header peek without
+/// exceeding `max_bytes`), and collects the newest `retain` (at least one) valid
+/// checkpoints. Every checkpoint on disk — including ones outside the retention window —
+/// has its CRC and format header checked so a valid-CRC future-version or unknown-flag
+/// checkpoint always refuses startup with [`ErrorKind::UnsupportedFormat`] before anything
+/// is synced, pruned or written. Any file whose format cannot be established (read error or
+/// oversized file carrying checkpoint/snapshot magic) also fails closed without modifying
+/// or deleting any file.
 pub fn load_latest(
     store: &mut dyn CheckpointStore,
     retain: usize,
@@ -679,23 +830,39 @@ pub fn load_latest(
     let keep = retain.max(1);
     let mut out = LoadedCheckpoints::default();
     for index in all {
+        let raw = match read_for_scan(store, index, max_bytes)? {
+            ReadOutcome::Bytes(raw) => raw,
+            ReadOutcome::Missing => continue,
+            ReadOutcome::OversizeNonCheckpoint => {
+                if out.retained_valid.len() >= keep {
+                    out.stale.push(index);
+                } else {
+                    out.skipped.push(index);
+                }
+                continue;
+            }
+        };
         if out.retained_valid.len() >= keep {
+            match check_checkpoint_format(&raw) {
+                Err(e) if e.is_unsupported_format() => {
+                    return Err(unsupported_checkpoint_format(e));
+                }
+                Ok(()) | Err(_) => {}
+            }
             out.stale.push(index);
             continue;
         }
-        let decoded = store
-            .read(index, max_bytes)
-            .ok()
-            .and_then(|raw| decode_checkpoint(&raw).ok())
-            .filter(|c| c.meta.applied_index == index);
-        match decoded {
-            Some(c) => {
+        match decode_checkpoint(&raw) {
+            Err(e) if e.is_unsupported_format() => {
+                return Err(unsupported_checkpoint_format(e));
+            }
+            Ok(c) if c.meta.applied_index == index => {
                 out.retained_valid.push(index);
                 if out.latest.is_none() {
                     out.latest = Some(c);
                 }
             }
-            None => out.skipped.push(index),
+            _ => out.skipped.push(index),
         }
     }
     Ok(out)
@@ -711,8 +878,13 @@ pub fn read_checkpoint(
     let raw = store
         .read(index, max_bytes)
         .map_err(|e| io_err("read checkpoint", e))?;
-    let c = decode_checkpoint(&raw)
-        .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "decode checkpoint", e))?;
+    let c = decode_checkpoint(&raw).map_err(|e| {
+        if e.is_unsupported_format() {
+            unsupported_checkpoint_format(e)
+        } else {
+            codec_err(ErrorKind::CheckpointCorrupt, "decode checkpoint", e)
+        }
+    })?;
     Ok(c)
 }
 
@@ -852,8 +1024,11 @@ mod tests {
         fs::write(dir.join(checkpoint_file_name(4, true)), b"torn").unwrap();
         assert_eq!(s.list().unwrap(), vec![3]);
         drop(s);
-        // Re-opening an existing directory re-syncs it (and its parent) and sweeps.
+        // Re-opening an existing directory re-syncs it without unlinking `.tmp` files
+        // until `sweep_tmp` runs after compatibility validation succeeds.
         let mut s = DirCheckpointStore::open_with(&dir, VOLATILE_OK).unwrap();
+        assert!(dir.join(checkpoint_file_name(4, true)).exists());
+        s.sweep_tmp().unwrap();
         assert!(!dir.join(checkpoint_file_name(4, true)).exists());
         assert_eq!(s.read(3, 3).unwrap(), b"abc");
         // Bounded read: a file over the limit is refused before being read.
@@ -1066,5 +1241,116 @@ mod tests {
             decode_checkpoint(&v3_raw),
             Err(CodecError::BadVersion(3))
         ));
+    }
+
+    #[test]
+    fn load_latest_refuses_unsupported_format_outside_retention_window() {
+        let reseal = |raw: &mut [u8]| {
+            let body = raw.len() - 4;
+            let crc = crc32c(&raw[..body]);
+            raw[body..].copy_from_slice(&crc.to_le_bytes());
+        };
+        // Valid-CRC future version sitting below `retain = 1` (and `retain = 2`) valid checkpoints.
+        let mut s = MemCheckpointStore::default();
+        s.publish(20, &encode(&meta(20), &[])).unwrap();
+        s.publish(15, &encode(&meta(15), &[])).unwrap();
+        let mut future_ver = encode(&meta(5), &[]);
+        future_ver[4..6].copy_from_slice(&3u16.to_le_bytes());
+        reseal(&mut future_ver);
+        s.publish(5, &future_ver).unwrap();
+
+        for retain in [1usize, 2] {
+            let e = load_latest(&mut s, retain, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap_err();
+            assert_eq!(
+                e.kind(),
+                ErrorKind::UnsupportedFormat,
+                "retain={retain}: {e}"
+            );
+            assert_eq!(e.codec(), Some(CodecError::BadVersion(3)));
+            assert_eq!(s.read(5, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap(), future_ver);
+        }
+
+        // Valid-CRC unknown flags outside the retention window also refuse cleanly.
+        let mut future_flags = encode(&meta(5), &[]);
+        future_flags[6..8].copy_from_slice(&0x0100u16.to_le_bytes());
+        reseal(&mut future_flags);
+        s.publish(5, &future_flags).unwrap();
+        let e = load_latest(&mut s, 1, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{e}");
+        assert_eq!(e.codec(), Some(CodecError::BadFlags(0x0100)));
+
+        // Positive control: bit rot (invalid CRC) outside the retention window stays stale.
+        let mut rotted = encode(&meta(5), &[]);
+        rotted[4] ^= 0x40;
+        s.publish(5, &rotted).unwrap();
+        let l = load_latest(&mut s, 1, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap();
+        assert_eq!(l.latest.unwrap().meta.applied_index, 20);
+        assert_eq!(l.retained_valid, vec![20]);
+        assert_eq!(l.stale, vec![15, 5]);
+    }
+
+    #[test]
+    fn load_latest_refuses_oversize_checkpoint_and_read_error_outside_retention() {
+        let mut s = MemCheckpointStore::default();
+        let small_v2 = encode(&meta(20), &[]);
+        let big_entry = KvEntry {
+            key: Bytes::from_static(b"/k"),
+            value: Bytes::from(vec![b'x'; 512]),
+            create_rev: Revision(INITIAL_REVISION + 1),
+            mod_rev: Revision(INITIAL_REVISION + 1),
+            version: 1,
+        };
+        let mut big_v3 = encode(&meta(5), &[big_entry]);
+        big_v3[4..6].copy_from_slice(&3u16.to_le_bytes());
+        let body = big_v3.len() - 4;
+        let crc = crc32c(&big_v3[..body]);
+        big_v3[body..].copy_from_slice(&crc.to_le_bytes());
+        assert!(big_v3.len() > small_v2.len() + 256);
+
+        s.publish(20, &small_v2).unwrap();
+        s.publish(5, &big_v3).unwrap();
+        let cap = u64::try_from(small_v2.len() + 64).unwrap();
+        // `retain = 1`: older CRC-valid v3 checkpoint exceeds `cap` -> must refuse open,
+        // never classify as stale, and leave every file intact.
+        let e = load_latest(&mut s, 1, cap).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
+        assert_eq!(s.list().unwrap(), vec![5, 20]);
+        assert_eq!(s.read(5, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap(), big_v3);
+
+        // Read error (`EIO`) on an older checkpoint outside `retain = 1` also refuses open.
+        struct ReadFailOnce {
+            inner: MemCheckpointStore,
+            fail: u64,
+        }
+        impl CheckpointStore for ReadFailOnce {
+            fn bind(&mut self, owner: u64) {
+                self.inner.bind(owner);
+            }
+            fn bound_owner(&self) -> u64 {
+                self.inner.bound_owner()
+            }
+            fn list(&mut self) -> io::Result<Vec<u64>> {
+                self.inner.list()
+            }
+            fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>> {
+                if index == self.fail {
+                    return Err(io::Error::from_raw_os_error(5));
+                }
+                self.inner.read(index, max_len)
+            }
+            fn read_prefix(&mut self, index: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
+                self.inner.read_prefix(index, len)
+            }
+            fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
+                self.inner.publish(index, bytes)
+            }
+            fn remove(&mut self, index: u64) -> io::Result<()> {
+                self.inner.remove(index)
+            }
+        }
+        let mut failing = ReadFailOnce { inner: s, fail: 5 };
+        let e = load_latest(&mut failing, 1, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
+        assert_eq!(failing.inner.list().unwrap(), vec![5, 20]);
     }
 }
