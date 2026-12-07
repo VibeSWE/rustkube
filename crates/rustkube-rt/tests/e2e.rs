@@ -1384,6 +1384,7 @@ fn exec_out(c: &mut Client, id: ContainerId, script: &str) -> String {
 /// in-place resize — adding, changing and removing CPU / memory limits and
 /// raising the BestEffort `cpu.weight` floor — is visible there live, through
 /// `exec`, with the same process. The payload can never write its own limits.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn cgroup2_view_and_live_resize() {
     let mut s = stack("cgview", &[]);
     let mut c = s.client();

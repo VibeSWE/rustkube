@@ -521,35 +521,63 @@ pub fn try_remove(dir: &Path) -> io::Result<Removal> {
     }
 }
 
-/// [`try_remove`] for a cgroup directory pinned by `dir` ([`open_cgroup_dir`]):
-/// `path` must still name **that** directory (`lstat` vs `fstat` `(dev, ino)`;
-/// a mismatch is `InvalidData` and nothing is removed), and on `EBUSY` the
-/// `cgroup.kill` write goes through the pin ([`kill_all_at`]), never the path.
+/// `statfs(2)` `f_type` of cgroup v2.
+const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+
+/// [`try_remove`] for a cgroup directory pinned by `dir` ([`open_cgroup_dir`]),
+/// fully fd-anchored: the **parent** of `path` is opened once (`O_DIRECTORY |
+/// O_NOFOLLOW`) and must be a `cgroup2` directory (`fstatfs`); the entry
+/// `file_name(path)` beneath it must be **that** pinned directory
+/// (`fstatat(parent, name, AT_SYMLINK_NOFOLLOW)` vs `fstat(dir)` `(dev, ino)`);
+/// removal is `unlinkat(parent, name, AT_REMOVEDIR)` — no full-path
+/// re-resolution. On `EBUSY` the `cgroup.kill` write goes through the pin
+/// ([`kill_all_at`]), never the path. A non-cgroup2 parent or an identity
+/// mismatch is `InvalidData` and nothing is removed.
 ///
 /// # Errors
-/// Identity mismatch or unexpected `stat` / `rmdir` failure.
+/// Identity / filesystem mismatch, a `path` without a plain final component,
+/// or an unexpected `open` / `stat` / `unlinkat` failure.
 pub fn try_remove_pinned(path: &Path, dir: &std::fs::File) -> io::Result<Removal> {
-    use rustix::fs::{AtFlags, CWD};
-    let st = match rustix::fs::statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW) {
+    try_remove_pinned_in(path, dir, true)
+}
+
+fn try_remove_pinned_in(
+    path: &Path,
+    dir: &std::fs::File,
+    require_cgroup2: bool,
+) -> io::Result<Removal> {
+    use rustix::fs::AtFlags;
+    let mismatch = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(mismatch("cgroup path has no parent / final component"));
+    };
+    let parent = match open_cgroup_dir(parent) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Removal::Absent),
+        Err(e) => return Err(e),
+    };
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let parent_fs = rustix::fs::fstatfs(&parent)?.f_type as i64;
+    if require_cgroup2 && parent_fs != CGROUP2_SUPER_MAGIC {
+        return Err(mismatch("cgroup parent is not a cgroup2 directory"));
+    }
+    let st = match rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => st,
         Err(rustix::io::Errno::NOENT) => return Ok(Removal::Absent),
         Err(e) => return Err(e.into()),
     };
     let pin = rustix::fs::fstat(dir)?;
     if (st.st_dev, st.st_ino) != (pin.st_dev, pin.st_ino) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "cgroup path no longer names the pinned directory",
-        ));
+        return Err(mismatch("cgroup path no longer names the pinned directory"));
     }
-    match std::fs::remove_dir(path) {
+    match rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR) {
         Ok(()) => Ok(Removal::Removed),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Removal::Absent),
-        Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+        Err(rustix::io::Errno::NOENT) => Ok(Removal::Absent),
+        Err(rustix::io::Errno::BUSY) => {
             let _ = kill_all_at(dir);
             Ok(Removal::Busy)
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -823,6 +851,7 @@ mod tests {
     /// cgroup (`UnsetShares::Keep`). Adding / removing CPU and memory limits
     /// writes exactly what upstream expects back.
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn absent_vs_explicit_min_shares_and_limit_add_remove() {
         assert_eq!(cpu_shares_to_weight(MIN_CPU_SHARES), BEST_EFFORT_CPU_WEIGHT);
         let floor = UnsetShares::BestEffortFloor;
@@ -961,20 +990,40 @@ mod tests {
         let moved = d.path().join("ctr-a.moved");
         std::fs::rename(&leaf, &moved).unwrap();
         std::fs::create_dir(&leaf).unwrap();
-        let e = try_remove_pinned(&leaf, &dir).unwrap_err();
+        let e = try_remove_pinned_in(&leaf, &dir, false).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         assert!(leaf.is_dir() && moved.is_dir());
         // A symlink at the path is never the pinned directory.
         std::fs::remove_dir(&leaf).unwrap();
         std::os::unix::fs::symlink(&moved, &leaf).unwrap();
         assert_eq!(
-            try_remove_pinned(&leaf, &dir).unwrap_err().kind(),
+            try_remove_pinned_in(&leaf, &dir, false).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
         std::fs::remove_file(&leaf).unwrap();
-        // The pinned directory itself: removed, then absent.
-        assert_eq!(try_remove_pinned(&moved, &dir).unwrap(), Removal::Removed);
-        assert_eq!(try_remove_pinned(&moved, &dir).unwrap(), Removal::Absent);
+        // The real entry point refuses a parent that is not cgroup2 (this
+        // scratch directory), removing nothing.
+        assert_eq!(
+            try_remove_pinned(&moved, &dir).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(moved.is_dir());
+        // A symlinked parent is never followed.
+        let plink = d.path().join("parent-link");
+        std::os::unix::fs::symlink(d.path(), &plink).unwrap();
+        assert!(try_remove_pinned_in(&plink.join("ctr-a.moved"), &dir, false).is_err());
+        assert!(moved.is_dir());
+        // The pinned directory itself (fd-anchored unlinkat): removed, then absent.
+        assert_eq!(
+            try_remove_pinned_in(&moved, &dir, false).unwrap(),
+            Removal::Removed
+        );
+        assert!(!moved.exists());
+        assert_eq!(
+            try_remove_pinned_in(&moved, &dir, false).unwrap(),
+            Removal::Absent
+        );
+        assert_eq!(CGROUP2_SUPER_MAGIC, crate::launch::CGROUP2_SUPER_MAGIC);
     }
 
     /// `join_procs` / `kill_all_at` write the pinned directory's own files.

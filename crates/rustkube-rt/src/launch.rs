@@ -648,8 +648,10 @@ impl LeafGuard {
     #[cold]
     #[inline(never)]
     fn rollback(&self) {
+        // Astra R3 #4: back to the original cgroup through a pinned dirfd
+        // (`O_DIRECTORY | O_NOFOLLOW`) and a non-creating `O_NOFOLLOW` write.
         if let Some(orig) = &self.original {
-            let _ = std::fs::write(orig.join("cgroup.procs"), "0");
+            let _ = cgroup::open_cgroup_dir(orig).and_then(|d| cgroup::join_procs(&d));
         }
         // Astra R2 #4: never a path-based `cgroup.kill`. Without a pin the
         // launcher never joined the leaf, so it holds no process of ours:
@@ -6569,6 +6571,7 @@ mod tests {
     /// beneath the verified sysfs, and re-verified (`f_type` + `ST_*` flags)
     /// before `pivot_root`; any missing flag fails the launch.
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn container_cgroup2_mount_is_read_only_namespaced_and_fd_confined() {
         use rustix::fs::StatVfsMountFlags as F;
         assert_eq!(CGROUP2_SUPER_MAGIC, 0x6367_7270);
@@ -6667,6 +6670,10 @@ mod tests {
         assert!(rollback.contains("cgroup::kill_all_at(dir)"));
         assert!(rollback.contains("cgroup::try_remove_pinned(&self.leaf, dir)"));
         assert!(!rollback.contains("cgroup::try_remove(&"), "{rollback}");
+        // Astra R3 #4: no creating write anywhere in the rollback.
+        assert!(!rollback.contains("std::fs::write("), "{rollback}");
+        assert!(rollback.contains("cgroup::open_cgroup_dir(orig)"));
+        assert!(rollback.contains("cgroup::join_procs(&d)"));
     }
 
     /// Astra R2 #3: volumes never land on sysfs / cgroup2 (checked on the
