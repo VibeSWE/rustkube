@@ -2354,12 +2354,12 @@ mod tests {
                     biased;
                     _ = &mut shutdown_rx => break,
                     res = listener.accept() => {
-                        let Ok((stream, _)) = res else { continue; };
+                        let Ok((stream, peer_addr)) = res else { continue; };
                         drop(stream.set_nodelay(true));
                         let shared = Arc::clone(&shared);
                         // PERF-ALLOW(spawn-in-loop): test accept loop
                         conns.push(tokio::spawn(async move {
-                            Box::pin(serve_conn(TokioIo::new(stream), Vec::new(), shared)).await;
+                            Box::pin(serve_conn(TokioIo::new(stream), peer_addr, Vec::new(), shared)).await;
                         }));
                     }
                 }
