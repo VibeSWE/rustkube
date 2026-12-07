@@ -1086,10 +1086,10 @@ fn common_prefix_len(a: &[u8], b: &[u8], limit: usize) -> usize {
         let (Ok(wa), Ok(wb)) = (<[u8; 8]>::try_from(wa), <[u8; 8]>::try_from(wb)) else {
             break;
         };
-        let diff = u64::from_ne_bytes(wa) ^ u64::from_ne_bytes(wb);
+        let diff = u64::from_le_bytes(wa) ^ u64::from_le_bytes(wb);
         if diff != 0 {
-            // `trailing_zeros / 8` is the index of the lowest differing byte in
-            // either endianness: byte `k` occupies bits `8k..8k + 8`.
+            // Little-endian load on every target: slice byte `k` occupies bits
+            // `8k..8k + 8`, so `trailing_zeros / 8` is the first differing index.
             return i + (diff.trailing_zeros() as usize >> 3);
         }
         i += 8;
