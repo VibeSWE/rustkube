@@ -9420,7 +9420,7 @@ mod tests {
         assert!(flags_at("dev-nodev").contains(F::NODEV | F::NOSUID));
         assert_eq!(
             rdwr("dev-nodev/null").unwrap_err(),
-            rustix::io::Errno::ACCES,
+            rustix::io::Errno::ACCESS,
             "nodev /dev/null must be unopenable"
         );
 
