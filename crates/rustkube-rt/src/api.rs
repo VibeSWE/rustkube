@@ -152,9 +152,13 @@ const SANDBOX_FLAG_MASK: u8 = SANDBOX_FLAG_SHARE_PID | SANDBOX_FLAG_HOST_NETWORK
 ///    such as ConfigMap/Secret whose `..data` symlinks no container can
 ///    write), `RESOLVE_BENEATH` alone, which still fails any escape with
 ///    `EXDEV`.
-/// 4. The resulting `O_PATH` fd stays open and is cloned with
-///    `open_tree(OPEN_TREE_CLONE)` + `move_mount` onto a destination fd
-///    resolved with `RESOLVE_IN_ROOT` under the container rootfs fd.
+/// 4. The resulting `O_PATH` fd stays open and is cloned **recursively**
+///    with `open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)` (`rprivate`, so a
+///    filesystem mounted beneath the source — e.g. `/var/log` under a
+///    staged `hostPath: /` — stays visible instead of the directory it
+///    covers) + `move_mount` onto a destination fd resolved with
+///    `RESOLVE_IN_ROOT` under the container rootfs fd; the root and every
+///    nested submount are then remounted `nodev,nosuid` (plus `ro`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MountSpec {
     /// Absolute volume root on the host, strictly below rt's `--volume-root`.
@@ -165,7 +169,8 @@ pub struct MountSpec {
     pub container_path: String,
     /// Remount the bind target read-only (`MS_BIND | MS_REMOUNT | MS_RDONLY`,
     /// inherited `nosuid`/`nodev`/`noexec` preserved), always enforced on
-    /// the pinned mount itself (also under `/dev` and `/proc`).
+    /// the pinned mount itself and every nested submount it carries (also
+    /// under `/dev` and `/proc`).
     pub read_only: bool,
     /// `sub_path` may traverse symlinks that stay beneath `source_root`
     /// (kubelet-owned atomic-writer volumes only).
