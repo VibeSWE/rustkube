@@ -716,6 +716,18 @@ const PROVISIONED_BY_ANNOTATION: &str = "pv.kubernetes.io/provisioned-by";
 const CTX_LOCAL_PATH: &str = "local.csi.rustkube.io/path";
 const CTX_LOCAL_ORIGIN: &str = "local.csi.rustkube.io/origin";
 const CTX_LOCAL_CAPACITY: &str = "local.csi.rustkube.io/capacity-bytes";
+/// PV annotation and CSI volume-context key recording explicit operator
+/// ownership handoff of an adopted `rancher.io/local-path` directory (`"true"`).
+const OWNERSHIP_HANDOFF_ANNOTATION: &str = "local.csi.rustkube.io/ownership-handoff";
+
+fn pv_has_ownership_handoff(pv: &v1::PersistentVolume) -> bool {
+    pv.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(OWNERSHIP_HANDOFF_ANNOTATION))
+        .map(String::as_str)
+        == Some("true")
+}
 
 /// Validates a single-component PV name accepted by `rk-csi-local`.
 fn valid_local_volume_id(id: &str) -> bool {
@@ -779,6 +791,9 @@ fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<Csi
     if capacity_bytes > 0 {
         volume_attributes.insert(CTX_LOCAL_CAPACITY.to_owned(), capacity_bytes.to_string());
     }
+    if pv_has_ownership_handoff(pv) {
+        volume_attributes.insert(OWNERSHIP_HANDOFF_ANNOTATION.to_owned(), "true".to_owned());
+    }
     Some(CsiVolume {
         pv_name: pv_name.to_owned(),
         driver: LOCAL_CSI_DRIVER.to_owned(),
@@ -796,13 +811,19 @@ fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<Csi
 #[must_use]
 pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
     if let Some(csi) = &pv.spec.persistent_volume_source.csi {
+        let mut volume_attributes = csi.volume_attributes.clone().unwrap_or_default();
+        if csi.driver == LOCAL_CSI_DRIVER && pv_has_ownership_handoff(pv) {
+            volume_attributes
+                .entry(OWNERSHIP_HANDOFF_ANNOTATION.to_owned())
+                .or_insert_with(|| "true".to_owned());
+        }
         return ClaimSource::Csi(CsiVolume {
             pv_name: pv_name.to_owned(),
             driver: csi.driver.clone(),
             volume_handle: csi.volume_handle.clone(),
             read_only: csi.read_only,
             fs_type: csi.fs_type.clone(),
-            volume_attributes: csi.volume_attributes.clone().unwrap_or_default(),
+            volume_attributes,
             access_modes: pv.spec.access_modes.clone(),
             mount_options: pv.spec.mount_options.clone(),
             publish_context: BTreeMap::new(),
