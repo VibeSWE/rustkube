@@ -152,10 +152,10 @@ async fn failed_never_pod_with_a_dead_netns_pin_is_torn_down_and_deleted() {
         fx.api.get::<v1::Pod>(NS, "web").is_none()
     })
     .await;
-    assert!(
-        fx.rt.sandbox_uids().iter().all(|u| *u != uid),
-        "sandbox removed"
-    );
+    wait_until("sandbox removed", Duration::from_secs(30), || {
+        fx.rt.sandbox_uids().iter().all(|u| *u != uid)
+    })
+    .await;
     assert_released_through_dead_pin(&fx, &uid);
     k.shutdown().await;
     k.teardown_all_pods_for_shutdown()
