@@ -15458,3 +15458,172 @@ async fn psa_namespace_exemption_applies_through_shipped_https_entry_point() {
     }
     handle.shutdown().await.unwrap();
 }
+
+/// D-1: Shipped-server proof that a Windows-OS Pod admitted by PSA in a
+/// `restricted` namespace is scheduled to the Linux node and rejected by the
+/// in-process kubelet with `phase=Failed`, `reason=PodOSNotSupported`, exact
+/// upstream message, Warning event, and zero sandboxes/containers created
+/// (upstream `pkg/kubelet/lifecycle/predicate.go:140-146,299-305`,
+/// `pkg/kubelet/kubelet.go:2640-2648,2919-2931`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pod_os_windows_rejected_by_in_process_kubelet_through_shipped_https() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // Discovery check through the shipped HTTPS server.
+    let (st, disc) = raw_https_get(handle.local_addr(), "/api/v1", &ca_pem, admin).await;
+    assert_eq!(st, 200, "discovery /api/v1: {disc}");
+    assert!(
+        disc.contains("\"name\":\"pods\""),
+        "discovery must list pods: {disc}"
+    );
+
+    let ns = "pod-os-restricted-e2e";
+    let ns_body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {
+            "name": ns,
+            "labels": {"pod-security.kubernetes.io/enforce": "restricted"}
+        }
+    })
+    .to_string();
+    let (st, body) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces",
+        &ca_pem,
+        admin,
+        &ns_body,
+    )
+    .await;
+    assert_eq!(st, 201, "create restricted namespace: {body}");
+
+    let sa_body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": {"name": "default", "namespace": ns}
+    })
+    .to_string();
+    let (st, _) = raw_https_post_json(
+        handle.local_addr(),
+        &format!("/api/v1/namespaces/{ns}/serviceaccounts"),
+        &ca_pem,
+        admin,
+        &sa_body,
+    )
+    .await;
+    assert!(st == 201 || st == 409, "ensure default SA: {st}");
+
+    // Windows-OS Pod skips Linux-only restricted PSA checks (matching upstream)
+    // and is admitted by the API server, then rejected by the Linux kubelet.
+    let win_pod = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "win-pod"},
+        "spec": {
+            "os": {"name": "windows"},
+            "automountServiceAccountToken": false,
+            "securityContext": {"runAsNonRoot": true},
+            "containers": [{"name": "c", "image": "busybox"}]
+        }
+    })
+    .to_string();
+    let (st, body) = raw_https_post_json(
+        handle.local_addr(),
+        &format!("/api/v1/namespaces/{ns}/pods"),
+        &ca_pem,
+        admin,
+        &win_pod,
+    )
+    .await;
+    assert_eq!(st, 201, "windows pod admitted by PSA: {body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let pod_uid = created["metadata"]["uid"].as_str().unwrap().to_owned();
+
+    // Wait for the scheduler + in-process Linux kubelet to reject the pod.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let pod_json = loop {
+        let (st, body) = raw_https_get(
+            handle.local_addr(),
+            &format!("/api/v1/namespaces/{ns}/pods/win-pod"),
+            &ca_pem,
+            admin,
+        )
+        .await;
+        assert_eq!(st, 200, "get win-pod: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if v["status"]["phase"] == "Failed" {
+            break v;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for kubelet PodOSNotSupported rejection; last pod: {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    assert!(
+        !pod_json["spec"]["nodeName"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "pod must have been scheduled to the node: {pod_json}"
+    );
+    assert_eq!(pod_json["status"]["phase"], "Failed");
+    assert_eq!(pod_json["status"]["reason"], "PodOSNotSupported");
+    assert_eq!(
+        pod_json["status"]["message"],
+        "Pod was rejected: Failed to admit pod as the OS field doesn't match node OS"
+    );
+    assert!(
+        pod_json["status"]["containerStatuses"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "rejected pod must have no containerStatuses: {pod_json}"
+    );
+
+    // Confirm the runtime never created a sandbox or container for the rejected pod.
+    let fake = handle.fake_kubelet().expect("fake kubelet handles");
+    let ops = fake.runtime.ops();
+    assert!(
+        ops.iter().all(|o| !o.op.contains(&pod_uid)),
+        "rejected pod must never reach runtime: {ops:?}"
+    );
+    assert!(
+        fake.runtime
+            .containers()
+            .iter()
+            .all(|c| c.pod_uid != pod_uid),
+        "rejected pod must create zero containers"
+    );
+
+    // Confirm Warning Event with reason PodOSNotSupported was emitted.
+    let (st, ev_body) = raw_https_get(
+        handle.local_addr(),
+        &format!("/api/v1/namespaces/{ns}/events"),
+        &ca_pem,
+        admin,
+    )
+    .await;
+    assert_eq!(st, 200, "list events: {ev_body}");
+    let ev_list: serde_json::Value = serde_json::from_str(&ev_body).unwrap();
+    let items = ev_list["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|e| {
+            e["involvedObject"]["uid"] == pod_uid
+                && e["type"] == "Warning"
+                && e["reason"] == "PodOSNotSupported"
+                && e["message"] == "Failed to admit pod as the OS field doesn't match node OS"
+        }),
+        "expected Warning PodOSNotSupported event, got: {items:?}"
+    );
+
+    handle.shutdown().await.unwrap();
+}

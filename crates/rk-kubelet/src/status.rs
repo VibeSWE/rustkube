@@ -582,6 +582,37 @@ fn pod_conditions(
     conds
 }
 
+/// Builds the `PodStatus` written when kubelet admission rejects a pod.
+///
+/// Mirrors upstream `pkg/kubelet/kubelet.go:2640-2648` (`Kubelet.rejectPod`)
+/// and `pkg/kubelet/status/status_manager.go:979-985` (`updateStatusInternal`
+/// `StartTime` defaulting): sets `phase: "Failed"`, `reason`,
+/// `message: "Pod was rejected: <message>"`, `qosClass`, and preserves or
+/// initializes `startTime`, leaving container statuses and host/pod IPs empty.
+/// Non-kubelet conditions (such as `PodScheduled`) are preserved by
+/// [`StatusManager::sync`].
+#[must_use]
+pub fn rejected_pod_status(
+    pod: &v1::Pod,
+    reason: &str,
+    message: &str,
+    now: SystemTime,
+) -> v1::PodStatus {
+    let start_time = pod
+        .status
+        .start_time
+        .filter(|t| !t.is_zero())
+        .unwrap_or_else(|| to_time(now));
+    v1::PodStatus {
+        qos_class: qos_class(pod).to_owned(),
+        phase: "Failed".to_owned(),
+        reason: reason.to_owned(),
+        message: format!("Pod was rejected: {message}"),
+        start_time: Some(start_time),
+        ..v1::PodStatus::default()
+    }
+}
+
 /// Computes the full `PodStatus` (pure). `pod.status` supplies previous
 /// condition transition times and scheduler-owned conditions.
 #[must_use]

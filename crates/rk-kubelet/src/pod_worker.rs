@@ -58,7 +58,7 @@ use crate::runtime::{
 };
 use crate::status::{
     ContainerView, PodStatusInput, compute_pod_status, is_sidecar, is_terminal_phase,
-    regular_containers_done, restart_policy,
+    regular_containers_done, rejected_pod_status, restart_policy,
 };
 use crate::volumes::{
     PodVolumes, VolumeManager, VolumeSources, container_mounts, fetch_volume_sources_with,
@@ -327,6 +327,45 @@ pub(crate) struct Worker<E: KubeletEnv> {
     st: PodState,
 }
 
+/// Upstream `pkg/kubelet/lifecycle/predicate.go:137` rejection message when
+/// `metadata.labels["kubernetes.io/os"]` does not match the node OS.
+const MSG_POD_OS_SELECTOR_MISMATCH: &str =
+    "Failed to admit pod as the `kubernetes.io/os` label doesn't match node label";
+
+/// Upstream `pkg/kubelet/lifecycle/predicate.go:144` rejection message when
+/// `spec.os.name` does not match the node OS.
+const MSG_POD_OS_NOT_SUPPORTED: &str = "Failed to admit pod as the OS field doesn't match node OS";
+
+/// Evaluates kubelet pod-OS admission predicates before a pod may create any
+/// sandbox or container.
+///
+/// Mirrors upstream `pkg/kubelet/lifecycle/predicate.go:133-146,275-305`
+/// (`predicateAdmitHandler.Admit`, `rejectPodAdmissionBasedOnOSSelector`,
+/// `rejectPodAdmissionBasedOnOSField`).
+pub(crate) fn admit_pod(pod: &v1::Pod) -> std::result::Result<(), (&'static str, &'static str)> {
+    if pod
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(crate::node::labels::OS))
+        .is_some_and(|os_label| os_label != crate::node::NODE_OS)
+    {
+        return Err((
+            reason::POD_OS_SELECTOR_NODE_LABEL_DOES_NOT_MATCH,
+            MSG_POD_OS_SELECTOR_MISMATCH,
+        ));
+    }
+    if pod
+        .spec
+        .os
+        .as_deref()
+        .is_some_and(|pod_os| pod_os.name != crate::node::NODE_OS)
+    {
+        return Err((reason::POD_OS_NOT_SUPPORTED, MSG_POD_OS_NOT_SUPPORTED));
+    }
+    Ok(())
+}
+
 /// Runs the worker for `uid` to completion (or kubelet shutdown).
 pub(crate) async fn run_worker<E: KubeletEnv>(
     sh: Arc<Shared<E>>,
@@ -435,6 +474,14 @@ impl<E: KubeletEnv> Worker<E> {
         // `Succeeded` / `Failed` (or been deleted) while it waited, and the
         // copy taken at spawn time is stale.
         self.refresh();
+        if !self.should_terminate() {
+            if let Err((why, msg)) = admit_pod(&self.pod) {
+                if Box::pin(self.reject_pod(why, msg)).await {
+                    Box::pin(self.finish()).await;
+                }
+                return;
+            }
+        }
         self.sh.registry.set_stage(&self.uid, WorkerStage::Syncing);
         let resync = self.sh.config.pod_resync;
         loop {
@@ -467,6 +514,51 @@ impl<E: KubeletEnv> Worker<E> {
         if Box::pin(self.terminate()).await {
             Box::pin(self.finish()).await;
         }
+    }
+
+    /// Rejects a pod at kubelet admission without ever invoking the runtime,
+    /// volume manager, or network plugin.
+    ///
+    /// Mirrors upstream `pkg/kubelet/kubelet.go:2640-2648,2919-2931`
+    /// (`Kubelet.rejectPod` + `HandlePodAdditions`). Returns `false` if kubelet
+    /// shutdown interrupted status recording before completion.
+    async fn reject_pod(&mut self, why: &str, msg: &str) -> bool {
+        self.record("", EventType::Warning, why, msg).await;
+        let mut delay = defaults::CLEANUP_RETRY_INITIAL;
+        loop {
+            self.refresh();
+            if self.removed
+                || self.st.recorded_terminal
+                || self.pod.metadata.deletion_timestamp.is_some()
+            {
+                break;
+            }
+            let pod = Arc::clone(&self.pod);
+            let status = rejected_pod_status(&pod, why, msg, self.sh.deps.clock.now());
+            match self.sh.status.sync(&pod, &status).await {
+                Ok(crate::status::StatusWrite::Gone) => {
+                    self.removed = true;
+                    break;
+                }
+                Ok(crate::status::StatusWrite::Updated | crate::status::StatusWrite::Unchanged) => {
+                    break;
+                }
+                Err(e) => {
+                    self.record("", EventType::Warning, reason::FAILED_SYNC, &e.to_string())
+                        .await;
+                    if !self.wait(delay).await {
+                        return false;
+                    }
+                    delay = (delay * 2).min(defaults::CLEANUP_RETRY_MAX);
+                }
+            }
+        }
+        self.st.terminal = true;
+        self.st.recorded_terminal = true;
+        self.sh
+            .registry
+            .set_stage(&self.uid, WorkerStage::Terminated);
+        true
     }
 
     /// Re-reads the latest desired state; `true` if startup must stop
