@@ -30,7 +30,7 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 
 use crate::auth::{
-    Credentials, KubeletAuthenticator, KubeletAuthorizer, authorize_route,
+    Credentials, KubeletAuthenticator, KubeletAuthorizer, authorize_route_async,
     is_unauthenticated_identity,
 };
 use crate::backend::{
@@ -100,6 +100,96 @@ impl TlsMaterial {
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(cfg)
     }
+}
+
+/// A serving certificate + key that can be replaced while the server runs
+/// (kubelet serving-certificate rotation, see
+/// [`KubeletServer::with_serving_cert`]): every NEW TLS handshake presents
+/// the current pair; established connections and upgraded streams keep
+/// theirs. A pair whose key does not match its leaf is refused, so a bad
+/// rotation never replaces a working certificate.
+pub struct ReloadableServingCert {
+    current: std::sync::RwLock<Arc<rustls::sign::CertifiedKey>>,
+}
+
+impl core::fmt::Debug for ReloadableServingCert {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReloadableServingCert")
+            .field("key", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReloadableServingCert {
+    /// Starts with `cert_chain` (leaf first) and its private `key`.
+    ///
+    /// # Errors
+    /// An empty chain, an unsupported key, or a key that does not match the leaf.
+    pub fn new(
+        cert_chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self, BackendError> {
+        Ok(Self {
+            current: std::sync::RwLock::new(certified_key(cert_chain, key)?),
+        })
+    }
+
+    /// Atomically replaces the pair presented by new handshakes.
+    ///
+    /// # Errors
+    /// See [`Self::new`]; the current pair is then kept.
+    pub fn replace(
+        &self,
+        cert_chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<(), BackendError> {
+        let next = certified_key(cert_chain, key)?;
+        *self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+        Ok(())
+    }
+
+    /// The leaf certificate new handshakes present.
+    #[must_use]
+    pub fn current_leaf(&self) -> Option<CertificateDer<'static>> {
+        self.current().cert.first().cloned()
+    }
+
+    fn current(&self) -> Arc<rustls::sign::CertifiedKey> {
+        Arc::clone(
+            &self
+                .current
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+impl rustls::server::ResolvesServerCert for ReloadableServingCert {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.current())
+    }
+}
+
+fn certified_key(
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<rustls::sign::CertifiedKey>, BackendError> {
+    if cert_chain.is_empty() {
+        return Err(BackendError::bad_request(
+            "tls: empty serving certificate chain",
+        ));
+    }
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    rustls::sign::CertifiedKey::from_der(cert_chain, key, &provider)
+        .map(Arc::new)
+        .map_err(|e| BackendError::bad_request(format!("tls: serving certificate: {e}")))
 }
 
 /// Resource and concurrency caps enforced by [`KubeletServer`].
@@ -349,6 +439,17 @@ impl KubeletServer {
         self
     }
 
+    /// Serve the (rotatable) `cert` instead of the [`TlsMaterial`] pair given
+    /// to [`Self::new`] (whose client CA verification is kept): every new
+    /// handshake presents [`ReloadableServingCert`]'s current pair.
+    #[must_use]
+    pub fn with_serving_cert(mut self, cert: Arc<ReloadableServingCert>) -> Self {
+        let mut cfg = (*self.tls).clone();
+        cfg.cert_resolver = cert;
+        self.tls = Arc::new(cfg);
+        self
+    }
+
     /// Override default [`ServerLimits`].
     #[must_use]
     pub const fn with_limits(mut self, limits: ServerLimits) -> Self {
@@ -573,13 +674,15 @@ async fn handle_request(
     }
 
     // 4. Kubelet `nodes/<subresource>` authorization (`403 Forbidden`).
-    if !authorize_route(
+    if !authorize_route_async(
         &*state.authz,
         &identity,
         &route,
         req.method(),
         &state.node_name,
-    ) {
+    )
+    .await
+    {
         return body::forbidden("not authorized for kubelet endpoint");
     }
 

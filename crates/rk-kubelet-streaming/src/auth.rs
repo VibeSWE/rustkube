@@ -166,6 +166,18 @@ pub struct AuthzAttrs<'a> {
 pub trait KubeletAuthorizer: Send + Sync + 'static {
     /// Return `true` only when `identity` is explicitly allowed to perform `attrs`.
     fn authorize(&self, identity: &Identity, attrs: &AuthzAttrs<'_>) -> bool;
+
+    /// Async authorization hook (e.g. a remote `SubjectAccessReview`, upstream
+    /// kubelet `--authorization-mode=Webhook`); the server always calls this one.
+    /// Defaults to calling [`Self::authorize`]. Any error must deny (`false`).
+    fn authorize_async<'a>(
+        &'a self,
+        identity: &'a Identity,
+        attrs: AuthzAttrs<'a>,
+    ) -> crate::backend::BoxFuture<'a, bool> {
+        let allowed = self.authorize(identity, &attrs);
+        Box::pin(async move { allowed })
+    }
 }
 
 /// [`KubeletAuthorizer`] backed by any [`rk_authz::Authorizer`] (e.g.
@@ -280,6 +292,35 @@ pub fn authorize_route(
     false
 }
 
+/// [`authorize_route`] through [`KubeletAuthorizer::authorize_async`] (same
+/// permissions and `/healthz` fallback); what the server evaluates per request.
+pub async fn authorize_route_async(
+    authorizer: &dyn KubeletAuthorizer,
+    identity: &Identity,
+    route: &Route,
+    method: &Method,
+    node_name: &str,
+) -> bool {
+    let perm = route_permission(route, method);
+    let attrs = AuthzAttrs {
+        verb: perm.verb,
+        subresource: perm.subresource,
+        node_name,
+    };
+    if authorizer.authorize_async(identity, attrs).await {
+        return true;
+    }
+    if matches!(route, Route::Healthz) {
+        let fallback = AuthzAttrs {
+            verb: perm.verb,
+            subresource: SUBRESOURCE_PROXY,
+            node_name,
+        };
+        return authorizer.authorize_async(identity, fallback).await;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +342,84 @@ mod tests {
                 && attrs.subresource == self.subresource
                 && attrs.node_name == self.node
         }
+    }
+
+    /// Only answers through the async hook (a remote `SubjectAccessReview`
+    /// stand-in): its sync `authorize` always denies.
+    struct AsyncOnly(SubresourceAllow);
+
+    impl KubeletAuthorizer for AsyncOnly {
+        fn authorize(&self, _identity: &Identity, _attrs: &AuthzAttrs<'_>) -> bool {
+            false
+        }
+
+        fn authorize_async<'a>(
+            &'a self,
+            identity: &'a Identity,
+            attrs: AuthzAttrs<'a>,
+        ) -> crate::backend::BoxFuture<'a, bool> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                self.0.authorize(identity, &attrs)
+            })
+        }
+    }
+
+    /// The server's per-request check goes through `authorize_async` with
+    /// the same permission mapping and `/healthz` fallback as the sync path;
+    /// the default hook delegates to the sync `authorize`.
+    #[tokio::test]
+    async fn async_route_authorization_uses_the_async_hook() {
+        let id = Identity::new("kube-apiserver-kubelet-client");
+        let ctr = ContainerRef {
+            pod: PodRef {
+                namespace: "default".into(),
+                name: "web".into(),
+                uid: None,
+            },
+            container: "app".into(),
+        };
+        let exec = Route::Exec(ctr.clone());
+        let logs = Route::ContainerLogs(ctr);
+        let proxy_create = AsyncOnly(SubresourceAllow {
+            verb: "create",
+            subresource: SUBRESOURCE_PROXY,
+            node: "node-1",
+        });
+        for (route, method, node, want) in [
+            (&exec, Method::POST, "node-1", true),
+            (&exec, Method::POST, "node-2", false),
+            (&exec, Method::GET, "node-1", false),
+            (&logs, Method::GET, "node-1", false),
+        ] {
+            let got = authorize_route_async(&proxy_create, &id, route, &method, node).await;
+            assert_eq!(got, want, "{route:?} {method} {node}");
+        }
+        // The sync path never consults the async hook.
+        assert!(!authorize_route(
+            &proxy_create,
+            &id,
+            &exec,
+            &Method::POST,
+            "node-1"
+        ));
+        // `/healthz` falls back to `nodes/proxy` through the async hook too.
+        let proxy_get = AsyncOnly(SubresourceAllow {
+            verb: "get",
+            subresource: SUBRESOURCE_PROXY,
+            node: "node-1",
+        });
+        assert!(
+            authorize_route_async(&proxy_get, &id, &Route::Healthz, &Method::GET, "node-1").await
+        );
+        // Default hook = sync `authorize`.
+        let sync_only = SubresourceAllow {
+            verb: "get",
+            subresource: SUBRESOURCE_PROXY,
+            node: "node-1",
+        };
+        assert!(authorize_route_async(&sync_only, &id, &logs, &Method::GET, "node-1").await);
+        assert!(!authorize_route_async(&sync_only, &id, &logs, &Method::GET, "node-2").await);
     }
 
     #[test]

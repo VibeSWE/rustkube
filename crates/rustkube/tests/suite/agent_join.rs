@@ -13,9 +13,12 @@
 //! its own Pod netns behind a veth, joined by an inter-worker veth link
 //! with static routes) and sends HTTP Pod -> Pod IP and Pod -> ClusterIP
 //! across the workers through the kernel `nf_tables` DNAT rules each
-//! worker's `rk-proxy` programs in its own netns.
+//! worker's `rk-proxy` programs in its own netns. The agent's kubelet
+//! endpoint (`--kubelet-port`): [`endpoint`].
 
 #![allow(clippy::print_stderr)] // netns test progress / skip diagnostics
+
+mod endpoint;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -1391,7 +1394,13 @@ async fn csrs_by(admin: &RemoteClient, user: &str) -> usize {
         .unwrap()
         .items
         .iter()
-        .filter(|c| c.0.spec.username == user && c.0.status.certificate.is_some())
+        .filter(|c| {
+            // Client certificates only (the kubelet endpoint's serving
+            // CSRs are requested as the node too).
+            c.0.spec.username == user
+                && c.0.spec.signer_name == SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+                && c.0.status.certificate.is_some()
+        })
         .count()
 }
 
@@ -1755,34 +1764,49 @@ async fn create_csr_as(
     (created, g)
 }
 
-/// An operator (cluster-admin) approves CSR `name`.
+/// An operator (cluster-admin) approves CSR `name` (retrying RV conflicts).
 async fn approve(admin: &RemoteClient, name: &str) {
-    let mut c = get::<Kube<CertificateSigningRequest>>(admin, None, name)
-        .await
-        .unwrap();
-    c.0.status
-        .conditions
-        .push(rk_api_certificates::CertificateSigningRequestCondition {
-            type_: "Approved".to_owned(),
-            status: "True".to_owned(),
-            reason: "OperatorApproved".to_owned(),
-            message: "approved by an operator".to_owned(),
-            ..rk_api_certificates::CertificateSigningRequestCondition::default()
-        });
-    admin
-        .update_subresource_typed(
-            &ctx(),
-            &ObjectRef::new(
-                Kube::<CertificateSigningRequest>::gvr(),
-                NamespaceScope::Cluster,
-                name,
-            ),
-            &Subresource::Custom("approval".to_owned()),
-            &c,
-            &UpdateOptions::default(),
-        )
-        .await
-        .unwrap();
+    for _ in 0..5 {
+        let mut c = get::<Kube<CertificateSigningRequest>>(admin, None, name)
+            .await
+            .unwrap();
+        if c.0
+            .status
+            .conditions
+            .iter()
+            .any(|cond| cond.type_ == "Approved" && cond.status == "True")
+        {
+            return;
+        }
+        c.0.status
+            .conditions
+            .push(rk_api_certificates::CertificateSigningRequestCondition {
+                type_: "Approved".to_owned(),
+                status: "True".to_owned(),
+                reason: "OperatorApproved".to_owned(),
+                message: "approved by an operator".to_owned(),
+                ..rk_api_certificates::CertificateSigningRequestCondition::default()
+            });
+        match admin
+            .update_subresource_typed(
+                &ctx(),
+                &ObjectRef::new(
+                    Kube::<CertificateSigningRequest>::gvr(),
+                    NamespaceScope::Cluster,
+                    name,
+                ),
+                &Subresource::Custom("approval".to_owned()),
+                &c,
+                &UpdateOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => return,
+            Err(e) if e.is_conflict() => continue,
+            Err(e) => panic!("approve CSR {name}: {e:?}"),
+        }
+    }
+    panic!("approve CSR {name}: exceeded conflict retries");
 }
 
 /// An R2-era issued CSR: approved and issued (valid `validity_secs`)
@@ -2431,7 +2455,7 @@ async fn concurrent_enrollments_sharing_a_data_dir_serialize_on_the_enroll_lock(
     server.shutdown().await.unwrap();
 }
 
-/// Every CSR whose PKCS#10 subject is `system:node:<node>`.
+/// Every client-certificate CSR whose PKCS#10 subject is `system:node:<node>`.
 async fn csrs_for_node(admin: &RemoteClient, node: &str) -> Vec<CertificateSigningRequest> {
     let cn = format!("system:node:{node}");
     admin
@@ -2446,12 +2470,13 @@ async fn csrs_for_node(admin: &RemoteClient, node: &str) -> Vec<CertificateSigni
         .into_iter()
         .map(|c| c.0)
         .filter(|c| {
-            c.spec
-                .request
-                .as_deref()
-                .and_then(|r| rk_authn::parse_csr_pem(r).ok())
-                .and_then(|p| p.subject_cn)
-                .is_some_and(|got| got == cn)
+            c.spec.signer_name == SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+                && c.spec
+                    .request
+                    .as_deref()
+                    .and_then(|r| rk_authn::parse_csr_pem(r).ok())
+                    .and_then(|p| p.subject_cn)
+                    .is_some_and(|got| got == cn)
         })
         .collect()
 }
@@ -4670,10 +4695,18 @@ async fn node_kubeconfig_joins_a_tainted_labelled_worker_without_enrollment() {
     cfg.labels = BTreeMap::from([("rustkube.io/pool".to_owned(), "interop".to_owned())]);
     let agent = Box::pin(start_agent(cfg)).await.unwrap();
     assert_eq!(agent.cert_path(), kubeconfig.as_path());
-    assert!(
-        !dir.join(node).join("pki").exists(),
-        "a static credential writes no enrollment state"
-    );
+    // (`pki/` may hold the kubelet endpoint's serving pair.)
+    let pki = dir.join(node).join("pki");
+    for enrollment in [
+        rustkube::agent::CLIENT_CERT_FILE,
+        PENDING_ENROLLMENT_FILE,
+        ENROLL_LOCK_FILE,
+    ] {
+        assert!(
+            !pki.join(enrollment).exists(),
+            "a static credential writes no enrollment state ({enrollment})"
+        );
+    }
 
     // Node Ready (and no longer not-ready-tainted), with the registration
     // taint and labels.

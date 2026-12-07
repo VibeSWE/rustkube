@@ -91,6 +91,8 @@ pub use config::{
 pub use error::{ErrorKind, ServerError};
 pub use ha_server::{CONTROLLER_MANAGER_LEASE_NAME, SCHEDULER_LEASE_NAME};
 pub use ha_voter::{HaVoter, HaVoterConfig};
+pub use node_proxy::{NodeKubeletSources, node_kubelet_server};
+pub use node_stream::NodeRuntime;
 pub use pki::ClusterPki;
 pub use rk_apiserver::{CompactionConfig, CompactionStats};
 #[cfg(feature = "cri")]
