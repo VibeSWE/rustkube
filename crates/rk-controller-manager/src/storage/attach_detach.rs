@@ -776,17 +776,20 @@ where
         va: &VolumeAttachment,
         now: RuntimeInstant,
     ) -> Detach {
+        // Require verified volume identity (cached from this controller,
+        // reported on the node, or matching the PV / inline CSI spec hash)
+        // before authorizing any detach, including force-detach on a missing,
+        // out-of-service, or unhealthy node.
+        let Some(id) = self.identity(va, node) else {
+            return Detach::Wait(None);
+        };
         let Some(node) = node else {
             return Detach::Now { force: true };
         };
         if out_of_service(node) {
             return Detach::Now { force: true };
         }
-        // An attachment whose volume identity is unknown is treated as
-        // mounted: never detach a disk we cannot prove is unused.
-        let in_use = self
-            .identity(va, Some(node))
-            .is_none_or(|id| node.status.volumes_in_use.contains(&id.unique()));
+        let in_use = node.status.volumes_in_use.contains(&id.unique());
         if !in_use {
             return Detach::Now { force: false };
         }

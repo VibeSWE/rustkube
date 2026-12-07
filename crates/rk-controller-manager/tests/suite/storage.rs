@@ -870,10 +870,11 @@ async fn missing_pv_attachment_survives_restart_until_unmounted() {
 }
 
 /// served-surface `storage.k8s.io`: a user-created / external
-/// `VolumeAttachment` (not named `csi-<sha256>`) is never deleted by the
+/// `VolumeAttachment` (not named `csi-<sha256>`, or named like `csi-<64 hex>`
+/// with no verifiable CSI volume identity) is never deleted by the
 /// attach/detach controller -- not even on a node that does not exist --
-/// while a stale controller-owned `csi-<sha256>` attachment on that same
-/// missing node is still force-detached.
+/// while a stale controller-owned `csi-<sha256>` attachment backed by its real
+/// CSI PV on that same missing node is still force-detached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unowned_volume_attachment_is_never_detached() {
     let server = FakeServer::new();
@@ -889,11 +890,15 @@ async fn unowned_volume_attachment_is_never_detached() {
         va.spec.source.persistent_volume_name = Some(format!("{name}-pv"));
         server.create_now(va)
     };
+    let forged_csi = format!("csi-{}", "0".repeat(64));
     // `kubectl create` of a standalone attachment on a missing node.
     external("surface-va", "node-a");
+    // Syntactically `csi-<64 hex>` on a missing node, but unresolved identity.
+    external(&forged_csi, "node-a");
     // An external attachment on an existing node whose volume is unknown.
     external("external-va", FAKE_NODE);
-    // Stale controller-owned attachment on the same missing node.
+    // Stale controller-owned attachment backed by its real CSI PV on the same missing node.
+    bound_pair(&server, "own", "stale", DRIVER);
     let stale = va_for("stale", "node-a");
     let stale_name = stale.metadata.name.clone();
     server.create_now(stale);
@@ -914,10 +919,13 @@ async fn unowned_volume_attachment_is_never_detached() {
         Duration::from_millis(900),
         || {
             let vas = attachments(&server);
-            ["surface-va", "external-va"].iter().all(|n| {
-                vas.iter()
-                    .any(|va| va.metadata.name == *n && va.metadata.deletion_timestamp.is_none())
-            })
+            ["surface-va", forged_csi.as_str(), "external-va"]
+                .iter()
+                .all(|n| {
+                    vas.iter().any(|va| {
+                        va.metadata.name == *n && va.metadata.deletion_timestamp.is_none()
+                    })
+                })
         },
     )
     .await;
