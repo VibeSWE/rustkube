@@ -944,6 +944,116 @@ impl KmsEnvelopeTransformer {
         Ok((plain, stale))
     }
 
+    /// Decrypts an upstream envelope **cold** (bypassing the DEK cache so the KMS
+    /// provider's `Decrypt` is always exercised).
+    pub fn decrypt_cold(
+        &self,
+        storage_key: &[u8],
+        stored: &[u8],
+    ) -> Result<(Zeroizing<Vec<u8>>, bool), KmsError> {
+        self.decrypt_inner(storage_key, stored, true, StaleAgainst::Published)
+    }
+
+    /// Derives a fresh, zero-user-data canary envelope under the SAME KMS `key_id`
+    /// and wrapped DEK source as `sample_stored` (bound to `canary_storage_key`),
+    /// cold-verifying both the sample ciphertext and the derived canary through
+    /// KMS `Decrypt` (DEK cache bypassed).
+    pub fn derive_canary_from_stored(
+        &self,
+        sample_storage_key: &[u8],
+        sample_stored: &[u8],
+        canary_storage_key: &[u8],
+        canary_plaintext: &[u8],
+    ) -> Result<(String, Bytes), KmsError> {
+        let Some(body) = sample_stored.strip_prefix(&*self.prefix) else {
+            return Err(err(
+                KmsErrorKind::UnknownPrefix,
+                "stored value does not match this kms provider prefix",
+            ));
+        };
+        let o = envelope::decode(body)?;
+        // Cold unwrap via KMS Decrypt, then verify the sample itself opens cleanly.
+        let seed = self.unwrap_seed(&o)?;
+        let _sample_plain = envelope::open_data(
+            o.dek_source_type,
+            &seed,
+            sample_storage_key,
+            o.encrypted_data,
+        )?;
+        let mut data =
+            Vec::with_capacity(envelope::INFO_LEN + NONCE_LEN + canary_plaintext.len() + TAG_LEN);
+        envelope::seal_data(
+            o.dek_source_type,
+            &seed,
+            canary_storage_key,
+            canary_plaintext,
+            &mut data,
+        )?;
+        let annotations = o.annotations_map();
+        let mut out = Vec::with_capacity(
+            self.prefix.len()
+                + envelope::encoded_len_hint(
+                    data.len(),
+                    o.key_id,
+                    o.encrypted_dek_source,
+                    &annotations,
+                ),
+        );
+        out.extend_from_slice(&self.prefix);
+        envelope::encode(
+            &mut out,
+            &data,
+            o.key_id,
+            o.encrypted_dek_source,
+            &annotations,
+            o.dek_source_type,
+        );
+        let (back, _stale) =
+            self.decrypt_inner(canary_storage_key, &out, true, StaleAgainst::Published)?;
+        if back.as_slice() != canary_plaintext {
+            return Err(err(
+                KmsErrorKind::AuthenticationFailed,
+                "derived canary cold round trip mismatch",
+            ));
+        }
+        Ok((o.key_id.to_owned(), Bytes::from(out)))
+    }
+
+    /// Encrypts `canary_plaintext` under `canary_storage_key` with the current write
+    /// key and immediately decrypts the resulting envelope **cold** (bypassing the
+    /// DEK cache). Clears the DEK cache on failure so an unreadable seed is never
+    /// retained in memory.
+    pub fn encrypt_and_verify_canary_cold(
+        &self,
+        canary_storage_key: &[u8],
+        canary_plaintext: &[u8],
+    ) -> Result<(String, Bytes), KmsError> {
+        let mut out = Vec::new();
+        self.encrypt_into(canary_storage_key, canary_plaintext, &mut out)?;
+        match self.decrypt_inner(canary_storage_key, &out, true, StaleAgainst::Published) {
+            Ok((back, _stale)) if back.as_slice() == canary_plaintext => {}
+            Ok(_) => {
+                self.clear_dek_cache();
+                return Err(err(
+                    KmsErrorKind::AuthenticationFailed,
+                    "canary cold round trip mismatch",
+                ));
+            }
+            Err(e) => {
+                self.clear_dek_cache();
+                return Err(e);
+            }
+        }
+        let Some(key_id) = envelope::extract_kms_v2_key_id(&out)? else {
+            self.clear_dek_cache();
+            return Err(err(
+                KmsErrorKind::CorruptEnvelope,
+                "canary missing kms v2 key id",
+            ));
+        };
+        Ok((key_id, Bytes::from(out)))
+    }
+
     /// Startup / reload gate for this provider: encrypts a probe for `storage_key`
     /// (polling `Status` and wrapping a seed via `Encrypt` as needed) and then decrypts
     /// it **cold**, calling the plugin's `Decrypt` on the exact wrapped seed, key id and
@@ -1058,12 +1168,13 @@ impl Transformer {
         &self,
         storage_key: &[u8],
         stored: &[u8],
+        cold: bool,
         against: StaleAgainst<'_>,
     ) -> Result<(Zeroizing<Vec<u8>>, bool), KmsError> {
         match self {
             Self::Identity => Err(err(KmsErrorKind::UnknownPrefix, "identity cannot decrypt")),
             Self::Aead(t) => t.decrypt(storage_key, stored).map(|p| (p, false)),
-            Self::Kms(t) => t.decrypt_inner(storage_key, stored, false, against),
+            Self::Kms(t) => t.decrypt_inner(storage_key, stored, cold, against),
         }
     }
 }
@@ -1182,7 +1293,22 @@ impl TransformerChain {
     /// * no `k8s:enc:` prefix → plaintext only if identity is configured, otherwise
     ///   [`KmsErrorKind::UnencryptedValue`].
     pub fn decrypt(&self, storage_key: &[u8], stored: &Bytes) -> Result<Decrypted, KmsError> {
-        match self.route(storage_key, stored, StaleAgainst::Published)? {
+        self.decrypt_with(storage_key, stored, false)
+    }
+
+    /// Same as [`TransformerChain::decrypt`], bypassing the KMS DEK cache (`cold`) so
+    /// the KMS provider's `Decrypt` is always called.
+    pub fn decrypt_cold(&self, storage_key: &[u8], stored: &Bytes) -> Result<Decrypted, KmsError> {
+        self.decrypt_with(storage_key, stored, true)
+    }
+
+    fn decrypt_with(
+        &self,
+        storage_key: &[u8],
+        stored: &Bytes,
+        cold: bool,
+    ) -> Result<Decrypted, KmsError> {
+        match self.route(storage_key, stored, cold, StaleAgainst::Published)? {
             Routed::Plain { stale } => Ok(Decrypted {
                 value: stored.clone(),
                 stale,
@@ -1191,6 +1317,56 @@ impl TransformerChain {
                 value: Bytes::from(core::mem::take(&mut *plain)),
                 stale,
             }),
+        }
+    }
+
+    /// Derives and cold-verifies a canary envelope for the KMS key id of `sample_stored`.
+    pub fn derive_canary_from_stored(
+        &self,
+        sample_storage_key: &[u8],
+        sample_stored: &[u8],
+        canary_storage_key: &[u8],
+        canary_plaintext: &[u8],
+    ) -> Result<(String, Bytes), KmsError> {
+        for t in &self.providers {
+            if !sample_stored.starts_with(t.prefix()) {
+                continue;
+            }
+            if let Some(kms) = t.as_kms() {
+                return kms.derive_canary_from_stored(
+                    sample_storage_key,
+                    sample_stored,
+                    canary_storage_key,
+                    canary_plaintext,
+                );
+            }
+        }
+        Err(err(
+            KmsErrorKind::UnknownPrefix,
+            "stored value does not match any configured kms provider",
+        ))
+    }
+
+    /// Encrypts and cold-verifies a fresh canary envelope with the chain's write KMS provider.
+    pub fn encrypt_and_verify_canary_cold(
+        &self,
+        canary_storage_key: &[u8],
+        canary_plaintext: &[u8],
+    ) -> Result<(String, Bytes), KmsError> {
+        let Some(kms) = self.first()?.as_kms() else {
+            return Err(err(
+                KmsErrorKind::InvalidConfig,
+                "write provider is not a kms v2 envelope transformer",
+            ));
+        };
+        kms.encrypt_and_verify_canary_cold(canary_storage_key, canary_plaintext)
+    }
+
+    /// Freshly polls `Status` on the chain's write KMS provider and returns its live `key_id`.
+    pub fn active_kms_key_id(&self) -> Result<Option<String>, KmsError> {
+        match self.first()?.as_kms() {
+            Some(kms) => Ok(Some(kms.refresh_status_key()?.key_id.to_string())),
+            None => Ok(None),
         }
     }
 
@@ -1204,7 +1380,12 @@ impl TransformerChain {
         stored: &[u8],
         witnesses: &[StatusWitness],
     ) -> Result<(Zeroizing<Vec<u8>>, bool), KmsError> {
-        match self.route(storage_key, stored, StaleAgainst::Witnessed(witnesses))? {
+        match self.route(
+            storage_key,
+            stored,
+            false,
+            StaleAgainst::Witnessed(witnesses),
+        )? {
             Routed::Plain { stale } => {
                 let mut v = Zeroizing::new(Vec::with_capacity(stored.len()));
                 v.extend_from_slice(stored);
@@ -1218,6 +1399,7 @@ impl TransformerChain {
         &self,
         storage_key: &[u8],
         stored: &[u8],
+        cold: bool,
         against: StaleAgainst<'_>,
     ) -> Result<Routed, KmsError> {
         let mut identity_at = None;
@@ -1227,7 +1409,7 @@ impl TransformerChain {
                 continue;
             }
             if stored.starts_with(t.prefix()) {
-                let (plain, key_stale) = t.decrypt(storage_key, stored, against)?;
+                let (plain, key_stale) = t.decrypt(storage_key, stored, cold, against)?;
                 return Ok(Routed::Decrypted {
                     plain,
                     stale: i != 0 || key_stale,

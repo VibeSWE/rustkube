@@ -497,6 +497,63 @@ pub(crate) fn seal_seed(
     Ok(())
 }
 
+/// Seals `plaintext` under `aad` using `seed` in the same [`DekSourceType`] format
+/// as an existing wrapped DEK source (for deriving zero-secret-data canary envelopes
+/// from historical keys during marker migration).
+pub(crate) fn seal_data(
+    ty: DekSourceType,
+    seed: &SecretKey,
+    aad: &[u8],
+    plaintext: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), KmsError> {
+    match ty {
+        DekSourceType::HkdfSha256XNonceAesGcmSeed => seal_seed(seed, aad, plaintext, out),
+        DekSourceType::AesGcmKey => {
+            let mut nonce = [0u8; NONCE_LEN];
+            fill_random(&mut nonce)?;
+            let unbound = UnboundKey::new(&aead::AES_256_GCM, seed.expose())
+                .map_err(|_err| err(KmsErrorKind::InvalidKey, "bad aes-gcm key"))?;
+            let key = LessSafeKey::new(unbound);
+            out.reserve(NONCE_LEN + plaintext.len() + TAG_LEN);
+            out.extend_from_slice(&nonce);
+            let start = out.len();
+            out.extend_from_slice(plaintext);
+            let Some(tail) = out.get_mut(start..) else {
+                return Err(err(KmsErrorKind::EncryptFailed, "seal buffer"));
+            };
+            let tag = key
+                .seal_in_place_separate_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(aad),
+                    tail,
+                )
+                .map_err(|_err| err(KmsErrorKind::EncryptFailed, "aead seal failed"))?;
+            out.extend_from_slice(tag.as_ref());
+            Ok(())
+        }
+    }
+}
+
+/// Extracts the KMS v2 `key_id` from a full stored value
+/// (`k8s:enc:kms:v2:<provider>:<protobuf>`). Returns `Ok(None)` when `stored` does
+/// not start with [`crate::frame::KMS_V2_PREFIX`].
+pub fn extract_kms_v2_key_id(stored: &[u8]) -> Result<Option<String>, KmsError> {
+    let Some(rest) = stored.strip_prefix(crate::frame::KMS_V2_PREFIX.as_bytes()) else {
+        return Ok(None);
+    };
+    let Some(colon) = rest.iter().position(|&b| b == b':') else {
+        return Err(corrupt("kms v2 envelope missing provider delimiter"));
+    };
+    let Some(body) = rest.get(colon + 1..) else {
+        return Err(corrupt(
+            "kms v2 envelope truncated after provider delimiter",
+        ));
+    };
+    let obj = decode(body)?;
+    Ok(Some(obj.key_id.to_owned()))
+}
+
 /// Upstream `TransformFromStorage` of either DEK source type.
 pub(crate) fn open_data(
     ty: DekSourceType,

@@ -80,6 +80,7 @@ use crate::node_graph::run_node_graph_feeder;
 use crate::node_proxy::{KubeletEndpoint, KubeletEndpointSetup};
 use crate::node_stream::NodeRuntime;
 use crate::pki::{ClusterPki, acquire_init_lock_cancellable, ensure_private_dir};
+use crate::single_marker::admit_single_node_encryption_marker;
 use crate::store::{ControlPlaneStore, ServerStore, build_encryption_config};
 use rk_controller_manager::csr::run_csr_controller;
 use rk_controller_manager::endpointslice::{
@@ -490,6 +491,13 @@ impl SingleNodeServer {
         }
         config.validate()?;
         let (pki, store) = prepare_pki_and_storage(&config, &mut shutdown).await?;
+        let marker_store = ServerStore::single(store.clone(), None);
+        if let Err(e) = admit_single_node_encryption_marker(&marker_store, &mut shutdown).await {
+            drop(marker_store);
+            shutdown_store(store).await;
+            return Err(e);
+        }
+        drop(marker_store);
         Box::pin(start_single_node_with_store(
             config,
             pki,
@@ -539,6 +547,10 @@ impl ControlPlaneServer {
             .await;
         }
         let (pki, store) = prepare_pki_and_server_store(&config, &mut shutdown).await?;
+        if let Err(e) = admit_single_node_encryption_marker(&store, &mut shutdown).await {
+            shutdown_store(store).await;
+            return Err(e);
+        }
         Box::pin(start_single_node_with_store(
             config,
             pki,

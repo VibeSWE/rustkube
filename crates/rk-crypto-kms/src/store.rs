@@ -544,6 +544,26 @@ impl Drop for DrainWriters {
     }
 }
 
+/// Pre-commit gate invoked by [`EncryptedKvStore`] when a write produces a KMS v2
+/// ciphertext whose `key_id` is not yet admitted by the durable cluster encryption
+/// marker. Returning `Err` aborts the write closed BEFORE the inner store transaction
+/// is submitted.
+pub trait WriteKeyGate: Send + Sync {
+    /// Fast synchronous check (no I/O, no allocation) for already-admitted key IDs.
+    fn is_key_admitted(&self, key_id: &str) -> bool;
+
+    /// Slow path (runs only when a write uses a `key_id` not yet admitted): durably
+    /// CAS-appends `{key_id, canary}` to the cluster marker with a cold round-trip
+    /// check. Returning `Err` fails the write closed before the inner store call runs.
+    fn admit_write_key<'a>(
+        &'a self,
+        cfg: &'a EncryptionConfig,
+        storage_key: &'a [u8],
+        key_id: &'a str,
+        ciphertext: &'a Bytes,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + 'a>>;
+}
+
 /// Transparent encryption at rest over any [`KvStore`].
 ///
 /// Keys under a configured resource prefix (default `/registry/secrets/`) are
@@ -558,6 +578,7 @@ impl Drop for DrainWriters {
 pub struct EncryptedKvStore<S> {
     inner: Arc<S>,
     cell: Arc<ConfigCell>,
+    write_key_gate: Option<Arc<dyn WriteKeyGate>>,
 }
 
 impl<S: fmt::Debug> fmt::Debug for EncryptedKvStore<S> {
@@ -574,7 +595,36 @@ impl<S: KvStore> EncryptedKvStore<S> {
         Self {
             inner: Arc::new(inner),
             cell: Arc::new(ConfigCell::new(config)),
+            write_key_gate: None,
         }
+    }
+
+    /// Attaches a pre-commit [`WriteKeyGate`] invoked before the first write under any
+    /// KMS `key_id` not yet admitted by the durable cluster encryption marker.
+    #[must_use]
+    pub fn with_write_key_gate(mut self, gate: Arc<dyn WriteKeyGate>) -> Self {
+        self.write_key_gate = Some(gate);
+        self
+    }
+
+    pub(crate) async fn admit_write_ciphertext(
+        &self,
+        cfg: &EncryptionConfig,
+        storage_key: &[u8],
+        ciphertext: &Bytes,
+    ) -> Result<(), EncStoreError> {
+        let Some(gate) = &self.write_key_gate else {
+            return Ok(());
+        };
+        let Some(key_id) = cfg.stored_kms_key_id(storage_key, ciphertext)? else {
+            return Ok(());
+        };
+        if gate.is_key_admitted(&key_id) {
+            return Ok(());
+        }
+        gate.admit_write_key(cfg, storage_key, &key_id, ciphertext)
+            .await
+            .map_err(EncStoreError::Store)
     }
 
     /// The raw (ciphertext) store.
@@ -589,8 +639,16 @@ impl<S: KvStore> EncryptedKvStore<S> {
     /// later write (which reaps completed ones) first.
     pub fn into_inner(self) -> Result<S, Self> {
         self.cell.reap_orphans();
-        let Self { inner, cell } = self;
-        Arc::try_unwrap(inner).map_err(|inner| Self { inner, cell })
+        let Self {
+            inner,
+            cell,
+            write_key_gate,
+        } = self;
+        Arc::try_unwrap(inner).map_err(|inner| Self {
+            inner,
+            cell,
+            write_key_gate,
+        })
     }
 
     /// The active configuration snapshot.
@@ -736,6 +794,9 @@ impl<S: KvStore> EncryptedKvStore<S> {
     pub async fn txn_typed(&self, mut req: TxnRequest) -> Result<TxnOutcome, EncStoreError> {
         let (cfg, token) = self.begin_write();
         let plain = encrypt_op(&cfg, &req.key, &mut req.op)?;
+        if let (Some(_), WriteOp::Put { value, .. }) = (&plain, &req.op) {
+            self.admit_write_ciphertext(&cfg, &req.key, value).await?;
+        }
         let outcome = self.fenced_txn(token, req).await?;
         match outcome {
             TxnOutcome::Committed {
@@ -763,7 +824,11 @@ impl<S: KvStore> EncryptedKvStore<S> {
         let (cfg, token) = self.begin_write();
         let mut plains = Vec::with_capacity(req.ops.len());
         for op in &mut req.ops {
-            plains.push(encrypt_op(&cfg, &op.key, &mut op.op)?);
+            let plain = encrypt_op(&cfg, &op.key, &mut op.op)?;
+            if let (Some(_), WriteOp::Put { value, .. }) = (&plain, &op.op) {
+                self.admit_write_ciphertext(&cfg, &op.key, value).await?;
+            }
+            plains.push(plain);
         }
         let inner = Arc::clone(&self.inner);
         let mut resp = Fenced::new(token, async move { inner.batch_txn(req).await }).await?;

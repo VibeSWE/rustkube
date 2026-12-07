@@ -29,6 +29,10 @@ use rk_store_api::{
 use zeroize::Zeroizing;
 
 use crate::error::{ServerError, err_config, err_storage};
+pub use crate::single_marker::{
+    ENCRYPTION_MARKER_V2_PREFIX, EncryptionMarker, decode_encryption_marker,
+    encode_encryption_marker, is_kms_encryption_marker,
+};
 
 /// Default KMS provider name for `--kms-key-file` (`k8s:enc:kms:v2:local-kms:`).
 pub const DEFAULT_LOCAL_KMS_PROVIDER: &str = "local-kms";
@@ -1152,7 +1156,12 @@ impl ServerStore {
     #[must_use]
     pub fn single(store: RaftStore, encryption: Option<EncryptionConfig>) -> Self {
         match encryption {
-            Some(cfg) => Self::SingleEncrypted(Arc::new(EncryptedKvStore::new(store, cfg))),
+            Some(cfg) => {
+                let gate = crate::single_marker::single_node_write_key_gate(store.clone());
+                Self::SingleEncrypted(Arc::new(
+                    EncryptedKvStore::new(store, cfg).with_write_key_gate(gate),
+                ))
+            }
             None => Self::Single(store),
         }
     }
@@ -1873,8 +1882,12 @@ mod tests {
     async fn r1_store_with_encrypted_secret_restarted_without_kms_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let raft = mem_raft();
-        let r1 = ServerStore::single(raft.clone(), Some(kms_with_key(dir.path(), "a.key", 0x5A)));
-        r1.txn(TxnRequest::create(SECRET_KEY, SECRET_JSON))
+        let enc_r1 = kms_with_key(dir.path(), "a.key", 0x5A);
+        let ct = enc_r1
+            .encrypt_value(SECRET_KEY, &bytes::Bytes::from_static(SECRET_JSON))
+            .unwrap();
+        let r1 = ServerStore::single(raft.clone(), Some(enc_r1));
+        r1.raw_txn(TxnRequest::create(SECRET_KEY, ct))
             .await
             .unwrap();
         let (raw, _) = r1.raw_get(SECRET_KEY, None).await.unwrap();
@@ -1988,13 +2001,16 @@ mod tests {
         const RPC_TIMEOUT: Duration = Duration::from_millis(400);
         let dir = tempfile::tempdir().unwrap();
         let raft = mem_raft();
-        let r1 = ServerStore::single(raft.clone(), Some(kms_with_key(dir.path(), "k.key", 0x5A)));
+        let enc_r1 = kms_with_key(dir.path(), "k.key", 0x5A);
         for i in 0..SECRETS {
             let key = format!("/registry/secrets/default/s-{i:02}");
             let body = format!(
                 r#"{{"kind":"Secret","apiVersion":"v1","metadata":{{"name":"s-{i:02}"}}}}"#
             );
-            r1.txn(TxnRequest::create(key.into_bytes(), body.into_bytes()))
+            let ct = enc_r1
+                .encrypt_value(key.as_bytes(), &bytes::Bytes::from(body.into_bytes()))
+                .unwrap();
+            raft.txn(TxnRequest::create(key.into_bytes(), ct))
                 .await
                 .unwrap();
         }

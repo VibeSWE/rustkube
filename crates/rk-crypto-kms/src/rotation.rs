@@ -284,6 +284,7 @@ impl<S: KvStore> EncryptedKvStore<S> {
             if !cfg.status_keys_current(witnesses) {
                 return Err(superseded());
             }
+            self.admit_write_ciphertext(cfg, &entry.key, &fresh).await?;
             let req = TxnRequest::update(entry.key.clone(), entry.mod_rev, fresh)
                 .with_return_flags(TxnReturnFlags {
                     return_prev: false,

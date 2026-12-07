@@ -25,7 +25,11 @@ use http::Request;
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::TokioIo;
 use rk_authn::AdminKubeconfig;
-use rustkube_server_single::{ControlPlaneServer, KmsConfig, ServerConfig};
+use rustkube_server_single::store::{
+    ENCRYPTION_MARKER_PLAINTEXT, KEY_SECRETS_ENCRYPTION_MARKER, decode_encryption_marker,
+    is_kms_encryption_marker,
+};
+use rustkube_server_single::{ControlPlaneServer, KmsConfig, ServerConfig, SingleNodeServer};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1436,4 +1440,577 @@ async fn ha_kms_rotation_reseals_canary_via_shipped_reseal_flag() {
         "a key-A writer must be rejected: {st:?}\n{err}"
     );
     assert!(err.contains("ACTIVE WRITE"), "{err}");
+}
+
+/// D-6 regression (in-process): single-node KMS startup MUST stamp and verify
+/// the durable Secrets encryption marker identically to HA, failing closed on
+/// a different KMS key or dropped KMS config while leaving a plaintext
+/// single-node store that has never used KMS unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn single_node_kms_marker_fails_closed_on_key_drift_and_dropped_kms() {
+    let dir = TempDir::new().unwrap();
+    let key_a = write_kms_key(dir.path(), "key-a.key", [0xA1u8; 32]);
+    let key_b = write_kms_key(dir.path(), "key-b.key", [0xB2u8; 32]);
+    let kms_data = dir.path().join("kms-data");
+
+    // 1. First boot with KMS key A: marker is stamped in the exact HA format
+    //    and Secrets are served normally.
+    let mut cfg_a = ServerConfig::for_tests(&kms_data);
+    cfg_a.disable_agent = true;
+    cfg_a.kms = Some(KmsConfig::key_file(&key_a));
+    let handle = Box::pin(ControlPlaneServer::start(cfg_a)).await.unwrap();
+
+    let (marker_entry, _) = handle
+        .store()
+        .raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None)
+        .await
+        .unwrap();
+    let marker_bytes = marker_entry
+        .expect("single-node KMS boot must stamp KEY_SECRETS_ENCRYPTION_MARKER")
+        .value;
+    assert!(
+        is_kms_encryption_marker(&marker_bytes),
+        "single-node marker must mirror the HA KMS marker format"
+    );
+
+    let kc =
+        AdminKubeconfig::parse_yaml(&std::fs::read_to_string(handle.kubeconfig_path()).unwrap())
+            .unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let secret_json = serde_json::to_vec(&json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": { "name": "s1", "namespace": "default" },
+        "type": "Opaque",
+        "stringData": { "token": "sealed-key-a" }
+    }))
+    .unwrap();
+    let (code, _, body) = https_call(
+        handle.local_addr(),
+        "POST",
+        "/api/v1/namespaces/default/secrets",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(&secret_json),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "create Secret under key A: {body}");
+    handle.shutdown().await.unwrap();
+
+    // 2. Restart with a DIFFERENT KMS key B -> must fail closed, naming the
+    //    encryption marker and `--reseal-encryption-marker`.
+    let mut cfg_b = ServerConfig::for_tests(&kms_data);
+    cfg_b.disable_agent = true;
+    cfg_b.kms = Some(KmsConfig::key_file(&key_b));
+    let err_b = Box::pin(ControlPlaneServer::start(cfg_b))
+        .await
+        .expect_err("single-node restart with different KMS key must fail closed")
+        .to_string();
+    assert!(
+        err_b.contains("secrets-encryption") || err_b.contains("encryption marker"),
+        "key-drift error must name the encryption marker: {err_b}"
+    );
+    assert!(
+        err_b.contains("--reseal-encryption-marker"),
+        "key-drift error must name --reseal-encryption-marker: {err_b}"
+    );
+
+    // 3. Restart with NO KMS config -> must fail closed on both
+    //    ControlPlaneServer and SingleNodeServer.
+    let mut cfg_none = ServerConfig::for_tests(&kms_data);
+    cfg_none.disable_agent = true;
+    let err_none = Box::pin(ControlPlaneServer::start(cfg_none))
+        .await
+        .expect_err("single-node restart with dropped KMS must fail closed")
+        .to_string();
+    assert!(
+        err_none.contains("secrets-encryption") || err_none.contains("encryption marker"),
+        "dropped-KMS error must name the encryption marker: {err_none}"
+    );
+    assert!(
+        err_none.contains("--reseal-encryption-marker"),
+        "dropped-KMS error must name --reseal-encryption-marker: {err_none}"
+    );
+
+    let mut cfg_single_none = ServerConfig::for_tests(&kms_data);
+    cfg_single_none.disable_agent = true;
+    let err_single = Box::pin(SingleNodeServer::start(cfg_single_none))
+        .await
+        .expect_err("SingleNodeServer restart on KMS store without KMS must fail closed")
+        .to_string();
+    assert!(
+        err_single.contains("WITHOUT --kms"),
+        "SingleNodeServer dropped-KMS error: {err_single}"
+    );
+
+    // 4. Restart with the original key A -> starts cleanly; marker unchanged;
+    //    discovery + Secret GET work.
+    let mut cfg_a2 = ServerConfig::for_tests(&kms_data);
+    cfg_a2.disable_agent = true;
+    cfg_a2.kms = Some(KmsConfig::key_file(&key_a));
+    let handle2 = Box::pin(ControlPlaneServer::start(cfg_a2)).await.unwrap();
+    let (marker_after, _) = handle2
+        .store()
+        .raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None)
+        .await
+        .unwrap();
+    let decoded_before = decode_encryption_marker(&marker_bytes).unwrap();
+    let decoded_after = decode_encryption_marker(&marker_after.unwrap().value).unwrap();
+    assert_eq!(
+        decoded_after.keys, decoded_before.keys,
+        "failed restarts must never overwrite the durable encryption marker keys"
+    );
+    assert_eq!(
+        decoded_after.active_write_key_id, decoded_before.active_write_key_id,
+        "failed restarts must never change active_write_key_id"
+    );
+    assert!(
+        decoded_after.verified_rev >= decoded_before.verified_rev,
+        "catch-up scan may only advance verified_rev"
+    );
+    let (code, _, body) = https_call(
+        handle2.local_addr(),
+        "GET",
+        "/api/v1",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "discovery /api/v1: {body}");
+    let (code, _, body) = https_call(
+        handle2.local_addr(),
+        "GET",
+        "/api/v1/namespaces/default/secrets/s1",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "get Secret s1 after restart: {body}");
+    let got: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(got["data"]["token"].as_str(), Some("c2VhbGVkLWtleS1h"));
+    handle2.shutdown().await.unwrap();
+
+    // 5. Plaintext single-node store (never had KMS): unchanged behaviour on
+    //    boot and restart; adding KMS without migration fails closed.
+    let plain_data = dir.path().join("plain-data");
+    let mut plain1 = ServerConfig::for_tests(&plain_data);
+    plain1.disable_agent = true;
+    let ph1 = Box::pin(ControlPlaneServer::start(plain1)).await.unwrap();
+    let (plain_marker, _) = ph1
+        .store()
+        .raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        plain_marker
+            .expect("plaintext single-node boot stamps plaintext marker")
+            .value
+            .as_ref(),
+        ENCRYPTION_MARKER_PLAINTEXT
+    );
+    let pkc = AdminKubeconfig::parse_yaml(&std::fs::read_to_string(ph1.kubeconfig_path()).unwrap())
+        .unwrap();
+    let pcreds = Some((pkc.client_cert_pem.as_str(), pkc.client_key_pem.as_str()));
+    let plain_secret = serde_json::to_vec(&json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": { "name": "plain-secret", "namespace": "default" },
+        "type": "Opaque",
+        "stringData": { "k": "v" }
+    }))
+    .unwrap();
+    let (code, _, body) = https_call(
+        ph1.local_addr(),
+        "POST",
+        "/api/v1/namespaces/default/secrets",
+        &pkc.ca_cert_pem,
+        pcreds,
+        None,
+        Some(&plain_secret),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "create plaintext Secret: {body}");
+    ph1.shutdown().await.unwrap();
+
+    let mut plain2 = ServerConfig::for_tests(&plain_data);
+    plain2.disable_agent = true;
+    let ph2 = Box::pin(ControlPlaneServer::start(plain2)).await.unwrap();
+    let (code, _, body) = https_call(
+        ph2.local_addr(),
+        "GET",
+        "/api/v1/namespaces/default/secrets/plain-secret",
+        &pkc.ca_cert_pem,
+        pcreds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "get plaintext Secret after restart: {body}");
+    ph2.shutdown().await.unwrap();
+
+    let mut plain_to_kms = ServerConfig::for_tests(&plain_data);
+    plain_to_kms.disable_agent = true;
+    plain_to_kms.kms = Some(KmsConfig::key_file(&key_a));
+    let err_p2k = Box::pin(ControlPlaneServer::start(plain_to_kms))
+        .await
+        .expect_err("enabling KMS on a plaintext single-node store must fail closed")
+        .to_string();
+    assert!(err_p2k.contains("PLAINTEXT"), "{err_p2k}");
+}
+
+/// Helper to spawn the shipped `rustkube-server-single` binary in single-node
+/// mode with captured stdout/stderr under `<root>/<log>.{out,err}`.
+fn spawn_single_node_bin(
+    root: &Path,
+    data_dir: &Path,
+    api_addr: SocketAddr,
+    kms_args: &[std::ffi::OsString],
+    extra: &[&str],
+    log: &str,
+) -> Child {
+    let out = std::fs::File::create(root.join(format!("{log}.out"))).unwrap();
+    let err = std::fs::File::create(root.join(format!("{log}.err"))).unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.args([
+        "server",
+        "--single-node",
+        "--disable-agent",
+        "--no-metrics",
+        "--wal-fdatasync",
+        "--wal-segment-mib",
+        "4",
+        "--wal-slots",
+        "4",
+        "--allow-volatile-wal",
+        "--bind-addr",
+        &api_addr.to_string(),
+    ])
+    .arg("--data-dir")
+    .arg(data_dir)
+    .args(kms_args)
+    .args(extra)
+    .stdout(Stdio::from(out))
+    .stderr(Stdio::from(err));
+    cmd.spawn().unwrap()
+}
+
+async fn stop_child_cleanly(child: &mut Child) {
+    Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .ok();
+    if wait_exit(child, Duration::from_secs(15)).await.is_none() {
+        child.kill().ok();
+        child.wait().ok();
+    }
+}
+
+async fn wait_single_ready(
+    addr: SocketAddr,
+    data_dir: &Path,
+    child: &mut Child,
+) -> AdminKubeconfig {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let kc_path = data_dir.join("admin.kubeconfig");
+    while !kc_path.exists() {
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("single-node server exited before writing admin.kubeconfig: {st:?}");
+        }
+        assert!(Instant::now() < deadline, "admin.kubeconfig not written");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kc = AdminKubeconfig::parse_yaml(&std::fs::read_to_string(&kc_path).unwrap()).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("single-node server exited before /readyz 200: {st:?}");
+        }
+        if let Ok((200, _, _)) =
+            https_call(addr, "GET", "/readyz", &kc.ca_cert_pem, creds, None, None).await
+        {
+            return kc;
+        }
+        assert!(Instant::now() < deadline, "single-node /readyz never 200");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// D-6 regression through the SHIPPED `rustkube-server-single` binary:
+/// 1. Boot single-node with KMS key A, verify discovery (`/api/v1`) and create Secret.
+/// 2. Restart with different key B, with no KMS, and with rotated keyring B+A:
+///    each MUST exit non-zero without serving, naming the marker & `--reseal-encryption-marker`.
+/// 3. Run `--reseal-encryption-marker` with rotated keyring B+A (exit 0, `RESEALED`,
+///    second run `VERIFIED`, never serves).
+/// 4. Normal restart with rotated keyring B+A: discovery + old Secret GET + new Secret POST succeed.
+/// 5. Restart with stale keyring A+B: fails closed (`ACTIVE WRITE`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn single_node_kms_rotation_reseals_marker_via_shipped_binary() {
+    let root = TempDir::new().unwrap();
+    let r = root.path();
+    let data_dir = r.join("data");
+    let key_a = write_kms_key(r, "key-a.key", [0xA1u8; 32]);
+    let key_b = write_kms_key(r, "key-b.key", [0xB2u8; 32]);
+    let cfg_a = kms_keyring_config(r, "kms-a.json", ("key-a", &key_a), &[]);
+    let cfg_b = kms_keyring_config(r, "kms-b.json", ("key-b", &key_b), &[("key-a", &key_a)]);
+    let cfg_b_only = kms_keyring_config(r, "kms-b-only.json", ("key-b", &key_b), &[]);
+    let cfg_a_stale = kms_keyring_config(
+        r,
+        "kms-a-stale.json",
+        ("key-a", &key_a),
+        &[("key-b", &key_b)],
+    );
+    let args_a: Vec<std::ffi::OsString> = vec!["--kms-config".into(), cfg_a.into()];
+    let args_b_only: Vec<std::ffi::OsString> = vec!["--kms-key-file".into(), key_b.into()];
+    let args_b_cfg_only: Vec<std::ffi::OsString> = vec!["--kms-config".into(), cfg_b_only.into()];
+    let args_b_rot: Vec<std::ffi::OsString> = vec!["--kms-config".into(), cfg_b.into()];
+    let args_a_stale: Vec<std::ffi::OsString> = vec!["--kms-config".into(), cfg_a_stale.into()];
+
+    // 1. First boot with key A -> discovery + Secret create -> clean shutdown.
+    let addr1 = free_addr();
+    let mut srv1 = spawn_single_node_bin(r, &data_dir, addr1, &args_a, &[], "boot-a");
+    let kc = wait_single_ready(addr1, &data_dir, &mut srv1).await;
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let (code, _, body) = https_call(addr1, "GET", "/api/v1", &kc.ca_cert_pem, creds, None, None)
+        .await
+        .unwrap();
+    assert_eq!(code, 200, "discovery /api/v1 under key A: {body}");
+
+    let secret_a = serde_json::to_vec(&json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": { "name": "rotated-secret", "namespace": "default" },
+        "type": "Opaque",
+        "stringData": { "pw": "sealed-under-key-a" }
+    }))
+    .unwrap();
+    let (code, _, body) = https_call(
+        addr1,
+        "POST",
+        "/api/v1/namespaces/default/secrets",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(&secret_a),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "create Secret under key A: {body}");
+    stop_child_cleanly(&mut srv1).await;
+
+    // 2a. Restart with completely different key B -> fail closed.
+    let mut drift_b =
+        spawn_single_node_bin(r, &data_dir, free_addr(), &args_b_only, &[], "drift-b");
+    let st = wait_exit(&mut drift_b, Duration::from_secs(30)).await;
+    if st.is_none() {
+        drift_b.kill().ok();
+        drift_b.wait().ok();
+    }
+    let out = std::fs::read_to_string(r.join("drift-b.out")).unwrap_or_default();
+    let err = std::fs::read_to_string(r.join("drift-b.err")).unwrap_or_default();
+    assert!(
+        st.is_some_and(|s| !s.success()),
+        "different KMS key must fail closed: {st:?}\nout={out}\nerr={err}"
+    );
+    assert!(!out.contains(" ready "), "must not serve on drift: {out}");
+    assert!(
+        err.contains("secrets-encryption") || err.contains("encryption marker"),
+        "drift-b stderr must name marker: {err}"
+    );
+    assert!(
+        err.contains("--reseal-encryption-marker"),
+        "drift-b stderr must name --reseal-encryption-marker: {err}"
+    );
+
+    // 2b. Restart with NO KMS config -> fail closed.
+    let mut drift_none = spawn_single_node_bin(r, &data_dir, free_addr(), &[], &[], "drift-none");
+    let st = wait_exit(&mut drift_none, Duration::from_secs(30)).await;
+    if st.is_none() {
+        drift_none.kill().ok();
+        drift_none.wait().ok();
+    }
+    let out = std::fs::read_to_string(r.join("drift-none.out")).unwrap_or_default();
+    let err = std::fs::read_to_string(r.join("drift-none.err")).unwrap_or_default();
+    assert!(
+        st.is_some_and(|s| !s.success()),
+        "dropped KMS config must fail closed: {st:?}\nout={out}\nerr={err}"
+    );
+    assert!(
+        !out.contains(" ready "),
+        "must not serve without KMS: {out}"
+    );
+    assert!(
+        err.contains("secrets-encryption") || err.contains("encryption marker"),
+        "drift-none stderr must name marker: {err}"
+    );
+    assert!(
+        err.contains("--reseal-encryption-marker"),
+        "drift-none stderr must name --reseal-encryption-marker: {err}"
+    );
+
+    // 2c. Restart with rotated keyring (writes B, decrypts A) before reseal -> fail closed.
+    let mut rot_before =
+        spawn_single_node_bin(r, &data_dir, free_addr(), &args_b_rot, &[], "rot-before");
+    let st = wait_exit(&mut rot_before, Duration::from_secs(30)).await;
+    if st.is_none() {
+        rot_before.kill().ok();
+        rot_before.wait().ok();
+    }
+    let err = std::fs::read_to_string(r.join("rot-before.err")).unwrap_or_default();
+    assert!(
+        st.is_some_and(|s| !s.success()),
+        "rotated keyring before reseal must fail closed: {st:?}\n{err}"
+    );
+    assert!(err.contains("ACTIVE WRITE"), "{err}");
+    assert!(err.contains("--reseal-encryption-marker"), "{err}");
+
+    // 3. Offline `--reseal-encryption-marker` on single-node succeeds (RESEALED, then VERIFIED).
+    let mut reseal1 = spawn_single_node_bin(
+        r,
+        &data_dir,
+        free_addr(),
+        &args_b_rot,
+        &["--reseal-encryption-marker"],
+        "reseal-1",
+    );
+    let st = wait_exit(&mut reseal1, Duration::from_secs(30)).await;
+    if st.is_none() {
+        reseal1.kill().ok();
+        reseal1.wait().ok();
+    }
+    let out = std::fs::read_to_string(r.join("reseal-1.out")).unwrap_or_default();
+    let err = std::fs::read_to_string(r.join("reseal-1.err")).unwrap_or_default();
+    assert!(
+        st.is_some_and(|s| s.success()),
+        "single-node --reseal-encryption-marker must succeed: {st:?}\nout={out}\nerr={err}"
+    );
+    assert!(out.contains("reseal-encryption-marker: RESEALED"), "{out}");
+    assert!(!out.contains(" ready "), "reseal must never serve: {out}");
+
+    let mut reseal2 = spawn_single_node_bin(
+        r,
+        &data_dir,
+        free_addr(),
+        &args_b_rot,
+        &["--reseal-encryption-marker"],
+        "reseal-2",
+    );
+    let st = wait_exit(&mut reseal2, Duration::from_secs(30)).await;
+    if st.is_none() {
+        reseal2.kill().ok();
+        reseal2.wait().ok();
+    }
+    let out = std::fs::read_to_string(r.join("reseal-2.out")).unwrap_or_default();
+    let err = std::fs::read_to_string(r.join("reseal-2.err")).unwrap_or_default();
+    assert!(
+        st.is_some_and(|s| s.success()),
+        "second reseal must succeed as VERIFIED: {st:?}\nout={out}\nerr={err}"
+    );
+    assert!(out.contains("reseal-encryption-marker: VERIFIED"), "{out}");
+
+    // 3b. Astra R2 Blocker 4 through shipped binary: restarting with ONLY key B
+    //     (missing read key A) while `rotated-secret` is still encrypted under A
+    //     MUST fail closed rather than admitting the server with unreadable Secrets.
+    let mut b_only_srv = spawn_single_node_bin(
+        r,
+        &data_dir,
+        free_addr(),
+        &args_b_cfg_only,
+        &[],
+        "b-only-after-reseal",
+    );
+    let st = wait_exit(&mut b_only_srv, Duration::from_secs(30)).await;
+    if st.is_none() {
+        b_only_srv.kill().ok();
+        b_only_srv.wait().ok();
+    }
+    let out = std::fs::read_to_string(r.join("b-only-after-reseal.out")).unwrap_or_default();
+    let err = std::fs::read_to_string(r.join("b-only-after-reseal.err")).unwrap_or_default();
+    assert!(
+        st.is_some_and(|s| !s.success()),
+        "restart with B-only after reseal while key-A Secret is live must fail closed: {st:?}\nout={out}\nerr={err}"
+    );
+    assert!(
+        !out.contains(" ready "),
+        "must not serve when key-a is missing: {out}"
+    );
+    assert!(
+        err.contains("cannot decrypt") && err.contains("key-a"),
+        "expected missing key-a marker error: {err}"
+    );
+
+    // 4. Normal start with rotated keyring B+A -> discovery + old Secret GET + new Secret POST.
+    let addr2 = free_addr();
+    let mut srv2 = spawn_single_node_bin(r, &data_dir, addr2, &args_b_rot, &[], "boot-b");
+    let _kc2 = wait_single_ready(addr2, &data_dir, &mut srv2).await;
+
+    let (code, _, body) = https_call(addr2, "GET", "/api/v1", &kc.ca_cert_pem, creds, None, None)
+        .await
+        .unwrap();
+    assert_eq!(code, 200, "discovery /api/v1 after reseal: {body}");
+
+    let (code, _, body) = https_call(
+        addr2,
+        "GET",
+        "/api/v1/namespaces/default/secrets/rotated-secret",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "old key-A Secret after reseal: {body}");
+    let got: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(got["data"]["pw"].as_str(), Some("c2VhbGVkLXVuZGVyLWtleS1h"));
+
+    let secret_b = serde_json::to_vec(&json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": { "name": "post-rotation-secret", "namespace": "default" },
+        "type": "Opaque",
+        "stringData": { "pw": "sealed-under-key-b" }
+    }))
+    .unwrap();
+    let (code, _, body) = https_call(
+        addr2,
+        "POST",
+        "/api/v1/namespaces/default/secrets",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(&secret_b),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "create Secret under key B after reseal: {body}");
+    stop_child_cleanly(&mut srv2).await;
+
+    // 5. Stale keyring writing key A (reading B) is now rejected.
+    let mut stale_srv =
+        spawn_single_node_bin(r, &data_dir, free_addr(), &args_a_stale, &[], "stale-a");
+    let st = wait_exit(&mut stale_srv, Duration::from_secs(30)).await;
+    if st.is_none() {
+        stale_srv.kill().ok();
+        stale_srv.wait().ok();
+    }
+    let err = std::fs::read_to_string(r.join("stale-a.err")).unwrap_or_default();
+    assert!(
+        st.is_some_and(|s| !s.success()),
+        "stale key-A writer after reseal must fail closed: {st:?}\n{err}"
+    );
+    assert!(err.contains("ACTIVE WRITE"), "{err}");
+    assert!(err.contains("--reseal-encryption-marker"), "{err}");
 }

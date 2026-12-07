@@ -97,7 +97,7 @@ pub use crate::rotation::{
     rotate_prefix,
 };
 pub use crate::secret::{KEY_LEN, SecretKey};
-pub use crate::store::{EncStoreError, EncryptedKvStore, EncryptedWatch};
+pub use crate::store::{EncStoreError, EncryptedKvStore, EncryptedWatch, WriteKeyGate};
 pub use crate::transformer::{
     DEFAULT_KMS_WAIT_TIMEOUT, Decrypted, KmsEnvelopeOptions, KmsEnvelopeTransformer,
     KmsTransformerStats, LocalAeadTransformer, MAX_STATUS_REFRESH_ATTEMPTS, Transformer,

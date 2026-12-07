@@ -66,6 +66,7 @@ mod proxy_owner;
 pub mod rbac_migration;
 pub mod reseal;
 pub mod server;
+pub mod single_marker;
 pub mod storage_protection;
 pub mod store;
 pub mod volume_controllers;

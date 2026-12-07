@@ -31,6 +31,7 @@ use crate::error::{ErrorKind, ServerError, err_cancelled, err_config, err_server
 use crate::ha_voter::open_ha_replica_store;
 use crate::pki::acquire_init_lock_cancellable;
 use crate::server::{open_storage_blocking, shutdown_store};
+use crate::single_marker::reseal_single_node_encryption_marker;
 use crate::store::{
     KEY_SECRETS_ENCRYPTION_MARKER, ServerStore, build_encryption_config, reseal_encryption_marker,
     verify_encryption_marker,
@@ -110,10 +111,21 @@ pub async fn reseal_encryption_marker_offline(
     let res = if store.raw_ha().is_some() {
         Box::pin(reseal_ha(&store, &mut shutdown)).await
     } else {
-        Box::pin(reseal_once(&store)).await
+        Box::pin(reseal_single_node(&store)).await
     };
     shutdown_store(store).await;
     res
+}
+
+/// Single-node re-seal / pre-marker bootstrap using the key-set marker.
+async fn reseal_single_node(store: &ServerStore) -> Result<ResealOutcome, ServerError> {
+    let enc = encryption(store)?;
+    let changed = Box::pin(reseal_single_node_encryption_marker(store, &enc)).await?;
+    Ok(if changed {
+        ResealOutcome::Resealed
+    } else {
+        ResealOutcome::Verified
+    })
 }
 
 /// Linearizable read of the marker; `Verified` when it already verifies,

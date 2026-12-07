@@ -211,6 +211,86 @@ impl EncryptionConfig {
         }
     }
 
+    /// Same as [`EncryptionConfig::decrypt_value`], bypassing the KMS DEK cache
+    /// (`cold`) so the KMS provider's `Decrypt` is always invoked.
+    pub fn decrypt_value_cold(
+        &self,
+        storage_key: &[u8],
+        stored: &Bytes,
+    ) -> Result<Decrypted, KmsError> {
+        match self.chain_for(storage_key) {
+            Some(chain) => chain.decrypt_cold(storage_key, stored),
+            None => {
+                passthrough_check(stored)?;
+                Ok(Decrypted {
+                    value: stored.clone(),
+                    stale: false,
+                })
+            }
+        }
+    }
+
+    /// Derives and cold-verifies a zero-user-data canary envelope under the KMS key id
+    /// of `sample_stored` (bound to `canary_storage_key`).
+    pub fn derive_canary_from_stored(
+        &self,
+        sample_storage_key: &[u8],
+        sample_stored: &[u8],
+        canary_storage_key: &[u8],
+        canary_plaintext: &[u8],
+    ) -> Result<(String, Bytes), KmsError> {
+        let Some(chain) = self.chain_for(sample_storage_key) else {
+            return Err(err(
+                KmsErrorKind::InvalidConfig,
+                "no encryption rule covers sample storage key",
+            ));
+        };
+        chain.derive_canary_from_stored(
+            sample_storage_key,
+            sample_stored,
+            canary_storage_key,
+            canary_plaintext,
+        )
+    }
+
+    /// Encrypts and cold-verifies a fresh canary envelope with the write KMS provider
+    /// for `canary_storage_key`.
+    pub fn encrypt_and_verify_canary_cold(
+        &self,
+        canary_storage_key: &[u8],
+        canary_plaintext: &[u8],
+    ) -> Result<(String, Bytes), KmsError> {
+        let Some(chain) = self.chain_for(canary_storage_key) else {
+            return Err(err(
+                KmsErrorKind::InvalidConfig,
+                "no encryption rule covers canary storage key",
+            ));
+        };
+        chain.encrypt_and_verify_canary_cold(canary_storage_key, canary_plaintext)
+    }
+
+    /// Freshly polls `Status` on the write KMS provider covering `storage_key` and
+    /// returns its live `key_id`.
+    pub fn active_kms_key_id(&self, storage_key: &[u8]) -> Result<Option<String>, KmsError> {
+        match self.chain_for(storage_key) {
+            Some(chain) => chain.active_kms_key_id(),
+            None => Ok(None),
+        }
+    }
+
+    /// Extracts the KMS v2 `key_id` from `stored` when `storage_key` is covered by an
+    /// encryption rule.
+    pub fn stored_kms_key_id(
+        &self,
+        storage_key: &[u8],
+        stored: &[u8],
+    ) -> Result<Option<String>, KmsError> {
+        if self.chain_for(storage_key).is_none() {
+            return Ok(None);
+        }
+        crate::envelope::extract_kms_v2_key_id(stored)
+    }
+
     /// Replaces `entry.value` with its plaintext when the key is encrypted.
     pub fn decrypt_in_place(&self, entry: &mut KvEntry) -> Result<(), KmsError> {
         match self.chain_for(&entry.key) {
