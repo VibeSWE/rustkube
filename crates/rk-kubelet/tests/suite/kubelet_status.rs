@@ -471,31 +471,16 @@ async fn terminal_phase_waits_for_the_container_log_to_drain() {
     std::fs::remove_dir_all(&logs).ok();
 }
 
-/// Astra R1 #6: a volume mounted at `terminationMessagePath` shadows the
-/// kubelet's own file (no second bind); the message is read from that
-/// volume — where the container actually wrote — like upstream.
-#[tokio::test(start_paused = true)]
-async fn termination_message_from_volume_mounted_at_the_path() {
-    let host =
-        std::env::temp_dir().join(format!("rk-kubelet-suite-termvol-{}", std::process::id()));
-    std::fs::remove_dir_all(&host).ok();
-    std::fs::create_dir_all(&host).unwrap();
-    std::fs::write(host.join("msg"), b"from-volume").unwrap();
-    let h = Harness::start().await;
-    h.vols.with_termination_log_mounts();
-    h.vols.with_pinned_host_paths();
-    h.rt.script(
-        "app",
-        ContainerScript::exits_after(Duration::from_secs(5), 0),
-    );
+/// A pod whose container `app` mounts `subPath` / `subPathExpr` of the
+/// `hostPath` directory `host` at `terminationMessagePath` (`File` policy).
+fn term_volume_pod(name: &str, host: &std::path::Path, vm: v1::VolumeMount) -> v1::Pod {
     let mut c = term_container("app", "/dev/termination-log", "File");
     c.volume_mounts = vec![v1::VolumeMount {
         name: "tv".to_owned(),
         mount_path: "/dev/termination-log".to_owned(),
-        sub_path: "msg".to_owned(),
-        ..v1::VolumeMount::default()
+        ..vm
     }];
-    let mut p = never_pod("term-vol", c);
+    let mut p = never_pod(name, c);
     p.spec.volumes = vec![v1::Volume {
         name: "tv".to_owned(),
         volume_source: v1::VolumeSource {
@@ -506,7 +491,50 @@ async fn termination_message_from_volume_mounted_at_the_path() {
             ..v1::VolumeSource::default()
         },
     }];
-    let created = h.create_pod(&p);
+    p
+}
+
+/// A fresh host directory holding `msg` = `from-volume`.
+fn term_volume_host(tag: &str) -> std::path::PathBuf {
+    let host = std::env::temp_dir().join(format!(
+        "rk-kubelet-suite-termvol-{tag}-{}",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&host).ok();
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("msg"), b"from-volume").unwrap();
+    host
+}
+
+async fn wait_created(h: &Harness, uid: &str) {
+    wait_until("app created", Duration::from_secs(30), || {
+        h.rt.container_config(&container_id(uid, "app", 0))
+            .is_some()
+    })
+    .await;
+}
+
+/// Astra R1 #6: a volume mounted at `terminationMessagePath` shadows the
+/// kubelet's own file (no second bind); the message is read from that
+/// volume — where the container actually wrote — like upstream.
+#[tokio::test(start_paused = true)]
+async fn termination_message_from_volume_mounted_at_the_path() {
+    let host = term_volume_host("plain");
+    let h = Harness::start().await;
+    h.vols.with_termination_log_mounts();
+    h.vols.with_pinned_host_paths();
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(5), 0),
+    );
+    let created = h.create_pod(&term_volume_pod(
+        "term-vol",
+        &host,
+        v1::VolumeMount {
+            sub_path: "msg".to_owned(),
+            ..v1::VolumeMount::default()
+        },
+    ));
     let uid = created.metadata.uid.clone();
     assert_eq!(
         terminated_message(&h, "term-vol", "app", "Succeeded").await,
@@ -528,6 +556,143 @@ async fn termination_message_from_volume_mounted_at_the_path() {
     );
     h.kubelet.shutdown().await;
     std::fs::remove_dir_all(&host).ok();
+}
+
+/// Astra R2 (R1 #6): the inode bind-mounted at `terminationMessagePath` is
+/// recorded when the container is created; a file swapped in at the same
+/// name afterwards is never read as the message.
+#[tokio::test(start_paused = true)]
+async fn termination_message_volume_file_replaced_after_creation_is_refused() {
+    let host = term_volume_host("swap");
+    let h = Harness::start().await;
+    h.vols.with_termination_log_mounts();
+    h.vols.with_pinned_host_paths();
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(30), 0),
+    );
+    let created = h.create_pod(&term_volume_pod(
+        "term-swap",
+        &host,
+        v1::VolumeMount {
+            sub_path: "msg".to_owned(),
+            ..v1::VolumeMount::default()
+        },
+    ));
+    wait_created(&h, &created.metadata.uid).await;
+    // The original stays open, so its inode number cannot be reused.
+    let orig = std::fs::File::open(host.join("msg")).unwrap();
+    std::fs::remove_file(host.join("msg")).unwrap();
+    std::fs::write(host.join("msg"), b"planted").unwrap();
+    let msg = terminated_message(&h, "term-swap", "app", "Succeeded").await;
+    assert!(
+        !msg.contains("planted") && msg.contains("replaced"),
+        "{msg}"
+    );
+    drop(orig);
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&host).ok();
+}
+
+/// Astra R2 (R1 #6): a `subPathExpr` mount at `terminationMessagePath` is
+/// recorded resolved, so a kubelet restart between creation and exit still
+/// reads the message from where the container wrote.
+#[tokio::test(start_paused = true)]
+async fn termination_message_volume_with_sub_path_expr_survives_a_kubelet_restart() {
+    let host = term_volume_host("expr");
+    let mut h = Harness::start().await;
+    h.vols.with_termination_log_mounts();
+    h.vols.with_pinned_host_paths();
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(30), 0),
+    );
+    let mut p = term_volume_pod(
+        "term-expr",
+        &host,
+        v1::VolumeMount {
+            sub_path_expr: "$(SUB)".to_owned(),
+            ..v1::VolumeMount::default()
+        },
+    );
+    if let Some(c) = p.spec.containers.as_mut().and_then(|cs| cs.first_mut()) {
+        c.env = vec![v1::EnvVar {
+            name: "SUB".to_owned(),
+            value: "msg".to_owned(),
+            ..v1::EnvVar::default()
+        }];
+    }
+    let created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    wait_created(&h, &uid).await;
+    let cfg =
+        h.rt.container_config(&container_id(&uid, "app", 0))
+            .expect("config");
+    assert!(
+        cfg.mounts
+            .iter()
+            .any(|m| m.container_path == "/dev/termination-log" && m.sub_path == "msg")
+    );
+    h.restart_kubelet().await;
+    assert_eq!(
+        terminated_message(&h, "term-expr", "app", "Succeeded").await,
+        "from-volume"
+    );
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&host).ok();
+}
+
+/// Astra R2 (R1 #7): cleanup of a deadline-exceeded pod honors the same
+/// bounded log-drain wait as a terminal phase: its final status is never
+/// published with a partial `FallbackToLogsOnError` message.
+#[tokio::test(start_paused = true)]
+async fn deadline_cleanup_waits_for_the_container_log_to_drain() {
+    let mut cfg = config();
+    let logs = std::env::temp_dir().join(format!(
+        "rk-kubelet-suite-termlog-{}-deadline",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&logs).ok();
+    cfg.log_root = logs.clone();
+    let h = Harness::start_with(cfg).await;
+    let mut p = never_pod(
+        "term-dl",
+        term_container("app", "/dev/termination-log", FALLBACK),
+    );
+    p.spec.active_deadline_seconds = Some(20);
+    let created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+    let id = container_id(&uid, "app", 0);
+    h.rt.hold_log_drain(&id);
+    let dir = logs.join(format!("{NS}_term-dl_{uid}")).join("app");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("0.log"),
+        b"2026-12-07T00:00:00.000000000Z stdout P DO\n".as_slice(),
+    )
+    .unwrap();
+    wait_created(&h, &uid).await;
+    // Past the deadline and the kill, within the bounded drain wait.
+    tokio::time::sleep(Duration::from_secs(26)).await;
+    let partial = h.api.history::<v1::Pod>(NS, "term-dl").iter().any(|p| {
+        p.status.phase == "Failed"
+            && status_of(p, "app")
+                .and_then(|s| s.state.terminated.clone())
+                .is_some_and(|t| t.message == "DO")
+    });
+    assert!(!partial, "terminal status published with a partial message");
+    std::fs::write(
+        dir.join("0.log"),
+        b"2026-12-07T00:00:00.000000000Z stdout P DONE\n".as_slice(),
+    )
+    .unwrap();
+    h.rt.finish_log_drain(&id);
+    assert_eq!(
+        terminated_message(&h, "term-dl", "app", "Failed").await,
+        "DONE"
+    );
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&logs).ok();
 }
 
 /// Astra R1 #9: the `default/kubernetes` Service is resolved from the API —

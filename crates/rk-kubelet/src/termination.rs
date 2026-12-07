@@ -59,6 +59,96 @@ const _: () = assert!(LOG_TAIL_WINDOW > 4 * MAX_CONTAINER_TERMINATION_MESSAGE_LO
 /// file (`<container>.<attempt>.ident`, see [`encode_ident`]).
 pub const IDENT_SUFFIX: &str = ".ident";
 
+/// Suffix of the kubelet-private record of the volume mount an incarnation
+/// writes its termination message to (`<container>.<attempt>.source`, see
+/// [`SourceRecord`]).
+pub const SOURCE_SUFFIX: &str = ".source";
+
+/// Durable, per-incarnation record of the pod volume mount shadowing
+/// `terminationMessagePath` (upstream: the first mount at that path), taken
+/// when the container's config is built: the volume, the **resolved**
+/// relative `subPath` (a `subPathExpr` already expanded, so it survives a
+/// kubelet restart without re-expansion) and the `(st_dev, st_ino)` of the
+/// inode that was bind-mounted (`None` when it could not be resolved — such
+/// a source is never read). A status read uses exactly that inode, never a
+/// replacement planted at the same name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceRecord {
+    /// `volumeMounts[].name`.
+    pub volume: String,
+    /// Resolved `subPath` beneath the volume root (empty = whole volume).
+    pub sub_path: String,
+    /// Identity of the mounted inode at container creation.
+    pub ident: Option<(u64, u64)>,
+}
+
+impl SourceRecord {
+    /// `"v1\n<hex volume>\n<hex subPath>\n<dev> <ino>|-\n"` (hex: any byte of a
+    /// `subPath`, newlines included, round-trips).
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let ident = self
+            .ident
+            .map_or_else(|| "-".to_owned(), |(dev, ino)| format!("{dev} {ino}"));
+        format!(
+            "v1\n{}\n{}\n{ident}\n",
+            hex(&self.volume),
+            hex(&self.sub_path)
+        )
+    }
+
+    /// Parses an [`Self::encode`] record (`None` if malformed).
+    #[must_use]
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        let s = std::str::from_utf8(raw).ok()?.strip_suffix('\n')?;
+        let mut it = s.split('\n');
+        if it.next()? != "v1" {
+            return None;
+        }
+        let volume = unhex(it.next()?)?;
+        let sub_path = unhex(it.next()?)?;
+        let ident = match it.next()? {
+            "-" => None,
+            v => {
+                let (dev, ino) = v.split_once(' ')?;
+                Some((dev.parse().ok()?, ino.parse().ok()?))
+            }
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            volume,
+            sub_path,
+            ident,
+        })
+    }
+}
+
+fn hex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        out.push(char::from_digit(u32::from(b >> 4), 16).unwrap_or('0'));
+        out.push(char::from_digit(u32::from(b & 0xf), 16).unwrap_or('0'));
+    }
+    out
+}
+
+fn unhex(s: &str) -> Option<String> {
+    let pairs = s.as_bytes().chunks_exact(2);
+    if !pairs.remainder().is_empty() {
+        return None;
+    }
+    let bytes = pairs
+        .map(|p| {
+            let hi = char::from(*p.first()?).to_digit(16)?;
+            let lo = char::from(*p.get(1)?).to_digit(16)?;
+            u8::try_from(hi * 16 + lo).ok()
+        })
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
 /// File name of the termination-message file of incarnation `attempt` of
 /// `container` (`None` for a name that is not a single safe path component).
 #[must_use]
@@ -169,6 +259,33 @@ pub fn read_tail_pinned(fd: BorrowedFd<'_>, max: usize) -> io::Result<Vec<u8>> {
         ));
     }
     read_tail_fd(&reopened, max)
+}
+
+/// [`read_tail_pinned`] of a volume-backed termination-message file, only
+/// while `fd` (freshly resolved beneath the volume root) is still the inode
+/// recorded when the container was created ([`SourceRecord::ident`]).
+///
+/// # Errors
+/// No recorded identity, a different inode (`InvalidData`: the file was
+/// replaced), or any [`read_tail_pinned`] failure.
+pub fn read_tail_recorded(
+    fd: BorrowedFd<'_>,
+    expect: Option<(u64, u64)>,
+    max: usize,
+) -> io::Result<Vec<u8>> {
+    let Some(want) = expect else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no identity was recorded for the mounted file when the container was created",
+        ));
+    };
+    if ident_of(fd)? != want {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file was replaced since the container was created",
+        ));
+    }
+    read_tail_pinned(fd, max)
 }
 
 #[cold]
@@ -536,7 +653,10 @@ mod tests {
         let dir = File::open(&d).unwrap();
         assert_eq!(read_tail_at(&dir, "absent", 16, None).unwrap(), None);
         std::fs::write(d.join("msg"), b"0123456789").unwrap();
-        let id = ident_of(&File::open(d.join("msg")).unwrap()).unwrap();
+        // The original stays open across unlink + recreate below, so the
+        // filesystem cannot hand its freed inode number to the replacement.
+        let orig = File::open(d.join("msg")).unwrap();
+        let id = ident_of(&orig).unwrap();
         assert_eq!(
             read_tail_at(&dir, "msg", 4, Some(id)).unwrap().as_deref(),
             Some(&b"6789"[..])
@@ -550,6 +670,7 @@ mod tests {
         std::fs::write(d.join("msg"), b"planted").unwrap();
         let e = read_tail_at(&dir, "msg", 64, Some(id)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        drop(orig);
         // Negative: a symlink (e.g. to a host secret) is refused, not followed.
         std::fs::write(d.join("secret"), b"host secret").unwrap();
         std::os::unix::fs::symlink(d.join("secret"), d.join("evil")).unwrap();
@@ -593,6 +714,59 @@ mod tests {
         for bad in [&b""[..], b"7 42", b"7\n", b"x 1\n", b"7 42 1\n"] {
             assert_eq!(parse_ident(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn source_records_round_trip_any_sub_path() {
+        for rec in [
+            SourceRecord {
+                volume: "tv".to_owned(),
+                sub_path: "dir/msg\nwith newline \u{e9}".to_owned(),
+                ident: Some((7, u64::MAX)),
+            },
+            SourceRecord {
+                volume: "tv".to_owned(),
+                sub_path: String::new(),
+                ident: None,
+            },
+        ] {
+            assert_eq!(SourceRecord::parse(rec.encode().as_bytes()), Some(rec));
+        }
+        for bad in [
+            &b""[..],
+            b"v2\n7476\n\n-\n",
+            b"v1\n7476\n\n-",
+            b"v1\n747\n\n-\n",
+            b"v1\n7476\nzz\n-\n",
+            b"v1\n7476\n\n1\n",
+            b"v1\n7476\n\n-\nextra\n",
+            b"v1\nff\n\n-\n",
+        ] {
+            assert_eq!(SourceRecord::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn recorded_volume_files_are_read_only_while_unreplaced() {
+        let d = scratch("recorded");
+        let p = d.join("msg");
+        std::fs::write(&p, b"volume-msg").unwrap();
+        // Held open across the swap: its inode number cannot be reused.
+        let orig = File::open(&p).unwrap();
+        let id = ident_of(&orig).unwrap();
+        let pin = || openat(CWD, &p, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap();
+        assert_eq!(
+            read_tail_recorded(pin().as_fd(), Some(id), 64).unwrap(),
+            b"volume-msg"
+        );
+        let e = read_tail_recorded(pin().as_fd(), None, 64).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        std::fs::remove_file(&p).unwrap();
+        std::fs::write(&p, b"planted").unwrap();
+        let e = read_tail_recorded(pin().as_fd(), Some(id), 64).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        drop(orig);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

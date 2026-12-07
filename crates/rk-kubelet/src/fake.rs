@@ -3093,6 +3093,9 @@ pub struct FakeVolumes {
     /// Termination-message files `(pod_uid, file)` → contents (what the
     /// container "wrote").
     termination_logs: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    /// [`VolumeManager::write_termination_source`] records (they survive a
+    /// simulated kubelet restart, like the host manager's files).
+    termination_sources: Mutex<BTreeMap<(String, String), Vec<u8>>>,
     /// [`Self::with_termination_log_mounts`]: hand out a (synthetic) pinned
     /// handle so the container config carries the termination-message mount.
     termination_log_mounts: Mutex<bool>,
@@ -3309,6 +3312,7 @@ impl VolumeManager for FakeVolumes {
         file: &str,
     ) -> Result<Option<(PathBuf, VolumeHandle)>> {
         lock(&self.termination_logs).insert((pod_uid.to_owned(), file.to_owned()), Vec::new());
+        lock(&self.termination_sources).remove(&(pod_uid.to_owned(), file.to_owned()));
         if !*lock(&self.termination_log_mounts) {
             return Ok(None);
         }
@@ -3336,6 +3340,18 @@ impl VolumeManager for FakeVolumes {
                     .unwrap_or_default()
                     .to_vec()
             }))
+    }
+
+    fn write_termination_source(&self, pod_uid: &str, file: &str, record: &[u8]) -> Result<()> {
+        lock(&self.termination_sources)
+            .insert((pod_uid.to_owned(), file.to_owned()), record.to_vec());
+        Ok(())
+    }
+
+    fn read_termination_source(&self, pod_uid: &str, file: &str) -> Result<Option<Vec<u8>>> {
+        Ok(lock(&self.termination_sources)
+            .get(&(pod_uid.to_owned(), file.to_owned()))
+            .cloned())
     }
 
     fn volumes_in_use(&self) -> Vec<String> {

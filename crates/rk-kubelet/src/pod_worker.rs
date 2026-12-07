@@ -87,6 +87,19 @@ pub(crate) const FINISHED_TOMBSTONES: usize = 1024;
 /// wedge the pod, but long enough that a one-shot pod never publishes a
 /// partial or empty fallback message as final.
 const TERM_LOG_DRAIN_WAIT: Duration = Duration::from_secs(10);
+/// Re-read interval of a termination message that is not final yet.
+const TERM_LOG_DRAIN_POLL: Duration = Duration::from_millis(200);
+
+/// The volume mount an incarnation writes its termination message to, as
+/// recorded (durably: [`crate::termination::SourceRecord`]) when its config
+/// was built.
+#[derive(Clone, Debug)]
+struct TermVolume {
+    /// The mount, with its `subPath` already resolved.
+    mount: Mount,
+    /// `(st_dev, st_ino)` of the inode bind-mounted at creation.
+    ident: Option<(u64, u64)>,
+}
 
 /// Where an exited incarnation's termination message is read from.
 enum TermSource {
@@ -97,9 +110,10 @@ enum TermSource {
     /// The volume mount that shadows `terminationMessagePath` — upstream
     /// `getTerminationMessage` reads the host side of the *first* mount at
     /// that path, which is where the container actually wrote.
-    Volume(Box<Mount>),
-    /// Not determinable yet (why): a shadowing volume after a kubelet
-    /// restart, before the pod's volumes are set up again.
+    Volume(Box<TermVolume>),
+    /// Not determinable (why): a shadowing volume whose durable record is
+    /// missing or unreadable, or one restored after a kubelet restart before
+    /// the pod's volumes are set up again.
     Unknown(String),
 }
 
@@ -479,7 +493,7 @@ struct PodState {
     /// The volume mount shadowing `terminationMessagePath`, by incarnation
     /// file name (`<container>.<attempt>`), recorded when its config was
     /// built (the kubelet then skipped its own termination-message bind).
-    term_sources: HashMap<String, Mount>,
+    term_sources: HashMap<String, TermVolume>,
     /// When a log-fallback message was first read while the runtime still
     /// drained the container's output, by runtime container id.
     term_drain_since: HashMap<String, Instant>,
@@ -3441,7 +3455,7 @@ impl<E: KubeletEnv> Worker<E> {
         )?;
         // Upstream reads the termination message from the first mount at
         // `terminationMessagePath`: when that is a pod volume (the kubelet's
-        // own bind was skipped), remember it so status reads where the
+        // own bind was skipped), record it so status reads where the
         // container actually wrote.
         if let Some(file) = crate::termination::file_name(&c.name, attempt) {
             let first = cfg
@@ -3452,7 +3466,8 @@ impl<E: KubeletEnv> Worker<E> {
             let ours = |m: &Mount| own.is_some() && m.root == own;
             match first {
                 Some(m) if !c.termination_message_path.is_empty() && !ours(m) => {
-                    self.st.term_sources.insert(file, m.clone());
+                    let m = m.clone();
+                    Box::pin(self.record_term_source(file, m)).await?;
                 }
                 _ => {
                     self.st.term_sources.remove(&file);
@@ -3460,6 +3475,56 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         Ok(cfg)
+    }
+
+    /// Records (in memory, and durably via
+    /// [`VolumeManager::write_termination_source`] **before** the container
+    /// is created) that incarnation `file` writes its termination message to
+    /// volume mount `m`: the volume, the resolved `subPath` (so a
+    /// `subPathExpr` survives a kubelet restart) and the identity of the
+    /// inode that is bind-mounted (so a file swapped in at the same name is
+    /// never read as the message). A mount that is no pod volume (nothing to
+    /// re-resolve after a restart) is kept in memory only.
+    ///
+    /// # Errors
+    /// The durable record could not be written (the container is not
+    /// created; retried).
+    async fn record_term_source(&mut self, file: String, mount: Mount) -> Result<()> {
+        let volume = self.st.volumes.as_ref().and_then(|pv| {
+            pv.handles
+                .iter()
+                .find(|(_, h)| mount.root.as_ref() == Some(*h))
+                .map(|(name, _)| name.clone())
+        });
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let uid = self.uid.clone();
+        let (m, f) = (mount.clone(), file.clone());
+        let ident = tokio::task::spawn_blocking(move || {
+            let ident = m
+                .open_source()
+                .ok()
+                .and_then(|fd| crate::termination::ident_of(&fd).ok());
+            if let Some(volume) = volume {
+                let rec = crate::termination::SourceRecord {
+                    volume,
+                    sub_path: m.sub_path.clone(),
+                    ident,
+                };
+                vols.write_termination_source(&uid, &f, rec.encode().as_bytes())?;
+            }
+            Ok::<_, Error>(ident)
+        })
+        .await
+        .map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("termination-message source task: {e}"),
+            )
+        })??;
+        self.st
+            .term_sources
+            .insert(file, TermVolume { mount, ident });
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3868,7 +3933,7 @@ impl<E: KubeletEnv> Worker<E> {
             .as_ref()
             .map_or((137, String::new()), |e| (e.code, e.reason.clone()));
         let file = crate::termination::file_name(&c.name, x.attempt);
-        let source = self.term_source(c, file.as_deref());
+        let source = Box::pin(self.term_source(c, file.as_deref())).await;
         let unknown = matches!(source, TermSource::Unknown(_));
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
@@ -3886,11 +3951,13 @@ impl<E: KubeletEnv> Worker<E> {
                     Ok(None) => FileRead::Missing,
                     Err(e) => FileRead::Error(e.detail().to_owned()),
                 },
-                TermSource::Volume(m) => match m.open_source() {
-                    Ok(fd) => match crate::termination::read_tail_pinned(fd.as_fd(), MAX) {
-                        Ok(d) => FileRead::Data(d),
-                        Err(e) => FileRead::Error(e.to_string()),
-                    },
+                TermSource::Volume(v) => match v.mount.open_source() {
+                    Ok(fd) => {
+                        match crate::termination::read_tail_recorded(fd.as_fd(), v.ident, MAX) {
+                            Ok(d) => FileRead::Data(d),
+                            Err(e) => FileRead::Error(e.to_string()),
+                        }
+                    }
                     Err(e) => FileRead::Error(e.detail().to_owned()),
                 },
                 TermSource::Unknown(why) => FileRead::Error(why),
@@ -3912,7 +3979,7 @@ impl<E: KubeletEnv> Worker<E> {
             let since = *self.st.term_drain_since.entry(x.id.clone()).or_insert(now);
             if now.duration_since(since) < TERM_LOG_DRAIN_WAIT {
                 self.st.term_pending = true;
-                self.set_wake(Duration::from_millis(200));
+                self.set_wake(TERM_LOG_DRAIN_POLL);
                 return read.map(|(m, _)| m).unwrap_or_default();
             }
         }
@@ -3923,15 +3990,17 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     /// Where incarnation file `file` of `c` writes its termination message
-    /// (upstream: the first mount at `terminationMessagePath`). Recorded when
-    /// its config was built; after a kubelet restart it is re-derived from
-    /// the spec and the pod's volumes.
-    fn term_source(&self, c: &v1::Container, file: Option<&str>) -> TermSource {
+    /// (upstream: the first mount at `terminationMessagePath`): recorded
+    /// when its config was built ([`Self::record_term_source`]); after a
+    /// kubelet restart restored from that durable record — never re-derived
+    /// from the spec, so a `subPathExpr` keeps its value from creation time
+    /// and the mounted inode keeps its recorded identity.
+    async fn term_source(&mut self, c: &v1::Container, file: Option<&str>) -> TermSource {
         let Some(file) = file.filter(|_| !c.termination_message_path.is_empty()) else {
             return TermSource::None;
         };
-        if let Some(m) = self.st.term_sources.get(file) {
-            return TermSource::Volume(Box::new(m.clone()));
+        if let Some(v) = self.st.term_sources.get(file) {
+            return TermSource::Volume(Box::new(v.clone()));
         }
         let Some(vm) = c
             .volume_mounts
@@ -3940,27 +4009,48 @@ impl<E: KubeletEnv> Worker<E> {
         else {
             return TermSource::Own(file.to_owned());
         };
-        if !vm.sub_path_expr.is_empty() {
-            return TermSource::Unknown(format!(
-                "volume mount {:?} at the termination-message path uses subPathExpr, which cannot be re-resolved after a kubelet restart",
-                vm.name
-            ));
-        }
-        let Some(vols) = self.st.volumes.as_ref() else {
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let (uid, f) = (self.uid.clone(), file.to_owned());
+        let raw = match tokio::task::spawn_blocking(move || vols.read_termination_source(&uid, &f))
+            .await
+        {
+            Ok(Ok(Some(raw))) => raw,
+            Ok(Ok(None)) => {
+                return TermSource::Unknown(format!(
+                    "no termination-message source was recorded for volume mount {:?}",
+                    vm.name
+                ));
+            }
+            Ok(Err(e)) => return TermSource::Unknown(e.detail().to_owned()),
+            Err(e) => return TermSource::Unknown(format!("termination-message source task: {e}")),
+        };
+        let Some(rec) = crate::termination::SourceRecord::parse(&raw) else {
+            return TermSource::Unknown("malformed termination-message source record".to_owned());
+        };
+        let Some(pv) = self.st.volumes.as_ref() else {
             return TermSource::Unknown("pod volumes are not set up yet".to_owned());
         };
         let only = v1::Container {
-            volume_mounts: vec![vm.clone()],
+            volume_mounts: vec![v1::VolumeMount {
+                name: rec.volume,
+                sub_path: rec.sub_path,
+                sub_path_expr: String::new(),
+                ..vm.clone()
+            }],
             ..v1::Container::default()
         };
-        match container_mounts(&only, vols, &forced_read_only(&self.pod), &|s| s.to_owned()) {
-            Ok(ms) => ms
-                .into_iter()
-                .find(|m| m.container_path == c.termination_message_path)
-                .map_or_else(
-                    || TermSource::Own(file.to_owned()),
-                    |m| TermSource::Volume(Box::new(m)),
-                ),
+        match container_mounts(&only, pv, &forced_read_only(&self.pod), &|s| s.to_owned()) {
+            Ok(ms) => match ms.into_iter().next() {
+                Some(mount) => {
+                    let v = TermVolume {
+                        mount,
+                        ident: rec.ident,
+                    };
+                    self.st.term_sources.insert(file.to_owned(), v.clone());
+                    TermSource::Volume(Box::new(v))
+                }
+                None => TermSource::Unknown("recorded volume mount did not resolve".to_owned()),
+            },
             Err(e) => TermSource::Unknown(e.detail().to_owned()),
         }
     }
@@ -4039,9 +4129,11 @@ impl<E: KubeletEnv> Worker<E> {
         if !terminating && !self.st.adopted && !self.st.sandbox_attempted {
             preserve_unobserved_container_statuses(&pod.status, &mut status);
         }
-        if self.st.term_pending && !terminating && is_terminal_phase(&status.phase) {
-            // Never publish a terminal phase with a message that is not
-            // final yet (bounded: see `TERM_LOG_DRAIN_WAIT`).
+        if self.st.term_pending && (terminating || is_terminal_phase(&status.phase)) {
+            // Never publish a terminal phase — nor the final status of a
+            // terminating pod — with a message that is not final yet
+            // (bounded: see `TERM_LOG_DRAIN_WAIT`; cleanup waits for it in
+            // `write_terminating_status`).
             return Ok(status);
         }
         let owns_disruption = self.st.evicted.is_some();
@@ -4143,12 +4235,12 @@ impl<E: KubeletEnv> Worker<E> {
         }
         let net_released = self.stop_sandbox_and_network(&pod).await;
         ok &= net_released;
+        // Termination messages final (their log fallback drained, bounded)
+        // before the terminal status is published or any log is removed.
+        let mut messages_final = true;
         if !self.removed && !self.st.recorded_terminal {
-            if let Err(e) = Box::pin(self.write_status(true)).await {
-                ok = false;
-                self.record("", EventType::Warning, reason::FAILED_SYNC, &e.to_string())
-                    .await;
-            }
+            messages_final = Box::pin(self.write_terminating_status()).await;
+            ok &= messages_final;
         }
         // Re-check for a deletion that arrived while containers were stopping.
         self.refresh();
@@ -4165,7 +4257,7 @@ impl<E: KubeletEnv> Worker<E> {
         // so completed Jobs kept for history hold no mounts or layer disk.
         if !net_released {
             ok = false;
-        } else if self.is_deleting() {
+        } else if self.is_deleting() && messages_final {
             if !Box::pin(self.remove_sandbox_and_logs()).await {
                 ok = false;
             }
@@ -4187,6 +4279,33 @@ impl<E: KubeletEnv> Worker<E> {
             .await;
         }
         ok
+    }
+
+    /// Publishes the terminating pod's status once every termination message
+    /// is final: a log fallback whose output the runtime still drains
+    /// (`logs_drained == Some(false)`) is re-read every
+    /// [`TERM_LOG_DRAIN_POLL`] — the same bounded wait as a terminal phase
+    /// ([`TERM_LOG_DRAIN_WAIT`], counted from the message's first read), so
+    /// a deadline-exceeded or deleting pod never publishes a partial
+    /// fallback message nor has its logs removed under it. `false` when the
+    /// status write failed or a message is still not final (the cleanup
+    /// back-off retries; logs stay).
+    async fn write_terminating_status(&mut self) -> bool {
+        let deadline = Instant::now() + TERM_LOG_DRAIN_WAIT + TERM_LOG_DRAIN_POLL;
+        loop {
+            if let Err(e) = Box::pin(self.write_status(true)).await {
+                self.record("", EventType::Warning, reason::FAILED_SYNC, &e.to_string())
+                    .await;
+                return false;
+            }
+            if !self.st.term_pending || self.removed {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(TERM_LOG_DRAIN_POLL).await;
+        }
     }
 
     /// Releases the writable container filesystems of a completed (not yet
