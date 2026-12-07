@@ -49,6 +49,14 @@ use crate::status::is_sidecar;
 pub const ALLOCATED_FILE: &str = "allocated_pods_state";
 /// Checkpoint of the actuated resources (upstream file name).
 pub const ACTUATED_FILE: &str = "actuated_pods_state";
+/// Sidecar checkpoint recording UIDs of admitted `spec.hostNetwork: true` pods.
+///
+/// Kept separate from [`ALLOCATED_FILE`] so `allocated_pods_state` stays
+/// byte-compatible with earlier binaries on rollback (older decoders reject
+/// unknown tags in `allocated_pods_state` as corrupt). A missing, unreadable,
+/// or corrupt sidecar never fails kubelet startup and degrades to
+/// `SandboxNetworkMode::Unknown` on API-less teardown (skipping CNI `DEL`).
+pub const HOST_NETWORK_FILE: &str = "host_network_pods_state";
 /// Upstream `v1.PodReasonInfeasible`.
 pub const REASON_INFEASIBLE: &str = "Infeasible";
 /// Upstream `v1.PodReasonDeferred`.
@@ -471,10 +479,20 @@ struct State {
     /// checkpointed: a restarted kubelet re-admits every allocated pod
     /// through [`AllocationManager::add_pod`], which re-registers them.
     host_ports: BTreeMap<String, Vec<HostPort>>,
+    /// Admitted pods running in the host network namespace (`spec.hostNetwork: true`),
+    /// persisted in the [`HOST_NETWORK_FILE`] sidecar so [`ALLOCATED_FILE`] stays
+    /// byte-compatible with earlier binaries on rollback. Mirrors upstream kubelet
+    /// checkpointing `hostNetwork` in sandbox config so orphan retry sweeps after
+    /// sandbox removal still know to skip CNI `DEL` until the allocation release is
+    /// durably persisted.
+    host_network: BTreeSet<String>,
     /// Previous write to `ALLOCATED_FILE` failed and must be retried.
     allocated_dirty: bool,
     /// Previous write to `ACTUATED_FILE` failed and must be retried.
     actuated_dirty: bool,
+    /// Previous write to `HOST_NETWORK_FILE` failed (or startup saw a corrupt
+    /// sidecar) and must be rewritten on the next host-network update/release.
+    host_network_dirty: bool,
 }
 
 /// Upstream `nodeports.Name`: the admission rejection reason of a pod whose
@@ -693,6 +711,38 @@ fn encode_pod_allocs(out: &mut String, m: &BTreeMap<String, ContainerAlloc>) {
     }
 }
 
+fn encode_host_network(set: &BTreeSet<String>) -> String {
+    let mut out = String::from("v1\n");
+    for uid in set {
+        let piece = format!("H\t{uid}\n");
+        out.push_str(&piece);
+    }
+    out
+}
+
+fn decode_host_network(raw: &[u8]) -> Option<BTreeSet<String>> {
+    let text = core::str::from_utf8(raw).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "v1" {
+        return None;
+    }
+    let mut set = BTreeSet::new();
+    for line in lines {
+        let mut parts = line.split('\t');
+        let Some("H") = parts.next() else {
+            return None;
+        };
+        let Some(uid) = parts.next().filter(|u| !u.is_empty()) else {
+            return None;
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        set.insert(uid.to_owned());
+    }
+    Some(set)
+}
+
 fn decode(raw: &[u8]) -> Option<State> {
     let text = core::str::from_utf8(raw).ok()?;
     let mut lines = text.lines();
@@ -777,6 +827,19 @@ impl AllocationManager {
         state.actuation_dirty = act.actuation_dirty;
         state.pod_actuation_dirty = act.pod_actuation_dirty;
         state.resize_restart = act.resize_restart;
+        // Sidecar host-network checkpoint: missing, unreadable, or corrupt
+        // files NEVER fail kubelet startup; affected pods degrade safely to
+        // `SandboxNetworkMode::Unknown` on API-less teardown (skipping CNI DEL).
+        let (host_network, host_network_dirty) = match store.load(HOST_NETWORK_FILE) {
+            Ok(Some(raw)) => match decode_host_network(&raw) {
+                Some(set) => (set, false),
+                None => (BTreeSet::new(), true),
+            },
+            Ok(None) => (BTreeSet::new(), false),
+            Err(_) => (BTreeSet::new(), true),
+        };
+        state.host_network = host_network;
+        state.host_network_dirty = host_network_dirty;
         // Actuated / dirty / restart state of a pod without an allocation is meaningless.
         let State {
             allocated,
@@ -787,6 +850,7 @@ impl AllocationManager {
             pod_actuation_dirty,
             resize_restart,
             admitted,
+            host_network,
             ..
         } = &mut state;
         pod_allocated.retain(|uid, _| allocated.contains_key(uid));
@@ -796,6 +860,7 @@ impl AllocationManager {
         pod_actuation_dirty.retain(|uid| allocated.contains_key(uid));
         resize_restart.retain(|uid, _| allocated.contains_key(uid));
         admitted.retain(|uid, _| allocated.contains_key(uid));
+        host_network.retain(|uid| allocated.contains_key(uid));
         Ok(Self {
             cpu_milli: (resources.cpu_millis - resources.reserved_cpu_millis).max(0),
             memory_bytes: (resources.memory_bytes - resources.reserved_memory_bytes).max(0),
@@ -861,7 +926,12 @@ impl AllocationManager {
                         .sum::<usize>()
             })
             .sum();
-        pods(&st.allocated) + pods(&st.actuated) + admitted + ports
+        let host_network: usize = st
+            .host_network
+            .iter()
+            .map(|uid| core::mem::size_of::<String>() + uid.capacity())
+            .sum();
+        pods(&st.allocated) + pods(&st.actuated) + admitted + ports + host_network
     }
 
     fn persist(&self, st: &mut State, allocated: bool) -> Result<()> {
@@ -911,6 +981,21 @@ impl AllocationManager {
                 } else {
                     st.actuated_dirty = true;
                 }
+                Err(e)
+            }
+        }
+    }
+
+    fn persist_host_network(&self, st: &mut State) -> Result<()> {
+        let out = encode_host_network(&st.host_network);
+        match self.store.store(HOST_NETWORK_FILE, out.as_bytes()) {
+            Ok(()) => {
+                st.host_network_dirty = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.persist_failures.fetch_add(1, Ordering::Relaxed);
+                st.host_network_dirty = true;
                 Err(e)
             }
         }
@@ -966,6 +1051,17 @@ impl AllocationManager {
                 update_pod_from_allocation_with_pod_level(pod, &alloc, pod_alloc.as_ref());
             let (cpu, mem) = try_pod_requests(&projected)?;
             let prev = st.admitted.get(uid).copied();
+            if pod.spec.host_network && (!st.host_network.contains(uid) || st.host_network_dirty) {
+                let inserted = st.host_network.insert(uid.to_owned());
+                let was_hn_dirty = st.host_network_dirty;
+                if let Err(e) = self.persist_host_network(&mut st) {
+                    if inserted {
+                        st.host_network.remove(uid);
+                    }
+                    st.host_network_dirty = was_hn_dirty || inserted;
+                    return Err(AdmitError::Persist(e.to_string()));
+                }
+            }
             if prev != Some((cpu, mem)) || st.allocated_dirty {
                 let was_dirty = st.allocated_dirty;
                 st.admitted.insert(uid.to_owned(), (cpu, mem));
@@ -1001,6 +1097,15 @@ impl AllocationManager {
         }
         let alloc = pod_alloc_of(pod);
         let pod_alloc = pod_level_alloc_of(pod);
+        if pod.spec.host_network {
+            let was_hn_dirty = st.host_network_dirty;
+            st.host_network.insert(uid.to_owned());
+            if let Err(e) = self.persist_host_network(&mut st) {
+                st.host_network.remove(uid);
+                st.host_network_dirty = was_hn_dirty;
+                return Err(AdmitError::Persist(e.to_string()));
+            }
+        }
         let was_dirty = st.allocated_dirty;
         st.allocated.insert(uid.to_owned(), alloc.clone());
         if let Some(pa) = pod_alloc {
@@ -1012,6 +1117,10 @@ impl AllocationManager {
             st.pod_allocated.remove(uid);
             st.admitted.remove(uid);
             st.allocated_dirty = was_dirty;
+            if pod.spec.host_network {
+                st.host_network.remove(uid);
+                drop(self.persist_host_network(&mut st));
+            }
             return Err(AdmitError::Persist(e.to_string()));
         }
         register_host_ports(&mut st, uid, ports);
@@ -1112,6 +1221,7 @@ impl AllocationManager {
         out.extend(st.admitted.keys().cloned());
         out.extend(st.actuated.keys().cloned());
         out.extend(st.pod_actuated.keys().cloned());
+        out.extend(st.host_network.iter().cloned());
         out.into_iter().collect()
     }
 
@@ -1119,6 +1229,18 @@ impl AllocationManager {
     #[must_use]
     pub fn allocated(&self, uid: &str) -> Option<PodAlloc> {
         self.lock().allocated.get(uid).cloned()
+    }
+
+    /// `true` when `uid` was admitted with `spec.hostNetwork: true` and its
+    /// allocation release has not yet been durably persisted.
+    ///
+    /// Mirrors upstream kubelet checkpointing `hostNetwork` in sandbox config:
+    /// orphan teardown consults this before running CNI `DEL`, so a retry sweep
+    /// after sandbox removal (when the runtime's on-host marker is already gone)
+    /// still knows never to invoke CNI `DEL`.
+    #[must_use]
+    pub fn is_host_network(&self, uid: &str) -> bool {
+        self.lock().host_network.contains(uid)
     }
 
     /// The pod-level `spec.resources` allocation of pod `uid`.
@@ -1430,6 +1552,20 @@ impl AllocationManager {
                 return Err(e);
             }
         }
+        // Clear host-network sidecar LAST so `is_host_network(uid)` remains
+        // `true` across any retry triggered by `ALLOCATED_FILE` or
+        // `ACTUATED_FILE` persistence failures.
+        let old_host_network = st.host_network.remove(uid);
+        if old_host_network || st.host_network_dirty {
+            let was_hn_dirty = st.host_network_dirty;
+            if let Err(e) = self.persist_host_network(&mut st) {
+                if old_host_network {
+                    st.host_network.insert(uid.to_owned());
+                }
+                st.host_network_dirty = was_hn_dirty || old_host_network;
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
@@ -1486,6 +1622,17 @@ impl AllocationManager {
                 st.pod_actuation_dirty = snap_pod_dirty;
                 st.resize_restart = snap_restart;
                 st.actuated_dirty = was_dirty;
+                return Err(e);
+            }
+        }
+        let hn_changed = st.host_network.iter().any(|u| !known.contains(u));
+        if hn_changed || st.host_network_dirty {
+            let snap_hn = st.host_network.clone();
+            let was_hn_dirty = st.host_network_dirty;
+            st.host_network.retain(|u| known.contains(u));
+            if let Err(e) = self.persist_host_network(&mut st) {
+                st.host_network = snap_hn;
+                st.host_network_dirty = was_hn_dirty || hn_changed;
                 return Err(e);
             }
         }
@@ -2391,6 +2538,159 @@ mod tests {
             detect_host_resources_from(Some(meminfo), None, &root, None, Some(8), Some(50 * GI));
         assert_eq!(uncapped.cpu_millis, 8000);
         assert_eq!(uncapped.memory_bytes, 16 * GI);
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn host_network_flag_persists_across_restart_and_rolls_back_on_remove_failure() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        let m1 = AllocationManager::new(&node(4_000, 8 * GI), Arc::clone(&store)).unwrap();
+        let mut p_hn = v1::Pod::default();
+        p_hn.metadata.uid = "uid-hn".to_owned();
+        p_hn.spec.host_network = true;
+        p_hn.spec.containers = Some(vec![container("c1", "500m", "100Mi")]);
+        m1.add_pod(&Arc::new(crate::api::Typed(p_hn))).unwrap();
+        m1.add_pod(&pod("uid-cni", vec![container("c1", "500m", "100Mi")]))
+            .unwrap();
+        assert!(m1.is_host_network("uid-hn"));
+        assert!(!m1.is_host_network("uid-cni"));
+
+        // Reload from checkpoint: host_network survives kubelet restart.
+        let m2 = AllocationManager::new(&node(4_000, 8 * GI), Arc::clone(&store)).unwrap();
+        assert!(m2.is_host_network("uid-hn"));
+        assert!(!m2.is_host_network("uid-cni"));
+
+        // Failed remove_pod persist MUST roll back host_network so a retry sweep
+        // still skips CNI DEL.
+        store.set_fail_writes(true);
+        assert!(m2.remove_pod("uid-hn").is_err());
+        assert!(
+            m2.is_host_network("uid-hn"),
+            "host_network must stay recorded until remove_pod durably persists"
+        );
+
+        // Once writes heal, remove_pod durably clears host_network.
+        store.set_fail_writes(false);
+        m2.remove_pod("uid-hn").unwrap();
+        assert!(!m2.is_host_network("uid-hn"));
+        let m3 = AllocationManager::new(&node(4_000, 8 * GI), Arc::clone(&store)).unwrap();
+        assert!(!m3.is_host_network("uid-hn"));
+    }
+
+    /// Astra R1 P1 BLOCKER regression: rolling back to base `3e6dad9f` after
+    /// admitting a `hostNetwork: true` pod MUST succeed — `allocated_pods_state`
+    /// must remain byte-compatible with the unmodified `3e6dad9f` v1 decoder
+    /// (which rejects any unknown record tag as a corrupt checkpoint and aborts
+    /// shipped Rt startup).
+    #[test]
+    fn allocated_pods_state_is_byte_compatible_with_3e6dad9f_base_decoder() {
+        /// Frozen copy of `3e6dad9f:crates/rk-kubelet/src/allocation.rs:decode`
+        /// acceptance rules (only P, C, R, D, DP, K tags under header `v1`).
+        fn decode_base_3e6dad9f(
+            raw: &[u8],
+        ) -> Option<(BTreeMap<String, (i64, i64)>, BTreeMap<String, PodAlloc>)> {
+            let text = core::str::from_utf8(raw).ok()?;
+            let mut lines = text.lines();
+            if lines.next()? != "v1" {
+                return None;
+            }
+            let mut admitted = BTreeMap::new();
+            let mut allocated: BTreeMap<String, PodAlloc> = BTreeMap::new();
+            for line in lines {
+                let f: Vec<&str> = line.split('\t').collect();
+                match f.as_slice() {
+                    ["P", uid, cpu, mem] => {
+                        admitted.insert((*uid).to_owned(), (cpu.parse().ok()?, mem.parse().ok()?));
+                    }
+                    ["C", uid, name, cr, cl, mr, ml] => {
+                        let a = ContainerAlloc {
+                            cpu_request: decode_q(cr)?,
+                            cpu_limit: decode_q(cl)?,
+                            memory_request: decode_q(mr)?,
+                            memory_limit: decode_q(ml)?,
+                        };
+                        allocated
+                            .entry((*uid).to_owned())
+                            .or_default()
+                            .insert((*name).to_owned(), a);
+                    }
+                    ["R", _uid, cr, cl, mr, ml] => {
+                        let _ = (decode_q(cr)?, decode_q(cl)?, decode_q(mr)?, decode_q(ml)?);
+                    }
+                    ["D", _, _] | ["DP", _] | ["K", _, _, _] => {}
+                    _ => return None,
+                }
+            }
+            Some((admitted, allocated))
+        }
+
+        const MI: i64 = 1 << 20;
+        let store = Arc::new(CheckpointDir::in_memory());
+        let m = AllocationManager::new(&node(4_000, 8 * GI), Arc::clone(&store)).unwrap();
+        let mut p_hn = v1::Pod::default();
+        p_hn.metadata.uid = "uid-hn".to_owned();
+        p_hn.spec.host_network = true;
+        p_hn.spec.containers = Some(vec![container("app", "500m", "100Mi")]);
+        m.add_pod(&Arc::new(crate::api::Typed(p_hn))).unwrap();
+        m.add_pod(&pod("uid-cni", vec![container("web", "250m", "64Mi")]))
+            .unwrap();
+
+        let raw = store
+            .load(ALLOCATED_FILE)
+            .unwrap()
+            .expect("allocated_pods_state written");
+        let (admitted, allocated) = decode_base_3e6dad9f(&raw).unwrap_or_else(|| {
+            panic!(
+                "base 3e6dad9f decoder rejected allocated_pods_state:\n{}",
+                String::from_utf8_lossy(&raw)
+            )
+        });
+        assert_eq!(admitted.get("uid-hn"), Some(&(500, 100 * MI)));
+        assert_eq!(admitted.get("uid-cni"), Some(&(250, 64 * MI)));
+        assert!(allocated.contains_key("uid-hn"));
+        assert!(allocated.contains_key("uid-cni"));
+    }
+
+    #[test]
+    fn missing_corrupt_or_unreadable_host_network_sidecar_never_fails_startup() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        const MI: i64 = 1 << 20;
+        let root = std::env::temp_dir().join(format!(
+            "rk-alloc-hn-sidecar-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        drop(std::fs::remove_dir_all(&root));
+        let store = Arc::new(CheckpointDir::open(&root).unwrap());
+        let m = AllocationManager::new(&node(4_000, 8 * GI), Arc::clone(&store)).unwrap();
+        let mut p_hn = v1::Pod::default();
+        p_hn.metadata.uid = "uid-hn".to_owned();
+        p_hn.spec.host_network = true;
+        p_hn.spec.containers = Some(vec![container("app", "500m", "100Mi")]);
+        m.add_pod(&Arc::new(crate::api::Typed(p_hn))).unwrap();
+        let sidecar = root.join(HOST_NETWORK_FILE);
+        assert!(sidecar.is_file(), "sidecar checkpoint written to disk");
+
+        // 1. Missing sidecar: startup succeeds, allocations preserved, mode degrades to Unknown.
+        std::fs::remove_file(&sidecar).unwrap();
+        let m_missing = AllocationManager::new(&node(4_000, 8 * GI), Arc::clone(&store)).unwrap();
+        assert_eq!(m_missing.admitted_total(), (500, 100 * MI));
+        assert!(!m_missing.is_host_network("uid-hn"));
+
+        // 2. Corrupt checksum / bytes on disk: startup still succeeds.
+        std::fs::write(&sidecar, b"corrupt-raw-bytes\n").unwrap();
+        let m_corrupt = AllocationManager::new(&node(4_000, 8 * GI), Arc::clone(&store)).unwrap();
+        assert_eq!(m_corrupt.admitted_total(), (500, 100 * MI));
+        assert!(!m_corrupt.is_host_network("uid-hn"));
+
+        // 3. Unreadable sidecar (directory at file path): startup still succeeds.
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::create_dir(&sidecar).unwrap();
+        let m_unreadable =
+            AllocationManager::new(&node(4_000, 8 * GI), Arc::clone(&store)).unwrap();
+        assert_eq!(m_unreadable.admitted_total(), (500, 100 * MI));
+        assert!(!m_unreadable.is_host_network("uid-hn"));
+
         drop(std::fs::remove_dir_all(&root));
     }
 }
