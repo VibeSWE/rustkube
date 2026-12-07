@@ -29,6 +29,22 @@ use rk_wal::{BlockStore, Geometry, MemStore};
 pub const CLUSTER: u64 = 0xC1u64 << 32 | 0x5eed;
 pub const TICK_MS: u64 = 10;
 
+/// Per-replica election-timer seed. `RaftNode` XORs `id * 0x9E37_79B9_7F4A_7C15` (and
+/// the cluster ID) into `NodeConfig::seed` itself, so a seed derived with that same
+/// linear term cancels it and hands EVERY replica the same jitter stream: identical
+/// randomized timeouts, so two surviving voters keep splitting their votes (terms
+/// climbing for many rounds after a leader crash). A non-linear mix keeps the streams
+/// independent.
+fn election_seed(seed: u64, id: u64) -> u64 {
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+    splitmix64(seed ^ splitmix64(id))
+}
+
 // ---------------------------------------------------------------------- network
 
 #[derive(Debug)]
@@ -425,7 +441,7 @@ impl Cluster {
             .chain(spec.joiners.iter().map(|id| (id, &[][..])))
         {
             let mut cfg = HaConfig::new(CLUSTER, id, voters);
-            cfg.node.seed = spec.seed ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            cfg.node.seed = election_seed(spec.seed, id);
             cfg.max_entry_bytes = 64 << 10;
             (spec.tune)(&mut cfg);
             let node = SimNode {
