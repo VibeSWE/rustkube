@@ -157,7 +157,13 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
         // Device nodes (a bind without `nodev`) only for an explicitly
         // privileged container holding every capability; the sandbox's
         // user namespace is checked in `create_container`, and start and the
-        // launcher re-check everything.
+        // launcher re-check everything. Trust boundary: rt itself enforces
+        // explicit `privileged`, full `PRIVILEGED_CAPS`, a non-userns sandbox
+        // and source confinement (`validate_mount_roots`), but trusts its
+        // privileged CRI client (`rustkube-kubelet-rt`) for the volume kind:
+        // a staged `hostPath` arrives as `host_path: false` beneath
+        // `--volume-root`, so only the client can (and does) restrict
+        // `devices` to `hostPath` volumes.
         if let Err(e) =
             crate::launch::check_mount_devices(m.devices, s.privileged, Some(s.capabilities), false)
         {
@@ -258,6 +264,14 @@ pub fn is_strict_relative(p: &str) -> bool {
 ///   are disabled.
 ///
 /// Checked at create and again at every start (against the current flags).
+///
+/// This confines **where** a bind comes from, never what kind of volume it
+/// is: [`crate::api::MountSpec::devices`] (no `nodev`) is authorized by rt
+/// on explicit `privileged`, full [`crate::launch::PRIVILEGED_CAPS`] and a
+/// non-user-namespaced sandbox ([`crate::launch::check_mount_devices`]),
+/// while rt trusts its privileged CRI client (`rustkube-kubelet-rt`) to set
+/// it only for `hostPath` volumes (a staged one is indistinguishable here
+/// from any other source below `--volume-root`).
 ///
 /// # Errors
 /// `InvalidArgument` with the reason.

@@ -328,9 +328,13 @@ pub struct LaunchMount {
     /// attached mount by [`check_propagation_tags`].
     pub propagation: rk_mount::MountPropagation,
     /// Device nodes stay usable on this bind (no `nodev`;
-    /// [`crate::api::MountSpec::devices`]): honored only for a `hostPath`
-    /// volume of a fully privileged, non-user-namespaced container and
-    /// re-authorized by [`check_launch_devices`]; `nosuid` is kept.
+    /// [`crate::api::MountSpec::devices`]); `nosuid` is kept. The launcher
+    /// re-authorizes explicit `privileged`, full [`PRIVILEGED_CAPS`] and no
+    /// user namespace ([`check_launch_devices`]) and confines the source
+    /// (`--volume-root` / `--allow-host-path`), but trusts rt's privileged
+    /// CRI client (`rustkube-kubelet-rt`) for the volume kind: it sets the
+    /// bit only on `hostPath` volumes, which reach the launcher staged
+    /// (`host_path: false`) and are otherwise indistinguishable.
     pub devices: bool,
 }
 
@@ -2761,11 +2765,13 @@ pub fn check_launch_propagation(spec: &LaunchSpec) -> io::Result<()> {
 /// capability (`caps` ⊇ [`PRIVILEGED_CAPS`]; `None` = capabilities left
 /// untouched is refused) **and** runs without a user namespace. Neither the
 /// bit nor the capability mask alone suffices, exactly like `Bidirectional`
-/// ([`check_mount_propagation`]). This mirrors upstream, where a privileged
-/// container sees every host device (containerd
-/// `pkg/cri/server/container_create_linux.go` `WithDevices` of all host
-/// devices), so e.g. a CSI node plugin's `hostPath: /dev` can open
-/// `/dev/fuse`.
+/// ([`check_mount_propagation`]). Upstream containerd grants a privileged
+/// container default device access by other means (`WithHostDevices` /
+/// `WithAllDevicesAllowed` in its CRI `container_create_linux.go`, subject
+/// to the runtime's configuration); this authorization is narrower: it only
+/// keeps device nodes usable (omits `MS_NODEV`) on an explicitly supplied
+/// bind mount, which is what a CSI node plugin's `hostPath: /dev` → `/dev`
+/// needs to open `/dev/null` and `/dev/fuse`.
 #[must_use]
 pub fn mount_devices_authorized(privileged: bool, caps: Option<u64>, userns: bool) -> bool {
     privileged && caps.is_some_and(|c| c & PRIVILEGED_CAPS == PRIVILEGED_CAPS) && !userns

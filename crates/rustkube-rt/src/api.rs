@@ -207,6 +207,13 @@ pub struct MountSpec {
     /// namespace ([`crate::launch::check_mount_devices`]); the launcher
     /// re-checks it and verifies `ST_NOSUID` on the attached bind. Every
     /// other bind stays `nodev,nosuid`.
+    ///
+    /// Trust boundary: rt enforces the `privileged` / capability / user
+    /// namespace rules above and source confinement (`--volume-root`,
+    /// `--allow-host-path`), but trusts its privileged CRI client
+    /// (`rustkube-kubelet-rt`) for the volume **kind** — a staged `hostPath`
+    /// is forwarded as `host_path: false` beneath `--volume-root`, so only
+    /// the client can (and does) restrict this bit to `hostPath` volumes.
     pub devices: bool,
 }
 

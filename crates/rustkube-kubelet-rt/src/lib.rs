@@ -1054,7 +1054,7 @@ pub fn mount_spec(m: &Mount) -> Result<MountSpec> {
 /// (`user_namespaced`: `hostUsers: false`). [`container_spec`] has no
 /// sandbox and passes `false`; the adapter's create re-checks every mount
 /// against the sandbox `rustkube-rt` itself recorded
-/// (`check_sandbox_propagation`), and rt applies the full policy again at
+/// (`check_sandbox_mount_policy`), and rt applies the full policy again at
 /// create, at start and in the launcher (the explicit
 /// [`ContainerSpec::privileged`] flag carries the authorization there).
 ///
@@ -2071,28 +2071,42 @@ impl Inner {
         first.map_or(Ok(()), Err)
     }
 
-    /// The `hostUsers: false` half of [`check_mount_propagation`]: with any
-    /// propagating mount, `pod`'s sandbox is looked up in rustkube-rt (its
-    /// own record, never the request) and every mount is re-authorized with
-    /// its real user-namespace state. A missing or unreadable sandbox fails
-    /// closed; without a propagating mount nothing is asked.
-    fn check_sandbox_propagation(
+    /// The `hostUsers: false` half of both sandbox-dependent mount policies,
+    /// from **one** lookup of `pod`'s sandbox in rustkube-rt (its own record,
+    /// never the request), made only when either policy needs it:
+    /// * with any propagating mount, every mount is re-authorized with the
+    ///   real user-namespace state ([`check_mount_propagation`]);
+    /// * a `privileged` container with a `hostPath` mount needs it for
+    ///   [`mount_host_devices`] / [`grant_host_devices`].
+    ///
+    /// Returns the sandbox's user-namespace state (`false` when neither
+    /// policy applies: then no mount can be granted devices anyway). A
+    /// missing or unreadable sandbox fails closed.
+    fn check_sandbox_mount_policy(
         &self,
         pod: &PodUid,
         privileged: bool,
         mounts: &[Mount],
-    ) -> Result<()> {
-        if mounts
+    ) -> Result<bool> {
+        let propagating = mounts
             .iter()
-            .all(|m| m.propagation == rk_mount::MountPropagation::None)
-        {
-            return Ok(());
+            .any(|m| m.propagation != rk_mount::MountPropagation::None);
+        let devices = privileged && mounts.iter().any(|m| m.is_host_path);
+        if !propagating && !devices {
+            return Ok(false);
         }
-        let user_namespaced =
-            self.sandbox_user_namespaced(pod, "mountPropagation", "a propagating mount")?;
-        mounts
-            .iter()
-            .try_for_each(|m| check_mount_propagation(m, privileged, user_namespaced))
+        let (what, purpose) = if propagating {
+            ("mountPropagation", "a propagating mount")
+        } else {
+            ("hostPath devices", "device access")
+        };
+        let user_namespaced = self.sandbox_user_namespaced(pod, what, purpose)?;
+        if propagating {
+            mounts
+                .iter()
+                .try_for_each(|m| check_mount_propagation(m, privileged, user_namespaced))?;
+        }
+        Ok(user_namespaced)
     }
 
     /// `true` when `pod`'s sandbox has a user namespace (`hostUsers:
@@ -2246,15 +2260,12 @@ impl Inner {
         let privileged = spec.privileged;
         // Device nodes ([`mount_host_devices`]) only for a `hostPath` of a
         // privileged container outside a user namespace: the sandbox is
-        // asked only when such a candidate exists (fail closed).
-        let mut user_namespaced = false;
-        if let Some(pod) = &pod {
-            self.check_sandbox_propagation(pod, privileged, mounts)?;
-            if privileged && mounts.iter().any(|m| m.is_host_path) {
-                user_namespaced =
-                    self.sandbox_user_namespaced(pod, "hostPath devices", "device access")?;
-            }
-        }
+        // asked once, only when a propagating mount or such a candidate
+        // exists (fail closed). Without a pod nothing is staged or granted.
+        let user_namespaced = match &pod {
+            Some(pod) => self.check_sandbox_mount_policy(pod, privileged, mounts)?,
+            None => false,
+        };
         spec.rootfs = self.prepare_rootfs(&id, pod.as_ref(), layers)?;
         if let Some(pod) = &pod {
             // After `prepare_rootfs` wrote the pod marker, so a failed
@@ -3756,10 +3767,24 @@ mod tests {
     /// non-privileged or `hostUsers: false` container, stays `nodev`.
     #[test]
     fn host_path_devices_only_for_privileged_non_userns() {
-        let base =
-            std::env::temp_dir().join(format!("rk-kubelet-rt-hp-dev-{}", std::process::id()));
-        std::fs::remove_dir_all(&base).ok();
-        std::fs::create_dir_all(&base).expect("base");
+        // Exclusively created (`mkdir` fails on an existing path; nothing is
+        // ever pre-deleted), removed with `remove_dir` once empty.
+        let base = (0_u32..)
+            .map(|n| {
+                std::env::temp_dir().join(format!(
+                    "rk-kubelet-rt-hp-dev-{}-{}-{n}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos())
+                ))
+            })
+            .find(|p| match std::fs::create_dir(p) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(e) => panic!("create temp dir {}: {e}", p.display()),
+            })
+            .expect("exclusive temp dir");
         let mount = |dst: &str, is_host_path: bool| Mount {
             host_path: base.clone(),
             root: Some(pin_dir(&base)),
@@ -3807,7 +3832,8 @@ mod tests {
         let one = specs.get_mut(..1).expect("one spec");
         let e = grant_host_devices(one, &mounts, true, false).expect_err("length");
         assert_eq!(e.kind(), ErrorKind::Invalid);
-        std::fs::remove_dir_all(&base).ok();
+        drop(mounts);
+        std::fs::remove_dir(&base).expect("remove temp dir");
     }
 
     /// `Ok(())` iff a `stage_mounts` error is exclusively an unprivileged

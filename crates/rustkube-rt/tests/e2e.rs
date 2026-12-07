@@ -1110,6 +1110,14 @@ fn privileged_host_dev_volume() {
         sp.mounts = vec![dev(true)];
     });
     let exit = exit_of(&wait_exit(&mut ev, cid, Duration::from_secs(10)));
+    // `ContainerExited` may precede the final CRI log flush: read only once
+    // rt reports the log drained.
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            c.container_status(cid).unwrap().logs_drained == Some(true)
+        }),
+        "dev-priv log never drained"
+    );
     let text = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
     println!("RK e2e hostdev dev-priv log:\n{text}");
     assert_eq!(exit.code, 0, "{text}");
