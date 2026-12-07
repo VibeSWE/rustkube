@@ -1352,9 +1352,11 @@ impl Rt {
             let pod_dir = l.parent().map(PathBuf::from).unwrap_or_default();
             let ctl = cgroup::prepare_delegating(&pod_dir)
                 .map_err(|e| api_err(ErrorCode::Internal, format!("pod cgroup: {e}")))?;
-            // The BestEffort shares floor never needs `+cpu` (see
-            // `cgroup::MIN_CPU_SHARES`); a quota or a real request does.
-            if (spec.cpu_quota_us > 0 || cgroup::shares_require_cpu_controller(spec.cpu_shares))
+            // Any explicit CPU request (`cpu_shares > 0`, including `2` from
+            // `1m`/`2m`) or quota needs `+cpu`; only "no CPU request"
+            // (`cpu_shares == 0`) gets the best-effort floor
+            // (`cgroup::UnsetShares::BestEffortFloor`).
+            if (spec.cpu_quota_us > 0 || spec.cpu_shares > 0)
                 && !cgroup::has_controller(&ctl, "cpu")
             {
                 return Err(api_err(

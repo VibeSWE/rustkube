@@ -554,8 +554,29 @@ fn check_volume_rejections(
     let err = c.start_container(alias).unwrap_err().to_string();
     println!("RK e2e volume_bind_mounts procfs alias refused: {err}");
     assert!(err.contains("/proc"), "{err}");
-    // `/proc` destinations and sources outside --volume-root: refused at create.
+    // Astra R1 #3: a symlink alias onto the read-only `cgroup2` view
+    // (`/cglnk -> /sys/fs`) is refused at launch after in-root resolution.
+    for (n, dst) in [("vcg1", "/cglnk/cgroup"), ("vcg2", "/cglnk")] {
+        let alias = ContainerId::new(n).unwrap();
+        c.create_container(rustkube_rt::api::ContainerSpec {
+            id: Some(alias),
+            pod_uid: Some(pod.clone()),
+            name: n.into(),
+            argv: vec!["/bin/true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            mounts: vec![vol_mount(rw_vol, "", dst, false)],
+            ..rustkube_rt::api::ContainerSpec::default()
+        })
+        .unwrap();
+        let err = c.start_container(alias).unwrap_err().to_string();
+        println!("RK e2e volume_bind_mounts cgroup alias {dst} refused: {err}");
+        assert!(err.contains("/sys/fs/cgroup"), "{err}");
+    }
+    // `/proc` / cgroup-view destinations and sources outside --volume-root:
+    // refused at create.
     for (src, dst) in [
+        (rw_vol, "/sys/fs/cgroup"),
+        (rw_vol, "/sys"),
         (rw_vol, "/proc/self/mountinfo"),
         (rw_vol, "/proc"),
         (host_secret, "/leak"),
@@ -601,6 +622,7 @@ fn volume_bind_mounts() {
     std::fs::create_dir_all(root.join("x")).unwrap();
     std::os::unix::fs::symlink("/x", root.join("a/b")).unwrap();
     std::os::unix::fs::symlink("/proc", root.join("lnk")).unwrap();
+    std::os::unix::fs::symlink("/sys/fs", root.join("cglnk")).unwrap();
     let ro_vol = vroot.join("u1/volumes/kubernetes.io~configmap/cfg");
     let rw_vol = vroot.join("u1/volumes/kubernetes.io~empty-dir/data");
     let a_vol = vroot.join("u1/volumes/kubernetes.io~empty-dir/a");
@@ -1353,8 +1375,9 @@ fn cgroup2_view_and_live_resize() {
     let id = s.run_sh(&mut c, &pod, "a", "while :; do sleep 0.2; done", |sp| {
         sp.rootfs = root.to_string_lossy().into_owned();
         sp.memory_max = 64 << 20;
-        // BestEffort floor (`MinShares`): never requires `+cpu`.
-        sp.cpu_shares = 2;
+        // No CPU request (`cpu_shares == 0`): best-effort `MinShares` floor,
+        // never requires `+cpu`.
+        sp.cpu_shares = 0;
         sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
     });
     let a = leaf(&s, "p10", "a");
@@ -1379,13 +1402,10 @@ fn cgroup2_view_and_live_resize() {
     let escape = exec_out(
         &mut c,
         id,
-        "echo max > /sys/fs/cgroup/memory.max 2>/dev/null && echo rw || echo ro;          mkdir /sys/fs/cgroup/x 2>/dev/null && echo mk || echo nomk",
+        "echo max > /sys/fs/cgroup/memory.max 2>/dev/null && echo rw || echo ro; \
+         mkdir /sys/fs/cgroup/x 2>/dev/null && echo mk || echo nomk",
     );
-    assert_eq!(
-        escape,
-        "ro
-nomk"
-    );
+    assert_eq!(escape, "ro\nnomk");
     assert_eq!(
         std::fs::read_to_string(a.join("memory.max"))
             .unwrap()
@@ -1402,47 +1422,77 @@ nomk"
             exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.weight"),
             "1"
         );
-        // Add a CPU request + limit (c1 of the 6-container case: 25m / 35m).
+        let weight = |c: &mut Client| exec_out(c, id, "head -n 1 /sys/fs/cgroup/cpu.weight");
+        // Add a CPU request + limit (c1 of the 6-container case: 25m / 35m):
+        // 25 shares -> cpu.weight 6 exactly (upstream conversion).
         c.update_container_resources(id, 64 << 20, 3500, 100_000, 25)
             .unwrap();
         assert_eq!(
             exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.max"),
             "3500 100000"
         );
-        let w: u64 = exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.weight")
-            .parse()
-            .unwrap();
-        assert!(w >= 1, "cpu.weight {w}");
-        // Equivalent resize (5m -> quota floor 1000), then remove the limit.
+        assert_eq!(weight(&mut c), "6");
+        // Equivalent resize (5m -> quota floor 1000; explicit 1m/2m -> 2
+        // shares -> weight 1), then remove the limit.
         c.update_container_resources(id, 64 << 20, 1000, 100_000, 2)
             .unwrap();
         assert_eq!(
             exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.max"),
             "1000 100000"
         );
-        c.update_container_resources(id, 64 << 20, 0, 0, 20)
+        assert_eq!(weight(&mut c), "1");
+        c.update_container_resources(id, 64 << 20, 0, 0, 25)
             .unwrap();
         assert_eq!(
             exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.max"),
             "max 100000"
         );
+        assert_eq!(weight(&mut c), "6");
+        // Request removed again: back to the floor.
+        c.update_container_resources(id, 64 << 20, 0, 0, 0).unwrap();
+        assert_eq!(weight(&mut c), "1");
     } else {
         println!("RK e2e cgview cpu=skipped (cpu controller not delegated)");
-        // The BestEffort floor is a no-op without `+cpu`; a real request is not.
-        c.update_container_resources(id, 64 << 20, 0, 0, 2).unwrap();
-        let e = c
-            .update_container_resources(id, 64 << 20, 0, 0, 1024)
-            .unwrap_err();
-        assert!(e.to_string().contains("cpu controller"), "{e}");
+        // No CPU request is a no-op without `+cpu`; ANY explicit request —
+        // including `2` from `1m`/`2m` — fails closed, nothing written.
+        c.update_container_resources(id, 64 << 20, 0, 0, 0).unwrap();
+        for explicit in [2, 1024] {
+            let e = c
+                .update_container_resources(id, 96 << 20, 0, 0, explicit)
+                .unwrap_err();
+            assert!(e.to_string().contains("cpu controller"), "{e}");
+            assert_eq!(
+                exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/memory.max"),
+                (64u64 << 20).to_string()
+            );
+        }
+        // ... and at launch.
+        let cid = ContainerId::new("a2").unwrap();
+        c.create_container(rustkube_rt::api::ContainerSpec {
+            id: Some(cid),
+            pod_uid: Some(pod.clone()),
+            name: "a2".into(),
+            argv: vec!["/bin/true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            cpu_shares: 2,
+            ..rustkube_rt::api::ContainerSpec::default()
+        })
+        .map_or_else(
+            |e| assert!(e.to_string().contains("cpu controller"), "{e}"),
+            |()| {
+                let e = c.start_container(cid).unwrap_err();
+                assert!(e.to_string().contains("cpu controller"), "{e}");
+            },
+        );
     }
     // Add / remove a memory limit.
-    c.update_container_resources(id, 128 << 20, 0, 0, 2)
+    c.update_container_resources(id, 128 << 20, 0, 0, 0)
         .unwrap();
     assert_eq!(
         exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/memory.max"),
         (128u64 << 20).to_string()
     );
-    c.update_container_resources(id, 0, 0, 0, 2).unwrap();
+    c.update_container_resources(id, 0, 0, 0, 0).unwrap();
     assert_eq!(
         exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/memory.max"),
         "max"

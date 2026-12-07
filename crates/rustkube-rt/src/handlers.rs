@@ -133,6 +133,11 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
             // the payload rely on; no volume may shadow any part of it.
             return bad("mount container_path must not be /proc or below it");
         }
+        if crate::launch::is_cgroup_view_path(Path::new(&m.container_path)) {
+            // The container's read-only `cgroup2` view (`/sys/fs/cgroup`) is
+            // never covered by a volume (the launcher re-checks after resolution).
+            return bad("mount container_path must not cover /sys/fs/cgroup");
+        }
     }
     let mut dsts: Vec<&str> = s.mounts.iter().map(|m| m.container_path.as_str()).collect();
     dsts.sort_unstable();
@@ -904,7 +909,10 @@ impl Rt {
                 "container has no cgroup leaf (isolation none)",
             ));
         };
-        crate::cgroup::update_limits(&leaf, limits).map_err(|e| {
+        // `cpu_shares == 0` (no CPU request) is the container leaf's best-effort
+        // `MinShares` floor; any explicit shares fail closed without `+cpu`.
+        let unset = crate::cgroup::UnsetShares::BestEffortFloor;
+        crate::cgroup::update_limits(&leaf, limits, unset).map_err(|e| {
             let code = match e.kind() {
                 std::io::ErrorKind::InvalidInput => ErrorCode::FailedPrecondition,
                 std::io::ErrorKind::Unsupported => ErrorCode::Unsupported,
@@ -946,7 +954,8 @@ impl Rt {
         }
         let pod_cg = ids::pod_cgroup(&self.cfg.cgroup_parent, pod_uid)
             .map_err(|e| api_err(ErrorCode::InvalidArgument, e))?;
-        crate::cgroup::update_limits(&pod_cg, limits).map_err(|e| {
+        let unset = crate::cgroup::UnsetShares::Keep;
+        crate::cgroup::update_limits(&pod_cg, limits, unset).map_err(|e| {
             let code = match e.kind() {
                 std::io::ErrorKind::InvalidInput => ErrorCode::FailedPrecondition,
                 std::io::ErrorKind::Unsupported => ErrorCode::Unsupported,
@@ -1491,6 +1500,11 @@ mod tests {
             }],
             vec![mount("/proc")],
             vec![mount("/proc/self/mountinfo")],
+            // The read-only `cgroup2` view and its ancestors (Astra R1 #3).
+            vec![mount("/sys")],
+            vec![mount("/sys/fs")],
+            vec![mount("/sys/fs/cgroup")],
+            vec![mount("/sys/fs/cgroup/cpu.max")],
             vec![mount("/a"), mount("/a")],
         ] {
             s.mounts = bad_mounts;
@@ -1503,9 +1517,17 @@ mod tests {
         }];
         let e = validate_container_spec(&s, Isolation::Full).unwrap_err();
         assert!(e.1.contains("fresh kubelet authorization"), "{}", e.1);
-        // `/procfoo` is not under `/proc`.
-        s.mounts = vec![mount("/procfoo")];
-        validate_container_spec(&s, Isolation::Full).unwrap();
+        // `/procfoo` is not under `/proc`; `/sysfs-x` and `/sys/kernel/x` do
+        // not cover `/sys/fs/cgroup`.
+        for ok in ["/procfoo", "/sysfs-x", "/sys/kernel/x", "/sys/fs/cgroupx"] {
+            s.mounts = vec![mount(ok)];
+            validate_container_spec(&s, Isolation::Full).unwrap();
+        }
+        let e = {
+            s.mounts = vec![mount("/sys/fs/cgroup")];
+            validate_container_spec(&s, Isolation::Full).unwrap_err()
+        };
+        assert!(e.1.contains("/sys/fs/cgroup"), "{}", e.1);
     }
 
     #[test]

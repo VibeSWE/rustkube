@@ -1550,9 +1550,10 @@ fn runtime_id(h: &Harness, pod_name: &str, c: &str) -> String {
 }
 
 /// Conformance `Pod InPlace Resize Container burstable pods - extended`
-/// (6 containers / equivalents): a memory-only container starts at the
-/// upstream `MinShares` floor (`cpu.weight = 1`, never the kernel default
-/// `100`), so ADDING a CPU request raises its weight; adding then removing a
+/// (6 containers / equivalents): a memory-only container carries "no CPU
+/// request" (`cpu_shares = 0`, which the runtime turns into the best-effort
+/// `MinShares` floor, `cpu.weight = 1`), so ADDING a CPU request raises its
+/// shares; an explicit `2m` request is the distinct value `2`; adding then removing a
 /// CPU limit goes quota -> unlimited (`max 100000`); and an "equivalent"
 /// resize (`2m/10m -> 1m/5m`) completes with the same cgroup values while
 /// `allocatedResources` reports the new quantities.
@@ -1574,7 +1575,7 @@ async fn resize_adds_requests_and_limits_and_handles_equivalents() {
         runtime_id(&h, "web", "c6"),
     );
     let r5 = h.rt.container_resources(&c5).expect("c5 resources");
-    assert_eq!((r5.cpu_quota_us, r5.cpu_shares), (0, 2));
+    assert_eq!((r5.cpu_quota_us, r5.cpu_shares), (0, 0));
     let r1 = h.rt.container_resources(&c1).expect("c1 resources");
     assert_eq!((r1.cpu_quota_us, r1.cpu_shares), (0, 20));
     let r6 = h.rt.container_resources(&c6).expect("c6 resources");

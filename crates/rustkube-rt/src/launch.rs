@@ -602,11 +602,18 @@ impl LaunchSpec {
 
 struct LeafGuard {
     leaf: PathBuf,
+    /// The leaf directory, pinned once right after `mkdir`
+    /// ([`cgroup::open_cgroup_dir`]) and before any write; `None` only if
+    /// that open failed (rollback then falls back to the path).
+    dir: Option<std::fs::File>,
     original: Option<PathBuf>,
 }
 
 impl LeafGuard {
     /// Creates + limits + joins the leaf; remembers the original cgroup for rollback.
+    /// The leaf directory is opened **once** (`O_DIRECTORY | O_NOFOLLOW`) and every
+    /// limit write and the `cgroup.procs` join are descriptor-relative to that pin —
+    /// the leaf path is never re-resolved between them.
     /// Any failure after `mkdir` (e.g. a limit the host cannot apply) rolls the leaf
     /// back before returning, so a refused launch never leaks an empty leaf.
     fn join(leaf: &Path, limits: &LeafLimits) -> io::Result<(Self, u32)> {
@@ -616,12 +623,16 @@ impl LeafGuard {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
-        let guard = Self {
+        let mut guard = Self {
             leaf: leaf.to_path_buf(),
+            dir: None,
             original,
         };
-        let joined = cgroup::apply_limits(leaf, limits).and_then(|f| {
-            std::fs::write(leaf.join("cgroup.procs"), "0")?;
+        let joined = cgroup::open_cgroup_dir(leaf).and_then(|dir| {
+            // Pinned before the first write, so a rollback also goes through it.
+            let dir = guard.dir.insert(dir);
+            let f = cgroup::apply_limits_at(dir, limits)?;
+            cgroup::join_procs(dir)?;
             Ok(f)
         });
         match joined {
@@ -640,7 +651,10 @@ impl LeafGuard {
         if let Some(orig) = &self.original {
             let _ = std::fs::write(orig.join("cgroup.procs"), "0");
         }
-        let _ = cgroup::kill_all(&self.leaf);
+        let _ = match &self.dir {
+            Some(dir) => cgroup::kill_all_at(dir),
+            None => cgroup::kill_all(&self.leaf),
+        };
         for _ in 0..200 {
             if cgroup::try_remove(&self.leaf).is_ok_and(|r| r != cgroup::Removal::Busy) {
                 return;
@@ -1795,44 +1809,47 @@ fn mount_on(
     rustix::mount::mount(source, proc_fd_path(target.as_fd()), fstype, flags, data)
 }
 
-/// The container's `/sys`: a read-only `sysfs` (best effort, as before: a
-/// rootfs whose `/sys` cannot be created, or a kernel refusing the mount,
-/// leaves it empty) and, when `cgroupns` is set, [`mount_container_cgroup2`].
+/// The container's `/sys`: a read-only `sysfs` and, when `cgroupns` is set,
+/// [`mount_container_cgroup2`]; returns the `cgroup2` mount id (re-verified
+/// after pivot by [`check_container_cgroup2`]).
 ///
 /// `cgroupns` is `true` exactly when `init` already `unshare(CLONE_NEWCGROUP)`ed
 /// while inside the container's leaf ([`build_mounts`]); without it a
-/// `cgroup2` mount would expose the host hierarchy root, so none is made.
+/// `cgroup2` mount would expose the host hierarchy root, so none is made and
+/// `sysfs` stays best effort (an uncreatable `/sys` or a refused mount leaves
+/// it empty). **With** a cgroup namespace everything is fail-closed: `/sys`
+/// must be creatable and pinnable and `sysfs` must mount — a launch never
+/// proceeds with the image's own `/sys` (or anything copied beneath it)
+/// standing in for the kernel interface.
 fn setup_sys(
     rootfs: BorrowedFd<'_>,
     userns: Option<crate::api::UserNsMapping>,
     cgroupns: bool,
-) -> io::Result<()> {
+) -> io::Result<Option<u64>> {
     let Some(sys) = step(
         "pin /sys",
-        pin_rootfs_dir_inner(rootfs, "sys", userns, true),
+        pin_rootfs_dir_inner(rootfs, "sys", userns, !cgroupns),
     )?
     else {
-        return Ok(());
+        return Ok(None);
     };
-    if mount_on(
+    let mounted = mount_on(
         &sys,
         "sysfs",
         "sysfs",
         MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::RDONLY,
         None,
-    )
-    .is_err()
-    {
-        return Ok(());
-    }
+    );
     drop(sys);
     if !cgroupns {
-        return Ok(());
+        return Ok(None);
     }
-    mount_container_cgroup2(rootfs)
+    step("mount /sys", mounted)?;
+    mount_container_cgroup2(rootfs).map(Some)
 }
 
-/// Mounts `cgroup2` read-only on the container's `/sys/fs/cgroup`.
+/// Mounts `cgroup2` read-only on the container's `/sys/fs/cgroup`; returns
+/// its mount id.
 ///
 /// Called only from inside the container's own cgroup namespace (rooted at
 /// its leaf), so the mount's root **is** the leaf: the container reads its own
@@ -1848,13 +1865,14 @@ fn setup_sys(
 /// fd with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` — no image-controlled path
 /// is walked. The result is re-opened and must be `CGROUP2_SUPER_MAGIC` and
 /// `ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC` ([`check_cgroup2_mount_flags`]);
-/// any failure fails the launch (fail closed, never a writable or missing
-/// check).
+/// any failure fails the launch. No volume may cover it
+/// ([`is_cgroup_view_destination`]) and it is re-verified by mount id after
+/// the binds, the read-only remounts and `pivot_root` ([`check_container_cgroup2`]).
 ///
 /// # Errors
 /// sysfs is not the mounted kernel sysfs, `fs/cgroup` is missing, the mount
 /// fails, or the result is not a read-only `cgroup2` mount.
-fn mount_container_cgroup2(rootfs: BorrowedFd<'_>) -> io::Result<()> {
+fn mount_container_cgroup2(rootfs: BorrowedFd<'_>) -> io::Result<u64> {
     let (sysfs, _) = step("verify /sys", reopen_mounted(rootfs, "sys", SYSFS_MAGIC))?;
     let target = rk_mount::open_beneath_no_symlinks(&sysfs, "fs/cgroup", PIN_DIR)
         .map_err(rk_err("pin /sys/fs/cgroup"))?;
@@ -1863,11 +1881,65 @@ fn mount_container_cgroup2(rootfs: BorrowedFd<'_>) -> io::Result<()> {
         mount_on(&target, "cgroup2", "cgroup2", CGROUP2_MOUNT_FLAGS, None),
     )?;
     drop(target);
-    let (cg, _) = step(
+    let (cg, id) = step(
         "verify /sys/fs/cgroup",
         reopen_mounted(sysfs.as_fd(), "fs/cgroup", CGROUP2_SUPER_MAGIC),
     )?;
-    check_cgroup2_mount_flags(step("fstatvfs /sys/fs/cgroup", rustix::fs::fstatvfs(&cg))?.f_flag)
+    check_cgroup2_mount_flags(step("fstatvfs /sys/fs/cgroup", rustix::fs::fstatvfs(&cg))?.f_flag)?;
+    Ok(id)
+}
+
+/// Post-`pivot_root` re-verification of the container's `/sys/fs/cgroup`
+/// (after every volume bind and read-only remount): it must still be
+/// `cgroup2` (`f_type`), still **the** mount [`mount_container_cgroup2`]
+/// made (`mount_id == want_id`: nothing stacked on or redirected), and still
+/// `ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC`.
+///
+/// # Errors
+/// Any mismatch.
+pub fn check_container_cgroup2(
+    f_type: i64,
+    mount_id: u64,
+    want_id: u64,
+    flags: rustix::fs::StatVfsMountFlags,
+) -> io::Result<()> {
+    if f_type != CGROUP2_SUPER_MAGIC {
+        return Err(bad("container /sys/fs/cgroup is not CGROUP2_SUPER_MAGIC"));
+    }
+    if mount_id != want_id {
+        return Err(bad(
+            "container /sys/fs/cgroup is not the cgroup2 mount the launcher made \
+             (shadowed or redirected)",
+        ));
+    }
+    check_cgroup2_mount_flags(flags)
+}
+
+/// `true` if the container destination with normal components `comps` is
+/// `/sys`, `/sys/fs`, or `/sys/fs/cgroup` / below it: a volume there would
+/// cover (or land inside) the container's read-only `cgroup2` view, so it is
+/// refused lexically ([`is_cgroup_view_path`]) **and** after in-root
+/// resolution (an image symlink such as `/data -> /sys/fs` is caught too).
+#[must_use]
+pub fn is_cgroup_view_destination<S: AsRef<str>>(comps: &[S]) -> bool {
+    let c: Vec<&str> = comps.iter().map(AsRef::as_ref).collect();
+    matches!(
+        c.as_slice(),
+        ["sys"] | ["sys", "fs"] | ["sys", "fs", "cgroup", ..]
+    )
+}
+
+/// [`is_cgroup_view_destination`] for a normalized absolute container path.
+#[must_use]
+pub fn is_cgroup_view_path(dst: &Path) -> bool {
+    let comps: Vec<String> = dst
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    is_cgroup_view_destination(&comps)
 }
 
 /// The container's `/sys/fs/cgroup` must be `ST_RDONLY | ST_NOSUID |
@@ -2593,7 +2665,17 @@ fn apply_bind_mounts(
         let mut keys = Vec::with_capacity(pending.len());
         for &i in &pending {
             let m = mounts.get(i).ok_or_else(|| bad("mount index"))?;
-            keys.push(step("order mounts", dest_key(rootfs, &m.container_path))?);
+            let key = step("order mounts", dest_key(rootfs, &m.container_path))?;
+            // Astra R1 #3: no volume may cover the `/sys/fs/cgroup` view,
+            // lexically or through an image symlink (re-resolved each round).
+            if is_cgroup_view_destination(&key.lexical) || is_cgroup_view_destination(&key.resolved)
+            {
+                return Err(bad(&format!(
+                    "mount destination {} covers the container's /sys/fs/cgroup",
+                    m.container_path.display()
+                )));
+            }
+            keys.push(key);
         }
         let i = pending.remove(next_mount(&keys).min(pending.len() - 1));
         let (Some(m), Some(src)) = (mounts.get(i), staged.get_mut(i).and_then(Option::take)) else {
@@ -3054,6 +3136,8 @@ fn harden_rootfs_nodev(rootfd: &OwnedFd, mi: &OwnedFd) -> io::Result<()> {
 struct RootfsSetup {
     applied: Vec<AppliedMount>,
     proc_mount_id: u64,
+    /// The container's `/sys/fs/cgroup` `cgroup2` mount (cgroup namespace only).
+    cgroup_mount_id: Option<u64>,
 }
 
 /// Tightens a pre-cloned private detached `proc` mount to
@@ -3151,7 +3235,7 @@ fn setup_rootfs(
     }
     drop(proc_fd);
     setup_dev(rootfd.as_fd(), spec.userns)?;
-    setup_sys(rootfd.as_fd(), spec.userns, spec.cgroup.is_some())?;
+    let cgroup_mount_id = setup_sys(rootfd.as_fd(), spec.userns, spec.cgroup.is_some())?;
     let applied = apply_bind_mounts(rootfd.as_fd(), &spec.mounts, staged, spec.userns, mountinfo)?;
     if spec.readonly_rootfs {
         make_rootfs_readonly(rootfd.as_fd(), mountinfo, &applied)?;
@@ -3166,6 +3250,7 @@ fn setup_rootfs(
     Ok(RootfsSetup {
         applied,
         proc_mount_id,
+        cgroup_mount_id,
     })
 }
 
@@ -3345,6 +3430,16 @@ fn build_mounts(
     // Re-verify every bind's effective flags on its pinned fd after pivot.
     for a in &setup.applied {
         verify_volume_flags(&a.fd, a.read_only)?;
+    }
+    // Astra R1 #3: `/sys/fs/cgroup` re-verified AFTER the binds, the
+    // read-only remounts and `pivot_root`, on the container's own root.
+    if let Some(want) = setup.cgroup_mount_id {
+        let cg = rk_mount::open_beneath_no_symlinks(&slash, "sys/fs/cgroup", PIN_DIR)
+            .map_err(rk_err("open container /sys/fs/cgroup"))?;
+        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+        let cg_type = rustix::fs::fstatfs(&cg)?.f_type as i64;
+        let cg_id = rk_mount::mount_id(&cg).map_err(rk_err("mount id"))?;
+        check_container_cgroup2(cg_type, cg_id, want, rustix::fs::fstatvfs(&cg)?.f_flag)?;
     }
     Ok(())
 }
@@ -4504,7 +4599,7 @@ pub fn run_exec(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> {
         keep.extend([in_w, out_r, err_r]);
     }
     if let Some(leaf) = &spec.cgroup {
-        std::fs::write(leaf.join("cgroup.procs"), "0")?;
+        cgroup::join_procs(&cgroup::open_cgroup_dir(leaf)?)?;
     }
     // P0: non-dumpable *before* joining the pid namespace. The session is forked from
     // this very process (no `execve` until the user command's), so it inherits `0`
@@ -6487,6 +6582,78 @@ mod tests {
             assert!(cg.contains(want), "missing {want}:\n{cg}");
         }
         assert!(!cg.contains("\"/sys"), "no absolute path walk:\n{cg}");
+
+        // Astra R1 #2: with a cgroupns, `/sys` is mandatory and a refused
+        // sysfs mount fails the launch (checked after the gate).
+        assert!(sys.contains("pin_rootfs_dir_inner(rootfs, \"sys\", userns, !cgroupns)"));
+        let sysfs_err = sys
+            .find("step(\"mount /sys\", mounted)?")
+            .expect("sysfs fail-closed");
+        assert!(gate < sysfs_err && sysfs_err < mount);
+        // Astra R1 #3: no volume may cover the view (resolved too), and the
+        // final mount is re-verified after binds / read-only / pivot.
+        let binds = fn_body(src, "fn apply_bind_mounts(");
+        assert!(binds.contains("is_cgroup_view_destination(&key.resolved)"));
+        assert!(binds.contains("is_cgroup_view_destination(&key.lexical)"));
+        let flags_at = build.find("verify_volume_flags(").expect("bind flag check");
+        let verify_at = build
+            .find("check_container_cgroup2(")
+            .expect("post-pivot cgroup2 check");
+        assert!(flags_at < verify_at);
+        assert!(build.contains("open_beneath_no_symlinks(&slash, \"sys/fs/cgroup\", PIN_DIR)"));
+        // Astra R1 #4: the leaf is pinned once; limits and the join go through it.
+        let join = fn_body(src, "    fn join(leaf: &Path, limits: &LeafLimits)");
+        for want in [
+            "cgroup::open_cgroup_dir(leaf)",
+            "guard.dir.insert(dir)",
+            "cgroup::apply_limits_at(dir, limits)",
+            "cgroup::join_procs(dir)",
+        ] {
+            assert!(join.contains(want), "missing {want}:\n{join}");
+        }
+        assert!(
+            !join.contains("leaf.join("),
+            "no path re-resolution:\n{join}"
+        );
+    }
+
+    /// Astra R1 #3: which destinations cover the container's `cgroup2` view,
+    /// and the post-pivot identity / flag re-verification.
+    #[test]
+    fn cgroup_view_destinations_and_post_pivot_identity() {
+        use rustix::fs::StatVfsMountFlags as F;
+        for covers in [
+            &["sys"][..],
+            &["sys", "fs"],
+            &["sys", "fs", "cgroup"],
+            &["sys", "fs", "cgroup", "cpu.max"],
+        ] {
+            assert!(is_cgroup_view_destination(covers), "{covers:?}");
+        }
+        for ok in [
+            &["sysfs"][..],
+            &["sys", "kernel"],
+            &["sys", "fs", "cgroupx"],
+            &["data", "sys", "fs", "cgroup"],
+            &["proc"],
+        ] {
+            assert!(!is_cgroup_view_destination(ok), "{ok:?}");
+        }
+        assert!(is_cgroup_view_path(Path::new("/sys/fs/cgroup")));
+        assert!(is_cgroup_view_path(Path::new("/sys")));
+        assert!(!is_cgroup_view_path(Path::new("/sys/kernel/x")));
+        assert!(!is_cgroup_view_path(Path::new("/sysfscgroup")));
+
+        let ro = F::RDONLY | F::NOSUID | F::NODEV | F::NOEXEC;
+        check_container_cgroup2(CGROUP2_SUPER_MAGIC, 7, 7, ro).unwrap();
+        // Not cgroup2 (e.g. a volume or tmpfs stacked on top).
+        assert!(check_container_cgroup2(rk_mount::TMPFS_MAGIC, 7, 7, ro).is_err());
+        assert!(check_container_cgroup2(SYSFS_MAGIC, 7, 7, ro).is_err());
+        // Another cgroup2 mount (redirected / shadowed): wrong mount id.
+        let e = check_container_cgroup2(CGROUP2_SUPER_MAGIC, 8, 7, ro).unwrap_err();
+        assert!(e.to_string().contains("shadowed"), "{e}");
+        // Writable after the read-only remount pass: refused.
+        assert!(check_container_cgroup2(CGROUP2_SUPER_MAGIC, 7, 7, ro - F::RDONLY).is_err());
     }
 
     /// R3 blocker 1 regression guard: the `clone-proc` helper (runs after

@@ -928,22 +928,18 @@ pub fn requirements_limits(r: &v1::ResourceRequirements) -> Result<ResourceLimit
 /// cgroup limits from `c.resources` (requests + limits) for one container's
 /// own cgroup.
 ///
-/// Like upstream `calculateLinuxResources` (`MilliCPUToShares(0) == MinShares`),
-/// a container with **no** CPU request and no CPU limit gets
-/// [`MIN_CPU_SHARES`] (`cpu.weight = 1`), never the kernel default `100`: a
-/// BestEffort or memory-only container must not out-weigh a container that
-/// requests CPU, and adding a CPU request by in-place resize must never
-/// *lower* its weight. The runtime writes this floor only where the `cpu`
-/// controller is delegated (it never requires `+cpu`).
+/// A container with **no** CPU request and no CPU limit gets `cpu_shares = 0`
+/// ("no CPU request"), which is deliberately distinct from an explicit tiny
+/// request (`1m`/`2m` → [`MIN_CPU_SHARES`]): for a container leaf the runtime
+/// turns `0` into upstream `MinShares` (`cpu.weight = 1`, never the kernel
+/// default `100`) **best effort** — only where the `cpu` controller is
+/// delegated — while any explicit nonzero `cpu_shares` (including `2`) fails
+/// closed without it (`rustkube_rt::cgroup::UnsetShares::BestEffortFloor`).
 ///
 /// # Errors
 /// Any present `cpu` / `memory` quantity is unrepresentable or overflows cgroup units.
 pub fn resource_limits(c: &v1::Container) -> Result<ResourceLimits> {
-    let mut l = requirements_limits(&c.resources)?;
-    if l.cpu_shares == 0 {
-        l.cpu_shares = MIN_CPU_SHARES;
-    }
-    Ok(l)
+    requirements_limits(&c.resources)
 }
 
 /// Pod-level parent-cgroup limits from `spec.resources`.
@@ -1371,22 +1367,22 @@ mod tests {
             name: "app".to_owned(),
             ..v1::Container::default()
         };
-        // Absent quantities -> unlimited, and the upstream `MinShares` floor
-        // (`cpu.weight = 1`) for the container's own cgroup; the pod-level
-        // parent keeps `0` (unset).
+        // Absent quantities -> unlimited and `cpu_shares = 0` ("no CPU
+        // request", the runtime's best-effort `MinShares` floor), never the
+        // explicit-request value `MIN_CPU_SHARES`.
         let empty = resource_limits(&c).unwrap();
         assert_eq!(empty.memory_max, 0);
         assert_eq!(empty.cpu_quota_us, 0);
         assert_eq!(empty.cpu_period_us, 0);
-        assert_eq!(empty.cpu_shares, MIN_CPU_SHARES);
+        assert_eq!(empty.cpu_shares, 0);
         assert_eq!(pod_resource_limits(&c.resources).unwrap().cpu_shares, 0);
 
-        // Memory-only container: still the shares floor (no CPU dimension).
+        // Memory-only container: still no CPU request.
         c.resources.requests = Some(BTreeMap::from([(
             "memory".to_owned(),
             rk_api_meta::Quantity::parse("35Mi").unwrap(),
         )]));
-        assert_eq!(resource_limits(&c).unwrap().cpu_shares, MIN_CPU_SHARES);
+        assert_eq!(resource_limits(&c).unwrap().cpu_shares, 0);
 
         // Request-only CPU computes shares with no quota.
         c.resources.requests = Some(BTreeMap::from([(
@@ -1455,13 +1451,14 @@ mod tests {
             ),
             (3500, CPU_QUOTA_PERIOD_US, 25)
         );
-        // c2 memory request only -> + memory limit: CPU stays at the floor.
+        // c2 memory request only -> + memory limit: still no CPU request.
         let c2_after = res(&[("memory", "30Mi")], &[("memory", "50Mi")]);
         assert_eq!(c2_after.memory_max, 50 << 20);
-        assert_eq!(
-            (c2_after.cpu_quota_us, c2_after.cpu_shares),
-            (0, MIN_CPU_SHARES)
-        );
+        assert_eq!((c2_after.cpu_quota_us, c2_after.cpu_shares), (0, 0));
+        // An explicit tiny request is NOT "no request": 1m/2m -> 2 (explicit),
+        // which the runtime enforces fail-closed (unlike the `0` floor).
+        assert_eq!(res(&[("cpu", "1m")], &[]).cpu_shares, MIN_CPU_SHARES);
+        assert_eq!(res(&[("cpu", "2m")], &[]).cpu_shares, MIN_CPU_SHARES);
         // c5 memory only -> + CPU request: shares (and so cpu.weight) never decrease.
         let c5_before = res(&[("memory", "35Mi")], &[]);
         let c5_after = res(&[("cpu", "20m"), ("memory", "40Mi")], &[]);
