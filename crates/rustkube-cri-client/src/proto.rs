@@ -49,6 +49,9 @@ pub mod runtime_service {
     pub const ATTACH: &str = "/runtime.v1.RuntimeService/Attach";
     /// `PortForward`.
     pub const PORT_FORWARD: &str = "/runtime.v1.RuntimeService/PortForward";
+    /// `RuntimeConfig` (the runtime's cgroup driver; upstream kubelet asks
+    /// once at start-up).
+    pub const RUNTIME_CONFIG: &str = "/runtime.v1.RuntimeService/RuntimeConfig";
 }
 
 /// `runtime.v1.ImageService` method paths.
@@ -972,6 +975,37 @@ pub struct StatusResponse {
     pub runtime_handlers: Vec<RuntimeHandler>,
     #[prost(message, optional, tag = "4")]
     pub features: Option<RuntimeFeatures>,
+}
+
+/// `RuntimeConfigRequest` (empty).
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct RuntimeConfigRequest {}
+
+/// `CgroupDriver`. Note `Systemd` is the proto3 default (`0`): a
+/// [`RuntimeConfigResponse`] without `linux` says nothing about the driver
+/// (upstream kubelet then keeps its own setting), while a present but empty
+/// `linux` reports `Systemd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum CgroupDriver {
+    /// systemd cgroup driver (`SystemdCgroup = true` in containerd).
+    Systemd = 0,
+    /// cgroupfs cgroup driver.
+    Cgroupfs = 1,
+}
+
+/// `LinuxRuntimeConfiguration`.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct LinuxRuntimeConfiguration {
+    #[prost(enumeration = "CgroupDriver", tag = "1")]
+    pub cgroup_driver: i32,
+}
+
+/// `RuntimeConfigResponse`.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct RuntimeConfigResponse {
+    #[prost(message, optional, tag = "1")]
+    pub linux: Option<LinuxRuntimeConfiguration>,
 }
 
 /// `ImageFilter`.
