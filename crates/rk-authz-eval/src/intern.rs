@@ -117,6 +117,13 @@ impl StrTable {
         finish(fnv_extend(h, c.as_bytes()))
     }
 
+    /// Single-slice hash (the common `get` case): identical to
+    /// `hash3(s, "", "")` without hashing two empty slices.
+    #[inline]
+    fn hash1(s: &str) -> u32 {
+        finish(fnv_extend(FNV_OFFSET, s.as_bytes()))
+    }
+
     fn eq3(&self, sym: Sym, a: &str, b: &str, c: &str) -> bool {
         let s = self.resolve(sym).as_bytes();
         let (la, lb) = (a.len(), b.len());
@@ -146,9 +153,26 @@ impl StrTable {
     }
 
     /// Symbol of `s`, if interned. Allocation-free.
+    ///
+    /// Specialised `lookup3(s, "", "")`: one slice hash and a plain string
+    /// comparison instead of hashing / comparing two empty components.
     #[inline]
     pub(crate) fn get(&self, s: &str) -> Option<Sym> {
-        self.lookup3(s, "", "")
+        let mask = self.slots.len().checked_sub(1)?;
+        let h = Self::hash1(s);
+        let mut i = ix(h) & mask;
+        for _ in 0..=mask {
+            let slot = *self.slots.get(i)?;
+            if slot == EMPTY_SLOT {
+                return None;
+            }
+            let sym = slot - 1;
+            if self.hashes.get(ix(sym)) == Some(&h) && self.resolve(sym) == s {
+                return Some(sym);
+            }
+            i = (i + 1) & mask;
+        }
+        None
     }
 
     fn place(slots: &mut [u32], mask: usize, h: u32, sym: Sym) {
@@ -203,7 +227,7 @@ impl StrTable {
         if (self.spans.len() + 1) * 2 > self.slots.len() {
             self.grow();
         }
-        let h = Self::hash3(s, "", "");
+        let h = Self::hash1(s);
         self.spans.push((start, len));
         self.arena.push_str(s);
         self.hashes.push(h);
@@ -215,11 +239,16 @@ impl StrTable {
 
 const KEY_EMPTY: u64 = u64::MAX;
 
+const _: () = assert!(core::mem::size_of::<KeyMap>() <= 32);
+const _: () = assert!(core::mem::size_of::<([u32; 3], u64)>() <= 24);
+
 /// Open-addressed `[u32; 3] -> u64` map built once from unique keys.
+///
+/// Key and value are interleaved so one probe touches one cache line instead
+/// of two arrays.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct KeyMap {
-    keys: Vec<[u32; 3]>,
-    vals: Vec<u64>,
+    entries: Vec<([u32; 3], u64)>,
 }
 
 #[inline]
@@ -236,41 +265,39 @@ impl KeyMap {
     /// be `u64::MAX`.
     pub(crate) fn build(entries: &[([u32; 3], u64)]) -> Self {
         let cap = (entries.len() * 2).next_power_of_two().max(8);
-        let mut keys = vec![[0u32; 3]; cap];
-        let mut vals = vec![KEY_EMPTY; cap];
+        let mut slots = vec![([0u32; 3], KEY_EMPTY); cap];
         let mask = cap - 1;
         for &(k, v) in entries {
             let mut i = ix(hash_key(k)) & mask;
             for _ in 0..cap {
-                let (Some(slot_k), Some(slot_v)) = (keys.get_mut(i), vals.get_mut(i)) else {
+                let Some(slot) = slots.get_mut(i) else {
                     break;
                 };
-                if *slot_v == KEY_EMPTY || *slot_k == k {
-                    *slot_k = k;
-                    *slot_v = v;
+                if slot.1 == KEY_EMPTY || slot.0 == k {
+                    *slot = (k, v);
                     break;
                 }
                 i = (i + 1) & mask;
             }
         }
-        Self { keys, vals }
+        Self { entries: slots }
     }
 
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
-        self.vals.len()
+        self.entries.len()
     }
 
     /// Looks up `k`. Allocation-free.
     pub(crate) fn get(&self, k: [u32; 3]) -> Option<u64> {
-        let mask = self.vals.len().checked_sub(1)?;
+        let mask = self.entries.len().checked_sub(1)?;
         let mut i = ix(hash_key(k)) & mask;
         for _ in 0..=mask {
-            let v = *self.vals.get(i)?;
+            let &(slot_k, v) = self.entries.get(i)?;
             if v == KEY_EMPTY {
                 return None;
             }
-            if self.keys.get(i) == Some(&k) {
+            if slot_k == k {
                 return Some(v);
             }
             i = (i + 1) & mask;
