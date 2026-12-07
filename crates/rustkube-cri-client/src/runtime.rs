@@ -2061,7 +2061,10 @@ impl CriPodRuntime {
     }
 
     /// Re-proves every handed-over mount of `id` right before the runtime
-    /// binds it (`StartContainer`); a replaced path removes the container.
+    /// binds it (`StartContainer`) — a directly handed propagating
+    /// `hostPath` also in the runtime's own view
+    /// ([`Self::verify_direct_host_path`]); a replaced path removes the
+    /// container.
     /// Without a record (kubelet restart between create and start) a
     /// container with mounts is refused: it must be recreated.
     async fn start_container_impl(&self, id: &str) -> Result<()> {
@@ -2069,9 +2072,20 @@ impl CriPodRuntime {
         let pinned = lock(&self.pins).get(id).cloned();
         match pinned {
             Some(pins) => {
-                let failed = pins
+                let direct = |root: &PathBuf| root.as_os_str().is_empty();
+                let mut failed = pins
                     .iter()
                     .find_map(|(m, root)| reverify_handed_mount(m, root).err());
+                // A directly handed propagating `hostPath` is bound by its
+                // path: the runtime's own view (asked afresh: it may have
+                // restarted) must still resolve it to the pinned inode.
+                if failed.is_none() && pins.iter().any(|(_, root)| direct(root)) {
+                    let visibility = Box::pin(self.staging_visibility()).await;
+                    failed = pins
+                        .iter()
+                        .filter(|(_, root)| direct(root))
+                        .find_map(|(m, _)| self.verify_direct_host_path(m, &visibility).err());
+                }
                 if let Some(e) = failed {
                     let _gone = self.client.remove_container(&cri).await.is_err();
                     let pod = lock(&self.ids).remove(id).map(|(_, uid)| uid);

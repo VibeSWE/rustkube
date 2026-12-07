@@ -1041,16 +1041,19 @@ pub fn mount_spec(m: &Mount) -> Result<MountSpec> {
 /// ([`rk_mount::MountPropagation::authorize`]): `Bidirectional` (`rshared`:
 /// mounts made in the container propagate into the host) only for a
 /// `privileged` container, and any propagating mode only on a writable
-/// mount. The pod's user namespace (`hostUsers: false`) is owned by
-/// `rustkube-rt`'s sandbox, which applies the full policy (including that
-/// half) at create, at start and in the launcher; the explicit
-/// [`ContainerSpec::privileged`] flag carries this authorization there.
+/// mount, and never in a pod with its own user namespace
+/// (`user_namespaced`: `hostUsers: false`). [`container_spec`] has no
+/// sandbox and passes `false`; the adapter's create re-checks every mount
+/// against the sandbox `rustkube-rt` itself recorded
+/// (`check_sandbox_propagation`), and rt applies the full policy again at
+/// create, at start and in the launcher (the explicit
+/// [`ContainerSpec::privileged`] flag carries the authorization there).
 ///
 /// # Errors
 /// [`ErrorKind::Config`] for an unauthorized propagating mount.
-pub fn check_mount_propagation(m: &Mount, privileged: bool) -> Result<()> {
+pub fn check_mount_propagation(m: &Mount, privileged: bool, user_namespaced: bool) -> Result<()> {
     m.propagation
-        .authorize(privileged, m.read_only, false)
+        .authorize(privileged, m.read_only, user_namespaced)
         .map_err(|why| {
             err(
                 ErrorKind::Config,
@@ -1252,7 +1255,7 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
     };
     let mut mounts = Vec::with_capacity(cfg.mounts.len());
     for m in &cfg.mounts {
-        check_mount_propagation(m, cfg.security.privileged)?;
+        check_mount_propagation(m, cfg.security.privileged, false)?;
         mounts.push(mount_spec(m)?);
     }
     let s = &cfg.security;
@@ -1965,6 +1968,42 @@ impl Inner {
         first.map_or(Ok(()), Err)
     }
 
+    /// The `hostUsers: false` half of [`check_mount_propagation`]: with any
+    /// propagating mount, `pod`'s sandbox is looked up in rustkube-rt (its
+    /// own record, never the request) and every mount is re-authorized with
+    /// its real user-namespace state. A missing or unreadable sandbox fails
+    /// closed; without a propagating mount nothing is asked.
+    fn check_sandbox_propagation(
+        &self,
+        pod: &PodUid,
+        privileged: bool,
+        mounts: &[Mount],
+    ) -> Result<()> {
+        if mounts
+            .iter()
+            .all(|m| m.propagation == rk_mount::MountPropagation::None)
+        {
+            return Ok(());
+        }
+        let sandboxes = self
+            .call(REQUEST_TIMEOUT, Client::list_sandboxes)
+            .map_err(|e| rt_err("list sandboxes", &e))?;
+        let Some(sb) = sandboxes.iter().find(|s| s.spec.pod_uid == *pod) else {
+            return Err(err(
+                ErrorKind::Config,
+                "mountPropagation",
+                &format!(
+                    "pod {} has no sandbox to authorize a propagating mount against",
+                    pod.as_str()
+                ),
+            ));
+        };
+        let user_namespaced = sb.spec.user_ns.is_some();
+        mounts
+            .iter()
+            .try_for_each(|m| check_mount_propagation(m, privileged, user_namespaced))
+    }
+
     /// Returns `<run_dir>/sandboxes/<pod>/user` when the pod's sandbox has a
     /// pinned user namespace (`hostUsers: false`).
     fn sandbox_userns_pin(&self, pod: Option<&PodUid>) -> Option<PathBuf> {
@@ -2092,6 +2131,9 @@ impl Inner {
             return Err(err(ErrorKind::Invalid, "create container", "missing id"));
         };
         let pod = spec.pod_uid.clone();
+        if let Some(pod) = &pod {
+            self.check_sandbox_propagation(pod, spec.privileged, mounts)?;
+        }
         spec.rootfs = self.prepare_rootfs(&id, pod.as_ref(), layers)?;
         if let Some(pod) = &pod {
             // After `prepare_rootfs` wrote the pod marker, so a failed
@@ -3946,6 +3988,53 @@ mod tests {
             PathBuf::from("/run/rk-test/sandboxes/uid-1/net")
         );
         assert_eq!(rt.config().socket, PathBuf::from("/run/rustkube/rt.sock"));
+    }
+
+    /// Astra R2: before anything is prepared, the adapter re-authorizes a
+    /// propagating mount against the sandbox rustkube-rt itself recorded
+    /// (its real `hostUsers: false` state, never the request); a runtime
+    /// that cannot be asked fails closed with no rootfs prepared.
+    #[tokio::test]
+    async fn propagating_mounts_are_authorized_against_the_rt_sandbox() {
+        use rk_mount::MountPropagation as P;
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-sbprop-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let vol = dir.join("vol");
+        std::fs::create_dir_all(&vol).expect("volume dir");
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.clone(),
+            ..RtRuntimeConfig::default()
+        });
+        let mut cfg = container_cfg();
+        cfg.image.layers = vec![dir.join("layer")];
+        cfg.mounts = vec![Mount {
+            host_path: vol.clone(),
+            root: Some(pin_dir(&vol)),
+            sub_path: String::new(),
+            container_path: "/plugins".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: true,
+            create_missing_sub_path: false,
+            is_host_path: false,
+            propagation: P::HostToContainer,
+        }];
+        let e = rt
+            .create_container(&cfg)
+            .await
+            .expect_err("no sandbox record");
+        assert!(
+            e.detail().contains("rustkube-rt list sandboxes"),
+            "{}",
+            e.detail()
+        );
+        let id = cid(&cfg.id).expect("id");
+        assert!(
+            !dir.join("containers").join(id.as_str()).exists(),
+            "nothing prepared"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

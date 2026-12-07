@@ -941,9 +941,12 @@ fn volume_mount_propagation() {
         assert!(text.contains("ctr-mounted"), "{id}: {text}");
         assert!(text.contains("go-seen"), "{id}: barrier: {text}");
         // The container's own `/vol` mountinfo line must really be there
-        // (an empty `MI:` would make every absence check vacuous).
+        // (an empty `MI:` would make every absence check vacuous). Each CRI
+        // log line is `<timestamp> <stream> <F|P> <payload>`: match the
+        // payload only.
         let mi = text
             .lines()
+            .filter_map(|l| l.splitn(4, ' ').nth(3))
             .find_map(|l| l.strip_prefix("MI:"))
             .map(str::trim)
             .filter(|l| l.split(' ').nth(4) == Some("/vol"))

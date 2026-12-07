@@ -2365,6 +2365,7 @@ fn step_err(what: &'static str, e: &io::Error) -> io::Error {
 /// A bind mount attached pre-`pivot_root`: its pinned root fd and mount id
 /// (the read-only-root pass skips user mounts by id; every bind's
 /// `nodev`/`nosuid`/`ro` flags are re-verified on the fd after it).
+#[derive(Debug)]
 struct AppliedMount {
     index: usize,
     fd: OwnedFd,

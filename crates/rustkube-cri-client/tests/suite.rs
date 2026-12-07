@@ -2732,6 +2732,67 @@ async fn propagating_host_paths_are_handed_directly_when_authorized() {
     srv.stop().await;
 }
 
+/// A runtime in the kubelet's mount namespace whose own view of every
+/// path is the real one until `swapped`, then another inode.
+#[derive(Debug)]
+struct SwappableView(Arc<std::sync::atomic::AtomicBool>);
+
+impl MountNamespaceProbe for SwappableView {
+    fn mount_ns(&self, _pid: Option<u32>) -> std::io::Result<(u64, u64)> {
+        Ok((9, 1))
+    }
+
+    fn mountinfo(&self, _pid: Option<u32>) -> std::io::Result<String> {
+        Ok("22 1 0:21 / / rw shared:7 - ext4 /dev/sda1 rw\n".to_owned())
+    }
+
+    fn stat_in_root(&self, _pid: u32, path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+        if self.0.load(Ordering::SeqCst) {
+            return Ok((0, 0));
+        }
+        std::fs::symlink_metadata(path).map(|m| (m.dev(), m.ino()))
+    }
+}
+
+/// Astra R2: a directly handed propagating `hostPath` is re-proven in the
+/// runtime's own view right before `StartContainer` — a runtime mount swap
+/// between create and start is refused (`Volume`) and the container is
+/// removed, never started.
+#[tokio::test]
+async fn direct_host_path_runtime_view_is_reproven_at_start() {
+    use rk_kubelet::runtime::MountPropagation as P;
+    let mut srv = MockServer::start("propswap").await;
+    let logs = TempDir::new("logs");
+    srv.mock.add_image(BUSYBOX_TAG, BUSYBOX_ID);
+    let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path()))
+        .expect("connect")
+        .with_mount_namespace_probe(Arc::new(SwappableView(Arc::clone(&swapped))));
+    rt.create_sandbox(&SandboxConfig {
+        privileged: true,
+        ..sandbox("u", rt.handler())
+    })
+    .await
+    .expect("sandbox");
+    let mut c = container("u", "bidi", logs.path());
+    c.security.privileged = true;
+    if let Some(m) = c.mounts.first_mut() {
+        m.kubelet_managed = false;
+        m.is_host_path = true;
+        m.propagation = P::Bidirectional;
+    }
+    rt.create_container(&c).await.expect("create");
+    assert_eq!(srv.mock.count("CreateContainer"), 1);
+    swapped.store(true, Ordering::SeqCst);
+    let e = rt.start_container(&c.id).await.expect_err("swapped view");
+    assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
+    assert!(e.detail().contains("another inode"), "{e}");
+    assert_eq!(srv.mock.count("StartContainer"), 0, "never started");
+    assert_eq!(srv.mock.count("RemoveContainer"), 1, "removed");
+    rt.remove_sandbox("u").await.expect("remove sandbox");
+    srv.stop().await;
+}
+
 /// Astra R3 P1-7: staging cleanup (run before every container create and
 /// on removal) and setup are anchored at verified directory descriptors: a
 /// symlink planted in a pre-existing staging hierarchy (pod level, or the
