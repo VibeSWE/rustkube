@@ -66,6 +66,10 @@
 //! * `sandbox` — `unshare(NET|IPC|UTS)`, brings loopback `lo` UP via `NETLINK_ROUTE`,
 //!   `sethostname`, and bind-mounts `/proc/self/ns/{net,ipc,uts}` onto
 //!   `<dir>/{net,ipc,uts}` (`nsfs` pins: zero pause processes), then exits.
+//!   With `--host-network` (`spec.hostNetwork`) it never passes `CLONE_NEWNET`:
+//!   only `ipc`/`uts` are created and pinned (the UTS hostname is the node's),
+//!   and `container` mode with `--host-network` joins only those two pins, so
+//!   the payload stays in the host network namespace ([`pinned_namespaces`]).
 //!
 //! Rollback: any failure after the payload exists (`init` error, `pidfd_open`, the
 //! `Launched` send) `SIGKILL`s and reaps it, moves the launcher back to its original
@@ -180,6 +184,18 @@ pub const SANDBOX_NAMESPACES: [(&str, LinkNameSpaceType); 3] = [
     ("ipc", LinkNameSpaceType::InterProcessCommunication),
     ("uts", LinkNameSpaceType::HostNameAndNISDomainName),
 ];
+
+/// The namespaces a sandbox actually pins (and its containers join):
+/// [`SANDBOX_NAMESPACES`], minus `net` for a `hostNetwork` sandbox, which
+/// stays in the host network namespace. `ipc` / `uts` are always private.
+pub fn pinned_namespaces(
+    host_network: bool,
+) -> impl Iterator<Item = (&'static str, LinkNameSpaceType)> {
+    SANDBOX_NAMESPACES
+        .into_iter()
+        .filter(move |&(name, _)| !(host_network && name == "net"))
+}
+
 /// `Launched.aux` bit of an `exec` session (bit 0 is `tty`): every
 /// `PR_GET_DUMPABLE == 0` checkpoint passed — before `setns(pid)`, before `fork`, in
 /// the child after `fork`, after `setns(mnt)`, after `setgid`, after `setuid` and
@@ -202,6 +218,9 @@ pub struct LaunchSpec {
     pub isolation: Option<Isolation>,
     /// Sandbox dir holding pinned `net`/`ipc`/`uts` ns files.
     pub sandbox: Option<PathBuf>,
+    /// `hostNetwork` sandbox (`sandbox` / `container` modes): no `net`
+    /// namespace is created, pinned or joined ([`pinned_namespaces`]).
+    pub host_network: bool,
     /// cgroup leaf path.
     pub cgroup: Option<PathBuf>,
     /// Leaf limits.
@@ -393,6 +412,7 @@ impl LaunchSpec {
             "--no-new-privs" => self.no_new_privs = true,
             "--stdin" => self.stdin = true,
             "--tty" => self.tty = true,
+            "--host-network" => self.host_network = true,
             _ => return Err(bad("unknown launcher argument")),
         }
         Ok(())
@@ -484,6 +504,7 @@ impl LaunchSpec {
             ("--no-new-privs", self.no_new_privs),
             ("--stdin", self.stdin),
             ("--tty", self.tty),
+            ("--host-network", self.host_network),
         ] {
             if on {
                 a.push(k.into());
@@ -549,16 +570,24 @@ impl LeafGuard {
     }
 }
 
-fn join_sandbox(dir: &Path) -> io::Result<u32> {
+/// Joins the sandbox's pinned namespaces ([`pinned_namespaces`]): a missing
+/// pin fails the launch (a non-`hostNetwork` container never silently runs
+/// in the host network namespace); a `hostNetwork` container skips `net`.
+fn join_sandbox(dir: &Path, host_network: bool) -> io::Result<u32> {
     let mut f = 0;
-    for (k, (name, ty)) in SANDBOX_NAMESPACES.iter().enumerate() {
+    for (name, ty) in pinned_namespaces(host_network) {
         let fd = rustix::fs::open(
             dir.join(name),
             rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )?;
-        rustix::thread::move_into_link_name_space(fd.as_fd(), Some(*ty))?;
-        f |= 1 << k;
+        rustix::thread::move_into_link_name_space(fd.as_fd(), Some(ty))?;
+        f |= match name {
+            "net" => applied::NET,
+            "ipc" => applied::IPC,
+            "uts" => applied::UTS,
+            _ => 0,
+        };
     }
     Ok(f)
 }
@@ -982,7 +1011,7 @@ fn launch_payload(
     }
     if full {
         if let Some(dir) = &spec.sandbox {
-            f |= join_sandbox(dir)?;
+            f |= join_sandbox(dir, spec.host_network)?;
         }
         sys::unshare_namespaces(UnshareFlags::NEWPID)?;
         // Reported only because `init` succeeding (status EOF) proves it ran exactly
@@ -3179,16 +3208,35 @@ fn set_loopback_up() -> io::Result<()> {
 /// dialing its own `:8080`); it is brought UP here, before the namespace is
 /// pinned, so no container ever joins a sandbox without a working loopback.
 ///
+/// `host_network` (`spec.hostNetwork`): no `CLONE_NEWNET` and no `net` pin —
+/// the pod uses the host network namespace (and its already-UP `lo`). `ipc`
+/// and `uts` stay private; the UTS hostname is the node's own (upstream
+/// hostNetwork pods see the node hostname), set inside the private UTS
+/// namespace so no container can rename the host.
+///
 /// # Errors
 /// Any failure (partial pins are undone).
-pub fn run_sandbox(dir: &Path, hostname: &str, iso: Isolation) -> io::Result<()> {
+pub fn run_sandbox(
+    dir: &Path,
+    hostname: &str,
+    iso: Isolation,
+    host_network: bool,
+) -> io::Result<()> {
     if iso == Isolation::None {
         return Ok(());
     }
-    sys::unshare_namespaces(UnshareFlags::NEWNET | UnshareFlags::NEWIPC | UnshareFlags::NEWUTS)?;
-    step("bring loopback lo UP", set_loopback_up())?;
-    rustix::system::sethostname(hostname.as_bytes())?;
-    for (name, _) in SANDBOX_NAMESPACES {
+    if host_network {
+        let node = rustix::system::uname().nodename().to_bytes().to_vec();
+        sys::unshare_namespaces(UnshareFlags::NEWIPC | UnshareFlags::NEWUTS)?;
+        rustix::system::sethostname(&node)?;
+    } else {
+        sys::unshare_namespaces(
+            UnshareFlags::NEWNET | UnshareFlags::NEWIPC | UnshareFlags::NEWUTS,
+        )?;
+        step("bring loopback lo UP", set_loopback_up())?;
+        rustix::system::sethostname(hostname.as_bytes())?;
+    }
+    for (name, _) in pinned_namespaces(host_network) {
         let target = dir.join(name);
         let res = std::fs::OpenOptions::new()
             .create_new(true)
@@ -3207,6 +3255,8 @@ pub fn run_sandbox(dir: &Path, hostname: &str, iso: Isolation) -> io::Result<()>
 }
 
 /// Unmounts and removes the sandbox's ns pins (idempotent); returns pins removed.
+/// A `hostNetwork` sandbox has no `net` pin: that entry is an `ENOENT` no-op
+/// (never the host's network namespace — only `<dir>/net` is ever touched).
 pub fn unpin_sandbox(dir: &Path) -> usize {
     let mut n = 0;
     for (name, _) in SANDBOX_NAMESPACES {
@@ -3254,7 +3304,12 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
         Some("exec") => run_exec(io::stdin().as_fd(), &spec),
         Some("init") => return run_init(&spec),
         Some("sandbox") => match &spec.sandbox {
-            Some(d) => run_sandbox(d, spec.hostname.as_deref().unwrap_or("pod"), spec.iso()),
+            Some(d) => run_sandbox(
+                d,
+                spec.hostname.as_deref().unwrap_or("pod"),
+                spec.iso(),
+                spec.host_network,
+            ),
             None => Err(bad("sandbox needs --sandbox DIR")),
         },
         _ => Err(bad(
@@ -3988,6 +4043,14 @@ mod tests {
         assert!(LaunchSpec::parse(os(&["--bogus"])).is_err());
         assert!(LaunchSpec::parse(os(&["--caps", "zz"])).is_err());
         assert!(LaunchSpec::parse(os(&["--volume-root-ident", "1"])).is_err());
+        // B4: `--host-network` round-trips and drops only the `net` pin.
+        let hn = LaunchSpec::parse(os(&["--sandbox", "/run/sb/p", "--host-network", "--", "x"]))
+            .unwrap();
+        assert!(hn.host_network);
+        assert_eq!(LaunchSpec::parse(hn.to_args()).unwrap(), hn);
+        let names = |h| pinned_namespaces(h).map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(names(false), ["net", "ipc", "uts"]);
+        assert_eq!(names(true), ["ipc", "uts"]);
         assert!(LaunchSpec::parse(os(&["--volume-root-ident", "a:b"])).is_err());
     }
 
@@ -4195,11 +4258,32 @@ mod tests {
     /// user + mount namespace.
     fn sandbox_loopback_inner() {
         let dir = scratch("sandbox-lo");
-        run_sandbox(&dir, "lo-host", Isolation::Full).unwrap();
+        run_sandbox(&dir, "lo-host", Isolation::Full, false).unwrap();
         // This thread now lives in the sandbox's net/ipc/uts namespaces.
         assert_eq!(rustix::system::uname().nodename().to_bytes(), b"lo-host");
         loopback_roundtrip().expect("loopback must work in the sandbox netns");
         assert_eq!(unpin_sandbox(&dir), SANDBOX_NAMESPACES.len());
+
+        // B4 `hostNetwork`: no new netns (the caller's stays, `lo` already
+        // UP), no `net` pin; ipc/uts are fresh and keep the caller's hostname.
+        let hn = scratch("sandbox-hostnet");
+        let net_before = std::fs::read_link("/proc/thread-self/ns/net").unwrap();
+        let ipc_before = std::fs::read_link("/proc/thread-self/ns/ipc").unwrap();
+        run_sandbox(&hn, "ignored-pod-name", Isolation::Full, true).unwrap();
+        assert_eq!(
+            std::fs::read_link("/proc/thread-self/ns/net").unwrap(),
+            net_before
+        );
+        assert_ne!(
+            std::fs::read_link("/proc/thread-self/ns/ipc").unwrap(),
+            ipc_before
+        );
+        assert_eq!(rustix::system::uname().nodename().to_bytes(), b"lo-host");
+        assert!(!hn.join("net").exists(), "hostNetwork pins no netns");
+        assert!(hn.join("ipc").exists() && hn.join("uts").exists());
+        loopback_roundtrip().expect("host-network sandbox keeps a working lo");
+        assert_eq!(unpin_sandbox(&hn), 2, "only ipc/uts were pinned");
+        let _ = std::fs::remove_dir_all(&hn);
 
         // Control: a bare `unshare(CLONE_NEWNET)` leaves `lo` DOWN, which the
         // probe detects, and `set_loopback_up` alone repairs it.
@@ -4268,6 +4352,7 @@ mod tests {
             mem in any::<u64>(), pids in any::<u32>(), uid in proptest::option::of(any::<u32>()),
             caps in proptest::option::of(any::<u64>()), env in proptest::collection::vec("[A-Z]{1,3}=[ -~]{0,6}", 0..3),
             argv in proptest::collection::vec("[ -~]{0,6}", 1..3), ro in any::<bool>(), tty in any::<bool>(),
+            host_network in any::<bool>(),
         ) {
             let s = LaunchSpec {
                 id: ContainerId::new("c1"),
@@ -4280,6 +4365,7 @@ mod tests {
                 argv: argv.into_iter().map(OsString::from).collect(),
                 readonly_rootfs: ro,
                 tty,
+                host_network,
                 ..LaunchSpec::default()
             };
             prop_assert_eq!(LaunchSpec::parse(s.to_args()).unwrap(), s);

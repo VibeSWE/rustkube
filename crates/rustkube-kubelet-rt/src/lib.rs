@@ -27,9 +27,12 @@
 //!   `SIGKILL`s the exec'd process through its pidfd on timeout.
 //!
 //! # Known gaps of the Phase-1 `rustkube-rt` wire protocol
-//! * `SandboxSpec` has no host-network flag: `hostNetwork` pods are rejected
-//!   with [`ErrorKind::Unsupported`] (the kubelet reports
-//!   `FailedCreatePodSandBox` and backs off).
+//! * `hostNetwork` pods are forwarded as `SandboxSpec::host_network`:
+//!   `rustkube-rt` creates no network namespace for them (no `net` pin; the
+//!   containers stay in the host network namespace, ipc/uts stay private),
+//!   and `rk-kubelet` skips CNI and reports the node IP as `podIP(s)`. An
+//!   older `rustkube-rt` rejects the flag as a malformed request (fail
+//!   closed), never silently creating a pod network namespace.
 //! * `SandboxSpec` cannot request a user namespace: `hostUsers: false` pods
 //!   (which Pod Security Admission admits with root UIDs on the premise of
 //!   user-namespace isolation) are refused with [`ErrorKind::Config`] before
@@ -545,9 +548,9 @@ pub fn is_native_handler(handler: &str) -> bool {
 /// serve (upstream containerd wording, before the runtime is contacted)
 /// and for `hostUsers: false` / a user-namespace mapping (`rustkube-rt`
 /// creates no pod user namespaces, so such a pod must never start in the
-/// host user namespace), [`ErrorKind::Unsupported`] for `hostNetwork`,
-/// [`ErrorKind::Invalid`] for a UID `rustkube-rt` cannot use as a path
-/// component.
+/// host user namespace), [`ErrorKind::Invalid`] for a UID `rustkube-rt`
+/// cannot use as a path component. `hostNetwork` is forwarded as
+/// [`SandboxSpec::host_network`] (no pod network namespace is created).
 pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
     if !is_native_handler(&cfg.runtime_handler) {
         return Err(Error::new(
@@ -567,19 +570,16 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
             ),
         ));
     }
-    if cfg.host_network {
-        return Err(err(
-            ErrorKind::Unsupported,
-            "hostNetwork",
-            "rustkube-rt sandboxes always own a network namespace",
-        ));
-    }
+    // `hostNetwork` + `hostUsers: false` is invalid upstream (KEP-127: a pod
+    // user namespace requires pod-owned net/ipc/pid namespaces); it is
+    // already refused above, before the host-network sandbox is requested.
     Ok(SandboxSpec {
         pod_uid: pod_uid(&cfg.pod_uid)?,
         name: cfg.name.clone(),
         namespace: cfg.namespace.clone(),
         hostname: cfg.hostname.clone(),
         share_pid: cfg.share_pid,
+        host_network: cfg.host_network,
     })
 }
 
@@ -2038,14 +2038,26 @@ mod tests {
             ErrorKind::Invalid
         );
 
-        let sb = SandboxConfig {
+        // B4: `hostNetwork` is forwarded (never `Unsupported`) …
+        let mut sb = SandboxConfig {
             pod_uid: "uid-1".to_owned(),
+            hostname: "web-0".to_owned(),
             host_network: true,
             ..SandboxConfig::default()
         };
+        let spec = sandbox_spec(&sb).expect("hostNetwork sandbox");
+        assert!(spec.host_network && !spec.share_pid);
+        assert_eq!(spec.hostname, "web-0");
+        sb.host_network = false;
+        assert!(!sandbox_spec(&sb).expect("pod-network sandbox").host_network);
+        // … but never combined with `hostUsers: false` (KEP-127).
+        sb.host_network = true;
+        sb.user_namespace_required = true;
         assert_eq!(
-            sandbox_spec(&sb).expect_err("hostNetwork").kind(),
-            ErrorKind::Unsupported
+            sandbox_spec(&sb)
+                .expect_err("hostNetwork + hostUsers")
+                .kind(),
+            ErrorKind::Config
         );
         let sb = SandboxConfig {
             pod_uid: "bad/uid".to_owned(),

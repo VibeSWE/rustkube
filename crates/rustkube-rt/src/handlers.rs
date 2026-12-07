@@ -797,7 +797,7 @@ impl Rt {
         let res = (|| -> Result<(), ApiErr> {
             if let Some(cg) = &pod_cg {
                 crate::cgroup::prepare_delegating(cg).map_err(internal)?;
-                self.pin_namespaces(&dir, &spec.hostname).map_err(|e| {
+                self.pin_namespaces(&dir, spec).map_err(|e| {
                     api_err(ErrorCode::Internal, format!("sandbox namespaces: {e}"))
                 })?;
             }
@@ -814,16 +814,22 @@ impl Rt {
             }
             return Err(e);
         }
-        emit!("RK rt sandbox_created pod={pod} dir={}", dir.display());
+        emit!(
+            "RK rt sandbox_created pod={pod} dir={} host_network={}",
+            dir.display(),
+            spec.host_network
+        );
         Ok(())
     }
 
-    /// Runs `rustkube-launch sandbox` (fresh net/ipc/uts pinned by nsfs bind mounts).
-    fn pin_namespaces(&self, dir: &Path, hostname: &str) -> std::io::Result<()> {
+    /// Runs `rustkube-launch sandbox` (fresh net/ipc/uts pinned by nsfs bind
+    /// mounts; `hostNetwork`: ipc/uts only, the pod keeps the host netns).
+    fn pin_namespaces(&self, dir: &Path, sb: &SandboxSpec) -> std::io::Result<()> {
         let spec = LaunchSpec {
             isolation: Some(self.cfg.isolation),
             sandbox: Some(dir.to_path_buf()),
-            hostname: Some(hostname.to_owned()),
+            host_network: sb.host_network,
+            hostname: Some(sb.hostname.clone()),
             ..LaunchSpec::default()
         };
         let out = std::process::Command::new(&self.cfg.launch_bin)
@@ -951,6 +957,7 @@ mod tests {
             namespace: "ns".into(),
             hostname: "h".into(),
             share_pid: false,
+            host_network: false,
         })
         .unwrap();
         rt.create_container(ContainerSpec {
@@ -999,6 +1006,7 @@ mod tests {
             namespace: "ns".into(),
             hostname: "h".into(),
             share_pid: false,
+            host_network: false,
         };
         let (code, msg) = rt.create_sandbox(&spec).unwrap_err();
         assert_eq!(code, ErrorCode::Unavailable);
@@ -1246,16 +1254,77 @@ mod tests {
             namespace: "ns".into(),
             hostname: "web-0.example".into(),
             share_pid: false,
+            host_network: false,
         };
         assert!(validate_sandbox_spec(&s).is_ok());
         s.hostname = "bad host".into();
         assert!(validate_sandbox_spec(&s).is_err());
         s.hostname = "h".into();
+        s.host_network = true;
+        assert!(
+            validate_sandbox_spec(&s).is_ok(),
+            "B4: hostNetwork is served"
+        );
         s.share_pid = true;
         assert_eq!(
             validate_sandbox_spec(&s).unwrap_err().0,
             ErrorCode::Unsupported
         );
+    }
+
+    /// B4: a `hostNetwork` sandbox is created (never `Unsupported`), reported
+    /// with `host_network` by `ListSandboxes`, runs the create → stop → remove
+    /// lifecycle with a container and leaves no sandbox state behind; its
+    /// `host_network` survives a journal reopen (what launches pending across
+    /// an rt restart read to keep the container in the host netns).
+    #[test]
+    fn host_network_sandbox_lifecycle_and_journal() {
+        use crate::journal::{Journal, JournalLimits};
+        let spec = |pod: &PodUid| SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: true,
+        };
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("hostnet");
+        let pod = PodUid::new("hn").unwrap();
+        rt.create_sandbox(&spec(&pod)).unwrap();
+        assert!(rt.journal.state().sandboxes[&pod].spec.host_network);
+        assert!(
+            rt.sandbox_statuses()
+                .iter()
+                .any(|s| s.spec == spec(&pod) && s.state == SandboxState::Ready)
+        );
+        let id = ContainerId::new("c1").unwrap();
+        rt.create_container(ContainerSpec {
+            id: Some(id),
+            pod_uid: Some(pod.clone()),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        })
+        .unwrap();
+        rt.finish_stop_sandbox(&pod).unwrap();
+        assert!(
+            rt.sandbox_statuses()
+                .iter()
+                .any(|s| s.spec == spec(&pod) && s.state == SandboxState::NotReady)
+        );
+        rt.remove_sandbox(&pod).unwrap();
+        assert!(!rt.journal.state().sandboxes.contains_key(&pod));
+        assert!(!rt.journal.state().containers.contains_key(&id));
+        assert!(!rt.sandbox_path(&pod).unwrap().exists());
+
+        let kept = PodUid::new("hn-kept").unwrap();
+        rt.create_sandbox(&spec(&kept)).unwrap();
+        drop(rt);
+        let journal = Journal::open(&dir.join("journal"), JournalLimits::default())
+            .unwrap()
+            .0;
+        assert_eq!(journal.state().sandboxes[&kept].spec, spec(&kept));
+        drop(journal);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -1268,6 +1337,7 @@ mod tests {
                     namespace: "ns".into(),
                     hostname: "h".into(),
                     share_pid: false,
+                    host_network: false,
                 },
                 state: SandboxState::Ready,
                 created_ns: i,

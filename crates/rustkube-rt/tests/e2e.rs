@@ -21,6 +21,9 @@
 //!   code); the session joins every container namespace with its identity.
 //! * A sticky `log_incomplete` survives rt restarts (running and exited).
 //! * Recovery sweeps orphan pod cgroups and adopts pre-R2 `<pod>/<id>` leaves.
+//! * B4 `hostNetwork` sandboxes: no `net` pin is created, containers run in the
+//!   host network namespace (private ipc, node hostname) before and after an rt
+//!   restart, and stop / remove never touch a netns.
 
 #![allow(
     clippy::unwrap_used,
@@ -38,7 +41,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use common::{MountGuard, Opts, Stack, count_comm, fd_count, wait_exit, wait_until};
-use rustkube_rt::api::{ContainerState, Event, EventKind, ExitReason, ExitVia};
+use rustkube_rt::api::{ContainerState, Event, EventKind, ExitReason, ExitVia, SandboxSpec};
 use rustkube_rt::client::Client;
 use rustkube_rt::crilog::parse_cri_line;
 use rustkube_rt::ids::{ContainerId, PodUid};
@@ -1166,6 +1169,104 @@ fn cri_rotation() {
     );
 }
 
+/// Prints the payload's `net` / `ipc` namespaces and UTS hostname, then idles.
+const NS_PROBE: &str = "echo \"probe net=$(readlink /proc/self/ns/net) \
+     ipc=$(readlink /proc/self/ns/ipc) uts=$(cat /proc/sys/kernel/hostname) end\"; \
+     while :; do sleep 0.2; done";
+
+/// The `probe ...` line a [`NS_PROBE`] container logged.
+fn probe_line(c: &mut Client, id: ContainerId) -> String {
+    Stack::wait_log(c, id, " end");
+    let path = c.container_status(id).unwrap().log_path;
+    let log = std::fs::read_to_string(path).unwrap();
+    let line = log.lines().find(|l| l.contains("probe net=")).unwrap();
+    line.split_once("probe ").unwrap().1.to_owned()
+}
+
+/// B4: a `hostNetwork` sandbox never creates, joins or unpins a network
+/// namespace (its containers share the host's, also after an rt restart),
+/// while ipc stays private and a regular sandbox still gets its own netns.
+fn host_network_sandbox() {
+    let mut s = stack("hostnet", &[]);
+    let mut c = s.client();
+    let host_net = std::fs::read_link("/proc/self/ns/net").unwrap();
+    let host_ipc = std::fs::read_link("/proc/self/ns/ipc").unwrap();
+    let node = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    let want = format!(
+        "net={} ipc={} uts={node} end",
+        host_net.display(),
+        host_ipc.display()
+    );
+
+    let pod = PodUid::new("hn").unwrap();
+    c.create_sandbox(SandboxSpec {
+        pod_uid: pod.clone(),
+        name: "hn".into(),
+        namespace: "default".into(),
+        hostname: "hn-pod".into(),
+        share_pid: false,
+        host_network: true,
+    })
+    .unwrap();
+    let dir = s.run_dir.join("sandboxes").join("hn");
+    assert!(
+        !dir.join("net").exists(),
+        "hostNetwork sandbox pins no netns"
+    );
+    assert!(dir.join("ipc").exists() && dir.join("uts").exists());
+    let sb = c.list_sandboxes().unwrap();
+    assert!(
+        sb.iter()
+            .any(|x| x.spec.pod_uid == pod && x.spec.host_network),
+        "host_network is journaled: {sb:?}"
+    );
+
+    let a = s.run_sh(&mut c, &pod, "hn-a", NS_PROBE, |_| {});
+    let got = probe_line(&mut c, a);
+    assert!(
+        got.starts_with(&format!("net={} ", host_net.display())),
+        "{got}"
+    );
+    assert!(got.ends_with(&format!(" uts={node} end")), "{got}");
+    assert_ne!(got, want, "ipc stays private: {got}");
+
+    // Control: a regular sandbox still owns a fresh network namespace.
+    let reg = Stack::sandbox(&mut c, "hn-reg", "hn-reg");
+    let r = s.run_sh(&mut c, &reg, "hn-r", NS_PROBE, |_| {});
+    let got = probe_line(&mut c, r);
+    assert!(
+        !got.starts_with(&format!("net={} ", host_net.display())),
+        "{got}"
+    );
+    assert!(got.ends_with(" uts=hn-reg end"), "{got}");
+    assert!(s.run_dir.join("sandboxes/hn-reg/net").exists());
+
+    // Restart: `host_network` comes back from the journal.
+    s.kill_rt(&mut c);
+    let mut c = s.client();
+    let b = s.run_sh(&mut c, &pod, "hn-b", NS_PROBE, |_| {});
+    let got = probe_line(&mut c, b);
+    assert!(
+        got.starts_with(&format!("net={} ", host_net.display())),
+        "{got}"
+    );
+
+    for p in [&pod, &reg] {
+        c.stop_sandbox(p, 0).unwrap();
+        c.remove_sandbox(p).unwrap();
+    }
+    assert!(!dir.exists(), "hostNetwork sandbox dir removed");
+    assert!(!s.run_dir.join("sandboxes/hn-reg").exists());
+    assert_eq!(
+        std::fs::read_link("/proc/self/ns/net").unwrap(),
+        host_net,
+        "host netns untouched"
+    );
+}
+
 /// Recovery hygiene (R3): a `pod-<uid>` cgroup without a journal sandbox (a crash in
 /// `RemoveSandbox` after the sandbox dir went, before the pod cgroup did) is
 /// `cgroup.kill`ed and removed by the next rt generation, and an adopted container
@@ -1286,5 +1387,6 @@ fn main() -> ExitCode {
             "orphan_pod_cgroup_and_legacy_leaf",
             orphan_pod_cgroup_and_legacy_leaf,
         ),
+        ("host_network_sandbox", host_network_sandbox),
     ])
 }

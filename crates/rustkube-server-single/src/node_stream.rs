@@ -1620,6 +1620,7 @@ mod tests {
                     namespace: ns.to_owned(),
                     hostname: name.to_owned(),
                     share_pid: false,
+                    host_network: false,
                 },
                 state: SandboxState::Ready,
                 created_ns,

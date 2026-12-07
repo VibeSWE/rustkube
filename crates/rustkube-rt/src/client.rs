@@ -904,6 +904,7 @@ mod tests {
                     namespace: "default".into(),
                     hostname: "web".into(),
                     share_pid: false,
+                    host_network: false,
                 },
                 state: SandboxState::Ready,
                 created_ns: 5,
