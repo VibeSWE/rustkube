@@ -255,8 +255,9 @@ impl<S: BlockStore> WalEngine<S> {
             .map_err(|_| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
         let window = usize::try_from(geo.segment_len.min(MAX_FRAME_BYTES as u64))
             .map_err(|_| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
-        let mut buf = AlignedBuf::zeroed(BLOCK);
-        buf.ensure(window)?;
+        // `window >= BLOCK` (geometry floor), so one buffer allocation replaces the old
+        // `zeroed(BLOCK)` followed by `ensure(window)` (a second allocation + re-zero).
+        let buf = AlignedBuf::zeroed(window);
         let mut eng = Self {
             store,
             geo,
