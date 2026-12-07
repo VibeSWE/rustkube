@@ -224,11 +224,12 @@ fn decoded_dots(seg: &str) -> ApiResult<Dots> {
     })
 }
 
-/// Rewrites a backend `Location` so redirects stay inside the proxy:
-/// an absolute path, or an absolute URL whose authority is the backend's,
-/// becomes `prefix` + path (+ query / fragment, also when they follow the
-/// authority directly: `http://backend?x=1` → `prefix/?x=1`); other origins
-/// are left untouched.
+/// Rewrites a backend `Location` so redirects stay inside the proxy
+/// ([`super::rewrite::rewrite_url`]): an absolute path, or an absolute URL
+/// whose authority is the backend's, becomes `prefix` + path (+ query /
+/// fragment, also when they follow the authority directly:
+/// `http://backend?x=1` → `prefix/?x=1`); a path already under `prefix` is
+/// kept; other origins are left untouched.
 #[must_use]
 pub fn rewrite_location(
     loc: &HeaderValue,
@@ -236,27 +237,7 @@ pub fn rewrite_location(
     prefix: &str,
 ) -> Option<HeaderValue> {
     let s = loc.to_str().ok()?;
-    let path = if s.starts_with('/') && !s.starts_with("//") {
-        s
-    } else {
-        let rest = s
-            .strip_prefix("http://")
-            .or_else(|| s.strip_prefix("https://"))?;
-        let (authority, path) = rest.find(['/', '?', '#']).map_or((rest, "/"), |i| {
-            (rest.get(..i).unwrap_or(rest), rest.get(i..).unwrap_or("/"))
-        });
-        if !authority.eq_ignore_ascii_case(backend_authority) {
-            return None;
-        }
-        path
-    };
-    let mut out = String::with_capacity(prefix.len() + path.len() + 1);
-    out.push_str(prefix.trim_end_matches('/'));
-    if !path.starts_with('/') {
-        // `?query` / `#fragment` right after the authority: the root path.
-        out.push('/');
-    }
-    out.push_str(path);
+    let out = super::rewrite::rewrite_url(s, backend_authority, prefix)?;
     HeaderValue::from_str(&out).ok()
 }
 
@@ -374,5 +355,10 @@ mod tests {
         assert!(r("https://example.com/a").is_none());
         assert!(r("//evil.example/a").is_none());
         assert!(r("relative/path").is_none());
+        // Upstream `rewriteURL`: a path already under the prefix is kept.
+        assert_eq!(
+            r("/api/v1/namespaces/ns/pods/web:8080/proxy/a").unwrap(),
+            "/api/v1/namespaces/ns/pods/web:8080/proxy/a"
+        );
     }
 }

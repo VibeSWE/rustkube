@@ -34,8 +34,13 @@ impl Host {
 pub(crate) enum Via {
     /// Verified-kubelet mTLS transport.
     Kubelet,
-    /// Plain (`http:`) or backend-CA verified (`https:`) proxy transport.
+    /// Plain (`http:`) or backend-CA verified (`https:`) proxy transport
+    /// (non-kubelet node ports).
     Backend { https: bool },
+    /// Pod / service endpoint proxy transport: plain (`http:`) or, for
+    /// `https:`, the [`super::tls::EndpointTls`] client (upstream
+    /// `CreateProxyTransport` by default).
+    Endpoint { https: bool },
 }
 
 /// A resolved upstream location.

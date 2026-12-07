@@ -1059,4 +1059,63 @@ mod tests {
             );
         }
     }
+
+    /// Conformance `crd_publish_openapi.go:101` greps the `kubectl create` error for
+    /// `Unsupported value: "NonExistentValue"`; the body must carry the rejected value
+    /// exactly like upstream `field.NotSupported` (`apiextensions` `EnumFailCode`).
+    #[test]
+    fn enum_miss_reports_rejected_value_like_upstream() {
+        let schema = CompiledSchema::from_json_str(
+            r#"{"type":"object","properties":{"spec":{"type":"object","properties":{
+                "bars":{"type":"array","items":{"type":"object","required":["name"],"properties":{
+                    "name":{"type":"string"},
+                    "feeling":{"type":"string","enum":["Great","Down"]}}}},
+                "num":{"type":"integer","enum":[1,2]},
+                "flag":{"type":"boolean","enum":[true]},
+                "nul":{"type":"string","nullable":true,"enum":["a",null]},
+                "obj":{"type":"object","x-kubernetes-preserve-unknown-fields":true,"enum":[{"a":1}]}
+            }}}}"#,
+        )
+        .expect("compile");
+
+        let detail_of = |raw: &str| -> (String, String) {
+            let errs = schema.validate(&DynDoc::parse_str(raw).expect("parse"));
+            let e = errs.iter().next().expect("expected one enum error");
+            assert_eq!(e.kind, ValidationErrorKind::NotSupported, "{raw}");
+            (e.field.clone(), e.detail.clone())
+        };
+
+        let (field, detail) =
+            detail_of(r#"{"spec":{"bars":[{"name":"test-bar","feeling":"NonExistentValue"}]}}"#);
+        assert_eq!(field, "spec.bars[0].feeling");
+        assert_eq!(
+            detail,
+            r#"Unsupported value: "NonExistentValue": supported values: "Great", "Down""#
+        );
+        assert!(detail.contains(r#"Unsupported value: "NonExistentValue""#));
+
+        // Non-string bad values print bare (Go `%v`); non-string allowed values are
+        // JSON-encoded and then quoted.
+        assert_eq!(
+            detail_of(r#"{"spec":{"num":3}}"#).1,
+            r#"Unsupported value: 3: supported values: "1", "2""#
+        );
+        assert_eq!(
+            detail_of(r#"{"spec":{"flag":false}}"#).1,
+            r#"Unsupported value: false: supported values: "true""#
+        );
+        assert_eq!(
+            detail_of(r#"{"spec":{"nul":"z"}}"#).1,
+            r#"Unsupported value: "z": supported values: "a", "null""#
+        );
+        assert_eq!(
+            detail_of(r#"{"spec":{"obj":{"a":2}}}"#).1,
+            r#"Unsupported value: {"a":2}: supported values: "{\"a\":1}""#
+        );
+        // Strings needing escapes are `%q`-quoted.
+        assert_eq!(
+            detail_of(r#"{"spec":{"bars":[{"name":"n","feeling":"a\"b"}]}}"#).1,
+            r#"Unsupported value: "a\"b": supported values: "Great", "Down""#
+        );
+    }
 }

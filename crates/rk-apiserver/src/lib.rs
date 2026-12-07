@@ -113,7 +113,9 @@ pub use fence::{FenceLiveness, StorageFence, current_storage_fence, with_storage
 pub use kind::ApiKind;
 pub use legacy_core::{COMPONENT_STATUS_DEPRECATION, ComponentHealth, ComponentStatusSource};
 pub use loopback::{LoopbackClient, LoopbackWatch};
-pub use node_proxy::{KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig};
+pub use node_proxy::{
+    EndpointTls, KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig,
+};
 pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
     ApiPipeline, Clock, CommitObserver, CreatePreconditions, DeleteOutcome, ListParams,

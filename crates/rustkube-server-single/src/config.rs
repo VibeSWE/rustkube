@@ -578,10 +578,14 @@ pub struct ServerConfig {
     /// published in the Node's `status.daemonEndpoints.kubeletEndpoint`.
     /// Upstream's fixed port is `10250`.
     pub kubelet_port: u16,
-    /// Extra PEM CA bundle (`--proxy-backend-ca`) that `https:` pod / service /
-    /// non-kubelet node-port backends reached through `*/proxy` may chain to,
-    /// in addition to the cluster CA (always trusted). Backend certificates are
-    /// always verified (chain + IP / DNS SAN), never skipped.
+    /// Extra PEM CA bundle (`--proxy-backend-ca`) that `https:` non-kubelet
+    /// node-port backends reached through `nodes/proxy` may chain to, in
+    /// addition to the cluster CA (always trusted). Those certificates are
+    /// always verified (chain + IP / DNS SAN), never skipped. `https:` pod /
+    /// service backends of `pods|services/proxy` follow upstream
+    /// kube-apiserver (`CreateProxyTransport`, `InsecureSkipVerify`) and are
+    /// not verified ([`rk_apiserver::EndpointTls::Unverified`]); no client
+    /// certificate is ever presented to them.
     pub proxy_backend_ca: Option<PathBuf>,
     /// `--service-account-issuer` values (repeatable, upstream
     /// `pkg/kubeapiserver/options/authentication.go:440`): the first is the
@@ -972,7 +976,11 @@ impl ServerConfig {
     ///
     /// * Explicit `--advertise-host` (upstream `--external-hostname` /
     ///   `--advertise-address`), preserving any explicit `:port` and bracketing
-    ///   bare IPv6 literals.
+    ///   bare IPv6 literals — unless it is a loopback host on a listener that
+    ///   is not loopback-only ([`Self::is_kubeconfig_only_host`]): then the
+    ///   `kubernetes` Service endpoint address
+    ///   ([`Self::kubernetes_endpoint_ip`]) pods already reach the API server
+    ///   at, falling back to the bind rules below.
     /// * Wildcard binds (`0.0.0.0` / `[::]`): resolves the host interface IP
     ///   per upstream `ResolveBindAddress` / `ChooseHostInterface`
     ///   (`staging/src/k8s.io/apimachinery/pkg/util/net/interface.go:490`):
@@ -986,14 +994,19 @@ impl ServerConfig {
     #[must_use]
     pub fn external_host(&self) -> String {
         if let Some(h) = &self.advertise_host {
-            if has_explicit_port(h) {
+            if !self.is_kubeconfig_only_host(h) {
+                if has_explicit_port(h) {
+                    return h.clone();
+                }
+                let stripped = h.trim_start_matches('[').trim_end_matches(']');
+                if let Ok(IpAddr::V6(v6)) = stripped.parse::<IpAddr>() {
+                    return format!("[{v6}]");
+                }
                 return h.clone();
             }
-            let stripped = h.trim_start_matches('[').trim_end_matches(']');
-            if let Ok(IpAddr::V6(v6)) = stripped.parse::<IpAddr>() {
-                return format!("[{v6}]");
+            if let Some(ip) = self.kubernetes_endpoint_ip() {
+                return ip.to_string();
             }
-            return h.clone();
         }
         let bind = self.bind_addr.ip();
         if bind.is_unspecified() {
@@ -1010,6 +1023,27 @@ impl ServerConfig {
             IpAddr::V4(v4) => v4.to_string(),
             IpAddr::V6(v6) => format!("[{v6}]"),
         }
+    }
+
+    /// Whether `--advertise-host` value `h` only names the admin kubeconfig's
+    /// server and must not become the cluster-facing `ExternalAddress`: a
+    /// loopback host (`127.0.0.0/8`, `::1`, `localhost`, with or without a
+    /// port) while the listener is not loopback-only. Pods have their own
+    /// loopback, so a ServiceAccount issuer discovery `jwks_uri` of
+    /// `https://127.0.0.1:6443/openid/v1/jwks` is unreachable in-cluster
+    /// (conformance `ServiceAccountIssuerDiscovery should support OIDC
+    /// discovery of service account issuer`, run with `--bind-addr
+    /// 0.0.0.0:6443 --advertise-host 127.0.0.1`). The `kubernetes` Service
+    /// endpoint ([`Self::kubernetes_endpoint_ip`]) already ignores such a host.
+    #[must_use]
+    pub fn is_kubeconfig_only_host(&self, h: &str) -> bool {
+        if self.bind_addr.ip().is_loopback() {
+            return false;
+        }
+        let host = strip_optional_port(h);
+        let stripped = host.trim_start_matches('[').trim_end_matches(']');
+        stripped.eq_ignore_ascii_case("localhost")
+            || stripped.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
     }
 
     /// Upstream `c.Generic.ExternalAddress` (`host:port`,
@@ -1845,6 +1879,74 @@ mod tests {
         c.advertise_host = Some("2001:db8::9".into());
         assert_eq!(c.external_host(), "[2001:db8::9]");
         assert_eq!(c.external_address(6443), "[2001:db8::9]:6443");
+    }
+
+    /// Conformance `ServiceAccountIssuerDiscovery should support OIDC
+    /// discovery of service account issuer`: the harness runs `--bind-addr
+    /// 0.0.0.0:6443 --advertise-host 127.0.0.1 --node-ip <eth0>`; the
+    /// discovery `jwks_uri` (and the serving-certificate SAN derived from it)
+    /// must be the pod-reachable `kubernetes` endpoint, never loopback, while
+    /// the admin kubeconfig keeps the loopback host.
+    #[test]
+    fn loopback_advertise_host_is_kubeconfig_only_on_cluster_listeners() {
+        let mut c = ServerConfig::new("/x");
+        c.bind_addr = "0.0.0.0:6443".parse().unwrap();
+        c.node_ip = "192.168.104.4".parse().unwrap();
+        for adv in [
+            "127.0.0.1",
+            "127.0.0.1:6443",
+            "localhost",
+            "LOCALHOST:9443",
+            "::1",
+            "[::1]:6443",
+        ] {
+            c.advertise_host = Some(adv.to_owned());
+            assert!(c.is_kubeconfig_only_host(adv), "{adv}");
+            assert_eq!(c.external_host(), "192.168.104.4", "{adv}");
+            assert_eq!(c.external_address(6443), "192.168.104.4:6443", "{adv}");
+            assert_eq!(
+                c.kubernetes_endpoint_ip(),
+                Some(Ipv4Addr::new(192, 168, 104, 4)),
+                "{adv}"
+            );
+        }
+        c.advertise_host = Some("127.0.0.1".to_owned());
+        assert_eq!(c.server_authority(6443), "127.0.0.1:6443");
+
+        // Specific non-loopback listener: its own address.
+        c.bind_addr = "10.9.8.7:6443".parse().unwrap();
+        assert_eq!(c.external_host(), "10.9.8.7");
+
+        // Non-loopback advertise hosts are used verbatim.
+        c.bind_addr = "0.0.0.0:6443".parse().unwrap();
+        for adv in [
+            "203.0.113.5",
+            "api.example.test",
+            "api.example.test:9443",
+            "localhost.example",
+        ] {
+            c.advertise_host = Some(adv.to_owned());
+            assert!(!c.is_kubeconfig_only_host(adv), "{adv}");
+            assert_eq!(c.external_host(), adv);
+        }
+
+        // Loopback-only listeners keep advertising loopback.
+        c.bind_addr = "127.0.0.1:6443".parse().unwrap();
+        c.advertise_host = Some("127.0.0.1".to_owned());
+        assert!(!c.is_kubeconfig_only_host("127.0.0.1"));
+        assert_eq!(c.external_host(), "127.0.0.1");
+        c.advertise_host = Some("localhost".to_owned());
+        assert_eq!(c.external_host(), "localhost");
+
+        // No usable `kubernetes` endpoint: fall back to the bind rules.
+        c.bind_addr = "[::]:6443".parse().unwrap();
+        c.node_ip = "127.0.0.1".parse().unwrap();
+        c.advertise_host = Some("127.0.0.1".to_owned());
+        assert_eq!(c.kubernetes_endpoint_ip(), None);
+        c.advertise_host = None;
+        let bind_rule = c.external_host();
+        c.advertise_host = Some("127.0.0.1".to_owned());
+        assert_eq!(c.external_host(), bind_rule);
     }
 
     #[test]

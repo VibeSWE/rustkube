@@ -49,8 +49,10 @@ fn tls_err(what: &str, e: &dyn core::fmt::Display) -> ApiError {
 
 /// Accepts any server certificate (signatures are still verified):
 /// `insecureSkipTLSVerify: true` only.
+/// Also the upstream `CreateProxyTransport` verifier of `https:` pod /
+/// service proxy backends ([`crate::node_proxy::tls::EndpointTls`]).
 #[derive(Debug)]
-struct SkipVerify(Arc<CryptoProvider>);
+pub(crate) struct SkipVerify(pub(crate) Arc<CryptoProvider>);
 
 impl ServerCertVerifier for SkipVerify {
     fn verify_server_cert(

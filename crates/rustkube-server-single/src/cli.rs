@@ -70,8 +70,9 @@ Options:
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
                                logs, exec, attach, port-forward and nodes/proxy to
                                the API server (default: 0 = ephemeral; upstream uses 10250)
-  --proxy-backend-ca <PATH>    PEM CA bundle that https pod/service/node backends of */proxy
-                               may chain to, besides the cluster CA (always verified)
+  --proxy-backend-ca <PATH>    PEM CA bundle that https node-port backends of nodes/proxy
+                               may chain to, besides the cluster CA (always verified; https
+                               pod/service backends are not verified, as upstream)
   --service-cidr <CIDR[,CIDR]> Service ClusterIP range, single or dual-stack v4,v6 (default: 10.96.0.0/12)
   --service-cluster-ip-range <CIDR[,CIDR]>
                                Alias for --service-cidr (upstream kube-apiserver flag name)

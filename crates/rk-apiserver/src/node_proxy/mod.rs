@@ -36,9 +36,12 @@
 //!    response-head timeouts: kubelets over mTLS whose serving certificate
 //!    must chain to the configured kubelet CA and match the node address (IP
 //!    or DNS SAN); any verification failure is a `502` and no request byte is
-//!    ever sent.
+//!    ever sent. `https:` non-kubelet node ports are verified against the
+//!    backend CA bundle; `https:` pods / service endpoints follow upstream
+//!    `CreateProxyTransport` ([`EndpointTls`]).
 //! 6. **Relay**: logs and proxied responses stream through ([`ProxyBody`],
-//!    never buffered; proxies drop the backend's CORS policy headers). An
+//!    never buffered — except a proxied `text/html` body, see [`rewrite`];
+//!    proxies drop the backend's CORS policy headers). An
 //!    upstream `101` is validated strictly (`Connection: Upgrade`, the
 //!    `Upgrade` token, `Sec-WebSocket-Accept`, the negotiated subprotocol /
 //!    stream protocol) — a stream request the kubelet answers without
@@ -70,11 +73,13 @@
 //! Proxied requests never carry the caller's `Authorization` /
 //! `Impersonate-*` / `X-Remote-*` headers or any hop-by-hop field
 //! ([`headers`]); proxied paths are cleaned, a bare `…/proxy` `GET` / `HEAD`
-//! is redirected to `…/proxy/`, and backend `Location` headers are rewritten
-//! under the proxy prefix.
+//! is redirected to `…/proxy/`, and backend `Location` headers and the URL
+//! attributes of `text/html` bodies are rewritten under the proxy prefix
+//! ([`rewrite`], upstream proxy `Transport`).
 
 pub mod headers;
 pub mod options;
+pub mod rewrite;
 pub mod route;
 pub mod target;
 pub mod tls;
@@ -88,6 +93,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
+use http_body::Body as _;
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Incoming;
 use hyper::upgrade::{OnUpgrade, Upgraded};
@@ -104,10 +110,11 @@ use tokio_rustls::TlsConnector;
 
 pub use route::{ProxyKind, ProxyRoute, SchemeNamePort, split_scheme_name_port, verb_for};
 pub use target::KUBELET_WEBSOCKETS_FEATURE;
-pub use tls::{KubeletClientConfig, NodeProxyConfig};
+pub use tls::{EndpointTls, KubeletClientConfig, NodeProxyConfig};
 pub use transport::ProxyBody;
 
 use self::options::{LogOptions, PortForwardOptions, Query, StreamOptions};
+use self::rewrite::HtmlEncoding;
 
 /// `/containerLogs` query parameter carrying the resolved Pod's UID (see
 /// [`target::kubelet_pod_uid`]); same name as the kubelet side's
@@ -315,10 +322,15 @@ impl NodeProxy {
         let default_kubelet_port = cfg.kubelet.default_port;
         let kubelet = TlsConnector::from(tls::kubelet_client(cfg.kubelet)?);
         let backend = tls::backend_client(cfg.backend_ca)?.map(TlsConnector::from);
+        let endpoint = match cfg.endpoint_tls {
+            EndpointTls::Unverified => Some(TlsConnector::from(tls::endpoint_client()?)),
+            EndpointTls::Verified => backend.clone(),
+        };
         Ok(Self {
             dialer: Dialer {
                 kubelet,
                 backend,
+                endpoint,
                 dial_timeout: cfg.dial_timeout,
                 header_timeout: cfg.response_header_timeout,
                 upload_idle_timeout: cfg.upload_idle_timeout,
@@ -555,15 +567,18 @@ impl NodeProxy {
         if route.kind == ProxyKind::PodLog {
             return Box::pin(log_response(resp, guard, route)).await;
         }
-        let proxy = route
-            .kind
-            .is_proxy()
-            .then(|| (loc.up.authority(), loc.prefix.as_str()));
-        Ok(relay(
-            resp,
-            guard,
-            proxy.as_ref().map(|(a, p)| (a.as_str(), *p)),
-        ))
+        if !route.kind.is_proxy() {
+            return Ok(relay(resp, guard, None));
+        }
+        let authority = loc.up.authority();
+        match html_rewrite_of(method, &resp) {
+            Some(enc) => Box::pin(html_response(resp, guard, &authority, &loc.prefix, enc)).await,
+            None => Ok(relay(
+                resp,
+                guard,
+                Some((authority.as_str(), loc.prefix.as_str())),
+            )),
+        }
     }
 
     /// Dials the kubelet over SPDY/3.1 offering `protocols` and validates its
@@ -858,7 +873,7 @@ impl NodeProxy {
                 target::guard_host_network(&pod, allow)?;
                 let (ip, port) = target::pod_proxy_target(&pod, snp.scheme, snp.port)?;
                 let up = Upstream {
-                    via: Via::Backend {
+                    via: Via::Endpoint {
                         https: snp.scheme == "https",
                     },
                     host: Host::Ip(ip),
@@ -872,7 +887,7 @@ impl NodeProxy {
             (ProxyKind::ServiceProxy, Decoded::Proxy { path }) => {
                 let (ip, port) = target::service_target(p, ns, snp.name, snp.port, allow).await?;
                 let up = Upstream {
-                    via: Via::Backend {
+                    via: Via::Endpoint {
                         https: snp.scheme == "https",
                     },
                     host: Host::Ip(ip),
@@ -1294,6 +1309,72 @@ fn relay(
         }
     }
     Response::from_parts(parts, ResBody::Proxied(ProxyBody::new(body, guard)))
+}
+
+/// Upstream proxy `Transport.RoundTrip`: a proxied response without a
+/// `Location` whose body is `text/html` (identity / `gzip` / `deflate`) gets
+/// its URL attributes rewritten under the proxy prefix. `HEAD` and bodiless
+/// statuses are relayed as they are.
+fn html_rewrite_of(method: &Method, resp: &Response<Incoming>) -> Option<HtmlEncoding> {
+    let s = resp.status();
+    if *method == Method::HEAD
+        || s.is_informational()
+        || s == StatusCode::NO_CONTENT
+        || s == StatusCode::NOT_MODIFIED
+        || resp.headers().contains_key(header::LOCATION)
+    {
+        return None;
+    }
+    rewrite::html_encoding(
+        header_str(resp.headers(), "content-type"),
+        header_str(resp.headers(), "content-encoding"),
+    )
+}
+
+/// Buffers a proxied `text/html` body (up to
+/// [`rewrite::MAX_HTML_REWRITE_BYTES`] on the wire) and answers it with its
+/// URL attributes rewritten under `prefix` (upstream `rewriteResponse`); a
+/// larger body streams through unmodified, a body that cannot be decoded is
+/// sent as received.
+async fn html_response(
+    resp: Response<Incoming>,
+    guard: ConnGuard,
+    authority: &str,
+    prefix: &str,
+    enc: HtmlEncoding,
+) -> ApiResult<Response<ResBody>> {
+    let (mut parts, mut body) = resp.into_parts();
+    headers::strip_hop_by_hop(&mut parts.headers);
+    headers::strip_cors(&mut parts.headers);
+    let max = rewrite::MAX_HTML_REWRITE_BYTES;
+    if body.size_hint().lower() > u64::try_from(max).unwrap_or(u64::MAX) {
+        return Ok(Response::from_parts(
+            parts,
+            ResBody::Proxied(ProxyBody::new(body, guard)),
+        ));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| bad_gateway(format_args!("reading the response: {e}")))?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        buf.extend_from_slice(&data);
+        if buf.len() > max {
+            return Ok(Response::from_parts(
+                parts,
+                ResBody::Proxied(ProxyBody::with_head(Bytes::from(buf), body, guard)),
+            ));
+        }
+    }
+    drop(guard);
+    let rewritten = rewrite::rewrite_body(&buf, enc, &mut |u| {
+        rewrite::rewrite_url(u, authority, prefix)
+    });
+    let out = rewritten.map_or_else(|| Bytes::from(buf), Bytes::from);
+    // The new length is the body's exact size hint.
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Ok(Response::from_parts(parts, ResBody::Full(Some(out))))
 }
 
 /// `pods/log`: a `2xx` streams through as `text/plain`; anything else

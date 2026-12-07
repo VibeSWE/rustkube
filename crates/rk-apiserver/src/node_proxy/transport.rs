@@ -158,6 +158,9 @@ impl ConnGuard {
 /// Streamed upstream response body (`pods/log`, proxied responses).
 #[derive(Debug)]
 pub struct ProxyBody {
+    /// Bytes already read from `inner` (an oversized `text/html` body that
+    /// is relayed unmodified), sent first.
+    head: Option<Bytes>,
     inner: Incoming,
     _guard: ConnGuard,
 }
@@ -165,6 +168,16 @@ pub struct ProxyBody {
 impl ProxyBody {
     pub(crate) const fn new(inner: Incoming, guard: ConnGuard) -> Self {
         Self {
+            head: None,
+            inner,
+            _guard: guard,
+        }
+    }
+
+    /// `head` (already read from `inner`) followed by the rest of `inner`.
+    pub(crate) fn with_head(head: Bytes, inner: Incoming, guard: ConnGuard) -> Self {
+        Self {
+            head: (!head.is_empty()).then_some(head),
             inner,
             _guard: guard,
         }
@@ -179,15 +192,29 @@ impl Body for ProxyBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        Pin::new(&mut self.get_mut().inner).poll_frame(cx)
+        let this = self.get_mut();
+        if let Some(head) = this.head.take() {
+            return Poll::Ready(Some(Ok(Frame::data(head))));
+        }
+        Pin::new(&mut this.inner).poll_frame(cx)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.head.is_none() && self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        let inner = self.inner.size_hint();
+        let Some(head) = &self.head else {
+            return inner;
+        };
+        let extra = u64::try_from(head.len()).unwrap_or(u64::MAX);
+        let mut hint = SizeHint::new();
+        hint.set_lower(inner.lower().saturating_add(extra));
+        if let Some(upper) = inner.upper() {
+            hint.set_upper(upper.saturating_add(extra));
+        }
+        hint
     }
 }
 
@@ -221,6 +248,8 @@ impl Drop for TunnelGuard {
 pub(crate) struct Dialer {
     pub(crate) kubelet: TlsConnector,
     pub(crate) backend: Option<TlsConnector>,
+    /// `https:` pod / service endpoints (`None`: refused).
+    pub(crate) endpoint: Option<TlsConnector>,
     pub(crate) dial_timeout: Duration,
     pub(crate) header_timeout: Duration,
     pub(crate) upload_idle_timeout: Duration,
@@ -254,9 +283,12 @@ impl Dialer {
     pub(crate) async fn dial(&self, up: &Upstream) -> ApiResult<Conn> {
         let tls = match up.via {
             Via::Kubelet => Some(&self.kubelet),
-            Via::Backend { https: false } => None,
+            Via::Backend { https: false } | Via::Endpoint { https: false } => None,
             Via::Backend { https: true } => Some(self.backend.as_ref().ok_or_else(|| {
                 bad_gateway("https backends require a configured backend CA bundle")
+            })?),
+            Via::Endpoint { https: true } => Some(self.endpoint.as_ref().ok_or_else(|| {
+                bad_gateway("https pod / service backends require a configured backend CA bundle")
             })?),
         };
         let fut = async {
@@ -870,6 +902,7 @@ mod tests {
         Dialer {
             kubelet: TlsConnector::from(Arc::new(tls)),
             backend: None,
+            endpoint: None,
             dial_timeout: Duration::from_secs(5),
             header_timeout: header,
             upload_idle_timeout: upload_idle,

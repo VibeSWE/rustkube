@@ -46,8 +46,9 @@ use rk_admission::{
 use rk_api_meta::ObjectMeta;
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, PolicyRule, RoleRef, Subject};
 use rk_apiserver::{
-    AdmissionPlugin, ApiPipeline, ApiServer, ChainAuthenticator, KUBELET_WEBSOCKETS_FEATURE,
-    KubeletClientConfig, NodeProxy, NodeProxyConfig, ServerHandle, TlsConfig,
+    AdmissionPlugin, ApiPipeline, ApiServer, ChainAuthenticator, EndpointTls,
+    KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig, ServerHandle,
+    TlsConfig,
 };
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, SignedCertificate, SystemClock};
 use rk_authz::{AuthzRequest, RbacObjectCache, RbacSnapshot, ResourceAttrs};
@@ -2455,6 +2456,157 @@ async fn pod_service_and_node_proxy_strip_credentials() {
             String::from_utf8_lossy(&body)
         );
     }
+}
+
+/// agnhost `porter`-like backend on 127.0.0.1: `/` answers
+/// `<a href="/rewriteme">test</a>` as `text/html`, `/plain` the same bytes as
+/// `text/plain`, `/gz` the HTML gzip-encoded. Served over TLS with `cert`
+/// (whatever it chains to) when given.
+async fn html_backend(cert: Option<&SignedCertificate>) -> u16 {
+    let acceptor = cert.map(|c| {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_of(c)], key_of(c))
+            .unwrap();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        TlsAcceptor::from(Arc::new(cfg))
+    });
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                    let html: &[u8] = br#"<a href="/rewriteme">test</a>"#;
+                    let (body, ctype, gz) = match req.uri().path() {
+                        "/plain" => (html.to_vec(), "text/plain", false),
+                        "/gz" => {
+                            let mut e = flate2::write::GzEncoder::new(
+                                Vec::new(),
+                                flate2::Compression::default(),
+                            );
+                            e.write_all(html).unwrap();
+                            (e.finish().unwrap(), "text/html", true)
+                        }
+                        _ => (html.to_vec(), "text/html; charset=utf-8", false),
+                    };
+                    let mut resp = Response::new(Full::new(Bytes::from(body)));
+                    resp.headers_mut()
+                        .insert("content-type", ctype.parse().unwrap());
+                    if gz {
+                        resp.headers_mut()
+                            .insert("content-encoding", "gzip".parse().unwrap());
+                    }
+                    Ok::<_, core::convert::Infallible>(resp)
+                });
+                let http = hyper::server::conn::http1::Builder::new();
+                if let Some(a) = acceptor {
+                    let Ok(tls) = a.accept(s).await else {
+                        return;
+                    };
+                    let _served = http.serve_connection(TokioIo::new(tls), svc).await;
+                } else {
+                    let _served = http.serve_connection(TokioIo::new(s), svc).await;
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Conformance `[sig-network] Proxy version v1 should proxy through a
+/// service and a pod`: `text/html` answers of `pods/proxy` have their
+/// absolute-path links moved under the proxy prefix (upstream proxy
+/// `Transport`), and an `https:` pod backend with a certificate the API
+/// server cannot verify (agnhost `porter`'s self-signed one) is dialed like
+/// upstream `CreateProxyTransport` does (`InsecureSkipVerify`), unless
+/// `EndpointTls::Verified` is configured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pod_proxy_rewrites_html_and_dials_unverifiable_https_pods() {
+    let self_signed = server_cert(&new_ca(), &["localhost"], &[]);
+    let http_port = html_backend(None).await;
+    let https_port = html_backend(Some(&self_signed)).await;
+    let rig = Rig::start().await;
+    rig.add_pod(
+        "porter",
+        Some(NODE),
+        &[("app", &[("http", http_port), ("tls", https_port)])],
+    )
+    .await;
+    let ns = "/api/v1/namespaces/default/pods";
+    let get = |path: String| {
+        let rig = &rig;
+        async move {
+            let (code, h, body) = rig.call(Some("admin"), "GET", &path, &[], b"").await;
+            (path, code, h, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    for target in [
+        format!("http:porter:{http_port}"),
+        format!("porter:{http_port}"),
+        "porter".to_owned(),
+        format!("https:porter:{https_port}"),
+        "https:porter:tls".to_owned(),
+    ] {
+        let prefix = format!("{ns}/{target}/proxy");
+        let (path, code, h, body) = get(format!("{prefix}/")).await;
+        assert_eq!(code, StatusCode::OK, "{path}: {body}");
+        assert_eq!(
+            body,
+            format!(r#"<a href="{prefix}/rewriteme">test</a>"#),
+            "{path}"
+        );
+        if let Some(len) = h.get("content-length") {
+            assert_eq!(len.to_str().unwrap(), body.len().to_string(), "{path}");
+        }
+    }
+    // Not HTML: relayed byte for byte.
+    let (path, code, _, body) = get(format!("{ns}/porter:{http_port}/proxy/plain")).await;
+    assert_eq!(code, StatusCode::OK, "{path}");
+    assert_eq!(body, r#"<a href="/rewriteme">test</a>"#, "{path}");
+    // gzip-coded HTML is decoded, rewritten and re-encoded.
+    let gz_path = format!("{ns}/porter:{http_port}/proxy/gz");
+    let (code, h, raw) = rig.call(Some("admin"), "GET", &gz_path, &[], b"").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(h["content-encoding"], "gzip");
+    let mut html = String::new();
+    flate2::read::GzDecoder::new(&raw[..])
+        .read_to_string(&mut html)
+        .unwrap();
+    assert_eq!(
+        html,
+        format!(r#"<a href="{ns}/porter:{http_port}/proxy/rewriteme">test</a>"#)
+    );
+
+    // Opting into verification refuses the unverifiable pod certificate.
+    let strict = Rig::start_with(KubeletOpts {
+        tune: |c| c.endpoint_tls = EndpointTls::Verified,
+        ..KubeletOpts::DEFAULT
+    })
+    .await;
+    strict
+        .add_pod("porter", Some(NODE), &[("app", &[("tls", https_port)])])
+        .await;
+    let (code, _, body) = strict
+        .call(
+            Some("admin"),
+            "GET",
+            &format!("{ns}/https:porter:{https_port}/proxy/"),
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(
+        code,
+        StatusCode::BAD_GATEWAY,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,11 +1,15 @@
 //! Upstream TLS material: the kubelet client (`KubeletClientConfig`,
-//! verified serving certificate + mTLS client certificate) and the optional
-//! CA bundle for `https:` pod / service / node-port backends.
+//! verified serving certificate + mTLS client certificate), the optional CA
+//! bundle for `https:` non-kubelet node-port backends, and the `https:` pod /
+//! service endpoint client ([`EndpointTls`]).
 //!
-//! There is deliberately **no** "skip verification" switch: an empty kubelet
-//! CA bundle is a configuration error, and an `https:` backend without a
-//! configured backend CA bundle is refused (`502`) instead of being dialed
-//! unverified.
+//! Kubelets are **always** verified: an empty kubelet CA bundle is a
+//! configuration error. An `https:` node-port backend without a configured
+//! backend CA bundle is refused (`502`) instead of being dialed unverified.
+//! `https:` pod / service endpoints follow upstream kube-apiserver
+//! (`CreateProxyTransport`: `InsecureSkipVerify: true`) unless
+//! [`EndpointTls::Verified`] is configured; no client certificate is ever
+//! presented to them either way.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,14 +78,40 @@ impl core::fmt::Debug for KubeletClientConfig {
     }
 }
 
+/// How `https:` **pod / service** proxy backends (`pods|services/proxy`)
+/// authenticate their serving certificate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EndpointTls {
+    /// Upstream kube-apiserver `CreateProxyTransport`
+    /// (`InsecureSkipVerify: true`): pods and services are proxied by IP and
+    /// their serving certificates (e.g. agnhost `porter`'s self-signed
+    /// `localhost` one, exercised by conformance `Proxy version v1 should
+    /// proxy through a service and a pod`) neither chain to a CA the API
+    /// server knows nor name the pod IP. The handshake signature is still
+    /// verified, **no client certificate is presented**, and the address
+    /// guards (global-unicast destinations only, no `hostNetwork` pods unless
+    /// [`NodeProxyConfig::allow_non_global_unicast`]) are unchanged. Kubelets
+    /// and `https:` node-port backends are never affected.
+    #[default]
+    Unverified,
+    /// Verify against [`NodeProxyConfig::backend_ca`] (chain + IP SAN), like
+    /// `https:` node-port backends; an empty bundle refuses every `https:`
+    /// pod / service backend (`502`).
+    Verified,
+}
+
 /// Node-proxy configuration.
 #[derive(Debug)]
 pub struct NodeProxyConfig {
     /// Kubelet client.
     pub kubelet: KubeletClientConfig,
-    /// CA bundle for `https:` pod / service / non-kubelet node-port
-    /// backends. Empty = `https:` backends are refused.
+    /// CA bundle for `https:` non-kubelet node-port backends (and pod /
+    /// service backends under [`EndpointTls::Verified`]). Empty = those
+    /// `https:` backends are refused.
     pub backend_ca: Vec<CertificateDer<'static>>,
+    /// `https:` pod / service backend verification (default: upstream's
+    /// [`EndpointTls::Unverified`]).
+    pub endpoint_tls: EndpointTls,
     /// Bound on TCP connect + TLS handshake to any upstream.
     pub dial_timeout: Duration,
     /// Bound on waiting for the upstream response head, counted from the
@@ -124,6 +154,7 @@ impl Default for NodeProxyConfig {
         Self {
             kubelet: KubeletClientConfig::default(),
             backend_ca: Vec::new(),
+            endpoint_tls: EndpointTls::default(),
             dial_timeout: Duration::from_secs(10),
             response_header_timeout: Duration::from_secs(60),
             upload_idle_timeout: Duration::from_secs(120),
@@ -184,6 +215,22 @@ pub(crate) fn kubelet_client(
             ));
         }
     };
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(c))
+}
+
+/// The upstream `CreateProxyTransport` client for `https:` pod / service
+/// endpoints ([`EndpointTls::Unverified`]): any serving certificate is
+/// accepted (its handshake signature is still checked), no client
+/// certificate is ever presented, `http/1.1` ALPN (upgrades).
+pub(crate) fn endpoint_client() -> Result<Arc<rustls::ClientConfig>, ApiError> {
+    let p = provider();
+    let mut c = rustls::ClientConfig::builder_with_provider(Arc::clone(&p))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| tls_err("endpoint tls", &e))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(crate::aggregation::tls::SkipVerify(p)))
+        .with_no_client_auth();
     c.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(c))
 }

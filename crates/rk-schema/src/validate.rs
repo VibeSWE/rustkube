@@ -246,7 +246,8 @@ impl ValidateCtx<'_> {
     }
 
     fn check_enum(&mut self, sn: &SchemaNode, val: ValueRef<'_>) {
-        let enums = self.schema.enum_slice(sn.enum_span);
+        let schema = self.schema;
+        let enums = schema.enum_slice(sn.enum_span);
         if enums.is_empty() {
             return;
         }
@@ -255,16 +256,31 @@ impl ValidateCtx<'_> {
                 .subtree_eq_json_numeric(val.node_id(), cand, cand.root())
         });
         if !matched {
-            let allowed: Vec<String> = enums.iter().map(DynDoc::to_canonical_json).collect();
-            self.errs.push_parts(
-                ValidationErrorKind::NotSupported,
-                self.path.clone(),
-                format!(
-                    "Unsupported value: supported values: {}",
-                    allowed.join(", ")
-                ),
-            );
+            self.push_enum_mismatch(enums, val);
         }
+    }
+
+    /// Emits the upstream `field.NotSupported` body for an `enum` miss:
+    /// `Unsupported value: <bad>: supported values: "a", "b"`.
+    ///
+    /// Upstream `apiextensions-apiserver` (`validation.go` `EnumFailCode`) passes the raw
+    /// bad value into `field.NotSupported` and stringifies each allowed value (strings
+    /// verbatim, everything else as JSON) before `%q`-quoting it. Conformance
+    /// (`crd_publish_openapi.go:101`) greps for `Unsupported value: "NonExistentValue"`,
+    /// so the rejected value MUST be present.
+    #[cold]
+    #[inline(never)]
+    fn push_enum_mismatch(&mut self, enums: &[DynDoc], val: ValueRef<'_>) {
+        let allowed: Vec<String> = enums.iter().map(format_enum_candidate).collect();
+        self.errs.push_parts(
+            ValidationErrorKind::NotSupported,
+            self.path.clone(),
+            format!(
+                "Unsupported value: {}: supported values: {}",
+                format_bad_value(val),
+                allowed.join(", ")
+            ),
+        );
     }
 
     fn check_number(&mut self, sn: &SchemaNode, val: ValueRef<'_>) {
@@ -1024,6 +1040,32 @@ fn format_numeric_node(node: DynNode) -> String {
         DynNode::Uint(v) => v.to_string(),
         DynNode::Float(v) => v.to_string(),
         _ => "number".to_owned(),
+    }
+}
+
+/// Renders a rejected value like upstream `field.Error.ErrorBody`: strings are
+/// `%q`-quoted, numbers/booleans print bare, `null` prints as `"null"`, and
+/// composite values fall back to canonical JSON.
+fn format_bad_value(val: ValueRef<'_>) -> String {
+    match val.raw() {
+        DynNode::Null => "\"null\"".to_owned(),
+        DynNode::Bool(b) => b.to_string(),
+        n @ (DynNode::Int(_) | DynNode::Uint(_) | DynNode::Float(_)) => format_numeric_node(n),
+        DynNode::String(_) => format!("{:?}", val.as_str().unwrap_or_default()),
+        DynNode::Array(_) | DynNode::Object(_) => {
+            let mut buf = Vec::new();
+            val.doc().encode_node_canonical(val.node_id(), &mut buf);
+            String::from_utf8(buf).unwrap_or_default()
+        }
+    }
+}
+
+/// Renders one allowed `enum` value like upstream: string values are quoted verbatim,
+/// any other value is JSON-encoded and then quoted (`"1"`, `"null"`, `"true"`).
+fn format_enum_candidate(cand: &DynDoc) -> String {
+    match cand.root_ref().as_str() {
+        Some(s) => format!("{s:?}"),
+        None => format!("{:?}", cand.to_canonical_json()),
     }
 }
 
