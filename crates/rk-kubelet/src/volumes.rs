@@ -456,10 +456,19 @@ async fn resolve_claim<C: RkClient>(
     if let Some(why) = binding_mismatch(&pvc, &pv_name, &pv) {
         return Ok(ClaimSource::Pending(why));
     }
+    let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
     let csi = match claim_source(&pv_name, &pv) {
         ClaimSource::Csi(c) => c,
         other => return Ok(other),
     };
+    if !is_csi_pv {
+        // Adopted Rancher `local-path` `hostPath` / `local` PVs are
+        // non-attachable volume plugins (upstream `pkg/volume/hostpath`,
+        // `pkg/volume/local`) and must never wait on a CSI `VolumeAttachment`,
+        // even if the cluster-wide `local.csi.rustkube.io` `CSIDriver` object
+        // is deleted while the node plugin stays registered.
+        return Ok(ClaimSource::Csi(csi));
+    }
     resolve_csi_attachment(client, ctx, csi, node_name).await
 }
 

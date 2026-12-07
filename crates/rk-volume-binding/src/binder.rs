@@ -39,9 +39,8 @@ use crate::assume::{AssumeCache, AssumeOwner};
 use crate::attach::volume_attachment_name;
 use crate::claims::{
     annotation, bind_volume_to_claim, claim_class, claim_is_for_pod, claim_request_nanos,
-    claim_wants_default_class, is_claim_fully_bound, is_default_storage_class,
-    is_delay_binding_mode, is_volume_bound_to_claim, pod_claim_names, pv_capacity_nanos, pv_class,
-    set_annotation,
+    claim_wants_default_class, default_storage_class, is_claim_fully_bound, is_delay_binding_mode,
+    is_volume_bound_to_claim, pod_claim_names, pv_capacity_nanos, pv_class, set_annotation,
 };
 use crate::consts::{
     ANN_DYNAMICALLY_PROVISIONED, ANN_SELECTED_NODE, CLAIM_BOUND, CLAIM_LOST,
@@ -692,20 +691,17 @@ impl VolumeBinder {
         }
     }
 
-    /// StorageClass of `pvc`: explicit class name, or the unique cluster
-    /// default StorageClass when `spec.storageClassName` is `None` (omitted).
+    /// StorageClass of `pvc`: explicit class name, or the effective cluster
+    /// default StorageClass (upstream `pkg/volume/util/storageclass.go`
+    /// `GetDefaultClass`: newest `creationTimestamp`, ties broken by smallest
+    /// name) when `spec.storageClassName` is `None` (omitted).
     fn resolve_class(&self, pvc: &PersistentVolumeClaim) -> Option<&Arc<StorageClass>> {
         if claim_wants_default_class(pvc) {
-            let mut found: Option<&Arc<StorageClass>> = None;
-            for sc in self.classes.values() {
-                if is_default_storage_class(sc) {
-                    if found.is_some() {
-                        return None;
-                    }
-                    found = Some(sc);
-                }
-            }
-            found
+            let name = default_storage_class(self.classes.values().map(|sc| &**sc))?
+                .metadata
+                .name
+                .as_str();
+            self.classes.get(name)
         } else {
             self.classes.get(claim_class(pvc))
         }
@@ -801,14 +797,22 @@ impl VolumeBinder {
         (true, true)
     }
 
-    /// `CSIDriver.spec.preventPodSchedulingIfMissing` (default `false`;
-    /// built-in node-local `local.csi.rustkube.io` defaults to `true` so
-    /// agent nodes without the local driver are never selected).
+    /// `CSIDriver.spec.preventPodSchedulingIfMissing` (upstream
+    /// `pkg/scheduler/framework/plugins/nodevolumelimits/csi.go`
+    /// `checkCSIDriverOnNode`, default `false`).
+    ///
+    /// The built-in node-local driver (`local.csi.rustkube.io`) always requires
+    /// `CSINode` registration even when API defaulting persists
+    /// `preventPodSchedulingIfMissing = Some(false)`, because node-local
+    /// volumes cannot mount on an agent node lacking the built-in driver.
     fn prevent_pod_scheduling_if_missing(&self, driver: &str) -> bool {
+        if driver == LOCAL_CSI_DRIVER {
+            return true;
+        }
         self.csi_drivers
             .get(driver)
             .and_then(|d| d.spec.prevent_pod_scheduling_if_missing)
-            .unwrap_or(driver == LOCAL_CSI_DRIVER)
+            .unwrap_or(false)
     }
 
     /// Checks `CSINode` registration / topology keys for a CSI provisioner:
@@ -816,9 +820,13 @@ impl VolumeBinder {
     /// must exist in `node.labels`; when it is missing from `CSINode`, the
     /// node is rejected iff `CSIDriver.spec.preventPodSchedulingIfMissing` is
     /// `true` (matching upstream `nodevolumelimits/csi.go` and
-    /// `volumebinding`).
+    /// `volumebinding`), and always rejected for the built-in node-local
+    /// driver (`local.csi.rustkube.io`).
     fn csi_driver_on_node(&self, driver: &str, node: NodeView<'_>) -> bool {
         let driver = self.effective_csi_driver(driver);
+        if driver == LOCAL_CSI_DRIVER {
+            return self.csi_node_lists_driver(LOCAL_CSI_DRIVER, node);
+        }
         if !self.csi_drivers.contains_key(driver) {
             return true;
         }

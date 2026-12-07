@@ -1726,6 +1726,26 @@ impl FakeServer {
         plain(self.do_delete(&target, &DeleteOptions::default(), None)).unwrap();
     }
 
+    /// Overrides an existing object's `metadata.creationTimestamp` (bumping RV).
+    pub(crate) fn set_creation_timestamp<T: ApiKind>(&self, ns: &str, name: &str, ts: Time)
+    where
+        Kube<T>: Obj,
+    {
+        let gvr = Kube::<T>::gvr();
+        let key = gvr_key(&gvr.group, &gvr.resource);
+        let mut st = self.lock();
+        let Some(mut obj) = st
+            .kinds
+            .get(&key)
+            .and_then(|ks| ks.objects.get(&(ns.to_owned(), name.to_owned())))
+            .map(|o| o.clone_box())
+        else {
+            return;
+        };
+        obj.meta_mut().creation_timestamp = ts;
+        Self::commit(&mut st, &key, obj, EV_MODIFIED);
+    }
+
     /// Mutates the stored `Lease` in place (bumping `resourceVersion`).
     pub(crate) fn mutate_lease(&self, ns: &str, name: &str, f: impl FnOnce(&mut Lease)) {
         let key = gvr_key("coordination.k8s.io", "leases");

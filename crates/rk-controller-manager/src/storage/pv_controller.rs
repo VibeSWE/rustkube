@@ -49,7 +49,7 @@ use rk_volume_binding::{
     NOT_SUPPORTED_PROVISIONER, RECLAIM_DELETE, RECLAIM_RECYCLE, VOLUME_AVAILABLE, VOLUME_BOUND,
     VOLUME_FAILED, VOLUME_RELEASED, access_modes_satisfied, annotation, attributes_class_matches,
     bind_claim_to_volume, bind_volume_to_claim, claim_class, claim_request_nanos,
-    claim_wants_default_class, find_best_match_for_claim, has_annotation, is_default_storage_class,
+    claim_wants_default_class, default_storage_class, find_best_match_for_claim, has_annotation,
     is_delay_binding_mode, is_volume_bound_to_claim, pv_capacity_nanos, pv_class,
     remove_annotation, set_annotation, volume_mode_mismatch,
 };
@@ -205,20 +205,19 @@ where
 
     /// The claim's class (if cached) and its binding mode. When
     /// `spec.storageClassName` is `None` (omitted, and no beta annotation),
-    /// resolves to the unique default `StorageClass` (`is-default-class: "true"`);
-    /// an explicit `Some("")` opts out and resolves to no class.
+    /// resolves to the effective default `StorageClass` (upstream
+    /// `pkg/volume/util/storageclass.go` `GetDefaultClass`: newest
+    /// `creationTimestamp`, ties broken by smallest name); an explicit
+    /// `Some("")` opts out and resolves to no class.
     fn class_of(&self, pvc: &PersistentVolumeClaim) -> (Option<Arc<ClassObj>>, ClassMode) {
         if claim_wants_default_class(pvc) {
-            let mut found: Option<Arc<ClassObj>> = None;
-            for c in self.classes.list_all() {
-                if is_default_storage_class(&c) {
-                    if found.is_some() {
-                        return (None, ClassMode::Immediate);
-                    }
-                    found = Some(c);
-                }
-            }
-            return match found {
+            let classes = self.classes.list_all();
+            let best_name = default_storage_class(classes.iter().map(|c| &c.0))
+                .map(|sc| sc.metadata.name.as_str());
+            return match best_name
+                .and_then(|name| classes.iter().find(|c| c.metadata.name == name))
+                .cloned()
+            {
                 Some(c) => {
                     let mode = mode_of(&c);
                     (Some(c), mode)
@@ -269,20 +268,28 @@ where
         first_err.map_or(Ok(ReconcileAction::Done), Err)
     }
 
-    /// `syncUnboundClaim`.
+    /// `syncUnboundClaim` (upstream
+    /// `pkg/controller/volume/persistentvolume/pv_controller.go`).
     async fn sync_unbound_claim(
         &self,
         pvc: &PersistentVolumeClaim,
     ) -> Result<ReconcileAction, ControllerError> {
+        if pvc.metadata.deletion_timestamp.is_some() {
+            // Never retroactively assign a default StorageClass, bind an
+            // Available PV, or hand off to a dynamic provisioner for an
+            // unbound claim that is already terminating: binding a deleting
+            // PVC to an Available PV with ReclaimPolicy=Delete would release
+            // and reclaim (delete) that PV once the PVC's finalizers clear.
+            return Ok(ReconcileAction::Done);
+        }
         let (class, mode) = self.class_of(pvc);
-        // RetroactiveDefaultStorageClass: persist the resolved unique default
-        // StorageClass onto unbound claims created with omitted
+        // RetroactiveDefaultStorageClass: persist the resolved effective
+        // default StorageClass onto unbound claims created with omitted
         // `spec.storageClassName` (both unnamed and named `spec.volumeName`
         // claims) so matching, scheduling and provisioning all agree on the
-        // class name, while explicit `Some("")` stays opted out and deleting
-        // claims are untouched.
+        // class name, while explicit `Some("")` stays opted out.
         let assigned;
-        let pvc = if claim_wants_default_class(pvc) && pvc.metadata.deletion_timestamp.is_none() {
+        let pvc = if claim_wants_default_class(pvc) {
             if let Some(sc) = class.as_deref() {
                 let mut c = pvc.clone();
                 c.spec.storage_class_name = Some(sc.metadata.name.clone());

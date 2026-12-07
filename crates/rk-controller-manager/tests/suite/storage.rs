@@ -2620,3 +2620,123 @@ async fn retroactive_default_storage_class_assigns_omitted_and_preserves_opt_out
     .await;
     stop(h).await;
 }
+
+/// P0: a finalizer-held deleting unbound PVC (with `deletionTimestamp` set)
+/// must NEVER bind an Available classless PV (whose `Delete` reclaim policy
+/// would then delete the PV as soon as the PVC's finalizer clears).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_unbound_pvc_never_binds_available_classless_pv() {
+    let server = FakeServer::new();
+    make_ns(&server, "delpvc").await;
+
+    // Immediate default StorageClass.
+    let mut def = class("default-imm", "Immediate", "kubernetes.io/no-provisioner");
+    def.metadata.annotations = Some(BTreeMap::from([(
+        rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS.to_owned(),
+        "true".to_owned(),
+    )]));
+    server.create_now(def);
+
+    // Available classless CSI PV with ReclaimPolicy=Delete.
+    let mut avail = pv("pv-classless-del", "1Gi", "", None);
+    "Delete".clone_into(&mut avail.spec.persistent_volume_reclaim_policy);
+    let mut avail = server.create_now(avail);
+    "Available".clone_into(&mut avail.status.phase);
+    server.update_status_now(avail);
+
+    // Unbound PVC with omitted storageClassName held in Terminating by a finalizer.
+    let mut claim = pvc("delpvc", "c-deleting", "1Gi", "");
+    claim.spec.storage_class_name = None;
+    claim.metadata.finalizers = vec![PVC_PROTECTION_FINALIZER.to_owned()];
+    server.create_now(claim);
+    server.delete_now::<PersistentVolumeClaim>("delpvc", "c-deleting");
+    assert!(
+        pvc_of(&server, "delpvc", "c-deleting")
+            .is_some_and(|c| c.metadata.deletion_timestamp.is_some()),
+        "finalizer-held PVC must remain present with deletionTimestamp set"
+    );
+
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+
+    consistently(
+        "deleting unbound PVC must never bind Available classless PV",
+        Duration::from_millis(500),
+        || {
+            pv_of(&server, "pv-classless-del")
+                .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
+                && pvc_of(&server, "delpvc", "c-deleting").is_some_and(|c| {
+                    c.spec.volume_name.is_empty() && c.spec.storage_class_name.is_none()
+                })
+        },
+    )
+    .await;
+
+    stop(h).await;
+}
+
+/// P1: retroactive default StorageClass assignment with multiple default
+/// classes of different ages must pick the NEWER class (upstream
+/// `pkg/volume/util/storageclass.go` `GetDefaultClass`), even when the older
+/// class sorts lexicographically first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retroactive_default_storage_class_picks_newest_among_multiple_defaults() {
+    let server = FakeServer::new();
+    make_ns(&server, "multidef").await;
+
+    let mut older = class("a-old-default", "Immediate", "kubernetes.io/no-provisioner");
+    older.metadata.annotations = Some(BTreeMap::from([(
+        rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS.to_owned(),
+        "true".to_owned(),
+    )]));
+    server.create_now(older);
+    server.set_creation_timestamp::<StorageClass>(
+        "",
+        "a-old-default",
+        rk_api_meta::Time::from_unix_seconds(1_700_000_100),
+    );
+
+    let mut newer = class("z-new-default", "Immediate", "kubernetes.io/no-provisioner");
+    newer.metadata.annotations = Some(BTreeMap::from([(
+        rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS.to_owned(),
+        "true".to_owned(),
+    )]));
+    server.create_now(newer);
+    server.set_creation_timestamp::<StorageClass>(
+        "",
+        "z-new-default",
+        rk_api_meta::Time::from_unix_seconds(1_700_000_200),
+    );
+
+    server.create_now(pv("pv-old", "1Gi", "a-old-default", None));
+    server.create_now(pv("pv-new", "1Gi", "z-new-default", None));
+
+    let mut claim = pvc("multidef", "c-pick-newest", "1Gi", "");
+    claim.spec.storage_class_name = None;
+    server.create_now(claim);
+
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+
+    eventually(
+        &server,
+        "multidef",
+        "pending PVC assigned newer default StorageClass and bound to its PV",
+        || {
+            pvc_of(&server, "multidef", "c-pick-newest").is_some_and(|c| {
+                c.spec.storage_class_name.as_deref() == Some("z-new-default")
+                    && c.spec.volume_name == "pv-new"
+                    && c.status.phase == "Bound"
+            })
+        },
+    )
+    .await;
+
+    stop(h).await;
+}

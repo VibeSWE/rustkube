@@ -1471,3 +1471,119 @@ fn plan_projected_cluster_trust_bundle_and_pod_certificate_semantics() {
     }];
     assert!(plan_volumes(&pod_fail, &sources, &PodRuntimeFacts::default()).is_err());
 }
+
+/// P1: adopted Rancher `local-path` `hostPath` and `local` PVs are
+/// non-attachable volume plugins and must NEVER wait for a `VolumeAttachment`,
+/// even when the cluster-wide `local.csi.rustkube.io` `CSIDriver` object is
+/// absent (deleted while the node plugin stays registered).
+#[tokio::test]
+async fn adopted_local_path_hostpath_and_local_pvs_never_require_volume_attachment() {
+    use rk_kubelet::volumes::ClaimSource;
+
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let ctx = RequestContext::new(Identity::node("n1").expect("node identity"));
+
+    // Deliberately create NO `CSIDriver` and NO `VolumeAttachment` objects.
+    let mut pvc_hp = v1::PersistentVolumeClaim::default();
+    pvc_hp.metadata.namespace = "default".to_owned();
+    pvc_hp.metadata.name = "claim-hp".to_owned();
+    pvc_hp.spec.volume_name = "pv-adopted-hp".to_owned();
+    let mut pvc_hp = api.create(&pvc_hp).expect("create pvc_hp");
+    pvc_hp.status.phase = "Bound".to_owned();
+    let pvc_hp = api.force_update_status(&pvc_hp).expect("bind pvc_hp");
+
+    let mut pv_hp = v1::PersistentVolume::default();
+    pv_hp.metadata.name = "pv-adopted-hp".to_owned();
+    pv_hp.metadata.annotations = Some(BTreeMap::from([(
+        "pv.kubernetes.io/provisioned-by".to_owned(),
+        "rancher.io/local-path".to_owned(),
+    )]));
+    pv_hp.spec.storage_class_name = "local-path".to_owned();
+    pv_hp.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv_hp.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: "default".to_owned(),
+        name: "claim-hp".to_owned(),
+        uid: pvc_hp.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv_hp.spec.persistent_volume_source.host_path = Some(Box::new(v1::HostPathVolumeSource {
+        path: "/tmp/rk-test-adopted-hp".to_owned(),
+        type_: Some("DirectoryOrCreate".to_owned()),
+    }));
+    api.create(&pv_hp).expect("create pv_hp");
+
+    let mut pvc_loc = v1::PersistentVolumeClaim::default();
+    pvc_loc.metadata.namespace = "default".to_owned();
+    pvc_loc.metadata.name = "claim-loc".to_owned();
+    pvc_loc.spec.volume_name = "pv-adopted-loc".to_owned();
+    let mut pvc_loc = api.create(&pvc_loc).expect("create pvc_loc");
+    pvc_loc.status.phase = "Bound".to_owned();
+    let pvc_loc = api.force_update_status(&pvc_loc).expect("bind pvc_loc");
+
+    let mut pv_loc = v1::PersistentVolume::default();
+    pv_loc.metadata.name = "pv-adopted-loc".to_owned();
+    pv_loc.metadata.annotations = Some(BTreeMap::from([(
+        "pv.kubernetes.io/provisioned-by".to_owned(),
+        "rancher.io/local-path".to_owned(),
+    )]));
+    pv_loc.spec.storage_class_name = "local-path".to_owned();
+    pv_loc.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv_loc.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: "default".to_owned(),
+        name: "claim-loc".to_owned(),
+        uid: pvc_loc.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv_loc.spec.persistent_volume_source.local = Some(Box::new(v1::LocalVolumeSource {
+        path: "/tmp/rk-test-adopted-loc".to_owned(),
+        fs_type: None,
+    }));
+    api.create(&pv_loc).expect("create pv_loc");
+
+    let mut p = pod("adopted-app", vec![container("c")]);
+    p.spec.node_name = "n1".to_owned();
+    p.spec.volumes = vec![
+        vol(
+            "v-hp",
+            v1::VolumeSource {
+                persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                    claim_name: "claim-hp".to_owned(),
+                    read_only: false,
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "v-loc",
+            v1::VolumeSource {
+                persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                    claim_name: "claim-loc".to_owned(),
+                    read_only: false,
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+    ];
+
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch adopted local-path volumes");
+    assert!(
+        matches!(
+            src.claims.get("claim-hp"),
+            Some(ClaimSource::Csi(c))
+                if c.driver == "local.csi.rustkube.io" && c.publish_context.is_empty()
+        ),
+        "adopted hostPath PV must resolve directly without VolumeAttachment, got: {:?}",
+        src.claims.get("claim-hp")
+    );
+    assert!(
+        matches!(
+            src.claims.get("claim-loc"),
+            Some(ClaimSource::Csi(c))
+                if c.driver == "local.csi.rustkube.io" && c.publish_context.is_empty()
+        ),
+        "adopted local PV must resolve directly without VolumeAttachment, got: {:?}",
+        src.claims.get("claim-loc")
+    );
+}

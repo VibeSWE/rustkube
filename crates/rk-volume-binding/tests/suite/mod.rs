@@ -1484,3 +1484,98 @@ fn prevent_pod_scheduling_if_missing_controls_bound_and_dynamic_csi_claims() {
     assert!(reasons.is_empty() && vols.dynamic_provisions.len() == 1);
     assert!(b_dyn.volume_limits_ok(&p_dyn, n, &vols));
 }
+
+/// P1: API defaulting sets `CSIDriver.spec.preventPodSchedulingIfMissing = Some(false)`
+/// on `local.csi.rustkube.io`; dynamic `local-path` `WaitForFirstConsumer` claims
+/// must still reject any agent node whose `CSINode` lacks `local.csi.rustkube.io`.
+#[test]
+fn dynamic_local_path_wffc_rejects_node_without_driver_when_defaulted_false() {
+    let mut b = VolumeBinder::default();
+    let mut lp_sc = StorageClass {
+        metadata: ObjectMeta {
+            name: "local-path".to_owned(),
+            annotations: Some(labels(&[(
+                rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS,
+                "true",
+            )])),
+            ..ObjectMeta::default()
+        },
+        provisioner: rk_volume_binding::LOCAL_PATH_PROVISIONER.to_owned(),
+        volume_binding_mode: Some(rk_volume_binding::BINDING_WAIT_FOR_FIRST_CONSUMER.to_owned()),
+        ..StorageClass::default()
+    };
+    lp_sc.reclaim_policy = Some("Delete".to_owned());
+    b.set_class("local-path", Some(Arc::new(lp_sc)));
+
+    // API-defaulted CSIDriver has `prevent_pod_scheduling_if_missing: Some(false)`.
+    b.set_csi_driver(
+        rk_volume_binding::LOCAL_CSI_DRIVER,
+        Some(Arc::new(CSIDriver {
+            metadata: ObjectMeta {
+                name: rk_volume_binding::LOCAL_CSI_DRIVER.to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: CSIDriverSpec {
+                attach_required: Some(false),
+                prevent_pod_scheduling_if_missing: Some(false),
+                ..CSIDriverSpec::default()
+            },
+            ..CSIDriver::default()
+        })),
+    );
+    b.set_csi_node(
+        "server-node",
+        Some(Arc::new(csi_node(
+            "server-node",
+            rk_volume_binding::LOCAL_CSI_DRIVER,
+            10,
+        ))),
+    );
+    b.set_csi_node("agent-bare", None);
+    b.set_csi_node(
+        "agent-other",
+        Some(Arc::new(csi_node("agent-other", "csi.example.com", 10))),
+    );
+
+    b.upsert_pvc(Arc::new(pvc("c-dyn-lp", "1Gi", "local-path")));
+    let p = named_pod("p-dyn-lp", "uid-p-dyn-lp", &["c-dyn-lp"]);
+    let claims = b.pod_claims(&p).unwrap().unwrap();
+    assert_eq!(claims.delay.len(), 1);
+
+    let empty = BTreeMap::new();
+    let agent_bare = NodeView {
+        name: "agent-bare",
+        labels: &empty,
+    };
+    let agent_other = NodeView {
+        name: "agent-other",
+        labels: &empty,
+    };
+    let server = NodeView {
+        name: "server-node",
+        labels: &empty,
+    };
+
+    let (bare_reasons, bare_vols) = b.find_pod_volumes(&claims, agent_bare);
+    assert!(
+        bare_reasons.contains(ConflictReasons::BIND_CONFLICT)
+            && bare_vols.dynamic_provisions.is_empty(),
+        "agent without CSINode must be rejected for local-path WFFC even when preventPodSchedulingIfMissing=Some(false): {bare_reasons:?}"
+    );
+    let (other_reasons, other_vols) = b.find_pod_volumes(&claims, agent_other);
+    assert!(
+        other_reasons.contains(ConflictReasons::BIND_CONFLICT)
+            && other_vols.dynamic_provisions.is_empty(),
+        "agent lacking local.csi.rustkube.io must be rejected for local-path WFFC: {other_reasons:?}"
+    );
+    let (server_reasons, server_vols) = b.find_pod_volumes(&claims, server);
+    assert!(
+        server_reasons.is_empty() && server_vols.dynamic_provisions.len() == 1,
+        "server node with local CSI driver must be accepted: {server_reasons:?}"
+    );
+    assert!(
+        !b.volume_limits_ok(&p, agent_bare, &server_vols),
+        "volume_limits_ok must also reject agent lacking local.csi.rustkube.io"
+    );
+    assert!(b.volume_limits_ok(&p, server, &server_vols));
+}
