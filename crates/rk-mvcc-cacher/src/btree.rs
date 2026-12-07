@@ -123,13 +123,25 @@ impl Tree {
     }
 
     /// Remove `key`; returns the removed entry. Absent keys never copy any node.
+    #[cfg(test)]
     pub(crate) fn remove(&mut self, key: &[u8]) -> Option<Arc<KvEntry>> {
         self.get(key)?;
-        let removed = remove(&mut self.root, key);
-        if removed.is_some() {
-            self.len -= 1;
-        }
-        // Collapse single-child / empty roots.
+        self.remove_present(key)
+    }
+
+    /// [`Self::remove`] for a key known to be present (the caller already
+    /// resolved it): skips the preflight lookup, so a delete walks the tree once
+    /// instead of twice. An absent key would still be a no-op result, but may
+    /// have path-copied nodes on the way down: only call with a live key.
+    pub(crate) fn remove_present(&mut self, key: &[u8]) -> Option<Arc<KvEntry>> {
+        let removed = remove(&mut self.root, key)?;
+        self.len -= 1;
+        self.collapse();
+        Some(removed)
+    }
+
+    /// Collapse single-child / empty roots back to the minimal shape.
+    fn collapse(&mut self) {
         loop {
             let collapse = match &*self.root {
                 Node::Internal(c) => match c.as_slice() {
@@ -148,7 +160,6 @@ impl Tree {
                 None => break,
             }
         }
-        removed
     }
 
     /// Number of keys `< key` (or `<= key` when `inclusive`).
@@ -158,17 +169,41 @@ impl Tree {
         loop {
             match node {
                 Node::Leaf(v) => {
-                    return acc
-                        + v.partition_point(|e| {
-                            if inclusive {
-                                e.key.as_ref() <= key
-                            } else {
-                                e.key.as_ref() < key
-                            }
-                        });
+                    // The bound kind is fixed for the whole descent: hoist the
+                    // branch out of the per-element predicate.
+                    let within = if inclusive {
+                        v.partition_point(|e| e.key.as_ref() <= key)
+                    } else {
+                        v.partition_point(|e| e.key.as_ref() < key)
+                    };
+                    return acc + within;
                 }
                 Node::Internal(c) => {
                     let i = child_index(c, key);
+                    let Some(child) = c.get(i) else {
+                        return acc;
+                    };
+                    acc += c.iter().take(i).map(|c| c.count).sum::<usize>();
+                    node = &child.node;
+                }
+            }
+        }
+    }
+
+    /// Number of keys that sort before the exclusive end of `prefix`'s key range
+    /// (`rank(prefix_end(prefix), false)`) without materializing the bound.
+    pub(crate) fn rank_prefix_end(&self, prefix: &[u8]) -> usize {
+        let mut node = &*self.root;
+        let mut acc = 0;
+        loop {
+            match node {
+                Node::Leaf(v) => {
+                    return acc + v.partition_point(|e| before_prefix_end(e.key.as_ref(), prefix));
+                }
+                Node::Internal(c) => {
+                    let i = c
+                        .partition_point(|ch| before_prefix_end(ch.min.as_ref(), prefix))
+                        .saturating_sub(1);
                     let Some(child) = c.get(i) else {
                         return acc;
                     };
@@ -429,7 +464,15 @@ impl<'a> Iterator for Iter<'a> {
     }
 }
 
+/// `key < prefix_end(prefix)` without building the bound: keys below `prefix` and
+/// keys inside its range sort before the exclusive end; anything else is past it.
+#[inline]
+fn before_prefix_end(key: &[u8], prefix: &[u8]) -> bool {
+    key < prefix || key.starts_with(prefix)
+}
+
 /// Exclusive upper bound of all keys starting with `prefix` (`None` = unbounded).
+#[cfg(test)]
 pub(crate) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut end = prefix.to_vec();
     while let Some(last) = end.pop() {
@@ -516,6 +559,17 @@ mod tests {
                         .range::<str, _>((Bound::Unbounded, Bound::Included(probe)))
                         .count()
                 );
+                // Virtual prefix end agrees with the materialized bound.
+                let end = prefix_end(p).expect("probe prefix has an end bound");
+                assert_eq!(
+                    t.rank_prefix_end(p),
+                    model
+                        .range::<str, _>((
+                            Bound::Unbounded,
+                            Bound::Excluded(std::str::from_utf8(&end).unwrap())
+                        ))
+                        .count()
+                );
                 let first = t
                     .range_from(Bound::Excluded(p))
                     .next()
@@ -526,6 +580,9 @@ mod tests {
                     .map(|(k, _)| k.clone());
                 assert_eq!(first.map(|b| String::from_utf8(b.to_vec()).unwrap()), want);
             }
+            // Unbounded prefix ends: every key sorts before them.
+            assert_eq!(t.rank_prefix_end(b""), t.len());
+            assert_eq!(t.rank_prefix_end(b"\xff\xff"), t.len());
             // Drain completely: tree collapses back to an empty leaf.
             let keys: Vec<String> = model.keys().cloned().collect();
             for k in keys {
