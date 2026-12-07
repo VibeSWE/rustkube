@@ -600,7 +600,9 @@ struct InitialMerge {
 fn same_version(a: Option<&KvEntry>, b: Option<&KvEntry>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.key == b.key && a.mod_rev == b.mod_rev,
+        // Cheap revision mismatch first: a changed revision never shares a
+        // version, so the key bytes are only compared when they may match.
+        (Some(a), Some(b)) => a.mod_rev == b.mod_rev && a.key == b.key,
         _ => false,
     }
 }
@@ -671,6 +673,17 @@ impl<W: WatchCursor> DualWatch<W> {
             carry: None,
             ready: VecDeque::new(),
             min_rev,
+        }
+    }
+
+    /// Relative key and primary/legacy side of a stored key (the relative key
+    /// is copied once, straight into the revision's buffer).
+    fn side_of(&self, key: &[u8]) -> Option<(Vec<u8>, bool)> {
+        match key.strip_prefix(self.primary_prefix.as_bytes()) {
+            Some(rel) => Some((rel.to_vec(), true)),
+            None => key
+                .strip_prefix(self.legacy_prefix.as_bytes())
+                .map(|rel| (rel.to_vec(), false)),
         }
     }
 
@@ -771,47 +784,32 @@ impl<W: WatchCursor> DualWatch<W> {
     fn close_key(&mut self, rev: Revision, rel: &[u8], change: PairChange) {
         let read = match (&change.primary, &change.legacy) {
             (Some(p), None) if p.pre.is_none() || p.post.is_none() => {
-                Some(self.legacy_prefix.clone().into_bytes())
+                Some(self.legacy_prefix.as_bytes().to_vec())
             }
-            (None, Some(_)) => Some(self.primary_prefix.clone().into_bytes()),
+            (None, Some(_)) => Some(self.primary_prefix.as_bytes().to_vec()),
             _ => None,
-        };
-        let lookup = Lookup::Live {
-            rev,
-            change: Box::new(change),
         };
         match read {
             Some(mut key) => {
                 key.extend_from_slice(rel);
+                // Only a pending companion read keeps the change alive, so
+                // only then is it boxed (the common both-halves case resolves
+                // inline, allocating nothing).
                 self.inflight = Some(InFlight {
                     fut: self.reader.read_at(Bytes::from(key), rev),
-                    lookup,
+                    lookup: Lookup::Live {
+                        rev,
+                        change: Box::new(change),
+                    },
                 });
             }
-            None => self.resolve(lookup, None),
+            None => self.resolve_live(rev, change, None),
         }
     }
 
     fn resolve(&mut self, lookup: Lookup, found: Option<KvEntry>) {
         match lookup {
-            Lookup::Live { rev, change } => {
-                let PairChange { primary, legacy } = *change;
-                let (prev, cur) = match (primary, legacy) {
-                    (Some(p), Some(l)) => (p.pre.or(l.pre), p.post.or(l.post)),
-                    // `found`: the unwritten legacy copy (unchanged at `rev`),
-                    // visible wherever the primary is absent.
-                    (Some(p), None) => (p.pre.or_else(|| found.clone()), p.post.or(found)),
-                    // A primary copy live at `rev` shadows the legacy copy on
-                    // both sides of the revision.
-                    (None, Some(_)) if found.is_some() => return,
-                    (None, Some(l)) => (l.pre, l.post),
-                    (None, None) => return,
-                };
-                if !same_version(prev.as_ref(), cur.as_ref()) {
-                    self.ready
-                        .push_back(DualStep::Transition { prev, cur, rev });
-                }
-            }
+            Lookup::Live { rev, change } => self.resolve_live(rev, *change, found),
             Lookup::VerifyInitial { entry } => {
                 if found.is_none() {
                     let rev = entry.mod_rev;
@@ -822,6 +820,32 @@ impl<W: WatchCursor> DualWatch<W> {
                     });
                 }
             }
+        }
+    }
+
+    /// Emits one logical object's transition from its buffered halves and the
+    /// companion key's state at `rev` (`found`).
+    fn resolve_live(&mut self, rev: Revision, change: PairChange, found: Option<KvEntry>) {
+        let PairChange { primary, legacy } = change;
+        let (prev, cur) = match (primary, legacy) {
+            (Some(p), Some(l)) => (p.pre.or(l.pre), p.post.or(l.post)),
+            // `found`: the unwritten legacy copy (unchanged at `rev`),
+            // visible wherever the primary is absent. Both halves unset
+            // means the logical object did not change at all.
+            (Some(p), None) => match (p.pre, p.post) {
+                (None, None) => return,
+                (Some(pre), post) => (Some(pre), post.or(found)),
+                (None, Some(post)) => (found, Some(post)),
+            },
+            // A primary copy live at `rev` shadows the legacy copy on
+            // both sides of the revision.
+            (None, Some(_)) if found.is_some() => return,
+            (None, Some(l)) => (l.pre, l.post),
+            (None, None) => return,
+        };
+        if !same_version(prev.as_ref(), cur.as_ref()) {
+            self.ready
+                .push_back(DualStep::Transition { prev, cur, rev });
         }
     }
 
@@ -877,17 +901,13 @@ impl<W: WatchCursor> DualWatch<W> {
             self.carry = Some((ev, more));
             return;
         }
-        let (key, pre, post) = match ev {
+        let (side, pre, post) = match ev {
             WatchEvent::Bookmark { .. } => return,
-            WatchEvent::Added { entry } => (entry.key.clone(), None, Some(entry)),
-            WatchEvent::Modified { entry, prev } => (entry.key.clone(), Some(prev), Some(entry)),
-            WatchEvent::Deleted { prev, .. } => (prev.key.clone(), Some(prev), None),
-        };
-        let side = match key.strip_prefix(self.primary_prefix.as_bytes()) {
-            Some(rel) => Some((rel, true)),
-            None => key
-                .strip_prefix(self.legacy_prefix.as_bytes())
-                .map(|rel| (rel, false)),
+            WatchEvent::Added { entry } => (self.side_of(&entry.key), None, Some(entry)),
+            WatchEvent::Modified { entry, prev } => {
+                (self.side_of(&entry.key), Some(prev), Some(entry))
+            }
+            WatchEvent::Deleted { prev, .. } => (self.side_of(&prev.key), Some(prev), None),
         };
         let open = self.open.get_or_insert_with(|| OpenRev {
             rev,
@@ -895,7 +915,7 @@ impl<W: WatchCursor> DualWatch<W> {
         });
         // A key under neither prefix only belongs to the revision.
         if let Some((rel, primary)) = side {
-            let pair = open.keys.entry(rel.to_vec()).or_default();
+            let pair = open.keys.entry(rel).or_default();
             let half = if primary {
                 &mut pair.primary
             } else {
