@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""72-hour K3s -> RustKube shadow soak harness for `rk-shadow-mirror`
+"""24-hour K3s -> RustKube shadow soak harness for `rk-shadow-mirror`
 (build-graph node `dogfood-shadow-control-plane`), with three co-resident
-unprivileged user-mode RustKube voters next to K3s (2026-12-06 decision:
-72 h live shadow soak - ``soak_target_days`` >= 3 is the floor - plus a
-fresh restorable K3s etcd snapshot gates cutover; no 30-day soak gate).
+unprivileged user-mode RustKube voters next to K3s (2026-12-07 decision:
+24 h live shadow soak - ``soak_target_days`` >= 1 is the floor and the
+default, superseding the 2026-12-06 72 h floor - plus a fresh restorable
+K3s etcd snapshot gates cutover; no 30-day soak gate).
 
 This module IS the runbook (AGENTS.md forbids standalone `.md` reports): every
 operational step, SLO threshold, alert rule and rollback procedure is an
@@ -66,7 +67,7 @@ Operating sequence (each step exits non-zero and prints JSON on failure):
    a probe fails or crashes - and exits 1 on any violation (that exit status
    is the alert rule: wire it to ``OnFailure=`` or any pager).
 4. ``soak-report`` - folds the ledger into a sign-off JSON: uptime %, the
-   continuous healthy streak versus the 72-hour target (reset whenever the
+   continuous healthy streak versus the 24-hour target (reset whenever the
    source or target identity changes), max drift / lag, error delta,
    restarts, RSS / WAL growth; samples dated beyond ``max_clock_skew_secs``
    in the future FAIL it, and only samples bound to complete identities
@@ -211,7 +212,7 @@ from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 TOOL_NAME = "rk-shadow-soak"
 #: Kept out of `__doc__`, which `python -OO` strips.
-DESCRIPTION = ("72-hour K3s -> RustKube shadow soak harness for rk-shadow-mirror "
+DESCRIPTION = ("24-hour K3s -> RustKube shadow soak harness for rk-shadow-mirror "
                "(3 co-resident user-mode voters next to K3s)")
 LEDGER_SCHEMA = "rk-shadow-soak.ledger/v1"
 REPORT_SCHEMA = "rk-shadow-soak.report/v1"
@@ -395,12 +396,12 @@ MIB = 1024 ** 2
 #: three control-plane voters' RustKube servers (not a per-node limit).
 CONTROL_PLANE_PSS_CEILING_BYTES = 96 * MIB
 
-#: 72-hour soak SLOs. Override per key with config `"slo": {...}` or
+#: 24-hour soak SLOs. Override per key with config `"slo": {...}` or
 #: `--slo key=value`. Every snapshot that violates one is UNHEALTHY and
 #: resets the continuous-healthy streak `soak-report` measures.
 DEFAULT_SLO: dict[str, Any] = {
     # sign-off
-    "soak_target_days": 3.0,  # 72 h (2026-12-06 decision); SLO_FLOORS forbids less
+    "soak_target_days": 1.0,  # 24 h (2026-12-07 decision); SLO_FLOORS forbids less
     "max_snapshot_gap_secs": 900.0,
     "drift_verify_max_interval_secs": 86400.0,
     # readiness / lag (mirror gauges)
@@ -452,9 +453,10 @@ REPORT_ONLY_SLO_KEYS = frozenset(("soak_target_days", "max_snapshot_gap_secs",
 #: "3-node PSS <= 96 MiB hard gate"): a CLI/config value above one is refused.
 SLO_CEILINGS: dict[str, float] = {"max_commit_p95_secs": 0.25,
                                   "max_control_plane_pss_bytes": CONTROL_PLANE_PSS_CEILING_BYTES}
-#: The graph-enforced sign-off floor: the soak runs at least 72 h
-#: (``soak_target_days >= 3``); a CLI/config value below one is refused.
-SOAK_TARGET_FLOOR_DAYS = 3.0
+#: The graph-enforced sign-off floor: the soak runs at least 24 h
+#: (``soak_target_days >= 1``, 2026-12-07 decision; was 72 h / 3 days on
+#: 2026-12-06); a CLI/config value below it (0, negative, 0.99) is refused.
+SOAK_TARGET_FLOOR_DAYS = 1.0
 SLO_FLOORS: dict[str, float] = {"soak_target_days": SOAK_TARGET_FLOOR_DAYS}
 
 #: The control-plane gate is a 3-voter cluster: exactly this many
@@ -1684,7 +1686,7 @@ def merge_slo(base: dict[str, Any], overrides: Optional[dict[str, Any]], kv: Ite
             raise SoakError(f"SLO {key!r}={slo[key]!r} exceeds the control-plane gate ceiling {ceiling!r}")
         floor = SLO_FLOORS.get(key)
         if floor is not None and slo[key] < floor:
-            raise SoakError(f"SLO {key!r}={slo[key]!r} is below the graph-enforced floor {floor!r} (72 h soak)")
+            raise SoakError(f"SLO {key!r}={slo[key]!r} is below the graph-enforced floor {floor!r} (24 h soak)")
     return slo
 
 

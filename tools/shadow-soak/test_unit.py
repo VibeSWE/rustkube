@@ -1236,53 +1236,81 @@ class ReportHelpers(Base):
 
 
 class SoakReportTests(ReportHelpers):
-    def test_seventy_two_hour_pass(self) -> None:
-        self.assertEqual(ss.DEFAULT_SLO["soak_target_days"], 3.0)
-        recs = self.series(3.0)
+    def test_twenty_four_hour_pass(self) -> None:
+        # 2026-12-07 decision: the default target (and floor) is 1 day / 24 h
+        self.assertEqual(ss.DEFAULT_SLO["soak_target_days"], 1.0)
+        self.assertEqual(ss.SOAK_TARGET_FLOOR_DAYS, 1.0)
+        recs = self.series(1.0)
         self.write(recs)
         self.w.now = recs[-1]["ts"] + 60
         rc, rep = self.report()
         self.assertEqual(rep["verdict"], "PASS", rep["reasons"])
         self.assertEqual(rc, 0)
-        self.assertEqual(rep["soak_target_secs"], 72 * 3600)
-        self.assertEqual(rep["current_healthy_streak_secs"], 72 * 3600)
+        self.assertEqual(rep["soak_target_secs"], 24 * 3600)
+        self.assertEqual(rep["current_healthy_streak_secs"], 24 * 3600)
         # only the baseline sample (no predecessor window) is not healthy time
         self.assertEqual(rep["healthy_secs"], rep["observed_secs"] - self.STEP)
         self.assertEqual(rep["soak_progress_pct"], 100.0)
         self.assertTrue(rep["drift"]["cadence_ok"])
         self.assertEqual(rep["drift"]["max_transient_objects"], 1)
 
-    def test_in_progress_before_seventy_two_hours(self) -> None:
-        recs = self.series(1.0)
+    def test_in_progress_before_twenty_four_hours(self) -> None:
+        recs = self.series(0.5)
         self.write(recs)
         self.w.now = recs[-1]["ts"] + 1
         rc, rep = self.report()
         self.assertEqual((rc, rep["verdict"]), (3, "IN_PROGRESS"))
-        self.assertAlmostEqual(rep["soak_progress_pct"], 100 / 3, places=3)
-        # 72 h minus one sample interval is still IN_PROGRESS
-        recs = self.series(3.0 - self.STEP / 86400)
+        self.assertAlmostEqual(rep["soak_progress_pct"], 50.0, places=3)
+        # 24 h minus one sample interval is still IN_PROGRESS
+        recs = self.series(1.0 - self.STEP / 86400)
         self.write(recs)
         self.w.now = recs[-1]["ts"] + 1
         self.assertEqual(self.report()[1]["verdict"], "IN_PROGRESS")
 
-    def test_soak_target_floor_is_seventy_two_hours(self) -> None:
-        for low in ("2.99", "1", "0"):
-            with self.assertRaises(ss.SoakError):
-                ss.merge_slo(ss.DEFAULT_SLO, None, [f"soak_target_days={low}"])
-            with self.assertRaises(ss.SoakError):
-                ss.merge_slo(ss.DEFAULT_SLO, {"soak_target_days": float(low)})
-        self.assertEqual(ss.merge_slo(ss.DEFAULT_SLO, None, ["soak_target_days=3"])["soak_target_days"], 3.0)
-        self.assertEqual(ss.merge_slo(ss.DEFAULT_SLO, None, ["soak_target_days=30"])["soak_target_days"], 30.0)
+    def test_longer_target_override_still_honoured(self) -> None:
+        # raising the target above the 24 h default (e.g. the old 72 h) stays allowed
+        recs = self.series(1.0)
+        self.write(recs)
+        self.w.now = recs[-1]["ts"] + 1
+        rc, rep = self.report("--slo", "soak_target_days=3")
+        self.assertEqual((rc, rep["verdict"]), (3, "IN_PROGRESS"))
+        self.assertEqual(rep["soak_target_secs"], 72 * 3600)
+        self.assertAlmostEqual(rep["soak_progress_pct"], 100 / 3, places=3)
+        recs = self.series(3.0)
+        self.write(recs)
+        self.w.now = recs[-1]["ts"] + 60
+        rc, rep = self.report("--slo", "soak_target_days=3")
+        self.assertEqual((rc, rep["verdict"]), (0, "PASS"), rep["reasons"])
+
+    def test_soak_target_floor_is_twenty_four_hours(self) -> None:
+        for low in ("0.99", "0.5", "0.0001", "0", "-0.5", "-1", "-3"):
+            with self.subTest(low=low):
+                with self.assertRaises(ss.SoakError):
+                    ss.merge_slo(ss.DEFAULT_SLO, None, [f"soak_target_days={low}"])
+                with self.assertRaises(ss.SoakError):
+                    ss.merge_slo(ss.DEFAULT_SLO, {"soak_target_days": float(low)})
+        for ok, want in (("1", 1.0), ("1.0", 1.0), ("1.5", 1.5), ("3", 3.0), ("30", 30.0)):
+            with self.subTest(ok=ok):
+                self.assertEqual(ss.merge_slo(ss.DEFAULT_SLO, None, [f"soak_target_days={ok}"])["soak_target_days"], want)
+                self.assertEqual(ss.merge_slo(ss.DEFAULT_SLO, {"soak_target_days": want})["soak_target_days"], want)
+        # an integer config value of exactly the floor is accepted as well
+        self.assertEqual(ss.merge_slo(ss.DEFAULT_SLO, {"soak_target_days": 1})["soak_target_days"], 1.0)
         recs = self.series(1.0)
         self.write(recs)
         self.w.now = recs[-1]["ts"]
-        rc, _, err = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, "--slo", "soak_target_days=1"])
-        self.assertEqual(rc, 2)
-        self.assertIn("floor", err)
+        for low in ("0", "0.5"):
+            with self.subTest(cli=low):
+                rc, _, err = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state,
+                                            "--slo", f"soak_target_days={low}"])
+                self.assertEqual(rc, 2)
+                self.assertIn("floor", err)
+                self.assertIn("24 h", err)
 
     def test_unhealthy_snapshot_resets_streak_and_uptime(self) -> None:
-        recs = self.series(4.0)
-        bad = 2 * 86400 // int(self.STEP)
+        # 24 h target: the unhealthy sample lands 1 d into a 1.5 d ledger, so
+        # the post-reset streak (~0.5 d) is short of the target
+        recs = self.series(1.5)
+        bad = 86400 // int(self.STEP)
         recs[bad] = synth_record(recs[bad]["ts"], healthy=False)
         self.write(recs)
         self.w.now = recs[-1]["ts"]
@@ -1294,15 +1322,16 @@ class SoakReportTests(ReportHelpers):
         self.assertEqual(rep["lag"]["max_unhealthy_watchers"], 2)
 
     def test_monitoring_gap_breaks_streak(self) -> None:
-        recs = self.series(2.0) + self.series(1.5, start=self.T0 + 2 * 86400 + 3600)[1:]
+        # both streaks (0.75 d, then 0.5 d) are each short of the 24 h target
+        recs = self.series(0.75) + self.series(0.5, start=self.T0 + 0.75 * 86400 + 3600)[1:]
         self.write(recs)
         self.w.now = recs[-1]["ts"]
         rc, rep = self.report()
         self.assertEqual(rep["verdict"], "IN_PROGRESS")
         self.assertEqual(rep["monitoring_gaps"], 1)
         self.assertEqual(rep["unknown_gap_secs"], 3600)
-        self.assertEqual(rep["current_healthy_streak_secs"], 1.5 * 86400)
-        self.assertEqual(rep["longest_healthy_streak_secs"], 2 * 86400)
+        self.assertEqual(rep["current_healthy_streak_secs"], 0.5 * 86400)
+        self.assertEqual(rep["longest_healthy_streak_secs"], 0.75 * 86400)
         self.assertLess(rep["uptime_pct"], 100.0)
 
     def test_latest_unhealthy_fails(self) -> None:
@@ -1912,15 +1941,16 @@ class P1SoakReportTests(ReportHelpers):
         self.assertEqual(self.report("--slo", "max_clock_skew_secs=120")[1]["verdict"], "PASS")
 
     def test_identity_change_resets_streak(self) -> None:
-        recs = self.series(4.0)
+        # A alone (1.5 d) would meet the 24 h target; B (0.5 d) restarts the clock
+        recs = self.series(1.5)
         # B's first sample (its baseline) is measured against A's last: no window
-        recs += [dict(r, identity=IDENT_B) for r in self.series(2.0, start=recs[-1]["ts"] + 2 * self.STEP)]
+        recs += [dict(r, identity=IDENT_B) for r in self.series(0.5, start=recs[-1]["ts"] + 2 * self.STEP)]
         self.write(recs)
         self.w.now = recs[-1]["ts"]
         rc, rep = self.report()
         self.assertEqual(rep["verdict"], "IN_PROGRESS")
         self.assertEqual(rep["identity_changes"], 1)
-        self.assertEqual(rep["current_healthy_streak_secs"], 2 * 86400)
+        self.assertEqual(rep["current_healthy_streak_secs"], 0.5 * 86400)
         self.assertEqual(rep["current_identity"], IDENT_B)
         # A's baseline window, the A->B change, and B's baseline window never count
         self.assertEqual(rep["healthy_secs"], rep["observed_secs"] - 3 * self.STEP)
@@ -4840,7 +4870,7 @@ class R5RollbackReportPublishTests(RollbackHelpers):
 
 
 # ---------------------------------------------------------------------------
-# 2026-12-06 decision: 72 h live shadow soak with 3 unprivileged user-mode
+# 2026-12-06 decision: live shadow soak with 3 unprivileged user-mode
 # voters co-resident with K3s (Guardrails 1-4). Hosts are RFC 2606 names.
 # ---------------------------------------------------------------------------
 
@@ -5169,7 +5199,7 @@ class VoterPortGuardrailTests(VoterHelpers):
     def test_template_voters_section(self) -> None:
         text = read(os.path.join(HERE, "soak-config.template.json"))
         tmpl = json.loads(text)
-        self.assertEqual((tmpl["systemd_scope"], tmpl["slo"]["soak_target_days"]), ("user", 3))
+        self.assertEqual((tmpl["systemd_scope"], tmpl["slo"]["soak_target_days"]), ("user", 1))
         with self.assertRaises(ss.SoakError):
             ss.parse_voter_plan(tmpl["voters"], tmpl["status_addr"])
         filled = json.loads(text.replace("REPLACE_ME", "op"))
