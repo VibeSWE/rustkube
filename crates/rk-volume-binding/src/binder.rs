@@ -39,9 +39,8 @@ use crate::assume::{AssumeCache, AssumeOwner};
 use crate::attach::volume_attachment_name;
 use crate::claims::{
     annotation, bind_volume_to_claim, claim_class, claim_is_for_pod, claim_request_nanos,
-    claim_wants_default_class, default_storage_class, has_annotation, is_claim_fully_bound,
-    is_delay_binding_mode, is_volume_bound_to_claim, pod_claim_names, pv_capacity_nanos, pv_class,
-    set_annotation,
+    claim_wants_default_class, has_annotation, is_claim_fully_bound, is_delay_binding_mode,
+    is_volume_bound_to_claim, pod_claim_names, pv_capacity_nanos, pv_class, set_annotation,
 };
 use crate::consts::{
     ANN_BOUND_BY_CONTROLLER, ANN_DYNAMICALLY_PROVISIONED, ANN_SELECTED_NODE, CLAIM_BOUND,
@@ -645,30 +644,21 @@ impl VolumeBinder {
         to_match.sort_by_key(|c| claim_request_nanos(c));
         let mut chosen: BTreeSet<String> = BTreeSet::new();
         for pvc in to_match.iter() {
-            let effective_claim;
-            let match_pvc = if claim_wants_default_class(pvc) {
-                if let Some(sc) = self.resolve_class(pvc) {
-                    let mut c = PersistentVolumeClaim::clone(pvc);
-                    c.spec.storage_class_name = Some(sc.metadata.name.clone());
-                    effective_claim = c;
-                    &effective_claim
-                } else {
-                    &**pvc
-                }
-            } else {
-                &**pvc
-            };
-            let class = claim_class(match_pvc);
+            if claim_wants_default_class(pvc) {
+                unmatched.push(Arc::clone(pvc));
+                continue;
+            }
+            let class = claim_class(pvc);
             // Keep pre-bound PVs in the candidate set so a pre-bound PV whose
             // CSI driver is absent on `node` blocks scheduling onto `node`
             // instead of falling through to dynamic provisioning; for general
             // Available PVs, require the PV's CSI driver to exist on `node`.
             let candidates = self.pvs.values().map(|a| &**a).filter(|pv| {
                 pv_class(pv) == class
-                    && (is_volume_bound_to_claim(pv, match_pvc) || self.pv_driver_on_node(pv, node))
+                    && (is_volume_bound_to_claim(pv, pvc) || self.pv_driver_on_node(pv, node))
             });
             let hit = find_matching_volume(
-                match_pvc,
+                pvc,
                 candidates,
                 Some(node.as_match()),
                 &|n| chosen.contains(n),
@@ -692,20 +682,19 @@ impl VolumeBinder {
         }
     }
 
-    /// StorageClass of `pvc`: explicit class name, or the effective cluster
-    /// default StorageClass (upstream `pkg/volume/util/storageclass.go`
-    /// `GetDefaultClass`: newest `creationTimestamp`, ties broken by smallest
-    /// name) when `spec.storageClassName` is `None` (omitted).
+    /// Persisted `StorageClass` of `pvc` (upstream `pv_helpers.go:96`
+    /// `IsDelayBindingMode` & `volumebinding/binder.go:808-827`): only a
+    /// persisted non-empty `spec.storageClassName` (or legacy beta annotation)
+    /// resolves to a class. An unbound claim whose `storageClassName` is still
+    /// `None` (omitted) returns `None` so the scheduler never speculatively
+    /// matches or binds it before default-class assignment persists the
+    /// immutable class name.
     fn resolve_class(&self, pvc: &PersistentVolumeClaim) -> Option<&Arc<StorageClass>> {
-        if claim_wants_default_class(pvc) {
-            let name = default_storage_class(self.classes.values().map(|sc| &**sc))?
-                .metadata
-                .name
-                .as_str();
-            self.classes.get(name)
-        } else {
-            self.classes.get(claim_class(pvc))
+        let name = claim_class(pvc);
+        if name.is_empty() {
+            return None;
         }
+        self.classes.get(name)
     }
 
     /// Whether the built-in node-local CSI driver (`local.csi.rustkube.io`) is
@@ -1173,6 +1162,13 @@ impl VolumeBinder {
             bound_claims: self.bound_claims_of(pod),
         };
         for b in &vols.static_bindings {
+            if claim_wants_default_class(&b.pvc) {
+                self.revert(&plan);
+                return Err(format!(
+                    "claim {}/{} has omitted storageClassName; refusing speculative PV assume",
+                    b.pvc.metadata.namespace, b.pvc.metadata.name
+                ));
+            }
             let (pv, dirty) = bind_volume_to_claim(&b.pv, &b.pvc);
             if dirty {
                 if let Err(e) = self.pvs.assume(&pv.metadata.name, pv.clone(), owner) {
@@ -1187,6 +1183,13 @@ impl VolumeBinder {
             });
         }
         for c in &vols.dynamic_provisions {
+            if claim_wants_default_class(c) {
+                self.revert(&plan);
+                return Err(format!(
+                    "claim {}/{} has omitted storageClassName; refusing speculative provision assume",
+                    c.metadata.namespace, c.metadata.name
+                ));
+            }
             let already = annotation(&c.metadata, ANN_SELECTED_NODE) == Some(node.name);
             let mut pvc = PersistentVolumeClaim::clone(c);
             if !already {
@@ -1378,14 +1381,14 @@ pub fn check_static_binding(
             pv.metadata.name
         ));
     }
-    if !claim_wants_default_class(pvc)
-        && has_annotation(&pv.metadata, ANN_BOUND_BY_CONTROLLER)
-        && claim_class(pvc) != pv_class(pv)
+    if claim_wants_default_class(pvc)
+        || (has_annotation(&pv.metadata, ANN_BOUND_BY_CONTROLLER)
+            && claim_class(pvc) != pv_class(pv))
     {
         return BindingCheck::Failed(format!(
             "claim {:?} class {:?} does not match controller-bound pv {:?} class {:?}",
             pvc.metadata.name,
-            claim_class(pvc),
+            pvc.spec.storage_class_name,
             pv.metadata.name,
             pv_class(pv)
         ));

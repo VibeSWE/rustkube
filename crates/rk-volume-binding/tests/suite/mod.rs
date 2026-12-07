@@ -1116,14 +1116,26 @@ fn local_path_wffc_requires_local_csi_driver_on_node() {
     // Agent node has no local.csi.rustkube.io CSINode entry.
     b.set_csi_node("agent-node", None);
 
-    // Omitted storageClassName (`None`) resolves to unique default `local-path` (P1-5).
+    // Omitted storageClassName (`None`) stays pending in the scheduler until
+    // admission / retroactive default assignment persists the immutable class
+    // name (upstream `pv_helpers.go:96`, `volumebinding/binder.go:808-827`).
     let mut omitted = pvc("c-omitted", "1Gi", "local-path");
     omitted.spec.storage_class_name = None;
-    b.upsert_pvc(Arc::new(omitted));
+    b.upsert_pvc(Arc::new(omitted.clone()));
     let p = named_pod("p-lp", "uid-p-lp", &["c-omitted"]);
+    assert!(
+        matches!(b.pod_claims(&p), Err(PreFilterError::UnboundImmediate)),
+        "omitted storageClassName must wait until default class is persisted"
+    );
+
+    // Once default class `local-path` is persisted, WFFC scheduling filters on
+    // `local.csi.rustkube.io` CSINode presence.
+    let mut persisted = omitted;
+    persisted.spec.storage_class_name = Some("local-path".to_owned());
+    b.upsert_pvc(Arc::new(persisted));
     let claims = b
         .pod_claims(&p)
-        .expect("omitted class resolves to WFFC default class")
+        .expect("persisted WFFC default class resolves")
         .expect("has claims");
     assert_eq!(claims.delay.len(), 1);
 
