@@ -223,10 +223,12 @@ fn snapshot_build_allocation_budget() {
     let (snapshot, calls, bytes) = measure_allocs(corpus);
     eprintln!("rk-authz-eval build: {calls} allocations / {bytes} bytes");
     assert_eq!(snapshot.stats().bindings, 206);
-    // Measured 5467 before the clone-free bound set and dense role table;
-    // 4600 leaves headroom for allocator/`Vec` growth differences.
+    // Measured 5467 before the clone-free bound set and dense role table and
+    // 4591 after (on c14cc1c1); 4800 (~4.5% headroom) absorbs toolchain
+    // (stable vs MSRV) `Vec` growth differences while still failing a regression
+    // to the old 5467.
     assert!(
-        calls <= 4600,
+        calls <= 4800,
         "snapshot build allocated {calls} times / {bytes} bytes"
     );
 }
