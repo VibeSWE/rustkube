@@ -141,6 +141,29 @@ fn rejected(e: &AdmissionError) -> ApiError {
     ApiError::from_status(e.to_status())
 }
 
+/// Upstream `fmt.Errorf("failed to call webhook: %w", err)` for a failed
+/// `r.Do(ctx)`; a trust failure (never sent) is left as is.
+#[cold]
+#[inline(never)]
+fn failed_to_call(e: CallError) -> CallError {
+    match e {
+        CallError::Call(m) => CallError::Call(format!("failed to call webhook: {m}")),
+        trust @ CallError::Trust(_) => trust,
+    }
+}
+
+/// `path` plus the `?timeout=` query upstream's `rest.Request.Timeout`
+/// adds: the time `left`, rounded UP to whole seconds (`callHook`:
+/// "if it's not an even number of seconds, round up"), in Go
+/// `time.Duration.String` form (`1s`, `10s`, `30s`). The path never
+/// carries a query of its own (`service.path` / `url` validation).
+fn timeout_path(path: &str, left: Duration) -> String {
+    let secs = left
+        .as_secs()
+        .saturating_add(u64::from(left.subsec_nanos() > 0));
+    format!("{path}?timeout={secs}s")
+}
+
 /// The `authorizer` CEL library of one request: the pipeline's authorizer
 /// consulted as the requesting user (or the service account a check names).
 struct CelAuthz<'a> {
@@ -317,6 +340,23 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&Value>,
         versions: Option<CrVersions<'_>>,
     ) -> ApiResult<bool> {
+        Box::pin(self.hooks_mutate_defaulted(req, object, old, versions, None)).await
+    }
+
+    /// [`Self::hooks_mutate`], re-applying `defaulter` (scheme defaulting)
+    /// to the object after EVERY mutating policy / webhook that changed it
+    /// (upstream `mutating/dispatcher.go` and `policy/mutating/dispatcher.go`:
+    /// `o.GetObjectDefaulter().Default(...)` after each applied patch), so
+    /// later hooks, validating admission and validation all see a defaulted
+    /// object. Reinvocation keys off the hook's own (pre-default) change.
+    pub(crate) async fn hooks_mutate_defaulted(
+        &self,
+        req: &RequestAttrs,
+        object: &mut Value,
+        old: Option<&Value>,
+        versions: Option<CrVersions<'_>>,
+        defaulter: Option<&Defaulter>,
+    ) -> ApiResult<bool> {
         let set = self.hooks.load();
         let pols: &[MutatingPolicyHook] = if exempt_policy(req) {
             &[]
@@ -373,6 +413,9 @@ impl<S: KvStore> ApiPipeline<S> {
                     Outcome::Unchanged => tracker.record(i, false),
                     Outcome::Changed(next) => {
                         *object = next;
+                        if let Some(apply) = defaulter {
+                            apply(object)?;
+                        }
                         changed = true;
                         tracker.record(i, true);
                     }
@@ -608,29 +651,60 @@ impl<S: KvStore> ApiPipeline<S> {
         }
     }
 
+    /// One `AdmissionReview` POST under the webhook's `timeoutSeconds`
+    /// (upstream `validating/dispatcher.go` / `mutating/dispatcher.go`
+    /// `callHook`): ONE deadline covers address resolution, dial, TLS and
+    /// the exchange. Like upstream `r.Timeout(...)`, the request carries
+    /// `?timeout=<time left, rounded UP to whole seconds>s` to inform the
+    /// backend. Every call failure reads `failed to call webhook: <reason>`;
+    /// a transport failure (deadline included) is Go's `*url.Error` form
+    /// `Post "<url>": <reason>`, the URL carrying that `?timeout=` query.
     async fn post_review(&self, w: &CompiledWebhook, body: Vec<u8>) -> Result<Vec<u8>, CallError> {
         let start = Instant::now();
-        let deadline = |t: Duration| {
-            CallError::Call(format!(
-                "context deadline exceeded (timeout {}s)",
-                t.as_secs()
-            ))
+        w.target.checked_service_path().map_err(CallError::Trust)?;
+        let port = super::target_port(&w.target);
+        let resolved = tokio::time::timeout(w.timeout, self.webhook_address(&w.target)).await;
+        let fallback_name = w.target.server_name();
+        let post_failed = |server_name: &str, left: Duration, reason: &str| {
+            let path = timeout_path(w.target.path(), left);
+            failed_to_call(CallError::Call(format!(
+                "Post {:?}: {reason}",
+                super::client::request_url(server_name, port, &path)
+            )))
         };
-        let (addrs, server_name) = tokio::time::timeout(w.timeout, self.webhook_address(&w.target))
-            .await
-            .map_err(|_elapsed| deadline(w.timeout))??;
+        let (addrs, server_name) = match resolved {
+            Err(_elapsed) => {
+                return Err(post_failed(
+                    &fallback_name,
+                    w.timeout,
+                    "context deadline exceeded",
+                ));
+            }
+            Ok(Err(CallError::Call(m))) => return Err(post_failed(&fallback_name, w.timeout, &m)),
+            Ok(Err(trust @ CallError::Trust(_))) => return Err(trust),
+            Ok(Ok(r)) => r,
+        };
         let left = w.timeout.saturating_sub(start.elapsed());
         if left.is_zero() {
-            return Err(deadline(w.timeout));
+            return Err(post_failed(
+                &server_name,
+                w.timeout,
+                "context deadline exceeded",
+            ));
         }
+        let path = timeout_path(w.target.path(), left);
         let ep = Endpoint {
             addrs: &addrs,
-            port: super::target_port(&w.target),
+            port,
             server_name: &server_name,
-            path: w.target.path(),
+            path: &path,
             ca_bundle: &w.ca_bundle,
         };
-        self.hooks.client.post(&ep, body, left).await
+        self.hooks
+            .client
+            .post(&ep, body, left)
+            .await
+            .map_err(failed_to_call)
     }
 
     /// Validating policies, then validating webhooks.
@@ -840,15 +914,18 @@ impl<S: KvStore> ApiPipeline<S> {
         let req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
         let mut cur = typed_value(obj)?;
         let old_v = old.map(typed_value).transpose()?;
-        if self
-            .hooks_mutate(&req, &mut cur, old_v.as_ref(), None)
-            .await?
+        let defaulter: &Defaulter = &default_typed::<K>;
+        if Box::pin(self.hooks_mutate_defaulted(
+            &req,
+            &mut cur,
+            old_v.as_ref(),
+            None,
+            Some(defaulter),
+        ))
+        .await?
         {
-            let mut next: K = from_value(&cur).map_err(|e| {
-                ApiError::internal(format!(
-                    "mutating admission produced an invalid object: {e}"
-                ))
-            })?;
+            // Already defaulted after the last change (`default_typed`).
+            let mut next: K = from_value(&cur).map_err(|e| mutated_invalid(&e))?;
             next.stamp_type_meta();
             if a.sub.is_empty() && crate::rbac::gc_guarded(&next) {
                 let (url_name, old) = match a.op {
@@ -920,8 +997,58 @@ fn exempt_policy(req: &RequestAttrs) -> bool {
     crate::registry::is_admission_policy_configuration(&req.group, &req.resource)
 }
 
+/// Re-applies scheme defaulting to a JSON object (see
+/// [`ApiPipeline::hooks_mutate_defaulted`]).
+pub(crate) type Defaulter = dyn Fn(&mut Value) -> ApiResult<()> + Send + Sync;
+
+#[cold]
+#[inline(never)]
+fn mutated_invalid(e: &str) -> ApiError {
+    ApiError::internal(format!(
+        "mutating admission produced an invalid object: {e}"
+    ))
+}
+
+/// `K`'s scheme defaulting ([`ApiKind::apply_defaults`]) over a mutated
+/// JSON object: decode, default, re-encode. An object a hook made
+/// undecodable fails closed (`500`), exactly as the final decode would.
+fn default_typed<K: ApiKind>(v: &mut Value) -> ApiResult<()> {
+    let mut k: K = from_value(v).map_err(|e| mutated_invalid(&e))?;
+    k.apply_defaults();
+    *v = typed_value(&k)?;
+    Ok(())
+}
+
 fn typed_value<K: ApiKind>(obj: &K) -> ApiResult<Value> {
     let mut o = obj.clone();
     o.stamp_type_meta();
     to_value(&o).map_err(ApiError::internal)
+}
+
+#[cfg(test)]
+mod timeout_query_tests {
+    use super::*;
+
+    /// Upstream `callHook`: the time left, rounded UP to whole seconds.
+    #[test]
+    fn timeout_query_rounds_up_like_upstream() {
+        let cases = [
+            (Duration::from_secs(1), "/p?timeout=1s"),
+            (Duration::from_millis(999), "/p?timeout=1s"),
+            (Duration::from_millis(1), "/p?timeout=1s"),
+            (Duration::from_millis(9_998), "/p?timeout=10s"),
+            (Duration::from_secs(30), "/p?timeout=30s"),
+        ];
+        for (left, want) in cases {
+            assert_eq!(timeout_path("/p", left), want, "{left:?}");
+        }
+    }
+
+    #[test]
+    fn call_failures_read_like_upstream() {
+        let e = failed_to_call(CallError::Call("Post \"u\": x".to_owned()));
+        assert_eq!(e.to_string(), "failed to call webhook: Post \"u\": x");
+        let t = failed_to_call(CallError::Trust("bad bundle".to_owned()));
+        assert!(matches!(t, CallError::Trust(m) if m == "bad bundle"));
+    }
 }

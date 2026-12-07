@@ -25,7 +25,7 @@ use rk_api_admissionregistration::{
     MatchCondition, MutatingWebhook, MutatingWebhookConfiguration, RuleWithOperations,
     ValidatingWebhook, ValidatingWebhookConfiguration, WebhookClientConfig,
 };
-use rk_api_meta::validation::{ErrorList, FieldPath};
+use rk_api_meta::validation::{ErrorList, FieldPath, webhook_service_path_errors};
 use rk_api_meta::{LabelSelector, Status};
 use serde_json::{Map, Value, json};
 
@@ -164,6 +164,28 @@ impl WebhookTarget {
             Self::Url { path, .. } | Self::Service { path, .. } => path,
         }
     }
+
+    /// Re-checks a Service target's `path` against the upstream
+    /// `ValidateWebhookService` segment rule before any byte is sent
+    /// (defence in depth for a configuration stored before that rule was
+    /// enforced): no `..` / `.` traversal, query, fragment, escapes or
+    /// control characters reach the request line. `Url` targets were
+    /// checked by [`parse_webhook_url`].
+    ///
+    /// # Errors
+    /// The first failure, for the caller to treat as a call failure under
+    /// the webhook's `failurePolicy`.
+    pub fn checked_service_path(&self) -> Result<(), String> {
+        match self {
+            Self::Url { .. } => Ok(()),
+            Self::Service { path, .. } => match webhook_service_path_errors(path).first() {
+                None => Ok(()),
+                Some(why) => Err(format!(
+                    "invalid webhook clientConfig.service.path {path:?}: {why}"
+                )),
+            },
+        }
+    }
 }
 
 /// Parses and validates an `https` webhook URL (upstream
@@ -222,12 +244,22 @@ fn parse_target(c: &WebhookClientConfig) -> Result<WebhookTarget, String> {
                         .to_owned(),
                 );
             }
-            let path = svc.path.clone().unwrap_or_else(|| "/".to_owned());
+            // `""` / unset → `/` (upstream `ValidateWebhookService` accepts
+            // both). The full segment rule ([`webhook_service_path_errors`])
+            // is enforced by REST validation on every write and again per
+            // call ([`WebhookTarget::checked_service_path`], under the
+            // `failurePolicy`) — never by skipping an already stored
+            // configuration here, which would fail open.
+            let path = match svc.path.as_deref() {
+                None | Some("") => "/",
+                Some(p) => p,
+            };
             if !path.starts_with('/') {
                 return Err(format!(
                     "clientConfig.service.path: Invalid value: {path:?}: must start with a '/'"
                 ));
             }
+            let path = path.to_owned();
             let port = svc.port.unwrap_or(443);
             let port = u16::try_from(port).ok().filter(|p| *p > 0).ok_or_else(|| {
                 format!("clientConfig.service.port: Invalid value: {port}: port is not valid: must be between 1 and 65535, inclusive")

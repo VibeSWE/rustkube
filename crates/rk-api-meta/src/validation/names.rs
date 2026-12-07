@@ -758,6 +758,46 @@ pub fn name_is_dns1035_label(name: &str, prefix: bool) -> Vec<String> {
     }
 }
 
+/// The `path` rule of `k8s.io/apiserver/pkg/util/webhook`
+/// `ValidateWebhookService` (admission webhooks and CRD conversion webhooks
+/// share it): the error details for `clientConfig.service.path`, each one a
+/// separate `field.Invalid` carrying the whole path as its value.
+///
+/// * `""` and `"/"` are valid (the request goes to `/`); `"//"` is not;
+/// * otherwise the path must start with `/`; one trailing `/` is allowed;
+/// * every `/`-separated segment must be non-empty and a DNS-1123
+///   subdomain — so no `..` / `.` traversal, no `%`-escapes, no query
+///   (`?`), fragment (`#`), whitespace, `@` or upper case.
+#[must_use]
+pub fn webhook_service_path_errors(path: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    if path.is_empty() || path == "/" {
+        return errs;
+    }
+    if path == "//" {
+        errs.push("segment[0] may not be empty".to_owned());
+        return errs;
+    }
+    if !path.starts_with('/') {
+        errs.push("must start with a '/'".to_owned());
+    }
+    // Go `urlPath[1:]`: drop the first character, whatever it is.
+    let mut chars = path.chars();
+    let _first = chars.next();
+    let rest = chars.as_str();
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    for (i, step) in rest.split('/').enumerate() {
+        if step.is_empty() {
+            errs.push(format!("segment[{i}] may not be empty"));
+            continue;
+        }
+        for failure in is_dns1123_subdomain(step) {
+            errs.push(format!("segment[{i}]: {failure}"));
+        }
+    }
+    errs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,5 +870,39 @@ mod tests {
         assert!(!is_valid_cidr("10.0.0.0/33").is_empty());
         assert!(is_valid_ip("2001:db8::ffff").is_empty());
         assert!(!is_valid_ip("10.0.0").is_empty());
+    }
+
+    #[test]
+    fn webhook_service_path_matches_upstream() {
+        for ok in ["", "/", "/always-deny", "/a/b.c/d-e/", "/v1.k8s.io/x"] {
+            assert!(webhook_service_path_errors(ok).is_empty(), "{ok:?}");
+        }
+        assert_eq!(
+            webhook_service_path_errors("//"),
+            ["segment[0] may not be empty"]
+        );
+        assert_eq!(
+            webhook_service_path_errors("noslash"),
+            ["must start with a '/'"]
+        );
+        assert_eq!(
+            webhook_service_path_errors("/a//b"),
+            ["segment[1] may not be empty"]
+        );
+        for bad in [
+            "/../etc/passwd",
+            "/a/..",
+            "/a/./b",
+            "/x?timeout=1s",
+            "/x#frag",
+            "/%2e%2e/x",
+            "/UPPER",
+            "/a b",
+            "/user@host",
+            "/a\\b",
+            "/a\r\nHost: evil",
+        ] {
+            assert!(!webhook_service_path_errors(bad).is_empty(), "{bad:?}");
+        }
     }
 }

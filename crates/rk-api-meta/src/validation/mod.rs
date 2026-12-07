@@ -40,7 +40,7 @@ pub use self::names::{
     is_valid_path_segment_name, is_valid_percent, is_valid_port_name, is_valid_port_num,
     is_wildcard_dns1123_subdomain, mask_ip, max_len_error, name_is_dns_label,
     name_is_dns_subdomain, name_is_dns1035_label, parse_cidr_sloppy, parse_ip_sloppy,
-    validate_path_segment_name,
+    validate_path_segment_name, webhook_service_path_errors,
 };
 pub use self::object::{
     FIELD_IMMUTABLE_ERROR_MSG, IS_NEGATIVE_ERROR_MSG, IS_NOT_POSITIVE_ERROR_MSG,

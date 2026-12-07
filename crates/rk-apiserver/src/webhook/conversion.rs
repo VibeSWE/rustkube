@@ -48,13 +48,22 @@ impl<S: KvStore> core::fmt::Debug for WebhookConversionTransport<S> {
 fn target_of(c: &WebhookClientConfig) -> Result<WebhookTarget, CallError> {
     match (&c.url, &c.service) {
         (Some(url), None) => parse_webhook_url(url).map_err(CallError::Trust),
-        (None, Some(s)) => Ok(WebhookTarget::Service {
-            namespace: s.namespace.clone(),
-            name: s.name.clone(),
-            port: u16::try_from(s.port.unwrap_or(443))
-                .map_err(|_bad| CallError::Trust("invalid service port".to_owned()))?,
-            path: s.path.clone().unwrap_or_else(|| "/".to_owned()),
-        }),
+        (None, Some(s)) => {
+            let target = WebhookTarget::Service {
+                namespace: s.namespace.clone(),
+                name: s.name.clone(),
+                port: u16::try_from(s.port.unwrap_or(443))
+                    .map_err(|_bad| CallError::Trust("invalid service port".to_owned()))?,
+                // `""` / unset → `/` (upstream `ValidateWebhookService`).
+                path: match s.path.as_deref() {
+                    None | Some("") => "/".to_owned(),
+                    Some(p) => p.to_owned(),
+                },
+            };
+            // Never send a path the upstream segment rule refuses.
+            target.checked_service_path().map_err(CallError::Trust)?;
+            Ok(target)
+        }
         _ => Err(CallError::Trust(
             "conversion webhook clientConfig must set exactly one of url or service".to_owned(),
         )),

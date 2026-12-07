@@ -281,6 +281,30 @@ pub fn check_destination(ip: IpAddr, allow_loopback: bool) -> Result<(), CallErr
     }
 }
 
+/// The request URL Go's `rest.Client` reports in a transport error
+/// (`https://` + `net.JoinHostPort(serverName, port)` + path, the path
+/// carrying any `?timeout=` query): the port is always explicit.
+#[must_use]
+pub fn request_url(server_name: &str, port: u16, path: &str) -> String {
+    let bare = server_name.trim_matches(['[', ']']);
+    if bare.contains(':') {
+        format!("https://[{bare}]:{port}{path}")
+    } else {
+        format!("https://{bare}:{port}{path}")
+    }
+}
+
+/// A transport failure in Go's `*url.Error` form, `Post "<url>": <reason>`
+/// (what upstream wraps as `failed to call webhook: %w`).
+#[cold]
+#[inline(never)]
+fn post_failed(ep: &Endpoint<'_>, reason: impl core::fmt::Display) -> CallError {
+    call(format!(
+        "Post {:?}: {reason}",
+        request_url(ep.server_name, ep.port, ep.path)
+    ))
+}
+
 fn host_header(server_name: &str, port: u16) -> String {
     let bare = server_name.trim_matches(['[', ']']);
     let is_v6 = bare.contains(':');
@@ -683,10 +707,7 @@ impl WebhookClient {
         match deadline {
             Some(dl) => match tokio::time::timeout_at(dl, fut).await {
                 Ok(r) => r,
-                Err(_elapsed) => Err(call(format!(
-                    "context deadline exceeded (timeout {}s)",
-                    timeout.as_secs()
-                ))),
+                Err(_elapsed) => Err(post_failed(ep, "context deadline exceeded")),
             },
             None => fut.await,
         }
@@ -711,7 +732,11 @@ impl WebhookClient {
         };
         let mut sender = self
             .acquire_sender(cfg, ep.addrs, name, &mut key, deadline)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                CallError::Call(m) => post_failed(ep, m),
+                t @ CallError::Trust(_) => t,
+            })?;
         let host = host_header(ep.server_name, ep.port);
         let req = http::Request::post(ep.path)
             .header(http::header::HOST, host)
@@ -722,7 +747,7 @@ impl WebhookClient {
         let resp = sender
             .send_request(req)
             .await
-            .map_err(|e| call(format!("webhook request failed: {e}")))?;
+            .map_err(|e| post_failed(ep, e))?;
         let status = resp.status();
         if status.is_redirection() {
             return Err(call(format!(
@@ -762,6 +787,16 @@ impl WebhookClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_url_is_go_join_host_port() {
+        assert_eq!(
+            request_url("hooks.webhooks.svc", 443, "/v?timeout=1s"),
+            "https://hooks.webhooks.svc:443/v?timeout=1s"
+        );
+        assert_eq!(request_url("::1", 8443, "/"), "https://[::1]:8443/");
+        assert_eq!(request_url("[::1]", 8443, "/"), "https://[::1]:8443/");
+    }
 
     #[test]
     fn bundles_are_all_or_nothing() {
