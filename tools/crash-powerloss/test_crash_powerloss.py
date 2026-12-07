@@ -15,7 +15,17 @@ a durable fdatasync WAL (`--wal-fdatasync`; `--allow-volatile-wal` and
              persisted ledger file on disk: zero acknowledged writes lost (exact
              UID + full application-field content digest, `rv >= acked_rv`),
              monotonic server list RV, exact `-SIGKILL` exit status, the WAL
-             directory `flock` released, and zero owned orphan processes.
+             directory `flock` released, and zero owned orphan processes. The
+             FIRST lost or divergent acked write (or list-RV regression) aborts
+             the run at once (`DurabilityViolation`), logging the exact key,
+             cycle and expected vs observed uid / RV / value SHA-256 / status.
+             `--runtime real` (no `--fake-runtime`; an externally supervised
+             runtime, `--spawn-runtime` refused) also runs a sentinel Pod: after
+             EVERY restart its containers must be re-adopted (same UID, pod IP,
+             containerID, restartCount, startedAt; Running+Ready for a settle
+             window) and no netns / IPAM / CNI-result / pod-dir entry or mount
+             under `--leak-path` may appear; deleting it must restore the
+             pre-pod baseline. Any miss aborts the run (`RuntimeViolation`).
   watch      After the last recovery: Watch from the current RV streams the
              exact ADDED/MODIFIED/DELETED sequence of fresh CRUD writes with
              strictly increasing RVs; a Watch resumed from the pre-crash RV
@@ -45,13 +55,17 @@ only while its leader is provably the same process) and reports every owned
 process it could not prove dead, pins its run directory under a trusted
 (root/euid-owned, non-group/world-writable unless sticky) path and performs all
 of its own writes relative to the pinned FD, deletes it via `remove_pinned_tree`
-without crossing mount boundaries, redacts sensitive flags/credentials from all
+without crossing mount boundaries ONLY after a passing run (a failed, refused or
+interrupted run always keeps the run dir and its acked-write ledgers, and prints
+their paths), redacts sensitive flags/credentials from all
 report fields, and writes a structured JSON report atomically (`0600`,
 `O_CREAT|O_EXCL|O_NOFOLLOW`, refusing symlink destinations). A publication that
 fails after `rename` or is cancelled by SIGTERM/SIGINT is retracted or
 re-published as FAIL: a passing report never outlives a non-zero exit.
 Partial/prep runs report `outcome="prep-pass"` and `counts_for_gate=False`;
-`outcome="PASS"` and `counts_for_gate=True` require satisfying all gate criteria.
+`outcome="PASS"` and `counts_for_gate=True` require satisfying all gate criteria:
+all scenarios, >= 1000 kills under write load, verified read-back, and
+`--runtime real` sentinel evidence on every kill cycle (never `--fake-runtime`).
 Exit status: 0 pass/prep-pass, 1 verification failure, 2 refusal.
 """
 
@@ -100,6 +114,31 @@ EXPECTED_IDENTITY = {"compiler": "rustc", "gitCommit": "rustkube"}
 TARGET_INJECTED_CRASHES = 1000
 LOG_TAIL_BYTES = 2000
 OWNER_ENV_VAR = "_RK_CPL_OWNER"
+# `--runtime`: `fake` (in-memory kubelet runtime, prep only) or `real` (the release
+# binary's real pod runtime, e.g. an externally supervised rustkube-rt): only `real`
+# can exercise the graph criteria "no leaked netns/IP/mount" and "containers re-adopted".
+RUNTIME_FAKE = "fake"
+RUNTIME_REAL = "real"
+RUNTIME_MODES = (RUNTIME_FAKE, RUNTIME_REAL)
+# Real-runtime refusals: `--spawn-runtime` ties the runtime (and every container) to the
+# server process, so a server SIGKILL could never prove re-adoption by a surviving runtime.
+REAL_RUNTIME_FORBIDDEN_FLAGS = ("--fake-runtime", "--spawn-runtime")
+CRITERION_NO_LEAKS = "no leaked netns/IP/mount"
+CRITERION_READOPTED = "containers re-adopted"
+RUNTIME_CRITERIA = (CRITERION_NO_LEAKS, CRITERION_READOPTED)
+# Host state a real pod runtime allocates per pod (rk-cni netns dir, CNI IPAM and result
+# journal, kubelet pod dirs); extended / replaced with repeatable `--leak-path`.
+DEFAULT_LEAK_PATHS = (
+    "/run/netns",
+    "/var/run/netns",
+    "/var/lib/cni/networks",
+    "/var/lib/cni/results",
+    "/var/lib/kubelet/pods",
+    "/run/rustkube",
+)
+DEFAULT_SENTINEL_IMAGE = "registry.k8s.io/pause:3.10"
+SENTINEL_POD_NAME = "cpl-sentinel"
+LEAK_SCAN_DEPTH = 2
 REDACTED = "<REDACTED>"
 
 EXIT_PASS = 0
@@ -109,6 +148,68 @@ EXIT_REFUSED = 2
 
 class VerificationError(Exception):
     """A qualification check failed (exit 1)."""
+
+
+class DurabilityViolation(VerificationError):
+    """The FIRST lost or divergent acknowledged write found after a restart (fail fast).
+
+    Raised by `_verify_restart` the moment one violation is seen: the run never
+    continues past (or silently swallows) a durability violation. `violation` holds
+    the exact key, cycle, verdict and expected-vs-observed uid / RV / value digest /
+    HTTP status; the oracle ledger and run directory are preserved for post-mortem.
+    """
+
+    def __init__(self, label: str, violation: dict[str, Any], prior_failures: Iterable[str] = ()) -> None:
+        self.label = label
+        self.violation = violation
+        self.prior_failures = list(prior_failures)
+        # Scenario fields captured before the abort (e.g. restart outcomes), kept in the report.
+        self.context: dict[str, Any] = {}
+        super().__init__(format_violation(label, violation))
+
+    def partial_result(self) -> dict[str, Any]:
+        """Scenario result recorded when the scenario aborted on this violation."""
+        lost = 1 if self.violation.get("verdict") == VERDICT_LOST else 0
+        return {
+            **self.context,
+            "passed": False,
+            "failures": [*self.prior_failures, str(self)],
+            "aborted": "fail-fast-durability-violation",
+            "first_violation": self.violation,
+            "lost_acknowledged_writes": lost,
+            "durability_violations": 1,
+            "recovery_verified": False,
+            "readback_status": "violations",
+        }
+
+
+class RuntimeViolation(VerificationError):
+    """The FIRST real-runtime gate violation (container not re-adopted, or a leaked
+    netns / IPAM / mount entry). Fails the run immediately, like `DurabilityViolation`."""
+
+    def __init__(self, label: str, violation: dict[str, Any], runtime_checks: dict[str, Any] | None = None) -> None:
+        self.label = label
+        self.violation = violation
+        self.runtime_checks = dict(runtime_checks or {})
+        self.prior_failures: list[str] = []
+        super().__init__(
+            f"{label}: cycle {violation.get('cycle')}: {violation.get('verdict')} {violation.get('key')}: "
+            f"expected [{violation.get('expected')}] observed [{violation.get('observed')}]"
+        )
+
+    def partial_result(self) -> dict[str, Any]:
+        rc = {**self.runtime_checks, "readoption_verified": False, "leak_checks_verified": False}
+        return {
+            "passed": False,
+            "failures": [*self.prior_failures, str(self)],
+            "aborted": "fail-fast-runtime-violation",
+            "first_violation": self.violation,
+            "runtime_checks": rc,
+            "lost_acknowledged_writes": 0,
+            "durability_violations": 0,
+            "recovery_verified": False,
+            "readback_status": "aborted",
+        }
 
 
 class LedgerIOError(VerificationError):
@@ -1812,13 +1913,63 @@ def classify_key(kind: str, acked: Ack | None, pending: Intent | None, status: i
     return VERDICT_CONTENT, detail
 
 
+def _observed_fields(status: int, obj: Any, detail: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {"status": status}
+    meta = obj.get("metadata") if isinstance(obj, dict) else None
+    if isinstance(meta, dict):
+        out["uid"] = meta.get("uid")
+        out["rv"] = strict_rv(meta.get("resourceVersion"))
+    if "digest" in detail:
+        out["value_sha256"] = detail["digest"]
+    return out
+
+
+def violation_record(
+    key: str, verdict: str, cycle: int, acked: Ack | None, pending: Intent | None,
+    status: int, obj: Any, detail: dict[str, Any],
+) -> dict[str, Any]:
+    """One durability violation with the exact expected-vs-observed uid / RV / value / status."""
+    expected: dict[str, Any] = {}
+    if acked is not None:
+        expected.update(uid=acked.uid, rv_min=acked.rv, value_sha256=acked.digest, acked_cycle=acked.cycle, status=200)
+    if pending is not None:
+        expected["pending_value_sha256"] = pending.digest
+    return {
+        "key": key,
+        "verdict": verdict,
+        "cycle": cycle,
+        **detail,
+        "expected": expected,
+        "observed": _observed_fields(status, obj, detail),
+    }
+
+
+def format_violation(label: str, v: dict[str, Any]) -> str:
+    """Single-line diagnostic naming key, cycle, verdict and expected vs observed values."""
+    exp = v.get("expected") or {}
+    obs = v.get("observed") or {}
+    exp_s = " ".join(f"{k}={exp[k]}" for k in ("status", "uid", "rv_min", "value_sha256", "pending_value_sha256", "acked_cycle") if k in exp)
+    obs_s = " ".join(f"{k}={obs[k]}" for k in ("status", "uid", "rv", "value_sha256") if k in obs)
+    return (
+        f"{label}: cycle {v.get('cycle')}: {v.get('verdict')} {v.get('key')}: "
+        f"expected [{exp_s or 'none'}] observed [{obs_s or 'none'}]"
+    )
+
+
 def verify_recovered(
     ledger: OracleLedger,
     fetch: Callable[[str, str, str], tuple[int, Any]],
     cycle: int,
     pinned_root: PinnedDir | None = None,
+    fail_fast: bool = False,
+    label: str = "verify",
 ) -> dict[str, Any]:
-    """Read back every key directly against the reloaded persisted ledger on disk (P1-4)."""
+    """Read back every key directly against the reloaded persisted ledger on disk (P1-4).
+
+    `fail_fast=True` raises `DurabilityViolation` on the FIRST lost or divergent key
+    (logged with key, cycle, expected vs observed) before any further key is read or
+    any ledger state is changed; `False` collects every violation (midfile forensics).
+    """
     if ledger.path is not None:
         # R4 P1-7: read through the pinned ledger FD; never reopen the oracle by pathname.
         persisted = ledger.reload_from_disk()
@@ -1835,7 +1986,11 @@ def verify_recovered(
         verdict, detail = classify_key(kind, a, p, status, obj)
         counts[verdict] = counts.get(verdict, 0) + 1
         if verdict in VIOLATIONS:
-            violations.append({"key": key, "verdict": verdict, "cycle": cycle, **detail})
+            viol = violation_record(key, verdict, cycle, a, p, status, obj, detail)
+            if fail_fast:
+                log(f"DURABILITY VIOLATION (fail fast): {format_violation(label, viol)}")
+                raise DurabilityViolation(label, viol)
+            violations.append(viol)
             continue
         if verdict == VERDICT_ADOPTED and p is not None:
             ledger.record_ack(key, Ack(kind, ns, name, detail["uid"], detail["rv"], detail["digest"], p.gen, cycle, "read"))
@@ -2241,13 +2396,20 @@ def pick_free_port() -> int:
 
 
 def build_server_argv(
-    binary: pathlib.Path, data_dir: pathlib.Path, port: int, extra: list[str]
+    binary: pathlib.Path, data_dir: pathlib.Path, port: int, extra: list[str], runtime: str = RUNTIME_FAKE
 ) -> list[str]:
+    if runtime not in RUNTIME_MODES:
+        raise SafetyError(f"unknown --runtime {runtime!r}")
     for arg in extra:
         if arg.split("=", 1)[0] in FORBIDDEN_SERVER_FLAGS:
             raise SafetyError(f"refusing server flag {arg!r}: power-loss qualification requires a durable WAL")
-        if arg.split("=", 1)[0] in ("--data-dir", "--bind-addr", "--kubeconfig", "--wal-fdatasync"):
-            raise SafetyError(f"server flag {arg!r} is owned by the harness")
+        if arg.split("=", 1)[0] in ("--data-dir", "--bind-addr", "--kubeconfig", "--wal-fdatasync", "--fake-runtime"):
+            raise SafetyError(f"server flag {arg!r} is owned by the harness (use --runtime)")
+        if runtime == RUNTIME_REAL and arg.split("=", 1)[0] in REAL_RUNTIME_FORBIDDEN_FLAGS:
+            raise SafetyError(
+                f"refusing server flag {arg!r} with --runtime real: containers must outlive a server "
+                "SIGKILL under an externally supervised runtime to prove re-adoption"
+            )
     argv = [
         str(binary),
         "server",
@@ -2257,13 +2419,15 @@ def build_server_argv(
         "--bind-addr",
         f"127.0.0.1:{port}",
         "--wal-fdatasync",
-        "--fake-runtime",
+        *(["--fake-runtime"] if runtime == RUNTIME_FAKE else []),
         "--no-proxy",
         "--no-metrics",
         *extra,
     ]
     if any(a.split("=", 1)[0] in FORBIDDEN_SERVER_FLAGS for a in argv) or "--wal-fdatasync" not in argv:
         raise SafetyError("internal: server argv lost its durable-WAL guarantee")
+    if runtime == RUNTIME_REAL and any(a.split("=", 1)[0] in REAL_RUNTIME_FORBIDDEN_FLAGS for a in argv):
+        raise SafetyError("internal: --runtime real argv carries a fake/owned runtime flag")
     return argv
 
 
@@ -2533,8 +2697,10 @@ class ServerProcess:
         secret_values: list[str] | None = None,
         pinned_root: PinnedDir | None = None,
         data_pin: PinnedDir | None = None,
+        runtime: str = RUNTIME_FAKE,
     ) -> None:
         self.binary = binary
+        self.runtime = runtime
         self.data_dir = data_dir
         self.run_dir = run_dir
         self.pinned_root = pinned_root
@@ -2542,7 +2708,7 @@ class ServerProcess:
         self.data_pin = data_pin
         self.label = label
         self.port = pick_free_port()
-        self.argv = build_server_argv(binary, data_dir, self.port, extra)
+        self.argv = build_server_argv(binary, data_dir, self.port, extra, runtime)
         self.secret_values = list(secret_values or ())
         self.proc: subprocess.Popen[bytes] | None = None
         self.starts = 0
@@ -3496,6 +3662,8 @@ class Ctx:
     secret_values: list[str] = dataclasses.field(default_factory=list)
     ledgers: list[OracleLedger] = dataclasses.field(default_factory=list)
     kill_state: dict[str, Any] | None = None
+    # The running scenario's in-progress result (kept in the report if it aborts fail-fast).
+    partial: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def ledger(self, label: str) -> OracleLedger:
         led = OracleLedger(self.run_dir / f"{label}-ledger.jsonl", self.pinned_run_dir)
@@ -3513,6 +3681,7 @@ class Ctx:
             secret_values=self.secret_values,
             pinned_root=self.pinned_run_dir,
             data_pin=data_pin,
+            runtime=getattr(self.args, "runtime", RUNTIME_FAKE),
         )
         self.servers.append(s)
         return s
@@ -3531,6 +3700,282 @@ def _check_post_exit(label: str, s: ServerProcess, failures: list[str]) -> dict[
     return post
 
 
+# ---------------------------------------------------------------------------
+# Real-runtime gate criteria: "containers re-adopted" and "no leaked netns/IP/mount"
+# ---------------------------------------------------------------------------
+
+
+def build_sentinel_pod(ns: str, name: str, image: str) -> dict[str, Any]:
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "namespace": ns, "labels": {"app": "crash-powerloss-sentinel"}},
+        "spec": {
+            "restartPolicy": "Always",
+            "terminationGracePeriodSeconds": 0,
+            "containers": [{"name": "sentinel", "image": image}],
+        },
+    }
+
+
+def sentinel_identity(obj: Any) -> tuple[dict[str, Any] | None, str]:
+    """`(identity, "")` for a Running+Ready pod with started containers, else `(None, reason)`.
+
+    The identity is what a genuine re-adoption must preserve across a server SIGKILL:
+    pod UID, pod IP, and per container its containerID, restartCount and startedAt.
+    """
+    if not isinstance(obj, dict):
+        return None, "no-pod-object"
+    meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
+    st = obj.get("status") if isinstance(obj.get("status"), dict) else {}
+    uid = meta.get("uid")
+    if not isinstance(uid, str) or not uid:
+        return None, "missing-uid"
+    if st.get("phase") != "Running":
+        return None, f"phase={st.get('phase')}"
+    conds = st.get("conditions") if isinstance(st.get("conditions"), list) else []
+    if not any(isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True" for c in conds):
+        return None, "not-ready"
+    pod_ip = st.get("podIP")
+    if not isinstance(pod_ip, str) or not pod_ip:
+        return None, "missing-podIP"
+    cstats = st.get("containerStatuses") if isinstance(st.get("containerStatuses"), list) else []
+    containers: dict[str, dict[str, Any]] = {}
+    for c in cstats:
+        if not isinstance(c, dict) or not isinstance(c.get("name"), str):
+            return None, "bad-containerStatus"
+        cid = c.get("containerID")
+        rc = c.get("restartCount")
+        running = (c.get("state") or {}).get("running") if isinstance(c.get("state"), dict) else None
+        if not isinstance(cid, str) or not cid or not isinstance(rc, int) or isinstance(rc, bool):
+            return None, f"container {c['name']}: missing containerID/restartCount"
+        if c.get("ready") is not True or not isinstance(running, dict):
+            return None, f"container {c['name']}: not running+ready"
+        containers[c["name"]] = {"container_id": cid, "restart_count": rc, "started_at": running.get("startedAt")}
+    if not containers:
+        return None, "no-containerStatuses"
+    return {"uid": uid, "pod_ip": pod_ip, "containers": containers}, ""
+
+
+def readoption_mismatch(base: dict[str, Any], obj: Any) -> str | None:
+    """Any observed divergence from the pre-crash identity, even on a not-yet-Ready pod."""
+    if not isinstance(obj, dict):
+        return "pod-missing"
+    meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
+    st = obj.get("status") if isinstance(obj.get("status"), dict) else {}
+    if meta.get("uid") != base["uid"]:
+        return f"uid {meta.get('uid')} != {base['uid']}"
+    if st.get("podIP") and st.get("podIP") != base["pod_ip"]:
+        return f"podIP {st.get('podIP')} != {base['pod_ip']}"
+    for c in st.get("containerStatuses") or []:
+        if not isinstance(c, dict):
+            continue
+        want = base["containers"].get(c.get("name"))
+        if want is None:
+            return f"unexpected container {c.get('name')}"
+        if c.get("containerID") and c.get("containerID") != want["container_id"]:
+            return f"container {c.get('name')}: containerID {c.get('containerID')} != {want['container_id']} (restarted, not re-adopted)"
+        rc = c.get("restartCount")
+        if isinstance(rc, int) and rc != want["restart_count"]:
+            return f"container {c.get('name')}: restartCount {rc} != {want['restart_count']}"
+        running = (c.get("state") or {}).get("running") if isinstance(c.get("state"), dict) else None
+        if isinstance(running, dict) and running.get("startedAt") != want["started_at"]:
+            return f"container {c.get('name')}: startedAt {running.get('startedAt')} != {want['started_at']}"
+    return None
+
+
+def _under(path: bytes, roots: list[bytes]) -> bool:
+    return any(path == r or path.startswith(r.rstrip(b"/") + b"/") for r in roots)
+
+
+def snapshot_runtime_resources(
+    leak_paths: Iterable[pathlib.Path],
+    mount_scopes: Iterable[pathlib.Path] = (),
+    mountinfo: bytes | None = None,
+    depth: int = LEAK_SCAN_DEPTH,
+) -> dict[str, list[str]]:
+    """Host netns / IPAM / CNI-result / pod-dir entries and runtime mounts (pre-sorted).
+
+    An unreadable leak path raises (a leak check that cannot look never passes).
+    """
+    entries: set[str] = set()
+    seen_roots: set[str] = set()
+    roots = [pathlib.Path(p) for p in leak_paths]
+    for root in roots:
+        try:
+            real = os.path.realpath(root)
+        except OSError:
+            real = str(root)
+        if real in seen_roots:
+            continue
+        seen_roots.add(real)
+
+        def walk(d: str, rel: str, level: int) -> None:
+            try:
+                it = list(os.scandir(d))
+            except FileNotFoundError:
+                return
+            except OSError as e:
+                raise VerificationError(f"leak check cannot read {d}: {type(e).__name__}: {e}") from e
+            for ent in it:
+                r = f"{rel}/{ent.name}" if rel else ent.name
+                entries.add(f"{real}/{r}")
+                if level + 1 < depth and ent.is_dir(follow_symlinks=False):
+                    walk(ent.path, r, level + 1)
+
+        walk(real, "", 0)
+    if mountinfo is None:
+        mountinfo = pathlib.Path("/proc/self/mountinfo").read_bytes()
+    scope_b = [os.fsencode(os.path.realpath(p)) for p in [*roots, *mount_scopes]]
+    mounts: set[str] = set()
+    for _mid, _pid, mnt_point, fstype in parse_mountinfo_bytes(mountinfo):
+        if _under(mnt_point, scope_b):
+            mounts.add(f"{fstype.decode(errors='replace')}:{os.fsdecode(mnt_point)}")
+    return {"entries": sorted(entries), "mounts": sorted(mounts)}
+
+
+def resource_leaks(base: dict[str, list[str]], cur: dict[str, list[str]]) -> list[str]:
+    """Entries / mounts present now but absent from `base` (each is a leaked resource)."""
+    out = [f"entry:{e}" for e in sorted(set(cur.get("entries", ())) - set(base.get("entries", ())))]
+    out += [f"mount:{m}" for m in sorted(set(cur.get("mounts", ())) - set(base.get("mounts", ())))]
+    return out
+
+
+class RuntimeChecker:
+    """Sentinel-pod re-adoption + netns/IP/mount leak checks across every kill cycle (`--runtime real`)."""
+
+    def __init__(
+        self,
+        ns: str,
+        image: str,
+        leak_paths: list[pathlib.Path],
+        mount_scopes: list[pathlib.Path],
+        ready_timeout: float,
+        settle: float,
+        snapshot: Callable[[], dict[str, list[str]]] | None = None,
+    ) -> None:
+        self.ns = ns
+        self.image = image
+        self.name = SENTINEL_POD_NAME
+        self.path = f"/api/v1/namespaces/{ns}/pods/{SENTINEL_POD_NAME}"
+        self.ready_timeout = ready_timeout
+        self.settle = settle
+        self._snapshot = snapshot or (lambda: snapshot_runtime_resources(leak_paths, mount_scopes))
+        self.identity: dict[str, Any] | None = None
+        self.baseline: dict[str, list[str]] | None = None
+        self.steady: dict[str, list[str]] | None = None
+        self.state: dict[str, Any] = {
+            "runtime": RUNTIME_REAL,
+            "sentinel_pod": f"Pod/{ns}/{SENTINEL_POD_NAME}",
+            "sentinel_image": image,
+            "leak_paths": [str(p) for p in leak_paths],
+            "readoption_checks": 0,
+            "readoption_verified": False,
+            "leak_checks": 0,
+            "leaks": [],
+            "leak_checks_verified": False,
+            "teardown_leak_free": False,
+        }
+
+    def _violate(self, cycle: int, verdict: str, expected: Any, observed: Any) -> RuntimeViolation:
+        viol = {"key": self.state["sentinel_pod"], "verdict": verdict, "cycle": cycle, "expected": expected, "observed": observed}
+        if verdict == "leaked-resource":
+            self.state["leaks"] = list(observed)
+        e = RuntimeViolation("kill runtime", viol, self.state)
+        log(f"RUNTIME VIOLATION (fail fast): {e}")
+        return e
+
+    def _get(self, kube: KubeClient) -> tuple[int, Any]:
+        for _ in range(5):
+            try:
+                return kube.get(self.path, timeout=10.0)
+            except TRANSPORT_ERRORS:
+                time.sleep(0.2)
+        return -1, None
+
+    def setup(self, kube: KubeClient) -> None:
+        """Baseline (no pod) -> create sentinel -> wait Running+Ready -> steady-state snapshot."""
+        self.baseline = self._snapshot()
+        st, body = kube.request("POST", f"/api/v1/namespaces/{self.ns}/pods", build_sentinel_pod(self.ns, self.name, self.image))
+        if st not in (200, 201):
+            raise VerificationError(f"sentinel pod create failed: {api_error_summary(st, body)}")
+        deadline = time.monotonic() + self.ready_timeout
+        reason = ""
+        while time.monotonic() < deadline:
+            st, obj = self._get(kube)
+            if st == 200:
+                ident, reason = sentinel_identity(obj)
+                if ident is not None:
+                    self.identity = ident
+                    break
+            time.sleep(0.5)
+        if self.identity is None:
+            raise VerificationError(f"sentinel pod never became Running+Ready under the real runtime: {reason}")
+        self.state["sentinel_identity"] = self.identity
+        self.steady = self._snapshot()
+        log(f"runtime real: sentinel {self.state['sentinel_pod']} ready, pod IP {self.identity['pod_ip']}")
+
+    def verify_after_restart(self, kube: KubeClient, cycle: int, settle: float | None = None) -> None:
+        """Fail fast unless the SAME containers are re-adopted (never restarted) and nothing leaked."""
+        if self.identity is None or self.steady is None:
+            raise VerificationError("internal: runtime checker used before setup")
+        deadline = time.monotonic() + self.ready_timeout
+        ready_since: float | None = None
+        settle = self.settle if settle is None else settle
+        reason = ""
+        while True:
+            st, obj = self._get(kube)
+            if st == 404:
+                raise self._violate(cycle, "sentinel-pod-lost", self.identity, {"status": 404})
+            if st == 200:
+                bad = readoption_mismatch(self.identity, obj)
+                if bad is not None:
+                    raise self._violate(cycle, "container-not-readopted", self.identity, bad)
+                ident, reason = sentinel_identity(obj)
+                if ident is not None:
+                    ready_since = ready_since if ready_since is not None else time.monotonic()
+                    if time.monotonic() - ready_since >= settle:
+                        break
+                else:
+                    ready_since = None
+            else:
+                reason = f"HTTP {st}"
+            if time.monotonic() >= deadline:
+                raise self._violate(cycle, "sentinel-not-ready", self.identity, reason or "timeout")
+            time.sleep(0.25)
+        self.state["readoption_checks"] += 1
+        leaks = resource_leaks(self.steady, self._snapshot())
+        if leaks:
+            raise self._violate(cycle, "leaked-resource", "steady-state set", leaks)
+        self.state["leak_checks"] += 1
+
+    def teardown(self, kube: KubeClient, cycle: int) -> None:
+        """Delete the sentinel; every netns / IPAM / mount entry must return to the pre-pod baseline."""
+        if self.baseline is None:
+            raise VerificationError("internal: runtime checker teardown before setup")
+        st, body = kube.request("DELETE", f"{self.path}?gracePeriodSeconds=0")
+        if st not in (200, 202, 404):
+            raise VerificationError(f"sentinel pod delete failed: {api_error_summary(st, body)}")
+        deadline = time.monotonic() + self.ready_timeout
+        leaks: list[str] = []
+        while True:
+            st, _ = self._get(kube)
+            leaks = resource_leaks(self.baseline, self._snapshot())
+            if st == 404 and not leaks:
+                break
+            if time.monotonic() >= deadline:
+                raise self._violate(cycle, "leaked-resource", "pre-pod baseline after delete", leaks or [f"pod still present (HTTP {st})"])
+            time.sleep(0.5)
+        self.state["teardown_leak_free"] = True
+
+    def finalize(self, kill_cycles: int) -> dict[str, Any]:
+        self.state["readoption_verified"] = self.state["readoption_checks"] >= kill_cycles > 0
+        self.state["leak_checks_verified"] = (
+            self.state["leak_checks"] >= kill_cycles > 0 and not self.state["leaks"] and self.state["teardown_leak_free"]
+        )
+        return dict(self.state)
+
+
 def _verify_restart(
     label: str,
     kube: KubeClient,
@@ -3541,16 +3986,33 @@ def _verify_restart(
     failures: list[str],
     pinned_root: PinnedDir | None = None,
 ) -> dict[str, Any]:
-    res = verify_recovered(ledger, make_fetch(kube), cycle, pinned_root=pinned_root)
+    """Verify recovery after a restart; FAILS FAST on the first lost/divergent acked write.
+
+    Never continues past a violation: the first lost / UID / RV / content / status
+    divergence (or a server list-RV regression) raises `DurabilityViolation` with the
+    exact key, cycle and expected vs observed values, which aborts the run.
+    """
+    try:
+        res = verify_recovered(ledger, make_fetch(kube), cycle, pinned_root=pinned_root, fail_fast=True, label=label)
+    except DurabilityViolation as e:
+        e.prior_failures = [*failures, *e.prior_failures]
+        raise
     lrv = list_rv(kube, ns)
-    list_rv_regressed = False
     if lrv < rv_floor:
-        list_rv_regressed = True
         failures.append(f"{label}: server list RV regressed after restart ({lrv} < {rv_floor})")
-    for v in res["violations"]:
-        failures.append(f"{label}: cycle {cycle}: {v['verdict']} {v['key']}")
-    lost = sum(1 for v in res["violations"] if v["verdict"] == VERDICT_LOST)
-    durability_violations = len(res["violations"]) + (1 if list_rv_regressed else 0)
+        viol = {
+            "key": f"<list ConfigMap/{ns}>",
+            "verdict": "list-rv-regression",
+            "cycle": cycle,
+            "expected": {"status": 200, "rv_min": rv_floor},
+            "observed": {"status": 200, "rv": lrv},
+        }
+        log(f"DURABILITY VIOLATION (fail fast): {format_violation(label, viol)}")
+        raise DurabilityViolation(label, viol, failures)
+    if res["violations"]:  # unreachable with fail_fast=True; never swallow one regardless
+        raise DurabilityViolation(label, res["violations"][0], failures)
+    lost = 0
+    durability_violations = 0
     return {
         "verify": {k: v for k, v in res.items() if k != "live"},
         "list_rv": lrv,
@@ -3558,6 +4020,16 @@ def _verify_restart(
         "lost": lost,
         "durability_violations": durability_violations,
     }
+
+
+def _runtime_restart_check(
+    rt: RuntimeChecker, kube: KubeClient, cycle: int, failures: list[str], settle: float | None = None
+) -> None:
+    try:
+        rt.verify_after_restart(kube, cycle, settle=settle)
+    except RuntimeViolation as e:
+        e.prior_failures = list(failures)
+        raise
 
 
 def scenario_kill(ctx: Ctx) -> dict[str, Any]:
@@ -3573,14 +4045,25 @@ def scenario_kill(ctx: Ctx) -> dict[str, Any]:
     lost = 0
     durability_violations = 0
     total_acks_by_kind: dict[str, int] = {k: 0 for k in KINDS}
+    ctx.partial = {"cycles": cycles}
+    rt: RuntimeChecker | None = None
+    if a.runtime == RUNTIME_REAL:
+        rt = RuntimeChecker(
+            a.namespace, a.sentinel_image, list(a.leak_path or [pathlib.Path(x) for x in DEFAULT_LEAK_PATHS]),
+            [data_dir], a.sentinel_ready_timeout, a.sentinel_settle,
+        )
     for cycle in range(a.kill_cycles):
         s.start()
         kube = s.require_ready(a.ready_timeout)
         rec: dict[str, Any] = {"cycle": cycle}
         if cycle == 0:
             ensure_namespace(kube, a.namespace, secret_values=ctx.secret_values)
+            if rt is not None:
+                rt.setup(kube)
         else:
             v = _verify_restart("kill", kube, ledger, a.namespace, cycle, rv_floor, failures, pinned_root=ctx.pinned_run_dir)
+            if rt is not None:
+                _runtime_restart_check(rt, kube, cycle, failures)
             live = v.pop("live")
             lost += v["lost"]
             durability_violations += v["durability_violations"]
@@ -3681,6 +4164,16 @@ def scenario_kill(ctx: Ctx) -> dict[str, Any]:
     s.start()
     kube = s.require_ready(a.ready_timeout)
     final = _verify_restart("kill", kube, ledger, a.namespace, a.kill_cycles, rv_floor, failures, pinned_root=ctx.pinned_run_dir)
+    if rt is not None:
+        _runtime_restart_check(rt, kube, a.kill_cycles, failures, settle=max(a.sentinel_final_settle, a.sentinel_settle))
+        try:
+            rt.teardown(kube, a.kill_cycles)
+        except RuntimeViolation as e:
+            e.prior_failures = list(failures)
+            raise
+        runtime_checks = rt.finalize(len(cycles))
+    else:
+        runtime_checks = {"runtime": RUNTIME_FAKE, "readoption_verified": False, "leak_checks_verified": False}
     live = final.pop("live")
     lost += final["lost"]
     durability_violations += final["durability_violations"]
@@ -3725,6 +4218,7 @@ def scenario_kill(ctx: Ctx) -> dict[str, Any]:
         "cycles": cycles,
         "ack_rv_regressions": ledger.ack_rv_regressions,
         "ack_uid_changes": ledger.ack_uid_changes,
+        "runtime_checks": runtime_checks,
     }
 
 
@@ -3995,6 +4489,7 @@ def scenario_torn_tail(ctx: Ctx) -> dict[str, Any]:
         "lost_acknowledged_writes": 0,
         "durability_violations": 0,
     }
+    ctx.partial = result
     if kube2 is None:
         failures.append(f"torn-tail: server did not recover from a torn trailing frame ({outcome}):\n{s.log_tail()}")
         s.cleanup()
@@ -4179,7 +4674,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--namespace", default=DEFAULT_NAMESPACE)
     p.add_argument("--seed", type=int, default=20261205)
     p.add_argument("--server-arg", action="append", default=[], help="extra server flag (repeatable, use --server-arg=--flag)")
-    p.add_argument("--keep-run-dir", action="store_true", help="keep the run directory for forensics")
+    p.add_argument("--keep-run-dir", action="store_true", help="keep the run directory even on success (always kept on failure)")
+    p.add_argument(
+        "--runtime", choices=RUNTIME_MODES, default=RUNTIME_FAKE,
+        help="fake: --fake-runtime (prep only, never counts for the gate); real: the server's real pod runtime "
+        "(external rustkube-rt via --server-arg=--runtime-socket=...), with a sentinel pod proving container "
+        "re-adoption and netns/IP/mount leak checks after every kill",
+    )
+    p.add_argument("--sentinel-image", default=DEFAULT_SENTINEL_IMAGE, help="--runtime real: sentinel pod image")
+    p.add_argument("--sentinel-ready-timeout", type=float, default=300.0, help="--runtime real: sentinel Ready / teardown timeout")
+    p.add_argument("--sentinel-settle", type=float, default=2.0, help="--runtime real: seconds the re-adopted sentinel must stay unchanged+Ready")
+    p.add_argument("--sentinel-final-settle", type=float, default=10.0, help="--runtime real: settle after the final restart")
+    p.add_argument(
+        "--leak-path", type=pathlib.Path, action="append", default=None,
+        help=f"--runtime real: host dir whose entries/mounts must not leak (repeatable; default {','.join(DEFAULT_LEAK_PATHS)})",
+    )
     p.add_argument("--allow-volatile-wal", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--ephemeral", action="store_true", help=argparse.SUPPRESS)
     return p
@@ -4207,7 +4716,9 @@ def validate_args(a: argparse.Namespace) -> None:
         raise SafetyError(f"invalid --namespace {a.namespace!r}")
     if a.report_out is not None:
         _validate_report_destination(a.report_out)
-    build_server_argv(pathlib.Path(SERVER_BIN), pathlib.Path("/nonexistent"), 1, list(a.server_arg))
+    if a.sentinel_ready_timeout <= 0 or a.sentinel_settle < 0 or a.sentinel_final_settle < 0:
+        raise SafetyError("--sentinel-ready-timeout must be > 0 and --sentinel-settle >= 0")
+    build_server_argv(pathlib.Path(SERVER_BIN), pathlib.Path("/nonexistent"), 1, list(a.server_arg), a.runtime)
 
 
 def resolve_binary(bin_dir: pathlib.Path) -> pathlib.Path:
@@ -4423,6 +4934,34 @@ def write_report(
         os.close(dir_fd)
 
 
+def runtime_criteria_coverage(report: dict[str, Any]) -> tuple[str, list[str]]:
+    """`(runtime, uncovered runtime criteria)` from EVIDENCE, never from flags alone.
+
+    A criterion is covered only by a `--runtime real` kill scenario (no `--fake-runtime`
+    in the server argv) whose sentinel checks ran after EVERY kill cycle and passed:
+    re-adoption on all `kill_cycles` restarts; zero leaks on all of them plus a leak-free
+    post-delete teardown. Anything less leaves the criterion in `not_covered_here`.
+    """
+    argv_tpl = report.get("server_argv_template") or []
+    kill_sc = (report.get("scenarios") or {}).get("kill") or {}
+    rc = kill_sc.get("runtime_checks") or {}
+    if not argv_tpl or "--fake-runtime" in argv_tpl or rc.get("runtime") != RUNTIME_REAL:
+        return RUNTIME_FAKE, list(RUNTIME_CRITERIA)
+    n = int(kill_sc.get("kill_cycles", 0))
+    not_covered: list[str] = []
+    if not (
+        n > 0
+        and int(rc.get("leak_checks", 0)) >= n
+        and rc.get("leaks") == []
+        and rc.get("teardown_leak_free") is True
+        and rc.get("leak_checks_verified") is True
+    ):
+        not_covered.append(CRITERION_NO_LEAKS)
+    if not (n > 0 and int(rc.get("readoption_checks", 0)) >= n and rc.get("readoption_verified") is True):
+        not_covered.append(CRITERION_READOPTED)
+    return RUNTIME_REAL, not_covered
+
+
 def exit_criteria(report: dict[str, Any]) -> dict[str, Any]:
     """Compute qualification exit criteria strictly (P1-1, P1-2)."""
     sc = report["scenarios"]
@@ -4459,9 +4998,7 @@ def exit_criteria(report: dict[str, Any]) -> dict[str, Any]:
         )
         no_ack_lost_status = "verified" if no_ack_lost else "failed"
 
-    argv_tpl = report.get("server_argv_template") or []
-    fake_runtime = "--fake-runtime" in argv_tpl or not argv_tpl
-    not_covered = ["no leaked netns/IP/mount", "containers re-adopted"] if fake_runtime else []
+    runtime, not_covered = runtime_criteria_coverage(report)
     target_met = (
         injected >= TARGET_INJECTED_CRASHES
         and int(kill_sc.get("kill_cycles", 0)) >= TARGET_INJECTED_CRASHES
@@ -4478,6 +5015,9 @@ def exit_criteria(report: dict[str, Any]) -> dict[str, Any]:
         "idle_kills": idle_kills,
         "target_injected_crashes": TARGET_INJECTED_CRASHES,
         "target_met": target_met,
+        "runtime": runtime,
+        "containers_readopted": CRITERION_READOPTED not in not_covered,
+        "no_leaked_netns_ip_mount": CRITERION_NO_LEAKS not in not_covered,
         "not_covered_here": not_covered,
     }
 
@@ -4497,8 +5037,10 @@ def compute_run_outcome(report: dict[str, Any], code: int) -> tuple[str, bool, l
         gaps.append("kill-cycles-below-target")
     if ec.get("no_acknowledged_write_lost") is not True:
         gaps.append("durability-readback-unverified")
-    if "--fake-runtime" in (report.get("server_argv_template") or []) or ec.get("not_covered_here"):
+    if "--fake-runtime" in (report.get("server_argv_template") or []) or ec.get("runtime") != RUNTIME_REAL:
         gaps.append("fake-runtime-uncovered-criteria")
+    elif ec.get("not_covered_here"):
+        gaps.append("runtime-criteria-unverified")
     if gaps:
         return "prep-pass", False, gaps
     return "PASS", True, []
@@ -4757,17 +5299,25 @@ def run(
         report["binary"] = {"path": str(binary), "sha256": file_sha256(binary)}
         report["config"] = {
             k: (redact_argv(list(getattr(args, k))) if k == "server_arg" else getattr(args, k))
-            for k in ("scenarios", "kill_cycles", "writers_per_kind", "keys_per_writer", "min_acks_per_cycle", "sequential_writes", "midfile_target", "seed", "server_arg")
+            for k in ("scenarios", "kill_cycles", "writers_per_kind", "keys_per_writer", "min_acks_per_cycle", "sequential_writes", "midfile_target", "seed", "server_arg", "runtime")
         }
         pinned_run_dir = create_pinned_run_dir(work_dir, prefix=RUN_DIR_PREFIX)
         run_dir = pinned_run_dir.path
         ctx = Ctx(args, binary, run_dir, pinned_run_dir, servers, report, secret_values=secret_values)
         report["server_argv_template"] = redact_argv(
-            build_server_argv(binary, pathlib.Path("<data-dir>"), 0, list(args.server_arg))
+            build_server_argv(binary, pathlib.Path("<data-dir>"), 0, list(args.server_arg), args.runtime)
         )
         for name in args.scenarios:
             log(f"scenario {name}: start")
-            res = SCENARIO_FUNCS[name](ctx)
+            ctx.partial = {}
+            try:
+                res = SCENARIO_FUNCS[name](ctx)
+            except (DurabilityViolation, RuntimeViolation) as e:
+                # Fail fast: record the aborted scenario with its FIRST violation, then stop the run.
+                report["scenarios"][name] = {**ctx.partial, **e.partial_result()}
+                report["first_violation"] = e.violation
+                log(f"scenario {name}: FAIL (aborted on first gate violation)")
+                raise
             report["scenarios"][name] = res
             log(f"scenario {name}: {'PASS' if res['passed'] else 'FAIL'}")
         report["passed"] = all(r["passed"] for r in report["scenarios"].values())
@@ -4807,9 +5357,18 @@ def run(
                 observers = sorted(set(processes_holding(run_dir)) - set(surviving_owned))
                 if observers:
                     report.setdefault("cleanup", {})["observer_pids"] = observers
-                if args.keep_run_dir:
+                # Never delete the acked-write ledger / run dir of a failed, refused or
+                # interrupted run: post-mortem must be able to re-verify every acked write.
+                failed_run = code != EXIT_PASS or bool(report.get("error")) or bool(deferred_signals)
+                if args.keep_run_dir or failed_run:
                     pinned_run_dir.close()
                     report["run_dir"] = str(run_dir)
+                    report["ledgers"] = [str(led.path) for led in (ctx.ledgers if ctx is not None else ()) if led.path is not None]
+                    if failed_run:
+                        report["run_dir_preserved"] = "failure"
+                        log(f"run FAILED: preserved run dir {run_dir} for post-mortem")
+                        for lp in report["ledgers"]:
+                            log(f"run FAILED: preserved acked-write ledger {lp}")
                 else:
                     try:
                         remove_pinned_tree(pinned_run_dir)
@@ -4834,7 +5393,10 @@ def main(argv: list[str] | None = None) -> int:
     # R4 P1-1: the CLI keeps absorbing SIGTERM/SIGINT after the verdict is committed,
     # so the process exit status always matches the report on disk.
     code, report = run(argv, restore_signal_handlers=False)
-    summary = {k: report.get(k) for k in ("node", "passed", "outcome", "status", "counts_for_gate", "gate_gaps", "error", "exit_criteria")}
+    summary = {
+        k: report.get(k)
+        for k in ("node", "passed", "outcome", "status", "counts_for_gate", "gate_gaps", "error", "exit_criteria", "first_violation", "run_dir", "ledgers")
+    }
     summary["scenarios"] = {k: v.get("passed") for k, v in report["scenarios"].items()}
     print(json.dumps(summary, sort_keys=True))
     return code

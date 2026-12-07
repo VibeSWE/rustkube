@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -94,14 +95,23 @@ class FakeEnv:
         shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_SERVER}" "$@"\n')
         shim.chmod(0o755)
 
-    def run(self, extra: list[str], faults: dict[str, Any] | None = None, fs: str = "ext4") -> tuple[int, dict[str, Any]]:
+    def run(
+        self,
+        extra: list[str],
+        faults: dict[str, Any] | None = None,
+        fs: str = "ext4",
+        stderr: Any = None,
+        runtime_dir: pathlib.Path | None = None,
+    ) -> tuple[int, dict[str, Any]]:
         env = {
             "FAKE_RK_FAULTS": json.dumps(faults or {}),
             "FAKE_RK_ARGV_LOG": str(self.argv_log),
             "CRASH_POWERLOSS_HARNESS": str(HARNESS_PATH),
         }
+        if runtime_dir is not None:
+            env["FAKE_RK_RUNTIME_DIR"] = str(runtime_dir)
         argv = ["--bin-dir", str(self.bin_dir), "--work-dir", str(self.work_dir), "--report-out", str(self.report), *FAST, *extra]
-        with open(os.devnull, "w") as devnull, mock.patch.dict(os.environ, env), contextlib.redirect_stderr(devnull):
+        with open(os.devnull, "w") as devnull, mock.patch.dict(os.environ, env), contextlib.redirect_stderr(stderr or devnull):
             return h.run(argv, fs_type_of=lambda _p: fs)
 
     def argvs(self) -> list[list[str]]:
@@ -625,6 +635,12 @@ class TestVerdicts(unittest.TestCase):
         self.assertTrue(any("idle" in e for e in idle_errs), idle_errs)
 
     def test_scoped_run_outcome_vs_full_gate_pass_and_strict_durability(self) -> None:
+        def full_runtime_checks(n: int) -> dict[str, Any]:
+            return {
+                "runtime": "real", "readoption_checks": n, "readoption_verified": True,
+                "leak_checks": n, "leaks": [], "leak_checks_verified": True, "teardown_leak_free": True,
+            }
+
         """P1-1 & P1-2: prep-pass vs PASS/counts_for_gate, and strict no_acknowledged_write_lost."""
         def make_rep(
             *,
@@ -634,10 +650,16 @@ class TestVerdicts(unittest.TestCase):
             fake_runtime: bool = False,
             kill_dur_viol: int = 0,
             midfile_refused: bool = True,
+            runtime_checks: dict[str, Any] | None = None,
         ) -> dict[str, Any]:
             sc: dict[str, Any] = {}
+            if runtime_checks is None:
+                runtime_checks = (
+                    {"runtime": "fake"} if fake_runtime else full_runtime_checks(kill_cycles)
+                )
             if "kill" in scenarios:
                 sc["kill"] = {
+                    "runtime_checks": runtime_checks,
                     "passed": kill_dur_viol == 0,
                     "kill_cycles": kill_cycles,
                     "kills_under_write_load": kills_under_load,
@@ -674,8 +696,10 @@ class TestVerdicts(unittest.TestCase):
             rep["exit_criteria"] = h.exit_criteria(rep)
             return rep
 
-        # Full gate run satisfies every criterion -> PASS + counts_for_gate=True
+        # Full gate run satisfies every criterion (incl. real-runtime evidence) -> PASS + counts_for_gate=True
         full = make_rep()
+        self.assertEqual(full["exit_criteria"]["not_covered_here"], [])
+        self.assertEqual(full["exit_criteria"]["runtime"], "real")
         self.assertTrue(full["exit_criteria"]["no_acknowledged_write_lost"])
         self.assertEqual(h.compute_run_outcome(full, h.EXIT_PASS), ("PASS", True, []))
         # < 1000 kill cycles -> prep-pass, counts_for_gate=False
@@ -2341,7 +2365,13 @@ def diag(rep: dict[str, Any]) -> str:
 class TestEndToEndFake(unittest.TestCase):
     def assertClean(self, env: FakeEnv) -> None:
         self.assertEqual(env.leftovers(), [], "no child process may outlive the harness")
-        self.assertEqual(list(env.work_dir.iterdir()), [], "run dir must be removed")
+        left = list(env.work_dir.iterdir())
+        if not left:
+            return
+        # A FAILED run keeps exactly its own run dir (ledger + logs) for post-mortem; a passing run never does.
+        disk = json.loads(env.report.read_text()) if env.report.exists() else {}
+        self.assertNotIn(disk.get("outcome"), ("PASS", "prep-pass"), f"passing run left {left}")
+        self.assertEqual(left, [pathlib.Path(disk.get("run_dir", "<none>"))], "only the failed run's preserved run dir may remain")
 
     def test_all_scenarios_pass(self) -> None:
         with fake_env() as env:
@@ -2413,7 +2443,11 @@ class TestEndToEndFake(unittest.TestCase):
         with fake_env() as env:
             code, rep = env.run(["--scenarios", "kill"], {"rv_regress": True})
             self.assertEqual(code, h.EXIT_FAIL, diag(rep))
-            self.assertTrue(any("list RV regressed" in f for f in scen(rep, "kill")["failures"]))
+            # Fail fast: whichever regression is seen FIRST (a recovered key's RV, or the list RV) aborts the run.
+            self.assertIn(rep["first_violation"]["verdict"], (h.VERDICT_RV_REGRESSION, "list-rv-regression"))
+            self.assertTrue(any(
+                "list RV regressed" in f or f" {h.VERDICT_RV_REGRESSION} " in f for f in scen(rep, "kill")["failures"]
+            ))
             self.assertClean(env)
 
     def test_corrupted_content_and_uid_fail(self) -> None:
@@ -3292,6 +3326,363 @@ class TestEndToEndFake(unittest.TestCase):
             self.assertEqual(code, h.EXIT_FAIL, diag(rep))
             self.assertIn("SignalInterrupt", rep["error"])
             self.assertClean(env)
+
+# ---------------------------------------------------------------------------
+# Harness defect regressions (fail fast, preserved post-mortem, real gate mode)
+# ---------------------------------------------------------------------------
+
+
+def _ack_ledger(n: int, path: pathlib.Path | None = None) -> tuple[Any, dict[str, dict[str, Any]]]:
+    led = h.OracleLedger(path)
+    server: dict[str, dict[str, Any]] = {}
+    for i in range(n):
+        kind = list(h.KINDS)[i % 4]
+        o = obj_for(kind, f"k{i:02d}", 1, f"uid{i}", 100 + i, seed=i)
+        key = h.object_key(kind, "ns", f"k{i:02d}")
+        server[key] = o
+        m = o["metadata"]
+        led.record_ack(key, h.Ack(kind, "ns", m["name"], m["uid"], int(m["resourceVersion"]), h.content_digest(kind, o), 1, 3))
+    return led, server
+
+
+class TestFailFastVerifyRestart(unittest.TestCase):
+    """Defect 1: `_verify_restart` fails on the FIRST lost/divergent acked write, with exact diagnostics."""
+
+    def _run_verify(self, led: Any, server: dict[str, dict[str, Any]], cycle: int = 7) -> tuple[list[str], Any, str]:
+        reads: list[str] = []
+
+        def fetch(kind: str, ns: str, name: str) -> tuple[int, Any]:
+            key = h.object_key(kind, ns, name)
+            reads.append(key)
+            o = server.get(key)
+            return (200, o) if o else (404, None)
+
+        buf = io.StringIO()
+        failures: list[str] = ["earlier: exit status"]
+        with mock.patch.object(h, "make_fetch", return_value=fetch), mock.patch.object(h, "list_rv", return_value=10**6), \
+                contextlib.redirect_stderr(buf), self.assertRaises(h.DurabilityViolation) as cm:
+            h._verify_restart("kill", object(), led, "ns", cycle, 0, failures)
+        return reads, cm.exception, buf.getvalue()
+
+    def test_first_lost_write_aborts_with_key_cycle_expected_observed(self) -> None:
+        led, server = _ack_ledger(32)
+        keys = sorted(server)
+        first, second = keys[5], keys[20]
+        exp = led.acked[first]
+        del server[first], server[second]
+        reads, e, err = self._run_verify(led, server)
+        # Fail fast: nothing after the first violating key is read.
+        self.assertEqual(reads, keys[:6])
+        v = e.violation
+        self.assertEqual((v["key"], v["verdict"], v["cycle"]), (first, h.VERDICT_LOST, 7))
+        self.assertEqual(v["expected"]["uid"], exp.uid)
+        self.assertEqual(v["expected"]["rv_min"], exp.rv)
+        self.assertEqual(v["expected"]["value_sha256"], exp.digest)
+        self.assertEqual(v["observed"], {"status": 404})
+        for needle in (first, "cycle 7", h.VERDICT_LOST, exp.digest, f"rv_min={exp.rv}", "status=404"):
+            self.assertIn(needle, str(e))
+            self.assertIn(needle, err, "violation must be logged, not swallowed")
+        res = e.partial_result()
+        self.assertEqual((res["passed"], res["lost_acknowledged_writes"], res["durability_violations"]), (False, 1, 1))
+        self.assertEqual(res["failures"][0], "earlier: exit status")
+        self.assertIn(first, res["failures"][-1])
+
+    def test_first_divergent_write_reports_expected_vs_observed_value_and_rv(self) -> None:
+        led, server = _ack_ledger(12)
+        keys = sorted(server)
+        victim = keys[3]
+        kind, _, _ = h.split_key(victim)
+        server[victim]["metadata"]["annotations"][h.PAYLOAD_ANNOTATION] = "tampered"
+        server[victim]["metadata"]["resourceVersion"] = str(led.acked[victim].rv + 5)
+        server[keys[8]]["metadata"]["uid"] = "other"
+        reads, e, err = self._run_verify(led, server, cycle=42)
+        self.assertEqual(reads, keys[:4])
+        v = e.violation
+        self.assertEqual((v["key"], v["verdict"], v["cycle"]), (victim, h.VERDICT_CONTENT, 42))
+        observed_digest = h.content_digest(kind, server[victim])
+        self.assertEqual(v["observed"]["value_sha256"], observed_digest)
+        self.assertEqual(v["observed"]["rv"], led.acked[victim].rv + 5)
+        self.assertNotEqual(v["expected"]["value_sha256"], observed_digest)
+        for needle in (victim, "cycle 42", v["expected"]["value_sha256"], observed_digest):
+            self.assertIn(needle, err)
+
+    def test_list_rv_regression_aborts(self) -> None:
+        led, server = _ack_ledger(4)
+        fetch = lambda k, ns, n: (200, server[h.object_key(k, ns, n)])  # noqa: E731
+        failures: list[str] = []
+        with mock.patch.object(h, "make_fetch", return_value=fetch), mock.patch.object(h, "list_rv", return_value=5), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(h.DurabilityViolation) as cm:
+            h._verify_restart("kill", object(), led, "ns", 3, 99, failures)
+        self.assertEqual(cm.exception.violation["verdict"], "list-rv-regression")
+        self.assertEqual((cm.exception.violation["expected"]["rv_min"], cm.exception.violation["observed"]["rv"]), (99, 5))
+
+    def test_e2e_dropped_write_stops_kill_cycles_immediately(self) -> None:
+        with fake_env() as env:
+            code, rep = env.run(["--scenarios", "kill", "--kill-cycles", "3"], {"drop_key_on_restart": True})
+            self.assertEqual(code, h.EXIT_FAIL, diag(rep))
+            fv = rep["first_violation"]
+            self.assertEqual((fv["verdict"], fv["cycle"]), (h.VERDICT_LOST, 1))
+            self.assertEqual(fv["observed"], {"status": 404})
+            self.assertTrue(fv["expected"]["value_sha256"])
+            k = scen(rep, "kill")
+            self.assertEqual(k["aborted"], "fail-fast-durability-violation")
+            # Start 1 + the first restart only: no further cycle ran past the violation.
+            self.assertEqual(len(env.argvs()), 2)
+            self.assertFalse(rep["exit_criteria"]["no_acknowledged_write_lost"])
+            self.assertGreaterEqual(rep["exit_criteria"]["lost_acknowledged_writes"], 1)
+            self.assertEqual(env.leftovers(), [])
+
+
+class TestFailedRunPreservesLedger(unittest.TestCase):
+    """Defect 2: a failed/interrupted run NEVER deletes the acked-write ledger or the run dir."""
+
+    def test_durability_failure_keeps_run_dir_and_ledger_and_prints_paths(self) -> None:
+        with fake_env() as env:
+            buf = io.StringIO()
+            code, rep = env.run(["--scenarios", "kill"], {"drop_key_on_restart": True}, stderr=buf)
+            self.assertEqual(code, h.EXIT_FAIL, diag(rep))
+            run_dir = pathlib.Path(rep["run_dir"])
+            self.assertTrue(run_dir.is_dir(), "failed run dir must be preserved")
+            self.assertEqual(rep["run_dir_preserved"], "failure")
+            ledger = run_dir / "kill-ledger.jsonl"
+            self.assertEqual(rep["ledgers"], [str(ledger)])
+            # Post-mortem can re-verify every acked write, including the lost one.
+            persisted = h.OracleLedger.load(ledger)
+            self.assertIn(rep["first_violation"]["key"], persisted.acked)
+            self.assertGreater(persisted.total_acks, 0)
+            self.assertIn(f"preserved run dir {run_dir}", buf.getvalue())
+            self.assertIn(f"preserved acked-write ledger {ledger}", buf.getvalue())
+            disk = json.loads(env.report.read_text())
+            self.assertEqual((disk["run_dir"], disk["outcome"]), (str(run_dir), "FAIL"))
+            self.assertEqual(list(env.work_dir.iterdir()), [run_dir])
+            self.assertEqual(env.leftovers(), [])
+
+    def test_mid_run_error_keeps_ledger(self) -> None:
+        """The 2026-12-06 1000-cycle run died with `only 18 acks before timeout` and lost its ledger."""
+        def dies_mid_run(ctx: Any) -> dict[str, Any]:
+            led = ctx.ledger("kill")
+            o = obj_for("ConfigMap", "a", 1, "u1", 10)
+            led.record_ack("ConfigMap/ns/a", h.Ack("ConfigMap", "ns", "a", "u1", 10, h.content_digest("ConfigMap", o), 1, 297))
+            raise h.VerificationError("kill cycle 298: only 18 acks before timeout")
+
+        with fake_env() as env, mock.patch.dict(h.SCENARIO_FUNCS, {"kill": dies_mid_run}):
+            code, rep = env.run(["--scenarios", "kill"])
+            self.assertEqual(code, h.EXIT_FAIL, diag(rep))
+            ledger = pathlib.Path(rep["ledgers"][0])
+            self.assertTrue(ledger.is_file())
+            self.assertEqual(h.OracleLedger.load(ledger).acked["ConfigMap/ns/a"].cycle, 297)
+
+    def test_interrupt_keeps_ledger_and_main_prints_paths(self) -> None:
+        def interrupted(ctx: Any) -> dict[str, Any]:
+            ctx.ledger("kill").record_event("probe")
+            raise h.SignalInterrupt("signal 15")
+
+        with fake_env() as env, mock.patch.dict(h.SCENARIO_FUNCS, {"kill": interrupted}):
+            out = io.StringIO()
+            argv = ["--bin-dir", str(env.bin_dir), "--work-dir", str(env.work_dir), *FAST, "--scenarios", "kill"]
+            with mock.patch.object(h, "filesystem_type", return_value="ext4"), \
+                    mock.patch.object(h, "run", lambda a, restore_signal_handlers=True: h_run(a, fs_type_of=lambda _p: "ext4", restore_signal_handlers=True)), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = h.main(argv)
+            self.assertEqual(code, h.EXIT_FAIL)
+            summary = json.loads(out.getvalue().strip().splitlines()[-1])
+            self.assertTrue(pathlib.Path(summary["run_dir"]).is_dir())
+            self.assertTrue(all(pathlib.Path(x).is_file() for x in summary["ledgers"]))
+            self.assertEqual(len(summary["ledgers"]), 1)
+
+    def test_passing_run_still_removes_run_dir(self) -> None:
+        with fake_env() as env:
+            code, rep = env.run(["--scenarios", "torn-tail"])
+            self.assertEqual(code, h.EXIT_PASS, diag(rep))
+            self.assertNotIn("run_dir", rep)
+            self.assertEqual(list(env.work_dir.iterdir()), [])
+
+
+h_run = h.run
+
+
+def real_runtime_checks(n: int, **over: Any) -> dict[str, Any]:
+    rc = {
+        "runtime": "real", "readoption_checks": n, "readoption_verified": True,
+        "leak_checks": n, "leaks": [], "leak_checks_verified": True, "teardown_leak_free": True,
+    }
+    rc.update(over)
+    return rc
+
+
+def gate_report(argv_tpl: list[str], runtime_checks: dict[str, Any] | None, n: int = 1000) -> dict[str, Any]:
+    ok = {"passed": True, "lost_acknowledged_writes": 0, "durability_violations": 0, "recovery_verified": True, "readback_status": "verified"}
+    kill = {**ok, "kill_cycles": n, "kills_under_write_load": n, "idle_kills": 0}
+    if runtime_checks is not None:
+        kill["runtime_checks"] = runtime_checks
+    sc = {"kill": kill, "watch": {"passed": True}, "torn-tail": dict(ok), "midfile": dict(ok)}
+    rep: dict[str, Any] = {"passed": True, "scenarios": sc, "server_argv_template": argv_tpl}
+    rep["exit_criteria"] = h.exit_criteria(rep)
+    return rep
+
+
+class TestRealRuntimeGateMode(unittest.TestCase):
+    """Defect 3: `--runtime real` can earn counts_for_gate=True, but ONLY on verified runtime evidence."""
+
+    REAL_ARGV = ["server", "--single-node", "--wal-fdatasync", "--no-proxy"]
+
+    def test_server_argv_runtime_modes(self) -> None:
+        b, d = pathlib.Path("/b/rustkube-server-single"), pathlib.Path("/d")
+        self.assertIn("--fake-runtime", h.build_server_argv(b, d, 1, []))
+        real = h.build_server_argv(b, d, 1, ["--runtime-socket=/run/rustkube/rt.sock"], "real")
+        self.assertNotIn("--fake-runtime", real)
+        self.assertIn("--wal-fdatasync", real)
+        for bad in ("--spawn-runtime", "--fake-runtime"):
+            with self.assertRaises(h.SafetyError):
+                h.build_server_argv(b, d, 1, [bad], "real")
+        with self.assertRaises(h.SafetyError):
+            h.build_server_argv(b, d, 1, ["--fake-runtime"], "fake")
+        with self.assertRaises(h.SafetyError):
+            h.build_server_argv(b, d, 1, [], "bogus")
+        a = h.build_parser().parse_args(["--bin-dir", "/b", "--work-dir", "/w", "--runtime", "real"])
+        self.assertEqual(a.runtime, "real")
+        self.assertEqual(h.build_parser().parse_args(["--bin-dir", "/b", "--work-dir", "/w"]).runtime, "fake")
+
+    def test_counts_for_gate_only_with_complete_real_runtime_evidence(self) -> None:
+        full = gate_report(self.REAL_ARGV, real_runtime_checks(1000))
+        self.assertEqual(full["exit_criteria"]["not_covered_here"], [])
+        self.assertTrue(full["exit_criteria"]["containers_readopted"])
+        self.assertTrue(full["exit_criteria"]["no_leaked_netns_ip_mount"])
+        self.assertEqual(h.compute_run_outcome(full, h.EXIT_PASS), ("PASS", True, []))
+        # Dropping --fake-runtime alone (no sentinel evidence) is NOT a gate pass.
+        bare = gate_report(self.REAL_ARGV, None)
+        self.assertEqual(h.compute_run_outcome(bare, h.EXIT_PASS)[:2], ("prep-pass", False))
+        self.assertEqual(sorted(bare["exit_criteria"]["not_covered_here"]), sorted(h.RUNTIME_CRITERIA))
+        # Evidence recorded by a fake-runtime kill scenario never counts, whatever its counters say.
+        fake_ev = gate_report(self.REAL_ARGV, real_runtime_checks(1000, runtime="fake"))
+        self.assertEqual(fake_ev["exit_criteria"]["runtime"], "fake")
+        self.assertIn("fake-runtime-uncovered-criteria", h.compute_run_outcome(fake_ev, h.EXIT_PASS)[2])
+        # Forged "real" evidence on a --fake-runtime argv never counts.
+        forged = gate_report(self.REAL_ARGV + ["--fake-runtime"], real_runtime_checks(1000))
+        self.assertIn("fake-runtime-uncovered-criteria", h.compute_run_outcome(forged, h.EXIT_PASS)[2])
+        partial = {
+            "readoption_checks": (real_runtime_checks(1000, readoption_checks=999), h.CRITERION_READOPTED),
+            "readoption_verified": (real_runtime_checks(1000, readoption_verified=False), h.CRITERION_READOPTED),
+            "leak_checks": (real_runtime_checks(1000, leak_checks=10), h.CRITERION_NO_LEAKS),
+            "leaks": (real_runtime_checks(1000, leaks=["entry:/run/netns/x"]), h.CRITERION_NO_LEAKS),
+            "teardown": (real_runtime_checks(1000, teardown_leak_free=False), h.CRITERION_NO_LEAKS),
+            "leak_verified": (real_runtime_checks(1000, leak_checks_verified=False), h.CRITERION_NO_LEAKS),
+        }
+        for name, (rc, crit) in partial.items():
+            rep = gate_report(self.REAL_ARGV, rc)
+            out, gate, gaps = h.compute_run_outcome(rep, h.EXIT_PASS)
+            self.assertEqual((out, gate), ("prep-pass", False), name)
+            self.assertIn("runtime-criteria-unverified", gaps, name)
+            self.assertEqual(rep["exit_criteria"]["not_covered_here"], [crit], name)
+
+    def test_sentinel_identity_and_readoption_mismatch(self) -> None:
+        pod = {
+            "metadata": {"uid": "u"},
+            "status": {
+                "phase": "Running", "podIP": "10.1.0.5", "conditions": [{"type": "Ready", "status": "True"}],
+                "containerStatuses": [{"name": "s", "containerID": "rk://a", "restartCount": 0, "ready": True,
+                                       "state": {"running": {"startedAt": "t0"}}}],
+            },
+        }
+        ident, why = h.sentinel_identity(pod)
+        self.assertEqual(why, "")
+        self.assertIsNone(h.readoption_mismatch(ident, pod))
+        for path, val in ((("containerID",), "rk://b"), (("restartCount",), 1), (("state", "running", "startedAt"), "t1")):
+            p2 = json.loads(json.dumps(pod))
+            tgt = p2["status"]["containerStatuses"][0]
+            for k in path[:-1]:
+                tgt = tgt[k]
+            tgt[path[-1]] = val
+            self.assertIsNotNone(h.readoption_mismatch(ident, p2), path)
+        p3 = json.loads(json.dumps(pod))
+        p3["status"]["podIP"] = "10.1.0.6"
+        self.assertIn("podIP", h.readoption_mismatch(ident, p3) or "")
+        self.assertIsNotNone(h.readoption_mismatch(ident, None))
+        p4 = json.loads(json.dumps(pod))
+        p4["status"]["conditions"][0]["status"] = "False"
+        self.assertIsNone(h.sentinel_identity(p4)[0])
+
+    def test_resource_snapshot_and_leaks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "netns").mkdir()
+            (root / "ipam" / "net1").mkdir(parents=True)
+            mi = f"10 1 0:10 / / rw - ext4 /dev/root rw\n11 10 0:4 / {root}/netns/ns-a rw - nsfs nsfs rw\n".encode()
+            base = h.snapshot_runtime_resources([root / "netns", root / "ipam"], mountinfo=mi)
+            self.assertIn(f"nsfs:{root}/netns/ns-a", base["mounts"])
+            (root / "netns" / "ns-b").write_text("")
+            (root / "ipam" / "net1" / "10.1.0.9").write_text("")
+            mi2 = mi + f"12 10 0:4 / {root}/netns/ns-b rw - nsfs nsfs rw\n".encode()
+            cur = h.snapshot_runtime_resources([root / "netns", root / "ipam"], mountinfo=mi2)
+            leaks = h.resource_leaks(base, cur)
+            self.assertIn(f"entry:{os.path.realpath(root)}/netns/ns-b", leaks)
+            self.assertIn(f"entry:{os.path.realpath(root)}/ipam/net1/10.1.0.9", leaks)
+            self.assertIn(f"mount:nsfs:{root}/netns/ns-b", leaks)
+            self.assertEqual(h.resource_leaks(cur, base), [])
+
+    def _real_run(self, env: FakeEnv, faults: dict[str, Any] | None = None, scenarios: str | None = None) -> tuple[int, dict[str, Any], pathlib.Path]:
+        rt = env.root / "hostrt"
+        (rt / "ipam").mkdir(parents=True, exist_ok=True)  # the IPAM network dir predates the sentinel
+        extra = ["--runtime", "real", "--leak-path", str(rt), "--sentinel-settle", "0.1", "--sentinel-final-settle", "0.2",
+                 "--sentinel-ready-timeout", "15"]
+        if scenarios:
+            extra += ["--scenarios", scenarios]
+        code, rep = env.run(extra, faults, runtime_dir=rt)
+        return code, rep, rt
+
+    def test_e2e_real_runtime_counts_for_gate(self) -> None:
+        with fake_env() as env, mock.patch.object(h, "TARGET_INJECTED_CRASHES", 1):
+            code, rep, rt = self._real_run(env)
+            self.assertEqual(code, h.EXIT_PASS, diag(rep))
+            self.assertEqual((rep["outcome"], rep["counts_for_gate"], rep["gate_gaps"]), ("PASS", True, []), diag(rep))
+            rc = scen(rep, "kill")["runtime_checks"]
+            n = scen(rep, "kill")["kill_cycles"]
+            self.assertEqual((rc["runtime"], rc["readoption_checks"], rc["leak_checks"]), ("real", n, n))
+            self.assertTrue(rc["readoption_verified"] and rc["leak_checks_verified"] and rc["teardown_leak_free"])
+            self.assertEqual(rep["exit_criteria"]["not_covered_here"], [])
+            self.assertTrue(env.argvs())
+            self.assertTrue(all("--fake-runtime" not in a for a in env.argvs()))
+            self.assertEqual(sorted(x.name for x in rt.iterdir()), ["ipam"])  # sentinel netns + IP released
+            self.assertEqual(list((rt / "ipam").iterdir()), [])
+            disk = json.loads(env.report.read_text())
+            self.assertEqual((disk["outcome"], disk["counts_for_gate"]), ("PASS", True))
+            self.assertClean(env)
+        # The same run on the fake runtime never counts for the gate.
+        with fake_env() as env, mock.patch.object(h, "TARGET_INJECTED_CRASHES", 1):
+            code, rep = env.run([])
+            self.assertEqual(code, h.EXIT_PASS, diag(rep))
+            self.assertEqual((rep["outcome"], rep["counts_for_gate"]), ("prep-pass", False))
+            self.assertIn("fake-runtime-uncovered-criteria", rep["gate_gaps"])
+
+    def assertClean(self, env: FakeEnv) -> None:
+        TestEndToEndFake.assertClean(self, env)  # type: ignore[arg-type]
+
+    def test_e2e_container_restarted_instead_of_readopted_fails_fast(self) -> None:
+        with fake_env() as env:
+            code, rep, _ = self._real_run(env, {"readopt_restart": True}, "kill")
+            self.assertEqual(code, h.EXIT_FAIL, diag(rep))
+            fv = rep["first_violation"]
+            self.assertEqual((fv["verdict"], fv["cycle"]), ("container-not-readopted", 1))
+            self.assertIn("containerID", fv["observed"])
+            self.assertFalse(rep["counts_for_gate"])
+            self.assertFalse(rep["exit_criteria"]["containers_readopted"])
+            self.assertEqual(len(env.argvs()), 2)
+            self.assertTrue(pathlib.Path(rep["run_dir"]).is_dir())
+            self.assertClean(env)
+
+    def test_e2e_leaked_netns_fails_fast(self) -> None:
+        for fault, cycle_of in (("leak_netns_on_restart", lambda n: 1), ("teardown_leak", lambda n: n)):
+            with fake_env() as env:
+                code, rep, rt = self._real_run(env, {fault: True}, "kill")
+                self.assertEqual(code, h.EXIT_FAIL, (fault, diag(rep)))
+                fv = rep["first_violation"]
+                self.assertEqual(fv["verdict"], "leaked-resource", fault)
+                self.assertEqual(fv["cycle"], cycle_of(2), fault)
+                self.assertTrue(any(str(os.path.realpath(rt)) in x for x in fv["observed"]), (fault, fv))
+                self.assertFalse(rep["exit_criteria"]["no_leaked_netns_ip_mount"], fault)
+                self.assertFalse(rep["counts_for_gate"], fault)
+                self.assertClean(env)
+
 
 class TestRunSh(unittest.TestCase):
     def test_syntax(self) -> None:

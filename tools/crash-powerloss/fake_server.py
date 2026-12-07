@@ -31,6 +31,14 @@ Fault knobs (JSON object in env `FAKE_RK_FAULTS`, all default off):
   spawn_orphan        leave a setsid child holding the WAL flock (first start only)
   no_controller       disable the Deployment rv-bumping "controller"
   log_secret_echo     emit sensitive argv/Bearer lines to stderr to verify redaction
+  readopt_restart     (no --fake-runtime) on the 2nd start, "restart" the sentinel pod's container
+                      (new containerID, restartCount+1) instead of re-adopting it
+  leak_netns_on_restart  (no --fake-runtime) on the 2nd start, leave an extra netns entry behind
+  teardown_leak       (no --fake-runtime) pod DELETE leaves its netns + IPAM entries behind
+Without `--fake-runtime` the fake models a REAL external pod runtime: Pods persist in
+<data-dir>/fake-pods.json across SIGKILL (re-adopted with identical containerID /
+restartCount / startedAt / podIP) and each pod owns `netns-<uid>` and `ipam/<ip>` entries
+under env `FAKE_RK_RUNTIME_DIR` (a host dir that outlives the server), removed on DELETE.
 Env `FAKE_RK_ARGV_LOG`: append each start's argv as one JSON line.
 Env `FAKE_RK_COMMIT_LATENCY_MS` (default 50): delay between persisting an object write
 and acknowledging it (models fdatasync latency), so a SIGKILL can land while a write
@@ -82,6 +90,49 @@ RESOURCE_KIND = {res: kind for kind, (_p, res, _v) in h.KINDS.items()}
 PATH_RE = re.compile(
     r"^(?P<prefix>/api/v1|/apis/[a-z0-9.]+/v1)/namespaces/(?P<ns>[a-z0-9-]+)/(?P<res>[a-z]+)(?:/(?P<name>[a-z0-9.-]+))?$"
 )
+
+
+POD_RE = re.compile(r"^/api/v1/namespaces/(?P<ns>[a-z0-9-]+)/pods(?:/(?P<name>[a-z0-9.-]+))?$")
+PODS: dict[str, dict[str, Any]] = {}
+PODS_LOCK = threading.Lock()
+PODS_FILE: pathlib.Path | None = None
+RUNTIME_DIR = pathlib.Path(os.environ["FAKE_RK_RUNTIME_DIR"]) if os.environ.get("FAKE_RK_RUNTIME_DIR") else None
+REAL_RUNTIME = False
+
+
+def save_pods() -> None:
+    if PODS_FILE is None:
+        return
+    tmp = PODS_FILE.with_name(PODS_FILE.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(PODS, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, PODS_FILE)
+
+
+def runtime_entries(pod: dict[str, Any]) -> list[pathlib.Path]:
+    if RUNTIME_DIR is None:
+        return []
+    return [RUNTIME_DIR / f"netns-{pod['metadata']['uid']}", RUNTIME_DIR / "ipam" / pod["status"]["podIP"]]
+
+
+def load_pods(data_dir: pathlib.Path, start_num: int) -> None:
+    global PODS_FILE
+    PODS_FILE = data_dir / "fake-pods.json"
+    if PODS_FILE.is_file():
+        PODS.update(json.loads(PODS_FILE.read_text()))
+    if not REAL_RUNTIME or start_num != 2:
+        return
+    if FAULTS.get("readopt_restart"):
+        for pod in PODS.values():
+            for c in pod["status"]["containerStatuses"]:
+                c["containerID"] = f"rk://{uuid.uuid4().hex}"
+                c["restartCount"] += 1
+                c["state"]["running"]["startedAt"] = "2026-01-01T00:00:09Z"
+        save_pods()
+    if FAULTS.get("leak_netns_on_restart") and RUNTIME_DIR is not None:
+        (RUNTIME_DIR / "netns-leaked-by-restart").write_text("x")
 
 
 def commit_latency() -> None:
@@ -368,7 +419,63 @@ class Handler(http.server.BaseHTTPRequestHandler):
         res, ns, name = m.group("res"), m.group("ns"), m.group("name")
         return res, ns, name, f"{res}/{ns}", parse_qs(u.query)
 
+    def _pod_request(self, method: str) -> bool:
+        m = POD_RE.match(urlsplit(self.path).path)
+        if m is None:
+            return False
+        ns, name = m.group("ns"), m.group("name")
+        if method == "POST" and not name:
+            body = self._body()
+            name = body["metadata"]["name"]
+            key = f"{ns}/{name}"
+            with PODS_LOCK:
+                if key in PODS:
+                    self._status(409, "AlreadyExists")
+                    return True
+                n = len(PODS) + 5
+                body["metadata"].update(namespace=ns, uid=str(uuid.uuid4()), resourceVersion="1")
+                body["status"] = {
+                    "phase": "Running",
+                    "podIP": f"10.88.0.{n}",
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "containerStatuses": [
+                        {"name": c["name"], "containerID": f"rk://{uuid.uuid4().hex}", "restartCount": 0, "ready": True,
+                         "state": {"running": {"startedAt": "2026-01-01T00:00:01Z"}}}
+                        for c in body["spec"]["containers"]
+                    ],
+                }
+                PODS[key] = body
+                save_pods()
+                if REAL_RUNTIME:
+                    for e in runtime_entries(body):
+                        e.parent.mkdir(parents=True, exist_ok=True)
+                        e.write_text("x")
+            self._send(201, body)
+            return True
+        key = f"{ns}/{name}"
+        if method == "GET" and name:
+            with PODS_LOCK:
+                pod = PODS.get(key)
+            self._send(200, pod) if pod else self._status(404, "NotFound")
+            return True
+        if method == "DELETE" and name:
+            with PODS_LOCK:
+                pod = PODS.pop(key, None)
+                if pod is None:
+                    self._status(404, "NotFound")
+                    return True
+                save_pods()
+                if REAL_RUNTIME and not FAULTS.get("teardown_leak"):
+                    for e in runtime_entries(pod):
+                        e.unlink(missing_ok=True)
+            self._send(200, pod)
+            return True
+        self._status(405, "MethodNotAllowed")
+        return True
+
     def do_GET(self) -> None:  # noqa: N802
+        if self._pod_request("GET"):
+            return
         path = urlsplit(self.path).path
         if path == "/readyz":
             return self._send(200, b"ok")
@@ -427,6 +534,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
 
     def do_POST(self) -> None:  # noqa: N802
+        if self._pod_request("POST"):
+            return
         body = self._body()
         if urlsplit(self.path).path == "/api/v1/namespaces":
             name = body["metadata"]["name"]
@@ -485,6 +594,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(200, obj)
 
     def do_DELETE(self) -> None:  # noqa: N802
+        if self._pod_request("DELETE"):
+            return
         r = self._route()
         if r is None or not r[2]:
             return self._status(405, "MethodNotAllowed")
@@ -499,7 +610,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    global STORE, START_RV, START_NUM
+    global STORE, START_RV, START_NUM, REAL_RUNTIME
     argv = sys.argv[1:]
     if argv[:1] in (["--version"], ["-V"]):
         print("rustkube-server-single fake")
@@ -530,6 +641,8 @@ def main() -> None:
             pass_fds=(lock_fd,), start_new_session=True, cwd=wal_dir,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+    REAL_RUNTIME = "--fake-runtime" not in opts["flags"]
+    load_pods(data_dir, START_NUM)
     STORE = Store(wal_dir, opts["seg_mib"] << 20)
     STORE.recover(START_NUM)
     START_RV = STORE.rv
