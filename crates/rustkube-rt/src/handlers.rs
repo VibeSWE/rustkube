@@ -908,8 +908,14 @@ impl Rt {
                         }
                     }
                 }
-                let ready =
-                    !s.stopped && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid));
+                // Astra R6 P1-1: under `full` every sandbox needs its
+                // RETAINED directory (its namespace pins); without it the
+                // sandbox is `NotReady`, shared-PID or not.
+                let retained = self.cfg.isolation != Isolation::Full
+                    || self.retained_sandbox_path(&s.spec.pod_uid).is_some();
+                let ready = !s.stopped
+                    && retained
+                    && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid));
                 SandboxStatus {
                     spec,
                     state: if ready {
@@ -2229,6 +2235,38 @@ mod tests {
             .unwrap();
         rt.append(EventKind::SandboxCreated(Box::new(spec(&plain, false))))
             .unwrap();
+        // Astra R6 P1-1: a full-isolation sandbox (neither shared-PID nor
+        // user-namespaced) whose directory is not retained is `NotReady`,
+        // and its containers are refused at start — never launched without
+        // `--sandbox` into the host network / IPC namespaces.
+        let ready_of = |rt: &Rt, p: &PodUid| {
+            rt.sandbox_statuses()
+                .iter()
+                .find(|s| &s.spec.pod_uid == p)
+                .map(|s| s.state)
+                .unwrap()
+        };
+        assert_eq!(ready_of(&rt, &plain), SandboxState::NotReady);
+        let early = ContainerId::new("early").unwrap();
+        rt.create_container(ContainerSpec {
+            id: Some(early),
+            pod_uid: Some(plain.clone()),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        })
+        .unwrap();
+        let (code, msg) = rt.start_container(early).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(msg.contains("sandbox directory"), "{msg}");
+        let plain_dir = rt.sandbox_path(&plain).unwrap();
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        let fd = rustix::fs::open(
+            &plain_dir,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        rt.sandbox_dirs.insert(plain.clone(), fd);
         let st = rt.sandbox_statuses();
         let state = |p: &PodUid| {
             st.iter()
@@ -2504,6 +2542,64 @@ mod tests {
         std::fs::remove_file(legacy.join("cgroup.events")).unwrap();
         rt.remove_container(&id2).unwrap();
         assert!(!rt.leaf_cleanup_parked(&id2) && !legacy.exists());
+        drop(rt);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Astra R6 P1-2: an anchor-adopted container (excluded from the
+    /// slot-less sweep) with an EMPTY `ctr-<id>` and a POPULATED pre-R2
+    /// `<id>` leaf retains both; its exit cleanup stays pending — gating
+    /// `StopContainer` and the pod's running view — until the legacy leaf is
+    /// empty too.
+    #[test]
+    fn adopted_container_drains_both_candidate_leaves() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("altadopt");
+        let pod = PodUid::new("ap").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        })))
+        .unwrap();
+        let id = ContainerId::new("ac").unwrap();
+        rt.create_container(ContainerSpec {
+            id: Some(id),
+            pod_uid: Some(pod.clone()),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        })
+        .unwrap();
+        let cur = ids::container_leaf(&rt.cfg.cgroup_parent, &pod, &id).unwrap();
+        let legacy = ids::legacy_container_leaf(&rt.cfg.cgroup_parent, &pod, &id).unwrap();
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        std::fs::write(legacy.join("cgroup.kill"), "").unwrap();
+        let (p, _pw) = rustix::pipe::pipe().unwrap();
+        let (o, _ow) = rustix::pipe::pipe().unwrap();
+        let (e, _ew) = rustix::pipe::pipe().unwrap();
+        let i = rt
+            .adopt(id, 4242, [p, o, e], None, None, false, true)
+            .unwrap();
+        let live = rt.live(&id).unwrap();
+        assert_eq!(live.leaf.as_deref(), Some(cur.as_path()));
+        assert_eq!(live.alt_leaf.as_deref(), Some(legacy.as_path()));
+        rt.mark_exit_done(i);
+        assert!(
+            rt.live(&id).unwrap().leaf_cleanup_pending,
+            "the populated legacy leaf keeps the exit cleanup pending"
+        );
+        assert!(rt.pod_has_running(&pod));
+        std::fs::write(legacy.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        rt.retry_leaf_cleanup(i);
+        assert!(!rt.live(&id).unwrap().leaf_cleanup_pending);
+        assert!(!rt.pod_has_running(&pod));
         drop(rt);
         drop(std::fs::remove_dir_all(&dir));
     }

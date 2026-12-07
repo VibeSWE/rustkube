@@ -136,6 +136,12 @@ pub struct Live {
     /// A failed `ContainerExited` append was already reported (no log spam on retry).
     pub(crate) exit_append_failed: bool,
     pub(crate) leaf: Option<PathBuf>,
+    /// Astra R6 P1-2: the OTHER candidate leaf of the container (`ctr-<id>`
+    /// vs pre-R2 `<id>`, [`Rt::other_leaf_candidate`]) when it exists or
+    /// cannot be inspected: drained together with [`Self::leaf`] on exit (it
+    /// keeps [`Self::leaf_cleanup_pending`] set while populated) and removed
+    /// (or parked in [`Rt::busy_leaf_alts`]) at finalization.
+    pub(crate) alt_leaf: Option<PathBuf>,
     /// Astra R2 P1-7: the exit is journaled (`Phase::Done`) but this
     /// container's own leaf is not provably empty yet (`cgroup.kill`
     /// failed, or killed workers are still exiting). Retried every tick
@@ -463,6 +469,12 @@ impl Rt {
             None => (None, 0),
         };
         let leaf = pod.as_ref().and_then(|p| self.existing_leaf_for(p, &id));
+        let alt_leaf = pod
+            .as_ref()
+            .and_then(|p| self.other_leaf_candidate(p, &id, leaf.as_deref()));
+        if let Some(a) = &alt_leaf {
+            emit!("RK rt adopt_alt_leaf id={id} path={}", a.display());
+        }
         let i = match self.slots.iter().position(Option::is_none) {
             Some(i) => i,
             None => {
@@ -513,6 +525,7 @@ impl Rt {
                 log_persist_retry_at: None,
                 exit_append_failed: false,
                 leaf,
+                alt_leaf,
                 leaf_cleanup_pending: false,
                 stop_deadline: None,
                 recovered,
@@ -582,6 +595,8 @@ impl Rt {
             l.phase = Phase::Done;
             l.stdin = None;
             let (leftovers, pending) = kill_leaf_leftovers(l.leaf.as_deref());
+            let (_, alt_pending) = kill_leaf_leftovers(l.alt_leaf.as_deref());
+            let pending = pending || alt_pending;
             l.leaf_cleanup_pending = pending;
             if leftovers != "none" {
                 emit!(
@@ -678,6 +693,8 @@ impl Rt {
             l.stop_deadline = None;
             l.stdin = None;
             let (r, pending) = kill_leaf_leftovers(l.leaf.as_deref());
+            let (_, alt_pending) = kill_leaf_leftovers(l.alt_leaf.as_deref());
+            let pending = pending || alt_pending;
             l.leaf_cleanup_pending = pending;
             leftovers = r;
         }
@@ -879,6 +896,8 @@ impl Rt {
             return;
         }
         let (r, pending) = kill_leaf_leftovers(l.leaf.as_deref());
+        let (_, alt_pending) = kill_leaf_leftovers(l.alt_leaf.as_deref());
+        let pending = pending || alt_pending;
         l.leaf_cleanup_pending = pending;
         if !pending {
             emit!(
@@ -929,6 +948,12 @@ impl Rt {
             Some(p) => self.remove_leaf(l.id, p.clone()),
             None => "none",
         };
+        // Astra R6 P1-2: the drained other candidate goes too (or stays
+        // parked, gating the id, until it is provably gone).
+        if let Some(alt) = &l.alt_leaf {
+            let r = self.park_alt_leaf(l.id, alt.clone());
+            emit!("RK rt finished_alt_leaf id={} result={r}", l.id);
+        }
         let rotations = l.log.as_ref().map_or(0, |g| g.rotations);
         emit!(
             "RK rt finished id={} pid={} logs={} rotations={rotations} recovered={} anchor_slot=released fds=closed cgroup_leaf={leaf}",
@@ -1387,6 +1412,16 @@ impl Rt {
                 ));
             }
         };
+        // Astra R6 P1-1: a `full` launch always joins the sandbox through its
+        // RETAINED directory; without one it fails closed — never a launch
+        // without `--sandbox` (the host network / IPC namespaces).
+        if self.cfg.isolation == Isolation::Full && self.retained_sandbox_path(&pod).is_none() {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                "sandbox directory is not retained (could not be reopened beneath the pinned \
+                 run dir); recreate the sandbox",
+            ));
+        }
         if let Some(m) = sb_user_ns {
             if self.cfg.isolation != Isolation::Full {
                 return Err(api_err(
@@ -2727,6 +2762,7 @@ mod tests {
             log: None,
             attach: Vec::new(),
             leaf: None,
+            alt_leaf: None,
             leaf_cleanup_pending: false,
             phase: Phase::Running,
             anchor_status: None,
@@ -2909,6 +2945,11 @@ mod tests {
                 .expect("kills leftovers");
             assert!(done < kill, "{f}: leftovers killed once Done");
             assert!(body.contains("l.leaf_cleanup_pending = pending;"), "{f}");
+            // Astra R6 P1-2: the other candidate leaf is drained too.
+            assert!(
+                body.contains("let pending = pending || alt_pending;"),
+                "{f}"
+            );
         }
         // Astra R2 P1-7: the pending cleanup gates StopContainer, the pod's
         // "running" view and finalization, and is retried every tick.
