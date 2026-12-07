@@ -44,7 +44,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
@@ -64,12 +64,159 @@ pub enum Backend {
 
 /// Capacity of the merged event channel ([`RuntimeRouter::take_events`]).
 const MERGED_EVENTS_CAP: usize = 1024;
-/// Default per-backend timeout for cold-start inventory probes so a wedged
-/// backend cannot block discovery or forced teardown on healthy backends.
+/// Default per-call wait bound for cold-start inventory probes so a wedged
+/// backend cannot stall discovery or forced teardown on healthy backends.
+/// Exceeding this bound fails the caller closed **without** cancelling the
+/// in-flight probe (the backend's own CRI request timeout governs it —
+/// upstream `pkg/kubelet/kubelet.go:416` `--runtime-request-timeout`, 2 min
+/// default in `rustkube-cri-client`'s `CriTimeouts::request`), so a
+/// slow-but-healthy backend still finishes its startup inventory and unblocks
+/// pod creation without a kubelet restart.
 const DEFAULT_INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Result of one backend's cold-start inventory probe.
-type BackendInventory = (Backend, Result<(Vec<SandboxInfo>, Vec<ContainerInfo>)>);
+/// Per-backend cold-start inventory probe state.
+enum BackendProbe {
+    /// Not yet inventoried and no probe task is running.
+    Idle,
+    /// One background probe task is running for this backend. `attempt`
+    /// identifies the generation; `abort` cancels it when the router drops.
+    InFlight {
+        attempt: u64,
+        abort: tokio::task::AbortHandle,
+    },
+    /// Every sandbox and container of this backend was listed and recorded.
+    Done,
+}
+
+/// Slot for one backend's single-flight cold-start inventory probe.
+struct ProbeSlot {
+    state: BackendProbe,
+    next_attempt: u64,
+    last_err: Option<(ErrorKind, String)>,
+}
+
+impl ProbeSlot {
+    const fn new() -> Self {
+        Self {
+            state: BackendProbe::Idle,
+            next_attempt: 0,
+            last_err: None,
+        }
+    }
+}
+
+/// Shared ownership and per-backend single-flight cold-start probe state.
+///
+/// Lock discipline: `owners` and `probes` are never held simultaneously. A
+/// completed probe records all sandboxes and containers under `owners`, drops
+/// `owners`, then transitions its slot to [`BackendProbe::Done`] under
+/// `probes` and bumps `epoch_tx`.
+struct RouterShared {
+    /// Pod and container owners under **one** mutex: every path that
+    /// records or reads both maps takes exactly this lock, so no lock-order
+    /// inversion between them can exist (Astra R3 P1-1).
+    owners: Mutex<Owners>,
+    /// Per-backend cold-start inventory slots indexed by [`backend_slot`].
+    probes: Mutex<Vec<ProbeSlot>>,
+    /// Bumped whenever any backend probe transitions out of `InFlight`.
+    epoch_tx: watch::Sender<u64>,
+}
+
+impl RouterShared {
+    fn new() -> Self {
+        let (epoch_tx, _epoch_rx) = watch::channel(0u64);
+        Self {
+            owners: Mutex::new(Owners::default()),
+            probes: Mutex::new(vec![ProbeSlot::new()]),
+            epoch_tx,
+        }
+    }
+
+    fn bump_epoch(&self) {
+        self.epoch_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+}
+
+const fn backend_slot(b: Backend) -> usize {
+    match b {
+        Backend::Default => 0,
+        Backend::Alternate(i) => i.saturating_add(1),
+    }
+}
+
+/// Ensures a cancelled or panicking inventory probe task clears its
+/// `InFlight` slot and wakes waiters.
+struct ProbeGuard {
+    shared: Arc<RouterShared>,
+    idx: usize,
+    attempt: u64,
+    finished: bool,
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        {
+            let mut probes = lock(&self.shared.probes);
+            if let Some(slot) = probes.get_mut(self.idx) {
+                let matches_attempt = matches!(
+                    slot.state,
+                    BackendProbe::InFlight { attempt, .. } if attempt == self.attempt
+                );
+                if matches_attempt {
+                    slot.state = BackendProbe::Idle;
+                    slot.last_err = Some((
+                        ErrorKind::Runtime,
+                        "runtime router: inventory probe task terminated unexpectedly".to_owned(),
+                    ));
+                }
+            }
+        }
+        self.shared.bump_epoch();
+    }
+}
+
+fn finish_backend_probe(
+    guard: &mut ProbeGuard,
+    b: Backend,
+    res: Result<(Vec<SandboxInfo>, Vec<ContainerInfo>)>,
+) {
+    match res {
+        Ok((sandboxes, containers)) => {
+            {
+                let mut owners = lock(&guard.shared.owners);
+                for s in &sandboxes {
+                    owners.pods.entry(s.pod_uid.clone()).or_insert(b);
+                }
+                for c in &containers {
+                    owners.record_container(b, &c.id, &c.pod_uid);
+                }
+            }
+            let mut probes = lock(&guard.shared.probes);
+            if let Some(slot) = probes.get_mut(guard.idx) {
+                slot.state = BackendProbe::Done;
+                slot.last_err = None;
+            }
+        }
+        Err(e) => {
+            let mut probes = lock(&guard.shared.probes);
+            if let Some(slot) = probes.get_mut(guard.idx) {
+                let matches_attempt = matches!(
+                    slot.state,
+                    BackendProbe::InFlight { attempt, .. } if attempt == guard.attempt
+                );
+                if matches_attempt {
+                    slot.state = BackendProbe::Idle;
+                    slot.last_err = Some((e.kind(), e.detail().to_owned()));
+                }
+            }
+        }
+    }
+    guard.finished = true;
+    guard.shared.bump_epoch();
+}
 
 /// Static dispatcher from `RuntimeClass` handlers to runtime backends (see
 /// the module docs). `D` is the default runtime, `A` the alternate backend
@@ -78,15 +225,23 @@ pub struct RuntimeRouter<D, A> {
     default: Arc<D>,
     default_handlers: Vec<String>,
     alternates: Vec<(String, Arc<A>)>,
-    /// Pod and container owners under **one** mutex: every path that
-    /// records or reads both maps takes exactly this lock, so no lock-order
-    /// inversion between them can exist (Astra R3 P1-1).
-    owners: Mutex<Owners>,
-    /// Backends whose every sandbox / container was listed (and recorded)
-    /// by this router: for them, an unrecorded pod UID owns nothing.
-    inventoried: Mutex<Vec<Backend>>,
-    /// Per-backend timeout for cold-start inventory probes.
+    /// Shared ownership maps and single-flight cold-start inventory probes.
+    shared: Arc<RouterShared>,
+    /// Per-call wait bound for cold-start inventory probes (in-flight probes
+    /// keep running in the background past this bound and are aborted on drop).
     inventory_timeout: Duration,
+}
+
+impl<D, A> Drop for RuntimeRouter<D, A> {
+    fn drop(&mut self) {
+        let mut probes = lock(&self.shared.probes);
+        for slot in probes.iter_mut() {
+            match core::mem::replace(&mut slot.state, BackendProbe::Idle) {
+                BackendProbe::InFlight { abort, .. } => abort.abort(),
+                other => slot.state = other,
+            }
+        }
+    }
 }
 
 impl<D, A> core::fmt::Debug for RuntimeRouter<D, A> {
@@ -143,8 +298,7 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
             default,
             default_handlers: vec![String::new()],
             alternates: Vec::new(),
-            owners: Mutex::new(Owners::default()),
-            inventoried: Mutex::new(Vec::new()),
+            shared: Arc::new(RouterShared::new()),
             inventory_timeout: DEFAULT_INVENTORY_TIMEOUT,
         }
     }
@@ -179,6 +333,7 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
         }
         self.ensure_unconfigured(handler)?;
         self.alternates.push((handler.to_owned(), backend));
+        lock(&self.shared.probes).push(ProbeSlot::new());
         Ok(self)
     }
 
@@ -232,13 +387,16 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
     /// Recorded owner of `pod_uid` (no probing).
     #[must_use]
     pub fn pod_backend(&self, pod_uid: &str) -> Option<Backend> {
-        lock(&self.owners).pods.get(pod_uid).copied()
+        lock(&self.shared.owners).pods.get(pod_uid).copied()
     }
 
     /// Recorded owner of container `id` (no probing).
     #[must_use]
     pub fn container_backend(&self, id: &str) -> Option<Backend> {
-        lock(&self.owners).containers.get(id).map(|(b, _)| *b)
+        lock(&self.shared.owners)
+            .containers
+            .get(id)
+            .map(|(b, _)| *b)
     }
 
     fn all(&self) -> impl Iterator<Item = Backend> {
@@ -266,42 +424,15 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
     }
 
     async fn list_sandboxes_of(&self, b: Backend) -> Result<Vec<SandboxInfo>> {
-        let timeout = self.inventory_timeout;
         match b {
             Backend::Default => {
-                let mut list =
-                    tokio::time::timeout(timeout, Box::pin(self.default.list_sandboxes()))
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(err(
-                                ErrorKind::Runtime,
-                                format!(
-                                    "runtime router: default backend list_sandboxes timed out after {timeout:?}"
-                                ),
-                            ))
-                        })?;
+                let mut list = Box::pin(self.default.list_sandboxes()).await?;
                 for s in &mut list {
                     self.normalize_default_sandbox(s);
                 }
                 Ok(list)
             }
-            Backend::Alternate(i) => {
-                let alt = self.alt(i)?;
-                tokio::time::timeout(timeout, Box::pin(alt.list_sandboxes()))
-                    .await
-                    .unwrap_or_else(|_| {
-                        let handler = self
-                            .alternates
-                            .get(i)
-                            .map_or("", |(h, _)| h.as_str());
-                        Err(err(
-                            ErrorKind::Runtime,
-                            format!(
-                                "runtime router: alternate {handler:?} list_sandboxes timed out after {timeout:?}"
-                            ),
-                        ))
-                    })
-            }
+            Backend::Alternate(i) => Box::pin(self.alt(i)?.list_sandboxes()).await,
         }
     }
 
@@ -316,11 +447,22 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
         }
     }
 
-    /// Owner of `pod_uid`: the recorded one, else the first backend listing
-    /// a sandbox (or container) of it. `Ok(None)` = no backend knows it.
+    /// Owner of `pod_uid`: the recorded one, else discovered via concurrent
+    /// cold-start inventory (when not yet inventoried) or per-backend lookup.
+    /// `Ok(None)` = no backend knows it.
     async fn owner_of_pod(&self, pod_uid: &str) -> Result<Option<Backend>> {
         if let Some(b) = self.pod_backend(pod_uid) {
             return Ok(Some(b));
+        }
+        if !self.is_inventoried() {
+            let first_err = Box::pin(self.inventory_available(Some(pod_uid))).await;
+            if let Some(b) = self.pod_backend(pod_uid) {
+                return Ok(Some(b));
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            return Ok(None);
         }
         for b in self.all() {
             let has_sandbox = self
@@ -330,7 +472,7 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
                 .any(|s| s.pod_uid == pod_uid);
             let owns = has_sandbox || !self.list_containers_of(b, Some(pod_uid)).await?.is_empty();
             if owns {
-                lock(&self.owners).pods.insert(pod_uid.to_owned(), b);
+                lock(&self.shared.owners).pods.insert(pod_uid.to_owned(), b);
                 return Ok(Some(b));
             }
         }
@@ -350,7 +492,7 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
                 .into_iter()
                 .find(|c| c.id == id)
             {
-                let mut owners = lock(&self.owners);
+                let mut owners = lock(&self.shared.owners);
                 owners.pods.entry(c.pod_uid.clone()).or_insert(b);
                 owners.containers.insert(id.to_owned(), (b, c.pod_uid));
                 return Ok(Some(b));
@@ -362,8 +504,12 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
     /// `true` once every backend was fully inventoried ([`Self::inventory`]).
     #[must_use]
     pub fn is_inventoried(&self) -> bool {
-        let done = lock(&self.inventoried);
-        self.all().all(|b| done.contains(&b))
+        let probes = lock(&self.shared.probes);
+        self.all().all(|b| {
+            probes
+                .get(backend_slot(b))
+                .is_some_and(|slot| matches!(slot.state, BackendProbe::Done))
+        })
     }
 
     /// Lists every sandbox and container of each backend not inventoried
@@ -381,115 +527,170 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
         }
     }
 
-    /// Best-effort concurrent inventory across every backend not yet
-    /// inventoried, with an independent per-backend timeout: a wedged or
-    /// unavailable backend cannot block probing healthy backends later in the
-    /// list. Every healthy backend that completes has its sandboxes and
-    /// containers recorded and is marked inventoried.
+    /// Concurrent single-flight cold-start inventory across every backend not
+    /// yet inventoried: at most one background probe task runs per backend,
+    /// bounded only by the backend's own request timeout (never cancelled when
+    /// a caller's wait hits `inventory_timeout`) and aborted cleanly when the
+    /// router is dropped.
     ///
-    /// When `focus_pod` is `Some(uid)`, returns immediately once any healthy
-    /// backend confirms ownership of `uid` (aborting still-pending probes for
-    /// wedged backends instead of waiting for their timeout). Otherwise waits
-    /// for every probe to finish or time out and returns the first error.
+    /// Every healthy backend that completes has its sandboxes and containers
+    /// recorded and is marked inventoried. When `focus_pod` is `Some(uid)`,
+    /// returns immediately once any healthy backend confirms ownership of
+    /// `uid` while leaving other still-running probes alive in the background.
+    /// Otherwise waits up to `inventory_timeout` for every tracked probe to
+    /// finish and returns the first error (failing closed while any backend's
+    /// inventory remains unknown).
     async fn inventory_available(&self, focus_pod: Option<&str>) -> Option<crate::error::Error> {
-        let pending: Vec<Backend> = {
-            let done = lock(&self.inventoried);
-            self.all().filter(|b| !done.contains(b)).collect()
-        };
-        if pending.is_empty() {
-            return None;
-        }
-        let mut set = tokio::task::JoinSet::new();
-        for b in pending {
-            self.spawn_inventory_probe(&mut set, b);
-        }
-        let mut first_err = None;
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((b, Ok((sandboxes, containers)))) => {
-                    {
-                        let mut owners = lock(&self.owners);
-                        for s in &sandboxes {
-                            owners.pods.entry(s.pod_uid.clone()).or_insert(b);
-                        }
-                        for c in &containers {
-                            owners.record_container(b, &c.id, &c.pod_uid);
+        let mut epoch_rx = self.shared.epoch_tx.subscribe();
+        let mut tracked: Vec<(Backend, u64)> = Vec::new();
+        {
+            let mut probes = lock(&self.shared.probes);
+            for b in self.all() {
+                let Some(slot) = probes.get_mut(backend_slot(b)) else {
+                    continue;
+                };
+                match &slot.state {
+                    BackendProbe::Done => {}
+                    BackendProbe::InFlight { attempt, .. } => {
+                        tracked.push((b, *attempt));
+                    }
+                    BackendProbe::Idle => {
+                        slot.next_attempt = slot.next_attempt.wrapping_add(1);
+                        let attempt = slot.next_attempt;
+                        if let Some(abort) = self.spawn_backend_probe(b, attempt) {
+                            slot.state = BackendProbe::InFlight { attempt, abort };
+                            tracked.push((b, attempt));
                         }
                     }
-                    let mut done = lock(&self.inventoried);
-                    if !done.contains(&b) {
-                        done.push(b);
-                    }
-                    drop(done);
-                    if let Some(uid) = focus_pod {
-                        if self.pod_backend(uid).is_some() {
-                            set.abort_all();
-                            return None;
-                        }
-                    }
-                }
-                Ok((_b, Err(e))) => {
-                    first_err.get_or_insert(e);
-                }
-                Err(join_err) => {
-                    first_err.get_or_insert_with(|| {
-                        err(
-                            ErrorKind::Runtime,
-                            format!("runtime router: inventory task failed: {join_err}"),
-                        )
-                    });
                 }
             }
         }
-        first_err
+        if tracked.is_empty() {
+            return None;
+        }
+
+        let deadline = tokio::time::Instant::now() + self.inventory_timeout;
+        loop {
+            if focus_pod.is_some_and(|uid| self.pod_backend(uid).is_some()) {
+                return None;
+            }
+            let (first_in_flight, first_err) = self.inspect_tracked_probes(&tracked);
+            if first_in_flight.is_none() {
+                return first_err;
+            }
+            match tokio::time::timeout_at(deadline, epoch_rx.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => {
+                    if focus_pod.is_some_and(|uid| self.pod_backend(uid).is_some()) {
+                        return None;
+                    }
+                    let (still_running, first_err) = self.inspect_tracked_probes(&tracked);
+                    return match (still_running, first_err) {
+                        (_, Some(e)) => Some(e),
+                        (Some(b), None) => Some(self.inventory_timeout_error(b)),
+                        (None, None) => None,
+                    };
+                }
+            }
+        }
     }
 
-    fn spawn_inventory_probe(&self, set: &mut tokio::task::JoinSet<BackendInventory>, b: Backend) {
+    fn inspect_tracked_probes(
+        &self,
+        tracked: &[(Backend, u64)],
+    ) -> (Option<Backend>, Option<crate::error::Error>) {
+        let probes = lock(&self.shared.probes);
+        let mut first_in_flight = None;
+        let mut first_err = None;
+        for &(b, target_attempt) in tracked {
+            let Some(slot) = probes.get(backend_slot(b)) else {
+                continue;
+            };
+            match &slot.state {
+                BackendProbe::Done => {}
+                BackendProbe::InFlight { attempt, .. } if *attempt == target_attempt => {
+                    first_in_flight.get_or_insert(b);
+                }
+                BackendProbe::Idle | BackendProbe::InFlight { .. } => {
+                    if first_err.is_none() {
+                        first_err = Some(match &slot.last_err {
+                            Some((kind, detail)) => err(*kind, detail.clone()),
+                            None => {
+                                err(ErrorKind::Runtime, "runtime router: inventory probe failed")
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        (first_in_flight, first_err)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn inventory_timeout_error(&self, b: Backend) -> crate::error::Error {
         let timeout = self.inventory_timeout;
+        match b {
+            Backend::Default => err(
+                ErrorKind::Runtime,
+                format!(
+                    "runtime router: default backend inventory timed out after {timeout:?} (probe still running)"
+                ),
+            ),
+            Backend::Alternate(i) => {
+                let handler = self.alternates.get(i).map_or("", |(h, _)| h.as_str());
+                err(
+                    ErrorKind::Runtime,
+                    format!(
+                        "runtime router: alternate {handler:?} inventory timed out after {timeout:?} (probe still running)"
+                    ),
+                )
+            }
+        }
+    }
+
+    fn spawn_backend_probe(&self, b: Backend, attempt: u64) -> Option<tokio::task::AbortHandle> {
+        let shared = Arc::clone(&self.shared);
+        let idx = backend_slot(b);
         match b {
             Backend::Default => {
                 let rt = Arc::clone(&self.default);
-                set.spawn(async move {
-                    let res = tokio::time::timeout(timeout, async {
+                let handle = tokio::spawn(async move {
+                    let mut guard = ProbeGuard {
+                        shared,
+                        idx,
+                        attempt,
+                        finished: false,
+                    };
+                    let res = async {
                         let s = Box::pin(rt.list_sandboxes()).await?;
                         let c = Box::pin(rt.list_containers(None)).await?;
                         Ok((s, c))
-                    })
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(err(
-                            ErrorKind::Runtime,
-                            format!(
-                                "runtime router: default backend inventory timed out after {timeout:?}"
-                            ),
-                        ))
-                    });
-                    (b, res)
+                    }
+                    .await;
+                    finish_backend_probe(&mut guard, b, res);
                 });
+                Some(handle.abort_handle())
             }
             Backend::Alternate(i) => {
-                let Some((handler, rt)) = self.alternates.get(i) else {
-                    return;
-                };
-                let handler = handler.clone();
+                let (_, rt) = self.alternates.get(i)?;
                 let rt = Arc::clone(rt);
-                set.spawn(async move {
-                    let res = tokio::time::timeout(timeout, async {
+                let handle = tokio::spawn(async move {
+                    let mut guard = ProbeGuard {
+                        shared,
+                        idx,
+                        attempt,
+                        finished: false,
+                    };
+                    let res = async {
                         let s = Box::pin(rt.list_sandboxes()).await?;
                         let c = Box::pin(rt.list_containers(None)).await?;
                         Ok((s, c))
-                    })
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(err(
-                            ErrorKind::Runtime,
-                            format!(
-                                "runtime router: alternate {handler:?} inventory timed out after {timeout:?}"
-                            ),
-                        ))
-                    });
-                    (b, res)
+                    }
+                    .await;
+                    finish_backend_probe(&mut guard, b, res);
                 });
+                Some(handle.abort_handle())
             }
         }
     }
@@ -522,7 +723,7 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
             }
         };
         if found.is_some() {
-            lock(&self.owners)
+            lock(&self.shared.owners)
                 .pods
                 .entry(pod_uid.to_owned())
                 .or_insert(target);
@@ -575,7 +776,7 @@ impl<D: PodRuntime, A: PodRuntime> RuntimeRouter<D, A> {
 
     /// Drops every record of a removed pod.
     fn forget_pod(&self, pod_uid: &str) {
-        let mut owners = lock(&self.owners);
+        let mut owners = lock(&self.shared.owners);
         owners.pods.remove(pod_uid);
         owners.containers.retain(|_, (_, uid)| uid != pod_uid);
     }
@@ -606,7 +807,9 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
             }
             // Recorded before the call: a failed creation is cleaned up
             // through `remove_sandbox`, which must reach the same backend.
-            lock(&self.owners).pods.insert(cfg.pod_uid.clone(), b);
+            lock(&self.shared.owners)
+                .pods
+                .insert(cfg.pod_uid.clone(), b);
             match b {
                 // Every default alias names the default runtime itself.
                 Backend::Default => {
@@ -776,11 +979,18 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
 
     fn list_sandboxes(&self) -> impl Future<Output = Result<Vec<SandboxInfo>>> + Send {
         async move {
+            // Cold start: run the concurrent non-cancelling inventory first so
+            // a wedged backend returns promptly at `inventory_timeout` (e.g.
+            // during `Kubelet::start`'s initial orphan sweep) without hanging
+            // startup or cancelling a slow-but-healthy backend's probe.
+            if !self.is_inventoried() {
+                Box::pin(self.inventory()).await?;
+            }
             let mut out = Vec::new();
             for b in self.all() {
                 let got = self.list_sandboxes_of(b).await?;
                 {
-                    let mut owners = lock(&self.owners);
+                    let mut owners = lock(&self.shared.owners);
                     for s in &got {
                         owners.pods.entry(s.pod_uid.clone()).or_insert(b);
                     }
@@ -893,7 +1103,7 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
                     format!("no runtime owns a sandbox of pod {}", cfg.pod_uid),
                 ));
             };
-            lock(&self.owners)
+            lock(&self.shared.owners)
                 .containers
                 .insert(cfg.id.clone(), (b, cfg.pod_uid.clone()));
             match b {
@@ -961,7 +1171,7 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
                 }
             }
             if first_err.is_none() {
-                lock(&self.owners).containers.remove(id);
+                lock(&self.shared.owners).containers.remove(id);
             }
             first_err.map_or(Ok(()), Err)
         }
@@ -1081,7 +1291,7 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
             for b in targets {
                 let got = self.list_containers_of(b, pod_uid).await?;
                 {
-                    let mut owners = lock(&self.owners);
+                    let mut owners = lock(&self.shared.owners);
                     for c in &got {
                         owners.record_container(b, &c.id, &c.pod_uid);
                     }
@@ -1617,5 +1827,185 @@ mod tests {
         assert_eq!(listed_conflict.runtime_handler.as_deref(), Some("kata"));
         assert!(!r.sandbox_matches_handler(listed_conflict, ""));
         assert!(!r.sandbox_matches_handler(listed_conflict, "kata"));
+    }
+
+    /// D-4 regression: a slow-but-healthy backend whose first `list_sandboxes`
+    /// takes 6s (> `DEFAULT_INVENTORY_TIMEOUT` of 5s) must fail closed while
+    /// the probe is in flight, keep the probe running instead of cancelling it,
+    /// mark the backend inventoried once it finishes at 6s, and unblock pod
+    /// creation without a kubelet restart.
+    #[tokio::test(start_paused = true)]
+    async fn router_slow_healthy_backend_unblocks_pod_creation() {
+        let def = Arc::new(FakeRuntime::default());
+        let alt = alt_runtime("kata");
+        alt.create_sandbox(&sandbox("existing-on-alt", "kata"))
+            .await
+            .expect("pre-existing alt sandbox");
+        alt.delay_first_list_sandboxes(Duration::from_secs(6));
+
+        let r: RuntimeRouter<FakeRuntime, FakeRuntime> = RuntimeRouter::new(Arc::clone(&def))
+            .with_handler("kata", Arc::clone(&alt))
+            .expect("kata");
+
+        // At t=5s the 6s probe is still in flight: fail closed, nothing created.
+        let first_err = r
+            .create_sandbox(&sandbox("p-default", ""))
+            .await
+            .expect_err("must fail closed before 6s list completes");
+        assert!(
+            first_err.detail().contains("timed out"),
+            "expected timeout error, got: {first_err}"
+        );
+        assert!(
+            def.sandbox_config("p-default").is_none(),
+            "fail-closed: no sandbox created while alternate inventory is unknown"
+        );
+        assert!(!r.is_inventoried());
+
+        // Retry immediately at t=5s: must attach to the still-running probe
+        // (not cancel/restart it), finish at t=6s, and unblock pod creation.
+        r.create_sandbox(&sandbox("p-default", ""))
+            .await
+            .expect("slow healthy backend must unblock pod creation once its 6s list finishes");
+        assert!(r.is_inventoried());
+        assert!(def.sandbox_config("p-default").is_some());
+        assert_eq!(
+            alt.list_sandboxes_started(),
+            1,
+            "single-flight: slow probe must run once without cancel-and-restart"
+        );
+        // The slow backend's pre-existing sandbox was also recorded so a
+        // duplicate sandbox on default is still refused.
+        let dup_err = r
+            .create_sandbox(&sandbox("existing-on-alt", ""))
+            .await
+            .expect_err("pre-existing alt sandbox must not be duplicated on default");
+        assert_eq!(dup_err.kind(), ErrorKind::Config);
+        assert!(def.sandbox_config("existing-on-alt").is_none());
+    }
+
+    /// D-4 safety + cleanup: a backend whose `list_sandboxes` never finishes
+    /// keeps pod creation fail-closed forever, spawns at most one probe task
+    /// across retries, and aborts that task cleanly when the router is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn router_wedged_backend_keeps_pod_creation_blocked_and_cleans_up_on_drop() {
+        let def = Arc::new(FakeRuntime::default());
+        let alt = alt_runtime("kata");
+        alt.set_wedged(true);
+
+        let r: RuntimeRouter<FakeRuntime, FakeRuntime> = RuntimeRouter::new(Arc::clone(&def))
+            .with_handler("kata", Arc::clone(&alt))
+            .expect("kata");
+
+        for attempt in 0..3 {
+            let e = r
+                .create_sandbox(&sandbox("p-blocked", ""))
+                .await
+                .expect_err("wedged backend must keep pod creation blocked");
+            assert!(
+                e.detail().contains("timed out"),
+                "attempt {attempt}: expected timeout, got: {e}"
+            );
+            assert!(
+                def.sandbox_config("p-blocked").is_none(),
+                "attempt {attempt}: fail-closed must prevent sandbox creation"
+            );
+            assert!(!r.is_inventoried());
+        }
+        assert_eq!(
+            alt.list_sandboxes_started(),
+            1,
+            "retries must reuse the single in-flight probe without leaking tasks"
+        );
+        assert_eq!(alt.active_list_sandboxes(), 1);
+
+        drop(r);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            alt.active_list_sandboxes(),
+            0,
+            "wedged inventory probe must terminate cleanly on router drop"
+        );
+    }
+
+    /// Concurrent probing: three backends that each take 3s must finish in ~3s
+    /// (under the 5s timeout), not 9s sequentially.
+    #[tokio::test(start_paused = true)]
+    async fn router_probes_backends_concurrently() {
+        let def = Arc::new(FakeRuntime::default());
+        let alt_a = alt_runtime("kata");
+        let alt_b = alt_runtime("gvisor");
+        def.delay_first_list_sandboxes(Duration::from_secs(3));
+        alt_a.delay_first_list_sandboxes(Duration::from_secs(3));
+        alt_b.delay_first_list_sandboxes(Duration::from_secs(3));
+
+        let r: RuntimeRouter<FakeRuntime, FakeRuntime> = RuntimeRouter::new(Arc::clone(&def))
+            .with_handler("kata", Arc::clone(&alt_a))
+            .expect("kata")
+            .with_handler("gvisor", Arc::clone(&alt_b))
+            .expect("gvisor");
+
+        let start = tokio::time::Instant::now();
+        r.create_sandbox(&sandbox("p-fast", ""))
+            .await
+            .expect("concurrent 3s probes must complete within 5s timeout");
+        assert!(r.is_inventoried());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "expected concurrent ~3s completion, elapsed {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// Background completion & single-flight: after a caller times out at 5s,
+    /// the background probe finishes on its own at 6s without needing another
+    /// caller to drive it, and concurrent callers share the single probe task.
+    #[tokio::test(start_paused = true)]
+    async fn router_background_probe_completes_and_dedups_concurrent_callers() {
+        let def = Arc::new(FakeRuntime::default());
+        let alt = alt_runtime("kata");
+        alt.delay_first_list_sandboxes(Duration::from_secs(6));
+
+        let r: Arc<RuntimeRouter<FakeRuntime, FakeRuntime>> = Arc::new(
+            RuntimeRouter::new(Arc::clone(&def))
+                .with_handler("kata", Arc::clone(&alt))
+                .expect("kata"),
+        );
+
+        // Four concurrent callers all hit the 5s wait bound while sharing one probe.
+        let mut tasks = Vec::new();
+        for i in 0..4 {
+            let r = Arc::clone(&r);
+            tasks.push(tokio::spawn(async move {
+                r.create_sandbox(&sandbox(&format!("p-{i}"), "")).await
+            }));
+        }
+        for t in tasks {
+            let e = t
+                .await
+                .expect("join")
+                .expect_err("must fail closed while 6s probe is still running");
+            assert!(e.detail().contains("timed out"), "{e}");
+        }
+        assert!(!r.is_inventoried());
+        assert_eq!(alt.list_sandboxes_started(), 1);
+
+        // Advance past t=6s with no caller driving the router: background probe
+        // completes on its own and marks the router inventoried.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(r.is_inventoried());
+        assert_eq!(alt.active_list_sandboxes(), 0);
+
+        let before = tokio::time::Instant::now();
+        r.create_sandbox(&sandbox("p-after", ""))
+            .await
+            .expect("inventoried router unblocks pod creation immediately");
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert_eq!(alt.list_sandboxes_started(), 1);
     }
 }

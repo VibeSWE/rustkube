@@ -23,6 +23,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -1273,6 +1274,11 @@ struct RtState {
     unhealthy: bool,
     /// `list_sandboxes` never answers (see [`FakeRuntime::set_wedged`]).
     wedged: bool,
+    /// Delay applied to `list_sandboxes` until one call actually completes
+    /// sleeping through it (cancelling the future leaves the delay armed).
+    first_list_sandboxes_delay: Option<Duration>,
+    /// Total number of `list_sandboxes` calls started.
+    list_sandboxes_started: u64,
     events: Option<mpsc::Sender<RuntimeEvent>>,
     /// Pods with a leaked container rootfs (no sandbox record).
     leaked: BTreeSet<String>,
@@ -1360,6 +1366,8 @@ struct RtInner {
     /// Pod UID -> hook run right after that pod's raced sandbox appeared
     /// (outside the state lock), e.g. the other actor attaching its network.
     race_hooks: Mutex<HashMap<String, RaceHook>>,
+    /// Number of currently in-flight `list_sandboxes` futures.
+    active_list_sandboxes: Arc<AtomicUsize>,
 }
 
 /// Fake [`PodRuntime`] (see module docs). Share it across kubelet restarts via `Arc`.
@@ -1465,6 +1473,8 @@ impl FakeRuntime {
                     remove_sandbox_delay: BTreeMap::new(),
                     unhealthy: false,
                     wedged: false,
+                    first_list_sandboxes_delay: None,
+                    list_sandboxes_started: 0,
                     events: None,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
@@ -1496,6 +1506,7 @@ impl FakeRuntime {
                 }),
                 clock,
                 race_hooks: Mutex::new(HashMap::new()),
+                active_list_sandboxes: Arc::new(AtomicUsize::new(0)),
             }),
         }
     }
@@ -1850,6 +1861,25 @@ impl FakeRuntime {
     /// but its API never answers).
     pub fn set_wedged(&self, wedged: bool) {
         lock(&self.inner.state).wedged = wedged;
+    }
+
+    /// Delays `list_sandboxes` by `delay` (tokio time) until a call actually
+    /// sleeps to completion; a cancelled call leaves the delay armed so a
+    /// caller that aborts before `delay` elapses never observes completion.
+    pub fn delay_first_list_sandboxes(&self, delay: Duration) {
+        lock(&self.inner.state).first_list_sandboxes_delay = Some(delay);
+    }
+
+    /// Total number of `list_sandboxes` calls started on this runtime.
+    #[must_use]
+    pub fn list_sandboxes_started(&self) -> u64 {
+        lock(&self.inner.state).list_sandboxes_started
+    }
+
+    /// Number of currently in-flight `list_sandboxes` futures on this runtime.
+    #[must_use]
+    pub fn active_list_sandboxes(&self) -> usize {
+        self.inner.active_list_sandboxes.load(Ordering::Acquire)
     }
 
     /// Simulates an out-of-band sandbox loss (e.g. runtime restart): the
@@ -2257,48 +2287,68 @@ impl PodRuntime for FakeRuntime {
     }
 
     fn list_sandboxes(&self) -> impl Future<Output = Result<Vec<SandboxInfo>>> + Send {
-        let mut st = lock(&self.inner.state);
-        let out = if st.wedged {
-            None
-        } else if st.unhealthy {
-            Some(Err(rt_err("runtime is down")))
-        } else if st.fail_list_sandboxes > 0 {
-            st.fail_list_sandboxes -= 1;
-            RtInner::op(&mut st, "list_sandboxes_failed".to_owned());
-            Some(Err(rt_err("injected list_sandboxes failure")))
-        } else {
-            Some(Ok(st
-                .sandboxes
-                .values()
-                .map(|(cfg, ready_, created, handler)| SandboxInfo {
-                    pod_uid: cfg.pod_uid.clone(),
-                    name: cfg.name.clone(),
-                    namespace: cfg.namespace.clone(),
-                    ready: *ready_,
-                    created_ns: *created,
-                    runtime_handler: handler.clone(),
-                    user_namespace: if st.omit_user_namespace_in_list {
-                        None
-                    } else {
-                        cfg.user_namespace.clone().or_else(|| {
-                            cfg.user_ns
-                                .map(crate::runtime::UserNsMapping::to_user_namespace)
-                        })
-                    },
-                    user_ns: if st.omit_user_namespace_in_list {
-                        None
-                    } else {
-                        cfg.user_ns.or_else(|| {
-                            cfg.user_namespace
-                                .as_ref()
-                                .and_then(crate::runtime::UserNamespaceMapping::to_user_ns)
-                        })
-                    },
-                })
-                .collect()))
+        let inner = Arc::clone(&self.inner);
+        let delay = {
+            let mut st = lock(&inner.state);
+            st.list_sandboxes_started += 1;
+            st.first_list_sandboxes_delay
         };
-        drop(st);
+        let active = Arc::clone(&inner.active_list_sandboxes);
         async move {
+            struct ActiveGuard(Arc<AtomicUsize>);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            active.fetch_add(1, Ordering::AcqRel);
+            let _guard = ActiveGuard(active);
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+                lock(&inner.state).first_list_sandboxes_delay = None;
+            }
+            let out = {
+                let mut st = lock(&inner.state);
+                if st.wedged {
+                    None
+                } else if st.unhealthy {
+                    Some(Err(rt_err("runtime is down")))
+                } else if st.fail_list_sandboxes > 0 {
+                    st.fail_list_sandboxes -= 1;
+                    RtInner::op(&mut st, "list_sandboxes_failed".to_owned());
+                    Some(Err(rt_err("injected list_sandboxes failure")))
+                } else {
+                    Some(Ok(st
+                        .sandboxes
+                        .values()
+                        .map(|(cfg, ready_, created, handler)| SandboxInfo {
+                            pod_uid: cfg.pod_uid.clone(),
+                            name: cfg.name.clone(),
+                            namespace: cfg.namespace.clone(),
+                            ready: *ready_,
+                            created_ns: *created,
+                            runtime_handler: handler.clone(),
+                            user_namespace: if st.omit_user_namespace_in_list {
+                                None
+                            } else {
+                                cfg.user_namespace.clone().or_else(|| {
+                                    cfg.user_ns
+                                        .map(crate::runtime::UserNsMapping::to_user_namespace)
+                                })
+                            },
+                            user_ns: if st.omit_user_namespace_in_list {
+                                None
+                            } else {
+                                cfg.user_ns.or_else(|| {
+                                    cfg.user_namespace
+                                        .as_ref()
+                                        .and_then(crate::runtime::UserNamespaceMapping::to_user_ns)
+                                })
+                            },
+                        })
+                        .collect()))
+                }
+            };
             match out {
                 Some(r) => r,
                 // Wedged: never answers.
