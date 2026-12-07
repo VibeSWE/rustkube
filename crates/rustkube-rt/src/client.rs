@@ -174,6 +174,11 @@ pub struct Client {
     subscribed: bool,
     legacy_attach: bool,
     legacy_exec: bool,
+    /// This connection's rt predates [`Request::ExecOwnedTty`]
+    /// ([`Self::probe_exec_owned_tty`]).
+    legacy_sized_exec: bool,
+    /// This connection's rt supports [`Request::ExecOwnedTty`].
+    sized_exec_confirmed: bool,
     exec_owned_confirmed: bool,
     /// `ResyncRequired{oldest, head}` pushed on the event stream.
     pub resync: Option<(u64, u64)>,
@@ -228,6 +233,8 @@ impl Client {
             subscribed: false,
             legacy_attach: false,
             legacy_exec: false,
+            legacy_sized_exec: false,
+            sized_exec_confirmed: false,
             exec_owned_confirmed: false,
             resync: None,
         };
@@ -267,6 +274,8 @@ impl Client {
         self.proto = api::API_VERSION_V1;
         self.negotiated = false;
         self.exec_owned_confirmed = false;
+        self.legacy_sized_exec = false;
+        self.sized_exec_confirmed = false;
         Ok(())
     }
 
@@ -768,15 +777,50 @@ impl Client {
         argv: Vec<String>,
         tty: bool,
     ) -> io::Result<ExecSession> {
+        self.exec_sized(id, argv, tty, None)
+    }
+
+    /// [`Self::exec`] whose pty (`tty` only) starts at `tty_size` `(rows,
+    /// cols)`, set by rt BEFORE the session is forked
+    /// ([`Request::ExecOwnedTty`]). Support is established before the
+    /// command is sent ([`Self::probe_exec_owned_tty`]); against an rt that
+    /// predates it the size is dropped and the plain [`Request::ExecOwned`]
+    /// is sent instead (the pty is then sized by the first resize only).
+    ///
+    /// # Errors
+    /// See [`Self::exec`].
+    pub fn exec_sized(
+        &mut self,
+        id: ContainerId,
+        argv: Vec<String>,
+        tty: bool,
+        tty_size: Option<(u16, u16)>,
+    ) -> io::Result<ExecSession> {
         if !self.legacy_exec && !self.exec_owned_confirmed {
             self.probe_exec_owned()?;
         }
-        if !self.legacy_exec {
-            let req_id = self.send(Request::ExecOwned {
-                id,
-                argv: argv.clone(),
-                tty,
-            })?;
+        let mut sized = tty_size.filter(|&(r, c)| tty && r > 0 && c > 0);
+        if sized.is_some() && !self.legacy_exec && !self.sized_exec_confirmed {
+            self.probe_exec_owned_tty(id)?;
+        }
+        if self.legacy_sized_exec {
+            sized = None;
+        }
+        while !self.legacy_exec {
+            let req = match sized {
+                Some((rows, cols)) => Request::ExecOwnedTty {
+                    id,
+                    argv: argv.clone(),
+                    rows,
+                    cols,
+                },
+                None => Request::ExecOwned {
+                    id,
+                    argv: argv.clone(),
+                    tty,
+                },
+            };
+            let req_id = self.send(req)?;
             match self.response(req_id) {
                 Ok((Response::Exec { pid, .. }, fds)) => {
                     let mut it = fds.into_iter();
@@ -802,7 +846,16 @@ impl Client {
                     });
                 }
                 Ok((other, _)) => return Err(unexpected(&other)),
-                // An explicit answer: rt did not run the command.
+                // An explicit answer: rt did not run the command. A sized
+                // request first falls back to the plain `ExecOwned`.
+                Err(e)
+                    if is_api_error(&e)
+                        && e.kind() == io::ErrorKind::Unsupported
+                        && sized.is_some() =>
+                {
+                    self.legacy_sized_exec = true;
+                    sized = None;
+                }
                 Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::Unsupported => {
                     self.legacy_exec = true;
                 }
@@ -867,6 +920,42 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    /// Side-effect-free probe for [`Request::ExecOwnedTty`]: an empty `argv`
+    /// is refused with `InvalidArgument` (nothing runs) by an rt that knows
+    /// the request, while an rt that predates it drops the connection on the
+    /// unknown request tag (or answers `Unsupported`) — then this client
+    /// reconnects and sends only the plain [`Request::ExecOwned`] there.
+    ///
+    /// # Errors
+    /// Transport errors (also a peer drop on a subscribed connection, which
+    /// cannot be reconnected).
+    fn probe_exec_owned_tty(&mut self, id: ContainerId) -> io::Result<()> {
+        let req_id = self.send(Request::ExecOwnedTty {
+            id,
+            argv: Vec::new(),
+            rows: 1,
+            cols: 1,
+        })?;
+        match self.response(req_id) {
+            Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::InvalidInput => {
+                self.sized_exec_confirmed = true;
+                Ok(())
+            }
+            Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::Unsupported => {
+                self.legacy_sized_exec = true;
+                Ok(())
+            }
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                self.reconnect()?;
+                self.probe_exec_owned()?;
+                self.legacy_sized_exec = true;
+                Ok(())
+            }
+            Ok((other, _)) => Err(unexpected(&other)),
+            Err(e) => Err(e),
+        }
     }
 
     /// `Attach` (output-only convenience wrapper around [`Self::attach_streams`]).
@@ -990,6 +1079,7 @@ mod tests {
     use rustix::net::{
         AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, socketpair,
     };
+    use std::os::fd::AsFd;
 
     fn sample_exited_draining() -> ContainerStatus {
         ContainerStatus {
@@ -1030,6 +1120,8 @@ mod tests {
             subscribed: false,
             legacy_attach: false,
             legacy_exec: false,
+            legacy_sized_exec: false,
+            sized_exec_confirmed: false,
             exec_owned_confirmed: false,
             resync: None,
         }
@@ -1459,5 +1551,178 @@ mod tests {
         drop(client);
         server.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Answers each request with the next scripted `(response, fd count)` and
+    /// returns every request it received (`Version` probes are answered as a
+    /// v1 peer and not recorded).
+    fn spawn_scripted_peer(
+        peer_fd: OwnedFd,
+        script: Vec<(Response, usize)>,
+    ) -> std::thread::JoinHandle<Vec<Request>> {
+        std::thread::spawn(move || {
+            let (mut buf, mut out, mut seen) = (Vec::new(), Vec::new(), Vec::new());
+            let mut script = script.into_iter();
+            while let Ok(Some((n, _))) = transport::recv_frame(&peer_fd, &mut buf) {
+                let (ver, frame) = api::decode_frame_version(&buf[..n]).unwrap();
+                let Frame::Request { req_id, req } = frame else {
+                    panic!("expected request");
+                };
+                let (resp, nfds) = if matches!(req, Request::Version) {
+                    let resp = Response::Version {
+                        api: API_VERSION_V1,
+                        anchor_proto: 1,
+                        generation: 1,
+                        pid: 1,
+                        exit_info: "test".into(),
+                        resource_update: false,
+                    };
+                    (resp, 0)
+                } else {
+                    seen.push(req);
+                    script.next().expect("unscripted request")
+                };
+                let fds: Vec<OwnedFd> = (0..nfds)
+                    .map(|_| OwnedFd::from(std::fs::File::open("/dev/null").unwrap()))
+                    .collect();
+                let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+                assert!(api::encode_frame_version(
+                    &mut out,
+                    ver,
+                    &Frame::Response { req_id, resp }
+                ));
+                transport::send_frame(&peer_fd, &out, &borrowed).unwrap();
+            }
+            seen
+        })
+    }
+
+    fn api_err_resp(code: ErrorCode) -> (Response, usize) {
+        let message = "scripted".to_owned();
+        (Response::Error { code, message }, 0)
+    }
+
+    fn pair() -> (OwnedFd, OwnedFd) {
+        socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Bug 2 regression (`kubectl exec -it -- stty size` saw `0 0`): a sized
+    /// TTY exec probes `ExecOwnedTty` support once (empty argv: nothing
+    /// runs), then carries the client's size so rt sizes the pty before fork.
+    #[test]
+    fn sized_tty_exec_probes_once_then_sends_exec_owned_tty() {
+        let (a, b) = pair();
+        let exec = (
+            Response::Exec {
+                pid: 4242,
+                tty: true,
+            },
+            2,
+        );
+        let srv = spawn_scripted_peer(
+            b,
+            vec![
+                api_err_resp(ErrorCode::NotFound), // ExecAck{0} probe: ExecOwned ok
+                api_err_resp(ErrorCode::InvalidArgument), // ExecOwnedTty probe
+                exec.clone(),
+                (Response::Ok, 0),
+                exec,
+                (Response::Ok, 0),
+            ],
+        );
+        let mut client = client_from_fd(a);
+        let id = ContainerId::new("c-1").unwrap();
+        let argv = vec!["stty".to_owned(), "size".to_owned()];
+        for _ in 0..2 {
+            let session = client
+                .exec_sized(id, argv.clone(), true, Some((43, 132)))
+                .unwrap();
+            assert_eq!((session.pid, session.stdio.len()), (4242, 1));
+        }
+        drop(client);
+        let seen = srv.join().unwrap();
+        assert_eq!(seen.len(), 6, "{seen:?}");
+        assert_eq!(
+            seen[1],
+            Request::ExecOwnedTty {
+                id,
+                argv: Vec::new(),
+                rows: 1,
+                cols: 1
+            }
+        );
+        let sized = Request::ExecOwnedTty {
+            id,
+            argv,
+            rows: 43,
+            cols: 132,
+        };
+        assert_eq!((&seen[2], &seen[4]), (&sized, &sized));
+        assert!(matches!(seen[3], Request::ExecAck { .. }));
+    }
+
+    /// An rt that refuses the sized request keeps working through the plain
+    /// `ExecOwned` (no size), and an unsized / non-TTY exec never probes.
+    #[test]
+    fn sized_tty_exec_falls_back_to_exec_owned_and_unsized_never_probes() {
+        let (a, b) = pair();
+        let srv = spawn_scripted_peer(
+            b,
+            vec![
+                api_err_resp(ErrorCode::NotFound),
+                api_err_resp(ErrorCode::Unsupported),
+                (Response::Exec { pid: 7, tty: true }, 2),
+                (Response::Ok, 0),
+            ],
+        );
+        let mut client = client_from_fd(a);
+        let id = ContainerId::new("c-1").unwrap();
+        let argv = vec!["sh".to_owned()];
+        client
+            .exec_sized(id, argv.clone(), true, Some((24, 80)))
+            .unwrap();
+        drop(client);
+        let seen = srv.join().unwrap();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(matches!(seen[1], Request::ExecOwnedTty { .. }));
+        assert_eq!(
+            seen[2],
+            Request::ExecOwned {
+                id,
+                argv: argv.clone(),
+                tty: true
+            }
+        );
+
+        let (a, b) = pair();
+        let srv = spawn_scripted_peer(
+            b,
+            vec![
+                api_err_resp(ErrorCode::NotFound),
+                (Response::Exec { pid: 8, tty: true }, 2),
+                (Response::Ok, 0),
+            ],
+        );
+        let mut client = client_from_fd(a);
+        client
+            .exec_sized(id, argv.clone(), true, Some((0, 80)))
+            .unwrap();
+        drop(client);
+        let seen = srv.join().unwrap();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(
+            seen[1],
+            Request::ExecOwned {
+                id,
+                argv,
+                tty: true
+            }
+        );
     }
 }

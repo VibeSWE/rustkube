@@ -102,6 +102,9 @@ class LibCliTests(unittest.TestCase):
         self.assertTrue(rk.validate_args(parse(["--bin-dir", "b", "--cni-bin-dir", "c"])))
         self.assertTrue(rk.validate_args(parse(["--bin-dir", "b", "--busybox", "c"])))
         self.assertEqual(rk.validate_args(parse(["--node-local", "--bin-dir", "b", "--cni-bin-dir", "c"])), [])
+        self.assertEqual(rk.validate_args(parse(["--node-local", "--bin-dir", "b", "--node-ip", "10.0.0.7"])), [])
+        self.assertTrue(rk.validate_args(parse(["--node-local", "--bin-dir", "b", "--node-ip", "127.0.0.1"])))
+        self.assertTrue(rk.validate_args(parse(["--bin-dir", "b", "--node-ip", "10.0.0.7"])))
 
     def test_missing_bins(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -129,7 +132,7 @@ class LibArgvTests(unittest.TestCase):
 
     def test_real(self) -> None:
         real = rk.RealNodeArgs(pathlib.Path("/run/rkkr-a/rt.sock"), self.BIN, pathlib.Path("/sys/fs/cgroup/rkkr-b"),
-                               pathlib.Path("/w/cni/net.d"), pathlib.Path("/w/cni-bin"), "127.0.0.1:5000")  # fmt: skip
+                               pathlib.Path("/w/cni/net.d"), pathlib.Path("/w/cni-bin"), "127.0.0.1:5000", "10.0.0.7")  # fmt: skip
         argv = rk.server_argv(self.BIN, self.DATA, api_port=1, metrics_port=2, mode=rk.MODE_REAL, real=real)
         self.assertEqual(argv[0], "/opt/rk/rustkube-server-single")
         self.assertNotIn("--fake-runtime", argv)
@@ -139,6 +142,18 @@ class LibArgvTests(unittest.TestCase):
             "--runtime-bin-dir", "/opt/rk", "--rt-cgroup-parent", "/sys/fs/cgroup/rkkr-b", "--cni-conf-dir", "/w/cni/net.d",
             "--cni-bin-dir", "/w/cni-bin", "--insecure-registry", "127.0.0.1:5000",
         ])  # fmt: skip
+        # The real node advertises its routable IP (the node-proxy SSRF guard
+        # refuses a loopback node address), never 127.0.0.1.
+        self.assertEqual(argv[argv.index("--node-ip") + 1], "10.0.0.7")
+
+    def test_real_refuses_a_loopback_node_ip(self) -> None:
+        for bad in ("127.0.0.1", "169.254.1.1", "0.0.0.0", "::1", "nope"):
+            real = rk.RealNodeArgs(pathlib.Path("/run/rkkr-a/rt.sock"), self.BIN, pathlib.Path("/sys/fs/cgroup/rkkr-b"),
+                                   pathlib.Path("/w/cni/net.d"), pathlib.Path("/w/cni-bin"), "127.0.0.1:5000", bad)  # fmt: skip
+            with self.subTest(bad=bad), self.assertRaises(rk.GateError):
+                rk.server_argv(self.BIN, self.DATA, api_port=1, metrics_port=2, mode=rk.MODE_REAL, real=real)
+        self.assertIsNone(rk.node_ip_problem("10.0.0.7"))
+        self.assertIsNone(rk.node_ip_problem("192.168.1.20"))
 
     def test_rejects_inconsistent(self) -> None:
         with self.assertRaises(rk.GateError):
@@ -147,6 +162,427 @@ class LibArgvTests(unittest.TestCase):
             rk.server_argv(self.BIN, self.DATA, api_port=1, metrics_port=1, mode=rk.MODE_FAKE)
         with self.assertRaises(rk.GateError):
             rk.server_argv(self.BIN, self.DATA, api_port=1, metrics_port=2, mode="other")
+
+
+class FakeIpv4Sysctl:
+    """A `/proc/sys/net/ipv4` tree whose writes model Linux
+    `net/ipv4/devinet.c`: `ip_forward` and `conf/all/forwarding` are one value,
+    and changing it runs `inet_forward_change` (`all.accept_redirects = !on`,
+    `default.forwarding = on`, every interface's `forwarding = on`)."""
+
+    def __init__(self, root: pathlib.Path, ifaces: dict[str, tuple[str, str]], fwd: str, all_redirects: str, dflt: tuple[str, str]) -> None:
+        self.root = root
+        #: Every `sysctl_write` the code under test made: (key, value).
+        self.writes: list[tuple[str, str]] = []
+        #: Called with the new `ip_forward` value on every change (LRO model).
+        self.on_forward: Any = None
+        (root / "conf").mkdir(parents=True)
+        self.put("ip_forward", fwd)
+        self.put("conf/all/forwarding", fwd)
+        self.put("conf/all/accept_redirects", all_redirects)
+        self.put("conf/default/forwarding", dflt[0])
+        self.put("conf/default/accept_redirects", dflt[1])
+        for name, (f, r) in ifaces.items():
+            self.put(f"conf/{name}/forwarding", f)
+            self.put(f"conf/{name}/accept_redirects", r)
+
+    def put(self, key: str, value: str) -> None:
+        path = self.root / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value + "\n", encoding="utf-8")
+
+    def get(self, key: str) -> str:
+        return (self.root / key).read_text(encoding="utf-8").strip()
+
+    def write(self, path: pathlib.Path, value: str) -> None:
+        key = path.relative_to(self.root).as_posix()
+        self.writes.append((key, value))
+        if not path.parent.exists():
+            raise FileNotFoundError(errno.ENOENT, "no such interface", str(path))
+        if key not in ("ip_forward", "conf/all/forwarding"):
+            self.put(key, value)
+            return
+        if self.get("ip_forward") == value:
+            return  # devinet_sysctl_forward: no change, no side effect
+        on = "1" if value != "0" else "0"
+        self.put("ip_forward", on)
+        self.put("conf/all/forwarding", on)
+        self.put("conf/all/accept_redirects", "0" if on == "1" else "1")
+        self.put("conf/default/forwarding", on)
+        for d in (self.root / "conf").iterdir():
+            if d.name not in ("all", "default"):
+                self.put(f"conf/{d.name}/forwarding", on)
+        if self.on_forward is not None:
+            self.on_forward(on)
+
+    def state(self) -> dict[str, str]:
+        out = {"ip_forward": self.get("ip_forward")}
+        for d in sorted((self.root / "conf").iterdir()):
+            for knob in rk.FORWARD_COUPLED_KNOBS:
+                out[f"conf/{d.name}/{knob}"] = self.get(f"conf/{d.name}/{knob}")
+        return out
+
+
+class FakeNet:
+    """`/sys/class/net` plus an `ethtool` runner over per-interface LRO
+    `(on, fixed)` state; `forward("1")` models `dev_disable_lro` on every
+    device when `ip_forward` turns on. Records every `ethtool` call."""
+
+    def __init__(self, root: pathlib.Path, lro: dict[str, tuple[bool, bool]]) -> None:
+        self.root, self.lro = root, dict(lro)
+        self.calls: list[tuple[str, ...]] = []
+        self.installed = True
+        #: Interfaces whose `ethtool -k` / `-K` fails (driver / permission).
+        self.broken_probe: set[str] = set()
+        self.broken_set: set[str] = set()
+        #: Interfaces whose LRO is `off [requested on]` (requested bit kept).
+        self.requested_on: set[str] = set()
+        #: Interfaces whose `ethtool -K lro on` exits 0 yet changes nothing.
+        self.ignores_set: set[str] = set()
+        #: Current `ip_forward` and the LRO sets made while it was still on.
+        self.forwarding = "0"
+        self.set_while_forwarding: list[str] = []
+        for name in ["lo", *lro]:
+            (root / name).mkdir(parents=True, exist_ok=True)
+
+    def forward(self, on: str) -> None:
+        self.forwarding = on
+        if on == "1":
+            for name, (_lro, fixed) in self.lro.items():
+                if not fixed:
+                    self.lro[name] = (False, False)
+
+    def ethtool(self, args: Any) -> tuple[int, str, str]:
+        args = tuple(args)
+        self.calls.append(args)
+        if not self.installed:
+            return 127, "", "ethtool not found"
+        name = args[1]
+        if name not in self.lro and name != "lo":
+            return 1, "", f"Cannot get device features: No such device ({name})"
+        if args[0] == "-k":
+            if name in self.broken_probe:
+                return 94, "", "Cannot get device feature names: Operation not supported"
+            on, fixed = self.lro.get(name, (False, True))
+            req = " [requested on]" if name in self.requested_on and not on and not fixed else ""
+            line = f"large-receive-offload: {'on' if on else 'off'}{' [fixed]' if fixed else ''}{req}"
+            return 0, f"Features for {name}:\nrx-checksumming: on\n{line}\nrx-vlan-filter: off [fixed]\n", ""
+        if args[0] == "-K" and args[2:] == ("lro", "on"):
+            if name in self.broken_set or self.lro[name][1]:
+                return 1, "", "Could not change any device features"
+            if self.forwarding == "1":
+                self.set_while_forwarding.append(name)
+            if name in self.ignores_set:
+                return 0, "", ""
+            self.lro[name] = (True, False)
+            return 0, "", ""
+        return 2, "", f"unexpected ethtool {args}"
+
+    def sets(self) -> list[tuple[str, ...]]:
+        return [c for c in self.calls if c[0] == "-K"]
+
+
+class LibIpForwardTests(TmpCase):
+    """`net.ipv4.ip_forward` is owned by the gate (the ptp CNI plugin enables
+    it at ADD): it and every knob the kernel rewrites with it are restored to
+    the recorded values at teardown, read back."""
+
+    #: A hardened router-ish host: forwarding off globally, selectively on for
+    #: `eth1`, redirects off everywhere.
+    HARDENED = {"eth0": ("0", "0"), "eth1": ("1", "0"), "lo": ("0", "1")}
+
+    def fake(self, fwd: str = "0", ifaces: dict[str, tuple[str, str]] | None = None) -> FakeIpv4Sysctl:
+        return FakeIpv4Sysctl(self.tmp / "ipv4", self.HARDENED if ifaces is None else ifaces, fwd, "0", ("0", "0"))
+
+    @contextlib.contextmanager
+    def kernel(self, fake: FakeIpv4Sysctl, net: FakeNet | None = None):
+        if net is None:  # every non-loopback interface: LRO off
+            names = [d.name for d in (fake.root / "conf").iterdir() if d.name not in ("all", "default", "lo")]
+            net = FakeNet(self.tmp / "net", {n: (False, False) for n in names})
+        fake.on_forward = net.forward
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(rk, "IPV4_SYSCTL", fake.root))
+            stack.enter_context(mock.patch.object(rk, "sysctl_write", fake.write))
+            stack.enter_context(mock.patch.object(rk, "SYS_CLASS_NET", net.root))
+            stack.enter_context(mock.patch.object(rk, "ethtool", net.ethtool))
+            yield
+
+    def gate_setup(self, fake: FakeIpv4Sysctl) -> rk.RealNode:
+        n = rk.RealNode.__new__(rk.RealNode)
+        n.ip_forward_initial, n.ip_forward_set = None, False
+        n.enable_ip_forward()
+        return n
+
+    def test_model_reproduces_inet_forward_change(self) -> None:
+        fake = self.fake()
+        with self.kernel(fake):
+            rk.sysctl_write(fake.root / "ip_forward", "1")
+            rk.sysctl_write(fake.root / "ip_forward", "0")
+        st = fake.state()
+        self.assertEqual(st["conf/all/accept_redirects"], "1")  # was hardened "0"
+        self.assertEqual(st["conf/eth1/forwarding"], "0")  # was selectively "1"
+
+    def test_snapshot_covers_every_coupled_knob(self) -> None:
+        fake = self.fake()
+        with self.kernel(fake):
+            snap = rk.ipv4_forward_snapshot()
+        self.assertEqual(snap, fake.state())
+        self.assertEqual(len(snap), 1 + 2 * (2 + len(self.HARDENED)))
+
+    def test_gate_owned_change_restores_every_affected_sysctl(self) -> None:
+        fake = self.fake()
+        before = fake.state()
+        with self.kernel(fake):
+            n = self.gate_setup(fake)
+            self.assertNotEqual(fake.state(), before)  # the kernel side effect happened
+            fake.put("conf/veth1234/forwarding", "1")  # a pod veth that is still up
+            fake.put("conf/veth1234/accept_redirects", "1")
+            res = n.ip_forward_step()
+        self.assertIsNone(res)
+        after = fake.state()
+        self.assertEqual({k: v for k, v in after.items() if "veth1234" not in k}, before)
+
+    def test_vanished_interface_is_skipped_others_verified(self) -> None:
+        fake = self.fake()
+        before = fake.state()
+        with self.kernel(fake):
+            n = self.gate_setup(fake)
+            shutil.rmtree(fake.root / "conf" / "eth0")  # gone before teardown
+            res = n.ip_forward_step()
+        self.assertIsNone(res)
+        self.assertEqual(fake.state(), {k: v for k, v in before.items() if "/eth0/" not in k})
+
+    def test_already_on_is_untouched(self) -> None:
+        fake = self.fake(fwd="1", ifaces={"eth0": ("1", "0")})
+        before = fake.state()
+        with self.kernel(fake):
+            n = self.gate_setup(fake)
+            self.assertFalse(n.ip_forward_set)
+            self.assertIsNone(n.ip_forward_step())
+        self.assertEqual(fake.state(), before)
+
+    def test_foreign_change_fails_and_is_restored(self) -> None:
+        fake = self.fake()
+        before = fake.state()
+        with self.kernel(fake):
+            n = rk.RealNode.__new__(rk.RealNode)
+            n.ip_forward_initial, n.ip_forward_set, n.lro_restore = rk.ipv4_forward_snapshot(), False, []
+            rk.sysctl_write(fake.root / "ip_forward", "1")  # not the gate
+            res = n.ip_forward_step()
+        self.assertIn("not by the gate", res or "")
+        self.assertEqual(fake.state(), before)
+
+    def test_restore_that_does_not_stick_fails(self) -> None:
+        fake = self.fake()
+        real_write = fake.write
+
+        def sticky(path: pathlib.Path, value: str) -> None:
+            if path.name == "accept_redirects" and path.parent.name == "all" and value == "0":
+                return  # e.g. a sysctl daemon / LSM refusing the hardened value
+            real_write(path, value)
+
+        with self.kernel(fake):
+            n = self.gate_setup(fake)
+            with mock.patch.object(rk, "sysctl_write", sticky):
+                res = n.ip_forward_step()
+        self.assertIn("net.ipv4.conf.all.accept_redirects", res or "")
+
+    def test_already_on_external_hardening_is_never_reverted(self) -> None:
+        """Astra R9 P1 #3: `ip_forward` already `1` -> the gate owns nothing; an
+        external `eth0.accept_redirects` `1 -> 0` during the run survives a
+        teardown that writes nothing (no sysctl, no ethtool)."""
+        fake = self.fake(fwd="1", ifaces={"eth0": ("1", "1"), "eth1": ("1", "0")})
+        net = FakeNet(self.tmp / "net", {"eth0": (True, False), "eth1": (False, False)})
+        with self.kernel(fake, net):
+            n = self.gate_setup(fake)
+            self.assertFalse(n.ip_forward_set)
+            self.assertIsNone(n.ip_forward_initial)
+            self.assertEqual(n.lro_restore, [])
+            fake.put("conf/eth0/accept_redirects", "0")  # concurrent host hardening
+            self.assertIsNone(n.ip_forward_step())
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(net.calls, [])
+        self.assertEqual(fake.get("conf/eth0/accept_redirects"), "0")
+        self.assertEqual(fake.get("ip_forward"), "1")
+        self.assertEqual(net.lro["eth0"], (True, False))
+
+    def test_lro_disabled_by_forwarding_is_restored(self) -> None:
+        """Astra R9 P1 #4 (a)+(b): LRO `on` before the gate's `0 -> 1` is back
+        `on` after `1 -> 0`; `off` and `on [fixed]` interfaces are never set."""
+        fake = self.fake(ifaces={"eth0": ("0", "0"), "eth1": ("0", "0"), "eth2": ("0", "0"), "lo": ("0", "1")})
+        net = FakeNet(self.tmp / "net", {"eth0": (True, False), "eth1": (False, False), "eth2": (True, True)})
+        before = fake.state()
+        with self.kernel(fake, net):
+            n = self.gate_setup(fake)
+            self.assertTrue(n.ip_forward_set)
+            self.assertEqual(n.lro_restore, ["eth0"])
+            self.assertEqual(net.lro["eth0"], (False, False))  # dev_disable_lro
+            self.assertEqual(net.sets(), [])
+            res = n.ip_forward_step()
+        self.assertIsNone(res)
+        self.assertEqual(fake.state(), before)
+        self.assertEqual(net.lro, {"eth0": (True, False), "eth1": (False, False), "eth2": (True, True)})
+        self.assertEqual(net.sets(), [("-K", "eth0", "lro", "on")])
+        # LRO is restored only after `ip_forward` is back off.
+        self.assertEqual(fake.writes[0], ("ip_forward", "1"))
+        self.assertIn(("ip_forward", "0"), fake.writes)
+        self.assertEqual(net.set_while_forwarding, [])
+
+    def test_lro_restore_failure_fails_teardown(self) -> None:
+        fake = self.fake(ifaces={"eth0": ("0", "0")})
+        net = FakeNet(self.tmp / "net", {"eth0": (True, False)})
+        with self.kernel(fake, net):
+            n = self.gate_setup(fake)
+            net.broken_set.add("eth0")
+            res = n.ip_forward_step()
+        self.assertIn("LRO of eth0 not restored", res or "")
+        self.assertEqual(fake.get("ip_forward"), "0")
+
+    def test_lro_set_that_does_not_stick_fails_teardown(self) -> None:
+        """Astra R10 P1 #5: `ethtool -K eth0 lro on` exits 0 but the
+        post-restore `ethtool -k eth0` read-back still reports `off`: teardown
+        fails (the exit code alone is never trusted)."""
+        fake = self.fake(ifaces={"eth0": ("0", "0")})
+        net = FakeNet(self.tmp / "net", {"eth0": (True, False)})
+        with self.kernel(fake, net):
+            n = self.gate_setup(fake)
+            net.ignores_set.add("eth0")
+            res = n.ip_forward_step()
+        self.assertEqual(net.sets(), [("-K", "eth0", "lro", "on")])
+        self.assertEqual(net.lro["eth0"], (False, False))
+        self.assertIn("LRO of eth0 not restored to on (reads (False, False))", res or "")
+        self.assertEqual(fake.get("ip_forward"), "0")
+
+    def test_failed_ip_forward_restore_skips_every_lro_set(self) -> None:
+        """Astra R10 P1 #4: when restoring `ip_forward = 0` fails (denied) or
+        does not stick (still `1`), no `ethtool -K` runs at all (forwarding
+        would just disable LRO again) and teardown fails."""
+        for case in ("denied", "stays-1"):
+            with self.subTest(case=case):
+                root = self.tmp / case
+                fake = FakeIpv4Sysctl(root / "ipv4", {"eth0": ("0", "0"), "eth1": ("0", "0")}, "0", "0", ("0", "0"))
+                net = FakeNet(root / "net", {"eth0": (True, False), "eth1": (True, False)})
+                real_write = fake.write
+
+                def blocked(path: pathlib.Path, value: str, case: str = case, fake: FakeIpv4Sysctl = fake, real_write: Any = real_write) -> None:
+                    # `conf/all/forwarding` is the same kernel value as `ip_forward`.
+                    if path.relative_to(fake.root).as_posix() in ("ip_forward", "conf/all/forwarding") and value == "0":
+                        if case == "denied":
+                            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                        return  # e.g. an LSM / sysctl daemon keeping it on
+                    real_write(path, value)
+
+                with self.kernel(fake, net):
+                    n = self.gate_setup(fake)
+                    self.assertEqual(n.lro_restore, ["eth0", "eth1"])
+                    with mock.patch.object(rk, "sysctl_write", blocked):
+                        res = n.ip_forward_step()
+                self.assertEqual(fake.get("ip_forward"), "1")
+                self.assertEqual(net.sets(), [], "no ethtool -K while forwarding")
+                self.assertEqual(net.set_while_forwarding, [])
+                self.assertIn("LRO restore skipped", res or "")
+                self.assertIn("net.ipv4.ip_forward", res or "")
+                self.assertEqual(net.lro, {"eth0": (False, False), "eth1": (False, False)})
+
+    def test_denied_ip_forward_write_skips_lro_even_when_read_back_is_0(self) -> None:
+        """Astra R11 P1 #3: ONLY the `net.ipv4.ip_forward` write is denied
+        (`EACCES`); the later `conf/all/forwarding` restore succeeds and resets
+        the shared kernel value, so `ip_forward` reads back `"0"`. The failed
+        `ip_forward` write alone still gates the LRO restore: zero `ethtool -K`
+        calls and teardown fails (read-back `"0"` is never enough)."""
+        fake = self.fake(ifaces={"eth0": ("0", "0"), "eth1": ("0", "0")})
+        net = FakeNet(self.tmp / "net", {"eth0": (True, False), "eth1": (True, False)})
+        real_write = fake.write
+
+        def denied(path: pathlib.Path, value: str) -> None:
+            if path.relative_to(fake.root).as_posix() == "ip_forward" and value == "0":
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            real_write(path, value)
+
+        with self.kernel(fake, net):
+            n = self.gate_setup(fake)
+            self.assertEqual(n.lro_restore, ["eth0", "eth1"])
+            with mock.patch.object(rk, "sysctl_write", denied):
+                res = n.ip_forward_step()
+        self.assertEqual(fake.get("ip_forward"), "0", "conf/all/forwarding reset the shared value")
+        self.assertIn(("conf/all/forwarding", "0"), fake.writes)
+        self.assertEqual(net.sets(), [], "no ethtool -K after a failed ip_forward write")
+        self.assertIn("net.ipv4.ip_forward restore to '0' failed", res or "")
+        self.assertIn("LRO restore skipped", res or "")
+        self.assertEqual(net.lro, {"eth0": (False, False), "eth1": (False, False)})
+
+    def test_lro_requested_on_fails_closed_before_ip_forward(self) -> None:
+        """Astra R10 P1 #3: an interface whose LRO reads `off [requested on]`
+        would have that requested bit cleared by `dev_disable_lro` on the
+        `0 -> 1` flip: setup refuses before `ip_forward = 1` is written."""
+        fake = self.fake(ifaces={"eth0": ("0", "0"), "eth1": ("0", "0")})
+        net = FakeNet(self.tmp / "net", {"eth0": (True, False), "eth1": (False, False)})
+        net.requested_on.add("eth1")
+        before = fake.state()
+        with self.kernel(fake, net):
+            n = rk.RealNode.__new__(rk.RealNode)
+            with self.assertRaises(rk.GateError) as ctx:
+                n.enable_ip_forward()
+            self.assertIsNone(n.ip_forward_step())
+        msg = str(ctx.exception)
+        self.assertIn("LRO of eth1 reads `off [requested on]`", msg)
+        self.assertIn("refusing to enable net.ipv4.ip_forward", msg)
+        self.assertIn("enable net.ipv4.ip_forward before the gate", msg)
+        self.assertFalse(n.ip_forward_set)
+        self.assertNotIn(("ip_forward", "1"), fake.writes)
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(fake.state(), before)
+        self.assertEqual(net.sets(), [])
+
+    def test_lro_vanished_interface_is_skipped(self) -> None:
+        fake = self.fake(ifaces={"eth0": ("0", "0")})
+        net = FakeNet(self.tmp / "net", {"eth0": (True, False), "veth9": (True, False)})
+        with self.kernel(fake, net):
+            n = self.gate_setup(fake)
+            self.assertEqual(n.lro_restore, ["eth0", "veth9"])
+            shutil.rmtree(net.root / "veth9")
+            del net.lro["veth9"]
+            self.assertIsNone(n.ip_forward_step())
+        self.assertEqual(net.sets(), [("-K", "eth0", "lro", "on")])
+
+    def test_unprobeable_lro_fails_closed_before_ip_forward(self) -> None:
+        """Astra R9 P1 #4 (c): an LRO state that cannot be probed (and so not
+        verified or restored) -- driver error or no `ethtool` at all -- fails
+        setup before `ip_forward = 1` is written; nothing is changed."""
+        for case in ("probe", "missing"):
+            with self.subTest(case=case):
+                root = self.tmp / case
+                fake = FakeIpv4Sysctl(root / "ipv4", {"eth0": ("0", "0"), "eth1": ("0", "0")}, "0", "0", ("0", "0"))
+                net = FakeNet(root / "net", {"eth0": (False, False), "eth1": (True, False)})
+                if case == "probe":
+                    net.broken_probe.add("eth1")
+                else:
+                    net.installed = False
+                before = fake.state()
+                with self.kernel(fake, net):
+                    n = rk.RealNode.__new__(rk.RealNode)
+                    with self.assertRaises(rk.GateError) as ctx:
+                        n.enable_ip_forward()
+                    self.assertIsNone(n.ip_forward_step())
+                self.assertIn("refusing to enable net.ipv4.ip_forward", str(ctx.exception))
+                self.assertFalse(n.ip_forward_set)
+                self.assertEqual(fake.writes, [])
+                self.assertEqual(fake.state(), before)
+                self.assertEqual(net.sets(), [])
+                self.assertEqual(net.lro["eth1"], (True, False))
+
+    def test_lro_state_parsing(self) -> None:
+        self.assertEqual(rk.lro_state("large-receive-offload: on\n"), (True, False))
+        self.assertEqual(rk.lro_state("\tlarge-receive-offload: off [fixed]\n"), (False, True))
+        self.assertEqual(rk.lro_state("large-receive-offload: on [fixed]"), (True, True))
+        self.assertEqual(rk.lro_state("large-receive-offload: off [requested on]"), (False, False))
+        self.assertTrue(rk.lro_requested_on("\tlarge-receive-offload: off [requested on]\n"))
+        self.assertFalse(rk.lro_requested_on("large-receive-offload: off [fixed] [requested on]"))
+        self.assertFalse(rk.lro_requested_on("large-receive-offload: on [requested off]"))
+        self.assertFalse(rk.lro_requested_on("large-receive-offload: off\nrx-checksumming: off [requested on]"))
+        self.assertFalse(rk.lro_requested_on("large-receive-offload: on\n"))
+        self.assertIsNone(rk.lro_state("rx-checksumming: on\n"))
+        self.assertIsNone(rk.lro_state("large-receive-offload: maybe"))
 
 
 class LibVerdictTests(unittest.TestCase):
@@ -947,7 +1383,7 @@ class StubNode:
 
     def setup(self) -> rk.RealNodeArgs:
         x = pathlib.Path("/nonexistent")
-        return rk.RealNodeArgs(x / "rt.sock", x, rk.CGROUP_ROOT / "rkkr-stub", x, x, "127.0.0.1:1")
+        return rk.RealNodeArgs(x / "rt.sock", x, rk.CGROUP_ROOT / "rkkr-stub", x, x, "127.0.0.1:1", "192.0.2.10")
 
     def teardown_steps(self, diagnostics: list[str]):  # noqa: ANN201
         scope = rk.RunScope(os.getpid(), None, frozenset(), (str(self.run_pin.path),))

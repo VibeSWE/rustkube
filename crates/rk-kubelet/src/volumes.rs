@@ -182,6 +182,37 @@ pub trait VolumeManager: Send + Sync + 'static {
     /// # Errors
     /// [`ErrorKind::Volume`].
     fn list_pods(&self) -> Result<Vec<String>>;
+    /// Node-owned-runtime shutdown (`Kubelet::teardown_all_pods_for_shutdown`,
+    /// after every pod's containers were stopped): detaches every
+    /// tmpfs-backed PAYLOAD volume of `pod_uid` — Secret, ConfigMap,
+    /// downwardAPI, the projected `kube-api-access-*` token volume — so no
+    /// token / Secret bytes outlive the process that owns the runtime; the
+    /// next [`Self::setup`] re-projects them (fresh tmpfs and payload). An
+    /// `emptyDir.medium: Memory` tmpfs is KEPT mounted: the pod (same UID)
+    /// lives on across an orderly restart, and Kubernetes keeps `emptyDir`
+    /// contents for the pod's whole lifetime (the restart's setup adopts the
+    /// mount); [`Self::teardown`] (pod deletion / orphan cleanup) unmounts it.
+    /// Which mounts are kept is decided from kubelet-owned metadata outside
+    /// every volume mount, never from anything a workload can write inside
+    /// one: a mount is kept only when the kubelet marked it as a memory
+    /// `emptyDir` or — an unmarked mount left by a kubelet that predates the
+    /// markers — when `trusted_memory_empty_dirs` (the `medium: Memory`
+    /// `emptyDir` names of the pod's trusted API spec, see
+    /// [`memory_empty_dir_names`]; empty when unknown) lists it. Every other
+    /// mount (payload-marked or unknown) is released, so a legacy Secret
+    /// tmpfs never outlives the runtime. Directories and disk-backed
+    /// contents stay in place. Idempotent; returns how many mounts were
+    /// released.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn release_memory_volumes(
+        &self,
+        _pod_uid: &str,
+        _trusted_memory_empty_dirs: &BTreeSet<String>,
+    ) -> Result<usize> {
+        Ok(0)
+    }
     /// Writes a kubelet-managed per-pod file (e.g. `etc-resolv.conf`) under
     /// `<root>/pods/<pod_uid>/<name>` and returns its host path and pinned
     /// `O_PATH` handle. Cleaned up automatically by [`Self::teardown`].
@@ -1286,6 +1317,210 @@ fn same_inode(parent: &std::fs::File, name: &str, fd: &std::os::fd::OwnedFd) -> 
     }
 }
 
+/// Kubelet-owned sibling of `<pod>/volumes`: one empty marker file per
+/// projected PAYLOAD volume (Secret / ConfigMap / downwardAPI / projected,
+/// e.g. `kube-api-access-*`) of the pod. A marker is created BEFORE the
+/// volume's tmpfs is mounted (setup fails closed when it cannot be) and only
+/// goes away with the pod directory, after every unmount. It lives outside
+/// every volume mount, so no workload can create, remove or spoof it, and a
+/// payload whose first projection failed before publishing `..data` is
+/// still recorded.
+const PAYLOAD_MARKERS_DIR: &str = "payload-volumes";
+
+/// Kubelet-owned sibling of `<pod>/volumes`: one empty marker file per
+/// `medium: Memory` `emptyDir` of the pod, created BEFORE its tmpfs is
+/// mounted (or adopted after a restart), removed with the pod directory.
+/// Like [`PAYLOAD_MARKERS_DIR`] it lives outside every volume mount; it is
+/// the ONLY on-disk evidence that keeps a tmpfs mounted across the shutdown
+/// release (a workload-created `..data` inside the mount never counts).
+const EMPTY_DIR_MARKERS_DIR: &str = "emptydir-volumes";
+
+/// The pod's opened kubelet-owned kind-marker directories (`None`: absent).
+#[derive(Clone, Copy, Debug, Default)]
+struct KindMarkers<'a> {
+    /// [`PAYLOAD_MARKERS_DIR`].
+    payload: Option<&'a std::fs::File>,
+    /// [`EMPTY_DIR_MARKERS_DIR`].
+    empty_dir: Option<&'a std::fs::File>,
+}
+
+/// Records `name` in the kind-marker directory `markers` (idempotent; never
+/// follows a symlink).
+fn mark_volume(markers: Option<&std::fs::File>, name: &str) -> Result<()> {
+    use rk_mount::rustix::fs::{Mode, OFlags, openat};
+    rk_projected::validate_volume_name(name).map_err(|e| vol_err(name, &e))?;
+    let Some(markers) = markers else {
+        return Err(err(
+            ErrorKind::Volume,
+            format!("volume {name:?}: no kind marker directory"),
+        ));
+    };
+    openat(
+        markers,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map(|_fd| ())
+    .map_err(|e| err(ErrorKind::Volume, format!("mark volume {name:?}: {e}")))
+}
+
+/// The kubelet recorded `name` in the kind-marker directory `markers`
+/// ([`mark_volume`]). Only `ENOENT` means "not recorded": any other lookup
+/// failure (`EIO`, `ENOTDIR`, `EACCES`, ...) is an error, so unreadable
+/// kubelet metadata is never mistaken for an absent marker.
+fn volume_marked(markers: Option<&std::fs::File>, name: &str) -> Result<bool> {
+    use rk_mount::rustix::fs::{AtFlags, FileType, statat};
+    use rk_mount::rustix::io::Errno;
+    let Some(markers) = markers else {
+        return Ok(false);
+    };
+    match statat(markers, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => Ok(FileType::from_raw_mode(st.st_mode) == FileType::RegularFile),
+        Err(e) if e == Errno::NOENT => Ok(false),
+        Err(e) => Err(err(
+            ErrorKind::Volume,
+            format!("volume {name:?}: kind marker lookup: {e}"),
+        )),
+    }
+}
+
+/// Names of the `medium: Memory` `emptyDir` volumes of a trusted pod spec
+/// (the API object from the kubelet's pod cache — never anything a
+/// workload can write). The shutdown release keeps an UNMARKED mount (left
+/// by a kubelet that predates [`EMPTY_DIR_MARKERS_DIR`]) only when its name
+/// is listed here.
+#[must_use]
+pub fn memory_empty_dir_names(spec: &v1::PodSpec) -> BTreeSet<String> {
+    spec.volumes
+        .iter()
+        .filter(|v| {
+            v.volume_source
+                .empty_dir
+                .as_ref()
+                .is_some_and(|ed| ed.medium == "Memory")
+        })
+        .map(|v| v.name.clone())
+        .collect()
+}
+
+/// Which teardown pass enumerates a pod's volume directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TeardownMode {
+    /// Orderly node shutdown: the pod lives on (same UID after the restart).
+    ShutdownRelease,
+    /// Pod deletion / orphan cleanup: the pod directory goes away.
+    PodDeletion,
+}
+
+/// What kubelet-owned metadata (never the workload-writable mount) says
+/// about one enumerated volume.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecordedKind {
+    /// Marked in [`PAYLOAD_MARKERS_DIR`] (wins over every other record).
+    Payload,
+    /// Marked in [`EMPTY_DIR_MARKERS_DIR`], or — unmarked legacy mount — a
+    /// `medium: Memory` `emptyDir` per the trusted pod spec
+    /// ([`memory_empty_dir_names`]).
+    MemoryEmptyDir,
+    /// No marker and no trusted `emptyDir` record (e.g. a Secret tmpfs left
+    /// by a crashed kubelet that predates the markers): treated as payload,
+    /// so a legacy Secret / token tmpfs never outlives the runtime.
+    Unknown,
+}
+
+/// Classifies `name` from the kind markers, then the trusted spec names.
+/// Fails on any marker lookup error other than `ENOENT` ([`volume_marked`]).
+fn recorded_kind(
+    markers: KindMarkers<'_>,
+    trusted_memory_empty_dirs: &BTreeSet<String>,
+    name: &str,
+) -> Result<RecordedKind> {
+    Ok(if volume_marked(markers.payload, name)? {
+        RecordedKind::Payload
+    } else if volume_marked(markers.empty_dir, name)? || trusted_memory_empty_dirs.contains(name) {
+        RecordedKind::MemoryEmptyDir
+    } else {
+        RecordedKind::Unknown
+    })
+}
+
+/// Pure detach decision for one enumerated volume directory. Pod deletion
+/// detaches every mount; the shutdown release keeps ONLY mounts recorded as
+/// a memory `emptyDir` ([`RecordedKind::MemoryEmptyDir`]) and detaches
+/// everything else (payload-marked or unknown). Nothing inside the
+/// workload-writable mount is consulted: a `..data` planted in a marked
+/// memory `emptyDir` keeps it mounted, and a payload tmpfs whose first
+/// projection failed (no `..data`) is still detached.
+const fn detach_volume(mode: TeardownMode, is_mount: bool, kind: RecordedKind) -> bool {
+    is_mount
+        && (matches!(mode, TeardownMode::PodDeletion)
+            || !matches!(kind, RecordedKind::MemoryEmptyDir))
+}
+
+/// [`detach_volume`] for one enumerated volume, classifying it
+/// ([`recorded_kind`]) only when the answer matters: the shutdown release
+/// of a mount (pod deletion detaches every mount whatever its kind). A
+/// marker lookup failure KEEPS that mount — a memory `emptyDir`'s data is
+/// never silently discarded — and is recorded in `failed` (the first one
+/// wins) for the caller to report after releasing every other volume.
+fn detach_decision(
+    mode: TeardownMode,
+    is_mount: bool,
+    markers: KindMarkers<'_>,
+    trusted_memory_empty_dirs: &BTreeSet<String>,
+    name: &str,
+    failed: &mut Option<Error>,
+) -> bool {
+    if !is_mount || mode == TeardownMode::PodDeletion {
+        return is_mount;
+    }
+    match recorded_kind(markers, trusted_memory_empty_dirs, name) {
+        Ok(kind) => detach_volume(mode, is_mount, kind),
+        Err(e) => {
+            if failed.is_none() {
+                *failed = Some(e);
+            }
+            false
+        }
+    }
+}
+
+/// The mount-table side of a teardown pass, statically dispatched: the
+/// kernel ([`KernelMounts`]) in production, an in-memory table in the
+/// unprivileged unit tests (which therefore always run every assertion).
+trait MountTable {
+    /// Whether `vol` — pinned `O_PATH` beneath `parent`, at host `path` — is
+    /// the root of a mount.
+    fn is_mount_root(
+        &self,
+        parent: &std::fs::File,
+        vol: &std::os::fd::OwnedFd,
+        path: &Path,
+    ) -> bool;
+    /// Lazily (`MNT_DETACH`) unmounts the mount at `path`.
+    fn detach(&self, path: &Path) -> core::result::Result<(), rk_mount::rustix::io::Errno>;
+}
+
+/// [`MountTable`] over the kernel (mount-root check, `umount2(2)`).
+#[derive(Clone, Copy, Debug)]
+struct KernelMounts;
+
+impl MountTable for KernelMounts {
+    fn is_mount_root(
+        &self,
+        parent: &std::fs::File,
+        vol: &std::os::fd::OwnedFd,
+        _path: &Path,
+    ) -> bool {
+        rk_mount::is_mount_root(parent, vol).unwrap_or(false)
+    }
+
+    fn detach(&self, path: &Path) -> core::result::Result<(), rk_mount::rustix::io::Errno> {
+        rk_mount::rustix::mount::unmount(path, rk_mount::rustix::mount::UnmountFlags::DETACH)
+    }
+}
+
 impl HostVolumeManager {
     /// Volumes under `<root_dir>/pods`. `memory_backed = false` stores Secret /
     /// token / `Memory` volumes on disk (unprivileged test hosts only).
@@ -1454,12 +1689,19 @@ impl HostVolumeManager {
     fn materialize(
         &self,
         parent: &std::fs::File,
+        markers: KindMarkers<'_>,
         plan: &VolumePlan,
         payload: Option<&Payload>,
     ) -> Result<std::os::fd::OwnedFd> {
         let name = plan.name.as_str();
         match (&plan.kind, payload) {
             (VolumeKind::EmptyDir { memory, size_limit }, _) => {
+                if *memory {
+                    // Kubelet-owned kind metadata first (also when adopting a
+                    // mount left by an older kubelet): only a marked memory
+                    // `emptyDir` survives the shutdown release.
+                    mark_volume(markers.empty_dir, name)?;
+                }
                 let medium = if *memory && self.memory_backed {
                     rk_projected::EmptyDirMedium::Memory {
                         size_limit_bytes: *size_limit,
@@ -1472,6 +1714,9 @@ impl HostVolumeManager {
                 pin_child(parent, name)
             }
             (VolumeKind::Payload { memory, .. }, Some(validated)) => {
+                // Kubelet-owned kind metadata first: a tmpfs is never mounted
+                // without it (the shutdown release relies on it).
+                mark_volume(markers.payload, name)?;
                 let vol = if *memory && self.memory_backed {
                     rk_projected::setup_memory_backed_dir(parent, name, None)
                 } else {
@@ -1502,6 +1747,7 @@ impl HostVolumeManager {
     fn setup_locked(
         &self,
         parent: &std::fs::File,
+        markers: KindMarkers<'_>,
         plans: &[VolumePlan],
         prepared: Vec<Prepared>,
         state: &mut StripeState,
@@ -1539,7 +1785,7 @@ impl HostVolumeManager {
                         Some(fd) if current => fd,
                         _ => {
                             state.written.remove(&key);
-                            let fd = self.materialize(parent, plan, payload.as_ref())?;
+                            let fd = self.materialize(parent, markers, plan, payload.as_ref())?;
                             let data = if payload.is_some() {
                                 data_target(&fd)
                             } else {
@@ -1571,11 +1817,28 @@ impl HostVolumeManager {
     /// Under the stripe: enumerate the pod's volume directory (into the
     /// pre-allocated `dirents` buffer), forget each volume's fingerprint,
     /// unmount tmpfs-backed volumes (path built in the pre-allocated
-    /// `scratch`), then remove the pod directory. Returns the number of
-    /// volume entries enumerated.
+    /// `scratch`), then remove the pod directory (only when `root` is given).
+    /// Returns the number of volume entries enumerated and of tmpfs-backed
+    /// volumes detached.
+    ///
+    /// Without `root` (the shutdown release, the pod lives on) every mount
+    /// is detached — payload volumes (Secret / ConfigMap / downwardAPI /
+    /// projected, e.g. `kube-api-access-*`, recorded in the pod's
+    /// [`PAYLOAD_MARKERS_DIR`]) and unknown legacy mounts alike, re-projected
+    /// by the next setup — EXCEPT a `medium: Memory` `emptyDir` tmpfs
+    /// recorded in [`EMPTY_DIR_MARKERS_DIR`] or, unmarked, listed in
+    /// `trusted_memory_empty_dirs` (the trusted pod spec): its
+    /// workload-written contents must survive a same-UID kubelet restart
+    /// (the restart adopts the mount, see [`rk_projected::setup_volume_dir`]);
+    /// it is detached by the pod's real teardown (deletion / orphan cleanup)
+    /// only. See [`recorded_kind`] and [`detach_decision`]: a kind-marker
+    /// lookup error keeps that mount and fails the release.
     #[allow(clippy::too_many_arguments)]
-    fn teardown_locked(
+    fn teardown_locked<M: MountTable>(
+        mounts: &M,
         parent: Option<&std::fs::File>,
+        markers: KindMarkers<'_>,
+        trusted_memory_empty_dirs: &BTreeSet<String>,
         dir: &Path,
         scratch: &mut PathBuf,
         dirents: &mut [core::mem::MaybeUninit<u8>],
@@ -1583,9 +1846,16 @@ impl HostVolumeManager {
         pod_uid: &str,
         pod_dir: &Path,
         state: &mut StripeState,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
         use rk_mount::rustix::fs::{Mode, OFlags, RawDir, openat};
         let mut seen = 0usize;
+        let mut detached = 0usize;
+        let mut lookup_failed: Option<Error> = None;
+        let mode = if root.is_some() {
+            TeardownMode::PodDeletion
+        } else {
+            TeardownMode::ShutdownRelease
+        };
         if let Some(parent) = parent {
             let mut it = RawDir::new(parent, dirents);
             while let Some(entry) = it.next() {
@@ -1601,26 +1871,37 @@ impl HostVolumeManager {
                 seen = seen.saturating_add(1);
                 state.written.remove(&volume_key(pod_uid, name));
                 // Unmount a tmpfs-backed volume (Secret / token / `Memory`).
-                let is_mount = openat(
+                let vol = openat(
                     parent,
                     raw,
                     OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
                 )
-                .ok()
-                .and_then(|d| rk_mount::is_mount_root(parent, &d).ok())
-                .unwrap_or(false);
-                if is_mount {
-                    scratch.as_mut_os_string().clear();
-                    scratch.push(dir);
-                    scratch.push(name);
-                    rk_mount::rustix::mount::unmount(
-                        scratch.as_path(),
-                        rk_mount::rustix::mount::UnmountFlags::DETACH,
-                    )
-                    .map_err(|e| err(ErrorKind::Volume, format!("umount {name}: {e}")))?;
+                .ok();
+                scratch.as_mut_os_string().clear();
+                scratch.push(dir);
+                scratch.push(name);
+                let is_mount = vol
+                    .as_ref()
+                    .is_some_and(|d| mounts.is_mount_root(parent, d, scratch.as_path()));
+                if detach_decision(
+                    mode,
+                    is_mount,
+                    markers,
+                    trusted_memory_empty_dirs,
+                    name,
+                    &mut lookup_failed,
+                ) {
+                    mounts
+                        .detach(scratch.as_path())
+                        .map_err(|e| err(ErrorKind::Volume, format!("umount {name}: {e}")))?;
+                    detached = detached.saturating_add(1);
                 }
             }
+        }
+        // A kept mount whose kind markers were unreadable fails the release.
+        if let Some(e) = lookup_failed {
+            return Err(e);
         }
         if let Some(root) = root {
             if pod_dir.exists() {
@@ -1628,12 +1909,81 @@ impl HostVolumeManager {
                     .map_err(|e| err(ErrorKind::Volume, format!("remove pod dir: {e}")))?;
             }
         }
-        Ok(seen)
+        Ok((seen, detached))
+    }
+
+    /// [`VolumeManager::release_memory_volumes`]: under the stripe, the same
+    /// enumerate-and-detach pass as [`Self::teardown_locked`] WITHOUT removing
+    /// the pod directory (`root: None`: every mount but a recorded memory
+    /// `emptyDir`, which is kept). Returns the number of mounts detached.
+    fn release_memory_counted(
+        &self,
+        pod_uid: &str,
+        trusted_memory_empty_dirs: &BTreeSet<String>,
+    ) -> Result<usize> {
+        self.release_memory_counted_with(&KernelMounts, pod_uid, trusted_memory_empty_dirs)
+    }
+
+    /// [`Self::release_memory_counted`] over the given [`MountTable`].
+    fn release_memory_counted_with<M: MountTable>(
+        &self,
+        mounts: &M,
+        pod_uid: &str,
+        trusted_memory_empty_dirs: &BTreeSet<String>,
+    ) -> Result<usize> {
+        let dir = self.volumes_dir(pod_uid)?;
+        let pod_dir = self.pods_dir.join(pod_uid);
+        let payload_dir = pod_dir.join(PAYLOAD_MARKERS_DIR);
+        let empty_dir_dir = pod_dir.join(EMPTY_DIR_MARKERS_DIR);
+        let mut dirents = vec![core::mem::MaybeUninit::<u8>::uninit(); TEARDOWN_DIRENT_BUF];
+        let mut scratch = PathBuf::with_capacity(dir.as_os_str().len().saturating_add(258));
+        let mut state = self.stripe(pod_uid);
+        let parent = open_dir_if_exists(&dir);
+        let payload = open_dir_if_exists(&payload_dir);
+        let empty_dir = open_dir_if_exists(&empty_dir_dir);
+        let (parent, payload, empty_dir) = match (parent, payload, empty_dir) {
+            (Ok(p), Ok(m), Ok(e)) => (p, m, e),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                drop(state);
+                return Err(e);
+            }
+        };
+        let markers = KindMarkers {
+            payload: payload.as_ref(),
+            empty_dir: empty_dir.as_ref(),
+        };
+        let out = Self::teardown_locked(
+            mounts,
+            parent.as_ref(),
+            markers,
+            trusted_memory_empty_dirs,
+            &dir,
+            &mut scratch,
+            &mut dirents,
+            None,
+            pod_uid,
+            &pod_dir,
+            &mut state,
+        )
+        .map(|(_, detached)| detached);
+        drop(state);
+        out
     }
 
     /// [`VolumeManager::teardown`], returning the number of volume entries
     /// enumerated under the stripe.
     fn teardown_counted(&self, pod_uid: &str) -> Result<usize> {
+        self.teardown_counted_with(&KernelMounts, pod_uid)
+            .map(|(seen, _)| seen)
+    }
+
+    /// [`Self::teardown_counted`] over the given [`MountTable`]: the volume
+    /// entries enumerated and the mounts detached.
+    fn teardown_counted_with<M: MountTable>(
+        &self,
+        mounts: &M,
+        pod_uid: &str,
+    ) -> Result<(usize, usize)> {
         let dir = self.volumes_dir(pod_uid)?;
         // Buffers first; the stripe is taken **before** the `volumes` parent
         // (and the pods root) is opened, so the directory enumerated,
@@ -1654,8 +2004,12 @@ impl HostVolumeManager {
                 return Err(e);
             }
         };
+        // Pod deletion detaches every mount: no kind metadata needed.
         let out = Self::teardown_locked(
+            mounts,
             parent.as_ref(),
+            KindMarkers::default(),
+            &BTreeSet::new(),
             &dir,
             &mut scratch,
             &mut dirents,
@@ -1690,6 +2044,20 @@ fn pin_child(parent: &std::fs::File, name: &str) -> Result<std::os::fd::OwnedFd>
 }
 
 impl HostVolumeManager {
+    /// Creates (when `needed`) and opens the pod's kind-marker directory
+    /// `<pod>/<sub>` ([`PAYLOAD_MARKERS_DIR`] / [`EMPTY_DIR_MARKERS_DIR`]).
+    fn marker_dir(&self, pod_uid: &str, sub: &str, needed: bool) -> Result<Option<std::fs::File>> {
+        if !needed {
+            return Ok(None);
+        }
+        let path = self.pods_dir.join(pod_uid).join(sub);
+        std::fs::create_dir_all(&path)
+            .map_err(|e| err(ErrorKind::Volume, format!("mkdir {}: {e}", path.display())))?;
+        std::fs::File::open(&path)
+            .map(Some)
+            .map_err(|e| err(ErrorKind::Volume, format!("open {}: {e}", path.display())))
+    }
+
     /// Setup of the locally materialised kinds (everything but CSI).
     fn setup_local(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
         // Everything that allocates — paths, names, map keys, output slots,
@@ -1700,6 +2068,25 @@ impl HostVolumeManager {
             .map_err(|e| err(ErrorKind::Volume, format!("mkdir {}: {e}", dir.display())))?;
         let parent = std::fs::File::open(&dir)
             .map_err(|e| err(ErrorKind::Volume, format!("open {}: {e}", dir.display())))?;
+        // Kubelet-owned kind markers (outside every volume mount).
+        let payload_markers = self.marker_dir(
+            pod_uid,
+            PAYLOAD_MARKERS_DIR,
+            plans
+                .iter()
+                .any(|p| matches!(p.kind, VolumeKind::Payload { .. })),
+        )?;
+        let empty_dir_markers = self.marker_dir(
+            pod_uid,
+            EMPTY_DIR_MARKERS_DIR,
+            plans
+                .iter()
+                .any(|p| matches!(p.kind, VolumeKind::EmptyDir { memory: true, .. })),
+        )?;
+        let markers = KindMarkers {
+            payload: payload_markers.as_ref(),
+            empty_dir: empty_dir_markers.as_ref(),
+        };
         let paths: Vec<(String, PathBuf)> = plans
             .iter()
             .map(|p| {
@@ -1716,7 +2103,7 @@ impl HostVolumeManager {
         }
         let mut fds = Vec::with_capacity(plans.len());
         let mut state = self.stripe(pod_uid);
-        let res = self.setup_locked(&parent, plans, prepared, &mut state, &mut fds);
+        let res = self.setup_locked(&parent, markers, plans, prepared, &mut state, &mut fds);
         drop(state);
         res?;
         let mut out = PodVolumes {
@@ -1746,6 +2133,14 @@ impl VolumeManager for HostVolumeManager {
             return self.setup_with_csi(pod_uid, plans);
         }
         self.setup_local(pod_uid, plans)
+    }
+
+    fn release_memory_volumes(
+        &self,
+        pod_uid: &str,
+        trusted_memory_empty_dirs: &BTreeSet<String>,
+    ) -> Result<usize> {
+        self.release_memory_counted(pod_uid, trusted_memory_empty_dirs)
     }
 
     fn teardown(&self, pod_uid: &str) -> Result<()> {
@@ -2136,6 +2531,39 @@ mod lock_tests {
     /// directory it wrote into. A volume directory replaced out of band by a
     /// fresh **empty** directory under the same name (a different inode) is
     /// a cache miss: every projected file is rewritten on refresh.
+    /// Rule 6 shutdown release: nothing mounted (disk-backed manager) means
+    /// nothing detached; the pod's directories and disk contents are KEPT
+    /// (unlike `teardown`), the fingerprints are forgotten so the next setup
+    /// re-materialises, and a missing pod is a no-op.
+    #[test]
+    fn release_memory_volumes_keeps_directories_and_rematerialises() {
+        let root = std::env::temp_dir().join(format!("rk-kubelet-release-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let mgr = HostVolumeManager::new(&root, false);
+        let uid = "pod-release";
+        let plans = vec![payload_plan("cm", "v1")];
+        mgr.setup(uid, &plans).expect("setup");
+        assert_eq!(mgr.payload_writes(), 1);
+        let file = root.join("pods").join(uid).join("volumes/cm/key");
+        let none = BTreeSet::new();
+        assert_eq!(mgr.release_memory_volumes(uid, &none).expect("release"), 0);
+        assert_eq!(std::fs::read(&file).expect("kept"), b"v1");
+        assert_eq!(
+            mgr.release_memory_volumes(uid, &none).expect("idempotent"),
+            0
+        );
+        assert_eq!(
+            mgr.release_memory_volumes("pod-absent", &none)
+                .expect("absent"),
+            0
+        );
+        mgr.setup(uid, &plans).expect("setup after release");
+        assert_eq!(mgr.payload_writes(), 2, "released: re-materialised");
+        assert_eq!(std::fs::read(&file).expect("read"), b"v1");
+        mgr.teardown(uid).expect("teardown");
+        let _cleanup = std::fs::remove_dir_all(&root).is_err();
+    }
+
     #[test]
     fn volume_dir_replaced_by_an_empty_dir_is_rewritten_on_refresh() {
         let root = std::env::temp_dir().join(format!("rk-kubelet-inode-{}", std::process::id()));
@@ -2475,5 +2903,629 @@ mod managed_tests {
         );
         mgr.teardown("pod-m").expect("teardown");
         let _cleanup = std::fs::remove_dir_all(&root).is_err();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_plan_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// In-memory [`MountTable`]: the host paths currently mounted. Runs
+    /// unprivileged everywhere, so every assertion below always executes.
+    #[derive(Debug, Default)]
+    struct FakeMounts(RefCell<BTreeSet<PathBuf>>);
+
+    impl FakeMounts {
+        fn mount(&self, path: PathBuf) {
+            assert!(self.0.borrow_mut().insert(path), "never stacked");
+        }
+
+        fn mounted(&self, path: &Path) -> bool {
+            self.0.borrow().contains(path)
+        }
+
+        fn is_empty(&self) -> bool {
+            self.0.borrow().is_empty()
+        }
+    }
+
+    impl MountTable for FakeMounts {
+        fn is_mount_root(
+            &self,
+            _parent: &std::fs::File,
+            _vol: &std::os::fd::OwnedFd,
+            path: &Path,
+        ) -> bool {
+            self.mounted(path)
+        }
+
+        fn detach(&self, path: &Path) -> core::result::Result<(), rk_mount::rustix::io::Errno> {
+            if self.0.borrow_mut().remove(path) {
+                Ok(())
+            } else {
+                Err(rk_mount::rustix::io::Errno::INVAL)
+            }
+        }
+    }
+
+    const TOKEN: &str = "kube-api-access-x7k2p";
+    const SECRET: &str = "db-creds";
+    const CACHE: &str = "cache";
+
+    fn payload(plugin: &'static str, name: &str) -> VolumePlan {
+        let mut payload = Payload::new();
+        payload.insert(
+            "token".to_owned(),
+            rk_projected::FileProjection::new(b"jwt".to_vec(), 0o644),
+        );
+        VolumePlan {
+            name: name.to_owned(),
+            kind: VolumeKind::Payload {
+                plugin,
+                payload,
+                memory: true,
+            },
+        }
+    }
+
+    fn memory_empty_dir() -> VolumePlan {
+        VolumePlan {
+            name: CACHE.to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: true,
+                size_limit: None,
+            },
+        }
+    }
+
+    /// Astra R9 P1 #1/#2, R10 P1 #1: the shutdown-release planner is driven
+    /// by kubelet metadata only: every combination of mode, mount state and
+    /// recorded kind (an unknown mount is released, never kept).
+    #[test]
+    fn detach_decision_uses_kubelet_metadata_only() {
+        use RecordedKind::{MemoryEmptyDir, Payload, Unknown};
+        use TeardownMode::{PodDeletion, ShutdownRelease};
+        for kind in [Payload, MemoryEmptyDir, Unknown] {
+            assert!(detach_volume(PodDeletion, true, kind));
+            assert!(!detach_volume(PodDeletion, false, kind));
+            assert!(!detach_volume(ShutdownRelease, false, kind));
+        }
+        assert!(detach_volume(ShutdownRelease, true, Payload));
+        assert!(detach_volume(ShutdownRelease, true, Unknown));
+        assert!(!detach_volume(ShutdownRelease, true, MemoryEmptyDir));
+    }
+
+    /// Astra R9 P1 #1/#2 (unprivileged, never skipped): on orderly shutdown
+    /// (a) a memory `emptyDir` with a workload-planted `..data` symlink stays
+    /// mounted with its contents, (b) a Secret payload tmpfs whose first
+    /// projection never published `..data` is unmounted, (c) the projected
+    /// `kube-api-access-*` tmpfs is unmounted; pod deletion then unmounts
+    /// everything and removes the pod directory (markers included).
+    #[test]
+    fn shutdown_release_plans_from_kubelet_markers_not_workload_data() {
+        let root = std::env::temp_dir().join(format!("rk-kubelet-plan-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let mgr = HostVolumeManager::new(&root, false);
+        let uid = "pod-plan";
+        let pod = root.join("pods").join(uid);
+        let base = pod.join("volumes");
+        let (token, secret, cache) = (base.join(TOKEN), base.join(SECRET), base.join(CACHE));
+        let plans = vec![
+            payload("projected", TOKEN),
+            payload("secret", SECRET),
+            memory_empty_dir(),
+        ];
+        mgr.setup(uid, &plans).expect("setup");
+
+        // Kubelet-owned kind markers, outside `volumes/`.
+        let markers = pod.join(PAYLOAD_MARKERS_DIR);
+        let empty_dirs = pod.join(EMPTY_DIR_MARKERS_DIR);
+        assert!(markers.join(TOKEN).is_file() && markers.join(SECRET).is_file());
+        assert!(!markers.join(CACHE).exists(), "emptyDir is never payload");
+        assert!(empty_dirs.join(CACHE).is_file(), "memory emptyDir marked");
+        assert!(!empty_dirs.join(TOKEN).exists() && !empty_dirs.join(SECRET).exists());
+        let none = BTreeSet::new();
+
+        let fake = FakeMounts::default();
+        for p in [&token, &secret, &cache] {
+            fake.mount(p.clone());
+        }
+        // (a) The workload plants a `..data` link in its memory emptyDir.
+        std::fs::create_dir(cache.join("..gen")).expect("workload dir");
+        std::os::unix::fs::symlink("..gen", cache.join(rk_projected::DATA_DIR_NAME))
+            .expect("workload ..data");
+        std::fs::write(cache.join("state"), b"workload").expect("workload write");
+        // (b) First projection failed: the tmpfs carries no `..data`.
+        let data = secret.join(rk_projected::DATA_DIR_NAME);
+        let generation = secret.join(std::fs::read_link(&data).expect("..data"));
+        std::fs::remove_file(&data).expect("rm ..data");
+        std::fs::remove_dir_all(&generation).expect("rm generation");
+        // (c) The normal projected token keeps its `..data`.
+        assert!(token.join(rk_projected::DATA_DIR_NAME).is_symlink());
+
+        assert_eq!(
+            mgr.release_memory_counted_with(&fake, uid, &none)
+                .expect("release"),
+            2
+        );
+        assert!(fake.mounted(&cache), "memory emptyDir stays mounted");
+        assert!(!fake.mounted(&secret), "failed-projection Secret unmounted");
+        assert!(!fake.mounted(&token), "kube-api-access-* unmounted");
+        assert_eq!(
+            std::fs::read(cache.join("state")).expect("kept"),
+            b"workload"
+        );
+        assert!(cache.join(rk_projected::DATA_DIR_NAME).is_symlink());
+        assert!(markers.join(TOKEN).is_file() && markers.join(SECRET).is_file());
+        assert_eq!(
+            mgr.release_memory_counted_with(&fake, uid, &none)
+                .expect("idempotent"),
+            0
+        );
+        assert!(fake.mounted(&cache));
+
+        // A pod with only a memory emptyDir (no payload marker dir at all)
+        // keeps it: its kubelet-owned emptyDir marker decides.
+        let other = "pod-plan-cache-only";
+        mgr.setup(other, &[memory_empty_dir()])
+            .expect("setup other");
+        let other_cache = root.join("pods").join(other).join("volumes").join(CACHE);
+        fake.mount(other_cache.clone());
+        assert_eq!(
+            mgr.release_memory_counted_with(&fake, other, &none)
+                .expect("release other"),
+            0
+        );
+        assert!(fake.mounted(&other_cache));
+        assert_eq!(
+            mgr.teardown_counted_with(&fake, other)
+                .expect("teardown other"),
+            (1, 1)
+        );
+
+        // Pod deletion unmounts everything still mounted and removes the pod
+        // directory with its markers.
+        fake.mount(token.clone());
+        fake.mount(secret.clone());
+        assert_eq!(
+            mgr.teardown_counted_with(&fake, uid).expect("teardown"),
+            (3, 3)
+        );
+        assert!(fake.is_empty(), "nothing left mounted");
+        assert!(!pod.exists(), "pod dir (and markers) removed");
+        let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    /// Astra R11 P1 #1 & R12 Rule 5 (unprivileged, never skipped — `ENOTDIR`
+    /// fails even as root): a kind-marker lookup error other than `ENOENT` is
+    /// never read as "no marker". The first volume enumerated by `read_dir` is
+    /// the memory `emptyDir` that triggers `ENOTDIR`, proving teardown keeps
+    /// that mount AND continues to detach the later payload-marked Secret
+    /// instead of returning early. Pod deletion is not blocked by the broken
+    /// marker.
+    #[test]
+    fn shutdown_release_marker_lookup_error_keeps_mount_and_fails() {
+        let root = std::env::temp_dir().join(format!("rk-kubelet-mkerr-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let mgr = HostVolumeManager::new(&root, false);
+        let uid = "pod-mkerr";
+        let pod = root.join("pods").join(uid);
+        let base = pod.join("volumes");
+        // Pre-create both entries and inspect the kernel's actual `read_dir`
+        // order so the `ENOTDIR`-triggering emptyDir is ALWAYS enumerated
+        // BEFORE the Secret (never accidentally detached first).
+        std::fs::create_dir_all(base.join(CACHE)).expect("mkdir cache");
+        std::fs::create_dir_all(base.join(SECRET)).expect("mkdir secret");
+        let mut names = std::fs::read_dir(&base)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned());
+        let first_name = names.next().expect("first dir entry");
+        let second_name = names.next().expect("second dir entry");
+        assert!(names.next().is_none(), "expected exactly 2 volume entries");
+        let (cache, secret) = (base.join(&first_name), base.join(&second_name));
+        let first_empty_dir = VolumePlan {
+            name: first_name.clone(),
+            kind: VolumeKind::EmptyDir {
+                memory: true,
+                size_limit: None,
+            },
+        };
+        mgr.setup(uid, &[first_empty_dir, payload("secret", &second_name)])
+            .expect("setup");
+        let first_after = std::fs::read_dir(&base)
+            .expect("read_dir after setup")
+            .next()
+            .expect("first entry after setup")
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            first_after, first_name,
+            "ENOTDIR emptyDir must remain the first enumerated entry"
+        );
+        // A regular file where `emptydir-volumes/` belongs: every marker
+        // lookup beneath it fails with ENOTDIR.
+        let empty_dirs = pod.join(EMPTY_DIR_MARKERS_DIR);
+        assert!(
+            empty_dirs.join(&first_name).is_file(),
+            "memory emptyDir marked"
+        );
+        std::fs::remove_dir_all(&empty_dirs).expect("rm marker dir");
+        std::fs::write(&empty_dirs, b"").expect("marker dir -> file");
+        std::fs::write(cache.join("state"), b"workload").expect("workload write");
+
+        let fake = FakeMounts::default();
+        fake.mount(secret.clone());
+        fake.mount(cache.clone());
+        let none = BTreeSet::new();
+        let e = mgr
+            .release_memory_counted_with(&fake, uid, &none)
+            .expect_err("ENOTDIR is not 'no marker'");
+        assert_eq!(e.kind(), ErrorKind::Volume);
+        assert!(e.to_string().contains(&first_name), "{e}");
+        assert!(fake.mounted(&cache), "memory emptyDir NOT detached");
+        assert!(
+            !fake.mounted(&secret),
+            "later payload-marked Secret released"
+        );
+        assert_eq!(
+            std::fs::read(cache.join("state")).expect("kept"),
+            b"workload"
+        );
+        // Still failing (never silently Ok) while the marker is unreadable.
+        assert!(mgr.release_memory_counted_with(&fake, uid, &none).is_err());
+        assert!(fake.mounted(&cache));
+
+        // Pod deletion detaches every mount without classifying it.
+        assert_eq!(
+            mgr.teardown_counted_with(&fake, uid).expect("teardown"),
+            (2, 1)
+        );
+        assert!(fake.is_empty(), "nothing left mounted");
+        assert!(!pod.exists(), "pod dir (and markers) removed");
+        let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    /// The trusted API pod spec: a Secret volume and a memory `emptyDir`.
+    fn trusted_spec() -> v1::PodSpec {
+        let vol = |name: &str, volume_source: v1::VolumeSource| v1::Volume {
+            name: name.to_owned(),
+            volume_source,
+        };
+        v1::PodSpec {
+            volumes: vec![
+                vol(
+                    SECRET,
+                    v1::VolumeSource {
+                        secret: Some(Box::default()),
+                        ..v1::VolumeSource::default()
+                    },
+                ),
+                vol(
+                    CACHE,
+                    v1::VolumeSource {
+                        empty_dir: Some(Box::new(v1::EmptyDirVolumeSource {
+                            medium: "Memory".to_owned(),
+                            ..v1::EmptyDirVolumeSource::default()
+                        })),
+                        ..v1::VolumeSource::default()
+                    },
+                ),
+                vol(
+                    "scratch",
+                    v1::VolumeSource {
+                        empty_dir: Some(Box::default()),
+                        ..v1::VolumeSource::default()
+                    },
+                ),
+            ],
+            ..v1::PodSpec::default()
+        }
+    }
+
+    /// The on-disk layout a pre-marker kubelet left behind when it crashed:
+    /// a projected Secret (`..data` published) and a memory `emptyDir` with
+    /// workload data, both "mounted", and NO kind marker directory at all.
+    fn legacy_pod(fake: &FakeMounts, base: &Path) -> (PathBuf, PathBuf) {
+        let (secret, cache) = (base.join(SECRET), base.join(CACHE));
+        std::fs::create_dir_all(secret.join("..2026_12_06_00_00_00.1")).expect("legacy gen");
+        std::fs::write(secret.join("..2026_12_06_00_00_00.1/token"), b"jwt").expect("secret");
+        std::os::unix::fs::symlink(
+            "..2026_12_06_00_00_00.1",
+            secret.join(rk_projected::DATA_DIR_NAME),
+        )
+        .expect("legacy ..data");
+        std::fs::create_dir_all(&cache).expect("legacy cache");
+        std::fs::write(cache.join("state"), b"workload").expect("workload write");
+        fake.mount(secret.clone());
+        fake.mount(cache.clone());
+        (secret, cache)
+    }
+
+    /// Astra R10 P1 #1 (crash upgrade): a kubelet that predates the kind
+    /// markers crashed with a Secret tmpfs and a memory `emptyDir` mounted;
+    /// the upgraded kubelet shuts down BEFORE any setup re-marked them. The
+    /// unmarked Secret tmpfs is released (never leaked); the memory
+    /// `emptyDir` is kept only because the trusted pod spec says so — with no
+    /// trusted metadata at all, both unmarked mounts are released.
+    #[test]
+    fn crash_upgrade_unmarked_secret_tmpfs_released_trusted_empty_dir_kept() {
+        let root = std::env::temp_dir().join(format!("rk-kubelet-upgrade-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let mgr = HostVolumeManager::new(&root, false);
+        let fake = FakeMounts::default();
+
+        let trusted = memory_empty_dir_names(&trusted_spec());
+        assert_eq!(trusted, BTreeSet::from([CACHE.to_owned()]));
+
+        let uid = "pod-upgrade";
+        let pod = root.join("pods").join(uid);
+        let (secret, cache) = legacy_pod(&fake, &pod.join("volumes"));
+        assert!(!pod.join(PAYLOAD_MARKERS_DIR).exists());
+        assert!(!pod.join(EMPTY_DIR_MARKERS_DIR).exists());
+        assert_eq!(
+            mgr.release_memory_counted_with(&fake, uid, &trusted)
+                .expect("release"),
+            1
+        );
+        assert!(!fake.mounted(&secret), "legacy Secret tmpfs unmounted");
+        assert!(fake.mounted(&cache), "trusted memory emptyDir kept");
+        assert_eq!(
+            std::fs::read(cache.join("state")).expect("kept"),
+            b"workload"
+        );
+
+        // No trusted emptyDir metadata at all: fail closed, release both.
+        let blind = "pod-upgrade-blind";
+        let (secret_b, cache_b) = legacy_pod(&fake, &root.join("pods").join(blind).join("volumes"));
+        assert_eq!(
+            mgr.release_memory_counted_with(&fake, blind, &BTreeSet::new())
+                .expect("release blind"),
+            2
+        );
+        assert!(!fake.mounted(&secret_b) && !fake.mounted(&cache_b));
+
+        // A payload marker always wins, even over a (bogus) trusted listing.
+        let marked = "pod-upgrade-marked";
+        let marked_pod = root.join("pods").join(marked);
+        let (secret_m, cache_m) = legacy_pod(&fake, &marked_pod.join("volumes"));
+        std::fs::create_dir_all(marked_pod.join(PAYLOAD_MARKERS_DIR)).expect("marker dir");
+        std::fs::write(marked_pod.join(PAYLOAD_MARKERS_DIR).join(SECRET), b"").expect("marker");
+        let bogus = BTreeSet::from([SECRET.to_owned(), CACHE.to_owned()]);
+        assert_eq!(
+            mgr.release_memory_counted_with(&fake, marked, &bogus)
+                .expect("release marked"),
+            1
+        );
+        assert!(!fake.mounted(&secret_m) && fake.mounted(&cache_m));
+
+        for uid in [uid, marked] {
+            assert_eq!(
+                mgr.teardown_counted_with(&fake, uid).expect("teardown"),
+                (2, 1)
+            );
+        }
+        assert_eq!(
+            mgr.teardown_counted_with(&fake, blind)
+                .expect("teardown blind"),
+            (2, 0)
+        );
+        assert!(fake.is_empty(), "nothing left mounted");
+        let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    /// Astra R10 P1 #2: a REAL first-projection failure. The Secret volume
+    /// directory (the tmpfs root in production, adopted here on disk) holds a
+    /// non-symlink `..data`, so the atomic writer fails before any `..data`
+    /// link is ever published. The kubelet-owned payload marker must already
+    /// exist at that point (written BEFORE the volume is mounted and
+    /// projected — writing it after a successful projection fails this
+    /// test), and the shutdown release detaches the mount.
+    #[test]
+    fn first_projection_failure_is_already_marked_and_released() {
+        let root =
+            std::env::temp_dir().join(format!("rk-kubelet-firstproj-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let mgr = HostVolumeManager::new(&root, false);
+        let uid = "pod-first-projection";
+        let pod = root.join("pods").join(uid);
+        let secret = pod.join("volumes").join(SECRET);
+        std::fs::create_dir_all(&secret).expect("volume dir");
+        let data = secret.join(rk_projected::DATA_DIR_NAME);
+        std::fs::write(&data, b"not a symlink").expect("blocking ..data");
+
+        let failed = mgr.setup(uid, &[payload("secret", SECRET)]);
+        assert!(failed.is_err(), "first projection must fail");
+        assert_eq!(mgr.payload_writes(), 0, "nothing was projected");
+        assert!(!data.is_symlink(), "..data was never published");
+        assert!(
+            pod.join(PAYLOAD_MARKERS_DIR).join(SECRET).is_file(),
+            "payload marker written BEFORE the projection failed"
+        );
+
+        // The (modelled) tmpfs mount of the failed volume is released on
+        // shutdown, even with a trusted spec naming no Secret at all.
+        let fake = FakeMounts::default();
+        fake.mount(secret.clone());
+        let trusted = BTreeSet::from([SECRET.to_owned()]);
+        assert_eq!(
+            mgr.release_memory_counted_with(&fake, uid, &trusted)
+                .expect("release"),
+            1
+        );
+        assert!(!fake.mounted(&secret), "failed-projection tmpfs unmounted");
+        assert_eq!(
+            mgr.teardown_counted_with(&fake, uid).expect("teardown"),
+            (1, 0)
+        );
+        assert!(!pod.exists());
+        let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_release_tests {
+    use super::*;
+
+    /// Set (to the scratch root) in the re-executed test inside `unshare -Urm`.
+    const CHILD_ENV: &str = "RK_KUBELET_SHUTDOWN_RELEASE_ROOT";
+    const TEST: &str = "volumes::shutdown_release_tests::\
+                        shutdown_release_unmounts_projected_tokens_but_keeps_memory_empty_dirs";
+
+    /// How many mounts `/proc/self/mountinfo` lists AT `path`.
+    fn mounts_at(path: &Path) -> usize {
+        let info = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+        let want = path.to_str().expect("utf-8 scratch path");
+        info.lines()
+            .filter(|l| l.split(' ').nth(4) == Some(want))
+            .count()
+    }
+
+    const TOKEN: &str = "kube-api-access-x7k2p";
+
+    /// The projected token (tmpfs-backed when `token_memory`) and a
+    /// `medium: Memory` `emptyDir`.
+    fn plans(token_memory: bool) -> Vec<VolumePlan> {
+        let mut payload = Payload::new();
+        payload.insert(
+            "token".to_owned(),
+            rk_projected::FileProjection::new(b"jwt".to_vec(), 0o644),
+        );
+        vec![
+            VolumePlan {
+                name: TOKEN.to_owned(),
+                kind: VolumeKind::Payload {
+                    plugin: "projected",
+                    payload,
+                    memory: token_memory,
+                },
+            },
+            VolumePlan {
+                name: "cache".to_owned(),
+                kind: VolumeKind::EmptyDir {
+                    memory: true,
+                    size_limit: None,
+                },
+            },
+        ]
+    }
+
+    /// Runs as (mapped) root in a private user + mount namespace: real tmpfs.
+    fn in_namespace(root: &Path) {
+        let mgr = HostVolumeManager::new(root, true);
+        let uid = "pod-same-uid";
+        let base = root.join("pods").join(uid).join("volumes");
+        let (token, cache) = (base.join(TOKEN), base.join("cache"));
+        // Secret / token tmpfs require `noswap`, which unprivileged user
+        // namespaces refuse: there the token tmpfs is mounted over the volume
+        // directory first and setup projects into it (the same `..data`
+        // payload mount the shutdown release sees).
+        let real = match mgr.setup(uid, &plans(true)) {
+            Ok(_) => true,
+            Err(e) if e.to_string().contains("noswap") => {
+                mgr.setup(uid, &plans(false)).expect("setup (disk token)");
+                let vols = std::fs::File::open(&base).expect("volumes dir");
+                let medium = rk_projected::EmptyDirMedium::Memory {
+                    size_limit_bytes: None,
+                };
+                drop(rk_projected::setup_empty_dir(&vols, TOKEN, medium).expect("token tmpfs"));
+                mgr.setup(uid, &plans(false))
+                    .expect("setup into the token tmpfs");
+                false
+            }
+            Err(e) => panic!("setup: {e}"),
+        };
+        let plans = plans(real);
+        assert_eq!((mounts_at(&token), mounts_at(&cache)), (1, 1));
+        assert!(token.join(rk_projected::DATA_DIR_NAME).is_symlink());
+        std::fs::write(cache.join("state"), b"workload").expect("workload write");
+        // The workload's own `..data` link never turns its emptyDir into a
+        // payload volume (kubelet-owned markers decide).
+        std::os::unix::fs::symlink("state", cache.join(rk_projected::DATA_DIR_NAME))
+            .expect("workload ..data");
+
+        // (a) Orderly shutdown: the projected token tmpfs is released, the
+        // memory emptyDir keeps its mount and contents.
+        let none = BTreeSet::new();
+        assert_eq!(mgr.release_memory_volumes(uid, &none).expect("release"), 1);
+        assert_eq!(mounts_at(&token), 0, "kube-api-access-* tmpfs unmounted");
+        assert_eq!(mounts_at(&cache), 1, "memory emptyDir stays mounted");
+        assert_eq!(
+            std::fs::read(cache.join("state")).expect("kept"),
+            b"workload"
+        );
+        assert_eq!(
+            mgr.release_memory_volumes(uid, &none).expect("idempotent"),
+            0
+        );
+
+        // Restart (a fresh manager, same pod UID): the token is re-projected,
+        // the emptyDir tmpfs adopted (never stacked) with its contents.
+        let restarted = HostVolumeManager::new(root, true);
+        restarted.setup(uid, &plans).expect("setup after restart");
+        assert_eq!(mounts_at(&token), usize::from(real));
+        assert_eq!(std::fs::read(token.join("token")).expect("token"), b"jwt");
+        assert_eq!(mounts_at(&cache), 1, "adopted, not stacked");
+        assert_eq!(
+            std::fs::read(cache.join("state")).expect("survived"),
+            b"workload"
+        );
+
+        // (b) Pod deletion still unmounts everything and removes the pod dir.
+        restarted.teardown(uid).expect("teardown");
+        assert_eq!((mounts_at(&token), mounts_at(&cache)), (0, 0));
+        assert!(!root.join("pods").join(uid).exists());
+    }
+
+    /// Rule 3: an orderly server restart keeps a pod's `medium: Memory`
+    /// `emptyDir` (same UID: Kubernetes `emptyDir` lifetime) while the
+    /// projected `kube-api-access-*` tmpfs is unmounted (Rule 6) and
+    /// re-projected; pod deletion unmounts both. Re-executes itself under
+    /// `unshare -Urm` for real tmpfs mounts; it FAILS (never passes vacuously)
+    /// where that is unavailable, hence `#[ignore]` — the same planner is
+    /// covered unprivileged by `shutdown_plan_tests`.
+    #[test]
+    #[ignore = "requires CAP_SYS_ADMIN / userns mount"]
+    fn shutdown_release_unmounts_projected_tokens_but_keeps_memory_empty_dirs() {
+        use std::process::{Command, Stdio};
+        if let Some(root) = std::env::var_os(CHILD_ENV) {
+            in_namespace(Path::new(&root));
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("rk-kubelet-shutrel-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        std::fs::create_dir_all(&root).expect("scratch root");
+        // Unprivileged user namespaces may exist yet deny mounts (e.g. an
+        // AppArmor userns restriction): probe an actual tmpfs mount.
+        let probe = Command::new("unshare")
+            .args(["-Urm", "mount", "-t", "tmpfs", "rk-probe"])
+            .arg(&root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !probe.is_ok_and(|s| s.success()) {
+            let _cleanup = std::fs::remove_dir_all(&root).is_err();
+            panic!("no tmpfs mount in an unprivileged `unshare -Urm` (run where it is allowed)");
+        }
+        let out = Command::new("unshare")
+            .args(["-Urm", "--"])
+            .arg(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                TEST,
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, &root)
+            .output()
+            .expect("spawn unshare");
+        let _cleanup = std::fs::remove_dir_all(&root).is_err();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "child ran the test: {stdout}");
     }
 }

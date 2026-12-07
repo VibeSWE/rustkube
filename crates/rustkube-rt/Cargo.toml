@@ -24,7 +24,8 @@ rustkube-anchor.workspace = true
 rk-mount.workspace = true
 # The rotated-log naming contract shared with the kubelet log follower (zero deps).
 rk-crilog.workspace = true
-rustix = { workspace = true, features = ["event", "pipe", "system", "pty", "stdio"] }
+# `termios`: the initial `TIOCSWINSZ` of an exec pty (`--tty-size`).
+rustix = { workspace = true, features = ["event", "pipe", "system", "pty", "stdio", "termios"] }
 
 [dev-dependencies]
 proptest.workspace = true

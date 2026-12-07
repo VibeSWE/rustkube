@@ -3015,6 +3015,11 @@ pub struct FakeVolumes {
     failing_teardowns: Mutex<BTreeSet<String>>,
     /// Remaining injected `list_pods` failures.
     fail_list_pods: Mutex<u32>,
+    /// Pods whose memory-backed volumes were released (in order).
+    memory_releases: Mutex<Vec<String>>,
+    /// The trusted memory `emptyDir` names each release received (latest
+    /// per pod UID).
+    memory_release_trusted: Mutex<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl FakeVolumes {
@@ -3028,6 +3033,21 @@ impl FakeVolumes {
     #[must_use]
     pub fn teardowns(&self) -> Vec<String> {
         lock(&self.teardowns).clone()
+    }
+
+    /// Pods whose memory-backed volumes were released (in order), see
+    /// [`VolumeManager::release_memory_volumes`].
+    #[must_use]
+    pub fn memory_releases(&self) -> Vec<String> {
+        lock(&self.memory_releases).clone()
+    }
+
+    /// The `trusted_memory_empty_dirs` the latest
+    /// [`VolumeManager::release_memory_volumes`] of `pod_uid` received
+    /// (`None`: never released).
+    #[must_use]
+    pub fn memory_release_trusted(&self, pod_uid: &str) -> Option<BTreeSet<String>> {
+        lock(&self.memory_release_trusted).get(pod_uid).cloned()
     }
 
     /// Fails the next `n` setups.
@@ -3136,6 +3156,25 @@ impl VolumeManager for FakeVolumes {
         lock(&self.active).remove(pod_uid);
         lock(&self.teardowns).push(pod_uid.to_owned());
         Ok(())
+    }
+
+    fn release_memory_volumes(
+        &self,
+        pod_uid: &str,
+        trusted_memory_empty_dirs: &BTreeSet<String>,
+    ) -> Result<usize> {
+        let n = lock(&self.active).get(pod_uid).map_or(0, |plans| {
+            plans
+                .iter()
+                // Payload mounts only: a memory `emptyDir` survives the
+                // shutdown release (see `HostVolumeManager`).
+                .filter(|p| matches!(&p.kind, VolumeKind::Payload { memory: true, .. }))
+                .count()
+        });
+        lock(&self.memory_releases).push(pod_uid.to_owned());
+        lock(&self.memory_release_trusted)
+            .insert(pod_uid.to_owned(), trusted_memory_empty_dirs.clone());
+        Ok(n)
     }
 
     fn list_pods(&self) -> Result<Vec<String>> {

@@ -497,42 +497,24 @@ impl Rt {
                     .ok_or_else(|| api_err(ErrorCode::NotFound, "no such container"));
                 self.reply_result(i, req_id, r);
             }
-            Request::Exec { id, argv, tty } => match self.exec(id, argv, tty) {
-                Ok((pid, fds)) => {
-                    self.reply_exec(i, req_id, Response::Exec { pid, tty }, fds, false);
-                }
-                Err(e) => self.reply_result(i, req_id, Err(e)),
-            },
-            Request::ExecOwned { id, argv, tty } => match self.exec(id, argv, tty) {
-                Ok((pid, fds)) => {
-                    self.reply_exec(i, req_id, Response::Exec { pid, tty }, fds, true);
-                }
-                Err(e) => self.reply_result(i, req_id, Err(e)),
-            },
-            Request::ExecAck { exec_req_id } => {
-                // R3 P1-3: `Ok` only when this ack really transferred kill
-                // ownership of a live exec. An ack for a token rt no longer
-                // holds — unknown, or already expired (`EXEC_ACK_TIMEOUT`
-                // dropped the guard and SIGKILLed the process) — is an
-                // explicit `NotFound`, so the client never reports a
-                // successful handoff of a process rt already killed.
-                let acked = self
-                    .conns
-                    .get_mut(i)
-                    .is_some_and(|c| c.ack_exec(exec_req_id));
-                let r = if acked {
-                    Ok(Response::Ok)
-                } else {
-                    Err(api_err(
-                        ErrorCode::NotFound,
-                        format!(
-                            "exec {exec_req_id} is not awaiting an ack on this connection \
-                             (unknown, or its ack deadline passed and the process was killed)"
-                        ),
-                    ))
-                };
-                self.reply_result(i, req_id, r);
+            Request::Exec { id, argv, tty } => {
+                let r = self.exec(id, argv, tty);
+                self.finish_exec(i, req_id, tty, false, r);
             }
+            Request::ExecOwned { id, argv, tty } => {
+                let r = self.exec(id, argv, tty);
+                self.finish_exec(i, req_id, tty, true, r);
+            }
+            Request::ExecOwnedTty {
+                id,
+                argv,
+                rows,
+                cols,
+            } => {
+                let r = self.exec_sized(id, argv, true, Some((rows, cols)));
+                self.finish_exec(i, req_id, true, true, r);
+            }
+            Request::ExecAck { exec_req_id } => self.handle_exec_ack(i, req_id, exec_req_id),
             Request::Attach(id) => match self.attach_legacy(&id) {
                 Ok(fd) => self.reply(i, req_id, Response::Ok, vec![fd]),
                 Err(e) => self.reply_result(i, req_id, Err(e)),
@@ -597,6 +579,47 @@ impl Rt {
                 Err(api_err(ErrorCode::Unsupported, "unexpected request")),
             ),
         }
+    }
+
+    fn finish_exec(
+        &mut self,
+        i: usize,
+        req_id: u32,
+        tty: bool,
+        owned: bool,
+        res: Result<(i32, Vec<OwnedFd>), ApiErr>,
+    ) {
+        match res {
+            Ok((pid, fds)) => {
+                self.reply_exec(i, req_id, Response::Exec { pid, tty }, fds, owned);
+            }
+            Err(e) => self.reply_result(i, req_id, Err(e)),
+        }
+    }
+
+    fn handle_exec_ack(&mut self, i: usize, req_id: u32, exec_req_id: u32) {
+        // R3 P1-3: `Ok` only when this ack really transferred kill
+        // ownership of a live exec. An ack for a token rt no longer
+        // holds — unknown, or already expired (`EXEC_ACK_TIMEOUT`
+        // dropped the guard and SIGKILLed the process) — is an
+        // explicit `NotFound`, so the client never reports a
+        // successful handoff of a process rt already killed.
+        let acked = self
+            .conns
+            .get_mut(i)
+            .is_some_and(|c| c.ack_exec(exec_req_id));
+        let r = if acked {
+            Ok(Response::Ok)
+        } else {
+            Err(api_err(
+                ErrorCode::NotFound,
+                format!(
+                    "exec {exec_req_id} is not awaiting an ack on this connection \
+                     (unknown, or its ack deadline passed and the process was killed)"
+                ),
+            ))
+        };
+        self.reply_result(i, req_id, r);
     }
 
     fn subscribe(&mut self, i: usize, req_id: u32, from_seq: u64) {

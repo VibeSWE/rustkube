@@ -510,6 +510,24 @@ pub enum Request {
         /// Allocate a pty.
         tty: bool,
     },
+    /// [`Request::ExecOwned`] of a `tty: true` session whose pty starts at
+    /// the client's terminal size (`rows` x `cols`, both non-zero): rt sets it
+    /// on the master BEFORE the session is forked, so the command never runs
+    /// on a `0x0` terminal (upstream applies the first channel-4 resize before
+    /// the exec'd process starts). Same reply and [`Request::ExecAck`]
+    /// contract as `ExecOwned`. An rt that predates it cannot decode it and
+    /// drops the connection, so clients probe support first with an empty
+    /// `argv` (refused with `InvalidArgument`, nothing runs).
+    ExecOwnedTty {
+        /// Target container.
+        id: ContainerId,
+        /// argv.
+        argv: Vec<String>,
+        /// Initial terminal rows.
+        rows: u16,
+        /// Initial terminal columns.
+        cols: u16,
+    },
     /// Client acknowledgement that it received the fds for an earlier
     /// [`Request::ExecOwned`] (`exec_req_id`) and took over kill ownership;
     /// answered with `Response::Ok`, or `Error{NotFound}` when no such
@@ -1339,6 +1357,18 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
         }
         Request::ListSandboxesV2 => w.u8(22),
         Request::SnapshotV2 => w.u8(23),
+        Request::ExecOwnedTty {
+            id,
+            argv,
+            rows,
+            cols,
+        } => {
+            w.u8(24);
+            enc_id(w, id);
+            enc_strs(w, argv);
+            w.u16(*rows);
+            w.u16(*cols);
+        }
     }
 }
 
@@ -2013,6 +2043,12 @@ fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
         },
         22 => Request::ListSandboxesV2,
         23 => Request::SnapshotV2,
+        24 => Request::ExecOwnedTty {
+            id: dec_id(r)?,
+            argv: dec_strs(r)?,
+            rows: r.u16()?,
+            cols: r.u16()?,
+        },
         _ => return Err(DecodeError("request op")),
     })
 }
@@ -2297,6 +2333,18 @@ pub(crate) mod strategies {
                 any::<bool>()
             )
                 .prop_map(|(id, argv, tty)| Request::ExecOwned { id, argv, tty }),
+            (
+                id(),
+                proptest::collection::vec(".{0,6}", 0..3),
+                any::<u16>(),
+                any::<u16>()
+            )
+                .prop_map(|(id, argv, rows, cols)| Request::ExecOwnedTty {
+                    id,
+                    argv,
+                    rows,
+                    cols
+                }),
             any::<u32>().prop_map(|exec_req_id| Request::ExecAck { exec_req_id }),
             any::<u64>().prop_map(|from_seq| Request::SubscribeEvents { from_seq }),
             (pod(), any::<u32>())

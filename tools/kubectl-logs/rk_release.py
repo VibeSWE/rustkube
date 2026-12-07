@@ -15,8 +15,17 @@ binary that ships:
 
     <bin-dir>/rustkube-server-single server --single-node --data-dir <run>/data \
         --bind-addr 127.0.0.1:<port> --advertise-host 127.0.0.1 \
-        --metrics-bind-addr 127.0.0.1:<port> --node-name <node> --node-ip 127.0.0.1 \
+        --metrics-bind-addr 127.0.0.1:<port> --node-name <node> --node-ip <ip> \
         --wal-fdatasync --allow-volatile-wal  <mode flags>
+
+`--node-ip` is `127.0.0.1` for --fake-runtime, but for --node-local it is the
+node's real, routable, non-loopback IPv4 address (`--node-ip`, default: the
+source address of this host's default route; `detect_node_ipv4`). The kubelet
+serves exec/attach/logs/port-forward and `nodes/<node>/proxy` on that address,
+and the API server's node-proxy SSRF guard (rightly, as upstream) refuses a
+loopback node address with `400 address not allowed` -- so the gate drives the
+shipped, SSRF-safe node proxy exactly as a real node would, never through a
+loopback hole.
 
 Modes (exactly one; `--fake-runtime` is the default):
 
@@ -127,7 +136,19 @@ CGROUP_ROOT = pathlib.Path("/sys/fs/cgroup")
 NODE_DIR_PREFIX = "rkkr-"
 POD_CIDR = "10.244.0.0/16"
 CNI_SUBNET = "10.244.0.0/24"
-IP_FORWARD = pathlib.Path("/proc/sys/net/ipv4/ip_forward")
+IPV4_SYSCTL = pathlib.Path("/proc/sys/net/ipv4")
+#: Per-`conf/<name>/` knobs Linux rewrites as a side effect of an
+#: `ip_forward` change (`net/ipv4/devinet.c` `inet_forward_change`: sets
+#: `all.accept_redirects = !on`, `default.forwarding = on` and every
+#: interface's `forwarding = on`), so the gate snapshots and restores them all.
+FORWARD_COUPLED_KNOBS = ("forwarding", "accept_redirects")
+#: Network devices: turning `ip_forward` on runs `dev_disable_lro` on every one
+#: of them (`inet_forward_change`), which no sysctl restore undoes.
+SYS_CLASS_NET = pathlib.Path("/sys/class/net")
+#: `ethtool -k` feature name of Large Receive Offload.
+LRO_FEATURE = "large-receive-offload"
+#: `--node-ip` of the unprivileged --fake-runtime pre-flight (no kubelet network).
+FAKE_NODE_IP = "127.0.0.1"
 
 # kubectl transport selection (client-go env knobs; both default to WebSocket
 # in every pinned kubectl). The WebSocket leg also requires that kubectl did
@@ -456,6 +477,7 @@ def add_common_args(ap: argparse.ArgumentParser, default_work_dir: str) -> None:
     ap.add_argument("--work-dir", default=default_work_dir, help="Base work directory (a fresh run directory is made inside)")
     ap.add_argument("--cni-bin-dir", default="", help="Pre-installed CNI plugins (ptp, host-local); --node-local only")
     ap.add_argument("--busybox", default="", help="Static busybox for the real-mode image (default: `which busybox`)")
+    ap.add_argument("--node-ip", default="", help="Routable non-loopback node IPv4 (--node-local only; default: the default-route source address)")
     ap.add_argument("--keep-workdir", action="store_true", help="Keep the run directory (server.log, data)")
     ap.add_argument("--report", default="", help="Write the JSON report here")
     ap.add_argument("--self-test", action="store_true", help="Run the unit tests and mock-server checks only")
@@ -488,7 +510,44 @@ def validate_args(args: argparse.Namespace) -> list[str]:
         errs.append("--cni-bin-dir only applies to --node-local")
     if args.busybox and not args.node_local:
         errs.append("--busybox only applies to --node-local")
+    node_ip = getattr(args, "node_ip", "")
+    if node_ip:
+        if not args.node_local:
+            errs.append("--node-ip only applies to --node-local")
+        else:
+            problem = node_ip_problem(node_ip)
+            if problem:
+                errs.append(f"--node-ip {node_ip!r}: {problem}")
     return errs
+
+
+def node_ip_problem(ip: str) -> str | None:
+    """Why `ip` cannot be the real node's `--node-ip` (None when it can): it
+    must be a unicast IPv4 address the API server's node-proxy SSRF guard
+    accepts -- never loopback, link-local, unspecified or multicast."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return "not an IP address"
+    if addr.version != 4:
+        return "not an IPv4 address"
+    if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast or addr.is_reserved:
+        return "loopback / link-local / unspecified / multicast / reserved addresses are refused by the node-proxy SSRF guard"
+    return None
+
+
+def detect_node_ipv4() -> str:
+    """This host's routable IPv4 address: the source address the kernel picks
+    for the default route (a connected UDP socket sends nothing)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("10.255.255.1", 9))
+            ip = str(s.getsockname()[0])
+        except OSError as exc:
+            raise GateError(f"cannot detect the node IPv4 address (no default route?): {exc}; pass --node-ip") from None
+    problem = node_ip_problem(ip)
+    expect(problem is None, f"detected node IPv4 {ip!r} is unusable ({problem}); pass --node-ip")
+    return ip
 
 
 def required_bins(mode: str) -> tuple[str, ...]:
@@ -512,6 +571,7 @@ class RealNodeArgs:
     cni_conf_dir: pathlib.Path
     cni_bin_dir: pathlib.Path
     registry: str  # host:port of the loopback OCI registry
+    node_ip: str  # routable non-loopback node IPv4 (`node_ip_problem` is None)
 
 
 def server_argv(
@@ -535,9 +595,12 @@ def server_argv(
         "--advertise-host", "127.0.0.1",
         "--metrics-bind-addr", f"127.0.0.1:{metrics_port}",
         "--node-name", node_name,
-        "--node-ip", "127.0.0.1",
+        "--node-ip", FAKE_NODE_IP if real is None else real.node_ip,
         "--wal-fdatasync", "--allow-volatile-wal",
     ]  # fmt: skip
+    if real is not None:
+        problem = node_ip_problem(real.node_ip)
+        expect(problem is None, f"--node-local --node-ip {real.node_ip!r}: {problem}")
     if real is None:
         argv += ["--fake-runtime", "--no-proxy"]
     else:
@@ -2939,6 +3002,182 @@ def private_dir(parent: pathlib.Path, prefix: str) -> pathlib.Path:
     return pin.path
 
 
+def sysctl_read(path: pathlib.Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def sysctl_write(path: pathlib.Path, value: str) -> None:
+    path.write_text(value + "\n", encoding="utf-8")
+
+
+def ipv4_conf_name(key: str) -> str | None:
+    """`conf/<name>/<knob>` -> `<name>` (else None)."""
+    parts = key.split("/")
+    return parts[1] if len(parts) == 3 and parts[0] == "conf" else None
+
+
+def ipv4_restore_order(key: str) -> tuple[int, str]:
+    """`ip_forward`, then `conf/all/*`, `conf/default/*`, then interfaces."""
+    name = ipv4_conf_name(key)
+    rank = {None: 0, "all": 1, "default": 2}.get(name, 3)
+    return rank, key
+
+
+def ipv4_forward_snapshot() -> dict[str, str]:
+    """`net.ipv4.ip_forward` plus every writable
+    `net.ipv4.conf.<name>.<FORWARD_COUPLED_KNOBS>` (`all`, `default` and each
+    existing interface), keyed by path relative to `IPV4_SYSCTL`."""
+    snap: dict[str, str] = {}
+    value = sysctl_read(IPV4_SYSCTL / "ip_forward")
+    if value is None:
+        raise GateError(f"cannot read {IPV4_SYSCTL / 'ip_forward'}")
+    snap["ip_forward"] = value
+    conf = IPV4_SYSCTL / "conf"
+    names = sorted(p.name for p in conf.iterdir()) if conf.is_dir() else []
+    for name in ("all", "default"):
+        expect(name in names, f"missing {conf / name}")
+    for name in names:
+        for knob in FORWARD_COUPLED_KNOBS:
+            path = conf / name / knob
+            got = sysctl_read(path) if os.access(path, os.W_OK) else None
+            if got is not None:
+                snap[f"conf/{name}/{knob}"] = got
+            elif name in ("all", "default"):
+                raise GateError(f"cannot snapshot {path}")
+    return snap
+
+
+def restore_sysctls(snap: dict[str, str], keys: list[str], problems: list[str]) -> None:
+    """Writes back each `snap[key]` that differs now. A vanished interface
+    (`conf/<iface>` gone) is skipped; `ip_forward`, `all` and `default` are not."""
+    for key in keys:
+        path = IPV4_SYSCTL / key
+        name = ipv4_conf_name(key)
+        if name not in (None, "all", "default") and not path.parent.exists():
+            continue
+        want = snap[key]
+        if sysctl_read(path) == want:
+            continue
+        try:
+            sysctl_write(path, want)
+        except OSError as e:
+            if name not in (None, "all", "default") and not path.parent.exists():
+                continue  # the interface vanished mid-restore
+            problems.append(f"net.ipv4.{key.replace('/', '.')} restore to {want!r} failed: {e}")
+            continue
+        back = sysctl_read(path)
+        if back != want:
+            problems.append(f"net.ipv4.{key.replace('/', '.')} not restored to {want!r} (reads {back!r})")
+
+
+def ethtool(args: Sequence[str]) -> tuple[int, str, str]:
+    """Runs `ethtool <args>` -> (returncode, stdout, stderr); 127 when no
+    `ethtool` is installed, 126 when it cannot be run."""
+    exe = shutil.which("ethtool") or next((p for p in ("/usr/sbin/ethtool", "/sbin/ethtool") if os.access(p, os.X_OK)), None)
+    if exe is None:
+        return 127, "", "ethtool not found"
+    try:
+        p = subprocess.run([exe, *args], capture_output=True, text=True, check=False, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 126, "", str(e)
+    return p.returncode, p.stdout, p.stderr
+
+
+def lro_state(out: str) -> tuple[bool, bool] | None:
+    """`ethtool -k` output -> `(on, fixed)` of `large-receive-offload`
+    (current state: `off [requested on]` is off); None when not reported."""
+    for line in out.splitlines():
+        key, sep, rest = line.strip().partition(":")
+        if sep and key == LRO_FEATURE:
+            words = rest.split()
+            if not words or words[0] not in ("on", "off"):
+                return None
+            return words[0] == "on", "[fixed]" in words[1:]
+    return None
+
+
+def lro_requested_on(out: str) -> bool:
+    """`ethtool -k` output reports a changeable (not `[fixed]`) LRO that is
+    `off [requested on]`: the operator's requested LRO bit, which Linux
+    `dev_disable_lro` CLEARS when `ip_forward` flips `0 -> 1` (silently losing
+    the setting; turning it back on later would not be a restore)."""
+    for line in out.splitlines():
+        key, sep, rest = line.strip().partition(":")
+        if sep and key == LRO_FEATURE:
+            words = rest.split()
+            return bool(words) and words[0] == "off" and "[requested on]" in rest and "[fixed]" not in words[1:]
+    return False
+
+
+def net_interfaces() -> list[str]:
+    """Every non-loopback network device of the node's netns."""
+    try:
+        names = sorted(p.name for p in SYS_CLASS_NET.iterdir())
+    except OSError as e:
+        raise GateError(f"cannot list {SYS_CLASS_NET}: {e}") from None
+    return [n for n in names if n != "lo"]
+
+
+def probe_lro(name: str) -> tuple[bool, bool] | None:
+    rc, out, _err = ethtool(["-k", name])
+    return lro_state(out) if rc == 0 else None
+
+
+def lro_on_interfaces() -> list[str]:
+    """The interfaces whose LRO is `on` and changeable (not `[fixed]`): those
+    an `ip_forward` `0 -> 1` turns off (`dev_disable_lro`) and teardown must
+    turn back on. Fails closed (`GateError`) when any interface's LRO state
+    cannot be probed (e.g. no `ethtool`), or reads `off [requested on]`
+    (`lro_requested_on`: the flip would clear that requested bit): the gate
+    then never flips `ip_forward`, so it never leaves an LRO change it could
+    not undo."""
+    on = []
+    for name in net_interfaces():
+        rc, out, err = ethtool(["-k", name])
+        state = lro_state(out) if rc == 0 else None
+        if state is None:
+            if not (SYS_CLASS_NET / name).exists():
+                continue  # vanished meanwhile: nothing to restore
+            raise GateError(
+                f"cannot probe LRO of {name} (`ethtool -k {name}`: rc={rc} {err.strip()[:200]!r}): refusing to enable "
+                "net.ipv4.ip_forward, which disables LRO the gate could not verify or restore "
+                "(install ethtool, or enable net.ipv4.ip_forward before the gate)"
+            )
+        if lro_requested_on(out):
+            raise GateError(
+                f"LRO of {name} reads `off [requested on]` (`ethtool -k {name}`): refusing to enable net.ipv4.ip_forward, "
+                "whose `dev_disable_lro` would silently clear that requested LRO setting "
+                f"(enable net.ipv4.ip_forward before the gate, or clear the request with `ethtool -K {name} lro off`)"
+            )
+        if state == (True, False):
+            on.append(name)
+    return on
+
+
+def restore_lro(names: Sequence[str], problems: list[str]) -> None:
+    """Turns LRO back `on` on each of `names` (`lro_on_interfaces` before the
+    gate's `ip_forward` `0 -> 1`) and reads it back. A vanished interface is
+    skipped; one already `on` again is not written."""
+    for name in names:
+        if not (SYS_CLASS_NET / name).exists():
+            continue
+        state = probe_lro(name)
+        if state is not None and state[0]:
+            continue
+        rc, _out, err = ethtool(["-K", name, "lro", "on"])
+        if rc != 0:
+            if not (SYS_CLASS_NET / name).exists():
+                continue  # vanished mid-restore
+            problems.append(f"LRO of {name} not restored to on (`ethtool -K {name} lro on`: rc={rc} {err.strip()[:200]!r})")
+            continue
+        state = probe_lro(name)
+        if state is None or not state[0]:
+            problems.append(f"LRO of {name} not restored to on (reads {state!r})")
+
+
 class RealNode:
     """Everything --node-local acquires on the node, and its verified release."""
 
@@ -2952,7 +3191,12 @@ class RealNode:
         self.cg_parent: pathlib.Path | None = None
         self.registry: Any = None
         self.image = ""
-        self.ip_forward_initial: str | None = None
+        #: `ipv4_forward_snapshot` of the node before the gate wrote anything;
+        #: None when the gate owns nothing (`ip_forward` was already on).
+        self.ip_forward_initial: dict[str, str] | None = None
+        self.ip_forward_set = False
+        #: Interfaces whose LRO the gate's `ip_forward` `0 -> 1` turned off.
+        self.lro_restore: list[str] = []
 
     def setup(self) -> RealNodeArgs:
         expect(os.geteuid() == 0, "--node-local requires root (mount, cgroup, CNI)")
@@ -2970,7 +3214,8 @@ class RealNode:
         rc, out, err = ip_route_json()
         stray = routes_in_subnet(rc, out, CNI_SUBNET, err)
         expect(not stray, f"routes into {CNI_SUBNET} exist before this run (not ours; refusing): {stray[:3]}")
-        self.ip_forward_initial = IP_FORWARD.read_text(encoding="utf-8").strip()
+        node_ip = getattr(self.args, "node_ip", "") or detect_node_ipv4()
+        self.enable_ip_forward()
         self.rt_pin = PinnedDir.create(RUN_PARENT, NODE_DIR_PREFIX)
         self.rt_dir = self.rt_pin.path
         cg = CGROUP_ROOT / f"{NODE_DIR_PREFIX}{secrets.token_hex(6)}"
@@ -2990,7 +3235,33 @@ class RealNode:
             cni_conf_dir=pathlib.Path(cni_conf),
             cni_bin_dir=pathlib.Path(cni_bin),
             registry=f"127.0.0.1:{port}",
+            node_ip=node_ip,
         )
+
+    def enable_ip_forward(self) -> None:
+        """The ptp CNI plugin turns `net.ipv4.ip_forward` on at every ADD (its
+        `ipam.ConfigureIface` + `ip.EnableForward`): a node mutation of the
+        gate's chosen CNI, not of the server (`--no-proxy`). The gate owns it
+        explicitly -- enabled here, before the server starts, and restored
+        (read back) by `ip_forward_step` at teardown. Every knob the kernel
+        rewrites alongside it (`FORWARD_COUPLED_KNOBS`) is snapshotted first,
+        and so is every interface whose LRO it turns off (`lro_on_interfaces`,
+        failing closed before any write).
+
+        Already on: the gate writes nothing and owns nothing -- teardown is a
+        complete no-op for sysctls and NICs (an external change made during the
+        run, e.g. host hardening, is never reverted)."""
+        self.ip_forward_initial, self.ip_forward_set, self.lro_restore = None, False, []
+        now = sysctl_read(IPV4_SYSCTL / "ip_forward")
+        if now is None:
+            raise GateError(f"cannot read {IPV4_SYSCTL / 'ip_forward'}")
+        if now == "1":
+            return
+        snap = ipv4_forward_snapshot()
+        lro = lro_on_interfaces()
+        self.ip_forward_initial, self.lro_restore = snap, lro
+        sysctl_write(IPV4_SYSCTL / "ip_forward", "1")
+        self.ip_forward_set = True
 
     def markers(self) -> list[str]:
         return [str(p) for p in (self.rt_dir, self.cg_parent, self.run_dir) if p is not None]
@@ -3011,13 +3282,52 @@ class RealNode:
         return f"pod routes left behind: {left[:5]}" if left else None
 
     def ip_forward_step(self) -> str | None:
+        """Restores `net.ipv4.ip_forward` FIRST, then every snapshotted
+        `net.ipv4.conf.<name>.{forwarding,accept_redirects}` the kernel rewrote
+        alongside it (`all`, `default`, then each interface), and reads every
+        one back. Interfaces gone by teardown (pod veths) are skipped; `all` and
+        `default` never are. Also fails when `ip_forward` at teardown is
+        neither the recorded value nor the `1` the gate set (a foreign change).
+        Finally turns LRO back on (read back) on every interface the gate's
+        `ip_forward` `0 -> 1` disabled it on (`restore_lro`) -- ONLY once the
+        `ip_forward` restore wrote without error AND reads back `"0"`: with
+        forwarding still on, any `ethtool -K` is skipped (`dev_disable_lro`
+        would undo it) and teardown fails. Nothing recorded (`ip_forward` was
+        already on): writes nothing."""
         if self.ip_forward_initial is None:
             return None
-        now = IP_FORWARD.read_text(encoding="utf-8").strip()
-        if now != self.ip_forward_initial:
-            IP_FORWARD.write_text(self.ip_forward_initial + "\n", encoding="utf-8")
-            return f"net.ipv4.ip_forward changed {self.ip_forward_initial!r} -> {now!r} during the run (restored)"
-        return None
+        snap = self.ip_forward_initial
+        problems = []
+        initial = snap.get("ip_forward")
+        if initial is None:
+            return "net.ipv4.ip_forward was not snapshotted"
+        fwd = IPV4_SYSCTL / "ip_forward"
+        now = sysctl_read(fwd)
+        owned = {initial, "1"} if self.ip_forward_set else {initial}
+        if now not in owned:
+            problems.append(f"net.ipv4.ip_forward changed {initial!r} -> {now!r} during the run (not by the gate)")
+        # `ip_forward` first, on its own: its write and read-back gate the LRO restore.
+        fwd_problems: list[str] = []
+        restore_sysctls(snap, ["ip_forward"], fwd_problems)
+        problems.extend(fwd_problems)
+        restore_sysctls(snap, sorted((k for k in snap if k != "ip_forward"), key=ipv4_restore_order), problems)
+        # Final read-back of everything still present (a later write must not
+        # have re-clobbered an earlier one).
+        for key in sorted(snap, key=ipv4_restore_order):
+            path = IPV4_SYSCTL / key
+            if ipv4_conf_name(key) in (None, "all", "default") or path.exists():
+                back = sysctl_read(path)
+                if back != snap[key]:
+                    problems.append(f"net.ipv4.{key.replace('/', '.')} reads {back!r} after restore (was {snap[key]!r})")
+        fwd_back = sysctl_read(fwd)
+        if fwd_problems or fwd_back != "0":
+            problems.append(
+                f"net.ipv4.ip_forward not verifiably back to '0' (reads {fwd_back!r}): "
+                f"LRO restore skipped on {self.lro_restore or 'no interface'} (no `ethtool -K` while forwarding)"
+            )
+        else:
+            restore_lro(self.lro_restore, problems)  # `ip_forward` verified back off
+        return "; ".join(dict.fromkeys(problems)) or None
 
     def rt_dir_step(self) -> str | None:
         if self.rt_pin is None or self.rt_pin.removed:

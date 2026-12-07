@@ -2,6 +2,7 @@
 //! graceful deletion with reverse sidecar shutdown, and the delete + recreate
 //! (same name, new UID) race.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
@@ -9,7 +10,9 @@ use rk_kubelet::WorkerStage;
 use rk_kubelet::fake::ContainerScript;
 use rk_kubelet::runtime::ContainerInfo;
 
-use crate::harness::{Harness, condition, container, pod, status_of, wait_until, waiting_reason};
+use crate::harness::{
+    Harness, NS, condition, container, pod, status_of, wait_until, waiting_reason,
+};
 
 fn sidecar(name: &str) -> v1::Container {
     v1::Container {
@@ -286,8 +289,9 @@ async fn waiting_reasons_while_creating() {
 
 /// P1-6 (first-pod R1): a process that owns its runtime tears every pod's
 /// runtime state down on shutdown — containers stopped, CNI `DEL`, sandbox
-/// removed — while the Pod object stays in the API and volumes stay in
-/// place, so a restarted kubelet recreates the sandbox.
+/// removed, tmpfs-backed volumes unmounted — while the Pod object stays in
+/// the API and volume directories stay in place, so a restarted kubelet
+/// recreates the sandbox.
 #[tokio::test(start_paused = true)]
 async fn shutdown_teardown_releases_every_sandbox_and_keeps_the_pod_object() {
     let mut h = Harness::start().await;
@@ -318,6 +322,14 @@ async fn shutdown_teardown_releases_every_sandbox_and_keeps_the_pod_object() {
     assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
     assert!(!h.net.attached().contains(&uid), "attachment released");
     assert_eq!(h.vols.teardowns().len(), vol_teardowns, "volumes kept");
+    // Rule 6: ... but no tmpfs-backed payload volume (projected
+    // `kube-api-access-*` token, Secret) stays mounted past the shutdown (a
+    // `Memory` emptyDir is kept: `volumes::managed_tests`).
+    assert!(
+        h.vols.memory_releases().contains(&uid),
+        "memory-backed volumes released: {:?}",
+        h.vols.memory_releases()
+    );
     let p = h.pod("web").expect("Pod object preserved in the API");
     assert_eq!(p.metadata.uid, uid);
     assert!(p.metadata.deletion_timestamp.is_none());
@@ -332,6 +344,69 @@ async fn shutdown_teardown_releases_every_sandbox_and_keeps_the_pod_object() {
     })
     .await;
     h.kubelet.shutdown().await;
+}
+
+/// Astra R11 P1 #2: the manager's shutdown release hands each pod's TRUSTED
+/// `medium: Memory` `emptyDir` names (from the kubelet's own pod cache) to
+/// `release_memory_volumes` — exactly the memory `emptyDir`, never a Secret
+/// or a disk `emptyDir` — so a kubelet upgraded across a crash keeps an
+/// unmarked memory `emptyDir` mounted (R9).
+#[tokio::test(start_paused = true)]
+async fn shutdown_release_passes_trusted_memory_empty_dir_names() {
+    let h = Harness::start().await;
+    let mut secret = v1::Secret::default();
+    secret.metadata.name = "app-secret".to_owned();
+    secret.metadata.namespace = NS.to_owned();
+    secret.data = Some(BTreeMap::from([(
+        "password".to_owned(),
+        Some(b"hunter2".to_vec()),
+    )]));
+    h.api.create(&secret).expect("secret");
+    let empty_dir = |medium: &str| v1::VolumeSource {
+        empty_dir: Some(Box::new(v1::EmptyDirVolumeSource {
+            medium: medium.to_owned(),
+            ..v1::EmptyDirVolumeSource::default()
+        })),
+        ..v1::VolumeSource::default()
+    };
+    let vol = |name: &str, volume_source: v1::VolumeSource| v1::Volume {
+        name: name.to_owned(),
+        volume_source,
+    };
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.volumes = vec![
+        vol("cache", empty_dir("Memory")),
+        vol("scratch", empty_dir("")),
+        vol(
+            "creds",
+            v1::VolumeSource {
+                secret: Some(Box::new(v1::SecretVolumeSource {
+                    secret_name: "app-secret".to_owned(),
+                    ..v1::SecretVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+    ];
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+    assert_eq!(
+        h.vols.memory_release_trusted(&uid),
+        None,
+        "not yet released"
+    );
+
+    h.kubelet.shutdown().await;
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 1);
+    assert_eq!(
+        h.vols.memory_release_trusted(&uid),
+        Some(BTreeSet::from(["cache".to_owned()])),
+        "only the memory emptyDir is trusted to stay mounted"
+    );
 }
 
 /// P1-6 (first-pod R2): the node-owned runtime died WITH a live pod (its

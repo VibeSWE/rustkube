@@ -44,8 +44,13 @@
 //!    reaches only the server, which then shuts down in order). Every
 //!    `rustkube-rt` generation the anchor ever (re)spawns inherits that
 //!    group, so it stays identifiable even after the anchor died and it was
-//!    re-parented. A supervision `pidfd` on the anchor is opened right after
-//!    `spawn` and retained for the anchor's whole lifetime; the anchor is
+//!    re-parented — to THIS server, which makes itself the runtime's child
+//!    subreaper (`PR_SET_CHILD_SUBREAPER`) before the spawn, so an rt the
+//!    anchor never reaped (the anchor dies on `SIGTERM` at once) is never left
+//!    as a zombie of an unrelated PID 1 / harness subreaper that may itself be
+//!    blocked waiting for this server. A supervision `pidfd` on the anchor is
+//!    opened right after `spawn` and retained for the anchor's whole lifetime;
+//!    the anchor is
 //!    only ever *observed* through it (never reaped early), so its pid — and
 //!    thus the process-group id — cannot be recycled before shutdown is done.
 //! 2. [`ManagedRuntime::wait_ready`] polls with a **non-blocking**
@@ -64,7 +69,9 @@
 //!    anchor and every member within [`STOP_GRACE`], escalates to `SIGKILL`
 //!    (every pinned pidfd) past it, then — with the anchor still UNREAPED,
 //!    so its pid (the pgid) cannot be recycled — repeats `kill(-pgid,
-//!    SIGKILL)` until no other member, alive OR zombie, is left (bounded by
+//!    SIGKILL)` — reaping every exited rt generation re-parented to us
+//!    (pinned while it was the anchor's child) — until no other member, alive
+//!    OR zombie, is left (bounded by
 //!    [`KILL_CONFIRM`]), reaps the anchor only then, and requires ONE
 //!    read-only `kill(-pgid, 0)` to report `ESRCH` (never a signal after
 //!    the reap), then `cgroup.kill`s and removes the owned subtree —
@@ -868,6 +875,19 @@ enum GroupStep {
 /// scan never leaves a live member — possibly outside the owned cgroup —
 /// unsignalled.
 ///
+/// Every tick first reaps the exited `adopted` members ([`reap_adopted`]):
+/// rt generations / launchers the anchor spawned that were re-parented to
+/// this process (the runtime's child subreaper, see
+/// [`ManagedRuntime::spawn`]) because the anchor died — `SIGTERM` has the
+/// default disposition there — before reaping them. Without that, their
+/// zombies would hold the group until the deadline whenever the anchor
+/// exits first (the `SIGTERM` teardown under PID 1 / a blocked subreaper).
+/// It then reaps every adopted runtime ZOMBIE of `pgid` never pinned at all
+/// ([`reap_adopted_zombies`]): a generation the anchor respawned after the
+/// last pin that exited before any scan saw it alive (scans of live members
+/// skip zombies, and the saved pidfds name older generations). No other
+/// zombie is ever reaped here.
+///
 /// Not drained within `within`: an error, and the anchor is NEVER reaped
 /// (even when it has itself exited): it stays a zombie that keeps `pgid`
 /// pinned, and the caller keeps the recovery record. Returns the anchor's
@@ -878,6 +898,7 @@ fn stop_group_then_reap(
     pgid: i32,
     within: Duration,
     proc: &Path,
+    adopted: &[PidWatch],
     on_step: &mut dyn FnMut(GroupStep),
 ) -> (Option<ExitStatus>, Result<(), String>) {
     let Some(group) =
@@ -901,6 +922,7 @@ fn stop_group_then_reap(
             )),
         );
     }
+    let me = rustix::process::getpid().as_raw_nonzero().get();
     let deadline = Instant::now() + within;
     let mut last = String::new();
     // Safe: the anchor is unreaped, so `pgid` still names OUR group.
@@ -914,6 +936,11 @@ fn stop_group_then_reap(
     // P1-7b: unconditionally BEFORE the first scan / deadline check.
     kill_group(&mut last, &mut *on_step);
     let drained = loop {
+        // An exited rt generation the dead anchor never reaped was re-parented
+        // to THIS process (its child subreaper): reap it here, or its zombie
+        // would keep the group non-empty until the deadline (Rule 6).
+        reap_adopted(adopted);
+        reap_adopted_zombies(proc, pgid, me);
         let exited = match child_exited_unreaped(pgid) {
             Ok(x) => x,
             Err(e) => {
@@ -974,6 +1001,83 @@ fn stop_group_then_reap(
         Err(e) => Err(format!("kill(-{pgid}, 0): {e}")),
     };
     (Some(status), probed)
+}
+
+/// `comm`s of the processes the anchor spawns into its process group. The
+/// server never spawns them itself (only the anchor), so such a process
+/// whose parent is THIS server was adopted (re-parented to the runtime's
+/// child subreaper after the anchor died).
+const ADOPTABLE_COMMS: [&str; 2] = ["rustkube-rt", "rustkube-launch"];
+
+/// `true` when the pinned group member `st` is the anchor's own child, or a
+/// runtime process already re-parented to `me` (see [`ADOPTABLE_COMMS`]):
+/// only such a member's zombie is ever reaped by [`reap_adopted`] — never a
+/// process this server spawned into the group itself.
+fn is_adoptable(st: &ProcStat, pgid: i32, me: i32) -> bool {
+    st.ppid == pgid || (st.ppid == me && ADOPTABLE_COMMS.contains(&st.comm.as_str()))
+}
+
+/// `true` for a ZOMBIE of `pgid` (never its leader, the anchor) that is
+/// OUR child and a runtime process the anchor spawned ([`ADOPTABLE_COMMS`]):
+/// re-parented here because the anchor died before reaping it.
+fn is_adopted_zombie(pid: i32, st: &ProcStat, pgid: i32, me: i32) -> bool {
+    pid != pgid
+        && st.state == b'Z'
+        && st.pgrp == pgid
+        && st.ppid == me
+        && ADOPTABLE_COMMS.contains(&st.comm.as_str())
+}
+
+/// Reaps every [`is_adopted_zombie`] member of `pgid` listed by the procfs
+/// at `proc`, pinned first (pidfd) and re-checked through the real `/proc`
+/// once pinned, then reaped through that pidfd ([`reap_adopted`]: only ever
+/// our own child). A zombie of another parent, of another group, or with a
+/// foreign `comm` is never touched. Returns how many were reaped.
+fn reap_adopted_zombies(proc: &Path, pgid: i32, me: i32) -> usize {
+    let Ok(members) = group_members_in(proc, pgid) else {
+        return 0;
+    };
+    let mut reaped = 0usize;
+    for (pid, st) in members {
+        if !is_adopted_zombie(pid, &st, pgid, me) {
+            continue;
+        }
+        let Ok(w) = PidWatch::open(pid) else {
+            continue;
+        };
+        if proc_stat(pid).is_some_and(|s| is_adopted_zombie(pid, &s, pgid, me)) {
+            reaped = reaped.saturating_add(reap_adopted(core::slice::from_ref(&w)));
+        }
+    }
+    reaped
+}
+
+/// Reaps every exited process of `adopted` that is now OUR child (re-parented
+/// here when the anchor died before reaping it): `waitid(P_PIDFD, WEXITED |
+/// WNOHANG)` names exactly the pinned process — never a recycled pid — and only
+/// ever succeeds for our own child; one still owned by the anchor (or anybody
+/// else: `ECHILD`) or still running is left alone. Returns how many were reaped.
+fn reap_adopted(adopted: &[PidWatch]) -> usize {
+    use std::os::fd::AsFd as _;
+
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    let mut reaped = 0usize;
+    for w in adopted {
+        loop {
+            match waitid(
+                WaitId::PidFd(w.fd.as_fd()),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG,
+            ) {
+                Ok(Some(_)) => {
+                    reaped = reaped.saturating_add(1);
+                    break;
+                }
+                Err(Errno::INTR) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    reaped
 }
 
 /// Poll period of a [`PidWatch`] wait (non-blocking `poll(2)` checks; the
@@ -1966,7 +2070,7 @@ fn stop_unpinned_anchor_with(
             errors.push(format!("SIGKILL rustkube-anchor: {e}"));
         }
     }
-    if let (_, Err(e)) = stop_group_then_reap(anchor, pgid, within, proc, on_step) {
+    if let (_, Err(e)) = stop_group_then_reap(anchor, pgid, within, proc, &[], on_step) {
         errors.push(e);
     }
     if errors.is_empty() {
@@ -2080,6 +2184,18 @@ impl ManagedRuntime {
             &RecoveryRecord::new(&run, &cgroup).with_pin_dir(recorded_pin_dir),
         )
         .map_err(rollback)?;
+        // This server is the CHILD SUBREAPER of its own runtime: when the
+        // anchor dies (its `SIGTERM` disposition is the default) before it
+        // reaped an rt generation, the orphan is re-parented HERE — never to
+        // an unrelated PID 1 / harness subreaper that may itself be blocked
+        // waiting for this very process — so the shutdown can reap its zombie
+        // ([`reap_adopted`]) and confirm the process group empty (Rule 6:
+        // `SIGTERM` teardown must exit 0, not time out on a foreign zombie).
+        rustix::process::set_child_subreaper(Some(rustix::process::getpid())).map_err(|e| {
+            rollback(err_server(format!(
+                "prctl(PR_SET_CHILD_SUBREAPER) for the managed runtime: {e}"
+            )))
+        })?;
         let anchor_name = format!("rustkube-anchor-{}", std::process::id());
         let argv = anchor_argv(config, cgroup.path(), &bin_dir, &anchor_name).map_err(rollback)?;
         let mut anchor = Command::new(bin_dir.join("rustkube-anchor"))
@@ -2253,7 +2369,19 @@ impl ManagedRuntime {
     /// Pins (pidfd, `pgrp` re-checked) every live member of the anchor's
     /// process group not pinned yet, plus the `SO_PEERCRED` owner of
     /// `rt.sock` when it is a member.
-    fn pin_group(&self, pgid: i32, members: &mut Vec<PidWatch>, probe_socket: bool) {
+    ///
+    /// Each newly pinned member that [`is_adoptable`] (the anchor's child, or a
+    /// runtime process already re-parented to this server) is also recorded
+    /// (a `dup` of its pidfd) in `adopted`, the only processes the final stop
+    /// ever reaps besides the anchor ([`reap_adopted`]).
+    fn pin_group(
+        &self,
+        pgid: i32,
+        members: &mut Vec<PidWatch>,
+        adopted: &mut Vec<PidWatch>,
+        probe_socket: bool,
+    ) {
+        let me = rustix::process::getpid().as_raw_nonzero().get();
         // Best effort: an incomplete scan only pins fewer members here; the
         // exit confirmation below never treats it as "none left".
         let mut cands = live_group_members(pgid).unwrap_or_default();
@@ -2267,7 +2395,13 @@ impl ManagedRuntime {
                 continue;
             }
             if let Ok(w) = PidWatch::open(pid) {
-                if proc_stat(pid).is_some_and(|s| s.pgrp == pgid) {
+                // Re-checked once the pid is pinned (no pid-reuse race).
+                if let Some(st) = proc_stat(pid).filter(|s| s.pgrp == pgid) {
+                    if is_adoptable(&st, pgid, me) {
+                        if let Ok(dup) = w.try_clone() {
+                            adopted.push(dup);
+                        }
+                    }
                     members.push(w);
                 }
             }
@@ -2281,10 +2415,11 @@ impl ManagedRuntime {
         &self,
         pgid: i32,
         members: &mut Vec<PidWatch>,
+        adopted: &mut Vec<PidWatch>,
         deadline: tokio::time::Instant,
     ) -> bool {
         loop {
-            self.pin_group(pgid, members, false);
+            self.pin_group(pgid, members, adopted, false);
             let done = self.anchor_fd.has_exited()
                 && members.iter().all(PidWatch::has_exited)
                 && live_group_members(pgid).is_ok_and(|m| m.is_empty());
@@ -2325,7 +2460,10 @@ impl ManagedRuntime {
         // member of the anchor's process group — found even after the
         // anchor died (the group id is held by the unreaped anchor).
         let mut members: Vec<PidWatch> = self.rt.take().into_iter().collect();
-        self.pin_group(pgid, &mut members, true);
+        // The rt verified at readiness was the anchor's child: adoptable.
+        let mut adopted: Vec<PidWatch> =
+            members.iter().filter_map(|w| w.try_clone().ok()).collect();
+        self.pin_group(pgid, &mut members, &mut adopted, true);
         let deadline = tokio::time::Instant::now() + grace;
         if !already {
             if let Err(e) = self.anchor_fd.signal(Signal::TERM) {
@@ -2333,7 +2471,10 @@ impl ManagedRuntime {
             }
         }
         let mut killed = false;
-        if !self.wait_all_exited(pgid, &mut members, deadline).await {
+        if !self
+            .wait_all_exited(pgid, &mut members, &mut adopted, deadline)
+            .await
+        {
             killed = true;
             if let Err(e) = self.anchor_fd.signal(Signal::KILL) {
                 errors.push(format!("SIGKILL rustkube-anchor: {e}"));
@@ -2353,7 +2494,14 @@ impl ManagedRuntime {
         let mut anchor = self.anchor;
         let proc_root = self.proc_root;
         let stop = tokio::task::spawn_blocking(move || {
-            stop_group_then_reap(&mut anchor, pgid, KILL_CONFIRM, &proc_root, &mut |_| {})
+            stop_group_then_reap(
+                &mut anchor,
+                pgid,
+                KILL_CONFIRM,
+                &proc_root,
+                &adopted,
+                &mut |_| {},
+            )
         })
         .await;
         let status = match stop {
@@ -3123,6 +3271,192 @@ mod tests {
             "the respawned generation never escapes shutdown"
         );
         assert!(live_group_members(anchor).unwrap().is_empty());
+        assert!(!owned.exists());
+        assert!(!run.join(OWNED_CGROUP_STATE_FILE).exists());
+    }
+
+    /// Rule 6 (`rt-sigterm-exit-0`): `SIGTERM` kills the anchor (default
+    /// disposition) BEFORE it reaps its rt. The orphan is re-parented to THIS
+    /// process — the managed runtime's child subreaper, never a foreign PID 1 /
+    /// harness subreaper blocked waiting for us — and once it exited its zombie
+    /// is reaped by the shutdown itself: the stop is confirmed promptly instead
+    /// of timing out after [`KILL_CONFIRM`] on a zombie nobody reaps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sigterm_teardown_reaps_the_rt_orphaned_to_this_child_subreaper() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(bin) = fake_runtime_bins(dir.path()) else {
+            return;
+        };
+        let run = dir.path().join("run/rustkube");
+        let mut cfg = rt_cfg(&run.join("rt.sock"));
+        cfg.data_dir = dir.path().join("data");
+        let managed = ManagedRuntimeConfig {
+            bin_dir: Some(bin),
+            cgroup_parent: dir.path().join("cg"),
+        };
+        let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+        let owned = rt.owned_cgroup().to_path_buf();
+        rt.wait_ready(Duration::from_secs(10)).await.unwrap();
+        let rt_pid = rt.rt_pid().unwrap();
+        let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        let me = rustix::process::getpid().as_raw_nonzero().get();
+
+        // `SIGTERM` the anchor: it dies at once, without reaping rt.
+        let watch = rt.exit_watch().unwrap();
+        rustix::process::kill_process(Pid::from_raw(anchor).unwrap(), Signal::TERM).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), watch.exited())
+            .await
+            .expect("anchor exit detected");
+        let t0 = Instant::now();
+        while proc_stat(rt_pid).is_some_and(|s| s.ppid == anchor) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "rt never re-parented"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let st = proc_stat(rt_pid).unwrap();
+        assert_eq!(
+            (st.ppid, st.pgrp),
+            (me, anchor),
+            "the orphaned rt is re-parented to the server (its child subreaper)"
+        );
+        // rt exits on its own (anchor EOF in the real runtime): OUR zombie now.
+        rustix::process::kill_process(Pid::from_raw(rt_pid).unwrap(), Signal::KILL).unwrap();
+        let t0 = Instant::now();
+        while alive(rt_pid) {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(proc_stat(rt_pid).map(|s| s.state), Some(b'Z'));
+
+        let started = Instant::now();
+        let status = rt
+            .shutdown_with_grace(Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(status.contains("already exited"), "{status}");
+        assert!(
+            started.elapsed() < KILL_CONFIRM,
+            "no KILL_CONFIRM timeout on the orphan's zombie: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            proc_stat(rt_pid).is_none(),
+            "the adopted rt zombie was reaped by the shutdown"
+        );
+        assert_eq!(
+            rustix::process::test_kill_process_group(Pid::from_raw(anchor).unwrap()),
+            Err(Errno::SRCH)
+        );
+        assert!(!owned.exists());
+        assert!(!run.join(OWNED_CGROUP_STATE_FILE).exists());
+    }
+
+    /// Rule 6: the anchor respawns rt (a generation never pinned: the
+    /// readiness pin names the first), then dies; the replacement is
+    /// re-parented to this child subreaper and exits into a zombie BEFORE
+    /// shutdown scans the group. Shutdown still reaps exactly that adopted
+    /// zombie (verified by `comm` / parent / group), confirms the group empty
+    /// promptly — no [`KILL_CONFIRM`] timeout — and releases the record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_respawned_rt_zombie_never_pinned_is_reaped_by_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(bin) = fake_runtime_bins(dir.path()) else {
+            return;
+        };
+        let run = dir.path().join("run/rustkube");
+        let mut cfg = rt_cfg(&run.join("rt.sock"));
+        cfg.data_dir = dir.path().join("data");
+        let managed = ManagedRuntimeConfig {
+            bin_dir: Some(bin),
+            cgroup_parent: dir.path().join("cg"),
+        };
+        let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+        let owned = rt.owned_cgroup().to_path_buf();
+        rt.wait_ready(Duration::from_secs(10)).await.unwrap();
+        let gen1 = rt.rt_pid().unwrap();
+        let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        let me = rustix::process::getpid().as_raw_nonzero().get();
+        rustix::process::kill_process(Pid::from_raw(gen1).unwrap(), Signal::KILL).unwrap();
+        let t0 = Instant::now();
+        let gen2 = loop {
+            let kids: Vec<i32> = live_group_members(anchor)
+                .unwrap()
+                .into_iter()
+                .filter(|&p| p != anchor && p != gen1)
+                .filter(|&p| proc_stat(p).is_some_and(|s| s.comm == RT_COMM && s.ppid == anchor))
+                .collect();
+            if let Some(&p) = kids.first() {
+                break p;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "rt never respawned");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let watch = rt.exit_watch().unwrap();
+        rustix::process::kill_process(Pid::from_raw(anchor).unwrap(), Signal::KILL).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), watch.exited())
+            .await
+            .expect("anchor exit detected");
+        let t0 = Instant::now();
+        while proc_stat(gen2).is_some_and(|s| s.ppid != me) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "gen2 never re-parented"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The replacement exits on its own: OUR zombie, never pinned.
+        rustix::process::kill_process(Pid::from_raw(gen2).unwrap(), Signal::KILL).unwrap();
+        let t0 = Instant::now();
+        while alive(gen2) {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let st = proc_stat(gen2).unwrap();
+        assert_eq!((st.state, st.ppid, st.pgrp), (b'Z', me, anchor));
+        assert!(is_adopted_zombie(gen2, &st, anchor, me));
+        // Never adopted when any field differs (another parent / group /
+        // comm, or the anchor itself).
+        let variants = [
+            ProcStat {
+                ppid: 1,
+                ..st.clone()
+            },
+            ProcStat {
+                pgrp: anchor + 1,
+                ..st.clone()
+            },
+            ProcStat {
+                comm: "sh".to_owned(),
+                ..st.clone()
+            },
+            ProcStat {
+                state: b'S',
+                ..st.clone()
+            },
+        ];
+        for x in &variants {
+            assert!(!is_adopted_zombie(gen2, x, anchor, me), "{x:?}");
+        }
+        assert!(!is_adopted_zombie(anchor, &st, anchor, me));
+
+        let started = Instant::now();
+        let status = rt
+            .shutdown_with_grace(Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(status.contains("already exited"), "{status}");
+        assert!(
+            started.elapsed() < KILL_CONFIRM,
+            "no KILL_CONFIRM timeout on the unpinned replacement's zombie: {:?}",
+            started.elapsed()
+        );
+        assert!(proc_stat(gen2).is_none(), "the adopted zombie was reaped");
+        assert_eq!(
+            rustix::process::test_kill_process_group(Pid::from_raw(anchor).unwrap()),
+            Err(Errno::SRCH)
+        );
         assert!(!owned.exists());
         assert!(!run.join(OWNED_CGROUP_STATE_FILE).exists());
     }
@@ -3924,14 +4258,34 @@ mod tests {
     /// its whole process group, and only CONFIRMED exits report success.
     #[test]
     fn stop_unpinned_anchor_confirms_the_whole_group_dead() {
+        // Sibling tests calling `ManagedRuntime::spawn` set
+        // `PR_SET_CHILD_SUBREAPER` process-wide; if the anchor exits before its
+        // children, they are re-parented here and `reap_adopted_zombies` only
+        // reaps `ADOPTABLE_COMMS` (`rustkube-rt` / `rustkube-launch`). Launch
+        // the simulated children under `RT_COMM` so the test is order-independent.
+        let dir = tempfile::tempdir().unwrap();
+        let rt_bin = dir.path().join(RT_COMM);
+        let sleep_bin = if Path::new("/bin/sleep").exists() {
+            "/bin/sleep"
+        } else {
+            "/usr/bin/sleep"
+        };
+        std::os::unix::fs::symlink(sleep_bin, &rt_bin).unwrap();
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "sleep 30 & sleep 30 & wait"])
+            .args(["-c", r#""$1" 30 & "$1" 30 & wait"#, "--"])
+            .arg(&rt_bin)
             .process_group(0)
             .spawn()
             .unwrap();
         let pgid = i32::try_from(child.id()).unwrap();
         let t0 = Instant::now();
-        while live_group_members(pgid).unwrap().len() < 3 {
+        while live_group_members(pgid)
+            .unwrap()
+            .into_iter()
+            .filter(|&p| p != pgid && proc_stat(p).is_some_and(|s| s.comm == RT_COMM))
+            .count()
+            < 2
+        {
             assert!(t0.elapsed() < Duration::from_secs(5), "group never formed");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -4357,6 +4711,7 @@ mod tests {
             pgid,
             Duration::ZERO,
             Path::new("/proc"),
+            &[],
             &mut |s| steps.push(s),
         );
         let why = r.unwrap_err();
@@ -4395,6 +4750,7 @@ mod tests {
             pgid,
             Duration::from_millis(300),
             Path::new("/proc"),
+            &[],
             &mut |s| steps.push(s),
         );
         let why = r.unwrap_err();
@@ -4449,6 +4805,7 @@ mod tests {
             pgid,
             Duration::from_secs(5),
             fake.path(),
+            &[],
             &mut |s| steps.push(s),
         );
         let why = r.unwrap_err();

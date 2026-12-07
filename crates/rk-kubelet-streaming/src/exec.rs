@@ -38,11 +38,54 @@ use rk_stream::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, mpsc, watch};
 
-use crate::backend::{ProcessIo, ProcessStdio};
+use crate::backend::{BoxFuture, ProcessIo, ProcessStdio};
 use crate::body::{self, ResBody};
+use crate::error::BackendError;
 use crate::fdio::FdIo;
 
 const CHANNEL_CAPACITY: usize = 32;
+
+/// How long a deferred TTY exec ([`ProcSource::AwaitTtySize`]) waits after the upgrade
+/// for the client's first terminal-size event before starting the process unsized.
+///
+/// kubectl sends its initial size as the first resize frame right after the upgrade,
+/// so the wait normally ends within one round trip; a client that never resizes only
+/// delays its process start by this bound and is never hung.
+pub(crate) const INITIAL_TTY_SIZE_WAIT: Duration = Duration::from_secs(2);
+
+/// Starts a deferred TTY exec with the client's initial terminal size (`None` when the
+/// client sent none within [`INITIAL_TTY_SIZE_WAIT`]).
+pub(crate) type DeferredExec = Box<
+    dyn FnOnce(Option<TerminalSize>) -> BoxFuture<'static, Result<ProcessIo, BackendError>> + Send,
+>;
+
+/// Where an upgraded exec/attach session gets its process from.
+pub(crate) enum ProcSource {
+    /// Already started before the upgrade.
+    Ready(ProcessIo),
+    /// A TTY exec started only once the client's initial terminal size is known, so the
+    /// process never observes a 0x0 window (`stty size`, curses start-up layout).
+    AwaitTtySize(DeferredExec),
+}
+
+/// The client's first terminal size, or `None` once `wait` elapses or the wire side
+/// is gone.
+async fn first_tty_size(
+    rrx: &mut watch::Receiver<Option<TerminalSize>>,
+    wait: Duration,
+) -> Option<TerminalSize> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let current = *rrx.borrow_and_update();
+        if current.is_some() {
+            return current;
+        }
+        match tokio::time::timeout_at(deadline, rrx.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => return None,
+        }
+    }
+}
 const IO_CHUNK_BYTES: usize = 8 * 1024;
 /// Maximum slice size pushed into the PTY stdin queue so oversized frames (up to 1 MiB+)
 /// stream smoothly into the PTY writer task with zero silent drops.
@@ -389,6 +432,28 @@ pub async fn serve_websocket_with_shutdown<T>(
     opts: StreamOptions,
     proc_io: ProcessIo,
     max_ws_message: usize,
+    shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    serve_websocket_src(
+        io,
+        protocol,
+        opts,
+        ProcSource::Ready(proc_io),
+        max_ws_message,
+        shutdown,
+    )
+    .await
+}
+
+async fn serve_websocket_src<T>(
+    io: T,
+    protocol: StreamProtocol,
+    opts: StreamOptions,
+    proc_src: ProcSource,
+    max_ws_message: usize,
     mut shutdown: watch::Receiver<bool>,
 ) -> rk_stream::Result<()>
 where
@@ -425,7 +490,7 @@ where
         ws_opts,
     ));
     let mut process = Box::pin(pump_process(
-        proc_io,
+        proc_src,
         opts,
         proc_set,
         Some(stdin_stalled_tx),
@@ -512,11 +577,24 @@ pub async fn serve_spdy_with_shutdown<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_spdy_src(io, protocol, opts, ProcSource::Ready(proc_io), shutdown).await
+}
+
+async fn serve_spdy_src<T>(
+    io: T,
+    protocol: StreamProtocol,
+    opts: StreamOptions,
+    proc_src: ProcSource,
+    shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     if *shutdown.borrow() {
         return Ok(());
     }
     let (session, conn) = Session::new(io, Role::Server, SessionConfig::default());
-    drive_spdy_exec(session, Box::pin(conn), protocol, opts, proc_io, shutdown).await
+    drive_spdy_exec(session, Box::pin(conn), protocol, opts, proc_src, shutdown).await
 }
 
 async fn drive_spdy_exec(
@@ -526,7 +604,7 @@ async fn drive_spdy_exec(
     >,
     protocol: StreamProtocol,
     opts: StreamOptions,
-    proc_io: ProcessIo,
+    proc_src: ProcSource,
     mut shutdown: watch::Receiver<bool>,
 ) -> rk_stream::Result<()> {
     let (wire_set, proc_set) = ChannelSet::pair(CHANNEL_CAPACITY);
@@ -536,7 +614,7 @@ async fn drive_spdy_exec(
         let streams = ExecStreams::accept(&session_work, opts, protocol).await?;
         let mut serve_fut = Box::pin(streams.serve_with_resize(wire_set, resize_tx));
         let mut proc_fut = Box::pin(pump_process(
-            proc_io,
+            proc_src,
             opts,
             proc_set,
             None,
@@ -601,29 +679,74 @@ pub async fn serve_upgraded_with_shutdown<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_upgraded_src(
+        io,
+        upgrade,
+        opts,
+        ProcSource::Ready(proc_io),
+        max_ws_message,
+        shutdown,
+    )
+    .await
+}
+
+/// [`serve_upgraded_with_shutdown`] over a [`ProcSource`] (deferred TTY exec start).
+pub(crate) async fn serve_upgraded_src<T>(
+    io: T,
+    upgrade: ExecUpgrade,
+    opts: StreamOptions,
+    proc_src: ProcSource,
+    max_ws_message: usize,
+    shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     match upgrade {
         ExecUpgrade::WebSocket { protocol, .. } => {
-            serve_websocket_with_shutdown(io, protocol, opts, proc_io, max_ws_message, shutdown)
-                .await
+            serve_websocket_src(io, protocol, opts, proc_src, max_ws_message, shutdown).await
         }
         ExecUpgrade::Spdy { protocol, .. } => {
-            serve_spdy_with_shutdown(io, protocol, opts, proc_io, shutdown).await
+            serve_spdy_src(io, protocol, opts, proc_src, shutdown).await
         }
     }
 }
 
 /// Pump a [`ProcessIo`] against one side of a [`ChannelSet`], finishing with the exit
 /// [`rk_stream::channel::status`] message on channel 3.
+///
+/// A [`ProcSource::AwaitTtySize`] process is started here, after the upgrade, once the
+/// client's first resize event arrived (bounded by [`INITIAL_TTY_SIZE_WAIT`]); a start
+/// failure is reported as a `Failure` status. Client stdin sent meanwhile stays queued
+/// in the bounded channel set and is delivered once the process runs.
 async fn pump_process(
-    proc_io: ProcessIo,
+    proc_src: ProcSource,
     opts: StreamOptions,
     set: ChannelSet,
     stdin_stalled: Option<watch::Sender<bool>>,
-    resize_rx: Option<watch::Receiver<Option<TerminalSize>>>,
+    mut resize_rx: Option<watch::Receiver<Option<TerminalSize>>>,
     max_ws_message: usize,
 ) {
-    let ProcessIo { stdio, exit } = proc_io;
     let ChannelSet { tx, rx } = set;
+    let proc_io = match proc_src {
+        ProcSource::Ready(proc_io) => proc_io,
+        ProcSource::AwaitTtySize(start) => {
+            let size = match resize_rx.as_mut() {
+                Some(rrx) => first_tty_size(rrx, INITIAL_TTY_SIZE_WAIT).await,
+                None => None,
+            };
+            match start(size).await {
+                // `pump_pty` applies the latest size from `resize_rx` on entry as well.
+                Ok(proc_io) => proc_io,
+                Err(err) => {
+                    let status = rk_stream::channel::status::failure(err.message());
+                    drop(tx.send(ChannelMsg::Status(status)).await);
+                    return;
+                }
+            }
+        }
+    };
+    let ProcessIo { stdio, exit } = proc_io;
     let exit_res = match stdio {
         ProcessStdio::Pty { master } => {
             pump_pty(
@@ -1712,5 +1835,158 @@ mod tests {
             panic!("unexpected trailing output (master echo leaked?): {msg:?}");
         }
         drop(master);
+    }
+
+    fn exited_process(code: i32) -> ProcessIo {
+        ProcessIo {
+            stdio: ProcessStdio::Pipes {
+                stdin: None,
+                stdout: None,
+                stderr: None,
+            },
+            exit: Box::pin(async move { Ok(code) }),
+        }
+    }
+
+    /// A deferred TTY exec starter that records the size it was started with.
+    fn recording_start(
+        seen: &Arc<Mutex<Vec<Option<TerminalSize>>>>,
+        result: Result<i32, &'static str>,
+    ) -> DeferredExec {
+        let seen = Arc::clone(seen);
+        Box::new(
+            move |size| -> BoxFuture<'static, Result<ProcessIo, BackendError>> {
+                seen.lock().expect("seen lock").push(size);
+                Box::pin(async move { result.map(exited_process).map_err(BackendError::internal) })
+            },
+        )
+    }
+
+    async fn final_status(rx: &mut mpsc::Receiver<ChannelMsg>) -> Bytes {
+        loop {
+            match rx.recv().await {
+                Some(ChannelMsg::Status(status)) => return status,
+                Some(_) => {}
+                None => panic!("no status was sent"),
+            }
+        }
+    }
+
+    const TTY_OPTS: StreamOptions = StreamOptions {
+        stdin: true,
+        stdout: true,
+        stderr: false,
+        tty: true,
+    };
+
+    /// Regression (`kubectl exec -it -- stty size` printed `0 0` / failed): a
+    /// deferred TTY exec is not started before the client's first resize, and is
+    /// started with exactly that size.
+    #[tokio::test]
+    async fn deferred_tty_exec_starts_only_with_the_first_resize() {
+        let (wire, proc_set) = ChannelSet::pair(CHANNEL_CAPACITY);
+        let ChannelSet {
+            tx: wire_tx,
+            rx: mut wire_rx,
+        } = wire;
+        let (resize_tx, resize_rx) = watch::channel::<Option<TerminalSize>>(None);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let pump = tokio::spawn(pump_process(
+            ProcSource::AwaitTtySize(recording_start(&seen, Ok(0))),
+            TTY_OPTS,
+            proc_set,
+            None,
+            Some(resize_rx),
+            PTY_STDIN_MIN_QUEUE_BYTES,
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            seen.lock().expect("seen lock").is_empty(),
+            "the process must not start before the client's initial size"
+        );
+        let size = TerminalSize {
+            width: 132,
+            height: 43,
+        };
+        resize_tx.send_replace(Some(size));
+        drop(wire_tx);
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .expect("the session ends once the started process exits")
+            .expect("pump task");
+        assert_eq!(*seen.lock().expect("seen lock"), vec![Some(size)]);
+        assert_eq!(
+            final_status(&mut wire_rx).await,
+            rk_stream::channel::status::success()
+        );
+    }
+
+    /// A client that never resizes is not hung: the wait is bounded and the process
+    /// then starts unsized; a vanished wire side ends the wait at once.
+    #[tokio::test]
+    async fn initial_tty_size_wait_is_bounded_and_ends_with_the_wire() {
+        let (resize_tx, mut resize_rx) = watch::channel::<Option<TerminalSize>>(None);
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            first_tty_size(&mut resize_rx, Duration::from_millis(150)).await,
+            None
+        );
+        assert!(started.elapsed() >= Duration::from_millis(150));
+
+        drop(resize_tx);
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            first_tty_size(&mut resize_rx, Duration::from_secs(30)).await,
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let (resize_tx, mut resize_rx) = watch::channel(Some(TerminalSize {
+            width: 80,
+            height: 24,
+        }));
+        assert_eq!(
+            first_tty_size(&mut resize_rx, Duration::from_millis(1)).await,
+            Some(TerminalSize {
+                width: 80,
+                height: 24
+            })
+        );
+        drop(resize_tx);
+    }
+
+    /// A deferred start that fails after the upgrade is reported as a `Failure`
+    /// status, never a silently dropped session.
+    #[tokio::test]
+    async fn deferred_tty_exec_start_failure_is_a_failure_status() {
+        let (wire, proc_set) = ChannelSet::pair(CHANNEL_CAPACITY);
+        let ChannelSet {
+            tx: wire_tx,
+            rx: mut wire_rx,
+        } = wire;
+        let (resize_tx, resize_rx) = watch::channel(Some(TerminalSize {
+            width: 80,
+            height: 24,
+        }));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pump_process(
+                ProcSource::AwaitTtySize(recording_start(&seen, Err("container is gone"))),
+                TTY_OPTS,
+                proc_set,
+                None,
+                Some(resize_rx),
+                PTY_STDIN_MIN_QUEUE_BYTES,
+            ),
+        )
+        .await
+        .expect("a failed deferred start ends the session");
+        drop((wire_tx, resize_tx));
+        assert_eq!(seen.lock().expect("seen lock").len(), 1);
+        assert_eq!(
+            final_status(&mut wire_rx).await,
+            rk_stream::channel::status::failure("container is gone")
+        );
     }
 }

@@ -27,6 +27,9 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 
 use crate::error::BackendError;
 
+/// Client terminal size (`TIOCSWINSZ` rows = `height`, columns = `width`).
+pub use rk_stream::TerminalSize;
+
 /// Boxed `Send` future (object-safe trait methods).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -661,6 +664,35 @@ impl core::fmt::Debug for ProcessIo {
     }
 }
 
+/// What [`StreamingBackend::check_exec`] validated before the upgrade of a
+/// deferred TTY exec, handed back to [`StreamingBackend::exec_tty`] once the
+/// client's first resize arrived.
+///
+/// A backend binds the exact container instance it validated (upstream
+/// `GetExec` resolves the container ID before the upgrade), so the deferred
+/// start runs in THAT container only — never in a replacement a restart
+/// created under the same name in between; it fails instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct PreparedExec {
+    container_id: Option<String>,
+}
+
+impl PreparedExec {
+    /// Bound to the runtime container `id` that was validated.
+    pub fn bound(id: impl Into<String>) -> Self {
+        Self {
+            container_id: Some(id.into()),
+        }
+    }
+
+    /// The validated runtime container ID (`None`: the backend binds none).
+    #[must_use]
+    pub fn container_id(&self) -> Option<&str> {
+        self.container_id.as_deref()
+    }
+}
+
 /// The container-runtime operations behind the kubelet streaming API.
 ///
 /// Implementations must confine every operation to the named pod/container (the
@@ -673,6 +705,44 @@ pub trait StreamingBackend: Send + Sync + 'static {
         target: &'a ContainerRef,
         req: &'a StreamRequest,
     ) -> BoxFuture<'a, Result<ProcessIo, BackendError>>;
+
+    /// Whether a TTY exec (`req.tty`) is started only after the upgrade, once the
+    /// client's initial terminal size is known, via [`Self::exec_tty`].
+    ///
+    /// Backends whose PTY is created together with the process (so the process would
+    /// otherwise start on a 0x0 window that only a later `TIOCSWINSZ` fixes) return
+    /// `true`. The server then runs [`Self::check_exec`] before answering the upgrade,
+    /// waits a bounded time for the client's first resize after it, and calls
+    /// [`Self::exec_tty`] with that size.
+    fn defers_tty_exec(&self) -> bool {
+        false
+    }
+
+    /// Pre-upgrade validation of a deferred TTY exec ([`Self::defers_tty_exec`]): the
+    /// same not-found / not-running errors [`Self::exec`] would return, so they are
+    /// still answered as HTTP errors rather than after the upgrade. Returns the
+    /// validated container instance ([`PreparedExec`]) the deferred start is bound to.
+    fn check_exec<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<PreparedExec, BackendError>> {
+        Box::pin(core::future::ready(Ok(PreparedExec::default())))
+    }
+
+    /// Start a TTY exec whose PTY is sized to `size` (the client's initial terminal
+    /// size, `None` if it sent none in time) before the process runs — in exactly the
+    /// container instance `prepared` names (from [`Self::check_exec`]); one that died
+    /// or was replaced by a restart since is an error, never a fallback.
+    fn exec_tty<'a>(
+        &'a self,
+        target: &'a ContainerRef,
+        req: &'a StreamRequest,
+        _prepared: PreparedExec,
+        _size: Option<TerminalSize>,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        self.exec(target, req)
+    }
 
     /// Attach to the container's main process.
     fn attach<'a>(

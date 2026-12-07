@@ -60,8 +60,8 @@ use rk_kubelet::runtime::{ContainerInfo, ContainerRunState, PodRuntime, SandboxI
 use rk_kubelet::status::CONTAINER_ID_PREFIX;
 use rk_kubelet_streaming::backend::{AttemptState, BoxFuture, ContainerLogStatus};
 use rk_kubelet_streaming::{
-    BackendError, ConfinedLogTarget, ContainerRef, ErrorKind, PodRef, ProcessIo, ProcessStdio,
-    StreamRequest, StreamingBackend,
+    BackendError, ConfinedLogTarget, ContainerRef, ErrorKind, PodRef, PreparedExec, ProcessIo,
+    ProcessStdio, StreamRequest, StreamingBackend, TerminalSize,
 };
 use rustkube_kubelet_rt::{RtPodRuntime, StreamingExec};
 use tokio::io::unix::AsyncFd;
@@ -526,12 +526,29 @@ impl NodeStreamingBackend {
         }
     }
 
+    /// `tty_size` is the client's initial terminal size for a deferred TTY exec
+    /// ([`StreamingBackend::exec_tty`]); `rustkube-rt` applies it to the PTY before
+    /// the process starts. `bound` is the container ID that deferred exec's
+    /// pre-upgrade [`StreamingBackend::check_exec`] validated: the exec runs in
+    /// exactly that container (by ID) or fails — never in a replacement a restart
+    /// created under the same name since.
     async fn exec_inner(
         &self,
         target: &ContainerRef,
         req: &StreamRequest,
+        bound: Option<&str>,
+        tty_size: Option<TerminalSize>,
     ) -> Result<ProcessIo, BackendError> {
         let (_, c) = self.running(target).await?;
+        if let Some(id) = bound {
+            if c.id != id {
+                return Err(BackendError::bad_request(format!(
+                    "container {:?} in pod {}/{} was restarted after the exec was validated \
+                     (container {id} is gone, {} replaced it); not executing in the replacement",
+                    target.container, target.pod.namespace, target.pod.name, c.id
+                )));
+            }
+        }
         match &self.runtime {
             NodeRuntime::Fake(rt) => {
                 // The runtime validates and records the exec (as for probes);
@@ -545,7 +562,7 @@ impl NodeStreamingBackend {
                     sim_ctx(rt, target, &c),
                 )
             }
-            NodeRuntime::Rt(rt) => rt_exec(rt, &c, req).await,
+            NodeRuntime::Rt(rt) => rt_exec(rt, &c, req, tty_size).await,
             #[cfg(feature = "cri")]
             NodeRuntime::Cri(_) => Err(BackendError::new(
                 ErrorKind::Unavailable,
@@ -604,7 +621,48 @@ impl StreamingBackend for NodeStreamingBackend {
         target: &'a ContainerRef,
         req: &'a StreamRequest,
     ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
-        Box::pin(self.exec_inner(target, req))
+        Box::pin(self.exec_inner(target, req, None, None))
+    }
+
+    /// `rustkube-rt` creates an exec's PTY together with the process, so a TTY exec
+    /// waits for the client's initial size and the process never sees a 0x0 window
+    /// (`stty size` would fail). The fake runtime's simulation already waits for the
+    /// first resize itself.
+    fn defers_tty_exec(&self) -> bool {
+        matches!(self.runtime, NodeRuntime::Rt(_))
+    }
+
+    /// Binds the exact running container instance (its runtime ID) the deferred
+    /// TTY exec will start in.
+    fn check_exec<'a>(
+        &'a self,
+        target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<PreparedExec, BackendError>> {
+        Box::pin(async move {
+            self.running(target)
+                .await
+                .map(|(_, c)| PreparedExec::bound(c.id))
+        })
+    }
+
+    fn exec_tty<'a>(
+        &'a self,
+        target: &'a ContainerRef,
+        req: &'a StreamRequest,
+        prepared: PreparedExec,
+        size: Option<TerminalSize>,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async move {
+            // A backend-produced handle always binds an ID; an unbound one is
+            // refused rather than resolved anew.
+            let Some(id) = prepared.container_id() else {
+                return Err(BackendError::internal(
+                    "deferred TTY exec without a validated container ID",
+                ));
+            };
+            self.exec_inner(target, req, Some(id), size).await
+        })
     }
 
     fn attach<'a>(
@@ -794,9 +852,15 @@ async fn rt_exec(
     rt: &RtPodRuntime,
     c: &ContainerInfo,
     req: &StreamRequest,
+    tty_size: Option<TerminalSize>,
 ) -> Result<ProcessIo, BackendError> {
     let mut exec = rt
-        .exec_streaming(&c.id, req.command.clone(), req.tty)
+        .exec_streaming_sized(
+            &c.id,
+            req.command.clone(),
+            req.tty,
+            tty_size.map(|s| (s.height, s.width)),
+        )
         .await
         .map_err(|e| runtime_error(&e))?;
     let mut fds = core::mem::take(&mut exec.stdio).into_iter();
@@ -1589,6 +1653,8 @@ mod tests {
             pub(super) exec_gate: Option<ExecGate>,
             /// Every process an exec started.
             pub(super) children: Vec<Child>,
+            /// The container ID of every exec request received (in order).
+            pub(super) exec_ids: Vec<String>,
             /// Attach pipe write ends (kept open).
             pub(super) attach_writers: Vec<OwnedFd>,
             /// Optional container stdin pipe write end (`stdin: true`).
@@ -1731,7 +1797,8 @@ mod tests {
                         .collect();
                     (Response::Containers { list, more: false }, Vec::new())
                 }
-                Request::Exec { argv, .. } | Request::ExecOwned { argv, .. } => {
+                Request::Exec { id, argv, .. } | Request::ExecOwned { id, argv, .. } => {
+                    st.lock().unwrap().exec_ids.push(id.as_str().to_owned());
                     let mut child = Command::new(&argv[0])
                         .args(&argv[1..])
                         .stdin(Stdio::piped())
@@ -1957,6 +2024,68 @@ mod tests {
             Some(9),
             "the dropped session's process was SIGKILLed"
         );
+    }
+
+    /// Rule 3: a deferred TTY exec is bound to the exact container ID
+    /// `check_exec` validated before the upgrade (upstream `GetExec`). When
+    /// the container restarts between the upgrade and the client's first
+    /// resize, the start fails (the session reports `Failure`) and NO exec
+    /// reaches the replacement; a container that died without a replacement
+    /// fails too. A fresh validation binds (and runs in) the replacement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_tty_exec_never_runs_in_a_restarted_replacement() {
+        let (rt, backend) = rt_backend("x");
+        let t = target(Some(UID_A));
+        let req = StreamRequest {
+            command: vec!["/bin/true".into()],
+            stdout: true,
+            ..StreamRequest::default()
+        };
+        let size = Some(TerminalSize {
+            width: 80,
+            height: 24,
+        });
+        let prepared = backend.check_exec(&t, &req).await.unwrap();
+        assert_eq!(prepared.container_id(), Some("c-app-0"));
+
+        // Restart after the upgrade, before the first resize.
+        {
+            let mut g = rt.state.lock().unwrap();
+            g.containers[0].state = rustkube_rt::api::ContainerState::Exited;
+            g.containers.push(fake_rt::running("c-app-1", UID_A, "app"));
+        }
+        let e = backend
+            .exec_tty(&t, &req, prepared, size)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("restarted"), "{e}");
+        assert!(
+            rt.state.lock().unwrap().exec_ids.is_empty(),
+            "nothing was exec'd in the replacement"
+        );
+
+        // An unbound handle is refused, never re-resolved by name.
+        let e = backend
+            .exec_tty(&t, &req, PreparedExec::default(), size)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Internal, "{e}");
+
+        // A fresh validation binds the replacement and runs exactly there.
+        let fresh = backend.check_exec(&t, &req).await.unwrap();
+        assert_eq!(fresh.container_id(), Some("c-app-1"));
+        let io = backend.exec_tty(&t, &req, fresh, size).await.unwrap();
+        drop(io);
+        assert_eq!(rt.state.lock().unwrap().exec_ids, ["c-app-1"]);
+
+        // Died without a replacement: still never resolved anew.
+        rt.state.lock().unwrap().containers[1].state = rustkube_rt::api::ContainerState::Exited;
+        let e = backend
+            .exec_tty(&t, &req, PreparedExec::bound("c-app-1"), size)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("not running"), "{e}");
+        assert_eq!(rt.state.lock().unwrap().exec_ids, ["c-app-1"]);
     }
 
     /// R1 P1-6 (rustkube-rt): a client that leaves while the exec launch is

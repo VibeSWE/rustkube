@@ -365,6 +365,7 @@ pub fn launch_spec(
         },
         stdin: spec.stdin,
         tty: spec.tty,
+        tty_size: None,
         hostname: None,
         argv: spec.argv.iter().map(OsString::from).collect(),
         userns: None,
@@ -1500,6 +1501,22 @@ impl Rt {
         argv: Vec<String>,
         tty: bool,
     ) -> Result<(i32, Vec<OwnedFd>), ApiErr> {
+        self.exec_sized(id, argv, tty, None)
+    }
+
+    /// [`Self::exec`] whose pty (`tty` only) starts at `tty_size` `(rows,
+    /// cols)` — set on the master before the session is forked
+    /// ([`LaunchSpec::tty_size`]).
+    ///
+    /// # Errors
+    /// API error.
+    pub(crate) fn exec_sized(
+        &mut self,
+        id: ContainerId,
+        argv: Vec<String>,
+        tty: bool,
+        tty_size: Option<(u16, u16)>,
+    ) -> Result<(i32, Vec<OwnedFd>), ApiErr> {
         if argv.is_empty() {
             return Err(api_err(ErrorCode::InvalidArgument, "empty argv"));
         }
@@ -1524,6 +1541,7 @@ impl Rt {
         let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf, None);
         ls.argv = argv.into_iter().map(OsString::from).collect();
         ls.tty = tty;
+        ls.tty_size = tty_size.filter(|&(r, c)| tty && r > 0 && c > 0);
         ls.rootfs = None;
         ls.readonly_rootfs = false;
         ls.mounts.clear();

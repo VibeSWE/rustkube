@@ -2315,10 +2315,30 @@ impl RtPodRuntime {
         argv: Vec<String>,
         tty: bool,
     ) -> Result<StreamingExec> {
+        self.exec_streaming_sized(id, argv, tty, None).await
+    }
+
+    /// [`Self::exec_streaming`] whose pty (`tty` only) starts at `tty_size`
+    /// `(rows, cols)` — the client's first terminal size, set by rt on the
+    /// master BEFORE the process is forked, so it never runs on a `0x0`
+    /// terminal (upstream applies the first resize before the exec'd process
+    /// starts).
+    ///
+    /// # Errors
+    /// As [`Self::exec_streaming`].
+    pub async fn exec_streaming_sized(
+        &self,
+        id: &str,
+        argv: Vec<String>,
+        tty: bool,
+        tty_size: Option<(u16, u16)>,
+    ) -> Result<StreamingExec> {
         let id = cid(id)?;
         self.blocking(move |i| {
             let mut session = i
-                .call(LAUNCH_REQUEST_TIMEOUT, |c| c.exec(id, argv, tty))
+                .call(LAUNCH_REQUEST_TIMEOUT, |c| {
+                    c.exec_sized(id, argv, tty, tty_size)
+                })
                 .map_err(|e| rt_err("exec", &e))?;
             let stdio = core::mem::take(&mut session.stdio);
             Ok(StreamingExec { stdio, session })

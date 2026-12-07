@@ -4373,10 +4373,10 @@ fn pod_grow_target(
     let Ok(cur_lim) = pod_resource_limits(&cur_pa.requirements()) else {
         return Some(target);
     };
-    let grew_mem = (target.memory_max == 0 && cur_lim.memory_max > 0)
-        || (cur_lim.memory_max > 0 && target.memory_max > cur_lim.memory_max);
-    let grew_cpu = (target.cpu_quota_us == 0 && cur_lim.cpu_quota_us > 0)
-        || (cur_lim.cpu_quota_us > 0 && target.cpu_quota_us > cur_lim.cpu_quota_us);
+    let grew_mem = cur_lim.memory_max > 0
+        && (target.memory_max == 0 || target.memory_max > cur_lim.memory_max);
+    let grew_cpu = cur_lim.cpu_quota_us > 0
+        && (target.cpu_quota_us == 0 || target.cpu_quota_us > cur_lim.cpu_quota_us);
     let grew_shares = target.cpu_shares > cur_lim.cpu_shares;
     if !(grew_mem || grew_cpu || grew_shares) {
         return None;

@@ -33,7 +33,9 @@ use crate::auth::{
     Credentials, KubeletAuthenticator, KubeletAuthorizer, authorize_route,
     is_unauthenticated_identity,
 };
-use crate::backend::{ContainerRef, PodRef, StreamingBackend};
+use crate::backend::{
+    BoxFuture, ContainerRef, PodRef, PreparedExec, ProcessIo, StreamRequest, StreamingBackend,
+};
 use crate::body::{self, ResBody};
 use crate::error::BackendError;
 use crate::exec;
@@ -710,6 +712,34 @@ fn observe_upgrade(
     }
 }
 
+async fn open_proc_source(
+    backend: &Arc<dyn StreamingBackend>,
+    target: ContainerRef,
+    stream_req: &StreamRequest,
+    is_exec: bool,
+) -> Result<exec::ProcSource, crate::error::BackendError> {
+    if is_exec && stream_req.tty && backend.defers_tty_exec() {
+        let prepared = backend.check_exec(&target, stream_req).await?;
+        return Ok(deferred_tty_exec(
+            Arc::clone(backend),
+            target,
+            stream_req.clone(),
+            prepared,
+        ));
+    }
+    if is_exec {
+        backend
+            .exec(&target, stream_req)
+            .await
+            .map(exec::ProcSource::Ready)
+    } else {
+        backend
+            .attach(&target, stream_req)
+            .await
+            .map(exec::ProcSource::Ready)
+    }
+}
+
 async fn handle_exec_or_attach(
     req: Request<Incoming>,
     target: ContainerRef,
@@ -775,13 +805,11 @@ async fn handle_exec_or_attach(
         );
         return resp;
     }
-    let proc_io = if is_exec {
-        state.backend.exec(&target, &stream_req).await
-    } else {
-        state.backend.attach(&target, &stream_req).await
-    };
-    let proc_io = match proc_io {
-        Ok(io) => io,
+    // A deferred TTY exec is validated now (HTTP errors stay HTTP errors) but started
+    // only after the upgrade, sized to the client's first resize: see
+    // `StreamingBackend::defers_tty_exec`.
+    let proc_src = match open_proc_source(&state.backend, target, &stream_req, is_exec).await {
+        Ok(src) => src,
         Err(err) => {
             let resp = body::from_backend_error(&err);
             observe_upgrade(
@@ -829,11 +857,26 @@ async fn handle_exec_or_attach(
             },
         };
         let io = TokioIo::new(upgraded);
-        drop(
-            exec::serve_upgraded_with_shutdown(io, upgrade, opts, proc_io, max_ws, shutdown).await,
-        );
+        drop(exec::serve_upgraded_src(io, upgrade, opts, proc_src, max_ws, shutdown).await);
     });
     resp
+}
+
+/// A [`exec::ProcSource::AwaitTtySize`] that starts `req` in `target` through
+/// [`StreamingBackend::exec_tty`] with the client's initial terminal size, bound to
+/// the container instance `prepared` validated before the upgrade.
+fn deferred_tty_exec(
+    backend: Arc<dyn StreamingBackend>,
+    target: ContainerRef,
+    req: StreamRequest,
+    prepared: PreparedExec,
+) -> exec::ProcSource {
+    let start: exec::DeferredExec = Box::new(
+        move |size| -> BoxFuture<'static, Result<ProcessIo, BackendError>> {
+            Box::pin(async move { backend.exec_tty(&target, &req, prepared, size).await })
+        },
+    );
+    exec::ProcSource::AwaitTtySize(start)
 }
 
 async fn handle_port_forward(
@@ -940,6 +983,143 @@ async fn handle_port_forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A backend whose container `app` restarts (a new ID under the same name)
+    /// whenever `current` is changed; it records where TTY execs started.
+    struct Restarting {
+        current: std::sync::Mutex<String>,
+        started_in: std::sync::Mutex<Vec<String>>,
+    }
+
+    fn refused<T: Send + 'static>() -> BoxFuture<'static, Result<T, BackendError>> {
+        Box::pin(core::future::ready(Err(BackendError::internal("not used"))))
+    }
+
+    impl StreamingBackend for Restarting {
+        fn exec<'a>(
+            &'a self,
+            _: &'a ContainerRef,
+            _: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            refused()
+        }
+
+        fn defers_tty_exec(&self) -> bool {
+            true
+        }
+
+        fn check_exec<'a>(
+            &'a self,
+            _: &'a ContainerRef,
+            _: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<PreparedExec, BackendError>> {
+            let id = self.current.lock().expect("current").clone();
+            Box::pin(core::future::ready(Ok(PreparedExec::bound(id))))
+        }
+
+        fn exec_tty<'a>(
+            &'a self,
+            _: &'a ContainerRef,
+            _: &'a StreamRequest,
+            prepared: PreparedExec,
+            _: Option<crate::backend::TerminalSize>,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            let current = self.current.lock().expect("current").clone();
+            if prepared.container_id() != Some(current.as_str()) {
+                return Box::pin(core::future::ready(Err(BackendError::bad_request(
+                    "container restarted after the exec was validated",
+                ))));
+            }
+            self.started_in.lock().expect("started").push(current);
+            Box::pin(core::future::ready(Ok(ProcessIo {
+                stdio: crate::backend::ProcessStdio::Pipes {
+                    stdin: None,
+                    stdout: None,
+                    stderr: None,
+                },
+                exit: Box::pin(async { Ok(0) }),
+            })))
+        }
+
+        fn attach<'a>(
+            &'a self,
+            _: &'a ContainerRef,
+            _: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            refused()
+        }
+
+        fn dial<'a>(
+            &'a self,
+            _: &'a PodRef,
+            _: u16,
+        ) -> BoxFuture<'a, Result<std::os::fd::OwnedFd, BackendError>> {
+            refused()
+        }
+
+        fn log_target(
+            &self,
+            _: &ContainerRef,
+            _: bool,
+        ) -> Result<crate::backend::ConfinedLogTarget, BackendError> {
+            Err(BackendError::internal("not used"))
+        }
+    }
+
+    /// Rule 3: the deferred TTY start carries the container instance
+    /// `check_exec` validated before the upgrade (upstream `GetExec` binds the
+    /// container ID): a restart between the upgrade and the first resize fails
+    /// the start (a `Failure` status, see `exec::tests`) instead of running the
+    /// command in the replacement.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_tty_exec_is_bound_to_the_container_validated_before_the_upgrade() {
+        let be = Arc::new(Restarting {
+            current: std::sync::Mutex::new("c-0".to_owned()),
+            started_in: std::sync::Mutex::new(Vec::new()),
+        });
+        let cloned = Arc::clone(&be);
+        let backend: Arc<dyn StreamingBackend> = cloned;
+        let target = ContainerRef {
+            pod: PodRef {
+                namespace: "default".to_owned(),
+                name: "web".to_owned(),
+                uid: None,
+            },
+            container: "app".to_owned(),
+        };
+        let req = StreamRequest {
+            tty: true,
+            stdin: true,
+            stdout: true,
+            ..StreamRequest::default()
+        };
+        let size = Some(crate::backend::TerminalSize {
+            width: 80,
+            height: 24,
+        });
+        let open = |target: ContainerRef| {
+            let (backend, req) = (Arc::clone(&backend), req.clone());
+            async move {
+                match open_proc_source(&backend, target, &req, true).await {
+                    Ok(exec::ProcSource::AwaitTtySize(start)) => start,
+                    Ok(exec::ProcSource::Ready(_)) => panic!("a TTY exec must be deferred"),
+                    Err(e) => panic!("pre-upgrade validation: {e}"),
+                }
+            }
+        };
+
+        let start = open(target.clone()).await;
+        *be.current.lock().expect("current") = "c-1".to_owned(); // restarted
+        let e = start(size)
+            .await
+            .expect_err("never runs in the replacement");
+        assert!(e.to_string().contains("restarted"), "{e}");
+        assert!(be.started_in.lock().expect("started").is_empty());
+
+        let start = open(target).await;
+        drop(start(size).await.expect("bound to the current instance"));
+        assert_eq!(*be.started_in.lock().expect("started"), ["c-1"]);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn task_tracker_abort_before_first_poll_completes_wait() {

@@ -706,8 +706,15 @@ impl<E: KubeletEnv> Kubelet<E> {
     /// pod cgroup removed) — while the runtime and CNI plugins are still up.
     ///
     /// Pod objects are never touched (the API keeps them, so a restarted
-    /// kubelet recreates their sandboxes) and volumes stay in place for the
-    /// restart to reuse. Used when the kubelet's process also owns the
+    /// kubelet recreates their sandboxes) and volume directories stay in
+    /// place for the restart to reuse — but every tmpfs-backed payload
+    /// volume (Secret / ConfigMap / downwardAPI / projected
+    /// `kube-api-access-*` token) is unmounted
+    /// ([`VolumeManager::release_memory_volumes`]), so no token / Secret
+    /// bytes outlive the process that owns the runtime; the restart
+    /// re-projects them. A `Memory` `emptyDir` stays mounted with its
+    /// contents (same pod UID: Kubernetes `emptyDir` lifetime), adopted by
+    /// the restart and unmounted on pod deletion. Used when the kubelet's process also owns the
     /// runtime and is about to stop it: `kill`ing the runtime instead would
     /// bypass CNI `DEL` and leak veths, IPAM leases, netns pins and mounts.
     ///
@@ -786,6 +793,14 @@ impl<E: KubeletEnv> Kubelet<E> {
                 }
             }
         }
+        // Rule 6: no tmpfs-backed payload mount (Secret / ConfigMap /
+        // downwardAPI / projected `kube-api-access-*` token) outlives the
+        // process that owns the runtime; the restart re-projects them. Rule 3:
+        // a `Memory` emptyDir keeps its mount and contents (the pod UID lives
+        // on; the restart adopts it) — only pod deletion unmounts it.
+        if let Err(e) = self.release_memory_volumes_for_shutdown().await {
+            first_err.get_or_insert(e);
+        }
         // Nothing may be reported clean while owner-unknown rootfs remain.
         if first_err.is_none() {
             first_err = self.leftover_rootfs_error().await;
@@ -794,6 +809,58 @@ impl<E: KubeletEnv> Kubelet<E> {
             Some(e) => Err(e),
             None => Ok(done),
         }
+    }
+
+    /// Releases ([`VolumeManager::release_memory_volumes`]) the tmpfs-backed
+    /// payload volumes of every pod that still owns a volume directory. Every pod is
+    /// attempted; returns how many mounts were released, or the first error.
+    /// Each pod's trusted `medium: Memory` `emptyDir` names come from the
+    /// kubelet's own pod cache ([`Self::trusted_memory_empty_dirs`]); a pod
+    /// it does not know gets none (unmarked mounts are then released).
+    async fn release_memory_volumes_for_shutdown(&self) -> Result<usize> {
+        let vols = Arc::clone(&self.shared.deps.volumes);
+        let trusted = self.trusted_memory_empty_dirs();
+        tokio::task::spawn_blocking(move || {
+            let mut released = 0usize;
+            let mut first: Option<Error> = None;
+            let unknown = BTreeSet::new();
+            for uid in vols.list_pods()? {
+                let names = trusted.get(&uid).unwrap_or(&unknown);
+                match vols.release_memory_volumes(&uid, names) {
+                    Ok(n) => released = released.saturating_add(n),
+                    Err(e) => {
+                        first.get_or_insert(e);
+                    }
+                }
+            }
+            first.map_or(Ok(released), Err)
+        })
+        .await
+        .map_err(|e| err(ErrorKind::Volume, e.to_string()))?
+    }
+
+    /// `medium: Memory` `emptyDir` names per pod UID from the TRUSTED API
+    /// pod specs the kubelet holds (the pod informer cache and its workers'
+    /// latest objects) — never from anything a workload can write. Lets the
+    /// shutdown release keep a memory `emptyDir` mounted by a kubelet that
+    /// predates the kind markers (see
+    /// [`crate::volumes::memory_empty_dir_names`]).
+    fn trusted_memory_empty_dirs(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for pod in self.informer.lister().list_all() {
+            if !pod.metadata.uid.is_empty() {
+                out.entry(pod.metadata.uid.clone())
+                    .or_default()
+                    .extend(crate::volumes::memory_empty_dir_names(&pod.spec));
+            }
+        }
+        let senders = lock(&self.shared.senders);
+        for (uid, tx) in &*senders {
+            let names = crate::volumes::memory_empty_dir_names(&tx.borrow().pod.spec);
+            out.entry(uid.clone()).or_default().extend(names);
+        }
+        drop(senders);
+        out
     }
 
     /// Claims `uid` and tears its runtime state down — offline when the

@@ -248,6 +248,12 @@ pub struct LaunchSpec {
     /// payloads of a `tty: true` container — the slave becomes the payload's
     /// stdin/stdout/stderr and controlling terminal; rt gets the master.
     pub tty: bool,
+    /// Initial terminal size `(rows, cols)` of an `exec` pty (`--tty-size
+    /// ROWSxCOLS`): applied to the master (`TIOCSWINSZ`) BEFORE the session is
+    /// forked, so the user command never starts on a `0x0` terminal (upstream
+    /// applies the client's first channel-4 resize before the exec'd process
+    /// runs; `stty size` would otherwise fail with `stty: standard input`).
+    pub tty_size: Option<(u16, u16)>,
     /// Sandbox hostname (`sandbox` only).
     pub hostname: Option<String>,
     /// Payload argv.
@@ -323,6 +329,13 @@ impl LaunchMount {
 
 fn bad(m: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, m.to_owned())
+}
+
+/// Parses a `ROWSxCOLS` terminal size argument (both non-zero).
+fn parse_tty_size(v: &OsStr) -> Option<(u16, u16)> {
+    let (r, c) = v.to_str()?.split_once('x')?;
+    let size: (u16, u16) = (r.parse().ok()?, c.parse().ok()?);
+    (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
 /// Parses a `dev:ino` identity argument.
@@ -426,6 +439,10 @@ impl LaunchSpec {
             }
             "--pid-target" => self.pid_target = true,
             "--seccomp-runtime-default" => self.seccomp_runtime_default = true,
+            "--tty-size" => {
+                let v = it.next().ok_or_else(|| bad("--tty-size"))?;
+                self.tty_size = Some(parse_tty_size(&v).ok_or_else(|| bad("bad --tty-size"))?);
+            }
             _ => return Err(bad("unknown launcher argument")),
         }
         Ok(())
@@ -492,6 +509,9 @@ impl LaunchSpec {
         }
         if let Some(h) = &self.hostname {
             kv("--hostname", h.as_ref());
+        }
+        if let Some((rows, cols)) = self.tty_size {
+            kv("--tty-size", format!("{rows}x{cols}").as_ref());
         }
         if let Some(v) = &self.volume_root {
             a.push("--volume-root".into());
@@ -4034,6 +4054,19 @@ pub fn run_exec(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> {
             &master,
             OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
         )?;
+        // The client's first size, BEFORE the session is forked: the user
+        // command never observes a `0x0` terminal.
+        if let Some((rows, cols)) = spec.tty_size {
+            rustix::termios::tcsetwinsize(
+                &master,
+                rustix::termios::Winsize {
+                    ws_row: rows,
+                    ws_col: cols,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                },
+            )?;
+        }
         cmd.stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
@@ -5274,6 +5307,17 @@ mod tests {
         assert!(LaunchSpec::parse(os(&["--caps", "zz"])).is_err());
         assert!(LaunchSpec::parse(os(&["--volume-root-ident", "1"])).is_err());
         assert!(LaunchSpec::parse(os(&["--volume-root-ident", "a:b"])).is_err());
+        // The initial exec pty size round-trips; zero / malformed sizes are refused.
+        let t =
+            LaunchSpec::parse(os(&["--tty", "--tty-size", "31x97", "--", "stty", "size"])).unwrap();
+        assert_eq!((t.tty, t.tty_size), (true, Some((31, 97))));
+        assert_eq!(LaunchSpec::parse(t.to_args()).unwrap(), t);
+        for bad in ["0x80", "24x0", "24", "x", "24x80x1", "-1x80"] {
+            assert!(
+                LaunchSpec::parse(os(&["--tty-size", bad])).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
