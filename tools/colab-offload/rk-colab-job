@@ -1,0 +1,852 @@
+#!/usr/bin/env bash
+# rk-colab-job — offload a RustKube build/test job to a Google Colab CPU runtime.
+#
+# Usage:
+#   rk-colab-job <commit> release-server
+#   rk-colab-job <commit> workspace-test
+#   rk-colab-job <commit> crate-test <crate> [<crate>...]
+#   rk-colab-job <commit> verify-crate <crate> [<crate>...] [--msrv]   (runs scripts/verify-crate.sh)
+#   rk-colab-job <commit> ci-tier1                                      (runs scripts/ci-tier1.sh)
+#   rk-colab-job --reap [--dry-run]     stop provably orphaned rkc-* sessions (see "Orphans")
+#   rk-colab-job -h | --help            this text
+#
+# Requires the `colab` CLI (uv tool install google-colab-cli), signed in to the Colab account
+# that pays for the runtimes. Install: symlink this file onto PATH (e.g. ~/.local/bin).
+#
+# <commit> is any rev resolvable in the local RustKube repo (RK_REPO_DIR, default: the
+# current git repo if it is RustKube, else the checkout that contains this script), or a
+# full SHA that is on the public remote. The runtime clones the PUBLIC repo given by
+# RK_COLAB_REPO_URL (default: the https URL of the local repo's `origin` remote). If the
+# commit is not reachable from a public branch, a git bundle holding ONLY the missing
+# RustKube commits (nothing else from this host) is sent along. RK_COLAB_NO_BUNDLE=1 forbids that.
+#
+# Results land in $RK_COLAB_CACHE/<job-id>/ (default ~/.cache/rk-colab/<job-id>/): job.log,
+# summary.json, junit.xml, mem.csv, and bin/rustkube-server-single for release-server. The last stdout line is one JSON
+# summary. Progress goes to stderr. Exit status: 0 job passed, 1 job failed, 2 usage,
+# 3 infrastructure error (runtime/auth/transfer), 4 queue timeout.
+#
+# Env knobs:
+#   RK_COLAB_MAX_SECS     job wall limit on the runtime (default 10800)
+#   RK_COLAB_QUEUE_SECS   max total wait (host lock + account slot) before exit 4 (default 3600;
+#                         keep it, plus the job, inside your own caller timeout)
+#   RK_COLAB_IGNORE_OTHERS=1  don't wait for other active Colab sessions on the account
+#   RK_COLAB_NO_HIGHMEM=1 standard-RAM shape instead of --high-mem
+#   RK_COLAB_QUIET=1      don't stream the remote log to stderr
+#   RK_COLAB_WATCHDOG_SECS  runtime self-releases when the client heartbeat is older (default 900)
+#   RK_COLAB_REAP_SLACK   setup slack added to MAX_SECS for the reaper's age rule (default 1800)
+#   RK_COLAB_REPO_URL     public https clone URL for the runtime (default: from `origin`)
+#   RK_COLAB_REMOTE       local remote whose URL is the default above (default origin)
+#   RK_COLAB_CACHE        results/lease/queue root (default ~/.cache/rk-colab)
+#   RK_COLAB_ENV_FILE     sourced first when present (default ~/.config/rk-colab/env); a
+#                         headless host keeps its colab-cli keyring settings there (0600)
+#   RK_COLAB_PEERS        space-separated ssh hosts that share the Colab account and whose
+#                         rk-colab-job leases the reaper may consult (default: none; this host
+#                         is skipped)
+#   RK_COLAB_PEER_CMD     rk-colab-job path on the peers (default $HOME/.local/bin/rk-colab-job,
+#                         expanded on the peer)
+#   RK_COLAB_RUNTIME_ADDR fallback runtime-management address (host:port) for the runtime
+#                         watchdog when the runtime's env lacks TBE_RUNTIME_ADDR (default: none)
+#   RK_COLAB_NO_REAP=1    don't reap orphans while queueing
+#   RK_COLAB_LANE         soak|cutover|other (default other): priority lane for the host queue;
+#                         soak = shadow-soak blockers, cutover = cutover blockers
+#
+# Orphans: a wrapper killed with SIGKILL cannot run its `colab stop` trap. Three layers
+# keep its runtime from leaking:
+#   1. guardian — a setsid'd `rk-colab-job --guard` per job watches the wrapper pid and
+#      stops the session seconds after the wrapper dies without releasing it;
+#   2. runtime watchdog — a detached process on the runtime POSTs $TBE_RUNTIME_ADDR/unassign
+#      (what google.colab.runtime.unassign() does) once the client heartbeat, touched by
+#      every kernel exec (~every 4 min while polling), is older than RK_COLAB_WATCHDOG_SECS;
+#   3. reaper — while queueing, stop rkc-* sessions whose lease (~/.cache/rk-colab/<job>/lease:
+#      host, pid, pid start time, boot id) names a dead wrapper, or that are older than
+#      MAX_SECS + REAP_SLACK (+ QUEUE_SECS when no lease exists: pre-lease wrapper). Unnamed
+#      [?] sessions are only touched when a peer's `--lease-status` ties them to an rkc-* name.
+#      Session names encode the runtime creation time: rkc-YYYYMMDD-HHMMSS-<sha8>-<rand>.
+#      The age limit uses the job's own MAX_SECS from its lease. A user systemd timer
+#      (e.g. rk-colab-reap.timer every 20 min, see README.txt) should also run
+#      `rk-colab-job --reap`, which additionally closes out leases of dead wrappers whose
+#      runtime is already gone.
+#   Orphaned jobs get a result.json with "orphaned": true and "released_by" (guard/reaper/
+#   runtime) plus job.log.salvaged / watchdog.log.salvaged when the runtime was still reachable.
+#
+# Colab runtimes CANNOT run RustKube live gates: no cgroup delegation (cgroupfs is
+# read-only), no /dev/kvm, no /dev/net/tun; it is a container. Use the test VMs / gboat.
+set -uo pipefail
+
+PROG=rk-colab-job
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+# Headless hosts keep the colab-cli token in a 0600 file keyring (see the env file).
+ENV_FILE=${RK_COLAB_ENV_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/rk-colab/env}
+# shellcheck disable=SC1090
+[ -f "$ENV_FILE" ] && . "$ENV_FILE"
+REPO_URL=${RK_COLAB_REPO_URL:-}
+PEER_CMD=${RK_COLAB_PEER_CMD:-'$HOME/.local/bin/rk-colab-job'}
+RUNTIME_ADDR=${RK_COLAB_RUNTIME_ADDR:-}
+MAX_SECS=${RK_COLAB_MAX_SECS:-10800}
+QUEUE_SECS=${RK_COLAB_QUEUE_SECS:-3600}
+WD_SECS=${RK_COLAB_WATCHDOG_SECS:-900}
+REAP_SLACK=${RK_COLAB_REAP_SLACK:-1800}
+PEERS=${RK_COLAB_PEERS:-}
+CACHE=${RK_COLAB_CACHE:-"$HOME/.cache/rk-colab"}
+COLAB=$(command -v colab || true)
+SELF=$(readlink -f "$0")
+HOST=$(hostname -s)
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
+mkdir -p "$CACHE" && chmod 700 "$CACHE"
+REAP_LOG="$CACHE/reaper.log"
+LOCAL_LOG="$REAP_LOG"   # colab stderr goes here until the job dir exists
+
+die() { echo "[$PROG] ERROR: $*" >&2; exit "${2:-2}"; }
+log() { echo "[$PROG] $(date +%H:%M:%S) $*" >&2; }
+loud() { log "$*"; echo "$(date '+%F %T') $HOST pid=$$ $*" >> "$REAP_LOG"; }
+
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+full_help() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+
+# ---------- process / colab helpers (shared by all modes) ----------
+# Children never inherit fd 9 (the host queue lock), so a SIGKILLed wrapper's leftover
+# children cannot keep the next queued job waiting.
+CHILD=""
+run_child() { "$@" 9>&- & CHILD=$!; wait "$CHILD"; local rc=$?; CHILD=""; return $rc; }
+colab_q() { run_child timeout --kill-after=10 180 "$COLAB" "$@" 2>>"$LOCAL_LOG"; }
+# "name endpoint" for every assignment on the account; name is "?" when this host's
+# colab-cli state doesn't know it (created on another host or outside the wrapper).
+list_sessions() { colab_q sessions | sed -nE 's/^\[([^] ]+)\] ([^ |]+) \|.*/\1 \2/p'; }
+is_listed() { colab_q sessions | grep -qE "^\[$1\] | $1 \|"; }
+# Stop a session by name or endpoint; 0 once it is no longer listed.
+stop_session() {
+  local i
+  for i in 1 2 3; do
+    colab_q stop -s "$1" >/dev/null && return 0
+    is_listed "$1" || return 0
+    sleep 5
+  done
+  return 1
+}
+proc_start() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+lease_get() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -1; }
+# alive only if the lease's pid is running with the same start time on this boot.
+lease_state() {
+  local pid start
+  pid=$(lease_get "$1" pid); start=$(lease_get "$1" start)
+  if [ "$(lease_get "$1" boot)" = "$BOOT_ID" ] && [ -n "$pid" ] && [ -n "$start" ] \
+     && [ "$(proc_start "$pid")" = "$start" ]; then echo alive; else echo dead; fi
+}
+lease_for_sid() { grep -lx "sid=$1" "$CACHE"/rkc-*/lease 2>/dev/null | head -1; }
+name_epoch() { # rkc-YYYYMMDD-HHMMSS-... -> epoch (host-local time, all hosts share a TZ)
+  [[ "$1" =~ ^rkc-([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})- ]] || return 1
+  date -d "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]}" +%s 2>/dev/null
+}
+
+# --lease-status: one line per rkc-* session this host's colab-cli knows by name:
+#   <endpoint> <name> <alive|dead|nolease> <created-epoch>
+lease_status() {
+  local name ep lease state created c max
+  while read -r name ep; do
+    [[ "$name" =~ ^rkc- ]] || continue
+    created=$(name_epoch "$name" || echo 0); state=nolease; max=$MAX_SECS
+    lease=$(lease_for_sid "$name")
+    if [ -n "$lease" ]; then
+      state=$(lease_state "$lease"); c=$(lease_get "$lease" created); [ -n "$c" ] && created=$c
+      c=$(lease_get "$lease" max_secs); [[ "$c" =~ ^[0-9]+$ ]] && max=$c
+    fi
+    echo "$ep $name $state $created $max"
+  done < <(list_sessions)
+}
+query_peers() { # -> "<peer> <endpoint> <name> <state> <created> [<max_secs>]"
+  local p i out
+  for p in $PEERS; do
+    [ "$p" = "$HOST" ] && continue
+    for i in 1 2 3; do  # ssh connects time out now and then
+      if out=$(run_child timeout 45 ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$p" "$PEER_CMD --lease-status" 2>>"$REAP_LOG"); then
+        printf '%s\n' "$out" | awk -v p="$p" 'NF>=4 && $2 ~ /^rkc-/ && $3 ~ /^(alive|dead|nolease)$/ {print p, $0}'
+        break
+      fi
+      sleep 3
+    done
+  done
+}
+
+# Reaper: stop sessions that are provably orphaned. $1=1 -> dry run (print decisions only).
+# RK_COLAB_NOW overrides the clock (tests).
+reap_orphans() {
+  local dry=${1:-0} now=${RK_COLAB_NOW:-$(date +%s)} limit
+  local name ep lease state created age why where line peer peers="" queried=0 reaped=0 max listed
+  listed=$(list_sessions)
+  while read -r name ep <&3; do
+    [ -n "$ep" ] || continue
+    [ -n "${SID:-}" ] && [ "$name" = "$SID" ] && continue
+    state=nolease; created=""; why=""; max=""; lease=""
+    if [ "$name" = "?" ]; then
+      [ $queried -eq 1 ] || { peers=$(query_peers); queried=1; }
+      line=$(printf '%s\n' "$peers" | awk -v e="$ep" '$2==e' | head -1)
+      if [ -z "$line" ]; then
+        [ "$dry" = 1 ] && echo "keep  ? $ep: unnamed and no peer names it rkc-*"
+        continue
+      fi
+      read -r peer _ name state created max <<<"$line"; where="lease on $peer"
+    else
+      where="lease on $HOST"
+      lease=$(lease_for_sid "$name")
+      if [ -n "$lease" ]; then
+        state=$(lease_state "$lease"); created=$(lease_get "$lease" created); max=$(lease_get "$lease" max_secs)
+      fi
+    fi
+    if ! [[ "$name" =~ ^rkc-[0-9]{8}-[0-9]{6}- ]]; then
+      [ "$dry" = 1 ] && echo "keep  $name $ep: not an rk-colab-job session"
+      continue
+    fi
+    [ -n "$created" ] && [ "$created" != 0 ] || created=$(name_epoch "$name") || continue
+    age=$((now - created))
+    [[ "${max:-}" =~ ^[0-9]+$ ]] || max=$MAX_SECS
+    limit=$((max + REAP_SLACK))
+    case $state in
+      dead) why="its wrapper is gone ($where: pid dead)" ;;
+      alive) [ $age -gt $limit ] && why="age ${age}s > ${limit}s (its MAX_SECS+REAP_SLACK; wrapper alive but wedged)" ;;
+      nolease) [ $age -gt $((limit + QUEUE_SECS)) ] && why="age ${age}s > $((limit + QUEUE_SECS))s (no lease: pre-lease wrapper, name time includes queueing)" ;;
+    esac
+    if [ -z "$why" ]; then
+      [ "$dry" = 1 ] && echo "keep  $name $ep: state=$state age=${age}s"
+      continue
+    fi
+    if [ "$dry" = 1 ]; then echo "REAP  $name $ep: $why"; continue; fi
+    loud "REAPER: stopping orphaned Colab session $name ($ep): $why"
+    local target=$name; [ "$where" = "lease on $HOST" ] || target=$ep
+    [ -n "$lease" ] && [ "$where" = "lease on $HOST" ] && salvage "$(dirname "$lease")" "$name"
+    if stop_session "$target"; then
+      loud "REAPER: released $name ($ep)"; reaped=$((reaped + 1))
+      if [ -n "$lease" ] && [ "$where" = "lease on $HOST" ]; then
+        orphan_result "$(dirname "$lease")" reaper "$why"; rm -f -- "${lease:?}"
+      fi
+    else
+      loud "REAPER: WARNING could not stop $name ($ep)"
+    fi
+  done 3< <(printf '%s\n' "$listed")
+  # Close out leases of dead wrappers whose runtime is already gone (released by the runtime
+  # watchdog, or never created). Skip young leases and ones a guardian still watches.
+  local d sid nact nlisted
+  # Only trust "not listed" when `colab usage` independently agrees on the assignment count
+  # (an auth/network failure can make `colab sessions` print an empty list).
+  nact=$(colab_q usage | sed -n 's/^Active assignments: *\([0-9][0-9]*\).*/\1/p')
+  nlisted=$(printf '%s\n' "$listed" | grep -c ' ')
+  [ -n "$nact" ] && [ "$nact" -eq "$nlisted" ] || return 0
+  for lease in "$CACHE"/rkc-*/lease; do
+    [ -f "$lease" ] || continue
+    d=$(dirname "$lease"); sid=$(lease_get "$lease" sid)
+    [ "$(lease_state "$lease")" = dead ] || continue
+    [ $(( $(date +%s) - $(stat -c %Y "$lease") )) -ge 900 ] || continue
+    pgrep -f -- "--guard $d\$" >/dev/null 2>&1 && continue
+    [ -n "$sid" ] && printf '%s\n' "$listed" | grep -q "^$sid " && continue
+    if [ "$dry" = 1 ]; then echo "CLOSE lease ${sid:-$(basename "$d") (queued)}: wrapper dead, runtime not listed"; continue; fi
+    if [ -z "$sid" ]; then
+      loud "REAPER: closing out $(basename "$d"): wrapper died while queued"
+      orphan_result "$d" reaper "wrapper died while queued; no runtime was created"
+    else
+      loud "REAPER: closing out $sid: wrapper died and its runtime is already gone"
+      orphan_result "$d" runtime "wrapper died; runtime already released (runtime watchdog or never created)"
+    fi
+    rm -f -- "${lease:?}"
+  done
+  return 0
+}
+
+# Copy the job and watchdog logs off a runtime that is about to be stopped (best effort).
+salvage() {
+  local dir=$1 sid=$2 f p
+  for f in job.log watchdog.log; do
+    for p in "content/rkjob/$f" "rkjob/$f"; do
+      run_child timeout --kill-after=10 60 "$COLAB" download -s "$sid" "$p" "$dir/$f.salvaged" >/dev/null 2>>"$REAP_LOG" \
+        && [ -s "$dir/$f.salvaged" ] && break
+    done
+  done
+  return 0
+}
+# result.json for a job whose wrapper died without writing one.
+orphan_result() {
+  local dir=$1 by=$2 note=$3 lease="$1/lease"
+  [ -f "$dir/result.json" ] && return 0
+  python3 - "$dir" "$by" "$note" "$(date +%s)" \
+    "$(lease_get "$lease" job)" "$(lease_get "$lease" commit)" "$(lease_get "$lease" mode)" "$(lease_get "$lease" args)" \
+    "$(lease_get "$lease" started)" "$(lease_get "$lease" sid)" "$(lease_get "$lease" host)" "$(lease_get "$lease" pid)" \
+    > "$dir/result.json" 2>>"$REAP_LOG" <<'PY'
+import json, os, sys
+d, by, note, now, job, commit, mode, args, started, sid, host, pid = sys.argv[1:]
+r = {"job_id": job or os.path.basename(d), "commit": commit or None, "mode": mode or None,
+     "args": args.split() if args else [], "status": "interrupted",
+     "wall_secs": int(now) - int(started) if started.isdigit() else None,
+     "units_used": None, "shape": None, "bundle": None, "out_dir": d, "phase": "orphaned",
+     "session": sid or None, "orphaned": True, "released_by": by, "note": note,
+     "wrapper": {"host": host, "pid": int(pid) if pid.isdigit() else None},
+     "salvaged": sorted(f for f in os.listdir(d) if f.endswith(".salvaged"))}
+print(json.dumps(r))
+PY
+}
+
+# --guard <job-dir>: setsid'd sidekick. If the wrapper dies while its lease still exists
+# (i.e. it never ran cleanup), stop the session. Exits once the lease is gone.
+guard_main() {
+  local dir=$1 lease="$1/lease" sid pid gone=0
+  [ -f "$lease" ] || exit 0
+  pid=$(lease_get "$lease" pid)
+  LOCAL_LOG="$dir/guard.log"
+  while [ -f "$lease" ]; do
+    if [ "$(lease_state "$lease")" = alive ]; then sleep 10; continue; fi
+    sleep 3; [ -f "$lease" ] || exit 0   # wrapper finished cleanup just now
+    sid=$(lease_get "$lease" sid)
+    if [ -z "$sid" ]; then  # killed while still queueing: no runtime exists
+      loud "GUARD: wrapper pid $pid died while queued (job $(basename "$dir")); no runtime to release"
+      orphan_result "$dir" guard "wrapper pid $pid died while queued; no runtime was created"
+      rm -f -- "${lease:?}"; exit 0
+    fi
+    if is_listed "$sid"; then
+      loud "GUARD: wrapper pid $pid died without releasing $sid; stopping it"
+      salvage "$dir" "$sid"
+      if stop_session "$sid"; then
+        loud "GUARD: released $sid"; orphan_result "$dir" guard "wrapper pid $pid died without cleanup"
+        rm -f -- "${lease:?}"; exit 0
+      fi
+      loud "GUARD: stop of $sid failed; retrying"; gone=0
+    else
+      # Not (yet) listed: a `colab new` left behind by the dead wrapper may still finish.
+      gone=$((gone + 1))
+      [ $gone -ge 12 ] && { orphan_result "$dir" guard "wrapper pid $pid died before its runtime was listed"; rm -f -- "${lease:?}"; exit 0; }
+    fi
+    sleep 60
+  done
+}
+
+case "${1:-}" in
+  -h|--help) full_help; exit 0 ;;
+  --guard) [ -n "${2:-}" ] && [ -n "$COLAB" ] || exit 2; guard_main "$2"; exit 0 ;;
+  --lease-status) [ -n "$COLAB" ] || exit 3; lease_status; exit 0 ;;
+  --reap) [ -n "$COLAB" ] || die "colab CLI not found" 3
+          if [ "${2:-}" = --dry-run ]; then reap_orphans 1; else reap_orphans 0; fi; exit 0 ;;
+esac
+
+[ $# -ge 2 ] || usage
+COMMIT_ARG=$1; MODE=$2; shift 2
+EXTRA=("$@")
+case "$MODE" in
+  release-server|workspace-test|ci-tier1) [ ${#EXTRA[@]} -eq 0 ] || die "$MODE takes no extra args" ;;
+  crate-test|verify-crate) [ ${#EXTRA[@]} -ge 1 ] || die "$MODE needs at least one crate" ;;
+  -h|--help) usage ;;
+  *) die "unknown mode '$MODE'" ;;
+esac
+for a in "${EXTRA[@]}"; do
+  [[ "$a" =~ ^[A-Za-z0-9_.-]+$ ]] || die "bad crate/flag name '$a'"
+done
+[ -n "$COLAB" ] || die "colab CLI not found (uv tool install google-colab-cli)" 3
+[[ "$WD_SECS" =~ ^[0-9]+$ ]] && [ "$WD_SECS" -ge 120 ] || die "RK_COLAB_WATCHDOG_SECS must be an integer >= 120"
+
+# ---------- resolve commit + decide public clone vs bundle ----------
+if [ -n "${RK_REPO_DIR:-}" ]; then REPO_DIR=$RK_REPO_DIR
+elif git rev-parse --show-toplevel >/dev/null 2>&1 && git cat-file -e HEAD:crates/rustkube-server-single/Cargo.toml 2>/dev/null; then
+  REPO_DIR=$(git rev-parse --show-toplevel)
+else REPO_DIR=$(git -C "$(dirname "$SELF")" rev-parse --show-toplevel 2>/dev/null || true); fi
+
+COMMIT=""
+if [ -d "$REPO_DIR" ] && COMMIT=$(git -C "$REPO_DIR" rev-parse --verify -q "${COMMIT_ARG}^{commit}"); then :;
+elif [[ "$COMMIT_ARG" =~ ^[0-9a-f]{40}$ ]]; then COMMIT=$COMMIT_ARG; REPO_DIR=""
+else die "cannot resolve '$COMMIT_ARG' (set RK_REPO_DIR or pass a full SHA that is on the public remote)"; fi
+SHORT=${COMMIT:0:10}
+# Public clone URL: explicit, else the local repo's remote (ssh form rewritten to https).
+if [ -z "$REPO_URL" ] && [ -n "$REPO_DIR" ]; then
+  REPO_URL=$(git -C "$REPO_DIR" remote get-url "${RK_COLAB_REMOTE:-origin}" 2>/dev/null || true)
+  [[ "$REPO_URL" =~ ^git@([^:]+):(.+)$ ]] && REPO_URL="https://${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+  [[ "$REPO_URL" =~ ^ssh://git@([^/]+)/(.+)$ ]] && REPO_URL="https://${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+fi
+[[ "$REPO_URL" =~ ^https://[A-Za-z0-9._/~-]+$ ]] \
+  || die "no public https clone URL: set RK_COLAB_REPO_URL (got '${REPO_URL}')"
+
+JOB_ID="rkc-$(date +%Y%m%d-%H%M%S)-${SHORT:0:8}-$(head -c3 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+OUT="$CACHE/$JOB_ID"
+mkdir -p "$OUT" && chmod 700 "$OUT"
+LOCAL_LOG="$OUT/wrapper.log"
+STAGE="$OUT/stage"; mkdir -p "$STAGE"
+
+NEED_BUNDLE=0
+if [ -n "$REPO_DIR" ]; then
+  public_heads=$(git ls-remote --heads "$REPO_URL" 2>/dev/null | awk '{print $1}' | sort -u)
+  [ -n "$public_heads" ] || die "cannot list $REPO_URL heads" 3
+  reachable=0; prereqs=()
+  for h in $public_heads; do
+    git -C "$REPO_DIR" cat-file -e "$h^{commit}" 2>/dev/null || continue
+    prereqs+=("^$h")
+    if git -C "$REPO_DIR" merge-base --is-ancestor "$COMMIT" "$h" 2>/dev/null; then reachable=1; fi
+  done
+  if [ $reachable -eq 0 ]; then
+    [ "${RK_COLAB_NO_BUNDLE:-0}" = 1 ] && die "$SHORT is not on the public remote and RK_COLAB_NO_BUNDLE=1"
+    [ ${#prereqs[@]} -gt 0 ] || die "no public remote head is present locally to base a bundle on; fetch first"
+    NEED_BUNDLE=1
+    # Temp bare repo borrowing objects, so the RustKube repo itself gets no new refs.
+    tmpgit="$STAGE/tmp.git"
+    git init -q --bare "$tmpgit"
+    echo "$(cd "$REPO_DIR" && cd "$(git rev-parse --git-common-dir)" && pwd)/objects" > "$tmpgit/objects/info/alternates"
+    git -C "$tmpgit" update-ref refs/heads/rkjob "$COMMIT"
+    git -C "$tmpgit" bundle create -q "$STAGE/src.bundle" rkjob "${prereqs[@]}" 2>>"$LOCAL_LOG" \
+      || die "git bundle create failed (see $LOCAL_LOG)" 3
+    rm -rf -- "${tmpgit:?}"
+    log "commit $SHORT is not on the public remote: sending a $(du -h "$STAGE/src.bundle" | cut -f1) bundle of the missing RustKube commits"
+  fi
+fi
+
+# ---------- remote job script ----------
+cat > "$STAGE/job.sh" <<'JOB'
+#!/usr/bin/env bash
+# Runs on the Colab runtime. Args: MODE COMMIT REPO_URL HAVE_BUNDLE MAX_SECS [crates...]
+set -uo pipefail
+MODE=$1 COMMIT=$2 REPO_URL=$3 HAVE_BUNDLE=$4 MAX_SECS=$5; shift 5
+J=/content/rkjob; OUT=$J/out; mkdir -p "$OUT"; cd "$J"
+export HOME=/root CARGO_TERM_COLOR=never DEBIAN_FRONTEND=noninteractive
+export PATH="$HOME/.cargo/bin:$PATH"
+T0=$(date +%s); STEPS="$OUT/steps.tsv"; : > "$STEPS"
+step() { local name=$1; shift; local s=$(date +%s); echo "==> [rkjob] $name"; "$@"; local rc=$?; printf '%s\t%s\t%s\n' "$name" "$rc" "$(( $(date +%s) - s ))" >> "$STEPS"; echo "    [rkjob] $name rc=$rc ($(( $(date +%s) - s ))s)"; return $rc; }
+# memory sampler: epoch, MemAvailable kB, MemTotal kB, cgroup memory.current
+( while :; do printf '%s,%s,%s,%s\n' "$(date +%s)" "$(awk '/MemAvailable/{print $2}' /proc/meminfo)" "$(awk '/MemTotal/{print $2}' /proc/meminfo)" "$(cat /sys/fs/cgroup/memory.current 2>/dev/null || echo -)"; sleep 10; done ) > "$OUT/mem.csv" 2>/dev/null &
+MEMPID=$!
+finish() {
+  local rc=$1
+  kill $MEMPID 2>/dev/null
+  local minavail total peak oom
+  minavail=$(awk -F, 'NR==1||$2<m{m=$2} END{print m}' "$OUT/mem.csv")
+  total=$(awk '/MemTotal/{print $2}' /proc/meminfo)
+  peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo null)
+  oom=$( (dmesg 2>/dev/null || true) | grep -ci 'out of memory\|oom-kill' || true)
+  python3 - "$OUT" "$MODE" "$COMMIT" "$rc" "$(( $(date +%s) - T0 ))" "$minavail" "$total" "$peak" "$oom" "$(nproc)" "$(rustc -V 2>/dev/null)" <<'PY'
+import json, sys, os
+out, mode, commit, rc, secs, minavail, total, peak, oom, ncpu, rustc = sys.argv[1:]
+steps = []
+for line in open(os.path.join(out, "steps.tsv")):
+    n, r, s = line.rstrip("\n").split("\t"); steps.append({"step": n, "rc": int(r), "secs": int(s)})
+d = {"mode": mode, "commit": commit, "rc": int(rc), "remote_secs": int(secs), "steps": steps,
+     "nproc": int(ncpu), "rustc": rustc, "mem_total_kb": int(total),
+     "mem_min_available_kb": int(minavail) if minavail else None,
+     "cgroup_memory_peak_bytes": None if peak == "null" else int(peak), "kernel_oom_events": int(oom)}
+jp = os.path.join(out, "junit.xml")
+if os.path.exists(jp):
+    import xml.etree.ElementTree as ET
+    r = ET.parse(jp).getroot()
+    d["junit"] = {k: int(r.get(k, 0)) for k in ("tests", "failures", "errors", "skipped") if r.get(k) is not None}
+b = os.path.join(out, "bin", "rustkube-server-single")
+if os.path.exists(b):
+    import hashlib
+    d["binary"] = {"size": os.path.getsize(b), "sha256": hashlib.sha256(open(b, "rb").read()).hexdigest()}
+json.dump(d, open(os.path.join(out, "summary.json"), "w"), indent=1)
+PY
+  cp "$J/job.log" "$OUT/job.log" 2>/dev/null
+  tar -C "$J" -czf "$J/out.tar.gz" out
+  echo "$rc" > "$J/rc"
+  exit "$rc"
+}
+trap 'finish 143' TERM
+
+setup_tools() {
+  if [ "$MODE" != release-server ]; then
+    timeout 300 bash -c 'apt-get update -qq && apt-get install -y -qq clang mold >/dev/null' || echo "(clang/mold install failed; default linker)"
+  fi
+  command -v protoc >/dev/null || timeout 300 bash -c 'apt-get update -qq && apt-get install -y -qq protobuf-compiler >/dev/null'
+  if ! command -v rustup >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain stable -c clippy -c rustfmt || return 1
+  fi
+  if [ "$MODE" != release-server ]; then
+    curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin" || return 1
+  fi
+  rustc -V; cargo -V; protoc --version; cargo nextest --version 2>/dev/null | head -1; true
+}
+fetch_src() {
+  git clone -q "$REPO_URL" repo || return 1
+  cd repo
+  if ! git cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
+    if [ "$HAVE_BUNDLE" = 1 ]; then git bundle verify -q "$J/src.bundle" && git fetch -q "$J/src.bundle" rkjob || return 1
+    else git fetch -q origin "$COMMIT" || return 1; fi
+  fi
+  git -c advice.detachedHead=false checkout -q --detach "$COMMIT" || return 1
+  [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "HEAD mismatch"; return 1; }
+  git log -1 --format='HEAD %H %s'
+  # JUnit for nextest (default profile) — only in this throwaway checkout.
+  printf '\n[profile.default.junit]\npath = "junit.xml"\n' >> .config/nextest.toml
+}
+collect_junit() { [ -f target/nextest/default/junit.xml ] && cp target/nextest/default/junit.xml "$OUT/junit.xml"; true; }
+EXCL=(--exclude rk-etcd-shim --exclude rk-raft-spike --exclude rk-apigen-spike --exclude rk-runtime-spike --exclude rk-wal-spike --exclude rk-proxy-spike)
+run_mode() {
+  case "$MODE" in
+    release-server)
+      step "cargo build --release rustkube-server-single" env CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube-server-single --bin rustkube-server-single || return 1
+      mkdir -p "$OUT/bin" && cp target/release/rustkube-server-single "$OUT/bin/" && ls -l "$OUT/bin" ;;
+    workspace-test)
+      step "nextest workspace" cargo nextest run --locked --no-fail-fast --workspace "${EXCL[@]}"; local r=$?; collect_junit; return $r ;;
+    crate-test)
+      local pf=(); for c in "$@"; do pf+=(-p "$c"); done
+      step "nextest ${*}" cargo nextest run --locked --no-fail-fast "${pf[@]}"; local r=$?; collect_junit
+      step "doctests ${*}" cargo test --doc --locked "${pf[@]}"; local r2=$?
+      [ $r -eq 0 ] && [ $r2 -eq 0 ] ;;
+    verify-crate)
+      step "scripts/verify-crate.sh ${*}" ./scripts/verify-crate.sh "$@"; local r=$?; collect_junit; return $r ;;
+    ci-tier1)
+      step "scripts/ci-tier1.sh" env CI_CHECK_FMT=1 CI_TIER1_MAX_SECS=100000 ./scripts/ci-tier1.sh; local r=$?; collect_junit; return $r ;;
+  esac
+}
+main() {
+  echo "[rkjob] $(date -u +%FT%TZ) mode=$MODE commit=$COMMIT nproc=$(nproc) mem=$(free -g | awk '/Mem:/{print $2}')G"
+  step setup setup_tools || return 3
+  step fetch-source fetch_src || return 3
+  # Use clang+mold when present (repo scripts do the same).
+  if [ "$MODE" != release-server ] && command -v clang >/dev/null && command -v mold >/dev/null; then
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+  fi
+  run_mode "$@" || return 1
+}
+main "$@"
+finish $?
+JOB
+
+# ---------- runtime watchdog (dead-man's switch) ----------
+# Runs detached on the runtime. When /content/rkjob/heartbeat (touched by every kernel exec
+# this wrapper makes) is older than the limit, the client is gone: release the runtime from
+# inside via the runtime-management service (the same POST google.colab.runtime.unassign()
+# makes; verified on a CLI-created runtime 2026-12-06), then kill the job.
+cat > "$STAGE/watchdog.py" <<'PY'
+import os, signal, sys, time, urllib.request
+J = '/content/rkjob'; HB = J + '/heartbeat'; STALE = int(sys.argv[1])
+def _pid1_env(k):
+    try:
+        for kv in open('/proc/1/environ', 'rb').read().split(b'\0'):
+            if kv.startswith(k.encode() + b'='): return kv.split(b'=', 1)[1].decode()
+    except Exception:
+        pass
+    return ''
+ADDR = (os.environ.get('TBE_RUNTIME_ADDR') or _pid1_env('TBE_RUNTIME_ADDR')
+        or (sys.argv[2] if len(sys.argv) > 2 else ''))
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+log = open(J + '/watchdog.log', 'a', buffering=1)
+def say(m): log.write(time.strftime('%Y-%m-%dT%H:%M:%SZ ', time.gmtime()) + m + '\n')
+def unassign():
+    if not ADDR:
+        say('no runtime-management address (TBE_RUNTIME_ADDR / RK_COLAB_RUNTIME_ADDR); cannot unassign'); return False
+    try:
+        req = urllib.request.Request('http://' + ADDR + '/unassign', data=b'', method='POST')
+        with urllib.request.urlopen(req, timeout=30) as r:
+            say('POST /unassign -> HTTP %d' % r.status); return r.status == 200
+    except Exception as e:
+        say('POST /unassign failed: %r' % (e,)); return False
+def kill_job():
+    try: pg = int(open(J + '/job.pid').read().strip())
+    except Exception: return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try: os.killpg(pg, sig); say('sent %s to job process group %d' % (sig.name, pg))
+        except ProcessLookupError: return
+        except Exception as e: say('kill %d failed: %r' % (pg, e)); return
+        time.sleep(15)
+armed = time.time()
+say('armed: pid %d; releases the runtime when %s is older than %ds' % (os.getpid(), HB, STALE))
+while True:
+    time.sleep(30)
+    try: age = time.time() - os.path.getmtime(HB)
+    except OSError: age = time.time() - armed
+    if age <= STALE: continue
+    say('heartbeat stale (%ds > %ds): the rk-colab-job client is gone; releasing this runtime' % (age, STALE))
+    ok = unassign()
+    kill_job()
+    while True:  # the VM normally vanishes within seconds of a successful unassign
+        time.sleep(60 if ok else 20)
+        ok = unassign()
+PY
+# Idempotent kernel snippet: touch the heartbeat, (re)write the watchdog, start it unless running.
+python3 - "$STAGE/watchdog.py" "$WD_SECS" "$RUNTIME_ADDR" > "$STAGE/arm.py" <<'PY'
+import sys
+src, stale, addr = open(sys.argv[1]).read(), sys.argv[2], sys.argv[3]
+print(f"""import os as _o, subprocess as _sp, pathlib as _pl
+_J = '/content/rkjob'; _o.makedirs(_J, exist_ok=True); _pl.Path(_J + '/heartbeat').touch()
+_alive = False
+try:
+    _wp = int(open(_J + '/watchdog.pid').read()); _o.kill(_wp, 0)
+    _alive = 'watchdog.py' in open('/proc/%d/cmdline' % _wp).read()
+except Exception:
+    pass
+if not _alive:
+    open(_J + '/watchdog.py', 'w').write({src!r})
+    _w = _sp.Popen(['python3', _J + '/watchdog.py', {stale!r}] + ([{addr!r}] if {addr!r} else []), start_new_session=True, close_fds=True,
+                   stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+    open(_J + '/watchdog.pid', 'w').write(str(_w.pid))
+print('watchdog', 'running' if _alive else 'armed', {stale!r} + 's')""")
+PY
+HB_PY="import os as _o, pathlib as _pl; _o.makedirs('/content/rkjob', exist_ok=True); _pl.Path('/content/rkjob/heartbeat').touch()"
+echo "$HB_PY" > "$STAGE/hb.py"
+
+# ---------- colab helpers ----------
+balance() { colab_q usage | awk -F': ' '/Current balance/{print $2+0}'; }
+# Run python code (file) in the session's kernel; hard wall cap so a dropped websocket
+# can never hang the wrapper. $2 = colab idle timeout, $3 = wall cap.
+kexec() { run_child timeout --kill-after=15 "${3:-360}" "$COLAB" exec -s "$SID" --timeout "${2:-120}" -f "$1"; }
+# kexec with retries (only for idempotent snippets).
+kexec_retry() {
+  local i
+  for i in 1 2 3 4 5; do
+    kexec "$@" && return 0
+    log "kernel exec failed (attempt $i); retrying"
+    # Keep the runtime watchdog from firing while we are alive but can't reach the kernel.
+    [ "$ARMED" = 1 ] && { hb_upload || log "heartbeat upload failed too"; }
+    sleep $((i * 10))
+  done
+  return 1
+}
+# Heartbeat fallback that bypasses the kernel websocket (Jupyter contents API).
+hb_upload() {
+  date +%s > "$STAGE/hb.txt"
+  run_child timeout --kill-after=10 90 "$COLAB" upload -s "$SID" "$STAGE/hb.txt" content/rkjob/heartbeat >/dev/null 2>>"$LOCAL_LOG"
+}
+write_lease() {
+  printf 'host=%s\npid=%s\nstart=%s\nboot=%s\nsid=%s\ncreated=%s\nendpoint=%s\njob=%s\nmax_secs=%s\nstarted=%s\ncommit=%s\nmode=%s\nargs=%s\n' \
+    "$HOST" "$$" "$MY_START" "$BOOT_ID" "$SID" "$CREATED_AT" "${ENDPOINT:-}" "$JOB_ID" "$MAX_SECS" "$START" \
+    "$COMMIT" "$MODE" "${EXTRA[*]:-}" > "$OUT/.lease.tmp" \
+    && mv -f "$OUT/.lease.tmp" "$OUT/lease"
+}
+
+SID=""; CREATED=0; START=$(date +%s); STATUS=infra_error; RC=3; UNITS_BEFORE=""; SHAPE=""
+PHASE=queue; QUEUED_SECS=0; MY_START=$(proc_start $$); CREATED_AT=""; ENDPOINT=""; ARMED=0
+cleanup() {
+  local sig=${1:-EXIT}
+  trap - EXIT INT TERM HUP
+  [ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
+  CHILD=""
+  local released=1
+  if [ "$CREATED" -eq 1 ] || { [ -n "$SID" ] && is_listed "$SID"; }; then
+    log "releasing runtime $SID"
+    if ! stop_session "$SID"; then
+      released=0
+      log "WARNING: runtime $SID may still be assigned — run: colab sessions; colab stop -s $SID (its guardian and the runtime watchdog will also retry)"
+    fi
+  fi
+  # A `colab new` cut short may still complete server-side: leave that to the guardian.
+  [ "$PHASE" = create ] && [ "$CREATED" -eq 0 ] && released=0
+  # The lease outlives us only when the release failed, so the guardian/reaper retry it.
+  [ "$released" -eq 1 ] && rm -f -- "${OUT:?}/lease"
+  [ "$sig" = EXIT ] || { STATUS=interrupted; RC=130; }
+  [ "$PHASE" = queue ] && QUEUED_SECS=$(( $(date +%s) - START ))
+  local units=null after
+  after=$(balance 2>/dev/null || true)
+  if [ -n "$UNITS_BEFORE" ] && [ -n "$after" ]; then units=$(awk -v a="$UNITS_BEFORE" -v b="$after" 'BEGIN{printf "%.2f", a-b}'); fi
+  local extra="{}"
+  [ -f "$OUT/summary.json" ] && extra=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k:d[k] for k in ("rc","remote_secs","junit","binary","mem_min_available_kb","cgroup_memory_peak_bytes","kernel_oom_events","rustc") if k in d}))' "$OUT/summary.json" 2>/dev/null || echo '{}')
+  python3 -c 'import json,sys
+a=sys.argv
+d={"job_id":a[1],"commit":a[2],"mode":a[3],"args":a[4].split() if a[4] else [],"status":a[5],"wall_secs":int(a[6]),
+   "units_used":None if a[7]=="null" else float(a[7]),"shape":a[8],"bundle":a[9]=="1","out_dir":a[10]}
+d.update(json.loads(a[11]))
+d.update({"phase":a[12],"queued_secs":int(a[13]),"session":a[14] or None})
+print(json.dumps(d))' \
+    "$JOB_ID" "$COMMIT" "$MODE" "${EXTRA[*]:-}" "$STATUS" "$(( $(date +%s) - START ))" "$units" "$SHAPE" "$NEED_BUNDLE" "$OUT" "$extra" \
+    "$PHASE" "$QUEUED_SECS" "$SID" | tee "$OUT/result.json"
+  exit "$RC"
+}
+trap 'cleanup EXIT' EXIT
+trap 'cleanup INT' INT
+trap 'cleanup TERM' TERM
+trap 'cleanup HUP' HUP
+
+# ---------- queue: one Colab job per account ----------
+# One wall-clock budget (QUEUE_SECS) covers the host lock and the account-slot wait.
+queue_timeout() { log "$*; giving up after $(( $(date +%s) - START ))s (RK_COLAB_QUEUE_SECS=$QUEUE_SECS)"; STATUS=queue_timeout; RC=4; exit 4; }
+exec 9>"$CACHE/.lock"
+log "job $JOB_ID: $MODE ${EXTRA[*]:-} @ $SHORT (results: $OUT)"
+# Lease + guardian from the start, so even a SIGKILL while queued leaves a result.json.
+write_lease
+if [ "${RK_COLAB_NO_GUARD:-0}" != 1 ] && command -v setsid >/dev/null; then
+  setsid -f "$SELF" --guard "$OUT" </dev/null >>"$OUT/guard.log" 2>&1 9>&-
+fi
+# Priority lanes: RK_COLAB_LANE=soak|cutover|other (default other).
+# A waiter takes the host lock only when no live waiter is in a higher lane, or in the same
+# lane with an older ticket (FIFO within a lane). Tickets: $CACHE/.queue/<lane#>-<epoch>-<pid>.
+case "${RK_COLAB_LANE:-other}" in
+  soak) LANE_N=0 ;; cutover) LANE_N=1 ;; other) LANE_N=2 ;;
+  *) log "RK_COLAB_LANE must be soak|cutover|other (got '${RK_COLAB_LANE}')"; STATUS=usage; RC=2; exit 2 ;;
+esac
+QDIR="$CACHE/.queue"; mkdir -p "$QDIR"
+TICKET="$QDIR/$LANE_N-$(date +%s)-$$"; : > "$TICKET"
+ahead_of_me() {  # 0 if a live waiter should go first
+  local t b l ts p mine=${TICKET##*/}; local my_ts=${mine#*-}; my_ts=${my_ts%-*}
+  for t in "$QDIR"/*; do
+    [ -e "$t" ] && [ "$t" != "$TICKET" ] || continue
+    b=${t##*/}; l=${b%%-*}; p=${b##*-}; ts=${b#*-}; ts=${ts%-*}
+    kill -0 "$p" 2>/dev/null || { rm -f "$t"; continue; }
+    if [ "$l" -lt "$LANE_N" ] || { [ "$l" -eq "$LANE_N" ] && [ "$ts" -lt "$my_ts" ]; }; then return 0; fi
+  done
+  return 1
+}
+announced_q=0
+until ! ahead_of_me && flock -n 9; do
+  [ $(( $(date +%s) - START )) -ge "$QUEUE_SECS" ] && { rm -f "$TICKET"; queue_timeout "host lock still held or higher-priority jobs waiting (lane ${RK_COLAB_LANE:-other})"; }
+  [ $announced_q -eq 0 ] && { log "queueing in lane ${RK_COLAB_LANE:-other} (max ${QUEUE_SECS}s)"; announced_q=1; }
+  run_child sleep 10
+done
+[ "${RK_COLAB_NO_REAP:-0}" = 1 ] || reap_orphans 0
+if [ "${RK_COLAB_IGNORE_OTHERS:-0}" != 1 ]; then
+  announced=0
+  while n=$(list_sessions | wc -l); [ "${n:-0}" -gt 0 ]; do
+    [ $(( $(date +%s) - START )) -ge "$QUEUE_SECS" ] && queue_timeout "account still has $n active session(s)"
+    [ $announced -eq 0 ] && { log "account has $n active Colab session(s) (another host?); waiting for the slot"; announced=1; }
+    run_child sleep 60
+    [ "${RK_COLAB_NO_REAP:-0}" = 1 ] || reap_orphans 0
+  done
+fi
+QUEUED_SECS=$(( $(date +%s) - START ))
+rm -f "$TICKET"
+
+PHASE=create
+UNITS_BEFORE=$(balance || true)
+# The session name carries the runtime creation time (the reaper's age rule relies on it).
+SID="rkc-$(date +%Y%m%d-%H%M%S)-${JOB_ID#rkc-*-*-}"
+CREATED_AT=$(date +%s)
+write_lease
+HM=(--high-mem); [ "${RK_COLAB_NO_HIGHMEM:-0}" = 1 ] && HM=()
+log "creating runtime $SID ${HM[*]:-standard}"
+for attempt in 1 2 3; do
+  if run_child timeout 600 "$COLAB" new -s "$SID" "${HM[@]}" >/dev/null 2>>"$LOCAL_LOG"; then CREATED=1; break; fi
+  is_listed "$SID" && { CREATED=1; break; }
+  log "colab new failed (attempt $attempt)"; sleep $((attempt * 20))
+done
+[ $CREATED -eq 1 ] || die "could not create a runtime (see $LOCAL_LOG)" 3
+sline=$(colab_q sessions | grep "^\[$SID\]")
+SHAPE=$(printf '%s\n' "$sline" | sed -E 's/.*Hardware: ([^|]*) \| Shape: ([^|]*) \|.*/\1\/\2/' | tr -d ' ')
+ENDPOINT=$(printf '%s\n' "$sline" | sed -nE 's/^\[[^]]+\] ([^ |]+) \|.*/\1/p')
+write_lease
+log "runtime up: $SHAPE ($ENDPOINT)"
+
+# ---------- stage files through the kernel ----------
+PHASE=stage
+mkstage() { # $1 local file, $2 remote path; idempotent 2 MiB parts (8 MiB base64 cells timed out the kernel, 2026-12-07), then assemble + sha256 check
+  local f=$1 dst=$2 n=0 chunk sum
+  sum=$(sha256sum "$f" | cut -d' ' -f1)
+  rm -f -- "$STAGE"/chunk.*
+  split -b 2M -d -a 4 "$f" "$STAGE/chunk."
+  for chunk in "$STAGE"/chunk.*; do
+    python3 - "$chunk" "$dst.part$(printf %04d $n)" "$HB_PY" > "$STAGE/put.py" <<'PY'
+import base64, sys
+c, dst, hb = sys.argv[1], sys.argv[2], sys.argv[3]
+b = base64.b64encode(open(c, "rb").read()).decode()
+print(f"{hb}\nimport base64, os\nos.makedirs(os.path.dirname({dst!r}), exist_ok=True)\n"
+      f"open({dst!r}, 'wb').write(base64.b64decode({b!r}))\nprint('ok')")
+PY
+    kexec_retry "$STAGE/put.py" 300 >>"$LOCAL_LOG" 2>&1 || return 1
+    rm -f -- "${chunk:?}"; n=$((n + 1))
+  done
+  python3 - "$dst" "$n" "$sum" > "$STAGE/put.py" <<'PY'
+import sys
+dst, n, want = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+print(f"""import hashlib, os
+dst, n, want = {dst!r}, {n}, {want!r}
+with open(dst, 'wb') as o:
+    for i in range(n):
+        o.write(open(f'{{dst}}.part{{i:04d}}', 'rb').read())
+got = hashlib.sha256(open(dst, 'rb').read()).hexdigest()
+assert got == want, ('sha256 mismatch', got, want)
+for i in range(n): os.remove(f'{{dst}}.part{{i:04d}}')
+print('assembled', dst)""")
+PY
+  kexec_retry "$STAGE/put.py" 300 >>"$LOCAL_LOG" 2>&1
+}
+# Wait until the fresh runtime's kernel answers (the first exec right after assignment
+# can fail with "Connection was lost").
+echo "print('kernel-ready')" > "$STAGE/ready.py"
+kexec_retry "$STAGE/ready.py" 60 120 >>"$LOCAL_LOG" 2>&1 || die "runtime kernel never became ready" 3
+# Arm the dead-man's switch before anything else runs there.
+kexec_retry "$STAGE/arm.py" 60 120 >>"$LOCAL_LOG" 2>&1 || die "could not arm the runtime watchdog" 3
+ARMED=1
+mkstage "$STAGE/job.sh" /content/rkjob/job.sh || die "staging job.sh failed" 3
+if [ $NEED_BUNDLE -eq 1 ]; then
+  mkstage "$STAGE/src.bundle" /content/rkjob/src.bundle || die "staging bundle failed" 3
+  rm -f -- "${STAGE:?}/src.bundle"
+fi
+
+python3 - "$MODE" "$COMMIT" "$REPO_URL" "$NEED_BUNDLE" "$MAX_SECS" "${EXTRA[@]}" > "$STAGE/launch.py" <<'PY'
+import sys
+args = ["timeout", "--signal=TERM", "--kill-after=60", sys.argv[5], "bash", "/content/rkjob/job.sh"] + sys.argv[1:]
+print(f"""import subprocess, os
+os.chdir('/content/rkjob')
+for f in ('rc', 'job.log', 'job.pid'):
+    if os.path.exists(f): os.remove(f)
+log = open('/content/rkjob/job.log', 'ab')
+p = subprocess.Popen({args!r}, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+open('/content/rkjob/job.pid', 'w').write(str(p.pid))
+_rk_off = 0
+print('launched pid', p.pid)""")
+PY
+# launch.py also (re)arms the watchdog and touches the heartbeat.
+cat "$STAGE/arm.py" >> "$STAGE/launch.py"
+PHASE=run
+kexec "$STAGE/launch.py" 120 >>"$LOCAL_LOG" 2>&1 || die "launch failed (see $LOCAL_LOG)" 3
+log "job launched; streaming log (runtime self-releases if this client is silent for ${WD_SECS}s)"
+
+cat > "$STAGE/poll.py" <<'PY'
+import os, sys, time
+J = '/content/rkjob'
+off = globals().get('_rk_off', 0)
+end = time.time() + 240
+def _hb():
+    try: os.utime(J + '/heartbeat')
+    except FileNotFoundError: open(J + '/heartbeat', 'a').close()
+while True:
+    _hb()
+    try:
+        with open(J + '/job.log', 'rb') as f:
+            f.seek(off); data = f.read()
+    except FileNotFoundError:
+        data = b''
+    if data:
+        off += len(data); globals()['_rk_off'] = off
+        sys.stdout.write(data.decode('utf-8', 'replace')); sys.stdout.flush()
+    if os.path.exists(J + '/rc'):
+        time.sleep(1)
+        with open(J + '/job.log', 'rb') as f:
+            f.seek(off); rest = f.read()
+        off += len(rest); globals()['_rk_off'] = off
+        sys.stdout.write(rest.decode('utf-8', 'replace'))
+        print('\n__RK_RC__=' + open(J + '/rc').read().strip()); break
+    if time.time() > end:
+        print('__RK_POLL__'); break
+    time.sleep(5)
+PY
+
+JOB_RC=""; fails=0; deadline=$(( $(date +%s) + MAX_SECS + 600 ))
+while [ -z "$JOB_RC" ]; do
+  if kexec "$STAGE/poll.py" 0 330 > "$STAGE/poll.out" 2>>"$LOCAL_LOG"; then
+    out=$(cat "$STAGE/poll.out")
+    fails=0
+    body=$(printf '%s\n' "$out" | grep -v '^__RK_POLL__$' | grep -v '^__RK_RC__=')
+    if [ -n "$body" ]; then
+      printf '%s\n' "$body" >> "$OUT/stream.log"
+      [ "${RK_COLAB_QUIET:-0}" = 1 ] || printf '%s\n' "$body" | sed 's/^/  | /' >&2
+    fi
+    JOB_RC=$(printf '%s\n' "$out" | sed -n 's/^__RK_RC__=//p' | tail -1)
+  else
+    fails=$((fails + 1)); log "poll failed ($fails)"
+    hb_upload || log "heartbeat upload failed too"
+    [ $fails -ge 6 ] && die "lost contact with the runtime" 3
+    sleep 20
+  fi
+  [ "$(date +%s)" -gt $deadline ] && die "job exceeded ${MAX_SECS}s" 3
+done
+log "remote job finished rc=$JOB_RC; downloading results"
+
+PHASE=download
+got=0
+for p in rkjob/out.tar.gz content/rkjob/out.tar.gz /content/rkjob/out.tar.gz; do
+  kexec "$STAGE/hb.py" 30 60 >/dev/null 2>>"$LOCAL_LOG" || hb_upload || true
+  if run_child timeout 600 "$COLAB" download -s "$SID" "$p" "$OUT/out.tar.gz" >/dev/null 2>>"$LOCAL_LOG" && [ -s "$OUT/out.tar.gz" ]; then got=1; break; fi
+done
+if [ $got -eq 1 ] && tar -C "$OUT" -xzf "$OUT/out.tar.gz"; then
+  # flatten out/ into the job dir
+  cp -a "$OUT/out/." "$OUT/" && rm -rf -- "${OUT:?}/out" "${OUT:?}/out.tar.gz"
+  [ -f "$OUT/bin/rustkube-server-single" ] && chmod 755 "$OUT/bin/rustkube-server-single"
+else
+  log "WARNING: result download failed; only the streamed log is available ($OUT/stream.log)"
+fi
+PHASE='done'
+case "$JOB_RC" in
+  0) STATUS=passed; RC=0 ;;
+  3) STATUS=infra_error; RC=3 ;;
+  124|137|143) STATUS=timeout; RC=1 ;;
+  *) STATUS=failed; RC=1 ;;
+esac
+[ $got -eq 1 ] || { [ $RC -eq 0 ] && { STATUS=passed_no_artifacts; RC=3; }; }
+exit $RC

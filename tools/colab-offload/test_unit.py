@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Offline unit tests for tools/colab-offload/rk-colab-job (no network, no Colab account needed).
+
+Run: python3 -m unittest -v tools/colab-offload/test_unit.py
+Covers: bash syntax, --help, argument validation, the public-clone-URL requirement, and that every
+embedded Python heredoc (runtime watchdog, kernel snippets) compiles, including generated code.
+The privacy scan of this directory lives in tools/nightly-conformance/test_unit.py."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+SCRIPT = HERE / "rk-colab-job"
+
+
+def run(args: list[str], env: dict[str, str] | None = None, cwd: str | None = None) -> subprocess.CompletedProcess:
+    e = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    e.update(env or {})
+    return subprocess.run(["bash", str(SCRIPT), *args], env=e, cwd=cwd, capture_output=True, timeout=60)
+
+
+def heredocs(src: str) -> dict[str, str]:
+    """Quoted <<'PY' heredocs, keyed by the line that opens them."""
+    out, lines, i = {}, src.splitlines(), 0
+    while i < len(lines):
+        if lines[i].rstrip().endswith("<<'PY'"):
+            j = i + 1
+            while lines[j] != "PY":
+                j += 1
+            out[lines[i]] = "\n".join(lines[i + 1:j]) + "\n"
+            i = j
+        i += 1
+    return out
+
+
+class ColabJobTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = self.tmp.name
+        self.env = {"HOME": self.home, "RK_COLAB_CACHE": os.path.join(self.home, "cache"),
+                    "RK_COLAB_ENV_FILE": os.path.join(self.home, "none")}
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_syntax(self) -> None:
+        r = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.stat(SCRIPT).st_mode & stat.S_IXUSR)
+
+    def test_help(self) -> None:
+        r = run(["--help"], self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for k in (b"RK_COLAB_REPO_URL", b"RK_COLAB_PEERS", b"RK_COLAB_LANE", b"RK_COLAB_RUNTIME_ADDR", b"Orphans"):
+            self.assertIn(k, r.stdout)
+        self.assertNotIn(b"set -uo pipefail", r.stdout)
+
+    def test_usage_errors(self) -> None:
+        self.assertEqual(run([], self.env).returncode, 2)
+        self.assertEqual(run(["HEAD"], self.env).returncode, 2)
+        r = run(["HEAD", "nonsense"], self.env)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"unknown mode", r.stderr)
+        self.assertEqual(run(["HEAD", "crate-test"], self.env).returncode, 2)
+        self.assertEqual(run(["HEAD", "release-server", "extra"], self.env).returncode, 2)
+        r = run(["HEAD", "crate-test", "rk-wal;rm"], self.env)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"bad crate/flag name", r.stderr)
+
+    def test_missing_colab_cli_is_infra_error(self) -> None:
+        r = run(["HEAD", "crate-test", "rk-wal"], self.env)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn(b"colab CLI not found", r.stderr)
+
+    def _fake_colab(self) -> str:
+        bindir = os.path.join(self.home, "bin")
+        os.makedirs(bindir)
+        p = os.path.join(bindir, "colab")
+        with open(p, "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(p, 0o755)
+        return bindir
+
+    def test_requires_public_https_url(self) -> None:
+        bindir = self._fake_colab()
+        repo = os.path.join(self.home, "repo")
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=test" + "@" + "example.invalid",
+                        "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        env = {**self.env, "PATH": f"{bindir}:/usr/bin:/bin", "RK_REPO_DIR": repo, "RK_COLAB_NO_GUARD": "1"}
+        r = run(["HEAD", "crate-test", "rk-wal"], env)  # no origin remote, no RK_COLAB_REPO_URL
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn(b"set RK_COLAB_REPO_URL", r.stderr)
+        r = run(["HEAD", "crate-test", "rk-wal"], {**env, "RK_COLAB_REPO_URL": "file:///tmp/x"})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"no public https clone URL", r.stderr)
+
+    def test_watchdog_rejects_short_timeout(self) -> None:
+        bindir = self._fake_colab()
+        env = {**self.env, "PATH": f"{bindir}:/usr/bin:/bin", "RK_COLAB_WATCHDOG_SECS": "5"}
+        r = run(["HEAD", "crate-test", "rk-wal"], env)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"RK_COLAB_WATCHDOG_SECS", r.stderr)
+
+    def test_embedded_python_compiles(self) -> None:
+        docs = heredocs(SCRIPT.read_text())
+        self.assertGreaterEqual(len(docs), 6)
+        for opener, body in docs.items():
+            compile(body, opener, "exec")
+        watchdog = next(b for o, b in docs.items() if "watchdog.py" in o and o.startswith("cat"))
+        self.assertNotRegex(watchdog, r"\b(10|172|192)\.\d+\.\d+\.\d+")
+        arm_gen = next(b for o, b in docs.items() if '"$STAGE/watchdog.py" "$WD_SECS"' in o)
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as wf:
+            wf.write(watchdog)
+        try:
+            for addr in ("", "runtime-mgmt.invalid:8011"):
+                r = subprocess.run([sys.executable, "-I", "-c", arm_gen, wf.name, "900", addr],
+                                   capture_output=True, text=True, check=True)
+                compile(r.stdout, f"arm.py[{addr}]", "exec")
+                if addr:
+                    self.assertIn(addr, r.stdout)
+                else:
+                    self.assertIn("if '' else []", r.stdout)
+        finally:
+            os.unlink(wf.name)
+
+    def test_no_hardcoded_peers_or_repo(self) -> None:
+        src = SCRIPT.read_text()
+        self.assertRegex(src, r"(?m)^PEERS=\$\{RK_COLAB_PEERS:-\}$")
+        self.assertRegex(src, r"(?m)^REPO_URL=\$\{RK_COLAB_REPO_URL:-\}$")
+        self.assertNotRegex(src, re.compile(r"https://github\.com/[A-Za-z0-9-]+/"))
+
+
+if __name__ == "__main__":
+    unittest.main()
