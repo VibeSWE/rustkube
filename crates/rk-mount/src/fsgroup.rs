@@ -23,8 +23,13 @@
 //!   computed: the kernel clears `S_ISUID`/`S_ISGID` on a group change and
 //!   the walker must never put them back.
 //! * Children are pinned with `openat2(RESOLVE_BENEATH | RESOLVE_NO_XDEV)`
-//!   and must share the root's `st_dev`: a nested mount (another filesystem
-//!   *or* a same-filesystem bind mount) is never chowned or descended into.
+//!   (a mount crossing fails with `EXDEV`) and must then share the root's
+//!   *mount ID* (`statx(STATX_MNT_ID[_UNIQUE])`, else `/proc/self/fdinfo`):
+//!   a nested mount (another filesystem *or* a same-filesystem bind mount)
+//!   is never chowned or descended into. `st_dev` is deliberately not the
+//!   key: on `overlayfs` regular files report their layer's `st_dev`, not
+//!   the overlay's, although they live on the same mount (and a
+//!   same-filesystem bind mount shares `st_dev` with its parent).
 
 #![forbid(unsafe_code)]
 
@@ -34,6 +39,7 @@ use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{self, AtFlags, Dir, FileType, Gid, Mode, OFlags, ResolveFlags, Stat};
 
 use crate::error::{Errno, Error, Result};
+use crate::mount::mount_key;
 
 /// Default directory-depth limit (fd-exhaustion guard; one fd per level).
 pub const DEFAULT_MAX_DEPTH: usize = 512;
@@ -167,7 +173,7 @@ pub fn apply_fs_group(root: impl AsFd, opts: &FsGroupOptions) -> Result<FsGroupR
         Mode::empty(),
     )
     .map_err(Error::sys("openat(volume root)"))?;
-    let root_dev = root_stat.st_dev;
+    let root_mnt = mount_key(root_pin.as_fd()).map_err(Error::sys("mount ID (root)"))?;
 
     let mut stack: Vec<Dir> = vec![Dir::new(root_dir).map_err(Error::sys("fdopendir"))?];
     while let Some(top) = stack.last_mut() {
@@ -199,11 +205,14 @@ pub fn apply_fs_group(root: impl AsFd, opts: &FsGroupOptions) -> Result<FsGroupR
                 });
             }
         };
-        let stat = fs::fstat(&pinned).map_err(Error::sys("fstat"))?;
-        if stat.st_dev != root_dev {
+        // Defence in depth behind `RESOLVE_NO_XDEV`: the pinned inode must
+        // live on the root's mount (never compare `st_dev`, see module docs).
+        let child_mnt = mount_key(pinned.as_fd()).map_err(Error::sys("mount ID (child)"))?;
+        if child_mnt != root_mnt {
             report.skipped_mounts += 1;
             continue;
         }
+        let stat = fs::fstat(&pinned).map_err(Error::sys("fstat"))?;
         if is_dir(&stat) {
             // Re-open the *pinned* inode for reading; "." cannot be swapped.
             let dir_fd = fs::openat(

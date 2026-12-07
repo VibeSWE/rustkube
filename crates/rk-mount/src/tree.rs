@@ -9,6 +9,7 @@ use rustix::fs::{self, AtFlags, Dir, Mode, OFlags, ResolveFlags};
 
 use crate::error::{Errno, Error, Result};
 use crate::fsgroup::DEFAULT_MAX_DEPTH;
+use crate::mount::{MountKey, mount_key};
 
 /// Bounded number of directory re-scans when entries keep appearing while a
 /// directory is being emptied.
@@ -18,11 +19,13 @@ const MAX_RESCANS: u32 = 8;
 /// `openat2(O_DIRECTORY | O_NOFOLLOW, RESOLVE_BENEATH | RESOLVE_NO_XDEV |
 /// RESOLVE_NO_SYMLINKS)`. A mountpoint (any filesystem, including a
 /// same-filesystem bind mount) fails with `EXDEV`, a symlink with `ELOOP`.
-/// The opened fd must also share `dev` (defence in depth).
+/// The opened fd must also live on mount `mnt` (defence in depth; a mount
+/// ID, never `st_dev`, which differs per layer on `overlayfs` and is shared
+/// by same-filesystem bind mounts).
 fn open_dir_nofollow(
     parent: BorrowedFd<'_>,
     name: &[u8],
-    dev: Option<u64>,
+    mnt: Option<MountKey>,
 ) -> core::result::Result<Dir, Errno> {
     let mut attempts = 0_u32;
     let fd = loop {
@@ -37,10 +40,9 @@ fn open_dir_nofollow(
             other => break other?,
         }
     };
-    if let Some(dev) = dev {
-        #[allow(clippy::useless_conversion)]
-        let have = u64::from(fs::fstat(&fd)?.st_dev);
-        if have != dev {
+    if let Some(mnt) = mnt {
+        let have = mount_key(fd.as_fd())?;
+        if have != mnt {
             return Err(Errno::XDEV);
         }
     }
@@ -66,7 +68,7 @@ fn mount_boundary(errno: Errno) -> Error {
 /// A missing `name` is success.
 ///
 /// **Mount boundary:** `name` and every directory beneath it are opened with
-/// `RESOLVE_NO_XDEV` and must share `name`'s `st_dev`. Teardown therefore
+/// `RESOLVE_NO_XDEV` and must share `name`'s mount ID. Teardown therefore
 /// never descends into (and never empties) a nested mountpoint — another
 /// filesystem or a same-filesystem bind mount; it fails with `EBUSY`
 /// instead, leaving the mounted contents intact.
@@ -101,20 +103,16 @@ pub fn remove_tree_at(parent: impl AsFd, name: &str) -> Result<()> {
         }
         Err(errno) => return Err(mount_boundary(errno)),
     };
-    #[allow(clippy::useless_conversion)]
-    let dev = u64::from(
-        fs::fstat(root.fd().map_err(Error::sys("dirfd"))?)
-            .map_err(Error::sys("fstat"))?
-            .st_dev,
-    );
-    drain(parent, root, Some(name.as_bytes().to_vec()), dev)
+    let mnt = mount_key(root.fd().map_err(Error::sys("dirfd"))?)
+        .map_err(Error::sys("mount ID (root)"))?;
+    drain(parent, root, Some(name.as_bytes().to_vec()), mnt)
 }
 
 /// Empties the directory pinned by `dir` (any fd on it, `O_PATH`
 /// included) without removing `dir` itself: every entry is reached with
 /// `*at` syscalls relative to an already-open directory fd, symlinks are
 /// unlinked (never followed), sub-directories are opened with
-/// `O_NOFOLLOW | RESOLVE_NO_XDEV` and must share `dir`'s `st_dev`. Nothing
+/// `O_NOFOLLOW | RESOLVE_NO_XDEV` and must share `dir`'s mount ID. Nothing
 /// is ever resolved by path name from outside `dir`, so a rename or swap of
 /// `dir`'s name (or of any ancestor) cannot redirect the removal: exactly
 /// the pinned inode's contents are removed. Callers remove the then-empty
@@ -131,10 +129,9 @@ pub fn remove_dir_contents(dir: impl AsFd) -> Result<()> {
         Mode::empty(),
     )
     .map_err(Error::sys("openat(.)"))?;
-    #[allow(clippy::useless_conversion)]
-    let dev = u64::from(fs::fstat(&fd).map_err(Error::sys("fstat"))?.st_dev);
+    let mnt = mount_key(fd.as_fd()).map_err(Error::sys("mount ID (root)"))?;
     let root = Dir::new(fd).map_err(Error::sys("opendir"))?;
-    drain(dir.as_fd(), root, None, dev)
+    drain(dir.as_fd(), root, None, mnt)
 }
 
 fn has_entries(dir: &mut Dir) -> Result<bool> {
@@ -151,10 +148,15 @@ fn has_entries(dir: &mut Dir) -> Result<bool> {
     Ok(false)
 }
 
-/// Removes everything beneath `root` (an open directory on device `dev`)
+/// Removes everything beneath `root` (an open directory on mount `mnt`)
 /// and then `root` itself as `root_name` in `parent` — or, for `None`,
 /// leaves the (verified empty) `root` in place.
-fn drain(parent: BorrowedFd<'_>, root: Dir, root_name: Option<Vec<u8>>, dev: u64) -> Result<()> {
+fn drain(
+    parent: BorrowedFd<'_>,
+    root: Dir,
+    root_name: Option<Vec<u8>>,
+    mnt: MountKey,
+) -> Result<()> {
     // Each frame: (open directory, its name in the parent frame — `None`
     // for a pinned root that is kept —, rescans).
     let mut stack: Vec<(Dir, Option<Vec<u8>>, u32)> = vec![(root, root_name, 0)];
@@ -171,7 +173,7 @@ fn drain(parent: BorrowedFd<'_>, root: Dir, root_name: Option<Vec<u8>>, dev: u64
                 match fs::unlinkat(dir_fd, child.as_slice(), AtFlags::empty()) {
                     Ok(()) | Err(Errno::NOENT) => {}
                     Err(Errno::ISDIR | Errno::PERM) => {
-                        let sub = match open_dir_nofollow(dir_fd, &child, Some(dev)) {
+                        let sub = match open_dir_nofollow(dir_fd, &child, Some(mnt)) {
                             Ok(sub) => sub,
                             Err(Errno::NOENT) => continue,
                             Err(Errno::LOOP | Errno::NOTDIR) => {

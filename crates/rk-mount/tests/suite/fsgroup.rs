@@ -403,3 +403,151 @@ fn remove_tree_never_empties_nested_bind_mount() {
     assert!(!t.join("vol").exists());
     assert_eq!(std::fs::read(t.join("precious/sub/data")).unwrap(), b"keep");
 }
+
+/// Detaches an ad-hoc test mount (overlayfs has no `rk_mount` wrapper).
+struct DetachOnDrop(std::path::PathBuf);
+
+impl Drop for DetachOnDrop {
+    #[allow(clippy::print_stderr)]
+    fn drop(&mut self) {
+        // Best-effort teardown; a failed detach only leaks a test mount.
+        let flags = rk_mount::rustix::mount::UnmountFlags::DETACH;
+        if let Err(errno) = rk_mount::rustix::mount::unmount(&self.0, flags) {
+            eprintln!("detach {}: {errno}", self.0.display());
+        }
+    }
+}
+
+/// Regression (Colab `ci-tier1` red: `visited: 3, skipped_mounts: 8`): on a
+/// non-`samefs` overlayfs (`xino=off`) every non-directory reports its
+/// layer's `st_dev`, not the overlay's, although it lives on the overlay
+/// mount. The walker keys mounts by mount ID, so overlay files are walked
+/// and chowned — while a same-filesystem bind mount *of the same overlay*
+/// (equal `st_dev` on directories, distinct mount ID) is still skipped and
+/// never chowned or descended into.
+#[test]
+#[allow(clippy::print_stderr, clippy::cognitive_complexity)]
+fn overlayfs_walk_keys_mounts_by_mount_id_not_st_dev() {
+    if !privileged("overlayfs_walk_keys_mounts_by_mount_id_not_st_dev") {
+        return;
+    }
+    let t = TempDir::new("fsgroup-ovl");
+    for d in ["lower", "upper", "ovl"] {
+        std::fs::create_dir(t.join(d)).unwrap();
+    }
+    // Lower and upper on two distinct tmpfs: overlay is not `samefs`.
+    let layer = rk_mount::TmpfsOptions {
+        size_bytes: Some(1 << 20),
+        mode: 0o755,
+        noswap: rk_mount::NoSwap::Disabled,
+        ..rk_mount::TmpfsOptions::default()
+    };
+    let lower = rk_mount::mount_tmpfs(t.open("lower"), &layer).unwrap();
+    let _lower_guard = DetachOnDrop(t.join("lower"));
+    let upper = rk_mount::mount_tmpfs(t.open("upper"), &layer).unwrap();
+    let _upper_guard = DetachOnDrop(t.join("upper"));
+    std::fs::create_dir_all(t.join("lower/vol")).unwrap();
+    std::fs::write(t.join("lower/vol/seed.txt"), b"lower").unwrap();
+    std::fs::set_permissions(
+        t.join("lower/vol/seed.txt"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::create_dir(t.join("upper/data")).unwrap();
+    std::fs::create_dir(t.join("upper/work")).unwrap();
+    let data = format!(
+        "lowerdir={},upperdir={},workdir={},xino=off",
+        t.join("lower").display(),
+        t.join("upper/data").display(),
+        t.join("upper/work").display()
+    );
+    let data = std::ffi::CString::new(data).expect("overlayfs mount options");
+    if let Err(errno) = rk_mount::rustix::mount::mount(
+        "overlay",
+        t.join("ovl"),
+        "overlay",
+        rk_mount::rustix::mount::MountFlags::empty(),
+        Some(data.as_c_str()),
+    ) {
+        assert!(
+            std::env::var_os("RK_REQUIRE_OVERLAYFS").is_none(),
+            "RK_REQUIRE_OVERLAYFS is set but overlayfs mount failed: {errno}"
+        );
+        eprintln!("SKIP overlayfs regression: overlay mount failed: {errno}");
+        return;
+    }
+    let ovl_guard = DetachOnDrop(t.join("ovl"));
+
+    // Populate through the overlay (upper-layer files) next to the lower one.
+    std::fs::create_dir_all(t.join("ovl/vol/sub")).unwrap();
+    std::fs::create_dir_all(t.join("ovl/outside")).unwrap();
+    std::fs::create_dir(t.join("ovl/vol/bindmnt")).unwrap();
+    for (p, m) in [
+        ("ovl/vol/a.txt", 0o600),
+        ("ovl/vol/sub/b.txt", 0o644),
+        ("ovl/outside/secret", 0o600),
+    ] {
+        std::fs::write(t.join(p), p.as_bytes()).unwrap();
+        std::fs::set_permissions(t.join(p), std::fs::Permissions::from_mode(m)).unwrap();
+    }
+    // Preconditions: this really is the overlayfs `st_dev` split, and the
+    // bind source shares the volume's `st_dev` (`st_dev` cannot see it).
+    let vol_dev = lmeta(&t.join("ovl/vol")).dev();
+    for p in ["ovl/vol/a.txt", "ovl/vol/sub/b.txt", "ovl/vol/seed.txt"] {
+        assert_ne!(
+            lmeta(&t.join(p)).dev(),
+            vol_dev,
+            "{p}: no overlay st_dev split"
+        );
+    }
+    assert_eq!(lmeta(&t.join("ovl/outside")).dev(), vol_dev);
+    let bind = rk_mount::clone_tree(t.open("ovl/outside"), false)
+        .unwrap()
+        .attach(t.open("ovl/vol/bindmnt"), &rk_mount::MountAttrs::hardened())
+        .unwrap();
+    assert_eq!(lmeta(&t.join("ovl/vol/bindmnt")).dev(), vol_dev);
+
+    let report = apply_fs_group(t.open("ovl/vol"), &FsGroupOptions::new(GID)).unwrap();
+    // vol, a.txt, sub, sub/b.txt, seed.txt (lower) = 5; bindmnt skipped.
+    assert_eq!(report.skipped_mounts, 1, "{report:?}");
+    assert_eq!(report.visited, 5, "{report:?}");
+    assert_eq!(report.chowned, 5, "{report:?}");
+    for (p, m) in [
+        ("ovl/vol/a.txt", 0o660),
+        ("ovl/vol/sub/b.txt", 0o664),
+        ("ovl/vol/seed.txt", 0o660),
+    ] {
+        assert_eq!(lmeta(&t.join(p)).gid(), GID, "{p}");
+        assert_eq!(mode(&t.join(p)), m, "{p}");
+    }
+    for p in ["ovl/vol", "ovl/vol/sub"] {
+        assert_eq!(lmeta(&t.join(p)).gid(), GID, "{p}");
+        assert_eq!(mode(&t.join(p)) & 0o2000, 0o2000, "{p}: setgid on dirs");
+    }
+    // The same-overlay bind mount was neither chowned nor descended into.
+    for p in [
+        "ovl/outside",
+        "ovl/outside/secret",
+        "ovl/vol/bindmnt/secret",
+    ] {
+        assert_eq!(lmeta(&t.join(p)).gid(), 0, "{p}: bind mount was walked");
+    }
+    assert_eq!(mode(&t.join("ovl/outside/secret")), 0o600);
+    // The lower layer itself is never modified (copy-up only).
+    assert_eq!(lmeta(&t.join("lower/vol/seed.txt")).gid(), 0);
+    assert_eq!(mode(&t.join("lower/vol/seed.txt")), 0o600);
+
+    // Teardown on overlayfs also keys by mount ID: it walks overlay files
+    // but refuses the nested same-overlay bind mount.
+    let err = remove_tree_at(t.open("ovl"), "vol").unwrap_err();
+    assert_eq!(err.errno(), Some(rk_mount::Errno::BUSY), "{err}");
+    assert!(t.join("ovl/outside/secret").exists(), "bind source emptied");
+    bind.unmount().unwrap();
+    remove_tree_at(t.open("ovl"), "vol").unwrap();
+    assert!(!t.join("ovl/vol").exists());
+    assert!(t.join("ovl/outside/secret").exists());
+    remove_dir_contents(t.open("ovl/outside")).unwrap();
+    assert!(!t.join("ovl/outside/secret").exists());
+    drop(ovl_guard);
+    drop((lower, upper));
+}

@@ -196,6 +196,58 @@ pub fn mount_id(fd: impl AsFd) -> Result<u64> {
     Ok(stx.stx_mnt_id)
 }
 
+/// `STATX_MNT_ID_UNIQUE` (Linux >= 6.8; not yet named by `rustix` 1.1).
+const STATX_MNT_ID_UNIQUE: StatxFlags = StatxFlags::from_bits_retain(0x4000);
+
+/// Identity of the mount (`struct vfsmount`) an fd lives on, tagged with the
+/// ID namespace it came from so IDs from different sources never compare
+/// equal by accident.
+///
+/// This — not `st_dev` — is the walkers' mount-boundary key: `st_dev` is a
+/// per-inode *filesystem* attribute that both under- and over-reports mount
+/// boundaries. A same-filesystem bind mount keeps the parent's `st_dev`,
+/// while on `overlayfs` (non-`samefs`, `xino=off`) every non-directory
+/// reports the `st_dev` of its upper/lower layer instead of the overlay's,
+/// although it lives on the very same mount as its directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MountKey {
+    /// `statx(STATX_MNT_ID_UNIQUE)`: never reused (Linux >= 6.8).
+    Unique(u64),
+    /// `statx(STATX_MNT_ID)` / `/proc/self/fdinfo` `mnt_id:` (one numbering,
+    /// the `/proc/self/mountinfo` ID). Reusable after unmount, which cannot
+    /// happen to a mount the walker holds a pinned fd on.
+    Reusable(u64),
+}
+
+/// [`MountKey`] of the mount the pinned `fd` lives on: `statx(AT_EMPTY_PATH,
+/// STATX_MNT_ID_UNIQUE | STATX_MNT_ID)`, else the `mnt_id:` of
+/// `/proc/self/fdinfo/<fd>` (Linux >= 3.15). Neither ever re-looks-up a
+/// path. Fails closed with `ENOSYS` when no mount identity is available —
+/// callers never fall back to `st_dev`.
+pub(crate) fn mount_key(fd: BorrowedFd<'_>) -> core::result::Result<MountKey, Errno> {
+    match fs::statx(
+        fd,
+        "",
+        AtFlags::EMPTY_PATH,
+        StatxFlags::MNT_ID | STATX_MNT_ID_UNIQUE,
+    ) {
+        Ok(stx) => {
+            let mask = StatxFlags::from_bits_retain(stx.stx_mask);
+            if mask.contains(STATX_MNT_ID_UNIQUE) {
+                return Ok(MountKey::Unique(stx.stx_mnt_id));
+            }
+            if mask.contains(StatxFlags::MNT_ID) {
+                return Ok(MountKey::Reusable(stx.stx_mnt_id));
+            }
+        }
+        Err(Errno::NOSYS) => {}
+        Err(errno) => return Err(errno),
+    }
+    fdinfo_mount_id(fd)
+        .map(MountKey::Reusable)
+        .ok_or(Errno::NOSYS)
+}
+
 /// `true` if the inode pinned by `child` (opened relative to `parent`, so
 /// path lookup already stepped onto anything mounted there) is the root of a
 /// mount that is distinct from `parent`'s mount — i.e. `child` is an
@@ -793,6 +845,23 @@ mod tests {
             ))
             .unwrap()
         );
+    }
+
+    /// `mount_key` agrees with `mount_id` / fdinfo and is identical for a
+    /// directory and a non-directory pinned on the same mount.
+    #[test]
+    fn mount_key_matches_mount_id_and_is_per_mount() {
+        let open = |p: &str| fs::open(p, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap();
+        let root = open("/proc/self");
+        let file = open("/proc/self/status");
+        let key = mount_key(root.as_fd()).unwrap();
+        assert_eq!(mount_key(file.as_fd()).unwrap(), key);
+        match key {
+            MountKey::Reusable(id) => assert_eq!(fdinfo_mount_id(root.as_fd()), Some(id)),
+            MountKey::Unique(_) => assert!(mount_id(&root).is_ok()),
+        }
+        // A different mount (procfs vs `/`) never shares a key.
+        assert_ne!(mount_key(open("/").as_fd()).unwrap(), key);
     }
 
     #[test]
