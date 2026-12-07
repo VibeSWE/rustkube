@@ -125,6 +125,47 @@ pub fn local_driver_config_for(config: &crate::ServerConfig, csi_root: &Path) ->
     )
 }
 
+/// Read-only startup preflight run before PKI, store, runtime, or kubelet
+/// initialization: fails closed when `<data-dir>/csi-local/state` still holds
+/// a recorded writable publication or stage for an adopted
+/// `rancher.io/local-path` volume whose local-path root is no longer enabled
+/// (e.g. upgrading from a wave5 node that adopted K3s storage with a consumer
+/// still live).
+///
+/// Mutates nothing: no unmount, no delete, no record rewrite. A missing
+/// `csi-local` or `state` directory (fresh node) passes.
+///
+/// # Errors
+/// [`crate::ServerError`] (`Config`) naming every blocking volume id, its
+/// source path, and every recorded publication/stage target with drain
+/// instructions, or reporting an unreadable/symlinked state directory.
+pub fn check_startup_csi_preflight(config: &crate::ServerConfig) -> Result<(), crate::ServerError> {
+    if config.disable_agent {
+        return Ok(());
+    }
+    let kubelet_root = config.data_dir.join("kubelet");
+    let root = csi_root(&kubelet_root);
+    let driver_cfg = local_driver_config_for(config, &root);
+    let enabled_roots: &[PathBuf] = if config.local_csi {
+        &driver_cfg.local_path_roots
+    } else {
+        &[]
+    };
+    rk_csi_local::recovery::check_storage_root_adopted_publications(
+        &driver_cfg.storage_root,
+        driver_cfg.storage_base.as_deref(),
+        enabled_roots,
+    )
+    .map_err(|e| {
+        crate::log::error(
+            "csi-local",
+            "startup_preflight_blocked",
+            format!("error={}", crate::log::quote_value(e.message())),
+        );
+        crate::ServerError::new(crate::ErrorKind::Config, e.message().to_owned())
+    })
+}
+
 /// Internal builder and test seam for [`local_driver_config_for`], allowing an
 /// injected stand-in K3s storage root without ever touching
 /// `/var/lib/rancher/k3s/storage`.

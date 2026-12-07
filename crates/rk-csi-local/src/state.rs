@@ -658,6 +658,111 @@ pub fn read_publications(state_dir: &Path) -> Result<Vec<PublicationRecord>, Sta
     serde_json::from_slice(&b).map_err(|e| error::internal("decode publications", e))
 }
 
+/// Reads every `<state_dir>/volumes/*.json` record without creating, unlinking,
+/// or modifying anything on disk (used by read-only upgrade preflights).
+///
+/// A missing `volumes/` directory (fresh node) returns an empty list. Symlinks
+/// and unreadable or corrupt `.json` files fail closed.
+///
+/// # Errors
+/// I/O, symlink, or JSON decode failures.
+pub fn read_volumes(state_dir: &Path) -> Result<Vec<VolumeRecord>, Status> {
+    let volumes_path = state_dir.join("volumes");
+    let dir_fd = match rfs::open(
+        &volumes_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT)
+            if std::fs::symlink_metadata(&volumes_path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(Errno::LOOP) => {
+            return Err(error::internal(
+                "read volumes",
+                format!(
+                    "{} is a symlink; refusing to follow it",
+                    volumes_path.display()
+                ),
+            ));
+        }
+        Err(e) => return Err(error::io("read volumes", &e.into())),
+    };
+    let scan_fd = rfs::openat(
+        dir_fd.as_fd(),
+        c".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        error::io(
+            &format!("read state dir {}", volumes_path.display()),
+            &e.into(),
+        )
+    })?;
+    let mut dir = rfs::Dir::new(scan_fd).map_err(|e| {
+        error::io(
+            &format!("read state dir {}", volumes_path.display()),
+            &e.into(),
+        )
+    })?;
+    let mut names = Vec::new();
+    while let Some(entry) = dir.read() {
+        let e = entry.map_err(|e| {
+            error::io(
+                &format!("list state dir {}", volumes_path.display()),
+                &e.into(),
+            )
+        })?;
+        let raw = e.file_name();
+        if raw == c"." || raw == c".." {
+            continue;
+        }
+        let name = raw.to_string_lossy();
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        names.push(name.into_owned());
+    }
+    names.sort();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let path = volumes_path.join(&name);
+        let fd = match rfs::openat(
+            dir_fd.as_fd(),
+            name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::LOOP) => {
+                return Err(error::internal(
+                    "read volume record",
+                    format!("{} is a symlink; refusing to follow it", path.display()),
+                ));
+            }
+            Err(e) => {
+                return Err(error::io(
+                    &format!("read volume record {}", path.display()),
+                    &e.into(),
+                ));
+            }
+        };
+        let mut b = Vec::new();
+        std::fs::File::from(fd)
+            .read_to_end(&mut b)
+            .map_err(|e| error::io(&format!("read volume record {}", path.display()), &e))?;
+        let mut rec: VolumeRecord = serde_json::from_slice(&b)
+            .map_err(|e| error::internal(&format!("decode volume record {}", path.display()), e))?;
+        rec.normalize_loaded();
+        out.push(rec);
+    }
+    Ok(out)
+}
+
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 impl StateStore {

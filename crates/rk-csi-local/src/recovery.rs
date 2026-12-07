@@ -13,14 +13,14 @@ use std::path::{Component, Path, PathBuf};
 
 use rk_csi_node::{Code, Status};
 
-use crate::confine::{overlaps, validate_id};
+use crate::confine::{ConfinedRoot, open_dir_no_follow, overlaps, real_path_unhooked, validate_id};
 use crate::driver::{
     Expect, Inner, RecoveryReport, delete_snapshot_data, delete_volume_data, scan_local_path,
 };
 use crate::publish::TargetMountState;
 use crate::state::{
     ClaimedIdentity, ConflictRecord, Origin, Phase, PublicationKind, SnapshotRecord, VolumeRecord,
-    read_publications, valid_staging_name,
+    read_publications, read_volumes, valid_staging_name,
 };
 
 /// Pre-upgrade gate (Astra R14 P1), run by [`crate::LocalDriver::open`]
@@ -72,6 +72,179 @@ pub fn check_upgrade_ready(state_dir: &Path) -> Result<(), Status> {
             legacy.join(", ")
         ),
     ))
+}
+
+/// One adopted (`Origin::LocalPath`) volume whose recorded local-path root is
+/// no longer enabled in the current configuration and that still has at least
+/// one recorded writable publication or stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptedPublicationOutsideRoot {
+    /// Volume id (`VolumeRecord::id`).
+    pub volume_id: String,
+    /// Recorded adopted source directory (`VolumeRecord::path`).
+    pub source_path: PathBuf,
+    /// Recorded local-path root (`Origin::LocalPath::root`) that is no longer
+    /// enabled.
+    pub local_path_root: PathBuf,
+    /// Recorded writable publication and/or stage entries `(kind, target)`.
+    pub targets: Vec<(PublicationKind, PathBuf)>,
+}
+
+const fn publication_kind_rank(kind: PublicationKind) -> u8 {
+    match kind {
+        PublicationKind::Stage => 0,
+        PublicationKind::Publish => 1,
+    }
+}
+
+/// Strictly read-only preflight check: inspects `state_dir`
+/// (`<storage_root>/state`) for adopted (`Origin::LocalPath`) volume records
+/// whose recorded local-path root is not in `enabled_roots` and that still
+/// have at least one recorded writable publication (`!readonly`) or stage
+/// (`PublicationKind::Stage`).
+///
+/// Mutates nothing: no unmount, no delete, no record rewrite. A missing
+/// `state_dir`, `volumes/`, or `publications.json` returns an empty list.
+/// Shared by startup preflight and the D-7b offline preflight.
+///
+/// # Errors
+/// Unreadable, symlinked, or corrupt `publications.json` or volume records
+/// (fail closed).
+pub fn adopted_publications_outside_enabled_roots(
+    state_dir: &Path,
+    enabled_roots: &[PathBuf],
+) -> Result<Vec<AdoptedPublicationOutsideRoot>, Status> {
+    let pubs = read_publications(state_dir)?;
+    if pubs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let vols = read_volumes(state_dir)?;
+    let mut enabled_set: BTreeSet<PathBuf> = BTreeSet::new();
+    for r in enabled_roots {
+        enabled_set.insert(r.clone());
+        if let Ok(confined) = ConfinedRoot::open_no_follow(r, None, false) {
+            enabled_set.insert(confined.path().to_path_buf());
+        }
+    }
+    let mut by_vol: BTreeMap<String, Vec<(PublicationKind, PathBuf)>> = BTreeMap::new();
+    for p in pubs {
+        if !p.readonly || p.kind == PublicationKind::Stage {
+            by_vol
+                .entry(p.volume_id)
+                .or_default()
+                .push((p.kind, p.target));
+        }
+    }
+    let mut out = Vec::new();
+    for rec in vols {
+        let Origin::LocalPath { ref root, .. } = rec.origin else {
+            continue;
+        };
+        let root_enabled = enabled_set.contains(root)
+            || ConfinedRoot::open_no_follow(root, None, false)
+                .is_ok_and(|c| enabled_set.contains(c.path()));
+        if root_enabled {
+            continue;
+        }
+        let Some(mut targets) = by_vol.remove(&rec.id) else {
+            continue;
+        };
+        targets.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| publication_kind_rank(a.0).cmp(&publication_kind_rank(b.0)))
+        });
+        out.push(AdoptedPublicationOutsideRoot {
+            volume_id: rec.id,
+            source_path: rec.path,
+            local_path_root: root.clone(),
+            targets,
+        });
+    }
+    out.sort_by(|a, b| a.volume_id.cmp(&b.volume_id));
+    Ok(out)
+}
+
+/// Fails closed with an actionable `FAILED_PRECONDITION` error if
+/// [`adopted_publications_outside_enabled_roots`] finds any adopted volume
+/// whose local-path root is no longer enabled and that still has a recorded
+/// writable publication or stage.
+///
+/// Mutates nothing: no unmount, no delete, no record rewrite.
+///
+/// # Errors
+/// `FAILED_PRECONDITION` naming each volume id, its source path, and every
+/// recorded publication/stage target with remediation steps; or I/O/decode
+/// errors from [`adopted_publications_outside_enabled_roots`].
+pub fn check_no_adopted_publications_outside_enabled_roots(
+    state_dir: &Path,
+    enabled_roots: &[PathBuf],
+) -> Result<(), Status> {
+    let active = adopted_publications_outside_enabled_roots(state_dir, enabled_roots)?;
+    if active.is_empty() {
+        return Ok(());
+    }
+    let summary: Vec<String> = active
+        .iter()
+        .map(|entry| {
+            let targets: Vec<String> = entry
+                .targets
+                .iter()
+                .map(|(k, t)| {
+                    let kind = match k {
+                        PublicationKind::Stage => "stage",
+                        PublicationKind::Publish => "publish",
+                    };
+                    format!("{kind} {}", t.display())
+                })
+                .collect();
+            format!(
+                "volume {} (source={}, disabled_root={}, targets=[{}])",
+                entry.volume_id,
+                entry.source_path.display(),
+                entry.local_path_root.display(),
+                targets.join(", "),
+            )
+        })
+        .collect();
+    Err(crate::error::status(
+        Code::FailedPrecondition,
+        format!(
+            "startup blocked: {} adopted local-path volume(s) whose root is no longer enabled \
+             still have recorded writable publication(s) or stage(s): {}; \
+             drain and unpublish those consumers (with the previous binary, or by deleting the \
+             pods) and then restart",
+            active.len(),
+            summary.join("; "),
+        ),
+    ))
+}
+
+/// Read-only storage-root wrapper around
+/// [`check_no_adopted_publications_outside_enabled_roots`]: opens
+/// `<storage_root>/state` without following symlinks or creating directories
+/// (a missing `storage_root` or `state` directory passes cleanly as a fresh
+/// node) and checks for adopted publications whose root is no longer enabled.
+///
+/// # Errors
+/// Symlink / confinement errors on `storage_root` / `state`, or any error from
+/// [`check_no_adopted_publications_outside_enabled_roots`].
+pub fn check_storage_root_adopted_publications(
+    storage_root: &Path,
+    storage_base: Option<&Path>,
+    enabled_roots: &[PathBuf],
+) -> Result<(), Status> {
+    let existing_root = match ConfinedRoot::open_no_follow(storage_root, storage_base, false) {
+        Ok(r) => r,
+        Err(e) if e.code() == Code::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let state_fd = match open_dir_no_follow(existing_root.fd(), "state") {
+        Ok(fd) => fd,
+        Err(e) if e.code() == Code::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let state_path = real_path_unhooked(state_fd.as_fd())?;
+    check_no_adopted_publications_outside_enabled_roots(&state_path, enabled_roots)
 }
 
 /// Recovery entry point (called once by `LocalDriver::open`).
