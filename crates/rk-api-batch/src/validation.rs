@@ -2337,6 +2337,7 @@ mod tests {
     /// `TestValidateCronJob` / `TestValidateCronJobScheduleTZ` /
     /// `TestValidateCronJobSpec` rows.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn validate_cron_job_rules() {
         assert_eq!(
             msgs(&validate_cron_job(&valid_cron_job())),

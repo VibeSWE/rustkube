@@ -6188,6 +6188,7 @@ mod tests {
 
     /// `mountinfo` optional fields and the per-mode peer-group proofs.
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn peer_tags_are_parsed_and_proven_per_propagation_mode() {
         use rk_mount::MountPropagation as P;
         let info = "21 1 0:20 / / rw,relatime shared:1 - ext4 /dev/vda rw\n\
@@ -6272,6 +6273,7 @@ mod tests {
     /// no bind is ever attached beneath the `Bidirectional` one (directly or
     /// through a symlink): it would land in the host source tree.
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn volume_bind_propagation_modes_follow_the_source_peer_group() {
         use rk_mount::MountPropagation as P;
         struct Detach(PathBuf, bool);
