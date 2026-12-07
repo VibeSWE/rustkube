@@ -41,7 +41,7 @@
 //! the encoded body is capped at [`MAX_SUMMARY_BYTES`]. A reading that cannot
 //! be taken is omitted, never guessed.
 
-use core::fmt::Write as _;
+use core::fmt::Write;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read as _};
@@ -516,7 +516,7 @@ impl Summary {
 
 /// `secs` (Unix) as RFC 3339 UTC seconds, `2006-01-02T15:04:05Z` (how
 /// `metav1.Time` marshals).
-pub fn write_rfc3339(out: &mut String, secs: i64) {
+pub fn write_rfc3339(out: &mut impl Write, secs: i64) {
     let days = secs.div_euclid(86_400);
     let sod = secs.rem_euclid(86_400);
     // Howard Hinnant's `civil_from_days`.
@@ -538,9 +538,48 @@ pub fn write_rfc3339(out: &mut String, secs: i64) {
     );
 }
 
-fn write_json_str(out: &mut String, s: &str) {
+/// The encoder's output buffer with a hard byte ceiling enforced on EVERY
+/// append: an append that would take the buffer past `max` is dropped and
+/// the overflow remembered, so the buffer never grows past `max` (however
+/// large a single pod or string is) and the encoder stops at the next check.
+struct Capped {
+    buf: String,
+    max: usize,
+    over: bool,
+}
+
+impl Capped {
+    fn push_str(&mut self, s: &str) {
+        if self.over || self.buf.len().saturating_add(s.len()) > self.max {
+            self.over = true;
+            return;
+        }
+        self.buf.push_str(s);
+    }
+
+    fn push(&mut self, c: char) {
+        let mut tmp = [0u8; 4];
+        self.push_str(c.encode_utf8(&mut tmp));
+    }
+}
+
+impl Write for Capped {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.push_str(s);
+        if self.over {
+            Err(core::fmt::Error)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn write_json_str(out: &mut Capped, s: &str) {
     out.push('"');
     for c in s.chars() {
+        if out.over {
+            return;
+        }
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -562,17 +601,17 @@ fn write_json_str(out: &mut String, s: &str) {
 
 /// A JSON object being written: keys in call order, commas managed.
 struct Obj<'a> {
-    out: &'a mut String,
+    out: &'a mut Capped,
     first: bool,
 }
 
 impl<'a> Obj<'a> {
-    fn open(out: &'a mut String) -> Self {
+    fn open(out: &'a mut Capped) -> Self {
         out.push('{');
         Self { out, first: true }
     }
 
-    fn key(&mut self, k: &str) -> &mut String {
+    fn key(&mut self, k: &str) -> &mut Capped {
         if !self.first {
             self.out.push(',');
         }
@@ -678,7 +717,7 @@ fn encode_network(o: &mut Obj<'_>, net: Option<&NetworkStats>) {
     j.close();
 }
 
-fn encode_container(out: &mut String, c: &ContainerStats, opts: SummaryOptions) {
+fn encode_container(out: &mut Capped, c: &ContainerStats, opts: SummaryOptions) {
     let mut j = Obj::open(out);
     j.string("name", &c.name);
     j.time("startTime", c.start_time);
@@ -691,7 +730,7 @@ fn encode_container(out: &mut String, c: &ContainerStats, opts: SummaryOptions) 
     j.close();
 }
 
-fn encode_pod(out: &mut String, p: &PodStats, opts: SummaryOptions) {
+fn encode_pod(out: &mut Capped, p: &PodStats, opts: SummaryOptions) {
     let mut j = Obj::open(out);
     {
         let mut r = Obj::open(j.key("podRef"));
@@ -740,7 +779,7 @@ fn encode_pod(out: &mut String, p: &PodStats, opts: SummaryOptions) {
     j.close();
 }
 
-fn encode_node(out: &mut String, n: &NodeStats, opts: SummaryOptions) {
+fn encode_node(out: &mut Capped, n: &NodeStats, opts: SummaryOptions) {
     let mut j = Obj::open(out);
     j.string("nodeName", &n.node_name);
     j.time("startTime", n.start_time);
@@ -778,9 +817,9 @@ pub fn encode_summary(
     encode_summary_within(summary, opts, out, MAX_SUMMARY_BYTES)
 }
 
-/// [`encode_summary`] with an explicit byte ceiling, enforced while encoding
-/// (after the node and after every pod, so the buffer never grows more than
-/// one pod past `max_bytes` before the encoder stops).
+/// [`encode_summary`] with an explicit byte ceiling, enforced on every
+/// append (escaped strings included): the buffer never grows past
+/// `max_bytes`, and encoding stops at the first pod that does not fit.
 ///
 /// # Errors
 /// [`SummaryError::TooLarge`] (`out` cleared) past `max_bytes`.
@@ -791,32 +830,38 @@ pub fn encode_summary_within(
     max_bytes: usize,
 ) -> Result<(), SummaryError> {
     out.clear();
-    let over = |out: &mut String| {
-        if out.len() > max_bytes {
-            out.clear();
-            out.shrink_to(MAX_SMALL_FILE_BYTES);
-            Err(SummaryError::TooLarge)
-        } else {
-            Ok(())
-        }
+    let mut sink = Capped {
+        buf: core::mem::take(out),
+        max: max_bytes,
+        over: false,
     };
-    {
-        let mut j = Obj::open(out);
-        encode_node(j.key("node"), &summary.node, opts);
-        let pods = j.key("pods");
-        over(pods)?;
-        pods.push('[');
-        for (i, p) in summary.pods.iter().enumerate() {
-            if i > 0 {
-                pods.push(',');
-            }
-            encode_pod(pods, p, opts);
-            over(pods)?;
-        }
-        pods.push(']');
-        j.close();
+    encode_into(&mut sink, summary, opts);
+    if sink.over {
+        sink.buf.clear();
+        sink.buf.shrink_to(MAX_SMALL_FILE_BYTES);
+        *out = sink.buf;
+        return Err(SummaryError::TooLarge);
     }
-    over(out)
+    *out = sink.buf;
+    Ok(())
+}
+
+fn encode_into(sink: &mut Capped, summary: &Summary, opts: SummaryOptions) {
+    let mut j = Obj::open(sink);
+    encode_node(j.key("node"), &summary.node, opts);
+    let pods = j.key("pods");
+    pods.push('[');
+    for (i, p) in summary.pods.iter().enumerate() {
+        if pods.over {
+            return;
+        }
+        if i > 0 {
+            pods.push(',');
+        }
+        encode_pod(pods, p, opts);
+    }
+    pods.push(']');
+    j.close();
 }
 
 // -----------------------------------------------------------------------------
@@ -863,7 +908,7 @@ fn invalid(msg: &'static str) -> io::Error {
 
 /// All of `reader` as UTF-8, refusing more than `max` bytes (`InvalidData`)
 /// instead of buffering an unbounded file.
-fn read_capped(reader: impl Read, max: usize) -> io::Result<String> {
+fn read_capped(reader: impl io::Read, max: usize) -> io::Result<String> {
     let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
     let mut buf = Vec::new();
     reader.take(limit).read_to_end(&mut buf)?;
@@ -1459,22 +1504,28 @@ pub struct SummaryPod {
 
 #[derive(Debug, Clone, Copy)]
 struct RatePoint {
+    /// Rate baseline: the reading `usageNanoCores` is measured from.
     at: Instant,
     cum_ns: u64,
     rate: Option<u64>,
+    /// Last observation (any scrape that saw this key), kept apart from the
+    /// baseline: inside the [`MIN_RATE_WINDOW`] the baseline stays put while
+    /// `seen` advances, so an older overlapping scrape can tell the key was
+    /// observed after it.
+    seen: Instant,
 }
 
 /// `(new point, usageNanoCores)` for a cumulative reading `cum_ns` at `now`
-/// given the previous point. A reading no newer than the previous point (an
-/// overlapping scrape that read before the one already recorded) never moves
-/// the point: it neither resets the window nor regresses the rate.
+/// given the previous point. A reading no newer than the last observation
+/// (an overlapping scrape that read before the one already recorded) never
+/// moves the point: it neither resets the window nor regresses the rate.
 fn nano_cores(prev: Option<RatePoint>, cum_ns: u64, now: Instant) -> (RatePoint, Option<u64>) {
     match prev {
-        Some(p) if now <= p.at => (p, p.rate),
+        Some(p) if now <= p.seen => (p, p.rate),
         Some(p) if cum_ns >= p.cum_ns => {
             let dt = now.saturating_duration_since(p.at);
             if dt < MIN_RATE_WINDOW {
-                return (p, p.rate);
+                return (RatePoint { seen: now, ..p }, p.rate);
             }
             let rate = u128::from(cum_ns - p.cum_ns) * 1_000_000_000 / dt.as_nanos().max(1);
             let rate = u64::try_from(rate).unwrap_or(u64::MAX);
@@ -1483,6 +1534,7 @@ fn nano_cores(prev: Option<RatePoint>, cum_ns: u64, now: Instant) -> (RatePoint,
                     at: now,
                     cum_ns,
                     rate: Some(rate),
+                    seen: now,
                 },
                 Some(rate),
             )
@@ -1492,6 +1544,7 @@ fn nano_cores(prev: Option<RatePoint>, cum_ns: u64, now: Instant) -> (RatePoint,
                 at: now,
                 cum_ns,
                 rate: None,
+                seen: now,
             },
             None,
         ),
@@ -1712,7 +1765,8 @@ impl SummaryCollector {
         }
 
         // 2. Rates (brief lock). Keys not seen this round are dropped unless
-        //    a newer overlapping scrape recorded them.
+        //    a newer overlapping scrape observed them (`seen`, not the rate
+        //    baseline, which stays put inside the window).
         let mut rate_of: BTreeMap<String, Option<u64>> = BTreeMap::new();
         {
             let mut guard = self.rates.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1738,7 +1792,7 @@ impl SummaryCollector {
                     );
                 }
             }
-            next.extend(prev.into_iter().filter(|(_, p)| p.at > mono));
+            next.extend(prev.into_iter().filter(|(_, p)| p.seen > mono));
             *guard = next;
         }
         let cpu = |key: &str, raw: &Raw| {
@@ -1863,7 +1917,11 @@ impl SummaryCollector {
         };
         let mut names: Vec<String> = Vec::new();
         let mut complete = true;
-        for entry in listing {
+        for (scanned, entry) in listing.enumerate() {
+            // Every DEADLINE_CHECK_EVERY raw entries, filtered ones included.
+            if scanned % DEADLINE_CHECK_EVERY == DEADLINE_CHECK_EVERY - 1 {
+                ctx.check()?;
+            }
             let Ok(entry) = entry else {
                 complete = false;
                 break;
@@ -1894,13 +1952,26 @@ impl SummaryCollector {
         let mut out = Vec::with_capacity(names.len());
         for name in names {
             ctx.check()?;
+            // The directory opened must be the one listed and examined
+            // (`fstatat(AT_SYMLINK_NOFOLLOW)`), exactly like the walk.
+            let Ok(listed) = rustix::fs::statat(&vols, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            else {
+                continue;
+            };
+            if FileType::from_raw_mode(listed.st_mode) != FileType::Directory {
+                continue;
+            }
             let Some(dir) = open_beneath(vols.as_fd(), &[name.as_str()]) else {
                 continue;
             };
-            let Some(fs) = fstatvfs_stats(dir.as_fd(), now) else {
+            let Ok(opened) = rustix::fs::fstat(&dir).map(|s| dev_ino(&s)) else {
                 continue;
             };
-            let Ok(own_dev) = rustix::fs::fstat(&dir).map(|s| dev_ino(&s).0) else {
+            if opened != dev_ino(&listed) {
+                continue;
+            }
+            let own_dev = opened.0;
+            let Some(fs) = fstatvfs_stats(dir.as_fd(), now) else {
                 continue;
             };
             let (used, inodes_used) = if own_dev == parent_dev {
@@ -2256,7 +2327,12 @@ mod tests {
         assert_eq!(r0, None, "no rate on a first reading");
         // 0.5 s later: below the window, no rate yet and the point is kept.
         let (p1, r1) = nano_cores(Some(p0), 1_100_000_000, t0 + Duration::from_millis(500));
-        assert_eq!((r1, p1.cum_ns), (None, 1_000_000_000));
+        assert_eq!((r1, p1.cum_ns, p1.at), (None, 1_000_000_000, t0));
+        assert_eq!(
+            p1.seen,
+            t0 + Duration::from_millis(500),
+            "observation advances"
+        );
         // 2 s after t0, 0.5 core-seconds more: 250 millicores.
         let (p2, r2) = nano_cores(Some(p1), 1_500_000_000, t0 + Duration::from_secs(2));
         assert_eq!(r2, Some(250_000_000));
@@ -2312,6 +2388,94 @@ mod tests {
             4,
             "node + pod + 2 containers"
         );
+    }
+
+    /// The volume listing checks the deadline while it scans, even when every
+    /// entry is filtered out (no name ever reaches the per-volume loop).
+    #[test]
+    fn volume_listing_checks_the_deadline_while_filtering() {
+        let td = tempfile::tempdir().unwrap();
+        let vols = td.path().join("u1/volumes");
+        for i in 0..(DEADLINE_CHECK_EVERY * 2) {
+            write(&vols, &format!("not-a-dir-{i}"), "x");
+        }
+        let roots = Roots {
+            proc: None,
+            logs: None,
+            pods: open_trusted_root(td.path()),
+            node_fs: None,
+            image_fs: None,
+        };
+        let pod = SummaryPod {
+            namespace: "ns".into(),
+            name: "p".into(),
+            uid: "u1".into(),
+            start_time: None,
+            cgroup_rel_path: None,
+            containers: Vec::new(),
+        };
+        let mut eph = Ephemeral {
+            bytes: Some(0),
+            inodes: Some(0),
+        };
+        assert_eq!(
+            SummaryCollector::pod_volumes(&pod, &roots, 0, &ctx(), &mut eph).unwrap(),
+            Vec::new()
+        );
+        let expired = CollectCtx::new(SummaryOptions::default(), Instant::now());
+        assert_eq!(
+            SummaryCollector::pod_volumes(&pod, &roots, 0, &expired, &mut eph),
+            Err(SummaryError::DeadlineExceeded)
+        );
+    }
+
+    /// Inside the rate window the baseline stays put but the observation
+    /// advances: an older overlapping scrape (started before that
+    /// observation) must not prune the keys, so the baseline survives.
+    #[test]
+    fn older_scrape_keeps_keys_observed_inside_the_window() {
+        let fx = fixture();
+        let c = SummaryCollector::new(fx.paths.clone());
+        let t0 = Instant::now();
+        let _ = c
+            .collect_at("n1", &fx.pods, &ctx(), 1_800_000_000, t0)
+            .unwrap();
+        let _ = c
+            .collect_at(
+                "n1",
+                &fx.pods,
+                &ctx(),
+                1_800_000_000,
+                t0 + Duration::from_millis(500),
+            )
+            .unwrap();
+        let _ = c
+            .collect_at(
+                "n1",
+                &[],
+                &ctx(),
+                1_800_000_000,
+                t0 + Duration::from_millis(300),
+            )
+            .unwrap();
+        assert_eq!(c.rates.lock().unwrap().len(), 4, "pod history kept");
+        // +0.4 core-seconds over the 2 s since the t0 baseline: 200 millicores.
+        write(
+            &fx.paths.cgroup_root.join("rk/pod-u1/ctr-a"),
+            "cpu.stat",
+            "usage_usec 2400000\n",
+        );
+        let s = c
+            .collect_at(
+                "n1",
+                &fx.pods,
+                &ctx(),
+                1_800_000_002,
+                t0 + Duration::from_secs(2),
+            )
+            .unwrap();
+        let a = s.pods.first().unwrap().containers.first().unwrap();
+        assert_eq!(a.cpu.unwrap().usage_nano_cores, Some(200_000_000));
     }
 
     #[test]
@@ -2843,6 +3007,48 @@ mod tests {
             "stops right after the node"
         );
         assert!(MAX_SUMMARY_BYTES >= 16 * 1024 * 1024);
+    }
+
+    /// One oversized pod (a huge escaped name) never grows the buffer past
+    /// the ceiling: the cap holds on every append, inside the string escaper
+    /// too.
+    #[test]
+    fn encoder_ceiling_holds_inside_a_single_pod() {
+        let huge = PodStats {
+            pod_ref: PodReference {
+                name: "<".repeat(200_000),
+                namespace: "ns".into(),
+                uid: "u".into(),
+            },
+            ..PodStats::default()
+        };
+        let mut sink = Capped {
+            buf: String::new(),
+            max: 4_096,
+            over: false,
+        };
+        encode_pod(&mut sink, &huge, SummaryOptions::default());
+        assert!(sink.over);
+        assert!(sink.buf.len() <= 4_096, "{}", sink.buf.len());
+        sink.push_str("more");
+        assert!(sink.buf.len() <= 4_096, "nothing appended once over");
+
+        let s = Summary {
+            node: NodeStats {
+                node_name: "n".into(),
+                ..NodeStats::default()
+            },
+            pods: vec![huge],
+        };
+        let mut out = String::new();
+        assert_eq!(
+            encode_summary_within(&s, SummaryOptions::default(), &mut out, 100_000),
+            Err(SummaryError::TooLarge)
+        );
+        assert!(out.is_empty());
+        // 200 000 `<` escape to 1.2 MB: fits the real ceiling.
+        encode_summary(&s, SummaryOptions::default(), &mut out).unwrap();
+        assert!(out.len() > 1_200_000);
     }
 
     #[test]

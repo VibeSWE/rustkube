@@ -615,69 +615,76 @@ pub struct SummaryLayout {
 /// its running containers ([`UsageMode::Cgroup`]: `rustkube-rt`'s
 /// `pod-<uid>/ctr-<id>` leaves, the pod total from `pod-<uid>`;
 /// [`UsageMode::Fake`]: the synthetic request usage). Pure data: log and
-/// volume directories are found by the collector, fd-confined.
-#[must_use]
+/// volume directories are found by the collector, fd-confined. The cgroup
+/// leaf resolution touches cgroupfs per container, so `ctx`'s request
+/// deadline is checked for every pod and every container.
+///
+/// # Errors
+/// [`SummaryError::DeadlineExceeded`].
 pub fn summary_pods(
     pods: &[Pod],
     node: &str,
     mode: &UsageMode,
     layout: &SummaryLayout,
     now_ms: u64,
-) -> Vec<SummaryPod> {
-    pods.iter()
+    ctx: &CollectCtx,
+) -> Result<Vec<SummaryPod>, SummaryError> {
+    let mut out = Vec::new();
+    let local = pods
+        .iter()
         .filter(|p| p.spec.node_name == node && !p.metadata.uid.is_empty())
-        .filter(|p| !matches!(p.status.phase.as_str(), "Succeeded" | "Failed"))
-        .map(|p| {
-            let (ns, name, uid) = (&p.metadata.namespace, &p.metadata.name, &p.metadata.uid);
-            let rt_uid = PodUid::new(uid);
-            let parent = match mode {
-                UsageMode::Cgroup { pod_parent } => Some(pod_parent.as_path()),
-                UsageMode::Fake => None,
-            };
-            let pod_cgroup_rel = parent
-                .zip(rt_uid.as_ref())
-                .and_then(|(parent, u)| pod_cgroup(parent, u).ok())
-                .map(|d| rel_to(&layout.cgroup_root, &d));
-            let containers = running_containers(p)
-                .into_iter()
-                .map(|c| {
-                    let usage = match mode {
-                        UsageMode::Fake => {
-                            let (cpu_ns, memory_bytes) = fake_usage(&c, now_ms);
-                            ContainerUsage::Synthetic {
-                                cpu_ns: u64::try_from(cpu_ns).unwrap_or(u64::MAX),
-                                memory_bytes,
-                            }
-                        }
-                        UsageMode::Cgroup { pod_parent } => rt_uid
-                            .as_ref()
-                            .zip(ContainerId::new(&c.runtime_id))
-                            .and_then(|(u, id)| resolve_existing_leaf(pod_parent, u, &id).ok())
-                            .map_or(ContainerUsage::Unknown, |leaf| {
-                                ContainerUsage::Cgroup(rel_to(&layout.cgroup_root, &leaf))
-                            }),
-                    };
-                    SummaryContainer {
-                        start_time: Some(c.started_unix_s).filter(|s| *s > 0),
-                        name: c.name,
-                        usage,
+        .filter(|p| !matches!(p.status.phase.as_str(), "Succeeded" | "Failed"));
+    for p in local {
+        ctx.check()?;
+        let (ns, name, uid) = (&p.metadata.namespace, &p.metadata.name, &p.metadata.uid);
+        let rt_uid = PodUid::new(uid);
+        let parent = match mode {
+            UsageMode::Cgroup { pod_parent } => Some(pod_parent.as_path()),
+            UsageMode::Fake => None,
+        };
+        let pod_cgroup_rel = parent
+            .zip(rt_uid.as_ref())
+            .and_then(|(parent, u)| pod_cgroup(parent, u).ok())
+            .map(|d| rel_to(&layout.cgroup_root, &d));
+        let mut containers = Vec::new();
+        for c in running_containers(p) {
+            ctx.check()?;
+            let usage = match mode {
+                UsageMode::Fake => {
+                    let (cpu_ns, memory_bytes) = fake_usage(&c, now_ms);
+                    ContainerUsage::Synthetic {
+                        cpu_ns: u64::try_from(cpu_ns).unwrap_or(u64::MAX),
+                        memory_bytes,
                     }
-                })
-                .collect();
-            SummaryPod {
-                namespace: ns.clone(),
-                name: name.clone(),
-                uid: uid.clone(),
-                start_time: p
-                    .status
-                    .start_time
+                }
+                UsageMode::Cgroup { pod_parent } => rt_uid
                     .as_ref()
-                    .map(rk_api_meta::Time::unix_seconds),
-                cgroup_rel_path: pod_cgroup_rel,
-                containers,
-            }
-        })
-        .collect()
+                    .zip(ContainerId::new(&c.runtime_id))
+                    .and_then(|(u, id)| resolve_existing_leaf(pod_parent, u, &id).ok())
+                    .map_or(ContainerUsage::Unknown, |leaf| {
+                        ContainerUsage::Cgroup(rel_to(&layout.cgroup_root, &leaf))
+                    }),
+            };
+            containers.push(SummaryContainer {
+                start_time: Some(c.started_unix_s).filter(|s| *s > 0),
+                name: c.name,
+                usage,
+            });
+        }
+        out.push(SummaryPod {
+            namespace: ns.clone(),
+            name: name.clone(),
+            uid: uid.clone(),
+            start_time: p
+                .status
+                .start_time
+                .as_ref()
+                .map(rk_api_meta::Time::unix_seconds),
+            cgroup_rel_path: pod_cgroup_rel,
+            containers,
+        });
+    }
+    Ok(out)
 }
 
 /// The kubelet endpoint's `/stats/summary` source: [`summary_pods`] over the
@@ -743,7 +750,8 @@ impl SummarySource for KubeletSummaryStats {
             &self.mode,
             &self.layout,
             unix_ms(),
-        );
+            ctx,
+        )?;
         self.collector.collect(node_name, &pods, ctx)
     }
 }
@@ -1213,5 +1221,32 @@ mod tests {
             .map(|c| c.usage.memory_bytes)
             .collect();
         assert_eq!(mem, vec![Some(60 << 20), Some(30 << 20)]);
+    }
+
+    /// The `/stats/summary` inventory honours the request deadline inside
+    /// its per-pod / per-container resolution loop.
+    #[test]
+    fn summary_pods_check_the_request_deadline() {
+        let layout = SummaryLayout {
+            cgroup_root: PathBuf::from("/nonexistent-cg"),
+            log_root: PathBuf::from("/nonexistent-logs"),
+            pods_dir: PathBuf::from("/nonexistent-pods"),
+        };
+        let pods = vec![snap_pod()];
+        let live = CollectCtx::new(
+            rk_kubelet_streaming::summary::SummaryOptions::default(),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        let inv = summary_pods(&pods, "n1", &UsageMode::Fake, &layout, 2_000_000, &live).unwrap();
+        assert_eq!(inv.len(), 1);
+        assert_eq!(inv.first().unwrap().containers.len(), 2);
+        let expired = CollectCtx::new(
+            rk_kubelet_streaming::summary::SummaryOptions::default(),
+            std::time::Instant::now(),
+        );
+        assert_eq!(
+            summary_pods(&pods, "n1", &UsageMode::Fake, &layout, 2_000_000, &expired),
+            Err(SummaryError::DeadlineExceeded)
+        );
     }
 }

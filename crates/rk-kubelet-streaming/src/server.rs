@@ -609,18 +609,24 @@ async fn handle_request(
         Route::Healthz => body::text(StatusCode::OK, "ok"),
         Route::MetricsResource => handle_metrics_resource(state).await,
         Route::StatsSummary => {
+            // ONE request deadline, fixed before anything else: the form body
+            // read, the permit wait and the collection all share it.
+            let deadline = tokio::time::Instant::now() + STATS_SUMMARY_TIMEOUT;
             // Upstream `Request.ParseForm()`: a form-encoded `POST` body is
             // merged with the query string.
             let form = if req.method() == http::Method::POST && is_form_urlencoded(req.headers()) {
-                match Box::pin(read_form_body(req.into_body())).await {
+                match Box::pin(read_form_body(req.into_body(), deadline)).await {
                     Ok(form) => Some(form),
-                    Err(reason) => return body::text(StatusCode::BAD_REQUEST, reason),
+                    Err(FormError::TimedOut) => return stats_summary_timed_out(),
+                    Err(FormError::Invalid(reason)) => {
+                        return body::text(StatusCode::BAD_REQUEST, reason);
+                    }
                 }
             } else {
                 None
             };
             let opts = SummaryOptions::from_query_and_form(&query, form.as_ref());
-            handle_stats_summary(state, opts).await
+            handle_stats_summary(state, opts, deadline).await
         }
         Route::ContainerLogs(mut target) => {
             if let Some(val) = req.headers().get("x-rustkube-pod-uid") {
@@ -695,9 +701,20 @@ fn is_form_urlencoded(headers: &http::HeaderMap) -> bool {
         })
 }
 
+/// Why a form-encoded `POST /stats/summary` body was not read.
+enum FormError {
+    /// The request deadline passed (`503`, like the collection).
+    TimedOut,
+    /// Unreadable, oversized or malformed (`400`).
+    Invalid(&'static str),
+}
+
 /// A form-encoded request body, at most [`MAX_STATS_SUMMARY_FORM_BYTES`] and
-/// read within [`STATS_SUMMARY_TIMEOUT`], parsed like a query string.
-async fn read_form_body(req_body: Incoming) -> Result<Query, &'static str> {
+/// read before the request's `deadline`, parsed like a query string.
+async fn read_form_body(
+    req_body: Incoming,
+    deadline: tokio::time::Instant,
+) -> Result<Query, FormError> {
     use http_body::Body as _;
     let read = async {
         let mut req_body = core::pin::pin!(req_body);
@@ -713,28 +730,36 @@ async fn read_form_body(req_body: Incoming) -> Result<Query, &'static str> {
         }
         Ok::<Vec<u8>, &'static str>(buf)
     };
-    let buf = tokio::time::timeout(STATS_SUMMARY_TIMEOUT, read)
+    let buf = tokio::time::timeout_at(deadline, read)
         .await
-        .map_err(|_elapsed| "request body read timed out\n")??;
-    let text = core::str::from_utf8(&buf).map_err(|_e| "request body is not UTF-8\n")?;
-    Query::parse(text).map_err(|_e| "malformed form body\n")
+        .map_err(|_elapsed| FormError::TimedOut)?
+        .map_err(FormError::Invalid)?;
+    let text = core::str::from_utf8(&buf)
+        .map_err(|_e| FormError::Invalid("request body is not UTF-8\n"))?;
+    Query::parse(text).map_err(|_e| FormError::Invalid("malformed form body\n"))
+}
+
+fn stats_summary_timed_out() -> Response<ResBody> {
+    body::text(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "stats summary collection timed out\n",
+    )
 }
 
 /// `/stats/summary`: one collection on a blocking thread, at most
-/// [`MAX_CONCURRENT_STATS_SUMMARY`] at once. The request deadline
-/// ([`STATS_SUMMARY_TIMEOUT`]) bounds the permit wait, travels into the
-/// collection ([`CollectCtx`]: checked between pods and inside walks, so a
+/// [`MAX_CONCURRENT_STATS_SUMMARY`] at once. The ONE request `deadline`
+/// ([`STATS_SUMMARY_TIMEOUT`] after the request was routed, already spent on
+/// any form body) bounds the permit wait, travels into the collection
+/// ([`CollectCtx`]: checked between pods, containers and inside walks, so a
 /// timed-out collection stops and releases its permit instead of running on)
 /// and bounds the answer: `503` past it, `500` when the body would exceed
 /// [`summary::MAX_SUMMARY_BYTES`].
-async fn handle_stats_summary(state: Arc<SharedState>, opts: SummaryOptions) -> Response<ResBody> {
-    let unavailable = || {
-        body::text(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "stats summary collection timed out\n",
-        )
-    };
-    let deadline = tokio::time::Instant::now() + STATS_SUMMARY_TIMEOUT;
+async fn handle_stats_summary(
+    state: Arc<SharedState>,
+    opts: SummaryOptions,
+    deadline: tokio::time::Instant,
+) -> Response<ResBody> {
+    let unavailable = stats_summary_timed_out;
     let Ok(Ok(permit)) =
         tokio::time::timeout_at(deadline, Arc::clone(&state.summary_permits).acquire_owned()).await
     else {
