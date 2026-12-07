@@ -488,6 +488,85 @@ opt-level = 3
 [profile.release.package.rk-dns-wire]
 opt-level = 3
 
+# SCRATCH size probe B: cold control-loop/node crates at opt-level "z".
+[profile.release.package.rk-admission]
+opt-level = "z"
+
+[profile.release.package.rk-controller-manager]
+opt-level = "z"
+
+[profile.release.package.rk-controller-runtime]
+opt-level = "z"
+
+[profile.release.package.rk-kubelet]
+opt-level = "z"
+
+[profile.release.package.rk-kubelet-streaming]
+opt-level = "z"
+
+[profile.release.package.rk-scheduler]
+opt-level = "z"
+
+[profile.release.package.rk-cni]
+opt-level = "z"
+
+[profile.release.package.rk-csi-local]
+opt-level = "z"
+
+[profile.release.package.rk-csi-node]
+opt-level = "z"
+
+[profile.release.package.rk-mount]
+opt-level = "z"
+
+[profile.release.package.rk-projected]
+opt-level = "z"
+
+[profile.release.package.rk-volume-binding]
+opt-level = "z"
+
+[profile.release.package.rk-volume-manager]
+opt-level = "z"
+
+[profile.release.package.rk-crilog]
+opt-level = "z"
+
+[profile.release.package.rk-crypto-kms]
+opt-level = "z"
+
+[profile.release.package.rk-proxy]
+opt-level = "z"
+
+[profile.release.package.rk-proxy-nft]
+opt-level = "z"
+
+[profile.release.package.rk-proxy-ebpf]
+opt-level = "z"
+
+[profile.release.package.rk-proxy-model]
+opt-level = "z"
+
+[profile.release.package.rustkube-oci]
+opt-level = "z"
+
+[profile.release.package.rustkube-cri-client]
+opt-level = "z"
+
+[profile.release.package.rustkube-kubelet-rt]
+opt-level = "z"
+
+[profile.release.package.rustkube-rt]
+opt-level = "z"
+
+[profile.release.package.rustkube-anchor]
+opt-level = "z"
+
+[profile.release.package.rk-crd]
+opt-level = "z"
+
+[profile.release.package.rk-workqueue]
+opt-level = "z"
+
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).
 # Leave symbols intact during build so BOLT/objcopy can split debuginfo and strip post-link.
 [profile.release-pgo]
