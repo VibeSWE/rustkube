@@ -20,6 +20,27 @@ use tokio::sync::mpsc;
 
 use crate::error::{ErrorKind, Result, err};
 
+/// Network namespace mode recorded on host for a sandbox (survives kubelet
+/// restart and runtime death).
+///
+/// Mirrors upstream `PodSandboxConfig.Linux.SecurityContext.NamespaceOptions.Network`:
+/// teardown must never assume "pod network" when no record exists — a missing
+/// marker on a retry sweep (after sandbox removal) must NOT fall through to
+/// default-network CNI `DEL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxNetworkMode {
+    /// Explicitly recorded as `spec.hostNetwork: true`: never had a CNI
+    /// attachment; CNI `DEL` must be skipped.
+    Host,
+    /// Explicitly recorded as a pod-network sandbox (`spec.hostNetwork: false`),
+    /// or a legacy sandbox with a pinned network namespace: CNI `DEL` is
+    /// required on teardown.
+    Pod,
+    /// No on-host network-mode record exists (e.g. sandbox already removed on
+    /// an earlier sweep): teardown skips CNI `DEL` as a fail-safe default.
+    Unknown,
+}
+
 /// Sandbox creation request.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SandboxConfig {
@@ -1785,19 +1806,25 @@ pub trait PodRuntime: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<Vec<String>>>> + Send {
         core::future::ready(Ok(None))
     }
-    /// `true` when `pod_uid`'s sandbox runs in the **host** network
-    /// namespace (`spec.hostNetwork`), as recorded by its backend in on-host
-    /// state that survives a kubelet restart AND the runtime's death.
+    /// On-host network namespace mode of `pod_uid`'s sandbox, surviving a
+    /// kubelet restart AND the runtime's death.
     ///
-    /// Astra R1 BLOCKER #2: the orphan sweep and the owned-runtime shutdown
-    /// teardown (online or offline) have no Pod object to consult; they skip
-    /// CNI `DEL` for such a sandbox (upstream never calls CNI for a
-    /// hostNetwork pod — with no attachment record a `DEL` would run the
-    /// node's default plugin chain). `Ok(false)` when nothing records it:
-    /// the caller runs `DEL` as for any pod network. Never contacts the
-    /// runtime (the offline teardown uses it). Default: `Ok(false)`.
-    fn sandbox_host_network(&self, _pod_uid: &str) -> impl Future<Output = Result<bool>> + Send {
-        core::future::ready(Ok(false))
+    /// Mirrors upstream kubelet checkpointing `hostNetwork` in sandbox config
+    /// (Astra R1 BLOCKER #2 + post-merge P0 on `cbc51413`): the orphan sweep
+    /// and owned-runtime shutdown teardown (online or offline) have no Pod
+    /// object to consult. Returning [`SandboxNetworkMode::Host`] skips CNI
+    /// `DEL`; returning [`SandboxNetworkMode::Unknown`] (e.g. when the sandbox
+    /// and its marker were already removed on an earlier sweep before a
+    /// checkpoint release failed) **also** skips CNI `DEL` as a fail-safe
+    /// default so a missing marker is NEVER read as "pod network". Only
+    /// [`SandboxNetworkMode::Pod`] invokes CNI `DEL`. An unreadable on-host
+    /// marker returns `Err` (fail closed, retried). Never contacts the
+    /// runtime (the offline teardown uses it). Default: `Ok(SandboxNetworkMode::Unknown)`.
+    fn sandbox_network_mode(
+        &self,
+        _pod_uid: &str,
+    ) -> impl Future<Output = Result<SandboxNetworkMode>> + Send {
+        core::future::ready(Ok(SandboxNetworkMode::Unknown))
     }
     /// Takes the (single) lifecycle event receiver. `None` once taken or when
     /// the runtime has no event stream (the kubelet then relies on resyncs).

@@ -53,7 +53,7 @@ use crate::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, ImageAccess,
     ImageRef, ImageService, LeakedRootfsInventory, NetworkAttachment, PodIps, PodNetwork,
     PodRuntime, RegistryAuth, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo,
-    TeardownHold, VolumeHandle, fnv1a64, parse_attempt,
+    SandboxNetworkMode, TeardownHold, VolumeHandle, fnv1a64, parse_attempt,
 };
 use crate::volumes::{PodVolumes, VolumeKind, VolumeManager, VolumePlan};
 
@@ -3058,14 +3058,19 @@ impl PodRuntime for FakeRuntime {
         ready(Ok(()))
     }
 
-    /// The recorded `hostNetwork` flag of a held sandbox — on-host state,
-    /// so it answers while the runtime is unhealthy too.
-    fn sandbox_host_network(&self, pod_uid: &str) -> impl Future<Output = Result<bool>> + Send {
-        let host_network = lock(&self.inner.state)
-            .sandboxes
-            .get(pod_uid)
-            .is_some_and(|(cfg, ..)| cfg.host_network);
-        ready(Ok(host_network))
+    /// The recorded network mode of a held sandbox — on-host state, so it
+    /// answers while the runtime is unhealthy too. A missing (already removed)
+    /// sandbox reports [`SandboxNetworkMode::Unknown`], never `Pod`.
+    fn sandbox_network_mode(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<SandboxNetworkMode>> + Send {
+        let mode = match lock(&self.inner.state).sandboxes.get(pod_uid) {
+            Some((cfg, ..)) if cfg.host_network => SandboxNetworkMode::Host,
+            Some(_) => SandboxNetworkMode::Pod,
+            None => SandboxNetworkMode::Unknown,
+        };
+        ready(Ok(mode))
     }
 
     fn sandbox_ips(

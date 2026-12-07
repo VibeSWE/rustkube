@@ -73,6 +73,9 @@ pub struct KubeletStats {
     pub orphans_cleaned: u64,
     /// Node re-registrations after the Node object disappeared.
     pub node_reregistrations: u64,
+    /// API-less teardowns where CNI `DEL` was skipped because the sandbox
+    /// network mode was [`crate::runtime::SandboxNetworkMode::Unknown`].
+    pub unknown_network_mode_skips: u64,
 }
 
 /// The kubelet.
@@ -482,6 +485,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             sweep_lock: tokio::sync::Mutex::new(()),
             image_gc_gate: tokio::sync::RwLock::new(()),
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
+            unknown_network_mode_skips: std::sync::atomic::AtomicU64::new(0),
             deps,
             config,
             ctx,
@@ -566,7 +570,12 @@ impl<E: KubeletEnv> Kubelet<E> {
     /// Counters.
     #[must_use]
     pub fn stats(&self) -> KubeletStats {
-        *lock(&self.stats)
+        let mut s = *lock(&self.stats);
+        s.unknown_network_mode_skips = self
+            .shared
+            .unknown_network_mode_skips
+            .load(Ordering::Relaxed);
+        s
     }
 
     /// `true` when this kubelet instance's most recently committed `nodes/status`

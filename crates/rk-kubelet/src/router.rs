@@ -49,7 +49,7 @@ use tokio::sync::{mpsc, watch};
 use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
     ContainerConfig, ContainerInfo, ExecResult, LeakedRootfsInventory, PodRuntime, RuntimeEvent,
-    SandboxConfig, SandboxInfo, TeardownHold,
+    SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold,
 };
 
 /// Which backend owns a pod / container.
@@ -1382,15 +1382,18 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
-    fn sandbox_host_network(&self, pod_uid: &str) -> impl Future<Output = Result<bool>> + Send {
+    fn sandbox_network_mode(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<SandboxNetworkMode>> + Send {
         async move {
             // Offline-safe like `kill_pod_offline`: only the recorded owner,
             // else the default runtime's on-host state; never a probe.
             match self.pod_backend(pod_uid) {
                 Some(Backend::Alternate(i)) => {
-                    Box::pin(self.alt(i)?.sandbox_host_network(pod_uid)).await
+                    Box::pin(self.alt(i)?.sandbox_network_mode(pod_uid)).await
                 }
-                _ => Box::pin(self.default.sandbox_host_network(pod_uid)).await,
+                _ => Box::pin(self.default.sandbox_network_mode(pod_uid)).await,
             }
         }
     }
