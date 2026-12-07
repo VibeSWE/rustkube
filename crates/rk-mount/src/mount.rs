@@ -331,43 +331,18 @@ impl DetachedTree {
         self.recursive
     }
 
-    /// Sets recursive propagation on the still-detached clone, through its
-    /// `/proc/self/fd` magic link (`mount(NULL, "/proc/self/fd/N", NULL,
-    /// MS_REC | MS_PRIVATE|MS_SLAVE|MS_SHARED)`).
+    /// Attaches the detached clone on top of the mount point pinned by
+    /// `target` with `move_mount(tree, "", target, "",
+    /// MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH)`, then applies
+    /// `attrs` (per-mount flags and `attrs.propagation`) to the **attached**
+    /// mount.
     ///
-    /// `open_tree(OPEN_TREE_CLONE)` of a *shared* mount yields a clone that is
-    /// born a member of the source's peer group: once it is attached (and,
-    /// depending on the kernel version, even while it is detached) a mount
-    /// created beneath the source propagates into it. Applying
-    /// [`Propagation::RPrivate`] here (or [`Propagation::RSlave`]) severs (or
-    /// downgrades) that membership before [`Self::attach`] makes the clone
-    /// reachable from any path. Callers that keep a clone detached for a while
-    /// should call this right after [`clone_tree`].
-    ///
-    /// # Errors
-    /// [`Error::Sys`] (`EINVAL` on kernels that refuse propagation changes on
-    /// a mount outside the caller's mount namespace: callers must treat that
-    /// as fatal, never attach the clone anyway).
-    pub fn set_propagation(&self, propagation: Propagation) -> Result<()> {
-        mount::mount_change(proc_fd_path(self.fd.as_fd()), propagation.flags()).map_err(Error::sys(
-            "mount(MS_PRIVATE|MS_SLAVE|MS_SHARED) on detached tree",
-        ))
-    }
-
-    /// Applies `attrs.propagation` to the still-detached clone
-    /// ([`Self::set_propagation`]), attaches it on top of the mount point
-    /// pinned by `target` with `move_mount(tree, "", target, "",
-    /// MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH)`, then applies `attrs`
-    /// to the pinned mount.
-    ///
-    /// Propagation is set *before* `move_mount`: a clone of a shared host
-    /// mount has left the host's peer group (the default
-    /// [`Propagation::RPrivate`]) before it is reachable in the target mount
-    /// namespace, so neither it nor the copies `move_mount` propagates to the
-    /// peers of a shared `target` can receive host mounts. If that change
-    /// fails nothing is attached (fail closed). Propagation is applied once
-    /// more after `move_mount`, because attaching below a shared mount makes
-    /// the attached tree shared again.
+    /// Propagation is intentionally **never** changed while the clone is still
+    /// detached: a detached `OPEN_TREE_CLONE` tree lives in an anonymous mount
+    /// namespace, and Linux >= 6.16 rejects `mount(MS_PRIVATE|MS_SLAVE|MS_SHARED)`
+    /// on detached mounts with `EINVAL` (`fs/namespace.c` `do_change_type`).
+    /// Propagation is applied immediately after `move_mount` on the attached
+    /// mount (with rollback on failure).
     ///
     /// Flags already in effect on the source mount (`ro`, `noexec`, ...) are
     /// preserved; see [`AttachedMount::remount_bind`].
@@ -377,29 +352,106 @@ impl DetachedTree {
     /// [`Error::Sys`]. On attribute failure the mount is detached again; if
     /// that detach fails too, [`Error::RollbackFailed`] carries both errors.
     pub fn attach(self, target: impl AsFd, attrs: &MountAttrs) -> Result<AttachedMount> {
-        if self.recursive && attrs.read_only {
-            return Err(Error::Unsupported {
-                what: "recursive read-only bind requires mount_setattr(AT_RECURSIVE)",
-                errno: Errno::OPNOTSUPP,
-            });
-        }
-        self.set_propagation(attrs.propagation)?;
+        let mut ops = RealAttachOps {
+            fd: Some(self.fd),
+            target: target.as_fd(),
+            attached: None,
+        };
+        attach_with_ops(self.recursive, *attrs, &mut ops)?;
+        ops.attached.ok_or(Error::Sys {
+            op: "move_mount",
+            errno: Errno::INVAL,
+        })
+    }
+}
+
+/// Internal seam for [`DetachedTree::attach`] so unit tests can assert the
+/// exact kernel syscall ordering without needing `CAP_SYS_ADMIN`.
+trait AttachOps {
+    /// Propagation change on the still-detached `OPEN_TREE_CLONE` fd.
+    /// Linux >= 6.16 rejects this with `EINVAL`, so [`attach_with_ops`] must
+    /// never call it.
+    #[allow(dead_code)]
+    fn set_detached_propagation(&mut self, propagation: Propagation) -> Result<()>;
+    fn move_mount(&mut self) -> Result<()>;
+    fn remount_bind(&mut self, attrs: MountAttrs) -> Result<()>;
+    fn set_attached_propagation(&mut self, propagation: Propagation) -> Result<()>;
+    fn rollback(&mut self, cause: Error) -> Error;
+}
+
+fn attach_with_ops(recursive: bool, attrs: MountAttrs, ops: &mut impl AttachOps) -> Result<()> {
+    if recursive && attrs.read_only {
+        return Err(Error::Unsupported {
+            what: "recursive read-only bind requires mount_setattr(AT_RECURSIVE)",
+            errno: Errno::OPNOTSUPP,
+        });
+    }
+    ops.move_mount()?;
+    if let Err(e) = ops
+        .remount_bind(attrs)
+        .and_then(|()| ops.set_attached_propagation(attrs.propagation))
+    {
+        return Err(ops.rollback(e));
+    }
+    Ok(())
+}
+
+struct RealAttachOps<'a> {
+    fd: Option<OwnedFd>,
+    target: BorrowedFd<'a>,
+    attached: Option<AttachedMount>,
+}
+
+impl AttachOps for RealAttachOps<'_> {
+    fn set_detached_propagation(&mut self, _propagation: Propagation) -> Result<()> {
+        Err(Error::Sys {
+            op: "mount(MS_PRIVATE|MS_SLAVE|MS_SHARED) on detached tree",
+            errno: Errno::INVAL,
+        })
+    }
+
+    fn move_mount(&mut self) -> Result<()> {
+        let fd = self.fd.take().ok_or(Error::Sys {
+            op: "move_mount",
+            errno: Errno::BADF,
+        })?;
         mount::move_mount(
-            &self.fd,
+            &fd,
             "",
-            target,
+            self.target,
             "",
             MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
         )
         .map_err(map_mount_api_err("move_mount"))?;
-        let attached = AttachedMount { fd: self.fd };
-        if let Err(e) = attached
-            .remount_bind(attrs)
-            .and_then(|()| attached.set_propagation(attrs.propagation))
-        {
-            return Err(rollback(attached, e));
+        self.attached = Some(AttachedMount { fd });
+        Ok(())
+    }
+
+    fn remount_bind(&mut self, attrs: MountAttrs) -> Result<()> {
+        let Some(attached) = self.attached.as_ref() else {
+            return Err(Error::Sys {
+                op: "mount(MS_REMOUNT|MS_BIND)",
+                errno: Errno::BADF,
+            });
+        };
+        attached.remount_bind(&attrs)
+    }
+
+    fn set_attached_propagation(&mut self, propagation: Propagation) -> Result<()> {
+        let Some(attached) = self.attached.as_ref() else {
+            return Err(Error::Sys {
+                op: "mount(MS_PRIVATE|MS_SLAVE|MS_SHARED)",
+                errno: Errno::BADF,
+            });
+        };
+        attached.set_propagation(propagation)
+    }
+
+    fn rollback(&mut self, cause: Error) -> Error {
+        match self.attached.take() {
+            Some(attached) => rollback(attached, cause),
+            None => cause,
         }
-        Ok(attached)
     }
 }
 
@@ -810,5 +862,142 @@ mod tests {
         assert!(
             !mount_flags_from_statvfs(StatVfsMountFlags::empty()).contains(MountFlags::NOSYMFOLLOW)
         );
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum MockAttachOp {
+        DetachedPropagation(Propagation),
+        MoveMount,
+        RemountBind,
+        AttachedPropagation(Propagation),
+        Rollback,
+    }
+
+    struct MockAttachOps {
+        log: Vec<MockAttachOp>,
+        fail_attached_prop: bool,
+        fail_rollback: bool,
+    }
+
+    impl AttachOps for MockAttachOps {
+        fn set_detached_propagation(&mut self, propagation: Propagation) -> Result<()> {
+            self.log
+                .push(MockAttachOp::DetachedPropagation(propagation));
+            // Linux >= 6.16 `do_change_type` rejects detached mounts with EINVAL.
+            Err(Error::Sys {
+                op: "mount(MS_PRIVATE|MS_SLAVE|MS_SHARED) on detached tree",
+                errno: Errno::INVAL,
+            })
+        }
+
+        fn move_mount(&mut self) -> Result<()> {
+            self.log.push(MockAttachOp::MoveMount);
+            Ok(())
+        }
+
+        fn remount_bind(&mut self, _attrs: MountAttrs) -> Result<()> {
+            self.log.push(MockAttachOp::RemountBind);
+            Ok(())
+        }
+
+        fn set_attached_propagation(&mut self, propagation: Propagation) -> Result<()> {
+            self.log
+                .push(MockAttachOp::AttachedPropagation(propagation));
+            if self.fail_attached_prop {
+                Err(Error::Sys {
+                    op: "mount(MS_PRIVATE|MS_SLAVE|MS_SHARED)",
+                    errno: Errno::PERM,
+                })
+            } else {
+                Ok(())
+            }
+        }
+
+        fn rollback(&mut self, cause: Error) -> Error {
+            self.log.push(MockAttachOp::Rollback);
+            if self.fail_rollback {
+                Error::RollbackFailed {
+                    cause: Box::new(cause),
+                    rollback: Box::new(Error::Sys {
+                        op: "umount2(MNT_DETACH)",
+                        errno: Errno::BUSY,
+                    }),
+                }
+            } else {
+                cause
+            }
+        }
+    }
+
+    /// Astra R3 Blocker #1 (Linux >= 6.16): `DetachedTree::attach` must never
+    /// issue a propagation change on a detached (`OPEN_TREE_CLONE`) fd; the
+    /// kernel rejects `mount(MS_PRIVATE|MS_SLAVE|MS_SHARED)` on anonymous
+    /// mount namespaces with `EINVAL`. Propagation is set strictly after
+    /// `move_mount`, with rollback on failure.
+    #[test]
+    fn attach_never_changes_propagation_on_detached_fd() {
+        for prop in [
+            Propagation::RPrivate,
+            Propagation::RSlave,
+            Propagation::RShared,
+        ] {
+            for recursive in [false, true] {
+                let mut ops = MockAttachOps {
+                    log: Vec::new(),
+                    fail_attached_prop: false,
+                    fail_rollback: false,
+                };
+                let attrs = MountAttrs::hardened().with_propagation(prop);
+                attach_with_ops(recursive, attrs, &mut ops)
+                    .expect("attach must succeed on Linux >= 6.16 without detached propagation");
+                assert_eq!(
+                    ops.log,
+                    vec![
+                        MockAttachOp::MoveMount,
+                        MockAttachOp::RemountBind,
+                        MockAttachOp::AttachedPropagation(prop),
+                    ],
+                    "recursive={recursive} prop={prop:?}"
+                );
+            }
+        }
+
+        // Recursive read-only is refused before any syscall.
+        let mut ro_ops = MockAttachOps {
+            log: Vec::new(),
+            fail_attached_prop: false,
+            fail_rollback: false,
+        };
+        let err =
+            attach_with_ops(true, MountAttrs::hardened().read_only(true), &mut ro_ops).unwrap_err();
+        assert!(matches!(err, Error::Unsupported { .. }), "{err}");
+        assert!(ro_ops.log.is_empty());
+
+        // Failure in post-attach propagation rolls back cleanly.
+        let mut rb_ops = MockAttachOps {
+            log: Vec::new(),
+            fail_attached_prop: true,
+            fail_rollback: false,
+        };
+        let err = attach_with_ops(false, MountAttrs::hardened(), &mut rb_ops).unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::PERM));
+        assert_eq!(
+            rb_ops.log,
+            vec![
+                MockAttachOp::MoveMount,
+                MockAttachOp::RemountBind,
+                MockAttachOp::AttachedPropagation(Propagation::RPrivate),
+                MockAttachOp::Rollback,
+            ]
+        );
+
+        // Rollback failure surfaces Error::RollbackFailed.
+        let mut rb_fail = MockAttachOps {
+            log: Vec::new(),
+            fail_attached_prop: true,
+            fail_rollback: true,
+        };
+        let err = attach_with_ops(false, MountAttrs::hardened(), &mut rb_fail).unwrap_err();
+        assert!(matches!(err, Error::RollbackFailed { .. }), "{err}");
     }
 }

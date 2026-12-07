@@ -3386,48 +3386,63 @@ mod tests {
         ));
     }
 
-    /// R2 Blocker #4: a `type: File` hostPath accessed through an in-root
+    /// R2/R3 Blocker #4: a `type: File` hostPath accessed through an in-root
     /// directory symlink MUST be detected by `needs_staging` (resolved path),
-    /// staged under `volume_root`, validated by `rustkube-rt`, and opened
-    /// cleanly by the launcher so the file reaches the container.
+    /// staged under `volume_root` without detached propagation changes
+    /// (Linux >= 6.16 rejects `MS_PRIVATE` on detached clones with `EINVAL`),
+    /// validated by `rustkube-rt`, opened cleanly by the launcher, and
+    /// attached into the container rootfs so the file reaches the container.
+    /// Fails (never skips) under `RK_REQUIRE_USERNS=1`.
     #[test]
     fn host_path_file_through_in_root_symlink_is_staged_and_reaches_container() {
         const INNER: &str = "RK_KUBELET_RT_SYMLINK_FILE_INNER";
         const NAME: &str =
             "tests::host_path_file_through_in_root_symlink_is_staged_and_reaches_container";
-        if std::env::var_os(INNER).is_some() || rustix::process::geteuid().is_root() {
+        if std::env::var_os(INNER).is_some() {
             symlink_file_hostpath_inner(true);
             return;
         }
-        if let Some(status) = try_reexec_in_userns(NAME, INNER) {
-            assert!(status, "userns inner run of {NAME} failed");
+        if let Some(status) = try_reexec_in_mnt_ns(NAME, INNER) {
+            assert!(status, "mount-ns inner run of {NAME} failed");
             return;
         }
         let require = std::env::var_os("RK_REQUIRE_USERNS").is_some()
             || std::env::var_os("RK_REQUIRE_PRIVILEGED").is_some();
         assert!(
             !require,
-            "RK_REQUIRE_USERNS/RK_REQUIRE_PRIVILEGED is set but neither root nor `unshare -Urm` is permitted"
+            "RK_REQUIRE_USERNS/RK_REQUIRE_PRIVILEGED is set but neither `unshare -m` (as root) nor `unshare -Urm` is permitted"
         );
         // Even unprivileged without userns, prove the decision logic and
         // confirm unprivileged staging fails ONLY with EPERM.
         symlink_file_hostpath_inner(false);
     }
 
-    fn try_reexec_in_userns(test_name: &str, inner_env: &str) -> Option<bool> {
+    fn try_reexec_in_mnt_ns(test_name: &str, inner_env: &str) -> Option<bool> {
         use std::process::{Command, Stdio};
-        let ok = Command::new("unshare")
+        let flag = if rustix::process::geteuid().is_root()
+            && Command::new("unshare")
+                .args(["-m", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            "-m"
+        } else if Command::new("unshare")
             .args(["-Urm", "true"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
+            .is_ok_and(|s| s.success())
+        {
+            "-Urm"
+        } else {
             return None;
-        }
+        };
         let out = Command::new("unshare")
-            .args(["-Urm", "--"])
+            .args([flag, "--"])
             .arg(std::env::current_exe().expect("current_exe"))
             .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
             .env(inner_env, "1")
@@ -3446,11 +3461,46 @@ mod tests {
         Some(true)
     }
 
+    fn attach_and_verify_staged_file(base: &Path, opened: &std::os::fd::OwnedFd) {
+        use rk_mount::rustix::fs::{Mode, OFlags};
+        let ctr_file = base.join("ctr-rootfs/etc/app.conf");
+        std::fs::create_dir_all(ctr_file.parent().expect("etc dir")).expect("mkdir etc");
+        std::fs::write(&ctr_file, b"").expect("create target file");
+        let target_fd = rk_mount::rustix::fs::open(
+            &ctr_file,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("pin target file");
+        let attached = rk_mount::clone_tree(opened, true)
+            .expect("clone staged file tree")
+            .attach(&target_fd, &rk_mount::MountAttrs::hardened())
+            .expect("attach staged file into container rootfs");
+        assert_eq!(
+            std::fs::read(&ctr_file).expect("read mounted container file"),
+            b"from-symlinked-file\n"
+        );
+        attached.unmount().expect("unmount container file");
+    }
+
     fn symlink_file_hostpath_inner(capable: bool) {
+        use rk_mount::rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
         let base = std::env::temp_dir().join(format!(
             "rk-kubelet-rt-symlink-file-hp-{}",
             std::process::id()
         ));
+        std::fs::create_dir_all(&base).expect("mkdir base");
+        let mut mounted_base = false;
+        if capable {
+            rk_mount::rustix::mount::mount("tmpfs", &base, "tmpfs", MountFlags::empty(), None)
+                .expect("mount isolated tmpfs");
+            mounted_base = true;
+            rk_mount::rustix::mount::mount_change(
+                &base,
+                MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+            )
+            .expect("make tmpfs private");
+        }
         let vroot = base.join("kubelet/pods");
         let pod = PodUid::new("pod-sym").expect("pod uid");
         let id = cid("ctr-sym").expect("ctr id");
@@ -3489,7 +3539,6 @@ mod tests {
         );
 
         let pin = rustkube_rt::launch::PinnedVolumeRoot::pin(&vroot).expect("pin vroot");
-        // Without staging, the launcher rejects the in-root symlink path (ELOOP).
         let unstaged = mount_spec(&m).expect("unstaged spec");
         let unstaged_lm = rustkube_rt::launch::LaunchMount {
             source_root: PathBuf::from(&unstaged.source_root),
@@ -3523,6 +3572,7 @@ mod tests {
                 };
                 let opened = rustkube_rt::launch::open_mount_source(&pin, &lm)
                     .expect("launcher opens staged file hostPath cleanly");
+                attach_and_verify_staged_file(&base, &opened);
                 drop(opened);
                 assert_eq!(
                     std::fs::read(&staged.source_root).expect("read staged file"),
@@ -3533,6 +3583,10 @@ mod tests {
             Err(e) => {
                 check_stage_err_allowed(&e, capable, capable).unwrap_or_else(|why| panic!("{why}"));
             }
+        }
+        if mounted_base {
+            rk_mount::rustix::mount::unmount(&base, UnmountFlags::DETACH)
+                .expect("unmount isolated tmpfs");
         }
         std::fs::remove_dir_all(&base).ok();
     }
@@ -3689,8 +3743,8 @@ mod tests {
             b3_all_types_inner();
             return;
         }
-        if let Some(status) = try_reexec_in_userns(NAME, INNER) {
-            assert!(status, "userns inner run of {NAME} failed");
+        if let Some(status) = try_reexec_in_mnt_ns(NAME, INNER) {
+            assert!(status, "mount-ns inner run of {NAME} failed");
             return;
         }
         let require = std::env::var_os("RK_REQUIRE_USERNS").is_some()
