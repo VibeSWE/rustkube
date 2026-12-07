@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 
 use rk_api_core::{HostPathVolumeSource, PersistentVolume};
 use rk_csi_local::local_path::{
-    CTX_ORIGIN, CTX_PATH, LOCAL_PATH_PROVISIONER, PARAM_PVC_NAME, PARAM_PVC_NAMESPACE,
-    PROVISIONED_BY_ANNOTATION, migrate_pv,
+    CTX_ORIGIN, CTX_OWNERSHIP_HANDOFF, CTX_PATH, LOCAL_PATH_PROVISIONER,
+    OWNERSHIP_HANDOFF_ANNOTATION, PARAM_PVC_NAME, PARAM_PVC_NAMESPACE, PROVISIONED_BY_ANNOTATION,
+    migrate_pv,
 };
 use rk_csi_local::proto::{CreateSnapshotRequest, DeleteVolumeRequest};
 use rk_csi_local::{AdoptedDeletePolicy, CloneMethod, DRIVER_NAME, InodeId, LocalDriver, Origin};
@@ -51,6 +52,7 @@ pub(crate) fn local_path_pv(name: &str, path: &str, node: &str) -> PersistentVol
     pv
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[test]
 fn migrated_local_path_pv_is_published_in_place_without_copy() {
     let tmp = tempfile::tempdir().unwrap();
@@ -60,7 +62,28 @@ fn migrated_local_path_pv_is_published_in_place_without_copy() {
     let before = fingerprint(&dir);
     let dir_id = ino(&dir);
 
-    let pv = local_path_pv("pvc-0b1f", dir.to_str().unwrap(), "node-a");
+    let mut pv = local_path_pv("pvc-0b1f", dir.to_str().unwrap(), "node-a");
+    // Without the ownership-handoff annotation, migrate_pv must not emit
+    // CTX_OWNERSHIP_HANDOFF and staging must be refused.
+    let unhanded = migrate_pv(&pv, DRIVER_NAME, false).unwrap();
+    let unhanded_ctx = unhanded.csi.volume_attributes.clone().unwrap();
+    assert!(!unhanded_ctx.contains_key(CTX_OWNERSHIP_HANDOFF));
+    let kubelet = tmp.path().join("kubelet");
+    let staging = kubelet.join("globalmount");
+    let target = kubelet.join("pod/mount");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let e = d
+        .node_stage_volume(&stage_req("pvc-0b1f", &staging, &unhanded_ctx))
+        .unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
+    assert!(d.volume("pvc-0b1f").is_none());
+
+    // Operator explicitly annotates the PV for ownership handoff.
+    pv.metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(OWNERSHIP_HANDOFF_ANNOTATION.to_owned(), "true".to_owned());
     let m = migrate_pv(&pv, DRIVER_NAME, false).unwrap();
     assert_eq!(m.volume_id, "pvc-0b1f");
     assert_eq!(m.capacity_bytes, 2 << 30);
@@ -71,13 +94,12 @@ fn migrated_local_path_pv_is_published_in_place_without_copy() {
     let ctx = m.csi.volume_attributes.clone().unwrap();
     assert_eq!(ctx.get(CTX_PATH).map(String::as_str), dir.to_str());
     assert_eq!(ctx.get(CTX_ORIGIN).map(String::as_str), Some("local-path"));
+    assert_eq!(
+        ctx.get(CTX_OWNERSHIP_HANDOFF).map(String::as_str),
+        Some("true")
+    );
 
     // Kubelet flow: stage at the global path, publish at the pod target.
-    let kubelet = tmp.path().join("kubelet");
-    let staging = kubelet.join("globalmount");
-    let target = kubelet.join("pod/mount");
-    std::fs::create_dir_all(&staging).unwrap();
-    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
     d.node_stage_volume(&stage_req("pvc-0b1f", &staging, &ctx))
         .unwrap();
     d.node_publish_volume(&publish_req("pvc-0b1f", &staging, &target, &ctx))
@@ -259,6 +281,7 @@ fn startup_scan_adopts_and_restart_keeps_adopted_volumes() {
         InodeId { dev, ino }
     });
     assert_eq!(fingerprint(&a), fa);
+    d.handoff_adopted_volume("pvc-b").unwrap();
     drop(d);
     // The directory is replaced behind the driver's back: the record is
     // kept (never forget an adopted PV) and flagged abnormal.
@@ -448,4 +471,137 @@ fn startup_adopted_volume_takes_its_size_and_retain_is_not_readopted() {
     drop(d);
     let d = LocalDriver::open(c).unwrap();
     assert_eq!(d.recovery_report().recovered_volumes, ["pvc-z"]);
+}
+
+/// Finding D-7 repro (2): the default adopted delete policy must be `Retain`
+/// (never silently deleting an adopted directory on `DeleteVolume`).
+#[test]
+fn default_adopted_delete_policy_is_retain() {
+    assert_eq!(
+        AdoptedDeletePolicy::default(),
+        AdoptedDeletePolicy::Retain,
+        "AdoptedDeletePolicy::default() must be Retain"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = rk_csi_local::LocalDriverConfig::new("node-a", tmp.path().join("storage"));
+    assert_eq!(
+        cfg.adopted_delete_policy,
+        AdoptedDeletePolicy::Retain,
+        "LocalDriverConfig::new must default adopted_delete_policy to Retain"
+    );
+}
+
+/// Finding D-7 repro (3): an adopted local-path directory must NOT be staged
+/// or published (bind-mounted read-write) to a pod without an explicit
+/// ownership handoff.
+#[test]
+fn adopted_volume_cannot_be_published_without_explicit_ownership_handoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = portable_config(tmp.path());
+    c.adopt_local_path_on_start = true;
+    let lp = c.local_path_roots[0].canonicalize().unwrap();
+    let dir = local_path_dir(&lp, "pvc-unhanded", "default", "db");
+    let d = LocalDriver::open(c).unwrap();
+    assert_eq!(d.recovery_report().adopted, ["pvc-unhanded"]);
+
+    let kubelet = tmp.path().join("kubelet");
+    let staging = kubelet.join("globalmount");
+    let target = kubelet.join("pod/mount");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let empty_ctx = BTreeMap::new();
+
+    let stage_err = d
+        .node_stage_volume(&stage_req("pvc-unhanded", &staging, &empty_ctx))
+        .expect_err("staging an adopted dir without explicit ownership handoff must fail");
+    assert_eq!(stage_err.code(), Code::FailedPrecondition, "{stage_err}");
+
+    let pub_err = d
+        .node_publish_volume(&publish_req("pvc-unhanded", &staging, &target, &empty_ctx))
+        .expect_err("publishing an adopted dir without explicit ownership handoff must fail");
+    assert_eq!(pub_err.code(), Code::FailedPrecondition, "{pub_err}");
+    assert!(d.publications().is_empty());
+    assert!(dir.join("db.sqlite").exists());
+
+    // After explicit operator ownership handoff, stage and publish succeed.
+    let handed = d.handoff_adopted_volume("pvc-unhanded").unwrap();
+    assert!(handed.ownership_handed_off);
+    d.node_stage_volume(&stage_req("pvc-unhanded", &staging, &empty_ctx))
+        .unwrap();
+    d.node_publish_volume(&publish_req("pvc-unhanded", &staging, &target, &empty_ctx))
+        .unwrap();
+    assert_eq!(ino(&target), ino(&dir));
+    d.node_unpublish_volume(&NodeUnpublishVolumeRequest {
+        volume_id: "pvc-unhanded".into(),
+        target_path: target.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    d.node_unstage_volume(&NodeUnstageVolumeRequest {
+        volume_id: "pvc-unhanded".into(),
+        staging_target_path: staging.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    // Default AdoptedDeletePolicy::Retain keeps the directory on DeleteVolume.
+    d.delete_volume(&DeleteVolumeRequest {
+        volume_id: "pvc-unhanded".into(),
+        ..DeleteVolumeRequest::default()
+    })
+    .unwrap();
+    assert!(dir.join("db.sqlite").exists());
+}
+
+/// Upgrade safety (D-7): a persisted `VolumeRecord` JSON written by a previous
+/// binary (omitting `ownershipHandedOff`) decodes cleanly with
+/// `ownership_handed_off == false` and is refused at both `NodeStageVolume`
+/// and `NodePublishVolume` until an explicit ownership handoff occurs.
+#[test]
+fn legacy_adopted_record_without_handoff_field_decodes_unhanded_and_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let c = portable_config(tmp.path());
+    let lp = c.local_path_roots[0].canonicalize().unwrap();
+    let dir = local_path_dir(&lp, "pvc-legacy-rec", "default", "db");
+    let d = LocalDriver::open(c.clone()).unwrap();
+    d.adopt_local_path("pvc-legacy-rec", &dir, 0).unwrap();
+    drop(d);
+
+    // Strip `ownershipHandedOff` if present to match pre-D-7 on-disk JSON.
+    let rec_path = c.storage_root.join("state/volumes/pvc-legacy-rec.json");
+    let raw = std::fs::read_to_string(&rec_path).unwrap();
+    let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    val.as_object_mut().unwrap().remove("ownershipHandedOff");
+    assert!(
+        !val.as_object().unwrap().contains_key("ownershipHandedOff"),
+        "legacy JSON must omit ownershipHandedOff"
+    );
+    std::fs::write(&rec_path, serde_json::to_vec(&val).unwrap()).unwrap();
+
+    // Re-open: legacy record decodes with ownership_handed_off == false and
+    // is refused at both stage and publish.
+    let d = LocalDriver::open(c).unwrap();
+    assert_eq!(d.recovery_report().recovered_volumes, ["pvc-legacy-rec"]);
+    assert!(
+        !d.volume("pvc-legacy-rec").unwrap().ownership_handed_off,
+        "legacy adopted record must default ownership_handed_off to false"
+    );
+
+    let kubelet = tmp.path().join("kubelet");
+    let staging = kubelet.join("globalmount");
+    let target = kubelet.join("pod/mount");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let empty_ctx = BTreeMap::new();
+    let stage_err = d
+        .node_stage_volume(&stage_req("pvc-legacy-rec", &staging, &empty_ctx))
+        .unwrap_err();
+    assert_eq!(stage_err.code(), Code::FailedPrecondition, "{stage_err}");
+    let pub_err = d
+        .node_publish_volume(&publish_req(
+            "pvc-legacy-rec",
+            &staging,
+            &target,
+            &empty_ctx,
+        ))
+        .unwrap_err();
+    assert_eq!(pub_err.code(), Code::FailedPrecondition, "{pub_err}");
+    assert!(d.publications().is_empty());
 }

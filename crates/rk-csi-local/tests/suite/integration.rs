@@ -218,7 +218,14 @@ async fn hybrid_backend_mounts_adopted_local_path_pv_in_process_without_copy() {
     let lp = d.config().local_path_roots[0].canonicalize().unwrap();
     let dir = local_path_dir(&lp, "pvc-9c2", "shop", "orders");
     let before = fingerprint(&dir);
-    let pv = local_path_pv("pvc-9c2", dir.to_str().unwrap(), "node-a");
+    let mut pv = local_path_pv("pvc-9c2", dir.to_str().unwrap(), "node-a");
+    pv.metadata
+        .annotations
+        .get_or_insert_with(std::collections::BTreeMap::new)
+        .insert(
+            rk_csi_local::local_path::OWNERSHIP_HANDOFF_ANNOTATION.to_owned(),
+            "true".to_owned(),
+        );
     let m = migrate_pv(&pv, DRIVER_NAME, false).unwrap();
 
     let backend = HybridBackend::new(d.clone(), CsiRegistryBackend::new(CsiPluginRegistry::new()));

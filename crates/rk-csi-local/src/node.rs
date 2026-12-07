@@ -919,6 +919,7 @@ impl LocalDriver {
         let rec = self
             .inner
             .resolve_volume(&req.volume_id, &req.volume_context)?;
+        Inner::require_adopted_ownership_handoff(&rec, &req.volume_context)?;
         self.inner
             .publish_recorded(&rec, &t, PublicationKind::Stage, false)?;
         Ok(NodeStageVolumeResponse {})
@@ -1007,6 +1008,7 @@ impl LocalDriver {
         let rec = self
             .inner
             .resolve_volume(&req.volume_id, &req.volume_context)?;
+        Inner::require_adopted_ownership_handoff(&rec, &req.volume_context)?;
         if self.inner.config.stage_unstage {
             let staging = self
                 .inner

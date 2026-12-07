@@ -757,7 +757,7 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
 /// Astra R1 P1-6: an existing bound Rancher `local-path` (`hostPath` / `local`)
 /// PV/PVC pair is adopted in place and mounted without copy (same inode)
 /// through shipped `rk-kubelet` + `SingleNodeServer`.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubelet() {
     use rk_kubelet::downward::PodRuntimeFacts;
@@ -781,7 +781,32 @@ async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubele
         .clone();
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
 
-    // Create existing bound Rancher `local-path` hostPath PV + PVC pair.
+    // Shipped-server discovery check plus default D-7 safety invariants.
+    let (_, discovery_body) = remote
+        .get_path(&admin(), "/apis/storage.k8s.io/v1")
+        .await
+        .expect("storage.k8s.io/v1 discovery");
+    let discovery_text = String::from_utf8_lossy(&discovery_body);
+    assert!(
+        discovery_text.contains("storageclasses"),
+        "storage.k8s.io/v1 discovery must list storageclasses: {discovery_text}"
+    );
+    assert_eq!(
+        driver.config().adopted_delete_policy,
+        rk_csi_local::AdoptedDeletePolicy::Retain,
+        "shipped server must default adopted_delete_policy to Retain"
+    );
+    assert!(
+        !driver
+            .config()
+            .local_path_roots
+            .iter()
+            .any(|p| p == std::path::Path::new(rustkube_server_single::csi::K3S_LOCAL_PATH_ROOT)),
+        "shipped server must not include K3s storage root without --adopt-k3s-local-path"
+    );
+
+    // Create existing bound Rancher `local-path` hostPath PV + PVC pair
+    // WITHOUT ownership handoff (simulating an imported K3s PV).
     let mut pvc = claim("legacy-claim", "local-path");
     pvc.0.spec.volume_name = "pvc-legacy-rancher".to_owned();
     create(&remote, &pvc).await;
@@ -834,7 +859,9 @@ async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubele
     .await;
     let _ = bound(&remote, "legacy-claim").await;
 
-    // Resolve and mount through shipped `rk-kubelet` volume pipeline + `NodeCsi`.
+    // Resolve and attempt mount through shipped `rk-kubelet` + `NodeCsi`:
+    // WITHOUT explicit ownership handoff, mounting the adopted directory MUST
+    // be refused (preventing accidental two-writer corruption).
     let pod = consumer("legacy-reader", "legacy-claim").0;
     let sources = Box::pin(fetch_volume_sources(
         &remote,
@@ -848,10 +875,55 @@ async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubele
     let plans = plan_volumes(&pod, &sources, &PodRuntimeFacts::default()).expect("plan_volumes");
 
     let kubelet_root = data.join("kubelet");
-    let (host, node_csi) =
-        node_csi_host_with(&LocalCsi::Ready(driver.clone()), &kubelet_root, NODE);
-    let node_csi = node_csi.expect("node CSI");
+    let node_csi = Arc::new(
+        rustkube_server_single::csi::NodeCsi::start_with_driver(
+            driver.clone(),
+            &rustkube_server_single::csi::csi_root(&kubelet_root),
+            &rustkube_server_single::csi::plugins_registry_dir(&kubelet_root),
+            NODE,
+        )
+        .expect("node CSI")
+        .with_timeout(Duration::from_secs(3)),
+    );
+    let host = Arc::clone(&node_csi) as Arc<dyn rk_kubelet::volumes::CsiVolumeHost>;
     let mgr = Arc::new(HostVolumeManager::new(&kubelet_root, false).with_csi(host));
+    let m = Arc::clone(&mgr);
+    let refused = tokio::task::spawn_blocking(move || m.setup("pod-unhanded-uid", &plans))
+        .await
+        .unwrap()
+        .expect_err("adopted PV without explicit ownership handoff must be refused");
+    assert!(
+        refused.to_string().contains("ownership handoff"),
+        "expected ownership handoff refusal, got: {refused}"
+    );
+    let m = Arc::clone(&mgr);
+    tokio::task::spawn_blocking(move || m.teardown("pod-unhanded-uid"))
+        .await
+        .unwrap()
+        .expect("teardown unhanded");
+
+    // Operator explicitly records ownership handoff on the PV through the live
+    // API server (real client request), then the kubelet mounts zero-copy.
+    let mut live_pv = get::<LcPvObj>(&remote, "pvc-legacy-rancher").await.unwrap();
+    live_pv
+        .0
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(
+            rk_csi_local::local_path::OWNERSHIP_HANDOFF_ANNOTATION.to_owned(),
+            "true".to_owned(),
+        );
+    remote
+        .update_typed(&admin(), &live_pv, &UpdateOptions::default())
+        .await
+        .expect("annotate PV with ownership handoff");
+
+    let sources = fetch_volume_sources(&remote, &admin(), &pod, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch_volume_sources after handoff");
+    let plans =
+        plan_volumes(&pod, &sources, &PodRuntimeFacts::default()).expect("plan_volumes after");
     let m = Arc::clone(&mgr);
     let vols = tokio::task::spawn_blocking(move || m.setup("pod-legacy-uid", &plans))
         .await

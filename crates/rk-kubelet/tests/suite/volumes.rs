@@ -1201,6 +1201,35 @@ fn claim_source_adopts_rancher_local_path_hostpath_and_local_pvs() {
             .map(String::as_str),
         Some("local-path")
     );
+    assert!(
+        !adopted_hp
+            .volume_attributes
+            .contains_key("local.csi.rustkube.io/ownership-handoff"),
+        "ownership handoff must never be synthesized without the explicit PV annotation"
+    );
+
+    // Explicit ownership-handoff annotation propagates into volume_attributes.
+    let mut handed_hp = hp.clone();
+    handed_hp
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(
+            "local.csi.rustkube.io/ownership-handoff".to_owned(),
+            "true".to_owned(),
+        );
+    let adopted_handed = match claim_source("pvc-legacy-1", &handed_hp) {
+        ClaimSource::Csi(v) => Some(v),
+        _ => None,
+    }
+    .expect("Csi adoption for handed-off hostPath local-path PV");
+    assert_eq!(
+        adopted_handed
+            .volume_attributes
+            .get("local.csi.rustkube.io/ownership-handoff")
+            .map(String::as_str),
+        Some("true")
+    );
 
     // Rancher local-path `spec.local` PV.
     let local = make_pv(
