@@ -1597,6 +1597,10 @@ struct AppliedMount {
     fd: OwnedFd,
     mount_id: u64,
     read_only: bool,
+    /// Every mount id of the attached tree (its root and each nested
+    /// submount the recursive clone carried, [`harden_volume_tree`]): the
+    /// read-only root pass leaves all of them at the volume's own mode.
+    tree_ids: Vec<u64>,
 }
 
 /// P0: every ordinary pod-volume bind is `nodev,nosuid` (plus `ro` when
@@ -1633,9 +1637,14 @@ fn verify_volume_flags(fd: &OwnedFd, read_only: bool) -> io::Result<()> {
     check_volume_flags(rustix::fs::fstatvfs(fd)?.f_flag, read_only)
 }
 
-/// A bind mount source opened beneath [`PinnedVolumeRoot`] and cloned into a
-/// detached mount tree (`open_tree(OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)`)
-/// **before** `unshare(CLONE_NEWNS)`: Linux's `open_tree` returns `EINVAL`
+/// A bind mount source opened beneath [`PinnedVolumeRoot`] and cloned
+/// **recursively** into a detached mount tree (`open_tree(OPEN_TREE_CLONE |
+/// AT_RECURSIVE | OPEN_TREE_CLOEXEC)`, i.e. `rbind`) **before**
+/// `unshare(CLONE_NEWNS)`. Recursive, because a volume whose source has a
+/// separate filesystem mounted beneath it (a staged `hostPath: /` with
+/// `/var/log` on its own disk) must show that filesystem inside the
+/// container: a plain clone would instead expose — writable — the directory
+/// the submount covers on the host. Also: Linux's `open_tree` returns `EINVAL`
 /// when given an fd from another mount namespace, whereas a detached tree has
 /// no mount namespace and can be `move_mount`ed after `unshare(CLONE_NEWNS)`.
 #[derive(Debug)]
@@ -1669,7 +1678,7 @@ fn prepare_bind_mounts(
         let fd = step("open mount source", open_mount_source(vroot, m))?;
         let is_dir =
             FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) == FileType::Directory;
-        let tree = rk_mount::clone_tree(&fd, false).map_err(rk_err("bind mount (open_tree)"))?;
+        let tree = rk_mount::clone_tree(&fd, true).map_err(rk_err("bind mount (open_tree)"))?;
         tree.set_propagation(rk_mount::Propagation::RPrivate)
             .map_err(rk_err("bind mount (MS_PRIVATE on detached tree)"))?;
         staged.push(Some(StagedMount { tree, is_dir }));
@@ -1680,15 +1689,18 @@ fn prepare_bind_mounts(
 /// Attaches the pre-cloned detached bind trees one at a time in [`next_mount`]
 /// order, **re-resolving** every pending destination after each attach (a child
 /// is resolved only once its lexical and resolved parents are mounted). Each
-/// detached tree is attached onto the pinned destination with
-/// [`pod_volume_attrs`] (`MS_PRIVATE | MS_REC` once more on the detached tree,
-/// then `move_mount`); its effective flags are verified on the attached fd.
-/// Finally every destination must still resolve to exactly its own attached
-/// mount (mount-id equality): nothing shadowed, nothing redirected.
+/// detached (recursive) tree is attached onto the pinned destination
+/// (`MS_PRIVATE | MS_REC` once more on the detached tree, then `move_mount`)
+/// and then [`harden_volume_tree`]ed: its root **and every nested submount**
+/// gets [`pod_volume_attrs`] (`nodev,nosuid`, plus `ro` when requested); the
+/// root's effective flags are verified on the attached fd. Finally every
+/// destination must still resolve to exactly its own attached mount
+/// (mount-id equality): nothing shadowed, nothing redirected.
 fn apply_bind_mounts(
     rootfs: BorrowedFd<'_>,
     mounts: &[LaunchMount],
     staged: &mut [Option<StagedMount>],
+    mi: &OwnedFd,
 ) -> io::Result<Vec<AppliedMount>> {
     use rustix::fs::OFlags;
     if mounts.is_empty() {
@@ -1710,18 +1722,22 @@ fn apply_bind_mounts(
             "open mount target",
             open_mount_target(rootfs, &m.container_path, src.is_dir),
         )?;
+        // `ro` is applied per mount by `harden_volume_tree` (a recursive
+        // clone cannot be attached read-only without `mount_setattr`).
         let attached = src
             .tree
-            .attach(&target, &pod_volume_attrs(m.read_only))
+            .attach(&target, &pod_volume_attrs(false))
             .map_err(rk_err("bind mount (make private + move_mount)"))?;
         let mount_id = rk_mount::mount_id(attached.root()).map_err(rk_err("mount id"))?;
         let fd = attached.into_fd();
+        let tree_ids = harden_volume_tree(fd.as_fd(), mount_id, mi, m.read_only)?;
         verify_volume_flags(&fd, m.read_only)?;
         applied.push(AppliedMount {
             index: i,
             fd,
             mount_id,
             read_only: m.read_only,
+            tree_ids,
         });
     }
     for a in &applied {
@@ -1766,6 +1782,97 @@ fn open_trusted_mountinfo() -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// `MS_REMOUNT | MS_BIND` flags of one mount of a pod-volume tree: the
+/// `inherited` per-mount flags plus `nodev,nosuid` (P0) and `ro` when the
+/// volume is read-only — never clearing a restriction already in effect.
+#[must_use]
+pub fn volume_remount_flags(inherited: MountFlags, read_only: bool) -> MountFlags {
+    let mut f = inherited | MountFlags::BIND | MountFlags::NODEV | MountFlags::NOSUID;
+    if read_only {
+        f |= MountFlags::RDONLY;
+    }
+    f
+}
+
+/// `true` when a `mountinfo` entry already carries every flag
+/// [`volume_remount_flags`] requires.
+#[must_use]
+pub fn volume_mount_hardened(t: &RoTarget, read_only: bool) -> bool {
+    t.flags.contains(MountFlags::NODEV | MountFlags::NOSUID) && (!read_only || t.ro)
+}
+
+/// P0 for a recursively attached pod-volume tree (`root`, mount id
+/// `root_id`): from the trusted host-path `mountinfo`, its root and **every**
+/// nested submount (e.g. the separately mounted `/var/log` of a staged
+/// `hostPath: /`) is reached from `/` with `RESOLVE_NO_SYMLINKS`, checked to
+/// be exactly the listed mount (mount id) and `MS_REMOUNT | MS_BIND`ed with
+/// [`volume_remount_flags`]; a second trusted read then requires them on
+/// every visible one. A submount that no longer resolves (stacked under
+/// another mount, or its mount point gone) is invisible to the container
+/// and skipped. Returns the ids of every mount of the tree.
+fn harden_volume_tree(
+    root: BorrowedFd<'_>,
+    root_id: u64,
+    mi: &OwnedFd,
+    read_only: bool,
+) -> io::Result<Vec<u64>> {
+    use rk_mount::Errno;
+    use rustix::fs::{Mode, OFlags};
+    let canon = fd_link(root)?;
+    let slash = rustix::fs::open("/", PIN_DIR, Mode::empty())?;
+    let gone = |e: &rk_mount::Error| matches!(e.errno(), Some(Errno::NOENT | Errno::NOTDIR));
+    let mut covered = Vec::new();
+    let mut ids = Vec::new();
+    let info = step("read trusted mountinfo", read_trusted_mountinfo(mi))?;
+    let tree = mounts_under(&info, &canon);
+    if !tree.iter().any(|t| t.id == root_id) {
+        return Err(bad(
+            "attached pod volume is missing from the trusted mountinfo",
+        ));
+    }
+    for t in tree {
+        ids.push(t.id);
+        let rel = path_str(&t.abs, "volume mount point")?.trim_start_matches('/');
+        let fd = match rk_mount::open_beneath_no_symlinks(&slash, rel, OFlags::PATH) {
+            Ok(fd) => fd,
+            Err(e) if t.id != root_id && gone(&e) => {
+                covered.push(t.id);
+                continue;
+            }
+            Err(e) => return Err(rk_err("open volume mount (RESOLVE_NO_SYMLINKS)")(e)),
+        };
+        if rk_mount::mount_id(&fd).map_err(rk_err("mount id"))? != t.id {
+            // Stacked under another mount at the same point: invisible to
+            // the container.
+            covered.push(t.id);
+            continue;
+        }
+        let flags = volume_remount_flags(
+            rk_mount::inherited_mount_flags(&fd).map_err(rk_err("fstatvfs"))?,
+            read_only,
+        );
+        step(
+            "remount pod volume nodev,nosuid",
+            rustix::mount::mount_remount(proc_fd_path(fd.as_fd()), flags, ""),
+        )?;
+    }
+    let info = step("re-read trusted mountinfo", read_trusted_mountinfo(mi))?;
+    for t in mounts_under(&info, &canon) {
+        if ids.contains(&t.id) && !covered.contains(&t.id) && !volume_mount_hardened(&t, read_only)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "pod volume mount {} is not nodev,nosuid{}",
+                    t.abs.display(),
+                    if read_only { ",ro" } else { "" }
+                ),
+            ));
+        }
+    }
+    Ok(ids)
+}
+
 fn read_trusted_mountinfo(fd: &OwnedFd) -> io::Result<String> {
     use std::io::Seek;
     let mut f = std::fs::File::from(fd.try_clone()?);
@@ -1794,7 +1901,10 @@ fn make_rootfs_readonly(
     use rustix::fs::{Mode, OFlags};
     let canon = fd_link(rootfd)?;
     let slash = rustix::fs::open("/", PIN_DIR, Mode::empty())?;
-    let user: Vec<u64> = applied.iter().map(|a| a.mount_id).collect();
+    let user: Vec<u64> = applied
+        .iter()
+        .flat_map(|a| a.tree_ids.iter().copied())
+        .collect();
     let mut covered = Vec::new();
     let info = step("read trusted mountinfo", read_trusted_mountinfo(mi))?;
     for t in readonly_targets_under(&info, &canon) {
@@ -1997,7 +2107,7 @@ fn setup_rootfs(
             None,
         );
     }
-    let applied = apply_bind_mounts(rootfd.as_fd(), &spec.mounts, staged)?;
+    let applied = apply_bind_mounts(rootfd.as_fd(), &spec.mounts, staged, mountinfo)?;
     if spec.readonly_rootfs {
         make_rootfs_readonly(rootfd.as_fd(), mountinfo, &applied)?;
     }
@@ -3624,6 +3734,128 @@ mod tests {
         assert!(e.to_string().contains("ST_NOSUID"), "{e}");
         assert!(check_volume_flags(F::NODEV | F::NOSUID, true).is_err());
         assert!(check_volume_flags(F::RDONLY, true).is_err());
+    }
+
+    /// Pod-volume tree remount flags add `nodev,nosuid` (and `ro` for a
+    /// read-only volume) to the inherited flags, never clearing any.
+    #[test]
+    fn volume_tree_remount_flags_only_add_restrictions() {
+        let inherited = MountFlags::NOEXEC | MountFlags::NOSYMFOLLOW;
+        let rw = volume_remount_flags(inherited, false);
+        assert!(rw.contains(inherited | MountFlags::BIND | MountFlags::NODEV | MountFlags::NOSUID));
+        assert!(!rw.contains(MountFlags::RDONLY));
+        assert!(volume_remount_flags(inherited, true).contains(MountFlags::RDONLY));
+        let mi = "50 1 0:40 / /r/node rw,nosuid,nodev - tmpfs t rw\n\
+                  51 50 0:41 / /r/node/var/log rw,nosuid - tmpfs t rw\n\
+                  52 50 0:42 / /r/node/ro ro,nosuid,nodev - tmpfs t rw\n";
+        let t = mounts_under(mi, Path::new("/r/node"));
+        assert_eq!(t.iter().map(|x| x.id).collect::<Vec<_>>(), [50, 51, 52]);
+        assert!(volume_mount_hardened(&t[0], false));
+        assert!(!volume_mount_hardened(&t[0], true));
+        assert!(
+            !volume_mount_hardened(&t[1], false),
+            "nested submount lacks nodev"
+        );
+        assert!(volume_mount_hardened(&t[2], true));
+    }
+
+    /// Astra R1 BLOCKER (B3): a staged `hostPath: /` whose `/var/log` is a
+    /// **separate** filesystem must show that filesystem at
+    /// `/node/var/log` in the container — never the host directory it
+    /// covers (writable through the volume). The launcher therefore clones
+    /// bind sources recursively, and every nested submount gets the pod
+    /// volume's `nodev,nosuid` (plus `ro` for a read-only volume) on the
+    /// container's clone only, leaving the host's mount untouched.
+    ///
+    /// Privileged (real mounts); runs as root (skipped otherwise unless
+    /// `RK_REQUIRE_PRIVILEGED=1`). Everything happens beneath a private
+    /// self-bind of the scratch directory, lazily detached at the end.
+    #[test]
+    fn recursive_volume_bind_keeps_nested_mounts_and_hides_covered_dirs() {
+        use rustix::fs::StatVfsMountFlags as F;
+        struct Detach(PathBuf, bool);
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
+                    return; // never recurse into a still-mounted tree
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        if !rustix::process::geteuid().is_root() {
+            assert_ne!(
+                std::env::var("RK_REQUIRE_PRIVILEGED").as_deref(),
+                Ok("1"),
+                "requires root (mounts)"
+            );
+            println!("skipped: requires root (real mounts)");
+            return;
+        }
+        let mut base = Detach(scratch("nested"), false);
+        rustix::mount::mount_bind(&base.0, &base.0).unwrap();
+        base.1 = true;
+        rustix::mount::mount_change(
+            &base.0,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .unwrap();
+        let vroot = base.0.join("pods");
+        // Stands in for the staged `hostPath: /` (a clone of the host root).
+        let vol = vroot.join("u1/rustkube-rt-staging/c1/0");
+        let log = vol.join("var/log");
+        std::fs::create_dir_all(&log).unwrap();
+        std::fs::write(log.join("covered-marker"), b"hidden host data\n").unwrap();
+        // The separately mounted `/var/log` (a plain tmpfs: dev + suid).
+        rustix::mount::mount("tmpfs", &log, "tmpfs", MountFlags::empty(), None).unwrap();
+        std::fs::write(log.join("child-marker"), b"journal\n").unwrap();
+        let rootfs = base.0.join("rootfs");
+        std::fs::create_dir_all(rootfs.join("node")).unwrap();
+        std::fs::create_dir_all(rootfs.join("node-ro")).unwrap();
+
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+        let mount = |dst: &str, ro: bool| LaunchMount {
+            container_path: PathBuf::from(dst),
+            read_only: ro,
+            ..lm(&vol, "")
+        };
+        let mounts = [mount("/node", false), mount("/node-ro", true)];
+        let mi = open_trusted_mountinfo().unwrap();
+        let mut staged = prepare_bind_mounts(Some(&pin), &mounts).unwrap();
+        let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        let applied = apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, &mi).unwrap();
+        assert_eq!(applied.len(), 2);
+        for a in &applied {
+            assert!(
+                a.tree_ids.len() >= 2,
+                "root + nested submount: {:?}",
+                a.tree_ids
+            );
+            assert!(a.tree_ids.contains(&a.mount_id));
+        }
+
+        for (dst, ro) in [("node", false), ("node-ro", true)] {
+            let inner = rootfs.join(dst).join("var/log");
+            assert!(
+                inner.join("child-marker").is_file(),
+                "{dst}: nested /var/log mount missing (non-recursive clone)"
+            );
+            assert!(
+                !inner.join("covered-marker").exists(),
+                "{dst}: the directory covered by the host's /var/log mount is exposed"
+            );
+            let f = rustix::fs::statvfs(&inner).unwrap().f_flag;
+            assert!(f.contains(F::NODEV | F::NOSUID), "{dst}: {f:?}");
+            assert_eq!(f.contains(F::RDONLY), ro, "{dst}: {f:?}");
+            let w = std::fs::write(inner.join("probe"), b"x");
+            assert_eq!(w.is_ok(), !ro, "{dst}: {w:?}");
+        }
+        // Same filesystem as the host's `/var/log`; its own flags unchanged.
+        assert_eq!(std::fs::read(log.join("probe")).unwrap(), b"x");
+        let host = rustix::fs::statvfs(&log).unwrap().f_flag;
+        assert!(
+            !host.intersects(F::NODEV | F::NOSUID | F::RDONLY),
+            "{host:?}"
+        );
     }
 
     /// R4 P1-2: the read-only and `nodev` rootfs remounts build on the pinned
