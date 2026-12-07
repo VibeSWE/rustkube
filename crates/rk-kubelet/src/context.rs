@@ -4,6 +4,7 @@
 //! behind a still-terminating predecessor with the same `namespace/name`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_client_api::{RequestContext, RkClient};
@@ -269,6 +270,10 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) sweep_lock: tokio::sync::Mutex<()>,
     /// Persisted eviction decisions (survive kubelet restarts).
     pub(crate) eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint,
+    /// Count of API-less teardowns where CNI `DEL` was skipped because neither
+    /// the allocation checkpoint nor the runtime's on-host marker recorded a
+    /// pod network ([`crate::runtime::SandboxNetworkMode::Unknown`]).
+    pub(crate) unknown_network_mode_skips: AtomicU64,
 }
 
 impl<E: KubeletEnv> Shared<E> {

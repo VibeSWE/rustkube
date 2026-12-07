@@ -29,6 +29,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use rk_api_core::core_v1 as v1;
@@ -65,7 +66,7 @@ use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
     ContainerConfig, ContainerInfo, ContainerRunState, ImageRef, ImageService, Mount,
     NetworkAttachment, PodNetwork, PodRuntime, RegistryAuth, SandboxConfig, SandboxInfo,
-    TeardownHold, VolumeHandle, container_id, redact_credentials,
+    SandboxNetworkMode, TeardownHold, VolumeHandle, container_id, redact_credentials,
 };
 use crate::status::{
     ContainerView, PodStatusInput, compute_pod_status, is_sidecar, is_terminal_phase,
@@ -5112,20 +5113,48 @@ pub(crate) async fn teardown_pod_runtime<E: KubeletEnv, C: Send + Sync + 'static
 }
 
 /// CNI `DEL` of a pod known only to the runtime / host (orphan sweep,
-/// owned-runtime shutdown — online and offline), skipped for a sandbox its
-/// backend records as `hostNetwork` ([`PodRuntime::sandbox_host_network`]):
-/// such a pod never had a CNI attachment, and a `DEL` without one would run
-/// the node's default plugin chain (Astra R1 BLOCKER #2). An unreadable
-/// record fails the step (retried), never guesses either way.
+/// owned-runtime shutdown — online and offline).
+///
+/// Mirrors upstream kubelet checkpointing `hostNetwork` in sandbox config and
+/// skipping CNI teardown for host-network sandboxes (Astra R1 BLOCKER #2 +
+/// post-merge P0 on `cbc51413`):
+/// 1. If the checkpointed allocation record marks `pod_uid` as `hostNetwork`
+///    ([`crate::allocation::AllocationManager::is_host_network`]), skip CNI
+///    `DEL` — this survives sandbox removal when checkpoint persistence fails
+///    and triggers a retry sweep.
+/// 2. Otherwise consult the runtime's on-host network mode
+///    ([`PodRuntime::sandbox_network_mode`]):
+///    - [`SandboxNetworkMode::Host`] skips CNI `DEL`.
+///    - [`SandboxNetworkMode::Unknown`] (e.g. a retry sweep after sandbox
+///      teardown already removed the marker, or a legacy checkpoint without a
+///      sandbox/netns pin) **also** skips CNI `DEL` as a fail-safe default and
+///      records the skip in `unknown_network_mode_skips` — a missing marker
+///      must NEVER be read as "pod network" and invoke the default CNI plugin.
+///    - Only [`SandboxNetworkMode::Pod`] invokes CNI `DEL`.
+/// 3. An unreadable on-host marker fails the step (`Err`, retried), never
+///    guesses either way.
 async fn release_api_less_pod_network<E: KubeletEnv>(
     sh: &Shared<E>,
     pod_uid: &str,
     hold: TeardownHold,
 ) -> Result<()> {
-    let rt = &sh.deps.runtime;
-    if rt.sandbox_host_network(pod_uid).await? {
+    if sh.alloc.is_host_network(pod_uid) {
         drop(hold);
         return Ok(());
+    }
+    let rt = &sh.deps.runtime;
+    match rt.sandbox_network_mode(pod_uid).await? {
+        SandboxNetworkMode::Host => {
+            drop(hold);
+            return Ok(());
+        }
+        SandboxNetworkMode::Unknown => {
+            sh.unknown_network_mode_skips
+                .fetch_add(1, Ordering::Relaxed);
+            drop(hold);
+            return Ok(());
+        }
+        SandboxNetworkMode::Pod => {}
     }
     let att = NetworkAttachment {
         pod_uid: pod_uid.to_owned(),

@@ -1237,6 +1237,64 @@ async fn orphan_cleanup_releases_allocation_and_userns_and_retries_on_persist_fa
     h.kubelet.shutdown().await;
 }
 
+/// Astra post-merge P0 (cbc51413): when an orphan `hostNetwork: true` pod's
+/// sandbox is removed during the first sweep and persisting its allocation
+/// release then fails, the subsequent retry sweep MUST NOT treat the missing
+/// sandbox/marker as a pod-network sandbox and invoke CNI `DEL`.
+#[tokio::test(start_paused = true)]
+async fn orphan_host_network_checkpoint_persist_retry_never_calls_cni_del() {
+    let cp = Arc::new(CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&cp));
+    let mut h = Harness::start_with(cfg).await;
+
+    let mut p = pod("orphan-hostnet", vec![sized("c1", "500m", "100Mi")]);
+    p.spec.host_network = true;
+    let uid = h.create_pod(&p).metadata.uid;
+    ready(&h, "orphan-hostnet").await;
+    assert_eq!(h.kubelet.allocation().admitted_total(), (500, 100 * MI));
+    assert!(
+        !h.net.attached().contains(&uid),
+        "hostNetwork pod never attaches to CNI"
+    );
+
+    // Delete the pod while kubelet is shut down so it becomes an orphan.
+    h.kubelet.shutdown().await;
+    h.api
+        .delete::<v1::Pod>(NS, "orphan-hostnet", Some(0))
+        .expect("delete");
+    cp.set_fail_writes(true);
+
+    h.kubelet = rk_kubelet::Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
+    h.kubelet.start().await.expect("restart");
+
+    wait_until("orphan torn down", Duration::from_secs(30), || {
+        h.rt.containers().is_empty() && h.rt.sandbox_uids().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    // Persist failed: allocation was rolled back and orphan release stays pending.
+    assert_eq!(h.kubelet.allocation().admitted_total(), (500, 100 * MI));
+    assert!(
+        h.kubelet.orphans_pending(),
+        "failed release must stay pending"
+    );
+
+    // Heal checkpoint writes: next sweep releases the allocation without ever
+    // calling CNI DEL on the hostNetwork pod.
+    cp.set_fail_writes(false);
+    wait_until("orphan released", Duration::from_secs(60), || {
+        h.kubelet.allocation().admitted_total() == (0, 0) && !h.kubelet.orphans_pending()
+    })
+    .await;
+    let dels = h.net.teardowns();
+    assert!(
+        !dels.contains(&uid),
+        "retry sweep must NEVER invoke CNI DEL for hostNetwork pod {uid}: {dels:?}"
+    );
+    h.kubelet.shutdown().await;
+}
+
 /// Finding 16: the eviction loop must wait until the first victim finishes
 /// cleanup (not merely until it leaves `Syncing` for `Terminating`).
 #[tokio::test(start_paused = true)]

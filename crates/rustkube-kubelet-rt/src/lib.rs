@@ -79,7 +79,7 @@ use std::time::{Duration, Instant};
 use rk_kubelet::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, DEFAULT_RUN_DIR, ExecResult,
     LeakedRootfsInventory, Mount, PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent,
-    RuntimeEventKind, SandboxConfig, SandboxInfo, TeardownHold, parse_attempt,
+    RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold, parse_attempt,
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
@@ -1692,6 +1692,18 @@ impl Inner {
         self.sandbox_meta_dir(uid).join("host-network")
     }
 
+    fn sandbox_pod_network_path(&self, uid: &PodUid) -> PathBuf {
+        self.sandbox_meta_dir(uid).join("pod-network")
+    }
+
+    fn sandbox_netns_path(&self, uid: &PodUid) -> PathBuf {
+        self.cfg
+            .run_dir
+            .join("sandboxes")
+            .join(uid.as_str())
+            .join("net")
+    }
+
     /// Astra R1 BLOCKER #2: durably records that `uid`'s sandbox runs in the
     /// host network namespace, **before** the sandbox is requested (a crash
     /// in between never leaves a hostNetwork sandbox unrecorded). Lives with
@@ -1703,14 +1715,48 @@ impl Inner {
             .map_err(|e| rt_err("write sandbox host-network marker", &e))
     }
 
-    /// Whether the host-network marker of `uid` exists (on-host state only:
-    /// answers with the runtime down). An unreadable marker is an error,
-    /// never a guess.
-    fn read_sandbox_host_network(&self, uid: &PodUid) -> Result<bool> {
+    /// Durably records that `uid`'s sandbox uses a pod network (`hostNetwork:
+    /// false`), **before** the sandbox is requested. Separating explicit pod
+    /// network markers from absent metadata guarantees that a missing marker
+    /// (for example on a retry sweep after sandbox removal) is read as
+    /// [`SandboxNetworkMode::Unknown`], never as `Pod`.
+    fn write_sandbox_pod_network(&self, uid: &PodUid) -> Result<()> {
         match std::fs::symlink_metadata(self.sandbox_host_network_path(uid)) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(rt_err("read sandbox host-network marker", &e)),
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(rt_err("read sandbox host-network marker", &e)),
+        }
+        let dir = self.sandbox_meta_dir(uid);
+        std::fs::create_dir_all(&dir).map_err(|e| rt_err("create sandbox metadata dir", &e))?;
+        std::fs::write(self.sandbox_pod_network_path(uid), b"1\n")
+            .map_err(|e| rt_err("write sandbox pod-network marker", &e))
+    }
+
+    /// On-host network mode of `uid` (answers with the runtime down):
+    /// 1. `host-network` marker present → [`SandboxNetworkMode::Host`].
+    /// 2. `pod-network` marker present → [`SandboxNetworkMode::Pod`].
+    /// 3. Legacy pod-network sandbox without a marker: pinned netns
+    ///    `<run_dir>/sandboxes/<uid>/net` present (a `hostNetwork` sandbox
+    ///    never pins a netns) → [`SandboxNetworkMode::Pod`].
+    /// 4. Otherwise → [`SandboxNetworkMode::Unknown`] (fail-safe: a missing
+    ///    marker is NEVER read as `Pod`).
+    ///
+    /// Any unreadable path (non-`NotFound`) is an error, never a guess.
+    fn read_sandbox_network_mode(&self, uid: &PodUid) -> Result<SandboxNetworkMode> {
+        match std::fs::symlink_metadata(self.sandbox_host_network_path(uid)) {
+            Ok(_) => return Ok(SandboxNetworkMode::Host),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(rt_err("read sandbox host-network marker", &e)),
+        }
+        match std::fs::symlink_metadata(self.sandbox_pod_network_path(uid)) {
+            Ok(_) => return Ok(SandboxNetworkMode::Pod),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(rt_err("read sandbox pod-network marker", &e)),
+        }
+        match std::fs::symlink_metadata(self.sandbox_netns_path(uid)) {
+            Ok(_) => Ok(SandboxNetworkMode::Pod),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SandboxNetworkMode::Unknown),
+            Err(e) => Err(rt_err("read sandbox netns pin", &e)),
         }
     }
 
@@ -2852,6 +2898,8 @@ impl PodRuntime for RtPodRuntime {
             let uid = spec.pod_uid.clone();
             if spec.host_network {
                 i.write_sandbox_host_network(&uid)?;
+            } else {
+                i.write_sandbox_pod_network(&uid)?;
             }
             if !sysctls.is_empty() {
                 i.write_sandbox_sysctls_pending(&uid)?;
@@ -3112,11 +3160,13 @@ impl PodRuntime for RtPodRuntime {
             .await
     }
 
-    /// The adapter's on-host host-network marker (written before the
-    /// sandbox was requested): never contacts `rustkube-rt`.
-    async fn sandbox_host_network(&self, pod: &str) -> Result<bool> {
+    /// The adapter's on-host network-mode marker (written before the
+    /// sandbox was requested): never contacts `rustkube-rt`. A missing marker
+    /// (with no pinned netns) returns [`SandboxNetworkMode::Unknown`], never
+    /// [`SandboxNetworkMode::Pod`].
+    async fn sandbox_network_mode(&self, pod: &str) -> Result<SandboxNetworkMode> {
         let uid = pod_uid(pod)?;
-        self.blocking(move |i| i.read_sandbox_host_network(&uid))
+        self.blocking(move |i| i.read_sandbox_network_mode(&uid))
             .await
     }
 
@@ -4860,11 +4910,12 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Astra R1 BLOCKER #2: a hostNetwork sandbox request durably records
-    /// the host-network marker BEFORE contacting `rustkube-rt` (here: an
-    /// absent socket, the create fails), [`PodRuntime::sandbox_host_network`]
-    /// reads it with the runtime down, a regular sandbox has none, and the
-    /// offline release clears it.
+    /// Astra R1 BLOCKER #2 + post-merge P0: `create_sandbox` durably records
+    /// `Host` or `Pod` network mode BEFORE contacting `rustkube-rt` (here: an
+    /// absent socket, the create fails); [`PodRuntime::sandbox_network_mode`]
+    /// reads it with the runtime down, a missing marker (or post-release
+    /// sandbox) reports [`SandboxNetworkMode::Unknown`] (NEVER `Pod`), and a
+    /// legacy sandbox with only a pinned `net` namespace still reports `Pod`.
     #[tokio::test]
     async fn host_network_marker_survives_a_dead_runtime_and_is_released() {
         let dir = std::env::temp_dir().join(format!("rk-rt-hostnet-{}", std::process::id()));
@@ -4884,14 +4935,39 @@ mod tests {
         };
         assert!(rt.create_sandbox(&cfg("pod-hn", true)).await.is_err());
         assert!(rt.create_sandbox(&cfg("pod-cni", false)).await.is_err());
-        assert!(rt.sandbox_host_network("pod-hn").await.expect("read"));
-        assert!(!rt.sandbox_host_network("pod-cni").await.expect("read"));
-        assert!(!rt.sandbox_host_network("pod-none").await.expect("read"));
+        assert_eq!(
+            rt.sandbox_network_mode("pod-hn").await.expect("read"),
+            SandboxNetworkMode::Host
+        );
+        assert_eq!(
+            rt.sandbox_network_mode("pod-cni").await.expect("read"),
+            SandboxNetworkMode::Pod
+        );
+        assert_eq!(
+            rt.sandbox_network_mode("pod-none").await.expect("read"),
+            SandboxNetworkMode::Unknown
+        );
+        // Legacy pod-network sandbox without a marker still reports Pod via its pinned netns.
+        let legacy_net = dir
+            .join("run")
+            .join("sandboxes")
+            .join("pod-legacy")
+            .join("net");
+        std::fs::create_dir_all(legacy_net.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&legacy_net, b"").expect("pin");
+        assert_eq!(
+            rt.sandbox_network_mode("pod-legacy").await.expect("read"),
+            SandboxNetworkMode::Pod
+        );
         let hold: TeardownHold = Arc::new(());
         rt.release_pod_offline("pod-hn", hold)
             .await
             .expect("release");
-        assert!(!rt.sandbox_host_network("pod-hn").await.expect("read"));
+        // Post-release: missing marker is Unknown, NEVER Pod (no CNI DEL on retry).
+        assert_eq!(
+            rt.sandbox_network_mode("pod-hn").await.expect("read"),
+            SandboxNetworkMode::Unknown
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
