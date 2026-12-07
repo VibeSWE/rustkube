@@ -121,7 +121,10 @@ pub enum BootstrapPlan {
     /// `"v2-complete"`.
     UpgradePreMarker,
     /// Bootstrap already completed: skip recreating any RBAC (preserves all
-    /// admin deletions); namespaces / SAs / Service still reconciled.
+    /// admin deletions); namespaces / SAs / Service still reconciled, and
+    /// the pending one-time [`crate::rbac_migration`] rows still applied (an
+    /// HA cluster runs it on the Raft leader whenever the replicated marker
+    /// is behind, and every voter waits for it before readiness).
     Steady,
     /// Completed under v2: everything [`BootstrapPlan::Steady`] does, plus
     /// the versioned v3 migration narrowing the R1 default ServiceAccount
@@ -548,9 +551,10 @@ pub const ROLE_DEVICE_TAINT_EVICTION_CONTROLLER: &str =
     "system:controller:device-taint-eviction-controller";
 
 /// Username of the in-process storage version migrator (upstream
-/// `system:controller:storage-version-migrator-controller`).
+/// `system:controller:storage-version-migrator-controller`; the API server
+/// never elides its rewrites as no-ops).
 pub const USER_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
-    "system:controller:storage-version-migrator-controller";
+    rk_apiserver::STORAGE_VERSION_MIGRATOR_USER;
 /// ClusterRole / ClusterRoleBinding name for the storage version migrator.
 pub const ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
     "system:controller:storage-version-migrator-controller";

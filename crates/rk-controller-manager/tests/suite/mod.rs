@@ -29,6 +29,7 @@ mod regress_rest_r6;
 mod resourceclaim;
 mod shadow;
 mod storage;
+mod storageversionmigrator;
 mod workloads;
 
 use std::collections::{BTreeMap, BTreeSet};

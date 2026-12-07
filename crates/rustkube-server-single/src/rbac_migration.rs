@@ -271,11 +271,13 @@ pub const MIGRATIONS: &[Row] = &[
     },
     // The storage version migrator (KEP-4192, GA and default-on upstream in
     // v1.37) runs in the server under upstream's own
-    // `system:controller:storage-version-migrator-controller` identity: a
-    // separate, revocable grant (the V7 / V9 / V10 pattern).
+    // `system:controller:storage-version-migrator-controller` identity. Its
+    // role holds cluster-wide `list` / `patch`, so it is bound only while
+    // exactly stock and never through a pre-existing binding naming other
+    // subjects (the V11 pattern).
     Row {
         marker: MIGRATION_V13_STORAGE_VERSION_MIGRATOR,
-        steps: &[Step::Grant {
+        steps: &[Step::FencedGrant {
             role: storage_version_migrator_controller_cluster_role,
             binding: storage_version_migrator_controller_cluster_role_binding,
         }],
@@ -604,6 +606,13 @@ pub fn position(marker: Option<&[u8]>) -> Position {
     }
 }
 
+/// `true` while rows of [`MIGRATIONS`] remain to be applied to a store at
+/// `marker` (a marker no row has, i.e. written by a newer server, has none).
+#[must_use]
+pub fn pending(marker: Option<&[u8]>) -> bool {
+    matches!(position(marker), Position::Next(n) if n < MIGRATIONS.len())
+}
+
 /// Applies every row of [`MIGRATIONS`] after the store's marker (see the
 /// module documentation for the guarantees).
 ///
@@ -814,6 +823,10 @@ mod tests {
             Position::Next(MIGRATIONS.len())
         );
         assert_eq!(position(Some(b"v14-from-the-future")), Position::Unknown);
+        assert!(pending(None));
+        assert!(pending(Some(b"v12-csr-autoapprove")));
+        assert!(!pending(Some(latest_marker())));
+        assert!(!pending(Some(b"v14-from-the-future")));
         // The markers of the unmerged `rk-controllers-rest` drafts were never
         // shipped on this line: unknown, so nothing runs over them.
         for draft in [
@@ -1024,7 +1037,8 @@ mod tests {
         );
     }
 
-    /// V13 is a pure `Grant` of upstream's
+    /// V13 is a pure `FencedGrant` (wildcard `patch`: never bound through a
+    /// conflicting pre-existing binding) of upstream's
     /// `system:controller:storage-version-migrator-controller` role
     /// (KEP-4192): `list` / `patch` on every resource, the CRD reads and
     /// status patch, `storageversionmigrations/status` updates, and the
@@ -1040,8 +1054,8 @@ mod tests {
             .find(|r| r.marker == MIGRATION_V13_STORAGE_VERSION_MIGRATOR)
             .unwrap();
         assert_eq!(row.steps.len(), 1);
-        let Some(Step::Grant { role, binding }) = row.steps.first().copied() else {
-            panic!("V13 must be a single Grant step");
+        let Some(Step::FencedGrant { role, binding }) = row.steps.first().copied() else {
+            panic!("V13 must be a single FencedGrant step");
         };
         let (role, binding) = (role(), binding());
         assert_eq!(role.metadata.name, ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER);

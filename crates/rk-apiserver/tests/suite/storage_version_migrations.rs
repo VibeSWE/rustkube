@@ -10,7 +10,9 @@
 //! * `/status` writes only the status (spec and labels are kept) and enforces
 //!   upstream's `ValidateStorageVersionMigrationStatusUpdate` rules: an
 //!   immutable `status.resourceVersion` once set, exclusive / sticky terminal
-//!   conditions and `Running` cleared once a terminal condition is true.
+//!   conditions and `Running` cleared once a terminal condition is true;
+//! * a no-op rewrite by the storage version migrator always reaches the
+//!   store (re-encoding / KMS re-sealing), unlike anyone else's no-op.
 
 use rk_wire::Method;
 use serde_json::{Value, json};
@@ -394,4 +396,75 @@ fn watch_delete_and_deletecollection() {
     let (c, o) = req(&a, Method::Get, SVMS, Value::Null);
     assert_eq!(c, 200, "{o}");
     assert_eq!(o["items"].as_array().map(Vec::len), Some(0), "{o}");
+}
+
+/// The storage version migrator's empty merge patch is a storage rewrite
+/// that always commits (it re-encodes / re-encrypts the stored object),
+/// while the same no-op patch by anyone else is elided (upstream etcd3
+/// `GuaranteedUpdate`).
+#[test]
+fn migrator_rewrites_are_never_elided() {
+    use rk_apiserver::STORAGE_VERSION_MIGRATOR_USER;
+    use rk_client_api::Identity;
+
+    let a = api();
+    for (path, body) in [
+        (
+            "/api/v1/namespaces/dra/configmaps",
+            json!({"apiVersion": "v1", "kind": "ConfigMap",
+                   "metadata": {"name": "target"}, "data": {"k": "v"}}),
+        ),
+        (
+            "/api/v1/namespaces/dra/secrets",
+            json!({"apiVersion": "v1", "kind": "Secret",
+                   "metadata": {"name": "target"}, "data": {"k": "dg=="}}),
+        ),
+    ] {
+        let (c, o) = req(&a, Method::Post, path, body);
+        assert_eq!(c, 201, "{o}");
+        let item = format!("{path}/target");
+        let patch = |id: &Identity| {
+            crate::common::json_of(crate::common::call_as(
+                &a,
+                id,
+                Method::Patch,
+                &item,
+                b"{}",
+                "application/merge-patch+json",
+            ))
+        };
+        // A second identical patch is a byte-identical no-op for anyone
+        // but the migrator (the first may still record managedFields).
+        let admin = Identity::new("system:admin").with_group("system:masters");
+        let (c, o) = patch(&admin);
+        assert_eq!(c, 200, "{o}");
+        let rv1 = o["metadata"]["resourceVersion"].clone();
+        let (c, o) = patch(&admin);
+        assert_eq!(c, 200, "{o}");
+        assert_eq!(o["metadata"]["resourceVersion"], rv1, "elided no-op: {o}");
+
+        let migrator =
+            Identity::new(STORAGE_VERSION_MIGRATOR_USER).with_group("system:authenticated");
+        let mut last = rv1;
+        for round in 0..2 {
+            let (c, o) = patch(&migrator);
+            assert_eq!(c, 200, "{o}");
+            assert_ne!(
+                o["metadata"]["resourceVersion"], last,
+                "round {round}: migrator rewrite elided: {o}"
+            );
+            let want = if path.ends_with("secrets") {
+                "dg=="
+            } else {
+                "v"
+            };
+            assert_eq!(o["data"]["k"], want, "{o}");
+            last = o["metadata"]["resourceVersion"].clone();
+        }
+        let (_, stored) = req(&a, Method::Get, &item, Value::Null);
+        assert_eq!(
+            stored["metadata"]["resourceVersion"], last,
+            "the rewrite was persisted: {stored}"
+        );
+    }
 }

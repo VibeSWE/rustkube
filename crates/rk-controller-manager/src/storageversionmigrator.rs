@@ -1,37 +1,48 @@
 //! Storage version migrator (upstream `pkg/controller/storageversionmigrator`:
 //! the `ResourceVersionController` plus the `SVMController`, KEP-4192, GA in
-//! v1.37), keyed by `StorageVersionMigration` name:
+//! v1.37), keyed by `StorageVersionMigration` name. Every pass works on the
+//! migration as freshly read from the server (never a stale cache copy):
 //!
 //! 1. A migration already `Succeeded=True` or `Failed=True` is final.
-//! 2. Without `status.resourceVersion`, `spec.resource` is resolved through
-//!    the manager's [`ResourceRegistry`] (refreshed once from the server's
-//!    discovery when the resource is unknown). A resource that is not
-//!    served (or cannot be listed) gets `Failed=True`
-//!    ([`REASON_FAILED`]); otherwise the collection's current list
-//!    `resourceVersion` (one `limit=1` list, as upstream) is stamped into
-//!    `status.resourceVersion` with `Running=True` ([`REASON_RUNNING`]).
-//! 3. A running migration then completes: `Running=False`,
-//!    `Succeeded=True` ([`REASON_SUCCEEDED`]).
+//! 2. `spec.resource` is resolved through the manager's [`ResourceRegistry`]
+//!    (refreshed once from the server's discovery when the resource is
+//!    unknown) on EVERY pass, resumed migrations included. A resource that
+//!    is not served (or cannot be listed or patched) gets `Failed=True`
+//!    ([`REASON_FAILED`]).
+//! 3. Without `status.resourceVersion`, the collection's current list
+//!    `resourceVersion` (one `limit=1` list, as upstream) is stamped with
+//!    `Running=True` ([`REASON_RUNNING`]).
+//! 4. Every object of the resource is then rewritten: the collection is
+//!    paged through ([`REWRITE_PAGE`] items per `limit` / `continue` page)
+//!    and each object gets an empty JSON merge patch (`{}`). The API server
+//!    never elides a write of this controller's identity as a byte-identical
+//!    no-op (`rk_apiserver::STORAGE_VERSION_MIGRATOR_USER`), so each object
+//!    is re-encoded at the CURRENT storage version of its resource (a
+//!    custom resource whose CRD moved its storage version) and re-sealed
+//!    under the CURRENT KMS write key (Secrets after a key rotation). An
+//!    object deleted meanwhile is skipped; any other failure retries the
+//!    whole (idempotent) pass with backoff.
+//! 5. The migration completes: `Running=False`, `Succeeded=True`
+//!    ([`REASON_SUCCEEDED`]).
 //!
-//! RustKube stores every built-in and custom resource in exactly one
-//! (storage) version, so every object is already encoded at the version the
-//! migration asks for: the upstream per-object rewrite pass (an empty
-//! server-side apply of each object) would be a no-op write and is not
-//! issued. Every status write is a compare-and-swap on the observed
-//! `resourceVersion` (a `409` re-reads and retries), so the controller is
-//! idempotent and never reverts a terminal condition.
+//! Every status write is a compare-and-swap on the `resourceVersion` just
+//! read; a `409` re-reads the migration and finishes it at most once more,
+//! so the controller is idempotent and never reverts a terminal condition.
 
 use rk_api_meta::{Condition, ListOptions, Time};
 use rk_api_storagemigration::StorageVersionMigration;
-use rk_client_api::{ClientError, CollectionRef, GroupVersionResource, RkClient, UpdateOptions};
+use rk_client_api::{
+    ClientError, CollectionRef, GetOptions, GroupVersionResource, ObjectRef, PatchBody,
+    PatchOptions, ResourceObject, RkClient, UpdateOptions,
+};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
 };
 use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
-use crate::registry::ResourceRegistry;
-use crate::resource::Kube;
+use crate::registry::{ResourceInfo, ResourceRegistry};
+use crate::resource::{Kube, decode_object_meta};
 use crate::util::{ControllerContext, is_conflict, is_not_found};
 
 /// Upstream controller name (`names.StorageVersionMigratorController`).
@@ -55,6 +66,11 @@ pub const MESSAGE_NOT_MIGRATABLE: &str =
 pub const MESSAGE_RUNNING: &str = "The migration is running";
 /// `Succeeded` message.
 pub const MESSAGE_SUCCEEDED: &str = "The migration has succeeded";
+
+/// Objects listed per page of the rewrite pass.
+pub const REWRITE_PAGE: i64 = 500;
+/// The empty JSON merge patch that rewrites one object unchanged.
+const EMPTY_MERGE_PATCH: &[u8] = b"{}";
 
 /// Typed informer wrapper for `StorageVersionMigration`.
 pub type SvmObj = Kube<StorageVersionMigration>;
@@ -128,25 +144,38 @@ pub fn set_condition(
     }
 }
 
-/// The served [`GroupVersionResource`] of `group` / `resource` in `registry`
-/// (any served version: they share one storage and one list revision).
+/// The served resource of `group` / `resource` in `registry` (any served
+/// version: they share one storage and one list revision, and the API
+/// server encodes every write at the resource's storage version).
 #[must_use]
-pub fn resolve(
-    registry: &ResourceRegistry,
-    group: &str,
-    resource: &str,
-) -> Option<GroupVersionResource> {
+pub fn resolve(registry: &ResourceRegistry, group: &str, resource: &str) -> Option<ResourceInfo> {
     registry
         .all()
         .into_iter()
         .find(|r| r.gvr.group == group && r.gvr.resource == resource)
-        .map(|r| r.gvr)
 }
 
-/// `true` for a list answer meaning "this resource cannot be migrated"
-/// (not served any more, or not listable) rather than a transient failure.
+/// `true` for an answer meaning "this resource cannot be migrated" (not
+/// served any more, or no `list` / `patch` verb) rather than a transient
+/// failure.
 fn not_migratable(err: &ClientError) -> bool {
     err.is_not_found() || err.is_method_not_allowed()
+}
+
+/// [`not_migratable`] for a rewrite (only the verb can be missing: a
+/// `404` there is an object deleted since the list).
+fn patch_not_allowed(err: &ControllerError) -> bool {
+    err.client_error()
+        .is_some_and(ClientError::is_method_not_allowed)
+}
+
+/// Outcome of [`StorageVersionMigrator::rewrite_all`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Rewrite {
+    /// Every listed object was rewritten (or deleted meanwhile).
+    Done,
+    /// The resource is not served any more, or cannot be listed / patched.
+    NotMigratable,
 }
 
 /// Storage version migration reconciler.
@@ -201,10 +230,10 @@ where
 
     /// Resolves `spec.resource` (refreshing the registry from discovery
     /// once when it is unknown). `Ok(None)`: not served.
-    async fn served_gvr(
+    async fn served_resource(
         &self,
         svm: &StorageVersionMigration,
-    ) -> Result<Option<GroupVersionResource>, ControllerError> {
+    ) -> Result<Option<ResourceInfo>, ControllerError> {
         let (group, resource) = (&svm.spec.resource.group, &svm.spec.resource.resource);
         if resource.is_empty() {
             return Ok(None);
@@ -246,6 +275,85 @@ where
         }
     }
 
+    /// Rewrites every object of `target` (see the module documentation),
+    /// skipping the migration object `own_uid` itself (a migration of
+    /// `storageversionmigrations` would otherwise conflict with its own
+    /// status writes forever).
+    async fn rewrite_all(
+        &self,
+        target: &ResourceInfo,
+        own_uid: &str,
+    ) -> Result<Rewrite, ControllerError> {
+        let collection = CollectionRef::cluster(target.gvr.clone());
+        let mut opts = ListOptions {
+            limit: REWRITE_PAGE,
+            ..ListOptions::default()
+        };
+        loop {
+            let page = match self
+                .ctx
+                .client
+                .list(&self.ctx.request, &collection, &opts)
+                .await
+            {
+                Ok(page) => page,
+                Err(e) if not_migratable(&e) => return Ok(Rewrite::NotMigratable),
+                Err(e) => return Err(ControllerError::from(e)),
+            };
+            for item in &page.items {
+                let meta = decode_object_meta(&item.body).map_err(ControllerError::from)?;
+                if meta.name.is_empty() || (!own_uid.is_empty() && meta.uid == own_uid) {
+                    continue;
+                }
+                let object = if meta.namespace.is_empty() {
+                    ObjectRef::cluster(target.gvr.clone(), meta.name)
+                } else {
+                    ObjectRef::namespaced(target.gvr.clone(), meta.namespace, meta.name)
+                };
+                // Unconditional: the server reads the latest object, so a
+                // write racing the list cannot fail the pass with `409`.
+                match self
+                    .ctx
+                    .sink
+                    .patch(
+                        &self.ctx.request,
+                        &object,
+                        PatchBody::merge_patch(EMPTY_MERGE_PATCH),
+                        &PatchOptions::default(),
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(e) if is_not_found(&e) => {}
+                    Err(e) if patch_not_allowed(&e) => return Ok(Rewrite::NotMigratable),
+                    Err(e) => return Err(e),
+                }
+            }
+            let next = page.continue_token();
+            if next.is_empty() {
+                return Ok(Rewrite::Done);
+            }
+            next.clone_into(&mut opts.continue_);
+        }
+    }
+
+    /// The migration `name` as stored now; `Ok(None)` when it is gone.
+    async fn fetch(&self, name: &str) -> Result<Option<SvmObj>, ControllerError> {
+        let target = ObjectRef::cluster(SvmObj::gvr(), name);
+        match self
+            .ctx
+            .client
+            .get(&self.ctx.request, &target, &GetOptions::default())
+            .await
+        {
+            Ok(raw) => SvmObj::decode(&raw.body)
+                .map(Some)
+                .map_err(ControllerError::from),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(ControllerError::from(e)),
+        }
+    }
+
     /// Writes `svm`'s status; `Ok(None)` when the migration is gone.
     async fn write_status(&self, svm: &SvmObj) -> Result<Option<SvmObj>, ControllerError> {
         match self
@@ -260,45 +368,81 @@ where
         }
     }
 
+    /// Sets the terminal condition `type_` on `svm` and writes it; on a
+    /// `409` the migration is re-read and, unless it finished or was
+    /// re-stamped meanwhile, the condition is written once more.
+    async fn finish(
+        &self,
+        mut svm: SvmObj,
+        type_: &str,
+        reason: &str,
+        message: &str,
+    ) -> Result<ReconcileAction, ControllerError> {
+        let stamped = svm.status.resource_version.clone();
+        set_condition(&mut svm, type_, reason, message, self.ctx.now());
+        match self.write_status(&svm).await {
+            Ok(_) => return Ok(ReconcileAction::Done),
+            Err(e) if is_conflict(&e) => {}
+            Err(e) => return Err(e),
+        }
+        let Some(mut fresh) = self.fetch(&svm.metadata.name).await? else {
+            return Ok(ReconcileAction::Done);
+        };
+        if phase(&fresh) == Phase::Finished || fresh.status.resource_version != stamped {
+            return Ok(ReconcileAction::Requeue);
+        }
+        set_condition(&mut fresh, type_, reason, message, self.ctx.now());
+        match self.write_status(&fresh).await {
+            Ok(_) => Ok(ReconcileAction::Done),
+            Err(e) if is_conflict(&e) => Ok(ReconcileAction::Requeue),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn sync(&self, name: &str) -> Result<ReconcileAction, ControllerError> {
         let Some(cached) = self.svms.get_cluster(name) else {
             return Ok(ReconcileAction::Done);
         };
-        if cached.metadata.deletion_timestamp.is_some() {
+        if cached.metadata.deletion_timestamp.is_some() || phase(&cached) == Phase::Finished {
             return Ok(ReconcileAction::Done);
         }
-        let mut svm: SvmObj = (*cached).clone();
+        // The cache may trail this controller's own last write (a requeue
+        // right after `Succeeded`): act only on the stored migration.
+        let Some(mut svm) = self.fetch(name).await? else {
+            return Ok(ReconcileAction::Done);
+        };
+        if svm.metadata.deletion_timestamp.is_some() || phase(&svm) == Phase::Finished {
+            return Ok(ReconcileAction::Done);
+        }
+        // Resolved on every pass: a resumed migration whose resource went
+        // away fails instead of succeeding.
+        let Some(target) = self.served_resource(&svm).await? else {
+            return self
+                .finish(svm, CONDITION_FAILED, REASON_FAILED, MESSAGE_NOT_MIGRATABLE)
+                .await;
+        };
         if phase(&svm) == Phase::Pending {
-            let rv = match self.served_gvr(&svm).await? {
-                Some(gvr) => self.latest_resource_version(gvr).await?,
-                None => None,
+            let Some(rv) = self
+                .latest_resource_version(target.gvr.clone())
+                .await?
+                .filter(|rv| !rv.is_empty())
+            else {
+                return self
+                    .finish(svm, CONDITION_FAILED, REASON_FAILED, MESSAGE_NOT_MIGRATABLE)
+                    .await;
             };
-            let now = self.ctx.now();
-            match rv {
-                Some(rv) if !rv.is_empty() => {
-                    svm.status.resource_version = rv;
-                    set_condition(
-                        &mut svm,
-                        CONDITION_RUNNING,
-                        REASON_RUNNING,
-                        MESSAGE_RUNNING,
-                        now,
-                    );
-                }
-                _ => {
-                    set_condition(
-                        &mut svm,
-                        CONDITION_FAILED,
-                        REASON_FAILED,
-                        MESSAGE_NOT_MIGRATABLE,
-                        now,
-                    );
-                }
-            }
+            svm.status.resource_version = rv;
+            set_condition(
+                &mut svm,
+                CONDITION_RUNNING,
+                REASON_RUNNING,
+                MESSAGE_RUNNING,
+                self.ctx.now(),
+            );
             match self.write_status(&svm).await {
                 Ok(Some(updated)) => svm = updated,
                 Ok(None) => return Ok(ReconcileAction::Done),
-                // A concurrent writer: re-read through the cache and retry.
+                // A concurrent writer: re-read and retry.
                 Err(e) if is_conflict(&e) => return Ok(ReconcileAction::Requeue),
                 Err(e) => return Err(e),
             }
@@ -306,19 +450,20 @@ where
         if phase(&svm) != Phase::Stamped {
             return Ok(ReconcileAction::Done);
         }
-        // Every object of the resource already sits at its single storage
-        // version (see the module documentation): the migration is complete.
-        set_condition(
-            &mut svm,
-            CONDITION_SUCCEEDED,
-            REASON_SUCCEEDED,
-            MESSAGE_SUCCEEDED,
-            self.ctx.now(),
-        );
-        match self.write_status(&svm).await {
-            Ok(_) => Ok(ReconcileAction::Done),
-            Err(e) if is_conflict(&e) => Ok(ReconcileAction::Requeue),
-            Err(e) => Err(e),
+        match self.rewrite_all(&target, &svm.metadata.uid).await? {
+            Rewrite::Done => {
+                self.finish(
+                    svm,
+                    CONDITION_SUCCEEDED,
+                    REASON_SUCCEEDED,
+                    MESSAGE_SUCCEEDED,
+                )
+                .await
+            }
+            Rewrite::NotMigratable => {
+                self.finish(svm, CONDITION_FAILED, REASON_FAILED, MESSAGE_NOT_MIGRATABLE)
+                    .await
+            }
         }
     }
 }
@@ -428,7 +573,8 @@ mod tests {
     fn resolution_uses_group_and_resource_only() {
         let reg = ResourceRegistry::builtin();
         let cm = resolve(&reg, "", "configmaps");
-        assert_eq!(cm.map(|g| g.version), Some("v1".to_owned()));
+        assert_eq!(cm.as_ref().map(|r| r.gvr.version.as_str()), Some("v1"));
+        assert_eq!(cm.map(|r| r.namespaced), Some(true));
         assert!(resolve(&reg, "apps", "deployments").is_some());
         assert!(resolve(&reg, "", "deployments").is_none());
         assert!(resolve(&reg, "surface.invalid", "widgets").is_none());

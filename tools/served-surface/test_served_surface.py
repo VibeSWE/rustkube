@@ -695,6 +695,11 @@ def prove_storagemigration(k: Kubectl) -> dict:
         api_resources(k, "storagemigration.k8s.io") == {"storageversionmigrations.storagemigration.k8s.io"},
         "kubectl api-resources --api-group=storagemigration.k8s.io does not list exactly storageversionmigrations",
     )
+    # A target object that predates the migration must be rewritten by it
+    # (its resourceVersion moves even though nothing in it changed).
+    k.run("delete", "configmap", "surface-svm-target", "-n", "default", "--ignore-not-found=true")
+    k.ok("create", "configmap", "surface-svm-target", "-n", "default", "--from-literal=k=v")
+    target_rv = k.json("get", "configmap", "surface-svm-target", "-n", "default")["metadata"]["resourceVersion"]
     k.ok("create", "-f", "-", stdin=SVM)
 
     def finished(name: str, cond: str):
@@ -711,6 +716,12 @@ def prove_storagemigration(k: Kubectl) -> dict:
     expect(rv.isdigit() and int(rv) > 0, f"status.resourceVersion not stamped: {got.get('status')}")
     expect("Failed" not in conds, f"unexpected Failed condition: {conds}")
     expect(conds.get("Running", {}).get("status") == "False", f"Running must be False once Succeeded: {conds}")
+    target = k.json("get", "configmap", "surface-svm-target", "-n", "default")
+    expect(
+        int(target["metadata"]["resourceVersion"]) > int(target_rv) and target.get("data") == {"k": "v"},
+        f"the migration did not rewrite configmap surface-svm-target (resourceVersion {target_rv} -> {target['metadata']['resourceVersion']})",
+    )
+    k.ok("delete", "configmap", "surface-svm-target", "-n", "default")
     row = k.ok("get", "storageversionmigration", "surface-svm", "--no-headers").split()
     expect(row[:1] == ["surface-svm"], f"kubectl get storageversionmigration: {row}")
     got["spec"]["resource"]["resource"] = "secrets"

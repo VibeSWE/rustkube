@@ -47,7 +47,7 @@ use crate::admission_sync::run_admission_config_sync;
 use crate::audit::{AuditSink, AuditingLoopback};
 use crate::authz::{
     BootstrapPhaseGate, BootstrapPlan, StartupRbac, load_rbac_for_startup,
-    load_rbac_snapshot_from_store,
+    load_rbac_snapshot_from_store, read_rbac_migration_marker,
 };
 use crate::bootstrap::{
     bootstrap_cluster_with_outcome, reconcile_kubernetes_service_endpoints,
@@ -70,6 +70,16 @@ use crate::server::{
 use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
 use crate::store::{EncryptionMarkerCheck, ServerStore, check_or_init_encryption_marker};
 use crate::volume_controllers::{VolumeControllersHandle, start_volume_controllers};
+
+/// `true` while the store's RBAC migration marker is behind this binary's
+/// [`crate::rbac_migration::latest_marker`] (an unreadable marker counts as
+/// pending: the caller re-checks after its backoff).
+async fn rbac_migrations_pending<S: rk_store_api::KvStore>(store: &S) -> bool {
+    match read_rbac_migration_marker(store).await {
+        Ok(marker) => crate::rbac_migration::pending(marker.as_deref()),
+        Err(_) => true,
+    }
+}
 
 /// Lease name for the HA controller-manager (upstream Kubernetes standard).
 pub const CONTROLLER_MANAGER_LEASE_NAME: &str = "kube-controller-manager";
@@ -322,7 +332,39 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
             }
             res = Box::pin(load_rbac_for_startup(&store)) => res,
         };
+        let migrations_pending = matches!(
+            startup_rbac,
+            Ok(StartupRbac::Loaded(_, BootstrapPlan::Steady))
+        ) && Box::pin(rbac_migrations_pending(&store)).await;
         match startup_rbac {
+            Ok(StartupRbac::Loaded(_rbac, BootstrapPlan::Steady)) if migrations_pending => {
+                // An already bootstrapped cluster restarted on a binary with
+                // newer one-time RBAC migrations (`rbac_migration::MIGRATIONS`,
+                // e.g. the grants of controllers this binary runs): ONLY the
+                // Raft leader applies them, through the same `Steady`
+                // bootstrap a single-node server runs on every boot (it
+                // creates nothing else that is absent). EVERY voter keeps
+                // re-checking until the replicated marker is current before
+                // publishing its snapshot / readiness, so no controller runs
+                // without its grant. A leader on an older binary leaves the
+                // marker alone; the voters wait for the next leader.
+                if ha_store.leader_hint() == ha_store.id() {
+                    let _active = bootstrap_gate.activate();
+                    let _outcome = tokio::select! {
+                        () = bg_signal.cancelled() => {
+                            drain_join_set(&mut tasks).await;
+                            return;
+                        }
+                        res = Box::pin(bootstrap_cluster_with_outcome(
+                            &bootstrap_loopback,
+                            &store,
+                            &config,
+                            apiserver_port,
+                            BootstrapPlan::Steady,
+                        )) => res,
+                    };
+                }
+            }
             Ok(StartupRbac::Loaded(mut rbac, BootstrapPlan::Steady)) => {
                 // Already bootstrapped (steady-state follower or cluster restart).
                 // Under `--disable-agent` the loaded snapshot must NOT still bind

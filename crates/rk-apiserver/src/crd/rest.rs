@@ -228,6 +228,12 @@ impl<'a> CrWrite<'a> {
             patch: false,
         }
     }
+
+    /// [`WriteOpts::storage_rewrite`] for a custom resource write.
+    fn storage_rewrite(&self) -> bool {
+        self.identity
+            .is_some_and(|id| id.username == crate::pipeline::STORAGE_VERSION_MIGRATOR_USER)
+    }
 }
 
 /// What a fenced custom resource write stores (`None` at the call site: a
@@ -2154,7 +2160,12 @@ where
             },
             _ => Encode::Full(&obj),
         };
-        if with_conversions(|| enc.bytes(&r.crd, &r.ver)).await? == entry.value.as_ref() {
+        // A storage migration rewrite always commits (see
+        // `WriteOpts::storage_rewrite`); a changed storage version already
+        // differs in bytes, a rotated KMS key does not.
+        if !w.storage_rewrite()
+            && with_conversions(|| enc.bytes(&r.crd, &r.ver)).await? == entry.value.as_ref()
+        {
             return Ok(old);
         }
         let PutOutcome::Committed(put) = self
