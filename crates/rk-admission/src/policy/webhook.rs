@@ -25,7 +25,7 @@ use rk_api_admissionregistration::{
     MatchCondition, MutatingWebhook, MutatingWebhookConfiguration, RuleWithOperations,
     ValidatingWebhook, ValidatingWebhookConfiguration, WebhookClientConfig,
 };
-use rk_api_meta::validation::{ErrorList, FieldPath, webhook_service_path_errors};
+use rk_api_meta::validation::{ErrorList, FieldPath, first_webhook_service_path_error};
 use rk_api_meta::{LabelSelector, Status};
 use serde_json::{Map, Value, json};
 
@@ -166,26 +166,33 @@ impl WebhookTarget {
     }
 
     /// Re-checks a Service target's `path` against the upstream
-    /// `ValidateWebhookService` segment rule before any byte is sent
-    /// (defence in depth for a configuration stored before that rule was
-    /// enforced): no `..` / `.` traversal, query, fragment, escapes or
-    /// control characters reach the request line. `Url` targets were
-    /// checked by [`parse_webhook_url`].
+    /// `ValidateWebhookService` rule before any byte is sent (a stored
+    /// configuration compiles whatever its path — REST validation refuses
+    /// bad paths on every write — so this per-call guard is what keeps a
+    /// legacy relative / traversal / query / fragment / control-character
+    /// path off the request line). Allocation-free when the path is valid;
+    /// the error never echoes the path (a legacy query may carry
+    /// credentials). `Url` targets were checked by [`parse_webhook_url`].
     ///
     /// # Errors
-    /// The first failure, for the caller to treat as a call failure under
-    /// the webhook's `failurePolicy`.
+    /// A fixed reason, for the caller to treat as a call failure under the
+    /// webhook's `failurePolicy` (only that webhook fails; its siblings
+    /// stay installed and active).
     pub fn checked_service_path(&self) -> Result<(), String> {
         match self {
             Self::Url { .. } => Ok(()),
-            Self::Service { path, .. } => match webhook_service_path_errors(path).first() {
+            Self::Service { path, .. } => match first_webhook_service_path_error(path) {
                 None => Ok(()),
-                Some(why) => Err(format!(
-                    "invalid webhook clientConfig.service.path {path:?}: {why}"
-                )),
+                Some(why) => Err(invalid_service_path(why)),
             },
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_service_path(why: &'static str) -> String {
+    format!("configured webhook service path is invalid: {why}")
 }
 
 /// Parses and validates an `https` webhook URL (upstream
@@ -245,21 +252,16 @@ fn parse_target(c: &WebhookClientConfig) -> Result<WebhookTarget, String> {
                 );
             }
             // `""` / unset → `/` (upstream `ValidateWebhookService` accepts
-            // both). The full segment rule ([`webhook_service_path_errors`])
-            // is enforced by REST validation on every write and again per
-            // call ([`WebhookTarget::checked_service_path`], under the
-            // `failurePolicy`) — never by skipping an already stored
-            // configuration here, which would fail open.
+            // both). Any other path compiles AS IS: the upstream rule is
+            // enforced by REST validation on every write and again per call
+            // ([`WebhookTarget::checked_service_path`], under this webhook's
+            // `failurePolicy`) — never here, where a refusal would skip the
+            // whole stored configuration (its valid siblings included) and
+            // fail open.
             let path = match svc.path.as_deref() {
-                None | Some("") => "/",
-                Some(p) => p,
+                None | Some("") => "/".to_owned(),
+                Some(p) => p.to_owned(),
             };
-            if !path.starts_with('/') {
-                return Err(format!(
-                    "clientConfig.service.path: Invalid value: {path:?}: must start with a '/'"
-                ));
-            }
-            let path = path.to_owned();
             let port = svc.port.unwrap_or(443);
             let port = u16::try_from(port).ok().filter(|p| *p > 0).ok_or_else(|| {
                 format!("clientConfig.service.port: Invalid value: {port}: port is not valid: must be between 1 and 65535, inclusive")

@@ -101,8 +101,7 @@ where
     p.hooks.client.tls_config(ca)?;
     let target = target_of(&client)?;
     let (addrs, server_name) = p.webhook_address(&target).await?;
-    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if left.is_zero() {
+    if deadline <= tokio::time::Instant::now() {
         return Err(deadline_exceeded());
     }
     let ep = Endpoint {
@@ -112,7 +111,8 @@ where
         path: target.path(),
         ca_bundle: ca,
     };
-    p.hooks.client.post(&ep, body, left).await
+    // The same absolute deadline, never a fresh `now + left` budget.
+    p.hooks.client.post_until(&ep, body, deadline).await
 }
 
 impl<S> ConversionTransport for WebhookConversionTransport<S>

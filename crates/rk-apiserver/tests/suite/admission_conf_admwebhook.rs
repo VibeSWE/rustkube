@@ -83,6 +83,7 @@ async fn slow_webhook_timeout_matches_upstream() {
         api.set_validating_webhook_configurations(&[validating("slow", vec![hook])])
             .unwrap();
         let before = mock.count(SLOW);
+        let queries_before = mock.queries().len();
         let start = Instant::now();
         let r = req(
             &api,
@@ -94,13 +95,12 @@ async fn slow_webhook_timeout_matches_upstream() {
         let took = start.elapsed();
         assert_eq!(r.code, want, "case {i}: {}", r.body);
         assert_eq!(mock.count(SLOW), before + 1, "case {i}: webhook not called");
-        assert!(
-            mock.queries()
-                .iter()
-                .rev()
-                .any(|(p, q)| p == SLOW && q == query),
-            "case {i}: expected ?{query}, got {:?}",
-            mock.queries()
+        // Exactly THIS request, with exactly this query.
+        let fresh = mock.queries().split_off(queries_before);
+        assert_eq!(
+            fresh,
+            vec![(SLOW.to_owned(), query.to_owned())],
+            "case {i}: expected one request with ?{query}"
         );
         if timeout == Some(1) {
             // Strictly bounded by the 1s timeout, not the 2s latency.
@@ -399,43 +399,49 @@ async fn webhooks_cannot_mutate_or_block_webhook_configurations() {
     assert_eq!(mock.count("/always-deny"), 1);
 }
 
-/// A stored Service `path` that only the strict segment rule refuses (never
-/// writable through REST) stays installed — skipping it would fail open —
-/// and every call fails BEFORE a byte is sent: `Fail` rejects, `Ignore`
-/// admits. An empty stored path reaches the webhook at `/`.
+/// A stored Service `path` the upstream rule refuses (never writable
+/// through REST) still compiles — skipping the configuration would fail
+/// open, taking its valid siblings with it — and every call of THAT webhook
+/// fails before any TCP connection is made: `Fail` rejects, `Ignore`
+/// admits, the path is never echoed. An empty stored path reaches `/`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stored_traversal_service_path_is_never_sent() {
+async fn stored_invalid_service_path_is_never_sent() {
     let p = pki();
-    let mock = serve(&p, Arc::new(|_path, review| ok(allow(review)))).await;
+    let mock = serve(
+        &p,
+        Arc::new(|path, review| match path {
+            "/deny" => ok(deny(review, 403, "sibling webhook denies")),
+            _ => ok(allow(review)),
+        }),
+    )
+    .await;
     let api = pipeline(&p, mock.port, true);
     create_hooks_service(&api).await;
     let ca = ca_b64(&p);
+    let install = |hooks: Vec<Value>| {
+        let stored = StoredAdmissionConfig {
+            validating_webhooks: vec![validating("stored", hooks)],
+            ..StoredAdmissionConfig::default()
+        };
+        let skipped = api.install_stored_admission_config(&stored);
+        assert!(skipped.is_empty(), "skipped (fail-open): {skipped:?}");
+    };
     for (i, (path, policy, want)) in [
         ("/../etc/passwd", "Fail", 500),
         ("/hook/%2e%2e", "Fail", 500),
-        ("/../etc/passwd", "Ignore", 201),
-        ("", "Fail", 201),
+        ("/hook?token=SECRET-TOKEN", "Fail", 500),
+        ("relative", "Fail", 500),
+        ("relative", "Ignore", 201),
     ]
     .into_iter()
     .enumerate()
     {
-        let stored = StoredAdmissionConfig {
-            validating_webhooks: vec![validating(
-                "stored",
-                vec![webhook(
-                    "stored.k8s.io",
-                    svc_client(path, &ca),
-                    &json!({"failurePolicy": policy}),
-                )],
-            )],
-            ..StoredAdmissionConfig::default()
-        };
-        let skipped = api.install_stored_admission_config(&stored);
-        assert!(
-            skipped.is_empty(),
-            "case {i} skipped (fail-open): {skipped:?}"
-        );
-        let before = mock.calls().len();
+        install(vec![webhook(
+            "stored.k8s.io",
+            svc_client(path, &ca),
+            &json!({"failurePolicy": policy}),
+        )]);
+        let (calls, conns) = (mock.calls().len(), mock.connections());
         let r = req(
             &api,
             Method::Post,
@@ -444,25 +450,134 @@ async fn stored_traversal_service_path_is_never_sent() {
         )
         .await;
         assert_eq!(r.code, want, "case {i} {path:?} {policy}: {}", r.body);
-        if path.is_empty() {
-            assert_eq!(mock.count("/"), 1, "empty path must reach `/`");
-            assert!(
-                mock.queries()
-                    .iter()
-                    .any(|(p, q)| p == "/" && q == "timeout=5s"),
-                "{:?}",
-                mock.queries()
-            );
-        } else {
-            assert_eq!(mock.calls().len(), before, "case {i}: {path:?} was sent");
-        }
+        // No TCP connection was even accepted, let alone a request.
+        assert_eq!(mock.connections(), conns, "case {i}: {path:?} dialed");
+        assert_eq!(mock.calls().len(), calls, "case {i}: {path:?} sent");
         if want == 500 {
             let msg = r.body["message"].as_str().unwrap();
             assert!(
                 msg.contains("failed calling webhook \"stored.k8s.io\"")
-                    && msg.contains("invalid webhook clientConfig.service.path"),
+                    && msg.contains("configured webhook service path is invalid"),
                 "{msg}"
             );
+            assert!(!msg.contains(path), "path echoed: {msg}");
+            assert!(!msg.contains("SECRET"), "path echoed: {msg}");
         }
+    }
+
+    // A bad sibling only fails itself: the valid webhook of the SAME stored
+    // configuration stays installed and enforcing.
+    install(vec![
+        webhook(
+            "bad.k8s.io",
+            svc_client("relative", &ca),
+            &json!({"failurePolicy": "Ignore"}),
+        ),
+        webhook("good.k8s.io", svc_client("/deny", &ca), &json!({})),
+    ]);
+    let r = req(&api, Method::Post, CMS, &cm("sibling", &json!({}))).await;
+    assert_eq!(r.code, 403, "{}", r.body);
+    assert_eq!(mock.count("/deny"), 1);
+
+    // An empty stored path is sent to `/`.
+    install(vec![webhook(
+        "stored.k8s.io",
+        svc_client("", &ca),
+        &json!({}),
+    )]);
+    let queries_before = mock.queries().len();
+    let r = req(&api, Method::Post, CMS, &cm("empty-path", &json!({}))).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    assert_eq!(
+        mock.queries().split_off(queries_before),
+        vec![("/".to_owned(), "timeout=5s".to_owned())]
+    );
+}
+
+/// `MutatingAdmissionPolicy`: every single mutation is followed by
+/// defaulting, so the policy's NEXT mutation already sees the defaulted
+/// init container (upstream `dispatchOne`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mutating_policy_defaults_between_its_own_mutations() {
+    let p = pki();
+    let api = pipeline(&p, 1, true);
+    let map: MutatingAdmissionPolicy = decode(&json!({
+        "metadata": {"name": "init"},
+        "spec": {
+            "failurePolicy": "Fail",
+            "reinvocationPolicy": "Never",
+            "matchConstraints": {"resourceRules": pod_rule()},
+            "mutations": [
+                {"patchType": "JSONPatch", "jsonPatch": {"expression":
+                    "[JSONPatch{op: 'add', path: '/spec/initContainers', value: [{'name': 'added', 'image': 'busybox'}]}]"}},
+                {"patchType": "JSONPatch", "jsonPatch": {"expression":
+                    "[JSONPatch{op: 'add', path: '/metadata/labels', value: {'seen': object.spec.initContainers[0].terminationMessagePolicy}}]"}}
+            ]
+        }
+    }));
+    let mb: MutatingAdmissionPolicyBinding = decode(&json!({
+        "metadata": {"name": "init-binding"}, "spec": {"policyName": "init"}
+    }));
+    api.set_mutating_admission_policies(&[map], &[mb]).unwrap();
+    let r = req(&api, Method::Post, PODS, &pod("map-defaulted")).await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    assert_eq!(r.body["metadata"]["labels"]["seen"], "File", "{}", r.body);
+    let init = &r.body["spec"]["initContainers"][0];
+    assert_eq!(init["imagePullPolicy"], "Always", "{}", r.body);
+    assert_eq!(init["terminationMessagePath"], "/dev/termination-log");
+}
+
+/// `IfNeeded` reinvocation keys off the DECODED, not-yet-defaulted object:
+/// a later patch that only adds a field the decode drops changes nothing
+/// (no reinvocation, field gone), while a real change does reinvoke.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_field_patch_does_not_trigger_reinvocation() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|path, review| match path {
+            "/unknown" => ok(patch(
+                review,
+                &json!([{"op": "add", "path": "/bogusTopLevel", "value": "x"}]),
+            )),
+            "/label" => ok(patch(
+                review,
+                &json!([{"op": "add", "path": "/metadata/labels", "value": {"l": "v"}}]),
+            )),
+            _ => ok(allow(review)),
+        }),
+    )
+    .await;
+    let api = pipeline(&p, mock.port, true);
+    let ca = ca_b64(&p);
+    for (later, name, reinvocations) in [("/unknown", "unknown", 1), ("/label", "label", 2)] {
+        api.set_mutating_webhook_configurations(&[
+            mutating(
+                "a-watch",
+                vec![webhook(
+                    "watch.k8s.io",
+                    url_client(&mock, "/watch", &ca),
+                    &json!({"reinvocationPolicy": "IfNeeded"}),
+                )],
+            ),
+            mutating(
+                "b-later",
+                vec![webhook(
+                    "later.k8s.io",
+                    url_client(&mock, later, &ca),
+                    &json!({}),
+                )],
+            ),
+        ])
+        .unwrap();
+        let before = mock.count("/watch");
+        let r = req(&api, Method::Post, CMS, &cm(name, &json!({}))).await;
+        assert_eq!(r.code, 201, "{}", r.body);
+        assert!(r.body.get("bogusTopLevel").is_none(), "{}", r.body);
+        assert_eq!(
+            mock.count("/watch") - before,
+            reinvocations,
+            "{later}: watch webhook invocations"
+        );
     }
 }

@@ -450,6 +450,7 @@ fn map_apply_configuration_and_json_patch_chain() {
         namespace_object: None,
         merge_schema: &BuiltinMergeSchema,
         authorizer: None,
+        defaulter: None,
     };
     let out = set.hooks()[0]
         .invoke(&obj, &m, &ParamSnapshot::default())
@@ -483,6 +484,7 @@ fn map_failure_policy_and_invalid_specs() {
         namespace_object: None,
         merge_schema: &BuiltinMergeSchema,
         authorizer: None,
+        defaulter: None,
     };
     let hook = |p: &MutatingAdmissionPolicy| {
         MutatingPolicySet::new(
@@ -994,6 +996,7 @@ fn map_mutations_share_one_cost_budget() {
         namespace_object: None,
         merge_schema: &BuiltinMergeSchema,
         authorizer: None,
+        defaulter: None,
     };
     let err = set.hooks()[0]
         .invoke(&obj, &m, &ParamSnapshot::default())
@@ -1179,6 +1182,7 @@ fn map_adds_udp_port_next_to_tcp_port() {
         namespace_object: None,
         merge_schema: &BuiltinMergeSchema,
         authorizer: None,
+        defaulter: None,
     };
     let out = set.hooks()[0]
         .invoke(&obj, &m, &ParamSnapshot::default())

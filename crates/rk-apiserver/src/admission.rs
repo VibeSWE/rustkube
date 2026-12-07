@@ -51,7 +51,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::pipeline::{ApiPipeline, WriteOpts};
 use crate::registry::{self, ResourceDef};
-use crate::webhook::dispatch::{from_value, to_value};
+use crate::webhook::dispatch::{Retype, TypedRetype, from_value, to_value};
 
 /// An admission plugin configured on an [`ApiPipeline`]
 /// ([`ApiPipeline::with_admission_plugin`]). Plugins run, in registration
@@ -940,7 +940,14 @@ impl<S: KvStore> ApiPipeline<S> {
         });
         if let Some(req) = &hooks {
             let mut v = token_request_value(&tr)?;
-            Box::pin(self.hooks_mutate(req, &mut v, None, None)).await?;
+            // Re-typed + defaulted after every mutation (e.g. a cleared
+            // `spec.expirationSeconds` is back to 3600; a mutation that no
+            // longer decodes fails closed).
+            let retype: &dyn Retype = &TypedRetype::<TokenRequest> {
+                default: rk_api_authentication::defaults::apply_defaults_token_request,
+                encode: token_request_value,
+            };
+            Box::pin(self.hooks_mutate_retyped(req, &mut v, None, None, Some(retype))).await?;
             tr = from_value(&v).map_err(|e| {
                 ApiError::internal(format!(
                     "mutating admission produced an invalid TokenRequest: {e}"

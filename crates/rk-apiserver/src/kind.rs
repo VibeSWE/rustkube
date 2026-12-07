@@ -4592,7 +4592,8 @@ mod admission_config {
     };
     use rk_api_meta::LabelSelector;
     use rk_api_meta::validation::{
-        ErrorList, FieldError, FieldPath, validate_label_selector, webhook_service_path_errors,
+        ErrorList, FieldError, FieldPath, validate_label_selector, webhook_service_path_echo,
+        webhook_service_path_errors,
     };
 
     use super::types::{
@@ -4645,11 +4646,15 @@ mod admission_config {
     ) {
         let p = FieldPath::new("webhooks").index(i);
         // Upstream `ValidateWebhookService` `path` rule: one `Invalid` per
-        // failure, valued with the whole path.
+        // failure (bounded count), valued with the (bounded) path.
         if let Some(path) = service_path {
-            let pp = p.child("clientConfig").child("service").child("path");
-            for why in webhook_service_path_errors(path) {
-                errs.push(FieldError::invalid(&pp, path, why));
+            let found = webhook_service_path_errors(path);
+            if !found.is_empty() {
+                let pp = p.child("clientConfig").child("service").child("path");
+                let shown = webhook_service_path_echo(path);
+                for why in found {
+                    errs.push(FieldError::invalid(&pp, shown.as_str(), why));
+                }
             }
         }
         if !name.is_empty() && name.split('.').filter(|s| !s.is_empty()).count() < 3 {

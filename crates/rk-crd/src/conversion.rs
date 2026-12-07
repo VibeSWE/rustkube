@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rk_api_apiextensions::{WebhookClientConfig, WebhookConversion};
 use rk_api_meta::validation::{
     ErrorList, FieldError, FieldPath, validate_annotations, validate_labels,
-    webhook_service_path_errors,
+    webhook_service_path_echo, webhook_service_path_errors,
 };
 use serde_json::{Map, Value, json};
 
@@ -189,8 +189,12 @@ fn validate_client(c: &WebhookClientConfig, cp: &FieldPath, errs: &mut ErrorList
             // Upstream `ValidateWebhookService` `path` rule (shared with
             // admission webhooks): no traversal, query or fragment.
             if let Some(p) = s.path.as_deref() {
-                for why in webhook_service_path_errors(p) {
-                    errs.push(FieldError::invalid(&sp.child("path"), p, why));
+                let found = webhook_service_path_errors(p);
+                if !found.is_empty() {
+                    let shown = webhook_service_path_echo(p);
+                    for why in found {
+                        errs.push(FieldError::invalid(&sp.child("path"), shown.as_str(), why));
+                    }
                 }
             }
             if let Some(port) = s.port.filter(|p| !(1..=65535).contains(p)) {

@@ -675,20 +675,49 @@ impl WebhookClient {
         Ok(fresh)
     }
 
-    /// POSTs `body` to `ep` within `timeout`; returns the `2xx` response
-    /// body.
+    /// POSTs `body` to `ep` within `timeout` (from now); returns the `2xx`
+    /// response body. See [`Self::post_until`].
     ///
     /// # Errors
-    /// [`CallError::Trust`] for an unusable trust configuration (checked
-    /// before dialing), [`CallError::Call`] for an empty address list, a
-    /// refused destination ([`check_destination`], checked on every candidate
-    /// before dialing) and everything else.
+    /// As [`Self::post_until`].
     pub async fn post(
         &self,
         ep: &Endpoint<'_>,
         body: Vec<u8>,
         timeout: Duration,
     ) -> Result<Vec<u8>, CallError> {
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
+        self.post_before(ep, body, deadline).await
+    }
+
+    /// POSTs `body` to `ep` before the caller's absolute `deadline` — the
+    /// SAME instant that already bounded the caller's address lookup, so
+    /// destination checks, TLS setup, dial, handshake and the HTTP exchange
+    /// never get a fresh budget; returns the `2xx` response body.
+    ///
+    /// # Errors
+    /// [`CallError::Trust`] for an unusable trust configuration (checked
+    /// before dialing), [`CallError::Call`] for a passed deadline, an empty
+    /// address list, a refused destination ([`check_destination`], checked
+    /// on every candidate before dialing) and everything else.
+    pub async fn post_until(
+        &self,
+        ep: &Endpoint<'_>,
+        body: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<u8>, CallError> {
+        self.post_before(ep, body, Some(deadline)).await
+    }
+
+    async fn post_before(
+        &self,
+        ep: &Endpoint<'_>,
+        body: Vec<u8>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Vec<u8>, CallError> {
+        if deadline.is_some_and(|dl| dl <= tokio::time::Instant::now()) {
+            return Err(post_failed(ep, "context deadline exceeded"));
+        }
         if ep.addrs.is_empty() {
             return Err(call("webhook endpoint has no destination addresses"));
         }
@@ -702,7 +731,6 @@ impl WebhookClient {
                 ep.server_name
             ))
         })?;
-        let deadline = tokio::time::Instant::now().checked_add(timeout);
         let fut = self.exchange(cfg, ep, name, bundle, Bytes::from(body), deadline);
         match deadline {
             Some(dl) => match tokio::time::timeout_at(dl, fut).await {

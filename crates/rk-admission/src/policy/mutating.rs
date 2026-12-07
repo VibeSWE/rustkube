@@ -187,13 +187,24 @@ pub struct MutateInputs<'a> {
     pub merge_schema: &'a dyn MergeSchema,
     /// The `authorizer` library's authorizer (the requesting user).
     pub authorizer: Option<&'a dyn CelAuthorizer>,
+    /// Scheme / CRD defaulting re-applied to the object after EVERY single
+    /// mutation (upstream `policy/mutating/dispatcher.go` `dispatchOne`:
+    /// decode + `Default` per mutation), so the next mutation of the same
+    /// policy sees defaulted fields. An error (the mutated object no longer
+    /// decodes) is a policy failure under its `failurePolicy`.
+    pub defaulter: Option<&'a MutationDefaulter>,
 }
+
+/// Re-defaults (decode + `Default` + encode) an object after one mutation
+/// ([`MutateInputs::defaulter`]); `Err` when it no longer decodes.
+pub type MutationDefaulter = dyn Fn(&mut Value) -> Result<(), String> + Sync;
 
 impl core::fmt::Debug for MutateInputs<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("MutateInputs")
             .field("inp", &self.inp)
             .field("authorizer", &self.authorizer.is_some())
+            .field("defaulter", &self.defaulter.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -390,6 +401,9 @@ impl MutatingPolicyHook {
                 cost = ev.cost_used();
                 let out = eval_to_json(out?)?;
                 apply_mutation(&mut cur, *ty, &out, m.merge_schema)?;
+                if let Some(default) = m.defaulter {
+                    default(&mut cur)?;
+                }
             }
         }
         Ok(applied.then_some(cur))

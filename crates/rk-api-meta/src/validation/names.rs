@@ -758,16 +758,27 @@ pub fn name_is_dns1035_label(name: &str, prefix: bool) -> Vec<String> {
     }
 }
 
+/// Most `clientConfig.service.path` failures [`webhook_service_path_errors`]
+/// reports: diagnostics stay O(1) however many segments a path has.
+pub const WEBHOOK_SERVICE_PATH_MAX_ERRORS: usize = 4;
+
+/// Longest prefix of a `clientConfig.service.path` echoed back as a field
+/// error's value ([`webhook_service_path_echo`]).
+pub const WEBHOOK_SERVICE_PATH_ECHO_MAX: usize = 256;
+
 /// The `path` rule of `k8s.io/apiserver/pkg/util/webhook`
 /// `ValidateWebhookService` (admission webhooks and CRD conversion webhooks
 /// share it): the error details for `clientConfig.service.path`, each one a
-/// separate `field.Invalid` carrying the whole path as its value.
+/// separate `field.Invalid` (valued with [`webhook_service_path_echo`]),
+/// at most [`WEBHOOK_SERVICE_PATH_MAX_ERRORS`] of them.
 ///
 /// * `""` and `"/"` are valid (the request goes to `/`); `"//"` is not;
 /// * otherwise the path must start with `/`; one trailing `/` is allowed;
 /// * every `/`-separated segment must be non-empty and a DNS-1123
 ///   subdomain — so no `..` / `.` traversal, no `%`-escapes, no query
 ///   (`?`), fragment (`#`), whitespace, `@` or upper case.
+///
+/// Empty exactly when [`first_webhook_service_path_error`] is `None`.
 #[must_use]
 pub fn webhook_service_path_errors(path: &str) -> Vec<String> {
     let mut errs = Vec::new();
@@ -787,6 +798,9 @@ pub fn webhook_service_path_errors(path: &str) -> Vec<String> {
     let rest = chars.as_str();
     let rest = rest.strip_suffix('/').unwrap_or(rest);
     for (i, step) in rest.split('/').enumerate() {
+        if errs.len() >= WEBHOOK_SERVICE_PATH_MAX_ERRORS {
+            break;
+        }
         if step.is_empty() {
             errs.push(format!("segment[{i}] may not be empty"));
             continue;
@@ -795,7 +809,53 @@ pub fn webhook_service_path_errors(path: &str) -> Vec<String> {
             errs.push(format!("segment[{i}]: {failure}"));
         }
     }
+    errs.truncate(WEBHOOK_SERVICE_PATH_MAX_ERRORS);
     errs
+}
+
+/// The first `clientConfig.service.path` failure of
+/// [`webhook_service_path_errors`] as a fixed reason, without allocating
+/// and without echoing the path (the per-call guard of an already stored
+/// configuration). `None` when the path is valid.
+#[must_use]
+pub fn first_webhook_service_path_error(path: &str) -> Option<&'static str> {
+    if path.is_empty() || path == "/" {
+        return None;
+    }
+    if path == "//" {
+        return Some("segment may not be empty");
+    }
+    let Some(rest) = path.strip_prefix('/') else {
+        return Some("must start with a '/'");
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    for step in rest.split('/') {
+        if step.is_empty() {
+            return Some("segment may not be empty");
+        }
+        if step.len() > DNS1123_SUBDOMAIN_MAX_LENGTH || !matches_dns1123_subdomain(step.as_bytes())
+        {
+            return Some("segment must be a lowercase RFC 1123 subdomain");
+        }
+    }
+    None
+}
+
+/// `path` as echoed in a `service.path` field error: at most
+/// [`WEBHOOK_SERVICE_PATH_ECHO_MAX`] bytes (cut on a character boundary,
+/// then `...`), so every reported error is bounded.
+#[must_use]
+pub fn webhook_service_path_echo(path: &str) -> String {
+    if path.len() <= WEBHOOK_SERVICE_PATH_ECHO_MAX {
+        return path.to_owned();
+    }
+    let mut end = WEBHOOK_SERVICE_PATH_ECHO_MAX;
+    while !path.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let mut out = path.get(..end).unwrap_or_default().to_owned();
+    out.push_str("...");
+    out
 }
 
 #[cfg(test)]
@@ -904,5 +964,48 @@ mod tests {
         ] {
             assert!(!webhook_service_path_errors(bad).is_empty(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn webhook_service_path_first_error_agrees_and_is_bounded() {
+        for path in [
+            "",
+            "/",
+            "//",
+            "/a",
+            "/a/",
+            "/a//b",
+            "noslash",
+            "n",
+            "/../x",
+            "/x?y",
+            "/x#y",
+            "/UP",
+            "/a\r\nb",
+            "/é",
+            "é/a",
+            "/ok.example.com/v1/",
+        ] {
+            assert_eq!(
+                first_webhook_service_path_error(path).is_none(),
+                webhook_service_path_errors(path).is_empty(),
+                "{path:?}"
+            );
+        }
+        // Thousands of bad segments: a bounded number of bounded errors.
+        let huge = "/A".repeat(10_000);
+        let errs = webhook_service_path_errors(&huge);
+        assert_eq!(errs.len(), WEBHOOK_SERVICE_PATH_MAX_ERRORS);
+        assert!(errs.iter().all(|e| e.len() < 512), "{errs:?}");
+        let echo = webhook_service_path_echo(&huge);
+        assert_eq!(echo.len(), WEBHOOK_SERVICE_PATH_ECHO_MAX + 3);
+        assert!(echo.ends_with("..."));
+        let multibyte = "/".to_owned() + &"é".repeat(400);
+        assert!(webhook_service_path_echo(&multibyte).len() <= WEBHOOK_SERVICE_PATH_ECHO_MAX + 3);
+        assert_eq!(webhook_service_path_echo("/short"), "/short");
+        assert_eq!(
+            first_webhook_service_path_error("/x?token=secret"),
+            Some("segment must be a lowercase RFC 1123 subdomain")
+        );
     }
 }
