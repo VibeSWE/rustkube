@@ -4529,8 +4529,7 @@ mod r2_audit_batch4 {
                 while let Poll::Ready(Some(ev)) = w.stream.poll_out(&mut cx) {
                     let o: Value = serde_json::from_slice(&ev.body).unwrap();
                     assert_ne!(
-                        o["metadata"]["annotations"]["k8s.io/initial-events-end"],
-                        "true",
+                        o["metadata"]["annotations"]["k8s.io/initial-events-end"], "true",
                         "legacy watch must never emit initial-events-end ({target})"
                     );
                     if ev.event == EventType::Added {

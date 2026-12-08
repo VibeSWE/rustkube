@@ -937,15 +937,12 @@ where
         }
         let binding = self.bind_crd(&r)?;
         let parsed_rv = parse_rv(p.resource_version.as_str())?;
+        let cur = self.store.current_revision();
         let fresh_target = match (p.send_initial_events, parsed_rv) {
-            (Some(true), Some(x)) if x > self.store.current_revision() => Some(x),
+            (Some(true), Some(x)) if x > cur => Some(x),
             // `RV=""` with or without `sendInitialEvents`: never open the
             // initial snapshot below the linearizable revision.
-            (Some(true) | None, None)
-                if linear_rev.is_some_and(|x| x > self.store.current_revision()) =>
-            {
-                linear_rev
-            }
+            (Some(true) | None, None) => linear_rev.filter(|&x| x > cur),
             _ => None,
         };
         if let Some(x) = fresh_target {
