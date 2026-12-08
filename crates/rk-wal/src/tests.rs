@@ -1829,7 +1829,12 @@ fn mixed_batch_puts_only_the_oversized_record_behind_a_v3_header() {
     let info = eng.commit(&b).unwrap();
     // [small] in a v2 segment, then the big record seals it: [big, small] in a v3 segment.
     assert_eq!(
-        (info.first_index, info.last_index, info.frames, info.activations),
+        (
+            info.first_index,
+            info.last_index,
+            info.frames,
+            info.activations
+        ),
         (1, 3, 3, 2)
     );
     let store = eng.into_store();
@@ -1892,7 +1897,7 @@ fn large_records_rotate_and_recycle_without_an_activation_loop() {
         let mut b = BatchBuf::new();
         assert!(b.push(WalRecordKind::Entry, &rec(i, big)));
         let info = eng.commit(&b).unwrap();
-        assert_eq!(info.first_index, i);
+        assert_eq!(info.first_index, 2 * i - 1);
         assert!(info.activations <= 1);
         // A small record between the large ones lands in the same v3 segment.
         let mut b = BatchBuf::new();

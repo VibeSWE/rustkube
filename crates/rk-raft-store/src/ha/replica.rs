@@ -2024,7 +2024,8 @@ impl Replica {
         let mut buf = Vec::new();
         if fwd::encode_proposal(p, &mut buf).is_err() || buf.len() > MAX_FORWARD_BYTES {
             // Deterministic and never sent (definitely not applied): `413`, never `503`.
-            self.responses.push((id, Response::Proposal(Err(TOO_LARGE))));
+            self.responses
+                .push((id, Response::Proposal(Err(TOO_LARGE))));
             return;
         }
         if !fwd_budget_admits(self.fwd_held(), self.fwd_held_bytes, buf.len()) {
