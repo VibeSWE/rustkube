@@ -8,9 +8,13 @@
 //!    non-zero, never reports ready and creates no PKI (bootstrap never ran).
 //! 3. A multi-voter restore started as an HA cluster: voter 1 refuses before writing
 //!    (no `ha/` replica), and the restored checkpoint and manifest are untouched.
+//!
+//! F-061: while a sibling snapshot operation holds the restore parent's `flock`, the
+//! shipped server waits (bounded) instead of failing startup; a `SIGTERM` during the
+//! wait exits cleanly before bootstrap, and releasing the lock lets it become ready.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use rk_raft_store::RaftConfig;
@@ -64,7 +68,27 @@ async fn acked_marker_archive(root: &Path) -> PathBuf {
 
 /// The shipped single-node server on `data_dir`, expected to fail startup.
 async fn shipped_single_node_must_refuse(data_dir: &Path) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
+    let mut child = spawn_single_node(data_dir);
+    let status = wait_exit(&mut child, Duration::from_secs(90)).await;
+    let log = output_log(child);
+    let status = status.unwrap_or_else(|| panic!("still running after 90s:\n{log}"));
+    assert!(!status.success(), "restored dir must be refused:\n{log}");
+    assert!(!log.contains(" ready in "), "reported ready:\n{log}");
+    log
+}
+
+fn output_log(child: Child) -> String {
+    let out = child.wait_with_output().unwrap();
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// The shipped single-node server on `data_dir` (output piped, not drained).
+fn spawn_single_node(data_dir: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
         .args([
             "server",
             "--single-node",
@@ -84,18 +108,16 @@ async fn shipped_single_node_must_refuse(data_dir: &Path) -> String {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn rustkube-server-single");
-    let status = wait_exit(&mut child, Duration::from_secs(90)).await;
-    let out = child.wait_with_output().unwrap();
-    let log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let status = status.unwrap_or_else(|| panic!("still running after 90s:\n{log}"));
-    assert!(!status.success(), "restored dir must be refused:\n{log}");
-    assert!(!log.contains(" ready in "), "reported ready:\n{log}");
-    log
+        .expect("spawn rustkube-server-single")
+}
+
+/// Takes the exclusive `flock` a cold save, a restore or a manifest-aware open of any
+/// data dir under `parent` holds on `parent` for its whole run.
+fn hold_parent_lock(parent: &Path) -> std::fs::File {
+    let dir = std::fs::File::open(parent).unwrap();
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("parent flock");
+    dir
 }
 
 fn checkpoint_files(data_dir: &Path) -> Vec<(String, Vec<u8>)> {
@@ -207,4 +229,62 @@ async fn f043_ha_voter_refuses_a_restored_multi_voter_dir_before_writing() {
     assert!(!dir.join("admin.kubeconfig").exists());
     assert_eq!(std::fs::read(dir.join(MANIFEST_FILE)).unwrap(), manifest);
     assert_eq!(checkpoint_files(&dir), ckpts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f061_restored_single_node_waits_for_a_sibling_snapshot_lock() {
+    let root = TempDir::new().unwrap();
+    let snap = acked_marker_archive(root.path()).await;
+    let one = parse_initial_cluster("n1=https://127.0.0.1:2380").unwrap();
+    let parent = root.path().join("restored");
+    restore_all_voters(&snap, &one, &parent, &RestoreOptions::default()).unwrap();
+    let dir = parent.join("n1");
+    let ckpts = checkpoint_files(&dir);
+
+    // 1. Held for the whole run: the server keeps waiting (no refusal), and `SIGTERM`
+    //    ends the wait cleanly with nothing bootstrapped.
+    let held = hold_parent_lock(&parent);
+    let mut child = spawn_single_node(&dir);
+    let early = wait_exit(&mut child, Duration::from_secs(3)).await;
+    if early.is_some() {
+        panic!(
+            "server gave up on a held sibling lock instead of waiting:\n{}",
+            output_log(child)
+        );
+    }
+    let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("SIGTERM");
+    let status = wait_exit(&mut child, Duration::from_secs(15)).await;
+    let log = output_log(child);
+    assert!(
+        status.is_some(),
+        "SIGTERM did not end the lock wait:\n{log}"
+    );
+    assert!(log.contains("waiting for the lock"), "{log}");
+    assert!(log.contains("startup cancelled"), "{log}");
+    assert!(!log.contains(" ready in "), "reported ready:\n{log}");
+    assert!(!dir.join("pki").exists(), "PKI bootstrap ran:\n{log}");
+    assert_eq!(checkpoint_files(&dir), ckpts);
+
+    // 2. Released while the server waits: it opens the restored dir and serves the
+    //    acknowledged marker.
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        drop(held);
+    });
+    let server = ShippedServer::start(&dir, &NO_COMPACTION).await;
+    release.await.unwrap();
+    let log = server.log();
+    assert!(log.contains("waiting for the lock"), "{log}");
+    assert!(log.contains("info: opened restored data dir"), "{log}");
+    let tls = AdminTls::load(&dir);
+    let (status, body) = Box::pin(super::raw_https_get(
+        server.addr,
+        &format!("{CMS}/{MARKER}"),
+        &tls.ca,
+        tls.auth(),
+    ))
+    .await;
+    assert_eq!(status, 200, "restored marker: {body}\n{}", server.log());
+    server.stop().await;
 }
