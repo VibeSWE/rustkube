@@ -1005,7 +1005,11 @@ fn f077_provisioned_context_must_name_the_recorded_directory() {
     };
     let good = create(&d, "pvc-exp", MIB).volume.unwrap().volume_context;
     let vol = d.volume("pvc-exp").unwrap().path;
-    assert_eq!(good, ctx_of(vol.to_str().unwrap()));
+    assert_eq!(good.get(CTX_PATH).map(String::as_str), vol.to_str());
+    assert_eq!(
+        good.get(CTX_ORIGIN).map(String::as_str),
+        Some("provisioned")
+    );
     let k = tmp.path().join("kubelet");
     let staging = k.join("pvc-exp/globalmount");
     std::fs::create_dir_all(&staging).unwrap();
