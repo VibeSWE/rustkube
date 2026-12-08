@@ -759,6 +759,70 @@ async fn pod_status_observed_generation_converges_across_updates() {
     h.kubelet.shutdown().await;
 }
 
+/// Conformance "Pods Extended (pod generation) … should start at 1 and
+/// increment per update" (`test/e2e/node/pods.go:531`, 20 s budget): an
+/// image update must be observed (`observedGeneration`) BEFORE the new
+/// image's pull completes — upstream `SyncPod` publishes the status ahead of
+/// the runtime's kill / pull / start. The pull is held for 300 s of tokio
+/// time, far beyond the 10 s budget, so a status published only after the
+/// pull fails deterministically.
+#[tokio::test(start_paused = true)]
+async fn observed_generation_published_before_slow_image_pull() {
+    const NEXT: &str = "registry.local/app:2.0";
+    let h = Harness::start().await;
+    h.create_pod(&pod("genpull", vec![container("app")]));
+    wait_until("Running at generation 1", Duration::from_secs(30), || {
+        h.pod("genpull")
+            .is_some_and(|p| p.status.phase == "Running" && p.status.observed_generation == 1)
+    })
+    .await;
+    h.images.delay_pulls(NEXT, Duration::from_secs(300));
+
+    let mut cur = h.pod("genpull").expect("pod");
+    cur.metadata.generation = 2;
+    if let Some(c) = cur.spec.containers.as_mut().and_then(|cs| cs.first_mut()) {
+        c.image = NEXT.to_owned();
+    }
+    h.api.force_update(&cur).expect("image update");
+    wait_until(
+        "observedGeneration=2 while the new image is still pulling",
+        Duration::from_secs(10),
+        || {
+            h.pod("genpull")
+                .is_some_and(|p| p.status.observed_generation == 2)
+        },
+    )
+    .await;
+    let p = h.pod("genpull").expect("pod");
+    assert!(
+        status_of(&p, "app").is_none_or(|s| s.image != NEXT || s.state.running.is_none()),
+        "the observed generation must not wait for the new container: {:?}",
+        status_of(&p, "app")
+    );
+    for c in &p.status.conditions {
+        if rk_kubelet::status::KUBELET_CONDITIONS.contains(&c.type_.as_str()) {
+            assert_eq!(c.observed_generation, 2, "condition {}", c.type_);
+        }
+    }
+    wait_until(
+        "the slow pull is in flight",
+        Duration::from_secs(10),
+        || h.images.pulls().iter().any(|i| i == NEXT),
+    )
+    .await;
+
+    // The held pull completes and the pod converges on the new image.
+    wait_until("running the new image", Duration::from_secs(400), || {
+        h.pod("genpull").is_some_and(|p| {
+            p.status.observed_generation == 2
+                && status_of(&p, "app")
+                    .is_some_and(|s| s.image == NEXT && s.state.running.is_some())
+        })
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn shutdown_teardown_unstages_all_pods_before_stopping_any_sandbox() {
     let h = Harness::start().await;
