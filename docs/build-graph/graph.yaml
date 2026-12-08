@@ -3368,3 +3368,80 @@
   - neon
   - astra
   notes: 'Updated (user decision 2026-12-07): ETA now gated by conformance-100 + backups, not calendar clocks; 24h telemetry watch after cutover and 30-day rollback-artefact retention unchanged. Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
+- id: perf-land-round1
+  kind: crate
+  title: Land round-1 crate performance optimizations (17 crates)
+  phase: 3
+  track: '02'
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Land the 17 crates' round-1 hot-path/allocation performance optimizations from branch t3/crate-perf-landing onto t3/wave5-batch.
+  exit_criteria:
+  - cargo fmt --check, clippy --all-targets -D warnings, xtask lints, and ci-tier1 pass
+  - zero functional regressions across all 17 optimized crates
+  - merged to t3/wave5-batch via Merge Queue
+  effort: M
+  dogfood: cloud-sandbox
+  proposed_by:
+  - coordinator
+  notes: Owner is crate-perf thread (branch t3/crate-perf-landing @ f641235d; rustfmt fix in progress before ci-tier1 and Merge Queue). Status tracked in ~/.cache/rk-savant/crate-perf/STATUS.txt.
+- id: perf-round2-ranked
+  kind: crate
+  title: Round-2 ranked crate performance pass (HANDOFF items 1, 3, 4, 6-13 + G1/G2)
+  phase: 3
+  track: '02'
+  status: todo
+  depends_on:
+  - perf-land-round1
+  soft_after: []
+  deliverable: Execute ranked round-2 hot-path optimizations covering informer per-event map copy, mvcc-cacher overlay cache, etcd-shim allocs, controller-manager, meta-soa index, kubelet status, apiserver broad pass, proxy-nft, dns-wire, authz-eval, metrics, and apigen visitor/typed accessors.
+  exit_criteria:
+  - each item benchmarked with before/after numbers and zero-alloc steady-state guards where applicable
+  - cargo fmt, clippy -D warnings, nextest, and xtask perf-lint/dep-lint pass
+  - merged to t3/wave5-batch via Merge Queue
+  effort: L
+  dogfood: cloud-sandbox
+  proposed_by:
+  - coordinator
+  notes: Owner is crate-perf thread. Covers HANDOFF section 2 items 1, 3, 4, 6-13 + G1/G2. Status tracked in ~/.cache/rk-savant/crate-perf/STATUS.txt.
+- id: perf-round2-crates
+  kind: crate
+  title: Remaining 65 workspace crates performance audit and pass
+  phase: 3
+  track: '02'
+  status: todo
+  depends_on:
+  - perf-land-round1
+  soft_after:
+  - perf-round2-ranked
+  deliverable: Audit and optimize remaining 65 workspace crates not yet started from the crate-perf queue.
+  exit_criteria:
+  - all 65 queued crates audited and either optimized with benchmarks or documented as non-hot/clean
+  - full workspace fmt, clippy -D warnings, nextest, and xtask perf-lint pass
+  effort: XL
+  dogfood: cloud-sandbox
+  proposed_by:
+  - coordinator
+  notes: Owner is crate-perf thread; queue tracked in ~/.cache/rk-savant/crate-perf/queue.txt and ~/.cache/rk-savant/crate-perf/STATUS.txt.
+- id: perf-blocked-user-decisions
+  kind: crate
+  title: Crate performance items pending user architectural decisions (do not schedule)
+  phase: 3
+  track: '01'
+  status: blocked
+  blocked_reason: 'Pending explicit user architectural decisions: (1) rk-raft-store durable-write batching (safety argument needed); (2) hardware CRC32C in rk-wal (unsafe or new dependency); (3) rk-store-api public type shrink.'
+  depends_on: []
+  soft_after:
+  - perf-land-round1
+  deliverable: Resolve user design decisions and implement if approved for rk-raft-store durable-write batching, hardware CRC32C in rk-wal, and rk-store-api public type shrink.
+  exit_criteria:
+  - explicit user approval recorded before implementing any of the three items
+  - safety proof for rk-raft-store durable-write batching if approved
+  - unsafe/dependency policy sign-off for hardware CRC32C in rk-wal if approved
+  - public API churn sign-off for rk-store-api type shrink if approved
+  effort: M
+  dogfood: cloud-sandbox
+  proposed_by:
+  - coordinator
+  notes: 'BLOCKED ON USER DECISIONS — DO NOT SCHEDULE until user decides: (1) rk-raft-store durable-write batching (safety argument needed); (2) hardware CRC32C in rk-wal (unsafe or new dependency); (3) rk-store-api public type shrink. Owner: crate-perf thread.'
