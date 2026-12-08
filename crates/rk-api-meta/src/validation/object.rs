@@ -93,7 +93,7 @@ impl<'a> PathAt<'a> {
 
     fn get(&mut self) -> &FieldPath {
         match self {
-            Self::Ready(p) => *p,
+            Self::Ready(p) => p,
             Self::Child(parent, name, built) => {
                 let (parent, name) = (*parent, *name);
                 built.get_or_insert_with(|| parent.child(name))
