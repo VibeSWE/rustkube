@@ -83,14 +83,18 @@ use crate::authz::{
     MIGRATION_V7_STORAGE_PROTECTION, MIGRATION_V8_WORKLOAD_CONTROLLERS,
     MIGRATION_V9_VOLUME_CONTROLLERS, MIGRATION_V10_DEVICE_TAINT_EVICTION,
     MIGRATION_V11_CONTROLLERS_REST, MIGRATION_V12_CSR_AUTOAPPROVE,
-    MIGRATION_V13_STORAGE_VERSION_MIGRATOR, ROLE_CONTROLLER_MANAGER,
-    controller_manager_cluster_role, controller_manager_cluster_role_binding,
-    controller_manager_cluster_role_r1, controller_manager_rest_cluster_role,
-    controller_manager_rest_cluster_role_binding, device_taint_eviction_controller_cluster_role,
+    MIGRATION_V13_STORAGE_VERSION_MIGRATOR, MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS,
+    ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+    controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
+    controller_manager_rest_cluster_role, controller_manager_rest_cluster_role_binding,
+    device_taint_eviction_controller_cluster_role,
     device_taint_eviction_controller_cluster_role_binding, garbage_collector_cluster_role,
     garbage_collector_cluster_role_binding, namespace_controller_cluster_role,
     namespace_controller_cluster_role_binding, node_autoapprove_bootstrap_cluster_role_binding,
-    node_autoapprove_rotation_cluster_role_binding, read_rbac_migration_marker,
+    node_autoapprove_rotation_cluster_role_binding, node_controller_cluster_role,
+    node_controller_cluster_role_binding, read_rbac_migration_marker,
+    resourceclaim_controller_cluster_role, resourceclaim_controller_cluster_role_binding,
+    sa_controller_cluster_role, sa_controller_cluster_role_binding,
     storage_protection_cluster_role, storage_protection_cluster_role_binding,
     storage_version_migrator_controller_cluster_role,
     storage_version_migrator_controller_cluster_role_binding, volume_controllers_cluster_role,
@@ -98,7 +102,7 @@ use crate::authz::{
 };
 use crate::bootstrap::{
     ClusterRoleBindingObj, ClusterRoleObj, ensure_fenced_role_grant,
-    ensure_verified_csr_autoapprove_binding,
+    ensure_verified_csr_autoapprove_binding, reconcile_stock_grant,
 };
 use crate::error::{ServerError, err_bootstrap};
 
@@ -151,6 +155,19 @@ pub enum Step {
     /// with a warning and an existing binding is left as it is: see
     /// [`crate::bootstrap::ensure_verified_csr_autoapprove_binding`].
     VerifiedBinding {
+        /// The binding's default.
+        binding: fn() -> ClusterRoleBinding,
+    },
+    /// Upstream-style additive reconciliation
+    /// (`pkg/registry/rbac/reconciliation`, `RemoveExtraSubjects = false`,
+    /// `Confirm = true`): creates absent roles/bindings, respects
+    /// `rbac.authorization.kubernetes.io/autoupdate: "false"`, adds missing
+    /// rules/subjects without removing extra ones, and recreates a binding
+    /// with a differing immutable `roleRef` using a UID precondition: see
+    /// [`crate::bootstrap::reconcile_stock_grant`].
+    Reconcile {
+        /// The role's current default.
+        role: fn() -> ClusterRole,
         /// The binding's default.
         binding: fn() -> ClusterRoleBinding,
     },
@@ -282,17 +299,57 @@ pub const MIGRATIONS: &[Row] = &[
         ],
     },
     // The storage version migrator (KEP-4192, GA and default-on upstream in
-    // v1.37) runs in the server under upstream's own
-    // `system:controller:storage-version-migrator-controller` identity. Its
-    // role holds cluster-wide `list` / `patch`, so it is bound only while
-    // exactly stock and never through a pre-existing binding naming other
-    // subjects (the V11 pattern).
+    // v1.37) runs in the server under upstream's own `kube-system`
+    // `storage-version-migrator-controller` ServiceAccount identity. Use
+    // upstream additive reconciliation so stores imported from K3s/upstream
+    // (which already carry this stock role + SA binding) reconcile cleanly
+    // while honouring `autoupdate: "false"`.
     Row {
         marker: MIGRATION_V13_STORAGE_VERSION_MIGRATOR,
-        steps: &[Step::FencedGrant {
+        steps: &[Step::Reconcile {
             role: storage_version_migrator_controller_cluster_role,
             binding: storage_version_migrator_controller_cluster_role_binding,
         }],
+    },
+    // Reconcile all 7 in-process `system:controller:*` roles and bindings to
+    // upstream's `kube-system` ServiceAccount subjects (`RemoveExtraSubjects=false`):
+    // - imported K3s/upstream stores already hold SA subjects and gain any
+    //   missing controller rules without losing extra rules/subjects;
+    // - existing RustKube stores (User-subject bindings) gain the SA subject
+    //   while keeping the legacy User subjects so rollback to a pre-V14
+    //   binary remains authorized.
+    Row {
+        marker: MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS,
+        steps: &[
+            Step::Reconcile {
+                role: node_controller_cluster_role,
+                binding: node_controller_cluster_role_binding,
+            },
+            Step::Reconcile {
+                role: sa_controller_cluster_role,
+                binding: sa_controller_cluster_role_binding,
+            },
+            Step::Reconcile {
+                role: resourceclaim_controller_cluster_role,
+                binding: resourceclaim_controller_cluster_role_binding,
+            },
+            Step::Reconcile {
+                role: garbage_collector_cluster_role,
+                binding: garbage_collector_cluster_role_binding,
+            },
+            Step::Reconcile {
+                role: namespace_controller_cluster_role,
+                binding: namespace_controller_cluster_role_binding,
+            },
+            Step::Reconcile {
+                role: device_taint_eviction_controller_cluster_role,
+                binding: device_taint_eviction_controller_cluster_role_binding,
+            },
+            Step::Reconcile {
+                role: storage_version_migrator_controller_cluster_role,
+                binding: storage_version_migrator_controller_cluster_role_binding,
+            },
+        ],
     },
 ];
 
@@ -706,6 +763,9 @@ async fn apply<C: RkClient, S: KvStore>(
             ))
             .await?;
         }
+        Step::Reconcile { role, binding } => {
+            Box::pin(reconcile_stock_grant(client, ctx, &role(), &binding())).await?;
+        }
     }
     Ok(())
 }
@@ -856,24 +916,29 @@ mod tests {
                 b"v11-controllers-rest",
                 b"v12-csr-autoapprove",
                 b"v13-storage-version-migrator",
+                b"v14-controller-service-accounts",
             ]
         );
-        assert_eq!(latest_marker(), b"v13-storage-version-migrator");
+        assert_eq!(latest_marker(), b"v14-controller-service-accounts");
         assert_eq!(
-            position(Some(b"v12-csr-autoapprove")),
+            position(Some(b"v13-storage-version-migrator")),
             Position::Next(MIGRATIONS.len() - 1)
         );
         assert_eq!(
-            position(Some(b"v11-controllers-rest")),
+            position(Some(b"v12-csr-autoapprove")),
             Position::Next(MIGRATIONS.len() - 2)
         );
         assert_eq!(
-            position(Some(b"v10-device-taint-eviction")),
+            position(Some(b"v11-controllers-rest")),
             Position::Next(MIGRATIONS.len() - 3)
         );
         assert_eq!(
-            position(Some(b"v9-volume-controllers")),
+            position(Some(b"v10-device-taint-eviction")),
             Position::Next(MIGRATIONS.len() - 4)
+        );
+        assert_eq!(
+            position(Some(b"v9-volume-controllers")),
+            Position::Next(MIGRATIONS.len() - 5)
         );
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
@@ -882,11 +947,11 @@ mod tests {
             position(Some(latest_marker())),
             Position::Next(MIGRATIONS.len())
         );
-        assert_eq!(position(Some(b"v14-from-the-future")), Position::Unknown);
+        assert_eq!(position(Some(b"v15-from-the-future")), Position::Unknown);
         assert!(pending(None));
-        assert!(pending(Some(b"v12-csr-autoapprove")));
+        assert!(pending(Some(b"v13-storage-version-migrator")));
         assert!(!pending(Some(latest_marker())));
-        assert!(!pending(Some(b"v14-from-the-future")));
+        assert!(!pending(Some(b"v15-from-the-future")));
         // The markers of the unmerged `rk-controllers-rest` drafts were never
         // shipped on this line: unknown, so nothing runs over them.
         for draft in [
@@ -1036,7 +1101,8 @@ mod tests {
     #[test]
     fn v10_grants_only_upstreams_device_taint_eviction_role() {
         use crate::authz::{
-            ROLE_DEVICE_TAINT_EVICTION_CONTROLLER, USER_DEVICE_TAINT_EVICTION_CONTROLLER,
+            KUBE_SYSTEM_SA_NAMESPACE, ROLE_DEVICE_TAINT_EVICTION_CONTROLLER,
+            SA_DEVICE_TAINT_EVICTION_CONTROLLER,
         };
         let row = MIGRATIONS
             .iter()
@@ -1049,10 +1115,10 @@ mod tests {
         let (role, binding) = (role(), binding());
         assert_eq!(role.metadata.name, ROLE_DEVICE_TAINT_EVICTION_CONTROLLER);
         assert_eq!(binding.role_ref.name, ROLE_DEVICE_TAINT_EVICTION_CONTROLLER);
-        assert_eq!(
-            binding.subjects.first().map(|s| s.name.as_str()),
-            Some(USER_DEVICE_TAINT_EVICTION_CONTROLLER)
-        );
+        let subj = binding.subjects.first().expect("SA subject");
+        assert_eq!(subj.kind, "ServiceAccount");
+        assert_eq!(subj.namespace, KUBE_SYSTEM_SA_NAMESPACE);
+        assert_eq!(subj.name, SA_DEVICE_TAINT_EVICTION_CONTROLLER);
         let rules = role.rules.unwrap();
         let allows = |verb: &str, group: &str, res: &str| {
             rules.iter().any(|r| {
@@ -1097,25 +1163,26 @@ mod tests {
         );
     }
 
-    /// V13 is a pure `FencedGrant` (wildcard `patch`: never bound through a
-    /// conflicting pre-existing binding) of upstream's
+    /// V13 reconciles upstream's
     /// `system:controller:storage-version-migrator-controller` role
-    /// (KEP-4192): `list` / `patch` on every resource, the CRD reads and
-    /// status patch, `storageversionmigrations/status` updates, and the
+    /// (KEP-4192) and binds its `kube-system` ServiceAccount subject via
+    /// `Step::Reconcile`: `list` / `patch` on every resource, the CRD reads
+    /// and status patch, `storageversionmigrations/status` updates, and the
     /// controller's own reads of `storageversionmigrations`; nothing else,
     /// and no other role is touched.
     #[test]
     fn v13_grants_only_upstreams_storage_version_migrator_role() {
         use crate::authz::{
-            ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER, USER_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+            KUBE_SYSTEM_SA_NAMESPACE, ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+            SA_STORAGE_VERSION_MIGRATOR_CONTROLLER,
         };
         let row = MIGRATIONS
             .iter()
             .find(|r| r.marker == MIGRATION_V13_STORAGE_VERSION_MIGRATOR)
             .unwrap();
         assert_eq!(row.steps.len(), 1);
-        let Some(Step::FencedGrant { role, binding }) = row.steps.first().copied() else {
-            panic!("V13 must be a single FencedGrant step");
+        let Some(Step::Reconcile { role, binding }) = row.steps.first().copied() else {
+            panic!("V13 must be a single Reconcile step");
         };
         let (role, binding) = (role(), binding());
         assert_eq!(role.metadata.name, ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER);
@@ -1123,10 +1190,10 @@ mod tests {
             binding.role_ref.name,
             ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER
         );
-        assert_eq!(
-            binding.subjects.first().map(|s| s.name.as_str()),
-            Some(USER_STORAGE_VERSION_MIGRATOR_CONTROLLER)
-        );
+        let subj = binding.subjects.first().expect("SA subject");
+        assert_eq!(subj.kind, "ServiceAccount");
+        assert_eq!(subj.namespace, KUBE_SYSTEM_SA_NAMESPACE);
+        assert_eq!(subj.name, SA_STORAGE_VERSION_MIGRATOR_CONTROLLER);
         let rules = role.rules.unwrap();
         let allows = |verb: &str, group: &str, res: &str| {
             rules.iter().any(|r| {

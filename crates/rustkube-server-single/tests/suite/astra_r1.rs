@@ -435,7 +435,7 @@ async fn p1_4_least_privilege_internal_identities_and_node_secret_scoping() {
         Some(403)
     );
 
-    // 4. `system:controller:serviceaccount-controller` cannot read Secrets, delete SAs, or create Pods -> 403.
+    // 4. `kube-system/service-account-controller` cannot read Secrets, delete SAs, or create Pods -> 403.
     let sa_ctx = RequestContext::new(serviceaccount_controller_identity());
     assert_eq!(
         lb.list_typed::<SecretObj>(&sa_ctx, NamespaceScope::Cluster, &ListOptions::default())
@@ -1871,7 +1871,7 @@ async fn p2_8_default_sa_controller_recreates_deleted_sa_and_retries_backoff() {
         .get_typed::<CrObj>(
             &ctx,
             NamespaceScope::Cluster,
-            "system:controller:serviceaccount-controller",
+            "system:controller:service-account-controller",
             &GetOptions::default(),
         )
         .await
@@ -1946,7 +1946,7 @@ async fn p2_8_default_sa_controller_recreates_deleted_sa_and_retries_backoff() {
         .get_typed::<CrObj>(
             &ctx,
             NamespaceScope::Cluster,
-            "system:controller:serviceaccount-controller",
+            "system:controller:service-account-controller",
             &GetOptions::default(),
         )
         .await

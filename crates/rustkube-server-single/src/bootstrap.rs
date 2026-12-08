@@ -766,6 +766,372 @@ async fn create_role_fenced_binding<C: RkClient>(
     }
 }
 
+/// Returns `true` when `rbac.authorization.kubernetes.io/autoupdate` is
+/// explicitly `"false"` (upstream `pkg/registry/rbac/reconciliation`).
+fn autoupdate_disabled(meta: &ObjectMeta) -> bool {
+    meta.annotations
+        .as_ref()
+        .and_then(|a| a.get(rbac_bootstrap::AUTOUPDATE_ANNOTATION))
+        .is_some_and(|v| v == "false")
+}
+
+fn verb_covered(owner_verbs: &[String], verb: &str) -> bool {
+    owner_verbs.iter().any(|v| v == "*" || v == verb)
+}
+
+fn api_group_covered(owner_groups: &[String], group: &str) -> bool {
+    owner_groups.iter().any(|g| g == "*" || g == group)
+}
+
+fn resource_covered(owner_resources: &[String], resource: &str) -> bool {
+    let sub = resource.split_once('/').map(|(_, s)| s);
+    owner_resources.iter().any(|o| {
+        o == "*"
+            || o == resource
+            || sub.is_some_and(|s| o.strip_prefix("*/").is_some_and(|os| os == s))
+    })
+}
+
+fn non_resource_url_covered(owner_urls: &[String], url: &str) -> bool {
+    owner_urls.iter().any(|o| {
+        o == "*"
+            || o == url
+            || o.strip_suffix('*')
+                .is_some_and(|prefix| url.starts_with(prefix))
+    })
+}
+
+/// Upstream `rbacvalidation.Covers` check for one desired [`PolicyRule`]:
+/// returns `true` when every atomic `(verb, apiGroup, resource, resourceName)`
+/// and `(verb, nonResourceURL)` tuple in `desired` is already granted by
+/// `existing` (or `existing` contains `desired` verbatim).
+fn policy_rule_covered(existing: &[PolicyRule], desired: &PolicyRule) -> bool {
+    if existing.contains(desired) {
+        return true;
+    }
+    let desired_verbs = desired.verbs.as_deref().unwrap_or(&[]);
+    if desired_verbs.is_empty() {
+        return false;
+    }
+    let has_resource_part = !desired.api_groups.is_empty() && !desired.resources.is_empty();
+    let has_url_part = !desired.non_resource_urls.is_empty();
+    if !has_resource_part && !has_url_part {
+        return false;
+    }
+
+    if has_resource_part {
+        for verb in desired_verbs {
+            for group in &desired.api_groups {
+                for res in &desired.resources {
+                    if desired.resource_names.is_empty() {
+                        let ok = existing.iter().any(|o| {
+                            verb_covered(o.verbs.as_deref().unwrap_or(&[]), verb)
+                                && api_group_covered(&o.api_groups, group)
+                                && resource_covered(&o.resources, res)
+                                && o.resource_names.is_empty()
+                        });
+                        if !ok {
+                            return false;
+                        }
+                    } else {
+                        for rn in &desired.resource_names {
+                            let ok = existing.iter().any(|o| {
+                                verb_covered(o.verbs.as_deref().unwrap_or(&[]), verb)
+                                    && api_group_covered(&o.api_groups, group)
+                                    && resource_covered(&o.resources, res)
+                                    && (o.resource_names.is_empty()
+                                        || o.resource_names.iter().any(|orn| orn == rn))
+                            });
+                            if !ok {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if has_url_part {
+        for verb in desired_verbs {
+            for url in &desired.non_resource_urls {
+                let ok = existing.iter().any(|o| {
+                    verb_covered(o.verbs.as_deref().unwrap_or(&[]), verb)
+                        && non_resource_url_covered(&o.non_resource_urls, url)
+                });
+                if !ok {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
+}
+
+/// Upstream additive `ClusterRole` reconciliation
+/// (`pkg/registry/rbac/reconciliation/reconcile_role.go`,
+/// `RemoveExtraPermissions = false`, `Confirm = true`):
+///
+/// * Absent: creates `desired`.
+/// * Present with `rbac.authorization.kubernetes.io/autoupdate: "false"`:
+///   left untouched.
+/// * Otherwise: appends every rule from `desired` not already covered by the
+///   existing rules (never removes existing rules; leaves `aggregationRule`
+///   untouched) using the observed `resourceVersion` as an optimistic CAS
+///   precondition.
+///
+/// # Errors
+/// [`ServerError`] on API failure or exhausted concurrent-update retries.
+pub(crate) async fn reconcile_cluster_role<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    desired: &ClusterRole,
+) -> Result<(), ServerError> {
+    let name = &desired.metadata.name;
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        let existing = match client
+            .get_typed::<ClusterRoleObj>(ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+            .await
+        {
+            Ok(cr) => Some(cr),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => return Err(err_bootstrap(format!("get ClusterRole/{name}: {e}"))),
+        };
+
+        let Some(mut existing) = existing else {
+            match client
+                .create_typed(
+                    ctx,
+                    &ClusterRoleObj(desired.clone()),
+                    &CreateOptions::default(),
+                )
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) if e.is_already_exists() => continue,
+                Err(e) => return Err(err_bootstrap(format!("create ClusterRole/{name}: {e}"))),
+            }
+        };
+
+        if autoupdate_disabled(&existing.0.metadata) {
+            return Ok(());
+        }
+
+        let mut rules = existing.0.rules.clone().unwrap_or_default();
+        let mut changed = false;
+        for rule in desired.rules.iter().flatten() {
+            if !policy_rule_covered(&rules, rule) {
+                rules.push(rule.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        if existing.0.metadata.resource_version.is_empty() {
+            return Err(err_bootstrap(format!(
+                "ClusterRole/{name} has no resourceVersion to guard reconciliation"
+            )));
+        }
+        existing.0.rules = Some(rules);
+        match client
+            .update_typed(ctx, &existing, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_conflict() || e.is_not_found() => {}
+            Err(e) => return Err(err_bootstrap(format!("reconcile ClusterRole/{name}: {e}"))),
+        }
+    }
+    Err(err_bootstrap(format!(
+        "reconcile ClusterRole/{name}: too many concurrent modifications"
+    )))
+}
+
+fn build_recreated_binding(
+    existing: &ClusterRoleBinding,
+    desired: &ClusterRoleBinding,
+    merged_subjects: Vec<Subject>,
+) -> ClusterRoleBinding {
+    let mut labels = existing.metadata.labels.clone().unwrap_or_default();
+    if let Some(desired_labels) = &desired.metadata.labels {
+        for (k, v) in desired_labels {
+            labels.insert(k.clone(), v.clone());
+        }
+    }
+    let mut annotations = existing.metadata.annotations.clone().unwrap_or_default();
+    if let Some(desired_annotations) = &desired.metadata.annotations {
+        for (k, v) in desired_annotations {
+            annotations.insert(k.clone(), v.clone());
+        }
+    }
+    ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: ObjectMeta {
+            name: desired.metadata.name.clone(),
+            labels: (!labels.is_empty()).then_some(labels),
+            annotations: (!annotations.is_empty()).then_some(annotations),
+            ..ObjectMeta::default()
+        },
+        subjects: merged_subjects,
+        role_ref: desired.role_ref.clone(),
+    }
+}
+
+/// Upstream additive `ClusterRoleBinding` reconciliation
+/// (`pkg/registry/rbac/reconciliation/reconcile_rolebindings.go`,
+/// `RemoveExtraSubjects = false`, `Confirm = true`):
+///
+/// * Absent: creates `desired`.
+/// * Present with `rbac.authorization.kubernetes.io/autoupdate: "false"`:
+///   left untouched.
+/// * Present with matching `roleRef`: appends any missing desired subjects
+///   (never removes existing subjects; guarded by `resourceVersion`).
+/// * Present with differing immutable `roleRef`: deletes with the observed
+///   `uid` + `resourceVersion` precondition and recreates with `desired`'s
+///   `roleRef` and `existing + missing desired` subjects (preserving existing
+///   custom labels/annotations).
+///
+/// # Errors
+/// [`ServerError`] on API failure or exhausted concurrent-update retries.
+pub(crate) async fn reconcile_cluster_role_binding<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    desired: &ClusterRoleBinding,
+) -> Result<(), ServerError> {
+    let name = &desired.metadata.name;
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        let existing = match client
+            .get_typed::<ClusterRoleBindingObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(crb) => Some(crb),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => {
+                return Err(err_bootstrap(format!("get ClusterRoleBinding/{name}: {e}")));
+            }
+        };
+
+        let Some(mut existing) = existing else {
+            match client
+                .create_typed(
+                    ctx,
+                    &ClusterRoleBindingObj(desired.clone()),
+                    &CreateOptions::default(),
+                )
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) if e.is_already_exists() => continue,
+                Err(e) => {
+                    return Err(err_bootstrap(format!(
+                        "create ClusterRoleBinding/{name}: {e}"
+                    )));
+                }
+            }
+        };
+
+        if autoupdate_disabled(&existing.0.metadata) {
+            return Ok(());
+        }
+
+        let mut merged_subjects = existing.0.subjects.clone();
+        for subj in &desired.subjects {
+            if !merged_subjects.contains(subj) {
+                merged_subjects.push(subj.clone());
+            }
+        }
+
+        if existing.0.role_ref == desired.role_ref {
+            if merged_subjects == existing.0.subjects {
+                return Ok(());
+            }
+            if existing.0.metadata.resource_version.is_empty() {
+                return Err(err_bootstrap(format!(
+                    "ClusterRoleBinding/{name} has no resourceVersion to guard reconciliation"
+                )));
+            }
+            existing.0.subjects = merged_subjects;
+            match client
+                .update_typed(ctx, &existing, &UpdateOptions::default())
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) if e.is_conflict() || e.is_not_found() => continue,
+                Err(e) => {
+                    return Err(err_bootstrap(format!(
+                        "reconcile ClusterRoleBinding/{name}: {e}"
+                    )));
+                }
+            }
+        }
+
+        // `roleRef` is immutable in Kubernetes: recreate with a UID
+        // precondition, preserving existing subjects + missing desired subjects.
+        if existing.0.metadata.uid.is_empty() {
+            return Err(err_bootstrap(format!(
+                "ClusterRoleBinding/{name} has no uid to guard roleRef recreation"
+            )));
+        }
+        let delete_opts = observed_delete_preconditions(&existing.0.metadata);
+        match client
+            .delete_typed::<ClusterRoleBindingObj>(ctx, NamespaceScope::Cluster, name, &delete_opts)
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if e.is_conflict() || e.is_not_found() => continue,
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "delete ClusterRoleBinding/{name} for roleRef reconciliation: {e}"
+                )));
+            }
+        }
+
+        let recreated = build_recreated_binding(&existing.0, desired, merged_subjects);
+        match client
+            .create_typed(
+                ctx,
+                &ClusterRoleBindingObj(recreated),
+                &CreateOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_already_exists() => continue,
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "recreate ClusterRoleBinding/{name}: {e}"
+                )));
+            }
+        }
+    }
+    Err(err_bootstrap(format!(
+        "reconcile ClusterRoleBinding/{name}: too many concurrent modifications"
+    )))
+}
+
+/// [`crate::rbac_migration::Step::Reconcile`]: reconciles a stock built-in
+/// `ClusterRole` and `ClusterRoleBinding` using upstream additive semantics
+/// ([`reconcile_cluster_role`] + [`reconcile_cluster_role_binding`]).
+///
+/// # Errors
+/// [`ServerError`] on API failure or exhausted concurrent-update retries.
+pub(crate) async fn reconcile_stock_grant<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    desired_role: &ClusterRole,
+    desired_binding: &ClusterRoleBinding,
+) -> Result<(), ServerError> {
+    reconcile_cluster_role(client, ctx, desired_role).await?;
+    reconcile_cluster_role_binding(client, ctx, desired_binding).await
+}
+
 /// [`crate::rbac_migration::Step::FencedGrant`]: grants a NEW built-in
 /// `ClusterRole` and its `ClusterRoleBinding`.
 ///
@@ -1875,16 +2241,15 @@ pub(crate) async fn reconcile_steady_system_node_binding<C: RkClient>(
     Ok(())
 }
 
-fn is_server_managed_cluster_role(name: &str) -> bool {
+fn is_stock_controller_rbac(name: &str) -> bool {
     matches!(
         name,
-        "system:node"
-            | ROLE_NODE_CONTROLLER
-            | ROLE_SA_CONTROLLER
-            | ROLE_RESOURCE_CLAIM_CONTROLLER
-            | ROLE_RBAC_SYNCER
-            | ROLE_BOOTSTRAP
+        ROLE_NODE_CONTROLLER | ROLE_SA_CONTROLLER | ROLE_RESOURCE_CLAIM_CONTROLLER
     )
+}
+
+fn is_server_managed_cluster_role(name: &str) -> bool {
+    matches!(name, "system:node" | ROLE_RBAC_SYNCER | ROLE_BOOTSTRAP)
 }
 
 /// Full (fresh / interrupted first boot) bootstrap only: creates a
@@ -2026,23 +2391,11 @@ async fn migrate_dra_pdb_controller_rbac<C>(
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let cr = resourceclaim_controller_cluster_role();
-    let role_name = cr.metadata.name.clone();
-    create_if_absent(
+    reconcile_stock_grant(
         client,
         ctx,
-        &ClusterRoleObj(cr),
-        &format!("ClusterRole/{role_name}"),
-    )
-    .await?;
-
-    let crb = resourceclaim_controller_cluster_role_binding();
-    let binding_name = crb.metadata.name.clone();
-    create_if_absent(
-        client,
-        ctx,
-        &ClusterRoleBindingObj(crb),
-        &format!("ClusterRoleBinding/{binding_name}"),
+        &resourceclaim_controller_cluster_role(),
+        &resourceclaim_controller_cluster_role_binding(),
     )
     .await
 }
@@ -2216,7 +2569,9 @@ where
             let ctx = ctx.clone();
             wave2.spawn(async move {
                 let name = cr.metadata.name.clone();
-                if is_server_managed_cluster_role(&name) {
+                if is_stock_controller_rbac(&name) {
+                    reconcile_cluster_role(&c, &ctx, &cr).await
+                } else if is_server_managed_cluster_role(&name) {
                     upsert_server_managed_cluster_role(&c, &ctx, cr).await
                 } else {
                     create_if_absent(
@@ -2261,13 +2616,17 @@ where
         } else if needs_full_bootstrap {
             wave3.spawn(async move {
                 let name = crb.metadata.name.clone();
-                create_if_absent(
-                    &c,
-                    &ctx,
-                    &ClusterRoleBindingObj(crb),
-                    &format!("ClusterRoleBinding/{name}"),
-                )
-                .await
+                if is_stock_controller_rbac(&name) {
+                    reconcile_cluster_role_binding(&c, &ctx, &crb).await
+                } else {
+                    create_if_absent(
+                        &c,
+                        &ctx,
+                        &ClusterRoleBindingObj(crb),
+                        &format!("ClusterRoleBinding/{name}"),
+                    )
+                    .await
+                }
             });
         }
     }
@@ -4243,5 +4602,106 @@ mod r4_csr_bootstrap_tests {
             );
         }
         h.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod reconcile_cover_tests {
+    use super::*;
+
+    fn r(verbs: &[&str], groups: &[&str], resources: &[&str], names: &[&str]) -> PolicyRule {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        PolicyRule {
+            verbs: Some(s(verbs)),
+            api_groups: s(groups),
+            resources: s(resources),
+            resource_names: s(names),
+            non_resource_urls: Vec::new(),
+        }
+    }
+
+    fn url(verbs: &[&str], urls: &[&str]) -> PolicyRule {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        PolicyRule {
+            verbs: Some(s(verbs)),
+            api_groups: Vec::new(),
+            resources: Vec::new(),
+            resource_names: Vec::new(),
+            non_resource_urls: s(urls),
+        }
+    }
+
+    /// Upstream `rbacvalidation.Covers`: a desired rule is only skipped when
+    /// every atomic request it grants is already granted.
+    #[test]
+    fn covers_matches_upstream_atomic_semantics() {
+        let have = vec![
+            r(&["get", "list"], &[""], &["pods"], &[]),
+            r(&["*"], &["apps"], &["*/scale"], &[]),
+            r(&["update"], &[""], &["configmaps"], &["leader"]),
+            url(&["get"], &["/healthz/*"]),
+        ];
+        assert!(policy_rule_covered(
+            &have,
+            &r(&["get"], &[""], &["pods"], &[])
+        ));
+        assert!(policy_rule_covered(
+            &have,
+            &r(&["list"], &[""], &["pods"], &["a"])
+        ));
+        assert!(policy_rule_covered(
+            &have,
+            &r(&["patch"], &["apps"], &["deployments/scale"], &[])
+        ));
+        assert!(policy_rule_covered(
+            &have,
+            &r(&["update"], &[""], &["configmaps"], &["leader"])
+        ));
+        assert!(policy_rule_covered(
+            &have,
+            &url(&["get"], &["/healthz/ready"])
+        ));
+        // Any atomic tuple not granted makes the rule uncovered.
+        assert!(!policy_rule_covered(
+            &have,
+            &r(&["get", "watch"], &[""], &["pods"], &[])
+        ));
+        assert!(!policy_rule_covered(
+            &have,
+            &r(&["get"], &["", "apps"], &["pods"], &[])
+        ));
+        assert!(!policy_rule_covered(
+            &have,
+            &r(&["patch"], &["apps"], &["deployments"], &[])
+        ));
+        // A resourceNames-restricted grant never covers an unrestricted rule.
+        assert!(!policy_rule_covered(
+            &have,
+            &r(&["update"], &[""], &["configmaps"], &[])
+        ));
+        assert!(!policy_rule_covered(
+            &have,
+            &r(&["update"], &[""], &["configmaps"], &["leader", "other"])
+        ));
+        assert!(!policy_rule_covered(&have, &url(&["get"], &["/livez"])));
+        assert!(!policy_rule_covered(
+            &have,
+            &url(&["post"], &["/healthz/x"])
+        ));
+    }
+
+    #[test]
+    fn autoupdate_opt_out_is_only_the_literal_false() {
+        let with = |v: &str| ObjectMeta {
+            annotations: Some(std::collections::BTreeMap::from([(
+                rbac_bootstrap::AUTOUPDATE_ANNOTATION.to_owned(),
+                v.to_owned(),
+            )])),
+            ..ObjectMeta::default()
+        };
+        assert!(autoupdate_disabled(&with("false")));
+        assert!(!autoupdate_disabled(&with("true")));
+        assert!(!autoupdate_disabled(&with("False")));
+        assert!(!autoupdate_disabled(&ObjectMeta::default()));
     }
 }

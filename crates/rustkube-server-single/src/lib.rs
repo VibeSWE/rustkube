@@ -16,8 +16,8 @@
 //! cluster CA) or the proxied backend (`node_proxy` module docs).
 //!
 //! Every `Loopback` write — from bootstrap (`system:rk-bootstrap`), RBAC syncer
-//! (`system:rk-rbac-syncer`), controllers (`system:controller:node-controller`,
-//! `system:controller:serviceaccount-controller`), scheduler
+//! (`system:rk-rbac-syncer`), controllers (upstream's `kube-system`
+//! ServiceAccounts `node-controller`, `service-account-controller`, ...), scheduler
 //! (`system:kube-scheduler`), and kubelet (`system:node:<node-name>`) — passes
 //! through the full apiserver authz, admission, validation, and audit pipeline
 //! with zero `system:masters` bypass.
