@@ -720,29 +720,58 @@ pub fn is_valid_cidr(value: &str) -> Vec<String> {
     }
 }
 
-/// Longest `generateName` prefix [`with_masked_trailing_dash`] masks in a
-/// stack buffer; longer ones (which fail every length check anyway) are
-/// masked on the heap.
+/// Longest masked `generateName` prefix [`with_masked_trailing_dash`] builds
+/// in a stack buffer; longer ones (which fail every length check anyway) take
+/// the heap path.
 const MASK_STACK_LEN: usize = 256;
 
-/// `check(maskTrailingDash(name))`: a `generateName` prefix may end in `-`,
-/// which is checked as `a` (`"web-"` -> `"weba"`). The masked copy lives on
-/// the stack, so validating a generated name allocates nothing.
+/// `check(maskTrailingDash(name))` without allocating: the masked copy
+/// (`name[..len - 2] + "a"`, see [`mask_trailing_dash`]) is built on the
+/// stack. A byte cut that splits a multi-byte character (not UTF-8) and
+/// over-long names fall back to [`mask_trailing_dash`], so the checked string
+/// is always byte-identical to it.
 fn with_masked_trailing_dash(name: &str, check: fn(&str) -> Vec<String>) -> Vec<String> {
-    let Some(head) = name.strip_suffix('-').filter(|_| name.len() > 1) else {
+    let bytes = name.as_bytes();
+    if bytes.len() <= 1 || !name.ends_with('-') {
         return check(name);
-    };
+    }
+    let head = bytes.get(..bytes.len() - 2).unwrap_or_default();
     let mut buf = [0_u8; MASK_STACK_LEN];
-    if let Some(dst) = buf.get_mut(..name.len()) {
+    if let Some(dst) = buf.get_mut(..=head.len()) {
         let (masked_head, tail) = dst.split_at_mut(head.len());
-        masked_head.copy_from_slice(head.as_bytes());
+        masked_head.copy_from_slice(head);
         tail.fill(b'a');
-        // `head` is UTF-8 (cut before an ASCII `-`) and `a` is ASCII.
         if let Ok(masked) = std::str::from_utf8(dst) {
             return check(masked);
         }
     }
-    check(&format!("{head}a"))
+    check(&mask_trailing_dash(name))
+}
+
+/// `maskTrailingDash` (apimachinery v0.37.3 `api/validation/generic.go:80`):
+/// a `generateName` prefix may end in `-`. Upstream replaces the LAST TWO
+/// bytes (`name[:len(name)-2] + "a"`), not just the dash: `"ab_-"` masks to
+/// `"aa"` (accepted) and a 64-byte label prefix ending in `-` masks to 63
+/// bytes. When the byte cut splits a multi-byte character (Go keeps the
+/// dangling lead bytes, which then fail the regex), each dangling byte
+/// becomes `_` so the byte length and the verdict stay identical.
+fn mask_trailing_dash(name: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = name.as_bytes();
+    if bytes.len() <= 1 || !name.ends_with('-') {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let head = bytes.get(..bytes.len() - 2).unwrap_or_default();
+    let mut out = match std::str::from_utf8(head) {
+        Ok(h) => h.to_owned(),
+        Err(e) => {
+            let valid = head.get(..e.valid_up_to()).unwrap_or_default();
+            let mut h = String::from_utf8_lossy(valid).into_owned();
+            h.extend(std::iter::repeat_n('_', head.len() - valid.len()));
+            h
+        }
+    };
+    out.push('a');
+    std::borrow::Cow::Owned(out)
 }
 
 /// `apimachineryvalidation.NameIsDNSSubdomain`.
@@ -908,7 +937,74 @@ mod tests {
         assert!(is_dns1035_label("abc-123").is_empty());
         assert!(!is_dns1035_label("1abc").is_empty());
         assert!(name_is_dns_subdomain("foo-", true).is_empty());
+        // Upstream drops the two last bytes (`name[:len(name)-2] + "a"`);
+        // verdicts observed with apimachinery v0.37.3 `NameIsDNSSubdomain` /
+        // `NameIsDNSLabel` / `NameIsDNS1035Label` (prefix = true).
+        let a = |n: usize| "a".repeat(n);
+        for ok in [
+            "web-".to_owned(),
+            "ab_-".to_owned(),
+            "a_-".to_owned(),
+            "_-".to_owned(),
+            "--".to_owned(),
+            "aB-".to_owned(),
+            format!("{}-", a(62)),
+            format!("{}-", a(63)),
+        ] {
+            assert!(name_is_dns_subdomain(&ok, true).is_empty(), "{ok}");
+            assert!(name_is_dns_label(&ok, true).is_empty(), "{ok}");
+            assert!(name_is_dns1035_label(&ok, true).is_empty(), "{ok}");
+        }
+        for bad in ["-", "Ab-", "\u{e9}-", "a\u{e9}-"] {
+            assert!(!name_is_dns_subdomain(bad, true).is_empty(), "{bad}");
+            assert!(!name_is_dns_label(bad, true).is_empty(), "{bad}");
+        }
+        // 253 + "-": subdomain accepted (252 + "a"), label too long.
+        let long = format!("{}-", a(253));
+        assert!(name_is_dns_subdomain(&long, true).is_empty());
+        assert_eq!(
+            name_is_dns_label(&long, true),
+            ["must be no more than 63 characters"]
+        );
+        assert_eq!(mask_trailing_dash("web-"), "wea");
+        assert_eq!(mask_trailing_dash("a\u{e9}-"), "a_a");
         assert!(!name_is_dns_subdomain("foo-", false).is_empty());
+    }
+
+    /// The stack-buffer mask checks exactly the string [`mask_trailing_dash`]
+    /// builds, including split multi-byte characters and over-long names.
+    #[test]
+    fn stack_mask_matches_mask_trailing_dash() {
+        fn echo(s: &str) -> Vec<String> {
+            vec![s.to_owned()]
+        }
+        let long = format!("{}-", "b".repeat(MASK_STACK_LEN + 3));
+        let edge = format!("{}-", "c".repeat(MASK_STACK_LEN));
+        let names = [
+            "",
+            "-",
+            "a",
+            "a-",
+            "-a",
+            "--",
+            "web-",
+            "web",
+            "ab_-",
+            "a\u{e9}-",
+            "\u{e9}-",
+            "\u{e9}\u{e9}-",
+            "a\u{1f600}-",
+            "x\u{1f600}y-",
+            long.as_str(),
+            edge.as_str(),
+        ];
+        for name in names {
+            assert_eq!(
+                with_masked_trailing_dash(name, echo),
+                echo(&mask_trailing_dash(name)),
+                "{name:?}"
+            );
+        }
     }
 
     #[test]

@@ -37,7 +37,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use ring::rand::{SecureRandom, SystemRandom};
 use rk_admission::{AdmissionChain, AdmissionOperation};
-use rk_api_meta::validation::{ErrorList, FieldPath};
+use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
 use rk_api_meta::{DeleteOptions, GroupResource, ListMeta, Time};
 use rk_client_api::Identity;
 use rk_store_api::{
@@ -409,6 +409,13 @@ pub struct ListParams {
     pub limit: i64,
     /// `continue`.
     pub continue_token: String,
+    /// `sendInitialEvents` (forbidden on non-watch LIST / DELETECOLLECTION,
+    /// upstream `apimachinery/pkg/apis/meta/internalversion/validation/validation.go:47`).
+    pub send_initial_events: Option<bool>,
+    /// `watch` (when set on `DELETECOLLECTION`, upstream applies
+    /// `SetListOptionsDefaults` + `validateWatchOptions` in
+    /// `endpoints/handlers/delete.go:242-247`).
+    pub watch: bool,
 }
 
 /// Terminal 3-state `/readyz` state machine (`NOT_READY`, `READY`,
@@ -1204,6 +1211,7 @@ impl<S: KvStore> ApiPipeline<S> {
 
     /// The stored object, `None` when absent (other storage errors propagate).
     pub async fn lookup<K: ApiKind>(&self, ns: &str, name: &str) -> ApiResult<Option<K>> {
+        check_item_scope::<K>(ns)?;
         match self
             .fetch_entry::<K>(ns, name)
             .await
@@ -1290,6 +1298,7 @@ impl<S: KvStore> ApiPipeline<S> {
 
     /// GET.
     pub async fn get<K: ApiKind>(&self, ns: &str, name: &str, rv: &str) -> ApiResult<K> {
+        check_item_scope::<K>(ns)?;
         self.read_barrier(rv).await?;
         let (_, mut obj) = self.fetch_obj::<K>(ns, name).await?;
         obj.stamp_type_meta();
@@ -1576,6 +1585,7 @@ impl<S: KvStore> ApiPipeline<S> {
         mut obj: K,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(K, Vec<String>)> {
+        check_item_scope::<K>(ns)?;
         ensure_namespace::<K>(ns, &mut obj)?;
         if !obj.meta().resource_version.is_empty() {
             if crate::rest::parse_rv_u64(&obj.meta().resource_version).is_some_and(|v| v != 0) {
@@ -2050,6 +2060,7 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
         is_put: bool,
     ) -> ApiResult<(K, bool, Vec<String>)> {
+        check_item_scope::<K>(ns)?;
         ensure_namespace::<K>(ns, &mut obj)?;
         if obj.meta().name != name {
             return Err(ApiError::bad_request(format!(
@@ -2844,8 +2855,52 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
         admit: bool,
     ) -> ApiResult<DeleteOutcome<K>> {
+        check_item_scope::<K>(ns)?;
+        validate_delete_options(opts)?;
         let unsafe_ignore_read_errors =
             opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true);
+        // Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:147-160`:
+        // verify the resource's REST storage provides `CorruptObjectDeleterProvider`
+        // (returning 500 InternalError before authz/storage if not), then authorize
+        // the extra `unsafe-delete-ignore-read-errors` verb up front before
+        // touching storage, regardless of whether the object is corrupt, healthy,
+        // or missing.
+        if unsafe_ignore_read_errors {
+            if !K::DEF.allows_unsafe_delete() {
+                return Err(ApiError::internal(
+                    "no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential",
+                ));
+            }
+            self.ensure_rbac_fresh().await?;
+            check(
+                &*self.authz,
+                &AuthzAttributes {
+                    identity: w.identity,
+                    verb: "unsafe-delete-ignore-read-errors",
+                    resource_request: true,
+                    api_group: K::DEF.group,
+                    resource: K::DEF.resource,
+                    subresource: "",
+                    namespace: ns,
+                    name,
+                    path: "",
+                },
+            )?;
+        }
+        // Upstream `pkg/registry/core/namespace/storage/storage.go:153-162` and
+        // `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:99-108`
+        // pin the UID from the first read when the caller supplied no explicit
+        // UID precondition, so a CAS retry cannot terminate a replacement object
+        // recreated under the same name.
+        let pin_first_uid = matches!(
+            K::DEF.id,
+            ResourceId::Namespaces | ResourceId::CustomResourceDefinitions
+        ) && opts
+            .preconditions
+            .as_deref()
+            .and_then(|p| p.uid.as_deref())
+            .is_none();
+        let mut pinned_uid: Option<String> = None;
         for _ in 0..MAX_RETRIES {
             let (key, entry) = self
                 .fetch_entry::<K>(ns, name)
@@ -2853,6 +2908,18 @@ impl<S: KvStore> ApiPipeline<S> {
                 .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
                 .ok_or_else(|| ApiError::not_found(qr::<K>(), name))?;
             let obj = match self.decode_stored_for_read::<K>(&entry) {
+                // Upstream `staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:1233-1235`
+                // + `corrupt_obj_deleter.go:135` -> `storeerr.InterpretDeleteError`:
+                // refusing unsafe delete on a decodable (healthy) object returns
+                // 409 Conflict even for a fully authorized caller.
+                Ok(_) if unsafe_ignore_read_errors => {
+                    return Err(ApiError::storage_invalid_obj_conflict(
+                        qr::<K>(),
+                        name,
+                        &key,
+                        "unsafe deletion is not allowed because the object is decodable from storage",
+                    ));
+                }
                 Ok(obj) => obj,
                 Err(_) if unsafe_ignore_read_errors => {
                     match self
@@ -2866,6 +2933,17 @@ impl<S: KvStore> ApiPipeline<S> {
                 Err(e) => return Err(e),
             };
             check_preconditions(&obj, opts)?;
+            if let Some(uid) = pinned_uid.as_deref() {
+                if uid != obj.meta().uid {
+                    return Err(precondition_uid_conflict::<K>(
+                        &obj.meta().name,
+                        uid,
+                        &obj.meta().uid,
+                    ));
+                }
+            } else if pin_first_uid {
+                pinned_uid = Some(obj.meta().uid.clone());
+            }
             if let Some(why) = obj.delete_forbidden() {
                 return Err(ApiError::forbidden(qr::<K>(), name, &why));
             }
@@ -2935,13 +3013,7 @@ impl<S: KvStore> ApiPipeline<S> {
         {
             let have = rv_string(entry.mod_rev);
             if want != have {
-                return Err(ApiError::precondition_rv(
-                    K::DEF.group,
-                    K::DEF.kind,
-                    name,
-                    want,
-                    &have,
-                ));
+                return Err(precondition_rv_conflict::<K>(name, want, &have));
             }
         }
         if !w.dry_run {
@@ -3151,7 +3223,17 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// DELETE on a collection: deletes every selected object (missing ones
-    /// are skipped) and returns them.
+    /// are skipped) and returns the original list snapshot
+    /// (`staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:1353,1452`).
+    ///
+    /// Refuses before any list:
+    /// - resources without a `CollectionDeleter` (`namespaces`, upstream
+    ///   `pkg/registry/core/namespace/storage/storage.go:44-308`) with `405`
+    /// - cluster-scoped calls (`ns == ""`) for namespaced resources (upstream
+    ///   `staging/src/k8s.io/apiserver/pkg/endpoints/installer.go:590`) with `405`
+    /// - `ignoreStoreReadErrorWithClusterBreakingPotential: true` (upstream
+    ///   `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:313-321`)
+    ///   with `422 Invalid`
     pub async fn delete_collection<K: ApiKind>(
         &self,
         ns: &str,
@@ -3159,21 +3241,27 @@ impl<S: KvStore> ApiPipeline<S> {
         opts: &DeleteOptions,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(ListMeta, Vec<K>)> {
-        let (meta, items) = self.list::<K>(ns, list).await?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let (ins, name) = (item.meta().namespace.clone(), item.meta().name.clone());
-            match Box::pin(self.delete::<K>(&ins, &name, opts, w)).await {
+        check_cluster_scope::<K>(ns)?;
+        if !K::DEF.allows_delete_collection() || (K::DEF.namespaced && ns.is_empty()) {
+            return Err(ApiError::method_not_allowed());
+        }
+        validate_list_params(list)?;
+        check_delete_collection_options(opts)?;
+        let (meta, mut items) = self.list::<K>(ns, list).await?;
+        for item in &items {
+            let (ins, name) = (item.meta().namespace.as_str(), item.meta().name.as_str());
+            match Box::pin(self.delete::<K>(ins, name, opts, w)).await {
                 // Upstream `registry/generic/registry/store.go:1353,1431`
                 // (`DeleteCollection`): ignore per-item `NotFound` (concurrent
                 // delete) and return every originally listed item (snapshot RV
                 // <= list RV), keeping delete-revision stamping for named DELETE.
-                Ok(_) => out.push(item),
-                Err(e) if e.code() == 404 => out.push(item),
+                Ok(_) => {}
+                Err(e) if e.code() == 404 => {}
                 Err(e) => return Err(e),
             }
         }
-        Ok((meta, out))
+        items.iter_mut().for_each(clear_type_meta);
+        Ok((meta, items))
     }
 
     // -----------------------------------------------------------------------
@@ -3186,6 +3274,7 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         p: &ListParams,
     ) -> ApiResult<(ListMeta, Vec<K>)> {
+        check_cluster_scope::<K>(ns)?;
         validate_list_params(p)?;
         let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
         let prefix = K::DEF.collection_prefix(ns);
@@ -3544,37 +3633,89 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 }
 
-/// `ValidateListOptions` (non-watch): `422 meta.k8s.io ListOptions`
-/// (`staging/src/k8s.io/apimachinery/pkg/apis/meta/internalversion/validation/validation.go:28-51`).
+/// `SetListOptionsDefaults` + `ValidateListOptions`: `422 meta.k8s.io ListOptions`.
+///
+/// Mirrors upstream
+/// `staging/src/k8s.io/apimachinery/pkg/apis/meta/internalversion/defaults.go:25-38`
+/// and `staging/src/k8s.io/apimachinery/pkg/apis/meta/internalversion/validation/validation.go:28-76`.
 pub fn validate_list_params(p: &ListParams) -> ApiResult<()> {
     let mut errs = ErrorList::new();
-    let path = FieldPath::new("resourceVersionMatch");
+    let rvm_path = FieldPath::new("resourceVersionMatch");
     let has_match = p.resource_version_match != ResourceVersionMatch::Unset
         || !p.resource_version_match_raw.is_empty();
-    if has_match {
-        if p.resource_version.is_empty() {
+    if p.watch {
+        let legacy = p.resource_version.is_empty() || p.resource_version == "0";
+        let (sie, rvm) = if p.send_initial_events.is_none() && !has_match && legacy {
+            (Some(true), ResourceVersionMatch::NotOlderThan)
+        } else {
+            (p.send_initial_events, p.resource_version_match)
+        };
+        if sie.is_some() && rvm != ResourceVersionMatch::NotOlderThan {
             errs.push(rk_api_meta::validation::FieldError::forbidden(
-                &path,
-                "resourceVersionMatch is forbidden unless resourceVersion is provided",
+                &rvm_path,
+                "sendInitialEvents requires setting resourceVersionMatch to NotOlderThan",
             ));
         }
-        if !p.continue_token.is_empty() {
-            errs.push(rk_api_meta::validation::FieldError::forbidden(
-                &path,
-                "resourceVersionMatch is forbidden when continue is provided",
-            ));
+        if rvm != ResourceVersionMatch::Unset || !p.resource_version_match_raw.is_empty() {
+            if sie.is_none() {
+                errs.push(rk_api_meta::validation::FieldError::forbidden(
+                    &rvm_path,
+                    "resourceVersionMatch is forbidden for watch unless sendInitialEvents is provided",
+                ));
+            }
+            if !p.resource_version_match_raw.is_empty() {
+                errs.push(rk_api_meta::validation::FieldError::not_supported(
+                    &rvm_path,
+                    p.resource_version_match_raw.as_str(),
+                    &["NotOlderThan"],
+                ));
+            } else if rvm != ResourceVersionMatch::NotOlderThan {
+                errs.push(rk_api_meta::validation::FieldError::not_supported(
+                    &rvm_path,
+                    "Exact",
+                    &["NotOlderThan"],
+                ));
+            }
+            if !p.continue_token.is_empty() {
+                errs.push(rk_api_meta::validation::FieldError::forbidden(
+                    &rvm_path,
+                    "resourceVersionMatch is forbidden when continue is provided",
+                ));
+            }
         }
-        if !p.resource_version_match_raw.is_empty() {
-            errs.push(rk_api_meta::validation::FieldError::not_supported(
-                &path,
-                p.resource_version_match_raw.as_str(),
-                &["Exact", "NotOlderThan", ""],
-            ));
+    } else {
+        if has_match {
+            if p.resource_version.is_empty() {
+                errs.push(rk_api_meta::validation::FieldError::forbidden(
+                    &rvm_path,
+                    "resourceVersionMatch is forbidden unless resourceVersion is provided",
+                ));
+            }
+            if !p.continue_token.is_empty() {
+                errs.push(rk_api_meta::validation::FieldError::forbidden(
+                    &rvm_path,
+                    "resourceVersionMatch is forbidden when continue is provided",
+                ));
+            }
+            if !p.resource_version_match_raw.is_empty() {
+                errs.push(rk_api_meta::validation::FieldError::not_supported(
+                    &rvm_path,
+                    p.resource_version_match_raw.as_str(),
+                    &["Exact", "NotOlderThan", ""],
+                ));
+            }
+            if p.resource_version_match == ResourceVersionMatch::Exact && p.resource_version == "0"
+            {
+                errs.push(rk_api_meta::validation::FieldError::forbidden(
+                    &rvm_path,
+                    "resourceVersionMatch \"exact\" is forbidden for resourceVersion \"0\"",
+                ));
+            }
         }
-        if p.resource_version_match == ResourceVersionMatch::Exact && p.resource_version == "0" {
+        if p.send_initial_events.is_some() {
             errs.push(rk_api_meta::validation::FieldError::forbidden(
-                &path,
-                "resourceVersionMatch \"exact\" is forbidden for resourceVersion \"0\"",
+                &FieldPath::new("sendInitialEvents"),
+                "sendInitialEvents is forbidden for list",
             ));
         }
     }
@@ -3583,6 +3724,26 @@ pub fn validate_list_params(p: &ListParams) -> ApiResult<()> {
     } else {
         Err(ApiError::invalid("meta.k8s.io", "ListOptions", "", &errs))
     }
+}
+
+/// Rejects a non-empty namespace on a cluster-scoped kind (`404 NotFound`),
+/// matching upstream route installation (`endpoints/installer.go:529`), so
+/// typed callers never silently widen a namespaced call to cluster scope.
+pub(crate) fn check_cluster_scope<K: ApiKind>(ns: &str) -> ApiResult<()> {
+    if !K::DEF.namespaced && !ns.is_empty() {
+        return Err(ApiError::route_not_found());
+    }
+    Ok(())
+}
+
+/// Rejects scope mismatches on single-object typed calls (`404 NotFound`):
+/// non-empty namespace for a cluster-scoped kind, or empty namespace for a
+/// namespaced kind.
+pub(crate) fn check_item_scope<K: ApiKind>(ns: &str) -> ApiResult<()> {
+    if K::DEF.namespaced == ns.is_empty() {
+        return Err(ApiError::route_not_found());
+    }
+    Ok(())
 }
 
 /// `422` for an update without `metadata.resourceVersion` on a kind that
@@ -4418,7 +4579,143 @@ fn enforce_quota_on_update<K: ApiKind>(removing: bool, mode: UpdateMode) -> bool
     !(removing || (K::DEF.id == ResourceId::Pods && mode == UpdateMode::Status))
 }
 
-/// DELETE preconditions (`storage.Preconditions.Check`).
+/// `ValidateDeleteOptions` + `ValidateIgnoreStoreReadError` matching upstream
+/// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/validation/validation.go:159-174,401-422`.
+pub(crate) fn validate_delete_options(opts: &DeleteOptions) -> ApiResult<()> {
+    let mut errs = ErrorList::new();
+    if opts.orphan_dependents.is_some() && opts.propagation_policy.is_some() {
+        errs.push(FieldError::invalid(
+            &FieldPath::new("propagationPolicy"),
+            opts.propagation_policy.as_deref().unwrap_or_default(),
+            "orphanDependents and deletionPropagation cannot be both set",
+        ));
+    }
+    if let Some(p) = opts.propagation_policy.as_deref() {
+        if !matches!(p, "Orphan" | "Background" | "Foreground") {
+            errs.push(FieldError::not_supported(
+                &FieldPath::new("propagationPolicy"),
+                p,
+                &["Foreground", "Background", "Orphan", "nil"],
+            ));
+        }
+    }
+    for d in &opts.dry_run {
+        if d != "All" {
+            errs.push(FieldError::not_supported(
+                &FieldPath::new("dryRun"),
+                d,
+                &["All"],
+            ));
+        }
+    }
+    if opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true) {
+        let fld = FieldPath::new("ignoreStoreReadErrorWithClusterBreakingPotential");
+        if opts.propagation_policy.is_some() {
+            errs.push(FieldError::invalid(
+                &fld,
+                true,
+                "cannot be set together with .propagationPolicy",
+            ));
+        }
+        if opts.orphan_dependents.is_some() {
+            errs.push(FieldError::invalid(
+                &fld,
+                true,
+                "cannot be set together with .orphanDependents",
+            ));
+        }
+        if opts.grace_period_seconds.is_some() {
+            errs.push(FieldError::invalid(
+                &fld,
+                true,
+                "cannot be set together with .gracePeriodSeconds",
+            ));
+        }
+        if opts.preconditions.is_some() {
+            errs.push(FieldError::invalid(
+                &fld,
+                true,
+                "cannot be set together with .preconditions",
+            ));
+        }
+    }
+    if !errs.is_empty() {
+        return Err(ApiError::invalid("meta.k8s.io", "DeleteOptions", "", &errs));
+    }
+    Ok(())
+}
+
+/// Validates `DeleteOptions` and then rejects
+/// `ignoreStoreReadErrorWithClusterBreakingPotential: true` on
+/// `DELETECOLLECTION` before listing, matching upstream
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:306-321`.
+pub(crate) fn check_delete_collection_options(opts: &DeleteOptions) -> ApiResult<()> {
+    validate_delete_options(opts)?;
+    if opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true) {
+        let mut errs = ErrorList::new();
+        errs.push(FieldError::invalid(
+            &FieldPath::new("ignoreStoreReadErrorWithClusterBreakingPotential"),
+            true,
+            "is not allowed with DELETECOLLECTION, try again after removing the option",
+        ));
+        return Err(ApiError::invalid("meta.k8s.io", "DeleteOptions", "", &errs));
+    }
+    Ok(())
+}
+
+/// Formats a DELETE UID precondition conflict for kind `K`:
+/// - `namespaces`: `pkg/registry/core/namespace/storage/storage.go:155-162`
+/// - `customresourcedefinitions`: `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:101-108`
+/// - all other kinds: `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:86`
+fn precondition_uid_conflict<K: ApiKind>(name: &str, want: &str, have: &str) -> ApiError {
+    match K::DEF.id {
+        ResourceId::Namespaces => ApiError::conflict(
+            qr::<K>(),
+            name,
+            &format!(
+                "Precondition failed: UID in precondition: {want}, UID in object meta: {have}"
+            ),
+        ),
+        ResourceId::CustomResourceDefinitions => ApiError::conflict(
+            qr::<K>(),
+            name,
+            &format!(
+                "precondition failed: UID in precondition: {want}, UID in object meta: {have}"
+            ),
+        ),
+        _ => ApiError::delete_precondition_uid(K::DEF.group, K::DEF.kind, name, want, have),
+    }
+}
+
+/// Formats a DELETE resourceVersion precondition conflict for kind `K`:
+/// - `namespaces`: `pkg/registry/core/namespace/storage/storage.go:163-170`
+/// - `customresourcedefinitions`: `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:109-116`
+/// - all other kinds: `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:88`
+fn precondition_rv_conflict<K: ApiKind>(name: &str, want: &str, have: &str) -> ApiError {
+    match K::DEF.id {
+        ResourceId::Namespaces => ApiError::conflict(
+            qr::<K>(),
+            name,
+            &format!(
+                "Precondition failed: ResourceVersion in precondition: {want}, ResourceVersion in object meta: {have}"
+            ),
+        ),
+        ResourceId::CustomResourceDefinitions => ApiError::conflict(
+            qr::<K>(),
+            name,
+            &format!(
+                "precondition failed: ResourceVersion in precondition: {want}, ResourceVersion in object meta: {have}"
+            ),
+        ),
+        _ => ApiError::precondition_rv(K::DEF.group, K::DEF.kind, name, want, have),
+    }
+}
+
+/// DELETE preconditions (`rest.BeforeDelete` at
+/// `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:84-91`;
+/// `namespaces` at `pkg/registry/core/namespace/storage/storage.go:154-170`;
+/// `customresourcedefinitions` at
+/// `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:99-116`).
 pub(crate) fn check_preconditions<K: ApiKind>(obj: &K, opts: &DeleteOptions) -> ApiResult<()> {
     let Some(p) = opts.preconditions.as_deref() else {
         return Ok(());
@@ -4426,20 +4723,12 @@ pub(crate) fn check_preconditions<K: ApiKind>(obj: &K, opts: &DeleteOptions) -> 
     let m = obj.meta();
     if let Some(uid) = p.uid.as_deref() {
         if uid != m.uid {
-            return Err(ApiError::precondition_uid(
-                K::DEF.group,
-                K::DEF.kind,
-                &m.name,
-                uid,
-                &m.uid,
-            ));
+            return Err(precondition_uid_conflict::<K>(&m.name, uid, &m.uid));
         }
     }
     if let Some(rv) = p.resource_version.as_deref() {
         if rv != m.resource_version {
-            return Err(ApiError::precondition_rv(
-                K::DEF.group,
-                K::DEF.kind,
+            return Err(precondition_rv_conflict::<K>(
                 &m.name,
                 rv,
                 &m.resource_version,
@@ -5250,5 +5539,93 @@ mod tests {
             zero_p.put_op::<rk_api_events::Event>(Bytes::new()),
             WriteOp::Put { ttl_secs: None, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn unsafe_delete_corrupt_enforces_authz_and_pinned_rv_defense_in_depth() {
+        struct UnsafeOnlyAdmin;
+        impl Authorizer for UnsafeOnlyAdmin {
+            fn authorize(&self, attrs: &AuthzAttributes<'_>) -> crate::auth::Decision {
+                if attrs.identity.username == "admin"
+                    && attrs.verb == "unsafe-delete-ignore-read-errors"
+                {
+                    crate::auth::Decision::Allow
+                } else {
+                    crate::auth::Decision::Deny("forbidden".to_owned())
+                }
+            }
+        }
+
+        let p =
+            ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new()).with_authorizer(UnsafeOnlyAdmin);
+        let key = <ConfigMap as ApiKind>::DEF.key("ns", "bad-direct");
+        p.store
+            .txn(TxnRequest::put(
+                key.clone(),
+                b"\xff\xff\xff\xff\x00corrupt".as_slice(),
+            ))
+            .await
+            .unwrap();
+        let entry = p
+            .store
+            .get(key.as_bytes(), None)
+            .await
+            .unwrap()
+            .0
+            .expect("corrupt entry stored");
+        let rv = rv_string(entry.mod_rev);
+        let stale = rv_string(entry.mod_rev.next().expect("next revision"));
+
+        let bob = Identity::new("bob");
+        let admin = Identity::new("admin");
+        let opts_with_rv = |rv: &str| DeleteOptions {
+            ignore_store_read_error_with_cluster_breaking_potential: Some(true),
+            preconditions: Some(Box::new(rk_api_meta::Preconditions {
+                uid: None,
+                resource_version: Some(rv.to_owned()),
+            })),
+            ..DeleteOptions::default()
+        };
+
+        // Unauthorized caller is rejected with 403 before checking preconditions or deleting.
+        let err = Box::pin(p.unsafe_delete_corrupt::<ConfigMap>(
+            "ns",
+            "bad-direct",
+            &key,
+            &entry,
+            &opts_with_rv(&rv),
+            &WriteOpts::new(&bob, false),
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), 403);
+
+        // Authorized caller with mismatched pinned RV gets 409 Conflict and entry stays.
+        let err = Box::pin(p.unsafe_delete_corrupt::<ConfigMap>(
+            "ns",
+            "bad-direct",
+            &key,
+            &entry,
+            &opts_with_rv(&stale),
+            &WriteOpts::new(&admin, false),
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!((err.code(), err.reason()), (409, "Conflict"));
+        assert!(p.store.get(key.as_bytes(), None).await.unwrap().0.is_some());
+
+        // Authorized caller with matching pinned RV removes the corrupt entry.
+        let out = Box::pin(p.unsafe_delete_corrupt::<ConfigMap>(
+            "ns",
+            "bad-direct",
+            &key,
+            &entry,
+            &opts_with_rv(&rv),
+            &WriteOpts::new(&admin, false),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(out, Some(DeleteOutcome::Deleted(_))));
+        assert!(p.store.get(key.as_bytes(), None).await.unwrap().0.is_none());
     }
 }

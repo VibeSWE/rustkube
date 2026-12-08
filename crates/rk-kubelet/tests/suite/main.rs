@@ -13,6 +13,7 @@
 mod harness;
 
 mod advanced;
+mod burst_start;
 mod cni_dead_netns;
 
 mod containers;

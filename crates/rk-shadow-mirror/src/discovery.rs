@@ -68,6 +68,16 @@ impl DiscoveredResource {
             && self.gvr.resource == "customresourcedefinitions"
     }
 
+    /// `true` when this resource is `batch/<version>/jobs` (kind `Job`):
+    /// mirrored Jobs are replayed with `spec.manualSelector: true` (see
+    /// [`crate::prepare_for_create`]).
+    #[must_use]
+    pub fn is_batch_job(&self) -> bool {
+        self.gvr.group == "batch"
+            && self.gvr.resource == "jobs"
+            && (self.kind.is_empty() || self.kind == "Job")
+    }
+
     /// `true` when this resource is core `v1/namespaces`.
     #[must_use]
     pub fn is_namespace(&self) -> bool {

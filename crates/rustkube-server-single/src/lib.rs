@@ -69,6 +69,7 @@ pub mod reseal;
 pub mod server;
 pub mod storage_protection;
 pub mod store;
+pub mod store_repair;
 pub mod volume_controllers;
 
 #[cfg(target_os = "linux")]
@@ -102,3 +103,4 @@ pub use server::{
     ServerHandle, SingleNodeLoopback, SingleNodeServer, build_rt_volume_manager,
 };
 pub use store::{ControlPlaneStore, HaStoreHandle, KmsConfig, ServerStore};
+pub use store_repair::{DeleteKeyOutcome, StoreDeleteKeyConfig};
