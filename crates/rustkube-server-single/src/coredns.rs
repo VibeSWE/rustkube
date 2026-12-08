@@ -308,14 +308,9 @@ mod tests {
 
         // A user edit, then a "restart": nothing is re-created or overwritten.
         let kube_system = || NamespaceScope::Namespaced("kube-system".to_owned());
-        let get_cm = || {
-            client.get_typed::<Kube<ConfigMap>>(
-                &ctx,
-                kube_system(),
-                "coredns",
-                &GetOptions::default(),
-            )
-        };
+        let get_opts = GetOptions::default();
+        let get_cm =
+            || client.get_typed::<Kube<ConfigMap>>(&ctx, kube_system(), "coredns", &get_opts);
         let mut cm = get_cm().await.unwrap();
         let data = cm.0.data.get_or_insert_with(Default::default);
         data.insert("Corefile".to_owned(), ".:53 { whoami }\n".to_owned());
@@ -324,14 +319,8 @@ mod tests {
             .await
             .unwrap();
         let svc_uid = |s: Kube<Service>| s.0.metadata.uid;
-        let get_svc = || {
-            client.get_typed::<Kube<Service>>(
-                &ctx,
-                kube_system(),
-                "kube-dns",
-                &GetOptions::default(),
-            )
-        };
+        let get_svc =
+            || client.get_typed::<Kube<Service>>(&ctx, kube_system(), "kube-dns", &get_opts);
         let uid_before = svc_uid(get_svc().await.unwrap());
         ensure(&client, &ctx, &cfg).await.unwrap();
         let cm = get_cm().await.unwrap();
