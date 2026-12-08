@@ -1,13 +1,14 @@
-//! # HA durability ledger and the watermark-batching safety argument (design only)
+//! # HA durability ledger, the watermark-batching safety argument and its crash tests
 //!
 //! This module holds no runtime code. It records exactly what the HA path makes durable,
-//! in which order, and what each acknowledgement waits for. It also argues a cheaper
-//! replacement for the per-batch hard-state sidecar republish (crate-perf HANDOFF §2
-//! item 2). The `tests` below are `#[ignore]`d specifications of the crash proof. The
-//! implementation lands only after those tests pass on a cloud VM, with kill -9 and
-//! fault-injected torn writes at every sync point listed here.
+//! in which order, and what each acknowledgement waits for. It argues the replacement of
+//! the per-batch hard-state sidecar republish (crate-perf HANDOFF §2 item 2) by design C
+//! (§4), which `persist.rs` (`WalWriter`) and `checkpoint.rs` (mark slots) implement. The
+//! `tests` below are the crash proof: in-process fault injection at every durable step
+//! (§5), plus `#[ignore = "gboat crash harness"]` specifications for the real kill -9 /
+//! power-loss runs that only a VM can do.
 //!
-//! ## 1. What is durable today
+//! ## 1. What is durable
 //!
 //! Two durable stores are involved:
 //!
@@ -19,46 +20,54 @@
 //!   HA replicas open the WAL with `ChainBreakPolicy::TruncateToPrefix` (the `HaConfig`
 //!   default). A chain break or a corrupt header therefore **keeps the valid prefix and
 //!   scrubs the rest**, so durable, already acknowledged records can disappear at open.
-//! * **The hard-state sidecar** `"HL"`. This is a 46-byte CRC32C record
-//!   `(term, vote, mark_term, mark_index, lineage_id)` stored in the snapshot store under
-//!   `HARD_STATE_INDEX` (`checkpoint-18446744073709551615.chk`). It is published by
-//!   `DirCheckpointStore::publish`, which takes 4 durable steps: `openat(O_CREAT|O_EXCL)`
-//!   plus `write` of a `.tmp`, then `sync_all`, then `renameat` over the old file, then
-//!   `fsync(dir)`.
+//! * **The snapshot store** (`CheckpointStore`), which holds two hard-state artifacts:
+//!   * the sidecar at `HARD_STATE_INDEX` (`checkpoint-18446744073709551615.chk`), a
+//!     46-byte CRC32C record `(term, vote, mark_term, mark_index, lineage_id)` under the
+//!     magic `"HL"` or `"HK"`. It is published by `DirCheckpointStore::publish` in 4
+//!     durable steps: `openat(O_CREAT|O_EXCL)` plus `write` of a `.tmp`, `sync_all`,
+//!     `renameat` over the old file, `fsync(dir)`;
+//!   * the mark file `hard-state.marks` (`checkpoint::MARK_FILE_NAME`, design C): 8 KiB,
+//!     two 4 KiB slots, created once zero-filled with the same tmp + `fsync` + `rename` +
+//!     `fsync(dir)` steps, then only ever rewritten **in place** (`pwrite` +
+//!     `fdatasync`), one slot per write. It is not a listed checkpoint.
 //!
-//! **The sidecar "watermark" is not the commit index.** It is a `LogMark` `(term, index)`:
-//! the highest log end this replica made durable, and therefore may have acknowledged.
-//! The commit index exists durably only as the `"HS"` record's `commit` *hint* in the WAL
-//! (`min(commit, written)`). The sidecar never holds it.
+//! **The watermark is not the commit index.** It is a `LogMark` `(term, index)`: the
+//! highest log end this replica made durable, and therefore may have acknowledged. The
+//! commit index exists durably only as the `"HS"` record's `commit` *hint* in the WAL
+//! (`min(commit, written)`). Neither hard-state artifact holds it.
 //!
 //! ### Per-batch durable ops, in order (writer thread `ha::store::wal_loop` / `drain_jobs`)
 //!
 //! The writer drains every queued `WalCmd` into one batch. For each job in the batch:
 //!
-//! 1. If `(term, vote, lineage)` changed (`WalWriter::needs_hard_state`), it publishes
-//!    `"HL"` with the new `(term, vote, lineage)` and the watermark of jobs **already
-//!    written** (`written_mark`). That is 4 durable steps under the snapshot-store
-//!    mutex. This happens only around elections and lineage adoption.
+//! 1. If `(term, vote, lineage)` changed (`WalWriter::needs_hard_state`),
+//!    `persist_hard_state` publishes the sidecar with the new `(term, vote, lineage)` and
+//!    the watermark of jobs **already written** (`written_mark`), under the snapshot-store
+//!    mutex. That is 4 durable steps, and happens only around elections and lineage
+//!    adoption. On a store with mark slots, the very first such publish is preceded by one
+//!    mark write (generation 1), so the mark file exists before an `"HK"` requires it.
 //! 2. `WalWriter::write`, which is one `WalEngine::commit`: one or more frame writes,
 //!    plus a header write on rotation. `written_mark` is raised to `job.watermark`.
 //!
 //! Once per batch, if any job raised the watermark:
 //!
-//! 3. `WalWriter::sync_watermark` republishes `"HL"` with the same `(term, vote)` and
-//!    the new watermark. That is 4 more durable steps under the snapshot-store mutex.
-//!    The snapshot thread holds that mutex for a whole snapshot publish (`snap_loop`), so
-//!    every ack can queue behind a large snapshot write.
+//! 3. `WalWriter::sync_watermark` makes `written_mark` durable, still under the
+//!    snapshot-store mutex. With mark slots (design C) that is **one** in-place mark-slot
+//!    write. On the first one of an `"HL"` store it is followed once by the `"HK"`
+//!    publish. Without mark slots (a store or wrapper that does not implement them) it is
+//!    the 4-step sidecar republish every batch paid before design C.
 //! 4. Every `PersistDone` is reported (`Cmd::Persisted`). Only then does
 //!    `RaftNode::on_persisted` move `done_seq` / `persisted` and release deferred replies.
 //!
 //! ### What each ack, vote and commit waits for
 //!
 //! * **Granted vote / candidate `Vote` request** (`handle_vote`, `campaign` →
-//!   `send_after_persist`): waits for `"HL"` holding the new `(term, vote)`, then the WAL
-//!   job carrying `"HS"(term, vote)`. The step-3 republish is a no-op for a vote-only job.
+//!   `send_after_persist`): waits for the sidecar holding the new `(term, vote)`, then the
+//!   WAL job carrying `"HS"(term, vote)`. A vote-only job raises no watermark, so step 3
+//!   writes nothing for it.
 //! * **Follower `AppendResp` / `SnapshotResp`** (`send_after_persist`,
 //!   `ack_durable_prefix`): waits for the WAL job holding the entries (or reset marker),
-//!   then the `"HL"` watermark covering them (step 3).
+//!   then the mark write covering them (step 3).
 //! * **Leader commit advance** (`maybe_commit`): the leader's own match index is
 //!   `persisted`, which only moves in `on_persisted`, after step 3. Followers' match
 //!   indexes come from acks gated as above. So an index counts toward the quorum only
@@ -70,8 +79,9 @@
 //!
 //! ### What recovery reads and how it resolves disagreement (`Replica::open`)
 //!
-//! 1. `load_hard_state` reads `"HL"`. A missing file means all zero. Any decode or read
-//!    error is fatal (fail closed).
+//! 1. `load_hard_state` reads the sidecar (missing: all zero) and both mark slots, and
+//!    takes `watermark = max(sidecar mark, newest valid slot)`. Any decode or read error,
+//!    and every fail-closed rule of §4, is fatal: the replica refuses to start.
 //! 2. `scan_snapshots` picks the newest valid snapshot, then `CheckpointStore::sync`
 //!    re-fsyncs the directory. A rename that was visible but not yet durable (kill -9
 //!    between `renameat` and `fsync(dir)`) becomes durable before anything acts on it.
@@ -82,7 +92,8 @@
 //!    * two different nonzero votes in one term are a fatal `Replay` error;
 //!    * the lineage comes from the sidecar.
 //! 4. `WalWriter::adopt_recovered_tip` sets the watermark to
-//!    `max(sidecar watermark, recovered log end)` and publishes it before `open` returns.
+//!    `max(recovered watermark, recovered log end)` and makes it durable (one mark write)
+//!    before `open` returns.
 //! 5. `RaftNode::new` sets `term = max(hs.term, log.last_term())` and
 //!    `commit = hs.commit.clamp(snapshot, log end)`. `Replica::assemble` re-applies
 //!    `snapshot+1 ..= commit` from the WAL. Every later commit advance comes from the
@@ -103,7 +114,7 @@
 //!
 //! A stale *commit hint* is harmless and already tolerated: `"HS".commit` is a lower
 //! bound, and Raft re-derives commit from the leader. A stale *watermark* is not
-//! harmless. Suppose the published watermark lags the acknowledgements already sent, and
+//! harmless. Suppose the durable watermark lags the acknowledgements already sent, and
 //! a truncating open then drops the lagging suffix. The replica forgets an ack it gave:
 //! it then votes for a candidate behind it. Concretely, take voters `{1, 2, 3}`. Entry `e`
 //! is committed by `{1, 2}`. Then 1 crashes, and 2 loses `e` to truncation with a stale
@@ -112,60 +123,77 @@
 //!
 //! **Consequence for the crash proof:** kill -9 plus torn *in-flight* writes alone
 //! cannot tell B (or deleting the watermark) apart from a correct design. Every
-//! acknowledged frame was durable before the ack, so it survives. The VM proof must also
-//! inject **post-ack loss of durable WAL frames** (`TruncateToPrefix`), as
-//! `truncated_wal_after_every_acked_batch_refuses_votes_behind_the_ack` specifies.
+//! acknowledged frame was durable before the ack, so it survives. The proof must also
+//! inject **post-ack loss of durable WAL frames** followed by a `TruncateToPrefix` open,
+//! as `acked_wal_frames_lost_then_truncating_reopen_loses_no_vote_and_no_acked_write`
+//! does after every batch.
 //!
-//! ## 4. Chosen design C: two-slot in-place watermark block, `"HL"` only on change
+//! ## 4. Design C (implemented): two-slot in-place mark file, sidecar only on change
 //!
-//! * **`(term, vote, lineage)` stay exactly as today.** `"HL"` is published with
+//! * **`(term, vote, lineage)` stay exactly as before.** The sidecar is published with
 //!   tmp + `fsync` + `rename` + `fsync(dir)` **before** the WAL job carrying a changed
-//!   value. Its watermark field is still filled (a lower bound, `max` of what it held
-//!   and `written_mark`). Its format, magic and every byte stay unchanged.
-//! * **The per-batch watermark moves to a dedicated mark block (`"WM"`).** This is a
-//!   preallocated file of two fixed 4 KiB slots, outside the WAL ring and outside the
-//!   snapshot-store mutex. One option is `rk-wal`'s `LinuxDirectStore` with
-//!   `Geometry { slots: 2, segment_len: MIN_SEGMENT_LEN }` in its own directory, reusing
-//!   the probe-selected durable mode, `O_DIRECT`, NOCOW and `flock`. Slot `g % 2` holds
-//!   `"WM" | version | generation g | mark_term | mark_index | lineage_id | crc32c`,
-//!   zero-padded. One publish is **one** in-place durable write: no `rename`, no
-//!   directory `fsync`, no inode size change, no filesystem-journal commit.
-//! * **Write order per batch (unchanged contract):** optional `"HL"` (only on change),
-//!   then the WAL commit, then the `"WM"` write of generation `g + 1` into slot
-//!   `(g + 1) % 2`, then the report. A `"WM"` write is issued only after the WAL commit
-//!   returns, and a batch is reported only after its `"WM"` write returns.
+//!   value. Its mark field is still filled: a lower bound, the `max` of what it held and
+//!   `written_mark`.
+//! * **The per-batch watermark moves to the mark file.** Slot `g % 2` holds generation
+//!   `g` as the 40-byte record `"WM" | version u16 (1) | g | mark_term | mark_index |
+//!   lineage_id | crc32c`, zero-padded to 4 KiB. One watermark advance is **one**
+//!   in-place `pwrite` + `fdatasync`: no `rename`, no directory `fsync`, no size change,
+//!   so no filesystem-journal commit on a preallocated file.
+//! * **Write order per batch (unchanged contract):** optional sidecar (only on change),
+//!   then the WAL commit, then the mark write of generation `g + 1` into slot
+//!   `(g + 1) % 2`, then the report. A mark write is issued only after the WAL commit
+//!   returns, and a batch is reported only after its mark write returns.
 //! * **Slot rule:** a writer never overwrites the slot holding the newest valid
-//!   generation. At open, `g = max valid generation` and the next write goes to the other
-//!   slot. That slot is the older one, or the one torn by the crash.
-//! * **Recovery:** decode both slots.
-//!   * The newest CRC-valid one wins.
-//!   * One valid slot plus one torn or zero slot is a normal crash.
-//!   * Two zero slots, or one zero plus one torn, means never written: there is no mark,
-//!     only the first write could have been in flight, and no ack depended on it.
-//!   * Two CRC-invalid non-zero slots cannot come from a crash, because only one write is
-//!     ever in flight. That is fatal (`CheckpointCorrupt`), like an undecodable `"HL"`.
-//!   * A CRC-valid slot with an unknown version is `UnsupportedFormat` (refuse, touch
-//!     nothing).
-//!   * A slot whose nonzero `lineage_id` differs from the resolved lineage is fatal.
+//!   generation. At open, `g` = the newest valid generation, and the next write goes to
+//!   the other slot: the older one, or the one torn by the crash.
+//! * **Detecting a deleted or lost mark file: the `"HK"` sidecar magic.** `"HK"` carries
+//!   the `"HL"` fields and means "the mark file exists and is required". It is published
+//!   only after a mark slot is durable: `persist_hard_state` writes generation 1 before
+//!   its first publish, and `publish_mark` writes the slot before the one-time `"HK"`
+//!   upgrade of an `"HL"` store. From then on the store is in one of two states. Either
+//!   the sidecar is `"HL"` and the mark file is optional (a missing file is "never
+//!   written"), or it is `"HK"` and the mark file must decode. No migration is needed: an
+//!   `"HL"` store upgrades itself on its first watermark advance. A binary that predates
+//!   `"HK"` refuses it as `CheckpointCorrupt` instead of silently ignoring the marks.
+//! * **Recovery (`load_hard_state` → `load_marks`).** Both slots are decoded:
+//!   * the newest CRC-valid slot wins, and `watermark = max(sidecar mark, slot mark)`;
+//!   * one valid slot plus one torn or zero slot is a normal crash;
+//!   * without `"HK"`, two zero slots or one zero plus one torn slot means no mark
+//!     (only the first write could have been in flight, and no ack depended on it);
+//!   * it **fails closed** (refuses to start, never guesses) when:
+//!     * the sidecar is `"HK"` but the mark file is missing, or the snapshot store cannot
+//!       hold mark slots: `CheckpointCorrupt`;
+//!     * the sidecar is `"HK"` but no slot is valid: `CheckpointCorrupt`;
+//!     * both slots are CRC-invalid and non-zero: `CheckpointCorrupt`. One write in
+//!       flight can never tear both;
+//!     * the file has the wrong length: `CheckpointCorrupt`;
+//!     * a slot holds the other slot's generation parity, or a nonzero lineage other than
+//!       the sidecar's: `CheckpointCorrupt`;
+//!     * a slot carries `"WM"` with a nonzero version other than 1:
+//!       `UnsupportedFormat`. This is checked before the CRC: a torn write of this
+//!       build's record only mixes it with zeros or an older record of the same version.
 //!
-//!   Then: watermark = `max(HL.mark, WM.mark, recovered log end)`. `adopt_recovered_tip`
-//!   writes the raised mark with one `"WM"` write instead of an `"HL"` publish.
+//!   Then `adopt_recovered_tip` raises the watermark to the recovered log end with one
+//!   mark write.
+//! * **Stores without mark slots** (the trait default; for example the `ha_suite`
+//!   `SimCkpts` and other wrappers that do not forward the three mark methods) keep the
+//!   pre-C sidecar republish, byte-for-byte, and only ever write `"HL"`.
 //!
 //! ### Invariants
 //!
-//! * **I1 — one vote per term across restarts.** A vote leaves only after `"HL"` holds
-//!   it (rename-atomic, fsynced, unchanged from today) and after the WAL `"HS"` holds it.
+//! * **I1 — one vote per term across restarts.** A vote leaves only after the sidecar
+//!   holds it (rename-atomic, fsynced, unchanged) and after the WAL `"HS"` holds it.
 //!   `merge_sidecar` takes the higher term and fills a zero vote. It never replaces a
-//!   nonzero vote of the same term. `"WM"` never carries or alters `(term, vote)`.
+//!   nonzero vote of the same term. A mark slot never carries or alters `(term, vote)`.
 //! * **I2 — `currentTerm` never regresses.** Recovery uses
-//!   `max(HL.term, last "HS".term, last entry term)`. `"HL"` is replaced only by
-//!   `rename`, so its old contents stay intact until the new contents are durable.
-//!   `"WM"` never lowers anything, because every input is combined with `max`.
+//!   `max(sidecar term, last "HS" term, last entry term)`. The sidecar is replaced only
+//!   by `rename`, so its old contents stay intact until the new contents are durable.
+//!   Mark slots never lower anything: every input is combined with `max`.
 //! * **I3 — no ack beyond durability.** An `AppendResp`, `SnapshotResp` or leader
 //!   self-match at `(t, i)` is released only after (a) the WAL frames holding `i` are
-//!   durable and (b) a `"WM"` slot holding a mark `>= (t, i)` is durable. So every
-//!   quorum counted for commit is a quorum of replicas that can each prove the entry
-//!   after any crash, including a truncating open.
+//!   durable and (b) a mark slot holding a mark `>= (t, i)` is durable. So every quorum
+//!   counted for commit is a quorum of replicas that can each prove the entry after any
+//!   crash, including a truncating open.
 //! * **I4 — applied never exceeds durable, and is never a different history.** Apply
 //!   waits for commit (I3 quorum). Re-apply after restart replays only `<= HS.commit`
 //!   (clamped to the recovered log) on top of a snapshot published at an applied index.
@@ -173,270 +201,1034 @@
 //!   It is re-derived, never rolled onto another history: committed entries are never
 //!   overwritten (`handle_append` refuses to rewrite at or below `commit`).
 //! * **I5 — the watermark never decreases.** The generation is strictly increasing, the
-//!   newest valid slot is never overwritten, and recovery takes the `max` of all
-//!   sources.
+//!   newest valid slot is never overwritten, and recovery takes the `max` of all sources.
 //!
 //! ### Crash points, in write order (kill -9 or power loss; "torn" = any prefix of the write)
 //!
 //! | # | crash point | recovery sees | why the invariants hold |
 //! | :--- | :--- | :--- | :--- |
-//! | H1 | during `"HL"` tmp create / write (torn tmp) | old `"HL"`; `.tmp` swept at open | new `(term, vote)` never left the node |
-//! | H2 | after tmp `fsync`, before `rename` | old `"HL"` + complete `.tmp` (swept, never read) | same as H1 |
-//! | H3 | after `rename`, before `fsync(dir)` | power loss: old or new `"HL"`, never mixed; kill -9: new (made durable by the open's `sync`) | new term/vote adopted is only conservative; nothing was sent |
-//! | H4 | after `"HL"`, before / during WAL commit | new `"HL"`, WAL without the job | I1: the vote is remembered, never re-granted to another; I2: term from `"HL"` |
+//! | H1 | during the sidecar tmp create / write (torn tmp) | old sidecar; `.tmp` swept at open | new `(term, vote)` never left the node |
+//! | H2 | after tmp `fsync`, before `rename` | old sidecar + complete `.tmp` (swept, never read) | same as H1 |
+//! | H3 | after `rename`, before `fsync(dir)` | power loss: old or new sidecar, never mixed; kill -9: new (made durable by the open's `sync`) | adopting the new term / vote is only conservative; nothing was sent |
+//! | H4 | after the sidecar, before / during the WAL commit | new sidecar, WAL without the job | I1: the vote is remembered, never re-granted to another; I2: term from the sidecar |
+//! | U1 | between the first mark write and the `"HK"` publish | `"HL"` (or none) + one valid slot | the slot is read anyway; nothing requires it yet |
 //! | W1 | torn rotation header | WAL ends at the previous segment | the job was never reported |
 //! | W2 | torn frame k of an n-frame job | prefix ending at frame k-1 | not reported; a recovered partial job raises the mark via `adopt_recovered_tip` before any RPC |
-//! | W3 | after WAL commit, before / torn `"WM"` | full job in the WAL; `"WM"` slot `(g+1)%2` torn, slot `g%2` valid | slot `g` covers every released ack (I3); the tip covers the rest |
-//! | M1 | after `"WM"`, before the report | `"WM"` ahead of every released ack | conservative: at worst a replica refuses a vote until re-replicated (liveness only, same as today) |
-//! | R1 | after the report | everything acknowledged is in WAL + `"WM"` | I3 |
-//! | X1 | any of the above, then a later truncating open drops acked frames | `"WM"` (or `"HL"`) mark `>=` every released ack | votes behind it are refused (`handle_vote`); no campaign while `behind_watermark` |
-//! | O1 | during the open's own `"WM"` write (tip adoption) | old valid slot + recovered tip | the next open recomputes the same `max` |
+//! | W3 | after the WAL commit, before / during the mark write | full job in the WAL; slot `(g+1)%2` torn or old, slot `g%2` valid | slot `g` covers every released ack (I3); the tip covers the rest |
+//! | M1 | after the mark write, before the report | mark ahead of every released ack | conservative: at worst a replica refuses a vote until re-replicated (liveness only) |
+//! | R1 | after the report | everything acknowledged is in the WAL and a mark slot | I3 |
+//! | X1 | any of the above, then a later truncating open drops acked frames | mark slot (or sidecar) mark `>=` every released ack | votes behind it are refused (`handle_vote`); no campaign while `behind_watermark` |
+//! | O1 | during the open's own tip-adoption mark write | old valid slot + recovered tip | the next open recomputes the same `max` |
 //!
-//! ### Expected durable ops per watermark-advancing batch (steady state, no term change)
+//! ### Durable ops per watermark-advancing batch (steady state, no term change)
 //!
-//! | | WAL | watermark | flush barriers | fs-journal commits | snapshot-mutex |
+//! Measured by `persist::tests::durable_ops_per_batch_probe` (budget
+//! `DURABLE_OPS_PER_BATCH_BUDGET`, unpinned until the owner measures on hardware):
+//!
+//! | | WAL | watermark | durable ops | flush barriers | fs-journal commits |
 //! | :--- | :--- | :--- | :--- | :--- | :--- |
-//! | before | 1 FUA frame | `"HL"`: create + write, `fsync`, `rename`, `fsync(dir)` (4) | 3 | 2 | held per batch |
-//! | after | 1 FUA frame | `"WM"`: 1 in-place FUA write | 2 | 0 | never |
+//! | before | 1 frame | sidecar: create + write, `sync_all`, `rename`, `fsync(dir)` | 5 | 3 | 2 |
+//! | after | 1 frame | 1 in-place mark-slot `pwrite` + `fdatasync` | 2 | 2 | 0 |
 //!
-//! Batches that change `(term, vote, lineage)` add the unchanged 4-step `"HL"` publish
-//! before the WAL write, exactly as today. A later step may pipeline batch `k`'s `"WM"`
-//! write with batch `k + 1`'s WAL commit, because the slots are independent. The report
-//! of `k` still waits for its own `"WM"` write.
+//! Batches that change `(term, vote, lineage)` add the unchanged 4-step sidecar publish
+//! before the WAL write.
+//!
+//! **Still open:** the mark write is still issued under the snapshot-store mutex
+//! (`drain_jobs` locks `ckpts` for `sync_watermark`), and the snapshot thread holds that
+//! mutex for a whole snapshot publish. So an ack can still queue behind a large snapshot
+//! write, just for one `pwrite` + `fdatasync` instead of four steps. Moving the mark file
+//! handle out of the mutex is the next step. Pipelining batch `k`'s mark write with batch
+//! `k + 1`'s WAL commit is also possible, because the two are independent. The report of
+//! `k` must still wait for its own mark write.
 //!
 //! ### Rejected refinements
 //!
-//! * Skipping `"WM"` writes for learners is unsafe. A learner's acknowledged `matched`
+//! * Skipping mark writes for learners is unsafe. A learner's acknowledged `matched`
 //!   survives its promotion to voter and counts toward commit at once.
-//! * Writing `"WM"` concurrently with (not after) the WAL commit can make the mark
+//! * Writing the mark concurrently with (not after) the WAL commit can make the mark
 //!   overtake the log. That is not a safety violation. It is a liveness hazard: a
 //!   replica stuck behind its own watermark can neither campaign nor vote for an equal
 //!   log. So it is rejected.
 //!
-//! ### Format and rollback
+//! ### Known limits
 //!
-//! `"WM"` is a new on-disk artifact. A binary that does not know it falls back to
-//! `max(HL.mark, tip)`. That is safe against crashes, but it narrows the
-//! truncation defence to the acks since the last `"HL"` publish. If any HA release
-//! before this change has shipped, the change needs a rollback guard. One option is to
-//! refresh `"HL"` on clean shutdown.
+//! * Corruption of only the newest slot is indistinguishable from a torn in-flight write.
+//!   Recovery then falls back to the previous generation, and the recovered tip and the
+//!   sidecar mark still apply. Losing an ack this way needs two independent media faults:
+//!   that slot, plus a truncated WAL tail.
+//! * A backup or tool that copies only the listed checkpoint files drops
+//!   `hard-state.marks`. An `"HK"` replica restored from it fails closed instead of
+//!   starting without its watermark.
+//!
+//! ## 5. Test map
+//!
+//! | crash point / rule | in-process test (below) |
+//! | :--- | :--- |
+//! | H1, H2 (real files), deleted / resized mark file (real files) | `dir_store_sidecar_tmp_crash_keeps_the_vote_and_a_lost_mark_file_fails_closed` |
+//! | H3 (kill -9 shape), H4, U1, W1, W2, W3, M1, R1, O1: atomic and torn, fresh and upgraded `"HL"` stores | `kill_before_or_during_every_durable_step_loses_no_vote_and_no_acked_write` |
+//! | W3 at every tear offset | `torn_mark_slot_write_keeps_the_previous_generation` |
+//! | slot rule over writes, tears and reopens | `mark_slot_selection_never_overwrites_the_newest_valid_generation` |
+//! | both slots corrupt; one corrupt slot | `both_mark_slots_corrupt_fails_closed_and_touches_nothing` |
+//! | unknown version | `unknown_mark_slot_version_refuses_to_start` |
+//! | deleted / resized / zeroed mark file, store without slots | `lost_mark_file_under_hk_fails_closed` |
+//! | first write torn, foreign lineage, wrong parity | `first_write_torn_is_no_mark_but_foreign_or_misplaced_slots_fail_closed` |
+//! | `max(sidecar, slot, tip)` | `recovered_mark_is_the_max_of_sidecar_mark_slot_and_tip` |
+//! | write order (I1, I3) | `sidecar_precedes_the_wal_commit_and_the_mark_write_follows_it` |
+//! | X1 after every batch | `acked_wal_frames_lost_then_truncating_reopen_loses_no_vote_and_no_acked_write` |
+//! | real kill -9, power loss, cluster | `#[ignore = "gboat crash harness"]` tests |
 
 #[cfg(test)]
 mod tests {
-    //! Crash-proof specification for design C (module docs). Each test drives the real
-    //! `WalWriter` + `Replica` over `rk-dst` storage. The VM variant uses real files with
-    //! kill -9 and a fault-injecting block layer. Each test restarts and asserts **no
-    //! lost vote** (never two granted votes in one term), **no term regression** and **no
-    //! lost acknowledged write**.
+    //! Crash and fault-injection proof of design C (module docs §4, §5). Every test runs
+    //! the real `WalWriter` over `rk-wal`'s `MemStore` and a `MemCheckpointStore` (or a
+    //! real `DirCheckpointStore`), restarts through the same recovery `Replica::open`
+    //! runs, and asserts **no lost vote** (the recovered `(term, vote)` covers every vote
+    //! sent, and a `RaftNode` built from it refuses a competing candidate), **no term
+    //! regression** and **no lost acknowledged write** (the recovered log, and the
+    //! recovered watermark, cover every reported job).
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-    // --------------------------------------------------------------- "HL" (term / vote)
+    use std::cell::{Cell, RefCell};
+    use std::fs;
+    use std::io;
+    use std::rc::Rc;
 
-    /// H1: a crash with the `"HL"` `.tmp` torn (any byte prefix) recovers the previous
-    /// `(term, vote)`. The open sweeps the `.tmp`, and a peer's retried `Vote` in the old
-    /// term is never granted to a second candidate.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn torn_sidecar_write_keeps_previous_vote() {
-        // Tear the tmp at every byte offset; reopen; assert sidecar == previous and the
-        // vote decision for a competing candidate in that term is unchanged.
+    use rk_wal::{BlockStore, ChainBreakPolicy, Geometry, MemStore};
+
+    use crate::checkpoint::{
+        CheckpointStore, DirCheckpointOptions, DirCheckpointStore, MARK_FILE_NAME, MARK_SLOT_LEN,
+        MemCheckpointStore, checkpoint_file_name,
+    };
+    use crate::codec::EntryKind;
+    use crate::error::{ErrorKind, Result};
+    use crate::ha::conf::{Membership, NodeId};
+    use crate::ha::log::HaEntry;
+    use crate::ha::msg::{Message, MsgBody};
+    use crate::ha::node::{HardState, LogMark, NodeConfig, NodeState, PersistJob, RaftNode};
+    use crate::ha::persist::{
+        HARD_STATE_INDEX, MARK_SLOT_VERSION, Recovered, ReplayBase, Sidecar, WalWriter,
+        load_hard_state,
+    };
+
+    const CLUSTER: u64 = 7;
+    const LINEAGE: u64 = 0x11;
+
+    fn geo() -> Geometry {
+        Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        }
     }
 
-    /// H2: kill -9 after the tmp `fsync`, before `rename`. Recovery reads the old
-    /// `"HL"`, never the complete `.tmp`, and sweeps the `.tmp` before the first publish
-    /// (`O_EXCL` never trips).
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn kill9_between_tmp_fsync_and_rename_keeps_previous_vote() {
-        // Crash point H2; reopen; publish again succeeds; no vote granted twice.
+    /// The workload: `(term, vote, first entry, last entry, entry term)` per job. Job 0
+    /// assigns the lineage; job 3 is a vote-only job (empty range).
+    fn scenario() -> Vec<PersistJob> {
+        let plan: [(u64, u64, u64, u64, u64); 6] = [
+            (1, 1, 1, 2, 1),
+            (1, 1, 3, 4, 1),
+            (1, 1, 5, 5, 1),
+            (2, 2, 1, 0, 2),
+            (2, 2, 6, 7, 2),
+            (3, 3, 8, 8, 3),
+        ];
+        let mut mark = LogMark::default();
+        let mut out = Vec::new();
+        for (seq, (term, vote, lo, hi, et)) in (1u64..).zip(plan) {
+            let entries: Vec<HaEntry> = (lo..=hi)
+                .map(|i| HaEntry::store(et, i, EntryKind::Noop).unwrap())
+                .collect();
+            if let Some(e) = entries.last() {
+                mark = mark.max(LogMark::at(e.index, e.term));
+            }
+            out.push(PersistJob {
+                seq,
+                reset: None,
+                entries,
+                hard_state: HardState {
+                    term,
+                    vote,
+                    commit: 0,
+                    lineage_id: if seq == 1 { LINEAGE } else { 0 },
+                },
+                watermark: mark,
+            });
+        }
+        out
     }
 
-    /// H3: kill -9 (and, separately, power loss) between `rename` and `fsync(dir)`.
-    /// Recovery sees the old or the new `"HL"`, never a torn one. The term recovered is
-    /// `>=` every term this replica sent a message in.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn kill9_between_rename_and_dir_fsync_keeps_term() {
-        // Both outcomes of the un-synced rename; assert term never below the last term
-        // seen on the wire from this replica and the open re-syncs the directory first.
+    // ------------------------------------------------------------ fault injection
+
+    /// What the next durable op does.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Fate {
+        Done,
+        /// The crash lands during this op: a half-written WAL frame or mark slot, or a
+        /// sidecar `rename` that happened but whose directory `fsync` never returned.
+        Torn,
+        /// The crash lands before this op: nothing of it reaches the media.
+        Lost,
     }
 
-    /// H4: crash after `"HL"` holds a new vote, before the WAL job carrying it commits.
-    /// Recovery keeps the vote from `"HL"`. A second candidate of that term is refused.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn kill9_after_sidecar_publish_before_wal_commit_never_grants_second_vote_in_term() {
-        // Vote for 2 in term t, crash before the WAL write, restart, ask for 3's vote in
-        // t: refused; ask for 2's: granted (idempotent).
+    /// A process crash after `left` more durable ops, shared by both stores.
+    #[derive(Default)]
+    struct Crash {
+        left: Cell<usize>,
+        torn: bool,
+        dead: Cell<bool>,
+        /// Completed durable ops in issue order: `H` sidecar publish, `W` WAL write, `M`
+        /// mark-slot write.
+        trace: RefCell<String>,
     }
 
-    /// I2 over every crash point: the recovered `currentTerm` is never below the highest
-    /// term this replica put on the wire before the crash.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn current_term_never_regresses_across_any_crash_point() {
-        // Enumerate H1..O1; record max wire term before each crash; compare after open.
+    impl Crash {
+        fn at(left: usize, torn: bool) -> Rc<Self> {
+            Rc::new(Crash {
+                left: Cell::new(left),
+                torn,
+                ..Crash::default()
+            })
+        }
+
+        fn never() -> Rc<Self> {
+            Self::at(usize::MAX, false)
+        }
+
+        fn op(&self, tag: char) -> Fate {
+            if self.dead.get() {
+                return Fate::Lost;
+            }
+            let left = self.left.get();
+            if left == 0 {
+                self.dead.set(true);
+                return if self.torn { Fate::Torn } else { Fate::Lost };
+            }
+            self.left.set(left - 1);
+            self.trace.borrow_mut().push(tag);
+            Fate::Done
+        }
     }
 
-    // --------------------------------------------------------------------- WAL commit
-
-    /// W2 (single frame): a crash with the job's WAL frame torn loses nothing that was
-    /// acknowledged. The job was never reported, so no `AppendResp` or leader self-match
-    /// covers it.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn crash_after_wal_append_before_fsync_loses_no_acked_write() {
-        // Tear the frame at every 512 B boundary; reopen; every acked (t, i) is in the
-        // recovered log or below the snapshot.
+    fn killed() -> io::Error {
+        io::Error::other("injected crash")
     }
 
-    /// W2 (multi-frame): a torn frame `k` of an `n`-frame job recovers the prefix of the
-    /// job up to frame `k - 1`. `adopt_recovered_tip` raises the durable mark to that
-    /// prefix before the first RPC is answered.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn torn_frame_of_multi_frame_job_raises_the_mark_before_any_rpc() {
-        // Job > 1 MiB frame cap; tear frame k for every k; assert mark >= recovered tip
-        // on disk before the first message leaves.
+    fn half(bytes: &[u8]) -> &[u8] {
+        bytes.get(..bytes.len() / 2).unwrap_or_default()
     }
 
-    /// W1: a torn segment-activation header (rotation into a recycled slot) loses no
-    /// acknowledged write. The log ends at the previous segment.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn torn_segment_activation_header_loses_no_acked_write() {
-        // Force rotation; tear block 0 of the activated slot; reopen.
+    /// The WAL device, crashing on schedule.
+    struct CrashWal<'a> {
+        inner: &'a mut MemStore,
+        crash: Rc<Crash>,
     }
 
-    // ------------------------------------------------------------- "WM" mark block
+    impl BlockStore for CrashWal<'_> {
+        fn geometry(&self) -> Geometry {
+            self.inner.geometry()
+        }
 
-    /// W3: kill -9 after the WAL commit, before the `"WM"` write. Recovery adopts the
-    /// WAL tip, and the previous slot covers every released ack.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn kill9_after_wal_commit_before_mark_write_adopts_recovered_tip() {
-        // Crash point W3 (no "WM" write); assert recovered mark == WAL tip >= acked.
+        fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> rk_wal::Result<()> {
+            self.inner.read_at(slot, offset, buf)
+        }
+
+        fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> rk_wal::Result<()> {
+            match self.crash.op('W') {
+                Fate::Done => self.inner.write_durable(slot, offset, data),
+                Fate::Torn => {
+                    self.inner.write_durable(slot, offset, half(data))?;
+                    Err(killed().into())
+                }
+                Fate::Lost => Err(killed().into()),
+            }
+        }
+
+        fn prepare_for_writes(&mut self) -> rk_wal::Result<()> {
+            self.inner.prepare_for_writes()
+        }
     }
 
-    /// W3 (torn): the in-flight `"WM"` slot torn at every byte offset leaves the other
-    /// slot (previous generation) valid. The recovered mark is `>=` every released ack.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn torn_mark_slot_write_keeps_previous_generation() {
-        // Tear slot (g+1)%2; reopen; assert mark == max(slot g, tip).
+    /// The snapshot store, crashing on schedule. Every mark-slot write also checks the
+    /// slot rule (never the slot of the newest valid generation) and remembers the bytes
+    /// it replaced, so a test can tear it afterwards. `marks: false` hides the mark
+    /// slots (a store from before design C).
+    struct CrashCkpts {
+        inner: MemCheckpointStore,
+        crash: Rc<Crash>,
+        marks: bool,
+        replaced: Option<(u8, Vec<u8>)>,
     }
 
-    /// M1: kill -9 after the `"WM"` write, before the report. The mark may be ahead of
-    /// the released acks (conservative), never ahead of the durable WAL.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn kill9_after_mark_write_before_report_is_conservative() {
-        // Crash point M1; assert recovered mark <= WAL tip and >= every released ack.
+    impl CrashCkpts {
+        fn new(crash: Rc<Crash>, marks: bool) -> Self {
+            CrashCkpts {
+                inner: MemCheckpointStore::default(),
+                crash,
+                marks,
+                replaced: None,
+            }
+        }
     }
 
-    /// O1: a crash during the open's own tip-adoption `"WM"` write recovers the same
-    /// `max(HL.mark, WM.mark, tip)` on the next open.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn torn_tip_adoption_mark_write_converges_on_reopen() {
-        // Tear the adopt_recovered_tip write; reopen twice; same watermark both times.
+    impl CheckpointStore for CrashCkpts {
+        fn bind(&mut self, owner: u64) {
+            self.inner.bind(owner);
+        }
+        fn bound_owner(&self) -> u64 {
+            self.inner.bound_owner()
+        }
+        fn list(&mut self) -> io::Result<Vec<u64>> {
+            self.inner.list()
+        }
+        fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>> {
+            self.inner.read(index, max_len)
+        }
+        fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
+            match self.crash.op('H') {
+                Fate::Done => self.inner.publish(index, bytes),
+                Fate::Torn => {
+                    self.inner.publish(index, bytes)?;
+                    Err(killed())
+                }
+                Fate::Lost => Err(killed()),
+            }
+        }
+        fn remove(&mut self, index: u64) -> io::Result<()> {
+            self.inner.remove(index)
+        }
+        fn supports_mark_slots(&self) -> bool {
+            self.marks
+        }
+        fn read_mark_slots(&mut self) -> io::Result<Option<Vec<u8>>> {
+            if self.marks {
+                self.inner.read_mark_slots()
+            } else {
+                Ok(None)
+            }
+        }
+        fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> io::Result<()> {
+            let newest = load_hard_state(&mut self.inner).unwrap().mark_generation;
+            assert!(
+                newest == 0 || u64::from(slot) != newest % 2,
+                "mark write into slot {slot}, which holds the newest valid generation {newest}"
+            );
+            let lo = usize::from(slot) * MARK_SLOT_LEN;
+            let old = self.inner.read_mark_slots()?.map_or_else(
+                || vec![0; MARK_SLOT_LEN],
+                |f| f[lo..lo + MARK_SLOT_LEN].to_vec(),
+            );
+            self.replaced = Some((slot, old));
+            match self.crash.op('M') {
+                Fate::Done => self.inner.write_mark_slot(slot, bytes),
+                Fate::Torn => {
+                    self.inner.write_mark_slot(slot, half(bytes))?;
+                    Err(killed())
+                }
+                Fate::Lost => Err(killed()),
+            }
+        }
     }
 
-    /// Slot rule: across any sequence of writes and crashes, a write never targets the
-    /// slot that holds the newest valid generation.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn mark_slot_selection_never_overwrites_newest_valid_generation() {
-        // Property test over (write | tear | reopen)*; track the newest valid slot.
+    // ---------------------------------------------------------------- recovery
+
+    /// Recovery exactly as `Replica::open` runs it (no snapshot): sidecar + mark slots,
+    /// WAL replay with the HA chain-break policy, then tip adoption. Also returns the
+    /// recovered sidecar as loaded, before the tip raised it.
+    fn open_writer<S: BlockStore>(
+        store: S,
+        ck: &mut dyn CheckpointStore,
+    ) -> Result<(Sidecar, WalWriter<S>, Recovered)> {
+        let side = load_hard_state(&mut *ck)?;
+        let base = ReplayBase {
+            sidecar: side,
+            ..ReplayBase::default()
+        };
+        let (mut w, mut rec) = WalWriter::open(store, 0, ChainBreakPolicy::TruncateToPrefix, base)?;
+        w.adopt_recovered_tip(&mut rec, &mut *ck)?;
+        Ok((side, w, rec))
     }
 
-    /// Two CRC-invalid non-zero slots cannot result from a crash (one write in flight).
-    /// The open fails closed (`CheckpointCorrupt`) and touches nothing.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn both_mark_slots_corrupt_fails_closed() {
-        // Corrupt both slots; open errs; WAL and snapshot bytes unchanged.
+    fn reopen(mem: &mut MemStore, ck: &mut dyn CheckpointStore) -> Result<(Sidecar, Recovered)> {
+        open_writer(mem, ck).map(|(side, _w, rec)| (side, rec))
     }
 
-    /// A zero slot plus a torn slot (first write ever torn) means no mark. A CRC-valid
-    /// slot with an unknown version is `UnsupportedFormat`. A foreign lineage is fatal.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn mark_block_first_write_torn_unknown_version_and_foreign_lineage() {
-        // Three fixtures, three outcomes.
+    /// Restarts, then persists and reports every job of `jobs`.
+    fn persist_all(mem: &mut MemStore, ck: &mut dyn CheckpointStore, jobs: &[PersistJob]) {
+        let (_, mut w, _) = open_writer(mem, &mut *ck).unwrap();
+        for j in jobs {
+            w.persist(j, &mut *ck).unwrap();
+        }
     }
 
-    /// I5: after a term change, `"HL"`'s watermark field and `"WM"` may each be the
-    /// larger. Recovery takes the `max` and never lowers the mark.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn recovered_mark_is_the_max_of_sidecar_mark_block_and_tip() {
-        // Fixtures with each source being the largest.
+    /// Would replica 1, restored from `rec` as a voter of `{1, 2, 3}`, grant
+    /// `candidate`'s `Vote` in `term` for a log ending at `last`?
+    fn grants_vote(rec: &Recovered, candidate: NodeId, term: u64, last: LogMark) -> bool {
+        let mut node = RaftNode::new(
+            NodeConfig::new(CLUSTER, 1),
+            NodeState {
+                hard_state: rec.hard_state,
+                log: rec.log.clone(),
+                membership: Membership::with_voters(&[1, 2, 3]),
+                pending_reset: rec.pending_reset,
+                watermark: rec.watermark,
+            },
+        );
+        node.step(Message {
+            cluster_id: CLUSTER,
+            from: candidate,
+            to: 1,
+            term,
+            lineage_id: rec.hard_state.lineage_id,
+            body: MsgBody::Vote {
+                pre: false,
+                force: false,
+                last_index: last.index,
+                last_term: last.term,
+            },
+        });
+        let (msgs, jobs) = node.take_ready();
+        let granted = |m: &Message| {
+            m.to == candidate
+                && matches!(
+                    m.body,
+                    MsgBody::VoteResp {
+                        pre: false,
+                        granted: true
+                    }
+                )
+        };
+        msgs.iter().any(granted)
+            || jobs
+                .iter()
+                .any(|j| (j.hard_state.term, j.hard_state.vote) == (term, candidate))
     }
 
-    // ------------------------------------------------- ack / vote / commit gating (I3)
-
-    /// A granted vote leaves only after `"HL"` (rename-durable) and the WAL `"HS"` hold
-    /// it. A vote-only job performs no `"WM"` write.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn vote_reply_waits_for_sidecar_then_wal() {
-        // Instrumented stores record op order; assert HL < WAL < VoteResp.
+    /// No lost vote, no term regression: the recovered `(term, vote)` covers every vote
+    /// in `acked`, and a competitor of the recovered vote is refused in its term.
+    fn assert_votes_kept(rec: &Recovered, acked: &[&PersistJob], at: &str) {
+        let hs = rec.hard_state;
+        for j in acked {
+            let (t, v) = (j.hard_state.term, j.hard_state.vote);
+            assert!(
+                hs.term > t || (hs.term == t && hs.vote == v),
+                "{at}: lost the vote ({t}, {v}); recovered ({}, {})",
+                hs.term,
+                hs.vote
+            );
+        }
+        if hs.vote != 0 {
+            let rival = if hs.vote == 2 { 3 } else { 2 };
+            let ahead = LogMark::at(1_000, hs.term);
+            assert!(
+                !grants_vote(rec, rival, hs.term, ahead),
+                "{at}: granted a second vote in term {}",
+                hs.term
+            );
+            if hs.vote != 1 {
+                assert!(grants_vote(rec, hs.vote, hs.term, ahead), "{at}: control");
+            }
+        }
     }
 
-    /// A follower's `AppendResp` at `(t, i)` leaves only after the WAL holds `i` and a
-    /// durable `"WM"` slot holds a mark `>= (t, i)`.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn follower_ack_waits_for_wal_then_mark_block() {
-        // Op-order trace per batch; assert WAL < WM < AppendResp.
+    /// No lost acknowledged write: every acked job's entries and watermark survive.
+    fn assert_acks_kept(rec: &Recovered, acked: &[&PersistJob], at: &str) {
+        for j in acked {
+            assert!(
+                rec.watermark >= j.watermark,
+                "{at}: watermark {:?} below the ack {:?}",
+                rec.watermark,
+                j.watermark
+            );
+            if let Some((i, t)) = j.last() {
+                assert_eq!(rec.log.term(i), Some(t), "{at}: lost acked entry {i}");
+            }
+        }
     }
 
-    /// The leader's own match index (`persisted`) moves, and so can count toward commit,
-    /// only after its `"WM"` write for that index is durable.
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn leader_counts_own_index_only_after_mark_block_durable() {
-        // Stall the leader's "WM" write; assert commit does not include its own vote.
+    // ------------------------------------------------- every durable step (kill -9)
+
+    /// Runs `jobs` against `mem` / `ck` with a crash scheduled by `crash` (restart and
+    /// tip adoption never crash). Returns the snapshot store and how many jobs were
+    /// reported.
+    fn run_until_crash(
+        mem: &mut MemStore,
+        ck: MemCheckpointStore,
+        jobs: &[PersistJob],
+        crash: &Rc<Crash>,
+    ) -> (MemCheckpointStore, usize) {
+        let mut ck = CrashCkpts {
+            inner: ck,
+            ..CrashCkpts::new(Rc::clone(crash), true)
+        };
+        let wal = CrashWal {
+            inner: mem,
+            crash: Rc::clone(crash),
+        };
+        let left = crash.left.replace(usize::MAX);
+        let (_, mut w, _) = open_writer(wal, &mut ck).unwrap();
+        crash.left.set(left);
+        let mut reported = 0;
+        for j in jobs {
+            if w.persist(j, &mut ck).is_err() {
+                assert!(crash.dead.get(), "job {} failed without a crash", j.seq);
+                break;
+            }
+            reported += 1;
+        }
+        drop(w);
+        (ck.inner, reported)
     }
 
-    /// X1, the case kill -9 alone cannot catch. After **every** acknowledged batch, the
-    /// test tears the WAL frames of that batch (post-ack media loss) and reopens with
-    /// `TruncateToPrefix`. The replica refuses `(Pre)Vote` from a candidate behind the
-    /// acknowledged mark and never campaigns while behind it. A 3-voter cluster never
-    /// elects a leader missing a committed entry (the `regress_r2::p1_2` scenario for
-    /// every batch boundary).
-    #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn truncated_wal_after_every_acked_batch_refuses_votes_behind_the_ack() {
-        // For each batch b: snapshot images, ack b, corrupt b's frames, reopen, run an
-        // election with the lagging peer; assert every committed entry survives.
+    /// Crashes at op 0, 1, 2, ... of the workload until a run completes, restarting
+    /// after each crash. `legacy`: job 0 was persisted by a binary without mark slots
+    /// (an `"HL"` store that upgrades itself). Returns the number of crash points.
+    fn crash_at_every_op(legacy: bool, torn: bool) -> usize {
+        let jobs = scenario();
+        let (before, todo) = jobs.split_at(usize::from(legacy));
+        let mut base_mem = MemStore::new(geo()).unwrap();
+        let mut old = CrashCkpts::new(Crash::never(), false);
+        persist_all(&mut base_mem, &mut old, before);
+        let base_ck = old.inner;
+        let mut k = 0usize;
+        loop {
+            let mut mem = base_mem.clone();
+            let crash = Crash::at(k, torn);
+            let (mut ck, reported) = run_until_crash(&mut mem, base_ck.clone(), todo, &crash);
+            let acked: Vec<&PersistJob> = before.iter().chain(&todo[..reported]).collect();
+            let at = format!("legacy {legacy} torn {torn} crash point {k}");
+            let (side, rec) = reopen(&mut mem, &mut ck)
+                .unwrap_or_else(|e| panic!("{at}: a crash-only fault failed the open: {e:?}"));
+            let tip = LogMark::at(rec.log.last_index(), rec.log.last_term());
+            assert!(
+                side.watermark <= tip,
+                "{at}: mark {side:?} ahead of {tip:?}"
+            );
+            if !acked.is_empty() {
+                assert_eq!(rec.hard_state.lineage_id, LINEAGE, "{at}");
+            }
+            assert_acks_kept(&rec, &acked, &at);
+            assert_votes_kept(&rec, &acked, &at);
+            // O1: the next open converges on the same state.
+            let (again, rec2) = reopen(&mut mem, &mut ck).unwrap();
+            assert_eq!(again.watermark, rec.watermark, "{at}");
+            assert_eq!(rec2.hard_state, rec.hard_state, "{at}");
+            if !crash.dead.get() {
+                assert_eq!(reported, todo.len());
+                return k;
+            }
+            k += 1;
+        }
     }
 
-    /// I4: after any crash point, a restarted replica re-applies only `<= HS.commit`
-    /// (clamped to the recovered log), on the same history. Every entry it applies is
-    /// committed on a quorum.
+    /// H3 (kill -9 shape), H4, U1, W1, W2, W3, M1, R1 and O1. The crash hits before or
+    /// during every durable op of the workload in turn: every sidecar publish, WAL write
+    /// and mark write. "During" means a half-written frame or slot, or a `rename` whose
+    /// directory `fsync` never returned. Both a fresh store and an upgraded `"HL"` store
+    /// are covered. A crash-only fault never fails the open closed.
     #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn reapply_after_restart_never_exceeds_quorum_durable_commit() {
-        // Compare the applied (key, rev) stream after restart with the pre-crash prefix.
+    fn kill_before_or_during_every_durable_step_loses_no_vote_and_no_acked_write() {
+        for legacy in [false, true] {
+            for torn in [false, true] {
+                let points = crash_at_every_op(legacy, torn);
+                assert!(points >= 10, "only {points} crash points");
+            }
+        }
     }
 
-    /// The VM harness: real files, kill -9 at each sync point H1..O1, and a
-    /// fault-injected torn write at each one. Each run is followed by restart, a
-    /// randomized election and a client workload. The assertions: no lost vote, no term
-    /// regression, no lost acknowledged write.
+    /// The order behind I1 and I3, per job: sidecar (only on change), then the WAL
+    /// commit, then the mark write (only when the watermark advances), then the report.
+    /// A fresh store writes mark generation 1 before its first `"HK"` publish. An
+    /// upgraded `"HL"` store writes its first slot before its `"HK"` publish.
     #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn kill9_and_torn_write_at_every_sync_point_loses_no_vote_and_no_acked_write() {
-        // Driven by the cloud-VM crash rig; enumerates every sync point in the table.
+    fn sidecar_precedes_the_wal_commit_and_the_mark_write_follows_it() {
+        fn shape(trace: &str) -> String {
+            let mut out = String::new();
+            for c in trace.chars() {
+                if !(c == 'W' && out.ends_with('W')) {
+                    out.push(c);
+                }
+            }
+            out
+        }
+        let jobs = scenario();
+        let crash = Crash::never();
+        let mut ck = CrashCkpts::new(Rc::clone(&crash), true);
+        let mut mem = MemStore::new(geo()).unwrap();
+        let wal = CrashWal {
+            inner: &mut mem,
+            crash: Rc::clone(&crash),
+        };
+        let (_, mut w, _) = open_writer(wal, &mut ck).unwrap();
+        for (j, want) in jobs.iter().zip(["MHWM", "WM", "WM", "HW", "WM", "HWM"]) {
+            crash.trace.borrow_mut().clear();
+            w.persist(j, &mut ck).unwrap();
+            assert_eq!(shape(&crash.trace.take()), want, "job {}", j.seq);
+        }
+        drop(w);
+
+        let mut mem = MemStore::new(geo()).unwrap();
+        let mut old = CrashCkpts::new(Crash::never(), false);
+        persist_all(&mut mem, &mut old, &jobs[..1]);
+        let crash = Crash::never();
+        let mut ck = CrashCkpts {
+            inner: old.inner,
+            ..CrashCkpts::new(Rc::clone(&crash), true)
+        };
+        let wal = CrashWal {
+            inner: &mut mem,
+            crash: Rc::clone(&crash),
+        };
+        let (_, mut w, _) = open_writer(wal, &mut ck).unwrap();
+        crash.trace.borrow_mut().clear();
+        w.persist(&jobs[1], &mut ck).unwrap();
+        assert_eq!(
+            shape(&crash.trace.take()),
+            "WMH",
+            "upgrade of an \"HL\" store"
+        );
+        assert_eq!(&ck.inner.read(HARD_STATE_INDEX, 64).unwrap()[..2], b"HK");
     }
 
-    /// Op-count probe: a watermark-advancing batch performs 1 WAL write plus 1 `"WM"`
-    /// write (no `rename`, no directory `fsync`, no snapshot-mutex acquisition). Today it
-    /// performs 1 WAL write plus the 4-step `"HL"` publish.
+    // ------------------------------------------------------------ mark slots
+
+    /// W3 at every tear offset. Generation `g + 1` is torn into its slot (a prefix of
+    /// the new record over the old one, or the reverse), at every byte of the record and
+    /// at sector boundaries. Recovery keeps generation `g` from the other slot, and the
+    /// WAL tip still covers the job whose mark write was torn.
     #[test]
-    #[ignore = "crash proof: implement with batching (item 2)"]
-    fn durable_ops_per_batch_drop_from_sidecar_publish_to_one_mark_write() {
-        // Counting CheckpointStore / BlockStore wrappers; budget consts pinned by owner.
+    fn torn_mark_slot_write_keeps_the_previous_generation() {
+        let jobs = scenario();
+        let mut mem = MemStore::new(geo()).unwrap();
+        let mut ck = CrashCkpts::new(Crash::never(), true);
+        persist_all(&mut mem, &mut ck, &jobs[..2]);
+        let before = ck.inner.read_mark_slots().unwrap().unwrap();
+        let prev = load_hard_state(&mut ck.inner).unwrap();
+        persist_all(&mut mem, &mut ck, &jobs[2..3]);
+        let after = ck.inner.read_mark_slots().unwrap().unwrap();
+        let next = load_hard_state(&mut ck.inner).unwrap();
+        assert_eq!(next.mark_generation, prev.mark_generation + 1);
+        assert_eq!(next.watermark, jobs[2].watermark);
+        let slot = usize::try_from(next.mark_generation % 2).unwrap();
+        let (lo, hi) = (slot * MARK_SLOT_LEN, (slot + 1) * MARK_SLOT_LEN);
+        let other = (1 - slot) * MARK_SLOT_LEN;
+        assert_eq!(
+            before[other..other + MARK_SLOT_LEN],
+            after[other..other + MARK_SLOT_LEN],
+            "one write touches one slot"
+        );
+        for cut in (0..=64).chain([512, MARK_SLOT_LEN / 2, MARK_SLOT_LEN]) {
+            for new_prefix in [true, false] {
+                let mut img = before.clone();
+                let (a, b) = if new_prefix {
+                    (lo, lo + cut)
+                } else {
+                    (lo + cut, hi)
+                };
+                img[a..b].copy_from_slice(&after[a..b]);
+                let mut torn = ck.inner.clone();
+                *torn.marks_mut().unwrap() = img.clone();
+                let got = load_hard_state(&mut torn).unwrap();
+                let want = if img == after { next } else { prev };
+                assert_eq!(
+                    (got.mark_generation, got.watermark),
+                    (want.mark_generation, want.watermark),
+                    "cut {cut} new prefix {new_prefix}"
+                );
+                let (_, rec) = reopen(&mut mem.clone(), &mut torn).unwrap();
+                assert!(rec.watermark >= jobs[2].watermark, "cut {cut}");
+            }
+        }
+    }
+
+    /// The slot rule over many batches, restarts and torn writes: every mark write is
+    /// checked by `CrashCkpts`. A write never targets the slot holding the newest valid
+    /// generation, and after every restart the recovered mark covers every ack.
+    #[test]
+    fn mark_slot_selection_never_overwrites_the_newest_valid_generation() {
+        let mut mem = MemStore::new(geo()).unwrap();
+        let mut ck = CrashCkpts::new(Crash::never(), true);
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = 1u64;
+        let mut writes = 0usize;
+        for round in 0..64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let batch: Vec<PersistJob> = (0..1 + rng % 3)
+                .map(|_| {
+                    let i = next;
+                    next += 1;
+                    PersistJob {
+                        seq: i,
+                        reset: None,
+                        entries: vec![HaEntry::store(1, i, EntryKind::Noop).unwrap()],
+                        hard_state: HardState {
+                            term: 1,
+                            vote: 1,
+                            commit: 0,
+                            lineage_id: LINEAGE,
+                        },
+                        watermark: LogMark::at(i, 1),
+                    }
+                })
+                .collect();
+            persist_all(&mut mem, &mut ck, &batch);
+            writes += batch.len();
+            if rng % 4 == 0 {
+                // Tear the last mark write: keep a prefix of it, restore the old rest.
+                let (slot, old) = ck.replaced.take().unwrap();
+                let cut = usize::try_from((rng >> 8) % 41).unwrap();
+                let lo = usize::from(slot) * MARK_SLOT_LEN;
+                let m = ck.inner.marks_mut().unwrap();
+                m[lo + cut..lo + MARK_SLOT_LEN].copy_from_slice(&old[cut..]);
+            }
+            let (_, rec) = reopen(&mut mem, &mut ck).unwrap();
+            let acked = LogMark::at(next - 1, 1);
+            assert_eq!(rec.watermark, acked, "round {round}");
+            assert_eq!(rec.log.last_index(), next - 1, "round {round}");
+        }
+        assert!(writes >= 64);
+    }
+
+    /// One corrupt slot is a torn-write shape: recovery falls back to the other slot,
+    /// and the WAL tip still covers every ack. Two corrupt slots cannot come from a
+    /// crash: the open fails closed (`CheckpointCorrupt`) and changes nothing.
+    #[test]
+    fn both_mark_slots_corrupt_fails_closed_and_touches_nothing() {
+        let jobs = scenario();
+        let mut mem = MemStore::new(geo()).unwrap();
+        let mut ck = CrashCkpts::new(Crash::never(), true);
+        persist_all(&mut mem, &mut ck, &jobs[..3]);
+        let side = load_hard_state(&mut ck.inner).unwrap();
+        let g = side.mark_generation;
+        let newest = usize::try_from(g % 2).unwrap();
+        ck.inner.marks_mut().unwrap()[newest * MARK_SLOT_LEN + 12] ^= 0xFF;
+        let one = load_hard_state(&mut ck.inner).unwrap();
+        assert_eq!(one.mark_generation, g - 1);
+        let (_, rec) = reopen(&mut mem.clone(), &mut ck.inner.clone()).unwrap();
+        assert!(rec.watermark >= jobs[2].watermark);
+
+        ck.inner.marks_mut().unwrap()[(1 - newest) * MARK_SLOT_LEN + 12] ^= 0xFF;
+        let marks = ck.inner.read_mark_slots().unwrap();
+        let wal = mem.images().to_vec();
+        let e = load_hard_state(&mut ck.inner).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CheckpointCorrupt);
+        let e = reopen(&mut mem, &mut ck.inner).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CheckpointCorrupt);
+        assert_eq!(ck.inner.read_mark_slots().unwrap(), marks);
+        assert_eq!(mem.images(), wal.as_slice());
+    }
+
+    /// A slot written by another format version (here: the next one, and the last one)
+    /// is `UnsupportedFormat`, whichever slot it is in, before its checksum is looked at.
+    #[test]
+    fn unknown_mark_slot_version_refuses_to_start() {
+        let jobs = scenario();
+        let mut mem = MemStore::new(geo()).unwrap();
+        let mut ck = CrashCkpts::new(Crash::never(), true);
+        persist_all(&mut mem, &mut ck, &jobs[..3]);
+        for slot in [0usize, 1] {
+            for version in [MARK_SLOT_VERSION + 1, u16::MAX] {
+                let mut bad = ck.inner.clone();
+                let lo = slot * MARK_SLOT_LEN;
+                bad.marks_mut().unwrap()[lo + 2..lo + 4].copy_from_slice(&version.to_le_bytes());
+                let e = load_hard_state(&mut bad).unwrap_err();
+                assert_eq!(
+                    e.kind(),
+                    ErrorKind::UnsupportedFormat,
+                    "slot {slot} v{version}"
+                );
+                let e = reopen(&mut mem.clone(), &mut bad).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::UnsupportedFormat);
+            }
+        }
+    }
+
+    /// Once the sidecar is `"HK"`, a deleted, resized or zeroed mark file, or a snapshot
+    /// store that cannot hold mark slots, fails the open closed. An `"HL"` store written
+    /// without mark slots needs none: no migration.
+    #[test]
+    fn lost_mark_file_under_hk_fails_closed() {
+        let jobs = scenario();
+        let mut mem = MemStore::new(geo()).unwrap();
+        let mut ck = CrashCkpts::new(Crash::never(), true);
+        persist_all(&mut mem, &mut ck, &jobs[..2]);
+        assert_eq!(&ck.inner.read(HARD_STATE_INDEX, 64).unwrap()[..2], b"HK");
+        assert!(load_hard_state(&mut ck.inner).unwrap().marks_required);
+
+        let mut gone = ck.inner.clone();
+        gone.remove_marks();
+        let mut short = ck.inner.clone();
+        short.marks_mut().unwrap().truncate(MARK_SLOT_LEN);
+        let mut zeroed = ck.inner.clone();
+        zeroed.marks_mut().unwrap().fill(0);
+        for (what, mut bad) in [("deleted", gone), ("resized", short), ("zeroed", zeroed)] {
+            let e = load_hard_state(&mut bad).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::CheckpointCorrupt, "{what}");
+            let e = reopen(&mut mem.clone(), &mut bad).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::CheckpointCorrupt, "{what}");
+        }
+        let mut hidden = CrashCkpts {
+            inner: ck.inner.clone(),
+            ..CrashCkpts::new(Crash::never(), false)
+        };
+        let e = load_hard_state(&mut hidden).unwrap_err();
+        assert_eq!(
+            e.kind(),
+            ErrorKind::CheckpointCorrupt,
+            "store without slots"
+        );
+
+        let mut legacy = CrashCkpts::new(Crash::never(), false);
+        persist_all(&mut MemStore::new(geo()).unwrap(), &mut legacy, &jobs[..2]);
+        assert_eq!(
+            &legacy.inner.read(HARD_STATE_INDEX, 64).unwrap()[..2],
+            b"HL"
+        );
+        let side = load_hard_state(&mut legacy.inner).unwrap();
+        assert_eq!(
+            (side.mark_generation, side.watermark),
+            (0, jobs[1].watermark)
+        );
+    }
+
+    /// U1 / the first write ever: a torn or zero first slot without `"HK"` is "no mark",
+    /// and the sidecar's own field rules. A slot of a foreign lineage, or a record in the
+    /// slot of the other generation parity, fails closed.
+    #[test]
+    fn first_write_torn_is_no_mark_but_foreign_or_misplaced_slots_fail_closed() {
+        let jobs = scenario();
+        let mut legacy = CrashCkpts::new(Crash::never(), false);
+        persist_all(&mut MemStore::new(geo()).unwrap(), &mut legacy, &jobs[..1]);
+        for torn in [&b"WM\x01\x00\x01\x00\x00"[..], &[0u8; 8][..]] {
+            let mut first = legacy.inner.clone();
+            first.write_mark_slot(1, torn).unwrap();
+            let side = load_hard_state(&mut first).unwrap();
+            assert_eq!(
+                (side.mark_generation, side.watermark, side.marks_required),
+                (0, jobs[0].watermark, false)
+            );
+        }
+
+        let mut mem = MemStore::new(geo()).unwrap();
+        let mut ck = CrashCkpts::new(Crash::never(), true);
+        persist_all(&mut mem, &mut ck, &jobs[..2]);
+        let mut other = CrashCkpts::new(Crash::never(), true);
+        let mut foreign_jobs = jobs[..2].to_vec();
+        foreign_jobs[0].hard_state.lineage_id = LINEAGE + 1;
+        persist_all(
+            &mut MemStore::new(geo()).unwrap(),
+            &mut other,
+            &foreign_jobs,
+        );
+        let mut foreign = ck.inner.clone();
+        *foreign.marks_mut().unwrap() = other.inner.read_mark_slots().unwrap().unwrap();
+        let e = load_hard_state(&mut foreign).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CheckpointCorrupt, "foreign lineage");
+
+        let mut swapped = ck.inner.clone();
+        let (a, b) = swapped.marks_mut().unwrap().split_at_mut(MARK_SLOT_LEN);
+        a.swap_with_slice(b);
+        let e = load_hard_state(&mut swapped).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CheckpointCorrupt, "wrong slot parity");
+    }
+
+    /// A CRC-sealed sidecar of `magic` with `(term, vote, mark_term, mark_index,
+    /// lineage)`.
+    fn sealed(magic: [u8; 2], fields: [u64; 5]) -> Vec<u8> {
+        let mut out = magic.to_vec();
+        for v in fields {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let crc = rk_wal::crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// I5: the sidecar mark, the newest slot and the recovered tip can each be the
+    /// largest. Recovery takes the `max` and makes the tip durable before returning.
+    #[test]
+    fn recovered_mark_is_the_max_of_sidecar_mark_slot_and_tip() {
+        let jobs = scenario();
+        let mut mem = MemStore::new(geo()).unwrap();
+        let mut ck = CrashCkpts::new(Crash::never(), true);
+        persist_all(&mut mem, &mut ck, &jobs[..2]);
+        let slot_mark = jobs[1].watermark;
+        assert_eq!(load_hard_state(&mut ck.inner).unwrap().watermark, slot_mark);
+
+        let high = LogMark::at(50, 7);
+        let side = sealed(*b"HK", [1, 1, high.term, high.index, LINEAGE]);
+        let mut sidecar_max = ck.inner.clone();
+        sidecar_max.publish(HARD_STATE_INDEX, &side).unwrap();
+        assert_eq!(load_hard_state(&mut sidecar_max).unwrap().watermark, high);
+
+        let low = sealed(*b"HK", [1, 1, 0, 0, LINEAGE]);
+        ck.inner.publish(HARD_STATE_INDEX, &low).unwrap();
+        assert_eq!(load_hard_state(&mut ck.inner).unwrap().watermark, slot_mark);
+        {
+            // W3: the WAL commit of job 2, then the crash before its mark write.
+            let (_, mut w, _) = open_writer(&mut mem, &mut ck).unwrap();
+            w.write(&jobs[2]).unwrap();
+        }
+        let (side, rec) = reopen(&mut mem, &mut ck).unwrap();
+        assert_eq!(side.watermark, slot_mark);
+        assert_eq!(rec.watermark, jobs[2].watermark);
+        assert_eq!(
+            load_hard_state(&mut ck.inner).unwrap().watermark,
+            jobs[2].watermark,
+            "the adopted tip is durable"
+        );
+    }
+
+    // ------------------------------------------------- X1: post-ack WAL loss
+
+    /// X1, the fault kill -9 alone cannot produce. After **every** reported batch, all
+    /// WAL bytes that batch wrote rot (post-ack media loss), and the replica reopens with
+    /// `TruncateToPrefix`. The mark slots alone still cover the ack. The recovered
+    /// `(term, vote)` covers every vote sent. A candidate whose log ends at the
+    /// truncated tip is refused, while a candidate holding the acked entry is granted.
+    #[test]
+    fn acked_wal_frames_lost_then_truncating_reopen_loses_no_vote_and_no_acked_write() {
+        let jobs = scenario();
+        let mut mem = MemStore::new(geo()).unwrap();
+        let mut ck = CrashCkpts::new(Crash::never(), true);
+        persist_all(&mut mem, &mut ck, &jobs[..1]);
+        for (b, job) in jobs.iter().enumerate().skip(1) {
+            let before = mem.images().to_vec();
+            persist_all(&mut mem, &mut ck, std::slice::from_ref(job));
+            let mut lost = mem.clone();
+            let mut rotted = 0;
+            for (slot, old) in (0u32..).zip(&before) {
+                let img = lost.image_mut(slot).unwrap();
+                if let Some(first) = img.iter().zip(old).position(|(a, o)| a != o) {
+                    for byte in &mut img[first..] {
+                        *byte ^= 0x5A;
+                    }
+                    rotted += 1;
+                }
+            }
+            assert!(rotted > 0, "batch {b} wrote nothing");
+            let at = format!("batch {b} lost");
+            let (side, rec) = reopen(&mut lost, &mut ck.inner.clone()).unwrap();
+            assert!(side.watermark >= job.watermark, "{at}: marks lag the ack");
+            let acked: Vec<&PersistJob> = jobs[..=b].iter().collect();
+            assert!(rec.watermark >= job.watermark, "{at}");
+            assert_votes_kept(&rec, &acked, &at);
+            let tip = LogMark::at(rec.log.last_index(), rec.log.last_term());
+            if tip < job.watermark {
+                let next = rec.hard_state.term + 1;
+                assert!(!grants_vote(&rec, 3, next, tip), "{at}: elected a laggard");
+                assert!(grants_vote(&rec, 2, next, job.watermark), "{at}: control");
+            }
+        }
+    }
+
+    // ------------------------------------------------- real files (DirCheckpointStore)
+
+    /// H1 / H2 on real files: a torn `.tmp` of a newer sidecar (kill -9 mid-write), and a
+    /// complete, CRC-valid one (kill -9 after its `fsync`, before the `rename`). Each
+    /// leaves the old `(term, vote)`, is swept at open, and never blocks the next
+    /// publish. Then a deleted mark file under `"HK"` fails the open closed, and putting
+    /// the file back recovers it.
+    #[test]
+    fn dir_store_sidecar_tmp_crash_keeps_the_vote_and_a_lost_mark_file_fails_closed() {
+        const OPTS: DirCheckpointOptions = DirCheckpointOptions {
+            allow_volatile: true,
+        };
+        let dir = std::env::temp_dir().join(format!("rk-raft-durability-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let open = || DirCheckpointStore::open_with(&dir, OPTS).unwrap();
+        let jobs = scenario();
+        let mut mem = MemStore::new(geo()).unwrap();
+        persist_all(&mut mem, &mut open(), &jobs[..3]);
+
+        let mut newer = CrashCkpts::new(Crash::never(), true);
+        persist_all(&mut MemStore::new(geo()).unwrap(), &mut newer, &jobs);
+        let newer = newer.inner.read(HARD_STATE_INDEX, 64).unwrap();
+        let tmp = dir.join(checkpoint_file_name(HARD_STATE_INDEX, true));
+        for staged in [half(&newer), &newer[..]] {
+            fs::write(&tmp, staged).unwrap();
+            let mut ck = open();
+            let side = load_hard_state(&mut ck).unwrap();
+            assert_eq!((side.term, side.vote), (1, 1));
+            ck.sweep_tmp().unwrap();
+            assert!(!tmp.exists());
+        }
+        persist_all(&mut mem, &mut open(), &jobs[3..]);
+        let (_, rec) = reopen(&mut mem, &mut open()).unwrap();
+        assert_eq!((rec.hard_state.term, rec.hard_state.vote), (3, 3));
+        assert_eq!(rec.watermark, jobs[5].watermark);
+
+        let marks = dir.join(MARK_FILE_NAME);
+        let saved = fs::read(&marks).unwrap();
+        fs::remove_file(&marks).unwrap();
+        let e = load_hard_state(&mut open()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CheckpointCorrupt);
+        assert!(reopen(&mut mem, &mut open()).is_err());
+        fs::write(&marks, &saved).unwrap();
+        assert_eq!(
+            load_hard_state(&mut open()).unwrap().watermark,
+            jobs[5].watermark
+        );
+        let f = fs::OpenOptions::new().write(true).open(&marks).unwrap();
+        f.set_len(100).unwrap();
+        drop(f);
+        assert!(load_hard_state(&mut open()).is_err(), "resized mark file");
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    // ------------------------------------------------- gboat crash harness (VM only)
+
+    /// Real kill -9 of a real replica at every durable syscall.
+    ///
+    /// Harness (gboat VM, ext4 and xfs scratch filesystems, not tmpfs):
+    /// 1. Start one release-built `rk-raft-store` HA replica (`DirCheckpointStore` +
+    ///    `LinuxDirectStore`) as a child process. Drive it with a 3-voter in-process peer
+    ///    pair over the test transport, and log every acked `(term, index)` and every
+    ///    `VoteResp { granted: true }` to a file the parent fsyncs before replying.
+    /// 2. For N = 1, 2, ...: run the child under `strace -f -e inject=SYS:signal=KILL:when=N`
+    ///    for each SYS in `pwrite64`, `pwritev2`, `fdatasync`, `fsync`, `renameat`,
+    ///    `openat`. Every sidecar step (H1-H3), WAL frame or header (W1-W2), mark write
+    ///    (W3, M1) and tip adoption (O1) is then the kill point once.
+    /// 3. Restart the replica on the same directories. Assert: it opens (crash-only faults
+    ///    never fail closed); its `(term, vote)` covers every logged grant; its log and
+    ///    watermark cover every logged ack; a competing `Vote` in the logged term is
+    ///    refused.
+    #[test]
+    #[ignore = "gboat crash harness"]
+    fn kill9_at_every_durable_syscall_of_a_real_replica_loses_no_vote_and_no_acked_write() {
+        // Driven by the VM crash rig described above; this body only documents it.
+    }
+
+    /// Power loss: every prefix of the write stream, with torn sectors.
+    ///
+    /// Harness (gboat VM, root): put the replica's WAL and snapshot directories on
+    /// `dm-log-writes` over a loop device. Run the steps-1 workload of the kill -9 test
+    /// to completion, then for every FLUSH / FUA mark M in the log: `replay-log --limit M`
+    /// onto a fresh device, optionally dropping or half-writing (512 B granularity) the
+    /// writes after the previous mark. Mount, open the replica, and assert the same
+    /// properties for the acks and grants logged before mark M. This covers H3 under
+    /// power loss (old or new sidecar, never mixed) and the `fdatasync`-only durability of
+    /// in-place mark writes on a preallocated file.
+    #[test]
+    #[ignore = "gboat crash harness"]
+    fn power_loss_at_every_flush_prefix_loses_no_vote_and_no_acked_write() {
+        // Driven by the VM crash rig described above; this body only documents it.
+    }
+
+    /// Cluster-level I3 / I4 / X1 soak.
+    ///
+    /// Harness (gboat VM): three release `rk-server` HA voters on separate disks under
+    /// a linearizable client workload (Jepsen-style register and append histories).
+    /// Repeatedly kill -9 a random voter at a random time. Before some restarts, also
+    /// corrupt the tail of its WAL ring (post-ack loss), so it reopens with
+    /// `TruncateToPrefix`. Assert: the history stays linearizable; no committed write
+    /// disappears; no two leaders share a term; a restarted voter never re-applies past
+    /// its recovered `HS.commit` or onto another history; the leader's own index counts
+    /// toward commit only after its mark write is durable (`strace` order of
+    /// `pwrite64(hard-state.marks)` vs the `AppendResp` that advances commit).
+    #[test]
+    #[ignore = "gboat crash harness"]
+    fn three_voter_kill9_soak_with_post_ack_wal_loss_never_loses_a_committed_write() {
+        // Driven by the VM crash rig described above; this body only documents it.
     }
 }
