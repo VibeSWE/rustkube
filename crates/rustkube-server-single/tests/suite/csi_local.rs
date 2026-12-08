@@ -924,9 +924,15 @@ async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubele
         .await
         .expect("annotate PV with ownership handoff");
 
-    let sources = fetch_volume_sources(&remote, &admin(), &pod, None, std::time::SystemTime::now())
-        .await
-        .expect("fetch_volume_sources after handoff");
+    let sources = Box::pin(fetch_volume_sources(
+        &remote,
+        &admin(),
+        &pod,
+        None,
+        std::time::SystemTime::now(),
+    ))
+    .await
+    .expect("fetch_volume_sources after handoff");
     let plans =
         plan_volumes(&pod, &sources, &PodRuntimeFacts::default()).expect("plan_volumes after");
     let m = Arc::clone(&mgr);
@@ -1407,9 +1413,15 @@ async fn migrated_csi_pv_requires_live_handoff_annotation_on_stage_and_publish()
     // 4. Request a fresh consumer: kubelet must strip the stale volumeAttribute
     //    and both stage AND publish must reject until the annotation is restored.
     let pod = consumer("mig-reader", "mig-claim").0;
-    let sources = fetch_volume_sources(&remote, &admin(), &pod, None, std::time::SystemTime::now())
-        .await
-        .expect("fetch_volume_sources after removal");
+    let sources = Box::pin(fetch_volume_sources(
+        &remote,
+        &admin(),
+        &pod,
+        None,
+        std::time::SystemTime::now(),
+    ))
+    .await
+    .expect("fetch_volume_sources after removal");
     let plans =
         plan_volumes(&pod, &sources, &PodRuntimeFacts::default()).expect("plan_volumes after");
     let stripped_ctx = match &plans.first().expect("plan").kind {
@@ -1499,9 +1511,15 @@ async fn migrated_csi_pv_requires_live_handoff_annotation_on_stage_and_publish()
         .await
         .expect("restore ownership-handoff annotation via API");
 
-    let sources = fetch_volume_sources(&remote, &admin(), &pod, None, std::time::SystemTime::now())
-        .await
-        .expect("fetch_volume_sources after restore");
+    let sources = Box::pin(fetch_volume_sources(
+        &remote,
+        &admin(),
+        &pod,
+        None,
+        std::time::SystemTime::now(),
+    ))
+    .await
+    .expect("fetch_volume_sources after restore");
     let plans =
         plan_volumes(&pod, &sources, &PodRuntimeFacts::default()).expect("plan_volumes restored");
     let m = Arc::clone(&mgr);
