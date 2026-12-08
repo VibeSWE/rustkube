@@ -375,16 +375,18 @@ fn future_checkpoint_version_or_flag_refuses_and_keeps_every_file() {
 #[test]
 fn future_wal_segment_version_refuses_and_keeps_every_file() {
     let e = refused_after("format-golden-wal-v3", "wal", |b| {
-        b[4] = rk_wal::FORMAT_VERSION + 1;
+        // The newest format this build reads is v3 (frames over 1 MiB); v4 is the future.
+        b[4] = rk_wal::FORMAT_VERSION_LARGE + 1;
         reseal_segment(b);
     });
     assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{e}");
     let w = e.wal().expect("keeps the WAL source");
     assert_eq!(w.kind(), rk_wal::WalErrorKind::UnsupportedFormat);
-    assert_eq!(w.found_format_version(), Some(rk_wal::FORMAT_VERSION + 1));
+    let future = rk_wal::FORMAT_VERSION_LARGE + 1;
+    assert_eq!(w.found_format_version(), Some(future));
     let msg = e.to_string();
     assert!(
-        msg.contains("newer RustKube") && msg.contains("format v3"),
+        msg.contains("newer RustKube") && msg.contains(&format!("format v{future}")),
         "{msg}"
     );
 }
