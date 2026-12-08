@@ -36,12 +36,12 @@ use tokio::task::JoinSet;
 
 use rustkube_oci::{
     AuthStore, CredentialSource, Digest, ErrorKind, ImagePuller, ImageReference, ImageStore,
-    LayerCompression, LayerMeta, MANIFEST_RECORD_VERSION, MEDIA_TYPE_OCI_CONFIG_V1,
-    MEDIA_TYPE_OCI_INDEX_V1, MEDIA_TYPE_OCI_LAYER_TAR_GZIP, MEDIA_TYPE_OCI_LAYER_TAR_ZSTD,
-    MEDIA_TYPE_OCI_MANIFEST_V1, MountFlags, OVERLAY_OPAQUE_XATTR, OverlayMountOptions, Platform,
-    PullAuthOutcome, RegistryClient, RegistryConfig, RegistryCredentials, Singleflight,
-    UnpackOptions, UnpackPrivilegeMode, VerifiedLayerDescriptor, mount_image_rootfs,
-    mount_image_rootfs_with_options, platform_record_key, read_xattr,
+    LayerCompression, LayerDurability, LayerMeta, LayerSyncCounts, MANIFEST_RECORD_VERSION,
+    MEDIA_TYPE_OCI_CONFIG_V1, MEDIA_TYPE_OCI_INDEX_V1, MEDIA_TYPE_OCI_LAYER_TAR_GZIP,
+    MEDIA_TYPE_OCI_LAYER_TAR_ZSTD, MEDIA_TYPE_OCI_MANIFEST_V1, MountFlags, OVERLAY_OPAQUE_XATTR,
+    OverlayMountOptions, Platform, PullAuthOutcome, RegistryClient, RegistryConfig,
+    RegistryCredentials, Singleflight, UnpackOptions, UnpackPrivilegeMode, VerifiedLayerDescriptor,
+    mount_image_rootfs, mount_image_rootfs_with_options, platform_record_key, read_xattr,
 };
 
 // ============================================================================
@@ -625,6 +625,21 @@ async fn multi_arch_oci_index_selects_requested_platform() {
     assert_ne!(amd_rec_path, arm_rec_path);
     assert!(amd_rec_path.is_file());
     assert!(arm_rec_path.is_file());
+
+    // The pull path commits each of the 2 single-directory layers with the
+    // store-classified durability: one `syncfs` each, or one tree-dir
+    // `fsync` each (never neither).
+    let expected = match store.durability() {
+        LayerDurability::SyncFs => LayerSyncCounts {
+            syncfs_calls: 2,
+            tree_dir_fsyncs: 0,
+        },
+        LayerDurability::PerFile => LayerSyncCounts {
+            syncfs_calls: 0,
+            tree_dir_fsyncs: 2,
+        },
+    };
+    assert_eq!(store.layer_sync_counts(), expected);
 
     drop(std::fs::remove_dir_all(&tmp_root));
 }

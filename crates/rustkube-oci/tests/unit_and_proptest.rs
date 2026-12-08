@@ -15,15 +15,17 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use proptest::prelude::*;
 use rustkube_oci::{
-    AuthChallenge, AuthStore, DOCKER_HUB_REGISTRY, Digest, ErrorKind, ImageReference, ImageStore,
-    LayerCompression, LayerMeta, MAX_MANIFEST_LAYERS, MAX_TOKEN_TTL,
-    MEDIA_TYPE_DOCKER_MANIFEST_LIST_V2, MEDIA_TYPE_DOCKER_MANIFEST_V2, MEDIA_TYPE_OCI_INDEX_V1,
-    MEDIA_TYPE_OCI_MANIFEST_V1, ManifestDocument, NormalizedTarPath, OVERLAY_OPAQUE_XATTR,
-    Platform, RegistryCredentials, TokenCache, TokenResponse, UnpackOptions,
-    WHITEOUT_OPAQUE_MARKER, build_overlay_options, normalize_auth_registry_key,
-    normalize_auth_scope_key, normalize_tar_path, parse_image_config, parse_manifest_document,
-    parse_pax_records, parse_www_authenticate, read_xattr, select_www_authenticate_challenge,
-    unpack_layer_file, unpack_tar_reader, validate_overlay_path,
+    AuthChallenge, AuthStore, BTRFS_SUPER_MAGIC, DOCKER_HUB_REGISTRY, Digest, EXT4_SUPER_MAGIC,
+    ErrorKind, ImageReference, ImageStore, LayerCompression, LayerDurability, LayerMeta,
+    LayerSyncCounts, MAX_MANIFEST_LAYERS, MAX_TOKEN_TTL, MEDIA_TYPE_DOCKER_MANIFEST_LIST_V2,
+    MEDIA_TYPE_DOCKER_MANIFEST_V2, MEDIA_TYPE_OCI_INDEX_V1, MEDIA_TYPE_OCI_MANIFEST_V1,
+    ManifestDocument, NormalizedTarPath, OVERLAY_OPAQUE_XATTR, OVERLAYFS_SUPER_MAGIC, Platform,
+    RegistryCredentials, SYNCFS_FS_MAGIC_ALLOWLIST, TMPFS_MAGIC, TokenCache, TokenResponse,
+    UnpackOptions, WHITEOUT_OPAQUE_MARKER, XFS_SUPER_MAGIC, build_overlay_options,
+    classify_layer_durability, normalize_auth_registry_key, normalize_auth_scope_key,
+    normalize_tar_path, parse_image_config, parse_manifest_document, parse_pax_records,
+    parse_www_authenticate, read_xattr, select_www_authenticate_challenge, unpack_layer_file,
+    unpack_layer_file_staged, unpack_tar_reader, validate_overlay_path,
 };
 
 // ============================================================================
@@ -1426,8 +1428,10 @@ fn mode_000_file_extracts_syncs_and_commits_cleanly() {
         b"readable"
     );
 
-    // Also prove `sync_dir_tree` fails closed on unreadable directories (unprivileged)!
+    // Also prove `sync_dir_tree` (`LayerDurability::PerFile` commits) fails
+    // closed on unreadable directories (unprivileged)!
     if !rustix::process::geteuid().is_root() {
+        let store = ImageStore::open_with_durability(&root, LayerDurability::PerFile).unwrap();
         let bad_tmp = store.create_temp_dir("unreadable-dir").unwrap();
         let locked_dir = bad_tmp.path().join("noaccess");
         std::fs::create_dir(&locked_dir).unwrap();
@@ -1451,6 +1455,301 @@ fn mode_000_file_extracts_syncs_and_commits_cleanly() {
     }
 
     drop(std::fs::remove_dir_all(&root));
+}
+
+// ============================================================================
+// Layer durability (`LayerDurability::{SyncFs, PerFile}`) — sync-count contracts
+// ============================================================================
+
+#[test]
+fn layer_durability_classifier_allowlist_and_kernel_gate() {
+    for magic in SYNCFS_FS_MAGIC_ALLOWLIST {
+        for (release, expected) in [
+            ("5.7.0", LayerDurability::PerFile),
+            ("5.7.19-rc1", LayerDurability::PerFile),
+            ("4.19.0", LayerDurability::PerFile),
+            ("5.8.0", LayerDurability::SyncFs),
+            ("5.8", LayerDurability::SyncFs),
+            ("5.8-rc3", LayerDurability::SyncFs),
+            ("5.10.0", LayerDurability::SyncFs),
+            ("6.19.10-200.fc44.x86_64", LayerDurability::SyncFs),
+            ("7.2.5-3-omarchy", LayerDurability::SyncFs),
+            ("10.0.0", LayerDurability::SyncFs),
+            ("garbage", LayerDurability::PerFile),
+            ("", LayerDurability::PerFile),
+            ("6", LayerDurability::PerFile),
+            ("6.", LayerDurability::PerFile),
+            (".8.0", LayerDurability::PerFile),
+            ("+6.1.0", LayerDurability::PerFile),
+            ("6.x.0", LayerDurability::PerFile),
+            ("99999999999.1.0", LayerDurability::PerFile),
+        ] {
+            assert_eq!(
+                classify_layer_durability(magic, release),
+                expected,
+                "magic {magic:#x} release {release:?}"
+            );
+        }
+    }
+    assert_eq!(
+        SYNCFS_FS_MAGIC_ALLOWLIST,
+        [
+            EXT4_SUPER_MAGIC,
+            XFS_SUPER_MAGIC,
+            BTRFS_SUPER_MAGIC,
+            TMPFS_MAGIC
+        ]
+    );
+    assert_eq!(
+        (
+            EXT4_SUPER_MAGIC,
+            XFS_SUPER_MAGIC,
+            BTRFS_SUPER_MAGIC,
+            TMPFS_MAGIC
+        ),
+        (0xEF53, 0x5846_5342, 0x9123_683E, 0x0102_1994)
+    );
+    // overlayfs, NFS, FUSE, ramfs, unknown: always PerFile, whatever the kernel.
+    for magic in [OVERLAYFS_SUPER_MAGIC, 0x6969, 0x6573_5546, 0x8584_58f6, 0] {
+        for release in ["5.8.0", "6.19.10-200.fc44.x86_64", "7.2.5-3-omarchy"] {
+            assert_eq!(
+                classify_layer_durability(magic, release),
+                LayerDurability::PerFile,
+                "magic {magic:#x} release {release:?}"
+            );
+        }
+    }
+    assert_eq!(OVERLAYFS_SUPER_MAGIC, 0x794c_7630);
+}
+
+/// Multi-dir, multi-file layer: 5 directories in the staged tree (root,
+/// `a`, `a/b`, `a/b/c`, `d`) and 5 regular files (+ symlink + hardlink).
+fn sync_count_layer() -> (Vec<u8>, Vec<(&'static str, &'static [u8])>) {
+    let files: Vec<(&'static str, &'static [u8])> = vec![
+        ("top.txt", b"top"),
+        ("a/one.txt", b"one"),
+        ("a/b/two.bin", b"\x00\x01\x02two"),
+        ("a/b/c/three.txt", b"three"),
+        ("d/locked.key", b"locked"),
+    ];
+    let mut tb = TarBuilder::new();
+    tb.add_dir("a", 0o755);
+    tb.add_dir("a/b", 0o755);
+    tb.add_dir("a/b/c", 0o750);
+    tb.add_dir("d", 0o700);
+    for &(path, data) in &files {
+        let mode = if path == "d/locked.key" { 0o000 } else { 0o644 };
+        tb.add_file(path, mode, data);
+    }
+    tb.add_symlink("a/link", "b/two.bin");
+    tb.add_hardlink("d/hard.txt", "top.txt");
+    (tb.finish(), files)
+}
+
+const SYNC_COUNT_LAYER_DIRS: u64 = 5;
+
+/// Unpacks [`sync_count_layer`] via the store-driven staged path and commits
+/// it, returning `(unpack stats, commit sync counts, committed rootfs)`.
+fn unpack_and_commit_sync_count_layer(
+    store: &ImageStore,
+    label: &str,
+) -> (rustkube_oci::UnpackStats, LayerSyncCounts, PathBuf) {
+    let (tar, files) = sync_count_layer();
+    let diff_id = Digest::sha256(&tar);
+    let blob = store.root().join(format!("{label}.tar"));
+    std::fs::write(&blob, &tar).unwrap();
+    let before = store.layer_sync_counts();
+    assert_eq!(before, LayerSyncCounts::default());
+    let tmp = store.create_temp_dir("layer").unwrap();
+    assert_eq!(tmp.durability(), store.durability());
+    let stats = unpack_layer_file_staged(
+        &blob,
+        LayerCompression::None,
+        Some(diff_id),
+        &tmp,
+        &UnpackOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(stats.files_extracted, files.len() as u64);
+    let meta = LayerMeta {
+        privileged: stats.privileged,
+        has_fallback_whiteouts: stats.has_fallback_whiteouts,
+        uncompressed_bytes: stats.uncompressed_bytes,
+    };
+    let (rootfs, committed) = store
+        .commit_layer_with_meta(tmp, diff_id, &meta, false)
+        .unwrap();
+    assert_eq!(committed, meta);
+    assert_eq!(rootfs, store.layer_rootfs_dir(diff_id));
+    assert_eq!(store.read_layer_meta(diff_id), Some(meta));
+    // Content intact (the mode-000 file is checked by size: unprivileged
+    // test runs cannot open it).
+    for &(path, data) in &files {
+        let p = rootfs.join(path);
+        if path == "d/locked.key" {
+            let md = std::fs::symlink_metadata(&p).unwrap();
+            assert_eq!(md.mode() & 0o7777, 0o000);
+            assert_eq!(md.len(), data.len() as u64);
+        } else {
+            assert_eq!(std::fs::read(&p).unwrap(), data, "{path}");
+        }
+    }
+    assert_eq!(
+        std::fs::read_link(rootfs.join("a/link")).unwrap(),
+        Path::new("b/two.bin")
+    );
+    assert_eq!(std::fs::read(rootfs.join("d/hard.txt")).unwrap(), b"top");
+    assert!(
+        std::fs::read_dir(store.tmp_dir()).unwrap().next().is_none(),
+        "no staging leftovers in tmp/"
+    );
+    (stats, store.layer_sync_counts(), rootfs)
+}
+
+/// A store whose real classification is `SyncFs`: `TMPDIR` (a host
+/// ext4/XFS/btrfs disk in CI) or else `/dev/shm` (tmpfs).
+fn syncfs_store(label: &str) -> (ImageStore, PathBuf) {
+    let candidates = [std::env::temp_dir(), PathBuf::from("/dev/shm")];
+    candidates
+        .iter()
+        .find_map(|base| {
+            let root = base.join(format!(
+                "rustkube-oci-unit-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let store = ImageStore::open(&root).ok()?;
+            if store.durability() == LayerDurability::SyncFs {
+                return Some((store, root));
+            }
+            drop(std::fs::remove_dir_all(&root));
+            None
+        })
+        .expect("a SyncFs-classified TMPDIR or /dev/shm (ext4/xfs/btrfs/tmpfs on Linux >= 5.8)")
+}
+
+#[test]
+fn syncfs_store_unpack_skips_file_syncs_and_commits_with_one_syncfs() {
+    let (store, root) = syncfs_store("syncfs-count");
+    let (stats, counts, _rootfs) = unpack_and_commit_sync_count_layer(&store, "syncfs");
+    assert_eq!(stats.file_syncs, 0, "per-file syncs deferred to syncfs");
+    assert_eq!(
+        counts,
+        LayerSyncCounts {
+            syncfs_calls: 1,
+            tree_dir_fsyncs: 0,
+        }
+    );
+    // A clone shares the counters (the puller clones the store).
+    assert_eq!(store.clone().layer_sync_counts(), counts);
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn per_file_store_syncs_every_file_and_the_dir_tree() {
+    let (syncfs, root) = syncfs_store("perfile-count");
+    drop(syncfs);
+    // Downgrade of a SyncFs-capable store is always honoured.
+    let store = ImageStore::open_with_durability(&root, LayerDurability::PerFile).unwrap();
+    assert_eq!(store.durability(), LayerDurability::PerFile);
+    let (stats, counts, _rootfs) = unpack_and_commit_sync_count_layer(&store, "perfile");
+    assert_eq!(stats.file_syncs, stats.files_extracted);
+    assert_eq!(stats.file_syncs, 5);
+    assert_eq!(
+        counts,
+        LayerSyncCounts {
+            syncfs_calls: 0,
+            tree_dir_fsyncs: SYNC_COUNT_LAYER_DIRS,
+        }
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn file_sync_deferral_is_impossible_without_a_syncfs_store() {
+    let (tar, files) = sync_count_layer();
+    let diff_id = Digest::sha256(&tar);
+
+    // 1. A PerFile store never hands out a deferring guard, so the staged
+    //    unpack syncs every file regardless of caller options.
+    let root = make_temp_dir("perfile-invariant");
+    let store = ImageStore::open_with_durability(&root, LayerDurability::PerFile).unwrap();
+    let blob = root.join("layer.tar");
+    std::fs::write(&blob, &tar).unwrap();
+    for _ in 0..2 {
+        let tmp = store.create_temp_dir("layer").unwrap();
+        assert_eq!(tmp.durability(), LayerDurability::PerFile);
+        let stats = unpack_layer_file_staged(
+            &blob,
+            LayerCompression::None,
+            Some(diff_id),
+            &tmp,
+            &UnpackOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(stats.file_syncs, files.len() as u64);
+    }
+
+    // 2. The non-staged entry points always sync per file, even into a
+    //    SyncFs guard's directory.
+    let (sync_store, sync_root) = syncfs_store("plain-entry-points");
+    let tmp = sync_store.create_temp_dir("layer").unwrap();
+    assert_eq!(tmp.durability(), LayerDurability::SyncFs);
+    let stats = unpack_tar_reader(
+        &tar[..],
+        Some(diff_id),
+        tmp.path(),
+        &UnpackOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(stats.file_syncs, files.len() as u64);
+    drop(tmp);
+
+    // 3. The classifier is what `ImageStore::open` applies, and SyncFs can
+    //    never be forced onto a store it classified PerFile.
+    let release = rustix::system::uname()
+        .release()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    for base in [
+        std::env::temp_dir(),
+        PathBuf::from("/dev/shm"),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var/tmp"),
+    ] {
+        let dir = base.join(format!(
+            "rustkube-oci-unit-classify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let Ok(store) = ImageStore::open(&dir) else {
+            continue;
+        };
+        let st = rustix::fs::statfs(&dir).unwrap();
+        let expected = classify_layer_durability(u64::try_from(st.f_type).unwrap_or(0), &release);
+        assert_eq!(store.durability(), expected, "{}", dir.display());
+        if expected == LayerDurability::PerFile {
+            let err = ImageStore::open_with_durability(&dir, LayerDurability::SyncFs).unwrap_err();
+            assert!(matches!(err.kind(), ErrorKind::Store { .. }), "{err:?}");
+        } else {
+            assert_eq!(
+                ImageStore::open_with_durability(&dir, LayerDurability::SyncFs)
+                    .unwrap()
+                    .durability(),
+                LayerDurability::SyncFs
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+    drop(std::fs::remove_dir_all(&root));
+    drop(std::fs::remove_dir_all(&sync_root));
 }
 
 // ============================================================================

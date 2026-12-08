@@ -1,6 +1,29 @@
 //! Content-addressed OCI blob, layer, and manifest store with atomic commits,
-//! crash-safe tree `fsync`, generation-coupled `meta.json` markers, `0o700`
-//! directory confinement, and RAII temporary-file cleanup.
+//! crash-safe layer durability ([`LayerDurability`]), generation-coupled
+//! `meta.json` markers, `0o700` directory confinement, and RAII
+//! temporary-file cleanup.
+//!
+//! ## Layer durability protocol
+//! [`ImageStore::open`] classifies the store filesystem ONCE
+//! ([`classify_layer_durability`]) and every staging directory from
+//! [`ImageStore::create_temp_dir`] inherits that mode:
+//! * [`LayerDurability::SyncFs`] (ext4 / XFS / btrfs / tmpfs on Linux
+//!   `>= 5.8`): the [`TempDirGuard`] pins an `O_RDONLY | O_DIRECTORY` fd
+//!   opened BEFORE anything is unpacked into it (the per-superblock writeback
+//!   `errseq` sample point). [`unpack_layer_file_staged`](crate::unpack_layer_file_staged)
+//!   skips the per-file `sync_data`, and
+//!   [`ImageStore::commit_layer_with_meta`] issues exactly one `syncfs(2)` on
+//!   that pinned fd instead of walking the tree; any error (including a
+//!   background writeback error since the fd was opened) fails the commit
+//!   closed and the staged tree is removed unpublished.
+//! * [`LayerDurability::PerFile`] (everything else: overlayfs, NFS, FUSE,
+//!   unknown magic, older or unparsable kernel): every regular file is
+//!   `sync_data()`'d while its writable fd is open during unpack and every
+//!   staged directory is `fsync`ed deepest-first before the commit `rename`.
+//!
+//! Both modes then write + `fsync` `meta.json`, `fsync` the bundle
+//! directory, atomically `rename` the bundle into `layers/sha256/<hex>`, and
+//! `fsync` the parent directory.
 //!
 //! Layout under `<root>/` (all store directories enforced to `0o700`):
 //! * `blobs/sha256/<hex>` — immutable compressed/raw blobs verified by SHA-256
@@ -26,7 +49,10 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{FlockOperation, Mode, OFlags, fsync, openat};
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
+
+use rustix::fs::{FlockOperation, Mode, OFlags, fstatfs, fsync, openat, syncfs};
 use serde::{Deserialize, Serialize};
 
 use crate::digest::{Digest, Sha256Hasher};
@@ -172,22 +198,199 @@ impl LayerMeta {
     }
 }
 
+/// `statfs.f_type` of ext4 (also ext2/ext3).
+pub const EXT4_SUPER_MAGIC: u64 = 0xEF53;
+/// `statfs.f_type` of XFS.
+pub const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+/// `statfs.f_type` of btrfs.
+pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+/// `statfs.f_type` of tmpfs.
+pub const TMPFS_MAGIC: u64 = 0x0102_1994;
+/// `statfs.f_type` of overlayfs (never [`LayerDurability::SyncFs`]).
+pub const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
+
+/// Filesystems whose `syncfs(2)` flushes every dirty inode AND commits the
+/// journal / log / transaction, so directory entries are durable too.
+pub const SYNCFS_FS_MAGIC_ALLOWLIST: [u64; 4] = [
+    EXT4_SUPER_MAGIC,
+    XFS_SUPER_MAGIC,
+    BTRFS_SUPER_MAGIC,
+    TMPFS_MAGIC,
+];
+
+/// First Linux `(major, minor)` whose `syncfs(2)` reports writeback errors
+/// through the per-superblock `errseq` sampled when the fd was opened
+/// (commit `735e4ae5ba28`, v5.8). Older kernels may return `0` after a lost
+/// write, so they always get [`LayerDurability::PerFile`].
+pub const SYNCFS_MIN_KERNEL: (u32, u32) = (5, 8);
+
+const _: () = assert!(SYNCFS_MIN_KERNEL.0 == 5 && SYNCFS_MIN_KERNEL.1 == 8);
+
+/// How an unpacked layer tree is made crash-durable before it is published.
+///
+/// Decided ONLY by the store ([`ImageStore::open`] via
+/// [`classify_layer_durability`]); callers can downgrade to
+/// [`Self::PerFile`] ([`ImageStore::open_with_durability`]) but never force
+/// [`Self::SyncFs`] onto a filesystem that was not classified as such.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum LayerDurability {
+    /// One `syncfs(2)` per layer on the staging directory fd pinned by
+    /// [`ImageStore::create_temp_dir`] (before any unpack write); per-file
+    /// `sync_data` and the per-directory tree `fsync` are skipped.
+    SyncFs,
+    /// `sync_data()` per extracted regular file plus `fsync` of every staged
+    /// directory (deepest-first) before the commit `rename`.
+    PerFile,
+}
+
+/// Pure classifier: `SyncFs` iff `fs_magic` is in
+/// [`SYNCFS_FS_MAGIC_ALLOWLIST`] AND `kernel_release` (`uname -r`) parses to
+/// at least [`SYNCFS_MIN_KERNEL`]; anything else (overlayfs, NFS, FUSE,
+/// unknown magic, older or unparsable release) is `PerFile`.
+#[must_use]
+pub fn classify_layer_durability(fs_magic: u64, kernel_release: &str) -> LayerDurability {
+    if !SYNCFS_FS_MAGIC_ALLOWLIST.contains(&fs_magic) {
+        return LayerDurability::PerFile;
+    }
+    match parse_kernel_major_minor(kernel_release) {
+        Some(version) if version >= SYNCFS_MIN_KERNEL => LayerDurability::SyncFs,
+        _ => LayerDurability::PerFile,
+    }
+}
+
+/// Parses the leading `<major>.<minor>` of a kernel release string; any
+/// suffix after the minor digits (`.10-200.fc44.x86_64`, `-rc1`) is ignored.
+fn parse_kernel_major_minor(release: &str) -> Option<(u32, u32)> {
+    fn leading_digits(s: &str) -> Option<u32> {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let digits = s.get(..end)?;
+        if digits.is_empty() {
+            return None;
+        }
+        digits.parse().ok()
+    }
+    let (major_raw, rest) = release.split_once('.')?;
+    if major_raw.is_empty() || !major_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let major = major_raw.parse().ok()?;
+    Some((major, leading_digits(rest)?))
+}
+
+/// Classifies the running kernel + the filesystem of every directory in
+/// `dirs`; `SyncFs` only if ALL of them are (any probe failure is `PerFile`).
+fn probe_layer_durability(dirs: &[&Path]) -> LayerDurability {
+    let uname = rustix::system::uname();
+    let Ok(release) = uname.release().to_str() else {
+        return LayerDurability::PerFile;
+    };
+    for dir in dirs {
+        let Ok(fd) = openat(
+            rustix::fs::CWD,
+            *dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return LayerDurability::PerFile;
+        };
+        let Ok(st) = fstatfs(&fd) else {
+            return LayerDurability::PerFile;
+        };
+        // `f_type` is a signed `long` on 64-bit and `u32` on some 32-bit
+        // ABIs; a value that does not fit is never allowlisted.
+        let Ok(magic) = u64::try_from(st.f_type) else {
+            return LayerDurability::PerFile;
+        };
+        if classify_layer_durability(magic, release) != LayerDurability::SyncFs {
+            return LayerDurability::PerFile;
+        }
+    }
+    LayerDurability::SyncFs
+}
+
+/// Layer-commit sync counters shared by every clone of one [`ImageStore`].
+#[derive(Debug, Default)]
+struct LayerSyncCounters {
+    syncfs_calls: AtomicU64,
+    tree_dir_fsyncs: AtomicU64,
+}
+
+/// Snapshot of the layer-commit sync work an [`ImageStore`] (and its clones)
+/// performed: perf/regression tests assert these instead of timing.
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct LayerSyncCounts {
+    /// `syncfs(2)` calls issued by [`LayerDurability::SyncFs`] commits.
+    pub syncfs_calls: u64,
+    /// Staged-tree directory `fsync`s issued by [`LayerDurability::PerFile`]
+    /// commits (excludes the bundle and parent directory `fsync`s, which
+    /// both modes always perform).
+    pub tree_dir_fsyncs: u64,
+}
+
 /// Content-addressed OCI image store rooted at a local directory.
 #[derive(Clone, Debug)]
 pub struct ImageStore {
     root: PathBuf,
+    durability: LayerDurability,
+    sync_counters: Arc<LayerSyncCounters>,
 }
 
 impl ImageStore {
     /// Opens (or initializes) an OCI content store at `root`.
     ///
     /// Creates and enforces `0o700` permissions on `root`, `blobs/sha256`,
-    /// `layers/sha256`, `manifests`, and `tmp/`.
+    /// `layers/sha256`, `manifests`, and `tmp/`, then classifies the
+    /// [`LayerDurability`] of `root` and `tmp/` once (`fstatfs` + `uname`).
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        let store = Self { root };
+        let mut store = Self {
+            root,
+            durability: LayerDurability::PerFile,
+            sync_counters: Arc::default(),
+        };
         store.ensure_layout()?;
+        store.durability = probe_layer_durability(&[&store.root, &store.tmp_dir()]);
         Ok(store)
+    }
+
+    /// Like [`Self::open`] but with an explicit [`LayerDurability`].
+    ///
+    /// Downgrade-only: [`LayerDurability::PerFile`] is always honoured;
+    /// [`LayerDurability::SyncFs`] is an `Err` unless [`Self::open`] itself
+    /// classified this store as `SyncFs`, so no caller can skip per-file
+    /// syncs on a filesystem outside [`SYNCFS_FS_MAGIC_ALLOWLIST`] or on a
+    /// kernel older than [`SYNCFS_MIN_KERNEL`].
+    pub fn open_with_durability(
+        root: impl Into<PathBuf>,
+        durability: LayerDurability,
+    ) -> Result<Self> {
+        let mut store = Self::open(root)?;
+        if durability == LayerDurability::SyncFs && store.durability != LayerDurability::SyncFs {
+            return Err(Error::store(
+                Some(store.root.clone()),
+                "refusing LayerDurability::SyncFs: store filesystem/kernel was classified PerFile",
+            ));
+        }
+        store.durability = durability;
+        Ok(store)
+    }
+
+    /// The store's [`LayerDurability`], inherited by every
+    /// [`Self::create_temp_dir`] staging directory.
+    #[must_use]
+    pub const fn durability(&self) -> LayerDurability {
+        self.durability
+    }
+
+    /// Layer-commit sync counters (shared across clones of this store).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn layer_sync_counts(&self) -> LayerSyncCounts {
+        LayerSyncCounts {
+            syncfs_calls: self.sync_counters.syncfs_calls.load(Ordering::Relaxed),
+            tree_dir_fsyncs: self.sync_counters.tree_dir_fsyncs.load(Ordering::Relaxed),
+        }
     }
 
     /// Root directory of the store.
@@ -520,13 +723,37 @@ impl ImageStore {
     }
 
     /// Creates a private (`0o700`) temporary directory inside `<root>/tmp/` guarded by RAII cleanup.
+    ///
+    /// The guard inherits [`Self::durability`]. In
+    /// [`LayerDurability::SyncFs`] mode it pins an
+    /// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` fd to the new
+    /// directory NOW, before anything is written into it: `syncfs(2)` on
+    /// that fd at commit reports every writeback error on the filesystem
+    /// since this point.
     pub fn create_temp_dir(&self, prefix: &str) -> Result<TempDirGuard> {
         let path = self.unique_tmp_path(prefix);
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
             .map_err(|err| Error::io(format!("create temp dir {}", path.display()), err))?;
-        Ok(TempDirGuard::new(path))
+        let mut guard = TempDirGuard::new(path);
+        if self.durability == LayerDurability::SyncFs {
+            // On error `guard` drops and removes the empty directory.
+            let fd = openat(
+                rustix::fs::CWD,
+                guard.path(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|errno| {
+                Error::errno(
+                    format!("open temp dir {} for syncfs", guard.path().display()),
+                    errno,
+                )
+            })?;
+            guard.sync = StagingSync::SyncFs(fd);
+        }
+        Ok(guard)
     }
 
     /// Atomically commits a staged, already-verified temporary blob file to `blobs/sha256/<hex>`.
@@ -594,9 +821,17 @@ impl ImageStore {
     /// Crash-safe atomic commit of an unpacked layer rootfs coupled with its
     /// `meta.json` inside ONE atomic directory `layers/sha256/<hex>/`.
     ///
-    /// Stages BOTH `rootfs/` and `meta.json` (written and `fsync`ed) inside a
-    /// private `tmp/` bundle directory, `fsync`s the bundle directory, and
-    /// publishes via a single atomic `rename(bundle_tmp, layers/sha256/<hex>)`.
+    /// First makes the staged tree durable per the guard's
+    /// [`LayerDurability`] (fixed when `tmp` was created): `SyncFs` issues
+    /// one `syncfs(2)` on the fd pinned at [`Self::create_temp_dir`] time;
+    /// `PerFile` `fsync`s every staged directory deepest-first. Any error
+    /// fails closed: `tmp` is dropped (staged tree removed) and nothing is
+    /// published.
+    ///
+    /// Then stages BOTH `rootfs/` and `meta.json` (written and `fsync`ed)
+    /// inside a private `tmp/` bundle directory, `fsync`s the bundle
+    /// directory, and publishes via a single atomic
+    /// `rename(bundle_tmp, layers/sha256/<hex>)`.
     ///
     /// On collision (another publisher already committed a valid layer), NEVER
     /// overwrites the winner's `meta.json` — discards the losing staged bundle
@@ -621,9 +856,9 @@ impl ImageStore {
             ));
         }
 
-        // Crash durability: fsync every directory inside the staged rootfs tree
-        // BEFORE assembling the atomic `<hex>/{rootfs,meta.json}` bundle.
-        sync_dir_tree(tmp.path())?;
+        // Crash durability of the staged rootfs tree BEFORE assembling the
+        // atomic `<hex>/{rootfs,meta.json}` bundle (see `LayerDurability`).
+        self.sync_staged_tree(&tmp)?;
 
         // Assemble atomic bundle directory in `tmp/` containing BOTH `rootfs/`
         // and `meta.json` prior to the single atomic `rename`.
@@ -850,6 +1085,28 @@ impl ImageStore {
         tmp.disarm();
         sync_parent_dir(&dst)?;
         Ok(dst)
+    }
+
+    /// Makes a staged layer tree durable according to the mode pinned in
+    /// `tmp` at creation: the deferral of per-file syncs during unpack
+    /// ([`TempDirGuard::defers_file_sync`]) and the `syncfs` here are keyed
+    /// on the SAME [`StagingSync::SyncFs`] fd, so per-file syncs can never be
+    /// skipped without this `syncfs`.
+    fn sync_staged_tree(&self, tmp: &TempDirGuard) -> Result<()> {
+        match &tmp.sync {
+            StagingSync::SyncFs(fd) => {
+                self.sync_counters
+                    .syncfs_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                syncfs(fd).map_err(|errno| {
+                    Error::errno(
+                        format!("syncfs staged layer {}", tmp.path().display()),
+                        errno,
+                    )
+                })
+            }
+            StagingSync::PerFile => sync_dir_tree(tmp.path(), &self.sync_counters.tree_dir_fsyncs),
+        }
     }
 
     fn ensure_layout(&self) -> Result<()> {
@@ -1193,9 +1450,11 @@ fn existing_blob_intact(path: &Path, expected: Digest, verified_len: u64) -> boo
 /// Fails closed on any `read_dir`, `DirEntry`, `file_type`, `openat`, or
 /// `fsync` error (never silently swallowing errors). Non-directory entries
 /// (regular files, symlinks, FIFOs, whiteout devices) are skipped here because
-/// regular files are durably `sync_data()`'d inside `unpack.rs` while their
-/// writable FD is still open (before `fchmod`, including mode-`000` files).
-fn sync_dir_tree(root: &Path) -> Result<()> {
+/// in [`LayerDurability::PerFile`] mode regular files are durably
+/// `sync_data()`'d inside `unpack.rs` while their writable FD is still open
+/// (before `fchmod`, including mode-`000` files). Adds one to `fsyncs` per
+/// directory synced.
+fn sync_dir_tree(root: &Path, fsyncs: &AtomicU64) -> Result<()> {
     let mut stack = vec![root.to_path_buf()];
     let mut dirs_to_sync = Vec::new();
 
@@ -1222,6 +1481,7 @@ fn sync_dir_tree(root: &Path) -> Result<()> {
 
     // Sync directories deepest-first so directory entries are durable before root rename.
     for dir in dirs_to_sync.into_iter().rev() {
+        fsyncs.fetch_add(1, Ordering::Relaxed);
         sync_dir_fd(&dir)?;
     }
 
@@ -1261,22 +1521,60 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// How a staged directory will be made durable at commit (fixed at creation).
+#[derive(Debug)]
+enum StagingSync {
+    /// Per-file `sync_data` during unpack + tree `fsync` at commit.
+    PerFile,
+    /// One `syncfs(2)` at commit on this fd, opened before any unpack write
+    /// (the writeback `errseq` sample point).
+    SyncFs(OwnedFd),
+}
+
 /// RAII guard for a staged temporary directory; removes the tree on drop unless disarmed.
+///
+/// Guards from [`ImageStore::create_temp_dir`] carry the store's
+/// [`LayerDurability`] (and, for `SyncFs`, the pinned directory fd);
+/// [`crate::unpack_layer_file_staged`] and
+/// [`ImageStore::commit_layer_with_meta`] both read it from here, so the
+/// per-file sync deferral and the commit `syncfs` cannot disagree.
 #[derive(Debug)]
 pub struct TempDirGuard {
     path: PathBuf,
     armed: bool,
+    sync: StagingSync,
 }
 
 impl TempDirGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+        Self {
+            path,
+            armed: true,
+            sync: StagingSync::PerFile,
+        }
     }
 
     /// Path to the temporary directory.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Durability mode this staging directory will be committed with.
+    #[must_use]
+    pub const fn durability(&self) -> LayerDurability {
+        match self.sync {
+            StagingSync::PerFile => LayerDurability::PerFile,
+            StagingSync::SyncFs(_) => LayerDurability::SyncFs,
+        }
+    }
+
+    /// `true` iff unpacking into this directory may skip per-file
+    /// `sync_data` because [`ImageStore::commit_layer_with_meta`] will
+    /// `syncfs` the pinned fd (only [`LayerDurability::SyncFs`] guards).
+    #[must_use]
+    pub(crate) const fn defers_file_sync(&self) -> bool {
+        matches!(self.sync, StagingSync::SyncFs(_))
     }
 
     /// Disarms automatic cleanup after a successful atomic `rename`.
