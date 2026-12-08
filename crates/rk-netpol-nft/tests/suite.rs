@@ -1,0 +1,663 @@
+//! Renderer + applier checks against the in-memory `nf_tables` fake: a small
+//! interpreter walks the programmed forward chain for each packet and must
+//! agree with [`Ruleset::verdict`] (itself checked against the compiler
+//! oracle in `rk-netpol`) for random policies, across generation swaps.
+
+#![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use proptest::prelude::*;
+use rk_api_meta::generated::meta_v1::LabelSelector;
+use rk_api_meta::wellknown::IntOrString;
+use rk_api_networking::networking_v1::{
+    IPBlock, NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyIngressRule, NetworkPolicyPeer,
+    NetworkPolicyPort,
+};
+use rk_netpol::{
+    Cidr, NamedPort, NamespaceInfo, PodInfo, Protocol, Ruleset, Scope, Verdict, compile,
+};
+use rk_netpol_nft::render::{CT_STATE_ESTABLISHED_RELATED, NFT_CT_STATE, NFT_LOOKUP_F_INV};
+use rk_netpol_nft::{CHAIN_FORWARD, NETPOL_OWNER_PREFIX, NETPOL_TABLE, NetpolApplier};
+use rk_proxy_nft::wire::{
+    NFT_CMP_EQ, NFT_CMP_GTE, NFT_CMP_LTE, NFT_CMP_NEQ, NFT_JUMP, NFT_META_L4PROTO,
+    NFT_META_NFPROTO, NFT_PAYLOAD_NETWORK_HEADER, NFT_RETURN,
+};
+use rk_proxy_nft::{
+    FakeNftBackend, FakeTableState, NF_ACCEPT, NF_DROP, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6,
+    NftError, NftErrorKind, NftExpr, SetElemData,
+};
+
+// ---------------------------------------------------------------- interpreter
+
+#[derive(Clone, Copy)]
+struct Pkt {
+    src: IpAddr,
+    dst: IpAddr,
+    l4: u8,
+    dport: u16,
+    ct_state: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Out {
+    Accept,
+    Drop,
+    Return,
+}
+
+fn addr_bytes(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(a) => a.octets().to_vec(),
+        IpAddr::V6(a) => a.octets().to_vec(),
+    }
+}
+
+fn eval_chain(t: &FakeTableState, chain: &str, p: Pkt, depth: u32) -> Out {
+    assert!(depth < 4, "jump loop");
+    let c = t
+        .chains
+        .get(chain)
+        .unwrap_or_else(|| panic!("missing chain {chain}"));
+    'rules: for rule in &c.rules {
+        let mut reg: Vec<u8> = Vec::new();
+        for e in rule {
+            match e {
+                NftExpr::MetaLoad { key, .. } if *key == NFT_META_NFPROTO => {
+                    reg = vec![if p.src.is_ipv6() {
+                        NFPROTO_IPV6
+                    } else {
+                        NFPROTO_IPV4
+                    }];
+                }
+                NftExpr::MetaLoad { key, .. } if *key == NFT_META_L4PROTO => reg = vec![p.l4],
+                NftExpr::PayloadLoad {
+                    base, offset, len, ..
+                } => {
+                    reg = if *base == NFT_PAYLOAD_NETWORK_HEADER {
+                        let dst = matches!(offset, 16 | 24);
+                        let b = addr_bytes(if dst { p.dst } else { p.src });
+                        assert_eq!(b.len(), *len as usize);
+                        b
+                    } else {
+                        assert_eq!((*offset, *len), (2, 2));
+                        p.dport.to_be_bytes().to_vec()
+                    };
+                }
+                NftExpr::CtLoad { key, .. } => {
+                    assert_eq!(*key, NFT_CT_STATE);
+                    reg = p.ct_state.to_ne_bytes().to_vec();
+                }
+                NftExpr::BitwiseMaskXor { mask, xor, .. } => {
+                    for ((r, m), x) in reg.iter_mut().zip(mask).zip(xor) {
+                        *r = (*r & m) ^ x;
+                    }
+                }
+                NftExpr::Cmp { op, data, .. } => {
+                    let ord = reg[..data.len()].cmp(data.as_slice());
+                    let ok = match *op {
+                        NFT_CMP_EQ => ord.is_eq(),
+                        NFT_CMP_NEQ => ord.is_ne(),
+                        NFT_CMP_GTE => ord.is_ge(),
+                        NFT_CMP_LTE => ord.is_le(),
+                        other => panic!("cmp op {other}"),
+                    };
+                    if !ok {
+                        continue 'rules;
+                    }
+                }
+                NftExpr::Lookup {
+                    set, dreg, flags, ..
+                } => {
+                    let s = t
+                        .sets
+                        .get(set)
+                        .unwrap_or_else(|| panic!("missing set {set}"));
+                    let hit = s.elements.get(&reg[..s.spec.key_len as usize]);
+                    let inv = *flags == Some(NFT_LOOKUP_F_INV);
+                    match (hit, dreg) {
+                        (Some(SetElemData::Verdict { code, chain }), Some(_)) => {
+                            assert_eq!(*code, NFT_JUMP);
+                            match eval_chain(t, chain.as_deref().unwrap(), p, depth + 1) {
+                                Out::Return => continue 'rules,
+                                v => return v,
+                            }
+                        }
+                        (None, Some(_)) => continue 'rules,
+                        (h, None) if h.is_some() == inv => continue 'rules,
+                        _ => {}
+                    }
+                }
+                NftExpr::Counter => {}
+                NftExpr::ImmediateVerdict { code, .. } => {
+                    return match *code {
+                        NF_ACCEPT => Out::Accept,
+                        NF_DROP => Out::Drop,
+                        NFT_RETURN => Out::Return,
+                        other => panic!("verdict {other:#x}"),
+                    };
+                }
+                other => panic!("unexpected expr {other:?}"),
+            }
+        }
+    }
+    if c.hook.is_some() {
+        Out::Accept
+    } else {
+        Out::Return
+    }
+}
+
+fn kernel_verdict(fake: &FakeNftBackend, p: Pkt) -> Out {
+    let st = fake.state_snapshot();
+    let t = &st.tables[&(NFPROTO_INET, NETPOL_TABLE.to_owned())];
+    eval_chain(t, CHAIN_FORWARD, p, 0)
+}
+
+// ---------------------------------------------------------------- world
+
+const NS: [&str; 2] = ["x", "y"];
+const PODS: [&str; 3] = ["a", "b", "c"];
+const NEW: u32 = 0x8;
+
+fn labels(kv: &[(&str, &str)]) -> BTreeMap<String, String> {
+    kv.iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+/// Pod `ns/pod` lives on node `pod % 2` with IP `10.0.<node>.<ns*10+pod+1>`.
+fn ip(n: usize, p: usize) -> IpAddr {
+    format!("10.0.{}.{}", p % 2, n * 10 + p + 1)
+        .parse()
+        .unwrap()
+}
+
+fn world() -> (Vec<PodInfo>, Vec<NamespaceInfo>) {
+    let mut pods = Vec::new();
+    for (n, ns) in NS.iter().enumerate() {
+        for (p, pod) in PODS.iter().enumerate() {
+            pods.push(PodInfo {
+                namespace: (*ns).to_owned(),
+                name: (*pod).to_owned(),
+                node_name: format!("node-{}", p % 2),
+                labels: labels(&[("pod", pod)]),
+                ips: vec![ip(n, p)],
+                host_network: false,
+                named_ports: vec![NamedPort {
+                    name: "serve-80-tcp".into(),
+                    protocol: Protocol::Tcp,
+                    port: 80,
+                }],
+            });
+        }
+    }
+    let nss = NS
+        .iter()
+        .map(|ns| NamespaceInfo {
+            name: (*ns).to_owned(),
+            labels: labels(&[("ns", ns)]),
+        })
+        .collect();
+    (pods, nss)
+}
+
+/// One pod range shared by both nodes.
+fn gate_cidr() -> Cidr {
+    Cidr::parse("10.0.0.0/16").unwrap()
+}
+
+fn sel(kv: &[(&str, &str)]) -> Option<Box<LabelSelector>> {
+    Some(Box::new(LabelSelector {
+        match_labels: Some(labels(kv)),
+        match_expressions: vec![],
+    }))
+}
+
+fn peer(i: u8) -> NetworkPolicyPeer {
+    let mut p = NetworkPolicyPeer::default();
+    match i % 6 {
+        0 => p.pod_selector = sel(&[("pod", "b")]),
+        1 => p.namespace_selector = sel(&[("ns", "y")]),
+        2 => {
+            p.namespace_selector = sel(&[("ns", "x")]);
+            p.pod_selector = sel(&[("pod", "c")]);
+        }
+        3 => {
+            p.ip_block = Some(Box::new(IPBlock {
+                cidr: "10.0.0.0/16".into(),
+                except: vec!["10.0.1.0/28".into()],
+            }));
+        }
+        4 => p.pod_selector = Some(Box::default()),
+        _ => {
+            p.ip_block = Some(Box::new(IPBlock {
+                cidr: "10.0.0.12/32".into(),
+                except: vec![],
+            }));
+        }
+    }
+    p
+}
+
+fn port(i: u8) -> NetworkPolicyPort {
+    let (proto, port, end): (&str, Option<IntOrString>, Option<i32>) = match i % 5 {
+        0 => ("TCP", Some(IntOrString::from_int(80)), None),
+        1 => ("UDP", Some(IntOrString::from_int(81)), None),
+        2 => ("TCP", Some(IntOrString::from_str("serve-80-tcp")), None),
+        3 => ("TCP", Some(IntOrString::from_int(80)), Some(81)),
+        _ => ("SCTP", None, None),
+    };
+    NetworkPolicyPort {
+        protocol: Some(proto.into()),
+        port,
+        end_port: end,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PolicySpec {
+    ns: u8,
+    target: u8,
+    types: u8,
+    ingress: Vec<(Vec<u8>, Vec<u8>)>,
+    egress: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+fn build(specs: &[PolicySpec]) -> Vec<NetworkPolicy> {
+    specs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mut np = NetworkPolicy::default();
+            np.metadata.namespace = NS[usize::from(s.ns % 2)].into();
+            np.metadata.name = format!("p{i}");
+            np.spec.pod_selector = match s.target % 3 {
+                0 => LabelSelector::default(),
+                1 => *sel(&[("pod", "a")]).unwrap(),
+                _ => *sel(&[("pod", "b")]).unwrap(),
+            };
+            np.spec.policy_types = match s.types % 3 {
+                0 => vec!["Ingress".into()],
+                1 => vec!["Egress".into()],
+                _ => vec!["Ingress".into(), "Egress".into()],
+            };
+            let rule = |(peers, ports): &(Vec<u8>, Vec<u8>)| {
+                (
+                    peers.iter().map(|p| peer(*p)).collect(),
+                    ports.iter().map(|p| port(*p)).collect(),
+                )
+            };
+            np.spec.ingress = s
+                .ingress
+                .iter()
+                .map(|r| {
+                    let (from, ports) = rule(r);
+                    NetworkPolicyIngressRule { from, ports }
+                })
+                .collect();
+            np.spec.egress = s
+                .egress
+                .iter()
+                .map(|r| {
+                    let (to, ports) = rule(r);
+                    NetworkPolicyEgressRule { to, ports }
+                })
+                .collect();
+            np
+        })
+        .collect()
+}
+
+fn marker() -> Vec<u8> {
+    format!("{NETPOL_OWNER_PREFIX}test").into_bytes()
+}
+
+fn plan_for(node: usize, policies: &[NetworkPolicy]) -> Ruleset {
+    let (pods, nss) = world();
+    let name = format!("node-{node}");
+    let c = compile(policies, &pods, &nss, Scope::Node(&name));
+    Ruleset::plan(&c, &pods, &[gate_cidr()])
+}
+
+/// Every probe the interpreter must agree with the plan on, for `node`.
+fn assert_kernel_matches_plan(fake: &FakeNftBackend, plan: &Ruleset) {
+    let mut addrs: Vec<IpAddr> = (0..2).flat_map(|n| (0..3).map(move |p| ip(n, p))).collect();
+    addrs
+        .extend(["10.0.0.200", "10.0.1.200", "198.51.100.7"].map(|s| s.parse::<IpAddr>().unwrap()));
+    let probes = [
+        (Protocol::Tcp, 80),
+        (Protocol::Tcp, 81),
+        (Protocol::Udp, 81),
+        (Protocol::Sctp, 80),
+    ];
+    for &src in &addrs {
+        for &dst in &addrs {
+            for (proto, dport) in probes {
+                let pkt = Pkt {
+                    src,
+                    dst,
+                    l4: proto.number(),
+                    dport,
+                    ct_state: NEW,
+                };
+                let want = plan.verdict(src, dst, proto, dport) == Verdict::Accept;
+                let got = kernel_verdict(fake, pkt);
+                assert_eq!(
+                    got == Out::Accept,
+                    want,
+                    "{src}->{dst} {proto:?}/{dport}: kernel {got:?}, plan {:?}",
+                    plan.verdict(src, dst, proto, dport)
+                );
+                // Return traffic of an established flow is always accepted.
+                let est = Pkt {
+                    ct_state: 0x2,
+                    ..pkt
+                };
+                assert_eq!(kernel_verdict(fake, est), Out::Accept);
+            }
+        }
+    }
+}
+
+fn rule_strategy() -> impl Strategy<Value = (Vec<u8>, Vec<u8>)> {
+    (
+        prop::collection::vec(any::<u8>(), 0..3),
+        prop::collection::vec(any::<u8>(), 0..3),
+    )
+}
+
+fn spec_strategy() -> impl Strategy<Value = PolicySpec> {
+    (
+        any::<u8>(),
+        any::<u8>(),
+        any::<u8>(),
+        prop::collection::vec(rule_strategy(), 0..3),
+        prop::collection::vec(rule_strategy(), 0..3),
+    )
+        .prop_map(|(ns, target, types, ingress, egress)| PolicySpec {
+            ns,
+            target,
+            types,
+            ingress,
+            egress,
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+    #[test]
+    fn programmed_ruleset_matches_plan_across_generations(
+        first in prop::collection::vec(spec_strategy(), 0..4),
+        second in prop::collection::vec(spec_strategy(), 0..4),
+    ) {
+        for node in 0..2 {
+            let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+            let p1 = plan_for(node, &build(&first));
+            let r1 = ap.sync(&p1).unwrap();
+            assert_kernel_matches_plan(ap.backend(), &p1);
+            let p2 = plan_for(node, &build(&second));
+            let r2 = ap.sync(&p2).unwrap();
+            assert_kernel_matches_plan(ap.backend(), &p2);
+            prop_assert!(!r2.cleanup_failed);
+            if p1 != p2 {
+                prop_assert_eq!(r2.generation, r1.generation + 1);
+            }
+            // Only the live generation's objects remain.
+            let st = ap.backend().state_snapshot();
+            let t = &st.tables[&(NFPROTO_INET, NETPOL_TABLE.to_owned())];
+            for name in t.chains.keys().chain(t.sets.keys()) {
+                if let Some(g) = rk_netpol_nft::render::generation_of(name) {
+                    prop_assert_eq!(g, r2.generation, "stale object {}", name);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- applier
+
+fn default_deny_x() -> Vec<NetworkPolicy> {
+    build(&[PolicySpec {
+        ns: 0,
+        target: 0,
+        types: 2,
+        ingress: vec![],
+        egress: vec![],
+    }])
+}
+
+#[test]
+fn established_bypass_and_fail_closed_gate_are_programmed() {
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    let plan = plan_for(0, &default_deny_x());
+    ap.sync(&plan).unwrap();
+    let pkt = |src: &str, dst: &str, ct_state| Pkt {
+        src: src.parse().unwrap(),
+        dst: dst.parse().unwrap(),
+        l4: 6,
+        dport: 80,
+        ct_state,
+    };
+    // x/a (10.0.0.1) is default-deny both ways; y/a (10.0.0.11) is open.
+    assert_eq!(
+        kernel_verdict(ap.backend(), pkt("10.0.0.11", "10.0.0.1", NEW)),
+        Out::Drop
+    );
+    assert_eq!(
+        kernel_verdict(ap.backend(), pkt("10.0.0.1", "10.0.0.11", NEW)),
+        Out::Drop
+    );
+    assert_eq!(
+        kernel_verdict(
+            ap.backend(),
+            pkt("10.0.0.11", "10.0.0.1", CT_STATE_ESTABLISHED_RELATED)
+        ),
+        Out::Accept
+    );
+    // A pod IP not seen yet inside the pod range is dropped; a known pod on
+    // the other node (y/b, 10.0.1.12) is not.
+    assert_eq!(
+        kernel_verdict(ap.backend(), pkt("10.0.0.11", "10.0.0.99", NEW)),
+        Out::Drop
+    );
+    assert_eq!(
+        kernel_verdict(ap.backend(), pkt("198.51.100.1", "10.0.0.11", NEW)),
+        Out::Accept
+    );
+}
+
+#[test]
+fn gate_is_programmed_only_while_a_policy_exists() {
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    let pkt = Pkt {
+        src: "10.0.0.11".parse().unwrap(),
+        dst: "10.0.0.99".parse().unwrap(),
+        l4: 6,
+        dport: 80,
+        ct_state: NEW,
+    };
+    ap.sync(&plan_for(0, &[])).unwrap();
+    assert_eq!(kernel_verdict(ap.backend(), pkt), Out::Accept);
+    ap.sync(&plan_for(0, &default_deny_x())).unwrap();
+    assert_eq!(kernel_verdict(ap.backend(), pkt), Out::Drop);
+    // Deleting the last policy disarms it again.
+    ap.sync(&plan_for(0, &[])).unwrap();
+    assert_eq!(kernel_verdict(ap.backend(), pkt), Out::Accept);
+}
+
+#[test]
+fn unchanged_ruleset_sends_nothing() {
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    let plan = plan_for(0, &default_deny_x());
+    ap.sync(&plan).unwrap();
+    let genid = ap.backend().state_snapshot().genid;
+    let r = ap.sync(&plan).unwrap();
+    assert!(r.unchanged);
+    assert_eq!(ap.backend().state_snapshot().genid, genid);
+}
+
+#[test]
+fn failed_cutover_keeps_previous_generation_enforcing() {
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    let deny = plan_for(0, &default_deny_x());
+    ap.sync(&deny).unwrap();
+    let before = ap.backend().state_snapshot();
+    // The allow-all generation has no per-pod objects, so its first batch IS
+    // the atomic cutover: fail it.
+    ap.backend()
+        .inject_error(NftError::kernel(12, "test", "ENOMEM"));
+    assert!(ap.sync(&plan_for(0, &[])).is_err());
+    let after = ap.backend().state_snapshot();
+    let t0 = &before.tables[&(NFPROTO_INET, NETPOL_TABLE.to_owned())];
+    let t1 = &after.tables[&(NFPROTO_INET, NETPOL_TABLE.to_owned())];
+    assert_eq!(t0.chains[CHAIN_FORWARD], t1.chains[CHAIN_FORWARD]);
+    assert_kernel_matches_plan(ap.backend(), &deny);
+    // The next good sync recovers and reclaims anything left behind.
+    let open = plan_for(0, &[]);
+    ap.sync(&open).unwrap();
+    assert_kernel_matches_plan(ap.backend(), &open);
+}
+
+#[test]
+fn foreign_table_is_refused_and_never_removed() {
+    let fake = Arc::new(FakeNftBackend::new());
+    fake.seed_foreign_table(NFPROTO_INET, NETPOL_TABLE, Some(b"someone-else".to_vec()));
+    let mut ap = NetpolApplier::new(Arc::clone(&fake), marker()).unwrap();
+    let e = ap.sync(&plan_for(0, &default_deny_x())).unwrap_err();
+    assert_eq!(e.kind(), NftErrorKind::ForeignTable);
+    let e = NetpolApplier::remove_table(&fake).unwrap_err();
+    assert_eq!(e.kind(), NftErrorKind::ForeignTable);
+    assert_eq!(fake.state_snapshot().tables.len(), 1);
+    assert!(NetpolApplier::<FakeNftBackend>::new(FakeNftBackend::new(), b"bad".to_vec()).is_err());
+}
+
+#[test]
+fn restarted_agent_with_persisted_marker_adopts_its_table() {
+    let fake = Arc::new(FakeNftBackend::new());
+    let mut first = NetpolApplier::new(Arc::clone(&fake), marker()).unwrap();
+    let r1 = first.sync(&plan_for(0, &default_deny_x())).unwrap();
+    drop(first);
+    // A new process: same persisted marker, no in-memory state.
+    let mut second = NetpolApplier::new(Arc::clone(&fake), marker()).unwrap();
+    let open = plan_for(0, &[]);
+    let r2 = second.sync(&open).unwrap();
+    assert!(r2.generation > r1.generation);
+    assert_kernel_matches_plan(&fake, &open);
+    // A different instance marker is refused rather than taking it over.
+    let mut stranger = NetpolApplier::new(
+        Arc::clone(&fake),
+        format!("{NETPOL_OWNER_PREFIX}x").into_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        stranger.sync(&open).unwrap_err().kind(),
+        NftErrorKind::ForeignTable
+    );
+}
+
+#[test]
+fn remove_table_deletes_only_netpol_owned_tables() {
+    let fake = Arc::new(FakeNftBackend::new());
+    let mut ap = NetpolApplier::new(Arc::clone(&fake), marker()).unwrap();
+    ap.sync(&plan_for(0, &default_deny_x())).unwrap();
+    assert!(NetpolApplier::remove_table(&fake).unwrap());
+    assert!(fake.state_snapshot().tables.is_empty());
+    assert!(!NetpolApplier::remove_table(&fake).unwrap());
+}
+
+// ---------------------------------------------------------------- real kernel
+
+fn nft_list() -> Option<String> {
+    let out = std::process::Command::new("nft")
+        .args(["list", "table", "inet", NETPOL_TABLE])
+        .output()
+        .unwrap_or_else(|e| panic!("run nft: {e}"));
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).unwrap())
+}
+
+/// Live-generation chains only: every `i<gen>-` / `e<gen>-` chain shares one gen.
+fn chain_generations(listing: &str) -> std::collections::BTreeSet<String> {
+    listing
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("chain "))
+        .filter(|c| c.starts_with('i') || c.starts_with('e'))
+        .filter_map(|c| c.get(1..)?.split_once('-').map(|(g, _)| g.to_owned()))
+        .collect()
+}
+
+/// Real-kernel acceptance of everything the renderer emits (sets, vmaps,
+/// payload/ct/meta matches, port ranges, generation swaps, cleanup, adoption,
+/// removal). Needs `CAP_NET_ADMIN` and the `nft` CLI; run in a throwaway
+/// network namespace: `sudo unshare -n <suite exe> --ignored --exact
+/// real_kernel_accepts_every_generation`.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN in a private network namespace (sudo unshare -n)"]
+fn real_kernel_accepts_every_generation() {
+    use rk_proxy_nft::NetlinkNftBackend;
+    let open = || NetlinkNftBackend::open().unwrap_or_else(|e| panic!("netlink: {e}"));
+    assert!(nft_list().is_none(), "run in a fresh network namespace");
+    let rich = build(&[
+        PolicySpec {
+            ns: 0,
+            target: 1,
+            types: 2,
+            ingress: vec![((0..6).collect(), (0..5).collect())],
+            egress: vec![((0..6).collect(), vec![0, 3]), (vec![], vec![1])],
+        },
+        PolicySpec {
+            ns: 1,
+            target: 0,
+            types: 0,
+            ingress: vec![(vec![], vec![])],
+            egress: vec![],
+        },
+    ]);
+    let plans = [
+        plan_for(0, &default_deny_x()),
+        plan_for(0, &rich),
+        plan_for(1, &rich),
+        plan_for(0, &[]),
+    ];
+    let mut ap = NetpolApplier::new(open(), marker()).unwrap();
+    let mut last_gen = 0;
+    for (i, plan) in plans.iter().enumerate() {
+        let r = ap
+            .sync(plan)
+            .unwrap_or_else(|e| panic!("plan {i}: kernel rejected: {e}"));
+        assert!(!r.unchanged && !r.cleanup_failed, "plan {i}: {r:?}");
+        assert!(r.generation > last_gen);
+        last_gen = r.generation;
+        let l = nft_list().unwrap();
+        assert!(l.contains("ct state established,related accept"), "{l}");
+        assert!(l.contains("vmap @ing4") && l.contains("vmap @eg4"), "{l}");
+        // The gate is armed only while a policy exists.
+        assert_eq!(l.contains("!= @known4"), i < 3, "plan {i}: {l}");
+        assert!(
+            chain_generations(&l).len() <= 1,
+            "plan {i}: stale chains: {l}"
+        );
+        if i == 1 {
+            assert!(l.contains("drop"), "{l}");
+        }
+    }
+    assert!(ap.sync(&plans[3]).unwrap().unchanged);
+    let live = ap.sync(&plans[1]).unwrap().generation;
+    drop(ap);
+    // A restarted agent with the same marker adopts the table and continues
+    // past the live generation's chains.
+    let mut ap = NetpolApplier::new(open(), marker()).unwrap();
+    let r = ap.sync(&plans[2]).unwrap();
+    assert!(r.generation > live && !r.cleanup_failed, "{r:?}");
+    assert_eq!(
+        chain_generations(&nft_list().unwrap()),
+        std::collections::BTreeSet::from([r.generation.to_string()])
+    );
+    assert!(NetpolApplier::remove_table(&open()).unwrap());
+    assert!(nft_list().is_none());
+}
