@@ -2870,3 +2870,269 @@ fn do1_p1_1_and_p1_2_issuer_and_jwks_uri_validation() {
             .is_err()
     );
 }
+
+// ============================================================================
+// Per-connection X.509 memo (`X509ConnCache`)
+// ============================================================================
+
+fn short_ca(clock: &FixedClock) -> ClusterCa {
+    ClusterCa::generate(&CaBootstrapConfig::default(), clock).expect("CA")
+}
+
+fn bundle_of(ca: &ClusterCa) -> CaBundle {
+    CaBundle::from_single_der(ca.cert_der()).expect("bundle")
+}
+
+/// Repeated requests on one connection verify the chain once, return an
+/// identity byte-identical to a fresh verification (incl. the
+/// `X509SHA256=` credential id and whatever `finish` stamps), and a second
+/// connection (its own cache) verifies again.
+#[test]
+fn x509_conn_cache_verifies_once_per_connection_with_identical_identity() {
+    let clock = FixedClock::new(BASE_TIME);
+    let ca = short_ca(&clock);
+    let leaf = ca
+        .sign_leaf(
+            &LeafCertSpec::client("alice", vec!["devs".to_owned()]).with_uid("alice-uid"),
+            &clock,
+        )
+        .expect("leaf");
+    let authn = X509Authenticator::new(bundle_of(&ca));
+    let stamp = |mut id: Identity| {
+        id.extra
+            .insert("stamped".to_owned(), vec!["once".to_owned()]);
+        id
+    };
+    let fresh = stamp(
+        authn
+            .authenticate_der(&leaf.cert_der, &[], &clock)
+            .expect("fresh"),
+    );
+    assert!(
+        fresh.extra[EXTRA_CREDENTIAL_ID]
+            .iter()
+            .any(|v| v.starts_with("X509SHA256=")),
+        "{fresh:?}"
+    );
+
+    let conn = rk_authn::X509ConnCache::new();
+    assert!(!conn.is_warm());
+    let finishes = core::cell::Cell::new(0_u32);
+    for _ in 0..5 {
+        let id = authn
+            .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| {
+                finishes.set(finishes.get() + 1);
+                stamp(id)
+            })
+            .expect("cached");
+        assert_eq!(id, fresh);
+        clock.advance(1);
+    }
+    assert_eq!(
+        conn.full_verifications(),
+        1,
+        "one verification per connection"
+    );
+    assert_eq!(finishes.get(), 1, "finish runs once per verification");
+    assert!(conn.is_warm());
+
+    // A second connection never sees the first one's memo.
+    let other = rk_authn::X509ConnCache::new();
+    let id = authn
+        .authenticate_der_cached(&other, &leaf.cert_der, &[], &clock, stamp)
+        .expect("second connection");
+    assert_eq!(id, fresh);
+    assert_eq!(other.full_verifications(), 1);
+    assert_eq!(conn.full_verifications(), 1);
+
+    // A different chain presented through the same memo is never served
+    // the memoized identity (defensive: the key is the exact chain bytes).
+    let bob = ca
+        .sign_leaf(&LeafCertSpec::client("bob", Vec::new()), &clock)
+        .expect("bob");
+    let id = authn
+        .authenticate_der_cached(&conn, &bob.cert_der, &[], &clock, stamp)
+        .expect("bob");
+    assert_eq!(id.username, "bob");
+    assert_eq!(conn.full_verifications(), 2);
+}
+
+/// The memo is bounded by the verified path's validity: an expired leaf
+/// stops authenticating as soon as the clock passes `notAfter`, even with a
+/// warm cache, and the failure clears the slot.
+#[test]
+fn x509_conn_cache_expired_leaf_fails_despite_warm_cache() {
+    let clock = FixedClock::new(BASE_TIME);
+    let ca = short_ca(&clock);
+    let leaf = ca
+        .sign_leaf(
+            &LeafCertSpec::client("alice", Vec::new())
+                .with_validity_secs(60)
+                .with_not_before_skew_secs(0),
+            &clock,
+        )
+        .expect("leaf");
+    let authn = X509Authenticator::new(bundle_of(&ca));
+    let conn = rk_authn::X509ConnCache::new();
+    authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .expect("warm");
+
+    // Exactly at notAfter the certificate is still valid (inclusive bound).
+    clock.set(leaf.not_after_unix);
+    authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .expect("still valid at notAfter");
+    assert_eq!(conn.full_verifications(), 1);
+
+    clock.set(leaf.not_after_unix + 1);
+    for n in 2..4 {
+        let err = authn
+            .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+            .unwrap_err();
+        assert_eq!(err.kind(), AuthErrorKind::ExpiredToken, "{err}");
+        assert_eq!(conn.full_verifications(), n, "expired => full re-verify");
+        assert!(!conn.is_warm(), "failures are never memoized");
+    }
+
+    // Rewinding before notBefore is never served from a memo either.
+    let conn = rk_authn::X509ConnCache::new();
+    clock.set(BASE_TIME);
+    authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .expect("warm again");
+    clock.set(leaf.not_before_unix - 1);
+    assert!(
+        authn
+            .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+            .is_err()
+    );
+    assert_eq!(conn.full_verifications(), 2);
+}
+
+/// `reload_ca_bundle` invalidates every warm memo: dropping the issuing CA
+/// fails the next request; restoring it (a new bundle snapshot) verifies
+/// afresh instead of trusting the old memo.
+#[test]
+fn x509_conn_cache_invalidated_by_ca_bundle_reload() {
+    let clock = FixedClock::new(BASE_TIME);
+    let ca = short_ca(&clock);
+    let other_ca = short_ca(&clock);
+    let leaf = ca
+        .sign_leaf(&LeafCertSpec::client("alice", Vec::new()), &clock)
+        .expect("leaf");
+    let authn = X509Authenticator::new(bundle_of(&ca));
+    let conn = rk_authn::X509ConnCache::new();
+    authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .expect("warm");
+    assert_eq!(conn.full_verifications(), 1);
+
+    authn.reload_ca_bundle(bundle_of(&other_ca));
+    let err = authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .unwrap_err();
+    assert_eq!(err.kind(), AuthErrorKind::InvalidCertificate, "{err}");
+    assert_eq!(conn.full_verifications(), 2);
+    assert!(!conn.is_warm());
+
+    // Same trust, new snapshot: re-verified (pointer identity, not content).
+    authn.reload_ca_bundle(bundle_of(&ca));
+    authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .expect("restored");
+    assert_eq!(conn.full_verifications(), 3);
+    authn.reload_ca_bundle(bundle_of(&ca));
+    authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .expect("re-verified against the new snapshot");
+    assert_eq!(conn.full_verifications(), 4);
+}
+
+/// Failures are never memoized (an untrusted leaf re-verifies and fails on
+/// every request), and a bundle carrying an out-of-window CA still memoizes
+/// successes from the in-window issuer.
+#[test]
+fn x509_conn_cache_never_memoizes_failures_and_handles_mixed_window_bundles() {
+    let clock = FixedClock::new(BASE_TIME);
+    let ca = short_ca(&clock);
+    let rogue = short_ca(&clock);
+    let rogue_leaf = rogue
+        .sign_leaf(&LeafCertSpec::client("mallory", Vec::new()), &clock)
+        .expect("rogue leaf");
+    let authn = X509Authenticator::new(bundle_of(&ca));
+    let conn = rk_authn::X509ConnCache::new();
+    for n in 1..4 {
+        assert!(
+            authn
+                .authenticate_der_cached(&conn, &rogue_leaf.cert_der, &[], &clock, |id| id)
+                .is_err()
+        );
+        assert_eq!(conn.full_verifications(), n);
+        assert!(!conn.is_warm());
+    }
+
+    let expired_ca = ClusterCa::generate(
+        &CaBootstrapConfig {
+            validity_secs: 60,
+            not_before_skew_secs: 0,
+            ..CaBootstrapConfig::default()
+        },
+        &FixedClock::new(BASE_TIME - 3600),
+    )
+    .expect("expired CA");
+    let leaf = ca
+        .sign_leaf(&LeafCertSpec::client("alice", Vec::new()), &clock)
+        .expect("leaf");
+    let mixed = X509Authenticator::new(
+        CaBundle::from_der_certs(&[expired_ca.cert_der(), ca.cert_der()]).expect("bundle"),
+    );
+    let fresh = mixed
+        .authenticate_der(&leaf.cert_der, &[], &clock)
+        .expect("fresh");
+    let conn = rk_authn::X509ConnCache::new();
+    for _ in 0..3 {
+        let id = mixed
+            .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+            .expect("mixed bundle");
+        assert_eq!(id, fresh);
+    }
+    assert_eq!(conn.full_verifications(), 1);
+}
+
+/// root -> intermediate -> leaf chains memoize too, keyed on the exact
+/// presented chain (dropping the intermediate is a miss and fails).
+#[test]
+fn x509_conn_cache_intermediate_chain_keyed_on_presented_chain() {
+    let clock = FixedClock::new(BASE_TIME);
+    let root = short_ca(&clock);
+    let inter = root
+        .sign_intermediate_ca(
+            &CaBootstrapConfig {
+                common_name: "rustkube-intermediate".to_owned(),
+                organization: None,
+                ..CaBootstrapConfig::default()
+            },
+            &clock,
+        )
+        .expect("intermediate");
+    let leaf = inter
+        .sign_leaf(&LeafCertSpec::client("chained", Vec::new()), &clock)
+        .expect("leaf");
+    let authn = X509Authenticator::new(bundle_of(&root));
+    let conn = rk_authn::X509ConnCache::new();
+    let chain: [&[u8]; 1] = [inter.cert_der()];
+    for _ in 0..3 {
+        let id = authn
+            .authenticate_der_cached(&conn, &leaf.cert_der, &chain, &clock, |id| id)
+            .expect("chained");
+        assert_eq!(id.username, "chained");
+    }
+    assert_eq!(conn.full_verifications(), 1);
+    assert!(
+        authn
+            .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+            .is_err()
+    );
+    assert_eq!(conn.full_verifications(), 2);
+}

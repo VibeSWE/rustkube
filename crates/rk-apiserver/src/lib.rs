@@ -95,7 +95,7 @@ pub use aggregation::{
 };
 pub use auth::{
     AlwaysAllow, AnonymousAuthenticator, Authenticator, Authorizer, AuthzAttributes,
-    BoundObjectSource, BoundObjects, ChainAuthenticator, Credentials, Decision,
+    BoundObjectSource, BoundObjects, ChainAuthenticator, ConnPeer, Credentials, Decision,
     IMPERSONATION_CACHE_TTL, ImpersonationAudit, ImpersonationOutcome, ImpersonationRequest,
     ImpersonationTarget, RESERVED_CLIENT_CERT_EXTRAS, scope_impersonation_audit,
 };

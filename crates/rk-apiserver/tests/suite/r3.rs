@@ -538,6 +538,7 @@ fn client_cert_wins_over_extraneous_bearer_with_failing_bound_lookup() {
     let id = block_on(authn.authenticate(&Credentials {
         client_cert_chain: &certs,
         authorization: Some(&bearer),
+        x509_cache: None,
     }))
     .unwrap();
     assert_eq!(id.username, "alice");
@@ -547,6 +548,7 @@ fn client_cert_wins_over_extraneous_bearer_with_failing_bound_lookup() {
     let e = block_on(authn.authenticate(&Credentials {
         client_cert_chain: &[],
         authorization: Some(&bearer),
+        x509_cache: None,
     }))
     .unwrap_err();
     assert_eq!(e.code(), 500);

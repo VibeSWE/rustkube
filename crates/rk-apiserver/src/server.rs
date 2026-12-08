@@ -66,7 +66,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::auth::{AnonymousAuthenticator, Authenticator, Credentials, ImpersonationRequest};
+use crate::auth::{
+    AnonymousAuthenticator, Authenticator, ConnPeer, Credentials, ImpersonationRequest,
+};
 use crate::compaction::{CompactionConfig, CompactionHooks, CompactionStats, run_compaction_loop};
 use crate::error::ApiError;
 use crate::node_proxy::{NodeProxy, ProxyRoute};
@@ -642,7 +644,7 @@ async fn serve_conn<S, I>(
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut stop = shared.stop.clone();
-    let certs: Arc<[Vec<u8>]> = certs.into();
+    let peer = Arc::new(ConnPeer::new(certs));
     let mut builder = AutoBuilder::new(TokioExecutor::new());
     builder.http1().timer(TokioTimer::new());
     builder
@@ -653,9 +655,9 @@ async fn serve_conn<S, I>(
         .keep_alive_timeout(Duration::from_secs(20));
     let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
         let shared = Arc::clone(&shared);
-        let certs = Arc::clone(&certs);
+        let peer = Arc::clone(&peer);
         req.extensions_mut().insert(peer_addr);
-        async move { Ok::<_, Infallible>(Box::pin(handle(shared, certs, req)).await) }
+        async move { Ok::<_, Infallible>(Box::pin(handle(shared, peer, req)).await) }
     });
     let conn = builder.serve_connection_with_upgrades(io, svc);
     tokio::pin!(conn);
@@ -905,7 +907,7 @@ struct RequestMeta<'a> {
 
 async fn handle<S>(
     shared: Arc<Shared<S>>,
-    certs: Arc<[Vec<u8>]>,
+    peer: Arc<ConnPeer>,
     req: Request<Incoming>,
 ) -> Response<ResBody>
 where
@@ -968,7 +970,7 @@ where
         if_none_match: &if_none_match,
         accept_encoding: &accept_encoding,
     };
-    let (mut resp, dry_run) = handle_request(&shared, &certs, req, &meta).await;
+    let (mut resp, dry_run) = handle_request(&shared, &peer, req, &meta).await;
     if is_head_verb {
         resp = strip_head_body(resp, head);
     }
@@ -1039,7 +1041,7 @@ pub fn extract_authorization_header(headers: &http::HeaderMap) -> Option<String>
 #[allow(clippy::too_many_lines)]
 async fn handle_request<S>(
     shared: &Arc<Shared<S>>,
-    certs: &[Vec<u8>],
+    peer: &ConnPeer,
     req: Request<Incoming>,
     meta: &RequestMeta<'_>,
 ) -> (Response<ResBody>, bool)
@@ -1048,7 +1050,7 @@ where
     S::Watch: 'static,
 {
     let authorization = extract_authorization_header(req.headers());
-    let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
+    let chain: Vec<&[u8]> = peer.certs().iter().map(Vec::as_slice).collect();
     let (imp, imp_err) = match ImpersonationRequest::from_http_headers(req.headers()) {
         Ok(i) => (i, None),
         Err(e) => (ImpersonationRequest::default(), Some(e)),
@@ -1056,6 +1058,7 @@ where
     let creds = Credentials {
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
+        x509_cache: Some(peer.x509_cache()),
     };
     let identity = match shared.authn.authenticate(&creds).await {
         Ok(caller) => {

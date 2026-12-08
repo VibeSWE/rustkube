@@ -2731,6 +2731,7 @@ pub(crate) mod tests {
         let creds = crate::auth::Credentials {
             client_cert_chain: &[],
             authorization: Some(&bearer),
+            x509_cache: None,
         };
         assert!(
             crate::auth::Authenticator::authenticate(chain_authn.as_ref(), &creds)

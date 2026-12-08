@@ -176,6 +176,7 @@ fn authn(a: &ChainAuthenticator, token: &str) -> Result<Identity, ApiError> {
     let creds = Credentials {
         client_cert_chain: &[],
         authorization: Some(&hdr),
+        x509_cache: None,
     };
     block_on(a.authenticate(&creds))
 }
