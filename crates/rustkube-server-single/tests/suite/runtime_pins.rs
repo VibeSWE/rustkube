@@ -304,6 +304,8 @@ impl R4Server {
                 "--spawn-runtime",
                 "--ephemeral",
                 "--no-metrics",
+                // Host checks are not what this test is about.
+                "--no-preflight",
                 "--proxy-mode",
                 "hybrid",
                 "--node-name",
