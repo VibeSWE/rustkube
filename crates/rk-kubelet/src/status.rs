@@ -1841,7 +1841,7 @@ mod tests {
         }
     }
 
-    use rk_api_meta::schema::{Message, Value as _};
+    use rk_api_meta::schema::Message;
 
     /// JSON names of `M`'s generated fields in `FIELDS` (visitor index) order.
     fn generated_field_names<M: Message>() -> Vec<&'static str> {
