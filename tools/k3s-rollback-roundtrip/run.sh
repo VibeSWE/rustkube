@@ -24,6 +24,11 @@ RK_SERVER_BIN="${RK_SERVER_BIN:-$(pwd)/target/release/rustkube-server-single}"
 K3S_BIN="${K3S_BIN:-$(command -v k3s || true)}"
 K3S_SECRETS_MODE="${K3S_SECRETS_MODE:-all}"
 
+die() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
 for bin in "$RK_BIN" "$RK_SERVER_BIN" "$K3S_BIN"; do
   if [[ -z "$bin" || ! -x "$bin" ]]; then
     echo "missing executable binary: ${bin:-<unset>} (set RK_BIN, RK_SERVER_BIN, K3S_BIN)" >&2
@@ -157,11 +162,13 @@ run_mode() {
   kctl_k3s create configmap pre-cutover-cm --from-literal=origin=k3s
   local PRE_UID
   PRE_UID="$(kctl_k3s get cm pre-cutover-cm -o jsonpath='{.metadata.uid}')"
-  # K3s v1.37.3 ships ClusterRoleBinding/system:controller:storage-version-migrator-controller
-  # bound to a ServiceAccount rather than User, which triggers RustKube's V13 RBAC migration
-  # conflict on imported v1.37 snapshots. Delete before snapshot; K3s reconciles it on rollback.
-  kctl_k3s delete clusterrolebinding system:controller:storage-version-migrator-controller --ignore-not-found >/dev/null
-  kctl_k3s delete clusterrole system:controller:storage-version-migrator-controller --ignore-not-found >/dev/null
+  # The snapshot carries K3s's stock controller RBAC unmodified: each
+  # system:controller:* binding names the kube-system ServiceAccount (F-030).
+  local NC_SUBJ
+  NC_SUBJ="$(kctl_k3s get clusterrolebinding system:controller:node-controller \
+    -o jsonpath='{.subjects[0].kind}/{.subjects[0].namespace}/{.subjects[0].name}')"
+  [[ "$NC_SUBJ" == "ServiceAccount/kube-system/node-controller" ]] ||
+    die "unexpected K3s stock node-controller binding subject: $NC_SUBJ"
 
   echo "[2/8] ($mode) Saving pre-cutover K3s etcd snapshot..."
   "$K3S_BIN" etcd-snapshot save \
@@ -207,6 +214,27 @@ run_mode() {
   openssl pkey -in "$RK_DATA/pki/sa.key" -pubout >>"$WORK/sa-keys.pem"
 
   kctl_rk() { "$K3S_BIN" kubectl --kubeconfig "$RK_KUBECONFIG" "$@"; }
+
+  # F-030: the imported stock bindings authorize every in-process controller,
+  # which acts as upstream's kube-system ServiceAccount; others stay denied.
+  local sa verb_args
+  while IFS='|' read -r sa verb_args; do
+    # shellcheck disable=SC2086 # verb_args is a fixed word list
+    kctl_rk auth can-i $verb_args --as="system:serviceaccount:kube-system:$sa" >/dev/null ||
+      die "($mode) imported RBAC does not authorize $sa: can-i $verb_args"
+  done <<'EOF_CAN_I'
+node-controller|patch nodes --subresource=status
+service-account-controller|create serviceaccounts -n default
+resource-claim-controller|update pods --subresource=finalizers -n default
+generic-garbage-collector|delete configmaps -n default
+namespace-controller|update namespaces --subresource=finalize
+device-taint-eviction-controller|delete pods -n default
+storage-version-migrator-controller|patch deployments.apps -n default
+EOF_CAN_I
+  if kctl_rk auth can-i delete pods -n default --as=system:serviceaccount:kube-system:default >/dev/null; then
+    die "($mode) kube-system/default must not be authorized to delete pods"
+  fi
+  echo "    ($mode) all 7 controller ServiceAccounts authorized on the imported store"
 
   echo "[5/8] ($mode) Creating post-cutover writes on RustKube..."
   kctl_rk create configmap rk-post-cm --from-literal=written=on-rustkube
