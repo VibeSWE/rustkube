@@ -15,6 +15,8 @@
 //! rustkube migrate import-snapshot <SOURCE> --data-dir DIR [--format F] [--dry-run] [--force] [-o json]
 //! rustkube server --single-node [OPTIONS]     (also: rustkube --single-node [OPTIONS])
 //! rustkube agent --server URL --ca-cert PEM --bootstrap-token ID.SECRET --node-name NAME [OPTIONS]
+//! rustkube token create [--ttl DURATION] [--description TEXT] [--kubeconfig PATH] [-o json]
+//! rustkube token list [-o json] | rustkube token delete <ID>
 //! rustkube scheduler --kubeconfig PATH [--scheduler-name rustkube] [--shadow-default-scheduler] [OPTIONS]
 //! rustkube controller-manager --shadow-read-only --kubeconfig FILE [OPTIONS]
 //! ```
@@ -37,6 +39,10 @@
 //! `agent` joins this host as a remote worker node (see [`agent`]): kubelet TLS
 //! bootstrap through a `certificates.k8s.io/v1` CSR, an mTLS kubelet, and live
 //! client-certificate rotation.
+//!
+//! `token create|list|delete` manages the bootstrap tokens worker nodes
+//! join with; `create` prints the whole `rustkube agent --join …` command
+//! (see [`token`]).
 //!
 //! `migrate import-snapshot` imports an etcd v3 snapshot, a K3s / kine SQLite
 //! `state.db` or a JSON bundle into a fresh `rustkube-server-single` data dir (see
@@ -84,6 +90,7 @@ pub mod scheduler;
 pub mod server;
 pub mod shadow;
 pub mod snapshot;
+pub mod token;
 
 /// Exit code of a usage error.
 pub const EXIT_USAGE: u8 = 2;
@@ -103,6 +110,7 @@ commands:
                                             --spawn-runtime this binary is the node runtime too
   ha-pki --out DIR [--voters 1,2,3]         mint shared cluster PKI + Raft peer mTLS identities
   agent [OPTIONS]                           join a control plane as a worker node
+  token create|list|delete                  bootstrap tokens; `create` prints the join command
   scheduler [OPTIONS]                       secondary scheduler + read-only shadow mode
   controller-manager --shadow-read-only …   read-only controller shadow diff against a live cluster
 
@@ -156,6 +164,7 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             ),
         },
         Some((cmd, rest)) if cmd == "agent" => agent::run(rest, out, err),
+        Some((cmd, rest)) if cmd == "token" => token::run(rest, out, err),
         Some((cmd, rest)) if cmd == "migrate" => migrate::run(rest, out, err),
         Some((cmd, rest)) if cmd == "scheduler" => scheduler::run(rest, out, err),
         Some((cmd, rest)) if cmd == "controller-manager" => shadow::run(rest, out, err),
