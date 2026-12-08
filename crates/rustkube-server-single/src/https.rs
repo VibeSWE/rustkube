@@ -1017,14 +1017,16 @@ where
                     reason,
                 };
             }
-            // HA voter: a mutation or a connect / upgrade subresource is authorized
-            // (impersonation included) only against an RBAC snapshot at least as new
-            // as a linearizable read, and only once this voter installed its
-            // persisted admission configuration (`RbacFreshness`).
+            // HA voter: every RBAC-authorized request — protected reads and new
+            // watches included (F-042) — is authorized (impersonation included) only
+            // against an RBAC snapshot at least as new as a linearizable read; a
+            // mutation or a connect / upgrade subresource also waits until this voter
+            // installed its persisted admission configuration (`RbacFreshness`).
             if let Some(fresh) = &shared.rbac_fresh {
                 let gated = match policy_gate(method, path, req.headers(), &caller, !imp.is_empty())
                 {
                     PolicyGate::Open => Ok(()),
+                    PolicyGate::ReadFresh => Box::pin(fresh.ensure_rbac_fresh()).await,
                     PolicyGate::AdmissionOnly => fresh.admission_ready(),
                     // Before admission is installed only a break-glass delete of an
                     // entry that really fails to decode is served (checked once the
@@ -1170,8 +1172,15 @@ fn needs_fresh_policy(method: Method, path: &str, headers: &http::HeaderMap) -> 
 /// Which part of an HA voter's [`RbacFreshness`] gate a request must pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PolicyGate {
-    /// Not gated (reads).
+    /// Not gated: a non-impersonating `system:masters` read (authorized without
+    /// RBAC) or a `/healthz` / `/livez` / `/readyz` probe ([`is_health_probe_path`]).
     Open,
+    /// Every other read — `GET` / `LIST`, a new `WATCH`, `HEAD`, `OPTIONS`,
+    /// impersonated or not: the linearizable RBAC freshness barrier only (F-042: a
+    /// voter whose local RBAC publisher lags must never authorize a read with a
+    /// grant whose revocation a quorum already acknowledged). No admission gate
+    /// (reads are never admitted).
+    ReadFresh,
     /// A non-impersonating `system:masters` `DELETE` of a NAMED RBAC object: served
     /// like [`Self::AdmissionOnly`] once admission is installed; before that ONLY as
     /// an explicit break-glass repair of an entry that fails to decode
@@ -1190,7 +1199,8 @@ enum PolicyGate {
 /// nobody — whose `DELETE` of a named RBAC object may be the documented corrupt-RBAC
 /// repair (which must stay possible while bringup waits, [`PolicyGate::Repair`]),
 /// and whose other mutations / connect requests (collection deletes included) wait
-/// only for the admission configuration.
+/// only for the admission configuration. Every other request is a read: open for
+/// that unimpersonated master and for health probes, else [`PolicyGate::ReadFresh`].
 fn policy_gate(
     method: Method,
     path: &str,
@@ -1199,7 +1209,11 @@ fn policy_gate(
     impersonating: bool,
 ) -> PolicyGate {
     if !needs_fresh_policy(method, path, headers) {
-        PolicyGate::Open
+        if unimpersonated_master(caller, impersonating) || is_health_probe_path(path) {
+            PolicyGate::Open
+        } else {
+            PolicyGate::ReadFresh
+        }
     } else if !unimpersonated_master(caller, impersonating) {
         PolicyGate::Full
     } else if method == Method::Delete && RbacRepairTarget::parse(path).is_some() {
@@ -1207,6 +1221,18 @@ fn policy_gate(
     } else {
         PolicyGate::AdmissionOnly
     }
+}
+
+/// `/healthz`, `/livez`, `/readyz` or a check below one (`/readyz/etcd`): served
+/// without the HA read barrier so a partitioned voter still answers its probes
+/// (they disclose health only). Dot segments and percent escapes never qualify.
+fn is_health_probe_path(path: &str) -> bool {
+    !path.contains("/.")
+        && !path.contains('%')
+        && ["/healthz", "/livez", "/readyz"].iter().any(|p| {
+            path.strip_prefix(p)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
 }
 
 /// Why a master request is refused before admission is installed when it is not a
@@ -2095,6 +2121,54 @@ mod tests {
         }
     }
 
+    /// F-042: every read but an unimpersonated master's and a health probe's — a new
+    /// watch is a `GET` of the collection — passes the HA RBAC freshness barrier.
+    #[test]
+    fn reads_pass_the_rbac_freshness_barrier() {
+        let none = http::HeaderMap::new();
+        let crb = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/broken";
+        let cms = "/api/v1/namespaces/d/configmaps";
+        let master = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
+        let user = Identity::new("alice").with_group("system:authenticated");
+        let gate = |m, p, who: &Identity, imp| policy_gate(m, p, &none, who, imp);
+        // A master impersonating someone is gated too.
+        for m in [Method::Get, Method::Head, Method::Options] {
+            for p in [crb, cms, "/api", "/apis", "/version", "/openapi/v2"] {
+                assert_eq!(gate(m, p, &user, false), PolicyGate::ReadFresh, "{m:?} {p}");
+                assert_eq!(
+                    gate(m, p, &master, true),
+                    PolicyGate::ReadFresh,
+                    "{m:?} {p}"
+                );
+            }
+        }
+        // Health probes stay open for everyone; look-alikes do not.
+        for p in [
+            "/healthz",
+            "/livez",
+            "/readyz",
+            "/readyz/etcd",
+            "/livez/ping",
+        ] {
+            assert_eq!(gate(Method::Get, p, &user, false), PolicyGate::Open, "{p}");
+            assert_eq!(gate(Method::Get, p, &user, true), PolicyGate::Open, "{p}");
+        }
+        for p in [
+            "/readyzz",
+            "/healthzapi",
+            "/readyz/../api/v1/namespaces/d/configmaps",
+            "/livez/./x",
+            "/healthz%2F..%2Fapi",
+            "/api/v1/namespaces/d/configmaps/readyz",
+        ] {
+            assert_eq!(
+                gate(Method::Get, p, &user, false),
+                PolicyGate::ReadFresh,
+                "{p}"
+            );
+        }
+    }
+
     /// The HA policy gate: a non-impersonating `system:masters` caller's RBAC repair
     /// `DELETE` is open during bringup, its other writes / connect requests wait for
     /// the admission configuration, and every other caller (or a master
@@ -2145,7 +2219,6 @@ mod tests {
         assert_eq!(gate(Method::Delete, crb, &master, true), PolicyGate::Full);
         assert_eq!(gate(Method::Delete, crb, &user, false), PolicyGate::Full);
         assert_eq!(gate(Method::Post, cms, &user, false), PolicyGate::Full);
-        assert_eq!(gate(Method::Get, crb, &user, false), PolicyGate::Open);
         assert_eq!(gate(Method::Get, cms, &master, false), PolicyGate::Open);
 
         // Only NAMED RBAC objects are repair targets.
@@ -3505,6 +3578,69 @@ mod tests {
             "healthy RBAC object must be preserved"
         );
         assert!(!admission_installed.load(Ordering::Acquire));
+
+        // F-042: with no quorum the RBAC snapshot cannot be proven current, so every
+        // RBAC-authorized read — GET, LIST, a new WATCH, a master impersonating bob —
+        // fails closed with a retryable `503` (never the local snapshot's answer),
+        // even once admission is installed; a master's own read and a health probe
+        // never wait for the barrier.
+        admission_installed.store(true, Ordering::Release);
+        let cms = "/api/v1/namespaces/default/configmaps";
+        for (what, target, hdrs) in [
+            (
+                "GET",
+                "/api/v1/namespaces/default/configmaps/x",
+                &[("authorization", "Bearer bob-token")][..],
+            ),
+            ("LIST", cms, &[("authorization", "Bearer bob-token")][..]),
+            (
+                "WATCH",
+                "/api/v1/namespaces/default/configmaps?watch=true",
+                &[("authorization", "Bearer bob-token")][..],
+            ),
+            (
+                "impersonated GET",
+                "/api/v1/namespaces/default/configmaps/x",
+                &[
+                    ("authorization", "Bearer admin"),
+                    ("impersonate-user", "bob"),
+                ][..],
+            ),
+        ] {
+            let (code, rh, body) = send_h2(addr, "GET", target, hdrs, b"").await;
+            assert_eq!(code, 503, "{what}: {body}");
+            assert!(body.contains("RBAC freshness barrier"), "{what}: {body}");
+            assert_eq!(
+                rh.get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{what}"
+            );
+        }
+        let (code, _, body) = send_h2(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/configmaps/x",
+            &[("authorization", "Bearer admin")],
+            b"",
+        )
+        .await;
+        assert!(
+            code != 503 && !body.contains("RBAC freshness barrier"),
+            "unimpersonated master read is not gated: {code} {body}"
+        );
+        let (code, _, body) = send_h2(
+            addr,
+            "GET",
+            "/livez",
+            &[("authorization", "Bearer bob-token")],
+            b"",
+        )
+        .await;
+        assert!(
+            !body.contains("RBAC freshness barrier"),
+            "health probe is not gated: {code} {body}"
+        );
 
         stop_tx.send_replace(Some(Instant::now()));
         let _ignored = shutdown_tx.send(());

@@ -95,6 +95,21 @@ async fn https_call(
     bearer: Option<&str>,
     body: Option<&[u8]>,
 ) -> Result<(u16, hyper::HeaderMap, String), String> {
+    https_call_with(addr, method, path, ca_pem, client_cert, bearer, body, &[]).await
+}
+
+/// [`https_call`] with `extra` request headers.
+#[allow(clippy::too_many_arguments)]
+async fn https_call_with(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    ca_pem: &str,
+    client_cert: Option<(&str, &str)>,
+    bearer: Option<&str>,
+    body: Option<&[u8]>,
+    extra: &[(&str, &str)],
+) -> Result<(u16, hyper::HeaderMap, String), String> {
     let connector = build_tls_connector(ca_pem, client_cert)?;
     let tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
         .await
@@ -122,6 +137,9 @@ async fn https_call(
     }
     if let Some(tok) = bearer {
         req_b = req_b.header("authorization", format!("Bearer {tok}"));
+    }
+    for (k, v) in extra {
+        req_b = req_b.header(*k, *v);
     }
     let req = req_b.body(Full::new(payload)).map_err(|e| e.to_string())?;
     let resp = tokio::time::timeout(Duration::from_secs(10), sender.send_request(req))
@@ -2405,4 +2423,189 @@ async fn raft_election_ticks_flag_reaches_the_election_timeout() {
             );
         }
     }
+}
+
+/// F-042 (rc1 security, P0) on the real binary: voter 3 runs with a deliberately
+/// lagging RBAC policy publisher (`--fault-rbac-publish-delay-ms`: its RBAC syncer
+/// publishes every snapshot after its first 4 s late). A read grant on a harmless
+/// ConfigMap is honored at once through every voter — GET, LIST, a new WATCH and a
+/// `system:masters` caller impersonating the ServiceAccount (positive control) —
+/// and once its revocation is acknowledged (quorum-committed) every later such
+/// read through ANY voter, the lagging one first, is denied (`403`) or refused
+/// retryably (`429` / `503`), never `200`. Two rounds: revoked through voter 1,
+/// then forwarded through the lagging voter itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn ha_lagging_rbac_publisher_never_authorizes_reads_after_quorum_revocation() {
+    const LAGGING: u64 = 3;
+    const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    const CM: &str = "/api/v1/namespaces/default/configmaps/f042-harmless";
+    const RBS: &str = "/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings";
+    let mut cluster = HaCluster::prepare(|_root, key| vec!["--kms-key-file".into(), key.into()]);
+    for id in [1u64, 2] {
+        let child = cluster.spawn_voter(id);
+        cluster.procs.insert(id, child);
+    }
+    let kms = cluster.kms_args.clone();
+    let child = cluster.spawn_voter_logged(
+        LAGGING,
+        &kms,
+        &["--fault-rbac-publish-delay-ms", "4000"],
+        "lagging",
+    );
+    cluster.procs.insert(LAGGING, child);
+    let (kc, _leader) = Box::pin(ready_cluster(&cluster)).await;
+    let ca = kc.ca_cert_pem.as_str();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let addr = |id: u64| cluster.api_addrs[&id];
+
+    let created = [
+        (
+            CMS,
+            json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": { "name": "f042-harmless", "namespace": "default" },
+                "data": { "k": "v" }
+            }),
+        ),
+        (
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
+            json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+                "metadata": { "name": "f042-reader", "namespace": "default" },
+                "rules": [{ "apiGroups": [""], "resources": ["configmaps"],
+                            "verbs": ["get", "list", "watch"] }]
+            }),
+        ),
+    ];
+    for (path, obj) in created {
+        let bytes = serde_json::to_vec(&obj).unwrap();
+        let (code, _, body) = https_call(addr(1), "POST", path, ca, admin, None, Some(&bytes))
+            .await
+            .unwrap();
+        assert_eq!(code, 201, "create {path}: {body}");
+    }
+    let tr = serde_json::to_vec(&json!({
+        "apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
+        "spec": { "expirationSeconds": 600 }
+    }))
+    .unwrap();
+    let (code, _, body) = https_call(
+        addr(1),
+        "POST",
+        "/api/v1/namespaces/default/serviceaccounts/default/token",
+        ca,
+        admin,
+        None,
+        Some(&tr),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "TokenRequest: {body}");
+    let token = serde_json::from_str::<Value>(&body).unwrap()["status"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let watch = format!("{CMS}?watch=true&timeoutSeconds=1");
+    // `(what, path, impersonated)`: the SA's own token, or the admin impersonating it.
+    let reads = [
+        ("GET", CM, false),
+        ("LIST", CMS, false),
+        ("WATCH", watch.as_str(), false),
+        ("impersonated GET", CM, true),
+        ("impersonated WATCH", watch.as_str(), true),
+    ];
+
+    for (round, revoke_at) in [(0usize, 1u64), (1, LAGGING)] {
+        let name = format!("f042-reader-{round}");
+        let rb = serde_json::to_vec(&json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+            "metadata": { "name": name, "namespace": "default" },
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role",
+                         "name": "f042-reader" },
+            "subjects": [{ "kind": "ServiceAccount", "name": "default",
+                           "namespace": "default" }]
+        }))
+        .unwrap();
+        let (code, _, body) = https_call(addr(1), "POST", RBS, ca, admin, None, Some(&rb))
+            .await
+            .unwrap();
+        assert_eq!(code, 201, "round {round}: grant: {body}");
+        // Positive control: the committed grant is honored at once everywhere —
+        // through the lagging voter too (its read barrier, not its syncer, made
+        // the policy current).
+        for id in [LAGGING, 1, 2] {
+            for &(what, path, imp) in &reads {
+                let (code, _, body) = read_as(addr(id), ca, admin, &token, path, imp).await;
+                assert_eq!(
+                    code, 200,
+                    "round {round}: granted {what} via voter {id}: {body}"
+                );
+            }
+        }
+        // Revoke; `200` = acknowledged by a quorum.
+        let (code, _, body) = https_call(
+            addr(revoke_at),
+            "DELETE",
+            &format!("{RBS}/{name}"),
+            ca,
+            admin,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            code, 200,
+            "round {round}: revoke via voter {revoke_at}: {body}"
+        );
+        // Every new read after the acknowledgement, through every voter (the
+        // lagging one first, still inside its 4 s publish delay): never `200`.
+        let until = Instant::now() + Duration::from_millis(2500);
+        let mut checked = 0usize;
+        while checked == 0 || Instant::now() < until {
+            for id in [LAGGING, 1, 2] {
+                for &(what, path, imp) in &reads {
+                    let (code, hdrs, body) = read_as(addr(id), ca, admin, &token, path, imp).await;
+                    let retryable =
+                        matches!(code, 429 | 503) && hdrs.contains_key(http::header::RETRY_AFTER);
+                    assert!(
+                        code == 403 || retryable,
+                        "round {round}: revoked {what} via voter {id} answered {code}: {body}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    // The fault hook really held voter 3's RBAC syncer back during the test.
+    let log = format!(
+        "{}{}",
+        cluster.log("lagging", "err"),
+        cluster.log("lagging", "out")
+    );
+    assert!(
+        log.contains("fault_publish_delay"),
+        "lagging voter's RBAC publisher was never delayed: {log}"
+    );
+}
+
+/// One read of [`ha_lagging_rbac_publisher_never_authorizes_reads_after_quorum_revocation`]:
+/// with the ServiceAccount's own `token`, or as the admin impersonating it.
+async fn read_as(
+    addr: SocketAddr,
+    ca: &str,
+    admin: Option<(&str, &str)>,
+    token: &str,
+    path: &str,
+    impersonated: bool,
+) -> (u16, hyper::HeaderMap, String) {
+    let res = if impersonated {
+        let imp = [("impersonate-user", "system:serviceaccount:default:default")];
+        https_call_with(addr, "GET", path, ca, admin, None, None, &imp).await
+    } else {
+        https_call(addr, "GET", path, ca, None, Some(token), None).await
+    };
+    res.unwrap()
 }

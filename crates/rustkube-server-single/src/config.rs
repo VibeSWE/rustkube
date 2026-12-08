@@ -295,6 +295,10 @@ pub struct HaClusterConfig {
     pub election_ticks: u32,
     /// Chaos hook: durable WAL writes block while this file exists.
     pub fault_wal_stall_file: Option<PathBuf>,
+    /// Chaos hook (`--fault-rbac-publish-delay-ms`): the live RBAC syncer publishes
+    /// each snapshot after its first only this long after loading it — a voter whose
+    /// policy publisher lags its own apply stream (the F-042 negative test).
+    pub fault_rbac_publish_delay: Option<Duration>,
     /// `coordination.k8s.io/v1` Lease duration for `kube-controller-manager` & `kube-scheduler`.
     pub lease_duration: Duration,
     /// Monotonic Lease renewal deadline (`< lease_duration`).
@@ -315,6 +319,7 @@ impl Default for HaClusterConfig {
             tick: Duration::from_millis(100),
             election_ticks: crate::ha_voter::DEFAULT_HA_ELECTION_TICKS,
             fault_wal_stall_file: None,
+            fault_rbac_publish_delay: None,
             lease_duration: DEFAULT_HA_LEASE_DURATION,
             renew_deadline: DEFAULT_HA_RENEW_DEADLINE,
             retry_period: DEFAULT_HA_RETRY_PERIOD,
