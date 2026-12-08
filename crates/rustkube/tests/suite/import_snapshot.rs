@@ -2381,7 +2381,7 @@ fn precheck_reports_local_path_reclaim_delete_and_classless_local_pvs() {
     let pv_lines: Vec<&str> = text_out
         .stdout
         .lines()
-        .filter(|l| l.trim_start().starts_with("PV "))
+        .filter(|l| l.trim_start().starts_with("PV ") && l.contains(" reason="))
         .collect();
     assert_eq!(
         pv_lines.len(),

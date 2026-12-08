@@ -1814,6 +1814,8 @@ async fn adopted_local_path_hostpath_and_local_pvs_never_require_volume_attachme
         "rancher.io/local-path".to_owned(),
     )]));
     pv_hp.spec.storage_class_name = "local-path".to_owned();
+    // Upstream API defaulting sets Retain on static PVs; the D-7b guard requires it.
+    pv_hp.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
     pv_hp.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
     pv_hp.spec.claim_ref = Some(Box::new(v1::ObjectReference {
         namespace: "default".to_owned(),
@@ -1842,6 +1844,8 @@ async fn adopted_local_path_hostpath_and_local_pvs_never_require_volume_attachme
         "rancher.io/local-path".to_owned(),
     )]));
     pv_loc.spec.storage_class_name = "local-path".to_owned();
+    // Upstream API defaulting sets Retain on static PVs; the D-7b guard requires it.
+    pv_loc.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
     pv_loc.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
     pv_loc.spec.claim_ref = Some(Box::new(v1::ObjectReference {
         namespace: "default".to_owned(),
