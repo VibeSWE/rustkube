@@ -308,8 +308,13 @@ where
             };
         };
 
-        state.dirty.remove(&item);
-        state.processing.insert(item.clone());
+        // Every ready-deque key is also in `dirty` (`add` and `done` push only
+        // after a `dirty` insert; `shut_down_and_discard` clears both), so the
+        // owned `dirty` copy moves into `processing` instead of a fresh clone.
+        // Set membership depends only on `Eq`/`Hash`, so dedup is unchanged;
+        // the clone fallback keeps it correct even if that invariant breaks.
+        let processing_key = state.dirty.take(&item).unwrap_or_else(|| item.clone());
+        state.processing.insert(processing_key);
         self.inner.stats.gets.fetch_add(1, Ordering::Relaxed);
         self.inner.metrics.set_depth(state.queue.len());
 

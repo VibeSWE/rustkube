@@ -425,6 +425,14 @@ proptest! {
     #[test]
     fn model_matches_upstream_dirty_processing_invariants(ops in op_strategy()) {
         let q = WorkQueue::<u8>::with_config(QueueConfig::new()).expect("queue");
+        // Same ops on heap-allocated `String` keys with metrics enabled, so the
+        // owned-key moves (dirty -> processing -> ready deque) and the
+        // `queued_at`/`started_at` paths are checked against the same model.
+        let registry = Arc::new(WorkqueueMetrics::new());
+        let sink = QueueMetricsSink::with_registry(Arc::clone(&registry), "model");
+        let qs = WorkQueue::<String>::with_config(QueueConfig::new().with_metrics(sink))
+            .expect("string queue");
+        let mut held_strings: HashMap<u8, rk_workqueue::QueueGuard<String>> = HashMap::new();
         let mut model_queue: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
         let mut model_dirty: HashSet<u8> = HashSet::new();
         let mut model_processing: HashSet<u8> = HashSet::new();
@@ -434,6 +442,7 @@ proptest! {
             match op {
                 Op::Add(k) => {
                     q.add(k);
+                    qs.add(k.to_string());
                     if !model_dirty.contains(&k) {
                         model_dirty.insert(k);
                         if !model_processing.contains(&k) {
@@ -443,7 +452,15 @@ proptest! {
                 }
                 Op::TryGet => {
                     let got = q.try_get();
+                    let got_string = qs.try_get();
                     let expected = model_queue.pop_front();
+                    prop_assert_eq!(
+                        got_string.as_ref().map(|g| g.key().clone()),
+                        expected.as_ref().map(ToString::to_string)
+                    );
+                    if let (Some(g), Some(exp)) = (got_string, expected) {
+                        held_strings.insert(exp, g);
+                    }
                     match (got, expected) {
                         (Some(guard), Some(exp)) => {
                             prop_assert_eq!(*guard, exp);
@@ -456,6 +473,9 @@ proptest! {
                     }
                 }
                 Op::Done(k) => {
+                    if let Some(guard) = held_strings.remove(&k) {
+                        guard.done();
+                    }
                     if let Some(guard) = held_guards.remove(&k) {
                         guard.done();
                         prop_assert!(model_processing.remove(&k));
@@ -468,11 +488,17 @@ proptest! {
 
             prop_assert_eq!(q.len(), model_queue.len());
             prop_assert_eq!(q.processing_len(), model_processing.len());
+            prop_assert_eq!(qs.len(), model_queue.len());
+            prop_assert_eq!(qs.processing_len(), model_processing.len());
+            prop_assert_eq!(qs.stats(), q.stats());
         }
 
         // Dropping remaining guards releases all processing keys cleanly.
         held_guards.clear();
+        held_strings.clear();
         prop_assert_eq!(q.processing_len(), 0);
+        prop_assert_eq!(qs.processing_len(), 0);
+        prop_assert_eq!(qs.stats(), q.stats());
     }
 }
 
