@@ -275,10 +275,16 @@ fn write_field(
         Shape::Map => match v.and_then(Value::as_object).filter(|m| !m.is_empty()) {
             None => out.push_str(NIL),
             Some(map) => {
-                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-                entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                // go-spew `SortKeys` order without a collect + sort:
+                // `serde_json::Map` is a `BTreeMap<String, Value>`, which
+                // iterates in ascending byte order of its keys, as long as
+                // serde_json's `preserve_order` feature is OFF in the build
+                // graph. `cargo xtask dep-lint` bans that feature workspace-
+                // wide (`Adr020SerdeJsonPreserveOrder`) and
+                // `tests::serde_json_map_iterates_in_byte_order` pins it.
+                debug_assert!(keys_ascending(map), "serde_json preserve_order is on");
                 out.push_str("map[");
-                for (i, (k, val)) in entries.into_iter().enumerate() {
+                for (i, (k, val)) in map.iter().enumerate() {
                     if i > 0 {
                         out.push(' ');
                     }
@@ -295,6 +301,14 @@ fn write_field(
             }
         },
     }
+}
+
+/// `true` when `map` iterates in strictly ascending byte order of its keys
+/// (go-spew's `SortKeys` order for `map[string]T`).
+fn keys_ascending(map: &Map<String, Value>) -> bool {
+    map.keys()
+        .zip(map.keys().skip(1))
+        .all(|(a, b)| a.as_bytes() < b.as_bytes())
 }
 
 /// A value without its type prefix (`None` = Go zero value).

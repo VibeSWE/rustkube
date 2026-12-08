@@ -46,6 +46,54 @@ fn golden() -> Vec<Value> {
         .clone()
 }
 
+/// The spew map dump iterates `serde_json::Map` directly (no sort). That
+/// needs a `BTreeMap`-backed `Map`, i.e. serde_json's `preserve_order`
+/// feature OFF in the whole build graph (cargo feature unification: one
+/// crate enabling it flips it for everyone). `cargo xtask dep-lint` bans it
+/// (`Adr020SerdeJsonPreserveOrder`); this test pins the property itself:
+/// keys inserted out of order iterate exactly as the old
+/// collect + `sort_unstable_by(as_bytes)` render ordered them.
+#[test]
+fn serde_json_map_iterates_in_byte_order() {
+    let inserted = [
+        "b",
+        "a",
+        "B",
+        "aa",
+        "\u{e9}",
+        "Z",
+        "a-b",
+        "",
+        "kubernetes.io/os",
+        "app",
+    ];
+    let mut map = serde_json::Map::new();
+    for k in inserted {
+        map.insert(k.to_owned(), Value::Null);
+    }
+    let iterated: Vec<&str> = map.keys().map(String::as_str).collect();
+    // The removed render step, kept as the reference.
+    let mut old_sorted: Vec<&str> = inserted.to_vec();
+    old_sorted.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    assert_eq!(iterated, old_sorted);
+    assert_eq!(
+        iterated,
+        [
+            "",
+            "B",
+            "Z",
+            "a",
+            "a-b",
+            "aa",
+            "app",
+            "b",
+            "kubernetes.io/os",
+            "\u{e9}"
+        ]
+    );
+    assert!(super::keys_ascending(&map));
+}
+
 /// CD4: every corpus template (nil vs empty lists/maps, pointers to zero
 /// values, quantities on both `ParseQuantity` paths and with/without the
 /// cached string, int-or-string, null timestamps, nested structs, sorted
