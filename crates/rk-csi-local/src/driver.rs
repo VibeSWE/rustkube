@@ -1005,6 +1005,36 @@ impl Inner {
         Ok(())
     }
 
+    /// F-077: the node-side half of the export-marker check. A
+    /// `provisioned` volume context names the directory its PV was created
+    /// (or, re-imported from an `exported-local-pv` marker, exported) with;
+    /// this node serves it only when its own Ready record for `id` is that
+    /// same directory. The import cannot see another node's disk, so this is
+    /// where a restored PV pinned here is verified; a missing record is
+    /// already `NOT_FOUND`.
+    fn check_provisioned_ctx_path(
+        rec: &VolumeRecord,
+        ctx: &BTreeMap<String, String>,
+    ) -> Result<(), Status> {
+        let origin = ctx.get(crate::local_path::CTX_ORIGIN).map(String::as_str);
+        let Some(path) = ctx.get(crate::local_path::CTX_PATH) else {
+            return Ok(());
+        };
+        if origin != Some("provisioned") || Path::new(path) == rec.path {
+            return Ok(());
+        }
+        Err(error::status(
+            Code::FailedPrecondition,
+            format!(
+                "volume {} is recorded on this node at {}, but its volume context names {path}; \
+                 refusing to publish a different directory than the PV was created or \
+                 exported with",
+                rec.id,
+                rec.path.display()
+            ),
+        ))
+    }
+
     /// Volume `id` from the tables, or lazily adopted from a node call's
     /// `volume_context` (`local.csi.rustkube.io/path` beneath a local-path
     /// root) for statically migrated PVs.
@@ -1087,7 +1117,10 @@ impl Inner {
         }
         if let Some(rec) = self.tables().volumes.get(id).cloned() {
             return match rec.phase {
-                Phase::Ready => Ok(rec),
+                Phase::Ready => {
+                    Self::check_provisioned_ctx_path(&rec, ctx)?;
+                    Ok(rec)
+                }
                 Phase::Creating | Phase::Deleting => Err(error::status(
                     Code::Aborted,
                     format!("volume {id} is being created or deleted"),

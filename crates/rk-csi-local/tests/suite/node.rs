@@ -986,3 +986,75 @@ fn local_path_adoption_verifies_requested_directory_against_existing_record() {
         b"from-directory-A"
     );
 }
+
+/// F-077: a re-imported exported PV is verified HERE, on the node its
+/// marker named: the node serves a `provisioned` volume context only when
+/// its own Ready record for the id is the same directory, and an id it has
+/// no record of stays `NOT_FOUND` (the import never vouches for another
+/// node's disk).
+#[test]
+fn f077_provisioned_context_must_name_the_recorded_directory() {
+    use rk_csi_local::local_path::{CTX_ORIGIN, CTX_PATH};
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    let ctx_of = |path: &str| {
+        BTreeMap::from([
+            (CTX_PATH.to_owned(), path.to_owned()),
+            (CTX_ORIGIN.to_owned(), "provisioned".to_owned()),
+        ])
+    };
+    let good = create(&d, "pvc-exp", MIB).volume.unwrap().volume_context;
+    let vol = d.volume("pvc-exp").unwrap().path;
+    assert_eq!(good.get(CTX_PATH).map(String::as_str), vol.to_str());
+    assert_eq!(
+        good.get(CTX_ORIGIN).map(String::as_str),
+        Some("provisioned")
+    );
+    let k = tmp.path().join("kubelet");
+    let staging = k.join("pvc-exp/globalmount");
+    std::fs::create_dir_all(&staging).unwrap();
+
+    // Same id, another directory (e.g. a marker whose path was rewritten,
+    // or an unrelated volume of the same name): refused, nothing staged.
+    let elsewhere = tmp.path().join("local-path/pvc-exp");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let e = d
+        .node_stage_volume(&stage_req(
+            "pvc-exp",
+            &staging,
+            &ctx_of(elsewhere.to_str().unwrap()),
+        ))
+        .unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
+    assert!(e.message().contains("volume context names"), "{e}");
+    assert!(!d.publications().contains(&staging));
+    let target = k.join("pod/pvc-exp/mount");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let e = d
+        .node_publish_volume(&publish_req(
+            "pvc-exp",
+            &staging,
+            &target,
+            &ctx_of(elsewhere.to_str().unwrap()),
+        ))
+        .unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
+
+    // No record on this node (the PV's data lives on another node, or was
+    // never here): NOT_FOUND even though the directory exists locally.
+    let e = d
+        .node_stage_volume(&stage_req(
+            "pvc-other",
+            &staging,
+            &ctx_of(elsewhere.to_str().unwrap()),
+        ))
+        .unwrap_err();
+    assert_eq!(e.code(), Code::NotFound, "{e}");
+
+    // The recorded directory (also with a trailing slash) is served.
+    d.node_stage_volume(&stage_req("pvc-exp", &staging, &good))
+        .unwrap();
+    let slash = ctx_of(&format!("{}/", vol.display()));
+    d.node_stage_volume(&stage_req("pvc-exp", &staging, &slash))
+        .unwrap();
+}
