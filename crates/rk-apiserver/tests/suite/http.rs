@@ -4489,7 +4489,7 @@ fn b4_fixfwd_1_compaction_during_filtered_refill_resumes_from_last_returned() {
             if trigger > 0 && n == trigger {
                 let target = self.compact_to.swap(0, Ordering::SeqCst);
                 if target > 0 {
-                    let _ = self.inner.compact(Revision(target)).await;
+                    let _ignored = self.inner.compact(Revision(target)).await;
                 }
             }
             self.inner.list_page_opts(prefix, opts).await

@@ -1710,7 +1710,7 @@ async fn b4_r3_exact_name_list_does_not_convert_unauthorized_objects() {
             .await
             .unwrap();
         let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
+            let _ignored = conn.await;
         });
         let raw = if body.is_null() {
             Bytes::new()
