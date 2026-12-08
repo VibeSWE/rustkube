@@ -117,6 +117,19 @@ def segment_versions(store: pathlib.Path) -> dict[str, int]:
     return out
 
 
+def sidecar_format(store: pathlib.Path) -> dict[str, Any]:
+    """The hard-state sidecar magic (`"HL"`, `"HK"` or `None`) of `<store>/checkpoints`
+    and whether the design-C mark file exists. A pre-design-C binary refuses `"HK"`, so
+    F-050 requires it never to appear before the voter's first v3 WAL segment."""
+    ck = store / "checkpoints"
+    name = f"{sh.CHECKPOINT_NAME_PREFIX}{sh.HARD_STATE_INDEX:020d}{sh.CHECKPOINT_SUFFIX}"
+    path = ck / name
+    magic = None
+    if path.is_file():
+        magic = sh.verify_hard_state_sidecar(path, path.read_bytes()).decode("ascii")
+    return {"magic": magic, "mark_file": (ck / sh.MARK_FILE_NAME).is_file()}
+
+
 def tree_digest(store: pathlib.Path) -> dict[str, str]:
     """Digest of every regular file under a voter's store (refused boots must not touch it)."""
     out: dict[str, str] = {}
@@ -385,13 +398,19 @@ class Proof:
         # p1b: back to all-N while no voter can hold a v3 segment yet.
         q.stop_clean(f1)
         vers = segment_versions(q.store(f1))
+        side = sidecar_format(q.store(f1))
+        # F-050: the first sidecar a pre-design-C N refuses (`"HK"`) never precedes the
+        # first WAL frame it refuses (a v3 segment).
+        if all(v == fi.WAL_FORMAT_VERSION for v in vers.values()):
+            check(side["magic"] != "HK" and not side["mark_file"],
+                  f"p1b: voter {f1} published a design-C sidecar before any v3 segment: {side}")
         q.start(f1, "n")
         leader = q.wait_ready(list(VOTERS), t)
         self.verify("p1b", list(VOTERS))
         if large_p1 != 201:
             check(all(v == fi.WAL_FORMAT_VERSION for v in vers.values()),
                   f"p1b: voter {f1} wrote a non-v2 segment without an acknowledged large write: {vers}")
-        self.done("p1b", leader=leader, downgraded=f1, segment_versions=vers)
+        self.done("p1b", leader=leader, downgraded=f1, segment_versions=vers, sidecar=side)
 
         # p2: two voters on N+1 and an N+1 leader with one N follower.
         for i in [i for i in VOTERS if i != leader][:1] + [leader]:

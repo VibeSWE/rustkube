@@ -308,6 +308,9 @@ impl SimNode {
         x ^= x >> 31;
         x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         cfg.node.boot_nonce = (x ^ (x >> 29)) | 1;
+        // The simulated cluster exercises design C from the first watermark on (the
+        // explicit F-050 transition); `persist`'s unit tests cover the `"HL"` default.
+        cfg.mark_slots_from_start = true;
         cfg
     }
 

@@ -552,6 +552,8 @@ mod tests {
             ..ReplayBase::default()
         };
         let (mut w, mut rec) = WalWriter::open(store, 0, ChainBreakPolicy::TruncateToPrefix, base)?;
+        // Design C under test: the explicit transition (`HaConfig::mark_slots_from_start`).
+        w.enable_mark_slots();
         w.adopt_recovered_tip(&mut rec, &mut *ck)?;
         Ok((side, w, rec))
     }
