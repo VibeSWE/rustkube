@@ -158,8 +158,37 @@ impl Serialize for Digest {
 
 impl<'de> Deserialize<'de> for Digest {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
+        // Same `deserialize_string` hint as `String::deserialize`, but the
+        // digest is parsed straight from the borrowed / scratch `&str`: no
+        // intermediate `String` per manifest, config or record digest.
+        deserializer.deserialize_string(DigestVisitor)
+    }
+}
+
+/// Parses a [`Digest`] from the deserializer's string without allocating.
+///
+/// Mirrors serde's `String` visitor (`expecting` = `"a string"`, UTF-8 bytes
+/// accepted, invalid bytes rejected as `Unexpected::Bytes`), so every type
+/// and parse error message is byte-identical to `String::deserialize` +
+/// [`Digest::parse`].
+struct DigestVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DigestVisitor {
+    type Value = Digest;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> core::result::Result<Digest, E> {
+        Digest::parse(v).map_err(E::custom)
+    }
+
+    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> core::result::Result<Digest, E> {
+        match core::str::from_utf8(v) {
+            Ok(s) => self.visit_str(s),
+            Err(_utf8) => Err(E::invalid_value(serde::de::Unexpected::Bytes(v), &self)),
+        }
     }
 }
 
