@@ -652,9 +652,7 @@ impl Rt {
             }
             Request::ContainerStatus(id) => {
                 let r = self
-                    .container_statuses(None)
-                    .into_iter()
-                    .find(|s| s.id == id)
+                    .container_status_of(&id)
                     .map(|s| Response::Status(Box::new(s)))
                     .ok_or_else(|| api_err(ErrorCode::NotFound, "no such container"));
                 self.reply_result(i, req_id, r);
@@ -940,16 +938,26 @@ impl Rt {
             .containers
             .iter()
             .filter(|(_, c)| pod.is_none() || c.spec.pod_uid.as_ref() == pod)
-            .filter_map(|(id, c)| {
-                let live = self.live(id);
-                let incomplete = c.log_incomplete
-                    || self.log_incomplete.contains(id)
-                    || live.is_some_and(crate::supervise::Live::log_incomplete);
-                let logs_drained = c.state == ContainerState::Exited
-                    && live.is_none_or(crate::supervise::Live::logs_drained);
-                container_status(c, *id, incomplete, logs_drained)
-            })
+            .filter_map(|(id, c)| self.status_of_rec(*id, c))
             .collect()
+    }
+
+    /// `ContainerStatus(id)`: the one entry of [`Self::container_statuses`] whose id
+    /// is `id`, by a single map lookup instead of building (and cloning the names
+    /// and log paths of) every container's status.
+    fn container_status_of(&self, id: &ContainerId) -> Option<ContainerStatus> {
+        let c = self.journal.state().containers.get(id)?;
+        self.status_of_rec(*id, c)
+    }
+
+    fn status_of_rec(&self, id: ContainerId, c: &ContainerRec) -> Option<ContainerStatus> {
+        let live = self.live(&id);
+        let incomplete = c.log_incomplete
+            || self.log_incomplete.contains(&id)
+            || live.is_some_and(crate::supervise::Live::log_incomplete);
+        let logs_drained = c.state == ContainerState::Exited
+            && live.is_none_or(crate::supervise::Live::logs_drained);
+        container_status(c, id, incomplete, logs_drained)
     }
 
     fn create_container(
@@ -1679,6 +1687,58 @@ mod tests {
             std::fs::read_to_string(&ledger).unwrap(),
             "rk-isolation-ledger v2\n"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// `ContainerStatus(id)` answers by one lookup exactly what the former
+    /// build-every-status-then-find path answered (present, absent, other pods).
+    #[test]
+    fn container_status_lookup_matches_list_scan() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("status-lookup");
+        let mut ids = Vec::new();
+        for (p, n) in [("p1", 3), ("p2", 2)] {
+            let pod = PodUid::new(p).unwrap();
+            rt.create_sandbox(&crate::api::SandboxSpec {
+                pod_uid: pod.clone(),
+                name: "n".into(),
+                namespace: "ns".into(),
+                hostname: "h".into(),
+                share_pid: false,
+                host_network: false,
+                host_pid: false,
+                host_ipc: false,
+                user_ns: None,
+            })
+            .unwrap();
+            for k in 0..n {
+                let id = ContainerId::new(&format!("{p}-c{k}")).unwrap();
+                rt.create_container(
+                    ContainerSpec {
+                        id: Some(id),
+                        pod_uid: Some(pod.clone()),
+                        name: format!("ctr-{k}"),
+                        argv: vec!["/bin/true".into()],
+                        ..ContainerSpec::default()
+                    },
+                    Vec::new(),
+                    api::API_VERSION,
+                )
+                .unwrap();
+                ids.push(id);
+            }
+        }
+        let missing = ContainerId::new("missing").unwrap();
+        ids.push(missing);
+        for id in &ids {
+            let scanned = rt
+                .container_statuses(None)
+                .into_iter()
+                .find(|s| s.id == *id);
+            assert_eq!(rt.container_status_of(id), scanned, "{id}");
+        }
+        assert_eq!(rt.container_status_of(&missing), None);
+        assert_eq!(rt.container_statuses(None).len(), 5);
+        drop(rt);
         drop(std::fs::remove_dir_all(&dir));
     }
 
