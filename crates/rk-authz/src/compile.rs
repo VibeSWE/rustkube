@@ -243,9 +243,26 @@ impl RbacObjectCache {
 /// under a read lock held for a single pointer copy (never across
 /// evaluation); the replaced snapshot is dropped outside the lock — the
 /// zero-new-dependency equivalent of `ArcSwap`.
+///
+/// **One revision watermark for every publisher (F-089).** A snapshot loaded
+/// from storage carries the store revision it was read at; [`Self::store_at`]
+/// checks and advances that watermark under the same write lock as the swap,
+/// so two independent publishers (the API pipeline's post-write refresh and
+/// the watch-fed RBAC syncer) can never regress the live policy to an older
+/// revision — a revoked grant can never reappear because a slower publisher
+/// finished last.
 #[derive(Debug)]
 pub struct SnapshotStore {
-    current: RwLock<(Arc<RbacSnapshot>, u64)>,
+    current: RwLock<Published>,
+}
+
+#[derive(Debug)]
+struct Published {
+    snapshot: Arc<RbacSnapshot>,
+    generation: u64,
+    /// Store revision the live snapshot is current through (`None` until a
+    /// revisioned publish).
+    revision: Option<u64>,
 }
 
 impl Default for SnapshotStore {
@@ -259,7 +276,11 @@ impl SnapshotStore {
     #[must_use]
     pub fn new(snapshot: RbacSnapshot) -> Self {
         Self {
-            current: RwLock::new((Arc::new(snapshot), 0)),
+            current: RwLock::new(Published {
+                snapshot: Arc::new(snapshot),
+                generation: 0,
+                revision: None,
+            }),
         }
     }
 
@@ -274,29 +295,129 @@ impl SnapshotStore {
     #[must_use]
     pub fn load_with_generation(&self) -> (Arc<RbacSnapshot>, u64) {
         let guard = self.current.read().unwrap_or_else(PoisonError::into_inner);
-        (Arc::clone(&guard.0), guard.1)
+        (Arc::clone(&guard.snapshot), guard.generation)
     }
 
-    /// Publishes `snapshot`, returning the new generation.
+    /// Publishes `snapshot` unconditionally (boot-time and test publication),
+    /// returning the new generation. The revision watermark is left as is, so
+    /// a later [`Self::store_at`] still orders against it.
     pub fn store(&self, snapshot: RbacSnapshot) -> u64 {
         self.store_arc(Arc::new(snapshot))
     }
 
-    /// Publishes an already shared snapshot, returning the new generation.
+    /// Publishes an already shared snapshot unconditionally, returning the new
+    /// generation (see [`Self::store`]).
     pub fn store_arc(&self, snapshot: Arc<RbacSnapshot>) -> u64 {
-        let (previous, generation) = {
-            let mut guard = self.current.write().unwrap_or_else(PoisonError::into_inner);
-            let generation = guard.1.wrapping_add(1);
-            let previous = std::mem::replace(&mut *guard, (snapshot, generation));
-            (previous, generation)
-        };
+        let mut guard = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        let generation = guard.generation.wrapping_add(1);
+        let previous = std::mem::replace(&mut guard.snapshot, snapshot);
+        guard.generation = generation;
+        drop(guard);
         drop(previous);
         generation
+    }
+
+    /// Publishes `snapshot`, loaded from storage at revision `rev`, unless a
+    /// snapshot of a strictly newer revision is already live. Returns `true`
+    /// if published, `false` if discarded as stale (the live snapshot then
+    /// already reflects every write through a revision `> rev`).
+    pub fn store_at(&self, snapshot: Arc<RbacSnapshot>, rev: u64) -> bool {
+        let mut guard = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.revision.is_some_and(|cur| rev < cur) {
+            drop(guard);
+            return false;
+        }
+        let previous = std::mem::replace(&mut guard.snapshot, snapshot);
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.revision = Some(rev);
+        drop(guard);
+        drop(previous);
+        true
+    }
+
+    /// Store revision the live snapshot is current through (`None` before the
+    /// first [`Self::store_at`]).
+    #[must_use]
+    pub fn revision(&self) -> Option<u64> {
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .revision
+    }
+
+    /// Certifies — atomically with every [`Self::store_at`] — that the live
+    /// snapshot is current through `through`, given the caller proved the RBAC
+    /// objects did not change in `(basis, through]` relative to the snapshot
+    /// published at exactly `basis`:
+    ///
+    /// * live revision `>= through`: already current, `true` (nothing changes);
+    /// * live revision `== basis`: the watermark advances to `through` (no
+    ///   republish; any snapshot loaded below it is then rejected as stale), `true`;
+    /// * anything else — in particular a snapshot published concurrently while
+    ///   the proof ran — `false`: never certified (the caller reloads).
+    pub fn certify_through(&self, basis: u64, through: u64) -> bool {
+        let mut guard = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        match guard.revision {
+            Some(p) if p >= through => true,
+            Some(p) if p == basis => {
+                guard.revision = Some(through);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Number of snapshots published since construction.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.load_with_generation().1
+    }
+}
+
+#[cfg(test)]
+mod snapshot_store_revision_tests {
+    use super::{RbacSnapshot, SnapshotStore};
+    use std::sync::Arc;
+
+    /// F-089 negative: a publisher that loaded an OLDER revision and finishes
+    /// last (the watch-fed syncer racing the pipeline's post-write refresh)
+    /// must not replace the newer live snapshot.
+    #[test]
+    fn older_revision_never_replaces_a_newer_live_snapshot() {
+        let store = SnapshotStore::default();
+        let newer = Arc::new(RbacSnapshot::empty());
+        let older = Arc::new(RbacSnapshot::empty());
+        assert!(store.store_at(Arc::clone(&newer), 20));
+        let generation = store.generation();
+        assert!(
+            !store.store_at(Arc::clone(&older), 19),
+            "stale publish discarded"
+        );
+        assert!(Arc::ptr_eq(&store.load(), &newer));
+        assert_eq!(
+            (store.revision(), store.generation()),
+            (Some(20), generation)
+        );
+        // Same revision republishes (an idempotent reload); newer always wins.
+        assert!(store.store_at(Arc::clone(&older), 20));
+        assert!(store.store_at(Arc::clone(&newer), 21));
+        assert!(!store.store_at(older, 20));
+        assert!(Arc::ptr_eq(&store.load(), &newer));
+    }
+
+    #[test]
+    fn certify_through_advances_only_from_the_proven_basis() {
+        let store = SnapshotStore::default();
+        assert!(!store.certify_through(0, 5), "nothing published yet");
+        assert!(store.store_at(Arc::new(RbacSnapshot::empty()), 10));
+        assert!(store.certify_through(10, 20));
+        assert_eq!(store.revision(), Some(20));
+        assert!(store.certify_through(10, 18), "already current");
+        assert!(!store.store_at(Arc::new(RbacSnapshot::empty()), 15));
+        assert!(
+            !store.certify_through(12, 30),
+            "basis is not the live revision"
+        );
+        assert_eq!(store.revision(), Some(20));
     }
 }

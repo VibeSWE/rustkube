@@ -187,21 +187,20 @@ impl RbacSnapshotSource for ServerStore {
 /// publish through it, so a slower syncer pass that loaded an OLDER revision
 /// (e.g. one still containing a renamed node's stale
 /// `ClusterRoleBinding/system:node` subject) can never overwrite a newer
-/// post-bootstrap snapshot.
+/// post-bootstrap snapshot. The revision watermark lives in the
+/// [`SnapshotStore`] itself ([`SnapshotStore::store_at`]), so the API
+/// pipeline's post-write refresh (`ApiPipeline::with_rbac_snapshot_store`)
+/// orders against the very same watermark (F-089).
 #[derive(Debug)]
 pub struct RbacSnapshotPublisher {
     snapshot_store: Arc<SnapshotStore>,
-    published: Mutex<Option<Revision>>,
 }
 
 impl RbacSnapshotPublisher {
-    /// Wraps `snapshot_store` (nothing published through the publisher yet).
+    /// Wraps `snapshot_store`.
     #[must_use]
     pub const fn new(snapshot_store: Arc<SnapshotStore>) -> Self {
-        Self {
-            snapshot_store,
-            published: Mutex::new(None),
-        }
+        Self { snapshot_store }
     }
 
     /// The wrapped snapshot store.
@@ -210,13 +209,10 @@ impl RbacSnapshotPublisher {
         &self.snapshot_store
     }
 
-    /// Store revision of the newest snapshot published through `self`.
+    /// Store revision of the newest snapshot published into the store.
     #[must_use]
     pub fn published_revision(&self) -> Option<Revision> {
-        *self
-            .published
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.snapshot_store.revision().map(Revision)
     }
 
     /// Compiles and publishes `cache` (loaded at store revision `rev`) unless
@@ -224,43 +220,17 @@ impl RbacSnapshotPublisher {
     /// if published, `false` if discarded as stale (the live snapshot then
     /// already reflects every write up to a revision `> rev`).
     pub fn publish(&self, cache: &RbacObjectCache, rev: Revision) -> bool {
-        let compiled = cache.compile();
-        let mut published = self
-            .published
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if published.is_some_and(|p| rev < p) {
-            return false;
-        }
-        self.snapshot_store.store(compiled);
-        *published = Some(rev);
-        true
+        self.snapshot_store
+            .store_at(Arc::new(cache.compile()), rev.get())
     }
 
     /// Certifies — atomically with the revision check every [`Self::publish`] makes —
     /// that the live snapshot is current through `through`, given the caller proved
     /// the RBAC objects did not change in `(basis, through]` **relative to the snapshot
-    /// published at exactly `basis`**:
-    ///
-    /// * published `>= through`: already current, `true` (nothing changes);
-    /// * published `== basis`: the published revision advances to `through` (no
-    ///   recompile; any snapshot loaded below it is then rejected as stale), `true`;
-    /// * anything else — in particular `basis < published < through`, a snapshot
-    ///   published concurrently while the proof ran, which the proof says nothing
-    ///   about — `false`: never certified (the caller reloads).
+    /// published at exactly `basis`** ([`SnapshotStore::certify_through`]).
     pub fn certify_current(&self, basis: Revision, through: Revision) -> bool {
-        let mut published = self
-            .published
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match *published {
-            Some(p) if p >= through => true,
-            Some(p) if p == basis => {
-                *published = Some(through);
-                true
-            }
-            _ => false,
-        }
+        self.snapshot_store
+            .certify_through(basis.get(), through.get())
     }
 }
 

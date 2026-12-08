@@ -688,6 +688,13 @@ where
             &config.psa_exemptions,
             config.event_ttl,
         )
+        // Read-your-writes RBAC (F-089): a committed RBAC write through this
+        // pipeline is published into the live snapshot before the next request
+        // is authorized (`ensure_rbac_fresh`), instead of waiting for the
+        // watch-fed syncer — a grant answers 200 and, the security-relevant
+        // half, a revocation answers 403 on the very next request. Both
+        // publishers order against the store's one revision watermark.
+        .with_rbac_snapshot_store(Arc::clone(&snapshot_store))
         .with_auth_apis()
         .with_token_issuer(Arc::clone(&sa_issuer))
         .with_flowcontrol(Arc::clone(&apf))

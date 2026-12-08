@@ -345,6 +345,12 @@ impl<S: KvStore> ApiPipeline<S> {
     /// configured [`rk_authz::SnapshotStore`]. Returns `false` (no-op) when no
     /// store is configured or when a strictly newer revision was already
     /// published so an older snapshot can never restore revoked permissions.
+    ///
+    /// The ordering check is the store's own revision watermark
+    /// ([`rk_authz::SnapshotStore::store_at`]), shared with every other
+    /// publisher of the same store (the server's watch-fed RBAC syncer): a
+    /// slower publisher that loaded an older revision can never regress the
+    /// live policy below what this pipeline published (F-089).
     pub(crate) fn publish_rbac_snapshot(&self, snap: RbacSnapshot, source_rev: Revision) -> bool {
         let Some(store) = &self.rbac_store else {
             return false;
@@ -355,15 +361,17 @@ impl<S: KvStore> ApiPipeline<S> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let rev = source_rev.get();
-        let cur = self.rbac_sync.last_published_rv.load(Ordering::Acquire);
-        if rev < cur {
+        if rev < self.rbac_sync.last_published_rv.load(Ordering::Acquire) {
             return false;
         }
-        let _generation = store.store(snap);
+        let published = store.store_at(Arc::new(snap), rev);
+        // Either way the live snapshot is now current through at least `rev`
+        // (a `false` means another publisher already made it newer).
+        let live = store.revision().unwrap_or(rev).max(rev);
         self.rbac_sync
             .last_published_rv
-            .store(rev, Ordering::Release);
-        true
+            .fetch_max(live, Ordering::AcqRel);
+        published
     }
 
     /// Publishes a freshly compiled RBAC snapshot into the configured
@@ -413,6 +421,23 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         Err(rbac_refresh_unavailable())
+    }
+
+    /// [`Self::ensure_rbac_fresh`] before authorizing `identity`, except for
+    /// `system:masters`: the privileged-group authorizer grants it before RBAC
+    /// is consulted, so its decision never depends on the RBAC snapshot. Like
+    /// the HA freshness barrier's master exemption, this keeps break-glass
+    /// repair of an undecodable RBAC entry reachable on a degraded boot, where
+    /// every RBAC refresh fails until the entry is deleted.
+    pub async fn ensure_rbac_fresh_for(&self, identity: &Identity) -> ApiResult<()> {
+        if identity
+            .groups
+            .iter()
+            .any(|g| g == rk_client_api::GROUP_SYSTEM_MASTERS)
+        {
+            return Ok(());
+        }
+        self.ensure_rbac_fresh().await
     }
 
     /// GC-only writer guard (see `ApiPipeline::with_gc_only_rbac_writer`)
