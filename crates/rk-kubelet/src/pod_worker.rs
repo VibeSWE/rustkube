@@ -5792,6 +5792,7 @@ mod tests {
     /// 64 loop iterations with an unchanged update (every worker wake-up's
     /// steady state), plus the changed / foreign-UID cases it must keep.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn refresh_pull_update_clones_per_iteration() {
         use crate::eviction::PodSource;
         let mut pod = v1::Pod::default();

@@ -1424,6 +1424,7 @@ mod tests {
     /// (6 of 9 requests come from subjects holding no grant in scope, 1 from a
     /// granted subject whose rules miss, 2 allow).
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn miss_heavy_authorize_prepare_probe() {
         const ROUNDS: usize = 100;
         let s = snapshot();

@@ -635,6 +635,7 @@ mod tests {
     /// child min keys during 10k replacing upserts into a 10k-key tree. Refreshing
     /// every child min on the path costs one clone per internal level per write.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_upsert_min_key_clones() {
         let mut t = Tree::default();
         for i in 0..10_000u64 {

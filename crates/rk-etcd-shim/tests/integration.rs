@@ -5119,6 +5119,7 @@ fn kv_probe_entries() -> Vec<rk_store_api::KvEntry> {
 /// shared `Bytes` handle is not. Only entries with a non-empty value are counted,
 /// each converted twice (full, then `keys_only`): 3 buffers per entry.
 #[tokio::test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 async fn probe_entry_to_kv_buffer_copies() {
     let backend =
         rk_etcd_shim::EtcdBackend::new(Arc::new(MvccCacher::new()), ShimConfig::default());

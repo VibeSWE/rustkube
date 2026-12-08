@@ -301,6 +301,7 @@ async fn watch_upsert_probe(objects: usize, events: usize) -> (usize, usize) {
 /// Probe: heap bytes per watch upsert into a 4096-object namespace while a
 /// snapshot is held (copy-on-write namespace bucket cost).
 #[tokio::test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 async fn watch_upsert_bytes_per_event_probe() {
     const OBJECTS: usize = 4096;
     const EVENTS: usize = 256;
@@ -317,6 +318,7 @@ async fn watch_upsert_bytes_per_event_probe() {
 /// (16-object) namespace, where per-event fixed costs such as the
 /// `resourceVersion` handle dominate.
 #[tokio::test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 async fn watch_upsert_allocs_probe() {
     const OBJECTS: usize = 16;
     const EVENTS: usize = 256;
@@ -331,6 +333,7 @@ async fn watch_upsert_allocs_probe() {
 /// Probe: heap bytes for a full `410 Gone` relist of 1000 objects with NO
 /// secondary index registered.
 #[tokio::test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 async fn relist_no_index_bytes_probe() {
     const N: usize = 1000;
     let mock = MockClient::new();
@@ -396,6 +399,7 @@ async fn relist_no_index_bytes_probe() {
 /// Probe: allocation count of one `list_by_selector` call returning 512 of
 /// 1024 objects.
 #[tokio::test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 async fn selector_list_allocs_probe() {
     const N: usize = 1024;
     let mock = MockClient::new();

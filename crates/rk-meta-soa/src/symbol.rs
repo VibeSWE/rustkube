@@ -507,6 +507,7 @@ mod tests {
     /// Perf probe: [`hash_bytes`] calls for interning ONE brand-new symbol into a
     /// table that needs no growth rehash.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_intern_one_new_symbol_hash_calls() {
         let mut t = SymbolTable::new();
         let before = hash_bytes_calls();
@@ -523,6 +524,7 @@ mod tests {
     /// Perf probe: [`hash_bytes`] calls for interning 10k brand-new symbols
     /// (includes the amortized growth rehashes, which this item does not change).
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_intern_10k_new_symbols_hash_calls() {
         let mut t = SymbolTable::new();
         let names: Vec<String> = (0..10_000).map(|i| format!("pod-{i:05}")).collect();

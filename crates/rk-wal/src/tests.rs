@@ -127,6 +127,7 @@ fn crc32c_hardware_matches_software_on_fixed_vectors() {
 /// 64 MiB. Ignored by default (timing-only, asserts nothing beyond equality).
 #[test]
 #[ignore = "throughput probe: run with --release --ignored"]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn crc32c_throughput_probe() {
     const CRC32C_HW_SPEEDUP_BUDGET: usize = usize::MAX; // owner pins after measuring
     let data: Vec<u8> = (0..64u32 << 20).map(|i| (i ^ (i >> 7)) as u8).collect();

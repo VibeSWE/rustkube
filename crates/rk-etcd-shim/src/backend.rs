@@ -2576,6 +2576,7 @@ mod tests {
     /// Probe: temporary ordered-map operations made by one `Txn` `Range` over a
     /// 64-key prefix after staging an overwrite, a new key and a delete.
     #[tokio::test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     async fn probe_overlay_range_map_ops() {
         let backend = EtcdBackend::new(Arc::new(MvccCacher::new()), ShimConfig::default());
         for i in 0..64u32 {

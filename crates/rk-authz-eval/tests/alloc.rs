@@ -284,6 +284,7 @@ fn snapshot_build_allocation_budget() {
 /// `KeyMap` transient vectors, `BindingRecord.target` and role-key string
 /// work in round 2 move these numbers).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn snapshot_build_only_allocs_and_retained_bytes_probe() {
     let builder = corpus_builder();
     let (snapshot, n, bytes) = measure_allocs(|| builder.build());

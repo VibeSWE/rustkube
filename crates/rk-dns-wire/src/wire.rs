@@ -2077,6 +2077,7 @@ mod tests {
     /// Probe: `record_comp_offset` calls made while `ResponseBuilder::new`
     /// seeds the compression table from a maximal 127-label QNAME.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_comp_seed_calls_deep_qname() {
         let query = parsed(&["a"; MAX_LABELS].join("."));
         assert_eq!(query.qname.label_count(), MAX_LABELS);

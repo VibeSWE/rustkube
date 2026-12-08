@@ -1181,6 +1181,7 @@ mod tests {
     /// values every watch delivery and every batch reply moves by value.
     /// `KvEntry` is two `Bytes` (32 B each) plus three `u64`s.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn store_value_layout_probe() {
         const KV_ENTRY_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
         const WATCH_EVENT_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring

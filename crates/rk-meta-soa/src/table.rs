@@ -1413,6 +1413,7 @@ mod tests {
     /// Perf probe: key `eq` + `cmp` + `hash` calls made by the production
     /// [`ObjectIndex`] map type for 10k point lookups over a 10k-row index.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_index_key_ops_10k_lookups() {
         let mut syms = SymbolTable::new();
         let keys = probe_keys(&mut syms);
@@ -1439,6 +1440,7 @@ mod tests {
     /// Perf probe: [`HotMetaTable::memory_bytes`] for 10k rows (10 namespaces, one
     /// shared label set).
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_memory_bytes_10k_rows() {
         let mut syms = SymbolTable::new();
         let mut t = HotMetaTable::new();

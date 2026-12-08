@@ -309,6 +309,7 @@ fn event_body(name: &str) -> Vec<u8> {
 /// [`FAN_OUT`] watchers of the collection (decode, selector, encode per
 /// watcher; the store write itself is not counted).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_watch_fan_out_allocs() {
     let id = admin();
     let api = ApiPipeline::new(MvccCacher::new());
@@ -355,6 +356,7 @@ fn probe_watch_fan_out_allocs() {
 /// `/registry/events.k8s.io/events/`): `DualWatch::on_live` sees the same
 /// relative key twice, then the pair resolves inline into one `MODIFIED`.
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_dual_watch_on_live_allocs() {
     let id = admin();
     let api = ApiPipeline::new(MvccCacher::new());
@@ -400,6 +402,7 @@ fn probe_dual_watch_on_live_allocs() {
 /// pre-upgrade legacy entries (one of them shadowed by its primary copy),
 /// drained up to the `initial-events-end` bookmark.
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_initial_merge_allocs() {
     let id = admin();
     let api = ApiPipeline::new(MvccCacher::new());

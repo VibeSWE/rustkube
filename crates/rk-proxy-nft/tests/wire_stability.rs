@@ -545,6 +545,7 @@ fn batch_labels_are_stable() {
 /// Allocation probe: one `pack_ops_into_batches` call over 1000 small ops
 /// (500 delete+add cutover pairs, no element chunking).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn alloc_probe_pack_ops_1000() {
     let ops: Vec<NftOp> = (0..500).flat_map(|i| cutover_group(i).ops).collect();
     assert_eq!(ops.len(), 1000);
@@ -561,6 +562,7 @@ fn alloc_probe_pack_ops_1000() {
 /// Allocation probe: one `split_transaction_into_batches` call (borrowed input)
 /// over the chunk-heavy fixture at a 16 KiB datagram limit.
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn alloc_probe_split_transaction() {
     let txn = chunked_txn();
     let (n, batches) = count_allocs(|| split_transaction_into_batches(&txn, 16 * 1024));
@@ -576,6 +578,7 @@ fn alloc_probe_split_transaction() {
 /// owned `pack_ops_into_batches` call over the chunk-heavy fixture at a 16 KiB
 /// datagram limit, where element-list chunking dominates the work.
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn alloc_probe_normalize_ops() {
     let ops = chunked_txn().ops;
     let (n, batches) = count_allocs(|| pack_ops_into_batches(ops, 16 * 1024));
