@@ -260,7 +260,7 @@ async fn agent_join_r2_p1_4_v3_migration_narrows_r1_system_node_service_accounts
     handle2.shutdown().await.unwrap();
 }
 
-struct SpawnedSingleNode {
+pub(super) struct SpawnedSingleNode {
     child: Option<std::process::Child>,
     stdout_drain: Option<std::thread::JoinHandle<()>>,
     stderr_drain: Option<std::thread::JoinHandle<()>>,
@@ -271,7 +271,11 @@ struct SpawnedSingleNode {
 }
 
 impl SpawnedSingleNode {
-    async fn start(bin: &std::path::Path, data_dir: &std::path::Path, node: &str) -> Self {
+    pub(super) async fn start(
+        bin: &std::path::Path,
+        data_dir: &std::path::Path,
+        node: &str,
+    ) -> Self {
         Self::start_with_wal(bin, data_dir, node, 4, 4).await
     }
 
@@ -385,7 +389,7 @@ impl SpawnedSingleNode {
         proc_guard
     }
 
-    async fn stop_gracefully(mut self) {
+    pub(super) async fn stop_gracefully(mut self) {
         let mut child = self.child.take().unwrap();
         let pid = child.id().to_string();
         let _sig = std::process::Command::new("kill")

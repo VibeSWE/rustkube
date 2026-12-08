@@ -10,8 +10,10 @@
 //! * An existing RustKube store at the V13 marker (legacy `User` subjects)
 //!   gains the SA subject and KEEPS the `User` one (a pre-V14 binary rolled
 //!   back onto it is still authorized); a custom `roleRef` is recreated
-//!   upstream-style with its subjects kept; `autoupdate: "false"` roles and
-//!   bindings (even with extra subjects) are never touched.
+//!   upstream-style as exactly the stock binding, so its displaced subjects
+//!   never gain the controller role (F-041, also proven on the shipped
+//!   server binary); `autoupdate: "false"` roles and bindings (even with
+//!   extra subjects) are never touched.
 
 use std::collections::BTreeMap;
 
@@ -345,8 +347,9 @@ async fn k3s_shaped_import_boots_and_authorizes_every_controller_service_account
 /// legacy `User`. The V14 boot appends the SA subject and keeps the `User`
 /// (rollback); the legacy `serviceaccount-controller` role and binding stay
 /// as they were, and upstream's `service-account-controller` pair is created.
-/// Operator choices win: a binding with a custom `roleRef` is recreated with
-/// the stock `roleRef` and ALL its subjects kept; an `autoupdate: "false"`
+/// A binding with a custom `roleRef` is recreated as exactly the stock binding
+/// (F-041: its displaced subjects are dropped, never granted the controller
+/// role). Operator choices otherwise win: an `autoupdate: "false"`
 /// role (narrowed) and an `autoupdate: "false"` binding naming an extra
 /// subject are left exactly as they were. Stable across one more restart.
 #[allow(clippy::too_many_lines)]
@@ -427,7 +430,8 @@ async fn v13_store_gains_sa_subjects_keeps_legacy_users_and_operator_choices() {
             let ops = user("f030-ops");
             let want = match name {
                 ROLE_SA_CONTROLLER => vec![sa.clone()],
-                ROLE_NAMESPACE_CONTROLLER => vec![legacy.clone(), ops, sa.clone()],
+                // F-041: recreated as exactly the stock binding.
+                ROLE_NAMESPACE_CONTROLLER => vec![sa.clone()],
                 ROLE_DEVICE_TAINT_EVICTION_CONTROLLER => vec![legacy.clone(), ops],
                 _ => vec![legacy.clone(), sa.clone()],
             };
@@ -444,7 +448,16 @@ async fn v13_store_gains_sa_subjects_keeps_legacy_users_and_operator_choices() {
                 Box::pin(allowed(&admin, &(s.identity)(), &first)).await,
                 "{boot}: {name}: SA identity"
             );
-            if name != ROLE_SA_CONTROLLER {
+            if name == ROLE_NAMESPACE_CONTROLLER {
+                // F-041: neither displaced subject gained the controller role.
+                for displaced in ["f030-ops", s.legacy_user] {
+                    let id = Identity::new(displaced).with_group("system:authenticated");
+                    assert!(
+                        !Box::pin(allowed(&admin, &id, &first)).await,
+                        "{boot}: {name}: displaced {displaced} must not be authorized"
+                    );
+                }
+            } else if name != ROLE_SA_CONTROLLER {
                 let legacy_id = Identity::new(s.legacy_user).with_group("system:authenticated");
                 assert!(
                     Box::pin(allowed(&admin, &legacy_id, &first)).await,
@@ -481,4 +494,94 @@ async fn v13_store_gains_sa_subjects_keeps_legacy_users_and_operator_choices() {
         );
         h.shutdown().await.unwrap();
     }
+}
+
+/// F-041 (Astra rc1 #1, policy 21), on the shipped `rustkube-server-single`
+/// binary (`RUSTKUBE_SERVER_SINGLE_BIN` overrides it for a release build). A
+/// V13 store whose `system:controller:namespace-controller` binding an
+/// operator re-pointed at `view` and gave an extra subject is migrated by the
+/// binary. The binding is recreated as exactly the stock binding (new uid,
+/// stock `roleRef`, stock subjects only). Real requests through the shipped
+/// listener show neither displaced subject gained the controller's
+/// `delete */*`, while the controller's ServiceAccount identity has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn roleref_change_on_the_server_binary_never_grants_the_displaced_subjects() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        std::path::PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let admin = RequestContext::new(Identity::apiserver());
+    let default_ns = || NamespaceScope::Namespaced("default".to_owned());
+    let probe = |name: &str| {
+        CmObj(ConfigMap {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                namespace: "default".to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..ConfigMap::default()
+        })
+    };
+
+    let h = SingleNodeServer::start(durable(&dir)).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    Box::pin(remove::<CrbObj>(&remote, ROLE_NAMESPACE_CONTROLLER)).await;
+    let mut custom = namespace_controller_cluster_role_binding();
+    custom.role_ref = rbac_role_ref("view");
+    custom.subjects = vec![user(LEGACY_USER_NAMESPACE_CONTROLLER), user("f041-ops")];
+    Box::pin(put(&remote, ROLE_NAMESPACE_CONTROLLER, CrbObj(custom))).await;
+    for name in ["f041-a", "f041-b", "f041-c"] {
+        remote
+            .create_typed(&admin, &probe(name), &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+    let uid_before = Box::pin(get_binding(&remote, ROLE_NAMESPACE_CONTROLLER))
+        .await
+        .metadata
+        .uid;
+    h.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V13_STORAGE_VERSION_MIGRATOR.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    let srv = super::store_recovery::SpawnedSingleNode::start(&bin, dir.path(), "f041-node").await;
+    let remote = RemoteClient::from_kubeconfig_file(dir.path().join("admin.kubeconfig")).unwrap();
+    let stock = namespace_controller_cluster_role_binding();
+    let got = Box::pin(get_binding(&remote, ROLE_NAMESPACE_CONTROLLER)).await;
+    assert_ne!(got.metadata.uid, uid_before, "recreated");
+    assert_eq!(got.role_ref, stock.role_ref);
+    assert_eq!(got.subjects, stock.subjects, "exactly the stock subjects");
+
+    let as_id = |id: Identity| RequestContext::new(Identity::default()).with_impersonate(id);
+    for (displaced, cm) in [
+        ("f041-ops", "f041-a"),
+        (LEGACY_USER_NAMESPACE_CONTROLLER, "f041-b"),
+    ] {
+        let id = Identity::new(displaced).with_group("system:authenticated");
+        let err = remote
+            .delete_typed::<CmObj>(&as_id(id), default_ns(), cm, &DeleteOptions::default())
+            .await
+            .expect_err("a displaced subject must not hold the controller's delete");
+        assert!(err.is_forbidden(), "{displaced}: {err}");
+        remote
+            .get_typed::<CmObj>(&admin, default_ns(), cm, &GetOptions::default())
+            .await
+            .unwrap_or_else(|e| panic!("{cm} must survive the denied delete: {e}"));
+    }
+    remote
+        .delete_typed::<CmObj>(
+            &as_id(namespace_controller_identity()),
+            default_ns(),
+            "f041-c",
+            &DeleteOptions::default(),
+        )
+        .await
+        .expect("the namespace controller's ServiceAccount identity is authorized");
+    srv.stop_gracefully().await;
 }
