@@ -180,6 +180,14 @@ Options:
   --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
   --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
   --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
+  --history-min-age <DUR>      Keep MVCC history this young past the soft caps, so watches
+                               and list continues from it never get 410 (default: 75s,
+                               capped at --compaction-retention; also `--ha-voter`)
+  --history-soft-mib <N>       MVCC history soft byte cap (default: 64)
+  --history-soft-events <N>    MVCC history soft revision cap (default: 65536)
+  --history-hard-mib <N>       MVCC history hard byte cap, regardless of age (default: 512)
+  --history-hard-events <N>    MVCC history hard revision cap, regardless of age
+                               (default: 1048576)
   --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
                                keep renewing their certs, but no new node can enroll
   --bootstrap-token <ID.SECRET>
@@ -360,11 +368,33 @@ fn extend_csv(
     Ok(())
 }
 
+/// `--history-*` (F-075), shared by `server` and `server --ha-voter`.
+fn apply_history_flag(
+    h: &mut crate::history::HistoryBudget,
+    flag: &str,
+    value: &str,
+) -> Option<Result<(), ServerError>> {
+    let slot = match flag {
+        "--history-min-age" => {
+            return Some(parse_duration(flag, value).map(|d| h.min_age = d));
+        }
+        "--history-soft-mib" => &mut h.soft_mib,
+        "--history-soft-events" => &mut h.soft_events,
+        "--history-hard-mib" => &mut h.hard_mib,
+        "--history-hard-events" => &mut h.hard_events,
+        _ => return None,
+    };
+    Some(parse_num(flag, value).map(|v| *slot = v))
+}
+
 fn apply_extra_flag(
     cfg: &mut ServerConfig,
     flag: &str,
     value: &str,
 ) -> Option<Result<(), ServerError>> {
+    if let Some(res) = apply_history_flag(&mut cfg.history, flag, value) {
+        return Some(res);
+    }
     match flag {
         "--psa-exempt-usernames" => {
             Some(extend_csv(&mut cfg.psa_exemptions.usernames, flag, value))
@@ -1091,6 +1121,9 @@ fn take_value(
 }
 
 fn apply_ha_flag(cfg: &mut HaVoterConfig, flag: &str, value: &str) -> Result<(), ServerError> {
+    if let Some(res) = apply_history_flag(&mut cfg.history, flag, value) {
+        return res;
+    }
     match flag {
         "--data-dir" => cfg.data_dir = PathBuf::from(value),
         "--node-id" => cfg.node_id = parse_num(flag, value)?,
@@ -2221,6 +2254,64 @@ mod tests {
             ] {
                 assert!(parse(bad).is_err(), "{bad:?}");
             }
+        }
+    }
+
+    #[test]
+    fn history_flags_parse_for_server_and_voter_and_reject_invalid() {
+        use crate::history::HistoryBudget;
+        let single = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let voter = |extra: &[&str]| {
+            let mut v = vec![
+                "server",
+                "--ha-voter",
+                "--node-id",
+                "1",
+                "--initial-cluster=1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003",
+            ];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let Command::RunSingleNode(def) = single(&[]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(def.history, HistoryBudget::default());
+        let custom = [
+            "--history-min-age=2m",
+            "--history-soft-mib",
+            "32",
+            "--history-soft-events=1000",
+            "--history-hard-mib=128",
+            "--history-hard-events",
+            "5000",
+        ];
+        let want = HistoryBudget {
+            min_age: Duration::from_secs(120),
+            soft_mib: 32,
+            soft_events: 1000,
+            hard_mib: 128,
+            hard_events: 5000,
+        };
+        let Command::RunSingleNode(c) = single(&custom).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(c.history, want);
+        let Command::RunHaVoter(v) = voter(&custom).unwrap() else {
+            panic!("expected RunHaVoter");
+        };
+        assert_eq!(v.history, want);
+        for bad in [
+            &["--history-soft-mib", "x"][..],
+            &["--history-min-age", "soon"],
+            &["--history-soft-mib", "1024"],
+            &["--history-hard-events", "0"],
+        ] {
+            assert!(single(bad).is_err(), "single {bad:?}");
+            assert!(voter(bad).is_err(), "voter {bad:?}");
         }
     }
 

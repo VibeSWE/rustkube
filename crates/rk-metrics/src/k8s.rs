@@ -93,6 +93,14 @@ pub mod names {
 
     /// RustKube self-reported resident memory bytes per subsystem (`subsystem`).
     pub const RUSTKUBE_MEMORY_BYTES: &str = "rustkube_memory_bytes";
+    /// MVCC history revisions evicted younger than the minimum age by the hard
+    /// history budget (F-075: watches / `continue`s from them may get `410`).
+    pub const RUSTKUBE_MVCC_RING_FORCED_EVICTIONS_TOTAL: &str =
+        "rustkube_mvcc_ring_forced_evictions_total";
+    /// MVCC `continue` leases evicted at the lease capacity (that client's next
+    /// page gets `410`).
+    pub const RUSTKUBE_MVCC_LEASE_CAPACITY_EVICTIONS_TOTAL: &str =
+        "rustkube_mvcc_lease_capacity_evictions_total";
     /// RustKube dropped metric series registrations due to cardinality cap.
     pub const RUSTKUBE_METRICS_CARDINALITY_DROPPED_TOTAL: &str =
         "rustkube_metrics_cardinality_dropped_total";
@@ -2154,6 +2162,10 @@ impl ProxyMetrics {
 pub struct RustKubeMetrics {
     /// `rustkube_memory_bytes{subsystem}`.
     pub memory_bytes: EnumGaugeTable<Subsystem, 9>,
+    /// `rustkube_mvcc_ring_forced_evictions_total`.
+    pub mvcc_ring_forced_evictions: Counter,
+    /// `rustkube_mvcc_lease_capacity_evictions_total`.
+    pub mvcc_lease_capacity_evictions: Counter,
 }
 
 impl Default for RustKubeMetrics {
@@ -2168,6 +2180,8 @@ impl RustKubeMetrics {
     pub const fn new() -> Self {
         Self {
             memory_bytes: EnumGaugeTable::new(),
+            mvcc_ring_forced_evictions: Counter::new(),
+            mvcc_lease_capacity_evictions: Counter::new(),
         }
     }
 
@@ -2187,6 +2201,8 @@ impl RustKubeMetrics {
     /// Resets labeled RustKube self-telemetry gauges to zero.
     pub fn reset(&self) {
         self.memory_bytes.reset();
+        self.mvcc_ring_forced_evictions.reset();
+        self.mvcc_lease_capacity_evictions.reset();
     }
 
     fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
@@ -2201,6 +2217,21 @@ impl RustKubeMetrics {
                 &[("subsystem", subsystem.as_str())],
                 g.get(),
             )?;
+        }
+        for (name, help, c) in [
+            (
+                names::RUSTKUBE_MVCC_RING_FORCED_EVICTIONS_TOTAL,
+                "MVCC history revisions evicted before the minimum age by the hard history budget.",
+                &self.mvcc_ring_forced_evictions,
+            ),
+            (
+                names::RUSTKUBE_MVCC_LEASE_CAPACITY_EVICTIONS_TOTAL,
+                "MVCC list continue leases evicted at the lease capacity.",
+                &self.mvcc_lease_capacity_evictions,
+            ),
+        ] {
+            w.write_header(name, help, MetricType::Counter)?;
+            w.write_counter_sample(name, &[], c.get())?;
         }
         Ok(())
     }

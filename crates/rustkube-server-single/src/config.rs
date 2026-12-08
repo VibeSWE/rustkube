@@ -666,6 +666,9 @@ pub struct ServerConfig {
     /// interval and `5m` retention; setting `interval = 0` disables periodic
     /// compaction.
     pub compaction: rk_apiserver::CompactionConfig,
+    /// MVCC history budget (`--history-*`, F-075), shared by the single-node store
+    /// and every HA replica.
+    pub history: crate::history::HistoryBudget,
     /// Storage TTL for Kubernetes Events (`--event-ttl`, upstream
     /// `kube-apiserver` default `1h`; `0` disables expiry).
     pub event_ttl: Duration,
@@ -944,6 +947,7 @@ impl ServerConfig {
             service_account_jwks_uri: None,
             allow_insecure_apiservice_tls: false,
             compaction: rk_apiserver::CompactionConfig::default(),
+            history: crate::history::HistoryBudget::default(),
             event_ttl: DEFAULT_EVENT_TTL,
             enable_aggregation: true,
             aggregation_resolver: None,
@@ -1332,6 +1336,7 @@ impl ServerConfig {
                 "--compaction-retention exceeds maximum supported duration (365d)",
             ));
         }
+        self.history.validate()?;
         if self.admission_webhook_client_cert.is_some()
             != self.admission_webhook_client_key.is_some()
         {

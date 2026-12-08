@@ -47,7 +47,7 @@ use rk_store_api::{
 use crate::btree::Tree;
 use crate::index::SecondaryIndex;
 pub use crate::index::{IndexSpec, LabelExtractor};
-pub use crate::ring::{DELTA_OVERHEAD_BYTES, Delta, DeltaRing, HistoryRing};
+pub use crate::ring::{DELTA_OVERHEAD_BYTES, Delta, DeltaRing, HistoryRing, RingLimits};
 pub use crate::watch::{MvccWatch, WatchOptions, WatchProbe};
 
 /// Largest `version` a key may ever hold (`1..=MAX_KEY_VERSION`).
@@ -89,6 +89,13 @@ pub struct MvccConfig {
     /// an initial-events snapshot. Further `watch_list` calls fail with a
     /// retryable [`StoreError::Transient`] (`503`) until one finishes.
     pub max_watchlist_cursors: usize,
+    /// Minimum age (clock nanoseconds) of a delta before the soft ring budget
+    /// (`ring_max_events` / `ring_max_bytes`) may evict it (F-075, `0` = none).
+    pub ring_min_age_ns: u64,
+    /// Hard ring event budget, enforced regardless of age (`0` = the soft one).
+    pub ring_hard_max_events: usize,
+    /// Hard ring byte budget, enforced regardless of age (`0` = the soft one).
+    pub ring_hard_max_bytes: usize,
 }
 
 impl Default for MvccConfig {
@@ -100,7 +107,80 @@ impl Default for MvccConfig {
             pin_capacity: 64,
             pin_ttl_ns: 300 * 1_000_000_000,
             max_watchlist_cursors: 64,
+            ring_min_age_ns: 0,
+            ring_hard_max_events: 0,
+            ring_hard_max_bytes: 0,
         }
+    }
+}
+
+impl MvccConfig {
+    /// The shipped servers' history budget (F-075): a delta younger than 75 s is
+    /// only evicted past the hard budget (512 MiB / 1 Mi events, metered), so a
+    /// watch, historical read or `continue` from a revision committed within the
+    /// last 75 s never gets `410` while memory stays bounded; 256 `continue` leases.
+    #[must_use]
+    pub const fn production() -> Self {
+        MvccConfig {
+            ring_max_events: 65_536,
+            ring_max_bytes: 64 << 20,
+            watch_queue_capacity: 1024,
+            pin_capacity: 256,
+            pin_ttl_ns: 300 * 1_000_000_000,
+            max_watchlist_cursors: 64,
+            ring_min_age_ns: 75 * 1_000_000_000,
+            ring_hard_max_events: 1 << 20,
+            ring_hard_max_bytes: 512 << 20,
+        }
+    }
+
+    fn ring_limits(&self) -> RingLimits {
+        let hard = |h: usize, soft: usize| if h == 0 { soft } else { h };
+        RingLimits {
+            max_events: self.ring_max_events,
+            max_bytes: self.ring_max_bytes,
+            hard_max_events: hard(self.ring_hard_max_events, self.ring_max_events),
+            hard_max_bytes: hard(self.ring_hard_max_bytes, self.ring_max_bytes),
+            min_age_ns: self.ring_min_age_ns,
+        }
+    }
+}
+
+/// A history overflow (F-075), reported to the process-wide hook installed with
+/// [`set_overflow_hook`] (cold path; the hook must be cheap and must not call back
+/// into the store: it runs under the store's writer / lease locks).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Overflow {
+    /// The hard ring budget evicted `revisions` revisions younger than the minimum
+    /// age; the compaction floor is now `floor`.
+    RingForced {
+        /// Revisions evicted early by this commit.
+        revisions: u64,
+        /// The compaction floor after the eviction.
+        floor: Revision,
+    },
+    /// A `continue` lease on `rev` was evicted because `capacity` leases were active.
+    LeaseCapacity {
+        /// The evicted lease's revision.
+        rev: Revision,
+        /// The lease capacity ([`MvccConfig::pin_capacity`]).
+        capacity: usize,
+    },
+}
+
+static OVERFLOW_HOOK: std::sync::OnceLock<fn(Overflow)> = std::sync::OnceLock::new();
+
+/// Installs the process-wide [`Overflow`] hook (metrics / warnings). Only the first
+/// call wins; returns whether this one did.
+pub fn set_overflow_hook(hook: fn(Overflow)) -> bool {
+    OVERFLOW_HOOK.set(hook).is_ok()
+}
+
+#[cold]
+#[inline(never)]
+fn report_overflow(o: Overflow) {
+    if let Some(hook) = OVERFLOW_HOOK.get() {
+        hook(o);
     }
 }
 
@@ -195,6 +275,10 @@ pub struct MvccStats {
     /// Deltas examined by historical point reads (key-indexed: a key untouched
     /// since the read revision examines none).
     pub history_deltas_examined: u64,
+    /// Revisions the hard ring budget evicted while younger than the minimum age.
+    pub ring_forced_evictions: u64,
+    /// `continue` leases evicted at the lease capacity.
+    pub lease_capacity_evictions: u64,
     /// Rows in the secondary index.
     pub index_rows: usize,
     /// Live interned symbols in the secondary index.
@@ -271,6 +355,8 @@ struct PinTable {
     /// leave it a (conservative) lower bound; a full [`Self::expire`] scan makes it
     /// exact again.
     min_expires_ns: u64,
+    /// Leases evicted at the capacity (cumulative).
+    capacity_evictions: u64,
     /// Test-only: leases whose expiry `expire` compared.
     #[cfg(test)]
     expire_examined: usize,
@@ -339,7 +425,13 @@ impl PinTable {
             overlay: None,
         });
         while self.pins.len() > cap {
-            self.pins.pop_front();
+            if let Some(evicted) = self.pins.pop_front() {
+                self.capacity_evictions = self.capacity_evictions.saturating_add(1);
+                report_overflow(Overflow::LeaseCapacity {
+                    rev: Revision(evicted.rev),
+                    capacity: cap,
+                });
+            }
         }
     }
 
@@ -397,6 +489,19 @@ impl PinTable {
     /// Drop every lease below the compaction floor.
     fn prune_below(&mut self, floor: u64) {
         self.pins.retain(|p| p.rev >= floor);
+    }
+
+    /// Budget (implicit) compaction (F-075): drop the leases below `floor` that need
+    /// the evicted history (overlay-backed); a lease holding its own snapshot keeps
+    /// serving its pages until its TTL, the capacity or an explicit compaction.
+    fn prune_overlay_below(&mut self, floor: u64) {
+        self.pins.retain(|p| p.rev >= floor || p.snap.is_some());
+    }
+
+    /// `true` when an active lease on `rev` holds its own snapshot.
+    fn has_snapshot(&mut self, rev: u64, now: u64) -> bool {
+        self.expire(now);
+        self.pins.iter().any(|p| p.rev == rev && p.snap.is_some())
     }
 }
 
@@ -564,7 +669,7 @@ impl MvccCacherBuilder {
                 cfg,
                 writer: Mutex::new(WriterState::default()),
                 current: RwLock::new(head),
-                ring: RwLock::new(DeltaRing::new(rev, cfg.ring_max_events, cfg.ring_max_bytes)),
+                ring: RwLock::new(DeltaRing::with_limits(rev, cfg.ring_limits())),
                 hub: Mutex::new(watch::Registry::default()),
                 pins: Mutex::new(PinTable::default()),
                 index: index.map(RwLock::new),
@@ -636,12 +741,37 @@ impl MvccCacher {
         self.core.clock.now_monotonic_ns()
     }
 
+    /// Appends one revision's history with `push` (writer lock held by the caller),
+    /// publishes the resulting floor and handles an implicit (budget) compaction:
+    /// dead overlay leases go (they must not displace live ones) and an early
+    /// eviction of young history is reported ([`Overflow::RingForced`]).
+    fn push_history(&self, push: impl FnOnce(&mut DeltaRing, u64) -> u64) {
+        let core = &*self.core;
+        let now = self.now();
+        let (floor, forced) = {
+            let mut ring = write(&core.ring);
+            let before = ring.forced_evictions();
+            let floor = push(&mut *ring, now);
+            (floor, ring.forced_evictions().saturating_sub(before))
+        };
+        let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
+        if floor > prev_floor {
+            lock(&core.pins).prune_overlay_below(floor);
+        }
+        if forced > 0 {
+            report_overflow(Overflow::RingForced {
+                revisions: forced,
+                floor: Revision(floor),
+            });
+        }
+    }
+
     /// Counters.
     pub fn stats(&self) -> MvccStats {
         let snap = self.snapshot();
-        let (ring_events, ring_bytes) = {
+        let (ring_events, ring_bytes, ring_forced_evictions) = {
             let r = read(&self.core.ring);
-            (r.len(), r.charged_bytes())
+            (r.len(), r.charged_bytes(), r.forced_evictions())
         };
         MvccStats {
             rev: Revision(snap.rev),
@@ -661,6 +791,8 @@ impl MvccCacher {
             pin_hits: self.core.pin_hits.load(Ordering::Relaxed),
             overlay_reads: self.core.overlay_reads.load(Ordering::Relaxed),
             history_deltas_examined: self.core.history_examined.load(Ordering::Relaxed),
+            ring_forced_evictions,
+            lease_capacity_evictions: lock(&self.core.pins).capacity_evictions,
             index_rows: self.core.index.as_ref().map_or(0, |ix| read(ix).rows()),
             index_symbols: self.core.index.as_ref().map_or(0, |ix| read(ix).symbols()),
         }
@@ -734,12 +866,7 @@ impl MvccCacher {
             cur,
         });
         // 1. History first: any reader that sees snapshot `rev` finds its delta.
-        let floor = write(&core.ring).push(delta.clone());
-        let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
-        if floor > prev_floor {
-            // Implicit (budget) compaction: dead leases must not displace live ones.
-            lock(&core.pins).prune_below(floor);
-        }
+        self.push_history(|r, now| r.push_at(delta.clone(), now));
         // 2. Publish (atomically with the secondary index when configured).
         let next = Arc::new(Snapshot {
             rev: rev.get(),
@@ -860,11 +987,7 @@ impl MvccCacher {
         drop(snap);
 
         // 1. History first: single revision entry in DeltaRing.
-        let floor = write(&core.ring).push_batch(deltas.clone());
-        let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
-        if floor > prev_floor {
-            lock(&core.pins).prune_below(floor);
-        }
+        self.push_history(|r, now| r.push_batch_at(deltas.clone(), now));
 
         // 2. Publish snapshot atomically with secondary index.
         let next = Arc::new(Snapshot {
@@ -1151,7 +1274,16 @@ impl MvccCacher {
         let head = self.snapshot();
         let fresh_head = opts.at.is_none();
         let continuation = opts.require_lease && opts.at.is_some();
-        let at = self.resolve_at(&head, opts.at)?;
+        let at = match (self.resolve_at(&head, opts.at), opts.at) {
+            // F-075: budget eviction passed a lease that holds its own snapshot; its
+            // pages are served from that snapshot, never from the evicted history.
+            (Err(StoreError::Compacted { .. }), Some(at))
+                if continuation && lock(&self.core.pins).has_snapshot(at.get(), self.now()) =>
+            {
+                at.get()
+            }
+            (res, _) => res?,
+        };
         let lo = match opts.bound {
             ListBound::From(s) if s >= prefix => Bound::Included(s),
             ListBound::After(s) if s >= prefix => Bound::Excluded(s),

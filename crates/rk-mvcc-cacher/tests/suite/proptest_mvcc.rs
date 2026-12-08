@@ -784,6 +784,7 @@ impl Run {
                 pin_capacity: s.pin_cap,
                 pin_ttl_ns: s.ttl,
                 max_watchlist_cursors: s.max_watchlists,
+                ..MvccConfig::default()
             })
             .clock(clock.clone());
         if s.index {
