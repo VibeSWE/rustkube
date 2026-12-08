@@ -1549,7 +1549,7 @@ pub(super) fn kill9(test: &str) {
 
 // ---------------------------------------------------------------- power loss
 
-const LW_MAGIC: u64 = 0x6A73_6677_7368_72;
+const LW_MAGIC: u64 = 0x006A_7366_7773_6872;
 const LW_FLUSH: u64 = 1;
 const LW_FUA: u64 = 2;
 const LW_DISCARD: u64 = 4;
