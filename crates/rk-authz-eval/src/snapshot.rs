@@ -601,30 +601,34 @@ impl Compiler {
         }
         pairs.sort_unstable();
         pairs.dedup();
+        // Both maps are filled straight from iterators (no transient
+        // `(key, value)` vectors); the grant-key count is one extra pass over
+        // the sorted pairs, the index count is the `BTreeMap` length.
+        let grant_keys = pairs.chunk_by(|a, b| a.0 == b.0).count();
         let mut grant_sets = Vec::with_capacity(pairs.len());
-        let mut entries: Vec<([u32; 3], u64)> = Vec::with_capacity(pairs.len());
-        for chunk in pairs.chunk_by(|a, b| a.0 == b.0) {
-            let Some(&(key, _)) = chunk.first() else {
-                continue;
-            };
-            let start = grant_sets.len();
-            grant_sets.extend(chunk.iter().map(|p| p.1));
-            entries.push((key, Span::between(start, grant_sets.len()).pack()));
-        }
-        let index_entries: Vec<([u32; 3], u64)> = self
-            .index
-            .iter()
-            .map(|(k, m)| (*k, u64::from(*m)))
-            .collect();
+        let grants = KeyMap::build(
+            grant_keys,
+            pairs.chunk_by(|a, b| a.0 == b.0).filter_map(|chunk| {
+                let &(key, _) = chunk.first()?;
+                let start = grant_sets.len();
+                grant_sets.extend(chunk.iter().map(|p| p.1));
+                Some((key, Span::between(start, grant_sets.len()).pack()))
+            }),
+        );
+        let indexed_pairs = self.index.len();
+        let rule_index = KeyMap::build(
+            indexed_pairs,
+            self.index.iter().map(|(k, m)| (*k, u64::from(*m))),
+        );
         Ok(RbacSnapshot {
             strings: self.strings,
-            grants: KeyMap::build(&entries),
-            grant_keys: entries.len(),
+            grants,
+            grant_keys,
             rejected_bindings,
             unbound_sets: self.unbound_sets,
             grant_sets,
-            rule_index: KeyMap::build(&index_entries),
-            indexed_pairs: index_entries.len(),
+            rule_index,
+            indexed_pairs,
             sets: self.sets,
             residual: self.pools.residual,
             url_rules: self.pools.url_rules,

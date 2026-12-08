@@ -261,13 +261,24 @@ fn hash_key(k: [u32; 3]) -> u32 {
 }
 
 impl KeyMap {
-    /// Builds a map from `(key, value)` pairs with unique keys; `value` must not
-    /// be `u64::MAX`.
-    pub(crate) fn build(entries: &[([u32; 3], u64)]) -> Self {
-        let cap = (entries.len() * 2).next_power_of_two().max(8);
+    /// Builds a map from `len` `(key, value)` pairs with unique keys, consumed
+    /// straight from `entries` so callers never collect a transient `Vec`;
+    /// `value` must not be `u64::MAX`.
+    ///
+    /// `len` must be the exact pair count: it sizes the table (`2 * len`
+    /// rounded up to a power of two, at least 8 slots — the same table a
+    /// slice of `len` pairs produced), so the load factor stays `<= 1/2` and
+    /// every pair gets a slot.
+    pub(crate) fn build<I>(len: usize, entries: I) -> Self
+    where
+        I: IntoIterator<Item = ([u32; 3], u64)>,
+    {
+        let cap = (len * 2).next_power_of_two().max(8);
         let mut slots = vec![([0u32; 3], KEY_EMPTY); cap];
         let mask = cap - 1;
-        for &(k, v) in entries {
+        let mut inserted = 0usize;
+        for (k, v) in entries {
+            inserted += 1;
             let mut i = ix(hash_key(k)) & mask;
             for _ in 0..cap {
                 let Some(slot) = slots.get_mut(i) else {
@@ -280,6 +291,10 @@ impl KeyMap {
                 i = (i + 1) & mask;
             }
         }
+        debug_assert!(
+            inserted <= len,
+            "KeyMap::build: {inserted} pairs > len {len}"
+        );
         Self { entries: slots }
     }
 
@@ -354,7 +369,7 @@ mod tests {
         let entries: Vec<([u32; 3], u64)> = (0..1000u32)
             .map(|i| ([i, i ^ 7, u32::MAX], u64::from(i) * 3))
             .collect();
-        let m = KeyMap::build(&entries);
+        let m = KeyMap::build(entries.len(), entries.iter().copied());
         for &(k, v) in &entries {
             assert_eq!(m.get(k), Some(v));
         }
