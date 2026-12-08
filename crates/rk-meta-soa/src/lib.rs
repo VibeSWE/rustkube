@@ -12,6 +12,7 @@
 #![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
 
+mod hash;
 pub mod selector;
 pub mod symbol;
 pub mod table;
