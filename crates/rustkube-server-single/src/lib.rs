@@ -56,6 +56,7 @@ mod lease_fence;
 pub mod log;
 #[cfg(unix)]
 pub mod managed_rt;
+pub mod mvcc_stats;
 pub mod node_graph;
 pub mod node_metrics;
 mod node_proxy;

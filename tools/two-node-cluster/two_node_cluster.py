@@ -272,6 +272,8 @@ class Plan:
     e2e_test: str | None = None
     resolv_conf: str | None = None
     cni_profile: str = "isolated"
+    # Server env RK_MVCC_STATS_SECS: log the watch-history window every N s (0 = off).
+    mvcc_stats_secs: int = 0
 
     # ---- names -----------------------------------------------------------
     def node_name(self, role: str) -> str:
@@ -454,6 +456,8 @@ def plan_violations(p: Plan) -> list[str]:
     v.extend(check_base_path(p.remote_base))
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", p.iface):
         v.append(f"invalid --iface {p.iface!r}")
+    if not (isinstance(p.mvcc_stats_secs, int) and 0 <= p.mvcc_stats_secs <= 3600):
+        v.append(f"--mvcc-stats-secs {p.mvcc_stats_secs!r} must be an integer 0..3600")
     # ---- ports ----
     ports = {"api": p.api_port, "metrics": p.metrics_port, "kubelet": p.kubelet_port, "agent kubelet": p.agent_kubelet_port}
     if len(set(ports.values())) != len(ports):
@@ -758,8 +762,14 @@ def agent_argv(p: Plan) -> list[str]:
     return argv
 
 
-def systemd_run_argv(unit: str, argv: list[str], log_path: str, workdir: str, description: str) -> list[str]:
+def systemd_run_argv(
+    unit: str, argv: list[str], log_path: str, workdir: str, description: str, env: dict[str, str] | None = None
+) -> list[str]:
     expect(unit.endswith(".service") and unit.startswith(PREFIX + "-"), f"refusing foreign unit name {unit!r}")
+    extra = []
+    for k, val in sorted((env or {}).items()):
+        expect(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", k) is not None and re.fullmatch(r"[A-Za-z0-9_.,:=/-]{0,256}", val) is not None, f"refusing unit env {k!r}")
+        extra.append(f"--setenv={k}={val}")
     return [
         "systemd-run",
         f"--unit={unit}",
@@ -772,9 +782,15 @@ def systemd_run_argv(unit: str, argv: list[str], log_path: str, workdir: str, de
         f"--property=StandardOutput=append:{log_path}",
         f"--property=StandardError=append:{log_path}",
         "--setenv=RUST_LOG=info",
+        *extra,
         "--",
         *argv,
     ]
+
+
+def server_env(p: Plan) -> dict[str, str]:
+    """Extra server unit env: `RK_MVCC_STATS_SECS` only when `--mvcc-stats-secs` > 0."""
+    return {"RK_MVCC_STATS_SECS": str(p.mvcc_stats_secs)} if p.mvcc_stats_secs > 0 else {}
 
 
 def route_add_argv(cidr: str, via: str, iface: str) -> list[str]:
@@ -1244,8 +1260,8 @@ def _write_state(path: str, state: dict) -> None:
     os.replace(tmp, path)
 
 
-def _start_unit(unit: str, argv: list[str], log_path: str, workdir: str, desc: str) -> None:
-    rc, out, err = sh(systemd_run_argv(unit, argv, log_path, workdir, desc), timeout=60)
+def _start_unit(unit: str, argv: list[str], log_path: str, workdir: str, desc: str, env: dict[str, str] | None = None) -> None:
+    rc, out, err = sh(systemd_run_argv(unit, argv, log_path, workdir, desc, env), timeout=60)
     expect(rc == 0, f"systemd-run {unit} failed: {(out + err).strip()[-400:]}")
 
 
@@ -1303,7 +1319,7 @@ def node_up_server(plan: Plan, token: str) -> dict:
         _write_state(paths["state"], state)
     write_private(paths["token_file"], token + "\n")
     _mkdirs(paths["e2e_report"])
-    _start_unit(plan.unit("server", "server"), server_argv(plan), paths["log"], paths["workdir"], f"rk two-node {plan.run_id} server")
+    _start_unit(plan.unit("server", "server"), server_argv(plan), paths["log"], paths["workdir"], f"rk two-node {plan.run_id} server", server_env(plan))
     env = {"HOME": paths["kubectl_home"], "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     deadline = time.monotonic() + 180
     while True:
@@ -2290,6 +2306,12 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--e2e-test", help="upstream e2e.test on node A (for --conformance-focus)")
         sp.add_argument("--run-cmd", help="shell command run as root on node A with KUBECONFIG + RK2N_* env, after the checks")
         sp.add_argument("--conformance-focus", help="ginkgo focus regex, or 'multinode' for the 2 multi-node conformance specs")
+        sp.add_argument(
+            "--mvcc-stats-secs",
+            type=int,
+            default=0,
+            help="server logs an mvcc-stats sample (rev, compacted floor, ring events/bytes) every N s (0 = off, the default)",
+        )
         sp.add_argument("--keep-alive", action="store_true", help="keep the cluster up until SIGINT/SIGTERM, then tear down")
         sp.add_argument("--keep-alive-secs", type=float, default=0, help="with --keep-alive: tear down after N seconds (0 = until signal)")
 
@@ -2335,6 +2357,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         e2e_test=a.e2e_test,
         resolv_conf=a.resolv_conf,
         cni_profile=getattr(a, "cni_profile", "isolated"),
+        mvcc_stats_secs=getattr(a, "mvcc_stats_secs", 0),
     )
 
 

@@ -130,6 +130,35 @@ class ShellEntryPointsTest(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn(b"bad RK_2N_IFACE", r.stdout)
             self.assertEqual(os.listdir(d), [])
+            for bad in ("10;rm", "3601", "-1"):
+                r = run(["bash", str(HERE / "nightly-2n.sh"), "--server-node", "a", "--agent-node", "b", "--bin-dir", d],
+                        {**base, "RK_2N_MVCC_STATS_SECS": bad})
+                self.assertEqual(r.returncode, 2, bad)
+                self.assertIn(b"bad RK_2N_MVCC_STATS_SECS", r.stdout)
+            self.assertEqual(os.listdir(d), [])
+
+    def test_collect_unit_logs_is_never_silent(self) -> None:
+        # F-080: a missing run dir or no *.log files prints a NO_LOGS line (never an empty capture or a
+        # literal '*.log' tail); present logs each get a `=== name` header.
+        s = str(HERE / "collect-unit-logs.sh")
+        with tempfile.TemporaryDirectory() as base:
+            r = run(["sh", s, "abcd1234", "server", base])
+            self.assertEqual(r.returncode, 0)
+            self.assertTrue(r.stdout.startswith(b"NO_LOGS: run dir "), r.stdout)
+            d = os.path.join(base, "rk2n-abcd1234-agent")
+            os.makedirs(d)
+            r = run(["sh", s, "abcd1234", "agent", base])
+            self.assertTrue(r.stdout.startswith(b"NO_LOGS: no *.log files"), r.stdout)
+            self.assertNotIn(b"tail:", r.stdout + r.stderr)
+            for name, body in (("agent.log", b"a1\n"), ("rt.log", b"r1\n")):
+                with open(os.path.join(d, name), "wb") as f:
+                    f.write(body)
+            r = run(["sh", s, "abcd1234", "agent", base])
+            self.assertEqual(r.stdout, b"=== agent.log\na1\n=== rt.log\nr1\n")
+            for bad in (["ab;cd", "agent", base], ["abcd1234", "etcd", base]):
+                r = run(["sh", s, *bad])
+                self.assertEqual(r.returncode, 2, bad)
+                self.assertTrue(r.stdout.startswith(b"NO_LOGS: bad "))
 
     def test_gboat_build_usage(self) -> None:
         r = run(["bash", str(HERE / "gboat-build.sh"), "--help"])

@@ -526,6 +526,21 @@ class Rendering(unittest.TestCase):
         with self.assertRaises(t.HarnessError):
             t.systemd_run_argv("k3s.service", ["/bin/x"], "/w/l", "/w", "d")
 
+    def test_mvcc_stats_env_is_opt_in_and_server_only(self):
+        u = "rk2n-abcd1234-server-server.service"
+        self.assertEqual(t.server_env(plan()), {})
+        self.assertNotIn("--setenv=RK_MVCC_STATS_SECS", " ".join(t.systemd_run_argv(u, ["/x"], "/l", "/w", "d", t.server_env(plan()))))
+        argv = t.systemd_run_argv(u, ["/x"], "/l", "/w", "d", t.server_env(plan(mvcc_stats_secs=10)))
+        self.assertIn("--setenv=RK_MVCC_STATS_SECS=10", argv)
+        self.assertLess(argv.index("--setenv=RK_MVCC_STATS_SECS=10"), argv.index("--"))
+        self.assertFalse(any("--mvcc-stats-secs" in v for v in t.plan_violations(plan(mvcc_stats_secs=10))))
+        for bad in (-1, 3601, "10"):
+            self.assertTrue(any("--mvcc-stats-secs" in v for v in t.plan_violations(plan(mvcc_stats_secs=bad))), bad)
+        with self.assertRaises(t.HarnessError):
+            t.systemd_run_argv(u, ["/x"], "/l", "/w", "d", {"ld_preload": "x"})
+        with self.assertRaises(t.HarnessError):
+            t.systemd_run_argv(u, ["/x"], "/l", "/w", "d", {"RK_X": "a b;c"})
+
     def test_routes_tagged(self):
         self.assertEqual(t.route_add_argv("10.247.1.0/24", "192.0.2.11", "eth0")[-2:], ["proto", "247"])
         self.assertEqual(t.route_del_argv("10.247.1.0/24"), ["ip", "route", "del", "10.247.1.0/24", "proto", "247"])
