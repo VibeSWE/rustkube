@@ -4893,7 +4893,9 @@ fn on_report_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
         stats.event_failures += 1;
     }
     stats.victims_evicted += done.victims_evicted;
-    let pod = done.key.to_string();
+    // The observer's pod key is only rendered for a notification actually
+    // sent: a `Scheduled` report (every bound pod) and a patched
+    // `SchedulerError` report send none.
     if let Some((uid, attempt_id, result)) = &done.preemption {
         core.on_preemption_done(&done.key, uid, *attempt_id, &done.nominated_node, result);
         match result {
@@ -4901,14 +4903,16 @@ fn on_report_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
             PreemptionResult::Failed(message) => {
                 stats.preemption_failures += 1;
                 io.notify(SchedulerEvent::PreemptionFailed {
-                    pod,
+                    pod: done.key.to_string(),
                     message: message.clone(),
                 });
                 return;
             }
             PreemptionResult::Cancelled => {
                 stats.preemptions_cancelled += 1;
-                io.notify(SchedulerEvent::PreemptionCancelled { pod });
+                io.notify(SchedulerEvent::PreemptionCancelled {
+                    pod: done.key.to_string(),
+                });
                 return;
             }
         }
@@ -4916,11 +4920,16 @@ fn on_report_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
     let event = match done.patch {
         PatchResult::Obsolete => {
             stats.obsolete_reports += 1;
-            Some(SchedulerEvent::ReportObsolete { pod })
+            Some(SchedulerEvent::ReportObsolete {
+                pod: done.key.to_string(),
+            })
         }
         PatchResult::Failed(message) => {
             stats.status_patch_failures += 1;
-            Some(SchedulerEvent::ReportFailed { pod, message })
+            Some(SchedulerEvent::ReportFailed {
+                pod: done.key.to_string(),
+                message,
+            })
         }
         PatchResult::Patched | PatchResult::NotNeeded => {
             if matches!(done.patch, PatchResult::Patched) {
@@ -4928,11 +4937,11 @@ fn on_report_done<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
             }
             match done.kind {
                 ReportKind::Unschedulable => Some(SchedulerEvent::Unschedulable {
-                    pod,
+                    pod: done.key.to_string(),
                     message: done.message,
                 }),
                 ReportKind::Preempted => Some(SchedulerEvent::Preempted {
-                    pod,
+                    pod: done.key.to_string(),
                     nominated_node: done.nominated_node,
                     victims: done.preempted_victims,
                 }),
