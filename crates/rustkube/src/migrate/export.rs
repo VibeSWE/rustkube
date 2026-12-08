@@ -28,7 +28,7 @@ use rk_crd::compile::{CompiledCrd, compile_crd};
 use rk_raft_store_snapshot::{ErrorKind as SnapErrKind, SnapshotReader};
 use serde_json::Value;
 
-use super::export_bolt::{EtcdSnapshotStats, ExportKv, write_etcd_snapshot};
+use super::export_bolt::{EtcdSnapshotStats, ExportKv, ExportLease, write_etcd_snapshot};
 use super::export_convert::{
     ConvertedLocalPv, LOCAL_CSI_DRIVER, export_ctb, export_hpa, export_pv,
 };
@@ -64,6 +64,8 @@ pub struct RkSnapSource {
     pub compacted_rev: u64,
     /// Live keys in strictly ascending key order.
     pub kvs: Vec<ExportKv>,
+    /// Archived lease TTLs (`key -> ttl_secs`) of TTL-bound keys.
+    pub ttls: BTreeMap<Vec<u8>, u32>,
 }
 
 /// How Secrets are transformed between RustKube storage and K3s etcd storage.
@@ -164,6 +166,8 @@ pub struct ExportReport {
     pub k3s_bootstrap_keys: u64,
     /// Secrets decrypted from RustKube KMS.
     pub secrets_decrypted: u64,
+    /// Events exported bound to an etcd lease carrying their TTL (F-047).
+    pub leased_events: u64,
     /// Target K3s Secrets encryption mode (`"identity"`, `"aescbc:v1:<name>"`, …).
     pub secrets_encryption_mode: String,
     /// Expected prefix on exported Secrets (`None` for plaintext `identity`).
@@ -179,6 +183,8 @@ pub struct ExportReport {
 pub struct ExportPlan {
     /// Exported live keys.
     pub kvs: Vec<ExportKv>,
+    /// etcd leases the leased keys of [`Self::kvs`] are bound to.
+    pub leases: Vec<ExportLease>,
     /// Target head revision.
     pub head_rev: u64,
     /// Target compaction floor.
@@ -215,15 +221,10 @@ fn read_rksnap_reader(inp: &mut dyn io::Read) -> Result<RkSnapSource, Error> {
     let head_rev = reader.header().head_rev.get();
     let compacted_rev = reader.header().compacted_rev.get();
     let mut kvs = Vec::with_capacity(usize::try_from(reader.header().key_count).unwrap_or(0));
+    let mut ttls = BTreeMap::new();
     while let Some(rec) = reader.next_record().map_err(|e| map_snap_err(&e))? {
-        if rec.ttl_secs.is_some() {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                format!(
-                    "source RKSNAP record `{}` carries a lease TTL; TTL export is unsupported",
-                    String::from_utf8_lossy(&rec.entry.key)
-                ),
-            ));
+        if let Some(ttl) = rec.ttl_secs {
+            ttls.insert(rec.entry.key.to_vec(), ttl);
         }
         kvs.push(ExportKv {
             key: rec.entry.key.to_vec(),
@@ -231,6 +232,7 @@ fn read_rksnap_reader(inp: &mut dyn io::Read) -> Result<RkSnapSource, Error> {
             create_rev: rec.entry.create_rev.get(),
             mod_rev: rec.entry.mod_rev.get(),
             version: rec.entry.version,
+            lease: 0,
         });
     }
     let sha256 = reader
@@ -241,6 +243,7 @@ fn read_rksnap_reader(inp: &mut dyn io::Read) -> Result<RkSnapSource, Error> {
         head_rev,
         compacted_rev,
         kvs,
+        ttls,
     })
 }
 
@@ -278,7 +281,7 @@ pub fn read_k3s_bootstrap_keys(etcd_snap_path: &Path) -> Result<Vec<SourceKv>, E
 }
 
 fn export_static_skip(key: &str) -> Option<&'static str> {
-    const PREFIXES: [(&str, &str); 5] = [
+    const PREFIXES: [(&str, &str); 4] = [
         (
             "/registry/rustkube.internal/",
             "RustKube server-private marker (not exported to K3s)",
@@ -291,10 +294,9 @@ fn export_static_skip(key: &str) -> Option<&'static str> {
             "/registry/masterleases/",
             "apiserver endpoint lease (re-created by K3s)",
         ),
-        ("/registry/events/", "Events are TTL-bound and not exported"),
         (
             "/registry/events.k8s.io/",
-            "Events are TTL-bound and not exported",
+            "pre-unification events.k8s.io storage copy (K3s serves Events from /registry/events/)",
         ),
     ];
     if key == HEALTH_PROBE_KEY {
@@ -351,6 +353,12 @@ struct ExportPlanner<'p> {
     secret_policy: &'p mut SecretPolicy,
     crds: BTreeMap<(String, String), Result<CompiledCrd, String>>,
     kvs: Vec<ExportKv>,
+    /// `ttl_secs -> lease ID`: one lease per distinct TTL, like upstream's
+    /// lease reuse for Events (`storage/etcd3/lease_manager.go`).
+    leases: BTreeMap<u32, i64>,
+    /// Lease ID base derived from the source archive digest (low 16 bits
+    /// zero), so restored IDs never repeat across exports.
+    lease_base: i64,
     report: ExportReport,
 }
 
@@ -375,6 +383,38 @@ impl ExportPlanner<'_> {
         *self.report.resources.entry(resource).or_insert(0) += 1;
     }
 
+    /// F-047: exports one TTL-bound source key. Only Kubernetes Events are
+    /// TTL-bound in RustKube (registry `ttl`; upstream `TTLFunc` of
+    /// `pkg/registry/core/event/storage`), so they are exported bound to an
+    /// etcd lease of the same TTL; any other TTL-bearing key (or a zero
+    /// TTL) is unknown and fails closed as a mandatory reject.
+    fn process_leased(&mut self, kv: &ExportKv, key: &str, ttl: u32) {
+        let def = builtin_def(key)
+            .filter(|d| matches!(d.id, ResourceId::Events | ResourceId::EventsV1) && ttl > 0);
+        let Some(def) = def else {
+            let why = if ttl == 0 {
+                "carries a zero lease TTL (unsupported)".to_owned()
+            } else {
+                format!(
+                    "carries a {ttl}s lease TTL but is not a Kubernetes Event: TTL export is supported only for Events"
+                )
+            };
+            self.reject(key, why, true);
+            return;
+        };
+        let before = self.kvs.len();
+        self.process_builtin(kv, key, def);
+        if self.kvs.len() == before {
+            return;
+        }
+        let next = i64::try_from(self.leases.len()).unwrap_or(i64::MAX) + 1;
+        let id = *self.leases.entry(ttl).or_insert(self.lease_base | next);
+        if let Some(out) = self.kvs.last_mut() {
+            out.lease = id;
+        }
+        self.report.leased_events += 1;
+    }
+
     fn process_crd(&mut self, kv: &ExportKv, key: &str) {
         let name = key.strip_prefix(rk_crd::CRD_PREFIX).unwrap_or_default();
         let (plural, group) = name.split_once('.').unwrap_or((name, ""));
@@ -394,6 +434,7 @@ impl ExportPlanner<'_> {
                 create_rev: kv.create_rev,
                 mod_rev: kv.mod_rev,
                 version: kv.version,
+                lease: 0,
             });
             self.report.crds.push(name.to_owned());
             self.report.builtin_objects += 1;
@@ -498,6 +539,7 @@ impl ExportPlanner<'_> {
                 create_rev: kv.create_rev,
                 mod_rev: kv.mod_rev,
                 version: kv.version,
+                lease: 0,
             });
             self.report.custom_resources += 1;
             self.count(format!("{}.{}", crd.spec_plural, crd.group));
@@ -685,6 +727,7 @@ impl ExportPlanner<'_> {
             create_rev: kv.create_rev,
             mod_rev: kv.mod_rev,
             version: kv.version,
+            lease: 0,
         });
         self.report.builtin_objects += 1;
         let res = if def.group.is_empty() {
@@ -714,10 +757,17 @@ pub fn plan_export(
 ) -> ExportPlan {
     let mode_name = secret_policy.mode_name();
     let expected_prefix = secret_policy.expected_prefix();
+    let digest_hi = src
+        .sha256
+        .first_chunk::<8>()
+        .map_or(0, |b| i64::from_be_bytes(*b));
     let mut p = ExportPlanner {
         secret_policy,
         crds: BTreeMap::new(),
         kvs: Vec::with_capacity(src.kvs.len() + k3s_bootstrap.len()),
+        leases: BTreeMap::new(),
+        // Positive, non-zero, low 16 bits free for the per-TTL index.
+        lease_base: (digest_hi & 0x3FFF_FFFF_FFFF_0000) | 0x1000_0000_0000_0000,
         report: ExportReport {
             source_rksnap_sha256: rk_raft_store_snapshot::hex(&src.sha256),
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),
@@ -737,6 +787,8 @@ pub fn plan_export(
         };
         if let Some(reason) = export_static_skip(key) {
             p.skip(key, reason);
+        } else if let Some(&ttl) = src.ttls.get(&kv.key) {
+            p.process_leased(kv, key, ttl);
         } else if !key.starts_with("/registry/") {
             p.skip(key, "not under /registry/");
         } else if key.starts_with(rk_crd::CRD_PREFIX) {
@@ -773,6 +825,7 @@ pub fn plan_export(
             create_rev: c,
             mod_rev: m,
             version: bkv.version.max(1),
+            lease: 0,
         });
         p.report.k3s_bootstrap_keys += 1;
     }
@@ -788,8 +841,17 @@ pub fn plan_export(
     p.report.head_rev = head;
     p.report.compacted_rev = src.compacted_rev.min(head);
 
+    let leases = p
+        .leases
+        .iter()
+        .map(|(&ttl, &id)| ExportLease {
+            id,
+            ttl_secs: i64::from(ttl),
+        })
+        .collect();
     ExportPlan {
         kvs: p.kvs,
+        leases,
         head_rev: head,
         compacted_rev: src.compacted_rev.min(head),
         report: p.report,
@@ -820,7 +882,8 @@ pub fn encode_and_verify(
         ));
     }
 
-    let (bytes, stats) = write_etcd_snapshot(&plan.kvs, plan.head_rev, plan.compacted_rev)?;
+    let (bytes, stats) =
+        write_etcd_snapshot(&plan.kvs, &plan.leases, plan.head_rev, plan.compacted_rev)?;
     plan.head_rev = stats.head_rev;
     plan.compacted_rev = stats.compacted_rev;
     plan.report.head_rev = stats.head_rev;
@@ -861,12 +924,20 @@ pub fn encode_and_verify(
             || got.create_rev != want.create_rev
             || got.mod_rev != want.mod_rev
             || got.version != want.version
+            || got.lease != want.lease
         {
             return Err(corrupt_export(format!(
                 "export self-check: entry `{}` differs after encode",
                 String::from_utf8_lossy(&got.key)
             )));
         }
+    }
+
+    let want_leases: BTreeMap<i64, i64> = plan.leases.iter().map(|l| (l.id, l.ttl_secs)).collect();
+    if bolt::read_etcd_leases(&bytes)? != want_leases {
+        return Err(corrupt_export(
+            "export self-check: decoded leases differ from plan",
+        ));
     }
 
     Ok(ExportedSnapshot {

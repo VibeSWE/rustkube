@@ -271,6 +271,25 @@ pub fn verify_export_bytes(
         )));
     }
 
+    // F-047: only Events may be lease-bound, and each to a written lease
+    // with a positive TTL (etcd would otherwise keep the key forever).
+    let leases = bolt::read_etcd_leases(snapshot_bytes)?;
+    for kv in src.kvs.iter().filter(|kv| kv.lease != 0) {
+        let key = String::from_utf8_lossy(&kv.key);
+        if !kv.key.starts_with(b"/registry/events/") {
+            return Err(corrupt_export(format!(
+                "non-Event key `{key}` is bound to lease {}",
+                kv.lease
+            )));
+        }
+        if !leases.contains_key(&kv.lease) {
+            return Err(corrupt_export(format!(
+                "Event `{key}` is bound to lease {} missing from the `lease` bucket",
+                kv.lease
+            )));
+        }
+    }
+
     let mut secret_count = 0usize;
     for kv in &src.kvs {
         if kv.key.starts_with(b"/registry/secrets/") {
