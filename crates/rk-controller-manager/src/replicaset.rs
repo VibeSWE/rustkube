@@ -630,7 +630,7 @@ where
         // An unchanged status reads the cached entry in place (no deep clone).
         let written;
         let current: &RsObj = if unchanged {
-            &*rs
+            &rs
         } else {
             written = self.write_status(&rs, status).await?;
             &written

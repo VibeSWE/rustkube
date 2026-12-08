@@ -2881,6 +2881,7 @@ fn brute_after(snap: &Snapshot, prefix: &[u8], after: Option<&[u8]>) -> Vec<KvEn
 /// continuation visits only the deltas committed since its previous page, and the
 /// cache dies with the lease (last page, `unpin`, compaction).
 #[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)] // one scripted scenario, read top to bottom
 fn cached_overlay_pagination_matches_brute_force_under_interleaved_writes() {
     struct Cursor {
         prefix: &'static [u8],
@@ -2909,7 +2910,7 @@ fn cached_overlay_pagination_matches_brute_force_under_interleaved_writes() {
             done: false,
         }
     }
-    let mut cursors = vec![
+    let mut cursors = [
         cursor(b"/a/", &snap_a),
         cursor(b"/b/", &snap_a),
         cursor(b"/a/", &snap_b),
