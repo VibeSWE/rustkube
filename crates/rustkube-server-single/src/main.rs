@@ -266,8 +266,11 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
         )
     } else if handle.is_ready() {
         "ready".to_owned()
-    } else {
+    } else if handle.admission_syncer_healthy().load(Ordering::Acquire) {
         "DEGRADED (corrupt persisted RBAC; /readyz 503 until repaired offline via `rustkube-server-single store delete-key`)".to_owned()
+    } else {
+        // F-045: writes stay refused (`503`) until the undecodable entry is gone.
+        "DEGRADED (corrupt persisted admission configuration; writes and /readyz 503 until the undecodable entry is deleted via break-glass API DELETE or `rustkube-server-single store delete-key`)".to_owned()
     };
     write_stdout(&format!(
         "rustkube-server-single {state} in {}ms: api={} node={} agent={} kms={} kubeconfig={}\n",
