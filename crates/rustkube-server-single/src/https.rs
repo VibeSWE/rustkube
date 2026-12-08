@@ -1264,28 +1264,28 @@ impl RbacRepairTarget {
 }
 
 /// Before admission is installed, a non-impersonating master's named RBAC `DELETE`
-/// is served only as an explicit break-glass repair of an entry that really fails to
-/// decode: a JSON `DeleteOptions` body with
-/// `ignoreStoreReadErrorWithClusterBreakingPotential: true` (the only place the
-/// server honors it), and a stored entry at the object's key that does NOT decode.
-/// The returned body pins `preconditions.resourceVersion` to that corrupt entry's
-/// revision, so if the key holds a decodable object by the time the pipeline reads
-/// it (a concurrent rewrite, or a stale local read here), the pipeline's
-/// precondition check refuses (`409`) instead of deleting a healthy object without
-/// admission. Anything else: `Err` (`503` + `Retry-After: 1`).
+/// passes the bringup gate only as an explicit break-glass request targeting an
+/// entry that really fails to decode: a JSON `DeleteOptions` body with
+/// `ignoreStoreReadErrorWithClusterBreakingPotential: true` and a stored entry at
+/// the object's key that does NOT decode. The body is NOT rewritten to add
+/// `preconditions` (upstream `ValidateIgnoreStoreReadError` forbids combining
+/// `ignoreStoreReadErrorWithClusterBreakingPotential: true` with `preconditions`,
+/// and the pipeline itself refuses both decodable objects with `409` and RBAC
+/// kinds lacking `CorruptObjectDeleterProvider` with `500` before storage).
+/// Anything else: `Err` (`503` + `Retry-After: 1`).
 async fn break_glass_repair_body<S: KvStore>(
     store: &S,
     path: &str,
     content_type: &str,
     body: &[u8],
-) -> Result<Bytes, &'static str> {
-    use serde_json::{Map, Value};
+) -> Result<(), &'static str> {
+    use serde_json::Value;
     let target = RbacRepairTarget::parse(path).ok_or(NOT_A_REPAIR)?;
     let mime = content_type.split(';').next().unwrap_or_default().trim();
     if !mime.eq_ignore_ascii_case("application/json") {
         return Err(NOT_A_REPAIR);
     }
-    let Ok(Value::Object(mut opts)) = serde_json::from_slice::<Value>(body) else {
+    let Ok(Value::Object(opts)) = serde_json::from_slice::<Value>(body) else {
         return Err(NOT_A_REPAIR);
     };
     if opts.get("ignoreStoreReadErrorWithClusterBreakingPotential") != Some(&Value::Bool(true)) {
@@ -1300,26 +1300,7 @@ async fn break_glass_repair_body<S: KvStore>(
     if target.decodes(&entry.value) {
         return Err(NOT_A_REPAIR);
     }
-    let rv = rk_apiserver::pipeline::rv_string(entry.mod_rev);
-    let pre = opts.entry("preconditions").or_insert(Value::Null);
-    if pre.is_null() {
-        *pre = Value::Object(Map::new());
-    }
-    let Value::Object(pre) = pre else {
-        return Err(NOT_A_REPAIR);
-    };
-    let already_pinned = match pre.get("resourceVersion") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(given)) if *given == rv => true,
-        // A caller precondition naming another revision is not this corrupt entry.
-        Some(_) => return Err(NOT_A_REPAIR),
-    };
-    if !already_pinned {
-        pre.insert("resourceVersion".to_owned(), Value::String(rv));
-    }
-    serde_json::to_vec(&opts)
-        .map(Bytes::from)
-        .map_err(|_err| NOT_A_REPAIR)
+    Ok(())
 }
 
 /// An authenticated `system:masters` caller acting as itself (no impersonation).
@@ -1505,8 +1486,8 @@ where
             };
         }
     };
-    let body = if repair_only {
-        match Box::pin(break_glass_repair_body(
+    if repair_only {
+        if let Err(why) = Box::pin(break_glass_repair_body(
             shared.pipeline.store(),
             path,
             &hdrs.content_type,
@@ -1514,12 +1495,9 @@ where
         ))
         .await
         {
-            Ok(pinned) => pinned,
-            Err(why) => return rbac_not_fresh(accept, identity, why),
+            return rbac_not_fresh(accept, identity, why);
         }
-    } else {
-        body
-    };
+    }
     let rest = RestRequest {
         method,
         target,
@@ -3359,7 +3337,11 @@ mod tests {
                 String::from_utf8_lossy(key)
             );
         }
-        // The master's own break-glass repair of the corrupt object goes through.
+        // The master's own break-glass request for the corrupt RBAC object passes
+        // the HA bringup `503` gates and reaches the API pipeline, where upstream
+        // `endpoints/handlers/delete.go:147` (`ClusterRole` lacks
+        // `CorruptObjectDeleterProvider`) returns `500 InternalError` without
+        // mutating storage.
         let (code, _, body) = send_h2(
             addr,
             "DELETE",
@@ -3368,15 +3350,19 @@ mod tests {
             break_glass,
         )
         .await;
-        assert_eq!(code, 200, "repair DELETE: {body}");
+        assert_eq!(code, 500, "repair DELETE must reach pipeline 500: {body}");
+        assert!(
+            body.contains("no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential"),
+            "unexpected pipeline 500 body: {body}"
+        );
         assert!(
             store
                 .get(corrupt_key.as_slice(), None)
                 .await
                 .expect("get")
                 .0
-                .is_none(),
-            "corrupt entry must be gone"
+                .is_some(),
+            "corrupt RBAC entry must remain untouched by HTTP unsafe-delete"
         );
         assert!(
             store
