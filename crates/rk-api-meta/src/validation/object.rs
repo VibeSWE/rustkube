@@ -60,13 +60,59 @@ pub fn validate_kube_finalizer_name(name: &str, path: &FieldPath) -> ErrorList {
 /// fldPath.Child("finalizers").Index(i)) }` loop that `pkg/apis/core/validation`
 /// `ValidateObjectMeta` / `ValidateObjectMetaUpdate` append
 /// (`validation.go:432-449`).
+///
+/// Paths are rendered only for a failing finalizer (same condition as
+/// [`validate_kube_finalizer_name`]).
 fn validate_kube_finalizer_names(finalizers: &[String], path: &FieldPath) -> ErrorList {
-    let fp = path.child("finalizers");
+    let mut list = PathAt::child(path, "finalizers");
     let mut errs = ErrorList::new();
     for (i, f) in finalizers.iter().enumerate() {
-        errs.append(validate_kube_finalizer_name(f, &fp.index(i)));
+        if f.contains('/') || is_standard_finalizer_name(f) {
+            continue;
+        }
+        errs.append(validate_kube_finalizer_name(f, &list.get().index(i)));
     }
     errs
+}
+
+/// The path an error is reported at, rendered on first use: a valid object
+/// (the common case on every write) never renders the child paths its
+/// errors would have carried.
+enum PathAt<'a> {
+    /// A path the caller already rendered.
+    Ready(&'a FieldPath),
+    /// `parent.child(name)`, rendered (once) by the first [`PathAt::get`].
+    Child(&'a FieldPath, &'static str, Option<FieldPath>),
+}
+
+impl<'a> PathAt<'a> {
+    fn child(parent: &'a FieldPath, name: &'static str) -> Self {
+        Self::Child(parent, name, None)
+    }
+
+    fn get(&mut self) -> &FieldPath {
+        match self {
+            Self::Ready(p) => *p,
+            Self::Child(parent, name, built) => {
+                let (parent, name) = (*parent, *name);
+                built.get_or_insert_with(|| parent.child(name))
+            }
+        }
+    }
+}
+
+/// `list.Index(i)`, rendered (once, into `slot`) on first use.
+fn item_at<'s>(slot: &'s mut Option<FieldPath>, list: &mut PathAt<'_>, i: usize) -> &'s FieldPath {
+    slot.get_or_insert_with(|| list.get().index(i))
+}
+
+/// [`invalid_each`] at `path.child(child)`, rendering the child path only
+/// when there is a message.
+fn invalid_each_child(path: &FieldPath, child: &str, value: &str, msgs: Vec<String>) -> ErrorList {
+    if msgs.is_empty() {
+        return ErrorList::new();
+    }
+    invalid_each(&path.child(child), value, msgs)
 }
 
 /// One `field.Invalid(path, value, msg)` per message (the idiom every
@@ -168,10 +214,22 @@ pub fn validate_label_name(name: &str, path: &FieldPath) -> ErrorList {
 /// every value a valid label value (errors are reported on `path` itself).
 #[must_use]
 pub fn validate_labels(labels: Option<&BTreeMap<String, String>>, path: &FieldPath) -> ErrorList {
+    labels_at(labels, &mut PathAt::Ready(path))
+}
+
+/// [`validate_labels`] (each key through [`validate_label_name`]) at a
+/// lazily rendered path.
+fn labels_at(labels: Option<&BTreeMap<String, String>>, at: &mut PathAt<'_>) -> ErrorList {
     let mut errs = ErrorList::new();
     for (k, v) in labels.into_iter().flatten() {
-        errs.append(validate_label_name(k, path));
-        errs.append(invalid_each(path, v, is_valid_label_value(v)));
+        let msgs = is_qualified_name(k);
+        if !msgs.is_empty() {
+            errs.append(invalid_each(at.get(), k.as_str(), msgs));
+        }
+        let msgs = is_valid_label_value(v);
+        if !msgs.is_empty() {
+            errs.append(invalid_each(at.get(), v, msgs));
+        }
     }
     errs
 }
@@ -183,14 +241,25 @@ pub fn validate_annotations(
     annotations: Option<&BTreeMap<String, String>>,
     path: &FieldPath,
 ) -> ErrorList {
+    annotations_at(annotations, &mut PathAt::Ready(path))
+}
+
+/// [`validate_annotations`] at a lazily rendered path.
+fn annotations_at(
+    annotations: Option<&BTreeMap<String, String>>,
+    at: &mut PathAt<'_>,
+) -> ErrorList {
     let mut errs = ErrorList::new();
     let mut total = 0_usize;
     for (k, v) in annotations.into_iter().flatten() {
-        errs.append(invalid_each(path, k, is_qualified_name(&k.to_lowercase())));
+        let msgs = is_qualified_name(&k.to_lowercase());
+        if !msgs.is_empty() {
+            errs.append(invalid_each(at.get(), k, msgs));
+        }
         total = total.saturating_add(k.len()).saturating_add(v.len());
     }
     if total > TOTAL_ANNOTATION_SIZE_LIMIT {
-        errs.push(FieldError::too_long(path, 256 * 1024));
+        errs.push(FieldError::too_long(at.get(), 256 * 1024));
     }
     errs
 }
@@ -218,8 +287,10 @@ fn owner_reference_json(r: &OwnerReference) -> String {
     s
 }
 
-fn validate_owner_reference(r: &OwnerReference, path: &FieldPath) -> ErrorList {
+/// One reference, reported at `list[i]` (rendered only on error).
+fn validate_owner_reference(r: &OwnerReference, list: &mut PathAt<'_>, i: usize) -> ErrorList {
     let mut errs = ErrorList::new();
+    let mut slot = None;
     // `schema.ParseGroupVersion`: more than one `/` is a parse error.
     let parsed = match r.api_version.split_once('/') {
         None => Some(("", r.api_version.as_str())),
@@ -228,25 +299,28 @@ fn validate_owner_reference(r: &OwnerReference, path: &FieldPath) -> ErrorList {
     };
     if r.api_version.is_empty() {
         errs.push(FieldError::required(
-            &path.child("apiVersion"),
+            &item_at(&mut slot, list, i).child("apiVersion"),
             "must not be empty",
         ));
     } else if parsed.is_none_or(|(_, v)| v.is_empty()) {
         errs.push(FieldError::invalid(
-            &path.child("apiVersion"),
+            &item_at(&mut slot, list, i).child("apiVersion"),
             &r.api_version,
             "must be <group>/<version> or <version>",
         ));
     }
     for (name, value) in [("kind", &r.kind), ("name", &r.name), ("uid", &r.uid)] {
         if value.is_empty() {
-            errs.push(FieldError::required(&path.child(name), "must not be empty"));
+            errs.push(FieldError::required(
+                &item_at(&mut slot, list, i).child(name),
+                "must not be empty",
+            ));
         }
     }
     // `BannedOwners`: core/v1 Event.
     if parsed == Some(("", "v1")) && r.kind == "Event" {
         errs.push(FieldError::invalid(
-            path,
+            item_at(&mut slot, list, i),
             BadValue::GoSyntax(owner_reference_json(r)),
             "/v1, Kind=Event is disallowed from being an owner",
         ));
@@ -259,24 +333,30 @@ fn validate_owner_reference(r: &OwnerReference, path: &FieldPath) -> ErrorList {
 /// controller.
 #[must_use]
 pub fn validate_owner_references(refs: &[OwnerReference], path: &FieldPath) -> ErrorList {
+    owner_references_at(refs, &mut PathAt::Ready(path))
+}
+
+/// [`validate_owner_references`] at a lazily rendered path; the first
+/// controller's `kind/name` is formatted only for the conflict message.
+fn owner_references_at(refs: &[OwnerReference], at: &mut PathAt<'_>) -> ErrorList {
     let mut errs = ErrorList::new();
-    let mut controller: Option<String> = None;
+    let mut controller: Option<&OwnerReference> = None;
     for (i, r) in refs.iter().enumerate() {
-        errs.append(validate_owner_reference(r, &path.index(i)));
+        errs.append(validate_owner_reference(r, at, i));
         if r.controller == Some(true) {
-            let cur = format!("{}/{}", r.kind, r.name);
-            match &controller {
+            match controller {
                 Some(prev) => {
                     let all: Vec<String> = refs.iter().map(owner_reference_json).collect();
                     errs.push(FieldError::invalid(
-                        path,
+                        at.get(),
                         BadValue::GoSyntax(format!("[{}]", all.join(","))),
                         format!(
-                            "Only one reference can have Controller set to true. Found \"true\" in references for {prev} and {cur}"
+                            "Only one reference can have Controller set to true. Found \"true\" in references for {}/{} and {}/{}",
+                            prev.kind, prev.name, r.kind, r.name
                         ),
                     ));
                 }
-                None => controller = Some(cur),
+                None => controller = Some(r),
             }
         }
     }
@@ -287,14 +367,23 @@ pub fn validate_owner_references(refs: &[OwnerReference], path: &FieldPath) -> E
 /// `foregroundDeletion`.
 #[must_use]
 pub fn validate_finalizers(finalizers: &[String], path: &FieldPath) -> ErrorList {
+    finalizers_at(finalizers, &mut PathAt::Ready(path))
+}
+
+/// [`validate_finalizers`] (each name through [`validate_qualified_name`])
+/// at a lazily rendered path.
+fn finalizers_at(finalizers: &[String], at: &mut PathAt<'_>) -> ErrorList {
     let mut errs = ErrorList::new();
     for f in finalizers {
-        errs.append(validate_qualified_name(f, path));
+        let msgs = is_qualified_name(f);
+        if !msgs.is_empty() {
+            errs.append(invalid_each(at.get(), f.as_str(), msgs));
+        }
     }
     let has = |n: &str| finalizers.iter().any(|f| f == n);
     if has(FINALIZER_ORPHAN) && has(FINALIZER_FOREGROUND) {
         errs.push(FieldError::invalid(
-            path,
+            at.get(),
             BadValue::string_list(Some(finalizers)),
             format!("finalizer {FINALIZER_ORPHAN} and {FINALIZER_FOREGROUND} cannot be both set"),
         ));
@@ -339,8 +428,9 @@ pub fn validate_generic_object_meta(
 ) -> ErrorList {
     let mut errs = ErrorList::new();
     if !meta.generate_name.is_empty() {
-        errs.append(invalid_each(
-            &path.child("generateName"),
+        errs.append(invalid_each_child(
+            path,
+            "generateName",
             &meta.generate_name,
             name_fn(&meta.generate_name, true),
         ));
@@ -351,8 +441,9 @@ pub fn validate_generic_object_meta(
             "name or generateName is required",
         ));
     } else {
-        errs.append(invalid_each(
-            &path.child("name"),
+        errs.append(invalid_each_child(
+            path,
+            "name",
             &meta.name,
             name_fn(&meta.name, false),
         ));
@@ -361,8 +452,9 @@ pub fn validate_generic_object_meta(
         if meta.namespace.is_empty() {
             errs.push(FieldError::required(&path.child("namespace"), ""));
         } else {
-            errs.append(invalid_each(
-                &path.child("namespace"),
+            errs.append(invalid_each_child(
+                path,
+                "namespace",
                 &meta.namespace,
                 is_dns1123_label(&meta.namespace),
             ));
@@ -373,22 +465,27 @@ pub fn validate_generic_object_meta(
             "not allowed on this type",
         ));
     }
-    errs.append(validate_nonnegative_field(
-        meta.generation,
-        &path.child("generation"),
+    if meta.generation < 0 {
+        errs.append(validate_nonnegative_field(
+            meta.generation,
+            &path.child("generation"),
+        ));
+    }
+    errs.append(labels_at(
+        meta.labels.as_ref(),
+        &mut PathAt::child(path, "labels"),
     ));
-    errs.append(validate_labels(meta.labels.as_ref(), &path.child("labels")));
-    errs.append(validate_annotations(
+    errs.append(annotations_at(
         meta.annotations.as_ref(),
-        &path.child("annotations"),
+        &mut PathAt::child(path, "annotations"),
     ));
-    errs.append(validate_owner_references(
+    errs.append(owner_references_at(
         &meta.owner_references,
-        &path.child("ownerReferences"),
+        &mut PathAt::child(path, "ownerReferences"),
     ));
-    errs.append(validate_finalizers(
+    errs.append(finalizers_at(
         &meta.finalizers,
-        &path.child("finalizers"),
+        &mut PathAt::child(path, "finalizers"),
     ));
     errs
 }
@@ -451,56 +548,75 @@ pub fn validate_generic_object_meta_update(
             "must not be decremented",
         ));
     }
-    errs.append(validate_immutable_field(
-        &new.name,
-        &old.name,
-        &path.child("name"),
-        || BadValue::from(&new.name),
-    ));
-    errs.append(validate_immutable_field(
-        &new.namespace,
-        &old.namespace,
-        &path.child("namespace"),
+    immutable_child(&mut errs, (&new.name, &old.name), path, "name", || {
+        BadValue::from(&new.name)
+    });
+    immutable_child(
+        &mut errs,
+        (&new.namespace, &old.namespace),
+        path,
+        "namespace",
         || BadValue::from(&new.namespace),
-    ));
-    errs.append(validate_immutable_field(
-        &new.uid,
-        &old.uid,
-        &path.child("uid"),
-        || BadValue::from(&new.uid),
-    ));
-    errs.append(validate_immutable_field(
-        &new.creation_timestamp,
-        &old.creation_timestamp,
-        &path.child("creationTimestamp"),
+    );
+    immutable_child(&mut errs, (&new.uid, &old.uid), path, "uid", || {
+        BadValue::from(&new.uid)
+    });
+    immutable_child(
+        &mut errs,
+        (&new.creation_timestamp, &old.creation_timestamp),
+        path,
+        "creationTimestamp",
         || BadValue::GoSyntax(new.creation_timestamp.to_string()),
-    ));
-    errs.append(validate_immutable_field(
-        &new.deletion_timestamp,
-        &old.deletion_timestamp,
-        &path.child("deletionTimestamp"),
+    );
+    immutable_child(
+        &mut errs,
+        (&new.deletion_timestamp, &old.deletion_timestamp),
+        path,
+        "deletionTimestamp",
         || {
             new.deletion_timestamp
                 .as_ref()
                 .map_or(BadValue::Null, |t| BadValue::GoSyntax(t.to_string()))
         },
-    ));
-    errs.append(validate_immutable_field(
-        &new.deletion_grace_period_seconds,
-        &old.deletion_grace_period_seconds,
-        &path.child("deletionGracePeriodSeconds"),
+    );
+    immutable_child(
+        &mut errs,
+        (
+            &new.deletion_grace_period_seconds,
+            &old.deletion_grace_period_seconds,
+        ),
+        path,
+        "deletionGracePeriodSeconds",
         || BadValue::opt_int(new.deletion_grace_period_seconds),
+    );
+    errs.append(labels_at(
+        new.labels.as_ref(),
+        &mut PathAt::child(path, "labels"),
     ));
-    errs.append(validate_labels(new.labels.as_ref(), &path.child("labels")));
-    errs.append(validate_annotations(
+    errs.append(annotations_at(
         new.annotations.as_ref(),
-        &path.child("annotations"),
+        &mut PathAt::child(path, "annotations"),
     ));
-    errs.append(validate_owner_references(
+    errs.append(owner_references_at(
         &new.owner_references,
-        &path.child("ownerReferences"),
+        &mut PathAt::child(path, "ownerReferences"),
     ));
     errs
+}
+
+/// [`validate_immutable_field`]`(new, old, path.child(child), value)`,
+/// rendering the child path only when the values differ.
+fn immutable_child<T: PartialEq + ?Sized>(
+    errs: &mut ErrorList,
+    (new, old): (&T, &T),
+    path: &FieldPath,
+    child: &str,
+    value: impl FnOnce() -> BadValue,
+) {
+    if new == old {
+        return;
+    }
+    errs.push(FieldError::immutable(&path.child(child), value()));
 }
 
 /// `metav1validation.LabelSelectorValidationOptions`.
@@ -512,17 +628,21 @@ pub struct LabelSelectorValidationOptions {
     pub allow_invalid_label_value_in_selector: bool,
 }
 
+/// `matchExpressions[i]`, reported at `list[i]` (paths rendered only on
+/// error).
 fn validate_label_selector_requirement(
     r: &LabelSelectorRequirement,
     opts: LabelSelectorValidationOptions,
-    path: &FieldPath,
+    list: &mut PathAt<'_>,
+    i: usize,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
+    let mut slot = None;
     match r.operator.as_str() {
         "In" | "NotIn" => {
             if r.values.is_empty() {
                 errs.push(FieldError::required(
-                    &path.child("values"),
+                    &item_at(&mut slot, list, i).child("values"),
                     "must be specified when `operator` is 'In' or 'NotIn'",
                 ));
             }
@@ -530,22 +650,34 @@ fn validate_label_selector_requirement(
         "Exists" | "DoesNotExist" => {
             if !r.values.is_empty() {
                 errs.push(FieldError::forbidden(
-                    &path.child("values"),
+                    &item_at(&mut slot, list, i).child("values"),
                     "may not be specified when `operator` is 'Exists' or 'DoesNotExist'",
                 ));
             }
         }
         _ => errs.push(FieldError::invalid(
-            &path.child("operator"),
+            &item_at(&mut slot, list, i).child("operator"),
             &r.operator,
             "not a valid selector operator",
         )),
     }
-    errs.append(validate_label_name(&r.key, &path.child("key")));
+    let msgs = is_qualified_name(&r.key);
+    if !msgs.is_empty() {
+        errs.append(invalid_each(
+            &item_at(&mut slot, list, i).child("key"),
+            r.key.as_str(),
+            msgs,
+        ));
+    }
     if !opts.allow_invalid_label_value_in_selector {
-        let vp = path.child("values");
-        for (i, v) in r.values.iter().enumerate() {
-            errs.append(invalid_each(&vp.index(i), v, is_valid_label_value(v)));
+        let mut values: Option<FieldPath> = None;
+        for (j, v) in r.values.iter().enumerate() {
+            let msgs = is_valid_label_value(v);
+            if msgs.is_empty() {
+                continue;
+            }
+            let vp = values.get_or_insert_with(|| item_at(&mut slot, list, i).child("values"));
+            errs.append(invalid_each(&vp.index(j), v, msgs));
         }
     }
     errs
@@ -573,13 +705,13 @@ pub fn validate_label_selector_with_options(
     let Some(sel) = sel else {
         return errs;
     };
-    errs.append(validate_labels(
+    errs.append(labels_at(
         sel.match_labels.as_ref(),
-        &path.child("matchLabels"),
+        &mut PathAt::child(path, "matchLabels"),
     ));
-    let ep = path.child("matchExpressions");
+    let mut list = PathAt::child(path, "matchExpressions");
     for (i, r) in sel.match_expressions.iter().enumerate() {
-        errs.append(validate_label_selector_requirement(r, opts, &ep.index(i)));
+        errs.append(validate_label_selector_requirement(r, opts, &mut list, i));
     }
     errs
 }
