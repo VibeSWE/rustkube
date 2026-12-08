@@ -1187,7 +1187,7 @@ where
 
 async fn apply_disposition<K>(
     queue: &RateLimitingQueue<K>,
-    key: K,
+    key: &K,
     disposition: QueueDisposition,
     shutdown: &mut ShutdownSignal,
     lease_term: Option<&LeaseTerm>,
@@ -1195,7 +1195,7 @@ async fn apply_disposition<K>(
     K: Eq + Hash + Clone + Send + Sync + 'static,
 {
     match disposition {
-        QueueDisposition::Forget => queue.forget(&key),
+        QueueDisposition::Forget => queue.forget(key),
         QueueDisposition::RequeueRateLimited => {
             requeue_with_backpressure(
                 queue,
@@ -1207,7 +1207,7 @@ async fn apply_disposition<K>(
             .await;
         }
         QueueDisposition::RequeueAfter(d) => {
-            queue.forget(&key);
+            queue.forget(key);
             requeue_with_backpressure(
                 queue,
                 key,
@@ -1229,7 +1229,7 @@ const DELAY_HEAP_FULL_BACKOFF: Duration = Duration::from_millis(5);
 
 async fn requeue_with_backpressure<K, F>(
     queue: &RateLimitingQueue<K>,
-    key: K,
+    key: &K,
     mut try_enqueue: F,
     shutdown: &mut ShutdownSignal,
     lease_term: Option<&LeaseTerm>,
@@ -1269,7 +1269,7 @@ async fn requeue_with_backpressure<K, F>(
             && lease_term.is_none_or(LeaseTerm::is_valid)
             && !queue.shutting_down()
         {
-            queue.add(key);
+            queue.add(key.clone());
         }
     }
 }
@@ -1296,11 +1296,13 @@ async fn run_worker<K, R>(
             break;
         }
 
-        let key = guard.key().clone();
+        // Borrowed from the guard (alive until the end of this iteration):
+        // the only owned clone per reconcile is the one the reconciler takes.
+        let key = guard.key();
         let ctx = ReconcileContext {
             shutdown: shutdown.clone(),
             lease_term: lease_term.clone(),
-            requeue_count: queue.num_requeues(&key),
+            requeue_count: queue.num_requeues(key),
             worker_id,
         };
         stats.reconciles.fetch_add(1, Ordering::Relaxed);
