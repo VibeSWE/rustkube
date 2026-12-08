@@ -5155,7 +5155,7 @@ async fn port_forward_binds_session_to_pod_uid_across_recreation() {
     let current_uid = Arc::new(RwLock::new(Some(
         "deadbeef-0000-0000-0000-000000000000".to_owned(),
     )));
-    let kubelet_cert = server_cert(&rig.ca, &["localhost"], &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let kubelet_serving = kubelet_cert(&rig.ca, "uid-node");
     let backend = Arc::new(UidEnforcingBackend {
         current_uid: Arc::clone(&current_uid),
         uid1_port: p_uid1,
@@ -5174,8 +5174,8 @@ async fn port_forward_binds_session_to_pod_uid_across_recreation() {
     let kubelet = KubeletServer::new(
         "uid-node",
         TlsMaterial {
-            cert_chain: vec![cert_of(&kubelet_cert)],
-            key: key_of(&kubelet_cert),
+            cert_chain: vec![cert_of(&kubelet_serving)],
+            key: key_of(&kubelet_serving),
             client_ca: vec![CertificateDer::from(rig.ca.cert_der().to_vec())],
         },
         authn,
@@ -5733,8 +5733,8 @@ async fn port_forward_ws_subprotocols_and_spdy_disjoint_403() {
 
     let rig = Rig::start().await;
     let (kport, _, _) = spdy_only_kubelet(&rig).await;
-    rig.add_node("spdy-pf-node", kport).await;
-    rig.add_pod("pf-spdy", Some("spdy-pf-node"), &[("app", &[])])
+    rig.add_node("spdy-node", kport).await;
+    rig.add_pod("pf-spdy", Some("spdy-node"), &[("app", &[])])
         .await;
     let lp = line_echo_server(b"PF:").await;
 
@@ -5917,7 +5917,7 @@ async fn port_forward_relays_kubelet_errors_verbatim() {
             "failed to find sandboxID for pod\n",
         ),
     ] {
-        let port = scripted_kubelet(&rig, script).await;
+        let port = scripted_kubelet(&rig, node, script).await;
         rig.add_node(node, port).await;
         let pod = format!("{node}-pod");
         rig.add_pod(&pod, Some(node), &[("app", &[])]).await;
