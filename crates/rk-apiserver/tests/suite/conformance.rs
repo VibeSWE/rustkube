@@ -3089,7 +3089,10 @@ fn r2_p3_malformed_and_overflow_rv_create_vs_update() {
         let mut upd = cm(&name);
         upd["metadata"]["resourceVersion"] = json!(bad_rv);
         let (c, err) = req(&a, Method::Put, &format!("{CMS}/{name}"), upd);
-        assert_eq!(c, 400, "Update CM with RV={bad_rv} must fail 400: {err}");
+        // Upstream `Store.Update` (`store.go:730`) propagates raw
+        // `strconv.ParseUint` to `responsewriters/status.go:60` (500, empty reason).
+        assert_eq!(c, 500, "Update CM with RV={bad_rv} must fail 500: {err}");
+        assert_eq!(err.get("reason").and_then(Value::as_str).unwrap_or(""), "");
 
         // Custom Resource: same contract.
         let cr_name = format!("p3-w-{idx}");

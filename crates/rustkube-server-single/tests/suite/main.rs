@@ -23032,3 +23032,383 @@ async fn a2_b1_delete_patch_verb_safety_over_https() {
 
     handle.shutdown().await.unwrap();
 }
+
+/// [Audit round 2 DL3] Through the shipped server's HTTPS listener, a `PUT`
+/// on a missing object creates it (`201`) for every kind whose upstream
+/// v1.37.3 strategy sets `AllowCreateOnUpdate` (Service, LimitRange, Role,
+/// RoleBinding, ClusterRole, ClusterRoleBinding), with a ClusterIP allocated
+/// for the Service; a caller holding `update` but not `create` is forbidden,
+/// and an escalating Role is refused by the RBAC CREATE checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a2_dl3_put_on_missing_object_creates_over_https() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let ca = kc.ca_cert_pem.as_str();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    // Discovery exposes all core and RBAC resources tested below with `update`.
+    let (code, core_disc) = raw_https_get(addr, "/api/v1", ca, admin).await;
+    assert_eq!(code, 200, "{core_disc}");
+    let core_disc: serde_json::Value = serde_json::from_str(&core_disc).unwrap();
+    for res in ["services", "services/status", "limitranges", "endpoints"] {
+        assert!(
+            core_disc["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["name"] == res
+                    && r["verbs"]
+                        .as_array()
+                        .is_some_and(|v| v.iter().any(|x| x == "update"))),
+            "discovery /api/v1 missing {res} with update verb: {core_disc}"
+        );
+    }
+    let rbac = "/apis/rbac.authorization.k8s.io/v1";
+    let (code, rbac_disc) = raw_https_get(addr, rbac, ca, admin).await;
+    assert_eq!(code, 200, "{rbac_disc}");
+    let rbac_disc: serde_json::Value = serde_json::from_str(&rbac_disc).unwrap();
+    for res in [
+        "roles",
+        "rolebindings",
+        "clusterroles",
+        "clusterrolebindings",
+    ] {
+        assert!(
+            rbac_disc["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["name"] == res
+                    && r["verbs"]
+                        .as_array()
+                        .is_some_and(|v| v.iter().any(|x| x == "update"))),
+            "discovery {rbac} missing {res} with update verb: {rbac_disc}"
+        );
+    }
+    let rule =
+        r#"[{"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles"],"verbs":["get"]}]"#;
+    let kinds: [(String, String); 6] = [
+        (
+            "/api/v1/namespaces/default/services/dl3-svc".to_owned(),
+            r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"dl3-svc"},
+               "spec":{"selector":{"app":"x"},"ports":[{"port":80}]}}"#
+                .to_owned(),
+        ),
+        (
+            "/api/v1/namespaces/default/limitranges/dl3-lr".to_owned(),
+            r#"{"apiVersion":"v1","kind":"LimitRange","metadata":{"name":"dl3-lr"},
+               "spec":{"limits":[{"type":"Container","default":{"cpu":"100m"}}]}}"#
+                .to_owned(),
+        ),
+        (
+            format!("{rbac}/namespaces/default/roles/dl3-role"),
+            format!(
+                r#"{{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role",
+                    "metadata":{{"name":"dl3-role"}},"rules":{rule}}}"#
+            ),
+        ),
+        (
+            format!("{rbac}/namespaces/default/rolebindings/dl3-rb"),
+            r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding",
+               "metadata":{"name":"dl3-rb"},
+               "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"dl3-role"},
+               "subjects":[{"kind":"User","apiGroup":"rbac.authorization.k8s.io","name":"dl3-alice"}]}"#
+                .to_owned(),
+        ),
+        (
+            format!("{rbac}/clusterroles/dl3-roles-writer"),
+            r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
+               "metadata":{"name":"dl3-roles-writer"},
+               "rules":[{"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles"],
+                         "verbs":["get","update"]}]}"#
+                .to_owned(),
+        ),
+        (
+            format!("{rbac}/clusterrolebindings/dl3-bob"),
+            r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding",
+               "metadata":{"name":"dl3-bob"},
+               "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"dl3-roles-writer"},
+               "subjects":[{"kind":"User","apiGroup":"rbac.authorization.k8s.io","name":"dl3-bob"}]}"#
+                .to_owned(),
+        ),
+    ];
+    for (path, body) in &kinds {
+        let (code, out) =
+            raw_https_http1_write(addr, "PUT", path, "application/json", ca, admin, body).await;
+        assert_eq!(
+            code, 201,
+            "PUT {path} on a missing object must create it: {out}"
+        );
+        let o: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            o["metadata"]["uid"].as_str().is_some_and(|u| !u.is_empty()),
+            "{out}"
+        );
+        assert!(o["metadata"]["creationTimestamp"].is_string(), "{out}");
+        if path.contains("/services/") {
+            assert!(
+                o["spec"]["clusterIP"]
+                    .as_str()
+                    .is_some_and(|ip| !ip.is_empty() && ip != "None"),
+                "Service create-via-PUT must allocate a ClusterIP: {out}"
+            );
+        }
+        if path.contains("/limitranges/") {
+            assert_eq!(
+                o["spec"]["limits"][0]["defaultRequest"]["cpu"], "100m",
+                "LimitRange create-via-PUT must apply Container defaults: {out}"
+            );
+        }
+        let (code, got) = raw_https_get(addr, path, ca, admin).await;
+        assert_eq!(code, 200, "{got}");
+        // A second unconditional PUT is a plain update.
+        let (code, out) =
+            raw_https_http1_write(addr, "PUT", path, "application/json", ca, admin, body).await;
+        assert_eq!(code, 200, "{out}");
+    }
+    // Kinds upstream never creates on update stay 404.
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/configmaps/dl3-cm",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"dl3-cm"}}"#,
+    )
+    .await;
+    assert_eq!(code, 404, "{out}");
+
+    // bob holds get/update (not create) on roles through the PUT-created
+    // ClusterRole + ClusterRoleBinding above.
+    let bob = handle
+        .pki()
+        .issue_client_cert("dl3-bob", vec!["system:authenticated".to_owned()])
+        .unwrap();
+    let bob_creds = Some((bob.cert_pem.as_str(), bob.key_pem.as_str()));
+    let role_path = format!("{rbac}/namespaces/default/roles/dl3-role");
+    wait_until("RBAC syncer publishes dl3-bob's grants", || async {
+        raw_https_get(addr, &role_path, ca, bob_creds).await.0 == 200
+    })
+    .await;
+    let bob_role = format!("{rbac}/namespaces/default/roles/dl3-bob-new");
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        &bob_role,
+        "application/json",
+        ca,
+        bob_creds,
+        &format!(
+            r#"{{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role",
+                "metadata":{{"name":"dl3-bob-new"}},"rules":{rule}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(code, 403, "{out}");
+    assert!(
+        out.contains("cannot create resource \\\"roles\\\""),
+        "{out}"
+    );
+    assert_eq!(raw_https_get(addr, &bob_role, ca, admin).await.0, 404);
+
+    // Once bob may also create, a Role within his authority is created, but
+    // one granting Secrets he does not hold is refused by the escalation
+    // check (CREATE semantics: nothing stored).
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        &format!("{rbac}/clusterroles/dl3-roles-writer"),
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
+           "metadata":{"name":"dl3-roles-writer"},
+           "rules":[{"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles"],
+                     "verbs":["get","update","create"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let role_body = |name: &str, rules: &str| {
+        format!(
+            r#"{{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role",
+                "metadata":{{"name":"{name}"}},"rules":{rules}}}"#
+        )
+    };
+    wait_until("dl3-bob creates a Role within his authority", || {
+        let body = role_body("dl3-bob-new", rule);
+        let bob_role = bob_role.clone();
+        async move {
+            raw_https_http1_write(
+                addr,
+                "PUT",
+                &bob_role,
+                "application/json",
+                ca,
+                bob_creds,
+                &body,
+            )
+            .await
+            .0 == 201
+        }
+    })
+    .await;
+    assert_eq!(raw_https_get(addr, &bob_role, ca, admin).await.0, 200);
+    let esc = format!("{rbac}/namespaces/default/roles/dl3-bob-esc");
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        &esc,
+        "application/json",
+        ca,
+        bob_creds,
+        &role_body(
+            "dl3-bob-esc",
+            r#"[{"apiGroups":[""],"resources":["secrets"],"verbs":["get"]}]"#,
+        ),
+    )
+    .await;
+    assert_eq!(code, 403, "{out}");
+    assert!(
+        out.contains("attempting to grant RBAC permissions not currently held"),
+        "{out}"
+    );
+    assert_eq!(raw_https_get(addr, &esc, ca, admin).await.0, 404);
+
+    // R3 P0: PUT carrying a stale UID on a missing create-on-PUT object returns 409 Conflict
+    // and creates nothing; mismatched UID on an existing ConfigMap also returns 409.
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/endpoints/dl3-uid-absent",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"dl3-uid-absent","uid":"11111111-1111-1111-1111-111111111111","resourceVersion":"12345"}}"#,
+    )
+    .await;
+    assert_eq!(
+        code, 409,
+        "stale-UID PUT on absent Endpoints must 409: {out}"
+    );
+    assert!(
+        out.contains("Precondition failed: UID in precondition: 11111111-1111-1111-1111-111111111111, UID in object meta: "),
+        "{out}"
+    );
+    assert_eq!(
+        raw_https_get(
+            addr,
+            "/api/v1/namespaces/default/endpoints/dl3-uid-absent",
+            ca,
+            admin
+        )
+        .await
+        .0,
+        404
+    );
+
+    // R3 P2-a: PUT services/<name>/status on a missing Service creates it (201) without
+    // allocating a ClusterIP and clears submitted status; GET returns 200.
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/services/dl3-svc-status/status",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"dl3-svc-status"},"spec":{"ports":[{"port":80}]},"status":{"loadBalancer":{"ingress":[{"ip":"1.2.3.4"}]}}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "PUT missing services/x/status must 201: {out}");
+    let st_svc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        st_svc["spec"]
+            .get("clusterIP")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .is_empty(),
+        "Service /status create must not allocate ClusterIP: {out}"
+    );
+    assert_eq!(
+        raw_https_get(
+            addr,
+            "/api/v1/namespaces/default/services/dl3-svc-status",
+            ca,
+            admin
+        )
+        .await
+        .0,
+        200
+    );
+
+    // R3 P2-b: Malformed RV on missing Endpoints -> 500 empty reason; missing ConfigMap -> 404.
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/endpoints/dl3-badrv",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"dl3-badrv","resourceVersion":"bad"}}"#,
+    )
+    .await;
+    assert_eq!(code, 500, "{out}");
+    let badrv: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        badrv
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+        ""
+    );
+
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/configmaps/dl3-missing-badrv",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"dl3-missing-badrv","resourceVersion":"bad"}}"#,
+    )
+    .await;
+    assert_eq!(code, 404, "{out}");
+
+    // R3 P2-c: Dry-run create-via-PUT echoes supplied numeric RV.
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/endpoints/dl3-dryrv?dryRun=All",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"dl3-dryrv","resourceVersion":"12345"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{out}");
+    let dryrv: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(dryrv["metadata"]["resourceVersion"], "12345", "{out}");
+
+    // R3 P2-d: generateName-only body returns undeterminable name error.
+    let (code, out) = raw_https_http1_write(
+        addr,
+        "PUT",
+        "/api/v1/namespaces/default/endpoints/dl3-gen",
+        "application/json",
+        ca,
+        admin,
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"generateName":"dl3-"}}"#,
+    )
+    .await;
+    assert_eq!(code, 400, "{out}");
+    assert!(
+        out.contains("the name of the object (dl3-gen based on URL) was undeterminable: name must be provided"),
+        "{out}"
+    );
+    handle.shutdown().await.unwrap();
+}

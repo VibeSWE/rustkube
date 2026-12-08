@@ -2282,7 +2282,7 @@ where
             // Always pin the store CAS write to the exact revision the patch saw.
             scale.metadata.resource_version = rv_string(read_rev);
             match self
-                .update_scale::<K>(ns, c.name(), &scale, &c.write_opts())
+                .update_scale_patch::<K>(ns, c.name(), &scale, &c.write_opts())
                 .await
             {
                 Err(e) if e.code() == 409 && e.is_storage_race() => {}
@@ -2729,7 +2729,7 @@ where
                 new.meta().name
             )));
         }
-        self.authorize_create_on_update::<K>(ns, name, w.identity)
+        self.authorize_create_on_update::<K>(ns, name, "", w.identity)
             .await?;
         new.meta_mut().resource_version.clear();
         Ok(new)
