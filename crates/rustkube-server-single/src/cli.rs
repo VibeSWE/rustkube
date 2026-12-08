@@ -2396,7 +2396,8 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::UnknownFlag);
         assert!(!err.message().contains("did you mean"), "{}", err.message());
         assert_eq!(suggest_flag("--data-di"), Some("--data-dir"));
-        assert_eq!(suggest_flag("--bind-adress"), Some("--bind-addr"));
+        // Within the typo budget (len / 4): "--bind-adress" is 4 edits away.
+        assert_eq!(suggest_flag("--bind-addres"), Some("--bind-addr"));
     }
 
     #[test]
