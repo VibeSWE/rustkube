@@ -4648,8 +4648,10 @@ mod managed_tests {
     fn termination_log_files_keep_their_created_identity() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let root = std::env::temp_dir().join(format!("rk-kubelet-term-{}", std::process::id()));
-        std::fs::remove_dir_all(&root).ok();
+        let Some(base) = crate::runtime::private_test_tmp("rk-kubelet-term") else {
+            return;
+        };
+        let root = base.join("root");
         let mgr = HostVolumeManager::new(&root, false);
         let max = crate::termination::MAX_CONTAINER_TERMINATION_MESSAGE_LENGTH;
         assert_eq!(
@@ -4747,7 +4749,7 @@ mod managed_tests {
         drop(handle);
         mgr.teardown("pod-t").expect("teardown");
         assert!(!dir.exists());
-        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&base).ok();
     }
 }
 

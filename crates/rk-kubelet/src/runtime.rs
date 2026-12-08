@@ -2415,6 +2415,44 @@ pub fn parse_attempt(id: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// Test-only: a fresh, uniquely named (`pid` + nanos, created exclusively,
+/// mode `0755`) directory under the canonical `temp_dir()` whose ancestry
+/// passes the kubelet-private walk ([`check_private_path`]).
+///
+/// `None` (the reason printed) only when the walk rejects the temp dir's
+/// ancestry for a NON-root euid — e.g. a `TMPDIR` beneath a directory owned
+/// by another user or group-writable without the sticky bit. That is a
+/// property of the test host, not of the code under test; as root any
+/// rejection still panics, so CI never silently skips.
+#[cfg(test)]
+pub(crate) fn private_test_tmp(prefix: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = std::fs::canonicalize(std::env::temp_dir())
+        .expect("temp dir")
+        .join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&base).expect("fresh test dir");
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let probe = base.join("probe");
+    std::fs::create_dir(&probe).expect("probe dir");
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let verdict = check_private_path(&probe, &probe.join("x"));
+    let _cleanup = std::fs::remove_dir(&probe).is_err();
+    match verdict {
+        Ok(()) => Some(base),
+        Err(e) if kubelet_euid() != 0 => {
+            let _cleanup = std::fs::remove_dir_all(&base).is_err();
+            eprintln!(
+                "skipped: temp dir ancestry is not kubelet-private for this non-root uid: {e}"
+            );
+            None
+        }
+        Err(e) => panic!("temp dir ancestry rejected as root: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2460,10 +2498,9 @@ mod tests {
         let chmod = |p: &Path, m: u32| {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod");
         };
-        let base = std::fs::canonicalize(std::env::temp_dir())
-            .expect("tmp")
-            .join(format!("rk-kubelet-private-{}", std::process::id()));
-        let _fresh = std::fs::remove_dir_all(&base).is_err();
+        let Some(base) = super::private_test_tmp("rk-kubelet-private") else {
+            return;
+        };
         let root = base.join("root");
         let vol = root.join("pods/u/volumes/v");
         std::fs::create_dir_all(&vol).expect("mkdir");
