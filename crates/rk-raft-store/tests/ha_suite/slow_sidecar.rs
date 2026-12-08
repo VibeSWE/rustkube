@@ -152,7 +152,11 @@ fn wait_leader(stores: &BTreeMap<NodeId, HaRaftStore>) -> (NodeId, u64) {
 }
 
 /// Transitions a stable leader never produces.
-const CHURN: [&str; 3] = ["leader_stepped_down", "election_started", "pre_vote_started"];
+const CHURN: [&str; 3] = [
+    "leader_stepped_down",
+    "election_started",
+    "pre_vote_started",
+];
 
 fn is_campaign_or_step_down(o: &RaftObservation) -> bool {
     matches!(o, RaftObservation::Transition(t) if CHURN.contains(&t.transition.event()))
@@ -209,7 +213,10 @@ fn slow_sidecar_fsync_never_stalls_the_event_loop() {
     });
     armed.store(false, Ordering::Release);
     assert!(writes >= 2, "only {writes} writes in {LOAD:?}");
-    assert!(reads.iter().all(|&n| n >= 1), "reads per replica: {reads:?}");
+    assert!(
+        reads.iter().all(|&n| n >= 1),
+        "reads per replica: {reads:?}"
+    );
     for (id, store) in &stores {
         let n = writes.saturating_sub(1);
         assert_eq!(
@@ -242,7 +249,14 @@ fn slow_sidecar_fsync_never_stalls_the_event_loop() {
         .filter(|o| matches!(o, RaftObservation::LoopStall { .. }))
         .collect();
     assert!(stalls.is_empty(), "event_loop_stalled: {stalls:?}");
-    let churn: Vec<_> = after.iter().filter(|o| is_campaign_or_step_down(o)).collect();
+    let churn: Vec<_> = after
+        .iter()
+        .filter(|o| is_campaign_or_step_down(o))
+        .collect();
     assert!(churn.is_empty(), "leadership churned: {churn:?}");
-    assert_eq!((now_leader, now_term), (leader, term), "leader / term moved");
+    assert_eq!(
+        (now_leader, now_term),
+        (leader, term),
+        "leader / term moved"
+    );
 }

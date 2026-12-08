@@ -645,7 +645,9 @@ fn apply_raft_timing(node: &mut NodeConfig, election_ticks: u32) {
     node.election_ticks = election_ticks;
     node.heartbeat_ticks = HA_HEARTBEAT_TICKS;
     // A ReadIndex barrier never times out before a full (randomized) election window.
-    node.read_timeout_ticks = node.read_timeout_ticks.max(election_ticks.saturating_mul(2));
+    node.read_timeout_ticks = node
+        .read_timeout_ticks
+        .max(election_ticks.saturating_mul(2));
 }
 
 fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, ServerError> {
@@ -1389,7 +1391,13 @@ mod tests {
             };
             c.validate().unwrap();
         }
-        for bad in [0, 1, HA_HEARTBEAT_TICKS, MAX_HA_ELECTION_TICKS + 1, u32::MAX] {
+        for bad in [
+            0,
+            1,
+            HA_HEARTBEAT_TICKS,
+            MAX_HA_ELECTION_TICKS + 1,
+            u32::MAX,
+        ] {
             let c = HaVoterConfig {
                 election_ticks: bad,
                 ..cfg.clone()
@@ -1404,7 +1412,11 @@ mod tests {
         assert_eq!((node.election_ticks, node.read_timeout_ticks), (10, 30));
         apply_raft_timing(&mut node, DEFAULT_HA_ELECTION_TICKS);
         assert_eq!(
-            (node.election_ticks, node.heartbeat_ticks, node.read_timeout_ticks),
+            (
+                node.election_ticks,
+                node.heartbeat_ticks,
+                node.read_timeout_ticks
+            ),
             (20, 2, 40)
         );
         let mut node = NodeConfig::new(1, 1);

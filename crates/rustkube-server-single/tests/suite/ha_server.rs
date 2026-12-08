@@ -1893,7 +1893,8 @@ fn raft_event(line: &str) -> Option<&str> {
     if !line.split_whitespace().any(|t| t == "component=raft") {
         return None;
     }
-    line.split_whitespace().find_map(|t| t.strip_prefix("event="))
+    line.split_whitespace()
+        .find_map(|t| t.strip_prefix("event="))
 }
 
 /// The numeric `key=<n>` field of a structured log line.
@@ -2010,7 +2011,17 @@ async fn ha_slow_sidecar_fsync_never_stalls_raft_or_answers_503() {
         .unwrap();
         let path = "/api/v1/namespaces/default/configmaps";
         let addr = cluster.api_addrs[&writer];
-        match https_call(addr, "POST", path, &kc.ca_cert_pem, creds, None, Some(&body)).await {
+        match https_call(
+            addr,
+            "POST",
+            path,
+            &kc.ca_cert_pem,
+            creds,
+            None,
+            Some(&body),
+        )
+        .await
+        {
             Ok((201, _, _)) => statuses.push(201),
             Ok((code, _, resp)) => {
                 statuses.push(code);
@@ -2092,7 +2103,10 @@ fn raft_election_ticks_out_of_range_fails_closed_on_the_real_binary() {
             );
         }
     }
-    assert!(!dir.path().join("data").exists(), "a refused flag wrote state");
+    assert!(
+        !dir.path().join("data").exists(),
+        "a refused flag wrote state"
+    );
 }
 
 /// `--raft-election-ticks` reaches the running replica: with 50 ms ticks and
