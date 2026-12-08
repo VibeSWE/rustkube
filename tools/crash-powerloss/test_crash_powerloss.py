@@ -3834,9 +3834,34 @@ def snapshot_runtime_resources(
     return {"entries": sorted(entries), "mounts": sorted(mounts)}
 
 
+_CNI_HOST_LOCAL_META_RE = re.compile(r"^(.*/cni/networks/[^/]+)/(lock|last_reserved_ip\.[0-9]+)$")
+_CNI_HOST_LOCAL_DIR_RE = re.compile(r"^(.*/cni/networks/[^/]+)$")
+
+
+def _filter_cni_host_local_bookkeeping(new_entries: set[str], cur_entries: set[str]) -> set[str]:
+    """Ignore ONLY CNI host-local's persistent `lock` and `last_reserved_ip.<N>` bookkeeping files.
+
+    Any leftover per-IP lease file (e.g. `10.244.0.2`) or unexpected file in a CNI network dir
+    is NEVER ignored and still fails the leak check.
+    """
+    filtered = {e for e in new_entries if not _CNI_HOST_LOCAL_META_RE.match(e)}
+    out: set[str] = set()
+    for e in filtered:
+        m = _CNI_HOST_LOCAL_DIR_RE.match(e)
+        if m:
+            prefix = e + "/"
+            children = [c for c in cur_entries if c.startswith(prefix)]
+            if children and all(_CNI_HOST_LOCAL_META_RE.match(c) for c in children):
+                continue
+        out.add(e)
+    return out
+
+
 def resource_leaks(base: dict[str, list[str]], cur: dict[str, list[str]]) -> list[str]:
     """Entries / mounts present now but absent from `base` (each is a leaked resource)."""
-    out = [f"entry:{e}" for e in sorted(set(cur.get("entries", ())) - set(base.get("entries", ())))]
+    cur_entries = set(cur.get("entries", ()))
+    new_entries = _filter_cni_host_local_bookkeeping(cur_entries - set(base.get("entries", ())), cur_entries)
+    out = [f"entry:{e}" for e in sorted(new_entries)]
     out += [f"mount:{m}" for m in sorted(set(cur.get("mounts", ())) - set(base.get("mounts", ())))]
     return out
 
