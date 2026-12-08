@@ -1724,6 +1724,7 @@ where
     // -----------------------------------------------------------------------
 
     /// LIST of custom resources at the request version.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn cr_list(
         &self,
         r: &CrRef,

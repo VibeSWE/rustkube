@@ -2289,6 +2289,7 @@ mod tests {
     /// returns `200` (not `410`) when a continuation's pin lease is evicted
     /// while the revision is still retained in the delta ring.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn b4_fixfwd_3_server_store_api_pipeline_continues_after_lease_eviction() {
         let store = ServerStore::single(mem_raft(), None);
         let api = rk_apiserver::ApiPipeline::new(store.clone());
