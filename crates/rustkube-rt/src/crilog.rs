@@ -928,6 +928,133 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn fnv1a64(h: u64, bytes: &[u8]) -> u64 {
+        bytes.iter().fold(h, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    /// Timestamps across second/day/month/year boundaries (incl. leap days), nanos
+    /// `0` and `999_999_999`, pre-epoch (clamped), and years past 9999.
+    fn golden_times() -> Vec<SystemTime> {
+        let mut v = vec![UNIX_EPOCH];
+        v.extend(UNIX_EPOCH.checked_sub(Duration::from_secs(1)));
+        for (secs, nanos) in [
+            (0, 999_999_999),
+            (59, 999_999_999),
+            (86_399, 999_999_999),
+            (86_400, 0),
+            (946_684_799, 999_999_999), // 1999-12-31T23:59:59.999999999
+            (946_684_800, 0),           // 2000-01-01
+            (951_782_399, 1),           // 2000-02-28T23:59:59
+            (951_782_400, 0),           // 2000-02-29
+            (951_868_799, 999_999_999),
+            (951_868_800, 5),    // 2000-03-01
+            (1_709_164_800, 42), // 2024-02-29
+            (1_796_299_200, 5),
+            (4_107_542_399, 999_999_999),   // 2100-02-28T23:59:59
+            (4_107_542_400, 0),             // 2100-03-01
+            (253_402_300_799, 999_999_999), // 9999-12-31T23:59:59
+            (253_402_300_800, 0),           // 10000-01-01
+            (1 << 40, 123_456_789),
+        ] {
+            v.extend(UNIX_EPOCH.checked_add(Duration::new(secs, nanos)));
+        }
+        // A sweep over every month end of several years with varied nanos.
+        for k in 0..240u64 {
+            let secs = 1_704_067_199 + k * (7 * 86_400 + 3_599);
+            let nanos = u32::try_from((k * 7_777_777) % 1_000_000_000).unwrap();
+            v.extend(UNIX_EPOCH.checked_add(Duration::new(secs, nanos)));
+        }
+        v
+    }
+
+    /// Golden (captured from the `write!` formatter at 87613e85): FNV-1a 64 over the
+    /// bytes `CriLog` writes for a varied fixture (both streams, empty / partial /
+    /// over-`MAX_PARTIAL` / unicode / split-UTF-8 lines, `flush_partial`, `finish`)
+    /// followed by `push_rfc3339_nanos` of every [`golden_times`] instant.
+    #[test]
+    fn golden_written_log_bytes() {
+        const GOLDEN: u64 = 0; // owner pins from 87613e85
+        let dir = tmpdir("golden");
+        let live = dir.join("ctr").join("0.log");
+        let policy = RotationPolicy {
+            max_size: 0,
+            max_files: 1,
+        };
+        let mut log = CriLog::open(&dir, &live, policy).unwrap();
+        let times = golden_times();
+        let long: Vec<u8> = b"abcdefghijklmnopqrstuvwxyz0123456789"
+            .iter()
+            .copied()
+            .cycle()
+            .take(MAX_PARTIAL * 2 + 123)
+            .collect();
+        let unicode = "héllo wörld ✓ 日本語 🚀".as_bytes();
+        let (u_head, u_tail) = unicode.split_at(8); // inside a multi-byte char
+        let raw: Vec<u8> = (0..=255u8).filter(|&b| b != b'\n').collect();
+        let exact = vec![b'x'; MAX_PARTIAL];
+        let steps: Vec<&[u8]> = vec![
+            &b"hello\n"[..],
+            &b""[..],
+            &b"\n\n\n"[..],
+            &b"partial"[..],
+            &b"ly done\n"[..],
+            unicode,
+            &b"\n"[..],
+            u_head,
+            u_tail,
+            &b"\n"[..],
+            long.as_slice(),
+            &b"\n"[..],
+            long.as_slice(),
+            raw.as_slice(),
+            &b"\r\n"[..],
+            exact.as_slice(),
+            &b"\n"[..],
+            exact.as_slice(),
+            exact.as_slice(),
+            &b"tail\nnext\nunterminated"[..],
+        ];
+        let mut splitters = [LineSplitter::default(), LineSplitter::default()];
+        let streams = [StreamKind::Stdout, StreamKind::Stderr];
+        let mut buf = Vec::new();
+        let mut t = times.iter().copied().cycle();
+        for (n, data) in steps.iter().enumerate() {
+            for (sp, stream) in splitters.iter_mut().zip(streams) {
+                let now = t.next().unwrap();
+                buf.clear();
+                sp.feed(&mut buf, now, stream, data);
+                if n % 5 == 4 {
+                    sp.flush_partial(&mut buf, now, stream);
+                }
+                log.append(&buf, now).unwrap();
+            }
+        }
+        for (sp, stream) in splitters.iter_mut().zip(streams) {
+            let now = t.next().unwrap();
+            buf.clear();
+            sp.finish(&mut buf, now, stream);
+            sp.finish(&mut buf, now, stream);
+            push_cri_line(&mut buf, now, stream, true, b"direct F");
+            push_cri_line(&mut buf, now, stream, false, b"");
+            log.append(&buf, now).unwrap();
+        }
+        let mut written = std::fs::read(&live).unwrap();
+        for &ts in &times {
+            push_rfc3339_nanos(&mut written, ts);
+            written.push(b'|');
+        }
+        let h = fnv1a64(0xcbf2_9ce4_8422_2325, &written);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            h,
+            GOLDEN,
+            "golden_written_log_bytes fnv1a64={h:#018x} len={}",
+            written.len()
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
