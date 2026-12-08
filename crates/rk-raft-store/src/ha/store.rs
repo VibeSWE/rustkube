@@ -491,7 +491,7 @@ impl HaRaftStore {
     {
         let (id, stack) = (cfg.ha.node.id, cfg.thread_stack_bytes);
         let (replica, writer) = Replica::open(cfg.ha, wal_store, &mut ckpts)?;
-        let reads = (cfg.queue_capacity, cfg.read_consistency);
+        let reads = (cfg.queue_capacity, cfg.read_consistency, cfg.on_poison);
         let (shared, tx, rx, inbound) = Self::channels(reads, &replica);
         let transport = transport(inbound)?;
         let ckpts = Arc::new(Mutex::new(ckpts));
@@ -527,7 +527,7 @@ impl HaRaftStore {
     /// Non-generic half of [`Self::open`]: the loop queue, the shared state and the
     /// transport's inbound callback.
     fn channels(
-        (queue_capacity, read_consistency): (usize, ReadConsistency),
+        (queue_capacity, read_consistency, on_poison): (usize, ReadConsistency, Option<fn(&str)>),
         replica: &Replica,
     ) -> (Arc<Shared>, SyncSender<Cmd>, Receiver<Cmd>, Inbound) {
         let capacity = queue_capacity.max(1);
@@ -542,7 +542,7 @@ impl HaRaftStore {
             closed: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
             poison_reason: Mutex::new(None),
-            on_poison: cfg.on_poison,
+            on_poison,
             slot: replica.mvcc_slot(),
             leader: AtomicU64::new(replica.node().leader()),
             term: AtomicU64::new(replica.node().term()),
