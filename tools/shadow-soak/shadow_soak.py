@@ -289,6 +289,7 @@ MIRROR_COUNTERS = (
     "rk_shadow_mirror_bookmarks_total",
     "rk_shadow_mirror_owner_repairs_total",
     "rk_shadow_mirror_held_retries_total",
+    "rk_shadow_mirror_contended_deferrals_total",
 )
 #: `rk_shadow_mirror_*` gauges from `MirrorMetrics::encode_prometheus`.
 MIRROR_GAUGES = (

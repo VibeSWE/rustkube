@@ -3,6 +3,15 @@ Usage: rustkube-server-single server --single-node [OPTIONS]
        rustkube-server-single server --ha-cluster --disable-agent --node-id <ID> --initial-cluster <SPEC> --pki-dir <DIR> [OPTIONS]
        rustkube-server-single server --ha-voter --node-id <ID> --initial-cluster <SPEC> [HA VOTER OPTIONS]
        rustkube-server-single ha-pki --out <DIR> [--voters 1,2,3] [--dns-suffix <SUFFIX>] [--san <HOST|IP>]...
+       rustkube-server-single store delete-key --data-dir <PATH> [--dry-run] <KEY>
+       rustkube-server-single preflight [--data-dir <PATH>] [--adopt-k3s-local-path] [--no-local-csi]
+       rustkube-server-single csi-clear-stale-publication --data-dir <PATH> --volume <ID> --target <PATH> --confirm-consumers-stopped
+
+Offline Store Maintenance:
+  store delete-key --data-dir <PATH> [--dry-run] [--wal-segment-mib <N>] [--wal-slots <N>] [--wal-fdatasync] [--allow-volatile-wal] [--] <KEY>
+                               Inspect (--dry-run, read-only) or durably delete one raw KV key
+                               from a stopped single-node store (refuses while locked or if any
+                               expected WAL segment is missing/mismatched)
 
 Options:
   --single-node                Run single-node control plane + kubelet
@@ -19,8 +28,9 @@ Options:
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
                                logs, exec, attach, port-forward and nodes/proxy to
                                the API server (default: 0 = ephemeral; upstream uses 10250)
-  --proxy-backend-ca <PATH>    PEM CA bundle that https pod/service/node backends of */proxy
-                               may chain to, besides the cluster CA (always verified)
+  --proxy-backend-ca <PATH>    PEM CA bundle that https node-port backends of nodes/proxy
+                               may chain to, besides the cluster CA (always verified; https
+                               pod/service backends are not verified, as upstream)
   --service-cidr <CIDR[,CIDR]> Service ClusterIP range, single or dual-stack v4,v6 (default: 10.96.0.0/12)
   --service-cluster-ip-range <CIDR[,CIDR]>
                                Alias for --service-cidr (upstream kube-apiserver flag name)
@@ -85,13 +95,18 @@ Options:
                                PSI some avg10 % accelerating soft eviction (default: memory=20,io=20)
   --eviction-psi-min <EXPR>    Optional minimum PSI some avg10 % required to evict (default: off)
   --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
-  --audit-log <PATH>           Append JSON-lines audit log to PATH
+  --adopt-k3s-local-path       Opt in to adopting /var/lib/rancher/k3s/storage into the
+                               built-in local.csi.rustkube.io driver (Retain policy; requires
+                               source PVs patched to Retain and per-PV ownership-handoff)
+  --audit-log <PATH>           Append audit log to PATH (RustKube native JSON-lines schema,
+                               not Kubernetes audit.k8s.io/v1 Event)
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
   --wal-slots <N>              Number of WAL ring slots (default: 4 single-node, 8 HA)
   --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
   --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
   --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
+  --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
   --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
                                keep renewing their certs, but no new node can enroll
   --bootstrap-token <ID.SECRET>
@@ -151,7 +166,9 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
   --raft-bind-addr <ADDR:PORT> Peer mTLS listener (default: own --initial-cluster entry)
   --raft-tls-dir <PATH>        `ha-pki` output (default: --pki-dir if ca.der exists, else <data-dir>/raft-tls)
   --raft-dns-suffix <SUFFIX>   Peer certificate SAN suffix (default: raft.rustkube.local)
-  --raft-tick-ms <N>           Raft tick (default: 100; election timeout 10-20 ticks)
+  --raft-tick-ms <N>           Raft tick (default: 100)
+  --raft-election-ticks <N>    Base Raft election timeout in ticks, randomized up to 2x
+                               (default: 20; 3..=600)
   --leader-elect-lease-duration-ms <N>
                                HA controller/scheduler Lease duration ms (default: 15000)
   --leader-elect-renew-deadline-ms <N>

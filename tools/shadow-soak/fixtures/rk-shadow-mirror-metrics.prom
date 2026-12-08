@@ -31,6 +31,9 @@ rk_shadow_mirror_owner_repairs_total 0
 # HELP rk_shadow_mirror_held_retries_total Total relists run to re-evaluate held objects (separate from owner repairs).
 # TYPE rk_shadow_mirror_held_retries_total counter
 rk_shadow_mirror_held_retries_total 0
+# HELP rk_shadow_mirror_contended_deferrals_total Total objects deferred (held) because the target object kept changing under every bounded write attempt.
+# TYPE rk_shadow_mirror_contended_deferrals_total counter
+rk_shadow_mirror_contended_deferrals_total 0
 # HELP rk_shadow_mirror_crds_mirrored Current number of CRDs mirrored and established on target.
 # TYPE rk_shadow_mirror_crds_mirrored gauge
 rk_shadow_mirror_crds_mirrored 7
