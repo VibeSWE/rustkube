@@ -78,7 +78,7 @@ pub(crate) enum StoreLayout {
 
 impl StoreLayout {
     /// `(WAL dir, checkpoint dir)` names relative to [`Self::open_base`]'s fd.
-    const fn leaves(self) -> (&'static str, &'static str) {
+    pub(crate) const fn leaves(self) -> (&'static str, &'static str) {
         match self {
             Self::Single | Self::Ha => (WAL_DIR_NAME, CHECKPOINT_DIR_NAME),
             Self::Shim => (LEGACY_WAL_SUBDIR, LEGACY_CHECKPOINT_SUBDIR),
@@ -86,7 +86,7 @@ impl StoreLayout {
     }
 
     /// Path of the directory holding [`Self::leaves`].
-    fn base_path(self, data_dir: &Path) -> PathBuf {
+    pub(crate) fn base_path(self, data_dir: &Path) -> PathBuf {
         match self {
             Self::Single => data_dir.join(STORE_SUBDIR),
             Self::Ha => data_dir.join(HA_SUBDIR),
@@ -96,7 +96,7 @@ impl StoreLayout {
 
     /// Opens the directory holding [`Self::leaves`] relative to the pinned data dir
     /// (`O_NOFOLLOW`; the data dir itself for the shim layout).
-    fn open_base(self, src: &SourceDir, data_dir: &Path) -> Result<OwnedFd> {
+    pub(crate) fn open_base(self, src: &SourceDir, data_dir: &Path) -> Result<OwnedFd> {
         match self {
             Self::Single => src.subdir(STORE_SUBDIR, "store directory"),
             Self::Ha => src.subdir(HA_SUBDIR, "HA store directory"),
@@ -184,7 +184,7 @@ fn ha_cold_save_refused(data_dir: &Path) -> crate::Error {
     err(
         ErrorKind::Refused,
         format!(
-            "`{}` holds an HA voter store (`{HA_SUBDIR}/`, or an `rk-etcd-shim` raft-ha voter), which cannot be opened for a cold single-voter save (that would write a standalone WAL entry into an HA voter): use --from-checkpoint to snapshot its newest HA checkpoint read-only",
+            "`{}` holds an HA voter store (`{HA_SUBDIR}/`, or an `rk-etcd-shim` raft-ha voter), which cannot be opened for a cold single-voter save (that would write a standalone WAL entry into an HA voter): save every stopped voter's committed state with --ha-data-dirs, or use --from-checkpoint to snapshot its newest HA checkpoint read-only",
             data_dir.display()
         ),
     )
@@ -254,7 +254,7 @@ pub struct CaptureMeta {
 }
 
 /// Borrowed live keyspace in ascending key order.
-enum Entries<'a> {
+pub(crate) enum Entries<'a> {
     Snap(&'a Snapshot),
     Slice(&'a [KvEntry]),
 }
@@ -270,7 +270,7 @@ impl Entries<'_> {
 
 /// Optional per-entry TTL metadata paired with [`Entries`].
 #[derive(Clone, Copy)]
-enum TtlSource<'a> {
+pub(crate) enum TtlSource<'a> {
     None,
     /// `key -> ttl_secs` captured atomically alongside an MVCC snapshot.
     Map(&'a BTreeMap<Bytes, u32>),
@@ -354,7 +354,7 @@ pub fn write_archive(
     )
 }
 
-fn save_to(
+pub(crate) fn save_to(
     out: &OutputFile,
     path: &Path,
     entries: &Entries<'_>,
@@ -438,7 +438,10 @@ pub fn save_live(store: &RaftStore, path: &Path, opts: &SaveOptions) -> Result<S
 /// archive identity and the strict-recovery dispatch of [`save_data_dir`] derive from the
 /// very same read, so a manifest vanishing between two reads can never pair the restored
 /// identity with a lenient open (Astra 6.2 R5 P1-3).
-fn identity_for(manifest: Option<&ClusterManifest>, opts: &SaveOptions) -> SourceIdentity {
+pub(crate) fn identity_for(
+    manifest: Option<&ClusterManifest>,
+    opts: &SaveOptions,
+) -> SourceIdentity {
     let mut id = manifest.map_or_else(SourceIdentity::default, |m| SourceIdentity {
         voters: m.voters.iter().map(ToString::to_string).collect(),
         cluster_id: m.cluster_id.clone(),

@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! rustkube ctl snapshot save    <FILE> --data-dir DIR [--from-checkpoint] [--force] [-o json]
+//! rustkube ctl snapshot save    <FILE> --ha-data-dirs D1,D2,D3 --fence-rev R [--ha-voter-count N]
 //! rustkube ctl snapshot restore <FILE> --data-dir DIR --name NODE [--initial-cluster n1=URL,…]
 //!                                      [--cluster-id ID] [--initial-cluster-token T] [--force]
 //! rustkube ctl snapshot restore <FILE> --data-dir-root ROOT --initial-cluster n1=URL,n2=URL,n3=URL
