@@ -60,6 +60,9 @@
 //!   unreleased `"HV"` / `"HW"` sidecars and lineage-free authoritative or wire HA
 //!   snapshots fail closed without touching the WAL, `P1-2` only an unassigned joining
 //!   learner ever adopts a lineage).
+//! * [`transitions`] — election / leader-change observability: every role, term and
+//!   leader transition recorded with reason, elapsed and idle ticks, bounded when not
+//!   drained, and delivered by the threaded store to its observer.
 
 #![allow(
     clippy::unwrap_used,
@@ -96,4 +99,5 @@ mod regress_r7;
 mod regress_r8;
 mod regress_r9;
 mod sim;
+mod transitions;
 mod ttl_expiry;

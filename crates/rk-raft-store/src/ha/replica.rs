@@ -410,6 +410,9 @@ pub struct ReplicaStats {
     pub forwards_dropped: u64,
     /// Writes refused for the forwarding budget or cancelled before being sent.
     pub forwards_shed: u64,
+    /// Local linearizable read barriers that failed for lack of a confirmed leader
+    /// (no leader known, leadership lost, or the ReadIndex round failed / timed out).
+    pub read_barriers_failed: u64,
 }
 
 #[derive(Debug)]
@@ -1543,6 +1546,18 @@ impl Replica {
         &self.cfg
     }
 
+    /// [`ReplicaStats::read_barriers_failed`] without copying every counter.
+    #[must_use]
+    pub fn read_barriers_failed(&self) -> u64 {
+        self.stats.read_barriers_failed
+    }
+
+    /// Pops the oldest unreported role / term / leader transition of the consensus core
+    /// ([`RaftNode::pop_transition`]).
+    pub fn pop_transition(&mut self) -> Option<crate::ha::observe::RoleTransition> {
+        self.node.pop_transition()
+    }
+
     // ------------------------------------------------------------------ inputs
 
     /// Logical clock tick.
@@ -2476,6 +2491,9 @@ impl Replica {
                 }
             }
             NodeEvent::ReadFailed { ctx } => {
+                if self.reads.contains_key(&ctx) {
+                    self.stats.read_barriers_failed += 1;
+                }
                 self.fail_read(
                     ctx,
                     "linearizable read barrier failed (no confirmed leader)",
