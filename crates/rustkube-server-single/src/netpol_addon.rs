@@ -1,0 +1,247 @@
+//! Native NetworkPolicy enforcement add-on (`--network-policy=native|off`).
+//!
+//! * `native`: ensures the `br_netfilter` precondition for bridged CNIs
+//!   ([`rk_proxy::bridge_nf`]; degraded, never claimed, when it cannot), an
+//!   exclusive [`TableOwnership`] lock on `inet rustkube_netpol`, then
+//!   [`NetpolController`] over the netlink backend; startup waits for its
+//!   first successful sync (readiness gate).
+//!   On stop the table is left in place on purpose (fail-closed, see
+//!   [`rk_proxy::netpol`]).
+//! * `off` (default until the end-to-end gate passes): a table left by an earlier native run on this node is removed, so
+//!   its fail-closed gate cannot keep dropping new pods; nothing else runs.
+//!
+//! A warning is logged when a NetworkPolicy-enforcing CNI (Cilium, Calico)
+//! is detected, so operators can pick `off`.
+
+use std::net::IpAddr;
+use std::path::Path;
+
+use rk_client_api::RkClient;
+use rk_informer::{SharedInformerFactory, ShutdownController};
+use rk_proxy::bridge_nf::{self, BRIDGE_NF_FIX, BridgeNfOutcome, SysBridgeHost};
+use rk_proxy::netpol::detect_enforcing_cni;
+use rk_proxy::rk_netpol::Cidr;
+use rk_proxy::rk_netpol_nft::{NETPOL_OWNER_PREFIX, NETPOL_TABLE, NetpolApplier};
+use rk_proxy::rk_proxy_nft::{NetlinkNftBackend, TableOwnership};
+use rk_proxy::{NetpolController, NetpolControllerConfig, NetworkPolicyMode};
+use tokio::task::JoinHandle;
+
+use crate::config::ServerConfig;
+use crate::error::{ServerError, err_server};
+use crate::log;
+
+/// A running native NetworkPolicy controller.
+pub(crate) struct NetpolRuntime {
+    stop: ShutdownController,
+    task: JoinHandle<Result<(), rk_proxy::ProxyError>>,
+    _ownership: TableOwnership,
+}
+
+/// This node's owner marker: stable across restarts (so a restarted agent
+/// re-adopts its own table) and distinct per node (so a table another
+/// node's agent left in a shared netns is refused, never taken over).
+#[must_use]
+pub fn netpol_owner_marker(node_name: &str) -> Vec<u8> {
+    let node: String = node_name
+        .chars()
+        .filter(char::is_ascii_graphic)
+        .take(96)
+        .collect();
+    format!("{NETPOL_OWNER_PREFIX}{node}").into_bytes()
+}
+
+/// Logs a warning when the CNI config directory or host interfaces show a
+/// CNI that enforces NetworkPolicy itself.
+fn warn_on_enforcing_cni(node: &str, conf_dir: &Path) {
+    let names: Vec<String> = std::fs::read_dir(conf_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let ifaces: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let iface_refs: Vec<&str> = ifaces.iter().map(String::as_str).collect();
+    if let Some(cni) = detect_enforcing_cni(names.iter().map(String::as_str), &iface_refs) {
+        log::warn(
+            "netpol",
+            "enforcing_cni_detected",
+            format!(
+                "node={} cni={cni} hint={}",
+                log::quote_value(node),
+                log::quote_value(
+                    "this CNI enforces NetworkPolicy itself; consider --network-policy=off"
+                )
+            ),
+        );
+    }
+}
+
+/// `--network-policy=off`: removes a table an earlier native run left.
+async fn remove_stale_table(node: &str) -> Result<(), ServerError> {
+    let res = tokio::task::spawn_blocking(|| {
+        let backend = NetlinkNftBackend::open()?;
+        NetpolApplier::remove_table(&backend)
+    })
+    .await
+    .map_err(|e| err_server(format!("netpol cleanup task: {e}")))?;
+    match res {
+        Ok(true) => log::info(
+            "netpol",
+            "stale_table_removed",
+            format!("node={} table={NETPOL_TABLE}", log::quote_value(node)),
+        ),
+        Ok(false) => {}
+        Err(e) => log::warn(
+            "netpol",
+            "stale_table_kept",
+            format!(
+                "node={} error={}",
+                log::quote_value(node),
+                log::quote_value(&e.to_string())
+            ),
+        ),
+    }
+    Ok(())
+}
+
+/// Ensures the `br_netfilter` precondition (host netns) and logs an error
+/// naming the fix when it cannot be ensured.
+fn ensure_bridge_netfilter(node: &str, conf_dir: &Path) -> BridgeNfOutcome {
+    let outcome = bridge_nf::ensure(&mut SysBridgeHost::new(conf_dir));
+    match &outcome {
+        BridgeNfOutcome::Failed(why) => log::error(
+            "netpol",
+            "bridge_netfilter_unavailable",
+            format!(
+                "node={} error={} impact={} fix={}",
+                log::quote_value(node),
+                log::quote_value(why),
+                log::quote_value("same-node bridged pod traffic is NOT enforced"),
+                log::quote_value(BRIDGE_NF_FIX)
+            ),
+        ),
+        BridgeNfOutcome::Enabled { loaded_module } => log::info(
+            "netpol",
+            "bridge_netfilter_enabled",
+            format!(
+                "node={} loaded_module={loaded_module}",
+                log::quote_value(node)
+            ),
+        ),
+        BridgeNfOutcome::NotNeeded | BridgeNfOutcome::AlreadyEnabled => {}
+    }
+    outcome
+}
+
+/// Starts enforcement per `config.network_policy` (`None` for `off`) and
+/// waits for the first sync, bounded by `deadline`.
+///
+/// # Errors
+/// Ownership/backend failures, the controller exiting before its first
+/// sync, or the deadline passing.
+pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
+    config: &ServerConfig,
+    client: &C,
+    deadline: tokio::time::Instant,
+) -> Result<Option<NetpolRuntime>, ServerError> {
+    let node = config.node_name.as_str();
+    if config.network_policy == NetworkPolicyMode::Off {
+        remove_stale_table(node).await?;
+        return Ok(None);
+    }
+    warn_on_enforcing_cni(node, &config.cni.conf_dir);
+    let bridge = ensure_bridge_netfilter(node, &config.cni.conf_dir);
+    let ownership = TableOwnership::acquire(NETPOL_TABLE)
+        .map_err(|e| err_server(format!("netpol table ownership: {e}")))?;
+    let backend = NetlinkNftBackend::open()
+        .map_err(|e| err_server(format!("netpol netlink backend: {e}")))?;
+    let mut cfg = NetpolControllerConfig::for_node(node);
+    let pc = config.pod_cidr;
+    cfg.extra_gate_cidrs
+        .extend(Cidr::new(IpAddr::V4(pc.addr), pc.prefix));
+    // Exported on the server's `/metrics` (joined agents serve none).
+    let ctl = NetpolController::new(cfg, backend, netpol_owner_marker(node))
+        .map_err(|e| err_server(format!("netpol controller: {e}")))?
+        .with_metrics(rk_metrics::global().proxy())
+        .with_precondition_failure(bridge.failure().is_some());
+    let handle = ctl.handle();
+    let stop = ShutdownController::new();
+    let sig = stop.signal();
+    let client = client.clone();
+    let task = tokio::spawn(async move {
+        let factory = SharedInformerFactory::new(client);
+        Box::pin(ctl.run(&factory, sig)).await
+    });
+    let rt = NetpolRuntime {
+        stop,
+        task,
+        _ownership: ownership,
+    };
+    tokio::select! {
+        () = tokio::time::sleep_until(deadline) => {
+            stop_netpol(rt).await;
+            Err(err_server("timed out waiting for the first NetworkPolicy sync"))
+        }
+        ok = handle.wait_synced() => if ok {
+            if bridge.failure().is_some() {
+                log::error(
+                    "netpol",
+                    "started_degraded",
+                    format!(
+                        "node={} mode=native enforced=routed-only hint={}",
+                        log::quote_value(node),
+                        log::quote_value(BRIDGE_NF_FIX)
+                    ),
+                );
+            } else {
+                log::info("netpol", "started", format!("node={} mode=native", log::quote_value(node)));
+            }
+            Ok(Some(rt))
+        } else {
+            let detail = match rt.task.await {
+                Ok(Err(e)) => e.to_string(),
+                Ok(Ok(())) => "exited".to_owned(),
+                Err(e) => e.to_string(),
+            };
+            Err(err_server(format!("NetworkPolicy controller failed before its first sync: {detail}")))
+        },
+    }
+}
+
+/// Stops the controller; the table stays (fail-closed).
+pub(crate) async fn stop_netpol(rt: NetpolRuntime) {
+    rt.stop.shutdown();
+    match rt.task.await {
+        Ok(Ok(())) => log::info("netpol", "stopped", "table=kept"),
+        Ok(Err(e)) => log::error(
+            "netpol",
+            "stop_failed",
+            format!("error={}", log::quote_value(&e.to_string())),
+        ),
+        Err(e) => log::error(
+            "netpol",
+            "stop_failed",
+            format!("error={}", log::quote_value(&e.to_string())),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_marker_is_stable_per_node_and_valid() {
+        let a = netpol_owner_marker("node-1");
+        assert_eq!(a, netpol_owner_marker("node-1"));
+        assert_ne!(a, netpol_owner_marker("node-2"));
+        assert!(a.starts_with(NETPOL_OWNER_PREFIX.as_bytes()));
+        let fake = rk_proxy::rk_proxy_nft::FakeNftBackend::new();
+        assert!(NetpolApplier::new(fake, netpol_owner_marker(&"n".repeat(500))).is_ok());
+    }
+}

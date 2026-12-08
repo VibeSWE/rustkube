@@ -69,6 +69,8 @@ where
     volume_controllers: Option<Box<VolumeControllersHandle<AuditingLoopback<S>>>>,
     #[cfg(target_os = "linux")]
     proxy: Option<Box<ProxyRuntime>>,
+    #[cfg(target_os = "linux")]
+    netpol: Option<Box<crate::netpol_addon::NetpolRuntime>>,
 }
 
 impl<S: KvStore + 'static> Default for Addons<S>
@@ -104,6 +106,8 @@ where
             volume_controllers: None,
             #[cfg(target_os = "linux")]
             proxy: None,
+            #[cfg(target_os = "linux")]
+            netpol: None,
         }
     }
 
@@ -211,6 +215,21 @@ where
                 format!("node={}", log::quote_value(&config.node_name)),
             );
         }
+        #[cfg(target_os = "linux")]
+        if !config.disable_agent && config.runtime != RuntimeMode::Fake {
+            match crate::netpol_addon::start_netpol(config, loopback, deadline).await {
+                Ok(rt) => addons.netpol = rt.map(Box::new),
+                Err(e) => {
+                    log::error(
+                        "netpol",
+                        "start_failed",
+                        format!("error={}", log::quote_value(&e.to_string())),
+                    );
+                    let _teardown = Box::pin(addons.stop()).await;
+                    return Err(e);
+                }
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         let _unused = (cancel, deadline);
         Ok(addons)
@@ -280,6 +299,10 @@ where
         if let Some(mgr) = self.controller_mgr.take() {
             let _report = Box::pin(mgr.shutdown()).await;
             log::info("controller-manager", "stopped", "");
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(np) = self.netpol.take() {
+            crate::netpol_addon::stop_netpol(*np).await;
         }
         #[cfg(target_os = "linux")]
         if let Some(p) = self.proxy.take() {
