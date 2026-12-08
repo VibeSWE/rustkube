@@ -96,10 +96,10 @@ pub use registry::{
 };
 pub use store::{
     BLOB_DIFF_LINK_VERSION, BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, GcLockGuard, ImageStore,
-    LayerDurability, LayerMeta, LayerSyncCounts, MANIFEST_RECORD_VERSION, OVERLAYFS_SUPER_MAGIC,
-    PullPin, PulledImage, SYNCFS_FS_MAGIC_ALLOWLIST, SYNCFS_MIN_KERNEL, StoredManifestRecord,
-    TMPFS_MAGIC, TempDirGuard, TempFileGuard, VerifiedLayerDescriptor, XFS_SUPER_MAGIC,
-    classify_layer_durability,
+    LayerCommitHook, LayerCommitOp, LayerDurability, LayerMeta, LayerSyncCounts,
+    MANIFEST_RECORD_VERSION, OVERLAYFS_SUPER_MAGIC, PullPin, PulledImage,
+    SYNCFS_FS_MAGIC_ALLOWLIST, SYNCFS_MIN_KERNEL, StoredManifestRecord, TMPFS_MAGIC, TempDirGuard,
+    TempFileGuard, VerifiedLayerDescriptor, XFS_SUPER_MAGIC, classify_layer_durability,
 };
 pub use unpack::{
     DEFAULT_MAX_DEFERRED_DIRS, DEFAULT_MAX_IMAGE_UNPACKED_BYTES, DEFAULT_MAX_UNPACKED_BYTES,

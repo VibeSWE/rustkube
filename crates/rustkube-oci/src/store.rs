@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rustix::fs::{FlockOperation, Mode, OFlags, fstatfs, fsync, openat, syncfs};
 use serde::{Deserialize, Serialize};
@@ -308,11 +308,80 @@ fn probe_layer_durability(dirs: &[&Path]) -> LayerDurability {
     LayerDurability::SyncFs
 }
 
-/// Layer-commit sync counters shared by every clone of one [`ImageStore`].
+/// Layer-commit sync counters (and the test-only [`LayerCommitHook`])
+/// shared by every clone of one [`ImageStore`].
 #[derive(Debug, Default)]
 struct LayerSyncCounters {
     syncfs_calls: AtomicU64,
     tree_dir_fsyncs: AtomicU64,
+    commit_hook: CommitHookSlot,
+}
+
+/// One durability-relevant step of [`ImageStore::commit_layer_with_meta`],
+/// reported to a [`LayerCommitHook`] right AFTER the step succeeded (so
+/// [`Self::Renamed`] means the bundle is already published).
+///
+/// The crash-safety contract the durability negative tests pin: the staged
+/// tree flush ([`Self::StagedTreeSyncFs`] in [`LayerDurability::SyncFs`]
+/// mode, every [`Self::StagedTreeDirFsync`] in [`LayerDurability::PerFile`]
+/// mode) strictly precedes [`Self::MetaWritten`] (the commit marker), which
+/// strictly precedes [`Self::Renamed`] (publication).
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum LayerCommitOp {
+    /// `syncfs(2)` on the staging fd pinned before unpack returned `Ok`.
+    StagedTreeSyncFs,
+    /// One staged-tree directory `fsync` (deepest-first) returned `Ok`.
+    StagedTreeDirFsync,
+    /// Staged tree renamed into the private bundle as `<bundle>/rootfs`.
+    RootfsStaged,
+    /// `meta.json` (the commit marker) written into the bundle.
+    MetaWritten,
+    /// `meta.json` `sync_data` returned `Ok`.
+    MetaSynced,
+    /// Bundle directory `fsync` returned `Ok`.
+    BundleDirFsynced,
+    /// An invalid / under-privileged `layers/sha256/<hex>` moved aside.
+    StaleMovedAside,
+    /// Atomic `rename(bundle, layers/sha256/<hex>)` returned `Ok`.
+    Renamed,
+    /// `fsync` of `layers/sha256/` after the rename returned `Ok`.
+    ParentDirFsynced,
+}
+
+/// Test-only observer of [`LayerCommitOp`]s, keyed by the layer `diff_id`
+/// ([`ImageStore::set_layer_commit_hook`]). Production never installs one.
+#[doc(hidden)]
+pub type LayerCommitHook = Arc<dyn Fn(Digest, LayerCommitOp) + Send + Sync>;
+
+/// `Mutex<Option<LayerCommitHook>>` with a `Debug` impl.
+#[derive(Default)]
+struct CommitHookSlot(Mutex<Option<LayerCommitHook>>);
+
+impl std::fmt::Debug for CommitHookSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let set = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        f.debug_struct("CommitHookSlot").field("set", &set).finish()
+    }
+}
+
+impl CommitHookSlot {
+    /// Invokes the hook (if any) OUTSIDE the lock, so a hook may abort,
+    /// panic, or re-enter the store.
+    fn fire(&self, diff_id: Digest, op: LayerCommitOp) {
+        let hook = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(diff_id, op);
+        }
+    }
 }
 
 /// Snapshot of the layer-commit sync work an [`ImageStore`] (and its clones)
@@ -391,6 +460,25 @@ impl ImageStore {
             syncfs_calls: self.sync_counters.syncfs_calls.load(Ordering::Relaxed),
             tree_dir_fsyncs: self.sync_counters.tree_dir_fsyncs.load(Ordering::Relaxed),
         }
+    }
+
+    /// Installs (or with `None` removes) the test-only [`LayerCommitHook`]
+    /// on this store and every clone of it. The durability negative tests
+    /// use it to log the commit op order and to kill a child process at an
+    /// exact crash point; production never sets it (one uncontended lock
+    /// per commit step when unset).
+    #[doc(hidden)]
+    pub fn set_layer_commit_hook(&self, hook: Option<LayerCommitHook>) {
+        *self
+            .sync_counters
+            .commit_hook
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    fn commit_op(&self, diff_id: Digest, op: LayerCommitOp) {
+        self.sync_counters.commit_hook.fire(diff_id, op);
     }
 
     /// Root directory of the store.
@@ -858,7 +946,7 @@ impl ImageStore {
 
         // Crash durability of the staged rootfs tree BEFORE assembling the
         // atomic `<hex>/{rootfs,meta.json}` bundle (see `LayerDurability`).
-        self.sync_staged_tree(&tmp)?;
+        self.sync_staged_tree(&tmp, diff_id)?;
 
         // Assemble atomic bundle directory in `tmp/` containing BOTH `rootfs/`
         // and `meta.json` prior to the single atomic `rename`.
@@ -875,6 +963,7 @@ impl ImageStore {
             )
         })?;
         tmp.disarm();
+        self.commit_op(diff_id, LayerCommitOp::RootfsStaged);
 
         let staged_meta = bundle_tmp.path().join("meta.json");
         let meta_json = meta.to_json_bytes()?;
@@ -895,14 +984,17 @@ impl ImageStore {
                 err,
             )
         })?;
+        self.commit_op(diff_id, LayerCommitOp::MetaWritten);
         meta_file.sync_data().map_err(|err| {
             Error::io(
                 format!("fsync staged layer meta {}", staged_meta.display()),
                 err,
             )
         })?;
+        self.commit_op(diff_id, LayerCommitOp::MetaSynced);
         drop(meta_file);
         sync_dir_fd(bundle_tmp.path())?;
+        self.commit_op(diff_id, LayerCommitOp::BundleDirFsynced);
 
         let dst = self.layer_dir(diff_id);
         let dst_rootfs = self.layer_rootfs_dir(diff_id);
@@ -919,7 +1011,10 @@ impl ImageStore {
             }
             let backup_path = self.unique_tmp_path("stale-layer");
             match fs::rename(&dst, &backup_path) {
-                Ok(()) => Some(TempDirGuard::new(backup_path)),
+                Ok(()) => {
+                    self.commit_op(diff_id, LayerCommitOp::StaleMovedAside);
+                    Some(TempDirGuard::new(backup_path))
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
                 Err(err) => {
                     return Err(Error::io(
@@ -939,7 +1034,9 @@ impl ImageStore {
         match fs::rename(bundle_tmp.path(), &dst) {
             Ok(()) => {
                 bundle_tmp.disarm();
+                self.commit_op(diff_id, LayerCommitOp::Renamed);
                 sync_parent_dir(&dst)?;
+                self.commit_op(diff_id, LayerCommitOp::ParentDirFsynced);
                 Ok((dst_rootfs, *meta))
             }
             Err(_err) if dst.is_dir() => {
@@ -1092,7 +1189,7 @@ impl ImageStore {
     /// ([`TempDirGuard::defers_file_sync`]) and the `syncfs` here are keyed
     /// on the SAME [`StagingSync::SyncFs`] fd, so per-file syncs can never be
     /// skipped without this `syncfs`.
-    fn sync_staged_tree(&self, tmp: &TempDirGuard) -> Result<()> {
+    fn sync_staged_tree(&self, tmp: &TempDirGuard, diff_id: Digest) -> Result<()> {
         match &tmp.sync {
             StagingSync::SyncFs(fd) => {
                 self.sync_counters
@@ -1103,9 +1200,19 @@ impl ImageStore {
                         format!("syncfs staged layer {}", tmp.path().display()),
                         errno,
                     )
-                })
+                })?;
+                self.commit_op(diff_id, LayerCommitOp::StagedTreeSyncFs);
+                Ok(())
             }
-            StagingSync::PerFile => sync_dir_tree(tmp.path(), &self.sync_counters.tree_dir_fsyncs),
+            StagingSync::PerFile => sync_dir_tree(
+                tmp.path(),
+                || {
+                    self.sync_counters
+                        .tree_dir_fsyncs
+                        .fetch_add(1, Ordering::Relaxed);
+                },
+                || self.commit_op(diff_id, LayerCommitOp::StagedTreeDirFsync),
+            ),
         }
     }
 
@@ -1452,9 +1559,13 @@ fn existing_blob_intact(path: &Path, expected: Digest, verified_len: u64) -> boo
 /// (regular files, symlinks, FIFOs, whiteout devices) are skipped here because
 /// in [`LayerDurability::PerFile`] mode regular files are durably
 /// `sync_data()`'d inside `unpack.rs` while their writable FD is still open
-/// (before `fchmod`, including mode-`000` files). Adds one to `fsyncs` per
-/// directory synced.
-fn sync_dir_tree(root: &Path, fsyncs: &AtomicU64) -> Result<()> {
+/// (before `fchmod`, including mode-`000` files). Calls `before_fsync`
+/// before each directory `fsync` and `after_fsync` after each successful one.
+fn sync_dir_tree(
+    root: &Path,
+    mut before_fsync: impl FnMut(),
+    mut after_fsync: impl FnMut(),
+) -> Result<()> {
     let mut stack = vec![root.to_path_buf()];
     let mut dirs_to_sync = Vec::new();
 
@@ -1481,8 +1592,9 @@ fn sync_dir_tree(root: &Path, fsyncs: &AtomicU64) -> Result<()> {
 
     // Sync directories deepest-first so directory entries are durable before root rename.
     for dir in dirs_to_sync.into_iter().rev() {
-        fsyncs.fetch_add(1, Ordering::Relaxed);
+        before_fsync();
         sync_dir_fd(&dir)?;
+        after_fsync();
     }
 
     Ok(())
