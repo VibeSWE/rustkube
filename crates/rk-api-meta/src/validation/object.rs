@@ -2,6 +2,7 @@
 //! annotations, owner references, finalizers, immutable fields) and
 //! `pkg/apis/meta/v1/validation` (labels, label selectors).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::field::{BadValue, ErrorList, FieldError, FieldPath, json_quote};
@@ -244,6 +245,26 @@ pub fn validate_annotations(
     annotations_at(annotations, &mut PathAt::Ready(path))
 }
 
+/// `strings.ToLower(key)`, the form [`validate_annotations`] checks with
+/// [`is_qualified_name`], borrowed when lowering cannot change that check.
+///
+/// For an ASCII key, [`is_qualified_name`] is case-sensitive only in the
+/// DNS-1123 prefix before the first `/` (the name part accepts both cases,
+/// ASCII lowering keeps every length, and three or more `/`-parts fail with
+/// a fixed message), and none of its messages echo the key. So an ASCII key
+/// whose prefix has no uppercase letter validates exactly like its lowered
+/// form; every other key is lowered (Unicode-aware) as before.
+fn annotation_key_lowered(key: &str) -> Cow<'_, str> {
+    let prefix_has_upper = key
+        .split_once('/')
+        .is_some_and(|(prefix, _)| prefix.bytes().any(|b| b.is_ascii_uppercase()));
+    if key.is_ascii() && !prefix_has_upper {
+        Cow::Borrowed(key)
+    } else {
+        Cow::Owned(key.to_lowercase())
+    }
+}
+
 /// [`validate_annotations`] at a lazily rendered path.
 fn annotations_at(
     annotations: Option<&BTreeMap<String, String>>,
@@ -252,7 +273,7 @@ fn annotations_at(
     let mut errs = ErrorList::new();
     let mut total = 0_usize;
     for (k, v) in annotations.into_iter().flatten() {
-        let msgs = is_qualified_name(&k.to_lowercase());
+        let msgs = is_qualified_name(&annotation_key_lowered(k));
         if !msgs.is_empty() {
             errs.append(invalid_each(at.get(), k, msgs));
         }
@@ -942,5 +963,74 @@ mod tests {
                 .nth(1)
                 .is_some_and(|e| e.to_string().contains(r#""bar""#))
         );
+    }
+
+    /// Every string of at most `max_len` chars over `alphabet`.
+    fn all_strings(alphabet: &[char], max_len: usize) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..max_len {
+            let mut next = Vec::new();
+            for s in &frontier {
+                for &c in alphabet {
+                    let mut t = s.clone();
+                    t.push(c);
+                    next.push(t);
+                }
+            }
+            out.extend_from_slice(&next);
+            frontier = next;
+        }
+        out
+    }
+
+    /// The borrowed ASCII fast path of `annotation_key_lowered` validates
+    /// exactly like the old `is_qualified_name(&k.to_lowercase())`.
+    #[test]
+    fn annotation_key_fast_path_matches_unicode_lowering() {
+        let p = FieldPath::new("metadata").child("annotations");
+        let mut keys = all_strings(&['a', 'Z', '/', '.', '-', '_', '9', 'é', 'İ', ' '], 4);
+        keys.push(format!("{}/{}", "A".repeat(250), "b".repeat(64)));
+        keys.push(format!("Example.COM/{}", "K".repeat(63)));
+        keys.push(format!("example.com/{}", "K".repeat(64)));
+        for k in keys {
+            let want = invalid_each(&p, k.as_str(), is_qualified_name(&k.to_lowercase()));
+            let annotations = BTreeMap::from([(k.clone(), String::new())]);
+            assert_eq!(validate_annotations(Some(&annotations), &p), want, "{k:?}");
+        }
+    }
+
+    /// The stack-buffer `generateName` mask checks exactly the string the
+    /// old heap mask (`format!("{head}a")`) built.
+    #[test]
+    fn masked_generate_name_matches_heap_mask() {
+        use crate::validation::{is_dns1035_label, name_is_dns_label, name_is_dns1035_label};
+        let old_mask = |name: &str| match name.strip_suffix('-') {
+            Some(head) if name.len() > 1 => format!("{head}a"),
+            _ => name.to_owned(),
+        };
+        let mut names = all_strings(&['a', 'Z', '-', '.', '_', '9', 'é'], 4);
+        for n in [62, 63, 64, 252, 253, 254, 255, 256, 257, 300] {
+            names.push(format!("{}-", "a".repeat(n)));
+            names.push(format!("{}é-", "a".repeat(n - 2)));
+        }
+        for name in names {
+            let m = old_mask(&name);
+            assert_eq!(
+                name_is_dns_subdomain(&name, true),
+                is_dns1123_subdomain(&m),
+                "{name:?}"
+            );
+            assert_eq!(
+                name_is_dns_label(&name, true),
+                is_dns1123_label(&m),
+                "{name:?}"
+            );
+            assert_eq!(
+                name_is_dns1035_label(&name, true),
+                is_dns1035_label(&m),
+                "{name:?}"
+            );
+        }
     }
 }
