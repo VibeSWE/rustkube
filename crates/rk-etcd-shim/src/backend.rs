@@ -51,6 +51,14 @@ const FENCED_WRITE_ATTEMPTS: u32 = 5;
 pub const MSG_HA_LEASES_UNSUPPORTED: &str =
     "etcdserver: leases are not replicated by rk-etcd-shim --backend=raft-ha";
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: per-element temporary ordered-map operations (each an
+    /// `O(log n)` key search; inserts may allocate tree nodes) performed by
+    /// `EtcdBackend::fetch_range_with_overlay` on this thread.
+    static OVERLAY_MAP_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Configuration for [`EtcdBackend`] and the standalone `rk-etcd-shim` server.
 #[derive(Clone, Debug)]
 pub struct ShimConfig {
@@ -693,6 +701,8 @@ impl<S: KvStore> EtcdBackend<S> {
             .into_iter()
             .map(|kv| (kv.key.clone(), kv))
             .collect();
+        #[cfg(test)]
+        OVERLAY_MAP_OPS.with(|c| c.set(c.get() + merged.len()));
         for (k, staged) in ov {
             if !range.matches(k) {
                 continue;
@@ -704,9 +714,13 @@ impl<S: KvStore> EtcdBackend<S> {
                         kv.value.clear();
                     }
                     merged.insert(k.clone(), kv);
+                    #[cfg(test)]
+                    OVERLAY_MAP_OPS.with(|c| c.set(c.get() + 1));
                 }
                 None => {
                     merged.remove(k);
+                    #[cfg(test)]
+                    OVERLAY_MAP_OPS.with(|c| c.set(c.get() + 1));
                 }
             }
         }
@@ -2404,5 +2418,87 @@ impl FramedHash {
     #[must_use]
     pub const fn finish(self) -> u32 {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::etcdserverpb::{
+        RequestOp, request_op::Request as OpReq, response_op::Response as OpResp,
+    };
+    use rk_mvcc_cacher::MvccCacher;
+
+    fn put_op(key: &str, value: &str) -> RequestOp {
+        RequestOp {
+            request: Some(OpReq::RequestPut(PutRequest {
+                key: key.as_bytes().to_vec(),
+                value: value.as_bytes().to_vec(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    /// Probe: temporary ordered-map operations made by one `Txn` `Range` over a
+    /// 64-key prefix after staging an overwrite, a new key and a delete.
+    #[tokio::test]
+    async fn probe_overlay_range_map_ops() {
+        let backend = EtcdBackend::new(Arc::new(MvccCacher::new()), ShimConfig::default());
+        for i in 0..64u32 {
+            backend
+                .put(PutRequest {
+                    key: format!("/ov/k{i:03}").into_bytes(),
+                    value: b"base".to_vec(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let before = OVERLAY_MAP_OPS.with(std::cell::Cell::get);
+        let resp = backend
+            .txn(EtcdTxnRequest {
+                compare: Vec::new(),
+                success: vec![
+                    put_op("/ov/k010", "staged"),
+                    put_op("/ov/k999", "new"),
+                    RequestOp {
+                        request: Some(OpReq::RequestDeleteRange(DeleteRangeRequest {
+                            key: b"/ov/k020".to_vec(),
+                            ..Default::default()
+                        })),
+                    },
+                    RequestOp {
+                        request: Some(OpReq::RequestRange(RangeRequest {
+                            key: b"/ov/".to_vec(),
+                            range_end: b"/ov0".to_vec(),
+                            ..Default::default()
+                        })),
+                    },
+                ],
+                failure: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let n = OVERLAY_MAP_OPS.with(std::cell::Cell::get) - before;
+
+        let Some(OpResp::ResponseRange(range)) =
+            resp.responses.get(3).and_then(|r| r.response.as_ref())
+        else {
+            panic!("expected a range response: {resp:?}");
+        };
+        assert_eq!(range.count, 64);
+        assert_eq!(range.kvs.len(), 64);
+        assert!(range.kvs.windows(2).all(|w| w[0].key < w[1].key));
+        assert!(range.kvs.iter().all(|kv| kv.key != b"/ov/k020"[..]));
+        assert!(range.kvs.iter().any(|kv| kv.key == b"/ov/k999"[..]));
+        assert!(
+            range
+                .kvs
+                .iter()
+                .any(|kv| kv.key == b"/ov/k010"[..] && kv.value == b"staged"[..])
+        );
+
+        const OVERLAY_MAP_OPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(n <= OVERLAY_MAP_OPS_BUDGET, "OVERLAY_MAP_OPS measured {n}");
     }
 }
