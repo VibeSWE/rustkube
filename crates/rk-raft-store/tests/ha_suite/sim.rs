@@ -55,6 +55,9 @@ pub struct NetFaults {
     pub drop_pm: u64,
     /// Duplicate probability (per mille).
     pub dup_pm: u64,
+    /// Replicas whose connections advertise no WAL v3 support (a pre-v3 release in a
+    /// rolling upgrade, [`RaftTransport::peer_wal_v3`]).
+    pub pre_wal_v3: BTreeSet<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +92,10 @@ impl RaftTransport for SimTransport {
             self.net.send(self.me, to, m.clone());
         }
         self.net.send(self.me, to, m);
+    }
+
+    fn peer_wal_v3(&self, id: u64) -> bool {
+        !self.faults.lock().unwrap().pre_wal_v3.contains(&id)
     }
 }
 
@@ -418,6 +425,7 @@ impl Cluster {
             enabled: false,
             drop_pm: 0,
             dup_pm: 0,
+            pre_wal_v3: BTreeSet::new(),
         }));
         let clock = SimClock::new(1_000_000_000, 1_700_000_000_000_000_000);
         let mut c = Cluster {

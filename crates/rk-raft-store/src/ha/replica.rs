@@ -195,6 +195,18 @@ const _: () = assert!(2 * DEFAULT_MAX_ENTRY_BYTES <= MAX_FORWARD_BYTES);
 /// `413` of a write whose entry is over [`HaConfig::max_entry_bytes`] (never applied).
 const TOO_LARGE: StoreError = StoreError::EntityTooLarge;
 
+/// Largest log entry every `rk-wal` reader persists: one record in one legacy
+/// ([`rk_wal::LEGACY_MAX_FRAME_BYTES`]) frame. A longer entry is written into a WAL
+/// format-v3 segment, which a pre-v3 release can neither append nor open.
+pub const LEGACY_WAL_ENTRY_BYTES: usize = rk_wal::LEGACY_MAX_FRAME_BYTES
+    - rk_wal::frame::FRAME_HEADER_LEN
+    - rk_wal::frame::RECORD_PREFIX_LEN;
+/// `503` of a write whose entry is over [`LEGACY_WAL_ENTRY_BYTES`] while a configured
+/// member has not advertised WAL v3 ([`Replica::set_wal_v3_capable`]): replicating it
+/// would stop that member's replica (F-022). Never applied; retryable once every member
+/// runs a v3-capable release.
+const NEEDS_WAL_V3: StoreError = StoreError::Transient(fwd::NEEDS_WAL_V3_MSG);
+
 /// Forward `ctx`s remembered per origin incarnation (reordering tolerance; anything
 /// below the window is dropped as a possible duplicate).
 const SEEN_WINDOW: usize = 1024;
@@ -762,6 +774,11 @@ pub struct Replica {
     /// A peer needs a snapshot and no eligible send source exists.
     transfer_wanted: bool,
     poisoned: bool,
+    /// Why the replica stopped ([`Self::poison_with`]).
+    poison_reason: Option<String>,
+    /// Configured members (other than this replica) that have not advertised WAL v3 on
+    /// their current connection; non-empty refuses entries over [`LEGACY_WAL_ENTRY_BYTES`].
+    wal_v3_missing: Vec<NodeId>,
     ttls: TtlIndex,
     now_ms: u64,
     clock_initialized: bool,
@@ -1435,6 +1452,8 @@ impl Replica {
             explicit_snapshot: false,
             transfer_wanted: false,
             poisoned: false,
+            poison_reason: None,
+            wal_v3_missing: Vec::new(),
             ttls: base.ttls,
             now_ms: 0,
             clock_initialized: false,
@@ -1529,6 +1548,33 @@ impl Replica {
     #[must_use]
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    /// Why the replica stopped (`None` while it runs).
+    #[must_use]
+    pub fn poison_reason(&self) -> Option<&str> {
+        self.poison_reason.as_deref()
+    }
+
+    /// Configured members that have not advertised WAL v3 (see
+    /// [`Self::set_wal_v3_capable`]); entries over [`LEGACY_WAL_ENTRY_BYTES`] are refused
+    /// while it is non-empty.
+    #[must_use]
+    pub fn wal_v3_missing(&self) -> &[NodeId] {
+        &self.wal_v3_missing
+    }
+
+    /// Records which configured members (voters and learners, this replica excluded)
+    /// `capable` reports as persisting WAL format-v3 segments (the transport's
+    /// per-connection advertisement, [`crate::ha::driver::RaftTransport::peer_wal_v3`]).
+    pub fn set_wal_v3_capable(&mut self, capable: impl Fn(NodeId) -> bool) {
+        let me = self.node.id();
+        self.wal_v3_missing.clear();
+        for id in self.node.membership().members() {
+            if id != me && !capable(id) {
+                self.wal_v3_missing.push(id);
+            }
+        }
     }
 
     /// Counters.
@@ -1627,12 +1673,24 @@ impl Replica {
         }
     }
 
+    /// [`Self::poison`] recording why (reported by [`Self::poison_reason`]; the first
+    /// reason wins).
+    pub fn poison_with(&mut self, why: String) {
+        if !self.poisoned {
+            self.poison_reason = Some(why);
+        }
+        self.poison();
+    }
+
     /// A fatal persistence / state-machine failure: stop participating, fail closed.
     pub fn poison(&mut self) {
         if self.poisoned {
             return;
         }
         self.poisoned = true;
+        if self.poison_reason.is_none() {
+            self.poison_reason = Some("stopped after a fatal error".to_owned());
+        }
         self.mvcc.close_watches();
         for (_, p) in core::mem::take(&mut self.proposals) {
             self.responses
@@ -2885,6 +2943,11 @@ impl Replica {
                 return;
             }
         };
+        if entry.len() > LEGACY_WAL_ENTRY_BYTES && !self.wal_v3_missing.is_empty() {
+            self.responses
+                .push((id, Response::Proposal(Err(NEEDS_WAL_V3))));
+            return;
+        }
         if let Err(why) = self.node.append(entry) {
             self.responses
                 .push((id, Response::Proposal(Err(StoreError::Transient(why)))));
