@@ -26,8 +26,9 @@ use crate::schema::{CelListType, CelType, ListSchema, ObjectSchema};
 ///   `x-kubernetes-preserve-unknown-fields: true` alone).
 #[inline]
 pub(crate) fn is_visible_object_entry(obj: &ObjectSchema, k: &str, fv: ValueRef<'_>) -> bool {
-    if obj.field(k).is_some() {
-        !(obj.is_field_nullable(k) && matches!(fv.raw(), DynNode::Null))
+    if let Some(ft) = obj.field(k) {
+        // Only an explicit JSON `null` can hide a declared property: test that first.
+        !(matches!(fv.raw(), DynNode::Null) && obj.is_declared_field_nullable(k, ft))
     } else if obj.is_embedded_resource() && ObjectSchema::embedded_resource_field_ref(k).is_some() {
         true
     } else {

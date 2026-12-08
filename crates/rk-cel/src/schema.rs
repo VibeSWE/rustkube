@@ -202,14 +202,28 @@ impl ObjectSchema {
     /// Returns `true` if `name` is declared `nullable: true` (or its object schema is nullable).
     #[must_use]
     pub fn is_field_nullable(&self, name: &str) -> bool {
-        if self.meta.as_deref().is_some_and(|m| {
-            m.nullable_fields
-                .binary_search_by(|k| k.as_str().cmp(name))
-                .is_ok()
-        }) {
+        if self.is_listed_nullable(name) {
             return true;
         }
         matches!(self.field(name), Some(CelType::Object(o)) if o.is_nullable())
+    }
+
+    /// [`Self::is_field_nullable`] for a declared property whose type `ty` the caller already
+    /// resolved through [`Self::field`] / `lookup_cel_field` (property names are unique, so
+    /// that is the entry `field(name)` would find again): skips the repeated table search.
+    #[inline]
+    pub(crate) fn is_declared_field_nullable(&self, name: &str, ty: &CelType) -> bool {
+        self.is_listed_nullable(name) || matches!(ty, CelType::Object(o) if o.is_nullable())
+    }
+
+    /// `true` if `name` is in the sorted `nullable: true` property list.
+    #[inline]
+    fn is_listed_nullable(&self, name: &str) -> bool {
+        self.meta.as_deref().is_some_and(|m| {
+            m.nullable_fields
+                .binary_search_by(|k| k.as_str().cmp(name))
+                .is_ok()
+        })
     }
 
     /// Inserts or replaces a named property in sorted order.

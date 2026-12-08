@@ -2660,29 +2660,34 @@ fn select_doc_object_field<'a>(
                     Ok(None)
                 }
             };
-            let (raw_key, child_ty, is_nullable) =
-                if let Some((rk, ft)) = obj.lookup_cel_field(field) {
-                    (rk, Some(ft), obj.is_field_nullable(rk))
-                } else if obj.is_embedded_resource() {
-                    if let Some(emb_ty) = ObjectSchema::embedded_resource_field_ref(field) {
-                        (field, Some(emb_ty), false)
-                    } else if let Some(ap) = obj.additional_properties() {
-                        (field, Some(ap), false)
-                    } else {
-                        return empty_fallback();
-                    }
+            let (raw_key, child_ty, declared) = if let Some((rk, ft)) = obj.lookup_cel_field(field)
+            {
+                (rk, ft, true)
+            } else if obj.is_embedded_resource() {
+                if let Some(emb_ty) = ObjectSchema::embedded_resource_field_ref(field) {
+                    (field, emb_ty, false)
                 } else if let Some(ap) = obj.additional_properties() {
-                    (field, Some(ap), false)
+                    (field, ap, false)
                 } else {
                     return empty_fallback();
-                };
+                }
+            } else if let Some(ap) = obj.additional_properties() {
+                (field, ap, false)
+            } else {
+                return empty_fallback();
+            };
             let Some(fv) = v.field(raw_key) else {
                 return empty_fallback();
             };
-            if is_nullable && matches!(fv.raw(), DynNode::Null) {
+            // Only an explicit JSON `null` can hide a declared nullable property: test that
+            // first, then nullability against the already-resolved declared type.
+            if declared
+                && matches!(fv.raw(), DynNode::Null)
+                && obj.is_declared_field_nullable(raw_key, child_ty)
+            {
                 return empty_fallback();
             }
-            CelValue::from_doc_typed_scratch(fv, child_ty, bytes_buf).map(Some)
+            CelValue::from_doc_typed_scratch(fv, Some(child_ty), bytes_buf).map(Some)
         }
         Some(CelType::Map(ms)) => match v.field(field) {
             Some(fv) => CelValue::from_doc_typed_scratch(fv, Some(&ms.value), bytes_buf).map(Some),
@@ -3085,6 +3090,75 @@ mod tests {
                 "{name:?}"
             );
         }
+    }
+
+    /// The pre-change visibility predicate (double property search, owned embedded lookup).
+    fn is_visible_object_entry_reference(obj: &ObjectSchema, k: &str, fv: ValueRef<'_>) -> bool {
+        if obj.field(k).is_some() {
+            !(obj.is_field_nullable(k) && matches!(fv.raw(), DynNode::Null))
+        } else if obj.is_embedded_resource() && ObjectSchema::embedded_resource_field(k).is_some() {
+            true
+        } else {
+            obj.additional_properties().is_some()
+        }
+    }
+
+    #[test]
+    fn single_search_nullable_visibility_matches_reference() {
+        let nullable_obj = || {
+            CelType::object(
+                ObjectSchema::new()
+                    .with_nullable(true)
+                    .with_field("x", CelType::Int),
+            )
+        };
+        let base = || {
+            ObjectSchema::new()
+                .with_field("plain", CelType::Int)
+                .with_nullable_field("listed", CelType::string())
+                .with_nullable_field("both", nullable_obj())
+                .with_field("nobj", nullable_obj())
+                .with_field("obj", CelType::object(ObjectSchema::new()))
+        };
+        let schemas = [
+            base(),
+            base().with_embedded_resource(true),
+            base().with_additional_properties(CelType::Int),
+            base()
+                .with_embedded_resource(true)
+                .with_additional_properties(CelType::Int),
+        ];
+        let keys = [
+            "plain", "listed", "both", "nobj", "obj", "kind", "metadata", "extra",
+        ];
+        let nulls = DynDoc::parse_str(
+            r#"{"plain":null,"listed":null,"both":null,"nobj":null,"obj":null,"kind":null,"metadata":null,"extra":null}"#,
+        )
+        .expect("parse nulls");
+        let values = DynDoc::parse_str(
+            r#"{"plain":1,"listed":"s","both":{"x":1},"nobj":{"x":1},"obj":{},"kind":"K","metadata":{},"extra":2}"#,
+        )
+        .expect("parse values");
+        let mut hidden = 0usize;
+        for obj in &schemas {
+            for name in keys {
+                if let Some(ft) = obj.field(name) {
+                    assert_eq!(
+                        obj.is_declared_field_nullable(name, ft),
+                        obj.is_field_nullable(name),
+                        "{name}"
+                    );
+                }
+            }
+            for doc in [&nulls, &values] {
+                for (k, fv) in doc.root_ref().object_entries() {
+                    let want = is_visible_object_entry_reference(obj, k, fv);
+                    hidden += usize::from(!want);
+                    assert_eq!(is_visible_object_entry(obj, k, fv), want, "{k}: {fv:?}");
+                }
+            }
+        }
+        assert!(hidden > 0, "hidden entries must be exercised");
     }
 
     /// Probe: `ObjectSchema` property-table searches made by ONE evaluation of the common
