@@ -50,8 +50,8 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
 use rk_raft_store::ha::tls::{TlsIdentity, TlsTransport, TlsTransportConfig, peer_dns_name};
 use rk_raft_store::ha::{
-    HaConfig, HaRaftStore, HaStatus, HaStoreConfig, NodeId, RaftObservation, RaftObserver,
-    ReadConsistency, Role,
+    HaConfig, HaRaftStore, HaStatus, HaStoreConfig, NodeConfig, NodeId, RaftObservation,
+    RaftObserver, ReadConsistency, Role,
 };
 use rk_raft_store::{DirCheckpointOptions, DirCheckpointStore};
 use rk_store_api::{
@@ -83,6 +83,13 @@ pub const MAX_WAL_STALL: Duration = Duration::from_secs(30);
 pub const MAX_VOTERS: usize = 7;
 /// Default HA WAL ring: 8 segments (the HA log keeps a snapshot-gated suffix).
 pub const DEFAULT_HA_WAL_SLOTS: u32 = 8;
+/// Default `--raft-election-ticks`: 20 ticks (2-4 s at the default 100 ms tick), so a
+/// ~1 s disk stall on one voter never costs the cluster its leader.
+pub const DEFAULT_HA_ELECTION_TICKS: u32 = 20;
+/// Heartbeat interval of every HA voter, in ticks.
+pub const HA_HEARTBEAT_TICKS: u32 = 2;
+/// Largest `--raft-election-ticks` accepted.
+pub const MAX_HA_ELECTION_TICKS: u32 = 600;
 
 const MAX_KEY_BYTES: usize = 512;
 const MAX_VALUE_BYTES: usize = 256 * 1024;
@@ -91,6 +98,22 @@ const MAX_LIST_ENTRIES: usize = 200_000;
 const MAX_CLIENT_CONNECTIONS: usize = 256;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const STALL_POLL: Duration = Duration::from_millis(5);
+
+/// Checks `--raft-election-ticks`: above the heartbeat interval (a follower must hear
+/// at least one heartbeat per election window) and at most [`MAX_HA_ELECTION_TICKS`].
+///
+/// # Errors
+/// [`crate::ErrorKind::Config`] naming `--raft-election-ticks`.
+pub fn validate_election_ticks(ticks: u32) -> Result<(), ServerError> {
+    let min = HA_HEARTBEAT_TICKS + 1;
+    if !(min..=MAX_HA_ELECTION_TICKS).contains(&ticks) {
+        return Err(err_config(format!(
+            "--raft-election-ticks {ticks} must be within {min}..={MAX_HA_ELECTION_TICKS} \
+             (above the {HA_HEARTBEAT_TICKS}-tick heartbeat interval)"
+        )));
+    }
+    Ok(())
+}
 
 /// Configuration of one `--ha-voter` process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,9 +137,12 @@ pub struct HaVoterConfig {
     pub dns_suffix: String,
     /// WAL geometry and sync mode (`--wal-*`).
     pub wal: WalTuning,
-    /// Raft tick (`--raft-tick-ms`): election timeout is 10 ticks (randomized up to 20),
-    /// heartbeats every 2 ticks, proposals time out after 100 ticks.
+    /// Raft tick (`--raft-tick-ms`): heartbeats every [`HA_HEARTBEAT_TICKS`], proposals
+    /// time out after 100 ticks.
     pub tick: Duration,
+    /// Base election timeout in ticks (`--raft-election-ticks`, randomized up to twice
+    /// that; default [`DEFAULT_HA_ELECTION_TICKS`]).
+    pub election_ticks: u32,
     /// Client write deadline (`--write-timeout-ms`); expiry answers `504` (unknown outcome).
     pub write_timeout: Duration,
     /// `--fault-wal-stall-file`: see the module docs.
@@ -145,6 +171,7 @@ impl Default for HaVoterConfig {
                 ..WalTuning::default()
             },
             tick: Duration::from_millis(100),
+            election_ticks: DEFAULT_HA_ELECTION_TICKS,
             write_timeout: Duration::from_secs(5),
             fault_wal_stall_file: None,
             forward_writes: false,
@@ -187,6 +214,7 @@ impl HaVoterConfig {
         if self.tick < Duration::from_millis(5) || self.tick > Duration::from_secs(1) {
             return Err(err_config("--raft-tick-ms must be within 5..=1000"));
         }
+        validate_election_ticks(self.election_ticks)?;
         if self.write_timeout < Duration::from_millis(100)
             || self.write_timeout > Duration::from_secs(120)
         {
@@ -612,6 +640,16 @@ struct Opened {
     raft_addr: SocketAddr,
 }
 
+/// Applies `--raft-election-ticks` (and the fixed heartbeat) to the replica's Raft timing.
+fn apply_raft_timing(node: &mut NodeConfig, election_ticks: u32) {
+    node.election_ticks = election_ticks;
+    node.heartbeat_ticks = HA_HEARTBEAT_TICKS;
+    // A ReadIndex barrier never times out before a full (randomized) election window.
+    node.read_timeout_ticks = node
+        .read_timeout_ticks
+        .max(election_ticks.saturating_mul(2));
+}
+
 fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, ServerError> {
     let ha_dir = cfg.ha_dir();
     ensure_private_dir(&cfg.data_dir)?;
@@ -668,6 +706,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     let cluster_id = cfg.cluster_id();
     let mut ha = HaConfig::new(cluster_id, cfg.node_id, &cfg.voters());
     ha.node.seed = election_seed(cluster_id, cfg.node_id);
+    apply_raft_timing(&mut ha.node, cfg.election_ticks);
     ha.forward_writes = cfg.forward_writes;
     let mut store_cfg = HaStoreConfig::new(ha);
     store_cfg.tick = cfg.tick;
@@ -1333,6 +1372,56 @@ mod tests {
         assert!(bad.validate().is_err(), "tick too long");
         cfg.cluster_token = "  ".to_owned();
         assert!(cfg.validate().is_err(), "empty token");
+    }
+
+    #[test]
+    fn election_ticks_default_bounds_and_replica_timing() {
+        let cfg = HaVoterConfig {
+            node_id: 2,
+            initial_cluster: three(),
+            ..HaVoterConfig::default()
+        };
+        assert_eq!(DEFAULT_HA_ELECTION_TICKS, 20);
+        assert_eq!(cfg.election_ticks, DEFAULT_HA_ELECTION_TICKS);
+        cfg.validate().unwrap();
+        for ok in [HA_HEARTBEAT_TICKS + 1, 20, 25, MAX_HA_ELECTION_TICKS] {
+            let c = HaVoterConfig {
+                election_ticks: ok,
+                ..cfg.clone()
+            };
+            c.validate().unwrap();
+        }
+        for bad in [
+            0,
+            1,
+            HA_HEARTBEAT_TICKS,
+            MAX_HA_ELECTION_TICKS + 1,
+            u32::MAX,
+        ] {
+            let c = HaVoterConfig {
+                election_ticks: bad,
+                ..cfg.clone()
+            };
+            let err = c.validate().unwrap_err().to_string();
+            assert!(err.contains("--raft-election-ticks"), "{bad}: {err}");
+        }
+
+        // The library default (10 ticks) is what the flag replaces; heartbeats stay
+        // at 2 ticks and a ReadIndex barrier outlives two election timeouts.
+        let mut node = NodeConfig::new(1, 1);
+        assert_eq!((node.election_ticks, node.read_timeout_ticks), (10, 30));
+        apply_raft_timing(&mut node, DEFAULT_HA_ELECTION_TICKS);
+        assert_eq!(
+            (
+                node.election_ticks,
+                node.heartbeat_ticks,
+                node.read_timeout_ticks
+            ),
+            (20, 2, 40)
+        );
+        let mut node = NodeConfig::new(1, 1);
+        apply_raft_timing(&mut node, 5);
+        assert_eq!((node.election_ticks, node.read_timeout_ticks), (5, 30));
     }
 
     #[test]

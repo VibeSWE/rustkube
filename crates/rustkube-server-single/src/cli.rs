@@ -239,7 +239,9 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
   --raft-bind-addr <ADDR:PORT> Peer mTLS listener (default: own --initial-cluster entry)
   --raft-tls-dir <PATH>        `ha-pki` output (default: --pki-dir if ca.der exists, else <data-dir>/raft-tls)
   --raft-dns-suffix <SUFFIX>   Peer certificate SAN suffix (default: raft.rustkube.local)
-  --raft-tick-ms <N>           Raft tick (default: 100; election timeout 10-20 ticks)
+  --raft-tick-ms <N>           Raft tick (default: 100)
+  --raft-election-ticks <N>    Base Raft election timeout in ticks, randomized up to 2x
+                               (default: 20; 3..=600)
   --leader-elect-lease-duration-ms <N>
                                HA controller/scheduler Lease duration ms (default: 15000)
   --leader-elect-renew-deadline-ms <N>
@@ -459,6 +461,10 @@ fn apply_ha_cluster_flag(
         "--raft-tick-ms" => {
             state.ha_touched = true;
             state.ha_cfg.tick = std::time::Duration::from_millis(parse_num(flag, value)?);
+        }
+        "--raft-election-ticks" => {
+            state.ha_touched = true;
+            state.ha_cfg.election_ticks = parse_num(flag, value)?;
         }
         "--fault-wal-stall-file" => {
             state.ha_touched = true;
@@ -1089,6 +1095,7 @@ fn apply_ha_flag(cfg: &mut HaVoterConfig, flag: &str, value: &str) -> Result<(),
         "--raft-tick-ms" => {
             cfg.tick = std::time::Duration::from_millis(parse_num(flag, value)?);
         }
+        "--raft-election-ticks" => cfg.election_ticks = parse_num(flag, value)?,
         "--write-timeout-ms" => {
             cfg.write_timeout = std::time::Duration::from_millis(parse_num(flag, value)?);
         }
@@ -2371,6 +2378,63 @@ mod tests {
         else {
             panic!("expected RunSingleNode");
         };
+    }
+
+    #[test]
+    fn raft_election_ticks_flag_on_ha_cluster_and_ha_voter() {
+        let cluster = |extra: &[&str]| {
+            parse_args(
+                [
+                    "server",
+                    "--ha-cluster",
+                    "--disable-agent",
+                    "--node-id",
+                    "1",
+                    "--initial-cluster",
+                    "1=127.0.0.1:7101,2=127.0.0.1:7102,3=127.0.0.1:7103",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+        };
+        let voter = |extra: &[&str]| {
+            parse_args(
+                [
+                    "server",
+                    "--ha-voter",
+                    "--node-id",
+                    "1",
+                    "--initial-cluster",
+                    "1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+        };
+        let cluster_ticks = |extra: &[&str]| match cluster(extra).unwrap() {
+            Command::RunSingleNode(cfg) => cfg.ha.unwrap().election_ticks,
+            other => panic!("expected RunSingleNode (HA control plane), got {other:?}"),
+        };
+        let voter_ticks = |extra: &[&str]| match voter(extra).unwrap() {
+            Command::RunHaVoter(cfg) => cfg.election_ticks,
+            other => panic!("expected RunHaVoter, got {other:?}"),
+        };
+        assert_eq!(crate::ha_voter::DEFAULT_HA_ELECTION_TICKS, 20);
+        assert_eq!(cluster_ticks(&[]), 20);
+        assert_eq!(voter_ticks(&[]), 20);
+        assert_eq!(cluster_ticks(&["--raft-election-ticks", "30"]), 30);
+        assert_eq!(voter_ticks(&["--raft-election-ticks", "30"]), 30);
+        assert_eq!(cluster_ticks(&["--raft-election-ticks=3"]), 3);
+        assert_eq!(voter_ticks(&["--raft-election-ticks=600"]), 600);
+        for bad in ["0", "1", "2", "601", "abc"] {
+            let flag = ["--raft-election-ticks", bad];
+            for parsed in [cluster(&flag), voter(&flag)] {
+                let err = parsed.expect_err("out-of-range --raft-election-ticks accepted");
+                let err = err.to_string();
+                assert!(err.contains("--raft-election-ticks"), "{bad:?}: {err}");
+            }
+        }
+        assert!(USAGE.contains("--raft-election-ticks <N>"));
     }
 
     #[test]
