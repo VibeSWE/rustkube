@@ -21,8 +21,9 @@ reports a non-skipped result for (ginkgo matches FOCUS against the full containe
 search over the ledger id can miss: such a spec is never "unscheduled", F-055). The run is INCOMPLETE
 when the requested status is not "complete", a slice is listed in META INCOMPLETE_SLICES, a slice JUnit
 is missing/unparseable or reports a SpecialSuiteFailureReason, a partial run's scope is empty (e.g. a
-FOCUS typo that matches nothing: "scope-empty", never a green PASS=0), or any in-scope spec is
-interrupted or notrun. An incomplete run reports no regression count, never updates the ledger and never counts:
+FOCUS typo that matches nothing: "scope-empty", never a green PASS=0), a QUALIFYING full run has no
+pass baseline at all (no ledger.toml pass, no retired pass-ledger, no earlier pass: "baseline-empty",
+never a vacuous REGRESSIONS=0), or any in-scope spec is interrupted or notrun. An incomplete run reports no regression count, never updates the ledger and never counts:
   complete:   PASS=<n> RAN=<n> REGRESSIONS=<n> NEW=<n>
   incomplete: INCOMPLETE=<reason> PASS=<n> RAN=<n> INTERRUPTED=<n> NOTRUN=<n>
 Rules: the 2 ids in <tools-dir>/multinode.txt count only from a two-node run (META TOPOLOGY two-node);
@@ -180,6 +181,11 @@ if bad_slices:
 if mode != "full" and not scoped: why.append("scope-empty")  # F-055: a scope typo is never a green run
 if interrupted: why.append(f"interrupted-{len(interrupted)}")
 if notrun: why.append(f"notrun-{len(notrun)}")
+# A qualifying full run with no pass baseline at all (no ledger.toml pass, no retired pass-ledger, no
+# earlier pass) would report a vacuous REGRESSIONS=0 (rc1 47501ab1: 0 on the VM, 23 once the 456-id
+# pass-ledger was present): never a green gate data point.
+if qualifying and mode == "full" and not ledger and "passed" not in prev.values():
+    why.append("baseline-empty")
 complete = not why
 regress, new = [], []
 for r in scoped:  # notrun / interrupted are not passes: a previously passing spec there is a regression

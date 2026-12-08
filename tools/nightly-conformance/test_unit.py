@@ -606,6 +606,23 @@ class AnalyzeTest(unittest.TestCase):
             self.assertEqual(prop["wire_content_type"], "application/vnd.kubernetes.protobuf")
             self.assertIn("RC rc9", (out / "summary.md").read_text())
 
+    def test_negative_qualifying_run_without_any_baseline_is_incomplete(self) -> None:
+        # rc1 47501ab1: the VM had no pass-ledger.txt / seed, so 23 ledger passes that failed read REGRESSIONS=0.
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d), meta="QUALIFYING=1\nRC_ID=rc9\nTOPOLOGY=two-node\n")
+            (nb / "pass-ledger.txt").unlink()
+            self._write(out, "s00", {self.IDS[0]: "passed", self.IDS[1]: "failed", self.IDS[2]: "failed",
+                                     self.IDS[3]: "passed"})
+            self.assertTrue(self._analyze(nb, tools, out).startswith("INCOMPLETE=baseline-empty "))
+            self.assertFalse((out / "ledger-proposed.toml").exists())
+            # The same run with the retired pass-ledger present reports its regressions.
+            (nb / "pass-ledger.txt").write_text(self.IDS[1] + "\n" + self.IDS[2] + "\n")
+            self.assertTrue(self._analyze(nb, tools, out).startswith("PASS=2 RAN=4 REGRESSIONS=2 "))
+            # A non-qualifying iteration run never counts anyway: unchanged behavior.
+            (nb / "pass-ledger.txt").unlink()
+            (out / "META").write_text("DATE=2026-01-02\nSHA8=bbbbbbbb\nSHA=" + "b" * 40 + "\nTOPOLOGY=two-node\n")
+            self.assertTrue(self._analyze(nb, tools, out).startswith("PASS=2 RAN=4 REGRESSIONS=0 "))
+
     def test_negative_ledger_pass_that_fails_is_a_regression(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             nb, tools, out = self._setup(pathlib.Path(d))
