@@ -1277,6 +1277,13 @@ struct RtState {
     /// Delay applied to `list_sandboxes` until one call actually completes
     /// sleeping through it (cancelling the future leaves the delay armed).
     first_list_sandboxes_delay: Option<Duration>,
+    /// Tokio-time latency of every `create_sandbox` reply (a slow runtime
+    /// launch), see [`FakeRuntime::delay_sandbox_creates`].
+    create_sandbox_delay: Option<Duration>,
+    /// `create_sandbox` calls currently waiting out that latency.
+    creates_in_flight: usize,
+    /// High-water mark of [`Self::creates_in_flight`].
+    max_creates_in_flight: usize,
     /// Total number of `list_sandboxes` calls started.
     list_sandboxes_started: u64,
     events: Option<mpsc::Sender<RuntimeEvent>>,
@@ -1377,6 +1384,16 @@ struct RtInner {
     race_hooks: Mutex<HashMap<String, RaceHook>>,
     /// Number of currently in-flight `list_sandboxes` futures.
     active_list_sandboxes: Arc<AtomicUsize>,
+}
+
+/// One delayed `create_sandbox` in flight ([`FakeRuntime::delay_sandbox_creates`]).
+struct CreateInFlight(Arc<RtInner>);
+
+impl Drop for CreateInFlight {
+    fn drop(&mut self) {
+        let mut st = lock(&self.0.state);
+        st.creates_in_flight = st.creates_in_flight.saturating_sub(1);
+    }
 }
 
 /// Fake [`PodRuntime`] (see module docs). Share it across kubelet restarts via `Arc`.
@@ -1483,6 +1500,9 @@ impl FakeRuntime {
                     unhealthy: false,
                     wedged: false,
                     first_list_sandboxes_delay: None,
+                    create_sandbox_delay: None,
+                    creates_in_flight: 0,
+                    max_creates_in_flight: 0,
                     list_sandboxes_started: 0,
                     events: None,
                     leaked: BTreeSet::new(),
@@ -2033,6 +2053,20 @@ impl FakeRuntime {
         lock(&self.inner.state).first_list_sandboxes_delay = Some(delay);
     }
 
+    /// Makes every `create_sandbox` answer only after `d` of tokio time
+    /// (a slow sandbox launch); concurrent creates overlap.
+    pub fn delay_sandbox_creates(&self, d: Duration) {
+        lock(&self.inner.state).create_sandbox_delay = Some(d);
+    }
+
+    /// Most `create_sandbox` calls ever in flight at once (with
+    /// [`Self::delay_sandbox_creates`]): proves independent pods start
+    /// concurrently.
+    #[must_use]
+    pub fn max_concurrent_sandbox_creates(&self) -> usize {
+        lock(&self.inner.state).max_creates_in_flight
+    }
+
     /// Total number of `list_sandboxes` calls started on this runtime.
     #[must_use]
     pub fn list_sandboxes_started(&self) -> u64 {
@@ -2374,8 +2408,22 @@ impl PodRuntime for FakeRuntime {
                 .or_insert_with(|| (cfg.clone(), true, now, Some(cfg.runtime_handler.clone())));
             Ok(())
         };
+        let delay = st.create_sandbox_delay;
+        if delay.is_some() {
+            st.creates_in_flight += 1;
+            st.max_creates_in_flight = st.max_creates_in_flight.max(st.creates_in_flight);
+        }
         drop(st);
-        ready(out)
+        // Created before the future is first polled: dropping it unpolled
+        // still releases the in-flight count.
+        let in_flight = delay.map(|_| CreateInFlight(Arc::clone(&self.inner)));
+        async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            drop(in_flight);
+            out
+        }
     }
 
     fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
