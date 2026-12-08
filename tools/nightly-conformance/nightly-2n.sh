@@ -101,6 +101,8 @@ meta() { echo "$1=$2" >> "$OUT/META"; }
 meta DATE "$DATE"; meta SHA "$SHA"; meta SHA8 "$S8"; meta REV "$REV"; meta RESOLVED_AT "$(date +%FT%T)"
 meta MODE "$MODE"; meta SLICES "$ALL"; [ "$MODE" = full ] || meta FOCUS "$FOCUS"; meta TOPOLOGY "two-node (server + agent), one cluster for the whole suite"
 meta NODE "$SN (control plane) + $AN (agent)"; meta PROCS "$PROCS"; meta CNI_PROFILE conformance
+meta VENUE_DESC "two-node cluster (tools/two-node-cluster, --cni-profile conformance): ONE cluster for all specs, [Serial] specs alone at the end"
+meta BINARIES_DESC "${RK_2N_BINARIES_DESC:-release (profile as built), --locked}"
 git -C "$REPO" show "$SHA:conformance/ledger.toml" > "$OUT/ledger.toml" 2>/dev/null || { say "no conformance/ledger.toml at $S8"; exit 2; }
 UNIT=${RK_NIGHTLY_GUARD_UNIT:-k3s}
 NR_BASE=$(systemctl show "$UNIT" -p NRestarts --value 2>/dev/null); export NR_BASE=${NR_BASE:-0}
@@ -134,7 +136,21 @@ finish() { # status exit-code
   if [ -s "$OUT/full/junit_01.xml" ]; then
     # nightly-analyze.py reads slices/sNN/junit_01.xml and keeps only each slice's own specs, so the
     # one full-run JUnit is linked once per slice: every spec is counted exactly once.
-    for s in $ALL; do mkdir -p "$OUT/slices/$s"; ln -sf ../../full/junit_01.xml "$OUT/slices/$s/junit_01.xml"; done
+    local j=junit_01.xml
+    if [ "$MODE" != full ]; then
+      # A --focus run lists every unfocused spec as skipped: drop those so they read as notrun.
+      python3 -I - "$OUT/full/junit_01.xml" "$OUT/full/junit_focus.xml" <<'PY'
+import sys, xml.etree.ElementTree as ET
+t = ET.parse(sys.argv[1])
+for suite in t.getroot().iter("testsuite"):
+    for tc in list(suite.findall("testcase")):
+        if tc.find("skipped") is not None or tc.get("status") == "skipped":
+            suite.remove(tc)
+t.write(sys.argv[2])
+PY
+      j=junit_focus.xml
+    fi
+    for s in $ALL; do mkdir -p "$OUT/slices/$s"; ln -sf "../../full/$j" "$OUT/slices/$s/junit_01.xml"; done
     line=$(python3 -I "$T/nightly-analyze.py" "$OUT" "$NB" "$T" "$MODE" "$st" 2>>"$OUT/nightly.log")
     say "analysis: $line"
     pass=$(echo "$line" | grep -o 'PASS=[0-9]*' | cut -d= -f2); reg=$(echo "$line" | grep -o 'REGRESSIONS=[0-9]*' | cut -d= -f2)
@@ -163,7 +179,7 @@ for tc in ET.parse(sys.argv[1]).getroot().iter("testcase"):
     if "[Conformance]" not in n: continue
     bad = tc.find("failure") is not None or tc.find("error") is not None
     skip = tc.find("skipped") is not None or tc.get("status") == "skipped"
-    print(f"  - {'skipped' if skip else 'FAILED again' if bad else 'passed alone (flake under parallel load)'}: {n}")
+    print(f"  - {'skipped' if skip else 'FAILED again' if bad else 'passed alone (not reproduced on the re-run: flaky, load- or placement-dependent)'}: {n}")
 PY
   elif [ -n "$RERUN_NOTE" ]; then
     echo "- Re-run of failures: $RERUN_NOTE"
@@ -251,10 +267,10 @@ meta SERVER_SHA "$(grep ' rustkube-server-single$' "$BIN/SHA256SUMS" | cut -c1-6
 guard
 preguard_start
 for n in "$SN" "$AN"; do
-  pre=$(ssh "${SSHO[@]}" "$n" "uname -r; pgrep -x rustkube-server >/dev/null && echo BUSY_RK; pgrep -x e2e.test >/dev/null && echo BUSY_E2E; systemctl is-active -q k3s && echo K3S_ACTIVE; systemctl list-units --no-legend 'rk2n-*' | grep -q . && echo BUSY_RK2N; true" 2>&1) \
+  pre=$(ssh "${SSHO[@]}" "$n" "uname -r; (. /etc/os-release && echo \"\$PRETTY_NAME\"); pgrep -x rustkube-server >/dev/null && echo BUSY_RK; pgrep -x e2e.test >/dev/null && echo BUSY_E2E; systemctl is-active -q k3s && echo K3S_ACTIVE; systemctl list-units --no-legend 'rk2n-*' | grep -q . && echo BUSY_RK2N; true" 2>&1) \
     || { say "node $n unreachable: $pre"; finish node-unreachable 4; }
   echo "$pre" | grep -qE 'BUSY_|K3S_ACTIVE' && { say "node $n not idle: $(echo "$pre" | tr '\n' ' ')"; finish node-busy 4; }
-  meta "KERNEL_$n" "$(echo "$pre" | head -1)"
+  [ "$n" = "$SN" ] && { meta KERNEL "$(echo "$pre" | sed -n 1p)"; meta OS "$(echo "$pre" | sed -n 2p)"; }
 done
 TB=$OUT/.rkbin-$S8.tar.xz
 (cd "$BIN" && ionice -c3 tar -cJf "$TB" $BINS SHA256SUMS)
