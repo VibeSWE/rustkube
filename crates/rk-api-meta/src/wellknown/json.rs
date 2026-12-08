@@ -7790,14 +7790,14 @@ mod escape_equiv_tests {
     /// Deterministic xorshift64* (no new dev-deps).
     struct Rng(u64);
     impl Rng {
-        fn next(&mut self) -> u64 {
+        fn next_u64(&mut self) -> u64 {
             self.0 ^= self.0 >> 12;
             self.0 ^= self.0 << 25;
             self.0 ^= self.0 >> 27;
             self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
         }
         fn below(&mut self, n: usize) -> usize {
-            usize::try_from(self.next() % n as u64).unwrap()
+            usize::try_from(self.next_u64() % n as u64).unwrap()
         }
     }
 
@@ -7937,7 +7937,7 @@ mod escape_equiv_tests {
             check_bytes(&b);
             b.clear();
             for _ in 0..rng.below(24) {
-                b.push(u8::try_from(rng.next() & 0xff).unwrap());
+                b.push(u8::try_from(rng.next_u64() & 0xff).unwrap());
             }
             check_bytes(&b);
         }
