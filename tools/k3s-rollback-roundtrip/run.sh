@@ -401,6 +401,42 @@ EOF
   CHILD_UID="$(kctl_rk get cm rk-child -o jsonpath='{.metadata.uid}')"
   SA_UID="$(kctl_rk get sa rk-post-sa -o jsonpath='{.metadata.uid}')"
 
+  # F-044: a user-created APIService; F-047: a live Event (RustKube grants it a TTL).
+  kctl_rk apply -f - <<'EOF'
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  name: v1alpha1.f044.example.com
+spec:
+  group: f044.example.com
+  version: v1alpha1
+  groupPriorityMinimum: 1000
+  versionPriority: 15
+  insecureSkipTLSVerify: true
+  service:
+    namespace: default
+    name: f044-backend
+    port: 8443
+EOF
+  kctl_rk apply -f - <<'EOF'
+apiVersion: v1
+kind: Event
+metadata:
+  name: rk-post-event
+  namespace: default
+involvedObject:
+  apiVersion: v1
+  kind: ConfigMap
+  namespace: default
+  name: rk-post-cm
+reason: F047
+message: live event exported with its TTL lease
+type: Normal
+EOF
+  local APISVC_UID EVENT_UID
+  APISVC_UID="$(kctl_rk get apiservice v1alpha1.f044.example.com -o jsonpath='{.metadata.uid}')"
+  EVENT_UID="$(kctl_rk get event rk-post-event -o jsonpath='{.metadata.uid}')"
+
   echo "[6/8] ($mode) Fencing RustKube, saving RKSNAP, exporting, and running fail-closed checks..."
   local FENCE_START
   FENCE_START="$(date +%s)"
@@ -469,6 +505,16 @@ else:
     assert got.startswith(f"{mode}:v1:"), f"expected {mode}:v1:*, got {got}"
 print(f"export.json verified: mode={got}, exported_keys={d['exported_keys']}, secrets_decrypted={d['secrets_decrypted']}")
 PY
+  python3 - "$WORK/export.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["leased_events"] >= 1, f"F-047: expected >=1 leased Event, got {d}"
+assert d["fence_rev"] == d["source_head_rev"], f"F-046: fence/head mismatch {d}"
+print(f"PASS: F-047 leased_events={d['leased_events']}, F-046 fence_rev={d['fence_rev']}")
+PY
+  # F-051: the db is a stable symlink into the atomically switched generation dir.
+  [[ -L "$EXPORT_DB" && -L "$EXPORT_MANIFEST" && -f "$EXPORT_DB.d/current/snapshot.db" ]] ||
+    die "($mode) F-051: export pair is not published through the generation layout"
 
   "$RK_BIN" migrate verify-export "$EXPORT_DB" -o json >"$WORK/verify.json"
 
@@ -537,6 +583,10 @@ PY
   check_eq "rk-child.uid" "$(kctl_k3s get cm rk-child -o jsonpath='{.metadata.uid}')" "$CHILD_UID"
   check_eq "rk-child.ownerRef.uid" "$(kctl_k3s get cm rk-child -o jsonpath='{.metadata.ownerReferences[0].uid}')" "$PARENT_UID"
   check_eq "rk-post-sa.uid" "$(kctl_k3s get sa rk-post-sa -o jsonpath='{.metadata.uid}')" "$SA_UID"
+  check_eq "f044-apiservice.uid" "$(kctl_k3s get apiservice v1alpha1.f044.example.com -o jsonpath='{.metadata.uid}')" "$APISVC_UID"
+  check_eq "f044-apiservice.backend" "$(kctl_k3s get apiservice v1alpha1.f044.example.com -o jsonpath='{.spec.service.namespace}/{.spec.service.name}:{.spec.service.port}')" "default/f044-backend:8443"
+  check_eq "f047-event.uid" "$(kctl_k3s get event rk-post-event -o jsonpath='{.metadata.uid}')" "$EVENT_UID"
+  echo "PASS [$mode]: F-044 APIService, F-047 leased Event, F-051 symlinked restore path survived the K3s restore"
 
   local WHOAMI_USER
   WHOAMI_USER="$("$K3S_BIN" kubectl --kubeconfig=/dev/null \
