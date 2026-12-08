@@ -1110,6 +1110,28 @@ fn common_prefix_len(a: &[u8], b: &[u8], limit: usize) -> usize {
 mod tests {
     use super::*;
 
+    /// Crate-perf round 2, item 14 (measurement probe): in-memory size of the
+    /// values every watch delivery and every batch reply moves by value.
+    /// `KvEntry` is two `Bytes` (32 B each) plus three `u64`s.
+    #[test]
+    fn store_value_layout_probe() {
+        const KV_ENTRY_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const WATCH_EVENT_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const BATCH_OP_RESULT_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        let kv = core::mem::size_of::<KvEntry>();
+        let ev = core::mem::size_of::<WatchEvent>();
+        let br = core::mem::size_of::<BatchOpResult>();
+        assert!(kv <= KV_ENTRY_SIZE_BUDGET, "KV_ENTRY_SIZE measured {kv}");
+        assert!(
+            ev <= WATCH_EVENT_SIZE_BUDGET,
+            "WATCH_EVENT_SIZE measured {ev}"
+        );
+        assert!(
+            br <= BATCH_OP_RESULT_SIZE_BUDGET,
+            "BATCH_OP_RESULT_SIZE measured {br}"
+        );
+    }
+
     #[test]
     fn revision_fixed_width_roundtrip() {
         let r = Revision::INITIAL;
