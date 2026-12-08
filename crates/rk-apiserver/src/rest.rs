@@ -2331,8 +2331,8 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         Self::validate_table_opts(c, n)?;
         check_write_options("CreateOptions", c.q().field_manager)?;
-        let (obj, mut warnings) = decode_object::<K>(c.req, c.q())?;
-        check_type_meta(&obj_type_meta(&obj), K::DEF)?;
+        let (mut obj, mut warnings) = decode_object::<K>(c.req, c.q())?;
+        check_type_meta(obj_type_meta(&mut obj), K::DEF)?;
         let (out, strategy_warnings) = self
             .create_with_warnings::<K>(ns, obj, &c.write_opts())
             .await?;
@@ -2374,8 +2374,8 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         Self::validate_table_opts(c, n)?;
         check_write_options("UpdateOptions", c.q().field_manager)?;
-        let (obj, mut warnings) = decode_object::<K>(c.req, c.q())?;
-        check_type_meta(&obj_type_meta(&obj), K::DEF)?;
+        let (mut obj, mut warnings) = decode_object::<K>(c.req, c.q())?;
+        check_type_meta(obj_type_meta(&mut obj), K::DEF)?;
         let mode = match c.info.subresource {
             "status" => UpdateMode::Status,
             "finalize" => UpdateMode::Finalize,
@@ -2877,13 +2877,11 @@ pub(crate) fn named_watch_selector(name: &str, q: &QueryOptions<'_>) -> ApiResul
     Ok(q.field_selector.to_owned())
 }
 
-fn obj_type_meta<K: ApiKind>(obj: &K) -> TypeMeta {
-    let mut c = obj.clone();
-    let tm = c.type_meta_mut();
-    TypeMeta {
-        kind: core::mem::take(&mut tm.kind),
-        api_version: core::mem::take(&mut tm.api_version),
-    }
+/// The decoded body's `apiVersion` / `kind`, read in place: `type_meta_mut`
+/// is a plain field accessor (the only way the trait exposes it), so the
+/// object is neither cloned nor changed.
+fn obj_type_meta<K: ApiKind>(obj: &mut K) -> &TypeMeta {
+    obj.type_meta_mut()
 }
 
 #[cfg(test)]
