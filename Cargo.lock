@@ -2754,6 +2754,7 @@ dependencies = [
  "rk-mvcc-cacher",
  "rk-proxy",
  "rk-raft-store",
+ "rk-raft-store-snapshot",
  "rk-scheduler",
  "rk-store-api",
  "rk-volume-binding",

@@ -1914,6 +1914,8 @@ async fn start_ha_control_plane(
     boot_started: Instant,
     mut shutdown: ShutdownSignal,
 ) -> Result<ServerHandle<ServerStore>, ServerError> {
+    // F-043: refuse a restored data dir before the init lock or any store is created.
+    crate::restore_gate::refuse_restored_for_ha(&config.data_dir)?;
     let disable_agent = config.disable_agent;
     let owns_runtime = config.managed_runtime.is_some();
     let wal_stalls = Arc::new(AtomicU64::new(0));
@@ -2354,15 +2356,17 @@ async fn prepare_pki_and_server_store(
     let cfg = config.clone();
     let mut handle = tokio::task::spawn_blocking(move || {
         let _init_lock = init_lock;
-        ensure_private_dir(&cfg.pki_dir())?;
-        ensure_private_dir(&cfg.store_dir())?;
-        if cfg.storage == StorageMode::Durable {
-            ensure_private_dir(&cfg.store_dir().join("wal"))?;
-            ensure_private_dir(&cfg.store_dir().join("checkpoints"))?;
-        }
-        let pki = ClusterPki::load_or_bootstrap_locked(&cfg)?;
-        let encryption = cfg.kms.as_ref().map(build_encryption_config).transpose()?;
-        let raft = open_storage_blocking(&cfg)?;
+        // F-043: a restored data dir is verified and opened before anything is written.
+        let early = open_restored_storage_first(&cfg)?;
+        let init = init_dirs_and_pki(&cfg).and_then(|pki| {
+            let encryption = cfg.kms.as_ref().map(build_encryption_config).transpose()?;
+            Ok((pki, encryption))
+        });
+        let (pki, encryption) = shutdown_early_on_err(init, early.as_ref())?;
+        let raft = match early {
+            Some(store) => store,
+            None => open_storage_blocking(&cfg)?,
+        };
         Ok::<_, ServerError>((pki, ServerStore::single(raft, encryption)))
     });
     tokio::select! {
@@ -2390,14 +2394,13 @@ async fn prepare_pki_and_storage(
     let mut handle = tokio::task::spawn_blocking(move || {
         // Hold `_init_lock` across PKI init + storage open (`0700` dirs).
         let _init_lock = init_lock;
-        ensure_private_dir(&cfg.pki_dir())?;
-        ensure_private_dir(&cfg.store_dir())?;
-        if cfg.storage == StorageMode::Durable {
-            ensure_private_dir(&cfg.store_dir().join("wal"))?;
-            ensure_private_dir(&cfg.store_dir().join("checkpoints"))?;
-        }
-        let pki = ClusterPki::load_or_bootstrap_locked(&cfg)?;
-        let store = open_storage_blocking(&cfg)?;
+        // F-043: a restored data dir is verified and opened before anything is written.
+        let early = open_restored_storage_first(&cfg)?;
+        let pki = shutdown_early_on_err(init_dirs_and_pki(&cfg), early.as_ref())?;
+        let store = match early {
+            Some(store) => store,
+            None => open_storage_blocking(&cfg)?,
+        };
         Ok::<_, ServerError>((pki, store))
     });
 
@@ -2412,6 +2415,41 @@ async fn prepare_pki_and_storage(
             res.map_err(|e| err_server(format!("storage/PKI init task failed: {e}")))?
         }
     }
+}
+
+/// F-043: for a restored data dir ([`crate::restore_gate::is_restored`]), opens (and so
+/// fully verifies) the restored store **before** the private dirs or the PKI are
+/// created; `None` for any other data dir, whose store opens after the PKI as before.
+fn open_restored_storage_first(cfg: &ServerConfig) -> Result<Option<RaftStore>, ServerError> {
+    if crate::restore_gate::is_restored(&cfg.data_dir)? {
+        open_storage_blocking(cfg).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// The private `0700` dirs, then the PKI (loaded, or bootstrapped on first start).
+fn init_dirs_and_pki(cfg: &ServerConfig) -> Result<ClusterPki, ServerError> {
+    ensure_private_dir(&cfg.pki_dir())?;
+    ensure_private_dir(&cfg.store_dir())?;
+    if cfg.storage == StorageMode::Durable {
+        ensure_private_dir(&cfg.store_dir().join("wal"))?;
+        ensure_private_dir(&cfg.store_dir().join("checkpoints"))?;
+    }
+    ClusterPki::load_or_bootstrap_locked(cfg)
+}
+
+/// Shuts an already opened (restored) store down when the startup step after it failed.
+fn shutdown_early_on_err<T>(
+    res: Result<T, ServerError>,
+    early: Option<&RaftStore>,
+) -> Result<T, ServerError> {
+    if res.is_err() {
+        if let Some(store) = early {
+            store.shutdown();
+        }
+    }
+    res
 }
 
 pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError> {
@@ -2448,8 +2486,36 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
                 WalSync::Fdatasync => SyncChoice::Fixed(SyncMode::BufferedFdatasync),
             };
             wal_cfg.allow_volatile = wal_tuning.allow_volatile;
-            let (store, _report) = RaftStore::open_linux(wal_cfg, ckpt_dir, raft_cfg)
-                .map_err(|e| err_storage(format!("open durable RaftStore: {e}")))?;
+            let store = if crate::restore_gate::is_restored(&config.data_dir)? {
+                // F-043: one voter, the restore checkpoint's exact SHA-256 and the
+                // recovered head are verified; a missing or unreadable checkpoint fails
+                // startup instead of opening an empty store.
+                let (manifest, store, report) = rk_raft_store_snapshot::open_restored_single_voter(
+                    &config.data_dir,
+                    wal_cfg,
+                    raft_cfg,
+                )
+                .map_err(|e| {
+                    err_storage(format!(
+                        "refusing restored data dir {}: {e}",
+                        config.data_dir.display()
+                    ))
+                })?;
+                let _ignored = writeln!(
+                    io::stderr().lock(),
+                    "info: opened restored data dir {}: cluster {} restore index {} checkpoint {:?} last replayed index {}",
+                    config.data_dir.display(),
+                    manifest.cluster_id,
+                    manifest.restore_index,
+                    report.checkpoint_index,
+                    report.last_replayed_index,
+                );
+                store
+            } else {
+                let (store, _report) = RaftStore::open_linux(wal_cfg, ckpt_dir, raft_cfg)
+                    .map_err(|e| err_storage(format!("open durable RaftStore: {e}")))?;
+                store
+            };
             if existing_sidecar.is_none() {
                 if let Err(e) =
                     crate::store_repair::write_wal_geometry_sidecar(&store_dir, configured)
@@ -2461,6 +2527,7 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
             Ok(store)
         }
         StorageMode::Ephemeral => {
+            crate::restore_gate::refuse_restored_for_ephemeral(&config.data_dir)?;
             let geo = Geometry {
                 segment_len: 4 << 20,
                 slots: 4,
