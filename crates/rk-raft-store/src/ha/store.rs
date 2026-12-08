@@ -40,7 +40,8 @@ use crate::ha::driver::{HaDriver, MonotonicClock, RaftTransport};
 use crate::ha::msg::Message;
 use crate::ha::node::{PersistJob, Role};
 use crate::ha::observe::{
-    READ_FAILURE_REPORT_MS, RaftObservation, RaftObserver, SLOW_PERSIST_MS, TransitionLog, millis,
+    FOREIGN_PEER_REPORT_MS, ForeignMismatch, READ_FAILURE_REPORT_MS, RaftObservation, RaftObserver,
+    SLOW_PERSIST_MS, TransitionLog, millis,
 };
 use crate::ha::persist::{PersistDone, PersistFailure, WalWriter, superseded_jobs};
 use crate::ha::replica::{HaConfig, MvccSlot, Replica, ReplicaStats, ReqId, Request, Response};
@@ -992,6 +993,9 @@ struct LoopWatch {
     /// [`Replica::read_barriers_failed`] already reported.
     reads_failed_seen: u64,
     last_read_report: Option<Instant>,
+    /// [`crate::ha::node::NodeStats::foreign_lineage`] already reported.
+    foreign_seen: u64,
+    last_foreign_report: Option<Instant>,
 }
 
 impl LoopWatch {
@@ -1003,6 +1007,8 @@ impl LoopWatch {
             last_poll: None,
             reads_failed_seen: 0,
             last_read_report: None,
+            foreign_seen: 0,
+            last_foreign_report: None,
         }
     }
 
@@ -1041,6 +1047,23 @@ impl LoopWatch {
         let (Some(obs), Some(now)) = (&self.observer, started) else {
             return;
         };
+        let stats = r.node().stats();
+        let due = self
+            .last_foreign_report
+            .is_none_or(|at| millis(now.saturating_duration_since(at)) >= FOREIGN_PEER_REPORT_MS);
+        if stats.foreign_lineage > self.foreign_seen && due {
+            let (from, theirs) = stats.last_foreign_lineage;
+            obs.emit(&RaftObservation::ForeignPeer {
+                node_id: r.node().id(),
+                from,
+                mismatch: ForeignMismatch::Lineage,
+                ours: r.node().lineage_id(),
+                theirs,
+                count: stats.foreign_lineage - self.foreign_seen,
+            });
+            self.foreign_seen = stats.foreign_lineage;
+            self.last_foreign_report = Some(now);
+        }
         let failed = r.read_barriers_failed();
         if failed <= self.reads_failed_seen {
             return;

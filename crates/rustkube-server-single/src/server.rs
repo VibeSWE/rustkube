@@ -1927,6 +1927,17 @@ async fn start_ha_control_plane(
 ) -> Result<ServerHandle<ServerStore>, ServerError> {
     // F-043: refuse a restored data dir before the init lock or any store is created.
     crate::restore_gate::refuse_restored_for_ha(&config.data_dir)?;
+    // F-060: and a seeded one seeded for another cluster ID, voter set or voter (checked
+    // again, then consumed, when the replica opens under the init lock).
+    {
+        let v = ha_cfg.to_voter_config(&config.data_dir, &config.pki_dir(), config.wal);
+        crate::restore_gate::check_ha_seed(
+            &config.data_dir,
+            v.cluster_id(),
+            &v.voters(),
+            v.node_id,
+        )?;
+    }
     let disable_agent = config.disable_agent;
     let owns_runtime = config.managed_runtime.is_some();
     let wal_stalls = Arc::new(AtomicU64::new(0));
@@ -2440,6 +2451,7 @@ async fn prepare_pki_and_storage(
 /// fully verifies) the restored store **before** the private dirs or the PKI are
 /// created; `None` for any other data dir, whose store opens after the PKI as before.
 fn open_restored_storage_first(cfg: &ServerConfig) -> Result<Option<RaftStore>, ServerError> {
+    crate::restore_gate::refuse_ha_seeded_for_single(&cfg.data_dir)?;
     if crate::restore_gate::is_restored(&cfg.data_dir)? {
         open_storage_blocking(cfg).map(Some)
     } else {

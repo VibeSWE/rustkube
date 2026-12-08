@@ -63,7 +63,7 @@ async fn acked_marker_archive(root: &Path) -> PathBuf {
 }
 
 /// The shipped single-node server on `data_dir`, expected to fail startup.
-async fn shipped_single_node_must_refuse(data_dir: &Path) -> String {
+pub(super) async fn shipped_single_node_must_refuse(data_dir: &Path) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
         .args([
             "server",

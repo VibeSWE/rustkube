@@ -126,6 +126,14 @@ fn voters_seeded_from_different_archives_never_form_a_quorum() {
     c.run(2_000);
     let one = c.replica(1).unwrap();
     assert_eq!(one.node().lineage_id(), spec(0xa).lineage());
+    // The drops are counted with the foreign sender and lineage (the log line's fields).
+    let stats = one.node().stats();
+    assert!(stats.foreign_lineage > 0);
+    assert_eq!(
+        stats.last_foreign_lineage.1,
+        spec(0xb).lineage(),
+        "{stats:?}"
+    );
     let (e, _) = one.mvcc().get_sync(b"/registry/b-only", None).unwrap();
     assert!(
         e.is_none(),

@@ -356,6 +356,8 @@ pub struct NodeStats {
     pub snapshots_received: u64,
     /// Messages dropped for a foreign cluster lineage ([`crate::ha::lineage`]).
     pub foreign_lineage: u64,
+    /// `(sender, lineage)` of the last message dropped for a foreign lineage.
+    pub last_foreign_lineage: (NodeId, u64),
     /// ReadIndex rounds confirmed.
     pub reads_confirmed: u64,
     /// Write-forwarding frames dropped before reaching the state machine (sender not a
@@ -1319,6 +1321,7 @@ impl RaftNode {
         // vote, or replaces our log / state machine.
         if crate::ha::lineage::conflicts(self.lineage, m.lineage_id) {
             self.stats.foreign_lineage += 1;
+            self.stats.last_foreign_lineage = (m.from, m.lineage_id);
             return;
         }
         if matches!(

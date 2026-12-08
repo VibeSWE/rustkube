@@ -30,6 +30,42 @@ pub const SLOW_PERSIST_MS: u64 = 200;
 /// count of the interval is aggregated into one [`RaftObservation::ReadsFailed`]).
 pub const READ_FAILURE_REPORT_MS: u64 = 1_000;
 
+/// Peer traffic dropped for a foreign cluster ID or lineage is reported at most once per
+/// this many milliseconds per source (transport, node), the interval's drops aggregated
+/// into one [`RaftObservation::ForeignPeer`].
+pub const FOREIGN_PEER_REPORT_MS: u64 = 10_000;
+
+/// Which identity of a peer's traffic differs from this replica's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ForeignMismatch {
+    /// The frame's cluster ID (the servers' `--cluster-id` token): rejected by the
+    /// peer transport, which closes the connection.
+    ClusterId,
+    /// The message's cluster lineage ([`crate::ha::lineage`]: another bootstrap,
+    /// upgrade or seed): dropped by [`crate::ha::node::RaftNode::step`].
+    Lineage,
+}
+
+impl ForeignMismatch {
+    /// `mismatch=<name>` of the log line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClusterId => "cluster_id",
+            Self::Lineage => "lineage",
+        }
+    }
+
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::ClusterId => "the peer runs with another --cluster-id token",
+            Self::Lineage => {
+                "the peer holds another cluster history (bootstrap, upgrade or seed archive / voter set)"
+            }
+        }
+    }
+}
+
 /// Why a replica's role, term or known leader changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TransitionReason {
@@ -217,6 +253,24 @@ pub enum RaftObservation {
         /// Known leader (`0`: none).
         leader: NodeId,
     },
+    /// Peer traffic of another cluster was rejected (`WARN`; at most one report per
+    /// [`FOREIGN_PEER_REPORT_MS`] per source): such a peer can never vote with, replicate
+    /// to or lead this replica.
+    ForeignPeer {
+        /// The replica.
+        node_id: NodeId,
+        /// The sender the last rejected message claimed (not authenticated yet for a
+        /// [`ForeignMismatch::ClusterId`] frame).
+        from: NodeId,
+        /// What differs.
+        mismatch: ForeignMismatch,
+        /// This replica's value.
+        ours: u64,
+        /// The last rejected message's value.
+        theirs: u64,
+        /// Messages rejected since the previous report.
+        count: u64,
+    },
 }
 
 impl RaftObservation {
@@ -228,6 +282,7 @@ impl RaftObservation {
             Self::ReadsFailed { .. } => "read_barrier_failed",
             Self::SlowPersist { .. } => "wal_slow_persist",
             Self::LoopStall { .. } => "event_loop_stalled",
+            Self::ForeignPeer { .. } => "foreign_peer_rejected",
         }
     }
 
@@ -272,6 +327,19 @@ impl fmt::Display for RaftObservation {
                 f,
                 "node_id={node_id} gap_ms={gap_ms} term={term} role={} leader={leader}",
                 role.as_str()
+            ),
+            Self::ForeignPeer {
+                node_id,
+                from,
+                mismatch,
+                ours,
+                theirs,
+                count,
+            } => write!(
+                f,
+                "node_id={node_id} from={from} mismatch={} ours={ours:016x} theirs={theirs:016x} dropped={count} hint=\"{}\"",
+                mismatch.as_str(),
+                mismatch.hint()
             ),
         }
     }
@@ -390,6 +458,21 @@ mod tests {
         assert_eq!(
             r.to_string(),
             "node_id=1 count=4 term=7 role=candidate leader=0"
+        );
+        let p = RaftObservation::ForeignPeer {
+            node_id: 2,
+            from: 1,
+            mismatch: ForeignMismatch::ClusterId,
+            ours: 0xab,
+            theirs: 0xcd,
+            count: 9,
+        };
+        assert!(p.is_warning());
+        assert_eq!(p.event(), "foreign_peer_rejected");
+        assert_eq!(
+            p.to_string(),
+            "node_id=2 from=1 mismatch=cluster_id ours=00000000000000ab \
+             theirs=00000000000000cd dropped=9 hint=\"the peer runs with another --cluster-id token\""
         );
     }
 }

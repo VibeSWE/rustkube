@@ -53,6 +53,9 @@ use crate::error::{ErrorKind, Result, err};
 use crate::ha::conf::NodeId;
 use crate::ha::driver::RaftTransport;
 use crate::ha::msg::{MAX_MESSAGE_BYTES, Message, MsgBody};
+use crate::ha::observe::{
+    FOREIGN_PEER_REPORT_MS, ForeignMismatch, RaftObservation, RaftObserver, millis,
+};
 
 /// Canonical TLS 1.3 ALPN protocol for `rk-raft-store-ha`.
 pub const ALPN_RAFT: &[u8] = b"rk-raft/1";
@@ -146,6 +149,9 @@ pub struct TlsTransportConfig {
     pub max_connections: usize,
     /// Stack size of every transport thread.
     pub thread_stack_bytes: usize,
+    /// Receives [`RaftObservation::ForeignPeer`] for frames of another cluster ID
+    /// (rate-limited, [`FOREIGN_PEER_REPORT_MS`]).
+    pub observer: Option<RaftObserver>,
 }
 
 impl TlsTransportConfig {
@@ -165,6 +171,7 @@ impl TlsTransportConfig {
             queue_capacity: 4096,
             max_connections: 64,
             thread_stack_bytes: 256 * 1024,
+            observer: None,
         }
     }
 }
@@ -227,6 +234,8 @@ struct Inner {
     conns: AtomicUsize,
     counters: Counters,
     inbound: Inbound,
+    /// Foreign-cluster frames not reported yet, and when the last report went out.
+    foreign: (AtomicU64, Mutex<Option<Instant>>),
 }
 
 impl core::fmt::Debug for Inner {
@@ -321,6 +330,7 @@ impl TlsTransport {
             conns: AtomicUsize::new(0),
             counters: Counters::default(),
             inbound,
+            foreign: (AtomicU64::new(0), Mutex::new(None)),
         });
         let t = TlsTransport { inner, local };
         let acceptor = Arc::clone(&t.inner);
@@ -786,6 +796,35 @@ fn serve(inner: &Inner, sock: TcpStream) -> io::Result<()> {
     Ok(())
 }
 
+/// Counts a frame of another cluster ID and reports the interval's count to the
+/// observer at most once per [`FOREIGN_PEER_REPORT_MS`] (a rejected peer reconnects with
+/// backoff, so this runs a few times per second at most).
+#[cold]
+#[inline(never)]
+fn report_foreign(inner: &Inner, from: NodeId, theirs: u64) {
+    inner.foreign.0.fetch_add(1, Ordering::Relaxed);
+    let Some(obs) = &inner.cfg.observer else {
+        return;
+    };
+    let now = Instant::now();
+    {
+        let mut last = lock(&inner.foreign.1);
+        if last.is_some_and(|at| millis(now.saturating_duration_since(at)) < FOREIGN_PEER_REPORT_MS)
+        {
+            return;
+        }
+        *last = Some(now);
+    }
+    obs.emit(&RaftObservation::ForeignPeer {
+        node_id: inner.cfg.id,
+        from,
+        mismatch: ForeignMismatch::ClusterId,
+        ours: inner.cfg.cluster_id,
+        theirs,
+        count: inner.foreign.0.swap(0, Ordering::Relaxed),
+    });
+}
+
 /// Parses and delivers every complete frame of `buf`; returns the bytes consumed.
 fn deliver_frames(
     inner: &Inner,
@@ -810,6 +849,7 @@ fn deliver_frames(
         };
         let m = Message::decode(frame).map_err(|_bad| invalid("corrupt frame"))?;
         if m.cluster_id != inner.cfg.cluster_id {
+            report_foreign(inner, m.from, m.cluster_id);
             return Err(invalid("foreign cluster id"));
         }
         if m.to != inner.cfg.id {
