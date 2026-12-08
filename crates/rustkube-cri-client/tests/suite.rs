@@ -2784,8 +2784,9 @@ async fn propagating_host_paths_are_handed_directly_when_authorized() {
     };
     for (name, p, privileged, ro, why) in [
         ("unpriv", P::Bidirectional, false, false, "privileged"),
+        ("h2c-unpriv", P::HostToContainer, false, false, "privileged"),
         ("bidiro", P::Bidirectional, true, true, "read-only"),
-        ("h2cro", P::HostToContainer, false, true, "read-only"),
+        ("h2cro", P::HostToContainer, true, true, "read-only"),
     ] {
         let e = rt
             .create_container(&mk(name, p, privileged, ro))
@@ -2801,7 +2802,7 @@ async fn propagating_host_paths_are_handed_directly_when_authorized() {
     );
     for (i, (name, p, privileged)) in [
         ("bidi", P::Bidirectional, true),
-        ("h2c", P::HostToContainer, false),
+        ("h2c", P::HostToContainer, true),
     ]
     .into_iter()
     .enumerate()

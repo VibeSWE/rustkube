@@ -157,8 +157,7 @@ options:
   --fake-runtime                  in-memory fake container runtime (tests/sandboxes)
   --runtime-socket <PATH>         rustkube-rt API socket (default: /run/rustkube/rt.sock);
                                   run that rustkube-rt with --volume-root <data-dir>/kubelet/pods
-                                  and --allow-host-path <data-dir>/kubelet (hostPath volumes,
-                                  CSI node plugins) plus any other hostPath prefix pods may use
+                                  (hostPath volumes are passed as pinned SCM_RIGHTS fds)
   --cni-conf-dir <PATH>           CNI network config dir (default: /etc/cni/net.d)
   --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin)
   --cgroup-parent <PATH>          that rustkube-rt's --cgroup-parent: where pod usage is
@@ -1925,11 +1924,10 @@ fn init_agent_rt(
         // Negotiated via `Request::Version` (starts false until
         // `rustkube-rt` reports `--isolation full`).
         resource_update: false,
-        // The kubelet pods directory (rt's `--volume-root`):
-        // hostPath mounts outside it are staged beneath it. `rustkube
-        // agent` never spawns rt: the operator's rt also needs
-        // `--allow-host-path <kubelet_root>` for forwarded (unstaged)
-        // hostPath grants (see the usage text).
+        // The kubelet pods directory (rt's `--volume-root`): kubelet volumes
+        // live strictly beneath it; `hostPath` volumes are passed over
+        // `SCM_RIGHTS` as pinned source fds (`source_fd: true`, zero host
+        // staging).
         volume_root: Some(kubelet_root.join("pods")),
         ..RtRuntimeConfig::default()
     }));
