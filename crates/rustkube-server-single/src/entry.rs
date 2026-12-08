@@ -539,10 +539,9 @@ fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
 /// HTTP/1.1 workload writes) as well as release admission/webhook stacks.
 const WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
-/// Runs the server command line `args` (without the program name) to
-/// completion and returns the process exit code.
-#[must_use]
-pub fn run(args: &[String]) -> ExitCode {
+/// Parses `args` (config file applied) into the command and its output
+/// options; a parse failure is reported here and becomes exit 2.
+fn parse_with_options(args: &[String]) -> Result<(Command, OutputOptions), ExitCode> {
     let env_format = std::env::var("RUSTKUBE_ERROR_FORMAT").ok();
     // `error-format` / `no-preflight` may also come from the config file
     // (best effort here: a bad file is reported by `parse_args`).
@@ -561,8 +560,8 @@ pub fn run(args: &[String]) -> ExitCode {
         with_config.as_deref().unwrap_or(args),
         env_format.as_deref(),
     );
-    let cmd = match parse_args(args) {
-        Ok(c) => c,
+    match parse_args(args) {
+        Ok(c) => Ok((c, opts)),
         Err(e) => {
             // Every parse failure is a usage error (exit 2), whatever its kind.
             let ctx = Context {
@@ -581,10 +580,18 @@ pub fn run(args: &[String]) -> ExitCode {
             if !opts.json {
                 write_stderr("\nrun `rustkube-server-single --help` for every mode and flag\n");
             }
-            return ExitCode::from(diagnose::EXIT_USAGE);
+            Err(ExitCode::from(diagnose::EXIT_USAGE))
         }
-    };
+    }
+}
 
+/// Runs the server command line `args` (without the program name) to
+/// completion and returns the process exit code.
+pub fn run(args: &[String]) -> ExitCode {
+    let (cmd, opts) = match parse_with_options(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
     match cmd {
         Command::Help => {
             write_stdout(crate::cli::QUICKSTART);

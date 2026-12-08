@@ -69,19 +69,19 @@ pub enum Command {
     Version,
 }
 
-/// Usage summary printed for `--help`.
 /// Quick-start lines printed above [`USAGE`] by `--help`.
 pub const QUICKSTART: &str = "\
 Quick start (as root):
   rustkube server                      one machine: API, controllers, kubelet and runtime
   rustkube server --no-agent           control plane only (no kubelet / pods on this host)
-  rustkube server --fake-runtime        try the API without root (state under
+  rustkube server --fake-runtime       try the API without root (state under
                                        ~/.local/share/rustkube; pods never really run)
   then run the `next:` line it prints once ready
 Common: --data-dir, --node-name, --node-ip, --pod-cidr, --disable <LIST>, --error-format json
 
 ";
 
+/// Usage summary printed for `--help`.
 pub const USAGE: &str = "\
 Usage: rustkube-server-single server [--single-node] [OPTIONS]
        rustkube-server-single server --disable-agent [OPTIONS]
@@ -1234,22 +1234,7 @@ where
                 }
             }
             _ => {
-                let value = match inline_val {
-                    Some(v) => v.to_owned(),
-                    None => {
-                        i += 1;
-                        items.get(i).cloned().ok_or_else(|| {
-                            if is_known_flag(flag) {
-                                err_config(format!(
-                                    "missing value for {flag} (write `{flag} VALUE` or `{flag}=VALUE`)"
-                                ))
-                                .with_code(ErrorCode::MissingFlagValue)
-                            } else {
-                                err_unknown_flag(flag)
-                            }
-                        })?
-                    }
-                };
+                let value = flag_value(&items, &mut i, flag, inline_val)?;
                 apply_flag(&mut state, flag, value)?;
             }
         }
@@ -1260,22 +1245,52 @@ where
     // An explicit `--cni-conf-dir` already cleared it.
     state.cfg.cni.default_config &= default_cni;
     let cmd = finalize_server_state(state, no_metrics, spawn_runtime)?;
-    match cmd {
-        Command::RunSingleNode(cfg) if reseal => {
-            if cfg.kms.is_none() {
-                return Err(err_config(
-                    "--reseal-encryption-marker requires the cluster's KMS configuration (--kms-key-file / --kms-socket / --kms-config) with the NEW write key",
-                ));
-            }
-            if spawn_runtime {
-                return Err(err_config(
-                    "--reseal-encryption-marker never starts a runtime; drop --spawn-runtime",
-                ));
-            }
-            Ok(Command::ResealEncryptionMarker(cfg))
-        }
-        other => Ok(other),
+    if reseal {
+        return into_reseal(cmd, spawn_runtime);
     }
+    Ok(cmd)
+}
+
+/// The value of a value-taking `flag`: `inline_val` (`--flag=V`) or the next
+/// item (advancing `i`); a missing value names the flag, or says it is unknown.
+fn flag_value(
+    items: &[String],
+    i: &mut usize,
+    flag: &str,
+    inline_val: Option<&str>,
+) -> Result<String, ServerError> {
+    if let Some(v) = inline_val {
+        return Ok(v.to_owned());
+    }
+    *i += 1;
+    items.get(*i).cloned().ok_or_else(|| {
+        if is_known_flag(flag) {
+            err_config(format!(
+                "missing value for {flag} (write `{flag} VALUE` or `{flag}=VALUE`)"
+            ))
+            .with_code(ErrorCode::MissingFlagValue)
+        } else {
+            err_unknown_flag(flag)
+        }
+    })
+}
+
+/// `--reseal-encryption-marker`: a single-node config with KMS becomes the reseal command.
+fn into_reseal(cmd: Command, spawn_runtime: bool) -> Result<Command, ServerError> {
+    let Command::RunSingleNode(cfg) = cmd else {
+        return Ok(cmd);
+    };
+    if cfg.kms.is_none() {
+        return Err(err_config(
+            "--reseal-encryption-marker requires the cluster's KMS configuration (--kms-key-file / --kms-socket / --kms-config) with the NEW write key",
+        ));
+    }
+    if spawn_runtime {
+        return Err(err_config(
+            "--reseal-encryption-marker never starts a runtime; drop --spawn-runtime",
+        ));
+    }
+    Ok(Command::ResealEncryptionMarker(cfg))
 }
 
 fn finalize_server_state(
