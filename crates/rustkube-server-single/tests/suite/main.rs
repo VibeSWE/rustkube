@@ -15,6 +15,7 @@ mod compaction;
 mod conformance_controllers;
 mod ha_server;
 mod ha_voter;
+mod large_objects;
 mod regress_rest_r7;
 mod regress_rest_r8;
 mod service_cidr_bootstrap;
@@ -205,6 +206,7 @@ test_obj!(
 mod controllers_storage;
 // Uses `test_obj!` (above) and the helpers below.
 mod csi_local;
+mod csi_node_sync;
 // DeviceTaintRules (KEP-5055) over HTTPS; uses the helpers below.
 mod dra_device_taints;
 // StorageVersionMigrations (KEP-4192) over HTTPS; uses the helpers below.

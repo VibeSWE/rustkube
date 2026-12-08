@@ -8,7 +8,7 @@ every gate passes:
   1. inventory  -- every shipped release binary (rustkube, rustkube-server-single,
                    rustkube-rt, rustkube-launch, rustkube-anchor) is present, a
                    regular non-symlink executable ELF, stripped, and within the
-                   `scripts/ci-tier1.sh` size budget (16 MiB full / 8 MiB agent).
+                   `scripts/ci-tier1.sh` size budget (48 MiB full server / 25 MiB agent; user decision 2026-12-08).
   2. manifest   -- a deterministic sha256sum(1)-compatible `SHA256SUMS` is
                    computed (optionally written) and, when present or required,
                    verified; its own SHA-256 is the `artifact_digest` that must be
@@ -72,10 +72,10 @@ SCHEMA = "rustkube.release-artifact-qualify/v1"
 GRAPH_NODE = "test-release-artifact-qualify"
 
 MIB = 1024 * 1024
-# Mirrors scripts/ci-tier1.sh `full_limit` / `agent_limit` (ADR-016 / ADR-020);
-# test_unit.py fails if the two drift apart.
-CI_TIER1_FULL_LIMIT_BYTES = 16 * MIB
-CI_TIER1_AGENT_LIMIT_BYTES = 8 * MIB
+# Mirrors scripts/ci-tier1.sh `full_limit` / `agent_limit` (user decision 2026-12-08:
+# full server <= 48 MiB, agent <= 25 MiB); test_unit.py fails if the two drift apart.
+CI_TIER1_FULL_LIMIT_BYTES = 48 * MIB
+CI_TIER1_AGENT_LIMIT_BYTES = 25 * MIB
 
 # Pinned upstream version served by rk-apiserver (`KUBE_VERSION` in
 # crates/rk-apiserver/src/discovery.rs); test_unit.py guards drift.
@@ -97,7 +97,7 @@ class BinarySpec:
 _SEMVER = r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?(?:\+[0-9A-Za-z.]+)?)"
 
 REQUIRED_BINARIES: tuple[BinarySpec, ...] = (
-    BinarySpec("rustkube", CI_TIER1_FULL_LIMIT_BYTES, "full", rf"^rustkube {_SEMVER}$"),
+    BinarySpec("rustkube", CI_TIER1_AGENT_LIMIT_BYTES, "agent", rf"^rustkube {_SEMVER}$"),
     BinarySpec(
         "rustkube-server-single",
         CI_TIER1_FULL_LIMIT_BYTES,
@@ -160,8 +160,8 @@ EVIDENCE_SCHEMA = "rustkube.release-evidence/v1"
 EVIDENCE_KINDS: tuple[str, ...] = ("pgo-provenance", "conformance", "chaos", "three-node-efficiency")
 REQUIRED_GATE_EVIDENCE: tuple[str, ...] = ("tarball", "sbom") + EVIDENCE_KINDS
 THREE_NODE_COUNT = 3
-# "3-node PSS <= 96 MiB hard ceiling": the SUM of the three control-plane nodes' PSS, not per node.
-MAX_CLUSTER_PSS_MIB = 96.0
+# "3-node PSS <= 384 MiB hard ceiling": the SUM of the three control-plane nodes' PSS, not per node.
+MAX_CLUSTER_PSS_MIB = 384.0
 MAX_BPF_MAPS_MIB_PER_NODE = 2.0  # "BPF maps <= 2 MiB/node"
 MAX_IDLE_WAKEUPS_PER_S = 6.0  # "idle wakeups < 6/s" (strict)
 MAX_SCHED_YIELD = 0  # "sched_yield == 0"
@@ -2955,7 +2955,7 @@ def verify_evidence(kind: str, doc: Any, artifact_digest: str | None) -> list[tu
                     out.append(("evidence-budget", f"node {i} idle wakeups {wk}/s >= {MAX_IDLE_WAKEUPS_PER_S}/s"))
                 if sy > MAX_SCHED_YIELD:
                     out.append(("evidence-budget", f"node {i} sched_yield {sy} != {MAX_SCHED_YIELD}"))
-            # The 96 MiB ceiling is for the whole 3-node control plane: SUM of the per-node PSS.
+            # The 384 MiB ceiling is for the whole 3-node control plane: SUM of the per-node PSS.
             if len(pss_values) == THREE_NODE_COUNT:
                 cluster_pss = math.fsum(pss_values)
                 if cluster_pss > MAX_CLUSTER_PSS_MIB:

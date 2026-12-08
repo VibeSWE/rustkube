@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! rustkube agent --server https://cp:6443 --ca-cert ca.crt --bootstrap-token abcdef.0123456789abcdef \
-//!                --node-name worker-1 [--node-ip IP] [--data-dir DIR] [--pod-cidr CIDR] \
-//!                [--fake-runtime | --runtime-socket PATH] [--cert-rotation-fraction F] \
+//!                --node-name worker-1 [--node-ip IP] [--kubelet-port PORT] [--data-dir DIR] \
+//!                [--pod-cidr CIDR] [--fake-runtime | --runtime-socket PATH] [--cert-rotation-fraction F] \
 //!                [--cert-expiration-secs N] [--enable-proxy | --disable-proxy]
 //! rustkube agent --bootstrap-kubeconfig bootstrap.kubeconfig --node-name worker-1 …
 //! rustkube agent --kubeconfig node.kubeconfig --node-name worker-1 \
@@ -64,7 +64,25 @@
 //! 5. **Service proxy** ([`AgentProxy`]): `rk-proxy` watches Services and
 //!    EndpointSlices over the same rotating mTLS client and programs the
 //!    node's `nf_tables` ClusterIP/NodePort dataplane (on by default with a
-//!    real runtime; `--enable-proxy` / `--disable-proxy` override).
+//!    real runtime; `--enable-proxy` / `--disable-proxy` override). The
+//!    table lifecycle is the embedded node's (`rustkube-server-single`):
+//!    the per-`(netns, table)` [`TableOwnership`] lock is taken before any
+//!    netlink write and held until teardown; the table's owner marker is
+//!    the stable per-node marker persisted under `--data-dir`
+//!    ([`rustkube_server_single::proxy_owner`], `0600` + `fsync`), so a
+//!    restart after `SIGKILL` / power loss re-adopts the table its
+//!    predecessor left behind while a table carrying any other marker is
+//!    still refused untouched; and a clean stop (`SIGTERM`, a proxy
+//!    failure) deletes the owned table through the applier that
+//!    programmed it
+//!    ([`rk_proxy::rk_proxy_nft::ProxyNftApplier::teardown_owned_outcome`]).
+//! 6. **Kubelet endpoint** ([`kubelet_endpoint`]): `--node-ip`:`--kubelet-port`
+//!    serves `/containerLogs`, `/exec`, `/attach`, `/portForward`,
+//!    `/metrics/resource` and `/stats/summary` with a `kubelet-serving`
+//!    certificate the node requests as itself (approved by a cluster admin,
+//!    never automatically), to mTLS clients of its client CA authorized by
+//!    `SubjectAccessReview`; the bound port is published in the Node's
+//!    `status.daemonEndpoints.kubeletEndpoint`.
 //!
 //! The control plane must run in agent-join mode (`--enable-agent-join`
 //! and/or `--bootstrap-token`):
@@ -73,6 +91,7 @@
 //! bound to it.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -100,13 +119,21 @@ use rk_kubelet::config::TaintSpec;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
-use rk_proxy::rk_proxy_nft::{FakeNftBackend, NetlinkNftBackend, NftBackend};
-use rk_proxy::{ProxyController, ProxyControllerConfig, ProxyError, ProxyHandle};
+use rk_proxy::rk_proxy_nft::{FakeNftBackend, NetlinkNftBackend, NftBackend, TableOwnership};
+use rk_proxy::{
+    ProxyController, ProxyControllerConfig, ProxyErrorKind, ProxyHandle, ProxyRunOutcome,
+};
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
+use rustkube_server_single::NodeRuntime;
+use rustkube_server_single::node_metrics::UsageMode;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
+
+pub mod kubelet_endpoint;
+
+use kubelet_endpoint::EndpointState;
 
 /// Usage of `rustkube agent`.
 pub const USAGE: &str = "\
@@ -125,6 +152,15 @@ options:
                                   bootstrap, no rotation; e.g. K3s / kubeadm)
   --node-name <NAME>              Node name (identity system:node:<NAME>)
   --node-ip <IP>                  Node InternalIP (default: 127.0.0.1)
+  --kubelet-port <PORT>           kubelet HTTPS endpoint port on the node IP (logs, exec,
+                                  attach, port-forward, stats; default: 0 = an ephemeral
+                                  port); the bound port is published in the Node's
+                                  status.daemonEndpoints.kubeletEndpoint.Port. With
+                                  --bootstrap-kubeconfig / --kubeconfig it requires
+                                  --client-ca-file (without both: no endpoint)
+  --client-ca-file <PATH>         CA bundle (PEM) the API server's kubelet client
+                                  certificate must chain to (default: --ca-cert in
+                                  bootstrap-token mode; never the kubeconfig's server CA)
   --data-dir <PATH>               agent state root (default: /var/lib/rustkube-agent)
   --pod-cidr <CIDR>               spec.podCIDR registered for this Node
   --register-with-taints <LIST>   registration taints KEY[=VALUE]:EFFECT[,…]
@@ -134,10 +170,12 @@ options:
   --fake-runtime                  in-memory fake container runtime (tests/sandboxes)
   --runtime-socket <PATH>         rustkube-rt API socket (default: /run/rustkube/rt.sock);
                                   run that rustkube-rt with --volume-root <data-dir>/kubelet/pods
-                                  and --allow-host-path <data-dir>/kubelet (hostPath volumes,
-                                  CSI node plugins) plus any other hostPath prefix pods may use
+                                  (hostPath volumes are passed as pinned SCM_RIGHTS fds)
   --cni-conf-dir <PATH>           CNI network config dir (default: /etc/cni/net.d)
   --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin)
+  --cgroup-parent <PATH>          that rustkube-rt's --cgroup-parent: where pod usage is
+                                  read (/metrics/resource, /stats/summary) and pods are
+                                  stopped if rt died (default: /sys/fs/cgroup/rustkube)
   --cert-rotation-fraction <F>    rotate the client cert at F of its lifetime (default: 0.7)
   --cert-expiration-secs <N>      requested client-cert lifetime (CSR expirationSeconds)
   --enable-proxy                  run the rk-proxy nftables Service proxy
@@ -213,6 +251,10 @@ pub enum AgentRuntime {
         cni_conf_dir: PathBuf,
         /// CNI plugin dir.
         cni_bin_dir: PathBuf,
+        /// That `rustkube-rt`'s `--cgroup-parent` (pod cgroups are
+        /// `<parent>/pod-<uid>`): pod / container usage of the kubelet
+        /// endpoint and offline pod teardown.
+        cgroup_parent: PathBuf,
     },
 }
 
@@ -302,6 +344,14 @@ pub struct AgentConfig {
     pub node_name: String,
     /// Node `InternalIP`.
     pub node_ip: String,
+    /// Kubelet endpoint port on [`Self::node_ip`] (`0`: an ephemeral port;
+    /// the bound one is published, see [`kubelet_endpoint`]); `None`:
+    /// [`kubelet_endpoint::DEFAULT_KUBELET_PORT`] in bootstrap-token mode,
+    /// no endpoint otherwise ([`kubelet_endpoint::endpoint_plan`]).
+    pub kubelet_port: Option<u16>,
+    /// CA bundle inbound kubelet-endpoint client certificates must chain to
+    /// (`--client-ca-file`; see [`kubelet_endpoint::endpoint_plan`]).
+    pub client_ca_file: Option<PathBuf>,
     /// State root (`pki/`, `kubelet/`, `logs/`).
     pub data_dir: PathBuf,
     /// `spec.podCIDR`.
@@ -330,6 +380,8 @@ impl AgentConfig {
             bootstrap,
             node_name: node_name.into(),
             node_ip: "127.0.0.1".to_owned(),
+            kubelet_port: None,
+            client_ca_file: None,
             data_dir: PathBuf::from(DEFAULT_AGENT_DATA_DIR),
             pod_cidr: None,
             taints: Vec::new(),
@@ -364,6 +416,41 @@ impl AgentConfig {
                 "--node-name {:?} is not a lowercase RFC 1123 subdomain",
                 self.node_name
             )));
+        }
+        // Canonical first: `::ffff:0.0.0.0` is the unspecified `0.0.0.0`.
+        match self.node_ip.parse::<IpAddr>().map(rk_authn::canonical_ip) {
+            Err(_) => {
+                return Err(agent_err(format!(
+                    "--node-ip {:?} is not an IP address",
+                    self.node_ip
+                )));
+            }
+            Ok(ip) if ip.is_unspecified() => {
+                return Err(agent_err(format!(
+                    "--node-ip {:?} is unspecified: the API server dials it and the serving \
+                     certificate names it",
+                    self.node_ip
+                )));
+            }
+            Ok(_) => {}
+        }
+        if self.kubelet_port.is_some()
+            && kubelet_endpoint::endpoint_plan(
+                &self.bootstrap,
+                self.client_ca_file.as_deref(),
+                self.kubelet_port,
+            )
+            .is_err()
+        {
+            return Err(agent_err(
+                "--kubelet-port with --bootstrap-kubeconfig / --kubeconfig requires \
+                 --client-ca-file: the API server's CA is never trusted for kubelet clients",
+            ));
+        }
+        if let AgentRuntime::Rt { cgroup_parent, .. } = &self.runtime {
+            if !cgroup_parent.is_absolute() {
+                return Err(agent_err("--cgroup-parent must be an absolute path"));
+            }
         }
         if !(self.rotation_fraction > 0.0 && self.rotation_fraction < 1.0) {
             return Err(agent_err("--cert-rotation-fraction must be in (0, 1)"));
@@ -413,6 +500,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut labels = BTreeMap::new();
     let mut node_name = None;
     let mut node_ip = None;
+    let mut kubelet_port = None;
+    let mut client_ca_file = None;
+    let mut cgroup_parent = None;
     let mut data_dir = None;
     let mut pod_cidr = None;
     let mut fake = false;
@@ -479,6 +569,15 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             }
             "--node-name" => node_name = Some(value),
             "--node-ip" => node_ip = Some(value),
+            "--kubelet-port" => {
+                kubelet_port = Some(
+                    value
+                        .parse::<u16>()
+                        .map_err(|e| format!("invalid --kubelet-port {value:?}: {e}"))?,
+                );
+            }
+            "--client-ca-file" => client_ca_file = Some(PathBuf::from(value)),
+            "--cgroup-parent" => cgroup_parent = Some(PathBuf::from(value)),
             "--data-dir" => data_dir = Some(PathBuf::from(value)),
             "--pod-cidr" => pod_cidr = Some(value),
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
@@ -521,6 +620,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             &mut cfg,
             CommonFlags {
                 node_ip,
+                kubelet_port,
+                client_ca_file,
+                cgroup_parent,
                 data_dir,
                 pod_cidr,
                 taints,
@@ -564,6 +666,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         &mut cfg,
         CommonFlags {
             node_ip,
+            kubelet_port,
+            client_ca_file,
+            cgroup_parent,
             data_dir,
             pod_cidr,
             taints,
@@ -581,6 +686,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
 /// Flags shared by every credential mode of [`parse_args`].
 struct CommonFlags {
     node_ip: Option<String>,
+    kubelet_port: Option<u16>,
+    client_ca_file: Option<PathBuf>,
+    cgroup_parent: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     pod_cidr: Option<String>,
     taints: Vec<TaintSpec>,
@@ -594,12 +702,14 @@ struct CommonFlags {
 
 /// Applies [`CommonFlags`] to `cfg` and validates the result.
 fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
-    if f.fake && f.socket.is_some() {
-        return Err("--fake-runtime excludes --runtime-socket".to_owned());
+    if f.fake && (f.socket.is_some() || f.cgroup_parent.is_some()) {
+        return Err("--fake-runtime excludes --runtime-socket and --cgroup-parent".to_owned());
     }
     if let Some(ip) = f.node_ip {
         cfg.node_ip = ip;
     }
+    cfg.kubelet_port = f.kubelet_port;
+    cfg.client_ca_file = f.client_ca_file;
     if let Some(d) = f.data_dir {
         cfg.data_dir = d;
     }
@@ -617,6 +727,9 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
                 .cni_conf
                 .unwrap_or_else(|| PathBuf::from("/etc/cni/net.d")),
             cni_bin_dir: f.cni_bin.unwrap_or_else(|| PathBuf::from("/opt/cni/bin")),
+            cgroup_parent: f
+                .cgroup_parent
+                .unwrap_or_else(|| PathBuf::from(rustkube_server_single::DEFAULT_RT_CGROUP_PARENT)),
         }
     };
     cfg.proxy = if f.proxy.unwrap_or(!f.fake) {
@@ -1815,16 +1928,19 @@ fn init_agent_rt(
         run_dir,
         state_dir: cfg.data_dir.join("kubelet-rt"),
         event_buffer: 1024,
-        pod_cgroup_parent: None,
+        // rt's `--cgroup-parent`: a pod of a dead rt is still stopped.
+        pod_cgroup_parent: match &cfg.runtime {
+            AgentRuntime::Rt { cgroup_parent, .. } => Some(cgroup_parent.clone()),
+            AgentRuntime::Fake => None,
+        },
         pod_cgroup_root: None,
         // Negotiated via `Request::Version` (starts false until
         // `rustkube-rt` reports `--isolation full`).
         resource_update: false,
-        // The kubelet pods directory (rt's `--volume-root`):
-        // hostPath mounts outside it are staged beneath it. `rustkube
-        // agent` never spawns rt: the operator's rt also needs
-        // `--allow-host-path <kubelet_root>` for forwarded (unstaged)
-        // hostPath grants (see the usage text).
+        // The kubelet pods directory (rt's `--volume-root`): kubelet volumes
+        // live strictly beneath it; `hostPath` volumes are passed over
+        // `SCM_RIGHTS` as pinned source fds (`source_fd: true`, zero host
+        // staging).
         volume_root: Some(kubelet_root.join("pods")),
         ..RtRuntimeConfig::default()
     }));
@@ -1878,9 +1994,16 @@ fn install_agent_eviction_provider(
 }
 
 impl AgentKubelet {
-    fn build(cfg: &AgentConfig, client: RemoteClient) -> Result<Self, AgentError> {
+    /// The kubelet and the runtime its endpoint reaches. `kubelet_port` is
+    /// published in `status.daemonEndpoints.kubeletEndpoint.Port`.
+    fn build(
+        cfg: &AgentConfig,
+        client: RemoteClient,
+        kubelet_port: u16,
+    ) -> Result<(Self, NodeRuntime), AgentError> {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
         kcfg.internal_ips = vec![cfg.node_ip.clone()];
+        kcfg.kubelet_port = i32::from(kubelet_port);
         kcfg.root_dir = cfg.data_dir.join("kubelet");
         kcfg.log_root = cfg.data_dir.join("logs");
         kcfg.resources = rk_kubelet::allocation::detect_host_resources(&cfg.data_dir, None);
@@ -1894,9 +2017,10 @@ impl AgentKubelet {
         let client = Arc::new(client);
         match &cfg.runtime {
             AgentRuntime::Fake => {
+                let runtime = Arc::new(FakeRuntime::new(clock.clone()));
                 let deps = Deps::<AgentFakeEnv> {
                     client,
-                    runtime: Arc::new(FakeRuntime::new(clock.clone())),
+                    runtime: Arc::clone(&runtime),
                     images: Arc::new(FakeImages::default()),
                     volumes: Arc::new(FakeVolumes::default()),
                     network: Arc::new(match cfg.pod_cidr.as_deref() {
@@ -1908,12 +2032,13 @@ impl AgentKubelet {
                 let kubelet = Kubelet::new(deps, kcfg.clone())
                     .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
                 install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), true);
-                Ok(Self::Fake(kubelet))
+                Ok((Self::Fake(kubelet), NodeRuntime::Fake(runtime)))
             }
             AgentRuntime::Rt {
                 socket,
                 cni_conf_dir,
                 cni_bin_dir,
+                ..
             } => {
                 let (checkpoints, runtime) = init_agent_rt(cfg, &kcfg.root_dir, socket)?;
                 kcfg.checkpoints = Some(checkpoints);
@@ -1930,7 +2055,7 @@ impl AgentKubelet {
                 })));
                 let deps = Deps::<AgentRtEnv> {
                     client,
-                    runtime,
+                    runtime: Arc::clone(&runtime),
                     images,
                     volumes,
                     network,
@@ -1939,7 +2064,7 @@ impl AgentKubelet {
                 let kubelet = Kubelet::new(deps, kcfg.clone())
                     .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
                 install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), false);
-                Ok(Self::Rt(kubelet))
+                Ok((Self::Rt(kubelet), NodeRuntime::Rt(runtime)))
             }
         }
     }
@@ -1965,6 +2090,25 @@ impl AgentKubelet {
             Self::Rt(k) => k.last_published_ready(),
         }
     }
+
+    fn pod_lookup(&self) -> rk_kubelet::KubeletPodLookup {
+        match self {
+            Self::Fake(k) => k.pod_lookup(),
+            Self::Rt(k) => k.pod_lookup(),
+        }
+    }
+
+    /// Where the endpoint reads pod / container usage: the in-memory
+    /// runtime has none; `rustkube-rt` (run separately) under its
+    /// `--cgroup-parent` (the agent's `--cgroup-parent`).
+    fn usage_mode(cfg: &AgentConfig) -> UsageMode {
+        match &cfg.runtime {
+            AgentRuntime::Fake => UsageMode::Fake,
+            AgentRuntime::Rt { cgroup_parent, .. } => UsageMode::Cgroup {
+                pod_parent: cgroup_parent.clone(),
+            },
+        }
+    }
 }
 
 /// A running agent.
@@ -1979,6 +2123,9 @@ pub struct AgentHandle {
     /// `None` with a static `--kubeconfig` credential.
     rotator: Option<JoinHandle<()>>,
     proxy: Option<ProxyTask>,
+    /// The kubelet endpoint task (`None`: no endpoint).
+    endpoint: Option<JoinHandle<()>>,
+    endpoint_state: watch::Receiver<EndpointState>,
 }
 
 impl core::fmt::Debug for AgentHandle {
@@ -2048,6 +2195,18 @@ impl AgentHandle {
         wait_failure(failed.clone()).await
     }
 
+    /// The kubelet endpoint's current state ([`kubelet_endpoint`]).
+    #[must_use]
+    pub fn kubelet_endpoint(&self) -> EndpointState {
+        self.endpoint_state.borrow().clone()
+    }
+
+    /// A receiver of every kubelet endpoint state change.
+    #[must_use]
+    pub fn kubelet_endpoint_changes(&self) -> watch::Receiver<EndpointState> {
+        self.endpoint_state.clone()
+    }
+
     /// Requests an immediate certificate rotation (normally driven by
     /// `--cert-rotation-fraction`; a no-op with a static `--kubeconfig`
     /// credential, which is never rotated by the agent).
@@ -2056,9 +2215,12 @@ impl AgentHandle {
     }
 
     /// Stops the proxy, the rotator and the kubelet (pods keep running on a
-    /// real runtime; the proxy's nftables rules stay installed).
+    /// real runtime). The proxy's owned `inet` table is deleted — through
+    /// the applier that programmed it, under the held [`TableOwnership`] —
+    /// before this returns, so a restart starts from a clean ruleset.
     ///
-    /// Returns the proxy's terminal error, if it failed.
+    /// Returns the proxy's terminal error (or its table teardown failure),
+    /// if any.
     pub async fn shutdown(self) -> Option<String> {
         self.bg.shutdown();
         let mut proxy_error = None;
@@ -2073,8 +2235,26 @@ impl AgentHandle {
         if let Some(rotator) = self.rotator {
             let _joined = rotator.await;
         }
+        if let Some(endpoint) = self.endpoint {
+            // Drains the endpoint's connections and streams.
+            let _joined = endpoint.await;
+        }
         self.kubelet.shutdown().await;
         proxy_error
+    }
+
+    /// Stops the agent the way a crash (`SIGKILL`, power loss) leaves the
+    /// Service dataplane: the proxy task is aborted mid-run, WITHOUT its
+    /// table teardown, releasing its [`TableOwnership`] lock as process
+    /// exit would; the rest stops as in [`Self::shutdown`]. The owned
+    /// `inet` table stays programmed with the node's persisted owner
+    /// marker, which a restart on the same `--data-dir` re-adopts.
+    pub async fn abort(mut self) {
+        if let Some((_, task, _)) = self.proxy.take() {
+            task.abort();
+            let _aborted = task.await;
+        }
+        drop(Box::pin(self.shutdown()).await);
     }
 }
 
@@ -2405,11 +2585,12 @@ fn load_existing_cert(data_dir: &Path, node: &str) -> Result<Option<CertInfo>, A
         }))
 }
 
-/// A running Service proxy, its task, and its failure channel
+/// A running Service proxy, its task (run loop, then owned-table
+/// teardown: [`finish_proxy_run`]), and its failure channel
 /// ([`supervised`]).
 type ProxyTask = (
     ProxyHandle,
-    JoinHandle<Result<(), ProxyError>>,
+    JoinHandle<Result<(), AgentError>>,
     watch::Receiver<Option<String>>,
 );
 
@@ -2442,37 +2623,124 @@ async fn wait_failure(mut rx: watch::Receiver<Option<String>>) -> String {
     }
 }
 
+/// Runs `controller` until `shutdown` (or a terminal failure), then deletes
+/// its owned table under `ownership` ([`finish_proxy_run`], off the async
+/// workers) before the task resolves. `ownership` lives inside the task, so
+/// aborting it ([`AgentHandle::abort`]) releases the lock with no teardown,
+/// exactly as a crash would.
 fn spawn_proxy<B: NftBackend + 'static>(
     controller: ProxyController<B>,
+    ownership: TableOwnership,
     client: RemoteClient,
     shutdown: ShutdownSignal,
 ) -> ProxyTask {
     let handle = controller.handle();
     let (task, failed) = supervised(async move {
         let factory = SharedInformerFactory::new(client);
-        Box::pin(controller.run(&factory, shutdown)).await.map(drop)
+        let outcome = Box::pin(controller.run_retaining(&factory, shutdown)).await;
+        tokio::task::spawn_blocking(move || finish_proxy_run(outcome, &ownership))
+            .await
+            .map_err(|e| agent_err(format!("proxy teardown task: {e}")))?
     });
     (handle, task, failed)
 }
 
-/// Starts `rk-proxy` over the agent's mTLS client (`None` when disabled).
-fn start_proxy(
+/// [`finish_proxy_run`] without the run loop's applier.
+const NO_APPLIER: &str = "proxy run loop exited without its applier: owned nftables table left \
+                          in place (never deleted through a fresh applier)";
+
+/// Ends a stopped proxy run exactly as the embedded node does: deletes the
+/// owned `inet` table through the applier the run loop handed back
+/// (`ProxyNftApplier::teardown_owned_outcome`: only a table carrying our
+/// owner marker, generation-pinned, never a foreign one) **first**,
+/// whatever the run loop returned, and only then reports the run error (a
+/// cancellation this shutdown requested is not one). Without the
+/// programming applier nothing is deleted.
+///
+/// # Errors
+/// The run error and/or the teardown failure; a missing applier (table
+/// left in place) is always an error.
+fn finish_proxy_run<B: NftBackend>(
+    outcome: ProxyRunOutcome<B>,
+    ownership: &TableOwnership,
+) -> Result<(), AgentError> {
+    let ProxyRunOutcome { applier, result } = outcome;
+    let teardown = match applier {
+        Some(mut applier) => applier
+            .teardown_owned_outcome(ownership)
+            .map_err(|e| format!("remove proxy nftables table on shutdown: {e}")),
+        None => Err(NO_APPLIER.to_owned()),
+    };
+    let run_err = result
+        .err()
+        .filter(|e| e.kind() != ProxyErrorKind::Cancelled);
+    match (run_err, teardown) {
+        (None, Ok(_)) => Ok(()),
+        (Some(e), Ok(_)) => Err(agent_err(e.to_string())),
+        (None, Err(t)) => Err(agent_err(t)),
+        (Some(e), Err(t)) => Err(agent_err(format!("{e}; {t}"))),
+    }
+}
+
+/// Adopts the node's owner marker persisted under `data_dir` into `ctl`
+/// (durably persisting `ctl`'s fresh marker first on the node's first
+/// start: [`rustkube_server_single::proxy_owner`]) — under the held
+/// `ownership` and before the first sync can create the table — then
+/// spawns the proxy ([`spawn_proxy`]).
+async fn launch_proxy<B: NftBackend + 'static>(
+    ctl: ProxyController<B>,
+    ownership: TableOwnership,
+    data_dir: &Path,
+    client: &RemoteClient,
+    shutdown: ShutdownSignal,
+) -> Result<ProxyTask, AgentError> {
+    let (dir, fresh) = (
+        data_dir.to_path_buf(),
+        ctl.applier().owner_marker().to_vec(),
+    );
+    let marker = blocking(move || {
+        create_dir_all_fsync(&dir, rustix::fs::Mode::RWXU)?;
+        rustkube_server_single::proxy_owner::load_or_persist_owner_marker(&dir, &fresh)
+            .map_err(|e| agent_err(format!("proxy owner marker: {e}")))
+    })
+    .await?;
+    let ctl = ctl
+        .with_owner_marker(marker)
+        .map_err(|e| agent_err(format!("adopt proxy owner marker: {e}")))?;
+    Ok(spawn_proxy(ctl, ownership, client.clone(), shutdown))
+}
+
+/// Starts `rk-proxy` over the agent's mTLS client (`None` when disabled):
+/// table ownership first (before any netlink write; a second live proxy
+/// for the same table fails here), then the backend, then the persisted
+/// owner marker ([`launch_proxy`]).
+async fn start_proxy(
     cfg: &AgentConfig,
     client: &RemoteClient,
     shutdown: ShutdownSignal,
 ) -> Result<Option<ProxyTask>, AgentError> {
     let pcfg = ProxyControllerConfig::for_node(cfg.node_name.clone());
-    Ok(match &cfg.proxy {
-        AgentProxy::Off => None,
+    let table = pcfg.table_name.clone();
+    let data_dir = cfg.data_dir.as_path();
+    let task = match &cfg.proxy {
+        AgentProxy::Off => return Ok(None),
         AgentProxy::Nftables => {
+            let ownership = TableOwnership::acquire(&table)
+                .map_err(|e| agent_err(format!("proxy table ownership: {e}")))?;
             let ctl = ProxyController::open_netlink(pcfg, None)
                 .map_err(|e| agent_err(format!("start proxy (nftables): {e}")))?;
-            Some(spawn_proxy(ctl, client.clone(), shutdown))
+            Box::pin(launch_proxy(ctl, ownership, data_dir, client, shutdown)).await?
         }
         AgentProxy::NftablesInNetns(netns) => {
-            let backend = rk_cni::run_in_netns(netns, || {
-                NetlinkNftBackend::open()
-                    .map_err(|e| rk_cni::CniError::netns("open NETLINK_NETFILTER", e.to_string()))
+            // Both inside the dataplane's netns: the abstract lock socket
+            // is scoped to the netns it is created in.
+            let (backend, ownership) = rk_cni::run_in_netns(netns, move || {
+                let ownership = TableOwnership::acquire(&table)
+                    .map_err(|e| rk_cni::CniError::netns("proxy table ownership", e.to_string()))?;
+                let backend = NetlinkNftBackend::open().map_err(|e| {
+                    rk_cni::CniError::netns("open NETLINK_NETFILTER", e.to_string())
+                })?;
+                Ok((backend, ownership))
             })
             .map_err(|e| {
                 agent_err(format!(
@@ -2482,14 +2750,18 @@ fn start_proxy(
             })?;
             let ctl = ProxyController::new(pcfg.without_health_check_server(), backend)
                 .map_err(|e| agent_err(format!("start proxy: {e}")))?;
-            Some(spawn_proxy(ctl, client.clone(), shutdown))
+            Box::pin(launch_proxy(ctl, ownership, data_dir, client, shutdown)).await?
         }
         AgentProxy::Fake(backend) => {
+            let ownership = backend
+                .acquire_table_ownership(&table)
+                .map_err(|e| agent_err(format!("proxy table ownership: {e}")))?;
             let ctl = ProxyController::new(pcfg.without_health_check_server(), Arc::clone(backend))
                 .map_err(|e| agent_err(format!("start proxy: {e}")))?;
-            Some(spawn_proxy(ctl, client.clone(), shutdown))
+            Box::pin(launch_proxy(ctl, ownership, data_dir, client, shutdown)).await?
         }
-    })
+    };
+    Ok(Some(task))
 }
 
 /// Bootstraps credentials (if needed) and starts the kubelet + rotator.
@@ -2516,9 +2788,39 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
         // Stored permit: the rotator renews over mTLS on its first pass.
         trigger.notify_one();
     }
-    let kubelet = AgentKubelet::build(&cfg, client.clone())?;
+    // The endpoint socket is reserved first so the Node publishes the port
+    // actually bound (`--kubelet-port 0`: ephemeral). Without a client CA
+    // (or, kubeconfig modes, an explicit port) there is no endpoint at all.
+    let node_ip: IpAddr = cfg
+        .node_ip
+        .parse()
+        .map_err(|e| agent_err(format!("--node-ip {:?}: {e}", cfg.node_ip)))?;
+    let plan = kubelet_endpoint::endpoint_plan(
+        &cfg.bootstrap,
+        cfg.client_ca_file.as_deref(),
+        cfg.kubelet_port,
+    );
+    let listener = match &plan {
+        Ok((_, port)) => kubelet_endpoint::reserve(node_ip, *port).await?,
+        Err(_) => None,
+    };
+    let published_port = listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .map_or_else(
+            || {
+                plan.as_ref()
+                    .map_or(kubelet_endpoint::DEFAULT_KUBELET_PORT, |&(_, port)| port)
+            },
+            |a| a.port(),
+        );
+    let (kubelet, runtime) = AgentKubelet::build(&cfg, client.clone(), published_port)?;
     kubelet.start().await?;
     let bg = ShutdownController::new();
+    let (endpoint, endpoint_state) = start_endpoint(
+        &cfg, node_ip, plan, listener, &client, &kubelet, runtime, &bg,
+    )
+    .await;
     let rotator = renew_now.map(|_| {
         let rotator = KubeletCertRotator {
             node: cfg.node_name.clone(),
@@ -2530,12 +2832,15 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
         };
         tokio::spawn(rotator.run(client.clone(), bg.signal()))
     });
-    let proxy = match start_proxy(&cfg, &client, bg.signal()) {
+    let proxy = match Box::pin(start_proxy(&cfg, &client, bg.signal())).await {
         Ok(p) => p,
         Err(e) => {
             bg.shutdown();
             if let Some(rotator) = rotator {
                 let _joined = rotator.await;
+            }
+            if let Some(endpoint) = endpoint {
+                let _joined = endpoint.await;
             }
             kubelet.shutdown().await;
             return Err(e);
@@ -2551,7 +2856,71 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
         bg,
         rotator,
         proxy,
+        endpoint,
+        endpoint_state,
     })
+}
+
+/// Starts the kubelet endpoint task on the reserved `listener` (see
+/// [`kubelet_endpoint`]), trusting the `plan`'s client CA for client
+/// certificates and the credential's pinned cluster CA for its own serving
+/// certificate. Without a plan ([`kubelet_endpoint::endpoint_plan`]) or a
+/// listener (the node IP is not an address of this host) the endpoint is
+/// disabled; with an unreadable CA it failed. The state says why.
+#[allow(clippy::too_many_arguments)]
+async fn start_endpoint(
+    cfg: &AgentConfig,
+    node_ip: IpAddr,
+    plan: Result<(PathBuf, u16), &'static str>,
+    listener: Option<tokio::net::TcpListener>,
+    client: &RemoteClient,
+    kubelet: &AgentKubelet,
+    runtime: NodeRuntime,
+    bg: &ShutdownController,
+) -> (Option<JoinHandle<()>>, watch::Receiver<EndpointState>) {
+    let disabled = |why: &str| {
+        (
+            None,
+            watch::channel(EndpointState::Disabled(why.to_owned())).1,
+        )
+    };
+    let client_ca = match plan {
+        Ok((client_ca, _)) => client_ca,
+        Err(why) => return disabled(why),
+    };
+    let Some(listener) = listener else {
+        return disabled("--node-ip is not an address of this host");
+    };
+    let src = cfg.bootstrap.clone();
+    let cas = blocking(move || {
+        Ok((
+            kubelet_endpoint::ca_file_ders(&client_ca)?,
+            kubelet_endpoint::serving_ca_ders(&src)?,
+        ))
+    });
+    let (client_ca, serving_ca) = match cas.await {
+        Ok(cas) => cas,
+        Err(e) => {
+            let why = format!("kubelet endpoint disabled: {e}");
+            return (None, watch::channel(EndpointState::Failed(why)).1);
+        }
+    };
+    let params = kubelet_endpoint::EndpointParams {
+        node: cfg.node_name.clone(),
+        ip: node_ip,
+        data_dir: cfg.data_dir.clone(),
+        fraction: cfg.rotation_fraction,
+        expiration: cfg.cert_expiration,
+        client: client.clone(),
+        client_ca,
+        serving_ca,
+        runtime,
+        usage: AgentKubelet::usage_mode(cfg),
+        pods: kubelet.pod_lookup(),
+        log_root: cfg.data_dir.join("logs"),
+    };
+    let (task, state) = kubelet_endpoint::spawn(params, listener, bg.signal());
+    (Some(task), state)
 }
 
 /// TLS bootstrap (or reuse of the on-disk certificate) and the rotating
@@ -2629,10 +2998,25 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
             handle.cert_path().display()
         ));
         // Supervise the proxy while running: a permanent dataplane failure
-        // stops the agent with an error right away.
-        let proxy_failed = tokio::select! {
-            () = wait_for_signal() => None,
-            e = handle.proxy_failed() => Some(e),
+        // stops the agent with an error right away. Kubelet endpoint state
+        // changes are reported as they happen.
+        let signal = wait_for_signal();
+        tokio::pin!(signal);
+        let mut endpoint = handle.kubelet_endpoint_changes();
+        report_endpoint(&endpoint.borrow_and_update(), out, err);
+        let mut watching = true;
+        let proxy_failed = loop {
+            tokio::select! {
+                () = &mut signal => break None,
+                e = handle.proxy_failed() => break Some(e),
+                changed = endpoint.changed(), if watching => {
+                    if changed.is_ok() {
+                        report_endpoint(&endpoint.borrow_and_update(), out, err);
+                    } else {
+                        watching = false;
+                    }
+                }
+            }
         };
         if let Some(e) = proxy_failed {
             drop(writeln!(err, "rustkube agent: proxy failed: {e}"));
@@ -2645,6 +3029,27 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
         }
         0
     })
+}
+
+/// One line per kubelet endpoint state change (`Pending` is silent).
+fn report_endpoint(
+    state: &EndpointState,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) {
+    match state {
+        EndpointState::Pending => {}
+        EndpointState::Disabled(why) => {
+            drop(writeln!(out, "rustkube agent: no kubelet endpoint ({why})"));
+        }
+        EndpointState::Serving(addr) => {
+            drop(writeln!(
+                out,
+                "rustkube agent: kubelet endpoint serving on {addr}"
+            ));
+        }
+        EndpointState::Failed(e) => drop(writeln!(err, "rustkube agent: kubelet endpoint: {e}")),
+    }
 }
 
 #[cfg(unix)]
@@ -2898,6 +3303,168 @@ mod tests {
         let mut both = base.to_vec();
         both.extend_from_slice(&["--enable-proxy", "--disable-proxy"]);
         assert!(parse_args(&args(&both)).is_err());
+    }
+
+    /// `--kubelet-port`: default `0` (ephemeral, the bound port is
+    /// published), any `u16`, nothing else; `--node-ip` must be a specified
+    /// IP (the endpoint binds it, the API server dials it and the serving
+    /// certificate names it).
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn parses_kubelet_port_and_requires_a_specified_ip_node_ip() {
+        let base = [
+            "--server",
+            "https://cp:6443",
+            "--ca-cert",
+            "ca.crt",
+            "--bootstrap-token",
+            "abcdef.0123456789abcdef",
+            "--node-name",
+            "w",
+            "--fake-runtime",
+        ];
+        let port = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            parse_args(&args(&a)).map(|c| match c {
+                AgentCommand::Run(cfg) => cfg.kubelet_port,
+                other => unreachable!("unexpected parse result: {other:?}"),
+            })
+        };
+        assert_eq!(port(&[]), Ok(None));
+        assert_eq!(kubelet_endpoint::DEFAULT_KUBELET_PORT, 0);
+        assert_eq!(port(&["--kubelet-port", "20251"]), Ok(Some(20251)));
+        assert_eq!(port(&["--kubelet-port=10250"]), Ok(Some(10250)));
+        assert_eq!(port(&["--kubelet-port", "0"]), Ok(Some(0)));
+        assert_eq!(port(&["--kubelet-port", "65535"]), Ok(Some(65535)));
+        for bad in ["-1", "65536", "x", "", "10250 "] {
+            let e = port(&["--kubelet-port", bad]).expect_err(bad);
+            assert!(e.contains("--kubelet-port"), "{bad:?}: {e}");
+        }
+        assert!(port(&["--kubelet-port"]).is_err(), "missing value");
+        assert_eq!(port(&["--node-ip", "10.0.0.5"]), Ok(None));
+        assert_eq!(port(&["--node-ip", "fd00::5"]), Ok(None));
+        assert!(port(&["--node-ip", "worker-1.example"]).is_err());
+        // Also IPv4-mapped (canonicalized before the check).
+        for unspecified in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            let e = port(&["--node-ip", unspecified]).expect_err(unspecified);
+            assert!(e.contains("unspecified"), "{unspecified}: {e}");
+        }
+    }
+
+    /// Inbound client CAs: `--client-ca-file` when given, else the
+    /// bootstrap token's `--ca-cert`; a (bootstrap) kubeconfig agent never
+    /// reuses its outbound CA, so `--kubelet-port` there needs
+    /// `--client-ca-file`, and it serves only with BOTH (no port: no
+    /// endpoint, even with `--client-ca-file`).
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn client_ca_is_explicit_for_kubeconfig_agents() {
+        let run = |a: &[&str]| {
+            parse_args(&args(a)).map(|c| match c {
+                AgentCommand::Run(cfg) => *cfg,
+                other => unreachable!("unexpected parse result: {other:?}"),
+            })
+        };
+        let plan = |cfg: &AgentConfig| {
+            kubelet_endpoint::endpoint_plan(
+                &cfg.bootstrap,
+                cfg.client_ca_file.as_deref(),
+                cfg.kubelet_port,
+            )
+        };
+        let clients = PathBuf::from("clients.crt");
+        let token = [
+            "--server",
+            "https://cp:6443",
+            "--ca-cert",
+            "ca.crt",
+            "--bootstrap-token",
+            "abcdef.0123456789abcdef",
+            "--node-name",
+            "w",
+            "--fake-runtime",
+        ];
+        let cfg = run(&token).expect("token");
+        assert_eq!(
+            plan(&cfg),
+            Ok((
+                PathBuf::from("ca.crt"),
+                kubelet_endpoint::DEFAULT_KUBELET_PORT
+            ))
+        );
+        let mut with_file = token.to_vec();
+        with_file.extend_from_slice(&["--client-ca-file", "clients.crt", "--kubelet-port", "7"]);
+        let cfg = run(&with_file).expect("token + client CA");
+        assert_eq!(plan(&cfg), Ok((clients.clone(), 7)));
+        for mode in [
+            &[
+                "--bootstrap-kubeconfig",
+                "k",
+                "--node-name",
+                "w",
+                "--fake-runtime",
+            ][..],
+            &["--kubeconfig", "k", "--node-name", "w", "--fake-runtime"][..],
+        ] {
+            // No --client-ca-file: no endpoint, never the outbound CA.
+            let cfg = run(mode).expect("no port");
+            assert_eq!(plan(&cfg), Err(kubelet_endpoint::NO_CLIENT_CA), "{mode:?}");
+            let mut port = mode.to_vec();
+            port.extend_from_slice(&["--kubelet-port", "20251"]);
+            let e = run(&port).expect_err("port without client CA");
+            assert!(e.contains("--client-ca-file"), "{mode:?}: {e}");
+            // --client-ca-file without an explicit port: still no endpoint.
+            let mut file = mode.to_vec();
+            file.extend_from_slice(&["--client-ca-file", "clients.crt"]);
+            let cfg = run(&file).expect("client CA, no port");
+            assert_eq!(cfg.kubelet_port, None);
+            assert_eq!(
+                plan(&cfg),
+                Err(kubelet_endpoint::NO_KUBELET_PORT),
+                "{mode:?}"
+            );
+            port.extend_from_slice(&["--client-ca-file", "clients.crt"]);
+            let cfg = run(&port).expect("port + client CA");
+            assert_eq!(plan(&cfg), Ok((clients.clone(), 20251)));
+        }
+    }
+
+    /// `--cgroup-parent` (rt's) feeds the endpoint's usage reader and the
+    /// offline teardown; default rt's default; absolute; not with the fake
+    /// runtime.
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn cgroup_parent_selects_the_usage_parent() {
+        let base = ["--bootstrap-kubeconfig", "k", "--node-name", "w"];
+        let run = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            parse_args(&args(&a)).map(|c| match c {
+                AgentCommand::Run(cfg) => *cfg,
+                other => unreachable!("unexpected parse result: {other:?}"),
+            })
+        };
+        let parent = |cfg: &AgentConfig| match AgentKubelet::usage_mode(cfg) {
+            UsageMode::Cgroup { pod_parent } => Some(pod_parent),
+            UsageMode::Fake => None,
+        };
+        let cfg = run(&[]).expect("default");
+        assert_eq!(
+            parent(&cfg),
+            Some(PathBuf::from(
+                rustkube_server_single::DEFAULT_RT_CGROUP_PARENT
+            ))
+        );
+        let cfg = run(&["--cgroup-parent", "/sys/fs/cgroup/rk-run-1/agent"]).expect("custom");
+        assert_eq!(
+            parent(&cfg),
+            Some(PathBuf::from("/sys/fs/cgroup/rk-run-1/agent"))
+        );
+        assert!(run(&["--cgroup-parent", "relative/agent"]).is_err());
+        assert!(run(&["--fake-runtime", "--cgroup-parent", "/sys/fs/cgroup/x"]).is_err());
+        let fake = run(&["--fake-runtime"]).expect("fake");
+        assert_eq!(parent(&fake), None);
     }
 
     #[test]
@@ -3553,5 +4120,80 @@ mod tests {
         let u = prov.pod_usage(&pod).expect("pod disk usage");
         assert!(u.disk_bytes.unwrap_or(0) >= 4096);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The agent's proxy stop path ([`finish_proxy_run`], run on every
+    /// proxy exit): the owned table is deleted through the run loop's
+    /// applier — also when the run loop failed, whose error is still
+    /// reported after the delete — a requested cancellation is no error, a
+    /// missing applier deletes nothing and is always an error, and a
+    /// refused foreign same-named table is never touched.
+    #[test]
+    fn finish_proxy_run_tears_down_only_the_owned_table() {
+        use rk_proxy::ProxyError;
+        use rk_proxy::rk_proxy_model::ProxyConfig;
+        use rk_proxy::rk_proxy_nft::{NFPROTO_INET, OWNER_MARKER_PREFIX, ProxyNftApplier};
+
+        let table = "rustkube_proxy";
+        let backend = Arc::new(FakeNftBackend::new());
+        let applier = || {
+            ProxyNftApplier::with_proxy_config(
+                Arc::clone(&backend),
+                table,
+                &ProxyConfig::for_node("n1"),
+            )
+            .unwrap()
+        };
+        let present = || {
+            backend
+                .state_snapshot()
+                .tables
+                .contains_key(&(NFPROTO_INET, table.to_owned()))
+        };
+        let outcome = |applier, result| ProxyRunOutcome { applier, result };
+        let own = backend.acquire_table_ownership(table).unwrap();
+
+        // Clean stop, or the cancellation this stop requested: deleted, Ok.
+        for result in [
+            Ok(()),
+            Err(ProxyError::new(ProxyErrorKind::Cancelled, "stop")),
+        ] {
+            let mut a = applier();
+            a.bootstrap().unwrap();
+            assert!(present());
+            finish_proxy_run(outcome(Some(a), result), &own).unwrap();
+            assert!(!present(), "owned table deleted");
+        }
+
+        // A failed run loop: deleted first, then the failure is reported.
+        let mut a = applier();
+        a.bootstrap().unwrap();
+        let failed = Err(ProxyError::new(ProxyErrorKind::Dataplane, "boom"));
+        let e = finish_proxy_run(outcome(Some(a), failed), &own).unwrap_err();
+        assert!(e.to_string().contains("boom"), "{e}");
+        assert!(!present(), "deleted despite the run error");
+
+        // No applier: nothing deleted (never through a fresh applier).
+        let mut a = applier();
+        a.bootstrap().unwrap();
+        let e = finish_proxy_run(outcome(None, Ok(())), &own).unwrap_err();
+        assert!(e.to_string().contains("without its applier"), "{e}");
+        assert!(present(), "left in place");
+        assert!(a.teardown_owned(&own).unwrap().is_some());
+
+        // A foreign same-named table: refused, and untouched by teardown.
+        let foreign = format!("{OWNER_MARKER_PREFIX}another-cluster").into_bytes();
+        backend.seed_foreign_table(NFPROTO_INET, table, Some(foreign));
+        let before = backend.state_snapshot();
+        let mut a = applier();
+        let refused = a.bootstrap().unwrap_err().to_string();
+        assert!(
+            refused.contains("refuse foreign nftables table"),
+            "{refused}"
+        );
+        let failed = Err(ProxyError::new(ProxyErrorKind::Dataplane, refused));
+        let e = finish_proxy_run(outcome(Some(a), failed), &own).unwrap_err();
+        assert!(e.to_string().contains("refuse foreign"), "{e}");
+        assert_eq!(backend.state_snapshot(), before, "foreign table untouched");
     }
 }

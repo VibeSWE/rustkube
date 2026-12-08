@@ -413,7 +413,11 @@ def decode_rkck_checkpoint(raw: bytes) -> tuple[int, int]:
     check(r.take(4) == INNER_CHECKPOINT_MAGIC, "RKCK checkpoint has a bad magic")
     version = r.u16()
     check(version in CHECKPOINT_VERSIONS, f"RKCK checkpoint has unknown version {version}")
-    check(r.u16() == 0, "RKCK checkpoint has unknown flags")
+    flags = r.u16()
+    check(
+        flags == 0 or (version == 2 and flags == 1),
+        f"RKCK checkpoint has unknown flags {flags:#x}",
+    )
     term, applied_index, current_rev, compacted_rev = r.u64(), r.u64(), r.u64(), r.u64()
     check(
         INITIAL_REVISION <= current_rev <= MAX_REVISION and compacted_rev <= current_rev,
@@ -431,6 +435,18 @@ def decode_rkck_checkpoint(raw: bytes) -> tuple[int, int]:
         )
         check(prev_key is None or prev_key < key, "RKCK checkpoint keys are not strictly ascending")
         prev_key = key
+    if flags == 1:
+        ttl_count = r.u64()
+        check(1 <= ttl_count <= count, f"RKCK checkpoint has invalid TTL count {ttl_count}")
+        prev_idx: int | None = None
+        for _ in range(ttl_count):
+            idx, ttl_secs = r.u64(), r.u32()
+            check(idx < count and ttl_secs > 0, f"RKCK checkpoint has invalid TTL entry ({idx}, {ttl_secs})")
+            check(
+                prev_idx is None or prev_idx < idx,
+                "RKCK checkpoint TTL indices are not strictly ascending",
+            )
+            prev_idx = idx
     r.finish()
     return term, applied_index
 
@@ -482,18 +498,30 @@ def decode_rkhs_snapshot_indexed(data: bytes) -> tuple[int, bytes]:
     return index, raw
 
 
-def encode_rkck_checkpoint(term: int, applied_index: int, entries: list[tuple[bytes, bytes]]) -> bytes:
+def encode_rkck_checkpoint(
+    term: int,
+    applied_index: int,
+    entries: list[tuple[bytes, bytes]],
+    *,
+    ttls: list[tuple[int, int]] | None = None,
+) -> bytes:
     """Self-test helper: a genuine `RKCK` checkpoint (`encode_checkpoint`) of
-    `entries` (ascending keys), each at its own revision above `INITIAL_REVISION`."""
+    `entries` (ascending keys), each at its own revision above `INITIAL_REVISION`,
+    with an optional `CHECKPOINT_FLAG_TTLS` (`flags == 1`) TTL table."""
     current_rev = INITIAL_REVISION + len(entries)
+    flags = 1 if ttls else 0
     out = bytearray(INNER_CHECKPOINT_MAGIC)
-    out += (2).to_bytes(2, "little") + (0).to_bytes(2, "little")
+    out += (2).to_bytes(2, "little") + flags.to_bytes(2, "little")
     for v in (term, applied_index, current_rev, 0, len(entries)):
         out += v.to_bytes(8, "little")
     for i, (key, value) in enumerate(entries, start=1):
         out += len(key).to_bytes(4, "little") + key + len(value).to_bytes(4, "little") + value
         for v in (INITIAL_REVISION + i, INITIAL_REVISION + i, 1):
             out += v.to_bytes(8, "little")
+    if ttls:
+        out += len(ttls).to_bytes(8, "little")
+        for idx, ttl_secs in ttls:
+            out += idx.to_bytes(8, "little") + ttl_secs.to_bytes(4, "little")
     return bytes(out) + crc32c(bytes(out)).to_bytes(4, "little")
 
 
@@ -1280,6 +1308,24 @@ def self_test_rkhs_decoder(tmp: Path, envelope_record: bytes, expect_fail: Any) 
     z = zstd_compress(rkck)
     genuine = encode_rkhs_snapshot(rkck, 42, 5, z=z)
     check(decode_rkhs_snapshot(genuine) == rkck, "genuine RKHS snapshot must decode to its RKCK checkpoint")
+    # Valid flags==1 (CHECKPOINT_FLAG_TTLS) inner checkpoint must also decode cleanly.
+    rkck_ttl = encode_rkck_checkpoint(
+        5,
+        42,
+        [(b"/registry/configmaps/default/a", b"x"), (b"/registry/events/default/e1", b"ev"), (key, value)],
+        ttls=[(1, 60)],
+    )
+    genuine_ttl = encode_rkhs_snapshot(rkck_ttl, 42, 5)
+    check(
+        decode_rkhs_snapshot(genuine_ttl) == rkck_ttl,
+        "genuine RKHS snapshot wrapping flags==1 TTL checkpoint must decode",
+    )
+    # Forged flags==1 inner checkpoint with missing TTL table must be rejected.
+    rkck_flags1_missing_body = bytearray(rkck[:-4])
+    rkck_flags1_missing_body[6:8] = (1).to_bytes(2, "little")
+    rkck_flags1_missing = bytes(rkck_flags1_missing_body) + crc32c(bytes(rkck_flags1_missing_body)).to_bytes(
+        4, "little"
+    )
     hdr_end = len(genuine) - len(z)
 
     def reseal(blob: bytes, at: int, new: bytes) -> bytes:
@@ -1309,6 +1355,7 @@ def self_test_rkhs_decoder(tmp: Path, envelope_record: bytes, expect_fail: Any) 
         "truncated-inner-rkck": encode_rkhs_snapshot(rkck[:-9], 42, 5),
         "inner-rkck-crc-damaged": encode_rkhs_snapshot(flip(rkck, 20), 42, 5),
         "inner-rkck-only-magic": encode_rkhs_snapshot(INNER_CHECKPOINT_MAGIC, 42, 5),
+        "inner-rkck-flags1-missing-ttl-table": encode_rkhs_snapshot(rkck_flags1_missing, 42, 5),
         "header-index-mismatch": encode_rkhs_snapshot(rkck, 43, 5),
         "header-term-mismatch": encode_rkhs_snapshot(rkck, 42, 6),
         # Astra R4 P1 (Rule 5): CRC-valid `RKHS` envelopes whose payload is a

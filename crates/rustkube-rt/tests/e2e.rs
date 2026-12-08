@@ -478,6 +478,7 @@ fn vol_mount(src: &Path, sub: &str, dst: &str, ro: bool) -> rustkube_rt::api::Mo
         host_path: false,
         propagation: Default::default(),
         devices: false,
+        source_fd: false,
     }
 }
 
@@ -769,18 +770,20 @@ impl Drop for Detach {
 /// * `None`: neither direction, `/vol` is listed without `shared:` /
 ///   `master:`.
 ///
-/// rt refuses at create: `Bidirectional` without the explicit `privileged`
-/// flag (even with every capability) or on a read-only bind,
-/// `HostToContainer` on a read-only bind, and a `host_path` source outside
-/// its `--allow-host-path`. The launcher refuses a private source mount
-/// (nothing could propagate) and any bind beneath a `Bidirectional` one
-/// (it would land on the host).
-#[allow(clippy::too_many_lines)]
+/// rt refuses at create: **any** propagating mode (`Bidirectional` or
+/// `HostToContainer`, for any volume type including shared CSI publishes,
+/// `emptyDir`, `hostPath`, or passed-fd) without the explicit `privileged`
+/// flag **and** every capability or on a read-only bind, path-only `hostPath`
+/// without a passed fd, and `source_fd: true` without an attached fd. The
+/// launcher refuses a private source mount (nothing could propagate) and any
+/// bind beneath a `Bidirectional` one (it would land on the host). For
+/// non-privileged `None`, the bind is `rprivate` with runtime-enforced
+/// `nodev,nosuid` so no late host mount can arrive.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn volume_mount_propagation() {
     use rk_mount::MountPropagation as P;
     use rustix::mount::{MountFlags, MountPropagationFlags};
-    // Canonical: the launcher checks a `host_path` source's real path
-    // against `--allow-host-path`.
+    // Canonical so `vroot` matches `/proc/self/mountinfo` mountpoint entries.
     let scratch = std::fs::canonicalize(common::private_tempdir("prop")).unwrap();
     let mut mounts = Detach(Vec::new());
     rustix::mount::mount_bind(&scratch, &scratch).unwrap();
@@ -792,12 +795,34 @@ fn volume_mount_propagation() {
     .unwrap();
     let vroot = scratch.join("pods");
     std::fs::create_dir_all(&vroot).unwrap();
-    rustix::mount::mount_bind(&vroot, &vroot).unwrap();
+    // Dedicated tmpfs mounted WITHOUT `nodev`/`nosuid` so `pnone`'s flag
+    // assertion proves the runtime itself hardened `/vol` rather than
+    // inheriting flags from the host's temporary filesystem.
+    rustix::mount::mount("tmpfs", &vroot, "tmpfs", MountFlags::empty(), c"size=16m").unwrap();
     mounts.0.push(vroot.clone());
     rustix::mount::mount_change(&vroot, MountPropagationFlags::SHARED).unwrap();
     let vol = vroot.join("u1/volumes/kubernetes.io~host-path/plugins");
     std::fs::create_dir_all(&vol).unwrap();
     std::fs::set_permissions(&vol, std::fs::Permissions::from_mode(0o777)).unwrap();
+    // Prove both `nodev` and `nosuid` are ABSENT on the dedicated shared
+    // source before container launch (both `statvfs` and `/proc/self/mountinfo`).
+    let src_vfs = rustix::fs::statvfs(&vol).unwrap().f_flag;
+    assert!(
+        !src_vfs.contains(rustix::fs::StatVfsMountFlags::NODEV)
+            && !src_vfs.contains(rustix::fs::StatVfsMountFlags::NOSUID),
+        "dedicated source tmpfs must not carry nodev/nosuid before launch: {src_vfs:?}"
+    );
+    let host_mi = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let vroot_str = vroot.to_string_lossy();
+    let src_mi = host_mi
+        .lines()
+        .find(|l| l.split(' ').nth(4) == Some(vroot_str.as_ref()))
+        .unwrap_or_else(|| panic!("no mountinfo line for dedicated tmpfs source {vroot_str}"));
+    let src_opts: Vec<&str> = src_mi.split(' ').nth(5).unwrap_or("").split(',').collect();
+    assert!(
+        !src_opts.contains(&"nodev") && !src_opts.contains(&"nosuid"),
+        "dedicated source tmpfs mountinfo must not carry nodev/nosuid before launch: {src_mi}"
+    );
     let vol2 = vroot.join("u1/volumes/kubernetes.io~empty-dir/scratch");
     std::fs::create_dir_all(&vol2).unwrap();
     // A private submount of the shared root: never a valid
@@ -809,8 +834,7 @@ fn volume_mount_propagation() {
     rustix::mount::mount_change(&private_vol, MountPropagationFlags::PRIVATE).unwrap();
     // A `hostPath` outside `--volume-root` on its own shared mount: how
     // `rustkube-kubelet-rt` forwards a propagating `hostPath` (never staged,
-    // identity-pinned `host_path` grant), authorized by the daemon's
-    // `--allow-host-path`.
+    // passed as a pinned `O_PATH` fd over `SCM_RIGHTS` with `source_fd: true`).
     let host_root = scratch.join("host");
     std::fs::create_dir_all(&host_root).unwrap();
     rustix::mount::mount_bind(&host_root, &host_root).unwrap();
@@ -821,8 +845,7 @@ fn volume_mount_propagation() {
     std::fs::set_permissions(&host_vol, std::fs::Permissions::from_mode(0o777)).unwrap();
 
     let vr = vroot.to_string_lossy().into_owned();
-    let hr = host_root.to_string_lossy().into_owned();
-    let mut s = stack("prop", &["--volume-root", &vr, "--allow-host-path", &hr]);
+    let mut s = stack("prop", &["--volume-root", &vr]);
     let mut c = s.client();
     let mut ev = s.client();
     ev.subscribe(0).unwrap();
@@ -851,9 +874,15 @@ fn volume_mount_propagation() {
     let all = rustkube_rt::launch::PRIVILEGED_CAPS;
 
     // Create-time authorization (before anything is journaled).
-    let outside = rustkube_rt::api::MountSpec {
+    let path_only_hp = rustkube_rt::api::MountSpec {
         host_path: true,
-        ..vol_mount(&vol, "", "/vol", false)
+        source_fd: false,
+        ..vol_mount(&host_vol, "", "/vol", false)
+    };
+    let missing_fd_hp = rustkube_rt::api::MountSpec {
+        host_path: true,
+        source_fd: true,
+        ..vol_mount(&host_vol, "", "/vol", false)
     };
     for (id, privileged, caps, m, why) in [
         (
@@ -878,22 +907,77 @@ fn volume_mount_propagation() {
             with(P::Bidirectional, true),
             "read-only",
         ),
+        // B1 (Astra R2 P0): a writable, shared CSI-style host bind under
+        // `--volume-root` (`host_path: false, source_fd: false`) consumed by a
+        // non-privileged pod with `HostToContainer` is refused at create — even
+        // when all capabilities are set without `privileged: true`.
         (
-            "h2c-ro",
+            "csi-h2c-unpriv",
             false,
             CAP_SYS_ADMIN,
+            with(P::HostToContainer, false),
+            "privileged",
+        ),
+        (
+            "csi-h2c-caps-only",
+            false,
+            all,
+            with(P::HostToContainer, false),
+            "privileged",
+        ),
+        (
+            "h2c-ro",
+            true,
+            all,
             with(P::HostToContainer, true),
             "read-only",
         ),
-        // B3: a caller's `host_path` bit outside `--allow-host-path`.
-        ("hp-outside", true, all, outside, "--allow-host-path"),
+        // Path-based hostPath (no passed fd) is rejected, never exempted.
+        ("hp-path-only", true, all, path_only_hp, "passed source fd"),
+        // source_fd: true without an attached fd is rejected.
+        (
+            "hp-missing-fd",
+            true,
+            all,
+            missing_fd_hp,
+            "source_fd count mismatch",
+        ),
     ] {
         let e = c
-            .create_container(spec_for(id, privileged, caps, vec![m]))
+            .create_container_with_fds(spec_for(id, privileged, caps, vec![m]), &[])
             .unwrap_err()
             .to_string();
         println!("RK e2e propagation refused {id}: {e}");
         assert!(e.contains(why), "{id}: {e}");
+    }
+    // B1 (Astra R1 P0): non-privileged `HostToContainer` on a passed-fd
+    // `hostPath` is refused at create even when all capabilities are set
+    // (late host submounts arriving via `MS_SLAVE` cannot be hardened).
+    let hp_h2c_spec = rustkube_rt::api::MountSpec {
+        propagation: P::HostToContainer,
+        host_path: true,
+        source_fd: true,
+        ..vol_mount(&host_vol, "", "/vol", false)
+    };
+    for (id, caps) in [("hp-h2c-unpriv", CAP_SYS_ADMIN), ("hp-h2c-caps-only", all)] {
+        let hp_fd = rustix::fs::openat2(
+            rustix::fs::CWD,
+            &host_vol,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::NO_MAGICLINKS,
+        )
+        .unwrap();
+        let e = c
+            .create_container_with_fds(
+                spec_for(id, false, caps, vec![hp_h2c_spec.clone()]),
+                &[std::os::fd::AsFd::as_fd(&hp_fd)],
+            )
+            .unwrap_err()
+            .to_string();
+        drop(hp_fd);
+        println!("RK e2e propagation refused {id}: {e}");
+        assert!(e.contains("privileged"), "{id}: {e}");
     }
     // Launch-time: a private source can never propagate back.
     let bp = ContainerId::new("bidi-private").unwrap();
@@ -941,12 +1025,13 @@ fn volume_mount_propagation() {
         i=0; while [ ! -f /vol/go-$T ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; \
         [ -f /vol/go-$T ] && echo go-seen || echo GO_MISSING; \
         [ -f /vol/from-host-$T/marker ] && echo host-seen || echo host-not-seen; \
+        echo \"SUBMI:$(awk -v p=\"/vol/from-host-$T\" '$5==p {print}' /proc/self/mountinfo)\"; \
         echo done; sleep 30";
     for (id, p, privileged, caps, host_path) in [
         ("pbidi", P::Bidirectional, true, all, false),
         ("phpbidi", P::Bidirectional, true, all, true),
-        ("ph2c", P::HostToContainer, false, CAP_SYS_ADMIN, false),
-        ("phph2c", P::HostToContainer, false, CAP_SYS_ADMIN, true),
+        ("ph2c", P::HostToContainer, true, all, false),
+        ("phph2c", P::HostToContainer, true, all, true),
         ("pnone", P::None, false, CAP_SYS_ADMIN, false),
     ] {
         let src = if host_path { &host_vol } else { &vol };
@@ -955,7 +1040,23 @@ fn volume_mount_propagation() {
         for d in [&ctr_dir, &host_dir] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let cid = s.run_sh(&mut c, &pod, id, script, |sp| {
+        let pinned = if host_path {
+            Some(
+                rustix::fs::openat2(
+                    rustix::fs::CWD,
+                    src,
+                    rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                    rustix::fs::ResolveFlags::NO_MAGICLINKS,
+                )
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+        let borrowed: Vec<std::os::fd::BorrowedFd<'_>> =
+            pinned.iter().map(std::os::fd::AsFd::as_fd).collect();
+        let cid = s.run_sh_with_fds(&mut c, &pod, id, script, &borrowed, |sp| {
             sp.rootfs = root.to_string_lossy().into_owned();
             sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
             sp.capabilities = caps;
@@ -963,9 +1064,11 @@ fn volume_mount_propagation() {
             sp.mounts = vec![rustkube_rt::api::MountSpec {
                 propagation: p,
                 host_path,
+                source_fd: host_path,
                 ..vol_mount(src, "", "/vol", false)
             }];
         });
+        drop(pinned);
         Stack::wait_log(&mut c, cid, "ready");
         // Container -> host: only `Bidirectional`. The container mounted
         // before printing `ready`, so the host view is settled here.
@@ -973,8 +1076,10 @@ fn volume_mount_propagation() {
         if ctr_on_host {
             mounts.0.push(ctr_dir.clone());
         }
-        // Host -> container: `Bidirectional` and `HostToContainer`; `mount`
-        // returns once propagation is done, then the barrier is released.
+        // Host -> container: `Bidirectional` and `HostToContainer` (both
+        // privileged-only in RustKube; upstream permits raw host late mounts
+        // for privileged pods, while non-privileged pods are either rejected
+        // above or isolated `rprivate` under `None`).
         rustix::mount::mount("tmpfs", &host_dir, "tmpfs", MountFlags::empty(), c"size=1m").unwrap();
         mounts.0.push(host_dir.clone());
         std::fs::write(host_dir.join("marker"), b"host\n").unwrap();
@@ -995,22 +1100,46 @@ fn volume_mount_propagation() {
             .map(str::trim)
             .filter(|l| l.split(' ').nth(4) == Some("/vol"))
             .unwrap_or_else(|| panic!("{id}: no /vol mountinfo line: {text}"));
+        let sub_target = format!("/vol/from-host-{id}");
+        let sub_mi = text
+            .lines()
+            .filter_map(|l| l.splitn(4, ' ').nth(3))
+            .find_map(|l| l.strip_prefix("SUBMI:"))
+            .map(str::trim)
+            .filter(|l| l.split(' ').nth(4) == Some(sub_target.as_str()));
         let (shared, master) = (mi.contains(" shared:"), mi.contains(" master:"));
         match p {
             P::Bidirectional => {
                 assert!(ctr_on_host, "{id}: container mount must reach the host");
                 assert!(text.contains("host-seen"), "{id}: {text}");
                 assert!(shared, "{id}: {mi}");
+                assert!(
+                    sub_mi.is_some(),
+                    "{id}: late submount missing in mountinfo: {text}"
+                );
             }
             P::HostToContainer => {
                 assert!(!ctr_on_host, "{id}: container mount leaked to the host");
                 assert!(text.contains("host-seen"), "{id}: {text}");
                 assert!(master && !shared, "{id}: {mi}");
+                assert!(
+                    sub_mi.is_some(),
+                    "{id}: late submount missing in mountinfo: {text}"
+                );
             }
             P::None => {
                 assert!(!ctr_on_host, "{id}: container mount leaked to the host");
                 assert!(text.contains("host-not-seen"), "{id}: {text}");
                 assert!(!master && !shared, "{id}: {mi}");
+                assert!(
+                    sub_mi.is_none(),
+                    "{id}: unexpected submount under None: {sub_mi:?}"
+                );
+                let opts: Vec<&str> = mi.split(' ').nth(5).unwrap_or("").split(',').collect();
+                assert!(
+                    opts.contains(&"nodev") && opts.contains(&"nosuid"),
+                    "{id}: runtime must enforce nodev,nosuid on private bind: {mi}"
+                );
             }
         }
         c.stop_container(cid, 0).unwrap();
@@ -1145,6 +1274,332 @@ fn privileged_host_dev_volume() {
     drop(mounts);
     common::remove_tree_unless_mounted(&scratch).unwrap();
     println!("RK e2e privileged_host_dev_volume ok");
+}
+
+/// P0 #7 (privileged, real kernel): upstream runc fd-passing model for
+/// `hostPath` volumes outside `--volume-root`:
+/// * RT rejects path-based out-of-root mounts, path-based `host_path: true`
+///   mounts (no exemption), and `source_fd: true` mounts without an attached fd;
+/// * a `hostPath` outside `--volume-root` and a `hostPath` traversed through a
+///   symlink mount cleanly ONLY through passed `SCM_RIGHTS` fds;
+/// * host `/proc/self/mountinfo` is identical before pod start and after pod
+///   stop/removal (zero host mount-table mutation, zero hostPath teardown).
+#[allow(clippy::too_many_lines)]
+fn host_path_passed_fd_confinement_symlink_and_mountinfo() {
+    use std::os::fd::AsFd as _;
+    let scratch = std::fs::canonicalize(common::private_tempdir("hp-runc")).unwrap();
+    let vroot = scratch.join("pods");
+    let outside = scratch.join("outside-host");
+    let real_target = scratch.join("real-target");
+    let sym_link = scratch.join("sym-host");
+    for d in [&vroot, &outside, &real_target] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(outside.join("outside.txt"), b"from-outside\n").unwrap();
+    std::fs::write(real_target.join("sym.txt"), b"from-symlink\n").unwrap();
+    std::os::unix::fs::symlink(&real_target, &sym_link).unwrap();
+
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("hp-runc", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    // Snapshot host mountinfo BEFORE `make_rootfs` (matched after `drop(root)`),
+    // and again AFTER `make_rootfs` (matched before `drop(root)`) so every
+    // comparison uses identical fixture lifetimes.
+    let mountinfo_before_root = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let root = make_rootfs(&s.dir);
+    for d in ["mnt-rw", "mnt-ro", "mnt-sym"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+
+    // Snapshot host mountinfo with rootfs fixture present, before pod start.
+    let mountinfo_with_root = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+
+    let pod = Stack::sandbox(&mut c, "php-runc", "hp-runc-host");
+    let mountinfo_after_sandbox = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let mk_spec = |id: &str, m: rustkube_rt::api::MountSpec| rustkube_rt::api::ContainerSpec {
+        id: Some(ContainerId::new(id).unwrap()),
+        pod_uid: Some(pod.clone()),
+        name: id.into(),
+        argv: vec!["/bin/true".into()],
+        rootfs: root.to_string_lossy().into_owned(),
+        mounts: vec![m],
+        ..rustkube_rt::api::ContainerSpec::default()
+    };
+
+    // Reject path-based out-of-root, path-based hostPath, and fd-less source_fd.
+    assert!(
+        c.create_container(mk_spec("r-out", vol_mount(&outside, "", "/mnt-rw", false)))
+            .is_err()
+    );
+    assert!(
+        c.create_container(mk_spec(
+            "r-hp",
+            rustkube_rt::api::MountSpec {
+                host_path: true,
+                source_fd: false,
+                ..vol_mount(&outside, "", "/mnt-rw", false)
+            }
+        ))
+        .is_err()
+    );
+    let e = c
+        .create_container_with_fds(
+            mk_spec(
+                "r-nofd",
+                rustkube_rt::api::MountSpec {
+                    host_path: true,
+                    source_fd: true,
+                    ..vol_mount(&outside, "", "/mnt-rw", false)
+                },
+            ),
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("source_fd count mismatch"), "{e}");
+
+    let open_hp = |p: &Path| {
+        rustix::fs::openat2(
+            rustix::fs::CWD,
+            p,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::NO_MAGICLINKS,
+        )
+        .unwrap()
+    };
+    let fd_rw = open_hp(&outside);
+    let fd_ro = open_hp(&outside);
+    let fd_sym = open_hp(&sym_link);
+    let script = "\
+        cat /mnt-rw/outside.txt; \
+        echo ctr-wrote > /mnt-rw/ctr.txt; \
+        cat /mnt-ro/outside.txt; \
+        (echo bad > /mnt-ro/nope 2>/dev/null && echo RO_WRITABLE || echo ro-enforced); \
+        cat /mnt-sym/sym.txt; \
+        echo done";
+    let cid = s.run_sh_with_fds(
+        &mut c,
+        &pod,
+        "hp-ok",
+        script,
+        &[fd_rw.as_fd(), fd_ro.as_fd(), fd_sym.as_fd()],
+        |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+            sp.mounts = vec![
+                rustkube_rt::api::MountSpec {
+                    host_path: true,
+                    source_fd: true,
+                    ..vol_mount(&outside, "", "/mnt-rw", false)
+                },
+                rustkube_rt::api::MountSpec {
+                    host_path: true,
+                    source_fd: true,
+                    ..vol_mount(&outside, "", "/mnt-ro", true)
+                },
+                rustkube_rt::api::MountSpec {
+                    host_path: true,
+                    source_fd: true,
+                    ..vol_mount(&real_target, "", "/mnt-sym", true)
+                },
+            ];
+        },
+    );
+    drop((fd_rw, fd_ro, fd_sym));
+    let exit = exit_of(&wait_exit(&mut ev, cid, Duration::from_secs(10)));
+    let text = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+    assert_eq!(exit.code, 0, "log:\n{text}");
+    assert!(text.contains("from-outside"), "{text}");
+    assert!(
+        text.contains("ro-enforced") && !text.contains("RO_WRITABLE"),
+        "{text}"
+    );
+    assert!(text.contains("from-symlink"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("ctr.txt")).unwrap(),
+        "ctr-wrote\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        mountinfo_after_sandbox,
+        "host mountinfo must be unchanged during/after hostPath container run"
+    );
+
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        mountinfo_with_root,
+        "host mountinfo must match pre-sandbox snapshot before dropping rootfs fixture"
+    );
+    drop(root);
+
+    // Host mountinfo must be unchanged across pod start and stop (identical fixture lifetime)!
+    let mountinfo_after = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert_eq!(
+        mountinfo_after, mountinfo_before_root,
+        "host mountinfo must be unchanged across hostPath pod start and stop"
+    );
+    common::remove_tree_unless_mounted(&scratch).unwrap();
+    println!("RK e2e host_path_passed_fd_confinement_symlink_and_mountinfo ok");
+}
+
+/// B3-coverage (privileged, real container launch): reproduces the Sonobuoy
+/// `systemd-logs` mount layout (passed-fd `hostPath` at `/node` outside
+/// `--volume-root` alongside an in-root `emptyDir` at `/tmp/sonobuoy/results`)
+/// with an injected bind/attach failure (`/node` is a regular file in rootfs):
+/// * `start_container` fails closed during launcher mount attach before the
+///   payload can execute (launcher rollback journals `Exited` with
+///   `START_FAILED_EXIT`, the sentinel file `PAYLOAD_RAN` is never created in
+///   the writable results volume, zero `rustkube-launch` processes remain, and
+///   host `/proc/self/mountinfo` is untouched);
+/// * control: once `/node` is a directory, the exact same `systemd-logs`
+///   passed-fd + in-root launch succeeds and exits 0 with host `mountinfo`
+///   identical after sandbox teardown.
+#[allow(clippy::too_many_lines)]
+fn systemd_logs_passed_fd_attach_failure_aborts_before_payload() {
+    use std::os::fd::AsFd as _;
+
+    let scratch = std::fs::canonicalize(common::private_tempdir("syslog-attach")).unwrap();
+    let vroot = scratch.join("pods");
+    let results = vroot.join("p-syslog/volumes/kubernetes.io~empty-dir/results");
+    let host_root = scratch.join("host-root");
+    for d in [&results, &host_root.join("var/log/journal")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(host_root.join("var/log/journal/host.log"), b"syslog-ok\n").unwrap();
+
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("syslog-attach", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let mountinfo_before_root = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let root = make_rootfs(&s.dir);
+    std::fs::create_dir_all(root.join("tmp/sonobuoy/results")).unwrap();
+    // Inject attach failure: `/node` is a regular file while the passed-fd
+    // `hostPath` source is a directory.
+    std::fs::write(root.join("node"), b"file-not-dir").unwrap();
+
+    let mountinfo_with_root = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let pod = Stack::sandbox(&mut c, "p-syslog", "syslog-host");
+    let mountinfo_after_sandbox = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+
+    let open_hp = |p: &Path| {
+        rustix::fs::openat2(
+            rustix::fs::CWD,
+            p,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::NO_MAGICLINKS,
+        )
+        .unwrap()
+    };
+    let all = rustkube_rt::launch::PRIVILEGED_CAPS;
+    let mounts = vec![
+        rustkube_rt::api::MountSpec {
+            host_path: true,
+            source_fd: true,
+            ..vol_mount(&host_root, "", "/node", false)
+        },
+        vol_mount(&results, "", "/tmp/sonobuoy/results", false),
+    ];
+
+    // 1. Injected attach failure: create succeeds, start MUST fail closed
+    //    before the payload executes.
+    let fail_id = ContainerId::new("syslog-fail").unwrap();
+    let fd_fail = open_hp(&host_root);
+    c.create_container_with_fds(
+        rustkube_rt::api::ContainerSpec {
+            id: Some(fail_id),
+            pod_uid: Some(pod.clone()),
+            name: "syslog-fail".into(),
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo RAN > /tmp/sonobuoy/results/PAYLOAD_RAN; exit 0".into(),
+            ],
+            rootfs: root.to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            privileged: true,
+            capabilities: all,
+            mounts: mounts.clone(),
+            ..rustkube_rt::api::ContainerSpec::default()
+        },
+        &[fd_fail.as_fd()],
+    )
+    .unwrap();
+    drop(fd_fail);
+    let err = c.start_container(fail_id).unwrap_err();
+    println!("RK e2e systemd-logs attach failure aborted cleanly: {err}");
+    // Launcher rollback journals `ContainerExited` with `START_FAILED_EXIT` (128).
+    let st = c.container_status(fail_id).unwrap();
+    assert_eq!(st.state, ContainerState::Exited);
+    assert_eq!(
+        st.exit.map(|e| (e.code, e.reason, e.via)),
+        Some((
+            rustkube_rt::supervise::START_FAILED_EXIT,
+            ExitReason::Error,
+            ExitVia::Synthesized,
+        ))
+    );
+    assert!(
+        !results.join("PAYLOAD_RAN").exists(),
+        "payload must NEVER run when bind/attach fails"
+    );
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        mountinfo_after_sandbox,
+        "host mountinfo must be unchanged after failed attach"
+    );
+    c.remove_container(fail_id).unwrap();
+
+    // 2. Control: replace `/node` with a directory and verify the same
+    //    `systemd-logs` passed-fd + in-root launch runs to exit 0.
+    std::fs::remove_file(root.join("node")).unwrap();
+    std::fs::create_dir(root.join("node")).unwrap();
+    let fd_ok = open_hp(&host_root);
+    let ok_id = s.run_sh_with_fds(
+        &mut c,
+        &pod,
+        "syslog-ok",
+        "cat /node/var/log/journal/host.log > /tmp/sonobuoy/results/ok.txt && echo done",
+        &[fd_ok.as_fd()],
+        |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+            sp.privileged = true;
+            sp.capabilities = all;
+            sp.mounts = mounts;
+        },
+    );
+    drop(fd_ok);
+    let exit = exit_of(&wait_exit(&mut ev, ok_id, Duration::from_secs(10)));
+    assert_eq!(exit.code, 0);
+    assert_eq!(
+        std::fs::read_to_string(results.join("ok.txt")).unwrap(),
+        "syslog-ok\n"
+    );
+
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        mountinfo_with_root,
+        "host mountinfo must match pre-sandbox snapshot before dropping rootfs fixture"
+    );
+    drop(root);
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        mountinfo_before_root,
+        "host mountinfo must be unchanged across systemd-logs pod lifecycle"
+    );
+    common::remove_tree_unless_mounted(&scratch).unwrap();
+    println!("RK e2e systemd_logs_passed_fd_attach_failure_aborts_before_payload ok");
 }
 
 fn is_mount_point(p: &Path) -> bool {
@@ -3334,6 +3789,14 @@ fn main() -> ExitCode {
         ("volume_bind_mounts", volume_bind_mounts),
         ("volume_mount_propagation", volume_mount_propagation),
         ("privileged_host_dev_volume", privileged_host_dev_volume),
+        (
+            "host_path_passed_fd_confinement_symlink_and_mountinfo",
+            host_path_passed_fd_confinement_symlink_and_mountinfo,
+        ),
+        (
+            "systemd_logs_passed_fd_attach_failure_aborts_before_payload",
+            systemd_logs_passed_fd_attach_failure_aborts_before_payload,
+        ),
         ("ec1_crash_recovery", ec1_crash_recovery),
         ("ec3_journal_replay", ec3_journal_replay),
         ("cri_rotation", cri_rotation),

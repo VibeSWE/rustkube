@@ -46,6 +46,7 @@ pub mod controllers;
 #[cfg(feature = "cri")]
 pub mod cri;
 pub mod csi;
+pub mod csi_node_sync;
 pub mod csi_provisioner;
 pub mod error;
 pub mod ha_server;
@@ -61,8 +62,8 @@ mod node_proxy;
 pub mod node_role;
 mod node_stream;
 pub mod pki;
-#[cfg(target_os = "linux")]
-mod proxy_owner;
+#[cfg(unix)]
+pub mod proxy_owner;
 pub mod rbac_migration;
 pub mod reseal;
 pub mod server;
@@ -81,15 +82,17 @@ pub use config::DEFAULT_CRI_STAGING_ROOT;
 pub use config::{
     APISERVER_SERVICE_RANGE, AgentJoin, CniSettings, DEFAULT_BIND_ADDR, DEFAULT_CNI_BIN_DIR,
     DEFAULT_CNI_CONF_DIR, DEFAULT_COMPACTION_INTERVAL, DEFAULT_COMPACTION_RETENTION,
-    DEFAULT_DATA_DIR, DEFAULT_HA_LEASE_DURATION, DEFAULT_HA_RENEW_DEADLINE,
+    DEFAULT_DATA_DIR, DEFAULT_EVENT_TTL, DEFAULT_HA_LEASE_DURATION, DEFAULT_HA_RENEW_DEADLINE,
     DEFAULT_HA_RETRY_PERIOD, DEFAULT_KUBELET_CERT_TTL, DEFAULT_METRICS_BIND_ADDR,
     DEFAULT_NODE_NAME, DEFAULT_POD_CIDR, DEFAULT_RT_CGROUP_PARENT, DEFAULT_RUNTIME_SOCKET,
-    DEFAULT_SERVICE_CIDR, DEFAULT_STARTUP_TIMEOUT, HaClusterConfig, Ipv4Cidr, ManagedRuntime,
-    RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
+    DEFAULT_SERVICE_CIDR, DEFAULT_STARTUP_TIMEOUT, HaClusterConfig, Ipv4Cidr, MAX_EVENT_TTL,
+    ManagedRuntime, RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
 pub use error::{ErrorKind, ServerError};
 pub use ha_server::{CONTROLLER_MANAGER_LEASE_NAME, SCHEDULER_LEASE_NAME};
 pub use ha_voter::{HaVoter, HaVoterConfig};
+pub use node_proxy::{NodeKubeletSources, node_kubelet_server};
+pub use node_stream::NodeRuntime;
 pub use pki::ClusterPki;
 pub use rk_apiserver::{CompactionConfig, CompactionStats};
 #[cfg(feature = "cri")]

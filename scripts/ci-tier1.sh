@@ -10,7 +10,7 @@
 #   4. Strict workspace clippy (`cargo clippy --locked --workspace --exclude <quarantined/spikes> --all-targets -- -D warnings`)
 #   5. Workspace unit, property, guardrail, and scoped doc tests (auto-detects `cargo-nextest` + scoped `cargo test --doc`, falls back to `cargo test`)
 #   6. Python & shell harness checks (baseline-harness unittest, record-golden/verify-crate syntax)
-#   7. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
+#   7. Binary size budget check (<= 48 MiB full server, <= 25 MiB agent; user decision 2026-12-08)
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -320,25 +320,25 @@ run_step "release-artifact-qualify unit tests" env RK_QUALIFY_SKIP_MUTATION=1 PY
 if [[ "${CI_CHECK_BINARY_SIZE:-0}" == "1" || -f target/release/rustkube ]]; then
     checked_any=0
     full_bin="${RUSTKUBE_FULL_BIN:-target/release/rustkube}"
-    full_limit=$((16 * 1024 * 1024))
+    full_limit=$((48 * 1024 * 1024))
     if [[ -f "$full_bin" ]]; then
         checked_any=1
         actual_size=$(wc -c < "$full_bin")
         echo "==> [tier1] binary size budget: $full_bin = ${actual_size} bytes (limit ${full_limit})"
         if (( actual_size > full_limit )); then
-            echo "ERROR: $full_bin exceeds 16 MiB Tier-1 size budget (${actual_size} > ${full_limit})" >&2
+            echo "ERROR: $full_bin exceeds 48 MiB Tier-1 size budget (${actual_size} > ${full_limit})" >&2
             exit 1
         fi
     fi
 
     agent_bin="${RUSTKUBE_AGENT_BIN:-target/release/rustkube-agent}"
-    agent_limit=$((8 * 1024 * 1024))
+    agent_limit=$((25 * 1024 * 1024))
     if [[ -f "$agent_bin" ]]; then
         checked_any=1
         actual_size=$(wc -c < "$agent_bin")
         echo "==> [tier1] binary size budget: $agent_bin = ${actual_size} bytes (limit ${agent_limit})"
         if (( actual_size > agent_limit )); then
-            echo "ERROR: $agent_bin exceeds 8 MiB Tier-1 agent size budget (${actual_size} > ${agent_limit})" >&2
+            echo "ERROR: $agent_bin exceeds 25 MiB Tier-1 agent size budget (${actual_size} > ${agent_limit})" >&2
             exit 1
         fi
     fi

@@ -758,3 +758,94 @@ async fn pod_status_observed_generation_converges_across_updates() {
     }
     h.kubelet.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_teardown_unstages_all_pods_before_stopping_any_sandbox() {
+    let h = Harness::start().await;
+    let uid_a = h
+        .create_pod(&pod("pod-a", vec![container("app")]))
+        .metadata
+        .uid;
+    let uid_b = h
+        .create_pod(&pod("pod-b", vec![container("app")]))
+        .metadata
+        .uid;
+    wait_until("both pods Ready", Duration::from_secs(30), || {
+        h.pod("pod-a")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+            && h.pod("pod-b")
+                .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+
+    h.kubelet.shutdown().await;
+    let ops_before = h.rt.op_names().len();
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 2);
+
+    let op_names = h.rt.op_names();
+    let ops = op_names.get(ops_before..).unwrap_or_default();
+    let unstage_all = ops
+        .iter()
+        .position(|o| o == "unstage_all_staging_mounts")
+        .expect("unstage_all_staging_mounts");
+    let stop_a = ops
+        .iter()
+        .position(|o| o == &format!("stop_sandbox {uid_a}"))
+        .expect("stop_sandbox pod-a");
+    let stop_b = ops
+        .iter()
+        .position(|o| o == &format!("stop_sandbox {uid_b}"))
+        .expect("stop_sandbox pod-b");
+    assert!(
+        unstage_all < stop_a && unstage_all < stop_b,
+        "staging mounts must be unstaged before any sandbox stops: {ops:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pod_deletion_drops_cached_volume_handles_before_teardown() {
+    let h = Harness::start().await;
+    h.vols.with_pinned_host_paths();
+    let mut p = pod("csi-like", vec![container("app")]);
+    p.spec.volumes.push(v1::Volume {
+        name: "data".to_owned(),
+        volume_source: v1::VolumeSource {
+            host_path: Some(Box::new(v1::HostPathVolumeSource {
+                path: "/tmp".to_owned(),
+                type_: None,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    });
+    p.spec
+        .containers
+        .as_mut()
+        .and_then(|c| c.first_mut())
+        .expect("container")
+        .volume_mounts
+        .push(v1::VolumeMount {
+            name: "data".to_owned(),
+            mount_path: "/data".to_owned(),
+            ..v1::VolumeMount::default()
+        });
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("csi-like")
+            .is_some_and(|pod| condition(&pod, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+
+    h.api
+        .delete::<v1::Pod>("default", "csi-like", None)
+        .expect("delete");
+    wait_until("volumes torn down", Duration::from_secs(30), || {
+        h.vols.teardowns().contains(&uid)
+    })
+    .await;
+    assert_eq!(
+        h.vols.live_handles_at_teardown(&uid),
+        Some(0),
+        "PodWorker must drop every cached O_PATH VolumeHandle before vols.teardown"
+    );
+    h.kubelet.shutdown().await;
+}

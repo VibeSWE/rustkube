@@ -327,7 +327,7 @@
   title: Phase 0 spikes complete
   phase: 0
   track: ops
-  status: todo
+  status: done
   depends_on:
   - spike-nvme-wal
   - spike-raft-lib
@@ -347,8 +347,7 @@
   - fable
   - neon
   - astra
-  notes: Deliberately NOT a dependency of Phase 1 crates; each crate depends only on the spike it needs so the apigen and runtime work start as
-    soon as their own spike lands.
+  notes: 'Deliberately NOT a dependency of Phase 1 crates; each crate depends only on the spike it needs so the apigen and runtime work start as soon as their own spike lands. Done 2026-12-07: all 6 depends_on done (spike-nvme-wal b740888, spike-raft-lib e534d5f, spike-apigen-wire, spike-runtime-3proc 801ec2b, spike-tailscale-hybrid-proxy 000c0f3, workspace-ci-guardrails); all 5 Phase-0 spikes have measured go/no-go results in graph.yaml (zero in unknown) and docs/architecture/decisions.md is frozen by cargo xtask doc-lint.'
 - id: ops-upstream-suite-baselines
   kind: ops
   title: Upstream linearizability suites baselined on stock Kubernetes
@@ -961,8 +960,7 @@
   - fable
   - neon
   - astra
-  notes: Needs standalone flanneld (kube subnet manager) on the node because K3s embeds flannel in its agent, and may need K3s egress-selector-mode
-    tuning for apiserver-to-kubelet dialing. Proves SPDY against the real Go implementation.
+  notes: 'Needs standalone flanneld (kube subnet manager) on the node because K3s embeds flannel in its agent, and may need K3s egress-selector-mode tuning for apiserver-to-kubelet dialing. Proves SPDY against the real Go implementation. 24h soak started 2026-12-08T00:56Z (clock reset cleanly to 2026-12-08T02:01Z after brief 5m pause for 2-node sonobuoy; keep todo until 2026-12-09T02:01Z + K3s apiserver streaming check with --egress-selector-mode=disabled): release 623876d8 rustkube agent (sha256: 62784cbf..., --kubelet-port 10250 --enable-proxy, tainted NoSchedule) joined to isolated K3s v1.37.2+k3s1; bidirectional cross-node pod-to-pod + pod-to-ClusterIP verified; idle RSS 19.57 MiB (13.49 MiB PSS), incremental RAM +0.337 MiB/pod over +20 pods.'
 - id: rk-controller-runtime
   kind: crate
   title: Workqueue, expectations, fenced Lease leader election
@@ -1404,6 +1402,7 @@
   - fable
   - neon
   - astra
+  notes: 'Definition of done / build profile (user decision 2026-12-08): a node is done only when proven on the release rustkube-server-single binary (discovery plus one real client request). The root Cargo.toml [profile.gate] (inherits release; lto = "thin", codegen-units = 16, incremental = false, strip = "symbols"; release per-package opt-level = 3 overrides are inherited) may be used for intermediate VM gates. The full release profile (--release; lto = "fat", codegen-units = 1) stays mandatory for the binary-size gate (test-release-artifact-qualify), the shadow/HA soaks (dogfood-shadow-control-plane, three-node-ha), conformance-70, conformance-100, the cutover rehearsal (ops-cutover-rehearsal) and the cutover (ops-cutover-node-by-node, k3s-cutover).'
 - id: first-pod-single-node
   kind: milestone
   title: First pod running on RustKube alone
@@ -1762,7 +1761,7 @@
   phase: 1
   track: test
   status: done
-  evidence: "Astra 6.2 R11 APPROVED; live unmodified CoreDNS v1.13.1 gate, root rustkube-rt e2e 10/10 and root unit tests 40/40 on Linux 6.19.10. Informer-stability criterion exercised as a 16s smoke soak only (coredns_log_errors=0); the 24h soak hook (--soak-seconds 86400) has not been run yet."
+  evidence: "Astra 6.2 R11 APPROVED; live unmodified CoreDNS v1.13.1 gate, root rustkube-rt e2e 10/10 and root unit tests 40/40 on Linux 6.19.10. 24h soak PASS (2026-12-07T00:24:03Z -> 2026-12-08T00:24Z, --soak-seconds 86400): stock registry.k8s.io/coredns/coredns:v1.13.1, coredns_restart_count=0, 19,546 continuous EndpointSlice churn cycles (add_s p50=0.071s p95=0.087s p99=0.113s max=0.308s; remove_s p50=2.233s p99=2.275s max=2.383s), service_http_check=200, cgroup memory 490.3M (peak 509.8M), clean SIGTERM teardown (server_rc=0, nft_table_removed_by_server=true)."
   depends_on:
   - test-client-go-core
   - rk-controllers-core
@@ -1854,7 +1853,7 @@
   dogfood: homelab-test-node
   proposed_by:
   - fable
-  notes: Extra milestone carrying the roadmap's Phase 1 memory exit gate.
+  notes: 'Extra milestone carrying the roadmap''s Phase 1 memory exit gate. 48h soak started 2026-12-07T22:54Z (keep todo until 2026-12-09T22:54Z) on release 6684ec6f (rustkube-server-single sha256: 09fc8a5f..., --single-node --no-local-csi --spawn-runtime --proxy-mode nftables --wal-fdatasync, 10 real workload pods + ClusterIP verified). Measured baseline: idle RSS 50.78 MiB (<= 90 MiB), incremental RAM per pod +0.334 MiB/pod (< 1 MiB/pod over +20 cached pods).'
 - id: rk-api-groups-rest
   kind: crate
   title: Remaining API groups (batch, autoscaling, policy, networking, storage, apiextensions, admissionregistration, resource, ...)
@@ -2243,13 +2242,15 @@
   exit_criteria:
   - '≥24 h of the live K3s write stream with p95 commit <= 250 ms'
   - object-set diff vs K3s empty
-  - 3-node PSS within ADR-024 gate
+  - '3-node PSS within ADR-024 gate: combined 3-voter control-plane PSS <= 384 MiB (402653184 bytes; ADR-024 gate, user decision 2026-12-08: 384 MiB combined; K3s uses about 2.2 GB; was 96 MiB)'
   effort: M
   dogfood: homelab-cluster
   proposed_by:
   - fable
-  notes: Exercises storage, cacher, CRDs and HA on production hardware and data with zero data-loss risk because K3s stays the source of truth.
+  notes: 'Exercises storage, cacher, CRDs and HA on production hardware and data with zero data-loss risk because K3s stays the source of truth.
     User decision 2026-12-06 replaced the 30-day soak clock with >=72 h live shadow plus verified-restorable full backups before cutover; 2026-12-07 user shortened all soak clocks to 24 h (single-node 48 h), backups remain the gate; live shadow requires read-only K3s RBAC (watch/list/get), capped resources, a kill switch, and a K3s etcd snapshot <= 6 h old at start.
+    The ADR-024 PSS gate is the combined 3-voter control-plane PSS <= 384 MiB (402653184 bytes; ADR-024 gate, user decision 2026-12-08: 384 MiB combined; K3s uses about 2.2 GB; was 96 MiB), enforced by tools/shadow-soak (CONTROL_PLANE_PSS_CEILING_BYTES).
+    Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: test-ha-chaos
   kind: test-gate
   title: HA chaos (node kill, 2s disk stall, partition)
@@ -2298,7 +2299,7 @@
   - fable
   - neon
   - astra
-  notes: 'HA correctness is proven by its own gates plus 24 h of shadow; verified full backups (tested via ops-k3s-restore-drill) protect homelab data before cutover.'
+  notes: 'HA correctness is proven by its own gates plus 24 h of shadow; verified full backups (tested via ops-k3s-restore-drill) protect homelab data before cutover. Harness PASS at 6684ec6f (tools/three-node-ha/run.sh: 25s, 914 API / 106 kubectl ops, 0 failed, SIGKILL failover 2.691s, rejoin 0.404s) and cross-commit rolling upgrade 58aa88ae -> 6684ec6f PASS (25s, 912 API / 106 kubectl ops, 0 failed, failover 2.612s, rejoin 0.403s); keep todo pending 24h 3-voter shadow soak. The 3-voter shadow soak gates the combined 3-voter control-plane PSS <= 384 MiB (402653184 bytes; ADR-024 gate, user decision 2026-12-08: 384 MiB combined; K3s uses about 2.2 GB; was 96 MiB). Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: rk-controllers-workloads
   kind: crate
   title: StatefulSet, DaemonSet, Job, Disruption (PDB), NodeLifecycle controllers
@@ -2675,7 +2676,7 @@
   title: sonobuoy quick mode passes
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - tool-conformance-ratchet
   - rustkube-agent-join
@@ -2694,6 +2695,8 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-08: 2-node qualifying tools/sonobuoy-quick/run.sh --expect-nodes 2 via tools/two-node-cluster/run.sh (19/19 cluster checks PASS incl. agent serving CSR approval, logs-exec-agent-node, agent-node-resource-metrics, stock CoreDNS) at 817d147b (cargo-gate: rustkube-server-single sha256: f62ae765..., rustkube 130f8493..., rustkube-rt 77dd767a..., rustkube-launch 51caf05f..., rustkube-anchor a6360b2d...) with unmodified pinned sonobuoy v0.57.5 (--mode quick --kubernetes-version v1.37.3): verdict=PASS, counts_for_gate=True, failures=[], duration_s=292.1, 2/2 Ready v1.37.3-rustkube nodes, e2e 8/8 passed / 0 failed / 3205 skipped (quick_focus_passed=True), systemd-logs passed on both nodes (1/1 control-plane + 1/1 worker agent), results_tarball 104 members / 652,149 B (sha256: 02346f65...), teardown.verified=True, rbac_revoked=True, leftovers=[]."
 - id: rk-kubelet-terminated-logs
   kind: crate
   title: Terminated-pod log retention and NodeLogBackend disk fallback
@@ -2846,7 +2849,7 @@
   - fable
   - neon
   - astra
-  notes: Extra milestone. Effort is the triage/fix tail, not new crates.
+  notes: 'Extra milestone. Effort is the triage/fix tail, not new crates. Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: dogfood-controller-swap-k3s
   kind: test-gate
   title: Replace one K3s built-in controller with RustKube's
@@ -2978,7 +2981,7 @@
   title: kubectl debug (ephemeral container, copy-to, node)
   phase: 3
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-kubelet-advanced
   - kubectl-core-green
@@ -2994,6 +2997,8 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-08: tools/kubectl-debug/run.sh --node-local at 817d147b (cargo-gate binaries: rustkube-server-single sha256: f62ae765..., rustkube-rt 77dd767a..., rustkube-launch 51caf05f..., rustkube-anchor a6360b2d...) against pinned kubectl v1.36.7, v1.37.3, v1.38.0-beta.0: RESULT: PASS (node-local, counts_for_gate=True, 39/39 checks, 26.2s), clean SIGTERM teardown (rc=0, 0 leaked mounts, 0 surviving processes)."
 - id: rk-admission-psa-quota
   kind: crate
   title: Pod Security Admission, ResourceQuota and LimitRanger admission
@@ -3088,7 +3093,7 @@
   title: crictl against the CRI-delegated runtime
   phase: 3
   track: test
-  status: todo
+  status: done
   depends_on:
   - rustkube-cri-client
   soft_after: []
@@ -3105,6 +3110,8 @@
   - astra
   notes: The native runtime has no CRI server by design, so crictl can only ever test the delegated path. Do not build a CRI server facade just
     for this.
+  evidence:
+  - "2026-12-07: tools/crictl/run.sh (be7bcc72 harness, strict release-gate mode, default --tail-n 2) PASS 17/17 checks in 16s (verdict=PASS, exit_code=0, counts_for_gate=true; pinned upstream crictl-1.34.0 sha256 9b49f0ac against release --features cri rustkube-server-single @ 58aa88ae sha256 cca85efc on delegated containerd v2.3.7-k3s1 with SystemdCgroup=true + release native rustkube-server-single sha256 90345eb5 + release rustkube sha256 c1f7bd9a; log /var/tmp/rk-logs/crictl-be7bcc72-qualify-20261207-132724.log, report /var/tmp/rk-logs/crictl-be7bcc72-qualify.json)."
 - id: test-homelab-operator-stack
   kind: test-gate
   title: Real homelab operator stack runs on RustKube
@@ -3227,6 +3234,7 @@
   - fable
   - neon
   - astra
+  notes: 'Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: test-bench-vs-k3s-baseline
   kind: test-gate
   title: Benchmark comparison against the recorded K3s baseline
@@ -3242,7 +3250,7 @@
   - rk-proxy-ebpf
   deliverable: The Phase 0 harness re-run on RustKube with an equivalent workload and a side-by-side report.
   exit_criteria:
-  - 3-node PSS <= 96 MiB hard gate
+  - 3-node PSS <= 384 MiB hard gate
   - API p95 write <= 50 ms normal
   - per-pod overhead < 1 MiB
   effort: M
@@ -3267,17 +3275,17 @@
   deliverable: The exact binary from scripts/build-release.sh (PGO + post-link layout) passes ADR-024 efficiency gates, conformance and chaos
     runs under load.
   exit_criteria:
-  - 3-node PSS <= 96 MiB hard ceiling (target 58-70 MiB)
+  - 3-node PSS <= 384 MiB hard ceiling (user decision 2026-12-08; was 96 MiB)
   - BPF maps <= 2 MiB/node
   - idle wakeups < 6/s, sched_yield == 0
-  - binary size <= 14-16 MiB full / <= 8 MiB agent-only
+  - 'binary size <= 48 MiB full server / agent <= 25 MiB (user decision 2026-12-08)'
   - same artifact hash used for conformance and chaos runs
   effort: L
   dogfood: homelab-cluster
   proposed_by:
   - neon
   - astra
-  notes: Merged from Neon (test-chaos-and-efficiency) and Astra (qualify-artifact).
+  notes: 'Merged from Neon (test-chaos-and-efficiency) and Astra (qualify-artifact). Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: ops-cutover-rehearsal
   kind: ops
   title: Full cutover rehearsal on a throwaway 3-node VM cluster
@@ -3320,7 +3328,7 @@
   - fable
   - neon
   - astra
-  notes: 'User decision 2026-12-06: cutover safety gate is fresh verified-restorable full backups rather than a 30-day shadow clock; 2026-12-07 user shortened all soak clocks to 24 h (single-node 48 h), backups remain the gate. Explicit user go required before starting Phase-4 rehearsal; ETA now gated by conformance-100 + backups, not calendar clocks.'
+  notes: 'User decision 2026-12-06: cutover safety gate is fresh verified-restorable full backups rather than a 30-day shadow clock; 2026-12-07 user shortened all soak clocks to 24 h (single-node 48 h), backups remain the gate. Explicit user go required before starting Phase-4 rehearsal; ETA now gated by conformance-100 + backups, not calendar clocks. Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: ops-cutover-node-by-node
   kind: ops
   title: Drain and convert the mini PCs one at a time
@@ -3342,7 +3350,7 @@
   dogfood: homelab-cluster
   proposed_by:
   - fable
-  notes: 'Explicit user go required before draining/converting live nodes; fresh full backup taken with user sudo right before the move.'
+  notes: 'Explicit user go required before draining/converting live nodes; fresh full backup taken with user sudo right before the move. Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: k3s-cutover
   kind: milestone
   title: Homelab runs on RustKube
@@ -3363,4 +3371,81 @@
   - fable
   - neon
   - astra
-  notes: 'Updated (user decision 2026-12-07): ETA now gated by conformance-100 + backups, not calendar clocks; 24h telemetry watch after cutover and 30-day rollback-artefact retention unchanged.'
+  notes: 'Updated (user decision 2026-12-07): ETA now gated by conformance-100 + backups, not calendar clocks; 24h telemetry watch after cutover and 30-day rollback-artefact retention unchanged. Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
+- id: perf-land-round1
+  kind: crate
+  title: Land round-1 crate performance optimizations (17 crates)
+  phase: 3
+  track: '02'
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Land the 17 crates' round-1 hot-path/allocation performance optimizations from branch t3/crate-perf-landing onto t3/wave5-batch.
+  exit_criteria:
+  - cargo fmt --check, clippy --all-targets -D warnings, xtask lints, and ci-tier1 pass
+  - zero functional regressions across all 17 optimized crates
+  - merged to t3/wave5-batch via Merge Queue
+  effort: M
+  dogfood: cloud-sandbox
+  proposed_by:
+  - coordinator
+  notes: Owner is crate-perf thread (branch t3/crate-perf-landing @ f641235d; rustfmt fix in progress before ci-tier1 and Merge Queue). Status tracked in ~/.cache/rk-savant/crate-perf/STATUS.txt.
+- id: perf-round2-ranked
+  kind: crate
+  title: Round-2 ranked crate performance pass (HANDOFF items 1, 3, 4, 6-13 + G1/G2)
+  phase: 3
+  track: '02'
+  status: todo
+  depends_on:
+  - perf-land-round1
+  soft_after: []
+  deliverable: Execute ranked round-2 hot-path optimizations covering informer per-event map copy, mvcc-cacher overlay cache, etcd-shim allocs, controller-manager, meta-soa index, kubelet status, apiserver broad pass, proxy-nft, dns-wire, authz-eval, metrics, and apigen visitor/typed accessors.
+  exit_criteria:
+  - each item benchmarked with before/after numbers and zero-alloc steady-state guards where applicable
+  - cargo fmt, clippy -D warnings, nextest, and xtask perf-lint/dep-lint pass
+  - merged to t3/wave5-batch via Merge Queue
+  effort: L
+  dogfood: cloud-sandbox
+  proposed_by:
+  - coordinator
+  notes: Owner is crate-perf thread. Covers HANDOFF section 2 items 1, 3, 4, 6-13 + G1/G2. Status tracked in ~/.cache/rk-savant/crate-perf/STATUS.txt.
+- id: perf-round2-crates
+  kind: crate
+  title: Remaining 65 workspace crates performance audit and pass
+  phase: 3
+  track: '02'
+  status: todo
+  depends_on:
+  - perf-land-round1
+  soft_after:
+  - perf-round2-ranked
+  deliverable: Audit and optimize remaining 65 workspace crates not yet started from the crate-perf queue.
+  exit_criteria:
+  - all 65 queued crates audited and either optimized with benchmarks or documented as non-hot/clean
+  - full workspace fmt, clippy -D warnings, nextest, and xtask perf-lint pass
+  effort: XL
+  dogfood: cloud-sandbox
+  proposed_by:
+  - coordinator
+  notes: Owner is crate-perf thread; queue tracked in ~/.cache/rk-savant/crate-perf/queue.txt and ~/.cache/rk-savant/crate-perf/STATUS.txt.
+- id: perf-blocked-user-decisions
+  kind: crate
+  title: Crate performance items pending user architectural decisions (do not schedule)
+  phase: 3
+  track: '01'
+  status: blocked
+  blocked_reason: 'Pending explicit user architectural decisions: (1) rk-raft-store durable-write batching (safety argument needed); (2) hardware CRC32C in rk-wal (unsafe or new dependency); (3) rk-store-api public type shrink.'
+  depends_on: []
+  soft_after:
+  - perf-land-round1
+  deliverable: Resolve user design decisions and implement if approved for rk-raft-store durable-write batching, hardware CRC32C in rk-wal, and rk-store-api public type shrink.
+  exit_criteria:
+  - explicit user approval recorded before implementing any of the three items
+  - safety proof for rk-raft-store durable-write batching if approved
+  - unsafe/dependency policy sign-off for hardware CRC32C in rk-wal if approved
+  - public API churn sign-off for rk-store-api type shrink if approved
+  effort: M
+  dogfood: cloud-sandbox
+  proposed_by:
+  - coordinator
+  notes: 'BLOCKED ON USER DECISIONS — DO NOT SCHEDULE until user decides: (1) rk-raft-store durable-write batching (safety argument needed); (2) hardware CRC32C in rk-wal (unsafe or new dependency); (3) rk-store-api public type shrink. Owner: crate-perf thread.'

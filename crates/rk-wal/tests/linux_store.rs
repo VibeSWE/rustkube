@@ -15,15 +15,20 @@
 use std::fs;
 use std::ops::ControlFlow;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Instant;
 
-use rk_wal::device::{create_dir_durable, fs_kind, open_dir, segment_path};
+use rk_wal::device::{
+    DurableFile, Prealloc, create_dir_durable, create_private_file, fs_kind, open_dir,
+    preallocate_new, segment_path,
+};
 use rk_wal::probe::PROBE_FILE_PREFIX;
 use rk_wal::{
-    BlockStore, EngineOptions, FsKind, Geometry, LatencyStats, LinuxDirectStore, LinuxStoreConfig,
-    LinuxWal, O_DSYNC_ONLY, ProbeConfig, SyncChoice, SyncMode, Wal, WalErrorKind, WalRecordKind,
+    AlignedBuf, BLOCK, BlockStore, EngineOptions, FsKind, Geometry, LatencyStats, LinuxDirectStore,
+    LinuxStoreConfig, LinuxWal, O_DSYNC_ONLY, ProbeConfig, SyncChoice, SyncMode, Wal, WalErrorKind,
+    WalRecordKind,
 };
 
 fn test_dir(name: &str) -> PathBuf {
@@ -304,6 +309,165 @@ fn segment_swapped_after_validation_is_refused() {
     drop(store);
     // A fresh open validates (and pins) the new inode.
     drop(open_wal(small_cfg(&dir, 2)).unwrap());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bounded start-up I/O: segments are preallocated, never zero-written.
+// ---------------------------------------------------------------------------------------------
+
+/// Bytes this thread passed to `write(2)`-family syscalls (`/proc/thread-self/io` `wchar`;
+/// per-thread, so concurrently running tests never leak into it). `None` where per-thread I/O
+/// accounting is unavailable.
+fn thread_wchar() -> Option<u64> {
+    fs::read_to_string("/proc/thread-self/io")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("wchar:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Write budget of a fresh 8-slot open: the segments themselves must contribute **zero** data
+/// bytes (before: `8 × segment_len` of zeros, 32 MiB here, 512 MiB for an HA voter's default
+/// 8 × 64 MiB ring).
+const STARTUP_WRITE_BUDGET: u64 = 16 * 1024;
+
+#[test]
+fn fresh_ring_is_preallocated_without_writing_segment_data() {
+    const SEG: u64 = 4 << 20;
+    const SLOTS: u32 = 8;
+    let dir = test_dir("prealloc-ring");
+    let cfg = LinuxStoreConfig {
+        geometry: Geometry {
+            segment_len: SEG,
+            slots: SLOTS,
+        },
+        ..small_cfg(&dir, SLOTS)
+    };
+    let before = thread_wchar();
+    let mut store = LinuxDirectStore::open(cfg.clone()).unwrap();
+    store.prepare_for_writes().unwrap();
+    let after = thread_wchar();
+    assert_eq!(store.report().created_slots, SLOTS);
+    match (before, after) {
+        (Some(b), Some(a)) => assert!(
+            a - b <= STARTUP_WRITE_BUDGET,
+            "fresh {SLOTS} x {SEG} B ring wrote {} B at start-up",
+            a - b
+        ),
+        _ => println!("note: /proc/thread-self/io unavailable, write budget not measured"),
+    }
+    // Full-length regular files that read as zeros everywhere (first, middle and last block),
+    // and no `.tmp` left behind.
+    let mut buf = AlignedBuf::zeroed(BLOCK);
+    for slot in 0..SLOTS {
+        assert_eq!(fs::metadata(segment_path(&dir, slot)).unwrap().len(), SEG);
+        for off in [0, SEG / 2, SEG - BLOCK as u64] {
+            buf.as_mut_slice().fill(0xA5);
+            store.read_at(slot, off, buf.as_mut_slice()).unwrap();
+            assert!(
+                buf.as_slice().iter().all(|&b| b == 0),
+                "slot {slot} @ {off}"
+            );
+        }
+    }
+    let names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        names.iter().all(|n| !n.as_bytes().ends_with(b".tmp")),
+        "{names:?}"
+    );
+    drop(store);
+    // The preallocated ring recovers as all-unused and takes records from index 1; a reopen
+    // creates nothing.
+    let wal = open_wal(cfg.clone()).unwrap();
+    assert_eq!(wal.append(WalRecordKind::Entry, b"first").unwrap(), 1);
+    assert_eq!(wal.with_engine(|e| e.store().report().created_slots), 0);
+    drop(wal);
+    let wal = open_wal(cfg).unwrap();
+    assert_eq!(replay_all(&wal), vec![(1, b"first".to_vec())]);
+    drop(wal);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn preallocate_new_sizes_without_writing_and_reads_zeros() {
+    const LEN: u64 = 1 << 20;
+    let dir = test_dir("prealloc-file");
+    create_dir_durable(&dir).unwrap();
+    let f = create_private_file(&dir.join("seg")).unwrap();
+    let before = thread_wchar();
+    let (_, how) = preallocate_new(&f, LEN, false).unwrap();
+    if let (Some(b), Some(a)) = (before, thread_wchar()) {
+        assert_eq!(a, b, "preallocation passed data to write(2)");
+    }
+    let md = f.metadata().unwrap();
+    assert_eq!(md.len(), LEN);
+    if how == Prealloc::Fallocate {
+        // Extents are reserved up front (ENOSPC surfaces at start-up, not mid-run).
+        assert!(md.blocks() * 512 >= LEN, "{} blocks", md.blocks());
+    }
+    let mut buf = vec![0xA5u8; 64 * 1024];
+    for off in (0..LEN).step_by(buf.len()) {
+        f.read_exact_at(&mut buf, off).unwrap();
+        assert!(buf.iter().all(|&b| b == 0), "@ {off}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `O_DIRECT` + `fdatasync` over preallocated (unwritten) extents: rotation through every
+/// slot, wrap-around recycling of compacted slots, and recovery of the exact suffix after a
+/// reopen. Skipped where the filesystem refuses `O_DIRECT`.
+#[test]
+fn direct_io_rotates_and_recycles_through_preallocated_segments() {
+    const SLOTS: u32 = 3;
+    const RECORDS: u64 = 120;
+    const KEEP: u64 = 16;
+    let dir = test_dir("prealloc-direct");
+    create_dir_durable(&dir).unwrap();
+    let probe = dir.join("odirect-check");
+    drop(create_private_file(&probe).unwrap());
+    if let Err(e) = DurableFile::open(&probe, SyncMode::DirectFdatasync) {
+        println!("skip: O_DIRECT unsupported here ({e})");
+        fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+    fs::remove_file(&probe).unwrap();
+    let cfg = LinuxStoreConfig {
+        sync: SyncChoice::Fixed(SyncMode::DirectFdatasync),
+        ..small_cfg(&dir, SLOTS)
+    };
+    let wal = open_wal(cfg.clone()).unwrap();
+    for i in 1..=RECORDS {
+        let data = i.to_le_bytes();
+        assert_eq!(wal.append(WalRecordKind::Entry, &data).unwrap(), i);
+        wal.advance_compacted_index(i.saturating_sub(KEEP)).unwrap();
+    }
+    let stats = wal.engine_stats();
+    // 120 one-block frames over 15-frame segments: every slot activated, then recycled.
+    assert!(stats.activations > u64::from(SLOTS), "{stats:?}");
+    assert!(stats.recycled > 0, "{stats:?}");
+    assert_eq!(wal.with_engine(|e| e.store().report().created_slots), SLOTS);
+    drop(wal);
+    let opts = EngineOptions {
+        compacted_index: RECORDS - KEEP,
+        ..EngineOptions::default()
+    };
+    let wal = Wal::open_linux(cfg, opts).unwrap();
+    assert_eq!(wal.durable_index(), RECORDS);
+    let all = replay_all(&wal);
+    let first = all.first().unwrap().0;
+    assert!(first <= RECORDS - KEEP + 1, "suffix starts at {first}");
+    for (k, (idx, data)) in all.iter().enumerate() {
+        assert_eq!(*idx, first + k as u64);
+        assert_eq!(data.as_slice(), &idx.to_le_bytes());
+    }
+    assert_eq!(all.last().unwrap().0, RECORDS);
+    drop(wal);
     fs::remove_dir_all(&dir).unwrap();
 }
 

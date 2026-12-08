@@ -135,7 +135,7 @@ use rk_store_api::{
 use rk_wal::{BlockStore, ChainBreakPolicy, RecoveryReport};
 
 use crate::checkpoint::{CheckpointStore, is_ambiguous_publish};
-use crate::codec::EntryKind;
+use crate::codec::{BatchMutation, EntryKind};
 use crate::error::{ErrorKind, Result, codec_err, err, io_err};
 use crate::ha::conf::{ConfChange, Membership, NodeId};
 use crate::ha::fwd;
@@ -151,13 +151,14 @@ use crate::ha::persist::{
 };
 use crate::ha::snapshot::{
     HaSnapMeta, RunOutcome, SnapshotBlob, SnapshotLimits, SnapshotRun, SnapshotTask,
-    carries_local_membership_flags, decode_snapshot, decode_snapshot_meta, encode_bounded,
-    publish_blob, rewrite_local_meta, rewrite_min_replay_lsn, rewrite_wal_floor, scan_snapshots,
-    wire_blob,
+    carries_local_membership_flags, decode_snapshot, decode_snapshot_meta,
+    encode_bounded_with_ttls, publish_blob, rewrite_local_meta, rewrite_min_replay_lsn,
+    rewrite_wal_floor, scan_snapshots, wire_blob,
 };
 use crate::raft::{
     Applied, Tentative, apply_entry, kv_of, next_instance_id, plan_batch, put_entry,
 };
+use crate::ttl::{MAX_TTL_EXPIRE_BATCH, TtlIndex};
 use crate::{Proposal, ProposalOutcome, ProposalResult};
 
 /// `503` answered by a replica that is not the leader.
@@ -181,6 +182,18 @@ const FWD_REPROBE_TICKS: u32 = 50;
 const REMOTE_ID_BIT: ReqId = 1 << 63;
 /// Largest forwarded payload (leaves headroom for the frame header in one message).
 const MAX_FORWARD_BYTES: usize = MAX_MESSAGE_BYTES - 4096;
+
+/// Ceiling of the automatic entry limit ([`HaConfig::max_entry_bytes`] `0`): one
+/// [`rk_store_api::MAX_OBJECT_BYTES`] (1.5 MiB) object plus 512 KiB of Raft / MVCC / batch
+/// envelope, so no write the API accepts can reach the entry limit. Headroom below it:
+/// one `rk-wal` record (4 MiB frame cap) and one forwarded proposal or reply carrying the
+/// object twice (`prev` + `current`) within one transport message (8 MiB).
+pub const DEFAULT_MAX_ENTRY_BYTES: usize = 2 << 20;
+const _: () = assert!(DEFAULT_MAX_ENTRY_BYTES >= rk_store_api::MAX_OBJECT_BYTES + (256 << 10));
+const _: () = assert!(DEFAULT_MAX_ENTRY_BYTES + 4096 <= rk_wal::MAX_FRAME_BYTES);
+const _: () = assert!(2 * DEFAULT_MAX_ENTRY_BYTES <= MAX_FORWARD_BYTES);
+/// `413` of a write whose entry is over [`HaConfig::max_entry_bytes`] (never applied).
+const TOO_LARGE: StoreError = StoreError::EntityTooLarge;
 
 /// Forward `ctx`s remembered per origin incarnation (reordering tolerance; anything
 /// below the window is dropped as a possible duplicate).
@@ -233,7 +246,10 @@ pub struct HaConfig {
     pub initial_voters: Vec<NodeId>,
     /// `rk-mvcc-cacher` configuration.
     pub mvcc: MvccConfig,
-    /// Largest encoded log entry accepted (must fit one `rk-wal` record).
+    /// Largest encoded log entry accepted (must fit one `rk-wal` record and a quarter of
+    /// the WAL ring). `0` (the default) is automatic: the largest the WAL geometry allows,
+    /// capped at [`DEFAULT_MAX_ENTRY_BYTES`] (2 MiB: a 1.5 MiB object + envelope), resolved
+    /// at [`Replica::open`]. A larger write answers `413` ([`StoreError::EntityTooLarge`]).
     pub max_entry_bytes: usize,
     /// Snapshot after this many applied entries (`0`: only on demand).
     pub checkpoint_every_entries: u64,
@@ -274,7 +290,7 @@ impl HaConfig {
             node: NodeConfig::new(cluster_id, id),
             initial_voters: voters.to_vec(),
             mvcc: MvccConfig::default(),
-            max_entry_bytes: 512 << 10,
+            max_entry_bytes: 0,
             checkpoint_every_entries: 16_384,
             log_retain_entries: 4096,
             retain_snapshots: 2,
@@ -293,12 +309,27 @@ impl HaConfig {
             || self.node.election_ticks <= self.node.heartbeat_ticks
             || self.node.heartbeat_ticks == 0
             || self.retain_snapshots == 0
-            || self.max_entry_bytes < 64
+            || (self.max_entry_bytes != 0 && self.max_entry_bytes < 64)
             || self.proposal_timeout_ticks == 0
         {
             return Err(err(ErrorKind::InvalidConfig, "invalid HaConfig"));
         }
         Ok(self)
+    }
+
+    /// The entry limit this config takes on a WAL whose record limit and ring payload are
+    /// `(max_record, ring)`: the explicit [`Self::max_entry_bytes`], or for `0` (automatic)
+    /// the largest entry the WAL accepts (one record; a quarter of the ring minus one block,
+    /// see `validate_wal_limits`) capped at [`DEFAULT_MAX_ENTRY_BYTES`].
+    #[must_use]
+    pub fn effective_max_entry_bytes(&self, (max_record, ring): (u64, u64)) -> usize {
+        if self.max_entry_bytes != 0 {
+            return self.max_entry_bytes;
+        }
+        let fit = max_record.min((ring / 4).saturating_sub(4096));
+        usize::try_from(fit)
+            .unwrap_or(usize::MAX)
+            .min(DEFAULT_MAX_ENTRY_BYTES)
     }
 }
 
@@ -728,6 +759,10 @@ pub struct Replica {
     /// A peer needs a snapshot and no eligible send source exists.
     transfer_wanted: bool,
     poisoned: bool,
+    ttls: TtlIndex,
+    now_ms: u64,
+    clock_initialized: bool,
+    expiry_in_flight: Option<(u64, u64)>,
     stats: ReplicaStats,
     /// Process-unique instance id: the snapshot store is bound to it, every
     /// [`SnapshotTask`] carries it and [`Self::on_snapshot_done`] checks it.
@@ -754,6 +789,7 @@ struct Base {
     origin: BaseOrigin,
     membership: Membership,
     mvcc: MvccCacher,
+    ttls: TtlIndex,
     compacted_rev: Revision,
     blob: Option<Arc<SnapshotBlob>>,
     retained: BTreeMap<u64, u64>,
@@ -779,7 +815,7 @@ impl Replica {
     /// re-apply the committed prefix. Binds `ckpts` to the new replica instance.
     /// Returns the replica and its WAL writer.
     pub fn open<S: BlockStore>(
-        cfg: HaConfig,
+        mut cfg: HaConfig,
         mut wal_store: S,
         ckpts: &mut dyn CheckpointStore,
     ) -> Result<(Self, WalWriter<S>)> {
@@ -787,6 +823,7 @@ impl Replica {
         // rejection never removes a corrupt snapshot file (`restore_base`), runs
         // destructive WAL recovery or scrubs orphan segments.
         let limits = WalWriter::<S>::limits_for_geometry(wal_store.geometry())?;
+        cfg.max_entry_bytes = cfg.effective_max_entry_bytes(limits);
         Self::validate_wal_limits(&cfg, limits)?;
         let (cfg, mut base) = Self::restore_base(cfg, ckpts)?;
         let replay = ReplayBase {
@@ -927,6 +964,8 @@ impl Replica {
                         "checkpoint lacks authoritative membership",
                     ));
                 };
+                let mut ttls = TtlIndex::new();
+                ttls.restore_from_checkpoint(&ck, 0);
                 Base {
                     at: (meta.index, meta.term),
                     requires_reset: meta.requires_reset,
@@ -941,6 +980,7 @@ impl Replica {
                         .map_err(|_bad| {
                             err(ErrorKind::CheckpointCorrupt, "snapshot refused by restore")
                         })?,
+                    ttls,
                     compacted_rev: ck.meta.compacted_rev,
                     blob,
                     retained: loaded.retained,
@@ -972,6 +1012,7 @@ impl Replica {
                     membership: Membership::default(),
                     compacted_rev: mvcc.compacted_revision(),
                     mvcc,
+                    ttls: TtlIndex::new(),
                     blob: None,
                     retained: loaded.retained,
                     skipped: loaded.skipped,
@@ -1079,6 +1120,12 @@ impl Replica {
     }
 
     fn validate_wal_limits(cfg: &HaConfig, (max_record, ring): (u64, u64)) -> Result<()> {
+        if cfg.max_entry_bytes < 64 {
+            return Err(err(
+                ErrorKind::InvalidConfig,
+                "WAL geometry too small for any log entry (max_entry_bytes < 64)",
+            ));
+        }
         let max_entry = u64::try_from(cfg.max_entry_bytes).unwrap_or(u64::MAX);
         if max_entry > max_record {
             return Err(err(
@@ -1126,6 +1173,7 @@ impl Replica {
             match e.payload() {
                 Ok(HaPayload::Store(kind)) => match apply_entry(&base.mvcc, &kind, flags) {
                     Ok(Applied::Result(_)) => {
+                        base.ttls.apply_kind(&kind, 0);
                         if let EntryKind::Compact { compacted_rev } = kind {
                             base.compacted_rev = base.compacted_rev.max(compacted_rev);
                         }
@@ -1179,11 +1227,13 @@ impl Replica {
             max_raw: cfg.max_snapshot_raw_bytes,
             max_file: cfg.max_snapshot_file_bytes.min(cfg.node.max_snapshot_bytes),
         };
-        let blob = Arc::new(encode_bounded(
+        let upgrade_ttls = base.ttls.snapshot_ttls();
+        let blob = Arc::new(encode_bounded_with_ttls(
             &meta,
             KvStore::current_revision(&base.mvcc),
             base.compacted_rev,
             &base.mvcc.snapshot(),
+            upgrade_ttls.as_deref(),
             cfg.zstd_level,
             snap_limits,
         )?);
@@ -1382,6 +1432,10 @@ impl Replica {
             explicit_snapshot: false,
             transfer_wanted: false,
             poisoned: false,
+            ttls: base.ttls,
+            now_ms: 0,
+            clock_initialized: false,
+            expiry_in_flight: None,
             stats,
             owner: base.owner,
             cfg,
@@ -1751,6 +1805,15 @@ impl Replica {
         }
     }
 
+    /// Updates the monotonic clock sample used for TTL expiry (driven by [`crate::ha::HaDriver`]).
+    pub(crate) fn set_now_ms(&mut self, now_ms: u64) {
+        if !self.clock_initialized {
+            self.clock_initialized = true;
+            self.ttls.shift_deadlines(now_ms);
+        }
+        self.now_ms = self.now_ms.max(now_ms);
+    }
+
     /// Processes everything pending and returns the effects to carry out.
     pub fn advance(&mut self, ckpts: &mut dyn CheckpointStore) -> HaReady {
         if !self.poisoned {
@@ -1780,6 +1843,7 @@ impl Replica {
             }
             self.pump_forwards();
             self.process_waiting();
+            self.maybe_expire_ttls();
             self.resolve_reads();
             self.resolve_forwards();
         }
@@ -1959,8 +2023,9 @@ impl Replica {
         }
         let mut buf = Vec::new();
         if fwd::encode_proposal(p, &mut buf).is_err() || buf.len() > MAX_FORWARD_BYTES {
-            let e = StoreError::Transient("forwarded proposal too large");
-            self.responses.push((id, Response::Proposal(Err(e))));
+            // Deterministic and never sent (definitely not applied): `413`, never `503`.
+            self.responses
+                .push((id, Response::Proposal(Err(TOO_LARGE))));
             return;
         }
         if !fwd_budget_admits(self.fwd_held(), self.fwd_held_bytes, buf.len()) {
@@ -2420,6 +2485,7 @@ impl Replica {
                 self.expedite_orphaned_forwards(leader);
                 if leader != self.node.id() {
                     self.tent = None;
+                    self.expiry_in_flight = None;
                     // Events are drained late: a stale "leader unknown" event (e.g. the boot
                     // campaign of a sole voter, leader before `open` returned) never fails
                     // writes queued to the leader this replica is now.
@@ -2496,6 +2562,7 @@ impl Replica {
                     };
                     match apply_entry(&self.mvcc, &kind, flags) {
                         Ok(Applied::Result(r)) => {
+                            self.ttls.apply_kind(&kind, self.now_ms);
                             if let EntryKind::Compact { compacted_rev } = kind {
                                 self.compacted_rev = self.compacted_rev.max(compacted_rev);
                             }
@@ -2522,6 +2589,12 @@ impl Replica {
                 }
             };
             self.applied = index;
+            if self
+                .expiry_in_flight
+                .is_some_and(|(idx, term)| index >= idx || e.term != term)
+            {
+                self.expiry_in_flight = None;
+            }
             self.node.set_applied(index);
             self.since_snapshot += 1;
             self.stats.applied_entries += 1;
@@ -2685,6 +2758,95 @@ impl Replica {
         self.tent = Some(tent);
     }
 
+    /// Leader-driven, bounded, replicated TTL expiry sweep.
+    ///
+    /// Only the confirmed Raft leader proposes expiry deletions (at most
+    /// [`MAX_TTL_EXPIRE_BATCH`] keys per Raft entry, and at most one expiry
+    /// batch in flight at a time); followers never sweep and only apply the
+    /// replicated delete entries so state machines never diverge.
+    fn maybe_expire_ttls(&mut self) {
+        if !self.leader_ready() {
+            return;
+        }
+        if let Some((idx, term)) = self.expiry_in_flight {
+            if term == self.node.term() && self.applied < idx {
+                return;
+            }
+            self.expiry_in_flight = None;
+        }
+        if !self.ttls.has_due(self.now_ms) {
+            return;
+        }
+        let due = self.ttls.collect_due(self.now_ms, MAX_TTL_EXPIRE_BATCH);
+        if due.is_empty() {
+            return;
+        }
+        let mut tent = self.take_tent();
+        // Expiry batches stay small (<= 256 KiB of keys) whatever the entry limit.
+        let max_bytes = (self.cfg.max_entry_bytes / 2).clamp(1024, 256 << 10);
+        let mut keys = Vec::with_capacity(due.len());
+        let mut approx_bytes = 64usize;
+        for (key, mod_rev) in due {
+            let live = tent
+                .t
+                .get(key.as_ref())
+                .is_some_and(|e| e.mod_rev == mod_rev);
+            if !live {
+                continue;
+            }
+            let cost = key.len().saturating_add(16);
+            if !keys.is_empty() && approx_bytes.saturating_add(cost) > max_bytes {
+                break;
+            }
+            approx_bytes = approx_bytes.saturating_add(cost);
+            keys.push(key);
+        }
+        if keys.is_empty() {
+            self.tent = Some(tent);
+            return;
+        }
+        let Some(rev) = tent.t.next_rev() else {
+            self.tent = Some(tent);
+            return;
+        };
+        let kind = if keys.len() == 1 {
+            let Some(key) = keys.first().cloned() else {
+                self.tent = Some(tent);
+                return;
+            };
+            EntryKind::Delete {
+                key,
+                mod_rev: Revision(rev),
+            }
+        } else {
+            EntryKind::Batch {
+                rev: Revision(rev),
+                ops: keys
+                    .iter()
+                    .map(|k| BatchMutation::Delete { key: k.clone() })
+                    .collect(),
+            }
+        };
+        let (term, index) = self.node.next_entry_pos();
+        let Ok(entry) = HaEntry::store(term, index, kind) else {
+            self.tent = Some(tent);
+            return;
+        };
+        if entry.len() > self.cfg.max_entry_bytes || self.node.append(entry).is_err() {
+            self.tent = Some(tent);
+            return;
+        }
+        tent.t.rev = rev;
+        tent.last_index = index;
+        for k in &keys {
+            tent.key_index.insert(k.clone(), index);
+            tent.t.overlay.insert(k.clone(), None);
+        }
+        tent.by_index.push_back((index, keys));
+        self.expiry_in_flight = Some((index, term));
+        self.tent = Some(tent);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn append_write(
         &mut self,
@@ -2697,12 +2859,11 @@ impl Replica {
         (flags, checks): (TxnReturnFlags, CheckSlots),
     ) {
         let (term, index) = self.node.next_entry_pos();
-        let too_large = StoreError::Transient("entry exceeds the WAL record limit");
         let entry = match HaEntry::store(term, index, kind) {
             Ok(e) if e.len() <= self.cfg.max_entry_bytes => e,
             _ => {
                 self.responses
-                    .push((id, Response::Proposal(Err(too_large))));
+                    .push((id, Response::Proposal(Err(TOO_LARGE))));
                 return;
             }
         };
@@ -2915,6 +3076,7 @@ impl Replica {
             current_rev: KvStore::current_revision(&self.mvcc),
             compacted_rev: self.compacted_rev,
             snapshot: self.mvcc.snapshot(),
+            ttls: self.ttls.snapshot_ttls(),
             level: self.cfg.zstd_level,
             keep,
             gate: Arc::clone(&self.gate),
@@ -3014,6 +3176,7 @@ impl Replica {
             current_rev: KvStore::current_revision(&self.mvcc),
             compacted_rev: self.compacted_rev,
             snapshot: self.mvcc.snapshot(),
+            ttls: self.ttls.snapshot_ttls(),
             level: self.cfg.zstd_level,
             keep: Vec::new(),
             gate: Arc::clone(&self.gate),
@@ -3058,11 +3221,13 @@ impl Replica {
             authoritative_membership: true,
             lineage_id: self.node.lineage_id(),
         };
-        let built = encode_bounded(
+        let snap_ttls = self.ttls.snapshot_ttls();
+        let built = encode_bounded_with_ttls(
             &meta,
             KvStore::current_revision(&self.mvcc),
             self.compacted_rev,
             &self.mvcc.snapshot(),
+            snap_ttls.as_deref(),
             self.cfg.zstd_level,
             self.snapshot_limits(),
         );
@@ -3135,6 +3300,8 @@ impl Replica {
             self.node.reject_snapshot();
             return;
         };
+        let mut restored_ttls = TtlIndex::new();
+        restored_ttls.restore_from_checkpoint(&ck, self.now_ms);
         let Ok(mvcc) = MvccCacher::builder()
             .config(self.cfg.mvcc)
             .restore(ck.meta.current_rev, ck.entries)
@@ -3195,6 +3362,8 @@ impl Replica {
             }
         }
         self.publish_replacement(mvcc);
+        self.ttls = restored_ttls;
+        self.expiry_in_flight = None;
         self.applied = index;
         self.compacted_rev = ck.meta.compacted_rev;
         self.tent = None;

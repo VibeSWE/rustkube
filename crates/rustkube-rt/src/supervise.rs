@@ -363,7 +363,6 @@ pub fn launch_spec(
         env: spec.env.iter().map(OsString::from).collect(),
         volume_root: None,
         volume_root_ident: None,
-        allow_host_paths: Vec::new(),
         mounts: if full {
             spec.mounts
                 .iter()
@@ -377,6 +376,7 @@ pub fn launch_spec(
                     host_path: m.host_path,
                     propagation: m.propagation,
                     devices: m.devices,
+                    source_fd: m.source_fd,
                 })
                 .collect()
         } else {
@@ -1295,6 +1295,7 @@ impl Rt {
         emit!(
             "RK rt launch_rolled_back id={id} reason={why} payload_exited={exited:?} cgroup_leaf={leaf}"
         );
+        self.pending_mount_fds.remove(&id);
         let exit = pleg::classify_exit(
             WaitStatus::Exited(START_FAILED_EXIT),
             ExitVia::Synthesized,
@@ -1433,8 +1434,9 @@ impl Rt {
                 .map_err(|why| api_err(ErrorCode::InvalidArgument, why))?;
         }
         // Re-authorized at every start (also for a spec recovered from the
-        // journal): `Bidirectional` only for an explicitly privileged
-        // container; any propagating mode only on a writable bind outside a
+        // journal): any propagating mode (`HostToContainer` or `Bidirectional`,
+        // across every volume type) requires an explicitly privileged container
+        // holding all caps (`PRIVILEGED_CAPS`) and a writable bind outside a
         // user-namespaced sandbox. The launcher checks it again.
         for m in &spec.mounts {
             crate::launch::check_mount_propagation(
@@ -1494,10 +1496,13 @@ impl Rt {
         // R5 P1-4: the ledger records the (stronger) mode this container is
         // about to RUN under before any launcher exists.
         self.persist_active_isolation(&id)?;
-        // P1-1/P1-4: legacy path-only grants never launch, and every launch
-        // with non-hostPath mounts gets a dup of the retained `--volume-root` pin.
-        let vroot = if spec.mounts.is_empty() || self.cfg.isolation != Isolation::Full {
-            None
+        // P1-1/P1-4: legacy path-only grants never launch; path-based mounts
+        // get a dup of the retained `--volume-root` pin, and `source_fd`
+        // mounts get their kubelet-passed `SCM_RIGHTS` fds (fail closed after
+        // an rt restart when those fds are gone).
+        let (vroot, mount_fds) = if spec.mounts.is_empty() || self.cfg.isolation != Isolation::Full
+        {
+            (None, Vec::new())
         } else {
             if spec
                 .mounts
@@ -1509,18 +1514,51 @@ impl Rt {
                     crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION,
                 ));
             }
-            // B3 at every start (also for a spec recovered from the
-            // journal), against this rt's **current** flags: every source
-            // lies strictly below `--volume-root` or, for a `host_path`
-            // grant, below a daemon `--allow-host-path` prefix. The launcher
-            // re-checks both on what it actually opens.
-            crate::handlers::validate_mount_roots(
-                &spec,
-                self.cfg.volume_root.as_deref(),
-                &self.cfg.allow_host_paths,
-            )
-            .map_err(|(_, why)| api_err(ErrorCode::FailedPrecondition, why))?;
-            if spec.mounts.iter().any(|m| !m.host_path) {
+            let expected_fds = spec.mounts.iter().filter(|m| m.source_fd).count();
+            let live_fds = self
+                .pending_mount_fds
+                .get(&id)
+                .map_or(0, |v| v.iter().filter(|f| f.is_some()).count());
+            if expected_fds > 0 && live_fds != expected_fds {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    "passed mount source fd unavailable (container created before runtime restart): recreate container",
+                ));
+            }
+            // Strict `--volume-root` confinement at every start (also for a
+            // spec recovered from the journal), with NO `host_path` exemption.
+            crate::handlers::validate_mount_roots(&spec, self.cfg.volume_root.as_deref(), live_fds)
+                .map_err(|(_, why)| api_err(ErrorCode::FailedPrecondition, why))?;
+            let mut dups: Vec<(usize, OwnedFd)> = Vec::with_capacity(expected_fds);
+            if expected_fds > 0 {
+                let stored = self.pending_mount_fds.get(&id).ok_or_else(|| {
+                    api_err(
+                        ErrorCode::FailedPrecondition,
+                        "passed mount source fd unavailable: recreate container",
+                    )
+                })?;
+                for (idx, m) in spec.mounts.iter().enumerate() {
+                    if !m.source_fd {
+                        continue;
+                    }
+                    let fd = stored.get(idx).and_then(Option::as_ref).ok_or_else(|| {
+                        api_err(
+                            ErrorCode::FailedPrecondition,
+                            "passed mount source fd missing: recreate container",
+                        )
+                    })?;
+                    crate::launch::validate_passed_mount_fd(fd.as_fd(), m.root_identity)
+                        .map_err(|e| api_err(ErrorCode::FailedPrecondition, e.to_string()))?;
+                    let dup = fd.try_clone().map_err(|e| {
+                        api_err(
+                            ErrorCode::Internal,
+                            format!("dup passed mount source fd: {e}"),
+                        )
+                    })?;
+                    dups.push((idx, dup));
+                }
+            }
+            let vr = if spec.mounts.iter().any(|m| !m.source_fd) {
                 let pin = self.pinned_volume_root()?;
                 let fd = pin.fd().try_clone_to_owned().map_err(|e| {
                     api_err(ErrorCode::Internal, format!("dup --volume-root pin: {e}"))
@@ -1528,7 +1566,8 @@ impl Rt {
                 Some((fd, pin.ident()))
             } else {
                 None
-            }
+            };
+            (vr, dups)
         };
         let leaf = self.leaf_for(&pod, &id);
         if let Some(l) = &leaf {
@@ -1579,14 +1618,11 @@ impl Rt {
         ls.host_pid = pid_mode == PidMode::Node;
         ls.check_pid_mode()
             .map_err(|e| api_err(ErrorCode::FailedPrecondition, e.to_string()))?;
-        // The launcher re-opens every mount source beneath this root (pinned fd,
-        // `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) at every launch, including
-        // launches still pending after an rt restart.
+        // The launcher re-opens every non-`source_fd` mount source beneath
+        // this root (pinned fd, `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) at
+        // every launch, including launches still pending after an rt restart.
         ls.volume_root.clone_from(&self.cfg.volume_root);
         ls.volume_root_ident = vroot.as_ref().map(|(_, ident)| *ident);
-        // The daemon's own `host_path` authorization (never the caller's):
-        // the launcher refuses every `host_path` source outside it.
-        ls.allow_host_paths.clone_from(&self.cfg.allow_host_paths);
         let t0 = Instant::now();
         let (ours, mut child) = match self.spawn_launcher("container", &ls) {
             Ok(x) => x,
@@ -1604,6 +1640,23 @@ impl Rt {
             }
         }
         drop(vroot);
+        for (idx, fd) in &mount_fds {
+            let Ok(aux) = u32::try_from(*idx) else {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "mount_source_index");
+                return Err(api_err(ErrorCode::Internal, "mount index overflow"));
+            };
+            let handoff = Msg {
+                aux,
+                ..Msg::for_id(launch::MOUNT_SOURCE_HANDOFF, id, 0)
+            };
+            if let Err(e) = wire::send(&ours, &handoff, &[fd.as_fd()]) {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "mount_source_handoff");
+                return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
+            }
+        }
+        drop(mount_fds);
         if let Some((tpid, tpidfd)) = &target_pid_handoff {
             let handoff = Msg::for_id(launch::PID_TARGET_HANDOFF, id, *tpid);
             if let Err(e) = wire::send(&ours, &handoff, &[tpidfd.as_fd()]) {
@@ -1664,6 +1717,7 @@ impl Rt {
         if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
             l.anchor_stdin = anchor_stdin;
         }
+        self.pending_mount_fds.remove(&id);
         if let Err(e) = self.append(EventKind::ContainerStarted { id, pid: msg.pid }) {
             // Never committed: the launcher kills the payload; the adopted slot observes
             // that exit (journaled once the journal accepts writes) and drains.
@@ -2417,6 +2471,7 @@ mod tests {
                 host_path: false,
                 propagation: Default::default(),
                 devices: false,
+                source_fd: false,
             },
             crate::api::MountSpec {
                 source_root: "/v/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -2428,6 +2483,7 @@ mod tests {
                 host_path: false,
                 propagation: Default::default(),
                 devices: false,
+                source_fd: false,
             },
         ];
         let mut ls = launch_spec(&with_mounts, id, Isolation::Full, None, None);
@@ -2471,6 +2527,7 @@ mod tests {
                 host_path: false,
                 propagation: Default::default(),
                 devices: false,
+                source_fd: false,
             }],
             ..ContainerSpec::default()
         };

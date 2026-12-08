@@ -44,6 +44,7 @@
 //! whichever checkpoints a later open selects — even after the newest rots — the WAL
 //! still holds every record above them.
 
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::fs;
 use std::fs::File;
@@ -51,6 +52,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
+use bytes::Bytes;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags};
 
 use rk_mvcc_cacher::MAX_KEY_VERSION;
@@ -71,10 +73,16 @@ pub const CHECKPOINT_VERSION_V1: u16 = 1;
 pub const CHECKPOINT_VERSION_V2: u16 = 2;
 /// Current checkpoint format version written by [`encode_checkpoint`].
 pub const CHECKPOINT_VERSION: u16 = CHECKPOINT_VERSION_V2;
+/// Checkpoint header flag bit: a trailing TTL table
+/// (`ttl_count u64 | ttl_count × (entry_index u64, ttl_secs u32)`) follows the
+/// entry table before the CRC32C (`CHECKPOINT_VERSION_V2` only).
+pub const CHECKPOINT_FLAG_TTLS: u16 = 1;
 /// Fixed header length.
 pub const CHECKPOINT_HEADER_LEN: usize = 48;
 /// Smallest encoded entry (two empty byte fields + three `u64`s).
 const MIN_ENTRY_LEN: usize = 4 + 4 + 24;
+/// Encoded length of one TTL record (`entry_index u64` + `ttl_secs u32`).
+const TTL_RECORD_LEN: usize = 8 + 4;
 /// Default bound on one checkpoint file ([`crate::RaftConfig::max_checkpoint_bytes`]).
 pub const DEFAULT_MAX_CHECKPOINT_BYTES: u64 = 8 << 30;
 
@@ -98,6 +106,38 @@ pub struct Checkpoint {
     pub meta: CheckpointMeta,
     /// Live keyspace in ascending key order.
     pub entries: Vec<KvEntry>,
+    /// Optional per-entry TTL table `(entry_index, ttl_secs)` in strictly
+    /// ascending `entry_index` order (thin-pointer boxed so `Checkpoint` stays
+    /// `<= 64 B` with zero heap allocation when no entries carry a TTL).
+    #[allow(clippy::box_collection)]
+    ttls: Option<Box<Vec<(u64, u32)>>>,
+}
+
+impl Checkpoint {
+    /// Per-entry TTL metadata `(entry_index, ttl_secs)` in strictly ascending
+    /// `entry_index` order (empty when no entries carried a TTL).
+    #[must_use]
+    pub fn ttls(&self) -> &[(u64, u32)] {
+        self.ttls.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    /// `true` when this checkpoint carried [`CHECKPOINT_FLAG_TTLS`].
+    #[must_use]
+    pub fn has_ttl_table(&self) -> bool {
+        self.ttls.is_some()
+    }
+}
+
+/// Validates checkpoint header `flags` for `version`, returning whether
+/// [`CHECKPOINT_FLAG_TTLS`] is set (`Err(CodecError::BadFlags(flags))` on any
+/// unknown flag bit so rollbacks and future flags fail closed with
+/// [`ErrorKind::UnsupportedFormat`]).
+fn parse_checkpoint_flags(version: u16, flags: u16) -> core::result::Result<bool, CodecError> {
+    match flags {
+        0 => Ok(false),
+        CHECKPOINT_FLAG_TTLS if version == CHECKPOINT_VERSION_V2 => Ok(true),
+        _ => Err(CodecError::BadFlags(flags)),
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<CheckpointMeta>() <= 32);
@@ -140,9 +180,24 @@ pub fn encode_checkpoint(
     entries: &mut dyn Iterator<Item = &KvEntry>,
     out: &mut Vec<u8>,
 ) -> core::result::Result<(), CodecError> {
+    encode_checkpoint_with_ttls(meta, entries, None, out)
+}
+
+/// Appends the encoded checkpoint of `entries` (ascending key order) plus
+/// optional per-key TTL metadata (`ttls: key -> ttl_secs`) to `out`.
+///
+/// When no emitted entry carries a nonzero TTL, header `flags` stays `0` and
+/// the output is byte-for-byte identical to [`encode_checkpoint`].
+pub(crate) fn encode_checkpoint_with_ttls(
+    meta: &CheckpointMeta,
+    entries: &mut dyn Iterator<Item = &KvEntry>,
+    ttls: Option<&BTreeMap<Bytes, u32>>,
+    out: &mut Vec<u8>,
+) -> core::result::Result<(), CodecError> {
     let start = out.len();
     out.extend_from_slice(&CHECKPOINT_MAGIC);
     out.extend_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
+    let flags_at = out.len();
     out.extend_from_slice(&0u16.to_le_bytes());
     put_u64(out, meta.term);
     put_u64(out, meta.applied_index);
@@ -151,6 +206,7 @@ pub fn encode_checkpoint(
     let count_at = out.len();
     put_u64(out, 0);
     let mut count: u64 = 0;
+    let mut ttl_records: Vec<(u64, u32)> = Vec::new();
     for e in entries {
         if let Err(err) = put_bytes(out, &e.key).and_then(|()| put_bytes(out, &e.value)) {
             out.truncate(start);
@@ -159,10 +215,23 @@ pub fn encode_checkpoint(
         put_u64(out, e.create_rev.get());
         put_u64(out, e.mod_rev.get());
         put_u64(out, e.version);
+        if let Some(ttl) = ttls.and_then(|m| m.get(&e.key).copied()).filter(|&t| t > 0) {
+            ttl_records.push((count, ttl));
+        }
         count = count.saturating_add(1);
     }
     if let Some(slot) = out.get_mut(count_at..count_at + 8) {
         slot.copy_from_slice(&count.to_le_bytes());
+    }
+    if !ttl_records.is_empty() {
+        if let Some(slot) = out.get_mut(flags_at..flags_at + 2) {
+            slot.copy_from_slice(&CHECKPOINT_FLAG_TTLS.to_le_bytes());
+        }
+        put_u64(out, u64::try_from(ttl_records.len()).unwrap_or(u64::MAX));
+        for &(entry_idx, ttl_secs) in &ttl_records {
+            put_u64(out, entry_idx);
+            out.extend_from_slice(&ttl_secs.to_le_bytes());
+        }
     }
     let crc = crc32c(out.get(start..).unwrap_or_default());
     out.extend_from_slice(&crc.to_le_bytes());
@@ -170,7 +239,7 @@ pub fn encode_checkpoint(
 }
 
 /// Decodes and fully verifies a checkpoint (CRC, header, ascending keys, revision
-/// sanity, exact entry count, no trailing bytes). Never panics.
+/// sanity, exact entry count, optional TTL table, no trailing bytes). Never panics.
 pub fn decode_checkpoint(buf: &[u8]) -> core::result::Result<Checkpoint, CodecError> {
     let mut r = Reader::checked(buf)?;
     if r.take(4)? != CHECKPOINT_MAGIC {
@@ -181,9 +250,7 @@ pub fn decode_checkpoint(buf: &[u8]) -> core::result::Result<Checkpoint, CodecEr
         return Err(CodecError::BadVersion(version));
     }
     let flags = r.u16()?;
-    if flags != 0 {
-        return Err(CodecError::BadFlags(flags));
-    }
+    let has_ttls = parse_checkpoint_flags(version, flags)?;
     let term = r.u64()?;
     let applied_index = r.u64()?;
     let current_rev = Revision(r.u64()?);
@@ -231,8 +298,38 @@ pub fn decode_checkpoint(buf: &[u8]) -> core::result::Result<Checkpoint, CodecEr
         }
         entries.push(e);
     }
+    let ttls = if has_ttls {
+        let ttl_count = usize::try_from(r.u64()?)
+            .ok()
+            .ok_or(CodecError::Truncated)?;
+        if ttl_count == 0 || ttl_count > entries.len() {
+            return Err(CodecError::Invalid("checkpoint ttl count"));
+        }
+        let mut parsed = Vec::with_capacity(ttl_count.min(r.remaining() / TTL_RECORD_LEN));
+        for _ in 0..ttl_count {
+            let idx = r.u64()?;
+            let ttl_secs = r.u32()?;
+            let idx_valid = usize::try_from(idx).is_ok_and(|i| i < entries.len());
+            if !idx_valid || ttl_secs == 0 {
+                return Err(CodecError::Invalid("checkpoint ttl entry"));
+            }
+            if parsed.last().is_some_and(|&(prev, _)| prev >= idx) {
+                return Err(CodecError::Invalid(
+                    "checkpoint ttl indices not strictly ascending",
+                ));
+            }
+            parsed.push((idx, ttl_secs));
+        }
+        Some(Box::new(parsed))
+    } else {
+        None
+    };
     r.finish()?;
-    Ok(Checkpoint { meta, entries })
+    Ok(Checkpoint {
+        meta,
+        entries,
+        ttls,
+    })
 }
 
 /// Where checkpoints live. Implementations must make [`Self::publish`] **atomic and
@@ -739,9 +836,7 @@ pub(crate) fn check_checkpoint_format(buf: &[u8]) -> core::result::Result<(), Co
         return Err(CodecError::BadVersion(version));
     }
     let flags = r.u16()?;
-    if flags != 0 {
-        return Err(CodecError::BadFlags(flags));
-    }
+    let _has_ttls = parse_checkpoint_flags(version, flags)?;
     Ok(())
 }
 
@@ -892,7 +987,6 @@ pub fn read_checkpoint(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use bytes::Bytes;
     use proptest::prelude::*;
 
     use super::*;
@@ -1352,5 +1446,64 @@ mod tests {
         let e = load_latest(&mut failing, 1, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
         assert_eq!(failing.inner.list().unwrap(), vec![5, 20]);
+    }
+
+    #[test]
+    fn checkpoint_ttls_roundtrip_and_empty_map_stays_flag_zero() {
+        let m = CheckpointMeta {
+            term: 1,
+            applied_index: 5,
+            current_rev: Revision(INITIAL_REVISION + 2),
+            compacted_rev: crate::NEVER_COMPACTED,
+        };
+        let entries = vec![
+            KvEntry {
+                key: Bytes::from_static(b"/a"),
+                value: Bytes::from_static(b"1"),
+                create_rev: Revision(INITIAL_REVISION + 1),
+                mod_rev: Revision(INITIAL_REVISION + 1),
+                version: 1,
+            },
+            KvEntry {
+                key: Bytes::from_static(b"/b"),
+                value: Bytes::from_static(b"2"),
+                create_rev: Revision(INITIAL_REVISION + 2),
+                mod_rev: Revision(INITIAL_REVISION + 2),
+                version: 1,
+            },
+        ];
+
+        // Empty TTL map produces byte-identical flags=0 output.
+        let plain = encode(&m, &entries);
+        let mut with_empty = Vec::new();
+        let empty = BTreeMap::new();
+        encode_checkpoint_with_ttls(&m, &mut entries.iter(), Some(&empty), &mut with_empty)
+            .unwrap();
+        assert_eq!(plain, with_empty);
+        assert_eq!(u16::from_le_bytes([plain[6], plain[7]]), 0);
+
+        // Non-empty TTL map sets CHECKPOINT_FLAG_TTLS and round-trips.
+        let mut map = BTreeMap::new();
+        map.insert(Bytes::from_static(b"/b"), 60u32);
+        let mut raw = Vec::new();
+        encode_checkpoint_with_ttls(&m, &mut entries.iter(), Some(&map), &mut raw).unwrap();
+        assert_eq!(u16::from_le_bytes([raw[6], raw[7]]), CHECKPOINT_FLAG_TTLS);
+        let decoded = decode_checkpoint(&raw).unwrap();
+        assert_eq!(decoded.entries, entries);
+        assert_eq!(decoded.ttls(), &[(1u64, 60u32)]);
+        assert!(decoded.has_ttl_table());
+        // Older TTL-bearing checkpoint outside retention also passes format scan.
+        check_checkpoint_format(&raw).unwrap();
+        // Unknown flag bit 0x0002 fails closed with BadFlags (UnsupportedFormat).
+        let mut bad = raw.clone();
+        bad[6..8].copy_from_slice(&0x0002u16.to_le_bytes());
+        let body = bad.len() - 4;
+        let crc = crc32c(&bad[..body]);
+        bad[body..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(decode_checkpoint(&bad), Err(CodecError::BadFlags(0x0002)));
+        assert_eq!(
+            check_checkpoint_format(&bad),
+            Err(CodecError::BadFlags(0x0002))
+        );
     }
 }

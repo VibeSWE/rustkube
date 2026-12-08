@@ -776,3 +776,113 @@ fn bogus_forward_answers_never_re_route_a_write() {
     assert!(!c.history.contains_value(b"bogus"));
     assert_clean(&mut c);
 }
+
+// ------------------------------------------------------------------------------------
+// Large objects: the etcd / Kubernetes 1.5 MiB object limit end to end
+// ------------------------------------------------------------------------------------
+
+/// Automatic entry limit (`max_entry_bytes = 0`) over a production-like WAL (4 MiB
+/// segments), forwarding on, and frequent snapshots so restarts recover large values from
+/// a snapshot as well as from the WAL.
+fn big_objects(c: &mut HaConfig) {
+    c.forward_writes = true;
+    c.max_entry_bytes = 0;
+    c.checkpoint_every_entries = 3;
+}
+
+fn big_cluster(seed: u64) -> Cluster {
+    let mut spec = ClusterSpec::new(&[1, 2, 3], seed);
+    spec.disk = ((4 << 20) + 4096, 6);
+    spec.tune = big_objects;
+    Cluster::new(&spec)
+}
+
+fn blob(len: usize, salt: u8) -> Bytes {
+    let v: Vec<u8> = (0..len).map(|i| (i % 251) as u8 ^ salt).collect();
+    Bytes::from(v)
+}
+
+fn put_bytes(key: &str, value: Bytes) -> Request {
+    Request::Propose(Proposal::Txn(TxnRequest::put(key.to_owned(), value)))
+}
+
+#[test]
+fn objects_up_to_1_5_mib_commit_forward_and_survive_restart_and_larger_are_413() {
+    let mut c = big_cluster(0xB1_6B);
+    let leader = c.wait_leader(2_000);
+    let f = follower_of(&c, leader);
+    let mut next: ReqId = 0;
+    for id in c.alive() {
+        let cfg = c.replica(id).unwrap().config();
+        assert_eq!(
+            cfg.max_entry_bytes,
+            rk_raft_store::ha::replica::DEFAULT_MAX_ENTRY_BYTES,
+            "auto entry limit on a 4 MiB-segment WAL"
+        );
+    }
+
+    // 1 MiB on the leader, a 1.5 MiB (etcd limit) object forwarded by a follower.
+    let one = blob(1 << 20, 1);
+    let max = blob(rk_store_api::MAX_OBJECT_BYTES - 40, 2);
+    let writes = [
+        (leader, "/registry/secrets/default/big-1m", one),
+        (f, "/registry/secrets/default/big-1500k", max),
+    ];
+    for (node, key, value) in &writes {
+        let req = put_bytes(key, value.clone());
+        let resp = call(&mut c, *node, req, &mut next, 5_000);
+        assert!(
+            resp.as_ref().and_then(committed_rev).is_some(),
+            "{key}: {resp:?}\n{}",
+            c.describe()
+        );
+        assert!(
+            has_value(&c, *node, key, value),
+            "{key}: visible when answered"
+        );
+    }
+
+    // Over the entry limit: 413 on the leader and through the forward, never applied.
+    let huge = blob(rk_raft_store::ha::replica::DEFAULT_MAX_ENTRY_BYTES + 1, 3);
+    for node in [leader, f] {
+        let req = put_bytes("/registry/secrets/default/huge", huge.clone());
+        let resp = call(&mut c, node, req, &mut next, 5_000);
+        match resp {
+            Some(Response::Proposal(Err(StoreError::EntityTooLarge))) => {}
+            other => panic!("node {node}: expected 413 EntityTooLarge, got {other:?}"),
+        }
+    }
+    c.flush_history();
+    assert!(
+        !c.history.contains_value(&huge),
+        "an oversized write is never applied"
+    );
+
+    // A few small writes push every replica past a snapshot holding the large values.
+    for i in 0..6 {
+        let req = put(&format!("/registry/fill/{i}"), "x");
+        let resp = call(&mut c, f, req, &mut next, 5_000);
+        assert!(resp.as_ref().and_then(committed_rev).is_some(), "{resp:?}");
+    }
+    assert!(c.run_until(5_000, Cluster::converged), "{}", c.describe());
+
+    // Power-cut every voter and restart: WAL replay + snapshot restore keep both objects.
+    for id in [1, 2, 3] {
+        c.crash(id);
+    }
+    for id in [1, 2, 3] {
+        c.start(id);
+    }
+    let leader = c.wait_leader(5_000);
+    let f = follower_of(&c, leader);
+    let req = put("/registry/after/restart", "y");
+    let resp = call(&mut c, f, req, &mut next, 5_000);
+    assert!(resp.as_ref().and_then(committed_rev).is_some(), "{resp:?}");
+    assert!(c.run_until(5_000, Cluster::converged), "{}", c.describe());
+    for id in [1, 2, 3] {
+        for (_, key, value) in &writes {
+            assert!(has_value(&c, id, key, value), "replica {id} lost {key}");
+        }
+    }
+    assert_clean(&mut c);
+}

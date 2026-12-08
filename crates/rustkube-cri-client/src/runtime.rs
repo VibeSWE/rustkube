@@ -1987,6 +1987,44 @@ impl CriPodRuntime {
         owner.remove_staging_child(pod_uid)
     }
 
+    /// Detaches every host-visible staging directory owned by this CRI backend
+    /// (`<staging_root>/<owner_key>/*`) using filesystem inspection only —
+    /// never contacts the CRI gRPC endpoint.
+    fn unstage_all_owned(staging_root: &Path, owner_key: &str) -> Result<()> {
+        let Some(root) = PrivateDir::open_root(staging_root, false)? else {
+            return Ok(());
+        };
+        let Some(owner) = root.child(owner_key, false)? else {
+            return Ok(());
+        };
+        let mut first_err = None;
+        for entry in owner.entries()? {
+            let Ok(pod_uid) = entry.to_str() else {
+                continue;
+            };
+            if !is_component(pod_uid) {
+                continue;
+            }
+            let res = (|| -> Result<()> {
+                if let Some(pod) = owner.child(pod_uid, false)? {
+                    for name in pod.entries()? {
+                        let Ok(name) = name.to_str() else {
+                            continue;
+                        };
+                        if pod.child(name, false).is_ok() {
+                            pod.remove_staging_child(name)?;
+                        }
+                    }
+                }
+                owner.remove_staging_child(pod_uid)
+            })();
+            if let Err(e) = res {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
     /// [`Self::unstage`] of container `id` of `pod_uid`; a failure keeps it
     /// pending so a retried removal of the container still detaches it.
     fn unstage_tracked(&self, pod_uid: &str, id: &str) -> Result<()> {
@@ -2613,6 +2651,22 @@ impl PodRuntime for CriPodRuntime {
         pod_uid: &str,
     ) -> impl core::future::Future<Output = Result<()>> + Send {
         Box::pin(self.remove_sandbox_impl(pod_uid))
+    }
+
+    fn unstage_all_staging_mounts(&self) -> impl core::future::Future<Output = Result<()>> + Send {
+        let staging_root = self.cfg.staging_root.clone();
+        let owner_key = self.owner_key.clone();
+        Box::pin(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                Self::unstage_all_owned(&staging_root, &owner_key)
+            })
+            .await
+            .map_err(|e| kerr(ErrorKind::Volume, format!("cri unstage all: {e}")))?;
+            if res.is_ok() {
+                lock(&self.unstage_pending).clear();
+            }
+            res
+        })
     }
 
     fn list_sandboxes(

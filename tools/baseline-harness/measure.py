@@ -3124,10 +3124,10 @@ def evaluate_budgets(report: Dict[str, Any], allow_skips: bool = False) -> Dict[
     ebpf = s.get("ebpf_networking") or {}
     cpu = s.get("cpu_and_scheduling") or {}
 
-    # Scale ADR-019 ceilings cleanly: 96 MiB for 3 nodes (32 MiB/node avg)
+    # Scale ADR-019 ceilings cleanly: 384 MiB for 3 nodes (128 MiB/node avg; user decision 2026-12-08)
     # ADR-019 targets: ~76 MiB core (29.0 leader + 2 * 23.5 followers) / ~80.5 MiB with rk-dns
     # (30.5 leader + 2 * 25.0 followers).
-    plumbing_hard_mib = 32.0 * node_count
+    plumbing_hard_mib = 128.0 * node_count
     if node_count >= 3 or node_role == "cluster":
         plumbing_core_target_mib = 76.0 * (node_count / 3.0)
         plumbing_with_rk_dns_target_mib = 80.5 * (node_count / 3.0)

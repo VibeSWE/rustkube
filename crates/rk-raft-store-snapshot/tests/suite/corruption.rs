@@ -305,11 +305,28 @@ fn ttl_records_verify_but_restore_refuses_them() {
     let root = test_dir("ttl");
     let (head, es) = synthetic(2);
     let valid = archive_of(head, &es);
-    let forged = forge(&valid, &[(&es[0], Some(30)), (&es[1], None)]);
-    assert!(verify(&forged).is_ok(), "TTL is part of the format");
-    let snap = root.join("ttl.rksnap");
-    fs::write(&snap, forged).unwrap();
+
+    // Positive TTL records verify and restore into a CHECKPOINT_FLAG_TTLS checkpoint.
+    let positive = forge(&valid, &[(&es[0], Some(30)), (&es[1], None)]);
+    assert!(verify(&positive).is_ok(), "TTL is part of the format");
+    let pos_snap = root.join("ttl-pos.rksnap");
+    fs::write(&pos_snap, positive).unwrap();
     let voters = parse_initial_cluster("n1=http://h:1").unwrap();
+    let pos_dir = root.join("restored-pos");
+    restore(
+        &pos_snap,
+        &voters,
+        &target("n1", &pos_dir),
+        &RestoreOptions::default(),
+    )
+    .unwrap();
+    assert!(pos_dir.exists());
+
+    // Zero TTL (flag=1, ttl=0) is still refused as Unsupported without touching target.
+    let zero = forge(&valid, &[(&es[0], Some(0)), (&es[1], None)]);
+    assert!(verify(&zero).is_ok(), "TTL field is part of the format");
+    let snap = root.join("ttl-zero.rksnap");
+    fs::write(&snap, zero).unwrap();
     let fresh = root.join("fresh");
     let e = restore(
         &snap,
@@ -326,17 +343,21 @@ fn ttl_records_verify_but_restore_refuses_them() {
 fn save_refuses_symlinked_or_existing_outputs() {
     let root = test_dir("save-refuse");
     let snap = MvccCacher::new().snapshot();
+    let cap = rk_raft_store::StoreCapture {
+        snapshot: snap,
+        compacted_rev: Revision(0),
+        ttls: None,
+    };
     let ok = root.join("ok.rksnap");
-    save_mvcc_snapshot(&snap, Revision(0), &ok, &SaveOptions::default()).unwrap();
-    let e = save_mvcc_snapshot(&snap, Revision(0), &ok, &SaveOptions::default()).unwrap_err();
+    save_mvcc_snapshot(&cap, &ok, &SaveOptions::default()).unwrap();
+    let e = save_mvcc_snapshot(&cap, &ok, &SaveOptions::default()).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Refused);
     let victim = root.join("victim");
     fs::write(&victim, b"do not clobber").unwrap();
     let link = root.join("link.rksnap");
     std::os::unix::fs::symlink(&victim, &link).unwrap();
     let e = save_mvcc_snapshot(
-        &snap,
-        Revision(0),
+        &cap,
         &link,
         &SaveOptions {
             overwrite: true,
