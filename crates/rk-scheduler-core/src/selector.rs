@@ -410,10 +410,29 @@ impl AffinityTerm {
         ns_labels: Option<&Labels>,
         interner: &Interner,
     ) -> bool {
+        self.matches_with(pod_ns, pod_labels, || ns_labels, interner)
+    }
+
+    /// [`Self::matches`] resolving the target namespace's labels lazily:
+    /// `ns_labels` runs only when `pod_ns` is not listed and the term has a
+    /// namespace selector (`Nothing` matches no label set, known or not), so
+    /// the common own-namespace term never probes the namespace index.
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches_with<'l>(
+        &self,
+        pod_ns: Sym,
+        pod_labels: &Labels,
+        ns_labels: impl FnOnce() -> Option<&'l Labels>,
+        interner: &Interner,
+    ) -> bool {
         let ns_ok = self.namespaces.binary_search(&pod_ns).is_ok()
-            || match ns_labels {
-                Some(l) => self.ns_selector.matches(l, interner),
-                None => self.ns_selector.is_empty(),
+            || match &self.ns_selector {
+                LabelSelector::Nothing => false,
+                sel => match ns_labels() {
+                    Some(l) => sel.matches(l, interner),
+                    None => sel.is_empty(),
+                },
             };
         ns_ok && self.selector.matches(pod_labels, interner)
     }

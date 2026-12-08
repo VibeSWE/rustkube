@@ -512,7 +512,7 @@ mod perf_probe {
     use crate::input::{LabelSelectorInput, NodeInput, PodAffinityTermInput, PodInput};
     use crate::intern::{Interner, Sym};
     use crate::plugins::{ScorePlugin, coalesce, ipa_score};
-    use crate::selector::Labels;
+    use crate::selector::{AffinityTerm, LabelSelector, Labels};
     use crate::snapshot::ClusterSnapshot;
     use crate::work;
 
@@ -773,5 +773,91 @@ mod perf_probe {
                 "{ipa:?} on {labels:?}"
             );
         }
+    }
+
+    /// Pre-change eager `AffinityTerm::matches`.
+    fn reference_term_matches(
+        t: &AffinityTerm,
+        pod_ns: Sym,
+        pod_labels: &Labels,
+        ns_labels: Option<&Labels>,
+        interner: &Interner,
+    ) -> bool {
+        let ns_ok = t.namespaces.binary_search(&pod_ns).is_ok()
+            || match ns_labels {
+                Some(l) => t.ns_selector.matches(l, interner),
+                None => t.ns_selector.is_empty(),
+            };
+        ns_ok && t.selector.matches(pod_labels, interner)
+    }
+
+    /// Exhaustive old-vs-new equivalence of (lazy) affinity term matching
+    /// over namespace lists, namespace selectors (`Nothing`, `Everything`,
+    /// `matchLabels`, `NotIn`), pod selectors, pod namespaces / labels and
+    /// known / unknown namespace labels.
+    #[test]
+    fn lazy_term_matching_equals_eager_reference() {
+        let mut i = Interner::new();
+        let ns_syms = [i.intern("a"), i.intern("b"), i.intern("c")];
+        let pair = |k: &str, v: &str| vec![(k.to_owned(), v.to_owned())];
+        let ns_label_sets = [
+            Labels::compile(&mut i, &pair("env", "prod")),
+            Labels::compile(&mut i, &pair("env", "dev")),
+            Labels::default(),
+        ];
+        let pod_label_sets = [
+            Labels::compile(&mut i, &pair("app", "web")),
+            Labels::compile(&mut i, &pair("app", "db")),
+            Labels::default(),
+        ];
+        let mut selectors = |pairs: [(&str, &str); 1], expr: (&str, &str, &str)| {
+            vec![
+                LabelSelector::Nothing,
+                LabelSelector::compile(&mut i, Some(&LabelSelectorInput::default())),
+                LabelSelector::compile(&mut i, Some(&LabelSelectorInput::labels(&pairs))),
+                LabelSelector::compile(
+                    &mut i,
+                    Some(&LabelSelectorInput::default().with_expr(expr.0, expr.1, &[expr.2])),
+                ),
+            ]
+        };
+        let ns_selectors = selectors([("env", "prod")], ("env", "NotIn", "dev"));
+        let pod_selectors = selectors([("app", "web")], ("app", "In", "db"));
+        let mut checked = 0usize;
+        for mask in 0u8..8 {
+            let mut namespaces: Vec<Sym> = ns_syms
+                .iter()
+                .enumerate()
+                .filter(|&(bit, _)| mask & (1 << bit) != 0)
+                .map(|(_, &s)| s)
+                .collect();
+            namespaces.sort_unstable();
+            for ns_sel in &ns_selectors {
+                for sel in &pod_selectors {
+                    let t = AffinityTerm {
+                        selector: sel.clone(),
+                        namespaces: namespaces.clone().into_boxed_slice(),
+                        ns_selector: ns_sel.clone(),
+                        topology_key: Sym::LABEL_HOSTNAME,
+                    };
+                    for &pod_ns in &ns_syms {
+                        for pod_labels in &pod_label_sets {
+                            let known = ns_label_sets.iter().map(Some);
+                            for ns_labels in known.chain([None]) {
+                                let want =
+                                    reference_term_matches(&t, pod_ns, pod_labels, ns_labels, &i);
+                                assert_eq!(t.matches(pod_ns, pod_labels, ns_labels, &i), want);
+                                assert_eq!(
+                                    t.matches_with(pod_ns, pod_labels, || ns_labels, &i),
+                                    want
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 8 * 4 * 4 * 3 * 3 * 4);
     }
 }

@@ -126,12 +126,14 @@ impl<'a> Cycle<'a> {
         !(c.honor_node_taints && self.pod.untolerated_filter_taint(node).is_some())
     }
 
-    /// Incoming-pod term vs existing pod (namespaces merged from the lister).
+    /// Incoming-pod term vs existing pod (namespaces merged from the lister;
+    /// the existing pod's namespace labels are looked up only when needed).
     fn incoming_term_matches(&self, t: &AffinityTerm, p: &PodInfo) -> bool {
-        t.matches(
+        let snap: &'a ClusterSnapshot = self.snap;
+        t.matches_with(
             p.namespace,
             &p.labels,
-            self.snap.namespace_labels(p.namespace),
+            || snap.namespace_labels(p.namespace),
             self.interner,
         )
     }
