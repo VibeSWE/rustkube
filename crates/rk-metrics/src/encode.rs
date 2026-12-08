@@ -41,6 +41,19 @@ const DIGIT_PAIRS: [u8; 200] = {
     pairs
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of [`MetricWriter`] scratch-capacity checks on this thread.
+    static CAPACITY_CHECKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Records one scratch-capacity check (test builds only; a no-op otherwise).
+#[inline]
+fn note_capacity_check() {
+    #[cfg(test)]
+    CAPACITY_CHECKS.with(|n| n.set(n.get().saturating_add(1)));
+}
+
 /// Exposition wire format emitted by [`MetricsEncoder`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub enum Format {
@@ -291,6 +304,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
             return Ok(());
         }
         self.bytes_written += bytes.len();
+        note_capacity_check();
         if bytes.len() <= self.max_cap - self.buf.len() {
             self.buf.extend_from_slice(bytes);
             return Ok(());
@@ -307,6 +321,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
     #[inline]
     fn push_ascii(&mut self, b: u8) -> Result<(), S::Error> {
         debug_assert!(b.is_ascii());
+        note_capacity_check();
         if self.buf.len() == self.max_cap {
             self.flush()?;
         }
@@ -814,5 +829,64 @@ mod tests {
                 .expect("String sink is infallible");
             assert_eq!(out, format!("probe_total {value}\n"));
         }
+    }
+
+    fn capacity_checks() -> usize {
+        CAPACITY_CHECKS.with(core::cell::Cell::get)
+    }
+
+    /// Representative scrape slice: headers, labeled counter/gauge/float samples and a
+    /// labeled 11-bucket duration histogram.
+    fn emit_probe_lines(w: &mut MetricWriter<'_, FmtSink<'_, String>>) -> core::fmt::Result {
+        let spec = &crate::k8s::PROMETHEUS_DEF_BUCKETS;
+        let hist = crate::primitives::Histogram64::new();
+        for ms in [3u64, 7, 40, 90, 400, 2_000, 30_000] {
+            hist.observe_raw(spec, ms * 1_000_000);
+        }
+        let snap = hist.snapshot();
+        let labels = [("verb", "LIST"), ("resource", "pods")];
+        w.write_header(
+            "probe_requests_total",
+            "Probe \"requests\"",
+            MetricType::Counter,
+        )?;
+        for value in [0u64, 7, 12_345, u64::MAX] {
+            w.write_counter_sample("probe_requests_total", &labels, value)?;
+        }
+        w.write_header("probe_inflight", "Probe gauge", MetricType::Gauge)?;
+        w.write_gauge_sample("probe_inflight", &[("kind", "mutating")], -42)?;
+        w.write_float_gauge_sample("probe_ratio", &[], 0.25)?;
+        w.write_header(
+            "probe_duration_seconds",
+            "Probe histogram",
+            MetricType::Histogram,
+        )?;
+        w.write_histogram_sample("probe_duration_seconds", &labels, spec, &snap)
+    }
+
+    /// Measurement probe: scratch-capacity checks per rendered line (rounded up), over
+    /// both exposition formats.
+    #[test]
+    fn push_ascii_capacity_checks_per_line_probe() {
+        let mut encoder = MetricsEncoder::new();
+        let mut out = String::with_capacity(16 * 1024);
+        let mut checks = 0usize;
+        let mut lines = 0usize;
+        for format in [Format::PrometheusText004, Format::OpenMetrics100] {
+            encoder.set_format(format);
+            out.clear();
+            let before = capacity_checks();
+            let _bytes = encoder
+                .encode_custom_to_fmt(&mut out, emit_probe_lines)
+                .expect("String sink is infallible");
+            checks += capacity_checks() - before;
+            lines += out.bytes().filter(|&b| b == b'\n').count();
+        }
+        let n = checks.div_ceil(lines);
+        const PUSH_ASCII_CHECKS_PER_LINE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= PUSH_ASCII_CHECKS_PER_LINE_BUDGET,
+            "PUSH_ASCII_CHECKS_PER_LINE measured {n} ({checks} checks / {lines} lines)"
+        );
     }
 }

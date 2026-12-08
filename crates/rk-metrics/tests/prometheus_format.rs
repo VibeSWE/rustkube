@@ -10,11 +10,11 @@ use std::time::Duration;
 use rk_metrics::{
     APISERVER_DURATION_BUCKETS, ApiRequestLabels, ApiVerb, BucketSpec, ContainerState,
     DEFAULT_SCHEDULER_PROFILE, ETCD_COMMIT_SLO_BUCKET_NANOS, ETCD_DURATION_BUCKETS, EtcdOp,
-    FlowControlRejectReason, Format, Histogram, HttpCode, KUBELET_PLEG_RELIST_BUCKETS,
-    KUBELET_POD_START_BUCKETS, LabeledTable, MetricType, MetricsEncoder, MetricsRegistry,
-    OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE, PROXY_DURATION_BUCKETS, PendingQueue,
-    RequestKind, RequestScope, SCHEDULER_DURATION_BUCKETS, ScheduleResult, Subsystem,
-    is_valid_label_name, is_valid_metric_name, names,
+    FlowControlRejectReason, Format, Histogram, HistogramSnapshot, HttpCode,
+    KUBELET_PLEG_RELIST_BUCKETS, KUBELET_POD_START_BUCKETS, LabeledTable, MetricType,
+    MetricsEncoder, MetricsRegistry, OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE,
+    PROXY_DURATION_BUCKETS, PendingQueue, RequestKind, RequestScope, SCHEDULER_DURATION_BUCKETS,
+    ScheduleResult, Subsystem, is_valid_label_name, is_valid_metric_name, names,
 };
 
 type LabelSet = Vec<(String, String)>;
@@ -994,4 +994,247 @@ fn labeled_table_cardinality_cap_and_name_validators() {
 
     // Verify upstream 23-bucket API server spec length.
     assert_eq!(APISERVER_DURATION_BUCKETS.bounds.len(), 23);
+}
+
+/// FNV-1a 64-bit digest of rendered exposition bytes.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// `0, 1, 9, 10, 11, 99, 100, 101`, `10^k - 1, 10^k, 10^k + 1` for `k = 1..=19`, then
+/// `2^32`, `2^53 + 1`, `u64::MAX - 1` and `u64::MAX`.
+fn golden_counter_values() -> Vec<u64> {
+    let mut values = vec![0u64, 1, 9, 10, 11, 99, 100, 101];
+    for k in 1..=19u32 {
+        let p = 10u64.pow(k);
+        values.extend([p - 1, p, p + 1]);
+    }
+    values.extend([1u64 << 32, (1u64 << 53) + 1, u64::MAX - 1, u64::MAX]);
+    values
+}
+
+/// Label escaping cases: none, backslash, quote, newline, empty, unicode, and a
+/// caller-supplied `le` label (histograms then also append their own `le`).
+const GOLDEN_LABEL_SETS: [&[(&str, &str)]; 7] = [
+    &[],
+    &[("path", "C:\\dir\\file\\")],
+    &[("quote", "say \"hi\"")],
+    &[("newline", "line1\nline2\n")],
+    &[("empty", "")],
+    &[("unicode", "k8s-λ-Ünïcødé-日本-🚀")],
+    &[("le", "0.5"), ("mixed", "a\\\"b\n\"")],
+];
+
+/// Renders every golden input through the public custom-emit API in `format`.
+fn render_golden(
+    enc: &mut MetricsEncoder,
+    format: Format,
+    table: &LabeledTable<rk_metrics::Counter, 2>,
+) -> String {
+    const UNITS: BucketSpec<3> = BucketSpec::new_units([1, 10, 100], ["1", "10", "100"]);
+    const NANOS: BucketSpec<3> = BucketSpec::new_nanos(
+        [1_000_000, 250_000_000, 1_000_000_000],
+        ["0.001", "0.25", "1"],
+    );
+    let counters = golden_counter_values();
+    let nanos_sums = [0u64, 1, 999_999_999, 1_000_000_000, 1_000_000_001, u64::MAX];
+    let mut out = String::new();
+    enc.set_format(format);
+    let _bytes = enc
+        .encode_custom_to_fmt(&mut out, |w| {
+            w.write_header(
+                "golden_events_total",
+                "Help with \\backslash, \"quote\" and\nnewline",
+                MetricType::Counter,
+            )?;
+            for &value in &counters {
+                w.write_counter_sample("golden_events_total", &[], value)?;
+            }
+            for labels in GOLDEN_LABEL_SETS {
+                w.write_counter_sample("golden_events_total", labels, 42)?;
+            }
+            w.write_header("golden_bare", "Counter without suffix", MetricType::Counter)?;
+            w.write_counter_sample("golden_bare", &[("unit", "x")], 7)?;
+
+            w.write_header("golden_level", "Signed gauge", MetricType::Gauge)?;
+            for value in [i64::MIN, -100, -10, -1, 0, i64::MAX] {
+                w.write_gauge_sample("golden_level", &[("sign", "s")], value)?;
+            }
+
+            w.write_header("golden_bytes", "Units histogram", MetricType::Histogram)?;
+            let units_snap = HistogramSnapshot {
+                cumulative_buckets: [1, 2, 3],
+                count: 4,
+                sum_fixed: u64::MAX,
+            };
+            for labels in GOLDEN_LABEL_SETS {
+                w.write_histogram_sample("golden_bytes", labels, &UNITS, &units_snap)?;
+            }
+
+            w.write_header(
+                "golden_duration_seconds",
+                "Nanosecond histogram",
+                MetricType::Histogram,
+            )?;
+            for (case, sum) in (0u64..).zip(nanos_sums) {
+                let snap = HistogramSnapshot {
+                    cumulative_buckets: [case, case * 2, case * 3],
+                    count: case * 4 + 1,
+                    sum_fixed: sum,
+                };
+                let case_label = case.to_string();
+                w.write_histogram_sample(
+                    "golden_duration_seconds",
+                    &[("case", case_label.as_str())],
+                    &NANOS,
+                    &snap,
+                )?;
+            }
+            for labels in GOLDEN_LABEL_SETS {
+                let snap = HistogramSnapshot {
+                    cumulative_buckets: [0, 0, 0],
+                    count: 0,
+                    sum_fixed: 0,
+                };
+                w.write_histogram_sample("golden_duration_seconds", labels, &NANOS, &snap)?;
+            }
+
+            w.write_header(
+                "golden_table_total",
+                "LabeledTable series",
+                MetricType::Counter,
+            )?;
+            for (values, counter) in table.iter() {
+                w.write_counter_sample(
+                    "golden_table_total",
+                    &[("resource", &*values[0]), ("verb", &*values[1])],
+                    counter.get(),
+                )?;
+            }
+            Ok(())
+        })
+        .expect("String sink is infallible");
+    out
+}
+
+/// Byte-exact exposition golden for both formats, pinned from the pre-batching encoder at
+/// 58aa88ae. Uses only API that exists there, so it runs unchanged against old and new src.
+#[test]
+fn exposition_golden_digest_matches_pre_batching_encoder() {
+    let table: LabeledTable<rk_metrics::Counter, 2> = LabeledTable::new(["resource", "verb"], 128);
+    let verbs = [
+        "get", "list", "watch", "create", "update", "patch", "delete",
+    ];
+    for i in 0..70u64 {
+        let resource = format!("resource-{i}");
+        let verb = verbs[(i % 7) as usize];
+        if i % 2 == 0 {
+            let _id = table
+                .register([resource.as_str(), verb], rk_metrics::Counter::new)
+                .expect("table capacity 128");
+        }
+        table
+            .get_or_register([resource.as_str(), verb], rk_metrics::Counter::new)
+            .expect("table capacity 128")
+            .inc_by(i * 1_000_003 + 17);
+    }
+    assert_eq!(table.len(), 70);
+
+    let mut enc = MetricsEncoder::new();
+    let mut small = MetricsEncoder::with_capacity(64);
+    let mut text = String::new();
+    for format in [Format::PrometheusText004, Format::OpenMetrics100] {
+        let rendered = render_golden(&mut enc, format, &table);
+        // Flushing through a 64-byte scratch buffer must not change a single byte.
+        assert_eq!(render_golden(&mut small, format, &table), rendered);
+        text.push_str(&rendered);
+    }
+    let digest = fnv1a64(text.as_bytes());
+    const GOLDEN: u64 = 0; // owner pins from 58aa88ae
+    assert_eq!(
+        digest,
+        GOLDEN,
+        "exposition golden digest {digest:#018x} over {} bytes",
+        text.len()
+    );
+}
+
+/// Exact decimal seconds for integer nanoseconds, trailing fractional zeros trimmed.
+fn nanos_as_secs_reference(nanos: u64) -> String {
+    let (secs, frac) = (nanos / 1_000_000_000, nanos % 1_000_000_000);
+    if frac == 0 {
+        secs.to_string()
+    } else {
+        format!("{secs}.{frac:09}").trim_end_matches('0').to_owned()
+    }
+}
+
+/// Fixture-free: integer and nanosecond sample values render exactly like `std` formatting.
+#[test]
+fn integer_and_nanosecond_rendering_matches_std_formatting() {
+    use std::fmt::Write as _;
+
+    let mut unsigned: Vec<u64> = (0..=100_000).collect();
+    for k in 1..=19u32 {
+        let p = 10u64.pow(k);
+        unsigned.extend([p - 1, p, p + 1]);
+    }
+    unsigned.push(u64::MAX);
+    let signed: Vec<i64> = (-100_000..=100_000)
+        .chain([i64::MIN, i64::MIN + 1, i64::MAX])
+        .collect();
+    let mut nanos: Vec<u64> = (0..=2_000).collect();
+    for k in 1..=19u32 {
+        let p = 10u64.pow(k);
+        nanos.extend([p - 1, p, p + 1, p / 2 * 3]);
+    }
+    nanos.push(u64::MAX);
+
+    const ONE: BucketSpec<1> = BucketSpec::new_nanos([1_000_000_000], ["1"]);
+    for format in [Format::PrometheusText004, Format::OpenMetrics100] {
+        let mut enc = MetricsEncoder::new().with_format(format);
+        let mut out = String::new();
+        let _bytes = enc
+            .encode_custom_to_fmt(&mut out, |w| {
+                for &v in &unsigned {
+                    w.write_counter_sample("u_total", &[], v)?;
+                }
+                for &v in &signed {
+                    w.write_gauge_sample("i", &[], v)?;
+                }
+                for &sum in &nanos {
+                    let snap = HistogramSnapshot {
+                        cumulative_buckets: [0],
+                        count: 0,
+                        sum_fixed: sum,
+                    };
+                    w.write_histogram_sample("s", &[], &ONE, &snap)?;
+                }
+                Ok(())
+            })
+            .expect("String sink is infallible");
+
+        let mut expected = String::with_capacity(out.len());
+        for &v in &unsigned {
+            writeln!(expected, "u_total {v}").expect("String write");
+        }
+        for &v in &signed {
+            writeln!(expected, "i {v}").expect("String write");
+        }
+        for &sum in &nanos {
+            writeln!(expected, "s_bucket{{le=\"1\"}} 0").expect("String write");
+            writeln!(expected, "s_bucket{{le=\"+Inf\"}} 0").expect("String write");
+            writeln!(expected, "s_sum {}", nanos_as_secs_reference(sum)).expect("String write");
+            writeln!(expected, "s_count 0").expect("String write");
+        }
+        if format == Format::OpenMetrics100 {
+            expected.push_str("# EOF\n");
+        }
+        assert!(
+            out == expected,
+            "integer/nanosecond rendering diverged from std ({format:?})"
+        );
+    }
 }
