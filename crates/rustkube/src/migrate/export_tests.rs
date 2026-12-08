@@ -657,3 +657,100 @@ fn negative_missing_target_refused_when_secrets_present() {
     let exported = encode_and_verify(cm_plan, false).unwrap();
     assert_eq!(exported.manifest.secrets_encryption_mode, "none");
 }
+
+fn api_service_json(name: &str, uid: &str, labels: Option<&str>, service: bool) -> Vec<u8> {
+    let (version, group) = name.split_once('.').unwrap();
+    let mut obj = serde_json::json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": { "name": name, "uid": uid },
+        "spec": {
+            "group": group, "version": version,
+            "groupPriorityMinimum": 1000, "versionPriority": 15
+        }
+    });
+    if let Some(l) = labels {
+        obj["metadata"]["labels"] =
+            serde_json::json!({ "kube-aggregator.kubernetes.io/automanaged": l });
+    }
+    if service {
+        obj["spec"]["service"] =
+            serde_json::json!({ "namespace": "wardle", "name": "api", "port": 8443 });
+        obj["spec"]["caBundle"] = serde_json::json!("Q0EtQlVORExFLUYwNDQ=");
+    }
+    serde_json::to_vec(&obj).unwrap()
+}
+
+/// F-044 (Astra rc1 #4): user-created `APIService`s (remote backend + CA,
+/// a user-owned local one, a metrics-style takeover of an `onstart` name)
+/// are exported verbatim; only individually identified automanaged local
+/// registrations are skipped.
+#[test]
+fn exports_user_api_services_and_skips_only_automanaged_local_ones() {
+    let r0 = INITIAL_REVISION;
+    let p = "/registry/apiregistration.k8s.io/apiservices/";
+    let entries = vec![
+        kv(
+            &format!("{p}v1.apps"),
+            api_service_json("v1.apps", "uid-apps", Some("onstart"), false),
+            r0 + 1,
+        ),
+        kv(
+            &format!("{p}v1.example.com"),
+            api_service_json("v1.example.com", "uid-crd-gv", Some("true"), false),
+            r0 + 2,
+        ),
+        kv(
+            &format!("{p}v1alpha1.wardle.example.com"),
+            api_service_json("v1alpha1.wardle.example.com", "uid-wardle", None, true),
+            r0 + 3,
+        ),
+        kv(
+            &format!("{p}v1beta1.metrics.k8s.io"),
+            api_service_json(
+                "v1beta1.metrics.k8s.io",
+                "uid-metrics",
+                Some("onstart"),
+                true,
+            ),
+            r0 + 4,
+        ),
+        kv(
+            &format!("{p}v1.local.example.com"),
+            api_service_json("v1.local.example.com", "uid-local-user", None, false),
+            r0 + 5,
+        ),
+    ];
+    let src = read_rksnap_bytes(&make_rksnap(entries, r0 + 5, 0)).unwrap();
+    let plan = plan_export(&src, &[], &mut SecretPolicy::NoTarget);
+    assert!(plan.report.rejects.is_empty(), "{:?}", plan.report.rejects);
+    let skipped: Vec<&str> = plan.report.skipped.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(
+        skipped,
+        vec![
+            "/registry/apiregistration.k8s.io/apiservices/v1.apps",
+            "/registry/apiregistration.k8s.io/apiservices/v1.example.com",
+        ]
+    );
+    let exported = encode_and_verify(plan, false).unwrap();
+    let back = bolt::read_etcd(&exported.bytes).unwrap();
+    assert_eq!(back.kvs.len(), 3);
+    let get = |name: &str| {
+        let k = format!("{p}{name}");
+        let e = back.kvs.iter().find(|e| e.key == k.as_bytes()).unwrap();
+        APIService::decode_from_storage(&e.value, &storage_opts()).unwrap()
+    };
+    let wardle = get("v1alpha1.wardle.example.com");
+    assert_eq!(wardle.metadata.uid, "uid-wardle");
+    let svc = wardle.spec.service.as_ref().unwrap();
+    assert_eq!(
+        (svc.namespace.as_str(), svc.name.as_str()),
+        ("wardle", "api")
+    );
+    assert_eq!(
+        wardle.spec.ca_bundle.as_deref(),
+        Some(&b"CA-BUNDLE-F044"[..])
+    );
+    assert_eq!(get("v1beta1.metrics.k8s.io").metadata.uid, "uid-metrics");
+    assert_eq!(get("v1.local.example.com").metadata.uid, "uid-local-user");
+}

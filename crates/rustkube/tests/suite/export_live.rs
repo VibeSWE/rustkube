@@ -1,0 +1,211 @@
+//! Reverse export (`migrate export-snapshot`) of data written through the
+//! shipped `rustkube-server-single` (policy 21 negative tests for the rc1
+//! export findings): a real server accepts the objects over its HTTPS API,
+//! is stopped, its data dir is saved with `ctl snapshot save`, and the
+//! export CLI must carry the acknowledged objects into the K3s etcd snapshot.
+//!
+//! * F-044: a user-created `APIService` (remote backend + `caBundle`) keeps
+//!   its UID, backend and CA; only automanaged local registrations are
+//!   skipped.
+
+use std::path::{Path, PathBuf};
+
+use rk_apiserver::ApiKind;
+use rk_apiserver::kind::types::APIService;
+use rk_client_api::{
+    CollectionRef, ContentFormat, CreateOptions, EncodedBody, GroupVersionResource, Identity,
+    NamespaceScope, RequestContext, RkClient,
+};
+use rk_client_remote::RemoteClient;
+use rk_wire::{DecodeOptions, FieldValidation};
+use rustkube::migrate::bolt;
+use rustkube_server_single::{ServerConfig, SingleNodeServer};
+use serde_json::Value;
+
+use super::{SAVE_FLAGS, cli, s, test_dir};
+
+const APISERVICES: &str = "/registry/apiregistration.k8s.io/apiservices/";
+/// `base64(CA)`, the `caBundle` of the F-044 `APIService`.
+const CA_B64: &str =
+    "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCkYwNDQtRVhQT1JULUNBCi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K";
+
+fn storage_opts() -> DecodeOptions {
+    DecodeOptions {
+        validation: FieldValidation::Ignore,
+        max_len: usize::MAX,
+        ..DecodeOptions::default()
+    }
+}
+
+/// Decodes a create response (JSON or protobuf, whichever the client got).
+fn decode_api_service(body: &EncodedBody) -> APIService {
+    if body.bytes.starts_with(b"k8s\0") {
+        rk_wire::decode_protobuf(&body.bytes, &storage_opts()).unwrap()
+    } else {
+        let mut w = Vec::new();
+        rk_wire::decode_json(&body.bytes, &storage_opts(), &mut w).unwrap()
+    }
+}
+
+/// Starts the shipped server on `root/server`, runs `f` against an admin
+/// client, then stops the server cleanly. Returns the server data dir.
+fn with_server<T>(root: &Path, f: impl AsyncFnOnce(&RemoteClient) -> T) -> (PathBuf, T) {
+    let data_dir = root.join("server");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let out = rt.block_on(async {
+        let mut config = ServerConfig::for_tests(&data_dir);
+        config.node_name = "export-live".to_owned();
+        // The server's own Events carry a TTL lease, and exporting those is
+        // F-047 (a separate slice): a zero TTL stores them lease-free so this
+        // suite isolates the APIService path.
+        config.event_ttl = std::time::Duration::ZERO;
+        let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+        let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+        let out = f(&admin).await;
+        drop(admin);
+        Box::pin(server.shutdown()).await.unwrap();
+        out
+    });
+    drop(rt);
+    (data_dir, out)
+}
+
+async fn create_json(admin: &RemoteClient, gvr: GroupVersionResource, body: &Value) -> EncodedBody {
+    let ns = body["metadata"]["namespace"]
+        .as_str()
+        .map_or(NamespaceScope::Cluster, |n| {
+            NamespaceScope::Namespaced(n.to_owned())
+        });
+    let raw = admin
+        .create(
+            &RequestContext::new(Identity::default()),
+            &CollectionRef::new(gvr, ns),
+            EncodedBody::new(ContentFormat::Json, serde_json::to_vec(body).unwrap()),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    raw.body
+}
+
+/// `ctl snapshot save` of a stopped server data dir.
+fn save(root: &Path, data_dir: &Path) -> PathBuf {
+    let rksnap = root.join("server.rksnap");
+    let o = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(data_dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(o.code, 0, "save stdout={} stderr={}", o.stdout, o.stderr);
+    rksnap
+}
+
+/// F-044 (Astra rc1 #4, P0): an `APIService` a user registered through the
+/// shipped server is present in a strict export with the same UID, backend
+/// (`spec.service`) and CA (`spec.caBundle`); the automanaged local
+/// built-in registrations are skipped individually (K3s re-registers them).
+#[test]
+fn shipped_server_user_api_service_survives_strict_export() {
+    let root = test_dir("export-live-apiservice");
+    let ca = b"-----BEGIN CERTIFICATE-----\nF044-EXPORT-CA\n-----END CERTIFICATE-----\n";
+    let apiservice = serde_json::json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": { "name": "v1alpha1.wardle.example.com", "labels": { "team": "f044" } },
+        "spec": {
+            "group": "wardle.example.com", "version": "v1alpha1",
+            "service": { "namespace": "wardle", "name": "wardle-api", "port": 8443 },
+            "caBundle": CA_B64,
+            "groupPriorityMinimum": 1000, "versionPriority": 15
+        }
+    });
+    let (data_dir, created) = with_server(&root, async |admin: &RemoteClient| {
+        let body = create_json(
+            admin,
+            GroupVersionResource::new("apiregistration.k8s.io", "v1", "apiservices"),
+            &apiservice,
+        )
+        .await;
+        decode_api_service(&body)
+    });
+    assert!(!created.metadata.uid.is_empty());
+    let rksnap = save(&root, &data_dir);
+
+    let out = root.join("k3s.db");
+    let exp = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&out),
+        "--target-provider",
+        "identity",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(
+        exp.code, 0,
+        "export stdout={} stderr={}",
+        exp.stdout, exp.stderr
+    );
+    let ver = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
+    assert_eq!(ver.code, 0, "verify stdout={}", ver.stdout);
+
+    let etcd = bolt::read_etcd(&std::fs::read(&out).unwrap()).unwrap();
+    let key = format!("{APISERVICES}v1alpha1.wardle.example.com");
+    let kv = etcd
+        .kvs
+        .iter()
+        .find(|kv| kv.key == key.as_bytes())
+        .unwrap_or_else(|| panic!("user APIService missing from the export: {}", exp.stdout));
+    let got = APIService::decode_from_storage(&kv.value, &storage_opts()).unwrap();
+    assert_eq!(got.metadata.uid, created.metadata.uid);
+    assert_eq!(
+        got.metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("team"))
+            .map(String::as_str),
+        Some("f044")
+    );
+    let svc = got.spec.service.as_ref().expect("backend kept");
+    assert_eq!(
+        (svc.namespace.as_str(), svc.name.as_str(), svc.port),
+        ("wardle", "wardle-api", Some(8443))
+    );
+    assert_eq!(got.spec.ca_bundle.as_deref(), Some(&ca[..]));
+    assert!(!got.spec.insecure_skip_tls_verify);
+    assert_eq!(
+        (got.spec.group_priority_minimum, got.spec.version_priority),
+        (1000, 15)
+    );
+    // The automanaged local built-ins are not exported (K3s re-registers
+    // them), so no exported APIService is a local automanaged one.
+    for kv in etcd
+        .kvs
+        .iter()
+        .filter(|kv| kv.key.starts_with(APISERVICES.as_bytes()))
+    {
+        let a = APIService::decode_from_storage(&kv.value, &storage_opts()).unwrap();
+        let managed = a
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("kube-aggregator.kubernetes.io/automanaged"));
+        assert!(
+            managed.is_none() || a.spec.service.is_some(),
+            "automanaged local APIService `{}` exported",
+            a.metadata.name
+        );
+    }
+}

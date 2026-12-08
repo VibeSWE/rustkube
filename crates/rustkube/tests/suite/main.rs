@@ -28,6 +28,7 @@ use rk_store_api::{KvEntry, Revision, TxnOutcome, TxnRequest};
 use rk_wal::{Geometry, LinuxStoreConfig};
 
 mod agent_join;
+mod export_live;
 mod export_snapshot;
 #[path = "../../../rk-raft-store-snapshot/tests/suite/ha_fixture.rs"]
 mod ha_fixture;
