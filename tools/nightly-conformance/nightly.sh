@@ -33,6 +33,8 @@
 #   RK_REPO                  local RustKube checkout (default: the repo that contains this script)
 #   RK_NIGHTLY_HOME          state root (default: ${XDG_CACHE_HOME:-$HOME/.cache}/rk-conformance);
 #                            results, binaries, pass ledger and ratchet.log live in $RK_NIGHTLY_HOME/nightly
+#   RK_RC_MANIFEST           policy-18 RC manifest.json: after analysis, record this run via
+#                            tools/release-candidate (only counts if $NB/bin/<sha8> holds the RC binaries)
 #   RK_NIGHTLY_GUARD         1 (default) runs guard.sh on this host; 0 disables the load guard
 #   RK_NIGHTLY_GUARD_UNIT    systemd unit the guard watches (default: k3s)
 #   RK_GUARD_RESUME_SLOW     a paused run resumes below this many slow applies / 5 min (default: 150)
@@ -121,6 +123,11 @@ finish() { # status exit-code
   fi
   ratchet "$st" "$pass" "$reg" "$new"
   say "gates: $(python3 -I "$T/gates.py" "$NB" "$OUT/summary.md" 2>&1)"
+  if [ -n "${RK_RC_MANIFEST:-}" ] && [ -s "$OUT/results.json" ]; then # policy 18: bind to the RC (never fails the run)
+    if python3 -I "$T/../release-candidate/rc.py" record-conformance --rc "$RK_RC_MANIFEST" --run-dir "$OUT" \
+         > "$OUT/rc-record.json" 2>>"$OUT/nightly.log"; then say "rc: recorded against $RK_RC_MANIFEST"
+    else say "rc: NOT recorded against $RK_RC_MANIFEST (see nightly.log)"; fi
+  fi
   say "DONE status=$st pass=$pass regressions=$reg new=$new -> $OUT/summary.md"
   [ "$rc" = 0 ] && [ "${reg:-0}" != - ] && [ "${reg:-0}" -gt 0 ] && rc=1
   exit "$rc"

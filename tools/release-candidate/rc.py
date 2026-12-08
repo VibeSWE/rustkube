@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""RustKube Policy-18 release-candidate manifest tooling (`cut`, `verify`, `record`).
+"""RustKube Policy-18 release-candidate manifest tooling (`cut`, `verify`, `record`, `status`,
+`record-conformance`).
 
 Every cutover-path result must be recorded against ONE release-candidate
 manifest pinned to a commit on `t3/wave5-batch` (never `main`) built with the
@@ -23,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +49,26 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 VALID_VERDICTS = ("PASS", "FAIL", "INCOMPLETE")
 VALID_BUILDERS = ("colab", "gboat", "pre-built")
+
+# Policy-18 cutover gates. `status` exits 0 only when every one has enough
+# counting PASS results recorded against the SAME manifest (fail-closed).
+#   gate id -> (results.jsonl gate id to count, PASS entries required)
+CUTOVER_GATES: dict[str, tuple[str, int]] = {
+    "conformance-70": ("conformance-70-run", 2),
+    "conformance-100": ("conformance-100-run", 2),
+    "three-node-ha": ("three-node-ha", 1),
+    "shadow-soak": ("shadow-soak", 1),
+    "test-crash-powerloss": ("test-crash-powerloss", 1),
+    "rollback-rehearsal": ("rollback-rehearsal", 1),
+    "test-bench-vs-k3s-baseline": ("test-bench-vs-k3s-baseline", 1),
+    "test-release-artifact-qualify": ("test-release-artifact-qualify", 1),
+    "security-storage-review": ("security-storage-review", 1),
+}
+# Gates that exercise no binary (a review of the RC source). Every other gate
+# can only count when it verified at least one staged binary's digest.
+BINARYLESS_GATES = frozenset({"security-storage-review"})
+CONFORMANCE_TOTAL = 462
+CONFORMANCE_MIN_70 = 324
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -290,6 +312,11 @@ def record_gate_result(
     cfg = (verdict == "PASS") if counts_for_gate is None else bool(counts_for_gate)
     if verdict != "PASS":
         cfg = False
+    if cfg and not verified_binaries and gate.strip() not in BINARYLESS_GATES:
+        # Fail closed: a result that never checked a binary digest cannot be
+        # attributed to this RC's build.
+        cfg = False
+        notes = (notes + "; " if notes else "") + "counts_for_gate=false: no staged binary verified"
 
     entry: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
@@ -600,6 +627,161 @@ def cmd_cut(args: argparse.Namespace) -> int:
     return 0
 
 
+def read_results(rc_path: Path) -> tuple[dict[str, Any], str, list[dict[str, Any]], list[str]]:
+    """Load the manifest and every results.jsonl entry, plus reasons for any rejected line."""
+    manifest, manifest_sha = load_manifest(rc_path)
+    results_path = resolve_results_path(rc_path, manifest)
+    entries: list[dict[str, Any]] = []
+    rejected: list[str] = []
+    if not results_path.exists():
+        return manifest, manifest_sha, entries, rejected
+    st = os.lstat(results_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RcError(f"results file must be a regular non-symlink file: {results_path}")
+    for n, line in enumerate(results_path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            rejected.append(f"line {n}: not JSON")
+            continue
+        if not isinstance(e, dict):
+            rejected.append(f"line {n}: not an object")
+            continue
+        bad = [k for k, want in (("rc_id", manifest["rc_id"]), ("commit", manifest["commit"]),
+                                 ("manifest_sha256", manifest_sha)) if e.get(k) != want]
+        if bad:
+            rejected.append(f"line {n} ({e.get('gate')}): {', '.join(bad)} differ from the manifest")
+            continue
+        entries.append(e)
+    return manifest, manifest_sha, entries, rejected
+
+
+def entry_counts(e: dict[str, Any]) -> bool:
+    """A results entry counts only as a PASS with counts_for_gate and (unless binary-free) verified binaries."""
+    if e.get("verdict") != "PASS" or e.get("counts_for_gate") is not True:
+        return False
+    vb = e.get("verified_binaries")
+    return e.get("gate") in BINARYLESS_GATES or (isinstance(vb, list) and len(vb) > 0)
+
+
+def rc_status(rc_path: Path) -> dict[str, Any]:
+    """Fold results.jsonl into a per-cutover-gate qualification verdict (fail-closed)."""
+    manifest, manifest_sha, entries, rejected = read_results(rc_path)
+    gates: dict[str, Any] = {}
+    for gate, (source, need) in CUTOVER_GATES.items():
+        mine = [e for e in entries if e.get("gate") == source]
+        counting = [e for e in mine if entry_counts(e)]
+        latest = mine[-1] if mine else None
+        # A later non-PASS result does not erase earlier passes, but it is shown:
+        # the operator must explain it before cutover.
+        gates[gate] = {
+            "qualified": len(counting) >= need,
+            "counting_passes": len(counting),
+            "required_passes": need,
+            "runs": len(mine),
+            "latest_verdict": latest.get("verdict") if latest else None,
+            "latest_log_ref": latest.get("log_ref") if latest else None,
+            "non_pass_runs": sum(1 for e in mine if e.get("verdict") != "PASS"),
+        }
+    other = sorted({str(e.get("gate")) for e in entries} - {src for src, _ in CUTOVER_GATES.values()})
+    missing = [g for g, v in gates.items() if not v["qualified"]]
+    return {
+        "ok": not missing and not rejected,
+        "rc_id": manifest["rc_id"],
+        "commit": manifest["commit"],
+        "branch": manifest["branch"],
+        "manifest_sha256": manifest_sha,
+        "qualifies_for_cutover": not missing and not rejected,
+        "missing_gates": missing,
+        "rejected_result_lines": rejected,
+        "gates": gates,
+        "informative_gates": other,
+    }
+
+
+def _read_sums(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and SHA256_RE.match(parts[0]):
+            out[parts[1].lstrip("*").rsplit("/", 1)[-1]] = parts[0]
+    return out
+
+
+def conformance_verdicts(rc_path: Path, run_dir: Path) -> dict[str, Any]:
+    """Judge one nightly-conformance run directory against an RC manifest.
+
+    Binds the run to the RC through the run's own SHA256SUMS (every listed
+    shipped binary must match the manifest, and rustkube-server-single must be
+    listed) and META `SHA=` (must equal the RC commit). Fail-closed per policy
+    19: a spec with no disposition (`notrun`) makes the run INCOMPLETE.
+    """
+    manifest, _ = load_manifest(rc_path)
+    rd = Path(run_dir)
+    meta_p, res_p, sums_p = rd / "META", rd / "results.json", rd / "SHA256SUMS"
+    for p in (meta_p, res_p, sums_p):
+        if not p.is_file():
+            raise RcError(f"conformance run is missing {p.name}: {rd}")
+    meta = dict(l.split("=", 1) for l in meta_p.read_text(encoding="utf-8").splitlines() if "=" in l)
+    if meta.get("SHA") != manifest["commit"]:
+        raise RcError(f"conformance run commit {meta.get('SHA')!r} is not RC commit {manifest['commit']}")
+    sums = _read_sums(sums_p)
+    if "rustkube-server-single" not in sums:
+        raise RcError("conformance SHA256SUMS does not list rustkube-server-single")
+    verified: list[str] = []
+    for name, sha in sorted(sums.items()):
+        rec = manifest["binaries"].get(name)
+        if rec is None:
+            raise RcError(f"conformance binary {name!r} is not in RC manifest {manifest['rc_id']!r}")
+        if rec["sha256"] != sha:
+            raise RcError(f"conformance binary {name} sha256 {sha} != RC {rec['sha256']} (not the RC build)")
+        verified.append(name)
+    rows = json.loads(res_p.read_text(encoding="utf-8"))
+    if not isinstance(rows, list) or not rows:
+        raise RcError("conformance results.json has no rows")
+    status = Counter(str(r.get("status")) for r in rows if isinstance(r, dict))
+    total = sum(status.values())
+    diff_p = rd / "diff.txt"
+    regressions = (sum(1 for l in diff_p.read_text(encoding="utf-8").splitlines() if l.startswith("REGRESSION\t"))
+                   if diff_p.is_file() else None)
+    complete = meta.get("MODE") == "full" and meta.get("STATUS") == "complete"
+    reasons: list[str] = []
+    if not complete:
+        reasons.append(f"run is MODE={meta.get('MODE')} STATUS={meta.get('STATUS')}, not full/complete")
+    if total != CONFORMANCE_TOTAL:
+        reasons.append(f"{total} specs in results.json, expected {CONFORMANCE_TOTAL}")
+    if status.get("notrun"):
+        reasons.append(f"{status['notrun']} spec(s) without a disposition (notrun)")
+    v70 = v100 = "INCOMPLETE" if reasons else ""
+    if not reasons:
+        ok70 = regressions == 0 and status.get("passed", 0) >= CONFORMANCE_MIN_70
+        v70 = "PASS" if ok70 else "FAIL"
+        v100 = "PASS" if status.get("passed", 0) == CONFORMANCE_TOTAL else "FAIL"
+    return {"conformance-70-run": v70, "conformance-100-run": v100, "verified_binaries": verified,
+            "passed": status.get("passed", 0), "total": total, "regressions": regressions,
+            "statuses": dict(status), "reasons": reasons}
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    result = rc_status(Path(args.rc))
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if result["qualifies_for_cutover"] else 3
+
+
+def cmd_record_conformance(args: argparse.Namespace) -> int:
+    v = conformance_verdicts(Path(args.rc), Path(args.run_dir))
+    note = f"{v['passed']}/{v['total']} passed, regressions={v['regressions']}"
+    if v["reasons"]:
+        note += "; " + "; ".join(v["reasons"])
+    entries = [record_gate_result(Path(args.rc), gate, v[gate], str(args.run_dir),
+                                  verified_binaries=v["verified_binaries"], notes=note[:500])
+               for gate in ("conformance-70-run", "conformance-100-run")]
+    print(json.dumps({"ok": True, "verdicts": v, "recorded": entries}, indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     req = [b.strip() for b in args.binaries.split(",") if b.strip()] if args.binaries else None
     result = verify_bin_dir(Path(args.rc), Path(args.bin_dir), required_binaries=req)
@@ -654,6 +836,14 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--counts-for-gate", action=argparse.BooleanOptionalAction, default=None, help="Override counts_for_gate (always false if verdict != PASS)")
     r.add_argument("--verified-binaries", default=None, help="Comma-separated list of verified binaries")
     r.add_argument("--notes", default=None, help="Optional short sanitized note")
+
+    s = sub.add_parser("status", help="Per-cutover-gate qualification of an RC (exit 0 only if every gate qualifies)")
+    s.add_argument("--rc", required=True, help="Path to RC manifest.json")
+
+    rcf = sub.add_parser("record-conformance",
+                         help="Record a nightly-conformance run dir as conformance-70-run / conformance-100-run")
+    rcf.add_argument("--rc", required=True, help="Path to RC manifest.json")
+    rcf.add_argument("--run-dir", required=True, help="nightly/<date>-<sha8> dir (META, results.json, SHA256SUMS)")
     return p
 
 
@@ -667,6 +857,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_verify(args)
         if args.command == "record":
             return cmd_record(args)
+        if args.command == "status":
+            return cmd_status(args)
+        if args.command == "record-conformance":
+            return cmd_record_conformance(args)
         raise RcError(f"unknown command: {args.command!r}")
     except RcError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)

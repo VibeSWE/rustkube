@@ -159,6 +159,11 @@ PY
   fi
   ratchet "$st" "$pass" "$reg" "$new"
   say "gates: $(python3 -I "$T/gates.py" "$NB" "$OUT/summary.md" 2>&1)"
+  if [ -n "${RK_RC_MANIFEST:-}" ] && [ -s "$OUT/results.json" ]; then # policy 18: bind to the RC (never fails the run)
+    if python3 -I "$T/../release-candidate/rc.py" record-conformance --rc "$RK_RC_MANIFEST" --run-dir "$OUT" \
+         > "$OUT/rc-record.json" 2>>"$OUT/nightly.log"; then say "rc: recorded against $RK_RC_MANIFEST"
+    else say "rc: NOT recorded against $RK_RC_MANIFEST (see nightly.log)"; fi
+  fi
   say "DONE status=$st pass=$pass regressions=$reg new=$new -> $OUT/summary.md"
   [ "$rc" = 0 ] && [ "${reg:-0}" != - ] && [ "${reg:-0}" -gt 0 ] && rc=1
   exit "$rc"

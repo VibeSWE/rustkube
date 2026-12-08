@@ -24,6 +24,12 @@ operator's runbook and is not driven from here. Use only against the disposable
 rehearsal clusters: production use is part of the cutover and needs an
 explicit go.
 
+Policy 18: `seed --rc <manifest.json> --rc-bin-dir <dir>` verifies the staged
+RustKube binaries against the release-candidate manifest and pins the RC into
+the run manifest; `verify --rc <manifest.json>` then appends the verdict to that
+RC's results (gate `rollback-rehearsal`). A verify whose seed was not pinned to
+the same RC manifest is refused.
+
 Offline unit tests: `tools/rollback-rehearsal/run.sh --self-test`.
 """
 
@@ -52,6 +58,8 @@ BUSYBOX = ("docker.io/library/busybox:1.37.0@sha256:"
            "a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec")
 RUSTKUBE_IDENTITY = {"compiler": "rustc", "gitCommit": "rustkube"}
 POD_TIMEOUT_SECS = 300.0
+RC_GATE = "rollback-rehearsal"
+RC_BINARIES = ("rustkube-server-single",)
 
 
 class CheckError(Exception):
@@ -347,6 +355,41 @@ def verify(kube: Kube, manifest: Path, max_rto: float = MAX_RTO_SECS,
     return report
 
 
+def _rc_hook() -> Any:
+    import importlib.util
+    hp = Path(__file__).resolve().parents[1] / "release-candidate" / "hook.py"
+    spec = importlib.util.spec_from_file_location("rk_rc_hook", hp)
+    check(spec is not None and spec.loader is not None, f"cannot load RC hook at {hp}")
+    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def rc_pin(rc: Path, bin_dir: Path) -> dict[str, Any]:
+    """Verify the staged RustKube binaries against the RC manifest (raises on mismatch)."""
+    try:
+        info = _rc_hook().verify_rc(rc, bin_dir, list(RC_BINARIES))
+    except Exception as e:  # noqa: BLE001 - any RC failure refuses the run
+        raise CheckError(f"RC manifest verification failed: {e}") from None
+    return {k: info[k] for k in ("rc_id", "commit", "manifest_sha256", "verified_binaries")}
+
+
+def rc_record(rc: Path, manifest: Path, report: dict[str, Any], log_ref: str) -> dict[str, Any]:
+    """Append the verify verdict to the RC results; refuses a seed pinned to another (or no) RC."""
+    pinned = load(manifest).get("rc")
+    check(isinstance(pinned, dict), "seed was not pinned to an RC (rerun seed with --rc/--rc-bin-dir)")
+    try:
+        current = _rc_hook().verify_rc(rc)
+    except Exception as e:  # noqa: BLE001
+        raise CheckError(f"RC manifest verification failed: {e}") from None
+    check(pinned.get("manifest_sha256") == current["manifest_sha256"],
+          f"seed was pinned to RC {pinned.get('rc_id')} manifest {str(pinned.get('manifest_sha256'))[:12]}, "
+          f"not {current['rc_id']} {current['manifest_sha256'][:12]}")
+    return _rc_hook().record_rc(rc, RC_GATE, report["result"], log_ref,
+                                counts_for_gate=bool(report["counts_for_gate"]),
+                                verified_binaries=pinned.get("verified_binaries"))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -355,6 +398,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--manifest", required=True, type=Path)
     s.add_argument("--storage-class", action="append", required=True,
                    help="repeat: e.g. the local-path class and the SeaweedFS class")
+    s.add_argument("--rc", type=Path, help="Policy-18 RC manifest.json to pin this run to")
+    s.add_argument("--rc-bin-dir", type=Path, help="staged binaries the RustKube cluster runs (with --rc)")
     f = sub.add_parser("fence")
     f.add_argument("--manifest", required=True, type=Path)
     v = sub.add_parser("verify")
@@ -362,11 +407,19 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--manifest", required=True, type=Path)
     v.add_argument("--max-rto", type=float, default=MAX_RTO_SECS)
     v.add_argument("--report-out", type=Path)
+    v.add_argument("--rc", type=Path, help="Policy-18 RC manifest.json: record the verdict (seed must be pinned)")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "seed":
             check(not a.manifest.exists(), f"{a.manifest} exists; one manifest per run")
+            check((a.rc is None) == (a.rc_bin_dir is None), "--rc and --rc-bin-dir go together")
+            pin = rc_pin(a.rc, a.rc_bin_dir) if a.rc else None
             seed(Kube(a.kubeconfig), a.storage_class, a.manifest)
+            if pin:
+                m = load(a.manifest)
+                m["rc"] = pin
+                write_private(a.manifest, json.dumps(m, indent=2, sort_keys=True))
+                log(f"pinned to {pin['rc_id']} ({pin['commit'][:12]})")
             return 0
         if a.cmd == "fence":
             log(f"fence stamped at {fence(a.manifest):.0f}")
@@ -376,6 +429,8 @@ def main(argv: list[str] | None = None) -> int:
         if a.report_out:
             write_private(a.report_out, text)
         print(text)
+        if a.rc:
+            rc_record(a.rc, a.manifest, report, str(a.report_out or a.manifest))
         return 0 if report["counts_for_gate"] else 1
     except (CheckError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
         log(f"FAIL: {e}")
