@@ -2603,8 +2603,8 @@ impl PodRuntime for FakeRuntime {
                             host_pid: Some(cfg.host_pid),
                             host_ipc: Some(cfg.host_ipc),
                             share_pid: Some(cfg.share_pid),
-                            host_network: Some(cfg.host_network)
-                                .filter(|_| !st.unobserved_host_network.contains(&cfg.pod_uid)),
+                            host_network: (!st.unobserved_host_network.contains(&cfg.pod_uid))
+                                .then_some(cfg.host_network),
                         })
                         .collect()))
                 }
@@ -2652,8 +2652,8 @@ impl PodRuntime for FakeRuntime {
                     host_pid: Some(cfg.host_pid),
                     host_ipc: Some(cfg.host_ipc),
                     share_pid: Some(cfg.share_pid),
-                    host_network: Some(cfg.host_network)
-                        .filter(|_| !st.unobserved_host_network.contains(pod_uid)),
+                    host_network: (!st.unobserved_host_network.contains(pod_uid))
+                        .then_some(cfg.host_network),
                 },
             )))
         };

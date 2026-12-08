@@ -34,7 +34,8 @@ fn op_at(h: &Harness, prefix: &str, last: bool) -> usize {
     } else {
         ops.iter().position(hit)
     };
-    at.unwrap_or_else(|| panic!("no {prefix:?} op in {ops:?}"))
+    assert!(at.is_some(), "no {prefix:?} op in {ops:?}");
+    at.unwrap_or(0)
 }
 
 /// Plants a Ready `stale` sandbox (plus its CNI allocation unless
@@ -137,8 +138,8 @@ async fn host_network_pod_dels_a_pod_network_leftover() {
     let rm = op_at(&h, &format!("remove_sandbox {uid}"), false);
     let create = op_at(&h, &format!("create_sandbox {uid}"), true);
     assert!(del < stop && stop < rm && rm < create);
-    assert_eq!(h.net.teardowns(), [uid.clone()], "exactly one DEL");
-    assert_eq!(h.net.setups(), [uid.clone()], "only the planted ADD");
+    assert_eq!(h.net.teardowns(), std::slice::from_ref(&uid), "exactly one DEL");
+    assert_eq!(h.net.setups(), std::slice::from_ref(&uid), "only the planted ADD");
     assert!(!h.net.attached().contains(&uid), "stale CNI kept");
     delete_and_assert_released(&h, "case-a", &uid).await;
 }
@@ -165,8 +166,8 @@ async fn unobserved_leftover_network_mode_keeps_cni_del() {
     let del = op_at(&h, &format!("cni_del {uid}"), false);
     let rm = op_at(&h, &format!("remove_sandbox {uid}"), false);
     assert!(del < rm, "{:?}", h.rt.op_names());
-    assert_eq!(h.net.teardowns(), [uid.clone()], "exactly one DEL");
-    assert_eq!(h.net.setups(), [uid.clone()], "only the planted ADD");
+    assert_eq!(h.net.teardowns(), std::slice::from_ref(&uid), "exactly one DEL");
+    assert_eq!(h.net.setups(), std::slice::from_ref(&uid), "only the planted ADD");
     assert!(!h.net.attached().contains(&uid), "stale CNI kept");
     delete_and_assert_released(&h, "case-c", &uid).await;
 }
