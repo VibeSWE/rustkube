@@ -4423,3 +4423,372 @@ fn r5_filtered_continuation_refill_doubles_storage_chunk_size() {
         srv.shutdown().await;
     });
 }
+
+/// B4 fix-forward P1-1: when compaction hits during a filtered continuation's
+/// internal refill read (first storage read buffered 1 match and 1 miss under
+/// `limit=2`, then compaction advances past the page RV before the refill),
+/// the 410 recovery token must resume from the last RETURNED item (incoming
+/// `start_from`), NOT the advanced internal refill cursor, so following the
+/// 410 token never misses the discarded buffered match. Covers both built-in
+/// ConfigMaps and CRDs (`etcd3/store.go:880-906`, `errors.go:66-89`).
+#[test]
+fn b4_fixfwd_1_compaction_during_filtered_refill_resumes_from_last_returned() {
+    use rk_store_api::{
+        BatchTxnRequest, BatchTxnResponse, KvEntry, ListPage, ListPageOpts, Revision, StoreError,
+        TxnOutcome, TxnRequest,
+    };
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct CompactOnRefillStore {
+        inner: MvccCacher,
+        /// When non-zero, compact `inner` to this rev right before the Nth
+        /// `list_page_opts` call (`trigger_on_call`).
+        compact_to: Arc<AtomicU64>,
+        trigger_on_call: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl KvStore for CompactOnRefillStore {
+        type Watch = <MvccCacher as KvStore>::Watch;
+        fn current_revision(&self) -> Revision {
+            self.inner.current_revision()
+        }
+        fn watch_progress_revision(&self) -> Revision {
+            self.inner.watch_progress_revision()
+        }
+        fn compacted_revision(&self) -> Revision {
+            self.inner.compacted_revision()
+        }
+        async fn read_index(&self) -> Result<Revision, StoreError> {
+            self.inner.read_index().await
+        }
+        async fn get(
+            &self,
+            key: &[u8],
+            at: Option<Revision>,
+        ) -> Result<(Option<KvEntry>, Revision), StoreError> {
+            self.inner.get(key, at).await
+        }
+        async fn list_page(
+            &self,
+            prefix: &[u8],
+            start_after: Option<&[u8]>,
+            limit: usize,
+            at: Option<Revision>,
+        ) -> Result<ListPage, StoreError> {
+            self.inner.list_page(prefix, start_after, limit, at).await
+        }
+        async fn list_page_opts(
+            &self,
+            prefix: &[u8],
+            opts: ListPageOpts<'_>,
+        ) -> Result<ListPage, StoreError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let trigger = self.trigger_on_call.load(Ordering::SeqCst);
+            if trigger > 0 && n == trigger {
+                let target = self.compact_to.swap(0, Ordering::SeqCst);
+                if target > 0 {
+                    let _ignored = self.inner.compact(Revision(target)).await;
+                }
+            }
+            self.inner.list_page_opts(prefix, opts).await
+        }
+        async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
+            self.inner.txn(req).await
+        }
+        async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+            self.inner.batch_txn(req).await
+        }
+        async fn compact(&self, rev: Revision) -> Result<Revision, StoreError> {
+            self.inner.compact(rev).await
+        }
+        fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+            self.inner.subscribe(prefix, from_rev)
+        }
+        fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+            self.inner.watch_list(prefix)
+        }
+        fn subscribe_prefixes(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<Self::Watch, StoreError> {
+            self.inner.subscribe_prefixes(prefixes, from_rev)
+        }
+        fn watch_list_prefixes(&self, prefixes: &[&[u8]]) -> Result<Self::Watch, StoreError> {
+            self.inner.watch_list_prefixes(prefixes)
+        }
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: Revision,
+        ) -> Result<Self::Watch, StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
+        }
+    }
+
+    rt().block_on(async {
+        let store = CompactOnRefillStore {
+            inner: MvccCacher::new(),
+            compact_to: Arc::new(AtomicU64::new(0)),
+            trigger_on_call: Arc::new(AtomicUsize::new(0)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let srv = ApiServer::new(Arc::new(ApiPipeline::new(store.clone()).with_crds()))
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let hdrs = [
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+        ];
+
+        // --- 1. Built-in ConfigMaps ---
+        // Rows: a(x), b(x), c(other), d(x), e(x).
+        for (name, app) in [
+            ("a", "x"),
+            ("b", "x"),
+            ("c", "other"),
+            ("d", "x"),
+            ("e", "x"),
+        ] {
+            let cm = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": name, "namespace": "default", "labels": {"app": app}}
+            });
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/api/v1/namespaces/default/configmaps",
+                    &hdrs,
+                    serde_json::to_vec(&cm).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+
+        // Page 1: limit=1 -> returns [a] at rev1 with continue after a.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dx&limit=1",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let p1: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(p1["items"][0]["metadata"]["name"], "a");
+        let tok1 = p1["metadata"]["continue"].as_str().unwrap().to_owned();
+
+        // Advance store head past rev1 so we can compact past rev1 mid-continuation.
+        let bump = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "bump", "namespace": "kube-public"}
+        });
+        let (code, _, _) = c
+            .req(
+                "POST",
+                "/api/v1/namespaces/kube-public/configmaps",
+                &hdrs,
+                serde_json::to_vec(&bump).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201);
+        let head_rev = store.current_revision().get();
+
+        // Arm compaction right before call #2 (the refill after read #1 returned [b(x), c(other)]).
+        store.calls.store(0, Ordering::SeqCst);
+        store.trigger_on_call.store(2, Ordering::SeqCst);
+        store.compact_to.store(head_rev, Ordering::SeqCst);
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!(
+                    "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dx&limit=2&continue={tok1}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(
+            code,
+            410,
+            "expected 410 on mid-refill compaction: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let err_body: Value = serde_json::from_slice(&body).unwrap();
+        let tok_410 = err_body["metadata"]["continue"]
+            .as_str()
+            .expect("410 must carry rv=-1 recovery continue token")
+            .to_owned();
+        store.trigger_on_call.store(0, Ordering::SeqCst);
+
+        // Following tok_410 must resume after `a` (last RETURNED item) and include `b`.
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!(
+                    "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dx&limit=2&continue={tok_410}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let rec: Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<&str> = rec["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["b", "d"],
+            "built-in 410 recovery token must resume from last returned item (not refill cursor)"
+        );
+
+        // --- 2. CRDs ---
+        let crd = json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": { "name": "widgets.ff1.example.io" },
+            "spec": {
+                "group": "ff1.example.io",
+                "names": { "plural": "widgets", "singular": "widget", "kind": "Widget" },
+                "scope": "Namespaced",
+                "versions": [{
+                    "name": "v1",
+                    "served": true,
+                    "storage": true,
+                    "schema": { "openAPIV3Schema": { "type": "object", "x-kubernetes-preserve-unknown-fields": true } }
+                }]
+            }
+        });
+        let (code, _, body) = c
+            .req(
+                "POST",
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+                &hdrs,
+                serde_json::to_vec(&crd).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+
+        for (name, app) in [
+            ("a", "x"),
+            ("b", "x"),
+            ("c", "other"),
+            ("d", "x"),
+            ("e", "x"),
+        ] {
+            let w = json!({
+                "apiVersion": "ff1.example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": name, "namespace": "default", "labels": {"app": app}}
+            });
+            let (code, _, body) = c
+                .req(
+                    "POST",
+                    "/apis/ff1.example.io/v1/namespaces/default/widgets",
+                    &hdrs,
+                    serde_json::to_vec(&w).unwrap(),
+                )
+                .await;
+            assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        }
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                "/apis/ff1.example.io/v1/namespaces/default/widgets?labelSelector=app%3Dx&limit=1",
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let wp1: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(wp1["items"][0]["metadata"]["name"], "a");
+        let wtok1 = wp1["metadata"]["continue"].as_str().unwrap().to_owned();
+
+        // Advance store head past CR rev1.
+        let bump2 = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "bump2", "namespace": "kube-public"}
+        });
+        let (code, _, _) = c
+            .req(
+                "POST",
+                "/api/v1/namespaces/kube-public/configmaps",
+                &hdrs,
+                serde_json::to_vec(&bump2).unwrap(),
+            )
+            .await;
+        assert_eq!(code, 201);
+        let head_rev2 = store.current_revision().get();
+
+        store.calls.store(0, Ordering::SeqCst);
+        store.trigger_on_call.store(2, Ordering::SeqCst);
+        store.compact_to.store(head_rev2, Ordering::SeqCst);
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!(
+                    "/apis/ff1.example.io/v1/namespaces/default/widgets?labelSelector=app%3Dx&limit=2&continue={wtok1}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(
+            code,
+            410,
+            "expected 410 on CR mid-refill compaction: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let werr: Value = serde_json::from_slice(&body).unwrap();
+        let wtok_410 = werr["metadata"]["continue"]
+            .as_str()
+            .expect("CR 410 must carry rv=-1 recovery continue token")
+            .to_owned();
+        store.trigger_on_call.store(0, Ordering::SeqCst);
+
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!(
+                    "/apis/ff1.example.io/v1/namespaces/default/widgets?labelSelector=app%3Dx&limit=2&continue={wtok_410}"
+                ),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let wrec: Value = serde_json::from_slice(&body).unwrap();
+        let wnames: Vec<&str> = wrec["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            wnames,
+            vec!["b", "d"],
+            "CR 410 recovery token must resume from last returned item (not refill cursor)"
+        );
+
+        srv.shutdown().await;
+    });
+}

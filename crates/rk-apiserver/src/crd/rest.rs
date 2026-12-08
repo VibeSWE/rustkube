@@ -559,6 +559,54 @@ impl CrSelectors {
         self.labels.is_none() && self.fields.is_empty()
     }
 
+    /// Evaluates ONLY the immutable storage-identity subset (`metadata.name`
+    /// and `metadata.namespace`), which conversion webhooks may never change
+    /// (`rk-crd/src/conversion.rs:353`). Safe to run BEFORE webhook dispatch so
+    /// name- or namespace-restricted LIST / DeleteCollection requests never
+    /// convert unrelated objects.
+    pub(crate) fn matches_immutable_identity(&self, ver: &CompiledVersion, obj: &Value) -> bool {
+        self.fields.terms.iter().all(|t| {
+            if !matches!(t.field.as_str(), "metadata.name" | "metadata.namespace") {
+                return true;
+            }
+            let v = field_of(ver, obj, &t.field);
+            (v.as_deref() == Some(t.value.as_str())) != t.negate
+        })
+    }
+
+    fn exact_field(&self, field: &str) -> Option<&str> {
+        let mut target: Option<&str> = None;
+        for t in &self.fields.terms {
+            if t.field != field {
+                continue;
+            }
+            if !t.negate {
+                if t.value.is_empty() || t.value.contains('/') {
+                    return None;
+                }
+                match target {
+                    Some(prev) if prev != t.value => return None,
+                    _ => target = Some(t.value.as_str()),
+                }
+            }
+        }
+        let val = target?;
+        let contradicted = self
+            .fields
+            .terms
+            .iter()
+            .any(|t| t.field == field && t.negate && t.value == val);
+        (!contradicted).then_some(val)
+    }
+
+    pub(crate) fn exact_name(&self) -> Option<&str> {
+        self.exact_field("metadata.name")
+    }
+
+    pub(crate) fn exact_namespace(&self) -> Option<&str> {
+        self.exact_field("metadata.namespace")
+    }
+
     pub(crate) fn matches(&self, ver: &CompiledVersion, obj: &Value) -> bool {
         let labels = obj.get("metadata").and_then(|m| m.get("labels"));
         let label_ok = self.labels.as_ref().is_none_or(|l| {
@@ -570,6 +618,161 @@ impl CrSelectors {
                 (v.as_deref() == Some(t.value.as_str())) != t.negate
             })
     }
+}
+
+/// Maximum candidates decoded and converted in a single `cr_list` batch.
+/// Matches `convert_ctx::MAX_BATCH_OBJECTS` so cross-version webhook lists
+/// send full bounded `ConversionReview`s while keeping peak decoded memory
+/// bounded even for unpaginated or sparse filtered scans.
+const CR_LIST_CONVERT_BATCH_MAX: usize = 64;
+
+/// Decodes and converts a bounded batch of stored CR entries to `r.ver` in
+/// key order (`apiextensions-apiserver/pkg/apiserver/customresource_handler.go:874`,
+/// `conversion/webhook_converter.go:433`, `storage/etcd3/store.go:1039`).
+///
+/// Cross-version entries needing webhook conversion are converted together in
+/// ONE `with_conversions` pass (preserving one bounded `ConversionReview` per
+/// page and avoiding one sequential webhook call per candidate), while
+/// same-version / `strategy: None` entries convert synchronously without
+/// cloning. Callers evaluate label and field selectors AFTER conversion so
+/// webhook-returned labels and version-specific fields are honored identically
+/// for `LIST` and `DeleteCollection`.
+async fn convert_cr_list_batch(
+    batch: Vec<(usize, Bytes, Revision, Value)>,
+    r: &CrRef,
+    desired_api_version: &str,
+) -> ApiResult<Vec<(usize, Bytes, Value)>> {
+    let needs_webhook = r.crd.conversion.is_some()
+        && batch.iter().any(|(_, _, _, stored)| {
+            stored.get("apiVersion").and_then(Value::as_str) != Some(desired_api_version)
+        });
+    if needs_webhook {
+        let converted = with_conversions(|| {
+            batch
+                .iter()
+                .map(|(_, _, mod_rev, stored)| {
+                    let mut obj = convert(stored.clone(), &r.crd, &r.ver)?;
+                    set_rv(&mut obj, &rv_string(*mod_rev));
+                    Ok(obj)
+                })
+                .collect::<ApiResult<Vec<_>>>()
+        })
+        .await?;
+        Ok(batch
+            .into_iter()
+            .zip(converted)
+            .map(|((i, key, _, _), obj)| (i, key, obj))
+            .collect())
+    } else {
+        batch
+            .into_iter()
+            .map(|(i, key, mod_rev, stored)| {
+                let mut obj = convert(stored, &r.crd, &r.ver)?;
+                set_rv(&mut obj, &rv_string(mod_rev));
+                Ok((i, key, obj))
+            })
+            .collect()
+    }
+}
+
+/// Decodes, converts (in batches bounded by the remaining page slots), and
+/// filters a storage page of CR entries in key order
+/// (`customresource_handler.go:874`, `webhook_converter.go:433`,
+/// `etcd3/store.go:1039,1065-1079`).
+///
+/// Stopping once `items.len() >= limit` drops the remaining fetched raw rows
+/// undecoded and unconverted.
+#[allow(clippy::too_many_arguments)]
+async fn collect_cr_list_page(
+    page: rk_store_api::ListPage,
+    prefix: &str,
+    r: &CrRef,
+    sel: &CrSelectors,
+    desired_api_version: &str,
+    limit: usize,
+    items: &mut Vec<Value>,
+    cont: &mut Option<String>,
+    remaining: &mut Option<u64>,
+) -> ApiResult<(Option<Bytes>, Option<Bytes>)> {
+    let rk_store_api::ListPage {
+        entries,
+        continue_after,
+        remaining_item_count,
+        ..
+    } = page;
+    let n = entries.len();
+    let mut last_key: Option<Bytes> = None;
+    if r.crd.conversion.is_none() {
+        for (i, e) in entries.into_iter().enumerate() {
+            let key = e.key;
+            let mod_rev = e.mod_rev;
+            let stored: Value = serde_json::from_slice(&e.value).map_err(|err| {
+                ApiError::internal(format!("failed to decode stored object: {err}"))
+            })?;
+            drop(e.value);
+            last_key = Some(key.clone());
+            let mut obj = convert(stored, &r.crd, &r.ver)?;
+            set_rv(&mut obj, &rv_string(mod_rev));
+            if sel.matches(&r.ver, &obj) {
+                items.push(obj);
+                if limit > 0 && items.len() >= limit {
+                    if i + 1 < n || continue_after.is_some() {
+                        *cont = Some(rel_key(&key, prefix));
+                        *remaining = remaining_item_count
+                            .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
+                    }
+                    break;
+                }
+            }
+        }
+        return Ok((continue_after, last_key));
+    }
+
+    let mut iter = entries.into_iter().enumerate().peekable();
+    'batches: while iter.peek().is_some() {
+        let batch_cap = if limit == 0 {
+            CR_LIST_CONVERT_BATCH_MAX
+        } else {
+            let remaining_slots = limit.saturating_sub(items.len());
+            if remaining_slots == 0 {
+                break;
+            }
+            remaining_slots.min(CR_LIST_CONVERT_BATCH_MAX)
+        };
+        let mut batch = Vec::with_capacity(batch_cap.min(n));
+        while batch.len() < batch_cap {
+            let Some((i, e)) = iter.next() else {
+                break;
+            };
+            let stored: Value = serde_json::from_slice(&e.value).map_err(|err| {
+                ApiError::internal(format!("failed to decode stored object: {err}"))
+            })?;
+            drop(e.value);
+            if !sel.matches_immutable_identity(&r.ver, &stored) {
+                last_key = Some(e.key);
+                continue;
+            }
+            batch.push((i, e.key, e.mod_rev, stored));
+        }
+        if batch.is_empty() {
+            break;
+        }
+        for (i, key, obj) in convert_cr_list_batch(batch, r, desired_api_version).await? {
+            last_key = Some(key.clone());
+            if sel.matches(&r.ver, &obj) {
+                items.push(obj);
+                if limit > 0 && items.len() >= limit {
+                    if i + 1 < n || continue_after.is_some() {
+                        *cont = Some(rel_key(&key, prefix));
+                        *remaining = remaining_item_count
+                            .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
+                    }
+                    break 'batches;
+                }
+            }
+        }
+    }
+    Ok((continue_after, last_key))
 }
 
 /// JSON-only content negotiation of a custom resource endpoint.
@@ -1660,6 +1863,7 @@ where
     // -----------------------------------------------------------------------
 
     /// LIST of custom resources at the request version.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn cr_list(
         &self,
         r: &CrRef,
@@ -1673,10 +1877,59 @@ where
         let is_continuation = start_from.is_some();
         let mut require_lease = at.is_some() && is_continuation;
         let limit = usize::try_from(p.limit).unwrap_or(0);
+        let desired_api_version = r.crd.api_version(&r.ver.name);
+        // Upstream `registry/generic/registry/store.go:474-489`: narrow an
+        // exact-name LIST without a continue token to a single storage key
+        // before decoding or webhook conversion so unrelated objects in the
+        // namespace are never sent to a conversion webhook.
+        if !is_continuation {
+            if let Some(exact_name) = sel.exact_name() {
+                let eff_ns = if !r.crd.namespaced {
+                    ""
+                } else if !ns.is_empty() {
+                    ns
+                } else {
+                    sel.exact_namespace().unwrap_or("")
+                };
+                if !r.crd.namespaced || !eff_ns.is_empty() {
+                    let single_key = r.key(eff_ns, exact_name);
+                    let (entry, rev) = self
+                        .store
+                        .get(single_key.as_bytes(), at)
+                        .await
+                        .map_err(|e| ApiError::store(r.gr(), "", &e))?;
+                    let mut items = Vec::new();
+                    if let Some(e) = entry {
+                        let stored: Value = serde_json::from_slice(&e.value).map_err(|err| {
+                            ApiError::internal(format!("failed to decode stored object: {err}"))
+                        })?;
+                        drop(e.value);
+                        if sel.matches_immutable_identity(&r.ver, &stored) {
+                            for (_, _, obj) in convert_cr_list_batch(
+                                vec![(0, e.key, e.mod_rev, stored)],
+                                r,
+                                &desired_api_version,
+                            )
+                            .await?
+                            {
+                                if sel.matches(&r.ver, &obj) {
+                                    items.push(obj);
+                                }
+                            }
+                        }
+                    }
+                    let meta = TableListMeta {
+                        resource_version: rv_string(rev),
+                        ..TableListMeta::default()
+                    };
+                    return Ok((meta, items));
+                }
+            }
+        }
         let mut fresh_retries = 0u8;
         let (pinned, cont, remaining, items) = 'fresh: loop {
             let mut cursor = start_from.clone();
-            let mut items = Vec::new();
+            let mut items: Vec<Value> = Vec::new();
             let mut pinned = at;
             let mut cont: Option<String> = None;
             let mut remaining: Option<u64> = None;
@@ -1708,7 +1961,12 @@ where
                     Err(e) => {
                         return Err(
                             if let (true, StoreError::Compacted { .. }) = (is_continuation, &e) {
-                                let rel = cursor
+                                // Encode the incoming continuation cursor (`start_from`,
+                                // strictly after the last RETURNED item) — never the
+                                // advanced internal refill cursor, because buffered
+                                // matches in `items` are discarded on 410
+                                // (`etcd3/store.go:880-906`, `errors.go:66-89`).
+                                let rel = start_from
                                     .as_deref()
                                     .map(|b| rel_key(b, &prefix))
                                     .unwrap_or_default();
@@ -1723,39 +1981,23 @@ where
                     }
                 };
                 pinned = Some(page.rev);
-                let mut last_key: Option<Bytes> = None;
-                let n = page.entries.len();
-                // One conversion pass per page: a cross-version page of a
-                // `strategy: Webhook` CRD is ONE ConversionReview.
-                let objs = with_conversions(|| {
-                    page.entries
-                        .iter()
-                        .map(|e| decode_storage(&e.value, &r.crd, &r.ver, &rv_string(e.mod_rev)))
-                        .collect::<ApiResult<Vec<_>>>()
-                })
+                let (continue_after, last_key) = collect_cr_list_page(
+                    page,
+                    &prefix,
+                    r,
+                    &sel,
+                    &desired_api_version,
+                    limit,
+                    &mut items,
+                    &mut cont,
+                    &mut remaining,
+                )
                 .await?;
-                for ((i, e), obj) in page.entries.iter().enumerate().zip(objs) {
-                    last_key = Some(e.key.clone());
-                    if sel.matches(&r.ver, &obj) {
-                        items.push(obj);
-                        if limit > 0 && items.len() >= limit {
-                            if i + 1 < n || page.continue_after.is_some() {
-                                cont = Some(rel_key(&e.key, &prefix));
-                                remaining = page
-                                    .remaining_item_count
-                                    .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
-                            }
-                            break;
-                        }
-                    }
-                }
-                if cont.is_some()
-                    || page.continue_after.is_none()
-                    || (limit > 0 && items.len() >= limit)
+                if cont.is_some() || continue_after.is_none() || (limit > 0 && items.len() >= limit)
                 {
                     break;
                 }
-                cursor = page.continue_after.or(last_key).map(|b| {
+                cursor = continue_after.or(last_key).map(|b| {
                     let mut next = b.to_vec();
                     next.push(0);
                     next
