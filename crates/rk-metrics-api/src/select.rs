@@ -232,16 +232,34 @@ pub fn select_pods(
             })
             .collect();
     };
+    // The namespace / name move into the key and back out of it, and every
+    // lookup reuses one probe key: no per-pod string copies.
     let mut by_key: BTreeMap<(String, String), PodUsage> = usages
         .into_iter()
-        .map(|u| ((u.namespace.clone(), u.name.clone()), u))
+        .map(|mut u| {
+            let key = (
+                core::mem::take(&mut u.namespace),
+                core::mem::take(&mut u.name),
+            );
+            (key, u)
+        })
         .collect();
+    let mut probe = (String::new(), String::new());
     let mut out: Vec<Labeled<PodUsage>> = inv
         .iter()
         .filter(|o| sel.matches(&o.namespace, &o.name, &o.labels))
         .filter_map(|o| {
+            probe.0.clear();
+            probe.0.push_str(&o.namespace);
+            probe.1.clear();
+            probe.1.push_str(&o.name);
+            let ((namespace, name), item) = by_key.remove_entry(&probe)?;
             Some(Labeled {
-                item: by_key.remove(&(o.namespace.clone(), o.name.clone()))?,
+                item: PodUsage {
+                    namespace,
+                    name,
+                    ..item
+                },
                 labels: o.labels.clone(),
             })
         })
@@ -287,5 +305,56 @@ mod tests {
         );
         assert!(Selector::parse("", "nonsense").is_err());
         assert!(Selector::parse("a in (", "").is_err());
+    }
+
+    fn pod(ns: &str, name: &str, timestamp_ns: u64) -> PodUsage {
+        PodUsage {
+            namespace: ns.to_owned(),
+            name: name.to_owned(),
+            timestamp_ns,
+            window_ns: 1,
+            containers: Vec::new(),
+        }
+    }
+
+    fn object(ns: &str, name: &str, kv: &[(&str, &str)]) -> ObjectInfo {
+        ObjectInfo {
+            namespace: ns.to_owned(),
+            name: name.to_owned(),
+            labels: labels(kv),
+        }
+    }
+
+    /// Usages are matched to inventory objects by `(namespace, name)`:
+    /// both come back intact, a later duplicate usage wins, an object
+    /// listed twice takes its usage once, unknown objects are skipped, and
+    /// the result is sorted by `(namespace, name)`.
+    #[test]
+    fn select_pods_matches_by_key() {
+        let usages = vec![
+            pod("b", "x", 1),
+            pod("a", "y", 2),
+            pod("b", "x", 3),
+            pod("c", "z", 4),
+        ];
+        let inv = [
+            object("b", "x", &[("k", "v")]),
+            object("a", "y", &[]),
+            object("b", "x", &[]),
+            object("a", "missing", &[]),
+        ];
+        let got = select_pods(usages, Some(&inv[..]), &Selector::everything());
+        let seen: Vec<_> = got
+            .iter()
+            .map(|p| {
+                (
+                    p.item.namespace.as_str(),
+                    p.item.name.as_str(),
+                    p.item.timestamp_ns,
+                    p.labels.len(),
+                )
+            })
+            .collect();
+        assert_eq!(seen, [("a", "y", 2, 0), ("b", "x", 3, 1)]);
     }
 }

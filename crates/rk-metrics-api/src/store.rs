@@ -462,7 +462,7 @@ impl Store {
         for st in self.nodes.values() {
             st.collect_pods(namespace, name, now_ns, max_window_ns, &mut out);
         }
-        out.into_values().collect()
+        out.into_iter().map(with_key).collect()
     }
 
     /// Pod `namespace/name` exactly as `node`'s latest scrape reports it
@@ -485,13 +485,25 @@ impl Store {
             max_window_ns,
             &mut out,
         );
-        out.into_values().next()
+        out.into_iter().next().map(with_key)
+    }
+}
+
+/// A pod collected by [`NodeState::collect_pods`] with the namespace and
+/// name it was keyed by moved back in.
+fn with_key(((namespace, name), pod): ((String, String), PodUsage)) -> PodUsage {
+    PodUsage {
+        namespace,
+        name,
+        ..pod
     }
 }
 
 impl NodeState {
     /// Adds this node's complete pods matching the filters to `out`,
-    /// keeping the newer reading of a pod already there.
+    /// keeping the newer reading of a pod already there. The namespace and
+    /// name move into the key (left empty in the value, never copied):
+    /// readers restore them with [`with_key`].
     fn collect_pods(
         &self,
         namespace: Option<&str>,
@@ -502,11 +514,14 @@ impl NodeState {
     ) {
         let mut cur: Option<(PodUsage, bool)> = None;
         let mut flush = |cur: &mut Option<(PodUsage, bool)>| {
-            if let Some((pod, complete)) = cur.take() {
+            if let Some((mut pod, complete)) = cur.take() {
                 if !complete || pod.containers.is_empty() {
                     return;
                 }
-                let key = (pod.namespace.clone(), pod.name.clone());
+                let key = (
+                    core::mem::take(&mut pod.namespace),
+                    core::mem::take(&mut pod.name),
+                );
                 match out.get(&key) {
                     Some(old) if old.timestamp_ns >= pod.timestamp_ns => {}
                     _ => {
