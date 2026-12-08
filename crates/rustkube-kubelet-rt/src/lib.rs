@@ -4657,7 +4657,7 @@ mod tests {
     ///    `rustkube-rt-staging` via verified parent fd so `remove_dir_all(&pod_dir)`
     ///    succeeds, and leaves the host source sentinel untouched.
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     fn legacy_pre_upgrade_staging_mount_is_detached_on_pod_delete_without_touching_source() {
         use std::process::{Command, Stdio};
 
