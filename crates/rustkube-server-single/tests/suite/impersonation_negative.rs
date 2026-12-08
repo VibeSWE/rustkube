@@ -50,6 +50,13 @@ async fn get_as(addr: SocketAddr, ca: &str, path: &str, headers: &[(&str, &str)]
         .unwrap()
 }
 
+/// An impersonation denial names the CALLER (never the requested identity) and
+/// an `impersonate` verb. With KEP-5284 constrained impersonation (beta,
+/// default-on in v1.37) the reported verb is the first mode's
+/// `impersonate-on:<mode>:<verb>`, so only the stable parts are asserted.
+const NOIMP_DENIED: &str = "User \"system:serviceaccount:imp:noimp\" cannot impersonate";
+const IMPER_DENIED: &str = "User \"system:serviceaccount:imp:imper\" cannot impersonate";
+
 fn assert_forbidden(code: u16, body: &str, what: &str, needle: &str) {
     assert_eq!(code, 403, "{what}: {body}");
     let v: serde_json::Value = serde_json::from_str(body).unwrap();
@@ -124,8 +131,7 @@ async fn impersonation_without_grants_is_forbidden_and_never_escalates() {
             &[("Authorization", &noimp), ("Impersonate-User", user)],
         )
         .await;
-        assert_forbidden(code, &body, &format!("noimp as {user}"), "impersonate");
-        assert!(body.contains("users"), "noimp as {user}: {body}");
+        assert_forbidden(code, &body, &format!("noimp as {user}"), NOIMP_DENIED);
     }
 
     // Positive control: imper may act as erin within erin's RBAC.
@@ -144,7 +150,7 @@ async fn impersonation_without_grants_is_forbidden_and_never_escalates() {
         &[("Authorization", &imper), ("Impersonate-User", "frank")],
     )
     .await;
-    assert_forbidden(code, &body, "imper as frank", "users");
+    assert_forbidden(code, &body, "imper as frank", IMPER_DENIED);
     for group in ["system:masters", "admins"] {
         let (code, body) = get_as(
             addr,
@@ -161,7 +167,7 @@ async fn impersonation_without_grants_is_forbidden_and_never_escalates() {
             code,
             &body,
             &format!("imper as erin + group {group}"),
-            "groups",
+            IMPER_DENIED,
         );
     }
     let (code, body) = get_as(
@@ -175,7 +181,7 @@ async fn impersonation_without_grants_is_forbidden_and_never_escalates() {
         ],
     )
     .await;
-    assert_forbidden(code, &body, "imper as erin + uid", "uids");
+    assert_forbidden(code, &body, "imper as erin + uid", IMPER_DENIED);
     let (code, body) = get_as(
         addr,
         ca,
@@ -187,7 +193,7 @@ async fn impersonation_without_grants_is_forbidden_and_never_escalates() {
         ],
     )
     .await;
-    assert_forbidden(code, &body, "imper as erin + extra", "userextras");
+    assert_forbidden(code, &body, "imper as erin + extra", IMPER_DENIED);
     // The same caller without the grant: noimp adding a group / uid / extra.
     let (code, body) = get_as(
         addr,
@@ -202,7 +208,7 @@ async fn impersonation_without_grants_is_forbidden_and_never_escalates() {
         ],
     )
     .await;
-    assert_forbidden(code, &body, "noimp as erin + everything", "impersonate");
+    assert_forbidden(code, &body, "noimp as erin + everything", NOIMP_DENIED);
 
     // 3. Impersonating erin never escalates beyond erin's RBAC.
     for (what, path) in [
