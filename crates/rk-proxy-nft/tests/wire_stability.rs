@@ -5,6 +5,10 @@
 //! one netlink datagram. This test pins the exact wire bytes (via a sequence-number
 //! independent digest) of a representative batch, so any encoder refactor that changes
 //! output for identical input is caught immediately.
+//!
+//! Both pinned digests were captured from the pre-change encoder (`src` at
+//! 58aa88ae, after the GETGEN-fence `BATCH_END` flag change), not from the code
+//! under test.
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, missing_docs)]
 
@@ -268,7 +272,7 @@ fn packing_is_byte_stable() {
     );
     assert_eq!(
         (packed_digest(&grouped), packed_digest(&flat_batches)),
-        (0x141d_cb45_c916_00de, 0x141d_cb45_c916_00de),
+        (0xa1c4_4a7a_114f_032a, 0xa1c4_4a7a_114f_032a),
         "packing output changed for identical input"
     );
 }
@@ -281,7 +285,7 @@ fn batch_encode_is_byte_stable() {
     assert!(finalized.wire.len() > 1_024);
     assert_eq!(
         digest,
-        0x298d_1ffd_3bbd_d455,
+        0xb733_9f31_83f6_d6a1,
         "wire bytes changed for identical input (len {})",
         finalized.wire.len()
     );
