@@ -111,6 +111,11 @@ fn leader_crash_failover_p99_within_budget_at_production_timing() {
 /// effective jitter stream (`RaftNode` XORs `id * 0x9E37_79B9_7F4A_7C15` into the
 /// seed), so their randomized election timeouts are equal: the lockstep worst case.
 fn twin(id: u64) -> RaftNode {
+    twin_of(id, &[1, 2, 3])
+}
+
+/// [`twin`] of an arbitrary voter set.
+fn twin_of(id: u64, voters: &[u64]) -> RaftNode {
     let mut cfg = NodeConfig::new(CLUSTER, id);
     cfg.election_ticks = ELECTION_TICKS;
     cfg.heartbeat_ticks = HEARTBEAT_TICKS;
@@ -118,7 +123,7 @@ fn twin(id: u64) -> RaftNode {
     RaftNode::new(
         cfg,
         NodeState {
-            membership: Membership::with_voters(&[1, 2, 3]),
+            membership: Membership::with_voters(voters),
             ..NodeState::default()
         },
     )
@@ -138,6 +143,14 @@ fn from_leader(to: u64, body: MsgBody) -> Message {
 /// Delivers messages (in `order` of senders per round) and completes persist jobs at
 /// once until quiescent; traffic to the crashed leader `1` is dropped. No tick runs.
 fn pump(nodes: &mut BTreeMap<u64, RaftNode>, order: &[u64]) {
+    pump_lossy(nodes, order, &|_, _| false);
+}
+
+/// Directed link-loss predicate: `lost(from, to)` drops every message `from -> to`.
+type Lost<'a> = &'a dyn Fn(u64, u64) -> bool;
+
+/// [`pump`] that also drops every message `from -> to` for which `lost` holds.
+fn pump_lossy(nodes: &mut BTreeMap<u64, RaftNode>, order: &[u64], lost: Lost<'_>) {
     for _ in 0..64 {
         let mut moved = false;
         for id in order {
@@ -148,6 +161,9 @@ fn pump(nodes: &mut BTreeMap<u64, RaftNode>, order: &[u64]) {
             }
             for m in msgs {
                 moved = true;
+                if lost(m.from, m.to) {
+                    continue;
+                }
                 if let Some(n) = nodes.get_mut(&m.to) {
                     n.step(m);
                 }
@@ -385,4 +401,102 @@ fn a_lease_dropped_first_pre_vote_is_retried_within_the_short_window() {
         t - r2,
         2 * retry
     );
+}
+
+// ------------------------------------------------------------------ F-076
+
+/// Live voters `alive` of `voters` (leader 1 crashed): all followed leader 1 of term 1
+/// with equal (empty) logs and identical jitter streams (lockstep timers).
+fn lockstep_survivors(voters: &[u64], alive: &[u64]) -> BTreeMap<u64, RaftNode> {
+    let mut nodes: BTreeMap<u64, RaftNode> =
+        alive.iter().map(|&id| (id, twin_of(id, voters))).collect();
+    for (&id, n) in &mut nodes {
+        n.step(from_leader(id, MsgBody::Heartbeat { commit: 0, ctx: 0 }));
+    }
+    pump(&mut nodes, alive);
+    nodes
+}
+
+/// Ticks every replica in lockstep for up to `ticks`, delivering all traffic except
+/// `lost` links after each tick; the first `(leader, tick)`.
+fn run_lossy(
+    nodes: &mut BTreeMap<u64, RaftNode>,
+    ticks: u32,
+    lost: Lost<'_>,
+) -> Option<(u64, u32)> {
+    let order: Vec<u64> = nodes.keys().copied().collect();
+    for t in 1..=ticks {
+        for n in nodes.values_mut() {
+            n.tick();
+        }
+        pump_lossy(nodes, &order, lost);
+        if let Some((&id, _)) = nodes.iter().find(|(_, n)| n.is_leader()) {
+            return Some((id, t));
+        }
+    }
+    None
+}
+
+/// F-076 (P2): with five voters, two dead and a broken 2 <-> 4 link, replica 3 can win
+/// (it reaches both 2 and 4) but replica 2 cannot (it reaches only 3). The F-053
+/// tie-break made 2 deny 3's pre-vote in every round (2 is pre-campaigning, 3 has the
+/// higher ID): no leader, ever. The tie-break now applies only to a pre-candidate's
+/// first round after an election timeout, so 3 wins one retry window later.
+#[test]
+fn tie_break_never_livelocks_an_electable_partial_partition() {
+    let voters = [1, 2, 3, 4, 5];
+    let cases: [(&str, Lost<'_>); 3] = [
+        ("symmetric 2 <-> 4", &|f, t| {
+            (f, t) == (2, 4) || (f, t) == (4, 2)
+        }),
+        ("one-way 4 -> 2", &|f, t| (f, t) == (4, 2)),
+        ("one-way 2 -> 4", &|f, t| (f, t) == (2, 4)),
+    ];
+    for (name, lost) in cases {
+        let mut nodes = lockstep_survivors(&voters, &[2, 3, 4]);
+        let elected = run_lossy(&mut nodes, 10 * ELECTION_TICKS, lost);
+        let (leader, t) = elected.unwrap_or_else(|| {
+            panic!(
+                "{name}: no leader within {} ticks: {:?}",
+                10 * ELECTION_TICKS,
+                nodes
+                    .iter()
+                    .map(|(id, n)| (*id, n.role(), n.term()))
+                    .collect::<Vec<_>>()
+            )
+        });
+        assert_eq!(leader, 3, "{name}: only 3 reaches a quorum both ways");
+        assert!(
+            t < 3 * ELECTION_TICKS,
+            "{name}: elected after {t} ticks (one timeout + one retry window expected)"
+        );
+    }
+}
+
+/// The review's literal shape: two survivors of three voters with 2 -> 3 persistently
+/// lost. No Raft can elect here (either winner needs a message over 2 -> 3: 3 needs 2's
+/// grant, 2 needs its own (pre-)vote delivered), so the requirement is that both keep
+/// retrying harmlessly (no term inflation: pre-votes only) and elect once the link
+/// heals. The twins' retries fire in the same tick (identical jitter streams), so the
+/// first healed retry round may split (retry rounds carry no tie-break); the split's
+/// re-campaign is a first round again, which the tie-break resolves.
+#[test]
+fn one_way_loss_between_two_survivors_elects_promptly_once_healed() {
+    let mut nodes = lockstep_survivors(&[1, 2, 3], &[2, 3]);
+    let broken = |f: u64, t: u64| (f, t) == (2, 3);
+    assert_eq!(run_lossy(&mut nodes, 10 * ELECTION_TICKS, &broken), None);
+    for (id, n) in &nodes {
+        assert_eq!(
+            (n.role(), n.term()),
+            (Role::PreCandidate, 1),
+            "replica {id}: pre-votes only, no term inflation"
+        );
+    }
+    let (_, t) =
+        run_lossy(&mut nodes, 4 * ELECTION_TICKS, &|_, _| false).expect("a leader once healed");
+    assert!(
+        t < 3 * ELECTION_TICKS,
+        "elected {t} ticks after the link healed"
+    );
+    assert!(nodes.values().all(|n| n.term() <= 3), "no term inflation");
 }
