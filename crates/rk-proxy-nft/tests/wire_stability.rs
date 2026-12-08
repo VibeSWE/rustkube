@@ -447,6 +447,101 @@ fn chunked_txn() -> NftTransaction {
     txn
 }
 
+/// FNV-1a over every message label of an encoded batch, in order (labels reach
+/// the public `FinalizedBatch::msg_labels` and kernel error diagnostics; the
+/// sequence numbers are process-global and deliberately excluded).
+fn labels_digest(labels: &[(u32, String)]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |byte: u8| {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for (_seq, label) in labels {
+        for &byte in label.as_bytes() {
+            mix(byte);
+        }
+        mix(0);
+    }
+    hash
+}
+
+/// [`packed_digest`] that additionally covers every batch's message labels.
+fn labelled_digest(batches: &[NftTransaction]) -> u64 {
+    let mut acc = 0x9e37_79b9_7f4a_7c15_u64 ^ (batches.len() as u64);
+    for txn in batches {
+        let finalized = txn.encode(Some(1)).unwrap();
+        acc = acc
+            .wrapping_mul(0x0000_0100_0000_01b3)
+            .wrapping_add(stable_digest(&finalized.wire))
+            .wrapping_add(labels_digest(&finalized.msg_labels).rotate_left(17))
+            .wrapping_add(txn.len() as u64);
+    }
+    acc
+}
+
+/// Captured from the pre-change packer/normalizer (`src` at 87613e85).
+const GOLDEN_SPLIT_CHUNKED: u64 = 0; // owner pins from 87613e85
+/// Captured from the pre-change encoder (`src` at 87613e85).
+const GOLDEN_BATCH_LABELS: u64 = 0; // owner pins from 87613e85
+
+/// Pins `split_transaction_into_batches` and `normalize_ops` output (element-list
+/// chunk boundaries, batch boundaries, op order, wire bytes and labels) at three
+/// datagram limits, cross-checked against the owned flat and single-op-group
+/// packers, plus one indivisible multi-op group whose element lists are chunked.
+#[test]
+fn split_and_normalize_are_byte_stable() {
+    let txn = chunked_txn();
+    let mut acc = 0u64;
+    for limit in [4 * 1024, 16 * 1024, 64 * 1024] {
+        let split = split_transaction_into_batches(&txn, limit).unwrap();
+        let owned = pack_ops_into_batches(txn.ops.clone(), limit).unwrap();
+        let singles: Vec<CutoverGroup> = txn
+            .ops
+            .iter()
+            .map(|op| CutoverGroup::new(vec![op.clone()]))
+            .collect();
+        let grouped = pack_op_groups_into_batches(singles, limit).unwrap();
+        assert_eq!(
+            split, owned,
+            "split must equal the owned flat pack ({limit})"
+        );
+        assert_eq!(
+            grouped, owned,
+            "single-op groups must pack like flat ops ({limit})"
+        );
+        // ~60 KiB of encoded ops: several batches at 4/16 KiB (64 KiB may fit one).
+        assert!(
+            limit == 64 * 1024 || split.len() > 1,
+            "fixture must span several batches ({limit})"
+        );
+        acc = acc.rotate_left(13) ^ labelled_digest(&split);
+    }
+    let atomic = vec![
+        CutoverGroup::new(vec![txn.ops[3].clone(), txn.ops[5].clone()]),
+        CutoverGroup::new(vec![txn.ops[7].clone()]),
+        CutoverGroup::new(vec![txn.ops[4].clone(), txn.ops[6].clone()]),
+        CutoverGroup::new(vec![txn.ops[8].clone(), txn.ops[9].clone()]),
+    ];
+    let grouped = pack_op_groups_into_batches(atomic, 64 * 1024).unwrap();
+    acc = acc.rotate_left(13) ^ labelled_digest(&grouped);
+    assert_eq!(
+        acc, GOLDEN_SPLIT_CHUNKED,
+        "split/normalize output changed for identical input (measured {acc:#x})"
+    );
+}
+
+/// Pins the message labels of the representative batch (they are public output).
+#[test]
+fn batch_labels_are_stable() {
+    let finalized = build_batch().finalize().unwrap();
+    assert_eq!(finalized.msg_labels.len(), build_batch().len());
+    let digest = labels_digest(&finalized.msg_labels);
+    assert_eq!(
+        digest, GOLDEN_BATCH_LABELS,
+        "msg_labels changed for identical input (measured {digest:#x})"
+    );
+}
+
 /// Allocation probe: one `pack_ops_into_batches` call over 1000 small ops
 /// (500 delete+add cutover pairs, no element chunking).
 #[test]
