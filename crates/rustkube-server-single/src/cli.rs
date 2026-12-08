@@ -104,11 +104,13 @@ Options:
                                (mandatory with --ha-cluster)
   --no-agent                   Same as --disable-agent
   --disable <LIST>             Turn off built-in components, comma-separated / repeatable:
-                               agent, proxy, controllers, metrics, metrics-api, csi, aggregation
+                               agent, proxy, controllers, metrics, metrics-api, csi, aggregation,
+                               coredns, default-cni
   --data-dir <PATH>            Data root (default: /var/lib/rustkube as root, else
                                ~/.local/share/rustkube)
   --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
-  --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 127.0.0.1:6443)
+  --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 0.0.0.0:6443 on a node with
+                               a real runtime so pods reach the API, else 127.0.0.1:6443)
   --advertise-host <HOST>      Host written into admin.kubeconfig server URL
   --metrics-bind-addr <ADDR>   Dedicated HTTPS metrics address (default: 127.0.0.1:10260)
   --no-metrics                 Disable dedicated metrics listener
@@ -395,7 +397,7 @@ fn err_unknown_flag(flag: &str) -> ServerError {
 }
 
 /// Components `--disable` can turn off.
-pub const DISABLE_ITEMS: [&str; 7] = [
+pub const DISABLE_ITEMS: [&str; 9] = [
     "agent",
     "proxy",
     "controllers",
@@ -403,6 +405,8 @@ pub const DISABLE_ITEMS: [&str; 7] = [
     "metrics-api",
     "csi",
     "aggregation",
+    "coredns",
+    "default-cni",
 ];
 
 /// Applies one `--disable` item.
@@ -416,6 +420,8 @@ fn apply_disable(state: &mut ParseState, item: &str) -> Result<(), ServerError> 
         "metrics-api" => cfg.enable_metrics_api = false,
         "csi" => cfg.local_csi = false,
         "aggregation" => cfg.enable_aggregation = false,
+        "coredns" => cfg.coredns = false,
+        "default-cni" => cfg.cni.default_config = false,
         other => {
             let near = DISABLE_ITEMS
                 .iter()
@@ -471,7 +477,18 @@ fn apply_quickstart_defaults(
             state.cfg.node_ip = ip;
         }
     }
+    // Pods reach the API through the `kubernetes` Service, whose endpoint is
+    // this node's IP: a loopback-only listener would leave it empty and
+    // in-cluster clients (CoreDNS first) could never sync. Like k3s, a real
+    // node listens on all interfaces; admin.kubeconfig still uses 127.0.0.1.
+    if !given("--bind-addr") {
+        state.cfg.bind_addr = QUICKSTART_BIND_ADDR;
+    }
 }
+
+/// API listen address of a real node when `--bind-addr` is not given.
+const QUICKSTART_BIND_ADDR: SocketAddr =
+    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 6443);
 
 /// For a non-root user, `$XDG_DATA_HOME/rustkube` (else
 /// `~/.local/share/rustkube`) instead of the root-only default data dir.
@@ -2305,11 +2322,14 @@ mod tests {
         };
         assert!(!cfg.disable_agent);
         assert!(cfg.managed_runtime.is_some());
-        // Sandboxes keep the historical node identity.
+        // Pods must reach the API through the `kubernetes` Service.
+        assert_eq!(cfg.bind_addr, QUICKSTART_BIND_ADDR);
+        // Sandboxes keep the historical node identity and loopback listener.
         let Command::RunSingleNode(cfg) = parse_args(["server", "--fake-runtime"]).unwrap() else {
             panic!("expected RunSingleNode");
         };
         assert!(cfg.managed_runtime.is_none());
+        assert_eq!(cfg.bind_addr, crate::config::DEFAULT_BIND_ADDR);
         assert_eq!(cfg.node_name, crate::config::DEFAULT_NODE_NAME);
         assert_eq!(cfg.node_ip, IpAddr::from([127, 0, 0, 1]));
         // Explicit flags always win over the defaults.
@@ -2320,6 +2340,12 @@ mod tests {
         };
         assert_eq!(cfg.node_name, "n1");
         assert_eq!(cfg.node_ip, IpAddr::from([10, 0, 0, 9]));
+        let Command::RunSingleNode(cfg) =
+            parse_args(["server", "--bind-addr", "127.0.0.1:7443"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.bind_addr, "127.0.0.1:7443".parse().unwrap());
         // Reseal never starts a runtime, so no default --spawn-runtime.
         assert!(
             parse_args([
@@ -2345,7 +2371,13 @@ mod tests {
             panic!("expected RunSingleNode");
         };
         assert!(!cfg.enable_proxy && !cfg.local_csi && cfg.metrics_bind_addr.is_none());
-        assert!(cfg.enable_controllers);
+        assert!(cfg.enable_controllers && cfg.coredns && cfg.cni.default_config);
+        let Command::RunSingleNode(cfg) =
+            parse_args(["server", "--disable=coredns,default-cni", "--fake-runtime"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!cfg.coredns && !cfg.cni.default_config);
         let Command::RunSingleNode(cfg) = parse_args(["server", "--no-agent"]).unwrap() else {
             panic!("expected RunSingleNode");
         };
