@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mutation checks for qualify_artifact.py.
+"""Mutation checks for qualify_artifact.py and its RC producer package_rc.py (PKG_MUTANTS).
 
 Each mutant seeds one qualification bug (a disabled gate, a loosened budget, a
 widened allowlist, ...) into a private copy of the harness and runs the unit
@@ -24,8 +24,9 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-FILES = ("qualify_artifact.py", "test_unit.py", "fake_server_single.py")
+FILES = ("qualify_artifact.py", "test_unit.py", "fake_server_single.py", "package_rc.py", "test_package_rc.py")
 T = "test_unit."
+P = "test_package_rc."
 
 # (id, old, new, tests that must kill it)
 MUTANTS: list[tuple[str, str, str, list[str]]] = [
@@ -534,6 +535,68 @@ MUTANTS: list[tuple[str, str, str, list[str]]] = [
      "        seals = fcntl.fcntl(sf.fd, F_GET_SEALS)\n",
      "        seals = fcntl.fcntl(sf.fd, fcntl.F_GET_SEALS)\n",
      [T + "R4SealAbiFallbackTests"]),
+    # F-086: PGO optional (absent -> pgo=none, still counts) but a supplied doc is still validated;
+    # with --rc the SBOM must bind exactly the RC commit.
+    ("f086-pgo-required-again",
+     '("tarball", "sbom") + tuple(\n    k for k in EVIDENCE_KINDS if k not in OPTIONAL_EVIDENCE\n)',
+     '("tarball", "sbom") + EVIDENCE_KINDS',
+     [T + "R2GateEvidenceTests.test_missing_pgo_still_counts_and_reports_none", T + "RepoContractTests"]),
+    ("f086-pgo-none-unreported", '        report["pgo"] = "none"\n', '        report["pgo"] = None\n',
+     [T + "R2GateEvidenceTests.test_missing_pgo_still_counts_and_reports_none"]),
+    ("f086-supplied-pgo-unvalidated",
+     "            if path is None:\n                continue\n            item: dict",
+     '            if path is None or kind == "pgo-provenance":\n                continue\n            item: dict',
+     [T + "R2GateEvidenceTests.test_supplied_invalid_pgo_still_fails"]),
+    ("f086-pgo-verdict-lenient",
+     'report["pgo"] = "use" if pgo_item.get("status") == "pass" else "unverified"', 'report["pgo"] = "use"',
+     [T + "R2GateEvidenceTests.test_supplied_invalid_pgo_still_fails"]),
+    ("f086-sbom-commit-unbound", 'if rc_commit is not None and sgate["commits"] != [rc_commit]:', "if False:",
+     [T + "SbomCommitBindingTests"]),
+    ("f086-sbom-extra-commit-allowed", 'sgate["commits"] != [rc_commit]:', 'rc_commit not in sgate["commits"]:',
+     [T + "SbomCommitBindingTests"]),
+]
+
+# Mutants of the F-086 producer (package_rc.py). Never select
+# test_end_to_end_package_and_evidence_qualify_with_rc: it needs the in-repo RC hook path.
+PKG_MUTANTS: list[tuple[str, str, str, list[str]]] = [
+    ("pkg-required-binaries-unchecked", "    if missing:\n", "    if False:\n",
+     [P + "PackageTests.test_rc_missing_required_binary_is_refused"]),
+    ("pkg-tar-unsorted", "for name in sorted(files, key=lambda n: n.encode()):", "for name in files:",
+     [P + "PackageTests.test_tarball_is_deterministic_sorted_and_pax_free"]),
+    ("pkg-tar-owner-leaks", "ti.uid = ti.gid = 0", "ti.uid = ti.gid = 1",
+     [P + "PackageTests.test_tarball_is_deterministic_sorted_and_pax_free"]),
+    ("pkg-gzip-mtime-leaks", "mtime=0, compresslevel=9", "compresslevel=9",
+     [P + "PackageTests.test_tarball_is_deterministic_sorted_and_pax_free"]),
+    ("pkg-sbom-crate-checksum-dropped", '            comp["hashes"] = [{"alg": "SHA-256", "content": c["checksum"]}]\n',
+     "            pass\n", [P + "PackageTests.test_sbom_lists_every_cargo_lock_package_and_binds_commit"]),
+    ("pkg-sbom-commit-unbound", "{\"name\": qa.SBOM_COMMIT_PROPERTY, \"value\": commit}",
+     "{\"name\": \"rustkube:source\", \"value\": commit}",
+     [P + "PackageTests.test_sbom_lists_every_cargo_lock_package_and_binds_commit"]),
+    ("pkg-sbom-clash-ignored", "    if clash:\n", "    if False:\n",
+     [P + "PackageTests.test_crate_checksum_named_like_a_binary_is_refused"]),
+    ("pkg-cargo-lock-checksum-unchecked", 'if "checksum" in ent and not _HEX64.fullmatch(ent["checksum"]):', "if False:",
+     [P + "PackageTests.test_bad_cargo_lock_is_refused"]),
+    ("pkg-conformance-result-lenient",
+     'ok = v["conformance-100-run"] == "PASS" and passed == total and not v["reasons"]', "ok = passed > 0",
+     [P + "EvidenceTests.test_conformance_failures_are_never_pass"]),
+    ("pkg-chaos-binary-unbound", "    if got != want:\n", "    if False:\n",
+     [P + "EvidenceTests.test_chaos_unbound_report_is_refused"]),
+    ("pkg-chaos-rc-block-unchecked", "        if bad:\n", "        if False:\n",
+     [P + "EvidenceTests.test_chaos_unbound_report_is_refused"]),
+    ("pkg-chaos-outcome-unchecked", 'ok = (rep.get("outcome") == "PASS" and ', "ok = (",
+     [P + "EvidenceTests.test_chaos_non_pass_source_is_never_pass"]),
+    ("pkg-chaos-counts-unchecked", ' and rep.get("counts_for_gate") is True', "",
+     [P + "EvidenceTests.test_chaos_non_pass_source_is_never_pass"]),
+    ("pkg-chaos-scenarios-unchecked", "and passed > 0 and failed == 0)", ")",
+     [P + "EvidenceTests.test_chaos_non_pass_source_is_never_pass"]),
+    ("pkg-three-node-commit-unbound", 'if m.get("commit") != manifest["commit"]:', "if False:",
+     [P + "EvidenceTests.test_three_node_unbound_or_malformed_is_refused"]),
+    ("pkg-three-node-binary-unbound", 'if rec is None or rec["sha256"] != sha:', "if False:",
+     [P + "EvidenceTests.test_three_node_unbound_or_malformed_is_refused"]),
+    ("pkg-three-node-count-unchecked", "len(nodes) != qa.THREE_NODE_COUNT:", "len(nodes) < 1:",
+     [P + "EvidenceTests.test_three_node_unbound_or_malformed_is_refused"]),
+    ("pkg-three-node-budget-ignored", 'doc.update(result="fail" if problems else "pass"', 'doc.update(result="pass"',
+     [P + "EvidenceTests.test_three_node_pass_and_budget_fail"]),
 ]
 
 
@@ -551,13 +614,14 @@ def run_tests(workdir: pathlib.Path, tests: list[str], py_flags: list[str]) -> t
     return r.returncode, (r.stdout + r.stderr)[-1500:]
 
 
-def prepare(root: pathlib.Path, name: str, old: str | None, new: str | None) -> pathlib.Path:
+def prepare(root: pathlib.Path, name: str, old: str | None, new: str | None,
+            target_name: str = "qualify_artifact.py") -> pathlib.Path:
     d = root / name
     d.mkdir()
     for f in FILES:
         shutil.copy2(HERE / f, d / f)
     if old is not None and new is not None:
-        target = d / "qualify_artifact.py"
+        target = d / target_name
         src = target.read_text()
         n = src.count(old)
         if n != 1:
@@ -572,7 +636,7 @@ def prepare(root: pathlib.Path, name: str, old: str | None, new: str | None) -> 
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Mutation checks for qualify_artifact.py")
+    ap = argparse.ArgumentParser(description="Mutation checks for qualify_artifact.py + package_rc.py")
     ap.add_argument("--json", action="store_true", help="print a JSON summary on stdout")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
     ap.add_argument("-O", dest="opt", action="count", default=0, help="run tests with python -O / -OO")
@@ -580,23 +644,24 @@ def main(argv: list[str] | None = None) -> int:
     py_flags = ["-" + "O" * ns.opt] if ns.opt else []
     t0 = time.monotonic()
     results: list[dict[str, object]] = []
-    ids = [m[0] for m in MUTANTS]
+    mutants = [(*m, "qualify_artifact.py") for m in MUTANTS] + [(*m, "package_rc.py") for m in PKG_MUTANTS]
+    ids = [m[0] for m in mutants]
     if len(set(ids)) != len(ids):
         sys.stderr.write("duplicate mutant ids\n")
         return 2
     with tempfile.TemporaryDirectory(prefix="rk-qualify-mut-") as td:
         root = pathlib.Path(td)
-        all_tests = sorted({t for m in MUTANTS for t in m[3]})
+        all_tests = sorted({t for m in mutants for t in m[3]})
         base = prepare(root, "baseline", None, None)
         rc, out = run_tests(base, all_tests, py_flags)
         if rc != 0:
             sys.stderr.write(f"baseline (unmutated) selection FAILED; mutation results would be meaningless:\n{out}\n")
             return 2
 
-        def one(m: tuple[str, str, str, list[str]]) -> dict[str, object]:
-            mid, old, new, tests = m
+        def one(m: tuple[str, str, str, list[str], str]) -> dict[str, object]:
+            mid, old, new, tests, target = m
             try:
-                d = prepare(root, mid, old, new)
+                d = prepare(root, mid, old, new, target)
             except ValueError as e:
                 return {"id": mid, "status": "invalid", "detail": str(e)}
             rc, out = run_tests(d, tests, py_flags)
@@ -604,7 +669,7 @@ def main(argv: list[str] | None = None) -> int:
                     **({} if rc != 0 else {"detail": out})}
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, ns.jobs)) as ex:
-            results = list(ex.map(one, MUTANTS))
+            results = list(ex.map(one, mutants))
     killed = sum(1 for r in results if r["status"] == "killed")
     for r in results:
         sys.stderr.write(f"mutant {r['id']:<34} {str(r['status']).upper()}\n")

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Phase-3 test-gate `test-release-artifact-qualify`: qualify the exact release artifact.
 
-Inspects ONE release artifact directory (`--bin-dir`, e.g. the output of
-`scripts/build-release.sh` with `RUSTKUBE_PGO_USE`) and fails closed unless
-every gate passes:
+Inspects ONE release artifact (`--tarball`, normally the deterministic tarball that
+`package_rc.py package` builds from a cut release candidate's `bin/`, or a
+smoke-only `--bin-dir`) and fails closed unless every gate passes:
 
   1. inventory  -- every shipped release binary (rustkube, rustkube-server-single,
                    rustkube-rt, rustkube-launch, rustkube-anchor) is present, a
@@ -27,6 +27,14 @@ every gate passes:
                    `/readyz == 200` and idle `VmRSS`, checks `/version`, runs
                    ConfigMap CRUD + Watch, sends SIGTERM and requires rc == 0,
                    no surviving process-group members and zero leaked temp files.
+  6. evidence   -- the SBOM (`--sbom`, exact SHA-256 of every binary; with `--rc` it must
+                   also bind `rustkube:commit` to the RC commit) and the conformance, chaos and
+                   three-node-efficiency `rustkube.release-evidence/v1` docs, all bound to
+                   `artifact_digest`. PGO is NOT required (supervisor ruling 2026-12-08, homelab
+                   cutover): `--pgo-provenance` is optional and informational; the report says
+                   `"pgo": "none"` when it is absent, but a supplied doc must still be valid and
+                   digest-bound or the run FAILs. `package_rc.py` produces all of these after the
+                   cut from the RC's own binaries and gate outputs (no rebuild).
 
 Writes a structured JSON report (`--report-out`). Exit codes: 0 PASS
 (full qualification, `counts_for_gate: true`), 1 FAIL or PARTIAL-PASS
@@ -155,10 +163,17 @@ EVIDENCE_MAX_BYTES = 16 * MIB
 
 # Release-qualification evidence required by docs/build-graph/graph.yaml node
 # `test-release-artifact-qualify` (exit_criteria; test_unit.py guards drift). A full
-# `counts_for_gate: true` PASS needs ALL of it, verified and bound to `artifact_digest`.
+# `counts_for_gate: true` PASS needs ALL required evidence, verified and bound to `artifact_digest`.
+# PGO is optional (supervisor ruling 2026-12-08): absent -> report `"pgo": "none"` and the gate can
+# still count; supplied -> validated exactly like required evidence (an invalid doc FAILs the run).
 EVIDENCE_SCHEMA = "rustkube.release-evidence/v1"
 EVIDENCE_KINDS: tuple[str, ...] = ("pgo-provenance", "conformance", "chaos", "three-node-efficiency")
-REQUIRED_GATE_EVIDENCE: tuple[str, ...] = ("tarball", "sbom") + EVIDENCE_KINDS
+OPTIONAL_EVIDENCE: tuple[str, ...] = ("pgo-provenance",)
+REQUIRED_GATE_EVIDENCE: tuple[str, ...] = ("tarball", "sbom") + tuple(
+    k for k in EVIDENCE_KINDS if k not in OPTIONAL_EVIDENCE
+)
+# SBOM -> RC commit binding (CycloneDX metadata.properties / SPDX creationInfo.comment).
+SBOM_COMMIT_PROPERTY = "rustkube:commit"
 THREE_NODE_COUNT = 3
 # "3-node PSS <= 384 MiB hard ceiling": the SUM of the three control-plane nodes' PSS, not per node.
 MAX_CLUSTER_PSS_MIB = 384.0
@@ -2872,6 +2887,22 @@ def sbom_declared_digests(doc: Any) -> tuple[str, dict[str, set[str]]]:
     return fmt, declared
 
 
+def sbom_declared_commits(doc: Any) -> list[str]:
+    """Every source commit the SBOM declares via `rustkube:commit` (sorted, de-duplicated)."""
+    out: set[str] = set()
+    if not isinstance(doc, dict):
+        return []
+    meta = doc.get("metadata")
+    props = meta.get("properties") if isinstance(meta, dict) else None
+    for p in props if isinstance(props, list) else []:
+        if isinstance(p, dict) and p.get("name") == SBOM_COMMIT_PROPERTY and isinstance(p.get("value"), str):
+            out.add(p["value"])
+    ci = doc.get("creationInfo")
+    if isinstance(ci, dict) and isinstance(ci.get("comment"), str):
+        out.update(re.findall(re.escape(SBOM_COMMIT_PROPERTY) + r"=(\S+)", ci["comment"]))
+    return sorted(out)
+
+
 def verify_sbom(doc: Any, digests: dict[str, str]) -> tuple[str, list[tuple[str, str, str | None]]]:
     """Every qualified binary must be declared with EXACTLY its SHA-256 (and no other digest)."""
     fmt, declared = sbom_declared_digests(doc)
@@ -3457,13 +3488,20 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
             try:
                 sraw = _read_input_file(opts.sbom, SBOM_MAX_BYTES)
                 sgate["sha256"] = hashlib.sha256(sraw).hexdigest()
-                fmt, sproblems = verify_sbom(json.loads(sraw.decode("utf-8")), digests)
+                sdoc = json.loads(sraw.decode("utf-8"))
+                fmt, sproblems = verify_sbom(sdoc, digests)
             except (OSError, ValueError, UnicodeDecodeError) as e:
                 fails.append(Failure("sbom", "sbom-invalid", f"{opts.sbom}: {type(e).__name__}: {e}"))
             else:
                 sgate["format"] = fmt
                 for code, detail, name in sproblems:
                     fails.append(Failure("sbom", code, detail, name))
+                # With --rc the SBOM must be generated from THIS RC's commit (and no other).
+                sgate["commits"] = sbom_declared_commits(sdoc)
+                rc_commit = (report.get("rc") or {}).get("commit")
+                if rc_commit is not None and sgate["commits"] != [rc_commit]:
+                    fails.append(Failure("sbom", "sbom-commit-mismatch",
+                                         f"SBOM {SBOM_COMMIT_PROPERTY} {sgate['commits']} != RC commit {rc_commit}"))
             sgate["status"] = _gate(fails, "sbom")
             report["gates"]["sbom"] = sgate
 
@@ -3508,7 +3546,7 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
         report["gates"]["elf"] = egate
         report["gates"]["inventory"]["status"] = _gate(fails, "inventory")
 
-        # Gate 3b: digest-bound release evidence (PGO provenance, conformance, chaos, 3-node).
+        # Gate 3b: digest-bound release evidence (conformance, chaos, 3-node; optional PGO provenance).
         evgate: dict[str, Any] = {"items": {}}
         for kind, path in opts.evidence_paths().items():
             if path is None:
@@ -3680,6 +3718,12 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
     if opts.expect_version is None:
         partial_reasons.append("version-unpinned")
     missing_evidence = opts.missing_evidence()
+    # PGO is informational (never blocks counts_for_gate when absent); a supplied doc is validated above.
+    pgo_item = ((report["gates"].get("evidence") or {}).get("items") or {}).get("pgo-provenance") or {}
+    if opts.pgo_provenance is None:
+        report["pgo"] = "none"
+    else:
+        report["pgo"] = "use" if pgo_item.get("status") == "pass" else "unverified"
 
     report["failures"] = [f.to_json() for f in fails]
     report["partial_reasons"] = partial_reasons
@@ -3734,8 +3778,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="release artifact directory (smoke-only: counts_for_gate stays false)")
     src.add_argument("--tarball", type=pathlib.Path,
                      help="release tarball; extracted strictly (no traversal/links/special files/duplicates)")
-    ap.add_argument("--sbom", type=pathlib.Path, help="SPDX or CycloneDX JSON declaring every binary's SHA-256")
-    ap.add_argument("--pgo-provenance", type=pathlib.Path, help=f"{EVIDENCE_SCHEMA} pgo-provenance JSON")
+    ap.add_argument("--sbom", type=pathlib.Path,
+                    help="SPDX or CycloneDX JSON declaring every binary's SHA-256 (+ rustkube:commit with --rc)")
+    ap.add_argument("--pgo-provenance", type=pathlib.Path,
+                    help=f"optional {EVIDENCE_SCHEMA} pgo-provenance JSON (absent: report pgo=none; invalid: FAIL)")
     ap.add_argument("--conformance-evidence", type=pathlib.Path, help=f"{EVIDENCE_SCHEMA} conformance JSON")
     ap.add_argument("--chaos-evidence", type=pathlib.Path, help=f"{EVIDENCE_SCHEMA} chaos JSON")
     ap.add_argument("--three-node-evidence", type=pathlib.Path, help=f"{EVIDENCE_SCHEMA} three-node-efficiency JSON")
