@@ -593,10 +593,10 @@ class ContractTests(Base):
         self.assertIn("SourceDiscoveryFailed", vrs)
         self.assertEqual(ss.VERIFY_INCOMPLETE_DIFF_KINDS, frozenset(("target_gvr_unavailable", "source_discovery_failed")))
 
-    def test_metrics_fixture_parses_all_eighteen(self) -> None:
+    def test_metrics_fixture_parses_all_nineteen(self) -> None:
         values, problems = ss.mirror_metrics(ss.parse_prometheus(METRICS))
         self.assertEqual(problems, [])
-        self.assertEqual(len(values), 18)
+        self.assertEqual(len(values), 19)
         self.assertEqual(values["rk_shadow_mirror_unhealthy_watchers"], 0)
         self.assertEqual(values["rk_shadow_mirror_bootstrap_complete"], 1)
 
@@ -6902,7 +6902,7 @@ class R7UnitNameRuleTests(WatchdogHelpers):
 
 #: The merged ``rustkube-server-ha`` CLI as of the latest wave5-batch ``cli.rs`` USAGE change
 #: (rebased R10): the commit whose USAGE the fixture copies.
-HA_CLI_COMMIT = "ea993274"
+HA_CLI_COMMIT = "848fa9a6"
 USAGE_OPEN = 'pub const USAGE: &str = "\\\n'
 
 
@@ -6928,7 +6928,7 @@ class R8HaUsageFixtureTests(unittest.TestCase):
     def test_fixture_is_byte_identical_to_the_merged_ha_usage(self) -> None:
         usage = usage_from_cli_rs(self.shipped_cli_rs())
         self.assertIn("--ha-cluster", usage)
-        self.assertEqual(len(usage.splitlines()), 165)
+        self.assertEqual(len(usage.splitlines()), 182)
         self.assertEqual(SERVER_HELP, usage)
         self.assertEqual(set(ss.VOTER_REQUIRED_SERVER_FLAGS) - ss.parse_usage_flags(usage), set())
 
