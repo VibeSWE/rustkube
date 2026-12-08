@@ -751,7 +751,7 @@ impl MvccCacher {
         let (floor, forced) = {
             let mut ring = write(&core.ring);
             let before = ring.forced_evictions();
-            let floor = push(&mut *ring, now);
+            let floor = push(&mut ring, now);
             (floor, ring.forced_evictions().saturating_sub(before))
         };
         let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
