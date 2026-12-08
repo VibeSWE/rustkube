@@ -62,8 +62,8 @@ mod node_proxy;
 pub mod node_role;
 mod node_stream;
 pub mod pki;
-#[cfg(target_os = "linux")]
-mod proxy_owner;
+#[cfg(unix)]
+pub mod proxy_owner;
 pub mod rbac_migration;
 pub mod reseal;
 pub mod server;

@@ -23,6 +23,10 @@
 //! `O_NONBLOCK`, so it cannot stall startup), a file of another uid or with
 //! group/world access, or a malformed marker is an error, never silently
 //! replaced.
+//!
+//! Shared by every `rk-proxy` host: the embedded node of
+//! `rustkube-server-single` and the `rustkube agent` worker
+//! (`rustkube::agent`), each under its own `--data-dir`.
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
@@ -38,7 +42,7 @@ use rustix::io::Errno;
 use crate::error::{ServerError, err_io};
 
 /// Marker file name inside `--data-dir`.
-pub(crate) const OWNER_MARKER_FILE: &str = "proxy-table-owner.v1";
+pub const OWNER_MARKER_FILE: &str = "proxy-table-owner.v1";
 /// Prefix of the per-writer temp names the marker is written through
 /// ([`temp_name`]).
 const OWNER_MARKER_TMP_PREFIX: &str = ".proxy-table-owner.v1.tmp.";
@@ -65,7 +69,7 @@ fn temp_name() -> String {
 ///
 /// # Errors
 /// [`ServerError`] when the marker cannot be loaded, persisted or adopted.
-pub(crate) fn adopt_persisted_owner_marker<B: NftBackend>(
+pub fn adopt_persisted_owner_marker<B: NftBackend>(
     proxy: ProxyController<B>,
     data_dir: &Path,
 ) -> Result<ProxyController<B>, ServerError> {
@@ -81,10 +85,7 @@ pub(crate) fn adopt_persisted_owner_marker<B: NftBackend>(
 /// # Errors
 /// [`ServerError`] for an untrusted or malformed persisted marker, an
 /// invalid `fresh`, or any I/O failure (including the directory `fsync`).
-pub(crate) fn load_or_persist_owner_marker(
-    data_dir: &Path,
-    fresh: &[u8],
-) -> Result<Vec<u8>, ServerError> {
+pub fn load_or_persist_owner_marker(data_dir: &Path, fresh: &[u8]) -> Result<Vec<u8>, ServerError> {
     load_or_persist_with(data_dir, fresh, &|| {})
 }
 

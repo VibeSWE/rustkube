@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -1897,6 +1897,9 @@ struct FakeNftInner {
     pinned_conflicts: usize,
 }
 
+/// Source of [`FakeNftBackend`] ownership scopes.
+static FAKE_OWNERSHIP_SCOPES: AtomicU64 = AtomicU64::new(0);
+
 /// Deterministic in-memory transactional `nf_tables` verifier for testing.
 ///
 /// * Wire-encodes EVERY transaction through [`NftTransaction::encode`] so wire
@@ -1907,6 +1910,9 @@ struct FakeNftInner {
 ///   fault injection (`inject_error`) for testing desync recovery & genid retries.
 pub struct FakeNftBackend {
     inner: Mutex<FakeNftInner>,
+    /// Process-unique id of this in-memory ruleset: scopes its
+    /// [`Self::acquire_table_ownership`] locks.
+    ownership_scope: u64,
 }
 
 impl Default for FakeNftBackend {
@@ -1931,7 +1937,29 @@ impl FakeNftBackend {
                 after_probe_reseed: VecDeque::new(),
                 pinned_conflicts: 0,
             }),
+            ownership_scope: FAKE_OWNERSHIP_SCOPES.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    /// Exclusive ownership of `inet <table>` in **this** in-memory ruleset
+    /// (the fake's counterpart of the kernel's per-netns
+    /// [`crate::TableOwnership::acquire`]): an abstract `AF_UNIX` lock named
+    /// after this process and backend instance, so independent fakes —
+    /// in one process or in concurrent test processes sharing a network
+    /// namespace — never contend, while two proxies on the SAME fake (or a
+    /// restart racing a still-live predecessor) are refused exactly like
+    /// two live instances in one netns. Released on drop, like the real
+    /// lock.
+    ///
+    /// # Errors
+    /// As [`crate::TableOwnership::acquire`].
+    pub fn acquire_table_ownership(&self, table: &str) -> Result<crate::TableOwnership, NftError> {
+        let lock_name = format!(
+            "rk-nft-fake/{:x}/{:x}/{table}",
+            std::process::id(),
+            self.ownership_scope
+        );
+        crate::TableOwnership::acquire_named(&lock_name, table)
     }
 
     /// Overrides the maximum single-datagram wire size enforced by this verifier
