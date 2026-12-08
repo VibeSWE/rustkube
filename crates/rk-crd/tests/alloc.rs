@@ -488,3 +488,445 @@ fn conversion_allocation_probe() {
         "CONVERSION_ALLOC measured {n}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Golden digest: every externally visible output of the hot paths above,
+// captured from the code before the performance changes.
+// ---------------------------------------------------------------------------
+
+/// FNV-1a 64.
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 ^= u64::from(x);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // Length-delimit every field.
+        for &x in &(b.len() as u64).to_le_bytes() {
+            self.0 ^= u64::from(x);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    fn json(&mut self, v: &Value) {
+        self.bytes(&serde_json::to_vec(v).unwrap());
+    }
+}
+
+fn hash_causes(h: &mut Fnv, out: &[StatusCause]) {
+    h.u64(out.len() as u64);
+    for c in out {
+        h.str(&c.reason);
+        h.str(&c.field);
+        h.str(&c.message);
+    }
+}
+
+/// A version without printer columns (default `Name` / `Age`).
+fn plain_version() -> CompiledVersion {
+    decode_version(&json!({
+        "name": "v1", "served": true, "storage": true,
+        "schema": table_schema()
+    }))
+}
+
+/// Rule failures (every reason, relative and absolute `fieldPath`s,
+/// `messageExpression`, map keys, multi-digit and nested list indices),
+/// ratcheting, `oldSelf` correlation (string and integer map keys,
+/// reordered, duplicated, missing and mistyped keys) and runtime budget
+/// exhaustion.
+fn golden_cel(h: &mut Fnv) {
+    let tree = match CelTree::compile(
+        &cel_schema(),
+        &FieldPath::new("spec.versions[0].schema.openAPIV3Schema"),
+    ) {
+        Ok(t) => t,
+        Err(errs) => {
+            h.str("compile-error");
+            for e in &errs {
+                h.str(&e.path);
+                h.str(&e.rule);
+                h.str(&e.message);
+            }
+            return;
+        }
+    };
+    h.u64(tree.rule_count() as u64);
+    h.u64(tree.total_cost());
+    let good = cel_cr("w1", "1", 1, 3);
+    let mut grown = good.clone();
+    grown["metadata"]["resourceVersion"] = json!("2");
+    let mut bad = good.clone();
+    bad["metadata"]["name"] = json!("x1");
+    bad["spec"]["min"] = json!(9);
+    bad["spec"]["max"] = json!(1);
+    bad["spec"]["mode"] = json!("bad");
+    bad["spec"]["ports"][12]["port"] = json!(0);
+    bad["spec"]["labels"]["a b"] = json!("");
+    bad["spec"]["labels"]["k3"] = json!("");
+    bad["spec"]["tags"][7] = json!("dup");
+    bad["spec"]["nested"]["deep"]["count"] = json!(5000);
+    bad["spec"]["matrix"][0][1] = json!(-1);
+    bad["spec"]["matrix"][2][11] = json!(-3);
+    let mut bad_rv = bad.clone();
+    bad_rv["metadata"]["resourceVersion"] = json!("7");
+    let mut shrunk = grown.clone();
+    shrunk["spec"]["nested"]["deep"]["count"] = json!(1);
+    shrunk["spec"]["ports"][3]["port"] = json!(99);
+    shrunk["spec"]["mode"] = json!("b");
+    shrunk["spec"]["slots"][2]["v"] = json!(-5);
+    let mut reordered = grown.clone();
+    if let Some(ps) = reordered["spec"]["ports"].as_array_mut() {
+        ps.reverse();
+    }
+    reordered["spec"]["ports"][0]["port"] = json!(1);
+    reordered["spec"]["ports"][11]["port"] = json!(2);
+    let mut dup = grown.clone();
+    dup["spec"]["ports"][5]["name"] = json!("p4");
+    if let Some(m) = dup["spec"]["ports"][6].as_object_mut() {
+        drop(m.remove("name"));
+    }
+    dup["spec"]["slots"][1]["id"] = json!("2");
+    dup["spec"]["slots"][3]["v"] = json!(0);
+    let mut wrong_kind = good.clone();
+    wrong_kind["spec"]["ports"] = json!({"p0": {"name": "p0", "port": 1}});
+    wrong_kind["spec"]["slots"] = json!("none");
+    let docs: Vec<DynDoc> = [
+        &good,
+        &grown,
+        &bad,
+        &bad_rv,
+        &shrunk,
+        &reordered,
+        &dup,
+        &wrong_kind,
+    ]
+    .into_iter()
+    .map(doc)
+    .collect();
+    let [good, grown, bad, bad_rv, shrunk, reordered, dup, wrong_kind] = &docs[..] else {
+        panic!("eight fixtures");
+    };
+    let cases: [(&DynDoc, Option<&DynDoc>); 13] = [
+        (good, None),
+        (bad, None),
+        (bad, Some(bad)),
+        (bad_rv, Some(bad)),
+        (bad, Some(good)),
+        (good, Some(bad)),
+        (shrunk, Some(grown)),
+        (grown, Some(shrunk)),
+        (reordered, Some(grown)),
+        (dup, Some(grown)),
+        (grown, Some(dup)),
+        (grown, Some(wrong_kind)),
+        (wrong_kind, Some(grown)),
+    ];
+    let mut out = Vec::new();
+    for (new, old) in cases {
+        out.clear();
+        tree.validate(new.root_ref(), old.map(DynDoc::root_ref), &mut out);
+        hash_causes(h, &out);
+    }
+    for budget in [0, 1, 3, 7, 20, 64, 300, 2000] {
+        for (new, old) in [(bad, None), (shrunk, Some(grown)), (dup, Some(grown))] {
+            out.clear();
+            let left = tree.validate_with_budget(
+                new.root_ref(),
+                old.map(DynDoc::root_ref),
+                &mut out,
+                budget,
+            );
+            h.u64(left);
+            hash_causes(h, &out);
+        }
+    }
+}
+
+/// Rule tree compilation: successes (rule count, static cost) and every
+/// kind of compile error (paths, rule sources, messages).
+fn golden_cel_compile(h: &mut Fnv) {
+    let unbounded = |max_items: Option<u64>, max_props: Option<u64>| {
+        let mut list = json!({
+            "type": "array",
+            "items": {"type": "string", "maxLength": 8,
+                "x-kubernetes-validations": [{"rule": "self.size() > 1"}]}
+        });
+        if let Some(m) = max_items {
+            list["maxItems"] = m.into();
+        }
+        let mut map = json!({"type": "object", "additionalProperties": list});
+        if let Some(m) = max_props {
+            map["maxProperties"] = m.into();
+        }
+        json!({"type": "object", "properties": {"spec": map}})
+    };
+    let old_self_list = |list_type: &str| {
+        let v = json!({"type": "integer",
+            "x-kubernetes-validations": [{"rule": "self >= oldSelf"}]});
+        let items = json!({"type": "object", "properties": {"name": {"type": "string"}, "v": v}});
+        json!({"type": "object", "properties": {"spec": {"type": "object", "properties": {
+            "items": {"type": "array", "maxItems": 4, "x-kubernetes-list-type": list_type,
+                "items": items}
+        }}}})
+    };
+    let schemas = [
+        cel_schema(),
+        json!({"type": "object", "properties": {"spec": {"type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "x-kubernetes-validations": [{"rule": "self.nope > 1"}, {"rule": "self.a >"},
+                {"rule": "  "}, {"rule": "self.a > 1", "messageExpression": "1 +"}]}}}),
+        json!({"type": "object",
+            "x-kubernetes-validations": [{"rule": ""}, {"rule": "self.spec.x == 1"}],
+            "properties": {"spec": {"type": "object", "properties": {"x": {"type": "integer"}}}}}),
+        old_self_list("atomic"),
+        old_self_list("set"),
+        old_self_list("map"),
+        unbounded(Some(1), Some(1)),
+        unbounded(Some(10), Some(3)),
+        unbounded(None, None),
+        json!({"type": "object", "properties": {"spec": {"type": "object",
+            "x-kubernetes-int-or-string": true}}}),
+        json!({"type": "object", "properties": {"spec": {"type": "object", "properties": {
+            "q": {"x-kubernetes-int-or-string": true,
+                "x-kubernetes-validations": [{"rule": "self == oldSelf"}]}
+        }}}}),
+    ];
+    for s in &schemas {
+        match CelTree::compile(
+            s,
+            &FieldPath::new("spec.versions[0].schema.openAPIV3Schema"),
+        ) {
+            Ok(t) => {
+                h.str("ok");
+                h.u64(t.rule_count() as u64);
+                h.u64(t.total_cost());
+                h.u64(u64::from(t.is_empty()));
+            }
+            Err(errs) => {
+                h.str("err");
+                h.u64(errs.len() as u64);
+                for e in &errs {
+                    h.str(&e.path);
+                    h.str(&e.rule);
+                    h.str(&e.message);
+                }
+            }
+        }
+    }
+}
+
+/// `Table` bytes for every column type, odd cell values, every
+/// `includeObject`, with and without headers, both meta versions.
+fn golden_table(h: &mut Fnv) {
+    let ver = table_version();
+    let plain = plain_version();
+    let mut items: Vec<Value> = (0..3).map(table_obj).collect();
+    items.push(json!({"metadata": {"name": "bare"}}));
+    items.push(json!({
+        "apiVersion": "example.com/v1", "kind": "Widget",
+        "metadata": {"name": "odd", "creationTimestamp": "bogus"},
+        "spec": {"mode": {"a": [1, 2.5, null], "b": "q\"\u{e9}"}, "max": 3.7, "ratio": 2,
+            "on": "yes", "ports": []}
+    }));
+    items.push(json!({
+        "metadata": {"name": 7, "creationTimestamp": "0001-01-01T00:00:00Z"},
+        "spec": {"mode": null, "max": "12", "ratio": "x", "on": false,
+            "ports": [{"name": "a\"b\u{e9}", "port": 1}]}
+    }));
+    items.push(json!({
+        "metadata": {"name": "big", "creationTimestamp": "2020-01-01T00:00:00Z"},
+        "spec": {"mode": 12.5, "max": 18_446_744_073_709_551_615_u64, "ratio": -0.0,
+            "on": true, "ports": {"x": 1}}
+    }));
+    let meta = TableListMeta {
+        resource_version: "42".to_owned(),
+        continue_: "c1".to_owned(),
+        remaining_item_count: Some(9),
+    };
+    for v in [&ver, &plain] {
+        for include_object in [
+            IncludeObject::None,
+            IncludeObject::Object,
+            IncludeObject::Metadata,
+        ] {
+            for no_headers in [false, true] {
+                for meta_api_version in ["meta.k8s.io/v1", "meta.k8s.io/v1beta1"] {
+                    let opts = TableOpts {
+                        meta_api_version,
+                        include_object,
+                        no_headers,
+                        now_unix: 1_700_000_000,
+                    };
+                    h.json(&rk_crd::table::table(v, &items, &meta, &opts));
+                    for o in &items {
+                        h.json(&rk_crd::table::row(v, o, &opts));
+                    }
+                }
+            }
+        }
+    }
+    let opts = TableOpts {
+        meta_api_version: "meta.k8s.io/v1",
+        include_object: IncludeObject::Metadata,
+        no_headers: false,
+        now_unix: 0,
+    };
+    h.json(&rk_crd::table::table(
+        &ver,
+        core::iter::empty::<&Value>(),
+        &TableListMeta::default(),
+        &opts,
+    ));
+}
+
+/// `ConversionReview` request bodies (the per-call `uid` normalised) and
+/// every response verification outcome.
+fn golden_conversion(h: &mut Fnv) {
+    let mut inputs: Vec<Value> = (0..3).map(conv_input).collect();
+    inputs.push(
+        json!({"apiVersion": "example.com/v1", "kind": "Widget", "metadata": {},
+        "spec": {}}),
+    );
+    let empty: &[Value] = &[];
+    let desired = "example.com/v2";
+    for review_version in [
+        ConversionReviewVersion::V1,
+        ConversionReviewVersion::V1beta1,
+    ] {
+        let conv = converter(review_version);
+        for objs in [&inputs[..], &inputs[..1], empty] {
+            let (body, uid) = conv.review_body(objs, desired);
+            h.str(&String::from_utf8(body).unwrap().replace(&uid, "<uid>"));
+            h.str(uid.trim_end_matches(|c: char| c.is_ascii_digit()));
+        }
+        let uid = "u-1";
+        let ok = conv_response(uid, &inputs);
+        let mut variants: Vec<Vec<u8>> =
+            vec![serde_json::to_vec(&ok).unwrap(), b"not json".to_vec()];
+        let edits: Vec<Box<dyn Fn(&mut Value)>> = vec![
+            Box::new(|v: &mut Value| v["kind"] = json!("Other")),
+            Box::new(|v: &mut Value| v["apiVersion"] = json!("apiextensions.k8s.io/v1beta1")),
+            Box::new(|v: &mut Value| drop(v.as_object_mut().unwrap().remove("response"))),
+            Box::new(|v: &mut Value| v["response"]["uid"] = json!("other")),
+            Box::new(|v: &mut Value| {
+                v["response"]["result"] = json!({"status": "Failure", "message": "boom"});
+            }),
+            Box::new(|v: &mut Value| v["response"]["result"] = json!({})),
+            Box::new(|v: &mut Value| {
+                drop(
+                    v["response"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("convertedObjects"),
+                );
+            }),
+            Box::new(|v: &mut Value| v["response"]["convertedObjects"] = json!({"a": 1})),
+            Box::new(|v: &mut Value| {
+                drop(
+                    v["response"]["convertedObjects"]
+                        .as_array_mut()
+                        .unwrap()
+                        .pop(),
+                );
+            }),
+            Box::new(|v: &mut Value| v["response"]["convertedObjects"][1] = json!(5)),
+            Box::new(|v: &mut Value| {
+                v["response"]["convertedObjects"][0]["apiVersion"] = json!("example.com/v1");
+            }),
+            Box::new(|v: &mut Value| {
+                v["response"]["convertedObjects"][1]["kind"] = json!("Gadget");
+            }),
+            Box::new(|v: &mut Value| {
+                v["response"]["convertedObjects"][0]["metadata"]["name"] = json!("zz");
+            }),
+            Box::new(|v: &mut Value| {
+                v["response"]["convertedObjects"][2]["metadata"]["namespace"] = json!("x");
+            }),
+            Box::new(|v: &mut Value| {
+                v["response"]["convertedObjects"][1]["metadata"]["uid"] = json!("u9");
+            }),
+            Box::new(|v: &mut Value| {
+                v["response"]["convertedObjects"][0]["metadata"]["labels"] =
+                    json!({"bad key!": "x"});
+            }),
+            Box::new(|v: &mut Value| {
+                v["response"]["convertedObjects"][0]["metadata"]["labels"] = json!({"a": 1});
+            }),
+            Box::new(|v: &mut Value| {
+                v["response"]["convertedObjects"][0]["metadata"]["labels"] = json!(["a"]);
+            }),
+            Box::new(|v: &mut Value| {
+                v["response"]["convertedObjects"][0]["metadata"]["annotations"] = json!("a");
+            }),
+            Box::new(|v: &mut Value| {
+                let m = &mut v["response"]["convertedObjects"][1]["metadata"];
+                m["annotations"] = Value::Null;
+                drop(m.as_object_mut().unwrap().remove("labels"));
+            }),
+            Box::new(|v: &mut Value| {
+                drop(
+                    v["response"]["convertedObjects"][3]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("metadata"),
+                );
+            }),
+            Box::new(|v: &mut Value| {
+                v["response"]["convertedObjects"][3]["metadata"] = json!("flat");
+            }),
+            Box::new(|v: &mut Value| {
+                v["response"]["convertedObjects"][2]["metadata"]["annotations"] =
+                    json!({"x": "y".repeat(256 * 1024)});
+            }),
+        ];
+        for edit in &edits {
+            let mut v = ok.clone();
+            edit(&mut v);
+            variants.push(serde_json::to_vec(&v).unwrap());
+        }
+        for body in &variants {
+            match conv.verify_response(body, uid, &inputs, desired) {
+                Ok(vs) => {
+                    h.str("ok");
+                    h.u64(vs.len() as u64);
+                    for v in &vs {
+                        h.json(v);
+                    }
+                }
+                Err(e) => {
+                    h.str("err");
+                    h.str(&e);
+                }
+            }
+        }
+    }
+}
+
+/// Byte identity of validation causes, compile errors, `Table`s and
+/// conversion bodies / verified objects. The digest is captured by running
+/// this test unchanged against the pre-change sources (87613e85).
+#[test]
+fn golden_hot_path_outputs() {
+    let mut h = Fnv::new();
+    golden_cel(&mut h);
+    golden_cel_compile(&mut h);
+    golden_table(&mut h);
+    golden_conversion(&mut h);
+    const GOLDEN: u64 = 0; // owner pins from 87613e85
+    assert_eq!(h.0, GOLDEN, "golden digest {:#018x}", h.0);
+}
