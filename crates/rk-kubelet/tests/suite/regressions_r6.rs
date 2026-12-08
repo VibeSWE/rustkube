@@ -236,6 +236,11 @@ async fn corrupt_cni_config_without_journal_never_stops_the_stale_sandbox() {
 
 // ------------------------------------------------------------ P2-1
 
+/// Volume setup failures injected after a kubelet restart: the fast
+/// not-ready retries need ~4.5 s to burn 8 of them, so setup is still
+/// failing at the "before adoption" check 1 s after the first `FailedMount`.
+const FAILED_SETUPS_PAST_THE_CHECK: u32 = 8;
+
 /// The saved status of `name` still carries a container id and `image`.
 fn saved_status_intact(h: &Harness, name: &str, image: &str) -> bool {
     h.pod("web").is_some_and(|p| {
@@ -270,8 +275,11 @@ async fn failed_volume_setup_before_adoption_keeps_the_owed_app_restart() {
             && reported_old_image(&h, "app", "registry.local/app:1.0")
     })
     .await;
-    // Restart; the first volume setups fail.
-    h.vols.fail_setups(3);
+    // Restart; the first volume setups fail. Enough failures that the
+    // fast not-ready retries (100/200/400/800 ms, then 1 s) are still
+    // failing at the check 1 s after the first `FailedMount`; with only 3
+    // they recover (and the owed restart legitimately runs) before it.
+    h.vols.fail_setups(FAILED_SETUPS_PAST_THE_CHECK);
     h.restart_kubelet().await;
     wait_until("volume setup failed", Duration::from_secs(60), || {
         h.has_event("FailedMount", "MountVolume.SetUp failed")
@@ -331,7 +339,7 @@ async fn failed_volume_setup_before_adoption_keeps_the_owed_init_rerun() {
             && reported_old_image(&h, "init", "registry.local/init:1.0")
     })
     .await;
-    h.vols.fail_setups(3);
+    h.vols.fail_setups(FAILED_SETUPS_PAST_THE_CHECK);
     h.restart_kubelet().await;
     wait_until("volume setup failed", Duration::from_secs(60), || {
         h.has_event("FailedMount", "MountVolume.SetUp failed")
