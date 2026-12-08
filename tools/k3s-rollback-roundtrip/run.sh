@@ -349,15 +349,7 @@ EOF
   RK_PID=""
 
   local RKSNAP="$WORK/fence.rksnap"
-  # rustkube-server-single writes <data-dir>/store/{wal,checkpoints} while
-  # rk-raft-store-snapshot (`ctl snapshot save`) expects {rk-wal,rk-checkpoints}
-  # with O_NOFOLLOW; move the fenced store subdirs into a clean staging dir.
-  local SNAP_DIR="$WORK/rk-snap-src"
-  mkdir -p "$SNAP_DIR"
-  mv "$RK_DATA/store/wal" "$SNAP_DIR/rk-wal"
-  mv "$RK_DATA/store/checkpoints" "$SNAP_DIR/rk-checkpoints"
-  chmod 0700 "$SNAP_DIR" "$SNAP_DIR/rk-wal" "$SNAP_DIR/rk-checkpoints"
-  "$RK_BIN" ctl snapshot save "$RKSNAP" --data-dir "$SNAP_DIR" --unsafe-allow-volatile
+  "$RK_BIN" ctl snapshot save "$RKSNAP" --data-dir "$RK_DATA" --unsafe-allow-volatile
 
   # Negative check 1a: export without KMS key must fail closed (exit 6), nothing written.
   if "$RK_BIN" migrate export-snapshot "$RKSNAP" --out "$WORK/no-kms.db" --target-provider identity --skip-rejects >/dev/null 2>&1; then

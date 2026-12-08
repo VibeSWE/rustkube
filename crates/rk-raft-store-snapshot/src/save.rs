@@ -16,18 +16,20 @@
 //! checkpoints are read relative to it) and refuse an output whose pinned parent — or any
 //! directory on its `..` chain — is the data dir or any directory inside it (by
 //! `(dev, ino)` against a scan of the whole data-dir tree, so a bind mount of
-//! `data/rk-checkpoints` is caught too), or that is any of its files at any depth (hard
+//! `data/store/checkpoints` is caught too), or that is any of its files at any depth (hard
 //! link or bind mount), even with `overwrite`. Values are copied as raw bytes:
 //! `k8s:enc:` envelopes stay encrypted and no KMS / AEAD key is ever consulted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use rk_mvcc_cacher::Snapshot;
-use rk_raft_store::checkpoint::{decode_checkpoint, parse_checkpoint_file_name};
+use rk_raft_store::checkpoint::{
+    checkpoint_file_name, decode_checkpoint, parse_checkpoint_file_name,
+};
 use rk_raft_store::{RaftConfig, RaftStore, StoreCapture};
 use rk_store_api::{KvEntry, Revision};
 use rk_wal::device::{SegmentName, parse_segment_name};
@@ -39,14 +41,154 @@ use crate::format::{
     SourceKind, TOOL,
 };
 use crate::fsx::{
-    DataDirLock, OutputFile, SourceDir, list_names, open_file_at, read_bounded, unix_now,
+    DataDirLock, OutputFile, SourceDir, list_names, open_file_at, open_subdir_checked,
+    read_bounded, stat_at, unix_now,
 };
 use crate::manifest::{ClusterManifest, MANIFEST_FILE};
 
-/// WAL directory below a data dir (the `rk-etcd-shim` / `rustkube` layout).
-pub const WAL_SUBDIR: &str = "rk-wal";
-/// Checkpoint directory below a data dir.
-pub const CHECKPOINT_SUBDIR: &str = "rk-checkpoints";
+/// Single-node store subdirectory below a data dir (`<data-dir>/store`).
+pub const STORE_SUBDIR: &str = "store";
+/// HA voter store subdirectory below a data dir (`<data-dir>/ha`).
+pub const HA_SUBDIR: &str = "ha";
+/// Leaf name of the WAL directory inside [`STORE_SUBDIR`] or [`HA_SUBDIR`].
+pub const WAL_DIR_NAME: &str = "wal";
+/// Leaf name of the checkpoint directory inside [`STORE_SUBDIR`] or [`HA_SUBDIR`].
+pub const CHECKPOINT_DIR_NAME: &str = "checkpoints";
+/// WAL directory path relative to a single-node data dir (`store/wal`).
+pub const WAL_SUBDIR: &str = "store/wal";
+/// Checkpoint directory path relative to a single-node data dir (`store/checkpoints`).
+pub const CHECKPOINT_SUBDIR: &str = "store/checkpoints";
+/// Top-level WAL directory of the `rk-etcd-shim` layout (`<data-dir>/rk-wal`, written
+/// by the shipped `rk-etcd-shim` binary's `raft` backend).
+pub const LEGACY_WAL_SUBDIR: &str = "rk-wal";
+/// Top-level checkpoint directory of the `rk-etcd-shim` layout
+/// (`<data-dir>/rk-checkpoints`).
+pub const LEGACY_CHECKPOINT_SUBDIR: &str = "rk-checkpoints";
+
+/// On-disk store layout under a pinned data directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreLayout {
+    /// Single-node store: `<data-dir>/store/{wal,checkpoints}`.
+    Single,
+    /// HA voter store: `<data-dir>/ha/{wal,checkpoints}`.
+    Ha,
+    /// `rk-etcd-shim` store: `<data-dir>/{rk-wal,rk-checkpoints}`.
+    Shim,
+}
+
+impl StoreLayout {
+    /// `(WAL dir, checkpoint dir)` names relative to [`Self::open_base`]'s fd.
+    const fn leaves(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Single | Self::Ha => (WAL_DIR_NAME, CHECKPOINT_DIR_NAME),
+            Self::Shim => (LEGACY_WAL_SUBDIR, LEGACY_CHECKPOINT_SUBDIR),
+        }
+    }
+
+    /// Path of the directory holding [`Self::leaves`].
+    fn base_path(self, data_dir: &Path) -> PathBuf {
+        match self {
+            Self::Single => data_dir.join(STORE_SUBDIR),
+            Self::Ha => data_dir.join(HA_SUBDIR),
+            Self::Shim => data_dir.to_path_buf(),
+        }
+    }
+
+    /// Opens the directory holding [`Self::leaves`] relative to the pinned data dir
+    /// (`O_NOFOLLOW`; the data dir itself for the shim layout).
+    fn open_base(self, src: &SourceDir, data_dir: &Path) -> Result<OwnedFd> {
+        match self {
+            Self::Single => src.subdir(STORE_SUBDIR, "store directory"),
+            Self::Ha => src.subdir(HA_SUBDIR, "HA store directory"),
+            Self::Shim => src
+                .fd
+                .try_clone()
+                .map_err(|e| io_err("duplicate data dir fd", data_dir, e)),
+        }
+    }
+}
+
+/// Classifies `src`'s on-disk layout relative to its pinned fd (`AT_SYMLINK_NOFOLLOW`).
+///
+/// Fails closed with [`ErrorKind::Refused`] when:
+/// * both `store/` and `ha/` exist (ambiguous);
+/// * `store/` or `ha/` coexists with the shim's `rk-wal`/`rk-checkpoints` (ambiguous);
+/// * none of the three layouts exists.
+pub(crate) fn detect_layout(src: &SourceDir) -> Result<StoreLayout> {
+    let fd = src.fd.as_fd();
+    let has_store = stat_at(fd, STORE_SUBDIR, &src.path.join(STORE_SUBDIR))?.is_some();
+    let has_ha = stat_at(fd, HA_SUBDIR, &src.path.join(HA_SUBDIR))?.is_some();
+    let has_legacy = stat_at(fd, LEGACY_WAL_SUBDIR, &src.path.join(LEGACY_WAL_SUBDIR))?.is_some()
+        || stat_at(
+            fd,
+            LEGACY_CHECKPOINT_SUBDIR,
+            &src.path.join(LEGACY_CHECKPOINT_SUBDIR),
+        )?
+        .is_some();
+
+    if has_store && has_ha {
+        return Err(err(
+            ErrorKind::Refused,
+            format!(
+                "`{}` contains both `{STORE_SUBDIR}/` and `{HA_SUBDIR}/` store layouts (ambiguous): pass a data dir holding a single store layout",
+                src.path.display()
+            ),
+        ));
+    }
+    if has_store && has_legacy {
+        return Err(err(
+            ErrorKind::Refused,
+            format!(
+                "`{}` contains both `{STORE_SUBDIR}/` and legacy `{LEGACY_WAL_SUBDIR}`/`{LEGACY_CHECKPOINT_SUBDIR}` directories (ambiguous): remove the unused legacy directories",
+                src.path.display()
+            ),
+        ));
+    }
+    if has_ha && has_legacy {
+        return Err(err(
+            ErrorKind::Refused,
+            format!(
+                "`{}` contains both `{HA_SUBDIR}/` and legacy `{LEGACY_WAL_SUBDIR}`/`{LEGACY_CHECKPOINT_SUBDIR}` directories (ambiguous): remove the unused legacy directories",
+                src.path.display()
+            ),
+        ));
+    }
+    if has_legacy {
+        return Ok(StoreLayout::Shim);
+    }
+    if has_ha {
+        return Ok(StoreLayout::Ha);
+    }
+    if has_store {
+        return Ok(StoreLayout::Single);
+    }
+    Err(err(
+        ErrorKind::Refused,
+        format!(
+            "`{}` is missing: not an rk-raft-store data dir (expected `{STORE_SUBDIR}/{{{WAL_DIR_NAME},{CHECKPOINT_DIR_NAME}}}`)",
+            src.path.join(STORE_SUBDIR).display()
+        ),
+    ))
+}
+
+/// `true` when checkpoint dir `ck` holds the HA hard-state sidecar
+/// ([`rk_raft_store::ha::persist::HARD_STATE_INDEX`]), i.e. it belongs to an HA voter.
+fn has_hard_state_sidecar(ck: std::os::fd::BorrowedFd<'_>, ckpt_dir: &Path) -> Result<bool> {
+    let name = checkpoint_file_name(rk_raft_store::ha::persist::HARD_STATE_INDEX, false);
+    Ok(stat_at(ck, &name, &ckpt_dir.join(&name))?.is_some())
+}
+
+#[cold]
+#[inline(never)]
+fn ha_cold_save_refused(data_dir: &Path) -> crate::Error {
+    err(
+        ErrorKind::Refused,
+        format!(
+            "`{}` holds an HA voter store (`{HA_SUBDIR}/`, or an `rk-etcd-shim` raft-ha voter), which cannot be opened for a cold single-voter save (that would write a standalone WAL entry into an HA voter): use --from-checkpoint to snapshot its newest HA checkpoint read-only",
+            data_dir.display()
+        ),
+    )
+}
 
 /// Output options shared by every save mode.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -397,12 +539,13 @@ pub(crate) fn infer_wal_geometry_at(
 /// Cold save: pins `data_dir`, takes its parent's and its own exclusive `flock`s (a
 /// concurrent `restore --force` or manifest-aware open makes this
 /// [`ErrorKind::Refused`]) and re-verifies the path under them, then opens the store
-/// **through descriptors pinned relative to that locked fd** — `rk-wal` and
-/// `rk-checkpoints` are never resolved by path again, so re-pointing an ancestor symlink
-/// alias cannot redirect the save to another data dir (Astra 6.2 R4 P1-2) — exclusively
-/// (`rk-wal`'s `flock`; a running store makes this [`ErrorKind::Refused`] before
-/// anything is touched), recovers checkpoint + WAL exactly like a restart, captures the
-/// recovered state, shuts the store down, then writes the archive.
+/// **through descriptors pinned relative to that locked fd** — `store/`, `store/wal/` and
+/// `store/checkpoints/` are opened component-wise with `O_NOFOLLOW` and never resolved by
+/// path again, so re-pointing an ancestor symlink alias cannot redirect the save to
+/// another data dir (Astra 6.2 R4 P1-2) — exclusively (`store/wal`'s `flock`; a running
+/// store makes this [`ErrorKind::Refused`] before anything is touched), recovers
+/// checkpoint + WAL exactly like a restart, captures the recovered state, shuts the store
+/// down, then writes the archive.
 ///
 /// **A restored data dir** (one holding `rk-cluster.manifest`) is opened exactly like
 /// [`crate::open_restored_single_voter`] opens it (Astra 6.2 R4 P1-3): the restored
@@ -417,6 +560,14 @@ pub(crate) fn infer_wal_geometry_at(
 /// The recorded `(source_term, source_applied_index)` is the open's term-start `Noop`
 /// entry — `(OpenReport::term, OpenReport::last_replayed_index + 1)` — the exact log
 /// position of the captured state.
+///
+/// **Layouts** (crate docs, "Data-dir layouts"): the single-node `store/{wal,checkpoints}`
+/// and the `rk-etcd-shim` `{rk-wal,rk-checkpoints}` layouts are saved alike (for the shim
+/// layout read `rk-wal/` / `rk-checkpoints/` for `store/wal/` / `store/checkpoints/`
+/// above). [`ErrorKind::Refused`], with nothing written, for: no layout, an ambiguous mix
+/// of layouts, a symlinked or non-directory component, an HA voter (`ha/`, or a shim dir
+/// holding the HA hard-state sidecar: use [`save_checkpoint_only`]) and a shim dir next
+/// to `rk-cluster.manifest`.
 pub fn save_data_dir(
     data_dir: &Path,
     path: &Path,
@@ -425,10 +576,35 @@ pub fn save_data_dir(
 ) -> Result<SaveReport> {
     let out = OutputFile::open(path, opts.overwrite)?;
     let src = SourceDir::open(data_dir)?;
-    let wal_dir = data_dir.join(WAL_SUBDIR);
-    let ckpt_dir = data_dir.join(CHECKPOINT_SUBDIR);
-    drop(src.subdir(WAL_SUBDIR, "WAL directory")?);
-    drop(src.subdir(CHECKPOINT_SUBDIR, "checkpoint directory")?);
+    let layout = detect_layout(&src)?;
+    if layout == StoreLayout::Ha {
+        return Err(ha_cold_save_refused(data_dir));
+    }
+    let (wal_name, ckpt_name) = layout.leaves();
+    let store_dir = layout.base_path(data_dir);
+    let wal_dir = store_dir.join(wal_name);
+    let ckpt_dir = store_dir.join(ckpt_name);
+    {
+        let store_fd = layout.open_base(&src, data_dir)?;
+        drop(open_subdir_checked(
+            store_fd.as_fd(),
+            wal_name,
+            &wal_dir,
+            "WAL directory",
+        )?);
+        let ck_fd = open_subdir_checked(
+            store_fd.as_fd(),
+            ckpt_name,
+            &ckpt_dir,
+            "checkpoint directory",
+        )?;
+        // `rk-etcd-shim --backend=raft-ha` uses the same `{rk-wal,rk-checkpoints}` names:
+        // its voters always hold the hard-state sidecar (published before any WAL job),
+        // and a cold single-voter open would append a standalone entry to an HA WAL.
+        if layout == StoreLayout::Shim && has_hard_state_sidecar(ck_fd.as_fd(), &ckpt_dir)? {
+            return Err(ha_cold_save_refused(data_dir));
+        }
+    }
     out.refuse_inside(&src)?;
     // Astra 6.2 R3 P1-3: lock the parent, then the pinned data dir (global lock order),
     // and re-verify under both locks that the path still names the pinned directory. A
@@ -440,10 +616,20 @@ pub fn save_data_dir(
         .map_err(|e| io_err("duplicate data dir fd", data_dir, e))?;
     let lock = DataDirLock::lock_pinned(fd, data_dir)?;
     let manifest = restored_manifest(&src)?;
+    if manifest.is_some() && layout == StoreLayout::Shim {
+        return Err(err(
+            ErrorKind::Refused,
+            format!(
+                "`{}` holds `{MANIFEST_FILE}` next to the `{LEGACY_WAL_SUBDIR}`/`{LEGACY_CHECKPOINT_SUBDIR}` layout: restored data dirs use `{STORE_SUBDIR}/{{{WAL_DIR_NAME},{CHECKPOINT_DIR_NAME}}}`",
+                data_dir.display()
+            ),
+        ));
+    }
     let identity = identity_for(manifest.as_ref(), opts);
     crate::fsx::fault::hit("save:after-manifest", data_dir)?;
     let geometry = {
-        let wal_fd = src.subdir(WAL_SUBDIR, "WAL directory")?;
+        let store_fd = layout.open_base(&src, data_dir)?;
+        let wal_fd = open_subdir_checked(store_fd.as_fd(), wal_name, &wal_dir, "WAL directory")?;
         infer_wal_geometry_at(wal_fd.as_fd(), &wal_dir)?
     };
     let wal = LinuxStoreConfig {
@@ -460,9 +646,17 @@ pub fn save_data_dir(
     let (store, report) = match &manifest {
         Some(m) => crate::open_restored_pinned(&lock, data_dir, m, wal, raft)?,
         None => {
-            let wal_fd = src.subdir(WAL_SUBDIR, "WAL directory")?;
-            let ck_fd = src.subdir(CHECKPOINT_SUBDIR, "checkpoint directory")?;
-            // Both leaves exist: re-`fsync` their parent (what `create_dir_durable` did).
+            let store_fd = layout.open_base(&src, data_dir)?;
+            let wal_fd =
+                open_subdir_checked(store_fd.as_fd(), wal_name, &wal_dir, "WAL directory")?;
+            let ck_fd = open_subdir_checked(
+                store_fd.as_fd(),
+                ckpt_name,
+                &ckpt_dir,
+                "checkpoint directory",
+            )?;
+            // Both leaves exist: re-`fsync` their parents (what `create_dir_durable` did).
+            crate::fsx::sync_fd(store_fd.as_fd(), &store_dir)?;
             crate::fsx::sync_fd(src.fd.as_fd(), data_dir)?;
             RaftStore::open_linux_pinned(wal, wal_fd, ck_fd, ckpt_dir, raft)
                 .map_err(|e| store_err("open source store", &e))?
@@ -516,6 +710,11 @@ fn restored_manifest(src: &SourceDir) -> Result<Option<ClusterManifest>> {
 /// In a restored data dir the selected checkpoint must continue the manifest that names
 /// the archive identity (`continues_manifest`, incl. `bootstrap_checkpoint_sha256` at the
 /// restore index); otherwise it fails closed with [`ErrorKind::Corrupt`] before writing.
+///
+/// It reads `store/checkpoints/` (`RKCK`), `ha/checkpoints/` or the `rk-etcd-shim`'s
+/// `rk-checkpoints/` (`RKCK`, or an HA voter's `RKHS` envelopes, whose embedded checkpoint
+/// must match the envelope and file index; the hard-state sidecar is skipped). No layout
+/// or an ambiguous mix of layouts is [`ErrorKind::Refused`] before anything is read.
 pub fn save_checkpoint_only(
     data_dir: &Path,
     path: &Path,
@@ -526,17 +725,30 @@ pub fn save_checkpoint_only(
     // One pinned source: the manifest and every checkpoint come from this directory even
     // if `--data-dir` is exchanged (`restore --force`) while the save runs.
     let src = SourceDir::open(data_dir)?;
-    let ckpt_dir = data_dir.join(CHECKPOINT_SUBDIR);
-    let ckpt_fd = src.subdir(CHECKPOINT_SUBDIR, "checkpoint directory")?;
+    let layout = detect_layout(&src)?;
+    let ckpt_what = match layout {
+        StoreLayout::Ha => "HA checkpoint directory",
+        StoreLayout::Single | StoreLayout::Shim => "checkpoint directory",
+    };
+    let (_, ckpt_name) = layout.leaves();
+    let ckpt_dir = layout.base_path(data_dir).join(ckpt_name);
+    let base_fd = layout.open_base(&src, data_dir)?;
+    let ckpt_fd = open_subdir_checked(base_fd.as_fd(), ckpt_name, &ckpt_dir, ckpt_what)?;
     out.refuse_inside(&src)?;
     // One manifest read: it names the archive identity *and* binds the exported checkpoint.
     let manifest = restored_manifest(&src)?;
     let identity = identity_for(manifest.as_ref(), opts);
     crate::fsx::fault::hit("save:after-identity", data_dir)?;
+    // HA voters (`ha/`, or an `rk-etcd-shim` raft-ha voter in the shim layout) keep
+    // `RKHS` snapshot envelopes plus the hard-state sidecar at `HARD_STATE_INDEX`, which
+    // is never a checkpoint; a single-node `store/` only ever holds `RKCK` checkpoints.
+    let ha_capable = layout != StoreLayout::Single;
     let mut indexes: Vec<(u64, String)> = list_names(ckpt_fd.as_fd(), &ckpt_dir)?
         .into_iter()
         .filter_map(|n| match parse_checkpoint_file_name(&n) {
-            Some((index, false)) => Some((index, n)),
+            Some((index, false)) if index != rk_raft_store::ha::persist::HARD_STATE_INDEX => {
+                Some((index, n))
+            }
             _ => None,
         })
         .collect();
@@ -551,12 +763,25 @@ pub fn save_checkpoint_only(
         else {
             continue;
         };
-        let Ok(c) = decode_checkpoint(&raw) else {
-            continue;
+        let c = if ha_capable && raw.starts_with(&rk_raft_store::ha::snapshot::SNAPSHOT_MAGIC) {
+            let Ok((ha_meta, ck)) =
+                rk_raft_store::ha::snapshot::decode_snapshot(&raw, max_checkpoint_bytes)
+            else {
+                continue;
+            };
+            if ha_meta.index != index || ck.meta.applied_index != index {
+                continue;
+            }
+            ck
+        } else {
+            let Ok(ck) = decode_checkpoint(&raw) else {
+                continue;
+            };
+            if ck.meta.applied_index != index {
+                continue;
+            }
+            ck
         };
-        if c.meta.applied_index != index {
-            continue;
-        }
         // Astra 6.2 R6 P1: a restored dir's checkpoint must continue its manifest (the
         // exact `bootstrap_checkpoint_sha256` at the restore index) — fail closed before
         // any archive byte, never a foreign checkpoint under this cluster's identity.
@@ -597,7 +822,7 @@ mod tests {
 
     use bytes::Bytes;
     use rk_raft_store::CheckpointMeta;
-    use rk_raft_store::checkpoint::{checkpoint_file_name, encode_checkpoint};
+    use rk_raft_store::checkpoint::encode_checkpoint;
 
     use super::*;
     use crate::fsx::{fault, unique_suffix};
