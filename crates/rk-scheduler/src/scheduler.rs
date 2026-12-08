@@ -2266,6 +2266,15 @@ impl<K: Clock> SchedulerCore<K> {
                     return true;
                 }
                 let input = node_to_input(&obj.0);
+                if self.nodes.get(&m.name) == Some(&input) {
+                    // Status heartbeat (conditions, images, ...) that leaves
+                    // every scheduling input unchanged: the snapshot (and the
+                    // volume plugin's labels) already hold exactly this node
+                    // -- `self.nodes` only keeps successfully upserted
+                    // inputs -- and `node_update_event` would be empty, so
+                    // re-compiling it would change nothing.
+                    return true;
+                }
                 if self.snapshot.upsert_node(&input).is_err() {
                     // Invalid (negative) allocatable: never schedule onto it.
                     self.invalid_objects += 1;
@@ -2277,9 +2286,16 @@ impl<K: Clock> SchedulerCore<K> {
                     let labels = obj.0.metadata.labels.clone().unwrap_or_default();
                     v.set_node_labels(&m.name, Some(labels));
                 }
-                let event = match self.nodes.insert(input.name.clone(), input) {
-                    None => ClusterEvent::NODE_ADD,
-                    Some(old) => node_update_event(&old, self.nodes.get(&m.name)),
+                // Replace in place: no key `String` for a known node.
+                let event = match self.nodes.get_mut(&m.name) {
+                    None => {
+                        self.nodes.insert(input.name.clone(), input);
+                        ClusterEvent::NODE_ADD
+                    }
+                    Some(slot) => {
+                        let old = std::mem::replace(slot, input);
+                        node_update_event(&old, Some(&*slot))
+                    }
                 };
                 self.queue.on_event(event);
                 true

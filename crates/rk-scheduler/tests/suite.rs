@@ -20026,3 +20026,59 @@ mod alloc_probe {
         assert!(size <= 512, "run_bind future is {size} B");
     }
 }
+
+/// A node update that leaves every scheduling input unchanged (a kubelet
+/// status heartbeat) is a no-op: nothing is requeued and the node stays
+/// schedulable. Any scheduling-relevant change (here a label) still applies
+/// and wakes the pods that registered for it, also right after an earlier
+/// change replaced the tracked input.
+#[test]
+fn core_unchanged_node_heartbeat_is_a_noop_and_changes_still_apply() {
+    fn modified(old: &Node, new: &Node) -> InformerEvent<NodeObject> {
+        InformerEvent::Modified {
+            old: Arc::new(NodeObject(old.clone())),
+            new: Arc::new(NodeObject(new.clone())),
+        }
+    }
+    fn beat(n: &Node) -> Node {
+        let mut b = n.clone();
+        b.metadata.resource_version = next_rv();
+        b
+    }
+    let (mut c, clock) = core();
+    let base = node("n1", "2", "4Gi");
+    add_node(&mut c, base.clone());
+    add_pod(
+        &mut c,
+        required_node_expr(pod("ns", "zoned", "100m", "64Mi"), "zone", "In", &["a"]),
+    );
+    assert_eq!(cycle(&mut c), None, "no node has zone=a yet");
+    assert_eq!(
+        c.queue().location("ns/zoned"),
+        Some(QueueLocation::Unschedulable)
+    );
+
+    let hb = beat(&base);
+    assert!(c.on_node_event(&modified(&base, &hb)));
+    assert_eq!(
+        c.queue().location("ns/zoned"),
+        Some(QueueLocation::Unschedulable),
+        "an unchanged heartbeat must not requeue"
+    );
+    assert_eq!(c.snapshot().num_nodes(), 1);
+    assert!(c.snapshot().node_id("n1").is_some());
+
+    let zoned = label_node(beat(&hb), "zone", "a");
+    assert!(c.on_node_event(&modified(&hb, &zoned)));
+    assert_ne!(
+        c.queue().location("ns/zoned"),
+        Some(QueueLocation::Unschedulable),
+        "a label change wakes the NodeAffinity waiter"
+    );
+    // A heartbeat of the relabelled node is again a no-op.
+    let hb2 = beat(&zoned);
+    assert!(c.on_node_event(&modified(&zoned, &hb2)));
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+    c.snapshot().verify_indexes().unwrap();
+}
