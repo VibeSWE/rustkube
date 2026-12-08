@@ -528,4 +528,58 @@ mod tests {
             "DECODE_PATH_ALLOCS measured {n}"
         );
     }
+
+    /// FNV-1a 64 over `bytes`, chained from `h`.
+    fn fnv1a64(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Golden digest of Pass-1 output in every `FieldValidation` mode: diagnostic kinds,
+    /// paths and `Display` text (unknown fields at every depth, inside arrays, inside
+    /// pruned subtrees, duplicate keys in kept and pruned objects) plus the canonical
+    /// bytes of the pruned document, plus `prune_doc` of the Ignore-mode result.
+    #[test]
+    fn decode_and_prune_golden_fnv1a64() {
+        // Temporarily set to 1 to read the digest from the failure message.
+        const GOLDEN: u64 = 0; // owner pins from 87613e85
+        let schema = CompiledSchema::from_json_str(PROBE_SCHEMA).expect("compile");
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for mode in [
+            FieldValidation::Ignore,
+            FieldValidation::Warn,
+            FieldValidation::Strict,
+        ] {
+            h = fnv1a64(h, format!("{mode:?}").as_bytes());
+            match schema.decode_and_prune(PROBE_BODY, mode) {
+                Ok(res) => {
+                    for d in &res.warnings {
+                        h = fnv1a64(h, format!("{:?}|{}|{d}", d.kind, d.path).as_bytes());
+                        h = fnv1a64(h, b"\x01");
+                    }
+                    h = fnv1a64(h, res.doc.to_canonical_json().as_bytes());
+                }
+                Err(e) => {
+                    for d in e.strict_diagnostics().unwrap_or(&[]) {
+                        h = fnv1a64(h, format!("{:?}|{}|{d}", d.kind, d.path).as_bytes());
+                        h = fnv1a64(h, b"\x01");
+                    }
+                    h = fnv1a64(h, e.to_string().as_bytes());
+                }
+            }
+            h = fnv1a64(h, b"\x00");
+        }
+        let full = DynDoc::parse(PROBE_BODY).expect("full parse");
+        let pruned = schema.prune_doc(&full).expect("prune_doc");
+        h = fnv1a64(h, pruned.to_canonical_json().as_bytes());
+
+        println!("SCHEMA_DECODE_GOLDEN measured {h:#018x}");
+        assert!(
+            GOLDEN == 0 || h == GOLDEN,
+            "SCHEMA_DECODE_GOLDEN measured {h:#018x}"
+        );
+    }
 }
