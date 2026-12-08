@@ -32,7 +32,9 @@ subnet is the whole --cluster-cidr and the allocation range is the node's
 /24, so only traffic leaving the cluster CIDR is masqueraded and pod-to-pod
 source IPs survive across nodes) plus `portmap` (`snat`) for hostPort. Its
 CNI network is named `rk2n-<run>`, so teardown removes exactly this run's
-iptables nat rules (`cni-nat` step) even when a pod skipped CNI DEL.
+iptables nat rules (`cni-nat` step) even when a pod skipped CNI DEL. Its
+NodePort range defaults to the upstream 30000-32767, which upstream e2e
+asserts (the isolated profile keeps the K3s-safe 29000-29999).
 
 Coexistence with K3s on node B is documented as code in `COEXISTENCE`
 (no known gaps: `rustkube agent --kubelet-port` serves its own kubelet API
@@ -124,6 +126,10 @@ DEFAULT_AGENT_POD_CIDR = "10.247.1.0/24"
 DEFAULT_SERVICE_CIDR = "10.248.0.0/16"
 DEFAULT_CLUSTER_DNS = "10.248.0.10"
 DEFAULT_NODE_PORT_RANGE = "29000-29999"
+# `--cni-profile conformance` default: the upstream default range. Upstream e2e hard-codes it
+# (test/e2e/framework/service ServiceNodePortRange 30000-32767) and fails NodePort specs with
+# "out-of-range nodePort" outside it; that profile never runs next to K3s, so nothing to avoid.
+CONFORMANCE_NODE_PORT_RANGE = "30000-32767"
 
 # K3s defaults on node B (`--k3s-cidrs` / `--k3s-node-port-range` override).
 K3S_DEFAULT_CIDRS = ("10.42.0.0/16", "10.43.0.0/16")
@@ -458,7 +464,7 @@ def plan_violations(p: Plan) -> list[str]:
     except HarnessError as e:
         v.append(str(e))
         npr = k3s_npr = None
-    if npr and k3s_npr and ranges_overlap(npr, k3s_npr):
+    if npr and k3s_npr and p.cni_profile != "conformance" and ranges_overlap(npr, k3s_npr):
         v.append(f"--node-port-range {p.node_port_range} overlaps K3s NodePort range {p.k3s_node_port_range}")
     for name, port in ports.items():
         if not 1024 < port < 65536:
@@ -467,7 +473,7 @@ def plan_violations(p: Plan) -> list[str]:
             v.append(f"{name} port {port} collides with a K3s port")
         if port in RUSTKUBE_DEFAULT_TCP_PORTS:
             v.append(f"{name} port {port} collides with a default RustKube port (other instances)")
-        for rng, what in ((npr, "--node-port-range"), (k3s_npr, "K3s NodePort range")):
+        for rng, what in ((npr, "--node-port-range"), (None if p.cni_profile == "conformance" else k3s_npr, "K3s NodePort range")):
             if rng and rng[0] <= port <= rng[1]:
                 v.append(f"{name} port {port} lies inside {what}")
         if 32768 <= port <= 60999:
@@ -2265,7 +2271,11 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--agent-pod-cidr", default=DEFAULT_AGENT_POD_CIDR)
         sp.add_argument("--service-cidr", default=DEFAULT_SERVICE_CIDR)
         sp.add_argument("--cluster-dns", default=DEFAULT_CLUSTER_DNS)
-        sp.add_argument("--node-port-range", default=DEFAULT_NODE_PORT_RANGE)
+        sp.add_argument(
+            "--node-port-range",
+            default=None,
+            help=f"default {DEFAULT_NODE_PORT_RANGE}; {CONFORMANCE_NODE_PORT_RANGE} (upstream default) with --cni-profile conformance",
+        )
         sp.add_argument("--k3s-cidrs", default=",".join(K3S_DEFAULT_CIDRS), help="K3s cluster+service CIDRs on node B (comma-separated)")
         sp.add_argument("--k3s-node-port-range", default=K3S_DEFAULT_NODE_PORT_RANGE)
         sp.add_argument("--no-agent-proxy", action="store_true", help="run `rustkube agent --disable-proxy` (no nftables on node B)")
@@ -2316,7 +2326,8 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         agent_pod_cidr=a.agent_pod_cidr,
         service_cidr=a.service_cidr,
         cluster_dns=a.cluster_dns,
-        node_port_range=a.node_port_range,
+        node_port_range=a.node_port_range
+        or (CONFORMANCE_NODE_PORT_RANGE if getattr(a, "cni_profile", "isolated") == "conformance" else DEFAULT_NODE_PORT_RANGE),
         k3s_cidrs=[c.strip() for c in a.k3s_cidrs.split(",") if c.strip()],
         k3s_node_port_range=a.k3s_node_port_range,
         agent_proxy=not a.no_agent_proxy,

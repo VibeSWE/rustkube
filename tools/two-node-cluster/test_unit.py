@@ -465,6 +465,21 @@ class Rendering(unittest.TestCase):
         self.assertTrue(any("cni-profile" in v for v in t.plan_violations(plan(cni_profile="bogus"))))
         self.assertEqual(t.plan_violations(p), [])
 
+    def test_conformance_profile_uses_upstream_node_port_range(self):
+        # Upstream e2e asserts NodePorts lie in 30000-32767 ("out-of-range nodePort" otherwise).
+        _, iso = parse(args("plan"))
+        self.assertEqual(iso.node_port_range, "29000-29999")
+        _, conf = parse(args("plan", "--cni-profile", "conformance", "--server-ip", "192.0.2.11", "--agent-ip", "192.0.2.12"))
+        self.assertEqual(conf.node_port_range, "30000-32767")
+        self.assertEqual(t.plan_violations(conf), [])
+        self.assertIn("--service-node-port-range", (sa := t.server_argv(conf)))
+        self.assertEqual(sa[sa.index("--service-node-port-range") + 1], "30000-32767")
+        # The isolated (K3s-coexisting) profile still refuses the K3s range.
+        _, bad = parse(args("plan", "--node-port-range", "30000-32767"))
+        self.assertTrue(any("overlaps K3s NodePort range" in v for v in t.plan_violations(bad)))
+        _, explicit = parse(args("plan", "--cni-profile", "conformance", "--node-port-range", "31000-31999"))
+        self.assertEqual(explicit.node_port_range, "31000-31999")
+
     def test_cni_nat_cleanup_only_this_network(self):
         rules = "\n".join([
             "-P POSTROUTING ACCEPT",
