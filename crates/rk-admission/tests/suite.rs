@@ -4463,6 +4463,9 @@ fn golden_limit_range(name: &str, items: Vec<LimitRangeItem>) -> LimitRange {
     }
 }
 
+/// One named in-place pod update of the admission golden.
+type PodEdit = fn(&mut Pod);
+
 fn golden_pod(ns: &str) -> Pod {
     let mut app = simple_container("app", "registry.example/app:1.0");
     app.resources = ResourceRequirements {
@@ -4589,7 +4592,7 @@ fn golden_builtin_admission_outputs_are_stable() {
         ),
     );
 
-    let updates: [(&str, fn(&mut Pod)); 4] = [
+    let updates: [(&str, PodEdit); 4] = [
         ("labels-only", |p| {
             p.metadata
                 .labels
