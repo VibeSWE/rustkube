@@ -131,6 +131,7 @@ pub fn parse_resource_metrics(text: &[u8], limits: &ParseLimits) -> Result<Resou
     let text = core::str::from_utf8(text)
         .map_err(|e| err_cold(ErrorKind::Parse, format!("exposition is not UTF-8: {e}")))?;
     let mut out = ResourceSample::default();
+    let mut labels = Labels::new();
     for (lineno, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -143,7 +144,7 @@ pub fn parse_resource_metrics(text: &[u8], limits: &ParseLimits) -> Result<Resou
         let Some(series) = series_of(name) else {
             continue;
         };
-        parse_series_line(series, rest, limits, &mut out)
+        parse_series_line(series, rest, limits, &mut out, &mut labels)
             .map_err(|msg| bad_line(lineno + 1, &msg))?;
     }
     Ok(out)
@@ -158,11 +159,33 @@ fn bad_line(lineno: usize, msg: &str) -> crate::Error {
     )
 }
 
-#[derive(Default)]
+/// The label values of one line, in buffers reused by every line of one
+/// parse (cleared per line): a series already seen allocates nothing, a
+/// new one copies its key once.
 struct Labels {
-    namespace: String,
-    pod: String,
-    container: String,
+    /// `namespace` / `pod` / `container` (empty when absent).
+    key: ContainerKey,
+    /// The value of any other label (validated, then discarded).
+    other: String,
+}
+
+impl Labels {
+    const fn new() -> Self {
+        Self {
+            key: ContainerKey {
+                namespace: String::new(),
+                pod: String::new(),
+                container: String::new(),
+            },
+            other: String::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.key.namespace.clear();
+        self.key.pod.clear();
+        self.key.container.clear();
+    }
 }
 
 fn parse_series_line(
@@ -170,10 +193,11 @@ fn parse_series_line(
     rest: &str,
     limits: &ParseLimits,
     out: &mut ResourceSample,
+    labels: &mut Labels,
 ) -> core::result::Result<(), String> {
-    let mut labels = Labels::default();
+    labels.clear();
     let rest = match rest.strip_prefix('{') {
-        Some(body) => parse_labels(body, &mut labels)?,
+        Some(body) => parse_labels(body, labels)?,
         None => rest,
     };
     let mut fields = rest.split_ascii_whitespace();
@@ -202,22 +226,18 @@ fn parse_series_line(
         }
         Series::NodeMemory => out.node.memory_bytes = scaled_u64(value, 1.0),
         Series::ContainerCpu | Series::ContainerMemory | Series::ContainerStart => {
-            if labels.namespace.is_empty() || labels.pod.is_empty() || labels.container.is_empty() {
+            let key = &labels.key;
+            if key.namespace.is_empty() || key.pod.is_empty() || key.container.is_empty() {
                 return Ok(());
             }
-            let key = ContainerKey {
-                namespace: labels.namespace,
-                pod: labels.pod,
-                container: labels.container,
-            };
             let at_cap = out.containers.len() >= limits.max_containers;
-            let point = match out.containers.get_mut(&key) {
+            let point = match out.containers.get_mut(key) {
                 Some(p) => p,
                 None if at_cap => {
                     out.truncated = true;
                     return Ok(());
                 }
-                None => out.containers.entry(key).or_default(),
+                None => out.containers.entry(key.clone()).or_default(),
             };
             match series {
                 Series::ContainerCpu => {
@@ -259,13 +279,15 @@ fn parse_labels<'a>(mut s: &'a str, out: &mut Labels) -> core::result::Result<&'
         let rest = rest
             .strip_prefix('"')
             .ok_or("expected '\"' to open a label value")?;
-        let slot = match name {
-            "namespace" => Some(&mut out.namespace),
-            "pod" => Some(&mut out.pod),
-            "container" => Some(&mut out.container),
-            _ => None,
+        // Unescaped straight into the reused buffer (a repeated label keeps
+        // its last value, as before).
+        let value = match name {
+            "namespace" => &mut out.key.namespace,
+            "pod" => &mut out.key.pod,
+            "container" => &mut out.key.container,
+            _ => &mut out.other,
         };
-        let mut value = String::new();
+        value.clear();
         let mut chars = rest.char_indices();
         let after = loop {
             let Some((i, c)) = chars.next() else {
@@ -285,9 +307,6 @@ fn parse_labels<'a>(mut s: &'a str, out: &mut Labels) -> core::result::Result<&'
                 return Err(format!("label value longer than {MAX_LABEL_VALUE} bytes"));
             }
         };
-        if let Some(slot) = slot {
-            *slot = value;
-        }
         s = after.trim_start();
         if let Some(rest) = s.strip_prefix(',') {
             s = rest;
@@ -365,6 +384,30 @@ scrape_error 0
         let w = s.containers[&key("default", "web", "app")];
         assert_eq!(w.usage.cpu_ns, Some(12_500_000_000));
         assert_eq!(w.start_ns, None);
+    }
+
+    /// The per-parse label buffers never carry a value from one line (or
+    /// one label) into another.
+    #[test]
+    fn label_buffers_never_leak_across_lines() {
+        let text = "container_cpu_usage_seconds_total{container=\"c\",namespace=\"n\",pod=\"p\"} 1\n\
+            container_memory_working_set_bytes{container=\"c\",pod=\"p\"} 5\n\
+            node_memory_working_set_bytes 9\n\
+            container_memory_working_set_bytes{namespace=\"n\",pod=\"p\",container=\"c\",container=\"d\"} 7\n\
+            container_start_time_seconds{id=\"/kubepods/x\",container=\"c\",namespace=\"n\",pod=\"p\",image=\"i\"} 2\n";
+        let s = parse_resource_metrics(text.as_bytes(), &ParseLimits::default()).unwrap();
+        // The second line lacks `namespace`: skipped, never keyed by the
+        // first line's namespace.
+        assert_eq!(s.containers.len(), 2);
+        let c = s.containers[&key("n", "p", "c")];
+        assert_eq!(c.usage.cpu_ns, Some(1_000_000_000));
+        assert_eq!(c.usage.memory_bytes, None);
+        assert_eq!(c.start_ns, Some(2_000_000_000));
+        // A repeated label keeps its last value.
+        let d = s.containers[&key("n", "p", "d")];
+        assert_eq!(d.usage.memory_bytes, Some(7));
+        assert_eq!(d.usage.cpu_ns, None);
+        assert_eq!(s.node.memory_bytes, Some(9));
     }
 
     #[test]

@@ -521,7 +521,9 @@ pub struct ServerConfig {
     pub proxy_bpf_pin_root: PathBuf,
     /// Kubelet container runtime.
     pub runtime: RuntimeMode,
-    /// Optional JSON-lines audit log file (in addition to the in-memory ring).
+    /// Optional audit log file (in addition to the in-memory ring). Writes
+    /// RustKube's native JSON-lines audit schema (`AuditRecord::to_json_line`),
+    /// not Kubernetes `audit.k8s.io/v1` `Event`.
     pub audit_log_path: Option<PathBuf>,
     /// In-memory audit ring capacity (most recent events).
     pub audit_capacity: usize,
@@ -571,6 +573,27 @@ pub struct ServerConfig {
     /// and is overridden only by tests.
     #[doc(hidden)]
     pub k3s_storage_root: PathBuf,
+    /// Opt in to adopting the host K3s `local-path-provisioner` storage root
+    /// (`/var/lib/rancher/k3s/storage`) into the built-in
+    /// `local.csi.rustkube.io` driver (`--adopt-k3s-local-path`, default
+    /// `false`).
+    ///
+    /// Off by default: when unset, `LocalCsi::open` fails closed whenever the
+    /// K3s storage root exists on the host (D-7g) and never scans or writes
+    /// `VolumeRecord`s for live K3s storage directories.
+    ///
+    /// Enabling this flag deliberately lifts the D-7g absence guard ONLY when
+    /// the startup adoption fence passes (`check_startup_csi_preflight`), with:
+    /// 1. `adopted_delete_policy = Retain` (never deletes adopted dirs);
+    /// 2. Per-PV `persistentVolumeReclaimPolicy: Retain` enforcement on both
+    ///    `migrate_pv` and the kubelet claim path (and `rustkube migrate
+    ///    import-snapshot --precheck` reporting every failing PV);
+    /// 3. Per-volume live ownership handoff consent derived from the PV's
+    ///    current `local.csi.rustkube.io/ownership-handoff: "true"` annotation;
+    /// 4. Offline `rustkube-server-single preflight` and
+    ///    `csi-clear-stale-publication` recovery for upgrading nodes with
+    ///    outstanding or stale adopted publications.
+    pub adopt_k3s_local_path: bool,
     /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
     pub agent_join: Option<AgentJoin>,
     /// Enables anonymous requests to the secure API server port
@@ -891,6 +914,7 @@ impl ServerConfig {
             rt_pod_cgroup_root: None,
             local_csi: true,
             k3s_storage_root: PathBuf::from(crate::csi::K3S_LOCAL_PATH_STORAGE_ROOT),
+            adopt_k3s_local_path: false,
             agent_join: None,
             anonymous_auth: true,
             kubelet_port: 0,

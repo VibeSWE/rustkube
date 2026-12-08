@@ -85,6 +85,40 @@ impl Https {
         self.send("POST", path, Some(body)).await
     }
 
+    /// Sends only an HTTP/1.1 POST header declaring `content_len` bytes and reads
+    /// the server's immediate response (avoids the HTTP/1.1 client write-vs-close
+    /// race when the server rejects an oversized `Content-Length` with `413`).
+    pub(super) async fn post_declared_len(&self, path: &str, content_len: usize) -> Reply {
+        let head = format!(
+            "POST {path} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Accept: application/json\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {content_len}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let (code, raw) = raw_tls_exchange_bytes(
+            self.addr,
+            &self.ca,
+            Some((&self.cert, &self.key)),
+            head.as_bytes(),
+            Duration::from_secs(10),
+            true,
+        )
+        .await
+        .unwrap();
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map_or(raw.as_str(), |(_, b)| b)
+            .to_owned();
+        Reply {
+            code,
+            warnings: Vec::new(),
+            json: serde_json::from_str(&body).unwrap_or(Value::Null),
+            text: body,
+        }
+    }
+
     pub(super) async fn put(&self, path: &str, body: &Value) -> Reply {
         self.send("PUT", path, Some(body)).await
     }

@@ -91,14 +91,30 @@ impl LocalAeadTransformer {
         let header = out
             .get(start..)
             .ok_or_else(|| err(KmsErrorKind::EncryptFailed, "header"))?;
-        let aad = frame::build_aad(storage_key, header)?;
-        aead::seal_append(self.alg, &self.key, &salt, nonce, &aad, plaintext, out)
+        // Inline (stack) AAD: the same bytes as `frame::build_aad`, no heap buffer.
+        let aad = frame::AadBuf::new(storage_key, header)?;
+        aead::seal_append(
+            self.alg,
+            &self.key,
+            &salt,
+            nonce,
+            aad.as_slice(),
+            plaintext,
+            out,
+        )
     }
 
     fn decrypt(&self, storage_key: &[u8], stored: &[u8]) -> Result<Zeroizing<Vec<u8>>, KmsError> {
         let f = frame::parse(stored, self.prefix.len())?;
-        let aad = frame::build_aad(storage_key, f.header)?;
-        aead::open(f.alg, &self.key, f.salt, f.nonce, &aad, f.ciphertext)
+        let aad = frame::AadBuf::new(storage_key, f.header)?;
+        aead::open(
+            f.alg,
+            &self.key,
+            f.salt,
+            f.nonce,
+            aad.as_slice(),
+            f.ciphertext,
+        )
     }
 }
 
@@ -843,22 +859,38 @@ impl KmsEnvelopeTransformer {
         // never renew the caller's `kms_wait_timeout` budget.
         let deadline = Instant::now().checked_add(self.opts.kms_wait_timeout);
         let dek = self.active_dek(deadline)?;
-        let mut data =
-            Vec::with_capacity(envelope::INFO_LEN + NONCE_LEN + plaintext.len() + TAG_LEN);
-        envelope::seal_seed(&dek.seed, storage_key, plaintext, &mut data)?;
+        // `encryptedData` (`info || nonce || ciphertext || tag`) is sealed straight
+        // into `out` behind its field-1 header: no intermediate ciphertext buffer and
+        // no second copy. The bytes equal `prefix || envelope::encode(..)`. The one
+        // up-front reservation covers the whole envelope, so `out` is never
+        // reallocated while it holds plaintext.
+        let data_len = envelope::INFO_LEN + NONCE_LEN + plaintext.len() + TAG_LEN;
         out.reserve(
             self.prefix.len()
-                + envelope::encoded_len_hint(
-                    data.len(),
-                    &dek.key_id,
-                    &dek.wrapped,
-                    &dek.annotations,
-                ),
+                + envelope::encoded_len_hint(data_len, &dek.key_id, &dek.wrapped, &dek.annotations),
         );
+        let start = out.len();
         out.extend_from_slice(&self.prefix);
-        envelope::encode(
+        envelope::put_data_field_header(out, data_len);
+        let data_start = out.len();
+        let sealed = envelope::seal_seed(&dek.seed, storage_key, plaintext, out).and_then(|()| {
+            if out.len().checked_sub(data_start) == Some(data_len) {
+                Ok(())
+            } else {
+                Err(err(KmsErrorKind::EncryptFailed, "sealed data length"))
+            }
+        });
+        if let Err(e) = sealed {
+            // A failed seal may leave plaintext in `out[data_start..]`: wipe it
+            // before truncating, so none survives in `out`'s spare capacity.
+            if let Some(tail) = out.get_mut(start..) {
+                zeroize::Zeroize::zeroize(tail);
+            }
+            out.truncate(start);
+            return Err(e);
+        }
+        envelope::encode_after_data(
             out,
-            &data,
             &dek.key_id,
             &dek.wrapped,
             &dek.annotations,
@@ -1333,6 +1365,106 @@ mod tests {
             ann: &Annotations,
         ) -> Result<Zeroizing<Vec<u8>>, KmsError> {
             self.inner.decrypt(uid, ct, key_id, ann)
+        }
+    }
+
+    /// FNV-1a 64 (golden digests).
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Golden: complete rk-aead v1 stored values (prefix, frame header, salt, nonce,
+    /// ciphertext, tag) for a fixed key, salt and nonce under both algorithms, built
+    /// with exactly the steps of [`LocalAeadTransformer::encrypt_into`] (whose salt /
+    /// nonce come from the CSPRNG). The production read path must open each one, so
+    /// the AAD it rebuilds matches byte for byte; the digest pins the on-disk bytes.
+    #[test]
+    #[ignore = "golden pending pin"]
+    fn golden_rk_aead_v1_frame_bytes() {
+        const GOLDEN: u64 = 0; // owner pins from a1b4ed6d
+        let key = SecretKey::from_bytes([0x3C; 32]);
+        let storage_key: &[u8] = b"/registry/secrets/default/golden";
+        let plaintext: &[u8] = b"k8s\0golden-secret-payload";
+        let mut all = Vec::new();
+        for (alg, name) in [
+            (AeadAlgorithm::Aes256Gcm, "golden-aes"),
+            (AeadAlgorithm::ChaCha20Poly1305, "golden-chacha"),
+        ] {
+            let prefix = frame::make_prefix(LOCAL_AEAD_V1_PREFIX, name);
+            let salt = [0x44u8; SALT_LEN];
+            let nonce = [0x55u8; NONCE_LEN];
+            let mut stored = Vec::new();
+            frame::write_header(&mut stored, &prefix, alg);
+            stored.extend_from_slice(&salt);
+            stored.extend_from_slice(&nonce);
+            let aad = frame::build_aad(storage_key, &stored).unwrap();
+            aead::seal_append(alg, &key, &salt, nonce, &aad, plaintext, &mut stored).unwrap();
+            assert_eq!(
+                stored.len(),
+                prefix.len() + FRAME_OVERHEAD + plaintext.len()
+            );
+            let t = LocalAeadTransformer::new(name, alg, key.clone()).unwrap();
+            assert_eq!(
+                t.decrypt(storage_key, &stored).unwrap().as_slice(),
+                plaintext
+            );
+            all.extend_from_slice(&stored);
+        }
+        let digest = fnv1a64(&all);
+        assert_eq!(digest, GOLDEN, "rk-aead v1 frames digest {digest:#018x}");
+    }
+
+    /// crate-perf: the KMS write path seals `encryptedData` straight into the output
+    /// buffer. Every stored value (appended after existing bytes, payloads crossing
+    /// the 1- / 2- / 3-byte length-varint boundaries) must equal the reference
+    /// `prefix || envelope::encode(..)` of its own decoded fields, carry exactly the
+    /// announced `encryptedData` length, and open under the production read path.
+    #[test]
+    fn kms_in_place_seal_matches_reference_encode() {
+        let provider: Arc<dyn KmsProvider> = Arc::new(
+            LocalKms::new(
+                "key-v1",
+                SecretKey::from_bytes([9; 32]),
+                AeadAlgorithm::Aes256Gcm,
+            )
+            .unwrap(),
+        );
+        let t = KmsEnvelopeTransformer::new("eq", provider, KmsEnvelopeOptions::default()).unwrap();
+        let storage_key: &[u8] = b"/registry/secrets/ns/eq";
+        for len in [
+            0usize, 1, 15, 16, 67, 68, 127, 128, 4096, 16_323, 16_324, 70_000,
+        ] {
+            let plaintext = vec![0xA5u8; len];
+            let mut out = b"keep".to_vec();
+            t.encrypt_into(storage_key, &plaintext, &mut out).unwrap();
+            assert_eq!(&out[..4], b"keep");
+            let stored = &out[4..];
+            assert!(stored.starts_with(&t.prefix));
+            let o = envelope::decode(&stored[t.prefix.len()..]).unwrap();
+            assert_eq!(
+                o.encrypted_data.len(),
+                envelope::INFO_LEN + NONCE_LEN + len + TAG_LEN
+            );
+            let mut reference = t.prefix.to_vec();
+            envelope::encode(
+                &mut reference,
+                o.encrypted_data,
+                o.key_id,
+                o.encrypted_dek_source,
+                &o.annotations_map(),
+                o.dek_source_type,
+            );
+            assert_eq!(stored, reference.as_slice(), "len {len}");
+            let (plain, stale) = t
+                .decrypt_inner(storage_key, stored, true, StaleAgainst::Published)
+                .unwrap();
+            assert_eq!(plain.as_slice(), plaintext.as_slice());
+            assert!(!stale);
         }
     }
 

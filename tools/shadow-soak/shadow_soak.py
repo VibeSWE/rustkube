@@ -149,10 +149,19 @@ real host lives in this file):
    ``systemctl show k3s`` / ``systemctl is-active k3s``, the 1-minute load
    average and ``journalctl -u k3s --since -60s``, trips when NRestarts
    changed, K3s is not ``active``, load > 1.5 x cores, PRE-EMPTIVELY (before
-   K3s etcd loses its leader and restarts) when etcd logged any ``slow
-   fdatasync`` > 1 s or more than max(3 x baseline, 30) ``apply request took
-   too long`` lines in 60 s (any unreadable value trips too; the journal
-   after 6 consecutive failed reads): it FIRST durably records the reason
+   K3s etcd loses its leader and restarts) when, within those 60 s, etcd
+   logged ONE ``slow fdatasync`` >= ``--fdatasync-max-secs`` (default 3 s)
+   OR at least ``--fdatasync-burst-count`` (default 3) of them each strictly
+   > ``--fdatasync-burst-secs`` (default 1 s) - single ambient 1-2 s syncs
+   on a busy K3s disk are tolerated - or more than max(3 x baseline, 30)
+   ``apply request took too long`` lines (any unreadable value trips too;
+   the journal after 6 consecutive failed reads). The three fdatasync flags
+   are accepted by both ``watchdog-arm`` (persisted in ``baseline.json`` as
+   ``fdatasync_rule``) and ``watchdog-tick`` (a flag overrides the persisted
+   rule; ``voter-deploy`` passes the `voters` section's
+   ``watchdog_fdatasync_*`` values to both), and ``watchdog-arm`` refuses
+   under exactly the same rule on its own 60 s journal read (the 300 s
+   baseline read only feeds the apply rate). On a trip it FIRST durably records the reason
    (with the matching journal counts and excerpt) in
    ``~/rk-shadow/watchdog/TRIPPED.json``, THEN stops every ``rk-shadow-*``
    voter / mirror / health unit of the host, and stops its OWN timer only
@@ -632,9 +641,25 @@ WATCHDOG_VOTER_START = "voter-start.json"
 #: the steady cadence is WATCHDOG_INTERVAL_SECS. A trip re-stops every firing.
 WATCHDOG_FAST_INTERVAL_SECS = 10
 WATCHDOG_FAST_WINDOW_SECS = 900
-#: Pre-emptive K3s etcd trigger (read-only ``journalctl -u k3s``): trip on
-#: ANY ``slow fdatasync`` that took strictly more than this many seconds ...
-WATCHDOG_FDATASYNC_MAX_SECS = 1.0
+#: Pre-emptive K3s etcd ``slow fdatasync`` rule (read-only ``journalctl -u
+#: k3s``, per K3S_JOURNAL_WINDOW_SECS, :func:`fdatasync_trip`): trip on ANY
+#: single ``slow fdatasync`` that took >= this many seconds
+#: (``--fdatasync-max-secs``) ...
+WATCHDOG_FDATASYNC_MAX_SECS = 3.0
+#: ... or on at least this many of them (``--fdatasync-burst-count``) ...
+WATCHDOG_FDATASYNC_BURST_COUNT = 3
+#: ... that each took strictly more than this many seconds
+#: (``--fdatasync-burst-secs``). Ambient K3s noise (hundreds of isolated
+#: 1.3-1.9 s syncs a day on a healthy host) never trips; a stalling disk does.
+WATCHDOG_FDATASYNC_BURST_SECS = 1.0
+#: Fail-closed bounds of the rule: 0 < burst_secs <= max_secs <= CAP_SECS
+#: and 1 <= burst_count <= COUNT_CAP (:func:`fdatasync_rule_problem`).
+WATCHDOG_FDATASYNC_CAP_SECS = 60.0
+WATCHDOG_FDATASYNC_COUNT_CAP = 100
+#: The default rule (``baseline.json`` ``fdatasync_rule`` shape).
+FDATASYNC_RULE_DEFAULTS: dict[str, Any] = {"max_secs": WATCHDOG_FDATASYNC_MAX_SECS,
+                                           "burst_count": WATCHDOG_FDATASYNC_BURST_COUNT,
+                                           "burst_secs": WATCHDOG_FDATASYNC_BURST_SECS}
 #: ... or when the ``apply request took too long`` lines of the last
 #: K3S_JOURNAL_WINDOW_SECS exceed max(FACTOR x arm-time per-minute rate, FLOOR).
 WATCHDOG_APPLY_SLOW_FACTOR = 3
@@ -2022,12 +2047,30 @@ def build_parser() -> argparse.ArgumentParser:
     wa.add_argument("--journal-baseline-secs", type=int, default=K3S_JOURNAL_BASELINE_SECS, metavar="SECS",
                     help="K3s journal window sampled for the `apply request took too long` baseline rate "
                          f"(60..3600, default {K3S_JOURNAL_BASELINE_SECS})")
+    add_fdatasync_rule_flags(wa)
     wt = sub.add_parser("watchdog-tick", help="(per host, user timer every 10 s: full check every 10 s for the "
                                               "first 15 min after the voter start, then every 30 s) "
                                               "K3s-health kill switch")
     wt.add_argument("--home", default=None, help="this user's $HOME (state under <home>/rk-shadow/watchdog)")
     wt.add_argument("--voter-unit", action="append", default=[], help="this host's voter unit (also stopped)")
+    add_fdatasync_rule_flags(wt)
     return parser
+
+
+def add_fdatasync_rule_flags(p: argparse.ArgumentParser) -> None:
+    """The pre-emptive ``slow fdatasync`` rule (:func:`fdatasync_trip`) of
+    ``watchdog-arm`` / ``watchdog-tick``. Omitted flags (``None``) resolve to
+    the rule persisted in ``baseline.json``, else the defaults
+    (:func:`resolve_fdatasync_rule`)."""
+    p.add_argument("--fdatasync-max-secs", type=float, default=None, metavar="SECS",
+                   help="trip on ANY single `slow fdatasync` >= SECS in the 60 s window "
+                        f"(default {WATCHDOG_FDATASYNC_MAX_SECS:g}; (0, {WATCHDOG_FDATASYNC_CAP_SECS:g}])")
+    p.add_argument("--fdatasync-burst-count", type=int, default=None, metavar="N",
+                   help="... or on >= N of them each > --fdatasync-burst-secs in the 60 s window "
+                        f"(default {WATCHDOG_FDATASYNC_BURST_COUNT}; 1..{WATCHDOG_FDATASYNC_COUNT_CAP})")
+    p.add_argument("--fdatasync-burst-secs", type=float, default=None, metavar="SECS",
+                   help=f"per-event threshold of the burst rule (default {WATCHDOG_FDATASYNC_BURST_SECS:g}; "
+                        "(0, --fdatasync-max-secs])")
 
 
 #: Config keys that are meaningful to ANY subcommand (typo guard).
@@ -5189,6 +5232,16 @@ class VoterPlan:
     nodes: tuple[VoterNode, ...]
     #: interpreter of each host's K3s-health watchdog timer
     python: str = WATCHDOG_DEFAULT_PYTHON
+    #: the watchdog's ``slow fdatasync`` rule (``voters.watchdog_fdatasync_*``),
+    #: passed to BOTH ``watchdog-arm`` and the ``watchdog-tick`` timer
+    fdatasync_rule: tuple[tuple[str, Any], ...] = tuple(FDATASYNC_RULE_DEFAULTS.items())
+
+    @property
+    def fdatasync_flags(self) -> list[str]:
+        """``--fdatasync-max-secs X --fdatasync-burst-count N --fdatasync-burst-secs Y``."""
+        rule = dict(self.fdatasync_rule)
+        return ["--fdatasync-max-secs", repr(float(rule["max_secs"])), "--fdatasync-burst-count",
+                str(rule["burst_count"]), "--fdatasync-burst-secs", repr(float(rule["burst_secs"]))]
 
     @property
     def ports(self) -> dict[str, int]:
@@ -5200,9 +5253,13 @@ class VoterPlan:
         return ",".join(f"{n.node_id}={n.peer_host}:{self.raft_port}" for n in self.nodes)
 
 
+#: Optional `voters` keys: the watchdog ``slow fdatasync`` rule (defaults
+#: :data:`FDATASYNC_RULE_DEFAULTS`), validated by :func:`fdatasync_rule_problem`.
+VOTER_FDATASYNC_KEYS = {"watchdog_fdatasync_max_secs": "max_secs", "watchdog_fdatasync_burst_count": "burst_count",
+                        "watchdog_fdatasync_burst_secs": "burst_secs"}
 VOTER_KEYS = frozenset(("server_bin", "server_subcommand", "bind_host", "api_port", "raft_port",
                         "extra_args", "k3s_snapshot_max_age_secs", "k3s_snapshot_name_prefix",
-                        "cpu_quota", "python", "harness_path", "nodes"))
+                        "cpu_quota", "python", "harness_path", "nodes", *VOTER_FDATASYNC_KEYS))
 VOTER_NODE_KEYS = frozenset(("name", "exec_prefix", "home", "data_dir", "k3s_snapshot", "cpu_quota",
                              "harness_path", "node_id", "peer_host", "pki_dir"))
 #: A voter's ``peer_host``: a DNS name / IPv4 literal / bracketed IPv6 the
@@ -5377,6 +5434,10 @@ def parse_voter_plan(cfg: Any, status_addr: Any) -> VoterPlan:
     if qproblem:
         raise SoakError(f"voters.{qproblem}")
     python = cfg.get("python", WATCHDOG_DEFAULT_PYTHON)
+    fsync_rule = {rk: cfg.get(ck, FDATASYNC_RULE_DEFAULTS[rk]) for ck, rk in VOTER_FDATASYNC_KEYS.items()}
+    fproblem = fdatasync_rule_problem(fsync_rule)
+    if fproblem:
+        raise SoakError(f"voters.watchdog_fdatasync_*: {fproblem}")
     default_harness = cfg.get("harness_path", os.path.abspath(__file__))
     for key, val, base in (("voters.python", python, None), ("voters.harness_path", default_harness,
                                                              "shadow_soak.py")):
@@ -5444,7 +5505,8 @@ def parse_voter_plan(cfg: Any, status_addr: Any) -> VoterPlan:
     if len({n.exec_prefix for n in nodes}) != len(nodes):
         raise SoakError("each voter must run on its own host (distinct exec_prefix; at most one local node)")
     plan = VoterPlan(server_bin, tuple(sub), bind_host, ports["voters.api_port"], ports["voters.raft_port"],
-                     ports["--status-addr port"], tuple(extra), float(max_age), prefix, tuple(nodes), python)
+                     ports["--status-addr port"], tuple(extra), float(max_age), prefix, tuple(nodes), python,
+                     tuple(fsync_rule.items()))
     for node in nodes:
         problems = voter_argv_problems(voter_launch_argv(plan, node))
         if problems:
@@ -6380,14 +6442,69 @@ def etcd_took_secs(line: str) -> Optional[decimal.Decimal]:
     return parse_go_duration(m.group(1)) if m else None
 
 
-def scan_k3s_journal(text: str) -> dict[str, Any]:
+def fdatasync_rule_problem(rule: Any) -> str:
+    """``""`` for a valid ``slow fdatasync`` rule ``{"max_secs",
+    "burst_count", "burst_secs"}``: finite numbers with
+    ``0 < burst_secs <= max_secs <= WATCHDOG_FDATASYNC_CAP_SECS`` (a burst
+    threshold above the single-event limit would be dead: every such event
+    already trips alone) and an integer ``1 <= burst_count <=
+    WATCHDOG_FDATASYNC_COUNT_CAP`` (1 = the strict "any sync > burst_secs"
+    rule). Anything else (missing, bool, NaN, inf, 0, negative) is refused."""
+    if not isinstance(rule, dict):
+        return f"fdatasync rule must be an object, got {rule!r:.100}"
+    mx, count, bsecs = rule.get("max_secs"), rule.get("burst_count"), rule.get("burst_secs")
+    if not is_finite_number(mx) or not 0 < mx <= WATCHDOG_FDATASYNC_CAP_SECS:
+        return f"--fdatasync-max-secs must be a finite number in (0, {WATCHDOG_FDATASYNC_CAP_SECS:g}], got {mx!r}"
+    if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= WATCHDOG_FDATASYNC_COUNT_CAP:
+        return f"--fdatasync-burst-count must be an integer in [1, {WATCHDOG_FDATASYNC_COUNT_CAP}], got {count!r}"
+    if not is_finite_number(bsecs) or not 0 < bsecs <= mx:
+        return f"--fdatasync-burst-secs must be a finite number in (0, --fdatasync-max-secs {mx!r}], got {bsecs!r}"
+    return ""
+
+
+def resolve_fdatasync_rule(ns: argparse.Namespace, baseline: Any) -> dict[str, Any]:
+    """The effective ``slow fdatasync`` rule, per key: the command-line flag
+    when given, else the rule persisted by ``watchdog-arm`` in
+    ``baseline.json`` (``fdatasync_rule``), else the default. A baseline
+    WITHOUT ``fdatasync_rule`` (none yet, or written before the rule existed:
+    its legacy ``fdatasync_max_secs`` meant the old strict "> 1 s" rule and is
+    ignored) yields the defaults; a corrupt persisted rule yields ``None``
+    values, which :func:`fdatasync_rule_problem` refuses (fail closed). The
+    result is NOT validated here."""
+    if not isinstance(baseline, dict) or "fdatasync_rule" not in baseline:
+        stored: dict[str, Any] = dict(FDATASYNC_RULE_DEFAULTS)
+    else:
+        raw = baseline["fdatasync_rule"]
+        stored = raw if isinstance(raw, dict) else {}
+    rule: dict[str, Any] = {}
+    for key in FDATASYNC_RULE_DEFAULTS:
+        flag = getattr(ns, f"fdatasync_{key}", None)
+        rule[key] = flag if flag is not None else stored.get(key)
+    return rule
+
+
+def _rule_decimal(value: Any) -> decimal.Decimal:
+    """A rule threshold as the exact decimal the operator wrote (``0.1`` is
+    0.1, not the binary float just above it), compared with exact durations."""
+    return decimal.Decimal(repr(float(value)))
+
+
+def scan_k3s_journal(text: str, rule: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Count the etcd warnings that precede a K3s etcd leader loss in a K3s
-    journal read: every ``slow fdatasync`` (those strictly above
-    :data:`WATCHDOG_FDATASYNC_MAX_SECS` separately, with the largest; a line
-    whose duration cannot be parsed is counted as ``unparsed``, never as
-    slow) and every ``apply request took too long`` line, plus short
-    excerpts of the matching lines (over-limit fdatasyncs, then applies)."""
-    fsync = over = unparsed = apply_slow = 0
+    journal read, against a valid ``slow fdatasync`` ``rule`` (default
+    :data:`FDATASYNC_RULE_DEFAULTS`): every ``slow fdatasync``, those that
+    took >= ``max_secs`` and those that took strictly > ``burst_secs``
+    separately, with the largest (a line whose duration cannot be parsed is
+    counted as ``unparsed``, never as slow), and every ``apply request took
+    too long`` line, plus short excerpts of the matching lines (fdatasyncs
+    that count toward either condition, then applies) and the rule itself.
+    An invalid rule counts nothing against it (``None``: fail closed in
+    :func:`fdatasync_trip`)."""
+    rule = dict(FDATASYNC_RULE_DEFAULTS) if rule is None else rule
+    valid = not fdatasync_rule_problem(rule)
+    limit = _rule_decimal(rule["max_secs"]) if valid else decimal.Decimal("Infinity")
+    burst = _rule_decimal(rule["burst_secs"]) if valid else decimal.Decimal("Infinity")
+    fsync = at_max = over_burst = unparsed = apply_slow = 0
     max_secs: Optional[decimal.Decimal] = None
     fsync_lines: list[str] = []
     apply_lines: list[str] = []
@@ -6397,26 +6514,30 @@ def scan_k3s_journal(text: str) -> dict[str, Any]:
             took = etcd_took_secs(line)
             if took is None:
                 unparsed += 1
-            else:
-                max_secs = took if max_secs is None or took > max_secs else max_secs
-                if took > WATCHDOG_FDATASYNC_MAX_SECS:
-                    over += 1
-                    if len(fsync_lines) < WATCHDOG_JOURNAL_EXCERPT_LINES:
-                        fsync_lines.append(line[:WATCHDOG_JOURNAL_EXCERPT_CHARS])
+                continue
+            max_secs = took if max_secs is None or took > max_secs else max_secs
+            hit_max, hit_burst = took >= limit, took > burst
+            at_max += hit_max
+            over_burst += hit_burst
+            if (hit_max or hit_burst) and len(fsync_lines) < WATCHDOG_JOURNAL_EXCERPT_LINES:
+                fsync_lines.append(line[:WATCHDOG_JOURNAL_EXCERPT_CHARS])
         elif _APPLY_SLOW_RE.search(line):
             apply_slow += 1
             if len(apply_lines) < WATCHDOG_JOURNAL_EXCERPT_LINES:
                 apply_lines.append(line[:WATCHDOG_JOURNAL_EXCERPT_CHARS])
-    return {"slow_fdatasync": fsync, "slow_fdatasync_over_limit": over, "slow_fdatasync_unparsed": unparsed,
+    return {"slow_fdatasync": fsync, "slow_fdatasync_at_or_over_max": at_max if valid else None,
+            "slow_fdatasync_over_burst_secs": over_burst if valid else None, "slow_fdatasync_unparsed": unparsed,
             "slow_fdatasync_max_secs": None if max_secs is None else float(max_secs),
+            "fdatasync_rule": dict(rule) if isinstance(rule, dict) else rule,
             "apply_slow": apply_slow, "fdatasync_excerpt": fsync_lines, "apply_slow_excerpt": apply_lines}
 
 
-def k3s_journal_probe(env: Env, secs: int) -> dict[str, Any]:
-    """READ-ONLY scan (:func:`scan_k3s_journal`) of the last ``secs`` of the
-    K3s journal: ``{"ok": True, "window_secs": secs, ...counts}``, or
-    ``{"ok": False, "error": why}`` when journalctl failed, is missing or
-    cannot see the system journal (never mistaken for a quiet K3s)."""
+def k3s_journal_probe(env: Env, secs: int, rule: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """READ-ONLY scan (:func:`scan_k3s_journal`, against ``rule``) of the
+    last ``secs`` of the K3s journal: ``{"ok": True, "window_secs": secs,
+    ...counts}``, or ``{"ok": False, "error": why}`` when journalctl failed,
+    is missing or cannot see the system journal (never mistaken for a quiet
+    K3s)."""
     rc, out, err = env.run(k3s_journal_argv(secs), 20.0)
     if rc != 0:
         return {"ok": False, "window_secs": secs,
@@ -6425,7 +6546,37 @@ def k3s_journal_probe(env: Env, secs: int) -> dict[str, Any]:
     if blind:
         return {"ok": False, "window_secs": secs,
                 "error": f"`journalctl -u k3s` cannot read the system journal ({blind!r}): {err.strip()[:200]}"}
-    return {"ok": True, "window_secs": secs, **scan_k3s_journal(out)}
+    return {"ok": True, "window_secs": secs, **scan_k3s_journal(out, rule)}
+
+
+def fdatasync_trip(journal: dict[str, Any]) -> Optional[dict[str, str]]:
+    """THE pre-emptive ``slow fdatasync`` decision, shared by every
+    ``watchdog-tick`` and the ``watchdog-arm`` refusal, on one successful
+    :data:`K3S_JOURNAL_WINDOW_SECS` journal read (:func:`k3s_journal_probe`):
+    ``None`` (healthy) or the ``k3s_etcd_slow_fdatasync`` trigger when ANY
+    single sync took >= ``max_secs`` (condition ``single``) or at least
+    ``burst_count`` syncs each took > ``burst_secs`` (condition ``burst``;
+    both: ``single+burst``). Fail closed: an invalid rule or an unreadable
+    count trips."""
+    rule = journal.get("fdatasync_rule")
+    problem = fdatasync_rule_problem(rule)
+    if problem:
+        return {"trigger": "k3s_etcd_slow_fdatasync", "condition": "rule_invalid",
+                "detail": f"invalid slow fdatasync rule (fail closed): {problem}"[:600]}
+    at_max, over = journal.get("slow_fdatasync_at_or_over_max"), journal.get("slow_fdatasync_over_burst_secs")
+    conds = []
+    if not isinstance(at_max, int) or at_max > 0:
+        conds.append("single")
+    if not isinstance(over, int) or over >= rule["burst_count"]:
+        conds.append("burst")
+    if not conds:
+        return None
+    return {"trigger": "k3s_etcd_slow_fdatasync", "condition": "+".join(conds),
+            "detail": (f"K3s etcd slow fdatasync [{'+'.join(conds)}] in the last {journal.get('window_secs')}s: "
+                       f"{at_max} single >= {rule['max_secs']:g}s (any trips), {over} > {rule['burst_secs']:g}s "
+                       f"(burst limit {rule['burst_count']}), {journal.get('slow_fdatasync')} total, max "
+                       f"{journal.get('slow_fdatasync_max_secs')}s: {(journal.get('fdatasync_excerpt') or ['?'])[0]}"
+                       )[:600]}
 
 
 def apply_slow_limit(baseline: Any) -> float:
@@ -6459,9 +6610,9 @@ def watchdog_triggers(baseline: Any, k3s: dict[str, Any], host: dict[str, Any],
     unreadable K3s state, baseline or load average is itself a trigger, an
     unreadable K3s journal once it failed :data:`WATCHDOG_JOURNAL_MAX_FAILURES`
     reads in a row (``journal["failures"]``). The pre-emptive etcd triggers
-    (``journal``, :func:`k3s_journal_probe`) fire on ANY ``slow fdatasync``
-    above :data:`WATCHDOG_FDATASYNC_MAX_SECS` and on more ``apply request took
-    too long`` lines than :func:`apply_slow_limit`."""
+    (``journal``, :func:`k3s_journal_probe`) fire on the ``slow fdatasync``
+    rule of :func:`fdatasync_trip` and on more ``apply request took too
+    long`` lines than :func:`apply_slow_limit`."""
     out: list[dict[str, str]] = []
     base = baseline.get("k3s_nrestarts") if isinstance(baseline, dict) else None
     if not (isinstance(base, int) and not isinstance(base, bool) and base >= 0):
@@ -6490,12 +6641,9 @@ def watchdog_triggers(baseline: Any, k3s: dict[str, Any], host: dict[str, Any],
                         "detail": f"{failures} consecutive K3s journal reads failed (limit "
                                   f"{WATCHDOG_JOURNAL_MAX_FAILURES}): {journal.get('error', '?')}"[:500]})
         return out
-    over = journal.get("slow_fdatasync_over_limit")
-    if not isinstance(over, int) or over > 0:
-        out.append({"trigger": "k3s_etcd_slow_fdatasync",
-                    "detail": (f"K3s etcd logged {over} slow fdatasync > {WATCHDOG_FDATASYNC_MAX_SECS:g}s in the last "
-                               f"{journal.get('window_secs')}s (max {journal.get('slow_fdatasync_max_secs')}s): "
-                               f"{(journal.get('fdatasync_excerpt') or ['?'])[0]}")[:600]})
+    fsync_trip = fdatasync_trip(journal)
+    if fsync_trip is not None:
+        out.append(fsync_trip)
     applies, limit = journal.get("apply_slow"), apply_slow_limit(baseline)
     if not isinstance(applies, int) or applies > limit:
         out.append({"trigger": "k3s_etcd_apply_slow_burst",
@@ -6564,8 +6712,18 @@ def cmd_watchdog_arm(ns: argparse.Namespace, env: Env) -> int:
     ``--journal-baseline-secs`` of the K3s journal) at soak start, then
     record the voter start (:data:`WATCHDOG_VOTER_START`: the 15 min
     fast-tick window). An existing valid baseline is KEPT (it is the
-    soak-start value); a recorded trip, an unhealthy K3s, an unreadable K3s
-    journal or a ``slow fdatasync`` above the trip limit refuses to arm."""
+    soak-start value; only its ``fdatasync_rule`` follows the flags); a
+    recorded trip, an unhealthy K3s, an unreadable K3s journal or a K3s etcd
+    whose disk already stalls refuses to arm.
+
+    The ``slow fdatasync`` refusal applies EXACTLY the tick's rule
+    (:func:`fdatasync_trip`, the ``--fdatasync-*`` flags resolved by
+    :func:`resolve_fdatasync_rule`) to its OWN read of the last
+    :data:`K3S_JOURNAL_WINDOW_SECS` (60 s), never to the
+    ``--journal-baseline-secs`` read (default 300 s), which only measures the
+    ``apply request took too long`` baseline rate: counting a burst over 300 s
+    would refuse a healthy host whose ambient ~0.7/min 1-2 s syncs add up to
+    3+ in 5 min although no 60 s tick window would ever trip."""
     _refuse_privileged(env, "watchdog-arm")
     window = getattr(ns, "journal_baseline_secs", K3S_JOURNAL_BASELINE_SECS)
     if not isinstance(window, int) or isinstance(window, bool) or not 60 <= window <= 3600:
@@ -6580,18 +6738,26 @@ def cmd_watchdog_arm(ns: argparse.Namespace, env: Env) -> int:
         env.out(json.dumps(result, indent=2, sort_keys=True) + "\n")
         return EXIT_FAIL
     bstatus, base = _read_local_json(os.path.join(d, WATCHDOG_BASELINE))
+    rule = resolve_fdatasync_rule(ns, base if bstatus == "ok" else None)
+    problem = fdatasync_rule_problem(rule)
+    if problem:
+        raise SoakError(f"watchdog-arm: {problem}")
+    result["fdatasync_rule"] = rule
     k3s = k3s_state(env)
-    journal = k3s_journal_probe(env, window)
+    journal = k3s_journal_probe(env, window, rule)
     result["journal"] = journal
+    fsync_journal = k3s_journal_probe(env, K3S_JOURNAL_WINDOW_SECS, rule)
+    result["fdatasync_journal"] = fsync_journal
+    fsync_trip = fdatasync_trip(fsync_journal) if fsync_journal["ok"] else None
     if not k3s["active"] or k3s["nrestarts"] is None:
         result.update(ok=False, reason=f"refusing to arm: K3s is not healthy ({k3s})")
-    elif not journal["ok"]:
+    elif not journal["ok"] or not fsync_journal["ok"]:
         result.update(ok=False, reason=f"refusing to arm: the pre-emptive K3s etcd trigger cannot read the K3s "
-                                       f"journal: {journal['error']}")
-    elif journal["slow_fdatasync_over_limit"]:
-        result.update(ok=False, reason=f"refusing to arm: K3s etcd logged {journal['slow_fdatasync_over_limit']} slow "
-                                       f"fdatasync > {WATCHDOG_FDATASYNC_MAX_SECS:g}s in the last {window}s "
-                                       f"(max {journal['slow_fdatasync_max_secs']}s): its disk is already stalling")
+                                       f"journal: {journal.get('error') or fsync_journal.get('error')}")
+    elif fsync_trip is not None:
+        result.update(ok=False, fdatasync_trip=fsync_trip,
+                      reason=f"refusing to arm (same rule as every tick): {fsync_trip['detail']}: its disk is "
+                             "already stalling")
     elif bstatus == "error":
         result.update(ok=False, reason=f"existing baseline unreadable: {base}")
     elif bstatus == "ok":
@@ -6602,6 +6768,15 @@ def cmd_watchdog_arm(ns: argparse.Namespace, env: Env) -> int:
         if not same:
             result["reason"] = (f"K3s NRestarts {base.get('k3s_nrestarts')!r} at soak start != {k3s['nrestarts']} "
                                 "now: the soak was disturbed; start a new one deliberately")
+        elif base.get("fdatasync_rule") != rule:
+            # the soak-start values stay; only the operator's fdatasync rule follows the flags
+            updated = {**base, "fdatasync_rule": rule}
+            try:
+                publish_atomic(os.path.join(d, WATCHDOG_BASELINE), json.dumps(updated, sort_keys=True) + "\n",
+                               mode=0o600)
+                result.update(baseline=updated, fdatasync_rule_updated=True)
+            except OSError as exc:
+                result.update(ok=False, reason=f"cannot record the fdatasync rule in the baseline: {exc}")
     else:
         now = env.now()
         base = {"schema": WATCHDOG_SCHEMA, "ts": now, "time": iso(now), "k3s_nrestarts": k3s["nrestarts"],
@@ -6609,7 +6784,7 @@ def cmd_watchdog_arm(ns: argparse.Namespace, env: Env) -> int:
                 "fast_interval_secs": WATCHDOG_FAST_INTERVAL_SECS, "fast_window_secs": WATCHDOG_FAST_WINDOW_SECS,
                 "k3s_apply_slow_per_min": journal["apply_slow"] * 60.0 / window,
                 "k3s_apply_slow_baseline": {"count": journal["apply_slow"], "window_secs": window},
-                "fdatasync_max_secs": WATCHDOG_FDATASYNC_MAX_SECS, "journal_window_secs": K3S_JOURNAL_WINDOW_SECS}
+                "fdatasync_rule": rule, "journal_window_secs": K3S_JOURNAL_WINDOW_SECS}
         try:
             publish_atomic(os.path.join(d, WATCHDOG_BASELINE), json.dumps(base, sort_keys=True) + "\n",
                            exclusive=True, mode=0o600)
@@ -6634,7 +6809,8 @@ def cmd_watchdog_tick(ns: argparse.Namespace, env: Env) -> int:
     """One watchdog pass (the user timer fires every 10 s; a full check runs
     every firing for 15 min after the voter start, then every 30 s:
     :func:`watchdog_tick_due`). Healthy: write the heartbeat. Any trigger
-    (:func:`watchdog_triggers`, incl. the pre-emptive K3s journal scan):
+    (:func:`watchdog_triggers`, incl. the pre-emptive K3s journal scan under
+    the ``--fdatasync-*`` rule, flags over the persisted ``fdatasync_rule``):
     with termination signals deferred, FIRST durably record the reason
     (``TRIPPED.json``, exclusive: the first reason is never overwritten,
     with the journal counts + excerpt), THEN stop every rk-shadow-* user
@@ -6663,7 +6839,10 @@ def cmd_watchdog_tick(ns: argparse.Namespace, env: Env) -> int:
             return EXIT_OK
         k3s = k3s_state(env)
         host = host_load_sample(env)
-        journal = k3s_journal_probe(env, K3S_JOURNAL_WINDOW_SECS)
+        # the --fdatasync-* flags override the rule persisted by watchdog-arm;
+        # an invalid resolved rule (flags or baseline) TRIPS (fdatasync_trip:
+        # fail closed: a running kill switch never goes blind on a typo)
+        journal = k3s_journal_probe(env, K3S_JOURNAL_WINDOW_SECS, resolve_fdatasync_rule(ns, base))
         prev_failures = prev_beat.get("journal_failures")
         prev_failures = prev_failures if isinstance(prev_failures, int) and prev_failures >= 0 else 0
         journal["failures"] = 0 if journal["ok"] else prev_failures + 1
@@ -6726,11 +6905,13 @@ def watchdog_timer_argv(plan: VoterPlan, node: VoterNode) -> list[str]:
     return ["systemd-run", "--user", f"--unit={WATCHDOG_UNIT}", f"--on-active={WATCHDOG_FAST_INTERVAL_SECS}s",
             f"--on-unit-active={WATCHDOG_FAST_INTERVAL_SECS}s", "--timer-property=AccuracySec=1s", "--",
             plan.python, "-I", node.harness_path, "watchdog-tick", "--home", node.home,
-            "--voter-unit", f"{node.unit}.service"]
+            "--voter-unit", f"{node.unit}.service", *plan.fdatasync_flags]
 
 
 def watchdog_arm_argv(plan: VoterPlan, node: VoterNode) -> list[str]:
-    return [plan.python, "-I", node.harness_path, "watchdog-arm", "--home", node.home]
+    """``watchdog-arm`` on `node`, with the SAME ``slow fdatasync`` rule as
+    its timer (:func:`watchdog_timer_argv`)."""
+    return [plan.python, "-I", node.harness_path, "watchdog-arm", "--home", node.home, *plan.fdatasync_flags]
 
 
 def _read_node_json(env: Env, node: Optional[VoterNode], path: str) -> tuple[str, Any]:

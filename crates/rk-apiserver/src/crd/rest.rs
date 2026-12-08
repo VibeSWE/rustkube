@@ -64,15 +64,15 @@ use crate::quota::{ChargeReq, QuotaCharge};
 use crate::rest::{
     Call, RawItem, RawList, RestReply, RestRequest, RestResponse, WatchResponse, check_apply_rv,
     check_create_uid, decode_body as decode_typed, delete_options, encode_msg,
-    list_options_invalid, list_params, named_watch_info_lenient, named_watch_selector, patch_kind,
-    request_dry_run, validate_watch, with_warnings,
+    list_options_invalid, list_params, named_watch_selector, patch_kind, request_dry_run,
+    validate_watch, with_warnings,
 };
 use crate::selector::FieldSelector;
 use crate::ssa::{
     ApplyRequest, CrLive, CrTarget, Tracking, check_patch_options, check_write_options, cr_apply,
     cr_track, manager_or_user_agent,
 };
-use crate::watch::WatchParams;
+use crate::watch::{WatchParams, watch_needs_read_index};
 use crate::webhook::dispatch::{CrVersions, Retype};
 
 const NO_RETURN: TxnReturnFlags = TxnReturnFlags {
@@ -559,6 +559,54 @@ impl CrSelectors {
         self.labels.is_none() && self.fields.is_empty()
     }
 
+    /// Evaluates ONLY the immutable storage-identity subset (`metadata.name`
+    /// and `metadata.namespace`), which conversion webhooks may never change
+    /// (`rk-crd/src/conversion.rs:353`). Safe to run BEFORE webhook dispatch so
+    /// name- or namespace-restricted LIST / DeleteCollection requests never
+    /// convert unrelated objects.
+    pub(crate) fn matches_immutable_identity(&self, ver: &CompiledVersion, obj: &Value) -> bool {
+        self.fields.terms.iter().all(|t| {
+            if !matches!(t.field.as_str(), "metadata.name" | "metadata.namespace") {
+                return true;
+            }
+            let v = field_of(ver, obj, &t.field);
+            (v.as_deref() == Some(t.value.as_str())) != t.negate
+        })
+    }
+
+    fn exact_field(&self, field: &str) -> Option<&str> {
+        let mut target: Option<&str> = None;
+        for t in &self.fields.terms {
+            if t.field != field {
+                continue;
+            }
+            if !t.negate {
+                if t.value.is_empty() || t.value.contains('/') {
+                    return None;
+                }
+                match target {
+                    Some(prev) if prev != t.value => return None,
+                    _ => target = Some(t.value.as_str()),
+                }
+            }
+        }
+        let val = target?;
+        let contradicted = self
+            .fields
+            .terms
+            .iter()
+            .any(|t| t.field == field && t.negate && t.value == val);
+        (!contradicted).then_some(val)
+    }
+
+    pub(crate) fn exact_name(&self) -> Option<&str> {
+        self.exact_field("metadata.name")
+    }
+
+    pub(crate) fn exact_namespace(&self) -> Option<&str> {
+        self.exact_field("metadata.namespace")
+    }
+
     pub(crate) fn matches(&self, ver: &CompiledVersion, obj: &Value) -> bool {
         let labels = obj.get("metadata").and_then(|m| m.get("labels"));
         let label_ok = self.labels.as_ref().is_none_or(|l| {
@@ -570,6 +618,161 @@ impl CrSelectors {
                 (v.as_deref() == Some(t.value.as_str())) != t.negate
             })
     }
+}
+
+/// Maximum candidates decoded and converted in a single `cr_list` batch.
+/// Matches `convert_ctx::MAX_BATCH_OBJECTS` so cross-version webhook lists
+/// send full bounded `ConversionReview`s while keeping peak decoded memory
+/// bounded even for unpaginated or sparse filtered scans.
+const CR_LIST_CONVERT_BATCH_MAX: usize = 64;
+
+/// Decodes and converts a bounded batch of stored CR entries to `r.ver` in
+/// key order (`apiextensions-apiserver/pkg/apiserver/customresource_handler.go:874`,
+/// `conversion/webhook_converter.go:433`, `storage/etcd3/store.go:1039`).
+///
+/// Cross-version entries needing webhook conversion are converted together in
+/// ONE `with_conversions` pass (preserving one bounded `ConversionReview` per
+/// page and avoiding one sequential webhook call per candidate), while
+/// same-version / `strategy: None` entries convert synchronously without
+/// cloning. Callers evaluate label and field selectors AFTER conversion so
+/// webhook-returned labels and version-specific fields are honored identically
+/// for `LIST` and `DeleteCollection`.
+async fn convert_cr_list_batch(
+    batch: Vec<(usize, Bytes, Revision, Value)>,
+    r: &CrRef,
+    desired_api_version: &str,
+) -> ApiResult<Vec<(usize, Bytes, Value)>> {
+    let needs_webhook = r.crd.conversion.is_some()
+        && batch.iter().any(|(_, _, _, stored)| {
+            stored.get("apiVersion").and_then(Value::as_str) != Some(desired_api_version)
+        });
+    if needs_webhook {
+        let converted = with_conversions(|| {
+            batch
+                .iter()
+                .map(|(_, _, mod_rev, stored)| {
+                    let mut obj = convert(stored.clone(), &r.crd, &r.ver)?;
+                    set_rv(&mut obj, &rv_string(*mod_rev));
+                    Ok(obj)
+                })
+                .collect::<ApiResult<Vec<_>>>()
+        })
+        .await?;
+        Ok(batch
+            .into_iter()
+            .zip(converted)
+            .map(|((i, key, _, _), obj)| (i, key, obj))
+            .collect())
+    } else {
+        batch
+            .into_iter()
+            .map(|(i, key, mod_rev, stored)| {
+                let mut obj = convert(stored, &r.crd, &r.ver)?;
+                set_rv(&mut obj, &rv_string(mod_rev));
+                Ok((i, key, obj))
+            })
+            .collect()
+    }
+}
+
+/// Decodes, converts (in batches bounded by the remaining page slots), and
+/// filters a storage page of CR entries in key order
+/// (`customresource_handler.go:874`, `webhook_converter.go:433`,
+/// `etcd3/store.go:1039,1065-1079`).
+///
+/// Stopping once `items.len() >= limit` drops the remaining fetched raw rows
+/// undecoded and unconverted.
+#[allow(clippy::too_many_arguments)]
+async fn collect_cr_list_page(
+    page: rk_store_api::ListPage,
+    prefix: &str,
+    r: &CrRef,
+    sel: &CrSelectors,
+    desired_api_version: &str,
+    limit: usize,
+    items: &mut Vec<Value>,
+    cont: &mut Option<String>,
+    remaining: &mut Option<u64>,
+) -> ApiResult<(Option<Bytes>, Option<Bytes>)> {
+    let rk_store_api::ListPage {
+        entries,
+        continue_after,
+        remaining_item_count,
+        ..
+    } = page;
+    let n = entries.len();
+    let mut last_key: Option<Bytes> = None;
+    if r.crd.conversion.is_none() {
+        for (i, e) in entries.into_iter().enumerate() {
+            let key = e.key;
+            let mod_rev = e.mod_rev;
+            let stored: Value = serde_json::from_slice(&e.value).map_err(|err| {
+                ApiError::internal(format!("failed to decode stored object: {err}"))
+            })?;
+            drop(e.value);
+            last_key = Some(key.clone());
+            let mut obj = convert(stored, &r.crd, &r.ver)?;
+            set_rv(&mut obj, &rv_string(mod_rev));
+            if sel.matches(&r.ver, &obj) {
+                items.push(obj);
+                if limit > 0 && items.len() >= limit {
+                    if i + 1 < n || continue_after.is_some() {
+                        *cont = Some(rel_key(&key, prefix));
+                        *remaining = remaining_item_count
+                            .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
+                    }
+                    break;
+                }
+            }
+        }
+        return Ok((continue_after, last_key));
+    }
+
+    let mut iter = entries.into_iter().enumerate().peekable();
+    'batches: while iter.peek().is_some() {
+        let batch_cap = if limit == 0 {
+            CR_LIST_CONVERT_BATCH_MAX
+        } else {
+            let remaining_slots = limit.saturating_sub(items.len());
+            if remaining_slots == 0 {
+                break;
+            }
+            remaining_slots.min(CR_LIST_CONVERT_BATCH_MAX)
+        };
+        let mut batch = Vec::with_capacity(batch_cap.min(n));
+        while batch.len() < batch_cap {
+            let Some((i, e)) = iter.next() else {
+                break;
+            };
+            let stored: Value = serde_json::from_slice(&e.value).map_err(|err| {
+                ApiError::internal(format!("failed to decode stored object: {err}"))
+            })?;
+            drop(e.value);
+            if !sel.matches_immutable_identity(&r.ver, &stored) {
+                last_key = Some(e.key);
+                continue;
+            }
+            batch.push((i, e.key, e.mod_rev, stored));
+        }
+        if batch.is_empty() {
+            break;
+        }
+        for (i, key, obj) in convert_cr_list_batch(batch, r, desired_api_version).await? {
+            last_key = Some(key.clone());
+            if sel.matches(&r.ver, &obj) {
+                items.push(obj);
+                if limit > 0 && items.len() >= limit {
+                    if i + 1 < n || continue_after.is_some() {
+                        *cont = Some(rel_key(&key, prefix));
+                        *remaining = remaining_item_count
+                            .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
+                    }
+                    break 'batches;
+                }
+            }
+        }
+    }
+    Ok((continue_after, last_key))
 }
 
 /// JSON-only content negotiation of a custom resource endpoint.
@@ -768,6 +971,77 @@ fn validate_scale(c: &CrRef, s: &Scale) -> ApiResult<()> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cr_merge_update_fields(
+    r: &CrRef,
+    sub: &str,
+    new: Value,
+    nmeta: ObjectMeta,
+    old: &Value,
+    ometa: &ObjectMeta,
+    tracking: Tracking<'_>,
+    now: rk_api_meta::Time,
+) -> ApiResult<(Value, ObjectMeta)> {
+    let (mut obj, mut meta) = if sub == "status" {
+        let mut o = old.clone();
+        put_status(&mut o, new.get("status").cloned());
+        let mut m = ometa.clone();
+        m.managed_fields.clone_from(&nmeta.managed_fields);
+        m.resource_version.clone_from(&nmeta.resource_version);
+        (o, m)
+    } else {
+        let mut o = new;
+        if r.ver.status {
+            put_status(&mut o, old.get("status").cloned());
+        }
+        let mut m = nmeta;
+        m.generation = ometa.generation;
+        if spec_view(&o, r.ver.status) != spec_view(old, r.ver.status) {
+            m.generation = ometa.generation.saturating_add(1);
+        }
+        (o, m)
+    };
+    // `fillObjectMetaSystemFields` / `BeforeUpdate` identity.
+    if meta.uid.is_empty() {
+        meta.uid.clone_from(&ometa.uid);
+    }
+    meta.creation_timestamp = ometa.creation_timestamp;
+    meta.deletion_timestamp = ometa.deletion_timestamp;
+    if meta.deletion_grace_period_seconds.is_none() {
+        meta.deletion_grace_period_seconds = ometa.deletion_grace_period_seconds;
+    }
+    meta.self_link.clear();
+    match tracking {
+        Tracking::Off => meta.managed_fields.clone_from(&ometa.managed_fields),
+        Tracking::Applied => {}
+        Tracking::Update(manager) => {
+            set_meta(&mut obj, &meta)?;
+            let o = r.ssa();
+            let live = CrLive {
+                obj: old,
+                managed: &ometa.managed_fields,
+                uid: &ometa.uid,
+            };
+            match cr_track(
+                &r.target(&o),
+                Some(&live),
+                &obj,
+                &meta.managed_fields,
+                manager,
+                sub,
+                now,
+            ) {
+                Some(m) => meta.managed_fields = m,
+                None if meta.managed_fields.is_empty() => {
+                    meta.managed_fields.clone_from(&ometa.managed_fields);
+                }
+                None => {}
+            }
+        }
+    }
+    Ok((obj, meta))
+}
+
 impl<S: KvStore> ApiPipeline<S>
 where
     S::Watch: 'static,
@@ -799,17 +1073,14 @@ where
         if !sub_ok || !scope_ok || !info.rest.is_empty() {
             return Err(ApiError::route_not_found());
         }
-        let mut qbuf = Vec::new();
-        let watch_info;
-        let (info, query_err) = match named_watch_info_lenient(info, req.target, &mut qbuf) {
-            Some((w, werr)) => {
-                watch_info = w;
-                (&watch_info, werr)
-            }
-            None => (info, query_err),
-        };
         let verb = info.verb;
         let ns = if c.crd.namespaced { info.namespace } else { "" };
+        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+            info.path,
+            verb.as_str(),
+            no_frag.split_once('?').map(|(_, q)| q),
+        );
         check(
             &*self.authz,
             &AuthzAttributes {
@@ -817,11 +1088,14 @@ where
                 verb: verb.as_str(),
                 resource_request: true,
                 api_group: &c.crd.group,
+                api_version: info.api_version,
                 resource: &c.crd.names.plural,
                 subresource: info.subresource,
                 namespace: ns,
                 name: &info.name,
                 path: info.path,
+                field_selector: &field_selector,
+                label_selector: &label_selector,
             },
         )?;
         let verb_sub_ok = matches!(
@@ -857,6 +1131,17 @@ where
         }
         if let Some(e) = query_err {
             return Err(ApiError::wire(&e));
+        }
+        if !info.name.is_empty() && !matches!(verb, Verb::List | Verb::Watch) {
+            if let Some(err) = ApiError::invalid_name_param(&info.name) {
+                return Err(err);
+            }
+        }
+        if c.crd.namespaced
+            && !ns.is_empty()
+            && (ApiError::has_dot_segment(ns) || ApiError::has_dot_segment(&info.name))
+        {
+            ApiError::validate_storage_key(&c.key(ns, &info.name))?;
         }
         let call = Call {
             info,
@@ -1179,7 +1464,8 @@ where
     }
 
     /// `create` permission for a server-side apply that would create
-    /// (checked on its own: `patch` alone never creates, dry run or not).
+    /// (checked on its own: `patch` alone never creates, dry run or not;
+    /// upstream `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go:214-225`).
     fn authorize_cr_create(
         &self,
         r: &CrRef,
@@ -1194,11 +1480,14 @@ where
                 verb: "create",
                 resource_request: true,
                 api_group: &r.crd.group,
+                api_version: &r.ver.name,
                 resource: &r.crd.names.plural,
                 subresource: "",
                 namespace: ns,
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             },
         )
     }
@@ -1343,7 +1632,11 @@ where
     /// on another such version's `/scale`; a version without `/scale` can
     /// neither match nor, through an exclusion, suppress enforcement). Returns the admitted `Scale` (its
     /// `spec.replicas` is what gets written).
-    async fn cr_admit_scale(
+    /// Mutating admission phase of a custom resource `/scale` write
+    /// (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:336`):
+    /// built-in mutating plugins then dynamic mutating hooks. Runs BEFORE the
+    /// RV comparison on client PUT.
+    async fn cr_admit_scale_mutate(
         &self,
         r: &CrRef,
         ns: &str,
@@ -1371,11 +1664,11 @@ where
                 .await?;
             scale = crate::subresource::scale_of_admission(&ao)?;
         }
-        let hooks = self.hooks.active().then(|| {
+        if self.hooks.active() {
             let mut req = cr_hook_request(self, r, &a, &opts);
-            // `Equivalent` candidates: only served versions exposing
-            // `/scale` (a rule or exclusion naming a version WITHOUT
-            // `/scale` can neither match nor suppress this request).
+            // `Equivalent` candidates: only served versions exposing `/scale`
+            // (a rule or exclusion naming a version WITHOUT `/scale` can
+            // neither match nor suppress this request).
             req.served_versions = r
                 .crd
                 .served_versions()
@@ -1385,30 +1678,62 @@ where
                 .collect();
             "Scale".clone_into(&mut req.kind);
             req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
-            req
-        });
-        let ov = match &hooks {
-            Some(_) => Some(crate::subresource::scale_value(old)?),
-            None => None,
-        };
-        if let Some(req) = &hooks {
+            let ov = crate::subresource::scale_value(old)?;
             let mut v = crate::subresource::scale_value(&scale)?;
-            Box::pin(self.hooks_mutate(req, &mut v, ov.as_ref(), None)).await?;
+            Box::pin(self.hooks_mutate(&req, &mut v, Some(&ov), None)).await?;
             scale = crate::webhook::dispatch::from_value(&v).map_err(|e| {
                 ApiError::internal(format!("mutating admission produced an invalid Scale: {e}"))
             })?;
         }
+        Ok(scale)
+    }
+
+    /// Validating admission phase of a custom resource `/scale` write
+    /// (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:230`):
+    /// static validating plugins then dynamic validating hooks. Runs AFTER the
+    /// RV comparison.
+    async fn cr_admit_scale_validate(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        old: &Scale,
+        scale: &Scale,
+        w: CrWrite<'_>,
+    ) -> ApiResult<()> {
+        let Some(id) = w.identity.filter(|_| self.admits()) else {
+            return Ok(());
+        };
+        let a = Admit {
+            op: AdmissionOperation::Update,
+            ns,
+            name,
+            sub: "scale",
+            ns_pin: None,
+        };
+        let old_ao = AdmissionObject::scale(old.clone());
+        let opts = w.opts(id);
         if self.static_admits() {
-            let ao = AdmissionObject::scale(scale);
+            let ao = AdmissionObject::scale(scale.clone());
             self.admit_validate_gvr(gvr(r), &a, &ao, Some(&old_ao), &opts)
                 .await?;
-            scale = crate::subresource::scale_of_admission(&ao)?;
         }
-        if let Some(req) = &hooks {
-            let v = crate::subresource::scale_value(&scale)?;
-            Box::pin(self.hooks_validate(req, Some(&v), ov.as_ref(), None)).await?;
+        if self.hooks.active() {
+            let mut req = cr_hook_request(self, r, &a, &opts);
+            req.served_versions = r
+                .crd
+                .served_versions()
+                .into_iter()
+                .filter(|v| v.scale.is_some())
+                .map(|v| v.name.clone())
+                .collect();
+            "Scale".clone_into(&mut req.kind);
+            req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
+            let ov = crate::subresource::scale_value(old)?;
+            let v = crate::subresource::scale_value(scale)?;
+            Box::pin(self.hooks_validate(&req, Some(&v), Some(&ov), None)).await?;
         }
-        Ok(scale)
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1553,6 +1878,7 @@ where
     // -----------------------------------------------------------------------
 
     /// LIST of custom resources at the request version.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn cr_list(
         &self,
         r: &CrRef,
@@ -1566,10 +1892,59 @@ where
         let is_continuation = start_from.is_some();
         let mut require_lease = at.is_some() && is_continuation;
         let limit = usize::try_from(p.limit).unwrap_or(0);
+        let desired_api_version = r.crd.api_version(&r.ver.name);
+        // Upstream `registry/generic/registry/store.go:474-489`: narrow an
+        // exact-name LIST without a continue token to a single storage key
+        // before decoding or webhook conversion so unrelated objects in the
+        // namespace are never sent to a conversion webhook.
+        if !is_continuation {
+            if let Some(exact_name) = sel.exact_name() {
+                let eff_ns = if !r.crd.namespaced {
+                    ""
+                } else if !ns.is_empty() {
+                    ns
+                } else {
+                    sel.exact_namespace().unwrap_or("")
+                };
+                if !r.crd.namespaced || !eff_ns.is_empty() {
+                    let single_key = r.key(eff_ns, exact_name);
+                    let (entry, rev) = self
+                        .store
+                        .get(single_key.as_bytes(), at)
+                        .await
+                        .map_err(|e| ApiError::store(r.gr(), "", &e))?;
+                    let mut items = Vec::new();
+                    if let Some(e) = entry {
+                        let stored: Value = serde_json::from_slice(&e.value).map_err(|err| {
+                            ApiError::internal(format!("failed to decode stored object: {err}"))
+                        })?;
+                        drop(e.value);
+                        if sel.matches_immutable_identity(&r.ver, &stored) {
+                            for (_, _, obj) in convert_cr_list_batch(
+                                vec![(0, e.key, e.mod_rev, stored)],
+                                r,
+                                &desired_api_version,
+                            )
+                            .await?
+                            {
+                                if sel.matches(&r.ver, &obj) {
+                                    items.push(obj);
+                                }
+                            }
+                        }
+                    }
+                    let meta = TableListMeta {
+                        resource_version: rv_string(rev),
+                        ..TableListMeta::default()
+                    };
+                    return Ok((meta, items));
+                }
+            }
+        }
         let mut fresh_retries = 0u8;
         let (pinned, cont, remaining, items) = 'fresh: loop {
             let mut cursor = start_from.clone();
-            let mut items = Vec::new();
+            let mut items: Vec<Value> = Vec::new();
             let mut pinned = at;
             let mut cont: Option<String> = None;
             let mut remaining: Option<u64> = None;
@@ -1601,7 +1976,12 @@ where
                     Err(e) => {
                         return Err(
                             if let (true, StoreError::Compacted { .. }) = (is_continuation, &e) {
-                                let rel = cursor
+                                // Encode the incoming continuation cursor (`start_from`,
+                                // strictly after the last RETURNED item) — never the
+                                // advanced internal refill cursor, because buffered
+                                // matches in `items` are discarded on 410
+                                // (`etcd3/store.go:880-906`, `errors.go:66-89`).
+                                let rel = start_from
                                     .as_deref()
                                     .map(|b| rel_key(b, &prefix))
                                     .unwrap_or_default();
@@ -1616,39 +1996,23 @@ where
                     }
                 };
                 pinned = Some(page.rev);
-                let mut last_key: Option<Bytes> = None;
-                let n = page.entries.len();
-                // One conversion pass per page: a cross-version page of a
-                // `strategy: Webhook` CRD is ONE ConversionReview.
-                let objs = with_conversions(|| {
-                    page.entries
-                        .iter()
-                        .map(|e| decode_storage(&e.value, &r.crd, &r.ver, &rv_string(e.mod_rev)))
-                        .collect::<ApiResult<Vec<_>>>()
-                })
+                let (continue_after, last_key) = collect_cr_list_page(
+                    page,
+                    &prefix,
+                    r,
+                    &sel,
+                    &desired_api_version,
+                    limit,
+                    &mut items,
+                    &mut cont,
+                    &mut remaining,
+                )
                 .await?;
-                for ((i, e), obj) in page.entries.iter().enumerate().zip(objs) {
-                    last_key = Some(e.key.clone());
-                    if sel.matches(&r.ver, &obj) {
-                        items.push(obj);
-                        if limit > 0 && items.len() >= limit {
-                            if i + 1 < n || page.continue_after.is_some() {
-                                cont = Some(rel_key(&e.key, &prefix));
-                                remaining = page
-                                    .remaining_item_count
-                                    .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
-                            }
-                            break;
-                        }
-                    }
-                }
-                if cont.is_some()
-                    || page.continue_after.is_none()
-                    || (limit > 0 && items.len() >= limit)
+                if cont.is_some() || continue_after.is_none() || (limit > 0 && items.len() >= limit)
                 {
                     break;
                 }
-                cursor = page.continue_after.or(last_key).map(|b| {
+                cursor = continue_after.or(last_key).map(|b| {
                     let mut next = b.to_vec();
                     next.push(0);
                     next
@@ -1710,7 +2074,10 @@ where
                 WatchTarget::Partial(n.meta_version.api_version())
             }
         };
-        let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
+        // Unset RV (omitted or `""`) is a linearizable "most recent" watch —
+        // with or without `sendInitialEvents` — so a restarted replica never
+        // serves initial events below what the cluster already served.
+        let linear_rev = if watch_needs_read_index(&p) {
             Some(
                 self.store
                     .read_index()
@@ -2007,14 +2374,15 @@ where
         self.cr_object_reply(c, r, n, 200, &out, warnings)
     }
 
-    /// HTTP PUT on the main resource or `/status`: enforces a non-empty body
-    /// `metadata.uid` as the storage UID precondition (`409`), matching
-    /// upstream `customresource.REST` / `StatusREST` ->
-    /// `genericregistry.Store.Update`
-    /// (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:46-142`,
-    /// `apiserver/pkg/registry/generic/registry/store.go:697-709`,
+    /// HTTP PUT on the main resource or `/status`: runs the `GuaranteedUpdate`
+    /// loop (`is_put = true`, upstream
+    /// `apiextensions-apiserver/pkg/registry/customresource/etcd.go:46-142`,
+    /// `apiserver/pkg/registry/generic/registry/store.go:697-860`,
     /// `apiserver/pkg/registry/rest/update.go:202-217`,
-    /// `apiserver/pkg/storage/etcd3/store.go:493-525`).
+    /// `apiserver/pkg/storage/etcd3/store.go:493-525, 617`), enforcing a
+    /// non-empty body `metadata.uid` as the storage UID precondition (`409`),
+    /// running mutating admission before the RV check, and retrying from the
+    /// original input on CAS conflict.
     #[allow(clippy::too_many_arguments)]
     async fn cr_update_put(
         &self,
@@ -2026,13 +2394,13 @@ where
         sub: &str,
         w: CrWrite<'_>,
     ) -> ApiResult<Value> {
-        let uid = (!nmeta.uid.is_empty()).then(|| nmeta.uid.clone());
-        self.cr_update_inner(r, ns, name, new, nmeta, sub, w, uid.as_deref())
+        self.cr_update_with(r, ns, name, new, nmeta, sub, w, true)
             .await
     }
 
-    /// Update on the main resource, `/status` or (internally) `/scale`
-    /// without a PUT UID precondition (PATCH / SSA / internal callers).
+    /// Non-PUT update on the main resource, `/status`, or `/scale` (PATCH /
+    /// SSA / `/scale` commit / internal tests): single pinned attempt returning
+    /// `storage_race` to the caller's outer retry loop.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn cr_update(
         &self,
@@ -2044,17 +2412,16 @@ where
         sub: &str,
         w: CrWrite<'_>,
     ) -> ApiResult<Value> {
-        self.cr_update_inner(r, ns, name, new, nmeta, sub, w, None)
+        self.cr_update_with(r, ns, name, new, nmeta, sub, w, false)
             .await
     }
 
-    /// Shared update core: mutating admission on the submitted object, the
-    /// strategy (status / spec reset, generation), validation, validating
-    /// admission, then the fenced write (`/status` and `/scale` splice into
-    /// the stored object). `/scale` writes were admitted on their `Scale`
-    /// objects already.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    async fn cr_update_inner(
+    /// Shared `GuaranteedUpdate` loop for CR main and `/status` PUTs
+    /// (`is_put = true`, upstream `registry/generic/registry/store.go:709-860`,
+    /// `storage/etcd3/store.go:510, 617`) and single-attempt non-PUT callers
+    /// (`is_put = false`).
+    #[allow(clippy::too_many_arguments)]
+    async fn cr_update_with(
         &self,
         r: &CrRef,
         ns: &str,
@@ -2063,7 +2430,7 @@ where
         mut nmeta: ObjectMeta,
         sub: &str,
         w: CrWrite<'_>,
-        uid: Option<&str>,
+        is_put: bool,
     ) -> ApiResult<Value> {
         ensure_ns(&r.crd, ns, &mut nmeta)?;
         if nmeta.name != name {
@@ -2072,28 +2439,64 @@ where
                 nmeta.name
             )));
         }
+        if !is_put {
+            let Some(want) = parse_rv(&nmeta.resource_version)? else {
+                return Err(cr_unconditional_update_invalid(r, name));
+            };
+            return self
+                .cr_update_attempt(r, ns, name, new, nmeta, sub, w, Some(want), false)
+                .await?
+                .ok_or_else(|| ApiError::conflict_modified(r.gr(), name).storage_race());
+        }
+        for _ in 0..MAX_RETRIES {
+            if let Some(out) = self
+                .cr_update_attempt(r, ns, name, new.clone(), nmeta.clone(), sub, w, None, true)
+                .await?
+            {
+                return Ok(out);
+            }
+        }
+        Err(ApiError::conflict_modified(r.gr(), name))
+    }
+
+    /// Executes one CR `GuaranteedUpdate` attempt. Returns `Ok(None)` on a CAS
+    /// conflict during a client PUT (`is_put = true`) so the caller retries
+    /// from the original input against the winning stored object
+    /// (`etcd3/store.go:617`).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn cr_update_attempt(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        mut new: Value,
+        mut nmeta: ObjectMeta,
+        sub: &str,
+        w: CrWrite<'_>,
+        pre_want: Option<Revision>,
+        is_put: bool,
+    ) -> ApiResult<Option<Value>> {
         let key = r.key(ns, name);
         let entry = self
             .cr_entry(r, &key, name)
             .await?
             .ok_or_else(|| ApiError::not_found(r.gr(), name).storage_race())?;
+        if let Some(want) = pre_want {
+            if entry.mod_rev != want {
+                return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+            }
+        }
         let rv = rv_string(entry.mod_rev);
         let old = with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv)).await?;
         let ometa = stored_meta(&old)?;
-        if let Some(u) = uid.filter(|u| *u != ometa.uid) {
+        if is_put && !nmeta.uid.is_empty() && nmeta.uid != ometa.uid {
             return Err(ApiError::update_precondition_uid(
                 r.gr(),
                 name,
                 &r.upstream_key(ns, name),
-                u,
+                &nmeta.uid,
                 &ometa.uid,
             ));
-        }
-        let Some(want) = parse_rv(&nmeta.resource_version)? else {
-            return Err(cr_unconditional_update_invalid(r, name));
-        };
-        if entry.mod_rev != want {
-            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
         }
         let a = Admit {
             op: AdmissionOperation::Update,
@@ -2102,74 +2505,39 @@ where
             sub,
             ns_pin: None,
         };
-        let (mut new, mut nmeta) = (new, nmeta);
         if sub != "scale" {
             self.cr_admit_mutate(r, &a, &mut new, &mut nmeta, Some((&old, &ometa)), w)
                 .await?;
             let _ = dedup_owner_references(&mut nmeta.owner_references, true);
+        }
+        if is_put {
+            // Upstream `registry/generic/registry/store.go:730-809`:
+            // RV check runs AFTER mutating admission on client PUT.
+            let Some(want) = parse_rv(&nmeta.resource_version)? else {
+                return Err(cr_unconditional_update_invalid(r, name));
+            };
+            if entry.mod_rev != want {
+                return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+            }
+        }
+        if sub != "scale" {
             nmeta.resource_version = rv_string(entry.mod_rev);
         }
-        let now = self.now();
-        let (mut obj, mut meta) = if sub == "status" {
-            let mut o = old.clone();
-            put_status(&mut o, new.get("status").cloned());
-            let mut m = ometa.clone();
-            m.managed_fields.clone_from(&nmeta.managed_fields);
-            m.resource_version.clone_from(&nmeta.resource_version);
-            (o, m)
-        } else {
-            let mut o = new;
-            if r.ver.status {
-                put_status(&mut o, old.get("status").cloned());
-            }
-            let mut m = nmeta;
-            m.generation = ometa.generation;
-            if spec_view(&o, r.ver.status) != spec_view(&old, r.ver.status) {
-                m.generation = ometa.generation.saturating_add(1);
-            }
-            (o, m)
-        };
-        // `fillObjectMetaSystemFields` / `BeforeUpdate` identity.
-        if meta.uid.is_empty() {
-            meta.uid.clone_from(&ometa.uid);
-        }
-        meta.creation_timestamp = ometa.creation_timestamp;
-        meta.deletion_timestamp = ometa.deletion_timestamp;
-        if meta.deletion_grace_period_seconds.is_none() {
-            meta.deletion_grace_period_seconds = ometa.deletion_grace_period_seconds;
-        }
-        meta.self_link.clear();
-        match w.tracking {
-            Tracking::Off => meta.managed_fields.clone_from(&ometa.managed_fields),
-            Tracking::Applied => {}
-            Tracking::Update(manager) => {
-                set_meta(&mut obj, &meta)?;
-                let o = r.ssa();
-                let live = CrLive {
-                    obj: &old,
-                    managed: &ometa.managed_fields,
-                    uid: &ometa.uid,
-                };
-                match cr_track(
-                    &r.target(&o),
-                    Some(&live),
-                    &obj,
-                    &meta.managed_fields,
-                    manager,
-                    sub,
-                    now,
-                ) {
-                    Some(m) => meta.managed_fields = m,
-                    None if meta.managed_fields.is_empty() => {
-                        meta.managed_fields.clone_from(&ometa.managed_fields);
-                    }
-                    None => {}
-                }
-            }
-        }
+        let (mut obj, meta) =
+            cr_merge_update_fields(r, sub, new, nmeta, &old, &ometa, w.tracking, self.now())?;
         set_meta(&mut obj, &meta)?;
         validate(&r.crd, &r.ver, &obj, &meta, Some((&old, &ometa)))?;
-        if sub != "scale" {
+        if sub == "scale" {
+            // Upstream `store.go:825` (parent CRD schema validation) ->
+            // `store.go:849` (`toScaleUpdateValidation`,
+            // `customresource/etcd.go:230-241`): project `Scale` from the
+            // updated CR AFTER parent schema validation, then run validating
+            // admission.
+            let new_scale = scale_of(r, &obj, false)?;
+            let old_scale = scale_of(r, &old, false)?;
+            self.cr_admit_scale_validate(r, ns, name, &old_scale, &new_scale, w)
+                .await?;
+        } else {
             self.cr_admit_validate(r, &a, &obj, &meta, Some((&old, &ometa)), w)
                 .await?;
         }
@@ -2223,7 +2591,11 @@ where
                         // No namespace fence on an update: unreachable.
                         PutOutcome::SideConflict | PutOutcome::NamespaceChanged => {}
                         PutOutcome::ObjectConflict => {
-                            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+                            return if is_put {
+                                Ok(None)
+                            } else {
+                                Err(ApiError::conflict_modified(r.gr(), name).storage_race())
+                            };
                         }
                     }
                 }
@@ -2232,11 +2604,11 @@ where
                 }
             }
             set_rv(&mut obj, &rv_string(entry.mod_rev));
-            return Ok(obj);
+            return Ok(Some(obj));
         }
         if w.dry_run {
             set_rv(&mut obj, &rv_string(entry.mod_rev));
-            return Ok(obj);
+            return Ok(Some(obj));
         }
         let enc = match sub {
             "status" => Encode::Splice {
@@ -2257,7 +2629,7 @@ where
         if !w.storage_rewrite()
             && with_conversions(|| enc.bytes(&r.crd, &r.ver)).await? == entry.value.as_ref()
         {
-            return Ok(old);
+            return Ok(Some(old));
         }
         let PutOutcome::Committed(put) = self
             .cr_put(
@@ -2274,13 +2646,17 @@ where
             )
             .await?
         else {
-            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+            return if is_put {
+                Ok(None)
+            } else {
+                Err(ApiError::conflict_modified(r.gr(), name).storage_race())
+            };
         };
         if let Some(o) = put.obj {
             obj = o;
         }
         set_rv(&mut obj, &rv_string(put.rev));
-        Ok(obj)
+        Ok(Some(obj))
     }
 
     // -----------------------------------------------------------------------
@@ -2518,7 +2894,7 @@ where
             let cur = scale_of(r, &obj, false)?;
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
             let (patched, mut warnings) = patch::apply::<Scale>(kind, &cur_json, c.req.body, fv)?;
-            let mut scale: Scale = crate::rest::decode_patched_typed(
+            let scale: Scale = crate::rest::decode_patched_typed(
                 kind,
                 &patched,
                 c.req.body,
@@ -2528,9 +2904,9 @@ where
                 ("autoscaling/v1", "Scale"),
                 crate::rest::MissingApiVersionPolicy::StampCanonical,
             )?;
-            if !pinned {
-                scale.metadata.resource_version.clear();
-            }
+            // Preserve the patched object's inherited `metadata.resourceVersion`
+            // independently of the client's retry precondition (`pinned`), matching
+            // upstream `endpoints/handlers/patch.go:334`.
             match self.cr_write_scale(c, r, &scale, Some((entry, obj))).await {
                 Ok(out) => return with_warnings(scale_reply(c, n, 200, &out), warnings),
                 Err(e) if e.is_storage_race() && !pinned => {}
@@ -2542,77 +2918,36 @@ where
 
     /// Writes `scale.spec.replicas` through the `specReplicasPath` (onto
     /// `base`, the object the scale was computed from, when given).
+    ///
+    /// For client PUT (`base.is_none()`), follows upstream
+    /// `apiextensions-apiserver/pkg/registry/customresource/etcd.go:188-368` +
+    /// `store.go:721-809` + `etcd3/store.go:617`: each attempt reads the
+    /// current CR, checks the UID precondition, runs `Scale` mutating admission
+    /// once, validates `Scale` and checks RV (`409` / explicit `"0"` `422`),
+    /// runs `Scale` validating admission, and commits with retry on CAS conflict.
+    #[allow(clippy::too_many_lines)]
     async fn cr_write_scale(
         &self,
         c: &Call<'_, '_>,
         r: &CrRef,
         scale: &Scale,
-        base: Option<(KvEntry, Value)>,
+        mut base: Option<(KvEntry, Value)>,
     ) -> ApiResult<Scale> {
         let Some(paths) = r.ver.scale.as_ref() else {
             return Err(ApiError::route_not_found());
         };
+        // Upstream `endpoints/handlers/update.go:145-154` + `registry/rest/meta.go:47`:
+        // fill an omitted namespace from the URL (clear on cluster-scoped) and
+        // reject mismatched namespace or name with `400` BEFORE admission runs.
+        let mut scale = scale.clone();
+        ensure_ns(&r.crd, c.ns, &mut scale.metadata)?;
+        crate::subresource::check_scale_name(c.name(), &scale)?;
         let is_put = base.is_none();
-        let (entry, mut obj) = match base {
-            Some(b) => b,
-            None => self.cr_fetch(r, c.ns, c.name()).await?,
-        };
-        // `ScaleREST.Update` (`customresource/etcd.go:188-206, 308-310`):
-        // `scaleUpdatedObjectInfo.Preconditions` forwards the PUT body's
-        // `metadata.uid` to `genericregistry.Store.Update`.
-        if is_put && !scale.metadata.uid.is_empty() {
-            let ometa = stored_meta(&obj)?;
-            if scale.metadata.uid != ometa.uid {
-                return Err(ApiError::update_precondition_uid(
-                    r.gr(),
-                    c.name(),
-                    &r.upstream_key(c.ns, c.name()),
-                    &scale.metadata.uid,
-                    &ometa.uid,
-                ));
-            }
-        }
-        validate_scale(r, scale)?;
-        let rv = rv_string(entry.mod_rev);
-        let pinned = check_apply_rv(
-            r.gr(),
-            c.name(),
-            Some(&scale.metadata.resource_version),
-            entry.mod_rev,
-        )?;
-        if !scale.metadata.resource_version.is_empty() && !pinned {
-            return Err(cr_unconditional_update_invalid(r, c.name()));
-        }
-        let mut w = CrWrite {
+        let w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
         };
-        let old = scale_of(r, &obj, false)?;
-        let mut proposed = scale.clone();
-        proposed.status = old.status.clone();
-        if proposed.metadata.resource_version.is_empty() {
-            proposed.metadata.resource_version.clone_from(&rv);
-        }
-        let admitted = self
-            .cr_admit_scale(r, c.ns, c.name(), &old, &proposed, w)
-            .await?;
-        let scale = &admitted;
-        validate_scale(r, scale)?;
-        let post_pinned = check_apply_rv(
-            r.gr(),
-            c.name(),
-            Some(&scale.metadata.resource_version),
-            entry.mod_rev,
-        )?;
-        if !scale.metadata.resource_version.is_empty() && !post_pinned {
-            return Err(cr_unconditional_update_invalid(r, c.name()));
-        }
-        // Upstream `apiextensions-apiserver/pkg/apiserver/customresource_handler.go:708`
-        // + `etcd.go:316-367`: track `/scale` updates in `autoscaling/v1.Scale`
-        // space via `ScaleHandler` mapping the replicas path of every served
-        // CRD version so cross-version ownership transfers cleanly, unowned
-        // replicas stay untracked, and new entries sort without a timestamp.
         let segs = scale_path_segments(&paths.spec_replicas_path);
         let version_paths_owned = cr_scale_version_paths(r);
         let version_paths: Vec<(&str, Option<&[&str]>)> = version_paths_owned
@@ -2620,35 +2955,120 @@ where
             .map(|(v, p)| (v.as_str(), p.as_deref()))
             .collect();
         let api_version = r.crd.api_version(&r.ver.name);
-        let mut new_scale = old.clone();
-        new_scale.spec.replicas = scale.spec.replicas;
-        let mut meta = stored_meta(&obj)?;
-        match crate::ssa::track_scale_at(
-            &api_version,
-            &meta.managed_fields,
-            &old,
-            &new_scale,
-            &c.manager,
-            self.now(),
-            &segs,
-            &version_paths,
-        ) {
-            Some(m) => {
-                meta.managed_fields = m;
-                w.tracking = Tracking::Applied;
+        let max_attempts = if is_put { MAX_RETRIES } else { 1 };
+        for _ in 0..max_attempts {
+            let (entry, mut obj) = match base.take() {
+                Some(b) => b,
+                None => self.cr_fetch(r, c.ns, c.name()).await?,
+            };
+            let ometa = stored_meta(&obj)?;
+            // `ScaleREST.Update` (`customresource/etcd.go:188-206, 308-310`):
+            // `scaleUpdatedObjectInfo.Preconditions` forwards the PUT body's
+            // `metadata.uid` to `genericregistry.Store.Update`.
+            if !scale.metadata.uid.is_empty() && scale.metadata.uid != ometa.uid {
+                return if is_put {
+                    Err(ApiError::update_precondition_uid(
+                        r.gr(),
+                        c.name(),
+                        &r.upstream_key(c.ns, c.name()),
+                        &scale.metadata.uid,
+                        &ometa.uid,
+                    ))
+                } else {
+                    Err(ApiError::conflict(
+                        r.gr(),
+                        c.name(),
+                        &format!(
+                            "Precondition failed: UID in precondition: {}, UID in object meta: {}",
+                            scale.metadata.uid, ometa.uid
+                        ),
+                    ))
+                };
             }
-            None => w.tracking = Tracking::Off,
+            if !is_put {
+                validate_scale(r, &scale)?;
+                let pinned = check_apply_rv(
+                    r.gr(),
+                    c.name(),
+                    Some(&scale.metadata.resource_version),
+                    entry.mod_rev,
+                )?;
+                if !scale.metadata.resource_version.is_empty() && !pinned {
+                    return Err(cr_unconditional_update_invalid(r, c.name()));
+                }
+            }
+            let old = scale_of(r, &obj, false)?;
+            // Upstream `apiextensions-apiserver/pkg/registry/customresource/etcd.go:336`:
+            // pass the submitted `Scale` (with URL namespace filled) to mutating
+            // admission (never copy the parent's `status.replicas` or RV in beforehand).
+            let mut admitted = self
+                .cr_admit_scale_mutate(r, c.ns, c.name(), &old, &scale, w)
+                .await?;
+            ensure_ns(&r.crd, c.ns, &mut admitted.metadata)?;
+            crate::subresource::check_scale_name(c.name(), &admitted)?;
+            validate_scale(r, &admitted)?;
+            if !admitted.metadata.uid.is_empty() && admitted.metadata.uid != ometa.uid {
+                return Err(ApiError::conflict(
+                    r.gr(),
+                    c.name(),
+                    &format!(
+                        "Precondition failed: UID in precondition: {}, UID in object meta: {}",
+                        admitted.metadata.uid, ometa.uid
+                    ),
+                ));
+            }
+            let post_pinned = check_apply_rv(
+                r.gr(),
+                c.name(),
+                Some(&admitted.metadata.resource_version),
+                entry.mod_rev,
+            )?;
+            if !admitted.metadata.resource_version.is_empty() && !post_pinned {
+                return Err(cr_unconditional_update_invalid(r, c.name()));
+            }
+            // Upstream `apiextensions-apiserver/pkg/apiserver/customresource_handler.go:708`
+            // + `etcd.go:316-367`: track `/scale` updates in `autoscaling/v1.Scale`
+            // space via `ScaleHandler` mapping the replicas path of every served
+            // CRD version so cross-version ownership transfers cleanly, unowned
+            // replicas stay untracked, and new entries sort without a timestamp.
+            let mut attempt_w = w;
+            let mut new_scale = old.clone();
+            new_scale.spec.replicas = admitted.spec.replicas;
+            let mut meta = stored_meta(&obj)?;
+            match crate::ssa::track_scale_at(
+                &api_version,
+                &meta.managed_fields,
+                &old,
+                &new_scale,
+                &c.manager,
+                self.now(),
+                &segs,
+                &version_paths,
+            ) {
+                Some(m) => {
+                    meta.managed_fields = m;
+                    attempt_w.tracking = Tracking::Applied;
+                }
+                None => attempt_w.tracking = Tracking::Off,
+            }
+            set_path(
+                &mut obj,
+                &paths.spec_replicas_path,
+                Value::from(admitted.spec.replicas),
+            );
+            set_meta(&mut obj, &meta)?;
+            // `cr_update` runs parent CRD schema validation (`422`, `store.go:825`)
+            // BEFORE `cr_admit_scale_validate` (`store.go:849`, projected `Scale`).
+            match self
+                .cr_update(r, c.ns, c.name(), obj, meta, "scale", attempt_w)
+                .await
+            {
+                Ok(out) => return scale_of(r, &out, false),
+                Err(e) if is_put && e.is_storage_race() => {}
+                Err(e) => return Err(e),
+            }
         }
-        set_path(
-            &mut obj,
-            &paths.spec_replicas_path,
-            Value::from(scale.spec.replicas),
-        );
-        set_meta(&mut obj, &meta)?;
-        let out = self
-            .cr_update(r, c.ns, c.name(), obj, meta, "scale", w)
-            .await?;
-        scale_of(r, &out, false)
+        Err(ApiError::conflict_modified(r.gr(), c.name()))
     }
 
     /// Server-side apply of an `autoscaling/v1.Scale` through `/scale`:
@@ -2717,7 +3137,7 @@ where
                 .resource_version
                 .clone_from(&rv_string(entry.mod_rev));
             let scale = &self
-                .cr_admit_scale(r, c.ns, name, &live, &proposed, w)
+                .cr_admit_scale_mutate(r, c.ns, name, &live, &proposed, w)
                 .await?;
             validate_scale(r, scale)?;
             let post_pinned = check_apply_rv(
@@ -2846,11 +3266,14 @@ where
                 verb: "unsafe-delete-ignore-read-errors",
                 resource_request: true,
                 api_group: &r.crd.group,
+                api_version: &r.ver.name,
                 resource: &r.crd.names.plural,
                 subresource: "",
                 namespace: ns,
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             },
         )
     }

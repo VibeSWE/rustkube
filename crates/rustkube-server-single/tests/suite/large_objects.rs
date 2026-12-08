@@ -152,12 +152,12 @@ async fn objects_up_to_the_etcd_request_limit_commit_and_larger_ones_are_413_nev
     admin.get(&gone).await.expect(404);
 
     // A body above the 3 MiB HTTP limit is refused before decoding.
-    let huge = payload(MAX_BODY_BYTES / 4 * 3 + 1024, 13);
-    let huge = secret("helm-huge", &huge, 0);
-    assert!(huge.to_string().len() > MAX_BODY_BYTES);
-    assert_too_large(&admin.post(SECRETS, &huge).await, "body above 3 MiB");
-    let huge_path = format!("{SECRETS}/helm-huge");
-    admin.get(&huge_path).await.expect(404);
+    // Declare the oversized Content-Length on the request head so the server's
+    // immediate 413 + close never races a client still writing a 3+ MiB body.
+    assert_too_large(
+        &admin.post_declared_len(SECRETS, MAX_BODY_BYTES + 1).await,
+        "body above 3 MiB",
+    );
 
     let fits_name = "fits.big.example.com";
     assert_intact(&admin, &secrets, fits_name, fits).await;

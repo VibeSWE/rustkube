@@ -809,6 +809,18 @@ const PROVISIONED_BY_ANNOTATION: &str = "pv.kubernetes.io/provisioned-by";
 const CTX_LOCAL_PATH: &str = "local.csi.rustkube.io/path";
 const CTX_LOCAL_ORIGIN: &str = "local.csi.rustkube.io/origin";
 const CTX_LOCAL_CAPACITY: &str = "local.csi.rustkube.io/capacity-bytes";
+/// PV annotation and CSI volume-context key recording explicit operator
+/// ownership handoff of an adopted `rancher.io/local-path` directory (`"true"`).
+const OWNERSHIP_HANDOFF_ANNOTATION: &str = "local.csi.rustkube.io/ownership-handoff";
+
+fn pv_has_ownership_handoff(pv: &v1::PersistentVolume) -> bool {
+    pv.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(OWNERSHIP_HANDOFF_ANNOTATION))
+        .map(String::as_str)
+        == Some("true")
+}
 
 /// Validates a single-component PV name accepted by `rk-csi-local`.
 fn valid_local_volume_id(id: &str) -> bool {
@@ -838,7 +850,14 @@ fn valid_clean_abs_path(raw: &str) -> bool {
 /// Translates an existing bound `rancher.io/local-path` (`hostPath` or `local`)
 /// PV into a `local.csi.rustkube.io` [`CsiVolume`] so the built-in CSI driver
 /// adopts and publishes its directory in place (same inode, zero copy).
-fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<CsiVolume> {
+///
+/// Enforces the D-7b / R1 B3 source-PV Retain guard: refuses any local-path PV
+/// whose `spec.persistentVolumeReclaimPolicy` is not `"Retain"` so a snapshot
+/// taken before patching source K3s PVs to `Retain` cannot be adopted.
+fn local_path_csi_volume(
+    pv_name: &str,
+    pv: &v1::PersistentVolume,
+) -> Result<Option<CsiVolume>, String> {
     let provisioned_by = pv
         .metadata
         .annotations
@@ -847,16 +866,31 @@ fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<Csi
         .map(String::as_str);
     if provisioned_by != Some(LOCAL_PATH_PROVISIONER) && pv.spec.storage_class_name != "local-path"
     {
-        return None;
+        return Ok(None);
     }
     let src = &pv.spec.persistent_volume_source;
-    let raw_path = src
+    let Some(raw_path) = src
         .host_path
         .as_deref()
         .map(|h| h.path.as_str())
-        .or_else(|| src.local.as_deref().map(|l| l.path.as_str()))?;
+        .or_else(|| src.local.as_deref().map(|l| l.path.as_str()))
+    else {
+        return Ok(None);
+    };
+    if pv.spec.persistent_volume_reclaim_policy != "Retain" {
+        let policy = if pv.spec.persistent_volume_reclaim_policy.is_empty() {
+            "<unset>"
+        } else {
+            pv.spec.persistent_volume_reclaim_policy.as_str()
+        };
+        return Err(format!(
+            "refusing to adopt local-path persistentvolume {pv_name}: \
+             persistentVolumeReclaimPolicy is {policy:?}, must be \"Retain\" \
+             (patch the source cluster PV to Retain while bound before cutover)"
+        ));
+    }
     if !valid_local_volume_id(pv_name) || !valid_clean_abs_path(raw_path) {
-        return None;
+        return Ok(None);
     }
     let capacity_bytes = pv
         .spec
@@ -872,7 +906,10 @@ fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<Csi
     if capacity_bytes > 0 {
         volume_attributes.insert(CTX_LOCAL_CAPACITY.to_owned(), capacity_bytes.to_string());
     }
-    Some(CsiVolume {
+    if pv_has_ownership_handoff(pv) {
+        volume_attributes.insert(OWNERSHIP_HANDOFF_ANNOTATION.to_owned(), "true".to_owned());
+    }
+    Ok(Some(CsiVolume {
         pv_name: pv_name.to_owned(),
         driver: LOCAL_CSI_DRIVER.to_owned(),
         volume_handle: pv_name.to_owned(),
@@ -885,20 +922,47 @@ fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<Csi
         block: false,
         pvc_uid: String::new(),
         pv_uid: pv.metadata.uid.clone(),
-    })
+    }))
 }
 
 /// The [`ClaimSource`] of a bound PV.
 #[must_use]
 pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
     if let Some(csi) = &pv.spec.persistent_volume_source.csi {
+        let mut volume_attributes = csi.volume_attributes.clone().unwrap_or_default();
+        if csi.driver == LOCAL_CSI_DRIVER {
+            let is_adopted = volume_attributes
+                .get(CTX_LOCAL_ORIGIN)
+                .is_some_and(|v| v == "local-path");
+            if is_adopted && pv.spec.persistent_volume_reclaim_policy != "Retain" {
+                let policy = if pv.spec.persistent_volume_reclaim_policy.is_empty() {
+                    "<unset>"
+                } else {
+                    pv.spec.persistent_volume_reclaim_policy.as_str()
+                };
+                return ClaimSource::Unsupported(format!(
+                    "refusing to adopt local-path persistentvolume {pv_name}: \
+                     persistentVolumeReclaimPolicy is {policy:?}, must be \"Retain\" \
+                     (patch the source cluster PV to Retain while bound before cutover)"
+                ));
+            }
+            // Ownership consent for `local.csi.rustkube.io` must always come
+            // from the PV's CURRENT `metadata.annotations`, never from a stale
+            // value persisted in `spec.csi.volumeAttributes`.
+            if pv_has_ownership_handoff(pv) {
+                volume_attributes
+                    .insert(OWNERSHIP_HANDOFF_ANNOTATION.to_owned(), "true".to_owned());
+            } else {
+                volume_attributes.remove(OWNERSHIP_HANDOFF_ANNOTATION);
+            }
+        }
         return ClaimSource::Csi(Box::new(CsiVolume {
             pv_name: pv_name.to_owned(),
             driver: csi.driver.clone(),
             volume_handle: csi.volume_handle.clone(),
             read_only: csi.read_only,
             fs_type: csi.fs_type.clone(),
-            volume_attributes: csi.volume_attributes.clone().unwrap_or_default(),
+            volume_attributes,
             access_modes: pv.spec.access_modes.clone(),
             mount_options: pv.spec.mount_options.clone(),
             publish_context: BTreeMap::new(),
@@ -907,12 +971,13 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
             pv_uid: pv.metadata.uid.clone(),
         }));
     }
-    if let Some(adopted) = local_path_csi_volume(pv_name, pv) {
-        return ClaimSource::Csi(Box::new(adopted));
+    match local_path_csi_volume(pv_name, pv) {
+        Ok(Some(adopted)) => ClaimSource::Csi(Box::new(adopted)),
+        Err(reason) => ClaimSource::Unsupported(reason),
+        Ok(None) => ClaimSource::Unsupported(format!(
+            "persistentvolume {pv_name} is not a CSI or local-path volume"
+        )),
     }
-    ClaimSource::Unsupported(format!(
-        "persistentvolume {pv_name} is not a CSI or local-path volume"
-    ))
 }
 
 /// Converts an API ConfigMap into `rk-projected` data.

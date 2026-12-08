@@ -5244,6 +5244,7 @@ class VoterPortGuardrailTests(VoterHelpers):
         self.assertEqual([n.unit for n in plan.nodes], ["rk-shadow-node-1", "rk-shadow-node-2", "rk-shadow-node-3"])
         self.assertEqual(plan.snapshot_max_age_secs, 21600)
         self.assertEqual([n.cpu_quota for n in plan.nodes], ["200%"] * 3)
+        self.assertEqual(plan.fdatasync_flags, DEFAULT_FDATASYNC_FLAGS, "the template spells out the default rule")
         # no real host, domain or address in the committed template
         for word in re.findall(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text):
             self.assertTrue(word.endswith((".invalid", ".io", ".json", ".kubeconfig", ".service", ".sh", ".py",
@@ -5408,6 +5409,33 @@ class VoterLaunchGuardrailTests(VoterHelpers):
             ss.parse_voter_plan(self.voters(nodes=[dict(self.node_cfg(1), name="watchdog-1"), self.node_cfg(2),
                                                    self.node_cfg(3)]), ss.DEFAULT_STATUS_ADDR)
 
+    def test_watchdog_fdatasync_rule_wired_to_arm_and_timer(self) -> None:
+        plan = self.plan()
+        for node in plan.nodes:
+            self.assertEqual(ss.watchdog_arm_argv(plan, node)[-6:], DEFAULT_FDATASYNC_FLAGS)
+            self.assertEqual(ss.watchdog_timer_argv(plan, node)[-6:], DEFAULT_FDATASYNC_FLAGS)
+        plan = self.plan(watchdog_fdatasync_max_secs=5, watchdog_fdatasync_burst_count=2,
+                         watchdog_fdatasync_burst_secs=2)
+        want = ["--fdatasync-max-secs", "5.0", "--fdatasync-burst-count", "2", "--fdatasync-burst-secs", "2.0"]
+        for node in plan.nodes:
+            arm, timer = ss.watchdog_arm_argv(plan, node), ss.watchdog_timer_argv(plan, node)
+            self.assertEqual((arm[-6:], timer[-6:]), (want, want))
+            # ... and they parse back into exactly that rule on the host
+            for argv in (arm, timer):
+                ns = ss.parse_args(argv[argv.index(node.harness_path) + 1:])
+                self.assertEqual(ss.resolve_fdatasync_rule(ns, None),
+                                 {"max_secs": 5.0, "burst_count": 2, "burst_secs": 2.0})
+        ns = ss.parse_args(["watchdog-tick"])
+        self.assertEqual(ss.resolve_fdatasync_rule(ns, None), {"max_secs": 3.0, "burst_count": 3, "burst_secs": 1.0})
+        self.assertEqual(self.plan(watchdog_fdatasync_burst_secs=0.25).fdatasync_flags[-1], "0.25")
+        for key, bad in (("watchdog_fdatasync_max_secs", 0), ("watchdog_fdatasync_max_secs", "3"),
+                         ("watchdog_fdatasync_max_secs", 0.5), ("watchdog_fdatasync_burst_count", 0),
+                         ("watchdog_fdatasync_burst_count", 2.0), ("watchdog_fdatasync_burst_count", True),
+                         ("watchdog_fdatasync_burst_secs", -1), ("watchdog_fdatasync_burst_secs", 4.0),
+                         ("watchdog_fdatasync_bursts", 3)):
+            with self.subTest(key=key, bad=bad), self.assertRaises(ss.SoakError):
+                self.plan(**{key: bad})
+
     def test_per_voter_cpu_quota_override(self) -> None:
         """A 4-core host may tighten its voter to 150 %; 8+-core hosts keep
         the 200 % cap; a section-level default applies to unset nodes."""
@@ -5462,7 +5490,11 @@ class VoterLaunchGuardrailTests(VoterHelpers):
             self.assertEqual(argv, ["systemd-run", "--user", "--unit=rk-shadow-watchdog", "--on-active=10s",
                                     "--on-unit-active=10s", "--timer-property=AccuracySec=1s", "--",
                                     ss.WATCHDOG_DEFAULT_PYTHON, "-I", harness, "watchdog-tick", "--home", home,
-                                    "--voter-unit", f"rk-shadow-node-{n}.service"])
+                                    "--voter-unit", f"rk-shadow-node-{n}.service", *DEFAULT_FDATASYNC_FLAGS])
+        arms = [a for p, a in self.voter_calls if a[:1] == [ss.WATCHDOG_DEFAULT_PYTHON] and a[3:4] == ["watchdog-arm"]]
+        self.assertEqual(len(arms), 3)
+        for argv in arms:  # the arm refuses under exactly the rule its timer ticks with
+            self.assertEqual(argv[-6:], DEFAULT_FDATASYNC_FLAGS)
         self.assertEqual(ss.node_argv(self.plan().nodes[1], ["printenv", "HOME"]),
                          [*REMOTE[2], "printenv HOME"])
         self.assertEqual(ss.node_argv(self.plan().nodes[1], ["rm", "-rf", "--", "/home/op/a b"]),
@@ -7974,7 +8006,11 @@ def fdatasync_json(took: str) -> str:
             f'"took":"{took}","expected-duration":"1s"}}\n')
 
 
-#: `slow fdatasync` lines strictly ABOVE 1 s, in every shape K3s/etcd emits.
+#: The default `slow fdatasync` rule as deploy passes it to arm + tick.
+DEFAULT_FDATASYNC_FLAGS = ["--fdatasync-max-secs", "3.0", "--fdatasync-burst-count", "3",
+                           "--fdatasync-burst-secs", "1.0"]
+#: `slow fdatasync` lines strictly ABOVE 1 s (the default burst threshold),
+#: in every shape K3s/etcd emits; those >= 3 s also hit the single-event limit.
 SLOW_FDATASYNC_OVER = {
     "json-seconds": (fdatasync_json("1.623331246s"), 1.623331246),
     "json-ms": (fdatasync_json("1250ms"), 1.25),
@@ -7990,7 +8026,7 @@ SLOW_FDATASYNC_OVER = {
                      '\\"slow fdatasync\\",\\"took\\":\\"1.234567s\\",\\"expected-duration\\":\\"1s\\"}"\n',
                      1.234567),
 }
-#: `slow fdatasync` lines at or BELOW 1 s: never a trip (strictly > 1.0 s).
+#: `slow fdatasync` lines at or BELOW 1 s: never counted (burst is strictly > 1.0 s).
 SLOW_FDATASYNC_NOT_OVER = {
     "400ms": fdatasync_json("400ms"), "0.95s": fdatasync_json("0.95s"), "exactly-1.0s": fdatasync_json("1.0s"),
     "exactly-1s": fdatasync_json("1s"), "exactly-1000ms": fdatasync_json("1000ms"),
@@ -8029,17 +8065,22 @@ class PreemptiveJournalParserTests(unittest.TestCase):
         self.assertEqual(ss.etcd_took_secs("slow fdatasync took 1.6s."), ss.decimal.Decimal("1.6"))
         self.assertIsNone(ss.etcd_took_secs("slow fdatasync took 1.6sec"))
 
+    def counts(self, scan: dict[str, Any]) -> tuple[Any, ...]:
+        return (scan["slow_fdatasync"], scan["slow_fdatasync_at_or_over_max"],
+                scan["slow_fdatasync_over_burst_secs"], scan["slow_fdatasync_unparsed"])
+
     def test_clean_journal_counts_nothing(self) -> None:
         scan = ss.scan_k3s_journal(K3S_CLEAN_JOURNAL)
-        self.assertEqual((scan["slow_fdatasync"], scan["slow_fdatasync_over_limit"], scan["apply_slow"]), (0, 0, 0))
+        self.assertEqual(self.counts(scan), (0, 0, 0, 0))
+        self.assertEqual(scan["apply_slow"], 0)
         self.assertIsNone(scan["slow_fdatasync_max_secs"])
+        self.assertEqual(scan["fdatasync_rule"], {"max_secs": 3.0, "burst_count": 3, "burst_secs": 1.0})
 
     def test_over_one_second_in_every_format(self) -> None:
         for label, (line, secs) in SLOW_FDATASYNC_OVER.items():
             with self.subTest(label):
                 scan = ss.scan_k3s_journal(K3S_CLEAN_JOURNAL + line)
-                self.assertEqual((scan["slow_fdatasync"], scan["slow_fdatasync_over_limit"],
-                                  scan["slow_fdatasync_unparsed"]), (1, 1, 0), scan)
+                self.assertEqual(self.counts(scan), (1, int(secs >= 3.0), 1, 0), scan)
                 self.assertAlmostEqual(scan["slow_fdatasync_max_secs"], secs, places=9)
                 self.assertEqual(scan["fdatasync_excerpt"], [line.rstrip("\n")])
 
@@ -8047,14 +8088,96 @@ class PreemptiveJournalParserTests(unittest.TestCase):
         for label, line in SLOW_FDATASYNC_NOT_OVER.items():
             with self.subTest(label):
                 scan = ss.scan_k3s_journal(K3S_CLEAN_JOURNAL + line)
-                self.assertEqual((scan["slow_fdatasync"], scan["slow_fdatasync_over_limit"],
-                                  scan["slow_fdatasync_unparsed"]), (1, 0, 0), scan)
+                self.assertEqual(self.counts(scan), (1, 0, 0, 0), scan)
                 self.assertEqual(scan["fdatasync_excerpt"], [])
 
     def test_unparsable_duration_is_counted_never_slow(self) -> None:
         scan = ss.scan_k3s_journal(_J + "etcd: slow fdatasync (duration unknown)\n")
-        self.assertEqual((scan["slow_fdatasync"], scan["slow_fdatasync_over_limit"],
-                          scan["slow_fdatasync_unparsed"]), (1, 0, 1))
+        self.assertEqual(self.counts(scan), (1, 0, 0, 1))
+        self.assertIsNone(ss.fdatasync_trip({**scan, "window_secs": 60}))
+
+    def test_single_limit_is_at_or_over_and_burst_strictly_over(self) -> None:
+        cases = {"2.99s": (0, 1), "3.0s": (1, 1), "3s": (1, 1), "3000ms": (1, 1), "2999999us": (0, 1),
+                 "1.0s": (0, 0), "1000001us": (0, 1), "1.05s": (0, 1)}
+        for took, want in cases.items():
+            with self.subTest(took=took):
+                scan = ss.scan_k3s_journal(fdatasync_json(took))
+                self.assertEqual((scan["slow_fdatasync_at_or_over_max"], scan["slow_fdatasync_over_burst_secs"]),
+                                 want)
+        # the operator's decimal thresholds are exact, never the binary float above/below them
+        # (float 0.1 is just above 0.1, float 0.3 just below 0.3)
+        for rule, cases in (({"max_secs": 0.1, "burst_count": 1, "burst_secs": 0.1},
+                             {"100ms": (1, 0), "99ms": (0, 0), "101ms": (1, 1)}),
+                            ({"max_secs": 0.3, "burst_count": 1, "burst_secs": 0.3},
+                             {"300ms": (1, 0), "299ms": (0, 0), "301ms": (1, 1)})):
+            for took, want in cases.items():
+                with self.subTest(rule=rule, took=took):
+                    scan = ss.scan_k3s_journal(fdatasync_json(took), rule)
+                    self.assertEqual((scan["slow_fdatasync_at_or_over_max"],
+                                      scan["slow_fdatasync_over_burst_secs"]), want)
+
+    def trip(self, durations: list[str], rule: Optional[dict[str, Any]] = None) -> Optional[str]:
+        scan = ss.scan_k3s_journal(K3S_CLEAN_JOURNAL + "".join(fdatasync_json(d) for d in durations), rule)
+        t = ss.fdatasync_trip({**scan, "window_secs": 60})
+        return None if t is None else t["condition"]
+
+    def test_default_rule_tolerates_ambient_syncs_and_trips_on_stalls(self) -> None:
+        cases = {("1.9s",): None, ("1.9s", "1.9s"): None, ("1.5s", "1.3s"): None, ("2.99s",): None,
+                 ("2.99s", "2.99s"): None, ("3.0s",): "single", ("3s",): "single", ("62s",): "single",
+                 ("1.0s", "1.0s", "1.0s"): None, ("1s",) * 10: None, ("0.4s",) * 50: None,
+                 ("1.05s",) * 3: "burst", ("1.01s",) * 3: "burst", ("1.5s",) * 3: "burst",
+                 ("1.9s", "1.9s", "1.0s"): None, ("1.9s", "1.9s", "1.2s"): "burst",
+                 ("3.0s", "1.5s", "1.5s"): "single+burst", ("2.99s", "1.5s", "1.5s"): "burst"}
+        for durations, want in cases.items():
+            with self.subTest(durations=durations):
+                self.assertEqual(self.trip(list(durations)), want)
+
+    def test_custom_rule(self) -> None:
+        rule = {"max_secs": 5.0, "burst_count": 2, "burst_secs": 2.0}
+        for durations, want in {("4.99s",): None, ("5s",): "single", ("2.5s",): None, ("2s", "2s"): None,
+                                ("2.01s", "2.5s"): "burst", ("4.9s", "1.9s", "1.9s"): None}.items():
+            with self.subTest(durations=durations):
+                self.assertEqual(self.trip(list(durations), rule), want)
+        strict = {"max_secs": 1.0, "burst_count": 1, "burst_secs": 1.0}  # the old "any > 1 s" rule
+        self.assertEqual(self.trip(["1.01s"], strict), "single+burst")
+        self.assertEqual(self.trip(["1.0s"], strict), "single")  # >= max_secs
+
+    def test_trip_detail_names_rule_counts_condition_and_excerpt(self) -> None:
+        scan = ss.scan_k3s_journal(fdatasync_json("1.5s") * 3 + fdatasync_json("0.4s"))
+        t = ss.fdatasync_trip({**scan, "window_secs": 60})
+        self.assertEqual((t["trigger"], t["condition"]), ("k3s_etcd_slow_fdatasync", "burst"))
+        for part in ("[burst] in the last 60s", "0 single >= 3s", "3 > 1s (burst limit 3)", "4 total", "max 1.5s",
+                     '"took":"1.5s"'):
+            self.assertIn(part, t["detail"])
+        self.assertEqual(len(scan["fdatasync_excerpt"]), 3)
+
+    def test_rule_validation_fails_closed(self) -> None:
+        good = {"max_secs": 3.0, "burst_count": 3, "burst_secs": 1.0}
+        self.assertEqual(ss.fdatasync_rule_problem(good), "")
+        self.assertEqual(ss.fdatasync_rule_problem({"max_secs": 5, "burst_count": 2, "burst_secs": 2}), "")
+        self.assertEqual(ss.fdatasync_rule_problem({"max_secs": 2.0, "burst_count": 1, "burst_secs": 2.0}), "")
+        self.assertEqual(ss.fdatasync_rule_problem({"max_secs": 60, "burst_count": 100, "burst_secs": 60}), "")
+        bad = {"max_secs": (0, 0.0, -1.0, float("nan"), float("inf"), 60.01, None, True, "3"),
+               "burst_count": (0, -1, 101, 2.0, True, None, "3"),
+               "burst_secs": (0, 0.0, -0.5, float("nan"), float("inf"), 3.01, None, False, "1")}
+        for key, values in bad.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    problem = ss.fdatasync_rule_problem({**good, key: value})
+                    self.assertTrue(problem.startswith(f"--fdatasync-{key.replace('_', '-')} must be"), problem)
+        for rule in (None, [], "x", {}):
+            self.assertTrue(ss.fdatasync_rule_problem(rule))
+        # an invalid rule counts nothing and TRIPS (fail closed)
+        scan = ss.scan_k3s_journal(K3S_CLEAN_JOURNAL, {**good, "burst_secs": 5.0})
+        self.assertEqual((scan["slow_fdatasync_at_or_over_max"], scan["slow_fdatasync_over_burst_secs"]), (None, None))
+        t = ss.fdatasync_trip({**scan, "window_secs": 60})
+        self.assertEqual((t["trigger"], t["condition"]), ("k3s_etcd_slow_fdatasync", "rule_invalid"))
+        for counts in ({"slow_fdatasync_at_or_over_max": None, "slow_fdatasync_over_burst_secs": 0},
+                       {"slow_fdatasync_at_or_over_max": 0, "slow_fdatasync_over_burst_secs": "2"}):
+            with self.subTest(counts=counts):
+                self.assertIsNotNone(ss.fdatasync_trip({"fdatasync_rule": good, **counts}))
+        self.assertIsNone(ss.fdatasync_trip({"fdatasync_rule": good, "slow_fdatasync_at_or_over_max": 0,
+                                             "slow_fdatasync_over_burst_secs": 2}))
 
     def test_apply_slow_counted_per_line_with_excerpt(self) -> None:
         scan = ss.scan_k3s_journal(K3S_CLEAN_JOURNAL + apply_slow_lines(31) + fdatasync_json("0.4s"))
@@ -8138,34 +8261,243 @@ class PreemptiveJournalWatchdogTests(WatchdogHelpers):
         beat = self.assert_healthy()
         self.assertEqual((beat["journal"]["ok"], beat["journal"]["slow_fdatasync"], beat["journal"]["apply_slow"],
                           beat["journal_failures"], beat["cadence_secs"]), (True, 0, 0, 0, 10))
-        self.assertEqual(self.journal_reads(), [ss.k3s_journal_argv(300), ss.k3s_journal_argv(60)])
+        # the arm reads 300 s for the apply baseline AND 60 s for the fdatasync rule; a tick reads 60 s
+        self.assertEqual(self.journal_reads(), [ss.k3s_journal_argv(300), ss.k3s_journal_argv(60),
+                                                ss.k3s_journal_argv(60)])
         WatchdogTickTests.assert_k3s_read_only(self)  # type: ignore[arg-type]
+        self.assertEqual(beat["journal"]["fdatasync_rule"], {"max_secs": 3.0, "burst_count": 3, "burst_secs": 1.0})
+        self.assertEqual(json.loads(read(os.path.join(self.wdir, ss.WATCHDOG_BASELINE)))["fdatasync_rule"],
+                         {"max_secs": 3.0, "burst_count": 3, "burst_secs": 1.0})
 
-    def test_slow_fdatasync_over_one_second_trips_with_durable_reason(self) -> None:
+    def tick_with(self, *extra: str) -> tuple[int, dict[str, Any]]:
+        rc, doc, _ = self.wd("watchdog-tick", "--voter-unit", "rk-shadow-node-1.service", *extra)
+        return rc, doc
+
+    def test_burst_of_three_over_one_second_trips_in_every_format_with_durable_reason(self) -> None:
         for label, (line, secs) in SLOW_FDATASYNC_OVER.items():
             with self.subTest(label):
                 self.reset()
                 self.arm()
-                self.journal[60] = K3S_CLEAN_JOURNAL + line + apply_slow_lines(2)
+                self.journal[60] = K3S_CLEAN_JOURNAL + line * 3 + apply_slow_lines(2)
                 rec = self.assert_tripped("k3s_etcd_slow_fdatasync")
                 j = rec["journal"]
-                self.assertEqual((j["ok"], j["window_secs"], j["slow_fdatasync"], j["slow_fdatasync_over_limit"],
-                                  j["apply_slow"]), (True, 60, 1, 1, 2))
+                single = 3 if secs >= 3.0 else 0
+                self.assertEqual((j["ok"], j["window_secs"], j["slow_fdatasync"], j["slow_fdatasync_at_or_over_max"],
+                                  j["slow_fdatasync_over_burst_secs"], j["apply_slow"]), (True, 60, 3, single, 3, 2))
+                self.assertEqual(j["fdatasync_rule"], {"max_secs": 3.0, "burst_count": 3, "burst_secs": 1.0})
                 self.assertAlmostEqual(j["slow_fdatasync_max_secs"], secs, places=9)
-                self.assertEqual(j["fdatasync_excerpt"], [line.rstrip("\n")])
-                self.assertIn("slow fdatasync > 1s in the last 60s", rec["triggers"][0]["detail"])
-                self.assertIn(line.rstrip("\n")[:100], rec["triggers"][0]["detail"])
+                self.assertEqual(j["fdatasync_excerpt"], [line.rstrip("\n")] * 3)
+                trig = rec["triggers"][0]
+                self.assertEqual(trig["condition"], "single+burst" if single else "burst")
+                self.assertIn("in the last 60s", trig["detail"])
+                self.assertIn("3 > 1s (burst limit 3)", trig["detail"])
+                self.assertIn(line.rstrip("\n")[:100], trig["detail"])
                 self.assertEqual(oct(os.stat(os.path.join(self.wdir, ss.WATCHDOG_TRIPPED)).st_mode & 0o777), "0o600")
+
+    def test_single_ambient_fdatasync_under_three_seconds_never_trips(self) -> None:
+        for label, (line, secs) in SLOW_FDATASYNC_OVER.items():
+            with self.subTest(label):
+                self.reset()
+                self.arm()
+                self.journal[60] = K3S_CLEAN_JOURNAL + line
+                if secs >= 3.0:
+                    rec = self.assert_tripped("k3s_etcd_slow_fdatasync")
+                    self.assertEqual(rec["triggers"][0]["condition"], "single")
+                    continue
+                beat = self.assert_healthy()
+                self.assertEqual((beat["journal"]["slow_fdatasync_at_or_over_max"],
+                                  beat["journal"]["slow_fdatasync_over_burst_secs"]), (0, 1))
 
     def test_slow_fdatasync_at_or_below_one_second_never_trips(self) -> None:
         for label, line in SLOW_FDATASYNC_NOT_OVER.items():
             with self.subTest(label):
                 self.reset()
                 self.arm()
-                self.journal[60] = K3S_CLEAN_JOURNAL + line
+                self.journal[60] = K3S_CLEAN_JOURNAL + line * 5
                 beat = self.assert_healthy()
-                self.assertEqual((beat["journal"]["slow_fdatasync"], beat["journal"]["slow_fdatasync_over_limit"]),
-                                 (1, 0))
+                self.assertEqual((beat["journal"]["slow_fdatasync"], beat["journal"]["slow_fdatasync_at_or_over_max"],
+                                  beat["journal"]["slow_fdatasync_over_burst_secs"]), (5, 0, 0))
+
+    def test_default_rule_end_to_end(self) -> None:
+        cases = {("1.9s",): None, ("1.9s", "1.9s"): None, ("2.99s",): None, ("3.0s",): "single",
+                 ("1.0s", "1.0s", "1.0s"): None, ("1.05s", "1.05s", "1.05s"): "burst",
+                 ("1.5s", "1.5s", "1.5s"): "burst"}
+        for durations, want in cases.items():
+            with self.subTest(durations=durations):
+                self.reset()
+                self.arm()
+                self.journal[60] = K3S_CLEAN_JOURNAL + "".join(fdatasync_json(d) for d in durations)
+                if want is None:
+                    beat = self.assert_healthy()
+                    self.assertEqual(beat["journal"]["slow_fdatasync"], len(durations))
+                else:
+                    self.assertEqual(self.assert_tripped("k3s_etcd_slow_fdatasync")["triggers"][0]["condition"], want)
+
+    def test_custom_rule_on_tick_flags_overrides_the_persisted_rule(self) -> None:
+        self.arm()  # persists the default rule
+        custom = ("--fdatasync-max-secs", "5", "--fdatasync-burst-count", "2", "--fdatasync-burst-secs", "2")
+        for durations, want in {("3.0s",): None, ("4.99s",): None, ("2s", "2s"): None, ("1.5s",) * 3: None,
+                                ("5s",): "single", ("2.01s", "2.5s"): "burst"}.items():
+            with self.subTest(durations=durations):
+                for name in (ss.WATCHDOG_HEARTBEAT, ss.WATCHDOG_TRIPPED, ss.WATCHDOG_STOP_RESULT):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(os.path.join(self.wdir, name))
+                self.wd_calls.clear()
+                for u in self.units:
+                    self.units[u] = "active"
+                self.journal[60] = "".join(fdatasync_json(d) for d in durations)
+                rc, doc = self.tick_with(*custom)
+                if want is None:
+                    self.assertEqual(rc, 0, doc)
+                    self.assertEqual(doc["heartbeat"]["journal"]["fdatasync_rule"],
+                                     {"max_secs": 5.0, "burst_count": 2, "burst_secs": 2.0})
+                else:
+                    self.assertEqual(rc, 1, doc)
+                    rec = self.tripped()
+                    self.assertEqual((rec["trigger"], rec["triggers"][0]["condition"]),
+                                     ("k3s_etcd_slow_fdatasync", want))
+                    self.assertEqual(rec["journal"]["fdatasync_rule"],
+                                     {"max_secs": 5.0, "burst_count": 2, "burst_secs": 2.0})
+        # one flag overrides just its own key
+        for name in (ss.WATCHDOG_HEARTBEAT, ss.WATCHDOG_TRIPPED, ss.WATCHDOG_STOP_RESULT):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(self.wdir, name))
+        self.journal[60] = fdatasync_json("1.5s") * 2
+        rc, doc = self.tick_with("--fdatasync-burst-count", "2")
+        self.assertEqual(rc, 1, doc)
+        self.assertEqual(self.tripped()["journal"]["fdatasync_rule"],
+                         {"max_secs": 3.0, "burst_count": 2, "burst_secs": 1.0})
+
+    def test_custom_rule_on_arm_is_persisted_and_used_by_plain_ticks(self) -> None:
+        custom = ("--fdatasync-max-secs", "5", "--fdatasync-burst-count", "2", "--fdatasync-burst-secs", "2")
+        self.journal[60] = fdatasync_json("4s")  # the default rule would refuse; the custom one accepts
+        rc, doc, err = self.wd("watchdog-arm", *custom)
+        self.assertEqual(rc, 0, err + json.dumps(doc))
+        want = {"max_secs": 5.0, "burst_count": 2, "burst_secs": 2.0}
+        self.assertEqual((doc["fdatasync_rule"], doc["baseline"]["fdatasync_rule"]), (want, want))
+        self.assertEqual(json.loads(read(os.path.join(self.wdir, ss.WATCHDOG_BASELINE)))["fdatasync_rule"], want)
+        self.assertEqual(self.assert_healthy()["journal"]["fdatasync_rule"], want)  # no tick flags: persisted rule
+        self.journal[60] = fdatasync_json("2.5s") * 2
+        self.assertEqual(self.assert_tripped("k3s_etcd_slow_fdatasync")["triggers"][0]["condition"], "burst")
+
+    def test_rearm_with_other_flags_updates_only_the_rule_of_the_kept_baseline(self) -> None:
+        self.journal[300] = apply_slow_lines(20)
+        first = self.arm()["baseline"]
+        rc, doc, err = self.wd("watchdog-arm", "--fdatasync-burst-count", "5")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(doc["kept"] and doc["fdatasync_rule_updated"])
+        stored = json.loads(read(os.path.join(self.wdir, ss.WATCHDOG_BASELINE)))
+        self.assertEqual(stored, {**first, "fdatasync_rule": {"max_secs": 3.0, "burst_count": 5, "burst_secs": 1.0}})
+        again = self.arm()  # no flags: the persisted rule stays
+        self.assertNotIn("fdatasync_rule_updated", again)
+        self.assertEqual(again["fdatasync_rule"]["burst_count"], 5)
+
+    def write_baseline(self, doc: Any) -> None:
+        with open(os.path.join(self.wdir, ss.WATCHDOG_BASELINE), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(doc))
+
+    def test_legacy_baseline_without_rule_uses_defaults_and_corrupt_rule_fails_closed(self) -> None:
+        self.arm()
+        path = os.path.join(self.wdir, ss.WATCHDOG_BASELINE)
+        base = json.loads(read(path))
+        legacy = {k: v for k, v in base.items() if k != "fdatasync_rule"}
+        legacy["fdatasync_max_secs"] = 1.0  # the old strict "> 1 s" rule's key is ignored
+        self.write_baseline(legacy)
+        self.journal[60] = fdatasync_json("1.9s") * 2
+        self.assertEqual(self.assert_healthy()["journal"]["fdatasync_rule"],
+                         {"max_secs": 3.0, "burst_count": 3, "burst_secs": 1.0})
+        for corrupt in ({"max_secs": 3.0, "burst_count": 3}, "3.0", {"max_secs": 1.0, "burst_count": 3,
+                                                                    "burst_secs": 2.0}):
+            with self.subTest(corrupt=corrupt):
+                for name in (ss.WATCHDOG_HEARTBEAT, ss.WATCHDOG_TRIPPED, ss.WATCHDOG_STOP_RESULT):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(os.path.join(self.wdir, name))
+                for u in self.units:
+                    self.units[u] = "active"
+                self.wd_calls.clear()
+                self.write_baseline({**base, "fdatasync_rule": corrupt})
+                self.journal[60] = K3S_CLEAN_JOURNAL
+                rec = self.assert_tripped("k3s_etcd_slow_fdatasync")
+                self.assertEqual(rec["triggers"][0]["condition"], "rule_invalid")
+                rc, _, err = self.wd("watchdog-arm")  # and the arm refuses to keep it
+                self.assertNotEqual(rc, 0)
+
+    def test_invalid_rule_flags(self) -> None:
+        bad = (("--fdatasync-max-secs", "0"), ("--fdatasync-max-secs", "-1"), ("--fdatasync-max-secs", "nan"),
+               ("--fdatasync-max-secs", "inf"), ("--fdatasync-max-secs", "61"), ("--fdatasync-max-secs", "0.5"),
+               ("--fdatasync-burst-count", "0"), ("--fdatasync-burst-count", "101"),
+               ("--fdatasync-burst-count", "-3"), ("--fdatasync-burst-secs", "0"),
+               ("--fdatasync-burst-secs", "-1"), ("--fdatasync-burst-secs", "nan"), ("--fdatasync-burst-secs", "3.5"),
+               ("--fdatasync-burst-secs=-inf",))
+        for flags in bad:
+            with self.subTest(flags=flags):
+                self.reset()
+                rc, doc, err = self.wd("watchdog-arm", *flags)
+                self.assertEqual(rc, 2, err + json.dumps(doc))  # arm: refused outright, nothing recorded
+                self.assertFalse(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_BASELINE)))
+                self.assertEqual(self.journal_reads(), [])
+        # a running tick never goes blind on a bad rule: it TRIPS (fail closed)
+        for flags in bad:
+            with self.subTest(tick=flags):
+                self.reset()
+                self.arm()
+                self.journal[60] = K3S_CLEAN_JOURNAL
+                rc, doc = self.tick_with(*flags)
+                self.assertEqual(rc, 1, doc)
+                self.assertEqual(self.tripped()["triggers"][0]["condition"], "rule_invalid")
+
+    def test_arm_refuses_only_under_the_tick_rule_on_its_own_60s_window(self) -> None:
+        # ambient K3s noise: ~0.7 isolated 1.3-1.9 s syncs a minute add up to 3+ over 300 s,
+        # 2 in the last 60 s: arm (no tick would trip either)
+        self.journal = {300: "".join(fdatasync_json(d) for d in ("1.3s", "1.9s", "1.5s", "1.7s")),
+                        60: fdatasync_json("1.5s") + fdatasync_json("1.9s")}
+        doc = self.arm()
+        self.assertEqual(doc["journal"]["slow_fdatasync_over_burst_secs"], 4, "the 300 s read is baseline-only")
+        self.assertIsNone(doc.get("fdatasync_trip"))
+        self.assertEqual(doc["fdatasync_journal"]["window_secs"], 60)
+        # even a past >= 3 s stall outside the last 60 s never refuses
+        self.reset()
+        self.journal = {300: fdatasync_json("4s"), 60: fdatasync_json("2.99s")}
+        self.arm()
+        for label, recent, cond in (("single >= 3s", fdatasync_json("3.0s"), "single"),
+                                    ("3 > 1s", fdatasync_json("1.05s") * 3, "burst")):
+            with self.subTest(label):
+                self.reset()
+                self.journal = {300: recent, 60: recent}
+                rc, doc, _ = self.wd("watchdog-arm")
+                self.assertEqual(rc, 1, doc)
+                self.assertIn("refusing to arm (same rule as every tick)", doc["reason"])
+                self.assertEqual(doc["fdatasync_trip"]["condition"], cond)
+                self.assertFalse(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_BASELINE)))
+        # a blind 60 s read refuses even when the 300 s baseline read worked
+        self.reset()
+        real_run = self.w.run
+
+        def blind_60s(argv: list[str], timeout: float) -> tuple[int, str, str]:
+            if tuple(argv[:4]) == ss.K3S_JOURNAL_ARGV_PREFIX and argv[4] == "-60s":
+                return 1, "", "Failed to open journal: Input/output error"
+            return real_run(argv, timeout)
+
+        self.w.run = blind_60s  # type: ignore[method-assign]
+        try:
+            rc, doc, _ = self.wd("watchdog-arm")
+        finally:
+            self.w.run = real_run  # type: ignore[method-assign]
+        self.assertEqual(rc, 1, doc)
+        self.assertIn("cannot read the K3s journal", doc["reason"])
+        self.assertIn("Input/output error", doc["reason"])
+        self.assertFalse(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_BASELINE)))
+        # custom flags on the arm apply to its refusal too
+        self.reset()
+        self.journal = {60: fdatasync_json("2.5s") * 2}
+        rc, doc, _ = self.wd("watchdog-arm", "--fdatasync-max-secs", "5", "--fdatasync-burst-count", "2",
+                             "--fdatasync-burst-secs", "2")
+        self.assertEqual((rc, doc["fdatasync_trip"]["condition"]), (1, "burst"))
+        self.reset()
+        self.journal = {60: fdatasync_json("4.5s")}
+        rc, doc, _ = self.wd("watchdog-arm", "--fdatasync-max-secs", "5", "--fdatasync-burst-count", "2",
+                             "--fdatasync-burst-secs", "2")
+        self.assertEqual(rc, 0, doc)
 
     def check_apply_threshold(self, arm_lines: int, rate: float, limit: int) -> None:
         for n, trips in ((0, False), (limit - 1, False), (limit, False), (limit + 1, True), (limit + 20, True)):
@@ -8218,7 +8550,8 @@ class PreemptiveJournalWatchdogTests(WatchdogHelpers):
                  "no system journal access": (0, "Hint: You are currently not seeing messages from other users and "
                                                  "the system.\n      Users in groups 'adm', 'systemd-journal' can see "
                                                  "all messages.\n", {}),
-                 "slow fdatasync > 1s": (0, "", {300: fdatasync_json("1.5s")})}
+                 "slow fdatasync >= 3s": (0, "", {60: fdatasync_json("3s")}),
+                 "3 slow fdatasync > 1s": (0, "", {60: fdatasync_json("1.5s") * 3})}
         for label, (jrc, jerr, text) in cases.items():
             with self.subTest(label):
                 self.reset()
@@ -8229,8 +8562,8 @@ class PreemptiveJournalWatchdogTests(WatchdogHelpers):
                 self.assertFalse(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_BASELINE)))
                 self.assertFalse(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_VOTER_START)))
         self.reset()
-        self.journal = {300: fdatasync_json("1.0s")}
-        self.arm()  # exactly 1.0 s is not above the limit
+        self.journal = {60: fdatasync_json("1.0s") * 3 + fdatasync_json("2.99s")}
+        self.arm()  # 1.0 s is not above the burst threshold, 2.99 s below the single limit
 
     def test_fast_tick_every_10s_for_15_min_then_every_30s(self) -> None:
         t0 = self.w.now
@@ -8258,7 +8591,7 @@ class PreemptiveJournalWatchdogTests(WatchdogHelpers):
         self.arm()
         self.w.now = t0 + 2000
         self.assert_healthy()
-        self.journal[60] = fdatasync_json("2s")
+        self.journal[60] = fdatasync_json("3s")
         self.w.now = t0 + 2010
         rc, doc = self.tick()
         self.assertEqual((rc, doc.get("skipped")), (0, True))

@@ -1348,6 +1348,9 @@ struct RtState {
     /// from whole-node `list_sandboxes` and only return the actual mapping
     /// from per-pod `pod_sandbox`.
     omit_user_namespace_in_list: bool,
+    /// Pod UIDs whose CURRENT sandbox reports `host_network: None` (a
+    /// legacy backend that never recorded it) until that sandbox is removed.
+    unobserved_host_network: HashSet<String>,
     /// Current pod-level cgroup limits recorded by `update_pod_resources`.
     pod_resources: HashMap<String, crate::runtime::ResourceLimits>,
     /// Remaining partial `update_container_resources` failures per container
@@ -1527,6 +1530,7 @@ impl FakeRuntime {
                     arm_fail_list_containers_on_stop: HashMap::new(),
                     reject_user_namespaces: false,
                     omit_user_namespace_in_list: false,
+                    unobserved_host_network: HashSet::new(),
                     pod_resources: HashMap::new(),
                     fail_updates_partial: HashMap::new(),
                     update_barriers: HashMap::new(),
@@ -1779,6 +1783,15 @@ impl FakeRuntime {
         lock(&self.inner.state).omit_user_namespace_in_list = omit;
     }
 
+    /// `pod_uid`'s current sandbox reports `host_network: None` (unknown,
+    /// e.g. created by a legacy backend) from `pod_sandbox` /
+    /// `list_sandboxes` until it is removed; a replacement reports its own.
+    pub fn hide_sandbox_host_network(&self, pod_uid: &str) {
+        lock(&self.inner.state)
+            .unobserved_host_network
+            .insert(pod_uid.to_owned());
+    }
+
     /// Fails the next `n` sandbox creations.
     pub fn fail_sandbox_creates(&self, n: u32) {
         lock(&self.inner.state).fail_sandbox = n;
@@ -1995,6 +2008,7 @@ impl FakeRuntime {
             )));
         }
         st.sandboxes.remove(pod_uid);
+        st.unobserved_host_network.remove(pod_uid);
         Self::unpin_netns(&st, pod_uid);
         // Like `rustkube-rt`: removing the sandbox removes its pod parent
         // cgroup, so a replacement sandbox starts with default limits.
@@ -2589,7 +2603,8 @@ impl PodRuntime for FakeRuntime {
                             host_pid: Some(cfg.host_pid),
                             host_ipc: Some(cfg.host_ipc),
                             share_pid: Some(cfg.share_pid),
-                            host_network: Some(cfg.host_network),
+                            host_network: (!st.unobserved_host_network.contains(&cfg.pod_uid))
+                                .then_some(cfg.host_network),
                         })
                         .collect()))
                 }
@@ -2637,7 +2652,8 @@ impl PodRuntime for FakeRuntime {
                     host_pid: Some(cfg.host_pid),
                     host_ipc: Some(cfg.host_ipc),
                     share_pid: Some(cfg.share_pid),
-                    host_network: Some(cfg.host_network),
+                    host_network: (!st.unobserved_host_network.contains(pod_uid))
+                        .then_some(cfg.host_network),
                 },
             )))
         };
@@ -3133,6 +3149,7 @@ impl PodRuntime for FakeRuntime {
             ))));
         }
         st.sandboxes.remove(pod_uid);
+        st.unobserved_host_network.remove(pod_uid);
         Self::unpin_netns(&st, pod_uid);
         st.leaked.remove(pod_uid);
         let ids: Vec<String> = st

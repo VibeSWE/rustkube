@@ -317,9 +317,9 @@ run_step "release-artifact-qualify unit tests" env RK_QUALIFY_SKIP_MUTATION=1 PY
 
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release
 # binaries are built or CI_CHECK_BINARY_SIZE=1 is passed.
-if [[ "${CI_CHECK_BINARY_SIZE:-0}" == "1" || -f target/release/rustkube ]]; then
+if [[ "${CI_CHECK_BINARY_SIZE:-0}" == "1" || -f target/release/rustkube-server-single || -f target/release/rustkube ]]; then
     checked_any=0
-    full_bin="${RUSTKUBE_FULL_BIN:-target/release/rustkube}"
+    full_bin="${RUSTKUBE_FULL_BIN:-target/release/rustkube-server-single}"
     full_limit=$((48 * 1024 * 1024))
     if [[ -f "$full_bin" ]]; then
         checked_any=1
@@ -331,7 +331,7 @@ if [[ "${CI_CHECK_BINARY_SIZE:-0}" == "1" || -f target/release/rustkube ]]; then
         fi
     fi
 
-    agent_bin="${RUSTKUBE_AGENT_BIN:-target/release/rustkube-agent}"
+    agent_bin="${RUSTKUBE_AGENT_BIN:-target/release/rustkube}"
     agent_limit=$((25 * 1024 * 1024))
     if [[ -f "$agent_bin" ]]; then
         checked_any=1

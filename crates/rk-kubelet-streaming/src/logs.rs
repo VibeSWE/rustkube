@@ -324,6 +324,33 @@ impl Timestamp {
         let minute = (sod % 3600) / 60;
         let second = sod % 60;
         let nanos = self.nanos.min(999_999_999);
+        // Fast path for a four-digit year (every timestamp a container logs): the same
+        // bytes as the `write!` fallback below, digit by digit, without `fmt` machinery.
+        if let Some(year4) = u32::try_from(year).ok().filter(|y| *y <= 9999) {
+            push_padded::<4>(out, year4);
+            out.push(b'-');
+            push_padded::<2>(out, month);
+            out.push(b'-');
+            push_padded::<2>(out, day);
+            out.push(b'T');
+            push_padded::<2>(out, hour);
+            out.push(b':');
+            push_padded::<2>(out, minute);
+            out.push(b':');
+            push_padded::<2>(out, second);
+            out.push(b'.');
+            push_padded::<9>(out, nanos);
+            if offset_minutes == 0 {
+                out.push(b'Z');
+            } else {
+                let abs_min = u32::from(offset_minutes.unsigned_abs());
+                out.push(if offset_minutes > 0 { b'+' } else { b'-' });
+                push_padded::<2>(out, abs_min / 60);
+                out.push(b':');
+                push_padded::<2>(out, abs_min % 60);
+            }
+            return;
+        }
         if offset_minutes == 0 {
             drop(write!(
                 out,
@@ -340,6 +367,16 @@ impl Timestamp {
             ));
         }
     }
+}
+
+/// Appends `v` as exactly `N` zero-padded decimal digits (callers keep `v < 10^N`).
+fn push_padded<const N: usize>(out: &mut Vec<u8>, mut v: u32) {
+    let mut digits = [b'0'; N];
+    for d in digits.iter_mut().rev() {
+        *d = b'0' + u8::try_from(v % 10).unwrap_or(0);
+        v /= 10;
+    }
+    out.extend_from_slice(&digits);
 }
 
 fn parse_u32(digits: &[u8]) -> Option<u32> {
@@ -560,6 +597,34 @@ pub struct CriRecordBytes<'a> {
     pub message: &'a [u8],
 }
 
+/// Index of the first `\n` in `hay`, eight bytes per step (SWAR); the same result as
+/// `hay.iter().position(|&b| b == b'\n')`.
+fn find_newline(hay: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    let mut words = hay.chunks_exact(8);
+    let mut base = 0usize;
+    for word in words.by_ref() {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(word);
+        let x = u64::from_le_bytes(bytes) ^ NL;
+        // The lowest flagged byte is exactly the first zero byte of `x` (a borrow can
+        // only flag bytes above a real zero), i.e. the first `\n` in memory order.
+        let found = x.wrapping_sub(LO) & !x & HI;
+        if found != 0 {
+            let lane = usize::try_from(found.trailing_zeros() / 8).unwrap_or(0);
+            return Some(base + lane);
+        }
+        base += 8;
+    }
+    words
+        .remainder()
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|i| base + i)
+}
+
 fn split_once_byte(slice: &[u8], delim: u8) -> Option<(&[u8], &[u8])> {
     let idx = slice.iter().position(|&b| b == delim)?;
     let head = slice.get(..idx)?;
@@ -668,6 +733,37 @@ impl LogicalLine {
         }
         Bytes::from(out)
     }
+
+    /// [`Self::format_bytes`] by value, byte-identical. When no timestamp prefix is due
+    /// and the payload's capacity is exactly the chunk's length (payload plus the `\n`),
+    /// the payload allocation itself becomes the chunk; otherwise the tight copy of
+    /// [`Self::format_bytes`] is made. Either way the chunk retains no spare capacity.
+    fn into_bytes(mut self, include_timestamps: bool) -> Bytes {
+        let prefixed = include_timestamps && self.emit_timestamp && self.timestamp.is_some();
+        let chunk_len = self
+            .payload
+            .len()
+            .saturating_add(usize::from(self.trailing_newline));
+        if prefixed || self.payload.capacity() != chunk_len {
+            return self.format_bytes(include_timestamps);
+        }
+        if self.trailing_newline {
+            // Fits: capacity == len + 1, so no reallocation and `len == capacity` after.
+            self.payload.push(b'\n');
+        }
+        Bytes::from(self.payload)
+    }
+}
+
+/// A payload buffer for a CRI line of `len` bytes that is emitted whole (`1..=cap`):
+/// room for exactly the line and its `\n`, so [`LogicalLine::into_bytes`] hands the
+/// allocation on instead of copying it. Anything else starts empty, as before.
+fn whole_line_buf(len: usize, cap: usize) -> Vec<u8> {
+    if (1..=cap).contains(&len) {
+        Vec::with_capacity(len.saturating_add(1))
+    } else {
+        Vec::new()
+    }
 }
 
 #[derive(Debug)]
@@ -686,6 +782,11 @@ pub struct CriAssembler {
     stdout: Option<PartialBuf>,
     stderr: Option<PartialBuf>,
     max_line_bytes: usize,
+    /// Copy each record's raw timestamp token into [`LogicalLine::timestamp`]. Only
+    /// [`LogFollower`]'s own assembler turns it off: the follower filters and formats by
+    /// the parsed [`Timestamp`] alone, so the copy would be one `String` per line spent on
+    /// a field nobody reads.
+    keep_raw_timestamps: bool,
 }
 
 impl Default for CriAssembler {
@@ -702,7 +803,25 @@ impl CriAssembler {
             stdout: None,
             stderr: None,
             max_line_bytes: MAX_LINE_BYTES,
+            keep_raw_timestamps: true,
         }
+    }
+
+    /// [`Self::new`] for [`LogFollower`]: the same lines, bytes and order, but every
+    /// emitted [`LogicalLine::timestamp`] carries an empty raw token (no per-line
+    /// `String`); the parsed [`Timestamp`] is unchanged.
+    const fn without_raw_timestamps() -> Self {
+        Self {
+            stdout: None,
+            stderr: None,
+            max_line_bytes: MAX_LINE_BYTES,
+            keep_raw_timestamps: false,
+        }
+    }
+
+    /// The owned raw timestamp token stored with a line (empty when not kept).
+    fn raw_timestamp_of(keep: bool, raw: &str) -> String {
+        if keep { raw.to_owned() } else { String::new() }
     }
 
     /// Create a new assembler with a custom per-chunk byte cap (minimum 1 byte).
@@ -712,6 +831,7 @@ impl CriAssembler {
             stdout: None,
             stderr: None,
             max_line_bytes: max_line_bytes.max(1),
+            keep_raw_timestamps: true,
         }
     }
 
@@ -783,6 +903,7 @@ impl CriAssembler {
 
     fn push_cri(&mut self, rec: CriRecordBytes<'_>, out: &mut Vec<LogicalLine>) {
         let cap = self.max_line_bytes;
+        let keep_raw = self.keep_raw_timestamps;
         let slot = match rec.stream {
             CriStream::Stdout => &mut self.stdout,
             CriStream::Stderr => &mut self.stderr,
@@ -791,7 +912,7 @@ impl CriAssembler {
             CriTag::Partial => {
                 let buf = slot.get_or_insert_with(|| PartialBuf {
                     timestamp: rec.timestamp,
-                    raw_timestamp: rec.raw_timestamp.to_owned(),
+                    raw_timestamp: Self::raw_timestamp_of(keep_raw, rec.raw_timestamp),
                     emitted_prefix: false,
                     data: Vec::new(),
                 });
@@ -826,9 +947,9 @@ impl CriAssembler {
                     Some(p) => (p.timestamp, p.raw_timestamp, p.emitted_prefix, p.data),
                     None => (
                         rec.timestamp,
-                        rec.raw_timestamp.to_owned(),
+                        Self::raw_timestamp_of(keep_raw, rec.raw_timestamp),
                         false,
-                        Vec::new(),
+                        whole_line_buf(rec.message.len(), cap),
                     ),
                 };
                 let mut rem = rec.message;
@@ -1617,7 +1738,7 @@ impl LogFollower {
             raw_buf: Vec::new(),
             raw_overflow: None,
             pending_cr: false,
-            assembler: CriAssembler::new(),
+            assembler: CriAssembler::without_raw_timestamps(),
             opts,
             max_tail_bytes: max_tail_bytes.max(1),
             cutoff,
@@ -1942,7 +2063,10 @@ impl LogFollower {
         };
 
         let mut push_chunk = |line: LogicalLine, timestamps: bool| {
-            let formatted = line.format_bytes(timestamps);
+            let ends_line = line.trailing_newline;
+            // Exact-capacity chunk (the payload's own buffer when it fits), so what the
+            // ring retains is as tight as a copy.
+            let formatted = line.into_bytes(timestamps);
             // Cap retained chunk payload to the remaining budget AFTER accounting for
             // `TAIL_CHUNK_OVERHEAD` (if `max_budget <= TAIL_CHUNK_OVERHEAD`, retain 0 chunks).
             let budget_allow = max_budget
@@ -1965,7 +2089,7 @@ impl LogFollower {
                     .saturating_add(kept.len());
                 cur_line.push(kept);
             }
-            if line.trailing_newline {
+            if ends_line {
                 let finished = core::mem::take(&mut cur_line);
                 let finished_charged = cur_line_charged;
                 cur_line_bytes = 0;
@@ -2078,7 +2202,7 @@ impl LogFollower {
             }
             self.cur.pos = self.cur.pos.saturating_add(u64::try_from(n).unwrap_or(0));
             self.consume_bytes(buf.get(..n).unwrap_or_default(), &mut parsed);
-            self.emit_lines(&parsed, &mut chunks);
+            self.emit_lines(&mut parsed, &mut chunks);
             parsed.clear();
         }
         Ok(LogBatch {
@@ -2092,7 +2216,7 @@ impl LogFollower {
     fn finish_at_eof(&mut self, mut chunks: Vec<Bytes>) -> LogBatch {
         let mut parsed = Vec::new();
         self.flush_remaining(&mut parsed);
-        self.emit_lines(&parsed, &mut chunks);
+        self.emit_lines(&mut parsed, &mut chunks);
         self.done = true;
         LogBatch {
             chunks,
@@ -2240,7 +2364,7 @@ impl LogFollower {
         self.cur.pos = before.saturating_add(u64::try_from(n).unwrap_or(0));
         let mut parsed = Vec::new();
         self.consume_bytes(slice, &mut parsed);
-        self.emit_lines(&parsed, chunks);
+        self.emit_lines(&mut parsed, chunks);
         if changed && !strict {
             if self.cur.pos < v0.len {
                 // The change is not explained by the bytes just read alone.
@@ -2262,7 +2386,7 @@ impl LogFollower {
         if !self.raw_buf.is_empty() || self.raw_overflow.is_some() {
             let mut parsed = Vec::new();
             self.flush_raw_buf(&mut parsed);
-            self.emit_lines(&parsed, chunks);
+            self.emit_lines(&mut parsed, chunks);
         }
         self.raw_overflow = None;
         self.pending_cr = false;
@@ -2282,7 +2406,7 @@ impl LogFollower {
         if !self.done && (!self.raw_buf.is_empty() || self.raw_overflow.is_some()) {
             let mut parsed = Vec::new();
             self.flush_raw_buf(&mut parsed);
-            self.emit_lines(&parsed, chunks);
+            self.emit_lines(&mut parsed, chunks);
         }
         self.raw_overflow = None;
         self.pending_cr = false;
@@ -2689,18 +2813,19 @@ impl LogFollower {
         Ok(())
     }
 
+    /// Split `slice` at every `\n` (each part keeps its `\n`) and hand the parts, then
+    /// any unterminated tail, to the line state machine in order.
     fn consume_bytes(&mut self, slice: &[u8], out: &mut Vec<LogicalLine>) {
-        let mut start = 0usize;
-        for (i, &b) in slice.iter().enumerate() {
-            if b == b'\n' {
-                let part = slice.get(start..=i).unwrap_or_default();
-                self.consume_line_end(part, out);
-                start = i + 1;
-            }
+        let mut rest = slice;
+        while let Some(nl) = find_newline(rest) {
+            let Some((part, after)) = rest.split_at_checked(nl.saturating_add(1)) else {
+                break;
+            };
+            self.consume_line_end(part, out);
+            rest = after;
         }
-        if start < slice.len() {
-            let tail = slice.get(start..).unwrap_or_default();
-            self.consume_line_fragment(tail, out);
+        if !rest.is_empty() {
+            self.consume_line_fragment(rest, out);
         }
     }
 
@@ -2891,15 +3016,17 @@ impl LogFollower {
         }
     }
 
-    fn emit_lines(&mut self, lines: &[LogicalLine], chunks: &mut Vec<Bytes>) {
-        for line in lines {
+    /// Format and publish `lines` (drained, in order), consuming each line so its payload
+    /// buffer can become the chunk itself ([`LogicalLine::into_bytes`]).
+    fn emit_lines(&mut self, lines: &mut Vec<LogicalLine>, chunks: &mut Vec<Bytes>) {
+        for line in lines.drain(..) {
             if self.done {
                 break;
             }
-            if !self.passes_cutoff(line) {
+            if !self.passes_cutoff(&line) {
                 continue;
             }
-            let formatted = line.format_bytes(self.opts.timestamps);
+            let formatted = line.into_bytes(self.opts.timestamps);
             self.push_limited(formatted, chunks);
         }
     }
@@ -3415,6 +3542,104 @@ mod tests {
         assert_eq!(out[2].payload, b"plain text without cri header");
     }
 
+    /// The follower's assembler emits exactly the public assembler's lines (parsed
+    /// timestamp, payload, prefix and newline flags, order), only without the raw token.
+    #[test]
+    fn follower_assembler_matches_public_assembler_without_raw_tokens() {
+        let mut long = b"2026-01-01T00:00:03+05:30 stdout F ".to_vec();
+        long.extend(std::iter::repeat_n(b'z', 40));
+        long.push(b'\n');
+        let physical: [&[u8]; 9] = [
+            b"2026-01-01T00:00:01.000000000Z stdout P hel\n",
+            b"2026-01-01T00:00:01.5Z stderr F err line\n",
+            b"2026-01-01T00:00:02.000000000Z stdout F lo world\n",
+            b"2026-01-01T00:00:02.1Z stderr P 0123456789abcdefghij\n",
+            b"2026-01-01T00:00:02.2Z stderr P klmnopqrstuvwxyz\n",
+            b"2026-01-01T00:00:02.3Z stderr F !\n",
+            b"plain text without cri header\n",
+            &long,
+            b"2026-01-01T00:00:04Z stdout P dangling\n",
+        ];
+        let mut public = CriAssembler::with_max_line_bytes(16);
+        let mut follower = CriAssembler::without_raw_timestamps();
+        follower.max_line_bytes = 16;
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for line in physical {
+            public.push_line(line, &mut a);
+            follower.push_line(line, &mut b);
+        }
+        public.flush_partials(&mut a);
+        follower.flush_partials(&mut b);
+        assert_eq!(a.len(), b.len());
+        assert!(a.len() > physical.len(), "the 16-byte cap split some lines");
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.payload, y.payload);
+            assert_eq!(x.emit_timestamp, y.emit_timestamp);
+            assert_eq!(x.trailing_newline, y.trailing_newline);
+            assert_eq!(
+                x.timestamp.as_ref().map(|(t, _)| *t),
+                y.timestamp.as_ref().map(|(t, _)| *t)
+            );
+            if let Some((_, raw)) = &y.timestamp {
+                assert!(raw.is_empty());
+            }
+            for include in [false, true] {
+                assert_eq!(x.format_bytes(include), y.format_bytes(include));
+            }
+        }
+    }
+
+    /// `into_bytes` is byte-identical to `format_bytes` for every line shape, and hands
+    /// the payload allocation on (no copy) exactly when no prefix is due and the
+    /// capacity is the chunk length.
+    #[test]
+    fn into_bytes_matches_format_bytes_and_reuses_exact_payloads() {
+        let ts = Timestamp::parse_rfc3339("2026-12-07T15:30:01.123456789+05:30").unwrap();
+        let shapes = [
+            (false, false, false),
+            (false, true, true),
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+        ];
+        for len in [0usize, 1, 7, 8, 9, 200] {
+            for cap in [len, len + 1, len + 2, len + 64] {
+                for (stamped, emit_timestamp, trailing_newline) in shapes {
+                    for include in [false, true] {
+                        let mut payload = Vec::with_capacity(cap);
+                        payload.extend((0..len).map(|i| u8::try_from(i % 251).unwrap()));
+                        let line = LogicalLine {
+                            timestamp: stamped.then_some((ts, String::new())),
+                            payload,
+                            emit_timestamp,
+                            trailing_newline,
+                        };
+                        let want = line.format_bytes(include);
+                        let ptr = line.payload.as_ptr();
+                        let handed_on = !(include && emit_timestamp && stamped)
+                            && line.payload.capacity() > 0
+                            && line.payload.capacity() == len + usize::from(trailing_newline);
+                        let got = line.into_bytes(include);
+                        assert_eq!(got, want, "len {len} cap {cap} include {include}");
+                        if handed_on {
+                            assert_eq!(got.as_ptr(), ptr, "len {len} cap {cap}: no copy");
+                        }
+                    }
+                }
+            }
+        }
+        // `push_cri` gives a whole CRI line exactly that hand-on shape.
+        for len in [1usize, 30, MAX_LINE_BYTES] {
+            assert_eq!(whole_line_buf(len, MAX_LINE_BYTES).capacity(), len + 1);
+        }
+        assert_eq!(whole_line_buf(0, MAX_LINE_BYTES).capacity(), 0);
+        assert_eq!(
+            whole_line_buf(MAX_LINE_BYTES + 1, MAX_LINE_BYTES).capacity(),
+            0
+        );
+    }
+
     #[test]
     fn non_utf8_cri_payload_preserves_header_stripping_and_since_time() {
         let dir = tempfile::tempdir().unwrap();
@@ -3519,6 +3744,177 @@ mod tests {
                 "2026-03-01T12:34:56.123456789Z full-nano\n",
             )
         );
+    }
+
+    /// `find_newline` agrees with a byte-by-byte `position` on every length and offset,
+    /// over bytes chosen to stress the SWAR borrow logic (`\n` neighbours, `0x00`,
+    /// `0x01`, `0x80`, `0x8a`, `0xff`). (`consume_bytes`, its caller, is covered
+    /// end to end by the suite's `logs_read_path_output_bytes_golden`.)
+    #[test]
+    fn find_newline_matches_bytewise_position() {
+        let alphabet = [
+            b'\n', b'\n', 0x0b, 0x09, 0x00, 0x01, 0x80, 0x8a, 0xff, b'a', b'a', b'a',
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for len in 0..80usize {
+            for _ in 0..200 {
+                let density = next() % 6;
+                let buf: Vec<u8> = (0..len)
+                    .map(|_| {
+                        let r = next();
+                        if r % 8 < density {
+                            alphabet[usize::try_from(r >> 8).unwrap() % alphabet.len()]
+                        } else {
+                            b'x'
+                        }
+                    })
+                    .collect();
+                for start in 0..=len.min(9) {
+                    let hay = &buf[start..];
+                    assert_eq!(
+                        find_newline(hay),
+                        hay.iter().position(|&b| b == b'\n'),
+                        "{hay:?}"
+                    );
+                }
+            }
+        }
+        // Every single-`\n` position in a long run, and none at all.
+        for at in 0..64usize {
+            let mut buf = vec![0x0bu8; 64];
+            buf[at] = b'\n';
+            assert_eq!(find_newline(&buf), Some(at));
+        }
+        assert_eq!(find_newline(&[0x0b; 64]), None);
+    }
+
+    /// The `write!`-based formatter `write_rfc3339_nano_fixed` used before its
+    /// digit-by-digit fast path (kept verbatim as the reference).
+    fn reference_rfc3339_nano_fixed(t: Timestamp) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut out = Vec::new();
+        let offset_minutes = t.offset_minutes.clamp(-1439, 1439);
+        let local_secs = t.secs.saturating_add(i64::from(offset_minutes) * 60);
+        let days = local_secs.div_euclid(86_400);
+        let sod = u32::try_from(local_secs.rem_euclid(86_400)).unwrap_or(0);
+        let (year, month, day) = civil_from_days(days);
+        let hour = sod / 3600;
+        let minute = (sod % 3600) / 60;
+        let second = sod % 60;
+        let nanos = t.nanos.min(999_999_999);
+        if offset_minutes == 0 {
+            drop(write!(
+                out,
+                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z"
+            ));
+        } else {
+            let sign = if offset_minutes > 0 { '+' } else { '-' };
+            let abs_min = offset_minutes.unsigned_abs();
+            let off_h = abs_min / 60;
+            let off_m = abs_min % 60;
+            drop(write!(
+                out,
+                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}{sign}{off_h:02}:{off_m:02}"
+            ));
+        }
+        out
+    }
+
+    /// The fast path is byte-identical to the `write!` reference across years 0..=9999
+    /// and beyond (fallback), every offset (including out-of-range ones that clamp),
+    /// and nanosecond edge values; output also appends to existing bytes.
+    #[test]
+    fn rfc3339_nano_fixed_fast_path_matches_write_reference() {
+        // 0000-01-01T00:00:00Z and the last second of 9999.
+        let (min4, max4) = (-62_167_219_200i64, 253_402_300_799i64);
+        let mut secs: Vec<i64> = (0..20_000i64)
+            .map(|i| min4 + i * ((max4 - min4) / 20_000) + i * 7919)
+            .collect();
+        secs.extend([
+            min4 - 1,
+            min4,
+            min4 + 86_399,
+            -1,
+            0,
+            1,
+            951_782_400,
+            1_796_637_600,
+            max4,
+            max4 + 1,
+            i64::MIN,
+            i64::MAX,
+        ]);
+        let offsets: Vec<i16> = (-1439..=1439i16)
+            .step_by(37)
+            .chain([
+                0,
+                1,
+                -1,
+                59,
+                -60,
+                330,
+                -570,
+                1439,
+                -1439,
+                1440,
+                -1440,
+                i16::MIN,
+                i16::MAX,
+            ])
+            .collect();
+        let nanos = [
+            0u32,
+            1,
+            9,
+            10,
+            123_456_789,
+            500_000_000,
+            999_999_999,
+            1_000_000_000,
+            u32::MAX,
+        ];
+        let mut checked = 0usize;
+        for (i, &s) in secs.iter().enumerate() {
+            let offset_minutes = offsets[i % offsets.len()];
+            let nano = nanos[i % nanos.len()];
+            for offset_minutes in [offset_minutes, 0] {
+                let t = Timestamp {
+                    secs: s,
+                    nanos: nano,
+                    offset_minutes,
+                };
+                let mut got = b"prefix ".to_vec();
+                t.write_rfc3339_nano_fixed(&mut got);
+                let mut want = b"prefix ".to_vec();
+                want.extend_from_slice(&reference_rfc3339_nano_fixed(t));
+                assert_eq!(
+                    String::from_utf8_lossy(&got),
+                    String::from_utf8_lossy(&want),
+                    "secs {s} nanos {nano} offset {offset_minutes}"
+                );
+                checked += 1;
+            }
+        }
+        for &offset_minutes in &offsets {
+            for &nano in &nanos {
+                let t = Timestamp {
+                    secs: 1_796_637_600,
+                    nanos: nano,
+                    offset_minutes,
+                };
+                let mut got = Vec::new();
+                t.write_rfc3339_nano_fixed(&mut got);
+                assert_eq!(got, reference_rfc3339_nano_fixed(t));
+                checked += 1;
+            }
+        }
+        assert!(checked > 40_000);
     }
 
     #[test]

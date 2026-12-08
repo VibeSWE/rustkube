@@ -3929,7 +3929,9 @@ api_kind!(HorizontalPodAutoscaler, rk_api_autoscaling::HorizontalPodAutoscalerLi
     }
 
     fn encode_for_storage(&mut self, out: &mut Vec<u8>) -> Result<(), WireError> {
-        let v2 = crate::hpa::v1_to_v2(self);
+        // The envelope names the storage version (`autoscaling/v2`), as upstream's does.
+        let mut v2 = crate::hpa::v1_to_v2(self);
+        v2.stamp_type_meta();
         rk_wire::encode_protobuf(&v2, out)
     }
 

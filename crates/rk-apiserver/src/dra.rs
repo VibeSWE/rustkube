@@ -666,11 +666,14 @@ where
                 verb,
                 resource_request: true,
                 api_group: ResourceClaim::DEF.group,
+                api_version: ResourceClaim::DEF.version,
                 resource: ResourceClaim::DEF.resource,
                 subresource,
                 namespace,
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             };
             match self.authz.authorize(&attrs) {
                 Decision::Allow => Ok(()),
@@ -1274,12 +1277,15 @@ mod tests {
             identity: &identity,
             verb: "update",
             api_group: "resource.k8s.io",
+            api_version: "v1",
             resource: "resourceclaims",
             subresource: "binding",
             namespace: "ns1",
             name: "c1",
             resource_request: true,
             path: "",
+            field_selector: "",
+            label_selector: "",
         };
         assert_eq!(
             forbidden_message(&attrs, ""),

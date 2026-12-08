@@ -194,10 +194,10 @@ impl ApiError {
 
     /// A PUT whose body `metadata.uid` names another object: the storage UID
     /// precondition (`rest.defaultUpdatedObjectInfo.Preconditions`,
-    /// `registry/rest/update.go:201`) fails in `storage.Preconditions.Check`
-    /// (`storage/interfaces.go:145`) with `ErrCodeInvalidObj`, which
+    /// `registry/rest/update.go:201-202`) fails in `storage.Preconditions.Check`
+    /// (`storage/interfaces.go:145`) with `ErrCodeInvalidObj` (`4`), which
     /// `storeerr.InterpretUpdateError` reports as `errors.NewConflict` on the
-    /// resource. `key` is the object's etcd key; `have` is empty when the
+    /// resource. `key` is the object's etcd/storage key; `have` is empty when the
     /// object does not exist (create-on-update).
     #[cold]
     #[inline(never)]
@@ -348,10 +348,12 @@ impl ApiError {
     }
 
     /// `responsewriters.ErrorToAPIStatus`
-    /// (`apiserver/pkg/endpoints/handlers/responsewriters/status.go:72-80`):
-    /// HTTP 500 with `reason: ""` (`StatusReasonUnknown`) and raw error text
-    /// when an unwrapped error (such as SMP / SSA version conversion) escapes
-    /// a REST handler.
+    /// (`apiserver/pkg/endpoints/handlers/responsewriters/status.go:60-81` at
+    /// v1.37.3): HTTP `500` with `reason: ""` (`StatusReasonUnknown`) and raw
+    /// error text when an unwrapped non-`StatusError` (such as SMP / SSA
+    /// version conversion or `strconv.ParseUint` from
+    /// `APIObjectVersioner.ObjectResourceVersion` during `Store.Update`)
+    /// escapes a REST handler.
     #[cold]
     #[inline(never)]
     #[must_use]
@@ -359,6 +361,81 @@ impl ApiError {
         boxed(Status::failure(500, "", msg))
     }
 
+    /// Upstream `responsewriters.ErrorToAPIStatus` default branch
+    /// (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/responsewriters/status.go:72-81`)
+    /// for a raw Go `error` returned by REST storage (not wrapped in
+    /// `errors.NewInternalError`): HTTP `500`, bare message, empty `reason`
+    /// (`StatusReasonUnknown`), and no `details`.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn raw_internal(msg: impl Into<String>) -> Self {
+        boxed(Status::failure(500, "", msg))
+    }
+
+    /// Upstream `content.IsPathSegmentName` + `NamespaceKeyFunc` /
+    /// `NoNamespaceKeyFunc` (`store.go:290-292,303-305`): rejects `"."`, `".."`,
+    /// `'/'`, and `'%'` object names with `400 BadRequest: Name parameter invalid`.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn invalid_name_param(name: &str) -> Option<Self> {
+        if name == "." {
+            return Some(Self::bad_request(format!(
+                "Name parameter invalid: {name:?}: may not be '.'"
+            )));
+        }
+        if name == ".." {
+            return Some(Self::bad_request(format!(
+                "Name parameter invalid: {name:?}: may not be '..'"
+            )));
+        }
+        let has_slash = name.contains('/');
+        let has_pct = name.contains('%');
+        if !has_slash && !has_pct {
+            return None;
+        }
+        let msg = match (has_slash, has_pct) {
+            (true, true) => "may not contain '/';may not contain '%'",
+            (true, false) => "may not contain '/'",
+            (false, true) => "may not contain '%'",
+            (false, false) => return None,
+        };
+        Some(Self::bad_request(format!(
+            "Name parameter invalid: {name:?}: {msg}"
+        )))
+    }
+
+    /// Fast zero-allocation pre-check for [`Self::validate_storage_key`]: true
+    /// when a single path segment (namespace or name) is `.` or `..` or
+    /// contains `/` (so only malformed segments allocate the full key string).
+    #[inline]
+    #[must_use]
+    pub fn has_dot_segment(segment: &str) -> bool {
+        segment == "." || segment == ".." || segment.contains('/')
+    }
+
+    /// Upstream `storage.PrepareKey` (`pkg/storage/interfaces.go:420-432`):
+    /// rejects storage keys containing `.` or `..` path segments (such as a
+    /// namespace of `..`) with a raw `500` `invalid key: "<key>"` Status.
+    pub fn validate_storage_key(key: &str) -> ApiResult<()> {
+        if key == ".."
+            || key.starts_with("../")
+            || key.ends_with("/..")
+            || key.contains("/../")
+            || key == "."
+            || key.starts_with("./")
+            || key.ends_with("/.")
+            || key.contains("/./")
+        {
+            // Upstream `storage.PrepareKey` (`staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:420-432`)
+            // validates the relative key *before* prepending `/registry`, so
+            // the error message is `invalid key: "/configmaps/../c"` without `/registry`.
+            let display = key.strip_prefix("/registry").unwrap_or(key);
+            return Err(Self::raw_internal(format!("invalid key: {display:?}")));
+        }
+        Ok(())
+    }
     /// `errors.NewServiceUnavailable`.
     #[cold]
     #[inline(never)]

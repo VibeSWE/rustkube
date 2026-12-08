@@ -2,7 +2,7 @@
 //!
 //! ## Security & Fidelity Guarantees
 //! 1. **Streaming decompression & `diff_id` verification:** Decompresses
-//!    uncompressed `.tar`, gzip (`flate2::read::MultiGzDecoder`), and multi-frame
+//!    uncompressed `.tar`, gzip (`flate2::bufread::MultiGzDecoder`), and multi-frame
 //!    zstd (`MultiZstdDecoder`, looping over concatenated frames and skippable
 //!    frames until underlying EOF) layers on the fly while computing the exact
 //!    SHA-256 of the entire uncompressed tar stream (including trailing zero
@@ -33,6 +33,7 @@
 //!    Per-inode metadata order:
 //!    `write data -> user.* fsetxattr (while writable!) -> fchown -> fchmod (SUID/SGID/sticky or 0444/0555) -> futimens -> security.capability / security.selinux fsetxattr`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -40,7 +41,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
 
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use rustix::fs::{
     AtFlags, FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid, XattrFlags, chownat, fchmod,
     fchown, fremovexattr, fsetxattr, futimens, linkat, makedev, mkdirat, mkfifoat, mknodat, openat,
@@ -524,7 +525,7 @@ fn parse_pax_timestamp(s: &str) -> Option<(i64, i64)> {
     }
 }
 
-/// Multi-frame Zstandard streaming decoder (equivalent to `flate2::read::MultiGzDecoder`).
+/// Multi-frame Zstandard streaming decoder (equivalent to `flate2::bufread::MultiGzDecoder`).
 ///
 /// Decodes all concatenated zstd frames and skips RFC 8878 skippable frames
 /// (such as `zstd:chunked` metadata frames) until underlying EOF.
@@ -645,6 +646,10 @@ pub fn unpack_layer_file(
     match compression {
         LayerCompression::None => unpack_tar_reader(buffered, expected_diff_id, dest_dir, options),
         LayerCompression::Gzip => {
+            // `bufread` decoder straight over the 64 KiB `BufReader`:
+            // `flate2::read::MultiGzDecoder` would wrap it in a second,
+            // zero-filled 32 KiB `BufReader` and memcpy every compressed
+            // byte through it (identical decoded stream and errors).
             let gz = MultiGzDecoder::new(buffered);
             unpack_tar_reader(gz, expected_diff_id, dest_dir, options)
         }
@@ -1860,14 +1865,22 @@ fn resolve_dir_confined(
         Mode::empty(),
     )
     .map_err(|errno| Error::errno("dup layer root fd", errno))?;
-    let mut resolved_stack: Vec<String> = Vec::new();
-    let mut pending: Vec<String> = parts.iter().rev().cloned().collect();
+    // Components stay borrowed from `parts` unless a symlink rewrites the walk
+    // (only rewritten segments are owned): no per-entry `String` clone of
+    // every parent component on the common, symlink-free path.
+    let mut resolved_stack: Vec<Cow<'_, str>> = Vec::new();
+    let mut pending: Vec<Cow<'_, str>> = parts
+        .iter()
+        .rev()
+        .map(|p| Cow::Borrowed(p.as_str()))
+        .collect();
     let mut symlink_hops = 0usize;
 
     while let Some(comp) = pending.pop() {
+        let name: &str = &comp;
         match openat(
             &cur_fd,
-            comp.as_str(),
+            name,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         ) {
@@ -1876,12 +1889,12 @@ fn resolve_dir_confined(
                 resolved_stack.push(comp);
             }
             Err(rustix::io::Errno::NOENT) if create_missing => {
-                mkdirat(&cur_fd, comp.as_str(), Mode::from_raw_mode(0o755)).map_err(|errno| {
+                mkdirat(&cur_fd, name, Mode::from_raw_mode(0o755)).map_err(|errno| {
                     Error::errno(format!("mkdirat `{comp}` for `{entry_label}`"), errno)
                 })?;
                 let next_fd = openat(
                     &cur_fd,
-                    comp.as_str(),
+                    name,
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
                 )
@@ -1896,13 +1909,12 @@ fn resolve_dir_confined(
             }
             Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
                 // Check if `comp` is a symlink; resolve strictly confined inside `root_fd`!
-                let link_target =
-                    readlinkat(&cur_fd, comp.as_str(), Vec::new()).map_err(|errno| {
-                        Error::unsafe_tar_entry(
-                            entry_label,
-                            format!("path component `{comp}` is not a directory ({errno})"),
-                        )
-                    })?;
+                let link_target = readlinkat(&cur_fd, name, Vec::new()).map_err(|errno| {
+                    Error::unsafe_tar_entry(
+                        entry_label,
+                        format!("path component `{comp}` is not a directory ({errno})"),
+                    )
+                })?;
                 let target_str = link_target.to_str().map_err(|err| {
                     Error::unsafe_tar_entry(
                         entry_label,
@@ -1939,7 +1951,7 @@ fn resolve_dir_confined(
                             ));
                         }
                     } else {
-                        new_stack.push(seg.to_owned());
+                        new_stack.push(Cow::Owned(seg.to_owned()));
                     }
                 }
 

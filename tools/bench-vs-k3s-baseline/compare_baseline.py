@@ -2789,6 +2789,17 @@ def publish_failure_report(path: str, mode: str, errors: Sequence[str]) -> None:
     write_report(pathlib.Path(path), failure_report(mode, errors))
 
 
+def _load_rc_hook() -> Any:
+    import importlib.util
+    hp = pathlib.Path(__file__).resolve().parents[1] / "release-candidate" / "hook.py"
+    spec = importlib.util.spec_from_file_location("rk_rc_hook", hp)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load RC hook at {hp}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def build_parser() -> argparse.ArgumentParser:
     # Never derive help text from __doc__: `python3 -OO` strips docstrings.
     p = _PublishingParser(prog="compare_baseline.py", description=DESCRIPTION, allow_abbrev=False)
@@ -2835,6 +2846,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fail-on-parity-warnings", action="store_true",
                    help="Treat any hardware/environment/workload parity warning as FAIL.")
     p.add_argument("--report-out", help="Write the JSON comparison report here.")
+    p.add_argument("--rc", help="Policy-18 RC manifest.json: verify staged binaries and record result.")
     p.add_argument("--quiet", action="store_true", help="Do not print the text summary.")
     return p
 
@@ -2847,7 +2859,7 @@ def _secret_tokens(args: argparse.Namespace) -> List[str]:
         if not val.startswith("--") and len(val) >= 8:
             out.append(val)
     # Input paths (they may embed node hostnames; Astra R4 P1-10): defense in depth, errors never echo them.
-    paths = [args.baseline_report, args.rustkube_report, args.server_version_json, args.bin_dir,
+    paths = [args.baseline_report, args.rustkube_report, args.server_version_json, args.bin_dir, args.rc,
              *(args.baseline_node_report or []), *(args.rustkube_node_report or [])]
     for pth in paths:
         if isinstance(pth, str) and pth:
@@ -2971,7 +2983,23 @@ def _run_comparison(args: argparse.Namespace, live_mode: bool, report_mode: bool
     identity: Dict[str, Any] = verify_rustkube_identity(None)
     binary: Optional[Dict[str, Any]] = None
     local_node_name: Optional[str] = None
+    rc_meta: Optional[Dict[str, Any]] = None
+    rc_failed = False
     args._baseline_nodes = []
+    if getattr(args, "rc", None):
+        try:
+            rc_info = _load_rc_hook().verify_rc(
+                args.rc,
+                args.bin_dir if live_mode else None,
+                [SERVER_BINARY_NAME] if live_mode else None,
+            )
+            rc_meta = {
+                k: rc_info[k]
+                for k in ("rc_id", "commit", "branch", "profile", "manifest_sha256", "verified_binaries")
+            }
+        except Exception as exc:
+            errors.append(f"RC manifest verification failed: {exc}")
+            rc_failed = True
     baseline = _load_baseline(args, errors)
 
     nodes: List[Any] = []
@@ -2997,7 +3025,7 @@ def _run_comparison(args: argparse.Namespace, live_mode: bool, report_mode: bool
         elif not errors:
             candidate, merr = merge_validated_nodes(nodes, args.min_latency_samples)
             errors.extend(merr)
-    else:
+    elif not rc_failed:
         candidate, binary, identity, local_node_name = _live_capture(args, nodes, errors)
 
     report = compare(
@@ -3012,6 +3040,8 @@ def _run_comparison(args: argparse.Namespace, live_mode: bool, report_mode: bool
         extra_errors=errors,
         throughput_tolerance_pct=args.throughput_tolerance_pct,
     )
+    if rc_meta is not None:
+        report["rc"] = rc_meta
     # Unmerged node hostnames (local capture + peers + baseline nodes, e.g. after a per-node validation
     # failure) are redacted too.
     redact_names = list(_hostnames(*nodes, *args._baseline_nodes))
@@ -3089,6 +3119,19 @@ def _main_guarded(argv: Optional[Sequence[str]], guard: "CancelGuard") -> int:
             f"input rejected: unexpected {type(exc).__name__} while validating inputs (malformed report?)"]),
             [], secrets=_secret_tokens(args))
     report, rc = commit_verdict(report, guard, args.report_out, mode, _secret_tokens(args))
+    if getattr(args, "rc", None) and report.get("rc"):
+        try:
+            _load_rc_hook().record_rc(
+                args.rc,
+                GRAPH_NODE_ID,
+                "PASS" if report.get("verdict") == "PASS" else "FAIL",
+                str(args.report_out or "stdout"),
+                counts_for_gate=bool(report.get("counts_for_gate")),
+                verified_binaries=report["rc"].get("verified_binaries"),
+            )
+        except Exception as exc:
+            sys.stderr.write(f"ERROR: failed recording RC result ({type(exc).__name__})\n")
+            rc = 1
     if not args.quiet:
         sys.stdout.write(format_text(report))
     return rc

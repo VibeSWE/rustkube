@@ -3834,9 +3834,34 @@ def snapshot_runtime_resources(
     return {"entries": sorted(entries), "mounts": sorted(mounts)}
 
 
+_CNI_HOST_LOCAL_META_RE = re.compile(r"^(.*/cni/networks/[^/]+)/(lock|last_reserved_ip\.[0-9]+)$")
+_CNI_HOST_LOCAL_DIR_RE = re.compile(r"^(.*/cni/networks/[^/]+)$")
+
+
+def _filter_cni_host_local_bookkeeping(new_entries: set[str], cur_entries: set[str]) -> set[str]:
+    """Ignore ONLY CNI host-local's persistent `lock` and `last_reserved_ip.<N>` bookkeeping files.
+
+    Any leftover per-IP lease file (e.g. `10.244.0.2`) or unexpected file in a CNI network dir
+    is NEVER ignored and still fails the leak check.
+    """
+    filtered = {e for e in new_entries if not _CNI_HOST_LOCAL_META_RE.match(e)}
+    out: set[str] = set()
+    for e in filtered:
+        m = _CNI_HOST_LOCAL_DIR_RE.match(e)
+        if m:
+            prefix = e + "/"
+            children = [c for c in cur_entries if c.startswith(prefix)]
+            if children and all(_CNI_HOST_LOCAL_META_RE.match(c) for c in children):
+                continue
+        out.add(e)
+    return out
+
+
 def resource_leaks(base: dict[str, list[str]], cur: dict[str, list[str]]) -> list[str]:
     """Entries / mounts present now but absent from `base` (each is a leaked resource)."""
-    out = [f"entry:{e}" for e in sorted(set(cur.get("entries", ())) - set(base.get("entries", ())))]
+    cur_entries = set(cur.get("entries", ()))
+    new_entries = _filter_cni_host_local_bookkeeping(cur_entries - set(base.get("entries", ())), cur_entries)
+    out = [f"entry:{e}" for e in sorted(new_entries)]
     out += [f"mount:{m}" for m in sorted(set(cur.get("mounts", ())) - set(base.get("mounts", ())))]
     return out
 
@@ -4682,11 +4707,23 @@ def parse_scenarios(value: str) -> list[str]:
     return [x for x in SCENARIOS if x in items]
 
 
+def _load_rc_hook() -> Any:
+    import importlib.util
+    hp = pathlib.Path(__file__).resolve().parents[1] / "release-candidate" / "hook.py"
+    spec = importlib.util.spec_from_file_location("rk_rc_hook", hp)
+    if spec is None or spec.loader is None:
+        raise SafetyError(f"cannot load RC hook at {hp}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=DESCRIPTION)
     p.add_argument("--bin-dir", required=True, type=pathlib.Path, help=f"directory holding the release {SERVER_BIN}")
     p.add_argument("--work-dir", required=True, type=pathlib.Path, help="durable (non-tmpfs) directory for run data")
     p.add_argument("--report-out", type=pathlib.Path, help="write the JSON report here")
+    p.add_argument("--rc", type=pathlib.Path, help="Policy-18 RC manifest.json: verify staged binaries and record result")
     p.add_argument("--scenarios", type=parse_scenarios, default=list(SCENARIOS), help=f"comma list of {','.join(SCENARIOS)}")
     p.add_argument("--kill-cycles", type=int, default=10)
     p.add_argument("--writers-per-kind", type=int, default=2)
@@ -5319,6 +5356,20 @@ def run(
             except OSError as e:
                 raise VerificationError(f"provisional report publication failed: {type(e).__name__}: {e}") from e
         binary = resolve_binary(args.bin_dir)
+        if args.rc is not None:
+            req_bins = [SERVER_BIN]
+            if args.runtime == RUNTIME_REAL:
+                for extra_bin in ("rustkube-rt", "rustkube-launch", "rustkube-anchor"):
+                    if (args.bin_dir / extra_bin).exists():
+                        req_bins.append(extra_bin)
+            try:
+                rc_info = _load_rc_hook().verify_rc(args.rc, args.bin_dir, req_bins)
+            except Exception as e:
+                raise SafetyError(f"RC manifest verification failed: {e}") from e
+            report["rc"] = {
+                k: rc_info[k]
+                for k in ("rc_id", "commit", "branch", "profile", "manifest_sha256", "verified_binaries")
+            }
         if args.work_dir.is_symlink():
             raise SafetyError(f"refusing symlink --work-dir: {args.work_dir}")
         work_dir = args.work_dir.resolve()
@@ -5412,6 +5463,28 @@ def run(
             seen_signals = len(deferred_signals)
             code = _apply_signals(code) if seen_signals else _finalize_verdict(report, code)
             code = _commit_final(code)
+            if args.rc is not None and report.get("rc"):
+                outcome = report.get("outcome")
+                rc_verdict = (
+                    "PASS" if outcome == "PASS"
+                    else "INCOMPLETE" if outcome == "prep-pass"
+                    else "FAIL"
+                )
+                try:
+                    _load_rc_hook().record_rc(
+                        args.rc,
+                        NODE_ID,
+                        rc_verdict,
+                        str(args.report_out or "stdout"),
+                        counts_for_gate=bool(report.get("counts_for_gate")),
+                        verified_binaries=report["rc"].get("verified_binaries"),
+                    )
+                except Exception as e:  # noqa: BLE001
+                    report["rc_record_error"] = redact_text(f"{type(e).__name__}: {e}", secret_values)[:300]
+                    if not report.get("error"):
+                        report["error"] = f"RC result recording failed: {report['rc_record_error']}"
+                    code = _finalize_verdict(report, EXIT_FAIL)
+                    code = _commit_final(code)
         finally:
             if in_main:
                 code = _release_signals(code)

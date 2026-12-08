@@ -136,7 +136,10 @@ RUN_ID_RE = re.compile(r"^[a-z0-9]{4,12}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 ALLOWED_CHART_HOSTS = frozenset({"charts.jetstack.io", "kedacore.github.io", "github.com"})
 SYNTHETIC_DOMAIN = "example.invalid"
-SEVEN_DAYS_S = 7 * 24 * 3600
+# Minimum soak window that covers the graph exit criterion "all operator pods
+# healthy for 24h" (2026-12-07 decision: every soak clock is 24 h, as in
+# tools/shadow-soak); a longer --soak-seconds still covers it.
+SOAK_FLOOR_S = 24 * 3600
 # Largest credited gap between consecutive healthy soak samples (start and end
 # of the window included).  A soak with a larger gap observed nothing for that
 # span, so it can never earn a "healthy for N days" verdict.
@@ -343,7 +346,7 @@ def cm_issued_secret_ok(obj: dict[str, Any] | None, cert_uid: str) -> bool:
 EXIT_CRITERIA = (
     "Tailscale proxy reaches a ClusterIP Service",
     "KEDA ScaledObject scales via external metrics",
-    "all operator pods healthy for 7 days",
+    "all operator pods healthy for 24h",
 )
 
 
@@ -1851,19 +1854,19 @@ def compute_gate(
     return (not reasons, reasons)
 
 
-def seven_day_soak_gaps(selected: list[str], soak: dict[str, Any] | None) -> list[str]:
-    """Why a soak does NOT cover "all operator pods healthy for 7 days".
+def soak_floor_gaps(selected: list[str], soak: dict[str, Any] | None) -> list[str]:
+    """Why a soak does NOT cover "all operator pods healthy for 24h".
 
-    Coverage needs (a) >= 7 days requested AND observed, (b) the FULL
+    Coverage needs (a) >= SOAK_FLOOR_S (24 h) requested AND observed, (b) the FULL
     required operator set selected AND actually monitored by the soak, and
     (c) a bounded observation interval: every gap between consecutive
     credited samples (window start and end included) <= SOAK_MAX_SAMPLE_GAP_S."""
     s = soak or {}
     gaps: list[str] = []
-    if int(s.get("requested_s") or 0) < SEVEN_DAYS_S:
-        gaps.append(f"soak requested {int(s.get('requested_s') or 0)}s < {SEVEN_DAYS_S}s")
-    if int(s.get("observed_s") or 0) < SEVEN_DAYS_S:
-        gaps.append(f"soak observed {int(s.get('observed_s') or 0)}s < {SEVEN_DAYS_S}s")
+    if int(s.get("requested_s") or 0) < SOAK_FLOOR_S:
+        gaps.append(f"soak requested {int(s.get('requested_s') or 0)}s < {SOAK_FLOOR_S}s")
+    if int(s.get("observed_s") or 0) < SOAK_FLOOR_S:
+        gaps.append(f"soak observed {int(s.get('observed_s') or 0)}s < {SOAK_FLOOR_S}s")
     monitored = set(s.get("operators") or [])
     missing = [op for op in REQUIRED_GATE_OPERATORS if op not in selected or op not in monitored]
     if missing:
@@ -1882,7 +1885,7 @@ def exit_criteria_coverage(selected: list[str], op_checks: dict[str, list[dict[s
     keda_ok = None
     if "keda" in selected:
         keda_ok = all(c["ok"] for c in op_checks.get("keda", [])) and bool(op_checks.get("keda"))
-    soak_gaps = seven_day_soak_gaps(selected, soak)
+    soak_gaps = soak_floor_gaps(selected, soak)
     soak_cov = not soak_gaps
     soak_s = int((soak or {}).get("requested_s") or 0)
     return [
@@ -5092,6 +5095,17 @@ class _ArgParser(argparse.ArgumentParser):
         raise UsageError(message)
 
 
+def _load_rc_hook() -> Any:
+    import importlib.util
+    hp = Path(__file__).resolve().parents[1] / "release-candidate" / "hook.py"
+    spec = importlib.util.spec_from_file_location("rk_rc_hook", hp)
+    if spec is None or spec.loader is None:
+        raise HarnessError(f"cannot load RC hook at {hp}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = _ArgParser(prog="test_operator_stack.py", description=f"{GATE}: public multi-operator qualification",
                    allow_abbrev=False)
@@ -5101,6 +5115,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-control", action="store_true", help="permit a non-RustKube target; report counts_for_gate=false")
     p.add_argument("--versions", default=str(DEFAULT_VERSIONS_PATH))
     p.add_argument("--report-out", default=None, help="write the scrubbed JSON report here (mode 0600, atomic)")
+    p.add_argument("--rc", default=None, help="Policy-18 RC manifest.json: verify manifest/binaries and record result")
+    p.add_argument("--rc-bin-dir", default=None, help="Optional staged binary directory to verify against --rc")
     p.add_argument("--kubectl", default="kubectl")
     p.add_argument("--helm", default="helm")
     p.add_argument("--chart-cache", default=str(Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "rk-opstack" / "charts"))
@@ -5119,6 +5135,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         raise UsageError("--kubeconfig is required (unless --plan-only)")
     if a.plan_only and a.report_out:
         raise UsageError("--plan-only never publishes a report; drop --report-out")
+    if a.rc_bin_dir and not a.rc:
+        raise UsageError("--rc-bin-dir requires --rc")
     if not (a.timeout_scale > 0 and a.soak_seconds >= 0 and 0 < a.soak_interval <= SOAK_MAX_SAMPLE_GAP_S):
         raise UsageError(f"--timeout-scale must be > 0, --soak-seconds >= 0 and 0 < --soak-interval <= {SOAK_MAX_SAMPLE_GAP_S}")
     return a
@@ -5199,6 +5217,8 @@ def _main_body(argv: list[str], runner: Callable[..., CmdResult], emit: Callable
     error, fatal = "", False
     soak: dict[str, Any] | None = None
     teardown: dict[str, Any] | None = None
+    rc_meta: dict[str, Any] | None = None
+    rc_manifest_arg: str | None = None
     try:
         try:
             try:
@@ -5213,6 +5233,18 @@ def _main_body(argv: list[str], runner: Callable[..., CmdResult], emit: Callable
             configured = [o["name"] for o in versions["operators"]]
             selected = select_operators(configured, args.operators)
             run_id = validate_run_id(args.run_id) if args.run_id else make_run_id()
+
+            if args.rc:
+                try:
+                    req_bins = ["rustkube-server-single"] if args.rc_bin_dir else None
+                    rc_info = _load_rc_hook().verify_rc(args.rc, args.rc_bin_dir, req_bins)
+                except Exception as e:
+                    raise HarnessError(f"RC manifest verification failed: {e}") from None
+                rc_meta = {
+                    k: rc_info[k]
+                    for k in ("rc_id", "commit", "branch", "profile", "manifest_sha256", "verified_binaries")
+                }
+                rc_manifest_arg = args.rc
 
             if args.plan_only:
                 specs = {o["name"]: o for o in versions["operators"]}
@@ -5306,6 +5338,8 @@ def _main_body(argv: list[str], runner: Callable[..., CmdResult], emit: Callable
             err = error or (f"interrupted by signal {sigs[0]}" if sigs else "")
             report = build_report(run, identity, configured, selected, teardown, soak, started, time.time(), err,
                                   using_default_versions=using_default_versions, signals=sigs)
+            if rc_meta is not None:
+                report["rc"] = dict(rc_meta)
             final = finalize_report(report, ledger)
             final["exit_code"] = exit_code_for(final, sigs, fatal)
             return final
@@ -5320,6 +5354,19 @@ def _main_body(argv: list[str], runner: Callable[..., CmdResult], emit: Callable
         else:
             final = build(list(gate.received))
         rc = int(final["exit_code"])
+        if rc_manifest_arg and rc_meta is not None:
+            try:
+                _load_rc_hook().record_rc(
+                    rc_manifest_arg,
+                    GATE,
+                    "PASS" if final.get("ok") else "FAIL",
+                    str(report_out or "stdout"),
+                    counts_for_gate=bool(final.get("counts_for_gate")),
+                    verified_binaries=rc_meta.get("verified_binaries"),
+                )
+            except Exception as e:
+                emit(scrub_text(f"[{GATE}] ERROR: cannot record RC result ({type(e).__name__})", ledger))
+                rc = 2
         emit(scrub_text(f"[{GATE}] ok={final.get('ok')} counts_for_gate={final.get('counts_for_gate')} "
                         f"exit={rc} reasons={final.get('counts_for_gate_reasons')}", ledger))
         return rc

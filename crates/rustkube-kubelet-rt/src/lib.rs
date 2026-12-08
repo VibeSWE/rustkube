@@ -112,6 +112,18 @@ pub const ROOTFS_OWNER_INDEX: &str = "rootfs-owners";
 /// not all written (such a sandbox is listed NotReady and never adopted).
 pub const SYSCTLS_PENDING_MARKER: &str = "sysctls-pending";
 
+/// Sandbox handler-provenance file under the sandbox metadata directory.
+const SANDBOX_HANDLER_FILE: &str = "runtime-handler";
+
+/// Whether the sysctls-pending marker at `marker` is present. An unreadable
+/// marker counts as pending (the sandbox is never adopted on a guess).
+fn sysctls_marker_pending(marker: &Path) -> bool {
+    match std::fs::symlink_metadata(marker) {
+        Ok(_) => true,
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 /// One scan of `<state_dir>/containers/*/`[`ROOTFS_POD_MARKER`].
 #[derive(Debug, Default)]
 struct RootfsScan {
@@ -1681,15 +1693,35 @@ pub fn container_info(s: &ContainerStatus) -> ContainerInfo {
         pod_uid: s.pod_uid.as_str().to_owned(),
         name: s.name.clone(),
         attempt: parse_attempt(s.id.as_str()),
-        state: match s.state {
-            ContainerState::Created => ContainerRunState::Created,
-            ContainerState::Running => ContainerRunState::Running,
-            ContainerState::Exited => ContainerRunState::Exited,
-        },
+        state: run_state(s.state),
         created_ns: s.created_ns,
         started_ns: s.started_ns,
         exit: s.exit.as_ref().map(container_exit),
         logs_drained: s.logs_drained,
+    }
+}
+
+/// [`container_info`] of a decoded status the caller no longer needs (the
+/// relist path): the name is moved, not cloned.
+fn container_info_owned(s: ContainerStatus) -> ContainerInfo {
+    ContainerInfo {
+        id: s.id.as_str().to_owned(),
+        pod_uid: s.pod_uid.as_str().to_owned(),
+        attempt: parse_attempt(s.id.as_str()),
+        state: run_state(s.state),
+        created_ns: s.created_ns,
+        started_ns: s.started_ns,
+        exit: s.exit.as_ref().map(container_exit),
+        logs_drained: s.logs_drained,
+        name: s.name,
+    }
+}
+
+fn run_state(s: ContainerState) -> ContainerRunState {
+    match s {
+        ContainerState::Created => ContainerRunState::Created,
+        ContainerState::Running => ContainerRunState::Running,
+        ContainerState::Exited => ContainerRunState::Exited,
     }
 }
 
@@ -1733,6 +1765,31 @@ pub fn sandbox_info_with_handler(
     }
 }
 
+/// [`sandbox_info_with_handler`] of a decoded status the caller no longer
+/// needs (the relist path): name and namespace are moved, not cloned.
+fn sandbox_info_owned(s: SandboxStatus, runtime_handler: Option<String>) -> SandboxInfo {
+    let spec = s.spec;
+    let user_ns = spec.user_ns.map(|u| rk_kubelet::runtime::UserNsMapping {
+        host_start: u.host_start,
+        length: u.length,
+    });
+    SandboxInfo {
+        pod_uid: spec.pod_uid.as_str().to_owned(),
+        name: spec.name,
+        namespace: spec.namespace,
+        ready: s.state == SandboxState::Ready,
+        created_ns: s.created_ns,
+        runtime_handler,
+        user_namespace: user_ns.map(rk_kubelet::runtime::UserNsMapping::to_user_namespace),
+        user_ns,
+        // The rt journal records the spec the namespaces were built from.
+        host_pid: Some(spec.host_pid),
+        host_ipc: Some(spec.host_ipc),
+        share_pid: Some(spec.share_pid),
+        host_network: Some(spec.host_network),
+    }
+}
+
 fn resync_all() -> RuntimeEvent {
     RuntimeEvent {
         pod_uid: String::new(),
@@ -1769,13 +1826,15 @@ pub fn map_event(
         EventKind::ContainerExited { id, .. } => (*id, RuntimeEventKind::ContainerExited),
         EventKind::ContainerRemoved(id) => (*id, RuntimeEventKind::ContainerRemoved),
     };
-    let owner = if kind == RuntimeEventKind::ContainerRemoved {
-        owners.remove(&id)
+    // The owner's UID is copied straight into the event's `String`: no
+    // intermediate `PodUid` clone per started / exited event.
+    let pod_uid = if kind == RuntimeEventKind::ContainerRemoved {
+        owners.remove(&id).map(|uid| uid.as_str().to_owned())
     } else {
-        owners.get(&id).cloned()
+        owners.get(&id).map(|uid| uid.as_str().to_owned())
     };
-    Some(owner.map_or_else(resync_all, |uid| RuntimeEvent {
-        pod_uid: uid.as_str().to_owned(),
+    Some(pod_uid.map_or_else(resync_all, |pod_uid| RuntimeEvent {
+        pod_uid,
         container_id: id.as_str().to_owned(),
         kind,
     }))
@@ -2019,7 +2078,7 @@ impl Inner {
     }
 
     fn sandbox_handler_path(&self, uid: &PodUid) -> PathBuf {
-        self.sandbox_meta_dir(uid).join("runtime-handler")
+        self.sandbox_meta_dir(uid).join(SANDBOX_HANDLER_FILE)
     }
 
     /// Persists the runtime handler provenance for a newly created sandbox so
@@ -2033,8 +2092,25 @@ impl Inner {
 
     /// Reads persisted handler provenance for `uid`, returning `None` for
     /// legacy sandboxes created without a recorded handler marker.
+    #[cfg(test)]
     fn read_sandbox_handler(&self, uid: &PodUid) -> Option<String> {
         std::fs::read_to_string(self.sandbox_handler_path(uid)).ok()
+    }
+
+    /// Relist metadata of `uid`'s sandbox from ONE metadata-dir path:
+    /// `(handler provenance, sysctls pending)` exactly as the per-uid
+    /// `read_sandbox_handler` then (only for a `ready` sandbox)
+    /// `sandbox_sysctls_pending` report them, same syscalls in the same
+    /// order (both now test-only).
+    fn sandbox_relist_meta(&self, uid: &PodUid, ready: bool) -> (Option<String>, bool) {
+        let mut path = self.sandbox_meta_dir(uid);
+        path.push(SANDBOX_HANDLER_FILE);
+        let handler = std::fs::read_to_string(&path).ok();
+        let pending = ready && {
+            path.set_file_name(SYSCTLS_PENDING_MARKER);
+            sysctls_marker_pending(&path)
+        };
+        (handler, pending)
     }
 
     fn sandbox_host_network_path(&self, uid: &PodUid) -> PathBuf {
@@ -2146,11 +2222,9 @@ impl Inner {
 
     /// Whether `uid`'s sandbox still owes its pod sysctls. An unreadable
     /// marker counts as pending (the sandbox is never adopted on a guess).
+    #[cfg(test)]
     fn sandbox_sysctls_pending(&self, uid: &PodUid) -> bool {
-        match std::fs::symlink_metadata(self.sandbox_sysctls_pending_path(uid)) {
-            Ok(_) => true,
-            Err(e) => e.kind() != io::ErrorKind::NotFound,
-        }
+        sysctls_marker_pending(&self.sandbox_sysctls_pending_path(uid))
     }
 
     /// Removes persisted handler metadata for `uid` (best-effort idempotent).
@@ -3458,13 +3532,14 @@ impl PodRuntime for RtPodRuntime {
             }
             i.call(REQUEST_TIMEOUT, Client::list_sandboxes)
                 .map(|v| {
-                    v.iter()
+                    v.into_iter()
                         .map(|s| {
-                            let h = i.read_sandbox_handler(&s.spec.pod_uid);
-                            let mut info = sandbox_info_with_handler(s, h);
+                            let ready = s.state == SandboxState::Ready;
+                            let (h, pending) = i.sandbox_relist_meta(&s.spec.pod_uid, ready);
+                            let mut info = sandbox_info_owned(s, h);
                             // A sandbox whose pod sysctls are not (yet) all
                             // written is never Ready (never adopted).
-                            if info.ready && i.sandbox_sysctls_pending(&s.spec.pod_uid) {
+                            if pending {
                                 info.ready = false;
                             }
                             info
@@ -3584,7 +3659,7 @@ impl PodRuntime for RtPodRuntime {
         let pod = pod.map(pod_uid).transpose()?;
         self.blocking(move |i| {
             i.call(REQUEST_TIMEOUT, |c| c.list_containers(pod))
-                .map(|v| v.iter().map(container_info).collect())
+                .map(|v| v.into_iter().map(container_info_owned).collect())
                 .map_err(|e| rt_err("list containers", &e))
         })
         .await
@@ -6378,6 +6453,106 @@ mod tests {
         assert_eq!(rt.inner.read_sandbox_handler(&uid), Some(String::new()));
         rt.inner.remove_sandbox_handler(&uid);
         assert_eq!(rt.inner.read_sandbox_handler(&uid), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The relist path's owned mappers stay field-for-field identical to the
+    /// public by-reference ones, and `sandbox_relist_meta` reports exactly
+    /// what the per-uid handler / sysctls-pending readers report.
+    #[test]
+    fn owned_relist_mapping_matches_by_reference_mapping() {
+        let base = ContainerStatus {
+            id: ContainerId::new("kc-7").expect("id"),
+            pod_uid: PodUid::new("pod-owned").expect("uid"),
+            name: "app".to_owned(),
+            state: ContainerState::Exited,
+            pid: 0,
+            created_ns: 1,
+            started_ns: 2,
+            exit: Some(ExitInfo {
+                code: 1,
+                signal: 0,
+                reason: ExitReason::Error,
+                via: ExitVia::AnchorWaitid,
+                oom_kills: 0,
+                finished_ns: 3,
+            }),
+            log_path: "/var/log/x.log".to_owned(),
+            log_incomplete: true,
+            logs_drained: None,
+        };
+        for state in [
+            ContainerState::Created,
+            ContainerState::Running,
+            ContainerState::Exited,
+        ] {
+            let s = ContainerStatus {
+                state,
+                logs_drained: Some(state == ContainerState::Exited),
+                ..base.clone()
+            };
+            assert_eq!(container_info_owned(s.clone()), container_info(&s));
+        }
+
+        let dir = std::env::temp_dir().join(format!("rk-rt-relist-meta-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.clone(),
+            ..RtRuntimeConfig::default()
+        });
+        let handled = PodUid::new("pod-handled").expect("uid");
+        rt.inner
+            .write_sandbox_handler(&handled, "runc")
+            .expect("handler");
+        let pending = PodUid::new("pod-pending").expect("uid");
+        rt.inner
+            .write_sandbox_sysctls_pending(&pending)
+            .expect("pending");
+        let plain = PodUid::new("pod-plain").expect("uid");
+        for uid in [&handled, &pending, &plain] {
+            for state in [SandboxState::Ready, SandboxState::NotReady] {
+                let ready = state == SandboxState::Ready;
+                let expect_pending = ready && rt.inner.sandbox_sysctls_pending(uid);
+                assert_eq!(
+                    rt.inner.sandbox_relist_meta(uid, ready),
+                    (rt.inner.read_sandbox_handler(uid), expect_pending),
+                    "{uid}"
+                );
+                let s = SandboxStatus {
+                    spec: SandboxSpec {
+                        pod_uid: uid.clone(),
+                        name: "n".to_owned(),
+                        namespace: "ns".to_owned(),
+                        hostname: "h".to_owned(),
+                        share_pid: true,
+                        host_network: false,
+                        host_pid: false,
+                        host_ipc: true,
+                        user_ns: Some(RtUserNsMapping {
+                            host_start: 65_536,
+                            length: 65_536,
+                        }),
+                    },
+                    state,
+                    created_ns: 9,
+                };
+                let h = rt.inner.read_sandbox_handler(uid);
+                assert_eq!(
+                    sandbox_info_owned(s.clone(), h.clone()),
+                    sandbox_info_with_handler(&s, h)
+                );
+            }
+        }
+        assert_eq!(
+            rt.inner.sandbox_relist_meta(&pending, true),
+            (None, true),
+            "pending marker read"
+        );
+        assert_eq!(
+            rt.inner.sandbox_relist_meta(&handled, true),
+            (Some("runc".to_owned()), false)
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

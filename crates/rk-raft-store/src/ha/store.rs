@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rk_mvcc_cacher::{MvccCacher, MvccWatch};
@@ -39,6 +39,9 @@ use crate::ha::conf::{ConfChange, Membership, NodeId};
 use crate::ha::driver::{HaDriver, MonotonicClock, RaftTransport};
 use crate::ha::msg::Message;
 use crate::ha::node::{PersistJob, Role};
+use crate::ha::observe::{
+    READ_FAILURE_REPORT_MS, RaftObservation, RaftObserver, SLOW_PERSIST_MS, TransitionLog, millis,
+};
 use crate::ha::persist::{PersistDone, PersistFailure, WalWriter, superseded_jobs};
 use crate::ha::replica::{HaConfig, MvccSlot, Replica, ReplicaStats, ReqId, Request, Response};
 use crate::ha::snapshot::{RunOutcome, SnapshotRun, SnapshotTask};
@@ -83,6 +86,9 @@ pub struct HaStoreConfig {
     pub queue_capacity: usize,
     /// Stack size of the store's threads.
     pub thread_stack_bytes: usize,
+    /// Receives every election / leader change, failed read barrier, slow WAL batch and
+    /// event-loop stall ([`crate::ha::observe`]); `None`: nothing is reported.
+    pub observer: Option<RaftObserver>,
 }
 
 impl HaStoreConfig {
@@ -95,6 +101,7 @@ impl HaStoreConfig {
             read_consistency: ReadConsistency::Linearizable,
             queue_capacity: 65_536,
             thread_stack_bytes: 1 << 20,
+            observer: None,
         }
     }
 }
@@ -427,7 +434,7 @@ fn start_io_threads<S, C>(
     writer: WalWriter<S>,
     ckpts: &Arc<Mutex<C>>,
     done: &SyncSender<Cmd>,
-    stack: usize,
+    (stack, watch): (usize, Option<WalWatch>),
 ) -> Result<IoThreads>
 where
     S: BlockStore + Send + 'static,
@@ -436,7 +443,7 @@ where
     let (wal_tx, wal_rx) = sync_channel::<WalCmd>(WAL_QUEUE);
     let (wal_done, wal_ckpts) = (done.clone(), Arc::clone(ckpts));
     let wal = spawn("rk-raft-ha-wal", stack, move || {
-        wal_loop(writer, &wal_rx, &wal_ckpts, &wal_done);
+        wal_loop(writer, &wal_rx, &wal_ckpts, &wal_done, watch.as_ref());
     })?;
     let (snap_tx, snap_rx) = sync_channel::<SnapshotTask>(2);
     let (snap_done, snap_ckpts) = (done.clone(), Arc::clone(ckpts));
@@ -476,10 +483,15 @@ impl HaRaftStore {
         let (shared, tx, rx, inbound) = Self::channels(reads, &replica);
         let transport = transport(inbound)?;
         let ckpts = Arc::new(Mutex::new(ckpts));
-        let io = start_io_threads(writer, &ckpts, &tx, stack)?;
+        let watch = cfg.observer.clone().map(|observer| WalWatch {
+            observer,
+            node_id: id,
+        });
+        let io = start_io_threads(writer, &ckpts, &tx, (stack, watch))?;
         drop(tx);
         let clock = MonotonicClock::default();
         let driver = HaDriver::new(replica, transport, clock, tick_ms(cfg.tick));
+        let watch = LoopWatch::new(cfg.observer, tick_ms(cfg.tick));
         let ev = EventLoop {
             driver,
             rx,
@@ -489,6 +501,7 @@ impl HaRaftStore {
             snap_tx: io.snap_tx,
             pending: BTreeMap::new(),
             next_id: 0,
+            watch,
         };
         let mut threads = vec![spawn("rk-raft-ha-loop", stack, move || ev.run())?];
         threads.extend(io.handles);
@@ -938,6 +951,96 @@ struct EventLoop<T: RaftTransport, C> {
     snap_tx: SyncSender<SnapshotTask>,
     pending: BTreeMap<ReqId, (Shot, bool)>,
     next_id: ReqId,
+    watch: LoopWatch,
+}
+
+/// The event loop's cold-path observability state ([`crate::ha::observe`]).
+struct LoopWatch {
+    observer: Option<RaftObserver>,
+    tick_ms: u64,
+    /// A poll gap at least this long is an [`RaftObservation::LoopStall`].
+    stall_ms: u64,
+    /// Start of the previous poll (`None` before the first, or without an observer).
+    last_poll: Option<Instant>,
+    /// [`Replica::read_barriers_failed`] already reported.
+    reads_failed_seen: u64,
+    last_read_report: Option<Instant>,
+}
+
+impl LoopWatch {
+    fn new(observer: Option<RaftObserver>, tick_ms: u64) -> Self {
+        LoopWatch {
+            observer,
+            tick_ms,
+            stall_ms: tick_ms.saturating_mul(5).max(500),
+            last_poll: None,
+            reads_failed_seen: 0,
+            last_read_report: None,
+        }
+    }
+
+    /// Before a poll: reports a stall since the previous one; returns the poll's start.
+    fn poll_started(&mut self, r: &Replica) -> Option<Instant> {
+        let obs = self.observer.as_ref()?;
+        let now = Instant::now();
+        if let Some(prev) = self.last_poll.replace(now) {
+            let gap_ms = millis(now.saturating_duration_since(prev));
+            if gap_ms >= self.stall_ms {
+                let n = r.node();
+                obs.emit(&RaftObservation::LoopStall {
+                    node_id: n.id(),
+                    gap_ms,
+                    term: n.term(),
+                    role: n.role(),
+                    leader: n.leader(),
+                });
+            }
+        }
+        Some(now)
+    }
+
+    /// After a poll: reports the recorded transitions and (rate-limited) failed read
+    /// barriers. Transitions are drained even without an observer.
+    fn poll_done(&mut self, r: &mut Replica, started: Option<Instant>) {
+        let tick_ms = self.tick_ms;
+        while let Some(transition) = r.pop_transition() {
+            if let Some(obs) = &self.observer {
+                obs.emit(&RaftObservation::Transition(TransitionLog {
+                    transition,
+                    tick_ms,
+                }));
+            }
+        }
+        let (Some(obs), Some(now)) = (&self.observer, started) else {
+            return;
+        };
+        let failed = r.read_barriers_failed();
+        if failed <= self.reads_failed_seen {
+            return;
+        }
+        let due = match self.last_read_report {
+            Some(at) => millis(now.saturating_duration_since(at)) >= READ_FAILURE_REPORT_MS,
+            None => true,
+        };
+        if due {
+            let n = r.node();
+            obs.emit(&RaftObservation::ReadsFailed {
+                node_id: n.id(),
+                count: failed - self.reads_failed_seen,
+                term: n.term(),
+                role: n.role(),
+                leader: n.leader(),
+            });
+            self.reads_failed_seen = failed;
+            self.last_read_report = Some(now);
+        }
+    }
+}
+
+/// The WAL writer's slow-batch reporting ([`RaftObservation::SlowPersist`]).
+struct WalWatch {
+    observer: RaftObserver,
+    node_id: NodeId,
 }
 
 impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
@@ -1062,11 +1165,13 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
     }
 
     fn poll(&mut self) {
+        let started = self.watch.poll_started(self.driver.replica());
         self.cancel_abandoned_forwards();
         let out = {
             let mut ck = lock(&self.ckpts);
             self.driver.poll(&mut *ck)
         };
+        self.watch.poll_done(self.driver.replica_mut(), started);
         let ready = out.ready;
         // One atomic command: the floor (it only ever covers completed jobs, and a full
         // ring must free space before the next job — e.g. a snapshot's reset marker —
@@ -1207,6 +1312,7 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
     rx: &Receiver<WalCmd>,
     ckpts: &Mutex<C>,
     done: &SyncSender<Cmd>,
+    watch: Option<&WalWatch>,
 ) {
     let mut queue: std::collections::VecDeque<PersistJob> = std::collections::VecDeque::new();
     let mut blocked = false;
@@ -1237,7 +1343,26 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
                 return;
             }
         }
-        match drain_jobs(&mut w, &mut queue, ckpts, done) {
+        // Cold unless observed: one clock read and a hard-state check per batch.
+        let timing = if watch.is_some() && !queue.is_empty() {
+            let hard_state = queue.iter().any(|j| w.needs_hard_state(j));
+            Some((Instant::now(), queue.len(), hard_state))
+        } else {
+            None
+        };
+        let outcome = drain_jobs(&mut w, &mut queue, ckpts, done);
+        if let (Some(wt), Some((started, jobs, hard_state))) = (watch, timing) {
+            let fsync_ms = millis(started.elapsed());
+            if fsync_ms >= SLOW_PERSIST_MS {
+                wt.observer.emit(&RaftObservation::SlowPersist {
+                    node_id: wt.node_id,
+                    fsync_ms,
+                    jobs,
+                    hard_state,
+                });
+            }
+        }
+        match outcome {
             Blocked::Idle => blocked = false,
             Blocked::RingFull => blocked = true,
             Blocked::Stop => return,
@@ -1416,7 +1541,7 @@ mod tests {
         let (done_tx, done_rx) = sync_channel::<Cmd>(4096);
         let thread = {
             let ckpts = Arc::clone(&ckpts);
-            std::thread::spawn(move || wal_loop(w, &rx, &ckpts, &done_tx))
+            std::thread::spawn(move || wal_loop(w, &rx, &ckpts, &done_tx, None))
         };
         let old = old_suffix(seq, last);
         let old_seqs: Vec<u64> = old.iter().map(|j| j.seq).collect();
