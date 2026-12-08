@@ -13,6 +13,8 @@
 //! * `durability`: Astra 6.2 R2 regressions (fail-closed restored open, restore/open
 //!   mutual exclusion, lock-created `rk-wal`, 1,024 providers, FIFO-safe reads,
 //!   bind-mounted aliases, regular-file targets).
+//! * `ha`: F-046 HA cold save of stopped voters at a rollback fence (committed marker,
+//!   read-only voters, fence / majority / running-voter / mixed-history refusals).
 
 #![allow(
     clippy::unwrap_used,
@@ -27,6 +29,8 @@ mod cluster;
 mod common;
 mod corruption;
 mod durability;
+mod ha;
+mod ha_fixture;
 mod kms;
 mod props;
 mod roundtrip;

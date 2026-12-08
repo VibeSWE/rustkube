@@ -1085,6 +1085,72 @@ impl DataDirLock {
     }
 }
 
+/// The parent and data-dir `flock`s of several pinned data dirs at once (the HA cold
+/// save of every voter), in the global lock order: each **distinct** parent once (voters
+/// are usually siblings, and a second `flock` of one directory through another
+/// descriptor would refuse), then every data dir, re-verified under the locks exactly
+/// like [`DataDirLock::lock_pinned`] (path still names the pinned directory, `..` still
+/// the locked parent). One directory given twice is [`ErrorKind::Refused`]. Field order
+/// is drop order: the data-dir locks go before their parents'.
+#[derive(Debug)]
+pub(crate) struct DataDirLocks {
+    _dirs: Vec<DataDirLock>,
+    _parents: Vec<ParentLock>,
+}
+
+impl DataDirLocks {
+    pub(crate) fn lock_pinned(pinned: Vec<(OwnedFd, PathBuf)>) -> Result<Self> {
+        let mut parents: Vec<ParentLock> = Vec::new();
+        let mut planned: Vec<(OwnedFd, PathBuf, FileId, Option<FileId>)> =
+            Vec::with_capacity(pinned.len());
+        for (fd, dir) in pinned {
+            let id = fd_id(fd.as_fd(), &dir)?;
+            if planned.iter().any(|(_, _, other, _)| *other == id) {
+                return Err(err(
+                    ErrorKind::Refused,
+                    format!("`{}` is given twice", dir.display()),
+                ));
+            }
+            let parent_path = parent_of(&dir);
+            let pfd = open_dir_at(fd.as_fd(), "..", &parent_path)?;
+            let pid = fd_id(pfd.as_fd(), &parent_path)?;
+            let parent = if pid == id {
+                None
+            } else {
+                if !parents.iter().any(|p| p.id == pid) {
+                    parents.push(ParentLock::lock(pfd, &parent_path)?);
+                }
+                Some(pid)
+            };
+            planned.push((fd, dir, id, parent));
+        }
+        let mut dirs = Vec::with_capacity(planned.len());
+        for (fd, dir, id, parent) in planned {
+            if !try_flock(&fd).map_err(|e| io_err("lock data dir", &dir, e.into()))? {
+                return Err(busy_data_dir(&dir));
+            }
+            let lock = DataDirLock {
+                fd,
+                id,
+                _parent: None,
+            };
+            lock.verify_pinned(&dir)?;
+            if let Some(pid) = parent {
+                let parent_path = parent_of(&dir);
+                let now = open_dir_at(lock.fd.as_fd(), "..", &parent_path)?;
+                if fd_id(now.as_fd(), &parent_path)? != pid {
+                    return Err(replaced(&dir));
+                }
+            }
+            dirs.push(lock);
+        }
+        Ok(DataDirLocks {
+            _dirs: dirs,
+            _parents: parents,
+        })
+    }
+}
+
 /// Opens directory `name` below `parent` (`O_NOFOLLOW`), creating it (`0700`) first when
 /// missing: `(None, _)` when it is a symlink or not a directory; `.1` = created here.
 fn open_or_create_dir(
