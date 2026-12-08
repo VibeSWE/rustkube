@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rustkube.invalid/schemas/release-candidate-v1.json",
+  "title": "RustKube Release Candidate Manifest and Gate Results Schema",
+  "description": "Sanitized schema for Policy 18 release-candidate manifests (stored privately outside the repo) and gate result records.",
+  "$defs": {
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "commitHex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "rcId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "binaryRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["package", "bin", "sha256", "size_bytes"],
+      "properties": {
+        "package": { "type": "string", "minLength": 1 },
+        "bin": { "type": "string", "minLength": 1 },
+        "sha256": { "$ref": "#/$defs/sha256Hex" },
+        "size_bytes": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "cargoProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lto", "codegen_units"],
+      "properties": {
+        "lto": { "const": "fat" },
+        "codegen_units": { "const": 1 },
+        "opt_level": { "type": "string" },
+        "panic": { "type": "string" },
+        "strip": { "type": "string" }
+      }
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "rc_id",
+        "commit",
+        "branch",
+        "created_at",
+        "builder",
+        "profile",
+        "cargo_profile",
+        "binaries",
+        "results_file"
+      ],
+      "properties": {
+        "schema": { "const": 1 },
+        "rc_id": { "$ref": "#/$defs/rcId" },
+        "commit": { "$ref": "#/$defs/commitHex" },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "not": { "const": "main" }
+        },
+        "created_at": { "type": "string", "format": "date-time" },
+        "builder": { "enum": ["colab", "gboat", "pre-built"] },
+        "profile": { "const": "release" },
+        "cargo_profile": { "$ref": "#/$defs/cargoProfile" },
+        "binaries": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/binaryRecord" }
+        },
+        "results_file": { "type": "string", "minLength": 1 }
+      }
+    },
+    "resultEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "rc_id",
+        "manifest_sha256",
+        "commit",
+        "gate",
+        "date_utc",
+        "verdict",
+        "counts_for_gate",
+        "log_ref"
+      ],
+      "properties": {
+        "schema": { "const": 1 },
+        "rc_id": { "$ref": "#/$defs/rcId" },
+        "manifest_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "commit": { "$ref": "#/$defs/commitHex" },
+        "gate": { "type": "string", "minLength": 1 },
+        "date_utc": { "type": "string", "format": "date-time" },
+        "verdict": { "enum": ["PASS", "FAIL", "INCOMPLETE"] },
+        "counts_for_gate": { "type": "boolean" },
+        "log_ref": { "type": "string", "minLength": 1 },
+        "verified_binaries": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "notes": { "type": "string" }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/manifest" },
+    { "$ref": "#/$defs/resultEntry" }
+  ]
+}
