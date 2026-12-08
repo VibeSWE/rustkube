@@ -22,6 +22,7 @@
     )
 )]
 
+pub mod bridge_nf;
 pub mod controller;
 pub mod error;
 pub mod healthcheck;

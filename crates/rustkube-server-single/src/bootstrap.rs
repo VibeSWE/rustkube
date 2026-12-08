@@ -2621,6 +2621,51 @@ where
             });
         }
     }
+    {
+        // The node-wide netpol read grant follows the server's mode: created
+        // under `native`, removed under `off` (see the binding's docs). The
+        // role itself is only (re)created by an explicit `native` start, so
+        // an `off` upgrade never recreates RBAC an admin deleted.
+        let c = client.clone();
+        let ctx = ctx.clone();
+        let native = config.network_policy == rk_proxy::NetworkPolicyMode::Native;
+        wave3.spawn(async move {
+            let name = crate::authz::ROLE_NETWORK_POLICY_AGENT;
+            if native {
+                create_if_absent(
+                    &c,
+                    &ctx,
+                    &ClusterRoleObj(crate::authz::network_policy_agent_cluster_role()),
+                    "ClusterRole/system:rk-network-policy-agent",
+                )
+                .await?;
+                return create_if_absent(
+                    &c,
+                    &ctx,
+                    &ClusterRoleBindingObj(
+                        crate::authz::network_policy_agent_cluster_role_binding(),
+                    ),
+                    "ClusterRoleBinding/system:rk-network-policy-agent",
+                )
+                .await;
+            }
+            match c
+                .delete_typed::<ClusterRoleBindingObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    name,
+                    &DeleteOptions::default(),
+                )
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(e) if e.is_not_found() => Ok(()),
+                Err(e) => Err(err_bootstrap(format!(
+                    "delete ClusterRoleBinding/{name}: {e}"
+                ))),
+            }
+        });
+    }
     if needs_full_bootstrap {
         for rb in rbac_bootstrap::role_bindings() {
             let c = client.clone();

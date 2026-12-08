@@ -532,6 +532,12 @@ pub struct ServerConfig {
     /// `hybrid` (cgroup socket-LB fast path on top of nftables, degrading to
     /// nftables-only when BPF is unavailable).
     pub proxy_mode: rk_proxy::ProxyMode,
+    /// NetworkPolicy enforcement (`--network-policy`): `native` (built-in
+    /// nftables, see [`crate::netpol_addon`]) or `off` (default for now, see
+    /// [`rk_proxy::NetworkPolicyMode`]; an external CNI enforces, and a table
+    /// left by a native run is removed). The YAML `--config` key (usability
+    /// step 3) is the flag name, `network-policy`.
+    pub network_policy: rk_proxy::NetworkPolicyMode,
     /// bpffs root under which `hybrid` mode pins socket-LB reverse
     /// translation (default [`rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT`],
     /// `/sys/fs/bpf/rustkube-proxy`; `--proxy-bpf-pin-root`). The node's pin
@@ -928,6 +934,7 @@ impl ServerConfig {
             enable_proxy: true,
             enable_metrics_api: false,
             proxy_mode: rk_proxy::ProxyMode::Nftables,
+            network_policy: rk_proxy::NetworkPolicyMode::Off,
             proxy_bpf_pin_root: PathBuf::from(rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT),
             runtime: RuntimeMode::Rt {
                 socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
