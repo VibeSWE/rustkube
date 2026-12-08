@@ -275,8 +275,19 @@ class TestRecordConformance(unittest.TestCase):
         for _ in range(2):
             rd = _conf_run(self.runs, self.rc, passed=461, notrun=1)
             self.assertEqual(rc_mod.main(["record-conformance", "--rc", str(self.rc), "--run-dir", str(rd)]), 0)
-        g = rc_mod.rc_status(self.rc)["gates"]["conformance-100"]
-        self.assertEqual((g["qualified"], g["runs"], g["latest_verdict"]), (False, 2, "INCOMPLETE"))
+        gates = rc_mod.rc_status(self.rc)["gates"]
+        g70, g100 = gates["conformance-70"], gates["conformance-100"]
+        self.assertEqual((g70["qualified"], g70["runs"], g70["latest_verdict"]), (False, 2, "INCOMPLETE"))
+        # conformance-100 records only a full 462/462 pass (supervisor ruling 2026-12-08)
+        self.assertEqual((g100["qualified"], g100["runs"]), (False, 0))
+
+    def test_cli_460_of_462_records_70_only_never_a_blocking_100_fail(self) -> None:
+        rd = _conf_run(self.runs, self.rc, passed=460)
+        self.assertEqual(rc_mod.main(["record-conformance", "--rc", str(self.rc), "--run-dir", str(rd)]), 0)
+        gates = rc_mod.rc_status(self.rc)["gates"]
+        self.assertEqual(gates["conformance-70"]["runs"], 1)
+        self.assertEqual(gates["conformance-100"]["runs"], 0)
+        self.assertNotEqual(gates["conformance-100"].get("latest_verdict"), "FAIL")
 
 
 if __name__ == "__main__":

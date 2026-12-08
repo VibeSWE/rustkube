@@ -1029,10 +1029,16 @@ def cmd_record_conformance(args: argparse.Namespace) -> int:
     note = f"{v['passed']}/{v['total']} passed, regressions={v['regressions']}"
     if v["reasons"]:
         note += "; " + "; ".join(v["reasons"])
+    # Supervisor ruling 2026-12-08: conformance-70 records every run; conformance-100 records only a
+    # full 462/462 PASS, so an expected 460/462 run never writes a blocking conformance-100 FAIL.
+    gates = ["conformance-70-run"] + (["conformance-100-run"] if v["conformance-100-run"] == "PASS" else [])
     entries = [record_gate_result(Path(args.rc), gate, v[gate], str(args.run_dir),
                                   verified_binaries=v["verified_binaries"], notes=note[:500])
-               for gate in ("conformance-70-run", "conformance-100-run")]
-    print(json.dumps({"ok": True, "verdicts": v, "recorded": entries}, indent=2, sort_keys=True))
+               for gate in gates]
+    skipped = [] if "conformance-100-run" in gates else [{"gate": "conformance-100-run", "verdict": v["conformance-100-run"],
+                                                           "why": "recorded only on a full 462/462 pass"}]
+    print(json.dumps({"ok": True, "verdicts": v, "recorded": entries, "not_recorded": skipped},
+                     indent=2, sort_keys=True))
     return 0
 
 
