@@ -6,7 +6,7 @@
 //! Create-if-absent only: an object a user changed is never overwritten or
 //! "fixed"; like K3s, a deleted one comes back on the next start. Every
 //! object carries [`ADDON_LABEL`]. The `kube-dns` Service's ClusterIP is
-//! `--cluster-dns`. Opt out with `--no-coredns` ([`ServerConfig::coredns`]).
+//! `--cluster-dns`, the Corefile's zone `--cluster-domain`. Opt out with `--no-coredns` ([`ServerConfig::coredns`]).
 
 use rk_api_apps::Deployment;
 use rk_api_core::{ConfigMap, Service, ServiceAccount};
@@ -90,6 +90,13 @@ pub(crate) fn items(cfg: &ServerConfig) -> Result<Vec<Item>, ServerError> {
                 );
             }
         }
+        if let Some(corefile) = obj.pointer_mut("/data/Corefile") {
+            let text = corefile.as_str().unwrap_or_default().replace(
+                "kubernetes cluster.local ",
+                &format!("kubernetes {} ", cfg.cluster_domain),
+            );
+            *corefile = Value::from(text);
+        }
         let json =
             serde_json::to_vec(&obj).map_err(|e| addon_err(format!("encode {kind}: {e}")))?;
         out.push(Item { kind, name, json });
@@ -167,6 +174,7 @@ mod tests {
     fn manifest_is_the_stock_set_labelled_with_the_cluster_dns_ip() {
         let mut cfg = ServerConfig::new("/var/lib/rustkube");
         cfg.cluster_dns = Some("10.96.0.53".parse().unwrap_or_else(|e| panic!("{e}")));
+        "rk.test".clone_into(&mut cfg.cluster_domain);
         let items = items(&cfg).unwrap_or_else(|e| panic!("{e}"));
         let got: Vec<_> = items
             .iter()
@@ -216,6 +224,10 @@ mod tests {
                 .unwrap_or_default();
         assert!(
             corefile.contains("forward . /etc/resolv.conf"),
+            "{corefile}"
+        );
+        assert!(
+            corefile.contains("kubernetes rk.test in-addr.arpa"),
             "{corefile}"
         );
     }
