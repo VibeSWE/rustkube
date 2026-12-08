@@ -74,7 +74,61 @@ impl StreamKind {
 }
 
 /// Appends an RFC 3339 UTC timestamp with 9 fractional digits.
+///
+/// Byte-identical to `write!(out, "{y:04}-{m:02}-{day:02}T{h:02}:{min:02}:{s:02}.{ns:09}Z")`
+/// (pinned by the `golden_written_log_bytes` and `fixed_timestamp_matches_*` tests):
+/// up to year 9999 the digits are written into a fixed 30-byte array, without the
+/// `core::fmt` machinery, once per log record.
 pub fn push_rfc3339_nanos(out: &mut Vec<u8>, t: SystemTime) {
+    match rfc3339_nanos_fixed(t) {
+        Some(ts) => out.extend_from_slice(&ts),
+        None => push_rfc3339_nanos_wide(out, t),
+    }
+}
+
+/// Width of an RFC 3339 timestamp with a 4-digit year and 9 fractional digits.
+const TS_LEN: usize = 30;
+
+/// Writes `v` as exactly `dst.len()` zero-padded decimal digits (`v` must fit).
+#[inline]
+fn put_digits(dst: &mut [u8], mut v: u64) {
+    for b in dst.iter_mut().rev() {
+        *b = b'0' + u8::try_from(v % 10).unwrap_or(0);
+        v /= 10;
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ` of `t` (before the epoch: the epoch), or `None`
+/// past year 9999, whose wider year [`push_rfc3339_nanos_wide`] prints.
+fn rfc3339_nanos_fixed(t: SystemTime) -> Option<[u8; TS_LEN]> {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs();
+    let (y, m, day) = civil_from_days(secs / 86_400);
+    if y > 9999 {
+        return None;
+    }
+    let sod = secs % 86_400;
+    let mut b = *b"0000-00-00T00:00:00.000000000Z";
+    for (at, width, v) in [
+        (0, 4, y),
+        (5, 2, m),
+        (8, 2, day),
+        (11, 2, sod / 3600),
+        (14, 2, (sod / 60) % 60),
+        (17, 2, sod % 60),
+        (20, 9, u64::from(d.subsec_nanos())),
+    ] {
+        if let Some(dst) = b.get_mut(at..at + width) {
+            put_digits(dst, v);
+        }
+    }
+    Some(b)
+}
+
+/// The `core::fmt` formatter, kept for years past 9999 (more than 4 year digits).
+#[cold]
+#[inline(never)]
+fn push_rfc3339_nanos_wide(out: &mut Vec<u8>, t: SystemTime) {
     let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = d.as_secs();
     let (y, m, day) = civil_from_days(secs / 86_400);
@@ -87,6 +141,29 @@ pub fn push_rfc3339_nanos(out: &mut Vec<u8>, t: SystemTime) {
         sod % 60,
         d.subsec_nanos()
     );
+}
+
+/// A record timestamp formatted once and shared by every record of one batch.
+struct RecordStamp {
+    t: SystemTime,
+    fixed: Option<[u8; TS_LEN]>,
+}
+
+impl RecordStamp {
+    fn new(t: SystemTime) -> Self {
+        Self {
+            t,
+            fixed: rfc3339_nanos_fixed(t),
+        }
+    }
+
+    /// Appends exactly what [`push_rfc3339_nanos`] appends for `self.t`.
+    fn push(&self, out: &mut Vec<u8>) {
+        match &self.fixed {
+            Some(ts) => out.extend_from_slice(ts),
+            None => push_rfc3339_nanos_wide(out, self.t),
+        }
+    }
 }
 
 /// The stamp of `s` iff it is exactly a suffix this writer generates
@@ -128,7 +205,18 @@ pub fn push_cri_line(
     full: bool,
     content: &[u8],
 ) {
-    push_rfc3339_nanos(out, ts);
+    push_record(out, &RecordStamp::new(ts), stream, full, content);
+}
+
+/// [`push_cri_line`] with a pre-formatted timestamp.
+fn push_record(
+    out: &mut Vec<u8>,
+    stamp: &RecordStamp,
+    stream: StreamKind,
+    full: bool,
+    content: &[u8],
+) {
+    stamp.push(out);
     out.push(b' ');
     out.extend_from_slice(stream.as_str().as_bytes());
     out.extend_from_slice(if full { b" F " } else { b" P " });
@@ -147,6 +235,8 @@ pub struct LineSplitter {
 impl LineSplitter {
     /// Feeds `data` read from the pipe; appends complete records to `out`.
     pub fn feed(&mut self, out: &mut Vec<u8>, ts: SystemTime, stream: StreamKind, data: &[u8]) {
+        // Every record of one read carries the same `ts`: format it once, lazily.
+        let mut stamp: Option<RecordStamp> = None;
         let mut data = data;
         while let Some(nl) = data.iter().position(|&b| b == b'\n') {
             let (mut line, rest) = data.split_at(nl);
@@ -154,15 +244,33 @@ impl LineSplitter {
             while self.partial.len() + line.len() > MAX_PARTIAL {
                 let (take, more) = line.split_at(MAX_PARTIAL - self.partial.len());
                 self.partial.extend_from_slice(take);
-                push_cri_line(out, ts, stream, false, &self.partial);
+                push_record(
+                    out,
+                    stamp.get_or_insert_with(|| RecordStamp::new(ts)),
+                    stream,
+                    false,
+                    &self.partial,
+                );
                 self.partial.clear();
                 line = more;
             }
             if self.partial.is_empty() {
-                push_cri_line(out, ts, stream, true, line);
+                push_record(
+                    out,
+                    stamp.get_or_insert_with(|| RecordStamp::new(ts)),
+                    stream,
+                    true,
+                    line,
+                );
             } else {
                 self.partial.extend_from_slice(line);
-                push_cri_line(out, ts, stream, true, &self.partial);
+                push_record(
+                    out,
+                    stamp.get_or_insert_with(|| RecordStamp::new(ts)),
+                    stream,
+                    true,
+                    &self.partial,
+                );
                 self.partial.clear();
             }
             self.open_partial = false;
@@ -175,7 +283,13 @@ impl LineSplitter {
             self.partial.extend_from_slice(take);
             data = rest;
             if self.partial.len() >= MAX_PARTIAL {
-                push_cri_line(out, ts, stream, false, &self.partial);
+                push_record(
+                    out,
+                    stamp.get_or_insert_with(|| RecordStamp::new(ts)),
+                    stream,
+                    false,
+                    &self.partial,
+                );
                 self.partial.clear();
                 self.open_partial = true;
             }
@@ -1055,8 +1169,54 @@ mod tests {
         );
     }
 
+    /// The pre-digit-writer `core::fmt` formatter (reference for the fast path).
+    fn reference_rfc3339(t: SystemTime) -> Vec<u8> {
+        let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let secs = d.as_secs();
+        let (y, m, day) = civil_from_days(secs / 86_400);
+        let sod = secs % 86_400;
+        let mut out = Vec::new();
+        write!(
+            out,
+            "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{:09}Z",
+            sod / 3600,
+            (sod / 60) % 60,
+            sod % 60,
+            d.subsec_nanos()
+        )
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn fixed_timestamp_matches_reference_at_boundaries() {
+        for t in golden_times() {
+            let mut got = Vec::new();
+            push_rfc3339_nanos(&mut got, t);
+            assert_eq!(got, reference_rfc3339(t), "{t:?}");
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// The digit writer (and the per-batch stamp of `push_cri_line`) is
+        /// byte-identical to `write!`, including the wide-year fallback.
+        #[test]
+        fn fixed_timestamp_matches_write_fmt(
+            secs in 0u64..300_000_000_000,
+            nanos in 0u32..1_000_000_000,
+        ) {
+            let t = UNIX_EPOCH + Duration::new(secs, nanos);
+            let mut got = Vec::new();
+            push_rfc3339_nanos(&mut got, t);
+            prop_assert_eq!(&got, &reference_rfc3339(t));
+            let mut rec = Vec::new();
+            push_cri_line(&mut rec, t, StreamKind::Stderr, true, b"x");
+            let mut want = reference_rfc3339(t);
+            want.extend_from_slice(b" stderr F x\n");
+            prop_assert_eq!(rec, want);
+        }
 
         /// Any chunking of any byte stream round-trips: joining `P` records into their
         /// following `F` record reproduces the input lines exactly.
