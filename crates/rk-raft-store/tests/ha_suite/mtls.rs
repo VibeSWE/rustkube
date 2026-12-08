@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
+use rk_raft_store::ha::observe::{ForeignMismatch, RaftObservation, RaftObserver};
 use rk_raft_store::ha::tls::{
     ALPN_RAFT, ALPN_RAFT_FWD, ALPN_RAFT_FWD_WAL3, TlsIdentity, TlsTransport, TlsTransportConfig,
     peer_dns_name,
@@ -347,12 +348,11 @@ fn mtls_transport_rejects_impostors_foreign_clusters_and_foreign_cas() {
     let a1 = l1.local_addr().unwrap();
     let peers: BTreeMap<u64, SocketAddr> = [(1, a1)].into_iter().collect();
     let (got, inbound) = sink();
-    let t1 = TlsTransport::start(
-        transport_cfg(1, pki.identity(1), &BTreeMap::new()),
-        l1,
-        inbound,
-    )
-    .unwrap();
+    let seen: Arc<Mutex<Vec<RaftObservation>>> = Arc::default();
+    let mut cfg1 = transport_cfg(1, pki.identity(1), &BTreeMap::new());
+    let s = Arc::clone(&seen);
+    cfg1.observer = Some(RaftObserver::new(move |o| s.lock().unwrap().push(*o)));
+    let t1 = TlsTransport::start(cfg1, l1, inbound).unwrap();
     let client = |id: u64, identity: TlsIdentity| {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let (_, nothing) = sink();
@@ -389,6 +389,22 @@ fn mtls_transport_rejects_impostors_foreign_clusters_and_foreign_cas() {
     let froms: Vec<u64> = got.lock().unwrap().iter().map(|m| m.from).collect();
     assert_eq!(froms, vec![2, 2]);
     assert!(t2.stats().connects >= 1 && t2.stats().frames_sent >= 2);
+    // F-060: the foreign cluster ID was reported once (rate-limited), naming both IDs.
+    let reports: Vec<RaftObservation> = seen.lock().unwrap().clone();
+    assert!(
+        matches!(
+            reports.as_slice(),
+            [RaftObservation::ForeignPeer {
+                node_id: 1,
+                from: 3,
+                mismatch: ForeignMismatch::ClusterId,
+                ours: CLUSTER,
+                theirs,
+                count: 1..,
+            }] if *theirs == CLUSTER + 1
+        ),
+        "{reports:?}"
+    );
     for t in [&t1, &t2, &imp, &foreign, &rogue] {
         t.shutdown();
     }

@@ -653,6 +653,13 @@ fn apply_raft_timing(node: &mut NodeConfig, election_ticks: u32) {
 fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, ServerError> {
     // F-043: never create an empty `ha/` replica over a restored data dir.
     crate::restore_gate::refuse_restored_for_ha(&cfg.data_dir)?;
+    // F-060: a seeded dir opens only as the voter of the cluster it was seeded for.
+    let seeded = crate::restore_gate::check_ha_seed(
+        &cfg.data_dir,
+        cfg.cluster_id(),
+        &cfg.voters(),
+        cfg.node_id,
+    )?;
     let ha_dir = cfg.ha_dir();
     ensure_private_dir(&cfg.data_dir)?;
     ensure_private_dir(&ha_dir)?;
@@ -728,6 +735,8 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     tcfg.io_timeout = Duration::from_secs(1);
     tcfg.backoff_min = Duration::from_millis(20);
     tcfg.backoff_max = Duration::from_millis(250);
+    // Frames of another cluster ID are rejected with a `foreign_peer_rejected` line.
+    tcfg.observer = Some(raft_log_observer());
 
     let store = HaRaftStore::open(store_cfg, wal, ckpts, move |inbound| {
         TlsTransport::start(tcfg, listener, inbound)
@@ -736,6 +745,12 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     if existing_sidecar.is_none() {
         let write_res = crate::store_repair::write_wal_geometry_sidecar(&ha_dir, configured_geo);
         if let Err(e) = write_res {
+            store.shutdown();
+            return Err(e);
+        }
+    }
+    if seeded {
+        if let Err(e) = crate::restore_gate::consume_ha_seed(&cfg.data_dir) {
             store.shutdown();
             return Err(e);
         }
