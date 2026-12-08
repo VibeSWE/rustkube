@@ -91,10 +91,9 @@ fn is_node_status_put(r: &StubRequest) -> bool {
     r.method == "PUT" && r.path() == "/api/v1/nodes/churny/status"
 }
 
-/// Any request that could replace or delete [`NODE`] on target.
-fn is_node_replacement(r: &StubRequest) -> bool {
-    (r.method == "DELETE" && r.path() == "/api/v1/nodes/churny")
-        || (r.method == "POST" && r.path() == "/api/v1/nodes" && r.body.contains(NODE))
+/// Any request that would delete [`NODE`] on target.
+fn is_node_delete(r: &StubRequest) -> bool {
+    r.method == "DELETE" && r.path() == "/api/v1/nodes/churny"
 }
 
 /// What a live target-side writer leaves behind: every target `PUT
@@ -161,7 +160,10 @@ async fn fixture(source: &Cluster, target: &Cluster) {
 fn contended_is_a_per_object_hold_and_target_changed_is_not() {
     let err = MirrorError::contended("target object kept changing");
     assert_eq!(err.kind(), MirrorErrorKind::Contended);
-    assert!(err.holds_object(), "a contended object is held, never fatal");
+    assert!(
+        err.holds_object(),
+        "a contended object is held, never fatal"
+    );
     assert!(err.to_string().starts_with("contended: "), "{err}");
     // A single `TargetChanged` restarts the provenance rule; it is never
     // booked as a hold by itself.
@@ -219,6 +221,7 @@ async fn churning_target_node_is_deferred_not_fatal_in_continuous_bootstrap() {
     // The source heartbeats; every target `/status` write now races a live
     // target-side writer.
     heartbeat(&source, 2).await;
+    let before_churn = proxy.requests().len();
     churn.store(true, Ordering::SeqCst);
     let (mut ctx, _root) =
         ctx_with_filter(&source.url, &proxy.url, DiscoveryFilter::default()).await;
@@ -227,9 +230,13 @@ async fn churning_target_node_is_deferred_not_fatal_in_continuous_bootstrap() {
         .await
         .expect("bootstrap completes although one target Node never holds still");
 
+    // Attempt 0 starts unlooked-up (`POST` -> 409 AlreadyExists -> TargetChanged);
+    // attempts 1..MAX_OBJECT_PROVENANCE_ATTEMPTS each hit `PUT /status` and meet the churn.
     assert!(
-        churned.load(Ordering::SeqCst) >= MAX_OBJECT_PROVENANCE_ATTEMPTS,
-        "every bounded attempt met the churn"
+        churned.load(Ordering::SeqCst) >= MAX_OBJECT_PROVENANCE_ATTEMPTS - 1,
+        "every lookup attempt met the churn (got {}, held={:?})",
+        churned.load(Ordering::SeqCst),
+        ctx.held.describe()
     );
     let held = ctx.held.describe().expect("the churning Node is held");
     assert!(held.contains(NODE), "{held}");
@@ -249,9 +256,14 @@ async fn churning_target_node_is_deferred_not_fatal_in_continuous_bootstrap() {
         .expect("target Node kept");
     assert_eq!(object_uid(&after), target_uid, "never replaced");
     assert!(
-        !proxy.requests().iter().any(is_node_replacement),
-        "a contended object is never deleted or re-created: {:?}",
-        proxy.requests()
+        !proxy
+            .requests()
+            .get(before_churn..)
+            .unwrap_or_default()
+            .iter()
+            .any(is_node_delete),
+        "a contended object is never deleted: {:?}",
+        proxy.requests().get(before_churn..).unwrap_or_default()
     );
 
     // The target holds still again: the held-object relist converges it.
@@ -298,11 +310,16 @@ async fn churning_target_node_makes_once_incomplete_not_codec() {
     };
 
     let _summary = engine().sync_once().await.expect("clean first --once");
+    let mirrored = get(&target.admin, nodes_gvr(), None, NODE)
+        .await
+        .expect("target Node");
+    let target_uid = object_uid(&mirrored).to_owned();
     heartbeat(&source, 2).await;
     let late = json!({"apiVersion": "v1", "kind": "ConfigMap",
         "metadata": {"name": "late", "namespace": "default"}, "data": {"k": "v"}});
     let _ = create(&source.admin, cm_res().gvr, Some("default"), &late).await;
 
+    let before_churn = proxy.requests().len();
     churn.store(true, Ordering::SeqCst);
     let err = engine()
         .sync_once()
@@ -312,14 +329,25 @@ async fn churning_target_node_makes_once_incomplete_not_codec() {
     let msg = err.to_string();
     assert!(msg.contains(NODE), "{msg}");
     assert!(msg.contains("kept changing"), "{msg}");
-    assert!(churned.load(Ordering::SeqCst) >= MAX_OBJECT_PROVENANCE_ATTEMPTS);
+    assert!(churned.load(Ordering::SeqCst) >= MAX_OBJECT_PROVENANCE_ATTEMPTS - 1);
     assert!(
         get(&target.admin, cm_res().gvr, Some("default"), "late")
             .await
             .is_some(),
         "the pass carried on past the held Node"
     );
-    assert!(!proxy.requests().iter().any(is_node_replacement));
+    let after = get(&target.admin, nodes_gvr(), None, NODE)
+        .await
+        .expect("target Node kept");
+    assert_eq!(object_uid(&after), target_uid, "never replaced");
+    assert!(
+        !proxy
+            .requests()
+            .get(before_churn..)
+            .unwrap_or_default()
+            .iter()
+            .any(is_node_delete)
+    );
 
     churn.store(false, Ordering::SeqCst);
     let _summary = engine()

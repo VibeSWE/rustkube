@@ -2429,8 +2429,7 @@ users:
     }
 
     fn parse(yaml: &str) -> RemoteClientConfig {
-        RemoteClientConfig::from_kubeconfig_yaml(yaml)
-            .unwrap_or_else(|e| panic!("{e}\n{yaml}"))
+        RemoteClientConfig::from_kubeconfig_yaml(yaml).unwrap_or_else(|e| panic!("{e}\n{yaml}"))
     }
 
     /// `yaml` must be refused as invalid, with a message naming `needle`.
