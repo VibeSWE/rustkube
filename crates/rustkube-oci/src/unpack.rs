@@ -2,7 +2,7 @@
 //!
 //! ## Security & Fidelity Guarantees
 //! 1. **Streaming decompression & `diff_id` verification:** Decompresses
-//!    uncompressed `.tar`, gzip (`flate2::read::MultiGzDecoder`), and multi-frame
+//!    uncompressed `.tar`, gzip (`flate2::bufread::MultiGzDecoder`), and multi-frame
 //!    zstd (`MultiZstdDecoder`, looping over concatenated frames and skippable
 //!    frames until underlying EOF) layers on the fly while computing the exact
 //!    SHA-256 of the entire uncompressed tar stream (including trailing zero
@@ -40,7 +40,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
 
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use rustix::fs::{
     AtFlags, FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid, XattrFlags, chownat, fchmod,
     fchown, fremovexattr, fsetxattr, futimens, linkat, makedev, mkdirat, mkfifoat, mknodat, openat,
@@ -524,7 +524,7 @@ fn parse_pax_timestamp(s: &str) -> Option<(i64, i64)> {
     }
 }
 
-/// Multi-frame Zstandard streaming decoder (equivalent to `flate2::read::MultiGzDecoder`).
+/// Multi-frame Zstandard streaming decoder (equivalent to `flate2::bufread::MultiGzDecoder`).
 ///
 /// Decodes all concatenated zstd frames and skips RFC 8878 skippable frames
 /// (such as `zstd:chunked` metadata frames) until underlying EOF.
@@ -645,6 +645,10 @@ pub fn unpack_layer_file(
     match compression {
         LayerCompression::None => unpack_tar_reader(buffered, expected_diff_id, dest_dir, options),
         LayerCompression::Gzip => {
+            // `bufread` decoder straight over the 64 KiB `BufReader`:
+            // `flate2::read::MultiGzDecoder` would wrap it in a second,
+            // zero-filled 32 KiB `BufReader` and memcpy every compressed
+            // byte through it (identical decoded stream and errors).
             let gz = MultiGzDecoder::new(buffered);
             unpack_tar_reader(gz, expected_diff_id, dest_dir, options)
         }
