@@ -3683,6 +3683,42 @@ class TestRealRuntimeGateMode(unittest.TestCase):
             self.assertIn(f"mount:nsfs:{root}/netns/ns-b", leaks)
             self.assertEqual(h.resource_leaks(cur, base), [])
 
+    def test_cni_host_local_bookkeeping_ignored_but_lease_trips(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cni_nets = root / "cni" / "networks"
+            netns = root / "netns"
+            cni_nets.mkdir(parents=True)
+            netns.mkdir()
+            mi = b"10 1 0:10 / / rw - ext4 /dev/root rw\n"
+            base = h.snapshot_runtime_resources([cni_nets, netns], mountinfo=mi)
+
+            # Host-local creates <net>/{lock,last_reserved_ip.0} on first pod and keeps them after IP release.
+            net_dir = cni_nets / "rk-cpl"
+            net_dir.mkdir()
+            (net_dir / "lock").write_text("")
+            (net_dir / "last_reserved_ip.0").write_text("10.244.0.2")
+            cur_clean = h.snapshot_runtime_resources([cni_nets, netns], mountinfo=mi)
+            self.assertEqual(h.resource_leaks(base, cur_clean), [])
+
+            # Negative (Policy 21): a planted per-IP lease file MUST still trip the leak check.
+            lease = net_dir / "10.244.0.2"
+            lease.write_text("sandbox-id\neth0\n")
+            cur_leaked = h.snapshot_runtime_resources([cni_nets, netns], mountinfo=mi)
+            leaks = h.resource_leaks(base, cur_leaked)
+            self.assertIn(f"entry:{os.path.realpath(lease)}", leaks)
+            lease.unlink()
+
+            # Negative: unexpected filenames in cni/networks or `lock` outside cni/networks MUST still trip.
+            bogus = net_dir / "last_reserved_ip.bak"
+            bogus.write_text("")
+            other_lock = netns / "lock"
+            other_lock.write_text("")
+            cur_bogus = h.snapshot_runtime_resources([cni_nets, netns], mountinfo=mi)
+            leaks_bogus = h.resource_leaks(base, cur_bogus)
+            self.assertIn(f"entry:{os.path.realpath(bogus)}", leaks_bogus)
+            self.assertIn(f"entry:{os.path.realpath(other_lock)}", leaks_bogus)
+
     def _real_run(self, env: FakeEnv, faults: dict[str, Any] | None = None, scenarios: str | None = None) -> tuple[int, dict[str, Any], pathlib.Path]:
         rt = env.root / "hostrt"
         (rt / "ipam").mkdir(parents=True, exist_ok=True)  # the IPAM network dir predates the sentinel
