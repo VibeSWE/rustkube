@@ -9,6 +9,10 @@
 #     -> rustkube migrate export-snapshot + verify-export (+ negative fail-closed checks)
 #     -> k3s server --cluster-reset --cluster-reset-restore-path
 #     -> client verification: identical UIDs, values, ownerRefs, claimRefs, Secrets, SA token on K3s.
+#     -> F-036 re-cutover: the RustKube-provisioned local.csi PV went to K3s as a
+#        marked `local` PV; a K3s snapshot re-imported into RustKube restores it to
+#        local.csi.rustkube.io (same uid/claimRef, data untouched); a tampered
+#        marker is refused.
 #
 # Safety guard: refuses to run unless DISPOSABLE_K3S_VM=1 is set explicitly and
 # always operates strictly inside a fresh temp dir (never /var/lib/rancher/k3s).
@@ -65,7 +69,7 @@ run_mode() {
     trap - RETURN EXIT
     if [[ "$rc" -ne 0 && -n "${WORK:-}" ]]; then
       echo "--- ($mode) failure diagnostics (rc=$rc) ---" >&2
-      for f in "$WORK/import.json" "$WORK/export.json" "$WORK/verify.json" "$WORK/k3s-reset.log" "$WORK/rk.log" "$WORK/k3s.log"; do
+      for f in "$WORK/import.json" "$WORK/export.json" "$WORK/verify.json" "$WORK/k3s-reset.log" "$WORK/rk.log" "$WORK/k3s.log" "$WORK/reimport-bad.json" "$WORK/reimport.json" "$WORK/rk2.log"; do
         if [[ -s "$f" ]]; then
           echo "=== tail $f ===" >&2
           tail -n 40 "$f" >&2 || true
@@ -313,6 +317,62 @@ spec:
     uid: "$PVC_UID"
 EOF
 
+  # F-036: a RustKube-provisioned local.csi.rustkube.io volume with data in it.
+  local CSI_VOL="$WORK/rk-csi-vol"
+  mkdir -p "$CSI_VOL"
+  printf 'f036-payload-%s\n' "$mode" >"$CSI_VOL/payload"
+  kctl_rk apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rk-csi-pvc
+  namespace: default
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  resources:
+    requests:
+      storage: 1Gi
+  volumeName: rk-csi-pv
+EOF
+  local CSI_PVC_UID
+  CSI_PVC_UID="$(kctl_rk get pvc rk-csi-pvc -o jsonpath='{.metadata.uid}')"
+  kctl_rk apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: rk-csi-pv
+  annotations:
+    pv.kubernetes.io/provisioned-by: local.csi.rustkube.io
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  persistentVolumeReclaimPolicy: Delete
+  csi:
+    driver: local.csi.rustkube.io
+    volumeHandle: rk-csi-pv
+    volumeAttributes:
+      local.csi.rustkube.io/path: "$CSI_VOL"
+      local.csi.rustkube.io/origin: provisioned
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [f036-node]
+  claimRef:
+    apiVersion: v1
+    kind: PersistentVolumeClaim
+    namespace: default
+    name: rk-csi-pvc
+    uid: "$CSI_PVC_UID"
+EOF
+  local CSI_PV_UID
+  CSI_PV_UID="$(kctl_rk get pv rk-csi-pv -o jsonpath='{.metadata.uid}')"
+
   kctl_rk create configmap rk-parent --from-literal=role=parent
   local PARENT_UID
   PARENT_UID="$(kctl_rk get cm rk-parent -o jsonpath='{.metadata.uid}')"
@@ -473,6 +533,88 @@ PY
   local RTO_SECS
   RTO_SECS="$(( $(date +%s) - FENCE_START ))"
   echo "PASS [$mode]: F-023 disposable K3s round-trip verified (RPO=0, RTO=${RTO_SECS}s <= 900s)"
+
+  echo "[9/9] ($mode) F-036 re-cutover: K3s -> RustKube restores the exported local.csi PV..."
+  # On K3s the PV is a classless Retain `local` PV with a truthful RustKube
+  # marker, never local-path's provisioned-by.
+  check_eq "rk-csi-pv.k3s.local.path" "$(kctl_k3s get pv rk-csi-pv -o jsonpath='{.spec.local.path}')" "$CSI_VOL"
+  check_eq "rk-csi-pv.k3s.reclaim" "$(kctl_k3s get pv rk-csi-pv -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')" "Retain"
+  check_eq "rk-csi-pv.k3s.marker" \
+    "$(kctl_k3s get pv rk-csi-pv -o jsonpath='{.metadata.annotations.rustkube\.io/exported-local-pv}')" \
+    "f036-node:$CSI_VOL"
+  check_eq "rk-csi-pv.k3s.marker-uid" \
+    "$(kctl_k3s get pv rk-csi-pv -o jsonpath='{.metadata.annotations.rustkube\.io/exported-local-pv-uid}')" \
+    "$CSI_PV_UID"
+  check_eq "rk-csi-pv.k3s.provisioned-by" \
+    "$(kctl_k3s get pv rk-csi-pv -o jsonpath='{.metadata.annotations.pv\.kubernetes\.io/provisioned-by}')" \
+    "local.csi.rustkube.io"
+
+  "$K3S_BIN" etcd-snapshot save \
+    --data-dir "$K3S_DATA" \
+    --etcd-server "https://127.0.0.1:$K3S_PORT" \
+    --name re-cutover \
+    --etcd-snapshot-compress=false
+  local RE_SNAP
+  RE_SNAP="$(ls -1 "$K3S_DATA"/server/db/snapshots/re-cutover* | head -n 1)"
+  # Negative: the same PV with a marker naming another node is refused.
+  kctl_k3s annotate pv rk-csi-pv --overwrite "rustkube.io/exported-local-pv=other-node:$CSI_VOL"
+  "$K3S_BIN" etcd-snapshot save \
+    --data-dir "$K3S_DATA" \
+    --etcd-server "https://127.0.0.1:$K3S_PORT" \
+    --name tampered \
+    --etcd-snapshot-compress=false
+  local BAD_SNAP
+  BAD_SNAP="$(ls -1 "$K3S_DATA"/server/db/snapshots/tampered* | head -n 1)"
+  stop_k3s
+
+  "$RK_BIN" migrate import-snapshot "$BAD_SNAP" --data-dir "$WORK/rk-bad" \
+    --unsafe-allow-volatile --skip-rejects --dry-run -o json >"$WORK/reimport-bad.json"
+  python3 - "$WORK/reimport-bad.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+bad = [i for i in d["pv_adoption_issues"] if i["name"] == "rk-csi-pv"]
+assert bad and "marker refused" in bad[0]["reason"], d["pv_adoption_issues"]
+assert "rk-csi-pv" not in d["restored_exported_pvs"], d["restored_exported_pvs"]
+print("tampered marker refused:", bad[0]["reason"])
+PY
+  test ! -e "$WORK/rk-bad/store" || die "($mode) a dry run wrote $WORK/rk-bad/store"
+
+  local RK2_DATA="$WORK/rk2" RK2_KUBECONFIG="$WORK/rk2.yaml"
+  "$RK_BIN" migrate import-snapshot "$RE_SNAP" --data-dir "$RK2_DATA" \
+    --unsafe-allow-volatile --skip-rejects -o json >"$WORK/reimport.json"
+  python3 - "$WORK/reimport.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["restored_exported_pvs"] == ["rk-csi-pv"], d["restored_exported_pvs"]
+assert all(i["name"] != "rk-csi-pv" for i in d["pv_adoption_issues"]), d["pv_adoption_issues"]
+print("re-import restored:", d["restored_exported_pvs"])
+PY
+  "$RK_SERVER_BIN" server --single-node \
+    --data-dir "$RK2_DATA" \
+    --bind-addr "127.0.0.1:$RK_PORT" \
+    --kubeconfig "$RK2_KUBECONFIG" \
+    --kms-key-file "$KMS_KEY" \
+    --disable-agent \
+    --no-metrics \
+    --allow-volatile-wal \
+    --service-account-issuer https://kubernetes.default.svc.cluster.local \
+    >"$WORK/rk2.log" 2>&1 &
+  RK_PID=$!
+  wait_api "$RK2_KUBECONFIG" "RustKube re-cutover ($mode)" "$WORK/rk2.log" "$RK_PID"
+  kctl_rk2() { "$K3S_BIN" kubectl --kubeconfig "$RK2_KUBECONFIG" "$@"; }
+  check_eq "rk-csi-pv.rk2.driver" "$(kctl_rk2 get pv rk-csi-pv -o jsonpath='{.spec.csi.driver}')" "local.csi.rustkube.io"
+  check_eq "rk-csi-pv.rk2.handle" "$(kctl_rk2 get pv rk-csi-pv -o jsonpath='{.spec.csi.volumeHandle}')" "rk-csi-pv"
+  check_eq "rk-csi-pv.rk2.path" \
+    "$(kctl_rk2 get pv rk-csi-pv -o jsonpath='{.spec.csi.volumeAttributes.local\.csi\.rustkube\.io/path}')" "$CSI_VOL"
+  check_eq "rk-csi-pv.rk2.local" "$(kctl_rk2 get pv rk-csi-pv -o jsonpath='{.spec.local.path}')" ""
+  check_eq "rk-csi-pv.rk2.marker" \
+    "$(kctl_rk2 get pv rk-csi-pv -o jsonpath='{.metadata.annotations.rustkube\.io/exported-local-pv}')" ""
+  check_eq "rk-csi-pv.rk2.uid" "$(kctl_rk2 get pv rk-csi-pv -o jsonpath='{.metadata.uid}')" "$CSI_PV_UID"
+  check_eq "rk-csi-pv.rk2.claimRef.uid" "$(kctl_rk2 get pv rk-csi-pv -o jsonpath='{.spec.claimRef.uid}')" "$CSI_PVC_UID"
+  check_eq "rk-csi-pvc.rk2.uid" "$(kctl_rk2 get pvc rk-csi-pvc -o jsonpath='{.metadata.uid}')" "$CSI_PVC_UID"
+  check_eq "rk-csi-pv.rk2.reclaim" "$(kctl_rk2 get pv rk-csi-pv -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')" "Retain"
+  check_eq "rk-csi-vol.payload" "$(cat "$CSI_VOL/payload")" "f036-payload-$mode"
+  echo "PASS [$mode]: F-036 re-cutover restored rk-csi-pv (uid, claimRef, data intact); tampered marker refused"
 }
 
 if [[ "$K3S_SECRETS_MODE" == "all" ]]; then
