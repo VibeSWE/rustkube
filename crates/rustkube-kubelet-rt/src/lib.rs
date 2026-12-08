@@ -717,8 +717,19 @@ pub struct RtRuntimeConfig {
     /// from. Kubelet-authorized `hostPath` volumes are never staged on the
     /// host; [`prepare_mounts`] passes their pinned `O_PATH` source fds to
     /// `rustkube-rt` over `SCM_RIGHTS` (`source_fd: true`). Non-`hostPath`
-    /// mounts outside `volume_root` are refused fail-closed.
+    /// mounts outside `volume_root` (and outside [`Self::csi_publish_root`])
+    /// are refused fail-closed.
     pub volume_root: Option<PathBuf>,
+    /// The kubelet's own CSI publish root (`<root_dir>/csi/pods`): external
+    /// CSI `NodePublishVolume` targets
+    /// (`<root_dir>/csi/pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount`) live
+    /// here, OUTSIDE `rustkube-rt`'s `--volume-root`. [`prepare_mounts_confined`]
+    /// passes such a mount's pinned `O_PATH` source fd over `SCM_RIGHTS`
+    /// (`source_fd: true`, `host_path: false`, `devices: false`) after proving
+    /// the pinned handle is the inode reached strictly beneath this root
+    /// (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`); `rustkube-rt` never opens it
+    /// by pathname. `None` keeps such mounts refused.
+    pub csi_publish_root: Option<PathBuf>,
 }
 
 impl Default for RtRuntimeConfig {
@@ -734,6 +745,7 @@ impl Default for RtRuntimeConfig {
             pod_cgroup_root: None,
             supported_runtime_handlers: std::collections::BTreeSet::new(),
             volume_root: None,
+            csi_publish_root: None,
         }
     }
 }
@@ -1034,6 +1046,14 @@ pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
 /// plus, for kubelet-authorized `hostPath` volumes (`m.is_host_path == true`),
 /// the pinned source fd to pass over `SCM_RIGHTS` (`source_fd: true`).
 fn mount_spec_with_fd(m: &Mount) -> Result<(MountSpec, Option<OwnedFd>)> {
+    mount_spec_with_fd_as(m, m.is_host_path)
+}
+
+/// [`mount_spec_with_fd`] with an explicit passed-fd decision: `pass_fd`
+/// is `m.is_host_path` for every mount except a CSI publish target outside
+/// `volume_root` ([`prepare_mounts_confined`]), which is passed by fd too
+/// but keeps `host_path: false` (never `devices`).
+fn mount_spec_with_fd_as(m: &Mount, pass_fd: bool) -> Result<(MountSpec, Option<OwnedFd>)> {
     let verified = m.open_source()?;
     let source_root = m.host_path.to_str().ok_or_else(|| {
         err(
@@ -1042,7 +1062,7 @@ fn mount_spec_with_fd(m: &Mount) -> Result<(MountSpec, Option<OwnedFd>)> {
             &m.host_path.to_string_lossy(),
         )
     })?;
-    if m.is_host_path {
+    if pass_fd {
         let st = rustix::fs::fstat(&verified).map_err(|e| {
             err(
                 ErrorKind::Volume,
@@ -1066,7 +1086,7 @@ fn mount_spec_with_fd(m: &Mount) -> Result<(MountSpec, Option<OwnedFd>)> {
                 read_only: m.read_only,
                 subpath_symlinks_beneath: false,
                 root_identity: Some((st.st_dev, st.st_ino)),
-                host_path: true,
+                host_path: m.is_host_path,
                 propagation: m.propagation,
                 devices: false,
                 source_fd: true,
@@ -1157,6 +1177,69 @@ pub fn check_mount_propagation(m: &Mount, privileged: bool, user_namespaced: boo
         })
 }
 
+/// Prepares the bind mounts of a container for `rustkube-rt` without a CSI
+/// publish root: [`prepare_mounts_confined`] with `csi_publish_root: None`.
+///
+/// # Errors
+/// As [`prepare_mounts_confined`].
+pub fn prepare_mounts(
+    volume_root: Option<&Path>,
+    mounts: &[Mount],
+) -> Result<(Vec<MountSpec>, Vec<OwnedFd>)> {
+    prepare_mounts_confined(volume_root, None, mounts)
+}
+
+/// `Some(rel)` when `path` lies strictly below `root` through plain
+/// (`Normal`) components only: no `..`, no `.`, never `root` itself.
+fn strictly_below<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    use std::path::Component;
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts = rel.components();
+    (parts
+        .next()
+        .is_some_and(|c| matches!(c, Component::Normal(_)))
+        && parts.all(|c| matches!(c, Component::Normal(_))))
+    .then_some(rel)
+}
+
+/// Proves that the pinned volume handle of CSI publish mount `m` is the
+/// inode reached from `csi_root` by `rel` strictly beneath it
+/// (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`): a symlink anywhere on the way,
+/// or a handle pinned elsewhere, is refused.
+fn verify_csi_publish_handle(m: &Mount, csi_root: &Path, rel: &Path) -> Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let refuse = |why: &str| {
+        err(
+            ErrorKind::Volume,
+            "CSI publish mount escapes the CSI publish root",
+            &format!(
+                "mount at {:?} ({}): {why}",
+                m.container_path,
+                m.host_path.display()
+            ),
+        )
+    };
+    let root = m
+        .root
+        .as_ref()
+        .ok_or_else(|| refuse("volume handle is not pinned"))?;
+    let rel = rel.to_str().ok_or_else(|| refuse("path is not UTF-8"))?;
+    let base = rustix::fs::open(
+        csi_root,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| refuse(&format!("open CSI publish root: {e}")))?;
+    let reached = rk_mount::resolve_subpath_beneath_strict(&base, rel)
+        .map_err(|e| refuse(&format!("resolve beneath CSI publish root: {e}")))?;
+    let pinned = rustix::fs::fstat(root).map_err(|e| refuse(&format!("fstat handle: {e}")))?;
+    let st = reached.stat();
+    if (st.st_dev, st.st_ino) != (pinned.st_dev, pinned.st_ino) {
+        return Err(refuse("pinned volume handle is not the publish target"));
+    }
+    Ok(())
+}
+
 /// Prepares the bind mounts of a container for `rustkube-rt` (upstream runc
 /// fd-passing model; ZERO host mount-table mutations, ZERO kubelet-side
 /// teardown):
@@ -1166,43 +1249,54 @@ pub fn check_mount_propagation(m: &Mount, privileged: bool, user_namespaced: boo
 ///   regardless of `mountPropagation`) has its pinned source fd opened via
 ///   [`Mount::open_source`] and returned in the `Vec<OwnedFd>` to send over
 ///   `SCM_RIGHTS` with `CreateContainer` (`MountSpec::source_fd = true`);
-/// * every non-`hostPath` volume must lie strictly below `volume_root` (when
-///   configured) and is forwarded with `source_fd: false` so `rustkube-rt`
-///   opens it strictly beneath its pinned `--volume-root` fd.
+/// * every non-`hostPath` volume strictly below `volume_root` is forwarded
+///   with `source_fd: false` so `rustkube-rt` opens it strictly beneath its
+///   pinned `--volume-root` fd;
+/// * a non-`hostPath` volume strictly below `csi_publish_root` (an external
+///   CSI `NodePublishVolume` target, [`RtRuntimeConfig::csi_publish_root`])
+///   is passed by its pinned fd (`source_fd: true`, `host_path: false`,
+///   `devices: false`) once the pinned handle is proven to be the inode
+///   reached beneath that root without symlinks;
+/// * every other non-`hostPath` volume (when `volume_root` is configured)
+///   is refused.
 ///
 /// # Errors
 /// [`ErrorKind::Volume`] / [`ErrorKind::Config`] / [`ErrorKind::Invalid`] when
-/// a non-`hostPath` mount escapes `volume_root`, a volume root is unpinned or
+/// a non-`hostPath` mount escapes both roots, a volume root is unpinned or
 /// a symlink, a `subPath` escapes, or the passed fd count exceeds
 /// [`rustkube_rt::api::MAX_API_FDS`].
-pub fn prepare_mounts(
+pub fn prepare_mounts_confined(
     volume_root: Option<&Path>,
+    csi_publish_root: Option<&Path>,
     mounts: &[Mount],
 ) -> Result<(Vec<MountSpec>, Vec<OwnedFd>)> {
     let mut specs = Vec::with_capacity(mounts.len());
     let mut fds = Vec::new();
     for m in mounts {
+        let mut pass_fd = m.is_host_path;
         if !m.is_host_path {
             if let Some(vroot) = volume_root {
-                let inside = m
-                    .host_path
-                    .strip_prefix(vroot)
-                    .is_ok_and(|rel| !rel.as_os_str().is_empty());
-                if !inside {
-                    return Err(err(
-                        ErrorKind::Volume,
-                        "mount outside volume root",
-                        &format!(
-                            "non-hostPath mount at {:?} ({}) lies outside runtime volume root {}",
-                            m.container_path,
-                            m.host_path.display(),
-                            vroot.display()
-                        ),
-                    ));
+                if strictly_below(&m.host_path, vroot).is_none() {
+                    let csi_rel = csi_publish_root
+                        .and_then(|c| strictly_below(&m.host_path, c).map(|rel| (c, rel)));
+                    let Some((csi_root, rel)) = csi_rel else {
+                        return Err(err(
+                            ErrorKind::Volume,
+                            "mount outside volume root",
+                            &format!(
+                                "non-hostPath mount at {:?} ({}) lies outside runtime volume root {}",
+                                m.container_path,
+                                m.host_path.display(),
+                                vroot.display()
+                            ),
+                        ));
+                    };
+                    verify_csi_publish_handle(m, csi_root, rel)?;
+                    pass_fd = true;
                 }
             }
         }
-        let (spec, fd) = mount_spec_with_fd(m)?;
+        let (spec, fd) = mount_spec_with_fd_as(m, pass_fd)?;
         if let Some(fd) = fd {
             fds.push(fd);
         }
@@ -2559,7 +2653,11 @@ impl Inner {
             Some(pod) => self.check_sandbox_mount_policy(pod, privileged, mounts)?,
             None => false,
         };
-        let (mut mount_specs, mount_fds) = prepare_mounts(self.cfg.volume_root.as_deref(), mounts)?;
+        let (mut mount_specs, mount_fds) = prepare_mounts_confined(
+            self.cfg.volume_root.as_deref(),
+            self.cfg.csi_publish_root.as_deref(),
+            mounts,
+        )?;
         if pod.is_some() {
             grant_host_devices(&mut mount_specs, mounts, privileged, user_namespaced)?;
         }
@@ -4174,6 +4272,98 @@ mod tests {
             mountinfo_before,
             "prepare_mounts must never mutate host mountinfo"
         );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Regression (P0 #7 fix-forward, `test-seaweedfs-csi`): an external CSI
+    /// `NodePublishVolume` target under the kubelet's CSI publish root
+    /// (`<root>/csi/pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount`, OUTSIDE
+    /// `--volume-root`) is passed by its pinned fd (`source_fd: true`,
+    /// `host_path: false`, never `devices`), while a lexical (`..`) escape
+    /// from either root, a symlink on the way, or a handle pinned elsewhere
+    /// is refused.
+    #[test]
+    fn csi_publish_target_outside_volume_root_is_passed_by_fd() {
+        use std::os::unix::fs::MetadataExt as _;
+        let base =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-csi-pub-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let vroot = base.join("kubelet").join("pods");
+        let csi = base.join("kubelet").join("csi").join("pods");
+        let pv_dir = csi
+            .join("0a1b2c3d-0000-4000-8000-000000000042")
+            .join("volumes")
+            .join("kubernetes.io~csi")
+            .join("pv-swfs");
+        let target = pv_dir.join("mount");
+        let host = base.join("host-root");
+        for d in [&vroot, &target, &host] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let meta = std::fs::metadata(&target).expect("stat target");
+        let mount = |p: &Path, pinned: &Path| Mount {
+            host_path: p.to_path_buf(),
+            root: Some(pin_dir(pinned)),
+            sub_path: String::new(),
+            container_path: "/data".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: false,
+            create_missing_sub_path: false,
+            is_host_path: false,
+            propagation: Default::default(),
+        };
+        let roots = (Some(vroot.as_path()), Some(csi.as_path()));
+
+        // Accepted: passed by fd, never path-based, never `devices`.
+        let m = mount(&target, &target);
+        let (mut specs, fds) =
+            prepare_mounts_confined(roots.0, roots.1, std::slice::from_ref(&m)).expect("csi");
+        assert_eq!(fds.len(), 1, "CSI publish target passes its pinned fd");
+        grant_host_devices(&mut specs, std::slice::from_ref(&m), true, false).expect("devices");
+        let [spec] = specs.as_slice() else {
+            panic!("one mount: {specs:?}");
+        };
+        assert_eq!(Path::new(&spec.source_root), target);
+        assert!(
+            spec.source_fd && !spec.host_path && !spec.devices,
+            "{spec:?}"
+        );
+        assert!(spec.sub_path.is_empty());
+        assert_eq!(spec.root_identity, Some((meta.dev(), meta.ino())));
+        rustkube_rt::launch::validate_passed_mount_fd(fds[0].as_fd(), spec.root_identity)
+            .expect("rt validates passed fd");
+        // Without the CSI publish root it stays refused (pre-fix behavior).
+        let e = prepare_mounts(roots.0, std::slice::from_ref(&m)).expect_err("no CSI root");
+        assert_eq!(e.kind(), ErrorKind::Volume);
+
+        // Refused: lexical escapes from either root, and the CSI root itself.
+        for escape in [
+            vroot.join("..").join("..").join("host-root"),
+            csi.join("..").join("..").join("..").join("host-root"),
+            pv_dir
+                .join("..")
+                .join("..")
+                .join("..")
+                .join("..")
+                .join("..")
+                .join("host-root"),
+            csi.clone(),
+        ] {
+            let e = prepare_mounts_confined(roots.0, roots.1, &[mount(&escape, &host)])
+                .expect_err("escape");
+            assert_eq!(e.kind(), ErrorKind::Volume, "{escape:?}");
+        }
+        // Refused: a symlink under the CSI root pointing at the host.
+        let link = pv_dir.join("evil");
+        std::os::unix::fs::symlink(&host, &link).expect("symlink");
+        let e = prepare_mounts_confined(roots.0, roots.1, &[mount(&link, &host)])
+            .expect_err("symlink escape");
+        assert_eq!(e.kind(), ErrorKind::Volume);
+        // Refused: the pinned handle is not the publish target.
+        let e = prepare_mounts_confined(roots.0, roots.1, &[mount(&target, &host)])
+            .expect_err("handle pinned elsewhere");
+        assert_eq!(e.kind(), ErrorKind::Volume);
         std::fs::remove_dir_all(&base).ok();
     }
 
