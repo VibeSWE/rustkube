@@ -364,7 +364,7 @@ def _cand_nodes_with(path: Tuple[str, ...], value: Any) -> Dict[str, Any]:
 def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optional[Tuple[str, str]]]]:
     """(name, fn(module) -> report, expected verdict, optional (item id, expected status))."""
     ident = RK_VERSION
-    pss_ok = 96 * MIB
+    pss_ok = 384 * MIB
     # per-node runtime PSS so that cluster runtime / pods lands exactly on the per-pod limit
     pods_total = 3 * 23
 
@@ -373,11 +373,11 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
 
     return [
         ("pass", lambda m: c(m, k3s_cluster(), rk_cluster()), "PASS", None),
-        ("pss_over_96", lambda m: c(m, k3s_cluster(), _cand_with(
+        ("pss_over_384", lambda m: c(m, k3s_cluster(), _cand_with(
             ("memory_process", "total_plumbing_excl_dns_pss_bytes"), pss_ok + 1)), "FAIL",
          ("bench_3node_pss_hard_gate", "FAIL")),
-        # 3 x (30 MiB control plane + 2 MiB runtime) == 96 MiB exactly, with consistent per-role PSS/RSS.
-        ("pss_exactly_96", lambda m: c(m, k3s_cluster(), merged(
+        # 3 x (126 MiB control plane + 2 MiB runtime) == 384 MiB exactly, with consistent per-role PSS/RSS.
+        ("pss_exactly_384", lambda m: c(m, k3s_cluster(), merged(
             [rk_node(n, cp_pss=pss_ok // 3 - 2 * MIB) for n in NODE_NAMES])), "PASS",
          ("bench_3node_pss_hard_gate", "PASS")),
         ("pss_single_node", lambda m: c(m, k3s_node("bench-node-a"), rk_node("bench-node-a")), "FAIL",
@@ -591,8 +591,8 @@ def r2_runtime_mirror_zeroed() -> List[Dict[str, Any]]:
 
 
 def r2_core_nodes(excl: Optional[Any] = None, idx: int = 2) -> List[Dict[str, Any]]:
-    """Astra R2 P1-3 repro: 34 MiB control plane + 2 MiB runtime per node = 108 MiB (FAIL)."""
-    nodes = [rk_node(n, cp_pss=34 * MIB) for n in NODE_NAMES]
+    """Astra R2 P1-3 repro: 130 MiB control plane + 2 MiB runtime per node = 396 MiB (FAIL)."""
+    nodes = [rk_node(n, cp_pss=130 * MIB) for n in NODE_NAMES]
     if excl is not None:
         set_path(nodes[idx], ("summary", "memory_process", "total_plumbing_excl_dns_pss_bytes"), excl)
     return nodes
@@ -2680,12 +2680,12 @@ class AstraR2BlockerTests(unittest.TestCase):
         self.assertTrue(any("runtime_daemon_pss_bytes disagrees with by_role.runtime_daemon" in e
                             for e in errs), errs)
 
-    def test_p1_3_zero_peer_core_pss_would_flip_108_to_72_mib(self) -> None:
+    def test_p1_3_zero_peer_core_pss_would_flip_396_to_264_mib(self) -> None:
         forged = r2_core_nodes(excl=0)
         pss = merged(copy.deepcopy(forged))["summary"]["memory_process"]["total_plumbing_excl_dns_pss_bytes"]
-        self.assertEqual(pss, 72 * MIB)  # what R2 accepted
+        self.assertEqual(pss, 264 * MIB)  # what R2 accepted
         honest = merged(r2_core_nodes())["summary"]["memory_process"]["total_plumbing_excl_dns_pss_bytes"]
-        self.assertEqual(honest, 108 * MIB)
+        self.assertEqual(honest, 396 * MIB)
         errs = cb.validate_node_reports(forged, 1)
         self.assertTrue(any("#2" in e and "== 0" in e for e in errs), errs)
         self.assertTrue(any("#2" in e and "inconsistent with its process roles" in e for e in errs), errs)
@@ -4156,7 +4156,7 @@ class AstraR7BlockerTests(unittest.TestCase):
 # (description, exact unique substring of compare_baseline.py, replacement)
 MUTATIONS: List[Tuple[str, str, str]] = [
     ("pss gate <= becomes <", "ok = mib <= PSS_3NODE_LIMIT_MIB", "ok = mib < PSS_3NODE_LIMIT_MIB"),
-    ("pss limit loosened", "PSS_3NODE_LIMIT_MIB = 96.0", "PSS_3NODE_LIMIT_MIB = 97.0"),
+    ("pss limit loosened", "PSS_3NODE_LIMIT_MIB = 384.0", "PSS_3NODE_LIMIT_MIB = 385.0"),
     # Astra R1 P1-1: distinct, corroborated node identities gate the 3-node PSS criterion.
     ("P1-1 identity gate dropped", "if iproblem is not None or distinct != EXPECTED_NODE_COUNT:", "if False:"),
     ("P1-1 distinct count unchecked", "if iproblem is not None or distinct != EXPECTED_NODE_COUNT:",

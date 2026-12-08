@@ -26,6 +26,10 @@ struct Inner {
 
 const _: () = assert!(core::mem::size_of::<ApiError>() <= 24);
 
+/// etcd's `rpctypes.ErrRequestTooLarge` text: the `413` message of a write whose object is
+/// over [`rk_store_api::MAX_OBJECT_BYTES`] ([`StoreError::EntityTooLarge`]).
+pub const ETCD_TOO_LARGE: &str = "etcdserver: request is too large";
+
 #[cold]
 #[inline(never)]
 fn boxed(status: Status) -> ApiError {
@@ -404,6 +408,9 @@ impl ApiError {
                 "Timeout",
                 "Timeout: request did not complete within the allowed duration",
             )),
+            // etcd `ErrRequestTooLarge` (object over the 1.5 MiB storage limit): a
+            // deterministic client error, never a retryable `503`.
+            StoreError::EntityTooLarge => boxed(Status::request_entity_too_large(ETCD_TOO_LARGE)),
         }
     }
 }
@@ -438,3 +445,22 @@ impl std::error::Error for ApiError {}
 
 /// Pipeline result alias.
 pub type ApiResult<T> = Result<T, ApiError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_entity_too_large_is_413_never_503() {
+        let e = ApiError::store(gr("", "secrets"), "big", &StoreError::EntityTooLarge);
+        assert_eq!(e.code(), 413);
+        let s = e.status();
+        assert_eq!(s.code, 413);
+        assert_eq!(s.reason, "RequestEntityTooLarge");
+        assert_eq!(s.status, "Failure");
+        assert!(s.message.contains(ETCD_TOO_LARGE), "{}", s.message);
+        // The retryable store error stays a 503.
+        let t = ApiError::store(gr("", "secrets"), "big", &StoreError::Transient("x"));
+        assert_eq!(t.code(), 503);
+    }
+}

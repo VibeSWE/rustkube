@@ -86,7 +86,9 @@ use crate::endpointslice::{DEFAULT_MAX_ENDPOINTS_PER_SLICE, EndpointSliceControl
 use crate::endpointslice_mirroring::{
     EndpointSliceMirroringController, EndpointSliceMirroringInformers,
 };
-use crate::gc::{GarbageCollector, GcKey, GcState, watch_kind};
+use crate::gc::{
+    GarbageCollector, GcKey, GcState, default_ignored_resources, is_ignored_resource, watch_kind,
+};
 use crate::gc_monitor;
 use crate::namespace::{DEFAULT_CONTENT_REQUEUE, NamespaceController};
 use crate::podautoscaler::metrics::{MetricsFetch, RestMetricsClient};
@@ -384,6 +386,16 @@ pub struct ControllerManagerConfig {
     pub controller_requests: Vec<(ControllerName, RequestContext)>,
     /// Resource registry (namespace deleter + GC).
     pub registry: ResourceRegistry,
+    /// `(group, resource)` pairs ignored by the garbage collector (upstream
+    /// `GarbageCollectorController.GCIgnoredResources`, defaulting to
+    /// [`crate::gc::DEFAULT_IGNORED_RESOURCES`]: `("", "events")` and
+    /// `("events.k8s.io", "events")` per
+    /// `cmd/kube-controller-manager/app/options/options.go:241-246` and
+    /// `pkg/controller/garbagecollector/graph_builder.go:411-421`).
+    ///
+    /// Only the garbage collector excludes these resources; the Namespace
+    /// controller and other registry consumers are unaffected.
+    pub gc_ignored_resources: Vec<(String, String)>,
     /// Upper bound on draining a controller once its leadership term is lost
     /// (lease loss or shutdown); work still running afterwards is aborted.
     pub lease_shutdown_grace: Duration,
@@ -425,6 +437,7 @@ impl Default for ControllerManagerConfig {
                 .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
             controller_requests: Vec::new(),
             registry: ResourceRegistry::builtin(),
+            gc_ignored_resources: default_ignored_resources(),
             lease_shutdown_grace: DEFAULT_LEASE_SHUTDOWN_GRACE,
             max_wait_for_unmount: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
             ambiguous_create_fence: DEFAULT_AMBIGUOUS_CREATE_FENCE,
@@ -1042,13 +1055,18 @@ fn gc_watch<T, C, S>(
     ctrl: &Controller<GcKey, GarbageCollector<C, S>>,
     inf: &SharedIndexInformer<Kube<T>>,
     typed: &mut Vec<GroupVersionResource>,
+    ignored: &[(String, String)],
 ) where
     T: ApiKind,
     C: RkClient + Clone + 'static,
     S: rk_controller_runtime::WriteSink + Clone + 'static,
 {
+    let gvr = Kube::<T>::gvr();
+    if is_ignored_resource(&gvr, ignored) {
+        return;
+    }
     watch_kind(ctrl, inf);
-    typed.push(Kube::<T>::gvr());
+    typed.push(gvr);
 }
 
 /// Garbage-collector wiring produced by [`ControllerManager::build_controllers`].
@@ -1173,16 +1191,17 @@ where
                     let state = gc.state();
                     let ctrl = gc.into_controller(config)?;
                     let mut typed = Vec::new();
-                    gc_watch(&ctrl, &inf.pods, &mut typed);
-                    gc_watch(&ctrl, &inf.rss, &mut typed);
-                    gc_watch(&ctrl, &inf.deps, &mut typed);
-                    gc_watch(&ctrl, &inf.svcs, &mut typed);
-                    gc_watch(&ctrl, &inf.nodes, &mut typed);
-                    gc_watch(&ctrl, &inf.slices, &mut typed);
-                    gc_watch(&ctrl, &inf.nss, &mut typed);
-                    gc_watch(&ctrl, &inf.sas, &mut typed);
-                    gc_watch(&ctrl, &inf.cms, &mut typed);
-                    gc_watch(&ctrl, &inf.secrets, &mut typed);
+                    let ignored = &cfg.gc_ignored_resources;
+                    gc_watch(&ctrl, &inf.pods, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.rss, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.deps, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.svcs, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.nodes, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.slices, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.nss, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.sas, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.cms, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.secrets, &mut typed, ignored);
                     let reseed = state.clone();
                     let mut e = entry_arc(name, ctrl);
                     e.post_activate = Some(Arc::new(move || {
@@ -1273,24 +1292,27 @@ where
         )));
         let mut gc_gate = None;
         let gc_monitors = gc_wiring.as_ref().map(|w| {
+            let filter = gc_monitor::MonitorFilter::new(
+                w.typed.clone(),
+                self.config.gc_ignored_resources.clone(),
+            );
             // Raise the gate for every monitored kind BEFORE any controller
             // runs — and, through a synchronous registry hook, inside every
             // later `register()` / `refresh()` — so the collector is gated
             // until the whole graph (including any replacement CRD monitor) is
             // populated.
             let (guard, tracker) =
-                gc_monitor::install_gate_with_tracker(&self.config.registry, &w.state, &w.typed);
+                gc_monitor::install_gate_with_tracker(&self.config.registry, &w.state, &filter);
             gc_gate = Some(guard);
             let client = self.client.clone();
             let request = self.config.request_for(ControllerName::GarbageCollector);
             let registry = self.config.registry.clone();
             let state = w.state.clone();
-            let typed = w.typed.clone();
             let shutdown = global.signal();
             let alive_guard = ManagerAliveGuard(Arc::clone(&alive));
             tokio::spawn(async move {
                 let _guard = alive_guard;
-                gc_monitor::supervise(client, request, registry, state, typed, tracker, shutdown)
+                gc_monitor::supervise(client, request, registry, state, filter, tracker, shutdown)
                     .await;
             })
         });

@@ -224,9 +224,13 @@ fn concurrent_saves_without_force_never_clobber_each_other() {
                 let (dest, barrier, snap) = (dest.clone(), Arc::clone(&barrier), snap.clone());
                 thread::spawn(move || {
                     barrier.wait();
+                    let cap = rk_raft_store::StoreCapture {
+                        snapshot: snap,
+                        compacted_rev: Revision(0),
+                        ttls: None,
+                    };
                     save_mvcc_snapshot(
-                        &snap,
-                        Revision(0),
+                        &cap,
                         &dest,
                         &SaveOptions {
                             created_unix_secs: Some(1000 + i),
@@ -673,7 +677,8 @@ fn ttl_is_unsupported_only_once_integrity_verified() {
     let mut buf = Vec::new();
     let mut w =
         SnapshotWriter::begin(&mut buf, &header_for(&es, head, Inventory::default())).unwrap();
-    w.push(&es[0], Some(30)).unwrap();
+    // Zero TTL (flag=1, ttl=0) is unsupported; must still report Corrupt first if damaged.
+    w.push(&es[0], Some(0)).unwrap();
     w.push(&es[1], None).unwrap();
     w.push(&es[2], None).unwrap();
     w.finish().unwrap();

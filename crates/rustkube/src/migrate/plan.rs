@@ -106,6 +106,22 @@ pub struct Item {
     pub key: String,
     /// Why.
     pub reason: String,
+    /// When `true`, `--skip-rejects` cannot override this reject.
+    pub mandatory: bool,
+}
+
+/// One `ClusterTrustBundle` converted from `certificates.k8s.io/v1beta1` to
+/// `certificates.k8s.io/v1` during import planning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvertedClusterTrustBundle {
+    /// The source key (`/registry/clustertrustbundles/<name>`).
+    pub key: String,
+    /// `metadata.name`.
+    pub name: String,
+    /// `spec.signerName` (empty when the bundle is not tied to a signer).
+    pub signer_name: String,
+    /// Source storage version (`certificates.k8s.io/v1beta1`).
+    pub from_version: String,
 }
 
 /// What the planner did, per category.
@@ -127,6 +143,9 @@ pub struct Report {
     pub passthrough: u64,
     /// JSON values transcoded to the storage protobuf.
     pub transcoded: u64,
+    /// `ClusterTrustBundle`s converted from `certificates.k8s.io/v1beta1` to
+    /// `certificates.k8s.io/v1`.
+    pub converted_cluster_trust_bundles: Vec<ConvertedClusterTrustBundle>,
     /// Not portable (with reasons).
     pub skipped: Vec<Item>,
     /// Not importable faithfully (with reasons).
@@ -242,6 +261,7 @@ struct Decoded {
     value: Vec<u8>,
     meta: ObjectMeta,
     transcoded: bool,
+    converted_ctb: Option<super::ctb::ConvertedBundle>,
 }
 
 fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
@@ -256,6 +276,7 @@ fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
                 value: raw.to_vec(),
                 meta,
                 transcoded: false,
+                converted_ctb: None,
             },
         ));
     }
@@ -296,6 +317,7 @@ fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
             value: out,
             meta,
             transcoded: true,
+            converted_ctb: None,
         },
     ))
 }
@@ -347,7 +369,15 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         },
         ResourceId::PriorityClasses => go!(PriorityClass),
         ResourceId::CertificateSigningRequests => go!(CertificateSigningRequest),
-        ResourceId::ClusterTrustBundles => go!(ClusterTrustBundle),
+        ResourceId::ClusterTrustBundles => match super::ctb::v1beta1_as_v1_storage(raw)? {
+            Some((v1, value, info)) => Ok(Decoded {
+                value,
+                meta: v1.metadata,
+                transcoded: true,
+                converted_ctb: Some(info),
+            }),
+            None => go!(ClusterTrustBundle),
+        },
         ResourceId::PodCertificateRequests => go!(PodCertificateRequest),
         ResourceId::Jobs => go!(Job),
         ResourceId::StorageClasses => go!(StorageClass),
@@ -429,10 +459,27 @@ struct Planner {
 }
 
 impl Planner {
+    fn skip(&mut self, key: &str, reason: impl Into<String>) {
+        self.report.skipped.push(Item {
+            key: key.to_owned(),
+            reason: reason.into(),
+            mandatory: false,
+        });
+    }
+
+    fn reject_mandatory(&mut self, key: &str, reason: impl Into<String>) {
+        self.report.rejects.push(Item {
+            key: key.to_owned(),
+            reason: reason.into(),
+            mandatory: true,
+        });
+    }
+
     fn reject(&mut self, key: &str, reason: impl Into<String>) {
         self.report.rejects.push(Item {
             key: key.to_owned(),
             reason: reason.into(),
+            mandatory: false,
         });
     }
 
@@ -490,6 +537,16 @@ impl Planner {
         check_meta(&d.meta, ns, name)?;
         if def.id == ResourceId::Services {
             self.reserve(&d.value, c, m)?;
+        }
+        if let Some(info) = d.converted_ctb {
+            self.report
+                .converted_cluster_trust_bundles
+                .push(ConvertedClusterTrustBundle {
+                    key: key.to_owned(),
+                    name: info.name,
+                    signer_name: info.signer_name,
+                    from_version: info.from_version,
+                });
         }
         self.note_value(d.transcoded);
         self.entries.push(entry(kv.key.clone(), d.value, c, m, v));
@@ -602,12 +659,10 @@ impl Planner {
             Some(Ok(())) => {}
             Some(Err(e)) => self.reject(key, e),
             None => match unserved_upstream(key) {
-                Some(seg) => self.report.skipped.push(Item {
-                    key: key.to_owned(),
-                    reason: format!(
-                        "built-in resource `{seg}` is not served by this RustKube build"
-                    ),
-                }),
+                Some(seg) => self.skip(
+                    key,
+                    format!("built-in resource `{seg}` is not served by this RustKube build"),
+                ),
                 None => self.reject(
                     key,
                     "no served resource or imported CustomResourceDefinition owns this key",
@@ -654,6 +709,15 @@ pub fn plan(src: &Source) -> Plan {
     kvs.sort_by(|a, b| a.key.cmp(&b.key));
     let mut rest = Vec::with_capacity(kvs.len());
     for kv in kvs {
+        // DRA storage-prefix gate runs FIRST in pass 1 — before UTF-8, markers,
+        // static_skip, lease/TTL, CRDs, and built-ins — so leased,
+        // invalid-UTF-8-suffix, or unserved DRA keys always fail closed
+        // (mandatory exit 6).
+        if super::dra::has_dra_storage_prefix(&kv.key) {
+            let key = String::from_utf8_lossy(&kv.key);
+            p.reject_mandatory(&key, super::dra::reject_reason(&key));
+            continue;
+        }
         let Ok(key) = core::str::from_utf8(&kv.key) else {
             p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8");
             continue;
@@ -661,15 +725,9 @@ pub fn plan(src: &Source) -> Plan {
         if SERVER_MARKER_KEYS.contains(&kv.key.as_slice()) {
             p.markers.insert(kv.key.clone(), kv.clone());
         } else if let Some(reason) = static_skip(key) {
-            p.report.skipped.push(Item {
-                key: key.to_owned(),
-                reason: reason.to_owned(),
-            });
+            p.skip(key, reason);
         } else if kv.lease != 0 {
-            p.report.skipped.push(Item {
-                key: key.to_owned(),
-                reason: "bound to an etcd lease (TTL); not migrated".to_owned(),
-            });
+            p.skip(key, "bound to an etcd lease (TTL); not migrated");
         } else if key.starts_with(rk_crd::CRD_PREFIX) {
             if let Err(e) = p.crd(kv, key) {
                 p.reject(key, e);
@@ -746,6 +804,9 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
     seed_markers(&mut p, head);
     p.entries.sort_by(|a, b| a.key.cmp(&b.key));
     p.entries.dedup_by(|a, b| a.key == b.key);
+    p.report
+        .converted_cluster_trust_bundles
+        .sort_by(|a, b| a.key.cmp(&b.key));
     p.report.skipped.sort_by(|a, b| a.key.cmp(&b.key));
     p.report.rejects.sort_by(|a, b| a.key.cmp(&b.key));
     let compacted = if src.compacted_rev == 0 {

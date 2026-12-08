@@ -406,6 +406,62 @@ pub fn generate_node_client_csr(node_name: &str) -> AuthResult<GeneratedCsr> {
     )
 }
 
+/// A DER `subjectAltName` extension (non-critical) carrying `dns_names` as
+/// `dNSName` and `ip_addresses` as `iPAddress` (4 or 16 octets), e.g. for
+/// [`generate_csr_with_extensions`].
+#[must_use]
+pub fn subject_alt_name_extension(dns_names: &[String], ip_addresses: &[IpAddr]) -> Vec<u8> {
+    let mut names = Vec::new();
+    for dns in dns_names {
+        names.extend_from_slice(&der::encode_tlv(der::TAG_CTX_IMPLICIT_2, dns.as_bytes()));
+    }
+    for ip in ip_addresses {
+        let octets = match ip {
+            IpAddr::V4(v4) => v4.octets().to_vec(),
+            IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        names.extend_from_slice(&der::encode_tlv(der::TAG_CTX_IMPLICIT_7, &octets));
+    }
+    der::encode_extension(OID_SUBJECT_ALT_NAME, false, &der::encode_sequence(&names))
+}
+
+/// Generates an ECDSA P-256 key and a kubelet **serving** PKCS#10 request
+/// for `node_name` (`CN=system:node:<node_name>`, `O=system:nodes`) with the
+/// `dns_names` / `ip_addresses` SANs (upstream kubelet
+/// `serverTLSBootstrap`); it passes [`validate_kubelet_serving_csr`] for the
+/// `server auth` + `digital signature` usages.
+///
+/// # Errors
+/// An empty node name, no SAN at all, a DNS SAN that is empty or not
+/// printable ASCII, or a [`generate_csr`] failure.
+pub fn generate_node_serving_csr(
+    node_name: &str,
+    dns_names: &[String],
+    ip_addresses: &[IpAddr],
+) -> AuthResult<GeneratedCsr> {
+    if node_name.is_empty() {
+        return Err(AuthError::invalid_argument("node name must be non-empty"));
+    }
+    if dns_names.is_empty() && ip_addresses.is_empty() {
+        return Err(AuthError::invalid_argument(
+            "a kubelet serving request needs at least one DNS or IP SAN",
+        ));
+    }
+    if dns_names
+        .iter()
+        .any(|d| d.is_empty() || !d.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return Err(AuthError::invalid_argument(
+            "DNS SANs must be non-empty printable ASCII",
+        ));
+    }
+    generate_csr_with_extensions(
+        &format!("{NODE_CN_PREFIX}{node_name}"),
+        &[NODES_GROUP.to_owned()],
+        &[subject_alt_name_extension(dns_names, ip_addresses)],
+    )
+}
+
 /// Parses a PEM request (exactly one `CERTIFICATE REQUEST` block) and
 /// verifies its signature.
 ///
@@ -1022,18 +1078,102 @@ fn check_usages(requested: &[String], allowed: &[&str], required: &[&str]) -> Re
     Ok(())
 }
 
+/// `ip` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) unmapped to
+/// `a.b.c.d`, so one address has exactly one form in every comparison.
+#[must_use]
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+/// `true` when `name` is a valid DNS name of exact labels: 1–253 bytes,
+/// labels of 1–63 ASCII letters / digits / `-`, never starting or ending
+/// with `-` — so never a wildcard (`*`) or any other pattern.
+#[must_use]
+pub fn is_exact_dns_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::ca::{CaBootstrapConfig, ClusterCa, LeafCertSpec};
+
     use crate::clock::SystemClock;
+
+    #[test]
+    fn canonical_ips_and_exact_dns_names() {
+        let v4: IpAddr = "10.0.0.7".parse().unwrap();
+        assert_eq!(canonical_ip("::ffff:10.0.0.7".parse().unwrap()), v4);
+        assert_eq!(canonical_ip(v4), v4);
+        let v6: IpAddr = "fd00::7".parse().unwrap();
+        assert_eq!(canonical_ip(v6), v6);
+        assert!(canonical_ip("::ffff:0.0.0.0".parse().unwrap()).is_unspecified());
+        for good in ["node-a", "node-a.example.com", "a", "x1-2"] {
+            assert!(is_exact_dns_name(good), "{good}");
+        }
+        for bad in [
+            "",
+            "*",
+            "*.example.com",
+            "a..b",
+            "-a",
+            "a-",
+            "a_b",
+            "a b",
+            "é",
+        ] {
+            assert!(!is_exact_dns_name(bad), "{bad:?}");
+        }
+        assert!(!is_exact_dns_name(&"a".repeat(64)));
+    }
 
     fn client_usages() -> Vec<String> {
         vec![
             usages::DIGITAL_SIGNATURE.to_owned(),
             usages::CLIENT_AUTH.to_owned(),
         ]
+    }
+
+    #[test]
+    fn generated_serving_csr_carries_exact_sans_and_validates_as_kubelet_serving() {
+        let ips = [
+            IpAddr::from([10, 0, 0, 7]),
+            "fd00::7".parse::<IpAddr>().unwrap(),
+        ];
+        let g = generate_node_serving_csr("node-a", &["node-a".to_owned()], &ips).unwrap();
+        let p = parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        assert_eq!(p.subject_cn.as_deref(), Some("system:node:node-a"));
+        assert_eq!(p.subject_orgs, vec!["system:nodes".to_owned()]);
+        assert_eq!(p.dns_names, vec!["node-a".to_owned()]);
+        assert_eq!(p.ip_addresses, ips.to_vec());
+        assert!(!p.has_other_sans && !p.requests_ca);
+        assert_eq!(p.public_key, g.public_key);
+        let serving = vec![
+            usages::DIGITAL_SIGNATURE.to_owned(),
+            usages::SERVER_AUTH.to_owned(),
+        ];
+        assert_eq!(validate_kubelet_serving_csr(&p, &serving), Ok("node-a"));
+        // A serving request is never a client request (it carries SANs).
+        assert!(validate_kubelet_client_csr(&p, &client_usages()).is_err());
+        // No SAN / empty or non-ASCII DNS names / no node name are refused.
+        assert!(generate_node_serving_csr("node-a", &[], &[]).is_err());
+        assert!(generate_node_serving_csr("node-a", &[String::new()], &ips).is_err());
+        assert!(generate_node_serving_csr("node-a", &["nöde".to_owned()], &[]).is_err());
+        assert!(generate_node_serving_csr("", &[], &ips).is_err());
     }
 
     #[test]

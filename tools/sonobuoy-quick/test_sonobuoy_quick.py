@@ -2933,6 +2933,8 @@ class NodeLocalCluster:
         self.cg_parent = pathlib.Path("/sys/fs/cgroup") / self.rt_dir.name
         self.ip_fwd = pathlib.Path("/proc/sys/net/ipv4/ip_forward")
         self.prev_ip_fwd: str | None = None
+        self.route_localnet = pathlib.Path("/proc/sys/net/ipv4/conf/all/route_localnet")
+        self.prev_route_localnet: str | None = None
         self.teardown: dict[str, Any] = {}
         self.kubeconfig = run_dir / "data" / "admin.kubeconfig"
 
@@ -2947,8 +2949,23 @@ class NodeLocalCluster:
         if prev != "1":
             self.prev_ip_fwd = prev
             self.ip_fwd.write_text("1\n", encoding="utf-8")
-        cni_bin = cd.ensure_cni_plugins(self.run_dir, pathlib.Path(self.args.cni_bin_dir) if self.args.cni_bin_dir else None)
-        cni_conf, _ = cd.write_cni_config(self.run_dir, bridge=DEFAULT_CNI_BRIDGE)
+        conformance_cni = getattr(self.args, "cni_profile", "conformance") == "conformance"
+        if conformance_cni:
+            prev_rl = self.route_localnet.read_text(encoding="utf-8").strip()
+            if prev_rl != "1":
+                self.prev_route_localnet = prev_rl
+                self.route_localnet.write_text("1\n", encoding="utf-8")
+        cni_bin = cd.ensure_cni_plugins(
+            self.run_dir,
+            pathlib.Path(self.args.cni_bin_dir) if self.args.cni_bin_dir else None,
+            require_portmap=conformance_cni,
+        )
+        cni_conf, _ = cd.write_cni_config(
+            self.run_dir,
+            bridge=DEFAULT_CNI_BRIDGE,
+            ip_masq=conformance_cni,
+            portmap=conformance_cni,
+        )
         run = {
             "data_dir": self.run_dir / "data",
             "api_port": cd.pick_free_port(),
@@ -3042,6 +3059,12 @@ class NodeLocalCluster:
                 td["ip_forward_restored"] = self.prev_ip_fwd
             except OSError as exc:
                 td["ip_forward_error"] = str(exc)
+        if self.prev_route_localnet is not None:
+            try:
+                self.route_localnet.write_text(f"{self.prev_route_localnet}\n", encoding="utf-8")
+                td["route_localnet_restored"] = self.prev_route_localnet
+            except OSError as exc:
+                td["route_localnet_error"] = str(exc)
         if self.cg_parent.is_dir():
             for root, dirs, _ in os.walk(self.cg_parent, topdown=False):
                 for d in dirs:
@@ -3979,7 +4002,7 @@ def judge_node_teardown(nt: dict[str, Any]) -> list[str]:
             f"nftables cleanup not verified (removed_by_server={nt.get('nft_table_removed_by_server')!r} "
             f"error={nt.get('nft_error') or nt.get('nft_inspection_error')!r})"
         )
-    for key in ("ip_forward_error", "cgroup_error", "stop_error"):
+    for key in ("ip_forward_error", "route_localnet_error", "cgroup_error", "stop_error"):
         if nt.get(key):
             failures.append(f"node-local teardown {key}: {nt[key]}")
     rt = nt.get("runtime_dir_teardown")
@@ -4063,6 +4086,8 @@ def remote_node_argv(args: argparse.Namespace, stage_var: str = "$d") -> str:
         argv += ["--work-dir", args.remote_work_dir]
     if args.cni_bin_dir:
         argv += ["--cni-bin-dir", args.cni_bin_dir]
+    if getattr(args, "cni_profile", "conformance") != "conformance":
+        argv += ["--cni-profile", args.cni_profile]
     if args.keep_workdir:
         argv.append("--keep-workdir")
     # The SSH channel's stdin is the remote run's lifeline: EOF (local
@@ -4371,6 +4396,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="keep the per-run work dir files for diagnosis (mounts are still torn down and verified); the run never counts for the gate",
     )
     p.add_argument("--cni-bin-dir", default="", help="pre-installed CNI plugins (--node-local)")
+    p.add_argument(
+        "--cni-profile",
+        choices=("conformance", "minimal"),
+        default="conformance",
+        help="CNI profile for --node-local: 'conformance' (ptp ipMasq=true + portmap snat + route_localnet=1) or 'minimal' (ptp ipMasq=false, no portmap)",
+    )
     p.add_argument("--coredns-image", default="", help="digest-pinned CoreDNS image (default: tools/coredns-stock pin)")
     p.add_argument("--cluster-dns", default="10.96.0.10", help="kube-dns ClusterIP (--node-local)")
     p.add_argument("--cluster-domain", default="cluster.local", help="cluster domain (--node-local)")

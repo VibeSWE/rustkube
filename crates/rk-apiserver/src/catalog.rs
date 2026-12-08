@@ -237,8 +237,8 @@ pub fn group_priority(group: &str) -> i32 {
         "discovery.k8s.io" => 16200,
         "flowcontrol.apiserver.k8s.io" => 16100,
         "resource.k8s.io" => 15900,
-        // Upstream `apiVersionPriorities`: below every CRD group (`1000`).
-        "storagemigration.k8s.io" => 800,
+        // Upstream `pkg/controlplane/apiserver/aggregator.go` (`apiVersionPriorities`).
+        "storagemigration.k8s.io" => 15800,
         _ => 1000,
     }
 }

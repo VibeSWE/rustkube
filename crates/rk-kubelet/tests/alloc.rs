@@ -211,11 +211,16 @@ async fn unchanged_status_sync_allocates_nothing_and_writes_nothing() {
         RequestContext::new(Identity::node("n1").unwrap()),
     );
 
-    assert_eq!(mgr.sync(&pod, &status).await.unwrap(), StatusWrite::Updated);
+    assert_eq!(
+        Box::pin(mgr.sync(&pod, &status)).await.unwrap(),
+        StatusWrite::Updated
+    );
     assert_eq!(mgr.writes(), 1);
 
+    // Box the (large) future before arming so the pin allocation is not counted.
+    let fut = Box::pin(mgr.sync(&pod, &status));
     arm();
-    let second = mgr.sync(&pod, &status).await.unwrap();
+    let second = fut.await.unwrap();
     let (calls, bytes) = disarm();
 
     assert_eq!(second, StatusWrite::Unchanged);

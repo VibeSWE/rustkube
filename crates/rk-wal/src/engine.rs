@@ -4,7 +4,12 @@
 //!
 //! **Commit (one batch):**
 //! 1. Plan without writing: split the batch at record boundaries into frames of at most
-//!    `min(1 MiB, segment_len - 4 KiB)` and count the segment activations the batch needs.
+//!    `min(1 MiB, segment_len - 4 KiB)` (one record above that travels alone in a frame of up
+//!    to `min(4 MiB, segment_len - 4 KiB)`) and count the segment activations the batch
+//!    needs. A frame over 1 MiB needs a [`crate::FORMAT_VERSION_LARGE`] segment: when the
+//!    active segment is a v2 one, it is sealed and a v3 segment activated first (the
+//!    rollback-safety rule of [`crate::frame`]); the next activation not caused by such a
+//!    frame writes a v2 header again.
 //! 2. Gate: each activation takes an *unused* slot, else the **oldest** chain segment, and only
 //!    when every record in it is `<= compacted_index`. If the ring cannot supply enough slots
 //!    the batch fails with [`WalErrorKind::RingFull`] **before any byte is written** and the
@@ -53,9 +58,9 @@ use std::collections::VecDeque;
 use crate::error::{Result, WalError, WalErrorKind, err, unsupported_format};
 use crate::frame::{
     BLOCK, BLOCK_U64, BatchBuf, FRAME_HEADER_LEN, FrameError, FrameHeader, HeaderState,
-    MAX_FRAME_BYTES, RecordRef, Records, SegmentHeader, classify_segment_header, decode_frame,
-    encode_frame, encode_segment_header, frame_len_for, frame_payload_cap, max_frame_len,
-    max_single_record_len, peek_frame_len, split_frame_payload,
+    LEGACY_MAX_FRAME_BYTES, RecordRef, Records, SegmentHeader, classify_segment_header,
+    decode_frame, encode_frame, encode_segment_header_versioned, frame_len_for, frame_payload_cap,
+    max_frame_len, max_single_record_len, needs_large_segment, peek_frame_len, split_frame_payload,
 };
 use crate::io::{AlignedBuf, BlockStore, Geometry};
 use crate::recovery::{
@@ -154,6 +159,9 @@ pub struct WalEngine<S: BlockStore> {
     /// `true` once a slot was activated by this writer (the newest chain segment accepts
     /// appends); `false` right after open (seal-on-open).
     active: bool,
+    /// The active segment carries a [`crate::FORMAT_VERSION_LARGE`] header (accepts frames
+    /// over [`LEGACY_MAX_FRAME_BYTES`]). Meaningful only while `active`.
+    active_large: bool,
     poisoned: bool,
     max_epoch: u64,
     next_seq: u64,
@@ -253,7 +261,9 @@ impl<S: BlockStore> WalEngine<S> {
         let geo = store.geometry().validate()?;
         let slots = usize::try_from(geo.slots)
             .map_err(|_e| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
-        let window = usize::try_from(geo.segment_len.min(MAX_FRAME_BYTES as u64))
+        // The initial read window stays at the packing cap; `read_frame` grows it only for a
+        // longer (large-segment) frame, so recovery memory is unchanged without such frames.
+        let window = usize::try_from(geo.segment_len.min(LEGACY_MAX_FRAME_BYTES as u64))
             .map_err(|_e| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
         // `window >= BLOCK` (geometry floor), so one buffer allocation replaces the old
         // `zeroed(BLOCK)` followed by `ensure(window)` (a second allocation + re-zero).
@@ -264,6 +274,7 @@ impl<S: BlockStore> WalEngine<S> {
             slots: vec![SlotState::Unused; slots],
             chain: VecDeque::with_capacity(slots),
             active: false,
+            active_large: false,
             poisoned: false,
             max_epoch: 0,
             next_seq: 1,
@@ -501,6 +512,13 @@ impl<S: BlockStore> WalEngine<S> {
             Some(_) => return Ok(Step::Stop(StopReason::Frame(FrameError::Truncated))),
             None => BLOCK,
         };
+        if need > self.buf.len() {
+            // A frame over the current window (only a large-segment frame, bounded by
+            // `MAX_FRAME_BYTES` in `peek_frame_len`): grow once. Growing reallocates, so the
+            // window no longer describes the buffer and is re-read below.
+            self.buf.ensure(need)?;
+            *win = Window::default();
+        }
         self.fill(win, slot, off, need)?;
         let bytes = win.view(self.buf.as_slice(), off, need);
         Ok(match decode_frame(bytes, at.expect()) {
@@ -817,6 +835,7 @@ impl<S: BlockStore> WalEngine<S> {
         } else {
             u64::MAX
         };
+        let mut large = self.active && self.active_large;
         let mut rest = payload;
         let mut needed = 0u32;
         let mut tail_used = None;
@@ -824,19 +843,27 @@ impl<S: BlockStore> WalEngine<S> {
             let (bytes, _) = split_frame_payload(rest, cap)
                 .ok_or_else(|| err(WalErrorKind::InvalidConfig, "malformed batch payload"))?;
             let flen = frame_len_for(bytes)
-                .map(|l| l as u64)
-                .filter(|&l| l <= max_frame)
+                .filter(|&l| l as u64 <= max_frame)
                 .ok_or_else(|| err(WalErrorKind::RecordTooLarge, "record exceeds the frame cap"))?;
-            let activate = off.checked_add(flen).is_none_or(|end| end > seg_len);
+            let activate = Self::must_activate(off, flen, large, seg_len);
             tail_used.get_or_insert(!activate);
             if activate {
                 needed = needed.saturating_add(1);
                 off = BLOCK_U64;
+                large = needs_large_segment(flen);
             }
-            off = off.saturating_add(flen);
+            off = off.saturating_add(flen as u64);
             rest = rest.get(bytes..).unwrap_or_default();
         }
         Ok((needed, tail_used.unwrap_or(false)))
+    }
+
+    /// `true` when a frame of `flen` bytes cannot append at `off` of the active segment
+    /// (`large`: it carries a v3 header): it does not fit, or it is over the pre-v3 frame cap
+    /// and the active segment is a v2 one (sealed so that no pre-v3 reader ever meets it).
+    fn must_activate(off: u64, flen: usize, large: bool, seg_len: u64) -> bool {
+        let end = off.checked_add(flen as u64);
+        end.is_none_or(|e| e > seg_len) || (needs_large_segment(flen) && !large)
     }
 
     /// Slots the batch's activations may take, in [`Self::next_activation_slot`] order: every
@@ -933,11 +960,9 @@ impl<S: BlockStore> WalEngine<S> {
         } else {
             u64::MAX
         };
-        let off = if off
-            .checked_add(flen as u64)
-            .is_none_or(|e| e > self.geo.segment_len)
-        {
-            self.activate_next()?;
+        let large = self.active && self.active_large;
+        let off = if Self::must_activate(off, flen, large, self.geo.segment_len) {
+            self.activate_next(needs_large_segment(flen))?;
             activated = 1;
             BLOCK_U64
         } else {
@@ -976,8 +1001,10 @@ impl<S: BlockStore> WalEngine<S> {
         Ok(activated)
     }
 
-    /// Activates the next slot (gated): new epoch, durable header at offset 0.
-    fn activate_next(&mut self) -> Result<()> {
+    /// Activates the next slot (gated): new epoch, durable header at offset 0 —
+    /// [`crate::FORMAT_VERSION_LARGE`] when `large` (the triggering frame is over
+    /// [`LEGACY_MAX_FRAME_BYTES`]), else [`crate::FORMAT_VERSION`].
+    fn activate_next(&mut self, large: bool) -> Result<()> {
         let slot = self
             .next_activation_slot()
             .ok_or_else(|| err(WalErrorKind::RingFull, "ring full: no reclaimable slot"))?;
@@ -997,7 +1024,7 @@ impl<S: BlockStore> WalEngine<S> {
             .as_mut_slice()
             .get_mut(..BLOCK)
             .ok_or_else(|| err(WalErrorKind::InvalidConfig, "scratch buffer too small"))?;
-        encode_segment_header(block, &header);
+        encode_segment_header_versioned(block, &header, large);
         let block = self.buf.as_slice().get(..BLOCK).unwrap_or_default();
         if let Err(e) = self.store.write_durable(slot, 0, block) {
             self.poisoned = true;
@@ -1012,6 +1039,7 @@ impl<S: BlockStore> WalEngine<S> {
         self.chain.push_back(slot);
         self.max_epoch = epoch;
         self.active = true;
+        self.active_large = large;
         self.stats.activations = self.stats.activations.saturating_add(1);
         Ok(())
     }
@@ -1073,7 +1101,7 @@ impl<S: BlockStore> WalEngine<S> {
         let Some(seg) = self.segments().next() else {
             return Ok(None);
         };
-        let window = usize::try_from(self.geo.segment_len.min(MAX_FRAME_BYTES as u64))
+        let window = usize::try_from(self.geo.segment_len.min(LEGACY_MAX_FRAME_BYTES as u64))
             .map_err(|_e| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
         self.buf.ensure(window)?;
         Ok(Some(ReplayCursor {

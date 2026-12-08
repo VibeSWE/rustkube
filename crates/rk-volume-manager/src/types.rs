@@ -167,6 +167,20 @@ pub enum FsGroupPolicy {
     ReadWriteOnceWithFsType,
 }
 
+/// Outcome of [`crate::VolumeManager::expand_pod_volume`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeExpansion {
+    /// `NodeExpandVolume` succeeded.
+    Expanded {
+        /// Size the driver reported (`None`: CSI `capacity_bytes == 0`,
+        /// i.e. not reported; e.g. `seaweedfs-csi-driver`).
+        capacity_bytes: Option<u64>,
+    },
+    /// The driver does not advertise the node `EXPAND_VOLUME` capability:
+    /// no RPC was made (upstream `OperationNotSupportedError`).
+    NotSupported,
+}
+
 /// A CSI volume (PV-backed or inline ephemeral).
 ///
 /// One instance is kept *per consuming pod* (in [`crate::DesiredMount`]):

@@ -22,10 +22,11 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use rk_api_core::CSIPersistentVolumeSource;
 use rk_csi_node::csi::{
-    AccessModeKind, NODE_GET_CAPABILITIES, NODE_PUBLISH_VOLUME, NODE_STAGE_VOLUME,
-    NODE_UNPUBLISH_VOLUME, NODE_UNSTAGE_VOLUME, NodeGetCapabilitiesRequest,
-    NodeGetCapabilitiesResponse, NodePublishVolumeRequest, NodeRpcType, NodeStageVolumeRequest,
-    NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest,
+    AccessModeKind, CapacityRange, NODE_EXPAND_VOLUME, NODE_GET_CAPABILITIES, NODE_PUBLISH_VOLUME,
+    NODE_STAGE_VOLUME, NODE_UNPUBLISH_VOLUME, NODE_UNSTAGE_VOLUME, NodeExpandVolumeRequest,
+    NodeExpandVolumeResponse, NodeGetCapabilitiesRequest, NodeGetCapabilitiesResponse,
+    NodePublishVolumeRequest, NodeRpcType, NodeStageVolumeRequest, NodeUnpublishVolumeRequest,
+    NodeUnstageVolumeRequest,
 };
 use rk_csi_node::mock::{
     Fault, GrpcHandler, GrpcServerHandle, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent,
@@ -39,9 +40,9 @@ use rk_csi_node::{
 use rk_projected::{EmptyDirMedium, FileProjection, HostPathType};
 use rk_volume_manager::{
     CsiRegistryBackend, CsiVolumeSpec, ErrorKind, GlobalMountState, JournalState, KubeletPaths,
-    MemoryBacking, MountInfoSource, MountState, MountTable, PayloadSpec, PodMountState, PodUid,
-    PodVolumes, SyncRecord, SyncTrace, UniqueVolumeName, VolData, VolumeBackend, VolumeManager,
-    VolumeManagerConfig, VolumePlugin, VolumeSpec,
+    MemoryBacking, MountInfoSource, MountState, MountTable, NodeExpansion, PayloadSpec,
+    PodMountState, PodUid, PodVolumes, SyncRecord, SyncTrace, UniqueVolumeName, VolData,
+    VolumeBackend, VolumeManager, VolumeManagerConfig, VolumePlugin, VolumeSpec,
 };
 
 const T: Duration = Duration::from_secs(15);
@@ -141,6 +142,16 @@ impl VolumeBackend for InProcess {
         )
         .await
         .map(drop)
+    }
+
+    async fn node_expand_volume(
+        &self,
+        driver: &str,
+        req: NodeExpandVolumeRequest,
+    ) -> Result<i64, Status> {
+        self.rpc::<_, NodeExpandVolumeResponse>(driver, NODE_EXPAND_VOLUME, &req)
+            .await
+            .map(|r| r.capacity_bytes)
     }
 }
 
@@ -367,6 +378,262 @@ async fn csi_lifecycle_without_stage_capability() {
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
     assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
     assert!(mounts.0.mount_points().is_empty());
+}
+
+/// `expand_pod_volume` without `nodeExpandSecretRef` secrets.
+async fn grow<B: VolumeBackend>(
+    mgr: &VolumeManager<B>,
+    pod: &PodUid,
+    volume: &str,
+    bytes: i64,
+) -> rk_volume_manager::Result<NodeExpansion> {
+    mgr.expand_pod_volume(pod, volume, bytes, BTreeMap::new())
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn node_expand_volume_targets_the_live_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let staged = driver("grow.staged", true, &mounts);
+    let direct = {
+        let mut cfg = MockCsiConfig::new("grow.direct");
+        cfg.capabilities = vec![NodeRpcType::ExpandVolume];
+        let d = MockCsiDriver::new(cfg);
+        let mirror = mounts.0.clone();
+        d.set_mount_hook(move |ev| mirror.apply(ev));
+        d
+    };
+    let none = driver("grow.none", false, &mounts);
+    let mgr = manager(
+        &tmp.path().join("kubelet"),
+        in_process(&[&staged, &direct, &none]),
+        &mounts,
+    );
+    let p = uid("pod-g");
+    let gi = |n: i64| n << 30;
+    let kind = |r: rk_volume_manager::Result<NodeExpansion>| r.unwrap_err().kind();
+    assert_eq!(
+        kind(grow(&mgr, &p, "a", gi(1)).await),
+        ErrorKind::InvalidSpec,
+        "pod not desired"
+    );
+    mgr.add_pod(
+        &pod("pod-g")
+            .with_volume("a", pv("grow.staged", "va"))
+            .with_volume("b", pv("grow.direct", "vb"))
+            .with_volume("c", pv("grow.none", "vc")),
+    )
+    .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    for bad in [0, -1, i64::MIN] {
+        assert_eq!(kind(grow(&mgr, &p, "a", bad).await), ErrorKind::InvalidSpec);
+    }
+    assert_eq!(
+        kind(grow(&mgr, &p, "missing", gi(1)).await),
+        ErrorKind::InvalidSpec
+    );
+    let paths = mgr.paths().clone();
+
+    // STAGE_UNSTAGE_VOLUME driver: publish target + staging path.
+    assert_eq!(
+        grow(&mgr, &p, "a", gi(3)).await.unwrap(),
+        NodeExpansion::Expanded {
+            capacity_bytes: Some(3 << 30)
+        }
+    );
+    let reqs = staged.expand_requests();
+    let [req] = reqs.as_slice() else {
+        panic!("one NodeExpandVolume: {reqs:?}")
+    };
+    assert_eq!(req.volume_id, "va");
+    assert_eq!(
+        req.volume_path,
+        paths.csi_publish_target(&p, "pv-va").to_string_lossy()
+    );
+    assert_eq!(
+        req.staging_target_path,
+        paths
+            .csi_staging_path("grow.staged", "va")
+            .to_string_lossy()
+    );
+    assert_eq!(
+        req.capacity_range,
+        Some(CapacityRange {
+            required_bytes: gi(3),
+            limit_bytes: 0
+        })
+    );
+    let published = staged.publish_requests();
+    assert_eq!(
+        req.volume_capability,
+        published.first().unwrap().volume_capability
+    );
+    assert!(req.secrets.is_empty());
+
+    // Publish-only driver: no staging_target_path.
+    assert!(matches!(
+        grow(&mgr, &p, "b", gi(2)).await.unwrap(),
+        NodeExpansion::Expanded { .. }
+    ));
+    let reqs = direct.expand_requests();
+    let [req] = reqs.as_slice() else {
+        panic!("one NodeExpandVolume: {reqs:?}")
+    };
+    assert_eq!(
+        req.volume_path,
+        paths.csi_publish_target(&p, "pv-vb").to_string_lossy()
+    );
+    assert!(req.staging_target_path.is_empty());
+
+    // No EXPAND_VOLUME: no RPC.
+    assert_eq!(
+        grow(&mgr, &p, "c", gi(2)).await.unwrap(),
+        NodeExpansion::NotSupported
+    );
+    assert!(none.expand_requests().is_empty());
+
+    // Driver errors keep their gRPC status (the kubelet classifies them).
+    staged.inject(
+        NODE_EXPAND_VOLUME,
+        Fault::Fail(Code::FailedPrecondition, "in use".into()),
+    );
+    let e = grow(&mgr, &p, "a", gi(4)).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Csi);
+    assert_eq!(
+        e.grpc_status().map(Status::code),
+        Some(Code::FailedPrecondition)
+    );
+
+    // Torn down: nothing left to expand, no further RPC.
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    assert_eq!(
+        kind(grow(&mgr, &p, "a", gi(5)).await),
+        ErrorKind::InvalidSpec
+    );
+    assert_eq!(staged.expand_requests().len(), 2);
+
+    // Unstaged: the remembered size is gone, a re-published volume is
+    // expanded again (and the capability check follows the publication).
+    mgr.add_pod(
+        &pod("pod-g")
+            .with_volume("a", pv("grow.staged", "va"))
+            .with_volume("c", pv("grow.none", "vc")),
+    )
+    .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert!(mgr.node_expand_supported(&p, "a").await.unwrap());
+    assert!(!mgr.node_expand_supported(&p, "c").await.unwrap());
+    assert!(matches!(
+        grow(&mgr, &p, "a", gi(3)).await.unwrap(),
+        NodeExpansion::Expanded { .. }
+    ));
+    assert_eq!(staged.expand_requests().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_expansion_is_serialized_with_teardown_and_carries_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("grow.rwx", true, &mounts);
+    let mgr = Arc::new(manager(
+        &tmp.path().join("kubelet"),
+        in_process(&[&d]),
+        &mounts,
+    ));
+    // Two pods of this node share one RWX volume (one global stage).
+    let (p1, p2) = (uid("pod-x"), uid("pod-y"));
+    for name in ["pod-x", "pod-y"] {
+        mgr.add_pod(&pod(name).with_volume("data", pv("grow.rwx", "shared")))
+            .unwrap();
+    }
+    mgr.wait_for_pod_volumes_mounted(&p1, T).await.unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p2, T).await.unwrap();
+
+    // `nodeExpandSecretRef` secrets reach the driver verbatim.
+    let secrets = BTreeMap::from([("token".to_owned(), "s3cr3t".to_owned())]);
+    mgr.expand_pod_volume(&p1, "data", 2 << 30, secrets.clone())
+        .await
+        .unwrap();
+    let reqs = d.expand_requests();
+    assert_eq!(reqs.first().map(|r| &r.secrets), Some(&secrets));
+
+    // Slow expansions of both pods race the first pod's teardown and a
+    // third pod's publication: no two volume ops may overlap.
+    for _ in 0..2 {
+        d.inject(NODE_EXPAND_VOLUME, Fault::Delay(Duration::from_millis(300)));
+    }
+    let spawn_grow = |p: &PodUid, bytes: i64| {
+        let (m, p) = (Arc::clone(&mgr), p.clone());
+        tokio::spawn(async move { grow(&m, &p, "data", bytes).await })
+    };
+    let first = spawn_grow(&p1, 3 << 30);
+    wait_until("first expansion in flight", || {
+        d.expand_requests().len() == 2
+    })
+    .await;
+    let p3 = uid("pod-z");
+    mgr.add_pod(&pod("pod-z").with_volume("data", pv("grow.rwx", "shared")))
+        .unwrap();
+    let second = spawn_grow(&p2, 4 << 30);
+    mgr.remove_pod(&p1);
+    let first = first.await.unwrap();
+    let second = second.await.unwrap();
+    assert!(
+        matches!(first, Ok(NodeExpansion::Expanded { .. })),
+        "{first:?}"
+    );
+    assert!(
+        matches!(second, Ok(NodeExpansion::Expanded { .. })),
+        "{second:?}"
+    );
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p1, T).await);
+    mgr.wait_for_pod_volumes_mounted(&p3, T).await.unwrap();
+    assert_eq!(
+        d.max_in_flight_per_volume(),
+        1,
+        "NodeExpandVolume never overlaps a publish / unpublish of the volume"
+    );
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+    assert_eq!(d.expand_requests().len(), 3);
+
+    // A delayed smaller request never reaches the driver: it would shrink
+    // a quota-style volume (seaweedfs sets the collection capacity).
+    assert_eq!(
+        grow(&mgr, &p2, "data", 3 << 30).await.unwrap(),
+        NodeExpansion::Expanded {
+            capacity_bytes: Some(4 << 30)
+        }
+    );
+    assert_eq!(d.expand_requests().len(), 3);
+
+    // An expansion waits for an in-flight publication of the volume.
+    d.inject(
+        NODE_PUBLISH_VOLUME,
+        Fault::Delay(Duration::from_millis(300)),
+    );
+    let publishes = d.publish_requests().len();
+    let p4 = uid("pod-w");
+    mgr.add_pod(&pod("pod-w").with_volume("data", pv("grow.rwx", "shared")))
+        .unwrap();
+    wait_until("publication in flight", || {
+        d.publish_requests().len() > publishes
+    })
+    .await;
+    assert!(matches!(
+        grow(&mgr, &p2, "data", 5 << 30).await.unwrap(),
+        NodeExpansion::Expanded { .. }
+    ));
+    mgr.wait_for_pod_volumes_mounted(&p4, T).await.unwrap();
+    assert_eq!(d.max_in_flight_per_volume(), 1);
+    assert_eq!(d.expand_requests().len(), 4);
+
+    // Torn-down publication: no further NodeExpandVolume for that pod.
+    let gone = grow(&mgr, &p1, "data", 4 << 30).await.unwrap_err();
+    assert_eq!(gone.kind(), ErrorKind::InvalidSpec);
+    assert_eq!(d.expand_requests().len(), 4);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

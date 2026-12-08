@@ -878,7 +878,7 @@ impl TargetClient {
                 }
             }
         }
-        Err(MirrorError::codec(format!(
+        Err(MirrorError::contended(format!(
             "exceeded {MAX_CONFLICT_RETRIES} conflict retries updating {obj_ref:?}/ephemeralcontainers"
         )))
     }
@@ -1265,7 +1265,7 @@ impl TargetClient {
                 Err(err) => return Err(rejected_write(res, obj_ref, "UPDATE", err)),
             }
         }
-        Err(MirrorError::codec(format!(
+        Err(MirrorError::contended(format!(
             "exceeded {MAX_CONFLICT_RETRIES} conflict retries updating {obj_ref:?}"
         )))
     }
@@ -1393,7 +1393,7 @@ impl TargetClient {
                 }
             }
         }
-        Err(MirrorError::codec(format!(
+        Err(MirrorError::contended(format!(
             "exceeded {MAX_CONFLICT_RETRIES} conflict retries updating {obj_ref:?}/status"
         )))
     }
@@ -1511,7 +1511,7 @@ impl TargetClient {
                 },
             }
         }
-        Err(MirrorError::codec(format!(
+        Err(MirrorError::contended(format!(
             "exceeded {MAX_CONFLICT_RETRIES} conflict retries marking {obj_ref:?} terminating"
         )))
     }

@@ -1076,7 +1076,7 @@ def faults() -> list[Fault]:
         except fi.FormatError as e:
             raise GateError(str(e)) from None
         verify_private_path(d, seg)
-        fi.rewrite_segment_header(seg, version=fi.WAL_FORMAT_VERSION + 1)
+        fi.rewrite_segment_header(seg, version=fi.WAL_FORMAT_VERSION_LARGE + 1)
 
     def ckpt_future(d: pathlib.Path) -> None:
         verify_private_store_copy(d)
@@ -1098,7 +1098,7 @@ def faults() -> list[Fault]:
 
     return [
         Fault("wal-segment-future-major", wal_future,
-              ("unsupported-format", "newer RustKube", f"format v{fi.WAL_FORMAT_VERSION + 1}", "nothing modified")),
+              ("unsupported-format", "newer RustKube", f"format v{fi.WAL_FORMAT_VERSION_LARGE + 1}", "nothing modified")),
         Fault("checkpoint-future-version", ckpt_future,
               ("unsupported-format", f"unsupported version {fi.CHECKPOINT_WRITE_VERSION + 1}", "nothing modified")),
         Fault("wal-segment-header-bitrot", wal_rot, ("corrupt", "nothing modified")),

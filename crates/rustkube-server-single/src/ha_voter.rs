@@ -196,6 +196,12 @@ impl HaVoterConfig {
                 "WAL ring needs >= 2 segments of >= 1 MiB (--wal-slots / --wal-segment-mib)",
             ));
         }
+        if self.wal.segment_bytes > rk_wal::MAX_SEGMENT_LEN {
+            return Err(err_config(format!(
+                "--wal-segment-mib must be <= {} (rk-wal MAX_SEGMENT_LEN)",
+                rk_wal::MAX_SEGMENT_LEN >> 20
+            )));
+        }
         Ok(())
     }
 

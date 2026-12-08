@@ -17,6 +17,11 @@
 //! * [`StoreError::Transient`] carries a `&'static str`: only messages of the
 //!   [`TRANSIENT`] table travel by code; any other one decodes as the generic
 //!   [`GENERIC_TRANSIENT`] — never as a message that would make the follower retry.
+//! * [`StoreError::EntityTooLarge`] (`413`) travels as the transient code of
+//!   [`TOO_LARGE_MSG`], the text earlier releases sent for the same refusal, so both
+//!   protocol directions stay compatible across a rolling upgrade: this build decodes that
+//!   code as `EntityTooLarge` (an older leader's answer included), and an older follower
+//!   reads this build's answer as the `503` it always produced.
 //! * A probe (an empty `Forward` payload) asks whether the leader speaks this protocol;
 //!   its empty `ForwardResp` is the capability acknowledgement.
 //!
@@ -47,6 +52,10 @@ pub(crate) const FWD_VERSION: u8 = 1;
 pub(crate) const GENERIC_TRANSIENT: &str = "forwarded write failed on the raft leader";
 /// The follower could not decode the leader's answer (outcome unknown: `504`).
 pub(crate) const MALFORMED: &str = "malformed forwarded write";
+/// Wire text of [`StoreError::EntityTooLarge`] (an entry over the replicated log / WAL
+/// record limit: definitely not applied, never retryable). Earlier releases sent it as a
+/// plain transient error.
+pub(crate) const TOO_LARGE_MSG: &str = "entry exceeds the WAL record limit";
 /// Leader-side "not leader". Served for a forwarded write, it becomes a
 /// [`Reply::Refused`] certificate (see the module docs); as a plain transient error it
 /// is never a re-route proof.
@@ -66,7 +75,7 @@ const TRANSIENT: &[&str] = &[
     NOT_LEADER_MSG,
     LEADERSHIP_CHANGED_MSG,
     "leader not ready (timeout)",
-    "entry exceeds the WAL record limit",
+    TOO_LARGE_MSG,
     "replica stopped after a fatal error",
     "revision space exhausted",
     "key version space exhausted",
@@ -426,6 +435,10 @@ fn encode_error(e: &StoreError, out: &mut Vec<u8>) {
             out.extend_from_slice(&transient_code(m).to_le_bytes());
         }
         StoreError::UncertainWrite => put_u8(out, E_UNCERTAIN),
+        StoreError::EntityTooLarge => {
+            put_u8(out, E_TRANSIENT);
+            out.extend_from_slice(&transient_code(TOO_LARGE_MSG).to_le_bytes());
+        }
     }
 }
 
@@ -472,9 +485,12 @@ pub(crate) fn decode_outcome(buf: &[u8]) -> Result<ProposalOutcome, CodecError> 
         E_NOT_FOUND => Err(StoreError::NotFound),
         E_TRANSIENT => {
             let code = usize::from(r.u16()?);
-            Err(StoreError::Transient(
-                TRANSIENT.get(code).copied().unwrap_or(GENERIC_TRANSIENT),
-            ))
+            let msg = TRANSIENT.get(code).copied().unwrap_or(GENERIC_TRANSIENT);
+            if msg == TOO_LARGE_MSG {
+                Err(StoreError::EntityTooLarge)
+            } else {
+                Err(StoreError::Transient(msg))
+            }
         }
         E_UNCERTAIN => Err(StoreError::UncertainWrite),
         t => return Err(CodecError::BadTag(t)),
@@ -537,7 +553,7 @@ pub(crate) fn outcome_len(o: &ProposalOutcome) -> usize {
         Err(StoreError::Conflict { current }) => 1 + current.map_or(0, |_| 8),
         Err(StoreError::Compacted { .. }) => 16,
         Err(StoreError::NotFound | StoreError::UncertainWrite) => 0,
-        Err(StoreError::Transient(_)) => 2,
+        Err(StoreError::Transient(_) | StoreError::EntityTooLarge) => 2,
     }
 }
 
@@ -657,7 +673,24 @@ mod tests {
             Err(StoreError::Transient(LEADERSHIP_CHANGED_MSG)),
             Err(StoreError::Transient(rk_store_api::CHECK_IN_TXN)),
             Err(StoreError::UncertainWrite),
+            Err(StoreError::EntityTooLarge),
         ]
+    }
+
+    #[test]
+    fn entity_too_large_keeps_the_wire_code_of_earlier_releases() {
+        // An earlier leader answered an oversized entry with this transient text; this
+        // build sends exactly the same bytes for `EntityTooLarge` and decodes both as 413.
+        let mut old = Vec::new();
+        encode_outcome(&Err(StoreError::Transient(TOO_LARGE_MSG)), &mut old).unwrap();
+        let mut new = Vec::new();
+        encode_outcome(&Err(StoreError::EntityTooLarge), &mut new).unwrap();
+        assert_eq!(old, new);
+        assert_eq!(transient_code(TOO_LARGE_MSG), 4, "append-only");
+        let got = decode_outcome(&old).unwrap().unwrap_err();
+        assert_eq!(got, StoreError::EntityTooLarge);
+        assert_eq!(got.http_status(), 413);
+        assert!(!is_refusal(&got), "never a re-route proof");
     }
 
     #[test]

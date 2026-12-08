@@ -311,13 +311,13 @@ impl Message {
             MsgBody::Append { entries, .. } => {
                 8 * 3 + 4 + entries.iter().map(|e| 4 + e.raw.len()).sum::<usize>()
             }
-            MsgBody::AppendResp { .. } => 1 + 8 + 8,
+            // AppendResp: success u8 + 2 x u64; SnapshotResp: 2 x u64 + u8 (same 17 bytes).
+            MsgBody::AppendResp { .. } | MsgBody::SnapshotResp { .. } => 1 + 8 + 8,
             MsgBody::Vote { .. } => 1 + 1 + 8 + 8,
             MsgBody::VoteResp { .. } => 1 + 1,
             MsgBody::Heartbeat { .. } | MsgBody::ReadIndex { .. } => 8 + 8,
             MsgBody::HeartbeatResp { .. } => 8,
             MsgBody::Snapshot(c) => 8 + 8 + 8 + 4 + 8 + 4 + c.data.len(),
-            MsgBody::SnapshotResp { .. } => 8 + 8 + 1,
             MsgBody::ReadIndexResp { .. } => 8 + 8 + 8 + 1,
             MsgBody::TimeoutNow => 0,
             MsgBody::Forward { data, .. } => 8 + 8 + 4 + data.len(),

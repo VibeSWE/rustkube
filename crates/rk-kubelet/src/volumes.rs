@@ -109,13 +109,22 @@ pub struct CsiVolume {
     /// `VolumeAttachment.status.attachmentMetadata` passed as CSI
     /// `publish_context` into `NodeStageVolume` and `NodePublishVolume`.
     pub publish_context: BTreeMap<String, String>,
+    /// PV `spec.volumeMode: Block`. Raw block publication is not wired
+    /// through the volume manager yet: node expansion skips such volumes.
+    pub block: bool,
+    /// UID of the bound claim this publication was resolved from (empty
+    /// when unknown): node expansion only acts on this exact claim.
+    pub pvc_uid: String,
+    /// UID of the PV this publication was resolved from (empty when
+    /// unknown): node expansion only acts on this exact PV.
+    pub pv_uid: String,
 }
 
 /// How a pod's `persistentVolumeClaim` resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClaimSource {
     /// Bound to a CSI PV.
-    Csi(CsiVolume),
+    Csi(Box<CsiVolume>),
     /// Missing or not bound yet (the pod waits; retried).
     Pending(String),
     /// Bound to a PV type this kubelet cannot publish.
@@ -148,6 +157,65 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     fn volumes_in_use(&self) -> Vec<String> {
         Vec::new()
     }
+    /// CSI `NodeExpandVolume` of the published volume `volume_name` of
+    /// `pod_uid` to `required_bytes` with the resolved `nodeExpandSecretRef`
+    /// `secrets` (see [`crate::volume_expansion`]); hosts that cannot expand
+    /// answer [`CsiExpandOutcome::NotSupported`] (the default).
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] for retryable failures (transport, non-final
+    /// gRPC codes, volume not published yet).
+    fn expand(
+        &self,
+        _pod_uid: &str,
+        _volume_name: &str,
+        _required_bytes: i64,
+        _secrets: &BTreeMap<String, String>,
+    ) -> Result<CsiExpandOutcome> {
+        Ok(CsiExpandOutcome::NotSupported)
+    }
+    /// Whether the driver of the published volume `volume_name` of
+    /// `pod_uid` advertises node `EXPAND_VOLUME` (checked before any
+    /// `nodeExpandSecretRef` is resolved); `false` by default.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] (retryable: volume not published yet, driver
+    /// unreachable).
+    fn expand_supported(&self, _pod_uid: &str, _volume_name: &str) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// Non-retryable `NodeExpandVolume` failure classes (upstream
+/// `csiDriverClient.NodeExpandVolume` / `isFinalError`: every gRPC code but
+/// `CANCELLED`, `DEADLINE_EXCEEDED`, `UNAVAILABLE`, `RESOURCE_EXHAUSTED` and
+/// `ABORTED` is final; those five are retryable `Err`s instead).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinalExpandError {
+    /// `FAILED_PRECONDITION`: the driver cannot expand the volume while it is
+    /// in use on this node (upstream `inUseError`); never blocks the mount.
+    FailedPrecondition,
+    /// `INVALID_ARGUMENT` / `OUT_OF_RANGE` / `NOT_FOUND` (upstream
+    /// `isInfeasibleError`).
+    Infeasible,
+    /// Any other final code.
+    Other,
+}
+
+/// Result of [`CsiVolumeHost::expand`] / [`VolumeManager::expand_csi`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CsiExpandOutcome {
+    /// `NodeExpandVolume` succeeded.
+    Expanded,
+    /// The driver lacks the node `EXPAND_VOLUME` capability (no RPC made).
+    NotSupported,
+    /// `NodeExpandVolume` failed with a final gRPC code.
+    Failed {
+        /// Failure class.
+        class: FinalExpandError,
+        /// Driver message.
+        message: String,
+    },
 }
 
 /// One planned volume.
@@ -346,6 +414,30 @@ pub trait VolumeManager: Send + Sync + 'static {
     /// [`ErrorKind::Volume`]: the caller must then skip image GC.
     fn image_volume_gc_roots(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
+    }
+    /// CSI node expansion of the published `persistentVolumeClaim` volume
+    /// `volume_name` of `pod_uid` ([`CsiVolumeHost::expand`]); managers
+    /// without a CSI host answer [`CsiExpandOutcome::NotSupported`].
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] (retryable).
+    fn expand_csi(
+        &self,
+        _pod_uid: &str,
+        _volume_name: &str,
+        _required_bytes: i64,
+        _secrets: &BTreeMap<String, String>,
+    ) -> Result<CsiExpandOutcome> {
+        Ok(CsiExpandOutcome::NotSupported)
+    }
+    /// [`CsiVolumeHost::expand_supported`] of the published
+    /// `persistentVolumeClaim` volume `volume_name` of `pod_uid`; `false`
+    /// without a CSI host.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] (retryable).
+    fn csi_expand_supported(&self, _pod_uid: &str, _volume_name: &str) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -554,17 +646,18 @@ async fn resolve_claim<C: RkClient>(
         return Ok(ClaimSource::Pending(why));
     }
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
-    let csi = match claim_source(&pv_name, &pv) {
-        ClaimSource::Csi(c) => c,
+    let mut csi = match claim_source(&pv_name, &pv) {
+        ClaimSource::Csi(c) => *c,
         other => return Ok(other),
     };
+    csi.pvc_uid.clone_from(&pvc.metadata.uid);
     if !is_csi_pv {
         // Adopted Rancher `local-path` `hostPath` / `local` PVs are
         // non-attachable volume plugins (upstream `pkg/volume/hostpath`,
         // `pkg/volume/local`) and must never wait on a CSI `VolumeAttachment`,
         // even if the cluster-wide `local.csi.rustkube.io` `CSIDriver` object
         // is deleted while the node plugin stays registered.
-        return Ok(ClaimSource::Csi(csi));
+        return Ok(ClaimSource::Csi(Box::new(csi)));
     }
     resolve_csi_attachment(client, ctx, csi, node_name).await
 }
@@ -593,7 +686,7 @@ async fn resolve_csi_attachment<C: RkClient>(
         Err(e) => return Err(Error::api("get csidriver", e)),
     };
     if !rk_volume_binding::attach_required(driver.as_ref()) {
-        return Ok(ClaimSource::Csi(csi));
+        return Ok(ClaimSource::Csi(Box::new(csi)));
     }
     if node_name.is_empty() {
         return Ok(ClaimSource::Pending(format!(
@@ -635,7 +728,7 @@ async fn resolve_csi_attachment<C: RkClient>(
     if let Some(meta) = va.0.status.attachment_metadata {
         csi.publish_context = meta;
     }
-    Ok(ClaimSource::Csi(csi))
+    Ok(ClaimSource::Csi(Box::new(csi)))
 }
 
 /// Why the PVC `ns/claim` cannot be used yet (`None`: it is `Bound` to a
@@ -789,6 +882,9 @@ fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<Csi
         access_modes: pv.spec.access_modes.clone(),
         mount_options: pv.spec.mount_options.clone(),
         publish_context: BTreeMap::new(),
+        block: false,
+        pvc_uid: String::new(),
+        pv_uid: pv.metadata.uid.clone(),
     })
 }
 
@@ -796,7 +892,7 @@ fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<Csi
 #[must_use]
 pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
     if let Some(csi) = &pv.spec.persistent_volume_source.csi {
-        return ClaimSource::Csi(CsiVolume {
+        return ClaimSource::Csi(Box::new(CsiVolume {
             pv_name: pv_name.to_owned(),
             driver: csi.driver.clone(),
             volume_handle: csi.volume_handle.clone(),
@@ -806,10 +902,13 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
             access_modes: pv.spec.access_modes.clone(),
             mount_options: pv.spec.mount_options.clone(),
             publish_context: BTreeMap::new(),
-        });
+            block: pv.spec.volume_mode.as_deref() == Some("Block"),
+            pvc_uid: String::new(),
+            pv_uid: pv.metadata.uid.clone(),
+        }));
     }
     if let Some(adopted) = local_path_csi_volume(pv_name, pv) {
-        return ClaimSource::Csi(adopted);
+        return ClaimSource::Csi(Box::new(adopted));
     }
     ClaimSource::Unsupported(format!(
         "persistentvolume {pv_name} is not a CSI or local-path volume"
@@ -1817,7 +1916,7 @@ pub fn plan_volumes(
                 Some(ClaimSource::Csi(v)) => {
                     let mut v = v.clone();
                     v.read_only |= c.read_only;
-                    VolumeKind::Csi(Box::new(v))
+                    VolumeKind::Csi(v)
                 }
                 Some(ClaimSource::Unsupported(why)) => {
                     return Err(err(
@@ -1889,9 +1988,16 @@ pub fn validate_sub_path(sub: &str) -> Result<()> {
 /// The kubelet never trusts the API server's admission alone
 /// (defense-in-depth, fail closed) and applies the one policy every layer
 /// shares ([`rk_mount::MountPropagation::authorize`]):
-/// * `Bidirectional` lets mounts made inside the container propagate into
-///   the **host** mount namespace: only for a `securityContext.privileged:
-///   true` container (upstream `validateMountPropagation`);
+/// * **any** propagating mode (`HostToContainer` or `Bidirectional`, across
+///   every volume type: `hostPath`, CSI publish, `emptyDir`, `local`, etc.)
+///   requires a `securityContext.privileged: true` container — deliberate
+///   security divergence from upstream Kubernetes
+///   (`pkg/kubelet/kubelet_pods.go:468`): Linux `MS_SLAVE` / `MS_SHARED`
+///   propagates late host submounts with raw host flags that bypass startup
+///   `nodev,nosuid` and kernel-filesystem `ro,noexec` hardening. Operator
+///   effect: non-privileged `HostToContainer` pods (such as `node-exporter`)
+///   fail before payload startup with `CreateContainerConfigError` /
+///   `CreateContainerError` unless switched to `None` or `privileged: true`;
 /// * any propagating mode is refused when the effective mount is read-only
 ///   (`read_only`: `volumeMounts[].readOnly` or a kubelet-forced read-only
 ///   volume) or the pod runs in a user namespace (`hostUsers: false`): a
@@ -3416,6 +3522,29 @@ impl VolumeManager for HostVolumeManager {
         self.csi
             .as_ref()
             .map_or_else(Vec::new, |CsiHost(host)| host.volumes_in_use())
+    }
+
+    fn expand_csi(
+        &self,
+        pod_uid: &str,
+        volume_name: &str,
+        required_bytes: i64,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<CsiExpandOutcome> {
+        // Like `publish`, never under a lock stripe (a CSI RPC may take
+        // minutes): the pod's own worker is the only caller and runs its
+        // setup / refresh / expansion sequentially.
+        let Some(CsiHost(host)) = &self.csi else {
+            return Ok(CsiExpandOutcome::NotSupported);
+        };
+        host.expand(pod_uid, volume_name, required_bytes, secrets)
+    }
+
+    fn csi_expand_supported(&self, pod_uid: &str, volume_name: &str) -> Result<bool> {
+        let Some(CsiHost(host)) = &self.csi else {
+            return Ok(false);
+        };
+        host.expand_supported(pod_uid, volume_name)
     }
 
     fn recorded_image_volumes(&self, pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {

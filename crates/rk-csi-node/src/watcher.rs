@@ -6,7 +6,9 @@
 //! `inotify` is unavailable (or the queue overflows / the directory is
 //! replaced) the watcher falls back to rescanning on an interval. Sockets are
 //! tracked by `(path, inode)` so a plugin that restarts and re-binds its
-//! socket is deregistered and registered again.
+//! socket is registered again; the registration of the previous socket at
+//! that path stays committed until the new one is accepted (it is then
+//! swapped in atomically) and is only dropped once the path is gone.
 //!
 //! For every new `*.sock` the watcher runs the upstream kubelet handshake
 //! (what stock `node-driver-registrar` expects):
@@ -16,9 +18,17 @@
 //!    `supported_versions` entry,
 //! 3. dials the CSI endpoint: `NodeGetInfo` (non-empty `node_id`),
 //!    `NodeGetCapabilities`, best-effort `GetPluginInfo`,
-//! 4. inserts the driver into the [`CsiPluginRegistry`] and calls
-//!    `NotifyRegistrationStatus(true)`; any failure is reported with
-//!    `NotifyRegistrationStatus(false, error)` instead.
+//! 4. runs the optional [`RegistrationHook`] on the *candidate* (the
+//!    kubelet's `nodeInfoManager.InstallCSIDriver` step: validating and
+//!    publishing the driver into the node's `CSINode`), bounded by
+//!    [`PluginWatcherConfig::hook_timeout`], then commits the driver into
+//!    the [`CsiPluginRegistry`] and calls `NotifyRegistrationStatus(true)`.
+//!    Any failure is reported with `NotifyRegistrationStatus(false, error)`
+//!    instead; a rejected (or timed-out) candidate is never committed, so a
+//!    working registration of the same driver stays in place, and a failed
+//!    acknowledgement restores the entry the candidate replaced (one
+//!    compare-and-restore under the registry lock,
+//!    [`CsiPluginRegistry::rollback`]).
 //!
 //! Transient handshake failures (and a failed `NotifyRegistrationStatus(true)`,
 //! which rolls the registration back) are retried with capped exponential
@@ -29,12 +39,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::future::Future;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -48,6 +61,30 @@ use crate::client::{CsiNodeClient, RegistrationClient};
 use crate::registration::{CSI_PLUGIN_TYPE, highest_supported_csi_version};
 use crate::registry::{CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver};
 use crate::status::{Code, Status};
+
+/// Future returned by [`RegistrationHook::before_commit`].
+pub type HookFuture = Pin<Box<dyn Future<Output = Result<(), Status>> + Send + 'static>>;
+
+/// Runs after a successful handshake on the *candidate* driver, before it
+/// is committed into the registry and before `NotifyRegistrationStatus(true)`
+/// (upstream `csi.RegistrationHandler.RegisterPlugin` → `InstallCSIDriver`).
+///
+/// While the hook runs, the registry still holds whatever was registered
+/// before (e.g. the working registration a re-registering plugin replaces),
+/// so mounts keep resolving. `Ok` commits the candidate; an `Err` leaves
+/// the registry untouched and is reported to the plugin with
+/// `NotifyRegistrationStatus(false, message)`; a transient status
+/// ([`Status::is_transient`]) is retried with the handshake backoff while
+/// the socket exists. The watcher bounds the whole call (including any
+/// lock the hook waits for) by [`PluginWatcherConfig::hook_timeout`]
+/// (`DEADLINE_EXCEEDED`, transient); shutdown also cancels it.
+pub trait RegistrationHook: Send + Sync + 'static {
+    /// Validates and publishes `candidate` (not yet in the registry).
+    fn before_commit(&self, candidate: Arc<RegisteredCsiDriver>) -> HookFuture;
+}
+
+/// Default [`PluginWatcherConfig::hook_timeout`].
+pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Upstream kubelet plugin registration directory.
 pub const DEFAULT_PLUGINS_REGISTRY_DIR: &str = "/var/lib/kubelet/plugins_registry";
@@ -72,6 +109,9 @@ pub struct PluginWatcherConfig {
     /// Cap of the exponential handshake retry backoff (retries never stop
     /// while the socket exists).
     pub retry_max_backoff: Duration,
+    /// Deadline of one [`RegistrationHook::before_commit`] call; a stalled
+    /// hook cannot block further registrations and deregistrations.
+    pub hook_timeout: Duration,
 }
 
 impl PluginWatcherConfig {
@@ -87,6 +127,7 @@ impl PluginWatcherConfig {
             dial_attempts: 10,
             retry_initial_backoff: Duration::from_millis(500),
             retry_max_backoff: Duration::from_secs(122),
+            hook_timeout: DEFAULT_HOOK_TIMEOUT,
         }
     }
 }
@@ -122,6 +163,9 @@ pub enum WatcherEvent {
 struct Tracked {
     ino: u64,
     driver: Option<String>,
+    /// Driver registered through a previous socket at this path, kept
+    /// committed while the current socket is not (yet) accepted.
+    kept: Option<String>,
     /// Last failure was transient (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, ...)
     /// or a rolled-back registration.
     retryable: bool,
@@ -142,10 +186,10 @@ fn retry_delay(config: &PluginWatcherConfig, failures: u32) -> Duration {
 
 /// Watches `plugins_registry` and drives registration into a
 /// [`CsiPluginRegistry`].
-#[derive(Debug)]
 pub struct PluginWatcher {
     config: PluginWatcherConfig,
     registry: CsiPluginRegistry,
+    hook: Option<Arc<dyn RegistrationHook>>,
     events: broadcast::Sender<WatcherEvent>,
     tracked: BTreeMap<PathBuf, Tracked>,
     /// Set while directory enumeration keeps failing: `(failures, next
@@ -154,6 +198,16 @@ pub struct PluginWatcher {
     /// Stale registrations of a previous instance were reconciled (needs
     /// one successful enumeration first).
     stale_reconciled: bool,
+}
+
+impl core::fmt::Debug for PluginWatcher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PluginWatcher")
+            .field("config", &self.config)
+            .field("hook", &self.hook.is_some())
+            .field("tracked", &self.tracked.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Handle to a spawned [`PluginWatcher`]; dropping it stops the watcher.
@@ -303,11 +357,20 @@ impl PluginWatcher {
         Self {
             config,
             registry,
+            hook: None,
             events,
             tracked: BTreeMap::new(),
             rescan_retry: None,
             stale_reconciled: false,
         }
+    }
+
+    /// Runs `hook` for every successful handshake before acknowledging the
+    /// registration (see [`RegistrationHook`]).
+    #[must_use]
+    pub fn with_registration_hook(mut self, hook: Arc<dyn RegistrationHook>) -> Self {
+        self.hook = Some(hook);
+        self
     }
 
     /// Subscribes to watcher events (subscribe before [`Self::spawn`] to see
@@ -403,10 +466,10 @@ impl PluginWatcher {
             if socket.parent() != Some(self.config.dir.as_path()) {
                 continue;
             }
-            let live = self
-                .tracked
-                .get(&socket)
-                .is_some_and(|t| t.driver.as_deref() == Some(name.as_str()));
+            let live = self.tracked.get(&socket).is_some_and(|t| {
+                t.driver.as_deref() == Some(name.as_str())
+                    || t.kept.as_deref() == Some(name.as_str())
+            });
             if !live && self.registry.deregister(&name, Some(&socket)) {
                 self.emit(WatcherEvent::Deregistered {
                     driver: name,
@@ -425,12 +488,10 @@ impl PluginWatcher {
             self.rescan().await;
         }
         for path in batch.changed {
-            if batch.removed.contains(&path) {
-                // The tracked socket is gone even if a new one reused
-                // its inode: drop it before looking at the path again.
-                self.remove(&path);
-            }
-            self.reconcile_path(&path).await;
+            // An unlinked socket is replaced even if the new one reused its
+            // inode number.
+            let replaced = batch.removed.contains(&path);
+            self.reconcile_path(&path, replaced).await;
         }
         if batch.retry {
             self.retry_failed().await;
@@ -442,15 +503,15 @@ impl PluginWatcher {
     /// exponential backoff and no attempt limit while the socket exists.
     async fn retry_failed(&mut self) {
         let now = Instant::now();
-        let due: Vec<(PathBuf, u64, u32)> = self
+        let due: Vec<(PathBuf, u64, u32, Option<String>)> = self
             .tracked
             .iter()
             .filter(|(_, t)| t.driver.is_none() && t.retryable && t.next_retry <= now)
-            .map(|(p, t)| (p.clone(), t.ino, t.failures))
+            .map(|(p, t)| (p.clone(), t.ino, t.failures, t.kept.clone()))
             .collect();
-        for (path, ino, failures) in due {
+        for (path, ino, failures, kept) in due {
             self.tracked.remove(&path);
-            self.add(path.clone(), ino).await;
+            self.add(path.clone(), ino, kept).await;
             if let Some(t) = self.tracked.get_mut(&path) {
                 if t.driver.is_none() {
                     t.failures = failures.saturating_add(1);
@@ -490,7 +551,7 @@ impl PluginWatcher {
             self.remove(&path);
         }
         for (path, ino) in current {
-            self.observe(path, Some(ino)).await;
+            self.observe(path, Some(ino), false).await;
         }
         if !self.stale_reconciled {
             self.stale_reconciled = true;
@@ -498,7 +559,7 @@ impl PluginWatcher {
         }
     }
 
-    async fn reconcile_path(&mut self, path: &Path) {
+    async fn reconcile_path(&mut self, path: &Path, replaced: bool) {
         let ino = {
             let path = path.to_owned();
             tokio::task::spawn_blocking(move || socket_inode(&path))
@@ -506,18 +567,26 @@ impl PluginWatcher {
                 .ok()
                 .flatten()
         };
-        self.observe(path.to_owned(), ino).await;
+        self.observe(path.to_owned(), ino, replaced).await;
     }
 
-    /// Converges tracking for `path` given its current socket inode.
-    async fn observe(&mut self, path: PathBuf, ino: Option<u64>) {
+    /// Converges tracking for `path` given its current socket inode
+    /// (`replaced`: the previous socket at `path` was unlinked meanwhile).
+    /// A new socket at a tracked path is handshaken while the registration
+    /// of the previous one stays committed ([`Self::add`] swaps it); so is a
+    /// socket at an untracked path the registry already holds a driver for
+    /// (a watcher restarted over an existing registry).
+    async fn observe(&mut self, path: PathBuf, ino: Option<u64>, replaced: bool) {
         match (self.tracked.get(&path).map(|t| t.ino), ino) {
-            (Some(old), Some(new)) if old == new => {}
+            (Some(old), Some(new)) if old == new && !replaced => {}
             (Some(_), Some(new)) => {
-                self.remove(&path);
-                self.add(path, new).await;
+                let prior = self.tracked.remove(&path).and_then(|t| t.driver.or(t.kept));
+                self.add(path, new, prior).await;
             }
-            (None, Some(new)) => self.add(path, new).await,
+            (None, Some(new)) => {
+                let prior = self.registered_through(&path);
+                self.add(path, new, prior).await;
+            }
             (Some(_), None) => self.remove(&path),
             (None, None) => {}
         }
@@ -527,46 +596,39 @@ impl PluginWatcher {
         let Some(t) = self.tracked.remove(path) else {
             return;
         };
-        if let Some(driver) = t.driver {
-            if self.registry.deregister(&driver, Some(path)) {
-                self.emit(WatcherEvent::Deregistered {
-                    driver,
-                    socket: path.to_owned(),
-                });
-            }
+        for driver in [t.driver, t.kept].into_iter().flatten() {
+            self.deregister_from(driver, path);
         }
     }
 
-    async fn add(&mut self, path: PathBuf, ino: u64) {
+    /// The registered driver announced through the socket at `path`, if any.
+    fn registered_through(&self, path: &Path) -> Option<String> {
+        self.registry.names().into_iter().find(|name| {
+            self.registry
+                .get(name)
+                .is_some_and(|d| d.registration_socket == path)
+        })
+    }
+
+    /// Deregisters `driver` if it is still registered through `path`.
+    fn deregister_from(&self, driver: String, path: &Path) {
+        if self.registry.deregister(&driver, Some(path)) {
+            self.emit(WatcherEvent::Deregistered {
+                driver,
+                socket: path.to_owned(),
+            });
+        }
+    }
+
+    /// Handshakes the socket at `path`; `prior` is the driver registered
+    /// through a previous socket at `path`, kept committed unless the new
+    /// socket is accepted (then it is replaced, or deregistered when the
+    /// new socket serves another driver).
+    async fn add(&mut self, path: PathBuf, ino: u64, prior: Option<String>) {
         let reg = RegistrationClient::new(path.clone(), self.config.rpc_timeout);
-        let mut retryable = false;
-        let driver = match self.handshake(&reg, &path).await {
-            Ok(driver) => {
-                let name = driver.name.clone();
-                self.registry.register(driver);
-                match reg.notify_registration_status(true, "").await {
-                    Ok(()) => {
-                        self.emit(WatcherEvent::Registered {
-                            driver: name.clone(),
-                            socket: path.clone(),
-                        });
-                        Some(name)
-                    }
-                    Err(e) => {
-                        // The plugin never learnt it is registered: roll back
-                        // and retry with backoff while the socket exists.
-                        self.registry.deregister(&name, Some(&path));
-                        retryable = true;
-                        self.emit(WatcherEvent::Rejected {
-                            socket: path.clone(),
-                            error: format!("NotifyRegistrationStatus: {e}"),
-                        });
-                        None
-                    }
-                }
-            }
+        let (driver, retryable) = match self.handshake(&reg, &path).await {
+            Ok(driver) => Box::pin(self.publish(&reg, &path, driver)).await,
             Err(status) => {
-                retryable = status.is_transient();
                 let error = status.message().to_owned();
                 // Best effort: the plugin may already be gone.
                 let _notified = reg.notify_registration_status(false, &error).await;
@@ -574,19 +636,91 @@ impl PluginWatcher {
                     socket: path.clone(),
                     error,
                 });
+                (None, status.is_transient())
+            }
+        };
+        let kept = match (&driver, prior) {
+            (None, prior) => prior,
+            (Some(name), Some(prior)) if *name != prior => {
+                self.deregister_from(prior, &path);
                 None
             }
+            (Some(_), _) => None,
         };
         self.tracked.insert(
             path,
             Tracked {
                 ino,
                 driver,
+                kept,
                 retryable,
                 failures: 1,
                 next_retry: Instant::now() + retry_delay(&self.config, 1),
             },
         );
+    }
+
+    /// Runs the hook on the handshaken candidate, commits it into the
+    /// registry and acknowledges the registration. Returns the registered
+    /// name (`None` when rejected or rolled back) and whether a failure is
+    /// retryable.
+    async fn publish(
+        &mut self,
+        reg: &RegistrationClient,
+        path: &Path,
+        driver: RegisteredCsiDriver,
+    ) -> (Option<String>, bool) {
+        let name = driver.name.clone();
+        let candidate = Arc::new(driver);
+        if let Err(status) = self.run_hook(Arc::clone(&candidate)).await {
+            // Never committed: an existing registration of `name` stays.
+            let error = format!("register CSI driver {name}: {}", status.message());
+            let _notified = reg.notify_registration_status(false, &error).await;
+            self.emit(WatcherEvent::Rejected {
+                socket: path.to_owned(),
+                error,
+            });
+            return (None, status.is_transient());
+        }
+        let replaced = self.registry.register_arc(Arc::clone(&candidate));
+        match reg.notify_registration_status(true, "").await {
+            Ok(()) => {
+                self.emit(WatcherEvent::Registered {
+                    driver: name.clone(),
+                    socket: path.to_owned(),
+                });
+                (Some(name), false)
+            }
+            Err(e) => {
+                // The plugin never learnt it is registered: undo the commit
+                // (restoring the entry it replaced, if the candidate is
+                // still current) and retry with backoff while the socket
+                // exists.
+                let _rolled_back = self.registry.rollback(&candidate, replaced);
+                self.emit(WatcherEvent::Rejected {
+                    socket: path.to_owned(),
+                    error: format!("NotifyRegistrationStatus: {e}"),
+                });
+                (None, true)
+            }
+        }
+    }
+
+    /// Runs the registration hook (if any) on `candidate`, bounded by
+    /// [`PluginWatcherConfig::hook_timeout`].
+    async fn run_hook(&self, candidate: Arc<RegisteredCsiDriver>) -> Result<(), Status> {
+        let Some(hook) = self.hook.as_ref() else {
+            return Ok(());
+        };
+        let name = candidate.name.clone();
+        let timeout = self.config.hook_timeout;
+        match tokio::time::timeout(timeout, hook.before_commit(candidate)).await {
+            Ok(res) => res,
+            Err(_elapsed) => Err(Status::new(
+                Code::DeadlineExceeded,
+                format!("publishing driver {name} timed out after {timeout:?}"),
+            )),
+        }
     }
 
     async fn get_info_with_retry(

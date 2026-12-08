@@ -409,3 +409,66 @@ fn an_allocated_empty_wal_segment_never_skips_the_checkpoint_preflight() {
     assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
     assert_eq!(fs::read(&seg).unwrap(), allocated);
 }
+
+#[test]
+fn restored_open_and_cold_save_accept_flags_one_ttl_checkpoint() {
+    use rk_raft_store::CHECKPOINT_FLAG_TTLS;
+    use rk_raft_store_snapshot::{load_verified, save_data_dir};
+    use rk_store_api::{ExpectRev, TxnRequest, TxnReturnFlags, WriteOp};
+
+    use crate::common::dopts;
+
+    let root = test_dir("flags1-preflight");
+    let (head, es) = synthetic(3);
+    let snap = root.join("s.rksnap");
+    write_snap(&snap, head, &es);
+    let voters = parse_initial_cluster("n1=http://h:1").unwrap();
+    let d = root.join("d");
+    restore(&snap, &voters, &one("n1", &d), &RestoreOptions::default()).unwrap();
+
+    // Open the manifest-restored voter, write a TTL-leased Event, and publish a
+    // newer checkpoint carrying CHECKPOINT_FLAG_TTLS (flags == 1).
+    let (_, store, _) = open_restored_single_voter(&d, wal_cfg(), RaftConfig::default()).unwrap();
+    store
+        .txn_blocking(TxnRequest {
+            key: Bytes::from_static(b"/registry/events/default/flags1-ev"),
+            expect: ExpectRev::Absent,
+            op: WriteOp::Put {
+                value: Bytes::from_static(b"ttl-ev"),
+                ttl_secs: Some(3600),
+                rv_offset: None,
+            },
+            return_flags: TxnReturnFlags::default(),
+        })
+        .unwrap();
+    let ckpt_idx = block_on(store.checkpoint()).unwrap();
+    store.shutdown();
+    drop(store);
+
+    let ckpt_bytes = fs::read(
+        d.join(CHECKPOINT_SUBDIR)
+            .join(checkpoint_file_name(ckpt_idx, false)),
+    )
+    .unwrap();
+    assert_eq!(
+        u16::from_le_bytes([ckpt_bytes[6], ckpt_bytes[7]]),
+        CHECKPOINT_FLAG_TTLS
+    );
+
+    // 1. Next manifest-aware open must accept the valid flags==1 checkpoint.
+    let (_, reopened, _) =
+        open_restored_single_voter(&d, wal_cfg(), RaftConfig::default()).unwrap();
+    reopened.shutdown();
+    drop(reopened);
+
+    // 2. Cold save of the restored data dir must also accept the valid flags==1
+    //    checkpoint and preserve the 3600s lease in the archive.
+    let cold_out = root.join("cold-after-flags1.rksnap");
+    save_data_dir(&d, &cold_out, &dopts(), &SaveOptions::default()).unwrap();
+    let loaded = load_verified(&cold_out).unwrap();
+    assert!(
+        loaded.ttls.iter().any(|&(_, ttl)| ttl == 3600),
+        "cold save must preserve the 3600s TTL from the flags==1 checkpoint: {:?}",
+        loaded.ttls
+    );
+}

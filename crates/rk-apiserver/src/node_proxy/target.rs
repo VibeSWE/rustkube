@@ -30,10 +30,12 @@ impl Host {
 }
 
 /// How an upstream is reached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Via {
-    /// Verified-kubelet mTLS transport.
-    Kubelet,
+    /// Verified-kubelet mTLS transport to the kubelet of `node`: besides
+    /// the chain / address verification, its serving leaf must identify
+    /// `node` itself (see `transport::kubelet_leaf_identifies`).
+    Kubelet { node: String },
     /// Plain (`http:`) or backend-CA verified (`https:`) proxy transport
     /// (non-kubelet node ports).
     Backend { https: bool },
@@ -186,6 +188,8 @@ pub const KUBELET_WEBSOCKETS_FEATURE: &str = "ExtendWebSocketsToKubelet";
 /// A kubelet's address, port and declared streaming capability.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KubeletEndpoint {
+    /// The `Node` name (the identity its serving certificate must carry).
+    pub(crate) node: String,
     pub(crate) host: Host,
     pub(crate) port: u16,
     /// The node declares [`KUBELET_WEBSOCKETS_FEATURE`].
@@ -233,6 +237,7 @@ pub(crate) async fn kubelet_endpoint<S: KvStore>(
         .iter()
         .any(|f| f == KUBELET_WEBSOCKETS_FEATURE);
     Ok(KubeletEndpoint {
+        node: node_name.to_owned(),
         host: Host::parse(&host.address),
         port,
         websockets,
@@ -465,10 +470,11 @@ fn random_index(n: usize) -> usize {
     usize::try_from(r % u64::try_from(n).unwrap_or(u64::MAX)).unwrap_or(0)
 }
 
-/// `nodes/proxy` target: the kubelet (no port, or the kubelet port) over the
-/// verified kubelet transport, else `scheme://address:port` over the proxy
-/// transport.
+/// `nodes/proxy` target: the kubelet of `node` (no port, or the kubelet
+/// port) over the verified kubelet transport, else `scheme://address:port`
+/// over the proxy transport.
 pub(crate) fn node_proxy_target(
+    node: &str,
     kubelet: (Host, u16),
     scheme: &str,
     port: &str,
@@ -476,7 +482,9 @@ pub(crate) fn node_proxy_target(
     let (host, kport) = kubelet;
     if port.is_empty() || numeric_port(port) == Some(kport) {
         return Ok(Upstream {
-            via: Via::Kubelet,
+            via: Via::Kubelet {
+                node: node.to_owned(),
+            },
             host,
             port: kport,
             proxyable_only: true,
@@ -608,13 +616,16 @@ mod tests {
     #[test]
     fn node_targets() {
         let k = (Host::Ip("10.0.0.9".parse().unwrap()), 10250);
-        let t = node_proxy_target(k.clone(), "", "").unwrap();
-        assert_eq!((t.via, t.port), (Via::Kubelet, 10250));
-        let t = node_proxy_target(k.clone(), "", "10250").unwrap();
-        assert_eq!(t.via, Via::Kubelet);
-        let t = node_proxy_target(k.clone(), "https", "9100").unwrap();
-        assert_eq!((t.via, t.port), (Via::Backend { https: true }, 9100));
+        let kubelet = Via::Kubelet {
+            node: "n1".to_owned(),
+        };
+        let t = node_proxy_target("n1", k.clone(), "", "").unwrap();
+        assert_eq!((&t.via, t.port), (&kubelet, 10250));
+        let t = node_proxy_target("n1", k.clone(), "", "10250").unwrap();
+        assert_eq!(t.via, kubelet);
+        let t = node_proxy_target("n1", k.clone(), "https", "9100").unwrap();
+        assert_eq!((&t.via, t.port), (&Via::Backend { https: true }, 9100));
         assert_eq!(t.authority(), "10.0.0.9:9100");
-        assert_eq!(node_proxy_target(k, "", "x").unwrap_err().code(), 400);
+        assert_eq!(node_proxy_target("n1", k, "", "x").unwrap_err().code(), 400);
     }
 }
