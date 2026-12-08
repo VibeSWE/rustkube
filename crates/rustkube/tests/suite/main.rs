@@ -26,6 +26,7 @@ use rk_store_api::{KvEntry, Revision, TxnOutcome, TxnRequest};
 use rk_wal::{Geometry, LinuxStoreConfig};
 
 mod agent_join;
+mod export_snapshot;
 mod import_snapshot;
 mod native_ctl;
 

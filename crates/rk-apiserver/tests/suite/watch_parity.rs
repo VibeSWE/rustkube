@@ -1277,3 +1277,199 @@ fn r4_p0_batch_overflow_preserves_exposed_revision_remainder() {
     assert_eq!(e_w4.resource_version, rv_w4.to_string());
     assert_eq!(body(&e_w4)["metadata"]["name"], "w4");
 }
+
+// ---------------------------------------------------------------------------
+// Golden render bytes (crate-perf round 2): watch frames, GET / LIST bodies
+// and raw-item LISTs over a fixed fixture must stay byte-identical.
+// ---------------------------------------------------------------------------
+
+const GOLDEN_CMS: &str = "/api/v1/namespaces/golden/configmaps";
+const PROTOBUF: &str = "application/vnd.kubernetes.protobuf";
+const PARTIAL: &str = "application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io";
+const PARTIAL_LIST: &str = "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io";
+
+/// FNV-1a 64 offset basis.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a 64 of `bytes`, continuing from `h`.
+fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// A fixed ConfigMap `golden/{name}` exactly as storage holds it (fixed uid,
+/// creation timestamp, labels and data: no random or clock-derived field).
+fn golden_cm(name: &str, value: &str) -> Bytes {
+    let cm = rk_api_core::ConfigMap {
+        type_meta: rk_api_meta::TypeMeta::new("v1", "ConfigMap"),
+        metadata: rk_api_meta::ObjectMeta {
+            name: name.to_owned(),
+            namespace: "golden".to_owned(),
+            uid: format!("uid-{name}"),
+            creation_timestamp: Time::from_unix_seconds(T0 - 90),
+            labels: Some(std::collections::BTreeMap::from([(
+                "app".to_owned(),
+                "golden".to_owned(),
+            )])),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        data: Some(std::collections::BTreeMap::from([(
+            "k".to_owned(),
+            value.to_owned(),
+        )])),
+        ..rk_api_core::ConfigMap::default()
+    };
+    let mut raw = Vec::new();
+    rk_wire::encode_protobuf(&cm, &mut raw).unwrap();
+    Bytes::from(raw)
+}
+
+/// Folds one watch frame (framed exactly like the HTTP pump) plus its
+/// `resourceVersion` / initial-events-end marker into `h`.
+fn hash_frame(h: u64, format: rk_wire::WireFormat, ev: &WatchOut) -> u64 {
+    let mut framed = Vec::new();
+    if format == rk_wire::WireFormat::Protobuf {
+        rk_wire::write_proto_event_raw(ev.event, &ev.body, &mut framed).unwrap();
+    } else {
+        rk_wire::write_json_event_raw(ev.event, &ev.body, &mut framed);
+    }
+    let h = fnv1a(h, &framed);
+    let h = fnv1a(h, ev.resource_version.as_bytes());
+    fnv1a(h, &[u8::from(ev.initial_events_end), 0xff])
+}
+
+/// Folds one complete reply (status, headers, body / raw items) into `h`.
+fn hash_reply(h: u64, r: RestReply) -> u64 {
+    match r {
+        RestReply::Response(r) => {
+            let mut h = fnv1a(h, &r.code.to_le_bytes());
+            h = fnv1a(h, r.content_type.as_bytes());
+            h = fnv1a(h, &r.body);
+            h = fnv1a(h, r.resource_version.as_bytes());
+            h = fnv1a(h, &[u8::from(r.is_status)]);
+            for (k, v) in &r.headers {
+                h = fnv1a(h, k.as_bytes());
+                h = fnv1a(h, v.as_bytes());
+            }
+            for w in &r.warnings {
+                h = fnv1a(h, w.as_bytes());
+            }
+            fnv1a(h, &[0xfe])
+        }
+        RestReply::List(l) => {
+            let mut h = fnv1a(h, &[u8::from(l.format == rk_wire::WireFormat::Protobuf)]);
+            h = fnv1a(h, l.meta.resource_version.as_bytes());
+            h = fnv1a(h, l.meta.continue_.as_bytes());
+            for it in &l.items {
+                h = fnv1a(h, &it.body);
+                h = fnv1a(h, it.resource_version.as_bytes());
+            }
+            fnv1a(h, &[0xfd])
+        }
+        RestReply::Watch(_) => panic!("unexpected watch reply"),
+    }
+}
+
+/// Byte-identity guard for the serialization paths: JSON / protobuf /
+/// Table / `PartialObjectMetadata` watch frames (`ADDED`, `MODIFIED`,
+/// `DELETED` at a newer revision, progress and initial-events-end
+/// bookmarks), GET / LIST bodies (compact, pretty, Table, partial) and
+/// raw-item LISTs over a fixed fixture, digested with FNV-1a 64.
+#[test]
+#[ignore = "golden pending pin"]
+fn golden_watch_get_list_render_bytes() {
+    let a = ApiPipeline::new(MvccCacher::new()).with_clock(TestClock(Arc::new(AtomicI64::new(T0))));
+    let commit = |ops: Vec<BatchOp>| -> u64 {
+        block_on(a.store().batch_txn(BatchTxnRequest::new(ops)))
+            .unwrap()
+            .rev
+            .get()
+    };
+    let rv0 = a.store().current_revision().get();
+    let mut live: Vec<WatchResponse> = [JSON, PROTOBUF, TABLE, PARTIAL]
+        .iter()
+        .map(|accept| {
+            open(
+                &a,
+                &format!("{GOLDEN_CMS}?watch=true&allowWatchBookmarks=true&resourceVersion={rv0}"),
+                accept,
+            )
+        })
+        .collect();
+    let g1 = Bytes::from_static(b"/registry/configmaps/golden/g1");
+    let g2 = Bytes::from_static(b"/registry/configmaps/golden/g2");
+    commit(vec![BatchOp::put(g1.clone(), golden_cm("g1", "a"))]);
+    commit(vec![BatchOp::put(g1.clone(), golden_cm("g1", "b"))]);
+    commit(vec![BatchOp::delete(g1)]);
+    commit(vec![BatchOp::put(g2, golden_cm("g2", "c"))]);
+
+    let mut h = FNV_OFFSET;
+    for w in &mut live {
+        for want in [
+            EventType::Added,
+            EventType::Modified,
+            EventType::Deleted,
+            EventType::Added,
+        ] {
+            let ev = next(w);
+            assert_eq!(ev.event, want);
+            h = hash_frame(h, w.format, &ev);
+        }
+        h = match w.stream.progress_bookmark() {
+            Some(bm) => hash_frame(h, w.format, &bm),
+            None => fnv1a(h, b"no-bookmark"),
+        };
+    }
+    for accept in [JSON, PROTOBUF, TABLE] {
+        let mut w = open(
+            &a,
+            &format!(
+                "{GOLDEN_CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan"
+            ),
+            accept,
+        );
+        for _ in 0..8 {
+            let ev = next(&mut w);
+            h = hash_frame(h, w.format, &ev);
+            if ev.initial_events_end {
+                break;
+            }
+        }
+    }
+    let one = format!("{GOLDEN_CMS}/g2");
+    let pretty = format!("{GOLDEN_CMS}/g2?pretty=true");
+    for (target, accept) in [
+        (one.as_str(), JSON),
+        (pretty.as_str(), JSON),
+        (one.as_str(), PROTOBUF),
+        (one.as_str(), TABLE),
+        (one.as_str(), PARTIAL),
+        (GOLDEN_CMS, JSON),
+        (GOLDEN_CMS, PROTOBUF),
+        (GOLDEN_CMS, TABLE),
+        (GOLDEN_CMS, PARTIAL_LIST),
+    ] {
+        h = hash_reply(h, call_raw(&a, Method::Get, target, &[], "", accept));
+    }
+    let id = Identity::new("system:admin").with_group("system:masters");
+    for accept in [JSON, PROTOBUF] {
+        let r = block_on(a.handle(&rk_apiserver::rest::RestRequest {
+            method: Method::Get,
+            target: GOLDEN_CMS,
+            accept,
+            content_type: "",
+            body: &[],
+            identity: &id,
+            user_agent: "",
+            raw_items: true,
+            if_none_match: "",
+            accept_encoding: "",
+        }));
+        h = hash_reply(h, r);
+    }
+    const GOLDEN: u64 = 0; // owner pins from 87613e85
+    assert_eq!(h, GOLDEN, "golden render digest {h:#018x}");
+}

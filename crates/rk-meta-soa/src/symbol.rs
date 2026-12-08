@@ -46,8 +46,16 @@ struct Slot {
     live: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of [`hash_bytes`] calls on the current thread (perf probe).
+    static HASH_BYTES_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 #[inline]
 fn hash_bytes(bytes: &[u8]) -> u64 {
+    #[cfg(test)]
+    HASH_BYTES_CALLS.with(|c| c.set(c.get() + 1));
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         h ^= u64::from(b);
@@ -115,8 +123,16 @@ impl SymbolTable {
     }
 
     fn find_slot(&self, bytes: &[u8]) -> Option<SymId> {
+        self.find_slot_hashed(bytes, hash_bytes(bytes))
+    }
+
+    /// [`Self::find_slot`] with the caller's precomputed `hash_bytes(bytes)`.
+    ///
+    /// The hash is the full 64-bit value (independent of table size), so it stays
+    /// valid across [`Self::maybe_rehash`].
+    fn find_slot_hashed(&self, bytes: &[u8], hash: u64) -> Option<SymId> {
         let mask = self.table.len() - 1;
-        let mut idx = (hash_bytes(bytes) as usize) & mask;
+        let mut idx = (hash as usize) & mask;
         while let Some(&entry) = self.table.get(idx) {
             if entry == BUCKET_EMPTY {
                 return None;
@@ -134,8 +150,13 @@ impl SymbolTable {
     }
 
     fn insert_bucket(&mut self, bytes: &[u8], raw_id: u32) {
+        self.insert_bucket_hashed(hash_bytes(bytes), raw_id);
+    }
+
+    /// [`Self::insert_bucket`] with a precomputed `hash_bytes` of the symbol text.
+    fn insert_bucket_hashed(&mut self, hash: u64, raw_id: u32) {
         let mask = self.table.len() - 1;
-        let mut idx = (hash_bytes(bytes) as usize) & mask;
+        let mut idx = (hash as usize) & mask;
         while let Some(bucket) = self.table.get_mut(idx) {
             let entry = *bucket;
             if entry == BUCKET_EMPTY || entry == BUCKET_TOMBSTONE {
@@ -197,9 +218,12 @@ impl SymbolTable {
     }
 
     /// Intern `s`, marking it live in the current epoch.
+    ///
+    /// Hashes `s` exactly once: the lookup hash is reused for the insert probe.
     pub fn intern(&mut self, s: &str) -> SymId {
         let bytes = s.as_bytes();
-        if let Some(id) = self.find_slot(bytes) {
+        let hash = hash_bytes(bytes);
+        if let Some(id) = self.find_slot_hashed(bytes, hash) {
             self.touch(id);
             return id;
         }
@@ -225,7 +249,7 @@ impl SymbolTable {
             SymId(idx)
         };
         self.live_count += 1;
-        self.insert_bucket(bytes, id.0);
+        self.insert_bucket_hashed(hash, id.0);
         id
     }
 
@@ -440,6 +464,80 @@ mod tests {
         assert!(
             t.memory_bytes() < peak_bytes / 2,
             "compaction should reclaim transient arena memory"
+        );
+    }
+
+    /// Single-hash `intern` stays consistent with `lookup` / `resolve` across table
+    /// growth rehashes, sweeps, tombstones and `SymId` recycling.
+    #[test]
+    fn intern_single_hash_consistent_across_growth_and_recycling() {
+        let mut t = SymbolTable::new();
+        let names: Vec<String> = (0..5_000).map(|i| format!("sym-{i}")).collect();
+        let ids: Vec<SymId> = names.iter().map(|s| t.intern(s)).collect();
+        for (s, &id) in names.iter().zip(&ids) {
+            assert_eq!(t.lookup(s), Some(id));
+            assert_eq!(t.intern(s), id, "re-intern returns the same id");
+        }
+        t.advance_epoch();
+        for &id in ids.iter().step_by(2) {
+            t.touch(id);
+        }
+        assert_eq!(t.sweep(), 2_500);
+        let fresh: Vec<String> = (0..2_500).map(|i| format!("fresh-{i}")).collect();
+        let fresh_ids: Vec<SymId> = fresh.iter().map(|s| t.intern(s)).collect();
+        for (i, (s, &id)) in names.iter().zip(&ids).enumerate() {
+            if i % 2 == 0 {
+                assert_eq!(t.lookup(s), Some(id));
+                assert_eq!(t.resolve(id), Some(s.as_str()));
+            } else {
+                assert_eq!(t.lookup(s), None);
+            }
+        }
+        for (s, &id) in fresh.iter().zip(&fresh_ids) {
+            assert_eq!(t.lookup(s), Some(id));
+            assert_eq!(t.resolve(id), Some(s.as_str()));
+        }
+        assert_eq!(t.len(), 1 + 2_500 + 2_500);
+    }
+
+    fn hash_bytes_calls() -> usize {
+        HASH_BYTES_CALLS.with(core::cell::Cell::get)
+    }
+
+    /// Perf probe: [`hash_bytes`] calls for interning ONE brand-new symbol into a
+    /// table that needs no growth rehash.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_intern_one_new_symbol_hash_calls() {
+        let mut t = SymbolTable::new();
+        let before = hash_bytes_calls();
+        let id = t.intern("brand-new-symbol");
+        let n = hash_bytes_calls() - before;
+        assert_eq!(t.resolve(id), Some("brand-new-symbol"));
+        const INTERN_ONE_NEW_HASH_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= INTERN_ONE_NEW_HASH_CALLS_BUDGET,
+            "INTERN_ONE_NEW_HASH_CALLS measured {n}"
+        );
+    }
+
+    /// Perf probe: [`hash_bytes`] calls for interning 10k brand-new symbols
+    /// (includes the amortized growth rehashes, which this item does not change).
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_intern_10k_new_symbols_hash_calls() {
+        let mut t = SymbolTable::new();
+        let names: Vec<String> = (0..10_000).map(|i| format!("pod-{i:05}")).collect();
+        let before = hash_bytes_calls();
+        for s in &names {
+            t.intern(s);
+        }
+        let n = hash_bytes_calls() - before;
+        assert_eq!(t.len(), 10_001);
+        const INTERN_10K_NEW_HASH_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= INTERN_10K_NEW_HASH_CALLS_BUDGET,
+            "INTERN_10K_NEW_HASH_CALLS measured {n}"
         );
     }
 }

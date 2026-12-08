@@ -161,6 +161,18 @@ fn decrypt_opt(cfg: &EncryptionConfig, entry: &mut Option<KvEntry>) -> Result<()
     }
 }
 
+/// [`decrypt_opt`] on a shared `prev`: copy-on-write, so a value the inner store
+/// still shares (its history / tree) is never decrypted in place.
+fn decrypt_shared_opt(
+    cfg: &EncryptionConfig,
+    entry: &mut Option<Arc<KvEntry>>,
+) -> Result<(), KmsError> {
+    match entry {
+        Some(e) => cfg.decrypt_in_place(Arc::make_mut(e)),
+        None => Ok(()),
+    }
+}
+
 /// Restores the written plaintext into `current` (or decrypts what the store returned).
 fn restore_current(
     cfg: &EncryptionConfig,
@@ -769,7 +781,7 @@ impl<S: KvStore> EncryptedKvStore<S> {
         let mut resp = Fenced::new(token, async move { inner.batch_txn(req).await }).await?;
         let rev = resp.rev;
         for (r, plain) in resp.results.iter_mut().zip(plains) {
-            decrypt_opt(&cfg, &mut r.prev).map_err(committed_err(rev))?;
+            decrypt_shared_opt(&cfg, &mut r.prev).map_err(committed_err(rev))?;
             restore_current(&cfg, &mut r.current, plain).map_err(committed_err(rev))?;
         }
         Ok(resp)
@@ -985,7 +997,7 @@ fn decrypt_event(cfg: &EncryptionConfig, ev: &mut WatchEvent) -> Result<(), KmsE
         WatchEvent::Added { entry } => cfg.decrypt_in_place(entry),
         WatchEvent::Modified { entry, prev } => {
             cfg.decrypt_in_place(entry)?;
-            cfg.decrypt_in_place(prev)
+            cfg.decrypt_in_place(Arc::make_mut(prev))
         }
         WatchEvent::Deleted { prev, .. } => cfg.decrypt_in_place(prev),
         WatchEvent::Bookmark { .. } => Ok(()),

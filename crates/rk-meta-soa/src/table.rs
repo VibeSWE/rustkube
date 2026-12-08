@@ -15,9 +15,10 @@
 //! * **True K8s lexical ordering**: [`HotMetaTable::list_lexical`] orders by actual
 //!   UTF-8 `(namespace, name)` bytes rather than `SymId` insertion order.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use crate::hash::FxMixBuildHasher;
 use crate::selector::{LabelSelector, Op, bloom_key_bit, bloom_may_match, bloom_pair_bits};
 use crate::symbol::{SymId, SymbolTable};
 
@@ -46,6 +47,47 @@ impl Hasher for IdentityU64Hasher {
 }
 
 type PrehashedU64Map<V> = HashMap<u64, V, BuildHasherDefault<IdentityU64Hasher>>;
+
+/// `(gvk, ns, name)` -> row index map backing [`HotMetaTable`] point lookups.
+///
+/// A SwissTable keyed by [`FxMixBuildHasher`]: one hash plus (almost always) one
+/// key compare per lookup, instead of a branchy B-tree descent (~log2(n) compares
+/// and one cache miss per level).
+///
+/// * **Order:** only `get` / `insert` / `remove` are ever used. Nothing iterates
+///   the index or does range/first/last scans; ordered listing
+///   ([`HotMetaTable::list_lexical`]) sorts the SoA columns by resolved UTF-8
+///   bytes itself, so iteration order is unobservable.
+/// * **HashDoS:** keys are `(u16 gvk, SymId, SymId)`, i.e. interner-assigned dense
+///   slot indices that never depend on string content, so clients cannot pick
+///   hashed values (see [`crate::hash`]). The hasher is unseeded and therefore
+///   deterministic across runs.
+///
+/// Generic over the key so the test-only counting probe measures exactly the
+/// production map type.
+type ObjectIndex<K> = HashMap<K, u32, FxMixBuildHasher>;
+
+/// One `ObjectIndex` slot: a 12-byte [`ObjectKey`] plus its `u32` row index.
+const INDEX_ENTRY_BYTES: usize = core::mem::size_of::<(ObjectKey, u32)>();
+const _: () = assert!(
+    INDEX_ENTRY_BYTES <= 16,
+    "ObjectIndex entries must stay 16 B"
+);
+/// SwissTable trailing control-byte group (one SSE2 group).
+const INDEX_CTRL_GROUP_BYTES: usize = 16;
+
+/// Estimated heap bytes of an [`ObjectIndex`] reporting `capacity` usable slots.
+///
+/// SwissTable keeps `buckets` = a power of two (min 4) with a 7/8 max load, so
+/// `capacity` ~= `buckets * 7 / 8`; each bucket costs one entry plus one control
+/// byte, plus one trailing control group. Empty maps own no heap.
+fn index_heap_bytes(capacity: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    let buckets = (capacity.saturating_mul(8) / 7).next_power_of_two().max(4);
+    buckets * (INDEX_ENTRY_BYTES + 1) + INDEX_CTRL_GROUP_BYTES
+}
 
 /// Row flag: object has a deletion timestamp.
 pub const FLAG_TERMINATING: u16 = 1 << 0;
@@ -289,7 +331,7 @@ pub struct HotMetaTable {
     col_ns: Vec<SymId>,
     col_bloom: Vec<u64>,
     col_label_set: Vec<u32>,
-    index: BTreeMap<ObjectKey, u32>,
+    index: ObjectIndex<ObjectKey>,
     /// Flat arena of `(key, value)` label pairs, sorted by key within each set.
     labels: Vec<(SymId, SymId)>,
     /// Deduplicated label sets; slot 0 is permanently the empty label set.
@@ -324,7 +366,7 @@ impl HotMetaTable {
             col_ns: Vec::new(),
             col_bloom: Vec::new(),
             col_label_set: Vec::new(),
-            index: BTreeMap::new(),
+            index: ObjectIndex::default(),
             labels: Vec::new(),
             label_sets: vec![empty_set],
             label_set_by_hash: PrehashedU64Map::default(),
@@ -366,7 +408,7 @@ impl HotMetaTable {
             + self.label_sets.capacity() * core::mem::size_of::<LabelSetEntry>()
             + self.free_label_sets.capacity() * core::mem::size_of::<u32>()
             + self.scratch_pairs.capacity() * core::mem::size_of::<(SymId, SymId)>()
-            + self.index.len() * 32
+            + index_heap_bytes(self.index.capacity())
     }
 
     /// Current number of pairs stored in the label arena (for fragmentation/dedup tests).
@@ -1222,5 +1264,207 @@ mod tests {
                 .collect();
             assert_eq!(names, want, "for {expr}");
         }
+    }
+
+    /// Locks the [`HotMetaTable::memory_bytes`] formula, including the SwissTable
+    /// estimate for the hashed object index.
+    #[test]
+    fn memory_bytes_formula_is_locked() {
+        assert_eq!(INDEX_ENTRY_BYTES, 16);
+        assert_eq!(index_heap_bytes(0), 0);
+        assert_eq!(index_heap_bytes(3), 4 * 17 + 16);
+        assert_eq!(index_heap_bytes(7), 8 * 17 + 16);
+        assert_eq!(index_heap_bytes(14), 16 * 17 + 16);
+        assert_eq!(index_heap_bytes(28), 32 * 17 + 16);
+        assert_eq!(index_heap_bytes(14_336), 16_384 * 17 + 16);
+
+        let (_syms, t) = seeded_table();
+        assert!(t.index.capacity() >= 16);
+        let expected = t.rows.capacity() * 64
+            + t.col_gvk.capacity() * 2
+            + t.col_flags.capacity() * 2
+            + t.col_ns.capacity() * 4
+            + t.col_bloom.capacity() * 8
+            + t.col_label_set.capacity() * 4
+            + t.labels.capacity() * 8
+            + t.label_sets.capacity() * core::mem::size_of::<LabelSetEntry>()
+            + t.free_label_sets.capacity() * 4
+            + t.scratch_pairs.capacity() * 8
+            + index_heap_bytes(t.index.capacity());
+        assert_eq!(t.memory_bytes(), expected);
+        assert_eq!(
+            HotMetaTable::new().memory_bytes(),
+            core::mem::size_of::<LabelSetEntry>(),
+            "only the empty label set"
+        );
+    }
+
+    /// Equivalence: the hashed index answers every upsert / remove / get exactly like
+    /// an ordered reference model keyed by resolved strings, and every row is
+    /// reachable through the index at its own (swap-remove-updated) position.
+    #[test]
+    fn hashed_index_matches_ordered_reference_model() {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        let mut model: std::collections::BTreeMap<(u16, String, String), u64> =
+            std::collections::BTreeMap::new();
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for step in 0..20_000u64 {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let gvk = u16::try_from((x >> 60) % 3).unwrap();
+            let ns = format!("ns-{}", (x >> 40) % 7);
+            let name = format!("obj-{}", (x >> 20) % 500);
+            let key = (gvk, ns.clone(), name.clone());
+            if (x >> 8) % 4 == 0 {
+                let removed = t.remove(&syms, gvk, &ns, &name).map(|r| r.mod_rev);
+                assert_eq!(removed, model.remove(&key), "remove at step {step}");
+            } else {
+                let meta = ObjectMeta {
+                    gvk,
+                    namespace: &ns,
+                    name: &name,
+                    mod_rev: step,
+                    ..Default::default()
+                };
+                let inserted = t.upsert(&mut syms, &meta);
+                assert_eq!(
+                    inserted,
+                    model.insert(key, step).is_none(),
+                    "upsert at {step}"
+                );
+            }
+        }
+        assert_eq!(t.len(), model.len());
+        for ((gvk, ns, name), &rev) in &model {
+            let got = t.get(&syms, *gvk, ns, name).map(|r| r.mod_rev);
+            assert_eq!(got, Some(rev));
+        }
+        for (i, row) in t.rows().iter().enumerate() {
+            let ns = syms.resolve(row.ns).unwrap();
+            let name = syms.resolve(row.name).unwrap();
+            let got = t.get(&syms, row.gvk, ns, name).unwrap();
+            assert!(
+                core::ptr::eq(got, &t.rows()[i]),
+                "row {i} indexed elsewhere"
+            );
+        }
+    }
+
+    thread_local! {
+        /// Test-only count of `eq` / `cmp` / `hash` calls on [`CountingKey`].
+        static KEY_OPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    fn key_ops() -> usize {
+        KEY_OPS.with(core::cell::Cell::get)
+    }
+
+    fn bump_key_ops() {
+        KEY_OPS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Test-only [`ObjectKey`] wrapper that counts every comparison and hash the
+    /// [`ObjectIndex`] map performs on it.
+    #[derive(Copy, Clone, Debug)]
+    struct CountingKey(ObjectKey);
+
+    impl PartialEq for CountingKey {
+        fn eq(&self, other: &Self) -> bool {
+            bump_key_ops();
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for CountingKey {}
+
+    impl PartialOrd for CountingKey {
+        fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for CountingKey {
+        fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+            bump_key_ops();
+            self.0.cmp(&other.0)
+        }
+    }
+
+    impl core::hash::Hash for CountingKey {
+        fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+            bump_key_ops();
+            self.0.hash(state);
+        }
+    }
+
+    /// 10k objects spread over 10 namespaces, interned exactly like `upsert` does.
+    fn probe_keys(syms: &mut SymbolTable) -> Vec<ObjectKey> {
+        (0..10_000)
+            .map(|i| ObjectKey {
+                gvk: 1,
+                ns: syms.intern(&format!("ns-{}", i % 10)),
+                name: syms.intern(&format!("pod-{i:05}")),
+            })
+            .collect()
+    }
+
+    /// Perf probe: key `eq` + `cmp` + `hash` calls made by the production
+    /// [`ObjectIndex`] map type for 10k point lookups over a 10k-row index.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_index_key_ops_10k_lookups() {
+        let mut syms = SymbolTable::new();
+        let keys = probe_keys(&mut syms);
+        let mut index: ObjectIndex<CountingKey> = ObjectIndex::default();
+        for (i, &k) in keys.iter().enumerate() {
+            index.insert(CountingKey(k), u32::try_from(i).unwrap());
+        }
+        let before = key_ops();
+        let mut found = 0usize;
+        for (i, &k) in keys.iter().enumerate() {
+            if index.get(&CountingKey(k)).copied() == Some(u32::try_from(i).unwrap()) {
+                found += 1;
+            }
+        }
+        let n = key_ops() - before;
+        assert_eq!(found, 10_000);
+        const META_INDEX_KEY_OPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= META_INDEX_KEY_OPS_BUDGET,
+            "META_INDEX_KEY_OPS measured {n}"
+        );
+    }
+
+    /// Perf probe: [`HotMetaTable::memory_bytes`] for 10k rows (10 namespaces, one
+    /// shared label set).
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_memory_bytes_10k_rows() {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        for i in 0..10_000u32 {
+            let ns = format!("ns-{}", i % 10);
+            let name = format!("pod-{i:05}");
+            t.upsert(
+                &mut syms,
+                &ObjectMeta {
+                    gvk: 1,
+                    namespace: &ns,
+                    name: &name,
+                    labels: &[("app", "web")],
+                    mod_rev: u64::from(i),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(t.len(), 10_000);
+        let n = t.memory_bytes();
+        const META_TABLE_MEMORY_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= META_TABLE_MEMORY_BYTES_BUDGET,
+            "META_TABLE_MEMORY_BYTES measured {n}"
+        );
     }
 }

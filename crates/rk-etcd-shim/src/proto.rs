@@ -7,11 +7,16 @@
 /// `mvccpb` package messages (`KeyValue`, `Event`).
 pub mod mvccpb {
     /// Stored key/value entry with MVCC revisions and optional lease ID.
+    ///
+    /// `key` and `value` are [`bytes::Bytes`] (prost `bytes = "bytes"`): a range or
+    /// watch response shares the store's buffers instead of copying each one, and
+    /// the encoded wire bytes are identical to the `Vec<u8>` form (both are
+    /// length-delimited field 1 / field 5).
     #[derive(Clone, PartialEq, Eq, prost::Message)]
     pub struct KeyValue {
         /// Key in bytes. An empty key is not allowed.
-        #[prost(bytes = "vec", tag = "1")]
-        pub key: Vec<u8>,
+        #[prost(bytes = "bytes", tag = "1")]
+        pub key: bytes::Bytes,
         /// Revision of last creation on this key.
         #[prost(int64, tag = "2")]
         pub create_revision: i64,
@@ -23,12 +28,15 @@ pub mod mvccpb {
         #[prost(int64, tag = "4")]
         pub version: i64,
         /// Value held by the key, in bytes.
-        #[prost(bytes = "vec", tag = "5")]
-        pub value: Vec<u8>,
+        #[prost(bytes = "bytes", tag = "5")]
+        pub value: bytes::Bytes,
         /// ID of the lease that attached to key (0 if no lease).
         #[prost(int64, tag = "6")]
         pub lease: i64,
     }
+
+    // Two shared `Bytes` handles plus four `i64`s; `Vec` fields were 80 B.
+    const _: () = assert!(core::mem::size_of::<KeyValue>() <= 96);
 
     /// Watch event carrying the mutated key/value and optional previous version.
     #[derive(Clone, PartialEq, Eq, prost::Message)]

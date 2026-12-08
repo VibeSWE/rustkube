@@ -91,6 +91,8 @@ commands:
   ctl pods|ps|logs|exec                     inspect the native rustkube-rt runtime (no CRI facade)
                                             over --runtime-socket (default /run/rustkube/rt.sock)
   migrate import-snapshot <SOURCE>          import an etcd / K3s state.db / JSON snapshot
+  migrate export-snapshot <RKSNAP>          export a verified RKSNAP to a K3s etcd v3 snapshot
+  migrate verify-export   <SNAPSHOT>        verify an exported K3s etcd snapshot + manifest
   server [OPTIONS]                          run single-node or 3-voter HA control plane (rustkube-server-single)
   ha-pki --out DIR [--voters 1,2,3]         mint shared cluster PKI + Raft peer mTLS identities
   agent [OPTIONS]                           join a control plane as a worker node

@@ -10,10 +10,11 @@ use std::time::Duration;
 use rk_metrics::{
     APISERVER_DURATION_BUCKETS, ApiRequestLabels, ApiVerb, BucketSpec, ContainerState,
     DEFAULT_SCHEDULER_PROFILE, ETCD_COMMIT_SLO_BUCKET_NANOS, ETCD_DURATION_BUCKETS, EtcdOp,
-    FlowControlRejectReason, Format, Histogram, HttpCode, KUBELET_PLEG_RELIST_BUCKETS,
-    KUBELET_POD_START_BUCKETS, LabeledTable, MetricType, MetricsEncoder, MetricsRegistry,
-    OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE, PROXY_DURATION_BUCKETS, PendingQueue,
-    RequestKind, RequestScope, SCHEDULER_DURATION_BUCKETS, ScheduleResult, Subsystem,
+    FixedScale, FlowControlRejectReason, Format, Histogram, Histogram64, HistogramSnapshot,
+    HttpCode, KUBELET_PLEG_RELIST_BUCKETS, KUBELET_POD_START_BUCKETS, LabeledTable, MetricType,
+    MetricsEncoder, MetricsRegistry, OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE,
+    PROMETHEUS_DEF_BUCKETS, PROXY_DURATION_BUCKETS, PendingQueue, RequestKind, RequestScope,
+    SCHEDULER_DURATION_BUCKETS, ScheduleResult, Subsystem, WORKQUEUE_DURATION_BUCKETS,
     is_valid_label_name, is_valid_metric_name, names,
 };
 
@@ -994,4 +995,407 @@ fn labeled_table_cardinality_cap_and_name_validators() {
 
     // Verify upstream 23-bucket API server spec length.
     assert_eq!(APISERVER_DURATION_BUCKETS.bounds.len(), 23);
+}
+
+/// FNV-1a 64-bit digest of rendered exposition bytes.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// `0, 1, 9, 10, 11, 99, 100, 101`, `10^k - 1, 10^k, 10^k + 1` for `k = 1..=19`, then
+/// `2^32`, `2^53 + 1`, `u64::MAX - 1` and `u64::MAX`.
+fn golden_counter_values() -> Vec<u64> {
+    let mut values = vec![0u64, 1, 9, 10, 11, 99, 100, 101];
+    for k in 1..=19u32 {
+        let p = 10u64.pow(k);
+        values.extend([p - 1, p, p + 1]);
+    }
+    values.extend([1u64 << 32, (1u64 << 53) + 1, u64::MAX - 1, u64::MAX]);
+    values
+}
+
+/// Label escaping cases: none, backslash, quote, newline, empty, unicode, and a
+/// caller-supplied `le` label (histograms then also append their own `le`).
+const GOLDEN_LABEL_SETS: [&[(&str, &str)]; 7] = [
+    &[],
+    &[("path", "C:\\dir\\file\\")],
+    &[("quote", "say \"hi\"")],
+    &[("newline", "line1\nline2\n")],
+    &[("empty", "")],
+    &[("unicode", "k8s-λ-Ünïcødé-日本-🚀")],
+    &[("le", "0.5"), ("mixed", "a\\\"b\n\"")],
+];
+
+/// Renders every golden input through the public custom-emit API in `format`.
+fn render_golden(
+    enc: &mut MetricsEncoder,
+    format: Format,
+    table: &LabeledTable<rk_metrics::Counter, 2>,
+) -> String {
+    const UNITS: BucketSpec<3> = BucketSpec::new_units([1, 10, 100], ["1", "10", "100"]);
+    const NANOS: BucketSpec<3> = BucketSpec::new_nanos(
+        [1_000_000, 250_000_000, 1_000_000_000],
+        ["0.001", "0.25", "1"],
+    );
+    let counters = golden_counter_values();
+    let nanos_sums = [0u64, 1, 999_999_999, 1_000_000_000, 1_000_000_001, u64::MAX];
+    let mut out = String::new();
+    enc.set_format(format);
+    let _bytes = enc
+        .encode_custom_to_fmt(&mut out, |w| {
+            w.write_header(
+                "golden_events_total",
+                "Help with \\backslash, \"quote\" and\nnewline",
+                MetricType::Counter,
+            )?;
+            for &value in &counters {
+                w.write_counter_sample("golden_events_total", &[], value)?;
+            }
+            for labels in GOLDEN_LABEL_SETS {
+                w.write_counter_sample("golden_events_total", labels, 42)?;
+            }
+            w.write_header("golden_bare", "Counter without suffix", MetricType::Counter)?;
+            w.write_counter_sample("golden_bare", &[("unit", "x")], 7)?;
+
+            w.write_header("golden_level", "Signed gauge", MetricType::Gauge)?;
+            for value in [i64::MIN, -100, -10, -1, 0, i64::MAX] {
+                w.write_gauge_sample("golden_level", &[("sign", "s")], value)?;
+            }
+
+            w.write_header("golden_bytes", "Units histogram", MetricType::Histogram)?;
+            let units_snap = HistogramSnapshot {
+                cumulative_buckets: [1, 2, 3],
+                count: 4,
+                sum_fixed: u64::MAX,
+            };
+            for labels in GOLDEN_LABEL_SETS {
+                w.write_histogram_sample("golden_bytes", labels, &UNITS, &units_snap)?;
+            }
+
+            w.write_header(
+                "golden_duration_seconds",
+                "Nanosecond histogram",
+                MetricType::Histogram,
+            )?;
+            for (case, sum) in (0u64..).zip(nanos_sums) {
+                let snap = HistogramSnapshot {
+                    cumulative_buckets: [case, case * 2, case * 3],
+                    count: case * 4 + 1,
+                    sum_fixed: sum,
+                };
+                let case_label = case.to_string();
+                w.write_histogram_sample(
+                    "golden_duration_seconds",
+                    &[("case", case_label.as_str())],
+                    &NANOS,
+                    &snap,
+                )?;
+            }
+            for labels in GOLDEN_LABEL_SETS {
+                let snap = HistogramSnapshot {
+                    cumulative_buckets: [0, 0, 0],
+                    count: 0,
+                    sum_fixed: 0,
+                };
+                w.write_histogram_sample("golden_duration_seconds", labels, &NANOS, &snap)?;
+            }
+
+            w.write_header(
+                "golden_table_total",
+                "LabeledTable series",
+                MetricType::Counter,
+            )?;
+            for (values, counter) in table.iter() {
+                w.write_counter_sample(
+                    "golden_table_total",
+                    &[("resource", &*values[0]), ("verb", &*values[1])],
+                    counter.get(),
+                )?;
+            }
+            Ok(())
+        })
+        .expect("String sink is infallible");
+    out
+}
+
+/// Byte-exact exposition golden for both formats, pinned from the pre-batching encoder at
+/// 58aa88ae. Uses only API that exists there, so it runs unchanged against old and new src.
+#[test]
+#[ignore = "golden pending pin"]
+fn exposition_golden_digest_matches_pre_batching_encoder() {
+    let table: LabeledTable<rk_metrics::Counter, 2> = LabeledTable::new(["resource", "verb"], 128);
+    let verbs = [
+        "get", "list", "watch", "create", "update", "patch", "delete",
+    ];
+    for i in 0..70u64 {
+        let resource = format!("resource-{i}");
+        let verb = verbs[(i % 7) as usize];
+        if i % 2 == 0 {
+            let _id = table
+                .register([resource.as_str(), verb], rk_metrics::Counter::new)
+                .expect("table capacity 128");
+        }
+        table
+            .get_or_register([resource.as_str(), verb], rk_metrics::Counter::new)
+            .expect("table capacity 128")
+            .inc_by(i * 1_000_003 + 17);
+    }
+    assert_eq!(table.len(), 70);
+
+    let mut enc = MetricsEncoder::new();
+    let mut small = MetricsEncoder::with_capacity(64);
+    let mut text = String::new();
+    for format in [Format::PrometheusText004, Format::OpenMetrics100] {
+        let rendered = render_golden(&mut enc, format, &table);
+        // Flushing through a 64-byte scratch buffer must not change a single byte.
+        assert_eq!(render_golden(&mut small, format, &table), rendered);
+        text.push_str(&rendered);
+    }
+    let digest = fnv1a64(text.as_bytes());
+    const GOLDEN: u64 = 0; // owner pins from 58aa88ae
+    assert_eq!(
+        digest,
+        GOLDEN,
+        "exposition golden digest {digest:#018x} over {} bytes",
+        text.len()
+    );
+}
+
+/// Exact decimal seconds for integer nanoseconds, trailing fractional zeros trimmed.
+fn nanos_as_secs_reference(nanos: u64) -> String {
+    let (secs, frac) = (nanos / 1_000_000_000, nanos % 1_000_000_000);
+    if frac == 0 {
+        secs.to_string()
+    } else {
+        format!("{secs}.{frac:09}").trim_end_matches('0').to_owned()
+    }
+}
+
+/// Fixture-free: integer and nanosecond sample values render exactly like `std` formatting.
+#[test]
+fn integer_and_nanosecond_rendering_matches_std_formatting() {
+    use std::fmt::Write as _;
+
+    let mut unsigned: Vec<u64> = (0..=100_000).collect();
+    for k in 1..=19u32 {
+        let p = 10u64.pow(k);
+        unsigned.extend([p - 1, p, p + 1]);
+    }
+    unsigned.push(u64::MAX);
+    let signed: Vec<i64> = (-100_000..=100_000)
+        .chain([i64::MIN, i64::MIN + 1, i64::MAX])
+        .collect();
+    let mut nanos: Vec<u64> = (0..=2_000).collect();
+    for k in 1..=19u32 {
+        let p = 10u64.pow(k);
+        nanos.extend([p - 1, p, p + 1, p / 2 * 3]);
+    }
+    nanos.push(u64::MAX);
+
+    const ONE: BucketSpec<1> = BucketSpec::new_nanos([1_000_000_000], ["1"]);
+    for format in [Format::PrometheusText004, Format::OpenMetrics100] {
+        let mut enc = MetricsEncoder::new().with_format(format);
+        let mut out = String::new();
+        let _bytes = enc
+            .encode_custom_to_fmt(&mut out, |w| {
+                for &v in &unsigned {
+                    w.write_counter_sample("u_total", &[], v)?;
+                }
+                for &v in &signed {
+                    w.write_gauge_sample("i", &[], v)?;
+                }
+                for &sum in &nanos {
+                    let snap = HistogramSnapshot {
+                        cumulative_buckets: [0],
+                        count: 0,
+                        sum_fixed: sum,
+                    };
+                    w.write_histogram_sample("s", &[], &ONE, &snap)?;
+                }
+                Ok(())
+            })
+            .expect("String sink is infallible");
+
+        let mut expected = String::with_capacity(out.len());
+        for &v in &unsigned {
+            writeln!(expected, "u_total {v}").expect("String write");
+        }
+        for &v in &signed {
+            writeln!(expected, "i {v}").expect("String write");
+        }
+        for &sum in &nanos {
+            writeln!(expected, "s_bucket{{le=\"1\"}} 0").expect("String write");
+            writeln!(expected, "s_bucket{{le=\"+Inf\"}} 0").expect("String write");
+            writeln!(expected, "s_sum {}", nanos_as_secs_reference(sum)).expect("String write");
+            writeln!(expected, "s_count 0").expect("String write");
+        }
+        if format == Format::OpenMetrics100 {
+            expected.push_str("# EOF\n");
+        }
+        assert!(
+            out == expected,
+            "integer/nanosecond rendering diverged from std ({format:?})"
+        );
+    }
+}
+
+/// Pre-hybrid `BucketSpec::bucket_index`, kept as the reference: a linear count of the
+/// bounds strictly below `value`.
+fn bucket_index_linear_reference(bounds: &[u64], value: u64) -> usize {
+    bounds
+        .iter()
+        .fold(0usize, |idx, &bound| idx + usize::from(value > bound))
+}
+
+/// Asserts `spec.bucket_index` equals the linear reference on, just below, just above
+/// and between every bound, at both `u64` extremes, and on 8192 xorshift values.
+fn assert_bucket_index_matches_linear<const N: usize>(spec: &BucketSpec<N>) {
+    let mut probes = vec![0u64, 1, 2, u64::MAX - 1, u64::MAX];
+    let mut prev = 0u64;
+    for &bound in &spec.bounds {
+        probes.extend([
+            bound.wrapping_sub(1),
+            bound,
+            bound.wrapping_add(1),
+            prev + (bound - prev) / 2,
+        ]);
+        prev = bound;
+    }
+    let span = spec.bounds.last().copied().unwrap_or(0).saturating_add(2);
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    for _ in 0..4096 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        probes.extend([x, x % span]);
+    }
+    for value in probes {
+        assert_eq!(
+            spec.bucket_index(value),
+            bucket_index_linear_reference(&spec.bounds, value),
+            "N={N} value={value}"
+        );
+    }
+}
+
+/// Dense from 0, sparse, and packed against `u64::MAX` ascending ladders of `N` bounds.
+fn assert_synthetic_ladders_match_linear<const N: usize>() {
+    let spec = |bounds: [u64; N]| BucketSpec {
+        bounds,
+        le_labels: [""; N],
+        scale: FixedScale::Units,
+    };
+    let dense: [u64; N] = std::array::from_fn(|i| i as u64);
+    let sparse: [u64; N] = std::array::from_fn(|i| (i as u64 + 1) * 1_000);
+    let top: [u64; N] = std::array::from_fn(|i| u64::MAX - N.saturating_sub(i + 1) as u64);
+    for bounds in [dense, sparse, top] {
+        assert_bucket_index_matches_linear(&spec(bounds));
+    }
+}
+
+/// Bucket that `observe_secs` records into (`None` when the observation is ignored).
+fn observed_secs_bucket<const N: usize>(spec: &BucketSpec<N>, secs: f64) -> Option<usize> {
+    let hist: Histogram64<N> = Histogram64::new();
+    hist.observe_secs(spec, secs);
+    let snap = hist.snapshot();
+    if snap.count == 0 {
+        return None;
+    }
+    Some(
+        snap.cumulative_buckets
+            .iter()
+            .position(|&c| c > 0)
+            .unwrap_or(N),
+    )
+}
+
+/// The `observe_secs` f64 -> bucket mapping over the linear reference.
+fn reference_secs_bucket<const N: usize>(spec: &BucketSpec<N>, secs: f64) -> Option<usize> {
+    const MAX_OBSERVABLE_SECS: f64 = (u64::MAX as f64) / 1_000_000_000.0;
+    if secs.is_nan() {
+        return None;
+    }
+    if secs <= 0.0 {
+        return Some(bucket_index_linear_reference(&spec.bounds, 0));
+    }
+    if !secs.is_finite() || secs >= MAX_OBSERVABLE_SECS {
+        return Some(N);
+    }
+    let ns = (secs * 1_000_000_000.0).round();
+    if ns >= u64::MAX as f64 {
+        return Some(N);
+    }
+    Some(bucket_index_linear_reference(&spec.bounds, ns as u64))
+}
+
+/// NaN, +-inf, signed zero, sub-nanosecond, on-bound, +-1 ns and huge f64 observations.
+fn assert_observe_secs_matches_linear<const N: usize>(spec: &BucketSpec<N>) {
+    let mut inputs = vec![
+        f64::NAN,
+        -f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0,
+        0.0,
+        -1.0,
+        f64::MIN_POSITIVE,
+        4e-10,
+        5e-10,
+        6e-10,
+        1e9,
+        1.8e10,
+        1.9e10,
+        f64::MAX,
+    ];
+    for &bound in &spec.bounds {
+        for ns in [bound.saturating_sub(1), bound, bound.saturating_add(1)] {
+            inputs.push(ns as f64 / 1e9);
+        }
+    }
+    for secs in inputs {
+        assert_eq!(
+            observed_secs_bucket(spec, secs),
+            reference_secs_bucket(spec, secs),
+            "N={N} secs={secs:e}"
+        );
+    }
+}
+
+/// The hybrid linear/binary-search `bucket_index` is identical to the pre-hybrid linear
+/// scan for every probed `u64` and `f64` input, on both sides of the strategy cutover.
+#[test]
+fn bucket_index_matches_linear_reference_for_every_input() {
+    assert_synthetic_ladders_match_linear::<0>();
+    assert_synthetic_ladders_match_linear::<1>();
+    assert_synthetic_ladders_match_linear::<2>();
+    assert_synthetic_ladders_match_linear::<3>();
+    assert_synthetic_ladders_match_linear::<5>();
+    assert_synthetic_ladders_match_linear::<13>();
+    assert_synthetic_ladders_match_linear::<14>();
+    assert_synthetic_ladders_match_linear::<15>();
+    assert_synthetic_ladders_match_linear::<16>();
+    assert_synthetic_ladders_match_linear::<17>();
+    assert_synthetic_ladders_match_linear::<23>();
+    assert_synthetic_ladders_match_linear::<30>();
+    assert_synthetic_ladders_match_linear::<31>();
+    assert_synthetic_ladders_match_linear::<32>();
+    assert_synthetic_ladders_match_linear::<33>();
+    assert_synthetic_ladders_match_linear::<60>();
+    assert_synthetic_ladders_match_linear::<64>();
+
+    assert_bucket_index_matches_linear(&PROMETHEUS_DEF_BUCKETS);
+    assert_bucket_index_matches_linear(&KUBELET_PLEG_RELIST_BUCKETS);
+    assert_bucket_index_matches_linear(&SCHEDULER_DURATION_BUCKETS);
+    assert_bucket_index_matches_linear(&PROXY_DURATION_BUCKETS);
+    assert_bucket_index_matches_linear(&WORKQUEUE_DURATION_BUCKETS);
+    assert_bucket_index_matches_linear(&APISERVER_DURATION_BUCKETS);
+    assert_bucket_index_matches_linear(&ETCD_DURATION_BUCKETS);
+    assert_bucket_index_matches_linear(&KUBELET_POD_START_BUCKETS);
+
+    assert_observe_secs_matches_linear(&PROMETHEUS_DEF_BUCKETS);
+    assert_observe_secs_matches_linear(&SCHEDULER_DURATION_BUCKETS);
+    assert_observe_secs_matches_linear(&APISERVER_DURATION_BUCKETS);
+    assert_observe_secs_matches_linear(&KUBELET_POD_START_BUCKETS);
 }

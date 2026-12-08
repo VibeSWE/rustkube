@@ -63,6 +63,19 @@ fn records(max_len: usize, max_n: usize) -> impl Strategy<Value = Vec<(WalRecord
 proptest! {
     #![proptest_config(cfg(1))]
 
+    /// Hardware CRC32C (pinned `crc32c` crate) == slicing-by-8 reference on random input,
+    /// random seeds and random split points.
+    #[test]
+    fn crc32c_hardware_matches_software(data in prop::collection::vec(any::<u8>(), 0..5000), seed in any::<u32>(), cut in any::<prop::sample::Index>()) {
+        prop_assert_eq!(rk_wal::crc32c_append(seed, &data), rk_wal::crc32c_append_soft(seed, &data));
+        let at = cut.index(data.len() + 1);
+        let (a, b) = data.split_at(at);
+        prop_assert_eq!(
+            rk_wal::crc32c_append(rk_wal::crc32c(a), b),
+            rk_wal::crc32c_append_soft(rk_wal::crc32c_append_soft(0, a), b)
+        );
+    }
+
     #[test]
     fn frame_round_trip(recs in records(3000, 12), epoch in 1u64..u64::MAX, seq in 1u64..1 << 40, idx in 1u64..1 << 40) {
         let mut b = BatchBuf::new();

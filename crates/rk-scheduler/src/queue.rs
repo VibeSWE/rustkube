@@ -557,6 +557,16 @@ impl<K: Clock> SchedulingQueue<K> {
             Some((k, _)) => Arc::clone(k),
             None => Arc::from(key),
         };
+        self.upsert(key, priority);
+    }
+
+    /// [`Self::add_or_update`] with the caller's shared `key` (a new pod's
+    /// entry reuses it instead of allocating its own copy).
+    pub(crate) fn add_or_update_shared(&mut self, key: &Arc<str>, priority: i32) {
+        self.upsert(Arc::clone(key), priority);
+    }
+
+    fn upsert(&mut self, key: Arc<str>, priority: i32) {
         match self.pods.entry(Arc::clone(&key)) {
             Entry::Vacant(v) => {
                 v.insert(QueuedPod {

@@ -39,6 +39,10 @@ struct TrustedCa {
 #[derive(Clone, Debug)]
 pub struct CaBundle {
     cas: Vec<TrustedCa>,
+    /// Every trust anchor in `cas` order, built once at load time so a request
+    /// whose clock lies inside every CA validity window verifies against this
+    /// slice directly (no per-request `Vec` + deep `TrustAnchor` clones).
+    anchors: Vec<TrustAnchor<'static>>,
     cert_count: usize,
 }
 
@@ -81,9 +85,11 @@ impl CaBundle {
                 not_after_unix: parsed.not_after_unix,
             });
         }
+        let anchors = cas.iter().map(|ca| ca.anchor.clone()).collect();
         Ok(Self {
             cert_count: cas.len(),
             cas,
+            anchors,
         })
     }
 
@@ -223,10 +229,9 @@ impl X509Authenticator {
         }
         identity = identity.with_group(GROUP_SYSTEM_AUTHENTICATED);
 
-        let fingerprint = crate::ca::encode_hex(digest(&SHA256, leaf_der).as_ref());
         identity = identity.with_extra(
             crate::jwt::EXTRA_CREDENTIAL_ID,
-            vec![format!("X509SHA256={fingerprint}")],
+            vec![x509_credential_id(leaf_der)],
         );
         Ok(identity)
     }
@@ -248,6 +253,27 @@ impl X509Authenticator {
     }
 }
 
+/// Prefix of the upstream `authentication.kubernetes.io/credential-id` value
+/// for X.509 client certificates (`X509SHA256=<lowercase hex SHA-256 of DER>`).
+const X509_CREDENTIAL_ID_PREFIX: &str = "X509SHA256=";
+
+/// `X509SHA256=<lowercase hex SHA-256 of leaf_der>` built in ONE exactly
+/// sized allocation (no intermediate hex `String` + `format!`).
+fn x509_credential_id(leaf_der: &[u8]) -> String {
+    let fingerprint = digest(&SHA256, leaf_der);
+    let bytes = fingerprint.as_ref();
+    let mut out = String::with_capacity(X509_CREDENTIAL_ID_PREFIX.len() + 2 * bytes.len());
+    out.push_str(X509_CREDENTIAL_ID_PREFIX);
+    crate::ca::push_hex(&mut out, bytes);
+    out
+}
+
+/// `true` when `now_secs` lies inside `ca`'s `[notBefore, notAfter]` window.
+#[inline]
+const fn ca_in_window(ca: &TrustedCa, now_secs: i64) -> bool {
+    now_secs >= ca.not_before_unix && now_secs <= ca.not_after_unix
+}
+
 fn verify_chain_with_ca_validity(
     end_entity: &EndEntityCert<'_>,
     bundle: &CaBundle,
@@ -255,17 +281,27 @@ fn verify_chain_with_ca_validity(
     now_secs: i64,
     now_time: UnixTime,
 ) -> AuthResult<()> {
-    let mut valid_anchors: Vec<TrustAnchor<'static>> = Vec::with_capacity(bundle.cas.len());
-    for ca in &bundle.cas {
-        if now_secs >= ca.not_before_unix && now_secs <= ca.not_after_unix {
-            valid_anchors.push(ca.anchor.clone());
-        }
-    }
+    // The in-window anchors, in bundle order. Steady state (every CA in its
+    // window) this IS the precomputed `bundle.anchors` slice: zero allocations.
+    // Only during a CA rotation window is the filtered subset rebuilt.
+    let filtered: Vec<TrustAnchor<'static>>;
+    let valid_anchors: &[TrustAnchor<'static>] =
+        if bundle.cas.iter().all(|ca| ca_in_window(ca, now_secs)) {
+            &bundle.anchors
+        } else {
+            filtered = bundle
+                .cas
+                .iter()
+                .filter(|ca| ca_in_window(ca, now_secs))
+                .map(|ca| ca.anchor.clone())
+                .collect();
+            &filtered
+        };
 
     if !valid_anchors.is_empty() {
         match end_entity.verify_for_usage(
             SUPPORTED_X509_ALGS,
-            &valid_anchors,
+            valid_anchors,
             inter_ders,
             now_time,
             KeyUsage::client_auth(),
@@ -280,13 +316,12 @@ fn verify_chain_with_ca_validity(
 
     // Check if the leaf verifies against an out-of-window CA so we report ExpiredToken/NotYetValid.
     for ca in &bundle.cas {
-        if now_secs >= ca.not_before_unix && now_secs <= ca.not_after_unix {
+        if ca_in_window(ca, now_secs) {
             continue;
         }
-        let single = [ca.anchor.clone()];
         match end_entity.verify_for_usage(
             SUPPORTED_X509_ALGS,
-            &single,
+            core::slice::from_ref(&ca.anchor),
             inter_ders,
             now_time,
             KeyUsage::client_auth(),
@@ -335,7 +370,7 @@ mod tests {
     use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 
     use super::*;
-    use crate::ca::{CaBootstrapConfig, ClusterCa};
+    use crate::ca::{CaBootstrapConfig, ClusterCa, LeafCertSpec};
     use crate::clock::FixedClock;
     use crate::der::{
         OID_BASIC_CONSTRAINTS, OID_EKU_CLIENT_AUTH, OID_EXT_KEY_USAGE, OID_KEY_USAGE,
@@ -695,5 +730,188 @@ mod tests {
                 .kind(),
             AuthErrorKind::InvalidCertificate
         );
+    }
+
+    /// Pre-change reference for [`verify_chain_with_ca_validity`]: rebuilds
+    /// the in-window anchor `Vec` (deep `TrustAnchor` clones) on every call
+    /// and clones each out-of-window anchor into a one-element array.
+    fn verify_chain_reference(
+        end_entity: &EndEntityCert<'_>,
+        bundle: &CaBundle,
+        inter_ders: &[CertificateDer<'_>],
+        now_secs: i64,
+        now_time: UnixTime,
+    ) -> AuthResult<()> {
+        let mut valid_anchors: Vec<TrustAnchor<'static>> = Vec::with_capacity(bundle.cas.len());
+        for ca in &bundle.cas {
+            if now_secs >= ca.not_before_unix && now_secs <= ca.not_after_unix {
+                valid_anchors.push(ca.anchor.clone());
+            }
+        }
+        if !valid_anchors.is_empty() {
+            match end_entity.verify_for_usage(
+                SUPPORTED_X509_ALGS,
+                &valid_anchors,
+                inter_ders,
+                now_time,
+                KeyUsage::client_auth(),
+                None,
+                None,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(webpki::Error::UnknownIssuer) => {}
+                Err(err) => return Err(map_webpki_error(err)),
+            }
+        }
+        for ca in &bundle.cas {
+            if now_secs >= ca.not_before_unix && now_secs <= ca.not_after_unix {
+                continue;
+            }
+            let single = [ca.anchor.clone()];
+            match end_entity.verify_for_usage(
+                SUPPORTED_X509_ALGS,
+                &single,
+                inter_ders,
+                now_time,
+                KeyUsage::client_auth(),
+                None,
+                None,
+            ) {
+                Ok(_) => {
+                    if now_secs > ca.not_after_unix {
+                        return Err(AuthError::expired_token(
+                            "issuing CA certificate has expired",
+                        ));
+                    }
+                    return Err(AuthError::not_yet_valid(
+                        "issuing CA certificate is not yet valid",
+                    ));
+                }
+                Err(webpki::Error::UnknownIssuer) => {}
+                Err(err) => return Err(map_webpki_error(err)),
+            }
+        }
+        Err(AuthError::invalid_certificate(
+            "client certificate issuer is not trusted",
+        ))
+    }
+
+    const EQ_T: i64 = 1_750_000_000;
+
+    /// `[long-lived CA, 1h CA, CA valid from EQ_T + 20_000, untrusted CA]`.
+    fn equivalence_cas() -> [ClusterCa; 4] {
+        let at = FixedClock::new;
+        let no_skew = CaBootstrapConfig {
+            not_before_skew_secs: 0,
+            ..CaBootstrapConfig::default()
+        };
+        let short = CaBootstrapConfig {
+            common_name: "short-ca".to_owned(),
+            validity_secs: 3600,
+            not_before_skew_secs: 0,
+            ..CaBootstrapConfig::default()
+        };
+        [
+            ClusterCa::generate(&CaBootstrapConfig::default(), &at(EQ_T)).unwrap(),
+            ClusterCa::generate(&short, &at(EQ_T)).unwrap(),
+            ClusterCa::generate(&no_skew, &at(EQ_T + 20_000)).unwrap(),
+            ClusterCa::generate(&CaBootstrapConfig::default(), &at(EQ_T)).unwrap(),
+        ]
+    }
+
+    /// The precomputed-anchor fast path (and the borrowed single-anchor
+    /// probe) returns exactly the reference outcome (Ok, or identical error
+    /// kind AND message) for every bundle composition / order, leaf issuer
+    /// and clock inside, before, and after every CA and leaf window.
+    #[test]
+    fn trust_anchor_fast_path_matches_reference() {
+        let [long, short, future, foreign] = equivalence_cas();
+        let spec = LeafCertSpec::client("alice", vec!["devs".to_owned()])
+            .with_validity_secs(100_000)
+            .with_not_before_skew_secs(0);
+        let at = FixedClock::new;
+        let leaves = [
+            long.sign_leaf(&spec, &at(EQ_T)).unwrap().cert_der,
+            short.sign_leaf(&spec, &at(EQ_T)).unwrap().cert_der,
+            future
+                .sign_leaf(&spec, &at(EQ_T + 20_000))
+                .unwrap()
+                .cert_der,
+            foreign.sign_leaf(&spec, &at(EQ_T)).unwrap().cert_der,
+            long.cert_der().to_vec(),
+        ];
+        let bundles: [&[&ClusterCa]; 8] = [
+            &[&long],
+            &[&short],
+            &[&future],
+            &[&long, &short],
+            &[&short, &long],
+            &[&future, &short],
+            &[&short, &long, &future],
+            &[&future, &long, &short],
+        ];
+        let times = [
+            EQ_T - 1_000,
+            EQ_T - 300,
+            EQ_T,
+            EQ_T + 3_600,
+            EQ_T + 3_601,
+            EQ_T + 19_999,
+            EQ_T + 20_000,
+            EQ_T + 100_000,
+            EQ_T + 100_001,
+            EQ_T + 130_000,
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        let (mut fast, mut slow) = (0usize, 0usize);
+        for cas in bundles {
+            let ders: Vec<&[u8]> = cas.iter().map(|ca| ca.cert_der()).collect();
+            let bundle = CaBundle::from_der_certs(&ders).unwrap();
+            for leaf in &leaves {
+                let leaf_der = CertificateDer::from(leaf.as_slice());
+                let ee = EndEntityCert::try_from(&leaf_der).unwrap();
+                for now in times {
+                    let now_time =
+                        UnixTime::since_unix_epoch(Duration::from_secs(now.unsigned_abs()));
+                    if bundle.cas.iter().all(|ca| ca_in_window(ca, now)) {
+                        fast += 1;
+                    } else {
+                        slow += 1;
+                    }
+                    let got = verify_chain_with_ca_validity(&ee, &bundle, &[], now, now_time);
+                    let want = verify_chain_reference(&ee, &bundle, &[], now, now_time);
+                    assert_eq!(got, want, "bundle of {} CAs at {now}", cas.len());
+                    seen.insert(got.err().map(|e| e.kind() as u8));
+                }
+            }
+        }
+        assert!(fast > 0 && slow > 0, "fast={fast} slow={slow}");
+        for kind in [
+            None,
+            Some(AuthErrorKind::ExpiredToken as u8),
+            Some(AuthErrorKind::NotYetValid as u8),
+            Some(AuthErrorKind::InvalidCertificate as u8),
+        ] {
+            assert!(
+                seen.contains(&kind),
+                "outcome {kind:?} not covered: {seen:?}"
+            );
+        }
+    }
+
+    /// `x509_credential_id` is byte-identical to the pre-change
+    /// `format!("X509SHA256={}", encode_hex(sha256(der)))`.
+    #[test]
+    fn credential_id_matches_reference_format() {
+        let inputs: [&[u8]; 5] = [b"", b"\x00", b"\xff\x10\x0a", &[0x30; 777], &[0xa5; 4096]];
+        for der_bytes in inputs {
+            let reference = format!(
+                "X509SHA256={}",
+                crate::ca::encode_hex(digest(&SHA256, der_bytes).as_ref())
+            );
+            let got = x509_credential_id(der_bytes);
+            assert_eq!(got, reference);
+            assert_eq!(got.len(), "X509SHA256=".len() + 64);
+        }
     }
 }

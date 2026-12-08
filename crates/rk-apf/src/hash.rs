@@ -60,18 +60,43 @@ impl Sip24 {
         self.v0 ^= m;
     }
 
+    /// Streams `data` into the hasher.
+    ///
+    /// Bit-identical to feeding the bytes one at a time: a partially filled
+    /// block is topped up byte-wise first, whole 8-byte blocks are compressed
+    /// straight from little-endian words, and the `< 8`-byte tail is buffered.
     fn write(&mut self, data: &[u8]) {
         self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
-        for &byte in data {
-            self.buf |= u64::from(byte) << (self.buf_len * 8);
-            self.buf_len += 1;
-            if self.buf_len == 8 {
-                let block = self.buf;
-                self.buf = 0;
-                self.buf_len = 0;
-                self.compress(block);
+        let mut rest = data;
+        if self.buf_len != 0 {
+            while self.buf_len < 8 {
+                let Some((&byte, tail)) = rest.split_first() else {
+                    return;
+                };
+                self.push_byte(byte);
+                rest = tail;
             }
+            let block = self.buf;
+            self.buf = 0;
+            self.buf_len = 0;
+            self.compress(block);
         }
+        let mut words = rest.chunks_exact(8);
+        for word in &mut words {
+            let mut le = [0u8; 8];
+            le.copy_from_slice(word);
+            self.compress(u64::from_le_bytes(le));
+        }
+        for &byte in words.remainder() {
+            self.push_byte(byte);
+        }
+    }
+
+    /// Appends one byte to the pending block (caller guarantees `buf_len < 8`).
+    #[inline]
+    fn push_byte(&mut self, byte: u8) {
+        self.buf |= u64::from(byte) << (self.buf_len * 8);
+        self.buf_len += 1;
     }
 
     fn write_len_prefixed(&mut self, data: &[u8]) {

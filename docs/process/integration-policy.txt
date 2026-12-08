@@ -74,6 +74,10 @@ rustkube-server-single binary: discovery plus one real client request (kubectl o
     informative only.
 7.2 The verifier cuts candidates (rc1, rc2, ...) from the tip with `tools/release-candidate`.
     A candidate is a pinned tip, not a freeze: trains keep landing.
+    `tools/release-candidate/run.sh status --rc <manifest>` is the qualification check: it exits
+    0 only when every 7.1 gate has its counting PASS results recorded against that manifest
+    (two full conformance runs each for conformance-70 and conformance-100). A result counts only
+    if the gate verified at least one staged binary's sha256 against the manifest.
 7.3 Release and gate builders default to the integration branch, never `main`.
 
 8. Conformance

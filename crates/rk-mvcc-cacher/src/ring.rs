@@ -51,7 +51,8 @@ pub struct Delta {
 }
 
 impl Delta {
-    /// Materialize the owned [`WatchEvent`] (two `Bytes` refcount bumps, no copies).
+    /// Materialize the owned [`WatchEvent`] (refcount bumps only, no copies or
+    /// allocations: `Modified::prev` shares this delta's `Arc<KvEntry>`).
     pub fn to_event(&self) -> WatchEvent {
         match (&self.prev, &self.cur) {
             (None, Some(cur)) => WatchEvent::Added {
@@ -59,7 +60,7 @@ impl Delta {
             },
             (Some(prev), Some(cur)) => WatchEvent::Modified {
                 entry: KvEntry::clone(cur),
-                prev: KvEntry::clone(prev),
+                prev: Arc::clone(prev),
             },
             (Some(prev), None) => WatchEvent::Deleted {
                 prev: KvEntry::clone(prev),
@@ -792,5 +793,26 @@ mod tests {
             exact.peak_indexed_keys, 1,
             "old key evicted before new key indexed"
         );
+    }
+
+    /// Crate-perf item 14: materializing a `Modified` event per watcher shares
+    /// the delta's `prev` (one refcount bump: no allocation, no copy).
+    #[test]
+    fn modified_event_shares_the_delta_prev() {
+        let delta = d(2, 8);
+        let prev = delta.prev.as_ref().unwrap();
+        let before = Arc::strong_count(prev);
+        match delta.to_event() {
+            WatchEvent::Modified {
+                entry,
+                prev: shared,
+            } => {
+                assert!(Arc::ptr_eq(&shared, prev));
+                assert_eq!(Arc::strong_count(prev), before + 1);
+                assert_eq!(&entry, &**delta.cur.as_ref().unwrap());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(Arc::strong_count(prev), before);
     }
 }

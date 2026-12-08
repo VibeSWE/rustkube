@@ -593,10 +593,10 @@ class ContractTests(Base):
         self.assertIn("SourceDiscoveryFailed", vrs)
         self.assertEqual(ss.VERIFY_INCOMPLETE_DIFF_KINDS, frozenset(("target_gvr_unavailable", "source_discovery_failed")))
 
-    def test_metrics_fixture_parses_all_eighteen(self) -> None:
+    def test_metrics_fixture_parses_all_nineteen(self) -> None:
         values, problems = ss.mirror_metrics(ss.parse_prometheus(METRICS))
         self.assertEqual(problems, [])
-        self.assertEqual(len(values), 18)
+        self.assertEqual(len(values), 19)
         self.assertEqual(values["rk_shadow_mirror_unhealthy_watchers"], 0)
         self.assertEqual(values["rk_shadow_mirror_bootstrap_complete"], 1)
 
@@ -6902,7 +6902,7 @@ class R7UnitNameRuleTests(WatchdogHelpers):
 
 #: The merged ``rustkube-server-ha`` CLI as of the latest wave5-batch ``cli.rs`` USAGE change
 #: (rebased R10): the commit whose USAGE the fixture copies.
-HA_CLI_COMMIT = "ea993274"
+HA_CLI_COMMIT = "848fa9a6"
 USAGE_OPEN = 'pub const USAGE: &str = "\\\n'
 
 
@@ -6928,7 +6928,7 @@ class R8HaUsageFixtureTests(unittest.TestCase):
     def test_fixture_is_byte_identical_to_the_merged_ha_usage(self) -> None:
         usage = usage_from_cli_rs(self.shipped_cli_rs())
         self.assertIn("--ha-cluster", usage)
-        self.assertEqual(len(usage.splitlines()), 165)
+        self.assertEqual(len(usage.splitlines()), 182)
         self.assertEqual(SERVER_HELP, usage)
         self.assertEqual(set(ss.VOTER_REQUIRED_SERVER_FLAGS) - ss.parse_usage_flags(usage), set())
 
@@ -8649,6 +8649,66 @@ class PreemptiveJournalWatchdogTests(WatchdogHelpers):
         self.nrestarts = 3  # the journal still failing never masks the existing K3s checks
         rec = self.assert_tripped("k3s_restarted")
         self.assertEqual((rec["journal"]["ok"], rec["journal"]["failures"]), (False, 2))
+
+
+class RcSoakReportTests(ReportHelpers):
+    """Policy 18: `soak-report --rc` verifies the soak's binaries against the
+    release-candidate manifest and records only final verdicts."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        rc_dir = os.path.join(os.path.dirname(HERE), "release-candidate")
+        if rc_dir not in sys.path:
+            sys.path.insert(0, rc_dir)
+        from test_hooks import _make_rc_fixture  # noqa: PLC0415
+        self.rc, self.bins = _make_rc_fixture(__import__("pathlib").Path(self.tmp) / "rcroot")
+        self.results = self.rc.parent / "results.jsonl"
+
+    def rc_args(self) -> list[str]:
+        return ["--rc", str(self.rc), "--rc-bin-dir", str(self.bins)]
+
+    def entries(self) -> list[dict[str, Any]]:
+        return [json.loads(l) for l in self.results.read_text().splitlines()] if self.results.exists() else []
+
+    def ledger_days(self, days: float) -> None:
+        recs = self.series(days)
+        self.write(recs)
+        self.w.now = recs[-1]["ts"] + 60
+
+    def test_pass_recorded_and_counts(self) -> None:
+        self.ledger_days(1.0)
+        rc, rep = self.report(*self.rc_args())
+        self.assertEqual((rc, rep["verdict"], rep["rc"]["rc_id"]), (0, "PASS", "rc1"))
+        (e,) = self.entries()
+        self.assertEqual((e["gate"], e["verdict"], e["counts_for_gate"]), ("shadow-soak", "PASS", True))
+        self.assertEqual(e["verified_binaries"], ["rk-shadow-mirror", "rustkube-server-single"])
+
+    def test_in_progress_not_recorded(self) -> None:
+        self.ledger_days(0.5)
+        rc, rep = self.report(*self.rc_args())
+        self.assertEqual((rc, rep["verdict"]), (3, "IN_PROGRESS"))
+        self.assertEqual(self.entries(), [])
+
+    def test_fail_recorded_not_counting(self) -> None:
+        self.write([])
+        rc, rep = self.report(*self.rc_args())
+        self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
+        (e,) = self.entries()
+        self.assertEqual((e["verdict"], e["counts_for_gate"]), ("FAIL", False))
+
+    def test_negative_swapped_mirror_binary_refuses_sign_off(self) -> None:
+        self.ledger_days(1.0)
+        (self.bins / "rk-shadow-mirror").write_bytes(b"#!/bin/sh\necho dev-build\n")
+        rc, out, err = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, *self.rc_args()])
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("digest mismatch for rk-shadow-mirror", err)
+        self.assertEqual(self.entries(), [])
+
+    def test_negative_rc_without_bin_dir_is_usage_error(self) -> None:
+        self.ledger_days(1.0)
+        rc, _, err = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, "--rc", str(self.rc)])
+        self.assertEqual(rc, 2)
+        self.assertIn("go together", err)
 
 
 if __name__ == "__main__":

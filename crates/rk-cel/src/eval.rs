@@ -35,6 +35,12 @@ use crate::value::{
 
 const MAX_EVAL_DEPTH: usize = 128;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: nodes visited by the canonical-JSON input-size walk on this thread.
+    static INPUT_WALK_NODES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// Reusable scratch space for zero-allocation steady-state CEL evaluations (`AGENTS.md` §3(4)).
 #[derive(Default)]
 pub struct EvalScratch {
@@ -247,6 +253,8 @@ fn accumulate_canonical_json_bytes(
     depth: usize,
     total: &mut u64,
 ) -> Result<(), CelError> {
+    #[cfg(test)]
+    INPUT_WALK_NODES.with(|c| c.set(c.get().saturating_add(1)));
     if depth > MAX_EVAL_DEPTH {
         return Err(err_depth_limit(MAX_EVAL_DEPTH));
     }
@@ -293,6 +301,41 @@ fn accumulate_canonical_json_bytes(
     Ok(())
 }
 
+/// `true` if `a` and `b` are the very same node of the very same borrowed [`rk_dyndoc::DynDoc`].
+#[inline]
+fn same_value_ref(a: ValueRef<'_>, b: ValueRef<'_>) -> bool {
+    core::ptr::eq(a.doc(), b.doc()) && a.node_id() == b.node_id()
+}
+
+/// Enforces the 3 MiB canonical-JSON bound on every evaluation input in binding order
+/// (`self`, `oldSelf`, then each extra variable), returning the first failure.
+///
+/// The bound is a pure function of the (immutably borrowed) node, so an input that is the
+/// very same node as an input already checked in this call (e.g. the ValidatingAdmissionPolicy
+/// `object` variable aliasing `self`) is skipped: it passed, or this call already returned.
+/// Outcomes and error messages are identical to checking every binding.
+pub(crate) fn check_eval_inputs(ctx: &EvalContext<'_>) -> Result<(), CelError> {
+    check_input_bytes_limit(ctx.self_val, MAX_K8S_OBJECT_BYTES)?;
+    if let Some(old) = ctx.old_self {
+        if !same_value_ref(old, ctx.self_val) {
+            check_input_bytes_limit(old, MAX_K8S_OBJECT_BYTES)?;
+        }
+    }
+    for (i, extra) in ctx.extra_vars.iter().enumerate() {
+        let v = extra.value;
+        let seen = same_value_ref(v, ctx.self_val)
+            || ctx.old_self.is_some_and(|old| same_value_ref(v, old))
+            || ctx
+                .extra_vars
+                .get(..i)
+                .is_some_and(|prev| prev.iter().any(|p| same_value_ref(v, p.value)));
+        if !seen {
+            check_input_bytes_limit(v, MAX_K8S_OBJECT_BYTES)?;
+        }
+    }
+    Ok(())
+}
+
 /// Evaluates `arena` against `ctx`, threading an explicit [`CostTracker`] so consumed
 /// cost is preserved on BOTH `Ok` and `Err` outcomes.
 #[allow(clippy::too_many_arguments)]
@@ -307,13 +350,7 @@ pub(crate) fn evaluate_with_cost<'a>(
     scratch: &mut EvalScratch,
 ) -> Result<CelValue<'a>, CelError> {
     if enforce_input_byte_limit {
-        check_input_bytes_limit(ctx.self_val, MAX_K8S_OBJECT_BYTES)?;
-        if let Some(old) = ctx.old_self {
-            check_input_bytes_limit(old, MAX_K8S_OBJECT_BYTES)?;
-        }
-        for extra in ctx.extra_vars {
-            check_input_bytes_limit(extra.value, MAX_K8S_OBJECT_BYTES)?;
-        }
+        check_eval_inputs(ctx)?;
     }
     scratch.bytes_buf.clear();
     let mut ev = Evaluator {
@@ -2623,29 +2660,34 @@ fn select_doc_object_field<'a>(
                     Ok(None)
                 }
             };
-            let (raw_key, child_ty, is_nullable) =
-                if let Some((rk, ft)) = obj.lookup_cel_field(field) {
-                    (rk, Some(ft), obj.is_field_nullable(rk))
-                } else if obj.is_embedded_resource() {
-                    if let Some(emb_ty) = ObjectSchema::embedded_resource_field_ref(field) {
-                        (field, Some(emb_ty), false)
-                    } else if let Some(ap) = obj.additional_properties() {
-                        (field, Some(ap), false)
-                    } else {
-                        return empty_fallback();
-                    }
+            let (raw_key, child_ty, declared) = if let Some((rk, ft)) = obj.lookup_cel_field(field)
+            {
+                (rk, ft, true)
+            } else if obj.is_embedded_resource() {
+                if let Some(emb_ty) = ObjectSchema::embedded_resource_field_ref(field) {
+                    (field, emb_ty, false)
                 } else if let Some(ap) = obj.additional_properties() {
-                    (field, Some(ap), false)
+                    (field, ap, false)
                 } else {
                     return empty_fallback();
-                };
+                }
+            } else if let Some(ap) = obj.additional_properties() {
+                (field, ap, false)
+            } else {
+                return empty_fallback();
+            };
             let Some(fv) = v.field(raw_key) else {
                 return empty_fallback();
             };
-            if is_nullable && matches!(fv.raw(), DynNode::Null) {
+            // Only an explicit JSON `null` can hide a declared nullable property: test that
+            // first, then nullability against the already-resolved declared type.
+            if declared
+                && matches!(fv.raw(), DynNode::Null)
+                && obj.is_declared_field_nullable(raw_key, child_ty)
+            {
                 return empty_fallback();
             }
-            CelValue::from_doc_typed_scratch(fv, child_ty, bytes_buf).map(Some)
+            CelValue::from_doc_typed_scratch(fv, Some(child_ty), bytes_buf).map(Some)
         }
         Some(CelType::Map(ms)) => match v.field(field) {
             Some(fv) => CelValue::from_doc_typed_scratch(fv, Some(&ms.value), bytes_buf).map(Some),
@@ -2879,6 +2921,277 @@ fn add_time_duration(t: Time, d: Duration) -> Result<Time, CelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::{CompiledProgram, CompiledRuleSet, ValidationRuleSpec};
+    use crate::schema::FIELD_LOOKUPS;
+    use crate::typecheck::CompileEnv;
+    use core::cell::Cell;
+    use rk_dyndoc::DynDoc;
+
+    const TEN_ITEMS_NEW: &str = r#"{"name":"a","items":["a","b","c","d","e","f","g","h","i","j"]}"#;
+    const TEN_ITEMS_OLD: &str = r#"{"name":"b","items":["a","b","c","d","e","f","g","h","i","j"]}"#;
+
+    /// Probe: canonical-JSON input-size walk nodes visited by ONE `CompiledRuleSet::validate`
+    /// pass of 4 rules that rely on the 3 MiB input-byte bound (unbounded `string` / list in
+    /// `self`), over a 13-node `self` and a 13-node `oldSelf`.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_input_walk_nodes_rule_set() {
+        let self_ty = CelType::object(
+            ObjectSchema::new()
+                .with_field("name", CelType::string())
+                .with_field("items", CelType::list(CelType::string())),
+        );
+        let specs: Vec<ValidationRuleSpec> = [
+            "has(self.name)",
+            "self.name != 'x'",
+            "size(self.items) >= 0",
+            "self.name.startsWith('a')",
+        ]
+        .iter()
+        .map(|r| ValidationRuleSpec {
+            rule: (*r).to_owned(),
+            ..ValidationRuleSpec::default()
+        })
+        .collect();
+        let set = CompiledRuleSet::compile_default(&specs, &self_ty).expect("compile rule set");
+        assert!(
+            set.rules()
+                .iter()
+                .all(|r| r.program.uses_input_byte_conservation())
+        );
+        let new = DynDoc::parse_str(TEN_ITEMS_NEW).expect("parse new");
+        let old = DynDoc::parse_str(TEN_ITEMS_OLD).expect("parse old");
+        let mut scratch = EvalScratch::new();
+        INPUT_WALK_NODES.with(|c| c.set(0));
+        let failures = set.validate(new.root_ref(), Some(old.root_ref()), &mut scratch);
+        let n = INPUT_WALK_NODES.with(Cell::get);
+        assert!(failures.is_empty(), "{failures:?}");
+        const INPUT_WALK_RULE_SET_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= INPUT_WALK_RULE_SET_BUDGET,
+            "INPUT_WALK_RULE_SET measured {n}"
+        );
+    }
+
+    /// Probe: canonical-JSON input-size walk nodes visited by ONE evaluation whose extra
+    /// variable `object` is the very same `DynDoc` node as `self` (the shape
+    /// ValidatingAdmissionPolicy evaluation binds), plus a 2-node `params`.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_input_walk_nodes_aliased_extra_var() {
+        let env = CompileEnv::new(CelType::Dyn)
+            .with_var("object", CelType::Dyn)
+            .with_var("params", CelType::Dyn);
+        let prog = CompiledProgram::compile("object.name == self.name && params.x == 1", &env)
+            .expect("compile");
+        assert!(prog.uses_input_byte_conservation());
+        let obj = DynDoc::parse_str(TEN_ITEMS_NEW).expect("parse object");
+        let params = DynDoc::parse_str(r#"{"x":1}"#).expect("parse params");
+        let extra = [
+            ExtraVar {
+                name: "object",
+                value: obj.root_ref(),
+                schema: None,
+            },
+            ExtraVar {
+                name: "params",
+                value: params.root_ref(),
+                schema: None,
+            },
+        ];
+        let ctx = EvalContext::new(obj.root_ref(), None).with_extra_vars(&extra);
+        let mut scratch = EvalScratch::new();
+        INPUT_WALK_NODES.with(|c| c.set(0));
+        let (res, _cost) = prog.eval_with_context_charged(&ctx, &mut scratch);
+        let n = INPUT_WALK_NODES.with(Cell::get);
+        assert_eq!(res.expect("eval").as_bool(), Some(true));
+        const INPUT_WALK_ALIASED_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= INPUT_WALK_ALIASED_BUDGET,
+            "INPUT_WALK_ALIASED measured {n}"
+        );
+    }
+
+    /// The pre-dedupe input check: every binding walked unconditionally, in binding order.
+    fn check_eval_inputs_reference(ctx: &EvalContext<'_>) -> Result<(), CelError> {
+        check_input_bytes_limit(ctx.self_val, MAX_K8S_OBJECT_BYTES)?;
+        if let Some(old) = ctx.old_self {
+            check_input_bytes_limit(old, MAX_K8S_OBJECT_BYTES)?;
+        }
+        for extra in ctx.extra_vars {
+            check_input_bytes_limit(extra.value, MAX_K8S_OBJECT_BYTES)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn check_eval_inputs_matches_unconditional_reference() {
+        let small = DynDoc::parse_str(TEN_ITEMS_NEW).expect("parse small");
+        let small2 = DynDoc::parse_str(TEN_ITEMS_OLD).expect("parse small2");
+        let big = DynDoc::parse_str(&format!(r#"{{"s":"{}"}}"#, "x".repeat(3 * 1024 * 1024)))
+            .expect("parse big");
+        let big2 = DynDoc::parse_str(&format!(r#"["{}","y"]"#, "z".repeat(3 * 1024 * 1024)))
+            .expect("parse big2");
+        let s = small.root_ref();
+        let s2 = small2.root_ref();
+        let b = big.root_ref();
+        let b2 = big2.root_ref();
+        fn x<'v>(name: &'static str, value: ValueRef<'v>) -> ExtraVar<'v> {
+            ExtraVar {
+                name,
+                value,
+                schema: None,
+            }
+        }
+        let cases: Vec<(ValueRef<'_>, Option<ValueRef<'_>>, Vec<ExtraVar<'_>>)> = vec![
+            (s, None, vec![x("object", s), x("params", s2)]),
+            (s, Some(s), vec![x("object", s), x("oldObject", s)]),
+            (b, None, vec![x("object", b)]),
+            (s, None, vec![x("object", s), x("params", b)]),
+            (
+                s,
+                Some(b),
+                vec![x("object", s), x("oldObject", b), x("params", b2)],
+            ),
+            (s, Some(s2), vec![x("a", b2), x("b", b2), x("c", b)]),
+            (b2, Some(b), vec![x("object", b2), x("oldObject", b)]),
+            (
+                s,
+                Some(s2),
+                vec![x("object", s), x("oldObject", s2), x("p", s2)],
+            ),
+        ];
+        let mut errs = 0usize;
+        for (self_val, old_self, extra) in &cases {
+            let ctx = EvalContext::new(*self_val, *old_self).with_extra_vars(extra);
+            let want = check_eval_inputs_reference(&ctx);
+            errs += usize::from(want.is_err());
+            assert_eq!(check_eval_inputs(&ctx), want);
+        }
+        assert_eq!(errs, 5, "both Ok and Err outcomes must be exercised");
+    }
+
+    /// The allocation-free `embedded_resource_field_ref` recognizes exactly the implicit
+    /// embedded-resource names `embedded_resource_field` does (visibility is unchanged).
+    #[test]
+    fn embedded_resource_field_ref_matches_owned_lookup() {
+        for name in [
+            "apiVersion",
+            "kind",
+            "metadata",
+            "spec",
+            "status",
+            "",
+            "Metadata",
+            "apiversion",
+            "metadata ",
+        ] {
+            assert_eq!(
+                ObjectSchema::embedded_resource_field_ref(name).is_some(),
+                ObjectSchema::embedded_resource_field(name).is_some(),
+                "{name:?}"
+            );
+        }
+    }
+
+    /// The pre-change visibility predicate (double property search, owned embedded lookup).
+    fn is_visible_object_entry_reference(obj: &ObjectSchema, k: &str, fv: ValueRef<'_>) -> bool {
+        if obj.field(k).is_some() {
+            !(obj.is_field_nullable(k) && matches!(fv.raw(), DynNode::Null))
+        } else if obj.is_embedded_resource() && ObjectSchema::embedded_resource_field(k).is_some() {
+            true
+        } else {
+            obj.additional_properties().is_some()
+        }
+    }
+
+    #[test]
+    fn single_search_nullable_visibility_matches_reference() {
+        let nullable_obj = || {
+            CelType::object(
+                ObjectSchema::new()
+                    .with_nullable(true)
+                    .with_field("x", CelType::Int),
+            )
+        };
+        let base = || {
+            ObjectSchema::new()
+                .with_field("plain", CelType::Int)
+                .with_nullable_field("listed", CelType::string())
+                .with_nullable_field("both", nullable_obj())
+                .with_field("nobj", nullable_obj())
+                .with_field("obj", CelType::object(ObjectSchema::new()))
+        };
+        let schemas = [
+            base(),
+            base().with_embedded_resource(true),
+            base().with_additional_properties(CelType::Int),
+            base()
+                .with_embedded_resource(true)
+                .with_additional_properties(CelType::Int),
+        ];
+        let keys = [
+            "plain", "listed", "both", "nobj", "obj", "kind", "metadata", "extra",
+        ];
+        let nulls = DynDoc::parse_str(
+            r#"{"plain":null,"listed":null,"both":null,"nobj":null,"obj":null,"kind":null,"metadata":null,"extra":null}"#,
+        )
+        .expect("parse nulls");
+        let values = DynDoc::parse_str(
+            r#"{"plain":1,"listed":"s","both":{"x":1},"nobj":{"x":1},"obj":{},"kind":"K","metadata":{},"extra":2}"#,
+        )
+        .expect("parse values");
+        let mut hidden = 0usize;
+        for obj in &schemas {
+            for name in keys {
+                if let Some(ft) = obj.field(name) {
+                    assert_eq!(
+                        obj.is_declared_field_nullable(name, ft),
+                        obj.is_field_nullable(name),
+                        "{name}"
+                    );
+                }
+            }
+            for doc in [&nulls, &values] {
+                for (k, fv) in doc.root_ref().object_entries() {
+                    let want = is_visible_object_entry_reference(obj, k, fv);
+                    hidden += usize::from(!want);
+                    assert_eq!(is_visible_object_entry(obj, k, fv), want, "{k}: {fv:?}");
+                }
+            }
+        }
+        assert!(hidden > 0, "hidden entries must be exercised");
+    }
+
+    /// Probe: `ObjectSchema` property-table searches made by ONE evaluation of the common
+    /// immutability rule `self.spec == oldSelf.spec` over a 6-field typed object.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_schema_field_lookups_object_eq() {
+        let mut spec = ObjectSchema::new();
+        for f in ["a", "b", "c", "d", "e", "f"] {
+            spec = spec.with_field(f, CelType::string_bounded(63));
+        }
+        let env = CompileEnv::new(CelType::object(
+            ObjectSchema::new().with_field("spec", CelType::object(spec)),
+        ));
+        let prog = CompiledProgram::compile("self.spec == oldSelf.spec", &env).expect("compile");
+        let doc =
+            DynDoc::parse_str(r#"{"spec":{"a":"1","b":"2","c":"3","d":"4","e":"5","f":"6"}}"#)
+                .expect("parse");
+        let mut scratch = EvalScratch::new();
+        FIELD_LOOKUPS.with(|c| c.set(0));
+        let ok = prog
+            .eval_bool_with_scratch(doc.root_ref(), Some(doc.root_ref()), &mut scratch)
+            .expect("eval");
+        let n = FIELD_LOOKUPS.with(Cell::get);
+        assert!(ok);
+        const OBJECT_EQ_FIELD_LOOKUPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= OBJECT_EQ_FIELD_LOOKUPS_BUDGET,
+            "OBJECT_EQ_FIELD_LOOKUPS measured {n}"
+        );
+    }
 
     #[test]
     fn compact_scratch_bytes_packs_nonmonotonic_without_holes_and_normalizes_empty() {

@@ -73,6 +73,9 @@ pub enum ReadConsistency {
     Serializable,
 }
 
+/// [`HaStoreConfig::on_poison`]: told once why a stopped replica stopped.
+pub type PoisonHook = Option<fn(&str)>;
+
 /// Store configuration.
 #[derive(Clone, Debug)]
 pub struct HaStoreConfig {
@@ -89,6 +92,9 @@ pub struct HaStoreConfig {
     /// Receives every election / leader change, failed read barrier, slow WAL batch and
     /// event-loop stall ([`crate::ha::observe`]); `None`: nothing is reported.
     pub observer: Option<RaftObserver>,
+    /// Called once, on the event-loop thread, with [`Replica::poison_reason`] when the
+    /// replica stops after a fatal error, so a stop is never silent (the server logs it).
+    pub on_poison: PoisonHook,
 }
 
 impl HaStoreConfig {
@@ -102,6 +108,7 @@ impl HaStoreConfig {
             queue_capacity: 65_536,
             thread_stack_bytes: 1 << 20,
             observer: None,
+            on_poison: None,
         }
     }
 }
@@ -125,6 +132,11 @@ pub struct HaStatus {
     pub membership: Membership,
     /// Stopped after a fatal error.
     pub poisoned: bool,
+    /// Why it stopped (`None` while it runs).
+    pub poison_reason: Option<String>,
+    /// Configured members that have not advertised WAL v3 support: log entries over
+    /// [`crate::ha::replica::LEGACY_WAL_ENTRY_BYTES`] are refused while non-empty (F-022).
+    pub wal_v3_missing: Vec<NodeId>,
     /// Counters.
     pub stats: ReplicaStats,
 }
@@ -161,6 +173,9 @@ struct Shared {
     capacity: usize,
     closed: AtomicBool,
     poisoned: AtomicBool,
+    /// [`Replica::poison_reason`], published once the replica stopped.
+    poison_reason: Mutex<Option<String>>,
+    on_poison: PoisonHook,
     slot: MvccSlot,
     leader: AtomicU64,
     term: AtomicU64,
@@ -479,7 +494,7 @@ impl HaRaftStore {
     {
         let (id, stack) = (cfg.ha.node.id, cfg.thread_stack_bytes);
         let (replica, writer) = Replica::open(cfg.ha, wal_store, &mut ckpts)?;
-        let reads = (cfg.queue_capacity, cfg.read_consistency);
+        let reads = (cfg.queue_capacity, cfg.read_consistency, cfg.on_poison);
         let (shared, tx, rx, inbound) = Self::channels(reads, &replica);
         let transport = transport(inbound)?;
         let ckpts = Arc::new(Mutex::new(ckpts));
@@ -515,7 +530,7 @@ impl HaRaftStore {
     /// Non-generic half of [`Self::open`]: the loop queue, the shared state and the
     /// transport's inbound callback.
     fn channels(
-        (queue_capacity, read_consistency): (usize, ReadConsistency),
+        (queue_capacity, read_consistency, on_poison): (usize, ReadConsistency, PoisonHook),
         replica: &Replica,
     ) -> (Arc<Shared>, SyncSender<Cmd>, Receiver<Cmd>, Inbound) {
         let capacity = queue_capacity.max(1);
@@ -529,6 +544,8 @@ impl HaRaftStore {
             capacity,
             closed: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
+            poison_reason: Mutex::new(None),
+            on_poison,
             slot: replica.mvcc_slot(),
             leader: AtomicU64::new(replica.node().leader()),
             term: AtomicU64::new(replica.node().term()),
@@ -600,6 +617,16 @@ impl HaRaftStore {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.shared.fence().is_err()
+    }
+
+    /// Why the replica stopped after a fatal error (`None` while it runs or after a
+    /// plain shutdown), e.g. a WAL write it could not persist.
+    #[must_use]
+    pub fn poison_reason(&self) -> Option<String> {
+        if !self.shared.poisoned.load(Ordering::Acquire) {
+            return None;
+        }
+        lock(&self.shared.poison_reason).clone()
     }
 
     /// The replica's local applied MVCC cache (serializable point-in-time view).
@@ -1160,6 +1187,8 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
             applied: r.applied(),
             membership: n.membership().clone(),
             poisoned: r.is_poisoned(),
+            poison_reason: r.poison_reason().map(str::to_owned),
+            wal_v3_missing: r.wal_v3_missing().to_vec(),
             stats: r.stats(),
         }
     }
@@ -1168,8 +1197,8 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
         let started = self.watch.poll_started(self.driver.replica());
         self.cancel_abandoned_forwards();
         let out = {
-            let mut ck = lock(&self.ckpts);
-            self.driver.poll(&mut *ck)
+            let mut ck = LazyCkpts::new(&self.ckpts);
+            self.driver.poll(&mut ck)
         };
         self.watch.poll_done(self.driver.replica_mut(), started);
         let ready = out.ready;
@@ -1203,9 +1232,74 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
         self.shared
             .compacted_rev
             .store(r.compacted_rev().get(), Ordering::Release);
-        if r.is_poisoned() {
+        if r.is_poisoned() && !self.shared.poisoned.load(Ordering::Acquire) {
+            let why = r.poison_reason().unwrap_or("stopped after a fatal error");
+            if let Some(hook) = self.shared.on_poison {
+                hook(why);
+            }
+            *lock(&self.shared.poison_reason) = Some(why.to_owned());
             self.shared.poisoned.store(true, Ordering::Release);
         }
+    }
+}
+
+/// The event loop's view of the shared checkpoint store: the lock is taken on the first
+/// [`CheckpointStore`] call and held until this is dropped at the end of the poll.
+///
+/// Only three rare snapshot paths of [`Replica::advance`] touch the store (installing a
+/// leader's snapshot, the full-ring floor refresh and the fenced reset snapshot); every
+/// other poll (ticks, heartbeats, `Append`s and their responses, votes, proposals,
+/// ReadIndex, commit, apply, persist completions) never calls it, so it never waits for
+/// the lock the WAL thread holds across a slow hard-state sidecar `fsync`. A stalled
+/// sidecar would otherwise freeze the loop — no heartbeats, a lost leader. Once taken,
+/// the lock is held for the rest of the poll, so a snapshot path's publish / list /
+/// prune sequence stays as atomic as it always was.
+struct LazyCkpts<'a, C> {
+    store: &'a Mutex<C>,
+    guard: Option<MutexGuard<'a, C>>,
+}
+
+impl<'a, C> LazyCkpts<'a, C> {
+    fn new(store: &'a Mutex<C>) -> Self {
+        LazyCkpts { store, guard: None }
+    }
+
+    fn locked(&mut self) -> &mut C {
+        let store = self.store;
+        self.guard.get_or_insert_with(|| lock(store))
+    }
+}
+
+impl<C: CheckpointStore> CheckpointStore for LazyCkpts<'_, C> {
+    fn bind(&mut self, owner: u64) {
+        self.locked().bind(owner);
+    }
+    fn bound_owner(&self) -> u64 {
+        match &self.guard {
+            Some(g) => g.bound_owner(),
+            None => lock(self.store).bound_owner(),
+        }
+    }
+    fn list(&mut self) -> std::io::Result<Vec<u64>> {
+        self.locked().list()
+    }
+    fn read(&mut self, index: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
+        self.locked().read(index, max_len)
+    }
+    fn read_prefix(&mut self, index: u64, len: usize) -> std::io::Result<Option<Vec<u8>>> {
+        self.locked().read_prefix(index, len)
+    }
+    fn publish(&mut self, index: u64, bytes: &[u8]) -> std::io::Result<()> {
+        self.locked().publish(index, bytes)
+    }
+    fn remove(&mut self, index: u64) -> std::io::Result<()> {
+        self.locked().remove(index)
+    }
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.locked().sync()
+    }
+    fn sweep_tmp(&mut self) -> std::io::Result<()> {
+        self.locked().sweep_tmp()
     }
 }
 

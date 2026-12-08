@@ -289,6 +289,7 @@ MIRROR_COUNTERS = (
     "rk_shadow_mirror_bookmarks_total",
     "rk_shadow_mirror_owner_repairs_total",
     "rk_shadow_mirror_held_retries_total",
+    "rk_shadow_mirror_contended_deferrals_total",
 )
 #: `rk_shadow_mirror_*` gauges from `MirrorMetrics::encode_prometheus`.
 MIRROR_GAUGES = (
@@ -2003,6 +2004,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="a local K3s-watchdog state dir to verify (besides every voter of the config `voters`)")
     sr.add_argument("--allow-stale", action="store_true", default=False,
                     help="sign off a ledger whose last sample is older than max_snapshot_gap_secs")
+    sr.add_argument("--rc", default=None,
+                    help="Policy-18 RC manifest.json: verify --rc-bin-dir against it and record a final "
+                         "PASS/FAIL as gate `shadow-soak` (IN_PROGRESS is never recorded)")
+    sr.add_argument("--rc-bin-dir", default=None,
+                    help="the directory the soak's voter + mirror units execute binaries from (with --rc)")
 
     rb = sub.add_parser("rollback", help="stop the mirror, prove zero writers, preserve forensics")
     rb.add_argument("--config")
@@ -4510,13 +4516,61 @@ def build_report(ledger: Ledger, slo: dict[str, Any], now: float, allow_stale: b
     return report
 
 
+RC_GATE = "shadow-soak"
+RC_BINARIES = ("rustkube-server-single", "rk-shadow-mirror")
+
+
+def _rc_hook() -> Any:
+    import importlib.util
+    hp = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "release-candidate", "hook.py")
+    spec = importlib.util.spec_from_file_location("rk_rc_hook", hp)
+    if spec is None or spec.loader is None:
+        raise SoakError(f"cannot load RC hook at {hp}", EXIT_FAIL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _rc_pin(ns: argparse.Namespace) -> Optional[dict[str, Any]]:
+    """Verify the soak's staged binaries against the RC manifest before any report is built."""
+    if (ns.rc is None) != (ns.rc_bin_dir is None):
+        raise SoakError("--rc and --rc-bin-dir go together", EXIT_USAGE)
+    if ns.rc is None:
+        return None
+    try:
+        info = _rc_hook().verify_rc(ns.rc, ns.rc_bin_dir, list(RC_BINARIES))
+    except Exception as exc:  # noqa: BLE001 - any RC failure refuses the sign-off
+        raise SoakError(f"RC manifest verification failed: {exc}", EXIT_FAIL) from None
+    return {k: info[k] for k in ("rc_id", "commit", "manifest_sha256", "verified_binaries")}
+
+
+def _rc_record(ns: argparse.Namespace, env: Env, pin: Optional[dict[str, Any]], report: dict[str, Any]) -> int:
+    """Append a final verdict to the RC results; 0 on success (or nothing to record)."""
+    if pin is None or report["verdict"] not in ("PASS", "FAIL"):
+        if pin is not None:
+            env.log(f"{report['verdict']}: not recorded against {pin['rc_id']} (only final verdicts are)")
+        return 0
+    try:
+        _rc_hook().record_rc(ns.rc, RC_GATE, report["verdict"], ns.report_out or _ledger_path(ns),
+                             counts_for_gate=report["verdict"] == "PASS",
+                             verified_binaries=pin["verified_binaries"],
+                             notes="binaries verified at sign-off time against the units' bin dir")
+    except Exception as exc:  # noqa: BLE001
+        env.log(f"error: RC result not recorded against {pin['rc_id']}: {exc}")
+        return EXIT_FAIL
+    return 0
+
+
 def cmd_soak_report(ns: argparse.Namespace, env: Env) -> int:
     slo = merge_slo(DEFAULT_SLO, ns.slo_config, ns.slo)
     path = _ledger_path(ns)
     if not os.path.exists(path):
         raise SoakError(f"ledger {path} does not exist", EXIT_FAIL)
+    pin = _rc_pin(ns)
     report = build_report(read_ledger(path), slo, env.now(), ns.allow_stale,
                           watchdog_evidence(env, ns, require_fresh=False))
+    if pin is not None:
+        report["rc"] = pin
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     # ONE definitive commit point, with termination signals deferred across
     # all of it: temp write + fsync -> (a signal pending HERE aborts: nothing
@@ -4547,6 +4601,8 @@ def cmd_soak_report(ns: argparse.Namespace, env: Env) -> int:
     if late:
         env.log(f"termination signal(s) {late} arrived after {ns.report_out} was committed; "
                 f"exiting with the published {report['verdict']} verdict")
+    if _rc_record(ns, env, pin, report):
+        return EXIT_FAIL
     return {"PASS": EXIT_OK, "IN_PROGRESS": EXIT_IN_PROGRESS}.get(report["verdict"], EXIT_FAIL)
 
 

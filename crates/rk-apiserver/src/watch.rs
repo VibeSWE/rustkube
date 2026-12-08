@@ -20,6 +20,7 @@ use core::marker::PhantomData;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ use rk_store_api::{KvEntry, KvStore, Revision, StoreError, WatchCursor, WatchEve
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
-use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, qr, rel_key, rv_string};
+use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, qr, rv_string};
 use crate::selector::Selectors;
 
 /// `k8s.io/initial-events-end` bookmark annotation.
@@ -623,6 +624,29 @@ fn same_version(a: Option<&KvEntry>, b: Option<&KvEntry>) -> bool {
     }
 }
 
+/// Records one write of a logical object's `primary` (or legacy) half in the
+/// open revision: the first write keeps its pre-batch state, a repeated write
+/// in the same revision only moves the final state.
+fn record_half(pair: &mut PairChange, primary: bool, pre: Option<KvEntry>, post: Option<KvEntry>) {
+    let half = if primary {
+        &mut pair.primary
+    } else {
+        &mut pair.legacy
+    };
+    match half {
+        // Repeated write in one revision: keep the pre-batch state.
+        Some(change) => change.post = post,
+        None => *half = Some(KeyChange { pre, post }),
+    }
+}
+
+/// [`crate::pipeline::rel_key`] without the copy: the same text, borrowed
+/// from `key` unless it is not valid UTF-8 (then lossily converted, exactly
+/// like `rel_key`).
+fn rel_key_str<'k>(key: &'k [u8], prefix: &str) -> Cow<'k, str> {
+    String::from_utf8_lossy(key.strip_prefix(prefix.as_bytes()).unwrap_or(key))
+}
+
 /// One watch over a primary prefix and its pre-upgrade legacy prefix with
 /// primary-key precedence (Events: `/registry/events/` and
 /// `/registry/events.k8s.io/events/`).
@@ -692,14 +716,15 @@ impl<W: WatchCursor> DualWatch<W> {
         }
     }
 
-    /// Relative key and primary/legacy side of a stored key (the relative key
-    /// is copied once, straight into the revision's buffer).
-    fn side_of(&self, key: &[u8]) -> Option<(Vec<u8>, bool)> {
+    /// Relative key (borrowed from `key`) and primary/legacy side of a stored
+    /// key. The caller copies it only when the revision's buffer has no entry
+    /// for it yet.
+    fn side_of<'k>(&self, key: &'k [u8]) -> Option<(&'k [u8], bool)> {
         match key.strip_prefix(self.primary_prefix.as_bytes()) {
-            Some(rel) => Some((rel.to_vec(), true)),
+            Some(rel) => Some((rel, true)),
             None => key
                 .strip_prefix(self.legacy_prefix.as_bytes())
-                .map(|rel| (rel.to_vec(), false)),
+                .map(|rel| (rel, false)),
         }
     }
 
@@ -917,30 +942,33 @@ impl<W: WatchCursor> DualWatch<W> {
             self.carry = Some((ev, more));
             return;
         }
-        let (side, pre, post) = match ev {
+        let (pre, post) = match ev {
             WatchEvent::Bookmark { .. } => return,
-            WatchEvent::Added { entry } => (self.side_of(&entry.key), None, Some(entry)),
-            WatchEvent::Modified { entry, prev } => {
-                (self.side_of(&entry.key), Some(prev), Some(entry))
-            }
-            WatchEvent::Deleted { prev, .. } => (self.side_of(&prev.key), Some(prev), None),
+            WatchEvent::Added { entry } => (None, Some(entry)),
+            WatchEvent::Modified { entry, prev } => (Some(Arc::unwrap_or_clone(prev)), Some(entry)),
+            WatchEvent::Deleted { prev, .. } => (Some(prev), None),
         };
+        // The written key: the new state's, or the deleted state's.
+        let side = post
+            .as_ref()
+            .or(pre.as_ref())
+            .and_then(|e| self.side_of(&e.key));
         let open = self.open.get_or_insert_with(|| OpenRev {
             rev,
             keys: BTreeMap::new(),
         });
         // A key under neither prefix only belongs to the revision.
         if let Some((rel, primary)) = side {
-            let pair = open.keys.entry(rel).or_default();
-            let half = if primary {
-                &mut pair.primary
-            } else {
-                &mut pair.legacy
-            };
-            match half {
-                // Repeated write in one revision: keep the pre-batch state.
-                Some(change) => change.post = post,
-                None => *half = Some(KeyChange { pre, post }),
+            // Look the borrowed relative key up first: only a logical object
+            // not yet touched in this revision copies its key into the buffer.
+            match open.keys.get_mut(rel) {
+                Some(pair) => record_half(pair, primary, pre, post),
+                None => record_half(
+                    open.keys.entry(rel.to_vec()).or_default(),
+                    primary,
+                    pre,
+                    post,
+                ),
             }
         }
         if !more {
@@ -956,7 +984,8 @@ impl<W: WatchCursor> DualWatch<W> {
             WatchEvent::Added { entry } | WatchEvent::Modified { entry, .. } => entry,
             WatchEvent::Deleted { prev, .. } => {
                 if prev.key.starts_with(self.legacy_prefix.as_bytes()) {
-                    init.legacy.remove(&rel_key(&prev.key, &self.legacy_prefix));
+                    init.legacy
+                        .remove(&*rel_key_str(&prev.key, &self.legacy_prefix));
                 }
                 return;
             }
@@ -979,33 +1008,46 @@ impl<W: WatchCursor> DualWatch<W> {
             WatchEvent::Bookmark { .. } => return,
         };
         if entry.key.starts_with(self.primary_prefix.as_bytes()) {
-            let rel = rel_key(&entry.key, &self.primary_prefix);
-            // Flush legacy entries sorting before this primary key, and drop
-            // the one it shadows.
-            let rest = init.legacy.split_off(&rel);
-            for (_, leg) in core::mem::replace(&mut init.legacy, rest) {
-                let rev = leg.mod_rev;
-                self.ready.push_back(DualStep::Transition {
-                    prev: None,
-                    cur: Some(leg),
-                    rev,
-                });
+            {
+                // Borrowed from the entry's key: never copied per entry.
+                let rel = rel_key_str(&entry.key, &self.primary_prefix);
+                // Flush legacy entries sorting before this primary key, and
+                // drop the one it shadows.
+                let rest = init.legacy.split_off(&*rel);
+                for (_, leg) in core::mem::replace(&mut init.legacy, rest) {
+                    let rev = leg.mod_rev;
+                    self.ready.push_back(DualStep::Transition {
+                        prev: None,
+                        cur: Some(leg),
+                        rev,
+                    });
+                }
+                init.legacy.remove(&*rel);
+                // Raise the floor in place (its buffer is reused).
+                if init.primary_floor.as_deref().is_none_or(|f| f < &*rel) {
+                    match init.primary_floor.as_mut() {
+                        Some(floor) => {
+                            floor.clear();
+                            floor.push_str(&rel);
+                        }
+                        None => init.primary_floor = Some(rel.into_owned()),
+                    }
+                }
             }
-            init.legacy.remove(&rel);
             let rev = entry.mod_rev;
             self.ready.push_back(DualStep::Transition {
                 prev: None,
                 cur: Some(entry),
                 rev,
             });
-            if init.primary_floor.as_ref().is_none_or(|f| *f < rel) {
-                init.primary_floor = Some(rel);
-            }
         } else if entry.key.starts_with(self.legacy_prefix.as_bytes()) {
-            let rel = rel_key(&entry.key, &self.legacy_prefix);
-            if init.primary_floor.as_ref().is_some_and(|f| rel <= *f) {
+            let rel = rel_key_str(&entry.key, &self.legacy_prefix);
+            if init.primary_floor.as_deref().is_some_and(|f| *rel <= *f) {
+                drop(rel);
                 init.late.push_back(entry);
             } else {
+                // Only a buffered legacy entry owns its relative key.
+                let rel = rel.into_owned();
                 init.legacy.insert(rel, entry);
             }
         }
@@ -1339,7 +1381,11 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 if let Some(svc) = o.service_mut() {
                     crate::alloc::default_on_read_service(svc, self.service_ip_families);
                 }
-                o.meta_mut().resource_version = rv_string(rev);
+                // `decode_stored` already rendered `e.mod_rev`: only an event
+                // at another revision (a deleted state) re-renders it.
+                if rev != e.mod_rev {
+                    o.meta_mut().resource_version = rv_string(rev);
+                }
                 o.stamp_type_meta();
                 Ok(o)
             }

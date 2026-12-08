@@ -251,10 +251,31 @@ impl AdmissionAttributes {
     #[inline]
     #[must_use]
     pub fn effective_namespace<'a>(&'a self, obj: &'a AdmissionObject) -> &'a str {
+        self.effective_namespace_in(obj.metadata())
+    }
+
+    /// [`Self::effective_namespace`] over the object's already borrowed
+    /// `metadata` (lets a plugin hold it while mutating a disjoint field
+    /// such as `spec` instead of copying it into a `String`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn effective_namespace_in<'a>(&'a self, meta: &'a ObjectMeta) -> &'a str {
         if !self.namespace.is_empty() {
             &self.namespace
         } else {
-            &obj.metadata().namespace
+            &meta.namespace
+        }
+    }
+
+    /// [`Self::effective_name`] over the object's already borrowed
+    /// `metadata` (see [`Self::effective_namespace_in`]).
+    #[inline]
+    #[must_use]
+    pub(crate) fn effective_name_in<'a>(&'a self, meta: &'a ObjectMeta) -> &'a str {
+        if !self.name.is_empty() {
+            &self.name
+        } else {
+            &meta.name
         }
     }
 
@@ -263,11 +284,7 @@ impl AdmissionAttributes {
     #[inline]
     #[must_use]
     pub fn effective_name<'a>(&'a self, obj: &'a AdmissionObject) -> &'a str {
-        if !self.name.is_empty() {
-            &self.name
-        } else {
-            &obj.metadata().name
-        }
+        self.effective_name_in(obj.metadata())
     }
 
     /// Returns `true` if this request targets core `v1/<resource>`.

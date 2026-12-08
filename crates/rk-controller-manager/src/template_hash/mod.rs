@@ -41,12 +41,18 @@
 //!   UTC `time.Local` (`time/zoneinfo_unix.go:68`).
 //! * `managedFields[].fieldsV1` (`apimachinery/pkg/apis/meta/v1/helpers.go:297`):
 //!   upstream preserves the raw bytes verbatim from [`rk_api_meta::FieldsV1::raw`].
+//!
+//! [`render`] first walks the typed struct directly (`typed`, through the
+//! apigen `Message` field visitor, no JSON round trip) and falls back to the
+//! wire-JSON render (`render_wire`, also the test oracle) for any value the
+//! typed walk cannot show renders identically.
 
 mod quantity;
 #[rustfmt::skip]
 mod spew_table;
 #[cfg(test)]
 mod tests;
+mod typed;
 
 use std::collections::VecDeque;
 
@@ -192,6 +198,16 @@ fn collect_fields_v1_raws(template: &PodTemplateSpec) -> VecDeque<&[u8]> {
 
 /// Appends upstream `dump.ForHash(*template)` for `template` to `out`.
 pub fn render(template: &PodTemplateSpec, out: &mut String) {
+    let start = out.len();
+    if typed::render(template, out).is_err() {
+        out.truncate(start);
+        render_wire(template, out);
+    }
+}
+
+/// [`render`] through the template's wire JSON: the fallback for values the
+/// typed walk bails on, and the oracle its tests compare against.
+fn render_wire(template: &PodTemplateSpec, out: &mut String) {
     let mut wire = Vec::new();
     let value: Option<Value> = rk_wire::encode_json(template, &mut wire)
         .ok()
@@ -275,10 +291,16 @@ fn write_field(
         Shape::Map => match v.and_then(Value::as_object).filter(|m| !m.is_empty()) {
             None => out.push_str(NIL),
             Some(map) => {
-                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-                entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                // go-spew `SortKeys` order without a collect + sort:
+                // `serde_json::Map` is a `BTreeMap<String, Value>`, which
+                // iterates in ascending byte order of its keys, as long as
+                // serde_json's `preserve_order` feature is OFF in the build
+                // graph. `cargo xtask dep-lint` bans that feature workspace-
+                // wide (`Adr020SerdeJsonPreserveOrder`) and
+                // `tests::serde_json_map_iterates_in_byte_order` pins it.
+                debug_assert!(keys_ascending(map), "serde_json preserve_order is on");
                 out.push_str("map[");
-                for (i, (k, val)) in entries.into_iter().enumerate() {
+                for (i, (k, val)) in map.iter().enumerate() {
                     if i > 0 {
                         out.push(' ');
                     }
@@ -295,6 +317,14 @@ fn write_field(
             }
         },
     }
+}
+
+/// `true` when `map` iterates in strictly ascending byte order of its keys
+/// (go-spew's `SortKeys` order for `map[string]T`).
+fn keys_ascending(map: &Map<String, Value>) -> bool {
+    map.keys()
+        .zip(map.keys().skip(1))
+        .all(|(a, b)| a.as_bytes() < b.as_bytes())
 }
 
 /// A value without its type prefix (`None` = Go zero value).
@@ -321,18 +351,12 @@ fn write_bare(
             _ => quantity::write(out, "0"),
         },
         Kind::IntOrString => {
-            let (ty, int_val, str_val) = match v {
-                Some(Value::String(s)) => (1, 0, s.as_str()),
-                Some(n) => (0, n.as_i64().unwrap_or(0), ""),
-                None => (0, 0, ""),
+            let (is_str, int_val, str_val) = match v {
+                Some(Value::String(s)) => (true, 0, s.as_str()),
+                Some(n) => (false, n.as_i64().unwrap_or(0), ""),
+                None => (false, 0, ""),
             };
-            out.push_str("{Type:(intstr.Type)");
-            out.push_str(if ty == 1 { "1" } else { "0" });
-            out.push_str(" IntVal:(int32)");
-            write_i64(out, int_val);
-            out.push_str(" StrVal:(string)");
-            out.push_str(str_val);
-            out.push('}');
+            write_int_or_string(out, is_str, int_val, str_val);
         }
         Kind::Time => write_time(out, v.and_then(Value::as_str)),
         Kind::FieldsV1 => {
@@ -362,6 +386,17 @@ fn write_bare(
     }
 }
 
+/// `intstr.IntOrString` as `{Type IntVal StrVal}` (`Type` 1 = String).
+fn write_int_or_string(out: &mut String, is_str: bool, int_val: i64, str_val: &str) {
+    out.push_str("{Type:(intstr.Type)");
+    out.push_str(if is_str { "1" } else { "0" });
+    out.push_str(" IntVal:(int32)");
+    write_i64(out, int_val);
+    out.push_str(" StrVal:(string)");
+    out.push_str(str_val);
+    out.push('}');
+}
+
 /// `metav1.Time` as decoded from protobuf (`time_proto.go:74` `Unmarshal`):
 /// the zero time for an absent value, else
 /// `time.Unix(sec, int64(0)).Local()` = `{wall: 0, ext: sec + 62135596800,
@@ -371,12 +406,17 @@ fn write_time(out: &mut String, rfc3339: Option<&str>) {
     let t = rfc3339
         .and_then(|s| Time::parse(s).ok())
         .filter(|t| !t.is_zero());
+    write_time_secs(out, t.map(|t| t.unix_seconds()));
+}
+
+/// [`write_time`] from a non-zero time's Unix seconds (`None` = zero time).
+fn write_time_secs(out: &mut String, unix_secs: Option<i64>) {
     out.push_str("{Time:(time.Time){wall:(uint64)");
-    match t {
+    match unix_secs {
         None => out.push_str("0 ext:(int64)0 loc:(*time.Location)<nil>}}"),
-        Some(t) => {
+        Some(secs) => {
             out.push_str("0 ext:(int64)");
-            write_i64(out, t.unix_seconds().saturating_add(62_135_596_800));
+            write_i64(out, secs.saturating_add(62_135_596_800));
             out.push_str(
                 " loc:(*time.Location){name:(string)UTC zone:([]time.zone)<nil> \
                  tx:([]time.zoneTrans)<nil> extend:(string) cacheStart:(int64)0 \

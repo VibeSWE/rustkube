@@ -1288,8 +1288,15 @@ fn sign_tbs(tbs_der: &[u8], signer: &EcdsaKeyPair, rng: &SystemRandom) -> AuthRe
 }
 
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
+    push_hex(&mut out, bytes);
+    out
+}
+
+/// Appends the lowercase hex encoding of `bytes` to `out` (no allocation when
+/// `out` already has `2 * bytes.len()` spare capacity).
+pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     for &b in bytes {
         let hi = usize::from(b >> 4);
         let lo = usize::from(b & 0x0F);
@@ -1298,7 +1305,6 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
             out.push(char::from(c2));
         }
     }
-    out
 }
 
 #[cfg(test)]

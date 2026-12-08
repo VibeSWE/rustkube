@@ -118,18 +118,22 @@ impl<'a> Cycle<'a> {
 
     /// `matchNodeInclusionPolicies`.
     fn included(&self, c: &SpreadConstraint, node: &NodeInfo) -> bool {
+        #[cfg(test)]
+        crate::work::bump(crate::work::INCLUDED_EVALS);
         if c.honor_node_affinity && !self.pod.matches_required_node_affinity(node, self.interner) {
             return false;
         }
         !(c.honor_node_taints && self.pod.untolerated_filter_taint(node).is_some())
     }
 
-    /// Incoming-pod term vs existing pod (namespaces merged from the lister).
+    /// Incoming-pod term vs existing pod (namespaces merged from the lister;
+    /// the existing pod's namespace labels are looked up only when needed).
     fn incoming_term_matches(&self, t: &AffinityTerm, p: &PodInfo) -> bool {
-        t.matches(
+        let snap: &'a ClusterSnapshot = self.snap;
+        t.matches_with(
             p.namespace,
             &p.labels,
-            self.snap.namespace_labels(p.namespace),
+            || snap.namespace_labels(p.namespace),
             self.interner,
         )
     }
@@ -169,6 +173,10 @@ pub(crate) struct HardSpread {
     min_domain: Sym,
     /// Second-smallest domain count (`criticalPaths[1]`), for nominee updates.
     min2: i64,
+    /// `selfMatchNum`: the constraint's selector matches the incoming pod's
+    /// own labels (`0`/`1`; pod-invariant, so computed once per cycle instead
+    /// of per node in Filter).
+    self_match: i64,
 }
 
 /// PreFilter state (lives in [`crate::ScheduleScratch`]).
@@ -222,6 +230,7 @@ impl PreFilterState {
             if c.hard {
                 self.hard.push(HardSpread {
                     idx: u32::try_from(i).unwrap_or(u32::MAX),
+                    self_match: i64::from(c.selector.matches(&pod.labels, cy.interner)),
                     ..HardSpread::default()
                 });
             }
@@ -804,8 +813,7 @@ fn sim_spread_ok(
         } else {
             critical_min
         };
-        let self_match = i64::from(c.selector.matches(&pod.labels, cy.interner));
-        if match_num + self_match - min_match > i64::from(c.max_skew) {
+        if match_num + h.self_match - min_match > i64::from(c.max_skew) {
             return false;
         }
     }
@@ -1085,8 +1093,7 @@ fn filter_spread(
         } else {
             critical_min
         };
-        let self_match = i64::from(c.selector.matches(&pod.labels, cy.interner));
-        if match_num + self_match - min_match > i64::from(c.max_skew) {
+        if match_num + h.self_match - min_match > i64::from(c.max_skew) {
             return Some(FailReason::SpreadConstraintsNotMatch);
         }
     }
@@ -1304,13 +1311,17 @@ impl PreScoreState {
                 let Some(c) = pod.spread.get(s.idx as usize) else {
                     continue;
                 };
-                if !cy.included(c, info) {
-                    continue;
-                }
+                // Domain probe before `matchNodeInclusionPolicies`: both are
+                // pure skip conditions, and the binary search alone rejects
+                // every hostname-keyed constraint (scored per node, never in
+                // `soft_domains`) and every domain without a feasible node.
                 let v = info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
                 let Ok(i) = self.soft_domains.binary_search_by_key(&(s.idx, v), |e| e.0) else {
                     continue;
                 };
+                if !cy.included(c, info) {
+                    continue;
+                }
                 let count = cy.count_matching(slot, &c.selector);
                 if let Some(e) = self.soft_domains.get_mut(i) {
                     e.1 = e.1.saturating_add(count);
@@ -1429,12 +1440,7 @@ impl PreScoreState {
             };
         }
         if self.ipa_active {
-            out[4] = self
-                .ipa
-                .iter()
-                .filter(|&&((k, v), _)| node.labels.get(k) == Some(v))
-                .map(|e| e.1)
-                .fold(0i64, i64::saturating_add);
+            out[4] = ipa_score(&self.ipa, &node.labels);
         }
         if self.balanced_active {
             out[5] = balanced_score(pod, slot, node);
@@ -1459,6 +1465,40 @@ impl PreScoreState {
             score += to_f64(cnt) * s.weight + to_f64(i64::from(c.max_skew) - 1);
         }
         round_f64(score)
+    }
+}
+
+/// `InterPodAffinity` Score of one node: saturating sum of the coalesced
+/// `(topologyKey, value)` weights whose pair is one of the node's labels.
+///
+/// Probes from the smaller side: each node label binary-searched in `ipa`
+/// when `ipa` is longer (hostname-keyed terms make it `O(#nodes)`, which
+/// made Score `O(feasible x nodes)`), else each `ipa` pair binary-searched
+/// in the labels. Label keys are unique and `ipa` is sorted by
+/// `(key, value)` with unique pairs, so both sides visit exactly the same
+/// matching entries in ascending key order and the saturating sum is
+/// bit-identical.
+#[inline]
+pub(crate) fn ipa_score(ipa: &[((Sym, Sym), i64)], labels: &Labels) -> i64 {
+    let pairs = labels.pairs();
+    if ipa.len() > pairs.len() {
+        pairs
+            .iter()
+            .filter_map(|&kv| {
+                #[cfg(test)]
+                crate::work::bump(crate::work::IPA_SCORE_PROBES);
+                lookup(ipa, kv)
+            })
+            .fold(0i64, i64::saturating_add)
+    } else {
+        ipa.iter()
+            .filter(|&&((k, v), _)| {
+                #[cfg(test)]
+                crate::work::bump(crate::work::IPA_SCORE_PROBES);
+                labels.get(k) == Some(v)
+            })
+            .map(|e| e.1)
+            .fold(0i64, i64::saturating_add)
     }
 }
 

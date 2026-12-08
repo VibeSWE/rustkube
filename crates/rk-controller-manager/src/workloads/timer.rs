@@ -116,6 +116,31 @@ where
         }
     }
 
+    /// [`Self::schedule_after`] for a borrowed key: the key is cloned only
+    /// when it is newly inserted. Re-arming an already pending key (the
+    /// steady state of a per-sync wakeup: the earlier deadline is kept, or
+    /// moved earlier in place) never clones it.
+    pub fn schedule_after_ref(&self, key: &K, after: Duration) {
+        let at = self.shared.clock.now_monotonic().saturating_add(after);
+        let changed = {
+            let mut pending = self.lock();
+            match pending.get_mut(key) {
+                Some(cur) if *cur <= at => false,
+                Some(cur) => {
+                    *cur = at;
+                    true
+                }
+                None => {
+                    pending.insert(key.clone(), at);
+                    true
+                }
+            }
+        };
+        if changed {
+            self.shared.notify.notify_one();
+        }
+    }
+
     /// Drops `key`'s pending wakeup.
     pub fn forget(&self, key: &K) {
         self.lock().remove(key);
@@ -231,6 +256,43 @@ mod tests {
         clock.advance(Duration::from_secs(2));
         tokio::task::yield_now().await;
         assert!(rx.try_recv().is_err());
+    }
+
+    /// `schedule_after_ref` keeps exactly the deadlines `schedule_after`
+    /// keeps (insert, keep-earlier, move-earlier), step by step.
+    #[test]
+    fn schedule_after_ref_matches_schedule_after() {
+        fn deadlines(t: &DeadlineTimer<String>) -> Vec<(String, RuntimeInstant)> {
+            let mut v: Vec<(String, RuntimeInstant)> =
+                t.lock().iter().map(|(k, at)| (k.clone(), *at)).collect();
+            v.sort();
+            v
+        }
+        let clock = ManualRuntimeClock::paused();
+        let by_value: DeadlineTimer<String> =
+            DeadlineTimer::new(RuntimeClock::Manual(Arc::clone(&clock)));
+        let by_ref: DeadlineTimer<String> =
+            DeadlineTimer::new(RuntimeClock::Manual(Arc::clone(&clock)));
+        let steps: [(&str, u64); 7] = [
+            ("a", 10),
+            ("b", 5),
+            ("a", 50),
+            ("a", 3),
+            ("c", 0),
+            ("b", 5),
+            ("b", 4),
+        ];
+        for (key, secs) in steps {
+            by_value.schedule_after(key.to_owned(), Duration::from_secs(secs));
+            by_ref.schedule_after_ref(&key.to_owned(), Duration::from_secs(secs));
+            assert_eq!(
+                deadlines(&by_value),
+                deadlines(&by_ref),
+                "after {key}+{secs}s"
+            );
+            clock.advance(Duration::from_secs(1));
+        }
+        assert_eq!(by_ref.pending(), 3);
     }
 
     #[tokio::test]

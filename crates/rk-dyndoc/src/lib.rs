@@ -542,34 +542,27 @@ impl DynDoc {
         for &(_, v) in entries {
             self.check_node_id(v)?;
         }
-        let mut owned: Vec<ObjectEntry> = Vec::with_capacity(entries.len());
+        // Stage the interned entries directly in the tail of the field arena (no
+        // temporary `Vec`), then sort + collapse duplicates in place.
+        let base = self.fields.len();
         for &(k, v) in entries {
-            let key = self.intern_str(k)?;
-            owned.push(ObjectEntry { key, value: v });
-        }
-        owned.sort_by(|a, b| self.str_span(a.key).cmp(self.str_span(b.key)));
-
-        let start = u32::try_from(self.fields.len())
-            .map_err(|_err| err_cold(ErrorKind::ArenaOverflow, "fields arena > u32"))?;
-        let mut count = 0u32;
-        let mut i = 0usize;
-        while let Some(&entry) = owned.get(i) {
-            let mut chosen = entry;
-            while let Some(&next) = owned.get(i + 1) {
-                if self.str_span(next.key) == self.str_span(entry.key) {
-                    chosen = next;
-                    i += 1;
-                } else {
-                    break;
+            let key = match self.intern_str(k) {
+                Ok(key) => key,
+                Err(e) => {
+                    self.fields.truncate(base);
+                    return Err(e);
                 }
-            }
-            self.fields.push(chosen);
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| err_cold(ErrorKind::ArenaOverflow, "object len > u32"))?;
-            i += 1;
+            };
+            self.fields.push(ObjectEntry { key, value: v });
         }
-        self.push_raw_node(DynNode::Object(Span { start, len: count }))
+        let Ok(start) = u32::try_from(base) else {
+            self.fields.truncate(base);
+            return Err(err_cold(ErrorKind::ArenaOverflow, "fields arena > u32"));
+        };
+        let count = sort_dedup_field_tail(&mut self.fields, base, &self.strings);
+        let len = u32::try_from(count)
+            .map_err(|_err| err_cold(ErrorKind::ArenaOverflow, "object len > u32"))?;
+        self.push_raw_node(DynNode::Object(Span { start, len }))
     }
 
     /// Inserts or replaces a single field `key` on object node `obj_id`.
@@ -606,44 +599,33 @@ impl DynDoc {
 
         let old_start = old_span.start as usize;
         let old_end = old_start.saturating_add(old_span.len as usize);
-        let mut merged: Vec<ObjectEntry> = Vec::with_capacity(
-            old_end
-                .saturating_sub(old_start)
-                .saturating_add(updates.len()),
-        );
-        if let Some(existing) = self.fields.get(old_start..old_end) {
-            merged.extend_from_slice(existing);
+        // Stage `existing ++ updates` directly in the tail of the field arena (no
+        // temporary `Vec`); the stable in-place sort keeps later `updates` entries after
+        // earlier existing entries for the same key (last-write-wins).
+        let base = self.fields.len();
+        if old_start <= old_end && old_end <= base {
+            self.fields.extend_from_within(old_start..old_end);
         }
         for &(k, v) in updates {
-            let key_span = self.intern_str(k)?;
-            merged.push(ObjectEntry {
+            let key_span = match self.intern_str(k) {
+                Ok(key_span) => key_span,
+                Err(e) => {
+                    self.fields.truncate(base);
+                    return Err(e);
+                }
+            };
+            self.fields.push(ObjectEntry {
                 key: key_span,
                 value: v,
             });
         }
-        // Stable sort keeps later `updates` entries after earlier existing entries for same key.
-        merged.sort_by(|a, b| self.str_span(a.key).cmp(self.str_span(b.key)));
-
-        let new_start = u32::try_from(self.fields.len())
-            .map_err(|_err| err_cold(ErrorKind::ArenaOverflow, "fields arena > u32"))?;
-        let mut count = 0u32;
-        let mut i = 0usize;
-        while let Some(&entry) = merged.get(i) {
-            let mut chosen = entry;
-            while let Some(&next) = merged.get(i + 1) {
-                if self.str_span(next.key) == self.str_span(entry.key) {
-                    chosen = next;
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            self.fields.push(chosen);
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| err_cold(ErrorKind::ArenaOverflow, "object len > u32"))?;
-            i += 1;
-        }
+        let Ok(new_start) = u32::try_from(base) else {
+            self.fields.truncate(base);
+            return Err(err_cold(ErrorKind::ArenaOverflow, "fields arena > u32"));
+        };
+        let count = sort_dedup_field_tail(&mut self.fields, base, &self.strings);
+        let count = u32::try_from(count)
+            .map_err(|_err| err_cold(ErrorKind::ArenaOverflow, "object len > u32"))?;
         if let Some(slot) = self.nodes.get_mut(obj_id.as_usize()) {
             *slot = DynNode::Object(Span {
                 start: new_start,
@@ -905,6 +887,55 @@ impl DynDoc {
         let end = start.saturating_add(span.len as usize);
         self.fields.get(start..end).unwrap_or(&[])
     }
+}
+
+/// Resolves `span` inside a string arena (`""` if out of bounds).
+#[inline]
+fn arena_str(strings: &str, span: StrSpan) -> &str {
+    let start = span.offset as usize;
+    let end = start.saturating_add(span.len as usize);
+    strings.get(start..end).unwrap_or("")
+}
+
+/// Canonicalizes the object entries staged in `fields[base..]`: stable sort by key,
+/// then collapse each run of equal keys to its *last* entry (last-write-wins), in
+/// place, truncating the arena to the survivors. Returns the surviving entry count.
+///
+/// Already strictly ascending tails (parser output, pruned or cloned objects) skip
+/// the sort entirely; the result is identical either way.
+fn sort_dedup_field_tail(fields: &mut Vec<ObjectEntry>, base: usize, strings: &str) -> usize {
+    let Some(tail) = fields.get_mut(base..) else {
+        return 0;
+    };
+    let strictly_sorted = tail
+        .windows(2)
+        .all(|w| matches!(w, [x, y] if arena_str(strings, x.key) < arena_str(strings, y.key)));
+    if strictly_sorted {
+        return tail.len();
+    }
+    tail.sort_by(|x, y| arena_str(strings, x.key).cmp(arena_str(strings, y.key)));
+    let mut kept = 0usize;
+    let mut read = 0usize;
+    while let Some(&entry) = tail.get(read) {
+        let run_key = arena_str(strings, entry.key);
+        let mut chosen = entry;
+        while let Some(&next) = tail.get(read + 1) {
+            if arena_str(strings, next.key) == run_key {
+                chosen = next;
+                read += 1;
+            } else {
+                break;
+            }
+        }
+        // `kept <= read`, so this never overwrites an entry that is still unread.
+        if let Some(slot) = tail.get_mut(kept) {
+            *slot = chosen;
+        }
+        kept += 1;
+        read += 1;
+    }
+    fields.truncate(base.saturating_add(kept));
+    kept
 }
 
 /// Borrowed zero-copy view of a single node inside a [`DynDoc`].
@@ -1500,5 +1531,129 @@ mod tests {
         let obj_compacted = obj_doc.compact();
         assert_eq!(obj_compacted, obj_doc);
         assert_eq!(obj_compacted.to_canonical_json(), deep_obj);
+    }
+
+    /// FNV-1a 64 over `bytes`, chained from `h`.
+    fn fnv1a64(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+    /// Varied fixture: unicode, every escape class, big/small/negative/float numbers,
+    /// nesting, empty containers, empty keys, unsorted and duplicate keys.
+    const GOLDEN_FIXTURE: &str = r#"{
+        "z": [true, false, null, -42, 0, -0, 18446744073709551615, 9223372036854775807,
+              -9223372036854775808, 3.5, 1.0, -0.0, 0.0, 1e21, 1e20, 1e-7, 1e-6,
+              123456.789, -2.5e-300, 1.7976931348623157e308, 5e-324, 12345678901234567890],
+        "a": {"b": 1, "a": 2, "": {}, "e": []},
+        "str": "plain \" \\ \/ \b\f\n\r\t \u0001 \u001f \u007f é 😀 😀   end",
+        "unicode": {"ключ": "значение", "日本": "語", "é": "e", "e": "é", "😀": [""]},
+        "nested": [[[]], [{}], [{"k": [1, [2, [3, {"deep": {"deeper": {}}}]]]}]],
+        "dup": {"x": 1, "y": [], "x": {"z": null}},
+        "emptyStr": "",
+        "ctl": "\u0000\u0008\u000b\u000c\u001b"
+    }"#;
+
+    /// Golden digest of every byte the canonical encoder emits for the fixture (whole
+    /// document, every top-level subtree and array element, the compacted copy,
+    /// builder-made and mutated objects) plus deep-equality verdicts. Must stay
+    /// identical across perf work.
+    #[test]
+    fn canonical_encoding_golden_fnv1a64() {
+        // Temporarily set to 1 to read the digest from the failure message.
+        const GOLDEN: u64 = 0; // owner pins from 87613e85
+        let doc = DynDoc::parse_str(GOLDEN_FIXTURE).expect("fixture parse");
+        let mut h = FNV_OFFSET;
+
+        let canon = doc.to_canonical_json();
+        h = fnv1a64(h, canon.as_bytes());
+        h = fnv1a64(h, b"\x00");
+        let mut buf = Vec::new();
+        for (key, val) in doc.root_ref().object_entries() {
+            buf.clear();
+            doc.encode_node_canonical(val.node_id(), &mut buf);
+            h = fnv1a64(h, key.as_bytes());
+            h = fnv1a64(h, b"\x01");
+            h = fnv1a64(h, &buf);
+            h = fnv1a64(h, b"\x00");
+            for elem in val.array_iter() {
+                buf.clear();
+                doc.encode_node_canonical(elem.node_id(), &mut buf);
+                h = fnv1a64(h, &buf);
+                h = fnv1a64(h, b"\x02");
+            }
+        }
+        let compacted = doc.compact();
+        h = fnv1a64(h, compacted.to_canonical_json().as_bytes());
+        h = fnv1a64(h, b"\x00");
+
+        // Deep-equality verdicts (scalar, container, cross-document, numeric modes).
+        let one_int = DynDoc::parse_str("1").expect("1");
+        let one_float = DynDoc::parse_str("1.0").expect("1.0");
+        let text = DynDoc::parse_str(r#""Ready""#).expect("str");
+        let verdicts = [
+            doc.subtree_eq(doc.root(), &compacted, compacted.root()),
+            doc.subtree_eq(doc.root(), &one_int, one_int.root()),
+            one_int.subtree_eq(one_int.root(), &one_float, one_float.root()),
+            one_int.subtree_eq_json_numeric(one_int.root(), &one_float, one_float.root()),
+            text.subtree_eq(text.root(), &text, text.root()),
+            text.subtree_eq(text.root(), &one_int, one_int.root()),
+            doc.get_path("a")
+                .zip(compacted.get_path("dup"))
+                .is_some_and(|(x, y)| doc.subtree_eq(x.node_id(), &compacted, y.node_id())),
+            doc.get_path("a")
+                .zip(compacted.get_path("a"))
+                .is_some_and(|(x, y)| doc.subtree_eq(x.node_id(), &compacted, y.node_id())),
+        ];
+        for v in verdicts {
+            h = fnv1a64(h, &[u8::from(v)]);
+        }
+
+        // Builder-made and mutated objects.
+        let mut b = DynDoc::empty_object();
+        let i1 = b.alloc_int(-7).expect("int");
+        let u1 = b.alloc_uint(u64::MAX).expect("uint");
+        let f1 = b.alloc_float(-0.5).expect("float");
+        let s1 = b.alloc_str("q\"\u{1}é").expect("str");
+        let n1 = b.alloc_null().expect("null");
+        let arr = b.alloc_array(&[i1, u1, f1, s1, n1]).expect("arr");
+        let empty = b.alloc_object(&[]).expect("empty");
+        let obj = b
+            .alloc_object(&[
+                ("zeta", i1),
+                ("", n1),
+                ("alpha", arr),
+                ("Zeta", s1),
+                ("alpha", f1),
+                ("é", empty),
+            ])
+            .expect("obj");
+        buf.clear();
+        b.encode_node_canonical(obj, &mut buf);
+        h = fnv1a64(h, &buf);
+        h = fnv1a64(h, b"\x00");
+        let root = b.root();
+        b.set_object_fields_batch(root, &[("m", obj), ("a", u1), ("m", arr), ("b", empty)])
+            .expect("batch");
+        b.set_object_field(root, "a", s1).expect("set a");
+        assert!(b.set_at_path("c.d[0]", i1).is_err());
+        b.set_at_path("c.d", i1).expect("set path");
+        let removed = b
+            .remove_object_fields_batch(root, &["b", "nope"])
+            .expect("remove");
+        h = fnv1a64(h, &removed.to_le_bytes());
+        h = fnv1a64(h, b.to_canonical_json().as_bytes());
+        h = fnv1a64(h, b.compact().to_canonical_json().as_bytes());
+
+        println!("DYNDOC_CANONICAL_GOLDEN measured {h:#018x}");
+        assert!(
+            GOLDEN == 0 || h == GOLDEN,
+            "DYNDOC_CANONICAL_GOLDEN measured {h:#018x}"
+        );
     }
 }

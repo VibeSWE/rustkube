@@ -48,6 +48,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use rk_dst::{
@@ -416,7 +417,7 @@ impl Model {
                     self.kv.insert(op.key.clone(), cur.clone());
                     results.push(BatchOpResult {
                         mutated: true,
-                        prev: prev.filter(|_| f.return_prev),
+                        prev: prev.filter(|_| f.return_prev).map(Arc::new),
                         current: f.return_current.then_some(cur),
                     });
                 }
@@ -424,7 +425,7 @@ impl Model {
                     let mutated = self.kv.remove(&op.key).is_some();
                     results.push(BatchOpResult {
                         mutated,
-                        prev: prev.filter(|_| f.return_prev && mutated),
+                        prev: prev.filter(|_| f.return_prev && mutated).map(Arc::new),
                         current: None,
                     });
                 }

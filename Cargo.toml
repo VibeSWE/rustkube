@@ -349,6 +349,10 @@ rustkube-cri-client = { path = "crates/rustkube-cri-client" }
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)
 # so node crates keep `#![forbid(unsafe_code)]` (Track 08/09: rk-cni, rk-mount, rk-projected).
+# Hardware CRC32C (SSE4.2 / ARMv8 CRC) for rk-wal; pinned exactly. MIT OR Apache-2.0, no
+# features; only build-dep is `rustc_version` (-> `semver`, already in the graph). Renamed to
+# avoid clashing with `rk_wal::crc32c`.
+crc32c-hw = { package = "crc32c", version = "=0.6.9", default-features = false }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "mount", "net", "process", "rand", "thread"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
@@ -360,6 +364,11 @@ regex = "1.13"
 # Library code only needs I/O traits + bounded channels; runtimes are chosen by binaries.
 tokio = { version = "1.48", default-features = false }
 proptest = { version = "1.11", default-features = false, features = ["std"] }
+# Cold-only K3s Secrets rollback re-encryption (crates/rustkube): constant-time
+# RustCrypto AES-CBC and XSalsa20Poly1305 (secretbox) with key zeroization.
+aes = { version = "=0.8.4", features = ["zeroize"] }
+cbc = { version = "=0.1.2", features = ["alloc", "block-padding", "zeroize"] }
+crypto_secretbox = { version = "=0.1.1", default-features = false, features = ["alloc", "salsa20"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -468,6 +477,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.rk-wal]
+opt-level = 3
+
+# rk-wal's CRC32C backend (third-party; its SSE4.2 / ARMv8 kernels are on the WAL commit path).
+[profile.release.package.crc32c]
 opt-level = 3
 
 [profile.release.package.rk-wire]

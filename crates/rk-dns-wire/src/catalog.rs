@@ -572,7 +572,8 @@ impl CatalogBuilder {
             ));
         }
 
-        let mut st = BuildArena::new(&domain_name, self.services.len(), self.pods.len())?;
+        let caps = BuildCaps::from_records(&self.services, &self.pods);
+        let mut st = BuildArena::new(&domain_name, &caps)?;
         for svc in &self.services {
             st.compile_service(&domain_name, svc)?;
         }
@@ -581,6 +582,86 @@ impl CatalogBuilder {
         }
         Ok(st.finish(&self.config))
     }
+}
+
+/// Pre-computed element counts for the flat tables [`BuildArena`] fills, so
+/// `CatalogBuilder::build` reserves each table once instead of growing it by
+/// doubling from empty (and then shrinking again in `into_boxed_slice`).
+///
+/// `services`, `ports`, `endpoints`, `ptrs` (before `dedup_ptrs`) and
+/// `verified_pods` are exact; `v4_ips` / `v6_ips` / `srvs` are upper bounds
+/// because headless compilation drops per-service duplicate IPs and SRVs.
+/// Capacity never affects table contents or ordering.
+#[derive(Copy, Clone, Debug, Default)]
+struct BuildCaps {
+    services: usize,
+    pods: usize,
+    v4_ips: usize,
+    v6_ips: usize,
+    ports: usize,
+    endpoints: usize,
+    srvs: usize,
+    ptrs: usize,
+}
+
+const _: () = assert!(core::mem::size_of::<BuildCaps>() <= 64);
+
+impl BuildCaps {
+    /// Mirrors the push sites of `BuildArena::compile_service`,
+    /// `compile_headless_service`, and `BuildArena::compile_pod`.
+    fn from_records(services: &[ServiceRecord], pods: &[PodRecord]) -> Self {
+        let mut caps = Self {
+            services: services.len(),
+            pods: pods.len(),
+            ptrs: pods.len(),
+            ..Self::default()
+        };
+        for svc in services {
+            let named_ports = named_port_count(&svc.ports);
+            caps.ports = caps.ports.saturating_add(named_ports);
+            match &svc.kind {
+                ServiceKind::ClusterIp { cluster_ips } => {
+                    let v4 = cluster_ips.iter().filter(|ip| ip.is_ipv4()).count();
+                    caps.v4_ips = caps.v4_ips.saturating_add(v4);
+                    caps.v6_ips = caps
+                        .v6_ips
+                        .saturating_add(cluster_ips.len().saturating_sub(v4));
+                    caps.ptrs = caps.ptrs.saturating_add(cluster_ips.len());
+                    caps.srvs = caps.srvs.saturating_add(named_ports);
+                }
+                ServiceKind::Headless {
+                    endpoints,
+                    publish_not_ready_addresses,
+                } => {
+                    for ep in endpoints {
+                        if !ep.ready && !*publish_not_ready_addresses {
+                            continue;
+                        }
+                        if ep.ip.is_ipv4() {
+                            caps.v4_ips = caps.v4_ips.saturating_add(1);
+                        } else {
+                            caps.v6_ips = caps.v6_ips.saturating_add(1);
+                        }
+                        caps.endpoints = caps.endpoints.saturating_add(1);
+                        caps.ptrs = caps.ptrs.saturating_add(1);
+                        let active_ports: &[ServicePort] = if ep.ports.is_empty() {
+                            &svc.ports
+                        } else {
+                            &ep.ports
+                        };
+                        caps.srvs = caps.srvs.saturating_add(named_port_count(active_ports));
+                    }
+                }
+                ServiceKind::ExternalName { .. } => {}
+            }
+        }
+        caps
+    }
+}
+
+#[inline]
+fn named_port_count(ports: &[ServicePort]) -> usize {
+    ports.iter().filter(|p| !p.name.is_empty()).count()
 }
 
 struct BuildArena {
@@ -601,7 +682,7 @@ struct BuildArena {
 }
 
 impl BuildArena {
-    fn new(domain_name: &WireName, svc_cap: usize, pod_cap: usize) -> Result<Self, DnsError> {
+    fn new(domain_name: &WireName, caps: &BuildCaps) -> Result<Self, DnsError> {
         let mut arena: Vec<u8> = Vec::with_capacity(4096);
         let domain_wire = push_wire_lower(&mut arena, domain_name.wire_bytes())?;
         let mut domain_labels = Vec::with_capacity(domain_name.label_count());
@@ -618,15 +699,15 @@ impl BuildArena {
             domain_labels,
             soa_mname_wire,
             soa_rname_wire,
-            services: Vec::with_capacity(svc_cap),
-            v4_ips: Vec::new(),
-            v6_ips: Vec::new(),
-            ports: Vec::new(),
-            endpoints: Vec::new(),
-            srvs: Vec::new(),
-            ptrs: Vec::new(),
+            services: Vec::with_capacity(caps.services),
+            v4_ips: Vec::with_capacity(caps.v4_ips),
+            v6_ips: Vec::with_capacity(caps.v6_ips),
+            ports: Vec::with_capacity(caps.ports),
+            endpoints: Vec::with_capacity(caps.endpoints),
+            srvs: Vec::with_capacity(caps.srvs),
+            ptrs: Vec::with_capacity(caps.ptrs),
             namespaces: Vec::new(),
-            verified_pods: Vec::with_capacity(pod_cap),
+            verified_pods: Vec::with_capacity(caps.pods),
         })
     }
 

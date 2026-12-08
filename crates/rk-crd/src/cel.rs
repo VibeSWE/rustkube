@@ -319,8 +319,14 @@ impl Compiler<'_> {
         at: &Placement,
     ) -> Option<CompiledRuleSet> {
         let rules_path = path.child("x-kubernetes-validations");
-        let self_schema = if root { root_cel_schema(s) } else { s.clone() };
-        let ty = match CelType::from_openapi_json(&self_schema.to_string()) {
+        // Only the root's CEL view differs from the schema node itself: any
+        // other node is serialized in place (no deep clone of its subtree).
+        let self_json = if root {
+            root_cel_schema(s).to_string()
+        } else {
+            s.to_string()
+        };
+        let ty = match CelType::from_openapi_json(&self_json) {
             Ok(t) => t,
             Err(e) => {
                 self.errs.push(CelCompileError {
@@ -519,10 +525,11 @@ impl CelTree {
         };
         let mut st = Walk {
             scratch: EvalScratch::new(),
+            path: String::new(),
             remaining: budget,
             exhausted: false,
         };
-        root.validate(new, old, "", out, &mut st, 0);
+        root.validate(new, old, false, out, &mut st, 0);
         st.remaining
     }
 }
@@ -530,8 +537,35 @@ impl CelTree {
 /// Shared state of one validation walk.
 struct Walk {
     scratch: EvalScratch,
+    /// Field path of the node being validated (`spec.ports[3]`), grown on
+    /// the way down and truncated on the way back up: one buffer for the
+    /// whole walk instead of one `String` per visited node.
+    path: String,
     remaining: u64,
     exhausted: bool,
+}
+
+/// Appends `.name` (or `name` at the root) to `path`, exactly like
+/// [`child_path`].
+fn push_field(path: &mut String, name: &str) {
+    if !path.is_empty() {
+        path.push('.');
+    }
+    path.push_str(name);
+}
+
+/// Appends `[key]` to `path` (an `additionalProperties` entry).
+fn push_key(path: &mut String, key: &str) {
+    path.push('[');
+    path.push_str(key);
+    path.push(']');
+}
+
+/// Appends `[i]` to `path` (a list element).
+fn push_index(path: &mut String, i: usize) {
+    use core::fmt::Write as _;
+    // Writing to a `String` cannot fail.
+    let _ok = write!(path, "[{i}]");
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -539,8 +573,16 @@ fn cost_factor(total: u64, limit: u64) -> f64 {
     total as f64 / limit as f64
 }
 
+/// Deep equality (`DynDoc::subtree_eq`, exact numeric kinds).
 fn same(a: ValueRef<'_>, b: ValueRef<'_>) -> bool {
-    a.doc().subtree_eq(a.node_id(), b.doc(), b.node_id())
+    // Allocation-free fast path for string leaves and list-map keys:
+    // `subtree_eq` compares two strings by content and never equates a
+    // string with any other kind, but always allocates its work stack.
+    match (a.as_str(), b.as_str()) {
+        (Some(x), Some(y)) => x == y,
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => a.doc().subtree_eq(a.node_id(), b.doc(), b.node_id()),
+    }
 }
 
 fn child_path(path: &str, name: &str) -> String {
@@ -595,11 +637,17 @@ fn cause(path: &str, type_name: &str, f: &RuleFailure) -> StatusCause {
 }
 
 impl CelNode {
+    /// Validates `new` (at field path `st.path`) and its subtree.
+    ///
+    /// `old_same`: the caller already proved `old` deep-equal to `new` (a
+    /// property or map value of an unchanged object correlates by key with
+    /// an equal value), so the subtree is not compared again at every level
+    /// below an unchanged object.
     fn validate(
         &self,
         new: ValueRef<'_>,
         old: Option<ValueRef<'_>>,
-        path: &str,
+        old_same: bool,
         out: &mut Vec<StatusCause>,
         st: &mut Walk,
         depth: usize,
@@ -609,14 +657,14 @@ impl CelNode {
         }
         // KEP-4008: errors of plain rules on an unchanged value are
         // ratcheted; transition rules still run.
-        let unchanged = old.is_some_and(|o| same(new, o));
+        let unchanged = old.is_some_and(|o| old_same || same(new, o));
         if unchanged && !self.transition {
             return;
         }
         if let Some(rules) = &self.rules {
             if st.remaining == 0 {
                 st.exhausted = true;
-                out.push(budget_cause(path));
+                out.push(budget_cause(&st.path));
                 return;
             }
             let (failures, remaining) =
@@ -634,27 +682,31 @@ impl CelNode {
                     // Reported once, as the shared-budget exhaustion below.
                     continue;
                 }
-                out.push(cause(path, &self.type_name, &f));
+                out.push(cause(&st.path, &self.type_name, &f));
             }
             if st.remaining == 0 {
                 st.exhausted = true;
-                out.push(budget_cause(path));
+                out.push(budget_cause(&st.path));
                 return;
             }
         }
+        let len = st.path.len();
         match new.kind() {
             ValueKind::Object => {
                 for (name, child) in &self.props {
                     if let Some(nv) = new.field(name) {
                         let ov = old.and_then(|o| o.field(name));
-                        child.validate(nv, ov, &child_path(path, name), out, st, depth + 1);
+                        push_field(&mut st.path, name);
+                        child.validate(nv, ov, unchanged, out, st, depth + 1);
+                        st.path.truncate(len);
                     }
                 }
                 if let Some(ap) = &self.additional {
                     for (k, nv) in new.object_entries() {
                         let ov = old.and_then(|o| o.field(k));
-                        let p = format!("{path}[{k}]");
-                        ap.validate(nv, ov, &p, out, st, depth + 1);
+                        push_key(&mut st.path, k);
+                        ap.validate(nv, ov, unchanged, out, st, depth + 1);
+                        st.path.truncate(len);
                     }
                 }
             }
@@ -668,8 +720,9 @@ impl CelNode {
                             }
                             _ => None,
                         };
-                        let p = format!("{path}[{i}]");
-                        it.validate(nv, ov, &p, out, st, depth + 1);
+                        push_index(&mut st.path, i);
+                        it.validate(nv, ov, false, out, st, depth + 1);
+                        st.path.truncate(len);
                     }
                 }
             }
@@ -770,6 +823,51 @@ mod tests {
         let bad = DynDoc::parse_str(r#"{"spec":{"min":9,"max":1,"mode":"a"}}"#).unwrap();
         t.validate(bad.root_ref(), Some(bad.root_ref()), &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn same_matches_subtree_eq() {
+        let a = DynDoc::parse_str(
+            r#"["x", "", "y", 1, 1.0, null, true, {"a": "x"}, ["x"], "1", 18446744073709551615]"#,
+        )
+        .unwrap();
+        let b =
+            DynDoc::parse_str(r#"["x", "x", "", 1, 1, "null", "true", {"a": "x"}, ["x"], 1, -1]"#)
+                .unwrap();
+        for x in a.root_ref().array_iter() {
+            for y in b.root_ref().array_iter().chain(a.root_ref().array_iter()) {
+                assert_eq!(
+                    same(x, y),
+                    x.doc().subtree_eq(x.node_id(), y.doc(), y.node_id())
+                );
+                assert_eq!(
+                    same(y, x),
+                    y.doc().subtree_eq(y.node_id(), x.doc(), x.node_id())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn path_buffer_matches_formatted_paths() {
+        let mut p = String::new();
+        push_field(&mut p, "spec");
+        assert_eq!(p, child_path("", "spec"));
+        let base = p.clone();
+        push_field(&mut p, "ports");
+        assert_eq!(p, child_path(&base, "ports"));
+        let base = p.clone();
+        push_index(&mut p, 12);
+        assert_eq!(p, format!("{base}[12]"));
+        let base = p.clone();
+        push_key(&mut p, "a b");
+        assert_eq!(p, format!("{base}[a b]"));
+        p.truncate(base.len());
+        assert_eq!(p, base);
+        let mut root = String::new();
+        push_key(&mut root, "k");
+        push_index(&mut root, 0);
+        assert_eq!(root, "[k][0]");
     }
 
     #[test]

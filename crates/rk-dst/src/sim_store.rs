@@ -251,7 +251,7 @@ impl SimKvStore {
                 let ev = match &prev {
                     Some(p) => WatchEvent::Modified {
                         entry: entry.clone(),
-                        prev: p.clone(),
+                        prev: Arc::new(p.clone()),
                     },
                     None => WatchEvent::Added {
                         entry: entry.clone(),
@@ -422,7 +422,7 @@ impl SimKvStore {
                 let ev = match &prev {
                     Some(p) => WatchEvent::Modified {
                         entry: entry.clone(),
-                        prev: p.clone(),
+                        prev: Arc::new(p.clone()),
                     },
                     None => WatchEvent::Added {
                         entry: entry.clone(),
@@ -436,7 +436,11 @@ impl SimKvStore {
                 g.audit.push(ev);
                 BatchOpResult {
                     mutated: true,
-                    prev: if flags.return_prev { prev } else { None },
+                    prev: if flags.return_prev {
+                        prev.map(Arc::new)
+                    } else {
+                        None
+                    },
                     current: if flags.return_current {
                         Some(entry)
                     } else {
@@ -458,7 +462,11 @@ impl SimKvStore {
                     g.audit.push(ev);
                     BatchOpResult {
                         mutated: true,
-                        prev: if flags.return_prev { Some(p) } else { None },
+                        prev: if flags.return_prev {
+                            Some(Arc::new(p))
+                        } else {
+                            None
+                        },
                         current: None,
                     }
                 } else {

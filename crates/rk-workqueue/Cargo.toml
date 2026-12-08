@@ -16,5 +16,78 @@ tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 
-[lints]
-workspace = true
+# Mirrors `[workspace.lints]` exactly except `unsafe_code = "deny"` (not "forbid"),
+# so the `tests/alloc.rs` `CountingAlloc` probe may `#[allow(unsafe_code)]`;
+# `src/lib.rs` keeps `#![forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[lints.clippy]
+# Track 10: futures are polled inline on 2–4 Tokio workers with 512 KiB stacks.
+large_futures = "deny"
+large_stack_arrays = "deny"
+result_large_err = "warn"
+dbg_macro = "deny"
+todo = "deny"
+
+# Optimization & memory.
+perf = { level = "deny", priority = -1 }
+large_types_passed_by_value = "deny"
+trivially_copy_pass_by_ref = "warn"
+inefficient_to_string = "deny"
+unnecessary_to_owned = "deny"
+cloned_instead_of_copied = "deny"
+needless_collect = "deny"
+needless_pass_by_value = "warn"
+rc_buffer = "deny"
+rc_mutex = "deny"
+redundant_allocation = "deny"
+zero_sized_map_values = "deny"
+format_push_string = "deny"
+format_collect = "deny"
+needless_range_loop = "deny"
+manual_memcpy = "deny"
+manual_slice_fill = "deny"
+implicit_clone = "deny"
+string_add = "deny"
+vec_init_then_push = "deny"
+
+# Correctness, concurrency & panic-safety (`panic = "abort"`).
+disallowed_methods = "deny"
+unwrap_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+unreachable = "warn"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+mutex_atomic = "deny"
+mutex_integer = "deny"
+float_cmp = "deny"
+lossy_float_literal = "deny"
+fallible_impl_from = "deny"
+mem_forget = "deny"
+exit = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+map_err_ignore = "warn"
+cast_lossless = "deny"
+checked_conversions = "deny"
+
+# Readability & tight boundaries.
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+manual_let_else = "warn"
+unnested_or_patterns = "warn"
+semicolon_if_nothing_returned = "warn"
+match_same_arms = "warn"
+flat_map_option = "warn"
+map_unwrap_or = "warn"
+redundant_closure_for_method_calls = "warn"
+explicit_iter_loop = "warn"
+explicit_into_iter_loop = "warn"
+undocumented_unsafe_blocks = "deny"

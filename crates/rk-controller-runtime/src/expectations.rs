@@ -249,10 +249,15 @@ impl<K: Eq + Hash + Clone> ControllerExpectations<K> {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let now = self.inner.clock.now_monotonic();
+        // The clock (a mutex for `RuntimeClock::Manual`) is only sampled when
+        // an unfulfilled entry exists: the common no-entry reconcile path and
+        // fulfilled entries never need it.
         let satisfied = match state.store.get(controller_key) {
             None => return true,
-            Some(entry) => entry.fulfilled() || entry.is_expired(now, self.inner.ttl),
+            Some(entry) => {
+                entry.fulfilled()
+                    || entry.is_expired(self.inner.clock.now_monotonic(), self.inner.ttl)
+            }
         };
         if satisfied {
             state.store.remove(controller_key);
@@ -268,7 +273,6 @@ impl<K: Eq + Hash + Clone> ControllerExpectations<K> {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let now = self.inner.clock.now_monotonic();
         state
             .store
             .get(controller_key)
@@ -276,7 +280,7 @@ impl<K: Eq + Hash + Clone> ControllerExpectations<K> {
                 adds: entry.add,
                 dels: entry.del,
                 fulfilled: entry.fulfilled(),
-                expired: entry.is_expired(now, self.inner.ttl),
+                expired: entry.is_expired(self.inner.clock.now_monotonic(), self.inner.ttl),
             })
     }
 

@@ -1122,7 +1122,7 @@ where
         };
         match (outcome.requeue_after, outcome.error) {
             (Some(after), _) => {
-                self.timer.schedule_after(key.clone(), after);
+                self.timer.schedule_after_ref(key, after);
                 Ok(settled)
             }
             // Suspended, or an invalid schedule: done until the spec changes.

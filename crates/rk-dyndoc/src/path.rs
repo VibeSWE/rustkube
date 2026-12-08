@@ -294,10 +294,14 @@ pub(crate) fn subtree_eq(
     json_numeric: bool,
 ) -> bool {
     let max_depth = doc_a.nodes.len().min(doc_b.nodes.len());
-    let mut stack: Vec<(NodeId, NodeId, usize)> = Vec::with_capacity(16);
-    stack.push((a, b, 0));
+    // The root pair is compared before touching the work stack, which is allocated
+    // (same 16-entry capacity as before) only when a non-empty container pair pushes
+    // children: scalar comparisons (schema `enum` candidates, KEP-4008 ratcheting
+    // leaves, CEL `==`) and empty containers never allocate.
+    let mut stack: Vec<(NodeId, NodeId, usize)> = Vec::new();
+    let mut root_pair = Some((a, b, 0usize));
 
-    while let Some((na, nb, depth)) = stack.pop() {
+    while let Some((na, nb, depth)) = root_pair.take().or_else(|| stack.pop()) {
         if depth > max_depth {
             return false;
         }
@@ -325,6 +329,9 @@ pub(crate) fn subtree_eq(
                 if elems_a.len() != elems_b.len() {
                     return false;
                 }
+                if stack.capacity() == 0 && !elems_a.is_empty() {
+                    stack.reserve(16);
+                }
                 for (&ea, &eb) in elems_a.iter().zip(elems_b.iter()) {
                     stack.push((ea, eb, depth + 1));
                 }
@@ -337,6 +344,9 @@ pub(crate) fn subtree_eq(
                 let fields_b = doc_b.field_slice(sb);
                 if fields_a.len() != fields_b.len() {
                     return false;
+                }
+                if stack.capacity() == 0 && !fields_a.is_empty() {
+                    stack.reserve(16);
                 }
                 // Object entries are canonically sorted by key, so pairwise comparison is O(k).
                 for (fa, fb) in fields_a.iter().zip(fields_b.iter()) {

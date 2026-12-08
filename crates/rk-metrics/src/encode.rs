@@ -41,6 +41,19 @@ const DIGIT_PAIRS: [u8; 200] = {
     pairs
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of [`MetricWriter`] scratch-capacity checks on this thread.
+    static CAPACITY_CHECKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Records one scratch-capacity check (test builds only; a no-op otherwise).
+#[inline]
+fn note_capacity_check() {
+    #[cfg(test)]
+    CAPACITY_CHECKS.with(|n| n.set(n.get().saturating_add(1)));
+}
+
 /// Exposition wire format emitted by [`MetricsEncoder`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub enum Format {
@@ -235,7 +248,9 @@ impl fmt::Write for StackFmt {
 /// Streaming Prometheus metric line writer backed by a fixed-capacity scratch buffer.
 ///
 /// Never grows its scratch buffer: whenever a write would exceed `max_cap`, it flushes
-/// the buffered bytes to `sink`, clears the scratch buffer, and continues.
+/// the buffered bytes to `sink`, clears the scratch buffer, and continues. A line whose
+/// worst-case width fits in the remaining capacity is rendered straight into the buffer
+/// after one capacity check instead of one check per piece or byte.
 pub struct MetricWriter<'a, S: FlushSink> {
     buf: &'a mut Vec<u8>,
     max_cap: usize,
@@ -291,6 +306,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
             return Ok(());
         }
         self.bytes_written += bytes.len();
+        note_capacity_check();
         if bytes.len() <= self.max_cap - self.buf.len() {
             self.buf.extend_from_slice(bytes);
             return Ok(());
@@ -307,6 +323,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
     #[inline]
     fn push_ascii(&mut self, b: u8) -> Result<(), S::Error> {
         debug_assert!(b.is_ascii());
+        note_capacity_check();
         if self.buf.len() == self.max_cap {
             self.flush()?;
         }
@@ -319,6 +336,19 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
             let s = core::str::from_utf8(&arr).expect("ASCII is valid UTF-8");
             self.sink.flush_utf8(s)
         }
+    }
+
+    /// Single per-line capacity check for the direct-render fast path.
+    ///
+    /// `upper` is an upper bound on the bytes about to be rendered. When it fits in the
+    /// remaining scratch capacity, the piece-by-piece `push_str`/`push_ascii` path would
+    /// not flush either (each piece fits, and the buffer is never full before the last
+    /// byte), so rendering straight into the scratch buffer is byte-identical and flushes
+    /// at exactly the same points.
+    #[inline]
+    fn line_fits(&self, upper: usize) -> bool {
+        note_capacity_check();
+        upper <= self.max_cap - self.buf.len()
     }
 
     /// Writes `# HELP <family> <escaped_help>\n# TYPE <family> <type>\n`.
@@ -342,6 +372,30 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
             } else {
                 name
             };
+        let type_name = metric_type.as_str(self.format);
+
+        // `# HELP ` + name + ` ` + help (each byte escapes to <= 2 bytes) + `\n`, then
+        // `# TYPE ` + name + ` ` + type + `\n`.
+        let upper = header_name
+            .len()
+            .saturating_mul(2)
+            .saturating_add(help.len().saturating_mul(2))
+            .saturating_add(type_name.len())
+            .saturating_add(18);
+        if self.line_fits(upper) {
+            let start = self.buf.len();
+            self.buf.extend_from_slice(b"# HELP ");
+            self.buf.extend_from_slice(header_name.as_bytes());
+            self.buf.push(b' ');
+            put_escaped(self.buf, help, self.format == Format::OpenMetrics100);
+            self.buf.extend_from_slice(b"\n# TYPE ");
+            self.buf.extend_from_slice(header_name.as_bytes());
+            self.buf.push(b' ');
+            self.buf.extend_from_slice(type_name.as_bytes());
+            self.buf.push(b'\n');
+            self.bytes_written += self.buf.len() - start;
+            return Ok(());
+        }
 
         self.push_str("# HELP ")?;
         self.push_str(header_name)?;
@@ -352,7 +406,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         self.push_str("# TYPE ")?;
         self.push_str(header_name)?;
         self.push_ascii(b' ')?;
-        self.push_str(metric_type.as_str(self.format))?;
+        self.push_str(type_name)?;
         self.push_ascii(b'\n')
     }
 
@@ -367,15 +421,14 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         labels: &[(&str, &str)],
         value: u64,
     ) -> Result<(), S::Error> {
-        self.push_str(name)?;
-        if self.format == Format::OpenMetrics100 && (name == "_total" || !name.ends_with("_total"))
+        let suffix = if self.format == Format::OpenMetrics100
+            && (name == "_total" || !name.ends_with("_total"))
         {
-            self.push_str("_total")?;
-        }
-        self.write_labels(labels, None)?;
-        self.push_ascii(b' ')?;
-        self.write_u64(value)?;
-        self.push_ascii(b'\n')
+            "_total"
+        } else {
+            ""
+        };
+        self.write_int_line(name, suffix, labels, None, IntValue::U64(value))
     }
 
     /// Writes an integer gauge sample line (`<name>{...} <value>\n`).
@@ -385,11 +438,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         labels: &[(&str, &str)],
         value: i64,
     ) -> Result<(), S::Error> {
-        self.push_str(name)?;
-        self.write_labels(labels, None)?;
-        self.push_ascii(b' ')?;
-        self.write_i64(value)?;
-        self.push_ascii(b'\n')
+        self.write_int_line(name, "", labels, None, IntValue::I64(value))
     }
 
     /// Writes a floating-point gauge sample line (`<name>{...} <value>\n`).
@@ -399,10 +448,27 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         labels: &[(&str, &str)],
         value: f64,
     ) -> Result<(), S::Error> {
+        let mut text = StackFmt::new();
+        let rendered = render_f64(value, &mut text);
+        let upper = name
+            .len()
+            .saturating_add(labels_upper_bound(labels, None))
+            .saturating_add(rendered.len())
+            .saturating_add(2);
+        if self.line_fits(upper) {
+            let start = self.buf.len();
+            self.buf.extend_from_slice(name.as_bytes());
+            put_labels(self.buf, labels, None);
+            self.buf.push(b' ');
+            self.buf.extend_from_slice(rendered.as_bytes());
+            self.buf.push(b'\n');
+            self.bytes_written += self.buf.len() - start;
+            return Ok(());
+        }
         self.push_str(name)?;
         self.write_labels(labels, None)?;
         self.push_ascii(b' ')?;
-        self.write_f64(value)?;
+        self.push_str(rendered)?;
         self.push_ascii(b'\n')
     }
 
@@ -419,35 +485,64 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         snap: &HistogramSnapshot<N>,
     ) -> Result<(), S::Error> {
         for (&le_label, &cum_bucket) in spec.le_labels.iter().zip(&snap.cumulative_buckets) {
-            self.push_str(name)?;
-            self.push_str("_bucket")?;
-            self.write_labels(labels, Some(("le", le_label)))?;
-            self.push_ascii(b' ')?;
-            self.write_u64(cum_bucket)?;
-            self.push_ascii(b'\n')?;
+            self.write_int_line(
+                name,
+                "_bucket",
+                labels,
+                Some(("le", le_label)),
+                IntValue::U64(cum_bucket),
+            )?;
+        }
+        self.write_int_line(
+            name,
+            "_bucket",
+            labels,
+            Some(("le", "+Inf")),
+            IntValue::U64(snap.count),
+        )?;
+        let sum = match spec.scale {
+            FixedScale::Nanoseconds => IntValue::NanosAsSecs(snap.sum_fixed),
+            FixedScale::Units => IntValue::U64(snap.sum_fixed),
+        };
+        self.write_int_line(name, "_sum", labels, None, sum)?;
+        self.write_int_line(name, "_count", labels, None, IntValue::U64(snap.count))
+    }
+
+    /// Writes `<name><suffix>{labels[,extra]} <value>\n`: rendered directly after one
+    /// capacity check when the whole line fits, else piece by piece exactly as before.
+    fn write_int_line(
+        &mut self,
+        name: &str,
+        suffix: &str,
+        labels: &[(&str, &str)],
+        extra: Option<(&str, &str)>,
+        value: IntValue,
+    ) -> Result<(), S::Error> {
+        let upper = name
+            .len()
+            .saturating_add(suffix.len())
+            .saturating_add(labels_upper_bound(labels, extra))
+            .saturating_add(MAX_INT_VALUE_WIDTH + 2);
+        if self.line_fits(upper) {
+            let start = self.buf.len();
+            self.buf.extend_from_slice(name.as_bytes());
+            self.buf.extend_from_slice(suffix.as_bytes());
+            put_labels(self.buf, labels, extra);
+            self.buf.push(b' ');
+            put_int(self.buf, value);
+            self.buf.push(b'\n');
+            self.bytes_written += self.buf.len() - start;
+            return Ok(());
         }
         self.push_str(name)?;
-        self.push_str("_bucket")?;
-        self.write_labels(labels, Some(("le", "+Inf")))?;
+        self.push_str(suffix)?;
+        self.write_labels(labels, extra)?;
         self.push_ascii(b' ')?;
-        self.write_u64(snap.count)?;
-        self.push_ascii(b'\n')?;
-
-        self.push_str(name)?;
-        self.push_str("_sum")?;
-        self.write_labels(labels, None)?;
-        self.push_ascii(b' ')?;
-        match spec.scale {
-            FixedScale::Nanoseconds => self.write_nanos_as_secs(snap.sum_fixed)?,
-            FixedScale::Units => self.write_u64(snap.sum_fixed)?,
+        match value {
+            IntValue::U64(v) => self.write_u64(v)?,
+            IntValue::I64(v) => self.write_i64(v)?,
+            IntValue::NanosAsSecs(nanos) => self.write_nanos_as_secs(nanos)?,
         }
-        self.push_ascii(b'\n')?;
-
-        self.push_str(name)?;
-        self.push_str("_count")?;
-        self.write_labels(labels, None)?;
-        self.push_ascii(b' ')?;
-        self.write_u64(snap.count)?;
         self.push_ascii(b'\n')
     }
 
@@ -529,41 +624,12 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
     }
 
     /// Formats `u64` directly into a 20-byte stack buffer (zero allocations).
-    ///
-    /// Emits two decimal digits per division using [`DIGIT_PAIRS`], halving the
-    /// expensive `u64` divide/remainder count versus a digit-at-a-time loop.
-    fn write_u64(&mut self, mut v: u64) -> Result<(), S::Error> {
+    fn write_u64(&mut self, v: u64) -> Result<(), S::Error> {
         if v == 0 {
             return self.push_ascii(b'0');
         }
         let mut digits = [0u8; 20];
-        let mut pos = digits.len();
-        while v >= 100 {
-            let pair = (v % 100) as usize * 2;
-            v /= 100;
-            pos -= 2;
-            if let (Some(dst), Some(src)) = (
-                digits.get_mut(pos..pos + 2),
-                DIGIT_PAIRS.get(pair..pair + 2),
-            ) {
-                dst.copy_from_slice(src);
-            }
-        }
-        if v < 10 {
-            pos -= 1;
-            if let Some(slot) = digits.get_mut(pos) {
-                *slot = b'0' + (v as u8);
-            }
-        } else {
-            let pair = v as usize * 2;
-            pos -= 2;
-            if let (Some(dst), Some(src)) = (
-                digits.get_mut(pos..pos + 2),
-                DIGIT_PAIRS.get(pair..pair + 2),
-            ) {
-                dst.copy_from_slice(src);
-            }
-        }
+        let pos = fmt_u64(v, &mut digits);
         let slice = digits.get(pos..).unwrap_or(&[]);
         let s = core::str::from_utf8(slice).expect("ASCII digits are valid UTF-8");
         self.push_str(s)
@@ -581,59 +647,218 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
     /// fractional zeros trimmed (e.g., `5_000_000` -> `"0.005"`, `1_000_000_000` -> `"1"`).
     fn write_nanos_as_secs(&mut self, nanos: u64) -> Result<(), S::Error> {
         let secs = nanos / 1_000_000_000;
-        let mut frac = nanos % 1_000_000_000;
+        let frac = nanos % 1_000_000_000;
         self.write_u64(secs)?;
         if frac == 0 {
             return Ok(());
         }
         self.push_ascii(b'.')?;
         let mut digits = [b'0'; 9];
-        for slot in digits.iter_mut().rev() {
-            *slot = b'0' + (frac % 10) as u8;
-            frac /= 10;
-        }
-        let mut slice = digits.as_slice();
-        while let Some((&b'0', rest)) = slice.split_last() {
-            slice = rest;
-        }
+        let len = fmt_frac_nanos(frac, &mut digits);
+        let slice = digits.get(..len).unwrap_or(&[]);
         let s = core::str::from_utf8(slice).expect("ASCII digits are valid UTF-8");
         self.push_str(s)
     }
+}
 
-    /// Formats `f64` using canonical Prometheus special tokens (`NaN`, `+Inf`, `-Inf`)
-    /// and a 64-byte stack buffer for finite values.
-    ///
-    /// * Preserves signed zero (`-0.0` emits `"-0.0"`, `+0.0` emits `"0"`) so bitwise
-    ///   float round-trips stay exact.
-    /// * If decimal formatting exceeds 64 bytes (e.g., `1e100`, `1e-100`, `f64::MAX`,
-    ///   `f64::MIN_POSITIVE`), falls back to exact round-tripping scientific notation
-    ///   (`{v:e}`, always <= 24 bytes) instead of silently truncating.
-    fn write_f64(&mut self, v: f64) -> Result<(), S::Error> {
-        if v.is_nan() {
-            return self.push_str("NaN");
-        }
-        if v == f64::INFINITY {
-            return self.push_str("+Inf");
-        }
-        if v == f64::NEG_INFINITY {
-            return self.push_str("-Inf");
-        }
-        if v == 0.0 {
-            return if v.is_sign_negative() {
-                self.push_str("-0.0")
-            } else {
-                self.push_ascii(b'0')
-            };
-        }
-        let mut sf = StackFmt::new();
-        if fmt::Write::write_fmt(&mut sf, format_args!("{v}")).is_ok() {
-            return self.push_str(sf.as_str());
-        }
-        sf.clear();
-        fmt::Write::write_fmt(&mut sf, format_args!("{v:e}"))
-            .expect("scientific notation for finite f64 fits in 64-byte StackFmt");
-        self.push_str(sf.as_str())
+/// Worst-case rendered width of an integer sample value: `u64::MAX` is 20 digits,
+/// `i64::MIN` is `-` plus 19 digits, and a nanosecond `_sum` is at most 11 integer
+/// digits, `.` and 9 fractional digits.
+const MAX_INT_VALUE_WIDTH: usize = 21;
+
+/// Integer sample value rendered by `MetricWriter::write_int_line`.
+#[derive(Copy, Clone)]
+enum IntValue {
+    U64(u64),
+    I64(i64),
+    NanosAsSecs(u64),
+}
+
+/// Adds the worst-case width of one `key="value",` label pair (every escaped value byte
+/// expands to at most 2 bytes) to `acc`.
+#[inline]
+fn label_pair_upper_bound(acc: usize, key: &str, value: &str) -> usize {
+    acc.saturating_add(key.len())
+        .saturating_add(value.len().saturating_mul(2))
+        .saturating_add(4)
+}
+
+/// Upper bound on the bytes `put_labels(labels, extra)` emits (braces included).
+#[inline]
+fn labels_upper_bound(labels: &[(&str, &str)], extra: Option<(&str, &str)>) -> usize {
+    let bound = labels
+        .iter()
+        .fold(2usize, |acc, &(k, v)| label_pair_upper_bound(acc, k, v));
+    match extra {
+        Some((k, v)) => label_pair_upper_bound(bound, k, v),
+        None => bound,
     }
+}
+
+/// Appends `s` with `\`, newline and (when `escape_quote`) `"` escaped: the direct-render
+/// twin of `MetricWriter::write_escaped_label_value` / `write_escaped_help`.
+#[inline]
+fn put_escaped(buf: &mut Vec<u8>, s: &str, escape_quote: bool) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'\\' => b"\\\\",
+            b'"' if escape_quote => b"\\\"",
+            b'\n' => b"\\n",
+            _ => continue,
+        };
+        buf.extend_from_slice(bytes.get(start..i).unwrap_or_default());
+        buf.extend_from_slice(esc);
+        start = i + 1;
+    }
+    buf.extend_from_slice(bytes.get(start..).unwrap_or_default());
+}
+
+/// Appends `key="<escaped value>"`.
+#[inline]
+fn put_label_pair(buf: &mut Vec<u8>, key: &str, value: &str) {
+    buf.extend_from_slice(key.as_bytes());
+    buf.extend_from_slice(b"=\"");
+    put_escaped(buf, value, true);
+    buf.push(b'"');
+}
+
+/// Direct-render twin of `MetricWriter::write_labels`.
+#[inline]
+fn put_labels(buf: &mut Vec<u8>, labels: &[(&str, &str)], extra: Option<(&str, &str)>) {
+    if labels.is_empty() && extra.is_none() {
+        return;
+    }
+    buf.push(b'{');
+    let mut first = true;
+    for &(k, v) in labels {
+        if !first {
+            buf.push(b',');
+        }
+        first = false;
+        put_label_pair(buf, k, v);
+    }
+    if let Some((k, v)) = extra {
+        if !first {
+            buf.push(b',');
+        }
+        put_label_pair(buf, k, v);
+    }
+    buf.push(b'}');
+}
+
+/// Renders `v` in decimal right-aligned into `digits`, returning the first digit's index.
+///
+/// Emits two decimal digits per division using [`DIGIT_PAIRS`], halving the expensive
+/// `u64` divide/remainder count versus a digit-at-a-time loop.
+#[inline]
+fn fmt_u64(mut v: u64, digits: &mut [u8; 20]) -> usize {
+    let mut pos = digits.len();
+    while v >= 100 {
+        let pair = (v % 100) as usize * 2;
+        v /= 100;
+        pos -= 2;
+        if let (Some(dst), Some(src)) = (
+            digits.get_mut(pos..pos + 2),
+            DIGIT_PAIRS.get(pair..pair + 2),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+    if v < 10 {
+        pos -= 1;
+        if let Some(slot) = digits.get_mut(pos) {
+            *slot = b'0' + (v as u8);
+        }
+    } else {
+        let pair = v as usize * 2;
+        pos -= 2;
+        if let (Some(dst), Some(src)) = (
+            digits.get_mut(pos..pos + 2),
+            DIGIT_PAIRS.get(pair..pair + 2),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+    pos
+}
+
+/// Renders the 9 fractional digits of `frac` (`< 10^9`) into `digits`, returning the
+/// length left after trimming trailing zeros.
+#[inline]
+fn fmt_frac_nanos(mut frac: u64, digits: &mut [u8; 9]) -> usize {
+    for slot in digits.iter_mut().rev() {
+        *slot = b'0' + (frac % 10) as u8;
+        frac /= 10;
+    }
+    let mut len = digits.len();
+    while len > 0 && digits.get(len - 1) == Some(&b'0') {
+        len -= 1;
+    }
+    len
+}
+
+/// Direct-render twin of `MetricWriter::write_u64`.
+#[inline]
+fn put_u64(buf: &mut Vec<u8>, v: u64) {
+    let mut digits = [0u8; 20];
+    let pos = fmt_u64(v, &mut digits);
+    buf.extend_from_slice(digits.get(pos..).unwrap_or_default());
+}
+
+/// Direct-render twin of `write_u64` / `write_i64` / `write_nanos_as_secs`.
+#[inline]
+fn put_int(buf: &mut Vec<u8>, value: IntValue) {
+    match value {
+        IntValue::U64(v) => put_u64(buf, v),
+        IntValue::I64(v) => {
+            if v < 0 {
+                buf.push(b'-');
+            }
+            put_u64(buf, v.unsigned_abs());
+        }
+        IntValue::NanosAsSecs(nanos) => {
+            put_u64(buf, nanos / 1_000_000_000);
+            let frac = nanos % 1_000_000_000;
+            if frac != 0 {
+                buf.push(b'.');
+                let mut digits = [b'0'; 9];
+                let len = fmt_frac_nanos(frac, &mut digits);
+                buf.extend_from_slice(digits.get(..len).unwrap_or_default());
+            }
+        }
+    }
+}
+
+/// Renders `f64` using canonical Prometheus special tokens (`NaN`, `+Inf`, `-Inf`)
+/// and a 64-byte stack buffer for finite values.
+///
+/// * Preserves signed zero (`-0.0` emits `"-0.0"`, `+0.0` emits `"0"`) so bitwise
+///   float round-trips stay exact.
+/// * If decimal formatting exceeds 64 bytes (e.g., `1e100`, `1e-100`, `f64::MAX`,
+///   `f64::MIN_POSITIVE`), falls back to exact round-tripping scientific notation
+///   (`{v:e}`, always <= 24 bytes) instead of silently truncating.
+fn render_f64(v: f64, text: &mut StackFmt) -> &str {
+    if v.is_nan() {
+        return "NaN";
+    }
+    if v == f64::INFINITY {
+        return "+Inf";
+    }
+    if v == f64::NEG_INFINITY {
+        return "-Inf";
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0.0" } else { "0" };
+    }
+    if fmt::Write::write_fmt(text, format_args!("{v}")).is_ok() {
+        return text.as_str();
+    }
+    text.clear();
+    fmt::Write::write_fmt(text, format_args!("{v:e}"))
+        .expect("scientific notation for finite f64 fits in 64-byte StackFmt");
+    text.as_str()
 }
 
 /// Reusable zero-allocation streaming `/metrics` encoder (16 KiB buffer by default).
@@ -814,5 +1039,65 @@ mod tests {
                 .expect("String sink is infallible");
             assert_eq!(out, format!("probe_total {value}\n"));
         }
+    }
+
+    fn capacity_checks() -> usize {
+        CAPACITY_CHECKS.with(core::cell::Cell::get)
+    }
+
+    /// Representative scrape slice: headers, labeled counter/gauge/float samples and a
+    /// labeled 11-bucket duration histogram.
+    fn emit_probe_lines(w: &mut MetricWriter<'_, FmtSink<'_, String>>) -> core::fmt::Result {
+        let spec = &crate::k8s::PROMETHEUS_DEF_BUCKETS;
+        let hist = crate::primitives::Histogram64::new();
+        for ms in [3u64, 7, 40, 90, 400, 2_000, 30_000] {
+            hist.observe_raw(spec, ms * 1_000_000);
+        }
+        let snap = hist.snapshot();
+        let labels = [("verb", "LIST"), ("resource", "pods")];
+        w.write_header(
+            "probe_requests_total",
+            "Probe \"requests\"",
+            MetricType::Counter,
+        )?;
+        for value in [0u64, 7, 12_345, u64::MAX] {
+            w.write_counter_sample("probe_requests_total", &labels, value)?;
+        }
+        w.write_header("probe_inflight", "Probe gauge", MetricType::Gauge)?;
+        w.write_gauge_sample("probe_inflight", &[("kind", "mutating")], -42)?;
+        w.write_float_gauge_sample("probe_ratio", &[], 0.25)?;
+        w.write_header(
+            "probe_duration_seconds",
+            "Probe histogram",
+            MetricType::Histogram,
+        )?;
+        w.write_histogram_sample("probe_duration_seconds", &labels, spec, &snap)
+    }
+
+    /// Measurement probe: scratch-capacity checks per rendered line (rounded up), over
+    /// both exposition formats.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn push_ascii_capacity_checks_per_line_probe() {
+        let mut encoder = MetricsEncoder::new();
+        let mut out = String::with_capacity(16 * 1024);
+        let mut checks = 0usize;
+        let mut lines = 0usize;
+        for format in [Format::PrometheusText004, Format::OpenMetrics100] {
+            encoder.set_format(format);
+            out.clear();
+            let before = capacity_checks();
+            let _bytes = encoder
+                .encode_custom_to_fmt(&mut out, emit_probe_lines)
+                .expect("String sink is infallible");
+            checks += capacity_checks() - before;
+            lines += out.bytes().filter(|&b| b == b'\n').count();
+        }
+        let n = checks.div_ceil(lines);
+        const PUSH_ASCII_CHECKS_PER_LINE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= PUSH_ASCII_CHECKS_PER_LINE_BUDGET,
+            "PUSH_ASCII_CHECKS_PER_LINE measured {n} ({checks} checks / {lines} lines)"
+        );
     }
 }

@@ -423,6 +423,17 @@ impl HaCluster {
     /// Starts the 3 voters with the `--kms-*` flags `kms(root, default_key)`
     /// returns.
     fn start_with(kms: impl FnOnce(&Path, &Path) -> Vec<std::ffi::OsString>) -> Self {
+        let mut cluster = Self::prepare(kms);
+        for id in [1u64, 2, 3] {
+            let child = cluster.spawn_voter(id);
+            cluster.procs.insert(id, child);
+        }
+        cluster
+    }
+
+    /// The cluster PKI, KMS key, addresses and data dirs, with no voter
+    /// running yet.
+    fn prepare(kms: impl FnOnce(&Path, &Path) -> Vec<std::ffi::OsString>) -> Self {
         let root = TempDir::new().unwrap();
         let pki_dir = root.path().join("pki");
         let out = Command::new(BIN)
@@ -448,7 +459,7 @@ impl HaCluster {
             data_dirs.insert(id, root.path().join(format!("node-{id}")));
         }
 
-        let mut cluster = Self {
+        Self {
             root,
             pki_dir,
             kms_key,
@@ -457,12 +468,7 @@ impl HaCluster {
             api_addrs,
             data_dirs,
             procs: BTreeMap::new(),
-        };
-        for id in [1u64, 2, 3] {
-            let child = cluster.spawn_voter(id);
-            cluster.procs.insert(id, child);
         }
-        cluster
     }
 
     /// Spawns voter `id` with the cluster's fixed flags, addresses and dirs
@@ -484,10 +490,23 @@ impl HaCluster {
         extra: &[&str],
         log: &str,
     ) -> Child {
+        self.spawn_voter_logged_env(id, kms_args, extra, &[], log)
+    }
+
+    /// [`Self::spawn_voter_logged`] with extra environment variables.
+    fn spawn_voter_logged_env(
+        &self,
+        id: u64,
+        kms_args: &[std::ffi::OsString],
+        extra: &[&str],
+        env: &[(&str, &std::ffi::OsStr)],
+        log: &str,
+    ) -> Child {
         let out = std::fs::File::create(self.root.path().join(format!("{log}.out"))).unwrap();
         let err = std::fs::File::create(self.root.path().join(format!("{log}.err"))).unwrap();
         self.voter_command(id, kms_args)
             .args(extra)
+            .envs(env.iter().copied())
             .stdout(Stdio::from(out))
             .stderr(Stdio::from(err))
             .spawn()
@@ -2055,4 +2074,295 @@ async fn ha_sigkilled_follower_unset_rv_watch_never_regresses_below_served_rv() 
         watch_events(&out).iter().any(|e| e["type"] == "ADDED"),
         "RV=0 watch must stream the local snapshot: {out}"
     );
+}
+
+/// Waits for voter 1's admin kubeconfig, then for all 3 voters to be ready
+/// with one Raft leader; returns the kubeconfig and the leader id.
+async fn ready_cluster(cluster: &HaCluster) -> (AdminKubeconfig, u64) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !cluster.data_dirs[&1].join("admin.kubeconfig").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "node-1 admin.kubeconfig not written"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kc = cluster.load_admin_kubeconfig(1);
+    let leader = Box::pin(wait_ha_ready(cluster, &kc, |_| async {})).await;
+    (kc, leader)
+}
+
+/// The `(term, leader)` every voter's `/raft/status` agrees on.
+async fn agreed_raft_view(cluster: &HaCluster, kc: &AdminKubeconfig) -> (u64, u64) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut views = Vec::new();
+        for id in [1u64, 2, 3] {
+            if let Some(st) = raft_status(cluster.api_addrs[&id], kc).await {
+                views.push((st["term"].as_u64(), st["leader"].as_u64()));
+            }
+        }
+        let known = |v: &(Option<u64>, Option<u64>)| v.1.is_some_and(|l| l != 0);
+        let agreed = views.len() == 3 && views.iter().all(|v| *v == views[0] && known(v));
+        if let (true, Some(&(Some(term), Some(leader)))) = (agreed, views.first()) {
+            return (term, leader);
+        }
+        assert!(Instant::now() < deadline, "voters disagree: {views:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `event` of a `component=raft` structured log line.
+fn raft_event(line: &str) -> Option<&str> {
+    if !line.split_whitespace().any(|t| t == "component=raft") {
+        return None;
+    }
+    line.split_whitespace()
+        .find_map(|t| t.strip_prefix("event="))
+}
+
+/// The numeric `key=<n>` field of a structured log line.
+fn log_field(line: &str, key: &str) -> Option<u64> {
+    line.split_whitespace()
+        .find_map(|t| t.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
+}
+
+/// `fsync(2)` interposer: once `$RK_TEST_FSYNC_TRIGGER` exists, every `fsync`
+/// first sleeps `$RK_TEST_FSYNC_DELAY_MS`. That is std's `File::sync_all` —
+/// the HA checkpoint store's hard-state sidecar publish, once per WAL batch
+/// (the WAL's own `fdatasync` is not intercepted).
+#[cfg(target_os = "linux")]
+const SLOW_FSYNC_C: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+
+int fsync(int fd) {
+    static int (*real)(int);
+    if (!real) {
+        real = (int (*)(int))dlsym(RTLD_NEXT, "fsync");
+        if (!real) {
+            errno = ENOSYS;
+            return -1;
+        }
+    }
+    const char *trigger = getenv("RK_TEST_FSYNC_TRIGGER");
+    const char *delay = getenv("RK_TEST_FSYNC_DELAY_MS");
+    if (trigger && delay && access(trigger, F_OK) == 0) {
+        long ms = atol(delay);
+        struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+        while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+        }
+    }
+    return real(fd);
+}
+"#;
+
+/// Compiles [`SLOW_FSYNC_C`] into `dir` with the C compiler Rust links with
+/// (`$CC`, default `cc`); fails closed when there is none.
+#[cfg(target_os = "linux")]
+fn build_slow_fsync_shim(dir: &Path) -> PathBuf {
+    let src = dir.join("slow_fsync.c");
+    let so = dir.join("libslow_fsync.so");
+    std::fs::write(&src, SLOW_FSYNC_C).unwrap();
+    let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let out = Command::new(&cc)
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(&so)
+        .arg(&src)
+        .arg("-ldl")
+        .output()
+        .unwrap_or_else(|e| panic!("run {cc:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "{cc:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    so
+}
+
+/// Soak lane #2 (Policy 21, real binary): a `>= 1.1 s` hard-state sidecar
+/// `fsync` on every WAL batch of all 3 voters never stalls the Raft event
+/// loop. Before the fix the loop took the checkpoint-store lock on every poll
+/// and waited out the WAL thread's sidecar `fsync`: no heartbeats, a lost
+/// leader, `503`s. Now: no `event_loop_stalled`, no step-down or new election,
+/// leader and term unchanged, every write `201` and every linearizable read
+/// `200`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn ha_slow_sidecar_fsync_never_stalls_raft_or_answers_503() {
+    let mut cluster = HaCluster::prepare(|_root, key| vec!["--kms-key-file".into(), key.into()]);
+    let shim = build_slow_fsync_shim(cluster.root.path());
+    let trigger = cluster.root.path().join("slow-fsync.trigger");
+    let env = [
+        ("LD_PRELOAD", shim.as_os_str()),
+        ("RK_TEST_FSYNC_TRIGGER", trigger.as_os_str()),
+        ("RK_TEST_FSYNC_DELAY_MS", std::ffi::OsStr::new("1150")),
+    ];
+    for id in [1u64, 2, 3] {
+        let log = format!("slow-{id}");
+        let child = cluster.spawn_voter_logged_env(id, &cluster.kms_args, &[], &env, &log);
+        cluster.procs.insert(id, child);
+    }
+    let (kc, _) = ready_cluster(&cluster).await;
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let before = agreed_raft_view(&cluster, &kc).await;
+    let logs = |c: &HaCluster| -> Vec<String> {
+        [1u64, 2, 3]
+            .iter()
+            .map(|id| c.log(&format!("slow-{id}"), "err"))
+            .collect()
+    };
+    let marks: Vec<usize> = logs(&cluster).iter().map(String::len).collect();
+    std::fs::write(&trigger, b"armed").unwrap();
+
+    let ids = [1u64, 2, 3];
+    let started = Instant::now();
+    let (mut n, mut statuses, mut failures) = (0usize, Vec::new(), Vec::new());
+    while started.elapsed() < Duration::from_secs(10) {
+        let (writer, reader) = (ids[n % 3], ids[(n + 1) % 3]);
+        let name = format!("slow-fsync-{n}");
+        let body = serde_json::to_vec(&json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": name, "namespace": "default" },
+            "data": { "n": n.to_string() }
+        }))
+        .unwrap();
+        let path = "/api/v1/namespaces/default/configmaps";
+        let addr = cluster.api_addrs[&writer];
+        match https_call(
+            addr,
+            "POST",
+            path,
+            &kc.ca_cert_pem,
+            creds,
+            None,
+            Some(&body),
+        )
+        .await
+        {
+            Ok((201, _, _)) => statuses.push(201),
+            Ok((code, _, resp)) => {
+                statuses.push(code);
+                failures.push(format!("POST {name} via voter {writer}: {code} {resp}"));
+            }
+            Err(e) => failures.push(format!("POST {name} via voter {writer}: {e}")),
+        }
+        let path = format!("{path}/{name}");
+        let addr = cluster.api_addrs[&reader];
+        match https_call(addr, "GET", &path, &kc.ca_cert_pem, creds, None, None).await {
+            Ok((200, _, _)) => statuses.push(200),
+            Ok((code, _, resp)) => {
+                statuses.push(code);
+                failures.push(format!("GET {name} on voter {reader}: {code} {resp}"));
+            }
+            Err(e) => failures.push(format!("GET {name} on voter {reader}: {e}")),
+        }
+        n += 1;
+    }
+    std::fs::remove_file(&trigger).unwrap();
+    let after = agreed_raft_view(&cluster, &kc).await;
+
+    let (mut slow_ms, mut stalls, mut churn) = (Vec::new(), Vec::new(), Vec::new());
+    for ((id, log), mark) in ids.iter().zip(logs(&cluster)).zip(marks) {
+        let tail = String::from_utf8_lossy(log.as_bytes().get(mark..).unwrap_or_default());
+        for line in tail.lines() {
+            match raft_event(line) {
+                Some("wal_slow_persist") => slow_ms.extend(log_field(line, "fsync_ms")),
+                Some("event_loop_stalled") => stalls.push(format!("voter {id}: {line}")),
+                Some("leader_stepped_down" | "election_started" | "pre_vote_started") => {
+                    churn.push(format!("voter {id}: {line}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        slow_ms.iter().any(|&ms| ms >= 1_100),
+        "the slow sidecar fsync never ran (fail closed): fsync_ms {slow_ms:?}"
+    );
+    assert!(stalls.is_empty(), "event_loop_stalled: {stalls:#?}");
+    assert!(churn.is_empty(), "leadership churned: {churn:#?}");
+    assert_eq!(after, before, "(term, leader) moved under the slow sidecar");
+    assert!(!statuses.contains(&503), "HTTP 503 answered: {failures:#?}");
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert!(n >= 2, "only {n} write+read rounds ran");
+}
+
+/// Policy 21 (real binary): `--raft-election-ticks` at or below the 2-tick
+/// heartbeat, above 600, or non-numeric fails `server --ha-cluster` and
+/// `server --ha-voter` before anything starts.
+#[test]
+fn raft_election_ticks_out_of_range_fails_closed_on_the_real_binary() {
+    let dir = TempDir::new().unwrap();
+    let modes: [&[&str]; 2] = [&["--ha-cluster", "--disable-agent"], &["--ha-voter"]];
+    for mode in modes {
+        for bad in ["0", "2", "601", "abc"] {
+            let out = Command::new(BIN)
+                .arg("server")
+                .args(mode)
+                .args([
+                    "--node-id",
+                    "1",
+                    "--initial-cluster",
+                    "1=127.0.0.1:1",
+                    "--raft-election-ticks",
+                    bad,
+                ])
+                .arg("--data-dir")
+                .arg(dir.path().join("data"))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or_default();
+            assert_eq!(out.status.code(), Some(2), "{mode:?} {bad}: {stderr}");
+            assert!(
+                first.starts_with("error:") && first.contains("--raft-election-ticks"),
+                "{mode:?} {bad}: {first}"
+            );
+        }
+    }
+    assert!(
+        !dir.path().join("data").exists(),
+        "a refused flag wrote state"
+    );
+}
+
+/// `--raft-election-ticks` reaches the running replica: with 50 ms ticks and
+/// 25 election ticks no voter campaigns before 1250 ms without a leader (the
+/// old fixed 10 ticks campaigned after 500..1000 ms).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raft_election_ticks_flag_reaches_the_election_timeout() {
+    let mut cluster = HaCluster::prepare(|_root, key| vec!["--kms-key-file".into(), key.into()]);
+    let extra = ["--raft-election-ticks", "25"];
+    for id in [1u64, 2, 3] {
+        let log = format!("ticks-{id}");
+        let child = cluster.spawn_voter_logged(id, &cluster.kms_args, &extra, &log);
+        cluster.procs.insert(id, child);
+    }
+    ready_cluster(&cluster).await;
+    let mut timeouts = Vec::new();
+    for id in [1u64, 2, 3] {
+        let log = cluster.log(&format!("ticks-{id}"), "err");
+        timeouts.extend(
+            log.lines()
+                .filter(|l| raft_event(l) == Some("pre_vote_started"))
+                .filter(|l| l.contains(" reason=election_timeout "))
+                .map(|l| format!("voter {id}: {l}")),
+        );
+    }
+    assert!(!timeouts.is_empty(), "no election-timeout pre-vote logged");
+    for line in &timeouts {
+        for key in ["elapsed_ms", "idle_ms"] {
+            assert!(
+                log_field(line, key).is_some_and(|ms| ms >= 1_250),
+                "{key} < 25 ticks x 50 ms: {line}"
+            );
+        }
+    }
 }
