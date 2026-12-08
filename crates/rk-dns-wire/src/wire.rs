@@ -1373,8 +1373,16 @@ impl<'a> ResponseBuilder<'a> {
         };
 
         // Seed compression table with every label suffix of QNAME starting at offset 12.
+        //
+        // Early break is byte-identical: `comp_len` only grows here (via
+        // `record_comp_offset`), and once it reaches `MAX_COMP_OFFSETS` every
+        // further `record_comp_offset` call returns without touching state, so
+        // suffixes past the 24th were never stored and never usable as pointers.
         let count = query.qname.label_count();
         for idx in 0..count {
+            if usize::from(builder.comp_len) >= MAX_COMP_OFFSETS {
+                break;
+            }
             if let Some(rel) = query.qname.label_wire_offset(idx) {
                 builder.record_comp_offset(DNS_HEADER_LEN + rel);
             }
@@ -2087,5 +2095,56 @@ mod tests {
         assert!(built);
         const COMP_SEED_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
         assert!(n <= COMP_SEED_CALLS_BUDGET, "COMP_SEED_CALLS measured {n}");
+    }
+
+    /// Reference: the pre-early-break seeding loop from `ResponseBuilder::new`
+    /// (87613e85), verbatim. It offers every QNAME label suffix to
+    /// `record_comp_offset` and relies on that method's `MAX_COMP_OFFSETS` guard.
+    fn reference_full_seed(builder: &mut ResponseBuilder<'_>, query: &ParsedQuery) {
+        let count = query.qname.label_count();
+        for idx in 0..count {
+            if let Some(rel) = query.qname.label_wire_offset(idx) {
+                builder.record_comp_offset(DNS_HEADER_LEN + rel);
+            }
+        }
+    }
+
+    /// The early-break seeding in `ResponseBuilder::new` leaves exactly the
+    /// same compression table (all 24 slots + length) as the full reference
+    /// loop for every QNAME shape from 1 to 127 labels, so every later
+    /// compression-pointer choice (and thus every response byte) is identical.
+    #[test]
+    fn seed_early_break_matches_full_seed_loop() {
+        let mut cases = 0usize;
+        for width in (1usize..=8).chain([31, 63]) {
+            let label = "x".repeat(width);
+            let max_labels = MAX_LABELS.min((MAX_NAME_WIRE_LEN - 1) / (width + 1));
+            for n in 1..=max_labels {
+                let query = parsed(&vec![label.as_str(); n].join("."));
+                assert_eq!(query.qname.label_count(), n);
+                let mut out = [0u8; MAX_EDNS_UDP_PAYLOAD];
+                let mut builder = ResponseBuilder::new(
+                    &mut out,
+                    &query,
+                    Transport::Udp,
+                    MAX_EDNS_UDP_PAYLOAD_U16,
+                    true,
+                    false,
+                )
+                .unwrap();
+                let fast = (builder.comp_offsets, builder.comp_len);
+                builder.comp_offsets = [0u16; MAX_COMP_OFFSETS];
+                builder.comp_len = 0;
+                reference_full_seed(&mut builder, &query);
+                assert_eq!(
+                    (builder.comp_offsets, builder.comp_len),
+                    fast,
+                    "label width {width}, {n} labels"
+                );
+                assert_eq!(usize::from(fast.1), n.min(MAX_COMP_OFFSETS));
+                cases += 1;
+            }
+        }
+        assert!(cases > 400, "only {cases} QNAME shapes checked");
     }
 }
