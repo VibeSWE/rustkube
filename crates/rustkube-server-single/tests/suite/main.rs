@@ -4101,9 +4101,12 @@ async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly(
     assert_eq!(carol_during_fault.status_code(), Some(403));
     assert!(format!("{carol_during_fault:?}").contains(RBAC_UNHEALTHY_DENY_REASON));
 
-    // `system:masters` repairs the fault over HTTPS: a plain DELETE cannot decode the
-    // corrupt object, the upstream break-glass
-    // `ignoreStoreReadErrorWithClusterBreakingPotential` DELETE removes it.
+    // Upstream v1.37.3 (`pkg/registry/rbac/clusterrole/policybased/storage.go`
+    // + `endpoints/handlers/delete.go:147`): neither plain DELETE nor
+    // `ignoreStoreReadErrorWithClusterBreakingPotential` removes a corrupt
+    // ClusterRole over HTTP (the policybased RBAC wrapper does not implement
+    // `CorruptObjectDeleterProvider`, so unsafe delete returns 500 before
+    // touching storage); repairing a corrupt RBAC key uses direct store removal.
     assert!(
         remote
             .delete_typed::<CrObj>(
@@ -4116,7 +4119,7 @@ async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly(
             .is_err(),
         "plain DELETE of an undecodable object must fail"
     );
-    remote
+    let unsafe_err = remote
         .delete_typed::<CrObj>(
             &admin_ctx,
             NamespaceScope::Cluster,
@@ -4127,7 +4130,28 @@ async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly(
             },
         )
         .await
-        .expect("system:masters must be able to break-glass delete the corrupt RBAC object during the fault");
+        .expect_err("ClusterRole lacks upstream CorruptObjectDeleterProvider");
+    assert_eq!(unsafe_err.status_code(), Some(500));
+    assert!(
+        format!("{unsafe_err:?}")
+            .contains("no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential"),
+        "{unsafe_err:?}"
+    );
+    assert!(
+        handle
+            .store()
+            .get(corrupt_key.as_slice(), None)
+            .await
+            .unwrap()
+            .0
+            .is_some(),
+        "corrupt ClusterRole entry must remain untouched by API unsafe delete"
+    );
+    handle
+        .store()
+        .txn(TxnRequest::delete(corrupt_key.as_slice(), None))
+        .await
+        .unwrap();
     assert!(
         handle
             .store()
@@ -5749,11 +5773,1343 @@ async fn agent_join_r2_p1_4_v3_migration_narrows_r1_system_node_service_accounts
     handle2.shutdown().await.unwrap();
 }
 
-/// [R5 P1-2] Restarting with an undecodable RBAC entry on disk still binds HTTPS
-/// (degraded: `/readyz` `503`, non-admin RBAC `403`) so `system:masters` can
-/// break-glass delete it, after which bringup completes and `/readyz` is `200`.
+struct SpawnedSingleNode {
+    child: Option<std::process::Child>,
+    stdout_drain: Option<std::thread::JoinHandle<()>>,
+    stderr_drain: Option<std::thread::JoinHandle<()>>,
+    stdout_buf: Arc<std::sync::Mutex<String>>,
+    stderr_buf: Arc<std::sync::Mutex<String>>,
+    api_addr: SocketAddr,
+    banner: String,
+}
+
+impl SpawnedSingleNode {
+    async fn start(bin: &std::path::Path, data_dir: &std::path::Path, node: &str) -> Self {
+        Self::start_with_wal(bin, data_dir, node, 4, 4).await
+    }
+
+    async fn start_with_wal(
+        bin: &std::path::Path,
+        data_dir: &std::path::Path,
+        node: &str,
+        wal_seg_mib: u64,
+        wal_slots: u32,
+    ) -> Self {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(bin)
+            .args([
+                "server",
+                "--single-node",
+                "--fake-runtime",
+                "--no-metrics",
+                "--no-proxy",
+                "--bind-addr=127.0.0.1:0",
+                "--advertise-host=127.0.0.1",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+            ])
+            .arg(format!("--wal-segment-mib={wal_seg_mib}"))
+            .arg(format!("--wal-slots={wal_slots}"))
+            .arg(format!("--node-name={node}"))
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let stdout_buf = Arc::new(std::sync::Mutex::new(String::new()));
+        let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
+        let (banner_tx, banner_rx) = tokio::sync::oneshot::channel::<String>();
+
+        let out_cap = Arc::clone(&stdout_buf);
+        let stdout_drain = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let mut tx = Some(banner_tx);
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Ok(mut buf) = out_cap.lock() {
+                            if buf.len() < 64 * 1024 {
+                                buf.push_str(&line);
+                            }
+                        }
+                        if line.starts_with("rustkube-server-single ")
+                            && line.contains(" api=https://")
+                        {
+                            if let Some(ch) = tx.take() {
+                                let _ignored = ch.send(line.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let err_cap = Arc::clone(&stderr_buf);
+        let stderr_drain = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Ok(mut buf) = err_cap.lock() {
+                            if buf.len() < 64 * 1024 {
+                                buf.push_str(&line);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut proc_guard = Self {
+            child: Some(child),
+            stdout_drain: Some(stdout_drain),
+            stderr_drain: Some(stderr_drain),
+            stdout_buf,
+            stderr_buf,
+            api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            banner: String::new(),
+        };
+        let banner = match tokio::time::timeout(Duration::from_secs(30), banner_rx).await {
+            Ok(Ok(line)) => line,
+            other => {
+                let out = proc_guard.stdout_buf.lock().unwrap().clone();
+                let err = proc_guard.stderr_buf.lock().unwrap().clone();
+                panic!("server banner wait failed ({other:?})\nstdout:\n{out}\nstderr:\n{err}");
+            }
+        };
+        let api_str = banner
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("api=https://"))
+            .unwrap_or_else(|| panic!("banner missing api=https://...: {banner}"));
+        proc_guard.api_addr = api_str
+            .parse::<SocketAddr>()
+            .unwrap_or_else(|e| panic!("parse api addr {api_str:?}: {e}"));
+        proc_guard.banner = banner;
+        proc_guard
+    }
+
+    async fn stop_gracefully(mut self) {
+        let mut child = self.child.take().unwrap();
+        let pid = child.id().to_string();
+        let _sig = std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("send SIGTERM to rustkube-server-single");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if Instant::now() >= deadline {
+                let _ignored = child.kill();
+                let _ignored = child.wait();
+                let out = self.stdout_buf.lock().unwrap().clone();
+                let err = self.stderr_buf.lock().unwrap().clone();
+                panic!("server did not exit within 20s of SIGTERM\nstdout:\n{out}\nstderr:\n{err}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        if let Some(t) = self.stdout_drain.take() {
+            let _ignored = t.join();
+        }
+        if let Some(t) = self.stderr_drain.take() {
+            let _ignored = t.join();
+        }
+        assert!(
+            status.success(),
+            "server exited non-zero after SIGTERM ({status})\nstdout:\n{}\nstderr:\n{}",
+            self.stdout_buf.lock().unwrap(),
+            self.stderr_buf.lock().unwrap()
+        );
+    }
+}
+
+impl Drop for SpawnedSingleNode {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ignored = child.kill();
+            let _ignored = child.wait();
+        }
+        if let Some(t) = self.stdout_drain.take() {
+            let _ignored = t.join();
+        }
+        if let Some(t) = self.stderr_drain.take() {
+            let _ignored = t.join();
+        }
+    }
+}
+
+/// [R5 P1-2 / A2-B1 R6] End-to-end operator repair gate exercising the shipped
+/// `rustkube-server-single` binary (overrideable via `RUSTKUBE_SERVER_SINGLE_BIN`
+/// for release-binary verification) with zero in-process server or store repair:
+/// 1. Boot durable server, seed a `ServiceAccount` + `ClusterRole`/`ClusterRoleBinding`
+///    granting `list` on `configmaps` (but not `secrets`), mint its SA token, stop.
+/// 2. Inject undecodable bytes at `/registry/clusterroles/corrupt-rbac-entry`.
+/// 3. Restart -> degraded banner + `/readyz` `503` + non-admin RBAC `403` fail-closed.
+/// 4. `system:masters` API unsafe-delete returns `500` (upstream v1.37.3 parity);
+///    offline `store delete-key` refuses while the running server holds the lock.
+/// 5. Stop server -> run `store delete-key --dry-run` (prints key + byte size, keeps key)
+///    -> run `store delete-key` (deletes single key durably via WAL).
+/// 6. Restart -> `/readyz` `200`, allowed request (`configmaps`) `200`, denied request
+///    (`secrets`) `403`, and new Pod reaches `Running`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
 async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let kubeconfig_path = data_dir.join("admin.kubeconfig");
+    let corrupt_key = "/registry/clusterroles/corrupt-rbac-entry";
+    let corrupt_bytes = b"\xff\xff\xff\xff\x00corrupt-protobuf";
+
+    // 1. Boot 1 (healthy): seed SA `default/carol` + RBAC grant for `configmaps` only.
+    let boot1 = SpawnedSingleNode::start(&bin, data_dir, "degraded-node").await;
+    assert!(
+        boot1.banner.contains("ready in"),
+        "expected healthy boot1 banner: {}",
+        boot1.banner
+    );
+    let kc_yaml = std::fs::read_to_string(&kubeconfig_path).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/api/v1/namespaces/default/serviceaccounts",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"carol","namespace":"default"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create SA carol: {body}");
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"carol-cm"},"rules":[{"apiGroups":[""],"resources":["configmaps"],"verbs":["list"]}]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create ClusterRole carol-cm: {body}");
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"carol-cm"},"subjects":[{"kind":"ServiceAccount","name":"carol","namespace":"default"}],"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"carol-cm"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create ClusterRoleBinding carol-cm: {body}");
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/api/v1/namespaces/default/serviceaccounts/carol/token",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "mint carol token: {body}");
+    let carol_token = serde_json::from_str::<serde_json::Value>(&body).unwrap()["status"]["token"]
+        .as_str()
+        .expect("carol TokenRequest status.token")
+        .to_owned();
+    let carol_auth = format!("Bearer {carol_token}");
+    let carol_hdr = [("authorization", carol_auth.as_str())];
+
+    // Sanity check before corruption: allowed `configmaps` (200), denied `secrets` (403).
+    let (code, body) = raw_https_request(
+        boot1.api_addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        None,
+        &carol_hdr,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "pre-corruption carol configmaps: {body}");
+    let (code, body) = raw_https_request(
+        boot1.api_addr,
+        "GET",
+        "/api/v1/namespaces/default/secrets",
+        &kc.ca_cert_pem,
+        None,
+        &carol_hdr,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "pre-corruption carol secrets must be 403: {body}"
+    );
+    boot1.stop_gracefully().await;
+
+    // 2. Offline test fault injection: write undecodable bytes at a ClusterRole key.
+    {
+        let inject_dir = data_dir.to_path_buf();
+        let store = open_durable_store_direct(&inject_dir);
+        store
+            .txn(TxnRequest::put(
+                corrupt_key.as_bytes(),
+                corrupt_bytes.as_slice(),
+            ))
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .unwrap();
+    }
+
+    // 3. Boot 2 (degraded restart): observe degraded `/readyz` 503 and fail-closed RBAC.
+    let boot2 = SpawnedSingleNode::start(&bin, data_dir, "degraded-node").await;
+    assert!(
+        boot2.banner.contains("DEGRADED"),
+        "expected DEGRADED boot2 banner: {}",
+        boot2.banner
+    );
+    let (code, body) = raw_https_get(boot2.api_addr, "/readyz", &kc.ca_cert_pem, admin_creds).await;
+    assert_eq!(code, 503, "/readyz must be 503 while degraded: {body}");
+    let (code, body) = raw_https_request(
+        boot2.api_addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        None,
+        &carol_hdr,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 403, "carol must fail closed while degraded: {body}");
+    assert!(
+        body.contains(RBAC_UNHEALTHY_DENY_REASON),
+        "expected {RBAC_UNHEALTHY_DENY_REASON} in degraded 403 body: {body}"
+    );
+
+    // 4. API unsafe-delete as `system:masters` returns upstream 500 before storage.
+    let (code, body) = raw_https_request(
+        boot2.api_addr,
+        "DELETE",
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/corrupt-rbac-entry?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        &kc.ca_cert_pem,
+        admin_creds,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 500,
+        "ClusterRole API unsafe-delete must return upstream 500: {body}"
+    );
+    assert!(
+        body.contains("no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential"),
+        "unexpected 500 body: {body}"
+    );
+
+    // Offline repair CLI MUST refuse while Boot 2 holds the data-dir lock.
+    for extra in [&["--dry-run"][..], &[][..]] {
+        let out = std::process::Command::new(&bin)
+            .args([
+                "store",
+                "delete-key",
+                "--wal-segment-mib=4",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+            ])
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .args(extra)
+            .arg(corrupt_key)
+            .output()
+            .expect("run store delete-key while server holds lock");
+        assert!(
+            !out.status.success(),
+            "store delete-key ({extra:?}) must refuse while server runs; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.to_ascii_lowercase().contains("lock"),
+            "expected lock refusal in stderr ({extra:?}): {stderr}"
+        );
+    }
+
+    // Stop Boot 2 cleanly (proves degraded shutdown releases the WAL lock).
+    boot2.stop_gracefully().await;
+
+    // 5. Operator repair via offline `rustkube-server-single store delete-key`.
+    // Explicit mismatched geometry (--wal-segment-mib=64 on this 4 MiB store) is refused.
+    let bad_geo = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-segment-mib=64",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+            "--dry-run",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg(corrupt_key)
+        .output()
+        .expect("run store delete-key with mismatched geometry");
+    assert!(
+        !bad_geo.status.success(),
+        "explicit --wal-segment-mib=64 must be refused on a 4 MiB store"
+    );
+
+    let dry = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+            "--dry-run",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg(corrupt_key)
+        .output()
+        .expect("run store delete-key --dry-run");
+    assert!(
+        dry.status.success(),
+        "store delete-key --dry-run failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        dry_out.contains("dry-run:")
+            && dry_out.contains(corrupt_key)
+            && dry_out.contains(&format!("value_bytes={}", corrupt_bytes.len())),
+        "unexpected --dry-run output: {dry_out}"
+    );
+
+    let del = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg(corrupt_key)
+        .output()
+        .expect("run store delete-key");
+    assert!(
+        del.status.success(),
+        "store delete-key failed: {}",
+        String::from_utf8_lossy(&del.stderr)
+    );
+    let del_out = String::from_utf8_lossy(&del.stdout);
+    assert!(
+        del_out.contains("deleted:")
+            && del_out.contains(corrupt_key)
+            && del_out.contains(&format!("value_bytes={}", corrupt_bytes.len())),
+        "unexpected delete output: {del_out}"
+    );
+
+    // Repeating delete on the already-deleted key fails with key not found.
+    let second = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-segment-mib=4",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg(corrupt_key)
+        .output()
+        .expect("run second store delete-key");
+    assert!(!second.status.success());
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("key not found"),
+        "expected key not found: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    // 6. Boot 3 (recovered restart): `/readyz` 200 and full RBAC enforcement restored.
+    let boot3 = SpawnedSingleNode::start(&bin, data_dir, "degraded-node").await;
+    assert!(
+        boot3.banner.contains("ready in"),
+        "expected healthy boot3 banner after repair: {}",
+        boot3.banner
+    );
+    let (code, body) = raw_https_get(boot3.api_addr, "/readyz", &kc.ca_cert_pem, admin_creds).await;
+    assert_eq!(
+        code, 200,
+        "/readyz must return 200 after operator repair: {body}"
+    );
+
+    // Allowed request succeeds (`200`) and denied request is still denied (`403`).
+    let (code, body) = raw_https_request(
+        boot3.api_addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        None,
+        &carol_hdr,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "persisted carol configmaps grant must be restored after repair: {body}"
+    );
+    let (code, body) = raw_https_request(
+        boot3.api_addr,
+        "GET",
+        "/api/v1/namespaces/default/secrets",
+        &kc.ca_cert_pem,
+        None,
+        &carol_hdr,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "RBAC must still deny unauthorized carol secrets list after repair: {body}"
+    );
+
+    // Healthy control-plane write + scheduling smoke after recovery.
+    let (code, body) = raw_https_post_json(
+        boot3.api_addr,
+        "/api/v1/namespaces/default/pods",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"after-repair","namespace":"default"},"spec":{"containers":[{"name":"c","image":"busybox"}]}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create pod after repair: {body}");
+    let pod_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (c, b) = raw_https_get(
+            boot3.api_addr,
+            "/api/v1/namespaces/default/pods/after-repair",
+            &kc.ca_cert_pem,
+            admin_creds,
+        )
+        .await;
+        if c == 200 {
+            let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+            if v["status"]["phase"] == "Running" && v["spec"]["nodeName"] == "degraded-node" {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < pod_deadline,
+            "pod after-repair did not reach Running on degraded-node (last {c}: {b})"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    boot3.stop_gracefully().await;
+}
+
+fn snapshot_tree_sha256(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<PathBuf, (u64, String)> {
+    fn walk(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<PathBuf, (u64, String)>,
+    ) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_dir() {
+                walk(base, &path, out);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+                let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+                for b in digest.as_ref() {
+                    use core::fmt::Write as _;
+                    write!(hex, "{b:02x}").unwrap();
+                }
+                let rel = path.strip_prefix(base).unwrap().to_path_buf();
+                out.insert(rel, (meta.len(), hex));
+            }
+        }
+    }
+    let mut map = std::collections::BTreeMap::new();
+    walk(root, root, &mut map);
+    map
+}
+
+/// [A2-B1 R7 P0] Removing the final WAL segment (`seg-0003.wal`) from a real
+/// 4-slot store whose history has reached slot 3 must cause `store delete-key`
+/// (both `--dry-run` and real delete) to refuse before opening or writing
+/// anything, leaving `seg-0003.wal` absent and every remaining byte untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_p0_store_delete_key_refuses_missing_final_wal_segment_without_writing() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let wal_dir = store_dir.join("wal");
+    let ckpt_dir = store_dir.join("checkpoints");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+
+    // Boot 1 writes the authoritative `<data-dir>/store/wal-geometry` sidecar
+    // (4 slots x 1 MiB) and activates slot 0; 3 more opens activate slots 1, 2, 3.
+    let seg_len = 1u64 << 20;
+    let slots = 4u32;
+    let boot1 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "slot4-node", 1, slots).await;
+    boot1.stop_gracefully().await;
+    for round in 1..4u32 {
+        let mut wal_cfg = LinuxStoreConfig::new(&wal_dir);
+        wal_cfg.geometry = Geometry {
+            segment_len: seg_len,
+            slots,
+        };
+        wal_cfg.sync = SyncChoice::Fixed(SyncMode::BufferedFdatasync);
+        wal_cfg.allow_volatile = true;
+        let (store, _rep) =
+            RaftStore::open_linux(wal_cfg, &ckpt_dir, RaftConfig::default()).unwrap();
+        let key = format!("/registry/clusterroles/slot-{round}");
+        store
+            .txn(TxnRequest::put(
+                bytes::Bytes::from(key),
+                bytes::Bytes::from_static(b"\xff\xff\xff\xff\x00corrupt-slot-payload"),
+            ))
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .unwrap();
+    }
+
+    // Confirm slot 3 (`seg-0003.wal`) has a valid active SegmentHeader before removing it.
+    let seg3_path = wal_dir.join("seg-0003.wal");
+    let seg3_bytes = std::fs::read(&seg3_path).unwrap();
+    assert_eq!(seg3_bytes.len() as u64, seg_len);
+    let hdr = rk_wal::frame::decode_segment_header(seg3_bytes.get(..rk_wal::frame::BLOCK).unwrap())
+        .expect("seg-0003.wal must hold an active WAL segment header");
+    assert_eq!(hdr.slot, 3);
+    assert!(
+        hdr.epoch >= 4,
+        "expected epoch >= 4 on slot 3, got {}",
+        hdr.epoch
+    );
+
+    // Remove the final segment and capture exact bytes of every remaining segment + store/.
+    std::fs::remove_file(&seg3_path).unwrap();
+    assert!(!seg3_path.exists());
+    let seg0_before = std::fs::read(wal_dir.join("seg-0000.wal")).unwrap();
+    let seg1_before = std::fs::read(wal_dir.join("seg-0001.wal")).unwrap();
+    let seg2_before = std::fs::read(wal_dir.join("seg-0002.wal")).unwrap();
+    let tree_before = snapshot_tree_sha256(&store_dir);
+
+    for extra in [&["--dry-run"][..], &[][..]] {
+        let out = std::process::Command::new(&bin)
+            .args([
+                "store",
+                "delete-key",
+                "--wal-segment-mib=1",
+                "--wal-slots=4",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+            ])
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .args(extra)
+            .arg("/registry/clusterroles/slot-0")
+            .output()
+            .expect("run store delete-key with seg-0003.wal missing");
+        assert!(
+            !out.status.success(),
+            "store delete-key ({extra:?}) must refuse when seg-0003.wal is missing; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("seg-0003.wal") && stderr.contains("missing"),
+            "expected missing seg-0003.wal error ({extra:?}): {stderr}"
+        );
+    }
+
+    // Nothing was created or written anywhere in `store/`; remaining segments are byte-identical.
+    assert!(
+        !seg3_path.exists(),
+        "CLI must never recreate missing seg-0003.wal"
+    );
+    assert_eq!(snapshot_tree_sha256(&store_dir), tree_before);
+    assert_eq!(
+        std::fs::read(wal_dir.join("seg-0000.wal")).unwrap(),
+        seg0_before
+    );
+    assert_eq!(
+        std::fs::read(wal_dir.join("seg-0001.wal")).unwrap(),
+        seg1_before
+    );
+    assert_eq!(
+        std::fs::read(wal_dir.join("seg-0002.wal")).unwrap(),
+        seg2_before
+    );
+}
+
+/// [A2-B1 R7 P1] Repeated `--dry-run` invocations (`N = 8` on a 4-slot ring,
+/// enough to wrap the ring twice under the old writable path) must leave every
+/// byte of `store/` unchanged (verified by recursive SHA-256) and keep watches
+/// from an old revision working (`200`, not `410 Gone`) after reboot. A single
+/// real delete appends only the minimum 2 entries (`Noop` + `Delete`) with zero
+/// forced checkpoints and preserves the old watch revision as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn r7_p1_store_delete_key_dry_run_is_readonly_and_preserves_old_watch_revision() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let kubeconfig_path = data_dir.join("admin.kubeconfig");
+    let target_key = "/registry/clusterroles/dryrun-target";
+
+    // Boot 1: create cm-old (capture rv_old), cm-later, and target ClusterRole, then stop.
+    let boot1 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "dryrun-node", 1, 4).await;
+    assert!(boot1.banner.contains("ready in"), "{}", boot1.banner);
+    let kc_yaml = std::fs::read_to_string(&kubeconfig_path).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-old","namespace":"default"},"data":{"k":"v1"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create cm-old: {body}");
+    let rv_old =
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("cm-old resourceVersion")
+            .to_owned();
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-later","namespace":"default"},"data":{"k":"v2"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create cm-later: {body}");
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"dryrun-target"},"rules":[]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create dryrun-target: {body}");
+    boot1.stop_gracefully().await;
+
+    // Snapshot exact recursive SHA-256 of `store/` before N = 8 dry-runs (2x the 4-slot ring).
+    let hashes_before = snapshot_tree_sha256(&store_dir);
+    assert_eq!(
+        hashes_before.len(),
+        5,
+        "expected 4 WAL segments + wal-geometry sidecar and 0 checkpoints initially: {hashes_before:?}"
+    );
+
+    for run in 0..8usize {
+        let out = std::process::Command::new(&bin)
+            .args([
+                "store",
+                "delete-key",
+                "--wal-segment-mib=1",
+                "--wal-slots=4",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+                "--dry-run",
+            ])
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .arg(target_key)
+            .output()
+            .expect("run store delete-key --dry-run");
+        assert!(
+            out.status.success(),
+            "dry-run #{run} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("dry-run:")
+                && stdout.contains(target_key)
+                && stdout.contains("value_bytes="),
+            "dry-run #{run} unexpected output: {stdout}"
+        );
+    }
+
+    let hashes_after = snapshot_tree_sha256(&store_dir);
+    assert_eq!(
+        hashes_after, hashes_before,
+        "8 dry-runs must leave every byte of store/ bit-for-bit identical"
+    );
+
+    // Boot 2: watch from `rv_old` must still succeed (HTTP 200, not 410 Gone) and deliver cm-later.
+    let boot2 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "dryrun-node", 1, 4).await;
+    assert!(boot2.banner.contains("ready in"), "{}", boot2.banner);
+    let watch_path = format!(
+        "/api/v1/namespaces/default/configmaps?watch=true&resourceVersion={rv_old}&timeoutSeconds=1"
+    );
+    let (code, body) = raw_https_request(
+        boot2.api_addr,
+        "GET",
+        &watch_path,
+        &kc.ca_cert_pem,
+        admin_creds,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "watch from old rev after 8 dry-runs failed: {body}"
+    );
+    assert!(
+        body.contains("\"cm-later\"")
+            && !body.contains("\"code\":410")
+            && !body.contains("Expired"),
+        "watch from old rev must deliver cm-later without 410 Gone: {body}"
+    );
+    boot2.stop_gracefully().await;
+
+    // Real delete appends only term-start Noop + 1 Delete (delta == 2) and writes 0 checkpoints.
+    let geo = Geometry {
+        segment_len: 1 << 20,
+        slots: 4,
+    };
+    let idx_before_del =
+        rustkube_server_single::store_repair::read_only_durable_index(data_dir, geo).unwrap();
+    let ckpts_before: Vec<_> = std::fs::read_dir(store_dir.join("checkpoints"))
+        .unwrap()
+        .collect();
+    let del = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-segment-mib=1",
+            "--wal-slots=4",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg(target_key)
+        .output()
+        .expect("run real store delete-key");
+    assert!(
+        del.status.success(),
+        "real store delete-key failed: {}",
+        String::from_utf8_lossy(&del.stderr)
+    );
+    let idx_after_del =
+        rustkube_server_single::store_repair::read_only_durable_index(data_dir, geo).unwrap();
+    assert_eq!(
+        idx_after_del,
+        idx_before_del + 2,
+        "single real delete must append only term-start Noop + 1 Delete"
+    );
+    let ckpts_after: Vec<_> = std::fs::read_dir(store_dir.join("checkpoints"))
+        .unwrap()
+        .collect();
+    assert_eq!(
+        ckpts_after.len(),
+        ckpts_before.len(),
+        "single real delete with a free WAL slot must not force a checkpoint"
+    );
+
+    // Boot 3: target ClusterRole is gone (404), and watch from `rv_old` STILL works (200).
+    let boot3 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "dryrun-node", 1, 4).await;
+    assert!(boot3.banner.contains("ready in"), "{}", boot3.banner);
+    let (code, body) = raw_https_get(
+        boot3.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/dryrun-target",
+        &kc.ca_cert_pem,
+        admin_creds,
+    )
+    .await;
+    assert_eq!(code, 404, "deleted ClusterRole must be 404: {body}");
+    let (code, body) = raw_https_request(
+        boot3.api_addr,
+        "GET",
+        &watch_path,
+        &kc.ca_cert_pem,
+        admin_creds,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "watch from old rev after real delete failed: {body}"
+    );
+    assert!(
+        body.contains("\"cm-later\"")
+            && !body.contains("\"code\":410")
+            && !body.contains("Expired"),
+        "watch from old rev must survive real delete without 410 Gone: {body}"
+    );
+    boot3.stop_gracefully().await;
+}
+
+/// [A2-B1 R8 P0] A 5-slot store whose newest slot 4 (`seg-0004.wal`) is removed
+/// must refuse repair under default CLI flags (using the persisted sidecar),
+/// leaving `store/` byte-identical.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_p0_five_slot_store_missing_slot_4_refuses_under_default_flags() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let wal_dir = store_dir.join("wal");
+    let ckpt_dir = store_dir.join("checkpoints");
+
+    // Boot 1 with 5 slots x 1 MiB (records `<data-dir>/store/wal-geometry`).
+    let boot1 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "five-slot-node", 1, 5).await;
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"slot5-target"},"rules":[]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create slot5-target: {body}");
+    boot1.stop_gracefully().await;
+
+    // Activate slots 1, 2, 3, 4 so seg-0004.wal holds live history.
+    let seg_len = 1u64 << 20;
+    for round in 1..5u32 {
+        let mut wal_cfg = LinuxStoreConfig::new(&wal_dir);
+        wal_cfg.geometry = Geometry {
+            segment_len: seg_len,
+            slots: 5,
+        };
+        wal_cfg.sync = SyncChoice::Fixed(SyncMode::BufferedFdatasync);
+        wal_cfg.allow_volatile = true;
+        let (store, _rep) =
+            RaftStore::open_linux(wal_cfg, &ckpt_dir, RaftConfig::default()).unwrap();
+        let key = format!("/registry/clusterroles/slot5-round-{round}");
+        store
+            .txn(TxnRequest::put(
+                bytes::Bytes::from(key),
+                bytes::Bytes::from_static(b"payload"),
+            ))
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .unwrap();
+    }
+
+    let seg4_path = wal_dir.join("seg-0004.wal");
+    let seg4_bytes = std::fs::read(&seg4_path).unwrap();
+    let hdr = rk_wal::frame::decode_segment_header(seg4_bytes.get(..rk_wal::frame::BLOCK).unwrap())
+        .expect("seg-0004.wal must have an active WAL segment header");
+    assert_eq!(hdr.slot, 4);
+    assert!(hdr.epoch >= 5, "expected epoch >= 5, got {}", hdr.epoch);
+
+    // Remove newest slot 4, then invoke CLI with default flags (no --wal-slots / --wal-segment-mib)
+    // and also with only --wal-segment-mib=1 (default --wal-slots).
+    std::fs::remove_file(&seg4_path).unwrap();
+    let tree_before = snapshot_tree_sha256(&store_dir);
+
+    for extra in [&[][..], &["--wal-segment-mib=1"][..], &["--dry-run"][..]] {
+        let out = std::process::Command::new(&bin)
+            .args([
+                "store",
+                "delete-key",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+            ])
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .args(extra)
+            .arg("/registry/clusterroles/slot5-target")
+            .output()
+            .expect("run store delete-key with slot 4 missing");
+        assert!(
+            !out.status.success(),
+            "store delete-key ({extra:?}) must refuse missing seg-0004.wal; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("seg-0004.wal") && stderr.contains("missing"),
+            "expected missing seg-0004.wal error ({extra:?}): {stderr}"
+        );
+    }
+
+    assert!(!seg4_path.exists(), "seg-0004.wal must not be recreated");
+    assert_eq!(snapshot_tree_sha256(&store_dir), tree_before);
+}
+
+/// [A2-B1 R8 P0] A legacy store without `<data-dir>/store/wal-geometry` must
+/// refuse writable `store delete-key` (while allowing read-only `--dry-run`
+/// with an unverified-geometry warning), then one server start records the
+/// sidecar and writable repair succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_p0_legacy_store_without_sidecar_refuses_write_until_server_start_records_it() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let sidecar = store_dir.join(rustkube_server_single::store_repair::WAL_GEOMETRY_SIDECAR);
+
+    let boot1 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "legacy-node", 1, 4).await;
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"legacy-target"},"rules":[]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create legacy-target: {body}");
+    boot1.stop_gracefully().await;
+
+    // Simulate a legacy pre-R8 store by removing the sidecar.
+    assert!(sidecar.exists(), "server start must write sidecar");
+    std::fs::remove_file(&sidecar).unwrap();
+    let tree_before = snapshot_tree_sha256(&store_dir);
+
+    // Writable repair MUST refuse without sidecar.
+    let refused = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-segment-mib=1",
+            "--wal-slots=4",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg("/registry/clusterroles/legacy-target")
+        .output()
+        .expect("run writable store delete-key without sidecar");
+    assert!(!refused.status.success());
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_err.contains("start the server once to record WAL geometry, then retry"),
+        "unexpected refusal message: {refused_err}"
+    );
+    assert_eq!(snapshot_tree_sha256(&store_dir), tree_before);
+
+    // Dry-run is allowed without sidecar, reports geometry is unverified, and touches nothing.
+    let dry = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-segment-mib=1",
+            "--wal-slots=4",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+            "--dry-run",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg("/registry/clusterroles/legacy-target")
+        .output()
+        .expect("run dry-run store delete-key without sidecar");
+    assert!(
+        dry.status.success(),
+        "dry-run without sidecar failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dry.stderr).contains("geometry is unverified")
+            && String::from_utf8_lossy(&dry.stdout).contains("geometry=unverified")
+    );
+    assert_eq!(snapshot_tree_sha256(&store_dir), tree_before);
+
+    // One server start records the sidecar (also verifies shipped discovery + real client GET).
+    let boot2 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "legacy-node", 1, 4).await;
+    let (disc_code, disc_body) =
+        raw_https_get(boot2.api_addr, "/api/v1", &kc.ca_cert_pem, admin_creds).await;
+    assert_eq!(disc_code, 200, "discovery /api/v1: {disc_body}");
+    assert!(disc_body.contains("\"configmaps\""));
+    let (get_code, get_body) = raw_https_get(
+        boot2.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/legacy-target",
+        &kc.ca_cert_pem,
+        admin_creds,
+    )
+    .await;
+    assert_eq!(get_code, 200, "GET legacy-target: {get_body}");
+    boot2.stop_gracefully().await;
+    assert!(
+        sidecar.exists(),
+        "server start must backfill missing sidecar"
+    );
+
+    // Now writable repair works without passing geometry flags.
+    let del = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg("/registry/clusterroles/legacy-target")
+        .output()
+        .expect("run writable store delete-key after sidecar backfill");
+    assert!(
+        del.status.success(),
+        "writable repair after sidecar backfill failed: {}",
+        String::from_utf8_lossy(&del.stderr)
+    );
+    assert!(String::from_utf8_lossy(&del.stdout).contains("deleted:"));
+}
+
+/// [A2-B1 R8 P0] Starting the server with WAL geometry flags that disagree with
+/// `<data-dir>/store/wal-geometry` must be refused before opening/mutating WAL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_p0_mismatched_sidecar_refuses_server_start() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+
+    let boot1 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "sidecar-node", 1, 4).await;
+    boot1.stop_gracefully().await;
+    let tree_before = snapshot_tree_sha256(&store_dir);
+
+    for bad_args in [
+        &["--wal-segment-mib=1", "--wal-slots=5"][..],
+        &["--wal-segment-mib=2", "--wal-slots=4"][..],
+    ] {
+        let out = std::process::Command::new(&bin)
+            .args([
+                "server",
+                "--single-node",
+                "--fake-runtime",
+                "--no-metrics",
+                "--no-proxy",
+                "--bind-addr=127.0.0.1:0",
+                "--advertise-host=127.0.0.1",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+                "--node-name=sidecar-node",
+            ])
+            .args(bad_args)
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .output()
+            .expect("run server with mismatched WAL geometry");
+        assert!(
+            !out.status.success(),
+            "server must refuse start with mismatched geometry {bad_args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("WAL geometry sidecar") && stderr.contains("disagrees"),
+            "expected sidecar mismatch error ({bad_args:?}): {stderr}"
+        );
+    }
+
+    assert_eq!(snapshot_tree_sha256(&store_dir), tree_before);
+}
+
+/// [A2-B1 R8 P1] When all 4 WAL slots are pinned with uncheckpointed history,
+/// writable `store delete-key` must refuse in read-only preflight (avoiding a
+/// forced `RingFull` checkpoint at `raft.rs:802`), leaving `store/` hashes
+/// unchanged so an old-revision watch still returns `200` on the next boot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn r8_p1_store_delete_key_refuses_when_all_slots_pinned_preserving_old_watch() {
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let wal_dir = store_dir.join("wal");
+    let ckpt_dir = store_dir.join("checkpoints");
+
+    // Boot 1 (slot 0): create cm-old (capture rv_old), cm-later, and pinned-target.
+    let boot1 = SpawnedSingleNode::start_with_wal(&bin, data_dir, "pinned-node", 1, 4).await;
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-old","namespace":"default"},"data":{"k":"v1"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create cm-old: {body}");
+    let rv_old =
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("cm-old resourceVersion")
+            .to_owned();
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-later","namespace":"default"},"data":{"k":"v2"}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create cm-later: {body}");
+
+    let (code, body) = raw_https_post_json(
+        boot1.api_addr,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        &kc.ca_cert_pem,
+        admin_creds,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"pinned-target"},"rules":[]}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "create pinned-target: {body}");
+    boot1.stop_gracefully().await;
+
+    // Pin slots 1, 2, 3 with 3 more boots (each open seals prior slot and activates next;
+    // zero checkpoints written because entry count << checkpoint_every_entries).
+    for _ in 0..3 {
+        let b = SpawnedSingleNode::start_with_wal(&bin, data_dir, "pinned-node", 1, 4).await;
+        b.stop_gracefully().await;
+    }
+
+    // Confirm 0 checkpoints and all 4 segments active.
+    assert_eq!(
+        std::fs::read_dir(&ckpt_dir).unwrap().count(),
+        0,
+        "expected 0 checkpoints so all 4 WAL slots are pinned"
+    );
+    for slot in 0..4u32 {
+        let bytes = std::fs::read(wal_dir.join(format!("seg-{slot:04}.wal"))).unwrap();
+        let hdr = rk_wal::frame::decode_segment_header(bytes.get(..rk_wal::frame::BLOCK).unwrap())
+            .unwrap_or_else(|| panic!("seg-{slot:04}.wal must be active"));
+        assert_eq!(hdr.slot, slot);
+    }
+
+    let hashes_before = snapshot_tree_sha256(&store_dir);
+
+    // Writable `store delete-key` MUST refuse before opening RaftStore, leaving store/ untouched.
+    let refused = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg("/registry/clusterroles/pinned-target")
+        .output()
+        .expect("run store delete-key on all-slots-pinned store");
+    assert!(
+        !refused.status.success(),
+        "store delete-key must refuse when all 4 WAL slots are pinned; stdout={}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    let err_text = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        err_text.contains("start the server once so it checkpoints, then retry"),
+        "unexpected pinned-ring refusal: {err_text}"
+    );
+    assert_eq!(
+        snapshot_tree_sha256(&store_dir),
+        hashes_before,
+        "refused pinned-ring delete must leave every byte of store/ unchanged"
+    );
+
+    // Reboot server: because no checkpoint was forced by the CLI, server replays slots 0..3
+    // into MvccCacher and an old-rv watch from `rv_old` STILL returns 200 with cm-later.
+    let boot_watch = SpawnedSingleNode::start_with_wal(&bin, data_dir, "pinned-node", 1, 4).await;
+    let watch_path = format!(
+        "/api/v1/namespaces/default/configmaps?watch=true&resourceVersion={rv_old}&timeoutSeconds=1"
+    );
+    let (code, body) = raw_https_request(
+        boot_watch.api_addr,
+        "GET",
+        &watch_path,
+        &kc.ca_cert_pem,
+        admin_creds,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 200,
+        "watch from old rev after pinned-ring CLI refusal must return 200: {body}"
+    );
+    assert!(
+        body.contains("\"cm-later\"")
+            && !body.contains("\"code\":410")
+            && !body.contains("Expired"),
+        "watch from old rev must deliver cm-later without 410 Gone: {body}"
+    );
+    boot_watch.stop_gracefully().await;
+
+    // Now that the server boot checkpointed and freed slots, writable `store delete-key` succeeds.
+    let del = std::process::Command::new(&bin)
+        .args([
+            "store",
+            "delete-key",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .arg("/registry/clusterroles/pinned-target")
+        .output()
+        .expect("run store delete-key after server checkpoint");
+    assert!(
+        del.status.success(),
+        "store delete-key after server checkpoint failed: {}",
+        String::from_utf8_lossy(&del.stderr)
+    );
+    assert!(String::from_utf8_lossy(&del.stdout).contains("deleted:"));
+}
+
+/// Extra in-process unit test for live `degraded_bringup` polling after a
+/// corrupt RBAC key is removed directly from the store (the shipped-binary
+/// operator repair gate is [`r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_p1_2_in_process_degraded_bringup_recovers_after_corrupt_rbac_removed() {
     let dir = TempDir::new().unwrap();
     let handle1 = SingleNodeServer::start(durable_cfg(dir.path(), "degraded-node"))
         .await
@@ -5849,7 +7205,9 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
     assert!(format!("{denied:?}").contains(RBAC_UNHEALTHY_DENY_REASON));
 
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
-    remote
+    // Upstream v1.37.3: ClusterRole lacks `CorruptObjectDeleterProvider`, so API
+    // unsafe delete returns 500 before storage; remove the corrupt RBAC key directly.
+    let err = remote
         .delete_typed::<CrObj>(
             &admin_ctx,
             NamespaceScope::Cluster,
@@ -5860,7 +7218,13 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
             },
         )
         .await
-        .expect("system:masters must break-glass delete the corrupt entry over HTTPS");
+        .expect_err("ClusterRole lacks upstream CorruptObjectDeleterProvider");
+    assert_eq!(err.status_code(), Some(500), "{err:?}");
+    handle
+        .store()
+        .txn(TxnRequest::delete(corrupt_key.as_slice(), None))
+        .await
+        .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -5973,18 +7337,23 @@ async fn degraded_recovery_through_missing_system_node(node: &str, corrupt_bindi
         ..DeleteOptions::default()
     };
     let scope = NamespaceScope::Cluster;
-    let deleted = if corrupt_binding {
+    let api_err = if corrupt_binding {
         remote
             .delete_typed::<CrbObj>(&admin, scope, "system:node", &break_glass)
             .await
-            .map(drop)
+            .expect_err("ClusterRoleBinding lacks upstream CorruptObjectDeleterProvider")
     } else {
         remote
             .delete_typed::<CrObj>(&admin, scope, "system:node", &break_glass)
             .await
-            .map(drop)
+            .expect_err("ClusterRole lacks upstream CorruptObjectDeleterProvider")
     };
-    deleted.expect("system:masters must break-glass delete the corrupt entry");
+    assert_eq!(api_err.status_code(), Some(500), "{api_err:?}");
+    handle
+        .store()
+        .txn(TxnRequest::delete(key, None))
+        .await
+        .unwrap();
 
     // Clean snapshot WITHOUT the object -> deferred bootstrap succeeds, but the
     // kubelet's Node registration is denied: bringup must keep retrying.
@@ -6532,7 +7901,7 @@ async fn r7_p1_2_renamed_node_with_corrupt_rbac_stays_denied_until_bootstrap_rec
     assert_eq!(code, 403, "old node denied while RBAC is corrupt");
 
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
-    remote
+    let err = remote
         .delete_typed::<CrObj>(
             &admin,
             NamespaceScope::Cluster,
@@ -6540,7 +7909,16 @@ async fn r7_p1_2_renamed_node_with_corrupt_rbac_stays_denied_until_bootstrap_rec
             &break_glass(),
         )
         .await
-        .expect("system:masters must break-glass delete the corrupt entry");
+        .expect_err("ClusterRole lacks upstream CorruptObjectDeleterProvider");
+    assert_eq!(err.status_code(), Some(500), "{err:?}");
+    handle
+        .store()
+        .txn(TxnRequest::delete(
+            b"/registry/clusterroles/r7-corrupt-unrelated".as_slice(),
+            None,
+        ))
+        .await
+        .unwrap();
     let healthy = Arc::clone(handle.rbac_syncer_healthy());
     wait_until("RBAC syncer publishes the repaired snapshot", || {
         let healthy = Arc::clone(&healthy);
@@ -6697,7 +8075,7 @@ async fn r7_p1_3_pre_marker_corrupt_last_rbac_delete_keeps_upgrade_plan_not_full
     assert!(!handle.is_ready() && !handle.bootstrap_reconciled());
     let admin = RequestContext::new(Identity::default());
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
-    remote
+    let err = remote
         .delete_typed::<CrbObj>(
             &admin,
             NamespaceScope::Cluster,
@@ -6705,7 +8083,16 @@ async fn r7_p1_3_pre_marker_corrupt_last_rbac_delete_keeps_upgrade_plan_not_full
             &break_glass(),
         )
         .await
-        .expect("break-glass delete of the only RBAC entry");
+        .expect_err("ClusterRoleBinding lacks upstream CorruptObjectDeleterProvider");
+    assert_eq!(err.status_code(), Some(500), "{err:?}");
+    handle
+        .store()
+        .txn(TxnRequest::delete(
+            b"/registry/clusterrolebindings/r7-only-corrupt".as_slice(),
+            None,
+        ))
+        .await
+        .unwrap();
 
     let store = handle.store().clone();
     wait_until(
@@ -6867,7 +8254,7 @@ async fn r8_p1_3_pre_marker_restart_after_deleting_last_corrupt_rbac_before_v2_c
         "UpgradePreMarker plan must be persisted before HTTPS accepts"
     );
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
-    remote
+    let err = remote
         .delete_typed::<CrbObj>(
             &admin,
             NamespaceScope::Cluster,
@@ -6875,7 +8262,16 @@ async fn r8_p1_3_pre_marker_restart_after_deleting_last_corrupt_rbac_before_v2_c
             &break_glass(),
         )
         .await
-        .expect("break-glass delete of the only RBAC entry");
+        .expect_err("ClusterRoleBinding lacks upstream CorruptObjectDeleterProvider");
+    assert_eq!(err.status_code(), Some(500), "{err:?}");
+    handle
+        .store()
+        .txn(TxnRequest::delete(
+            b"/registry/clusterrolebindings/r8-only-corrupt".as_slice(),
+            None,
+        ))
+        .await
+        .unwrap();
     let healthy = Arc::clone(handle.rbac_syncer_healthy());
     wait_until(
         "RBAC syncer publishes the repaired (empty) snapshot",
@@ -7002,13 +8398,22 @@ async fn r7_p1_4_shutdown_readiness_is_terminal_against_concurrent_bringup() {
     handle.pipeline().begin_shutdown();
     let admin = RequestContext::new(Identity::default());
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
-    remote
+    let err = remote
         .delete_typed::<CrObj>(
             &admin,
             NamespaceScope::Cluster,
             "r7-drain-corrupt",
             &break_glass(),
         )
+        .await
+        .expect_err("ClusterRole lacks upstream CorruptObjectDeleterProvider");
+    assert_eq!(err.status_code(), Some(500), "{err:?}");
+    handle
+        .store()
+        .txn(TxnRequest::delete(
+            b"/registry/clusterroles/r7-drain-corrupt".as_slice(),
+            None,
+        ))
         .await
         .unwrap();
 
@@ -21002,4 +22407,628 @@ async fn r3a_p1_2_csr_binding_migration_skips_widened_or_aggregated_target_roles
         );
         h.shutdown().await.unwrap();
     }
+}
+
+/// Audit batch A2-B1 (DL2, DL1, DL10, PA-5 = EK9) end-to-end over the shipped
+/// `SingleNodeServer` HTTPS path: unselected `DELETE /api/v1/namespaces` must
+/// return 405 and leave every namespace untouched, discovery must omit
+/// `deletecollection` on namespaces, query preconditions must be enforced,
+/// DELETE body must override query params, and collection PATCH must return 405.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a2_b1_delete_patch_verb_safety_over_https() {
+    async fn https_send(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        ca_pem: &str,
+        client_cert: (&str, &str),
+        content_type: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, serde_json::Value) {
+        let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for der in ca_ders {
+            roots.add(CertificateDer::from(der)).unwrap();
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let certs: Vec<CertificateDer<'static>> =
+            rk_authn::decode_pem_all(client_cert.0, "CERTIFICATE")
+                .unwrap()
+                .into_iter()
+                .map(CertificateDer::from)
+                .collect();
+        let key = rk_authn::decode_pem_single_secret(client_cert.1, "PRIVATE KEY").unwrap();
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                certs,
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+            )
+            .unwrap();
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(server_name, tcp).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ignored = conn.await;
+        });
+        let mut req_b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", addr.port()));
+        if let Some(ct) = content_type {
+            req_b = req_b.header("content-type", ct);
+        }
+        let req = req_b
+            .body(http_body_util::Full::new(Bytes::from(
+                body.unwrap_or("").as_bytes().to_vec(),
+            )))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            panic!(
+                "non-JSON {status} for {method} {path}: {e}: {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        (status, val)
+    }
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = false;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let cert = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+    // 1. Discovery omits deletecollection on namespaces (legacy + aggregated).
+    let (st, disc) = https_send(addr, "GET", "/api/v1", &ca_pem, cert, None, None).await;
+    assert_eq!(st, 200);
+    let ns_verbs = disc["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "namespaces")
+        .unwrap()["verbs"]
+        .as_array()
+        .unwrap();
+    assert!(!ns_verbs.iter().any(|v| v == "deletecollection"));
+
+    let (st, agg_txt) = raw_https_request(
+        addr,
+        "GET",
+        "/api",
+        &ca_pem,
+        Some(cert),
+        &[(
+            "accept",
+            "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+        )],
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, 200);
+    let agg: serde_json::Value = serde_json::from_str(&agg_txt).unwrap();
+    let agg_ns_verbs = agg["items"][0]["versions"][0]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["resource"] == "namespaces")
+        .unwrap()["verbs"]
+        .as_array()
+        .unwrap();
+    assert!(!agg_ns_verbs.iter().any(|v| v == "deletecollection"));
+
+    // 2. DL2 data-loss case: unselected DELETE /api/v1/namespaces must return 405
+    // and must NOT terminate aaa-dl2-victim or zzz-dl2-survivor.
+    for name in ["aaa-dl2-victim", "zzz-dl2-survivor"] {
+        let body =
+            format!(r#"{{"apiVersion":"v1","kind":"Namespace","metadata":{{"name":"{name}"}}}}"#);
+        let (st, o) = https_send(
+            addr,
+            "POST",
+            "/api/v1/namespaces",
+            &ca_pem,
+            cert,
+            Some("application/json"),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(st, 201, "{name}: {o}");
+    }
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 405, "{o}");
+    assert_eq!(o["reason"], "MethodNotAllowed");
+    assert_eq!(
+        o["message"],
+        "the server does not allow this method on the requested resource"
+    );
+    assert_eq!(o["details"], serde_json::json!({}));
+    for name in ["aaa-dl2-victim", "default", "zzz-dl2-survivor"] {
+        let (st, ns) = https_send(
+            addr,
+            "GET",
+            &format!("/api/v1/namespaces/{name}"),
+            &ca_pem,
+            cert,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{name}: {ns}");
+        assert_eq!(ns["status"]["phase"], "Active", "{name}: {ns}");
+        assert!(
+            ns["metadata"].get("deletionTimestamp").is_none(),
+            "{name}: {ns}"
+        );
+    }
+
+    // 3. DL1: query preconditions on single DELETE and deletecollection return 409.
+    let cm_body =
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"q1","labels":{"dl1":"y"}}}"#;
+    let (st, _) = https_send(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(cm_body),
+    )
+    .await;
+    assert_eq!(st, 201);
+    for path in [
+        "/api/v1/namespaces/default/configmaps/q1?resourceVersion=1",
+        "/api/v1/namespaces/default/configmaps/q1?uid=00000000-0000-0000-0000-000000000000",
+        "/api/v1/namespaces/default/configmaps?labelSelector=dl1%3Dy&resourceVersion=0",
+    ] {
+        let (st, o) = https_send(addr, "DELETE", path, &ca_pem, cert, None, None).await;
+        assert_eq!(st, 409, "{path}: {o}");
+        assert_eq!(o["reason"], "Conflict");
+    }
+    let (st, _) = https_send(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/q1",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // 3b. P0-2 (DL9): DELETE with ?dryRun=All and wrong-kind body (Pod) must
+    // fail 400 and leave q1 intact (both single and non-matching collection).
+    for path in [
+        "/api/v1/namespaces/default/configmaps/q1?dryRun=All",
+        "/api/v1/namespaces/default/configmaps?labelSelector=match%3Dnone&dryRun=All",
+    ] {
+        let (st, o) = https_send(
+            addr,
+            "DELETE",
+            path,
+            &ca_pem,
+            cert,
+            Some("application/json"),
+            Some(r#"{"apiVersion":"v1","kind":"Pod"}"#),
+        )
+        .await;
+        assert_eq!(st, 400, "{path}: {o}");
+        assert_eq!(o["reason"], "BadRequest", "{path}: {o}");
+        assert_eq!(
+            o["message"],
+            r#"no kind "Pod" is registered for version "v1" in scheme "pkg/apis/meta/internalversion/scheme/register.go:27""#,
+            "{path}: {o}"
+        );
+    }
+
+    // 3c. P0-3: ignoreStoreReadErrorWithClusterBreakingPotential on collection
+    // DELETE must fail 422 on both body and query paths, leaving q1 intact.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps?labelSelector=dl1%3Dy",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"apiVersion":"v1","kind":"DeleteOptions","ignoreStoreReadErrorWithClusterBreakingPotential":true}"#),
+    )
+    .await;
+    assert_eq!(st, 422, "body ignoreStoreReadError: {o}");
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps?labelSelector=dl1%3Dy&ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 422, "query ignoreStoreReadError: {o}");
+
+    // 3d. P2(b): authorized DELETE /api/v1/namespaces?limit=bad returns 405 (not 400).
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces?limit=bad",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 405, "{o}");
+    assert_eq!(o["reason"], "MethodNotAllowed");
+
+    // 3e. P2(e): dryRun collection DELETE with propagationPolicy=Orphan returns
+    // original list snapshot (no deletionTimestamp, no simulated orphan finalizer).
+    let (st, list) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps?labelSelector=dl1%3Dy&dryRun=All&propagationPolicy=Orphan",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{list}");
+    assert!(
+        list["items"][0]["metadata"]
+            .get("deletionTimestamp")
+            .is_none(),
+        "{list}"
+    );
+    assert!(
+        list["items"][0]["metadata"].get("finalizers").is_none(),
+        "{list}"
+    );
+
+    // 4. DL10: DELETE body ignores ?dryRun=All -> object is really deleted.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/q1?dryRun=All",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"apiVersion":"v1","kind":"DeleteOptions"}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "{o}");
+    let (st, _) = https_send(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/q1",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // 5. PA-5 / EK9: PATCH on collection URL returns 405 MethodNotAllowed.
+    for (ct, path, body) in [
+        (
+            "application/merge-patch+json",
+            "/api/v1/namespaces/default/configmaps",
+            r#"{"data":{"a":"1"}}"#,
+        ),
+        (
+            "application/apply-patch+yaml",
+            "/api/v1/namespaces/default/configmaps?fieldManager=m",
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: z\n",
+        ),
+    ] {
+        let (st, o) = https_send(addr, "PATCH", path, &ca_pem, cert, Some(ct), Some(body)).await;
+        assert_eq!(st, 405, "{ct}: {o}");
+        assert_eq!(o["reason"], "MethodNotAllowed");
+        assert_eq!(
+            o["message"],
+            "the server does not allow this method on the requested resource"
+        );
+        assert_eq!(o["details"], serde_json::json!({}));
+    }
+
+    // 6. R4 P0/P2 delete safety over shipped HTTPS server:
+    let (st, _) = https_send(
+        addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"r4-cm"}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    // Healthy object + ignoreStoreReadErrorWithClusterBreakingPotential=true -> 409.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/r4-cm?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 409, "{o}");
+
+    // Flag + gracePeriodSeconds -> 422.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/r4-cm",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"ignoreStoreReadErrorWithClusterBreakingPotential":true,"gracePeriodSeconds":0}"#),
+    )
+    .await;
+    assert_eq!(st, 422, "{o}");
+
+    // Mixed-case wrong kind in DeleteOptions body -> 400.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/r4-cm",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"apiVersion":"v1","Kind":"Pod"}"#),
+    )
+    .await;
+    assert_eq!(st, 400, "{o}");
+
+    // deletecollection with sendInitialEvents=false -> 422.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps?sendInitialEvents=false&fieldSelector=metadata.name%3Dr4-cm",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 422, "{o}");
+
+    // Explicit empty ?propagationPolicy= -> 422.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/configmaps/r4-cm?propagationPolicy=",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 422, "{o}");
+
+    // r4-cm survived every rejected request.
+    let (st, _) = https_send(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps/r4-cm",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // P2b: DELETE .../pods/x/status?gracePeriodSeconds=bad -> 405.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/default/pods/x/status?gracePeriodSeconds=bad",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 405, "{o}");
+
+    // R5 P0-3: unsafe delete on Namespace and RBAC policybased kinds lacks
+    // upstream's CorruptObjectDeleterProvider -> 500 InternalError before
+    // storage read (`endpoints/handlers/delete.go:147`).
+    let (st, o) = https_send(
+        addr,
+        "POST",
+        "/api/v1/namespaces",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"r5-ns"}}"#),
+    )
+    .await;
+    assert_eq!(st, 201, "{o}");
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/api/v1/namespaces/r5-ns?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 500, "{o}");
+    assert_eq!(o["reason"], "InternalError", "{o}");
+    assert_eq!(
+        o["message"],
+        "Internal error occurred: no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential",
+        "{o}"
+    );
+    let (st, o) = https_send(
+        addr,
+        "GET",
+        "/api/v1/namespaces/r5-ns",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{o}");
+    assert!(
+        o["metadata"]["deletionTimestamp"].is_null(),
+        "namespace must survive untouched: {o}"
+    );
+
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles/missing-role?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 500, "{o}");
+    assert_eq!(o["reason"], "InternalError", "{o}");
+    assert_eq!(
+        o["message"],
+        "Internal error occurred: no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential",
+        "{o}"
+    );
+
+    // PR #7 (.with_crds()) landed: prove CR DELETE + unsafe-delete on shipped server.
+    let crd_body = r#"{
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.example.com"},
+        "spec": {
+            "group": "example.com",
+            "names": {"kind": "Widget", "listKind": "WidgetList", "plural": "widgets", "singular": "widget"},
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object", "properties": {"spec": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}}}}
+            }]
+        }
+    }"#;
+    let (st, o) = https_send(
+        addr,
+        "POST",
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(crd_body),
+    )
+    .await;
+    assert_eq!(st, 201, "create CRD: {o}");
+
+    // Wait for discovery to advertise example.com/v1 widgets.
+    let mut discovered = false;
+    for _ in 0..40 {
+        let (st, disc) = https_send(
+            addr,
+            "GET",
+            "/apis/example.com/v1",
+            &ca_pem,
+            cert,
+            None,
+            None,
+        )
+        .await;
+        if st == 200
+            && disc["resources"]
+                .as_array()
+                .is_some_and(|rs| rs.iter().any(|r| r["name"] == "widgets"))
+        {
+            discovered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        discovered,
+        "example.com/v1 discovery did not publish widgets"
+    );
+
+    let (st, o) = https_send(
+        addr,
+        "POST",
+        "/apis/example.com/v1/namespaces/default/widgets",
+        &ca_pem,
+        cert,
+        Some("application/json"),
+        Some(r#"{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"w-shipped"},"spec":{"size":1}}"#),
+    )
+    .await;
+    assert_eq!(st, 201, "create CR: {o}");
+
+    // Healthy CR unsafe-delete -> 409 Conflict (CRs provide CorruptObjectDeleterProvider).
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/apis/example.com/v1/namespaces/default/widgets/w-shipped?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 409, "healthy CR unsafe-delete: {o}");
+
+    // Normal CR DELETE -> 200 and removed.
+    let (st, o) = https_send(
+        addr,
+        "DELETE",
+        "/apis/example.com/v1/namespaces/default/widgets/w-shipped",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "CR delete: {o}");
+    let (st, _) = https_send(
+        addr,
+        "GET",
+        "/apis/example.com/v1/namespaces/default/widgets/w-shipped",
+        &ca_pem,
+        cert,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 404, "CR must be deleted");
+
+    handle.shutdown().await.unwrap();
 }

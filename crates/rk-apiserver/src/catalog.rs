@@ -323,7 +323,7 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
     let verbs: Vec<String> = CRUD_VERBS
         .iter()
         // Upstream `namespaces` storage is not a `CollectionDeleter`.
-        .filter(|v| !(d.id == ResourceId::Namespaces && **v == "deletecollection"))
+        .filter(|v| d.allows_delete_collection() || **v != "deletecollection")
         .map(|v| (*v).to_owned())
         .collect();
     let categories = tables::group_version(d.group, d.version)
