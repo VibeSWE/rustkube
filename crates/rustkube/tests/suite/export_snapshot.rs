@@ -723,3 +723,126 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     ]);
     assert_eq!(r.code, 3, "wrong exported_keys stdout={}", r.stdout);
 }
+
+/// Independent AES-CBC decryption with `openssl enc` (falls back to RustCrypto
+/// only when no `openssl` binary is installed).
+fn independent_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8], dir: &std::path::Path) -> Vec<u8> {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let ct_path = dir.join("ct.bin");
+    fs::write(&ct_path, ct).unwrap();
+    let alg = format!("-aes-{}-cbc", key.len() * 8);
+    match std::process::Command::new("openssl")
+        .args(["enc", "-d", &alg, "-K", &hex(key), "-iv", &hex(iv), "-in"])
+        .arg(&ct_path)
+        .output()
+    {
+        Ok(o) => {
+            assert!(
+                o.status.success(),
+                "openssl could not decrypt with the intended key: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            o.stdout
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            use cbc::cipher::{BlockDecryptMut as _, KeyIvInit as _, block_padding::Pkcs7};
+            assert_eq!(key.len(), 16);
+            cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv)
+                .unwrap()
+                .decrypt_padded_vec_mut::<Pkcs7>(ct)
+                .expect("decrypt with the intended key")
+        }
+        Err(e) => panic!("spawn openssl: {e}"),
+    }
+}
+
+/// F-049 (Astra rc1 #9): the release CLI with the same 32-character hex key
+/// file, with and without a final newline, encrypts the exported Secret
+/// under the INTENDED 16-byte key (checked by an independent reader:
+/// `openssl enc` for AES-CBC, `ring` with the test's own key for AES-GCM);
+/// without `--target-key-encoding` the ambiguous file is refused (exit 4)
+/// and nothing is written.
+#[test]
+fn cli_hex_key_file_encrypts_under_the_intended_key_or_is_refused() {
+    let root = test_dir("export-hex-key");
+    let (src_dir, kek) = seed_store_with_kms(&root);
+    let rksnap = root.join("fence.rksnap");
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&src_dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+    let hex = "00112233445566778899aabbccddeeff";
+    let key: Vec<u8> = (0..16)
+        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+        .collect();
+    let sec_key = b"/registry/secrets/default/app-secret";
+    for (i, body) in [hex.to_owned(), format!("{hex}\n")].iter().enumerate() {
+        let key_file = root.join(format!("k{i}.hex"));
+        fs::write(&key_file, body).unwrap();
+        fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
+        for provider in ["aescbc", "aesgcm"] {
+            let out = root.join(format!("{provider}-{i}.db"));
+            let run = |extra: &[&str]| {
+                let mut args = vec![
+                    "migrate",
+                    "export-snapshot",
+                    s(&rksnap),
+                    "--out",
+                    s(&out),
+                    "--kms-key-file",
+                    s(&kek),
+                    "--target-provider",
+                    provider,
+                    "--target-key-file",
+                    s(&key_file),
+                    "-o",
+                    "json",
+                ];
+                args.extend_from_slice(extra);
+                cli(&args)
+            };
+            // Ambiguous without an explicit encoding (the newline-terminated
+            // file is still hex-vs-base64 ambiguous for AES-CBC; for AES-GCM
+            // it is only hex, so it is accepted as that).
+            if i == 0 || provider == "aescbc" {
+                let refused = run(&[]);
+                assert_eq!(refused.code, 4, "{provider}/{i}: {}", refused.stdout);
+                assert!(refused.stdout.contains("ambiguous"), "{}", refused.stdout);
+                assert!(!out.exists(), "a refused export writes nothing");
+            }
+            let ok = run(&["--target-key-encoding", "hex"]);
+            assert_eq!(ok.code, 0, "{provider}/{i}: {} {}", ok.stdout, ok.stderr);
+            let db = bolt::read_etcd(&fs::read(&out).unwrap()).unwrap();
+            let stored = &db.kvs.iter().find(|k| k.key == sec_key).unwrap().value;
+            let body = stored
+                .strip_prefix(format!("k8s:enc:{provider}:v1:key1:").as_bytes())
+                .unwrap();
+            let plain = if provider == "aescbc" {
+                independent_cbc_decrypt(&key, &body[..16], &body[16..], &root)
+            } else {
+                let lsk = ring::aead::LessSafeKey::new(
+                    ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, &key).unwrap(),
+                );
+                let nonce = ring::aead::Nonce::try_assume_unique_for_key(&body[..12]).unwrap();
+                let mut buf = body[12..].to_vec();
+                lsk.open_in_place(nonce, ring::aead::Aad::from(&sec_key[..]), &mut buf)
+                    .expect("AES-GCM opens with the intended 16-byte key")
+                    .to_vec()
+            };
+            assert!(plain.starts_with(b"k8s\0"), "{provider}/{i}");
+            assert!(
+                plain
+                    .windows(b"secret-payload-v1".len())
+                    .any(|w| w == b"secret-payload-v1")
+            );
+        }
+    }
+}

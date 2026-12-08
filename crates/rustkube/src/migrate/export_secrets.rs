@@ -51,6 +51,41 @@ const SECRETBOX_KEY: usize = 32;
 const SECRETBOX_NONCE: usize = 24;
 const DEFAULT_TARGET_KEY_NAME: &str = "key1";
 
+/// How a `--target-key-file` encodes its key (`--target-key-encoding`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEncoding {
+    /// The file's exact bytes are the key (no trimming).
+    Raw,
+    /// Hex text (one trailing newline / whitespace allowed).
+    Hex,
+    /// Standard padded base64 text, as in `encryption-config.json`
+    /// (one trailing newline / whitespace allowed).
+    Base64,
+}
+
+impl KeyEncoding {
+    /// Parses a `--target-key-encoding` value (`raw`, `hex`, `base64`).
+    pub fn parse(s: &str) -> Result<Self, Error> {
+        match s {
+            "raw" => Ok(Self::Raw),
+            "hex" => Ok(Self::Hex),
+            "base64" => Ok(Self::Base64),
+            other => Err(Error::new(
+                ErrorKind::Refused,
+                format!("unknown --target-key-encoding `{other}` (raw, hex, or base64)"),
+            )),
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Hex => "hex",
+            Self::Base64 => "base64",
+        }
+    }
+}
+
 /// Target K3s storage encryption mode (one `EncryptionConfiguration` write
 /// provider).
 #[derive(Clone)]
@@ -135,19 +170,22 @@ impl K3sSecretTarget {
     }
 
     /// Builds a target from explicit `--target-provider` + optional
-    /// `--target-key-file` / `--target-key-name` CLI flags. Fails closed on
-    /// unknown providers, missing keys, invalid key names, or bad key lengths.
+    /// `--target-key-file` / `--target-key-name` / `--target-key-encoding`
+    /// CLI flags. Fails closed on unknown providers, missing keys, invalid
+    /// key names, bad key lengths, or a key file that is ambiguous without
+    /// an explicit encoding ([`decode_key_file_bytes`]).
     pub fn from_provider_and_key_file(
         provider: &str,
         key_file: Option<&Path>,
         key_name: Option<&str>,
+        encoding: Option<KeyEncoding>,
     ) -> Result<Self, Error> {
         match provider {
             "identity" => {
-                if key_file.is_some() || key_name.is_some() {
+                if key_file.is_some() || key_name.is_some() || encoding.is_some() {
                     return Err(Error::new(
                         ErrorKind::Refused,
-                        "--target-key-file and --target-key-name cannot be used with --target-provider identity",
+                        "--target-key-file, --target-key-name and --target-key-encoding cannot be used with --target-provider identity",
                     ));
                 }
                 Ok(Self::Identity)
@@ -167,7 +205,7 @@ impl K3sSecretTarget {
                     _ => &[16, 32],
                 };
                 let raw = read_regular_file(path, MAX_KEY_FILE_BYTES, true, "target key file")?;
-                let key = decode_key_file_bytes(&raw, provider, valid_lens)?;
+                let key = decode_key_file_bytes(&raw, provider, valid_lens, encoding)?;
                 match provider {
                     "aescbc" => Ok(Self::AesCbc {
                         key_name: name,
@@ -831,37 +869,69 @@ fn parse_first_key(
     Ok((name, raw))
 }
 
-/// Decodes a `--target-key-file` payload: accepts canonical base64 (as in K3s
-/// `encryption-config.json`), lowercase/uppercase hex, or exact raw key bytes.
+/// Decodes a `--target-key-file` payload (F-049, Astra rc1 #9): never guesses
+/// between encodings. With an explicit `encoding` the file is decoded exactly
+/// that way (hex / base64 text may end in whitespace such as one newline;
+/// raw bytes are taken verbatim). Without one, every interpretation yielding
+/// a valid key length (raw bytes, hex text, base64 text) is computed and the
+/// file is accepted only if exactly one exists: e.g. a 32-character hex file
+/// is both a 16-byte hex key and a 32-byte raw key (and a 24-byte base64
+/// one), so it is refused until `--target-key-encoding` says which.
 fn decode_key_file_bytes(
     raw: &[u8],
     provider: &str,
     valid_lens: &[usize],
+    encoding: Option<KeyEncoding>,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
-    if let Ok(text) = core::str::from_utf8(raw) {
-        let trimmed = text.trim();
-        let has_ws = trimmed.len() != raw.len();
-        if has_ws || !valid_lens.contains(&raw.len()) {
-            if let Some(decoded) = decode_base64_std(trimmed)
-                .ok()
-                .filter(|d| valid_lens.contains(&d.len()))
-            {
-                return Ok(Zeroizing::new(decoded));
-            }
-            if let Some(decoded) = decode_hex(trimmed).filter(|d| valid_lens.contains(&d.len())) {
-                return Ok(Zeroizing::new(decoded));
-            }
+    let text = core::str::from_utf8(raw).ok().map(str::trim_end);
+    let decode = |e: KeyEncoding| -> Option<Zeroizing<Vec<u8>>> {
+        let key = match e {
+            KeyEncoding::Raw => raw.to_vec(),
+            KeyEncoding::Hex => decode_hex(text?)?,
+            KeyEncoding::Base64 => decode_base64_std(text?).ok()?,
+        };
+        let key = Zeroizing::new(key);
+        valid_lens.contains(&key.len()).then_some(key)
+    };
+    if let Some(e) = encoding {
+        return decode(e).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Corrupt,
+                format!(
+                    "target `{provider}` key file is not a {} key of length {valid_lens:?} bytes",
+                    e.name()
+                ),
+            )
+        });
+    }
+    let mut found: Vec<(KeyEncoding, Zeroizing<Vec<u8>>)> =
+        [KeyEncoding::Raw, KeyEncoding::Hex, KeyEncoding::Base64]
+            .into_iter()
+            .filter_map(|e| decode(e).map(|k| (e, k)))
+            .collect();
+    if found.len() == 1
+        && let Some((_, key)) = found.pop()
+    {
+        return Ok(key);
+    }
+    match found.len() {
+        0 => Err(Error::new(
+            ErrorKind::Corrupt,
+            format!(
+                "target `{provider}` key file has invalid length or encoding (expected a raw, hex, or base64 key of length {valid_lens:?} bytes)"
+            ),
+        )),
+        _ => {
+            let names: Vec<&str> = found.iter().map(|(e, _)| e.name()).collect();
+            Err(Error::new(
+                ErrorKind::Refused,
+                format!(
+                    "target `{provider}` key file is ambiguous: it is a valid {} key; pass --target-key-encoding raw|hex|base64",
+                    names.join(" or ")
+                ),
+            ))
         }
     }
-    if valid_lens.contains(&raw.len()) {
-        return Ok(Zeroizing::new(raw.to_vec()));
-    }
-    Err(Error::new(
-        ErrorKind::Corrupt,
-        format!(
-            "target `{provider}` key file has invalid length or encoding (expected raw, base64, or hex key of length {valid_lens:?} bytes)"
-        ),
-    ))
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -1264,6 +1334,7 @@ mod tests {
             "secretbox",
             Some(&sb_key_file),
             Some("secretboxkey"),
+            None,
         )
         .unwrap();
         assert_eq!(target_sb_file.decrypt(key, &out_sb).unwrap(), plain);
@@ -1368,7 +1439,7 @@ mod tests {
 
         // Unsupported explicit `--target-provider` refused.
         assert_eq!(
-            K3sSecretTarget::from_provider_and_key_file("kms", None, None)
+            K3sSecretTarget::from_provider_and_key_file("kms", None, None, None)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Unsupported
@@ -1443,7 +1514,7 @@ mod tests {
         fs::write(&bad_key, b"0123456789abcdef").unwrap(); // 16 bytes
         fs::set_permissions(&bad_key, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
-            K3sSecretTarget::from_provider_and_key_file("secretbox", Some(&bad_key), None)
+            K3sSecretTarget::from_provider_and_key_file("secretbox", Some(&bad_key), None, None)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corrupt
@@ -1673,5 +1744,50 @@ mod tests {
             kind(serde_json::json!([{ "resources": [], "providers": id }])),
             ErrorKind::Corrupt
         );
+    }
+
+    /// F-049 (Astra rc1 #9): a 32-character hex key file is a 16-byte hex
+    /// key, a 32-byte raw key and (for AES-CBC) a 24-byte base64 key, so it
+    /// is refused without `--target-key-encoding`; with `hex` it is the
+    /// intended 16-byte key with and without a final newline.
+    #[test]
+    fn ambiguous_key_files_need_an_explicit_encoding() {
+        let hex = "00112233445566778899aabbccddeeff";
+        let want = hex_to_bytes(hex);
+        let cbc: &[usize] = &[16, 24, 32];
+        let gcm: &[usize] = &[16, 32];
+        for body in [hex.to_owned(), format!("{hex}\n")] {
+            let raw = body.as_bytes();
+            assert_eq!(
+                decode_key_file_bytes(raw, "aescbc", cbc, None)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Refused,
+                "{body:?}"
+            );
+            for lens in [cbc, gcm] {
+                let k = decode_key_file_bytes(raw, "aescbc", lens, Some(KeyEncoding::Hex)).unwrap();
+                assert_eq!(&k[..], &want[..]);
+            }
+        }
+        // Newline-free: also refused for AES-GCM (raw 32 vs hex 16).
+        let err = decode_key_file_bytes(hex.as_bytes(), "aesgcm", gcm, None).unwrap_err();
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+        // Explicit raw takes the bytes verbatim; a newline makes it invalid.
+        let raw32 = decode_key_file_bytes(hex.as_bytes(), "aesgcm", gcm, Some(KeyEncoding::Raw));
+        assert_eq!(&raw32.unwrap()[..], hex.as_bytes());
+        let nl = format!("{hex}\n");
+        assert_eq!(
+            decode_key_file_bytes(nl.as_bytes(), "aesgcm", gcm, Some(KeyEncoding::Raw))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+        // Unambiguous encodings still decode without the flag.
+        let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\n";
+        let k = decode_key_file_bytes(b64_32.as_bytes(), "secretbox", &[32], None).unwrap();
+        assert_eq!(&k[..], b"0123456789abcdef0123456789abcdef");
+        assert_eq!(KeyEncoding::parse("hex").unwrap(), KeyEncoding::Hex);
+        assert!(KeyEncoding::parse("auto").is_err());
     }
 }
