@@ -3270,7 +3270,7 @@
   - 3-node PSS <= 96 MiB hard ceiling (target 58-70 MiB)
   - BPF maps <= 2 MiB/node
   - idle wakeups < 6/s, sched_yield == 0
-  - 'binary size <= 48 MiB full server / <= 18 MiB rustkube agent (user decision 2026-12-07: relaxed from 14-16/8 MiB; growth guard, cheap size wins only)'
+  - 'binary size <= 48 MiB full server / agent <= 25 MiB (user decision 2026-12-08)'
   - same artifact hash used for conformance and chaos runs
   effort: L
   dogfood: homelab-cluster

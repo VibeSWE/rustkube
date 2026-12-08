@@ -8,7 +8,7 @@ every gate passes:
   1. inventory  -- every shipped release binary (rustkube, rustkube-server-single,
                    rustkube-rt, rustkube-launch, rustkube-anchor) is present, a
                    regular non-symlink executable ELF, stripped, and within the
-                   `scripts/ci-tier1.sh` size budget (16 MiB full / 8 MiB agent).
+                   `scripts/ci-tier1.sh` size budget (48 MiB full server / 25 MiB agent; user decision 2026-12-08).
   2. manifest   -- a deterministic sha256sum(1)-compatible `SHA256SUMS` is
                    computed (optionally written) and, when present or required,
                    verified; its own SHA-256 is the `artifact_digest` that must be
@@ -72,10 +72,10 @@ SCHEMA = "rustkube.release-artifact-qualify/v1"
 GRAPH_NODE = "test-release-artifact-qualify"
 
 MIB = 1024 * 1024
-# Mirrors scripts/ci-tier1.sh `full_limit` / `agent_limit` (ADR-016 / ADR-020);
-# test_unit.py fails if the two drift apart.
-CI_TIER1_FULL_LIMIT_BYTES = 16 * MIB
-CI_TIER1_AGENT_LIMIT_BYTES = 8 * MIB
+# Mirrors scripts/ci-tier1.sh `full_limit` / `agent_limit` (user decision 2026-12-08:
+# full server <= 48 MiB, agent <= 25 MiB); test_unit.py fails if the two drift apart.
+CI_TIER1_FULL_LIMIT_BYTES = 48 * MIB
+CI_TIER1_AGENT_LIMIT_BYTES = 25 * MIB
 
 # Pinned upstream version served by rk-apiserver (`KUBE_VERSION` in
 # crates/rk-apiserver/src/discovery.rs); test_unit.py guards drift.
@@ -97,7 +97,7 @@ class BinarySpec:
 _SEMVER = r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?(?:\+[0-9A-Za-z.]+)?)"
 
 REQUIRED_BINARIES: tuple[BinarySpec, ...] = (
-    BinarySpec("rustkube", CI_TIER1_FULL_LIMIT_BYTES, "full", rf"^rustkube {_SEMVER}$"),
+    BinarySpec("rustkube", CI_TIER1_AGENT_LIMIT_BYTES, "agent", rf"^rustkube {_SEMVER}$"),
     BinarySpec(
         "rustkube-server-single",
         CI_TIER1_FULL_LIMIT_BYTES,

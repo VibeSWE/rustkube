@@ -335,10 +335,9 @@ class RepoContractTests(unittest.TestCase):
 
     def test_budget_tiers(self) -> None:
         tiers = {s.name: s.budget_bytes for s in qa.REQUIRED_BINARIES}
-        self.assertEqual(tiers["rustkube"], 16 * qa.MIB)
-        self.assertEqual(tiers["rustkube-server-single"], 16 * qa.MIB)
-        for n in ("rustkube-rt", "rustkube-launch", "rustkube-anchor"):
-            self.assertEqual(tiers[n], 8 * qa.MIB)
+        self.assertEqual(tiers["rustkube-server-single"], 48 * qa.MIB)
+        for n in ("rustkube", "rustkube-rt", "rustkube-launch", "rustkube-anchor"):
+            self.assertEqual(tiers[n], 25 * qa.MIB)
 
     def test_required_binaries_are_shipped_cargo_bins(self) -> None:
         declared: set[str] = set()
