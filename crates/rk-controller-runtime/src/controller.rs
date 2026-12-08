@@ -677,14 +677,17 @@ where
                         return false;
                     }
                     {
-                        let coords = seed_coords(obj.as_ref());
                         let keys = {
                             let state = tracker.lock().unwrap_or_else(PoisonError::into_inner);
                             let snap_rv = &obj.metadata().resource_version;
-                            if state
-                                .live_keys
-                                .get(&coords)
-                                .is_some_and(|l| l.supersedes(snap_rv))
+                            // Owned `SeedCoords` (two `String` clones) are only
+                            // built when a live event actually raced this seed
+                            // run; a lookup in an empty map is always a miss.
+                            if !state.live_keys.is_empty()
+                                && state
+                                    .live_keys
+                                    .get(&seed_coords(obj.as_ref()))
+                                    .is_some_and(|l| l.supersedes(snap_rv))
                             {
                                 KeyBatch::Empty
                             } else {
