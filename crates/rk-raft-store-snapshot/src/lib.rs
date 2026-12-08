@@ -158,9 +158,10 @@ pub use crate::manifest::{
     ClusterManifest, MANIFEST_FILE, MAX_VOTERS, Voter, parse_initial_cluster, validate_voters,
 };
 pub use crate::restore::{
-    DEFAULT_CLUSTER_TOKEN, DEFAULT_MAX_CHECKPOINT_BYTES, LoadedSnapshot, RESTORE_INDEX,
-    RESTORE_TERM, RestoreOptions, RestoreReport, RestoreTarget, RestoredVoter, derive_cluster_id,
-    load_verified, restore, restore_all_voters,
+    DEFAULT_CLUSTER_TOKEN, DEFAULT_MAX_CHECKPOINT_BYTES, HaSeedOptions, HaSeedRecord, HaSeedReport,
+    HaSeedTarget, LoadedSnapshot, RESTORE_INDEX, RESTORE_TERM, RestoreOptions, RestoreReport,
+    RestoreTarget, RestoredVoter, SEED_CONSUMED_FILE, SEED_FILE, derive_cluster_id, load_verified,
+    restore, restore_all_voters, seed_ha,
 };
 pub use crate::save::{
     CHECKPOINT_DIR_NAME, CHECKPOINT_SUBDIR, CaptureMeta, DataDirOptions, HA_SUBDIR,
