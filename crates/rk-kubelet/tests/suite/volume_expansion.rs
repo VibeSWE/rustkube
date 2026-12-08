@@ -113,7 +113,7 @@ impl Fixture {
     }
 
     /// A bound claim (`status.capacity = pvc_cap`, `FileSystemResizePending`
-    /// + an unrelated condition) and its CSI PV (`spec.capacity = pv_cap`):
+    /// and an unrelated condition) and its CSI PV (`spec.capacity = pv_cap`):
     /// what `csi-resizer` leaves after `ControllerExpandVolume` with
     /// `node_expansion_required`.
     fn with(
@@ -225,7 +225,10 @@ impl Fixture {
     }
 
     fn assert_skipped(&self, report: &Report, calls: &[i64]) {
-        assert!(matches!(report, Ok(ExpansionReport::Skipped(_))), "{report:?}");
+        assert!(
+            matches!(report, Ok(ExpansionReport::Skipped(_))),
+            "{report:?}"
+        );
         assert!(calls.is_empty());
         assert_eq!(self.status_writes(), 0);
     }
@@ -269,7 +272,10 @@ async fn already_expanded_claims_cost_no_rpc_and_no_write() {
         let mut f = Fixture::new(pvc_cap, pv_cap, |p| p.status.conditions.clear());
         let (report, calls) = f.run(expanded).await;
         assert_eq!(report.expect("noop"), ExpansionReport::UpToDate);
-        assert!(calls.is_empty(), "{pvc_cap} >= {pv_cap}: no NodeExpandVolume");
+        assert!(
+            calls.is_empty(),
+            "{pvc_cap} >= {pv_cap}: no NodeExpandVolume"
+        );
         assert_eq!(f.status_writes(), 0);
     }
     // Missing claim capacity: nothing to compare, nothing done.
@@ -425,11 +431,18 @@ async fn driver_without_expand_capability_leaves_the_claim_alone() {
 async fn recovery_claim_on_a_driver_without_expand_capability_records_node_resize_error() {
     let mut f = Fixture::new("1Gi", "2Gi", recovery("2Gi", NODE_RESIZE_IN_PROGRESS));
     let (report, calls) = f.run(|_| Ok(CsiExpandOutcome::NotSupported)).await;
-    assert!(report.is_err(), "pending node expansion cannot finish: {report:?}");
+    assert!(
+        report.is_err(),
+        "pending node expansion cannot finish: {report:?}"
+    );
     assert_eq!(calls.len(), 1);
     let after = f.pvc();
     assert_eq!(capacity(&after), Some("1Gi"));
-    assert!(types(&after).contains(&"NodeResizeError"), "{:?}", types(&after));
+    assert!(
+        types(&after).contains(&"NodeResizeError"),
+        "{:?}",
+        types(&after)
+    );
     assert_eq!(resize_status(&after), Some(NODE_RESIZE_IN_PROGRESS));
     assert!(f.memo.final_error);
 }
@@ -837,12 +850,15 @@ fn claim_volumes_lists_used_csi_claims_with_claim_read_only() {
     };
     sources
         .claims
-        .insert("ca".to_owned(), ClaimSource::Csi(csi.clone()));
+        .insert("ca".to_owned(), ClaimSource::Csi(Box::new(csi.clone())));
     sources
         .claims
         .insert("cb".to_owned(), ClaimSource::Pending("unbound".to_owned()));
     let got = claim_volumes(&pod, &sources);
-    let names: Vec<(&str, bool)> = got.iter().map(|c| (c.volume.as_str(), c.read_only)).collect();
+    let names: Vec<(&str, bool)> = got
+        .iter()
+        .map(|c| (c.volume.as_str(), c.read_only))
+        .collect();
     assert_eq!(
         names,
         vec![("a", true), ("dev", false)],
@@ -989,7 +1005,10 @@ async fn recreated_claim_or_pv_behind_the_publication_is_skipped() {
     f.vol.csi.pvc_uid.clear();
     f.vol.csi.pv_uid.clear();
     let (report, calls) = f.run(expanded).await;
-    assert!(matches!(report, Ok(ExpansionReport::Expanded { .. })), "{report:?}");
+    assert!(
+        matches!(report, Ok(ExpansionReport::Expanded { .. })),
+        "{report:?}"
+    );
     assert_eq!(calls, vec![2 * GI]);
 }
 
@@ -1074,7 +1093,10 @@ fn expansion_memo_is_keyed_by_publication() {
         },
     };
     let key = vol("pv-a", "pvc-a").expansion_key();
-    assert_eq!(key, ("swfs".to_owned(), "pv-a".to_owned(), "pvc-a".to_owned()));
+    assert_eq!(
+        key,
+        ("swfs".to_owned(), "pv-a".to_owned(), "pvc-a".to_owned())
+    );
     assert_ne!(key, vol("pv-a", "pvc-b").expansion_key(), "recreated claim");
     assert_ne!(key, vol("pv-b", "pvc-a").expansion_key(), "recreated PV");
 }

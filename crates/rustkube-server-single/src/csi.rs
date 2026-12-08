@@ -1294,7 +1294,11 @@ mod tests {
             req.volume_path, publish.target_path,
             "volume_path is the pod publish target (upstream DeviceMountPath)"
         );
-        assert!(req.volume_path.ends_with("/pv-grow/mount"), "{}", req.volume_path);
+        assert!(
+            req.volume_path.ends_with("/pv-grow/mount"),
+            "{}",
+            req.volume_path
+        );
         assert_eq!(
             req.staging_target_path, stage.staging_target_path,
             "staging_target_path is set for a STAGE_UNSTAGE_VOLUME driver"
@@ -1359,10 +1363,8 @@ mod tests {
             expand_outcome(Ok(NodeExpansion::NotSupported)).expect("unsupported"),
             CsiExpandOutcome::NotSupported
         );
-        let not_published = rk_volume_manager::Error::new(
-            rk_volume_manager::ErrorKind::NotPublished,
-            "not yet",
-        );
+        let not_published =
+            rk_volume_manager::Error::new(rk_volume_manager::ErrorKind::NotPublished, "not yet");
         assert!(expand_outcome(Err(not_published)).is_err());
         for code in [
             Code::Cancelled,
@@ -1378,7 +1380,10 @@ mod tests {
             assert!(expand_outcome(Err(e)).is_err(), "{code:?} is retryable");
         }
         for (code, class) in [
-            (Code::FailedPrecondition, FinalExpandError::FailedPrecondition),
+            (
+                Code::FailedPrecondition,
+                FinalExpandError::FailedPrecondition,
+            ),
             (Code::InvalidArgument, FinalExpandError::Infeasible),
             (Code::OutOfRange, FinalExpandError::Infeasible),
             (Code::NotFound, FinalExpandError::Infeasible),

@@ -462,11 +462,7 @@ impl ClaimVolume {
     #[must_use]
     pub fn expansion_key(&self) -> ExpansionKey {
         let csi = &self.csi;
-        (
-            self.volume.clone(),
-            csi.pv_uid.clone(),
-            csi.pvc_uid.clone(),
-        )
+        (self.volume.clone(), csi.pv_uid.clone(), csi.pvc_uid.clone())
     }
 }
 
@@ -484,7 +480,11 @@ fn add_used<'a>(
 fn used_volume_names(pod: &v1::Pod) -> BTreeSet<&str> {
     let spec = &pod.spec;
     let mut names = BTreeSet::new();
-    for c in spec.init_containers.iter().chain(spec.containers.iter().flatten()) {
+    for c in spec
+        .init_containers
+        .iter()
+        .chain(spec.containers.iter().flatten())
+    {
         add_used(&mut names, &c.volume_mounts, &c.volume_devices);
     }
     for e in &spec.ephemeral_containers {
@@ -513,7 +513,7 @@ pub fn claim_volumes(pod: &v1::Pod, sources: &VolumeSources) -> Vec<ClaimVolume>
                 volume: v.name.clone(),
                 claim: c.claim_name.clone(),
                 read_only: c.read_only,
-                csi: csi.clone(),
+                csi: (**csi).clone(),
             })
         })
         .collect()
@@ -752,7 +752,10 @@ impl<C: RkClient> Job<'_, C> {
             let bytes = v.unwrap_or_default();
             match String::from_utf8(bytes) {
                 Ok(s) => Ok((k, s)),
-                Err(_) => Err(err(ErrorKind::Volume, format!("{what}: {k:?} is not UTF-8"))),
+                Err(_) => Err(err(
+                    ErrorKind::Volume,
+                    format!("{what}: {k:?} is not UTF-8"),
+                )),
             }
         };
         let data = secret.0.data.unwrap_or_default();

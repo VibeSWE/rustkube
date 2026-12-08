@@ -124,7 +124,7 @@ pub struct CsiVolume {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClaimSource {
     /// Bound to a CSI PV.
-    Csi(CsiVolume),
+    Csi(Box<CsiVolume>),
     /// Missing or not bound yet (the pod waits; retried).
     Pending(String),
     /// Bound to a PV type this kubelet cannot publish.
@@ -647,7 +647,7 @@ async fn resolve_claim<C: RkClient>(
     }
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
     let mut csi = match claim_source(&pv_name, &pv) {
-        ClaimSource::Csi(c) => c,
+        ClaimSource::Csi(c) => *c,
         other => return Ok(other),
     };
     csi.pvc_uid.clone_from(&pvc.metadata.uid);
@@ -657,7 +657,7 @@ async fn resolve_claim<C: RkClient>(
         // `pkg/volume/local`) and must never wait on a CSI `VolumeAttachment`,
         // even if the cluster-wide `local.csi.rustkube.io` `CSIDriver` object
         // is deleted while the node plugin stays registered.
-        return Ok(ClaimSource::Csi(csi));
+        return Ok(ClaimSource::Csi(Box::new(csi)));
     }
     resolve_csi_attachment(client, ctx, csi, node_name).await
 }
@@ -686,7 +686,7 @@ async fn resolve_csi_attachment<C: RkClient>(
         Err(e) => return Err(Error::api("get csidriver", e)),
     };
     if !rk_volume_binding::attach_required(driver.as_ref()) {
-        return Ok(ClaimSource::Csi(csi));
+        return Ok(ClaimSource::Csi(Box::new(csi)));
     }
     if node_name.is_empty() {
         return Ok(ClaimSource::Pending(format!(
@@ -728,7 +728,7 @@ async fn resolve_csi_attachment<C: RkClient>(
     if let Some(meta) = va.0.status.attachment_metadata {
         csi.publish_context = meta;
     }
-    Ok(ClaimSource::Csi(csi))
+    Ok(ClaimSource::Csi(Box::new(csi)))
 }
 
 /// Why the PVC `ns/claim` cannot be used yet (`None`: it is `Bound` to a
@@ -892,7 +892,7 @@ fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<Csi
 #[must_use]
 pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
     if let Some(csi) = &pv.spec.persistent_volume_source.csi {
-        return ClaimSource::Csi(CsiVolume {
+        return ClaimSource::Csi(Box::new(CsiVolume {
             pv_name: pv_name.to_owned(),
             driver: csi.driver.clone(),
             volume_handle: csi.volume_handle.clone(),
@@ -905,10 +905,10 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
             block: pv.spec.volume_mode.as_deref() == Some("Block"),
             pvc_uid: String::new(),
             pv_uid: pv.metadata.uid.clone(),
-        });
+        }));
     }
     if let Some(adopted) = local_path_csi_volume(pv_name, pv) {
-        return ClaimSource::Csi(adopted);
+        return ClaimSource::Csi(Box::new(adopted));
     }
     ClaimSource::Unsupported(format!(
         "persistentvolume {pv_name} is not a CSI or local-path volume"
@@ -1916,7 +1916,7 @@ pub fn plan_volumes(
                 Some(ClaimSource::Csi(v)) => {
                     let mut v = v.clone();
                     v.read_only |= c.read_only;
-                    VolumeKind::Csi(Box::new(v))
+                    VolumeKind::Csi(v)
                 }
                 Some(ClaimSource::Unsupported(why)) => {
                     return Err(err(
