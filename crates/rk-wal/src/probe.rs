@@ -108,7 +108,8 @@ impl ProbeFile {
         let mut nonce = [0u8; 8];
         // Best effort: pid + counter are unique per host; the random part guards pid reuse
         // across containers sharing the volume.
-        let _ignored = rustix::rand::getrandom(&mut nonce[..], rustix::rand::GetRandomFlags::empty());
+        let _ignored =
+            rustix::rand::getrandom(&mut nonce[..], rustix::rand::GetRandomFlags::empty());
         let name = CString::new(format!(
             "{PROBE_FILE_PREFIX}{}-{:016x}-{}",
             std::process::id(),

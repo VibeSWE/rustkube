@@ -1431,7 +1431,10 @@ mod tests {
         let stale = lint_mirror_drift(&ws, &exact, &["clippy.todo"]);
         assert_eq!(stale.len(), 1);
         assert!(stale[0].contains("stale `LINT_MIRROR_EXEMPT` entry"));
-        assert_eq!(lint_mirror_exemptions("rk-runtime-spike"), ["clippy.disallowed_methods"]);
+        assert_eq!(
+            lint_mirror_exemptions("rk-runtime-spike"),
+            ["clippy.disallowed_methods"]
+        );
         assert!(lint_mirror_exemptions("rk-wal").is_empty());
     }
 
