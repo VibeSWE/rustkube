@@ -6436,6 +6436,7 @@ mod tests {
                 supported_runtime_handlers: std::collections::BTreeSet::new(),
                 resource_update: false,
                 volume_root: None,
+                csi_publish_root: None,
             });
             assert!(!rt.supports_resource_update());
             let negotiated = rt.probe_capabilities();
