@@ -359,6 +359,11 @@ pub struct VolumeBinder {
     /// scan over every `CSINode`. `CSINode`s are immutable `Arc`s, so the
     /// count can only change through `set_csi_node`.
     local_csi_nodes: usize,
+    /// node -> names of the `attachments` on it (kept in step with
+    /// `attachments` by [`Self::set_attachment`]), so charging one node in
+    /// Filter visits only its own attachments instead of every attachment
+    /// in the cluster.
+    node_attachments: HashMap<String, BTreeSet<String>>,
 }
 
 impl VolumeBinder {
@@ -422,8 +427,10 @@ impl VolumeBinder {
     /// Informer add / update / delete (`None`) of a `VolumeAttachment`: a
     /// live attachment occupies a CSI slot on its node (even with no pod).
     pub fn set_attachment(&mut self, name: &str, va: Option<&VolumeAttachment>) {
+        if let Some(old) = self.attachments.remove(name) {
+            self.unindex_attachment(&old.node, name);
+        }
         let Some(va) = va else {
-            self.attachments.remove(name);
             return;
         };
         let src = &va.spec.source;
@@ -432,6 +439,10 @@ impl VolumeBinder {
             .as_deref()
             .and_then(|s| s.persistent_volume_source.csi.as_deref())
             .map(|c| c.volume_handle.clone());
+        self.node_attachments
+            .entry(va.spec.node_name.clone())
+            .or_default()
+            .insert(name.to_owned());
         self.attachments.insert(
             name.to_owned(),
             VaRef {
@@ -441,6 +452,17 @@ impl VolumeBinder {
                 inline_handle,
             },
         );
+    }
+
+    /// Drops `name` from `node`'s attachment index (and the node entry once
+    /// it is empty).
+    fn unindex_attachment(&mut self, node: &str, name: &str) {
+        if let Some(names) = self.node_attachments.get_mut(node) {
+            names.remove(name);
+            if names.is_empty() {
+                self.node_attachments.remove(node);
+            }
+        }
     }
 
     /// Latest (possibly assumed) PV.
@@ -1029,9 +1051,9 @@ impl VolumeBinder {
         removed_uids: &[&str],
     ) -> BTreeSet<LimitSlot> {
         let mut out = BTreeSet::new();
-        for (name, va) in &self.attachments {
+        for name in self.node_attachments.get(node).into_iter().flatten() {
             probe::attachment_visited();
-            if va.node == node {
+            if let Some(va) = self.attachments.get(name).filter(|va| va.node == node) {
                 out.insert(self.attachment_volume(name, va));
             }
         }
@@ -1635,12 +1657,12 @@ impl ProvisionLatch {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
     use rk_api_core::{
-        CSIVolumeSource, HostPathVolumeSource, PersistentVolume, PersistentVolumeClaim,
-        PersistentVolumeClaimVolumeSource, Pod, Volume,
+        CSIPersistentVolumeSource, CSIVolumeSource, HostPathVolumeSource, PersistentVolume,
+        PersistentVolumeClaim, PersistentVolumeClaimVolumeSource, Pod, Volume,
     };
     use rk_api_meta::{ObjectMeta, Quantity};
     use rk_api_storage::{
@@ -1648,7 +1670,8 @@ mod tests {
         VolumeAttachmentSource, VolumeAttachmentSpec, VolumeNodeResources,
     };
 
-    use super::{NodeView, VolumeBinder, probe};
+    use super::{LimitSlot, NodeView, VolumeBinder, probe};
+    use crate::attach::volume_attachment_name;
     use crate::consts::LOCAL_CSI_DRIVER;
 
     const NODES: usize = 32;
@@ -1844,6 +1867,81 @@ mod tests {
             );
         }
         assert_eq!(seen, [true, true], "both answers exercised");
+    }
+
+    fn attachment_on(name: &str, node: &str, pv: &str) -> VolumeAttachment {
+        VolumeAttachment {
+            metadata: meta(name),
+            spec: VolumeAttachmentSpec {
+                attacher: DRIVER.to_owned(),
+                source: VolumeAttachmentSource {
+                    persistent_volume_name: Some(pv.to_owned()),
+                    inline_volume_spec: None,
+                },
+                node_name: node.to_owned(),
+            },
+            ..VolumeAttachment::default()
+        }
+    }
+
+    /// The pre-index full scan over every attachment, kept as the reference.
+    fn reference_attachment_slots(b: &VolumeBinder, node: &str) -> BTreeSet<LimitSlot> {
+        b.attachments
+            .iter()
+            .filter(|(_, va)| va.node == node)
+            .map(|(name, va)| b.attachment_volume(name, va))
+            .collect()
+    }
+
+    /// The per-node attachment index charges exactly what the full scan
+    /// did across adds, same-node updates, node moves, PV retargets
+    /// (resolved and unresolved handles), deletes of present and absent
+    /// attachments; and it never keeps stale or empty entries.
+    #[test]
+    fn node_attachment_index_matches_reference_scan() {
+        let mut b = VolumeBinder::new();
+        let mut pv = PersistentVolume {
+            metadata: meta("pv-1"),
+            ..PersistentVolume::default()
+        };
+        pv.spec.persistent_volume_source.csi = Some(Box::new(CSIPersistentVolumeSource {
+            driver: DRIVER.to_owned(),
+            volume_handle: "h-1".to_owned(),
+            ..CSIPersistentVolumeSource::default()
+        }));
+        b.upsert_pv(Arc::new(pv));
+        let resolved_name = volume_attachment_name("h-1", DRIVER, "n1");
+        let resolved = resolved_name.as_str();
+        let steps: Vec<(&str, Option<VolumeAttachment>)> = vec![
+            ("va-a", Some(attachment_on("va-a", "n1", "gone"))),
+            ("va-b", Some(attachment_on("va-b", "n1", "pv-1"))),
+            ("va-c", Some(attachment_on("va-c", "n2", "gone"))),
+            ("va-a", Some(attachment_on("va-a", "n1", "pv-1"))),
+            ("va-b", Some(attachment_on("va-b", "n2", "pv-1"))),
+            (resolved, Some(attachment_on(resolved, "n1", "pv-1"))),
+            ("va-c", None),
+            ("va-c", None),
+            ("missing", None),
+            ("va-a", Some(attachment_on("va-a", "n3", "gone"))),
+            (resolved, Some(attachment_on(resolved, "n2", "pv-1"))),
+            ("va-b", None),
+            (resolved, None),
+        ];
+        let nodes = ["n1", "n2", "n3", "n4"];
+        for (i, (name, va)) in steps.into_iter().enumerate() {
+            b.set_attachment(name, va.as_ref());
+            for node in nodes {
+                assert_eq!(
+                    b.node_volumes(node, "", &[]),
+                    reference_attachment_slots(&b, node),
+                    "step {i} ({name}) on {node}"
+                );
+            }
+            let indexed: usize = b.node_attachments.values().map(BTreeSet::len).sum();
+            assert_eq!(indexed, b.attachments.len(), "step {i}: index size");
+            assert!(b.node_attachments.values().all(|s| !s.is_empty()));
+        }
+        assert_eq!((b.attachments.len(), b.node_attachments.len()), (1, 1));
     }
 
     /// Probe: one pod's Filter work over every node (`find_pod_volumes` +
