@@ -266,10 +266,17 @@ struct PinTable {
     pins: VecDeque<Pin>,
     /// Last issued lease generation.
     next_generation: u64,
+    /// Test-only: leases whose expiry `expire` compared.
+    #[cfg(test)]
+    expire_examined: usize,
 }
 
 impl PinTable {
     fn expire(&mut self, now: u64) {
+        #[cfg(test)]
+        {
+            self.expire_examined += self.pins.len();
+        }
         self.pins.retain(|p| p.expires_ns > now);
     }
 

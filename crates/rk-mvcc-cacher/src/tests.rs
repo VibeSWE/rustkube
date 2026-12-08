@@ -3043,3 +3043,43 @@ fn cached_overlay_pagination_matches_brute_force_under_interleaved_writes() {
     assert!(!cached());
     assert_eq!(s.stats().pins, 0);
 }
+
+/// Measurement probe (crate-perf round 2, `PinTable::expire`): lease expiries
+/// compared by `expire` while 1024 continuations (16 rounds over 64 live leases,
+/// none due) are served. A full scan per lease/renew costs `2 x 64` per page.
+#[test]
+fn probe_pin_table_expire_examined() {
+    let (s, clock) = manual_store(MvccConfig {
+        pin_capacity: 64,
+        pin_ttl_ns: 1_000_000,
+        ..MvccConfig::default()
+    });
+    for i in 0..4 {
+        put(&s, &format!("/k/{i}"), "v");
+    }
+    let mut revs = Vec::new();
+    for _ in 0..64 {
+        revs.push(s.list_page_counted(b"/k/", None, 1, None).unwrap().page.rev);
+        put(&s, "/other", "bump");
+    }
+    assert_eq!(s.stats().pins, 64);
+    let examined = || lock(&s.core.pins).expire_examined;
+    let base = examined();
+    for round in 0..16u64 {
+        clock.0.store(round, Ordering::SeqCst);
+        for &rev in &revs {
+            let p = s
+                .list_page_counted(b"/k/", Some(b"/k/0"), 1, Some(rev))
+                .unwrap();
+            assert_eq!(keys(&p.page.entries), ["/k/1"]);
+            assert_eq!(p.remaining_item_count, 2);
+        }
+    }
+    let n = examined() - base;
+    assert_eq!(s.stats().pins, 64, "no lease expired or was evicted");
+    const PIN_EXPIRE_EXAMINED_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= PIN_EXPIRE_EXAMINED_BUDGET,
+        "PIN_EXPIRE_EXAMINED measured {n}"
+    );
+}
