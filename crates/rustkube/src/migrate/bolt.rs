@@ -388,6 +388,55 @@ pub fn read_etcd(data: &[u8]) -> Result<Source, Error> {
     })
 }
 
+/// The `lease` bucket of an etcd v3 snapshot as `ID -> TTL` (`leasepb.Lease`,
+/// keyed by the 8-byte big-endian ID; etcd `server/lease/lessor.go`). An
+/// absent bucket is empty; a malformed entry, a key that is not its lease's
+/// ID, or a non-positive ID or TTL is corrupt.
+pub fn read_etcd_leases(data: &[u8]) -> Result<BTreeMap<i64, i64>, Error> {
+    let meta = pick_meta(data)?;
+    let mut db = Db {
+        data,
+        page_size: meta.page_size,
+        visited: BTreeSet::new(),
+    };
+    let mut out = BTreeMap::new();
+    let Some((root, inline)) = db.bucket(meta.root, None, b"lease")? else {
+        return Ok(out);
+    };
+    db.walk_root(root, inline, &mut |e| {
+        let (id, ttl) = decode_lease(e.value)
+            .ok_or_else(|| corrupt("undecodable Lease in the `lease` bucket"))?;
+        if e.key != id.to_be_bytes() || id <= 0 || ttl <= 0 {
+            return Err(corrupt(format!("invalid lease {id} (TTL {ttl})")));
+        }
+        out.insert(id, ttl);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Decodes `leasepb.Lease` `(ID, TTL)`.
+fn decode_lease(d: &[u8]) -> Option<(i64, i64)> {
+    let (mut id, mut ttl) = (0i64, 0i64);
+    let mut i = 0;
+    while i < d.len() {
+        let tag = varint(d, &mut i)?;
+        match (tag >> 3, tag & 7) {
+            (1, 0) => id = i64::from_ne_bytes(varint(d, &mut i)?.to_ne_bytes()),
+            (2, 0) => ttl = i64::from_ne_bytes(varint(d, &mut i)?.to_ne_bytes()),
+            (_, 0) => {
+                varint(d, &mut i)?;
+            }
+            (_, 2) => {
+                let n = usize::try_from(varint(d, &mut i)?).ok()?;
+                i = i.checked_add(n)?;
+            }
+            _ => return None,
+        }
+    }
+    (i == d.len()).then_some((id, ttl))
+}
+
 /// `(head, compaction floor)` exactly as etcd recovers them (`kvstore.go`
 /// `restore`): `currentRev` is raised to `finishedCompactRev` and then to
 /// `scheduledCompactRev` (whose compaction is resumed), so the head never moves

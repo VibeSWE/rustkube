@@ -7,6 +7,8 @@
 //! * F-044: a user-created `APIService` (remote backend + `caBundle`) keeps
 //!   its UID, backend and CA; only automanaged local registrations are
 //!   skipped.
+//! * F-047: a live default-TTL Event is exported bound to an etcd lease of
+//!   its TTL instead of aborting the whole export.
 
 use std::path::{Path, PathBuf};
 
@@ -203,5 +205,72 @@ fn shipped_server_user_api_service_survives_strict_export() {
             "automanaged local APIService `{}` exported",
             a.metadata.name
         );
+    }
+}
+
+/// F-047 (Astra rc1 #7): a default-TTL core Event written through the
+/// shipped server no longer aborts the export; it is exported bound to an
+/// etcd lease carrying its TTL (K3s etcd semantics), next to an unrelated
+/// durable marker.
+#[test]
+fn shipped_server_live_event_exports_with_its_ttl_lease() {
+    let root = test_dir("export-live-event");
+    let marker = serde_json::json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": { "name": "f047-marker", "namespace": "default" },
+        "data": { "marker": "F047-DURABLE" }
+    });
+    let event = serde_json::json!({
+        "apiVersion": "v1", "kind": "Event",
+        "metadata": { "name": "f047-event", "namespace": "default" },
+        "involvedObject": { "kind": "ConfigMap", "namespace": "default", "name": "f047-marker" },
+        "reason": "F047", "message": "default-TTL Event", "type": "Normal"
+    });
+    let (data_dir, ()) = with_server(&root, async |admin: &RemoteClient| {
+        let v1 = |r: &str| GroupVersionResource::new("", "v1", r);
+        create_json(admin, v1("configmaps"), &marker).await;
+        create_json(admin, v1("events"), &event).await;
+    });
+    let rksnap = save(&root, &data_dir);
+
+    let out = root.join("k3s.db");
+    let exp = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&out),
+        "--target-provider",
+        "identity",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(
+        exp.code, 0,
+        "export stdout={} stderr={}",
+        exp.stdout, exp.stderr
+    );
+    let j: Value = serde_json::from_str(&exp.stdout).unwrap();
+    assert!(j["leased_events"].as_u64().unwrap() >= 1, "{j}");
+    let ver = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
+    assert_eq!(ver.code, 0, "verify stdout={}", ver.stdout);
+
+    let bytes = std::fs::read(&out).unwrap();
+    let etcd = bolt::read_etcd(&bytes).unwrap();
+    let leases = bolt::read_etcd_leases(&bytes).unwrap();
+    let find = |k: &str| etcd.kvs.iter().find(|kv| kv.key == k.as_bytes());
+    let cm = find("/registry/configmaps/default/f047-marker").expect("marker exported");
+    assert_eq!(cm.lease, 0);
+    assert!(
+        cm.value
+            .windows(b"F047-DURABLE".len())
+            .any(|w| w == b"F047-DURABLE")
+    );
+    let ev = find("/registry/events/default/f047-event").expect("live Event exported");
+    assert_ne!(ev.lease, 0, "the Event is lease-bound");
+    assert_eq!(leases.get(&ev.lease), Some(&3600), "default event TTL");
+    // Only Events are lease-bound.
+    for kv in etcd.kvs.iter().filter(|kv| kv.lease != 0) {
+        assert!(kv.key.starts_with(b"/registry/events/"));
     }
 }

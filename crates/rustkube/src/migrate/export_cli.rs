@@ -256,6 +256,7 @@ fn print_export_ok(
             .num("custom_resources", r.custom_resources)
             .num("k3s_bootstrap_keys", r.k3s_bootstrap_keys)
             .num("secrets_decrypted", r.secrets_decrypted)
+            .num("leased_events", r.leased_events)
             .str("secrets_encryption_mode", &m.secrets_encryption_mode)
             .num(
                 "converted_ctbs",
