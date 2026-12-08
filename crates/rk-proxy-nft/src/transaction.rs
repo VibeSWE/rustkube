@@ -349,7 +349,8 @@ pub fn pack_ops_into_batches(
     let limit = max_datagram_bytes;
     let elem_byte_cap = limit.saturating_sub(512).clamp(64, MAX_SET_ELEM_LIST_BYTES);
 
-    let normalized = normalize_ops(ops, elem_byte_cap);
+    let mut normalized = Vec::with_capacity(ops.len());
+    normalize_ops_into(ops, elem_byte_cap, &mut normalized);
     // Every normalized op is its own unit: pack straight from the flat list instead
     // of wrapping each op in a one-element `CutoverGroup` Vec.
     let units = normalized.len();
@@ -381,108 +382,136 @@ pub fn pack_op_groups_into_batches(
         if group.ops.is_empty() {
             continue;
         }
-        if group.ops.len() == 1 {
+        let single = group.ops.len() == 1;
+        let before = flat.len();
+        normalize_ops_into(group.ops, elem_byte_cap, &mut flat);
+        let added = flat.len().saturating_sub(before);
+        if single {
             // Single-op group (e.g. bulk hairpin set update): safe to split across batches
             // if the element list alone exceeds one datagram.
-            for op in normalize_ops(group.ops, elem_byte_cap) {
-                flat.push(op);
-                unit_lens.push(1);
-            }
-        } else {
+            unit_lens.extend(core::iter::repeat_n(1, added));
+        } else if added != 0 {
             // Multi-op atomic group (e.g. DeleteSetElems(old) + AddSetElems(new)):
             // keep all ops strictly together in ONE indivisible unit!
-            let ops = normalize_ops(group.ops, elem_byte_cap);
-            if !ops.is_empty() {
-                unit_lens.push(ops.len());
-                flat.extend(ops);
-            }
+            unit_lens.push(added);
         }
     }
     pack_groups_raw(flat, unit_lens, limit)
 }
 
-fn normalize_ops(ops: Vec<NftOp>, elem_byte_cap: usize) -> Vec<NftOp> {
-    let mut normalized = Vec::with_capacity(ops.len());
+/// Appends `ops` to `out` in order, dropping empty element lists and splitting every
+/// `AddSetElems` / `DeleteSetElems` whose list exceeds one message (see [`chunk_len`]).
+fn normalize_ops_into(ops: Vec<NftOp>, elem_byte_cap: usize, out: &mut Vec<NftOp>) {
     for op in ops {
-        match op {
-            NftOp::AddSetElems {
-                family,
-                table,
-                set,
-                elems,
-            } => {
-                if elems.is_empty() {
-                    continue;
+        normalize_op_into(op, elem_byte_cap, out);
+    }
+}
+
+/// Owned single-op normalization. A list that fits one message is passed through
+/// unchanged (no rebuild); a longer list is moved into exactly-sized chunks, and only
+/// the non-final chunks need their own `table` / `set` clones (every emitted op owns
+/// its names), the final chunk takes the originals.
+fn normalize_op_into(op: NftOp, elem_byte_cap: usize, out: &mut Vec<NftOp>) {
+    match op {
+        NftOp::AddSetElems {
+            family,
+            table,
+            set,
+            elems,
+        } => {
+            let mut n = chunk_len(&elems, estimate_set_elem_bytes, elem_byte_cap);
+            if n == elems.len() {
+                if n != 0 {
+                    out.push(NftOp::AddSetElems {
+                        family,
+                        table,
+                        set,
+                        elems,
+                    });
                 }
-                let mut chunk = Vec::new();
-                let mut est_bytes = 0usize;
-                for elem in elems {
-                    let elem_est = estimate_set_elem_bytes(&elem);
-                    if !chunk.is_empty()
-                        && (chunk.len() >= MAX_SET_ELEMS_PER_MSG
-                            || est_bytes.saturating_add(elem_est) > elem_byte_cap)
-                    {
-                        normalized.push(NftOp::AddSetElems {
-                            family,
-                            table: table.clone(),
-                            set: set.clone(),
-                            elems: core::mem::take(&mut chunk),
-                        });
-                        est_bytes = 0;
-                    }
-                    est_bytes = est_bytes.saturating_add(elem_est);
-                    chunk.push(elem);
-                }
-                if !chunk.is_empty() {
-                    normalized.push(NftOp::AddSetElems {
+                return;
+            }
+            let mut rest = elems.into_iter();
+            loop {
+                let chunk: Vec<SetElem> = rest.by_ref().take(n).collect();
+                n = chunk_len(rest.as_slice(), estimate_set_elem_bytes, elem_byte_cap);
+                if n == 0 {
+                    out.push(NftOp::AddSetElems {
                         family,
                         table,
                         set,
                         elems: chunk,
                     });
+                    return;
                 }
+                out.push(NftOp::AddSetElems {
+                    family,
+                    table: table.clone(),
+                    set: set.clone(),
+                    elems: chunk,
+                });
             }
-            NftOp::DeleteSetElems {
-                family,
-                table,
-                set,
-                keys,
-            } => {
-                if keys.is_empty() {
-                    continue;
+        }
+        NftOp::DeleteSetElems {
+            family,
+            table,
+            set,
+            keys,
+        } => {
+            let mut n = chunk_len(&keys, estimate_set_key_bytes, elem_byte_cap);
+            if n == keys.len() {
+                if n != 0 {
+                    out.push(NftOp::DeleteSetElems {
+                        family,
+                        table,
+                        set,
+                        keys,
+                    });
                 }
-                let mut chunk = Vec::new();
-                let mut est_bytes = 0usize;
-                for key in keys {
-                    let key_est = key.len().saturating_add(32);
-                    if !chunk.is_empty()
-                        && (chunk.len() >= MAX_SET_ELEMS_PER_MSG
-                            || est_bytes.saturating_add(key_est) > elem_byte_cap)
-                    {
-                        normalized.push(NftOp::DeleteSetElems {
-                            family,
-                            table: table.clone(),
-                            set: set.clone(),
-                            keys: core::mem::take(&mut chunk),
-                        });
-                        est_bytes = 0;
-                    }
-                    est_bytes = est_bytes.saturating_add(key_est);
-                    chunk.push(key);
-                }
-                if !chunk.is_empty() {
-                    normalized.push(NftOp::DeleteSetElems {
+                return;
+            }
+            let mut rest = keys.into_iter();
+            loop {
+                let chunk: Vec<Vec<u8>> = rest.by_ref().take(n).collect();
+                n = chunk_len(rest.as_slice(), estimate_set_key_bytes, elem_byte_cap);
+                if n == 0 {
+                    out.push(NftOp::DeleteSetElems {
                         family,
                         table,
                         set,
                         keys: chunk,
                     });
+                    return;
                 }
+                out.push(NftOp::DeleteSetElems {
+                    family,
+                    table: table.clone(),
+                    set: set.clone(),
+                    keys: chunk,
+                });
             }
-            other => normalized.push(other),
         }
+        other => out.push(other),
     }
-    normalized
+}
+
+/// Number of leading `items` that form the next `NFT_MSG_*SETELEM` chunk: at most
+/// `MAX_SET_ELEMS_PER_MSG` items whose summed estimate stays within `elem_byte_cap`,
+/// but always at least one item when `items` is non-empty (`0` only when empty).
+fn chunk_len<T>(items: &[T], est: impl Fn(&T) -> usize, elem_byte_cap: usize) -> usize {
+    let mut n = 0usize;
+    let mut est_bytes = 0usize;
+    for item in items {
+        let item_est = est(item);
+        if n != 0
+            && (n >= MAX_SET_ELEMS_PER_MSG || est_bytes.saturating_add(item_est) > elem_byte_cap)
+        {
+            break;
+        }
+        est_bytes = est_bytes.saturating_add(item_est);
+        n += 1;
+    }
+    n
 }
 
 /// Shared slice packer: packs `ops`, partitioned into consecutive indivisible units
@@ -569,6 +598,11 @@ pub fn split_transaction_into_batches(
     max_datagram_bytes: usize,
 ) -> Result<Vec<NftTransaction>, NftError> {
     pack_ops_into_batches(txn.ops.clone(), max_datagram_bytes)
+}
+
+#[allow(clippy::ptr_arg)] // must match the `&T` of `chunk_len` over `[Vec<u8>]`
+fn estimate_set_key_bytes(key: &Vec<u8>) -> usize {
+    key.len().saturating_add(32)
 }
 
 fn estimate_set_elem_bytes(elem: &SetElem) -> usize {
@@ -760,4 +794,165 @@ pub const fn table_family() -> u8 {
 #[must_use]
 pub const fn family_suffix(family: IpFamily) -> &'static str {
     family.suffix()
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::{NftOp, chunk_len, estimate_set_elem_bytes, normalize_ops_into};
+    use crate::wire::{
+        MAX_SET_ELEM_LIST_BYTES, MAX_SET_ELEMS_PER_MSG, NFPROTO_INET, SetElem, SetElemData,
+    };
+
+    /// Verbatim pre-change `normalize_ops` (`src` at 87613e85): the equivalence oracle.
+    fn reference_normalize_ops(ops: Vec<NftOp>, elem_byte_cap: usize) -> Vec<NftOp> {
+        let mut normalized = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                NftOp::AddSetElems {
+                    family,
+                    table,
+                    set,
+                    elems,
+                } => {
+                    if elems.is_empty() {
+                        continue;
+                    }
+                    let mut chunk = Vec::new();
+                    let mut est_bytes = 0usize;
+                    for elem in elems {
+                        let elem_est = estimate_set_elem_bytes(&elem);
+                        if !chunk.is_empty()
+                            && (chunk.len() >= MAX_SET_ELEMS_PER_MSG
+                                || est_bytes.saturating_add(elem_est) > elem_byte_cap)
+                        {
+                            normalized.push(NftOp::AddSetElems {
+                                family,
+                                table: table.clone(),
+                                set: set.clone(),
+                                elems: core::mem::take(&mut chunk),
+                            });
+                            est_bytes = 0;
+                        }
+                        est_bytes = est_bytes.saturating_add(elem_est);
+                        chunk.push(elem);
+                    }
+                    if !chunk.is_empty() {
+                        normalized.push(NftOp::AddSetElems {
+                            family,
+                            table,
+                            set,
+                            elems: chunk,
+                        });
+                    }
+                }
+                NftOp::DeleteSetElems {
+                    family,
+                    table,
+                    set,
+                    keys,
+                } => {
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let mut chunk = Vec::new();
+                    let mut est_bytes = 0usize;
+                    for key in keys {
+                        let key_est = key.len().saturating_add(32);
+                        if !chunk.is_empty()
+                            && (chunk.len() >= MAX_SET_ELEMS_PER_MSG
+                                || est_bytes.saturating_add(key_est) > elem_byte_cap)
+                        {
+                            normalized.push(NftOp::DeleteSetElems {
+                                family,
+                                table: table.clone(),
+                                set: set.clone(),
+                                keys: core::mem::take(&mut chunk),
+                            });
+                            est_bytes = 0;
+                        }
+                        est_bytes = est_bytes.saturating_add(key_est);
+                        chunk.push(key);
+                    }
+                    if !chunk.is_empty() {
+                        normalized.push(NftOp::DeleteSetElems {
+                            family,
+                            table,
+                            set,
+                            keys: chunk,
+                        });
+                    }
+                }
+                other => normalized.push(other),
+            }
+        }
+        normalized
+    }
+
+    fn elem(i: usize, key_len: usize, kind: usize) -> SetElem {
+        let byte = u8::try_from(i % 251).unwrap_or(0);
+        SetElem {
+            key: vec![byte; key_len],
+            data: match (kind + i) % 3 {
+                0 => SetElemData::None,
+                1 => SetElemData::Value(vec![byte; key_len % 20 + 1]),
+                _ => SetElemData::Verdict {
+                    code: 0xffff_fffd,
+                    chain: Some(format!("svc_chain_{}", i % 11)),
+                },
+            },
+        }
+    }
+
+    fn op_strategy() -> impl Strategy<Value = NftOp> {
+        prop_oneof![
+            (0usize..700, 1usize..48, 0usize..3).prop_map(|(n, key_len, kind)| {
+                NftOp::AddSetElems {
+                    family: NFPROTO_INET,
+                    table: "rustkube_proxy".to_owned(),
+                    set: format!("s{n}"),
+                    elems: (0..n).map(|i| elem(i, key_len, kind)).collect(),
+                }
+            }),
+            (0usize..700, 1usize..48).prop_map(|(n, key_len)| NftOp::DeleteSetElems {
+                family: NFPROTO_INET,
+                table: "rustkube_proxy".to_owned(),
+                set: format!("d{n}"),
+                keys: (0..n)
+                    .map(|i| vec![u8::try_from(i % 251).unwrap_or(0); key_len])
+                    .collect(),
+            }),
+            Just(NftOp::FlushSet {
+                family: NFPROTO_INET,
+                table: "rustkube_proxy".to_owned(),
+                set: "f".to_owned(),
+            }),
+        ]
+    }
+
+    /// `elem_byte_cap` values: the clamp floor, small, 4/16 KiB datagrams, the ceiling.
+    const CAPS: [usize; 5] = [64, 500, 3_584, 15_872, MAX_SET_ELEM_LIST_BYTES];
+
+    proptest! {
+        #[test]
+        fn normalize_matches_pre_change_reference(
+            ops in proptest::collection::vec(op_strategy(), 0..6),
+            cap_idx in 0usize..5,
+        ) {
+            let cap = CAPS[cap_idx];
+            let expected = reference_normalize_ops(ops.clone(), cap);
+            let mut owned = Vec::new();
+            normalize_ops_into(ops, cap, &mut owned);
+            prop_assert_eq!(owned, expected);
+        }
+    }
+
+    #[test]
+    fn chunk_len_takes_at_least_one_item_and_respects_both_caps() {
+        assert_eq!(chunk_len::<u8>(&[], |_| 0, 64), 0);
+        assert_eq!(chunk_len(&[1u8], |_| usize::MAX, 64), 1);
+        assert_eq!(chunk_len(&[0u8; 300], |_| 0, 64), MAX_SET_ELEMS_PER_MSG);
+        assert_eq!(chunk_len(&[0u8; 10], |_| 10, 35), 3);
+    }
 }
