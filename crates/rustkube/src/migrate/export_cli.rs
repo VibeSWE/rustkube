@@ -18,7 +18,7 @@ use super::export::{
 use super::export_manifest::{
     VerifiedExport, default_manifest_path, verify_export_files, write_export_files,
 };
-use super::export_secrets::{K3sEncryptionConfig, K3sSecretTarget, SecretPipeline};
+use super::export_secrets::{K3sEncryptionConfig, K3sSecretTarget, KeyEncoding, SecretPipeline};
 
 /// `rustkube migrate export-snapshot --help` / `verify-export --help`.
 pub const EXPORT_USAGE: &str = "\
@@ -43,7 +43,9 @@ usage:
                                     or aesgcm; masked or invalid rules are refused
       --target-provider PROVIDER    explicit K3s Secrets target: identity|aescbc|secretbox|aesgcm
                                     (required if --k3s-encryption-config is omitted and any Secret is exported)
-      --target-key-file PATH        0600 key file (base64, hex, or raw) for --target-provider != identity
+      --target-key-file PATH        0600 key file for --target-provider != identity
+      --target-key-encoding E       raw|hex|base64: how --target-key-file encodes the key; required
+                                    when the file is a valid key in more than one encoding
       --target-key-name NAME        key name in k8s:enc:<provider>:v1:<NAME>: prefix (default: key1)
       --k3s-bootstrap-from FILE     optional pre-cutover K3s etcd snapshot to copy /bootstrap/* keys
       --dry-run                     read, convert, encode and self-check; write nothing
@@ -68,6 +70,7 @@ const EXPORT_SPEC: Spec = &[
     ("--target-provider", &[], true),
     ("--target-key-file", &[], true),
     ("--target-key-name", &[], true),
+    ("--target-key-encoding", &[], true),
     ("--k3s-bootstrap-from", &[], true),
     ("--dry-run", &[], false),
     ("--force", &[], false),
@@ -87,6 +90,7 @@ struct ExportCliOpts {
     target_provider: Option<String>,
     target_key_file: Option<PathBuf>,
     target_key_name: Option<String>,
+    target_key_encoding: Option<String>,
     k3s_bootstrap_from: Option<PathBuf>,
     dry_run: bool,
     force: bool,
@@ -126,16 +130,20 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
     let target_provider = p.get("--target-provider").map(str::to_owned);
     let target_key_file = p.get("--target-key-file").map(PathBuf::from);
     let target_key_name = p.get("--target-key-name").map(str::to_owned);
-    if k3s_enc_config.is_some()
-        && (target_provider.is_some() || target_key_file.is_some() || target_key_name.is_some())
-    {
+    let target_key_encoding = p.get("--target-key-encoding").map(str::to_owned);
+    let key_flags =
+        target_key_file.is_some() || target_key_name.is_some() || target_key_encoding.is_some();
+    if k3s_enc_config.is_some() && (target_provider.is_some() || key_flags) {
         return Err(
-            "cannot combine --k3s-encryption-config with --target-provider/--target-key-file/--target-key-name"
+            "cannot combine --k3s-encryption-config with --target-provider/--target-key-file/--target-key-name/--target-key-encoding"
                 .to_owned(),
         );
     }
-    if target_provider.is_none() && (target_key_file.is_some() || target_key_name.is_some()) {
-        return Err("--target-key-file and --target-key-name require --target-provider".to_owned());
+    if target_provider.is_none() && key_flags {
+        return Err(
+            "--target-key-file, --target-key-name and --target-key-encoding require --target-provider"
+                .to_owned(),
+        );
     }
     Ok(ExportCliOpts {
         rksnap,
@@ -148,6 +156,7 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
         target_provider,
         target_key_file,
         target_key_name,
+        target_key_encoding,
         k3s_bootstrap_from: p.get("--k3s-bootstrap-from").map(PathBuf::from),
         dry_run,
         force: p.has("--force"),
@@ -172,6 +181,10 @@ fn build_secret_policy(opts: &ExportCliOpts) -> Result<SecretPolicy, Error> {
             prov,
             opts.target_key_file.as_deref(),
             opts.target_key_name.as_deref(),
+            opts.target_key_encoding
+                .as_deref()
+                .map(KeyEncoding::parse)
+                .transpose()?,
         )?)
     } else {
         None
