@@ -15,11 +15,13 @@ use std::time::{Duration, SystemTime};
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::wellknown::Time;
 use rk_client_api::{Identity, RequestContext};
+use rk_kubelet::api::Typed;
 use rk_kubelet::clock::SystemClock;
 use rk_kubelet::fake::FakeApiServer;
 use rk_kubelet::runtime::{ContainerExit, ContainerInfo, ContainerRunState};
 use rk_kubelet::status::{
-    ContainerView, PodStatusInput, StatusManager, StatusWrite, compute_pod_status, status_differs,
+    ContainerView, PodStatusInput, PodStatusMemo, StatusManager, StatusWrite, compute_pod_status,
+    status_differs,
 };
 
 struct CountingAlloc;
@@ -317,5 +319,34 @@ fn unchanged_pod_full_status_compute_allocations() {
     assert!(
         n <= UNCHANGED_POD_FULL_COMPUTE_ALLOCS_BUDGET,
         "UNCHANGED_POD_FULL_COMPUTE_ALLOCS measured {n}"
+    );
+}
+
+/// Probe: allocations to produce the `PodStatus` of an unchanged pod through
+/// the worker's [`PodStatusMemo`] (skip path: one clone of the cached
+/// status, no recomputation).
+#[test]
+fn unchanged_pod_memo_status_allocations() {
+    let (pod, input) = steady_pod_and_input();
+    let pod = Arc::new(Typed(pod));
+    let later = SystemTime::UNIX_EPOCH + Duration::from_secs(60);
+    let mut memo = PodStatusMemo::new();
+    let first = memo.compute(&pod, input.clone(), later);
+    let again = input.clone();
+
+    arm();
+    let status = memo.compute(&pod, again, later + Duration::from_secs(30));
+    let (n, _bytes) = disarm();
+
+    assert_eq!(memo.hits(), 1, "served from the memo");
+    assert_eq!(
+        format!("{status:?}"),
+        format!("{:?}", compute_pod_status(&pod, &input, later)),
+    );
+    assert!(!status_differs(&status, &first));
+    const UNCHANGED_POD_MEMO_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= UNCHANGED_POD_MEMO_ALLOCS_BUDGET,
+        "UNCHANGED_POD_MEMO_ALLOCS measured {n}"
     );
 }

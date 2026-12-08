@@ -68,7 +68,7 @@ use crate::runtime::{
     SandboxInfo, TeardownHold, VolumeHandle, container_id, redact_credentials,
 };
 use crate::status::{
-    ContainerView, PodStatusInput, compute_pod_status, is_sidecar, is_terminal_phase,
+    ContainerView, PodStatusInput, PodStatusMemo, is_sidecar, is_terminal_phase,
     regular_containers_done, rejected_pod_status, restart_policy,
 };
 use crate::termination_order::TerminationOrdering;
@@ -509,6 +509,9 @@ pub(crate) fn resize_message(prefix: &str, pod: &v1::Pod, error: &str) -> String
 
 #[derive(Debug, Default)]
 struct PodState {
+    /// Last `compute_pod_status` result of [`Worker::write_status`], reused
+    /// while the pod object and the status input are unchanged.
+    status_memo: PodStatusMemo,
     start_time: Option<Time>,
     sandbox_ready: bool,
     sandbox_attempted: bool,
@@ -701,18 +704,19 @@ struct PulledUpdate {
 }
 
 /// Marks the latest [`PodUpdate`] seen and extracts what changed relative
-/// to the worker's current `api_pod`.
+/// to the worker's current `api_pod`. Reads it under the channel borrow: no
+/// `PodUpdate` clone, and the pod `Arc` is only cloned when it changed.
 fn pull_update(
     rx: &mut watch::Receiver<PodUpdate>,
     uid: &str,
     api_pod: &Arc<PodObj>,
 ) -> PulledUpdate {
-    let u = rx.borrow_and_update().clone();
+    let u = rx.borrow_and_update();
     let changed = u.pod.metadata.uid == uid && !Arc::ptr_eq(&u.pod, api_pod);
     PulledUpdate {
         source: u.source,
         removed: u.removed,
-        pod: changed.then_some(u.pod),
+        pod: changed.then(|| Arc::clone(&u.pod)),
     }
 }
 
@@ -4515,7 +4519,8 @@ impl<E: KubeletEnv> Worker<E> {
                 ..v1::PodCondition::default()
             });
         }
-        let mut status = compute_pod_status(&pod, &input, self.sh.deps.clock.now());
+        let now = self.sh.deps.clock.now();
+        let mut status = self.st.status_memo.compute(&pod, input, now);
         if !terminating && !self.st.adopted && !self.st.sandbox_attempted {
             preserve_unobserved_container_statuses(&pod.status, &mut status);
         }
