@@ -42,6 +42,7 @@ pub mod authz;
 pub mod bootstrap;
 pub mod cli;
 pub mod config;
+pub mod config_file;
 pub mod controllers;
 #[cfg(feature = "cri")]
 pub mod cri;

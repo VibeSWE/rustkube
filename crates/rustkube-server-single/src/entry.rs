@@ -544,7 +544,23 @@ const WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 #[must_use]
 pub fn run(args: &[String]) -> ExitCode {
     let env_format = std::env::var("RUSTKUBE_ERROR_FORMAT").ok();
-    let opts = OutputOptions::scan(args, env_format.as_deref());
+    // `error-format` / `no-preflight` may also come from the config file
+    // (best effort here: a bad file is reported by `parse_args`).
+    let with_config = (args.first().map(String::as_str) == Some("server"))
+        .then(|| {
+            let env_config = std::env::var("RUSTKUBE_CONFIG").ok();
+            crate::config_file::with_config_args(
+                args.get(1..).unwrap_or_default().to_vec(),
+                env_config.as_deref(),
+                std::path::Path::new(crate::config_file::DEFAULT_CONFIG_PATH),
+            )
+            .ok()
+        })
+        .flatten();
+    let opts = OutputOptions::scan(
+        with_config.as_deref().unwrap_or(args),
+        env_format.as_deref(),
+    );
     let cmd = match parse_args(args) {
         Ok(c) => c,
         Err(e) => {
