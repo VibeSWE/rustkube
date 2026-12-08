@@ -544,15 +544,16 @@ fn client_cert_wins_over_extraneous_bearer_with_failing_bound_lookup() {
     assert_eq!(id.username, "alice");
     assert!(id.groups.iter().any(|g| g == "devs"));
 
-    // Without the certificate the SA authenticator runs and fails closed.
+    // Without the certificate the SA authenticator runs and fails closed
+    // with the generic `401` (storage details never reach the caller).
     let e = block_on(authn.authenticate(&Credentials {
         client_cert_chain: &[],
         authorization: Some(&bearer),
         x509_cache: None,
     }))
     .unwrap_err();
-    assert_eq!(e.code(), 500);
-    assert!(e.message().contains("etcd unavailable"));
+    assert_eq!(e.code(), 401);
+    assert_eq!(e.message(), "Unauthorized");
 }
 
 // ---------------------------------------------------------------------------

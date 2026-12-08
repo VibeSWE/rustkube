@@ -1079,6 +1079,30 @@ pub struct VerifiedToken {
     pub kid: String,
 }
 
+/// A bound ServiceAccount JWT whose signature, issuer, validity window,
+/// audience and ServiceAccount identity claims are verified, but whose bound
+/// objects have NOT yet been checked
+/// ([`ServiceAccountTokenAuthenticator::verify_signed_claims`]). Only
+/// obtainable from a successful signature verification, so its claims are
+/// safe to drive bound-object reads; finish with
+/// [`ServiceAccountTokenAuthenticator::verify_bound_objects`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignatureVerifiedToken {
+    identity: Identity,
+    claims: Box<ServiceAccountClaims>,
+    matched_audiences: Vec<String>,
+    kid: String,
+    now: i64,
+}
+
+impl SignatureVerifiedToken {
+    /// The signature-verified `kubernetes.io` claims naming the bound objects.
+    #[must_use]
+    pub fn kubernetes_claims(&self) -> &KubernetesClaims {
+        &self.claims.kubernetes
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct JwsHeader {
     alg: String,
@@ -1439,6 +1463,9 @@ impl ServiceAccountTokenAuthenticator {
     /// 4. Validates `iss`, `exp` (`now >= exp`), `nbf` (`now < nbf`), `aud`, and `sub` consistency.
     /// 5. Queries `lookup` for the bound `ServiceAccount` plus any bound `Pod`/`Secret`/`Node`.
     /// 6. Populates canonical [`Identity`] with groups and Kubernetes `extra` attributes.
+    ///
+    /// Equivalent to [`Self::verify_signed_claims`] (steps 1-4, no lookup)
+    /// followed by [`Self::verify_bound_objects`] (steps 5-6).
     pub fn verify_token(
         &self,
         token: &str,
@@ -1446,6 +1473,26 @@ impl ServiceAccountTokenAuthenticator {
         lookup: &dyn BoundObjectLookup,
         clock: &dyn Clock,
     ) -> AuthResult<VerifiedToken> {
+        let verified = self.verify_signed_claims(token, required_audiences, clock)?;
+        self.verify_bound_objects(verified, lookup)
+    }
+
+    /// Lookup-free first phase of [`Self::verify_token`] (steps 1-4): the
+    /// signature is verified BEFORE the payload is decoded, then `iss`, the
+    /// validity window, `aud`, the ServiceAccount namespace/name/UID shape
+    /// and `sub` consistency are checked.
+    ///
+    /// Callers that resolve bound objects asynchronously (the apiserver reads
+    /// them from storage) MUST only derive those reads from the returned
+    /// [`SignatureVerifiedToken::kubernetes_claims`], never from an
+    /// unverified payload: a forged token then costs one signature check and
+    /// zero storage reads.
+    pub fn verify_signed_claims(
+        &self,
+        token: &str,
+        required_audiences: &[&str],
+        clock: &dyn Clock,
+    ) -> AuthResult<SignatureVerifiedToken> {
         if token.is_empty() || token.len() > MAX_JWT_BYTES || !token.is_ascii() {
             return Err(AuthError::invalid_token(
                 "JWT is empty, non-ASCII, or exceeds maximum length",
@@ -1548,14 +1595,45 @@ impl ServiceAccountTokenAuthenticator {
             ));
         }
 
-        let identity =
-            build_and_verify_sa_identity(&claims, lookup, now, self.deletion_grace_period_secs)?;
+        let identity = sa_identity_from_claims(&claims)?;
 
-        Ok(VerifiedToken {
+        Ok(SignatureVerifiedToken {
+            identity,
+            claims: Box::new(claims),
+            matched_audiences,
+            kid: verified_kid,
+            now,
+        })
+    }
+
+    /// Second phase of [`Self::verify_token`] (steps 5-6): checks every
+    /// object `verified` is bound to against `lookup` (UID match, Pod
+    /// ownership, deletion grace) at the first phase's clock reading, and
+    /// completes the [`Identity`] `extra` attributes.
+    pub fn verify_bound_objects(
+        &self,
+        verified: SignatureVerifiedToken,
+        lookup: &dyn BoundObjectLookup,
+    ) -> AuthResult<VerifiedToken> {
+        let SignatureVerifiedToken {
             identity,
             claims,
             matched_audiences,
-            kid: verified_kid,
+            kid,
+            now,
+        } = verified;
+        let identity = verify_bound_sa_identity(
+            identity,
+            &claims,
+            lookup,
+            now,
+            self.deletion_grace_period_secs,
+        )?;
+        Ok(VerifiedToken {
+            identity,
+            claims: *claims,
+            matched_audiences,
+            kid,
         })
     }
 
@@ -1957,12 +2035,9 @@ fn lookup_live_record(
     Ok(rec)
 }
 
-fn build_and_verify_sa_identity(
-    claims: &ServiceAccountClaims,
-    lookup: &dyn BoundObjectLookup,
-    now_unix: i64,
-    deletion_grace_secs: i64,
-) -> AuthResult<Identity> {
+/// Lookup-free ServiceAccount identity checks (UID shape, binding
+/// combination, namespace/name validity, `sub` consistency).
+fn sa_identity_from_claims(claims: &ServiceAccountClaims) -> AuthResult<Identity> {
     let k8s = &claims.kubernetes;
     let sa = &k8s.serviceaccount;
     if sa.uid.is_empty() || sa.uid.chars().any(char::is_control) {
@@ -1977,7 +2052,7 @@ fn build_and_verify_sa_identity(
         ));
     }
 
-    let mut identity = Identity::service_account(&k8s.namespace, &sa.name)
+    let identity = Identity::service_account(&k8s.namespace, &sa.name)
         .map_err(|_err| {
             AuthError::invalid_token("malformed serviceaccount namespace or name in JWT")
         })?
@@ -1988,6 +2063,20 @@ fn build_and_verify_sa_identity(
             "JWT sub claim does not match system:serviceaccount:<namespace>:<name>",
         ));
     }
+    Ok(identity)
+}
+
+/// Bound-object half of ServiceAccount JWT verification: every object the
+/// (already signature-verified) `claims` name must be live in `lookup`.
+fn verify_bound_sa_identity(
+    mut identity: Identity,
+    claims: &ServiceAccountClaims,
+    lookup: &dyn BoundObjectLookup,
+    now_unix: i64,
+    deletion_grace_secs: i64,
+) -> AuthResult<Identity> {
+    let k8s = &claims.kubernetes;
+    let sa = &k8s.serviceaccount;
 
     // Verify bound ServiceAccount still exists with matching UID and is within deletion grace.
     if !lookup.verify_bound_object(
