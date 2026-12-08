@@ -45,6 +45,10 @@
 # exactly like a preguard trip (its output is the reason), any other exit is only logged.
 # Every K3s "slow fdatasync" above 1 s from arm through teardown is logged with its timestamp in
 # <out>/k3s-fdatasync.log (count in META K3S_FDATASYNC_OVER_1S).
+# Triage (opt-in): RK_2N_E2E_EXTRA_ARGS: extra e2e.test flags (whitespace-split, e.g.
+# --delete-namespace-on-failure=false); RK_2N_DEBUG_CAPTURE=1: before teardown, save each node's RustKube
+# unit journals, nft ruleset, iptables-save, conntrack and routes, plus the server's Services /
+# EndpointSlices / Pods, to <out>/debug/.
 set -uo pipefail
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 T=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -122,6 +126,20 @@ ratchet() { # status pass regressions new
   printf '%s\t%s\t%s\tregressions=%s\tnew=%s\tmode=%s\tstatus=%s\tdir=%s\n' "$DATE" "$S8" "$pr" "$3" "$4" \
     "$m" "$1" "$(basename "$OUT")" >> "$NB/ratchet.log"
 }
+debug_capture() { # read-only snapshot of both nodes while the cluster is still up
+  local dd=$OUT/debug role node k
+  mkdir -p "$dd"; say "debug capture -> $dd"
+  for role in server agent; do
+    node=$SN; [ $role = agent ] && node=$AN
+    ssh "${SSHO[@]}" "$node" "sudo -n journalctl --no-pager -o short-iso -u 'rk2n-$RID-$role-*' | tail -n 50000" > "$dd/$role-journal.txt" 2>&1
+    ssh "${SSHO[@]}" "$node" "sudo -n nft list ruleset" > "$dd/$role-nft.txt" 2>&1
+    ssh "${SSHO[@]}" "$node" "sudo -n iptables-save; sudo -n iptables-legacy-save 2>/dev/null" > "$dd/$role-iptables.txt" 2>&1
+    ssh "${SSHO[@]}" "$node" "command -v conntrack >/dev/null && sudo -n conntrack -L 2>&1 || cat /proc/net/nf_conntrack 2>&1 || echo 'no conntrack tool or proc file'" > "$dd/$role-conntrack.txt" 2>&1
+    ssh "${SSHO[@]}" "$node" "ip -d addr; ip route; ip rule; sysctl net.ipv4.ip_forward net.ipv4.conf.all.route_localnet net.bridge.bridge-nf-call-iptables 2>&1" > "$dd/$role-net.txt" 2>&1
+  done
+  k="sudo -n $C/upstream/bin/kubectl --kubeconfig $KC"
+  ssn "$k get nodes,svc,endpointslices,endpoints,pods -A -o wide; echo; $k get svc,endpointslices -A -o yaml; echo; $k get events -A --sort-by=.lastTimestamp | tail -n 300" > "$dd/cluster.txt" 2>&1
+}
 teardown() {
   [ -n "$RID" ] || return 0
   say "teardown run $RID"
@@ -137,6 +155,7 @@ finish() { # status exit-code
     # A trip after the main run completed only cuts the informational re-run short.
     [ "$MAIN_DONE" = 1 ] || { st=stopped; rc=20; }
   fi
+  [ "${RK_2N_DEBUG_CAPTURE:-0}" = 1 ] && [ -n "$RID" ] && debug_capture
   teardown
   fsync_log_stop
   meta STATUS "$st"; meta WALL "$(( ($(date +%s) - START) / 60 )) min"; meta GUARD_SUMMARY "${GSTATS:-n/a}"
@@ -322,9 +341,10 @@ grep -q "\"clusterIP\": \"$DNS_IP\"" "$OUT/coredns-2n.json" || { say "coredns.js
 ionice -c3 scp -q "${SSHO[@]}" "$OUT/coredns-2n.json" "$SN:$C/coredns-2n.json" || finish stage-failed 4
 cat > "$OUT/run-2n-e2e.sh" <<'EOS'
 #!/usr/bin/env bash
-# Root, detached: run-2n-e2e.sh <out-dir> <kubeconfig> <procs> <focus-file> <suite-timeout-min>
+# Root, detached: run-2n-e2e.sh <out-dir> <kubeconfig> <procs> <focus-file> <suite-timeout-min> [<extra-args-file>]
 set -uo pipefail
 C=/var/tmp/rk-conf-nightly; O=$1; KC=$2; N=$3; F=$(cat "$4"); TM=$5
+X=(); [ -n "${6:-}" ] && [ -s "$6" ] && read -r -a X < "$6"
 rm -rf "$O"; mkdir -p "$O"; echo $$ > "$O.pid"
 T=$C/kt/kubernetes/test/bin
 cd "$O"
@@ -332,7 +352,7 @@ export PATH=$C/upstream/bin:$PATH HOME=/root
 timeout -k 120 $((TM + 5))m "$T/ginkgo" --procs="$N" --timeout="${TM}m" --no-color --poll-progress-after=20m \
   --focus="$F" "$T/e2e.test" -- \
   --kubeconfig="$KC" --provider=skeleton --kubectl-path="$C/upstream/bin/kubectl" \
-  --report-dir="$O" --e2e-output-dir="$O" --allowed-not-ready-nodes=0 > "$O/ginkgo.log" 2>&1
+  --report-dir="$O" --e2e-output-dir="$O" --allowed-not-ready-nodes=0 "${X[@]}" > "$O/ginkgo.log" 2>&1
 echo "EXIT=$?" >> "$O/ginkgo.log"
 touch "$O.done"
 EOS
@@ -368,8 +388,10 @@ run_e2e() { # main|rerun focus timeout-min procs max-polls
   local d=$C/2n-$S8/$1 w
   # The focus travels as a file: spec names contain quotes.
   printf '%s' "$2" > "$OUT/focus-$1.txt"
+  printf '%s\n' "${RK_2N_E2E_EXTRA_ARGS:-}" > "$OUT/e2e-extra-args.txt"
   ionice -c3 scp -q "${SSHO[@]}" "$OUT/focus-$1.txt" "$SN:$C/focus-2n-$S8-$1.txt" || { say "$1 focus stage failed"; return 1; }
-  ssn "sudo -n mkdir -p $C/2n-$S8 && sudo -n rm -f $d.pid $d.done && sudo -n setsid -f nohup bash $C/run-2n-e2e.sh $d $KC $4 $C/focus-2n-$S8-$1.txt $3 >/dev/null 2>&1 </dev/null; for i in \$(seq 1 15); do [ -s $d.pid ] && exit 0; sleep 1; done; exit 1" \
+  ionice -c3 scp -q "${SSHO[@]}" "$OUT/e2e-extra-args.txt" "$SN:$C/e2e-extra-2n-$S8.txt" || { say "$1 args stage failed"; return 1; }
+  ssn "sudo -n mkdir -p $C/2n-$S8 && sudo -n rm -f $d.pid $d.done && sudo -n setsid -f nohup bash $C/run-2n-e2e.sh $d $KC $4 $C/focus-2n-$S8-$1.txt $3 $C/e2e-extra-2n-$S8.txt >/dev/null 2>&1 </dev/null; for i in \$(seq 1 15); do [ -s $d.pid ] && exit 0; sleep 1; done; exit 1" \
     || { say "$1 launch failed"; return 1; }
   say "$1 run launched (procs=$4, timeout ${3}m)"
   for w in $(seq 1 "$5"); do
