@@ -4859,11 +4859,7 @@ fn validate_only_added_tolerations(
     path: &FieldPath,
 ) -> ErrorList {
     for o in old {
-        let found = new.iter().any(|n| {
-            let mut clone = o.clone();
-            clone.toleration_seconds = n.toleration_seconds;
-            clone == *n
-        });
+        let found = new.iter().any(|n| eq_ignoring_toleration_seconds(o, n));
         if !found {
             return FieldError::forbidden(
                 path,
@@ -4873,6 +4869,22 @@ fn validate_only_added_tolerations(
         }
     }
     validate_tolerations(new, path)
+}
+
+/// Upstream's `old.DeepCopy()` with `TolerationSeconds` taken from `n`,
+/// compared to `n` (`validation.go` `validateOnlyAddedTolerations`), without
+/// the copy: every field but `toleration_seconds` must be equal. The
+/// exhaustive destructuring makes a new generated `Toleration` field a
+/// compile error here instead of a silently skipped comparison.
+fn eq_ignoring_toleration_seconds(o: &Toleration, n: &Toleration) -> bool {
+    let Toleration {
+        key,
+        operator,
+        value,
+        effect,
+        toleration_seconds: _,
+    } = o;
+    *key == n.key && *operator == n.operator && *value == n.value && *effect == n.effect
 }
 
 /// Spec with every updatable field reset to `old`'s value.
@@ -5265,4 +5277,44 @@ pub fn validate_pod_ephemeral_containers_update(new: &Pod, old: &Pod) -> ErrorLi
         }
     }
     errs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`eq_ignoring_toleration_seconds`] agrees with upstream's
+    /// copy-overwrite-compare on every combination of equal and different
+    /// fields.
+    #[test]
+    fn toleration_comparison_matches_clone_and_compare() {
+        let variant = |i: u8| Toleration {
+            key: if i & 1 == 0 { "k" } else { "k2" }.to_owned(),
+            operator: if i & 2 == 0 { "Exists" } else { "Equal" }.to_owned(),
+            value: if i & 4 == 0 { "" } else { "v" }.to_owned(),
+            effect: if i & 8 == 0 {
+                "NoExecute"
+            } else {
+                "NoSchedule"
+            }
+            .to_owned(),
+            toleration_seconds: match i >> 4 {
+                0 => None,
+                1 => Some(300),
+                _ => Some(5),
+            },
+        };
+        for a in 0..48_u8 {
+            for b in 0..48_u8 {
+                let (o, n) = (variant(a), variant(b));
+                let mut clone = o.clone();
+                clone.toleration_seconds = n.toleration_seconds;
+                assert_eq!(
+                    eq_ignoring_toleration_seconds(&o, &n),
+                    clone == n,
+                    "{a} {b}"
+                );
+            }
+        }
+    }
 }
