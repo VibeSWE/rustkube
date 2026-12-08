@@ -149,6 +149,9 @@ pub struct SimCkpts {
     /// A snapshot `publish` (not the hard-state sidecar) fails before anything becomes
     /// visible, like `ENOSPC` while writing the temporary file (a transient failure).
     pub fail_publish: bool,
+    /// Forwards the design-C hard-state mark slots to `inner` (off by default: every
+    /// other test keeps the sidecar-republish path of a store without mark slots).
+    pub marks: bool,
 }
 
 impl CheckpointStore for SimCkpts {
@@ -190,6 +193,23 @@ impl CheckpointStore for SimCkpts {
             return Err(io::Error::other("injected remove failure"));
         }
         self.inner.remove(index)
+    }
+    fn supports_mark_slots(&self) -> bool {
+        self.marks
+    }
+    fn read_mark_slots(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.marks {
+            self.inner.read_mark_slots()
+        } else {
+            Ok(None)
+        }
+    }
+    fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> io::Result<()> {
+        if self.marks {
+            self.inner.write_mark_slot(slot, bytes)
+        } else {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
     }
 }
 
@@ -357,6 +377,8 @@ pub struct ClusterSpec {
     /// WAL geometry `(segment_len, slots)` of every replica.
     pub disk: (u64, u32),
     pub tune: fn(&mut HaConfig),
+    /// Every replica's snapshot store holds the design-C mark slots ([`SimCkpts::marks`]).
+    pub marks: bool,
 }
 
 impl ClusterSpec {
@@ -370,6 +392,7 @@ impl ClusterSpec {
             disk_latency: (1, 3),
             disk: (256 * 1024, 64),
             tune: |_| {},
+            marks: false,
         }
     }
 }
@@ -448,7 +471,10 @@ impl Cluster {
                 id,
                 cfg,
                 disk: Disk::new(spec.disk.0, spec.disk.1),
-                ckpts: SimCkpts::default(),
+                ckpts: SimCkpts {
+                    marks: spec.marks,
+                    ..SimCkpts::default()
+                },
                 driver: None,
                 wal: None,
                 disk_q: VecDeque::new(),

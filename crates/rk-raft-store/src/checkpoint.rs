@@ -369,6 +369,28 @@ impl<C: CheckpointStore + ?Sized> CheckpointStore for &mut C {
     }
 }
 
+/// Every file a cold copy of `store` must carry, in restore order: the mark file
+/// ([`MARK_FILE_NAME`]) first when it exists, then every published checkpoint
+/// ([`checkpoint_file_name`]) by ascending index. The HA hard-state sidecar
+/// (`crate::ha::persist::HARD_STATE_INDEX`, `u64::MAX`) therefore comes last, so a
+/// restore that follows this order never makes an `"HK"` sidecar visible before the mark
+/// file it requires. In-flight `.tmp` files are never listed.
+///
+/// This is the one shared list for backup / restore tooling: the mark file is not a
+/// checkpoint ([`CheckpointStore::list`] never returns it), so a copy of only the listed
+/// checkpoints drops it, and an `"HK"` replica restored from that copy fails closed
+/// (`CheckpointCorrupt`). `crate::ha::backup::copy_snapshot_store` copies exactly these.
+pub fn durable_file_names(store: &mut dyn CheckpointStore) -> io::Result<Vec<String>> {
+    let mut indexes = store.list()?;
+    indexes.sort_unstable();
+    let mut names = Vec::with_capacity(indexes.len() + 1);
+    if store.read_mark_slots()?.is_some() {
+        names.push(MARK_FILE_NAME.to_owned());
+    }
+    names.extend(indexes.into_iter().map(|i| checkpoint_file_name(i, false)));
+    Ok(names)
+}
+
 /// Payload of the `io::Error` a [`CheckpointStore::publish`] returns when it failed
 /// **after** the new file may already have become visible under its final name (the
 /// `rename` succeeded, the directory `fsync` failed): unlike a failure before the

@@ -35,6 +35,7 @@
 //!   applied its term-start entry; removing a voter that would leave fewer voters than
 //!   the healthy-quorum requirement needs explicit `force`.
 
+pub mod backup;
 pub mod conf;
 pub mod driver;
 // Durability ledger + watermark-batching safety argument (docs + ignored crash tests).

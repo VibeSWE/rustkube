@@ -258,7 +258,10 @@
 //!   that slot, plus a truncated WAL tail.
 //! * A backup or tool that copies only the listed checkpoint files drops
 //!   `hard-state.marks`. An `"HK"` replica restored from it fails closed instead of
-//!   starting without its watermark.
+//!   starting without its watermark. Cold backup / restore therefore goes through
+//!   `ha::backup::copy_snapshot_store`, whose file list is
+//!   `checkpoint::durable_file_names` (mark file first, sidecar last); the HA store
+//!   gate `tools/server-ha` checks the same rule.
 //!
 //! ## 5. Test map
 //!
