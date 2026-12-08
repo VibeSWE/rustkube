@@ -119,9 +119,13 @@ use rk_kubelet::config::TaintSpec;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
+use rk_proxy::bridge_nf::{self, BRIDGE_NF_FIX, SysBridgeHost};
+use rk_proxy::rk_netpol::Cidr;
+use rk_proxy::rk_netpol_nft::{NETPOL_OWNER_PREFIX, NETPOL_TABLE, NetpolApplier};
 use rk_proxy::rk_proxy_nft::{FakeNftBackend, NetlinkNftBackend, NftBackend, TableOwnership};
 use rk_proxy::{
-    ProxyController, ProxyControllerConfig, ProxyErrorKind, ProxyHandle, ProxyRunOutcome,
+    NetpolController, NetpolControllerConfig, NetpolHandle, NetworkPolicyMode, ProxyController,
+    ProxyControllerConfig, ProxyErrorKind, ProxyHandle, ProxyRunOutcome,
 };
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
@@ -191,6 +195,9 @@ options:
                                   (default with a real runtime)
   --disable-proxy                 do not run the Service proxy
                                   (default with --fake-runtime)
+  --network-policy <native|off>   NetworkPolicy enforcement: native nftables, or off
+                                  (default; the CNI enforces; a table left by a native
+                                  run is removed)
   -h, --help                      show this help
 ";
 
@@ -269,6 +276,35 @@ pub enum AgentRuntime {
         /// endpoint and offline pod teardown.
         cgroup_parent: PathBuf,
     },
+}
+
+/// NetworkPolicy enforcement of the agent (`--network-policy`).
+#[derive(Clone, Default)]
+pub enum AgentNetpol {
+    /// Not enforced, nothing touched (`--fake-runtime` default).
+    #[default]
+    Off,
+    /// `--network-policy=off`: not enforced; a `inet rustkube_netpol` table
+    /// left by an earlier native run on this host is removed.
+    OffRemoveStale,
+    /// Native nftables enforcement on the host.
+    Native,
+    /// Native enforcement inside the network namespace at this path.
+    NativeInNetns(PathBuf),
+    /// Native enforcement into an in-memory `nf_tables` fake (tests).
+    Fake(Arc<FakeNftBackend>),
+}
+
+impl core::fmt::Debug for AgentNetpol {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "Off",
+            Self::OffRemoveStale => "OffRemoveStale",
+            Self::Native => "Native",
+            Self::NativeInNetns(_) => "NativeInNetns",
+            Self::Fake(_) => "Fake",
+        })
+    }
 }
 
 /// Service proxy of the agent.
@@ -381,6 +417,8 @@ pub struct AgentConfig {
     pub cert_expiration: Option<Duration>,
     /// Service proxy.
     pub proxy: AgentProxy,
+    /// NetworkPolicy enforcement.
+    pub network_policy: AgentNetpol,
     /// Node Lease renew interval override (`None`: kubelet default).
     pub lease_renew_interval: Option<Duration>,
     /// Cluster DNS Service IPs for `ClusterFirst` pods (`--cluster-dns`;
@@ -410,6 +448,7 @@ impl AgentConfig {
             rotation_fraction: DEFAULT_ROTATION_FRACTION,
             cert_expiration: None,
             proxy: AgentProxy::Off,
+            network_policy: AgentNetpol::Off,
             lease_renew_interval: None,
             cluster_dns: Vec::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
@@ -530,6 +569,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut pod_cidr = None;
     let mut fake = false;
     let mut proxy: Option<bool> = None;
+    let mut network_policy: Option<NetworkPolicyMode> = None;
     let mut socket = None;
     let mut cni_conf = None;
     let mut cni_bin = None;
@@ -592,6 +632,11 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                         return Err(format!("--node-labels: duplicate label {k:?}"));
                     }
                 }
+            }
+            "--network-policy" => {
+                network_policy = Some(NetworkPolicyMode::parse(&value).ok_or_else(|| {
+                    format!("invalid --network-policy {value:?}: expected native or off")
+                })?);
             }
             "--node-name" => node_name = Some(value),
             "--node-ip" => node_ip = Some(value),
@@ -675,6 +720,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 labels,
                 fake,
                 proxy,
+                network_policy,
                 socket,
                 cni_conf,
                 cni_bin,
@@ -724,6 +770,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             labels,
             fake,
             proxy,
+            network_policy,
             socket,
             cni_conf,
             cni_bin,
@@ -747,6 +794,7 @@ struct CommonFlags {
     labels: BTreeMap<String, String>,
     fake: bool,
     proxy: Option<bool>,
+    network_policy: Option<NetworkPolicyMode>,
     socket: Option<PathBuf>,
     cni_conf: Option<PathBuf>,
     cni_bin: Option<PathBuf>,
@@ -798,6 +846,13 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
         AgentProxy::Nftables
     } else {
         AgentProxy::Off
+    };
+    cfg.network_policy = match f.network_policy {
+        Some(NetworkPolicyMode::Native) => AgentNetpol::Native,
+        // Default off until the native data plane passes the fleet E2E gate
+        // (see `rk_proxy::NetworkPolicyMode`).
+        None if f.fake => AgentNetpol::Off,
+        Some(NetworkPolicyMode::Off) | None => AgentNetpol::OffRemoveStale,
     };
     cfg.validate().map_err(|e| e.to_string())
 }
@@ -2191,6 +2246,8 @@ pub struct AgentHandle {
     /// `None` with a static `--kubeconfig` credential.
     rotator: Option<JoinHandle<()>>,
     proxy: Option<ProxyTask>,
+    /// Native NetworkPolicy enforcement (`None`: off).
+    netpol: Option<NetpolTask>,
     /// The kubelet endpoint task (`None`: no endpoint).
     endpoint: Option<JoinHandle<()>>,
     endpoint_state: watch::Receiver<EndpointState>,
@@ -2235,6 +2292,12 @@ impl AgentHandle {
     #[must_use]
     pub fn kubelet_ready(&self) -> bool {
         self.kubelet.published_ready()
+    }
+
+    /// NetworkPolicy enforcement, when native ([`AgentConfig::network_policy`]).
+    #[must_use]
+    pub fn netpol(&self) -> Option<&NetpolHandle> {
+        self.netpol.as_ref().map(|(h, _, _)| h)
     }
 
     /// The Service proxy, when enabled ([`AgentConfig::proxy`]).
@@ -2299,6 +2362,12 @@ impl AgentHandle {
                 Ok(Err(e)) => Some(e.to_string()),
                 Err(e) => Some(format!("proxy task: {e}")),
             };
+        }
+        if let Some((_, task, _)) = self.netpol {
+            // Fail-closed: the netpol table is never deleted on shutdown.
+            if let Ok(Err(e)) = task.await {
+                proxy_error.get_or_insert_with(|| format!("netpol: {e}"));
+            }
         }
         if let Some(rotator) = self.rotator {
             let _joined = rotator.await;
@@ -2778,6 +2847,145 @@ async fn launch_proxy<B: NftBackend + 'static>(
     Ok(spawn_proxy(ctl, ownership, client.clone(), shutdown))
 }
 
+/// A running NetworkPolicy controller: handle, task, failure channel.
+type NetpolTask = (
+    NetpolHandle,
+    JoinHandle<Result<(), AgentError>>,
+    watch::Receiver<Option<String>>,
+);
+
+/// How long the agent waits for the first NetworkPolicy sync.
+const NETPOL_FIRST_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// This node's netpol owner marker (stable per node; see
+/// `rustkube_server_single::netpol_addon::netpol_owner_marker`).
+fn netpol_marker(node: &str) -> Vec<u8> {
+    let node: String = node
+        .chars()
+        .filter(char::is_ascii_graphic)
+        .take(96)
+        .collect();
+    format!("{NETPOL_OWNER_PREFIX}{node}").into_bytes()
+}
+
+/// Starts native NetworkPolicy enforcement ([`AgentConfig::network_policy`])
+/// and waits for its first sync (`None` when off). `off` first removes a
+/// table an earlier native run left on this host.
+async fn start_netpol(
+    cfg: &AgentConfig,
+    client: &RemoteClient,
+    shutdown: ShutdownSignal,
+) -> Result<Option<NetpolTask>, AgentError> {
+    let conf_dir = match &cfg.runtime {
+        AgentRuntime::Rt { cni_conf_dir, .. } => cni_conf_dir.clone(),
+        AgentRuntime::Fake => PathBuf::new(),
+    };
+    // The bridge sysctls are per netns: ensured where the enforcer runs.
+    let ownership_and_backend = move |netns: Option<PathBuf>| {
+        let open = move || {
+            let own = TableOwnership::acquire(NETPOL_TABLE)?;
+            let bridge = bridge_nf::ensure(&mut SysBridgeHost::new(conf_dir));
+            Ok::<_, rk_proxy::rk_proxy_nft::NftError>((own, NetlinkNftBackend::open()?, bridge))
+        };
+        match netns {
+            None => open().map_err(|e| agent_err(format!("netpol backend: {e}"))),
+            Some(ns) => rk_cni::run_in_netns(&ns, move || {
+                open().map_err(|e| rk_cni::CniError::netns("netpol backend", e.to_string()))
+            })
+            .map_err(|e| agent_err(format!("netpol backend in netns {}: {e}", ns.display()))),
+        }
+    };
+    let mut ncfg = NetpolControllerConfig::for_node(cfg.node_name.clone());
+    ncfg.extra_gate_cidrs
+        .extend(cfg.pod_cidr.as_deref().and_then(Cidr::parse));
+    let marker = netpol_marker(&cfg.node_name);
+    let (handle, task, failed) = match &cfg.network_policy {
+        AgentNetpol::Off => return Ok(None),
+        AgentNetpol::OffRemoveStale => {
+            let removed = blocking(|| {
+                let backend = NetlinkNftBackend::open()
+                    .map_err(|e| agent_err(format!("netpol cleanup: {e}")))?;
+                NetpolApplier::remove_table(&backend)
+                    .map_err(|e| agent_err(format!("netpol cleanup: {e}")))
+            })
+            .await;
+            if let Err(e) = removed {
+                rustkube_server_single::log::warn("agent", "netpol_cleanup", e.to_string());
+            }
+            return Ok(None);
+        }
+        AgentNetpol::Native | AgentNetpol::NativeInNetns(_) => {
+            let netns = match &cfg.network_policy {
+                AgentNetpol::NativeInNetns(p) => Some(p.clone()),
+                _ => None,
+            };
+            let (own, backend, bridge) = blocking(move || ownership_and_backend(netns)).await?;
+            if let Some(why) = bridge.failure() {
+                rustkube_server_single::log::error(
+                    "agent",
+                    "netpol_degraded",
+                    format!(
+                        "error={} impact={} fix={}",
+                        rustkube_server_single::log::quote_value(why),
+                        rustkube_server_single::log::quote_value(
+                            "same-node bridged pod traffic is NOT enforced"
+                        ),
+                        rustkube_server_single::log::quote_value(BRIDGE_NF_FIX)
+                    ),
+                );
+            }
+            let ctl = NetpolController::new(ncfg, backend, marker)
+                .map_err(|e| agent_err(format!("netpol: {e}")))?
+                .with_precondition_failure(bridge.failure().is_some());
+            spawn_netpol(ctl, own, client.clone(), shutdown)
+        }
+        AgentNetpol::Fake(backend) => {
+            let own = backend
+                .acquire_table_ownership(NETPOL_TABLE)
+                .map_err(|e| agent_err(format!("netpol ownership: {e}")))?;
+            let ctl = NetpolController::new(ncfg, Arc::clone(backend), marker)
+                .map_err(|e| agent_err(format!("netpol: {e}")))?;
+            spawn_netpol(ctl, own, client.clone(), shutdown)
+        }
+    };
+    match tokio::time::timeout(NETPOL_FIRST_SYNC_TIMEOUT, handle.wait_synced()).await {
+        Ok(true) => Ok(Some((handle, task, failed))),
+        Ok(false) => {
+            let why = task
+                .await
+                .map_err(|e| agent_err(format!("netpol task: {e}")))?
+                .err()
+                .map_or_else(|| "exited".to_owned(), |e| e.to_string());
+            Err(agent_err(format!(
+                "NetworkPolicy controller failed before its first sync: {why}"
+            )))
+        }
+        Err(_) => {
+            task.abort();
+            Err(agent_err(
+                "timed out waiting for the first NetworkPolicy sync",
+            ))
+        }
+    }
+}
+
+fn spawn_netpol<B: NftBackend + Send + 'static>(
+    ctl: NetpolController<B>,
+    ownership: TableOwnership,
+    client: RemoteClient,
+    shutdown: ShutdownSignal,
+) -> NetpolTask {
+    let handle = ctl.handle();
+    let (task, failed) = supervised(async move {
+        let _ownership = ownership;
+        let factory = SharedInformerFactory::new(client);
+        Box::pin(ctl.run(&factory, shutdown))
+            .await
+            .map_err(|e| agent_err(format!("netpol: {e}")))
+    });
+    (handle, task, failed)
+}
+
 /// Starts `rk-proxy` over the agent's mTLS client (`None` when disabled):
 /// table ownership first (before any netlink write; a second live proxy
 /// for the same table fails here), then the backend, then the persisted
@@ -2883,8 +3091,11 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
             |a| a.port(),
         );
     let (kubelet, runtime) = AgentKubelet::build(&cfg, client.clone(), published_port)?;
-    kubelet.start().await?;
     let bg = ShutdownController::new();
+    // Before the kubelet starts any pod: the first NetworkPolicy sync (and
+    // with it the fail-closed gate) is in place, or the agent does not start.
+    let netpol = Box::pin(start_netpol(&cfg, &client, bg.signal())).await?;
+    kubelet.start().await?;
     let (endpoint, endpoint_state) = start_endpoint(
         &cfg, node_ip, plan, listener, &client, &kubelet, runtime, &bg,
     )
@@ -2924,6 +3135,7 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
         bg,
         rotator,
         proxy,
+        netpol,
         endpoint,
         endpoint_state,
     })
@@ -3381,6 +3593,32 @@ mod tests {
         let mut both = base.to_vec();
         both.extend_from_slice(&["--enable-proxy", "--disable-proxy"]);
         assert!(parse_args(&args(&both)).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn network_policy_defaults_off() {
+        let base = ["--bootstrap-kubeconfig", "k", "--node-name", "w"];
+        let parse = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            match parse_args(&args(&a)) {
+                Ok(AgentCommand::Run(cfg)) => format!("{:?}", cfg.network_policy),
+                other => unreachable!("unexpected parse result: {other:?}"),
+            }
+        };
+        assert_eq!(parse(&[]), "OffRemoveStale");
+        assert_eq!(parse(&["--network-policy", "native"]), "Native");
+        assert_eq!(parse(&["--fake-runtime"]), "Off");
+        assert_eq!(parse(&["--network-policy", "off"]), "OffRemoveStale");
+        assert_eq!(
+            parse(&["--fake-runtime", "--network-policy=native"]),
+            "Native"
+        );
+        let mut bad = base.to_vec();
+        bad.extend_from_slice(&["--network-policy", "calico"]);
+        assert!(parse_args(&args(&bad)).is_err());
+        assert!(USAGE.contains("--network-policy"));
     }
 
     /// `--cluster-dns` / `--cluster-domain` / `--resolv-conf` (upstream
