@@ -2111,17 +2111,18 @@ async fn no_local_csi_with_relative_data_dir_starts_twice_and_serves_discovery()
             buf
         });
 
-        let ready_line = tokio::time::timeout(Duration::from_secs(60), rx)
-            .await
-            .unwrap_or_else(|_| panic!("attempt {attempt}: timed out waiting for server ready"))
-            .unwrap_or_else(|_| {
+        let ready_line = match tokio::time::timeout(Duration::from_secs(60), rx).await {
+            Err(_) => panic!("attempt {attempt}: timed out waiting for server ready"),
+            Ok(Ok(line)) => line,
+            Ok(Err(_)) => {
                 let status = child.wait().ok();
                 let out_s = out_t.join().unwrap_or_default();
                 let err_s = err_t.join().unwrap_or_default();
                 panic!(
                     "attempt {attempt}: server exited before ready ({status:?}):\nstdout:\n{out_s}\nstderr:\n{err_s}"
                 );
-            });
+            }
+        };
         let api_url = ready_line
             .split_whitespace()
             .find_map(|tok| tok.strip_prefix("api="))
