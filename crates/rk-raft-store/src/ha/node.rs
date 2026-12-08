@@ -2610,9 +2610,10 @@ impl RaftNode {
         let voters = self.membership.voters();
         let votes = match self.role {
             Role::Follower => 0,
-            Role::PreCandidate | Role::Candidate => {
-                voters.iter().filter(|v| self.votes.get(v) == Some(&true)).count()
-            }
+            Role::PreCandidate | Role::Candidate => voters
+                .iter()
+                .filter(|v| self.votes.get(v) == Some(&true))
+                .count(),
             Role::Leader => voters.iter().filter(|&&v| self.recently_active(v)).count(),
         };
         let quorum = if self.role == Role::Follower {

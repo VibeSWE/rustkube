@@ -371,7 +371,10 @@ mod tests {
         };
         assert!(o.is_warning());
         assert_eq!(o.event(), "wal_slow_persist");
-        assert_eq!(o.to_string(), "node_id=3 fsync_ms=450 jobs=2 hard_state=true");
+        assert_eq!(
+            o.to_string(),
+            "node_id=3 fsync_ms=450 jobs=2 hard_state=true"
+        );
         let r = RaftObservation::ReadsFailed {
             node_id: 1,
             count: 4,
@@ -380,6 +383,9 @@ mod tests {
             leader: 0,
         };
         assert_eq!(r.event(), "read_barrier_failed");
-        assert_eq!(r.to_string(), "node_id=1 count=4 term=7 role=candidate leader=0");
+        assert_eq!(
+            r.to_string(),
+            "node_id=1 count=4 term=7 role=candidate leader=0"
+        );
     }
 }

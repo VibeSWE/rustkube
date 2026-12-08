@@ -50,9 +50,15 @@ fn elect() -> (RaftNode, u64) {
     n.step(msg(2, 1, MsgBody::Heartbeat { commit: 0, ctx: 0 }));
     let t = pop(&mut n);
     assert_eq!(t.reason, TransitionReason::HigherTermLeader);
-    assert_eq!((t.old_term, t.new_term, t.old_leader, t.new_leader), (0, 1, 0, 2));
+    assert_eq!(
+        (t.old_term, t.new_term, t.old_leader, t.new_leader),
+        (0, 1, 0, 2)
+    );
     assert_eq!(t.event(), "leader_changed");
-    assert!(n.pop_transition().is_none(), "same-term leader contact is no transition");
+    assert!(
+        n.pop_transition().is_none(),
+        "same-term leader contact is no transition"
+    );
 
     let mut waited = 0;
     while n.role() == Role::Follower {
@@ -63,8 +69,15 @@ fn elect() -> (RaftNode, u64) {
     let t = pop(&mut n);
     assert_eq!(t.event(), "pre_vote_started");
     assert_eq!(t.reason, TransitionReason::ElectionTimeout);
-    assert_eq!((t.old_role, t.new_role), (Role::Follower, Role::PreCandidate));
-    assert_eq!((t.old_term, t.new_term), (1, 1), "a pre-vote never bumps the term");
+    assert_eq!(
+        (t.old_role, t.new_role),
+        (Role::Follower, Role::PreCandidate)
+    );
+    assert_eq!(
+        (t.old_term, t.new_term),
+        (1, 1),
+        "a pre-vote never bumps the term"
+    );
     assert_eq!((t.old_leader, t.new_leader), (2, 0));
     assert_eq!(t.elapsed_ticks, waited, "time spent following leader 2");
     assert_eq!(t.idle_ticks, waited, "time since leader 2's last heartbeat");
@@ -81,7 +94,10 @@ fn elect() -> (RaftNode, u64) {
     let t = pop(&mut n);
     assert_eq!(t.event(), "election_started");
     assert_eq!(t.reason, TransitionReason::PreVoteWon);
-    assert_eq!((t.old_role, t.new_role), (Role::PreCandidate, Role::Candidate));
+    assert_eq!(
+        (t.old_role, t.new_role),
+        (Role::PreCandidate, Role::Candidate)
+    );
     assert_eq!((t.old_term, t.new_term), (1, 2));
     assert_eq!((t.votes, t.quorum), (2, 2));
     assert_eq!(t.elapsed_ticks, 0);
@@ -100,7 +116,10 @@ fn elect() -> (RaftNode, u64) {
     assert_eq!((t.old_role, t.new_role), (Role::Candidate, Role::Leader));
     assert_eq!((t.old_term, t.new_term, t.new_leader), (2, 2, 1));
     assert_eq!((t.votes, t.quorum), (2, 2));
-    assert_eq!(t.idle_ticks, waited, "no leader contact since leader 2's heartbeat");
+    assert_eq!(
+        t.idle_ticks, waited,
+        "no leader contact since leader 2's heartbeat"
+    );
     assert!(n.is_leader());
     assert!(n.pop_transition().is_none());
     (n, waited)
@@ -130,8 +149,15 @@ fn check_quorum_loss_records_the_step_down_with_active_voters() {
     assert_eq!((t.old_leader, t.new_leader), (1, 0));
     assert_eq!(t.elapsed_ticks, ticks, "time as leader");
     assert_eq!(ticks, 2 * window);
-    assert_eq!(t.idle_ticks, window, "since the last window that saw a quorum");
-    assert_eq!((t.votes, t.quorum), (1, 2), "only the leader itself was active");
+    assert_eq!(
+        t.idle_ticks, window,
+        "since the last window that saw a quorum"
+    );
+    assert_eq!(
+        (t.votes, t.quorum),
+        (1, 2),
+        "only the leader itself was active"
+    );
 }
 
 #[test]
@@ -153,12 +179,18 @@ fn higher_term_rpc_and_new_leader_discovery_are_recorded() {
     let t = pop(&mut n);
     assert_eq!(t.event(), "leader_changed");
     assert_eq!(t.reason, TransitionReason::LeaderDiscovered);
-    assert_eq!((t.old_term, t.new_term, t.old_leader, t.new_leader), (7, 7, 0, 3));
+    assert_eq!(
+        (t.old_term, t.new_term, t.old_leader, t.new_leader),
+        (7, 7, 0, 3)
+    );
 
     n.step(msg(2, 9, MsgBody::Heartbeat { commit: 0, ctx: 0 }));
     let t = pop(&mut n);
     assert_eq!(t.reason, TransitionReason::HigherTermLeader);
-    assert_eq!((t.old_term, t.new_term, t.old_leader, t.new_leader), (7, 9, 3, 2));
+    assert_eq!(
+        (t.old_term, t.new_term, t.old_leader, t.new_leader),
+        (7, 9, 3, 2)
+    );
     assert!(n.pop_transition().is_none());
 }
 
@@ -173,7 +205,11 @@ fn undrained_transitions_stay_bounded() {
         kept.push(t);
     }
     assert_eq!(kept.len(), MAX_PENDING_TRANSITIONS);
-    assert_eq!(kept.last().map(|t| t.new_term), Some(200), "the newest are kept");
+    assert_eq!(
+        kept.last().map(|t| t.new_term),
+        Some(200),
+        "the newest are kept"
+    );
 }
 
 struct NoPeers;
@@ -212,9 +248,15 @@ fn store_observer_sees_the_sole_voter_election() {
     store.shutdown();
     assert_eq!(elected.tick_ms, 5);
     assert_eq!(elected.transition.reason, TransitionReason::QuorumWon);
-    assert_eq!((elected.transition.votes, elected.transition.quorum), (1, 1));
+    assert_eq!(
+        (elected.transition.votes, elected.transition.quorum),
+        (1, 1)
+    );
     let line = RaftObservation::Transition(elected).to_string();
-    assert!(line.starts_with("node_id=1 old_role=candidate new_role=leader "), "{line}");
+    assert!(
+        line.starts_with("node_id=1 old_role=candidate new_role=leader "),
+        "{line}"
+    );
     assert!(line.contains(" reason=quorum_won elapsed_ms="), "{line}");
     let sole = |o: &RaftObservation| match o {
         RaftObservation::Transition(t) => t.transition.reason == TransitionReason::SoleVoter,

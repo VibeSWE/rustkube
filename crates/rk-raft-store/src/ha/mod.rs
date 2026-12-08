@@ -13,7 +13,7 @@
 //! | zstd snapshot envelope with CRC32C, WAL floor and membership | [`snapshot`] | checkpoint store |
 //! | TCP + rustls TLS 1.3 mutual-auth transport | [`tls::TlsTransport`] | sockets |
 //! | threads + [`rk_store_api::KvStore`] + admin API | [`HaRaftStore`] | all of the above |
-| cold-path election / leader-change / slow-WAL observations | [`observe`] | callback |
+//! | cold-path election / leader-change / slow-WAL observations | [`observe`] | callback |
 //!
 //! ## Safety invariants
 //!
