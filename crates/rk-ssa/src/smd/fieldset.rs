@@ -269,6 +269,27 @@ impl FieldSet {
         self.children.iter()
     }
 
+    /// Removes `prefix` and every path below it, dropping a child emptied on
+    /// the way: in place, the content of `self.recursive_difference(s)` for
+    /// the set `s` = `{prefix}` (whose only member is `prefix`).
+    pub(crate) fn remove_prefix(&mut self, prefix: &[PathElement]) {
+        match prefix {
+            [] => {}
+            [last] => {
+                self.members.remove(last);
+                self.children.remove(last);
+            }
+            [first, rest @ ..] => {
+                if let Some(c) = self.children.get_mut(first) {
+                    c.remove_prefix(rest);
+                    if c.is_empty() {
+                        self.children.remove(first);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn insert_member(&mut self, pe: PathElement) {
         self.members.insert(pe);
     }

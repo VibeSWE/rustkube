@@ -1914,3 +1914,69 @@ fn scale_versions_transfers_ownership_across_parent_api_versions() {
         "retired/undeclared version must be dropped on /scale write: {out:?}"
     );
 }
+
+/// `(fieldsV1, rendered paths)` of each set of a comparison.
+fn cmp_view(c: &super::walk::Comparison) -> [(Vec<u8>, Vec<String>); 3] {
+    [&c.added, &c.modified, &c.removed].map(|s| {
+        (
+            s.to_fields_v1(),
+            s.paths().iter().map(ToString::to_string).collect(),
+        )
+    })
+}
+
+/// Comparing tracked objects in place and dropping
+/// `.metadata.managedFields` is exactly comparing their stripped clones,
+/// whatever `metadata` holds on either side.
+#[test]
+fn compare_without_managed_fields_matches_stripped_clones() {
+    let mf = r#"[{"manager":"m","operation":"Update","fieldsV1":{"f:data":{"f:x":{}}}}]"#;
+    let mf2 = r#"[{"manager":"n","operation":"Apply"}]"#;
+    let metas = [
+        None,
+        Some("{}".to_owned()),
+        Some(format!(r#"{{"managedFields":{mf}}}"#)),
+        Some(format!(r#"{{"managedFields":{mf2}}}"#)),
+        Some(r#"{"managedFields":null}"#.to_owned()),
+        Some(r#"{"managedFields":{"a":1}}"#.to_owned()),
+        Some(r#"{"name":"cm","labels":{"a":"1"}}"#.to_owned()),
+        Some(format!(r#"{{"name":"cm","managedFields":{mf}}}"#)),
+        Some(format!(
+            r#"{{"name":"cm2","labels":{{"a":"2"}},"managedFields":{mf2}}}"#
+        )),
+        Some(r#""str""#.to_owned()),
+        Some("null".to_owned()),
+        Some("[]".to_owned()),
+    ];
+    let mut objs = vec![v("{}"), v("[]"), v("1"), v("null")];
+    for meta in &metas {
+        for data in ["", r#","data":{"x":"1"}"#, r#","data":{"x":"2","y":"3"}"#] {
+            let meta = meta
+                .as_ref()
+                .map(|m| format!(r#","metadata":{m}"#))
+                .unwrap_or_default();
+            objs.push(v(&format!(
+                r#"{{"apiVersion":"v1","kind":"ConfigMap"{meta}{data}}}"#
+            )));
+        }
+    }
+    let t = cm_target("m");
+    let d = desc::<ConfigMap>();
+    let (reg, ty) = (d.registry(), super::schema::root(d.registry(), d.msg()));
+    for a in &objs {
+        for b in &objs {
+            let (mut sa, mut sb) = (a.clone(), b.clone());
+            strip_managed_fields(&mut sa);
+            strip_managed_fields(&mut sb);
+            let want = super::walk::compare(reg, ty, &sa, &sb);
+            let got = super::managed::compare_without_managed_fields(&t, a, b);
+            assert_eq!(
+                cmp_view(&got),
+                cmp_view(&want),
+                "{} -> {}",
+                String::from_utf8_lossy(&a.to_json()),
+                String::from_utf8_lossy(&b.to_json())
+            );
+        }
+    }
+}

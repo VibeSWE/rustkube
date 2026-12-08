@@ -385,6 +385,87 @@ pub fn strip_managed_fields(v: &mut Value) {
     }
 }
 
+/// `v` cloned with [`strip_managed_fields`] applied, without deep-copying
+/// the dropped list first (the tracked values carry the whole
+/// `managedFields` tree, often larger than the spec).
+fn clone_without_managed_fields(v: &Value) -> Value {
+    let Some(root) = v.as_map() else {
+        return v.clone();
+    };
+    let Some(Value::Map(meta)) = root.get("metadata") else {
+        return v.clone();
+    };
+    if !meta.contains_key("managedFields") {
+        return v.clone();
+    }
+    Value::Map(
+        root.iter()
+            .map(|(k, x)| {
+                let x = if k.as_str() == "metadata" {
+                    Value::Map(
+                        meta.iter()
+                            .filter(|(mk, _)| mk.as_str() != "managedFields")
+                            .map(|(mk, mv)| (mk.clone(), mv.clone()))
+                            .collect(),
+                    )
+                } else {
+                    x.clone()
+                };
+                (k.clone(), x)
+            })
+            .collect(),
+    )
+}
+
+/// `.metadata.managedFields`.
+fn managed_fields_path() -> [PathElement; 2] {
+    [
+        PathElement::field("metadata"),
+        PathElement::field("managedFields"),
+    ]
+}
+
+/// `true` for an object whose `metadata` is an object or absent.
+///
+/// For two such values, [`compare`] of the values as they are followed by
+/// dropping `.metadata.managedFields` and everything below it from the
+/// added / modified / removed sets is exactly [`compare`] of their
+/// [`strip_managed_fields`] copies: stripping removes only that one member
+/// of a `metadata` map (never `metadata` itself, so the root keys, the
+/// `metadata` presence on each side and its post-item hook are unchanged);
+/// every other member is compared identically; and when stripping empties
+/// `metadata` on both sides, the stripped leaf comparison of two empty
+/// maps (or of a map against an absent `metadata`) reports exactly what
+/// the unstripped walk reports outside the dropped subtree. The guard
+/// excludes the one shape where that fails (a non-map `metadata` against
+/// a map one), which falls back to stripping clones.
+fn strippable_in_place(v: &Value) -> bool {
+    v.as_map()
+        .is_some_and(|m| matches!(m.get("metadata"), None | Some(Value::Map(_))))
+}
+
+/// [`compare`] of `live` and `new` with `metadata.managedFields` stripped
+/// from both, without cloning either object when both are
+/// [`strippable_in_place`].
+pub(super) fn compare_without_managed_fields(
+    t: &Target<'_>,
+    live: &Value,
+    new: &Value,
+) -> Comparison {
+    let (reg, ty) = (t.reg(), t.ty());
+    if strippable_in_place(live) && strippable_in_place(new) {
+        let mut cmp = compare(reg, ty, live, new);
+        let mf = managed_fields_path();
+        cmp.added.remove_prefix(&mf);
+        cmp.modified.remove_prefix(&mf);
+        cmp.removed.remove_prefix(&mf);
+        return cmp;
+    }
+    let live = clone_without_managed_fields(live);
+    let new = clone_without_managed_fields(new);
+    compare(reg, ty, &live, &new)
+}
+
 /// One field-manager conflict.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conflict {
@@ -504,8 +585,20 @@ fn update_owners(
     me: &ManagerId,
     force: bool,
 ) -> Result<Comparison, Vec<(ManagerId, Path)>> {
+    let cmp = compare(t.reg(), t.ty(), live, new);
+    update_owners_from(t, cmp, managed, me, force)
+}
+
+/// [`update_owners`] given the comparison of `live` and `new` (which does
+/// not depend on `managed`).
+fn update_owners_from(
+    t: &Target<'_>,
+    mut cmp: Comparison,
+    managed: &mut Managed,
+    me: &ManagerId,
+    force: bool,
+) -> Result<Comparison, Vec<(ManagerId, Path)>> {
     drop_other_group_managers(t, managed);
-    let mut cmp = compare(t.reg(), t.ty(), live, new);
     cmp.added = t.scope.filter(&cmp.added);
     cmp.modified = t.scope.filter(&cmp.modified);
     cmp.removed = t.scope.filter(&cmp.removed);
@@ -688,8 +781,7 @@ pub fn apply(
     }
     let initial_managed = decode(live_managed)
         .map_err(|e| internal(format!("failed to decode managed fields: {e}")))?;
-    let mut live = live.clone();
-    strip_managed_fields(&mut live);
+    let live = clone_without_managed_fields(live);
     let (reg, ty) = (t.reg(), t.ty());
     let mut walker = ToSet::new(reg);
     walker.walk(ty, config, &mut Vec::new());
@@ -1232,17 +1324,14 @@ pub fn track_update(t: &Target<'_>, input: &UpdateInput<'_>) -> Tracked {
     if managed.is_empty() && !input.live_uid.is_empty() {
         return Tracked::Managed(Vec::new());
     }
-    let mut live = input.live.clone();
-    strip_managed_fields(&mut live);
-    let mut new = input.new.clone();
-    strip_managed_fields(&mut new);
+    let cmp = compare_without_managed_fields(t, input.live, input.new);
     let cur = ManagerId::new(
         "\u{0}current-operation",
         OPERATION_UPDATE,
         t.api_version,
         "",
     );
-    let Ok(cmp) = update_owners(t, &live, &new, &mut managed, &cur, true) else {
+    let Ok(cmp) = update_owners_from(t, cmp, &mut managed, &cur, true) else {
         return Tracked::Untouched;
     };
     let mut took = t.scope.filter(&cmp.modified.union(&cmp.added));
