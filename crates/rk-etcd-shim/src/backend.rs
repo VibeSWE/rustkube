@@ -465,19 +465,22 @@ impl<S: KvStore> EtcdBackend<S> {
     }
 
     /// Convert a [`KvEntry`] to an etcd [`KeyValue`], omitting value bytes when `keys_only` is true.
+    ///
+    /// The key and value share the entry's [`Bytes`] buffers (a reference-count
+    /// bump, no copy).
     pub fn entry_to_kv_opts(&self, entry: &KvEntry, keys_only: bool) -> KeyValue {
         let lease = self
             .leases
             .lease_for_key_rev(&entry.key, entry.mod_rev.get());
         KeyValue {
-            key: entry.key.to_vec(),
+            key: entry.key.clone(),
             create_revision: entry.create_rev.get() as i64,
             mod_revision: entry.mod_rev.get() as i64,
             version: entry.version as i64,
             value: if keys_only {
-                Vec::new()
+                Bytes::new()
             } else {
-                entry.value.to_vec()
+                entry.value.clone()
             },
             lease,
         }
@@ -686,7 +689,7 @@ impl<S: KvStore> EtcdBackend<S> {
                 (v, page.rev.get())
             }
         };
-        let mut merged: BTreeMap<Vec<u8>, KeyValue> = base_kvs
+        let mut merged: BTreeMap<Bytes, KeyValue> = base_kvs
             .into_iter()
             .map(|kv| (kv.key.clone(), kv))
             .collect();
@@ -700,10 +703,10 @@ impl<S: KvStore> EtcdBackend<S> {
                     if opts.materialize_keys_only {
                         kv.value.clear();
                     }
-                    merged.insert(k.to_vec(), kv);
+                    merged.insert(k.clone(), kv);
                 }
                 None => {
-                    merged.remove(k.as_ref());
+                    merged.remove(k);
                 }
             }
         }
@@ -1418,13 +1421,13 @@ impl<S: KvStore> EtcdBackend<S> {
         };
 
         let predicted_kv = KeyValue {
-            key: p.key.clone(),
+            key: key_bytes.clone(),
             create_revision: existing
                 .as_ref()
                 .map_or(next_rev as i64, |e| e.create_rev.get() as i64),
             mod_revision: next_rev as i64,
             version: existing.as_ref().map_or(1, |e| e.version as i64 + 1),
-            value: value.to_vec(),
+            value: value.clone(),
             lease: lease_id,
         };
         plan.overlay.insert(key_bytes.clone(), Some(predicted_kv));
@@ -1589,7 +1592,8 @@ impl<S: KvStore> EtcdBackend<S> {
                         Some(etcdserverpb::compare::TargetUnion::Value(v)) => v.as_slice(),
                         _ => b"",
                     };
-                    kv.value.as_slice().cmp(expected)
+                    let actual: &[u8] = &kv.value;
+                    actual.cmp(expected)
                 }
             };
             if !eval_ord(ord, result_op) {

@@ -294,11 +294,11 @@ mod tests {
 
     fn kv(key: &[u8], version: i64, create: i64, mod_rev: i64) -> KeyValue {
         KeyValue {
-            key: key.to_vec(),
+            key: bytes::Bytes::copy_from_slice(key),
             create_revision: create,
             mod_revision: mod_rev,
             version,
-            value: key.to_vec(),
+            value: bytes::Bytes::copy_from_slice(key),
             lease: 0,
         }
     }

@@ -1118,11 +1118,11 @@ fn convert_watch_event<S: KvStore>(
             Some(mvccpb::Event {
                 r#type: EventType::Delete as i32,
                 kv: Some(KeyValue {
-                    key: prev.key.to_vec(),
+                    key: prev.key.clone(),
                     create_revision: 0,
                     mod_revision: del_rev.get() as i64,
                     version: 0,
-                    value: Vec::new(),
+                    value: bytes::Bytes::new(),
                     lease: 0,
                 }),
                 prev_kv: ctx.prev_kv.then(|| ctx.backend.entry_to_kv(prev)),

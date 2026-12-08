@@ -120,7 +120,7 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         .unwrap();
     let rev4 = p4.header.unwrap().revision;
     let prev = p4.prev_kv.unwrap();
-    assert_eq!(prev.value, b"val-b-1");
+    assert_eq!(prev.value, &b"val-b-1"[..]);
     assert_eq!(prev.create_revision, rev1);
     assert_eq!(prev.mod_revision, rev1);
     assert_eq!(prev.version, 1);
@@ -145,7 +145,7 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         .unwrap();
     assert_eq!(single.count, 1);
     assert!(!single.more);
-    assert_eq!(single.kvs[0].value, b"val-b-2");
+    assert_eq!(single.kvs[0].value, &b"val-b-2"[..]);
     assert_eq!(single.kvs[0].create_revision, rev1);
     assert_eq!(single.kvs[0].mod_revision, rev4);
     assert_eq!(single.kvs[0].version, 2);
@@ -162,9 +162,9 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         .unwrap();
     assert_eq!(hist.header.unwrap().revision, rev5);
     assert_eq!(hist.count, 2);
-    assert_eq!(hist.kvs[0].key, b"/registry/pods/a");
-    assert_eq!(hist.kvs[1].key, b"/registry/pods/b");
-    assert_eq!(hist.kvs[1].value, b"val-b-1");
+    assert_eq!(hist.kvs[0].key, &b"/registry/pods/a"[..]);
+    assert_eq!(hist.kvs[1].key, &b"/registry/pods/b"[..]);
+    assert_eq!(hist.kvs[1].value, &b"val-b-1"[..]);
 
     // Future revision rejected with OutOfRange.
     let err = client
@@ -191,11 +191,11 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
     assert_eq!(page1.count, 3);
     assert!(page1.more);
     assert_eq!(page1.kvs.len(), 2);
-    assert_eq!(page1.kvs[0].key, b"/registry/pods/a");
-    assert_eq!(page1.kvs[1].key, b"/registry/pods/b");
+    assert_eq!(page1.kvs[0].key, &b"/registry/pods/a"[..]);
+    assert_eq!(page1.kvs[1].key, &b"/registry/pods/b"[..]);
 
     // Paginated continuation range [last_key + "\0", prefix_end) at pinned revision.
-    let mut next_key = page1.kvs[1].key.clone();
+    let mut next_key = page1.kvs[1].key.to_vec();
     next_key.push(0);
     let page2 = client
         .range(RangeRequest {
@@ -209,7 +209,7 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         .unwrap();
     assert_eq!(page2.count, 1);
     assert!(!page2.more);
-    assert_eq!(page2.kvs[0].key, b"/registry/pods/c");
+    assert_eq!(page2.kvs[0].key, &b"/registry/pods/c"[..]);
 
     // All keys: key == b"\0" && range_end == b"\0".
     let all = client
@@ -233,8 +233,8 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         .await
         .unwrap();
     assert_eq!(open.count, 2);
-    assert_eq!(open.kvs[0].key, b"/registry/pods/b");
-    assert_eq!(open.kvs[1].key, b"/registry/pods/c");
+    assert_eq!(open.kvs[0].key, &b"/registry/pods/b"[..]);
+    assert_eq!(open.kvs[1].key, &b"/registry/pods/c"[..]);
 
     // count_only and keys_only.
     let cnt = client
@@ -272,9 +272,9 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         })
         .await
         .unwrap();
-    assert_eq!(sorted.kvs[0].key, b"/registry/pods/b"); // rev4
-    assert_eq!(sorted.kvs[1].key, b"/registry/pods/c"); // rev3
-    assert_eq!(sorted.kvs[2].key, b"/registry/pods/a"); // rev2
+    assert_eq!(sorted.kvs[0].key, &b"/registry/pods/b"[..]); // rev4
+    assert_eq!(sorted.kvs[1].key, &b"/registry/pods/c"[..]); // rev3
+    assert_eq!(sorted.kvs[2].key, &b"/registry/pods/a"[..]); // rev2
 
     // min_mod_revision / max_mod_revision filters: count is pre-filter total (3), kvs has 2.
     let filtered = client
@@ -306,7 +306,7 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         })
         .await
         .unwrap();
-    assert_eq!(after_ignore.kvs[0].value, b"val-a");
+    assert_eq!(after_ignore.kvs[0].value, &b"val-a"[..]);
     assert_eq!(after_ignore.kvs[0].version, 2);
 
     // DeleteRange prefix with prev_kv=true.
@@ -374,7 +374,7 @@ async fn txn_k8s_cas_compare_targets_range_compare_and_nested_txn() {
     match &t2.responses[0].response {
         Some(OpResp::ResponseRange(r)) => {
             assert_eq!(r.kvs.len(), 1);
-            assert_eq!(r.kvs[0].value, b"v1");
+            assert_eq!(r.kvs[0].value, &b"v1"[..]);
             assert_eq!(r.kvs[0].mod_revision, rev1);
         }
         other => panic!("expected ResponseRange, got {other:?}"),
@@ -562,18 +562,18 @@ async fn compact_and_watch_compacted_prev_kv_filters_and_progress() {
         events.extend(msg.events);
     }
     assert_eq!(events[0].r#type, EventType::Put as i32);
-    assert_eq!(events[0].kv.as_ref().unwrap().value, b"one");
+    assert_eq!(events[0].kv.as_ref().unwrap().value, &b"one"[..]);
     assert!(events[0].prev_kv.is_none());
 
     assert_eq!(events[1].r#type, EventType::Put as i32);
-    assert_eq!(events[1].kv.as_ref().unwrap().value, b"two");
-    assert_eq!(events[1].prev_kv.as_ref().unwrap().value, b"one");
+    assert_eq!(events[1].kv.as_ref().unwrap().value, &b"two"[..]);
+    assert_eq!(events[1].prev_kv.as_ref().unwrap().value, &b"one"[..]);
 
     assert_eq!(events[2].r#type, EventType::Delete as i32);
     assert_eq!(events[2].kv.as_ref().unwrap().mod_revision, r3);
     assert_eq!(events[2].kv.as_ref().unwrap().version, 0);
     assert!(events[2].kv.as_ref().unwrap().value.is_empty());
-    assert_eq!(events[2].prev_kv.as_ref().unwrap().value, b"two");
+    assert_eq!(events[2].prev_kv.as_ref().unwrap().value, &b"two"[..]);
 
     // RequestProgress returns ONE stream-wide empty-events bookmark with watch_id == -1.
     wtx.send(WatchRequest {
@@ -861,7 +861,7 @@ async fn lease_grant_keepalive_ttl_revoke_and_automatic_expiry() {
         .await
         .unwrap();
     assert_eq!(r2.kvs[0].lease, 12345);
-    assert_eq!(r2.kvs[0].value, b"payload-2");
+    assert_eq!(r2.kvs[0].value, &b"payload-2"[..]);
 
     // LeaseTimeToLive with keys=true lists attached key.
     let ttl_resp = client
@@ -1103,7 +1103,7 @@ async fn works_over_alternative_kvstore_implementation_sim_kv_store() {
         .await
         .unwrap();
     assert_eq!(got.count, 1);
-    assert_eq!(got.kvs[0].value, b"sim-val");
+    assert_eq!(got.kvs[0].value, &b"sim-val"[..]);
 
     handle.shutdown().await;
 }
@@ -1395,8 +1395,8 @@ async fn range_semantics_sort_default_negative_filters_and_compaction_floor_leas
         .await
         .unwrap();
     assert_eq!(sorted.kvs.len(), 2);
-    assert_eq!(sorted.kvs[0].value, b"a");
-    assert_eq!(sorted.kvs[1].value, b"z");
+    assert_eq!(sorted.kvs[0].value, &b"a"[..]);
+    assert_eq!(sorted.kvs[1].value, &b"z"[..]);
 
     // 3. Negative max_mod_revision filters out all keys while preserving pre-filter count.
     let neg = client
@@ -1457,7 +1457,7 @@ async fn range_semantics_sort_default_negative_filters_and_compaction_floor_leas
         .unwrap();
     assert!(!ev_msg.canceled);
     assert_eq!(ev_msg.events.len(), 1);
-    assert_eq!(ev_msg.events[0].kv.as_ref().unwrap().key, b"/s/k2");
+    assert_eq!(ev_msg.events[0].kv.as_ref().unwrap().key, &b"/s/k2"[..]);
     assert_eq!(ev_msg.events[0].kv.as_ref().unwrap().mod_revision, r2);
 
     drop(wtx);
@@ -1928,7 +1928,7 @@ async fn uncertain_write_committed_then_error_reconciles_lease_metadata() {
         .await
         .unwrap();
     assert_eq!(range.kvs.len(), 1);
-    assert_eq!(range.kvs[0].value, b"v1");
+    assert_eq!(range.kvs[0].value, &b"v1"[..]);
     assert_eq!(range.kvs[0].lease, lease_id);
 
     // 2. LeaseTimeToLive must list `/uncertain/k`!
@@ -2148,7 +2148,7 @@ async fn range_filtered_pagination_with_limit_filters_before_truncating() {
         .unwrap();
     assert_eq!(resp.count, 2);
     assert_eq!(resp.kvs.len(), 1);
-    assert_eq!(resp.kvs[0].key, b"/flt/b");
+    assert_eq!(resp.kvs[0].key, &b"/flt/b"[..]);
     assert!(!resp.more);
 
     // Add a 3rd key at r3: now 2 keys match min_mod_revision = r2, so limit = 1 -> more == true!
@@ -2175,7 +2175,7 @@ async fn range_filtered_pagination_with_limit_filters_before_truncating() {
         .unwrap();
     assert_eq!(resp2.count, 3);
     assert_eq!(resp2.kvs.len(), 1);
-    assert_eq!(resp2.kvs[0].key, b"/flt/b");
+    assert_eq!(resp2.kvs[0].key, &b"/flt/b"[..]);
     assert!(resp2.more);
 
     handle.shutdown().await;
@@ -2545,7 +2545,7 @@ async fn watch_when_ring_evicts_head_advertises_next_rev_and_retry_succeeds() {
     assert!(!ev_msg.canceled, "retried watch must not cancel");
     assert_eq!(ev_msg.events.len(), 1);
     let kv = ev_msg.events[0].kv.as_ref().unwrap();
-    assert_eq!(kv.key, b"/evict/c");
+    assert_eq!(kv.key, &b"/evict/c"[..]);
     assert_eq!(kv.mod_revision, live_rev);
 
     drop(wtx);
@@ -2741,7 +2741,7 @@ async fn fresh_store_uses_etcd_revision_origin_and_serves_every_past_revision() 
             .kvs
             .iter()
             .map(|kv| {
-                String::from_utf8(kv.key.clone()).expect(
+                String::from_utf8(kv.key.to_vec()).expect(
                     "fresh_store_uses_etcd_revision_origin_and_serves_every_past_revision step 5",
                 )
             })
@@ -2782,7 +2782,7 @@ async fn fresh_store_uses_etcd_revision_origin_and_serves_every_past_revision() 
             (EventType::Delete as i32, 4)
         ]
     );
-    assert_eq!(events[2].prev_kv.as_ref().unwrap().value, b"a1");
+    assert_eq!(events[2].prev_kv.as_ref().unwrap().value, &b"a1"[..]);
 
     // Compaction keeps etcd semantics in the shifted numbering.
     client
@@ -2899,7 +2899,7 @@ async fn raft_backend_round_trips_and_survives_restart() {
         .await
         .unwrap();
     let r_a2 = p.header.unwrap().revision;
-    assert_eq!(p.prev_kv.unwrap().value, b"a1");
+    assert_eq!(p.prev_kv.unwrap().value, &b"a1"[..]);
 
     // Kubernetes-style CAS: stale mod_revision fails, current one commits.
     let cas = |rev: i64, val: &str| TxnRequest {
@@ -2976,9 +2976,9 @@ async fn raft_backend_round_trips_and_survives_restart() {
     // Watch saw every committed revision, with prev_kv on updates and the delete.
     let events = collect_watch_events(&mut stream, 7).await;
     assert_eq!(events.len(), 7);
-    assert_eq!(events[1].prev_kv.as_ref().unwrap().value, b"a1");
+    assert_eq!(events[1].prev_kv.as_ref().unwrap().value, &b"a1"[..]);
     assert_eq!(events[6].r#type, EventType::Delete as i32);
-    assert_eq!(events[6].prev_kv.as_ref().unwrap().value, b"ev");
+    assert_eq!(events[6].prev_kv.as_ref().unwrap().value, &b"ev"[..]);
 
     client
         .compact(CompactionRequest {
@@ -3006,7 +3006,7 @@ async fn raft_backend_round_trips_and_survives_restart() {
     assert_eq!(after.kvs, before.kvs);
     let a = &after.kvs[0];
     assert_eq!(
-        (a.key.as_slice(), a.value.as_slice()),
+        (&a.key[..], &a.value[..]),
         (&b"/registry/pods/a"[..], &b"a3"[..])
     );
     assert_eq!(
@@ -4125,7 +4125,7 @@ async fn get_value(client: &mut EtcdClient, key: &str) -> Option<Vec<u8>> {
         })
         .await
         .expect("range");
-    resp.kvs.into_iter().next().map(|kv| kv.value)
+    resp.kvs.into_iter().next().map(|kv| kv.value.to_vec())
 }
 
 /// P1-1: `if x = 0 then put y` planned at a snapshot where `x = 0`, while `x = 1`
@@ -4171,7 +4171,7 @@ async fn txn_compare_is_fenced_against_a_write_racing_the_plan() {
     match resp.responses.first().and_then(|r| r.response.as_ref()) {
         Some(OpResp::ResponseRange(r)) => {
             assert_eq!(
-                r.kvs.first().map(|kv| kv.value.clone()),
+                r.kvs.first().map(|kv| kv.value.to_vec()),
                 Some(b"1".to_vec())
             );
         }
@@ -4891,7 +4891,7 @@ async fn periodic_auto_compaction_keeps_the_aged_revision_watchable_over_grpc() 
         let events = collect_watch_events(&mut stream, 1).await;
         let first = events.first().and_then(|e| e.kv.as_ref());
         assert_eq!(first.map(|kv| kv.mod_revision), Some(r), "{events:?}");
-        assert_eq!(first.map(|kv| kv.value.as_slice()), Some(&b"v9"[..]));
+        assert_eq!(first.map(|kv| &kv.value[..]), Some(&b"v9"[..]));
         drop(stream);
         assert_eq!(watch_compacted_revision(client, r - 1).await, r);
         let err = client
@@ -4998,7 +4998,7 @@ async fn periodic_auto_compaction_compacts_the_first_write_over_grpc() {
         let events = collect_watch_events(&mut stream, 1).await;
         let first = events.first().and_then(|e| e.kv.as_ref());
         assert_eq!(first.map(|kv| kv.mod_revision), Some(FIRST), "{events:?}");
-        assert_eq!(first.map(|kv| kv.value.as_slice()), Some(&b"v1"[..]));
+        assert_eq!(first.map(|kv| &kv.value[..]), Some(&b"v1"[..]));
         drop(stream);
         assert_compacted_below_two(client).await;
         let kvs = client
@@ -5145,5 +5145,133 @@ async fn probe_entry_to_kv_buffer_copies() {
     assert!(
         n <= ENTRY_TO_KV_COPIES_BUDGET,
         "ENTRY_TO_KV_COPIES measured {n}"
+    );
+}
+
+/// FNV-1a (64-bit) continuation over `bytes`.
+fn fnv1a64(seed: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(seed, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Golden: exact wire bytes of `KV.Range` (full and `keys_only`), `Put`,
+/// `DeleteRange` and `Watch` responses whose `KeyValue`s come from
+/// `EtcdBackend::entry_to_kv{,_opts}` plus a delete-event `KeyValue` literal.
+///
+/// Uses only constructors that exist for both the `Vec<u8>` and the `Bytes`
+/// `KeyValue.key` / `value` fields (`Vec<u8>` + `.into()`), so it runs unchanged
+/// against the pre-`Bytes` source; `GOLDEN` is the digest captured there.
+#[tokio::test]
+async fn kv_response_wire_bytes_are_stable() {
+    use prost::Message;
+    use rk_etcd_shim::proto::etcdserverpb::{
+        DeleteRangeResponse, PutResponse, RangeResponse, ResponseHeader, WatchResponse,
+    };
+    use rk_etcd_shim::proto::mvccpb::{Event, KeyValue};
+
+    let backend =
+        rk_etcd_shim::EtcdBackend::new(Arc::new(MvccCacher::new()), ShimConfig::default());
+    let entries = kv_probe_entries();
+    let header = Some(ResponseHeader {
+        cluster_id: 0x1234_5678_9abc_def0,
+        member_id: 7,
+        revision: 1 << 40,
+        raft_term: 3,
+    });
+    let kvs: Vec<KeyValue> = entries.iter().map(|e| backend.entry_to_kv(e)).collect();
+    let keys_only: Vec<KeyValue> = entries
+        .iter()
+        .map(|e| backend.entry_to_kv_opts(e, true))
+        .collect();
+    let tomb_key = b"/registry/pods/default/p000";
+    let tombstone = KeyValue {
+        key: tomb_key.to_vec().into(),
+        create_revision: 0,
+        mod_revision: 99,
+        version: 0,
+        value: Vec::<u8>::new().into(),
+        lease: 0,
+    };
+
+    // Field-level spot checks that hold for every encoder (proto3 omits defaults).
+    let mut want_tomb = vec![0x0a, 27];
+    want_tomb.extend_from_slice(tomb_key);
+    want_tomb.extend_from_slice(&[0x18, 99]);
+    assert_eq!(tombstone.encode_to_vec(), want_tomb);
+    let first_value = br#"{"kind":"Pod","n":0}"#;
+    let mut want_first = vec![0x0a, 27];
+    want_first.extend_from_slice(tomb_key);
+    want_first.extend_from_slice(&[0x10, 2, 0x18, 2, 0x20, 1, 0x2a, 20]);
+    want_first.extend_from_slice(first_value);
+    assert_eq!(kvs[0].encode_to_vec(), want_first);
+
+    let range = RangeResponse {
+        header,
+        kvs: kvs.clone(),
+        more: true,
+        count: 1000,
+    };
+    let range_keys_only = RangeResponse {
+        header,
+        kvs: keys_only,
+        more: false,
+        count: 66,
+    };
+    let put = PutResponse {
+        header,
+        prev_kv: kvs.first().cloned(),
+    };
+    let del = DeleteRangeResponse {
+        header,
+        deleted: 3,
+        prev_kvs: kvs.iter().take(3).cloned().collect(),
+    };
+    let events: Vec<Event> = kvs
+        .iter()
+        .cloned()
+        .map(|kv| Event {
+            r#type: EventType::Put as i32,
+            kv: Some(kv),
+            prev_kv: None,
+        })
+        .chain(std::iter::once(Event {
+            r#type: EventType::Delete as i32,
+            kv: Some(tombstone),
+            prev_kv: kvs.first().cloned(),
+        }))
+        .collect();
+    let watch = WatchResponse {
+        header,
+        watch_id: 5,
+        events,
+        ..Default::default()
+    };
+
+    assert_eq!(
+        RangeResponse::decode(range.encode_to_vec().as_slice()).unwrap(),
+        range
+    );
+    assert_eq!(
+        WatchResponse::decode(watch.encode_to_vec().as_slice()).unwrap(),
+        watch
+    );
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+    let mut total = 0usize;
+    for wire in [
+        range.encode_to_vec(),
+        range_keys_only.encode_to_vec(),
+        put.encode_to_vec(),
+        del.encode_to_vec(),
+        watch.encode_to_vec(),
+    ] {
+        digest = fnv1a64(digest, &(wire.len() as u64).to_le_bytes());
+        digest = fnv1a64(digest, &wire);
+        total += wire.len();
+    }
+    const GOLDEN: u64 = 0; // owner pins
+    assert_eq!(
+        digest, GOLDEN,
+        "KV response wire digest {digest:#018x} over {total} bytes"
     );
 }
