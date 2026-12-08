@@ -1689,7 +1689,7 @@ class FullRunTests(Base):
         self.assertFalse(crit["Tailscale proxy reaches a ClusterIP Service"]["covered"])
         self.assertTrue(crit["KEDA ScaledObject scales via external metrics"]["covered"])
         self.assertTrue(crit["KEDA ScaledObject scales via external metrics"]["ok"])
-        self.assertFalse(crit["all operator pods healthy for 7 days"]["covered"])
+        self.assertFalse(crit["all operator pods healthy for 24h"]["covered"])
         self.assertFalse(rep["graph_node_complete"])
 
     def test_namespaces_are_run_scoped_create_only_and_labelled(self) -> None:
@@ -1803,10 +1803,14 @@ class FullRunTests(Base):
                 self.assertIn(needle, json.dumps(rep["soak"]))
                 self.assertTrue(any("soak/operator-pods-healthy" in r for r in rep["counts_for_gate_reasons"]))
 
-    def test_seven_day_soak_covers_criterion(self) -> None:
+    def test_day_soak_covers_criterion(self) -> None:
         M = self.M
-        week = M.SEVEN_DAYS_S
-        full = {"requested_s": week, "observed_s": week, "samples": week // 60 + 1, "operators": list(CONFIGURED),
+        day = M.SOAK_FLOOR_S
+        # 2026-12-07 decision: every soak clock is 24 h; the criterion text
+        # matches docs/build-graph/graph.yaml verbatim.
+        self.assertEqual(day, 24 * 3600)
+        self.assertEqual(M.EXIT_CRITERIA[2], "all operator pods healthy for 24h")
+        full = {"requested_s": day, "observed_s": day, "samples": day // 60 + 1, "operators": list(CONFIGURED),
                 "max_sample_gap_s": 60.0}
         crit = M.exit_criteria_coverage(CONFIGURED, {"keda": [{"ok": True}]}, {"ok": True}, full)
         self.assertTrue(crit[2]["covered"])
@@ -1814,17 +1818,24 @@ class FullRunTests(Base):
         crit = M.exit_criteria_coverage(CONFIGURED, {"keda": [{"ok": True}]}, {"ok": False}, full)
         self.assertTrue(crit[2]["covered"])
         self.assertFalse(crit[2]["ok"])
-        crit = M.exit_criteria_coverage(CONFIGURED, {"keda": [{"ok": True}]}, {"ok": True}, dict(full, requested_s=week - 1))
+        crit = M.exit_criteria_coverage(CONFIGURED, {"keda": [{"ok": True}]}, {"ok": True}, dict(full, requested_s=day - 1))
         self.assertFalse(crit[2]["covered"])
+        crit = M.exit_criteria_coverage(CONFIGURED, {"keda": [{"ok": True}]}, {"ok": True}, dict(full, observed_s=day - 1))
+        self.assertFalse(crit[2]["covered"])
+        # A longer soak (e.g. the superseded 7-day one) still covers it.
+        week = 7 * day
+        longer = dict(full, requested_s=week, observed_s=week, samples=week // 60 + 1)
+        self.assertTrue(M.exit_criteria_coverage(CONFIGURED, {"keda": [{"ok": True}]}, {"ok": True}, longer)[2]["covered"])
+        self.assertEqual(M.soak_floor_gaps(CONFIGURED, full), [])
 
-    def test_partial_or_gappy_seven_day_soak_never_covers_criterion(self) -> None:
-        # R2-3: cert-manager alone with 2 samples 7 days apart must NOT earn
-        # the all-operator 7-day criterion; nor may a full set with huge gaps.
+    def test_partial_or_gappy_day_soak_never_covers_criterion(self) -> None:
+        # R2-3: cert-manager alone with 2 samples 24 h apart must NOT earn
+        # the all-operator 24 h criterion; nor may a full set with huge gaps.
         M = self.M
-        week = M.SEVEN_DAYS_S
-        partial = {"requested_s": week, "observed_s": week, "samples": 2, "failed_samples": 0, "sample_errors": [],
+        day = M.SOAK_FLOOR_S
+        partial = {"requested_s": day, "observed_s": day, "samples": 2, "failed_samples": 0, "sample_errors": [],
                    "not_ready": [], "restarts_delta": {"cert-manager/cert-manager-x": 0}, "expected_deployments": 3,
-                   "observed_pods_min": 3, "operators": ["cert-manager"], "max_sample_gap_s": float(week)}
+                   "observed_pods_min": 3, "operators": ["cert-manager"], "max_sample_gap_s": float(day)}
         crit = M.exit_criteria_coverage(["cert-manager"], {}, M.eval_soak(partial), partial)[2]
         self.assertFalse(crit["covered"])
         self.assertIsNone(crit["ok"])
@@ -1833,17 +1844,17 @@ class FullRunTests(Base):
         cases = [
             dict(partial, operators=list(CONFIGURED)),                                     # gap unbounded
             dict(partial, operators=list(CONFIGURED), max_sample_gap_s=60.0),              # too few samples for the window
-            dict(partial, operators=["cert-manager", "keda"], max_sample_gap_s=60.0, samples=week // 60 + 1),
-            dict(partial, operators=list(CONFIGURED), max_sample_gap_s=60.0, samples=week // 60 + 1, observed_s=week - 5),
+            dict(partial, operators=["cert-manager", "keda"], max_sample_gap_s=60.0, samples=day // 60 + 1),
+            dict(partial, operators=list(CONFIGURED), max_sample_gap_s=60.0, samples=day // 60 + 1, observed_s=day - 5),
             # enough samples overall, but one gap exceeds the observation bound
-            dict(partial, operators=list(CONFIGURED), max_sample_gap_s=M.SOAK_MAX_SAMPLE_GAP_S + 1, samples=week // 60 + 1),
+            dict(partial, operators=list(CONFIGURED), max_sample_gap_s=M.SOAK_MAX_SAMPLE_GAP_S + 1, samples=day // 60 + 1),
         ]
         for soak in cases:
             with self.subTest(soak={k: soak[k] for k in ("operators", "max_sample_gap_s", "samples", "observed_s")}):
                 self.assertFalse(M.exit_criteria_coverage(CONFIGURED, {}, {"ok": True}, soak)[2]["covered"])
-        good = dict(cases[3], observed_s=week)
+        good = dict(cases[3], observed_s=day)
         self.assertFalse(M.exit_criteria_coverage(["cert-manager"], {}, {"ok": True}, good)[2]["covered"])
-        self.assertTrue(any("sample gap" in g for g in M.seven_day_soak_gaps(CONFIGURED, cases[-1])))
+        self.assertTrue(any("sample gap" in g for g in M.soak_floor_gaps(CONFIGURED, cases[-1])))
         ok_soak = good
         self.assertTrue(M.exit_criteria_coverage(CONFIGURED, {}, {"ok": True}, ok_soak)[2]["covered"])
         # A run-level --soak-interval above the bound is a usage error (FAIL report, exit 2).
@@ -5367,9 +5378,17 @@ MUTANTS: list[tuple[str, str, str, tuple[Any, ...]]] = [
     ("r2-1-probe-after-workloads", "                    self.collect_surface(name, ev)\n                    self.reconcile(name, ev)\n                    self.probe_webhook(name, ev)\n",
      "                    self.collect_surface(name, ev)\n                    self.probe_webhook(name, ev)\n                    self.reconcile(name, ev)\n", (R2BlockerTests,)),
     ("r2-2-empty-selection", "    if not wanted:\n        raise HarnessError(", "    if not wanted:\n        return list(configured)\n        raise HarnessError(", (R2BlockerTests,)),
-    ("r2-3-seven-day-full-set", "    missing = [op for op in REQUIRED_GATE_OPERATORS if op not in selected or op not in monitored]",
+    ("r2-3-soak-floor-full-set", "    missing = [op for op in REQUIRED_GATE_OPERATORS if op not in selected or op not in monitored]",
      "    missing = [op for op in REQUIRED_GATE_OPERATORS if op not in selected]", (FullRunTests,)),
-    ("r2-3-seven-day-gap", "math.isfinite(gap) or gap > SOAK_MAX_SAMPLE_GAP_S:\n        gaps.append", "math.isfinite(gap) or gap > 1e18:\n        gaps.append", (FullRunTests,)),
+    ("r2-3-soak-floor-gap", "math.isfinite(gap) or gap > SOAK_MAX_SAMPLE_GAP_S:\n        gaps.append", "math.isfinite(gap) or gap > 1e18:\n        gaps.append", (FullRunTests,)),
+    # 24 h soak floor (2026-12-07 decision): not back to 7 days, not 0, inclusive.
+    ("soak-floor-7-days", "SOAK_FLOOR_S = 24 * 3600\n", "SOAK_FLOOR_S = 7 * 24 * 3600\n",
+     ((FullRunTests, "test_day_soak_covers_criterion"),)),
+    ("soak-floor-zero", "SOAK_FLOOR_S = 24 * 3600\n", "SOAK_FLOOR_S = 0\n", ((FullRunTests, "test_day_soak_covers_criterion"),)),
+    ("soak-floor-requested-exclusive", 'if int(s.get("requested_s") or 0) < SOAK_FLOOR_S:',
+     'if int(s.get("requested_s") or 0) <= SOAK_FLOOR_S:', ((FullRunTests, "test_day_soak_covers_criterion"),)),
+    ("soak-floor-observed-skipped", 'if int(s.get("observed_s") or 0) < SOAK_FLOOR_S:',
+     'if False:', ((FullRunTests, "test_day_soak_covers_criterion"),)),
     ("r2-3-soak-gap-eval", "math.isfinite(gap) or gap > SOAK_MAX_SAMPLE_GAP_S:\n        bad.append", "math.isfinite(gap) or gap > 1e18:\n        bad.append", (FullRunTests,)),
     ("r2-5-scan-all-resources", "        return names\n\n    def _scan_namespace_contents", "        return []\n\n    def _scan_namespace_contents", (R2BlockerTests,)),
     ("r2-6-release-guard", "        guard, live = self._release_guard_problems(op)", "        guard, live = [], self._release_guard_problems(op)[1]", (R2BlockerTests,)),

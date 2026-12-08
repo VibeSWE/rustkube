@@ -848,15 +848,18 @@ fn old_self_under_atomic_lists_and_costly_rules_fail_crd_admission() {
         "{b}"
     );
 
-    // Per-rule cost is multiplied by the cardinality of enclosing lists /
-    // maps: an unbounded list in an unbounded map is over budget, a
-    // bounded one is fine.
+    // Per-rule cost is multiplied by the cardinality of its placement (the
+    // product of the enclosing `maxItems` / `maxProperties`, else how many
+    // elements fit in one request): an O(len) rule on unbounded strings in
+    // an unbounded list in an unbounded map is over budget, a bounded one
+    // is fine.
     let costly = |bounded: bool| {
-        let mut list = json!({"type": "array", "items": {"type": "string", "maxLength": 8,
-            "x-kubernetes-validations": [{"rule": "self.size() > 1"}]}});
+        let mut list = json!({"type": "array", "items": {"type": "string",
+            "x-kubernetes-validations": [{"rule": "self.contains('x')"}]}});
         let mut map = json!({"type": "object", "additionalProperties": list.clone()});
         if bounded {
             list["maxItems"] = json!(10);
+            list["items"]["maxLength"] = json!(8);
             map = json!({"type": "object", "maxProperties": 3, "additionalProperties": list});
         }
         let mut c = crd();
