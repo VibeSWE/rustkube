@@ -881,6 +881,11 @@ impl KmsEnvelopeTransformer {
             }
         });
         if let Err(e) = sealed {
+            // A failed seal may leave plaintext in `out[data_start..]`: wipe it
+            // before truncating, so none survives in `out`'s spare capacity.
+            if let Some(tail) = out.get_mut(start..) {
+                zeroize::Zeroize::zeroize(tail);
+            }
             out.truncate(start);
             return Err(e);
         }
