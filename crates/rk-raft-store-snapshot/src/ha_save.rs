@@ -1,0 +1,226 @@
+//! HA cold save at a rollback fence ([`save_ha_data_dirs`], F-046).
+//!
+//! An HA voter's data dir (`ha/{wal,checkpoints}`, or an `rk-etcd-shim` raft-ha voter's
+//! `{rk-wal,rk-checkpoints}`) cannot be cold-opened as a single-voter store, and its
+//! newest snapshot alone omits the committed WAL tail. This save reads **every given
+//! stopped voter** read-only and captures the cluster's quorum-committed state
+//! ([`rk_raft_store::ha::offline`]: the newest snapshot any voter holds, plus the
+//! committed log above it proven across voters, applied like the replica applies it).
+//!
+//! * **Locks:** every data dir's parent (each distinct parent once) and data-dir
+//!   `flock` (`DataDirLocks`), then every WAL directory's `flock` (the one
+//!   a running voter holds: [`ErrorKind::Refused`]), all held until the state is read.
+//! * **Read-only:** the WAL is scanned through `rk-raft-store`'s read-only adapter and
+//!   the snapshot store is only listed and read; no voter dir gains, loses or changes a
+//!   byte.
+//! * **Identity / majority:** one cluster lineage and cluster ID across voters; at least
+//!   a majority of the cluster's voters (from the newest snapshot's membership, or
+//!   [`HaSaveOptions::voter_count`] when no voter holds a snapshot).
+//! * **Fence:** the archive is written only when its head revision (the RKSNAP header's
+//!   `head_rev`, the exporter's fence evidence) is at least [`HaSaveOptions::fence_rev`];
+//!   otherwise [`ErrorKind::Refused`] and nothing is written.
+//!
+//! The header records `source = data-dir`, `(source_term, source_applied_index)` = the
+//! last committed entry, and the replicated compaction floor; live TTLs are carried
+//! like the HA apply path tracks them.
+
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use rk_raft_store::ha::offline::{OfflineError, OfflineFailure, OfflineVoter, recover_committed};
+use rk_raft_store::{DirCheckpointOptions, DirCheckpointStore};
+use rk_store_api::Revision;
+use rk_wal::{LinuxDirectStore, LinuxStoreConfig, SyncChoice, SyncMode};
+
+use crate::error::{ErrorKind, Result, err, store_err, wal_store_err};
+use crate::format::SourceKind;
+use crate::fsx::{DataDirLocks, OutputFile, SourceDir, open_subdir_checked};
+use crate::save::{
+    CaptureMeta, Entries, SaveOptions, SaveReport, StoreLayout, TtlSource, detect_layout,
+    identity_for, infer_wal_geometry_at, save_to,
+};
+
+/// How [`save_ha_data_dirs`] reads the voters and when it refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HaSaveOptions {
+    /// Refuse (nothing written) unless the captured head revision reaches this one
+    /// (RKSNAP `head_rev` units, as `snapshot status` prints them).
+    pub fence_rev: Revision,
+    /// The cluster's voter count: required when no voter holds an HA snapshot (the
+    /// membership is then recorded nowhere on disk), and checked against the newest
+    /// snapshot's membership otherwise.
+    pub voter_count: Option<usize>,
+    /// Permit a volatile filesystem (tests only).
+    pub allow_volatile: bool,
+    /// Largest snapshot file (and decompressed snapshot) read.
+    pub max_snapshot_bytes: u64,
+}
+
+impl HaSaveOptions {
+    /// Options with fence `fence_rev` and every other field at its default.
+    #[must_use]
+    pub const fn new(fence_rev: Revision) -> Self {
+        HaSaveOptions {
+            fence_rev,
+            voter_count: None,
+            allow_volatile: false,
+            max_snapshot_bytes: crate::restore::DEFAULT_MAX_CHECKPOINT_BYTES,
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn offline_err(e: &OfflineError) -> crate::Error {
+    let kind = match e.kind() {
+        OfflineFailure::Refused => ErrorKind::Refused,
+        OfflineFailure::Unprovable => ErrorKind::Corrupt,
+        OfflineFailure::Store => ErrorKind::Store,
+    };
+    err(kind, format!("HA committed state: {e}"))
+}
+
+#[cold]
+#[inline(never)]
+fn voter_err(dir: &Path, e: &OfflineError) -> crate::Error {
+    let kind = match e.kind() {
+        OfflineFailure::Refused => ErrorKind::Refused,
+        OfflineFailure::Unprovable | OfflineFailure::Store => ErrorKind::Store,
+    };
+    err(kind, format!("HA voter `{}`: {e}", dir.display()))
+}
+
+/// Cold save of the quorum-committed state of the HA cluster whose stopped voters keep
+/// their data in `data_dirs` (module docs) to `path`.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidArgument`] for no data dir; [`ErrorKind::Refused`] (nothing
+/// written) for a missing / non-HA / single-node data dir, a locked (running) voter, an
+/// output inside a data dir, mixed lineages, too few voters, an unknown voter count or a
+/// head revision below the fence; [`ErrorKind::Corrupt`] when the committed state cannot
+/// be proven; [`ErrorKind::Store`] / [`ErrorKind::Io`] for read failures.
+pub fn save_ha_data_dirs(
+    data_dirs: &[PathBuf],
+    path: &Path,
+    hopts: &HaSaveOptions,
+    opts: &SaveOptions,
+) -> Result<SaveReport> {
+    if data_dirs.is_empty() {
+        return Err(err(
+            ErrorKind::InvalidArgument,
+            "at least one HA voter data dir is required",
+        ));
+    }
+    let out = OutputFile::open(path, opts.overwrite)?;
+    let mut pinned: Vec<(SourceDir, StoreLayout)> = Vec::with_capacity(data_dirs.len());
+    let mut lock_fds: Vec<(OwnedFd, PathBuf)> = Vec::with_capacity(data_dirs.len());
+    for dir in data_dirs {
+        let src = SourceDir::open(dir)?;
+        let layout = detect_layout(&src)?;
+        if layout == StoreLayout::Single {
+            return Err(err(
+                ErrorKind::Refused,
+                format!(
+                    "`{}` holds a single-node store, not an HA voter: save it with --data-dir",
+                    dir.display()
+                ),
+            ));
+        }
+        out.refuse_inside(&src)?;
+        let fd = src
+            .fd
+            .try_clone()
+            .map_err(|e| crate::error::io_err("duplicate data dir fd", dir, e))?;
+        lock_fds.push((fd, dir.clone()));
+        pinned.push((src, layout));
+    }
+    let locks = DataDirLocks::lock_pinned(lock_fds)?;
+    let mut voters = Vec::with_capacity(pinned.len());
+    // Every WAL `flock` stays held until every voter was read.
+    let mut wal_locks = Vec::with_capacity(pinned.len());
+    for (src, layout) in &pinned {
+        let (voter, wal) = load_voter(src, *layout, hopts)?;
+        voters.push(voter);
+        wal_locks.push(wal);
+    }
+    let state = recover_committed(&voters, hopts.voter_count).map_err(|e| offline_err(&e))?;
+    drop(wal_locks);
+    drop(locks);
+    drop(voters);
+    let cap = &state.capture;
+    let head = cap.snapshot.revision();
+    if head < hopts.fence_rev {
+        return Err(err(
+            ErrorKind::Refused,
+            format!(
+                "the provable committed head revision {} is below the fence revision {}: \
+                 nothing written",
+                head.get(),
+                hopts.fence_rev.get()
+            ),
+        ));
+    }
+    let meta = CaptureMeta {
+        head_rev: head,
+        compacted_rev: cap.compacted_rev.min(head),
+        term: state.term,
+        applied_index: state.index,
+        source: SourceKind::DataDir,
+    };
+    let identity = identity_for(None, opts);
+    let ttl_src = cap.ttls.as_deref().map_or(TtlSource::None, TtlSource::Map);
+    save_to(
+        &out,
+        path,
+        &Entries::Snap(&cap.snapshot),
+        ttl_src,
+        &meta,
+        &identity,
+        opts,
+    )
+}
+
+/// Loads one locked voter read-only; returns it with its WAL store (holding the WAL
+/// directory's `flock`).
+fn load_voter(
+    src: &SourceDir,
+    layout: StoreLayout,
+    hopts: &HaSaveOptions,
+) -> Result<(OfflineVoter, LinuxDirectStore)> {
+    let data_dir = src.path.as_path();
+    let (wal_name, ckpt_name) = layout.leaves();
+    let store_dir = layout.base_path(data_dir);
+    let wal_dir = store_dir.join(wal_name);
+    let ckpt_dir = store_dir.join(ckpt_name);
+    let base_fd = layout.open_base(src, data_dir)?;
+    let wal_fd = open_subdir_checked(base_fd.as_fd(), wal_name, &wal_dir, "HA WAL directory")?;
+    let ck_fd = open_subdir_checked(
+        base_fd.as_fd(),
+        ckpt_name,
+        &ckpt_dir,
+        "HA checkpoint directory",
+    )?;
+    let geometry = infer_wal_geometry_at(wal_fd.as_fd(), &wal_dir)?;
+    let cfg = LinuxStoreConfig {
+        geometry,
+        sync: SyncChoice::Fixed(SyncMode::BufferedFdatasync),
+        allow_volatile: hopts.allow_volatile,
+        ..LinuxStoreConfig::new(&wal_dir)
+    };
+    // Takes the WAL directory's exclusive `flock` (a running voter holds it: refused)
+    // and opens every segment read-only; nothing here prepares the store for writes.
+    let mut wal =
+        LinuxDirectStore::open_pinned(wal_fd, cfg).map_err(|e| wal_store_err("open HA WAL", &e))?;
+    let mut ckpts = DirCheckpointStore::open_pinned(
+        ck_fd,
+        &ckpt_dir,
+        DirCheckpointOptions {
+            allow_volatile: hopts.allow_volatile,
+        },
+    )
+    .map_err(|e| store_err("open HA checkpoint directory", &e))?;
+    let voter = OfflineVoter::load(&mut wal, &mut ckpts, hopts.max_snapshot_bytes)
+        .map_err(|e| voter_err(data_dir, &e))?;
+    Ok((voter, wal))
+}
