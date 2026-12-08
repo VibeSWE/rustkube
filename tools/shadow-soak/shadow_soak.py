@@ -284,6 +284,8 @@ MIRROR_UNIT_NICE = 10
 MIRROR_UNIT_CPU_QUOTA = "100%"
 #: Bounds of `--source-qps` / `--source-burst` (source.rs `MAX_SOURCE_RATE`).
 MIRROR_MAX_SOURCE_RATE = 10_000
+#: Floor of `--source-qps` (source.rs `MIN_SOURCE_QPS`, F-054).
+MIRROR_MIN_SOURCE_QPS = 0.001
 #: `rk_shadow_mirror_*` counters from `MirrorMetrics::encode_prometheus`.
 MIRROR_COUNTERS = (
     "rk_shadow_mirror_creates_total",
@@ -2566,8 +2568,9 @@ def source_rate_args(ns: argparse.Namespace) -> list[str]:
         if burst is not None:
             raise SoakError("--source-burst requires --source-qps")
         return []
-    if not is_finite_number(qps) or not 0 < qps <= MIRROR_MAX_SOURCE_RATE:
-        raise SoakError(f"--source-qps must be a finite number in (0, {MIRROR_MAX_SOURCE_RATE}], got {qps!r}")
+    if not is_finite_number(qps) or not MIRROR_MIN_SOURCE_QPS <= qps <= MIRROR_MAX_SOURCE_RATE:
+        raise SoakError(f"--source-qps must be a finite number in [{MIRROR_MIN_SOURCE_QPS}, "
+                        f"{MIRROR_MAX_SOURCE_RATE}], got {qps!r}")
     args = ["--source-qps", repr(float(qps))]
     if burst is not None:
         if not isinstance(burst, int) or isinstance(burst, bool) or not 1 <= burst <= MIRROR_MAX_SOURCE_RATE:
