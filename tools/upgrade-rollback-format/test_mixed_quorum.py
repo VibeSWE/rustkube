@@ -11,10 +11,14 @@ different value.
 
     p0  all N          fresh quorum, small writes
     p1  1x N+1         rolling upgrade of one follower: small writes through the N leader
-                       and through the N+1 voter (forwarded); a `> 1 MiB` write (N
-                       leader: may be refused, never acknowledged-then-lost)
-    p1b downgrade      the N+1 voter goes back to N while no v3 segment exists: every
-                       acknowledged write is still served (the safe rollback window)
+                       and through the N+1 voter (forwarded)
+    p1b downgrade      the N+1 voter goes back to N while no v3 segment exists: its sidecar
+                       is still `"HL"` (F-050) and every acknowledged write is still served
+                       (the safe rollback window)
+    p1c large write    the voter returns to N+1; a `> 1 MiB` write through the N leader (may
+                       be refused, never acknowledged-then-lost). If it left a v3 segment,
+                       N refuses that store (non-zero exit, byte-identical) before the voter
+                       goes back to N+1
     p2  2x N+1         the leader is N+1 with an N follower: small writes and a
                        `> 1 MiB` write. An N+1 leader that sees the N member lacks WAL v3
                        (`/raft/status` `wal_v3_missing`, F-022) must refuse it cleanly
@@ -24,7 +28,8 @@ different value.
                        stall is recorded), the killed voter restarts on N+1
     p4  downgrade      every voter restarts on N: a voter holding a v3 segment must
                        refuse to start (non-zero exit) and leave its store byte-identical,
-                       or serve every acknowledged write; anything else is data loss
+                       or serve every acknowledged write (unless the refusals leave no
+                       majority: N then stays unavailable); anything else is data loss
     p5  roll forward   every voter back on N+1: every acknowledged write is served
 
 The report states `last_safe_rollback_point` and `counts_for_gate`, true only when the run
@@ -72,7 +77,7 @@ NS = "default"
 LARGE_VALUE_BYTES = 1_000_000
 LARGE_PAD_BYTES = 200_000
 BIN_NAME = "rustkube-server-single"
-REQUIRED_PHASES = ("p0", "p1", "p1b", "p2", "p3", "p4", "p5")
+REQUIRED_PHASES = ("p0", "p1", "p1b", "p1c", "p2", "p3", "p4", "p5")
 
 
 class GateError(RuntimeError):
@@ -369,6 +374,23 @@ class Proof:
         check(bool(cands), f"no follower on {ver} (leader {leader}, versions {self.q.version})")
         return cands[0]
 
+    def refuses_on_n(self, i: int, timeout: float) -> dict[str, Any]:
+        """Starts stopped voter `i` on N over a store N cannot read: it must exit non-zero
+        within `timeout` and leave the store byte-identical."""
+        q = self.q
+        before = tree_digest(q.store(i))
+        q.start(i, "n")
+        try:
+            rc = q.procs[i].wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            q.stop(i)
+            raise GateError(f"voter {i} on N did not refuse its v3 store within {timeout}s:\n"
+                            f"{q.log_tail(i)}") from None
+        q.procs.pop(i)
+        check(rc != 0, f"voter {i} on N exited 0 on a v3 store, not a refusal")
+        check(tree_digest(q.store(i)) == before, f"N modified the store of voter {i} while refusing it")
+        return {"exit_code": rc, "message": q.log_tail(i, 3)}
+
     def restart(self, i: int, ver: str) -> None:
         self.q.stop_clean(i)
         self.q.start(i, ver)
@@ -385,32 +407,51 @@ class Proof:
         self.verify("p0", list(VOTERS))
         self.done("p0", leader=leader)
 
-        # p1: one follower on N+1; small writes through both versions; a large write.
+        # p1: one follower on N+1; small writes through both versions.
         f1 = self.follower(leader)
         self.restart(f1, "n1")
         leader = q.wait_ready(list(VOTERS), t)
         self.small(leader, "p1-leader", 3)
         self.small(f1, "p1-new", 3)
-        large_p1 = self.write(leader, large, "p1-large", pad)
         self.verify("p1", list(VOTERS))
-        self.done("p1", leader=leader, upgraded=f1, large_write_status=large_p1)
+        self.done("p1", leader=leader, upgraded=f1)
 
         # p1b: back to all-N while no voter can hold a v3 segment yet.
         q.stop_clean(f1)
         vers = segment_versions(q.store(f1))
         side = sidecar_format(q.store(f1))
+        check(all(v == fi.WAL_FORMAT_VERSION for v in vers.values()),
+              f"p1b: voter {f1} wrote a non-v2 segment without any large write: {vers}")
         # F-050: the first sidecar a pre-design-C N refuses (`"HK"`) never precedes the
         # first WAL frame it refuses (a v3 segment).
-        if all(v == fi.WAL_FORMAT_VERSION for v in vers.values()):
-            check(side["magic"] != "HK" and not side["mark_file"],
-                  f"p1b: voter {f1} published a design-C sidecar before any v3 segment: {side}")
+        check(side["magic"] != "HK" and not side["mark_file"],
+              f"p1b: voter {f1} published a design-C sidecar before any v3 segment: {side}")
         q.start(f1, "n")
         leader = q.wait_ready(list(VOTERS), t)
         self.verify("p1b", list(VOTERS))
-        if large_p1 != 201:
-            check(all(v == fi.WAL_FORMAT_VERSION for v in vers.values()),
-                  f"p1b: voter {f1} wrote a non-v2 segment without an acknowledged large write: {vers}")
         self.done("p1b", leader=leader, downgraded=f1, segment_versions=vers, sidecar=side)
+
+        # p1c: the voter returns to N+1; a large write through the N leader.
+        self.restart(f1, "n1")
+        leader = q.wait_ready(list(VOTERS), t)
+        large_p1 = self.write(leader, large, "p1-large", pad)
+        self.verify("p1c", list(VOTERS))
+        q.stop_clean(f1)
+        vers = segment_versions(q.store(f1))
+        side = sidecar_format(q.store(f1))
+        refusal = None
+        if fi.WAL_FORMAT_VERSION_LARGE in vers.values():
+            check(large_p1 == 201,
+                  f"p1c: voter {f1} wrote a v3 segment for an unacknowledged write: {large_p1}")
+            refusal = self.refuses_on_n(f1, t)
+        else:
+            check(side["magic"] != "HK" and not side["mark_file"],
+                  f"p1c: voter {f1} published a design-C sidecar before any v3 segment: {side}")
+        q.start(f1, "n1")
+        leader = q.wait_ready(list(VOTERS), t)
+        self.verify("p1c", list(VOTERS))
+        self.done("p1c", leader=leader, large_write_status=large_p1, segment_versions=vers,
+                  sidecar=side, n_refusal=refusal)
 
         # p2: two voters on N+1 and an N+1 leader with one N follower.
         for i in [i for i in VOTERS if i != leader][:1] + [leader]:
@@ -518,9 +559,15 @@ class Proof:
                   f"p4: N modified the store of voter {i} while refusing it")
             downgrade.setdefault("messages", {})[str(i)] = q.log_tail(i, 5)
         unsafe = [i for i in v3_voters if i not in refused]
-        if unsafe:
+        live = [i for i in VOTERS if q.alive(i)]
+        if unsafe and 2 * len(live) <= len(VOTERS):
+            # A v3-capable pre-design-C N opens a `"HL"` v3 store but refuses `"HK"` ones
+            # (F-050): the voters left cannot elect, so N stays unavailable (fail-closed).
+            downgrade["no_quorum_on_n"] = live
+            self.finding("downgrade-no-quorum",
+                         f"N refused voters {refused}; {live} alone cannot form a quorum")
+        elif unsafe:
             # N started on a v3 store: it must serve every acknowledged write.
-            live = [i for i in VOTERS if q.alive(i)]
             q.wait_ready(live, t)
             self.verify("p4", live)
             downgrade["served_all_acked"] = True
