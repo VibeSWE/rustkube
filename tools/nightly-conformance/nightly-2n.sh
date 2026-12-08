@@ -181,14 +181,22 @@ rc_qualify() { # <bin-dir>: policy 19/R3. No manifest: iteration run. Manifest: 
   meta BINARIES_DESC "RC release profile (fat LTO, CGU 1), digests verified against the RC manifest"
 }
 debug_capture() { # read-only snapshot of both nodes while the cluster is still up
-  local dd=$OUT/debug role node k
+  local dd=$OUT/debug role node k first
   mkdir -p "$dd"; say "debug capture -> $dd"
   for role in server agent; do
     node=$SN; [ $role = agent ] && node=$AN
     ssh "${SSHO[@]}" "$node" "sudo -n journalctl --no-pager -o short-iso -u 'rk2n-$RID-$role-*' | tail -n 50000" > "$dd/$role-journal.txt" 2>&1
     # The units log to files in the run workdir (StandardOutput=append:), not the journal: keep the
-    # last 256 MiB of each (server.log / agent.log / rt.log), compressed on the node.
-    ssh "${SSHO[@]}" "$node" "sudo -n sh -c 'cd /var/lib/rk-two-node/rk2n-$RID-$role && for f in *.log; do echo \"=== \$f\"; tail -c 268435456 \"\$f\"; done' | gzip -1" > "$dd/$role-logs.txt.gz" 2>"$dd/$role-logs.err"
+    # last 256 MiB of each (server.log / agent.log / rt.log), compressed on the node. A missing run dir or
+    # no log files yields a `NO_LOGS: <why>` line, reported here (F-080).
+    ssh "${SSHO[@]}" "$node" "sudo -n sh -s -- $RID $role | gzip -1" < "$T/collect-unit-logs.sh" \
+      > "$dd/$role-logs.txt.gz" 2>"$dd/$role-logs.err"
+    first=$(gzip -dc "$dd/$role-logs.txt.gz" 2>/dev/null | head -n 1)
+    case "$first" in
+      "=== "*) ;;
+      NO_LOGS:*) say "debug capture: $role: $first" ;;
+      *) say "debug capture: $role: log collection failed ($(tail -n 1 "$dd/$role-logs.err" 2>/dev/null))" ;;
+    esac
     ssh "${SSHO[@]}" "$node" "sudo -n nft list ruleset" > "$dd/$role-nft.txt" 2>&1
     ssh "${SSHO[@]}" "$node" "sudo -n iptables-save; sudo -n iptables-legacy-save 2>/dev/null" > "$dd/$role-iptables.txt" 2>&1
     ssh "${SSHO[@]}" "$node" "command -v conntrack >/dev/null && sudo -n conntrack -L 2>&1 || cat /proc/net/nf_conntrack 2>&1 || echo 'no conntrack tool or proc file'" > "$dd/$role-conntrack.txt" 2>&1
