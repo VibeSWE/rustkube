@@ -522,6 +522,9 @@ pub struct RaftNode {
     heartbeat_elapsed: u32,
     randomized: u32,
     rng: u64,
+    /// The current pre-vote round is the first after an election timeout: only then
+    /// does [`Self::yields_pre_vote`] apply its tie-break (F-076).
+    pre_vote_first_round: bool,
     votes: BTreeMap<NodeId, bool>,
     progress: BTreeMap<NodeId, Progress>,
     term_start: u64,
@@ -627,6 +630,7 @@ impl RaftNode {
             heartbeat_elapsed: 0,
             randomized: cfg.election_ticks.max(1),
             rng: cfg.seed ^ cfg.id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ cfg.cluster_id,
+            pre_vote_first_round: false,
             votes: BTreeMap::new(),
             progress: BTreeMap::new(),
             term_start: 0,
@@ -1568,6 +1572,7 @@ impl RaftNode {
         self.votes.insert(self.cfg.id, true);
         self.leader = 0;
         self.election_elapsed = 0;
+        self.pre_vote_first_round = pre && reason == TransitionReason::ElectionTimeout;
         if pre {
             // An unanswered pre-vote round retries soon (F-053); see
             // `pre_vote_retry_ticks`.
@@ -1655,13 +1660,22 @@ impl RaftNode {
     /// the concurrent pre-candidates collects the others' grants.
     ///
     /// Safety is untouched (a pre-vote never changes a term or a vote). Liveness: the
-    /// rule applies only while this replica pre-campaigns for that exact term; a denied
+    /// rule applies only during this replica's FIRST pre-vote round for that exact term
+    /// (the one an election timeout started, where lockstep timers collide); a denied
     /// pre-candidate stays in its round (one rejection is no quorum) and follows the
     /// winner's real `Vote`. Should the winner's own pre-vote have gone unanswered (a
     /// voter still inside its leader lease drops it), the winner retries within
     /// [`Self::pre_vote_retry_ticks`], not a whole election timeout.
+    ///
+    /// F-076: retry rounds grant without the tie-break. Applied in every round, a lower
+    /// ID that can never reach a quorum itself (e.g. five voters, two dead, a broken
+    /// link between the other two survivors, or persistent one-way loss) denied the one
+    /// replica that could, forever. Retry timers are independently jittered, so two
+    /// retry rounds colliding into a split is rare and costs one election timeout, after
+    /// which the re-campaign is a first round again.
     fn yields_pre_vote(&self, from: NodeId, term: u64, mark: LogMark) -> bool {
-        self.role != Role::PreCandidate
+        !self.pre_vote_first_round
+            || self.role != Role::PreCandidate
             || term != self.term + 1
             || mark > self.last_mark()
             || from < self.cfg.id
