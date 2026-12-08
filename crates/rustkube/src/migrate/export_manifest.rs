@@ -54,6 +54,10 @@ pub struct ExportManifest {
     pub secrets_encryption_mode: String,
     /// Expected prefix on exported Secrets (`None` = plaintext).
     pub secrets_expected_prefix: Option<String>,
+    /// F-048: storage key prefix -> expected `k8s:enc:` value prefix of every
+    /// other resource the target encryption configuration encrypts (absent
+    /// in a manifest = none).
+    pub encrypted_prefixes: BTreeMap<String, String>,
     /// Per-resource object counts.
     pub resources: BTreeMap<String, u64>,
 }
@@ -70,6 +74,10 @@ impl ExportManifest {
             Some(p) => json::string(p),
             None => "null".to_owned(),
         };
+        let mut enc = Obj::new();
+        for (k, v) in &self.encrypted_prefixes {
+            enc = enc.str(k, v);
+        }
         Obj::new()
             .num("format_version", u64::from(self.format_version))
             .str("source_rksnap_sha256", &self.source_rksnap_sha256)
@@ -81,6 +89,7 @@ impl ExportManifest {
             .num("compacted_rev", self.compacted_rev)
             .str("secrets_encryption_mode", &self.secrets_encryption_mode)
             .raw("secrets_expected_prefix", &prefix_raw)
+            .raw("encrypted_prefixes", &enc.finish())
             .raw("resources", &res.finish())
             .finish()
     }
@@ -123,6 +132,23 @@ impl ExportManifest {
                 ));
             }
         };
+        let mut encrypted_prefixes = BTreeMap::new();
+        if let Some(emap) = obj.get("encrypted_prefixes") {
+            let map = emap.as_object().ok_or_else(|| {
+                corrupt_manifest("field `encrypted_prefixes` must be a JSON object")
+            })?;
+            for (k, v) in map {
+                let p = v
+                    .as_str()
+                    .filter(|p| k.starts_with("/registry/") && p.starts_with("k8s:enc:"))
+                    .ok_or_else(|| {
+                        corrupt_manifest(format!(
+                            "encrypted_prefixes.{k} must map a /registry/ key prefix to a `k8s:enc:` prefix"
+                        ))
+                    })?;
+                encrypted_prefixes.insert(k.clone(), p.to_owned());
+            }
+        }
         let mut resources = BTreeMap::new();
         if let Some(rmap) = obj.get("resources") {
             let map = rmap
@@ -146,6 +172,7 @@ impl ExportManifest {
             compacted_rev,
             secrets_encryption_mode,
             secrets_expected_prefix,
+            encrypted_prefixes,
             resources,
         })
     }
@@ -287,6 +314,19 @@ pub fn verify_export_bytes(
                 "Event `{key}` is bound to lease {} missing from the `lease` bucket",
                 kv.lease
             )));
+        }
+    }
+
+    // F-048: every key the target encryption configuration encrypts carries
+    // its rule's `k8s:enc:` prefix (never plaintext).
+    for kv in &src.kvs {
+        for (kp, vp) in &manifest.encrypted_prefixes {
+            if kv.key.starts_with(kp.as_bytes()) && !kv.value.starts_with(vp.as_bytes()) {
+                return Err(corrupt_export(format!(
+                    "`{}` does not carry the target encryption prefix `{vp}`",
+                    String::from_utf8_lossy(&kv.key)
+                )));
+            }
         }
     }
 
