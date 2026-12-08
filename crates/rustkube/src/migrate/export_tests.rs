@@ -600,7 +600,7 @@ fn negative_tampered_or_partial_export_refused_at_export_and_restore_prep() {
         verify_export_bytes(&exported.bytes, manifest_json.as_bytes())
             .unwrap()
             .key_count,
-        9
+        10 // 9 objects + the TTL-leased Event (F-047)
     );
 
     let mut bad_body = exported.bytes.clone();
@@ -658,7 +658,7 @@ fn negative_tampered_or_partial_export_refused_at_export_and_restore_prep() {
     assert!(err.to_string().contains("exported_keys"), "{err}");
 
     let mut wrong_kc = exported.manifest.clone();
-    wrong_kc.exported_keys = 8;
+    wrong_kc.exported_keys = 9;
     let err = verify_export_bytes(&exported.bytes, wrong_kc.to_json().as_bytes()).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Corrupt);
     assert!(err.to_string().contains("live key count"), "{err}");
