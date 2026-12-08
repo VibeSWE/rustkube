@@ -322,7 +322,7 @@ fn tracked(
     new_managed: &[ManagedFieldsEntry],
 ) -> Option<Vec<ManagedFieldsEntry>> {
     let input = UpdateInput {
-        live: &*live.value,
+        live: &live.value,
         live_managed: live.managed,
         live_uid: live.uid,
         new,
@@ -431,7 +431,7 @@ fn config_meta(config: &Value, key: &str) -> Option<String> {
 
 fn apply_values(t: &Target<'_>, live: &Side<'_>, req: &ApplyRequest<'_>) -> ApiResult<AppliedJson> {
     let (config, dups) = decode_config(req.body, req.validation)?;
-    let out = smd::apply(t, &*live.value, live.managed, &config, req.force)
+    let out = smd::apply(t, &live.value, live.managed, &config, req.force)
         .map_err(|e| ApiError::from_status(e.into_status()))?;
     let warnings = strict_check(req.validation, dups)?;
     Ok(AppliedJson {
