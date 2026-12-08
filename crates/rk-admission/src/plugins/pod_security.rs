@@ -1483,7 +1483,13 @@ fn validate_pod(
     // Always evaluate audit and warn even when enforce denies, so denied
     // requests still carry `audit-violations` and `enforce-policy` into the
     // request audit record.
-    warn_and_audit(&policy, &pod.metadata, &pod.spec, &mut out);
+    warn_and_audit(
+        &policy,
+        &pod.metadata,
+        &pod.spec,
+        Some(enforce.as_slice()),
+        &mut out,
+    );
     if !enforce.is_empty() {
         let msg = format!(
             "violates PodSecurity {}: {}",
@@ -1502,23 +1508,51 @@ fn validate_pod(
     Ok(out)
 }
 
-fn warn_and_audit(policy: &Policy, meta: &ObjectMeta, spec: &PodSpec, out: &mut PodSecurityResult) {
-    let warn = evaluate(policy.warn, meta, spec);
+/// Adds the `warn` / `audit` results of `policy` for `(meta, spec)` to `out`.
+///
+/// [`evaluate`] is a pure function of `(level, version, meta, spec)`, so a
+/// `LevelVersion` already evaluated for this object — `enforce` (when the
+/// caller passes its violations) or `warn` — is reused instead of re-run:
+/// with the default `warn` = `enforce` (and the common `audit` = `warn`)
+/// policies one Pod is checked once, not three times.
+fn warn_and_audit(
+    policy: &Policy,
+    meta: &ObjectMeta,
+    spec: &PodSpec,
+    enforce: Option<&[Violation]>,
+    out: &mut PodSecurityResult,
+) {
+    let warn_owned;
+    let warn: &[Violation] = match enforce {
+        Some(e) if policy.warn == policy.enforce => e,
+        _ => {
+            warn_owned = evaluate(policy.warn, meta, spec);
+            &warn_owned
+        }
+    };
     if !warn.is_empty() {
         out.warnings.push(format!(
             "would violate PodSecurity {}: {}",
             quote(&policy.warn.to_string()),
-            aggregate(&warn)
+            aggregate(warn)
         ));
     }
-    let audit = evaluate(policy.audit, meta, spec);
+    let audit_owned;
+    let audit: &[Violation] = match enforce {
+        _ if policy.audit == policy.warn => warn,
+        Some(e) if policy.audit == policy.enforce => e,
+        _ => {
+            audit_owned = evaluate(policy.audit, meta, spec);
+            &audit_owned
+        }
+    };
     if !audit.is_empty() {
         out.audit_annotations.push((
             AUDIT_ANNOTATION_AUDIT_VIOLATIONS.to_owned(),
             format!(
                 "would violate PodSecurity {}: {}",
                 quote(&policy.audit.to_string()),
-                aggregate(&audit)
+                aggregate(audit)
             ),
         ));
     }
@@ -1553,7 +1587,7 @@ fn validate_controller(
     }
     let labels = state.get_namespace_labels(ns);
     let (policy, _errs) = policy_to_evaluate(labels.as_ref());
-    warn_and_audit(&policy, meta, spec, &mut out);
+    warn_and_audit(&policy, meta, spec, None, &mut out);
     out
 }
 
@@ -1657,6 +1691,79 @@ mod tests {
         let (p, errs) = policy_to_evaluate(Some(&bad));
         assert_eq!(p.enforce.level, Level::Restricted);
         assert_eq!(errs.len(), 1);
+    }
+
+    /// `warn` / `audit` reuse an already evaluated `LevelVersion` (the
+    /// sentinel `enforce` result surfaces) and evaluate only a distinct one.
+    #[test]
+    fn warn_and_audit_reuse_equal_level_versions() {
+        let lv = |level, minor| LevelVersion {
+            level,
+            version: Version::v1(minor),
+        };
+        let meta = ObjectMeta::default();
+        let spec = PodSpec {
+            containers: Some(vec![Container {
+                name: "c".to_owned(),
+                ..Container::default()
+            }]),
+            ..PodSpec::default()
+        };
+        let sentinel = [violation("sentinel", "")];
+        let audit_is_sentinel = |out: &PodSecurityResult| {
+            assert_eq!(
+                out.audit_annotations,
+                [(
+                    AUDIT_ANNOTATION_AUDIT_VIOLATIONS.to_owned(),
+                    "would violate PodSecurity \"restricted:v1.30\": sentinel".to_owned()
+                )]
+            );
+        };
+        let run = |policy: &Policy| {
+            let mut out = PodSecurityResult::default();
+            warn_and_audit(policy, &meta, &spec, Some(sentinel.as_slice()), &mut out);
+            out
+        };
+
+        let all_equal = Policy {
+            enforce: lv(Level::Restricted, 30),
+            warn: lv(Level::Restricted, 30),
+            audit: lv(Level::Restricted, 30),
+        };
+        let out = run(&all_equal);
+        assert_eq!(
+            out.warnings,
+            ["would violate PodSecurity \"restricted:v1.30\": sentinel"]
+        );
+        audit_is_sentinel(&out);
+
+        // `audit` equal to `enforce` only; `warn` is evaluated for real.
+        let audit_eq_enforce = Policy {
+            enforce: lv(Level::Restricted, 30),
+            warn: lv(Level::Restricted, 31),
+            audit: lv(Level::Restricted, 30),
+        };
+        let out = run(&audit_eq_enforce);
+        let real = aggregate(&evaluate(audit_eq_enforce.warn, &meta, &spec));
+        assert!(!real.is_empty());
+        assert_eq!(
+            out.warnings,
+            [format!(
+                "would violate PodSecurity \"restricted:v1.31\": {real}"
+            )]
+        );
+        audit_is_sentinel(&out);
+
+        // Without a caller result every level is evaluated.
+        let mut out = PodSecurityResult::default();
+        warn_and_audit(&all_equal, &meta, &spec, None, &mut out);
+        let real = aggregate(&evaluate(all_equal.warn, &meta, &spec));
+        assert_eq!(
+            out.warnings,
+            [format!(
+                "would violate PodSecurity \"restricted:v1.30\": {real}"
+            )]
+        );
     }
 
     #[test]
