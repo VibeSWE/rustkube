@@ -74,6 +74,8 @@ use tempfile::TempDir;
 use tokio::net::TcpStream;
 
 mod aggregation;
+// F-030: controller ServiceAccount identities + upstream RBAC reconcile.
+mod controller_sa_reconcile;
 /// `--features cri`: the shipped server's CRI staging gate (Astra R6 P1).
 #[cfg(feature = "cri")]
 mod cri_gate;
