@@ -3673,6 +3673,62 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_phase_allows_only_the_named_coredns_addon_objects() {
+        let gate = BootstrapPhaseGate::new();
+        let authz = BootstrapPhaseAuthorizer { gate: gate.clone() };
+        let user = UserInfo::new(USER_BOOTSTRAP, &[]);
+        let mk = |verb: &'static str,
+                  group: &'static str,
+                  resource: &'static str,
+                  namespace: &'static str,
+                  name: &'static str| {
+            Attributes::new(AuthzRequest {
+                user,
+                verb,
+                namespace,
+                target: Target::Resource(ResourceAttrs {
+                    group,
+                    resource,
+                    subresource: "",
+                    name,
+                }),
+            })
+        };
+        let inactive = mk("create", "", "configmaps", "kube-system", "");
+        assert_eq!(authz.decide(&inactive), RbacDecision::NoOpinion);
+        let _active = gate.activate();
+        for (verb, group, resource, name) in [
+            ("create", "", "configmaps", ""),
+            ("get", "", "configmaps", "coredns"),
+            ("create", "apps", "deployments", ""),
+            ("get", "apps", "deployments", "coredns"),
+            ("create", "", "services", ""),
+            ("get", "", "services", "kube-dns"),
+        ] {
+            assert_eq!(
+                authz.decide(&mk(verb, group, resource, "kube-system", name)),
+                RbacDecision::Allow,
+                "{verb} {resource}/{name}"
+            );
+        }
+        for denied in [
+            mk("create", "", "configmaps", "default", ""),
+            mk("get", "", "configmaps", "kube-system", "other"),
+            mk("get", "", "configmaps", "kube-system", ""),
+            mk("update", "", "configmaps", "kube-system", "coredns"),
+            mk("update", "apps", "deployments", "kube-system", "coredns"),
+            mk("create", "", "secrets", "kube-system", ""),
+            mk("create", "", "pods", "kube-system", ""),
+        ] {
+            assert_eq!(
+                authz.decide(&denied),
+                RbacDecision::NoOpinion,
+                "unexpected allow for {denied:?}"
+            );
+        }
+    }
+
+    #[test]
     fn bootstrap_cluster_role_has_no_persisted_endpoints_or_priorityclasses() {
         let role = bootstrap_cluster_role();
         for verb in [
@@ -3759,20 +3815,6 @@ mod tests {
             )),
             RbacDecision::Allow
         );
-        for (verb, group, resource, name) in [
-            ("create", "", "configmaps", ""),
-            ("get", "", "configmaps", "coredns"),
-            ("create", "apps", "deployments", ""),
-            ("get", "apps", "deployments", "coredns"),
-            ("create", "", "services", ""),
-            ("get", "", "services", "kube-dns"),
-        ] {
-            assert_eq!(
-                authz.decide(&mk(verb, group, resource, "kube-system", name)),
-                RbacDecision::Allow,
-                "{verb} {resource}/{name}"
-            );
-        }
         // Unrelated names, namespaces, or empty names on get/update/delete are denied.
         for denied in [
             mk("get", "", "endpoints", "default", ""),
@@ -3795,14 +3837,6 @@ mod tests {
             ),
             mk("get", "scheduling.k8s.io", "priorityclasses", "", ""),
             mk("get", "scheduling.k8s.io", "priorityclasses", "", "custom"),
-            // CoreDNS add-on: kube-system and its names only, never update.
-            mk("create", "", "configmaps", "default", ""),
-            mk("get", "", "configmaps", "kube-system", "other"),
-            mk("get", "", "configmaps", "kube-system", ""),
-            mk("update", "", "configmaps", "kube-system", "coredns"),
-            mk("update", "apps", "deployments", "kube-system", "coredns"),
-            mk("create", "", "secrets", "kube-system", ""),
-            mk("create", "", "pods", "kube-system", ""),
         ] {
             assert_eq!(
                 authz.decide(&denied),

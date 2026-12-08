@@ -802,11 +802,54 @@ fn apply_eviction_flag(
     Ok(true)
 }
 
+/// Container runtime, CNI and registry flags; `false` when `flag` is none of them.
+fn apply_runtime_flag(state: &mut ParseState, flag: &str, value: &str) -> bool {
+    match flag {
+        "--runtime-socket" => {
+            state.runtime_socket = PathBuf::from(value);
+            state.runtime_socket_set = true;
+        }
+        "--cri-endpoint" => state.cri_endpoint = Some(PathBuf::from(value)),
+        "--cri-staging-root" => state.cri_staging_root = Some(PathBuf::from(value)),
+        "--runtime-bin-dir" => managed(state).bin_dir = Some(PathBuf::from(value)),
+        "--rt-cgroup-parent" => state.rt_cgroup_parent = Some(PathBuf::from(value)),
+        "--cni-conf-dir" => {
+            state.cfg.cni.conf_dir = PathBuf::from(value);
+            state.cfg.cni.default_config = false;
+        }
+        "--cni-bin-dir" => state.cni_bin_dirs.push(PathBuf::from(value)),
+        "--insecure-registry" => state.cfg.insecure_registries.push(value.to_owned()),
+        _ => return false,
+    }
+    true
+}
+
+/// Plain boolean [`ServerConfig`] switches (`--flag[=BOOL]`, last wins).
+fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
+    let set: fn(&mut ServerConfig, bool) = match flag {
+        "--disable-agent" | "--no-agent" => |c, on| c.disable_agent = on,
+        "--no-controllers" => |c, on| c.enable_controllers = !on,
+        "--no-proxy" => |c, on| c.enable_proxy = !on,
+        "--no-coredns" => |c, on| c.coredns = !on,
+        "--enable-metrics-api" => |c, on| c.enable_metrics_api = on,
+        "--no-metrics-api" => |c, on| c.enable_metrics_api = !on,
+        "--no-aggregation" => |c, on| c.enable_aggregation = !on,
+        "--allow-volatile-wal" => |c, on| c.wal.allow_volatile = on,
+        "--anonymous-auth" => |c, on| c.anonymous_auth = on,
+        "--allow-insecure-apiservice-tls" => |c, on| c.allow_insecure_apiservice_tls = on,
+        "--no-local-csi" => |c, on| c.local_csi = !on,
+        "--adopt-k3s-local-path" => |c, on| c.adopt_k3s_local_path = on,
+        _ => return None,
+    };
+    Some(set)
+}
+
 fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), ServerError> {
     if let Some(res) = apply_extra_flag(&mut state.cfg, flag, &value) {
         return res;
     }
-    if apply_ha_cluster_flag(state, flag, &value)?
+    if apply_runtime_flag(state, flag, &value)
+        || apply_ha_cluster_flag(state, flag, &value)?
         || apply_eviction_flag(&mut state.eviction, flag, &value)?
         || apply_node_resource_flag(state, flag, &value)?
     {
@@ -862,20 +905,6 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         "--cluster-domain" => state.cfg.cluster_domain = value,
         "--resolv-conf" => state.cfg.resolv_conf = PathBuf::from(value),
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
-        "--runtime-socket" => {
-            state.runtime_socket = PathBuf::from(value);
-            state.runtime_socket_set = true;
-        }
-        "--cri-endpoint" => state.cri_endpoint = Some(PathBuf::from(value)),
-        "--cri-staging-root" => state.cri_staging_root = Some(PathBuf::from(value)),
-        "--runtime-bin-dir" => managed(state).bin_dir = Some(PathBuf::from(value)),
-        "--rt-cgroup-parent" => state.rt_cgroup_parent = Some(PathBuf::from(value)),
-        "--cni-conf-dir" => {
-            state.cfg.cni.conf_dir = PathBuf::from(value);
-            state.cfg.cni.default_config = false;
-        }
-        "--cni-bin-dir" => state.cni_bin_dirs.push(PathBuf::from(value)),
-        "--insecure-registry" => state.cfg.insecure_registries.push(value),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
         "--audit-capacity" => {
             state.cfg.audit_capacity = value
@@ -1139,11 +1168,15 @@ where
         };
         let switch = || bool_switch(flag, inline_val);
         seen.push(flag);
+        if let Some(set) = cfg_switch(flag) {
+            set(&mut state.cfg, switch()?);
+            i += 1;
+            continue;
+        }
         match flag {
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--single-node" => state.single_node = switch()?,
-            "--disable-agent" | "--no-agent" => state.cfg.disable_agent = switch()?,
             "--reseal-encryption-marker" => reseal = switch()?,
             "--ha-cluster" => {
                 let on = switch()?;
@@ -1166,13 +1199,7 @@ where
             "--no-preflight" => {
                 let _skip = switch()?;
             }
-            "--no-controllers" => state.cfg.enable_controllers = !switch()?,
-            "--no-proxy" => state.cfg.enable_proxy = !switch()?,
-            "--no-coredns" => state.cfg.coredns = !switch()?,
             "--no-default-cni" => default_cni = !switch()?,
-            "--enable-metrics-api" => state.cfg.enable_metrics_api = switch()?,
-            "--no-metrics-api" => state.cfg.enable_metrics_api = !switch()?,
-            "--no-aggregation" => state.cfg.enable_aggregation = !switch()?,
             "--fake-runtime" => state.fake_runtime = switch()?,
             "--spawn-runtime" => spawn_runtime = switch()?,
             "--wal-fdatasync" => {
@@ -1182,13 +1209,6 @@ where
                     ServerConfig::new(DEFAULT_DATA_DIR).wal.sync
                 };
             }
-            "--allow-volatile-wal" => state.cfg.wal.allow_volatile = switch()?,
-            "--anonymous-auth" => state.cfg.anonymous_auth = switch()?,
-            "--allow-insecure-apiservice-tls" => {
-                state.cfg.allow_insecure_apiservice_tls = switch()?;
-            }
-            "--no-local-csi" => state.cfg.local_csi = !switch()?,
-            "--adopt-k3s-local-path" => state.cfg.adopt_k3s_local_path = switch()?,
             "--enable-agent-join" => {
                 if switch()? {
                     let _join = state.cfg.agent_join.get_or_insert_with(AgentJoin::default);
