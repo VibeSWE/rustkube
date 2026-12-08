@@ -212,6 +212,11 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
         vec![bound_pod_uid.clone()],
     );
     let lb_ctx = RequestContext::new(lb_caller).with_impersonate(Identity::new("carol"));
+    // The in-process kubelet and controllers are audited concurrently, so the
+    // newest record is not necessarily ours: select this request by its shape
+    // (verb/resource/namespace, recorded after `seq_before`) and assert the
+    // identity fields on it.
+    let seq_before = h.audit().snapshot().last().map_or(0, |r| r.seq);
     let _pods = h
         .loopback()
         .list(
@@ -225,7 +230,18 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
         .await
         .unwrap();
     let lb_snap = h.audit().snapshot();
-    let lb_last = lb_snap.last().expect("loopback audit event");
+    let ours: Vec<_> = lb_snap
+        .iter()
+        .filter(|r| {
+            r.seq > seq_before && r.verb == "list" && r.resource == "pods" && r.namespace == "cimp"
+        })
+        .collect();
+    assert_eq!(
+        ours.len(),
+        1,
+        "one audited loopback list of cimp/pods: {ours:#?}"
+    );
+    let lb_last = *ours.first().expect("loopback audit event");
     let lb_ev: serde_json::Value = serde_json::from_str(&lb_last.to_json_line()).unwrap();
     assert_eq!(lb_last.username, "system:serviceaccount:cimp:proxy");
     assert_eq!(lb_last.uid, sa_uid);
@@ -997,12 +1013,12 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
             .and_then(|(_, v)| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     };
-    let cm_needle = "verb=\"GET\",dry_run=\"\",group=\"\",version=\"v1\",resource=\"configmaps\",subresource=\"\",scope=\"resource\",component=\"apiserver\",code=\"404\"";
+    let pt_needle = "verb=\"GET\",dry_run=\"\",group=\"\",version=\"v1\",resource=\"podtemplates\",subresource=\"\",scope=\"resource\",component=\"apiserver\",code=\"404\"";
     for _ in 0..2 {
         let (code, _) = raw_https_request(
             addr,
             "GET",
-            "/api/v1/namespaces/cimp/configmaps/r7-reset-probe-missing",
+            "/api/v1/namespaces/cimp/podtemplates/r7-reset-probe-missing",
             &kc.ca_cert_pem,
             admin,
             &[],
@@ -1016,10 +1032,14 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
             .await
             .unwrap();
     assert_eq!(code, 200);
-    let before_count = counter_val(&before_scrape, cm_needle);
-    assert!(
-        before_count >= 2,
-        "expected >= 2 configmaps 404 counts before DELETE /metrics, got {before_count}"
+    let before_count = counter_val(&before_scrape, pt_needle);
+    // `podtemplates`: no in-process component reads one (the kubelet GETs each
+    // pod's `kube-root-ca.crt` ConfigMap, a 404 until the publisher creates it,
+    // which shares a `configmaps` needle's labels), so the counts are exact and
+    // also prove each request is counted once.
+    assert_eq!(
+        before_count, 2,
+        "expected exactly 2 podtemplates 404 counts before DELETE /metrics"
     );
     let (code, body) = raw_https_request(
         addr,
@@ -1038,7 +1058,7 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
             .await
             .unwrap();
     assert_eq!(code, 200);
-    let after_count = counter_val(&after_scrape, cm_needle);
+    let after_count = counter_val(&after_scrape, pt_needle);
     assert_eq!(
         after_count, 0,
         "DELETE /metrics must reset apiserver_request_total counter to 0 (was {before_count}, now {after_count})"
@@ -1047,7 +1067,7 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
     let (code, _) = raw_https_request(
         addr,
         "GET",
-        "/api/v1/namespaces/cimp/configmaps/r7-reset-probe-missing",
+        "/api/v1/namespaces/cimp/podtemplates/r7-reset-probe-missing",
         &kc.ca_cert_pem,
         admin,
         &[],
@@ -1061,7 +1081,7 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
             .unwrap();
     assert_eq!(code, 200);
     assert_eq!(
-        counter_val(&post_scrape, cm_needle),
+        counter_val(&post_scrape, pt_needle),
         1,
         "post-reset request must yield fresh count 1"
     );

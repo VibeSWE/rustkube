@@ -387,6 +387,45 @@ async fn raw_https_exchange(
     .await
 }
 
+/// Upstream client-go `retry.RetryOnConflict(retry.DefaultRetry, ..)` (5 steps,
+/// 10 ms apart): GET the object, apply `edit`, PUT it; a `409 Conflict` re-reads
+/// and retries. A shipped controller writing the same object between the GET and
+/// the PUT (status, finalizers, GC) is a real conflict and real clients retry it.
+/// Each retry first proves the conflict was real: the re-read `resourceVersion`
+/// must differ from the one the rejected PUT carried, so a spurious `409` (no
+/// write in between) still fails the test. Returns the last PUT's `(code, body)`.
+async fn retry_on_conflict(
+    what: &str,
+    mut get: impl AsyncFnMut() -> serde_json::Value,
+    mut edit: impl FnMut(&mut serde_json::Value),
+    mut put: impl AsyncFnMut(&serde_json::Value) -> (u16, serde_json::Value),
+) -> (u16, serde_json::Value) {
+    const STEPS: usize = 5;
+    let mut rejected_rv: Option<String> = None;
+    let mut attempt = 1;
+    loop {
+        let mut obj = get().await;
+        let rv = obj["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(prev) = &rejected_rv {
+            assert_ne!(
+                &rv, prev,
+                "{what}: 409 Conflict but resourceVersion {prev} never changed (spurious conflict)"
+            );
+        }
+        edit(&mut obj);
+        let (code, body) = put(&obj).await;
+        if code != 409 || attempt == STEPS {
+            return (code, body);
+        }
+        rejected_rv = Some(rv);
+        attempt += 1;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// [`raw_https_exchange`] with a request body.
 async fn raw_https_exchange_body(
     addr: SocketAddr,
