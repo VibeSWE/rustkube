@@ -18,12 +18,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rk_dns_wire::{
-    CatalogBuilder, CatalogConfig, DNS_HEADER_LEN, DnsCatalog, DnsClass, DnsError, DnsHeader,
-    DnsServer, DnsServerConfig, EDNS_OPT_RR_LEN, EdnsOpt, EndpointRecord, MAX_EDNS_UDP_PAYLOAD,
-    MAX_EDNS_UDP_PAYLOAD_U16, MAX_TCP_MESSAGE_LEN, MAX_UDP_PAYLOAD_LEGACY, PodLookupMode,
-    PodRecord, PortProtocol, QNAME_COMPRESSION_PTR, Rcode, RecordType, ResolveOutcome, ServiceKind,
-    ServicePort, ServiceRecord, Transport, UDP_BATCH_SIZE, UDP_SLAB_BYTES, UDP_SLOT_SIZE,
-    UdpBatchSlab, WireName, encode_query, parse_dashed_pod_ip, parse_reverse_arpa,
+    AppendOutcome, CatalogBuilder, CatalogConfig, DNS_HEADER_LEN, DnsCatalog, DnsClass, DnsError,
+    DnsHeader, DnsServer, DnsServerConfig, EDNS_OPT_RR_LEN, EdnsOpt, EndpointRecord,
+    MAX_EDNS_UDP_PAYLOAD, MAX_EDNS_UDP_PAYLOAD_U16, MAX_TCP_MESSAGE_LEN, MAX_UDP_PAYLOAD_LEGACY,
+    ParseOutcome, ParsedQuery, PodLookupMode, PodRecord, PortProtocol, QNAME_COMPRESSION_PTR,
+    Rcode, RecordType, ResolveOutcome, ResponseBuilder, ServiceKind, ServicePort, ServiceRecord,
+    SoaParams, Transport, UDP_BATCH_SIZE, UDP_SLAB_BYTES, UDP_SLOT_SIZE, UdpBatchSlab, WireName,
+    encode_query, parse_dashed_pod_ip, parse_query, parse_reverse_arpa,
 };
 
 // ============================================================================
@@ -3081,4 +3082,402 @@ fn r4_p1_3_valid_name_offsets_bitmap_handles_over_260_labels_and_rejects_qtype()
             ..
         }
     ));
+}
+
+// ============================================================================
+// Golden response bytes: every emitted byte, including which compression
+// pointer (if any) each name uses, is the wire contract.
+// ============================================================================
+
+const GOLDEN_FNV64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const GOLDEN_FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn golden_fnv1a64(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(GOLDEN_FNV64_PRIME);
+    }
+    h
+}
+
+fn golden_wire(dotted: &str) -> Vec<u8> {
+    WireName::from_dotted(dotted).unwrap().wire_bytes().to_vec()
+}
+
+fn golden_parsed(id: u16, dotted: &str, qtype: RecordType, edns: Option<u16>) -> ParsedQuery {
+    let q = build_query(id, dotted, qtype, edns);
+    match parse_query(&q) {
+        ParseOutcome::Query(p) => p,
+        other => panic!("expected Query for {dotted}, got {other:?}"),
+    }
+}
+
+/// Renders one `ResponseBuilder` response into a `buf_len`-byte buffer and folds
+/// the per-record append outcomes, the length, and every response byte into `h`.
+fn golden_render(
+    h: &mut u64,
+    query: &ParsedQuery,
+    transport: Transport,
+    buf_len: usize,
+    fill: impl FnOnce(&mut ResponseBuilder<'_>) -> Vec<AppendOutcome>,
+) {
+    let mut buf = vec![0u8; buf_len];
+    let Some(mut b) = ResponseBuilder::new(
+        &mut buf,
+        query,
+        transport,
+        MAX_EDNS_UDP_PAYLOAD_U16,
+        true,
+        false,
+    ) else {
+        *h = golden_fnv1a64(*h, &[0xEE]);
+        return;
+    };
+    let outcomes = fill(&mut b);
+    let len = b.finish();
+    for o in &outcomes {
+        *h = golden_fnv1a64(*h, &[u8::from(*o == AppendOutcome::Added)]);
+    }
+    *h = golden_fnv1a64(*h, &u32::try_from(len).unwrap().to_le_bytes());
+    *h = golden_fnv1a64(*h, &buf[..len]);
+}
+
+/// Resolves one query through the catalog and folds the outcome into `h`.
+fn golden_resolve(
+    h: &mut u64,
+    cat: &DnsCatalog,
+    id: u16,
+    name: &str,
+    qtype: RecordType,
+    transport: Transport,
+    edns: Option<u16>,
+) {
+    let q = build_query(id, name, qtype, edns);
+    let mut out = vec![0u8; MAX_TCP_MESSAGE_LEN];
+    match cat.resolve_packet(&q, transport, MAX_EDNS_UDP_PAYLOAD_U16, false, &mut out) {
+        ResolveOutcome::Responded { len, rcode, flags } => {
+            *h = golden_fnv1a64(*h, &[1, flags]);
+            *h = golden_fnv1a64(*h, &rcode.0.to_le_bytes());
+            *h = golden_fnv1a64(*h, &u32::try_from(len).unwrap().to_le_bytes());
+            *h = golden_fnv1a64(*h, &out[..len]);
+        }
+        ResolveOutcome::Upstream => *h = golden_fnv1a64(*h, &[2]),
+        ResolveOutcome::Drop => *h = golden_fnv1a64(*h, &[3]),
+    }
+}
+
+/// FNV-1a 64 digest over a fixed fixture of rendered responses: QNAMEs with
+/// more labels than the 24-entry compression table (34 and 127 labels, plus
+/// the 23/24/25-label boundary), many answers sharing seeded and unseeded
+/// suffixes, A/AAAA/CNAME/PTR/SRV/TXT/HINFO/SOA, NXDOMAIN, legacy-UDP and EDNS
+/// truncation, TCP, a too-small buffer, and catalog-resolved responses.
+#[test]
+fn golden_response_bytes_compression_pointer_choices() {
+    let mut h = GOLDEN_FNV64_OFFSET;
+
+    let soa_owner = golden_wire("cluster.local");
+    let soa_mname = golden_wire("ns.dns.cluster.local");
+    let soa_rname = golden_wire("hostmaster.cluster.local");
+    let soa = SoaParams {
+        owner_wire: &soa_owner,
+        mname_wire: &soa_mname,
+        rname_wire: &soa_rname,
+        serial: 1,
+        refresh: 7200,
+        retry: 1800,
+        expire: 86_400,
+        minimum: 30,
+        ttl: 30,
+    };
+
+    // 1. 34-label QNAME: suffixes from label index 24 on (`l24.…`,
+    //    `default.svc.cluster.local`, `cluster.local`, ...) are not seeded.
+    let deep_labels: Vec<String> = (0..30).map(|i| format!("l{i:02}")).collect();
+    let deep_dotted = format!("{}.default.svc.cluster.local", deep_labels.join("."));
+    let suffix_from =
+        |idx: usize| format!("{}.default.svc.cluster.local", deep_labels[idx..].join("."));
+    let q_deep = golden_parsed(0x6001, &deep_dotted, RecordType::A, Some(1232));
+    assert_eq!(q_deep.qname.label_count(), 34);
+    let web = golden_wire("web.default.svc.cluster.local");
+    let own_l05 = golden_wire(&suffix_from(5));
+    let tgt_l10 = golden_wire(&format!("x.{}", suffix_from(10)));
+    let ptr_l28 = golden_wire(&format!("p.{}", suffix_from(28)));
+    let srv_l20 = golden_wire(&format!("srv.{}", suffix_from(20)));
+    let tgt_l23 = golden_wire(&format!("y.{}", suffix_from(23)));
+    let tgt_l24 = golden_wire(&format!("z.{}", suffix_from(24)));
+    let owners_l25: Vec<Vec<u8>> = (0..10)
+        .map(|i| golden_wire(&format!("h{i}.{}", suffix_from(25))))
+        .collect();
+    let owners_l03: Vec<Vec<u8>> = (0..6)
+        .map(|i| golden_wire(&format!("g{i}.{}", suffix_from(3))))
+        .collect();
+    golden_render(&mut h, &q_deep, Transport::Udp, MAX_EDNS_UDP_PAYLOAD, |b| {
+        let mut out = vec![
+            b.add_answer_a(30, Ipv4Addr::new(10, 0, 0, 1)),
+            b.add_answer_aaaa(30, Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+            b.add_answer_cname(None, 30, &web),
+            b.add_answer_cname(Some(own_l05.as_slice()), 30, &tgt_l10),
+            b.add_answer_cname(None, 30, &tgt_l23),
+            b.add_answer_cname(None, 30, &tgt_l24),
+            b.add_answer_ptr(30, &ptr_l28),
+            b.add_answer_srv(30, 1, 10, 443, &srv_l20),
+            b.add_answer_txt(30, b"golden"),
+            b.add_answer_rfc8482_hinfo(30),
+        ];
+        out.extend(
+            owners_l25
+                .iter()
+                .map(|o| b.add_answer_a_owned(o, 30, Ipv4Addr::new(10, 1, 0, 1))),
+        );
+        out.extend(
+            owners_l03
+                .iter()
+                .map(|o| b.add_answer_aaaa_owned(o, 30, Ipv6Addr::LOCALHOST)),
+        );
+        out.extend([
+            b.add_answer_srv_owned(&own_l05, 30, 0, 5, 8080, &web),
+            b.add_answer_txt_owned(&tgt_l10, 30, b"suffix"),
+            b.add_answer_rfc8482_hinfo_owned(&ptr_l28, 30),
+            b.add_authority_soa(&soa),
+        ]);
+        out
+    });
+
+    // 2. Same deep QNAME as NXDOMAIN + Authority SOA (zone owner not seeded).
+    golden_render(&mut h, &q_deep, Transport::Udp, MAX_EDNS_UDP_PAYLOAD, |b| {
+        b.set_rcode(Rcode::NXDOMAIN);
+        vec![b.add_authority_soa(&soa)]
+    });
+
+    // 3. Maximal 127-label QNAME (255 wire bytes): seeded suffixes are a×127..a×104.
+    let a_run = |n: usize| vec!["a"; n].join(".");
+    let max_dotted = a_run(127);
+    let q_max = golden_parsed(0x6002, &max_dotted, RecordType::CNAME, Some(1232));
+    assert_eq!(q_max.qname.label_count(), 127);
+    let tgt_a100 = golden_wire(&format!("b.{}", a_run(100)));
+    let tgt_a110 = golden_wire(&format!("c.{}", a_run(110)));
+    let tgt_a104 = golden_wire(&format!("d.{}", a_run(104)));
+    let tgt_a103 = golden_wire(&format!("e.{}", a_run(103)));
+    let own_a1 = golden_wire("a");
+    golden_render(&mut h, &q_max, Transport::Udp, MAX_EDNS_UDP_PAYLOAD, |b| {
+        vec![
+            b.add_answer_cname(None, 30, &tgt_a110),
+            b.add_answer_cname(None, 30, &tgt_a104),
+            b.add_answer_cname(None, 30, &tgt_a100),
+            b.add_answer_cname(None, 30, &tgt_a103),
+            b.add_answer_a_owned(&own_a1, 30, Ipv4Addr::new(10, 9, 9, 9)),
+            b.add_answer_ptr(30, &tgt_a110),
+            b.add_authority_soa(&soa),
+        ]
+    });
+
+    // 4. Legacy 512 B UDP with the 127-label QNAME: truncation after the first
+    //    unseeded target, rollback keeps the compression table consistent.
+    let q_max_legacy = golden_parsed(0x6003, &max_dotted, RecordType::CNAME, None);
+    golden_render(
+        &mut h,
+        &q_max_legacy,
+        Transport::Udp,
+        MAX_EDNS_UDP_PAYLOAD,
+        |b| {
+            vec![
+                b.add_answer_cname(None, 30, &tgt_a110),
+                b.add_answer_cname(None, 30, &tgt_a100),
+                b.add_answer_cname(None, 30, &tgt_a103),
+                b.add_answer_a(30, Ipv4Addr::new(10, 9, 9, 8)),
+                b.add_authority_soa(&soa),
+            ]
+        },
+    );
+
+    // 5. Too-small output buffer: `ResponseBuilder::new` must refuse.
+    golden_render(&mut h, &q_max, Transport::Udp, 100, |_b| Vec::new());
+
+    // 6. 23 / 24 / 25-label QNAMEs straddling the 24-entry seed limit.
+    for (i, n) in [23usize, 24, 25].into_iter().enumerate() {
+        let labels: Vec<String> = (0..n).map(|j| format!("n{j}")).collect();
+        let dotted = labels.join(".");
+        let q = golden_parsed(
+            0x6100 + u16::try_from(i).unwrap(),
+            &dotted,
+            RecordType::PTR,
+            None,
+        );
+        assert_eq!(q.qname.label_count(), n);
+        let last = golden_wire(&labels[n - 1]);
+        let last2 = golden_wire(&format!("z.{}", labels[n - 2..].join(".")));
+        golden_render(&mut h, &q, Transport::Udp, MAX_UDP_PAYLOAD_LEGACY, |b| {
+            vec![
+                b.add_answer_cname(None, 30, &last),
+                b.add_answer_ptr(30, &last2),
+                b.add_answer_a_owned(&last2, 30, Ipv4Addr::new(10, 2, 0, 1)),
+                b.add_answer_a_owned(&last, 30, Ipv4Addr::new(10, 2, 0, 2)),
+            ]
+        });
+    }
+
+    // 7. Shallow QNAME whose answers fill the compression table (5 seeded + new
+    //    owner labels) and keep going past it.
+    let q_shallow = golden_parsed(
+        0x6200,
+        "web.default.svc.cluster.local",
+        RecordType::A,
+        Some(1232),
+    );
+    let shallow_owners: Vec<Vec<u8>> = (0..30)
+        .map(|i| golden_wire(&format!("h{i}.s{}.default.svc.cluster.local", i % 3)))
+        .collect();
+    golden_render(
+        &mut h,
+        &q_shallow,
+        Transport::Udp,
+        MAX_EDNS_UDP_PAYLOAD,
+        |b| {
+            let mut out: Vec<AppendOutcome> = shallow_owners
+                .iter()
+                .map(|o| b.add_answer_a_owned(o, 30, Ipv4Addr::new(10, 3, 0, 1)))
+                .collect();
+            out.extend([b.add_authority_soa(&soa)]);
+            out
+        },
+    );
+
+    // 8. Legacy 512 B UDP truncation with many suffix-sharing AAAA owners.
+    let q_trunc = golden_parsed(
+        0x6300,
+        "fleet.scale.svc.cluster.local",
+        RecordType::AAAA,
+        None,
+    );
+    let trunc_owners: Vec<Vec<u8>> = (0..40)
+        .map(|i| golden_wire(&format!("pod-{i}.fleet.scale.svc.cluster.local")))
+        .collect();
+    golden_render(
+        &mut h,
+        &q_trunc,
+        Transport::Udp,
+        MAX_EDNS_UDP_PAYLOAD,
+        |b| {
+            let mut out: Vec<AppendOutcome> = trunc_owners
+                .iter()
+                .map(|o| b.add_answer_aaaa_owned(o, 30, Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 7)))
+                .collect();
+            out.extend([b.add_authority_soa(&soa)]);
+            out
+        },
+    );
+
+    // 9. TCP with the deep QNAME and many owned answers sharing unseeded suffixes.
+    let q_deep_tcp = golden_parsed(0x6400, &deep_dotted, RecordType::A, None);
+    golden_render(&mut h, &q_deep_tcp, Transport::Tcp, 4096, |b| {
+        (0u8..60)
+            .map(|i| {
+                let owner = &owners_l25[usize::from(i % 10)];
+                b.add_answer_a_owned(owner, 30, Ipv4Addr::new(10, 4, 0, i))
+            })
+            .collect()
+    });
+
+    // 10. Catalog-resolved responses, including deep QNAMEs (34-label ip6.arpa
+    //     PTR and 34-label NXDOMAIN) and a truncated headless answer.
+    let cat = sample_catalog();
+    let deep_nx_max = format!("{}.svc.cluster.local", a_run(118));
+    let catalog_cases: &[(&str, RecordType, Option<u16>)] = &[
+        ("web.default.svc.cluster.local", RecordType::A, Some(1232)),
+        (
+            "WeB.DeFault.svc.cluster.local",
+            RecordType::AAAA,
+            Some(1232),
+        ),
+        ("web.default.svc.cluster.local", RecordType::ANY, None),
+        (
+            "_http._tcp.web.default.svc.cluster.local",
+            RecordType::SRV,
+            Some(1232),
+        ),
+        (
+            "_pg._tcp.db.prod.svc.cluster.local",
+            RecordType::SRV,
+            Some(1232),
+        ),
+        ("db.prod.svc.cluster.local", RecordType::A, None),
+        (
+            "db-0.db.prod.svc.cluster.local",
+            RecordType::AAAA,
+            Some(1232),
+        ),
+        (
+            "ext-api.default.svc.cluster.local",
+            RecordType::CNAME,
+            Some(1232),
+        ),
+        (
+            "ext-api.default.svc.cluster.local",
+            RecordType::A,
+            Some(1232),
+        ),
+        (
+            "web-alias.prod.svc.cluster.local",
+            RecordType::A,
+            Some(1232),
+        ),
+        ("dns-version.cluster.local", RecordType::TXT, Some(1232)),
+        ("cluster.local", RecordType::SOA, Some(1232)),
+        ("10.0.96.10.in-addr.arpa", RecordType::PTR, Some(1232)),
+        ("55.1.244.10.in-addr.arpa", RecordType::PTR, None),
+        (
+            "2.4.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
+            RecordType::PTR,
+            Some(1232),
+        ),
+        (
+            "9.9.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
+            RecordType::PTR,
+            Some(1232),
+        ),
+        (
+            "kube-dns.kube-system.svc.cluster.local",
+            RecordType::AAAA,
+            Some(1232),
+        ),
+        ("empty.prod.svc.cluster.local", RecordType::A, Some(1232)),
+        ("missing.default.svc.cluster.local", RecordType::A, None),
+        (deep_dotted.as_str(), RecordType::A, Some(1232)),
+        (deep_dotted.as_str(), RecordType::AAAA, None),
+        (deep_nx_max.as_str(), RecordType::A, Some(1232)),
+    ];
+    for (i, &(name, qtype, edns)) in catalog_cases.iter().enumerate() {
+        let id = 0x7000 + u16::try_from(i).unwrap();
+        golden_resolve(&mut h, &cat, id, name, qtype, Transport::Udp, edns);
+        golden_resolve(&mut h, &cat, id, name, qtype, Transport::Tcp, edns);
+    }
+
+    let mut fleet = CatalogBuilder::new();
+    let eps: Vec<EndpointRecord> = (0u8..100u8)
+        .map(|i| {
+            EndpointRecord::with_hostname(
+                IpAddr::V4(Ipv4Addr::new(10, 244, 0, i + 1)),
+                format!("pod-{i}"),
+            )
+        })
+        .collect();
+    fleet.add_service(ServiceRecord::headless("scale", "fleet", eps, vec![]));
+    let fleet = fleet.build().unwrap();
+    for (i, edns) in [None, Some(4096)].into_iter().enumerate() {
+        let id = 0x7100 + u16::try_from(i).unwrap();
+        for transport in [Transport::Udp, Transport::Tcp] {
+            golden_resolve(
+                &mut h,
+                &fleet,
+                id,
+                "fleet.scale.svc.cluster.local",
+                RecordType::A,
+                transport,
+                edns,
+            );
+        }
+    }
+
+    const GOLDEN: u64 = 0; // owner pins from 87613e85
+    assert_eq!(h, GOLDEN, "golden response digest measured {h:#018x}");
 }
