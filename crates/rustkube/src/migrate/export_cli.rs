@@ -18,7 +18,7 @@ use super::export::{
 use super::export_manifest::{
     VerifiedExport, default_manifest_path, verify_export_files, write_export_files,
 };
-use super::export_secrets::{K3sSecretTarget, SecretPipeline};
+use super::export_secrets::{K3sEncryptionConfig, K3sSecretTarget, SecretPipeline};
 
 /// `rustkube migrate export-snapshot --help` / `verify-export --help`.
 pub const EXPORT_USAGE: &str = "\
@@ -36,8 +36,11 @@ usage:
       --kms-key-file PATH           RustKube local KMS 0600 key file to decrypt k8s:enc: Secrets
       --kms-config PATH             RustKube JSON KMS config (incl. previousKeys / kmsv2 socket)
       --kms-socket PATH             RustKube KMS v2 Unix socket path
-      --k3s-encryption-config PATH  K3s apiserver.config.k8s.io/v1 EncryptionConfiguration JSON
-                                    (first/write provider must be identity, aescbc, secretbox, or aesgcm)
+      --k3s-encryption-config PATH  K3s apiserver.config.k8s.io/v1 EncryptionConfiguration JSON: every
+                                    exported resource (CRs included) uses its FIRST matching rule
+                                    (`secrets`, `widgets.example.com`, `*.` core, `*.<group>`, `*.*`);
+                                    each rule's write provider must be identity, aescbc, secretbox
+                                    or aesgcm; masked or invalid rules are refused
       --target-provider PROVIDER    explicit K3s Secrets target: identity|aescbc|secretbox|aesgcm
                                     (required if --k3s-encryption-config is omitted and any Secret is exported)
       --target-key-file PATH        0600 key file (base64, hex, or raw) for --target-provider != identity
@@ -50,7 +53,7 @@ usage:
 
   verify-export runs the restore-prep integrity check (manifest schema + exported_keys,
   byte length, whole-file SHA-256, 32-byte bbolt trailer, bbolt structure, live key
-  count, revisions, Secrets prefix) before passing <SNAPSHOT> to K3s cluster-reset.
+  count, revisions, Secrets and encrypted-resource prefixes, Event leases) before passing <SNAPSHOT> to K3s cluster-reset.
 
 exit codes: 0 ok, 1 I/O, 2 usage, 3 corrupt, 4 refused, 5 unsupported, 6 rejected
 ";
@@ -154,8 +157,16 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
 }
 
 fn build_secret_policy(opts: &ExportCliOpts) -> Result<SecretPolicy, Error> {
-    let target = if let Some(p) = &opts.k3s_enc_config {
-        Some(K3sSecretTarget::from_k3s_config_file(p)?)
+    // F-048: the whole target rule set is parsed and validated before
+    // anything is read or written; every exported resource uses its first
+    // matching rule.
+    let config = opts
+        .k3s_enc_config
+        .as_deref()
+        .map(K3sEncryptionConfig::from_file)
+        .transpose()?;
+    let target = if let Some(c) = &config {
+        Some(c.secrets_target()?.clone())
     } else if let Some(prov) = &opts.target_provider {
         Some(K3sSecretTarget::from_provider_and_key_file(
             prov,
@@ -176,7 +187,10 @@ fn build_secret_policy(opts: &ExportCliOpts) -> Result<SecretPolicy, Error> {
     } else {
         opts.kms_socket.as_ref().map(KmsConfig::unix_socket)
     };
-    let pipe = SecretPipeline::new(kms_cfg.as_ref(), target)?;
+    let pipe = match config {
+        Some(c) => SecretPipeline::with_encryption_config(kms_cfg.as_ref(), c)?,
+        None => SecretPipeline::new(kms_cfg.as_ref(), target)?,
+    };
     Ok(SecretPolicy::Configured(Box::new(pipe)))
 }
 

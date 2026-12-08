@@ -119,6 +119,23 @@ impl SecretPolicy {
         }
     }
 
+    /// Encodes one exported non-Secret value of `resource.group` for the K3s
+    /// target key `storage_key` with the first matching target encryption
+    /// rule (F-048); returns it with its expected `k8s:enc:` prefix (`None` =
+    /// plaintext). Without a target configuration values stay plaintext.
+    pub fn encode_resource(
+        &self,
+        group: &str,
+        resource: &str,
+        storage_key: &[u8],
+        value: Vec<u8>,
+    ) -> Result<(Vec<u8>, Option<String>), String> {
+        match self {
+            Self::NoTarget => Ok((value, None)),
+            Self::Configured(p) => p.encode_resource(group, resource, storage_key, value),
+        }
+    }
+
     /// Encodes `plaintext` for K3s storage. Fails closed if no target was configured.
     pub fn encrypt(&mut self, storage_key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
         match self {
@@ -172,6 +189,9 @@ pub struct ExportReport {
     pub secrets_encryption_mode: String,
     /// Expected prefix on exported Secrets (`None` for plaintext `identity`).
     pub secrets_expected_prefix: Option<String>,
+    /// F-048: target key prefix -> expected `k8s:enc:` value prefix of every
+    /// other resource the target encryption configuration encrypts.
+    pub encrypted_prefixes: BTreeMap<String, String>,
     /// Skipped RustKube-only / non-portable keys.
     pub skipped: Vec<Item>,
     /// Rejected keys (fail closed).
@@ -383,6 +403,37 @@ impl ExportPlanner<'_> {
         *self.report.resources.entry(resource).or_insert(0) += 1;
     }
 
+    /// F-048: encodes one exported value of `resource.group` stored at the
+    /// target key `target_key` (under `key_prefix`) with the first matching
+    /// target encryption rule. A failure is a mandatory reject: a value the
+    /// target requires encrypted is never written in plaintext.
+    fn encode(
+        &mut self,
+        key: &str,
+        (group, resource): (&str, &str),
+        target_key: &[u8],
+        key_prefix: String,
+        value: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        match self
+            .secret_policy
+            .encode_resource(group, resource, target_key, value)
+        {
+            Ok((v, Some(prefix))) => {
+                self.report
+                    .encrypted_prefixes
+                    .entry(key_prefix)
+                    .or_insert(prefix);
+                Some(v)
+            }
+            Ok((v, None)) => Some(v),
+            Err(e) => {
+                self.reject(key, format!("target encryption failed: {e}"), true);
+                None
+            }
+        }
+    }
+
     /// F-047: exports one TTL-bound source key. Only Kubernetes Events are
     /// TTL-bound in RustKube (registry `ttl`; upstream `TTLFunc` of
     /// `pkg/registry/core/event/storage`), so they are exported bound to an
@@ -428,9 +479,18 @@ impl ExportPlanner<'_> {
                 return Err(format!("invalid CustomResourceDefinition: {errs}"));
             }
             let compiled = compile_crd(&crd).map_err(|e| format!("does not compile: {e}"))?;
+            let value = self
+                .encode(
+                    key,
+                    ("apiextensions.k8s.io", "customresourcedefinitions"),
+                    &kv.key,
+                    rk_crd::CRD_PREFIX.to_owned(),
+                    d.value,
+                )
+                .ok_or_else(|| "target encryption failed".to_owned())?;
             self.kvs.push(ExportKv {
                 key: kv.key.clone(),
-                value: d.value,
+                value,
                 create_rev: kv.create_rev,
                 mod_rev: kv.mod_rev,
                 version: kv.version,
@@ -533,9 +593,18 @@ impl ExportPlanner<'_> {
                     detail.join("; ")
                 ));
             }
+            let Some(value) = self.encode(
+                key,
+                (&crd.group, &crd.spec_plural),
+                target_key.as_bytes(),
+                format!("/registry/{group}/{plural}/"),
+                kv.value.clone(),
+            ) else {
+                return Ok(());
+            };
             self.kvs.push(ExportKv {
                 key: target_key.into_bytes(),
-                value: kv.value.clone(),
+                value,
                 create_rev: kv.create_rev,
                 mod_rev: kv.mod_rev,
                 version: kv.version,
@@ -703,6 +772,26 @@ impl ExportPlanner<'_> {
                     return;
                 }
             },
+        };
+        let out_value = if def.id == ResourceId::Secrets {
+            out_value
+        } else {
+            // Upstream stores `events.k8s.io` Events as core `events`.
+            let group = if def.id == ResourceId::EventsV1 {
+                ""
+            } else {
+                def.group
+            };
+            let Some(v) = self.encode(
+                key,
+                (group, def.resource),
+                &kv.key,
+                def.prefix.to_owned(),
+                out_value,
+            ) else {
+                return;
+            };
+            v
         };
         self.kvs.push(ExportKv {
             key: kv.key.clone(),
@@ -876,6 +965,7 @@ pub fn encode_and_verify(
         compacted_rev: stats.compacted_rev,
         secrets_encryption_mode: plan.report.secrets_encryption_mode.clone(),
         secrets_expected_prefix: plan.report.secrets_expected_prefix.clone(),
+        encrypted_prefixes: plan.report.encrypted_prefixes.clone(),
         resources: plan.report.resources.clone(),
     };
 

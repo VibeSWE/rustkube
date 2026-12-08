@@ -9,6 +9,8 @@
 //!   skipped.
 //! * F-047: a live default-TTL Event is exported bound to an etcd lease of
 //!   its TTL instead of aborting the whole export.
+//! * F-048: every exported resource uses the first matching target
+//!   `EncryptionConfiguration` rule; a protected ConfigMap never leaks.
 
 use std::path::{Path, PathBuf};
 
@@ -272,5 +274,141 @@ fn shipped_server_live_event_exports_with_its_ttl_lease() {
     // Only Events are lease-bound.
     for kv in etcd.kvs.iter().filter(|kv| kv.lease != 0) {
         assert!(kv.key.starts_with(b"/registry/events/"));
+    }
+}
+
+fn write_enc_config(path: &Path, rules: &Value) {
+    std::fs::write(
+        path,
+        serde_json::to_vec(&serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": rules
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// F-048 (Astra rc1 #8): a ConfigMap marker written through the shipped
+/// server is never exported in plaintext when the target's FIRST matching
+/// rule for it (the core wildcard `*.`, after unrelated group wildcards incl.
+/// the `*.secrets` decoy) is AES-CBC; Secrets resolve to the same rule.
+/// Configurations the target would refuse (a rule masked by `*.`) or this
+/// tool cannot honour (`kms` on any rule) are refused before anything is
+/// written.
+#[test]
+fn shipped_server_configmap_marker_encrypted_by_first_matching_rule() {
+    const MARKER: &str = "F048-PROTECTED-CONFIGMAP-MARKER";
+    const B64_32: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    let root = test_dir("export-live-encryption");
+    let cm = serde_json::json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": { "name": "f048-protected", "namespace": "default" },
+        "data": { "marker": MARKER }
+    });
+    let secret = serde_json::json!({
+        "apiVersion": "v1", "kind": "Secret",
+        "metadata": { "name": "f048-secret", "namespace": "default" },
+        "data": { "token": "RjA0OC1TRUNSRVQ=" }
+    });
+    let (data_dir, ()) = with_server(&root, async |admin: &RemoteClient| {
+        let v1 = |r: &str| GroupVersionResource::new("", "v1", r);
+        create_json(admin, v1("configmaps"), &cm).await;
+        create_json(admin, v1("secrets"), &secret).await;
+    });
+    let rksnap = save(&root, &data_dir);
+    let export = |cfg: &Path, out: &Path| {
+        cli(&[
+            "migrate",
+            "export-snapshot",
+            s(&rksnap),
+            "--out",
+            s(out),
+            "--k3s-encryption-config",
+            s(cfg),
+            "-o",
+            "json",
+        ])
+    };
+
+    let cfg = root.join("encryption-config.json");
+    write_enc_config(
+        &cfg,
+        &serde_json::json!([
+            { "resources": ["*.apps", "*.secrets"],
+              "providers": [{ "secretbox": { "keys": [{ "name": "sb", "secret": B64_32 }] } }] },
+            { "resources": ["*."],
+              "providers": [{ "aescbc": { "keys": [{ "name": "cbc", "secret": B64_32 }] } },
+                            { "identity": {} }] }
+        ]),
+    );
+    let out = root.join("k3s.db");
+    let exp = export(&cfg, &out);
+    assert_eq!(
+        exp.code, 0,
+        "export stdout={} stderr={}",
+        exp.stdout, exp.stderr
+    );
+    let ver = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
+    assert_eq!(ver.code, 0, "verify stdout={}", ver.stdout);
+    let bytes = std::fs::read(&out).unwrap();
+    assert!(
+        !bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()),
+        "protected ConfigMap marker present in the raw export"
+    );
+    let etcd = bolt::read_etcd(&bytes).unwrap();
+    let value = |k: &str| {
+        etcd.kvs
+            .iter()
+            .find(|kv| kv.key == k.as_bytes())
+            .unwrap_or_else(|| panic!("`{k}` missing from the export"))
+            .value
+            .clone()
+    };
+    assert!(
+        value("/registry/configmaps/default/f048-protected").starts_with(b"k8s:enc:aescbc:v1:cbc:")
+    );
+    assert!(value("/registry/secrets/default/f048-secret").starts_with(b"k8s:enc:aescbc:v1:cbc:"));
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(root.join("k3s.db.manifest.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest["encrypted_prefixes"]["/registry/configmaps/"],
+        "k8s:enc:aescbc:v1:cbc:"
+    );
+
+    // Refused before anything is written: `secrets` masked by an earlier
+    // `*.` (exit 3), and a `kms` write provider on an unrelated rule (exit 5).
+    for (name, rules, code) in [
+        (
+            "masked",
+            serde_json::json!([
+                { "resources": ["*."], "providers": [{ "identity": {} }] },
+                { "resources": ["secrets"],
+                  "providers": [{ "aescbc": { "keys": [{ "name": "cbc", "secret": B64_32 }] } }] }
+            ]),
+            3,
+        ),
+        (
+            "kms",
+            serde_json::json!([
+                { "resources": ["configmaps"],
+                  "providers": [{ "kms": { "apiVersion": "v2", "name": "x", "endpoint": "unix:///k.sock" } }] },
+                { "resources": ["secrets"], "providers": [{ "identity": {} }] }
+            ]),
+            5,
+        ),
+    ] {
+        let cfg = root.join(format!("{name}.json"));
+        write_enc_config(&cfg, &rules);
+        let out = root.join(format!("{name}.db"));
+        let r = export(&cfg, &out);
+        assert_eq!(
+            r.code, code,
+            "{name}: stdout={} stderr={}",
+            r.stdout, r.stderr
+        );
+        assert!(!out.exists(), "{name}: nothing written");
+        assert!(!root.join(format!("{name}.db.manifest.json")).exists());
     }
 }

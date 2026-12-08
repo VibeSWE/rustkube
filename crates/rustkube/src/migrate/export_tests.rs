@@ -825,3 +825,129 @@ fn negative_unknown_ttl_bearing_keys_fail_closed() {
         ErrorKind::Rejected
     );
 }
+
+/// F-048 (Astra rc1 #8): with a K3s `EncryptionConfiguration` whose core
+/// wildcard (`*.`) follows unrelated group wildcards (incl. the `*.secrets`
+/// decoy), the protected ConfigMap marker is written encrypted (absent from
+/// the raw export bytes, decryptable with the target key), a CR uses its
+/// own rule with the remapped target key as AES-GCM AAD, and the manifest
+/// records the prefixes verify-export enforces.
+#[test]
+fn every_resource_uses_its_first_matching_target_encryption_rule() {
+    use crate::migrate::export_secrets::{K3sEncryptionConfig, SecretPipeline};
+
+    let r0 = INITIAL_REVISION + 10;
+    let marker = "F048-PROTECTED-CONFIGMAP-MARKER";
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "protected".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-protected".to_owned(),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([("m".to_owned(), marker.to_owned())])),
+        ..ConfigMap::default()
+    };
+    let sec = Secret {
+        metadata: ObjectMeta {
+            name: "s1".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-s1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..Secret::default()
+    };
+    let (crd, cr) = sample_crd_and_cr(r0 + 2);
+    let snap = make_rksnap(
+        vec![
+            kv("/registry/configmaps/default/protected", pb(cm), r0),
+            kv("/registry/secrets/default/s1", pb(sec), r0 + 1),
+            crd,
+            cr,
+        ],
+        r0 + 3,
+        0,
+    );
+    let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    let cfg = serde_json::json!({
+        "apiVersion": "apiserver.config.k8s.io/v1",
+        "kind": "EncryptionConfiguration",
+        "resources": [
+            { "resources": ["*.apps", "*.secrets"],
+              "providers": [{ "secretbox": { "keys": [{ "name": "sb", "secret": b64_32 }] } }] },
+            { "resources": ["widgets.example.com"],
+              "providers": [{ "aesgcm": { "keys": [{ "name": "gcm", "secret": b64_32 }] } }] },
+            { "resources": ["*."],
+              "providers": [{ "aescbc": { "keys": [{ "name": "cbc", "secret": b64_32 }] } }, { "identity": {} }] }
+        ]
+    });
+    let cfg = K3sEncryptionConfig::parse_json(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let mut policy = SecretPolicy::Configured(Box::new(
+        SecretPipeline::with_encryption_config(None, cfg.clone()).unwrap(),
+    ));
+    let src = read_rksnap_bytes(&snap).unwrap();
+    let plan = plan_export(&src, &[], &mut policy);
+    assert!(plan.report.rejects.is_empty(), "{:?}", plan.report.rejects);
+    let exported = encode_and_verify(plan, false).unwrap();
+    assert!(
+        !exported
+            .bytes
+            .windows(marker.len())
+            .any(|w| w == marker.as_bytes()),
+        "the protected marker must never appear in plaintext"
+    );
+    assert_eq!(exported.manifest.secrets_encryption_mode, "aescbc:v1:cbc");
+    assert_eq!(
+        exported.manifest.encrypted_prefixes,
+        BTreeMap::from([
+            (
+                "/registry/configmaps/".to_owned(),
+                "k8s:enc:aescbc:v1:cbc:".to_owned()
+            ),
+            (
+                "/registry/example.com/widgets/".to_owned(),
+                "k8s:enc:aesgcm:v1:gcm:".to_owned()
+            ),
+        ])
+    );
+    let back = bolt::read_etcd(&exported.bytes).unwrap();
+    let get = |k: &str| {
+        &back
+            .kvs
+            .iter()
+            .find(|e| e.key == k.as_bytes())
+            .unwrap()
+            .value
+    };
+    let cbc = cfg.resolve("", "configmaps").unwrap();
+    let cm_key = "/registry/configmaps/default/protected";
+    let plain = cbc.decrypt(cm_key.as_bytes(), &get(cm_key)).unwrap();
+    assert!(plain.windows(marker.len()).any(|w| w == marker.as_bytes()));
+    assert!(get("/registry/secrets/default/s1").starts_with(b"k8s:enc:aescbc:v1:cbc:"));
+    let cr_key = "/registry/example.com/widgets/default/w1";
+    let gcm = cfg.resolve("example.com", "widgets").unwrap();
+    let cr_plain = gcm.decrypt(cr_key.as_bytes(), &get(cr_key)).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cr_plain).unwrap()["spec"]["color"],
+        "teal"
+    );
+    // No rule selects CRDs: plaintext.
+    assert!(
+        get("/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com")
+            .starts_with(b"k8s\0")
+    );
+
+    // verify-export enforces the recorded prefixes: a manifest claiming
+    // ConfigMaps use another key is refused.
+    let mut lying = exported.manifest.clone();
+    lying.encrypted_prefixes.insert(
+        "/registry/configmaps/".to_owned(),
+        "k8s:enc:secretbox:v1:sb:".to_owned(),
+    );
+    let err = verify_export_bytes(&exported.bytes, lying.to_json().as_bytes()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert!(
+        err.to_string().contains("target encryption prefix"),
+        "{err}"
+    );
+}
