@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::config::{
     AgentJoin, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, HaClusterConfig, Ipv4Cidr, ManagedRuntime,
-    RuntimeMode, ServerConfig, StorageMode, WalSync,
+    RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
 use crate::error::{ServerError, err_config};
 use crate::ha_voter::{
@@ -18,6 +18,7 @@ use crate::store::{
     DEFAULT_LOCAL_KMS_KEY_ID, DEFAULT_LOCAL_KMS_PROVIDER, DEFAULT_SOCKET_KMS_PROVIDER, KmsConfig,
     parse_kms_config_file,
 };
+use crate::store_repair::StoreDeleteKeyConfig;
 
 /// Parsed CLI command.
 #[derive(Clone, Debug)]
@@ -41,6 +42,8 @@ pub enum Command {
         /// Extra DNS/IP SANs for the shared `apiserver.crt`.
         extra_sans: Vec<String>,
     },
+    /// Run offline `store delete-key --data-dir <PATH> [--dry-run] <KEY>`.
+    StoreDeleteKey(Box<StoreDeleteKeyConfig>),
     /// Print usage text and exit 0.
     Help,
     /// Print version string and exit 0.
@@ -54,6 +57,13 @@ Usage: rustkube-server-single server --single-node [OPTIONS]
        rustkube-server-single server --ha-cluster --disable-agent --node-id <ID> --initial-cluster <SPEC> --pki-dir <DIR> [OPTIONS]
        rustkube-server-single server --ha-voter --node-id <ID> --initial-cluster <SPEC> [HA VOTER OPTIONS]
        rustkube-server-single ha-pki --out <DIR> [--voters 1,2,3] [--dns-suffix <SUFFIX>] [--san <HOST|IP>]...
+       rustkube-server-single store delete-key --data-dir <PATH> [--dry-run] <KEY>
+
+Offline Store Maintenance:
+  store delete-key --data-dir <PATH> [--dry-run] [--wal-segment-mib <N>] [--wal-slots <N>] [--wal-fdatasync] [--allow-volatile-wal] [--] <KEY>
+                               Inspect (--dry-run, read-only) or durably delete one raw KV key
+                               from a stopped single-node store (refuses while locked or if any
+                               expected WAL segment is missing/mismatched)
 
 Options:
   --single-node                Run single-node control plane + kubelet
@@ -559,7 +569,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse()
                 .map_err(|e| err_config(format!("invalid --wal-segment-mib {value:?}: {e}")))?;
             state.cfg.wal.segment_bytes = mib
-                .checked_shl(20)
+                .checked_mul(1u64 << 20)
                 .ok_or_else(|| err_config("--wal-segment-mib overflow"))?;
         }
         "--bootstrap-token" => {
@@ -762,9 +772,12 @@ where
     if let Some(cmd) = parse_ha_modes(first, items.get(1..).unwrap_or_default())? {
         return Ok(cmd);
     }
+    if first == "store" {
+        return parse_store_args(items.get(1..).unwrap_or(&[]));
+    }
     if first != "server" {
         return Err(err_config(format!(
-            "unknown subcommand {first:?} (expected `server --single-node`)"
+            "unknown subcommand {first:?} (expected `server --single-node` or `store delete-key`)"
         )));
     }
 
@@ -1167,6 +1180,109 @@ fn parse_ha_pki(items: &[String]) -> Result<Command, ServerError> {
         dns_suffix,
         extra_sans,
     })
+}
+
+fn parse_store_args(items: &[String]) -> Result<Command, ServerError> {
+    let sub = items.first().map_or("", String::as_str);
+    if items.is_empty() || matches!(sub, "-h" | "--help" | "help") {
+        return Ok(Command::Help);
+    }
+    if sub != "delete-key" {
+        return Err(err_config(format!(
+            "unknown `store` subcommand {sub:?} (expected `delete-key`)"
+        )));
+    }
+
+    let mut data_dir: Option<PathBuf> = None;
+    let mut key: Option<String> = None;
+    let mut dry_run = false;
+    let mut wal = WalTuning::default();
+    let mut wal_slots_explicit = false;
+    let mut wal_segment_mib_explicit = false;
+    let mut end_of_flags = false;
+    let mut i = 1usize;
+
+    while let Some(arg) = items.get(i) {
+        if !end_of_flags && arg == "--" {
+            end_of_flags = true;
+            i += 1;
+            continue;
+        }
+        if !end_of_flags && arg.starts_with('-') {
+            let (flag, inline_val) = match arg.split_once('=') {
+                Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+                _ => (arg.as_str(), None),
+            };
+            match flag {
+                "-h" | "--help" => return Ok(Command::Help),
+                "-V" | "--version" => return Ok(Command::Version),
+                "--dry-run" => dry_run = bool_switch(flag, inline_val)?,
+                "--wal-fdatasync" => {
+                    wal.sync = if bool_switch(flag, inline_val)? {
+                        WalSync::Fdatasync
+                    } else {
+                        WalSync::Probe
+                    };
+                }
+                "--allow-volatile-wal" => wal.allow_volatile = bool_switch(flag, inline_val)?,
+                "--data-dir" | "--wal-segment-mib" | "--wal-slots" => {
+                    let value = match inline_val {
+                        Some(v) => v.to_owned(),
+                        None => {
+                            i += 1;
+                            items
+                                .get(i)
+                                .cloned()
+                                .ok_or_else(|| err_config(format!("missing value for {flag}")))?
+                        }
+                    };
+                    if flag == "--data-dir" {
+                        data_dir = Some(PathBuf::from(value));
+                    } else if flag == "--wal-segment-mib" {
+                        let mib: u64 = value.parse().map_err(|e| {
+                            err_config(format!("invalid --wal-segment-mib {value:?}: {e}"))
+                        })?;
+                        wal.segment_bytes = mib
+                            .checked_mul(1u64 << 20)
+                            .ok_or_else(|| err_config("--wal-segment-mib overflow"))?;
+                        wal_segment_mib_explicit = true;
+                    } else {
+                        wal.slots = value.parse::<u32>().map_err(|e| {
+                            err_config(format!("invalid --wal-slots {value:?}: {e}"))
+                        })?;
+                        wal_slots_explicit = true;
+                    }
+                }
+                other => return Err(err_config(format!("unrecognized flag {other:?}"))),
+            }
+        } else if key.is_none() {
+            key = Some(arg.clone());
+        } else {
+            return Err(err_config(format!(
+                "unexpected extra positional argument {arg:?} (`store delete-key` deletes exactly one key)"
+            )));
+        }
+        i += 1;
+    }
+
+    let Some(data_dir) = data_dir else {
+        return Err(err_config(
+            "`store delete-key` requires `--data-dir <PATH>`",
+        ));
+    };
+    let Some(key) = key else {
+        return Err(err_config("`store delete-key` requires exactly one <KEY>"));
+    };
+    let cfg = StoreDeleteKeyConfig {
+        data_dir,
+        key,
+        dry_run,
+        wal,
+        wal_slots_explicit,
+        wal_segment_mib_explicit,
+    };
+    cfg.validate()?;
+    Ok(Command::StoreDeleteKey(Box::new(cfg)))
 }
 
 /// Upper bound of a `--bootstrap-token-file`.
@@ -2478,6 +2594,110 @@ mod tests {
         ] {
             assert!(voter(&bad).is_err(), "--ha-voter accepted {bad:?}");
             assert!(single(&bad).is_err(), "--single-node accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_store_delete_key_flags_and_rejects_bad_invocations() {
+        let Command::StoreDeleteKey(cfg) = parse_args([
+            "store",
+            "delete-key",
+            "--data-dir",
+            "/var/lib/rk",
+            "--dry-run",
+            "--wal-segment-mib",
+            "4",
+            "--wal-slots=6",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+            "/registry/clusterroles/bad",
+        ])
+        .unwrap() else {
+            panic!("expected StoreDeleteKey");
+        };
+        assert_eq!(cfg.data_dir, PathBuf::from("/var/lib/rk"));
+        assert_eq!(cfg.key, "/registry/clusterroles/bad");
+        assert!(cfg.dry_run);
+        assert_eq!(cfg.wal.segment_bytes, 4 << 20);
+        assert_eq!(cfg.wal.slots, 6);
+        assert_eq!(cfg.wal.sync, WalSync::Fdatasync);
+        assert!(cfg.wal.allow_volatile);
+
+        // Defaults match ServerConfig / WalTuning::default() (4 slots x 64 MiB).
+        let Command::StoreDeleteKey(def) = parse_args([
+            "store",
+            "delete-key",
+            "--data-dir=/tmp/rk",
+            "--dry-run",
+            "--dry-run=false",
+            "--",
+            "-weird-key",
+        ])
+        .unwrap() else {
+            panic!("expected StoreDeleteKey");
+        };
+        assert_eq!(def.key, "-weird-key");
+        assert!(!def.dry_run);
+        assert_eq!(def.wal, WalTuning::default());
+
+        // Help variants.
+        assert!(matches!(parse_args(["store"]).unwrap(), Command::Help));
+        assert!(matches!(
+            parse_args(["store", "delete-key", "--help"]).unwrap(),
+            Command::Help
+        ));
+
+        // Reject missing --data-dir, missing key, extra keys, empty key, invalid WAL geometry, unknown subcommand.
+        for bad in [
+            &["store", "nope"][..],
+            &["store", "delete-key", "/registry/clusterroles/a"],
+            &["store", "delete-key", "--data-dir", "/tmp/rk"],
+            &["store", "delete-key", "--data-dir", "/tmp/rk", ""],
+            &[
+                "store",
+                "delete-key",
+                "--data-dir",
+                "/tmp/rk",
+                "--wal-slots",
+                "1",
+                "/registry/a",
+            ],
+            &[
+                "store",
+                "delete-key",
+                "--data-dir",
+                "/tmp/rk",
+                "--wal-segment-mib",
+                "0",
+                "/registry/a",
+            ],
+            &[
+                "store",
+                "delete-key",
+                "--data-dir",
+                "/tmp/rk",
+                "--wal-segment-mib",
+                "17592186044416",
+                "/registry/a",
+            ],
+            &[
+                "store",
+                "delete-key",
+                "--data-dir",
+                "/tmp/rk",
+                "/registry/a",
+                "/registry/b",
+            ],
+            &[
+                "store",
+                "delete-key",
+                "--data-dir",
+                "/tmp/rk",
+                "--bogus",
+                "/registry/a",
+            ],
+        ] {
+            assert!(parse_args(bad.iter().copied()).is_err(), "{bad:?}");
         }
     }
 }

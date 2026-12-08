@@ -177,6 +177,37 @@ const PULL_FAILURE_RESYNC: Duration = Duration::from_secs(1);
 /// [`ContainerRunState::Unknown`] state (stopped, waiting for a definite one).
 const UNKNOWN_STATE_RESYNC: Duration = Duration::from_secs(2);
 
+/// First retry of a pod whose sandbox, volumes, network or container
+/// config are not ready yet (a ConfigMap / Secret / token / runtime still
+/// settling, e.g. under a pod burst).
+pub(crate) const NOT_READY_RETRY_INITIAL: Duration = Duration::from_millis(100);
+/// Cap of the fast not-ready retry: far below the `POD_RESYNC` (`10 s`) a
+/// "not ready" early return used to sleep for.
+pub(crate) const NOT_READY_RETRY_MAX: Duration = Duration::from_secs(1);
+/// Fast retries (`100 + 200 + 400 + 800 ms`, then `1 s` each: ~17.5 s in all)
+/// before a pod that is still not ready falls back to the regular back-off
+/// (`backoff_initial` → `backoff_max`, or the pod resync), which bounds the
+/// event / API load of a persistently broken pod exactly as before.
+pub(crate) const NOT_READY_FAST_ATTEMPTS: u32 = 20;
+/// Re-sync delay after a failed pod sync once the fast retries are spent.
+const SYNC_ERROR_RESYNC: Duration = Duration::from_secs(2);
+
+const _: () = assert!(NOT_READY_RETRY_INITIAL.as_millis() > 0);
+const _: () = assert!(NOT_READY_RETRY_MAX.as_secs() < defaults::POD_RESYNC.as_secs());
+
+/// Delay of the `attempt`-th (0-based) consecutive "not ready yet" retry:
+/// `100 ms → 200 ms → 400 ms → 800 ms → 1 s …`; `None` once
+/// [`NOT_READY_FAST_ATTEMPTS`] are spent (the caller's slow back-off rules).
+/// Never `0`: no busy-wait.
+#[must_use]
+pub(crate) fn not_ready_retry_delay(attempt: u32) -> Option<Duration> {
+    (attempt < NOT_READY_FAST_ATTEMPTS).then(|| {
+        NOT_READY_RETRY_INITIAL
+            .saturating_mul(1u32 << attempt.min(4))
+            .min(NOT_READY_RETRY_MAX)
+    })
+}
+
 /// First retry delay after a failed bound-token refresh.
 pub(crate) const TOKEN_RETRY_INITIAL: Duration = Duration::from_secs(1);
 /// Cap of the bound-token refresh retry back-off.
@@ -518,6 +549,9 @@ struct PodState {
     sandbox_ready: bool,
     sandbox_attempted: bool,
     sandbox_retry_at: Option<Instant>,
+    /// Consecutive "not ready yet" retries ([`not_ready_retry_delay`]):
+    /// reset once the sandbox is ready and on every container start.
+    not_ready_attempts: u32,
     /// The Pod's resolved `RuntimeClass` handler (`""` = default), cached
     /// when the sandbox is created / adopted: scopes [`PodRuntime::pod_sandbox`]
     /// observation to its backend and is re-validated against every later Ready
@@ -969,7 +1003,9 @@ impl<E: KubeletEnv> Worker<E> {
                         &format!("error syncing pod: {e}"),
                     )
                     .await;
-                    resync.min(Duration::from_secs(2))
+                    self.next_not_ready_delay()
+                        .unwrap_or(SYNC_ERROR_RESYNC)
+                        .min(resync)
                 }
             };
             if !self.wait(wait).await {
@@ -1704,12 +1740,41 @@ impl<E: KubeletEnv> Worker<E> {
         Ok(())
     }
 
+    /// Delay of the next consecutive "not ready yet" retry
+    /// ([`not_ready_retry_delay`]), counting it; `None` once the fast
+    /// retries are spent.
+    fn next_not_ready_delay(&mut self) -> Option<Duration> {
+        let d = not_ready_retry_delay(self.st.not_ready_attempts);
+        self.st.not_ready_attempts = self.st.not_ready_attempts.saturating_add(1);
+        d
+    }
+
+    /// Sandbox / volume / network setup is not ready yet: retried on the
+    /// short [`not_ready_retry_delay`] back-off (never the `POD_RESYNC`),
+    /// then on the regular back-off once the fast retries are spent. Pod
+    /// updates in between never bypass it (`sandbox_retry_at`).
     fn retry_sandbox(&mut self) {
-        let key = format!("sandbox/{}/pod", self.uid);
         let now = Instant::now();
-        let d = self.sh.backoff.next(&key, now);
+        let d = match self.next_not_ready_delay() {
+            Some(d) => d,
+            None => {
+                let key = format!("sandbox/{}/pod", self.uid);
+                self.sh.backoff.next(&key, now)
+            }
+        };
         self.st.sandbox_retry_at = Some(now + d);
         self.set_wake(d);
+    }
+
+    /// A container could not be configured, created or started yet
+    /// (`CreateContainerConfigError` / `CreateContainerError` /
+    /// `RunContainerError`): retried on the short not-ready back-off instead
+    /// of waiting for the `POD_RESYNC`; once the fast retries are spent the
+    /// pod resync paces it as before.
+    fn retry_container(&mut self) {
+        if let Some(d) = self.next_not_ready_delay() {
+            self.set_wake(d);
+        }
     }
 
     async fn setup_volumes(&mut self) -> Result<bool> {
@@ -2373,6 +2438,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
         self.st.sandbox_ready = true;
         self.st.sandbox_retry_at = None;
+        self.st.not_ready_attempts = 0;
         self.sh.backoff.reset(&format!("sandbox/{}/pod", self.uid));
         Ok(true)
     }
@@ -4229,6 +4295,7 @@ impl<E: KubeletEnv> Worker<E> {
                 self.set_waiting(c, "CreateContainerConfigError", msg);
                 // Re-read ConfigMaps / Secrets on the next attempt.
                 self.st.sources_stale = true;
+                self.retry_container();
                 return Ok(false);
             }
         };
@@ -4255,6 +4322,7 @@ impl<E: KubeletEnv> Worker<E> {
                 "CreateContainerError"
             };
             self.set_waiting(c, why, msg);
+            self.retry_container();
             return Ok(false);
         }
         self.record(
@@ -4281,6 +4349,7 @@ impl<E: KubeletEnv> Worker<E> {
             // kill marker: the required restart is retried.
             let _rm = rt.remove_container(&cfg.id).await.is_err();
             self.set_waiting(c, "RunContainerError", msg);
+            self.retry_container();
             return Ok(false);
         }
         self.st
@@ -4303,6 +4372,7 @@ impl<E: KubeletEnv> Worker<E> {
         )
         .await;
         self.st.waiting.remove(&c.name);
+        self.st.not_ready_attempts = 0;
         if self.aborted() {
             // Termination stops it; `postStart` never runs for a deleted pod.
             return Ok(false);
@@ -5758,6 +5828,31 @@ fn pod_grow_target(
 mod tests {
     use super::*;
     use crate::runtime::ContainerRunState;
+
+    /// Pod-burst start latency: a "not ready yet" retry is short (well under
+    /// `POD_RESYNC`), never `0` (no busy-wait) and stops after the fast
+    /// attempts (the slow back-off takes over).
+    #[test]
+    fn not_ready_retry_is_short_bounded_and_finite() {
+        let ms = |a| not_ready_retry_delay(a).map(|d| d.as_millis());
+        assert_eq!(ms(0), Some(100));
+        assert_eq!(ms(1), Some(200));
+        assert_eq!(ms(2), Some(400));
+        assert_eq!(ms(3), Some(800));
+        assert_eq!(ms(4), Some(1000));
+        assert_eq!(ms(NOT_READY_FAST_ATTEMPTS - 1), Some(1000));
+        assert_eq!(ms(NOT_READY_FAST_ATTEMPTS), None);
+        assert_eq!(ms(u32::MAX), None);
+        for a in 0..NOT_READY_FAST_ATTEMPTS {
+            let d = not_ready_retry_delay(a).expect("fast attempt");
+            assert!(d >= NOT_READY_RETRY_INITIAL && d <= NOT_READY_RETRY_MAX);
+            assert!(d < defaults::POD_RESYNC);
+        }
+        let fast: Duration = (0..NOT_READY_FAST_ATTEMPTS)
+            .filter_map(not_ready_retry_delay)
+            .sum();
+        assert!(fast < Duration::from_secs(20), "{fast:?}");
+    }
 
     /// Astra R2 P1-1: `hostUsers: false` reaches the runtime as a hard
     /// user-namespace requirement (unset / `true` never does).

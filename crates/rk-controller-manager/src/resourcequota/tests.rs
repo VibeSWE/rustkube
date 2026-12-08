@@ -877,3 +877,39 @@ fn r3b_p2_1_pvc_volume_attributes_class_only_update_triggers_quota_recalc() {
     unrelated.status.phase = "Bound".to_owned();
     assert!(!claim_update_affects_quota(&base, &unrelated));
 }
+
+/// A status-only update (client `PATCH .../status`) that makes `status.hard`
+/// diverge from `spec.hard` must enqueue the quota at once (not wait for the
+/// 5 min resync); the controller's own steady-state status write
+/// (`status.hard == spec.hard`) and unrelated updates must not.
+#[test]
+fn status_only_update_with_diverged_hard_enqueues_quota() {
+    let mut synced = quota(&COMPUTE);
+    synced.status.hard = Some(list(&COMPUTE));
+    synced.status.used = Some(list(&[("cpu", "0"), ("memory", "0"), ("pods", "0")]));
+
+    // Diverged status.hard via a status-only patch: spec unchanged.
+    let mut patched = synced.clone();
+    patched.status.hard = Some(list(&[("cpu", "1"), ("memory", "1Gi"), ("pods", "1")]));
+    assert_eq!(synced.spec.hard, patched.spec.hard);
+    assert!(quota_update_needs_sync(&synced, &patched));
+    // status.hard cleared entirely also diverges.
+    let mut cleared = synced.clone();
+    cleared.status.hard = None;
+    assert!(quota_update_needs_sync(&synced, &cleared));
+
+    // The controller's own repair write (status.hard back to spec.hard, new
+    // usage) is steady state: no re-enqueue loop.
+    let mut repaired = synced.clone();
+    repaired.status.used = Some(list(&[("cpu", "1"), ("memory", "0"), ("pods", "1")]));
+    assert!(!quota_update_needs_sync(&patched, &synced));
+    assert!(!quota_update_needs_sync(&synced, &repaired));
+    let mut relabelled = synced.clone();
+    relabelled.metadata.labels = Some(BTreeMap::from([("a".to_owned(), "b".to_owned())]));
+    assert!(!quota_update_needs_sync(&synced, &relabelled));
+
+    // A spec.hard change still enqueues (upstream `UpdateFunc`).
+    let mut respec = synced.clone();
+    respec.spec.hard = Some(list(&[("pods", "9")]));
+    assert!(quota_update_needs_sync(&synced, &respec));
+}

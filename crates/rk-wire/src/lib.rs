@@ -65,7 +65,7 @@ pub use table::{
 pub use url::{
     FieldValidation, IncludeObject, Method, NonResourcePath, PropagationPolicy, QueryOptions,
     RequestInfo, RequestKind, ResourceVersionMatch, UrlScratch, Verb, parse_query, parse_query_for,
-    parse_request,
+    parse_request, parse_request_with_body, parse_request_with_body_lenient,
 };
 pub use watch::{
     EventType, JsonWatchDecoder, ProtoWatchDecoder, WatchFrame, write_json_event,
