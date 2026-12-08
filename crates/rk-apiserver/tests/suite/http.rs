@@ -480,6 +480,108 @@ fn tls_mtls_identity_and_alpn() {
     });
 }
 
+/// Records, per authenticated request, which connection memo served it
+/// (address) and how many full X.509 verifications that memo has run.
+struct MemoProbe {
+    inner: ChainAuthenticator,
+    seen: Arc<std::sync::Mutex<Vec<(usize, u64)>>>,
+}
+
+impl rk_apiserver::Authenticator for MemoProbe {
+    fn authenticate<'a>(
+        &'a self,
+        creds: &'a rk_apiserver::Credentials<'a>,
+    ) -> rk_apiserver::auth::AuthFuture<'a> {
+        Box::pin(async move {
+            let r = self.inner.authenticate(creds).await;
+            if let Some(c) = creds.x509_cache {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((core::ptr::from_ref(c).addr(), c.full_verifications()));
+            }
+            r
+        })
+    }
+}
+
+/// The serving loop hands every request of one TLS connection (including
+/// concurrent HTTP/2 streams) the same per-connection X.509 memo, so the
+/// client chain is verified once per connection; a new connection gets a
+/// fresh memo and verifies again.
+#[test]
+fn mtls_connection_verifies_client_cert_once() {
+    rt().block_on(async {
+        let (tls, with_cert, _anon, authn) = tls_material();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let api = Arc::new(ApiPipeline::new(MvccCacher::new()).with_authorizer(OnlyAlice));
+        let srv = ApiServer::new(api)
+            .with_authenticator(MemoProbe {
+                inner: authn,
+                seen: Arc::clone(&seen),
+            })
+            .with_tls(tls)
+            .unwrap()
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+        let name = ServerName::try_from("localhost").unwrap();
+        let get = || {
+            Request::builder()
+                .method("GET")
+                .uri(format!("https://localhost:{}{CMS}", addr.port()))
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+        // Both connections stay open, so their memos are distinct objects.
+        let mut open = Vec::new();
+        for _conn in 0..2 {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tls_io = tokio_rustls::TlsConnector::from(Arc::clone(&with_cert))
+                .connect(name.clone(), tcp)
+                .await
+                .unwrap();
+            let Sender::H2(s) = Sender::open(tls_io, true).await else {
+                panic!("h2 expected");
+            };
+            let mut streams = Vec::new();
+            for _ in 0..4 {
+                let mut s = s.clone();
+                let req = get();
+                streams.push(tokio::spawn(async move {
+                    s.send_request(req).await.unwrap().status().as_u16()
+                }));
+            }
+            for h in streams {
+                assert_eq!(timeout(T, h).await.unwrap().unwrap(), 200);
+            }
+            let mut s = Sender::H2(s);
+            for _ in 0..2 {
+                assert_eq!(s.send(get()).await.status().as_u16(), 200);
+            }
+            open.push(s);
+        }
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 12, "{seen:?}");
+        let (first, second) = seen.split_at(6);
+        assert_ne!(first[0].0, second[0].0, "memo shared across connections");
+        for conn in [first, second] {
+            assert!(conn.iter().all(|(a, _)| *a == conn[0].0), "{seen:?}");
+            // Concurrent first streams may race the cold memo; every later
+            // request on the connection is served from it.
+            let (concurrent, sequential) = conn.split_at(4);
+            let warm = concurrent.iter().map(|(_, n)| *n).max().unwrap();
+            assert!((1..=4).contains(&warm), "{seen:?}");
+            for (_, n) in sequential {
+                assert_eq!(*n, warm, "warm connection re-verified: {seen:?}");
+            }
+        }
+        drop(open);
+        srv.shutdown().await;
+    });
+}
+
 /// Anonymous callers may impersonate `alice` / `devs` only; `alice` in
 /// `devs` may do anything.
 struct ImpersonateAlice;

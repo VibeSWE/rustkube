@@ -416,6 +416,9 @@ impl KubeletAuthenticator for ClusterKubeletAuthn {
             let api_creds = ApiCredentials {
                 client_cert_chain: creds.client_cert_chain,
                 authorization: creds.authorization_header,
+                // The kubelet streaming listener has no per-connection
+                // memo plumbed through; verify from scratch.
+                x509_cache: None,
             };
             let identity = self
                 .0

@@ -9,7 +9,9 @@
 //!   `O=system:masters`) generation, YAML parsing, and cryptographic verification.
 //! * [`x509`] — Hot-reloaded [`X509Authenticator`] backed by `rustls-webpki` (`ring`)
 //!   mapping `Subject CN` -> username and `Subject O` -> groups with strict `clientAuth` EKU
-//!   enforcement and automatic `system:authenticated` membership.
+//!   enforcement and automatic `system:authenticated` membership; a per-TLS-connection
+//!   [`X509ConnCache`] memoizes a verified success while its CA bundle snapshot is active
+//!   and its chain is within validity.
 //! * [`jwt`] — Bound ServiceAccount ES256 JWT issuance & verification, multi-key `kid`
 //!   rotation ([`SigningKeyRing`]), instant revocation via [`BoundObjectLookup`], and
 //!   Kubernetes `authentication.k8s.io/v1` `TokenRequest` / `TokenReview` handlers.
@@ -89,4 +91,4 @@ pub use oidc::{
     Jwk, JwksDocument, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OidcDiscoveryDocument,
     validate_jwks_uri, validate_service_account_issuer,
 };
-pub use x509::{CaBundle, X509Authenticator};
+pub use x509::{CaBundle, X509Authenticator, X509ConnCache};

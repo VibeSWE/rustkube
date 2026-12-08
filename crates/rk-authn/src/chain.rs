@@ -380,6 +380,14 @@ impl AuthenticatorChain {
         self
     }
 
+    /// The registered [`X509Authenticator`], if any (callers holding a
+    /// per-connection [`crate::X509ConnCache`] use it directly; the chain's
+    /// x509-first precedence is unchanged).
+    #[must_use]
+    pub fn x509(&self) -> Option<&Arc<X509Authenticator>> {
+        self.x509.as_ref()
+    }
+
     /// Registers a [`ServiceAccountTokenAuthenticator`] for Bearer JWTs.
     #[must_use]
     pub fn with_service_account(mut self, sa: Arc<ServiceAccountTokenAuthenticator>) -> Self {

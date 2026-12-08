@@ -33,7 +33,7 @@ use rk_api_authorization::{FieldSelectorAttributes, LabelSelectorAttributes};
 use rk_api_core::{Node, Pod, Secret, ServiceAccount};
 use rk_authn::{
     AuthRequest, AuthenticatorChain, BoundObjectKind, BoundObjectLookup, BoundObjectRecord,
-    KubernetesClaims, SystemClock,
+    KubernetesClaims, SystemClock, X509ConnCache,
 };
 use rk_authz::selectors::{SelectorStatus, field_selector_status, label_selector_status};
 use rk_client_api::Identity;
@@ -49,6 +49,43 @@ pub struct Credentials<'a> {
     pub client_cert_chain: &'a [&'a [u8]],
     /// Raw `Authorization` header.
     pub authorization: Option<&'a str>,
+    /// The serving connection's X.509 memo ([`ConnPeer::x509_cache`]);
+    /// `None` = verify the client certificate from scratch.
+    pub x509_cache: Option<&'a X509ConnCache>,
+}
+
+/// One TLS connection's peer: the DER client chain captured once at the
+/// handshake (it cannot change for the connection's life) and that
+/// connection's private [`X509ConnCache`]. Created per accepted connection
+/// and dropped with it, so a memoized X.509 identity never spans
+/// connections.
+#[derive(Debug, Default)]
+pub struct ConnPeer {
+    certs: Vec<Vec<u8>>,
+    x509_cache: X509ConnCache,
+}
+
+impl ConnPeer {
+    /// Wraps the handshake's peer chain (leaf first; empty = no client cert).
+    #[must_use]
+    pub fn new(certs: Vec<Vec<u8>>) -> Self {
+        Self {
+            certs,
+            x509_cache: X509ConnCache::new(),
+        }
+    }
+
+    /// DER client certificate chain (leaf first).
+    #[must_use]
+    pub fn certs(&self) -> &[Vec<u8>] {
+        &self.certs
+    }
+
+    /// This connection's X.509 authentication memo.
+    #[must_use]
+    pub fn x509_cache(&self) -> &X509ConnCache {
+        &self.x509_cache
+    }
 }
 
 /// Boxed authentication future.
@@ -215,13 +252,26 @@ impl Authenticator for ChainAuthenticator {
             // X.509 runs first in the chain and never consults bound
             // objects: a valid client certificate authenticates without the
             // bearer header being looked at, let alone its bound objects
-            // being read from storage.
-            if let Some(leaf) = creds.client_cert_chain.first() {
-                if let Ok(o) =
-                    self.chain
+            // being read from storage. With a per-connection memo the
+            // (stamped) success is reused while its CA bundle snapshot is
+            // active and its chain is within validity; failures are never
+            // memoized and fall through exactly as before.
+            if let Some((leaf, intermediates)) = creds.client_cert_chain.split_first() {
+                let x509 = match (creds.x509_cache, self.chain.x509()) {
+                    (Some(cache), Some(x509)) => x509.authenticate_der_cached(
+                        cache,
+                        leaf,
+                        intermediates,
+                        &SystemClock,
+                        |identity| stamp_client_cert(identity, Some(leaf)),
+                    ),
+                    _ => self
+                        .chain
                         .authenticate(&req(None), &BoundObjects::default(), &SystemClock)
-                {
-                    return Ok(stamp_client_cert(o.identity, Some(leaf)));
+                        .map(|o| stamp_client_cert(o.identity, Some(leaf))),
+                };
+                if let Ok(identity) = x509 {
+                    return Ok(identity);
                 }
             }
             // The SA JWT authenticator is next: only now is the live,

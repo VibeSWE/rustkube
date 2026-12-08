@@ -4,13 +4,14 @@
 //! verification alongside strict DER inspection requiring a non-empty `Subject CN`,
 //! `BasicConstraints(CA=false)` on the leaf, and explicit `id-kp-clientAuth` EKU.
 
-use std::sync::{Arc, RwLock};
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use ring::digest::{SHA256, digest};
 use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity};
 use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, TrustAnchor, UnixTime};
-use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
+use webpki::{EndEntityCert, KeyUsage, VerifiedPath, anchor_from_trusted_cert};
 
 /// Supported X.509 signature verification algorithms backed by `ring`.
 pub const SUPPORTED_X509_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[
@@ -33,6 +34,36 @@ struct TrustedCa {
     anchor: TrustAnchor<'static>,
     not_before_unix: i64,
     not_after_unix: i64,
+}
+
+/// Inclusive `[notBefore, notAfter]` validity window in Unix seconds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Window {
+    not_before_unix: i64,
+    not_after_unix: i64,
+}
+
+impl Window {
+    /// Matches webpki and the CA-window filter: valid iff `notBefore <= now <= notAfter`.
+    const fn contains(self, now_secs: i64) -> bool {
+        now_secs >= self.not_before_unix && now_secs <= self.not_after_unix
+    }
+
+    /// Intersection: the instant range in which BOTH windows are valid.
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            not_before_unix: self.not_before_unix.max(other.not_before_unix),
+            not_after_unix: self.not_after_unix.min(other.not_after_unix),
+        }
+    }
+
+    /// Degenerate window valid only at `now_secs` (fail-closed fallback).
+    const fn instant(now_secs: i64) -> Self {
+        Self {
+            not_before_unix: now_secs,
+            not_after_unix: now_secs,
+        }
+    }
 }
 
 /// Immutable snapshot of trusted Root CA certificates for client-cert verification.
@@ -171,69 +202,62 @@ impl X509Authenticator {
     ) -> AuthResult<Identity> {
         // Snapshot the Arc outside any verification work (zero allocations under lock).
         let bundle = self.current_bundle();
+        verify_at(&bundle, leaf_der, intermediates, clock.now_unix_secs()).map(|v| v.identity)
+    }
 
+    /// [`Self::authenticate_der`] memoized in a per-connection [`X509ConnCache`].
+    ///
+    /// A TLS connection's peer chain is fixed for its lifetime, so a success
+    /// verified against the active [`CaBundle`] stays exactly as valid while
+    /// (1) that same bundle snapshot is active (`Arc::ptr_eq`; any
+    /// [`Self::reload_ca_bundle`] invalidates) and (2) `clock` is inside the
+    /// verified path's effective validity window (leaf, intermediates and
+    /// issuing CA intersected). There is no revocation in this path, so these
+    /// are the exact bounds; a hit returns the identity a full verification
+    /// would have returned. Anything else re-runs full verification.
+    ///
+    /// `finish` post-processes a freshly verified identity exactly once per
+    /// verification (e.g. server-side extra stamping); its output is what the
+    /// cache stores and returns. Failures are never cached: a failed
+    /// verification also clears the slot (fail closed).
+    pub fn authenticate_der_cached(
+        &self,
+        cache: &X509ConnCache,
+        leaf_der: &[u8],
+        intermediates: &[&[u8]],
+        clock: &dyn Clock,
+        finish: impl FnOnce(Identity) -> Identity,
+    ) -> AuthResult<Identity> {
         let now_secs = clock.now_unix_secs();
         if now_secs < 0 {
+            // Never consult the memo for a pre-epoch clock (fail closed).
+            cache.clear();
             return Err(AuthError::not_yet_valid(
                 "clock timestamp precedes Unix epoch",
             ));
         }
-        let now_time = UnixTime::since_unix_epoch(Duration::from_secs(now_secs.unsigned_abs()));
-
-        let leaf_cert = CertificateDer::from(leaf_der);
-        let end_entity = EndEntityCert::try_from(&leaf_cert)
-            .map_err(|e| AuthError::invalid_certificate(format!("malformed client cert: {e}")))?;
-
-        let inter_ders: Vec<CertificateDer<'_>> = intermediates
-            .iter()
-            .map(|&b| CertificateDer::from(b))
-            .collect();
-
-        verify_chain_with_ca_validity(&end_entity, &bundle, &inter_ders, now_secs, now_time)?;
-
-        let parsed = der::parse_certificate(leaf_der)?;
-        if parsed.is_ca() {
-            return Err(AuthError::invalid_certificate(
-                "CA certificates cannot authenticate as end-entity client identities",
-            ));
+        let bundle = self.current_bundle();
+        if let Some(identity) = cache.lookup(&bundle, now_secs, leaf_der, intermediates) {
+            return Ok(identity);
         }
-        if !parsed.has_eku_extension() || !parsed.has_client_auth_eku() {
-            return Err(AuthError::invalid_certificate(
-                "client certificate is missing required id-kp-clientAuth extended key usage",
-            ));
-        }
-
-        let cn = parsed.subject_cn.unwrap_or_default();
-        if cn.is_empty() || cn.chars().any(char::is_control) {
-            return Err(AuthError::invalid_certificate(
-                "client certificate Subject CN must be non-empty and contain no control characters",
-            ));
-        }
-
-        let mut identity = Identity::new(cn);
-        if let Some(uid) = parsed.subject_uid {
-            if uid.is_empty() || uid.chars().any(char::is_control) {
-                return Err(AuthError::invalid_certificate(
-                    "client certificate Subject UID must be non-empty and contain no control characters",
-                ));
+        cache.full_verifications.fetch_add(1, Ordering::Relaxed);
+        match verify_at(&bundle, leaf_der, intermediates, now_secs) {
+            Ok(verified) => {
+                let identity = finish(verified.identity);
+                cache.store(CachedX509 {
+                    bundle,
+                    leaf: leaf_der.into(),
+                    intermediates: intermediates.iter().map(|&d| Box::from(d)).collect(),
+                    window: verified.window,
+                    identity: identity.clone(),
+                });
+                Ok(identity)
             }
-            identity = identity.with_uid(uid);
-        }
-        for org in parsed.subject_orgs {
-            if org.is_empty() || org.chars().any(char::is_control) {
-                return Err(AuthError::invalid_certificate(
-                    "client certificate Subject O contains invalid control characters",
-                ));
+            Err(err) => {
+                cache.clear();
+                Err(err)
             }
-            identity = identity.with_group(org);
         }
-        identity = identity.with_group(GROUP_SYSTEM_AUTHENTICATED);
-
-        identity = identity.with_extra(
-            crate::jwt::EXTRA_CREDENTIAL_ID,
-            vec![x509_credential_id(leaf_der)],
-        );
-        Ok(identity)
     }
 
     /// Authenticates a PEM-encoded client certificate chain (leaf first, intermediates after).
@@ -253,6 +277,178 @@ impl X509Authenticator {
     }
 }
 
+/// A successful full verification: the identity and the effective validity
+/// window of the verified path (leaf ∩ intermediates ∩ issuing CA).
+struct Verified {
+    identity: Identity,
+    window: Window,
+}
+
+fn verify_at(
+    bundle: &CaBundle,
+    leaf_der: &[u8],
+    intermediates: &[&[u8]],
+    now_secs: i64,
+) -> AuthResult<Verified> {
+    if now_secs < 0 {
+        return Err(AuthError::not_yet_valid(
+            "clock timestamp precedes Unix epoch",
+        ));
+    }
+    let now_time = UnixTime::since_unix_epoch(Duration::from_secs(now_secs.unsigned_abs()));
+
+    let leaf_cert = CertificateDer::from(leaf_der);
+    let end_entity = EndEntityCert::try_from(&leaf_cert)
+        .map_err(|e| AuthError::invalid_certificate(format!("malformed client cert: {e}")))?;
+
+    let inter_ders: Vec<CertificateDer<'_>> = intermediates
+        .iter()
+        .map(|&b| CertificateDer::from(b))
+        .collect();
+
+    let chain_window =
+        verify_chain_with_ca_validity(&end_entity, bundle, &inter_ders, now_secs, now_time)?;
+
+    let parsed = der::parse_certificate(leaf_der)?;
+    if parsed.is_ca() {
+        return Err(AuthError::invalid_certificate(
+            "CA certificates cannot authenticate as end-entity client identities",
+        ));
+    }
+    if !parsed.has_eku_extension() || !parsed.has_client_auth_eku() {
+        return Err(AuthError::invalid_certificate(
+            "client certificate is missing required id-kp-clientAuth extended key usage",
+        ));
+    }
+    let window = chain_window.intersect(Window {
+        not_before_unix: parsed.not_before_unix,
+        not_after_unix: parsed.not_after_unix,
+    });
+
+    let cn = parsed.subject_cn.unwrap_or_default();
+    if cn.is_empty() || cn.chars().any(char::is_control) {
+        return Err(AuthError::invalid_certificate(
+            "client certificate Subject CN must be non-empty and contain no control characters",
+        ));
+    }
+
+    let mut identity = Identity::new(cn);
+    if let Some(uid) = parsed.subject_uid {
+        if uid.is_empty() || uid.chars().any(char::is_control) {
+            return Err(AuthError::invalid_certificate(
+                "client certificate Subject UID must be non-empty and contain no control characters",
+            ));
+        }
+        identity = identity.with_uid(uid);
+    }
+    for org in parsed.subject_orgs {
+        if org.is_empty() || org.chars().any(char::is_control) {
+            return Err(AuthError::invalid_certificate(
+                "client certificate Subject O contains invalid control characters",
+            ));
+        }
+        identity = identity.with_group(org);
+    }
+    identity = identity.with_group(GROUP_SYSTEM_AUTHENTICATED);
+
+    identity = identity.with_extra(
+        crate::jwt::EXTRA_CREDENTIAL_ID,
+        vec![x509_credential_id(leaf_der)],
+    );
+    Ok(Verified { identity, window })
+}
+
+/// Per-connection memo of one successful X.509 authentication.
+///
+/// Owned by exactly one TLS connection (never global, never shared across
+/// connections) and consulted through
+/// [`X509Authenticator::authenticate_der_cached`]. HTTP/2 serves a
+/// connection's requests concurrently, so the slot is a `Mutex` whose
+/// critical section is a pointer clone (never held across verification or an
+/// `.await`). Only successes are stored; the entry pins the [`CaBundle`]
+/// snapshot it was verified against, so `Arc::ptr_eq` can never alias a
+/// newer bundle allocated at a recycled address.
+#[derive(Debug, Default)]
+pub struct X509ConnCache {
+    slot: Mutex<Option<Arc<CachedX509>>>,
+    full_verifications: AtomicU64,
+}
+
+const _: () = assert!(core::mem::size_of::<X509ConnCache>() <= 32);
+
+#[derive(Debug)]
+struct CachedX509 {
+    bundle: Arc<CaBundle>,
+    leaf: Box<[u8]>,
+    intermediates: Box<[Box<[u8]>]>,
+    window: Window,
+    identity: Identity,
+}
+
+impl X509ConnCache {
+    /// Creates an empty cache (one per TLS connection).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of full chain verifications run through this cache (cache
+    /// misses). Repeated requests on one connection keep this at `1`.
+    #[must_use]
+    pub fn full_verifications(&self) -> u64 {
+        self.full_verifications.load(Ordering::Relaxed)
+    }
+
+    /// `true` while a verified success is memoized (it may still be stale;
+    /// staleness is checked on every lookup).
+    #[must_use]
+    pub fn is_warm(&self) -> bool {
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn lookup(
+        &self,
+        bundle: &Arc<CaBundle>,
+        now_secs: i64,
+        leaf_der: &[u8],
+        intermediates: &[&[u8]],
+    ) -> Option<Identity> {
+        let entry = self
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone)?;
+        let hit = Arc::ptr_eq(&entry.bundle, bundle)
+            && entry.window.contains(now_secs)
+            && *entry.leaf == *leaf_der
+            && entry.intermediates.len() == intermediates.len()
+            && entry
+                .intermediates
+                .iter()
+                .zip(intermediates)
+                .all(|(cached, &presented)| **cached == *presented);
+        hit.then(|| entry.identity.clone())
+    }
+
+    fn store(&self, entry: CachedX509) {
+        let entry = Arc::new(entry);
+        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(entry);
+    }
+
+    fn clear(&self) {
+        let stale = self
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(stale);
+    }
+}
+
 /// Prefix of the upstream `authentication.kubernetes.io/credential-id` value
 /// for X.509 client certificates (`X509SHA256=<lowercase hex SHA-256 of DER>`).
 const X509_CREDENTIAL_ID_PREFIX: &str = "X509SHA256=";
@@ -268,6 +464,15 @@ fn x509_credential_id(leaf_der: &[u8]) -> String {
     out
 }
 
+impl TrustedCa {
+    const fn window(&self) -> Window {
+        Window {
+            not_before_unix: self.not_before_unix,
+            not_after_unix: self.not_after_unix,
+        }
+    }
+}
+
 /// `true` when `now_secs` lies inside `ca`'s `[notBefore, notAfter]` window.
 #[inline]
 const fn ca_in_window(ca: &TrustedCa, now_secs: i64) -> bool {
@@ -280,7 +485,7 @@ fn verify_chain_with_ca_validity(
     inter_ders: &[CertificateDer<'_>],
     now_secs: i64,
     now_time: UnixTime,
-) -> AuthResult<()> {
+) -> AuthResult<Window> {
     // The in-window anchors, in bundle order. Steady state (every CA in its
     // window) this IS the precomputed `bundle.anchors` slice: zero allocations.
     // Only during a CA rotation window is the filtered subset rebuilt.
@@ -308,7 +513,7 @@ fn verify_chain_with_ca_validity(
             None,
             None,
         ) {
-            Ok(_) => return Ok(()),
+            Ok(path) => return Ok(verified_path_window(&path, bundle, now_secs)),
             Err(webpki::Error::UnknownIssuer) => {}
             Err(err) => return Err(map_webpki_error(err)),
         }
@@ -346,6 +551,34 @@ fn verify_chain_with_ca_validity(
     Err(AuthError::invalid_certificate(
         "client certificate issuer is not trusted",
     ))
+}
+
+/// Effective validity of a verified path's issuers: the issuing trust
+/// anchor's window (every in-window bundle entry equal to it, intersected)
+/// and every intermediate actually used. Anything unexpected degrades to the
+/// single instant `now_secs` (the next request simply re-verifies).
+fn verified_path_window(path: &VerifiedPath<'_>, bundle: &CaBundle, now_secs: i64) -> Window {
+    let anchor = path.anchor();
+    let mut window: Option<Window> = None;
+    for ca in &bundle.cas {
+        if ca_in_window(ca, now_secs) && ca.anchor == *anchor {
+            let w = ca.window();
+            window = Some(window.map_or(w, |acc| acc.intersect(w)));
+        }
+    }
+    let Some(mut window) = window else {
+        return Window::instant(now_secs);
+    };
+    for inter in path.intermediate_certificates() {
+        let Ok(parsed) = der::parse_certificate(inter.der().as_ref()) else {
+            return Window::instant(now_secs);
+        };
+        window = window.intersect(Window {
+            not_before_unix: parsed.not_before_unix,
+            not_after_unix: parsed.not_after_unix,
+        });
+    }
+    window
 }
 
 #[cold]
@@ -878,7 +1111,8 @@ mod tests {
                     } else {
                         slow += 1;
                     }
-                    let got = verify_chain_with_ca_validity(&ee, &bundle, &[], now, now_time);
+                    let got =
+                        verify_chain_with_ca_validity(&ee, &bundle, &[], now, now_time).map(|_| ());
                     let want = verify_chain_reference(&ee, &bundle, &[], now, now_time);
                     assert_eq!(got, want, "bundle of {} CAs at {now}", cas.len());
                     seen.insert(got.err().map(|e| e.kind() as u8));

@@ -38,9 +38,9 @@ use rk_apiserver::server::{
     next_bookmark_time, watch_deadline,
 };
 use rk_apiserver::{
-    ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, Credentials, Decision,
-    ImpersonationRequest, NodeProxy, PreBodyDecision, RestReply, RestRequest, RestResponse,
-    TlsConfig, WatchOut,
+    ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, ConnPeer, Credentials,
+    Decision, ImpersonationRequest, NodeProxy, PreBodyDecision, RestReply, RestRequest,
+    RestResponse, TlsConfig, WatchOut,
 };
 use rk_client_api::Identity;
 use rk_metrics::{Format, MetricsEncoder, PROMETHEUS_CONTENT_TYPE};
@@ -462,7 +462,7 @@ async fn serve_conn<S, I>(
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut stop = shared.stop.clone();
-    let certs: Arc<[Vec<u8>]> = certs.into();
+    let peer = Arc::new(ConnPeer::new(certs));
     let mut builder = AutoBuilder::new(TokioExecutor::new());
     builder.http1().timer(TokioTimer::new());
     builder
@@ -473,9 +473,9 @@ async fn serve_conn<S, I>(
         .keep_alive_timeout(Duration::from_secs(20));
     let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
         let shared = Arc::clone(&shared);
-        let certs = Arc::clone(&certs);
+        let peer = Arc::clone(&peer);
         req.extensions_mut().insert(peer_addr);
-        async move { Ok::<_, Infallible>(Box::pin(handle(shared, certs, req)).await) }
+        async move { Ok::<_, Infallible>(Box::pin(handle(shared, peer, req)).await) }
     });
     // Upgrade-capable: `pods/log` WebSockets and aggregated extension API
     // servers may switch protocols (their `101` is spliced through).
@@ -954,7 +954,7 @@ struct ReqHeaders {
 #[allow(clippy::too_many_lines)]
 async fn handle_inner<S>(
     shared: &Arc<Shared<S>>,
-    certs: &Arc<[Vec<u8>]>,
+    peer: &ConnPeer,
     req: Request<Incoming>,
     raw_method: &str,
     method: Method,
@@ -994,7 +994,7 @@ where
     }
 
     let authorization = extract_authorization_header(req.headers());
-    let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
+    let chain: Vec<&[u8]> = peer.certs().iter().map(Vec::as_slice).collect();
     let (imp, imp_err) = match ImpersonationRequest::from_http_headers(req.headers()) {
         Ok(i) => (i, None),
         Err(e) => (ImpersonationRequest::default(), Some(e)),
@@ -1002,6 +1002,7 @@ where
     let creds = Credentials {
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
+        x509_cache: Some(peer.x509_cache()),
     };
     let mut repair_only = false;
     let identity: Identity = match shared.authn.authenticate(&creds).await {
@@ -1836,7 +1837,7 @@ fn build_audit_completion(
 
 async fn handle<S>(
     shared: Arc<Shared<S>>,
-    certs: Arc<[Vec<u8>]>,
+    peer: Arc<ConnPeer>,
     req: Request<Incoming>,
 ) -> Response<ResBody>
 where
@@ -1856,7 +1857,7 @@ where
 
     let (mut outcome, captured) = scope_audit_capture(handle_inner(
         &shared,
-        &certs,
+        &peer,
         req,
         &raw_method,
         method,
