@@ -882,19 +882,31 @@ impl RbacSnapshot {
     /// treatment here. The privileged-group bypass is a separate, first-in-chain
     /// authorizer (upstream `reload.go` `kubernetes.io/system-privileged-group`),
     /// so a chain decides its position relative to every other authorizer.
+    ///
+    /// Subjects are resolved *before* the request symbols: `prepare`
+    /// (verb, group, `resource[/sub]`, subresource, name or URL lookups) runs
+    /// lazily, at most once, and only when some subject holds a grant key in
+    /// scope, so miss-heavy traffic from callers without any grant (anonymous,
+    /// unbound users and groups) never pays for it. The reorder cannot change
+    /// the decision: `prepare` and every lookup here are pure functions of the
+    /// immutable snapshot (`&self`, no interior mutability) and `req`; the
+    /// result is still the OR of the same per-subject, per-scope terms in the
+    /// same order (user, then groups; cluster scope, then namespace); and the
+    /// single cached `Prepared` value is exactly what an eager `prepare`
+    /// would have produced, so every set evaluation sees identical inputs.
     #[must_use]
     pub fn authorize(&self, req: &AuthzRequest<'_>) -> Decision {
-        let p = self.prepare(req);
         let ns = if req.namespace.is_empty() {
             None
         } else {
             self.strings.get(req.namespace)
         };
-        if self.subject_allows(KIND_USER, req.user.name, ns, &p) {
+        let mut prepared = None;
+        if self.subject_allows(KIND_USER, req.user.name, ns, req, &mut prepared) {
             return Decision::Allow;
         }
         for group in req.user.groups {
-            if self.subject_allows(KIND_GROUP, group, ns, &p) {
+            if self.subject_allows(KIND_GROUP, group, ns, req, &mut prepared) {
                 return Decision::Allow;
             }
         }
@@ -946,24 +958,41 @@ impl RbacSnapshot {
         }
     }
 
+    /// `true` if subject `(kind, name)` is granted `req` cluster-wide or in
+    /// `ns`; `prepared` is the per-decision lazily computed request symbols.
     #[inline]
-    fn subject_allows(&self, kind: u32, name: &str, ns: Option<Sym>, p: &Prepared<'_>) -> bool {
+    fn subject_allows<'r>(
+        &self,
+        kind: u32,
+        name: &str,
+        ns: Option<Sym>,
+        req: &AuthzRequest<'r>,
+        prepared: &mut Option<Prepared<'r>>,
+    ) -> bool {
         let Some(subject) = self.strings.get(name) else {
             return false;
         };
-        self.grant_allows([kind, subject, NS_CLUSTER], p)
-            || ns.is_some_and(|ns| self.grant_allows([kind, subject, ns], p))
+        self.grant_allows([kind, subject, NS_CLUSTER], req, prepared)
+            || ns.is_some_and(|ns| self.grant_allows([kind, subject, ns], req, prepared))
     }
 
+    /// Grant-key lookup first; request symbols are prepared (once per
+    /// decision) only when the key exists.
     #[inline]
-    fn grant_allows(&self, key: [u32; 3], p: &Prepared<'_>) -> bool {
+    fn grant_allows<'r>(
+        &self,
+        key: [u32; 3],
+        req: &AuthzRequest<'r>,
+        prepared: &mut Option<Prepared<'r>>,
+    ) -> bool {
         let Some(packed) = self.grants.get(key) else {
             return false;
         };
+        let p = *prepared.get_or_insert_with(|| self.prepare(req));
         Span::unpack(packed)
             .of(&self.grant_sets)
             .iter()
-            .any(|&set| self.set_allows(set, p))
+            .any(|&set| self.set_allows(set, &p))
     }
 
     fn set_allows(&self, set: u32, p: &Prepared<'_>) -> bool {
@@ -1356,6 +1385,9 @@ mod tests {
         assert_eq!(allowed, 2 * ROUNDS);
         const PREPARE_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
         assert!(n <= PREPARE_CALLS_BUDGET, "PREPARE_CALLS measured {n}");
+        // Subject-first: only alice's 3 requests (group `readers` holds a
+        // cluster grant) prepare request symbols; the 6 grant-less ones never do.
+        assert_eq!(n, 3 * ROUNDS, "PREPARE_CALLS measured {n}");
     }
 
     #[test]
