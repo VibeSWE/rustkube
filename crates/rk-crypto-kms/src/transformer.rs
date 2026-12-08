@@ -91,14 +91,30 @@ impl LocalAeadTransformer {
         let header = out
             .get(start..)
             .ok_or_else(|| err(KmsErrorKind::EncryptFailed, "header"))?;
-        let aad = frame::build_aad(storage_key, header)?;
-        aead::seal_append(self.alg, &self.key, &salt, nonce, &aad, plaintext, out)
+        // Inline (stack) AAD: the same bytes as `frame::build_aad`, no heap buffer.
+        let aad = frame::AadBuf::new(storage_key, header)?;
+        aead::seal_append(
+            self.alg,
+            &self.key,
+            &salt,
+            nonce,
+            aad.as_slice(),
+            plaintext,
+            out,
+        )
     }
 
     fn decrypt(&self, storage_key: &[u8], stored: &[u8]) -> Result<Zeroizing<Vec<u8>>, KmsError> {
         let f = frame::parse(stored, self.prefix.len())?;
-        let aad = frame::build_aad(storage_key, f.header)?;
-        aead::open(f.alg, &self.key, f.salt, f.nonce, &aad, f.ciphertext)
+        let aad = frame::AadBuf::new(storage_key, f.header)?;
+        aead::open(
+            f.alg,
+            &self.key,
+            f.salt,
+            f.nonce,
+            aad.as_slice(),
+            f.ciphertext,
+        )
     }
 }
 
