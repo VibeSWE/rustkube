@@ -2468,9 +2468,13 @@ fn unsafe_delete_of_corrupt_object_requires_extra_verb() {
     assert_eq!(c, 200, "healthy object must survive unsafe-delete refusal");
 }
 
-/// A break-glass DELETE honors a pinned `preconditions.resourceVersion`: a mismatch
-/// against the corrupt entry's revision is `409 Conflict` and the entry stays; the
-/// matching revision removes it.
+/// Upstream `ValidateIgnoreStoreReadError`
+/// (`apimachinery/pkg/apis/meta/v1/validation/validation.go:417-419`):
+/// combining `ignoreStoreReadErrorWithClusterBreakingPotential: true` with
+/// `preconditions` over HTTP is `422 Invalid` (preserving the corrupt entry),
+/// while omitting `preconditions` removes the corrupt entry (`200 OK`).
+/// (`pipeline::tests::unsafe_delete_corrupt_enforces_authz_and_pinned_rv_defense_in_depth`
+/// exercises the internal defense-in-depth RV check directly.)
 #[test]
 fn unsafe_delete_of_corrupt_object_honors_pinned_resource_version() {
     use rk_store_api::{KvStore as _, TxnRequest};
@@ -2497,16 +2501,25 @@ fn unsafe_delete_of_corrupt_object_honors_pinned_resource_version() {
             "preconditions": {"resourceVersion": rv}})
     };
 
-    let (c, body) = req_as(&a, &admin, Method::Delete, &path, &pinned(&stale), JSON);
-    assert_eq!(c, 409, "{body}");
-    assert!(
-        block_on(a.store().get(key.as_slice(), None))
-            .unwrap()
-            .0
-            .is_some(),
-        "a mismatched pinned RV must preserve the corrupt entry"
-    );
-    let (c, body) = req_as(&a, &admin, Method::Delete, &path, &pinned(&rv), JSON);
+    for candidate in [stale.as_str(), rv.as_str()] {
+        let (c, body) = req_as(&a, &admin, Method::Delete, &path, &pinned(candidate), JSON);
+        assert_eq!(c, 422, "{body}");
+        assert_eq!(body["reason"], "Invalid", "{body}");
+        assert!(
+            msg(&body).contains("cannot be set together with .preconditions"),
+            "{body}"
+        );
+        assert!(
+            block_on(a.store().get(key.as_slice(), None))
+                .unwrap()
+                .0
+                .is_some(),
+            "rejected unsafe-delete with preconditions must preserve the corrupt entry"
+        );
+    }
+    let unpinned = json!({"apiVersion": "v1", "kind": "DeleteOptions",
+        "ignoreStoreReadErrorWithClusterBreakingPotential": true});
+    let (c, body) = req_as(&a, &admin, Method::Delete, &path, &unpinned, JSON);
     assert_eq!(c, 200, "{body}");
     assert!(
         block_on(a.store().get(key.as_slice(), None))

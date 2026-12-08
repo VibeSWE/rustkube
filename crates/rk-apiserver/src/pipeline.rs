@@ -5537,4 +5537,92 @@ mod tests {
             WriteOp::Put { ttl_secs: None, .. }
         ));
     }
+
+    #[tokio::test]
+    async fn unsafe_delete_corrupt_enforces_authz_and_pinned_rv_defense_in_depth() {
+        struct UnsafeOnlyAdmin;
+        impl Authorizer for UnsafeOnlyAdmin {
+            fn authorize(&self, attrs: &AuthzAttributes<'_>) -> crate::auth::Decision {
+                if attrs.identity.username == "admin"
+                    && attrs.verb == "unsafe-delete-ignore-read-errors"
+                {
+                    crate::auth::Decision::Allow
+                } else {
+                    crate::auth::Decision::Deny("forbidden".to_owned())
+                }
+            }
+        }
+
+        let p =
+            ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new()).with_authorizer(UnsafeOnlyAdmin);
+        let key = <ConfigMap as ApiKind>::DEF.key("ns", "bad-direct");
+        p.store
+            .txn(TxnRequest::put(
+                key.clone(),
+                b"\xff\xff\xff\xff\x00corrupt".as_slice(),
+            ))
+            .await
+            .unwrap();
+        let entry = p
+            .store
+            .get(key.as_bytes(), None)
+            .await
+            .unwrap()
+            .0
+            .expect("corrupt entry stored");
+        let rv = rv_string(entry.mod_rev);
+        let stale = rv_string(entry.mod_rev.next().expect("next revision"));
+
+        let bob = Identity::new("bob");
+        let admin = Identity::new("admin");
+        let opts_with_rv = |rv: &str| DeleteOptions {
+            ignore_store_read_error_with_cluster_breaking_potential: Some(true),
+            preconditions: Some(Box::new(rk_api_meta::Preconditions {
+                uid: None,
+                resource_version: Some(rv.to_owned()),
+            })),
+            ..DeleteOptions::default()
+        };
+
+        // Unauthorized caller is rejected with 403 before checking preconditions or deleting.
+        let err = Box::pin(p.unsafe_delete_corrupt::<ConfigMap>(
+            "ns",
+            "bad-direct",
+            &key,
+            &entry,
+            &opts_with_rv(&rv),
+            &WriteOpts::new(&bob, false),
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), 403);
+
+        // Authorized caller with mismatched pinned RV gets 409 Conflict and entry stays.
+        let err = Box::pin(p.unsafe_delete_corrupt::<ConfigMap>(
+            "ns",
+            "bad-direct",
+            &key,
+            &entry,
+            &opts_with_rv(&stale),
+            &WriteOpts::new(&admin, false),
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!((err.code(), err.reason()), (409, "Conflict"));
+        assert!(p.store.get(key.as_bytes(), None).await.unwrap().0.is_some());
+
+        // Authorized caller with matching pinned RV removes the corrupt entry.
+        let out = Box::pin(p.unsafe_delete_corrupt::<ConfigMap>(
+            "ns",
+            "bad-direct",
+            &key,
+            &entry,
+            &opts_with_rv(&rv),
+            &WriteOpts::new(&admin, false),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(out, Some(DeleteOutcome::Deleted(_))));
+        assert!(p.store.get(key.as_bytes(), None).await.unwrap().0.is_none());
+    }
 }

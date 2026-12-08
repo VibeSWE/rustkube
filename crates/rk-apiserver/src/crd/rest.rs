@@ -2754,7 +2754,10 @@ where
 
     /// Removes a corrupt (undecodable) custom resource entry under
     /// `ignoreStoreReadErrorWithClusterBreakingPotential: true`; returns
-    /// `Ok(None)` on CAS race.
+    /// `Ok(None)` on CAS race. Re-checks `unsafe-delete-ignore-read-errors`
+    /// (with fresh RBAC) and any pinned `preconditions.resourceVersion` on
+    /// every retry as defense-in-depth.
+    #[allow(clippy::too_many_arguments)]
     async fn cr_unsafe_delete_corrupt(
         &self,
         r: &CrRef,
@@ -2762,9 +2765,28 @@ where
         name: &str,
         key: &str,
         entry: &KvEntry,
-        dry_run: bool,
+        opts: &DeleteOptions,
+        w: CrWrite<'_>,
     ) -> ApiResult<Option<Value>> {
-        if !dry_run
+        self.authorize_cr_unsafe_delete(r, ns, name, w.identity)
+            .await?;
+        if let Some(want) = opts
+            .preconditions
+            .as_deref()
+            .and_then(|p| p.resource_version.as_deref())
+        {
+            let have = rv_string(entry.mod_rev);
+            if want != have {
+                return Err(ApiError::precondition_rv(
+                    &r.crd.group,
+                    &r.crd.names.kind,
+                    name,
+                    want,
+                    &have,
+                ));
+            }
+        }
+        if !w.dry_run
             && !matches!(
                 self.cr_put(
                     r,
@@ -2904,7 +2926,7 @@ where
                 Ok(obj) => obj,
                 Err(_) if unsafe_ignore_read_errors => {
                     match self
-                        .cr_unsafe_delete_corrupt(r, ns, name, &key, &entry, dry_run)
+                        .cr_unsafe_delete_corrupt(r, ns, name, &key, &entry, opts, w)
                         .await?
                     {
                         Some(synth) => return Ok((synth, true)),
