@@ -24,7 +24,7 @@ use rk_client_api::{
 
 use rustls::pki_types::ServerName;
 
-use crate::auth::{TokenProvider, apply_request_headers};
+use crate::auth::{DefaultUserAgent, TokenProvider, apply_request_headers};
 use crate::codec::{
     decode_delete_collection_response, decode_delete_response, decode_error_response,
     decode_list_response, encode_delete_options_body, make_raw_object, read_body_bounded,
@@ -70,7 +70,7 @@ struct RemoteClientInner {
     cert_validator: Option<ClientCertValidator>,
     wire_format: WirePreference,
     default_impersonate: Option<Identity>,
-    default_user_agent: String,
+    default_user_agent: DefaultUserAgent,
     timeouts: TimeoutConfig,
     max_response_bytes: usize,
     max_watch_frame_bytes: usize,
@@ -204,7 +204,7 @@ impl RemoteClient {
                 cert_validator: config.client_cert_validator,
                 wire_format: config.wire_format,
                 default_impersonate: config.default_impersonate,
-                default_user_agent: config.default_user_agent,
+                default_user_agent: DefaultUserAgent::new(config.default_user_agent),
                 timeouts: config.timeouts,
                 max_response_bytes: config.max_response_bytes,
                 max_watch_frame_bytes: config.max_watch_frame_bytes,

@@ -200,28 +200,57 @@ fn build_bearer_header(token: &str) -> Result<HeaderValue, ClientError> {
     Ok(val)
 }
 
+/// Client-wide default `User-Agent` (used when `RequestContext::user_agent`
+/// is empty), with its `HeaderValue` built once at client construction.
+///
+/// `header` is `None` when the default is empty or not a valid header value;
+/// such requests take the per-request path, which yields the identical
+/// (absent header or `invalid User-Agent header ...`) outcome as before.
+pub(crate) struct DefaultUserAgent {
+    raw: String,
+    header: Option<HeaderValue>,
+}
+
+impl DefaultUserAgent {
+    pub(crate) fn new(raw: String) -> Self {
+        let header = if raw.is_empty() {
+            None
+        } else {
+            HeaderValue::from_str(&raw).ok()
+        };
+        Self { raw, header }
+    }
+}
+
+fn insert_user_agent(headers: &mut HeaderMap, ua: &str) -> Result<(), ClientError> {
+    if !ua.is_empty() {
+        let val = HeaderValue::from_str(ua).map_err(|e| {
+            ClientError::invalid_argument(format!("invalid User-Agent header {ua:?}: {e}"))
+        })?;
+        headers.insert(USER_AGENT, val);
+    }
+    Ok(())
+}
+
 /// Applies Kubernetes standard request headers (`Accept`, `User-Agent`,
 /// `Audit-ID`, `traceparent`, `Authorization`, and `Impersonate-*`).
 pub(crate) fn apply_request_headers(
     headers: &mut HeaderMap,
     accept: &'static str,
-    default_user_agent: &str,
+    default_user_agent: &DefaultUserAgent,
     default_impersonate: Option<&Identity>,
     ctx: &RequestContext,
     auth_header: Option<HeaderValue>,
 ) -> Result<(), ClientError> {
     headers.insert(ACCEPT, HeaderValue::from_static(accept));
 
-    let ua = if ctx.user_agent.is_empty() {
-        default_user_agent
+    if !ctx.user_agent.is_empty() {
+        insert_user_agent(headers, &ctx.user_agent)?;
+    } else if let Some(cached) = default_user_agent.header.as_ref() {
+        // Refcount clone of the header built once at construction.
+        headers.insert(USER_AGENT, cached.clone());
     } else {
-        ctx.user_agent.as_str()
-    };
-    if !ua.is_empty() {
-        let val = HeaderValue::from_str(ua).map_err(|e| {
-            ClientError::invalid_argument(format!("invalid User-Agent header {ua:?}: {e}"))
-        })?;
-        headers.insert(USER_AGENT, val);
+        insert_user_agent(headers, &default_user_agent.raw)?;
     }
 
     if let Some(auth) = auth_header {
