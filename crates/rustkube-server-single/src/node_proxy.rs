@@ -85,7 +85,7 @@ use crate::authz::USER_APISERVER_KUBELET_CLIENT;
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_kubelet, err_server};
 use crate::node_metrics::{
-    CGROUP_V2_ROOT, KubeletResourceStats, KubeletSummaryStats, SummaryLayout, usage_mode,
+    CGROUP_V2_ROOT, KubeletResourceStats, KubeletSummaryStats, SummaryLayout, UsageMode, usage_mode,
 };
 use crate::node_stream::{NodeRuntime, NodeStreamingBackend};
 use crate::pki::ClusterPki;
@@ -260,43 +260,112 @@ impl KubeletEndpointSetup {
         };
         let authn: Arc<dyn KubeletAuthenticator> = Arc::new(ClusterKubeletAuthn(self.authn));
         let authz: Arc<dyn KubeletAuthorizer> = Arc::new(NodeSubresourceAuthz(self.authz));
-        let stats: Arc<dyn ResourceStatsSource> = {
-            let pods = pods.clone();
-            Arc::new(KubeletResourceStats::new(
-                config.node_name.clone(),
-                PathBuf::from(CGROUP_V2_ROOT),
-                usage_mode(config),
-                Arc::new(move || pods.pods()),
-            ))
-        };
-        let summary: Arc<dyn SummarySource> = {
-            let pods = pods.clone();
-            Arc::new(KubeletSummaryStats::new(
-                config.node_name.clone(),
-                usage_mode(config),
-                Arc::new(move || pods.pods()),
-                &config.data_dir,
-                SummaryLayout {
-                    cgroup_root: PathBuf::from(CGROUP_V2_ROOT),
-                    log_root: log_root.clone(),
-                    pods_dir: config.data_dir.join("kubelet").join("pods"),
-                },
-            ))
-        };
-        let backend: Arc<dyn StreamingBackend> =
-            Arc::new(NodeStreamingBackend::with_pods(runtime, pods, log_root));
-        let handle = KubeletServer::new(&config.node_name, self.tls, authn, authz, backend)
-            .map_err(|e| err_kubelet(format!("kubelet endpoint TLS: {e}")))?
-            .with_stats(stats)
-            .with_summary(summary)
-            // The Node does not declare `ExtendWebSocketsToKubelet`: the API
-            // server speaks SPDY/3.1 to this endpoint and terminates WebSocket
-            // clients itself, exactly like upstream's default.
-            .with_websockets_enabled(false)
-            .serve_on(listener)
-            .map_err(|e| err_kubelet(format!("serve kubelet endpoint: {e}")))?;
+        let handle = node_kubelet_server(
+            NodeKubeletSources {
+                node_name: &config.node_name,
+                data_dir: &config.data_dir,
+                usage: usage_mode(config),
+                runtime,
+                pods,
+                log_root,
+            },
+            self.tls,
+            authn,
+            authz,
+        )?
+        .serve_on(listener)
+        .map_err(|e| err_kubelet(format!("serve kubelet endpoint: {e}")))?;
         Ok(KubeletEndpoint(Some(handle)))
     }
+}
+
+/// What a node's kubelet endpoint serves from: the node's container runtime
+/// (`/containerLogs`, `/exec`, `/attach`, `/portForward`), the kubelet's
+/// pods + CRI logs, and its cgroup v2 usage (`/metrics/resource`,
+/// `/stats/summary`).
+pub struct NodeKubeletSources<'a> {
+    /// The Node's name (`nodes/<name>` of every authorization check).
+    pub node_name: &'a str,
+    /// The node's state root (`<data-dir>/kubelet/pods` volumes).
+    pub data_dir: &'a std::path::Path,
+    /// Where pod / container usage is read.
+    pub usage: UsageMode,
+    /// The node's container runtime.
+    pub runtime: NodeRuntime,
+    /// The kubelet's current pods and their cached statuses.
+    pub pods: KubeletPodLookup,
+    /// `KubeletConfig::log_root` (CRI container logs).
+    pub log_root: PathBuf,
+}
+
+impl core::fmt::Debug for NodeKubeletSources<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NodeKubeletSources")
+            .field("node_name", &self.node_name)
+            .field("data_dir", &self.data_dir)
+            .field("usage", &self.usage)
+            .field("log_root", &self.log_root)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The kubelet endpoint of a node, built identically for the embedded node of
+/// `rustkube-server-single` and a joined `rustkube agent`: the runtime
+/// streaming seam ([`NodeStreamingBackend`]), `/metrics/resource`
+/// ([`KubeletResourceStats`]) and `/stats/summary` ([`KubeletSummaryStats`])
+/// of `sources`, behind `tls` (serving pair + client CA), `authn` and `authz`
+/// (never anonymous: see [`rk_kubelet_streaming::server`]). WebSocket
+/// upgrades are off: the Node does not declare `ExtendWebSocketsToKubelet`,
+/// so the API server speaks SPDY/3.1 to it and terminates WebSocket clients
+/// itself, exactly like upstream's default. The caller serves it
+/// ([`KubeletServer::serve_on`]).
+///
+/// # Errors
+/// Invalid TLS material.
+pub fn node_kubelet_server(
+    sources: NodeKubeletSources<'_>,
+    tls: TlsMaterial,
+    authn: Arc<dyn KubeletAuthenticator>,
+    authz: Arc<dyn KubeletAuthorizer>,
+) -> Result<KubeletServer, ServerError> {
+    let NodeKubeletSources {
+        node_name,
+        data_dir,
+        usage,
+        runtime,
+        pods,
+        log_root,
+    } = sources;
+    let stats: Arc<dyn ResourceStatsSource> = {
+        let pods = pods.clone();
+        Arc::new(KubeletResourceStats::new(
+            node_name.to_owned(),
+            PathBuf::from(CGROUP_V2_ROOT),
+            usage.clone(),
+            Arc::new(move || pods.pods()),
+        ))
+    };
+    let summary: Arc<dyn SummarySource> = {
+        let pods = pods.clone();
+        Arc::new(KubeletSummaryStats::new(
+            node_name.to_owned(),
+            usage,
+            Arc::new(move || pods.pods()),
+            data_dir,
+            SummaryLayout {
+                cgroup_root: PathBuf::from(CGROUP_V2_ROOT),
+                log_root: log_root.clone(),
+                pods_dir: data_dir.join("kubelet").join("pods"),
+            },
+        ))
+    };
+    let backend: Arc<dyn StreamingBackend> =
+        Arc::new(NodeStreamingBackend::with_pods(runtime, pods, log_root));
+    Ok(KubeletServer::new(node_name, tls, authn, authz, backend)
+        .map_err(|e| err_kubelet(format!("kubelet endpoint TLS: {e}")))?
+        .with_stats(stats)
+        .with_summary(summary)
+        .with_websockets_enabled(false))
 }
 
 /// The running kubelet endpoint (or none, see [`reserve`]).

@@ -679,5 +679,39 @@ class TestR2FinalReport(unittest.TestCase):
             mod.finalize_report(None, dict(good))
 
 
+class TestCniProfiles(unittest.TestCase):
+    """Minimal default vs conformance (ipMasq + portmap) CNI config."""
+
+    def test_write_cni_config_minimal_default_and_conformance_portmap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            conf_dir, _ = mod.write_cni_config(root / "min")
+            min_cfg = json.loads((conf_dir / "10-rk-coredns.conflist").read_text(encoding="utf-8"))
+            self.assertEqual([p["type"] for p in min_cfg["plugins"]], ["ptp"])
+            self.assertFalse(min_cfg["plugins"][0]["ipMasq"])
+
+            conf_dir2, _ = mod.write_cni_config(root / "conf", ip_masq=True, portmap=True)
+            conf_cfg = json.loads((conf_dir2 / "10-rk-coredns.conflist").read_text(encoding="utf-8"))
+            self.assertEqual([p["type"] for p in conf_cfg["plugins"]], ["ptp", "portmap"])
+            self.assertTrue(conf_cfg["plugins"][0]["ipMasq"])
+            self.assertEqual(
+                conf_cfg["plugins"][1],
+                {"type": "portmap", "capabilities": {"portMappings": True}, "snat": True},
+            )
+
+    def test_ensure_cni_plugins_require_portmap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cni_bin = root / "bin"
+            cni_bin.mkdir()
+            for name in ("ptp", "host-local"):
+                (cni_bin / name).write_bytes(b"")
+            self.assertEqual(mod.ensure_cni_plugins(root, cni_bin, require_portmap=False), cni_bin)
+            with self.assertRaises(mod.VerificationError):
+                mod.ensure_cni_plugins(root, cni_bin, require_portmap=True)
+            (cni_bin / "portmap").write_bytes(b"")
+            self.assertEqual(mod.ensure_cni_plugins(root, cni_bin, require_portmap=True), cni_bin)
+
+
 if __name__ == "__main__":
     unittest.main()

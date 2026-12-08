@@ -70,6 +70,44 @@ pub(crate) fn bad_gateway(msg: impl core::fmt::Display) -> ApiError {
     ))
 }
 
+/// Whether the (chain-verified) kubelet serving leaf `der` identifies
+/// `node`: a Subject with more than one `CN` is ambiguous and refused; a
+/// `system:node:<name>` subject must name exactly `node`; any other leaf
+/// (also one without a `CN`) must carry `node` as an exact, non-wildcard DNS
+/// SAN (ignoring ASCII case). Fails closed on a missing or unparseable
+/// leaf.
+///
+/// # Errors
+/// Why the leaf does not identify `node`.
+pub(crate) fn kubelet_leaf_identifies(der: Option<&[u8]>, node: &str) -> Result<(), String> {
+    let der = der.ok_or("no peer certificate")?;
+    let leaf = rk_authn::parse_certificate(der).map_err(|e| e.to_string())?;
+    if leaf.subject_cn_count > 1 {
+        return Err(format!(
+            "its subject carries {} common names",
+            leaf.subject_cn_count
+        ));
+    }
+    if let Some(cn) = leaf.subject_cn.as_deref() {
+        if let Some(named) = cn.strip_prefix(rk_authn::csr::NODE_CN_PREFIX) {
+            return if named == node {
+                Ok(())
+            } else {
+                Err(format!("it is the certificate of node {named:?}"))
+            };
+        }
+    }
+    if leaf
+        .dns_names
+        .iter()
+        .any(|d| rk_authn::is_exact_dns_name(d) && d.eq_ignore_ascii_case(node))
+    {
+        Ok(())
+    } else {
+        Err("no system:node subject or exact DNS SAN names it".to_owned())
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn gateway_timeout(what: &str) -> ApiError {
@@ -246,7 +284,7 @@ impl Drop for TunnelGuard {
 
 /// Dials and talks HTTP/1.1 to kubelets and proxy backends.
 pub(crate) struct Dialer {
-    pub(crate) kubelet: TlsConnector,
+    pub(crate) kubelet: super::tls::KubeletTls,
     pub(crate) backend: Option<TlsConnector>,
     /// `https:` pod / service endpoints (`None`: refused).
     pub(crate) endpoint: Option<TlsConnector>,
@@ -281,13 +319,13 @@ impl Dialer {
 
     /// TCP connect + (verified) TLS handshake, bounded by the dial timeout.
     pub(crate) async fn dial(&self, up: &Upstream) -> ApiResult<Conn> {
-        let tls = match up.via {
-            Via::Kubelet => Some(&self.kubelet),
+        let tls = match &up.via {
+            Via::Kubelet { node } => Some(self.kubelet.connector_for(node)?),
             Via::Backend { https: false } | Via::Endpoint { https: false } => None,
-            Via::Backend { https: true } => Some(self.backend.as_ref().ok_or_else(|| {
+            Via::Backend { https: true } => Some(self.backend.clone().ok_or_else(|| {
                 bad_gateway("https backends require a configured backend CA bundle")
             })?),
-            Via::Endpoint { https: true } => Some(self.endpoint.as_ref().ok_or_else(|| {
+            Via::Endpoint { https: true } => Some(self.endpoint.clone().ok_or_else(|| {
                 bad_gateway("https pod / service backends require a configured backend CA bundle")
             })?),
         };
@@ -317,6 +355,16 @@ impl Dialer {
                     .map_err(|e| bad_gateway(format_args!("invalid server name {n:?}: {e}")))?,
             };
             let s = tls.connect(name, tcp).await.map_err(bad_gateway)?;
+            if let Via::Kubelet { node } = &up.via {
+                // Before any HTTP byte: a genuine kubelet certificate of
+                // ANOTHER node (published at this node's address) is refused.
+                let leaf = s.get_ref().1.peer_certificates().and_then(<[_]>::first);
+                kubelet_leaf_identifies(leaf.map(AsRef::as_ref), node).map_err(|why| {
+                    bad_gateway(format_args!(
+                        "kubelet serving certificate does not identify node {node:?}: {why}"
+                    ))
+                })?;
+            }
             Ok(Conn::Tls(Box::new(s)))
         };
         tokio::time::timeout(self.dial_timeout, fut)
@@ -766,6 +814,84 @@ mod tests {
         watch::channel(None)
     }
 
+    /// A kubelet leaf of another node is refused even with a valid chain:
+    /// `system:node:<other>` never matches, and a non-node leaf needs the
+    /// node's exact (non-wildcard) DNS name.
+    #[test]
+    fn kubelet_leaf_must_identify_the_dialed_node() {
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let leaf = |cn: &str, dns: &[&str]| {
+            let dns = dns.iter().map(|d| (*d).to_owned()).collect();
+            let spec = rk_authn::LeafCertSpec::server(cn, dns, vec!["10.0.0.1".parse().unwrap()]);
+            ca.sign_leaf(&spec, &rk_authn::SystemClock)
+                .unwrap()
+                .cert_der
+        };
+        for (cn, dns) in [
+            ("system:node:node-a", &[][..]),
+            ("system:node:node-a", &["node-b"][..]),
+            ("server", &["node-a"][..]),
+            ("server", &["NODE-A", "x"][..]),
+        ] {
+            assert_eq!(
+                kubelet_leaf_identifies(Some(leaf(cn, dns).as_slice()), "node-a"),
+                Ok(()),
+                "{cn} {dns:?}"
+            );
+        }
+        for (cn, dns) in [
+            ("system:node:node-b", &["node-a"][..]),
+            ("system:node:NODE-A", &[][..]),
+            ("server", &[][..]),
+            ("server", &["node-b"][..]),
+            ("server", &["*"][..]),
+            ("node-a", &["*.node-a"][..]),
+        ] {
+            assert!(
+                kubelet_leaf_identifies(Some(leaf(cn, dns).as_slice()), "node-a").is_err(),
+                "{cn} {dns:?}"
+            );
+        }
+        assert!(kubelet_leaf_identifies(None, "node-a").is_err());
+        assert!(kubelet_leaf_identifies(Some(&b"junk"[..]), "node-a").is_err());
+
+        // Two Subject CNs (an `O` retyped to `CN`; the signature is not
+        // checked here), both naming node-a, with node-a's DNS SAN: refused.
+        let mut spec = rk_authn::LeafCertSpec::server(
+            "system:node:node-a",
+            vec!["node-a".to_owned()],
+            vec!["10.0.0.1".parse().unwrap()],
+        );
+        spec.organizations = vec!["system:node:node-a".to_owned()];
+        let mut der = ca
+            .sign_leaf(&spec, &rk_authn::SystemClock)
+            .unwrap()
+            .cert_der;
+        assert_eq!(
+            kubelet_leaf_identifies(Some(der.as_slice()), "node-a"),
+            Ok(())
+        );
+        let subject = rk_authn::parse_certificate(&der).unwrap().subject_der;
+        let at = der
+            .windows(subject.len())
+            .position(|w| w == subject.as_slice())
+            .unwrap();
+        let o = subject
+            .windows(5)
+            .position(|w| w == [0x06, 0x03, 0x55, 0x04, 0x0a])
+            .unwrap();
+        der[at + o + 4] = 0x03;
+        assert_eq!(
+            rk_authn::parse_certificate(&der).unwrap().subject_cn_count,
+            2
+        );
+        assert!(kubelet_leaf_identifies(Some(der.as_slice()), "node-a").is_err());
+    }
+
     /// Orderly EOF of one side keeps the other direction flowing, in both
     /// orders, and the tunnel ends once both are done.
     #[tokio::test]
@@ -892,15 +1018,21 @@ mod tests {
     }
 
     fn test_dialer(upload_idle: Duration, header: Duration) -> Dialer {
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let kubelet =
+            crate::node_proxy::tls::kubelet_client(crate::node_proxy::tls::KubeletClientConfig {
+                ca: vec![rustls_pki_types::CertificateDer::from(
+                    ca.cert_der().to_vec(),
+                )],
+                ..crate::node_proxy::tls::KubeletClientConfig::default()
+            })
+            .unwrap();
         Dialer {
-            kubelet: TlsConnector::from(Arc::new(tls)),
+            kubelet,
             backend: None,
             endpoint: None,
             dial_timeout: Duration::from_secs(5),

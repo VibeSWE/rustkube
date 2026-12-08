@@ -606,11 +606,12 @@ async fn kubelet_serving_certificate_is_verified_against_cluster_ca() {
         .pki()
         .issue_kubelet_serving_cert("elsewhere", IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9)))
         .unwrap();
-    // Cluster-CA leaf for 127.0.0.1: accepted.
+    // Cluster-CA leaf of the dialed node for 127.0.0.1: accepted. The same
+    // genuine leaf published by ANOTHER node (`rogue-impostor`) is refused.
     let good = c
         .handle
         .pki()
-        .issue_kubelet_serving_cert("good-node", IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .issue_kubelet_serving_cert("rogue-good", IpAddr::V4(Ipv4Addr::LOCALHOST))
         .unwrap();
 
     let cases = [
@@ -637,6 +638,12 @@ async fn kubelet_serving_certificate_is_verified_against_cluster_ca() {
             good.cert_der.clone(),
             good.key_pkcs8_der.to_vec(),
             true,
+        ),
+        (
+            "impostor",
+            good.cert_der.clone(),
+            good.key_pkcs8_der.to_vec(),
+            false,
         ),
     ];
     for (name, cert, key, accepted) in cases {

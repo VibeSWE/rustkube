@@ -30,7 +30,9 @@ use std::time::Duration;
 
 use rk_api_core::ObjectReference;
 use rk_api_meta::{DeleteOptions, ObjectMeta, OwnerReference, Preconditions, write_json_string};
-use rk_client_api::{GetOptions, NamespaceScope, ObjectRef, PatchBody, PatchOptions, RkClient};
+use rk_client_api::{
+    GetOptions, GroupVersionResource, NamespaceScope, ObjectRef, PatchBody, PatchOptions, RkClient,
+};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -45,6 +47,50 @@ use crate::util::{ControllerContext, client_err, is_conflict, is_not_found};
 pub const FINALIZER_FOREGROUND: &str = "foregroundDeletion";
 /// `orphan` finalizer.
 pub const FINALIZER_ORPHAN: &str = "orphan";
+
+/// Default `(group, resource)` pairs ignored by the garbage collector
+/// (upstream `pkg/controller/garbagecollector/graph_builder.go:411-421`,
+/// `ignoredResources` / `DefaultIgnoredResources()`).
+///
+/// Upstream's `GraphBuilder.syncMonitors` skips starting monitors for any
+/// resource whose `(group, resource)` matches an entry in `ignoredResources`
+/// (`pkg/controller/garbagecollector/graph_builder.go:254-257`), across all
+/// served API versions (`v1`, `v1beta1`, ...). Because no monitor feeds those
+/// objects into `graphChanges` / `uidToNode`, Events never enter the
+/// dependency graph and an Event whose `ownerReferences` point to a deleted
+/// owner is never enqueued for deletion.
+///
+/// Only the garbage collector applies this filter: `GetDeletableResources`
+/// (`pkg/controller/garbagecollector/garbagecollector.go:796-828`) and the
+/// Namespace deletion controller
+/// (`pkg/controller/namespace/deletion/namespaced_resources_deleter.go:510-588`)
+/// still include Events, so terminating a namespace still deletes its Events.
+pub const DEFAULT_IGNORED_RESOURCES: &[(&str, &str)] =
+    &[("", "events"), ("events.k8s.io", "events")];
+
+/// Returns the default set of `(group, resource)` pairs ignored by the garbage
+/// collector (upstream
+/// `pkg/controller/garbagecollector/graph_builder.go:419-421`,
+/// `DefaultIgnoredResources()`, wired into `kube-controller-manager`'s default
+/// `GCIgnoredResources` in
+/// `cmd/kube-controller-manager/app/options/options.go:241-246`).
+#[must_use]
+pub fn default_ignored_resources() -> Vec<(String, String)> {
+    DEFAULT_IGNORED_RESOURCES
+        .iter()
+        .map(|&(group, resource)| (group.to_owned(), resource.to_owned()))
+        .collect()
+}
+
+/// Returns `true` if `gvr` matches any `(group, resource)` pair in `ignored`
+/// (upstream `pkg/controller/garbagecollector/graph_builder.go:255`,
+/// `gb.ignoredResources[resource.GroupResource()]`).
+#[must_use]
+pub fn is_ignored_resource(gvr: &GroupVersionResource, ignored: &[(String, String)]) -> bool {
+    ignored
+        .iter()
+        .any(|(group, resource)| group == &gvr.group && resource == &gvr.resource)
+}
 
 /// Garbage-collector work item.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -5353,5 +5399,38 @@ mod tests {
             state.with_graph(|g| g.node("virt").is_some_and(|n| !n.observed)),
             "virtual owner must survive"
         );
+    }
+
+    /// LEAK-2: default ignored resources match upstream
+    /// `pkg/controller/garbagecollector/graph_builder.go:411-421` (`""/events`
+    /// and `events.k8s.io/events`, across all API versions).
+    #[test]
+    fn default_ignored_resources_matches_upstream() {
+        let ignored = default_ignored_resources();
+        assert_eq!(ignored.len(), DEFAULT_IGNORED_RESOURCES.len());
+        assert!(is_ignored_resource(
+            &GroupVersionResource::new("", "v1", "events"),
+            &ignored
+        ));
+        assert!(is_ignored_resource(
+            &GroupVersionResource::new("events.k8s.io", "v1", "events"),
+            &ignored
+        ));
+        assert!(is_ignored_resource(
+            &GroupVersionResource::new("events.k8s.io", "v1beta1", "events"),
+            &ignored
+        ));
+        assert!(!is_ignored_resource(
+            &GroupVersionResource::new("", "v1", "configmaps"),
+            &ignored
+        ));
+        assert!(!is_ignored_resource(
+            &GroupVersionResource::new("batch", "v1", "jobs"),
+            &ignored
+        ));
+        assert!(!is_ignored_resource(
+            &GroupVersionResource::new("example.com", "v1", "events"),
+            &ignored
+        ));
     }
 }

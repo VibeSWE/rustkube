@@ -109,7 +109,10 @@ pub use endpointslice::EndpointSliceController;
 pub use endpointslice_mirroring::{
     EndpointSliceMirroringController, EndpointSliceMirroringInformers,
 };
-pub use gc::{DependencyGraph, GarbageCollector, GcKey, GcState, GcStats};
+pub use gc::{
+    DEFAULT_IGNORED_RESOURCES, DependencyGraph, GarbageCollector, GcKey, GcState, GcStats,
+    default_ignored_resources, is_ignored_resource,
+};
 pub use manager::{
     ControllerManager, ControllerManagerConfig, ControllerName, ManagerHandle, ShutdownReport,
     default_holder_identity,

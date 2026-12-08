@@ -126,5 +126,6 @@ pub fn map_store_error(err: StoreError) -> Box<Status> {
             Code::DeadlineExceeded,
             "etcdserver: request timed out",
         )),
+        StoreError::EntityTooLarge => request_too_large(),
     }
 }

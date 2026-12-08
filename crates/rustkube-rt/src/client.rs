@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -167,7 +167,7 @@ pub struct Client {
     buf: Vec<u8>,
     scratch: Vec<u8>,
     events: VecDeque<Event>,
-    /// Negotiated wire protocol version ([`api::API_VERSION_V1`] or [`api::API_VERSION_V2`]).
+    /// Negotiated wire protocol version ([`api::API_VERSION_V1`]..=[`api::API_VERSION_V3`]).
     proto: u8,
     /// Whether [`Self::version`] has been exchanged with the peer on this connection.
     negotiated: bool,
@@ -290,7 +290,11 @@ impl Client {
     }
 
     fn send(&mut self, req: Request) -> io::Result<u32> {
-        // Always send `Request::Version` at protocol v1 so both v1 and v2 servers accept
+        self.send_with_fds(req, &[])
+    }
+
+    fn send_with_fds(&mut self, req: Request, fds: &[BorrowedFd<'_>]) -> io::Result<u32> {
+        // Always send `Request::Version` at protocol v1 so v1..=v3 servers accept
         // the capability probe without dropping the connection.
         let version = if matches!(req, Request::Version) {
             api::API_VERSION_V1
@@ -306,7 +310,7 @@ impl Client {
                 "request exceeds MAX_FRAME",
             ));
         }
-        transport::send_frame(&self.fd, &self.scratch, &[])?;
+        transport::send_frame(&self.fd, &self.scratch, fds)?;
         Ok(req_id)
     }
 
@@ -427,12 +431,43 @@ impl Client {
         self.call_ok(Request::RemoveSandbox(pod_uid.clone()))
     }
 
-    /// `CreateContainer`.
+    /// `CreateContainer` with no attached mount source fds.
     ///
     /// # Errors
     /// See [`Self::call`].
     pub fn create_container(&mut self, spec: ContainerSpec) -> io::Result<()> {
         self.call_ok(Request::CreateContainer(Box::new(spec)))
+    }
+
+    /// `CreateContainer` carrying pinned mount source fds over `SCM_RIGHTS`
+    /// (in order of `spec.mounts` entries with `source_fd == true`).
+    ///
+    /// Negotiates protocol version [`api::API_VERSION_V3`] when any fd is
+    /// passed or any mount requests `source_fd`: an older v1/v2 `rustkube-rt`
+    /// is rejected with [`io::ErrorKind::Unsupported`] before sending.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::Unsupported`] against a pre-v3 runtime, or as [`Self::call`].
+    pub fn create_container_with_fds(
+        &mut self,
+        spec: ContainerSpec,
+        fds: &[BorrowedFd<'_>],
+    ) -> io::Result<()> {
+        let needs_v3 = !fds.is_empty() || spec.mounts.iter().any(|m| m.source_fd);
+        if needs_v3 {
+            self.ensure_negotiated()?;
+            if self.proto < api::API_VERSION_V3 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "rustkube-rt does not support fd-passed mounts (requires API v3)",
+                ));
+            }
+        }
+        let id = self.send_with_fds(Request::CreateContainer(Box::new(spec)), fds)?;
+        match self.response(id)?.0 {
+            Response::Ok => Ok(()),
+            other => Err(unexpected(&other)),
+        }
     }
 
     /// `StartContainer`.
@@ -1731,5 +1766,97 @@ mod tests {
                 tty: true
             }
         );
+    }
+
+    #[test]
+    fn create_container_with_fds_requires_v3_and_passes_scm_rights() {
+        use crate::api::{API_VERSION_V3, MountSpec};
+        use std::os::fd::AsFd as _;
+
+        let pair = || {
+            socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap()
+        };
+        let (r_fd, _w_fd) = rustix::pipe::pipe().unwrap();
+        let make_spec = || ContainerSpec {
+            id: Some(ContainerId::new("c-fd").unwrap()),
+            pod_uid: Some(PodUid::new("p-fd").unwrap()),
+            argv: vec!["/bin/true".into()],
+            rootfs: "/r".into(),
+            mounts: vec![MountSpec {
+                source_root: "/tmp/host".into(),
+                container_path: "/mnt".into(),
+                root_identity: Some((1, 2)),
+                host_path: true,
+                source_fd: true,
+                ..MountSpec::default()
+            }],
+            ..ContainerSpec::default()
+        };
+
+        // Against a v2 server, client negotiates v2 and refuses fd-passed mounts before sending.
+        let (a, b) = pair();
+        let srv_v2 = spawn_mock_peer(b, API_VERSION_V2, sample_exited_draining());
+        let mut client = client_from_fd(a);
+        let err = client
+            .create_container_with_fds(make_spec(), &[r_fd.as_fd()])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+        assert_eq!(client.proto_version(), API_VERSION_V2);
+        drop(client);
+        srv_v2.join().unwrap();
+
+        // Against a v3 server, client negotiates v3 and attaches the fds via SCM_RIGHTS.
+        let (a, b) = pair();
+        let srv_v3 = std::thread::spawn(move || {
+            let mut rbuf = Vec::new();
+            let mut wbuf = Vec::new();
+            let mut got_fds = 0usize;
+            while let Ok(Some((n, rx_fds))) = transport::recv_frame(&b, &mut rbuf) {
+                let (ver, Frame::Request { req_id, req }) =
+                    api::decode_frame_version(&rbuf[..n]).unwrap()
+                else {
+                    panic!("expected request");
+                };
+                let (reply_ver, resp) = match req {
+                    Request::Version => (
+                        API_VERSION_V1,
+                        Response::Version {
+                            api: API_VERSION_V3,
+                            anchor_proto: 1,
+                            generation: 1,
+                            pid: 1,
+                            exit_info: String::new(),
+                            resource_update: false,
+                        },
+                    ),
+                    Request::CreateContainer(_) => {
+                        assert_eq!(ver, API_VERSION_V3);
+                        got_fds = rx_fds.len();
+                        (API_VERSION_V3, Response::Ok)
+                    }
+                    other => panic!("unexpected req: {other:?}"),
+                };
+                assert!(api::encode_frame_version(
+                    &mut wbuf,
+                    reply_ver,
+                    &Frame::Response { req_id, resp }
+                ));
+                transport::send_frame(&b, &wbuf, &[]).unwrap();
+            }
+            got_fds
+        });
+        let mut client = client_from_fd(a);
+        client
+            .create_container_with_fds(make_spec(), &[r_fd.as_fd()])
+            .unwrap();
+        assert_eq!(client.proto_version(), API_VERSION_V3);
+        drop(client);
+        assert_eq!(srv_v3.join().unwrap(), 1);
     }
 }

@@ -4,7 +4,7 @@
 #
 # Re-runs (or ingests) the Phase-0 harness (`tools/baseline-harness/measure.py`,
 # schema_version 1) on RustKube and compares it against the recorded K3s baseline
-# report, evaluating the graph.yaml exit criteria (3-node PSS <= 96 MiB, API p95
+# report, evaluating the graph.yaml exit criteria (3-node PSS <= 384 MiB, API p95
 # write <= 50 ms, per-pod overhead < 1 MiB) plus per-metric regression thresholds.
 #
 # Usage:

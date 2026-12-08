@@ -99,9 +99,10 @@ const FAKE_SLEEP_MAX: u64 = 3600;
 /// Largest HTTP request head the fake pod port reads before answering.
 const FAKE_HTTP_HEAD_MAX: usize = 64 * 1024;
 
-/// The container runtime the embedded kubelet drives.
+/// The container runtime the node's kubelet drives (the embedded node's, or
+/// a joined `rustkube agent`'s; see [`crate::node_kubelet_server`]).
 #[derive(Clone)]
-pub(crate) enum NodeRuntime {
+pub enum NodeRuntime {
     /// `--fake-runtime`: the in-memory runtime (simulated streams).
     Fake(Arc<FakeRuntime>),
     /// `rustkube-rt` over its socket.

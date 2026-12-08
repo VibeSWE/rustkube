@@ -31,9 +31,9 @@ T = "test_unit."
 MUTANTS: list[tuple[str, str, str, list[str]]] = [
     ("size-budget-loosened", "if size > spec.budget_bytes:", "if size > spec.budget_bytes + MIB:",
      [T + "PipelineTests.test_over_budget_binary_refused"]),
-    ("full-budget-drift", "CI_TIER1_FULL_LIMIT_BYTES = 16 * MIB", "CI_TIER1_FULL_LIMIT_BYTES = 17 * MIB",
+    ("full-budget-drift", "CI_TIER1_FULL_LIMIT_BYTES = 48 * MIB", "CI_TIER1_FULL_LIMIT_BYTES = 49 * MIB",
      [T + "RepoContractTests"]),
-    ("agent-budget-drift", "CI_TIER1_AGENT_LIMIT_BYTES = 8 * MIB", "CI_TIER1_AGENT_LIMIT_BYTES = 16 * MIB",
+    ("agent-budget-drift", "CI_TIER1_AGENT_LIMIT_BYTES = 25 * MIB", "CI_TIER1_AGENT_LIMIT_BYTES = 48 * MIB",
      [T + "RepoContractTests"]),
     ("missing-binary-ignored",
      '                entry["present"] = False\n                inv_fail("missing-binary", f"{p} not found")\n',

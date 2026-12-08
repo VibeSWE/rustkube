@@ -26,10 +26,13 @@ static route per node (`proto 247`, peer /24 via the peer's interface IP,
 L2-adjacent peers only), removed on teardown.
 
 Coexistence with K3s on node B is documented as code in `COEXISTENCE`
-(the one known gap: `rustkube agent` serves no kubelet API and advertises
-the hardcoded kubelet port 10250, which on node B is K3s's kubelet; the
-API server's TLS verification against the RustKube CA refuses it, so logs /
-exec / port-forward of node-B pods are unavailable but K3s is untouched).
+(no known gaps: `rustkube agent --kubelet-port` serves its own kubelet API
+on a private port, so logs / exec / port-forward of node-B pods never reach
+K3s's kubelet on 10250). As upstream, the control plane never auto-approves
+a kubelet serving CSR: once node B is Ready the harness, as cluster admin,
+waits for node B's pending `kubernetes.io/kubelet-serving` CSR, checks its
+decoded subject (`CN=system:node:<B>`) and SANs (exactly `<B>` and node B's
+IP), and submits a UID+resourceVersion-bound `/approval` update (`pending_serving_csr`).
 
 Teardown (always, also on SIGINT/SIGTERM/SIGHUP and via `teardown`) runs
 agent before server; per node: stop units, `cgroup.kill` the run's cgroup,
@@ -90,6 +93,17 @@ DEFAULT_IMAGE = "docker.io/library/alpine:3.21"
 DEFAULT_API_PORT = 16443
 DEFAULT_METRICS_PORT = 16260
 DEFAULT_KUBELET_PORT = 20250
+# `rustkube agent --kubelet-port` on node B (its own kubelet API, published
+# in the Node's status.daemonEndpoints; never K3s's 10250).
+DEFAULT_AGENT_KUBELET_PORT = 20251
+# Signer of node B's kubelet serving CSR (`rk_authn::SIGNER_KUBELET_SERVING`):
+# never auto-approved; the harness approves it as cluster admin.
+SIGNER_KUBELET_SERVING = "kubernetes.io/kubelet-serving"
+# Bound on node B's serving CSR appearing (after node B is Ready).
+SERVING_CSR_WAIT_SECS = 120
+# Bound on the first `kubectl logs` per node (node B: until its approved
+# serving certificate is signed and installed and the endpoint serves).
+STREAMING_WAIT_SECS = 180
 DEFAULT_CLUSTER_CIDR = "10.247.0.0/16"
 DEFAULT_SERVER_POD_CIDR = "10.247.0.0/24"
 DEFAULT_AGENT_POD_CIDR = "10.247.1.0/24"
@@ -105,9 +119,6 @@ K3S_DEFAULT_NODE_PORT_RANGE = "30000-32767"
 # controller-manager, scheduler, embedded registry, metrics-server.
 K3S_TCP_PORTS = (6443, 6444, 2379, 2380, 10250, 10248, 10249, 10256, 10257, 10259, 10010, 5001)
 K3S_UDP_PORTS = (8472, 51820, 51821)  # flannel vxlan / wireguard
-# The kubelet port `rustkube agent` advertises (rk-kubelet `KUBELET_PORT`;
-# the agent has no `--kubelet-port` and serves no kubelet API).
-AGENT_ADVERTISED_KUBELET_PORT = 10250
 # Defaults of other RustKube instances (nightly conformance, gates): never reuse.
 RUSTKUBE_DEFAULT_CIDRS = ("10.244.0.0/16", "10.96.0.0/12")
 RUSTKUBE_DEFAULT_TCP_PORTS = (6443, 10260)
@@ -139,12 +150,13 @@ COEXISTENCE: tuple[tuple[str, str, str, str], ...] = (
     (
         "kubelet-port",
         "K3s kubelet :10250 (+ healthz :10248)",
-        "`rustkube agent` serves no kubelet API and advertises the hardcoded rk-kubelet default 10250 in "
-        "status.daemonEndpoints (no agent --kubelet-port flag)",
-        "gap: the RustKube API server dials K3s's kubelet for logs/exec/attach/port-forward of node-B pods; "
-        "kubelet serving certs are always verified against the RustKube CA, so the TLS handshake fails before "
-        "any client credential is sent: K3s is untouched, the feature is unavailable on node B (a third VM "
-        "would not fix it: the agent needs a kubelet serving endpoint + --kubelet-port)",
+        "`rustkube agent --kubelet-port` (20251) on node B's IP, published in status.daemonEndpoints; its serving "
+        "cert comes from a kubelet-serving CSR (SANs: the agent node's own name + IP), approved by the harness "
+        "as cluster admin (`kubectl certificate approve`) after checking its subject and SANs, persisted 0600 under <agent-data>/pki; node A kubelet "
+        "on --kubelet-port (20250)",
+        "isolated (the API server dials only the published port and verifies the RustKube CA, node IP and "
+        "system:node:<B>; the agent authenticates only --client-ca-file (RustKube CA) client certs, authorizes "
+        "by SubjectAccessReview)",
     ),
     ("metrics-healthz", "kube-proxy :10249/:10256, controller-manager :10257, scheduler :10259", "agent: none; node A metrics 127.0.0.1:--metrics-port", "isolated"),
     (
@@ -226,6 +238,7 @@ class Plan:
     api_port: int = DEFAULT_API_PORT
     metrics_port: int = DEFAULT_METRICS_PORT
     kubelet_port: int = DEFAULT_KUBELET_PORT
+    agent_kubelet_port: int = DEFAULT_AGENT_KUBELET_PORT
     cluster_cidr: str = DEFAULT_CLUSTER_CIDR
     server_pod_cidr: str = DEFAULT_SERVER_POD_CIDR
     agent_pod_cidr: str = DEFAULT_AGENT_POD_CIDR
@@ -405,7 +418,7 @@ def plan_violations(p: Plan) -> list[str]:
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", p.iface):
         v.append(f"invalid --iface {p.iface!r}")
     # ---- ports ----
-    ports = {"api": p.api_port, "metrics": p.metrics_port, "kubelet": p.kubelet_port}
+    ports = {"api": p.api_port, "metrics": p.metrics_port, "kubelet": p.kubelet_port, "agent kubelet": p.agent_kubelet_port}
     if len(set(ports.values())) != len(ports):
         v.append(f"ports must be distinct: {ports}")
     try:
@@ -423,8 +436,6 @@ def plan_violations(p: Plan) -> list[str]:
             v.append(f"{name} port {port} collides with a K3s port")
         if port in RUSTKUBE_DEFAULT_TCP_PORTS:
             v.append(f"{name} port {port} collides with a default RustKube port (other instances)")
-        if port == AGENT_ADVERTISED_KUBELET_PORT:
-            v.append(f"{name} port {port} is the kubelet port K3s uses")
         for rng, what in ((npr, "--node-port-range"), (k3s_npr, "K3s NodePort range")):
             if rng and rng[0] <= port <= rng[1]:
                 v.append(f"{name} port {port} lies inside {what}")
@@ -629,12 +640,21 @@ def agent_argv(p: Plan) -> list[str]:
         p.node_name("agent"),
         "--node-ip",
         str(p.agent_ip),
+        "--kubelet-port",
+        str(p.agent_kubelet_port),
+        # The API server's kubelet client certificate chains to the RustKube
+        # CA (a bootstrap-kubeconfig agent never reuses its outbound CA).
+        "--client-ca-file",
+        paths["ca"],
         "--data-dir",
         paths["data"],
         "--pod-cidr",
         p.agent_pod_cidr,
         "--runtime-socket",
         paths["rt_socket"],
+        # The run's rustkube-rt `--cgroup-parent` (pod usage + offline kill).
+        "--cgroup-parent",
+        p.cgroup("agent"),
         "--cni-conf-dir",
         paths["cni_conf_dir"],
         "--cni-bin-dir",
@@ -1076,7 +1096,8 @@ def node_preflight(plan: Plan, role: str) -> dict:
         for name, port in (("api", plan.api_port), ("metrics", plan.metrics_port), ("kubelet", plan.kubelet_port)):
             if port in tcp:
                 viol.append(f"{name} port {port} is already listening")
-    facts["advertised_kubelet_port_owner"] = "k3s-kubelet" if (role == "agent" and AGENT_ADVERTISED_KUBELET_PORT in tcp) else "none"
+    if role == "agent" and plan.agent_kubelet_port in tcp:
+        viol.append(f"agent kubelet port {plan.agent_kubelet_port} is already listening")
     rc, out, err = sh(["nft", "list", "tables"])
     if rc != 0:
         viol.append(f"nft list tables failed: {err.strip()[:200]}")
@@ -1574,6 +1595,22 @@ class Cluster:
 
         self.check("discovery", lambda: check_discovery(self.kubectl("api-versions")["stdout"]))
         self.check("nodes-ready", lambda: self.wait("both nodes Ready", lambda: check_nodes(self.kjson("get", "nodes"), p), timeout=240, interval=3))
+
+        def approve_serving_csr() -> str:
+            def inspect_and_approve() -> str | None:
+                items = self.kjson("get", "certificatesigningrequests").get("items", [])
+                csr = pending_serving_csr(items, names["agent"], p.agent_ip)
+                if csr is None:
+                    return None
+                name = csr["metadata"]["name"]
+                uid = csr["metadata"]["uid"]
+                rv = csr["metadata"]["resourceVersion"]
+                self.kubectl(*serving_approve_args(name), stdin=json.dumps(serving_approve_payload(csr)))
+                return f"approved {name} (uid={uid}, rv={rv}, CN=system:node:{names['agent']}, SANs {names['agent']}, {p.agent_ip})"
+
+            return self.wait(f"{names['agent']} kubelet-serving CSR", inspect_and_approve, timeout=SERVING_CSR_WAIT_SECS, interval=3)
+
+        self.check("agent-serving-approval", approve_serving_csr)
         ns = p.namespace()
         self.kubectl("apply", "-f", "-", stdin=json.dumps(namespace_manifest(ns, p.run_id)))
         self.wait("default ServiceAccount", lambda: self.kubectl("-n", ns, "get", "serviceaccount", "default", check=False)["rc"] == 0, timeout=60)
@@ -1633,15 +1670,29 @@ class Cluster:
         self.check("pod-network-b-to-a", succeeded("net-b-to-a", names["agent"]))
 
         def streaming(pod: str) -> str:
-            logs = self.kubectl("-n", ns, "logs", pod, "--request-timeout=30s", check=False)
-            expect(logs["rc"] == 0 and SLEEPER_MARKER in logs["stdout"], f"kubectl logs {pod}: {logs['stderr'].strip()[-300:]}")
+            def logs_ok() -> str:
+                logs = self.kubectl("-n", ns, "logs", pod, "--request-timeout=30s", check=False)
+                expect(logs["rc"] == 0 and SLEEPER_MARKER in logs["stdout"], f"kubectl logs {pod}: {logs['stderr'].strip()[-300:]}")
+                return "ok"
+
+            # Bounded: node B serves only once its serving certificate was
+            # approved (`agent-serving-approval`), signed and installed.
+            self.wait(f"kubectl logs {pod}", logs_ok, timeout=STREAMING_WAIT_SECS, interval=3)
             ex = self.kubectl("-n", ns, "exec", pod, "--request-timeout=30s", "--", "echo", "rk2n-exec-ok", check=False)
             expect(ex["rc"] == 0 and "rk2n-exec-ok" in ex["stdout"], f"kubectl exec {pod}: {ex['stderr'].strip()[-300:]}")
             return "logs + exec ok"
 
         self.check("logs-exec-server-node", lambda: streaming("sleep-a"))
-        # Known gap: `rustkube agent` serves no kubelet API (see COEXISTENCE).
-        self.check("logs-exec-agent-node", lambda: streaming("sleep-b"), required=False)
+        # Through the API server to `rustkube agent --kubelet-port` on node B.
+        self.check("logs-exec-agent-node", lambda: streaming("sleep-b"))
+
+        def resource_metrics() -> str:
+            raw = self.kubectl("get", "--raw", f"/api/v1/nodes/{names['agent']}/proxy/metrics/resource", "--request-timeout=30s", check=False)
+            expect(raw["rc"] == 0, f"nodes/{names['agent']}/proxy/metrics/resource: {raw['stderr'].strip()[-300:]}")
+            return check_resource_metrics(raw["stdout"], ns, "sleep-b")
+
+        # Usage of node B's containers, read under the agent's --cgroup-parent.
+        self.check("agent-node-resource-metrics", lambda: self.wait("sleep-b usage in /metrics/resource", resource_metrics, timeout=120, interval=5))
 
     def run_hooks(self, run_cmd: str | None, focus: str | None) -> None:
         p = self.plan
@@ -1775,6 +1826,217 @@ def _cond(obj: dict, ty: str) -> str:
     return "Unknown"
 
 
+def _der_tlvs(buf: bytes) -> list[tuple[int, bytes]]:
+    """The DER TLVs `(tag, contents)` concatenated in `buf` (single-byte tags,
+    minimal definite lengths)."""
+    out, i = [], 0
+    while i < len(buf):
+        expect(i + 2 <= len(buf), "truncated DER")
+        tag, n = buf[i], buf[i + 1]
+        expect((tag & 0x1F) != 0x1F, "multi-byte DER tag not supported")
+        i += 2
+        if n & 0x80:
+            k = n & 0x7F
+            expect(1 <= k <= 4 and i + k <= len(buf), "invalid DER length")
+            expect(buf[i] != 0, "non-minimal DER length")
+            n = int.from_bytes(buf[i : i + k], "big")
+            expect(n >= 0x80, "non-minimal DER length")
+            i += k
+        expect(i + n <= len(buf), "truncated DER")
+        out.append((tag, buf[i : i + n]))
+        i += n
+    return out
+
+
+_OID_CN = bytes.fromhex("550403")  # 2.5.4.3
+_OID_EXTENSION_REQUEST = bytes.fromhex("2a864886f70d01090e")  # 1.2.840.113549.1.9.14
+_OID_SAN = bytes.fromhex("551d11")  # 2.5.29.17
+_PEM_CSR_BEGIN = "-----BEGIN CERTIFICATE REQUEST-----"
+_PEM_CSR_END = "-----END CERTIFICATE REQUEST-----"
+_CSR_NAME_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
+
+
+def _canonical_ip_str(raw: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    mapped = getattr(raw, "ipv4_mapped", None)
+    return str(mapped if mapped is not None else raw)
+
+
+def _decode_single_csr_pem(pem: bytes) -> bytes:
+    """Decode exactly one canonical CERTIFICATE REQUEST PEM block consuming the
+    entire input (matching the signer's line-boundary rules with no extra blocks
+    or surrounding payload)."""
+    try:
+        text = pem.decode("ascii")
+    except UnicodeDecodeError as e:
+        raise HarnessError(f"non-ASCII PEM: {e}") from e
+    norm = text.replace("\r\n", "\n")
+    expect("\r" not in norm, "bare CR in PEM")
+    lines = norm.split("\n")
+    while lines and lines[0] == "":
+        lines.pop(0)
+    while lines and lines[-1] == "":
+        lines.pop()
+    expect(len(lines) >= 3 and lines[0] == _PEM_CSR_BEGIN and lines[-1] == _PEM_CSR_END, "expected exactly one canonical CERTIFICATE REQUEST PEM block")
+    body = lines[1:-1]
+    for ln in body:
+        expect(re.fullmatch(r"[A-Za-z0-9+/=]+", ln), "invalid PEM body line")
+    try:
+        der = base64.b64decode("".join(body), validate=True)
+    except ValueError as e:
+        raise HarnessError(f"invalid PEM body: {e}") from e
+    expect(der, "empty PEM body")
+    return der
+
+
+def csr_identity(pem: bytes) -> tuple[list[str], list[str], list[str]]:
+    """`(subject CNs, DNS SANs, IP SANs)` of a single canonical PEM PKCS#10
+    request. The signature is not checked here (the control plane verifies it
+    before signing); malformed DER arity/tags, duplicate SAN extensions, and
+    any SAN type other than DNS / IP are refused."""
+    der = _decode_single_csr_pem(pem)
+    outer = _der_tlvs(der)
+    expect(len(outer) == 1 and outer[0][0] == 0x30, "not a PKCS#10 request")
+    req = _der_tlvs(outer[0][1])
+    expect(len(req) == 3 and req[0][0] == 0x30 and req[1][0] == 0x30 and req[2][0] == 0x03, "not a PKCS#10 request")
+    info = _der_tlvs(req[0][1])
+    expect(len(info) in (3, 4) and info[0][0] == 0x02 and info[1][0] == 0x30 and info[2][0] == 0x30, "invalid certificationRequestInfo")
+    cns: list[str] = []
+    for rtag, rdn in _der_tlvs(info[1][1]):
+        expect(rtag == 0x31, "invalid RDN SET")
+        for atag, atv in _der_tlvs(rdn):
+            expect(atag == 0x30, "invalid AttributeTypeAndValue SEQUENCE")
+            parts = _der_tlvs(atv)
+            expect(len(parts) == 2 and parts[0][0] == 0x06, "invalid AttributeTypeAndValue")
+            if parts[0][1] == _OID_CN:
+                cns.append(parts[1][1].decode("utf-8"))
+    dns: list[str] = []
+    ips: list[str] = []
+    seen_san = False
+    if len(info) == 4:
+        expect(info[3][0] == 0xA0, "invalid certificationRequestInfo attributes tag")
+        for atag, attr in _der_tlvs(info[3][1]):
+            expect(atag == 0x30, "invalid PKCS#10 attribute")
+            parts = _der_tlvs(attr)
+            expect(len(parts) == 2 and parts[0][0] == 0x06 and parts[1][0] == 0x31, "invalid PKCS#10 attribute fields")
+            if parts[0][1] != _OID_EXTENSION_REQUEST:
+                continue
+            ext_sets = _der_tlvs(parts[1][1])
+            expect(len(ext_sets) == 1 and ext_sets[0][0] == 0x30, "invalid extensionRequest value")
+            for etag, ext in _der_tlvs(ext_sets[0][1]):
+                expect(etag == 0x30, "invalid Extension SEQUENCE")
+                e = _der_tlvs(ext)
+                if len(e) == 2:
+                    expect(e[0][0] == 0x06 and e[1][0] == 0x04, "invalid Extension fields")
+                    extn_val = e[1][1]
+                elif len(e) == 3:
+                    expect(
+                        e[0][0] == 0x06 and e[1][0] == 0x01 and len(e[1][1]) == 1 and e[1][1][0] in (0x00, 0xFF) and e[2][0] == 0x04,
+                        "invalid critical Extension fields",
+                    )
+                    extn_val = e[2][1]
+                else:
+                    raise HarnessError(f"invalid Extension field count {len(e)}")
+                if e[0][1] != _OID_SAN:
+                    continue
+                expect(not seen_san, "duplicate subjectAltName extension")
+                seen_san = True
+                names = _der_tlvs(extn_val)
+                expect(len(names) == 1 and names[0][0] == 0x30, "invalid subjectAltName")
+                for gtag, v in _der_tlvs(names[0][1]):
+                    if gtag == 0x82:
+                        dns.append(v.decode("ascii"))
+                    elif gtag == 0x87:
+                        expect(len(v) in (4, 16), "invalid iPAddress SAN")
+                        ips.append(_canonical_ip_str(ipaddress.ip_address(v)))
+                    else:
+                        raise HarnessError(f"unexpected subjectAltName type {gtag:#x}")
+    return cns, dns, ips
+
+
+def pending_serving_csr(items: list[dict], node: str, node_ip: str | None) -> dict | None:
+    """Validated pending (undecided) kubelet serving CSR object for `node`
+    among `items` (`spec.signerName` kubelet-serving, `spec.username`
+    `system:node:<node>`) once it exists. Its decoded request must name exactly
+    `CN=system:node:<node>` and the SANs `<node>` (DNS) and `node_ip` (IP), and
+    its metadata must carry `name`, `uid`, and `resourceVersion`; anything else
+    is a `FatalCheck`: the harness never approves it."""
+    expect(node_ip, "agent IP unknown")
+    user = f"system:node:{node}"
+    want_ip = _canonical_ip_str(ipaddress.ip_address(node_ip))
+    for c in items:
+        spec = c.get("spec") or {}
+        if spec.get("signerName") != SIGNER_KUBELET_SERVING or spec.get("username") != user:
+            continue
+        status = c.get("status") or {}
+        if status.get("conditions") or status.get("certificate"):
+            continue
+        meta = c.get("metadata") or {}
+        name = meta.get("name") or ""
+        uid = meta.get("uid") or ""
+        rv = meta.get("resourceVersion") or ""
+        if not (_CSR_NAME_RE.fullmatch(name) and uid and rv):
+            raise FatalCheck(f"refusing to approve CSR with incomplete metadata: name={name!r} uid={uid!r} rv={rv!r}")
+        try:
+            cns, dns, ips = csr_identity(base64.b64decode(spec.get("request") or "", validate=True))
+        except (HarnessError, ValueError, IndexError) as e:
+            raise FatalCheck(f"refusing to approve {name}: undecodable request: {e}") from e
+        if cns != [user] or dns != [node] or ips != [want_ip]:
+            raise FatalCheck(f"refusing to approve {name}: CN {cns}, DNS {dns}, IP {ips}; want CN [{user}], DNS [{node}], IP [{want_ip}]")
+        return c
+    return None
+
+
+def serving_approve_args(name: str) -> list[str]:
+    """kubectl args PUTting the UID+RV-bound `/approval` update for CSR `name`."""
+    expect(_CSR_NAME_RE.fullmatch(name), f"invalid CSR name {name!r}")
+    return ["replace", "--raw", f"/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}/approval", "-f", "-"]
+
+
+def serving_approve_payload(csr: dict) -> dict:
+    """`/approval` PUT payload preserving the inspected CSR's `uid` and
+    `resourceVersion` so a deleted-and-recreated CSR of the same name fails with
+    409 Conflict instead of inheriting approval."""
+    out = json.loads(json.dumps(csr))
+    meta = out.get("metadata") or {}
+    expect(meta.get("name") and meta.get("uid") and meta.get("resourceVersion"), "CSR approval requires name, uid, and resourceVersion")
+    out.setdefault("apiVersion", "certificates.k8s.io/v1")
+    out.setdefault("kind", "CertificateSigningRequest")
+    st = out.setdefault("status", {})
+    conds = list(st.get("conditions") or [])
+    conds.append(
+        {
+            "type": "Approved",
+            "status": "True",
+            "reason": "TwoNodeClusterHarness",
+            "message": "approved after verifying subject CN and SANs",
+        }
+    )
+    st["conditions"] = conds
+    return out
+
+
+def check_resource_metrics(text: str, ns: str, pod: str) -> str:
+    """`/metrics/resource` must carry CPU and memory samples of `ns/pod`'s
+    containers (memory > 0): usage is read under the agent's cgroup parent."""
+    want = ("container_cpu_usage_seconds_total", "container_memory_working_set_bytes")
+    got: dict[str, float] = {}
+    for line in text.splitlines():
+        name, brace, rest = line.partition("{")
+        if not brace or name not in want:
+            continue
+        labels, _, sample = rest.partition("}")
+        if f'namespace="{ns}"' not in labels or f'pod="{pod}"' not in labels:
+            continue
+        try:
+            got[name] = float(sample.split()[0])
+        except (IndexError, ValueError):
+            continue
+    missing = [m for m in want if m not in got]
+    expect(not missing, f"no {', '.join(missing)} sample for {ns}/{pod}")
+    expect(got["container_memory_working_set_bytes"] > 0, f"zero working set for {ns}/{pod}")
+    return f"{pod}: cpu {got['container_cpu_usage_seconds_total']}s, memory {int(got['container_memory_working_set_bytes'])} B"
+
+
 def check_discovery(api_versions: str) -> str:
     vs = set(api_versions.split())
     for want in ("v1", "apps/v1", "certificates.k8s.io/v1", "coordination.k8s.io/v1"):
@@ -1871,6 +2133,12 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--api-port", type=int, default=DEFAULT_API_PORT)
         sp.add_argument("--metrics-port", type=int, default=DEFAULT_METRICS_PORT)
         sp.add_argument("--kubelet-port", type=int, default=DEFAULT_KUBELET_PORT, help="node A kubelet API port")
+        sp.add_argument(
+            "--agent-kubelet-port",
+            type=int,
+            default=DEFAULT_AGENT_KUBELET_PORT,
+            help=f"node B `rustkube agent --kubelet-port` (default {DEFAULT_AGENT_KUBELET_PORT})",
+        )
         sp.add_argument("--cluster-cidr", default=DEFAULT_CLUSTER_CIDR)
         sp.add_argument("--server-pod-cidr", default=DEFAULT_SERVER_POD_CIDR)
         sp.add_argument("--agent-pod-cidr", default=DEFAULT_AGENT_POD_CIDR)
@@ -1915,6 +2183,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         api_port=a.api_port,
         metrics_port=a.metrics_port,
         kubelet_port=a.kubelet_port,
+        agent_kubelet_port=a.agent_kubelet_port,
         cluster_cidr=a.cluster_cidr,
         server_pod_cidr=a.server_pod_cidr,
         agent_pod_cidr=a.agent_pod_cidr,

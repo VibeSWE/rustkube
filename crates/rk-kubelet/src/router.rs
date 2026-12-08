@@ -49,7 +49,7 @@ use tokio::sync::{mpsc, watch};
 use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
     ContainerConfig, ContainerInfo, ExecResult, LeakedRootfsInventory, PodRuntime, RuntimeEvent,
-    SandboxConfig, SandboxInfo, TeardownHold,
+    SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold,
 };
 
 /// Which backend owns a pod / container.
@@ -896,6 +896,24 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
+    fn unstage_all_staging_mounts(&self) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            // Pure filesystem cleanup across every backend — never invokes
+            // `on_pod_owner_or_all` / runtime inventory probes, so a wedged
+            // backend cannot stall offline shutdown.
+            let mut first_err = None;
+            if let Err(e) = Box::pin(self.default.unstage_all_staging_mounts()).await {
+                first_err.get_or_insert(e);
+            }
+            for (_, alt) in &self.alternates {
+                if let Err(e) = Box::pin(alt.unstage_all_staging_mounts()).await {
+                    first_err.get_or_insert(e);
+                }
+            }
+            first_err.map_or(Ok(()), Err)
+        }
+    }
+
     fn stop_sandbox_held(
         &self,
         pod_uid: &str,
@@ -1382,15 +1400,18 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
-    fn sandbox_host_network(&self, pod_uid: &str) -> impl Future<Output = Result<bool>> + Send {
+    fn sandbox_network_mode(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<SandboxNetworkMode>> + Send {
         async move {
             // Offline-safe like `kill_pod_offline`: only the recorded owner,
             // else the default runtime's on-host state; never a probe.
             match self.pod_backend(pod_uid) {
                 Some(Backend::Alternate(i)) => {
-                    Box::pin(self.alt(i)?.sandbox_host_network(pod_uid)).await
+                    Box::pin(self.alt(i)?.sandbox_network_mode(pod_uid)).await
                 }
-                _ => Box::pin(self.default.sandbox_host_network(pod_uid)).await,
+                _ => Box::pin(self.default.sandbox_network_mode(pod_uid)).await,
             }
         }
     }

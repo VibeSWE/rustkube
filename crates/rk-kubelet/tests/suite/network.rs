@@ -1,6 +1,7 @@
 //! `hostNetwork` (CNI skipped) vs CNI pods, and cleanup on sandbox /
 //! network / volume setup failures with back-off retries.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
@@ -330,4 +331,89 @@ async fn offline_shutdown_teardown_skips_cni_del_for_host_network_pods() {
     let (hn, cni, dels) = shutdown_teardown_dels(true).await;
     assert!(!dels.contains(&hn), "no CNI DEL for hostNetwork: {dels:?}");
     assert!(dels.contains(&cni), "regular pod still DELs: {dels:?}");
+}
+
+/// Defensive fail-safe (post-merge P0 on `cbc51413`): when an orphan sweep
+/// retries a pod whose sandbox and network-mode marker are already gone (for
+/// example a legacy checkpoint without an `H` record, or a volume-only
+/// leftover), the missing marker is read as `SandboxNetworkMode::Unknown` and
+/// skips CNI `DEL` instead of falling through to the default CNI plugin.
+#[tokio::test(start_paused = true)]
+async fn orphan_with_unknown_network_mode_skips_cni_del_and_records_skip() {
+    use rk_kubelet::allocation::ALLOCATED_FILE;
+    use rk_kubelet::checkpoint::CheckpointDir;
+
+    let cp = Arc::new(CheckpointDir::in_memory());
+    // Legacy v1 allocation checkpoint without any `H` line and with no sandbox
+    // present in the runtime.
+    let legacy = b"v1\nP\tlegacy-uid\t500\t104857600\nC\tlegacy-uid\tc1\t500m\t-\t100Mi\t-\n";
+    cp.store(ALLOCATED_FILE, legacy).expect("store legacy ckpt");
+
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&cp));
+    let h = Harness::start_with(cfg).await;
+    wait_until(
+        "legacy checkpoint released",
+        Duration::from_secs(30),
+        || h.kubelet.allocation().admitted_total() == (0, 0) && !h.kubelet.orphans_pending(),
+    )
+    .await;
+    let dels = h.net.teardowns();
+    assert!(
+        !dels.iter().any(|u| u == "legacy-uid"),
+        "unknown network mode must NEVER invoke CNI DEL: {dels:?}"
+    );
+    assert!(
+        h.kubelet.stats().unknown_network_mode_skips >= 1,
+        "unknown network mode skip must be recorded in KubeletStats"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Astra R1 P1 BLOCKER (R2): a missing or corrupt `host_network_pods_state`
+/// sidecar MUST NEVER fail kubelet startup; the pod's allocation is still
+/// recovered and cleaned up, its network mode degrades to `Unknown`, and no
+/// CNI `DEL` is invoked.
+#[tokio::test(start_paused = true)]
+async fn corrupt_or_missing_host_network_sidecar_starts_cleanly_and_skips_cni_del() {
+    use rk_kubelet::allocation::{ALLOCATED_FILE, HOST_NETWORK_FILE};
+    use rk_kubelet::checkpoint::CheckpointDir;
+
+    for (label, sidecar) in [
+        ("missing", None),
+        ("corrupt", Some(b"not-v1\tcorrupt-garbage\n".as_slice())),
+    ] {
+        let cp = Arc::new(CheckpointDir::in_memory());
+        let alloc =
+            b"v1\nP\torphan-sidecar\t500\t104857600\nC\torphan-sidecar\tc1\t500m\t-\t100Mi\t-\n";
+        cp.store(ALLOCATED_FILE, alloc).expect("store alloc ckpt");
+        if let Some(raw) = sidecar {
+            cp.store(HOST_NETWORK_FILE, raw)
+                .expect("store corrupt sidecar");
+        }
+
+        let mut cfg = config();
+        cfg.checkpoints = Some(Arc::clone(&cp));
+        let h = Harness::start_with(cfg).await;
+        assert!(
+            !h.kubelet.allocation().is_host_network("orphan-sidecar"),
+            "{label}: missing/corrupt sidecar must not claim hostNetwork"
+        );
+        wait_until(
+            "orphan allocation released despite missing/corrupt sidecar",
+            Duration::from_secs(30),
+            || h.kubelet.allocation().admitted_total() == (0, 0) && !h.kubelet.orphans_pending(),
+        )
+        .await;
+        let dels = h.net.teardowns();
+        assert!(
+            !dels.iter().any(|u| u == "orphan-sidecar"),
+            "{label}: unknown mode must NEVER invoke CNI DEL: {dels:?}"
+        );
+        assert!(
+            h.kubelet.stats().unknown_network_mode_skips >= 1,
+            "{label}: unknown network mode skip must be recorded"
+        );
+        h.kubelet.shutdown().await;
+    }
 }

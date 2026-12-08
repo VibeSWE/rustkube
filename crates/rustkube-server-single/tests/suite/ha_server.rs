@@ -1595,3 +1595,240 @@ async fn ha_kms_rotation_reseals_canary_via_shipped_reseal_flag() {
     );
     assert!(err.contains("ACTIVE WRITE"), "{err}");
 }
+
+/// LEAK-1 R4: in a 3-voter HA cluster where voter 1 runs with `--event-ttl=0`
+/// and voters 2 & 3 run with `--event-ttl=2s`, an Event created through voter 1
+/// (`--event-ttl=0`) has no lease and MUST survive leadership failover to a
+/// `--event-ttl=2s` voter, while a positive-control Event created on the
+/// `--event-ttl=2s` voter expires (404).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn ha_zero_ttl_event_survives_failover_to_positive_ttl_voter() {
+    use rustkube_server_single::{HaClusterConfig, StorageMode, WalSync, WalTuning};
+
+    let root = TempDir::new().unwrap();
+    let pki_dir = root.path().join("pki");
+    let out = Command::new(BIN)
+        .args(["ha-pki", "--out"])
+        .arg(&pki_dir)
+        .args(["--voters", "1,2,3"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ha-pki failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut raft_addrs = BTreeMap::new();
+    for id in [1u64, 2, 3] {
+        raft_addrs.insert(id, free_addr());
+    }
+
+    let make_cfg = |id: u64, event_ttl: Duration| {
+        let mut cfg = ServerConfig::for_tests(root.path().join(format!("node-{id}")));
+        cfg.node_name = format!("cp-{id}");
+        cfg.bind_addr = free_addr();
+        cfg.metrics_bind_addr = None;
+        cfg.disable_agent = true;
+        cfg.storage = StorageMode::Durable;
+        cfg.pki_dir = Some(pki_dir.clone());
+        cfg.event_ttl = event_ttl;
+        cfg.wal = WalTuning {
+            segment_bytes: 4 << 20,
+            slots: 4,
+            sync: WalSync::Fdatasync,
+            allow_volatile: true,
+        };
+        cfg.ha = Some(HaClusterConfig {
+            node_id: id,
+            initial_cluster: raft_addrs.clone(),
+            tick: Duration::from_millis(50),
+            lease_duration: Duration::from_secs(2),
+            renew_deadline: Duration::from_millis(1500),
+            retry_period: Duration::from_millis(400),
+            ..HaClusterConfig::default()
+        });
+        cfg
+    };
+
+    // 1. Start all 3 voters: voter 1 with --event-ttl=0, voters 2 & 3 with --event-ttl=2s.
+    let (r1, r2, r3) = tokio::join!(
+        Box::pin(ControlPlaneServer::start(make_cfg(1, Duration::ZERO))),
+        Box::pin(ControlPlaneServer::start(make_cfg(
+            2,
+            Duration::from_secs(2)
+        ))),
+        Box::pin(ControlPlaneServer::start(make_cfg(
+            3,
+            Duration::from_secs(2)
+        ))),
+    );
+    let h1 = r1.unwrap();
+    let h2 = r2.unwrap();
+    let h3 = r3.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let l1 = h1.ha_store().unwrap().leader_hint();
+        let l2 = h2.ha_store().unwrap().leader_hint();
+        let l3 = h3.ha_store().unwrap().leader_hint();
+        if (1..=3).contains(&l1)
+            && l1 == l2
+            && l2 == l3
+            && h1.is_ready()
+            && h2.is_ready()
+            && h3.is_ready()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "3-voter HA cluster did not become ready (leaders={l1},{l2},{l3})"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 2. Ensure voter 1 (--event-ttl=0) leads, then POST an Event through it.
+    let xfer1_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cur = match h1.ha_store().unwrap().leader_hint() {
+            1 => break,
+            2 => &h2,
+            3 => &h3,
+            _ => {
+                assert!(
+                    Instant::now() < xfer1_deadline,
+                    "no leader while transferring to voter 1"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        match cur.ha_store().unwrap().transfer_leadership(1).await {
+            Ok(1) => break,
+            Ok(_) | Err(_) if Instant::now() < xfer1_deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => panic!("leadership transfer to voter 1 failed: {other:?}"),
+        }
+    }
+
+    let kc = AdminKubeconfig::parse_yaml(&std::fs::read_to_string(h1.kubeconfig_path()).unwrap())
+        .unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let ev_json = |name: &str| {
+        json!({
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": { "name": name, "namespace": "default" },
+            "involvedObject": {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "name": "demo-pod",
+                "namespace": "default"
+            },
+            "reason": "Scheduled",
+            "message": "LEAK-1 HA zero-TTL failover test",
+            "type": "Normal"
+        })
+        .to_string()
+    };
+
+    let zero_ev = "ev-ha-zero-ttl";
+    let body_zero = ev_json(zero_ev);
+    let (code, _, resp) = https_call(
+        h1.local_addr(),
+        "POST",
+        "/api/v1/namespaces/default/events",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(body_zero.as_bytes()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "POST zero-TTL event on voter 1 failed: {resp}");
+
+    // 3. Transfer leadership to voter 2 (--event-ttl=2s) and POST a positive-control Event.
+    let xfer_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cur = match h2.ha_store().unwrap().leader_hint() {
+            2 => break,
+            1 => &h1,
+            3 => &h3,
+            _ => {
+                assert!(
+                    Instant::now() < xfer_deadline,
+                    "no leader while transferring to voter 2"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        match cur.ha_store().unwrap().transfer_leadership(2).await {
+            Ok(2) => break,
+            Ok(_) | Err(_) if Instant::now() < xfer_deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => panic!("leadership transfer to voter 2 failed: {other:?}"),
+        }
+    }
+
+    let leased_ev = "ev-ha-two-sec";
+    let body_leased = ev_json(leased_ev);
+    let (code, _, resp) = https_call(
+        h2.local_addr(),
+        "POST",
+        "/api/v1/namespaces/default/events",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(body_leased.as_bytes()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "POST 2s-leased event on voter 2 failed: {resp}");
+
+    // 4. Wait past 2s: the 2s-leased Event expires (404), while the --event-ttl=0
+    //    Event MUST still return 200 under the --event-ttl=2s leader.
+    tokio::time::sleep(Duration::from_millis(3_300)).await;
+
+    let (code_zero, _, body_z) = https_call(
+        h2.local_addr(),
+        "GET",
+        &format!("/api/v1/namespaces/default/events/{zero_ev}"),
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code_zero, 200,
+        "zero-TTL Event must survive failover to --event-ttl=2s voter: {body_z}"
+    );
+
+    let (code_leased, _, body_l) = https_call(
+        h2.local_addr(),
+        "GET",
+        &format!("/api/v1/namespaces/default/events/{leased_ev}"),
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code_leased, 404,
+        "positive-control 2s-leased Event must expire on --event-ttl=2s leader: {body_l}"
+    );
+
+    let (s1, s2, s3) = tokio::join!(h1.shutdown(), h2.shutdown(), h3.shutdown());
+    s1.unwrap();
+    s2.unwrap();
+    s3.unwrap();
+}

@@ -541,8 +541,13 @@ impl CertFlags {
 pub struct ParsedCertificate {
     /// Positive serial number bytes.
     pub serial: Vec<u8>,
-    /// Subject Common Name (`CN`), if present.
+    /// Subject Common Name (`CN`), if present (the LAST one when the
+    /// Subject carries several: see [`Self::subject_cn_count`]).
     pub subject_cn: Option<String>,
+    /// How many Common Name (`CN`) attributes the Subject carries; an
+    /// identity check must reject a certificate with more than one, whose
+    /// "the" CN is ambiguous.
+    pub subject_cn_count: usize,
     /// All Subject Organization (`O`) values in certificate order.
     pub subject_orgs: Vec<String>,
     /// Subject Kubernetes User `UID` (`1.3.6.1.4.1.57683.2`), if present.
@@ -664,8 +669,8 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
     let (subject_body, subject_raw) = tbs.expect_tag_with_raw(TAG_SEQUENCE)?;
     let (spki_body, spki_raw) = tbs.expect_tag_with_raw(TAG_SEQUENCE)?;
 
-    let (issuer_cn, issuer_orgs, _issuer_uid) = parse_name(issuer_body)?;
-    let (subject_cn, subject_orgs, subject_uid) = parse_name(subject_body)?;
+    let (issuer_cn, _issuer_cn_count, issuer_orgs, _issuer_uid) = parse_name(issuer_body)?;
+    let (subject_cn, subject_cn_count, subject_orgs, subject_uid) = parse_name(subject_body)?;
     let subject_der = subject_raw.to_vec();
     let (not_before_unix, not_after_unix) = parse_validity(validity_body)?;
     let subject_public_key = parse_spki_key_bytes(spki_body)?;
@@ -704,6 +709,7 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
     Ok(ParsedCertificate {
         serial,
         subject_cn,
+        subject_cn_count,
         subject_orgs,
         subject_uid,
         subject_der,
@@ -721,9 +727,13 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
     })
 }
 
-fn parse_name(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>, Option<String>)> {
+/// `(CN (the last one), number of CNs, O values, Kubernetes User UID)`.
+type ParsedName = (Option<String>, usize, Vec<String>, Option<String>);
+
+fn parse_name(body: &[u8]) -> AuthResult<ParsedName> {
     let mut r = DerReader::new(body);
     let mut cn: Option<String> = None;
+    let mut cn_count = 0usize;
     let mut orgs: Vec<String> = Vec::new();
     let mut uid: Option<String> = None;
 
@@ -741,6 +751,7 @@ fn parse_name(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>, Option<St
                 let text = decode_directory_string(val_tag, val_bytes)?;
                 if oid == OID_COMMON_NAME {
                     cn = Some(text);
+                    cn_count += 1;
                 } else if oid == OID_ORGANIZATION {
                     orgs.push(text);
                 } else {
@@ -759,7 +770,7 @@ fn parse_name(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>, Option<St
             }
         }
     }
-    Ok((cn, orgs, uid))
+    Ok((cn, cn_count, orgs, uid))
 }
 
 fn decode_directory_string(tag: u8, bytes: &[u8]) -> AuthResult<String> {

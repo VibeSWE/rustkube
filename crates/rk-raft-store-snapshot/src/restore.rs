@@ -64,8 +64,8 @@ use std::path::{Path, PathBuf};
 use ring::digest;
 use rk_raft_store::CheckpointMeta;
 use rk_raft_store::checkpoint::{
-    CHECKPOINT_MAGIC, CHECKPOINT_VERSION, checkpoint_entry_valid, checkpoint_file_name,
-    checkpoint_revisions_valid, parse_checkpoint_file_name,
+    CHECKPOINT_FLAG_TTLS, CHECKPOINT_MAGIC, CHECKPOINT_VERSION, checkpoint_entry_valid,
+    checkpoint_file_name, checkpoint_revisions_valid, parse_checkpoint_file_name,
 };
 use rk_store_api::{KvEntry, Revision};
 use rk_wal::crc32c_append;
@@ -189,6 +189,8 @@ pub struct LoadedSnapshot {
     pub sha256: [u8; 32],
     /// Every record, ascending keys.
     pub entries: Vec<KvEntry>,
+    /// Positive `(entry_index, ttl_secs)` leases preserved in the archive.
+    pub ttls: Vec<(u64, u32)>,
 }
 
 #[cold]
@@ -196,14 +198,15 @@ pub struct LoadedSnapshot {
 fn ttl_unsupported() -> crate::Error {
     err(
         ErrorKind::Unsupported,
-        "snapshot record carries a lease TTL, which this rk-raft-store cannot persist",
+        "snapshot record carries a zero lease TTL, which rk-raft-store cannot persist",
     )
 }
 
-/// Reads and fully verifies `path` into memory, returning every entry (small archives,
-/// tools and tests; [`restore`] streams instead). A record carrying a TTL is
-/// [`ErrorKind::Unsupported`] — reported only once the whole archive verified, so a
-/// damaged archive is always [`ErrorKind::Corrupt`].
+/// Reads and fully verifies `path` into memory, returning every entry and its
+/// positive TTL table (small archives, tools and tests; [`restore`] streams
+/// instead). A record carrying a zero TTL (`Some(0)`) is
+/// [`ErrorKind::Unsupported`] — reported only once the whole archive verified,
+/// so a damaged archive is always [`ErrorKind::Corrupt`].
 pub fn load_verified(path: &Path) -> Result<LoadedSnapshot> {
     let f = fs::File::open(path).map_err(|e| io_err("open snapshot", path, e))?;
     let mut inp = BufReader::with_capacity(256 * 1024, f);
@@ -212,23 +215,31 @@ pub fn load_verified(path: &Path) -> Result<LoadedSnapshot> {
         .unwrap_or(0)
         .min(1 << 20);
     let mut entries = Vec::with_capacity(cap);
-    let mut saw_ttl = false;
+    let mut ttls = Vec::new();
+    let mut saw_zero_ttl = false;
+    let mut idx = 0u64;
     while let Some(rec) = r.next_record()? {
-        saw_ttl |= rec.ttl_secs.is_some();
-        if !saw_ttl {
+        match rec.ttl_secs {
+            Some(0) => saw_zero_ttl = true,
+            Some(t) => ttls.push((idx, t)),
+            None => {}
+        }
+        if !saw_zero_ttl {
             entries.push(rec.entry);
         }
+        idx = idx.saturating_add(1);
     }
     let sha256 = r
         .sha256()
         .ok_or_else(|| err(ErrorKind::Corrupt, "archive not fully verified"))?;
-    if saw_ttl {
+    if saw_zero_ttl {
         return Err(ttl_unsupported());
     }
     Ok(LoadedSnapshot {
         header: r.header().clone(),
         sha256,
         entries,
+        ttls,
     })
 }
 
@@ -601,10 +612,11 @@ impl<W: Write> CkptOut<W> {
         self.put(b)
     }
 
-    fn header(&mut self, meta: &CheckpointMeta, count: u64) -> Result<()> {
+    fn header(&mut self, meta: &CheckpointMeta, count: u64, has_ttls: bool) -> Result<()> {
+        let flags = if has_ttls { CHECKPOINT_FLAG_TTLS } else { 0 };
         self.put(&CHECKPOINT_MAGIC)?;
         self.put(&CHECKPOINT_VERSION.to_le_bytes())?;
-        self.put(&0u16.to_le_bytes())?;
+        self.put(&flags.to_le_bytes())?;
         for v in [
             meta.term,
             meta.applied_index,
@@ -622,6 +634,16 @@ impl<W: Write> CkptOut<W> {
         self.put_bytes(&e.value)?;
         for v in [e.create_rev.get(), e.mod_rev.get(), e.version] {
             self.put(&v.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn ttls(&mut self, ttls: &[(u64, u32)]) -> Result<()> {
+        let n = u64::try_from(ttls.len()).unwrap_or(u64::MAX);
+        self.put(&n.to_le_bytes())?;
+        for &(idx, ttl_secs) in ttls {
+            self.put(&idx.to_le_bytes())?;
+            self.put(&ttl_secs.to_le_bytes())?;
         }
         Ok(())
     }
@@ -656,6 +678,14 @@ fn sha_bytes(ctx: digest::Context) -> [u8; 32] {
     out
 }
 
+/// Pre-verified archive metadata used to stream the restored checkpoint with
+/// the exact header flags (`CHECKPOINT_FLAG_TTLS` iff `ttl_count > 0`) and
+/// detect any TOCTOU archive modification between verification and streaming.
+struct VerifiedArchive {
+    sha256: [u8; 32],
+    ttl_count: u64,
+}
+
 /// Streams and fully verifies `snapshot` into the new, empty checkpoint file `file`
 /// (`ckpt_path` names it in errors; never holding the keyspace in memory).
 fn stream_checkpoint(
@@ -663,7 +693,7 @@ fn stream_checkpoint(
     file: fs::File,
     ckpt_path: &Path,
     opts: &RestoreOptions,
-    expect_sha: Option<&[u8; 32]>,
+    verified: &VerifiedArchive,
 ) -> Result<Streamed> {
     let f = fs::File::open(snapshot).map_err(|e| io_err("open snapshot", snapshot, e))?;
     let mut inp = BufReader::with_capacity(256 * 1024, f);
@@ -676,6 +706,7 @@ fn stream_checkpoint(
         current_rev: header.head_rev,
         compacted_rev: header.compacted_rev,
     };
+    let has_ttls = verified.ttl_count > 0;
     let mut w = CkptOut {
         out: BufWriter::with_capacity(256 * 1024, file),
         crc: 0,
@@ -684,26 +715,42 @@ fn stream_checkpoint(
         max: opts.max_checkpoint_bytes,
     };
     // `key_count` is exact: the reader refuses any other number of records.
-    w.header(&meta, header.key_count)?;
-    let mut saw_ttl = false;
+    w.header(&meta, header.key_count, has_ttls)?;
+    let mut ttls: Vec<(u64, u32)> = Vec::with_capacity(
+        usize::try_from(verified.ttl_count)
+            .unwrap_or(0)
+            .min(1 << 20),
+    );
+    let mut saw_zero_ttl = false;
+    let mut idx = 0u64;
     while let Some(rec) = r.next_record()? {
-        saw_ttl |= rec.ttl_secs.is_some();
-        if !saw_ttl {
+        match rec.ttl_secs {
+            Some(0) => saw_zero_ttl = true,
+            Some(t) => ttls.push((idx, t)),
+            None => {}
+        }
+        if !saw_zero_ttl {
             w.entry(&rec.entry)?;
         }
+        idx = idx.saturating_add(1);
     }
     let sha256 = r
         .sha256()
         .ok_or_else(|| err(ErrorKind::Corrupt, "archive not fully verified"))?;
     // Integrity first: only a fully verified archive is reported as unsupported.
-    if saw_ttl {
+    if saw_zero_ttl {
         return Err(ttl_unsupported());
     }
-    if expect_sha.is_some_and(|s| *s != sha256) {
+    if sha256 != verified.sha256
+        || u64::try_from(ttls.len()).unwrap_or(u64::MAX) != verified.ttl_count
+    {
         return Err(err(
             ErrorKind::Corrupt,
             "the archive changed between its verification and the restore (SHA-256 differs)",
         ));
+    }
+    if has_ttls {
+        w.ttls(&ttls)?;
     }
     let (out, checkpoint_bytes, checkpoint_sha256) = w.finish()?;
     let file = out
@@ -740,6 +787,12 @@ impl<R: Read> CrcIn<R> {
         self.crc = crc32c_append(self.crc, buf);
         self.sha.update(buf);
         Ok(())
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        let mut b = [0u8; 4];
+        self.exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
     }
 
     fn u64(&mut self) -> Result<u64> {
@@ -829,16 +882,15 @@ fn verify_checkpoint_file(
     };
     let mut head = [0u8; 8];
     r.exact(&mut head)?;
-    let mut expect_head = [0u8; 8];
-    for (dst, src) in expect_head.iter_mut().zip(
-        CHECKPOINT_MAGIC
-            .iter()
-            .chain(&CHECKPOINT_VERSION.to_le_bytes())
-            .chain(&0u16.to_le_bytes()),
-    ) {
-        *dst = *src;
-    }
-    if head != expect_head {
+    let [m0, m1, m2, m3, v0, v1, f0, f1] = head;
+    let version = u16::from_le_bytes([v0, v1]);
+    let flags = u16::from_le_bytes([f0, f1]);
+    let has_ttls = match (version, flags) {
+        (CHECKPOINT_VERSION, 0) => false,
+        (CHECKPOINT_VERSION, CHECKPOINT_FLAG_TTLS) => true,
+        _ => return Err(self_check("magic, version or flags")),
+    };
+    if [m0, m1, m2, m3] != CHECKPOINT_MAGIC {
         return Err(self_check("magic, version or flags"));
     }
     let got = (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
@@ -874,6 +926,24 @@ fn verify_checkpoint_file(
             return Err(self_check("keys not strictly ascending"));
         }
         core::mem::swap(&mut prev, &mut key);
+    }
+    if has_ttls {
+        let ttl_count = r.u64()?;
+        if ttl_count == 0 || ttl_count > count {
+            return Err(self_check("checkpoint ttl count"));
+        }
+        let mut prev_idx: Option<u64> = None;
+        for _ in 0..ttl_count {
+            let idx = r.u64()?;
+            let ttl_secs = r.u32()?;
+            if idx >= count || ttl_secs == 0 {
+                return Err(self_check("checkpoint ttl entry"));
+            }
+            if prev_idx.is_some_and(|p| p >= idx) {
+                return Err(self_check("checkpoint ttl indices not strictly ascending"));
+            }
+            prev_idx = Some(idx);
+        }
     }
     if r.left != 0 {
         return Err(self_check("trailing bytes"));
@@ -1312,7 +1382,7 @@ fn restore_inner(
     voters: &[Voter],
     targets: &[RestoreTarget],
     opts: &RestoreOptions,
-    expect_sha: Option<&[u8; 32]>,
+    verified: Option<&VerifiedArchive>,
     root: Option<BorrowedFd<'_>>,
 ) -> Result<RestoreReport> {
     check_explicit_cluster_id(opts)?;
@@ -1324,7 +1394,7 @@ fn restore_inner(
         voters,
         targets,
         opts,
-        expect_sha,
+        verified,
         &held,
         &mut staged,
     ) {
@@ -1358,16 +1428,23 @@ fn stage_all(
     voters: &[Voter],
     targets: &[RestoreTarget],
     opts: &RestoreOptions,
-    expect_sha: Option<&[u8; 32]>,
+    verified: Option<&VerifiedArchive>,
     held: &Held,
     staged: &mut Vec<Staged>,
 ) -> Result<(Streamed, String)> {
     let Some((first, rest)) = targets.split_first() else {
         return Err(err(ErrorKind::InvalidArgument, "no restore target"));
     };
-    // 0. Header-only refusals (size lower bound, reused source cluster ID) before
-    //    anything is created.
-    precheck_header(&read_header(snapshot)?, opts)?;
+    // 0. Verify archive integrity, TTL count, size bound and source-cluster
+    //    refusal before any staging directory is created.
+    let local_verified;
+    let verified = match verified {
+        Some(v) => v,
+        None => {
+            local_verified = verify_for_restore(snapshot, opts)?;
+            &local_verified
+        }
+    };
     // 1. One private staged checkpoint, streamed straight from the archive.
     let ck_name = checkpoint_file_name(RESTORE_INDEX, false);
     let (sfd, first_ck) = new_staging(held, 0, first, staged)?;
@@ -1379,7 +1456,7 @@ fn stage_all(
     );
     let first_ckpt = ckpt_path_in(&first_staging);
     let file = create_file_at(first_ck.as_fd(), &ck_name, &first_ckpt)?;
-    let streamed = stream_checkpoint(snapshot, file, &first_ckpt, opts, expect_sha)?;
+    let streamed = stream_checkpoint(snapshot, file, &first_ckpt, opts, verified)?;
     let count = streamed.header.key_count;
     let max = opts.max_checkpoint_bytes;
     let reopen = |dir: BorrowedFd<'_>, display: &Path| {
@@ -1521,40 +1598,48 @@ fn swap_all(
     })
 }
 
-/// The verified header of `snapshot` (envelope + header CRC only).
-fn read_header(snapshot: &Path) -> Result<SnapshotHeader> {
-    let f = fs::File::open(snapshot).map_err(|e| io_err("open snapshot", snapshot, e))?;
-    let mut inp = BufReader::with_capacity(64 * 1024, f);
-    Ok(SnapshotReader::open(&mut inp)?.header().clone())
-}
-
-/// Streams and fully verifies `snapshot` without writing anything: the SHA-256, after
-/// the TTL, size and source-cluster refusals.
-fn verify_for_restore(snapshot: &Path, opts: &RestoreOptions) -> Result<[u8; 32]> {
+/// Streams and fully verifies `snapshot` without writing anything: the SHA-256
+/// and positive TTL record count, after the zero-TTL, size and source-cluster
+/// refusals.
+fn verify_for_restore(snapshot: &Path, opts: &RestoreOptions) -> Result<VerifiedArchive> {
     let f = fs::File::open(snapshot).map_err(|e| io_err("open snapshot", snapshot, e))?;
     let mut inp = BufReader::with_capacity(256 * 1024, f);
     let mut r = SnapshotReader::open(&mut inp)?;
     let header = r.header().clone();
     precheck_header(&header, opts)?;
-    let mut saw_ttl = false;
+    let mut saw_zero_ttl = false;
+    let mut ttl_count = 0u64;
     let mut key_bytes = 0u64;
     while let Some(rec) = r.next_record()? {
-        saw_ttl |= rec.ttl_secs.is_some();
+        match rec.ttl_secs {
+            Some(0) => saw_zero_ttl = true,
+            Some(_) => ttl_count = ttl_count.saturating_add(1),
+            None => {}
+        }
         key_bytes = key_bytes.saturating_add(u64::try_from(rec.entry.key.len()).unwrap_or(0));
     }
-    let sha = r
+    let sha256 = r
         .sha256()
         .ok_or_else(|| err(ErrorKind::Corrupt, "archive not fully verified"))?;
-    if saw_ttl {
+    if saw_zero_ttl {
         return Err(ttl_unsupported());
     }
-    if checkpoint_lower_bound(&header).saturating_add(key_bytes) > opts.max_checkpoint_bytes {
+    let ttl_bytes = if ttl_count > 0 {
+        8u64.saturating_add(ttl_count.saturating_mul(12))
+    } else {
+        0
+    };
+    if checkpoint_lower_bound(&header)
+        .saturating_add(key_bytes)
+        .saturating_add(ttl_bytes)
+        > opts.max_checkpoint_bytes
+    {
         return Err(too_large(
             "the restored checkpoint",
             opts.max_checkpoint_bytes,
         ));
     }
-    Ok(sha)
+    Ok(VerifiedArchive { sha256, ttl_count })
 }
 
 /// Restores every voter into `<root>/<voter name>` — the whole cluster on one host

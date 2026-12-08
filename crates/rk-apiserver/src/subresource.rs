@@ -346,19 +346,21 @@ pub const EVICTION_BY_EVICTION_API: &str = "EvictionByEvictionAPI";
 
 /// Upstream `addConditionAndDeletePod`'s `conditionAppender`
 /// (`podutil.UpdatePodCondition`): sets `DisruptionTarget=True` with reason
-/// [`EVICTION_BY_EVICTION_API`] and message `Eviction API: evicting`,
-/// `observedGeneration` = the pod's `generation`. `lastTransitionTime` is
-/// `now` for a new condition or a status change, else kept. `false` when the
-/// pod already carries the identical condition (nothing to write).
+/// [`EVICTION_BY_EVICTION_API`] and message `Eviction API: evicting`.
+/// `lastTransitionTime` is `now` for a new condition or a status change, else
+/// kept. The appender sets no `observedGeneration`, so the pods/status
+/// strategy (`preserveOldObservedGeneration`, v1.37.3
+/// `pkg/registry/core/pod/strategy.go`) keeps the replaced condition's value
+/// (`0` for a new one): a graceful delete bumping `metadata.generation` never
+/// makes a re-eviction rewrite the condition. `false` when the pod already
+/// carries the identical condition (nothing to write).
 ///
 /// A Job's `podFailurePolicy` matches this condition (`onPodConditions`), so
 /// an evicted pod's failure can be `Ignore`d instead of counted against
 /// `backoffLimit`.
 pub fn add_eviction_disruption_target(pod: &mut Pod, now: rk_api_meta::Time) -> bool {
-    let generation = pod.metadata.generation;
     let mut cond = PodCondition {
         type_: "DisruptionTarget".to_owned(),
-        observed_generation: generation,
         status: "True".to_owned(),
         last_transition_time: now,
         reason: EVICTION_BY_EVICTION_API.to_owned(),
@@ -373,6 +375,7 @@ pub fn add_eviction_disruption_target(pod: &mut Pod, now: rk_api_meta::Time) -> 
     if old.status == cond.status {
         cond.last_transition_time = old.last_transition_time;
     }
+    cond.observed_generation = old.observed_generation;
     let changed = *old != cond;
     *old = cond;
     changed
@@ -969,7 +972,8 @@ mod tests {
 
     /// `podutil.UpdatePodCondition` semantics of the eviction's
     /// `DisruptionTarget`: added once, idempotent (no write, transition time
-    /// kept), and a `False` condition flipped with a fresh transition time.
+    /// kept, even after a generation bump), and a `False` condition flipped
+    /// with a fresh transition time and its `observedGeneration` kept.
     #[test]
     fn eviction_disruption_target_follows_update_pod_condition() {
         let (t0, t1) = (Time::from_unix_seconds(100), Time::from_unix_seconds(200));
@@ -982,7 +986,12 @@ mod tests {
             ("DisruptionTarget", "True", EVICTION_BY_EVICTION_API)
         );
         assert_eq!(c.message, "Eviction API: evicting");
-        assert_eq!((c.last_transition_time, c.observed_generation), (t0, 3));
+        // No `observedGeneration` is stamped (upstream's appender sets none).
+        assert_eq!((c.last_transition_time, c.observed_generation), (t0, 0));
+        assert!(!add_eviction_disruption_target(&mut p, t1));
+        assert_eq!(p.status.conditions, vec![c.clone()]);
+        // A graceful delete bumping the generation changes nothing either.
+        p.metadata.generation = 4;
         assert!(!add_eviction_disruption_target(&mut p, t1));
         assert_eq!(p.status.conditions, vec![c]);
 
@@ -991,12 +1000,16 @@ mod tests {
             type_: "DisruptionTarget".to_owned(),
             status: "False".to_owned(),
             last_transition_time: t0,
+            observed_generation: 2,
             ..PodCondition::default()
         });
+        p.metadata.generation = 5;
         assert!(add_eviction_disruption_target(&mut p, t1));
         assert_eq!(p.status.conditions.len(), 1);
         let c = p.status.conditions.first().cloned().unwrap_or_default();
         assert_eq!((c.status.as_str(), c.last_transition_time), ("True", t1));
+        // `preserveOldObservedGeneration`: the replaced condition's value.
+        assert_eq!(c.observed_generation, 2);
     }
 
     /// The DRA claim cleanup lease blocks `pods/binding` only while it is

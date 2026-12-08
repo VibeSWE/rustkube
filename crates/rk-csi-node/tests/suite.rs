@@ -25,8 +25,8 @@ use rk_csi_node::mock::{
 };
 use rk_csi_node::registration::{DEVICE_PLUGIN_TYPE, PluginInfo};
 use rk_csi_node::{
-    Code, CsiNodeClient, CsiPluginRegistry, NodeCapabilities, PluginWatcher, PluginWatcherConfig,
-    RegisteredCsiDriver, Status, WatcherEvent,
+    Code, CsiNodeClient, CsiPluginRegistry, HookFuture, NodeCapabilities, PluginWatcher,
+    PluginWatcherConfig, RegisteredCsiDriver, RegistrationHook, Status, WatcherEvent,
 };
 use tokio::sync::broadcast;
 
@@ -316,14 +316,16 @@ async fn socket_replacement_reregisters() {
     let first = MockRegistrar::csi("r.csi", &csi_sock);
     let s1 = first.serve(&reg_sock).unwrap();
     wait_event(&mut rx, |e| matches!(e, WatcherEvent::Registered { .. })).await;
+    let first_entry = registry.get("r.csi").unwrap();
     // Registrar restarts: unlink + re-bind (new inode).
     drop(s1);
     let second = MockRegistrar::csi("r.csi", &csi_sock);
     let _s2 = second.serve(&reg_sock).unwrap();
-    wait_event(&mut rx, |e| matches!(e, WatcherEvent::Deregistered { .. })).await;
     wait_event(&mut rx, |e| matches!(e, WatcherEvent::Registered { .. })).await;
     assert!(second.wait_for_status(T).await.unwrap().plugin_registered);
-    assert!(registry.get("r.csi").is_some());
+    let now = registry.get("r.csi").unwrap();
+    assert!(!Arc::ptr_eq(&now, &first_entry), "re-registered");
+    assert_eq!(now.registration_socket, reg_sock);
     handle.shutdown().await;
 }
 
@@ -770,6 +772,339 @@ async fn stale_registry_entries_are_deregistered_on_startup() {
     let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone()).spawn();
     assert!(registry.wait_for_driver_removed("gone.csi", T).await);
     assert!(registry.get("other.csi").is_some());
+    handle.shutdown().await;
+}
+
+/// Scripted [`RegistrationHook`]: fails the first `fail` calls with
+/// `code` (or every call for a candidate whose node id is `reject_node_id`,
+/// or hangs forever for `hang_node_id`), and records every candidate it saw
+/// (and whether its name was already in the registry at that point).
+struct ScriptedHook {
+    registry: CsiPluginRegistry,
+    fail: AtomicUsize,
+    code: Code,
+    reject_node_id: Option<String>,
+    hang_node_id: Option<String>,
+    seen: Mutex<Vec<(String, String, bool)>>,
+}
+
+impl ScriptedHook {
+    fn new(registry: &CsiPluginRegistry, fail: usize, code: Code) -> Self {
+        Self {
+            registry: registry.clone(),
+            fail: AtomicUsize::new(fail),
+            code,
+            reject_node_id: None,
+            hang_node_id: None,
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl RegistrationHook for ScriptedHook {
+    fn before_commit(&self, candidate: Arc<RegisteredCsiDriver>) -> HookFuture {
+        let committed = self.registry.get(&candidate.name);
+        self.seen.lock().unwrap().push((
+            candidate.name.clone(),
+            candidate.node_id.clone(),
+            committed.is_some_and(|d| Arc::ptr_eq(&d, &candidate)),
+        ));
+        let hang = self.hang_node_id.as_deref() == Some(candidate.node_id.as_str());
+        #[allow(deprecated)]
+        let dec_fail = self
+            .fail
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        let failing =
+            self.reject_node_id.as_deref() == Some(candidate.node_id.as_str()) || dec_fail;
+        let code = self.code;
+        Box::pin(async move {
+            if hang {
+                std::future::pending::<()>().await;
+            }
+            if failing {
+                Err(Status::new(
+                    code,
+                    "CSINode update failed: apiserver says no",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registration_hook_gates_the_acknowledgement_and_the_commit() {
+    let e = env();
+    let csi_sock = e.plugin_dir.join("h.sock");
+    let _csi = mock_driver("h.csi").serve(&csi_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let hook = Arc::new(ScriptedHook::new(&registry, 2, Code::Unavailable));
+    let watcher = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
+        .with_registration_hook(hook.clone());
+    let mut rx = watcher.subscribe();
+    let handle = watcher.spawn();
+
+    let registrar = MockRegistrar::csi("h.csi", &csi_sock);
+    let _reg = registrar.serve(&e.reg_dir.join("h-reg.sock")).unwrap();
+    // A failing hook is reported to the plugin and never committed, then
+    // retried (transient) until it succeeds.
+    let error = match wait_event(&mut rx, |e| matches!(e, WatcherEvent::Rejected { .. })).await {
+        WatcherEvent::Rejected { error, .. } => error,
+        other => panic!("not a rejection: {other:?}"),
+    };
+    assert!(error.contains("apiserver says no"), "{error}");
+    assert!(error.contains("h.csi"), "{error}");
+    assert!(
+        registry.get("h.csi").is_none(),
+        "rejected candidate not committed"
+    );
+    wait_event(
+        &mut rx,
+        |e| matches!(e, WatcherEvent::Registered { driver, .. } if driver == "h.csi"),
+    )
+    .await;
+    assert!(registry.get("h.csi").is_some());
+    let st = registrar.last_status().expect("status");
+    assert!(st.plugin_registered, "{st:?}");
+    let seen = hook.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(
+        seen.iter()
+            .all(|(n, id, committed)| n == "h.csi" && id == "node-a" && !*committed),
+        "the hook sees an uncommitted candidate: {seen:?}"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permanent_hook_failure_is_not_acknowledged_nor_retried() {
+    let e = env();
+    let csi_sock = e.plugin_dir.join("p.sock");
+    let _csi = mock_driver("perm.csi").serve(&csi_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let hook = Arc::new(ScriptedHook::new(
+        &registry,
+        usize::MAX,
+        Code::FailedPrecondition,
+    ));
+    let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
+        .with_registration_hook(hook.clone())
+        .spawn();
+    let registrar = MockRegistrar::csi("perm.csi", &csi_sock);
+    let _reg = registrar.serve(&e.reg_dir.join("perm-reg.sock")).unwrap();
+    let st = registrar.wait_for_status(T).await.unwrap();
+    assert!(!st.plugin_registered);
+    assert!(st.error.contains("apiserver says no"), "{}", st.error);
+    // Never committed and (non-transient) not retried on this socket inode.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(registry.is_empty());
+    assert_eq!(hook.seen.lock().unwrap().len(), 1);
+    handle.shutdown().await;
+}
+
+/// Astra R1 P1-1: a re-registration of a working driver (new socket, new
+/// node id) whose hook rejects it never evicts the working entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_replacement_keeps_the_working_driver() {
+    let e = env();
+    let good_sock = e.plugin_dir.join("good.sock");
+    let _good = mock_driver("w.csi").serve(&good_sock).unwrap();
+    let bad_sock = e.plugin_dir.join("bad.sock");
+    let mut bad_cfg = MockCsiConfig::new("w.csi");
+    bad_cfg.node_id = "replacement".into();
+    let _bad = MockCsiDriver::new(bad_cfg).serve(&bad_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let mut hook = ScriptedHook::new(&registry, 0, Code::FailedPrecondition);
+    hook.reject_node_id = Some("replacement".into());
+    let hook = Arc::new(hook);
+    let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
+        .with_registration_hook(hook.clone())
+        .spawn();
+    let good = MockRegistrar::csi("w.csi", &good_sock);
+    let _good_reg = good.serve(&e.reg_dir.join("w-good.sock")).unwrap();
+    assert!(good.wait_for_status(T).await.unwrap().plugin_registered);
+    let working = registry.get("w.csi").expect("working driver");
+    assert_eq!(working.node_id, "node-a");
+
+    let bad = MockRegistrar::csi("w.csi", &bad_sock);
+    let _bad_reg = bad.serve(&e.reg_dir.join("w-bad.sock")).unwrap();
+    let st = bad.wait_for_status(T).await.unwrap();
+    assert!(!st.plugin_registered, "{st:?}");
+    // The working registration stayed committed the whole time.
+    let now = registry.get("w.csi").expect("still registered");
+    assert!(Arc::ptr_eq(&now, &working));
+    assert_eq!(now.registration_socket, e.reg_dir.join("w-good.sock"));
+    handle.shutdown().await;
+}
+
+/// Astra R1 P2-4: a stalled hook is cut off by `hook_timeout` (transient,
+/// retried), the committed driver is preserved and other plugins still
+/// register meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hook_timeout_preserves_the_committed_driver() {
+    let e = env();
+    let good_sock = e.plugin_dir.join("good.sock");
+    let _good = mock_driver("t.csi").serve(&good_sock).unwrap();
+    let slow_sock = e.plugin_dir.join("slow.sock");
+    let mut slow_cfg = MockCsiConfig::new("t.csi");
+    slow_cfg.node_id = "slow".into();
+    let _slow = MockCsiDriver::new(slow_cfg).serve(&slow_sock).unwrap();
+    let other_sock = e.plugin_dir.join("other.sock");
+    let _other = mock_driver("o.csi").serve(&other_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let mut hook = ScriptedHook::new(&registry, 0, Code::Unavailable);
+    hook.hang_node_id = Some("slow".into());
+    let mut cfg = watcher_config(&e.reg_dir);
+    cfg.hook_timeout = Duration::from_millis(300);
+    let watcher = PluginWatcher::new(cfg, registry.clone()).with_registration_hook(Arc::new(hook));
+    let mut rx = watcher.subscribe();
+    let handle = watcher.spawn();
+    let good = MockRegistrar::csi("t.csi", &good_sock);
+    let _good_reg = good.serve(&e.reg_dir.join("t-good.sock")).unwrap();
+    assert!(good.wait_for_status(T).await.unwrap().plugin_registered);
+    let working = registry.get("t.csi").unwrap();
+
+    let slow = MockRegistrar::csi("t.csi", &slow_sock);
+    let _slow_reg = slow.serve(&e.reg_dir.join("t-slow.sock")).unwrap();
+    let error = match wait_event(
+        &mut rx,
+        |e| matches!(e, WatcherEvent::Rejected { socket, .. } if socket.ends_with("t-slow.sock")),
+    )
+    .await
+    {
+        WatcherEvent::Rejected { error, .. } => error,
+        other => panic!("not a rejection: {other:?}"),
+    };
+    assert!(error.contains("timed out"), "{error}");
+    assert!(Arc::ptr_eq(&registry.get("t.csi").unwrap(), &working));
+    // The watcher is not wedged: another plugin registers meanwhile.
+    let other = MockRegistrar::csi("o.csi", &other_sock);
+    let _other_reg = other.serve(&e.reg_dir.join("o-reg.sock")).unwrap();
+    assert!(other.wait_for_status(T).await.unwrap().plugin_registered);
+    assert!(Arc::ptr_eq(&registry.get("t.csi").unwrap(), &working));
+    handle.shutdown().await;
+}
+
+/// Astra R2 P1-1: a plugin re-binding its registration socket at the same
+/// path (new inode) whose replacement is rejected never evicts the working
+/// registration; it is only dropped once the path is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_same_path_replacement_keeps_the_working_driver() {
+    let e = env();
+    let good_sock = e.plugin_dir.join("good.sock");
+    let _good = mock_driver("s.csi").serve(&good_sock).unwrap();
+    let bad_sock = e.plugin_dir.join("bad.sock");
+    let mut bad_cfg = MockCsiConfig::new("s.csi");
+    bad_cfg.node_id = "replacement".into();
+    let _bad = MockCsiDriver::new(bad_cfg).serve(&bad_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let mut hook = ScriptedHook::new(&registry, 0, Code::FailedPrecondition);
+    hook.reject_node_id = Some("replacement".into());
+    let hook = Arc::new(hook);
+    let watcher = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
+        .with_registration_hook(hook.clone());
+    let mut rx = watcher.subscribe();
+    let handle = watcher.spawn();
+    let reg_sock = e.reg_dir.join("s-reg.sock");
+    let good = MockRegistrar::csi("s.csi", &good_sock);
+    let s1 = good.serve(&reg_sock).unwrap();
+    assert!(good.wait_for_status(T).await.unwrap().plugin_registered);
+    let working = registry.get("s.csi").expect("working driver");
+    assert_eq!(working.node_id, "node-a");
+    let mut registry_events = registry.subscribe();
+
+    // Same path, new inode (bound aside, renamed over the old socket: no
+    // instant without a socket at the path), a replacement the hook
+    // rejects.
+    let bad = MockRegistrar::csi("s.csi", &bad_sock);
+    let tmp = e.reg_dir.join("s-reg.tmp");
+    let _s2 = bad.serve(&tmp).unwrap();
+    std::fs::rename(&tmp, &reg_sock).unwrap();
+    let st = bad.wait_for_status(T).await.unwrap();
+    assert!(!st.plugin_registered, "{st:?}");
+    // The working registration stayed committed the whole time: never
+    // deregistered, never replaced.
+    let now = registry.get("s.csi").expect("still registered");
+    assert!(Arc::ptr_eq(&now, &working));
+    assert!(
+        registry_events.try_recv().is_err(),
+        "no registry change at all"
+    );
+    assert!(
+        hook.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, id, _)| id == "replacement")
+    );
+
+    // The path goes away: now the kept registration is dropped.
+    std::fs::remove_file(&reg_sock).unwrap();
+    wait_event(
+        &mut rx,
+        |e| matches!(e, WatcherEvent::Deregistered { driver, .. } if driver == "s.csi"),
+    )
+    .await;
+    assert!(registry.get("s.csi").is_none());
+    drop(s1);
+    handle.shutdown().await;
+}
+
+/// Astra R3 P2-2: a watcher (re)started over a registry that already holds
+/// a working driver for a socket path keeps it when the socket found there
+/// on the initial scan is rejected; it is dropped once the path is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_initial_scan_replacement_keeps_the_working_driver() {
+    let e = env();
+    let good_sock = e.plugin_dir.join("good.sock");
+    let _good = mock_driver("i.csi").serve(&good_sock).unwrap();
+    let bad_sock = e.plugin_dir.join("bad.sock");
+    let mut bad_cfg = MockCsiConfig::new("i.csi");
+    bad_cfg.node_id = "replacement".into();
+    let _bad = MockCsiDriver::new(bad_cfg).serve(&bad_sock).unwrap();
+    let reg_sock = e.reg_dir.join("i-reg.sock");
+    // Registered through `reg_sock` by a previous watcher instance.
+    let registry = CsiPluginRegistry::new();
+    registry.register(RegisteredCsiDriver {
+        name: "i.csi".to_owned(),
+        endpoint: good_sock.clone(),
+        registration_socket: reg_sock.clone(),
+        supported_versions: vec!["1.0.0".into()],
+        vendor_version: String::new(),
+        node_id: "node-a".into(),
+        max_volumes_per_node: None,
+        topology: BTreeMap::new(),
+        capabilities: NodeCapabilities::NONE,
+        client: CsiNodeClient::new(&good_sock, T),
+    });
+    let working = registry.get("i.csi").unwrap();
+    // Meanwhile the plugin re-bound its socket, now serving a replacement
+    // the hook rejects.
+    let bad = MockRegistrar::csi("i.csi", &bad_sock);
+    let _bad_reg = bad.serve(&reg_sock).unwrap();
+    let mut hook = ScriptedHook::new(&registry, 0, Code::FailedPrecondition);
+    hook.reject_node_id = Some("replacement".into());
+    let watcher = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
+        .with_registration_hook(Arc::new(hook));
+    let mut rx = watcher.subscribe();
+    let handle = watcher.spawn();
+    let st = bad.wait_for_status(T).await.unwrap();
+    assert!(!st.plugin_registered, "{st:?}");
+    // Past the start-up reconciliation of stale entries: still the working
+    // registration.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let now = registry.get("i.csi").expect("still registered");
+    assert!(Arc::ptr_eq(&now, &working));
+
+    std::fs::remove_file(&reg_sock).unwrap();
+    wait_event(
+        &mut rx,
+        |e| matches!(e, WatcherEvent::Deregistered { driver, .. } if driver == "i.csi"),
+    )
+    .await;
+    assert!(registry.get("i.csi").is_none());
     handle.shutdown().await;
 }
 

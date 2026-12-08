@@ -63,5 +63,6 @@ pub use backend::{
 };
 pub use error::{BackendError, ErrorKind};
 pub use server::{
-    KubeletServer, ObservedKubeletUpgrade, ServerHandle, ServerLimits, TlsMaterial, UpgradeObserver,
+    KubeletServer, ObservedKubeletUpgrade, ReloadableServingCert, ServerHandle, ServerLimits,
+    TlsMaterial, UpgradeObserver,
 };

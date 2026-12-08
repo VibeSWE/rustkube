@@ -499,8 +499,13 @@ users:
 - name: u
   user: {token: secret-tok}
 "#;
+        // Valid flow-style inline YAML mapping (`user: {token: ...}`) is accepted (matches kubectl);
+        // malformed/unclosed flow syntax is still refused as InvalidArgument.
+        let parsed_flow = RemoteClientConfig::from_kubeconfig_yaml(flow).expect("valid flow user");
+        assert!(matches!(parsed_flow.auth, crate::ClientAuth::Bearer(_)));
+        let bad_flow = flow.replace("{token: secret-tok}", "{token: secret-tok");
         assert_eq!(
-            RemoteClientConfig::from_kubeconfig_yaml(flow)
+            RemoteClientConfig::from_kubeconfig_yaml(&bad_flow)
                 .unwrap_err()
                 .kind(),
             ClientErrorKind::InvalidArgument

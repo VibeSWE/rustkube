@@ -4156,10 +4156,14 @@ class AstraR7SpawnCancellationTests(TmpCase):
         cluster.cg_parent = self.tmp / "cg"
         cluster.ip_fwd = self.tmp / "ip_forward"
         cluster.ip_fwd.write_text("1\n")
+        cluster.route_localnet = self.tmp / "route_localnet"
+        cluster.route_localnet.write_text("1\n")
         cluster.mounts_file = self.tmp / "mounts"
         cluster.mounts_file.write_text("proc /proc proc rw 0 0\n")
         fake_cd = types.SimpleNamespace(
-            nft_table_exists=lambda: False, ensure_cni_plugins=lambda *a: self.tmp, write_cni_config=lambda *a, **k: (self.tmp, None),
+            nft_table_exists=lambda: False,
+            ensure_cni_plugins=lambda *a, **k: self.tmp,
+            write_cni_config=lambda *a, **k: (self.tmp, None),
             pick_free_port=lambda: 1, detect_host_ipv4=lambda: "127.0.0.1",
             record_nft_teardown=lambda td: td.update(nft_table_removed_by_server=True))
         spawned: list[subprocess.Popen[Any]] = []
@@ -4182,6 +4186,77 @@ class AstraR7SpawnCancellationTests(TmpCase):
         self.assertEqual(td["server_exit"], "sigterm")
         self.assertIsNotNone(spawned[0].returncode)
         self.assertTrue(td["runtime_dir_teardown"]["removed"], td)
+
+    def test_node_local_cni_profiles_conformance_and_minimal(self) -> None:
+        """Default conformance profile enables ipMasq + portmap + route_localnet (and restores it);
+        minimal profile keeps ipMasq=False, portmap=False, and never touches route_localnet."""
+        bins = self.tmp / "bins"
+        bins.mkdir()
+        for b in sq.REQUIRED_BINS:
+            (bins / b).write_bytes(b"")
+        for profile, want_conformance in (("conformance", True), ("minimal", False)):
+            run_base = self.tmp / f"run-{profile}"
+            run_base.mkdir()
+            work = self.tmp / f"work-{profile}"
+            work.mkdir()
+            argv = ["--node-local", "--bin-dir", str(bins)]
+            if profile != "conformance":
+                argv += ["--cni-profile", profile]
+            args = sq.parse_args(argv)
+            with mock.patch.object(sq.NodeLocalCluster, "RUNTIME_BASE", run_base):
+                cluster = sq.NodeLocalCluster(args, work)
+            self.addCleanup(cluster.rt_pin.close)
+            cluster.cg_parent = self.tmp / f"cg-{profile}"
+            cluster.ip_fwd = self.tmp / f"ip_fwd-{profile}"
+            cluster.ip_fwd.write_text("0\n")
+            cluster.route_localnet = self.tmp / f"rl-{profile}"
+            cluster.route_localnet.write_text("0\n")
+            cluster.mounts_file = self.tmp / f"mounts-{profile}"
+            cluster.mounts_file.write_text("proc /proc proc rw 0 0\n")
+            seen: dict[str, Any] = {}
+
+            def fake_ensure(*_a: Any, **kw: Any) -> pathlib.Path:
+                seen["ensure"] = kw
+                return self.tmp
+
+            def fake_write(*_a: Any, **kw: Any) -> tuple[pathlib.Path, None]:
+                seen["write"] = kw
+                return (self.tmp, None)
+
+            fake_cd = types.SimpleNamespace(
+                nft_table_exists=lambda: False,
+                ensure_cni_plugins=fake_ensure,
+                write_cni_config=fake_write,
+                pick_free_port=lambda: 1,
+                detect_host_ipv4=lambda: "127.0.0.1",
+                record_nft_teardown=lambda td: td.update(nft_table_removed_by_server=True),
+            )
+            with mock.patch.object(sq, "load_coredns_gate", lambda: fake_cd), \
+                    mock.patch.object(sq.subprocess, "Popen", side_effect=RuntimeError("stop-before-spawn")):
+                with self.assertRaisesRegex(RuntimeError, "stop-before-spawn"):
+                    cluster.start()
+            self.assertEqual(seen["ensure"], {"require_portmap": want_conformance})
+            self.assertEqual(seen["write"]["ip_masq"], want_conformance)
+            self.assertEqual(seen["write"]["portmap"], want_conformance)
+            self.assertEqual(cluster.ip_fwd.read_text().strip(), "1")
+            self.assertEqual(cluster.route_localnet.read_text().strip(), "1" if want_conformance else "0")
+            td = cluster.stop()
+            self.assertEqual(cluster.ip_fwd.read_text().strip(), "0")
+            self.assertEqual(cluster.route_localnet.read_text().strip(), "0")
+            if want_conformance:
+                self.assertEqual(td.get("route_localnet_restored"), "0")
+            else:
+                self.assertNotIn("route_localnet_restored", td)
+        # remote_node_argv forwards non-default --cni-profile and judge_node_teardown checks route_localnet_error
+        a_min = sq.parse_args(["--ssh-host", "h", "--bin-dir", str(bins), "--cni-profile", "minimal"])
+        self.assertIn("--cni-profile minimal", sq.remote_node_argv(a_min))
+        self.assertTrue(
+            any("route_localnet_error" in f for f in sq.judge_node_teardown({
+                "server_exit": "sigterm", "server_rc": 0, "nft_table_removed_by_server": True,
+                "route_localnet_error": "EPERM",
+                "runtime_dir_teardown": {"unmount": {"ok": True}, "removed": True},
+            }))
+        )
 
 
 class _StalledSshProc:

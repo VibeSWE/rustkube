@@ -1587,3 +1587,153 @@ RPPQmKgK1hVAWDdJEwFW0OE=
     let ds_only_parsed = parse_certificate(&ds_only_der).expect("parse ds-only cert");
     assert_eq!(ds_only_parsed.key_usage(), KeyUsageBits::DIGITAL_SIGNATURE);
 }
+
+/// Creates `name`: `node`'s own kubelet serving request for its name and
+/// `ip`, with the request `usages`.
+async fn submit_serving_request(
+    server: &FakeServer,
+    name: &str,
+    node: &str,
+    ip: &str,
+    usages: &[&str],
+) {
+    let g = rk_authn::generate_node_serving_csr(node, &[node.to_owned()], &[ip.parse().unwrap()])
+        .unwrap();
+    let mut csr = CertificateSigningRequest::default();
+    csr.metadata.name = name.to_owned();
+    csr.spec = CertificateSigningRequestSpec {
+        request: Some(g.csr_pem.into_bytes()),
+        signer_name: rk_authn::SIGNER_KUBELET_SERVING.to_owned(),
+        usages: usages.iter().map(|u| (*u).to_owned()).collect(),
+        username: format!("system:node:{node}"),
+        groups: vec!["system:nodes".to_owned()],
+        ..CertificateSigningRequestSpec::default()
+    };
+    server
+        .create_typed(
+            &RequestContext::default(),
+            &Kube(csr),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn fetch_csr(server: &FakeServer, name: &str) -> CertificateSigningRequest {
+    let c: CsrObj = server
+        .get_typed(
+            &RequestContext::default(),
+            NamespaceScope::Cluster,
+            name,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    c.0
+}
+
+/// `kubectl certificate approve <name>`: an `Approved` condition through
+/// the `approval` subresource.
+async fn operator_approve(server: &FakeServer, name: &str, now: i64) {
+    let mut csr = Kube(fetch_csr(server, name).await);
+    csr.0
+        .status
+        .conditions
+        .push(CertificateSigningRequestCondition {
+            type_: "Approved".to_owned(),
+            status: "True".to_owned(),
+            reason: "KubectlApprove".to_owned(),
+            message: "This CSR was approved by kubectl certificate approve.".to_owned(),
+            last_update_time: Time::from_unix_seconds(now),
+            last_transition_time: Time::from_unix_seconds(now),
+        });
+    let target = ObjectRef::new(
+        <CsrObj as ResourceObject>::gvr(),
+        NamespaceScope::Cluster,
+        name,
+    );
+    server
+        .update_subresource_typed(
+            &RequestContext::default(),
+            &target,
+            &Subresource::Custom("approval".to_owned()),
+            &csr,
+            &UpdateOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+/// Upstream `kube-controller-manager`: a node's own (valid)
+/// `kubernetes.io/kubelet-serving` request is NEVER auto-approved — it stays
+/// pending (no `Approved` / `Denied` / `Failed`, no certificate) however
+/// often it is reconciled, even with every auto-approval switch on, and
+/// even when its `Node` is registered. Once an operator approves it
+/// (`kubectl certificate approve`), it is re-validated
+/// (`validate_kubelet_serving_csr`) and signed; an operator-approved
+/// request that fails that validation (client usage) is `Failed`, never
+/// signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serving_requests_stay_pending_until_an_operator_approves_them() {
+    let server = FakeServer::new();
+    let ctx = RequestContext::default();
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    let cfg = CsrControllerConfig::default();
+    let now = unix_now();
+    let mut node = rk_api_core::Node::default();
+    node.metadata.name = "sv-a".to_owned();
+    server.create_obj(node).await;
+    let serving = [usages::DIGITAL_SIGNATURE, usages::SERVER_AUTH];
+
+    submit_serving_request(&server, "s-a", "sv-a", "10.9.0.1", &serving).await;
+    for _ in 0..3 {
+        assert!(Box::pin(reconcile_csr_at(&server, &ctx, &ca, &cfg, "s-a", now)).await);
+        let pending = fetch_csr(&server, "s-a").await;
+        assert!(pending.status.conditions.is_empty(), "{:?}", pending.status);
+        assert!(pending.status.certificate.is_none());
+    }
+
+    operator_approve(&server, "s-a", now).await;
+    assert!(Box::pin(reconcile_csr_at(&server, &ctx, &ca, &cfg, "s-a", now)).await);
+    let signed = fetch_csr(&server, "s-a").await;
+    assert!(
+        signed.status.conditions.iter().all(|c| c.type_ != "Failed"),
+        "{:?}",
+        signed.status
+    );
+    let pem = String::from_utf8(
+        signed
+            .status
+            .certificate
+            .expect("operator-approved: signed"),
+    )
+    .unwrap();
+    let der = decode_pem_all(&pem, "CERTIFICATE").unwrap().remove(0);
+    let leaf = parse_certificate(&der).unwrap();
+    assert_eq!(leaf.subject_cn.as_deref(), Some("system:node:sv-a"));
+    assert_eq!(leaf.dns_names, vec!["sv-a".to_owned()]);
+
+    let bad = [
+        usages::DIGITAL_SIGNATURE,
+        usages::SERVER_AUTH,
+        usages::CLIENT_AUTH,
+    ];
+    submit_serving_request(&server, "s-bad", "sv-a", "10.9.0.1", &bad).await;
+    assert!(Box::pin(reconcile_csr_at(&server, &ctx, &ca, &cfg, "s-bad", now)).await);
+    assert!(
+        fetch_csr(&server, "s-bad")
+            .await
+            .status
+            .conditions
+            .is_empty()
+    );
+    operator_approve(&server, "s-bad", now).await;
+    assert!(Box::pin(reconcile_csr_at(&server, &ctx, &ca, &cfg, "s-bad", now)).await);
+    let failed = fetch_csr(&server, "s-bad").await;
+    assert!(
+        failed.status.conditions.iter().any(|c| c.type_ == "Failed"),
+        "{:?}",
+        failed.status
+    );
+    assert!(failed.status.certificate.is_none(), "never signed");
+}
