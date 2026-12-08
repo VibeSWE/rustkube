@@ -310,3 +310,50 @@ fn metadata_table_allocations() {
     const TABLE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
     assert!(n <= TABLE_ALLOCS_BUDGET, "TABLE_ALLOCS measured {n}");
 }
+
+/// An engine whose one node has `PODS × PER_POD` containers, all with a
+/// rate after `rounds` (>= 2) forced refreshes 10 s apart.
+fn warmed(rounds: u64) -> MetricsApi {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let clock = ManualClock::at(T0);
+    let src = Arc::new(Prebuilt {
+        node: "node-a".to_owned(),
+        samples: Mutex::new((0..rounds).rev().map(sample).collect()),
+    });
+    let api = MetricsApi::new(MetricsConfig::default())
+        .with_clock(clock.clone())
+        .with_source(src);
+    for _ in 0..rounds {
+        clock.advance(Duration::from_secs(10));
+        rt.block_on(Box::pin(api.scrape_now()));
+    }
+    api
+}
+
+/// Allocations of one pod list read with an inventory (`PodMetricsList`
+/// / HPA path before rendering): store pod assembly + label enrichment.
+#[test]
+fn pod_list_allocations() {
+    use rk_metrics_api::{ObjectInfo, Selector};
+    let api = warmed(3);
+    let inventory: Vec<ObjectInfo> = (0..PODS)
+        .map(|p| ObjectInfo {
+            namespace: namespace(p),
+            name: pod(p),
+            labels: BTreeMap::new(),
+        })
+        .collect();
+    let sel = Selector::everything();
+    let warm = api.select_pods(None, Some(inventory.as_slice()), &sel);
+    assert_eq!(warm.len(), PODS);
+    assert!(warm.iter().all(|p| p.item.containers.len() == PER_POD));
+    let n = allocs_of(|| {
+        let pods = api.select_pods(None, Some(inventory.as_slice()), &sel);
+        drop(pods);
+    });
+    const POD_LIST_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(n <= POD_LIST_ALLOCS_BUDGET, "POD_LIST_ALLOCS measured {n}");
+}
