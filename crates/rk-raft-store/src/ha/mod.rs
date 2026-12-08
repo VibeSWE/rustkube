@@ -13,6 +13,7 @@
 //! | zstd snapshot envelope with CRC32C, WAL floor and membership | [`snapshot`] | checkpoint store |
 //! | TCP + rustls TLS 1.3 mutual-auth transport | [`tls::TlsTransport`] | sockets |
 //! | threads + [`rk_store_api::KvStore`] + admin API | [`HaRaftStore`] | all of the above |
+//! | cold-path election / leader-change / slow-WAL observations | [`observe`] | callback |
 //!
 //! ## Safety invariants
 //!
@@ -42,6 +43,7 @@ pub mod lineage;
 pub mod log;
 pub mod msg;
 pub mod node;
+pub mod observe;
 pub mod persist;
 pub mod replica;
 pub mod snapshot;
@@ -53,6 +55,9 @@ pub use crate::ha::conf::{ConfChange, Membership, NodeId};
 pub use crate::ha::driver::{DriverOutput, HaDriver, MonotonicClock, RaftClock, RaftTransport};
 pub use crate::ha::msg::{Message, MsgBody};
 pub use crate::ha::node::{NodeConfig, Role};
+pub use crate::ha::observe::{
+    RaftObservation, RaftObserver, RoleTransition, TransitionLog, TransitionReason,
+};
 pub use crate::ha::replica::{HaConfig, Replica, Request, Response, TRANSFER_TO_BEST};
 pub use crate::ha::store::{
     HaFuture, HaRaftStore, HaReadFuture, HaStatus, HaStoreConfig, ReadConsistency,
