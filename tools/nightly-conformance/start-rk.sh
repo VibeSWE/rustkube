@@ -50,7 +50,7 @@ cat > "$W/cni/net.d/10-rk-conf.conflist" <<CONF
 }
 CONF
 sysctl -qw net.ipv4.ip_forward=1
-sysctl -qw net.bridge.bridge-nf-call-iptables=1 2>/dev/null || true
+# No br_netfilter / bridge-nf-call-*: ptp routes pod traffic through the host (no bridge).
 mkdir -p /sys/fs/cgroup/rustkube
 if ps -eo comm= | grep -qx 'rustkube-server'; then
   echo "server already running; refusing to wipe its data"; exit 3
