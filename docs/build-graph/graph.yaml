@@ -2401,7 +2401,7 @@
   title: Unmodified SeaweedFS CSI driver works
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-volume-manager
   - rk-controllers-storage
@@ -2420,6 +2420,8 @@
   - fable
   - neon
   notes: The node half can be dogfooded earlier on the K3s-joined RustKube worker against the existing SeaweedFS.
+  evidence:
+  - "2026-12-08: PASS in 214s via tools/seaweedfs-csi/run.sh --node-local at tip f467c5a9 (cargo-gate: rustkube-server-single sha256 c3269cce, rustkube-rt 77dd767a, rustkube-launch 51caf05f, rustkube-anchor a6360b2d) with unmodified stock chrislusf/seaweedfs-csi-driver:v1.4.40, seaweedfs-mount:v1.4.40, seaweedfs:4.55, csi-provisioner:v3.5.0, csi-attacher:v4.3.0, csi-resizer:v1.8.0, csi-node-driver-registrar:v2.8.0 — verdict: PASS, passed: True, counts_for_gate: True, verdict_reasons: []; all 8/8 criteria ok=True (csi_driver_registered, pvc_bound, writer_payload fuse.seaweedfs + filer HTTP 200 SHA-256 + clean NodeUnpublishVolume, reader_payload remount in new pod + byte-identical read-back, volume_expansion 1Gi->2Gi on both PV and PVC.status.capacity with same UIDs, leader_election_stable leaseTransitions=0 errors=[], pv_reclaimed with independent sentinel intact, teardown_clean node_local_cleanup.clean=True mounts_left=[] server.exit_code=0)."
 - id: rk-metrics-api
   kind: crate
   title: Built-in metrics.k8s.io/v1beta1
