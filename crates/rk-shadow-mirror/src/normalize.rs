@@ -363,16 +363,18 @@ pub fn prepare_clear_finalizers(
 /// replacing a raw `deletionTimestamp` with [`TERMINATING_MARKER`] (lifecycle
 /// state only, P1-8) and treating `status: null` / `status: {}` as absent.
 ///
-/// `batch` Jobs get the same `spec.manualSelector: true` pin as replay
-/// payloads (`pin_job_manual_selector`), so a source Job without it and
-/// its mirrored target compare equal, while a target whose pin was removed
-/// still shows as drift.
+/// `batch` Jobs whose selector was generated for their OWN uid (every
+/// source Job) get the same `spec.manualSelector: true` pin as replay
+/// payloads (`pin_job_manual_selector`), so a source Job without it and its
+/// mirrored target compare equal. A mirrored target carries the SOURCE uid
+/// in its selector under a new uid of its own, so it is compared as stored
+/// and a target whose pin was removed still shows as drift.
 #[must_use]
 pub fn canonicalize_for_compare(obj: &Value, res: &DiscoveredResource) -> Value {
     let mut out = obj.clone();
     ensure_type_meta(&mut out, res);
     if let Some(map) = out.as_object_mut() {
-        if res.is_batch_job() {
+        if res.is_batch_job() && job_selector_bound_to_own_uid(map) {
             pin_job_manual_selector(map);
         }
         if let Some(meta) = map.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -518,6 +520,37 @@ fn pin_job_manual_selector(map: &mut Map<String, Value>) {
     if spec.get("selector").is_some_and(|s| !s.is_null()) {
         spec.insert("manualSelector".to_owned(), Value::Bool(true));
     }
+}
+
+/// Selector labels the apiserver's `generateSelectorIfNeeded` binds to the
+/// Job's own `metadata.uid`.
+const JOB_CONTROLLER_UID_LABELS: [&str; 2] =
+    ["batch.kubernetes.io/controller-uid", "controller-uid"];
+
+/// True when the Job's `spec.selector.matchLabels` carries a controller-uid
+/// label equal to its own `metadata.uid`, i.e. the selector was generated
+/// for THIS object (a source Job), not replayed from another cluster (a
+/// mirrored target, whose labels keep the source uid).
+fn job_selector_bound_to_own_uid(map: &Map<String, Value>) -> bool {
+    let Some(uid) = map
+        .get("metadata")
+        .and_then(|m| m.get("uid"))
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())
+    else {
+        return false;
+    };
+    let Some(labels) = map
+        .get("spec")
+        .and_then(|s| s.get("selector"))
+        .and_then(|s| s.get("matchLabels"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    JOB_CONTROLLER_UID_LABELS
+        .iter()
+        .any(|k| labels.get(*k).and_then(Value::as_str) == Some(uid))
 }
 
 fn strip_server_metadata(meta: &mut Map<String, Value>, strip_deletion: bool) {
@@ -976,6 +1009,12 @@ mod tests {
             16,
         );
         assert_eq!(diffs, vec!["spec.manualSelector"]);
+        // Same for a target whose pin is absent rather than `false`.
+        let mut bare = tgt.clone();
+        if let Some(spec) = bare["spec"].as_object_mut() {
+            spec.remove("manualSelector");
+        }
+        assert!(!main_body_equal(&src, &bare, &res));
     }
 
     #[test]
