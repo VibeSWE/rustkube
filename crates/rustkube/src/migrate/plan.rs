@@ -60,6 +60,9 @@ use rk_apiserver::kind::types::{
 };
 use rk_apiserver::registry::{self, ResourceDef, ResourceId};
 use rk_crd::compile::{CompiledCrd, compile_crd};
+use rk_csi_local::local_path::{
+    EXPORTED_LOCAL_PV_ANNOTATION, restore_exported_pv, verify_exported_marker,
+};
 use rk_store_api::{INITIAL_REVISION, KvEntry, MAX_REVISION, Revision};
 use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::Value;
@@ -172,6 +175,9 @@ pub struct Report {
     /// PersistentVolumes failing the local-path adoption precheck guard
     /// (sorted by PV name).
     pub pv_adoption_issues: Vec<PvAdoptionIssue>,
+    /// F-036: PVs carrying a verified `rustkube.io/exported-local-pv` marker,
+    /// restored to their `local.csi.rustkube.io` CSI form (sorted).
+    pub restored_exported_pvs: Vec<String>,
     /// Added to every source revision.
     pub revision_offset: u64,
     /// The bootstrap marker payload written (`in-progress`, or a RustKube source's
@@ -549,6 +555,62 @@ fn check_host_or_local_pv(
     })
 }
 
+/// F-036 verdict on a `rustkube.io/exported-local-pv` marker.
+enum MarkerCheck {
+    /// No marker: the plain D-7b rules apply.
+    Absent,
+    /// Verified and the directory exists here: restored on import.
+    Restorable,
+    /// Present but not acceptable (reason).
+    Refused(String),
+}
+
+/// F-036: a marker is accepted only when it matches the PV spec (node
+/// affinity, path, uid, `Retain`; see [`verify_exported_marker`]) AND the
+/// directory exists on this host as a real directory (not a symlink).
+fn check_exported_marker(pv: &PersistentVolume, source_form: &str) -> MarkerCheck {
+    match verify_exported_marker(pv) {
+        Ok(None) => MarkerCheck::Absent,
+        Err(why) => MarkerCheck::Refused(format!(
+            "{EXPORTED_LOCAL_PV_ANNOTATION} marker refused: {why}"
+        )),
+        Ok(Some(e)) => {
+            let here = std::fs::symlink_metadata(&e.path).is_ok_and(|m| m.is_dir());
+            if here {
+                MarkerCheck::Restorable
+            } else {
+                MarkerCheck::Refused(format!(
+                    "exported RustKube volume directory {} (spec.{source_form}, node {}) does \
+                     not exist as a directory on this host; import where the data lives or \
+                     use --skip-rejects",
+                    e.path, e.node
+                ))
+            }
+        }
+    }
+}
+
+/// F-036: the storage bytes of `pv` restored to its `local.csi.rustkube.io`
+/// CSI form (marker dropped) when it passed the guard with a verified marker;
+/// `None` for every other PV (stored unchanged).
+fn restore_exported(pv: &PersistentVolume) -> Result<Option<Vec<u8>>, String> {
+    let src = &pv.spec.persistent_volume_source;
+    if src.csi.is_some()
+        || (src.local.is_none() && src.host_path.is_none())
+        || !matches!(verify_exported_marker(pv), Ok(Some(_)))
+    {
+        return Ok(None);
+    }
+    let mut out = restore_exported_pv(pv, LOCAL_CSI_DRIVER)
+        .map_err(|e| format!("restoring exported PV: {}", e.message()))?;
+    out.metadata.resource_version.clear();
+    out.stamp_type_meta();
+    let mut buf = Vec::new();
+    out.encode_for_storage(&mut buf)
+        .map_err(|e| format!("restored PV protobuf encode: {e}"))?;
+    Ok(Some(buf))
+}
+
 /// Evaluates one `PersistentVolume` against the D-7b / R1 B3 local-path
 /// adoption guard:
 ///
@@ -562,7 +624,11 @@ fn check_host_or_local_pv(
 ///   and WITHOUT `pv.kubernetes.io/provisioned-by: rancher.io/local-path`
 ///   (e.g., a classless `spec.local` PV with `Retain`) is NEVER silently
 ///   dropped: it is reported with its own reason because the built-in
-///   `local.csi.rustkube.io` adoption path cannot serve it.
+///   `local.csi.rustkube.io` adoption path cannot serve it. The one exception
+///   (F-036) is a PV carrying a `rustkube.io/exported-local-pv` marker that
+///   matches its spec and whose directory exists here: the import restores
+///   it to its `local.csi.rustkube.io` CSI form. A mismatching marker or a
+///   missing directory is reported like any other issue.
 /// - A migrated `spec.csi` PV for `local.csi.rustkube.io` carrying
 ///   `local.csi.rustkube.io/origin = "local-path"` must also have `Retain`.
 #[must_use]
@@ -626,15 +692,32 @@ pub fn check_pv_adoption_guard(pv: &PersistentVolume) -> Option<PvAdoptionIssue>
         .or_else(|| src.local.as_deref().map(|l| ("local", l.path.as_str())));
 
     match host_or_local {
-        Some((source_form, raw_path)) => check_host_or_local_pv(
-            name,
-            storage_class,
-            reclaim_policy,
-            is_retain,
-            is_local_path,
-            source_form,
-            raw_path,
-        ),
+        // F-036: an export marker is checked first, whatever the class (RustKube's
+        // own default class is also named `local-path`).
+        Some((source_form, raw_path)) => match check_exported_marker(pv, source_form) {
+            MarkerCheck::Absent => check_host_or_local_pv(
+                name,
+                storage_class,
+                reclaim_policy,
+                is_retain,
+                is_local_path,
+                source_form,
+                raw_path,
+            ),
+            MarkerCheck::Restorable => None,
+            MarkerCheck::Refused(reason) => Some(PvAdoptionIssue {
+                name,
+                storage_class,
+                reclaim_policy,
+                source_form: source_form.to_owned(),
+                path: if raw_path.is_empty() {
+                    "<none>".to_owned()
+                } else {
+                    raw_path.to_owned()
+                },
+                reason,
+            }),
+        },
         None if is_local_path => Some(PvAdoptionIssue {
             name,
             storage_class,
@@ -773,10 +856,14 @@ impl Planner {
         let (ns, name) = split_rest(rest, def.namespaced)?;
         let (c, m, v) = map_revs(kv, self.offset)?;
         let d = if def.id == ResourceId::PersistentVolumes {
-            let (pv, d) = decode_typed::<PersistentVolume>(&kv.value)?;
+            let (pv, mut d) = decode_typed::<PersistentVolume>(&kv.value)?;
             check_meta(&d.meta, ns, name)?;
             if let Some(issue) = check_pv_adoption_guard(&pv) {
                 self.report.pv_adoption_issues.push(issue);
+            } else if let Some(value) = restore_exported(&pv)? {
+                d.value = value;
+                d.transcoded = true;
+                self.report.restored_exported_pvs.push(name.to_owned());
             }
             d
         } else {
@@ -1061,6 +1148,7 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
     p.report
         .pv_adoption_issues
         .sort_by(|a, b| a.name.cmp(&b.name));
+    p.report.restored_exported_pvs.sort();
     let compacted = if src.compacted_rev == 0 {
         0
     } else {
@@ -1072,5 +1160,145 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
         compacted_rev: compacted,
         source_head_rev: src.head_rev,
         report: p.report,
+    }
+}
+
+/// F-036: the D-7b precheck and the import restore of RustKube-exported PVs.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod f036_tests {
+    use rk_api_core::{
+        LocalVolumeSource, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
+        VolumeNodeAffinity,
+    };
+
+    use super::*;
+
+    const MARKER: &str = "rustkube.io/exported-local-pv";
+    const MARKER_UID: &str = "rustkube.io/exported-local-pv-uid";
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("rk-f036-{tag}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&d));
+        std::fs::create_dir_all(d.join("pvc-rk-0")).unwrap();
+        d
+    }
+
+    /// A classless `spec.local` PV as `export-snapshot` writes it; `marker`
+    /// is the `<node>:<path>` value (or `None` for no annotations).
+    fn local_pv(path: &str, marker: Option<String>) -> PersistentVolume {
+        let mut pv = PersistentVolume::default();
+        pv.metadata.name = "pvc-rk-0".to_owned();
+        pv.metadata.uid = "uid-pv".to_owned();
+        pv.metadata.annotations = marker.map(|m| {
+            BTreeMap::from([
+                (MARKER.to_owned(), m),
+                (MARKER_UID.to_owned(), "uid-pv".to_owned()),
+            ])
+        });
+        pv.spec.persistent_volume_source.local = Some(Box::new(LocalVolumeSource {
+            path: path.to_owned(),
+            ..LocalVolumeSource::default()
+        }));
+        pv.spec.node_affinity = Some(Box::new(VolumeNodeAffinity {
+            required: Some(Box::new(NodeSelector {
+                node_selector_terms: Some(vec![NodeSelectorTerm {
+                    match_expressions: vec![NodeSelectorRequirement {
+                        key: "kubernetes.io/hostname".to_owned(),
+                        operator: "In".to_owned(),
+                        values: vec!["node-1".to_owned()],
+                    }],
+                    match_fields: Vec::new(),
+                }]),
+            })),
+        }));
+        pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        pv
+    }
+
+    #[test]
+    fn verified_marker_with_an_existing_directory_passes_and_is_restored() {
+        let d = scratch("ok");
+        let path = d.join("pvc-rk-0").to_str().unwrap().to_owned();
+        let pv = local_pv(&path, Some(format!("node-1:{path}")));
+        assert!(check_pv_adoption_guard(&pv).is_none());
+        let bytes = restore_exported(&pv).unwrap().unwrap();
+        let back = PersistentVolume::decode_from_storage(&bytes, &storage_opts()).unwrap();
+        let csi = back.spec.persistent_volume_source.csi.as_ref().unwrap();
+        assert_eq!(csi.driver, LOCAL_CSI_DRIVER);
+        assert_eq!(csi.volume_handle, "pvc-rk-0");
+        let attrs = csi.volume_attributes.as_ref().unwrap();
+        assert_eq!(attrs.get(CTX_PATH), Some(&path));
+        assert_eq!(
+            attrs.get(CTX_ORIGIN).map(String::as_str),
+            Some("provisioned")
+        );
+        assert!(back.spec.persistent_volume_source.local.is_none());
+        assert!(back.metadata.annotations.is_none(), "the marker is dropped");
+        assert_eq!(back.metadata.uid, "uid-pv");
+        assert_eq!(back.spec.persistent_volume_reclaim_policy, "Retain");
+        // RustKube's default class is also named `local-path`: the marker decides.
+        let mut classed = pv.clone();
+        classed.spec.storage_class_name = "local-path".to_owned();
+        assert!(check_pv_adoption_guard(&classed).is_none());
+        let bytes = restore_exported(&classed).unwrap().unwrap();
+        let back = PersistentVolume::decode_from_storage(&bytes, &storage_opts()).unwrap();
+        assert!(back.spec.persistent_volume_source.csi.is_some());
+        assert_eq!(back.spec.storage_class_name, "local-path");
+        drop(std::fs::remove_dir_all(&d));
+    }
+
+    #[test]
+    fn tampered_marker_missing_directory_and_unmarked_pv_are_refused() {
+        let d = scratch("neg");
+        let path = d.join("pvc-rk-0").to_str().unwrap().to_owned();
+        let other = d.to_str().unwrap().to_owned();
+        let missing = d.join("gone").to_str().unwrap().to_owned();
+        let mut wrong_uid = local_pv(&path, Some(format!("node-1:{path}")));
+        wrong_uid.metadata.uid = "uid-other".to_owned();
+        let mut symlinked = local_pv(&d.join("link").to_string_lossy(), None);
+        std::os::unix::fs::symlink(&path, d.join("link")).unwrap();
+        let link = d.join("link").to_str().unwrap().to_owned();
+        symlinked.metadata.annotations = Some(BTreeMap::from([
+            (MARKER.to_owned(), format!("node-1:{link}")),
+            (MARKER_UID.to_owned(), "uid-pv".to_owned()),
+        ]));
+        for (what, pv, needle) in [
+            (
+                "wrong node",
+                local_pv(&path, Some(format!("node-2:{path}"))),
+                "marker refused",
+            ),
+            (
+                "wrong path",
+                local_pv(&path, Some(format!("node-1:{other}"))),
+                "marker refused",
+            ),
+            ("wrong uid", wrong_uid, "marker refused"),
+            (
+                "missing directory",
+                local_pv(&missing, Some(format!("node-1:{missing}"))),
+                "does not exist",
+            ),
+            ("symlinked directory", symlinked, "does not exist"),
+            ("unmarked", local_pv(&path, None), "not adoptable"),
+            (
+                "local-path class, tampered",
+                {
+                    let mut pv = local_pv(&path, Some(format!("node-2:{path}")));
+                    pv.spec.storage_class_name = "local-path".to_owned();
+                    pv
+                },
+                "marker refused",
+            ),
+        ] {
+            let issue = check_pv_adoption_guard(&pv).unwrap_or_else(|| panic!("{what} passed"));
+            assert!(issue.reason.contains(needle), "{what}: {}", issue.reason);
+            assert_eq!(issue.source_form, "local", "{what}");
+            if what != "missing directory" && what != "symlinked directory" {
+                assert_eq!(restore_exported(&pv).unwrap(), None, "{what} restored");
+            }
+        }
+        drop(std::fs::remove_dir_all(&d));
     }
 }

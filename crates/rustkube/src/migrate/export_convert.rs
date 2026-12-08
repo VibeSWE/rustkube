@@ -14,6 +14,10 @@ use rk_apiserver::ApiKind;
 use rk_apiserver::kind::types::{
     HorizontalPodAutoscaler, HorizontalPodAutoscalerV2, PersistentVolume,
 };
+use rk_csi_local::local_path::{
+    EXPORTED_LOCAL_PV_ANNOTATION, EXPORTED_LOCAL_PV_UID_ANNOTATION, exported_marker_value,
+    hostname_affinity_node,
+};
 use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::{Map, Value};
 
@@ -116,7 +120,10 @@ pub(crate) fn export_hpa(raw: &[u8]) -> Result<(Vec<u8>, ObjectMeta, bool), Stri
 /// Converts a `local.csi.rustkube.io` PV back to upstream K3s volume identity:
 /// - `origin == "local-path"` -> `hostPath` (`rancher.io/local-path`)
 /// - provisioned on RustKube -> `local` PV (`reclaimPolicy: Retain`), preserving
-///   `nodeAffinity`, `claimRef`, `uid`, `capacity`, `accessModes`, `status`.
+///   `nodeAffinity`, `claimRef`, `uid`, `capacity`, `accessModes`, `status`,
+///   and (F-036) stamped with `rustkube.io/exported-local-pv: "<node>:<path>"`
+///   plus `rustkube.io/exported-local-pv-uid` when it has a hostname node
+///   affinity and a uid, so a re-cutover can restore it.
 ///
 /// All non-`local.csi.rustkube.io` PVs (incl. SeaweedFS CSI and hostPath/local)
 /// pass through byte-for-byte.
@@ -154,6 +161,11 @@ pub(crate) fn export_pv(
         .and_then(|m| m.get(LOCAL_CSI_ORIGIN_ATTR))
         .is_some_and(|v| v == "local-path");
 
+    // F-036: only a PV pinned to one node with a uid can carry a verifiable
+    // marker; any other RustKube-provisioned PV exports unmarked.
+    let export_node =
+        hostname_affinity_node(&pv).filter(|n| !n.is_empty() && !pv.metadata.uid.is_empty());
+
     let mut json_buf = Vec::new();
     rk_wire::encode_json(&pv, &mut json_buf).map_err(|e| format!("PV JSON encode: {e}"))?;
     let mut doc: Value =
@@ -166,14 +178,25 @@ pub(crate) fn export_pv(
                 meta.remove("finalizers");
             }
         }
-        if is_adopted {
-            let anns = meta
-                .entry("annotations".to_owned())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(amap) = anns.as_object_mut() {
+        let anns = meta
+            .entry("annotations".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(amap) = anns.as_object_mut() {
+            if is_adopted {
                 amap.insert(
                     PROVISIONED_BY_ANNOTATION.to_owned(),
                     Value::String(LOCAL_PATH_PROVISIONER.to_owned()),
+                );
+            } else if let Some(node) = export_node.as_deref() {
+                // F-036: a truthful RustKube marker (never local-path's
+                // provisioned-by) so a later re-cutover can restore this PV.
+                amap.insert(
+                    EXPORTED_LOCAL_PV_ANNOTATION.to_owned(),
+                    Value::String(exported_marker_value(node, path)),
+                );
+                amap.insert(
+                    EXPORTED_LOCAL_PV_UID_ANNOTATION.to_owned(),
+                    Value::String(pv.metadata.uid.clone()),
                 );
             }
         }

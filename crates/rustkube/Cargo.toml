@@ -33,6 +33,7 @@ rk-client-remote.workspace = true
 rk-cni.workspace = true
 rk-controller-manager.workspace = true
 rk-crd.workspace = true
+rk-csi-local.workspace = true
 rk-informer.workspace = true
 rk-kubelet.workspace = true
 # `rustkube agent`'s kubelet endpoint (`--kubelet-port`): the streaming server,
