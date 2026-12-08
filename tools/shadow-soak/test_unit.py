@@ -7532,6 +7532,11 @@ class MirrorPacingRenderTests(Base):
                                          "--run-as-user", "rkshadow", "--out", out, *extra])
         return rc, (read(out) if rc == 0 else stdout), err
 
+    def test_source_qps_floor_is_accepted(self) -> None:
+        rc, unit, err = self.render("--source-qps", "0.001")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("--source-qps 0.001", unit)
+
     def test_source_rate_flags_reach_the_exec_line_and_wrapper(self) -> None:
         rc, unit, err = self.render("--source-qps", "5", "--source-burst", "10")
         self.assertEqual(rc, 0, err)
@@ -7543,7 +7548,10 @@ class MirrorPacingRenderTests(Base):
         self.assertEqual(rc, 0, err)
         self.assertNotIn("--source-qps", unit)
         for extra in (["--source-burst", "5"], ["--source-qps", "0"], ["--source-qps", "nan"],
-                      ["--source-qps", "1", "--source-burst", "0"], ["--source-qps", "20000"]):
+                      ["--source-qps", "1", "--source-burst", "0"], ["--source-qps", "20000"],
+                      # F-054: below source.rs MIN_SOURCE_QPS (the mirror's pacer
+                      # would otherwise panic on an interval past Duration::MAX).
+                      ["--source-qps", "1e-20"], ["--source-qps", "5e-324"], ["--source-qps", "0.0009"]):
             with self.subTest(extra=extra):
                 rc, _, _ = self.render(*extra)
                 self.assertNotEqual(rc, 0)

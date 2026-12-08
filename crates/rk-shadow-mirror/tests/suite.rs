@@ -22346,3 +22346,43 @@ async fn cronjob_spawned_job_mirrors_with_manual_selector_without_422_or_drift()
     assert_eq!(proxy.non_get_violations(), 0, "{:?}", proxy.violations());
     proxy.shutdown().await;
 }
+
+/// F-054 (policy 21, shipped binary): a `--source-qps` below
+/// `MIN_SOURCE_QPS` (`1e-20`: an interval past `Duration::MAX`; `5e-324`: an
+/// infinite one) is a usage error (exit 2, the range in the message), never a
+/// pacer panic at startup; the floor itself parses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f054_binary_refuses_source_qps_below_the_floor_without_panicking() {
+    let bin = env!("CARGO_BIN_EXE_rk-shadow-mirror");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("absent.kubeconfig");
+    let run = |qps: &'static str| {
+        let missing = missing.clone();
+        async move {
+            tokio::process::Command::new(bin)
+                .arg("--source-kubeconfig")
+                .arg(&missing)
+                .arg("--target-kubeconfig")
+                .arg(&missing)
+                .args(["--source-qps", qps])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await
+                .expect("run rk-shadow-mirror")
+        }
+    };
+    for qps in ["1e-20", "5e-324", "0.0009"] {
+        let out = run(qps).await;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{qps}: {stderr}");
+        assert!(stderr.contains("--source-qps must be"), "{qps}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{qps}: {stderr}");
+    }
+    // The floor parses; the run then fails later on the absent kubeconfig
+    // (not a usage error, not a panic).
+    let out = run("0.001").await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(!stderr.contains("--source-qps must be"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}

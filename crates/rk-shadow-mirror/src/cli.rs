@@ -385,6 +385,12 @@ mod tests {
             &["--source-qps", "NaN"],
             &["--source-qps", "1", "--source-burst", "0"],
             &["--source-qps", "fast"],
+            // F-054: below the floor (an interval past `Duration::MAX`, or an
+            // infinite one) is a config error, never a startup panic.
+            &["--source-qps", "1e-20"],
+            &["--source-qps", "5e-324"],
+            &["--source-qps", "0.0009"],
+            &["--source-qps", "10000.5"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} must be refused");
         }
