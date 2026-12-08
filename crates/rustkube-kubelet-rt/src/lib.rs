@@ -1769,13 +1769,15 @@ pub fn map_event(
         EventKind::ContainerExited { id, .. } => (*id, RuntimeEventKind::ContainerExited),
         EventKind::ContainerRemoved(id) => (*id, RuntimeEventKind::ContainerRemoved),
     };
-    let owner = if kind == RuntimeEventKind::ContainerRemoved {
-        owners.remove(&id)
+    // The owner's UID is copied straight into the event's `String`: no
+    // intermediate `PodUid` clone per started / exited event.
+    let pod_uid = if kind == RuntimeEventKind::ContainerRemoved {
+        owners.remove(&id).map(|uid| uid.as_str().to_owned())
     } else {
-        owners.get(&id).cloned()
+        owners.get(&id).map(|uid| uid.as_str().to_owned())
     };
-    Some(owner.map_or_else(resync_all, |uid| RuntimeEvent {
-        pod_uid: uid.as_str().to_owned(),
+    Some(pod_uid.map_or_else(resync_all, |pod_uid| RuntimeEvent {
+        pod_uid,
         container_id: id.as_str().to_owned(),
         kind,
     }))
