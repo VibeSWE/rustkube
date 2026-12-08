@@ -542,34 +542,27 @@ impl DynDoc {
         for &(_, v) in entries {
             self.check_node_id(v)?;
         }
-        let mut owned: Vec<ObjectEntry> = Vec::with_capacity(entries.len());
+        // Stage the interned entries directly in the tail of the field arena (no
+        // temporary `Vec`), then sort + collapse duplicates in place.
+        let base = self.fields.len();
         for &(k, v) in entries {
-            let key = self.intern_str(k)?;
-            owned.push(ObjectEntry { key, value: v });
-        }
-        owned.sort_by(|a, b| self.str_span(a.key).cmp(self.str_span(b.key)));
-
-        let start = u32::try_from(self.fields.len())
-            .map_err(|_err| err_cold(ErrorKind::ArenaOverflow, "fields arena > u32"))?;
-        let mut count = 0u32;
-        let mut i = 0usize;
-        while let Some(&entry) = owned.get(i) {
-            let mut chosen = entry;
-            while let Some(&next) = owned.get(i + 1) {
-                if self.str_span(next.key) == self.str_span(entry.key) {
-                    chosen = next;
-                    i += 1;
-                } else {
-                    break;
+            let key = match self.intern_str(k) {
+                Ok(key) => key,
+                Err(e) => {
+                    self.fields.truncate(base);
+                    return Err(e);
                 }
-            }
-            self.fields.push(chosen);
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| err_cold(ErrorKind::ArenaOverflow, "object len > u32"))?;
-            i += 1;
+            };
+            self.fields.push(ObjectEntry { key, value: v });
         }
-        self.push_raw_node(DynNode::Object(Span { start, len: count }))
+        let Ok(start) = u32::try_from(base) else {
+            self.fields.truncate(base);
+            return Err(err_cold(ErrorKind::ArenaOverflow, "fields arena > u32"));
+        };
+        let count = sort_dedup_field_tail(&mut self.fields, base, &self.strings);
+        let len = u32::try_from(count)
+            .map_err(|_err| err_cold(ErrorKind::ArenaOverflow, "object len > u32"))?;
+        self.push_raw_node(DynNode::Object(Span { start, len }))
     }
 
     /// Inserts or replaces a single field `key` on object node `obj_id`.
@@ -606,44 +599,33 @@ impl DynDoc {
 
         let old_start = old_span.start as usize;
         let old_end = old_start.saturating_add(old_span.len as usize);
-        let mut merged: Vec<ObjectEntry> = Vec::with_capacity(
-            old_end
-                .saturating_sub(old_start)
-                .saturating_add(updates.len()),
-        );
-        if let Some(existing) = self.fields.get(old_start..old_end) {
-            merged.extend_from_slice(existing);
+        // Stage `existing ++ updates` directly in the tail of the field arena (no
+        // temporary `Vec`); the stable in-place sort keeps later `updates` entries after
+        // earlier existing entries for the same key (last-write-wins).
+        let base = self.fields.len();
+        if old_start <= old_end && old_end <= base {
+            self.fields.extend_from_within(old_start..old_end);
         }
         for &(k, v) in updates {
-            let key_span = self.intern_str(k)?;
-            merged.push(ObjectEntry {
+            let key_span = match self.intern_str(k) {
+                Ok(key_span) => key_span,
+                Err(e) => {
+                    self.fields.truncate(base);
+                    return Err(e);
+                }
+            };
+            self.fields.push(ObjectEntry {
                 key: key_span,
                 value: v,
             });
         }
-        // Stable sort keeps later `updates` entries after earlier existing entries for same key.
-        merged.sort_by(|a, b| self.str_span(a.key).cmp(self.str_span(b.key)));
-
-        let new_start = u32::try_from(self.fields.len())
-            .map_err(|_err| err_cold(ErrorKind::ArenaOverflow, "fields arena > u32"))?;
-        let mut count = 0u32;
-        let mut i = 0usize;
-        while let Some(&entry) = merged.get(i) {
-            let mut chosen = entry;
-            while let Some(&next) = merged.get(i + 1) {
-                if self.str_span(next.key) == self.str_span(entry.key) {
-                    chosen = next;
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            self.fields.push(chosen);
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| err_cold(ErrorKind::ArenaOverflow, "object len > u32"))?;
-            i += 1;
-        }
+        let Ok(new_start) = u32::try_from(base) else {
+            self.fields.truncate(base);
+            return Err(err_cold(ErrorKind::ArenaOverflow, "fields arena > u32"));
+        };
+        let count = sort_dedup_field_tail(&mut self.fields, base, &self.strings);
+        let count = u32::try_from(count)
+            .map_err(|_err| err_cold(ErrorKind::ArenaOverflow, "object len > u32"))?;
         if let Some(slot) = self.nodes.get_mut(obj_id.as_usize()) {
             *slot = DynNode::Object(Span {
                 start: new_start,
@@ -905,6 +887,55 @@ impl DynDoc {
         let end = start.saturating_add(span.len as usize);
         self.fields.get(start..end).unwrap_or(&[])
     }
+}
+
+/// Resolves `span` inside a string arena (`""` if out of bounds).
+#[inline]
+fn arena_str(strings: &str, span: StrSpan) -> &str {
+    let start = span.offset as usize;
+    let end = start.saturating_add(span.len as usize);
+    strings.get(start..end).unwrap_or("")
+}
+
+/// Canonicalizes the object entries staged in `fields[base..]`: stable sort by key,
+/// then collapse each run of equal keys to its *last* entry (last-write-wins), in
+/// place, truncating the arena to the survivors. Returns the surviving entry count.
+///
+/// Already strictly ascending tails (parser output, pruned or cloned objects) skip
+/// the sort entirely; the result is identical either way.
+fn sort_dedup_field_tail(fields: &mut Vec<ObjectEntry>, base: usize, strings: &str) -> usize {
+    let Some(tail) = fields.get_mut(base..) else {
+        return 0;
+    };
+    let strictly_sorted = tail
+        .windows(2)
+        .all(|w| matches!(w, [x, y] if arena_str(strings, x.key) < arena_str(strings, y.key)));
+    if strictly_sorted {
+        return tail.len();
+    }
+    tail.sort_by(|x, y| arena_str(strings, x.key).cmp(arena_str(strings, y.key)));
+    let mut kept = 0usize;
+    let mut read = 0usize;
+    while let Some(&entry) = tail.get(read) {
+        let run_key = arena_str(strings, entry.key);
+        let mut chosen = entry;
+        while let Some(&next) = tail.get(read + 1) {
+            if arena_str(strings, next.key) == run_key {
+                chosen = next;
+                read += 1;
+            } else {
+                break;
+            }
+        }
+        // `kept <= read`, so this never overwrites an entry that is still unread.
+        if let Some(slot) = tail.get_mut(kept) {
+            *slot = chosen;
+        }
+        kept += 1;
+        read += 1;
+    }
+    fields.truncate(base.saturating_add(kept));
+    kept
 }
 
 /// Borrowed zero-copy view of a single node inside a [`DynDoc`].
