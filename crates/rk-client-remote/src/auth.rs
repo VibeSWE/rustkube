@@ -18,17 +18,23 @@ use crate::config::{
 };
 use crate::url::encode_query_component;
 
+/// Pre-built sensitive `Authorization: Bearer <token>` header for a loaded
+/// token file. Requests clone it (a `Bytes` refcount bump), so the steady
+/// state builds no per-request `"Bearer "` buffer or `HeaderValue` copy.
 #[derive(Clone)]
 pub(crate) struct CachedToken {
-    token: Zeroizing<String>,
+    header: HeaderValue,
     loaded_at: Instant,
 }
 
 /// Thread-safe bearer token provider supporting static secrets and TTL-cached
 /// periodic reloading from disk (e.g. projected ServiceAccount token files).
+///
+/// Both variants hold the fully built sensitive `Authorization` header value
+/// (built once per token load) rather than the raw token.
 pub(crate) enum TokenProvider {
     None,
-    Static(Zeroizing<String>),
+    Static(HeaderValue),
     File {
         path: PathBuf,
         reload_interval: Duration,
@@ -66,8 +72,11 @@ impl TokenProvider {
         };
         match source {
             TokenSource::Static(raw) => {
+                // `sanitize_token` only admits bytes `0x21..=0x7e` and
+                // `>= 0x80`, all valid in a `HeaderValue`, so building the
+                // header here can never fail where a request could not.
                 let clean = sanitize_token(raw)?;
-                Ok(Self::Static(clean))
+                Ok(Self::Static(build_bearer_header(&clean)?))
             }
             TokenSource::File {
                 path,
@@ -75,7 +84,7 @@ impl TokenProvider {
             } => {
                 let initial = read_token_file_sync(path)?;
                 let cached = CachedToken {
-                    token: initial,
+                    header: build_bearer_header(&initial)?,
                     loaded_at: Instant::now(),
                 };
                 Ok(Self::File {
@@ -93,33 +102,34 @@ impl TokenProvider {
     pub(crate) async fn authorization_header(&self) -> Result<Option<HeaderValue>, ClientError> {
         match self {
             Self::None => Ok(None),
-            Self::Static(token) => build_bearer_header(token).map(Some),
+            Self::Static(header) => Ok(Some(header.clone())),
             Self::File {
                 path,
                 reload_interval,
                 cache,
                 refresh_lock,
             } => {
-                if let Some(tok) = read_fresh_cached_token(cache, *reload_interval) {
-                    return build_bearer_header(&tok).map(Some);
+                if let Some(header) = read_fresh_cached_header(cache, *reload_interval) {
+                    return Ok(Some(header));
                 }
 
                 // Serialize concurrent disk reloads so stale reads can never
                 // overwrite fresher credentials.
                 let _refresh_guard = refresh_lock.lock().await;
-                if let Some(tok) = read_fresh_cached_token(cache, *reload_interval) {
-                    return build_bearer_header(&tok).map(Some);
+                if let Some(header) = read_fresh_cached_header(cache, *reload_interval) {
+                    return Ok(Some(header));
                 }
 
                 // Perform async disk read strictly outside the sync RwLock.
                 let reloaded = read_token_file_async(path).await?;
                 let header = build_bearer_header(&reloaded)?;
+                drop(reloaded);
                 {
                     let mut guard = cache
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     *guard = Some(CachedToken {
-                        token: reloaded,
+                        header: header.clone(),
                         loaded_at: Instant::now(),
                     });
                 }
@@ -129,10 +139,10 @@ impl TokenProvider {
     }
 }
 
-fn read_fresh_cached_token(
+fn read_fresh_cached_header(
     cache: &RwLock<Option<CachedToken>>,
     reload_interval: Duration,
-) -> Option<Zeroizing<String>> {
+) -> Option<HeaderValue> {
     if reload_interval.is_zero() {
         return None;
     }
@@ -142,7 +152,7 @@ fn read_fresh_cached_token(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.as_ref().and_then(|entry| {
         let age = now.saturating_duration_since(entry.loaded_at);
-        (age < reload_interval).then(|| entry.token.clone())
+        (age < reload_interval).then(|| entry.header.clone())
     })
 }
 
