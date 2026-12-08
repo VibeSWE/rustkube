@@ -887,6 +887,20 @@ mod watch_timeout_tests {
     }
 }
 
+/// One watch event's encoded object (JSON without its trailing newline), or
+/// the in-stream `ERROR` frame of an encoding failure.
+fn event_body<M: Message>(m: &M, format: WireFormat) -> Result<Vec<u8>, WatchOut> {
+    match encode_msg(m, format, false) {
+        Ok(mut body) => {
+            if format == WireFormat::Json && body.last() == Some(&b'\n') {
+                body.pop();
+            }
+            Ok(body)
+        }
+        Err(e) => Err(error_out(&e)),
+    }
+}
+
 fn encode_event<M: Message>(
     event: EventType,
     m: &M,
@@ -894,24 +908,14 @@ fn encode_event<M: Message>(
     end: bool,
     format: WireFormat,
 ) -> WatchOut {
-    match encode_msg(m, format, false) {
-        Ok(mut body) => {
-            if format == WireFormat::Json && body.last() == Some(&b'\n') {
-                body.pop();
-            }
-            WatchOut {
-                event,
-                body,
-                resource_version: rv,
-                initial_events_end: end,
-            }
-        }
-        Err(e) => WatchOut {
-            event: EventType::Error,
-            body: encode_msg(e.status(), WireFormat::Json, false).unwrap_or_default(),
-            resource_version: String::new(),
-            initial_events_end: false,
+    match event_body(m, format) {
+        Ok(body) => WatchOut {
+            event,
+            body,
+            resource_version: rv,
+            initial_events_end: end,
         },
+        Err(out) => out,
     }
 }
 
@@ -925,12 +929,13 @@ pub(crate) fn error_out(e: &ApiError) -> WatchOut {
 }
 
 impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
-    /// Encodes `o` in the negotiated target.
-    fn encode_obj(&mut self, event: EventType, o: &K, bookmark: bool, end: bool) -> WatchOut {
+    /// Encodes `o` in the negotiated target. `o` is the event's own (owned)
+    /// object: once encoded, its `resourceVersion` String moves into the
+    /// frame instead of being cloned.
+    fn encode_obj(&mut self, event: EventType, o: &mut K, bookmark: bool, end: bool) -> WatchOut {
         let f = self.format;
-        let rv = o.meta().resource_version.clone();
-        match self.target {
-            Target::Object => encode_event(event, o, rv, end, f),
+        let body = match self.target {
+            Target::Object => event_body(&*o, f),
             Target::Table => {
                 self.table.now_unix = self.clock.now().unix_seconds();
                 let t = if bookmark {
@@ -940,30 +945,30 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
                     // `k8s.io/initial-events-end` annotation), kept even for
                     // `includeObject=None` when that annotation is present.
                     let meta = ListMeta {
-                        resource_version: rv.clone(),
+                        resource_version: o.meta().resource_version.clone(),
                         ..ListMeta::default()
                     };
                     let mut opts = self.table;
                     if end && opts.include_object == IncludeObject::None {
                         opts.include_object = IncludeObject::Metadata;
                     }
-                    K::table(core::slice::from_ref(o), Some(&meta), &opts)
+                    K::table(core::slice::from_ref(&*o), Some(&meta), &opts)
                 } else {
-                    K::table(core::slice::from_ref(o), None, &self.table)
+                    K::table(core::slice::from_ref(&*o), None, &self.table)
                 };
-                let out = match t {
-                    Ok(t) => encode_event(event, &t, rv, end, f),
+                let body = match t {
+                    Ok(t) => event_body(&t, f),
                     Err(e) => return error_out(&ApiError::wire(&e)),
                 };
                 self.table.no_headers = true;
-                out
+                body
             }
             Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
                 let mut body = Vec::new();
                 let r = if f == WireFormat::Protobuf {
-                    rk_wire::encode_partial_protobuf(o, self.table.meta_version, &mut body)
+                    rk_wire::encode_partial_protobuf(&*o, self.table.meta_version, &mut body)
                 } else {
-                    rk_wire::encode_partial_json(o, self.table.meta_version, &mut body)
+                    rk_wire::encode_partial_json(&*o, self.table.meta_version, &mut body)
                 };
                 if let Err(e) = r {
                     return error_out(&ApiError::wire(&e));
@@ -971,27 +976,33 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
                 if f == WireFormat::Json && body.last() == Some(&b'\n') {
                     body.pop();
                 }
-                WatchOut {
-                    event,
-                    body,
-                    resource_version: rv,
-                    initial_events_end: end,
-                }
+                Ok(body)
             }
+        };
+        match body {
+            Ok(body) => WatchOut {
+                event,
+                body,
+                resource_version: core::mem::take(&mut o.meta_mut().resource_version),
+                initial_events_end: end,
+            },
+            Err(out) => out,
         }
     }
 
     fn encode_item(&mut self, item: WatchItem<K>) -> WatchOut {
         match item {
-            WatchItem::Added(o) => self.encode_obj(EventType::Added, &o, false, false),
-            WatchItem::Modified(o) => self.encode_obj(EventType::Modified, &o, false, false),
-            WatchItem::Deleted(o) => self.encode_obj(EventType::Deleted, &o, false, false),
+            WatchItem::Added(mut o) => self.encode_obj(EventType::Added, &mut o, false, false),
+            WatchItem::Modified(mut o) => {
+                self.encode_obj(EventType::Modified, &mut o, false, false)
+            }
+            WatchItem::Deleted(mut o) => self.encode_obj(EventType::Deleted, &mut o, false, false),
             WatchItem::Bookmark {
                 rev,
                 initial_events_end,
             } => {
-                let b = bookmark_object::<K>(rev, initial_events_end);
-                self.encode_obj(EventType::Bookmark, &b, true, initial_events_end)
+                let mut b = bookmark_object::<K>(rev, initial_events_end);
+                self.encode_obj(EventType::Bookmark, &mut b, true, initial_events_end)
             }
             WatchItem::Error(s) => {
                 encode_event(EventType::Error, &*s, String::new(), false, self.format)
@@ -2222,7 +2233,8 @@ where
                 it.stamp_type_meta();
                 raw.push(RawItem {
                     body: encode_msg(&it, n.format, false)?,
-                    resource_version: it.meta().resource_version.clone(),
+                    // Encoded: the owned item's String moves (no clone).
+                    resource_version: core::mem::take(&mut it.meta_mut().resource_version),
                 });
             }
             return Ok(RestReply::List(RawList {
