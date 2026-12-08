@@ -2846,3 +2846,200 @@ fn probe_historical_pagination_overlay_deltas_visited() {
         "OVERLAY_DELTAS_VISITED measured {n}"
     );
 }
+
+/// One random single-delta write under `/a/` or `/b/`: a put, or a delete of a
+/// live key.
+fn churn(s: &MvccCacher, seed: &mut u64) {
+    let n = mix(seed);
+    let k = format!(
+        "/{}/{:03}",
+        if n % 3 == 0 { 'b' } else { 'a' },
+        (n >> 8) % 61
+    );
+    if n % 5 == 0 && s.get_sync(k.as_bytes(), None).unwrap().0.is_some() {
+        del(s, &k);
+    } else {
+        put(s, &k, &format!("v{n}"));
+    }
+}
+
+/// Brute-force historical page source: every entry of `prefix` after `after` in
+/// the snapshot captured while its revision was the head.
+fn brute_after(snap: &Snapshot, prefix: &[u8], after: Option<&[u8]>) -> Vec<KvEntry> {
+    snap.iter_prefix(prefix)
+        .filter(|e| after.is_none_or(|a| e.key.as_ref() > a))
+        .map(|e| KvEntry::clone(e))
+        .collect()
+}
+
+/// Lease-cached reverse-delta overlay equivalence: historical pages equal a
+/// brute-force listing of the snapshot captured while their revision was the head,
+/// with writes (puts, deletes, re-creates) between pages (cache extension), several
+/// prefixes sharing one lease (rebuild on prefix mismatch) and two revisions
+/// leased at once (a cache is never served for another revision). A lone cursor's
+/// continuation visits only the deltas committed since its previous page, and the
+/// cache dies with the lease (last page, `unpin`, compaction).
+#[test]
+fn cached_overlay_pagination_matches_brute_force_under_interleaved_writes() {
+    struct Cursor {
+        prefix: &'static [u8],
+        snap: Arc<Snapshot>,
+        after: Option<Bytes>,
+        done: bool,
+    }
+    let s = MvccCacher::new();
+    let mut seed = 0x0c0f_fee0_u64;
+    for _ in 0..400 {
+        churn(&s, &mut seed);
+    }
+    let snap_a = s.snapshot();
+    for _ in 0..50 {
+        churn(&s, &mut seed);
+    }
+    let snap_b = s.snapshot();
+    for _ in 0..50 {
+        churn(&s, &mut seed);
+    }
+    fn cursor(prefix: &'static [u8], snap: &Arc<Snapshot>) -> Cursor {
+        Cursor {
+            prefix,
+            snap: snap.clone(),
+            after: None,
+            done: false,
+        }
+    }
+    let mut cursors = vec![
+        cursor(b"/a/", &snap_a),
+        cursor(b"/b/", &snap_a),
+        cursor(b"/a/", &snap_b),
+        cursor(b"/", &snap_b),
+    ];
+    let mut pages = 0usize;
+    while cursors.iter().any(|c| !c.done) {
+        for c in cursors.iter_mut().filter(|c| !c.done) {
+            let limit = usize::try_from(mix(&mut seed) % 7 + 1).unwrap();
+            let rev = c.snap.revision();
+            let p = s
+                .list_page_counted(c.prefix, c.after.as_deref(), limit, Some(rev))
+                .unwrap();
+            let want = brute_after(&c.snap, c.prefix, c.after.as_deref());
+            let take = want.len().min(limit);
+            let more = want.len() > limit;
+            assert_eq!(p.page.rev, rev);
+            assert_eq!(p.page.entries.as_slice(), &want[..take]);
+            assert_eq!(
+                p.page.continue_after,
+                more.then(|| want[take - 1].key.clone())
+            );
+            assert_eq!(
+                p.remaining_item_count,
+                u64::try_from(want.len() - take).unwrap()
+            );
+            assert_eq!(p.page.remaining_item_count, Some(p.remaining_item_count));
+            c.after = p.page.continue_after;
+            c.done = c.after.is_none();
+            pages += 1;
+            // Every cached overlay belongs to its own lease's revision.
+            let head = s.current_revision().get();
+            for pin in &lock(&s.core.pins).pins {
+                if let Some(ov) = &pin.overlay {
+                    assert_eq!(ov.rev, pin.rev);
+                    assert!(ov.rev < ov.head && ov.head <= head);
+                }
+            }
+            // Writes between pages: the next continuation extends its overlay.
+            for _ in 0..mix(&mut seed) % 4 {
+                churn(&s, &mut seed);
+            }
+        }
+    }
+    assert!(pages > 20, "pagination is not vacuous: {pages} pages");
+
+    // A lone cursor visits only the deltas committed since its previous page.
+    let snap = s.snapshot();
+    let at = snap.revision();
+    for _ in 0..40 {
+        churn(&s, &mut seed);
+    }
+    let visited = || s.core.overlay_deltas_visited.load(Ordering::Relaxed);
+    let cached = || {
+        lock(&s.core.pins)
+            .pins
+            .iter()
+            .any(|p| p.rev == at.get() && p.overlay.is_some())
+    };
+    let base = visited();
+    let first = s.list_page_counted(b"/", None, 4, Some(at)).unwrap();
+    assert_eq!(visited() - base, 40, "first page scans `(at, head]` once");
+    assert!(cached());
+    let all = brute_after(&snap, b"/", None);
+    assert_eq!(first.page.entries.as_slice(), &all[..4]);
+    let mut want_rest = all.len() - 4;
+    assert_eq!(
+        first.remaining_item_count,
+        u64::try_from(want_rest).unwrap()
+    );
+    let mut after = first.page.continue_after;
+    let mut drop_checked = false;
+    while let Some(a) = after {
+        let writes = mix(&mut seed) % 4;
+        for _ in 0..writes {
+            churn(&s, &mut seed);
+        }
+        let base = visited();
+        let p = s
+            .list_page_counted(b"/", Some(&a[..]), 4, Some(at))
+            .unwrap();
+        assert_eq!(visited() - base, writes, "extension visits only new deltas");
+        let want = brute_after(&snap, b"/", Some(&a[..]));
+        assert_eq!(p.page.entries.as_slice(), &want[..want.len().min(4)]);
+        want_rest -= p.page.entries.len();
+        assert_eq!(p.remaining_item_count, u64::try_from(want_rest).unwrap());
+        after = p.page.continue_after;
+        if after.is_none() {
+            // The last page drops the overlay; the lease itself lives on.
+            assert!(!cached());
+            assert!(lock(&s.core.pins).pins.iter().any(|p| p.rev == at.get()));
+        } else if !drop_checked && want_rest > 8 {
+            // `unpin` drops the cache with the lease: the continuation is a 410
+            // and a fresh page rebuilds from `(at, head]`.
+            drop_checked = true;
+            s.unpin(at);
+            assert!(!cached());
+            assert!(is_410(s.list_page_counted(
+                b"/",
+                after.as_deref(),
+                4,
+                Some(at)
+            )));
+            let a = after.clone().unwrap();
+            let base = visited();
+            let head = s.current_revision().get();
+            let p = s
+                .list_page_counted_opts(
+                    b"/",
+                    ListPageOpts {
+                        bound: ListBound::After(&a[..]),
+                        limit: 4,
+                        at: Some(at),
+                        require_lease: false,
+                    },
+                )
+                .unwrap();
+            assert_eq!(visited() - base, head - at.get(), "rebuilt from scratch");
+            let want = brute_after(&snap, b"/", Some(&a[..]));
+            assert_eq!(p.page.entries.as_slice(), &want[..want.len().min(4)]);
+            want_rest -= p.page.entries.len();
+            assert_eq!(p.remaining_item_count, u64::try_from(want_rest).unwrap());
+            assert!(cached(), "the fresh page re-leased and cached");
+            after = p.page.continue_after;
+        }
+    }
+    assert!(drop_checked);
+    // Compaction drops every lease and its cache.
+    let p = s.list_page_counted(b"/", None, 1, Some(at)).unwrap();
+    assert!(p.page.continue_after.is_some() && cached());
+    s.compact_sync(s.current_revision());
+    assert!(!cached());
+    assert_eq!(s.stats().pins, 0);
+}
