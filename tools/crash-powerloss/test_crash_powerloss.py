@@ -3893,9 +3893,38 @@ class RuntimeChecker:
                 time.sleep(0.2)
         return -1, None
 
+    def wait_default_service_account(self, kube: KubeClient) -> None:
+        """Block (<= ready_timeout) until `ServiceAccount/default` exists in `self.ns`.
+
+        A just-started apiserver materializes the namespace's default ServiceAccount
+        asynchronously; a pod create that races it is rejected by ServiceAccount
+        admission (a spurious 403/400 right after startup). Transport errors, 404 and
+        transient 429/5xx are retried; any other status fails at once."""
+        path = f"/api/v1/namespaces/{self.ns}/serviceaccounts/default"
+        deadline = time.monotonic() + self.ready_timeout
+        last = ""
+        while True:
+            try:
+                st, body = kube.get(path, timeout=10.0)
+            except TRANSPORT_ERRORS as e:
+                last = f"transport error: {type(e).__name__}"
+            else:
+                if st == 200:
+                    return
+                if st != 404 and st != 429 and st < 500:
+                    raise VerificationError(f"ServiceAccount/default lookup failed: {api_error_summary(st, body)}")
+                last = f"HTTP {st}"
+            if time.monotonic() >= deadline:
+                raise VerificationError(
+                    f"ServiceAccount/default never appeared in namespace {self.ns} within {self.ready_timeout}s ({last})"
+                )
+            time.sleep(0.25)
+
     def setup(self, kube: KubeClient) -> None:
-        """Baseline (no pod) -> create sentinel -> wait Running+Ready -> steady-state snapshot."""
+        """Baseline (no pod) -> wait ServiceAccount/default -> create sentinel -> wait
+        Running+Ready -> steady-state snapshot."""
         self.baseline = self._snapshot()
+        self.wait_default_service_account(kube)
         st, body = kube.request("POST", f"/api/v1/namespaces/{self.ns}/pods", build_sentinel_pod(self.ns, self.name, self.image))
         if st not in (200, 201):
             raise VerificationError(f"sentinel pod create failed: {api_error_summary(st, body)}")

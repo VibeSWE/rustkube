@@ -3602,6 +3602,69 @@ class TestRealRuntimeGateMode(unittest.TestCase):
         p4["status"]["conditions"][0]["status"] = "False"
         self.assertIsNone(h.sentinel_identity(p4)[0])
 
+    READY_POD = {
+        "metadata": {"uid": "u"},
+        "status": {
+            "phase": "Running", "podIP": "10.1.0.5", "conditions": [{"type": "Ready", "status": "True"}],
+            "containerStatuses": [{"name": "s", "containerID": "rk://a", "restartCount": 0, "ready": True,
+                                   "state": {"running": {"startedAt": "t0"}}}],
+        },
+    }
+
+    def _sa_kube(self, sa_replies: list[Any]) -> Any:
+        """Fake client: ServiceAccount/default GETs pop `sa_replies` (a status or an
+        exception; the last one repeats); pod create/GET always succeed. `calls` keeps order."""
+        pod = self.READY_POD
+
+        class _SaKube:
+            calls: list[tuple[str, str]] = []
+
+            def get(self, path: str, timeout: float = 15.0) -> tuple[int, Any]:
+                self.calls.append(("GET", path))
+                if path.endswith("/serviceaccounts/default"):
+                    r = sa_replies.pop(0) if len(sa_replies) > 1 else sa_replies[0]
+                    if isinstance(r, BaseException):
+                        raise r
+                    return r, {"kind": "Status", "code": r}
+                return 200, pod
+
+            def request(self, method: str, path: str, body: Any = None, **_kw: Any) -> tuple[int, Any]:
+                self.calls.append((method, path))
+                return 201, pod
+
+        return _SaKube()
+
+    def _checker(self, timeout: float) -> Any:
+        return h.RuntimeChecker("cpl", "img", [], [], timeout, 0.0, snapshot=lambda: {"entries": [], "mounts": []})
+
+    def test_sentinel_waits_for_default_service_account(self) -> None:
+        kube = self._sa_kube([404, ConnectionResetError("reset"), 404, 503, 200])
+        rc = self._checker(15.0)
+        rc.setup(kube)
+        sa = "/api/v1/namespaces/cpl/serviceaccounts/default"
+        post = ("POST", "/api/v1/namespaces/cpl/pods")
+        self.assertEqual(kube.calls.count(post), 1)
+        first_post = kube.calls.index(post)
+        sa_gets = [i for i, c in enumerate(kube.calls) if c == ("GET", sa)]
+        self.assertEqual(len(sa_gets), 5, kube.calls)
+        self.assertLess(max(sa_gets), first_post, "sentinel pod created before ServiceAccount/default existed")
+        self.assertIsNotNone(rc.identity)
+
+    def test_sentinel_default_service_account_timeout_and_hard_error(self) -> None:
+        kube = self._sa_kube([404])
+        rc = self._checker(0.6)
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(h.VerificationError, "ServiceAccount/default never appeared.*HTTP 404"):
+            rc.setup(kube)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertGreater(len(kube.calls), 1)
+        self.assertNotIn("POST", [m for m, _ in kube.calls])
+        # A non-transient status (auth broken) fails at once, still without a pod create.
+        kube = self._sa_kube([403])
+        with self.assertRaisesRegex(h.VerificationError, "ServiceAccount/default lookup failed"):
+            self._checker(15.0).setup(kube)
+        self.assertEqual([m for m, _ in kube.calls], ["GET"])
+
     def test_resource_snapshot_and_leaks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -3632,7 +3695,8 @@ class TestRealRuntimeGateMode(unittest.TestCase):
 
     def test_e2e_real_runtime_counts_for_gate(self) -> None:
         with fake_env() as env, mock.patch.object(h, "TARGET_INJECTED_CRASHES", 1):
-            code, rep, rt = self._real_run(env)
+            # Fresh apiserver: ServiceAccount/default is 404 (and pod create 403) at first.
+            code, rep, rt = self._real_run(env, {"sa_missing_gets": 3})
             self.assertEqual(code, h.EXIT_PASS, diag(rep))
             self.assertEqual((rep["outcome"], rep["counts_for_gate"], rep["gate_gaps"]), ("PASS", True, []), diag(rep))
             rc = scen(rep, "kill")["runtime_checks"]

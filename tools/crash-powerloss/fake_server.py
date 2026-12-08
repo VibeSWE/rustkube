@@ -92,6 +92,8 @@ PATH_RE = re.compile(
 )
 
 
+SA_RE = re.compile(r"^/api/v1/namespaces/(?P<ns>[a-z0-9-]+)/serviceaccounts/default$")
+SA_MISSING_GETS = [int(FAULTS.get("sa_missing_gets") or 0)]  # 404s before ServiceAccount/default "appears"
 POD_RE = re.compile(r"^/api/v1/namespaces/(?P<ns>[a-z0-9-]+)/pods(?:/(?P<name>[a-z0-9.-]+))?$")
 PODS: dict[str, dict[str, Any]] = {}
 PODS_LOCK = threading.Lock()
@@ -426,6 +428,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         ns, name = m.group("ns"), m.group("name")
         if method == "POST" and not name:
             body = self._body()
+            if SA_MISSING_GETS[0] > 0:  # ServiceAccount admission: default SA not materialized yet
+                self._status(403, "Forbidden")
+                return True
             name = body["metadata"]["name"]
             key = f"{ns}/{name}"
             with PODS_LOCK:
@@ -477,6 +482,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self._pod_request("GET"):
             return
         path = urlsplit(self.path).path
+        sa = SA_RE.match(path)
+        if sa is not None:
+            if SA_MISSING_GETS[0] > 0:
+                SA_MISSING_GETS[0] -= 1
+                return self._status(404, "NotFound")
+            return self._send(200, {"apiVersion": "v1", "kind": "ServiceAccount",
+                                    "metadata": {"name": "default", "namespace": sa.group("ns")}})
         if path == "/readyz":
             return self._send(200, b"ok")
         if path == "/version":

@@ -12,8 +12,11 @@
 //!   `fstat` as a regular file, so a pre-planted FIFO/device can never stall or
 //!   redirect the rt event loop. All later rotation I/O is relative to the same
 //!   directory fd.
-//! * **Permissions:** directory `0750`, files `0640`, tightened with `fchmod` on the fd
-//!   every (re)open (no path TOCTOU, umask cannot widen them).
+//! * **Permissions:** a directory/file rt *creates* gets exactly `0750`/`0640`
+//!   (`fchmod` on the fd, so umask cannot change it). An *existing* one is only ever
+//!   **tightened** on (re)open: bits outside `0750`/`0640` are cleared, none is added,
+//!   so an operator's stricter `0700` dir or `0600` file survives an rt restart
+//!   (`test-crash-powerloss` permission preservation). All via the fd, no path TOCTOU.
 //! * **Rotation:** before appending a batch that would push the file over
 //!   `max_size`, rt `renameat2(RENAME_NOREPLACE)`s `<log>` →
 //!   `<log>.<YYYYMMDD-HHMMSS.nnnnnnnnn>` and opens a fresh `<log>`
@@ -223,42 +226,95 @@ fn escape(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, what)
 }
 
-/// Opens (creating, `0750`) one directory component below `parent`, refusing symlinks,
-/// and tightens it via `fchmod` on the opened fd.
-fn open_subdir(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<OwnedFd> {
-    match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(LOG_DIR_MODE)) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-        Err(e) => return Err(e.into()),
+/// Tighten-only mode fix-up of an *existing* inode: clears every permission bit of
+/// `st_mode` outside `allowed` (incl. setuid/setgid/sticky) and never adds one, so a
+/// stricter pre-existing mode (`0700` dir, `0600` file) is preserved and only a wider
+/// one (`0777`, `0755`, `0666`) is narrowed. No syscall when nothing changes.
+fn tighten_mode(fd: BorrowedFd<'_>, st_mode: u32, allowed: u32) -> io::Result<()> {
+    let cur = st_mode & 0o7777;
+    let target = cur & allowed;
+    if target != cur {
+        rustix::fs::fchmod(fd, Mode::from_raw_mode(target))?;
     }
+    Ok(())
+}
+
+/// Opens one directory component below `parent`, refusing symlinks. A directory this
+/// call creates gets exactly `0750` (`fchmod` on the opened fd); an existing one is only
+/// tightened ([`tighten_mode`]), never widened.
+fn open_subdir(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<OwnedFd> {
+    let created = match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(LOG_DIR_MODE)) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::EXIST) => false,
+        Err(e) => return Err(e.into()),
+    };
     let fd = rustix::fs::openat(
         parent,
         name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    rustix::fs::fchmod(&fd, Mode::from_raw_mode(LOG_DIR_MODE))?;
+    if created {
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(LOG_DIR_MODE))?;
+    } else {
+        let st = rustix::fs::fstat(&fd)?;
+        tighten_mode(fd.as_fd(), st.st_mode, LOG_DIR_MODE)?;
+    }
     Ok(fd)
 }
 
 /// Opens the log file `name` in `dir`: `O_NOFOLLOW|O_NONBLOCK` (a FIFO without a reader
-/// fails with `ENXIO` instead of blocking), then it must be a regular file.
+/// fails with `ENXIO` instead of blocking), then it must be a regular file. A file this
+/// call creates gets exactly `0640`; an existing one is only tightened, never widened.
+/// `exclusive` (rotation) always creates (`O_CREAT|O_EXCL`).
 fn open_log_at(dir: BorrowedFd<'_>, name: &OsStr, exclusive: bool) -> io::Result<File> {
-    let mut fl = OFlags::WRONLY
-        | OFlags::CREATE
-        | OFlags::APPEND
-        | OFlags::NOFOLLOW
-        | OFlags::NONBLOCK
-        | OFlags::CLOEXEC;
-    if exclusive {
-        fl |= OFlags::EXCL;
-    }
-    let fd = rustix::fs::openat(dir, name, fl, Mode::from_raw_mode(LOG_FILE_MODE))?;
+    let fl =
+        OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let (fd, created) = if exclusive {
+        let fd = rustix::fs::openat(
+            dir,
+            name,
+            fl | OFlags::CREATE | OFlags::EXCL,
+            Mode::from_raw_mode(LOG_FILE_MODE),
+        )?;
+        (fd, true)
+    } else {
+        open_or_create(dir, name, fl)?
+    };
     let st = rustix::fs::fstat(&fd)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(escape("log path is not a regular file"));
     }
-    rustix::fs::fchmod(&fd, Mode::from_raw_mode(LOG_FILE_MODE))?;
+    if created {
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(LOG_FILE_MODE))?;
+    } else {
+        tighten_mode(fd.as_fd(), st.st_mode, LOG_FILE_MODE)?;
+    }
     Ok(File::from(fd))
+}
+
+/// `O_CREAT` that reports whether the file was created: open the existing file, else
+/// create it `O_EXCL` (a dangling symlink fails with `EEXIST` and is never followed).
+/// Bounded retry if the name appears/disappears between the two `openat`s.
+fn open_or_create(dir: BorrowedFd<'_>, name: &OsStr, fl: OFlags) -> io::Result<(OwnedFd, bool)> {
+    for _ in 0..4 {
+        match rustix::fs::openat(dir, name, fl, Mode::empty()) {
+            Ok(fd) => return Ok((fd, false)),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+        match rustix::fs::openat(
+            dir,
+            name,
+            fl | OFlags::CREATE | OFlags::EXCL,
+            Mode::from_raw_mode(LOG_FILE_MODE),
+        ) {
+            Ok(fd) => return Ok((fd, true)),
+            Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(rustix::io::Errno::EXIST.into())
 }
 
 /// Rotation policy.
@@ -287,7 +343,8 @@ pub struct CriLog {
 }
 
 impl CriLog {
-    /// Opens (creating `0640`, directories below `root` `0750`) `path` for appending.
+    /// Opens (creating `0640`, directories below `root` `0750`; existing ones are only
+    /// tightened to at most those modes, never widened) `path` for appending.
     /// `path` must be strictly below `root` (rt's `--log-root`, operator-controlled and
     /// created if missing); see the module docs for the symlink/FIFO guarantees.
     ///
@@ -823,6 +880,106 @@ mod tests {
             std::fs::metadata(&wide).unwrap().permissions().mode() & 0o777,
             LOG_FILE_MODE
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Restart permission preservation (`test-crash-powerloss`): an existing directory
+    /// below the root is only ever tightened to `0750`, never widened — a `0700` dir stays
+    /// `0700`, `0777`/`0755` (and setgid) narrow to `0750` — while a dir rt creates is
+    /// exactly `0750` whatever the umask.
+    #[test]
+    fn subdir_mode_is_tighten_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir("dirmode");
+        std::fs::create_dir_all(&root).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let policy = RotationPolicy {
+            max_size: 0,
+            max_files: 1,
+        };
+        for (sub, before, after) in [
+            ("strict", 0o700, 0o700),
+            ("open", 0o777, 0o750),
+            ("std", 0o755, 0o750),
+            ("exact", 0o750, 0o750),
+            ("grp", 0o2770, 0o750),
+            ("none", 0o500, 0o500),
+        ] {
+            let d = root.join(sub);
+            std::fs::create_dir(&d).unwrap();
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(before)).unwrap();
+            assert_eq!(mode(&d), before, "{sub}: setup");
+            // Re-open twice: a restart must not drift the mode either way.
+            for _ in 0..2 {
+                let r = CriLog::open(&root, &d.join("c").join("0.log"), policy);
+                if before & 0o200 != 0 {
+                    r.unwrap();
+                }
+                assert_eq!(mode(&d), after, "{sub}: {before:o} -> {after:o}");
+            }
+        }
+        // `strict/c` was created by rt below a `0700` parent: exactly `0750` itself.
+        assert_eq!(mode(&root.join("strict").join("c")), LOG_DIR_MODE);
+        // A freshly created chain is exactly 0750 / 0640 (fchmod, not umask-dependent).
+        let fresh = root.join("new").join("deeper");
+        CriLog::open(&root, &fresh.join("0.log"), policy).unwrap();
+        assert_eq!(mode(&root.join("new")), LOG_DIR_MODE);
+        assert_eq!(mode(&fresh), LOG_DIR_MODE);
+        assert_eq!(mode(&fresh.join("0.log")), LOG_FILE_MODE);
+        let _ = std::fs::set_permissions(root.join("none"), std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Same tighten-only rule for the log file: an existing `0600` log stays `0600`,
+    /// `0666`/`0644`/setuid narrow into `0640`, `0604` loses only other-read; a file rt
+    /// creates (open or rotation) is exactly `0640`.
+    #[test]
+    fn log_file_mode_is_tighten_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("filemode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let policy = RotationPolicy {
+            max_size: 0,
+            max_files: 1,
+        };
+        for (name, before, after) in [
+            ("strict.log", 0o600, 0o600),
+            ("wide.log", 0o666, 0o640),
+            ("std.log", 0o644, 0o640),
+            ("other.log", 0o604, 0o600),
+            ("suid.log", 0o4640, 0o640),
+            ("exact.log", 0o640, 0o640),
+        ] {
+            let f = dir.join(name);
+            std::fs::write(&f, b"x").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(before)).unwrap();
+            for _ in 0..2 {
+                let log = CriLog::open(&dir, &f, policy).unwrap();
+                assert_eq!(log.size(), 1, "{name}: existing content kept");
+                assert_eq!(mode(&f), after, "{name}: {before:o} -> {after:o}");
+            }
+        }
+        let fresh = dir.join("fresh.log");
+        CriLog::open(&dir, &fresh, policy).unwrap();
+        assert_eq!(mode(&fresh), LOG_FILE_MODE);
+        // Rotation opens `O_CREAT|O_EXCL`: the new live file is exactly 0640 even when
+        // the rotated-away one was stricter.
+        let rot = dir.join("rot.log");
+        std::fs::write(&rot, b"").unwrap();
+        std::fs::set_permissions(&rot, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let small = RotationPolicy {
+            max_size: 64,
+            max_files: 2,
+        };
+        let mut log = CriLog::open(&dir, &rot, small).unwrap();
+        assert_eq!(mode(&rot), 0o600);
+        let mut rec = Vec::new();
+        push_cri_line(&mut rec, UNIX_EPOCH, StreamKind::Stdout, true, &[b'a'; 40]);
+        log.append(&rec, UNIX_EPOCH + Duration::new(1, 0)).unwrap();
+        log.append(&rec, UNIX_EPOCH + Duration::new(2, 0)).unwrap();
+        assert!(log.rotations >= 1);
+        assert_eq!(mode(&rot), LOG_FILE_MODE);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
