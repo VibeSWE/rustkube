@@ -9,7 +9,8 @@
 #   tools/release-candidate/run.sh verify --rc <manifest.json> --bin-dir <dir> [--binaries a,b]
 #   tools/release-candidate/run.sh record --rc <manifest.json> --gate <id> --verdict PASS|FAIL|INCOMPLETE --log-ref <ref>
 #   tools/release-candidate/run.sh record-conformance --rc <manifest.json> --run-dir <nightly/<date>-<sha8>>
-#   tools/release-candidate/run.sh status --rc <manifest.json>   # exit 0 only if every cutover gate qualifies
+#   tools/release-candidate/run.sh status --rc <manifest.json>   # exit 0 only if every gate qualifies, no unwaived FAIL
+#   tools/release-candidate/run.sh waive --rc <manifest.json> --fail-id <id> --reason <why> --by supervisor
 #   tools/release-candidate/run.sh --self-test
 set -euo pipefail
 

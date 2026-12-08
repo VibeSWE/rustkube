@@ -107,6 +107,8 @@ shutdown_failures = ha.shutdown_failures
 skew_install = ha.skew_install
 
 GATE = "three-node-ha"
+#: `--leader-kills N` records against its own required RC gate (policy 18, supervisor 2026-12-08).
+LEADER_KILLS_GATE = "three-node-ha-leader-kills"
 KUBECTL_SLOT = "1.37"
 VOTER_IDS = (1, 2, 3)
 WORKER_NODE = "rk-ha-worker"
@@ -1267,7 +1269,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             _load_rc_hook().record_rc(
                 args.rc,
-                GATE,
+                LEADER_KILLS_GATE if args.leader_kills is not None else GATE,
                 "PASS" if report.get("ok") else "FAIL",
                 str(args.report_out or "stdout"),
                 counts_for_gate=bool(report.get("ok")),

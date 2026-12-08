@@ -132,10 +132,29 @@
         },
         "notes": { "type": "string" }
       }
+    },
+    "waiverEntry": {
+      "description": "Supervisor waiver of ONE recorded FAIL (rc.py waive); status is fail-closed on every unwaived FAIL.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "kind", "rc_id", "manifest_sha256", "commit", "gate", "waives", "reason", "waived_by", "date_utc"],
+      "properties": {
+        "schema": { "const": 1 },
+        "kind": { "const": "waiver" },
+        "rc_id": { "$ref": "#/$defs/rcId" },
+        "manifest_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "commit": { "$ref": "#/$defs/commitHex" },
+        "gate": { "type": "string", "minLength": 1 },
+        "waives": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        "reason": { "type": "string", "minLength": 20 },
+        "waived_by": { "type": "string", "minLength": 1 },
+        "date_utc": { "type": "string", "format": "date-time" }
+      }
     }
   },
   "oneOf": [
     { "$ref": "#/$defs/manifest" },
-    { "$ref": "#/$defs/resultEntry" }
+    { "$ref": "#/$defs/resultEntry" },
+    { "$ref": "#/$defs/waiverEntry" }
   ]
 }
