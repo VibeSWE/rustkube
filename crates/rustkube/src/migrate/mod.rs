@@ -32,6 +32,12 @@ pub mod bolt;
 pub mod bundle;
 pub mod ctb;
 pub mod dra;
+pub mod export;
+pub mod export_bolt;
+pub mod export_cli;
+pub mod export_convert;
+pub mod export_manifest;
+pub mod export_secrets;
 pub mod hpa;
 pub mod plan;
 pub mod source;
@@ -289,11 +295,19 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             USAGE,
         );
     };
+    if cmd == "export-snapshot" {
+        return export_cli::run_export(rest, out, err);
+    }
+    if cmd == "verify-export" {
+        return export_cli::run_verify_export(rest, out, err);
+    }
     if cmd == "-h" || cmd == "--help" || rest.iter().any(|a| a == "-h" || a == "--help") {
         return help(out, USAGE);
     }
     if cmd != "import-snapshot" {
-        let msg = format!("unknown migrate command `{cmd}` (expected `import-snapshot`)");
+        let msg = format!(
+            "unknown migrate command `{cmd}` (expected `import-snapshot`, `export-snapshot`, or `verify-export`)"
+        );
         return usage_or_json(out, err, as_json, "migrate", &msg, USAGE);
     }
     let parsed = parse(rest, IMPORT).and_then(|p| options(&p).map(|o| (p, o)));

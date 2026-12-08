@@ -253,7 +253,7 @@ fn static_skip(key: &str) -> Option<&'static str> {
 }
 
 /// The built-in resource of an upstream key (longest prefix).
-fn builtin_def(key: &str) -> Option<&'static ResourceDef> {
+pub(crate) fn builtin_def(key: &str) -> Option<&'static ResourceDef> {
     registry::ALL
         .iter()
         .copied()
@@ -262,7 +262,7 @@ fn builtin_def(key: &str) -> Option<&'static ResourceDef> {
 }
 
 /// Splits the part of a key after its resource prefix into `(namespace, name)`.
-fn split_rest(rest: &str, namespaced: bool) -> Result<(&str, &str), String> {
+pub(crate) fn split_rest(rest: &str, namespaced: bool) -> Result<(&str, &str), String> {
     let parts = if namespaced {
         rest.split_once('/')
     } else {
@@ -279,14 +279,14 @@ fn split_rest(rest: &str, namespaced: bool) -> Result<(&str, &str), String> {
 }
 
 /// A decoded built-in value: the bytes to store and the object's metadata.
-struct Decoded {
-    value: Vec<u8>,
-    meta: ObjectMeta,
-    transcoded: bool,
-    converted_ctb: Option<super::ctb::ConvertedBundle>,
+pub(crate) struct Decoded {
+    pub(crate) value: Vec<u8>,
+    pub(crate) meta: ObjectMeta,
+    pub(crate) transcoded: bool,
+    pub(crate) converted_ctb: Option<super::ctb::ConvertedBundle>,
 }
 
-fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
+pub(crate) fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
     let opts = storage_opts();
     if raw.starts_with(b"k8s\0") {
         let obj =
@@ -373,7 +373,7 @@ fn decode_hpa(raw: &[u8]) -> Result<Decoded, String> {
 }
 
 /// Decodes a built-in value with the served kind's own storage codec.
-fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
+pub(crate) fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
     macro_rules! go {
         ($t:ty) => {
             decode_typed::<$t>(raw).map(|(_, d)| d)
@@ -647,7 +647,7 @@ pub fn check_pv_adoption_guard(pv: &PersistentVolume) -> Option<PvAdoptionIssue>
     }
 }
 
-fn check_meta(meta: &ObjectMeta, ns: &str, name: &str) -> Result<(), String> {
+pub(crate) fn check_meta(meta: &ObjectMeta, ns: &str, name: &str) -> Result<(), String> {
     if meta.name != name || meta.namespace != ns {
         return Err(format!(
             "metadata `{}/{}` does not match its key `{ns}/{name}`",

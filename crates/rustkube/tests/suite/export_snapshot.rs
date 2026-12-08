@@ -1,0 +1,703 @@
+//! End-to-end CLI integration tests for `rustkube migrate export-snapshot` and
+//! `rustkube migrate verify-export` (F-023):
+//!
+//! 1. Full round trip from a real `RaftStore` (`ctl snapshot save` -> `migrate
+//!    export-snapshot` with RustKube KMS decryption, K3s `identity` and `aescbc`
+//!    targets, CRD/CR remapping, CTB `v1->v1beta1`, `local.csi.rustkube.io` PV
+//!    conversion, ownerRefs, PV `claimRef`, ServiceAccount -> `migrate
+//!    verify-export` -> `migrate import-snapshot`).
+//! 2. Negative CLI refusal of tampered / partial / undecrypted exports at both
+//!    export time (`export-snapshot`) and restore-prep time (`verify-export`).
+
+// BCE: integration test module only; never compiled into shipped binaries.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+use bytes::Bytes;
+use rk_api_certificates::{ClusterTrustBundle, ClusterTrustBundleSpec};
+use rk_api_core::{
+    CSIPersistentVolumeSource, ConfigMap, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
+    ObjectReference, PersistentVolume, PersistentVolumeClaim, PersistentVolumeClaimSpec,
+    PersistentVolumeSource, PersistentVolumeSpec, Secret, ServiceAccount, VolumeNodeAffinity,
+};
+use rk_api_meta::{ObjectMeta, OwnerReference, TypeMeta};
+use rk_apiserver::ApiKind;
+use rk_apiserver::kind::types::CustomResourceDefinition;
+use rk_store_api::{TxnOutcome, TxnRequest};
+use rk_wire::{DecodeOptions, FieldValidation};
+use rustkube::migrate::bolt;
+use rustkube_server_single::store::{KmsConfig, build_encryption_config};
+use serde_json::Value;
+
+use super::{SAVE_FLAGS, cli, open, s, test_dir};
+
+fn pb<K: ApiKind>(mut obj: K) -> Vec<u8> {
+    obj.stamp_type_meta();
+    let mut out = Vec::new();
+    obj.encode_for_storage(&mut out).unwrap();
+    out
+}
+
+fn storage_opts() -> DecodeOptions {
+    DecodeOptions {
+        validation: FieldValidation::Ignore,
+        max_len: usize::MAX,
+        ..DecodeOptions::default()
+    }
+}
+
+fn put(store: &rk_raft_store::RaftStore, key: &str, val: Vec<u8>) {
+    let o = store
+        .txn_blocking(TxnRequest::put(key.to_owned(), val))
+        .unwrap();
+    assert!(matches!(o, TxnOutcome::Committed { .. }));
+}
+
+fn seed_store_with_kms(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let kek = root.join("kms.key");
+    fs::write(
+        &kek,
+        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n",
+    )
+    .unwrap();
+    fs::set_permissions(&kek, fs::Permissions::from_mode(0o600)).unwrap();
+    let kms_cfg = KmsConfig::key_file(&kek);
+    let enc_cfg = build_encryption_config(&kms_cfg).unwrap();
+
+    let dir = root.join("src-store");
+    let store = open(&dir);
+
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "app-cfg".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-cm-rt".to_owned(),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([("env".to_owned(), "prod".to_owned())])),
+        ..ConfigMap::default()
+    };
+    put(&store, "/registry/configmaps/default/app-cfg", pb(cm));
+
+    let sec = Secret {
+        metadata: ObjectMeta {
+            name: "app-secret".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-sec-rt".to_owned(),
+            owner_references: vec![OwnerReference {
+                api_version: "v1".to_owned(),
+                kind: "ConfigMap".to_owned(),
+                name: "app-cfg".to_owned(),
+                uid: "uid-cm-rt".to_owned(),
+                ..OwnerReference::default()
+            }],
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([(
+            "token".to_owned(),
+            Some(b"secret-payload-v1".to_vec()),
+        )])),
+        type_: "Opaque".to_owned(),
+        ..Secret::default()
+    };
+    let sec_key = "/registry/secrets/default/app-secret";
+    let sec_ct = enc_cfg
+        .encrypt_value(sec_key.as_bytes(), &Bytes::from(pb(sec)))
+        .unwrap();
+    assert!(sec_ct.starts_with(b"k8s:enc:kms:v2:local-kms:"));
+    put(&store, sec_key, sec_ct.to_vec());
+
+    let sa = ServiceAccount {
+        metadata: ObjectMeta {
+            name: "runner".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-sa-rt".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..ServiceAccount::default()
+    };
+    put(&store, "/registry/serviceaccounts/default/runner", pb(sa));
+
+    let pvc = PersistentVolumeClaim {
+        metadata: ObjectMeta {
+            name: "data-0".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-pvc-rt".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeClaimSpec {
+            volume_name: "pvc-rk-0".to_owned(),
+            ..PersistentVolumeClaimSpec::default()
+        },
+        ..PersistentVolumeClaim::default()
+    };
+    put(
+        &store,
+        "/registry/persistentvolumeclaims/default/data-0",
+        pb(pvc),
+    );
+
+    let pv = PersistentVolume {
+        metadata: ObjectMeta {
+            name: "pvc-rk-0".to_owned(),
+            uid: "uid-pv-rt".to_owned(),
+            finalizers: vec!["local.csi.rustkube.io/pv-deletion".to_owned()],
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeSpec {
+            persistent_volume_source: PersistentVolumeSource {
+                csi: Some(Box::new(CSIPersistentVolumeSource {
+                    driver: "local.csi.rustkube.io".to_owned(),
+                    volume_handle: "pvc-rk-0".to_owned(),
+                    volume_attributes: Some(BTreeMap::from([(
+                        "local.csi.rustkube.io/path".to_owned(),
+                        "/var/lib/rustkube/volumes/pvc-rk-0".to_owned(),
+                    )])),
+                    ..CSIPersistentVolumeSource::default()
+                })),
+                ..PersistentVolumeSource::default()
+            },
+            claim_ref: Some(Box::new(ObjectReference {
+                kind: "PersistentVolumeClaim".to_owned(),
+                namespace: "default".to_owned(),
+                name: "data-0".to_owned(),
+                uid: "uid-pvc-rt".to_owned(),
+                ..ObjectReference::default()
+            })),
+            node_affinity: Some(Box::new(VolumeNodeAffinity {
+                required: Some(Box::new(NodeSelector {
+                    node_selector_terms: Some(vec![NodeSelectorTerm {
+                        match_expressions: vec![NodeSelectorRequirement {
+                            key: "kubernetes.io/hostname".to_owned(),
+                            operator: "In".to_owned(),
+                            values: vec!["node-1".to_owned()],
+                        }],
+                        match_fields: Vec::new(),
+                    }]),
+                })),
+            })),
+            persistent_volume_reclaim_policy: "Delete".to_owned(),
+            ..PersistentVolumeSpec::default()
+        },
+        ..PersistentVolume::default()
+    };
+    put(&store, "/registry/persistentvolumes/pvc-rk-0", pb(pv));
+
+    let crd_json = serde_json::json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": { "name": "widgets.example.com", "uid": "uid-crd-rt" },
+        "spec": {
+            "group": "example.com",
+            "names": { "plural": "widgets", "singular": "widget", "kind": "Widget", "listKind": "WidgetList" },
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "schema": { "openAPIV3Schema": { "type": "object", "properties": {
+                    "spec": { "type": "object", "properties": { "color": { "type": "string" } } }
+                }}}
+            }]
+        },
+        "status": { "storedVersions": ["v1"] }
+    });
+    let mut warnings = Vec::new();
+    let crd: CustomResourceDefinition = rk_wire::decode_json(
+        &serde_json::to_vec(&crd_json).unwrap(),
+        &storage_opts(),
+        &mut warnings,
+    )
+    .unwrap();
+    put(
+        &store,
+        "/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com",
+        pb(crd),
+    );
+    let cr_json = serde_json::json!({
+        "apiVersion": "example.com/v1",
+        "kind": "Widget",
+        "metadata": {
+            "name": "w1", "namespace": "default", "uid": "uid-cr-rt",
+            "ownerReferences": [{ "apiVersion": "v1", "kind": "ConfigMap", "name": "app-cfg", "uid": "uid-cm-rt" }]
+        },
+        "spec": { "color": "blue" }
+    });
+    put(
+        &store,
+        "/registry/crds/example.com/widgets/default/w1",
+        serde_json::to_vec(&cr_json).unwrap(),
+    );
+
+    let ctb = ClusterTrustBundle {
+        type_meta: TypeMeta::new("certificates.k8s.io/v1", "ClusterTrustBundle"),
+        metadata: ObjectMeta {
+            name: "example.com:ca".to_owned(),
+            uid: "uid-ctb-rt".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ClusterTrustBundleSpec {
+            signer_name: "example.com/ca".to_owned(),
+            trust_bundle: "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n"
+                .to_owned(),
+        },
+    };
+    put(
+        &store,
+        "/registry/clustertrustbundles/example.com:ca",
+        pb(ctb),
+    );
+
+    // RustKube-internal keys that MUST be omitted on export.
+    put(
+        &store,
+        "/registry/rustkube.internal/single-node-bootstrap",
+        b"v3-complete".to_vec(),
+    );
+    put(
+        &store,
+        "/registry/ranges/serviceips/10.96.0.99",
+        b"default/uid-svc".to_vec(),
+    );
+    put(
+        &store,
+        "/registry/leases/kube-system/kube-controller-manager",
+        b"leader".to_vec(),
+    );
+
+    store.shutdown();
+    (dir, kek)
+}
+
+#[test]
+fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
+    let root = test_dir("export-roundtrip");
+    let (src_dir, kek) = seed_store_with_kms(&root);
+    let rksnap = root.join("fence.rksnap");
+
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&src_dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+
+    // 1. Export with KMS decrypt -> explicit K3s identity (plaintext) target.
+    let etcd_id = root.join("k3s-id.db");
+    let exp = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&etcd_id),
+        "--kms-key-file",
+        s(&kek),
+        "--target-provider",
+        "identity",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(
+        exp.code, 0,
+        "export stdout={} stderr={}",
+        exp.stdout, exp.stderr
+    );
+    let j: Value = serde_json::from_str(&exp.stdout).unwrap();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["exported_keys"], 8);
+    assert_eq!(j["secrets_decrypted"], 1);
+    assert_eq!(j["secrets_encryption_mode"], "identity");
+    assert_eq!(j["converted_ctbs"], 1);
+    assert_eq!(j["converted_local_pvs"], 1);
+    assert_eq!(j["custom_resources"], 1);
+    assert_eq!(j["skipped"], 3);
+
+    // 2. Restore-prep CLI verification passes.
+    let ver = cli(&["migrate", "verify-export", s(&etcd_id), "-o", "json"]);
+    assert_eq!(ver.code, 0, "verify stdout={}", ver.stdout);
+    let vj: Value = serde_json::from_str(&ver.stdout).unwrap();
+    assert_eq!(vj["ok"], true);
+    assert_eq!(vj["exported_keys"], 8);
+    assert_eq!(vj["secret_count"], 1);
+
+    // 3. Export with KMS decrypt -> K3s aescbc EncryptionConfiguration target.
+    let k3s_enc = root.join("encryption-config.json");
+    let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    fs::write(
+        &k3s_enc,
+        serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{
+                "resources": ["secrets"],
+                "providers": [
+                    { "aescbc": { "keys": [{ "name": "aescbckey", "secret": b64_32 }] } },
+                    { "identity": {} }
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let etcd_cbc = root.join("k3s-cbc.db");
+    let exp_cbc = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&etcd_cbc),
+        "--kms-key-file",
+        s(&kek),
+        "--k3s-encryption-config",
+        s(&k3s_enc),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(exp_cbc.code, 0, "cbc stdout={}", exp_cbc.stdout);
+    let cj: Value = serde_json::from_str(&exp_cbc.stdout).unwrap();
+    assert_eq!(cj["secrets_encryption_mode"], "aescbc:v1:aescbckey");
+    let ver_cbc = cli(&["migrate", "verify-export", s(&etcd_cbc), "-o", "json"]);
+    assert_eq!(ver_cbc.code, 0, "verify cbc stdout={}", ver_cbc.stdout);
+    let cbc_src = bolt::read_etcd(&fs::read(&etcd_cbc).unwrap()).unwrap();
+    let cbc_sec = cbc_src
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/secrets/default/app-secret")
+        .unwrap();
+    assert!(cbc_sec.value.starts_with(b"k8s:enc:aescbc:v1:aescbckey:"));
+
+    // 3b. Export with KMS decrypt -> K3s secretbox target (both config JSON and --target-provider + key file).
+    let k3s_sb = root.join("encryption-secretbox.json");
+    fs::write(
+        &k3s_sb,
+        serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{
+                "resources": ["secrets"],
+                "providers": [
+                    { "secretbox": { "keys": [{ "name": "secretboxkey", "secret": b64_32 }] } },
+                    { "identity": {} }
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let etcd_sb = root.join("k3s-sb.db");
+    let exp_sb = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&etcd_sb),
+        "--kms-key-file",
+        s(&kek),
+        "--k3s-encryption-config",
+        s(&k3s_sb),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(exp_sb.code, 0, "secretbox stdout={}", exp_sb.stdout);
+    let sbj: Value = serde_json::from_str(&exp_sb.stdout).unwrap();
+    assert_eq!(sbj["secrets_encryption_mode"], "secretbox:v1:secretboxkey");
+    let ver_sb = cli(&["migrate", "verify-export", s(&etcd_sb), "-o", "json"]);
+    assert_eq!(ver_sb.code, 0, "verify sb stdout={}", ver_sb.stdout);
+    let sb_src = bolt::read_etcd(&fs::read(&etcd_sb).unwrap()).unwrap();
+    let sb_sec = sb_src
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/secrets/default/app-secret")
+        .unwrap();
+    assert!(
+        sb_sec
+            .value
+            .starts_with(b"k8s:enc:secretbox:v1:secretboxkey:")
+    );
+
+    // Explicit --target-provider secretbox --target-key-file PATH --target-key-name NAME.
+    let sb_key = root.join("sb.key");
+    fs::write(&sb_key, format!("{b64_32}\n")).unwrap();
+    fs::set_permissions(&sb_key, fs::Permissions::from_mode(0o600)).unwrap();
+    let etcd_sb2 = root.join("k3s-sb2.db");
+    let exp_sb2 = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&etcd_sb2),
+        "--kms-key-file",
+        s(&kek),
+        "--target-provider",
+        "secretbox",
+        "--target-key-file",
+        s(&sb_key),
+        "--target-key-name",
+        "sbcli",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(exp_sb2.code, 0, "secretbox cli stdout={}", exp_sb2.stdout);
+    let sbj2: Value = serde_json::from_str(&exp_sb2.stdout).unwrap();
+    assert_eq!(sbj2["secrets_encryption_mode"], "secretbox:v1:sbcli");
+
+    // 4. Re-import the identity etcd snapshot back through `migrate import-snapshot`
+    //    to confirm complete structural/codec compatibility in both directions.
+    let reimport_dir = root.join("reimport");
+    let imp = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&etcd_id),
+        "--data-dir",
+        s(&reimport_dir),
+        "--unsafe-allow-volatile",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(imp.code, 0, "reimport stdout={}", imp.stdout);
+    let ij: Value = serde_json::from_str(&imp.stdout).unwrap();
+    assert_eq!(ij["ok"], true);
+    assert_eq!(ij["builtin_objects"], 7);
+    assert_eq!(ij["custom_resources"], 1);
+    assert_eq!(ij["rejected"], 0);
+}
+
+#[test]
+fn cli_negative_tampered_and_partial_exports_refused() {
+    let root = test_dir("export-negative");
+    let (src_dir, kek) = seed_store_with_kms(&root);
+    let rksnap = root.join("fence.rksnap");
+
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&src_dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(save.code, 0);
+
+    // 1. Export without KMS key refuses undecrypted Secret even with --skip-rejects.
+    let out_blocked = root.join("blocked.db");
+    let no_kms = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&out_blocked),
+        "--target-provider",
+        "identity",
+        "--skip-rejects",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(no_kms.code, 6, "stdout={}", no_kms.stdout);
+    assert!(!out_blocked.exists());
+
+    // 1b. Export with KMS key but NO target (--k3s-encryption-config or --target-provider)
+    //     refuses fail-closed (exit 6) and writes nothing.
+    let no_target = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&out_blocked),
+        "--kms-key-file",
+        s(&kek),
+        "--skip-rejects",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(no_target.code, 6, "no_target stdout={}", no_target.stdout);
+    assert!(!out_blocked.exists());
+
+    // 1c. Export with unknown first (write) provider in K3s config refuses (exit 5), writes nothing.
+    let bad_prov_cfg = root.join("unknown-provider.json");
+    fs::write(
+        &bad_prov_cfg,
+        serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{
+                "resources": ["secrets"],
+                "providers": [
+                    { "kms": { "apiVersion": "v2", "name": "ext", "endpoint": "unix:///tmp/k.sock" } },
+                    { "identity": {} }
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_prov = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&out_blocked),
+        "--kms-key-file",
+        s(&kek),
+        "--k3s-encryption-config",
+        s(&bad_prov_cfg),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(bad_prov.code, 5, "bad_prov stdout={}", bad_prov.stdout);
+    assert!(!out_blocked.exists());
+
+    // 1d. Export with wrong target key length refuses (exit 3), writes nothing.
+    let short_key = root.join("short.key");
+    fs::write(&short_key, b"0123456789abcdef").unwrap();
+    fs::set_permissions(&short_key, fs::Permissions::from_mode(0o600)).unwrap();
+    let bad_keylen = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&out_blocked),
+        "--kms-key-file",
+        s(&kek),
+        "--target-provider",
+        "secretbox",
+        "--target-key-file",
+        s(&short_key),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(
+        bad_keylen.code, 3,
+        "bad_keylen stdout={}",
+        bad_keylen.stdout
+    );
+    assert!(!out_blocked.exists());
+
+    // 2. Export on tampered RKSNAP refuses with exit 3 (corrupt).
+    let mut bad_rksnap = fs::read(&rksnap).unwrap();
+    let mid = bad_rksnap.len() / 2;
+    bad_rksnap[mid] ^= 0x55;
+    let bad_rksnap_path = root.join("tampered.rksnap");
+    fs::write(&bad_rksnap_path, &bad_rksnap).unwrap();
+    let bad_exp = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&bad_rksnap_path),
+        "--out",
+        s(&out_blocked),
+        "--kms-key-file",
+        s(&kek),
+        "--target-provider",
+        "identity",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(bad_exp.code, 3, "stdout={}", bad_exp.stdout);
+    assert!(!out_blocked.exists());
+
+    // 3. Create one valid export, then tamper/truncate it and verify CLI refuses each case.
+    let good = root.join("good.db");
+    let good_manifest = root.join("good.db.manifest.json");
+    let ok = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&good),
+        "--kms-key-file",
+        s(&kek),
+        "--target-provider",
+        "identity",
+    ]);
+    assert_eq!(ok.code, 0, "stderr={}", ok.stderr);
+    let good_bytes = fs::read(&good).unwrap();
+    let good_mbytes = fs::read(&good_manifest).unwrap();
+
+    // 3a. Flipped byte in bbolt DB body.
+    let bad_body = root.join("bad-body.db");
+    let mut b = good_bytes.clone();
+    b[4096 * 3 + 24] ^= 0x01;
+    fs::write(&bad_body, &b).unwrap();
+    let r = cli(&[
+        "migrate",
+        "verify-export",
+        s(&bad_body),
+        "--manifest",
+        s(&good_manifest),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(r.code, 3, "bad body stdout={}", r.stdout);
+
+    // 3b. Flipped byte in 32-byte SHA-256 trailer.
+    let bad_trailer = root.join("bad-trailer.db");
+    let mut t = good_bytes.clone();
+    let last = t.len() - 1;
+    t[last] ^= 0x01;
+    fs::write(&bad_trailer, &t).unwrap();
+    let r = cli(&[
+        "migrate",
+        "verify-export",
+        s(&bad_trailer),
+        "--manifest",
+        s(&good_manifest),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(r.code, 3, "bad trailer stdout={}", r.stdout);
+
+    // 3c. Truncated export (partial file).
+    let trunc = root.join("trunc.db");
+    fs::write(&trunc, &good_bytes[..good_bytes.len() - 5]).unwrap();
+    let r = cli(&[
+        "migrate",
+        "verify-export",
+        s(&trunc),
+        "--manifest",
+        s(&good_manifest),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(r.code, 3, "trunc stdout={}", r.stdout);
+
+    // 3d. Manifest missing `exported_keys`.
+    let mut mdoc: Value = serde_json::from_slice(&good_mbytes).unwrap();
+    mdoc.as_object_mut().unwrap().remove("exported_keys");
+    let bad_m = root.join("missing-kc.manifest.json");
+    fs::write(&bad_m, serde_json::to_vec(&mdoc).unwrap()).unwrap();
+    let r = cli(&[
+        "migrate",
+        "verify-export",
+        s(&good),
+        "--manifest",
+        s(&bad_m),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(r.code, 3, "missing exported_keys stdout={}", r.stdout);
+
+    // 3e. Manifest with mismatched `exported_keys`.
+    let mut mdoc2: Value = serde_json::from_slice(&good_mbytes).unwrap();
+    mdoc2["exported_keys"] = serde_json::json!(7);
+    let bad_m2 = root.join("wrong-kc.manifest.json");
+    fs::write(&bad_m2, serde_json::to_vec(&mdoc2).unwrap()).unwrap();
+    let r = cli(&[
+        "migrate",
+        "verify-export",
+        s(&good),
+        "--manifest",
+        s(&bad_m2),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(r.code, 3, "wrong exported_keys stdout={}", r.stdout);
+}

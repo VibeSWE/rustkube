@@ -364,6 +364,11 @@ regex = "1.13"
 # Library code only needs I/O traits + bounded channels; runtimes are chosen by binaries.
 tokio = { version = "1.48", default-features = false }
 proptest = { version = "1.11", default-features = false, features = ["std"] }
+# Cold-only K3s Secrets rollback re-encryption (crates/rustkube): constant-time
+# RustCrypto AES-CBC and XSalsa20Poly1305 (secretbox) with key zeroization.
+aes = { version = "=0.8.4", features = ["zeroize"] }
+cbc = { version = "=0.1.2", features = ["alloc", "block-padding", "zeroize"] }
+crypto_secretbox = { version = "=0.1.1", default-features = false, features = ["alloc", "salsa20"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

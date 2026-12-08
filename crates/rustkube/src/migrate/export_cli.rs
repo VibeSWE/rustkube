@@ -1,0 +1,448 @@
+//! CLI layer for `rustkube migrate export-snapshot` and
+//! `rustkube migrate verify-export` (F-023, zero-loss rollback to K3s).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use rustkube_server_single::store::KmsConfig;
+
+use crate::json::Obj;
+use crate::snapshot::{Parsed, Spec, parse};
+use crate::{help, usage_or_json, wants_json};
+
+use super::Error;
+use super::export::{
+    ExportedSnapshot, SecretPolicy, encode_and_verify, plan_export, read_k3s_bootstrap_keys,
+    read_rksnap,
+};
+use super::export_manifest::{
+    VerifiedExport, default_manifest_path, verify_export_files, write_export_files,
+};
+use super::export_secrets::{K3sSecretTarget, SecretPipeline};
+
+/// `rustkube migrate export-snapshot --help` / `verify-export --help`.
+pub const EXPORT_USAGE: &str = "\
+usage:
+  rustkube migrate export-snapshot <RKSNAP> [--out FILE] [flags]
+  rustkube migrate verify-export   <SNAPSHOT> [--manifest FILE] [-o text|json]
+
+  export-snapshot converts a verified RustKube RKSNAP archive into a K3s-restorable
+  etcd v3 bbolt snapshot (with 32-byte SHA-256 trailer) plus a sidecar integrity
+  manifest (<FILE>.manifest.json) for `k3s server --cluster-reset
+  --cluster-reset-restore-path <FILE>`.
+
+      --out FILE                    target etcd v3 snapshot path (required unless --dry-run)
+      --manifest FILE               integrity manifest path (default: <FILE>.manifest.json)
+      --kms-key-file PATH           RustKube local KMS 0600 key file to decrypt k8s:enc: Secrets
+      --kms-config PATH             RustKube JSON KMS config (incl. previousKeys / kmsv2 socket)
+      --kms-socket PATH             RustKube KMS v2 Unix socket path
+      --k3s-encryption-config PATH  K3s apiserver.config.k8s.io/v1 EncryptionConfiguration JSON
+                                    (first/write provider must be identity, aescbc, secretbox, or aesgcm)
+      --target-provider PROVIDER    explicit K3s Secrets target: identity|aescbc|secretbox|aesgcm
+                                    (required if --k3s-encryption-config is omitted and any Secret is exported)
+      --target-key-file PATH        0600 key file (base64, hex, or raw) for --target-provider != identity
+      --target-key-name NAME        key name in k8s:enc:<provider>:v1:<NAME>: prefix (default: key1)
+      --k3s-bootstrap-from FILE     optional pre-cutover K3s etcd snapshot to copy /bootstrap/* keys
+      --dry-run                     read, convert, encode and self-check; write nothing
+      --force                       replace existing --out / --manifest files atomically
+      --skip-rejects                export despite non-mandatory rejects (mandatory rejects always fail)
+  -o, --output text|json            output format (default text)
+
+  verify-export runs the restore-prep integrity check (manifest schema + exported_keys,
+  byte length, whole-file SHA-256, 32-byte bbolt trailer, bbolt structure, live key
+  count, revisions, Secrets prefix) before passing <SNAPSHOT> to K3s cluster-reset.
+
+exit codes: 0 ok, 1 I/O, 2 usage, 3 corrupt, 4 refused, 5 unsupported, 6 rejected
+";
+
+const EXPORT_SPEC: Spec = &[
+    ("--out", &[], true),
+    ("--manifest", &[], true),
+    ("--kms-key-file", &[], true),
+    ("--kms-config", &[], true),
+    ("--kms-socket", &[], true),
+    ("--k3s-encryption-config", &[], true),
+    ("--target-provider", &[], true),
+    ("--target-key-file", &[], true),
+    ("--target-key-name", &[], true),
+    ("--k3s-bootstrap-from", &[], true),
+    ("--dry-run", &[], false),
+    ("--force", &[], false),
+    ("--skip-rejects", &[], false),
+];
+
+const VERIFY_SPEC: Spec = &[("--manifest", &[], true)];
+
+struct ExportCliOpts {
+    rksnap: PathBuf,
+    out_path: PathBuf,
+    manifest_path: PathBuf,
+    kms_key_file: Option<PathBuf>,
+    kms_config: Option<PathBuf>,
+    kms_socket: Option<PathBuf>,
+    k3s_enc_config: Option<PathBuf>,
+    target_provider: Option<String>,
+    target_key_file: Option<PathBuf>,
+    target_key_name: Option<String>,
+    k3s_bootstrap_from: Option<PathBuf>,
+    dry_run: bool,
+    force: bool,
+    skip_rejects: bool,
+    as_json: bool,
+}
+
+fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
+    let rksnap = p
+        .file
+        .clone()
+        .filter(|f| !f.as_os_str().is_empty())
+        .ok_or_else(|| "missing <RKSNAP> input path".to_owned())?;
+    let dry_run = p.has("--dry-run");
+    let out_path = match p.get("--out") {
+        Some(s) if !s.is_empty() => PathBuf::from(s),
+        Some(_) => return Err("--out must not be empty".to_owned()),
+        None if dry_run => PathBuf::new(),
+        None => return Err("missing --out FILE (or pass --dry-run)".to_owned()),
+    };
+    let manifest_path = match p.get("--manifest") {
+        Some(s) if !s.is_empty() => PathBuf::from(s),
+        Some(_) => return Err("--manifest must not be empty".to_owned()),
+        None if out_path.as_os_str().is_empty() => PathBuf::new(),
+        None => default_manifest_path(&out_path),
+    };
+    let kms_key_file = p.get("--kms-key-file").map(PathBuf::from);
+    let kms_config = p.get("--kms-config").map(PathBuf::from);
+    let kms_socket = p.get("--kms-socket").map(PathBuf::from);
+    let kms_flags = usize::from(kms_key_file.is_some())
+        + usize::from(kms_config.is_some())
+        + usize::from(kms_socket.is_some());
+    if kms_flags > 1 {
+        return Err("pass at most one of --kms-key-file, --kms-config, or --kms-socket".to_owned());
+    }
+    let k3s_enc_config = p.get("--k3s-encryption-config").map(PathBuf::from);
+    let target_provider = p.get("--target-provider").map(str::to_owned);
+    let target_key_file = p.get("--target-key-file").map(PathBuf::from);
+    let target_key_name = p.get("--target-key-name").map(str::to_owned);
+    if k3s_enc_config.is_some()
+        && (target_provider.is_some() || target_key_file.is_some() || target_key_name.is_some())
+    {
+        return Err(
+            "cannot combine --k3s-encryption-config with --target-provider/--target-key-file/--target-key-name"
+                .to_owned(),
+        );
+    }
+    if target_provider.is_none() && (target_key_file.is_some() || target_key_name.is_some()) {
+        return Err("--target-key-file and --target-key-name require --target-provider".to_owned());
+    }
+    Ok(ExportCliOpts {
+        rksnap,
+        out_path,
+        manifest_path,
+        kms_key_file,
+        kms_config,
+        kms_socket,
+        k3s_enc_config,
+        target_provider,
+        target_key_file,
+        target_key_name,
+        k3s_bootstrap_from: p.get("--k3s-bootstrap-from").map(PathBuf::from),
+        dry_run,
+        force: p.has("--force"),
+        skip_rejects: p.has("--skip-rejects"),
+        as_json: p.json,
+    })
+}
+
+fn build_secret_policy(opts: &ExportCliOpts) -> Result<SecretPolicy, Error> {
+    let target = if let Some(p) = &opts.k3s_enc_config {
+        Some(K3sSecretTarget::from_k3s_config_file(p)?)
+    } else if let Some(prov) = &opts.target_provider {
+        Some(K3sSecretTarget::from_provider_and_key_file(
+            prov,
+            opts.target_key_file.as_deref(),
+            opts.target_key_name.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let Some(target) = target else {
+        // Fail closed if any Secret is encountered during planning.
+        return Ok(SecretPolicy::NoTarget);
+    };
+    let kms_cfg = if let Some(p) = &opts.kms_config {
+        Some(SecretPipeline::load_kms_config(p)?)
+    } else if let Some(p) = &opts.kms_key_file {
+        Some(KmsConfig::key_file(p))
+    } else {
+        opts.kms_socket.as_ref().map(KmsConfig::unix_socket)
+    };
+    let pipe = SecretPipeline::new(kms_cfg.as_ref(), target)?;
+    Ok(SecretPolicy::Configured(Box::new(pipe)))
+}
+
+fn run_export_core(opts: &ExportCliOpts) -> Result<(ExportedSnapshot, bool), Error> {
+    let src = read_rksnap(&opts.rksnap)?;
+    let bootstrap = match &opts.k3s_bootstrap_from {
+        Some(p) => read_k3s_bootstrap_keys(p)?,
+        None => Vec::new(),
+    };
+    let mut policy = build_secret_policy(opts)?;
+    let plan = plan_export(&src, &bootstrap, &mut policy);
+    let exported = encode_and_verify(plan, opts.skip_rejects)?;
+    if !opts.dry_run {
+        let _verified = write_export_files(
+            &opts.out_path,
+            &opts.manifest_path,
+            &exported.bytes,
+            &exported.manifest,
+            opts.force,
+        )?;
+        return Ok((exported, true));
+    }
+    Ok((exported, false))
+}
+
+fn err_obj(e: &Error) -> String {
+    Obj::new()
+        .str("kind", e.kind().name())
+        .num("exit_code", u64::from(e.kind().exit_code()))
+        .str("message", &e.to_string())
+        .finish()
+}
+
+fn print_cli_error(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    command: &str,
+    e: &Error,
+    as_json: bool,
+) -> u8 {
+    if as_json {
+        let o = Obj::new()
+            .bool("ok", false)
+            .str("command", command)
+            .raw("error", &err_obj(e))
+            .finish();
+        drop(writeln!(out, "{o}"));
+    } else {
+        drop(writeln!(err, "rustkube migrate {command}: {e}"));
+    }
+    e.kind().exit_code()
+}
+
+fn print_export_ok(
+    out: &mut dyn Write,
+    opts: &ExportCliOpts,
+    exp: &ExportedSnapshot,
+    written: bool,
+) -> std::io::Result<()> {
+    let r = &exp.plan.report;
+    let m = &exp.manifest;
+    if opts.as_json {
+        let mut res = Obj::new();
+        for (k, v) in &r.resources {
+            res = res.num(k, *v);
+        }
+        let o = Obj::new()
+            .bool("ok", true)
+            .str("command", "export-snapshot")
+            .bool("dry_run", !written)
+            .str("source", &opts.rksnap.display().to_string())
+            .str("out", &opts.out_path.display().to_string())
+            .str("manifest", &opts.manifest_path.display().to_string())
+            .num("source_keys", r.source_keys)
+            .num("exported_keys", m.exported_keys)
+            .num("builtin_objects", r.builtin_objects)
+            .num("custom_resources", r.custom_resources)
+            .num("k3s_bootstrap_keys", r.k3s_bootstrap_keys)
+            .num("secrets_decrypted", r.secrets_decrypted)
+            .str("secrets_encryption_mode", &m.secrets_encryption_mode)
+            .num(
+                "converted_ctbs",
+                u64::try_from(r.converted_ctbs.len()).unwrap_or(u64::MAX),
+            )
+            .num(
+                "converted_hpas",
+                u64::try_from(r.converted_hpas.len()).unwrap_or(u64::MAX),
+            )
+            .num(
+                "converted_local_pvs",
+                u64::try_from(r.converted_local_pvs.len()).unwrap_or(u64::MAX),
+            )
+            .num(
+                "skipped",
+                u64::try_from(r.skipped.len()).unwrap_or(u64::MAX),
+            )
+            .num("head_rev", m.head_rev)
+            .num("compacted_rev", m.compacted_rev)
+            .num("snapshot_bytes", m.snapshot_bytes)
+            .str("snapshot_sha256", &m.snapshot_sha256)
+            .str("snapshot_db_sha256", &m.snapshot_db_sha256)
+            .raw("resources", &res.finish())
+            .finish();
+        return writeln!(out, "{o}");
+    }
+    let verb = if written {
+        "exported"
+    } else {
+        "dry run (nothing written)"
+    };
+    if written {
+        writeln!(
+            out,
+            "{verb}: {} -> {} (manifest {})",
+            opts.rksnap.display(),
+            opts.out_path.display(),
+            opts.manifest_path.display()
+        )?;
+    } else {
+        writeln!(out, "{verb}: {}", opts.rksnap.display())?;
+    }
+    writeln!(
+        out,
+        "  {} source keys -> {} exported ({} built-in, {} custom resources, {} K3s bootstrap); {} skipped",
+        r.source_keys,
+        m.exported_keys,
+        r.builtin_objects,
+        r.custom_resources,
+        r.k3s_bootstrap_keys,
+        r.skipped.len()
+    )?;
+    writeln!(
+        out,
+        "  conversions: {} CTBs (v1->v1beta1), {} HPAs (v1->v2), {} local-CSI PVs; secrets: {} decrypted, target {}",
+        r.converted_ctbs.len(),
+        r.converted_hpas.len(),
+        r.converted_local_pvs.len(),
+        r.secrets_decrypted,
+        m.secrets_encryption_mode
+    )?;
+    writeln!(
+        out,
+        "  revisions: head {}, compacted {}; {} bytes, sha256 {}",
+        m.head_rev, m.compacted_rev, m.snapshot_bytes, m.snapshot_sha256
+    )
+}
+
+fn print_verify_ok(
+    out: &mut dyn Write,
+    snap: &Path,
+    manifest: &Path,
+    v: &VerifiedExport,
+    as_json: bool,
+) -> std::io::Result<()> {
+    if as_json {
+        let o = Obj::new()
+            .bool("ok", true)
+            .str("command", "verify-export")
+            .str("snapshot", &snap.display().to_string())
+            .str("manifest", &manifest.display().to_string())
+            .num("exported_keys", v.manifest.exported_keys)
+            .num("head_rev", v.head_rev)
+            .num("compacted_rev", v.compacted_rev)
+            .num("snapshot_bytes", v.manifest.snapshot_bytes)
+            .str("snapshot_sha256", &v.manifest.snapshot_sha256)
+            .str("snapshot_db_sha256", &v.manifest.snapshot_db_sha256)
+            .str(
+                "secrets_encryption_mode",
+                &v.manifest.secrets_encryption_mode,
+            )
+            .num(
+                "secret_count",
+                u64::try_from(v.secret_count).unwrap_or(u64::MAX),
+            )
+            .finish();
+        return writeln!(out, "{o}");
+    }
+    writeln!(
+        out,
+        "verified export: {} (manifest {})",
+        snap.display(),
+        manifest.display()
+    )?;
+    writeln!(
+        out,
+        "  {} live keys (incl. {} secrets, mode {}), head rev {}, compacted {}, {} bytes, sha256 {}",
+        v.key_count,
+        v.secret_count,
+        v.manifest.secrets_encryption_mode,
+        v.head_rev,
+        v.compacted_rev,
+        v.manifest.snapshot_bytes,
+        v.manifest.snapshot_sha256
+    )
+}
+
+/// Runs `rustkube migrate export-snapshot <args>`.
+pub fn run_export(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let as_json = wants_json(args);
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return help(out, EXPORT_USAGE);
+    }
+    let opts = match parse(args, EXPORT_SPEC).and_then(|p| parse_export_opts(&p)) {
+        Ok(o) => o,
+        Err(msg) => {
+            return usage_or_json(
+                out,
+                err,
+                as_json,
+                "export-snapshot",
+                &format!("migrate export-snapshot: {msg}"),
+                EXPORT_USAGE,
+            );
+        }
+    };
+    match run_export_core(&opts) {
+        Ok((exp, written)) => print_export_ok(out, &opts, &exp, written).map_or(1, |()| 0),
+        Err(e) => print_cli_error(out, err, "export-snapshot", &e, opts.as_json),
+    }
+}
+
+/// Runs `rustkube migrate verify-export <args>`.
+pub fn run_verify_export(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let as_json = wants_json(args);
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return help(out, EXPORT_USAGE);
+    }
+    let parsed = match parse(args, VERIFY_SPEC) {
+        Ok(p) => p,
+        Err(msg) => {
+            return usage_or_json(
+                out,
+                err,
+                as_json,
+                "verify-export",
+                &format!("migrate verify-export: {msg}"),
+                EXPORT_USAGE,
+            );
+        }
+    };
+    let Some(snap) = parsed.file.clone().filter(|f| !f.as_os_str().is_empty()) else {
+        return usage_or_json(
+            out,
+            err,
+            as_json,
+            "verify-export",
+            "migrate verify-export: missing <SNAPSHOT> path",
+            EXPORT_USAGE,
+        );
+    };
+    let manifest = match parsed.get("--manifest") {
+        Some(s) if !s.is_empty() => PathBuf::from(s),
+        Some(_) => {
+            return usage_or_json(
+                out,
+                err,
+                as_json,
+                "verify-export",
+                "migrate verify-export: --manifest must not be empty",
+                EXPORT_USAGE,
+            );
+        }
+        None => default_manifest_path(&snap),
+    };
+    match verify_export_files(&snap, &manifest) {
+        Ok(v) => print_verify_ok(out, &snap, &manifest, &v, parsed.json).map_or(1, |()| 0),
+        Err(e) => print_cli_error(out, err, "verify-export", &e, parsed.json),
+    }
+}
