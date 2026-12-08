@@ -288,8 +288,11 @@ pub struct HaClusterConfig {
     pub raft_tls_dir: Option<PathBuf>,
     /// Raft peer certificate SAN suffix (`--raft-dns-suffix`).
     pub dns_suffix: String,
-    /// Raft tick period (`--raft-tick-ms`; election timeout 10..20 ticks).
+    /// Raft tick period (`--raft-tick-ms`).
     pub tick: Duration,
+    /// Base Raft election timeout in ticks (`--raft-election-ticks`, randomized up to
+    /// twice that; default [`crate::ha_voter::DEFAULT_HA_ELECTION_TICKS`]).
+    pub election_ticks: u32,
     /// Chaos hook: durable WAL writes block while this file exists.
     pub fault_wal_stall_file: Option<PathBuf>,
     /// `coordination.k8s.io/v1` Lease duration for `kube-controller-manager` & `kube-scheduler`.
@@ -310,6 +313,7 @@ impl Default for HaClusterConfig {
             raft_tls_dir: None,
             dns_suffix: DEFAULT_RAFT_DNS_SUFFIX.to_owned(),
             tick: Duration::from_millis(100),
+            election_ticks: crate::ha_voter::DEFAULT_HA_ELECTION_TICKS,
             fault_wal_stall_file: None,
             lease_duration: DEFAULT_HA_LEASE_DURATION,
             renew_deadline: DEFAULT_HA_RENEW_DEADLINE,
@@ -349,6 +353,7 @@ impl HaClusterConfig {
             dns_suffix: self.dns_suffix.clone(),
             wal,
             tick: self.tick,
+            election_ticks: self.election_ticks,
             fault_wal_stall_file: self.fault_wal_stall_file.clone(),
             // Every control-plane voter accepts writes (forwarded to the leader).
             forward_writes: true,
@@ -393,6 +398,7 @@ impl HaClusterConfig {
         if self.tick < Duration::from_millis(5) || self.tick > Duration::from_secs(1) {
             return Err(err_config("--raft-tick-ms must be within 5..=1000"));
         }
+        crate::ha_voter::validate_election_ticks(self.election_ticks)?;
         if self.lease_duration < Duration::from_secs(1) {
             return Err(err_config(
                 "--leader-elect-lease-duration-ms must be >= 1000",
@@ -437,6 +443,7 @@ impl HaClusterConfig {
             raft_bind_addr: self.raft_bind_addr,
             dns_suffix: self.dns_suffix.clone(),
             tick: self.tick,
+            election_ticks: self.election_ticks,
             ..HaVoterConfig::default()
         };
         dummy_voter.validate()
@@ -1822,6 +1829,31 @@ mod tests {
         }
         c.ha = Some(ha);
         c
+    }
+
+    #[test]
+    fn ha_election_ticks_default_validate_and_reach_the_voter() {
+        let c = ha_test_config();
+        let ha = c.ha.clone().unwrap();
+        assert_eq!(ha.election_ticks, 20);
+        let (data, pki) = (Path::new("/tmp/x"), Path::new("/tmp/x/pki"));
+        let voter = ha.to_voter_config(data, pki, WalTuning::default());
+        assert_eq!(voter.election_ticks, 20);
+        let custom = HaClusterConfig {
+            election_ticks: 30,
+            ..ha
+        };
+        custom.validate().unwrap();
+        let voter = custom.to_voter_config(data, pki, WalTuning::default());
+        assert_eq!(voter.election_ticks, 30);
+        for bad in [0, 1, 2, 601] {
+            let mut bad_cfg = c.clone();
+            if let Some(ha) = bad_cfg.ha.as_mut() {
+                ha.election_ticks = bad;
+            }
+            let err = bad_cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("--raft-election-ticks"), "{bad}: {err}");
+        }
     }
 
     #[test]
