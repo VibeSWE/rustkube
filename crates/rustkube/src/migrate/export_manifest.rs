@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use ring::digest;
@@ -378,6 +378,22 @@ pub fn default_manifest_path(snapshot_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Leaf names of the two files of one published generation.
+const GEN_SNAPSHOT: &str = "snapshot.db";
+const GEN_MANIFEST: &str = "snapshot.db.manifest.json";
+/// The generation reference inside `<out>.d/`: the single commit point.
+const CURRENT: &str = "current";
+
+fn io_err(what: &str, path: &Path, e: &io::Error) -> Error {
+    Error::new(ErrorKind::Io, format!("{what} `{}`: {e}", path.display()))
+}
+
+fn fsync_dir(dir: &Path) -> Result<(), Error> {
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io_err("fsync", dir, &e))
+}
+
 fn read_regular_not_symlink(path: &Path, label: &str) -> Result<Vec<u8>, Error> {
     let meta = fs::symlink_metadata(path).map_err(|e| {
         Error::new(
@@ -402,77 +418,209 @@ fn read_regular_not_symlink(path: &Path, label: &str) -> Result<Vec<u8>, Error> 
     })
 }
 
+/// F-051: resolves a stable export link (`<out>` or its manifest, written by
+/// [`write_export_files`]) to the file of the generation `<root>/current`
+/// names, reading `current` once per root (`gens`) so a snapshot and its
+/// manifest always come from the same generation. Anything else that is a
+/// symlink is refused; a plain path is returned unchanged.
+fn resolve_export_link(
+    path: &Path,
+    label: &str,
+    gens: &mut Vec<(PathBuf, String)>,
+) -> Result<PathBuf, Error> {
+    let not_ours = || {
+        Error::new(
+            ErrorKind::Refused,
+            format!(
+                "{label} `{}` is a symlink that is not an export publication link: pass the real file",
+                path.display()
+            ),
+        )
+    };
+    let is_link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    if !is_link {
+        return Ok(path.to_path_buf());
+    }
+    let target = fs::read_link(path).map_err(|e| io_err("readlink", path, &e))?;
+    let leaf = target
+        .file_name()
+        .and_then(|l| l.to_str())
+        .ok_or_else(not_ours)?;
+    let cur = target.parent().ok_or_else(not_ours)?;
+    if !(leaf == GEN_SNAPSHOT || leaf == GEN_MANIFEST)
+        || cur.file_name().and_then(|c| c.to_str()) != Some(CURRENT)
+    {
+        return Err(not_ours());
+    }
+    let rel_root = cur.parent().ok_or_else(not_ours)?;
+    let root = match path.parent() {
+        Some(p) if rel_root.is_relative() => p.join(rel_root),
+        _ => rel_root.to_path_buf(),
+    };
+    let generation = match gens.iter().find(|(r, _)| *r == root) {
+        Some((_, g)) => g.clone(),
+        None => {
+            let cur_path = root.join(CURRENT);
+            let g = fs::read_link(&cur_path).map_err(|e| io_err("readlink", &cur_path, &e))?;
+            let g = g
+                .to_str()
+                .filter(|g| g.starts_with("gen-") && !g.contains('/'))
+                .ok_or_else(not_ours)?
+                .to_owned();
+            gens.push((root.clone(), g.clone()));
+            g
+        }
+    };
+    Ok(root.join(generation).join(leaf))
+}
+
 /// Restore-prep integrity verification on snapshot + manifest files on disk.
+/// Publication links ([`write_export_files`]) resolve to one generation.
 pub fn verify_export_files(
     snapshot_path: &Path,
     manifest_path: &Path,
 ) -> Result<VerifiedExport, Error> {
-    let manifest_bytes = read_regular_not_symlink(manifest_path, "export manifest")?;
-    let snapshot_bytes = read_regular_not_symlink(snapshot_path, "exported snapshot")?;
+    let mut gens = Vec::new();
+    let snap = resolve_export_link(snapshot_path, "exported snapshot", &mut gens)?;
+    let man = resolve_export_link(manifest_path, "export manifest", &mut gens)?;
+    let manifest_bytes = read_regular_not_symlink(&man, "export manifest")?;
+    let snapshot_bytes = read_regular_not_symlink(&snap, "exported snapshot")?;
     verify_export_bytes(&snapshot_bytes, &manifest_bytes)
 }
 
-fn write_atomic_file(dest: &Path, data: &[u8], force: bool) -> Result<(), Error> {
-    if let Ok(m) = fs::symlink_metadata(dest) {
-        if m.file_type().is_symlink() {
+/// A point between two publication steps (fault injection: the publication
+/// returns there exactly as a terminated process would leave it, without any
+/// cleanup).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublishStage {
+    /// The new generation is complete and fsynced, `current` not switched.
+    GenerationWritten,
+    /// `current` switched, stable links and pruning not done.
+    Switched,
+}
+
+/// The on-disk publication layout of one `--out` / `--manifest` pair.
+struct Layout {
+    /// `<out>.d/`: generations + `current`.
+    root: PathBuf,
+    /// `(stable path, link text)` of the snapshot and the manifest.
+    links: [(PathBuf, PathBuf); 2],
+}
+
+impl Layout {
+    fn new(out: &Path, manifest: &Path) -> Result<Self, Error> {
+        let name = out
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.starts_with('.'))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Refused,
+                    format!("--out `{}` must name a file", out.display()),
+                )
+            })?;
+        if out == manifest {
             return Err(Error::new(
                 ErrorKind::Refused,
-                format!("output `{}` is a symlink", dest.display()),
+                "--out and --manifest must differ",
             ));
         }
-        if !force {
-            return Err(Error::new(
+        let parent = parent_dir(out);
+        let root_name = format!("{name}.d");
+        let root = parent.join(&root_name);
+        let rel = Path::new(&root_name).join(CURRENT);
+        // The manifest link is relative when it sits next to `<out>`.
+        let man_target = if parent_dir(manifest) == parent {
+            rel.join(GEN_MANIFEST)
+        } else {
+            fs::canonicalize(parent)
+                .map_err(|e| io_err("resolve", parent, &e))?
+                .join(&rel)
+                .join(GEN_MANIFEST)
+        };
+        Ok(Self {
+            links: [
+                (out.to_path_buf(), rel.join(GEN_SNAPSHOT)),
+                (manifest.to_path_buf(), man_target),
+            ],
+            root,
+        })
+    }
+
+    /// Refuses (before anything is written) a destination that exists and
+    /// is not this layout's own link, unless `force`; a directory always.
+    fn preflight(&self, force: bool) -> Result<(), Error> {
+        for (dest, _) in &self.links {
+            let Ok(m) = fs::symlink_metadata(dest) else {
+                continue;
+            };
+            // Even this publication's own link is only replaced on --force.
+            if m.is_dir() || !force {
+                return Err(Error::new(
+                    ErrorKind::Refused,
+                    format!(
+                        "output `{}` already exists (pass --force to replace)",
+                        dest.display()
+                    ),
+                ));
+            }
+        }
+        match fs::symlink_metadata(&self.root) {
+            Ok(m) if !m.is_dir() => Err(Error::new(
                 ErrorKind::Refused,
-                format!(
-                    "output `{}` already exists (pass --force to replace)",
-                    dest.display()
-                ),
-            ));
+                format!("`{}` exists and is not a directory", self.root.display()),
+            )),
+            _ => Ok(()),
         }
     }
-    let parent = match dest.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
+}
+
+fn parent_dir(p: &Path) -> &Path {
+    match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
-    };
-    let nonce = std::time::SystemTime::now()
+    }
+}
+
+fn unique_suffix() -> String {
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tmp_name = format!(".rk-export-{}-{nonce}.tmp", std::process::id());
-    let tmp_path = parent.join(tmp_name);
+    format!("{nanos:x}-{}", std::process::id())
+}
+
+fn write_new_file(path: &Path, data: &[u8]) -> Result<(), Error> {
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp_path)
-        .map_err(|e| {
-            Error::new(
-                ErrorKind::Io,
-                format!("create temp `{}`: {e}", tmp_path.display()),
-            )
-        })?;
-    let write_res = f.write_all(data).and_then(|()| f.sync_all());
-    drop(f);
-    if let Err(e) = write_res {
-        drop(fs::remove_file(&tmp_path));
-        return Err(Error::new(
-            ErrorKind::Io,
-            format!("write temp `{}`: {e}", tmp_path.display()),
-        ));
-    }
-    let pub_res = if force {
-        fs::rename(&tmp_path, dest)
+        .open(path)
+        .map_err(|e| io_err("create", path, &e))?;
+    f.write_all(data)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| io_err("write", path, &e))
+}
+
+/// Atomically points `link` at `target` (a fresh symlink renamed into place;
+/// `RENAME_NOREPLACE` unless `replace`), then fsyncs its directory.
+fn place_symlink(link: &Path, target: &Path, replace: bool) -> Result<(), Error> {
+    let dir = parent_dir(link);
+    let tmp = dir.join(format!(".rk-export-link-{}.tmp", unique_suffix()));
+    std::os::unix::fs::symlink(target, &tmp).map_err(|e| io_err("symlink", &tmp, &e))?;
+    let res = if replace {
+        fs::rename(&tmp, link)
     } else {
         rustix::fs::renameat_with(
             rustix::fs::CWD,
-            &tmp_path,
+            &tmp,
             rustix::fs::CWD,
-            dest,
+            link,
             RenameFlags::NOREPLACE,
         )
         .map_err(io::Error::from)
     };
-    if let Err(e) = pub_res {
-        drop(fs::remove_file(&tmp_path));
+    if let Err(e) = res {
+        drop(fs::remove_file(&tmp));
         let kind = if e.kind() == io::ErrorKind::AlreadyExists {
             ErrorKind::Refused
         } else {
@@ -480,18 +628,29 @@ fn write_atomic_file(dest: &Path, data: &[u8], force: bool) -> Result<(), Error>
         };
         return Err(Error::new(
             kind,
-            format!("publish `{}`: {e}", dest.display()),
+            format!("publish `{}`: {e}", link.display()),
         ));
     }
-    File::open(parent)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| Error::new(ErrorKind::Io, format!("fsync `{}`: {e}", parent.display())))?;
-    Ok(())
+    fsync_dir(dir)
 }
 
-/// Atomically writes both the exported etcd snapshot and its integrity manifest
-/// (`0600`, `fsync`ed, `RENAME_NOREPLACE` unless `force`), then re-verifies
-/// both files from disk.
+/// Publishes the exported etcd snapshot and its integrity manifest as ONE
+/// generation under a single commit point (F-051, Astra rc1 #11):
+///
+/// 1. Preflight: an existing `--out` / `--manifest` that is not this
+///    publication's own link is refused (exit 4) unless `force`, before
+///    anything is written.
+/// 2. Both files are written (`0600`, `fsync`ed) into a fresh
+///    `<out>.d/gen-<id>/` and re-verified from disk.
+/// 3. Commit: `<out>.d/current` is atomically renamed to point at the new
+///    generation. Before this point the previous pair is untouched; after it
+///    the new pair is complete.
+/// 4. `<out>` and `--manifest` are (once) stable symlinks through `current`
+///    (`<out>.d/current/snapshot.db[.manifest.json]`), so both always name
+///    the same generation; older generations are pruned last.
+///
+/// A failure or termination at any point leaves either the complete old or
+/// the complete new pair, and a retry at the same paths succeeds.
 pub fn write_export_files(
     out_path: &Path,
     manifest_path: &Path,
@@ -499,8 +658,88 @@ pub fn write_export_files(
     manifest: &ExportManifest,
     force: bool,
 ) -> Result<VerifiedExport, Error> {
-    let manifest_json = format!("{}\n", manifest.to_json());
-    write_atomic_file(out_path, snapshot_bytes, force)?;
-    write_atomic_file(manifest_path, manifest_json.as_bytes(), force)?;
+    publish_pair(
+        out_path,
+        manifest_path,
+        snapshot_bytes,
+        manifest,
+        force,
+        None,
+    )
+}
+
+pub(crate) fn publish_pair(
+    out_path: &Path,
+    manifest_path: &Path,
+    snapshot_bytes: &[u8],
+    manifest: &ExportManifest,
+    force: bool,
+    stop_at: Option<PublishStage>,
+) -> Result<VerifiedExport, Error> {
+    let layout = Layout::new(out_path, manifest_path)?;
+    layout.preflight(force)?;
+    let terminated = |stage| {
+        Error::new(
+            ErrorKind::Io,
+            format!("publication terminated at {stage:?} (fault injection)"),
+        )
+    };
+
+    let new_root = match fs::DirBuilder::new().mode(0o700).create(&layout.root) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(io_err("create", &layout.root, &e)),
+    };
+    let generation = format!("gen-{}", unique_suffix());
+    let gen_dir = layout.root.join(&generation);
+    let written = (|| -> Result<(), Error> {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&gen_dir)
+            .map_err(|e| io_err("create", &gen_dir, &e))?;
+        write_new_file(&gen_dir.join(GEN_SNAPSHOT), snapshot_bytes)?;
+        let json = format!("{}\n", manifest.to_json());
+        write_new_file(&gen_dir.join(GEN_MANIFEST), json.as_bytes())?;
+        fsync_dir(&gen_dir)?;
+        fsync_dir(&layout.root)?;
+        verify_export_files(&gen_dir.join(GEN_SNAPSHOT), &gen_dir.join(GEN_MANIFEST)).map(drop)
+    })();
+    if let Err(e) = written {
+        // Nothing references the new generation: drop it (the old pair and
+        // `current` are untouched).
+        drop(fs::remove_dir_all(&gen_dir));
+        if new_root {
+            drop(fs::remove_dir(&layout.root));
+        }
+        return Err(e);
+    }
+    if stop_at == Some(PublishStage::GenerationWritten) {
+        return Err(terminated(PublishStage::GenerationWritten));
+    }
+
+    // The single commit point.
+    place_symlink(&layout.root.join(CURRENT), Path::new(&generation), true)?;
+    if stop_at == Some(PublishStage::Switched) {
+        return Err(terminated(PublishStage::Switched));
+    }
+
+    for (dest, target) in &layout.links {
+        let ours = fs::read_link(dest).ok().as_ref() == Some(target);
+        if !ours {
+            place_symlink(dest, target, force)?;
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&layout.root) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let stale = name.to_str().is_some_and(|n| {
+                (n.starts_with("gen-") && n != generation) || n.starts_with(".rk-export-link-")
+            });
+            if stale {
+                drop(fs::remove_dir_all(e.path()));
+                drop(fs::remove_file(e.path()));
+            }
+        }
+    }
     verify_export_files(out_path, manifest_path)
 }
