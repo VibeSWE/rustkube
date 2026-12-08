@@ -2421,4 +2421,63 @@ mod tests {
             Some(std::path::Path::new("/tmp/c.key"))
         );
     }
+
+    /// Small-host WAL geometry (`--wal-segment-mib` / `--wal-slots`) is accepted down to the
+    /// 2 x 1 MiB floor in both server modes; fewer than 2 slots, empty or over-`MAX_SEGMENT_LEN`
+    /// segments and unparsable values are refused at parse time, before any WAL is touched.
+    #[test]
+    fn wal_geometry_flags_accept_small_hosts_and_refuse_unsafe_rings() {
+        let voter = |extra: &[&str]| {
+            let mut v = vec![
+                "server",
+                "--ha-voter",
+                "--node-id",
+                "1",
+                "--initial-cluster=1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003",
+                "--data-dir",
+                "/tmp/rk-ha-1",
+                "--client-bind-addr",
+                "127.0.0.1:0",
+            ];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let single = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let Command::RunHaVoter(cfg) =
+            voter(&["--wal-segment-mib", "4", "--wal-slots", "2"]).unwrap()
+        else {
+            panic!("expected RunHaVoter");
+        };
+        assert_eq!((cfg.wal.segment_bytes, cfg.wal.slots), (4 << 20, 2));
+        let Command::RunSingleNode(cfg) =
+            single(&["--wal-segment-mib", "1", "--wal-slots", "2"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!((cfg.wal.segment_bytes, cfg.wal.slots), (1 << 20, 2));
+        // MiB granularity keeps every accepted size `O_DIRECT` block aligned.
+        assert_eq!(
+            cfg.wal.segment_bytes % u64::try_from(rk_wal::BLOCK).unwrap(),
+            0
+        );
+        let max = (rk_wal::MAX_SEGMENT_LEN >> 20).to_string();
+        let over = ((rk_wal::MAX_SEGMENT_LEN >> 20) + 1).to_string();
+        assert!(voter(&["--wal-segment-mib", max.as_str()]).is_ok());
+        assert!(single(&["--wal-segment-mib", max.as_str()]).is_ok());
+        for bad in [
+            ["--wal-slots", "1"],
+            ["--wal-slots", "0"],
+            ["--wal-slots", "-2"],
+            ["--wal-segment-mib", "0"],
+            ["--wal-segment-mib", "4k"],
+            ["--wal-segment-mib", over.as_str()],
+        ] {
+            assert!(voter(&bad).is_err(), "--ha-voter accepted {bad:?}");
+            assert!(single(&bad).is_err(), "--single-node accepted {bad:?}");
+        }
+    }
 }

@@ -1,6 +1,7 @@
-//! [`LinuxDirectStore`]: the production [`BlockStore`] — a directory of preallocated,
-//! zero-filled `seg-NNNN.wal` files written with `O_DIRECT` and a probe-selected durability
-//! strategy. Every syscall goes through `rustix`, so the crate stays `forbid(unsafe_code)`.
+//! [`LinuxDirectStore`]: the production [`BlockStore`] — a directory of preallocated
+//! `seg-NNNN.wal` files (reading as zeros when new) written with `O_DIRECT` and a
+//! probe-selected durability strategy. Every syscall goes through `rustix`, so the crate stays
+//! `forbid(unsafe_code)`.
 //!
 //! **Open (read-only until [`BlockStore::prepare_for_writes`]):**
 //! 1. Create the directory and any missing ancestors durably (`fsync` each new entry's parent).
@@ -25,12 +26,24 @@
 //! re-read it ([`NocowStatus`]); unlink stale `.rk-wal-probe-*` files left by a crashed
 //! probe (safe: the probe always runs under the directory `flock`); run the start-up sync-mode
 //! probe ([`crate::probe`]) unless the mode is fixed; create *missing* slots atomically
-//! (`.tmp`, zero-fill, `fsync`, `RENAME_NOREPLACE`; all `*at(dir_fd)`); **always** `fsync`
+//! ([`create_segments_atomically`]: `.tmp`, metadata-only [`preallocate_new`], `fsync`,
+//! `RENAME_NOREPLACE`; all `*at(dir_fd)`); **always** `fsync`
 //! the directory (even when nothing was created: a previous run may have crashed between its
 //! final rename and its directory `fsync`); reopen every slot with the mode's flags via
 //! `openat(dir_fd, O_NOFOLLOW)` and require the `(st_dev, st_ino)` recorded at validation (or
 //! at creation); read back the **effective** `+C` of every segment inode ([`EffectiveNocow`]).
 //! Existing segments are never deleted, truncated or recreated.
+//!
+//! **Bounded start-up I/O:** creating the ring writes **no data blocks**. Each new segment is
+//! sized with `fallocate(mode 0)` (reserved, unwritten extents: `st_size == segment_len`,
+//! reads return zeros, `ENOSPC` surfaces at start-up, `O_DIRECT` writes work immediately), or
+//! `ftruncate` (holes, also reading as zeros) where `fallocate` is unsupported. All missing
+//! slots are allocated before the first `fsync`, so on a journaling filesystem the whole ring
+//! costs about one metadata commit instead of `slots × segment_len` bytes of zeros plus one
+//! data-flushing `fsync` per segment (8 × 64 MiB = 512 MiB per HA voter before this). The
+//! trade-off: the first write into each block of a new segment converts an unwritten extent,
+//! which the durable write also commits; once the ring has wrapped, every write is a plain
+//! overwrite again.
 //!
 //! **`O_DIRECT` transfers:** every offset, length and buffer is [`BLOCK`]-aligned
 //! (`debug_assert!`ed); a short `pwrite` / `pread` that is not a whole number of blocks is
@@ -44,7 +57,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, FileType, FlockOperation, IFlags, Mode, OFlags, Stat};
+use rustix::fs::{AtFlags, FallocateFlags, FileType, FlockOperation, IFlags, Mode, OFlags, Stat};
 use rustix::io::{Errno, ReadWriteFlags};
 
 use crate::error::{Result, WalErrorKind, err};
@@ -432,16 +445,59 @@ pub fn open_segment_at(
     Ok(fd)
 }
 
+/// Applies (`want_nocow`) or clears `FS_NOCOW_FL` on a freshly created, **empty** file (the
+/// flag only takes effect while the file has no extents). Returns the effective `+C`.
+fn apply_nocow_empty(f: &File, want_nocow: bool) -> Option<bool> {
+    if want_nocow {
+        let _ = set_nocow(f);
+        has_nocow(f)
+    } else {
+        clear_nocow(f)
+    }
+}
+
+/// How [`preallocate_new`] sized a new file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prealloc {
+    /// `fallocate(mode 0)`: blocks reserved as unwritten extents (no data written).
+    Fallocate,
+    /// `ftruncate`: sparse file (the filesystem rejected `fallocate` with `EOPNOTSUPP` /
+    /// `ENOSYS`); blocks are allocated by the first durable write into them.
+    Truncate,
+}
+
+/// Sizes a freshly created, **empty** file to `len` bytes **without writing any data**: NOCOW
+/// is applied / cleared first (while the file is empty), then `fallocate(fd, 0, 0, len)`
+/// reserves the extents — `st_size == len`, every byte reads as zero, `ENOSPC` is reported now
+/// rather than mid-run — falling back to `ftruncate(len)` when the filesystem does not support
+/// `fallocate`. Does **not** `fsync`: [`create_segments_atomically`] syncs a whole batch so a
+/// journaling filesystem commits every new segment's metadata together. Returns the effective
+/// `+C` read back from the inode and how the file was sized.
+pub fn preallocate_new(f: &File, len: u64, want_nocow: bool) -> Result<(Option<bool>, Prealloc)> {
+    let nocow = apply_nocow_empty(f, want_nocow);
+    let how = loop {
+        match rustix::fs::fallocate(f, FallocateFlags::empty(), 0, len) {
+            Ok(()) => break Prealloc::Fallocate,
+            Err(Errno::INTR) => {}
+            Err(Errno::OPNOTSUPP | Errno::NOSYS) => {
+                retry_intr(|| rustix::fs::ftruncate(f, len))?;
+                break Prealloc::Truncate;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    Ok((nocow, how))
+}
+
 /// Fills a freshly created, **empty** file with `len` zero bytes (real data extents, not
 /// `fallocate` unwritten extents) and `fsync`s it. NOCOW is applied / cleared first, while the
 /// file is empty. Returns the effective `+C` read back from the inode.
+///
+/// Used only for the small start-up **probe** file (`(warmup + iterations) × 4 KiB`), so every
+/// sync mode is timed against the same, already-written extent state; ring segments use the
+/// metadata-only [`preallocate_new`].
 pub fn zero_fill_new(f: &mut File, len: u64, want_nocow: bool) -> Result<Option<bool>> {
-    let nocow = if want_nocow {
-        let _ = set_nocow(&*f);
-        has_nocow(&*f)
-    } else {
-        clear_nocow(&*f)
-    };
+    let nocow = apply_nocow_empty(f, want_nocow);
     let chunk = vec![0u8; 1 << 20];
     let mut left = len;
     while left > 0 {
@@ -473,51 +529,94 @@ pub fn unlink_at(dir: BorrowedFd<'_>, name: &CStr) -> Result<()> {
     }
 }
 
-/// Creates slot `slot` as `seg-NNNN.wal.tmp` (zero-filled, `fsync`ed) and renames it into place
-/// with `RENAME_NOREPLACE` — every step relative to the locked directory fd `dir` — so a crash
-/// mid-preallocation never leaves a short segment. A leftover `.tmp` (never a recognised
-/// segment name) is removed first. Returns the new segment's `(st_dev, st_ino)`; the caller
-/// `fsync`s the directory.
+/// Creates slot `slot` atomically: [`create_segments_atomically`] for one slot.
 pub fn create_segment_atomically(
     dir: BorrowedFd<'_>,
     slot: u32,
     len: u64,
     nocow: bool,
 ) -> Result<(u64, u64)> {
-    let name = SegmentFileName::new(slot, false);
-    let tmp = SegmentFileName::new(slot, true);
-    unlink_at(dir, tmp.as_cstr())?;
-    let filled = create_private_file_at(dir, tmp.as_cstr()).and_then(|mut f| {
-        zero_fill_new(&mut f, len, nocow)?;
-        Ok(inode_id(&rustix::fs::fstat(&f)?))
-    });
-    let res = filled.and_then(|id| {
-        match rustix::fs::renameat_with(
-            dir,
-            tmp.as_cstr(),
-            dir,
-            name.as_cstr(),
-            rustix::fs::RenameFlags::NOREPLACE,
-        ) {
-            Ok(()) => Ok(id),
-            // No RENAME_NOREPLACE support: we hold the directory lock and validated the slot as
-            // missing, so a plain rename after a final existence check is equivalent.
-            Err(Errno::INVAL)
-                if matches!(
-                    rustix::fs::statat(dir, name.as_cstr(), AtFlags::SYMLINK_NOFOLLOW),
-                    Err(Errno::NOENT)
-                ) =>
-            {
-                rustix::fs::renameat(dir, tmp.as_cstr(), dir, name.as_cstr())?;
-                Ok(id)
-            }
-            Err(e) => Err(e.into()),
-        }
-    });
+    create_segments_atomically(dir, &[slot], len, nocow)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| err(WalErrorKind::Io, "segment creation returned no inode"))
+}
+
+/// Creates every slot of `slots` as `seg-NNNN.wal.tmp` ([`preallocate_new`]: metadata only,
+/// no data blocks written), `fsync`s each, and renames it into place with `RENAME_NOREPLACE` —
+/// every step relative to the locked directory fd `dir` — so a crash mid-creation never leaves
+/// a short segment under a recognised name. Leftover `.tmp` entries (never segment names) are
+/// removed first. All files are sized **before** the first `fsync`, so on ext4 / xfs the first
+/// `fsync` commits the whole batch's metadata and the rest find it already durable. On error
+/// every `.tmp` of the batch is removed again (best effort); renamed slots stay (the caller
+/// re-validates on the next open). Returns each new segment's `(st_dev, st_ino)` in `slots`
+/// order; the caller `fsync`s the directory.
+pub fn create_segments_atomically(
+    dir: BorrowedFd<'_>,
+    slots: &[u32],
+    len: u64,
+    nocow: bool,
+) -> Result<Vec<(u64, u64)>> {
+    let res = create_batch(dir, slots, len, nocow);
     if res.is_err() {
-        let _ = unlink_at(dir, tmp.as_cstr());
+        for &slot in slots {
+            let _ = unlink_at(dir, SegmentFileName::new(slot, true).as_cstr());
+        }
     }
     res
+}
+
+fn create_batch(
+    dir: BorrowedFd<'_>,
+    slots: &[u32],
+    len: u64,
+    nocow: bool,
+) -> Result<Vec<(u64, u64)>> {
+    let mut files = Vec::with_capacity(slots.len());
+    for &slot in slots {
+        let tmp = SegmentFileName::new(slot, true);
+        unlink_at(dir, tmp.as_cstr())?;
+        let f = create_private_file_at(dir, tmp.as_cstr())?;
+        preallocate_new(&f, len, nocow)?;
+        files.push(f);
+    }
+    let mut ids = Vec::with_capacity(files.len());
+    for f in &files {
+        f.sync_all()?;
+        ids.push(inode_id(&rustix::fs::fstat(f)?));
+    }
+    drop(files);
+    for &slot in slots {
+        rename_noreplace(dir, slot)?;
+    }
+    Ok(ids)
+}
+
+/// Renames `seg-NNNN.wal.tmp` to `seg-NNNN.wal` without replacing an existing entry.
+fn rename_noreplace(dir: BorrowedFd<'_>, slot: u32) -> Result<()> {
+    let name = SegmentFileName::new(slot, false);
+    let tmp = SegmentFileName::new(slot, true);
+    match rustix::fs::renameat_with(
+        dir,
+        tmp.as_cstr(),
+        dir,
+        name.as_cstr(),
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => Ok(()),
+        // No RENAME_NOREPLACE support: we hold the directory lock and validated the slot as
+        // missing, so a plain rename after a final existence check is equivalent.
+        Err(Errno::INVAL)
+            if matches!(
+                rustix::fs::statat(dir, name.as_cstr(), AtFlags::SYMLINK_NOFOLLOW),
+                Err(Errno::NOENT)
+            ) =>
+        {
+            rustix::fs::renameat(dir, tmp.as_cstr(), dir, name.as_cstr())?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Unlinks every `.rk-wal-probe-*` entry of `dir` (leftovers of a probe that crashed before
@@ -1014,18 +1113,22 @@ impl BlockStore for LinuxDirectStore {
                 m
             }
         };
-        let nocow = self.cfg.nocow;
-        let mut created = 0u32;
+        let missing: Vec<u32> = (0..geo.slots)
+            .zip(&self.inodes)
+            .filter_map(|(slot, id)| id.is_none().then_some(slot))
+            .collect();
+        let (len, nocow) = (geo.segment_len, self.cfg.nocow);
+        let mut new_ids = create_segments_atomically(dir, &missing, len, nocow)?.into_iter();
         let mut ids = Vec::with_capacity(self.inodes.len());
-        for (slot, &id) in (0..geo.slots).zip(&self.inodes) {
+        for &id in &self.inodes {
             ids.push(match id {
                 Some(id) => id,
-                None => {
-                    created = created.saturating_add(1);
-                    create_segment_atomically(dir, slot, geo.segment_len, nocow)?
-                }
+                None => new_ids
+                    .next()
+                    .ok_or_else(|| err(WalErrorKind::Io, "segment creation returned no inode"))?,
             });
         }
+        let created = u32::try_from(missing.len()).unwrap_or(u32::MAX);
         // Unconditional: closes the crash-after-rename-before-dir-fsync window of earlier runs.
         rustix::fs::fsync(dir)?;
         let mut files = Vec::with_capacity(ids.len());

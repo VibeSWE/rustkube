@@ -9,7 +9,7 @@
 //! | spike contract | here |
 //! |---|---|
 //! | 1 directory `+C` before any segment, effective per-inode NOCOW read back | [`device`]: [`NocowStatus`], [`EffectiveNocow`] |
-//! | 2 ring of zero-filled segments, reuse **gated by checkpoints** | [`device::create_segment_atomically`]; [`WalEngine::advance_compacted_index`] + [`WalErrorKind::RingFull`] |
+//! | 2 ring of preallocated (zero-reading, no data written at start-up) segments, reuse **gated by checkpoints** | [`device::create_segments_atomically`]; [`WalEngine::advance_compacted_index`] + [`WalErrorKind::RingFull`] |
 //! | 3 activation = new directory-global epoch + durable 4 KiB header | [`frame::SegmentHeader`], [`engine`] |
 //! | 4 4 KiB-aligned CRC32C frames, one frame = one durable write | [`frame`] (format v2: typed records), pinned by `golden_bytes_v2` |
 //! | (format versioning) version in every segment header, refuse other majors, accept any minor | [`frame`] version contract, [`WalErrorKind::UnsupportedFormat`], `format_contract_*` tests |
