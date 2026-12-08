@@ -597,7 +597,72 @@ pub fn split_transaction_into_batches(
     txn: &NftTransaction,
     max_datagram_bytes: usize,
 ) -> Result<Vec<NftTransaction>, NftError> {
-    pack_ops_into_batches(txn.ops.clone(), max_datagram_bytes)
+    if txn.ops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = max_datagram_bytes;
+    let elem_byte_cap = limit.saturating_sub(512).clamp(64, MAX_SET_ELEM_LIST_BYTES);
+
+    // Clone each op straight into its normalized chunks instead of deep-cloning the
+    // whole op list up front and then re-chunking the clone.
+    let mut normalized = Vec::with_capacity(txn.ops.len());
+    for op in &txn.ops {
+        normalize_op_cloned_into(op, elem_byte_cap, &mut normalized);
+    }
+    let units = normalized.len();
+    pack_groups_raw(normalized, core::iter::repeat_n(1, units), limit)
+}
+
+/// Borrowed counterpart of [`normalize_op_into`] with identical chunk boundaries:
+/// clones `op` directly into exactly-sized chunks (an empty element list emits nothing).
+fn normalize_op_cloned_into(op: &NftOp, elem_byte_cap: usize, out: &mut Vec<NftOp>) {
+    match op {
+        NftOp::AddSetElems {
+            family,
+            table,
+            set,
+            elems,
+        } => {
+            let mut rest = elems.as_slice();
+            while let Some((chunk, tail)) =
+                rest.split_at_checked(chunk_len(rest, estimate_set_elem_bytes, elem_byte_cap))
+            {
+                if chunk.is_empty() {
+                    break;
+                }
+                out.push(NftOp::AddSetElems {
+                    family: *family,
+                    table: table.clone(),
+                    set: set.clone(),
+                    elems: chunk.to_vec(),
+                });
+                rest = tail;
+            }
+        }
+        NftOp::DeleteSetElems {
+            family,
+            table,
+            set,
+            keys,
+        } => {
+            let mut rest = keys.as_slice();
+            while let Some((chunk, tail)) =
+                rest.split_at_checked(chunk_len(rest, estimate_set_key_bytes, elem_byte_cap))
+            {
+                if chunk.is_empty() {
+                    break;
+                }
+                out.push(NftOp::DeleteSetElems {
+                    family: *family,
+                    table: table.clone(),
+                    set: set.clone(),
+                    keys: chunk.to_vec(),
+                });
+                rest = tail;
+            }
+        }
+        other => out.push(other.clone()),
+    }
 }
 
 #[allow(clippy::ptr_arg)] // must match the `&T` of `chunk_len` over `[Vec<u8>]`
@@ -800,7 +865,9 @@ pub const fn family_suffix(family: IpFamily) -> &'static str {
 mod tests {
     use proptest::prelude::*;
 
-    use super::{NftOp, chunk_len, estimate_set_elem_bytes, normalize_ops_into};
+    use super::{
+        NftOp, chunk_len, estimate_set_elem_bytes, normalize_op_cloned_into, normalize_ops_into,
+    };
     use crate::wire::{
         MAX_SET_ELEM_LIST_BYTES, MAX_SET_ELEMS_PER_MSG, NFPROTO_INET, SetElem, SetElemData,
     };
@@ -942,6 +1009,11 @@ mod tests {
         ) {
             let cap = CAPS[cap_idx];
             let expected = reference_normalize_ops(ops.clone(), cap);
+            let mut borrowed = Vec::new();
+            for op in &ops {
+                normalize_op_cloned_into(op, cap, &mut borrowed);
+            }
+            prop_assert_eq!(&borrowed, &expected);
             let mut owned = Vec::new();
             normalize_ops_into(ops, cap, &mut owned);
             prop_assert_eq!(owned, expected);
