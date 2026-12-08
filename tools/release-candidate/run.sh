@@ -15,7 +15,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
     for opt in "" "-O" "-OO"; do
         echo "==> [release-candidate] unit tests (python3 ${opt:--O0})"
         # shellcheck disable=SC2086
-        python3 -I -B $opt -m unittest discover -s "$script_dir" -p 'test_unit.py' -v "$@"
+        python3 -I -B $opt -m unittest discover -s "$script_dir" -p 'test_*.py' -v "$@"
     done
     exit 0
 fi
