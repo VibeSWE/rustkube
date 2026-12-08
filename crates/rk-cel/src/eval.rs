@@ -35,6 +35,12 @@ use crate::value::{
 
 const MAX_EVAL_DEPTH: usize = 128;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: nodes visited by the canonical-JSON input-size walk on this thread.
+    static INPUT_WALK_NODES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// Reusable scratch space for zero-allocation steady-state CEL evaluations (`AGENTS.md` §3(4)).
 #[derive(Default)]
 pub struct EvalScratch {
@@ -247,6 +253,8 @@ fn accumulate_canonical_json_bytes(
     depth: usize,
     total: &mut u64,
 ) -> Result<(), CelError> {
+    #[cfg(test)]
+    INPUT_WALK_NODES.with(|c| c.set(c.get().saturating_add(1)));
     if depth > MAX_EVAL_DEPTH {
         return Err(err_depth_limit(MAX_EVAL_DEPTH));
     }
@@ -2879,6 +2887,123 @@ fn add_time_duration(t: Time, d: Duration) -> Result<Time, CelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::{CompiledProgram, CompiledRuleSet, ValidationRuleSpec};
+    use crate::schema::FIELD_LOOKUPS;
+    use crate::typecheck::CompileEnv;
+    use core::cell::Cell;
+    use rk_dyndoc::DynDoc;
+
+    const TEN_ITEMS_NEW: &str = r#"{"name":"a","items":["a","b","c","d","e","f","g","h","i","j"]}"#;
+    const TEN_ITEMS_OLD: &str = r#"{"name":"b","items":["a","b","c","d","e","f","g","h","i","j"]}"#;
+
+    /// Probe: canonical-JSON input-size walk nodes visited by ONE `CompiledRuleSet::validate`
+    /// pass of 4 rules that rely on the 3 MiB input-byte bound (unbounded `string` / list in
+    /// `self`), over a 13-node `self` and a 13-node `oldSelf`.
+    #[test]
+    fn probe_input_walk_nodes_rule_set() {
+        let self_ty = CelType::object(
+            ObjectSchema::new()
+                .with_field("name", CelType::string())
+                .with_field("items", CelType::list(CelType::string())),
+        );
+        let specs: Vec<ValidationRuleSpec> = [
+            "has(self.name)",
+            "self.name != 'x'",
+            "size(self.items) >= 0",
+            "self.name.startsWith('a')",
+        ]
+        .iter()
+        .map(|r| ValidationRuleSpec {
+            rule: (*r).to_owned(),
+            ..ValidationRuleSpec::default()
+        })
+        .collect();
+        let set = CompiledRuleSet::compile_default(&specs, &self_ty).expect("compile rule set");
+        assert!(
+            set.rules()
+                .iter()
+                .all(|r| r.program.uses_input_byte_conservation())
+        );
+        let new = DynDoc::parse_str(TEN_ITEMS_NEW).expect("parse new");
+        let old = DynDoc::parse_str(TEN_ITEMS_OLD).expect("parse old");
+        let mut scratch = EvalScratch::new();
+        INPUT_WALK_NODES.with(|c| c.set(0));
+        let failures = set.validate(new.root_ref(), Some(old.root_ref()), &mut scratch);
+        let n = INPUT_WALK_NODES.with(Cell::get);
+        assert!(failures.is_empty(), "{failures:?}");
+        const INPUT_WALK_RULE_SET_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= INPUT_WALK_RULE_SET_BUDGET,
+            "INPUT_WALK_RULE_SET measured {n}"
+        );
+    }
+
+    /// Probe: canonical-JSON input-size walk nodes visited by ONE evaluation whose extra
+    /// variable `object` is the very same `DynDoc` node as `self` (the shape
+    /// ValidatingAdmissionPolicy evaluation binds), plus a 2-node `params`.
+    #[test]
+    fn probe_input_walk_nodes_aliased_extra_var() {
+        let env = CompileEnv::new(CelType::Dyn)
+            .with_var("object", CelType::Dyn)
+            .with_var("params", CelType::Dyn);
+        let prog = CompiledProgram::compile("object.name == self.name && params.x == 1", &env)
+            .expect("compile");
+        assert!(prog.uses_input_byte_conservation());
+        let obj = DynDoc::parse_str(TEN_ITEMS_NEW).expect("parse object");
+        let params = DynDoc::parse_str(r#"{"x":1}"#).expect("parse params");
+        let extra = [
+            ExtraVar {
+                name: "object",
+                value: obj.root_ref(),
+                schema: None,
+            },
+            ExtraVar {
+                name: "params",
+                value: params.root_ref(),
+                schema: None,
+            },
+        ];
+        let ctx = EvalContext::new(obj.root_ref(), None).with_extra_vars(&extra);
+        let mut scratch = EvalScratch::new();
+        INPUT_WALK_NODES.with(|c| c.set(0));
+        let (res, _cost) = prog.eval_with_context_charged(&ctx, &mut scratch);
+        let n = INPUT_WALK_NODES.with(Cell::get);
+        assert_eq!(res.expect("eval").as_bool(), Some(true));
+        const INPUT_WALK_ALIASED_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= INPUT_WALK_ALIASED_BUDGET,
+            "INPUT_WALK_ALIASED measured {n}"
+        );
+    }
+
+    /// Probe: `ObjectSchema` property-table searches made by ONE evaluation of the common
+    /// immutability rule `self.spec == oldSelf.spec` over a 6-field typed object.
+    #[test]
+    fn probe_schema_field_lookups_object_eq() {
+        let mut spec = ObjectSchema::new();
+        for f in ["a", "b", "c", "d", "e", "f"] {
+            spec = spec.with_field(f, CelType::string_bounded(63));
+        }
+        let env = CompileEnv::new(CelType::object(
+            ObjectSchema::new().with_field("spec", CelType::object(spec)),
+        ));
+        let prog = CompiledProgram::compile("self.spec == oldSelf.spec", &env).expect("compile");
+        let doc =
+            DynDoc::parse_str(r#"{"spec":{"a":"1","b":"2","c":"3","d":"4","e":"5","f":"6"}}"#)
+                .expect("parse");
+        let mut scratch = EvalScratch::new();
+        FIELD_LOOKUPS.with(|c| c.set(0));
+        let ok = prog
+            .eval_bool_with_scratch(doc.root_ref(), Some(doc.root_ref()), &mut scratch)
+            .expect("eval");
+        let n = FIELD_LOOKUPS.with(Cell::get);
+        assert!(ok);
+        const OBJECT_EQ_FIELD_LOOKUPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= OBJECT_EQ_FIELD_LOOKUPS_BUDGET,
+            "OBJECT_EQ_FIELD_LOOKUPS measured {n}"
+        );
+    }
 
     #[test]
     fn compact_scratch_bytes_packs_nonmonotonic_without_holes_and_normalizes_empty() {
