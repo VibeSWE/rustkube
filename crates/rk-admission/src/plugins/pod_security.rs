@@ -1332,15 +1332,24 @@ fn is_significant_pod_update(new: &Pod, old: &Pod) -> bool {
     {
         return true;
     }
-    let seccomp_key = |name: &str| format!("container.seccomp.security.alpha.kubernetes.io/{name}");
-    let ann = |p: &Pod, k: &str| -> Option<String> {
-        p.metadata
-            .annotations
-            .as_ref()
-            .and_then(|m| m.get(k).cloned())
-    };
-    let differs = |a: &str, b: &str, name: &str| {
-        a != b || ann(new, &seccomp_key(name)) != ann(old, &seccomp_key(name))
+    // Compares the per-container seccomp annotation values in place: one
+    // reused key buffer, no key `format!` and no value clones per container
+    // (and no key at all when neither Pod has annotations).
+    let new_ann = new.metadata.annotations.as_ref();
+    let old_ann = old.metadata.annotations.as_ref();
+    let mut key = String::new();
+    let mut differs = |a: &str, b: &str, name: &str| {
+        if a != b {
+            return true;
+        }
+        if new_ann.is_none() && old_ann.is_none() {
+            return false;
+        }
+        key.clear();
+        key.reserve(SECCOMP_CONTAINER_ANNOTATION_PREFIX.len() + name.len());
+        key.push_str(SECCOMP_CONTAINER_ANNOTATION_PREFIX);
+        key.push_str(name);
+        new_ann.and_then(|m| m.get(key.as_str())) != old_ann.and_then(|m| m.get(key.as_str()))
     };
     nc.iter()
         .zip(oc)
@@ -1764,6 +1773,113 @@ mod tests {
                 "would violate PodSecurity \"restricted:v1.30\": {real}"
             )]
         );
+    }
+
+    /// The pre-round-2 `is_significant_pod_update` (a `format!`ed key and
+    /// cloned annotation values per container), kept as the reference.
+    fn reference_is_significant_pod_update(new: &Pod, old: &Pod) -> bool {
+        let n = &new.spec;
+        let o = &old.spec;
+        let nc = n.containers.as_deref().unwrap_or_default();
+        let oc = o.containers.as_deref().unwrap_or_default();
+        if nc.len() != oc.len()
+            || n.init_containers.len() != o.init_containers.len()
+            || n.ephemeral_containers.len() != o.ephemeral_containers.len()
+        {
+            return true;
+        }
+        let seccomp_key =
+            |name: &str| format!("container.seccomp.security.alpha.kubernetes.io/{name}");
+        let ann = |p: &Pod, k: &str| -> Option<String> {
+            p.metadata
+                .annotations
+                .as_ref()
+                .and_then(|m| m.get(k).cloned())
+        };
+        let differs = |a: &str, b: &str, name: &str| {
+            a != b || ann(new, &seccomp_key(name)) != ann(old, &seccomp_key(name))
+        };
+        nc.iter()
+            .zip(oc)
+            .chain(n.init_containers.iter().zip(&o.init_containers))
+            .any(|(a, b)| differs(&a.image, &b.image, &a.name))
+            || n.ephemeral_containers
+                .iter()
+                .zip(&o.ephemeral_containers)
+                .any(|(a, b)| {
+                    differs(
+                        &a.ephemeral_container_common.image,
+                        &b.ephemeral_container_common.image,
+                        &a.ephemeral_container_common.name,
+                    )
+                })
+    }
+
+    #[test]
+    fn significant_pod_update_matches_reference() {
+        let c = |name: &str, image: &str| Container {
+            name: name.to_owned(),
+            image: image.to_owned(),
+            ..Container::default()
+        };
+        let ec = |name: &str, image: &str| rk_api_core::EphemeralContainer {
+            ephemeral_container_common: rk_api_core::EphemeralContainerCommon {
+                name: name.to_owned(),
+                image: image.to_owned(),
+                ..rk_api_core::EphemeralContainerCommon::default()
+            },
+            ..rk_api_core::EphemeralContainer::default()
+        };
+        let pod = |image: &str, annotations: Option<&[(&str, &str)]>| Pod {
+            metadata: ObjectMeta {
+                annotations: annotations.map(|a| {
+                    a.iter()
+                        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                        .collect()
+                }),
+                ..ObjectMeta::default()
+            },
+            spec: PodSpec {
+                containers: Some(vec![c("app", image), c("side", "s:1")]),
+                init_containers: vec![c("init", "i:1")],
+                ephemeral_containers: vec![ec("debug", "d:1")],
+                ..PodSpec::default()
+            },
+            ..Pod::default()
+        };
+        let key = |name: &str| format!("{SECCOMP_CONTAINER_ANNOTATION_PREFIX}{name}");
+        let (app, init, debug) = (key("app"), key("init"), key("debug"));
+        let annotation_sets: [Option<Vec<(&str, &str)>>; 7] = [
+            None,
+            Some(Vec::new()),
+            Some(vec![("other", "x")]),
+            Some(vec![(app.as_str(), "runtime/default")]),
+            Some(vec![(app.as_str(), "unconfined")]),
+            Some(vec![(init.as_str(), "runtime/default")]),
+            Some(vec![(debug.as_str(), "unconfined"), ("other", "y")]),
+        ];
+        let mut cases = 0;
+        for image in ["a:1", "a:2"] {
+            for new_ann in &annotation_sets {
+                for old_ann in &annotation_sets {
+                    let new = pod(image, new_ann.as_deref());
+                    let old = pod("a:1", old_ann.as_deref());
+                    assert_eq!(
+                        is_significant_pod_update(&new, &old),
+                        reference_is_significant_pod_update(&new, &old),
+                        "image={image} new={new_ann:?} old={old_ann:?}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 98);
+        let mut fewer = pod("a:1", None);
+        fewer.spec.ephemeral_containers.clear();
+        assert!(is_significant_pod_update(&fewer, &pod("a:1", None)));
+        let mut debug_image = pod("a:1", None);
+        debug_image.spec.ephemeral_containers = vec![ec("debug", "d:2")];
+        assert!(is_significant_pod_update(&debug_image, &pod("a:1", None)));
     }
 
     #[test]
