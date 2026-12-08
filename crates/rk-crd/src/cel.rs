@@ -976,7 +976,11 @@ mod tests {
         t.validate(doc.root_ref(), None, &mut out);
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].field, "spec.dataTo[0].rewrite[1]");
-        assert!(out[0].message.contains("exactly one of regexp or transform"));
+        assert!(
+            out[0]
+                .message
+                .contains("exactly one of regexp or transform")
+        );
     }
 
     #[test]
