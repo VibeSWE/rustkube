@@ -3,6 +3,7 @@
 //! fd-only primitives anchored at the kubelet root fd; nothing is removed
 //! while the mount table still shows a mount at or beneath it.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
 
@@ -370,7 +371,9 @@ pub(crate) fn teardown_builtin(
             ),
         ));
     }
-    let mut mounts = mounts.clone();
+    // Borrowed unless the tmpfs is unmounted below: no per-teardown deep
+    // copy of the whole node mount table.
+    let mut mounts = Cow::Borrowed(mounts);
     if mounts.is_mount_point(&dir) {
         let parent =
             rk_mount::resolve_internal_in_root(root, &paths.rel_pod_plugin_dir(pod, plugin))?;
@@ -386,7 +389,7 @@ pub(crate) fn teardown_builtin(
         if let Some(tmpfs) = TmpfsMount::adopt(parent.fd(), &fd, &want)? {
             tmpfs.mount.unmount()?;
         }
-        mounts = mounts.without(&dir);
+        mounts = Cow::Owned(mounts.without(&dir));
     }
     cleanup_pod_volume(root, paths, &mounts, pod, plugin, spec_name)
 }
