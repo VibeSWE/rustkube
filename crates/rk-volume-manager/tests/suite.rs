@@ -4065,6 +4065,7 @@ mod alloc_probe {
     /// Probe: allocations of one full `/proc/self/mountinfo` parse (done
     /// for every built-in teardown, unpublish, unstage and hold re-scan).
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn mountinfo_parse_alloc_probe() {
         const LINES: usize = 512;
         let raw = mountinfo_fixture(LINES);

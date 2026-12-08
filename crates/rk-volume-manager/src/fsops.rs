@@ -467,6 +467,7 @@ mod tests {
     /// teardown (`emptyDir`, not a mount point) against a 256-entry table
     /// of unrelated mounts. Temp-dir only; nothing is mounted or unmounted.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn teardown_builtin_table_clone_probe() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = KubeletPaths::new(tmp.path());

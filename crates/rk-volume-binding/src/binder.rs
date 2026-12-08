@@ -1950,6 +1950,7 @@ mod tests {
     /// `volume_limits_ok`), counted as `CSINode`s scanned for the built-in
     /// local CSI driver and `VolumeAttachment`s visited for CSI limits.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn filter_work_probe() {
         let (b, pod, nodes) = fixture();
         let claims = b.pod_claims(&pod).unwrap().unwrap();
