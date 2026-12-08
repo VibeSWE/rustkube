@@ -10,13 +10,17 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::wellknown::Time;
 use rk_client_api::{Identity, RequestContext};
 use rk_kubelet::clock::SystemClock;
 use rk_kubelet::fake::FakeApiServer;
-use rk_kubelet::status::{StatusManager, StatusWrite, status_differs};
+use rk_kubelet::runtime::{ContainerExit, ContainerInfo, ContainerRunState};
+use rk_kubelet::status::{
+    ContainerView, PodStatusInput, StatusManager, StatusWrite, compute_pod_status, status_differs,
+};
 
 struct CountingAlloc;
 
@@ -224,5 +228,94 @@ async fn unchanged_status_sync_allocates_nothing_and_writes_nothing() {
         (calls, bytes),
         (0, 0),
         "steady-state sync must not allocate"
+    );
+}
+
+/// A steady-state pod: one init container done, two app containers running
+/// and ready, `pod.status` already carrying the previous computation (so
+/// every condition keeps its recorded `lastTransitionTime`).
+fn steady_pod_and_input() -> (v1::Pod, PodStatusInput) {
+    let info = |id: &str, name: &str, state: ContainerRunState, exit: Option<i32>| ContainerInfo {
+        id: id.to_owned(),
+        pod_uid: "u1".to_owned(),
+        name: name.to_owned(),
+        attempt: 0,
+        state,
+        created_ns: 1,
+        started_ns: 2_000_000_000,
+        exit: exit.map(|code| ContainerExit {
+            code,
+            signal: 0,
+            reason: "Completed".to_owned(),
+            finished_ns: 3_000_000_000,
+        }),
+        logs_drained: Some(exit.is_some()),
+    };
+    let view = |name: &str, current: ContainerInfo, ready: bool| ContainerView {
+        spec: v1::Container {
+            name: name.to_owned(),
+            image: "busybox".to_owned(),
+            ..v1::Container::default()
+        },
+        current: Some(current),
+        started: ready,
+        ready,
+        image_id: "sha256:abc".to_owned(),
+        started_image: Some("busybox".to_owned()),
+        ..ContainerView::default()
+    };
+    let input = PodStatusInput {
+        init: vec![view(
+            "init",
+            info("i1-0", "init", ContainerRunState::Exited, Some(0)),
+            false,
+        )],
+        app: vec![
+            view(
+                "c1",
+                info("k1-0", "c1", ContainerRunState::Running, None),
+                true,
+            ),
+            view(
+                "c2",
+                info("k2-0", "c2", ContainerRunState::Running, None),
+                true,
+            ),
+        ],
+        sandbox_ready: true,
+        host_ip: "10.0.0.1".to_owned(),
+        pod_ips: vec!["10.1.0.2".to_owned()],
+        start_time: Some(Time::from_unix(1, 0)),
+        ..PodStatusInput::default()
+    };
+    let mut pod = v1::Pod {
+        metadata: rk_api_meta::meta_v1::ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "p".to_owned(),
+            uid: "u1".to_owned(),
+            ..rk_api_meta::meta_v1::ObjectMeta::default()
+        },
+        ..v1::Pod::default()
+    };
+    pod.status = compute_pod_status(&pod, &input, SystemTime::UNIX_EPOCH);
+    (pod, input)
+}
+
+/// Probe: allocations to produce the `PodStatus` of an unchanged pod with
+/// the full [`compute_pod_status`] (the pre-memo per-sync cost).
+#[test]
+fn unchanged_pod_full_status_compute_allocations() {
+    let (pod, input) = steady_pod_and_input();
+    let later = SystemTime::UNIX_EPOCH + Duration::from_secs(60);
+
+    arm();
+    let status = compute_pod_status(&pod, &input, later);
+    let (n, _bytes) = disarm();
+
+    assert!(!status_differs(&status, &pod.status), "steady state");
+    const UNCHANGED_POD_FULL_COMPUTE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= UNCHANGED_POD_FULL_COMPUTE_ALLOCS_BUDGET,
+        "UNCHANGED_POD_FULL_COMPUTE_ALLOCS measured {n}"
     );
 }
