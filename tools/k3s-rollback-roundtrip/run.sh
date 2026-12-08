@@ -580,12 +580,24 @@ PY
   test ! -e "$WORK/rk-bad/store" || die "($mode) a dry run wrote $WORK/rk-bad/store"
 
   local RK2_DATA="$WORK/rk2" RK2_KUBECONFIG="$WORK/rk2.yaml"
+  # F-077: without --node-name the directory is another node's to verify.
+  "$RK_BIN" migrate import-snapshot "$RE_SNAP" --data-dir "$WORK/rk-pending" \
+    --unsafe-allow-volatile --skip-rejects --dry-run -o json >"$WORK/reimport-pending.json"
+  python3 - "$WORK/reimport-pending.json" "$CSI_VOL" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+want = [{"name": "rk-csi-pv", "node": "f036-node", "path": sys.argv[2]}]
+assert d["exported_pvs_pending_node_verification"] == want, d
+print("pending node verification:", want)
+PY
+  # On its own node (this host plays f036-node) the directory is verified here.
   "$RK_BIN" migrate import-snapshot "$RE_SNAP" --data-dir "$RK2_DATA" \
-    --unsafe-allow-volatile --skip-rejects -o json >"$WORK/reimport.json"
+    --unsafe-allow-volatile --skip-rejects --node-name f036-node -o json >"$WORK/reimport.json"
   python3 - "$WORK/reimport.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["restored_exported_pvs"] == ["rk-csi-pv"], d["restored_exported_pvs"]
+assert d["exported_pvs_pending_node_verification"] == [], d
 assert all(i["name"] != "rk-csi-pv" for i in d["pv_adoption_issues"]), d["pv_adoption_issues"]
 print("re-import restored:", d["restored_exported_pvs"])
 PY

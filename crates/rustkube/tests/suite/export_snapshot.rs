@@ -689,6 +689,60 @@ fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv() {
             .contains_key("rustkube.io/exported-local-pv")
     );
     assert_eq!(fs::read(vol.join("payload")).unwrap(), b"f036-data");
+
+    // F-077: the directory is checked only on the marker's node (node-1).
+    // Without --node-name, or on another node, pvc-rk-0 is restored but
+    // reported pending that node's own check (never "verified" here).
+    let pending_of = |extra: &[&str]| {
+        let mut args = vec!["--skip-rejects", "--dry-run"];
+        args.extend_from_slice(extra);
+        let out = reimport(&args);
+        assert_eq!(out.code, 0, "{extra:?} stdout={}", out.stdout);
+        let j: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(
+            j["restored_exported_pvs"],
+            serde_json::json!(["pvc-rk-0"]),
+            "{extra:?} {j}"
+        );
+        j["exported_pvs_pending_node_verification"].clone()
+    };
+    let pending = serde_json::json!([{"name": "pvc-rk-0", "node": "node-1", "path": s(&vol)}]);
+    assert_eq!(
+        ij["exported_pvs_pending_node_verification"], pending,
+        "{ij}"
+    );
+    assert_eq!(pending_of(&["--node-name", "node-2"]), pending);
+    assert_eq!(
+        pending_of(&["--node-name", "node-1"]),
+        serde_json::json!([]),
+        "verified on its own node"
+    );
+    // Data gone from node-1: refused on node-1 itself, but NOT on another
+    // node, whose disk says nothing about node-1's (the pre-F-077 import
+    // checked whatever host it ran on).
+    let moved = root.join("vols").join("moved-away");
+    fs::rename(&vol, &moved).unwrap();
+    let on_node_1 = reimport(&["--node-name", "node-1", "--skip-rejects", "--dry-run"]);
+    let j: Value = serde_json::from_str(&on_node_1.stdout).unwrap();
+    let missing: Vec<&Value> = j["pv_adoption_issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["name"] == "pvc-rk-0")
+        .collect();
+    assert!(
+        missing.len() == 1
+            && missing[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("does not exist"),
+        "{j}"
+    );
+    assert_eq!(j["restored_exported_pvs"], serde_json::json!([]), "{j}");
+    assert_eq!(pending_of(&["--node-name", "node-2"]), pending);
+    fs::rename(&moved, &vol).unwrap();
+    // The flag must name a node.
+    assert_eq!(reimport(&["--node-name", ""]).code, 2);
 }
 
 #[test]
