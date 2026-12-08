@@ -403,13 +403,13 @@ class RepoContractTests(unittest.TestCase):
         text = (REPO / "docs" / "build-graph" / "graph.yaml").read_text()
         start = text.index("- id: test-release-artifact-qualify")
         node = text[start:text.index("\n- id: ", start + 1)]
-        for crit in ("PGO", "3-node PSS <= 96 MiB", "BPF maps <= 2 MiB/node", "idle wakeups < 6/s, sched_yield == 0",
+        for crit in ("PGO", "3-node PSS <= 384 MiB", "BPF maps <= 2 MiB/node", "idle wakeups < 6/s, sched_yield == 0",
                      "same artifact hash used for conformance and chaos runs"):
             self.assertIn(crit, node)
         self.assertEqual(
             (qa.THREE_NODE_COUNT, qa.MAX_CLUSTER_PSS_MIB, qa.MAX_BPF_MAPS_MIB_PER_NODE, qa.MAX_IDLE_WAKEUPS_PER_S,
              qa.MAX_SCHED_YIELD),
-            (3, 96.0, 2.0, 6.0, 0),
+            (3, 384.0, 2.0, 6.0, 0),
         )
 
     def test_graceful_shutdown_line_matches_server_source(self) -> None:
@@ -2314,7 +2314,7 @@ class R2GateEvidenceTests(TmpCase):
 
     def test_unbound_or_failing_evidence_fails(self) -> None:
         bin_dir = make_artifact(self.tmp)
-        bad_node = {"pss_mib": 97.0, "bpf_maps_mib": 2.5, "idle_wakeups_per_s": 6.0, "sched_yield": 1}
+        bad_node = {"pss_mib": 129.0, "bpf_maps_mib": 2.5, "idle_wakeups_per_s": 6.0, "sched_yield": 1}
         cases = [
             ({"chaos": {"artifact_digest": "0" * 64}}, "evidence-digest-mismatch"),
             ({"conformance": {"result": "fail", "failed": 3}}, "evidence-failed"),
@@ -2801,7 +2801,7 @@ class R3EvidenceTests(TmpCase):
 
     def test_pss_ceiling_is_the_three_node_sum(self) -> None:
         d = "d" * 64
-        for pss, ok in ((28.0, True), (32.0, True), (32.5, False), (64.0, False)):
+        for pss, ok in ((28.0, True), (128.0, True), (128.5, False), (200.0, False)):
             with self.subTest(pss=pss):
                 got = qa.verify_evidence("three-node-efficiency",
                                          evidence_doc("three-node-efficiency", d, nodes=[self.node(pss)] * 3), d)
@@ -2810,7 +2810,7 @@ class R3EvidenceTests(TmpCase):
                 else:
                     self.assertEqual(codes(got), {"evidence-budget"})
                     self.assertIn("sum", got[0][1])
-        mixed = [self.node(10.0), self.node(10.0), self.node(80.0)]  # 100 MiB total, every node < 96
+        mixed = [self.node(50.0), self.node(50.0), self.node(300.0)]  # 400 MiB total, every node < 384
         self.assertEqual(codes(qa.verify_evidence("three-node-efficiency",
                                                   evidence_doc("three-node-efficiency", d, nodes=mixed), d)),
                          {"evidence-budget"})

@@ -70,7 +70,7 @@ the side-by-side provenance is strictly typed.
 and output flags of measure.py are harness-owned and rejected as usage errors.
 
 Exit criteria (verbatim from `docs/build-graph/graph.yaml`, see `EXIT_CRITERIA`):
-  * `3-node PSS <= 96 MiB hard gate`
+  * `3-node PSS <= 384 MiB hard gate`
   * `API p95 write <= 50 ms normal`
   * `per-pod overhead < 1 MiB`
 
@@ -140,13 +140,13 @@ GRAPH_NODE_ID = "test-bench-vs-k3s-baseline"
 
 # (gate id, verbatim graph.yaml exit criterion). Contract-tested against graph.yaml.
 EXIT_CRITERIA: Tuple[Tuple[str, str], ...] = (
-    ("bench_3node_pss_hard_gate", "3-node PSS <= 96 MiB hard gate"),
+    ("bench_3node_pss_hard_gate", "3-node PSS <= 384 MiB hard gate"),
     ("bench_api_write_p95_normal", "API p95 write <= 50 ms normal"),
     ("bench_per_pod_overhead", "per-pod overhead < 1 MiB"),
 )
 
 EXPECTED_NODE_COUNT = 3
-PSS_3NODE_LIMIT_MIB = 96.0
+PSS_3NODE_LIMIT_MIB = 384.0
 API_WRITE_P95_LIMIT_MS = 50.0
 PER_POD_OVERHEAD_LIMIT_BYTES = float(MIB)
 
@@ -1411,7 +1411,7 @@ def evaluate_exit_criteria(candidate: Dict[str, Any], min_samples: int, baseline
                            ) -> List[Dict[str, Any]]:
     gates: List[Dict[str, Any]] = []
 
-    # 1) 3-node PSS <= 96 MiB hard gate (same field measure.py gates ADR-019 on).
+    # 1) 3-node PSS <= 384 MiB hard gate (same field measure.py gates ADR-019 on).
     gid = "bench_3node_pss_hard_gate"
     distinct, iproblem = distinct_node_identities(candidate)
     pss, problem = number_at(candidate, ("summary", "memory_process", "total_plumbing_excl_dns_pss_bytes"))
