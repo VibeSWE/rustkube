@@ -1881,15 +1881,10 @@ where
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let path = req.uri().path().to_owned();
 
-    let (mut outcome, captured) = scope_audit_capture(handle_inner(
-        &shared,
-        &peer,
-        req,
-        &raw_method,
-        method,
-        &target,
-        &path,
-    ))
+    let (mut outcome, captured) = scope_audit_capture(
+        shared.audit.enabled(),
+        handle_inner(&shared, &peer, req, &raw_method, method, &target, &path),
+    )
     .await;
     let duration = started.elapsed();
 

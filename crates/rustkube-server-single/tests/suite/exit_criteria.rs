@@ -14,6 +14,9 @@ async fn boot_to_ready_under_two_seconds() {
     let mut cfg = ServerConfig::for_tests(dir.path());
     cfg.node_name = "fast-node".to_owned();
     cfg.storage = StorageMode::Durable;
+    // Shipped default: no `--audit-log` and no in-memory ring, so requests
+    // take the metrics-only audit path (asserted against `/metrics` below).
+    cfg.audit_ring = false;
 
     let started = Instant::now();
     let handle = SingleNodeServer::start(cfg).await.unwrap();
@@ -97,6 +100,29 @@ async fn boot_to_ready_under_two_seconds() {
         mbody.contains("apiserver_request_total"),
         "expected Prometheus apiserver metrics on API port, got: {mbody}"
     );
+    // With auditing disabled the denied anonymous list (authorizer labels)
+    // and the 401 (request-target fallback labels) are still counted.
+    let counted = |needle: &str| {
+        mbody
+            .lines()
+            .any(|l| l.starts_with("apiserver_request_total{") && l.contains(needle))
+    };
+    assert!(
+        counted(
+            "verb=\"LIST\",dry_run=\"\",group=\"\",version=\"v1\",resource=\"nodes\",subresource=\"\",scope=\"cluster\",component=\"apiserver\",code=\"403\""
+        ),
+        "anonymous 403 list of nodes must be counted with auditing disabled: {mbody}"
+    );
+    assert!(
+        mbody
+            .lines()
+            .any(|l| l.starts_with("apiserver_request_total{")
+                && l.contains("resource=\"nodes\"")
+                && l.contains("code=\"401\"")),
+        "401 list of nodes must be counted with auditing disabled: {mbody}"
+    );
+    assert!(handle.audit().snapshot().is_empty());
+    assert!(!handle.audit().enabled());
     let metrics_addr = handle.metrics_addr().expect("metrics listener enabled");
     let (mcode2, mbody2) = raw_https_get(metrics_addr, "/metrics", &kc.ca_cert_pem, creds).await;
     assert_eq!(mcode2, 200, "/metrics on metrics port should return 200");

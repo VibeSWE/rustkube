@@ -621,7 +621,10 @@ where
             return Err(e);
         }
     };
-    let audit = match AuditSink::new(config.audit_capacity, config.audit_log_path.as_deref()) {
+    let audit = match AuditSink::new(
+        config.audit_ring_capacity(),
+        config.audit_log_path.as_deref(),
+    ) {
         Ok(a) => Arc::new(a),
         Err(e) => {
             shutdown_store(store).await;
@@ -1747,7 +1750,9 @@ where
         self.loopback.clone()
     }
 
-    /// Structured in-process audit sink recording every HTTPS and `Loopback` request.
+    /// Structured in-process audit sink recording every HTTPS and `Loopback`
+    /// request. Its ring is only populated with `ServerConfig::audit_ring`
+    /// on (`ServerConfig::for_tests`, or an explicit `--audit-capacity`).
     #[must_use]
     pub fn audit(&self) -> &Arc<AuditSink> {
         &self.audit
@@ -2003,7 +2008,10 @@ async fn start_ha_control_plane(
             return Err(e);
         }
     };
-    let audit = match AuditSink::new(config.audit_capacity, config.audit_log_path.as_deref()) {
+    let audit = match AuditSink::new(
+        config.audit_ring_capacity(),
+        config.audit_log_path.as_deref(),
+    ) {
         Ok(a) => Arc::new(a),
         Err(e) => {
             shutdown_store(store).await;

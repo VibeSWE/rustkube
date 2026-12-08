@@ -601,6 +601,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             state.cfg.audit_capacity = value
                 .parse::<usize>()
                 .map_err(|e| err_config(format!("invalid --audit-capacity {value:?}: {e}")))?;
+            state.cfg.audit_ring = true;
         }
         "--wal-segment-mib" => {
             let mib: u64 = value
@@ -2111,6 +2112,40 @@ mod tests {
         ]));
         assert!(!ServerConfig::new("/tmp/rk").allow_insecure_apiservice_tls);
         assert!(!ServerConfig::for_tests("/tmp/rk").allow_insecure_apiservice_tls);
+    }
+
+    /// The in-memory audit ring is opt-in: off by default (no audit consumer
+    /// unless `--audit-log`), on with an explicit `--audit-capacity`, whose
+    /// value and `>= 1` validation are unchanged.
+    #[test]
+    fn audit_ring_is_opt_in() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            match parse_args(v) {
+                Ok(Command::RunSingleNode(cfg)) => Ok((
+                    cfg.audit_ring,
+                    cfg.audit_ring_capacity(),
+                    cfg.audit_log_path.is_some(),
+                )),
+                Ok(_) => panic!("expected RunSingleNode"),
+                Err(e) => Err(e),
+            }
+        };
+        assert_eq!(parse(&[]).unwrap(), (false, 0, false));
+        assert_eq!(
+            parse(&["--audit-log", "/tmp/rk-audit.jsonl"]).unwrap(),
+            (false, 0, true)
+        );
+        assert_eq!(
+            parse(&["--audit-capacity", "32"]).unwrap(),
+            (true, 32, false)
+        );
+        assert!(parse(&["--audit-capacity", "0"]).is_err());
+        assert_eq!(
+            ServerConfig::for_tests("/tmp/rk").audit_ring_capacity(),
+            16_384
+        );
     }
 
     /// `--cri-endpoint` selects [`RuntimeMode::Cri`] only in a `cri` build;
