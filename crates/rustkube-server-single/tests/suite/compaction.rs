@@ -1051,3 +1051,57 @@ async fn shipped_binary_history_budget_keeps_fresh_rvs_and_meters_the_hard_cap()
         "{err}"
     );
 }
+
+/// F-062 (policy 21, shipped binary): `--compaction-retention` shorter than
+/// `--compaction-interval` is a usage error (exit 2, before any data dir is
+/// created), never silently raised to one interval of history. Equal values,
+/// and a disabled compactor with any retention, still start up.
+#[test]
+fn shipped_binary_rejects_compaction_retention_below_interval() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    let out = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
+        .args([
+            "server",
+            "--single-node",
+            "--fake-runtime",
+            "--no-metrics",
+            "--no-controllers",
+            "--no-proxy",
+            "--bind-addr=127.0.0.1:0",
+            "--compaction-interval",
+            "10m",
+            "--compaction-retention",
+            "1m",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run rustkube-server-single");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains("--compaction-retention") && stderr.contains("shorter than"),
+        "{stderr}"
+    );
+    assert!(!data_dir.exists(), "refused before touching the data dir");
+}
+
+/// F-062 positive control: `retention == interval` (and a disabled compactor
+/// with a short retention) are accepted by the shipped binary's parser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shipped_binary_accepts_retention_equal_to_interval() {
+    for flags in [
+        &[
+            "--compaction-interval",
+            "2m",
+            "--compaction-retention",
+            "2m",
+        ][..],
+        &["--compaction-interval", "0", "--compaction-retention", "1s"][..],
+    ] {
+        let dir = TempDir::new().unwrap();
+        let server = ShippedServer::start(&dir.path().join("data"), flags).await;
+        server.stop().await;
+    }
+}
