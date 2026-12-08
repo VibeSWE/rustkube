@@ -32,7 +32,7 @@ def _record_all_but(rc: Path, skip: str | None = None) -> None:
 
 
 def _conf_run(root: Path, manifest: Path, *, passed: int = rc_mod.CONFORMANCE_TOTAL, notrun: int = 0,
-              mode: str = "full", status: str = "complete", commit: str | None = None,
+              notrun_status: str = "notrun", mode: str = "full", status: str = "complete", commit: str | None = None,
               server_sha: str | None = None, regressions: int = 0) -> Path:
     m = json.loads(manifest.read_text())
     rd = root / f"run-{len(list(root.glob('run-*')))}"
@@ -40,7 +40,7 @@ def _conf_run(root: Path, manifest: Path, *, passed: int = rc_mod.CONFORMANCE_TO
     (rd / "META").write_text(f"DATE=2026-12-08\nSHA={commit or m['commit']}\nMODE={mode}\nSTATUS={status}\n")
     rows = []
     for i, sid in enumerate(SPEC_IDS):
-        st = "passed" if i < passed else ("notrun" if i < passed + notrun else "failed")
+        st = "passed" if i < passed else (notrun_status if i < passed + notrun else "failed")
         rows.append({"id": sid, "slice": "s01", "status": st, "time": 1.0, "message": ""})
     (rd / "results.json").write_text(json.dumps(rows))
     sums = []
@@ -173,6 +173,12 @@ class TestRecordConformance(unittest.TestCase):
     def test_negative_notrun_spec_is_incomplete(self) -> None:
         v = self._verdicts(passed=461, notrun=1)
         self.assertEqual((v["conformance-70-run"], v["conformance-100-run"]), ("INCOMPLETE", "INCOMPLETE"))
+
+    def test_negative_interrupted_or_unscheduled_spec_is_incomplete(self) -> None:
+        for st in ("interrupted", "unscheduled"):
+            with self.subTest(st=st):
+                v = self._verdicts(passed=461, notrun=1, notrun_status=st)
+                self.assertEqual((v["conformance-70-run"], v["conformance-100-run"]), ("INCOMPLETE", "INCOMPLETE"))
 
     def test_negative_partial_or_stopped_run_is_incomplete(self) -> None:
         for kw in ({"mode": "partial"}, {"status": "stopped"}):

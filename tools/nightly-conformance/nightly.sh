@@ -20,8 +20,11 @@
 #   (h) exit 1 on any regression
 #
 # Exit codes: 0 ok, 1 regressions, 2 usage, 3 build/budget failure, 4 node busy/unreachable/setup,
-#             20 guard STOP (operator host under strain), 75 another nightly holds the lock.
+#             6 INCOMPLETE (a slice failed to launch, gave up, timed out or was interrupted, or a spec
+#             has no result), 20 guard STOP (operator host under strain), 75 another nightly holds the lock.
 # Only full runs (all 16 slices, STATUS=complete) update the pass ledger and count for the gates.
+# FAIL CLOSED (policy 19): nightly-analyze.py decides completeness; an incomplete run is recorded as
+# status=incomplete with regressions=- and never counts.
 #
 # Environment (flags win over env):
 #   RK_NIGHTLY_NODE          ssh destination of the single-node venue (required unless --node).
@@ -113,14 +116,24 @@ ratchet() { # status pass regressions new
 }
 finish() { # status exit-code
   local st=$1 rc=$2 line pass=- reg=- new=-
-  meta STATUS "$st"; meta WALL "$(( ($(date +%s) - START) / 60 )) min"; meta GUARD_SUMMARY "${GSTATS:-n/a}"
+  meta WALL "$(( ($(date +%s) - START) / 60 )) min"; meta GUARD_SUMMARY "${GSTATS:-n/a}"
+  meta INCOMPLETE_SLICES "$INCOMPLETE_SLICES"
   echo "$SLICE_LINES" | sed '/^$/d' > "$OUT/slices.txt"
   if ls "$OUT"/slices/s??/junit_01.xml >/dev/null 2>&1; then
-    line=$(python3 -I "$T/nightly-analyze.py" "$OUT" "$NB" "$T" "$MODE" "$st" 2>>"$OUT/nightly.log")
+    line=$(python3 -I "$T/nightly-analyze.py" "$OUT" "$NB" "$T" "$MODE" "$st" 2>>"$OUT/nightly.log") \
+      || line="INCOMPLETE=analyze-failed"
     say "analysis: $line"
     pass=$(echo "$line" | grep -o 'PASS=[0-9]*' | cut -d= -f2); reg=$(echo "$line" | grep -o 'REGRESSIONS=[0-9]*' | cut -d= -f2)
     new=$(echo "$line" | grep -o 'NEW=[0-9]*' | cut -d= -f2)
+  elif [ "$st" = complete ]; then line="INCOMPLETE=no-junit"
   fi
+  # Fail closed: only an analysis that printed REGRESSIONS= and no INCOMPLETE= can stay complete.
+  if [ "$st" = complete ] && { [[ "$line" == *INCOMPLETE=* ]] || [ -z "$reg" ]; }; then
+    say "run INCOMPLETE: ${line%% *}"; st=incomplete; [ "$rc" = 0 ] && rc=6
+  fi
+  [ "$st" = complete ] || { reg=-; new=-; }
+  : "${pass:=-}"
+  meta STATUS "$st"
   ratchet "$st" "$pass" "$reg" "$new"
   say "gates: $(python3 -I "$T/gates.py" "$NB" "$OUT/summary.md" 2>&1)"
   if [ -n "${RK_RC_MANIFEST:-}" ] && [ -s "$OUT/results.json" ]; then # policy 18: bind to the RC (never fails the run)
@@ -132,7 +145,7 @@ finish() { # status exit-code
   [ "$rc" = 0 ] && [ "${reg:-0}" != - ] && [ "${reg:-0}" -gt 0 ] && rc=1
   exit "$rc"
 }
-SLICE_LINES=""
+SLICE_LINES=""; INCOMPLETE_SLICES=""
 guard_check() { # prints the guard line; rc 0 ok, 10 pause, 20 stop
   [ "$GUARD_ON" = 1 ] || { echo "guard disabled (RK_NIGHTLY_GUARD=0)"; return 0; }
   bash "$T/guard.sh"
@@ -207,13 +220,18 @@ say "staged $S8 on $NODE"
 for SL in $SLICES; do
   guard
   say "$SL launch"
-  $SSH "sudo -n rm -f $C/$TAG-$SL.pid; sudo -n setsid -f nohup env RK_BIN=$C/bin-$S8 RK_SLICES=$C/slices RK_OUT=$C/out-$S8 RK_TAG=$TAG$NODE_ENV bash $C/run-one.sh $SL >/dev/null 2>&1 </dev/null; for i in \$(seq 1 15); do [ -s $C/$TAG-$SL.pid ] && break; sleep 1; done; test -s $C/$TAG-$SL.pid" || { say "$SL launch failed"; SLICE_LINES+="$SL launch-failed"$'\n'; continue; }
+  $SSH "sudo -n rm -f $C/$TAG-$SL.pid; sudo -n setsid -f nohup env RK_BIN=$C/bin-$S8 RK_SLICES=$C/slices RK_OUT=$C/out-$S8 RK_TAG=$TAG$NODE_ENV bash $C/run-one.sh $SL >/dev/null 2>&1 </dev/null; for i in \$(seq 1 15); do [ -s $C/$TAG-$SL.pid ] && break; sleep 1; done; test -s $C/$TAG-$SL.pid" || { say "$SL launch failed"; SLICE_LINES+="$SL launch-failed"$'\n'; INCOMPLETE_SLICES+="$SL "; continue; }
+  sdone=0
   for w in $(seq 1 24); do
-    $SSH "timeout 300 tail --pid=\$(cat $C/$TAG-$SL.pid) -f /dev/null; grep -q 'DONE $TAG $SL\$' $C/progress-$TAG.log" && break
+    $SSH "timeout 300 tail --pid=\$(cat $C/$TAG-$SL.pid) -f /dev/null; grep -q 'DONE $TAG $SL\$' $C/progress-$TAG.log" && { sdone=1; break; }
     g=$(guard_check); [ $? = 20 ] && { say "GUARD STOP during $SL: $g"; GSTATS="STOP: $g"; stop_node_e2e; pull_out; finish stopped 20; }
   done
   l=$($SSH "grep -E '$SL (run end|GIVEUP)' $C/progress-$TAG.log | tail -1" 2>/dev/null)
   say "$SL: $l"; SLICE_LINES+="$SL: ${l#*] }"$'\n'
+  # Fail closed: a slice that gave up, never finished or never logged its run end is incomplete.
+  if [ $sdone = 0 ] || [[ "$l" != *"$SL run end"* ]]; then
+    say "$SL INCOMPLETE (done=$sdone)"; INCOMPLETE_SLICES+="$SL "; stop_node_e2e
+  fi
 done
 
 # --- (e)-(h)

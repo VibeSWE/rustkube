@@ -49,6 +49,7 @@
 #       counted result; it only tells a flake from a real failure in summary.md.
 #
 # Exit codes: 0 ok, 1 regressions, 2 usage, 3 no binaries, 4 node busy/unreachable/setup/cluster-up,
+#             6 INCOMPLETE (interrupted suite or a spec without a result; never counts, policy 19),
 #             20 guard STOP, 75 another nightly holds the lock.
 #
 # Environment: RK_REPO, RK_NIGHTLY_HOME, RK_NIGHTLY_BRANCH, RK_NIGHTLY_GUARD, RK_NIGHTLY_GUARD_UNIT,
@@ -228,7 +229,7 @@ finish() { # status exit-code
     # A trip after the main run completed only cuts the informational re-run short.
     [ "$MAIN_DONE" = 1 ] || { st=stopped; rc=20; }
   fi
-  meta STATUS "$st"; meta WALL "$(( ($(date +%s) - START) / 60 )) min"; meta GUARD_SUMMARY "${GSTATS:-n/a}"
+  meta WALL "$(( ($(date +%s) - START) / 60 )) min"; meta GUARD_SUMMARY "${GSTATS:-n/a}"
   if [ -s "$OUT/full/junit_01.xml" ]; then
     # nightly-analyze.py reads slices/sNN/junit_01.xml and keeps only each slice's own specs, so the
     # one full-run JUnit is linked once per slice: every spec is counted exactly once.
@@ -247,17 +248,26 @@ PY
       j=junit_focus.xml
     fi
     for s in $ALL; do mkdir -p "$OUT/slices/$s"; ln -sf "../../full/$j" "$OUT/slices/$s/junit_01.xml"; done
-    line=$(python3 -I "$T/nightly-analyze.py" "$OUT" "$NB" "$T" "$MODE" "$st" 2>>"$OUT/nightly.log")
+    line=$(python3 -I "$T/nightly-analyze.py" "$OUT" "$NB" "$T" "$MODE" "$st" 2>>"$OUT/nightly.log") \
+      || line="INCOMPLETE=analyze-failed"
     say "analysis: $line"
     pass=$(echo "$line" | grep -o 'PASS=[0-9]*' | cut -d= -f2); reg=$(echo "$line" | grep -o 'REGRESSIONS=[0-9]*' | cut -d= -f2)
     new=$(echo "$line" | grep -o 'NEW=[0-9]*' | cut -d= -f2)
     two_node_summary >> "$OUT/summary.md"
+  elif [ "$st" = complete ] && [ -z "$CLEANUP_RID" ]; then line="INCOMPLETE=no-junit"
   fi
-  ratchet "$st" "$pass" "$reg" "$new"
+  # Fail closed (policy 19): only an analysis that printed REGRESSIONS= and no INCOMPLETE= stays complete.
+  if [ "$st" = complete ] && [ -z "$CLEANUP_RID" ] && { [[ "$line" == *INCOMPLETE=* ]] || [ -z "$reg" ]; }; then
+    say "run INCOMPLETE: ${line%% *}"; st=incomplete; [ "$rc" = 0 ] && rc=6
+  fi
+  [ "$st" = complete ] || { reg=-; new=-; }
+  : "${pass:=-}"
+  meta STATUS "$st"
   if [ -n "$CLEANUP_RID" ]; then # guarded cleanup only: nothing to analyze, no ratchet line
     [ "$rc" = 0 ] && { [ "$TD_RC" = 0 ] || rc=1; }
     say "DONE cleanup of $CLEANUP_RID status=$st teardown_rc=$TD_RC$([ -s "$OUT/PENDING_CLEANUP" ] && echo ' (STILL PENDING)')"; exit "$rc"
   fi
+  ratchet "$st" "$pass" "$reg" "$new"
   say "gates: $(python3 -I "$T/gates.py" "$NB" "$OUT/summary.md" 2>&1)"
   if [ -n "${RK_RC_MANIFEST:-}" ] && [ -s "$OUT/results.json" ]; then # policy 18: bind to the RC (never fails the run)
     if python3 -I "$T/../release-candidate/rc.py" record-conformance --rc "$RK_RC_MANIFEST" --run-dir "$OUT" \

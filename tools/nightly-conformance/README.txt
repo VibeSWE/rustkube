@@ -32,7 +32,7 @@ Schedule it nightly as a transient user unit, e.g. from cron at 01:30:
 
 Partial or manual runs: --slices "s01 s07", --sha <rev>, --branch <name>, --node <ssh-host>.
 Exit codes: 0 ok, 1 regressions, 2 usage, 3 build/budget, 4 node busy/unreachable/setup,
-20 guard STOP, 75 locked by another nightly.
+6 INCOMPLETE, 20 guard STOP, 75 locked by another nightly.
 
 Configuration (all via environment; nothing host-specific is hard-coded)
 ------------------------------------------------------------------------
@@ -86,7 +86,13 @@ Ledger rules
   with an optional one-line nightly/seed-label.txt naming it).
 - A regression is a spec that ran and did not pass, but passed in the previous complete full
   nightly or is in the ledger.
-- The 2 multi-node specs (multinode.txt) are exempt until a multi-node venue exists.
+- Fail closed (policy 19): every in-scope spec gets one disposition (passed, failed, skipped,
+  vacuous, multinode, interrupted, notrun). A slice that failed to launch, gave up, timed out or
+  was interrupted (JUnit SpecialSuiteFailureReason), or any interrupted/notrun spec, makes the run
+  INCOMPLETE: status=incomplete, regressions=-, exit 6, no ledger update, never counts. Specs an
+  interrupted suite reports as skipped are interrupted, not results.
+- The 2 multi-node specs (multinode.txt) are exempt on a single-node venue; on the two-node venue
+  (nightly-2n.sh, META TOPOLOGY=two-node) they count like any other spec.
 - vacuous.txt lists passes that must not count (empty now).
 
 Gates (gates.py -> nightly/gates.txt and the summary)
@@ -109,4 +115,4 @@ On a regression (exit 1)
 4. If it fails again, bisect between the previous nightly's sha and this one, and file it against
    the owning crate. Never edit the ledger to hide a regression.
 
-On exit 20, 3 or 4 there is no data point. Re-run the next night, or manually once the cause clears.
+On exit 20, 6, 3 or 4 there is no data point. Re-run the next night, or manually once the cause clears.
