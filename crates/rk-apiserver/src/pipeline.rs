@@ -4046,14 +4046,12 @@ impl<S: KvStore> ApiPipeline<S> {
                 ));
             }
             let (rev, rel) = decode_continue(&p.continue_token)?;
-            if let Some(r) = rev {
-                if r < self.store.compacted_revision() {
-                    return Err(ApiError::expired_with_continue(
-                        CONTINUE_EXPIRED,
-                        encode_inconsistent_continue(&rel),
-                    ));
-                }
-            } else {
+            // A token below the compaction floor is NOT refused here: the store decides
+            // (F-075). A `continue` lease holding its own snapshot outlives budget
+            // eviction; any other below-floor continuation fails the read (and the
+            // lease-miss fallback) with `Compacted`, which `list_page_error` maps to
+            // the same `410` + inconsistent continue token.
+            if rev.is_none() {
                 // `staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:380-384`:
                 // continueRV < 0 requests an inconsistent continuation at the latest RV.
                 self.read_barrier("").await?;
