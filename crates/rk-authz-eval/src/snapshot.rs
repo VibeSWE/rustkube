@@ -25,6 +25,7 @@
 //! The original rules and bindings are retained for the cold paths
 //! ([`RbacSnapshot::rules_for`], [`RbacSnapshot::explain`]).
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -128,37 +129,111 @@ struct BindingRecord {
 
 const _: () = assert!(core::mem::size_of::<Result<u32, Box<str>>>() <= 16);
 
-/// Sorted role-table key (`Role`/`ClusterRole`, namespace, name), ordered by
-/// field so a binary search over `&str` components never allocates.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Role-table key (`Role`/`ClusterRole`, namespace, name): spans into
+/// [`RoleTable::text`] instead of two owned `String`s per role.
+#[derive(Clone, Copy, Debug)]
 struct RoleKey {
     kind: RoleKind,
-    namespace: String,
-    name: String,
+    namespace: Span,
+    name: Span,
 }
 
-/// Position of a role key, comparing borrowed components (no allocation).
-fn role_position(
-    roles: &[(RoleKey, u32)],
-    kind: RoleKind,
-    namespace: &str,
-    name: &str,
-) -> Result<usize, usize> {
-    roles.binary_search_by(|(key, _)| {
+const _: () = assert!(core::mem::size_of::<(RoleKey, u32)>() <= 24);
+
+/// Cold role table backing `role_rules` / `role_ref_rules` and binding
+/// resolution.
+///
+/// Every role namespace and name is copied once into one `text` arena (a run
+/// of roles in the same namespace shares a single copy), so the snapshot no
+/// longer retains two heap `String`s per role next to the builder-sorted
+/// keys. Lookups compare the resolved `&str` components with exactly the old
+/// `(kind, namespace, name)` field order, over keys kept in the builder's
+/// `BTreeMap` order, so every hit / miss is unchanged. The arena is separate
+/// from the hot interner on purpose: the authorize-path string table (and
+/// [`SnapshotStats`]) stay byte-for-byte what they were.
+#[derive(Clone, Debug, Default)]
+struct RoleTable {
+    text: String,
+    /// Sorted by `(kind, namespace, name)`, unique.
+    keys: Vec<(RoleKey, u32)>,
+}
+
+impl RoleTable {
+    fn with_capacity(roles: usize, text_bytes: usize) -> Self {
+        Self {
+            text: String::with_capacity(text_bytes),
+            keys: Vec::with_capacity(roles),
+        }
+    }
+
+    /// Arena bytes [`RoleTable::push`] stores for keys arriving in this
+    /// order (the namespace once per run of equal namespaces).
+    fn text_bytes<'k>(keys: impl Iterator<Item = (&'k str, &'k str)>) -> usize {
+        let mut prev: Option<&str> = None;
+        let mut bytes = 0usize;
+        for (namespace, name) in keys {
+            if prev != Some(namespace) {
+                bytes = bytes.saturating_add(namespace.len());
+                prev = Some(namespace);
+            }
+            bytes = bytes.saturating_add(name.len());
+        }
+        bytes
+    }
+
+    fn str_of(&self, span: Span) -> &str {
+        let start = ix(span.start);
+        self.text.get(start..start + ix(span.len)).unwrap_or("")
+    }
+
+    fn intern_str(&mut self, s: &str) -> Span {
+        let start = self.text.len();
+        self.text.push_str(s);
+        Span::between(start, self.text.len())
+    }
+
+    /// Appends a key; callers push in strictly increasing key order.
+    fn push(&mut self, kind: RoleKind, namespace: &str, name: &str, set: u32) {
+        let prev = self.keys.last().map(|&(key, _)| key.namespace);
+        let namespace = match prev {
+            Some(span) if self.str_of(span) == namespace => span,
+            _ => self.intern_str(namespace),
+        };
+        let name = self.intern_str(name);
+        self.keys.push((
+            RoleKey {
+                kind,
+                namespace,
+                name,
+            },
+            set,
+        ));
+    }
+
+    fn cmp_key(&self, key: &RoleKey, kind: RoleKind, namespace: &str, name: &str) -> Ordering {
         key.kind
             .cmp(&kind)
-            .then_with(|| key.namespace.as_str().cmp(namespace))
-            .then_with(|| key.name.as_str().cmp(name))
-    })
-}
+            .then_with(|| self.str_of(key.namespace).cmp(namespace))
+            .then_with(|| self.str_of(key.name).cmp(name))
+    }
 
-fn role_set(roles: &[(RoleKey, u32)], kind: RoleKind, namespace: &str, name: &str) -> Option<u32> {
-    role_position(roles, kind, namespace, name)
-        .ok()
-        .and_then(|i| roles.get(i).map(|&(_, set)| set))
-}
+    fn is_sorted(&self) -> bool {
+        self.keys.windows(2).all(|w| match w {
+            [(a, _), (b, _)] => self
+                .cmp_key(a, b.kind, self.str_of(b.namespace), self.str_of(b.name))
+                .is_lt(),
+            _ => true,
+        })
+    }
 
-const _: () = assert!(core::mem::size_of::<(RoleKey, u32)>() <= 64);
+    /// Rule set of a role key, comparing borrowed components (no allocation).
+    fn set(&self, kind: RoleKind, namespace: &str, name: &str) -> Option<u32> {
+        self.keys
+            .binary_search_by(|(key, _)| self.cmp_key(key, kind, namespace, name))
+            .ok()
+            .and_then(|i| self.keys.get(i).map(|&(_, set)| set))
+    }
+}
 
 /// Request attributes resolved to symbols once per decision.
 #[derive(Clone, Copy)]
@@ -207,7 +282,7 @@ pub struct RbacSnapshot {
     grant_keys: usize,
     rejected_bindings: usize,
     unbound_sets: usize,
-    roles: Vec<(RoleKey, u32)>,
+    roles: RoleTable,
     bindings: Vec<BindingRecord>,
 }
 
@@ -435,23 +510,20 @@ impl SnapshotBuilder {
             .collect();
         bound.sort_unstable();
         bound.dedup();
-        let mut roles: Vec<(RoleKey, u32)> = Vec::with_capacity(role_rules.len());
-        for (key, rules) in role_rules {
-            let (kind, namespace, name) = key;
+        let text_bytes = RoleTable::text_bytes(
+            role_rules
+                .keys()
+                .map(|(_, namespace, name)| (namespace.as_str(), name.as_str())),
+        );
+        let mut roles = RoleTable::with_capacity(role_rules.len(), text_bytes);
+        for ((kind, namespace, name), rules) in role_rules {
             let is_bound = bound
                 .binary_search(&(kind, namespace.as_str(), name.as_str()))
                 .is_ok();
             let set = c.compile_set(rules, is_bound);
-            roles.push((
-                RoleKey {
-                    kind,
-                    namespace,
-                    name,
-                },
-                set,
-            ));
+            roles.push(kind, &namespace, &name, set);
         }
-        debug_assert!(roles.iter().map(|(key, _)| key).is_sorted());
+        debug_assert!(roles.is_sorted());
         let mut pairs: Vec<([u32; 3], u32)> = Vec::with_capacity(specs.len() * 2);
         let mut bindings = Vec::with_capacity(specs.len());
         let mut sa_buf = String::with_capacity(64);
@@ -590,7 +662,7 @@ impl Compiler {
 
     fn finish(
         self,
-        roles: Vec<(RoleKey, u32)>,
+        roles: RoleTable,
         bindings: Vec<BindingRecord>,
         mut pairs: Vec<([u32; 3], u32)>,
         rejected_bindings: usize,
@@ -605,6 +677,7 @@ impl Compiler {
             self.rules.len(),
             self.sets.len(),
             pairs.len(),
+            roles.text.len(),
         ];
         if self.strings.overflowed() || !extents.iter().all(|&n| fits_u32(n)) {
             return Err(SnapshotError::TooLarge);
@@ -794,14 +867,16 @@ fn unsupported_kind(kind: &str) -> String {
 /// Upstream `GetRoleReferenceRules` resolution against the role table
 /// (`roleRef` already validated, or reported as unsupported kind).
 fn resolve_role_ref(
-    roles: &[(RoleKey, u32)],
+    roles: &RoleTable,
     role_ref: &RoleRefSpec,
     binding_namespace: &str,
 ) -> Result<u32, String> {
     match RoleKind::from_kind(&role_ref.kind) {
-        Some(RoleKind::Role) => role_set(roles, RoleKind::Role, binding_namespace, &role_ref.name)
+        Some(RoleKind::Role) => roles
+            .set(RoleKind::Role, binding_namespace, &role_ref.name)
             .ok_or_else(|| not_found("role", &role_ref.name)),
-        Some(RoleKind::ClusterRole) => role_set(roles, RoleKind::ClusterRole, "", &role_ref.name)
+        Some(RoleKind::ClusterRole) => roles
+            .set(RoleKind::ClusterRole, "", &role_ref.name)
             .ok_or_else(|| not_found("clusterrole", &role_ref.name)),
         None => Err(unsupported_kind(&role_ref.kind)),
     }
@@ -1219,7 +1294,9 @@ impl RbacSnapshot {
             RoleKind::Role => namespace,
             RoleKind::ClusterRole => "",
         };
-        role_set(&self.roles, kind, namespace, name).map(|set| self.set_rules(set))
+        self.roles
+            .set(kind, namespace, name)
+            .map(|set| self.set_rules(set))
     }
 
     /// Upstream `GetRoleReferenceRules(roleRef, bindingNamespace)`.
