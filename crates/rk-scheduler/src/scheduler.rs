@@ -99,7 +99,7 @@ use crate::shadow::{
 };
 use crate::translate::{
     DEFAULT_SCHEDULER_NAME, is_assigned, is_gated, is_terminal, namespace_labels, node_to_input,
-    pdb_to_input, pod_key, pod_to_input, responsible_for,
+    pdb_to_input, pod_to_input, responsible_for,
 };
 use crate::volume::{
     VolumeBindingOptions, VolumeEvent, VolumeFilter, VolumeKind, VolumeState, bind_pod_volumes,
@@ -993,6 +993,23 @@ pub struct SchedulerCore<K: Clock> {
     preempt_tokens: HashMap<Arc<str>, PreemptToken>,
     /// Monotonic preemption attempt id generator.
     next_preempt_attempt: u64,
+    /// Reused `namespace/name` key buffer of [`Self::on_pod_event`] (no
+    /// per-event key allocation; capacity capped at
+    /// [`KEY_BUF_MAX_CAPACITY`]).
+    key_buf: String,
+}
+
+/// Largest key-buffer capacity [`SchedulerCore::on_pod_event`] retains
+/// between events (house `ScratchBuf` rule; real keys are `< 400` B).
+const KEY_BUF_MAX_CAPACITY: usize = 64 * 1024;
+
+/// Writes the `namespace/name` key of `pod` (exactly
+/// [`crate::translate::pod_key`]) into `buf`, reusing its capacity.
+fn write_pod_key(buf: &mut String, pod: &Pod) {
+    buf.clear();
+    buf.push_str(&pod.metadata.namespace);
+    buf.push('/');
+    buf.push_str(&pod.metadata.name);
 }
 
 /// A nomination this scheduler made, pending informer confirmation.
@@ -1049,6 +1066,7 @@ impl<K: Clock> SchedulerCore<K> {
             active_nominations: HashMap::new(),
             preempt_tokens: HashMap::new(),
             next_preempt_attempt: 0,
+            key_buf: String::new(),
         }
     }
 
@@ -1701,15 +1719,27 @@ impl<K: Clock> SchedulerCore<K> {
     /// Applies a Pod informer event; returns `false` when it was dropped as
     /// stale (older `resourceVersion`, or a delete of another incarnation).
     pub fn on_pod_event(&mut self, event: &InformerEvent<PodObject>) -> bool {
+        let mut key = std::mem::take(&mut self.key_buf);
+        let applied = self.apply_pod_event(&mut key, event);
+        key.clear();
+        if key.capacity() > KEY_BUF_MAX_CAPACITY {
+            key = String::new();
+        }
+        self.key_buf = key;
+        applied
+    }
+
+    /// [`Self::on_pod_event`] with the key built in the reused `key` buffer.
+    fn apply_pod_event(&mut self, key: &mut String, event: &InformerEvent<PodObject>) -> bool {
         match event {
             InformerEvent::Deleted(obj) => {
                 let pod = &obj.0;
-                let key = pod_key(pod);
-                if !self.pod_rv.admit_delete(
-                    &key,
-                    &pod.metadata.uid,
-                    &pod.metadata.resource_version,
-                ) {
+                write_pod_key(key, pod);
+                let key = key.as_str();
+                if !self
+                    .pod_rv
+                    .admit_delete(key, &pod.metadata.uid, &pod.metadata.resource_version)
+                {
                     return false;
                 }
                 // A delete of an incarnation the Pod watch shows assigned to
@@ -1717,20 +1747,21 @@ impl<K: Clock> SchedulerCore<K> {
                 // `BindDone`) proves the bind succeeded: confirm it before
                 // the cleanup drops the ticket.
                 if is_assigned(pod) {
-                    self.confirm_or_drop_ticket(&key, pod);
+                    self.confirm_or_drop_ticket(key, pod);
                 }
                 if let Some(sh) = self.shadow.as_mut() {
-                    sh.forget_pod(&key);
+                    sh.forget_pod(key);
                 }
-                self.delete_pod(&key, &pod.metadata.uid);
+                self.delete_pod(key, &pod.metadata.uid);
                 true
             }
             InformerEvent::Added(obj)
             | InformerEvent::Resync(obj)
             | InformerEvent::Modified { new: obj, .. } => {
                 let m = &obj.0.metadata;
-                let key = pod_key(&obj.0);
-                if !self.pod_rv.admit_upsert(&key, &m.uid, &m.resource_version) {
+                write_pod_key(key, &obj.0);
+                let key = key.as_str();
+                if !self.pod_rv.admit_upsert(key, &m.uid, &m.resource_version) {
                     return false;
                 }
                 self.upsert_pod(key, obj);
@@ -1814,33 +1845,33 @@ impl<K: Clock> SchedulerCore<K> {
         Ok(info)
     }
 
-    fn upsert_pod(&mut self, key: String, obj: &Arc<PodObject>) {
+    fn upsert_pod(&mut self, key: &str, obj: &Arc<PodObject>) {
         let pod = &obj.0;
         let uid = pod.metadata.uid.as_str();
-        self.release_previous_incarnation(&key, uid);
+        self.release_previous_incarnation(key, uid);
         if let Some(sh) = self.shadow.as_mut() {
-            sh.observe_pod(&Arc::from(key.as_str()), obj);
+            sh.observe_pod(&Arc::from(key), obj);
         }
         if is_terminal(pod) {
             // A terminal pod first observed already assigned to its ticket's
             // node is a successful bind: confirm it before the cleanup.
             if is_assigned(pod) {
-                self.confirm_or_drop_ticket(&key, pod);
+                self.confirm_or_drop_ticket(key, pod);
             }
-            self.delete_pod(&key, uid);
+            self.delete_pod(key, uid);
             return;
         }
         if is_assigned(pod) {
-            self.forget_preemption(&key, None);
-            self.confirm_or_drop_ticket(&key, pod);
+            self.forget_preemption(key, None);
+            self.confirm_or_drop_ticket(key, pod);
             if let Some(v) = self.volumes.as_mut() {
                 v.binder_mut().set_pod_node(pod, &pod.spec.node_name);
             }
             self.drop_nomination(uid);
-            self.pending.remove(key.as_str());
-            self.compiled.remove(key.as_str());
-            self.queue.delete(&key);
-            let existed = self.snapshot.pod_info(&key).is_some();
+            self.pending.remove(key);
+            self.compiled.remove(key);
+            self.queue.delete(key);
+            let existed = self.snapshot.pod_info(key).is_some();
             let input = self.pod_input(pod);
             match self.snapshot.upsert_pod(&input) {
                 Ok(()) => {
@@ -1854,7 +1885,7 @@ impl<K: Clock> SchedulerCore<K> {
                 // slot, host ports) until a valid update or the delete
                 // arrives: dropping it would let other pods over-commit the
                 // node while this pod still runs there.
-                Err(e) => self.record_invalid(&key, &e.to_string()),
+                Err(e) => self.record_invalid(key, &e.to_string()),
             }
             return;
         }
@@ -1864,16 +1895,16 @@ impl<K: Clock> SchedulerCore<K> {
             || !responsible_for(pod, &self.scheduler_name)
             || is_gated(pod)
         {
-            self.drop_unassigned(&key, uid);
+            self.drop_unassigned(key, uid);
             if !terminating && !is_gated(pod) {
                 self.shadow_evaluate(key, obj);
             }
             return;
         }
-        let same_assumed = self.snapshot.is_assumed(&key)
+        let same_assumed = self.snapshot.is_assumed(key)
             && self
                 .snapshot
-                .pod_info(&key)
+                .pod_info(key)
                 .is_some_and(|info| &*info.uid == uid);
         if same_assumed {
             // Bind in flight for this incarnation: keep the freshest object
@@ -1882,13 +1913,12 @@ impl<K: Clock> SchedulerCore<K> {
             // be running (`!t.completed`), retire the ticket immediately so
             // PreBind cannot adopt the newer RV and bind against stale Filter
             // results or superseded template claims.
-            if let Some(t) = self.tickets.get_mut(key.as_str()) {
+            if let Some(t) = self.tickets.get_mut(key) {
                 if !t.completed && !crate::dra::pod_scheduling_inputs_equal(&t.pod.0, &obj.0) {
                     t._retire = None;
                 }
             }
-            self.pending
-                .insert(Arc::from(key.as_str()), Arc::clone(obj));
+            self.pending.insert(Arc::from(key), Arc::clone(obj));
             return;
         }
         let key: Arc<str> = Arc::from(key);
@@ -1932,12 +1962,8 @@ impl<K: Clock> SchedulerCore<K> {
     /// the current snapshot WITHOUT assuming, and records the verdict (a
     /// pick is re-checked by the independent oracle). Never queues, assumes,
     /// nominates or reports the pod.
-    fn shadow_evaluate(&mut self, key: String, obj: &Arc<PodObject>) {
-        if !self
-            .shadow
-            .as_ref()
-            .is_some_and(|sh| sh.wants(&key, &obj.0))
-        {
+    fn shadow_evaluate(&mut self, key: &str, obj: &Arc<PodObject>) {
+        if !self.shadow.as_ref().is_some_and(|sh| sh.wants(key, &obj.0)) {
             return;
         }
         let key: Arc<str> = Arc::from(key);
