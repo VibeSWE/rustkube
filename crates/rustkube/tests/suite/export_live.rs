@@ -12,6 +12,7 @@
 //! * F-048: every exported resource uses the first matching target
 //!   `EncryptionConfiguration` rule; a protected ConfigMap never leaks.
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use rk_apiserver::ApiKind;
@@ -292,6 +293,7 @@ fn write_enc_config(path: &Path, rules: &Value) {
         .unwrap(),
     )
     .unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 /// F-048 (Astra rc1 #8): a ConfigMap marker written through the shipped

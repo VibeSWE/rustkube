@@ -470,7 +470,7 @@ PY
   set +e
   "$RK_BIN" migrate verify-export "$WORK/tampered.db" --manifest "$EXPORT_MANIFEST" >/dev/null 2>&1
   rc_tamper=$?
-  head -c $(( $(stat -c%s "$EXPORT_DB") - 7 )) "$EXPORT_DB" >"$WORK/trunc.db"
+  head -c $(( $(stat -L -c%s "$EXPORT_DB") - 7 )) "$EXPORT_DB" >"$WORK/trunc.db"
   "$RK_BIN" migrate verify-export "$WORK/trunc.db" --manifest "$EXPORT_MANIFEST" >/dev/null 2>&1
   rc_trunc=$?
   python3 - "$EXPORT_MANIFEST" "$WORK/no-kc.manifest.json" <<'PY'

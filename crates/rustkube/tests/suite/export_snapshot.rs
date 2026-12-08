@@ -356,6 +356,8 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
         .to_string(),
     )
     .unwrap();
+    // Inline keys: private like K3s's own encryption-config.json (F-052).
+    fs::set_permissions(&k3s_enc, fs::Permissions::from_mode(0o600)).unwrap();
     let etcd_cbc = root.join("k3s-cbc.db");
     let exp_cbc = cli(&[
         "migrate",
@@ -401,6 +403,8 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
         .to_string(),
     )
     .unwrap();
+    // Inline keys: private like K3s's own encryption-config.json (F-052).
+    fs::set_permissions(&k3s_sb, fs::Permissions::from_mode(0o600)).unwrap();
     let etcd_sb = root.join("k3s-sb.db");
     let exp_sb = cli(&[
         "migrate",
@@ -1045,4 +1049,98 @@ fn cli_hex_key_file_encrypts_under_the_intended_key_or_is_refused() {
             );
         }
     }
+}
+
+/// F-051 + F-052 (Astra rc1 #11, #12) through the release CLI: a fresh
+/// `--out` with an occupied `--manifest` is refused (exit 4) without leaving
+/// a database behind, and the retry at the same paths succeeds; `--force`
+/// republishes the pair atomically; a group-readable K3s encryption config
+/// carrying inline keys is refused (exit 4) and nothing is written.
+#[test]
+fn cli_export_pair_collision_retry_and_private_inline_key_config() {
+    let root = test_dir("export-publish");
+    let (src_dir, kek) = seed_store_with_kms(&root);
+    let rksnap = root.join("fence.rksnap");
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&src_dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+    let out = root.join("pair.db");
+    let manifest = root.join("pair.db.manifest.json");
+    let export = |extra: &[&str]| {
+        let mut args = vec![
+            "migrate",
+            "export-snapshot",
+            s(&rksnap),
+            "--out",
+            s(&out),
+            "--kms-key-file",
+            s(&kek),
+            "-o",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        cli(&args)
+    };
+    let identity = ["--target-provider", "identity"];
+
+    fs::write(&manifest, b"occupied").unwrap();
+    let r = export(&identity);
+    assert_eq!(r.code, 4, "collision stdout={}", r.stdout);
+    assert!(fs::symlink_metadata(&out).is_err(), "no orphan database");
+    assert!(!root.join("pair.db.d").exists());
+    assert_eq!(fs::read(&manifest).unwrap(), b"occupied");
+    fs::remove_file(&manifest).unwrap();
+    let r = export(&identity);
+    assert_eq!(r.code, 0, "retry stdout={} stderr={}", r.stdout, r.stderr);
+    let v = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
+    assert_eq!(v.code, 0, "verify stdout={}", v.stdout);
+    let first: Value = serde_json::from_str(&r.stdout).unwrap();
+    // Without --force the published pair is kept; with it, republished.
+    assert_eq!(export(&identity).code, 4);
+    let r = export(&["--target-provider", "identity", "--force"]);
+    assert_eq!(r.code, 0, "force stdout={}", r.stdout);
+    let v = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
+    assert_eq!(v.code, 0, "verify stdout={}", v.stdout);
+    let second: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(first["exported_keys"], second["exported_keys"]);
+
+    // Group-readable inline-key K3s encryption config: refused, nothing written.
+    let cfg = root.join("group-readable.json");
+    fs::write(
+        &cfg,
+        serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{ "resources": ["secrets"], "providers": [
+                { "aescbc": { "keys": [{ "name": "k", "secret": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=" }] } }
+            ] }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o640)).unwrap();
+    let blocked = root.join("blocked.db");
+    let r = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&blocked),
+        "--kms-key-file",
+        s(&kek),
+        "--k3s-encryption-config",
+        s(&cfg),
+    ]);
+    assert_eq!(r.code, 4, "group-readable config stderr={}", r.stderr);
+    assert!(r.stderr.contains("inline keys") || r.stdout.contains("inline keys"));
+    assert!(fs::symlink_metadata(&blocked).is_err());
 }

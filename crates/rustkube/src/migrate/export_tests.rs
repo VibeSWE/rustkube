@@ -984,3 +984,112 @@ fn every_resource_uses_its_first_matching_target_encryption_rule() {
         "{err}"
     );
 }
+
+/// F-051 (Astra rc1 #11): the db + manifest pair is published under ONE
+/// commit point. A manifest collision is refused before anything is written
+/// (and a retry then succeeds); a publication terminated before or after the
+/// commit leaves the complete old or the complete new pair; a retry at the
+/// same paths succeeds and leaves one generation.
+#[test]
+fn export_pair_publishes_atomically_and_survives_termination() {
+    use crate::migrate::export_manifest::{PublishStage, publish_pair, verify_export_files};
+
+    let dir = std::env::temp_dir().join(format!("rk-f051-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let export = |snap: &[u8]| {
+        let src = read_rksnap_bytes(snap).unwrap();
+        encode_and_verify(plan_export(&src, &[], &mut SecretPolicy::identity()), false).unwrap()
+    };
+    let a = export(&sample_rksnap());
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "b".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-b".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..ConfigMap::default()
+    };
+    let b = export(&make_rksnap(
+        vec![kv(
+            "/registry/configmaps/default/b",
+            pb(cm),
+            INITIAL_REVISION + 1,
+        )],
+        INITIAL_REVISION + 1,
+        0,
+    ));
+    assert_ne!(a.manifest.snapshot_sha256, b.manifest.snapshot_sha256);
+    let out = dir.join("x.db");
+    let man = dir.join("x.db.manifest.json");
+    let root = dir.join("x.db.d");
+    let publish = |e: &ExportedSnapshot, force: bool, stop: Option<PublishStage>| {
+        publish_pair(&out, &man, &e.bytes, &e.manifest, force, stop)
+    };
+    let current = || verify_export_files(&out, &man).map(|v| v.manifest.snapshot_sha256);
+
+    // Manifest collision: refused, nothing written; the retry succeeds.
+    std::fs::write(&man, b"foreign").unwrap();
+    assert_eq!(
+        publish(&a, false, None).unwrap_err().kind(),
+        ErrorKind::Refused
+    );
+    assert!(std::fs::symlink_metadata(&out).is_err() && !root.exists());
+    assert_eq!(std::fs::read(&man).unwrap(), b"foreign");
+    std::fs::remove_file(&man).unwrap();
+    publish(&a, false, None).unwrap();
+    assert_eq!(current().unwrap(), a.manifest.snapshot_sha256);
+    assert_eq!(
+        publish(&b, false, None).unwrap_err().kind(),
+        ErrorKind::Refused
+    );
+
+    // Terminated before the commit: the complete old pair.
+    assert!(publish(&b, true, Some(PublishStage::GenerationWritten)).is_err());
+    assert_eq!(current().unwrap(), a.manifest.snapshot_sha256);
+    // Terminated after the commit: the complete new pair.
+    assert!(publish(&b, true, Some(PublishStage::Switched)).is_err());
+    assert_eq!(current().unwrap(), b.manifest.snapshot_sha256);
+    // Retry: succeeds, prunes to one generation.
+    publish(&a, true, None).unwrap();
+    assert_eq!(current().unwrap(), a.manifest.snapshot_sha256);
+    let gens = std::fs::read_dir(&root)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .starts_with("gen-")
+        })
+        .count();
+    assert_eq!(gens, 1);
+
+    // A first publication terminated before its commit leaves no output;
+    // its retry (no --force needed) succeeds.
+    let y = dir.join("y.db");
+    let ym = dir.join("y.db.manifest.json");
+    for stop in [PublishStage::GenerationWritten, PublishStage::Switched] {
+        assert!(publish_pair(&y, &ym, &b.bytes, &b.manifest, false, Some(stop)).is_err());
+        assert!(std::fs::symlink_metadata(&y).is_err());
+    }
+    publish_pair(&y, &ym, &b.bytes, &b.manifest, false, None).unwrap();
+    assert_eq!(
+        verify_export_files(&y, &ym)
+            .unwrap()
+            .manifest
+            .snapshot_sha256,
+        b.manifest.snapshot_sha256
+    );
+
+    // A foreign symlink is still refused by verify-export.
+    let elsewhere = dir.join("elsewhere.db");
+    std::os::unix::fs::symlink("/etc/hostname", &elsewhere).unwrap();
+    assert_eq!(
+        verify_export_files(&elsewhere, &ym).unwrap_err().kind(),
+        ErrorKind::Refused
+    );
+    drop(std::fs::remove_dir_all(&dir));
+}

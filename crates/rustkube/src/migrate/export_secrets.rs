@@ -204,7 +204,8 @@ impl K3sSecretTarget {
                     "secretbox" => &[SECRETBOX_KEY],
                     _ => &[16, 32],
                 };
-                let raw = read_regular_file(path, MAX_KEY_FILE_BYTES, true, "target key file")?;
+                let (raw, _) =
+                    read_regular_file(path, MAX_KEY_FILE_BYTES, true, "target key file")?;
                 let key = decode_key_file_bytes(&raw, provider, valid_lens, encoding)?;
                 match provider {
                     "aescbc" => Ok(Self::AesCbc {
@@ -476,6 +477,8 @@ struct EncryptionRule {
 #[derive(Clone)]
 pub struct K3sEncryptionConfig {
     rules: Vec<EncryptionRule>,
+    /// Whether any provider (in any position) carries inline `keys`.
+    inline_keys: bool,
 }
 
 impl core::fmt::Debug for K3sEncryptionConfig {
@@ -489,10 +492,24 @@ impl core::fmt::Debug for K3sEncryptionConfig {
 }
 
 impl K3sEncryptionConfig {
-    /// Reads and parses a K3s `EncryptionConfiguration` JSON file.
+    /// Reads and parses a K3s `EncryptionConfiguration` JSON file. A
+    /// configuration carrying inline key material (any provider with `keys`)
+    /// must be private (no group/other bits, like K3s's own `0600`
+    /// `encryption-config.json`), exactly as a standalone key file (F-052).
     pub fn from_file(path: &Path) -> Result<Self, Error> {
-        let raw = read_regular_file(path, MAX_ENC_CONFIG_BYTES, false, "K3s encryption config")?;
-        Self::parse_json(&raw)
+        let label = "K3s encryption config";
+        let (raw, mode) = read_regular_file(path, MAX_ENC_CONFIG_BYTES, false, label)?;
+        let cfg = Self::parse_json(&raw)?;
+        if cfg.inline_keys && mode & 0o077 != 0 {
+            return Err(Error::new(
+                ErrorKind::Refused,
+                format!(
+                    "{label} `{}` contains inline keys and must not be accessible by group/other (chmod 600)",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(cfg)
     }
 
     /// Parses a K3s `EncryptionConfiguration` JSON payload.
@@ -531,6 +548,13 @@ impl K3sEncryptionConfig {
                     "K3s EncryptionConfiguration missing `resources` array",
                 )
             })?;
+        let inline_keys = resources
+            .iter()
+            .filter_map(|r| r.get("providers").and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_object)
+            .flat_map(|p| p.values())
+            .any(|cfg| cfg.get("keys").is_some());
         let mut rules: Vec<EncryptionRule> = Vec::with_capacity(resources.len());
         for (i, rule) in resources.iter().enumerate() {
             let sels = rule
@@ -582,7 +606,7 @@ impl K3sEncryptionConfig {
             let write = K3sSecretTarget::parse_write_provider(first)?;
             rules.push(EncryptionRule { selectors, write });
         }
-        Ok(Self { rules })
+        Ok(Self { rules, inline_keys })
     }
 
     /// The write provider of the first rule selecting `resource.group`
@@ -761,52 +785,86 @@ impl SecretPipeline {
     }
 }
 
-fn read_regular_file(
-    path: &Path,
-    max_bytes: u64,
-    require_private: bool,
-    label: &str,
-) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        Error::new(
-            ErrorKind::Io,
-            format!("stat {label} `{}`: {e}", path.display()),
-        )
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(Error::new(
+/// Opens `path` once for a key / configuration read (F-052, Astra rc1 #12):
+/// `O_NOFOLLOW` (a symlink is refused, never followed) and `O_NONBLOCK` (a
+/// FIFO or device cannot stall the open). Every check is then made on this
+/// descriptor ([`read_checked_fd`]), so a file swapped in after the open is
+/// never consumed.
+fn open_nofollow(path: &Path, label: &str) -> Result<fs::File, Error> {
+    use rustix::fs::{Mode, OFlags};
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => Ok(fs::File::from(fd)),
+        Err(rustix::io::Errno::LOOP) => Err(Error::new(
             ErrorKind::Refused,
             format!(
                 "{label} `{}` is a symlink: pass the real file",
                 path.display()
             ),
-        ));
+        )),
+        Err(e) => Err(Error::new(
+            ErrorKind::Io,
+            format!("open {label} `{}`: {e}", path.display()),
+        )),
     }
-    if !meta.is_file() || meta.len() > max_bytes {
-        return Err(Error::new(
+}
+
+/// Checks the OPEN descriptor `f` (regular file, at most `max_bytes`, and
+/// no group/other permission bits when `require_private`) and reads at most
+/// `max_bytes` from it. Returns the bytes and the file's permission bits.
+fn read_checked_fd(
+    f: fs::File,
+    path: &Path,
+    max_bytes: u64,
+    require_private: bool,
+    label: &str,
+) -> Result<(Zeroizing<Vec<u8>>, u32), Error> {
+    use std::io::Read as _;
+    let refused = |why: String| {
+        Err(Error::new(
             ErrorKind::Refused,
-            format!(
-                "{label} `{}` must be a regular file of at most {max_bytes} bytes",
-                path.display()
-            ),
-        ));
-    }
-    if require_private && (meta.permissions().mode() & 0o077 != 0) {
-        return Err(Error::new(
-            ErrorKind::Refused,
-            format!(
-                "{label} `{}` must not be accessible by group/other (chmod 600)",
-                path.display()
-            ),
-        ));
-    }
-    let raw = fs::read(path).map_err(|e| {
+            format!("{label} `{}` {why}", path.display()),
+        ))
+    };
+    let meta = f.metadata().map_err(|e| {
         Error::new(
             ErrorKind::Io,
-            format!("read {label} `{}`: {e}", path.display()),
+            format!("stat {label} `{}`: {e}", path.display()),
         )
     })?;
-    Ok(Zeroizing::new(raw))
+    if !meta.is_file() || meta.len() > max_bytes {
+        return refused(format!(
+            "must be a regular file of at most {max_bytes} bytes"
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if require_private && mode & 0o077 != 0 {
+        return refused("must not be accessible by group/other (chmod 600)".to_owned());
+    }
+    let mut raw = Zeroizing::new(Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0)));
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| {
+            Error::new(
+                ErrorKind::Io,
+                format!("read {label} `{}`: {e}", path.display()),
+            )
+        })?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > max_bytes {
+        return refused(format!("grew past {max_bytes} bytes while being read"));
+    }
+    Ok((raw, mode))
+}
+
+fn read_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    require_private: bool,
+    label: &str,
+) -> Result<(Zeroizing<Vec<u8>>, u32), Error> {
+    let f = open_nofollow(path, label)?;
+    read_checked_fd(f, path, max_bytes, require_private, label)
 }
 
 fn validate_key_name(name: &str, provider: &str) -> Result<String, Error> {
@@ -1789,5 +1847,95 @@ mod tests {
         assert_eq!(&k[..], b"0123456789abcdef0123456789abcdef");
         assert_eq!(KeyEncoding::parse("hex").unwrap(), KeyEncoding::Hex);
         assert!(KeyEncoding::parse("auto").is_err());
+    }
+
+    /// F-052 (Astra rc1 #12): every check binds to the descriptor that is
+    /// read. Deterministic replacement fixture: after the open, the path is
+    /// atomically replaced by another (group-readable) file; the checked
+    /// descriptor still yields the original bytes and the replacement is
+    /// never consumed. Symlinks, FIFOs (without blocking) and directories
+    /// are refused; group-readable inline-key configs are refused.
+    #[test]
+    fn key_reads_bind_to_the_checked_descriptor() {
+        let dir = std::env::temp_dir().join(format!("rk-f052-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        let private = |p: &Path, body: &[u8], mode: u32| {
+            fs::write(p, body).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let key = dir.join("key");
+        private(&key, b"ORIGINAL-CHECKED-KEY", 0o600);
+        let fd = open_nofollow(&key, "target key file").unwrap();
+        let swap = dir.join("swap");
+        private(&swap, b"UNCHECKED-REPLACEMENT", 0o644);
+        fs::rename(&swap, &key).unwrap();
+        let (got, mode) = read_checked_fd(fd, &key, 64, true, "target key file").unwrap();
+        assert_eq!(&got[..], b"ORIGINAL-CHECKED-KEY");
+        assert_eq!(mode, 0o600);
+        // A fresh open sees (and refuses) the group-readable replacement.
+        assert_eq!(
+            read_regular_file(&key, 64, true, "k").unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&key, &link).unwrap();
+        assert_eq!(
+            read_regular_file(&link, 64, false, "k").unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+        let fifo = dir.join("fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            read_regular_file(&fifo, 64, true, "k").unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+        assert_eq!(
+            read_regular_file(&dir, 64, false, "k").unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+        let big = dir.join("big");
+        private(&big, &[b'a'; 65], 0o600);
+        assert_eq!(
+            read_regular_file(&big, 64, true, "k").unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+
+        // Inline-key EncryptionConfiguration: private required; identity-only is not.
+        let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+        let with_keys = serde_json::to_vec(&serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{ "resources": ["secrets"], "providers": [
+                { "identity": {} },
+                { "aescbc": { "keys": [{ "name": "k", "secret": b64_32 }] } }
+            ] }]
+        }))
+        .unwrap();
+        let cfg = dir.join("enc.json");
+        private(&cfg, &with_keys, 0o640);
+        let err = K3sEncryptionConfig::from_file(&cfg).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Refused);
+        assert!(err.to_string().contains("inline keys"), "{err}");
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(K3sEncryptionConfig::from_file(&cfg).is_ok());
+        let identity_only = serde_json::to_vec(&serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{ "resources": ["secrets"], "providers": [{ "identity": {} }] }]
+        }))
+        .unwrap();
+        let open_cfg = dir.join("identity.json");
+        private(&open_cfg, &identity_only, 0o644);
+        assert!(K3sEncryptionConfig::from_file(&open_cfg).is_ok());
+        drop(fs::remove_dir_all(&dir));
     }
 }
