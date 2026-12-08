@@ -3708,3 +3708,172 @@ fn golden_rules_and_nft_ops_digest() {
     const GOLDEN: u64 = 0; // owner pins from 87613e85
     assert_eq!(h, GOLDEN, "proxy rules + nft ops golden digest = {h:#018x}");
 }
+
+mod netpol_controller {
+    //! The NetworkPolicy controller end to end over mock informers and the
+    //! in-memory `nf_tables` fake.
+
+    use super::*;
+    use rk_api_core::{Namespace, Node, Pod, PodIP};
+    use rk_api_networking::NetworkPolicy;
+    use rk_proxy::rk_netpol_nft::{MAP_INGRESS, NETPOL_OWNER_PREFIX, NETPOL_TABLE, SET_KNOWN};
+    use rk_proxy::{
+        NamespaceResource, NetpolController, NetpolControllerConfig, NetworkPolicyResource,
+        NodeResource, PodResource,
+    };
+
+    fn meta(ns: &str, name: &str, labels: &[(&str, &str)]) -> ObjectMeta {
+        ObjectMeta {
+            namespace: ns.to_owned(),
+            name: name.to_owned(),
+            resource_version: "1".to_owned(),
+            uid: format!("uid-{ns}-{name}"),
+            labels: Some(
+                labels
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ),
+            ..ObjectMeta::default()
+        }
+    }
+
+    fn pod(name: &str, node: &str, ip: &str) -> PodResource {
+        let mut p = Pod {
+            metadata: meta("x", name, &[("pod", name)]),
+            ..Pod::default()
+        };
+        p.spec.node_name = node.to_owned();
+        p.status.phase = "Running".to_owned();
+        p.status.pod_ip = ip.to_owned();
+        p.status.pod_ips = vec![PodIP { ip: ip.to_owned() }];
+        PodResource(p)
+    }
+
+    fn deny_a() -> NetworkPolicyResource {
+        let mut np = NetworkPolicy {
+            metadata: meta("x", "deny-a", &[]),
+            ..NetworkPolicy::default()
+        };
+        np.spec.pod_selector.match_labels =
+            Some([("pod".to_owned(), "a".to_owned())].into_iter().collect());
+        np.spec.policy_types = vec!["Ingress".to_owned()];
+        NetworkPolicyResource(np)
+    }
+
+    fn table_view(b: &FakeNftBackend) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let st = b.state_snapshot();
+        let Some(t) = st.tables.get(&(NFPROTO_INET, NETPOL_TABLE.to_owned())) else {
+            return (Vec::new(), Vec::new());
+        };
+        let keys = |set: &str| t.sets[set].elements.keys().cloned().collect::<Vec<_>>();
+        (keys(SET_KNOWN[0]), keys(MAP_INGRESS[0]))
+    }
+
+    #[tokio::test]
+    async fn programs_local_pods_and_follows_policy_deletion() {
+        let mock = MockClient::with_format(ContentFormat::Protobuf);
+        let mut node = Node {
+            metadata: meta("", "node-1", &[]),
+            ..Node::default()
+        };
+        node.spec.pod_cidrs = vec!["10.244.0.0/16".to_owned()];
+        let ns = NamespaceResource(Namespace {
+            metadata: meta("", "x", &[("kubernetes.io/metadata.name", "x")]),
+            ..Namespace::default()
+        });
+        let np = deny_a();
+        let objs: Vec<(ObjectRef, RawObject)> = vec![
+            (
+                np.object_ref().unwrap(),
+                encode_raw(&np, ContentFormat::Protobuf),
+            ),
+            (
+                ns.object_ref().unwrap(),
+                encode_raw(&ns, ContentFormat::Protobuf),
+            ),
+            {
+                let n = NodeResource(node);
+                (
+                    n.object_ref().unwrap(),
+                    encode_raw(&n, ContentFormat::Protobuf),
+                )
+            },
+        ];
+        for (r, o) in objs {
+            mock.seed_object(&r, o).expect("seed");
+        }
+        for p in [
+            pod("a", "node-1", "10.244.0.10"),
+            pod("b", "node-1", "10.244.0.11"),
+            pod("c", "node-2", "10.244.1.10"),
+        ] {
+            mock.seed_object(
+                &p.object_ref().unwrap(),
+                encode_raw(&p, ContentFormat::Protobuf),
+            )
+            .expect("seed pod");
+        }
+        let client = RoutingMockClient::new(mock);
+        let (np_tx, np_rx) = MockWatchStream::pair();
+        client.enqueue_watch_for("networkpolicies", np_rx);
+        let mut keep = Vec::new();
+        for r in ["pods", "namespaces", "nodes"] {
+            let (tx, rx) = MockWatchStream::pair();
+            client.enqueue_watch_for(r, rx);
+            keep.push(tx);
+        }
+        let factory = Arc::new(SharedInformerFactory::new(client));
+        let backend = Arc::new(FakeNftBackend::new());
+        let mut cfg = NetpolControllerConfig::for_node("node-1");
+        cfg.debounce = Duration::from_millis(10);
+        cfg.extra_gate_cidrs = vec![rk_proxy::rk_netpol::Cidr::parse("10.244.0.0/16").unwrap()];
+        let marker = format!("{NETPOL_OWNER_PREFIX}node-1").into_bytes();
+        let metrics: &'static ProxyMetrics = Box::leak(Box::new(ProxyMetrics::new()));
+        let ctl = NetpolController::new(cfg, Arc::clone(&backend), marker)
+            .expect("controller")
+            .with_metrics(metrics);
+        let handle = ctl.handle();
+        let shutdown = ShutdownController::new();
+        let (f, sig) = (Arc::clone(&factory), shutdown.signal());
+        let task = tokio::spawn(async move { ctl.run(&f, sig).await });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), handle.wait_synced())
+                .await
+                .expect("sync timeout")
+        );
+        // x/a is isolated; every pod IP (the remote one too) is known.
+        let (known, ing) = table_view(&backend);
+        assert_eq!(known.len(), 3);
+        assert_eq!(ing, vec![vec![10, 244, 0, 10]]);
+        assert_eq!(handle.stats().isolated_pods, 1);
+        assert!(!metrics.network_policy_sync_duration_seconds.is_empty());
+        assert_eq!(metrics.network_policy_degraded.get(), 0);
+
+        let mut gone = deny_a();
+        gone.0.metadata.resource_version = "2".to_owned();
+        assert!(np_tx.push_event(ClientWatchEvent::Deleted(encode_raw(
+            &gone,
+            ContentFormat::Protobuf
+        ))));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        // The last policy is gone: rules and the fail-closed gate both clear.
+        while table_view(&backend) != (Vec::new(), Vec::new()) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "policy deletion not applied"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shutdown.shutdown();
+        task.await.expect("join").expect("clean exit");
+        // Fail-closed: shutdown leaves the table in place.
+        assert!(
+            backend
+                .state_snapshot()
+                .tables
+                .contains_key(&(NFPROTO_INET, NETPOL_TABLE.to_owned()))
+        );
+        drop(keep);
+    }
+}
