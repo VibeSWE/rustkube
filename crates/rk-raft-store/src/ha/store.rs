@@ -1301,6 +1301,20 @@ impl<C: CheckpointStore> CheckpointStore for LazyCkpts<'_, C> {
     fn sweep_tmp(&mut self) -> std::io::Result<()> {
         self.locked().sweep_tmp()
     }
+    // The mark-slot methods forward too: the trait defaults would silently report "no
+    // mark slots" for a store that has them (only the WAL thread calls them today).
+    fn supports_mark_slots(&self) -> bool {
+        match &self.guard {
+            Some(g) => g.supports_mark_slots(),
+            None => lock(self.store).supports_mark_slots(),
+        }
+    }
+    fn read_mark_slots(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        self.locked().read_mark_slots()
+    }
+    fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> std::io::Result<()> {
+        self.locked().write_mark_slot(slot, bytes)
+    }
 }
 
 /// Writes one job; a changed `(term, vote)` reaches the sidecar first (rare: the

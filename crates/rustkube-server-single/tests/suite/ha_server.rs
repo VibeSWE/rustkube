@@ -2136,9 +2136,49 @@ const SLOW_FSYNC_C: &str = r#"
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+static void slow_down(void) {
+    const char *trigger = getenv("RK_TEST_FSYNC_TRIGGER");
+    const char *delay = getenv("RK_TEST_FSYNC_DELAY_MS");
+    if (trigger && delay && access(trigger, F_OK) == 0) {
+        long ms = atol(delay);
+        struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+        while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+        }
+    }
+}
+
+/* fdatasync only on files whose path contains $RK_TEST_FDATASYNC_PATH: the
+ * in-place hard-state mark slots (`hard-state.marks`), not the WAL. */
+int fdatasync(int fd) {
+    static int (*real)(int);
+    if (!real) {
+        real = (int (*)(int))dlsym(RTLD_NEXT, "fdatasync");
+        if (!real) {
+            errno = ENOSYS;
+            return -1;
+        }
+    }
+    const char *want = getenv("RK_TEST_FDATASYNC_PATH");
+    if (want && *want) {
+        char link[64];
+        char path[4096];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(link, path, sizeof path - 1);
+        if (n > 0) {
+            path[n] = 0;
+            if (strstr(path, want)) {
+                slow_down();
+            }
+        }
+    }
+    return real(fd);
+}
 
 int fsync(int fd) {
     static int (*real)(int);
@@ -2149,14 +2189,7 @@ int fsync(int fd) {
             return -1;
         }
     }
-    const char *trigger = getenv("RK_TEST_FSYNC_TRIGGER");
-    const char *delay = getenv("RK_TEST_FSYNC_DELAY_MS");
-    if (trigger && delay && access(trigger, F_OK) == 0) {
-        long ms = atol(delay);
-        struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
-        while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
-        }
-    }
+    slow_down();
     return real(fd);
 }
 "#;
@@ -2184,9 +2217,10 @@ fn build_slow_fsync_shim(dir: &Path) -> PathBuf {
     so
 }
 
-/// Soak lane #2 (Policy 21, real binary): a `>= 1.1 s` hard-state sidecar
-/// `fsync` on every WAL batch of all 3 voters never stalls the Raft event
-/// loop. Before the fix the loop took the checkpoint-store lock on every poll
+/// Soak lane #2 (Policy 21, real binary): a `>= 1.1 s` hard-state sync on
+/// every WAL batch of all 3 voters (a sidecar `fsync`, and the in-place
+/// `fdatasync` of the `hard-state.marks` slots that carry the per-batch
+/// watermark) never stalls the Raft event loop. Before the fix the loop took the checkpoint-store lock on every poll
 /// and waited out the WAL thread's sidecar `fsync`: no heartbeats, a lost
 /// leader, `503`s. Now: no `event_loop_stalled`, no step-down or new election,
 /// leader and term unchanged, every write `201` and every linearizable read
@@ -2202,6 +2236,9 @@ async fn ha_slow_sidecar_fsync_never_stalls_raft_or_answers_503() {
         ("LD_PRELOAD", shim.as_os_str()),
         ("RK_TEST_FSYNC_TRIGGER", trigger.as_os_str()),
         ("RK_TEST_FSYNC_DELAY_MS", std::ffi::OsStr::new("1150")),
+        // The per-batch watermark is an in-place `fdatasync` of the mark slots
+        // (`CheckpointStore::write_mark_slot`), not a sidecar `fsync`.
+        ("RK_TEST_FDATASYNC_PATH", std::ffi::OsStr::new("hard-state")),
     ];
     for id in [1u64, 2, 3] {
         let log = format!("slow-{id}");
