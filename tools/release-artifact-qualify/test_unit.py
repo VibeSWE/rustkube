@@ -330,7 +330,8 @@ class RepoContractTests(unittest.TestCase):
         self.assertIsNotNone(agent)
         self.assertEqual(int(full.group(1)) * qa.MIB, qa.CI_TIER1_FULL_LIMIT_BYTES)
         self.assertEqual(int(agent.group(1)) * qa.MIB, qa.CI_TIER1_AGENT_LIMIT_BYTES)
-        self.assertIn('RUSTKUBE_AGENT_BIN:-target/release/rustkube-agent', text)
+        self.assertIn('RUSTKUBE_FULL_BIN:-target/release/rustkube-server-single', text)
+        self.assertIn('RUSTKUBE_AGENT_BIN:-target/release/rustkube', text)
         self.assertIn("rustkube-agent", [s.name for s in qa.OPTIONAL_BINARIES])
 
     def test_budget_tiers(self) -> None:
