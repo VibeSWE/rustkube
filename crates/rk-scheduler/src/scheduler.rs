@@ -1918,10 +1918,11 @@ impl<K: Clock> SchedulerCore<K> {
                     t._retire = None;
                 }
             }
-            self.pending.insert(Arc::from(key), Arc::clone(obj));
+            let key = self.shared_key(key);
+            self.pending.insert(key, Arc::clone(obj));
             return;
         }
-        let key: Arc<str> = Arc::from(key);
+        let key = self.shared_key(key);
         let basis_changed = self
             .preempt_tokens
             .get(&key)
@@ -1954,7 +1955,16 @@ impl<K: Clock> SchedulerCore<K> {
             return;
         }
         let prio = self.resolved_priority(pod);
-        self.queue.add_or_update(&key, prio);
+        self.queue.add_or_update_shared(&key, prio);
+    }
+
+    /// `key` as the `Arc<str>` the pending map already holds for it: only a
+    /// pod that is not pending yet allocates a new one (an `insert` of an
+    /// existing key keeps the map's own key anyway).
+    fn shared_key(&self, key: &str) -> Arc<str> {
+        self.pending
+            .get_key_value(key)
+            .map_or_else(|| Arc::from(key), |(k, _)| Arc::clone(k))
     }
 
     /// Read-only shadow evaluation of a pending pod of a shadowed profile
