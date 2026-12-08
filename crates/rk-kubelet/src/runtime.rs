@@ -2444,7 +2444,9 @@ pub(crate) fn private_test_tmp(prefix: &str) -> Option<PathBuf> {
         Ok(()) => Some(base),
         Err(e) if kubelet_euid() != 0 => {
             let _cleanup = std::fs::remove_dir_all(&base).is_err();
-            eprintln!("skipped: temp dir ancestry is not kubelet-private for this non-root uid: {e}");
+            eprintln!(
+                "skipped: temp dir ancestry is not kubelet-private for this non-root uid: {e}"
+            );
             None
         }
         Err(e) => panic!("temp dir ancestry rejected as root: {e}"),
