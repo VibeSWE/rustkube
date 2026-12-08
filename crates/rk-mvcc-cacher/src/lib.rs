@@ -31,7 +31,7 @@ mod watch;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::task::Waker;
 use std::time::Instant;
@@ -85,10 +85,17 @@ pub struct MvccConfig {
     pub pin_capacity: usize,
     /// Lifetime of a pinned `continue` snapshot.
     pub pin_ttl_ns: u64,
-    /// Maximum WatchList cursors concurrently streaming (and therefore retaining)
-    /// an initial-events snapshot. Further `watch_list` calls fail with a
-    /// retryable [`StoreError::Transient`] (`503`) until one finishes.
-    pub max_watchlist_cursors: usize,
+    /// Maximum *distinct snapshot revisions* concurrently pinned by WatchList
+    /// cursors streaming their initial events.
+    ///
+    /// The bound exists to cap retained historical CoW trees, and every cursor
+    /// opened at the same head revision shares one `Arc<Snapshot>`, so admission
+    /// counts distinct pinned revisions, not cursors: any number of cursors may
+    /// join a revision that is already pinned (per-cursor state is the same
+    /// bounded queue a plain watch has). A `watch_list` that would pin a new
+    /// revision beyond this bound fails with a retryable
+    /// [`StoreError::Transient`] (`503`) until one revision is released.
+    pub max_watchlist_snapshots: usize,
     /// Minimum age (clock nanoseconds) of a delta before the soft ring budget
     /// (`ring_max_events` / `ring_max_bytes`) may evict it (F-075, `0` = none).
     pub ring_min_age_ns: u64,
@@ -106,7 +113,7 @@ impl Default for MvccConfig {
             watch_queue_capacity: 1024,
             pin_capacity: 64,
             pin_ttl_ns: 300 * 1_000_000_000,
-            max_watchlist_cursors: 64,
+            max_watchlist_snapshots: 64,
             ring_min_age_ns: 0,
             ring_hard_max_events: 0,
             ring_hard_max_bytes: 0,
@@ -127,7 +134,7 @@ impl MvccConfig {
             watch_queue_capacity: 1024,
             pin_capacity: 256,
             pin_ttl_ns: 300 * 1_000_000_000,
-            max_watchlist_cursors: 64,
+            max_watchlist_snapshots: 64,
             ring_min_age_ns: 75 * 1_000_000_000,
             ring_hard_max_events: 1 << 20,
             ring_hard_max_bytes: 512 << 20,
@@ -268,6 +275,9 @@ pub struct MvccStats {
     pub pins: usize,
     /// WatchList cursors currently retaining an initial-events snapshot.
     pub watchlist_snapshots: usize,
+    /// Distinct snapshot revisions those cursors pin (bounded by
+    /// [`MvccConfig::max_watchlist_snapshots`]).
+    pub watchlist_snapshot_revisions: usize,
     /// Historical reads served from a pinned snapshot.
     pub pin_hits: u64,
     /// Historical reads served by reverse-delta overlay.
@@ -521,8 +531,9 @@ pub(crate) struct Core {
     pub(crate) hub: Mutex<watch::Registry>,
     pins: Mutex<PinTable>,
     index: Option<RwLock<SecondaryIndex>>,
-    /// WatchList cursors currently holding an initial-events snapshot.
-    pub(crate) watchlists: AtomicUsize,
+    /// WatchList cursors currently holding an initial-events snapshot, by the
+    /// revision they pin.
+    pub(crate) watchlists: Mutex<watch::WatchlistPins>,
     /// Set once by [`MvccCacher::close_watches`]: new watches are refused.
     watches_closed: AtomicBool,
     /// Head revision whose watch fan-out has completed.
@@ -673,7 +684,7 @@ impl MvccCacherBuilder {
                 hub: Mutex::new(watch::Registry::default()),
                 pins: Mutex::new(PinTable::default()),
                 index: index.map(RwLock::new),
-                watchlists: AtomicUsize::new(0),
+                watchlists: Mutex::new(watch::WatchlistPins::default()),
                 watches_closed: AtomicBool::new(false),
                 rev: AtomicU64::new(rev),
                 floor: AtomicU64::new(rev),
@@ -773,6 +784,12 @@ impl MvccCacher {
             let r = read(&self.core.ring);
             (r.len(), r.charged_bytes(), r.forced_evictions())
         };
+        // One guard, released before building the stats (a second `lock` in
+        // the same expression would self-deadlock on the live temporary).
+        let (watchlist_snapshots, watchlist_snapshot_revisions) = {
+            let wl = lock(&self.core.watchlists);
+            (wl.cursors(), wl.revisions())
+        };
         MvccStats {
             rev: Revision(snap.rev),
             compacted: Revision(self.core.floor.load(Ordering::Acquire)),
@@ -787,7 +804,8 @@ impl MvccCacher {
                 pins.expire(now);
                 pins.pins.len()
             },
-            watchlist_snapshots: self.core.watchlists.load(Ordering::Acquire),
+            watchlist_snapshots,
+            watchlist_snapshot_revisions,
             pin_hits: self.core.pin_hits.load(Ordering::Relaxed),
             overlay_reads: self.core.overlay_reads.load(Ordering::Relaxed),
             history_deltas_examined: self.core.history_examined.load(Ordering::Relaxed),
@@ -1483,9 +1501,10 @@ impl MvccCacher {
 
     /// `sendInitialEvents=true` WatchList with explicit [`WatchOptions`].
     ///
-    /// Fails with the retryable [`StoreError::Transient`] when
-    /// [`MvccConfig::max_watchlist_cursors`] cursors are already streaming their
-    /// initial snapshot (bounding retained historical trees).
+    /// Fails with the retryable [`StoreError::Transient`] when this would pin a
+    /// new snapshot revision while [`MvccConfig::max_watchlist_snapshots`]
+    /// distinct revisions are already pinned by streaming cursors (bounding
+    /// retained historical trees). Joining an already-pinned revision is free.
     pub fn watch_list_with(
         &self,
         prefix: &[u8],

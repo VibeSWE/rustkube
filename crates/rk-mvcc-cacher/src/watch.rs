@@ -28,8 +28,10 @@
 //!   included — so nothing is emitted after the watcher overflowed.
 //! * **WatchList.** `watch_list` pins the current snapshot and streams it lazily in
 //!   key order as `ADDED`, then the `initial-events-end` bookmark, then live events.
-//!   At most [`crate::MvccConfig::max_watchlist_cursors`] cursors may hold an
-//!   initial-events snapshot at once, bounding retained historical CoW trees.
+//!   At most [`crate::MvccConfig::max_watchlist_snapshots`] distinct snapshot
+//!   *revisions* may be pinned by cursors streaming initial events at once,
+//!   bounding retained historical CoW trees; cursors opened at an already-pinned
+//!   revision share its `Arc<Snapshot>` and are admitted without a new slot.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
@@ -47,6 +49,57 @@ use crate::{Core, Snapshot, lock, read};
 const BATCH: usize = 64;
 /// Ring deltas scanned per catch-up step (bounds read-lock hold time).
 const SCAN_BUDGET: usize = 1024;
+
+/// WatchList initial-snapshot accounting: cursors per pinned snapshot revision.
+///
+/// Guarded by its own leaf mutex (never held while taking another lock).
+/// Admission happens under the writer lock; release happens from any thread.
+#[derive(Debug, Default)]
+pub(crate) struct WatchlistPins {
+    /// Pinned revision -> cursors streaming its initial events (never `0`).
+    revs: BTreeMap<u64, usize>,
+    /// Sum of all counts in `revs`.
+    cursors: usize,
+}
+
+impl WatchlistPins {
+    /// Admit one cursor at `rev`: joining a pinned revision always succeeds;
+    /// pinning a new one fails once `max` distinct revisions are pinned.
+    fn try_acquire(&mut self, rev: u64, max: usize) -> Result<(), StoreError> {
+        if let Some(n) = self.revs.get_mut(&rev) {
+            *n += 1;
+        } else if self.revs.len() >= max {
+            return Err(StoreError::Transient(
+                "too many concurrent WatchList snapshots",
+            ));
+        } else {
+            self.revs.insert(rev, 1);
+        }
+        self.cursors += 1;
+        Ok(())
+    }
+
+    /// Give back one cursor's hold on `rev` (unpinning it on the last one).
+    fn release(&mut self, rev: u64) {
+        if let Some(n) = self.revs.get_mut(&rev) {
+            *n -= 1;
+            if *n == 0 {
+                self.revs.remove(&rev);
+            }
+            self.cursors -= 1;
+        }
+    }
+
+    /// Cursors currently streaming initial events.
+    pub(crate) fn cursors(&self) -> usize {
+        self.cursors
+    }
+
+    /// Distinct snapshot revisions currently pinned.
+    pub(crate) fn revisions(&self) -> usize {
+        self.revs.len()
+    }
+}
 
 /// Per-watcher options.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -522,11 +575,13 @@ pub struct MvccWatch {
     buf: VecDeque<Item>,
     /// [`REGISTERED`] | [`WATCHLIST`] | [`MORE_IN_REV`].
     flags: u8,
+    /// Snapshot revision pinned while [`WATCHLIST`] is set.
+    wl_rev: u64,
 }
 
 /// The cursor is registered with the hub.
 const REGISTERED: u8 = 1;
-/// The cursor holds one of the `max_watchlist_cursors` initial-snapshot slots.
+/// The cursor holds a WatchList pin on revision `wl_rev` (see [`WatchlistPins`]).
 const WATCHLIST: u8 = 1 << 1;
 /// The last delivered event is followed by more events of its revision.
 const MORE_IN_REV: u8 = 1 << 2;
@@ -563,6 +618,7 @@ impl MvccWatch {
             phase,
             buf: VecDeque::new(),
             flags: REGISTERED,
+            wl_rev: 0,
         })
     }
 
@@ -574,14 +630,8 @@ impl MvccWatch {
         prefixes: &[&[u8]],
         opts: WatchOptions,
     ) -> Result<Self, StoreError> {
-        let active = core.watchlists.load(Ordering::Acquire);
-        if active >= core.cfg.max_watchlist_cursors {
-            return Err(StoreError::Transient(
-                "too many concurrent WatchList snapshots",
-            ));
-        }
-        core.watchlists.fetch_add(1, Ordering::AcqRel);
         let rev = snap.rev;
+        lock(&core.watchlists).try_acquire(rev, core.cfg.max_watchlist_snapshots)?;
         let slot = Slot::new(opts, rev, normalize_prefixes(prefixes));
         let id = lock(&core.hub).register(&slot);
         Ok(MvccWatch {
@@ -596,6 +646,7 @@ impl MvccWatch {
             },
             buf: VecDeque::new(),
             flags: REGISTERED | WATCHLIST,
+            wl_rev: rev,
         })
     }
 
@@ -643,7 +694,7 @@ impl MvccWatch {
     fn release_watchlist(&mut self) {
         if self.flags & WATCHLIST != 0 {
             self.flags &= !WATCHLIST;
-            self.core.watchlists.fetch_sub(1, Ordering::AcqRel);
+            lock(&self.core.watchlists).release(self.wl_rev);
         }
     }
 

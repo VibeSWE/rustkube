@@ -982,20 +982,27 @@ fn watch_list_emits_no_added_after_overflow() {
 #[test]
 fn concurrent_watch_list_snapshots_are_bounded() {
     let s = MvccCacher::with_config(MvccConfig {
-        max_watchlist_cursors: 2,
+        max_watchlist_snapshots: 2,
         ..MvccConfig::default()
     });
     for i in 0..10 {
         put(&s, &format!("/b/{i}"), "v");
     }
+    // Two cursors on revision R1 pin one snapshot.
     let mut a = s.watch_list(b"/b/").unwrap();
+    let a2 = s.watch_list(b"/b/").unwrap();
+    put(&s, "/other/1", "v");
+    // A cursor on revision R2 pins a second one.
     let b = s.watch_list(b"/b/").unwrap();
-    assert_eq!(s.stats().watchlist_snapshots, 2);
+    assert_eq!(s.stats().watchlist_snapshots, 3);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 2);
+    put(&s, "/other/2", "v");
+    // A third distinct revision exceeds the budget.
     assert_eq!(
         s.watch_list(b"/b/").unwrap_err(),
         StoreError::Transient("too many concurrent WatchList snapshots")
     );
-    // Finishing the initial stream releases the slot (snapshot dropped).
+    // Finishing one of R1's two streams keeps R1 pinned.
     loop {
         if let WatchEvent::Bookmark {
             initial_events_end: true,
@@ -1005,13 +1012,83 @@ fn concurrent_watch_list_snapshots_are_bounded() {
             break;
         }
     }
-    assert_eq!(s.stats().watchlist_snapshots, 1);
+    assert_eq!(s.stats().watchlist_snapshots, 2);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 2);
+    assert!(s.watch_list(b"/b/").is_err(), "R1 is still pinned by a2");
+    // Dropping R1's last cursor mid-stream unpins it.
+    drop(a2);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 1);
     let c = s.watch_list(b"/b/").unwrap();
-    // Dropping a cursor mid-stream releases its slot too.
     drop(b);
     drop(c);
     assert_eq!(s.stats().watchlist_snapshots, 0);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 0);
     assert!(s.watch_list(b"/b/").is_ok());
+}
+
+/// Many WatchList cursors opened at one revision share its `Arc<Snapshot>` and
+/// are all admitted, even with the default (64) snapshot budget; the measured
+/// regression was 100 concurrent informers failing 36 times with `503`.
+#[test]
+fn watch_list_cursors_sharing_one_snapshot_are_all_admitted() {
+    let s = MvccCacher::with_config(MvccConfig::default());
+    for i in 0..10 {
+        put(&s, &format!("/s/{i}"), "v");
+    }
+    let mut ws: Vec<_> = (0..256).map(|_| s.watch_list(b"/s/").unwrap()).collect();
+    assert_eq!(s.stats().watchlist_snapshots, 256);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 1);
+    // Every cursor still streams the full initial snapshot.
+    for w in &mut ws {
+        let mut added = 0;
+        loop {
+            match w.try_next().unwrap().unwrap() {
+                WatchEvent::Added { .. } => added += 1,
+                WatchEvent::Bookmark {
+                    initial_events_end: true,
+                    ..
+                } => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(added, 10);
+    }
+    assert_eq!(s.stats().watchlist_snapshots, 0);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 0);
+}
+
+/// Cursors pinning *distinct* revisions stay bounded: with a write between
+/// each `watch_list`, only `max_watchlist_snapshots` are admitted, and the
+/// failed ones hold nothing.
+#[test]
+fn watch_list_cursors_pinning_distinct_revisions_stay_bounded() {
+    const MAX: usize = 8;
+    let s = MvccCacher::with_config(MvccConfig {
+        max_watchlist_snapshots: MAX,
+        ..MvccConfig::default()
+    });
+    let mut held = Vec::new();
+    let mut refused = 0;
+    for i in 0..100 {
+        put(&s, &format!("/d/{i}"), "v");
+        match s.watch_list(b"/d/") {
+            Ok(w) => held.push(w),
+            Err(e) => {
+                assert_eq!(
+                    e,
+                    StoreError::Transient("too many concurrent WatchList snapshots")
+                );
+                refused += 1;
+            }
+        }
+        let st = s.stats();
+        assert!(st.watchlist_snapshot_revisions <= MAX, "{st:?}");
+        assert_eq!(st.watchlist_snapshots, held.len());
+    }
+    assert_eq!(held.len(), MAX);
+    assert_eq!(refused, 100 - MAX);
+    drop(held);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 0);
 }
 
 #[test]
