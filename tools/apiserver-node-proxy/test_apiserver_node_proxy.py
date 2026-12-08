@@ -3213,6 +3213,177 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(self.verdict_of(d / "release" / "report.json"), "FAIL")
         self.assertFalse((d / "report.json").exists())
 
+    def test_run_sh_uses_cargo_target_dir_over_stale_checkout_target(self) -> None:
+        """Blocker 5: when RK_SERVER_BIN is unset, run.sh must select the exact
+        executables reported by `cargo build --message-format=json` (including
+        under CARGO_TARGET_DIR and CARGO_BUILD_TARGET=<triple>), never stale
+        binaries left in <repo>/target/release or <target>/release, and must
+        fail closed if a required artifact is omitted."""
+        def setup_repo(d: Path) -> None:
+            repo = d / "repo"
+            stale_rel = repo / "target" / "release"
+            stale_rel.mkdir(parents=True)
+            for b in ("rustkube-server-single", *RT_BINS):
+                p = stale_rel / b
+                p.write_text("#!/bin/sh\necho stale-checkout\n")
+                os.chmod(p, 0o755)
+            # Shim `git` so run.sh resolves repo_root to `d / "repo"`.
+            git_shim = d / "shims" / "git"
+            git_shim.write_text(f"#!/bin/sh\nprintf '%s\\n' '{repo}'\n")
+            os.chmod(git_shim, 0o755)
+            # Shim `cargo`: `build` writes fresh executables into the active
+            # target/triple release dir and emits Cargo `--message-format=json`
+            # compiler-artifact lines (including a null-executable lib entry).
+            meta_target = d / "meta-target"
+            cargo_shim = d / "shims" / "cargo"
+            cargo_shim.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                'if [ "${1:-}" = "build" ]; then\n'
+                f'  td="${{CARGO_TARGET_DIR:-{meta_target}}}"\n'
+                '  case "$td" in /*) ;; *) td="$PWD/$td" ;; esac\n'
+                '  if [ -n "${CARGO_BUILD_TARGET:-}" ]; then\n'
+                '    out="$td/$CARGO_BUILD_TARGET/release"\n'
+                "  else\n"
+                '    out="$td/release"\n'
+                "  fi\n"
+                '  mkdir -p "$out"\n'
+                '  printf \'{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"rustkube_server_single"},"executable":null}\\n\'\n'
+                '  for b in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do\n'
+                '    if [ "${SHIM_OMIT_ARTIFACT:-}" = "$b" ]; then continue; fi\n'
+                '    printf "#!/bin/sh\\necho fresh-%s\\n" "$b" > "$out/$b"\n'
+                '    chmod 0755 "$out/$b"\n'
+                '    printf \'{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"%s"},"executable":"%s"}\\n\' "$b" "$out/$b"\n'
+                "  done\n"
+                '  printf \'{"reason":"build-finished","success":true}\\n\'\n'
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"
+            )
+            os.chmod(cargo_shim, 0o755)
+
+        # 1. Absolute CARGO_TARGET_DIR overrides stale <repo>/target/release.
+        abs_td = Path(tempfile.mkdtemp(prefix="rk-np-ext-target-"))
+        self.addCleanup(shutil.rmtree, abs_td, True)
+        r, d = self.run_sh(
+            {"RK_SERVER_BIN": "", "CARGO_TARGET_DIR": str(abs_td)},
+            setup_repo,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = (d / "python3.argv").read_text().splitlines()
+        pairs = {argv[i]: argv[i + 1] for i in range(1, len(argv) - 1) if argv[i].startswith("--")}
+        self.assertEqual(pairs["--server-bin"], str(abs_td / "release" / "rustkube-server-single"))
+        self.assertEqual(pairs["--runtime-bin-dir"], str(abs_td / "release"))
+
+        # 2. Relative CARGO_TARGET_DIR resolves relative to repo_root (where cargo build runs).
+        r, d = self.run_sh(
+            {"RK_SERVER_BIN": "", "CARGO_TARGET_DIR": "rel-target"},
+            setup_repo,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = (d / "python3.argv").read_text().splitlines()
+        pairs = {argv[i]: argv[i + 1] for i in range(1, len(argv) - 1) if argv[i].startswith("--")}
+        self.assertEqual(
+            pairs["--server-bin"],
+            str(d / "repo" / "rel-target" / "release" / "rustkube-server-single"),
+        )
+        self.assertEqual(pairs["--runtime-bin-dir"], str(d / "repo" / "rel-target" / "release"))
+
+        # 3. Unset CARGO_TARGET_DIR uses cargo build's emitted artifact paths (no checkout fallback).
+        r, d = self.run_sh({"RK_SERVER_BIN": ""}, setup_repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = (d / "python3.argv").read_text().splitlines()
+        pairs = {argv[i]: argv[i + 1] for i in range(1, len(argv) - 1) if argv[i].startswith("--")}
+        self.assertEqual(
+            pairs["--server-bin"],
+            str(d / "meta-target" / "release" / "rustkube-server-single"),
+        )
+        self.assertEqual(pairs["--runtime-bin-dir"], str(d / "meta-target" / "release"))
+
+    def test_run_sh_selects_build_target_triple_artifacts_and_fails_closed(self) -> None:
+        """Blocker 5 (R8): with CARGO_BUILD_TARGET set to a native triple,
+        distinguishable OLD executables in <target>/release/ must NOT be
+        selected over FRESH ones emitted into <target>/<triple>/release/, and
+        missing required artifacts from cargo build JSON must fail closed."""
+        def setup_repo(d: Path) -> None:
+            repo = d / "repo"
+            stale_rel = repo / "target" / "release"
+            stale_rel.mkdir(parents=True)
+            for b in ("rustkube-server-single", *RT_BINS):
+                p = stale_rel / b
+                p.write_text("#!/bin/sh\necho stale-checkout\n")
+                os.chmod(p, 0o755)
+            git_shim = d / "shims" / "git"
+            git_shim.write_text(f"#!/bin/sh\nprintf '%s\\n' '{repo}'\n")
+            os.chmod(git_shim, 0o755)
+            cargo_shim = d / "shims" / "cargo"
+            cargo_shim.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                'if [ "${1:-}" = "build" ]; then\n'
+                '  td="${CARGO_TARGET_DIR:-$PWD/target}"\n'
+                '  case "$td" in /*) ;; *) td="$PWD/$td" ;; esac\n'
+                '  if [ -n "${CARGO_BUILD_TARGET:-}" ]; then\n'
+                '    out="$td/$CARGO_BUILD_TARGET/release"\n'
+                "  else\n"
+                '    out="$td/release"\n'
+                "  fi\n"
+                '  mkdir -p "$out"\n'
+                '  printf \'{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"rustkube_server_single"},"executable":null}\\n\'\n'
+                '  for b in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do\n'
+                '    if [ "${SHIM_OMIT_ARTIFACT:-}" = "$b" ]; then continue; fi\n'
+                '    printf "#!/bin/sh\\necho fresh-%s\\n" "$b" > "$out/$b"\n'
+                '    chmod 0755 "$out/$b"\n'
+                '    printf \'{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"%s"},"executable":"%s"}\\n\' "$b" "$out/$b"\n'
+                "  done\n"
+                '  printf \'{"reason":"build-finished","success":true}\\n\'\n'
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"
+            )
+            os.chmod(cargo_shim, 0o755)
+
+        triple = "x86_64-unknown-linux-gnu"
+        triple_td = Path(tempfile.mkdtemp(prefix="rk-np-triple-target-"))
+        self.addCleanup(shutil.rmtree, triple_td, True)
+        old_rel = triple_td / "release"
+        old_rel.mkdir(parents=True)
+        for b in ("rustkube-server-single", *RT_BINS):
+            p = old_rel / b
+            p.write_text("#!/bin/sh\necho OLD-BINARY\n")
+            os.chmod(p, 0o755)
+        r, d = self.run_sh(
+            {
+                "RK_SERVER_BIN": "",
+                "CARGO_TARGET_DIR": str(triple_td),
+                "CARGO_BUILD_TARGET": triple,
+            },
+            setup_repo,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = (d / "python3.argv").read_text().splitlines()
+        pairs = {argv[i]: argv[i + 1] for i in range(1, len(argv) - 1) if argv[i].startswith("--")}
+        fresh_dir = triple_td / triple / "release"
+        self.assertEqual(pairs["--server-bin"], str(fresh_dir / "rustkube-server-single"))
+        self.assertEqual(pairs["--runtime-bin-dir"], str(fresh_dir))
+        self.assertIn("fresh-rustkube-server-single", Path(pairs["--server-bin"]).read_text())
+        for b in RT_BINS:
+            self.assertIn(f"fresh-{b}", (Path(pairs["--runtime-bin-dir"]) / b).read_text())
+
+        # Missing required artifact in cargo build JSON must fail closed.
+        r, d = self.run_sh(
+            {
+                "RK_SERVER_BIN": "",
+                "CARGO_TARGET_DIR": str(triple_td),
+                "CARGO_BUILD_TARGET": triple,
+                "SHIM_OMIT_ARTIFACT": "rustkube-launch",
+            },
+            setup_repo,
+        )
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertFalse((d / "python3.argv").exists())
+        self.assert_fail_report(d, 1, "rustkube-launch")
+
     def test_relative_paths_follow_symlinks_before_dotdot(self) -> None:
         """R6 P1 (Astra's repro): `os.path.abspath` collapsed `current/..`
         to `.`; with `current -> release/bin` the gate must write the FAIL of

@@ -214,6 +214,10 @@ pub fn ensure_type_meta(obj: &mut Value, res: &DiscoveredResource) {
 /// preserves `labels`, `annotations`, `ownerReferences`, `finalizers`, `spec`,
 /// `data`, `binaryData`, etc., and strips `status` for CRDs / status-subresource
 /// kinds (status is replayed separately via `PUT .../status`).
+///
+/// `batch` Jobs carrying a `spec.selector` additionally get
+/// `spec.manualSelector: true` (see `pin_job_manual_selector`); the source
+/// selector and pod-template labels are kept verbatim.
 pub fn prepare_for_create(source: &Value, res: &DiscoveredResource) -> Result<Value, MirrorError> {
     let mut out = source.clone();
     ensure_type_meta(&mut out, res);
@@ -223,6 +227,9 @@ pub fn prepare_for_create(source: &Value, res: &DiscoveredResource) -> Result<Va
 
     if res.is_crd() || res.has_status {
         map.remove("status");
+    }
+    if res.is_batch_job() {
+        pin_job_manual_selector(map);
     }
 
     let meta = map
@@ -355,11 +362,19 @@ pub fn prepare_clear_finalizers(
 /// condition timestamps / `storedVersions` / server cleanup finalizer),
 /// replacing a raw `deletionTimestamp` with [`TERMINATING_MARKER`] (lifecycle
 /// state only, P1-8) and treating `status: null` / `status: {}` as absent.
+///
+/// `batch` Jobs get the same `spec.manualSelector: true` pin as replay
+/// payloads (`pin_job_manual_selector`), so a source Job without it and
+/// its mirrored target compare equal, while a target whose pin was removed
+/// still shows as drift.
 #[must_use]
 pub fn canonicalize_for_compare(obj: &Value, res: &DiscoveredResource) -> Value {
     let mut out = obj.clone();
     ensure_type_meta(&mut out, res);
     if let Some(map) = out.as_object_mut() {
+        if res.is_batch_job() {
+            pin_job_manual_selector(map);
+        }
         if let Some(meta) = map.get_mut("metadata").and_then(Value::as_object_mut) {
             let deleting = meta
                 .get("deletionTimestamp")
@@ -478,6 +493,33 @@ fn diff_recursive(prefix: &str, a: &Value, b: &Value, max_paths: usize, out: &mu
     }
 }
 
+/// Sets `spec.manualSelector: true` on a `batch` Job body that carries a
+/// non-null `spec.selector` (every Job read from a live cluster does).
+///
+/// The source apiserver's `generateSelectorIfNeeded` bound the source Job's
+/// `spec.selector.matchLabels` and `spec.template.metadata.labels`
+/// (`controller-uid`, `batch.kubernetes.io/controller-uid`) to the SOURCE
+/// `metadata.uid`, but the target assigns a NEW uid on create. Unless
+/// `manualSelector` is `true`, the target's `validateGeneratedSelector`
+/// (`rk_api_batch::validation::validate_job`) then rejects the create with
+/// `422`: each template uid label must equal the target uid and the selector
+/// is "not auto-generated". With `manualSelector: true` the target skips both
+/// selector generation and that check and stores the source selector and
+/// template labels verbatim; the remaining `ValidateJobSpec` rules (selector
+/// present and matching the template labels) hold because both are copied
+/// unchanged, and no rule forbids the `controller-uid` labels themselves.
+/// On update `manualSelector` is mutable (only `spec.selector` and most of
+/// `spec.template` are immutable, and they are replayed unchanged), and the
+/// `/status` strategy resets `spec`, so neither path can trip on the pin.
+fn pin_job_manual_selector(map: &mut Map<String, Value>) {
+    let Some(spec) = map.get_mut("spec").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if spec.get("selector").is_some_and(|s| !s.is_null()) {
+        spec.insert("manualSelector".to_owned(), Value::Bool(true));
+    }
+}
+
 fn strip_server_metadata(meta: &mut Map<String, Value>, strip_deletion: bool) {
     for &key in SERVER_MANAGED_META_KEYS {
         meta.remove(key);
@@ -591,7 +633,7 @@ fn preserve_service_cluster_ip(out_map: &mut Map<String, Value>, target: &Value)
 #[cfg(test)]
 mod tests {
     use rk_client_api::GroupVersionResource;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use crate::discovery::DiscoveredResource;
     use crate::normalize::{
@@ -758,5 +800,264 @@ mod tests {
         );
         strip_source_uid(&mut obj);
         assert!(obj["metadata"].get("annotations").is_none());
+    }
+
+    fn job_res() -> DiscoveredResource {
+        DiscoveredResource {
+            gvr: GroupVersionResource::new("batch", "v1", "jobs"),
+            kind: "Job".to_owned(),
+            namespaced: true,
+            has_status: true,
+            has_finalize: false,
+        }
+    }
+
+    const SRC_JOB_UID: &str = "8d0c6f0e-41a7-4a2b-9c3d-5e0f00000001";
+    const TGT_JOB_UID: &str = "f00dbeef-0000-4000-8000-000000000002";
+    const JOB_NAME: &str = "backup-29412345";
+
+    /// A completed CronJob-spawned Job exactly as the source (K3s) serves it:
+    /// `spec.selector` and the template labels bound to the SOURCE uid by the
+    /// source apiserver's generated selector, `spec.manualSelector` unset.
+    fn cronjob_spawned_job() -> Value {
+        let uid_labels = json!({
+            "batch.kubernetes.io/controller-uid": SRC_JOB_UID,
+            "batch.kubernetes.io/job-name": JOB_NAME,
+            "controller-uid": SRC_JOB_UID,
+            "job-name": JOB_NAME
+        });
+        json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {
+                "name": JOB_NAME,
+                "namespace": "ops",
+                "uid": SRC_JOB_UID,
+                "resourceVersion": "812345",
+                "generation": 1,
+                "creationTimestamp": "2026-12-07T03:00:00Z",
+                "labels": uid_labels,
+                "annotations": {
+                    "batch.kubernetes.io/cronjob-scheduled-timestamp": "2026-12-07T03:00:00Z"
+                },
+                "ownerReferences": [{
+                    "apiVersion": "batch/v1",
+                    "kind": "CronJob",
+                    "name": "backup",
+                    "uid": "5b6e1a2c-0000-4000-8000-00000000cafe",
+                    "controller": true,
+                    "blockOwnerDeletion": true
+                }]
+            },
+            "spec": {
+                "parallelism": 1,
+                "completions": 1,
+                "backoffLimit": 6,
+                "completionMode": "NonIndexed",
+                "suspend": false,
+                "podReplacementPolicy": "TerminatingOrFailed",
+                "selector": {
+                    "matchLabels": {"batch.kubernetes.io/controller-uid": SRC_JOB_UID}
+                },
+                "template": {
+                    "metadata": {"labels": uid_labels},
+                    "spec": {
+                        "restartPolicy": "OnFailure",
+                        "containers": [{
+                            "name": "backup",
+                            "image": "busybox:1.36",
+                            "command": ["sh", "-c", "true"]
+                        }]
+                    }
+                }
+            },
+            "status": {
+                "startTime": "2026-12-07T03:00:00Z",
+                "completionTime": "2026-12-07T03:00:09Z",
+                "succeeded": 1,
+                "ready": 0,
+                "terminating": 0,
+                "uncountedTerminatedPods": {},
+                "conditions": [
+                    {"type": "SuccessCriteriaMet", "status": "True"},
+                    {"type": "Complete", "status": "True"}
+                ]
+            }
+        })
+    }
+
+    /// What the target stores for a create of `body`: a NEW uid and
+    /// server-assigned metadata, plus the mirrored `status`.
+    fn stored_on_target(body: &Value, status: &Value) -> Value {
+        let mut out = body.clone();
+        out["metadata"]["uid"] = json!(TGT_JOB_UID);
+        out["metadata"]["resourceVersion"] = json!("17");
+        out["metadata"]["generation"] = json!(1);
+        out["metadata"]["creationTimestamp"] = json!("2026-12-07T04:10:00Z");
+        out["status"] = status.clone();
+        out
+    }
+
+    #[test]
+    fn job_create_pins_manual_selector_and_keeps_selector_and_labels_verbatim() {
+        let res = job_res();
+        let src = cronjob_spawned_job();
+        let created = prepare_for_create(&src, &res).expect("create payload");
+
+        // Only `spec.manualSelector` is added; selector and template labels
+        // (bound to the SOURCE uid) are replayed verbatim.
+        let mut expected_spec = src["spec"].clone();
+        expected_spec["manualSelector"] = json!(true);
+        assert_eq!(created["spec"], expected_spec);
+        assert_eq!(created["spec"]["selector"], src["spec"]["selector"]);
+        assert_eq!(
+            created["spec"]["template"]["metadata"]["labels"],
+            src["spec"]["template"]["metadata"]["labels"]
+        );
+        assert_eq!(created["metadata"]["labels"], src["metadata"]["labels"]);
+        assert_eq!(
+            created["metadata"]["ownerReferences"],
+            src["metadata"]["ownerReferences"]
+        );
+        // Server-managed metadata and the status subresource are not replayed.
+        assert!(created["metadata"].get("uid").is_none());
+        assert!(created["metadata"].get("resourceVersion").is_none());
+        assert!(created.get("status").is_none());
+        // The source object itself is never modified.
+        assert!(src["spec"].get("manualSelector").is_none());
+
+        // An explicit `manualSelector: false` (the defaulted value) is pinned too.
+        let mut defaulted = src.clone();
+        defaulted["spec"]["manualSelector"] = json!(false);
+        let created = prepare_for_create(&defaulted, &res).expect("create payload");
+        assert_eq!(created["spec"]["manualSelector"], json!(true));
+
+        // A selector-less manifest is left for the target to generate.
+        let mut bare = src.clone();
+        if let Some(spec) = bare["spec"].as_object_mut() {
+            spec.remove("selector");
+        }
+        let created = prepare_for_create(&bare, &res).expect("create payload");
+        assert!(created["spec"].get("manualSelector").is_none());
+    }
+
+    #[test]
+    fn mirrored_job_compares_equal_with_zero_drift_and_no_update_loop() {
+        let res = job_res();
+        let src = cronjob_spawned_job();
+        let created = prepare_for_create(&src, &res).expect("create payload");
+        let tgt = stored_on_target(&created, &src["status"]);
+        assert_eq!(tgt["spec"]["manualSelector"], json!(true));
+
+        // Reconcile: neither a main `PUT` nor a `/status` `PUT` is due.
+        assert!(main_body_equal(&src, &tgt, &res));
+        assert!(status_equal(&src, &tgt, &res));
+        // Verify: zero drifted paths, also against a source that carries the
+        // defaulted `manualSelector: false`.
+        let ct = canonicalize_for_compare(&tgt, &res);
+        assert_eq!(ct["spec"]["manualSelector"], json!(true));
+        let mut defaulted = src.clone();
+        defaulted["spec"]["manualSelector"] = json!(false);
+        for source in [&src, &defaulted] {
+            let cs = canonicalize_for_compare(source, &res);
+            assert!(diff_json_paths(&cs, &ct, 16).is_empty(), "{cs} vs {ct}");
+            assert!(main_body_equal(source, &tgt, &res));
+        }
+        // Canonicalization is idempotent (stable across reconciles).
+        assert_eq!(canonicalize_for_compare(&ct, &res), ct);
+
+        // A target whose pin was dropped is real drift that the mirror heals.
+        let mut unpinned = tgt.clone();
+        unpinned["spec"]["manualSelector"] = json!(false);
+        assert!(!main_body_equal(&src, &unpinned, &res));
+        let diffs = diff_json_paths(
+            &canonicalize_for_compare(&src, &res),
+            &canonicalize_for_compare(&unpinned, &res),
+            16,
+        );
+        assert_eq!(diffs, vec!["spec.manualSelector"]);
+    }
+
+    #[test]
+    fn job_update_and_status_payloads_keep_immutable_selector_fields() {
+        let res = job_res();
+        let src = cronjob_spawned_job();
+        let created = prepare_for_create(&src, &res).expect("create payload");
+        let tgt = stored_on_target(&created, &json!({}));
+        let tgt_rv = &tgt["metadata"]["resourceVersion"];
+
+        // Mutable spec change on the source (e.g. `kubectl patch --type=merge`).
+        let mut changed = src.clone();
+        changed["spec"]["activeDeadlineSeconds"] = json!(600);
+        assert!(!main_body_equal(&changed, &tgt, &res));
+        let put = prepare_for_update(&changed, &tgt, &res).expect("update payload");
+        assert_eq!(&put["metadata"]["resourceVersion"], tgt_rv);
+        assert_eq!(put["spec"]["activeDeadlineSeconds"], json!(600));
+        // Immutable on update: replayed exactly as stored on target.
+        let (put_spec, tgt_spec) = (&put["spec"], &tgt["spec"]);
+        assert_eq!(put_spec["manualSelector"], tgt_spec["manualSelector"]);
+        assert_eq!(put_spec["selector"], tgt_spec["selector"]);
+        assert_eq!(put_spec["template"], tgt_spec["template"]);
+        // Applying the PUT converges: no further main-body write.
+        let mut after = put.clone();
+        after["metadata"]["resourceVersion"] = json!("18");
+        after["metadata"]["uid"] = json!(TGT_JOB_UID);
+        assert!(main_body_equal(&changed, &after, &res));
+
+        // `/status` replay: built on the target object, spec untouched.
+        let body = prepare_status_update(&src, &tgt, &res)
+            .expect("status payload")
+            .expect("status differs");
+        assert_eq!(body["status"], src["status"]);
+        assert_eq!(body["spec"], tgt["spec"]);
+        assert_eq!(&body["metadata"]["resourceVersion"], tgt_rv);
+    }
+
+    #[test]
+    fn manual_selector_pin_is_limited_to_batch_jobs() {
+        let selector = json!({"matchLabels": {"controller-uid": SRC_JOB_UID}});
+        let cronjob_res = DiscoveredResource {
+            gvr: GroupVersionResource::new("batch", "v1", "cronjobs"),
+            kind: "CronJob".to_owned(),
+            namespaced: true,
+            has_status: true,
+            has_finalize: false,
+        };
+        let crd_jobs_res = DiscoveredResource {
+            gvr: GroupVersionResource::new("example.io", "v1", "jobs"),
+            kind: "Job".to_owned(),
+            namespaced: true,
+            has_status: false,
+            has_finalize: false,
+        };
+        let cases = [
+            (
+                deploy_res(),
+                json!({"metadata": {"name": "web", "namespace": "default"},
+                    "spec": {"replicas": 1, "selector": selector}}),
+            ),
+            (
+                cronjob_res,
+                json!({"metadata": {"name": "backup", "namespace": "ops"},
+                    "spec": {"schedule": "0 3 * * *",
+                        "jobTemplate": {"spec": {"template": {"spec": {}}}}}}),
+            ),
+            (
+                crd_jobs_res,
+                json!({"metadata": {"name": "x", "namespace": "ops"},
+                    "spec": {"selector": selector}}),
+            ),
+        ];
+        for (res, obj) in cases {
+            assert!(!res.is_batch_job(), "{:?}", res.gvr);
+            let created = prepare_for_create(&obj, &res).expect("create payload");
+            assert_eq!(created["spec"], obj["spec"], "{:?}", res.gvr);
+            let canon = canonicalize_for_compare(&obj, &res);
+            assert_eq!(canon["spec"], obj["spec"], "{:?}", res.gvr);
+        }
+        assert!(job_res().is_batch_job());
+        let mut other_version = job_res();
+        other_version.gvr = GroupVersionResource::new("batch", "v2", "jobs");
+        assert!(other_version.is_batch_job());
     }
 }

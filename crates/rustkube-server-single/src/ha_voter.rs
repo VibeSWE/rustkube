@@ -617,6 +617,25 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     ensure_private_dir(&ha_dir)?;
     ensure_private_dir(&ha_dir.join("wal"))?;
     ensure_private_dir(&ha_dir.join("checkpoints"))?;
+    let configured_geo = Geometry {
+        segment_len: cfg.wal.segment_bytes,
+        slots: cfg.wal.slots,
+    };
+    let existing_sidecar = crate::store_repair::read_wal_geometry_sidecar(&ha_dir)?;
+    if let Some(recorded) = existing_sidecar {
+        if recorded != configured_geo {
+            return Err(err_storage(format!(
+                "HA WAL geometry sidecar {} records {} slots x {} bytes, which disagrees with configured {} slots x {} bytes",
+                ha_dir
+                    .join(crate::store_repair::WAL_GEOMETRY_SIDECAR)
+                    .display(),
+                recorded.slots,
+                recorded.segment_len,
+                configured_geo.slots,
+                configured_geo.segment_len,
+            )));
+        }
+    }
     let identity = load_ha_identity(&cfg.tls_dir(), cfg.node_id)?;
     let listen = cfg
         .raft_listen_addr()
@@ -628,10 +647,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
         .map_err(|e| err_io(format!("raft listener address: {e}")))?;
 
     let mut wal_cfg = LinuxStoreConfig::new(ha_dir.join("wal"));
-    wal_cfg.geometry = Geometry {
-        segment_len: cfg.wal.segment_bytes,
-        slots: cfg.wal.slots,
-    };
+    wal_cfg.geometry = configured_geo;
     wal_cfg.sync = match cfg.wal.sync {
         WalSync::Probe => SyncChoice::Probe(ProbeConfig::default()),
         WalSync::Fdatasync => SyncChoice::Fixed(SyncMode::BufferedFdatasync),
@@ -673,6 +689,13 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
         TlsTransport::start(tcfg, listener, inbound)
     })
     .map_err(|e| err_storage(format!("open HA replica in {}: {e}", ha_dir.display())))?;
+    if existing_sidecar.is_none() {
+        let write_res = crate::store_repair::write_wal_geometry_sidecar(&ha_dir, configured_geo);
+        if let Err(e) = write_res {
+            store.shutdown();
+            return Err(e);
+        }
+    }
     Ok(Opened { store, raft_addr })
 }
 
@@ -1535,5 +1558,94 @@ mod tests {
         );
         remover.join().unwrap();
         assert_eq!(stalls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn ha_replica_persists_and_validates_wal_geometry_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("voter1");
+        let pki_dir = dir.path().join("pki");
+        write_ha_pki(&pki_dir, &[1], DEFAULT_RAFT_DNS_SUFFIX).unwrap();
+
+        let mut cfg = HaVoterConfig {
+            data_dir: data_dir.clone(),
+            node_id: 1,
+            initial_cluster: BTreeMap::from([(1, "127.0.0.1:0".parse().unwrap())]),
+            raft_bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            tls_dir: Some(pki_dir),
+            ..HaVoterConfig::default()
+        };
+        cfg.wal.slots = 5;
+        cfg.wal.segment_bytes = 1 << 20;
+        cfg.wal.allow_volatile = true;
+
+        let stalls = Arc::new(AtomicU64::new(0));
+        let (store, _addr) = open_ha_replica_store(&cfg, &stalls).unwrap();
+        let ha_dir = cfg.ha_dir();
+        let sidecar_path = ha_dir.join(crate::store_repair::WAL_GEOMETRY_SIDECAR);
+        assert!(
+            sidecar_path.is_file(),
+            "HA replica open must write {}",
+            sidecar_path.display()
+        );
+        assert_eq!(
+            crate::store_repair::read_wal_geometry_sidecar(&ha_dir).unwrap(),
+            Some(Geometry {
+                slots: 5,
+                segment_len: 1 << 20,
+            })
+        );
+        store.shutdown();
+
+        // Offline single-node `store delete-key` explicitly refuses HA data dirs.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut repair_cfg =
+            crate::store_repair::StoreDeleteKeyConfig::new(data_dir.clone(), "/registry/a");
+        repair_cfg.dry_run = true;
+        let err = rt
+            .block_on(crate::store_repair::delete_key(&repair_cfg))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("HA voter store"),
+            "expected explicit HA refusal from store delete-key, got: {err}"
+        );
+
+        // Restart with mismatched --wal-slots must be refused before opening WAL.
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.wal.slots = 4;
+        let err = open_ha_replica_store(&bad_cfg, &stalls)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("disagrees with configured"),
+            "expected sidecar mismatch refusal, got: {err}"
+        );
+
+        // Corrupt sidecar must be refused before opening WAL.
+        let bad_sidecar = "version=1\nslots=5\nsegment_len=1048576\ncrc32c=00000000\n";
+        std::fs::write(&sidecar_path, bad_sidecar).unwrap();
+        let err = open_ha_replica_store(&cfg, &stalls)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("crc32c mismatch"),
+            "expected corrupt sidecar refusal, got: {err}"
+        );
+
+        // Missing sidecar on an existing HA store is backfilled on valid start.
+        std::fs::remove_file(&sidecar_path).unwrap();
+        let (store2, _addr2) = open_ha_replica_store(&cfg, &stalls).unwrap();
+        assert_eq!(
+            crate::store_repair::read_wal_geometry_sidecar(&ha_dir).unwrap(),
+            Some(Geometry {
+                slots: 5,
+                segment_len: 1 << 20,
+            })
+        );
+        store2.shutdown();
     }
 }

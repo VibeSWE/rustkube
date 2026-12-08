@@ -19,15 +19,15 @@ use std::time::Duration;
 use rk_api_core::Binding;
 use rk_api_meta::schema::Message;
 use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
-use rk_api_meta::{DeleteOptions, ListMeta, Status, StatusDetails, TypeMeta};
+use rk_api_meta::{DeleteOptions, ListMeta, Preconditions, Status, StatusDetails, TypeMeta};
 use rk_api_policy::Eviction;
 use rk_client_api::Identity;
 use rk_store_api::{KvStore, Revision, WatchCursor};
 use rk_wire::{
-    DecodeOptions, EndpointKind, EventType, IncludeObject, Method, Negotiated, NegotiationContext,
-    NonResourcePath, PropagationPolicy, QueryOptions, RequestInfo, RequestKind,
+    DecodeOptions, EndpointKind, EventType, FieldValidation, IncludeObject, Method, Negotiated,
+    NegotiationContext, NonResourcePath, PropagationPolicy, QueryOptions, RequestInfo, RequestKind,
     ResourceVersionMatch, ScratchBuf, ServedFormats, TableOptions, Target, UrlScratch, Verb,
-    WireFormat,
+    WireError, WireFormat,
 };
 
 use crate::aggregated::{self, Root, RootChoice};
@@ -39,6 +39,7 @@ use crate::patch::{self, PatchKind};
 use crate::pipeline::{
     ApiPipeline, Clock, DeleteOutcome, ListParams, MAX_RETRIES, UpdateMode, WriteOpts,
     clear_type_meta, qr, rv_string, scope_ns, unconditional_update_invalid,
+    validate_delete_options, validate_list_params,
 };
 use crate::registry::{self, ResourceDef, ResourceId};
 use crate::ssa::{
@@ -619,6 +620,8 @@ pub(crate) fn list_params(q: &QueryOptions<'_>) -> ListParams {
         resource_version_match_raw: q.resource_version_match_raw().to_owned(),
         limit: q.limit.max(0),
         continue_token: q.continue_token.to_owned(),
+        send_initial_events: q.send_initial_events(),
+        watch: q.watch(),
     }
 }
 
@@ -676,90 +679,172 @@ pub(crate) fn validate_watch(q: &QueryOptions<'_>) -> ApiResult<()> {
 }
 
 /// Whether `info` / `req` asks for a dry run: `?dryRun=All`, **or** — for
-/// DELETE / deletecollection — `dryRun` in the body `DeleteOptions` (JSON
-/// or Protobuf, exactly what [`delete_options`] will honour). Decides
-/// whether a request may run the writing CRD controllers; a body that does
-/// not decode counts as a dry run (read-only: the request fails anyway).
+/// DELETE / deletecollection with a non-empty body — `dryRun` in the body
+/// `DeleteOptions` only (upstream ignores all `DeleteOptions` query params
+/// when a body is present:
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:95-126,272-301`).
+/// Decides whether a request may run the writing CRD controllers; a body that
+/// does not decode counts as a dry run (read-only: the request fails anyway).
 pub(crate) fn request_dry_run(info: &RequestInfo<'_>, req: &RestRequest<'_>) -> bool {
-    if info.query.dry_run() {
-        return true;
+    if matches!(info.verb, Verb::Delete | Verb::DeleteCollection) && !req.body.is_empty() {
+        return body_dry_run(req, &info.query);
     }
-    if req.body.is_empty() || !matches!(info.verb, Verb::Delete | Verb::DeleteCollection) {
-        return false;
-    }
-    body_dry_run(req, &info.query)
+    info.query.dry_run()
 }
 
 #[cold]
 #[inline(never)]
 fn body_dry_run(req: &RestRequest<'_>, q: &QueryOptions<'_>) -> bool {
-    match decode_body::<DeleteOptions>(req, q) {
-        Ok((o, _)) => !o.dry_run.is_empty(),
+    match decode_delete_options_body(req, q) {
+        Ok(o) => !o.dry_run.is_empty(),
         Err(_) => true,
     }
 }
 
-/// Merges query parameters into body `DeleteOptions` and validates them.
+/// Validates `TypeMeta` (`apiVersion` / `kind`) on a decoded `DeleteOptions`
+/// body, matching upstream
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:95-114,272-291`,
+/// `staging/src/k8s.io/apimachinery/pkg/apis/meta/internalversion/register.go:52-77`,
+/// and `staging/src/k8s.io/apimachinery/pkg/runtime/scheme.go:306-315`.
+///
+/// Upstream decodes into `*metav1.DeleteOptions` with `defaultGVK = v1,
+/// Kind=DeleteOptions` against `meta/internalversion/scheme`. Because
+/// `DeleteOptions` is registered as an unversioned type in that scheme, any
+/// valid `apiVersion` with a non-empty version (e.g. `""`, `"v1"`,
+/// `"meta.k8s.io/v1"`, `"apps/v1"`) is accepted when `kind` is `""` or
+/// `"DeleteOptions"`. Any other `kind` is rejected with `400 BadRequest`:
+/// registered meta kinds yield `"decoded object cannot be converted to
+/// DeleteOptions"`, and all other kinds (e.g. `"Pod"`, `"ConfigMap"`) yield
+/// `no kind "<K>" is registered for version "<V>" in scheme ...`.
+fn validate_delete_options_type_meta(o: &DeleteOptions, raw_body: &[u8]) -> ApiResult<()> {
+    let api_version = o.type_meta.api_version.as_str();
+    let display_gv = if api_version.is_empty() {
+        "v1"
+    } else {
+        match api_version.split_once('/') {
+            Some((_, v)) if v.contains('/') => {
+                return Err(ApiError::bad_request(format!(
+                    "unexpected GroupVersion string: {api_version}"
+                )));
+            }
+            Some((_, "")) => {
+                return Err(ApiError::bad_request(format!(
+                    "Object 'Version' is missing in '{}'",
+                    String::from_utf8_lossy(raw_body)
+                )));
+            }
+            None | Some(_) => api_version,
+        }
+    };
+    let kind = o.type_meta.kind.as_str();
+    if kind.is_empty() || kind == "DeleteOptions" {
+        return Ok(());
+    }
+    let is_other_meta_kind = matches!(kind, "CreateOptions" | "UpdateOptions")
+        || (matches!(display_gv, "meta.k8s.io/v1" | "meta.k8s.io/v1beta1")
+            && matches!(
+                kind,
+                "ListOptions"
+                    | "GetOptions"
+                    | "PatchOptions"
+                    | "Table"
+                    | "TableOptions"
+                    | "PartialObjectMetadata"
+                    | "PartialObjectMetadataList"
+                    | "Status"
+                    | "WatchEvent"
+                    | "APIVersions"
+                    | "APIGroupList"
+                    | "APIGroup"
+                    | "APIResourceList"
+                    | "List"
+            ));
+    if is_other_meta_kind {
+        return Err(ApiError::bad_request(
+            "decoded object cannot be converted to DeleteOptions",
+        ));
+    }
+    Err(ApiError::bad_request(format!(
+        "no kind {kind:?} is registered for version {display_gv:?} in scheme \"pkg/apis/meta/internalversion/scheme/register.go:27\""
+    )))
+}
+
+fn decode_delete_options_body(
+    req: &RestRequest<'_>,
+    _q: &QueryOptions<'_>,
+) -> ApiResult<DeleteOptions> {
+    if req.body.is_empty() {
+        return Err(ApiError::bad_request("the request body must not be empty"));
+    }
+    let format =
+        rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
+    let mut warnings = Vec::new();
+    // Upstream `endpoints/handlers/delete.go:108,273` negotiates a non-strict
+    // input serializer (`strict=false`) and `SimpleMetaFactory.Interpret`
+    // (`serializer/json/meta.go:48`), both using Go's case-insensitive JSON
+    // field matching.
+    let opts = DecodeOptions {
+        validation: FieldValidation::Ignore,
+        case_insensitive_fields: true,
+        ..DecodeOptions::default()
+    };
+    let o = rk_wire::decode::<DeleteOptions>(req.body, format, &opts, &mut warnings)
+        .map_err(|e| ApiError::wire(&e))?;
+    validate_delete_options_type_meta(&o, req.body)?;
+    Ok(o)
+}
+
+/// Decodes and validates `DeleteOptions` matching upstream
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:95-126,272-301`,
+/// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/conversion.go:320-346`, and
+/// `zz_generated.conversion.go:342`:
+/// when a request body is present, it is decoded exclusively (and its
+/// `kind`/`apiVersion` validated) while all `DeleteOptions` query parameters
+/// are ignored; only when the body is empty are query parameters converted
+/// into `DeleteOptions`.
 pub(crate) fn delete_options(
     req: &RestRequest<'_>,
     q: &QueryOptions<'_>,
 ) -> ApiResult<DeleteOptions> {
-    let mut o = if req.body.is_empty() {
-        DeleteOptions::default()
+    let o = if req.body.is_empty() {
+        let mut o = DeleteOptions::default();
+        if let Some(g) = q.grace_period_seconds() {
+            o.grace_period_seconds = Some(g);
+        }
+        match q.propagation_policy {
+            PropagationPolicy::Orphan => o.propagation_policy = Some("Orphan".to_owned()),
+            PropagationPolicy::Background => o.propagation_policy = Some("Background".to_owned()),
+            PropagationPolicy::Foreground => o.propagation_policy = Some("Foreground".to_owned()),
+            PropagationPolicy::Unset => {}
+        }
+        if let Some(od) = q.orphan_dependents() {
+            o.orphan_dependents = Some(od);
+        }
+        if q.dry_run() {
+            o.dry_run = vec!["All".to_owned()];
+        }
+        if !q.uid.is_empty() || !q.resource_version.is_empty() {
+            o.preconditions = Some(Box::new(Preconditions {
+                uid: (!q.uid.is_empty()).then(|| q.uid.to_owned()),
+                resource_version: (!q.resource_version.is_empty())
+                    .then(|| q.resource_version.to_owned()),
+            }));
+        }
+        if let Some(ig) = q.ignore_store_read_error_with_cluster_breaking_potential() {
+            o.ignore_store_read_error_with_cluster_breaking_potential = Some(ig);
+        }
+        o
     } else {
-        decode_body::<DeleteOptions>(req, q)?.0
+        decode_delete_options_body(req, q)?
     };
-    if let Some(g) = q.grace_period_seconds() {
-        o.grace_period_seconds = Some(g);
-    }
-    match q.propagation_policy {
-        PropagationPolicy::Orphan => o.propagation_policy = Some("Orphan".to_owned()),
-        PropagationPolicy::Background => o.propagation_policy = Some("Background".to_owned()),
-        PropagationPolicy::Foreground => o.propagation_policy = Some("Foreground".to_owned()),
-        PropagationPolicy::Unset => {}
-    }
-    if let Some(od) = q.orphan_dependents() {
-        o.orphan_dependents = Some(od);
-    }
-    if q.dry_run() && o.dry_run.is_empty() {
-        o.dry_run = vec!["All".to_owned()];
-    }
-    let mut errs = ErrorList::new();
-    if o.orphan_dependents.is_some() && o.propagation_policy.is_some() {
-        errs.push(FieldError::invalid(
-            &FieldPath::new("propagationPolicy"),
-            o.propagation_policy.as_deref().unwrap_or_default(),
-            "orphanDependents and deletionPropagation cannot be both set",
-        ));
-    }
-    if let Some(p) = o.propagation_policy.as_deref() {
-        if !matches!(p, "Orphan" | "Background" | "Foreground") {
-            errs.push(FieldError::not_supported(
-                &FieldPath::new("propagationPolicy"),
-                p,
-                &["Foreground", "Background", "Orphan", "nil"],
-            ));
-        }
-    }
-    for d in &o.dry_run {
-        if d != "All" {
-            errs.push(FieldError::not_supported(
-                &FieldPath::new("dryRun"),
-                d,
-                &["All"],
-            ));
-        }
-    }
-    if !errs.is_empty() {
-        return Err(ApiError::invalid("meta.k8s.io", "DeleteOptions", "", &errs));
-    }
+    validate_delete_options(&o)?;
     Ok(o)
 }
 
 /// Returns whether a request asked for server dry-run (`dryRun=All` in the
-/// query string, or `DeleteOptions.dryRun` containing `"All"` in a `DELETE`
-/// body). Used only when [`crate::server::ApiServer::with_request_observer`]
-/// is installed.
+/// query string, or — when a `DELETE` body is present — `DeleteOptions.dryRun`
+/// containing `"All"` in that body alone). Used only when
+/// [`crate::server::ApiServer::with_request_observer`] is installed.
 pub(crate) fn observed_dry_run(
     method: Method,
     target: &str,
@@ -767,7 +852,8 @@ pub(crate) fn observed_dry_run(
     body: &[u8],
 ) -> bool {
     let mut scratch = UrlScratch::new();
-    let Ok(info) = rk_wire::parse_request(method, target, &mut scratch) else {
+    let Ok(info) = rk_wire::parse_request_with_body(method, target, !body.is_empty(), &mut scratch)
+    else {
         return false;
     };
     if method == Method::Delete && !body.is_empty() {
@@ -775,16 +861,17 @@ pub(crate) fn observed_dry_run(
             return false;
         };
         let mut warnings = Vec::new();
-        let Ok(mut opts) = rk_wire::decode::<DeleteOptions>(
-            body,
-            format,
-            &DecodeOptions::default(),
-            &mut warnings,
-        ) else {
+        let decode_opts = DecodeOptions {
+            validation: FieldValidation::Ignore,
+            case_insensitive_fields: true,
+            ..DecodeOptions::default()
+        };
+        let Ok(opts) = rk_wire::decode::<DeleteOptions>(body, format, &decode_opts, &mut warnings)
+        else {
             return false;
         };
-        if info.query.dry_run() && opts.dry_run.is_empty() {
-            opts.dry_run.push("All".to_owned());
+        if validate_delete_options_type_meta(&opts, body).is_err() {
+            return false;
         }
         return !opts.dry_run.is_empty() && opts.dry_run.iter().all(|d| d == "All");
     }
@@ -1069,7 +1156,8 @@ fn route_ok(def: &ResourceDef, info: &RequestInfo<'_>, has_token_issuer: bool) -
         "token" => def.id == ResourceId::ServiceAccounts && has_token_issuer,
         _ => false,
     };
-    let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection);
+    let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection)
+        || (info.verb == Verb::Patch && info.name.is_empty());
     let scope_ok = if def.namespaced {
         collection || !info.namespace.is_empty()
     } else {
@@ -1096,6 +1184,47 @@ fn nested_namespaces_path(path: &str) -> bool {
         .is_some_and(|(_, after_ns)| {
             after_ns == "namespaces" || after_ns.starts_with("namespaces/")
         })
+}
+
+/// Route-level 405s matching upstream `endpoints/installer.go` +
+/// `server/handler.go:176-184` (`serviceErrorHandler`):
+/// - unsupported `(verb, subresource)` pairs (e.g. `DELETE .../status`)
+/// - POST on a named main resource (`installer.go:539`)
+/// - PUT / PATCH on a collection URL (`installer.go:538-539,582-583`)
+/// - DELETECOLLECTION on a namespaced resource without a namespace, or
+///   on a resource with no `CollectionDeleter` (`namespaces`,
+///   `pkg/registry/core/namespace/storage/storage.go:44-308`)
+fn is_method_not_allowed(def: &ResourceDef, verb: Verb, info: &RequestInfo<'_>) -> bool {
+    let verb_sub_ok = matches!(
+        (verb, info.subresource),
+        (
+            Verb::Get | Verb::Patch,
+            "" | "status" | "approval" | "scale" | "ephemeralcontainers" | "resize"
+        ) | (
+            Verb::List | Verb::Watch | Verb::Delete | Verb::DeleteCollection,
+            ""
+        ) | (Verb::Create, "" | "binding" | "eviction")
+            | (
+                Verb::Update,
+                "" | "status"
+                    | "finalize"
+                    | "approval"
+                    | "scale"
+                    | "ephemeralcontainers"
+                    | "resize"
+            )
+    ) || (verb == Verb::Create
+        && info.subresource == "token"
+        && def.id == ResourceId::ServiceAccounts);
+    !verb_sub_ok
+        || match verb {
+            Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
+            Verb::Patch | Verb::Update => info.name.is_empty(),
+            Verb::DeleteCollection => {
+                !def.allows_delete_collection() || (def.namespaced && info.namespace.is_empty())
+            }
+            _ => false,
+        }
 }
 
 /// Percent-decodes a short query component (`%XX`, `+` → space) into
@@ -1191,6 +1320,36 @@ pub(crate) fn query_routes_watch(raw: &str) -> bool {
 }
 
 /// `info` re-routed as a `watch` when it is a named main-resource `GET`
+/// whose query asks for `watch=true` (decoded as `ListOptions`). Any query
+/// decoding error is deferred in the second slot so authorization and
+/// route/method checks run first.
+pub(crate) fn named_watch_info_lenient<'a>(
+    info: &RequestInfo<'a>,
+    target: &'a str,
+    buf: &'a mut Vec<u8>,
+) -> Option<(RequestInfo<'a>, Option<WireError>)> {
+    if info.verb != Verb::Get || !info.subresource.is_empty() || info.name.is_empty() {
+        return None;
+    }
+    let (_, raw) = target.split_once('?')?;
+    if !query_wants_watch(raw) {
+        return None;
+    }
+    let mut w = info.clone();
+    w.verb = Verb::Watch;
+    match rk_wire::url::parse_query_for(raw, buf, Verb::Watch) {
+        Ok(query) => {
+            if !query.watch() {
+                return None;
+            }
+            w.query = query;
+            Some((w, None))
+        }
+        Err(e) => Some((w, Some(e))),
+    }
+}
+
+/// `info` re-routed as a `watch` when it is a named main-resource `GET`
 /// whose query asks for `watch=true` (decoded as `ListOptions`). Once the
 /// watch intent is present, an invalid watch option is the request's error
 /// (`400`) — it never falls back to a plain GET.
@@ -1199,24 +1358,11 @@ pub(crate) fn named_watch_info<'a>(
     target: &'a str,
     buf: &'a mut Vec<u8>,
 ) -> ApiResult<Option<RequestInfo<'a>>> {
-    if info.verb != Verb::Get || !info.subresource.is_empty() || info.name.is_empty() {
-        return Ok(None);
+    match named_watch_info_lenient(info, target, buf) {
+        None => Ok(None),
+        Some((_, Some(e))) => Err(ApiError::wire(&e)),
+        Some((w, None)) => Ok(Some(w)),
     }
-    let Some((_, raw)) = target.split_once('?') else {
-        return Ok(None);
-    };
-    if !query_wants_watch(raw) {
-        return Ok(None);
-    }
-    let query =
-        rk_wire::url::parse_query_for(raw, buf, Verb::Watch).map_err(|e| ApiError::wire(&e))?;
-    if !query.watch() {
-        return Ok(None);
-    }
-    let mut w = info.clone();
-    w.verb = Verb::Watch;
-    w.query = query;
-    Ok(Some(w))
 }
 
 /// Classifies an HTTP request into a canonical [`rk_apf::RequestInfo`] using
@@ -1511,15 +1657,20 @@ where
     /// Serves one request.
     pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
         let mut scratch = UrlScratch::new();
-        let res = match rk_wire::parse_request(req.method, req.target, &mut scratch) {
-            Ok(info) => {
+        let res = match rk_wire::parse_request_with_body_lenient(
+            req.method,
+            req.target,
+            !req.body.is_empty(),
+            &mut scratch,
+        ) {
+            Ok((info, query_err)) => {
                 if let Some(st) = &self.crds {
                     // Two atomic loads on the hot path; the (boxed) reload
                     // only runs until the first load succeeded or after a
-                    // failed reconcile — and a `dryRun` request only loads
-                    // (it never runs the writing controllers).
+                    // failed reconcile — and a `dryRun` or failing request
+                    // only loads (it never runs the writing controllers).
                     if st.needs_reconcile() {
-                        let dry_run = request_dry_run(&info, req);
+                        let dry_run = query_err.is_some() || request_dry_run(&info, req);
                         Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
                     }
                 }
@@ -1528,8 +1679,10 @@ where
                 // also gets a warning sink.
                 let writes = !matches!(req.method, Method::Get | Method::Head);
                 if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
-                    let (r, warnings) =
-                        Box::pin(crate::webhook::collect_warnings(self.dispatch(&info, req))).await;
+                    let (r, warnings) = Box::pin(crate::webhook::collect_warnings(
+                        self.dispatch(&info, query_err, req),
+                    ))
+                    .await;
                     match r {
                         Ok(reply) => with_warnings(Ok(reply), warnings),
                         Err(e) => {
@@ -1539,7 +1692,7 @@ where
                         }
                     }
                 } else {
-                    self.dispatch(&info, req).await
+                    self.dispatch(&info, query_err, req).await
                 }
             }
             Err(e) => Err(ApiError::wire(&e)),
@@ -1588,6 +1741,7 @@ where
     async fn dispatch(
         &self,
         info: &RequestInfo<'_>,
+        query_err: Option<WireError>,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
         self.ensure_rbac_fresh().await?;
@@ -1607,7 +1761,7 @@ where
                 if openapi && self.aggregation_needs_load() {
                     Box::pin(self.aggregation_load()).await?;
                 }
-                Box::pin(self.non_resource(info, req)).await
+                Box::pin(self.non_resource(info, query_err, req)).await
             }
             RequestKind::Discovery => {
                 if self.crds.is_some() {
@@ -1619,7 +1773,7 @@ where
                 if self.aggregation_needs_load() {
                     Box::pin(self.aggregation_load()).await?;
                 }
-                self.discovery(info, req)
+                self.discovery(info, query_err, req)
             }
             RequestKind::Resource => {
                 if self.aggregation.is_some() && !info.api_group.is_empty() {
@@ -1637,7 +1791,7 @@ where
                         }
                     }
                 }
-                self.resource(info, req).await
+                self.resource(info, query_err, req).await
             }
         }
     }
@@ -1662,6 +1816,7 @@ where
     async fn non_resource(
         &self,
         info: &RequestInfo<'_>,
+        query_err: Option<WireError>,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
         self.authorize_path(info, req)?;
@@ -1670,11 +1825,17 @@ where
                 if let Some(r) = read_only(info, req) {
                     return Ok(r);
                 }
+                if let Some(e) = query_err {
+                    return Err(ApiError::wire(&e));
+                }
                 return Ok(text(200, discovery::version_json(), "application/json"));
             }
             NonResourcePath::OpenApiV2 | NonResourcePath::OpenApiV3 => {
                 if let Some(r) = read_only(info, req) {
                     return Ok(r);
+                }
+                if let Some(e) = query_err {
+                    return Err(ApiError::wire(&e));
                 }
                 let oidc_served = self
                     .token_issuer
@@ -1713,6 +1874,9 @@ where
             NonResourcePath::Readyz => (Health::Readyz, "/readyz"),
             _ => return Err(ApiError::route_not_found()),
         };
+        if let Some(e) = query_err {
+            return Err(ApiError::wire(&e));
+        }
         let sub = info.path.strip_prefix(root).unwrap_or("").trim_matches('/');
         let query = req.target.split_once('?').map_or("", |(_, q)| q);
         let readiness = self.readiness();
@@ -1763,10 +1927,18 @@ where
 
     /// Legacy and (for `/api`, `/apis`) KEP-3352 aggregated discovery over
     /// the current catalog snapshot; every response varies on `Accept`.
-    fn discovery(&self, info: &RequestInfo<'_>, req: &RestRequest<'_>) -> ApiResult<RestReply> {
+    fn discovery(
+        &self,
+        info: &RequestInfo<'_>,
+        query_err: Option<WireError>,
+        req: &RestRequest<'_>,
+    ) -> ApiResult<RestReply> {
         self.authorize_path(info, req)?;
         if let Some(r) = read_only(info, req) {
             return Ok(r);
+        }
+        if let Some(e) = query_err {
+            return Err(ApiError::wire(&e));
         }
         let snap = self.catalog.snapshot();
         let root = match (info.api_prefix, info.api_group, info.api_version) {
@@ -1809,16 +1981,43 @@ where
         Ok(reply)
     }
 
+    /// Authorizes a routed resource request (`server/config.go:1040`).
+    fn authorize_resource(
+        &self,
+        def: &ResourceDef,
+        info: &RequestInfo<'_>,
+        verb: Verb,
+        req: &RestRequest<'_>,
+    ) -> ApiResult<()> {
+        check(
+            &*self.authz,
+            &AuthzAttributes {
+                identity: req.identity,
+                verb: verb.as_str(),
+                resource_request: true,
+                api_group: def.group,
+                resource: def.resource,
+                subresource: info.subresource,
+                namespace: if def.namespaced { info.namespace } else { "" },
+                name: &info.name,
+                path: info.path,
+            },
+        )
+    }
+
     async fn resource(
         &self,
         info: &RequestInfo<'_>,
+        query_err: Option<WireError>,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
         if matches!(
             info.api_group,
             "authentication.k8s.io" | "authorization.k8s.io"
         ) {
-            if let Some(reply) = Box::pin(self.try_auth_review(info, req)).await? {
+            if let Some(reply) =
+                Box::pin(self.try_auth_review(info, query_err.as_ref(), req)).await?
+            {
                 return Ok(reply);
             }
         }
@@ -1843,13 +2042,13 @@ where
             {
                 // Cold: opt-in built-in `metrics.k8s.io/v1beta1` `nodes` /
                 // `pods` (other resources of the group-version are CRDs).
-                return Box::pin(self.metrics_resource(info, req)).await;
+                return Box::pin(self.metrics_resource(info, query_err, req)).await;
             }
             if self.crds.is_some() {
                 // Cold: only requests no built-in serves reach the CRD path.
-                return Box::pin(self.cr_route(info, req)).await;
+                return Box::pin(self.cr_route(info, query_err, req)).await;
             }
-            if let Some(reply) = self.try_empty_crd_list(info, req)? {
+            if let Some(reply) = self.try_empty_crd_list(info, query_err.as_ref(), req)? {
                 return Ok(reply);
             }
             return Err(ApiError::route_not_found());
@@ -1860,36 +2059,30 @@ where
         // A named `GET ?watch=true` is a watch on that name. The router
         // decoded its query as `GetOptions` (no `watch`), so re-decode it as
         // `ListOptions` (boxed: rare, and it keeps this inline-awaited
-        // future small without boxing every request).
+        // future small without boxing every request). Any option error is
+        // deferred until after authorization and method checks.
         let mut qbuf = Vec::new();
-        let watch_info = named_watch_info(info, req.target, &mut qbuf)?.map(Box::new);
+        let (watch_info, query_err) = match named_watch_info_lenient(info, req.target, &mut qbuf) {
+            Some((w, werr)) => (Some(Box::new(w)), werr),
+            None => (None, query_err),
+        };
         let info = watch_info.as_deref().unwrap_or(info);
         let verb = info.verb;
-        let method_not_allowed = match verb {
-            Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
-            Verb::DeleteCollection => def.namespaced && info.namespace.is_empty(),
-            _ => false,
-        };
-        if method_not_allowed {
-            return Err(ApiError::method_not_supported(
-                crate::error::gr(def.group, def.resource),
-                verb.as_str(),
-            ));
+        // Authorization runs before route-level 405 and before query option
+        // decoding, matching upstream `server/config.go:1040` (`WithAuthorization`)
+        // and `endpoints/installer.go:529`.
+        self.authorize_resource(def, info, verb, req)?;
+        if is_method_not_allowed(def, verb, info) {
+            return Err(ApiError::method_not_allowed());
         }
-        check(
-            &*self.authz,
-            &AuthzAttributes {
-                identity: req.identity,
-                verb: verb.as_str(),
-                resource_request: true,
-                api_group: def.group,
-                resource: def.resource,
-                subresource: info.subresource,
-                namespace: if def.namespaced { info.namespace } else { "" },
-                name: &info.name,
-                path: info.path,
-            },
-        )?;
+        // Upstream `endpoints/handlers/patch.go:86`: reject unsupported PATCH
+        // media types (`415`) before decoding query parameters (`PatchOptions`).
+        if verb == Verb::Patch {
+            let _ = patch_kind(req.content_type)?;
+        }
+        if let Some(e) = query_err {
+            return Err(ApiError::wire(&e));
+        }
         // Reject unsatisfiable `Accept-Encoding` (neither `identity` nor
         // `gzip` acceptable) before running any resource handler so mutating
         // requests (POST/PUT/PATCH/DELETE/DELETE-collection) never commit
@@ -1975,9 +2168,11 @@ where
     async fn cr_route(
         &self,
         info: &RequestInfo<'_>,
+        query_err: Option<WireError>,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
-        self.crd_ready(request_dry_run(info, req)).await?;
+        self.crd_ready(query_err.is_some() || request_dry_run(info, req))
+            .await?;
         let cr = self.crds.as_ref().and_then(|st| {
             st.registry
                 .load()
@@ -1986,7 +2181,7 @@ where
         let Some((crd, ver)) = cr else {
             return Err(ApiError::route_not_found());
         };
-        self.cr_resource(info, req, crate::crd::rest::CrRef { crd, ver })
+        self.cr_resource(info, query_err, req, crate::crd::rest::CrRef { crd, ver })
             .await
     }
 
@@ -2030,7 +2225,7 @@ where
             (Verb::DeleteCollection, "") => {
                 Box::pin(self.delete_collection_reply::<K>(c, ns)).await
             }
-            (verb, _) => Err(ApiError::method_not_supported(qr::<K>(), verb.as_str())),
+            (_, _) => Err(ApiError::method_not_allowed()),
         }
     }
 
@@ -2284,14 +2479,6 @@ where
     async fn list_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
         Self::validate_table_opts(c, n)?;
-        if c.q().send_initial_events().is_some() {
-            let mut errs = ErrorList::new();
-            errs.push(FieldError::forbidden(
-                &FieldPath::new("sendInitialEvents"),
-                "sendInitialEvents is forbidden for list",
-            ));
-            return Err(list_options_invalid(&errs));
-        }
         let (meta, items) = self.list::<K>(ns, &list_params(c.q())).await?;
         self.items_reply(c, n, meta, items)
     }
@@ -2624,11 +2811,14 @@ where
     ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
         Self::validate_table_opts(c, n)?;
+        // Upstream `endpoints/handlers/delete.go:242-247` validates
+        // `ListOptions` (including `sendInitialEvents`) before decoding
+        // `DeleteOptions` and before listing.
+        let list = list_params(c.q());
+        validate_list_params(&list)?;
         let opts = delete_options(c.req, c.q())?;
         let w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
-        let (meta, mut items) = self
-            .delete_collection::<K>(ns, &list_params(c.q()), &opts, &w)
-            .await?;
+        let (meta, mut items) = self.delete_collection::<K>(ns, &list, &opts, &w).await?;
         items.iter_mut().for_each(clear_type_meta);
         self.items_reply(c, n, meta, items)
     }
