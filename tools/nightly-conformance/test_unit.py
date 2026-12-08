@@ -125,6 +125,11 @@ class ShellEntryPointsTest(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn(b"bad value for RK_POD_CIDR", r.stdout)
             self.assertEqual(os.listdir(d), [])  # validation happens before any state is written
+            r = run(["bash", str(HERE / "nightly-2n.sh"), "--server-node", "a", "--agent-node", "b", "--bin-dir", d],
+                    {**base, "RK_2N_IFACE": "eth0;rm"})
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(b"bad RK_2N_IFACE", r.stdout)
+            self.assertEqual(os.listdir(d), [])
 
     def test_gboat_build_usage(self) -> None:
         r = run(["bash", str(HERE / "gboat-build.sh"), "--help"])

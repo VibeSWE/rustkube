@@ -60,6 +60,8 @@
 # exactly like a preguard trip (its output is the reason), any other exit is only logged.
 # Every K3s "slow fdatasync" above 1 s from arm through teardown is logged with its timestamp in
 # <out>/k3s-fdatasync.log (count in META K3S_FDATASYNC_OVER_1S).
+# RK_2N_IFACE: node interface carrying the node IPs and pod routes on both nodes (two-node-cluster --iface;
+# default there: eth0; e.g. host0 on systemd-nspawn nodes).
 # Triage (opt-in): RK_2N_E2E_EXTRA_ARGS: extra e2e.test flags (whitespace-split, e.g.
 # --delete-namespace-on-failure=false); RK_2N_DEBUG_CAPTURE=1: before teardown, save each node's RustKube
 # unit journals, nft ruleset, iptables-save, conntrack and routes, plus the server's Services /
@@ -80,6 +82,8 @@ FULL_FOCUS='\[Conformance\]'; FOCUS=$FULL_FOCUS
 ON_TRIP=""; PG_PID=""; PG_BASE=""; FS_PID=""; MAIN_DONE=0
 CAP_CMD=""; UNCAP_CMD=""; START_CMD=""; CLEANUP_RID=""; CAPPED=0; TD_RC=0
 EXTRA_GUARD=${RK_2N_EXTRA_GUARD_CMD:-}
+IFACE=${RK_2N_IFACE:-}
+[ -z "$IFACE" ] || [[ "$IFACE" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || { echo "bad RK_2N_IFACE '$IFACE'"; exit 2; }
 SN=""; AN=""; REV=""; PROCS=4; WAIT_MIN=0; RERUN=1; BIN_DIRS=()
 show_help() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 need() { [ "$2" -ge 2 ] || { echo "$1 needs a value"; exit 2; }; }
@@ -482,7 +486,7 @@ require_guard cluster-up
 RID=$(python3 -I -c 'import secrets, string; a = string.ascii_lowercase + string.digits; print("".join(secrets.choice(a) for _ in range(8)))')
 "$H/run.sh" up --server-host "$SN" --agent-host "$AN" --server-bin-dir "$P" --agent-bin-dir "$P" \
   --server-cni-bin-dir "$C/cni" --agent-cni-bin-dir "$C/cni" --kubectl "$C/upstream/bin/kubectl" --run-id "$RID" \
-  --cni-profile conformance ${RCONF:+--resolv-conf "$RCONF"} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
+  --cni-profile conformance ${RCONF:+--resolv-conf "$RCONF"} ${IFACE:+--iface "$IFACE"} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
 UP_PID=$!
 while kill -0 "$UP_PID" 2>/dev/null; do
   tripped && { say "guard trip during cluster up: killing it (no teardown I/O now)"; kill -KILL "$UP_PID" 2>/dev/null; wait "$UP_PID"; finish stopped 20; }
