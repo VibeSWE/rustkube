@@ -3,7 +3,9 @@
 # `record-conformance`, `--self-test`).
 #
 # Usage:
-#   tools/release-candidate/run.sh cut --rc-id rc1 [--commit t3/wave5-batch] [--builder colab|gboat]
+#   tools/release-candidate/workspace-test.sh <commit> <evidence-dir>   # non-root, on a big VM, first
+#   tools/release-candidate/run.sh cut --rc-id rc2 --commit <sha> --workspace-evidence <evidence-dir> \
+#       [--known-reds <test-id<TAB>F-id tsv>] [--builder colab|gboat]
 #   tools/release-candidate/run.sh verify --rc <manifest.json> --bin-dir <dir> [--binaries a,b]
 #   tools/release-candidate/run.sh record --rc <manifest.json> --gate <id> --verdict PASS|FAIL|INCOMPLETE --log-ref <ref>
 #   tools/release-candidate/run.sh record-conformance --rc <manifest.json> --run-dir <nightly/<date>-<sha8>>

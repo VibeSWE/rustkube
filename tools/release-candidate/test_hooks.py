@@ -49,6 +49,8 @@ def _make_rc_fixture(root: Path, *, tamper: bool = False) -> tuple[Path, Path]:
         "cargo_profile": {"lto": "fat", "codegen_units": 1},
         "binaries": binaries_meta,
         "results_file": "results.jsonl",
+        "workspace_tests": {"commit": "a" * 40, "runner_euid": 1001, "junit_sha256": "b" * 64,
+                            "tests": 1, "failed": 0, "allowed_reds": [], "finished_utc": "2026-12-08T04:00:00Z"},
     }
     rc_dir = root / "rc1"
     rc_dir.mkdir(parents=True, exist_ok=True)
