@@ -651,6 +651,7 @@ def server_argv(p: Plan) -> list[str]:
         "--single-node",
         "--no-local-csi",
         "--spawn-runtime",
+        "--no-coredns",  # nightly-2n applies its own coredns-2n.json
         "--enable-agent-join",
         "--bootstrap-token-file",
         paths["token_file"],

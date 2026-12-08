@@ -2888,6 +2888,7 @@ def server_argv(bin_dir: pathlib.Path, run: dict[str, Any], extra: Sequence[str]
     e.g. `--wal-fdatasync=false` restores the production WAL start-up probe."""
     return [
         str(bin_dir / "rustkube"), "server", "--single-node", "--spawn-runtime",
+        "--no-coredns",  # deploys its own CoreDNS below
         "--data-dir", str(run["data_dir"]),
         "--bind-addr", f"0.0.0.0:{run['api_port']}",
         "--advertise-host", "127.0.0.1",

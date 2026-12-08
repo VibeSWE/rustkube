@@ -215,7 +215,7 @@ wire_object!(
     true
 );
 
-async fn create_if_absent<C: RkClient, T: ResourceObject>(
+pub(crate) async fn create_if_absent<C: RkClient, T: ResourceObject>(
     client: &C,
     ctx: &RequestContext,
     obj: &T,
@@ -231,7 +231,9 @@ async fn create_if_absent<C: RkClient, T: ResourceObject>(
     }
 }
 
-async fn drain_wave(mut set: JoinSet<Result<(), ServerError>>) -> Result<(), ServerError> {
+pub(crate) async fn drain_wave(
+    mut set: JoinSet<Result<(), ServerError>>,
+) -> Result<(), ServerError> {
     while let Some(res) = set.join_next().await {
         match res {
             Ok(Ok(())) => {}
@@ -2630,6 +2632,12 @@ where
         }
     }
     drain_wave(wave3).await?;
+
+    // Wave 3a: the built-in CoreDNS add-on, created when absent on every
+    // start (`crate::coredns`; `--no-coredns` opts out).
+    if crate::coredns::enabled(config) {
+        crate::coredns::ensure(client, &ctx, config).await?;
+    }
 
     if needs_dra_pdb_migration && has_persisted_cluster_roles(store).await? {
         migrate_dra_pdb_controller_rbac(client, &ctx).await?;

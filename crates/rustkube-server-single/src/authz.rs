@@ -2174,7 +2174,8 @@ impl Drop for BootstrapActiveGuard<'_> {
 /// `Loopback`; the HTTPS listeners and every other in-process component use
 /// [`AuthorizerSet::external`], which never contains it. Even there it is
 /// active ONLY while a [`BootstrapActiveGuard`] is alive. Never grants
-/// `system:masters` or access to Pods, Secrets, ConfigMaps, or Nodes.
+/// `system:masters` or access to Pods, Secrets, or Nodes; ConfigMaps,
+/// Services and Deployments only by name for the CoreDNS add-on.
 struct BootstrapPhaseAuthorizer {
     gate: BootstrapPhaseGate,
 }
@@ -2190,6 +2191,21 @@ impl BootstrapPhaseAuthorizer {
         let Target::Resource(res) = attrs.request.target else {
             return false;
         };
+        // The built-in CoreDNS add-on (`crate::coredns`): create-if-absent
+        // of its named `kube-system` objects only.
+        let verb = attrs.request.verb;
+        if attrs.request.namespace == "kube-system"
+            && res.subresource.is_empty()
+            && matches!(
+                (res.group, res.resource),
+                ("", "configmaps" | "services" | "serviceaccounts") | ("apps", "deployments")
+            )
+            && ((verb == "create" && res.name.is_empty())
+                || (matches!(verb, "create" | "get")
+                    && crate::coredns::is_addon_object(res.resource, res.name)))
+        {
+            return true;
+        }
         match (res.group, res.resource, res.subresource, attrs.request.verb) {
             ("", "services" | "endpoints", "", "create")
             | ("discovery.k8s.io", "endpointslices", "", "create") => {
@@ -3743,6 +3759,20 @@ mod tests {
             )),
             RbacDecision::Allow
         );
+        for (verb, group, resource, name) in [
+            ("create", "", "configmaps", ""),
+            ("get", "", "configmaps", "coredns"),
+            ("create", "apps", "deployments", ""),
+            ("get", "apps", "deployments", "coredns"),
+            ("create", "", "services", ""),
+            ("get", "", "services", "kube-dns"),
+        ] {
+            assert_eq!(
+                authz.decide(&mk(verb, group, resource, "kube-system", name)),
+                RbacDecision::Allow,
+                "{verb} {resource}/{name}"
+            );
+        }
         // Unrelated names, namespaces, or empty names on get/update/delete are denied.
         for denied in [
             mk("get", "", "endpoints", "default", ""),
@@ -3765,6 +3795,14 @@ mod tests {
             ),
             mk("get", "scheduling.k8s.io", "priorityclasses", "", ""),
             mk("get", "scheduling.k8s.io", "priorityclasses", "", "custom"),
+            // CoreDNS add-on: kube-system and its names only, never update.
+            mk("create", "", "configmaps", "default", ""),
+            mk("get", "", "configmaps", "kube-system", "other"),
+            mk("get", "", "configmaps", "kube-system", ""),
+            mk("update", "", "configmaps", "kube-system", "coredns"),
+            mk("update", "apps", "deployments", "kube-system", "coredns"),
+            mk("create", "", "secrets", "kube-system", ""),
+            mk("create", "", "pods", "kube-system", ""),
         ] {
             assert_eq!(
                 authz.decide(&denied),

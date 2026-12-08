@@ -133,6 +133,8 @@ Options:
   --resolv-conf <PATH>         Host resolv.conf for dnsPolicy=Default (default: /etc/resolv.conf)
   --no-controllers             Disable in-process rk-controller-manager core controllers
   --no-proxy                   Disable in-process rk-proxy nftables service proxy
+  --no-coredns                 Do not create the built-in CoreDNS add-on (kube-system/coredns
+                               + Service kube-dns at --cluster-dns), e.g. to deploy your own DNS
   --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
                                socket-LB fast path over nftables; falls back to nftables
                                when BPF is unavailable)
@@ -167,8 +169,12 @@ Options:
                                <PATH>/rk-managed-<pid>-<nonce> for its pods; with an external
                                --runtime-socket runtime, that runtime's --cgroup-parent (read
                                by the built-in metrics.k8s.io for container usage)
-  --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d)
-  --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin)
+  --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d; when it has no
+                               config and ptp, host-local and portmap are installed, the server
+                               writes and uses <data-dir>/cni/net.d/10-rustkube.conflist)
+  --no-default-cni             Never write that default CNI config
+  --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin, then the
+                               distro dirs /usr/libexec/cni and /usr/lib/cni for the default config)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
   --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
                                memory.available<100Mi,nodefs.available<10%,
@@ -864,7 +870,10 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         "--cri-staging-root" => state.cri_staging_root = Some(PathBuf::from(value)),
         "--runtime-bin-dir" => managed(state).bin_dir = Some(PathBuf::from(value)),
         "--rt-cgroup-parent" => state.rt_cgroup_parent = Some(PathBuf::from(value)),
-        "--cni-conf-dir" => state.cfg.cni.conf_dir = PathBuf::from(value),
+        "--cni-conf-dir" => {
+            state.cfg.cni.conf_dir = PathBuf::from(value);
+            state.cfg.cni.default_config = false;
+        }
         "--cni-bin-dir" => state.cni_bin_dirs.push(PathBuf::from(value)),
         "--insecure-registry" => state.cfg.insecure_registries.push(value),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
@@ -1119,6 +1128,7 @@ where
     // Flags given explicitly, so quick-start defaults never override them.
     let mut seen: Vec<&str> = Vec::new();
     let mut no_metrics = false;
+    let mut default_cni = true;
     let mut reseal = false;
     let mut i = 1usize;
 
@@ -1158,6 +1168,8 @@ where
             }
             "--no-controllers" => state.cfg.enable_controllers = !switch()?,
             "--no-proxy" => state.cfg.enable_proxy = !switch()?,
+            "--no-coredns" => state.cfg.coredns = !switch()?,
+            "--no-default-cni" => default_cni = !switch()?,
             "--enable-metrics-api" => state.cfg.enable_metrics_api = switch()?,
             "--no-metrics-api" => state.cfg.enable_metrics_api = !switch()?,
             "--no-aggregation" => state.cfg.enable_aggregation = !switch()?,
@@ -1208,6 +1220,8 @@ where
     }
 
     apply_quickstart_defaults(&mut state, &seen, &mut spawn_runtime, reseal);
+    // An explicit `--cni-conf-dir` already cleared it.
+    state.cfg.cni.default_config &= default_cni;
     let cmd = finalize_server_state(state, no_metrics, spawn_runtime)?;
     match cmd {
         Command::RunSingleNode(cfg) if reseal => {
@@ -2025,6 +2039,26 @@ mod tests {
             panic!("expected RunSingleNode");
         };
         assert!(cfg.managed_runtime.is_none());
+        assert!(cfg.cni.default_config && cfg.coredns);
+        let flags = |v: &[&str]| {
+            let mut a = vec!["server", "--single-node"];
+            a.extend_from_slice(v);
+            match parse_args(a) {
+                Ok(Command::RunSingleNode(c)) => (c.cni.default_config, c.coredns),
+                other => panic!("expected RunSingleNode, got {other:?}"),
+            }
+        };
+        assert_eq!(flags(&["--no-default-cni"]), (false, true));
+        assert_eq!(
+            flags(&["--no-default-cni", "--no-default-cni=false"]),
+            (true, true)
+        );
+        assert_eq!(
+            flags(&["--cni-conf-dir=/etc/x", "--no-default-cni=false"]),
+            (false, true)
+        );
+        assert_eq!(flags(&["--no-coredns"]), (true, false));
+        assert!(USAGE.contains("--no-default-cni") && USAGE.contains("--no-coredns"));
 
         // Managed-runtime knobs without --spawn-runtime, and with the fake runtime.
         assert!(

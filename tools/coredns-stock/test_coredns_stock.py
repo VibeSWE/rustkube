@@ -1608,6 +1608,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             "server",
             "--single-node",
             "--spawn-runtime",
+            "--no-coredns",  # this gate deploys and verifies its own CoreDNS
             "--data-dir",
             str(data_dir),
             "--bind-addr",

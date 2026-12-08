@@ -44,11 +44,13 @@ pub mod cli;
 pub mod config;
 pub mod config_file;
 pub mod controllers;
+mod coredns;
 #[cfg(feature = "cri")]
 pub mod cri;
 pub mod csi;
 pub mod csi_node_sync;
 pub mod csi_provisioner;
+pub mod default_cni;
 pub mod diagnose;
 pub mod entry;
 pub mod error;

@@ -223,6 +223,9 @@ pub struct CniSettings {
     pub conf_dir: PathBuf,
     /// Ordered plugin binary search path.
     pub bin_dirs: Vec<PathBuf>,
+    /// Write and use [`crate::default_cni`]'s config when `conf_dir` has none
+    /// (cleared by an explicit `--cni-conf-dir` or `--no-default-cni`).
+    pub default_config: bool,
 }
 
 impl Default for CniSettings {
@@ -230,6 +233,7 @@ impl Default for CniSettings {
         Self {
             conf_dir: PathBuf::from(DEFAULT_CNI_CONF_DIR),
             bin_dirs: vec![PathBuf::from(DEFAULT_CNI_BIN_DIR)],
+            default_config: true,
         }
     }
 }
@@ -502,6 +506,9 @@ pub struct ServerConfig {
     /// `ReplicaSet`, `EndpointSlice`, `Namespace`, `ServiceAccount`,
     /// `RootCaPublisher`, `GarbageCollector`) in-process.
     pub enable_controllers: bool,
+    /// Create the built-in CoreDNS add-on (`crate::coredns`) when absent
+    /// (`--no-coredns` clears it; needs the agent and the controllers).
+    pub coredns: bool,
     /// Transport the in-process HPA controller reads the metrics APIs
     /// through (`None`: authenticated mTLS HTTPS against the server's own
     /// API listener as `system:rk-controller-manager`, so aggregated
@@ -916,6 +923,7 @@ impl ServerConfig {
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             enable_controllers: true,
+            coredns: true,
             hpa_metrics: None,
             enable_proxy: true,
             enable_metrics_api: false,
