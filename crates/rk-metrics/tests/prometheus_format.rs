@@ -10,11 +10,12 @@ use std::time::Duration;
 use rk_metrics::{
     APISERVER_DURATION_BUCKETS, ApiRequestLabels, ApiVerb, BucketSpec, ContainerState,
     DEFAULT_SCHEDULER_PROFILE, ETCD_COMMIT_SLO_BUCKET_NANOS, ETCD_DURATION_BUCKETS, EtcdOp,
-    FlowControlRejectReason, Format, Histogram, HistogramSnapshot, HttpCode,
-    KUBELET_PLEG_RELIST_BUCKETS, KUBELET_POD_START_BUCKETS, LabeledTable, MetricType,
+    FixedScale, FlowControlRejectReason, Format, Histogram, Histogram64, HistogramSnapshot,
+    HttpCode, KUBELET_PLEG_RELIST_BUCKETS, KUBELET_POD_START_BUCKETS, LabeledTable, MetricType,
     MetricsEncoder, MetricsRegistry, OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE,
-    PROXY_DURATION_BUCKETS, PendingQueue, RequestKind, RequestScope, SCHEDULER_DURATION_BUCKETS,
-    ScheduleResult, Subsystem, is_valid_label_name, is_valid_metric_name, names,
+    PROMETHEUS_DEF_BUCKETS, PROXY_DURATION_BUCKETS, PendingQueue, RequestKind, RequestScope,
+    SCHEDULER_DURATION_BUCKETS, ScheduleResult, Subsystem, WORKQUEUE_DURATION_BUCKETS,
+    is_valid_label_name, is_valid_metric_name, names,
 };
 
 type LabelSet = Vec<(String, String)>;
@@ -1237,4 +1238,163 @@ fn integer_and_nanosecond_rendering_matches_std_formatting() {
             "integer/nanosecond rendering diverged from std ({format:?})"
         );
     }
+}
+
+/// Pre-hybrid `BucketSpec::bucket_index`, kept as the reference: a linear count of the
+/// bounds strictly below `value`.
+fn bucket_index_linear_reference(bounds: &[u64], value: u64) -> usize {
+    bounds
+        .iter()
+        .fold(0usize, |idx, &bound| idx + usize::from(value > bound))
+}
+
+/// Asserts `spec.bucket_index` equals the linear reference on, just below, just above
+/// and between every bound, at both `u64` extremes, and on 8192 xorshift values.
+fn assert_bucket_index_matches_linear<const N: usize>(spec: &BucketSpec<N>) {
+    let mut probes = vec![0u64, 1, 2, u64::MAX - 1, u64::MAX];
+    let mut prev = 0u64;
+    for &bound in &spec.bounds {
+        probes.extend([
+            bound.wrapping_sub(1),
+            bound,
+            bound.wrapping_add(1),
+            prev + (bound - prev) / 2,
+        ]);
+        prev = bound;
+    }
+    let span = spec.bounds.last().copied().unwrap_or(0).saturating_add(2);
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    for _ in 0..4096 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        probes.extend([x, x % span]);
+    }
+    for value in probes {
+        assert_eq!(
+            spec.bucket_index(value),
+            bucket_index_linear_reference(&spec.bounds, value),
+            "N={N} value={value}"
+        );
+    }
+}
+
+/// Dense from 0, sparse, and packed against `u64::MAX` ascending ladders of `N` bounds.
+fn assert_synthetic_ladders_match_linear<const N: usize>() {
+    let spec = |bounds: [u64; N]| BucketSpec {
+        bounds,
+        le_labels: [""; N],
+        scale: FixedScale::Units,
+    };
+    let dense: [u64; N] = std::array::from_fn(|i| i as u64);
+    let sparse: [u64; N] = std::array::from_fn(|i| (i as u64 + 1) * 1_000);
+    let top: [u64; N] = std::array::from_fn(|i| u64::MAX - N.saturating_sub(i + 1) as u64);
+    for bounds in [dense, sparse, top] {
+        assert_bucket_index_matches_linear(&spec(bounds));
+    }
+}
+
+/// Bucket that `observe_secs` records into (`None` when the observation is ignored).
+fn observed_secs_bucket<const N: usize>(spec: &BucketSpec<N>, secs: f64) -> Option<usize> {
+    let hist: Histogram64<N> = Histogram64::new();
+    hist.observe_secs(spec, secs);
+    let snap = hist.snapshot();
+    if snap.count == 0 {
+        return None;
+    }
+    Some(
+        snap.cumulative_buckets
+            .iter()
+            .position(|&c| c > 0)
+            .unwrap_or(N),
+    )
+}
+
+/// The `observe_secs` f64 -> bucket mapping over the linear reference.
+fn reference_secs_bucket<const N: usize>(spec: &BucketSpec<N>, secs: f64) -> Option<usize> {
+    const MAX_OBSERVABLE_SECS: f64 = (u64::MAX as f64) / 1_000_000_000.0;
+    if secs.is_nan() {
+        return None;
+    }
+    if secs <= 0.0 {
+        return Some(bucket_index_linear_reference(&spec.bounds, 0));
+    }
+    if !secs.is_finite() || secs >= MAX_OBSERVABLE_SECS {
+        return Some(N);
+    }
+    let ns = (secs * 1_000_000_000.0).round();
+    if ns >= u64::MAX as f64 {
+        return Some(N);
+    }
+    Some(bucket_index_linear_reference(&spec.bounds, ns as u64))
+}
+
+/// NaN, +-inf, signed zero, sub-nanosecond, on-bound, +-1 ns and huge f64 observations.
+fn assert_observe_secs_matches_linear<const N: usize>(spec: &BucketSpec<N>) {
+    let mut inputs = vec![
+        f64::NAN,
+        -f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0,
+        0.0,
+        -1.0,
+        f64::MIN_POSITIVE,
+        4e-10,
+        5e-10,
+        6e-10,
+        1e9,
+        1.8e10,
+        1.9e10,
+        f64::MAX,
+    ];
+    for &bound in &spec.bounds {
+        for ns in [bound.saturating_sub(1), bound, bound.saturating_add(1)] {
+            inputs.push(ns as f64 / 1e9);
+        }
+    }
+    for secs in inputs {
+        assert_eq!(
+            observed_secs_bucket(spec, secs),
+            reference_secs_bucket(spec, secs),
+            "N={N} secs={secs:e}"
+        );
+    }
+}
+
+/// The hybrid linear/binary-search `bucket_index` is identical to the pre-hybrid linear
+/// scan for every probed `u64` and `f64` input, on both sides of the strategy cutover.
+#[test]
+fn bucket_index_matches_linear_reference_for_every_input() {
+    assert_synthetic_ladders_match_linear::<0>();
+    assert_synthetic_ladders_match_linear::<1>();
+    assert_synthetic_ladders_match_linear::<2>();
+    assert_synthetic_ladders_match_linear::<3>();
+    assert_synthetic_ladders_match_linear::<5>();
+    assert_synthetic_ladders_match_linear::<13>();
+    assert_synthetic_ladders_match_linear::<14>();
+    assert_synthetic_ladders_match_linear::<15>();
+    assert_synthetic_ladders_match_linear::<16>();
+    assert_synthetic_ladders_match_linear::<17>();
+    assert_synthetic_ladders_match_linear::<23>();
+    assert_synthetic_ladders_match_linear::<30>();
+    assert_synthetic_ladders_match_linear::<31>();
+    assert_synthetic_ladders_match_linear::<32>();
+    assert_synthetic_ladders_match_linear::<33>();
+    assert_synthetic_ladders_match_linear::<60>();
+    assert_synthetic_ladders_match_linear::<64>();
+
+    assert_bucket_index_matches_linear(&PROMETHEUS_DEF_BUCKETS);
+    assert_bucket_index_matches_linear(&KUBELET_PLEG_RELIST_BUCKETS);
+    assert_bucket_index_matches_linear(&SCHEDULER_DURATION_BUCKETS);
+    assert_bucket_index_matches_linear(&PROXY_DURATION_BUCKETS);
+    assert_bucket_index_matches_linear(&WORKQUEUE_DURATION_BUCKETS);
+    assert_bucket_index_matches_linear(&APISERVER_DURATION_BUCKETS);
+    assert_bucket_index_matches_linear(&ETCD_DURATION_BUCKETS);
+    assert_bucket_index_matches_linear(&KUBELET_POD_START_BUCKETS);
+
+    assert_observe_secs_matches_linear(&PROMETHEUS_DEF_BUCKETS);
+    assert_observe_secs_matches_linear(&SCHEDULER_DURATION_BUCKETS);
+    assert_observe_secs_matches_linear(&APISERVER_DURATION_BUCKETS);
+    assert_observe_secs_matches_linear(&KUBELET_POD_START_BUCKETS);
 }
