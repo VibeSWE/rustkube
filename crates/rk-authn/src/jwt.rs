@@ -2,6 +2,7 @@
 //! multi-key `kid` rotation, and `TokenRequest` / `TokenReview` handlers (`ring` ES256).
 
 use core::fmt;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard};
 
@@ -47,6 +48,27 @@ pub const EXTRA_CREDENTIAL_ID: &str = "authentication.kubernetes.io/credential-i
 
 /// Maximum accepted JWT byte length (16 KiB) to bound header/payload decoding work.
 const MAX_JWT_BYTES: usize = 16 * 1024;
+
+/// Stack scratch size for decoding the JWS header and signature segments:
+/// holds every header RustKube issues (`alg` + 43-char `kid` + `typ`) and any
+/// ES256 signature (64 bytes), so the common path decodes without a heap
+/// allocation. Longer segments fall back to a heap `Vec`.
+const JWS_STACK_DECODE_BYTES: usize = 256;
+
+/// Decodes base64url `segment` with EXACTLY the accept / reject decision and
+/// output bytes of `B64URL.decode(segment)`: into `stack` when the engine's
+/// conservative decoded-length estimate fits (the same estimate `decode`
+/// sizes its `Vec` with, so `decode_slice` can never report a short buffer),
+/// otherwise into a heap `Vec`. `None` on any decode error.
+fn decode_b64url_segment<'a>(segment: &str, stack: &'a mut [u8]) -> Option<Cow<'a, [u8]>> {
+    if base64::decoded_len_estimate(segment.len()) <= stack.len() {
+        let written = B64URL.decode_slice(segment.as_bytes(), &mut *stack).ok()?;
+        let filled: &'a [u8] = stack;
+        filled.get(..written).map(Cow::Borrowed)
+    } else {
+        B64URL.decode(segment.as_bytes()).ok().map(Cow::Owned)
+    }
+}
 
 /// Supported JWS signing/verification algorithm.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -1442,9 +1464,9 @@ impl ServiceAccountTokenAuthenticator {
             return Err(AuthError::invalid_token("JWT contains an empty segment"));
         }
 
-        let header_bytes = B64URL
-            .decode(header_b64.as_bytes())
-            .map_err(|_err| AuthError::invalid_token("invalid base64url in JWT header"))?;
+        let mut header_scratch = [0u8; JWS_STACK_DECODE_BYTES];
+        let header_bytes = decode_b64url_segment(header_b64, &mut header_scratch)
+            .ok_or_else(|| AuthError::invalid_token("invalid base64url in JWT header"))?;
         let header: JwsHeader = serde_json::from_slice(&header_bytes)
             .map_err(|_err| AuthError::invalid_token("malformed JWT header JSON"))?;
 
@@ -1462,9 +1484,9 @@ impl ServiceAccountTokenAuthenticator {
             }
         }
         // Verify signature strictly over raw `<header_b64>.<payload_b64>` BEFORE trusting payload.
-        let sig_bytes = B64URL
-            .decode(sig_b64.as_bytes())
-            .map_err(|_err| AuthError::invalid_token("invalid base64url in JWT signature"))?;
+        let mut sig_scratch = [0u8; JWS_STACK_DECODE_BYTES];
+        let sig_bytes = decode_b64url_segment(sig_b64, &mut sig_scratch)
+            .ok_or_else(|| AuthError::invalid_token("invalid base64url in JWT signature"))?;
         let signing_input_len = header_b64.len() + 1 + payload_b64.len();
         let signing_input = token
             .as_bytes()
@@ -2232,5 +2254,64 @@ mod tests {
             outcomes.into_iter().collect::<Vec<_>>(),
             ["ok", "rejected", "unknown-kid"]
         );
+    }
+
+    /// Deterministic xorshift byte stream for the decode fixtures.
+    fn fixture_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let [low, ..] = x.to_le_bytes();
+                low
+            })
+            .collect()
+    }
+
+    /// `decode_b64url_segment` accepts / rejects exactly what
+    /// `B64URL.decode` does and yields identical bytes, on both the stack
+    /// path and the heap fallback (encoded lengths 0..=420 straddle the
+    /// 256-byte scratch), for canonical, padded, non-canonical-trailing-bit,
+    /// bad-length, foreign-alphabet and control-character segments.
+    #[test]
+    fn stack_segment_decode_matches_reference() {
+        let mut segments: Vec<String> = Vec::new();
+        for len in 0..=315 {
+            let raw = fixture_bytes(len, u64::try_from(len).unwrap() + 7);
+            let enc = B64URL.encode(&raw);
+            segments.push(format!("{enc}A"));
+            segments.push(format!("{enc}AB"));
+            segments.push(format!("{enc}=="));
+            segments.push(format!("{enc}+/"));
+            segments.push(enc.replace('A', "\n"));
+            if let Some(last) = enc.chars().next_back() {
+                let mut tweaked = enc.clone();
+                tweaked.pop();
+                tweaked.push(if last == 'B' { 'C' } else { 'B' });
+                segments.push(tweaked);
+            }
+            segments.push(enc);
+        }
+        let (mut stack_ok, mut heap_ok, mut rejected) = (0usize, 0usize, 0usize);
+        for seg in &segments {
+            let mut scratch = [0u8; JWS_STACK_DECODE_BYTES];
+            let got = decode_b64url_segment(seg, &mut scratch);
+            let want = B64URL.decode(seg.as_bytes()).ok();
+            match (&got, &want) {
+                (Some(Cow::Borrowed(g)), Some(w)) => {
+                    assert_eq!(g, &w.as_slice(), "{seg:?}");
+                    stack_ok += 1;
+                }
+                (Some(Cow::Owned(g)), Some(w)) => {
+                    assert_eq!(g, w, "{seg:?}");
+                    heap_ok += 1;
+                }
+                (None, None) => rejected += 1,
+                _ => panic!("decode divergence for {seg:?}: {got:?} vs {want:?}"),
+            }
+        }
+        assert!(stack_ok > 0 && heap_ok > 0 && rejected > 0);
     }
 }
