@@ -4,9 +4,9 @@
 use bytes::Bytes;
 use rk_api_certificates::{ClusterTrustBundle, ClusterTrustBundleSpec, certificates_v1beta1};
 use rk_api_core::{
-    CSIPersistentVolumeSource, ConfigMap, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
-    ObjectReference, PersistentVolume, PersistentVolumeSource, PersistentVolumeSpec, Secret,
-    VolumeNodeAffinity,
+    CSIPersistentVolumeSource, ConfigMap, Event, NodeSelector, NodeSelectorRequirement,
+    NodeSelectorTerm, ObjectReference, PersistentVolume, PersistentVolumeSource,
+    PersistentVolumeSpec, Secret, VolumeNodeAffinity,
 };
 use rk_api_meta::{ObjectMeta, OwnerReference, TypeMeta};
 use rk_apiserver::ApiKind;
@@ -32,7 +32,17 @@ fn pb<K: ApiKind>(mut obj: K) -> Vec<u8> {
     out
 }
 
-fn make_rksnap(mut entries: Vec<KvEntry>, head: u64, compacted: u64) -> Vec<u8> {
+fn make_rksnap(entries: Vec<KvEntry>, head: u64, compacted: u64) -> Vec<u8> {
+    make_rksnap_ttl(entries, &[], head, compacted)
+}
+
+/// [`make_rksnap`] with archived lease TTLs (`(key, ttl_secs)`).
+fn make_rksnap_ttl(
+    mut entries: Vec<KvEntry>,
+    ttls: &[(&str, u32)],
+    head: u64,
+    compacted: u64,
+) -> Vec<u8> {
     entries.sort_by(|a, b| a.key.cmp(&b.key));
     let mut inv = InventoryBuilder::default();
     let mut val_bytes = 0u64;
@@ -57,7 +67,11 @@ fn make_rksnap(mut entries: Vec<KvEntry>, head: u64, compacted: u64) -> Vec<u8> 
     let mut buf = Vec::new();
     let mut w = SnapshotWriter::begin(&mut buf, &header).unwrap();
     for e in &entries {
-        w.push(e, None).unwrap();
+        let ttl = ttls
+            .iter()
+            .find(|(k, _)| k.as_bytes() == &e.key[..])
+            .map(|&(_, t)| t);
+        w.push(e, ttl).unwrap();
     }
     w.finish().unwrap();
     buf
@@ -334,9 +348,38 @@ fn sample_rksnap() -> Vec<u8> {
             b"lease".to_vec(),
             r0 + 9,
         ),
-        kv("/registry/events/default/ev1", b"ev".to_vec(), r0 + 9),
+        kv(
+            "/registry/events/default/ev1",
+            pb(sample_event("ev1")),
+            r0 + 9,
+        ),
     ];
-    make_rksnap(entries, r0 + 20, r0)
+    make_rksnap_ttl(
+        entries,
+        &[("/registry/events/default/ev1", 3600)],
+        r0 + 20,
+        r0,
+    )
+}
+
+fn sample_event(name: &str) -> Event {
+    Event {
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            namespace: "default".to_owned(),
+            uid: format!("uid-{name}"),
+            ..ObjectMeta::default()
+        },
+        involved_object: ObjectReference {
+            kind: "ConfigMap".to_owned(),
+            namespace: "default".to_owned(),
+            name: "cm1".to_owned(),
+            ..ObjectReference::default()
+        },
+        reason: "F047".to_owned(),
+        message: "default-TTL Event".to_owned(),
+        ..Event::default()
+    }
 }
 
 /// F-036: the RustKube-provisioned PV carries a truthful RustKube marker
@@ -378,15 +421,28 @@ fn exports_all_kinds_converts_ctb_hpa_local_pvs_remaps_crs_and_preserves_uids() 
     let mut policy = SecretPolicy::identity();
     let plan = plan_export(&src, &[], &mut policy);
     assert!(plan.report.rejects.is_empty(), "{:?}", plan.report.rejects);
-    assert_eq!(plan.report.skipped.len(), 4);
-    assert_eq!(plan.report.exported_keys, 9);
+    assert_eq!(plan.report.skipped.len(), 3);
+    assert_eq!(plan.report.exported_keys, 10);
+    assert_eq!(plan.report.leased_events, 1);
     assert_eq!(plan.report.converted_ctbs, vec!["example.com:root"]);
     assert_eq!(plan.report.converted_hpas, vec!["default/web"]);
     assert_eq!(plan.report.converted_local_pvs.len(), 2);
 
     let exported = encode_and_verify(plan, false).unwrap();
     let back = bolt::read_etcd(&exported.bytes).unwrap();
-    assert_eq!(back.kvs.len(), 9);
+    assert_eq!(back.kvs.len(), 10);
+    // F-047: the live Event is exported bound to a lease of its TTL.
+    let ev = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/events/default/ev1")
+        .unwrap();
+    assert_ne!(ev.lease, 0);
+    assert_eq!(
+        bolt::read_etcd_leases(&exported.bytes).unwrap(),
+        BTreeMap::from([(ev.lease, 3600)])
+    );
+    assert!(back.kvs.iter().all(|k| k.lease == 0 || k.key == ev.key));
     assert_eq!(back.head_rev, INITIAL_REVISION + 30);
 
     let cr = back
@@ -753,4 +809,52 @@ fn exports_user_api_services_and_skips_only_automanaged_local_ones() {
     );
     assert_eq!(get("v1beta1.metrics.k8s.io").metadata.uid, "uid-metrics");
     assert_eq!(get("v1.local.example.com").metadata.uid, "uid-local-user");
+}
+
+/// F-047 (Astra rc1 #7): a TTL-bound key that is not an Event (or an Event
+/// with a zero TTL) stays fail-closed as a mandatory reject.
+#[test]
+fn negative_unknown_ttl_bearing_keys_fail_closed() {
+    let r0 = INITIAL_REVISION;
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "leased".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-leased".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..ConfigMap::default()
+    };
+    let snap = make_rksnap_ttl(
+        vec![
+            kv("/registry/configmaps/default/leased", pb(cm), r0 + 1),
+            kv(
+                "/registry/events/default/ev0",
+                pb(sample_event("ev0")),
+                r0 + 2,
+            ),
+        ],
+        &[
+            ("/registry/configmaps/default/leased", 60),
+            ("/registry/events/default/ev0", 0),
+        ],
+        r0 + 2,
+        0,
+    );
+    let src = read_rksnap_bytes(&snap).unwrap();
+    let plan = plan_export(&src, &[], &mut SecretPolicy::NoTarget);
+    assert_eq!(plan.report.rejects.len(), 2, "{:?}", plan.report.rejects);
+    assert!(plan.report.rejects.iter().all(|r| r.mandatory));
+    assert!(
+        plan.report.rejects[0]
+            .reason
+            .contains("not a Kubernetes Event")
+            && plan.report.rejects[1].reason.contains("zero lease TTL"),
+        "{:?}",
+        plan.report.rejects
+    );
+    assert_eq!(
+        encode_and_verify(plan, true).unwrap_err().kind(),
+        ErrorKind::Rejected
+    );
 }
