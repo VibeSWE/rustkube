@@ -2993,6 +2993,7 @@ class Options:
     work_dir: pathlib.Path | None = None
     keep_run_dir: bool = False
     smoke_env: dict[str, str] | None = None
+    rc: pathlib.Path | None = None
     # Files read implicitly (e.g. the workspace Cargo.toml for --expect-version=auto): protected
     # from --report-out / --write-sha256sums exactly like explicit inputs.
     implicit_inputs: list[pathlib.Path] = field(default_factory=list)
@@ -3190,7 +3191,7 @@ def report_out_protected_paths(opts: Options, extra_declared: list[str] | None =
             for n in _declared_names_in_file(m):
                 if n not in declared:
                     declared.append(n)
-    return _protected_artifact_paths(
+    paths = _protected_artifact_paths(
         opts.bin_dir,
         sha256sums=opts.sha256sums,
         write_sha256sums=opts.write_sha256sums,
@@ -3198,6 +3199,20 @@ def report_out_protected_paths(opts: Options, extra_declared: list[str] | None =
         extra_names=declared,
         inputs=[opts.tarball, opts.sbom, *opts.evidence_paths().values(), *opts.implicit_inputs],
     )
+    if opts.rc is not None:
+        paths.extend([opts.rc, opts.rc.parent / "results.jsonl"])
+    return paths
+
+
+def _load_rc_hook() -> Any:
+    import importlib.util
+    hp = pathlib.Path(__file__).resolve().parents[1] / "release-candidate" / "hook.py"
+    spec = importlib.util.spec_from_file_location("rk_rc_hook", hp)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load RC hook at {hp}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 class _Abort(Exception):
@@ -3270,6 +3285,18 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
         if bin_dir is None:
             fails.append(Failure("inventory", "no-artifact", "neither --bin-dir nor --tarball given"))
             raise _Abort
+
+        # Gate 0.5: Policy-18 RC manifest verification (refuse mismatched digests / non-release manifests).
+        if opts.rc is not None:
+            try:
+                rc_info = _load_rc_hook().verify_rc(opts.rc, bin_dir, None)
+            except Exception as e:
+                fails.append(Failure("rc", "rc-mismatch", str(e)))
+                raise _Abort from e
+            report["rc"] = {
+                k: rc_info[k]
+                for k in ("rc_id", "commit", "branch", "profile", "manifest_sha256", "verified_binaries")
+            }
 
         # Gate 1: inventory + size + safe O_NOFOLLOW open + immutable pinned staging + ELF parse.
         inventory: dict[str, Any] = {}
@@ -3730,6 +3757,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--readelf", choices=("auto", "require", "off"), default="auto")
     ap.add_argument("--work-dir", type=pathlib.Path, help="parent dir for the smoke run dir (default: system tmp)")
     ap.add_argument("--keep-run-dir", action="store_true")
+    ap.add_argument("--rc", type=pathlib.Path, help="Policy-18 RC manifest.json: verify binaries and record result")
     return ap
 
 
@@ -3743,10 +3771,11 @@ _INPUT_FLAGS = ("tarball", "sbom", "pgo_provenance", "conformance_evidence", "ch
 
 def options_from_args(ns: argparse.Namespace, *, repo_root: pathlib.Path | None = None) -> Options:
     bin_dir = ns.bin_dir.absolute() if getattr(ns, "bin_dir", None) is not None else None
+    rc_path = ns.rc.absolute() if getattr(ns, "rc", None) is not None else None
     inputs = {k: (getattr(ns, k, None).absolute() if getattr(ns, k, None) is not None else None) for k in _INPUT_FLAGS}
     if bin_dir is None and inputs["tarball"] is None:
         raise UsageError("one of --bin-dir or --tarball is required")
-    for label, p in [("--bin-dir", bin_dir)] + [(f"--{k.replace('_', '-')}", v) for k, v in inputs.items()]:
+    for label, p in [("--bin-dir", bin_dir), ("--rc", rc_path)] + [(f"--{k.replace('_', '-')}", v) for k, v in inputs.items()]:
         if p is not None and _forbidden_path(p):
             raise UsageError(f"refusing to qualify a path under ~/rk-corpus ({label}): {p}")
     if bin_dir is not None and not bin_dir.is_dir():
@@ -3800,6 +3829,7 @@ def options_from_args(ns: argparse.Namespace, *, repo_root: pathlib.Path | None 
         readelf=ns.readelf,
         work_dir=ns.work_dir,
         keep_run_dir=ns.keep_run_dir,
+        rc=rc_path,
         implicit_inputs=implicit,
     )
     if ns.write_sha256sums is not None:
@@ -3877,6 +3907,7 @@ def _usage_failure_protected(ns: Any, repo_root: pathlib.Path | None = None) -> 
             bin_dir=bin_dir if bin_dir is not None and bin_dir.is_dir() else None,
             sha256sums=getattr(ns, "sha256sums", None),
             write_sha256sums=getattr(ns, "write_sha256sums", None),
+            rc=getattr(ns, "rc", None),
             implicit_inputs=[(_repo_root(repo_root) / "Cargo.toml").absolute()],
             **{k: getattr(ns, k, None) for k in _INPUT_FLAGS},
         )
@@ -4076,6 +4107,21 @@ def _commit_final(dest: pathlib.Path | None, report: dict[str, Any], opts: Optio
         f"verdict {report.get('verdict')} counts_for_gate={report.get('counts_for_gate')} "
         f"artifact_digest={report.get('artifact_digest')} in {report.get('duration_s')}s"
     )
+    if opts.rc is not None and report.get("rc"):
+        verdict = report.get("verdict")
+        rc_verdict = "PASS" if verdict == "PASS" else ("INCOMPLETE" if verdict == "PARTIAL-PASS" else "FAIL")
+        try:
+            _load_rc_hook().record_rc(
+                opts.rc,
+                GRAPH_NODE,
+                rc_verdict,
+                str(dest or "stdout"),
+                counts_for_gate=bool(report.get("counts_for_gate")),
+                verified_binaries=report["rc"].get("verified_binaries"),
+            )
+        except Exception as e:
+            log(f"error: failed recording RC result: {type(e).__name__}: {e}")
+            rc_override = 2
     if sig is not None:
         return 128 + int(sig)
     if rc_override is not None:
