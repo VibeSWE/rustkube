@@ -784,6 +784,71 @@ mod tests {
         );
     }
 
+    /// FNV-1a 64 (golden digests).
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Golden: a complete upstream KMS v2 stored value (`k8s:enc:kms:v2:<name>:` +
+    /// `EncryptedObject`) for a fixed seed, HKDF info, nonce, key id, wrapped seed and
+    /// annotations. `encryptedData` is sealed with exactly the steps of [`seal_seed`]
+    /// (`info || nonce || AES-256-GCM(seed_key(seed, info)) || tag`) because
+    /// `seal_seed` draws its info / nonce from the CSPRNG; the production read path
+    /// must open it. The digest pins the on-disk bytes byte for byte.
+    #[test]
+    #[ignore = "golden pending pin"]
+    fn golden_kms_v2_envelope_bytes() {
+        const GOLDEN: u64 = 0; // owner pins from a1b4ed6d
+        let seed = SecretKey::from_bytes([0x5A; 32]);
+        let info = [0x11u8; INFO_LEN];
+        let nonce = [0x22u8; NONCE_LEN];
+        let aad: &[u8] = b"/registry/secrets/default/golden";
+        let plaintext: &[u8] = b"k8s\0golden-secret-payload";
+        let mut data = Vec::new();
+        data.extend_from_slice(&info);
+        data.extend_from_slice(&nonce);
+        let start = data.len();
+        data.extend_from_slice(plaintext);
+        let tag = seed_key(&seed, &info)
+            .unwrap()
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad),
+                &mut data[start..],
+            )
+            .unwrap();
+        data.extend_from_slice(tag.as_ref());
+        let mut ann = Annotations::new();
+        ann.insert("version.encryption.remote.io".into(), b"1".to_vec());
+        ann.insert("a.example.com".into(), vec![0xFF; 3]);
+        let prefix = crate::frame::make_prefix(crate::frame::KMS_V2_PREFIX, "golden");
+        let mut stored = prefix.to_vec();
+        encode(
+            &mut stored,
+            &data,
+            "key-v1",
+            &[0x33; 48],
+            &ann,
+            DekSourceType::HkdfSha256XNonceAesGcmSeed,
+        );
+        let o = decode(&stored[prefix.len()..]).unwrap();
+        assert_eq!(o.encrypted_data, data.as_slice());
+        assert_eq!(o.annotations_map(), ann);
+        assert_eq!(
+            open_data(o.dek_source_type, &seed, aad, o.encrypted_data)
+                .unwrap()
+                .as_slice(),
+            plaintext
+        );
+        let digest = fnv1a64(&stored);
+        assert_eq!(digest, GOLDEN, "kms v2 envelope digest {digest:#018x}");
+    }
+
     #[test]
     fn seed_and_legacy_data_roundtrip() {
         let seed = SecretKey::from_bytes([7; 32]);
