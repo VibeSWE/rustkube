@@ -13,12 +13,15 @@
 #        marked `local` PV; a K3s snapshot re-imported into RustKube restores it to
 #        local.csi.rustkube.io (same uid/claimRef, data untouched); a tampered
 #        marker is refused.
-#     -> F-077 node-side negative (real runtime, `--spawn-runtime`): the PV
-#        restored pending its node's check, with its directory gone from that
-#        node, is NOT mounted: the Pod gets FailedMount (local.csi.rustkube.io
-#        has no record of it there) and nothing is created at its path.
-#        Needs rustkube-anchor, rustkube-rt and rustkube-launch in RK_RT_BIN_DIR
-#        (default: the directory of RK_SERVER_BIN); missing ones FAIL the run.
+#     -> F-077/F-084 node-side verification with the real runtime
+#        (`--spawn-runtime`, node f036-node, fresh driver state):
+#        a re-cutover into a NEW data-dir path is refused at mount; on the SAME
+#        path with the directory gone the Pod gets FailedMount and nothing is
+#        created; once the directory is back the driver re-seeds its record and
+#        the Pod mounts and reads the volume's data. Needs rustkube-anchor,
+#        rustkube-rt and rustkube-launch in RK_RT_BIN_DIR (default: the
+#        directory of RK_SERVER_BIN), the K3s CNI plugins it unpacked, and a
+#        registry for RK_F084_IMAGE; anything missing FAILS the run.
 #
 # Safety guard: refuses to run unless DISPOSABLE_K3S_VM=1 is set explicitly and
 # always operates strictly inside a fresh temp dir (never /var/lib/rancher/k3s).
@@ -34,6 +37,7 @@ RK_SERVER_BIN="${RK_SERVER_BIN:-$(pwd)/target/release/rustkube-server-single}"
 K3S_BIN="${K3S_BIN:-$(command -v k3s || true)}"
 K3S_SECRETS_MODE="${K3S_SECRETS_MODE:-all}"
 RK_RT_BIN_DIR="${RK_RT_BIN_DIR:-$(dirname "$RK_SERVER_BIN")}"
+RK_F084_IMAGE="${RK_F084_IMAGE:-registry.k8s.io/e2e-test-images/busybox:1.36.1-1}"
 
 die() {
   echo "FAIL: $*" >&2
@@ -76,7 +80,7 @@ run_mode() {
     trap - RETURN EXIT
     if [[ "$rc" -ne 0 && -n "${WORK:-}" ]]; then
       echo "--- ($mode) failure diagnostics (rc=$rc) ---" >&2
-      for f in "$WORK/import.json" "$WORK/export.json" "$WORK/verify.json" "$WORK/k3s-reset.log" "$WORK/rk.log" "$WORK/k3s.log" "$WORK/reimport-bad.json" "$WORK/reimport.json" "$WORK/rk2.log" "$WORK/reimport-rk3.json" "$WORK/rk3.log"; do
+      for f in "$WORK/import.json" "$WORK/export.json" "$WORK/verify.json" "$WORK/k3s-reset.log" "$WORK/rk.log" "$WORK/k3s.log" "$WORK/reimport-bad.json" "$WORK/reimport.json" "$WORK/rk2.log" "$WORK/reimport-rk3.json" "$WORK/rk3.log" "$WORK/rk-d2.log"; do
         if [[ -s "$f" ]]; then
           echo "=== tail $f ===" >&2
           tail -n 40 "$f" >&2 || true
@@ -324,8 +328,9 @@ spec:
     uid: "$PVC_UID"
 EOF
 
-  # F-036: a RustKube-provisioned local.csi.rustkube.io volume with data in it.
-  local CSI_VOL="$WORK/rk-csi-vol"
+  # F-036: a RustKube-provisioned local.csi.rustkube.io volume with data in it,
+  # where the driver keeps it: <data dir>/csi-local/volumes/<volume id>.
+  local CSI_VOL="$RK_DATA/csi-local/volumes/rk-csi-pv"
   mkdir -p "$CSI_VOL"
   printf 'f036-payload-%s\n' "$mode" >"$CSI_VOL/payload"
   kctl_rk apply -f - <<'EOF'
@@ -700,58 +705,57 @@ PY
   check_eq "rk-csi-vol.payload" "$(cat "$CSI_VOL/payload")" "f036-payload-$mode"
   echo "PASS [$mode]: F-036 re-cutover restored rk-csi-pv (uid, claimRef, data intact); tampered marker refused"
 
-  echo "[10/10] ($mode) F-077: a pending PV whose directory is gone from its node is not mounted..."
+  echo "[10/10] ($mode) F-077/F-084: the restored PV on its node, real runtime..."
   kill "$RK_PID"
   wait "$RK_PID" 2>/dev/null || true
   RK_PID=""
   local b
   for b in rustkube-anchor rustkube-rt rustkube-launch; do
-    [[ -x "$RK_RT_BIN_DIR/$b" ]] || die "($mode) F-077 needs $RK_RT_BIN_DIR/$b (set RK_RT_BIN_DIR)"
+    [[ -x "$RK_RT_BIN_DIR/$b" ]] || die "($mode) F-084 needs $RK_RT_BIN_DIR/$b (set RK_RT_BIN_DIR)"
   done
-  local RK3_DATA="$WORK/rk3" RK3_KUBECONFIG="$WORK/rk3.yaml" CSI_AWAY="$WORK/rk-csi-vol.away"
-  mv "$CSI_VOL" "$CSI_AWAY"
-  "$RK_BIN" migrate import-snapshot "$RE_SNAP" --data-dir "$RK3_DATA" \
-    --unsafe-allow-volatile --skip-rejects -o json >"$WORK/reimport-rk3.json"
-  python3 - "$WORK/reimport-rk3.json" "$CSI_VOL" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1]))
-want = [{"name": "rk-csi-pv", "node": "f036-node", "path": sys.argv[2]}]
-assert d["exported_pvs_pending_node_verification"] == want, d
-assert all(i["name"] != "rk-csi-pv" for i in d["pv_adoption_issues"]), d["pv_adoption_issues"]
-PY
-  local RT_RUN="$WORK/rt-run" CNI_CONF="$WORK/cni-conf" CNI_BIN="$WORK/cni-bin"
-  local RT_CG="/sys/fs/cgroup/rk-f077-$mode-$$"
-  mkdir -p "$RT_RUN" "$CNI_CONF" "$CNI_BIN"
+  local CNI_BIN="$K3S_DATA/data/current/bin" CNI_CONF="$WORK/cni-conf" RT_RUN="$WORK/rt-run"
+  for b in bridge host-local loopback; do
+    [[ -x "$CNI_BIN/$b" ]] || die "($mode) F-084 needs the K3s CNI plugin $CNI_BIN/$b"
+  done
+  mkdir -p "$CNI_CONF" "$RT_RUN"
   chmod 700 "$RT_RUN"
-  # The mount is refused before any sandbox or network exists; the CNI dirs
-  # only satisfy the agent's configuration.
-  cat >"$CNI_CONF/10-rk-f077.conflist" <<'EOF'
-{"cniVersion": "1.0.0", "name": "rk-f077", "plugins": [
-  {"type": "bridge", "bridge": "rkf077br0", "isGateway": true, "ipMasq": false,
+  cat >"$CNI_CONF/10-rk-f084.conflist" <<'EOF'
+{"cniVersion": "1.0.0", "name": "rk-f084", "plugins": [
+  {"type": "bridge", "bridge": "rkf084br0", "isGateway": true, "ipMasq": false,
    "ipam": {"type": "host-local", "ranges": [[{"subnet": "10.244.0.0/24"}]]}},
   {"type": "loopback"}]}
 EOF
-  "$RK_SERVER_BIN" server --single-node --spawn-runtime \
-    --data-dir "$RK3_DATA" \
-    --bind-addr "127.0.0.1:$RK_PORT" \
-    --kubeconfig "$RK3_KUBECONFIG" \
-    --kms-key-file "$KMS_KEY" \
-    --no-metrics \
-    --no-proxy \
-    --allow-volatile-wal \
-    --node-name f036-node \
-    --node-ip 127.0.0.1 \
-    --runtime-socket "$RT_RUN/rt.sock" \
-    --runtime-bin-dir "$RK_RT_BIN_DIR" \
-    --rt-cgroup-parent "$RT_CG" \
-    --cni-conf-dir "$CNI_CONF" \
-    --cni-bin-dir "$CNI_BIN" \
-    --service-account-issuer https://kubernetes.default.svc.cluster.local \
-    >"$WORK/rk3.log" 2>&1 &
-  RK_PID=$!
-  wait_api "$RK3_KUBECONFIG" "RustKube F-077 node ($mode)" "$WORK/rk3.log" "$RK_PID"
-  kctl_rk3() { "$K3S_BIN" kubectl --kubeconfig "$RK3_KUBECONFIG" "$@"; }
-  kctl_rk3 apply -f - <<'EOF'
+  local NODE_KC="$WORK/node.yaml" RT_CG="/sys/fs/cgroup/rk-f084-$mode-$$"
+  kctl_node() { "$K3S_BIN" kubectl --kubeconfig "$NODE_KC" "$@"; }
+  start_node() {
+    "$RK_SERVER_BIN" server --single-node --spawn-runtime \
+      --data-dir "$1" \
+      --bind-addr "127.0.0.1:$RK_PORT" \
+      --kubeconfig "$NODE_KC" \
+      --kms-key-file "$KMS_KEY" \
+      --no-metrics \
+      --no-proxy \
+      --allow-volatile-wal \
+      --node-name f036-node \
+      --node-ip 127.0.0.1 \
+      --runtime-socket "$RT_RUN/rt.sock" \
+      --runtime-bin-dir "$RK_RT_BIN_DIR" \
+      --rt-cgroup-parent "$RT_CG" \
+      --cni-conf-dir "$CNI_CONF" \
+      --cni-bin-dir "$CNI_BIN" \
+      --service-account-issuer https://kubernetes.default.svc.cluster.local \
+      >"$2" 2>&1 &
+    RK_PID=$!
+    wait_api "$NODE_KC" "RustKube node f036-node ($mode)" "$2" "$RK_PID"
+  }
+  stop_node() {
+    kill "$RK_PID"
+    wait "$RK_PID" 2>/dev/null || true
+    RK_PID=""
+    rmdir "$RT_CG" 2>/dev/null || true
+  }
+  reader_pod() {
+    kctl_node apply -f - <<EOF
 apiVersion: v1
 kind: Pod
 metadata:
@@ -763,8 +767,8 @@ spec:
   automountServiceAccountToken: false
   containers:
   - name: reader
-    image: registry.invalid/rk-f077:never-pulled
-    command: ["cat", "/data/payload"]
+    image: $RK_F084_IMAGE
+    command: ["sh", "-c", "cp /data/payload /data/from-pod"]
     volumeMounts:
     - name: data
       mountPath: /data
@@ -773,32 +777,77 @@ spec:
     persistentVolumeClaim:
       claimName: rk-csi-pvc
 EOF
-  local MOUNT_MSG=""
-  for _ in $(seq 1 90); do
-    MOUNT_MSG="$(kctl_rk3 get events -n default -o json | python3 -c '
+  }
+  failed_mount() {
+    local msg=""
+    for _ in $(seq 1 90); do
+      msg="$(kctl_node get events -n default -o json | python3 -c '
 import json, sys
 for e in json.load(sys.stdin)["items"]:
     if e["involvedObject"].get("name") == "rk-csi-reader" and e.get("reason") == "FailedMount":
         print(e.get("message", "")); break
 ' || true)"
-    [[ -n "$MOUNT_MSG" ]] && break
+      [[ -n "$msg" ]] && break
+      sleep 2
+    done
+    echo "FailedMount: $msg" >&2
+    printf '%s' "$msg"
+  }
+  no_record() {
+    if grep -rqs rk-csi-pv "$1/csi-local/state"; then
+      die "($mode) F-084: the node driver recorded rk-csi-pv under $1 after a refused mount"
+    fi
+  }
+
+  # (a) A NEW data-dir path (the [9/9] re-import): the data stays under the
+  # old one, so this node's driver refuses it and creates nothing.
+  start_node "$RK2_DATA" "$WORK/rk-d2.log"
+  reader_pod
+  local MSG
+  MSG="$(failed_mount)"
+  [[ "$MSG" == *"is not this node's $RK2_DATA/csi-local/volumes/rk-csi-pv"* ]] \
+    || die "($mode) F-084 new path: expected a refusal naming $RK2_DATA, got '${MSG:-<none>}'"
+  check_eq "rk-csi-reader.d2.phase" "$(kctl_node get pod rk-csi-reader -o jsonpath='{.status.phase}')" "Pending"
+  test ! -e "$RK2_DATA/csi-local/volumes/rk-csi-pv" || die "($mode) F-084: a refused mount created a volume under $RK2_DATA"
+  no_record "$RK2_DATA"
+  stop_node
+
+  # (b) The SAME data-dir path with a fresh store (--force) and fresh driver
+  # state, the directory gone: pending, FailedMount, nothing created.
+  "$RK_BIN" migrate import-snapshot "$RE_SNAP" --data-dir "$RK_DATA" --force \
+    --unsafe-allow-volatile --skip-rejects -o json >"$WORK/reimport-rk3.json"
+  python3 - "$WORK/reimport-rk3.json" "$CSI_VOL" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+want = [{"name": "rk-csi-pv", "node": "f036-node", "path": sys.argv[2]}]
+assert d["exported_pvs_pending_node_verification"] == want, d
+PY
+  rm -rf "$RK_DATA/csi-local/state"
+  local CSI_AWAY="$WORK/rk-csi-vol.away"
+  mv "$CSI_VOL" "$CSI_AWAY"
+  start_node "$RK_DATA" "$WORK/rk3.log"
+  reader_pod
+  MSG="$(failed_mount)"
+  [[ "$MSG" == *"rk-csi-pv is pending node verification"* ]] \
+    || die "($mode) F-084 directory gone: expected a pending refusal, got '${MSG:-<none>}'"
+  check_eq "rk-csi-reader.gone.phase" "$(kctl_node get pod rk-csi-reader -o jsonpath='{.status.phase}')" "Pending"
+  test ! -e "$CSI_VOL" || die "($mode) F-084: a refused mount created $CSI_VOL"
+  no_record "$RK_DATA"
+
+  # (c) The directory is back: the kubelet's retry re-seeds the record after
+  # verifying it here, and the Pod mounts and reads the volume's data.
+  mv "$CSI_AWAY" "$CSI_VOL"
+  local PHASE=""
+  for _ in $(seq 1 150); do
+    PHASE="$(kctl_node get pod rk-csi-reader -o jsonpath='{.status.phase}')"
+    [[ "$PHASE" == "Succeeded" || "$PHASE" == "Failed" ]] && break
     sleep 2
   done
-  echo "FailedMount: $MOUNT_MSG"
-  [[ "$MOUNT_MSG" == *"rk-csi-pv does not exist"* ]] \
-    || die "($mode) F-077: expected FailedMount 'volume rk-csi-pv does not exist', got '${MOUNT_MSG:-<none>}'"
-  check_eq "rk-csi-reader.phase" "$(kctl_rk3 get pod rk-csi-reader -o jsonpath='{.status.phase}')" "Pending"
-  test ! -e "$CSI_VOL" || die "($mode) F-077: a refused mount created $CSI_VOL"
-  if grep -rqs "rk-csi-pv" "$RK3_DATA/csi-local"; then
-    die "($mode) F-077: the node driver recorded rk-csi-pv after a refused mount"
-  fi
-  kctl_rk3 delete pod rk-csi-reader --wait=false >/dev/null
-  kill "$RK_PID"
-  wait "$RK_PID" 2>/dev/null || true
-  RK_PID=""
-  rmdir "$RT_CG" 2>/dev/null || true
-  mv "$CSI_AWAY" "$CSI_VOL"
-  echo "PASS [$mode]: F-077 pending PV with its directory gone is refused at mount (FailedMount, nothing created)"
+  check_eq "rk-csi-reader.phase" "$PHASE" "Succeeded"
+  check_eq "rk-csi-vol.read-by-pod" "$(cat "$CSI_VOL/from-pod")" "f036-payload-$mode"
+  grep -rqs rk-csi-pv "$RK_DATA/csi-local/state" || die "($mode) F-084: no driver record after the mount"
+  stop_node
+  echo "PASS [$mode]: F-084 new data-dir path refused; same path: dir gone -> FailedMount, nothing created; dir back -> re-seeded, Pod read its data"
 }
 
 if [[ "$K3S_SECRETS_MODE" == "all" ]]; then
