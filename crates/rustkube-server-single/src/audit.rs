@@ -549,8 +549,12 @@ impl AuditSink {
         {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(f) = guard.file.as_mut() {
-                let line = rec.to_json_line();
-                if let Err(e) = writeln!(f, "{line}").and_then(|()| f.flush()) {
+                // One `write(2)` per record: the line and its `\n` go out in a single
+                // `write_all` (`writeln!` on the unbuffered `File` issued one call per
+                // format piece). Same bytes, same `O_APPEND` file, same error.
+                let mut line = rec.to_json_line();
+                line.push('\n');
+                if let Err(e) = f.write_all(line.as_bytes()).and_then(|()| f.flush()) {
                     let count = self.write_errors.fetch_add(1, Ordering::AcqRel) + 1;
                     let msg = format!("audit log write failed (#{count}): {e}");
                     guard.last_write_error = Some(msg.clone());
