@@ -343,9 +343,11 @@ where
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !state.processing.remove(item) {
+            // Take the owned `processing` copy: if `item` was re-added while
+            // processing, that copy is what goes back on the ready deque.
+            let Some(owned) = state.processing.take(item) else {
                 return;
-            }
+            };
             self.inner.stats.dones.fetch_add(1, Ordering::Relaxed);
 
             if self.inner.metrics.is_enabled() {
@@ -359,9 +361,11 @@ where
 
             if state.dirty.contains(item) {
                 if self.inner.metrics.is_enabled() {
-                    state.queued_at.insert(item.clone(), self.inner.clock.now());
+                    state
+                        .queued_at
+                        .insert(owned.clone(), self.inner.clock.now());
                 }
-                state.queue.push_back(item.clone());
+                state.queue.push_back(owned);
                 self.inner.metrics.set_depth(state.queue.len());
                 (true, false)
             } else {
