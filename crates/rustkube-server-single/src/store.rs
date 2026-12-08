@@ -13,11 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use rk_crypto_kms::EncryptionConfig;
 #[cfg(unix)]
 use rk_crypto_kms::KmsV2UnixSocketProvider;
 use rk_crypto_kms::{
-    AeadAlgorithm, DEFAULT_KMS_TIMEOUT, EncryptedKvStore, EncryptedWatch, EncryptionConfig,
-    KEY_LEN, KmsEnvelopeOptions, KmsProvider, LocalKms, SecretKey, Transformer, TransformerChain,
+    AeadAlgorithm, DEFAULT_KMS_TIMEOUT, EncryptedKvStore, EncryptedWatch, KEY_LEN,
+    KmsEnvelopeOptions, KmsProvider, LocalKms, SecretKey, Transformer, TransformerChain,
 };
 use rk_mvcc_cacher::{MvccWatch, Snapshot};
 use rk_raft_store::ha::HaRaftStore;

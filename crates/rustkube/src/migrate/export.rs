@@ -34,6 +34,7 @@ use super::export_convert::{
 use super::export_manifest::{
     ExportManifest, MANIFEST_FORMAT_VERSION, corrupt_export, verify_export_bytes,
 };
+use super::export_secrets::SecretPipeline;
 use super::plan::{
     HEALTH_PROBE_KEY, Item, builtin_def, check_meta, decode_builtin, decode_typed, split_rest,
 };
@@ -72,6 +73,9 @@ pub enum SecretPolicy {
     /// undecrypted into a K3s snapshot.
     #[default]
     PlaintextOnly,
+    /// Decrypt RustKube KMS Secrets (optional) and re-encrypt into the target
+    /// K3s `EncryptionConfiguration` format (`identity`, `aescbc`, `aesgcm`).
+    Configured(Box<SecretPipeline>),
 }
 
 impl SecretPolicy {
@@ -80,6 +84,7 @@ impl SecretPolicy {
     pub fn mode_name(&self) -> String {
         match self {
             Self::PlaintextOnly => "identity".to_owned(),
+            Self::Configured(p) => p.mode_name(),
         }
     }
 
@@ -88,11 +93,12 @@ impl SecretPolicy {
     pub fn expected_prefix(&self) -> Option<String> {
         match self {
             Self::PlaintextOnly => None,
+            Self::Configured(p) => p.expected_prefix(),
         }
     }
 
     /// Decrypts `raw` if encrypted; returns `(plaintext, was_encrypted)`.
-    pub fn decrypt(&mut self, _storage_key: &[u8], raw: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    pub fn decrypt(&mut self, storage_key: &[u8], raw: &[u8]) -> Result<(Vec<u8>, bool), String> {
         match self {
             Self::PlaintextOnly => {
                 if raw.starts_with(b"k8s:enc:") {
@@ -103,13 +109,15 @@ impl SecretPolicy {
                 }
                 Ok((raw.to_vec(), false))
             }
+            Self::Configured(p) => p.decrypt(storage_key, raw),
         }
     }
 
     /// Encodes `plaintext` for K3s storage.
-    pub fn encrypt(&mut self, _storage_key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn encrypt(&mut self, storage_key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
         match self {
             Self::PlaintextOnly => Ok(plaintext.to_vec()),
+            Self::Configured(p) => p.encrypt(storage_key, plaintext),
         }
     }
 }

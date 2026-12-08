@@ -36,6 +36,7 @@ pub mod export;
 pub mod export_bolt;
 pub mod export_convert;
 pub mod export_manifest;
+pub mod export_secrets;
 pub mod hpa;
 pub mod plan;
 pub mod source;
