@@ -1,6 +1,7 @@
 //! Volume payloads and per-item `path` / `mode` validation (upstream
 //! `atomic_writer.go` `validatePath` + API validation parity).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
@@ -137,6 +138,38 @@ pub fn clean_item_path(path: &str) -> String {
 /// keys that clean to the same path, or a path that is both a file and a
 /// directory prefix of another.
 pub fn validate_payload(payload: &Payload) -> Result<Payload> {
+    validate_payload_cow(payload).map(Cow::into_owned)
+}
+
+/// `true` when [`clean_item_path`] would return `path` unchanged and
+/// non-empty: no empty and no `.` component (no allocation).
+fn is_clean_item_path(path: &str) -> bool {
+    path.split('/').all(|c| !c.is_empty() && c != ".")
+}
+
+/// [`validate_payload`] without copying a payload whose keys are already
+/// clean (plain item paths, and every payload a previous
+/// [`validate_payload`] returned): same checks, in the same order, with the
+/// same errors. A payload with any unclean key takes the copying path.
+///
+/// # Errors
+/// As [`validate_payload`].
+pub(crate) fn validate_payload_cow(payload: &Payload) -> Result<Cow<'_, Payload>> {
+    if !payload.keys().all(|k| is_clean_item_path(k)) {
+        return validate_payload_owned(payload).map(Cow::Owned);
+    }
+    // Every key cleans to itself, is non-empty and (map keys) unique, so
+    // the cleaned-empty and duplicate checks of the owned path can never
+    // fire and the cleaned map would equal `payload` key for key.
+    for (path, file) in payload {
+        validate_item_path(path)?;
+        validate_mode(path, file.mode)?;
+    }
+    reject_file_parents(payload)?;
+    Ok(Cow::Borrowed(payload))
+}
+
+fn validate_payload_owned(payload: &Payload) -> Result<Payload> {
     let mut clean = Payload::new();
     for (path, file) in payload {
         validate_item_path(path)?;
@@ -155,6 +188,13 @@ pub fn validate_payload(payload: &Payload) -> Result<Payload> {
             });
         }
     }
+    reject_file_parents(&clean)?;
+    Ok(clean)
+}
+
+/// Rejects a (cleaned) path that is both a file and a directory prefix of
+/// another, reporting the first offender in key order.
+fn reject_file_parents(clean: &Payload) -> Result<()> {
     for path in clean.keys() {
         let mut prefix = path.as_str();
         while let Some((parent, _)) = prefix.rsplit_once('/') {
@@ -167,11 +207,120 @@ pub fn validate_payload(payload: &Payload) -> Result<Payload> {
             prefix = parent;
         }
     }
-    Ok(clean)
+    Ok(())
 }
 
 /// The user-visible top-level name of a payload path (`a/b/c` → `a`).
 #[must_use]
 pub fn top_level(path: &str) -> &str {
     path.split_once('/').map_or(path, |(top, _)| top)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::{FileProjection, Payload, validate_payload, validate_payload_cow};
+    use crate::error::{Error, Result};
+
+    /// The pre-`Cow` `validate_payload`, verbatim, kept as the reference.
+    fn reference(payload: &Payload) -> Result<Payload> {
+        let mut clean = Payload::new();
+        for (path, file) in payload {
+            super::validate_item_path(path)?;
+            super::validate_mode(path, file.mode)?;
+            let cleaned = super::clean_item_path(path);
+            if cleaned.is_empty() {
+                return Err(Error::InvalidItemPath {
+                    path: path.clone(),
+                    reason: "cleans to an empty path",
+                });
+            }
+            if clean.insert(cleaned, file.clone()).is_some() {
+                return Err(Error::InvalidItemPath {
+                    path: path.clone(),
+                    reason: "duplicate path after cleaning",
+                });
+            }
+        }
+        for path in clean.keys() {
+            let mut prefix = path.as_str();
+            while let Some((parent, _)) = prefix.rsplit_once('/') {
+                if clean.contains_key(parent) {
+                    return Err(Error::InvalidItemPath {
+                        path: path.clone(),
+                        reason: "a parent directory of this path is also a file",
+                    });
+                }
+                prefix = parent;
+            }
+        }
+        Ok(clean)
+    }
+
+    fn payload(items: &[(&str, u32)]) -> Payload {
+        items
+            .iter()
+            .map(|(p, m)| {
+                (
+                    (*p).to_owned(),
+                    FileProjection::new(p.as_bytes().to_vec(), *m),
+                )
+            })
+            .collect()
+    }
+
+    /// Same result (payload or exact error) as the reference for clean,
+    /// unclean, conflicting and invalid payloads; borrowed exactly when
+    /// every key is already clean and validation succeeds.
+    #[test]
+    fn cow_validation_matches_reference() {
+        let deep = format!("{}d", "d/".repeat(super::MAX_PATH_DEPTH));
+        let long = "x".repeat(super::MAX_FILE_NAME_LENGTH + 1);
+        let cases = [
+            (payload(&[]), true),
+            (
+                payload(&[("token", 0o600), ("dir/sub/ca.crt", 0o644)]),
+                true,
+            ),
+            (payload(&[("a", 0o644), ("a/b", 0o644)]), true),
+            (payload(&[("a/b/c", 0o644), ("a/b", 0o644)]), true),
+            (
+                payload(&[("./token", 0o600), ("dir//sub/ca.crt", 0o644)]),
+                false,
+            ),
+            (payload(&[("a", 0o644), ("./a", 0o600)]), false),
+            (payload(&[("./a", 0o644), ("a/b", 0o644)]), false),
+            (payload(&[("a/", 0o644), ("b", 0o644)]), false),
+            (payload(&[("..data", 0o644)]), true),
+            (payload(&[("./..data", 0o644)]), false),
+            (payload(&[("a/../b", 0o644)]), true),
+            (payload(&[("/abs", 0o644)]), false),
+            (payload(&[("", 0o644)]), false),
+            (payload(&[(".", 0o644)]), false),
+            (payload(&[("./.", 0o644), ("z", 0o644)]), false),
+            (payload(&[("nul\0", 0o644)]), true),
+            (payload(&[(long.as_str(), 0o644)]), true),
+            (payload(&[(deep.as_str(), 0o644)]), true),
+            (payload(&[("a", 0o1000), ("b/..", 0o644)]), true),
+            (payload(&[("a", 0o644), ("b", 0o7777)]), true),
+            (payload(&[("./a", 0o644), ("b", 0o7777)]), false),
+        ];
+        for (i, (p, clean_keys)) in cases.iter().enumerate() {
+            let want = format!("{:?}", reference(p));
+            assert_eq!(format!("{:?}", validate_payload(p)), want, "case {i}");
+            let cow = validate_payload_cow(p);
+            let borrowed = matches!(cow, Ok(Cow::Borrowed(_)));
+            assert_eq!(
+                format!("{:?}", cow.map(Cow::into_owned)),
+                want,
+                "case {i} (cow)"
+            );
+            assert_eq!(
+                borrowed,
+                *clean_keys && reference(p).is_ok(),
+                "case {i}: borrowed"
+            );
+        }
+    }
 }

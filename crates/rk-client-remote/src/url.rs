@@ -2,6 +2,7 @@
 
 use core::fmt::Write as _;
 
+use bytes::Bytes;
 use rk_client_api::{
     ClientError, CollectionRef, CreateOptions, DeleteCollectionOptions, DeleteOptions, GetOptions,
     ListOptions, ObjectRef, PatchOptions, Subresource, UpdateOptions, WatchOptions,
@@ -113,8 +114,16 @@ fn append_validated_path(base_url: &str, raw_api_path: &str) -> String {
     url
 }
 
-fn finish_uri(url: &str) -> Result<http::Uri, ClientError> {
-    url.parse::<http::Uri>().map_err(|e| {
+/// Parses the finished request URL into an [`http::Uri`] that shares the
+/// URL's own buffer: `Uri::from_maybe_shared(Bytes)` runs the exact parser
+/// `str::parse::<Uri>` uses (which first copies the string into a fresh
+/// `Bytes`), so the URI and any parse error are identical, minus one URL
+/// copy per request.
+fn finish_uri(url: String) -> Result<http::Uri, ClientError> {
+    let buf = Bytes::from(url);
+    http::Uri::from_maybe_shared(buf.clone()).map_err(|e| {
+        // `buf` came from a `String`, so it is always valid UTF-8.
+        let url = core::str::from_utf8(&buf).unwrap_or_default();
         let safe = crate::config::sanitize_url_for_display(url);
         ClientError::invalid_argument(format!("invalid request URI {safe:?}: {e}"))
     })
@@ -147,7 +156,7 @@ pub(crate) fn build_raw_path_uri(base_url: &str, api_path: &str) -> Result<http:
         }
     }
     let url = append_validated_path(base_url, api_path);
-    finish_uri(&url)
+    finish_uri(url)
 }
 
 /// Builds the full request [`http::Uri`] for a `GET` single-object operation.
@@ -164,7 +173,7 @@ pub(crate) fn build_get_uri(
     let mut url = append_validated_path(base_url, &path);
     let mut q = QueryBuilder::new(&mut url);
     q.push_str("resourceVersion", &opts.resource_version);
-    finish_uri(&url)
+    finish_uri(url)
 }
 
 /// Appends [`ListOptions`] query parameters onto `q`.
@@ -202,7 +211,7 @@ pub(crate) fn build_list_uri(
     let mut url = append_validated_path(base_url, &path);
     let mut q = QueryBuilder::new(&mut url);
     append_list_query(&mut q, opts);
-    finish_uri(&url)
+    finish_uri(url)
 }
 
 /// Builds the full request [`http::Uri`] for a `WATCH` collection operation.
@@ -232,7 +241,7 @@ pub(crate) fn build_watch_uri(
         q.push_bool("sendInitialEvents", send_initial);
     }
     q.push_str("shardSelector", &opts.shard_selector);
-    finish_uri(&url)
+    finish_uri(url)
 }
 
 /// Builds the full request [`http::Uri`] for a `POST` create or create-subresource operation.
@@ -248,7 +257,7 @@ pub(crate) fn build_create_uri(
     }
     q.push_str("fieldManager", &opts.field_manager);
     q.push_str("fieldValidation", &opts.field_validation);
-    finish_uri(&url)
+    finish_uri(url)
 }
 
 /// Builds the full request [`http::Uri`] for a `PUT` update or update-subresource operation.
@@ -269,7 +278,7 @@ pub(crate) fn build_update_uri(
     }
     q.push_str("fieldManager", &opts.field_manager);
     q.push_str("fieldValidation", &opts.field_validation);
-    finish_uri(&url)
+    finish_uri(url)
 }
 
 /// Builds the full request [`http::Uri`] for a `PATCH` or patch-subresource operation.
@@ -293,7 +302,7 @@ pub(crate) fn build_patch_uri(
     }
     q.push_str("fieldManager", &opts.field_manager);
     q.push_str("fieldValidation", &opts.field_validation);
-    finish_uri(&url)
+    finish_uri(url)
 }
 
 fn append_delete_query(q: &mut QueryBuilder<'_>, opts: &DeleteOptions) {
@@ -327,7 +336,7 @@ pub(crate) fn build_delete_uri(
     let mut url = append_validated_path(base_url, &path);
     let mut q = QueryBuilder::new(&mut url);
     append_delete_query(&mut q, opts);
-    finish_uri(&url)
+    finish_uri(url)
 }
 
 /// Builds the full request [`http::Uri`] for a `DELETE` collection operation.
@@ -341,5 +350,5 @@ pub(crate) fn build_delete_collection_uri(
     let mut q = QueryBuilder::new(&mut url);
     append_list_query(&mut q, &opts.list);
     append_delete_query(&mut q, &opts.delete);
-    finish_uri(&url)
+    finish_uri(url)
 }

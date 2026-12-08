@@ -3,6 +3,7 @@
 //! fd-only primitives anchored at the kubelet root fd; nothing is removed
 //! while the mount table still shows a mount at or beneath it.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
 
@@ -370,7 +371,9 @@ pub(crate) fn teardown_builtin(
             ),
         ));
     }
-    let mut mounts = mounts.clone();
+    // Borrowed unless the tmpfs is unmounted below: no per-teardown deep
+    // copy of the whole node mount table.
+    let mut mounts = Cow::Borrowed(mounts);
     if mounts.is_mount_point(&dir) {
         let parent =
             rk_mount::resolve_internal_in_root(root, &paths.rel_pod_plugin_dir(pod, plugin))?;
@@ -386,7 +389,7 @@ pub(crate) fn teardown_builtin(
         if let Some(tmpfs) = TmpfsMount::adopt(parent.fd(), &fd, &want)? {
             tmpfs.mount.unmount()?;
         }
-        mounts = mounts.without(&dir);
+        mounts = Cow::Owned(mounts.without(&dir));
     }
     cleanup_pod_volume(root, paths, &mounts, pod, plugin, spec_name)
 }
@@ -449,4 +452,51 @@ pub(crate) fn has_only_manager_layout(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::path::PathBuf;
+
+    use crate::mountinfo::{MountTable, probe};
+    use crate::paths::KubeletPaths;
+    use crate::types::{PodUid, VolumePlugin};
+
+    /// Probe: [`MountTable`] entries deep-copied by one built-in volume
+    /// teardown (`emptyDir`, not a mount point) against a 256-entry table
+    /// of unrelated mounts. Temp-dir only; nothing is mounted or unmounted.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn teardown_builtin_table_clone_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = KubeletPaths::new(tmp.path());
+        let root = File::open(tmp.path()).unwrap();
+        let pod = PodUid::new("probe-pod").unwrap();
+        let dir = paths.pod_volume_dir(&pod, VolumePlugin::EmptyDir, "scratch");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/file"), b"x").unwrap();
+        let mounts = MountTable::from_mount_points(
+            (0..256).map(|i| PathBuf::from(format!("/var/lib/other/{i}/mount"))),
+        );
+        probe::take_entries_cloned();
+        super::teardown_builtin(
+            &root,
+            &paths,
+            &mounts,
+            &pod,
+            VolumePlugin::EmptyDir,
+            "scratch",
+        )
+        .unwrap();
+        let n = probe::take_entries_cloned();
+        assert!(!dir.exists(), "the volume dir was removed");
+        assert_eq!(mounts.entries().len(), 256);
+
+        const TEARDOWN_TABLE_CLONE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= TEARDOWN_TABLE_CLONE_BUDGET,
+            "TEARDOWN_TABLE_CLONE measured {n}"
+        );
+    }
 }

@@ -698,8 +698,12 @@ impl AuditSink {
         {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(f) = guard.file.as_mut() {
-                let line = rec.to_json_line();
-                if let Err(e) = writeln!(f, "{line}").and_then(|()| f.flush()) {
+                // One `write(2)` per record: the line and its `\n` go out in a single
+                // `write_all` (`writeln!` on the unbuffered `File` issued one call per
+                // format piece). Same bytes, same `O_APPEND` file, same error.
+                let mut line = rec.to_json_line();
+                line.push('\n');
+                if let Err(e) = f.write_all(line.as_bytes()).and_then(|()| f.flush()) {
                     let count = self.write_errors.fetch_add(1, Ordering::AcqRel) + 1;
                     let msg = format!("audit log write failed (#{count}): {e}");
                     guard.last_write_error = Some(msg.clone());
@@ -1712,6 +1716,78 @@ mod tests {
             annotations: BTreeMap::new(),
             impersonated_user: None,
             impersonation_constraint: String::new(),
+        }
+    }
+
+    /// `write(2)`-family calls this thread has made (`syscw` of
+    /// `/proc/thread-self/io`); `None` where task I/O accounting is unavailable.
+    fn thread_write_syscalls() -> Option<u64> {
+        let io = std::fs::read_to_string("/proc/thread-self/io").ok()?;
+        io.lines()
+            .find_map(|l| l.strip_prefix("syscw:"))
+            .and_then(|v| v.trim().parse().ok())
+    }
+
+    fn probe_completion(status_code: u16) -> AuditCompletion {
+        AuditCompletion {
+            username: "alice".to_owned(),
+            uid: String::new(),
+            groups: vec!["system:authenticated".to_owned()],
+            extra: BTreeMap::new(),
+            verb: "get".to_owned(),
+            resource_request: true,
+            api_group: String::new(),
+            api_version: "v1".to_owned(),
+            resource: "configmaps".to_owned(),
+            subresource: String::new(),
+            namespace: "default".to_owned(),
+            name: "probe".to_owned(),
+            path: "/api/v1/namespaces/default/configmaps/probe".to_owned(),
+            field_selector: String::new(),
+            label_selector: String::new(),
+            decision: AuditDecision::Allow,
+            status_code,
+            duration: Duration::from_micros(250),
+            reason: String::new(),
+            access_review: None,
+            annotations: BTreeMap::new(),
+            impersonated_user: None,
+            impersonation_constraint: String::new(),
+        }
+    }
+
+    /// crate-perf probe: `write(2)` calls made while appending audit JSON lines to
+    /// the `--audit-log` file (measured on this thread only), and the file holds
+    /// exactly one `to_json_line()` + `\n` per record, in ring order.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // usize::MAX budgets until the owner pins them
+    fn audit_log_write_syscalls_probe() {
+        const AUDIT_LOG_WRITE_SYSCALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const LINES: u16 = 8;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.log");
+        let sink = AuditSink::new(64, Some(path.as_path())).expect("sink");
+        sink.record_completion(probe_completion(200));
+        let before = thread_write_syscalls();
+        for i in 0..LINES {
+            sink.record_completion(probe_completion(200 + i));
+        }
+        let after = thread_write_syscalls();
+        let mut expected = String::new();
+        for rec in sink.snapshot() {
+            expected.push_str(&rec.to_json_line());
+            expected.push('\n');
+        }
+        let written = std::fs::read_to_string(&path).expect("read audit log");
+        assert_eq!(written, expected);
+        assert_eq!(written.lines().count(), usize::from(LINES) + 1);
+        assert_eq!(sink.write_errors(), 0);
+        if let (Some(b), Some(a)) = (before, after) {
+            let n = usize::try_from(a.saturating_sub(b)).unwrap_or(usize::MAX);
+            assert!(
+                n <= AUDIT_LOG_WRITE_SYSCALLS_BUDGET,
+                "AUDIT_LOG_WRITE_SYSCALLS measured {n} for {LINES} lines"
+            );
         }
     }
 

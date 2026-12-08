@@ -247,7 +247,16 @@ fn columns() -> Value {
     ])
 }
 
-fn row(cells: Value, meta: &ObjectMeta, obj: Value, include: IncludeObject, mv: &str) -> Value {
+/// One `Table` row. `obj` (the full object as a JSON value: a whole
+/// serialization of the document) is built only for
+/// [`IncludeObject::Object`], never for the default `Metadata` or `None`.
+fn row(
+    cells: Value,
+    meta: &ObjectMeta,
+    obj: impl FnOnce() -> Value,
+    include: IncludeObject,
+    mv: &str,
+) -> Value {
     let mut r = Map::new();
     r.insert("cells".to_owned(), cells);
     match include {
@@ -256,7 +265,7 @@ fn row(cells: Value, meta: &ObjectMeta, obj: Value, include: IncludeObject, mv: 
             r.insert("object".to_owned(), partial_object_metadata(meta, mv));
         }
         IncludeObject::Object => {
-            r.insert("object".to_owned(), obj);
+            r.insert("object".to_owned(), obj());
         }
     }
     Value::Object(r)
@@ -279,7 +288,7 @@ pub fn node_table(items: &[NodeMetrics], include: IncludeObject, meta_api_versio
         .iter()
         .map(|n| {
             let cells = json!([n.metadata.name, n.usage.cpu, n.usage.memory, n.window]);
-            let obj = serde_json::to_value(n).unwrap_or(Value::Null);
+            let obj = || serde_json::to_value(n).unwrap_or(Value::Null);
             row(cells, &n.metadata, obj, include, meta_api_version)
         })
         .collect();
@@ -302,7 +311,7 @@ pub fn pod_table(
                 memory_quantity(*mem),
                 p.window
             ]);
-            let obj = serde_json::to_value(p).unwrap_or(Value::Null);
+            let obj = || serde_json::to_value(p).unwrap_or(Value::Null);
             row(cells, &p.metadata, obj, include, meta_api_version)
         })
         .collect();

@@ -50,7 +50,7 @@ use rk_mount::{
 };
 
 use crate::error::{Error, Result};
-use crate::payload::{FileProjection, Payload, top_level, validate_payload};
+use crate::payload::{FileProjection, Payload, top_level, validate_payload_cow};
 
 /// The `..data` symlink name.
 pub const DATA_DIR_NAME: &str = "..data";
@@ -378,7 +378,9 @@ impl AtomicWriter {
         now: SystemTime,
         mut on_staged: impl FnMut(BorrowedFd<'_>) -> Result<()>,
     ) -> Result<WriteOutcome> {
-        let payload = validate_payload(payload)?;
+        // Borrowed (no copy of every file's bytes) when the keys are already
+        // clean, e.g. a payload the kubelet validated before handing it over.
+        let payload = validate_payload_cow(payload)?;
         // A `..data` symlink retargeted out of band to something that is not
         // a generation (e.g. an ordinary directory `oops`, a non-UTF-8 name)
         // is healed, not fatal: a fresh generation is staged and `..data` is
@@ -582,6 +584,9 @@ impl AtomicWriter {
         }
         let gen_fd = open_dir_nofollow(self.dir.as_fd(), gen_name)
             .map_err(Error::sys("openat(generation)"))?;
+        // One read buffer for every file (cleared per file), instead of a
+        // fresh allocation per file.
+        let mut have = Vec::new();
         for (path, want) in payload {
             let Ok(fd) = open_beneath(&gen_fd, path, OFlags::RDONLY | OFlags::NOFOLLOW) else {
                 return Ok(false);
@@ -594,7 +599,8 @@ impl AtomicWriter {
             {
                 return Ok(false);
             }
-            let mut have = Vec::with_capacity(want.data.len());
+            have.clear();
+            have.reserve(want.data.len());
             std::fs::File::from(fd)
                 .read_to_end(&mut have)
                 .map_err(|e| io_err("read", &e))?;

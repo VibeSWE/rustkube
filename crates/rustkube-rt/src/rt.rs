@@ -1312,7 +1312,11 @@ impl Rt {
         }
         self.retry_busy();
         self.wake_waiters();
-        for i in self.conns.indices() {
+        // Runs after every epoll wakeup (each container log read): walk the slot
+        // range in place instead of collecting `Conns::indices` into a `Vec`.
+        // `after_flow` only ever closes a slot, so the range cannot grow under us
+        // and closed slots are skipped exactly as before.
+        for i in 0..self.conns.slot_count() {
             let flow = match self.conns.get_mut(i) {
                 Some(c) if c.next_seq.is_some() => c.pump_events(&self.journal, &mut self.scratch),
                 _ => continue,

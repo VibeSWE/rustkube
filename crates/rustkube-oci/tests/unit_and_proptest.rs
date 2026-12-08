@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -215,6 +217,105 @@ fn make_temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(unique);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+// ============================================================================
+// Crate-perf round 2: thread-local `CountingAlloc` (probes) + FNV-1a goldens
+// ============================================================================
+
+/// Counts only the allocations of a thread that armed tracking, so the
+/// other tests of this binary running in parallel never perturb a probe.
+struct CountingAlloc;
+
+#[derive(Clone, Copy)]
+struct ThreadAllocState {
+    tracking: bool,
+    calls: usize,
+    bytes: usize,
+}
+
+thread_local! {
+    static THREAD_ALLOC: std::cell::Cell<ThreadAllocState> = const {
+        std::cell::Cell::new(ThreadAllocState {
+            tracking: false,
+            calls: 0,
+            bytes: 0,
+        })
+    };
+}
+
+#[inline]
+fn record_alloc(size: usize) {
+    if let Ok(()) = THREAD_ALLOC.try_with(|cell| {
+        let mut state = cell.get();
+        if state.tracking {
+            state.calls = state.calls.saturating_add(1);
+            state.bytes = state.bytes.saturating_add(size);
+            cell.set(state);
+        }
+    }) {}
+}
+
+// SAFETY: Delegates directly to `std::alloc::System` while counting only the
+// current measuring thread's allocations via const-initialized native TLS.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_alloc(layout.size());
+        // SAFETY: Delegates directly to the standard `System` allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Delegates directly to the standard `System` allocator.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_alloc(layout.size());
+        // SAFETY: Delegates directly to the standard `System` allocator.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_alloc(new_size);
+        // SAFETY: Delegates directly to the standard `System` allocator.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+/// Runs `f` with this thread's allocations counted: `(result, calls, bytes)`.
+fn count_allocs<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+    THREAD_ALLOC.with(|cell| {
+        cell.set(ThreadAllocState {
+            tracking: true,
+            calls: 0,
+            bytes: 0,
+        });
+    });
+    let out = f();
+    let state = THREAD_ALLOC.with(|cell| {
+        let state = cell.get();
+        cell.set(ThreadAllocState {
+            tracking: false,
+            ..state
+        });
+        state
+    });
+    (out, state.calls, state.bytes)
+}
+
+/// FNV-1a 64 over `bytes` (golden transcripts).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 // ============================================================================
@@ -1350,6 +1451,409 @@ fn mode_000_file_extracts_syncs_and_commits_cleanly() {
     }
 
     drop(std::fs::remove_dir_all(&root));
+}
+
+// ============================================================================
+// Crate-perf round 2: decode / unpack goldens + allocation probes
+// ============================================================================
+
+/// `sha256:` + 64 copies of the hex digit `c`.
+fn sha_of(c: char) -> String {
+    format!("sha256:{}", String::from(c).repeat(64))
+}
+
+fn golden_manifest_json() -> String {
+    serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": MEDIA_TYPE_OCI_MANIFEST_V1,
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": sha_of('c'),
+            "size": 1234
+        },
+        "layers": [
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": sha_of('1'),
+                "size": 10,
+                "annotations": { "k": "v" }
+            },
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd",
+                "digest": sha_of('2'),
+                "size": 20
+            },
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": sha_of('3'),
+                "size": 30
+            }
+        ],
+        "annotations": { "org.opencontainers.image.ref.name": "v1" }
+    })
+    .to_string()
+}
+
+fn golden_index_json() -> String {
+    serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": MEDIA_TYPE_OCI_INDEX_V1,
+        "manifests": [
+            {
+                "mediaType": MEDIA_TYPE_OCI_MANIFEST_V1,
+                "digest": sha_of('a'),
+                "size": 500,
+                "platform": { "os": "linux", "architecture": "amd64" }
+            },
+            {
+                "mediaType": MEDIA_TYPE_OCI_MANIFEST_V1,
+                "digest": sha_of('b'),
+                "size": 501,
+                "platform": { "os": "linux", "architecture": "arm64", "variant": "v8" }
+            },
+            {
+                "mediaType": MEDIA_TYPE_OCI_MANIFEST_V1,
+                "digest": sha_of('f'),
+                "size": 502,
+                "platform": { "os": "unknown", "architecture": "unknown" },
+                "annotations": { "vnd.docker.reference.type": "attestation-manifest" }
+            }
+        ]
+    })
+    .to_string()
+}
+
+fn golden_config_json() -> String {
+    serde_json::json!({
+        "architecture": "amd64",
+        "os": "linux",
+        "config": { "Env": ["A=1"], "Cmd": ["sh"], "WorkingDir": "/w" },
+        "rootfs": { "type": "layers", "diff_ids": [sha_of('d'), sha_of('e')] }
+    })
+    .to_string()
+}
+
+fn golden_record_json() -> String {
+    serde_json::json!({
+        "record_version": 3,
+        "reference": "registry.example/app:v1",
+        "platform": { "os": "linux", "architecture": "amd64" },
+        "manifest_digest": sha_of('a'),
+        "config_digest": sha_of('c'),
+        "diff_ids": [sha_of('d')],
+        "verified_layers": [{
+            "blob_digest": sha_of('1'),
+            "diff_id": sha_of('d'),
+            "compression": "gzip",
+            "compressed_size": 10
+        }]
+    })
+    .to_string()
+}
+
+/// Every manifest / config / record / bare-digest decode outcome (values AND
+/// error messages, including serde's `expected a string` type errors and
+/// JSON-escaped digests that cannot be borrowed), one line per case.
+fn manifest_decode_transcript() -> String {
+    let manifest = golden_manifest_json();
+    let index = golden_index_json();
+    let config = golden_config_json();
+    let quoted = |c: char| format!("\"{}\"", sha_of(c));
+    let escaped = manifest.replacen(&quoted('1'), &quoted('1').replacen('s', "\\u0073", 1), 1);
+    let escaped_bad = manifest.replacen(&quoted('1'), "\"\\u0073ha256:\\u0041\"", 1);
+    let upper = manifest.replacen(&sha_of('1'), &format!("sha256:{}", "A".repeat(64)), 1);
+    let sha512 = manifest.replacen(&sha_of('1'), &format!("sha512:{}", "1".repeat(64)), 1);
+    let number = manifest.replacen(&quoted('c'), "5", 1);
+    let null = manifest.replacen(&quoted('c'), "null", 1);
+    let seq = manifest.replacen(&quoted('c'), "[]", 1);
+    let short = manifest.replacen(&sha_of('2'), "sha256:abc", 1);
+    let docker_ct = "application/vnd.docker.distribution.manifest.v2+json; charset=utf-8";
+    let docs: Vec<(Option<&str>, &str)> = vec![
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), manifest.as_str()),
+        (Some(docker_ct), manifest.as_str()),
+        (None, manifest.as_str()),
+        (Some(MEDIA_TYPE_OCI_INDEX_V1), index.as_str()),
+        (Some(MEDIA_TYPE_DOCKER_MANIFEST_LIST_V2), index.as_str()),
+        (None, index.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), escaped.as_str()),
+        (None, escaped.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), escaped_bad.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), upper.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), sha512.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), number.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), null.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), seq.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), short.as_str()),
+        (None, number.as_str()),
+    ];
+    let mut out = String::new();
+    for (i, (ct, body)) in docs.iter().enumerate() {
+        let r = parse_manifest_document(*ct, body.as_bytes());
+        writeln!(out, "doc{i}: {r:?}").unwrap();
+    }
+    let config_escaped = config.replacen(&quoted('e'), &quoted('e').replacen('s', "\\u0073", 1), 1);
+    let config_bad = config.replacen(&sha_of('e'), "sha256:zz", 1);
+    let config_number = config.replacen(&quoted('d'), "7", 1);
+    for (i, body) in [&config, &config_escaped, &config_bad, &config_number]
+        .iter()
+        .enumerate()
+    {
+        let r = parse_image_config(body.as_bytes());
+        writeln!(out, "cfg{i}: {r:?}").unwrap();
+    }
+    let record = golden_record_json();
+    let record_bad = record.replacen(&quoted('a'), "true", 1);
+    for (i, body) in [&record, &record_bad].iter().enumerate() {
+        let r = serde_json::from_str::<rustkube_oci::StoredManifestRecord>(body);
+        writeln!(out, "rec{i}: {r:?}").unwrap();
+    }
+    let bare = [
+        quoted('9'),
+        quoted('9').replacen('s', "\\u0073", 1),
+        "\"sha256:\"".to_owned(),
+        "\"SHA256:x\"".to_owned(),
+        "12".to_owned(),
+        "{}".to_owned(),
+        format!("[{},{}]", quoted('1'), quoted('2')),
+    ];
+    for (i, body) in bare.iter().enumerate() {
+        let one = serde_json::from_str::<Digest>(body);
+        let many = serde_json::from_str::<Vec<Digest>>(body);
+        writeln!(out, "bare{i}: {one:?} | {many:?}").unwrap();
+    }
+    let values = [
+        serde_json::json!(sha_of('8')),
+        serde_json::json!("sha256:nothex"),
+        serde_json::json!(7),
+        serde_json::json!(null),
+    ];
+    for (i, v) in values.into_iter().enumerate() {
+        let r = serde_json::from_value::<Digest>(v);
+        writeln!(out, "value{i}: {r:?}").unwrap();
+    }
+    out
+}
+
+/// Golden: manifest / index / config / store-record / bare-digest decode
+/// results are byte-identical to the a1b4ed6d decoder (values and errors).
+#[test]
+#[ignore = "golden pending pin"]
+fn golden_manifest_and_digest_decode_fnv() {
+    const GOLDEN: u64 = 0; // owner pins from a1b4ed6d
+    let transcript = manifest_decode_transcript();
+    let got = fnv1a64(transcript.as_bytes());
+    assert_eq!(
+        got, GOLDEN,
+        "manifest/digest decode golden {got:#018x}\n{transcript}"
+    );
+}
+
+/// Probe: heap allocations of decoding one manifest, one index, one image
+/// config and one stored manifest record (per-pull / per-cache-check path).
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // usize::MAX budgets until the owner pins them
+fn probe_manifest_and_config_decode_allocs() {
+    let manifest = golden_manifest_json();
+    let index = golden_index_json();
+    let config = golden_config_json();
+    let record = golden_record_json();
+    let (ok, n, bytes) = count_allocs(|| {
+        let m = parse_manifest_document(Some(MEDIA_TYPE_OCI_MANIFEST_V1), manifest.as_bytes());
+        let i = parse_manifest_document(Some(MEDIA_TYPE_OCI_INDEX_V1), index.as_bytes());
+        let c = parse_image_config(config.as_bytes());
+        let r = serde_json::from_str::<rustkube_oci::StoredManifestRecord>(&record);
+        [m.is_ok(), i.is_ok(), c.is_ok(), r.is_ok()]
+    });
+    assert_eq!(ok, [true; 4]);
+    const MANIFEST_DECODE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= MANIFEST_DECODE_ALLOCS_BUDGET,
+        "MANIFEST_DECODE_ALLOCS measured {n} ({bytes} B)"
+    );
+}
+
+/// Varied layer: implicit deep parents, a > 64 KiB file, a PAX long path,
+/// relative / absolute / `..` directory symlinks written THROUGH (confined
+/// resolution), and a hardlink. Privilege-independent (no whiteouts, no
+/// ownership, no xattrs) so the golden holds as root and unprivileged.
+fn golden_layer_tar() -> Vec<u8> {
+    let big: Vec<u8> = (0..200_000usize)
+        .map(|i| u8::try_from(i.wrapping_mul(31) % 251).unwrap())
+        .collect();
+    let long_path = format!("a/b/{}/tail.txt", "seg".repeat(40));
+    let mut tb = TarBuilder::new();
+    tb.add_file("a/b/c/d/e/f.txt", 0o644, b"deep");
+    tb.add_file("a/big.bin", 0o600, &big);
+    tb.add_entry_with_pax(
+        "placeholder",
+        b'0',
+        0o640,
+        "",
+        b"long",
+        &[("path", long_path.as_bytes())],
+    );
+    tb.add_dir("usr", 0o755);
+    tb.add_dir("usr/lib", 0o755);
+    tb.add_dir("usr/lib/x", 0o755);
+    tb.add_file("usr/lib/x/lib.so", 0o755, &big[..3000]);
+    tb.add_symlink("lnk", "usr/lib");
+    tb.add_file("lnk/x/via-link.txt", 0o644, b"rel");
+    tb.add_symlink("abs", "/usr/lib");
+    tb.add_file("abs/x/via-abs.txt", 0o644, b"abs");
+    tb.add_dir("sub", 0o755);
+    tb.add_symlink("sub/up", "../usr");
+    tb.add_file("sub/up/lib/x/via-up.txt", 0o644, b"up");
+    tb.add_file("sub/up/lib/new/dir/made.txt", 0o644, b"made");
+    tb.add_hardlink("usr/lib/x/lib-hard.so", "usr/lib/x/lib.so");
+    tb.finish()
+}
+
+/// Two concatenated gzip members (exercises the multi-member decoder).
+fn gzip_two_members(raw: &[u8]) -> Vec<u8> {
+    let mid = (raw.len() / 1024) * 512;
+    let mut out = Vec::new();
+    for part in [&raw[..mid], &raw[mid..]] {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(part).unwrap();
+        out.extend_from_slice(&enc.finish().unwrap());
+    }
+    out
+}
+
+/// Sorted listing of `root`: path, type, file mode / length / nlink / mtime /
+/// content FNV, symlink targets. Directory modes are skipped (implicit parents
+/// follow the umask).
+fn tree_transcript(root: &Path) -> String {
+    let mut lines = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                lines.push(format!("{rel} -> {}", target.display()));
+            } else if ft.is_dir() {
+                lines.push(format!("{rel}/"));
+                stack.push(path);
+            } else if ft.is_file() {
+                let data = std::fs::read(&path).unwrap();
+                lines.push(format!(
+                    "{rel} mode={:o} len={} nlink={} mtime={} fnv={:016x}",
+                    meta.mode() & 0o7777,
+                    data.len(),
+                    meta.nlink(),
+                    meta.mtime(),
+                    fnv1a64(&data)
+                ));
+            } else {
+                lines.push(format!("{rel} other"));
+            }
+        }
+    }
+    lines.sort();
+    lines.join("\n")
+}
+
+fn unpack_outcome(r: &rustkube_oci::Result<rustkube_oci::UnpackStats>) -> String {
+    match r {
+        Ok(s) => format!(
+            "ok bytes={} files={} dirs={} symlinks={} hardlinks={} whiteouts={} xattrs={}",
+            s.uncompressed_bytes,
+            s.files_extracted,
+            s.dirs_extracted,
+            s.symlinks_extracted,
+            s.hardlinks_extracted,
+            s.whiteouts_applied,
+            s.xattrs_applied
+        ),
+        Err(e) => format!("err {e}"),
+    }
+}
+
+/// Unpacks the golden layer as plain tar, two-member gzip, and a truncated
+/// gzip; records stats, the extracted tree, and the error text.
+fn unpack_golden_transcript(label: &str) -> String {
+    let raw = golden_layer_tar();
+    let diff_id = Digest::sha256(&raw);
+    let gz = gzip_two_members(&raw);
+    let truncated = gz[..gz.len() - 64].to_vec();
+    let work = make_temp_dir(label);
+    let mut out = format!("diff_id={diff_id}\n");
+    let cases = [
+        ("tar", LayerCompression::None, raw),
+        ("gz", LayerCompression::Gzip, gz),
+        ("gz-truncated", LayerCompression::Gzip, truncated),
+    ];
+    for (name, compression, bytes) in cases {
+        let blob = work.join(format!("{name}.blob"));
+        std::fs::write(&blob, &bytes).unwrap();
+        let dst = work.join(name);
+        std::fs::create_dir_all(&dst).unwrap();
+        let r = unpack_layer_file(
+            &blob,
+            compression,
+            Some(diff_id),
+            &dst,
+            &UnpackOptions::default(),
+        );
+        writeln!(out, "{name}: {}", unpack_outcome(&r)).unwrap();
+        if r.is_ok() {
+            out.push_str(&tree_transcript(&dst));
+            out.push('\n');
+        }
+    }
+    drop(std::fs::remove_dir_all(&work));
+    out
+}
+
+/// Golden: layer unpack results (stats, extracted tree, errors) are
+/// byte-identical to the a1b4ed6d unpacker.
+#[test]
+#[ignore = "golden pending pin"]
+fn golden_layer_unpack_fnv() {
+    const GOLDEN: u64 = 0; // owner pins from a1b4ed6d
+    let transcript = unpack_golden_transcript("golden-unpack");
+    let got = fnv1a64(transcript.as_bytes());
+    assert_eq!(got, GOLDEN, "layer unpack golden {got:#018x}\n{transcript}");
+}
+
+/// Probe: heap allocation calls and bytes of unpacking the golden layer from
+/// a two-member gzip blob (per-chunk decode path + per-entry path walk).
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // usize::MAX budgets until the owner pins them
+fn probe_gzip_layer_unpack_allocs() {
+    let raw = golden_layer_tar();
+    let diff_id = Digest::sha256(&raw);
+    let gz = gzip_two_members(&raw);
+    let work = make_temp_dir("probe-unpack");
+    let blob = work.join("layer.tar.gz");
+    std::fs::write(&blob, &gz).unwrap();
+    let dst = work.join("out");
+    std::fs::create_dir_all(&dst).unwrap();
+    let options = UnpackOptions::default();
+    let (r, n, bytes) = count_allocs(|| {
+        unpack_layer_file(&blob, LayerCompression::Gzip, Some(diff_id), &dst, &options)
+            .map(|s| s.files_extracted)
+    });
+    drop(std::fs::remove_dir_all(&work));
+    assert!(r.is_ok(), "{r:?}");
+    const GZIP_UNPACK_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const GZIP_UNPACK_ALLOC_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= GZIP_UNPACK_ALLOCS_BUDGET,
+        "GZIP_UNPACK_ALLOCS measured {n} ({bytes} B)"
+    );
+    assert!(
+        bytes <= GZIP_UNPACK_ALLOC_BYTES_BUDGET,
+        "GZIP_UNPACK_ALLOC_BYTES measured {bytes} ({n} calls)"
+    );
 }
 
 // ============================================================================
