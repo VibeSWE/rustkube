@@ -437,10 +437,10 @@ fn resolve_endpoints(
         }
     }
 
-    let internal = select_policy_endpoints(internal_policy, config.node_zone.is_some(), &buckets);
-    let external = select_policy_endpoints(external_policy, config.node_zone.is_some(), &buckets);
-    let cluster =
-        select_policy_endpoints(TrafficPolicy::Cluster, config.node_zone.is_some(), &buckets);
+    let has_node_zone = config.node_zone.is_some();
+    let internal = select_policy_endpoints(internal_policy, has_node_zone, &mut buckets);
+    let external = select_policy_endpoints(external_policy, has_node_zone, &mut buckets);
+    let cluster = select_policy_endpoints(TrafficPolicy::Cluster, has_node_zone, &mut buckets);
     let local_ready_ips = collect_unique_local_ips(&buckets);
 
     ResolvedEndpoints {
@@ -517,17 +517,27 @@ fn classify_endpoint(
     }
 }
 
+/// Returns the sorted, deduplicated endpoints `policy` routes to.
+///
+/// The chosen bucket is sorted and deduplicated **in place** before it is
+/// copied, so a bucket shared by several traffic classes (`primary_all` serves
+/// internal, external and cluster-wide traffic under the default `Cluster`
+/// policies) is fully sorted once per `ServicePort`; a repeat sort of the
+/// already sorted run is a linear scan. The returned contents are identical to
+/// sorting and deduplicating a fresh copy of the bucket, because equal
+/// [`BackendEndpoint`]s are indistinguishable. Bucket order is not otherwise
+/// observed (`collect_unique_local_ips` builds a set).
 fn select_policy_endpoints(
     policy: TrafficPolicy,
     has_node_zone: bool,
-    buckets: &EndpointBuckets,
+    buckets: &mut EndpointBuckets,
 ) -> Vec<BackendEndpoint> {
-    let mut chosen = match policy {
+    let chosen = match policy {
         TrafficPolicy::Local => {
             if !buckets.primary_local.is_empty() {
-                buckets.primary_local.clone()
+                &mut buckets.primary_local
             } else {
-                buckets.terminating_local.clone()
+                &mut buckets.terminating_local
             }
         }
         TrafficPolicy::Cluster => {
@@ -538,18 +548,18 @@ fn select_policy_endpoints(
                     && buckets.all_primary_have_zone_hints
                     && !buckets.primary_zone_hinted.is_empty()
                 {
-                    buckets.primary_zone_hinted.clone()
+                    &mut buckets.primary_zone_hinted
                 } else {
-                    buckets.primary_all.clone()
+                    &mut buckets.primary_all
                 }
             } else {
-                buckets.terminating_all.clone()
+                &mut buckets.terminating_all
             }
         }
     };
     chosen.sort_unstable();
     chosen.dedup();
-    chosen
+    chosen.clone()
 }
 
 fn collect_unique_local_ips(buckets: &EndpointBuckets) -> BTreeSet<IpAddr> {
