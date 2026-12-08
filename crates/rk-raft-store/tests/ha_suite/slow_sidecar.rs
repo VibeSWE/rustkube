@@ -163,6 +163,8 @@ fn is_campaign_or_step_down(o: &RaftObservation) -> bool {
 }
 
 #[test]
+// The readers are collected so all of them run before the first join.
+#[allow(clippy::needless_collect)]
 fn slow_sidecar_fsync_never_stalls_the_event_loop() {
     let peers: Peers = Arc::default();
     let armed = Arc::new(AtomicBool::new(false));
