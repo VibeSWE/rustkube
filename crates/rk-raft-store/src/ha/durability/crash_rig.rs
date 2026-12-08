@@ -170,6 +170,27 @@ fn have(tool: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
 }
 
+/// The same refusal as `tools/raft-crash-rig/run.sh`, for direct `cargo nextest` runs:
+/// kill -9 / fsync storms never run next to K3s etcd (homelab mini PCs, rk-test VMs).
+fn refuse_unless_disposable_vm() {
+    assert!(
+        std::env::var_os("RK_CRASH_RIG_I_AM_A_DISPOSABLE_VM").is_some_and(|v| v == "1"),
+        "crash rig: REFUSED: set RK_CRASH_RIG_I_AM_A_DISPOSABLE_VM=1 (disposable VMs only)"
+    );
+    let host = fs::read_to_string("/proc/sys/kernel/hostname")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    assert!(
+        !host.starts_with("ajs-mini-pc") && !host.starts_with("rk-test-node"),
+        "crash rig: REFUSED: hostname {host:?} is a homelab host"
+    );
+    assert!(
+        !Path::new("/var/lib/rancher/k3s").exists(),
+        "crash rig: REFUSED: /var/lib/rancher/k3s exists (K3s host)"
+    );
+}
+
 /// `RK_CRASH_RIG_DIR/<name>`, emptied; `None` (test skipped) when the variable is unset.
 fn rig_dir(name: &str) -> Option<PathBuf> {
     let Some(base) = std::env::var_os("RK_CRASH_RIG_DIR") else {
@@ -178,6 +199,7 @@ fn rig_dir(name: &str) -> Option<PathBuf> {
         );
         return None;
     };
+    refuse_unless_disposable_vm();
     let d = PathBuf::from(base).join(name);
     drop(fs::remove_dir_all(&d));
     fs::create_dir_all(&d).unwrap();
