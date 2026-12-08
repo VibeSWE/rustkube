@@ -3248,3 +3248,433 @@ fn probe_model_diff_allocations() {
     const DIFF_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
     assert!(n <= DIFF_ALLOCS_BUDGET, "DIFF_ALLOCS measured {n}");
 }
+
+// ---------------------------------------------------------------------------
+// Golden digest over compiled rules, diffs and the nftables ops they produce.
+// ---------------------------------------------------------------------------
+
+/// Number of fixture steps in [`golden_rules_and_nft_ops_digest`].
+const GOLDEN_STEPS: usize = 6;
+
+/// FNV-1a 64 over `bytes`, continuing from `h`.
+fn fnv1a64(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// `ep` with KEP-2433 `hints.forZones` (and `zone`) set to `zones`.
+fn zoned(mut ep: Endpoint, zones: &[&str]) -> Endpoint {
+    use rk_api_discovery::{EndpointHints, ForZone};
+    ep.zone = zones.first().copied().map(str::to_owned);
+    ep.hints = Some(Box::new(EndpointHints {
+        for_zones: zones
+            .iter()
+            .map(|&zone| ForZone {
+                name: zone.to_owned(),
+            })
+            .collect(),
+        ..EndpointHints::default()
+    }));
+    ep
+}
+
+fn fixture_slice<'a>(slices: &'a mut [EndpointSlice], name: &str) -> &'a mut EndpointSlice {
+    slices
+        .iter_mut()
+        .find(|s| s.metadata.name == name)
+        .expect("fixture EndpointSlice")
+}
+
+fn fixture_service<'a>(services: &'a mut [Service], name: &str) -> &'a mut Service {
+    services
+        .iter_mut()
+        .find(|s| s.metadata.name == name)
+        .expect("fixture Service")
+}
+
+/// `topo-web` endpoints: all zone-hinted (2 for `zone-a`) until step 1 moves
+/// one to `zone-b`; step 3 adds an unhinted endpoint (KEP-2433 safeguard:
+/// topology routing switches off).
+fn topo_web_endpoints(step: usize) -> Vec<Endpoint> {
+    let third_zone = if step >= 1 { "zone-b" } else { "zone-a" };
+    let mut eps = vec![
+        zoned(
+            ep_on_node("10.244.6.1", "node-1", true, true, false),
+            &["zone-a"],
+        ),
+        zoned(
+            ep_on_node("10.244.6.2", "node-2", true, true, false),
+            &["zone-b"],
+        ),
+        zoned(
+            ep_on_node("10.244.6.3", "node-3", true, true, false),
+            &[third_zone],
+        ),
+    ];
+    if step >= 3 {
+        eps.push(ep_on_node("10.244.6.4", "node-4", true, true, false));
+    }
+    eps
+}
+
+/// `dual-lb` IPv4 endpoints: local ready + local terminating + remote ready +
+/// remote non-serving; step 1 drops the remote ready one (UDP conntrack
+/// eviction), step 4 turns the local ready one terminating (KEP-1669 fallback).
+fn dual_lb_v4_endpoints(step: usize) -> Vec<Endpoint> {
+    let mut eps = vec![
+        ep_on_node("10.244.7.1", "node-1", step < 4, true, step >= 4),
+        ep_on_node("10.244.7.2", "node-1", false, true, true),
+    ];
+    if step < 1 {
+        eps.push(ep_on_node("10.244.7.3", "node-2", true, true, false));
+    }
+    eps.push(ep_on_node("10.244.7.4", "node-2", false, false, true));
+    eps
+}
+
+fn dual_lb_ports(https_app_protocol: &str) -> Vec<EndpointPort> {
+    vec![
+        EndpointPort {
+            name: Some("https".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8443),
+            app_protocol: Some(https_app_protocol.to_owned()),
+        },
+        EndpointPort {
+            name: Some("quic".to_owned()),
+            protocol: Some("UDP".to_owned()),
+            port: Some(8444),
+            app_protocol: None,
+        },
+    ]
+}
+
+fn client_ip_affinity(timeout_seconds: i32) -> Option<Box<SessionAffinityConfig>> {
+    Some(Box::new(SessionAffinityConfig {
+        client_ip: Some(Box::new(ClientIPConfig {
+            timeout_seconds: Some(timeout_seconds),
+        })),
+    }))
+}
+
+/// Golden-only fixtures on top of the homelab corpus: KEP-2433 topology hints,
+/// a dual-stack `LoadBalancer` (`externalTrafficPolicy: Local`, health check,
+/// ClientIP affinity, source ranges, externalIPs, an `ipMode: Proxy` ingress,
+/// two IPv4 slices with differing `appProtocol`, local terminating endpoints)
+/// and an SCTP service with a non-serving endpoint.
+fn golden_extra_fixtures(services: &mut Vec<Service>, slices: &mut Vec<EndpointSlice>) {
+    services.push(build_service(
+        "golden",
+        "topo-web",
+        "1",
+        ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "10.96.6.1".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(8080),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    ));
+    slices.push(build_slice(
+        "golden",
+        "topo-web-v4",
+        "topo-web",
+        "1",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }],
+        topo_web_endpoints(0),
+    ));
+
+    let mut dual_lb = build_service(
+        "golden",
+        "dual-lb",
+        "1",
+        ServiceSpec {
+            type_: "LoadBalancer".to_owned(),
+            cluster_ip: "10.96.6.2".to_owned(),
+            cluster_ips: vec!["10.96.6.2".to_owned(), "fd00:10:96::62".to_owned()],
+            external_ips: vec!["203.0.113.60".to_owned(), "2001:db8::60".to_owned()],
+            external_traffic_policy: "Local".to_owned(),
+            health_check_node_port: 32_100,
+            session_affinity: "ClientIP".to_owned(),
+            session_affinity_config: client_ip_affinity(1200),
+            load_balancer_source_ranges: vec![
+                "192.0.2.0/24".to_owned(),
+                "2001:db8::/32".to_owned(),
+                "10.0.0.0/8".to_owned(),
+            ],
+            ports: vec![
+                ServicePort {
+                    name: "https".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    port: 443,
+                    target_port: IntOrString::from_int(8443),
+                    node_port: 30_443,
+                    ..ServicePort::default()
+                },
+                ServicePort {
+                    name: "quic".to_owned(),
+                    protocol: "UDP".to_owned(),
+                    port: 443,
+                    target_port: IntOrString::from_int(8444),
+                    node_port: 30_444,
+                    ..ServicePort::default()
+                },
+            ],
+            ..ServiceSpec::default()
+        },
+    );
+    dual_lb.status = ServiceStatus {
+        load_balancer: LoadBalancerStatus {
+            ingress: vec![
+                LoadBalancerIngress {
+                    ip: "198.51.100.60".to_owned(),
+                    ..LoadBalancerIngress::default()
+                },
+                LoadBalancerIngress {
+                    ip: "2001:db8:1::60".to_owned(),
+                    ..LoadBalancerIngress::default()
+                },
+                LoadBalancerIngress {
+                    ip: "198.51.100.61".to_owned(),
+                    ip_mode: Some("Proxy".to_owned()),
+                    ..LoadBalancerIngress::default()
+                },
+            ],
+        },
+        ..ServiceStatus::default()
+    };
+    services.push(dual_lb);
+    slices.push(build_slice(
+        "golden",
+        "dual-lb-v4",
+        "dual-lb",
+        "1",
+        "IPv4",
+        dual_lb_ports("h2"),
+        dual_lb_v4_endpoints(0),
+    ));
+    slices.push(build_slice(
+        "golden",
+        "dual-lb-v4-b",
+        "dual-lb",
+        "1",
+        "IPv4",
+        dual_lb_ports("grpc"),
+        vec![ep_on_node("10.244.7.5", "node-3", true, true, false)],
+    ));
+    slices.push(build_slice(
+        "golden",
+        "dual-lb-v6",
+        "dual-lb",
+        "1",
+        "IPv6",
+        dual_lb_ports("h2"),
+        vec![
+            ep_on_node("fd00:10:244::71", "node-1", true, true, false),
+            ep_on_node("fd00:10:244::73", "node-2", true, true, false),
+        ],
+    ));
+
+    services.push(build_service(
+        "golden",
+        "sctp-sig",
+        "1",
+        ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "10.96.6.3".to_owned(),
+            ports: vec![ServicePort {
+                name: "diameter".to_owned(),
+                protocol: "SCTP".to_owned(),
+                port: 3868,
+                target_port: IntOrString::from_str("diameter"),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    ));
+    slices.push(build_slice(
+        "golden",
+        "sctp-sig-v4",
+        "sctp-sig",
+        "1",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("diameter".to_owned()),
+            protocol: Some("SCTP".to_owned()),
+            port: Some(3868),
+            app_protocol: None,
+        }],
+        vec![
+            ep_on_node("10.244.8.1", "node-1", true, true, false),
+            ep_on_node("10.244.8.2", "node-2", false, false, false),
+        ],
+    ));
+}
+
+/// Applies the fixture mutation for `step` (step 0 is the initial snapshot).
+fn golden_mutate(step: usize, services: &mut Vec<Service>, slices: &mut Vec<EndpointSlice>) {
+    match step {
+        1 => {
+            fixture_slice(slices, "topo-web-v4").endpoints = Some(topo_web_endpoints(step));
+            fixture_slice(slices, "dual-lb-v4").endpoints = Some(dual_lb_v4_endpoints(step));
+        }
+        2 => {
+            let svc = fixture_service(services, "dual-lb");
+            svc.spec.session_affinity_config = client_ip_affinity(60);
+            svc.spec.ports[0].node_port = 30_445;
+            svc.status.load_balancer.ingress.push(LoadBalancerIngress {
+                ip: "198.51.100.62".to_owned(),
+                ..LoadBalancerIngress::default()
+            });
+            fixture_slice(slices, "app-cluster-04-v4").endpoints = Some(vec![ep_on_node(
+                "10.244.1.204",
+                "node-1",
+                true,
+                true,
+                false,
+            )]);
+        }
+        3 => {
+            services.retain(|s| s.metadata.name != "terminating-fallback");
+            slices.retain(|s| {
+                s.metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|l| l.get(LABEL_SERVICE_NAME))
+                    .map(String::as_str)
+                    != Some("terminating-fallback")
+            });
+            services.push(build_service(
+                "golden",
+                "late-np",
+                "1",
+                ServiceSpec {
+                    type_: "NodePort".to_owned(),
+                    cluster_ip: "10.96.6.4".to_owned(),
+                    ports: vec![ServicePort {
+                        name: "web".to_owned(),
+                        protocol: "TCP".to_owned(),
+                        port: 8080,
+                        target_port: IntOrString::from_int(8080),
+                        node_port: 30_999,
+                        ..ServicePort::default()
+                    }],
+                    ..ServiceSpec::default()
+                },
+            ));
+            slices.push(build_slice(
+                "golden",
+                "late-np-v4",
+                "late-np",
+                "1",
+                "IPv4",
+                vec![EndpointPort {
+                    name: Some("web".to_owned()),
+                    protocol: Some("TCP".to_owned()),
+                    port: Some(8080),
+                    app_protocol: None,
+                }],
+                vec![ep_on_node("10.244.9.1", "node-2", true, true, false)],
+            ));
+            fixture_slice(slices, "topo-web-v4").endpoints = Some(topo_web_endpoints(step));
+        }
+        4 => {
+            fixture_slice(slices, "dual-lb-v4").endpoints = Some(dual_lb_v4_endpoints(step));
+            fixture_service(services, "np-svc-01")
+                .spec
+                .external_traffic_policy = "Cluster".to_owned();
+            fixture_slice(slices, "kube-dns-v6")
+                .endpoints
+                .get_or_insert_with(Vec::new)
+                .push(ep_on_node("fd00:10:244::54", "node-2", true, true, false));
+        }
+        5 => {
+            services.clear();
+            slices.clear();
+        }
+        _ => {}
+    }
+}
+
+/// Byte-identity guard for the compiled model and the nftables ops handed to
+/// `rk-proxy-nft`: FNV-1a 64 over, per fixture step, the compiled
+/// `ProxyState`, the `ProxyDiff` against the previous step, the apply outcome
+/// and applier flags, the ops of every newly committed batch, and the UDP
+/// conntrack evictions. Covers ClusterIP, NodePort, LoadBalancer (dual-stack,
+/// source ranges, `ipMode: Proxy`, health check), externalIPs, session
+/// affinity, KEP-2433 topology hints, KEP-1669 terminating endpoints, SCTP,
+/// service deletion/addition and a final full teardown. Route and NodePort
+/// address discovery are stubbed and conntrack is faked: no real netlink.
+#[test]
+fn golden_rules_and_nft_ops_digest() {
+    use rk_proxy_nft::{FakeConntrackCleaner, NftError, OWNER_MARKER_PREFIX};
+
+    let mut cfg = ProxyConfig::for_node("node-1");
+    cfg.node_zone = Some("zone-a".to_owned());
+    let (mut services, mut slices) = build_43_service_homelab_corpus();
+    golden_extra_fixtures(&mut services, &mut slices);
+
+    let backend = Arc::new(FakeNftBackend::new());
+    let cleaner = FakeConntrackCleaner::new();
+    let mut applier =
+        ProxyNftApplier::with_proxy_config(Arc::clone(&backend), RUSTKUBE_TABLE, &cfg)
+            .expect("applier")
+            .with_owner_marker(format!("{OWNER_MARKER_PREFIX}golden").into_bytes())
+            .expect("owner marker")
+            .with_conntrack_cleaner(cleaner.clone())
+            .with_node_port_addr_discoverer(|_| Ok(Vec::new()))
+            .with_local_route_discoverer(|| Ok(Vec::new()));
+
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut prev = ProxyState::empty(cfg.clone());
+    let mut seen_batches = 0usize;
+    for step in 0..GOLDEN_STEPS {
+        golden_mutate(step, &mut services, &mut slices);
+        let next = ProxyState::from_snapshots(&cfg, &services, &slices);
+        let delta = diff(&prev, &next);
+        let res = if step == 0 {
+            applier.sync_full(&next)
+        } else {
+            applier.apply_diff(&delta, &next)
+        };
+        h = fnv1a64(h, format!("step {step}\n{next:?}\n{delta:?}\n").as_bytes());
+        h = fnv1a64(
+            h,
+            format!(
+                "{:?} {} {} {}\n",
+                res.as_ref().map_err(NftError::kind),
+                applier.needs_full_resync(),
+                applier.has_pending_cleanup(),
+                applier.has_pending_udp_evictions()
+            )
+            .as_bytes(),
+        );
+        let history = backend.history();
+        for batch in history.iter().skip(seen_batches) {
+            h = fnv1a64(h, format!("{:?}\n", batch.transaction.ops).as_bytes());
+        }
+        seen_batches = history.len();
+        h = fnv1a64(h, format!("{:?}\n", cleaner.evicted()).as_bytes());
+        prev = next;
+    }
+    assert!(
+        seen_batches >= 2,
+        "the fixture sequence must commit incremental batches (got {seen_batches})"
+    );
+    const GOLDEN: u64 = 0; // owner pins from 87613e85
+    assert_eq!(h, GOLDEN, "proxy rules + nft ops golden digest = {h:#018x}");
+}
