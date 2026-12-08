@@ -94,6 +94,11 @@ class TestReleaseCandidate(unittest.TestCase):
             v_sub = rc.verify_bin_dir(manifest_path, bins, required_binaries=["rustkube-server-single"])
             self.assertEqual(v_sub["verified_binaries"], ["rustkube-server-single"])
 
+            # verify --commit: the manifest must be for the commit under test (policy 19 qualifying runs).
+            base = ["verify", "--rc", str(manifest_path), "--bin-dir", str(bins)]
+            self.assertEqual(rc.main(base + ["--commit", sha]), 0)
+            self.assertEqual(rc.main(base + ["--commit", "f" * 40]), 1)
+
             # Record PASS and FAIL entries.
             e1 = rc.record_gate_result(
                 manifest_path,

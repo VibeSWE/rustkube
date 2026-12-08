@@ -32,12 +32,15 @@
 #                            6443/10250 free. The ssh user needs passwordless `sudo -n`.
 #   RK_NIGHTLY_REFUSE_NODES  space-separated ssh destinations this script must never use
 #                            (e.g. a node whose own K3s must stay up for a soak). Default: empty.
-#   RK_NIGHTLY_BRANCH        branch to test and to bundle for the build (default: main)
+#   RK_NIGHTLY_BRANCH        branch to test and to bundle for the build (default: t3/wave5-batch)
 #   RK_REPO                  local RustKube checkout (default: the repo that contains this script)
 #   RK_NIGHTLY_HOME          state root (default: ${XDG_CACHE_HOME:-$HOME/.cache}/rk-conformance);
 #                            results, binaries, pass ledger and ratchet.log live in $RK_NIGHTLY_HOME/nightly
-#   RK_RC_MANIFEST           policy-18 RC manifest.json: after analysis, record this run via
-#                            tools/release-candidate (only counts if $NB/bin/<sha8> holds the RC binaries)
+#   RK_RC_MANIFEST           policy-18 RC manifest.json. Makes the run QUALIFYING (policy 19): before
+#                            staging, the binaries must verify against it for this commit (rc.py verify
+#                            --commit; full release profile) or the run is REFUSED (exit 3); after
+#                            analysis the run is recorded against it. Without it the run is an iteration
+#                            run: analyzed, but it never updates the ledger or the gates (R3).
 #   RK_NIGHTLY_GUARD         1 (default) runs guard.sh on this host; 0 disables the load guard
 #   RK_NIGHTLY_GUARD_UNIT    systemd unit the guard watches (default: k3s)
 #   RK_GUARD_RESUME_SLOW     a paused run resumes below this many slow applies / 5 min (default: 150)
@@ -51,7 +54,7 @@ BASE=${RK_NIGHTLY_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/rk-conformance}
 NB=$BASE/nightly
 REPO=${RK_REPO:-$(git -C "$T" rev-parse --show-toplevel 2>/dev/null)}
 NODE=${RK_NIGHTLY_NODE:-}
-BRANCH=${RK_NIGHTLY_BRANCH:-main}
+BRANCH=${RK_NIGHTLY_BRANCH:-t3/wave5-batch}
 GUARD_ON=${RK_NIGHTLY_GUARD:-1}
 RESUME_SLOW=${RK_GUARD_RESUME_SLOW:-150}
 C=/var/tmp/rk-conf-nightly
@@ -100,6 +103,7 @@ say() { echo "[$(date +%FT%T)] $*"; }
 meta() { echo "$1=$2" >> "$OUT/META"; }
 meta DATE "$DATE"; meta SHA "$SHA"; meta SHA8 "$S8"; meta REV "$REV"; meta BRANCH "$BRANCH"
 meta RESOLVED_AT "$(date +%FT%T)"; meta MODE "$MODE"; meta SLICES "$SLICES"; meta NODE "$NODE"
+meta PROCS "${PROCS:-3}"; meta E2E_EXTRA_ARGS ""; QUAL=0
 git -C "$REPO" show "$SHA:conformance/ledger.toml" > "$OUT/ledger.toml" 2>/dev/null || { say "no conformance/ledger.toml at $S8"; exit 2; }
 if [ "$GUARD_ON" = 1 ]; then
   NR_BASE=$(systemctl show "${RK_NIGHTLY_GUARD_UNIT:-k3s}" -p NRestarts --value 2>/dev/null || echo 0)
@@ -111,8 +115,8 @@ GSTATS=""
 
 ratchet() { # status pass regressions new
   local pr="$2/462"; [ "$MODE" = partial ] && pr="$2/partial"
-  printf '%s\t%s\t%s\tregressions=%s\tnew=%s\tmode=%s\tstatus=%s\tdir=%s\n' "$DATE" "$S8" "$pr" "$3" "$4" \
-    "$([ "$MODE" = full ] && echo full || echo "partial($SLICES)")" "$1" "$(basename "$OUT")" >> "$NB/ratchet.log"
+  printf '%s\t%s\t%s\tregressions=%s\tnew=%s\tmode=%s\tstatus=%s\tdir=%s\tqualifying=%s\n' "$DATE" "$S8" "$pr" "$3" "$4" \
+    "$([ "$MODE" = full ] && echo full || echo "partial($SLICES)")" "$1" "$(basename "$OUT")" "${QUAL:-0}" >> "$NB/ratchet.log"
 }
 finish() { # status exit-code
   local st=$1 rc=$2 line pass=- reg=- new=-
@@ -146,6 +150,20 @@ finish() { # status exit-code
   exit "$rc"
 }
 SLICE_LINES=""; INCOMPLETE_SLICES=""
+rc_qualify() { # <bin-dir>: policy 19/R3. No manifest: iteration run. Manifest: verify or refuse.
+  if [ -z "${RK_RC_MANIFEST:-}" ]; then
+    meta QUALIFYING 0; meta BINARIES_DESC "iteration build (no RC manifest; never updates the ledger or gates)"; return 0
+  fi
+  local names v
+  names=$(awk '{ sub(/^\*/, "", $2); print $2 }' "$1/SHA256SUMS" | grep -v '\.' | paste -sd, -)
+  if ! v=$(python3 -I "$T/../release-candidate/rc.py" verify --rc "$RK_RC_MANIFEST" --bin-dir "$1" --commit "$SHA" \
+             --binaries "$names" 2>&1); then
+    say "REFUSED: binaries in $1 do not verify against RC manifest $RK_RC_MANIFEST: $(echo "$v" | tail -1)"; return 1
+  fi
+  QUAL=1; meta QUALIFYING 1
+  meta RC_ID "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["rc_id"])' "$RK_RC_MANIFEST")"
+  meta BINARIES_DESC "RC release profile (fat LTO, CGU 1), digests verified against the RC manifest"
+}
 guard_check() { # prints the guard line; rc 0 ok, 10 pause, 20 stop
   [ "$GUARD_ON" = 1 ] || { echo "guard disabled (RK_NIGHTLY_GUARD=0)"; return 0; }
   bash "$T/guard.sh"
@@ -199,6 +217,7 @@ else
   meta BUILD "gboat large: $(grep -o 'deleted bx_[a-z0-9]*: .*' "$OUT/build.log" | tail -1)"
 fi
 meta SERVER_SHA "$(grep rustkube-server-single "$BIN/SHA256SUMS" | cut -c1-64)"
+rc_qualify "$BIN" || finish rc-mismatch 3
 [ -s "$BIN/rkbin.tar.xz" ] || (cd "$BIN/.." && ionice -c3 tar -cJf "$BIN/rkbin.tar.xz" --transform "s|^$S8|rkbin|" "$S8/rustkube-server-single" "$S8/rustkube-anchor" "$S8/rustkube-rt" "$S8/rustkube-launch" "$S8/SHA256SUMS")
 
 # --- (c) stage

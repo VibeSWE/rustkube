@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -154,8 +155,16 @@ class GatesTest(unittest.TestCase):
             return r.stdout.decode()
 
     @staticmethod
-    def _line(sha: str, passed: int, reg: int, mode: str = "full", status: str = "complete") -> str:
-        return f"2026-01-01\t{sha}\t{passed}/462\tregressions={reg}\tnew=0\tmode={mode}\tstatus={status}\tdir=d"
+    def _line(sha: str, passed: int, reg: int, mode: str = "full", status: str = "complete", qual: str = "1") -> str:
+        return (f"2026-01-01\t{sha}\t{passed}/462\tregressions={reg}\tnew=0\tmode={mode}\tstatus={status}\tdir=d"
+                + (f"\tqualifying={qual}" if qual else ""))
+
+    def test_negative_non_qualifying_runs_never_count(self) -> None:
+        for qual in ("0", ""):  # an iteration (non-RC) run, and a pre-policy-19 line without the field
+            with self.subTest(qual=qual):
+                out = self._gates([self._line("aaaaaaaa", 462, 0, qual=qual), self._line("aaaaaaaa", 462, 0, qual=qual)])
+                self.assertIn("conformance-70: not yet (0 full run(s)", out)
+                self.assertNotIn("READY", out)
 
     def test_empty(self) -> None:
         out = self._gates([])
@@ -173,7 +182,7 @@ class GatesTest(unittest.TestCase):
         self.assertIn("conformance-70: not yet", out)
 
     def test_incomplete_lines_never_count(self) -> None:
-        inc = "2026-01-01\teeeeeeee\t462/462\tregressions=-\tnew=-\tmode=full\tstatus=incomplete\tdir=d"
+        inc = "2026-01-01\teeeeeeee\t462/462\tregressions=-\tnew=-\tmode=full\tstatus=incomplete\tdir=d\tqualifying=1"
         out = self._gates([inc, inc.replace("eeeeeeee", "ffffffff")])
         self.assertIn("conformance-70: not yet (0 full run(s)", out)
         self.assertIn("latest full run 0/462", out)
@@ -219,7 +228,7 @@ class AnalyzeTest(unittest.TestCase):
         (tools / "vacuous.txt").write_text("")
         (nb / "pass-ledger.txt").write_text(self.IDS[1] + "\n" + self.IDS[2] + "\n")
         (out / "META").write_text("DATE=2026-01-02\nSHA8=bbbbbbbb\nSHA=" + "b" * 40 + "\n" + meta)
-        (out / "ledger.toml").write_text("".join(f'[[tests]]\nid = "{i}"\n' for i in self.IDS))
+        (out / "ledger.toml").write_text(self._ledger_toml({}))
         return nb, tools, out
 
     def _analyze(self, nb, tools, out, mode="full", status="complete") -> str:
@@ -329,8 +338,84 @@ class AnalyzeTest(unittest.TestCase):
             self.assertIn("seed (an earlier full run)", summary)
             self.assertIn("TestOS 1", summary)
             self.assertIn("(main at", summary)
-            ledger = set((nb / "pass-ledger.txt").read_text().split("\n")) - {""}
-            self.assertEqual(ledger, {self.IDS[0], self.IDS[2], self.IDS[3]})  # monotonic: nothing removed
+            # pass-ledger.txt is retired: read as a baseline, never written. Not qualifying: no proposal.
+            self.assertEqual((nb / "pass-ledger.txt").read_text(), self.IDS[2] + "\n")
+            self.assertFalse((out / "ledger-proposed.toml").exists())
+            self.assertIn("Qualifying | no", summary)
+
+    def _ledger_toml(self, statuses: dict[str, str]) -> str:
+        head = 'schema_version = 1\nkubernetes_version = "v1.37.3"\nwire_content_type = "application/vnd.kubernetes.protobuf"\n'
+        return head + "".join(f'\n[[tests]]\nid = "{i}"\nstatus = "{statuses.get(i, "pending")}"\ntrack = "t"\n'
+                              for i in self.IDS)
+
+    def test_qualifying_full_run_proposes_monotonic_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d), meta="QUALIFYING=1\nRC_ID=rc9\nTOPOLOGY=two-node\n")
+            (nb / "pass-ledger.txt").unlink()
+            (out / "ledger.toml").write_text(self._ledger_toml({self.IDS[2]: "pass"}))
+            self._write(out, "s00", {self.IDS[0]: "passed", self.IDS[1]: "failed", self.IDS[2]: "passed",
+                                     self.IDS[3]: "passed"})
+            self.assertEqual(self._analyze(nb, tools, out),
+                             "PASS=3 RAN=4 REGRESSIONS=0 NEW=3 QUALIFYING=1 LEDGER_PROPOSED=2")
+            prop = tomllib.loads((out / "ledger-proposed.toml").read_text())
+            got = {t["id"]: (t["status"], t.get("since")) for t in prop["tests"]}
+            self.assertEqual(got, {self.IDS[0]: ("pass", "bbbbbbbb"), self.IDS[1]: ("pending", None),
+                                   self.IDS[2]: ("pass", None), self.IDS[3]: ("pass", "bbbbbbbb")})
+            self.assertEqual(prop["wire_content_type"], "application/vnd.kubernetes.protobuf")
+            self.assertIn("RC rc9", (out / "summary.md").read_text())
+
+    def test_negative_ledger_pass_that_fails_is_a_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d))
+            (nb / "pass-ledger.txt").unlink()
+            (out / "ledger.toml").write_text(self._ledger_toml({self.IDS[0]: "pass"}))
+            self._write(out, "s00", {self.IDS[0]: "failed", self.IDS[1]: "passed", self.IDS[2]: "passed",
+                                     self.IDS[3]: "failed"})
+            self.assertTrue(self._analyze(nb, tools, out).startswith("PASS=2 RAN=4 REGRESSIONS=1 "))
+
+    def test_negative_timing_sensitive_parallel_pass_never_counts(self) -> None:
+        ts = self.IDS[0]
+        cases = {ts: "passed", self.IDS[1]: "passed", self.IDS[2]: "passed", self.IDS[3]: "passed"}
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            nb, tools, out = self._setup(root, meta="QUALIFYING=1\nPROCS=4\nE2E_EXTRA_ARGS=\n")
+            (tools / "timing-sensitive.txt").write_text(ts + "\n")
+            (nb / "pass-ledger.txt").write_text(ts + "\n")  # previously passing: still no regression
+            self._write(out, "s00", cases)
+            self.assertTrue(self._analyze(nb, tools, out).startswith("PASS=2 RAN=4 REGRESSIONS=0 "))
+            self.assertEqual(self._statuses(out)[ts], "timing-parallel")
+            self.assertEqual(self._statuses(out)[self.IDS[3]], "multinode")  # R2: single-node pass never counts
+            prop = tomllib.loads((out / "ledger-proposed.toml").read_text())
+            self.assertEqual({t["id"]: t["status"] for t in prop["tests"]}[ts], "pending")
+            self.assertFalse((nb / "serial-passes.tsv").exists())
+
+    def test_serial_default_flag_pass_unlocks_timing_sensitive_spec(self) -> None:
+        ts = self.IDS[0]
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            # Non-default flags or a non-qualifying build: a serial pass is not recorded.
+            for meta in ("QUALIFYING=1\nPROCS=1\nE2E_EXTRA_ARGS=--x\nSLICES=s00\n", "PROCS=1\nSLICES=s00\n"):
+                nb, tools, out = self._setup(root / str(len(meta)), meta=meta, slices={"s00": [ts], "s01": self.IDS[1:]})
+                (tools / "timing-sensitive.txt").write_text(ts + "\n")
+                self._write(out, "s00", {ts: "passed"})
+                self._analyze(nb, tools, out, mode="partial")
+                self.assertFalse((nb / "serial-passes.tsv").exists(), meta)
+            # A qualifying scoped serial run at default flags records it ...
+            nb, tools, out = self._setup(root / "ok", meta="QUALIFYING=1\nPROCS=1\nE2E_EXTRA_ARGS=\nSLICES=s00\n",
+                                         slices={"s00": [ts], "s01": self.IDS[1:]})
+            (tools / "timing-sensitive.txt").write_text(ts + "\n")
+            self._write(out, "s00", {ts: "passed"})
+            self.assertEqual(self._analyze(nb, tools, out, mode="partial"), "PASS=1 RAN=1 REGRESSIONS=0 NEW=1 QUALIFYING=1 LEDGER_PROPOSED=0")
+            self.assertEqual((nb / "serial-passes.tsv").read_text().split("\t")[:2], ["b" * 40, ts])
+            # ... and a later parallel full run on the SAME sha then counts its pass.
+            full = nb / "2026-01-03-bbbbbbbb"
+            (full / "slices").mkdir(parents=True)
+            (full / "META").write_text("DATE=2026-01-03\nSHA8=bbbbbbbb\nSHA=" + "b" * 40 + "\nQUALIFYING=1\nPROCS=4\n")
+            (full / "ledger.toml").write_text((out / "ledger.toml").read_text())
+            self._write(full, "s00", {ts: "passed"})
+            self._write(full, "s01", {i: "passed" for i in self.IDS[1:3]} | {self.IDS[3]: "failed"})
+            self._analyze(nb, tools, full)
+            self.assertEqual(self._statuses(full)[ts], "passed")
 
     def test_help(self) -> None:
         self.assertEqual(run([sys.executable, "-I", str(HERE / "nightly-analyze.py"), "--help"]).returncode, 0)
@@ -488,6 +573,54 @@ class TwoNodeFailClosedTest(unittest.TestCase):
         out = next((self.d / "nh" / "nightly").glob("*-2n*"))
         self.assertEqual((out / "PENDING_CLEANUP").read_text().strip(), "abcd1234")
         self.assertIn("STILL PENDING", r.stdout)
+
+
+class RcQualifyTest(unittest.TestCase):
+    """R3 / policy 19: a qualifying run refuses binaries that are not the RC build (e.g. thin LTO or
+    --profile gate iteration binaries); the check is the harness's own rc_qualify function."""
+
+    @staticmethod
+    def _fn(script: str) -> str:
+        text = (HERE / script).read_text()
+        m = re.search(r"(?ms)^rc_qualify\(\) \{.*?^\}$", text)
+        assert m, script
+        return m.group(0)
+
+    def test_negative_wrong_profile_binaries_refused(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("rc_unit", HERE.parent / "release-candidate" / "test_unit.py")
+        rcu = importlib.util.module_from_spec(spec); spec.loader.exec_module(rcu)
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            repo, sha = rcu._make_fake_repo(root)
+            rcbins, iterbins = root / "rcbins", root / "iterbins"
+            rcu._make_fake_bins(rcbins); rcu._make_fake_bins(iterbins)
+            (iterbins / "rustkube-server-single").write_bytes(b"#!/bin/sh\n# thin LTO iteration build\n")
+            for b in (rcbins, iterbins):
+                r = subprocess.run("sha256sum rustkube-server-single rustkube-anchor > SHA256SUMS", shell=True, cwd=b)
+                self.assertEqual(r.returncode, 0)
+            self.assertEqual(rcu.rc.main(["cut", "--rc-id", "rc1", "--commit", sha, "--branch", "t3/wave5-batch",
+                                          "--repo", str(repo), "--from-bin-dir", str(rcbins), "--out-dir",
+                                          str(root / "rc")]), 0)
+            manifest = root / "rc" / "rc1" / "manifest.json"
+            for script in ("nightly.sh", "nightly-2n.sh"):
+                harness = ("set -u; say() { echo \"$*\"; }; meta() { echo \"$1=$2\" >> \"$OUT/META\"; }\n"
+                           + self._fn(script) + '\nrc_qualify "$1"; echo "rc=$? QUAL=${QUAL:-0}"\n')
+                def go(bins, commit, man):
+                    o = root / f"out-{script}-{bins.name}-{commit[:4]}-{bool(man)}"; o.mkdir()
+                    env = {**os.environ, "T": str(HERE), "SHA": commit, "OUT": str(o), "RK_RC_MANIFEST": man}
+                    r = subprocess.run(["bash", "-c", harness, "x", str(bins)], env=env, capture_output=True, text=True)
+                    meta_p = o / "META"
+                    return r.stdout.strip().splitlines()[-1], meta_p.read_text() if meta_p.exists() else ""
+                with self.subTest(script=script):
+                    last, meta = go(rcbins, sha, str(manifest))
+                    self.assertEqual(last, "rc=0 QUAL=1"); self.assertIn("QUALIFYING=1\nRC_ID=rc1", meta)
+                    last, meta = go(iterbins, sha, str(manifest))
+                    self.assertEqual(last, "rc=1 QUAL=0"); self.assertNotIn("QUALIFYING", meta)
+                    last, _ = go(rcbins, "f" * 40, str(manifest))  # RC for another commit
+                    self.assertEqual(last, "rc=1 QUAL=0")
+                    last, meta = go(iterbins, sha, "")  # no manifest: an iteration run, never qualifying
+                    self.assertEqual(last, "rc=0 QUAL=0"); self.assertIn("QUALIFYING=0", meta)
 
 
 if __name__ == "__main__":

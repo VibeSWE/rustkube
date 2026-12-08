@@ -81,23 +81,32 @@ Set RK_NIGHTLY_GUARD=0 when the operator host runs no K3s.
 
 Ledger rules
 ------------
-- nightly/pass-ledger.txt is monotonic and pass-only: a complete full run adds its passes and
-  nothing is ever removed. It may be seeded from an earlier full run (nightly/seed-results.tsv,
-  with an optional one-line nightly/seed-label.txt naming it).
-- A regression is a spec that ran and did not pass, but passed in the previous complete full
-  nightly or is in the ledger.
+- conformance/ledger.toml (in the repo) is the single authoritative, monotonic pass ledger. Only a
+  QUALIFYING run updates it: a complete full run whose binaries verified against the policy-18 RC
+  manifest for that commit (set RK_RC_MANIFEST; the harness refuses mismatched digests, exit 3). It
+  writes <run>/ledger-proposed.toml; commit that (cargo xtask ledger-check enforces monotonicity).
+  Runs without a manifest (gboat-build.sh thin-LTO or --profile gate builds) are iteration runs:
+  analyzed, never counted (R3).
+- nightly/pass-ledger.txt is retired: still read as a regression baseline, never written.
+- A regression is an in-scope spec that did not pass, but passed in the previous complete full
+  nightly or is a pass in either ledger.
+- Timing-sensitive specs (timing-sensitive.txt) count only from a serial pass at default flags
+  (PROCS=1, no extra e2e args) on the same commit (R1): a parallel pass is "timing-parallel" (not a
+  pass, not a regression). A qualifying serial run, full or scoped (e.g. nightly-2n.sh --procs 1
+  --focus <the set>), records its passes in nightly/serial-passes.tsv, which a later full run on the
+  same sha honours. In ledger.toml they stay "pending" until then (ledger-check forbids "fail").
 - Fail closed (policy 19): every in-scope spec gets one disposition (passed, failed, skipped,
   vacuous, multinode, interrupted, notrun). A slice that failed to launch, gave up, timed out or
   was interrupted (JUnit SpecialSuiteFailureReason), or any interrupted/notrun spec, makes the run
   INCOMPLETE: status=incomplete, regressions=-, exit 6, no ledger update, never counts. Specs an
   interrupted suite reports as skipped are interrupted, not results.
-- The 2 multi-node specs (multinode.txt) are exempt on a single-node venue; on the two-node venue
-  (nightly-2n.sh, META TOPOLOGY=two-node) they count like any other spec.
+- The 2 multi-node specs (multinode.txt) count only from the two-node venue (nightly-2n.sh, META
+  TOPOLOGY=two-node) (R2); on a single-node venue any result of theirs is "multinode", never a pass.
 - vacuous.txt lists passes that must not count (empty now).
 
 Gates (gates.py -> nightly/gates.txt and the summary)
 ------------------------------------------------------
-Only `mode=full status=complete` ratchet lines count.
+Only `mode=full status=complete qualifying=1` ratchet lines count.
 - conformance-70: the last 2 consecutive full nightlies have regressions=0 (and pass >= 324).
 - conformance-100: 462/462 on a full run, confirmed by a second full run on the SAME build
   (`nightly.sh --sha <sha8>`); the gate then reads READY. 462 needs the 2 multi-node specs, which
