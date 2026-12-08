@@ -1321,19 +1321,19 @@ async fn a2_w2_6_crd_scale_lookup_and_pdb_event_dedup_in_shipped_server() {
         })
     })
     .await;
-    let mut pdb = admin
-        .get("/apis/policy/v1/namespaces/default/poddisruptionbudgets/unm-pdb")
-        .await
-        .expect(200)
-        .json;
-    pdb["metadata"]["annotations"] = json!({"resync": "1"});
-    admin
-        .put(
-            "/apis/policy/v1/namespaces/default/poddisruptionbudgets/unm-pdb",
-            &pdb,
-        )
-        .await
-        .expect(200);
+    // The disruption controller writes this PDB's status concurrently.
+    let unm = "/apis/policy/v1/namespaces/default/poddisruptionbudgets/unm-pdb";
+    let (code, resp) = retry_on_conflict(
+        "annotate unm-pdb",
+        async || admin.get(unm).await.expect(200).json,
+        |pdb| pdb["metadata"]["annotations"] = json!({"resync": "1"}),
+        async |pdb| {
+            let r = admin.put(unm, pdb).await;
+            (r.code, r.json)
+        },
+    )
+    .await;
+    assert_eq!(code, 200, "{resp}");
     let ev = until("UnmanagedPods event deduplicated to count >= 2", || async {
         let evs = admin
             .get("/api/v1/namespaces/default/events")
