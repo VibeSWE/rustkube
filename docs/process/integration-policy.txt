@@ -81,6 +81,10 @@ rustkube-server-single binary: discovery plus one real client request (kubectl o
     One declared exception: the shadow-soak gate may run the soak mirror (harness tooling, not a
     cutover binary) from another full-release build, recorded as `--harness-override
     rk-shadow-mirror=<sha256>@<commit>` and listed by `status`. The server never takes an override.
+    A real cut also needs `--workspace-evidence` from `tools/release-candidate/workspace-test.sh`:
+    a full-workspace nextest on the candidate commit, run as a NON-ROOT user, recorded in the
+    manifest. It must be green except for reds listed in `--known-reds` against an open
+    FINDINGS.tsv entry with an owner; `status` blocks any manifest without it.
 7.3 Release and gate builders default to the integration branch, never `main`.
 
 8. Conformance

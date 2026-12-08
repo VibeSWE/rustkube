@@ -75,6 +75,9 @@ HARNESS_OVERRIDE_ALLOWED: dict[str, frozenset[str]] = {
     "shadow-soak": frozenset({"rk-shadow-mirror"}),
 }
 CONFORMANCE_TOTAL = 462
+DEFAULT_FINDINGS = Path.home() / ".cache" / "rk-review-backlog" / "FINDINGS.tsv"
+FINDING_ID_RE = re.compile(r"^F-[0-9]+$")
+WORKSPACE_EVIDENCE_SCHEMA = 1
 CONFORMANCE_MIN_70 = 324
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -201,6 +204,11 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
     rf = manifest.get("results_file")
     if not isinstance(rf, str) or not rf:
         raise RcError("manifest missing results_file")
+    ws = manifest.get("workspace_tests")
+    if ws is not None:
+        if not isinstance(ws, dict) or ws.get("commit") != commit or not isinstance(ws.get("runner_euid"), int) \
+                or ws.get("runner_euid") == 0 or not SHA256_RE.match(str(ws.get("junit_sha256", ""))):
+            raise RcError("invalid workspace_tests block (commit/runner_euid/junit_sha256)")
     return manifest
 
 
@@ -582,6 +590,17 @@ def cmd_cut(args: argparse.Namespace) -> int:
     commit = git_rev_parse(repo, args.commit)
     cargo_toml = git_show_file(repo, commit, "Cargo.toml")
     cargo_profile = parse_cargo_release_profile(cargo_toml)
+    # rc2+ cut criterion (supervisor 2026-12-08, F-083): a NON-ROOT full-workspace
+    # nextest green on this exact commit, apart from registered owned reds.
+    # Checked before any build so a red candidate costs nothing.
+    ws_tests: dict[str, Any] | None = None
+    if args.workspace_evidence:
+        ws_tests = workspace_evidence(Path(args.workspace_evidence), commit,
+                                      Path(args.known_reds) if args.known_reds else None,
+                                      Path(args.findings))
+    elif not args.from_bin_dir:
+        raise RcError("a real cut needs --workspace-evidence <dir> from tools/release-candidate/workspace-test.sh "
+                      "(non-root full-workspace nextest on the candidate commit)")
 
     out_root = Path(args.out_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -654,6 +673,8 @@ def cmd_cut(args: argparse.Namespace) -> int:
         "binaries": binaries_meta,
         "results_file": "results.jsonl",
     }
+    if ws_tests is not None:
+        manifest["workspace_tests"] = ws_tests
     validate_manifest(manifest)
     atomic_write_json(manifest_path, manifest, mode=0o600)
 
@@ -675,6 +696,110 @@ def cmd_cut(args: argparse.Namespace) -> int:
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
+
+
+def _junit_cases(junit: Path) -> tuple[list[str], list[str]]:
+    """(all test ids, failed test ids) from a nextest JUnit file; id = `<classname>::<name>`."""
+    import xml.etree.ElementTree as ET  # noqa: PLC0415
+
+    try:
+        root = ET.parse(junit).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise RcError(f"cannot parse workspace JUnit {junit}: {exc}") from exc
+    tests: list[str] = []
+    failed: list[str] = []
+    for tc in root.iter("testcase"):
+        tid = f"{tc.get('classname', '')}::{tc.get('name', '')}"
+        tests.append(tid)
+        if tc.find("failure") is not None or tc.find("error") is not None:
+            failed.append(tid)
+    return tests, failed
+
+
+def _load_known_reds(path: Path) -> dict[str, str]:
+    """`<test id>\t<F-id>` lines (`#` comments allowed) -> {test id: F-id}."""
+    out: dict[str, str] = {}
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2 or not FINDING_ID_RE.match(parts[1].strip()):
+            raise RcError(f"{path}:{n}: expected '<test id>\\t<F-id>'")
+        out[parts[0].strip()] = parts[1].strip()
+    return out
+
+
+def _load_findings(path: Path) -> dict[str, dict[str, str]]:
+    rows = path.read_text(encoding="utf-8").splitlines()
+    if not rows:
+        raise RcError(f"empty findings register: {path}")
+    head = rows[0].split("\t")
+    return {f[0]: dict(zip(head, f)) for f in (r.split("\t") for r in rows[1:]) if f and FINDING_ID_RE.match(f[0])}
+
+
+def workspace_evidence(evidence_dir: Path, commit: str, known_reds: Path | None,
+                       findings: Path) -> dict[str, Any]:
+    """Validate a `workspace-test.sh` run for `commit` (fail-closed) and summarize it for the manifest.
+
+    Requires: provenance for exactly `commit`, a non-root runner (euid != 0), a
+    complete nextest exit, the JUnit file whose sha256 the provenance names, and
+    every failing test listed in `known_reds` against an OPEN finding that has
+    an owner in the findings register.
+    """
+    ed = Path(evidence_dir)
+    prov_p, junit_p = ed / "provenance.json", ed / "junit.xml"
+    for p in (prov_p, junit_p):
+        if not p.is_file() or p.is_symlink():
+            raise RcError(f"workspace evidence is missing {p.name}: {ed}")
+    try:
+        prov = json.loads(prov_p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RcError(f"cannot parse {prov_p}: {exc}") from exc
+    if prov.get("schema") != WORKSPACE_EVIDENCE_SCHEMA:
+        raise RcError(f"unsupported workspace evidence schema {prov.get('schema')!r}")
+    if prov.get("commit") != commit:
+        raise RcError(f"workspace tests ran on {prov.get('commit')!r}, not the candidate {commit}")
+    euid = prov.get("euid")
+    if not isinstance(euid, int) or isinstance(euid, bool) or euid == 0:
+        raise RcError(f"workspace tests must run as a NON-ROOT user (euid {euid!r})")
+    if prov.get("complete") is not True:
+        raise RcError("workspace test run did not complete (build failure, timeout or abort)")
+    junit_sha, _ = sha256_file(junit_p)
+    if prov.get("junit_sha256") != junit_sha:
+        raise RcError("junit.xml does not match the provenance sha256")
+    tests, failed = _junit_cases(junit_p)
+    if not tests:
+        raise RcError("workspace JUnit has no test cases")
+    reds = _load_known_reds(known_reds) if known_reds else {}
+    register = _load_findings(findings) if (reds and failed) else {}
+    allowed: list[dict[str, str]] = []
+    problems: list[str] = []
+    for tid in sorted(set(failed)):
+        fid = reds.get(tid)
+        if fid is None:
+            problems.append(f"unregistered red: {tid}")
+            continue
+        row = register.get(fid)
+        if row is None:
+            problems.append(f"{tid}: {fid} is not in {findings}")
+        elif not (row.get("owner") or "").strip():
+            problems.append(f"{tid}: {fid} has no owner")
+        elif (row.get("status") or "").upper().startswith("CLOSED"):
+            problems.append(f"{tid}: {fid} is CLOSED but the test still fails")
+        else:
+            allowed.append({"test": tid, "finding": fid, "owner": row["owner"].strip()})
+    if problems:
+        raise RcError("workspace tests are not green: " + "; ".join(problems[:20])
+                      + (f" (+{len(problems) - 20} more)" if len(problems) > 20 else ""))
+    return {
+        "commit": commit,
+        "runner_euid": euid,
+        "junit_sha256": junit_sha,
+        "tests": len(tests),
+        "failed": len(set(failed)),
+        "allowed_reds": allowed,
+        "finished_utc": str(prov.get("finished_utc", "")),
+    }
 
 
 def read_results(rc_path: Path) -> tuple[dict[str, Any], str, list[dict[str, Any]], list[str]]:
@@ -745,6 +870,8 @@ def rc_status(rc_path: Path) -> dict[str, Any]:
     other = sorted({str(e.get("gate")) for e in entries} - {src for src, _ in CUTOVER_GATES.values()})
     missing = [g for g, v in gates.items() if not v["qualified"]]
     blockers = list(rejected)
+    if "workspace_tests" not in manifest:
+        blockers.append("manifest has no non-root full-workspace test evidence (cut --workspace-evidence)")
     if manifest["builder"] == "pre-built":
         # `cut --from-bin-dir` hashes whatever it is given: no evidence the
         # binaries were built from `commit` with the fat-LTO release profile.
@@ -894,6 +1021,10 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--binaries", default=None, help="Comma-separated subset of shipped binaries (default: all 6)")
     c.add_argument("--out-dir", default=str(DEFAULT_RC_ROOT), help=f"Private RC cache root (default: {DEFAULT_RC_ROOT})")
     c.add_argument("--force", action="store_true", help="Overwrite an existing manifest for the same --rc-id")
+    c.add_argument("--workspace-evidence", default=None,
+                   help="dir from workspace-test.sh (provenance.json + junit.xml); required unless --from-bin-dir")
+    c.add_argument("--known-reds", default=None, help="TSV '<test id>\\t<F-id>' of registered, owned reds")
+    c.add_argument("--findings", default=str(DEFAULT_FINDINGS), help=f"findings register (default {DEFAULT_FINDINGS})")
 
     v = sub.add_parser("verify", help="Verify staged binaries against an RC manifest (fail-closed)")
     v.add_argument("--rc", required=True, help="Path to RC manifest.json")
