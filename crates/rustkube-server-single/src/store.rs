@@ -24,7 +24,8 @@ use rk_raft_store::ha::HaRaftStore;
 use rk_raft_store::{RaftStore, WatchProbe};
 use rk_store_api::{
     BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
-    TxnOutcome, TxnRequest, WatchCursor, WatchEvent,
+    TxnOutcome, TxnRequest, WatchCursor, WatchEvent, check_batch_object_size,
+    check_txn_object_size,
 };
 use zeroize::Zeroizing;
 
@@ -1124,6 +1125,11 @@ impl WatchCursor for ServerWatch {
 
 /// Unified storage backend for `rustkube-server-single`: single-node or HA Raft,
 /// plain or `rk-crypto-kms`-encrypted.
+///
+/// Every write is gated on the etcd / Kubernetes object size limit first: a put of more
+/// than [`rk_store_api::MAX_OBJECT_BYTES`] (1.5 MiB, `key + value`) fails with
+/// [`StoreError::EntityTooLarge`] (`413 RequestEntityTooLarge`) before it reaches Raft, so
+/// a valid object never meets the (larger) Raft entry or WAL record limits.
 #[derive(Clone)]
 pub enum ServerStore {
     /// Single-node `RaftStore` (plaintext).
@@ -1377,6 +1383,7 @@ impl KvStore for ServerStore {
     fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
         let store = self.clone();
         async move {
+            check_txn_object_size(&req)?;
             match store {
                 Self::Single(s) => s.txn(req).await,
                 Self::SingleEncrypted(e) => e.txn(req).await,
@@ -1392,6 +1399,7 @@ impl KvStore for ServerStore {
     ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
         let store = self.clone();
         async move {
+            check_batch_object_size(&req)?;
             match store {
                 Self::Single(s) => s.batch_txn(req).await,
                 Self::SingleEncrypted(e) => e.batch_txn(req).await,
@@ -2054,5 +2062,45 @@ mod tests {
                 .unwrap(),
             EncryptionMarkerCheck::Verified
         );
+    }
+
+    #[tokio::test]
+    async fn objects_up_to_the_etcd_limit_commit_and_larger_ones_are_413() {
+        use rk_store_api::{BatchOp, MAX_OBJECT_BYTES};
+        let dir = tempfile::tempdir().unwrap();
+        let raft = mem_raft();
+        let kms = kms_with_key(dir.path(), "big.key", 0x5A);
+        let stores = [
+            ("plain", ServerStore::single(raft.clone(), None)),
+            ("kms", ServerStore::single(raft, Some(kms))),
+        ];
+        for (mode, store) in stores {
+            let key = format!("/registry/secrets/default/big-{mode}");
+            let room = MAX_OBJECT_BYTES - key.len();
+            for (i, len) in [900 << 10, room].into_iter().enumerate() {
+                let k = format!("{key}-{i}");
+                let v: Vec<u8> = (0..len).map(|j| (j % 251) as u8).collect();
+                let out = store.txn(TxnRequest::create(k.clone(), v.clone())).await;
+                assert!(
+                    matches!(out, Ok(TxnOutcome::Committed { .. })),
+                    "{mode} {len}"
+                );
+                let (got, _) = store.get(k.as_bytes(), None).await.unwrap();
+                assert_eq!(got.unwrap().value, v, "{mode} {len} reads back intact");
+            }
+            let over = vec![7u8; room + 1];
+            let xk = format!("{key}-x");
+            let e = store
+                .txn(TxnRequest::create(xk.clone(), over.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(e, StoreError::EntityTooLarge, "{mode}");
+            assert_eq!(e.http_status(), 413);
+            let batch = BatchTxnRequest::new(vec![BatchOp::put(xk.clone(), over)]);
+            let e = store.batch_txn(batch).await.unwrap_err();
+            assert_eq!(e, StoreError::EntityTooLarge, "{mode}");
+            let (absent, _) = store.get(xk.as_bytes(), None).await.unwrap();
+            assert!(absent.is_none(), "{mode}: never applied");
+        }
     }
 }
