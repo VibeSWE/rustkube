@@ -5,8 +5,9 @@
 //! the per-batch hard-state sidecar republish (crate-perf HANDOFF §2 item 2) by design C
 //! (§4), which `persist.rs` (`WalWriter`) and `checkpoint.rs` (mark slots) implement. The
 //! `tests` below are the crash proof: in-process fault injection at every durable step
-//! (§5), plus `#[ignore = "gboat crash harness"]` specifications for the real kill -9 /
-//! power-loss runs that only a VM can do.
+//! (§5), plus three `#[ignore = "gboat crash harness"]` tests for the real kill -9 /
+//! power-loss / cluster runs that only a disposable VM can do (`crash_rig`, driven by
+//! `tools/raft-crash-rig/run.sh`).
 //!
 //! ## 1. What is durable
 //!
@@ -278,7 +279,12 @@
 //! | `max(sidecar, slot, tip)` | `recovered_mark_is_the_max_of_sidecar_mark_slot_and_tip` |
 //! | write order (I1, I3) | `sidecar_precedes_the_wal_commit_and_the_mark_write_follows_it` |
 //! | X1 after every batch | `acked_wal_frames_lost_then_truncating_reopen_loses_no_vote_and_no_acked_write` |
-//! | real kill -9, power loss, cluster | `#[ignore = "gboat crash harness"]` tests |
+//! | real kill -9 at every durable op / syscall, then WAL rot, mark file deleted / slot flipped / unknown version on the crashed dirs | `kill9_at_every_durable_syscall_of_a_real_replica_loses_no_vote_and_no_acked_write` (VM, `crash_rig`) |
+//! | power loss at every flush prefix, torn 512 B writes (dm-log-writes) | `power_loss_at_every_flush_prefix_loses_no_vote_and_no_acked_write` (VM, `crash_rig`) |
+//! | 3 real voters, kill -9 + post-ack WAL loss, linearizable reads, one leader per term | `three_voter_kill9_soak_with_post_ack_wal_loss_never_loses_a_committed_write` (VM, `crash_rig`) |
+
+// Test-only: the file is `#![cfg(test)]` (so `cargo xtask perf-lint` skips it too).
+mod crash_rig;
 
 #[cfg(test)]
 mod tests {
@@ -1191,57 +1197,74 @@ mod tests {
 
     // ------------------------------------------------- gboat crash harness (VM only)
 
-    /// Real kill -9 of a real replica at every durable syscall.
+    /// libtest name of a test in this module (`ha::durability::tests::<f>`): the crash
+    /// rig re-runs it as the child replica (`--exact`).
+    fn rig_test(f: &str) -> String {
+        let m = module_path!();
+        let path = m.split_once("::").map_or(m, |(_crate, rest)| rest);
+        format!("{path}::{f}")
+    }
+
+    /// Real kill -9 of a real replica at every durable op and every durable syscall.
     ///
-    /// Harness (gboat VM, ext4 and xfs scratch filesystems, not tmpfs):
-    /// 1. Start one release-built `rk-raft-store` HA replica (`DirCheckpointStore` +
-    ///    `LinuxDirectStore`) as a child process. Drive it with a 3-voter in-process peer
-    ///    pair over the test transport, and log every acked `(term, index)` and every
-    ///    `VoteResp { granted: true }` to a file the parent fsyncs before replying.
-    /// 2. For N = 1, 2, ...: run the child under `strace -f -e inject=SYS:signal=KILL:when=N`
-    ///    for each SYS in `pwrite64`, `pwritev2`, `fdatasync`, `fsync`, `renameat`,
-    ///    `openat`. Every sidecar step (H1-H3), WAL frame or header (W1-W2), mark write
-    ///    (W3, M1) and tip adoption (O1) is then the kill point once.
-    /// 3. Restart the replica on the same directories. Assert: it opens (crash-only faults
-    ///    never fail closed); its `(term, vote)` covers every logged grant; its log and
-    ///    watermark cover every logged ack; a competing `Vote` in the logged term is
-    ///    refused.
+    /// `crash_rig::kill9`: replica 1 is a child process over the production stores on a
+    /// real ext4 / xfs directory; voters 2 and 3 run in-process and every ack and vote of
+    /// the child is `fdatasync`-logged before it is delivered. For N = 0, 1, ... it is
+    /// SIGKILLed before / after its Nth store op (H1-H4, U1, W1-W3, M1, R1, O1) and at its
+    /// Nth `fdatasync` / `fsync` / `pwrite*` / `rename*` (`strace` inject), until a run
+    /// finishes without a kill. After every kill: it reopens; `(term, vote)`, the
+    /// watermark and the tip cover the log; rival and laggard candidates are refused.
+    /// Every 3rd crashed directory also gets acked WAL frames rotted (truncating reopen),
+    /// the mark file deleted, each / both slots flipped and an unknown slot version.
+    /// Skips (prints `SKIPPED`) unless `RK_CRASH_RIG_DIR` is set.
     #[test]
     #[ignore = "gboat crash harness"]
     fn kill9_at_every_durable_syscall_of_a_real_replica_loses_no_vote_and_no_acked_write() {
-        // Driven by the VM crash rig described above; this body only documents it.
+        if super::crash_rig::child_requested() {
+            super::crash_rig::child_main()
+        }
+        super::crash_rig::kill9(&rig_test(
+            "kill9_at_every_durable_syscall_of_a_real_replica_loses_no_vote_and_no_acked_write",
+        ));
     }
 
-    /// Power loss: every prefix of the write stream, with torn sectors.
+    /// Power loss: every flush prefix of the write stream, with torn writes.
     ///
-    /// Harness (gboat VM, root): put the replica's WAL and snapshot directories on
-    /// `dm-log-writes` over a loop device. Run the steps-1 workload of the kill -9 test
-    /// to completion, then for every FLUSH / FUA mark M in the log: `replay-log --limit M`
-    /// onto a fresh device, optionally dropping or half-writing (512 B granularity) the
-    /// writes after the previous mark. Mount, open the replica, and assert the same
-    /// properties for the acks and grants logged before mark M. This covers H3 under
-    /// power loss (old or new sidecar, never mixed) and the `fdatasync`-only durability of
-    /// in-place mark writes on a preallocated file.
+    /// `crash_rig::power_loss` (root): the child's filesystem (`RK_CRASH_RIG_FS`, ext4 or
+    /// xfs) sits on `dm-log-writes` over loop images. After the workload, the logged
+    /// writes are replayed up to every FLUSH / FUA, and up to it plus the first 512 B of
+    /// the next write (torn); each image is mounted and checked against the acks and votes
+    /// logged before that point (log marks `e<seq>`). `replay-log` replays the whole log
+    /// once as an oracle for the in-test parser. Skips with a message when not root or
+    /// when `dmsetup`, `replay-log` or the `log-writes` target is missing.
     #[test]
     #[ignore = "gboat crash harness"]
     fn power_loss_at_every_flush_prefix_loses_no_vote_and_no_acked_write() {
-        // Driven by the VM crash rig described above; this body only documents it.
+        if super::crash_rig::child_requested() {
+            super::crash_rig::child_main()
+        }
+        super::crash_rig::power_loss(&rig_test(
+            "power_loss_at_every_flush_prefix_loses_no_vote_and_no_acked_write",
+        ));
     }
 
     /// Cluster-level I3 / I4 / X1 soak.
     ///
-    /// Harness (gboat VM): three release `rk-server` HA voters on separate disks under
-    /// a linearizable client workload (Jepsen-style register and append histories).
-    /// Repeatedly kill -9 a random voter at a random time. Before some restarts, also
-    /// corrupt the tail of its WAL ring (post-ack loss), so it reopens with
-    /// `TruncateToPrefix`. Assert: the history stays linearizable; no committed write
-    /// disappears; no two leaders share a term; a restarted voter never re-applies past
-    /// its recovered `HS.commit` or onto another history; the leader's own index counts
-    /// toward commit only after its mark write is durable (`strace` order of
-    /// `pwrite64(hard-state.marks)` vs the `AppendResp` that advances commit).
+    /// `crash_rig::soak`: three child voters on real directories under a client workload
+    /// (unique-key puts, a single-writer register read back linearizably). For
+    /// `RK_CRASH_RIG_SOAK_SECS` (default 600 s): kill -9 a random voter; when all three
+    /// have converged, rot the tail of its WAL ring (post-ack loss, `TruncateToPrefix`
+    /// reopen) half the time; restart it. Asserts: no two leaders in a term, no double
+    /// vote, every read within its real-time window, and every acked write readable from
+    /// every voter at the end.
     #[test]
     #[ignore = "gboat crash harness"]
     fn three_voter_kill9_soak_with_post_ack_wal_loss_never_loses_a_committed_write() {
-        // Driven by the VM crash rig described above; this body only documents it.
+        if super::crash_rig::child_requested() {
+            super::crash_rig::child_main()
+        }
+        super::crash_rig::soak(&rig_test(
+            "three_voter_kill9_soak_with_post_ack_wal_loss_never_loses_a_committed_write",
+        ));
     }
 }
