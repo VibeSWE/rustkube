@@ -2633,4 +2633,131 @@ mod tests {
             store.shutdown();
         }
     }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_s7_two_restart_ttl_repro(with_checkpoint: bool) {
+        use bytes::Bytes;
+        use rk_store_api::{ExpectRev, TxnReturnFlags, WriteOp};
+
+        let wal = SharedWal(Arc::new(Mutex::new(
+            MemStore::new(Geometry {
+                segment_len: 256 * 1024,
+                slots: 4,
+            })
+            .unwrap(),
+        )));
+        let ck = SharedMemCkpt::default();
+        let cfg = if with_checkpoint {
+            RaftConfig::default()
+        } else {
+            RaftConfig {
+                checkpoint_every_entries: 0,
+                ..RaftConfig::default()
+            }
+        };
+        let clock = AtomicClock::default();
+        // Anchor creation at t = 10_000 ms with a 60 s TTL (expected expiry at 70_000 ms).
+        clock.advance_ms(10_000);
+        let ev_key = Bytes::from_static(b"/registry/events/default/s7-repro-ev");
+
+        // Initial boot: write Event-like key with 60 s lease TTL.
+        {
+            let (store, _) =
+                RaftStore::open_with_clock(wal.clone(), ck.clone(), cfg, clock.clone()).unwrap();
+            store
+                .txn_blocking(TxnRequest {
+                    key: ev_key.clone(),
+                    expect: ExpectRev::Absent,
+                    op: WriteOp::Put {
+                        value: Bytes::from_static(b"s7-event"),
+                        ttl_secs: Some(60),
+                        rv_offset: None,
+                    },
+                    return_flags: TxnReturnFlags::default(),
+                })
+                .unwrap();
+            if with_checkpoint {
+                let _ = block(store.checkpoint()).unwrap();
+            }
+            store.shutdown();
+        }
+        if !with_checkpoint {
+            assert!(
+                lock(&ck.0).list().unwrap().is_empty(),
+                "WAL-replay subcase must have no checkpoints"
+            );
+        }
+
+        // Restart 1 at t = 35_000 ms (25 s elapsed, inside 60 s TTL).
+        clock.advance_ms(25_000);
+        {
+            let (store, report) =
+                RaftStore::open_with_clock(wal.clone(), ck.clone(), cfg, clock.clone()).unwrap();
+            if with_checkpoint {
+                assert!(
+                    report.checkpoint_index.is_some(),
+                    "restart 1 must restore from checkpoint"
+                );
+            } else {
+                assert!(report.checkpoint_index.is_none());
+                assert!(
+                    report.replayed_entries >= 1,
+                    "restart 1 must replay WAL entries"
+                );
+            }
+            assert!(
+                block(store.get(&ev_key, None)).unwrap().0.is_some(),
+                "event must remain live at t=35s (< 60s TTL)"
+            );
+            if with_checkpoint {
+                let _ = block(store.checkpoint()).unwrap();
+            }
+            store.shutdown();
+        }
+
+        // Restart 2 at t = 60_000 ms (50 s elapsed, still inside 60 s TTL).
+        clock.advance_ms(25_000);
+        let (store, report) = RaftStore::open_with_clock(wal, ck, cfg, clock.clone()).unwrap();
+        if with_checkpoint {
+            assert!(
+                report.checkpoint_index.is_some(),
+                "restart 2 must restore from checkpoint"
+            );
+        } else {
+            assert!(report.checkpoint_index.is_none());
+            assert!(
+                report.replayed_entries >= 1,
+                "restart 2 must replay WAL entries"
+            );
+        }
+        assert!(
+            block(store.get(&ev_key, None)).unwrap().0.is_some(),
+            "event must remain live at t=60s (50s since creation < 60s TTL)"
+        );
+
+        // Advance to t = 72_000 ms = create_time (10s) + ttl (60s) + 2s bounded slack,
+        // which is only 12s after Restart 2 (well before restart_2 + 60s = 120s).
+        clock.advance_ms(12_000);
+        store.wake_ttl_sweep();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while block(store.get(&ev_key, None)).unwrap().0.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let still_present = block(store.get(&ev_key, None)).unwrap().0.is_some();
+        store.shutdown();
+        assert!(
+            !still_present,
+            "S-7 repro (with_checkpoint={with_checkpoint}): event should expire at create_time + ttl (70s, checked at 72s), not 60s after restart 2 (120s)"
+        );
+    }
+
+    #[test]
+    fn s7_event_ttl_expires_at_create_time_plus_ttl_across_two_checkpoint_restarts() {
+        run_s7_two_restart_ttl_repro(true);
+    }
+
+    #[test]
+    fn s7_event_ttl_expires_at_create_time_plus_ttl_across_two_wal_replay_restarts() {
+        run_s7_two_restart_ttl_repro(false);
+    }
 }
