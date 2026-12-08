@@ -36,14 +36,12 @@ pub fn is_server_invocation(args: &[OsString]) -> bool {
 
 /// Runs the server for `rustkube <args>` (`args` excluding argv\[0\]) in
 /// this process, with the managed runtime taken from this executable.
-#[must_use]
 pub fn run_server(args: &[OsString]) -> ExitCode {
     run_server_argv(server_args(args))
 }
 
 /// Runs the server with its own argv (excluding argv\[0\], i.e. `server …`),
 /// as the legacy `rustkube-server-single` name does.
-#[must_use]
 pub fn run_server_argv(argv: Vec<OsString>) -> ExitCode {
     let mut utf8 = Vec::with_capacity(argv.len());
     for a in argv {
