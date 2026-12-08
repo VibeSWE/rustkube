@@ -2503,7 +2503,9 @@ mod tests {
         };
         let root = base.join("root");
         let vol = root.join("pods/u/volumes/v");
-        std::fs::create_dir_all(&vol).expect("mkdir");
+        // Explicit 0755: never the host umask (a `002` one makes them
+        // group-writable, which the walk below rightly refuses).
+        crate::volumes::create_kubelet_dirs(&vol).expect("mkdir");
         chmod(&base, 0o755);
         chmod(&root, 0o700);
         check_private_path(&root, &vol).expect("private");

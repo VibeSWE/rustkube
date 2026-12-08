@@ -2537,13 +2537,27 @@ fn detach_decision(
     }
 }
 
+/// Creates the kubelet-owned directory `dir` (and missing parents) with an
+/// explicit `0755`, never the inherited default `0777 & !umask`: under a
+/// permissive umask such as `002` (a rootless or developer kubelet) plain
+/// `create_dir_all` makes them group-writable, and the kubelet-private walk
+/// ([`crate::runtime::check_private_path`]) then rightly refuses every path
+/// beneath them (e.g. termination-message files).
+pub(crate) fn create_kubelet_dirs(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(dir)
+}
+
 /// The configured pods root (the trust anchor every pod directory is
 /// resolved beneath): created when `create`, `Ok(None)` when absent.
 fn open_pods_root(pods_dir: &Path, create: bool) -> Result<Option<std::fs::File>> {
     use rk_mount::rustix::fs::{Mode, OFlags, open};
     use rk_mount::rustix::io::Errno;
     if create {
-        std::fs::create_dir_all(pods_dir).map_err(|e| {
+        create_kubelet_dirs(pods_dir).map_err(|e| {
             err(
                 ErrorKind::Volume,
                 format!("mkdir {}: {e}", pods_dir.display()),
@@ -3708,7 +3722,7 @@ impl VolumeManager for HostVolumeManager {
         let vol_err = |what: &str, e: &dyn core::fmt::Display| {
             err(ErrorKind::Volume, format!("{what} {pod_uid}/{name}: {e}"))
         };
-        std::fs::create_dir_all(&self.pods_dir).map_err(|e| vol_err("mkdir pods dir for", &e))?;
+        create_kubelet_dirs(&self.pods_dir).map_err(|e| vol_err("mkdir pods dir for", &e))?;
         let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let pods = openat(CWD, &self.pods_dir, dir_flags, Mode::empty())
             .map_err(|e| vol_err("open pods dir for", &e))?;
@@ -3962,7 +3976,7 @@ impl HostVolumeManager {
         }
         let pod_dir = self.pods_dir.join(pod_uid);
         if create {
-            std::fs::create_dir_all(&pod_dir).map_err(|e| {
+            create_kubelet_dirs(&pod_dir).map_err(|e| {
                 err(
                     ErrorKind::Volume,
                     format!("mkdir {}: {e}", pod_dir.display()),
@@ -4583,6 +4597,82 @@ mod lock_tests {
 #[cfg(test)]
 mod managed_tests {
     use super::*;
+
+    /// Env var that turns [`kubelet_dirs_ignore_a_permissive_umask`] into
+    /// its child half (the umask is process-wide, so it runs alone in a
+    /// re-executed test binary and never races other tests' file modes).
+    const UMASK_CHILD_ENV: &str = "RK_KUBELET_UMASK_CHILD";
+    const UMASK_CHILD_OK: &str = "rk-kubelet-umask-child-ok";
+
+    /// F-082: under a permissive umask (`002`) the kubelet still creates its
+    /// pods root and pod directories `0755` and the termination-log dir
+    /// `0700`, so termination-message files keep working — never the
+    /// group-writable modes plain `create_dir_all` inherits.
+    #[test]
+    fn kubelet_dirs_ignore_a_permissive_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if std::env::var_os(UMASK_CHILD_ENV).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "volumes::managed_tests::kubelet_dirs_ignore_a_permissive_umask",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(UMASK_CHILD_ENV, "1")
+                .output()
+                .expect("run the umask child");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "umask child failed: {text}");
+            assert!(
+                text.contains(UMASK_CHILD_OK),
+                "umask child never ran: {text}"
+            );
+            return;
+        }
+        let _old =
+            rk_mount::rustix::process::umask(rk_mount::rustix::fs::Mode::from_raw_mode(0o002));
+        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o7777;
+        let Some(base) = crate::runtime::private_test_tmp("rk-kubelet-umask") else {
+            println!("{UMASK_CHILD_OK}");
+            return;
+        };
+        // The umask is in effect: an ordinary mkdir is group-writable.
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).expect("mkdir");
+        assert_eq!(mode(&plain), 0o775, "umask 002 not in effect");
+        let root = base.join("root");
+        let mgr = HostVolumeManager::new(&root, false);
+        let (path, _handle) = mgr
+            .create_termination_log("pod-u", "app.0")
+            .expect("termination log under umask 002")
+            .expect("supported");
+        let pods = root.join("pods");
+        let pod = pods.join("pod-u");
+        assert_eq!(mode(&pods), 0o755, "pods root");
+        assert_eq!(mode(&pod), 0o755, "pod dir");
+        assert_eq!(
+            mode(&pod.join("termination-log")),
+            0o700,
+            "termination-log dir"
+        );
+        assert_eq!(mode(&path), 0o666, "termination-message file");
+        assert_eq!(
+            mgr.read_termination_log(
+                "pod-u",
+                "app.0",
+                crate::termination::MAX_CONTAINER_TERMINATION_MESSAGE_LENGTH
+            )
+            .expect("readable"),
+            Some(Vec::new())
+        );
+        let _cleanup = std::fs::remove_dir_all(&base).is_err();
+        println!("{UMASK_CHILD_OK}");
+    }
 
     /// Astra R3 P1-6: only volumes the kubelet materialised itself are
     /// marked kubelet-managed; a `hostPath` volume is never — even when it
