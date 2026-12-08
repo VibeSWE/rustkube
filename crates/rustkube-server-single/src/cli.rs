@@ -252,6 +252,8 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
   --write-timeout-ms <N>       (`--ha-voter` only) Client write deadline, then 504 (default: 5000)
   --fault-wal-stall-file <PATH>
                                Chaos hook: durable WAL writes block while PATH exists
+  --fault-rbac-publish-delay-ms <N>
+                               Chaos hook: HA RBAC syncer publishes snapshots N ms late
   -V, --version                Show version
 ";
 
@@ -469,6 +471,11 @@ fn apply_ha_cluster_flag(
         "--fault-wal-stall-file" => {
             state.ha_touched = true;
             state.ha_cfg.fault_wal_stall_file = Some(PathBuf::from(value));
+        }
+        "--fault-rbac-publish-delay-ms" => {
+            state.ha_touched = true;
+            state.ha_cfg.fault_rbac_publish_delay =
+                Some(std::time::Duration::from_millis(parse_num(flag, value)?));
         }
         "--leader-elect-lease-duration-ms" => {
             state.ha_touched = true;
@@ -2424,6 +2431,16 @@ mod tests {
         assert_eq!(voter_ticks(&[]), 20);
         assert_eq!(cluster_ticks(&["--raft-election-ticks", "30"]), 30);
         assert_eq!(voter_ticks(&["--raft-election-ticks", "30"]), 30);
+        // The F-042 chaos hook: off unless asked for.
+        let delay = |extra: &[&str]| match cluster(extra).unwrap() {
+            Command::RunSingleNode(cfg) => cfg.ha.unwrap().fault_rbac_publish_delay,
+            other => panic!("expected RunSingleNode (HA control plane), got {other:?}"),
+        };
+        assert_eq!(delay(&[]), None);
+        assert_eq!(
+            delay(&["--fault-rbac-publish-delay-ms", "1500"]),
+            Some(std::time::Duration::from_millis(1500))
+        );
         assert_eq!(cluster_ticks(&["--raft-election-ticks=3"]), 3);
         assert_eq!(voter_ticks(&["--raft-election-ticks=600"]), 600);
         for bad in ["0", "1", "2", "601", "abc"] {
