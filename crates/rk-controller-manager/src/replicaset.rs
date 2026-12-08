@@ -627,10 +627,13 @@ where
         let mut status = calculate_status(&rs, &claimed, manage_err.as_ref(), now);
         status.terminating_replicas = Some(self.terminating_replicas(&rs));
         let unchanged = rs.status == status;
-        let current = if unchanged {
-            (*rs).clone()
+        // An unchanged status reads the cached entry in place (no deep clone).
+        let written;
+        let current: &RsObj = if unchanged {
+            &*rs
         } else {
-            self.write_status(&rs, status).await?
+            written = self.write_status(&rs, status).await?;
+            &written
         };
         if let Some(e) = manage_err {
             return Err(e);
@@ -640,7 +643,7 @@ where
         // the ReplicaSet no later than their expiry if no Pod event arrives —
         // counted from when they were SET, never a fresh full TTL.
         let expiry = expectation_requeue(self.expectations.remaining_ttl(key), needs_sync);
-        let availability = next_availability_check(&current, &claimed, now);
+        let availability = next_availability_check(current, &claimed, now);
         Ok(match earliest(expiry, availability) {
             Some(after) => ReconcileAction::RequeueAfter(after),
             None => ReconcileAction::Done,

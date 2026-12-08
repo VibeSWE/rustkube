@@ -490,16 +490,19 @@ where
         let now = self.ctx.now();
         let status = calculate_status(&rc, &claimed, manage_err.as_ref(), now);
         let unchanged = rc.status == status;
-        let current = if unchanged {
-            (*rc).clone()
+        // An unchanged status reads the cached entry in place (no deep clone).
+        let written;
+        let current: &RcObj = if unchanged {
+            &*rc
         } else {
-            self.write_status(&rc, status).await?
+            written = self.write_status(&rc, status).await?;
+            &written
         };
         if let Some(e) = manage_err {
             return Err(e);
         }
         let expiry = expectation_requeue(self.expectations.remaining_ttl(key), needs_sync);
-        let availability = next_availability_check(&current, &claimed, now);
+        let availability = next_availability_check(current, &claimed, now);
         Ok(match earliest(expiry, availability) {
             Some(after) => ReconcileAction::RequeueAfter(after),
             None => ReconcileAction::Done,

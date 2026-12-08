@@ -1501,23 +1501,25 @@ where
         }
     }
 
+    /// Writes `status` over `job`; an unchanged status returns the same
+    /// shared handle (no deep clone).
     async fn write_status(
         &self,
-        job: &JobObj,
+        job: &Arc<JobObj>,
         status: JobStatus,
-    ) -> Result<JobObj, ControllerError> {
+    ) -> Result<Arc<JobObj>, ControllerError> {
         if status == job.status {
-            return Ok(job.clone());
+            return Ok(Arc::clone(job));
         }
-        let mut updated = job.clone();
+        let mut updated = (**job).clone();
         updated.status = status;
-        let written = self
+        let written: JobObj = self
             .ctx
             .sink
             .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
             .await?;
         self.own_writes.record(&written);
-        Ok(written)
+        Ok(Arc::new(written))
     }
 
     /// Upstream `trackJobStatusAndRemoveFinalizers`: record newly finished
@@ -1534,12 +1536,12 @@ where
     async fn track(
         &self,
         key: &ObjectKey,
-        job: JobObj,
+        job: Arc<JobObj>,
         pods: &[Arc<PodObj>],
         removing: &HashSet<String>,
         delayed: &HashSet<String>,
         budget: &mut FinalizerBudget,
-    ) -> Result<(JobObj, JobStatus, Finished, Option<Finished>), ControllerError> {
+    ) -> Result<(Arc<JobObj>, JobStatus, Finished, Option<Finished>), ControllerError> {
         let mut st = job.status.clone();
         let mut uncounted = st
             .uncounted_terminated_pods
@@ -2323,7 +2325,7 @@ where
         let (persisted, desired, fin, full) = self
             .track(
                 key,
-                (*cached).clone(),
+                Arc::clone(&cached),
                 &pods,
                 &removing,
                 &delayed_uids,
