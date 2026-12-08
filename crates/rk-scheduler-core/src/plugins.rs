@@ -1311,13 +1311,17 @@ impl PreScoreState {
                 let Some(c) = pod.spread.get(s.idx as usize) else {
                     continue;
                 };
-                if !cy.included(c, info) {
-                    continue;
-                }
+                // Domain probe before `matchNodeInclusionPolicies`: both are
+                // pure skip conditions, and the binary search alone rejects
+                // every hostname-keyed constraint (scored per node, never in
+                // `soft_domains`) and every domain without a feasible node.
                 let v = info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
                 let Ok(i) = self.soft_domains.binary_search_by_key(&(s.idx, v), |e| e.0) else {
                     continue;
                 };
+                if !cy.included(c, info) {
+                    continue;
+                }
                 let count = cy.count_matching(slot, &c.selector);
                 if let Some(e) = self.soft_domains.get_mut(i) {
                     e.1 = e.1.saturating_add(count);
