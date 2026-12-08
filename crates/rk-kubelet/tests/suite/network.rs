@@ -211,11 +211,16 @@ async fn cni_failure_cleans_up_the_sandbox_and_retries_with_back_off() {
     assert_eq!(removes.len(), 2, "failed sandboxes are removed");
     let creates = h.ops_matching(&format!("create_sandbox {uid}"));
     assert_eq!(creates.len(), 3);
-    let gaps: Vec<u64> = creates
+    let gaps: Vec<u128> = creates
         .windows(2)
-        .map(|w| w[1].at.duration_since(w[0].at).as_secs())
+        .map(|w| w[1].at.duration_since(w[0].at).as_millis())
         .collect();
-    assert_eq!(gaps, vec![10, 20], "sandbox retries back off");
+    // Short not-ready back-off (100 ms, 200 ms, …): never the 10 s
+    // `POD_RESYNC` / CrashLoop back-off.
+    assert!(
+        (100..1000).contains(&gaps[0]) && (200..1000).contains(&gaps[1]),
+        "sandbox retries back off briefly: {gaps:?} ms"
+    );
     assert!(h.has_event(
         "FailedCreatePodSandBox",
         "failed to setup network for sandbox"

@@ -29,7 +29,7 @@
 //!   if the kernel or backing filesystem cannot mount it.
 //! * [`RootfsBackend::Overlay`]: uses standard multi-layer overlayfs directly.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -37,6 +37,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rustix::fs::{FlockOperation, Mode, OFlags, StatVfsMountFlags};
 use rustix::mount::{
@@ -1330,6 +1331,117 @@ pub fn build_image_from_layers(state_dir: &Path, layers: &[PathBuf]) -> io::Resu
     Ok(image_path)
 }
 
+/// Max entries of the process-wide built-image memo ([`build_image_cached`]);
+/// the memo is simply cleared when full (a miss only costs one rebuild).
+const IMAGE_MEMO_MAX: usize = 256;
+
+/// Identity of one extracted layer directory: its path plus the root
+/// directory's `(dev, ino, ctime)`. Layer directories are content-addressed
+/// (`layers/sha256/<diff_id>/rootfs`) and never modified once extracted; a
+/// re-extraction (image GC + re-pull) creates a new directory inode, so the
+/// identity changes and the memo misses.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct LayerIdent {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+/// Memo key: the object store root plus every layer identity (topmost first).
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ImageMemoKey {
+    state_dir: PathBuf,
+    layers: Vec<LayerIdent>,
+}
+
+type ImageMemo = HashMap<ImageMemoKey, PathBuf>;
+
+fn image_memo() -> MutexGuard<'static, ImageMemo> {
+    static MEMO: OnceLock<Mutex<ImageMemo>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn image_memo_key(state_dir: &Path, layers: &[PathBuf]) -> Option<ImageMemoKey> {
+    let mut idents = Vec::with_capacity(layers.len());
+    for path in layers {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        idents.push(LayerIdent {
+            path: path.clone(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        });
+    }
+    Some(ImageMemoKey {
+        state_dir: state_dir.to_path_buf(),
+        layers: idents,
+    })
+}
+
+/// `true` when the memoized `image_path` and every object its `.blobs`
+/// manifest lists are still in the store (GC may have reclaimed them since).
+fn memoized_image_intact(state_dir: &Path, image_path: &Path) -> bool {
+    let Some(hex) = image_hex_of(image_path) else {
+        return false;
+    };
+    if !image_path.is_file() {
+        return false;
+    }
+    let manifest = state_dir.join("images").join(format!("{hex}.blobs"));
+    let Ok(body) = std::fs::read_to_string(manifest) else {
+        return false;
+    };
+    let objects = state_dir.join("objects");
+    body.lines().all(|obj| match obj.get(..2) {
+        Some(prefix) if is_sha256_hex(obj) => objects.join(prefix).join(obj).is_file(),
+        _ => false,
+    })
+}
+
+/// [`build_image_from_layers`] memoized per layer set for this process.
+///
+/// Building copies and SHA-256 hashes every regular file of every layer and
+/// re-encodes the whole EROFS image; [`mount_rootfs`] does it under the
+/// node-wide exclusive GC `flock`, so without the memo EVERY container
+/// create of the node serialized on a full image rebuild (a 50-pod burst
+/// of one image started at ~3 pods/s). A hit is re-validated against the
+/// store (image, manifest and every listed object present) and costs a
+/// few `stat`s. The caller MUST hold the GC lock ([`acquire_gc_lock`]), so
+/// [`gc_unused_artifacts`] cannot reclaim the image between the check and
+/// the caller pinning it.
+///
+/// # Errors
+/// As [`build_image_from_layers`] on a miss.
+fn build_image_cached(state_dir: &Path, layers: &[PathBuf]) -> io::Result<PathBuf> {
+    let key = image_memo_key(state_dir, layers);
+    if let Some(k) = &key {
+        let hit = image_memo().get(k).cloned();
+        if let Some(path) = hit {
+            if memoized_image_intact(state_dir, &path) {
+                return Ok(path);
+            }
+            image_memo().remove(k);
+        }
+    }
+    let path = build_image_from_layers(state_dir, layers)?;
+    if let Some(k) = key {
+        let mut memo = image_memo();
+        if memo.len() >= IMAGE_MEMO_MAX {
+            memo.clear();
+        }
+        memo.insert(k, path.clone());
+    }
+    Ok(path)
+}
+
 /// Result of scanning `<state_dir>/containers/*` for ComposeFS users.
 struct LiveComposeFs {
     /// Image digests pinned by post-R3 containers' `composefs-image` markers
@@ -2009,7 +2121,7 @@ pub fn mount_rootfs(
     // newly written artifacts before this container finishes mounting.
     let image_path = {
         let _lock = acquire_gc_lock(state_dir)?;
-        let path = build_image_from_layers(state_dir, layers)?;
+        let path = build_image_cached(state_dir, layers)?;
         if let Some(hex) = image_hex_of(&path) {
             std::fs::write(container_dir.join(COMPOSEFS_IMAGE_MARKER), hex)?;
         }
@@ -2268,6 +2380,42 @@ mod tests {
         std::fs::remove_dir_all(&p).ok();
         std::fs::create_dir_all(&p).expect("mkdir");
         p
+    }
+
+    /// Pod-burst start latency: a container create reuses the image built for
+    /// the same (immutable) layer set instead of re-hashing every layer file
+    /// under the node-wide GC lock, and a memo hit whose image the store no
+    /// longer holds is rebuilt.
+    #[test]
+    fn image_memo_skips_rebuilds_and_revalidates_the_store() {
+        let root = scratch("memo");
+        let state = root.join("state");
+        let layer = root.join("layer");
+        std::fs::create_dir_all(layer.join("etc")).unwrap();
+        std::fs::write(layer.join("etc/a"), b"one").unwrap();
+        let layers = [layer.clone()];
+        let first = build_image_cached(&state, &layers).unwrap();
+        assert!(memoized_image_intact(&state, &first));
+        // A hit never re-walks the layer: an (out-of-contract) in-place edit
+        // deep inside it is not observed.
+        std::fs::write(layer.join("etc/a"), b"two").unwrap();
+        assert_eq!(build_image_cached(&state, &layers).unwrap(), first);
+        // GC reclaimed the memoized image: re-validated and rebuilt.
+        std::fs::remove_file(&first).unwrap();
+        assert!(!memoized_image_intact(&state, &first));
+        let rebuilt = build_image_cached(&state, &layers).unwrap();
+        assert_ne!(rebuilt, first, "rebuilt from the current layer contents");
+        assert!(memoized_image_intact(&state, &rebuilt));
+        // A reclaimed object also invalidates the hit.
+        let hex = image_hex_of(&rebuilt).unwrap().to_owned();
+        let manifest = state.join("images").join(format!("{hex}.blobs"));
+        let objects = std::fs::read_to_string(manifest).unwrap();
+        let obj = objects.lines().next().expect("one object");
+        std::fs::remove_file(state.join("objects").join(&obj[..2]).join(obj)).unwrap();
+        assert!(!memoized_image_intact(&state, &rebuilt));
+        assert_eq!(build_image_cached(&state, &layers).unwrap(), rebuilt);
+        assert!(memoized_image_intact(&state, &rebuilt));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
