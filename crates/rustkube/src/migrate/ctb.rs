@@ -138,6 +138,7 @@ const WT_FIXED64: u8 = 1;
 const WT_LEN: u8 = 2;
 const WT_FIXED32: u8 = 5;
 
+#[derive(Clone, Copy)]
 enum PbVal<'a> {
     Varint,
     Fixed64,
