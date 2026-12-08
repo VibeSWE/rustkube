@@ -1001,13 +1001,26 @@ mod tests {
     }
 
     /// The stack-buffer `generateName` mask checks exactly the string the
-    /// old heap mask (`format!("{head}a")`) built.
+    /// heap mask builds: upstream `maskTrailingDash`, `name[:len-2] + "a"`
+    /// over bytes, with each byte of a cut UTF-8 sequence read as `_`.
     #[test]
     fn masked_generate_name_matches_heap_mask() {
         use crate::validation::{is_dns1035_label, name_is_dns_label, name_is_dns1035_label};
-        let old_mask = |name: &str| match name.strip_suffix('-') {
-            Some(head) if name.len() > 1 => format!("{head}a"),
-            _ => name.to_owned(),
+        let old_mask = |name: &str| {
+            let b = name.as_bytes();
+            if b.len() <= 1 || !name.ends_with('-') {
+                return name.to_owned();
+            }
+            let head = b.get(..b.len() - 2).unwrap_or_default();
+            let valid = match std::str::from_utf8(head) {
+                Ok(h) => h,
+                Err(e) => std::str::from_utf8(head.get(..e.valid_up_to()).unwrap_or_default())
+                    .unwrap_or_default(),
+            };
+            let mut m = valid.to_owned();
+            m.extend(std::iter::repeat_n('_', head.len() - valid.len()));
+            m.push('a');
+            m
         };
         let mut names = all_strings(&['a', 'Z', '-', '.', '_', '9', 'é'], 4);
         for n in [62, 63, 64, 252, 253, 254, 255, 256, 257, 300] {
