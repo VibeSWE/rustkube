@@ -22319,7 +22319,10 @@ async fn cronjob_spawned_job_mirrors_with_manual_selector_without_422_or_drift()
         .get_json(job_gvr.clone(), Some("ops"), name)
         .await
         .expect("Job after spec update");
-    assert_eq!(json_at(&mirrored, "/spec/activeDeadlineSeconds"), json!(600));
+    assert_eq!(
+        json_at(&mirrored, "/spec/activeDeadlineSeconds"),
+        json!(600)
+    );
     assert_eq!(json_at(&mirrored, "/spec/manualSelector"), json!(true));
     assert_eq!(json_at(&mirrored, "/spec/selector"), selector);
     assert_verify_equal(&src_ro, &tgt, "after Job spec update").await;
