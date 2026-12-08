@@ -41,7 +41,9 @@ fn sopts(voters: &[u64]) -> HaSeedOptions {
     }
 }
 
+/// One target per voter under `root` (created: like a restore, a seed needs the parent).
 fn targets(root: &Path, voters: &[u64]) -> Vec<HaSeedTarget> {
+    fs::create_dir_all(root).unwrap();
     voters
         .iter()
         .map(|&voter| HaSeedTarget {
@@ -123,6 +125,7 @@ fn single_node_archive_seeds_identical_ha_voters() {
     // Per host (`--voter-id N --data-dir d`): the same bytes, voter by voter.
     for (i, &v) in voters.iter().enumerate() {
         let host = root.join(format!("host{v}"));
+        fs::create_dir_all(&host).unwrap();
         let t = HaSeedTarget {
             voter: v,
             data_dir: host.join("data"),
