@@ -353,6 +353,12 @@ pub struct VolumeBinder {
     pod_nodes: HashMap<String, String>,
     /// `VolumeAttachment` name -> attachment (occupies a CSI slot).
     attachments: HashMap<String, VaRef>,
+    /// How many `csi_nodes` entries list the built-in local CSI driver,
+    /// maintained by [`Self::set_csi_node`] so [`Self::local_csi_active`]
+    /// (evaluated per candidate PV per node in Filter) is O(1) instead of a
+    /// scan over every `CSINode`. `CSINode`s are immutable `Arc`s, so the
+    /// count can only change through `set_csi_node`.
+    local_csi_nodes: usize,
 }
 
 impl VolumeBinder {
@@ -391,7 +397,16 @@ impl VolumeBinder {
 
     /// Informer add / update / delete (`None`) of a CSINode.
     pub fn set_csi_node(&mut self, name: &str, node: Option<Arc<CSINode>>) {
-        set_or_remove(&mut self.csi_nodes, name, node);
+        let lists_new = node.as_deref().is_some_and(lists_local_csi);
+        let old = match node {
+            Some(node) => self.csi_nodes.insert(name.to_owned(), node),
+            None => self.csi_nodes.remove(name),
+        };
+        let lists_old = old.as_deref().is_some_and(lists_local_csi);
+        self.local_csi_nodes = self
+            .local_csi_nodes
+            .saturating_add(usize::from(lists_new))
+            .saturating_sub(usize::from(lists_old));
     }
 
     /// Informer add / update / delete (`None`) of a CSIDriver.
@@ -709,16 +724,7 @@ impl VolumeBinder {
     /// preserving upstream / K3s behavior on `--no-local-csi` clusters where
     /// neither exists.
     fn local_csi_active(&self) -> bool {
-        self.csi_drivers.contains_key(LOCAL_CSI_DRIVER)
-            || self.csi_nodes.values().any(|n| {
-                probe::csi_node_scanned();
-                n.spec
-                    .drivers
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|d| d.name == LOCAL_CSI_DRIVER)
-            })
+        self.csi_drivers.contains_key(LOCAL_CSI_DRIVER) || self.local_csi_nodes > 0
     }
 
     /// Maps a shimmed provisioner (`rancher.io/local-path`) onto the built-in
@@ -1252,6 +1258,17 @@ impl VolumeBinder {
     }
 }
 
+/// Whether a `CSINode` lists the built-in local CSI driver.
+fn lists_local_csi(node: &CSINode) -> bool {
+    probe::csi_node_scanned();
+    node.spec
+        .drivers
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|d| d.name == LOCAL_CSI_DRIVER)
+}
+
 fn set_or_remove<T>(map: &mut HashMap<String, Arc<T>>, key: &str, v: Option<Arc<T>>) {
     match v {
         Some(v) => {
@@ -1627,11 +1644,12 @@ mod tests {
     };
     use rk_api_meta::{ObjectMeta, Quantity};
     use rk_api_storage::{
-        CSINode, CSINodeDriver, CSINodeSpec, StorageClass, VolumeAttachment,
+        CSIDriver, CSINode, CSINodeDriver, CSINodeSpec, StorageClass, VolumeAttachment,
         VolumeAttachmentSource, VolumeAttachmentSpec, VolumeNodeResources,
     };
 
     use super::{NodeView, VolumeBinder, probe};
+    use crate::consts::LOCAL_CSI_DRIVER;
 
     const NODES: usize = 32;
     const HOST_PATH_PVS: usize = 64;
@@ -1750,6 +1768,82 @@ mod tests {
         }));
         pod.spec.volumes = vec![claim, inline];
         (b, pod, nodes)
+    }
+
+    fn csi_node_with(name: &str, drivers: &[&str]) -> CSINode {
+        CSINode {
+            metadata: meta(name),
+            spec: CSINodeSpec {
+                drivers: Some(
+                    drivers
+                        .iter()
+                        .map(|d| CSINodeDriver {
+                            name: (*d).to_owned(),
+                            node_id: name.to_owned(),
+                            ..CSINodeDriver::default()
+                        })
+                        .collect(),
+                ),
+            },
+            ..CSINode::default()
+        }
+    }
+
+    /// The pre-cache O(`CSINode`s) scan, kept as the reference.
+    fn reference_local_csi_active(b: &VolumeBinder) -> bool {
+        b.csi_drivers.contains_key(LOCAL_CSI_DRIVER)
+            || b.csi_nodes.values().any(|n| {
+                n.spec
+                    .drivers
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|d| d.name == LOCAL_CSI_DRIVER)
+            })
+    }
+
+    /// The maintained local-driver `CSINode` count answers exactly like the
+    /// full scan across adds, same-value updates, retargets, deletes of
+    /// present and absent nodes, driver-less nodes and `CSIDriver` toggles.
+    #[test]
+    fn local_csi_active_matches_reference_scan() {
+        let mut b = VolumeBinder::new();
+        let local = |n: &str| Some(csi_node_with(n, &[DRIVER, LOCAL_CSI_DRIVER]));
+        let external = |n: &str| Some(csi_node_with(n, &[DRIVER]));
+        let steps: Vec<(&str, Option<CSINode>)> = vec![
+            ("a", external("a")),
+            ("b", local("b")),
+            ("b", local("b")),
+            ("c", local("c")),
+            ("b", external("b")),
+            ("c", None),
+            ("c", None),
+            ("missing", None),
+            ("d", Some(CSINode::default())),
+            ("a", local("a")),
+            ("d", local("d")),
+            ("a", None),
+            ("d", Some(csi_node_with("d", &[]))),
+            ("e", local("e")),
+            ("e", local("e")),
+            ("e", None),
+        ];
+        let mut seen = [false, false];
+        for (i, (name, node)) in steps.into_iter().enumerate() {
+            b.set_csi_node(name, node.map(Arc::new));
+            let want = reference_local_csi_active(&b);
+            assert_eq!(b.local_csi_active(), want, "step {i} ({name})");
+            seen[usize::from(want)] = true;
+            b.set_csi_driver(LOCAL_CSI_DRIVER, Some(Arc::new(CSIDriver::default())));
+            assert!(b.local_csi_active() && reference_local_csi_active(&b));
+            b.set_csi_driver(LOCAL_CSI_DRIVER, None);
+            assert_eq!(
+                b.local_csi_active(),
+                want,
+                "step {i} ({name}) after CSIDriver"
+            );
+        }
+        assert_eq!(seen, [true, true], "both answers exercised");
     }
 
     /// Probe: one pod's Filter work over every node (`find_pod_volumes` +
