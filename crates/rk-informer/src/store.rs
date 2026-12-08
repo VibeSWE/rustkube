@@ -3,10 +3,12 @@
 //!
 //! * Objects are stored once as `Arc<T>` — zero `DeepCopy` across [`Lister<T>`]
 //!   reads and event handler notifications (`Arc::ptr_eq` preserved).
-//! * Namespace buckets (`Arc<BTreeMap<Arc<str>, Arc<T>>>`) and reverse secondary
-//!   indexes (`Arc<SnapshotReverseIndex>`) use per-bucket copy-on-write structural
-//!   sharing so readers clone an immutable `Arc<CacheSnapshot<T>>` under a brief
-//!   shared [`tokio::sync::watch`] read lock and execute all traversals completely
+//! * Namespace buckets (`Arc<ChunkedBucket<T>>`: `Arc`'d sorted chunks of at
+//!   most 64 entries) and reverse secondary indexes (`Arc<SnapshotReverseIndex>`)
+//!   use copy-on-write structural sharing, so a watch event copies one chunk of
+//!   its namespace rather than the whole namespace, and readers clone an
+//!   immutable `Arc<CacheSnapshot<T>>` under a brief shared
+//!   [`tokio::sync::watch`] read lock and execute all traversals completely
 //!   outside the writer mutex.
 //! * Label selector queries (`list_by_selector` / `list_namespace_by_selector`)
 //!   take a shared [`std::sync::RwLock`] read lock over the `rk-meta-soa` index
@@ -23,6 +25,7 @@ use rk_client_api::ResourceObject;
 use rk_meta_soa::LabelSelector;
 use tokio::sync::watch;
 
+use crate::bucket::ChunkedBucket;
 use crate::error::InformerError;
 use crate::events::{
     DispatchTargets, EventHub, EventSubscription, InformerEvent, SubscriptionConfig,
@@ -30,7 +33,7 @@ use crate::events::{
 use crate::index::{IndexDef, RegisteredIndex, SnapshotReverseIndex, SoaMetaIndex};
 use crate::key::{ObjectKey, validate_meta_key};
 
-type NamespaceBucket<T> = BTreeMap<Arc<str>, Arc<T>>;
+type NamespaceBucket<T> = ChunkedBucket<T>;
 type RelistKeySet = HashMap<Arc<str>, HashSet<Arc<str>>>;
 
 /// Immutable point-in-time snapshot shared across all [`Lister<T>`] clones.
@@ -649,10 +652,12 @@ impl<T: ResourceObject> WriterState<T> {
             None => ObjectKey::from_arcs(self.intern_ns(ns_str), Arc::from(name_str)),
         };
 
+        // Copy-on-write: clones this namespace's chunk spine and the one chunk
+        // holding the key; every other chunk stays shared with snapshots.
         let bucket = self
             .by_ns
             .entry(Arc::clone(key.namespace_arc()))
-            .or_insert_with(|| Arc::new(BTreeMap::new()));
+            .or_default();
         Arc::make_mut(bucket).insert(Arc::clone(key.name_arc()), Arc::clone(obj));
 
         if existing.is_none() {
@@ -797,9 +802,7 @@ impl<T: ResourceObject> WriterState<T> {
             };
             let canonical_key =
                 ObjectKey::from_arcs(Arc::clone(&ns_arc), Arc::clone(key.name_arc()));
-            let bucket = next_by_ns
-                .entry(ns_arc)
-                .or_insert_with(|| Arc::new(BTreeMap::new()));
+            let bucket = next_by_ns.entry(ns_arc).or_default();
             Arc::make_mut(bucket)
                 .insert(Arc::clone(canonical_key.name_arc()), Arc::clone(&final_obj));
             index_keys.push((canonical_key, retained_old));

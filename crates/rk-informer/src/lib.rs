@@ -39,6 +39,7 @@
     )
 )]
 
+mod bucket;
 pub mod clock;
 pub mod error;
 pub mod events;

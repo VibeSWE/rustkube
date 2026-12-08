@@ -8,6 +8,7 @@
 )]
 
 mod alloc;
+mod bucket_oracle;
 mod proptest_oracle;
 mod reflector;
 mod support;
