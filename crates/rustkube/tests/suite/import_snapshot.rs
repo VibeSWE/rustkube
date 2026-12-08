@@ -2580,3 +2580,84 @@ fn network_policies_refuse_an_unenforced_target() {
     let said = format!("{}{}", o.stdout, o.stderr);
     assert!(said.contains("--network-policy must be"), "{said}");
 }
+
+/// K3s `helm.cattle.io` objects import, but nothing processes them after cutover:
+/// the precheck warns (listing each one) without changing the exit code.
+#[test]
+fn helm_chart_objects_warn_without_failing() {
+    let root = test_dir("import-helm");
+    let crd_value = |plural: &str, kind: &str, uid: &str| -> Value {
+        serde_json::from_slice(&crd(
+            "helm.cattle.io",
+            plural,
+            kind,
+            true,
+            &[("v1", true)],
+            uid,
+        ))
+        .unwrap()
+    };
+    let items = vec![
+        json!({"apiVersion": "v1", "kind": "Namespace",
+            "metadata": {"name": "kube-system", "uid": "f0000000-0000-4000-8000-000000000001"}}),
+        crd_value(
+            "helmcharts",
+            "HelmChart",
+            "f0000000-0000-4000-8000-000000000002",
+        ),
+        crd_value(
+            "helmchartconfigs",
+            "HelmChartConfig",
+            "f0000000-0000-4000-8000-000000000003",
+        ),
+        json!({"apiVersion": "helm.cattle.io/v1", "kind": "HelmChart",
+            "metadata": {"name": "tailscale-operator", "namespace": "kube-system",
+                "uid": "f0000000-0000-4000-8000-000000000004"},
+            "spec": {"chart": "tailscale-operator", "version": "1.80.0",
+                "repo": "https://pkgs.tailscale.com/helmcharts"}}),
+        json!({"apiVersion": "helm.cattle.io/v1", "kind": "HelmChartConfig",
+            "metadata": {"name": "traefik", "namespace": "kube-system",
+                "uid": "f0000000-0000-4000-8000-000000000005"},
+            "spec": {"valuesContent": "a: b"}}),
+    ];
+    let file = write_fixture(
+        &root,
+        "helm.json",
+        &serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "List", "items": items})).unwrap(),
+    );
+
+    let (code, v, _) = import(&[s(&file), "--precheck"]);
+    assert_eq!(code, 0, "a warning only: {v}");
+    assert_eq!(
+        v["helm_charts"],
+        json!([
+            {"kind": "HelmChart", "namespace": "kube-system", "name": "tailscale-operator",
+             "chart": "tailscale-operator", "version": "1.80.0",
+             "repo": "https://pkgs.tailscale.com/helmcharts"},
+            {"kind": "HelmChartConfig", "namespace": "kube-system", "name": "traefik",
+             "chart": "", "version": "", "repo": ""},
+        ]),
+        "{v}"
+    );
+
+    let o = cli(&["migrate", "import-snapshot", s(&file), "--precheck"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.contains("WARNING: 2 K3s Helm object(s)"),
+        "{}",
+        o.stdout
+    );
+    assert!(
+        o.stdout.contains("upgrade them with `helm` directly"),
+        "{}",
+        o.stdout
+    );
+    assert!(
+        o.stdout.contains(
+            "HelmChart kube-system/tailscale-operator chart=tailscale-operator version=1.80.0 \
+             repo=https://pkgs.tailscale.com/helmcharts"
+        ),
+        "{}",
+        o.stdout
+    );
+}

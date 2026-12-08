@@ -495,6 +495,50 @@ fn converted_ctbs_json(items: &[plan::ConvertedClusterTrustBundle]) -> String {
     }))
 }
 
+fn helm_charts_json(items: &[plan::HelmChartItem]) -> String {
+    json::array(items.iter().map(|h| {
+        Obj::new()
+            .str("kind", &h.kind)
+            .str("namespace", &h.namespace)
+            .str("name", &h.name)
+            .str("chart", &h.chart)
+            .str("version", &h.version)
+            .str("repo", &h.repo)
+            .finish()
+    }))
+}
+
+/// The cutover warning for imported K3s Helm controller objects (exit code
+/// unchanged).
+pub const HELM_CHART_WARNING: &str = "nothing processes helm.cattle.io HelmChart/HelmChartConfig \
+objects after cutover: installed releases keep running, but upgrades through HelmChart stop; \
+upgrade them with `helm` directly";
+
+fn write_helm_charts(out: &mut dyn Write, charts: &[plan::HelmChartItem]) -> std::io::Result<()> {
+    if charts.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "  WARNING: {} K3s Helm object(s): {HELM_CHART_WARNING}",
+        charts.len()
+    )?;
+    for h in charts {
+        write!(out, "    {} {}/{}", h.kind, h.namespace, h.name)?;
+        for (k, v) in [
+            ("chart", &h.chart),
+            ("version", &h.version),
+            ("repo", &h.repo),
+        ] {
+            if !v.is_empty() {
+                write!(out, " {k}={v}")?;
+            }
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 fn pv_issues_json(items: &[plan::PvAdoptionIssue]) -> String {
     json::array(items.iter().map(|i| {
         Obj::new()
@@ -594,6 +638,7 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         .raw("skipped_keys", &items_json(&r.skipped, false))
         .raw("rejects", &items_json(&r.rejects, true))
         .raw("pv_adoption_issues", &pv_issues_json(&r.pv_adoption_issues))
+        .raw("helm_charts", &helm_charts_json(&r.helm_charts))
         .raw(
             "restored_exported_pvs",
             &json::array(r.restored_exported_pvs.iter().map(|n| json::string(n))),
@@ -730,6 +775,7 @@ fn print_outcome(
             writeln!(out, "  REJECTED {}: {}", i.key, i.reason)?;
         }
     }
+    write_helm_charts(out, &r.helm_charts)?;
     for pv in &r.restored_exported_pvs {
         writeln!(
             out,
