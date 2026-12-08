@@ -488,6 +488,21 @@ opt-level = 3
 [profile.release.package.rk-dns-wire]
 opt-level = 3
 
+# Fast gate build (`cargo build --profile gate`, binary in target/gate/; `RK_COLAB_PROFILE=gate`
+# in tools/colab-offload/rk-colab-job). For intermediate VM gates ONLY: the binary-size gate,
+# shadow/HA soaks, conformance-70/100, the cutover rehearsal and the cutover require the full
+# `release` profile above (see docs/build-graph/graph.yaml, node rustkube-server-single).
+# `inherits` also carries the `[profile.release.package.<name>] opt-level = 3` hot-kernel
+# overrides (Cargo merges the parent's per-package tables; cargo testsuite
+# profile_custom.rs::overrides_with_custom), so no `[profile.gate.package.*]` copies are
+# needed; xtask dep-lint/perf-lint read only the release tables.
+[profile.gate]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = false
+strip = "symbols"
+
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).
 # Leave symbols intact during build so BOLT/objcopy can split debuginfo and strip post-link.
 [profile.release-pgo]

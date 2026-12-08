@@ -1403,6 +1403,7 @@
   - fable
   - neon
   - astra
+  notes: 'Definition of done / build profile (user decision 2026-12-08): a node is done only when proven on the release rustkube-server-single binary (discovery plus one real client request). The root Cargo.toml [profile.gate] (inherits release; lto = "thin", codegen-units = 16, incremental = false, strip = "symbols"; release per-package opt-level = 3 overrides are inherited) may be used for intermediate VM gates. The full release profile (--release; lto = "fat", codegen-units = 1) stays mandatory for the binary-size gate (test-release-artifact-qualify), the shadow/HA soaks (dogfood-shadow-control-plane, three-node-ha), conformance-70, conformance-100, the cutover rehearsal (ops-cutover-rehearsal) and the cutover (ops-cutover-node-by-node, k3s-cutover).'
 - id: first-pod-single-node
   kind: milestone
   title: First pod running on RustKube alone
@@ -2242,13 +2243,15 @@
   exit_criteria:
   - '≥24 h of the live K3s write stream with p95 commit <= 250 ms'
   - object-set diff vs K3s empty
-  - 3-node PSS within ADR-024 gate
+  - '3-node PSS within ADR-024 gate: combined 3-voter control-plane PSS <= 384 MiB (402653184 bytes; ADR-024 gate, user decision 2026-12-08: 384 MiB combined; K3s uses about 2.2 GB; was 96 MiB)'
   effort: M
   dogfood: homelab-cluster
   proposed_by:
   - fable
-  notes: Exercises storage, cacher, CRDs and HA on production hardware and data with zero data-loss risk because K3s stays the source of truth.
+  notes: 'Exercises storage, cacher, CRDs and HA on production hardware and data with zero data-loss risk because K3s stays the source of truth.
     User decision 2026-12-06 replaced the 30-day soak clock with >=72 h live shadow plus verified-restorable full backups before cutover; 2026-12-07 user shortened all soak clocks to 24 h (single-node 48 h), backups remain the gate; live shadow requires read-only K3s RBAC (watch/list/get), capped resources, a kill switch, and a K3s etcd snapshot <= 6 h old at start.
+    The ADR-024 PSS gate is the combined 3-voter control-plane PSS <= 384 MiB (402653184 bytes; ADR-024 gate, user decision 2026-12-08: 384 MiB combined; K3s uses about 2.2 GB; was 96 MiB), enforced by tools/shadow-soak (CONTROL_PLANE_PSS_CEILING_BYTES).
+    Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: test-ha-chaos
   kind: test-gate
   title: HA chaos (node kill, 2s disk stall, partition)
@@ -2297,7 +2300,7 @@
   - fable
   - neon
   - astra
-  notes: 'HA correctness is proven by its own gates plus 24 h of shadow; verified full backups (tested via ops-k3s-restore-drill) protect homelab data before cutover. Harness PASS at 6684ec6f (tools/three-node-ha/run.sh: 25s, 914 API / 106 kubectl ops, 0 failed, SIGKILL failover 2.691s, rejoin 0.404s) and cross-commit rolling upgrade 58aa88ae -> 6684ec6f PASS (25s, 912 API / 106 kubectl ops, 0 failed, failover 2.612s, rejoin 0.403s); keep todo pending 24h 3-voter shadow soak.'
+  notes: 'HA correctness is proven by its own gates plus 24 h of shadow; verified full backups (tested via ops-k3s-restore-drill) protect homelab data before cutover. Harness PASS at 6684ec6f (tools/three-node-ha/run.sh: 25s, 914 API / 106 kubectl ops, 0 failed, SIGKILL failover 2.691s, rejoin 0.404s) and cross-commit rolling upgrade 58aa88ae -> 6684ec6f PASS (25s, 912 API / 106 kubectl ops, 0 failed, failover 2.612s, rejoin 0.403s); keep todo pending 24h 3-voter shadow soak. The 3-voter shadow soak gates the combined 3-voter control-plane PSS <= 384 MiB (402653184 bytes; ADR-024 gate, user decision 2026-12-08: 384 MiB combined; K3s uses about 2.2 GB; was 96 MiB). Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: rk-controllers-workloads
   kind: crate
   title: StatefulSet, DaemonSet, Job, Disruption (PDB), NodeLifecycle controllers
@@ -2845,7 +2848,7 @@
   - fable
   - neon
   - astra
-  notes: Extra milestone. Effort is the triage/fix tail, not new crates.
+  notes: 'Extra milestone. Effort is the triage/fix tail, not new crates. Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: dogfood-controller-swap-k3s
   kind: test-gate
   title: Replace one K3s built-in controller with RustKube's
@@ -3228,6 +3231,7 @@
   - fable
   - neon
   - astra
+  notes: 'Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: test-bench-vs-k3s-baseline
   kind: test-gate
   title: Benchmark comparison against the recorded K3s baseline
@@ -3278,7 +3282,7 @@
   proposed_by:
   - neon
   - astra
-  notes: Merged from Neon (test-chaos-and-efficiency) and Astra (qualify-artifact).
+  notes: 'Merged from Neon (test-chaos-and-efficiency) and Astra (qualify-artifact). Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: ops-cutover-rehearsal
   kind: ops
   title: Full cutover rehearsal on a throwaway 3-node VM cluster
@@ -3321,7 +3325,7 @@
   - fable
   - neon
   - astra
-  notes: 'User decision 2026-12-06: cutover safety gate is fresh verified-restorable full backups rather than a 30-day shadow clock; 2026-12-07 user shortened all soak clocks to 24 h (single-node 48 h), backups remain the gate. Explicit user go required before starting Phase-4 rehearsal; ETA now gated by conformance-100 + backups, not calendar clocks.'
+  notes: 'User decision 2026-12-06: cutover safety gate is fresh verified-restorable full backups rather than a 30-day shadow clock; 2026-12-07 user shortened all soak clocks to 24 h (single-node 48 h), backups remain the gate. Explicit user go required before starting Phase-4 rehearsal; ETA now gated by conformance-100 + backups, not calendar clocks. Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: ops-cutover-node-by-node
   kind: ops
   title: Drain and convert the mini PCs one at a time
@@ -3343,7 +3347,7 @@
   dogfood: homelab-cluster
   proposed_by:
   - fable
-  notes: 'Explicit user go required before draining/converting live nodes; fresh full backup taken with user sudo right before the move.'
+  notes: 'Explicit user go required before draining/converting live nodes; fresh full backup taken with user sudo right before the move. Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'
 - id: k3s-cutover
   kind: milestone
   title: Homelab runs on RustKube
@@ -3364,4 +3368,4 @@
   - fable
   - neon
   - astra
-  notes: 'Updated (user decision 2026-12-07): ETA now gated by conformance-100 + backups, not calendar clocks; 24h telemetry watch after cutover and 30-day rollback-artefact retention unchanged.'
+  notes: 'Updated (user decision 2026-12-07): ETA now gated by conformance-100 + backups, not calendar clocks; 24h telemetry watch after cutover and 30-day rollback-artefact retention unchanged. Build profile (user decision 2026-12-08): this gate needs the full release profile, never profile.gate (see rustkube-server-single).'

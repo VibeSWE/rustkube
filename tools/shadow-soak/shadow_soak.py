@@ -61,8 +61,9 @@ Operating sequence (each step exits non-zero and prints JSON on failure):
    (>= 95 % of the window's commits in the ``le="0.25"`` bucket; no exact
    bucket = refused, never interpolated) - no baseline, a reset or an
    impossible bucket delta fails closed; COMBINED PSS of the 3 voters
-   <= 96 MiB via ``--control-plane-pss NODE=URL`` with 3 distinct canonical
-   endpoints), stamps the SLO digest,
+   <= 384 MiB (ADR-024 gate; user decision 2026-12-08: 384 MiB combined;
+   K3s uses about 2.2 GB) via ``--control-plane-pss NODE=URL`` with 3
+   distinct canonical endpoints), stamps the SLO digest,
    evaluates the SLOs, appends one JSONL record to the soak ledger - also when
    a probe fails or crashes - and exits 1 on any violation (that exit status
    is the alert rule: wire it to ``OnFailure=`` or any pager).
@@ -392,9 +393,11 @@ DEFAULT_QUIESCE_PATHS = (
 PLACEHOLDER_MARK = "REPLACE_ME"
 GIB = 1024 ** 3
 MIB = 1024 ** 2
-#: build-graph hard gate "3-node PSS <= 96 MiB": the SUM of the PSS of all
-#: three control-plane voters' RustKube servers (not a per-node limit).
-CONTROL_PLANE_PSS_CEILING_BYTES = 96 * MIB
+#: ADR-024 build-graph hard gate "combined 3-voter PSS <= 384 MiB": the SUM of
+#: the PSS of all three control-plane voters' RustKube servers (not a per-node
+#: limit). User decision 2026-12-08: 384 MiB combined; K3s uses about 2.2 GB
+#: (was 96 MiB). 384 * MIB == 402_653_184 bytes.
+CONTROL_PLANE_PSS_CEILING_BYTES = 384 * MIB
 
 #: 24-hour soak SLOs. Override per key with config `"slo": {...}` or
 #: `--slo key=value`. Every snapshot that violates one is UNHEALTHY and
@@ -450,7 +453,8 @@ DEFAULT_SLO: dict[str, Any] = {
 REPORT_ONLY_SLO_KEYS = frozenset(("soak_target_days", "max_snapshot_gap_secs",
                                   "drift_verify_max_interval_secs", "max_clock_skew_secs"))
 #: Upper bounds no override may exceed (graph.yaml: "p95 commit <= 250 ms",
-#: "3-node PSS <= 96 MiB hard gate"): a CLI/config value above one is refused.
+#: combined 3-voter PSS <= 384 MiB, user decision 2026-12-08): a CLI/config
+#: value above one is refused.
 SLO_CEILINGS: dict[str, float] = {"max_commit_p95_secs": 0.25,
                                   "max_control_plane_pss_bytes": CONTROL_PLANE_PSS_CEILING_BYTES}
 #: The graph-enforced sign-off floor: the soak runs at least 24 h
@@ -3712,7 +3716,8 @@ def evaluate_health(ns: argparse.Namespace, env: Env, prior: list[dict[str, Any]
         rec["control_plane"]["pss_total_bytes"] = total_pss
         if total_pss > slo["max_control_plane_pss_bytes"]:
             violate("control_plane_pss", f"combined {CONTROL_PLANE_NODES}-node PSS {total_pss} > "
-                                         f"{slo['max_control_plane_pss_bytes']} (3-node PSS <= 96 MiB gate)")
+                                         f"{slo['max_control_plane_pss_bytes']} (combined 3-node PSS <= "
+                                         f"{CONTROL_PLANE_PSS_CEILING_BYTES // MIB} MiB gate)")
 
     # -- storage: the WAL size must be MEASURED (never "unknown = fine") and
     # free space is statvfs-checked in bytes and percent. A CONFIGURED
@@ -4108,7 +4113,7 @@ def sample_evidence_problems(rec: dict[str, Any], slo: dict[str, Any],
     readiness, mirror RSS, a measured (> 0) WAL size, state free space,
     source-watch progress, target write progress, a measured p95 commit
     latency, the COMBINED PSS of :data:`CONTROL_PLANE_NODES` distinct voters
-    within the 96 MiB gate, the sample's :func:`slo_digest` equal to the
+    within the 384 MiB gate, the sample's :func:`slo_digest` equal to the
     active one, a valid identity, and its window RE-DERIVED from raw ledger
     measurements against `prev` (:func:`raw_window_problems`)."""
     p: list[str] = []

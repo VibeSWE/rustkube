@@ -455,7 +455,7 @@ class Base(unittest.TestCase):
         #: three control-plane voters serving their RustKube smaps_rollup
         self.cp_urls = {f"cp-{i}": f"http://cp-{i}.cluster.invalid:9100/smaps_rollup" for i in (1, 2, 3)}
         for url in self.cp_urls.values():
-            # 3 x 28 MiB = 84 MiB: inside the COMBINED 96 MiB 3-node gate
+            # 3 x 28 MiB = 84 MiB: inside the COMBINED 384 MiB 3-node gate
             self.w.http[url] = (200, smaps_rollup(28 * 1024))
         self.ledger = os.path.join(self.state, "soak-ledger.jsonl")
         ss.write_identity_pin(self.state, self.live_identity(), self.w.now)
@@ -3791,8 +3791,9 @@ class R5CommitHistogramDeltaTests(HealthHelpers):
 
 
 class R5ControlPlanePssHealthTests(HealthHelpers):
-    """R5 P1-6: the gate is the COMBINED 3-node PSS <= 96 MiB, never per node;
-    an override above 96 MiB is refused."""
+    """R5 P1-6: the gate is the COMBINED 3-node PSS <= 384 MiB (ADR-024; user
+    decision 2026-12-08: 384 MiB combined; K3s uses about 2.2 GB; was 96 MiB),
+    never per node; an override above 384 MiB is refused."""
 
     def serve(self, *kib: int) -> None:
         for url, k in zip(self.cp_urls.values(), kib):
@@ -3803,25 +3804,42 @@ class R5ControlPlanePssHealthTests(HealthHelpers):
         rc, rec = self.sample(**self.progress(1))  # 3 x 28 MiB = 84 MiB
         self.assertEqual(rc, 0, rec["violations"])
         self.assertEqual(rec["control_plane"]["pss_total_bytes"], 84 * ss.MIB)
-        for i, kib in enumerate(((64 * 1024,) * 3, (915 * 1024, 28 * 1024, 28 * 1024), (33 * 1024,) * 3)):
+        # exactly at the ceiling passes: 3 x 128 MiB == 384 MiB == 402_653_184 bytes
+        self.serve(*(128 * 1024,) * 3)
+        rc, rec = self.sample(**self.progress(2))
+        self.assertEqual(rc, 0, rec["violations"])
+        self.assertEqual(rec["control_plane"]["pss_total_bytes"], 402_653_184)
+        # over the combined ceiling fails, including when EVERY node alone is far
+        # below it (3 x 129 MiB = 387 MiB; the old 96 MiB gate's 3 x 64 MiB now passes)
+        for i, kib in enumerate(((160 * 1024,) * 3, (915 * 1024, 28 * 1024, 28 * 1024), (129 * 1024,) * 3,
+                                 (128 * 1024, 128 * 1024, 128 * 1024 + 1))):
             with self.subTest(kib=kib):
                 self.serve(*kib)
-                rc, rec = self.sample(**self.progress(2 + i))
+                rc, rec = self.sample(**self.progress(3 + i))
                 self.assertEqual(rc, 1)
                 self.assertIn("control_plane_pss", self.slos(rec))
                 self.assertEqual(rec["control_plane"]["pss_total_bytes"], sum(kib) * 1024)
 
-    def test_override_above_96_mib_refused(self) -> None:
-        for raw in (f"{96 * ss.MIB + 1}", f"{200 * ss.MIB}", f"{915 * ss.MIB}"):
+    def test_ceiling_is_384_mib(self) -> None:
+        self.assertEqual(ss.CONTROL_PLANE_PSS_CEILING_BYTES, 384 * ss.MIB)
+        self.assertEqual(ss.CONTROL_PLANE_PSS_CEILING_BYTES, 402_653_184)
+        self.assertEqual(ss.DEFAULT_SLO["max_control_plane_pss_bytes"], 402_653_184)
+        self.assertEqual(ss.SLO_CEILINGS["max_control_plane_pss_bytes"], 402_653_184)
+        tmpl = json.loads(read(os.path.join(HERE, "soak-config.template.json")))
+        self.assertEqual(tmpl["slo"]["max_control_plane_pss_bytes"], 402_653_184)
+        self.assertIn("may not exceed 402653184 (384 MiB", tmpl["_comment"])
+        self.assertIn("user decision 2026-12-08: 384 MiB combined; K3s uses about 2.2 GB", tmpl["_comment"])
+
+    def test_override_above_384_mib_refused(self) -> None:
+        for raw in (f"{384 * ss.MIB + 1}", f"{385 * ss.MIB}", f"{915 * ss.MIB}", f"{2200 * 1000 * 1000}"):
             with self.subTest(raw=raw), self.assertRaises(ss.SoakError):
                 ss.merge_slo(ss.DEFAULT_SLO, None, [f"max_control_plane_pss_bytes={raw}"])
-        self.assertEqual(ss.merge_slo(ss.DEFAULT_SLO, None, [f"max_control_plane_pss_bytes={96 * ss.MIB}"])
-                         ["max_control_plane_pss_bytes"], 96 * ss.MIB)
+        for ok in (384 * ss.MIB, 200 * ss.MIB, 96 * ss.MIB):  # tighter (or the old 96 MiB) stays allowed
+            self.assertEqual(ss.merge_slo(ss.DEFAULT_SLO, None, [f"max_control_plane_pss_bytes={ok}"])
+                             ["max_control_plane_pss_bytes"], ok)
         rc, _, err = self.run_main(["check-health", *self.health_common(), "--target-wal-dir", self.wal,
-                                    "--slo", f"max_control_plane_pss_bytes={200 * ss.MIB}"])
+                                    "--slo", f"max_control_plane_pss_bytes={400 * ss.MIB}"])
         self.assertEqual(rc, 2, err)
-        tmpl = json.loads(read(os.path.join(HERE, "soak-config.template.json")))
-        self.assertLessEqual(tmpl["slo"]["max_control_plane_pss_bytes"], 96 * ss.MIB)
 
 
 class R5ControlPlanePssReportTests(ReportHelpers):
@@ -3840,16 +3858,23 @@ class R5ControlPlanePssReportTests(ReportHelpers):
         rep = self.report_with(lambda cp: None)
         self.assertEqual(rep["verdict"], "PASS", rep["reasons"])
         self.assertEqual(rep["control_plane"]["max_combined_pss_bytes"], 87 * ss.MIB)
-        self.assertEqual(rep["control_plane"]["combined_pss_limit_bytes"], 96 * ss.MIB)
+        self.assertEqual(rep["control_plane"]["combined_pss_limit_bytes"], 384 * ss.MIB)
 
-    def test_combined_pss_over_96_mib_never_passes(self) -> None:
-        for pss in ({"cp-1": 64 * ss.MIB, "cp-2": 64 * ss.MIB, "cp-3": 64 * ss.MIB},
+    def test_combined_pss_at_384_mib_passes(self) -> None:
+        rep = self.report_with(lambda cp: cp.update(pss_bytes={f"cp-{i}": 128 * ss.MIB for i in (1, 2, 3)}))
+        self.assertEqual(rep["verdict"], "PASS", rep["reasons"])
+        self.assertEqual(rep["control_plane"]["max_combined_pss_bytes"], 402_653_184)
+
+    def test_combined_pss_over_384_mib_never_passes(self) -> None:
+        for pss in ({"cp-1": 160 * ss.MIB, "cp-2": 160 * ss.MIB, "cp-3": 160 * ss.MIB},
+                    {"cp-1": 129 * ss.MIB, "cp-2": 129 * ss.MIB, "cp-3": 129 * ss.MIB},
+                    {"cp-1": 128 * ss.MIB, "cp-2": 128 * ss.MIB, "cp-3": 128 * ss.MIB + 1},
                     {"cp-1": 915 * ss.MIB, "cp-2": 28 * ss.MIB, "cp-3": 28 * ss.MIB}):
             with self.subTest(pss=pss):
                 rep = self.report_with(lambda cp, pss=pss: cp.update(pss_bytes=dict(pss)))
                 self.assertNotEqual(rep["verdict"], "PASS")
                 self.assertIn("control_plane_pss_total", rep["evidence_rejections"])
-        # a looser report SLO cannot raise the 96 MiB ceiling
+        # a looser report SLO cannot raise the 384 MiB ceiling
         rc, _ = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, "--slo",
                                f"max_control_plane_pss_bytes={1024 * ss.MIB}"])[:2]
         self.assertEqual(rc, 2)
