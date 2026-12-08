@@ -2076,9 +2076,13 @@ mod tests {
         ];
         for (mode, store) in stores {
             let key = format!("/registry/secrets/default/big-{mode}");
-            let room = MAX_OBJECT_BYTES - key.len();
-            for (i, len) in [900 << 10, room].into_iter().enumerate() {
+            for (i, fill_to_limit) in [false, true].into_iter().enumerate() {
                 let k = format!("{key}-{i}");
+                let len = if fill_to_limit {
+                    MAX_OBJECT_BYTES - k.len()
+                } else {
+                    900 << 10
+                };
                 let v: Vec<u8> = (0..len).map(|j| (j % 251) as u8).collect();
                 let out = store.txn(TxnRequest::create(k.clone(), v.clone())).await;
                 assert!(
@@ -2088,8 +2092,8 @@ mod tests {
                 let (got, _) = store.get(k.as_bytes(), None).await.unwrap();
                 assert_eq!(got.unwrap().value, v, "{mode} {len} reads back intact");
             }
-            let over = vec![7u8; room + 1];
             let xk = format!("{key}-x");
+            let over = vec![7u8; MAX_OBJECT_BYTES - xk.len() + 1];
             let e = store
                 .txn(TxnRequest::create(xk.clone(), over.clone()))
                 .await

@@ -32,7 +32,7 @@ use rk_crd::{CompiledCrd, CompiledVersion};
 use rk_meta_soa::LabelSelector;
 use rk_store_api::{
     BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, ListBound, ListPageOpts, Revision,
-    StoreError, TxnReturnFlags, WriteOp,
+    StoreError, TxnReturnFlags, WriteOp, check_batch_object_size,
 };
 use rk_wire::{
     EndpointKind, Negotiated, NegotiationContext, RequestInfo, ServedFormats, Target, Verb,
@@ -992,6 +992,7 @@ where
                 ));
             }
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
+            check_batch_object_size(&req).map_err(|e| ApiError::store(r.gr(), name, &e))?;
             let started = self.commit_clock();
             let committed = self.store.batch_txn(req).await;
             drop(charge);

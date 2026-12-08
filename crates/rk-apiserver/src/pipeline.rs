@@ -42,7 +42,8 @@ use rk_api_meta::{DeleteOptions, GroupResource, ListMeta, Time};
 use rk_client_api::Identity;
 use rk_store_api::{
     BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, ListBound, ListPage, ListPageOpts,
-    Revision, StoreError, TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp,
+    Revision, StoreError, TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp, check_batch_object_size,
+    check_txn_object_size,
 };
 use rk_wire::{DecodeOptions, FieldValidation, ResourceVersionMatch};
 
@@ -1318,6 +1319,7 @@ impl<S: KvStore> ApiPipeline<S> {
             op,
             return_flags: NO_RETURN,
         };
+        check_txn_object_size(&req).map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
         let started = self.commit_clock();
         if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
             let store = Arc::clone(&self.store);
@@ -1444,6 +1446,7 @@ impl<S: KvStore> ApiPipeline<S> {
         ops: Vec<BatchOp>,
     ) -> ApiResult<Option<Revision>> {
         let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
+        check_batch_object_size(&req).map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
         let started = self.commit_clock();
         if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
             let store = Arc::clone(&self.store);
