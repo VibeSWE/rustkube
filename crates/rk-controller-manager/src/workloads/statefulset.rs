@@ -950,7 +950,7 @@ where
         )
         .await?;
         if let Some(d) = wake {
-            self.timer.schedule_after(key.clone(), d);
+            self.timer.schedule_after_ref(key, d);
         }
         Ok(ReconcileAction::Done)
     }

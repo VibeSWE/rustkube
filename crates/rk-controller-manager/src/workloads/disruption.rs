@@ -828,7 +828,7 @@ where
             return Ok(());
         };
         if !wait.is_zero() {
-            self.stale_timer.schedule_after(pod_key.clone(), wait);
+            self.stale_timer.schedule_after_ref(pod_key, wait);
             return Ok(());
         }
         let mut updated = (*pod).clone();
@@ -988,7 +988,7 @@ where
         // informer: re-check it periodically (upstream PDB resync).
         let rescale = scale.generic.then_some(self.scale_recheck);
         if let Some(d) = [recheck, rescale].into_iter().flatten().min() {
-            self.timer.schedule_after(key.clone(), d);
+            self.timer.schedule_after_ref(key, d);
         }
         Ok(ReconcileAction::Done)
     }

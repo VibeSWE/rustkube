@@ -442,11 +442,12 @@ fn timer_schedule_unchanged_key_probe() {
     let timer: DeadlineTimer<String> = DeadlineTimer::new(RuntimeClock::Manual(Arc::clone(&clock)));
     let key = "probe/web".to_owned();
     timer.schedule_after(key.clone(), Duration::from_secs(5));
-    // Warm-up: the same unchanged re-arm the loop measures.
-    timer.schedule_after(key.clone(), Duration::from_secs(60));
+    // Warm-up: the same unchanged re-arm the loop measures, made the way the
+    // controller call sites make it (borrowed key).
+    timer.schedule_after_ref(&key, Duration::from_secs(60));
     let before = allocs();
     for _ in 0..CALLS {
-        timer.schedule_after(key.clone(), Duration::from_secs(60));
+        timer.schedule_after_ref(&key, Duration::from_secs(60));
     }
     let n = allocs() - before;
     assert_eq!(timer.pending(), 1);

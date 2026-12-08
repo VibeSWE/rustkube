@@ -2104,7 +2104,7 @@ where
         let expire = time_add_secs(finished, i64::from(ttl.max(0)));
         let now = self.ctx.now();
         if expire > now {
-            self.timer.schedule_after(key.clone(), until(now, expire));
+            self.timer.schedule_after_ref(key, until(now, expire));
             return Ok(());
         }
         let fresh: JobObj = self
@@ -2129,7 +2129,7 @@ where
         let expire = time_add_secs(finished, i64::from(ttl.max(0)));
         if expire > now {
             // Extended (or the finish moved): not yet.
-            self.timer.schedule_after(key.clone(), until(now, expire));
+            self.timer.schedule_after_ref(key, until(now, expire));
             return Ok(());
         }
         let opts = DeleteOptions {
@@ -2403,7 +2403,7 @@ where
         result?;
         self.schedule_deadline(key, &job);
         if let Some(d) = backoff_wake {
-            self.timer.schedule_after(key.clone(), d);
+            self.timer.schedule_after_ref(key, d);
         }
         if is_finished(&job) {
             self.backoff.forget(key);
@@ -2547,7 +2547,7 @@ where
         {
             let at = time_add_secs(start, ads);
             self.timer
-                .schedule_after(key.clone(), until(self.ctx.now(), at));
+                .schedule_after_ref(key, until(self.ctx.now(), at));
         }
     }
 }
