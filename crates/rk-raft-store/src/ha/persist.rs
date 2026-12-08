@@ -1141,7 +1141,12 @@ impl<S: BlockStore> WalWriter<S> {
         let side = Sidecar {
             term: job.hard_state.term,
             vote: job.hard_state.vote,
-            watermark: self.written_mark.max(self.sidecar.watermark),
+            // Only a mark-slot store keeps the sidecar mark monotone (see `sync_watermark`).
+            watermark: if marks {
+                self.written_mark.max(self.sidecar.watermark)
+            } else {
+                self.written_mark
+            },
             lineage_id,
             present: true,
             marks_required: self.sidecar.marks_required || marks,
@@ -1157,7 +1162,13 @@ impl<S: BlockStore> WalWriter<S> {
         &mut self,
         ckpts: &mut dyn CheckpointStore,
     ) -> core::result::Result<(), PersistFailure> {
-        if self.written_mark <= self.sidecar.watermark {
+        // Mark slots: the published mark only ever rises (recovery takes the max of the
+        // sidecar and the newest slot). Sidecar-only stores keep their exact pre-mark
+        // behavior: republish whenever the written mark differs (regress_r2 p1_4).
+        let published = self.sidecar.watermark;
+        if self.written_mark == published
+            || (ckpts.supports_mark_slots() && self.written_mark < published)
+        {
             return Ok(());
         }
         self.publish_mark(self.written_mark, ckpts)
