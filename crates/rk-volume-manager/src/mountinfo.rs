@@ -61,9 +61,14 @@ fn path_field(field: &[u8]) -> PathBuf {
     PathBuf::from(OsString::from_vec(unescape_bytes(field)))
 }
 
-/// A mountinfo text field (lossy: only paths must be byte-exact).
+/// A mountinfo text field (lossy: only paths must be byte-exact). Valid
+/// UTF-8 (every real field) reuses the unescaped buffer instead of copying
+/// it into a second allocation; the lossy fallback is unchanged.
 fn text_field(field: &[u8]) -> String {
-    String::from_utf8_lossy(&unescape_bytes(field)).into_owned()
+    match String::from_utf8(unescape_bytes(field)) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
 }
 
 /// Encodes a path for a mountinfo line (inverse of [`unescape_bytes`]).
@@ -162,11 +167,16 @@ impl MountTable {
     /// unrelated non-UTF-8 mount point never breaks the whole table.
     #[must_use]
     pub fn parse_bytes(raw: &[u8]) -> Self {
-        let entries: Vec<MountEntry> = raw
-            .split(|&b| b == b'\n')
-            .filter(|l| !l.is_empty())
-            .filter_map(parse_line)
-            .collect();
+        // Reserve once instead of doubling: at most one entry per line. Real
+        // lines are far longer than 16 bytes; that cap only bounds the
+        // reservation for degenerate input (an under-estimate just grows).
+        let lines = raw.iter().filter(|&&b| b == b'\n').count() + 1;
+        let mut entries: Vec<MountEntry> = Vec::with_capacity(lines.min(raw.len() / 16 + 1));
+        entries.extend(
+            raw.split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+                .filter_map(parse_line),
+        );
         let points = entries.iter().map(|e| e.mount_point.clone()).collect();
         Self { entries, points }
     }
