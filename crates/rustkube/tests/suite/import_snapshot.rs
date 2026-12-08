@@ -2231,3 +2231,257 @@ fn pcr_and_svm_beta_still_fail_closed_with_clear_message() {
         }
     }
 }
+
+/// D-7b Item 5 (R1 B3): `rustkube migrate import-snapshot --precheck` must
+/// print one line per failing PersistentVolume (name, storageClassName or
+/// `<none>`, reclaimPolicy, source form, path, reason) and exit non-zero (6)
+/// while writing nothing. Covers:
+/// - `local-path` class + `Delete` (`hostPath`) -> FAIL (reclaim)
+/// - `rancher.io/local-path` annotation + no class + `Delete` (`local`) -> FAIL (reclaim)
+/// - `local-path` class + `Retain` (`hostPath` and `local`) -> PASS
+/// - classless `spec.local` PV with `Retain` (no class, no provisioner
+///   annotation) -> FAIL with its own reason (never silently dropped)
+/// - non-local CSI PV with `Delete` -> PASS
+#[test]
+#[allow(clippy::too_many_lines)]
+fn precheck_reports_local_path_reclaim_delete_and_classless_local_pvs() {
+    let root = test_dir("import-pv-precheck");
+    let make_pv = |name: &str,
+                   uid: &str,
+                   class: Option<&str>,
+                   provisioned_by: Option<&str>,
+                   reclaim: &str,
+                   source: Value| {
+        let mut meta = json!({ "name": name, "uid": uid });
+        if let Some(p) = provisioned_by {
+            meta["annotations"] = json!({ "pv.kubernetes.io/provisioned-by": p });
+        }
+        let mut spec = json!({
+            "capacity": { "storage": "1Gi" },
+            "accessModes": ["ReadWriteOnce"],
+            "persistentVolumeReclaimPolicy": reclaim,
+        });
+        if let Some(c) = class {
+            spec["storageClassName"] = json!(c);
+        }
+        if let Some(map) = spec.as_object_mut() {
+            if let Some(src_map) = source.as_object() {
+                for (k, v) in src_map {
+                    map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        serde_json::to_vec(&json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolume",
+            "metadata": meta,
+            "spec": spec,
+        }))
+        .unwrap()
+    };
+
+    let pv_del_hp = make_pv(
+        "pv-lp-del-hp",
+        "70000000-0000-4000-8000-000000000001",
+        Some("local-path"),
+        Some("rancher.io/local-path"),
+        "Delete",
+        json!({ "hostPath": { "path": "/var/lib/rancher/k3s/storage/pvc-1_default_db" } }),
+    );
+    let pv_del_local = make_pv(
+        "pv-lp-del-local",
+        "70000000-0000-4000-8000-000000000002",
+        None,
+        Some("rancher.io/local-path"),
+        "Delete",
+        json!({ "local": { "path": "/var/lib/rancher/k3s/storage/pvc-2_default_cache" } }),
+    );
+    let pv_ok_hp = make_pv(
+        "pv-lp-retain-hp",
+        "70000000-0000-4000-8000-000000000003",
+        Some("local-path"),
+        Some("rancher.io/local-path"),
+        "Retain",
+        json!({ "hostPath": { "path": "/var/lib/rancher/k3s/storage/pvc-3_default_ok" } }),
+    );
+    let pv_ok_local = make_pv(
+        "pv-lp-retain-local",
+        "70000000-0000-4000-8000-000000000004",
+        Some("local-path"),
+        None,
+        "Retain",
+        json!({ "local": { "path": "/var/lib/rancher/k3s/storage/pvc-4_default_ok2" } }),
+    );
+    let pv_classless_local = make_pv(
+        "pv-classless-local-retain",
+        "70000000-0000-4000-8000-000000000005",
+        None,
+        None,
+        "Retain",
+        json!({ "local": { "path": "/mnt/nvme/static-vol" } }),
+    );
+    let pv_other_csi = make_pv(
+        "pv-csi-other",
+        "70000000-0000-4000-8000-000000000006",
+        Some("seaweedfs"),
+        None,
+        "Delete",
+        json!({ "csi": { "driver": "seaweedfs-csi-driver", "volumeHandle": "vol-1" } }),
+    );
+
+    // 1. Mixed snapshot: 3 failing PVs + 3 passing PVs -> exit 6, nothing written.
+    let mixed_snap = write_fixture(
+        &root,
+        "mixed-pvs.db",
+        &etcd_snapshot(&[
+            put(5, "/registry/persistentvolumes/pv-lp-del-hp", pv_del_hp),
+            put(
+                6,
+                "/registry/persistentvolumes/pv-lp-del-local",
+                pv_del_local,
+            ),
+            put(
+                7,
+                "/registry/persistentvolumes/pv-lp-retain-hp",
+                pv_ok_hp.clone(),
+            ),
+            put(
+                8,
+                "/registry/persistentvolumes/pv-lp-retain-local",
+                pv_ok_local.clone(),
+            ),
+            put(
+                9,
+                "/registry/persistentvolumes/pv-classless-local-retain",
+                pv_classless_local,
+            ),
+            put(
+                10,
+                "/registry/persistentvolumes/pv-csi-other",
+                pv_other_csi.clone(),
+            ),
+        ]),
+    );
+    let dd_mixed = root.join("untouched-mixed");
+    let text_out = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&mixed_snap),
+        "--data-dir",
+        s(&dd_mixed),
+        "--precheck",
+    ]);
+    assert_eq!(
+        text_out.code, 6,
+        "precheck with failing PVs must exit 6:\n{}\n{}",
+        text_out.stdout, text_out.stderr
+    );
+    assert!(!dd_mixed.exists(), "precheck must not create data dir");
+
+    let pv_lines: Vec<&str> = text_out
+        .stdout
+        .lines()
+        .filter(|l| l.trim_start().starts_with("PV ") && l.contains(" reason="))
+        .collect();
+    assert_eq!(
+        pv_lines.len(),
+        3,
+        "expected exactly 3 failing PV lines, got:\n{}",
+        text_out.stdout
+    );
+
+    // Check one line per failing PV: name, storageClassName (or <none>),
+    // reclaimPolicy, source, path, reason.
+    let classless_line = pv_lines
+        .iter()
+        .find(|l| l.contains("pv-classless-local-retain"))
+        .expect("classless spec.local PV must be listed (never silently dropped)");
+    for needle in [
+        "storageClassName=<none>",
+        "reclaimPolicy=Retain",
+        "source=local",
+        "path=/mnt/nvme/static-vol",
+        "not adoptable",
+    ] {
+        assert!(
+            classless_line.contains(needle),
+            "classless PV line missing `{needle}`: {classless_line}"
+        );
+    }
+
+    let del_hp_line = pv_lines
+        .iter()
+        .find(|l| l.contains("pv-lp-del-hp"))
+        .expect("local-path Delete hostPath PV must be listed");
+    for needle in [
+        "storageClassName=local-path",
+        "reclaimPolicy=Delete",
+        "source=hostPath",
+        "path=/var/lib/rancher/k3s/storage/pvc-1_default_db",
+        "must be Retain",
+    ] {
+        assert!(
+            del_hp_line.contains(needle),
+            "Delete hostPath PV line missing `{needle}`: {del_hp_line}"
+        );
+    }
+
+    let del_local_line = pv_lines
+        .iter()
+        .find(|l| l.contains("pv-lp-del-local"))
+        .expect("rancher.io/local-path Delete local PV must be listed");
+    for needle in [
+        "storageClassName=<none>",
+        "reclaimPolicy=Delete",
+        "source=local",
+        "path=/var/lib/rancher/k3s/storage/pvc-2_default_cache",
+        "must be Retain",
+    ] {
+        assert!(
+            del_local_line.contains(needle),
+            "Delete local PV line missing `{needle}`: {del_local_line}"
+        );
+    }
+
+    // Passing PVs must NOT appear in failing PV lines.
+    for ok_name in ["pv-lp-retain-hp", "pv-lp-retain-local", "pv-csi-other"] {
+        assert!(
+            !pv_lines.iter().any(|l| l.contains(ok_name)),
+            "passing PV {ok_name} must not be reported as a failure: {pv_lines:?}"
+        );
+    }
+
+    // JSON output carries structured `pv_adoption_issues` with all 3 entries.
+    let (json_code, v, _) = import(&[s(&mixed_snap), "--precheck"]);
+    assert_eq!(json_code, 6, "{v}");
+    let issues = v["pv_adoption_issues"]
+        .as_array()
+        .expect("pv_adoption_issues array");
+    assert_eq!(issues.len(), 3, "{v}");
+
+    // 2. Clean snapshot (only Retain local-path PVs + non-local CSI PV): exit 0.
+    let clean_snap = write_fixture(
+        &root,
+        "clean-pvs.db",
+        &etcd_snapshot(&[
+            put(5, "/registry/persistentvolumes/pv-lp-retain-hp", pv_ok_hp),
+            put(
+                6,
+                "/registry/persistentvolumes/pv-lp-retain-local",
+                pv_ok_local,
+            ),
+            put(7, "/registry/persistentvolumes/pv-csi-other", pv_other_csi),
+        ]),
+    );
+    let clean_out = cli(&["migrate", "import-snapshot", s(&clean_snap), "--precheck"]);
+    assert_eq!(
+        clean_out.code, 0,
+        "clean Retain PVs snapshot must pass precheck (exit 0):\n{}\n{}",
+        clean_out.stdout, clean_out.stderr
+    );
+    assert!(
+        !clean_out.stdout.contains("PV adoption precheck failures"),
+        "{}",
+        clean_out.stdout
+    );
+}

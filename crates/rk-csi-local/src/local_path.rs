@@ -39,6 +39,25 @@ pub const CTX_BACKEND: &str = "local.csi.rustkube.io/backend";
 pub const CTX_CAPACITY: &str = "local.csi.rustkube.io/capacity-bytes";
 /// Volume-context key carrying the originating PVC UID recorded at creation.
 pub const CTX_CLAIM_UID: &str = "local.csi.rustkube.io/claim-uid";
+/// PV annotation and CSI volume-context key (`"true"`) recording an explicit
+/// operator ownership handoff of an adopted `rancher.io/local-path` directory
+/// to RustKube.
+///
+/// An adopted directory is never staged or published unless either:
+/// - the driver's persisted [`crate::VolumeRecord::ownership_handed_off`]
+///   was recorded via [`crate::LocalDriver::handoff_adopted_volume`], or
+/// - the CSI request's `volume_context` carries
+///   `local.csi.rustkube.io/ownership-handoff = "true"` derived by the kubelet
+///   from the cluster-scoped `PersistentVolume`'s **current**
+///   `metadata.annotations` on each read (never from a static key stored in
+///   `spec.csi.volumeAttributes`).
+///
+/// K3s / `rancher.io/local-path` never sets this annotation, so an imported
+/// K3s PV or a startup-adopted directory can never be bind-mounted read-write
+/// by accident (preventing two-writer corruption).
+pub const OWNERSHIP_HANDOFF_ANNOTATION: &str = "local.csi.rustkube.io/ownership-handoff";
+/// Volume-context key for [`OWNERSHIP_HANDOFF_ANNOTATION`].
+pub const CTX_OWNERSHIP_HANDOFF: &str = OWNERSHIP_HANDOFF_ANNOTATION;
 
 /// `CreateVolume` parameter (external-provisioner `--extra-create-metadata`).
 pub const PARAM_PVC_NAME: &str = "csi.storage.k8s.io/pvc/name";
@@ -112,9 +131,21 @@ pub struct LocalPathMigration {
 /// `pv.kubernetes.io/provisioned-by: rancher.io/local-path` or use the
 /// `local-path` StorageClass.
 ///
+/// Always requires `spec.persistentVolumeReclaimPolicy == "Retain"` (D-7b /
+/// R1 B3): if the source cluster PV still has `Delete` (or unset / `Recycle`),
+/// releasing the old PVC triggers Rancher's teardown helper against the same
+/// directory RustKube now serves. Patch and verify `Retain` on the source
+/// cluster PV while still bound before cutover.
+///
+/// Deliberately never copies [`OWNERSHIP_HANDOFF_ANNOTATION`] into
+/// `spec.csi.volumeAttributes`: operator consent is live state on the PV's
+/// `metadata.annotations` read by the kubelet on each stage/publish, so
+/// removing the annotation immediately revokes consent for new consumers.
+///
 /// # Errors
-/// `INVALID_ARGUMENT` for PVs that are not local-path PVs or have no
-/// usable path.
+/// `INVALID_ARGUMENT` for PVs that are not local-path PVs or have no usable
+/// path; `FAILED_PRECONDITION` when `spec.persistentVolumeReclaimPolicy` is
+/// not `"Retain"`.
 pub fn migrate_pv(
     pv: &PersistentVolume,
     driver_name: &str,
@@ -135,6 +166,22 @@ pub fn migrate_pv(
         return Err(error::invalid(format!(
             "PV {name} was not provisioned by {LOCAL_PATH_PROVISIONER}"
         )));
+    }
+    if pv.spec.persistent_volume_reclaim_policy != "Retain" {
+        let policy = if pv.spec.persistent_volume_reclaim_policy.is_empty() {
+            "<unset>"
+        } else {
+            pv.spec.persistent_volume_reclaim_policy.as_str()
+        };
+        return Err(error::status(
+            rk_csi_node::Code::FailedPrecondition,
+            format!(
+                "refusing to adopt local-path PV {name}: persistentVolumeReclaimPolicy is \
+                 {policy:?} (must be \"Retain\" so the source K3s local-path-provisioner cannot \
+                 delete the directory RustKube serves; patch the source PV to Retain while bound \
+                 before cutover)"
+            ),
+        ));
     }
     let src = &pv.spec.persistent_volume_source;
     let raw = src

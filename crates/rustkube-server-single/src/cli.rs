@@ -44,6 +44,25 @@ pub enum Command {
     },
     /// Run offline `store delete-key --data-dir <PATH> [--dry-run] <KEY>`.
     StoreDeleteKey(Box<StoreDeleteKeyConfig>),
+    /// `preflight [--data-dir <PATH>] [--adopt-k3s-local-path] [--no-local-csi]`:
+    /// read-only offline upgrade preflight that runs the CSI adoption fence,
+    /// prints every outstanding adopted publication, and exits non-zero while
+    /// any remain.
+    Preflight(Box<ServerConfig>),
+    /// `csi-clear-stale-publication --data-dir <PATH> --volume <ID> --target <PATH> --confirm-consumers-stopped`:
+    /// offline recovery clearing ONE named stale publication record while the
+    /// server is stopped, preserving all other records and source data.
+    CsiClearStalePublication {
+        /// Server data directory (`<data-dir>/csi-local/state/publications.json`).
+        data_dir: PathBuf,
+        /// Volume id (`PublicationRecord::volume_id`).
+        volume_id: String,
+        /// Exact target path (`PublicationRecord::target`).
+        target: PathBuf,
+        /// Explicit operator confirmation that all consumers are stopped across
+        /// every mount namespace.
+        confirm_consumers_stopped: bool,
+    },
     /// Print usage text and exit 0.
     Help,
     /// Print version string and exit 0.
@@ -58,6 +77,8 @@ Usage: rustkube-server-single server --single-node [OPTIONS]
        rustkube-server-single server --ha-voter --node-id <ID> --initial-cluster <SPEC> [HA VOTER OPTIONS]
        rustkube-server-single ha-pki --out <DIR> [--voters 1,2,3] [--dns-suffix <SUFFIX>] [--san <HOST|IP>]...
        rustkube-server-single store delete-key --data-dir <PATH> [--dry-run] <KEY>
+       rustkube-server-single preflight [--data-dir <PATH>] [--adopt-k3s-local-path] [--no-local-csi]
+       rustkube-server-single csi-clear-stale-publication --data-dir <PATH> --volume <ID> --target <PATH> --confirm-consumers-stopped
 
 Offline Store Maintenance:
   store delete-key --data-dir <PATH> [--dry-run] [--wal-segment-mib <N>] [--wal-slots <N>] [--wal-fdatasync] [--allow-volatile-wal] [--] <KEY>
@@ -147,6 +168,9 @@ Options:
                                PSI some avg10 % accelerating soft eviction (default: memory=20,io=20)
   --eviction-psi-min <EXPR>    Optional minimum PSI some avg10 % required to evict (default: off)
   --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
+  --adopt-k3s-local-path       Opt in to adopting /var/lib/rancher/k3s/storage into the
+                               built-in local.csi.rustkube.io driver (Retain policy; requires
+                               source PVs patched to Retain and per-PV ownership-handoff)
   --audit-log <PATH>           Append JSON-lines audit log to PATH
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
@@ -836,6 +860,7 @@ where
                 state.cfg.allow_insecure_apiservice_tls = switch()?;
             }
             "--no-local-csi" => state.cfg.local_csi = !switch()?,
+            "--adopt-k3s-local-path" => state.cfg.adopt_k3s_local_path = switch()?,
             "--enable-agent-join" => {
                 if switch()? {
                     let _join = state.cfg.agent_join.get_or_insert_with(AgentJoin::default);
@@ -1084,11 +1109,18 @@ fn apply_ha_flag(cfg: &mut HaVoterConfig, flag: &str, value: &str) -> Result<(),
     Ok(())
 }
 
-/// `ha-pki ...` and `server --ha-voter ...`; `None` for every other invocation (the
+/// `ha-pki ...`, `preflight ...`, `csi-clear-stale-publication ...`, and
+/// `server --ha-voter ...`; `None` for every other invocation (the
 /// `--single-node` parser runs unchanged).
 fn parse_ha_modes(first: &str, rest: &[String]) -> Result<Option<Command>, ServerError> {
     if first == "ha-pki" {
         return parse_ha_pki(rest).map(Some);
+    }
+    if first == "preflight" {
+        return parse_preflight(rest).map(Some);
+    }
+    if first == "csi-clear-stale-publication" {
+        return parse_csi_clear_stale_publication(rest).map(Some);
     }
     let voter = rest
         .iter()
@@ -1097,6 +1129,72 @@ fn parse_ha_modes(first: &str, rest: &[String]) -> Result<Option<Command>, Serve
         return parse_ha_voter(rest).map(|c| Some(Command::RunHaVoter(Box::new(c))));
     }
     Ok(None)
+}
+
+/// Parses `preflight ...` (`items` excludes `preflight`).
+fn parse_preflight(items: &[String]) -> Result<Command, ServerError> {
+    let mut cfg = ServerConfig::new(DEFAULT_DATA_DIR);
+    let mut i = 0usize;
+    while let Some(arg) = items.get(i) {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--data-dir" => cfg.data_dir = PathBuf::from(take_value(items, &mut i, flag, inline)?),
+            "--adopt-k3s-local-path" => cfg.adopt_k3s_local_path = bool_switch(flag, inline)?,
+            "--no-local-csi" => cfg.local_csi = !bool_switch(flag, inline)?,
+            "--disable-agent" => cfg.disable_agent = bool_switch(flag, inline)?,
+            other => {
+                return Err(err_config(format!(
+                    "unrecognized flag {other:?} for `preflight`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Preflight(Box::new(cfg)))
+}
+
+/// Parses `csi-clear-stale-publication ...` (`items` excludes subcommand name).
+fn parse_csi_clear_stale_publication(items: &[String]) -> Result<Command, ServerError> {
+    let mut data_dir = PathBuf::from(DEFAULT_DATA_DIR);
+    let mut volume_id: Option<String> = None;
+    let mut target: Option<PathBuf> = None;
+    let mut confirm_consumers_stopped = false;
+    let mut i = 0usize;
+    while let Some(arg) = items.get(i) {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--data-dir" => data_dir = PathBuf::from(take_value(items, &mut i, flag, inline)?),
+            "--volume" => volume_id = Some(take_value(items, &mut i, flag, inline)?),
+            "--target" => target = Some(PathBuf::from(take_value(items, &mut i, flag, inline)?)),
+            "--confirm-consumers-stopped" => {
+                confirm_consumers_stopped = bool_switch(flag, inline)?;
+            }
+            other => {
+                return Err(err_config(format!(
+                    "unrecognized flag {other:?} for `csi-clear-stale-publication`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let Some(volume_id) = volume_id.filter(|v| !v.is_empty()) else {
+        return Err(err_config(
+            "`csi-clear-stale-publication` requires --volume <VOLUME_ID>",
+        ));
+    };
+    let Some(target) = target.filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(err_config(
+            "`csi-clear-stale-publication` requires --target <TARGET_PATH>",
+        ));
+    };
+    Ok(Command::CsiClearStalePublication {
+        data_dir,
+        volume_id,
+        target,
+        confirm_consumers_stopped,
+    })
 }
 
 /// Parses `server --ha-voter ...` (`items` excludes `server`).
@@ -2699,5 +2797,85 @@ mod tests {
         ] {
             assert!(parse_args(bad.iter().copied()).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn adopt_k3s_local_path_flag_is_opt_in() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let Command::RunSingleNode(default_cfg) = parse(&[]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(
+            !default_cfg.adopt_k3s_local_path,
+            "--adopt-k3s-local-path must be off by default"
+        );
+        let Command::RunSingleNode(optin_cfg) = parse(&["--adopt-k3s-local-path"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(
+            optin_cfg.adopt_k3s_local_path,
+            "--adopt-k3s-local-path must enable opt-in K3s local-path adoption"
+        );
+        let Command::RunSingleNode(off_cfg) = parse(&["--adopt-k3s-local-path=false"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!off_cfg.adopt_k3s_local_path);
+        assert!(USAGE.contains("--adopt-k3s-local-path"));
+    }
+
+    #[test]
+    fn preflight_and_clear_stale_publication_subcommands_parse() {
+        let Command::Preflight(cfg) = parse_args(["preflight", "--data-dir", "data"]).unwrap()
+        else {
+            panic!("expected Preflight");
+        };
+        assert_eq!(cfg.data_dir, PathBuf::from("data"));
+        assert!(!cfg.adopt_k3s_local_path);
+        assert!(cfg.local_csi);
+
+        let Command::Preflight(optin) = parse_args([
+            "preflight",
+            "--data-dir",
+            "/tmp/d",
+            "--adopt-k3s-local-path",
+            "--no-local-csi",
+        ])
+        .unwrap() else {
+            panic!("expected Preflight");
+        };
+        assert!(optin.adopt_k3s_local_path);
+        assert!(!optin.local_csi);
+
+        let Command::CsiClearStalePublication {
+            data_dir,
+            volume_id,
+            target,
+            confirm_consumers_stopped,
+        } = parse_args([
+            "csi-clear-stale-publication",
+            "--data-dir",
+            "/tmp/d",
+            "--volume",
+            "pvc-123",
+            "--target",
+            "/tmp/d/kubelet/csi/pods/u/mount",
+            "--confirm-consumers-stopped",
+        ])
+        .unwrap()
+        else {
+            panic!("expected CsiClearStalePublication");
+        };
+        assert_eq!(data_dir, PathBuf::from("/tmp/d"));
+        assert_eq!(volume_id, "pvc-123");
+        assert_eq!(target, PathBuf::from("/tmp/d/kubelet/csi/pods/u/mount"));
+        assert!(confirm_consumers_stopped);
+
+        assert!(parse_args(["csi-clear-stale-publication", "--volume", "pvc-1"]).is_err());
+        assert!(parse_args(["csi-clear-stale-publication", "--target", "/tmp/t"]).is_err());
     }
 }

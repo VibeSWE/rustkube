@@ -13,14 +13,15 @@ use std::path::{Component, Path, PathBuf};
 
 use rk_csi_node::{Code, Status};
 
-use crate::confine::{overlaps, validate_id};
+use crate::confine::{ConfinedRoot, open_dir_no_follow, overlaps, real_path_unhooked, validate_id};
 use crate::driver::{
     Expect, Inner, RecoveryReport, delete_snapshot_data, delete_volume_data, scan_local_path,
 };
 use crate::publish::TargetMountState;
 use crate::state::{
-    ClaimedIdentity, ConflictRecord, Origin, Phase, PublicationKind, SnapshotRecord, VolumeRecord,
-    read_publications, valid_staging_name,
+    ClaimedIdentity, ConflictRecord, Origin, Phase, PublicationKind, PublicationRecord,
+    SnapshotRecord, VolumeRecord, open_state_dir_no_follow, read_publications_at,
+    read_quarantined_volumes_at, read_volumes_at, valid_staging_name, write_publications_at,
 };
 
 /// Pre-upgrade gate (Astra R14 P1), run by [`crate::LocalDriver::open`]
@@ -45,10 +46,20 @@ use crate::state::{
 ///
 /// # Errors
 /// `FAILED_PRECONDITION` naming the count and the `kind target` of every
-/// incomplete legacy record; an unreadable or corrupt `publications.json`
-/// is returned as such (never skipped).
+/// incomplete legacy record; an unreadable, symlinked, or corrupt
+/// `publications.json` is returned as such (never skipped).
 pub fn check_upgrade_ready(state_dir: &Path) -> Result<(), Status> {
-    let legacy: Vec<String> = read_publications(state_dir)?
+    let Some(state_fd) = open_state_dir_no_follow(state_dir)? else {
+        return Ok(());
+    };
+    check_upgrade_ready_at(state_fd.as_fd(), state_dir)
+}
+
+pub(crate) fn check_upgrade_ready_at(
+    state_fd: BorrowedFd<'_>,
+    state_path: &Path,
+) -> Result<(), Status> {
+    let legacy: Vec<String> = read_publications_at(state_fd, state_path)?
         .iter()
         .filter(|r| !r.requested_target_paths_complete)
         .map(|r| {
@@ -68,10 +79,621 @@ pub fn check_upgrade_ready(state_dir: &Path) -> Result<(), Status> {
             "upgrade blocked: {} incomplete legacy publication/stage record(s) in {} \
              ({}); keep the previous driver serving until kubelet has drained them",
             legacy.len(),
-            state_dir.join("publications.json").display(),
+            state_path.join("publications.json").display(),
             legacy.join(", ")
         ),
     ))
+}
+
+/// State of the volume record paired with a blocking adopted publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdoptedRecordState {
+    /// Active `VolumeRecord` in `state/volumes/` whose local-path root is not
+    /// enabled (or whose source lies outside the enabled roots).
+    ActiveDisabledRoot,
+    /// The volume record was quarantined under `state/quarantine/`.
+    Quarantined,
+    /// No `VolumeRecord` exists in `state/volumes/` (or it disagrees with the
+    /// publication's external source path).
+    Missing,
+}
+
+impl AdoptedRecordState {
+    /// Short diagnostic label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveDisabledRoot => "disabled-root",
+            Self::Quarantined => "quarantined",
+            Self::Missing => "missing-record",
+        }
+    }
+}
+
+/// One adopted (`Origin::LocalPath`) or external publication that still has at
+/// least one recorded writable publication or stage outside the driver's
+/// enabled roots (or whose volume record is quarantined or missing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptedPublicationOutsideRoot {
+    /// Volume id (`PublicationRecord::volume_id`).
+    pub volume_id: String,
+    /// Recorded source directory (`PublicationRecord::source`).
+    pub source_path: PathBuf,
+    /// Recorded local-path root (`Origin::LocalPath::root`, or the source's
+    /// parent when no volume record is available).
+    pub local_path_root: PathBuf,
+    /// Status of the corresponding `VolumeRecord`.
+    pub record_state: AdoptedRecordState,
+    /// Recorded writable publication and/or stage entries `(kind, target)`.
+    pub targets: Vec<(PublicationKind, PathBuf)>,
+}
+
+const fn publication_kind_rank(kind: PublicationKind) -> u8 {
+    match kind {
+        PublicationKind::Stage => 0,
+        PublicationKind::Publish => 1,
+    }
+}
+
+fn is_clean_abs(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+}
+
+fn collect_root_variants(roots: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let mut set = BTreeSet::new();
+    for r in roots {
+        set.insert(r.clone());
+        if let Ok(confined) = ConfinedRoot::open_no_follow(r, None, false) {
+            set.insert(confined.path().to_path_buf());
+        }
+    }
+    set
+}
+
+fn path_matches_any(path: &Path, roots: &BTreeSet<PathBuf>) -> bool {
+    roots.contains(path)
+        || ConfinedRoot::open_no_follow(path, None, false).is_ok_and(|c| roots.contains(c.path()))
+}
+
+fn path_strictly_under_any(path: &Path, roots: &BTreeSet<PathBuf>) -> bool {
+    if !is_clean_abs(path) {
+        return false;
+    }
+    if roots.iter().any(|r| path != r && path.starts_with(r)) {
+        return true;
+    }
+    if let Ok(confined) = ConfinedRoot::open_no_follow(path, None, false) {
+        let canon = confined.path();
+        if roots.iter().any(|r| canon != r && canon.starts_with(r)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strictly read-only preflight check: iterates every recorded writable
+/// publication (`!readonly`) or stage (`PublicationKind::Stage`) in
+/// `<state_dir>/publications.json` and reports any that points at an adopted
+/// local-path volume whose root is not in `enabled_roots`, or any external
+/// publication whose volume record was quarantined or is missing.
+///
+/// Mutates nothing: no unmount, no delete, no record rewrite. Both `state_dir`
+/// and its children are opened strictly with `O_NOFOLLOW` relative to the
+/// pinned directory fd. A missing `state_dir` or `publications.json` returns an
+/// empty list. Shared by startup preflight and the offline `preflight` command.
+///
+/// # Errors
+/// Unreadable, symlinked, or corrupt `state_dir`, `publications.json`,
+/// `volumes/`, or `quarantine/` (fail closed).
+pub fn adopted_publications_outside_enabled_roots(
+    state_dir: &Path,
+    enabled_roots: &[PathBuf],
+) -> Result<Vec<AdoptedPublicationOutsideRoot>, Status> {
+    let Some(state_fd) = open_state_dir_no_follow(state_dir)? else {
+        return Ok(Vec::new());
+    };
+    let mut vol_dirs = Vec::new();
+    if let Some(parent) = state_dir.parent() {
+        vol_dirs.push(parent.join("volumes"));
+    }
+    if let Some(parent) = real_path_unhooked(state_fd.as_fd())
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+    {
+        vol_dirs.push(parent.join("volumes"));
+    }
+    adopted_publications_outside_enabled_roots_at(
+        state_fd.as_fd(),
+        state_dir,
+        &vol_dirs,
+        enabled_roots,
+    )
+}
+
+fn classify_writable_publication(
+    p: &PublicationRecord,
+    active_vols: &BTreeMap<String, VolumeRecord>,
+    quarantined_vols: &BTreeMap<String, VolumeRecord>,
+    enabled_set: &BTreeSet<PathBuf>,
+    volumes_dir_set: &BTreeSet<PathBuf>,
+) -> Option<(PathBuf, AdoptedRecordState)> {
+    match active_vols.get(&p.volume_id) {
+        Some(rec) => match &rec.origin {
+            Origin::Provisioned => {
+                if path_strictly_under_any(&p.source, volumes_dir_set) {
+                    None
+                } else {
+                    Some((
+                        p.source.parent().unwrap_or(&p.source).to_path_buf(),
+                        AdoptedRecordState::Missing,
+                    ))
+                }
+            }
+            Origin::LocalPath { root, .. } => {
+                if path_matches_any(root, enabled_set)
+                    && path_strictly_under_any(&p.source, enabled_set)
+                {
+                    None
+                } else {
+                    Some((root.clone(), AdoptedRecordState::ActiveDisabledRoot))
+                }
+            }
+        },
+        None => match quarantined_vols.get(&p.volume_id) {
+            Some(qrec) => match &qrec.origin {
+                Origin::LocalPath { root, .. } => {
+                    Some((root.clone(), AdoptedRecordState::Quarantined))
+                }
+                Origin::Provisioned => {
+                    if path_strictly_under_any(&p.source, volumes_dir_set) {
+                        None
+                    } else {
+                        Some((
+                            p.source.parent().unwrap_or(&p.source).to_path_buf(),
+                            AdoptedRecordState::Quarantined,
+                        ))
+                    }
+                }
+            },
+            None => {
+                if path_strictly_under_any(&p.source, volumes_dir_set) {
+                    None
+                } else {
+                    Some((
+                        p.source.parent().unwrap_or(&p.source).to_path_buf(),
+                        AdoptedRecordState::Missing,
+                    ))
+                }
+            }
+        },
+    }
+}
+
+pub(crate) fn adopted_publications_outside_enabled_roots_at(
+    state_fd: BorrowedFd<'_>,
+    state_path: &Path,
+    volumes_dirs: &[PathBuf],
+    enabled_roots: &[PathBuf],
+) -> Result<Vec<AdoptedPublicationOutsideRoot>, Status> {
+    let pubs = read_publications_at(state_fd, state_path)?;
+    if pubs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let active_vols: BTreeMap<String, VolumeRecord> = read_volumes_at(state_fd, state_path)?
+        .into_iter()
+        .map(|rec| (rec.id.clone(), rec))
+        .collect();
+    let quarantined_vols: BTreeMap<String, VolumeRecord> =
+        read_quarantined_volumes_at(state_fd, state_path)?
+            .into_iter()
+            .map(|rec| (rec.id.clone(), rec))
+            .collect();
+    let enabled_set = collect_root_variants(enabled_roots);
+    let volumes_dir_set = collect_root_variants(volumes_dirs);
+
+    // Group blocking publications by `(volume_id, source_path)` so every
+    // writable publication is evaluated directly — even when its VolumeRecord
+    // was quarantined or removed.
+    let mut grouped: BTreeMap<(String, PathBuf), AdoptedPublicationOutsideRoot> = BTreeMap::new();
+    for p in pubs {
+        if p.readonly && p.kind != PublicationKind::Stage {
+            continue;
+        }
+        let Some((local_path_root, record_state)) = classify_writable_publication(
+            &p,
+            &active_vols,
+            &quarantined_vols,
+            &enabled_set,
+            &volumes_dir_set,
+        ) else {
+            continue;
+        };
+        let key = (p.volume_id.clone(), p.source.clone());
+        let entry = grouped
+            .entry(key)
+            .or_insert_with(|| AdoptedPublicationOutsideRoot {
+                volume_id: p.volume_id,
+                source_path: p.source,
+                local_path_root,
+                record_state,
+                targets: Vec::new(),
+            });
+        entry.targets.push((p.kind, p.target));
+    }
+
+    let mut out: Vec<AdoptedPublicationOutsideRoot> = grouped
+        .into_values()
+        .map(|mut entry| {
+            entry.targets.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| publication_kind_rank(a.0).cmp(&publication_kind_rank(b.0)))
+            });
+            entry
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.volume_id
+            .cmp(&b.volume_id)
+            .then_with(|| a.source_path.cmp(&b.source_path))
+    });
+    Ok(out)
+}
+
+/// Formats the actionable startup refusal for blocking adopted publications.
+#[must_use]
+pub fn format_adopted_publications_refusal(
+    active: &[AdoptedPublicationOutsideRoot],
+    data_dir: Option<&Path>,
+) -> String {
+    let data_dir_arg =
+        data_dir.map_or_else(|| "<DATA_DIR>".to_owned(), |p| p.display().to_string());
+    let summary: Vec<String> = active
+        .iter()
+        .map(|entry| {
+            let targets: Vec<String> = entry
+                .targets
+                .iter()
+                .map(|(k, t)| {
+                    let kind = match k {
+                        PublicationKind::Stage => "stage",
+                        PublicationKind::Publish => "publish",
+                    };
+                    format!("{kind} {}", t.display())
+                })
+                .collect();
+            format!(
+                "volume {} (state={}, source={}, disabled_root={}, targets=[{}])",
+                entry.volume_id,
+                entry.record_state.as_str(),
+                entry.source_path.display(),
+                entry.local_path_root.display(),
+                targets.join(", "),
+            )
+        })
+        .collect();
+    let offline_hint = active
+        .first()
+        .and_then(|e| e.targets.first().map(|(_, t)| (&e.volume_id, t)))
+        .map_or_else(
+            || {
+                format!(
+                    "rustkube-server-single csi-clear-stale-publication --data-dir {data_dir_arg} \
+                     --volume <VOLUME_ID> --target <TARGET_PATH> --confirm-consumers-stopped"
+                )
+            },
+            |(vol, target)| {
+                format!(
+                    "rustkube-server-single csi-clear-stale-publication --data-dir {data_dir_arg} \
+                     --volume {vol} --target {} --confirm-consumers-stopped",
+                    target.display()
+                )
+            },
+        );
+    format!(
+        "startup blocked: {} adopted local-path volume(s) whose root is no longer enabled \
+         (or whose volume record is quarantined/missing) still have recorded writable \
+         publication(s) or stage(s): {}; drain and unpublish those consumers (with the previous \
+         binary, or by deleting the pods) and then restart; if a node rebooted or a stale \
+         publication's target parent is already gone, verify all consumers are stopped across \
+         all mount namespaces while the server is stopped and run: `{offline_hint}`",
+        active.len(),
+        summary.join("; "),
+    )
+}
+
+/// Fails closed with an actionable `FAILED_PRECONDITION` error if
+/// [`adopted_publications_outside_enabled_roots`] finds any blocking adopted
+/// writable publication or stage.
+///
+/// Mutates nothing: no unmount, no delete, no record rewrite.
+///
+/// # Errors
+/// `FAILED_PRECONDITION` naming each volume id, its source path, and every
+/// recorded publication/stage target with drain and offline recovery commands;
+/// or I/O/decode/symlink errors.
+pub fn check_no_adopted_publications_outside_enabled_roots(
+    state_dir: &Path,
+    enabled_roots: &[PathBuf],
+) -> Result<(), Status> {
+    let active = adopted_publications_outside_enabled_roots(state_dir, enabled_roots)?;
+    if active.is_empty() {
+        return Ok(());
+    }
+    let data_dir = state_dir.parent().and_then(Path::parent);
+    Err(crate::error::status(
+        Code::FailedPrecondition,
+        format_adopted_publications_refusal(&active, data_dir),
+    ))
+}
+
+pub(crate) fn check_no_adopted_publications_outside_enabled_roots_at(
+    state_fd: BorrowedFd<'_>,
+    state_path: &Path,
+    volumes_dirs: &[PathBuf],
+    data_dir: Option<&Path>,
+    enabled_roots: &[PathBuf],
+) -> Result<(), Status> {
+    let active = adopted_publications_outside_enabled_roots_at(
+        state_fd,
+        state_path,
+        volumes_dirs,
+        enabled_roots,
+    )?;
+    if active.is_empty() {
+        return Ok(());
+    }
+    Err(crate::error::status(
+        Code::FailedPrecondition,
+        format_adopted_publications_refusal(&active, data_dir),
+    ))
+}
+
+/// Read-only storage-root query returning every blocking adopted publication
+/// under `<storage_root>/state` without following symlinks or creating
+/// directories. Shared by startup preflight and the offline `preflight`
+/// subcommand.
+///
+/// # Errors
+/// Symlink / confinement errors on `storage_root` / `state`, or any I/O/decode
+/// error reading `publications.json`, `volumes/`, or `quarantine/`.
+pub fn adopted_publications_at_storage_root(
+    storage_root: &Path,
+    storage_base: Option<&Path>,
+    enabled_roots: &[PathBuf],
+) -> Result<Vec<AdoptedPublicationOutsideRoot>, Status> {
+    let existing_root = match ConfinedRoot::open_no_follow(storage_root, storage_base, false) {
+        Ok(r) => r,
+        Err(e) if e.code() == Code::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let state_fd = match open_dir_no_follow(existing_root.fd(), "state") {
+        Ok(fd) => fd,
+        Err(e) if e.code() == Code::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let state_path = existing_root.path().join("state");
+    let vol_dirs = vec![
+        storage_root.join("volumes"),
+        existing_root.path().join("volumes"),
+    ];
+    adopted_publications_outside_enabled_roots_at(
+        state_fd.as_fd(),
+        &state_path,
+        &vol_dirs,
+        enabled_roots,
+    )
+}
+
+/// Read-only storage-root wrapper around
+/// [`adopted_publications_at_storage_root`]: opens `<storage_root>/state`
+/// without following symlinks or creating directories (a missing `storage_root`
+/// or `state` directory passes cleanly as a fresh node) and fails closed if any
+/// blocking adopted publication remains.
+///
+/// # Errors
+/// Symlink / confinement errors on `storage_root` / `state`, or
+/// `FAILED_PRECONDITION` when blocking adopted publications remain.
+pub fn check_storage_root_adopted_publications(
+    storage_root: &Path,
+    storage_base: Option<&Path>,
+    enabled_roots: &[PathBuf],
+) -> Result<(), Status> {
+    let active = adopted_publications_at_storage_root(storage_root, storage_base, enabled_roots)?;
+    if active.is_empty() {
+        return Ok(());
+    }
+    let data_dir = storage_base.or_else(|| storage_root.parent());
+    Err(crate::error::status(
+        Code::FailedPrecondition,
+        format_adopted_publications_refusal(&active, data_dir),
+    ))
+}
+
+fn verify_target_dir_unmounted_and_empty(target: &Path) -> Result<(), Status> {
+    use rk_mount::rustix::fs::{self as rfs, Mode, OFlags};
+
+    let Some(parent_path) = target.parent() else {
+        return Err(crate::error::status(
+            Code::FailedPrecondition,
+            format!("target {} has no parent directory", target.display()),
+        ));
+    };
+    let Some(leaf) = target.file_name().and_then(|n| n.to_str()) else {
+        return Err(crate::error::status(
+            Code::FailedPrecondition,
+            format!("target {} has no valid leaf name", target.display()),
+        ));
+    };
+    let parent_fd = rfs::open(
+        parent_path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        crate::error::status(
+            Code::FailedPrecondition,
+            format!(
+                "cannot open target parent {} ({e}); refusing to clear publication",
+                parent_path.display()
+            ),
+        )
+    })?;
+    let child_fd = rfs::openat(
+        parent_fd.as_fd(),
+        leaf,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        crate::error::status(
+            Code::FailedPrecondition,
+            format!(
+                "cannot open target directory {} ({e}); refusing to clear publication",
+                target.display()
+            ),
+        )
+    })?;
+    let mounted = rk_mount::is_mount_root(&parent_fd, &child_fd).map_err(|e| {
+        crate::error::status(
+            Code::FailedPrecondition,
+            format!(
+                "mount-root check failed for {} ({e}); refusing to clear publication",
+                target.display()
+            ),
+        )
+    })?;
+    if mounted {
+        return Err(crate::error::status(
+            Code::FailedPrecondition,
+            format!(
+                "target {} is still mounted; unmount it before clearing the publication record",
+                target.display()
+            ),
+        ));
+    }
+    let mut dir = rfs::Dir::new(child_fd).map_err(|e| {
+        crate::error::status(
+            Code::FailedPrecondition,
+            format!(
+                "cannot read target directory {} ({e}); refusing to clear publication",
+                target.display()
+            ),
+        )
+    })?;
+    while let Some(entry) = dir.read() {
+        let entry = entry.map_err(|e| {
+            crate::error::status(
+                Code::FailedPrecondition,
+                format!(
+                    "cannot read target directory {} ({e}); refusing to clear publication",
+                    target.display()
+                ),
+            )
+        })?;
+        let n = entry.file_name();
+        if n != c"." && n != c".." {
+            return Err(crate::error::status(
+                Code::FailedPrecondition,
+                format!(
+                    "target {} is a non-empty directory; drain or unmount it before clearing the publication record",
+                    target.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_target_not_live(target: &Path) -> Result<(), Status> {
+    match std::fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(crate::error::status(
+            Code::FailedPrecondition,
+            format!(
+                "cannot inspect target {} ({e}); refusing to clear publication",
+                target.display()
+            ),
+        )),
+        Ok(md) => {
+            if md.file_type().is_symlink() {
+                return Err(crate::error::status(
+                    Code::FailedPrecondition,
+                    format!(
+                        "target {} is still a live symlink on disk; drain/unpublish the consumer first",
+                        target.display()
+                    ),
+                ));
+            }
+            if !md.file_type().is_dir() {
+                return Err(crate::error::status(
+                    Code::FailedPrecondition,
+                    format!(
+                        "target {} still exists as a non-directory entry; refusing to clear publication",
+                        target.display()
+                    ),
+                ));
+            }
+            verify_target_dir_unmounted_and_empty(target)
+        }
+    }
+}
+
+/// Offline operator recovery (D-7b / R3 B2): removes ONE named stale
+/// publication entry `(volume_id, target)` from
+/// `<storage_root>/state/publications.json` while preserving every other
+/// publication record, every volume/quarantine record, and all source data on
+/// disk.
+///
+/// The caller MUST ensure the server is stopped and the operator has explicitly
+/// confirmed that all consumers across every mount namespace are stopped.
+///
+/// Refuses (`FAILED_PRECONDITION`) if `target` still exists as a symlink, a
+/// live mount point, a regular file, or a non-empty directory. A missing target
+/// (including a missing target parent after reboot) or an unmounted empty
+/// directory is allowed.
+///
+/// Returns `(removed_record, remaining_count)`.
+///
+/// # Errors
+/// `INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`, or I/O errors.
+pub fn clear_stale_publication(
+    storage_root: &Path,
+    storage_base: Option<&Path>,
+    volume_id: &str,
+    target: &Path,
+) -> Result<(PublicationRecord, usize), Status> {
+    validate_id("volume id", volume_id)?;
+    if !is_clean_abs(target) {
+        return Err(crate::error::invalid(format!(
+            "target path {} must be a clean absolute path",
+            target.display()
+        )));
+    }
+    let existing_root = ConfinedRoot::open_no_follow(storage_root, storage_base, false)?;
+    let state_fd = open_dir_no_follow(existing_root.fd(), "state")?;
+    let state_path = existing_root.path().join("state");
+    let mut pubs = read_publications_at(state_fd.as_fd(), &state_path)?;
+    let Some(idx) = pubs
+        .iter()
+        .position(|p| p.volume_id == volume_id && p.target == target)
+    else {
+        return Err(crate::error::status(
+            Code::NotFound,
+            format!(
+                "no publication record found in {} for volume {volume_id} at {}",
+                state_path.join("publications.json").display(),
+                target.display()
+            ),
+        ));
+    };
+    verify_target_not_live(target)?;
+    let removed = pubs.remove(idx);
+    write_publications_at(state_fd.as_fd(), &state_path, &pubs)?;
+    Ok((removed, pubs.len()))
 }
 
 /// Recovery entry point (called once by `LocalDriver::open`).
