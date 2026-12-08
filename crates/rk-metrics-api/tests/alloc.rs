@@ -1,13 +1,15 @@
 //! Allocation probes of the per-scrape data path (every node, every
 //! scrape interval): the kubelet `/metrics/resource` parser and one
 //! steady-state refresh round (store ingest under the store write lock);
-//! plus the per-request `Table` rendering (`kubectl get nodemetrics`).
+//! plus per-request reads: `Table` rendering and pod-list assembly.
 //!
 //! Counted per thread on a current-thread runtime, so libtest's other
 //! threads never pollute a measurement. The budgets are pinned by the
 //! owner from measured values.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+// `absurd_extreme_comparisons`: a budget is `usize::MAX` until the owner
+// pins it from a measurement.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::absurd_extreme_comparisons)]
 
 use core::fmt::Write as _;
 use std::alloc::{GlobalAlloc, Layout, System};
