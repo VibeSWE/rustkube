@@ -268,11 +268,8 @@ fn open_subdir(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<OwnedFd> {
 /// call creates gets exactly `0640`; an existing one is only tightened, never widened.
 /// `exclusive` (rotation) always creates (`O_CREAT|O_EXCL`).
 fn open_log_at(dir: BorrowedFd<'_>, name: &OsStr, exclusive: bool) -> io::Result<File> {
-    let fl = OFlags::WRONLY
-        | OFlags::APPEND
-        | OFlags::NOFOLLOW
-        | OFlags::NONBLOCK
-        | OFlags::CLOEXEC;
+    let fl =
+        OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let (fd, created) = if exclusive {
         let fd = rustix::fs::openat(
             dir,
