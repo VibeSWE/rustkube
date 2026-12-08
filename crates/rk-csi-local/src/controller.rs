@@ -358,7 +358,7 @@ impl Inner {
         Ok(())
     }
 
-    fn persist_volume(&self, rec: &VolumeRecord) -> Result<(), Status> {
+    pub(crate) fn persist_volume(&self, rec: &VolumeRecord) -> Result<(), Status> {
         self.store.put_volume(rec)?;
         self.tables().volumes.insert(rec.id.clone(), rec.clone());
         Ok(())
@@ -807,6 +807,7 @@ impl LocalDriver {
             pv_uid: None,
             uncommitted,
             publish_attempted: false,
+            ownership_handed_off: false,
         };
         inner.reserve_volume(&rec)?;
         match self.fill_volume(&mut rec, src.as_ref(), native) {

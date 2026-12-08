@@ -25,6 +25,15 @@ explicit host-local `dataDir`) and pod CIDR. Cross-node pod traffic uses one
 static route per node (`proto 247`, peer /24 via the peer's interface IP,
 L2-adjacent peers only), removed on teardown.
 
+`--cni-profile conformance` (full CNCF conformance runs, never next to K3s:
+preflight refuses a node with K3s state) switches both nodes to the
+nightly-conformance CNI semantics: `ptp` with `ipMasq` (the host-local
+subnet is the whole --cluster-cidr and the allocation range is the node's
+/24, so only traffic leaving the cluster CIDR is masqueraded and pod-to-pod
+source IPs survive across nodes) plus `portmap` (`snat`) for hostPort. Its
+CNI network is named `rk2n-<run>`, so teardown removes exactly this run's
+iptables nat rules (`cni-nat` step) even when a pod skipped CNI DEL.
+
 Coexistence with K3s on node B is documented as code in `COEXISTENCE`
 (no known gaps: `rustkube agent --kubelet-port` serves its own kubelet API
 on a private port, so logs / exec / port-forward of node-B pods never reach
@@ -83,6 +92,11 @@ PROXY_TABLE = ("inet", "rustkube_proxy")  # rk-proxy-nft RUSTKUBE_TABLE
 CNI_NETWORK = "rk2n"
 CNI_CONF_NAME = "10-rk2n.conflist"
 CNI_PLUGINS = ("ptp", "host-local", "loopback")
+# `--cni-profile`: `isolated` (default; K3s-safe: no ipMasq, no portmap) or
+# `conformance` (ipMasq for off-cluster egress + portmap for hostPort, as the
+# nightly single-node conformance CNI; refused on a node with K3s state).
+CNI_PROFILES = ("isolated", "conformance")
+CONFORMANCE_CNI_PLUGINS = ("portmap",)
 SERVER_BINS = ("rustkube-server-single", "rustkube-anchor", "rustkube-rt", "rustkube-launch")
 AGENT_BINS = ("rustkube", "rustkube-anchor", "rustkube-rt", "rustkube-launch")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -251,6 +265,7 @@ class Plan:
     image: str = DEFAULT_IMAGE
     e2e_test: str | None = None
     resolv_conf: str | None = None
+    cni_profile: str = "isolated"
 
     # ---- names -----------------------------------------------------------
     def node_name(self, role: str) -> str:
@@ -271,6 +286,20 @@ class Plan:
 
     def namespace(self) -> str:
         return f"{PREFIX}-{self.run_id}"
+
+    def cni_network(self) -> str:
+        """CNI network name: per run under the conformance profile (its
+        iptables nat rules carry it, so teardown can find exactly them)."""
+        return f"{CNI_NETWORK}-{self.run_id}" if self.cni_profile == "conformance" else CNI_NETWORK
+
+    def conflist(self, role: str) -> dict:
+        return cni_conflist(
+            self.pod_cidr(role),
+            self.paths(role)["cni_ipam_dir"],
+            profile=self.cni_profile,
+            cluster_cidr=self.cluster_cidr,
+            network=self.cni_network(),
+        )
 
     # ---- paths -----------------------------------------------------------
     def workdir(self, role: str) -> str:
@@ -403,6 +432,8 @@ def check_base_path(base: str) -> list[str]:
 def plan_violations(p: Plan) -> list[str]:
     """Every offline isolation invariant the plan breaks (empty = OK)."""
     v: list[str] = []
+    if p.cni_profile not in CNI_PROFILES:
+        v.append(f"unknown --cni-profile {p.cni_profile!r} (one of {', '.join(CNI_PROFILES)})")
     if not RUN_ID_RE.match(p.run_id):
         v.append(f"run id {p.run_id!r} must match {RUN_ID_RE.pattern}")
     for role in ROLES:
@@ -503,27 +534,78 @@ def plan_violations(p: Plan) -> list[str]:
 # --------------------------------------------------------------------------
 
 
-def cni_conflist(subnet: str, ipam_dir: str) -> dict:
-    """`ptp` (no bridge), host-local with a PRIVATE dataDir, no ipMasq, no portmap."""
+def cni_conflist(
+    subnet: str,
+    ipam_dir: str,
+    *,
+    profile: str = "isolated",
+    cluster_cidr: str | None = None,
+    network: str = CNI_NETWORK,
+) -> dict:
+    """`ptp` (no bridge), host-local with a PRIVATE dataDir.
+
+    `isolated`: no ipMasq, no portmap (K3s-safe). `conformance`: ipMasq with
+    the host-local subnet = `cluster_cidr` and the range = this node's pod
+    /24 (so ptp's masquerade exempts the whole cluster CIDR: cross-node pod
+    traffic keeps its source IP; only off-cluster egress is NATed), plus
+    `portmap` (`snat`) so hostPort works, as the nightly conformance CNI."""
+    expect(profile in CNI_PROFILES, f"unknown CNI profile {profile!r}")
     net = v4net(subnet, "pod CIDR")
     gw = str(net.network_address + 1)
-    return {
-        "cniVersion": "1.0.0",
-        "name": CNI_NETWORK,
-        "plugins": [
-            {
-                "type": "ptp",
-                "ipMasq": False,
-                "ipam": {
-                    "type": "host-local",
-                    "dataDir": ipam_dir,
-                    "ranges": [[{"subnet": str(net), "gateway": gw}]],
-                    "routes": [{"dst": "0.0.0.0/0"}],
-                },
+    rng: dict = {"subnet": str(net), "gateway": gw}
+    if profile == "conformance":
+        cl = v4net(cluster_cidr or "", "cluster CIDR")
+        expect(net.subnet_of(cl), f"pod CIDR {net} is not inside cluster CIDR {cl}")
+        rng = {
+            "subnet": str(cl),
+            "rangeStart": str(net.network_address + 2),
+            "rangeEnd": str(net.broadcast_address - 1),
+            "gateway": gw,
+        }
+    plugins: list[dict] = [
+        {
+            "type": "ptp",
+            "ipMasq": profile == "conformance",
+            "ipam": {
+                "type": "host-local",
+                "dataDir": ipam_dir,
+                "ranges": [[rng]],
+                "routes": [{"dst": "0.0.0.0/0"}],
             },
-            {"type": "loopback"},
-        ],
-    }
+        },
+    ]
+    if profile == "conformance":
+        plugins.append({"type": "portmap", "capabilities": {"portMappings": True}, "snat": True})
+    plugins.append({"type": "loopback"})
+    return {"cniVersion": "1.0.0", "name": network, "plugins": plugins}
+
+
+def cni_nat_cleanup(iptables_nat_rules: str, network: str) -> tuple[list[list[str]], list[str]]:
+    """From `iptables -t nat -S` text: the `-D` argvs for every rule tagged
+    with CNI network `network` (ptp ipMasq / portmap comments carry
+    `name: "<network>"`), and the CNI-* chains those rules jump to or live in
+    (flushed and deleted afterwards when nothing else references them)."""
+    tag = f'name: "{network}"'
+    dels: list[list[str]] = []
+    chains: list[str] = []
+    for line in iptables_nat_rules.splitlines():
+        if not line.startswith("-A "):
+            continue
+        try:
+            tok = shlex.split(line)
+        except ValueError:
+            continue
+        if not any(tag in t for t in tok):
+            continue
+        dels.append(["iptables", "-t", "nat", "-D", *tok[1:]])
+        for i, t in enumerate(tok):
+            if t in ("-j", "-g") and i + 1 < len(tok) and tok[i + 1].startswith("CNI-") and not tok[i + 1].startswith("CNI-HOSTPORT-"):
+                chains.append(tok[i + 1])
+        if tok[1].startswith("CNI-") and not tok[1].startswith("CNI-HOSTPORT-"):
+            chains.append(tok[1])
+    # Jumps into the per-pod chains (POSTROUTING / CNI-HOSTPORT-DNAT) first, then the chains' own rules.
+    dels.sort(key=lambda a: a[4].startswith("CNI-") and not a[4].startswith("CNI-HOSTPORT-"))
+    return dels, sorted(set(chains))
 
 
 def bootstrap_kubeconfig(server: str, ca_pem: bytes, token: str, node: str) -> str:
@@ -631,7 +713,7 @@ def rt_argv(p: Plan) -> list[str]:
 def agent_argv(p: Plan) -> list[str]:
     expect(p.agent_ip, "agent IP unknown")
     paths = p.paths("agent")
-    return [
+    argv = [
         f"{p.agent_bin_dir}/rustkube",
         "agent",
         "--bootstrap-kubeconfig",
@@ -660,7 +742,14 @@ def agent_argv(p: Plan) -> list[str]:
         "--cni-bin-dir",
         p.agent_cni_bin_dir,
         "--enable-proxy" if p.agent_proxy else "--disable-proxy",
+        # Same cluster DNS as node A's kubelet: without it node B's ClusterFirst
+        # pods fall back to the host's resolvers and cannot resolve Services.
+        "--cluster-dns",
+        p.cluster_dns,
     ]
+    if p.resolv_conf:
+        argv += ["--resolv-conf", p.resolv_conf]
+    return argv
 
 
 def systemd_run_argv(unit: str, argv: list[str], log_path: str, workdir: str, description: str) -> list[str]:
@@ -1069,11 +1158,13 @@ def node_preflight(plan: Plan, role: str) -> dict:
         path = os.path.join(plan.bin_dir(role), b)
         if not (os.path.isfile(path) and os.access(path, os.X_OK)):
             viol.append(f"missing executable {path}")
-    for plug in CNI_PLUGINS:
+    for plug in CNI_PLUGINS + (CONFORMANCE_CNI_PLUGINS if plan.cni_profile == "conformance" else ()):
         path = os.path.join(plan.cni_bin_dir(role), plug)
         if not (os.path.isfile(path) and os.access(path, os.X_OK)):
             viol.append(f"missing CNI plugin {path}")
     tools = ["ip", "nft", "systemd-run", "systemctl"] + ([plan.kubectl] if role == "server" else [])
+    if plan.cni_profile == "conformance":
+        tools.append("iptables")  # ptp ipMasq / portmap backend, and the cni-nat teardown sweep
     for t in tools:
         if not (shutil.which(t) or (os.path.isabs(t) and os.access(t, os.X_OK))):
             viol.append(f"missing tool {t}")
@@ -1121,6 +1212,8 @@ def node_preflight(plan: Plan, role: str) -> dict:
     if out.strip() == "active":
         warn.append("firewalld is active: forwarded cross-node pod traffic may be rejected")
     facts["k3s_present"] = any(os.path.exists(p) for p in ("/run/k3s", "/var/lib/rancher/k3s"))
+    if plan.cni_profile == "conformance" and (facts["k3s_present"] or facts["k3s_tcp_listening"]):
+        viol.append("--cni-profile conformance adds ipMasq/portmap iptables rules: refused on a node with K3s")
     peer = plan.ip(plan.peer(role))
     if peer:
         ok, why = route_is_direct(sh_json(["ip", "-j", "route", "get", peer]), plan.iface)
@@ -1181,7 +1274,7 @@ def _prepare_common(plan: Plan, role: str, state: dict) -> dict:
     )
     _write_state(paths["state"], state)
     _mkdirs(paths["cni_conf_dir"], paths["cni_ipam_dir"], paths["kubectl_home"])
-    write_private(f"{paths['cni_conf_dir']}/{CNI_CONF_NAME}", json.dumps(cni_conflist(plan.pod_cidr(role), paths["cni_ipam_dir"]), indent=2) + "\n")
+    write_private(f"{paths['cni_conf_dir']}/{CNI_CONF_NAME}", json.dumps(plan.conflist(role), indent=2) + "\n")
     os.mkdir(plan.cgroup(role), 0o755)
     state["cgroup_created"] = True
     _write_state(paths["state"], state)
@@ -1266,8 +1359,27 @@ def node_status(plan: Plan, role: str) -> dict:
 def teardown_steps(role: str) -> list[str]:
     """Teardown order per node (agent node: kubelet before its runtime)."""
     stops = ["stop:server"] if role == "server" else ["stop:agent", "stop:rt"]
-    tail = ["kill-cgroup", "nft-table", "route"] + (["sysctl"] if role == "server" else []) + ["mounts", "workdir", "verify"]
+    tail = ["kill-cgroup", "cni-nat", "nft-table", "route"] + (["sysctl"] if role == "server" else []) + ["mounts", "workdir", "verify"]
     return stops + tail
+
+
+def _sweep_cni_nat(network: str) -> str:
+    """Remove this run's ptp-ipMasq / portmap nat rules (pods killed with the
+    cgroup never ran CNI DEL) and their now-unreferenced CNI-* chains."""
+    rc, out, err = sh(["iptables", "-t", "nat", "-S"])
+    expect(rc == 0, f"iptables -t nat -S failed: {err.strip()[:200]}")
+    dels, chains = cni_nat_cleanup(out, network)
+    for argv in dels:
+        rc, o2, e2 = sh(argv)
+        expect(rc == 0, f"{' '.join(argv[:6])} failed: {(o2 + e2).strip()[:200]}")
+    gone = 0
+    for ch in chains:
+        rc, out, _ = sh(["iptables", "-t", "nat", "-S"])
+        if rc == 0 and re.search(rf"-[jg] {re.escape(ch)}(\s|$)", out):
+            continue  # still referenced by something that is not ours
+        if sh(["iptables", "-t", "nat", "-F", ch])[0] == 0 and sh(["iptables", "-t", "nat", "-X", ch])[0] == 0:
+            gone += 1
+    return f"deleted {len(dels)} rules, {gone} chains" if dels else "clean"
 
 
 def _stop_unit(unit: str) -> str:
@@ -1376,6 +1488,11 @@ def node_teardown(plan: Plan, role: str) -> dict:
                 results[step] = _stop_unit(plan.unit(role, step.split(":", 1)[1]))
             elif step == "kill-cgroup":
                 results[step] = _kill_cgroup(plan.cgroup(role), plan.run_id)
+            elif step == "cni-nat":
+                if plan.cni_profile != "conformance":
+                    results[step] = "n/a (isolated profile)"
+                else:
+                    results[step] = _sweep_cni_nat(plan.cni_network())
             elif step == "nft-table":
                 rc, out, _ = sh(["nft", "list", "tables"])
                 if rc == 0 and proxy_table_listed(out):
@@ -1425,6 +1542,10 @@ def node_teardown(plan: Plan, role: str) -> dict:
                 cidr = plan.pod_cidr(plan.peer(role))
                 if our_route_present(sh_json(["ip", "-j", "route", "show", cidr]), cidr):
                     left.append(f"route {cidr} remains")
+                if plan.cni_profile == "conformance":
+                    rc, out, _ = sh(["iptables", "-t", "nat", "-S"])
+                    if rc == 0 and cni_nat_cleanup(out, plan.cni_network())[0]:
+                        left.append(f"iptables nat rules of CNI network {plan.cni_network()} remain")
                 raw = read_mountinfo() or b""
                 rb = os.fsencode(paths["workdir"])
                 if mounts_strictly_under(rb, raw):
@@ -2149,7 +2270,13 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--k3s-node-port-range", default=K3S_DEFAULT_NODE_PORT_RANGE)
         sp.add_argument("--no-agent-proxy", action="store_true", help="run `rustkube agent --disable-proxy` (no nftables on node B)")
         sp.add_argument("--image", default=DEFAULT_IMAGE, help=f"busybox image for test pods (default {DEFAULT_IMAGE})")
-        sp.add_argument("--resolv-conf", help="server --resolv-conf")
+        sp.add_argument("--resolv-conf", help="host resolv.conf for both kubelets (server and agent --resolv-conf)")
+        sp.add_argument(
+            "--cni-profile",
+            choices=CNI_PROFILES,
+            default="isolated",
+            help="isolated (default; K3s-safe: no ipMasq/portmap) or conformance (ptp ipMasq for off-cluster egress + portmap; refused next to K3s)",
+        )
         sp.add_argument("--e2e-test", help="upstream e2e.test on node A (for --conformance-focus)")
         sp.add_argument("--run-cmd", help="shell command run as root on node A with KUBECONFIG + RK2N_* env, after the checks")
         sp.add_argument("--conformance-focus", help="ginkgo focus regex, or 'multinode' for the 2 multi-node conformance specs")
@@ -2196,6 +2323,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         image=a.image,
         e2e_test=a.e2e_test,
         resolv_conf=a.resolv_conf,
+        cni_profile=getattr(a, "cni_profile", "isolated"),
     )
 
 
@@ -2240,7 +2368,7 @@ def render_plan(p: Plan, focus: str | None, run_cmd: str | None) -> dict:
         "server_argv": server_argv(q),
         "rt_argv": rt_argv(q),
         "agent_argv": agent_argv(q),
-        "cni": {r: cni_conflist(q.pod_cidr(r), q.paths(r)["cni_ipam_dir"]) for r in ROLES},
+        "cni": {r: q.conflist(r) for r in ROLES},
         "routes": {r: route_add_argv(q.pod_cidr(q.peer(r)), str(q.ip(q.peer(r))), q.iface) for r in ROLES},
         "run_cmd": run_cmd_argv(q, run_cmd) if run_cmd else None,
         "conformance": conformance_argv(q, focus) if focus else None,

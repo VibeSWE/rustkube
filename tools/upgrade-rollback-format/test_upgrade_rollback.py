@@ -290,15 +290,50 @@ def _refuse_non_regular_target(name: str, dir_fd: int, display: pathlib.Path) ->
         raise GateError(f"refusing to overwrite non-regular report target: {display}")
 
 
-def gate_eligibility(args: argparse.Namespace, *, crd_served: bool) -> tuple[bool, list[str]]:
+MIXED_QUORUM_SCOPE = "mixed-version-quorum"
+
+
+def mixed_quorum_credit(path: pathlib.Path, binaries: dict[str, Any]) -> str | None:
+    """None when the `test_mixed_quorum.py` report at `path` proves the mixed-version
+    quorum for THIS run's N / N+1 pair (same sha256s), else why it does not."""
+    try:
+        rep = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return f"unreadable: {e}"
+    if not isinstance(rep, dict):
+        return "not a JSON object"
+    if rep.get("gate") != GATE or rep.get("scope") != MIXED_QUORUM_SCOPE:
+        return f"not a {GATE} {MIXED_QUORUM_SCOPE} report"
+    if rep.get("result") != "PASS" or rep.get("counts_for_gate") is not True:
+        return f"result {rep.get('result')}, counts_for_gate {rep.get('counts_for_gate')}"
+    theirs = rep.get("binaries") if isinstance(rep.get("binaries"), dict) else {}
+    for k in ("n", "n1"):
+        want = (binaries.get(k) or {}).get("sha256")
+        got = (theirs.get(k) or {}).get("sha256") if isinstance(theirs.get(k), dict) else None
+        if not want or got != want:
+            return f"binary {k} sha256 {got} does not match this run's {want}"
+    return None
+
+
+def gate_eligibility(args: argparse.Namespace, *, crd_served: bool,
+                     binaries: dict[str, Any] | None = None) -> tuple[bool, list[str]]:
     """Determine whether this run qualifies for full Phase-3 gate credit.
 
-    `test-upgrade-rollback-format` requires a 3-voter HA mixed-version quorum rolling
-    upgrade/downgrade; this single-node harness always reports `counts_for_gate: false`,
-    and any scoped/partial opt-out (`--allow-no-crd-api`, `--skip-negative`,
+    `test-upgrade-rollback-format` also requires a 3-voter HA mixed-version quorum rolling
+    upgrade/downgrade (`test_mixed_quorum.py`): without a passing `--mixed-quorum-report`
+    for the same N / N+1 binaries this single-node harness reports `counts_for_gate:
+    false`, and any scoped/partial opt-out (`--allow-no-crd-api`, `--skip-negative`,
     `--allow-volatile-wal`) is also recorded explicitly.
     """
-    reasons: list[str] = ["single-node-only: three-node-ha mixed-version quorum not exercised"]
+    reasons: list[str] = []
+    mixed = getattr(args, "mixed_quorum_report", None)
+    if mixed is None:
+        reasons.append("single-node-only: three-node-ha mixed-version quorum not exercised "
+                       "(pass --mixed-quorum-report)")
+    else:
+        why = mixed_quorum_credit(mixed, binaries or {})
+        if why is not None:
+            reasons.append(f"mixed-quorum-report rejected: {why}")
     if not crd_served:
         reasons.append("crd-api-not-served: apiextensions.k8s.io/v1 skipped via --allow-no-crd-api")
     elif args.allow_no_crd_api:
@@ -408,6 +443,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="binary that must fail closed on the faulted copies (default n; use n1 when N "
                         "predates the format guards)")
     p.add_argument("--skip-negative", action="store_true", help="skip the fail-closed boots (debugging only)")
+    p.add_argument("--mixed-quorum-report", type=pathlib.Path, default=None,
+                   help="passing test_mixed_quorum.py report for the same N / N+1 binaries "
+                        "(required for counts_for_gate)")
     p.add_argument("--report-out", type=pathlib.Path, default=None,
                    help="optional path to write JSON report atomically (0600, refuses symlinks)")
     p.add_argument("--keep", action="store_true", help="keep the work dir after success")
@@ -1283,7 +1321,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             verify_state(c4, "boot4:N-final", state_3)
             b4.stop_clean()
             inspect("boot4:N-final", data_dir)
-            counts_for_gate, disqualifications = gate_eligibility(args, crd_served=crd)
+            counts_for_gate, disqualifications = gate_eligibility(
+                args, crd_served=crd, binaries=report["binaries"])
             report["counts_for_gate"] = counts_for_gate
             report["gate_disqualifications"] = disqualifications
             single_node_complete = (not args.skip_negative) and crd

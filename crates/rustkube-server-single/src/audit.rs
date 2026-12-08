@@ -138,14 +138,24 @@ pub struct AuditRecord {
     pub timestamp_unix_ms: u64,
     /// Authenticated caller username (empty on `401` / pre-authn failure).
     pub username: String,
+    /// Authenticated caller UID (`audit.Event.User.UID`, upstream
+    /// `staging/src/k8s.io/apiserver/pkg/audit/request.go:68`).
+    pub uid: String,
     /// Authenticated caller groups.
     pub groups: Vec<String>,
+    /// Authenticated caller extras (`audit.Event.User.Extra`, upstream
+    /// `audit/request.go:63-66`), including ServiceAccount bound-object
+    /// attribution (`authentication.kubernetes.io/pod-name`, `pod-uid`,
+    /// `node-name`, `node-uid`, `credential-id`).
+    pub extra: BTreeMap<String, Vec<String>>,
     /// Kubernetes verb (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete`, …).
     pub verb: String,
     /// `true` for Kubernetes resource requests, `false` for non-resource paths.
     pub resource_request: bool,
     /// API group (`""` for core v1).
     pub api_group: String,
+    /// API version (`"v1"`, `"v1beta1"`, `""` for non-resource).
+    pub api_version: String,
     /// Plural resource name (`pods`, `nodes`, `leases`, …).
     pub resource: String,
     /// Optional subresource (`status`, `binding`, …).
@@ -156,6 +166,10 @@ pub struct AuditRecord {
     pub name: String,
     /// Request URL path.
     pub path: String,
+    /// Raw `fieldSelector` forwarded to the authorizer (`""` when absent).
+    pub field_selector: String,
+    /// Raw `labelSelector` forwarded to the authorizer (`""` when absent).
+    pub label_selector: String,
     /// Authorization decision (distinct from `status_code`).
     pub decision: AuditDecision,
     /// Final HTTP response status code (`200`, `201`, `400`, `401`, `403`, `405`, `413`, `422`, `503`, …).
@@ -171,19 +185,48 @@ pub struct AuditRecord {
     /// `pod-security.kubernetes.io/enforce-policy`,
     /// `pod-security.kubernetes.io/audit-violations`).
     pub annotations: BTreeMap<String, String>,
+    /// Effective impersonated identity (`audit.Event.ImpersonatedUser`,
+    /// upstream `staging/src/k8s.io/apiserver/pkg/audit/context.go:135-148`),
+    /// `None` when the request was not impersonated. `username` / `groups`
+    /// always hold the authenticated caller (`audit.Event.User`).
+    pub impersonated_user: Option<Identity>,
+    /// KEP-5284 constrained impersonation verb (`"impersonate:user-info"`,
+    /// `"impersonate:serviceaccount"`, `"impersonate:arbitrary-node"`,
+    /// `"impersonate:associated-node"`, or `""` for non-impersonated / legacy).
+    pub impersonation_constraint: String,
 }
 
 impl AuditRecord {
     /// Encodes this record as one compact JSON line (no trailing newline).
     #[must_use]
     pub fn to_json_line(&self) -> String {
+        let mut user_obj = serde_json::Map::new();
+        user_obj.insert(
+            "username".to_owned(),
+            serde_json::Value::String(self.username.clone()),
+        );
+        if !self.uid.is_empty() {
+            user_obj.insert(
+                "uid".to_owned(),
+                serde_json::Value::String(self.uid.clone()),
+            );
+        }
+        user_obj.insert("groups".to_owned(), serde_json::json!(self.groups));
+        if !self.extra.is_empty() {
+            user_obj.insert("extra".to_owned(), serde_json::json!(self.extra));
+        }
+        let mut response_status = serde_json::Map::new();
+        response_status.insert("code".to_owned(), serde_json::json!(self.status_code));
+        if !self.reason.is_empty() {
+            response_status.insert(
+                "message".to_owned(),
+                serde_json::Value::String(self.reason.clone()),
+            );
+        }
         let mut v = serde_json::json!({
             "seq": self.seq,
             "timestampUnixMs": self.timestamp_unix_ms,
-            "user": {
-                "username": self.username,
-                "groups": self.groups,
-            },
+            "user": serde_json::Value::Object(user_obj),
             "verb": self.verb,
             "resourceRequest": self.resource_request,
             "apiGroup": self.api_group,
@@ -194,12 +237,58 @@ impl AuditRecord {
             "path": self.path,
             "decision": self.decision.as_str(),
             "statusCode": self.status_code,
+            "responseStatus": serde_json::Value::Object(response_status),
             "durationUs": self.duration_us,
             "reason": self.reason,
             "annotations": self.annotations,
         });
-        if let (Some(review), Some(obj)) = (self.access_review.as_ref(), v.as_object_mut()) {
-            obj.insert("accessReview".to_owned(), review.to_json());
+        if let Some(obj) = v.as_object_mut() {
+            if !self.api_version.is_empty() {
+                obj.insert(
+                    "apiVersion".to_owned(),
+                    serde_json::Value::String(self.api_version.clone()),
+                );
+            }
+            if !self.field_selector.is_empty() {
+                obj.insert(
+                    "fieldSelector".to_owned(),
+                    serde_json::Value::String(self.field_selector.clone()),
+                );
+            }
+            if !self.label_selector.is_empty() {
+                obj.insert(
+                    "labelSelector".to_owned(),
+                    serde_json::Value::String(self.label_selector.clone()),
+                );
+            }
+            if let Some(review) = self.access_review.as_ref() {
+                obj.insert("accessReview".to_owned(), review.to_json());
+            }
+            if let Some(imp) = &self.impersonated_user {
+                let mut iu = serde_json::Map::new();
+                iu.insert(
+                    "username".to_owned(),
+                    serde_json::Value::String(imp.username.clone()),
+                );
+                if !imp.uid.is_empty() {
+                    iu.insert("uid".to_owned(), serde_json::Value::String(imp.uid.clone()));
+                }
+                if !imp.groups.is_empty() {
+                    iu.insert("groups".to_owned(), serde_json::json!(imp.groups));
+                }
+                if !imp.extra.is_empty() {
+                    iu.insert("extra".to_owned(), serde_json::json!(imp.extra));
+                }
+                obj.insert("impersonatedUser".to_owned(), serde_json::Value::Object(iu));
+            }
+            if !self.impersonation_constraint.is_empty() {
+                obj.insert(
+                    "authenticationMetadata".to_owned(),
+                    serde_json::json!({
+                        "impersonationConstraint": self.impersonation_constraint,
+                    }),
+                );
+            }
         }
         v.to_string()
     }
@@ -208,16 +297,22 @@ impl AuditRecord {
 /// Completed request metadata handed to [`AuditSink::record_completion`].
 #[derive(Clone, Debug)]
 pub struct AuditCompletion {
-    /// Caller username.
+    /// Authenticated caller username (`audit.Event.User.Username`).
     pub username: String,
-    /// Caller groups.
+    /// Authenticated caller UID (`audit.Event.User.UID`).
+    pub uid: String,
+    /// Authenticated caller groups (`audit.Event.User.Groups`).
     pub groups: Vec<String>,
+    /// Authenticated caller extras (`audit.Event.User.Extra`).
+    pub extra: BTreeMap<String, Vec<String>>,
     /// Kubernetes or HTTP verb.
     pub verb: String,
     /// `true` for resource requests.
     pub resource_request: bool,
     /// API group.
     pub api_group: String,
+    /// API version.
+    pub api_version: String,
     /// Plural resource.
     pub resource: String,
     /// Optional subresource.
@@ -228,6 +323,10 @@ pub struct AuditCompletion {
     pub name: String,
     /// Request path.
     pub path: String,
+    /// Raw `fieldSelector` forwarded to the authorizer.
+    pub field_selector: String,
+    /// Raw `labelSelector` forwarded to the authorizer.
+    pub label_selector: String,
     /// Authorization decision.
     pub decision: AuditDecision,
     /// Real final HTTP status code.
@@ -240,32 +339,46 @@ pub struct AuditCompletion {
     pub access_review: Option<AuditAccessReview>,
     /// Admission audit annotations captured for this request.
     pub annotations: BTreeMap<String, String>,
+    /// Effective impersonated identity (`audit.Event.ImpersonatedUser`), if any.
+    pub impersonated_user: Option<Identity>,
+    /// KEP-5284 `AuthenticationMetadata.ImpersonationConstraint` (`""` if none).
+    pub impersonation_constraint: String,
 }
 
 /// Captured authorization step within a tracked HTTPS or Loopback request.
 #[derive(Clone, Debug)]
 pub(crate) struct CapturedAuthz {
     pub(crate) username: String,
+    pub(crate) uid: String,
     pub(crate) groups: Vec<String>,
+    pub(crate) extra: BTreeMap<String, Vec<String>>,
     pub(crate) verb: String,
     pub(crate) resource_request: bool,
     pub(crate) api_group: String,
+    pub(crate) api_version: String,
     pub(crate) resource: String,
     pub(crate) subresource: String,
     pub(crate) namespace: String,
     pub(crate) name: String,
     pub(crate) path: String,
+    pub(crate) field_selector: String,
+    pub(crate) label_selector: String,
     pub(crate) decision: AuditDecision,
     pub(crate) reason: String,
     pub(crate) access_review: Option<AuditAccessReview>,
 }
 
-/// Captured authorization and admission audit metadata within a tracked HTTPS
-/// or Loopback request.
+/// Combined authorization, admission annotations, and impersonation
+/// attribution captured over one tracked HTTPS or Loopback request.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CapturedAudit {
+pub(crate) struct AuditCapture {
     pub(crate) authz: Option<CapturedAuthz>,
     pub(crate) annotations: BTreeMap<String, String>,
+    pub(crate) impersonation: Option<rk_apiserver::ImpersonationAudit>,
+}
+
+pub(crate) fn is_impersonation_verb(verb: &str) -> bool {
+    verb == "impersonate" || verb.starts_with("impersonate:") || verb.starts_with("impersonate-on:")
 }
 
 tokio::task_local! {
@@ -273,20 +386,30 @@ tokio::task_local! {
 }
 
 /// Runs `fut` inside a per-request audit capture scope so [`AuditingAuthorizer`]
-/// attaches its authorization decision and admission plugins attach their audit
-/// annotations to the caller's single completion record instead of emitting a
-/// duplicate pre-outcome event.
-pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, CapturedAudit) {
+/// attaches its authorization decision, admission plugins attach their audit
+/// annotations, and [`rk_apiserver::ApiPipeline::impersonate_for_request`]
+/// attaches impersonation attribution (`user`, `impersonatedUser`,
+/// `impersonationConstraint`) to the caller's single completion record.
+pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, AuditCapture) {
     let slot = Arc::new(Mutex::new(None));
-    let (out, raw_annotations) = REQUEST_AUTHZ_CAPTURE
+    let ((out, impersonation), raw_annotations) = REQUEST_AUTHZ_CAPTURE
         .scope(
             Arc::clone(&slot),
-            Box::pin(rk_apiserver::scope_audit_annotations(fut)),
+            Box::pin(rk_apiserver::scope_audit_annotations(
+                rk_apiserver::scope_impersonation_audit(fut),
+            )),
         )
         .await;
     let authz = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
     let annotations: BTreeMap<String, String> = raw_annotations.into_iter().collect();
-    (out, CapturedAudit { authz, annotations })
+    (
+        out,
+        AuditCapture {
+            authz,
+            annotations,
+            impersonation,
+        },
+    )
 }
 
 fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> bool {
@@ -301,40 +424,59 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                 None => {
                     *guard = Some(CapturedAuthz {
                         username: attrs.identity.username.clone(),
+                        uid: attrs.identity.uid.clone(),
                         groups: attrs.identity.groups.clone(),
+                        extra: attrs.identity.extra.clone(),
                         verb: attrs.verb.to_owned(),
                         resource_request: attrs.resource_request,
                         api_group: attrs.api_group.to_owned(),
+                        api_version: attrs.api_version.to_owned(),
                         resource: attrs.resource.to_owned(),
                         subresource: attrs.subresource.to_owned(),
                         namespace: attrs.namespace.to_owned(),
                         name: attrs.name.to_owned(),
                         path: attrs.path.to_owned(),
+                        field_selector: attrs.field_selector.to_owned(),
+                        label_selector: attrs.label_selector.to_owned(),
                         decision: dec,
                         reason,
                         access_review: None,
                     });
                 }
-                Some(existing)
-                    if existing.verb == "impersonate"
-                        && existing.decision == AuditDecision::Allow =>
-                {
-                    // Impersonation succeeded: record the actual impersonated request.
-                    *existing = CapturedAuthz {
-                        username: attrs.identity.username.clone(),
-                        groups: attrs.identity.groups.clone(),
-                        verb: attrs.verb.to_owned(),
-                        resource_request: attrs.resource_request,
-                        api_group: attrs.api_group.to_owned(),
-                        resource: attrs.resource.to_owned(),
-                        subresource: attrs.subresource.to_owned(),
-                        namespace: attrs.namespace.to_owned(),
-                        name: attrs.name.to_owned(),
-                        path: attrs.path.to_owned(),
-                        decision: dec,
-                        reason,
-                        access_review: None,
+                Some(existing) if is_impersonation_verb(&existing.verb) => {
+                    let next_is_imp = is_impersonation_verb(attrs.verb);
+                    let replace = if next_is_imp {
+                        // Advance through impersonation checks while allowed,
+                        // or when a fallback mode (e.g. legacy after constrained
+                        // denial) succeeds. Keep the first failing mode's denial
+                        // when all modes fail.
+                        existing.decision == AuditDecision::Allow || dec == AuditDecision::Allow
+                    } else {
+                        // Impersonation succeeded: record the actual impersonated request.
+                        existing.decision == AuditDecision::Allow
                     };
+                    if replace {
+                        *existing = CapturedAuthz {
+                            username: attrs.identity.username.clone(),
+                            uid: attrs.identity.uid.clone(),
+                            groups: attrs.identity.groups.clone(),
+                            extra: attrs.identity.extra.clone(),
+                            verb: attrs.verb.to_owned(),
+                            resource_request: attrs.resource_request,
+                            api_group: attrs.api_group.to_owned(),
+                            api_version: attrs.api_version.to_owned(),
+                            resource: attrs.resource.to_owned(),
+                            subresource: attrs.subresource.to_owned(),
+                            namespace: attrs.namespace.to_owned(),
+                            name: attrs.name.to_owned(),
+                            path: attrs.path.to_owned(),
+                            field_selector: attrs.field_selector.to_owned(),
+                            label_selector: attrs.label_selector.to_owned(),
+                            decision: dec,
+                            reason,
+                            access_review: None,
+                        };
+                    }
                 }
                 Some(existing) => {
                     // Optional RBAC escalation shortcut probes (`escalate` / `bind`) run
@@ -528,21 +670,28 @@ impl AuditSink {
             seq,
             timestamp_unix_ms,
             username: item.username,
+            uid: item.uid,
             groups: item.groups,
+            extra: item.extra,
             verb: item.verb,
             resource_request: item.resource_request,
             api_group: item.api_group,
+            api_version: item.api_version,
             resource: item.resource,
             subresource: item.subresource,
             namespace: item.namespace,
             name: item.name,
             path: item.path,
+            field_selector: item.field_selector,
+            label_selector: item.label_selector,
             decision: item.decision,
             status_code: item.status_code,
             duration_us,
             reason: item.reason,
             access_review: item.access_review,
             annotations: item.annotations,
+            impersonated_user: item.impersonated_user,
+            impersonation_constraint: item.impersonation_constraint,
         };
 
         let mut write_err_msg: Option<String> = None;
@@ -583,21 +732,28 @@ impl AuditSink {
         };
         self.record_completion(AuditCompletion {
             username: attrs.identity.username.clone(),
+            uid: attrs.identity.uid.clone(),
             groups: attrs.identity.groups.clone(),
+            extra: attrs.identity.extra.clone(),
             verb: attrs.verb.to_owned(),
             resource_request: attrs.resource_request,
             api_group: attrs.api_group.to_owned(),
+            api_version: attrs.api_version.to_owned(),
             resource: attrs.resource.to_owned(),
             subresource: attrs.subresource.to_owned(),
             namespace: attrs.namespace.to_owned(),
             name: attrs.name.to_owned(),
             path: attrs.path.to_owned(),
+            field_selector: attrs.field_selector.to_owned(),
+            label_selector: attrs.label_selector.to_owned(),
             decision: dec,
             status_code,
             duration: Duration::ZERO,
             reason,
             access_review: None,
             annotations: BTreeMap::new(),
+            impersonated_user: None,
+            impersonation_constraint: String::new(),
         });
     }
 
@@ -656,6 +812,20 @@ fn map_verb(verb: &str) -> ApiVerb {
 impl<A: Authorizer> Authorizer for AuditingAuthorizer<A> {
     fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision {
         let decision = self.inner.authorize(attrs);
+        if !capture_authz_if_scoped(attrs, &decision) {
+            self.sink.record_authz(attrs, &decision);
+        }
+        decision
+    }
+
+    fn authorize_raw_subresource(
+        &self,
+        attrs: &AuthzAttributes<'_>,
+        subresource_bytes: &[u8],
+    ) -> Decision {
+        let decision = self
+            .inner
+            .authorize_raw_subresource(attrs, subresource_bytes);
         if !capture_authz_if_scoped(attrs, &decision) {
             self.sink.record_authz(attrs, &decision);
         }
@@ -755,56 +925,136 @@ impl<S: KvStore> AuditingLoopback<S> {
             ),
         };
 
-        let completion = match captured.authz {
+        let completion = Self::build_completion(
+            ctx,
+            verb,
+            api_group,
+            resource,
+            subresource,
+            namespace,
+            name,
+            status_code,
+            err_reason,
+            duration,
+            captured,
+        );
+        self.sink.record_completion(completion);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_completion(
+        ctx: &RequestContext,
+        verb: &str,
+        api_group: &str,
+        resource: &str,
+        subresource: &str,
+        namespace: &str,
+        name: &str,
+        status_code: u16,
+        err_reason: String,
+        duration: Duration,
+        captured: AuditCapture,
+    ) -> AuditCompletion {
+        let (imp_caller, impersonated_user, impersonation_constraint) = match captured.impersonation
+        {
+            Some(imp) => (
+                Some((
+                    imp.caller.username,
+                    imp.caller.uid,
+                    imp.caller.groups,
+                    imp.caller.extra,
+                )),
+                Some(imp.impersonated),
+                imp.constraint.to_owned(),
+            ),
+            None => (None, None, String::new()),
+        };
+        let annotations = captured.annotations;
+        match captured.authz {
             Some(c) => {
+                // On Loopback, `ctx.identity` is always the authentic caller
+                // (preserving full UID and extras even if a constrained-mode
+                // check used a wrapped identity such as associated-node keys).
+                let (username, uid, groups, extra) = imp_caller.unwrap_or_else(|| {
+                    if c.username == ctx.identity.username {
+                        (
+                            ctx.identity.username.clone(),
+                            ctx.identity.uid.clone(),
+                            ctx.identity.groups.clone(),
+                            ctx.identity.extra.clone(),
+                        )
+                    } else {
+                        (c.username, c.uid, c.groups, c.extra)
+                    }
+                });
                 let reason = if !c.reason.is_empty() {
                     c.reason
                 } else {
                     err_reason
                 };
                 AuditCompletion {
-                    username: c.username,
-                    groups: c.groups,
+                    username,
+                    uid,
+                    groups,
+                    extra,
                     verb: c.verb,
                     resource_request: c.resource_request,
                     api_group: c.api_group,
+                    api_version: c.api_version,
                     resource: c.resource,
                     subresource: c.subresource,
                     namespace: c.namespace,
                     name: c.name,
                     path: c.path,
+                    field_selector: c.field_selector,
+                    label_selector: c.label_selector,
                     decision: c.decision,
                     status_code,
                     duration,
                     reason,
                     access_review: c.access_review,
-                    annotations: captured.annotations,
+                    annotations,
+                    impersonated_user,
+                    impersonation_constraint,
                 }
             }
             None => {
-                let id = ctx.impersonate.as_ref().unwrap_or(&ctx.identity);
+                let (username, uid, groups, extra) = imp_caller.unwrap_or_else(|| {
+                    (
+                        ctx.identity.username.clone(),
+                        ctx.identity.uid.clone(),
+                        ctx.identity.groups.clone(),
+                        ctx.identity.extra.clone(),
+                    )
+                });
                 AuditCompletion {
-                    username: id.username.clone(),
-                    groups: id.groups.clone(),
+                    username,
+                    uid,
+                    groups,
+                    extra,
                     verb: verb.to_owned(),
                     resource_request: true,
                     api_group: api_group.to_owned(),
+                    api_version: String::new(),
                     resource: resource.to_owned(),
                     subresource: subresource.to_owned(),
                     namespace: namespace.to_owned(),
                     name: name.to_owned(),
                     path: String::new(),
+                    field_selector: String::new(),
+                    label_selector: String::new(),
                     decision: AuditDecision::NotEvaluated,
                     status_code,
                     duration,
                     reason: err_reason,
                     access_review: None,
-                    annotations: captured.annotations,
+                    annotations,
+                    impersonated_user,
+                    impersonation_constraint,
                 }
             }
-        };
-        self.sink.record_completion(completion);
-        res
+        }
     }
 
     fn wire_format(&self) -> WireFormat {
@@ -864,9 +1114,12 @@ impl<S: KvStore> AuditingLoopback<S> {
             None => &ctx.identity,
             Some(target_id) => {
                 let req = ImpersonationRequest::from_identity(target_id);
-                match pipeline.impersonate_fresh(&ctx.identity, &req).await {
-                    Ok(i) => {
-                        impersonated = i;
+                match pipeline
+                    .impersonate_for_request(&ctx.identity, &req, method, target)
+                    .await
+                {
+                    Ok(o) => {
+                        impersonated = o.identity;
                         &impersonated
                     }
                     Err(e) => return RestReply::Response(error_response(accept, &e)),
@@ -901,56 +1154,21 @@ impl<S: KvStore> AuditingLoopback<S> {
         status_code: u16,
         err_reason: String,
         duration: Duration,
-        captured: CapturedAudit,
+        captured: AuditCapture,
     ) {
-        let completion = match captured.authz {
-            Some(c) => {
-                let reason = if !c.reason.is_empty() {
-                    c.reason
-                } else {
-                    err_reason
-                };
-                AuditCompletion {
-                    username: c.username,
-                    groups: c.groups,
-                    verb: c.verb,
-                    resource_request: c.resource_request,
-                    api_group: c.api_group,
-                    resource: c.resource,
-                    subresource: c.subresource,
-                    namespace: c.namespace,
-                    name: c.name,
-                    path: c.path,
-                    decision: c.decision,
-                    status_code,
-                    duration,
-                    reason,
-                    access_review: c.access_review,
-                    annotations: captured.annotations,
-                }
-            }
-            None => {
-                let id = ctx.impersonate.as_ref().unwrap_or(&ctx.identity);
-                AuditCompletion {
-                    username: id.username.clone(),
-                    groups: id.groups.clone(),
-                    verb: verb.to_owned(),
-                    resource_request: true,
-                    api_group: api_group.to_owned(),
-                    resource: resource.to_owned(),
-                    subresource: subresource.to_owned(),
-                    namespace: namespace.to_owned(),
-                    name: name.to_owned(),
-                    path: String::new(),
-                    decision: AuditDecision::NotEvaluated,
-                    status_code,
-                    duration,
-                    reason: err_reason,
-                    access_review: None,
-                    annotations: captured.annotations,
-                }
-            }
-        };
+        let completion = Self::build_completion(
+            ctx,
+            verb,
+            api_group,
+            resource,
+            subresource,
+            namespace,
+            name,
+            status_code,
+            err_reason,
+            duration,
+            captured,
+        );
         self.sink.record_completion(completion);
     }
 }
@@ -1109,7 +1327,7 @@ where
                     code,
                     e.to_string(),
                     started.elapsed(),
-                    CapturedAudit::default(),
+                    AuditCapture::default(),
                 );
                 return Err(e);
             }
@@ -1209,7 +1427,7 @@ where
                     code,
                     e.to_string(),
                     started.elapsed(),
-                    CapturedAudit::default(),
+                    AuditCapture::default(),
                 );
                 return Err(e);
             }
@@ -1462,32 +1680,42 @@ mod tests {
             verb,
             resource_request: true,
             api_group,
+            api_version: "",
             resource,
             subresource: "",
             namespace,
             name: "",
             path: "",
+            field_selector: "",
+            label_selector: "",
         }
     }
 
     fn completion(c: CapturedAuthz, status_code: u16) -> AuditCompletion {
         AuditCompletion {
             username: c.username,
+            uid: c.uid,
             groups: c.groups,
+            extra: c.extra,
             verb: c.verb,
             resource_request: c.resource_request,
             api_group: c.api_group,
+            api_version: c.api_version,
             resource: c.resource,
             subresource: c.subresource,
             namespace: c.namespace,
             name: c.name,
             path: c.path,
+            field_selector: c.field_selector,
+            label_selector: c.label_selector,
             decision: c.decision,
             status_code,
             duration: Duration::ZERO,
             reason: c.reason,
             access_review: c.access_review,
             annotations: BTreeMap::new(),
+            impersonated_user: None,
+            impersonation_constraint: String::new(),
         }
     }
 
@@ -1503,21 +1731,28 @@ mod tests {
     fn probe_completion(status_code: u16) -> AuditCompletion {
         AuditCompletion {
             username: "alice".to_owned(),
+            uid: String::new(),
             groups: vec!["system:authenticated".to_owned()],
+            extra: BTreeMap::new(),
             verb: "get".to_owned(),
             resource_request: true,
             api_group: String::new(),
+            api_version: "v1".to_owned(),
             resource: "configmaps".to_owned(),
             subresource: String::new(),
             namespace: "default".to_owned(),
             name: "probe".to_owned(),
             path: "/api/v1/namespaces/default/configmaps/probe".to_owned(),
+            field_selector: String::new(),
+            label_selector: String::new(),
             decision: AuditDecision::Allow,
             status_code,
             duration: Duration::from_micros(250),
             reason: String::new(),
             access_review: None,
             annotations: BTreeMap::new(),
+            impersonated_user: None,
+            impersonation_constraint: String::new(),
         }
     }
 

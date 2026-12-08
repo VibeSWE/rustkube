@@ -48,6 +48,22 @@ pub(crate) const WATCH_FRESH_WAIT: Duration = Duration::from_secs(3);
 /// global revision to a future WatchList `resourceVersion`.
 const WATCH_FRESH_POLL: Duration = Duration::from_millis(50);
 
+/// Whether a watch must obtain a linearizable [`KvStore::read_index`]
+/// revision before it opens its initial snapshot or live cursor.
+///
+/// Upstream semantics distinguish an unset `resourceVersion` (omitted or `""`:
+/// "start at most recent", served by a quorum read — `cacher.go:1313` and the
+/// etcd3 watch delegation for unset RV) from `"0"` ("any", which may be served
+/// from a possibly stale local cache). Every unset-RV watch — with
+/// `sendInitialEvents` unset, `true`, or `false` — therefore needs the
+/// barrier: an HA replica restarted after `kill -9` replays only up to its
+/// lagging durable commit hint and would otherwise stream `ADDED` events and
+/// bookmarks at a revision below what the cluster (and this replica) already
+/// served. `"0"` and explicit revisions never call `read_index()`.
+pub(crate) fn watch_needs_read_index(p: &WatchParams) -> bool {
+    p.resource_version.is_empty()
+}
+
 /// Watch request parameters.
 #[derive(Clone, Debug, Default)]
 pub struct WatchParams {
@@ -1078,6 +1094,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         wait: WaitFresh<W>,
         sel: Selectors,
         p: &WatchParams,
+        hide_initial_end: bool,
         service_ip_families: crate::alloc::ClusterIpFamilies,
     ) -> Self {
         Self {
@@ -1086,7 +1103,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             wait_fresh: Some(Box::new(wait)),
             sel,
             allow_bookmarks: p.allow_bookmarks,
-            hide_initial_end: !p.allow_bookmarks,
+            hide_initial_end,
             initial_done: false,
             pending_error: None,
             last_rev: Revision(0),
@@ -1427,18 +1444,22 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
 impl<S: KvStore> ApiPipeline<S> {
     /// WATCH (or KEP-3157 WatchList with `sendInitialEvents=true`).
     ///
-    /// When `sendInitialEvents` is specified and `resourceVersion` is omitted
-    /// (empty string; explicit `"0"` still uses the local snapshot), obtains a
-    /// linearizable [`KvStore::read_index`] revision first (upstream
-    /// `cacher.go:1313`) so a lagging replica waits via [`WaitFresh`] rather
-    /// than opening a stale local snapshot.
+    /// Whenever `resourceVersion` is unset (omitted or `""`; explicit `"0"`
+    /// still uses the local snapshot), obtains a linearizable
+    /// [`KvStore::read_index`] revision first (see `watch_needs_read_index`)
+    /// so a lagging or freshly restarted replica waits via [`WaitFresh`]
+    /// rather than opening a stale local snapshot. A `read_index()` failure is
+    /// returned as an error (`503` / `504`), never downgraded to a stale read.
     pub async fn watch<K: ApiKind>(
         &self,
         ns: &str,
         p: &WatchParams,
     ) -> ApiResult<KindWatch<K, S::Watch>> {
         crate::pipeline::check_cluster_scope::<K>(ns)?;
-        let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
+        if ApiError::has_dot_segment(ns) {
+            ApiError::validate_storage_key(&K::DEF.collection_prefix(ns))?;
+        }
+        let linear_rev = if watch_needs_read_index(p) {
             Some(
                 self.store
                     .read_index()
@@ -1452,8 +1473,7 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// WATCH with an optional linearizable `read_index()` revision obtained
-    /// when `sendInitialEvents` is set and `resourceVersion` is omitted
-    /// (upstream `cacher.go:1313`).
+    /// when `resourceVersion` is unset (see [`watch_needs_read_index`]).
     pub(crate) fn watch_with_min_rev<K: ApiKind>(
         &self,
         ns: &str,
@@ -1475,17 +1495,27 @@ impl<S: KvStore> ApiPipeline<S> {
                     legacy_prefix,
                 });
                 let wait = WaitFresh::new(r, opener, WATCH_FRESH_WAIT);
-                return Ok(KindWatch::waiting_fresh(wait, sel, p, service_ip_families));
+                let hide_end = !p.allow_bookmarks;
+                let watch = KindWatch::waiting_fresh(wait, sel, p, hide_end, service_ip_families);
+                return Ok(watch);
             }
-            (Some(true), None) if linear_rev.is_some_and(|r| r > self.store.current_revision()) => {
+            (Some(true) | None, None)
+                if linear_rev.is_some_and(|r| r > self.store.current_revision()) =>
+            {
+                // `RV=""` with or without `sendInitialEvents`: the initial
+                // snapshot must not predate the linearizable revision. The
+                // legacy (`sendInitialEvents` unset) form never emits the
+                // initial-events-end bookmark.
                 let target = linear_rev.unwrap_or(Revision(0));
+                let hide_end = p.send_initial_events.is_none() || !p.allow_bookmarks;
                 let opener = Box::new(StoreWatchOpener {
                     store: Arc::clone(&self.store),
                     prefix,
                     legacy_prefix,
                 });
                 let wait = WaitFresh::new(target, opener, WATCH_FRESH_WAIT);
-                return Ok(KindWatch::waiting_fresh(wait, sel, p, service_ip_families));
+                let watch = KindWatch::waiting_fresh(wait, sel, p, hide_end, service_ip_families);
+                return Ok(watch);
             }
             (Some(true), _) => (true, !p.allow_bookmarks, None),
             (None, None) => (true, true, None),

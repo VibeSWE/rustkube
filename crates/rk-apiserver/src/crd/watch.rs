@@ -919,8 +919,8 @@ where
     }
 
     /// WATCH (or WatchList) of custom resources with an optional linearizable
-    /// `read_index()` revision obtained when `sendInitialEvents` is set and
-    /// `resourceVersion` is omitted (upstream `cacher.go:1313`).
+    /// `read_index()` revision obtained when `resourceVersion` is unset (see
+    /// [`crate::watch::watch_needs_read_index`]; upstream `cacher.go:1313`).
     pub(crate) fn cr_watch_with_min_rev(
         &self,
         r: CrRef,
@@ -937,11 +937,12 @@ where
         }
         let binding = self.bind_crd(&r)?;
         let parsed_rv = parse_rv(p.resource_version.as_str())?;
+        let cur = self.store.current_revision();
         let fresh_target = match (p.send_initial_events, parsed_rv) {
-            (Some(true), Some(x)) if x > self.store.current_revision() => Some(x),
-            (Some(true), None) if linear_rev.is_some_and(|x| x > self.store.current_revision()) => {
-                linear_rev
-            }
+            (Some(true), Some(x)) if x > cur => Some(x),
+            // `RV=""` with or without `sendInitialEvents`: never open the
+            // initial snapshot below the linearizable revision.
+            (Some(true) | None, None) => linear_rev.filter(|&x| x > cur),
             _ => None,
         };
         if let Some(x) = fresh_target {
@@ -957,7 +958,9 @@ where
                 binding,
                 sel,
                 allow_bookmarks: p.allow_bookmarks,
-                hide_initial_end: !p.allow_bookmarks,
+                // The legacy (`sendInitialEvents` unset) watch never emits the
+                // initial-events-end bookmark.
+                hide_initial_end: p.send_initial_events.is_none() || !p.allow_bookmarks,
                 initial_done: false,
                 pending_error: None,
                 last_rev: Revision(0),

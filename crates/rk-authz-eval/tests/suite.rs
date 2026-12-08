@@ -1272,3 +1272,73 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn raw_non_utf8_subresource_never_matches_fffd_grant_but_matches_wildcard() {
+    let mut b = SnapshotBuilder::new();
+    b.add_cluster_role(
+        "fffd-extra",
+        vec![
+            Rule::new(["impersonate"])
+                .groups(["authentication.k8s.io"])
+                .resources(["userextras/foo\u{FFFD}", "*/foo\u{FFFD}", "userextras/*"]),
+        ],
+    );
+    b.add_cluster_role(
+        "wild-extra",
+        vec![
+            Rule::new(["impersonate"])
+                .groups(["authentication.k8s.io"])
+                .resources(["*"]),
+        ],
+    );
+    b.add_binding(BindingSpec::cluster(
+        "alice-fffd",
+        RoleRefSpec::cluster_role("fffd-extra"),
+        vec![SubjectSpec::user("alice")],
+    ));
+    b.add_binding(BindingSpec::cluster(
+        "bob-wild",
+        RoleRefSpec::cluster_role("wild-extra"),
+        vec![SubjectSpec::user("bob")],
+    ));
+    let snap = b.build();
+
+    let empty_groups: Vec<String> = Vec::new();
+    let alice = UserInfo::new("alice", &empty_groups);
+    let bob = UserInfo::new("bob", &empty_groups);
+    let attrs = ResourceAttrs::new("authentication.k8s.io", "userextras")
+        .subresource("foo\u{FFFD}")
+        .name("bar");
+    let alice_req = AuthzRequest::resource(alice, "impersonate", "", attrs);
+    let bob_req = AuthzRequest::resource(bob, "impersonate", "", attrs);
+
+    // Non-UTF-8 raw bytes `foo\xff` and `foo\xfe` must NOT match `userextras/foo\u{FFFD}`.
+    assert_eq!(
+        snap.authorize_raw_subresource(&alice_req, b"foo\xff"),
+        Decision::NoOpinion
+    );
+    assert_eq!(
+        snap.explain_raw_subresource(&alice_req, b"foo\xff")
+            .decision,
+        Decision::NoOpinion
+    );
+    assert_eq!(
+        snap.authorize_raw_subresource(&alice_req, b"foo\xfe"),
+        Decision::NoOpinion
+    );
+    // Actual UTF-8 U+FFFD bytes (`foo\xef\xbf\xbd`) DO match `userextras/foo\u{FFFD}`.
+    assert_eq!(
+        snap.authorize_raw_subresource(&alice_req, "foo\u{FFFD}".as_bytes()),
+        Decision::Allow
+    );
+    // Wildcard `resources: ["*"]` matches raw non-UTF-8 bytes just like upstream.
+    assert_eq!(
+        snap.authorize_raw_subresource(&bob_req, b"foo\xff"),
+        Decision::Allow
+    );
+    assert_eq!(
+        snap.explain_raw_subresource(&bob_req, b"foo\xff").decision,
+        Decision::Allow
+    );
+}

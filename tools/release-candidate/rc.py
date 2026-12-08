@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+"""RustKube Policy-18 release-candidate manifest tooling (`cut`, `verify`, `record`).
+
+Every cutover-path result must be recorded against ONE release-candidate
+manifest pinned to a commit on `t3/wave5-batch` (never `main`) built with the
+full Cargo `release` profile (`lto = "fat"`, `codegen-units = 1`).
+
+Manifests and gate results live in a private cache directory outside the repo
+(default `~/.cache/rk-rc/<rc-id>/{manifest.json,results.jsonl}`, mode 0700/0600).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+DEFAULT_BRANCH = "t3/wave5-batch"
+DEFAULT_RC_ROOT = Path.home() / ".cache" / "rk-rc"
+DEFAULT_GBOAT_IMAGE = "rustkube-dev-v10-h"
+DEFAULT_GBOAT_ALERT_HOURLY = "0.222"
+
+# Every shipped RustKube binary included in a release-candidate manifest.
+SHIPPED_BINARIES: tuple[tuple[str, str, str], ...] = (
+    ("rustkube-server-single", "rustkube-server-single", "rustkube-server-single"),
+    ("rustkube", "rustkube", "rustkube"),
+    ("rustkube-rt", "rustkube-rt", "rustkube-rt"),
+    ("rustkube-launch", "rustkube-rt", "rustkube-launch"),
+    ("rustkube-anchor", "rustkube-anchor", "rustkube-anchor"),
+    ("rk-shadow-mirror", "rk-shadow-mirror", "rk-shadow-mirror"),
+)
+
+RC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+VALID_VERDICTS = ("PASS", "FAIL", "INCOMPLETE")
+VALID_BUILDERS = ("colab", "gboat", "pre-built")
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class RcError(Exception):
+    """Fail-closed validation or verification failure."""
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha256_file(path: Path) -> tuple[str, int]:
+    """Stream-hash a regular non-symlink file, returning (hex_sha256, size_bytes)."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RcError(f"refusing non-regular file: {path}")
+    h = hashlib.sha256()
+    total = 0
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+    if total <= 0:
+        raise RcError(f"refusing empty file: {path}")
+    return h.hexdigest(), total
+
+
+def canonical_manifest_sha256(manifest: dict[str, Any]) -> str:
+    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def parse_cargo_release_profile(cargo_toml: str) -> dict[str, Any]:
+    """Parse `[profile.release]` from Cargo.toml and enforce fat LTO + cgu=1."""
+    in_section = False
+    kv: dict[str, str] = {}
+    for raw_line in cargo_toml.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            header = line[1:-1].strip()
+            in_section = header == "profile.release"
+            continue
+        if in_section and "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+
+    if not kv:
+        raise RcError("Cargo.toml missing [profile.release] section")
+
+    def unquote(val: str | None) -> str:
+        if val is None:
+            return ""
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            return val[1:-1]
+        return val
+
+    lto = unquote(kv.get("lto"))
+    cgu_raw = kv.get("codegen-units")
+    try:
+        cgu = int(cgu_raw) if cgu_raw is not None else -1
+    except ValueError as exc:
+        raise RcError(f"invalid [profile.release].codegen-units: {cgu_raw!r}") from exc
+
+    if lto != "fat":
+        raise RcError(f"[profile.release].lto must be 'fat' for cutover RCs (got {lto!r})")
+    if cgu != 1:
+        raise RcError(f"[profile.release].codegen-units must be 1 for cutover RCs (got {cgu!r})")
+
+    out: dict[str, Any] = {"lto": lto, "codegen_units": cgu}
+    for toml_key, json_key in (("opt-level", "opt_level"), ("panic", "panic"), ("strip", "strip")):
+        if toml_key in kv:
+            out[json_key] = unquote(kv[toml_key])
+    return out
+
+
+def validate_manifest(manifest: Any) -> dict[str, Any]:
+    """Validate a release-candidate manifest fail-closed (Policy 18)."""
+    if not isinstance(manifest, dict):
+        raise RcError("manifest must be a JSON object")
+    if manifest.get("schema") != SCHEMA_VERSION:
+        raise RcError(f"unsupported manifest schema: {manifest.get('schema')!r}")
+    rc_id = manifest.get("rc_id")
+    if not isinstance(rc_id, str) or not RC_ID_RE.match(rc_id):
+        raise RcError(f"invalid rc_id: {rc_id!r}")
+    commit = manifest.get("commit")
+    if not isinstance(commit, str) or not COMMIT_RE.match(commit):
+        raise RcError(f"invalid 40-hex commit: {commit!r}")
+    branch = manifest.get("branch")
+    if not isinstance(branch, str) or not branch or branch == "main":
+        raise RcError(f"invalid RC branch (must not be 'main'): {branch!r}")
+    builder = manifest.get("builder")
+    if builder not in VALID_BUILDERS:
+        raise RcError(f"invalid builder: {builder!r}")
+    if manifest.get("profile") != "release":
+        raise RcError(f"RC manifest must use full 'release' profile (got {manifest.get('profile')!r})")
+    cp = manifest.get("cargo_profile")
+    if not isinstance(cp, dict) or cp.get("lto") != "fat" or cp.get("codegen_units") != 1:
+        raise RcError(f"RC manifest must require fat LTO + codegen_units=1 (got {cp!r})")
+    bins = manifest.get("binaries")
+    if not isinstance(bins, dict) or not bins:
+        raise RcError("RC manifest has no binaries")
+    for name, rec in bins.items():
+        if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
+            raise RcError(f"invalid binary name in manifest: {name!r}")
+        if not isinstance(rec, dict):
+            raise RcError(f"binary record for {name!r} must be an object")
+        sha = rec.get("sha256")
+        sz = rec.get("size_bytes")
+        if not isinstance(sha, str) or not SHA256_RE.match(sha):
+            raise RcError(f"invalid sha256 for {name!r}: {sha!r}")
+        if not isinstance(sz, int) or isinstance(sz, bool) or sz <= 0:
+            raise RcError(f"invalid size_bytes for {name!r}: {sz!r}")
+        if not isinstance(rec.get("package"), str) or not rec["package"]:
+            raise RcError(f"missing package for {name!r}")
+        if not isinstance(rec.get("bin"), str) or not rec["bin"]:
+            raise RcError(f"missing bin for {name!r}")
+    rf = manifest.get("results_file")
+    if not isinstance(rf, str) or not rf:
+        raise RcError("manifest missing results_file")
+    return manifest
+
+
+def load_manifest(rc_path: Path) -> tuple[dict[str, Any], str]:
+    """Load, validate, and hash a release-candidate manifest file."""
+    path = Path(rc_path)
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise RcError(f"cannot stat RC manifest {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RcError(f"RC manifest must be a regular non-symlink file: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RcError(f"cannot parse RC manifest {path}: {exc}") from exc
+    manifest = validate_manifest(data)
+    return manifest, canonical_manifest_sha256(manifest)
+
+
+def verify_bin_dir(
+    rc_path: Path,
+    bin_dir: Path,
+    required_binaries: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Verify staged binaries in `bin_dir` match `rc_path` SHA-256 + full-release manifest.
+
+    Raises RcError on any missing binary, non-executable file, size mismatch, or
+    SHA-256 mismatch. Safe to import from qualifying gate harnesses (`--rc`).
+    """
+    manifest, manifest_sha = load_manifest(rc_path)
+    bdir = Path(bin_dir)
+    if not bdir.is_dir():
+        raise RcError(f"binary directory does not exist: {bdir}")
+
+    bins_map: dict[str, dict[str, Any]] = manifest["binaries"]
+    targets = list(required_binaries) if required_binaries else sorted(bins_map.keys())
+    if not targets:
+        raise RcError("no binaries selected for verification")
+
+    errors: list[str] = []
+    verified: dict[str, dict[str, Any]] = {}
+    for name in targets:
+        if name not in bins_map:
+            errors.append(f"binary {name!r} is not listed in RC manifest {manifest['rc_id']!r}")
+            continue
+        expected = bins_map[name]
+        p = bdir / name
+        if not p.exists():
+            errors.append(f"missing binary: {p}")
+            continue
+        try:
+            st = os.lstat(p)
+        except OSError as exc:
+            errors.append(f"cannot stat {p}: {exc}")
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            errors.append(f"binary must be a regular non-symlink file: {p}")
+            continue
+        if not os.access(p, os.X_OK):
+            errors.append(f"binary is not executable: {p}")
+            continue
+        try:
+            actual_sha, actual_sz = sha256_file(p)
+        except RcError as exc:
+            errors.append(str(exc))
+            continue
+        if actual_sha != expected["sha256"] or actual_sz != expected["size_bytes"]:
+            errors.append(
+                f"digest mismatch for {name}: expected {expected['sha256']} ({expected['size_bytes']} B), "
+                f"got {actual_sha} ({actual_sz} B)"
+            )
+            continue
+        verified[name] = {"sha256": actual_sha, "size_bytes": actual_sz}
+
+    if errors:
+        raise RcError("; ".join(errors))
+
+    return {
+        "ok": True,
+        "rc_id": manifest["rc_id"],
+        "commit": manifest["commit"],
+        "branch": manifest["branch"],
+        "profile": manifest["profile"],
+        "manifest_sha256": manifest_sha,
+        "verified_binaries": sorted(verified.keys()),
+        "binaries": verified,
+    }
+
+
+def resolve_results_path(rc_path: Path, manifest: dict[str, Any]) -> Path:
+    rf = Path(manifest["results_file"])
+    return rf if rf.is_absolute() else (Path(rc_path).resolve().parent / rf)
+
+
+def record_gate_result(
+    rc_path: Path,
+    gate: str,
+    verdict: str,
+    log_ref: str,
+    *,
+    counts_for_gate: bool | None = None,
+    verified_binaries: list[str] | None = None,
+    notes: str | None = None,
+    date_utc: str | None = None,
+) -> dict[str, Any]:
+    """Append one gate result entry to the RC manifest's results JSONL file."""
+    manifest, manifest_sha = load_manifest(rc_path)
+    if not gate or not gate.strip():
+        raise RcError("gate id must be non-empty")
+    if verdict not in VALID_VERDICTS:
+        raise RcError(f"invalid verdict {verdict!r} (expected one of {VALID_VERDICTS})")
+    if not log_ref or not log_ref.strip():
+        raise RcError("log_ref must be non-empty")
+
+    cfg = (verdict == "PASS") if counts_for_gate is None else bool(counts_for_gate)
+    if verdict != "PASS":
+        cfg = False
+
+    entry: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "rc_id": manifest["rc_id"],
+        "manifest_sha256": manifest_sha,
+        "commit": manifest["commit"],
+        "gate": gate.strip(),
+        "date_utc": date_utc or utc_now_iso(),
+        "verdict": verdict,
+        "counts_for_gate": cfg,
+        "log_ref": log_ref.strip(),
+    }
+    if verified_binaries:
+        entry["verified_binaries"] = sorted(set(verified_binaries))
+    if notes:
+        entry["notes"] = notes
+
+    results_path = resolve_results_path(rc_path, manifest)
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(results_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        line = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
+        os.write(fd, line)
+        os.fsync(fd)
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return entry
+
+
+def atomic_write_json(path: Path, obj: dict[str, Any], mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def git_rev_parse(repo: Path, rev: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", f"{rev}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RcError(f"git cannot resolve commit {rev!r} in {repo}: {res.stderr.strip()}")
+    sha = res.stdout.strip()
+    if not COMMIT_RE.match(sha):
+        raise RcError(f"unexpected git rev-parse output: {sha!r}")
+    return sha
+
+
+def git_show_file(repo: Path, commit: str, rel_path: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo), "show", f"{commit}:{rel_path}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RcError(f"git cannot read {commit}:{rel_path}: {res.stderr.strip()}")
+    return res.stdout
+
+
+def build_via_colab(commit: str, stage_bin_dir: Path, binaries: tuple[tuple[str, str, str], ...]) -> None:
+    """Build every shipped binary with `rk-colab-job` using full `--release`."""
+    stage_bin_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["RK_COLAB_LANE"] = "cutover"
+    env["RK_COLAB_PROFILE"] = "release"
+    env["RK_COLAB_QUIET"] = "1"
+    for name, pkg, bin_name in binaries:
+        if name == "rustkube-server-single":
+            cmd = ["rk-colab-job", commit, "release-server"]
+        else:
+            cmd = ["rk-colab-job", commit, "release-bin", pkg, bin_name]
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise RcError(f"rk-colab-job failed for {name} (rc={res.returncode}): {res.stderr.strip()[-400:]}")
+        last_line = next((ln for ln in reversed(res.stdout.splitlines()) if ln.strip().startswith("{")), "")
+        if not last_line:
+            raise RcError(f"rk-colab-job produced no JSON summary for {name}")
+        meta = json.loads(last_line)
+        if meta.get("profile", "release") != "release":
+            raise RcError(f"rk-colab-job built unexpected profile {meta.get('profile')!r} for {name}")
+        out_dir = Path(meta.get("out_dir") or "")
+        src = out_dir / "bin" / name
+        if not src.is_file():
+            raise RcError(f"rk-colab-job output binary missing: {src}")
+        shutil.copy2(src, stage_bin_dir / name)
+        os.chmod(stage_bin_dir / name, 0o755)
+
+
+def build_via_gboat(
+    repo: Path,
+    commit: str,
+    rc_id: str,
+    stage_bin_dir: Path,
+    binaries: tuple[tuple[str, str, str], ...],
+) -> None:
+    """Build every shipped binary with `cargo build --release --locked` on one gboat large."""
+    stage_bin_dir.mkdir(parents=True, exist_ok=True)
+    chk = subprocess.run(
+        ["gboat", "usage", "--alert-hourly", DEFAULT_GBOAT_ALERT_HOURLY],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if chk.returncode != 0:
+        raise RcError(f"gboat hourly burn guard tripped: {(chk.stdout + chk.stderr).strip()}")
+
+    with tempfile.TemporaryDirectory(prefix=f"rk-rc-{rc_id}-") as tmp_str:
+        tmp = Path(tmp_str)
+        src_dir = tmp / f"src-{commit[:8]}"
+        src_dir.mkdir()
+        arch = subprocess.Popen(["git", "-C", str(repo), "archive", commit], stdout=subprocess.PIPE)
+        unt = subprocess.run(["tar", "-x", "-C", str(src_dir)], stdin=arch.stdout, check=False)
+        if arch.stdout is not None:
+            arch.stdout.close()
+        if arch.wait() != 0 or unt.returncode != 0:
+            raise RcError("failed to archive commit for gboat build")
+
+        pkg_flags: list[str] = []
+        bin_names: list[str] = []
+        for name, pkg, bin_name in binaries:
+            pkg_flags.extend(["-p", pkg, "--bin", bin_name])
+            bin_names.append(name)
+
+        build_sh = tmp / "build-rc.sh"
+        build_sh.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            '[ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"\n'
+            'export PATH="$HOME/.cargo/bin:$PATH"\n'
+            f"export CARGO_TARGET_DIR=/home/user/target-rc-{commit[:8]}\n"
+            f"cd /home/user/rustkube-rc-{commit[:8]}\n"
+            f"cargo build --release --locked {' '.join(pkg_flags)}\n"
+            f"rm -rf /tmp/out-rc-{commit[:8]} && mkdir -p /tmp/out-rc-{commit[:8]}/bin\n"
+            f"for b in {' '.join(bin_names)}; do\n"
+            f'  cp "$CARGO_TARGET_DIR/release/$b" "/tmp/out-rc-{commit[:8]}/bin/$b"\n'
+            "done\n"
+            f"tar -cJf /tmp/rkrc-{commit[:8]}.tar.xz -C /tmp/out-rc-{commit[:8]} bin\n",
+            encoding="utf-8",
+        )
+
+        new_log = tmp / "new.log"
+        sbx = ""
+        try:
+            res = subprocess.run(
+                [
+                    "gboat",
+                    "new",
+                    "--type",
+                    "large",
+                    "--from",
+                    DEFAULT_GBOAT_IMAGE,
+                    "--no-snapshots",
+                    "--ttl",
+                    "3600",
+                    "--name",
+                    f"verifier-rc-{rc_id}",
+                    "--wait",
+                    "--wait-timeout",
+                    "300",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            combined = res.stdout + "\n" + res.stderr
+            new_log.write_text(combined, encoding="utf-8")
+            m = re.search(r"bx_[a-z0-9]+", combined)
+            if m:
+                sbx = m.group(0)
+            if res.returncode != 0 or not sbx:
+                raise RcError(f"gboat new failed: {combined.strip()[-400:]}")
+            subprocess.run(["gboat", "push", sbx, str(src_dir), "--to", f"/home/user/rustkube-rc-{commit[:8]}"], check=True)
+            subprocess.run(["gboat", "write", sbx, "/tmp/build-rc.sh", str(build_sh)], check=True)
+            subprocess.run(["gboat", "ssh", sbx, "--ttl", "2400", "--", "bash", "/tmp/build-rc.sh"], check=True)
+            tarball = tmp / f"rkrc-{commit[:8]}.tar.xz"
+            subprocess.run(["gboat", "scp", f"{sbx}:/tmp/rkrc-{commit[:8]}.tar.xz", str(tarball)], check=True)
+            subprocess.run(["tar", "-xJf", str(tarball), "-C", str(tmp)], check=True)
+            for name in bin_names:
+                shutil.copy2(tmp / "bin" / name, stage_bin_dir / name)
+                os.chmod(stage_bin_dir / name, 0o755)
+        except subprocess.CalledProcessError as exc:
+            raise RcError(f"gboat build step failed (rc={exc.returncode})") from exc
+        finally:
+            if sbx:
+                subprocess.run(["gboat", "rm", sbx], capture_output=True, check=False)
+
+
+def cmd_cut(args: argparse.Namespace) -> int:
+    if not RC_ID_RE.match(args.rc_id):
+        raise RcError(f"invalid --rc-id: {args.rc_id!r}")
+    if args.branch == "main" or not args.branch:
+        raise RcError(f"--branch must not be 'main' (Policy 18; default {DEFAULT_BRANCH!r})")
+
+    repo = Path(args.repo).resolve()
+    commit = git_rev_parse(repo, args.commit)
+    cargo_toml = git_show_file(repo, commit, "Cargo.toml")
+    cargo_profile = parse_cargo_release_profile(cargo_toml)
+
+    out_root = Path(args.out_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    os.chmod(out_root, 0o700)
+    rc_dir = out_root / args.rc_id
+    manifest_path = rc_dir / "manifest.json"
+    if manifest_path.exists() and not args.force:
+        raise RcError(f"RC manifest already exists (refusing overwrite without --force): {manifest_path}")
+    rc_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(rc_dir, 0o700)
+
+    selected = SHIPPED_BINARIES
+    if args.binaries:
+        want = {b.strip() for b in args.binaries.split(",") if b.strip()}
+        known = {b[0]: b for b in SHIPPED_BINARIES}
+        unknown = sorted(want - set(known))
+        if unknown:
+            raise RcError(f"unknown shipped binary name(s): {unknown}")
+        selected = tuple(known[b] for b in sorted(want))
+
+    stage_bin_dir = rc_dir / "bin"
+    if args.from_bin_dir:
+        src_dir = Path(args.from_bin_dir).resolve()
+        builder = "pre-built"
+        if args.copy_bins:
+            stage_bin_dir.mkdir(parents=True, exist_ok=True)
+            for name, _, _ in selected:
+                src = src_dir / name
+                if not src.exists():
+                    raise RcError(f"missing binary in --from-bin-dir: {src}")
+                shutil.copy2(src, stage_bin_dir / name)
+            hash_dir = stage_bin_dir
+        else:
+            hash_dir = src_dir
+    elif args.builder == "colab":
+        builder = "colab"
+        build_via_colab(commit, stage_bin_dir, selected)
+        hash_dir = stage_bin_dir
+    elif args.builder == "gboat":
+        builder = "gboat"
+        build_via_gboat(repo, commit, args.rc_id, stage_bin_dir, selected)
+        hash_dir = stage_bin_dir
+    else:
+        raise RcError(f"unsupported --builder: {args.builder!r}")
+
+    binaries_meta: dict[str, dict[str, Any]] = {}
+    for name, pkg, bin_name in selected:
+        p = hash_dir / name
+        if not p.exists():
+            raise RcError(f"missing built binary: {p}")
+        if not os.access(p, os.X_OK):
+            raise RcError(f"built binary is not executable: {p}")
+        digest, size_bytes = sha256_file(p)
+        binaries_meta[name] = {
+            "package": pkg,
+            "bin": bin_name,
+            "sha256": digest,
+            "size_bytes": size_bytes,
+        }
+
+    manifest: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "rc_id": args.rc_id,
+        "commit": commit,
+        "branch": args.branch,
+        "created_at": utc_now_iso(),
+        "builder": builder,
+        "profile": "release",
+        "cargo_profile": cargo_profile,
+        "binaries": binaries_meta,
+        "results_file": "results.jsonl",
+    }
+    validate_manifest(manifest)
+    atomic_write_json(manifest_path, manifest, mode=0o600)
+
+    results_path = rc_dir / "results.jsonl"
+    if not results_path.exists():
+        fd = os.open(results_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+
+    summary = {
+        "ok": True,
+        "rc_id": args.rc_id,
+        "commit": commit,
+        "branch": args.branch,
+        "builder": builder,
+        "manifest": str(manifest_path),
+        "manifest_sha256": canonical_manifest_sha256(manifest),
+        "results_file": str(results_path),
+        "binaries": binaries_meta,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    req = [b.strip() for b in args.binaries.split(",") if b.strip()] if args.binaries else None
+    result = verify_bin_dir(Path(args.rc), Path(args.bin_dir), required_binaries=req)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    vb = [b.strip() for b in args.verified_binaries.split(",") if b.strip()] if args.verified_binaries else None
+    entry = record_gate_result(
+        Path(args.rc),
+        args.gate,
+        args.verdict,
+        args.log_ref,
+        counts_for_gate=args.counts_for_gate,
+        verified_binaries=vb,
+        notes=args.notes,
+    )
+    print(json.dumps(entry, indent=2, sort_keys=True))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="tools/release-candidate/run.sh",
+        description="Policy-18 RustKube release-candidate manifest tool (cut / verify / record).",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    c = sub.add_parser("cut", help="Build (or pin) full-release binaries and write a private RC manifest")
+    c.add_argument("--rc-id", required=True, help="Release candidate identifier (e.g. rc1)")
+    c.add_argument("--commit", default=DEFAULT_BRANCH, help=f"Git revision to cut (default: {DEFAULT_BRANCH})")
+    c.add_argument("--branch", default=DEFAULT_BRANCH, help=f"Branch name recorded in manifest (default: {DEFAULT_BRANCH}; never 'main')")
+    c.add_argument("--repo", default=str(REPO_ROOT), help="Path to local RustKube git repo")
+    c.add_argument("--builder", choices=("colab", "gboat"), default="colab", help="Remote full-release builder (default: colab)")
+    c.add_argument("--from-bin-dir", default=None, help="Hash pre-built full-release binaries from this dir instead of building")
+    c.add_argument("--copy-bins", action="store_true", help="With --from-bin-dir, copy binaries into <out-dir>/<rc-id>/bin")
+    c.add_argument("--binaries", default=None, help="Comma-separated subset of shipped binaries (default: all 6)")
+    c.add_argument("--out-dir", default=str(DEFAULT_RC_ROOT), help=f"Private RC cache root (default: {DEFAULT_RC_ROOT})")
+    c.add_argument("--force", action="store_true", help="Overwrite an existing manifest for the same --rc-id")
+
+    v = sub.add_parser("verify", help="Verify staged binaries against an RC manifest (fail-closed)")
+    v.add_argument("--rc", required=True, help="Path to RC manifest.json")
+    v.add_argument("--bin-dir", required=True, help="Directory holding staged binaries to verify")
+    v.add_argument("--binaries", default=None, help="Comma-separated subset of manifest binaries to verify (default: all)")
+
+    r = sub.add_parser("record", help="Append a gate result to the RC manifest's results.jsonl")
+    r.add_argument("--rc", required=True, help="Path to RC manifest.json")
+    r.add_argument("--gate", required=True, help="Gate identifier (e.g. three-node-ha)")
+    r.add_argument("--verdict", required=True, choices=VALID_VERDICTS, help="Gate verdict")
+    r.add_argument("--log-ref", required=True, help="Log or report reference for the gate run")
+    r.add_argument("--counts-for-gate", action=argparse.BooleanOptionalAction, default=None, help="Override counts_for_gate (always false if verdict != PASS)")
+    r.add_argument("--verified-binaries", default=None, help="Comma-separated list of verified binaries")
+    r.add_argument("--notes", default=None, help="Optional short sanitized note")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "cut":
+            return cmd_cut(args)
+        if args.command == "verify":
+            return cmd_verify(args)
+        if args.command == "record":
+            return cmd_record(args)
+        raise RcError(f"unknown command: {args.command!r}")
+    except RcError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
