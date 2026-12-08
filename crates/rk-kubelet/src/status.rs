@@ -1281,6 +1281,17 @@ impl<C: RkClient> StatusManager<C> {
             .cloned()
     }
 
+    /// `observedGeneration` of the status last written for `uid`, without
+    /// cloning that status.
+    #[must_use]
+    pub fn last_observed_generation(&self, uid: &str) -> Option<i64> {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .map(|s| s.observed_generation)
+    }
+
     /// Forgets `uid` (worker removed).
     pub fn forget(&self, uid: &str) {
         self.last
