@@ -84,13 +84,15 @@ use crate::authz::{
     MIGRATION_V9_VOLUME_CONTROLLERS, MIGRATION_V10_DEVICE_TAINT_EVICTION,
     MIGRATION_V11_CONTROLLERS_REST, MIGRATION_V12_CSR_AUTOAPPROVE,
     MIGRATION_V13_STORAGE_VERSION_MIGRATOR, MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS,
-    ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
-    controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
-    controller_manager_rest_cluster_role, controller_manager_rest_cluster_role_binding,
-    device_taint_eviction_controller_cluster_role,
-    device_taint_eviction_controller_cluster_role_binding, garbage_collector_cluster_role,
-    garbage_collector_cluster_role_binding, namespace_controller_cluster_role,
-    namespace_controller_cluster_role_binding, node_autoapprove_bootstrap_cluster_role_binding,
+    MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER, ROLE_CONTROLLER_MANAGER,
+    controller_manager_cluster_role, controller_manager_cluster_role_binding,
+    controller_manager_cluster_role_r1, controller_manager_rest_cluster_role,
+    controller_manager_rest_cluster_role_binding, device_taint_eviction_controller_cluster_role,
+    device_taint_eviction_controller_cluster_role_binding,
+    ephemeral_volume_controller_cluster_role, ephemeral_volume_controller_cluster_role_binding,
+    garbage_collector_cluster_role, garbage_collector_cluster_role_binding,
+    namespace_controller_cluster_role, namespace_controller_cluster_role_binding,
+    node_autoapprove_bootstrap_cluster_role_binding,
     node_autoapprove_rotation_cluster_role_binding, node_controller_cluster_role,
     node_controller_cluster_role_binding, read_rbac_migration_marker,
     resourceclaim_controller_cluster_role, resourceclaim_controller_cluster_role_binding,
@@ -350,6 +352,16 @@ pub const MIGRATIONS: &[Row] = &[
                 binding: storage_version_migrator_controller_cluster_role_binding,
             },
         ],
+    },
+    // The ephemeral volume controller (default-on upstream) runs in the
+    // server under upstream's own `kube-system` `ephemeral-volume-controller`
+    // ServiceAccount identity; additive reconciliation like V13.
+    Row {
+        marker: MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER,
+        steps: &[Step::Reconcile {
+            role: ephemeral_volume_controller_cluster_role,
+            binding: ephemeral_volume_controller_cluster_role_binding,
+        }],
     },
 ];
 
@@ -917,28 +929,33 @@ mod tests {
                 b"v12-csr-autoapprove",
                 b"v13-storage-version-migrator",
                 b"v14-controller-service-accounts",
+                b"v15-ephemeral-volume-controller",
             ]
         );
-        assert_eq!(latest_marker(), b"v14-controller-service-accounts");
+        assert_eq!(latest_marker(), b"v15-ephemeral-volume-controller");
         assert_eq!(
-            position(Some(b"v13-storage-version-migrator")),
+            position(Some(b"v14-controller-service-accounts")),
             Position::Next(MIGRATIONS.len() - 1)
         );
         assert_eq!(
-            position(Some(b"v12-csr-autoapprove")),
+            position(Some(b"v13-storage-version-migrator")),
             Position::Next(MIGRATIONS.len() - 2)
         );
         assert_eq!(
-            position(Some(b"v11-controllers-rest")),
+            position(Some(b"v12-csr-autoapprove")),
             Position::Next(MIGRATIONS.len() - 3)
         );
         assert_eq!(
-            position(Some(b"v10-device-taint-eviction")),
+            position(Some(b"v11-controllers-rest")),
             Position::Next(MIGRATIONS.len() - 4)
         );
         assert_eq!(
-            position(Some(b"v9-volume-controllers")),
+            position(Some(b"v10-device-taint-eviction")),
             Position::Next(MIGRATIONS.len() - 5)
+        );
+        assert_eq!(
+            position(Some(b"v9-volume-controllers")),
+            Position::Next(MIGRATIONS.len() - 6)
         );
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
@@ -947,7 +964,7 @@ mod tests {
             position(Some(latest_marker())),
             Position::Next(MIGRATIONS.len())
         );
-        assert_eq!(position(Some(b"v15-from-the-future")), Position::Unknown);
+        assert_eq!(position(Some(b"v99-from-the-future")), Position::Unknown);
         assert!(pending(None));
         assert!(pending(Some(b"v13-storage-version-migrator")));
         assert!(!pending(Some(latest_marker())));
@@ -1161,6 +1178,60 @@ mod tests {
             controller_manager_cluster_role().rules,
             Some(controller_manager_rules_v8())
         );
+    }
+
+    /// V15 reconciles upstream's `system:controller:ephemeral-volume-controller`
+    /// role (pods read, `pods/finalizers` update, PVC read + create, events)
+    /// bound to its `kube-system` ServiceAccount, and it is the last row.
+    #[test]
+    fn v15_grants_only_upstreams_ephemeral_volume_role() {
+        use crate::authz::{
+            KUBE_SYSTEM_SA_NAMESPACE, ROLE_EPHEMERAL_VOLUME_CONTROLLER,
+            SA_EPHEMERAL_VOLUME_CONTROLLER,
+        };
+        assert_eq!(latest_marker(), MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER);
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER)
+            .unwrap();
+        let [Step::Reconcile { role, binding }] = row.steps else {
+            panic!("V15 must be a single Reconcile step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_EPHEMERAL_VOLUME_CONTROLLER);
+        assert_eq!(binding.role_ref.name, ROLE_EPHEMERAL_VOLUME_CONTROLLER);
+        let subj = binding.subjects.first().expect("SA subject");
+        assert_eq!(
+            (
+                subj.kind.as_str(),
+                subj.namespace.as_str(),
+                subj.name.as_str()
+            ),
+            (
+                "ServiceAccount",
+                KUBE_SYSTEM_SA_NAMESPACE,
+                SA_EPHEMERAL_VOLUME_CONTROLLER
+            )
+        );
+        let rules = role.rules.unwrap();
+        let allows = |verb: &str, res: &str| {
+            rules.iter().any(|r| {
+                r.verbs.iter().flatten().any(|v| v == verb)
+                    && r.api_groups.iter().any(String::is_empty)
+                    && r.resources.iter().any(|x| x == res)
+            })
+        };
+        for (verb, res) in [
+            ("watch", "pods"),
+            ("update", "pods/finalizers"),
+            ("list", "persistentvolumeclaims"),
+            ("create", "persistentvolumeclaims"),
+            ("create", "events"),
+        ] {
+            assert!(allows(verb, res), "{verb} {res}");
+        }
+        assert!(!allows("delete", "persistentvolumeclaims"));
+        assert!(!allows("create", "pods"));
     }
 
     /// V13 reconciles upstream's

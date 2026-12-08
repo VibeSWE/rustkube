@@ -12,6 +12,7 @@
 
 mod conformance_controllers;
 mod csr_pin;
+mod ephemeral;
 mod fake;
 mod regress;
 mod regress_r10;
