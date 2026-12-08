@@ -51,6 +51,7 @@ pub mod observe;
 pub mod offline;
 pub mod persist;
 pub mod replica;
+pub mod seed;
 pub mod snapshot;
 pub mod store;
 pub mod tls;

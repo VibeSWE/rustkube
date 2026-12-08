@@ -537,6 +537,16 @@ impl Cluster {
         n.driver = Some(HaDriver::new(replica, t, clock, TICK_MS));
     }
 
+    /// Replaces stopped replica `id`'s WAL disk and snapshot store (an offline seed or
+    /// restore): its pre-crash durability no longer applies.
+    pub fn replace_storage(&mut self, id: u64, ckpts: SimCkpts, disk: Disk) {
+        let n = self.nodes.get_mut(&id).unwrap();
+        assert!(n.driver.is_none(), "replica {id} must be stopped");
+        n.ckpts = ckpts;
+        n.disk = disk;
+        n.durable_at_crash = None;
+    }
+
     /// Power cut: everything not yet durable is lost.
     pub fn crash(&mut self, id: u64) {
         let n = self.nodes.get_mut(&id).unwrap();
