@@ -5873,7 +5873,9 @@ mod tests {
     }
 
     /// Astra R4 P1-1: every container carries the Pod's requested namespace
-    /// modes (the runtime verifies the sandbox against them).
+    /// modes (the runtime verifies the sandbox against them). Behavioral
+    /// coverage (container configs, observed-`hostNetwork` stale-sandbox
+    /// release) lives in `tests/suite/stale_sandbox.rs`.
     #[test]
     fn pod_namespace_modes_follow_the_pod_spec() {
         let mut pod = v1::Pod::default();
@@ -5890,47 +5892,6 @@ mod tests {
                 share_pid: true,
             }
         );
-        let src = include_str!("pod_worker.rs");
-        let src = src
-            .split("#[cfg(test)]\nmod tests {")
-            .next()
-            .unwrap_or_default();
-        assert!(src.contains("pod_namespaces: Some(pod_namespace_modes(pod)),"));
-    }
-
-    /// Astra R4 P2-2 (source guard): every stale-sandbox invalidation passes
-    /// the OBSERVED sandbox `hostNetwork` on — never the Pod's spec — so a
-    /// hostNetwork Pod tearing down a pod-network leftover still runs CNI
-    /// `DEL`.
-    #[test]
-    fn stale_sandbox_invalidation_uses_observed_host_network() {
-        let src = include_str!("pod_worker.rs");
-        let src = src
-            .split("#[cfg(test)]\nmod tests {")
-            .next()
-            .unwrap_or_default();
-        let body = src
-            .split("async fn invalidate_sandbox_with(")
-            .nth(1)
-            .and_then(|b| b.split("\n    }\n").next())
-            .unwrap_or_default();
-        assert!(body.contains("release_stale_sandbox(mode, sandbox_host_network)"));
-        assert!(!body.contains("self.pod.spec.host_network"));
-        // Astra R5 P2-3: a missing observation stays `None` (DEL kept).
-        for spec_fallback in [
-            "map_or(Some(self.pod.spec.host_network)",
-            "map_or(Some(pod.spec.host_network)",
-            "Ok(None) => Some(pod.spec.host_network)",
-        ] {
-            assert!(!src.contains(spec_fallback), "{spec_fallback}");
-        }
-        for needle in [
-            "self.invalidate_sandbox_with(mode, s.host_network)",
-            "self.invalidate_sandbox(old.host_network)",
-            "self.invalidate_sandbox_with(mode, observed_hn)",
-        ] {
-            assert!(src.contains(needle), "{needle}");
-        }
     }
 
     /// `kubectl debug node/…` (`hostPID` / `hostIPC` / `hostNetwork`) and
