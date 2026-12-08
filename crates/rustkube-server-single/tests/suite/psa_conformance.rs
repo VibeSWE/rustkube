@@ -456,57 +456,169 @@ async fn conformance_e2_controller_startup_shutdown_and_failure_logs() {
     handle2.shutdown().await.unwrap();
 }
 
-/// P1-6 integration regression: a corrupt stored admissionregistration object
-/// at startup keeps `SingleNodeServer` unready (`/readyz` 503) without
-/// publishing a partial snapshot until the corrupt entry is removed.
+/// F-045 fixture: the `ValidatingAdmissionPolicy` (+ binding) that denies
+/// creating or updating a `ConfigMap` labeled [`F045_LABEL`].
+pub(super) const F045_LABEL: &str = "f045-deny";
+const F045_DENY_MESSAGE: &str = "f045: labeled ConfigMap denied";
+const F045_CMS: &str = "/api/v1/namespaces/default/configmaps";
+
+/// Creates the F-045 deny policy + binding through HTTPS as `creds`.
+pub(super) async fn f045_create_deny_policy(
+    addr: SocketAddr,
+    ca: &str,
+    creds: Option<(&str, &str)>,
+) {
+    let policy = serde_json::json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": {"name": "f045-deny-labeled"},
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {"resourceRules": [{
+                "apiGroups": [""], "apiVersions": ["v1"],
+                "operations": ["CREATE", "UPDATE"], "resources": ["configmaps"]
+            }]},
+            "validations": [{
+                "expression": format!(
+                    "!has(object.metadata.labels) || !('{F045_LABEL}' in object.metadata.labels)"
+                ),
+                "message": F045_DENY_MESSAGE
+            }]
+        }
+    });
+    let binding = serde_json::json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": {"name": "f045-deny-labeled"},
+        "spec": {"policyName": "f045-deny-labeled", "validationActions": ["Deny"]}
+    });
+    for (path, body) in [
+        ("validatingadmissionpolicies", policy),
+        ("validatingadmissionpolicybindings", binding),
+    ] {
+        let path = format!("/apis/admissionregistration.k8s.io/v1/{path}");
+        let (code, text) = raw_https_post_json(addr, &path, ca, creds, &body.to_string()).await;
+        assert_eq!(code, 201, "create {path}: {text}");
+    }
+}
+
+/// POSTs ConfigMap `name` (labeled [`F045_LABEL`] when `labeled`).
+pub(super) async fn f045_post_cm(
+    addr: SocketAddr,
+    ca: &str,
+    creds: Option<(&str, &str)>,
+    name: &str,
+    labeled: bool,
+) -> (u16, String) {
+    let mut cm =
+        serde_json::json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}});
+    if labeled {
+        cm["metadata"]["labels"][F045_LABEL] = serde_json::Value::from("true");
+    }
+    raw_https_post_json(addr, F045_CMS, ca, creds, &cm.to_string()).await
+}
+
+/// Asserts ConfigMap `name` does not exist (`GET` `404`).
+pub(super) async fn f045_assert_absent(
+    addr: SocketAddr,
+    ca: &str,
+    creds: Option<(&str, &str)>,
+    name: &str,
+) {
+    let (code, text) = raw_https_get(addr, &format!("{F045_CMS}/{name}"), ca, creds).await;
+    assert_eq!(code, 404, "ConfigMap {name} must be absent: {text}");
+}
+
+/// While admission is degraded, an authorized writer's labeled AND unlabeled
+/// ConfigMap creates are refused with `503` on every attempt (spread over the
+/// degraded window), and neither object exists afterwards.
+pub(super) async fn f045_assert_writes_refused(
+    addr: SocketAddr,
+    ca: &str,
+    creds: Option<(&str, &str)>,
+) {
+    for attempt in 0..3 {
+        for (name, labeled) in [("f045-labeled", true), ("f045-plain", false)] {
+            let (code, text) = f045_post_cm(addr, ca, creds, name, labeled).await;
+            assert_eq!(
+                code, 503,
+                "attempt {attempt}: degraded {name} create must fail closed: {text}"
+            );
+            assert!(
+                text.contains("admission configuration"),
+                "attempt {attempt}: {text}"
+            );
+            f045_assert_absent(addr, ca, creds, name).await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Once `/readyz` is `200`, the deny policy rejects the labeled ConfigMap (object
+/// absent) while the unlabeled one is created.
+pub(super) async fn f045_assert_policy_enforced(
+    addr: SocketAddr,
+    ca: &str,
+    creds: Option<(&str, &str)>,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let (code, _) = raw_https_get(addr, "/readyz", ca, creds).await;
+        if code == 200 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "/readyz never 200 after repair ({code})"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (code, text) = f045_post_cm(addr, ca, creds, "f045-labeled", true).await;
+    assert!(
+        matches!(code, 403 | 422),
+        "labeled ConfigMap must be denied by policy ({code}): {text}"
+    );
+    assert!(text.contains(F045_DENY_MESSAGE), "{text}");
+    f045_assert_absent(addr, ca, creds, "f045-labeled").await;
+    let (code, text) = f045_post_cm(addr, ca, creds, "f045-plain", false).await;
+    assert_eq!(code, 201, "unlabeled ConfigMap after repair: {text}");
+}
+
+/// P1-6 / F-045 integration regression: a corrupt stored admissionregistration
+/// object at startup keeps `SingleNodeServer` unready (`/readyz` 503) without
+/// publishing a partial snapshot AND refuses every ordinary write (the valid
+/// deny policy is not installed, so nothing may be admitted without it) until
+/// the corrupt entry is removed; afterwards the deny policy is enforced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrupt_admission_config_keeps_server_unready_until_repaired() {
-    use rk_apiserver::kind::ApiKind as _;
-    use rk_apiserver::registry::{VALIDATINGADMISSIONPOLICIES, VALIDATINGADMISSIONPOLICYBINDINGS};
+    use rk_apiserver::registry::VALIDATINGADMISSIONPOLICIES;
     use rk_store_api::{BatchOp, BatchTxnRequest, KvStore as _};
 
     let dir = tempfile::tempdir().unwrap();
     let cfg = ServerConfig::for_tests(dir.path());
 
-    // 1. Clean first boot: store 1 valid VAP + binding plus 1 corrupt VAP.
+    // 1. Clean first boot: create the valid deny VAP + binding, then store 1
+    //    corrupt VAP next to them.
     let handle = SingleNodeServer::start(cfg.clone()).await.unwrap();
     assert!(handle.is_ready());
-    let mut pol = rk_api_admissionregistration::ValidatingAdmissionPolicy::default();
-    pol.metadata.name = "good-pol".to_owned();
-    pol.spec.failure_policy = Some("Fail".to_owned());
-    pol.spec
-        .validations
-        .push(rk_api_admissionregistration::Validation {
-            expression: "true".to_owned(),
-            ..Default::default()
-        });
-    let mut bind = rk_api_admissionregistration::ValidatingAdmissionPolicyBinding::default();
-    bind.metadata.name = "good-bind".to_owned();
-    bind.spec.policy_name = "good-pol".to_owned();
-    bind.spec.validation_actions = vec!["Deny".to_owned()];
-    let mut pol_raw = Vec::new();
-    let mut bind_raw = Vec::new();
-    pol.stamp_type_meta();
-    pol.encode_for_storage(&mut pol_raw).unwrap();
-    bind.stamp_type_meta();
-    bind.encode_for_storage(&mut bind_raw).unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    f045_create_deny_policy(handle.local_addr(), &ca_pem, admin_creds).await;
     let corrupt_key = VALIDATINGADMISSIONPOLICIES.key("", "corrupt-pol");
     handle
         .store()
-        .batch_txn(BatchTxnRequest::new(vec![
-            BatchOp::put(VALIDATINGADMISSIONPOLICIES.key("", "good-pol"), pol_raw),
-            BatchOp::put(
-                VALIDATINGADMISSIONPOLICYBINDINGS.key("", "good-bind"),
-                bind_raw,
-            ),
-            BatchOp::put(corrupt_key.clone(), b"\xff\xff not protobuf".to_vec()),
-        ]))
+        .batch_txn(BatchTxnRequest::new(vec![BatchOp::put(
+            corrupt_key.clone(),
+            b"\xff\xff not protobuf".to_vec(),
+        )]))
         .await
         .unwrap();
     handle.shutdown().await.unwrap();
 
     // 2. Restart with corrupt admission entry: server MUST boot unready with
-    //    no partial admission snapshot installed.
+    //    no partial admission snapshot installed, and refuse ordinary writes.
     let handle = SingleNodeServer::start(cfg).await.unwrap();
     assert!(
         !handle.is_ready(),
@@ -517,15 +629,14 @@ async fn corrupt_admission_config_keeps_server_unready_until_repaired() {
         !handle.pipeline().admission_hooks().active(),
         "corrupt startup must not install a partial admission snapshot"
     );
-    let ca_pem = handle.pki().ca_cert_pem().to_owned();
-    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
-    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
-    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
-    let (code, body) = raw_https_get(handle.local_addr(), "/readyz", &ca_pem, admin_creds).await;
+    let addr = handle.local_addr();
+    let (code, body) = raw_https_get(addr, "/readyz", &ca_pem, admin_creds).await;
     assert_eq!(code, 503, "expected /readyz 503 while corrupt: {body}");
+    f045_assert_writes_refused(addr, &ca_pem, admin_creds).await;
 
     // 3. Delete the corrupt entry: syncer decodes the complete clean snapshot,
-    //    installs the valid policy, and bringup flips `/readyz` to 200.
+    //    installs the valid policy, bringup flips `/readyz` to 200 and the
+    //    policy (not the degraded gate) now decides.
     handle
         .store()
         .batch_txn(BatchTxnRequest::new(vec![BatchOp::delete(corrupt_key)]))
@@ -541,8 +652,7 @@ async fn corrupt_admission_config_keeps_server_unready_until_repaired() {
     }
     assert!(handle.admission_syncer_healthy().load(Ordering::Acquire));
     assert!(handle.pipeline().admission_hooks().active());
-    let (code, body) = raw_https_get(handle.local_addr(), "/readyz", &ca_pem, admin_creds).await;
-    assert_eq!(code, 200, "expected /readyz 200 after repair: {body}");
+    f045_assert_policy_enforced(addr, &ca_pem, admin_creds).await;
     handle.shutdown().await.unwrap();
 }
 
