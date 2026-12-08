@@ -2221,6 +2221,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-netpol"
+version = "0.0.1"
+dependencies = [
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-api-networking",
+]
+
+[[package]]
 name = "rk-projected"
 version = "0.0.1"
 dependencies = [
