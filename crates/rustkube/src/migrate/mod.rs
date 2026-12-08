@@ -33,6 +33,8 @@ pub mod bundle;
 pub mod ctb;
 pub mod dra;
 pub mod export_bolt;
+pub mod export_convert;
+pub mod export_manifest;
 pub mod hpa;
 pub mod plan;
 pub mod source;
