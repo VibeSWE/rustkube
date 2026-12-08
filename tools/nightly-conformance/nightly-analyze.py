@@ -14,7 +14,8 @@ full release profile (fat LTO, CGU 1): iteration builds (thin LTO, `--profile ga
 FAIL CLOSED (policy 19). Every in-scope spec gets exactly one disposition: passed, failed, skipped,
 vacuous, multinode, interrupted (its slice/suite was interrupted, timed out, launch-failed or gave up, or
 the spec itself was interrupted) or notrun (in scope, no result). In scope = every ledger id for a full
-run, the ids owned by META SLICES for a partial one; the rest are "unscheduled". The run is INCOMPLETE
+run; for a partial one the ids matching META FOCUS (a nightly-2n.sh --focus run; a focus that does not
+compile keeps every id in scope) or else the ids owned by META SLICES; the rest are "unscheduled". The run is INCOMPLETE
 when the requested status is not "complete", a slice is listed in META INCOMPLETE_SLICES, a slice JUnit
 is missing/unparseable or reports a SpecialSuiteFailureReason, or any in-scope spec is interrupted or
 notrun. An incomplete run reports no regression count, never updates the ledger and never counts:
@@ -59,11 +60,20 @@ if os.path.exists(serial_p):
     for l in open(serial_p):
         f = l.rstrip("\n").split("\t")
         if len(f) >= 2 and f[0] == meta.get("SHA"): serial_ok.add(f[1])
+focus_re = None
+if mode != "full" and meta.get("FOCUS", "").strip():
+    try:
+        focus_re = re.compile(meta["FOCUS"].strip())
+    except re.error:
+        focus_re = re.compile("")  # fail closed: every id stays in scope
 if mode == "full":
-    scope_slices = sorted(set(owner.values()))
+    in_scope = lambda i: True
+elif focus_re is not None:
+    in_scope = lambda i: bool(focus_re.search(i))
 else:
-    scope_slices = sorted(set(meta.get("SLICES", "").split()))
-in_scope = lambda i: mode == "full" or owner.get(i) in scope_slices
+    picked = set(meta.get("SLICES", "").split())
+    in_scope = lambda i: owner.get(i) in picked
+scope_slices = sorted({owner.get(i, "") for i in ids if in_scope(i)} - {""}) if mode != "full" else sorted(set(owner.values()))
 bad_slices = {}  # slice -> why it did not finish cleanly
 for sl in meta.get("INCOMPLETE_SLICES", "").split():
     bad_slices[sl] = "harness marked incomplete"

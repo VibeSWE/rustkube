@@ -125,6 +125,11 @@ class ShellEntryPointsTest(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn(b"bad value for RK_POD_CIDR", r.stdout)
             self.assertEqual(os.listdir(d), [])  # validation happens before any state is written
+            r = run(["bash", str(HERE / "nightly-2n.sh"), "--server-node", "a", "--agent-node", "b", "--bin-dir", d],
+                    {**base, "RK_2N_IFACE": "eth0;rm"})
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(b"bad RK_2N_IFACE", r.stdout)
+            self.assertEqual(os.listdir(d), [])
 
     def test_gboat_build_usage(self) -> None:
         r = run(["bash", str(HERE / "gboat-build.sh"), "--help"])
@@ -297,6 +302,25 @@ class AnalyzeTest(unittest.TestCase):
             self._write(out, "s00", {self.IDS[0]: "passed", self.IDS[1]: "passed"})
             self.assertEqual(self._analyze(nb, tools, out, mode="partial"), "PASS=2 RAN=2 REGRESSIONS=0 NEW=2")
             self.assertEqual(self._statuses(out)[self.IDS[2]], "unscheduled")
+
+    def test_focus_run_scope_is_the_focused_specs(self) -> None:
+        # nightly-2n.sh --focus: META SLICES lists every slice (one JUnit linked into each); the scope is FOCUS.
+        with tempfile.TemporaryDirectory() as d:
+            all_slices = "SLICES=s00 s01\nTOPOLOGY=two-node\n"
+            focus = "FOCUS=" + re.escape(self.IDS[0]) + "|" + re.escape(self.IDS[3]) + "\n"
+            nb, tools, out = self._setup(pathlib.Path(d) / "a", meta=all_slices + focus,
+                                         slices={"s00": self.IDS[:2], "s01": self.IDS[2:]})
+            for sl in ("s00", "s01"):
+                self._write(out, sl, {self.IDS[0]: "passed", self.IDS[3]: "failed"})
+            self.assertEqual(self._analyze(nb, tools, out, mode="partial"), "PASS=1 RAN=2 REGRESSIONS=0 NEW=1")
+            st = self._statuses(out)
+            self.assertEqual([st[i] for i in self.IDS], ["passed", "unscheduled", "unscheduled", "failed"])
+            # A focus that does not compile keeps every id in scope: fail closed (INCOMPLETE, not a smaller scope).
+            nb, tools, out = self._setup(pathlib.Path(d) / "b", meta=all_slices + "FOCUS=([unclosed\n",
+                                         slices={"s00": self.IDS[:2], "s01": self.IDS[2:]})
+            for sl in ("s00", "s01"):
+                self._write(out, sl, {self.IDS[0]: "passed", self.IDS[3]: "failed"})
+            self.assertTrue(self._analyze(nb, tools, out, mode="partial").startswith("INCOMPLETE=notrun-2 "))
 
     def test_multinode_specs_count_on_a_two_node_venue(self) -> None:
         with tempfile.TemporaryDirectory() as d:
