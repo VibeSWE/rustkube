@@ -4669,3 +4669,102 @@ fn golden_builtin_admission_outputs_are_stable() {
         t.len()
     );
 }
+
+/// [`FakeClusterState`] counting `get_service_account` lookups.
+struct SaLookupCounter {
+    inner: FakeClusterState,
+    sa_lookups: std::sync::atomic::AtomicUsize,
+}
+
+impl rk_admission::ClusterStateLookup for SaLookupCounter {
+    fn get_namespace(&self, name: &str) -> Option<NamespaceState> {
+        rk_admission::ClusterStateLookup::get_namespace(&self.inner, name)
+    }
+
+    fn get_service_account(&self, namespace: &str, name: &str) -> Option<ServiceAccountInfo> {
+        self.sa_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        rk_admission::ClusterStateLookup::get_service_account(&self.inner, namespace, name)
+    }
+
+    fn get_priority_class(&self, name: &str) -> Option<PriorityClassInfo> {
+        rk_admission::ClusterStateLookup::get_priority_class(&self.inner, name)
+    }
+
+    fn default_priority_class(&self) -> Option<PriorityClassInfo> {
+        rk_admission::ClusterStateLookup::default_priority_class(&self.inner)
+    }
+
+    fn get_limit_ranges(&self, namespace: &str) -> Vec<LimitRange> {
+        rk_admission::ClusterStateLookup::get_limit_ranges(&self.inner, namespace)
+    }
+}
+
+/// `ServiceAccount` mutate resolves the Pod's ServiceAccount once and
+/// reuses it for its built-in `Validate` step (mountable secrets included).
+#[test]
+fn service_account_mutate_resolves_the_service_account_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rk_admission::plugins::service_account;
+
+    let state = SaLookupCounter {
+        inner: FakeClusterState::with_defaults(),
+        sa_lookups: AtomicUsize::new(0),
+    };
+    let attrs = AdmissionAttributes::for_pod(
+        "default",
+        "web",
+        AdmissionOperation::Create,
+        Identity::apiserver(),
+    );
+    let mut obj = AdmissionObject::pod(make_pod(
+        "default",
+        "web",
+        vec![simple_container("app", "nginx:1.27")],
+    ));
+    service_account::mutate(
+        &attrs,
+        &mut obj,
+        &state,
+        DEFAULT_TOKEN_EXPIRATION_SECONDS,
+        true,
+    )
+    .unwrap();
+    assert_eq!(state.sa_lookups.load(Ordering::Relaxed), 1);
+
+    // Enforcement still runs on the reused ServiceAccount.
+    let mut pod = make_pod(
+        "default",
+        "web",
+        vec![simple_container("app", "nginx:1.27")],
+    );
+    pod.spec.volumes.push(Volume {
+        name: "creds".to_owned(),
+        volume_source: VolumeSource {
+            secret: Some(Box::new(SecretVolumeSource {
+                secret_name: "s1".to_owned(),
+                ..SecretVolumeSource::default()
+            })),
+            ..VolumeSource::default()
+        },
+    });
+    let mut obj = AdmissionObject::pod(pod);
+    let err = service_account::mutate(
+        &attrs,
+        &mut obj,
+        &state,
+        DEFAULT_TOKEN_EXPIRATION_SECONDS,
+        true,
+    )
+    .unwrap_err();
+    assert!(err.is_forbidden());
+    assert!(
+        err.to_status().message.contains(
+            "volume with secret.secretName=\"s1\" is not allowed because service account default does not reference that secret"
+        ),
+        "{:?}",
+        err.to_status()
+    );
+    assert_eq!(state.sa_lookups.load(Ordering::Relaxed), 2);
+}
