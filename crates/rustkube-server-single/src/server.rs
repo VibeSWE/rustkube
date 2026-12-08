@@ -1957,6 +1957,17 @@ async fn start_ha_control_plane(
     //     reports ready, or can accept any client write: verify (or, as Raft
     //     leader of a brand-new cluster, compare-and-create) the durable cluster
     //     encryption marker + KMS canary in the replicated store.
+    //
+    //     This is ALSO the post-boot catch-up gate: admission succeeds only
+    //     after a `read_index()` barrier resolves, and `HaRaftStore` resolves a
+    //     barrier only once this replica has applied up to the leader's
+    //     confirmed commit index (a current-term index; `ha/replica.rs`
+    //     `resolve_reads`). A replica restarted after `kill -9` replays just up
+    //     to its (possibly lagging) durable WAL commit hint, so HTTPS must not
+    //     bind before this point: applied >= every revision the cluster served
+    //     before the crash. Per-request staleness after boot (a follower that
+    //     falls behind later) is covered by the apiserver's own `read_index()`
+    //     for linearizable reads and unset-RV watches.
     if let Err(e) = admit_encryption_marker(&store, &ha_store, &mut shutdown).await {
         shutdown_store(store).await;
         return Err(e);

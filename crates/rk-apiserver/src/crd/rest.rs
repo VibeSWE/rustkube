@@ -71,7 +71,7 @@ use crate::ssa::{
     ApplyRequest, CrLive, CrTarget, Tracking, check_patch_options, check_write_options, cr_apply,
     cr_track, manager_or_user_agent,
 };
-use crate::watch::WatchParams;
+use crate::watch::{WatchParams, watch_needs_read_index};
 use crate::webhook::dispatch::{CrVersions, Retype};
 
 const NO_RETURN: TxnReturnFlags = TxnReturnFlags {
@@ -1677,7 +1677,10 @@ where
                 WatchTarget::Partial(n.meta_version.api_version())
             }
         };
-        let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
+        // Unset RV (omitted or `""`) is a linearizable "most recent" watch —
+        // with or without `sendInitialEvents` — so a restarted replica never
+        // serves initial events below what the cluster already served.
+        let linear_rev = if watch_needs_read_index(&p) {
             Some(
                 self.store
                     .read_index()
