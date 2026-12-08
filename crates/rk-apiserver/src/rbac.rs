@@ -309,8 +309,12 @@ impl<S: KvStore> ApiPipeline<S> {
         }
     }
 
-    /// Policy-based RBAC write check: `old = None` on CREATE (`url_name` is
-    /// then ignored), the stored object on UPDATE / PATCH.
+    /// Policy-based RBAC write check: `old = None` on CREATE, the stored
+    /// object on UPDATE / PATCH. `url_name` is the request name the
+    /// `escalate` shortcut sees (upstream `RoleEscalationAuthorized` reads
+    /// `RequestInfo.Name`, `pkg/registry/rbac/escalation_check.go` at
+    /// v1.37.3): `""` on a collection POST, the URL name on an UPDATE and on
+    /// a create-on-update PUT (CREATE semantics: no old object).
     ///
     /// A GC-only writer (see `ApiPipeline::with_gc_only_rbac_writer`) is
     /// also confined here on `apiservices.apiregistration.k8s.io`: it may
@@ -352,7 +356,12 @@ impl<S: KvStore> ApiPipeline<S> {
         self.ensure_rbac_fresh().await?;
         let snap = self.rbac_snapshot().await?;
         let authz = AuthzBridge(&*self.authz);
-        let (create, update) = (RequestScope::create(ns), RequestScope::update(ns, url_name));
+        // `RequestScope::create(ns)` on a POST (`url_name == ""`).
+        let create = RequestScope {
+            namespace: ns,
+            name: url_name,
+        };
+        let update = RequestScope::update(ns, url_name);
         let r = match (obj, old.and_then(ApiKind::rbac)) {
             (RbacObject::Role(n), Some(RbacObject::Role(o))) => {
                 check_role_update(&authz, &snap, identity, update, o, n)
