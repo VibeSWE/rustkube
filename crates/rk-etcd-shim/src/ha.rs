@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use rk_raft_store::codec::{BatchMutation, EntryKind};
 use rk_raft_store::ha::log::{HaEntry, HaPayload};
+use rk_raft_store::ha::offline::merge_committed;
 use rk_raft_store::ha::persist::WalWriter;
 use rk_raft_store::ha::tls::TlsIdentity;
 use rk_raft_store::ha::{HaRaftStore, NodeId};
@@ -479,29 +480,9 @@ pub fn fnv1a_64_nonzero(bytes: &[u8]) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
-/// One member's persisted Raft log, as recovered read-only from its WAL
-/// ([`WalWriter::scan_entries_read_only`]).
-#[derive(Clone, Debug, Default)]
-pub struct MemberLog {
-    /// Highest commit index the member persisted (hard states, snapshot markers).
-    pub commit: u64,
-    /// Highest durable Raft hard-state term the member persisted (may exceed every
-    /// surviving entry term: the merge treats it as evidence of the current term).
-    pub hard_state_term: u64,
-    /// Latest snapshot reset marker `(index, term)`: entries at or below it are held
-    /// only when they provably match it.
-    pub snapshot: Option<(u64, u64)>,
-    /// Held entries by index.
-    pub entries: BTreeMap<u64, HaEntry>,
-}
-
-impl MemberLog {
-    fn holds(&self, idx: u64, entry: &HaEntry) -> bool {
-        self.entries
-            .get(&idx)
-            .is_some_and(|e| e.term == entry.term && e.raw == entry.raw)
-    }
-}
+/// One member's persisted Raft log (moved to [`rk_raft_store::ha::offline`], which also
+/// serves the HA cold save; re-exported so this oracle's API is unchanged).
+pub use rk_raft_store::ha::offline::MemberLog;
 
 /// Read-only offline WAL oracle across cluster member data directories.
 ///
@@ -535,12 +516,7 @@ pub fn dump_ha_wal(
         let scanned =
             WalWriter::scan_entries_read_only(&mut store, ChainBreakPolicy::TruncateToPrefix)
                 .map_err(|e| format!("scan HA WAL at `{}`: {e}", dir.display()))?;
-        members.push(MemberLog {
-            commit: scanned.commit,
-            hard_state_term: scanned.hard_state_term,
-            snapshot: scanned.snapshot,
-            entries: scanned.entries.into_iter().map(|e| (e.index, e)).collect(),
-        });
+        members.push(MemberLog::from_scan(scanned));
     }
     let merged = merge_ha_wal_entries(&members)?;
     encode_merged_wal_json(&merged)
@@ -548,200 +524,12 @@ pub fn dump_ha_wal(
 
 /// Reconstructs the committed Raft log `1..=bound` from every member's persisted log,
 /// emitting an entry only with evidence that it is committed, and failing closed
-/// (`Err`) whenever committed history cannot be proven.
-///
-/// * **Bound.** `bound = max(max_commit, established)`. `max_commit` is the highest
-///   commit index any member persisted. `established` is the highest index whose entry
-///   a quorum holds identically **with the current term** `max(durable hard-state term,
-///   highest entry term, highest snapshot term)` across members (a current-term entry
-///   on a majority is committed — Raft §5.4.2 — and so is its whole prefix). A
-///   majority-held entry of an older term above `max_commit` is never emitted: it can
-///   still be overwritten (Raft Figure 8), even when no entry of the newer term
-///   survived (only a hard state, i.e. a vote, records it).
-/// * **Snapshot authority.** A snapshot marker `(s, t)` on any member proves raft
-///   index `s` committed with term `t`, even when its holder no longer has the entry:
-///   an entry at `s` of any other term is contradicted and never emitted (nor does it
-///   certify its prefix), the matching entry is certified by the marker itself, and
-///   when no member retains it the merge fails closed.
-/// * **Evidence per index** `i <= bound`, member `m` holding entry `e`:
-///   (a) `i <= m.commit` (a member's log up to its own commit index is committed);
-///   (b) a quorum holds `e` identically (at a committed index two quorums intersect);
-///   (c) `m`'s certified entry at `i + 1` (Log Matching: an identical entry at `i + 1`
-///   proves an identical prefix). Every certified copy must be identical.
-/// * **Fail closed** when `max_commit` lies above every persisted entry and snapshot
-///   (a committed suffix is missing), when two members hold conflicting payloads for
-///   one `(index, term)`, when certified copies disagree, or when no member holds a
-///   certified copy of some committed index — e.g. history only covered by snapshots
-///   (recycled WAL prefixes) on every member. A single member's recycled prefix is
-///   fine as long as other members still prove that history.
+/// (`Err`) whenever committed history cannot be proven: every member of the cluster is
+/// given, so the quorum is a majority of `members`. The evidence rules (persisted
+/// commit, current-term quorum, snapshot markers, Log Matching) are documented on
+/// [`rk_raft_store::ha::offline::merge_committed`], which this calls from genesis.
 pub fn merge_ha_wal_entries(members: &[MemberLog]) -> Result<Vec<HaEntry>, String> {
-    let quorum = (members.len() / 2) + 1;
-    let max_commit = members.iter().map(|m| m.commit).max().unwrap_or(0);
-    let max_index = members
-        .iter()
-        .filter_map(|m| m.entries.last_key_value().map(|(i, _)| *i))
-        .max()
-        .unwrap_or(0);
-    let max_snapshot = members
-        .iter()
-        .filter_map(|m| m.snapshot.map(|(i, _)| i))
-        .max()
-        .unwrap_or(0);
-    if max_commit > max_index.max(max_snapshot) {
-        return Err(format!(
-            "persisted commit index {max_commit} lies above every persisted entry ({max_index}) \
-             and snapshot ({max_snapshot}): committed history is missing"
-        ));
-    }
-    let snapshot_terms = snapshot_marker_terms(members)?;
-    let max_term = current_term(members, &snapshot_terms);
-
-    // The entry a quorum holds identically at `idx`, if any.
-    let quorum_entry = |idx: u64| -> Option<&HaEntry> {
-        let mut candidates: Vec<(&HaEntry, usize)> = Vec::new();
-        for m in members {
-            if let Some(e) = m.entries.get(&idx) {
-                match candidates
-                    .iter_mut()
-                    .find(|(c, _)| c.term == e.term && c.raw == e.raw)
-                {
-                    Some((_, n)) => *n += 1,
-                    None => candidates.push((e, 1)),
-                }
-            }
-        }
-        candidates
-            .into_iter()
-            .find(|(_, n)| *n >= quorum)
-            .map(|(e, _)| e)
-    };
-    let established = (1..=max_index)
-        .rev()
-        .find(|&idx| quorum_entry(idx).is_some_and(|e| e.term == max_term))
-        .unwrap_or(0);
-    let bound = max_commit.max(established);
-
-    // Downward sweep: `certified[m]` = member `m`'s entry at `idx + 1` was certified.
-    let mut certified = vec![false; members.len()];
-    let mut out: Vec<HaEntry> = Vec::with_capacity(usize::try_from(bound).unwrap_or(0));
-    for idx in (1..=bound).rev() {
-        let quorum_copy = quorum_entry(idx);
-        let snapshot_term = snapshot_terms.get(&idx).copied();
-        let mut chosen: Option<&HaEntry> = None;
-        let mut contradicted: Option<u64> = None;
-        let mut next_certified = vec![false; members.len()];
-        for (k, m) in members.iter().enumerate() {
-            let Some(e) = m.entries.get(&idx) else {
-                continue;
-            };
-            if let Some(t) = snapshot_term {
-                if e.term != t {
-                    // Contradicted by a committed snapshot: never emitted, and it
-                    // certifies nothing below it either.
-                    contradicted = Some(e.term);
-                    continue;
-                }
-            }
-            let by_snapshot = snapshot_term == Some(e.term);
-            let by_chain = certified.get(k).copied().unwrap_or(false);
-            let by_quorum = quorum_copy.is_some_and(|q| m.holds(idx, q));
-            if !(idx <= m.commit || by_quorum || by_chain || by_snapshot) {
-                continue;
-            }
-            if let Some(c) = chosen {
-                if c.term != e.term || c.raw != e.raw {
-                    return Err(format!(
-                        "conflicting committed entries at raft index {idx} (terms {} and {})",
-                        c.term, e.term
-                    ));
-                }
-            }
-            chosen = Some(e);
-            if let Some(slot) = next_certified.get_mut(k) {
-                *slot = true;
-            }
-        }
-        check_log_matching(members, idx)?;
-        let Some(chosen) = chosen else {
-            if let (Some(t), Some(bad)) = (snapshot_term, contradicted) {
-                return Err(format!(
-                    "snapshot marker ({idx}, term {t}) contradicts held entries of term {bad} \
-                     and no member retains the committed entry at raft index {idx}"
-                ));
-            }
-            let snapshot_only = members
-                .iter()
-                .any(|m| m.snapshot.is_some_and(|(s, _)| idx <= s));
-            return Err(format!(
-                "no member holds a certified copy of committed raft index {idx} \
-                 (bound={bound}, max_commit={max_commit}, established={established}{})",
-                if snapshot_only {
-                    ", history only covered by snapshots"
-                } else {
-                    ""
-                }
-            ));
-        };
-        out.push(chosen.clone());
-        certified = next_certified;
-    }
-    out.reverse();
-    Ok(out)
-}
-
-/// Snapshot markers are committed evidence: `index -> term`, which every member's
-/// marker at that index must agree on.
-fn snapshot_marker_terms(members: &[MemberLog]) -> Result<BTreeMap<u64, u64>, String> {
-    let mut terms: BTreeMap<u64, u64> = BTreeMap::new();
-    for (s_idx, s_term) in members.iter().filter_map(|m| m.snapshot) {
-        if let Some(prev) = terms.insert(s_idx, s_term) {
-            if prev != s_term {
-                return Err(format!(
-                    "conflicting snapshot markers at raft index {s_idx} (terms {prev} and {s_term})"
-                ));
-            }
-        }
-    }
-    Ok(terms)
-}
-
-/// The cluster's current term as far as any durable evidence shows:
-/// `max(durable hard-state term, highest entry term, highest snapshot term)`.
-fn current_term(members: &[MemberLog], snapshot_terms: &BTreeMap<u64, u64>) -> u64 {
-    let max_entry_term = members
-        .iter()
-        .flat_map(|m| m.entries.values().map(|e| e.term))
-        .max()
-        .unwrap_or(0);
-    let max_hard_state_term = members.iter().map(|m| m.hard_state_term).max().unwrap_or(0);
-    let max_snapshot_term = snapshot_terms.values().copied().max().unwrap_or(0);
-    max_hard_state_term
-        .max(max_entry_term)
-        .max(max_snapshot_term)
-}
-
-/// Raft Log Matching: two members' entries at `idx` with the same term must be
-/// identical.
-fn check_log_matching(members: &[MemberLog], idx: u64) -> Result<(), String> {
-    for (a, ea) in members
-        .iter()
-        .filter_map(|m| m.entries.get(&idx))
-        .enumerate()
-    {
-        for eb in members
-            .iter()
-            .filter_map(|m| m.entries.get(&idx))
-            .skip(a + 1)
-        {
-            if ea.term == eb.term && ea.raw != eb.raw {
-                return Err(format!(
-                    "Raft Log Matching violation at index {idx}, term {}: conflicting payloads across members",
-                    ea.term
-                ));
-            }
-        }
-    }
-    Ok(())
+    merge_committed(members, (0, 0), (members.len() / 2) + 1)
 }
 
 fn encode_merged_wal_json(merged: &[HaEntry]) -> Result<String, String> {
