@@ -1,8 +1,11 @@
 //! `/containerLogs` read path: a golden digest of the exact bytes `kubectl logs` receives
 //! for a varied CRI fixture under every query shape (plain, `timestamps`, `tailLines`,
 //! `sinceTime`/`sinceSeconds`, `limitBytes`, `follow`), so read-path optimisations are
-//! proven byte-identical against the code they replace.
+//! proven byte-identical against the code they replace; plus a per-thread allocation
+//! probe (`CountingAlloc`) of the steady-state `poll_batch` that reads short lines.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::path::Path;
 
 use rk_kubelet_streaming::ConfinedLogTarget;
@@ -287,5 +290,141 @@ fn logs_read_path_output_bytes_golden() {
     assert_eq!(
         digest, GOLDEN,
         "logs read-path golden digest {digest:#018x}"
+    );
+}
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts allocations of the measuring thread only, so libtest's other threads never
+/// pollute a probe.
+struct CountingAlloc;
+
+#[inline]
+fn record_alloc() {
+    if COUNTING.try_with(Cell::get).unwrap_or(false) {
+        if let Ok(()) = ALLOCS.try_with(|c| c.set(c.get().saturating_add(1))) {}
+    }
+}
+
+// SAFETY: every method forwards unchanged to `System`, which upholds the
+// `GlobalAlloc` contract; the only extra work is per-thread counter updates.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        record_alloc();
+        // SAFETY: same `layout` contract as the caller's.
+        unsafe { System.alloc(l) }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: same `layout` contract as the caller's.
+        unsafe { System.dealloc(p, l) }
+    }
+
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        record_alloc();
+        // SAFETY: same `layout` contract as the caller's.
+        unsafe { System.alloc_zeroed(l) }
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
+        record_alloc();
+        // SAFETY: same `layout` contract as the caller's.
+        unsafe { System.realloc(p, l, new_size) }
+    }
+}
+
+#[global_allocator]
+static A: CountingAlloc = CountingAlloc;
+
+fn counting_start() {
+    ALLOCS.with(|c| c.set(0));
+    COUNTING.with(|on| on.set(true));
+}
+
+fn counting_stop() -> usize {
+    COUNTING.with(|on| on.set(false));
+    ALLOCS.with(Cell::get)
+}
+
+/// Short CRI lines read by one steady-state poll (well under one `BATCH_BYTES` read).
+const PROBE_LINES: u32 = 1000;
+
+fn short_lines(n: u32) -> Vec<u8> {
+    let mut f = Vec::new();
+    for i in 0..n {
+        let stream = if i % 4 == 0 { "stderr" } else { "stdout" };
+        rec(
+            &mut f,
+            &format!("2026-12-07T10:00:00.{i:09}Z"),
+            stream,
+            "F",
+            format!("steady state line {i}").as_bytes(),
+        );
+    }
+    f
+}
+
+/// Allocations (incl. reallocs) of the single `poll_batch` that reads [`PROBE_LINES`]
+/// short records under `opts`; the open, the fixture and the drop are not counted.
+fn poll_allocs(opts: LogOptions) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    let target = write_target(dir.path(), "default_probe_uid", &short_lines(PROBE_LINES));
+    let (mut follower, initial) = LogFollower::open_confined(target, opts, fixed_now()).unwrap();
+    assert!(initial.is_empty());
+    counting_start();
+    let batch = follower.poll_batch();
+    let n = counting_stop();
+    let batch = batch.unwrap();
+    assert_eq!(
+        batch.chunks.len(),
+        usize::try_from(PROBE_LINES).unwrap(),
+        "one chunk per line, all lines in one poll"
+    );
+    let last = batch.chunks.last().unwrap();
+    assert!(last.ends_with(b"steady state line 999\n"));
+    n
+}
+
+/// `kubectl logs -f` (default flags): allocations of one poll over [`PROBE_LINES`] lines.
+#[test]
+fn logs_follow_poll_allocs_probe() {
+    let n = poll_allocs(LogOptions {
+        follow: true,
+        ..LogOptions::default()
+    });
+    const LOG_FOLLOW_POLL_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= LOG_FOLLOW_POLL_ALLOCS_BUDGET,
+        "LOG_FOLLOW_POLL_ALLOCS measured {n}"
+    );
+}
+
+/// `kubectl logs -f --timestamps`: allocations of one poll over [`PROBE_LINES`] lines.
+#[test]
+fn logs_follow_timestamps_poll_allocs_probe() {
+    let n = poll_allocs(LogOptions {
+        follow: true,
+        timestamps: true,
+        ..LogOptions::default()
+    });
+    const LOG_FOLLOW_TS_POLL_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= LOG_FOLLOW_TS_POLL_ALLOCS_BUDGET,
+        "LOG_FOLLOW_TS_POLL_ALLOCS measured {n}"
+    );
+}
+
+/// `kubectl logs` (no follow): allocations of the one poll that reads the whole file.
+#[test]
+fn logs_snapshot_poll_allocs_probe() {
+    let n = poll_allocs(LogOptions::default());
+    const LOG_SNAPSHOT_POLL_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= LOG_SNAPSHOT_POLL_ALLOCS_BUDGET,
+        "LOG_SNAPSHOT_POLL_ALLOCS measured {n}"
     );
 }
