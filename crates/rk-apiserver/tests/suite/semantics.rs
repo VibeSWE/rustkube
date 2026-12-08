@@ -4813,6 +4813,7 @@ mod r2_audit_batch4 {
             inner: MvccCacher::new(),
             leader_ahead: AtomicU64::new(0),
             read_index_calls: AtomicUsize::new(0),
+            fail_read_index: AtomicBool::new(false),
         };
         let a = ApiPipeline::new(store);
         assert_eq!(
