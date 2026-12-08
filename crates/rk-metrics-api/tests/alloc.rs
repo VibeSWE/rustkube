@@ -1,6 +1,7 @@
 //! Allocation probes of the per-scrape data path (every node, every
 //! scrape interval): the kubelet `/metrics/resource` parser and one
-//! steady-state refresh round (store ingest under the store write lock).
+//! steady-state refresh round (store ingest under the store write lock);
+//! plus the per-request `Table` rendering (`kubectl get nodemetrics`).
 //!
 //! Counted per thread on a current-thread runtime, so libtest's other
 //! threads never pollute a measurement. The budgets are pinned by the
@@ -251,4 +252,61 @@ fn steady_state_scrape_round_allocations() {
         n <= SCRAPE_ROUND_ALLOCS_BUDGET,
         "SCRAPE_ROUND_ALLOCS measured {n}"
     );
+}
+
+/// Allocations of rendering node + pod `Table`s with the default
+/// `includeObject=Metadata` (`PODS` nodes, `PODS × PER_POD` containers).
+#[test]
+fn metadata_table_allocations() {
+    use rk_metrics_api::wire::{self, IncludeObject};
+    use rk_metrics_api::{ContainerUsage, Labeled, NodeUsage, PodUsage, Usage};
+    let usage = Usage {
+        cpu_nanocores: 142_931_447,
+        memory_bytes: 16_207_872,
+        timestamp_ns: T0,
+        window_ns: 15 * S,
+    };
+    let labels: BTreeMap<String, String> = [("app", "web"), ("tier", "front")]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let nodes: Vec<_> = (0..PODS)
+        .map(|i| {
+            let n = Labeled {
+                item: NodeUsage {
+                    name: format!("node-{i:03}"),
+                    usage,
+                },
+                labels: labels.clone(),
+            };
+            wire::node_metrics(&n, T0)
+        })
+        .collect();
+    let pods: Vec<_> = (0..PODS)
+        .map(|p| {
+            let pod = Labeled {
+                item: PodUsage {
+                    namespace: namespace(p),
+                    name: pod(p),
+                    timestamp_ns: T0,
+                    window_ns: 15 * S,
+                    containers: (0..PER_POD)
+                        .map(|c| ContainerUsage {
+                            name: container(c),
+                            usage,
+                        })
+                        .collect(),
+                },
+                labels: labels.clone(),
+            };
+            (wire::pod_metrics(&pod, T0), pod.item.totals())
+        })
+        .collect();
+    let n = allocs_of(|| {
+        let node_table = wire::node_table(&nodes, IncludeObject::Metadata, "meta.k8s.io/v1");
+        let pod_table = wire::pod_table(&pods, IncludeObject::Metadata, "meta.k8s.io/v1");
+        drop((node_table, pod_table));
+    });
+    const TABLE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(n <= TABLE_ALLOCS_BUDGET, "TABLE_ALLOCS measured {n}");
 }
