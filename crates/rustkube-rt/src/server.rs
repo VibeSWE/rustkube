@@ -335,6 +335,14 @@ impl Conns {
         self.slots.get_mut(i).and_then(Option::take)
     }
 
+    /// Upper bound (exclusive) of connection slot indices; slots below it may be
+    /// closed. Lets the per-wakeup tick walk the table without collecting
+    /// [`Self::indices`].
+    #[must_use]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
     /// Indices of open connections.
     #[must_use]
     pub fn indices(&self) -> Vec<usize> {
@@ -513,6 +521,27 @@ mod tests {
         let (a, _b) = pair();
         assert_eq!(t.insert(Conn::new(a, (0, 0))), Some(3));
         assert_eq!(t.len(), MAX_CONNS);
+    }
+
+    /// The tick walks `0..slot_count()` in place: that visits exactly the open
+    /// connections `indices()` lists, holes included.
+    #[test]
+    fn slot_range_covers_exactly_the_open_indices() {
+        let mut t = Conns::default();
+        assert_eq!(t.slot_count(), 0);
+        let mut keep = Vec::new();
+        for _ in 0..5 {
+            let (a, b) = pair();
+            keep.push(b);
+            assert!(t.insert(Conn::new(a, (0, 0))).is_some());
+        }
+        assert!(t.take(1).is_some());
+        assert!(t.take(4).is_some());
+        let walked: Vec<usize> = (0..t.slot_count())
+            .filter(|&i| t.get(i).is_some())
+            .collect();
+        assert_eq!(walked, t.indices());
+        assert_eq!(walked, [0, 2, 3]);
     }
 
     fn spawn_sleeper() -> (std::process::Child, OwnedFd) {
