@@ -3250,7 +3250,7 @@
   - rk-proxy-ebpf
   deliverable: The Phase 0 harness re-run on RustKube with an equivalent workload and a side-by-side report.
   exit_criteria:
-  - 3-node PSS <= 96 MiB hard gate
+  - 3-node PSS <= 384 MiB hard gate
   - API p95 write <= 50 ms normal
   - per-pod overhead < 1 MiB
   effort: M
@@ -3275,7 +3275,7 @@
   deliverable: The exact binary from scripts/build-release.sh (PGO + post-link layout) passes ADR-024 efficiency gates, conformance and chaos
     runs under load.
   exit_criteria:
-  - 3-node PSS <= 96 MiB hard ceiling (target 58-70 MiB)
+  - 3-node PSS <= 384 MiB hard ceiling (user decision 2026-12-08; was 96 MiB)
   - BPF maps <= 2 MiB/node
   - idle wakeups < 6/s, sched_yield == 0
   - 'binary size <= 48 MiB full server / agent <= 25 MiB (user decision 2026-12-08)'

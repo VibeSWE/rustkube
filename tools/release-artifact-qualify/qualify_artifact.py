@@ -160,8 +160,8 @@ EVIDENCE_SCHEMA = "rustkube.release-evidence/v1"
 EVIDENCE_KINDS: tuple[str, ...] = ("pgo-provenance", "conformance", "chaos", "three-node-efficiency")
 REQUIRED_GATE_EVIDENCE: tuple[str, ...] = ("tarball", "sbom") + EVIDENCE_KINDS
 THREE_NODE_COUNT = 3
-# "3-node PSS <= 96 MiB hard ceiling": the SUM of the three control-plane nodes' PSS, not per node.
-MAX_CLUSTER_PSS_MIB = 96.0
+# "3-node PSS <= 384 MiB hard ceiling": the SUM of the three control-plane nodes' PSS, not per node.
+MAX_CLUSTER_PSS_MIB = 384.0
 MAX_BPF_MAPS_MIB_PER_NODE = 2.0  # "BPF maps <= 2 MiB/node"
 MAX_IDLE_WAKEUPS_PER_S = 6.0  # "idle wakeups < 6/s" (strict)
 MAX_SCHED_YIELD = 0  # "sched_yield == 0"
@@ -2955,7 +2955,7 @@ def verify_evidence(kind: str, doc: Any, artifact_digest: str | None) -> list[tu
                     out.append(("evidence-budget", f"node {i} idle wakeups {wk}/s >= {MAX_IDLE_WAKEUPS_PER_S}/s"))
                 if sy > MAX_SCHED_YIELD:
                     out.append(("evidence-budget", f"node {i} sched_yield {sy} != {MAX_SCHED_YIELD}"))
-            # The 96 MiB ceiling is for the whole 3-node control plane: SUM of the per-node PSS.
+            # The 384 MiB ceiling is for the whole 3-node control plane: SUM of the per-node PSS.
             if len(pss_values) == THREE_NODE_COUNT:
                 cluster_pss = math.fsum(pss_values)
                 if cluster_pss > MAX_CLUSTER_PSS_MIB:
