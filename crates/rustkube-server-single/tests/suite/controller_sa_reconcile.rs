@@ -429,9 +429,10 @@ async fn v13_store_gains_sa_subjects_keeps_legacy_users_and_operator_choices() {
             let got = Box::pin(get_binding(&remote, name)).await;
             let ops = user("f030-ops");
             let want = match name {
-                ROLE_SA_CONTROLLER => vec![sa.clone()],
-                // F-041: recreated as exactly the stock binding.
-                ROLE_NAMESPACE_CONTROLLER => vec![sa.clone()],
+                // SA controller: recreated by the V13 legacy-role rename.
+                // Namespace controller: custom roleRef, so recreated as
+                // exactly the stock binding (F-041).
+                ROLE_SA_CONTROLLER | ROLE_NAMESPACE_CONTROLLER => vec![sa.clone()],
                 ROLE_DEVICE_TAINT_EVICTION_CONTROLLER => vec![legacy.clone(), ops],
                 _ => vec![legacy.clone(), sa.clone()],
             };
