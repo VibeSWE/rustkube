@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Policy-18 release-candidate manifest tool (`cut`, `verify`, `record`, `--self-test`).
+#
+# Usage:
+#   tools/release-candidate/run.sh cut --rc-id rc1 [--commit t3/wave5-batch] [--builder colab|gboat]
+#   tools/release-candidate/run.sh verify --rc <manifest.json> --bin-dir <dir> [--binaries a,b]
+#   tools/release-candidate/run.sh record --rc <manifest.json> --gate <id> --verdict PASS|FAIL|INCOMPLETE --log-ref <ref>
+#   tools/release-candidate/run.sh --self-test
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+
+if [[ "${1:-}" == "--self-test" ]]; then
+    shift
+    for opt in "" "-O" "-OO"; do
+        echo "==> [release-candidate] unit tests (python3 ${opt:--O0})"
+        # shellcheck disable=SC2086
+        python3 -I -B $opt -m unittest discover -s "$script_dir" -p 'test_unit.py' -v "$@"
+    done
+    exit 0
+fi
+
+exec python3 -I -B "$script_dir/rc.py" "$@"
