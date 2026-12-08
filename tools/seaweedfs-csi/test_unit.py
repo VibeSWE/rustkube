@@ -1083,9 +1083,16 @@ def k_pv_reclaim_codes(m: Any) -> None:
 def k_backing_dir(m: Any) -> None:
     pv = {"spec": {"csi": {"volumeHandle": "pvc-1"}}}
     expect(m.backing_filer_dir(pv) == "/buckets/pvc-1", "default /buckets/<handle>")
+    pv_rooted = {"spec": {"csi": {"volumeHandle": "/buckets/pvc-1"}}}
+    expect(m.backing_filer_dir(pv_rooted) == "/buckets/pvc-1", "already-rooted /buckets/<handle> not doubled")
+    pv_rooted_slash = {"spec": {"csi": {"volumeHandle": "/buckets/pvc-1/"}}}
+    expect(m.backing_filer_dir(pv_rooted_slash) == "/buckets/pvc-1", "trailing slash stripped on rooted handle")
     pv["spec"]["csi"]["volumeAttributes"] = {"path": "/custom/dir/"}
     expect(m.backing_filer_dir(pv) == "/custom/dir", "volumeAttributes.path wins")
     expect_raises(m, lambda: m.backing_filer_dir({"spec": {"csi": {}}}), "")
+    expect_raises(m, lambda: m.backing_filer_dir({"spec": {"csi": {"volumeHandle": "/buckets"}}}), "")
+    expect_raises(m, lambda: m.backing_filer_dir({"spec": {"csi": {"volumeHandle": "//buckets/pvc-1"}}}), "")
+    expect_raises(m, lambda: m.backing_filer_dir({"spec": {"csi": {"volumeHandle": "/buckets/../etc/passwd"}}}), "")
     expect_raises(m, lambda: m.backing_filer_dir({"spec": {"csi": {"volumeAttributes": {"path": "/"}}}}), "")
 
 

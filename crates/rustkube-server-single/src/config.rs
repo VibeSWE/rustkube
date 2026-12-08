@@ -44,6 +44,10 @@ pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_COMPACTION_INTERVAL: Duration = rk_apiserver::DEFAULT_COMPACTION_INTERVAL;
 /// Default `--compaction-retention` (upstream `etcd` / `kube-apiserver` retention: `5m`).
 pub const DEFAULT_COMPACTION_RETENTION: Duration = rk_apiserver::DEFAULT_COMPACTION_RETENTION;
+/// Default `--event-ttl` (upstream `kube-apiserver` default: `1h`).
+pub const DEFAULT_EVENT_TTL: Duration = rk_apiserver::DEFAULT_EVENT_TTL;
+/// Maximum supported `--event-ttl` (`u32::MAX` seconds, matching storage TTL encoding).
+pub const MAX_EVENT_TTL: Duration = Duration::from_secs(u32::MAX as u64);
 /// Default ClusterIP range (`10.96.0.0/12`, matching
 /// [`rk_apiserver::alloc::DEFAULT_SERVICE_CIDR`]).
 pub const APISERVER_SERVICE_RANGE: Ipv4Cidr = Ipv4Cidr {
@@ -562,6 +566,11 @@ pub struct ServerConfig {
     /// state lives under `<data-dir>/csi-local`, CSI targets under
     /// `<data-dir>/kubelet/csi`.
     pub local_csi: bool,
+    /// K3s local-path storage root guarded by [`crate::csi::LocalCsi::open`];
+    /// defaults to [`crate::csi::K3S_LOCAL_PATH_STORAGE_ROOT`] in production
+    /// and is overridden only by tests.
+    #[doc(hidden)]
+    pub k3s_storage_root: PathBuf,
     /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
     pub agent_join: Option<AgentJoin>,
     /// Enables anonymous requests to the secure API server port
@@ -614,6 +623,9 @@ pub struct ServerConfig {
     /// interval and `5m` retention; setting `interval = 0` disables periodic
     /// compaction.
     pub compaction: rk_apiserver::CompactionConfig,
+    /// Storage TTL for Kubernetes Events (`--event-ttl`, upstream
+    /// `kube-apiserver` default `1h`; `0` disables expiry).
+    pub event_ttl: Duration,
     /// Serve `apiregistration.k8s.io/v1` `APIService`s and proxy remote
     /// group-versions to extension API servers (the aggregation layer,
     /// default on like upstream `kube-apiserver`). A user `APIService` such
@@ -878,6 +890,7 @@ impl ServerConfig {
             external_rt_cgroup_parent: None,
             rt_pod_cgroup_root: None,
             local_csi: true,
+            k3s_storage_root: PathBuf::from(crate::csi::K3S_LOCAL_PATH_STORAGE_ROOT),
             agent_join: None,
             anonymous_auth: true,
             kubelet_port: 0,
@@ -886,6 +899,7 @@ impl ServerConfig {
             service_account_jwks_uri: None,
             allow_insecure_apiservice_tls: false,
             compaction: rk_apiserver::CompactionConfig::default(),
+            event_ttl: DEFAULT_EVENT_TTL,
             enable_aggregation: true,
             aggregation_resolver: None,
             psa_exemptions: rk_admission::PodSecurityExemptions::default(),
@@ -1231,11 +1245,7 @@ impl ServerConfig {
                 return Err(err_config("--kubelet-cert-ttl-secs must be >= 600"));
             }
         }
-        if self.wal.slots < 2 || self.wal.segment_bytes < (1 << 20) {
-            return Err(err_config(
-                "WAL ring needs >= 2 segments of >= 1 MiB (--wal-segment-mib)",
-            ));
-        }
+        self.validate_wal()?;
         let mut seen_issuers: Vec<&str> = Vec::with_capacity(self.service_account_issuers.len());
         for iss in &self.service_account_issuers {
             rk_authn::validate_service_account_issuer(iss)
@@ -1271,6 +1281,35 @@ impl ServerConfig {
             return Err(err_config(
                 "--admission-webhook-client-cert and --admission-webhook-client-key must be set together",
             ));
+        }
+        self.validate_event_ttl()
+    }
+
+    fn validate_wal(&self) -> Result<(), ServerError> {
+        if self.wal.slots < 2 || self.wal.segment_bytes < (1 << 20) {
+            return Err(err_config(
+                "WAL ring needs >= 2 segments of >= 1 MiB (--wal-segment-mib)",
+            ));
+        }
+        if self.wal.segment_bytes > rk_wal::MAX_SEGMENT_LEN {
+            return Err(err_config(format!(
+                "--wal-segment-mib must be <= {} (rk-wal MAX_SEGMENT_LEN)",
+                rk_wal::MAX_SEGMENT_LEN >> 20
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_event_ttl(&self) -> Result<(), ServerError> {
+        if !self.event_ttl.is_zero()
+            && (self.event_ttl < Duration::from_secs(1) || self.event_ttl.subsec_nanos() != 0)
+        {
+            return Err(err_config(
+                "--event-ttl must be 0 or a whole number of seconds >= 1s (e.g. 1h, 30m, 60s)",
+            ));
+        }
+        if self.event_ttl > MAX_EVENT_TTL {
+            return Err(err_config("--event-ttl exceeds maximum supported duration"));
         }
         Ok(())
     }

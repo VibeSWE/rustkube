@@ -29,6 +29,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use rk_api_core::core_v1 as v1;
@@ -65,13 +66,17 @@ use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
     ContainerConfig, ContainerInfo, ContainerRunState, ImageRef, ImageService, Mount,
     NetworkAttachment, PodNamespaceModes, PodNetwork, PodRuntime, RegistryAuth, SandboxConfig,
-    SandboxInfo, TeardownHold, VolumeHandle, container_id, redact_credentials,
+    SandboxInfo, SandboxNetworkMode, TeardownHold, VolumeHandle, container_id, redact_credentials,
 };
 use crate::status::{
     ContainerView, PodStatusInput, PodStatusMemo, is_sidecar, is_terminal_phase,
     regular_containers_done, rejected_pod_status, restart_policy,
 };
 use crate::termination_order::TerminationOrdering;
+use crate::volume_expansion::{
+    ClaimVolume, ExpansionKey, ExpansionReport, NodeExpansionMemo, claim_volumes,
+    expand_claim_volume,
+};
 use crate::volumes::{
     ImageVolume, PodVolumes, VolumeManager, VolumeSources, container_mounts,
     fetch_volume_sources_with, forced_read_only, plan_volumes,
@@ -581,6 +586,18 @@ struct PodState {
     next_wake: Option<Duration>,
     /// Next periodic rematerialisation of mutable volumes.
     volumes_refresh_at: Option<Instant>,
+    /// Mount-time CSI node expansion ([`crate::volume_expansion`]) still
+    /// owed after the last fresh volume setup: the sandbox (and so every
+    /// container) waits for it, like upstream's uncertain mount.
+    mount_expansion_pending: bool,
+    /// Per published claim volume (pod volume name, PV UID, claim UID):
+    /// node-local expansion memory of the current publication (size
+    /// applied on this node, terminal outcomes, final errors); reset by
+    /// every fresh volume setup, stale keys dropped on every pass.
+    expansion: HashMap<ExpansionKey, NodeExpansionMemo>,
+    /// Per pod volume: last online node-expansion error reported (an
+    /// unchanged error is not re-recorded on every refresh).
+    expansion_error: HashMap<String, String>,
     /// Back-off after a failed bound-token refresh (`None` = no failure).
     token_retry: Option<(Instant, Duration)>,
     /// Containers killed by a failed liveness / startup probe (restarted
@@ -1657,6 +1674,11 @@ impl<E: KubeletEnv> Worker<E> {
             }
             if periodic_due {
                 self.st.volumes_refresh_at = Some(now + self.sh.config.volume_refresh_interval);
+                if !self.st.mount_expansion_pending {
+                    // Online expansion of the running pod's CSI claims
+                    // (errors are recorded per volume, never fatal here).
+                    Box::pin(self.expand_claim_volumes(true)).await.ok();
+                }
             }
         }
         if let Some(at) = self.st.volumes_refresh_at {
@@ -1720,13 +1742,13 @@ impl<E: KubeletEnv> Worker<E> {
 
     async fn setup_volumes(&mut self) -> Result<bool> {
         if self.st.volumes.is_some() {
-            return Ok(true);
+            return Ok(Box::pin(self.expand_on_mount()).await);
         }
         // The image-GC gate is held SHARED from the image-volume pull until
         // the setup below persisted the ownership records (the GC roots):
         // image GC never sweeps a layer pulled for a volume in between.
         let sh = Arc::clone(&self.sh);
-        let _publication = if has_image_volumes(&self.pod) {
+        let publication = if has_image_volumes(&self.pod) {
             Some(sh.image_gc_gate.read().await)
         } else {
             None
@@ -1802,7 +1824,12 @@ impl<E: KubeletEnv> Worker<E> {
                 self.st.sources_stale = false;
                 self.st.volumes_refresh_at =
                     Some(Instant::now() + self.sh.config.volume_refresh_interval);
-                Ok(true)
+                self.st.mount_expansion_pending = true;
+                self.st.expansion.clear();
+                // The ownership records are persisted: release the image-GC
+                // gate before any (minutes-long) expansion RPC / API retry.
+                drop(publication);
+                Ok(Box::pin(self.expand_on_mount()).await)
             }
             Err(e) => {
                 let msg = format!("MountVolume.SetUp failed: {}", e.detail());
@@ -1812,6 +1839,144 @@ impl<E: KubeletEnv> Worker<E> {
                 Ok(false)
             }
         }
+    }
+
+    /// Upstream mount-time node expansion (`expandVolumeDuringMount`), owed
+    /// once after every fresh volume setup: `false` (sandbox retried with
+    /// back-off, `FailedMount` recorded) while it fails, so no container
+    /// starts on a volume whose node expansion is still pending.
+    async fn expand_on_mount(&mut self) -> bool {
+        if !self.st.mount_expansion_pending {
+            return true;
+        }
+        match Box::pin(self.expand_claim_volumes(false)).await {
+            Ok(()) => {
+                self.st.mount_expansion_pending = false;
+                true
+            }
+            Err(e) => {
+                let msg = format!(
+                    "MountVolume.Setup failed while expanding volume: {}",
+                    e.detail()
+                );
+                self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                    .await;
+                self.retry_sandbox();
+                false
+            }
+        }
+    }
+
+    /// CSI node expansion + `pvc/status` reconciliation of every CSI-bound
+    /// `persistentVolumeClaim` volume of the pod
+    /// ([`crate::volume_expansion::expand_claim_volume`]); `online`: the pod
+    /// is running (failures are recorded as `VolumeResizeFailed`).
+    ///
+    /// # Errors
+    /// The first volume's retryable failure (every volume is attempted).
+    async fn expand_claim_volumes(&mut self, online: bool) -> Result<()> {
+        let Some(sources) = self.st.sources.clone() else {
+            return Ok(());
+        };
+        let mut first: Option<Error> = None;
+        let mut memos = core::mem::take(&mut self.st.expansion);
+        for vol in claim_volumes(&self.pod, &sources) {
+            let key = vol.expansion_key();
+            let mut memo = memos.remove(&key).unwrap_or_default();
+            let (vols, uid, name) = (
+                Arc::clone(&self.sh.deps.volumes),
+                self.uid.clone(),
+                vol.volume.clone(),
+            );
+            let supported = {
+                let (vols, uid, name) = (Arc::clone(&vols), uid.clone(), name.clone());
+                move || {
+                    let (vols, uid, name) = (Arc::clone(&vols), uid.clone(), name.clone());
+                    async move {
+                        tokio::task::spawn_blocking(move || vols.csi_expand_supported(&uid, &name))
+                            .await
+                            .map_err(|e| {
+                                err(ErrorKind::Volume, format!("volume capability task: {e}"))
+                            })
+                            .and_then(|r| r)
+                    }
+                }
+            };
+            let expand = move |bytes: i64, secrets: BTreeMap<String, String>| {
+                let (vols, uid, name) = (Arc::clone(&vols), uid.clone(), name.clone());
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        vols.expand_csi(&uid, &name, bytes, &secrets)
+                    })
+                    .await
+                    .map_err(|e| err(ErrorKind::Volume, format!("volume expansion task: {e}")))
+                    .and_then(|r| r)
+                }
+            };
+            let now = self.sh.deps.clock.now();
+            let (client, ctx) = (&*self.sh.deps.client, &self.sh.ctx);
+            let fut = expand_claim_volume(client, ctx, &vol, &mut memo, now, supported, expand);
+            let res = Box::pin(fut).await;
+            self.st.expansion.insert(key, memo);
+            match res {
+                Ok(report) => {
+                    self.st.expansion_error.remove(&vol.volume);
+                    self.report_expansion(&vol, &report).await;
+                }
+                Err(e) => {
+                    let repeated = self
+                        .st
+                        .expansion_error
+                        .get(&vol.volume)
+                        .is_some_and(|last| last == e.detail());
+                    if online && !repeated {
+                        let msg = format!(
+                            "NodeExpandVolume.NodeExpandVolume failed for volume {:?}: {}",
+                            vol.csi.pv_name,
+                            e.detail()
+                        );
+                        self.record("", EventType::Warning, reason::VOLUME_RESIZE_FAILED, &msg)
+                            .await;
+                    }
+                    self.st
+                        .expansion_error
+                        .insert(vol.volume.clone(), e.detail().to_owned());
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Events for one [`ExpansionReport`] (upstream
+    /// `FileSystemResizeSuccessful` / `FileSystemResizeFailed`).
+    async fn report_expansion(&mut self, vol: &ClaimVolume, report: &ExpansionReport) {
+        let pv = &vol.csi.pv_name;
+        let (ty, why, msg) = match report {
+            ExpansionReport::Expanded { .. } => (
+                EventType::Normal,
+                reason::FILE_SYSTEM_RESIZE_SUCCESSFUL,
+                format!(
+                    "MountVolume.NodeExpandVolume succeeded for volume {pv:?} {}",
+                    self.sh.config.node_name
+                ),
+            ),
+            ExpansionReport::ReadOnly { .. } => (
+                EventType::Warning,
+                reason::FILE_SYSTEM_RESIZE_FAILED,
+                format!(
+                    "MountVolume.NodeExpandVolume failed for volume {pv:?} requested read-only \
+                     file system"
+                ),
+            ),
+            ExpansionReport::FailedPrecondition { message, .. } => (
+                EventType::Warning,
+                reason::VOLUME_RESIZE_FAILED,
+                format!("MountVolume.NodeExpandVolume failed for volume {pv:?}: {message}"),
+            ),
+            _ => return,
+        };
+        self.record("", ty, why, &msg).await;
     }
 
     /// KEP-4639 (`image` volumes, GA in 1.35): resolves the image of every
@@ -4659,6 +4824,21 @@ impl<E: KubeletEnv> Worker<E> {
         } else if !Box::pin(self.release_container_filesystems()).await {
             ok = false;
         }
+        if !messages_final {
+            // Keep cached volume handles and mounted volumes intact until a
+            // retry reads and publishes the container's volume-backed
+            // termination message (`write_terminating_status`).
+            return false;
+        }
+        // Release every cached `O_PATH` `VolumeHandle` this worker holds on
+        // the pod's volume / CSI mounts BEFORE `vols.teardown(&uid)`, so CSI
+        // `NodeUnpublishVolume` (`umount`) is never blocked with `EBUSY` by
+        // the kubelet process itself.
+        self.st.volumes = None;
+        self.st.resolv_conf = None;
+        self.st.etc_hosts = None;
+        self.st.etc_hosts_ips = None;
+        self.st.term_sources.clear();
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
         let torn = tokio::task::spawn_blocking(move || vols.teardown(&uid)).await;
@@ -5378,20 +5558,48 @@ pub(crate) async fn teardown_pod_runtime<E: KubeletEnv, C: Send + Sync + 'static
 }
 
 /// CNI `DEL` of a pod known only to the runtime / host (orphan sweep,
-/// owned-runtime shutdown — online and offline), skipped for a sandbox its
-/// backend records as `hostNetwork` ([`PodRuntime::sandbox_host_network`]):
-/// such a pod never had a CNI attachment, and a `DEL` without one would run
-/// the node's default plugin chain (Astra R1 BLOCKER #2). An unreadable
-/// record fails the step (retried), never guesses either way.
+/// owned-runtime shutdown — online and offline).
+///
+/// Mirrors upstream kubelet checkpointing `hostNetwork` in sandbox config and
+/// skipping CNI teardown for host-network sandboxes (Astra R1 BLOCKER #2 +
+/// post-merge P0 on `cbc51413`):
+/// 1. If the checkpointed allocation record marks `pod_uid` as `hostNetwork`
+///    ([`crate::allocation::AllocationManager::is_host_network`]), skip CNI
+///    `DEL` — this survives sandbox removal when checkpoint persistence fails
+///    and triggers a retry sweep.
+/// 2. Otherwise consult the runtime's on-host network mode
+///    ([`PodRuntime::sandbox_network_mode`]):
+///    - [`SandboxNetworkMode::Host`] skips CNI `DEL`.
+///    - [`SandboxNetworkMode::Unknown`] (e.g. a retry sweep after sandbox
+///      teardown already removed the marker, or a legacy checkpoint without a
+///      sandbox/netns pin) **also** skips CNI `DEL` as a fail-safe default and
+///      records the skip in `unknown_network_mode_skips` — a missing marker
+///      must NEVER be read as "pod network" and invoke the default CNI plugin.
+///    - Only [`SandboxNetworkMode::Pod`] invokes CNI `DEL`.
+/// 3. An unreadable on-host marker fails the step (`Err`, retried), never
+///    guesses either way.
 async fn release_api_less_pod_network<E: KubeletEnv>(
     sh: &Shared<E>,
     pod_uid: &str,
     hold: TeardownHold,
 ) -> Result<()> {
-    let rt = &sh.deps.runtime;
-    if rt.sandbox_host_network(pod_uid).await? {
+    if sh.alloc.is_host_network(pod_uid) {
         drop(hold);
         return Ok(());
+    }
+    let rt = &sh.deps.runtime;
+    match rt.sandbox_network_mode(pod_uid).await? {
+        SandboxNetworkMode::Host => {
+            drop(hold);
+            return Ok(());
+        }
+        SandboxNetworkMode::Unknown => {
+            sh.unknown_network_mode_skips
+                .fetch_add(1, Ordering::Relaxed);
+            drop(hold);
+            return Ok(());
+        }
+        SandboxNetworkMode::Pod => {}
     }
     let att = NetworkAttachment {
         pod_uid: pod_uid.to_owned(),

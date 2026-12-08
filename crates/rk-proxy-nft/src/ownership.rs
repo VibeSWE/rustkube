@@ -45,6 +45,13 @@ impl TableOwnership {
     /// the table, other socket errors as classified by
     /// [`NftError::from_os_errno`].
     pub fn acquire(table: &str) -> Result<Self, NftError> {
+        Self::acquire_named(&format!("{OWNERSHIP_NAME_PREFIX}{table}"), table)
+    }
+
+    /// Binds the abstract lock socket `lock_name` as the ownership of
+    /// `inet <table>` ([`Self::acquire`], or a fake ruleset's own lock:
+    /// [`crate::FakeNftBackend::acquire_table_ownership`]).
+    pub(crate) fn acquire_named(lock_name: &str, table: &str) -> Result<Self, NftError> {
         if table.is_empty() || table.len() > 64 || table.contains('\0') {
             return Err(NftError::new(
                 NftErrorKind::InvalidInput,
@@ -59,8 +66,7 @@ impl TableOwnership {
             None,
         )
         .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "table ownership socket"))?;
-        let name = format!("{OWNERSHIP_NAME_PREFIX}{table}");
-        let addr = SocketAddrUnix::new_abstract_name(name.as_bytes()).map_err(|e| {
+        let addr = SocketAddrUnix::new_abstract_name(lock_name.as_bytes()).map_err(|e| {
             NftError::from_os_errno(e, NftErrorKind::InvalidInput, "table ownership name")
         })?;
         match rustix::net::bind(&lock, &addr) {
@@ -109,5 +115,31 @@ mod tests {
         drop((again, other));
         assert!(TableOwnership::acquire("").is_err());
         assert!(TableOwnership::acquire(&"x".repeat(65)).is_err());
+    }
+
+    /// A [`FakeNftBackend`]-scoped lock is exclusive per `(backend
+    /// instance, table)`, independent of other fake instances and of the
+    /// real per-netns lock, and released on drop.
+    #[test]
+    fn fake_backend_ownership_is_scoped_to_the_backend_instance() {
+        use crate::FakeNftBackend;
+
+        let t = "rustkube_proxy";
+        let (a, b) = (FakeNftBackend::new(), FakeNftBackend::new());
+        let own_a = a.acquire_table_ownership(t).unwrap();
+        assert_eq!(own_a.table(), t);
+        let e = a.acquire_table_ownership(t).unwrap_err();
+        assert!(
+            e.to_string().contains("owned by another live rk-proxy"),
+            "{e}"
+        );
+        // Another fake ruleset, another table of the same one: independent.
+        let own_b = b.acquire_table_ownership(t).unwrap();
+        let other = a.acquire_table_ownership("rustkube_proxy_b").unwrap();
+        drop(own_a);
+        let again = a.acquire_table_ownership(t).unwrap();
+        drop((again, own_b, other));
+        assert!(a.acquire_table_ownership("").is_err());
+        assert!(a.acquire_table_ownership(&"x".repeat(65)).is_err());
     }
 }

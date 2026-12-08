@@ -1859,11 +1859,20 @@ def pv_owned_by_run(pv: Any, names: RunNames, pvc_uid: str) -> bool:
 
 def backing_filer_dir(pv: Any) -> str:
     """Filer directory backing a SeaweedFS CSI PV: volumeAttributes.path, else
-    the driver's default `/buckets/<volumeHandle>` (controllerserver.go)."""
+    volumeHandle directly when already rooted (e.g. `/buckets/<id>` in
+    seaweedfs-csi-driver v1.4.40+), else `/buckets/<volumeHandle>`."""
     csi = ((pv or {}).get("spec") or {}).get("csi") or {}
-    path = (csi.get("volumeAttributes") or {}).get("path") or f"/buckets/{csi.get('volumeHandle') or ''}"
-    path = str(path).rstrip("/")
-    check(FILER_PATH_RE.match(path) is not None and ".." not in path.split("/"), f"unsafe backing path {path!r}")
+    raw_path = (csi.get("volumeAttributes") or {}).get("path")
+    if raw_path:
+        path = str(raw_path)
+    else:
+        handle = str(csi.get("volumeHandle") or "")
+        path = handle if handle.startswith("/") else f"/buckets/{handle}"
+    path = path.rstrip("/")
+    check(
+        FILER_PATH_RE.match(path) is not None and "//" not in path and ".." not in path.split("/"),
+        f"unsafe backing path {path!r}",
+    )
     check(path.count("/") >= 2, f"backing path {path!r} is too shallow to be one volume")
     return path
 

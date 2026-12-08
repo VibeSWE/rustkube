@@ -49,8 +49,8 @@ use rk_kubelet_streaming::summary::{
     ContainerUsage, HostPaths, StaticInventorySummary, SummaryContainer, SummaryPod,
 };
 use rk_kubelet_streaming::{
-    BackendError, ContainerRef, KubeletServer, PodRef, ProcessStdio, ServerHandle, ServerLimits,
-    StreamRequest, TlsMaterial,
+    BackendError, ContainerRef, KubeletServer, PodRef, ProcessStdio, ReloadableServingCert,
+    ServerHandle, ServerLimits, StreamRequest, TlsMaterial,
 };
 use rk_stream::channel::{CLOSE_CHANNEL, status};
 use rk_stream::spdy::exec::ExecStreams;
@@ -5431,4 +5431,147 @@ async fn scm_backend_previous_follow_honors_previous_drain_state() {
     drop(sender);
     let _ = task.await;
     rig.handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// Serving-certificate rotation: `KubeletServer::with_serving_cert`
+// -----------------------------------------------------------------------------
+
+/// A backend for TLS-only checks (`/healthz` never reaches it).
+struct NoBackend;
+
+impl StreamingBackend for NoBackend {
+    fn exec<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn attach<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn dial<'a>(
+        &'a self,
+        _pod: &'a PodRef,
+        _port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        Box::pin(async { Err(BackendError::not_found("unused")) })
+    }
+    fn log_target(
+        &self,
+        _target: &ContainerRef,
+        _previous: bool,
+    ) -> Result<ConfinedLogTarget, BackendError> {
+        Err(BackendError::not_found("unused"))
+    }
+}
+
+/// One `GET /healthz` as `client`; returns the status and the leaf the
+/// server presented in that handshake.
+async fn healthz_with_peer(
+    pki: &TestPki,
+    addr: SocketAddr,
+    client: &SignedCertificate,
+) -> (StatusCode, Vec<u8>) {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls = pki
+        .tls_connector(Some(client))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let leaf = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .map(|c| c.to_vec())
+        .unwrap();
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+    let _conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/healthz")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let status = sender.send_request(req).await.unwrap().status();
+    (status, leaf)
+}
+
+/// New handshakes present the CURRENT pair of a [`ReloadableServingCert`]
+/// (an established connection keeps its own); a pair whose key does not
+/// match its leaf is refused and the working pair is kept; client-CA
+/// verification and authn/authz are unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reloadable_serving_cert_rotates_for_new_handshakes() {
+    let pki = TestPki::new();
+    let next = pki
+        .ca
+        .sign_leaf(
+            &LeafCertSpec::server(
+                "kubelet-rotated",
+                vec!["localhost".into()],
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ),
+            &SystemClock,
+        )
+        .unwrap();
+    let pair = |c: &SignedCertificate| {
+        (
+            vec![CertificateDer::from(c.cert_der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(c.key_pkcs8_der.to_vec())),
+        )
+    };
+    let (chain, key) = pair(&pki.server);
+    let serving = Arc::new(ReloadableServingCert::new(chain, key).unwrap());
+    let handle = KubeletServer::new(
+        NODE_NAME,
+        pki.tls_material(),
+        pki.authenticator(),
+        test_authorizer(),
+        Arc::new(NoBackend),
+    )
+    .unwrap()
+    .with_serving_cert(Arc::clone(&serving))
+    .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    .await
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let (status, leaf) = healthz_with_peer(&pki, addr, &pki.admin_client).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(leaf, pki.server.cert_der);
+
+    let (chain, key) = pair(&next);
+    serving.replace(chain, key).unwrap();
+    assert_eq!(
+        serving.current_leaf().map(|c| c.to_vec()),
+        Some(next.cert_der.clone())
+    );
+    let (status, leaf) = healthz_with_peer(&pki, addr, &pki.admin_client).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        leaf, next.cert_der,
+        "new handshake must present the rotated leaf"
+    );
+
+    // Mismatched key (the old pair's key with the new leaf): refused, kept.
+    let (chain, _) = pair(&next);
+    let (_, old_key) = pair(&pki.server);
+    assert!(serving.replace(chain, old_key).is_err());
+    assert!(serving.replace(Vec::new(), pair(&next).1).is_err());
+    let (status, leaf) = healthz_with_peer(&pki, addr, &pki.admin_client).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(leaf, next.cert_der);
+
+    // Client-CA verification and authorization still apply after rotation.
+    let (status, _) = healthz_with_peer(&pki, addr, &pki.nobody_client).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    handle.shutdown().await;
 }

@@ -320,7 +320,7 @@ impl NodeProxy {
     pub fn new(cfg: NodeProxyConfig) -> ApiResult<Self> {
         let preferred_address_types = cfg.kubelet.preferred_address_types.clone();
         let default_kubelet_port = cfg.kubelet.default_port;
-        let kubelet = TlsConnector::from(tls::kubelet_client(cfg.kubelet)?);
+        let kubelet = tls::kubelet_client(cfg.kubelet)?;
         let backend = tls::backend_client(cfg.backend_ca)?.map(TlsConnector::from);
         let endpoint = match cfg.endpoint_tls {
             EndpointTls::Unverified => Some(TlsConnector::from(tls::endpoint_client()?)),
@@ -804,7 +804,7 @@ impl NodeProxy {
         let kubelet =
             |k: KubeletEndpoint, path_and_query: String, pod_uid: Option<String>| Located {
                 up: Upstream {
-                    via: Via::Kubelet,
+                    via: Via::Kubelet { node: k.node },
                     host: k.host,
                     port: k.port,
                     proxyable_only: false,
@@ -900,7 +900,8 @@ impl NodeProxy {
             }
             (ProxyKind::NodeProxy, Decoded::Proxy { path }) => {
                 let k = self.kubelet_of(p, snp.name).await?;
-                let up = target::node_proxy_target((k.host, k.port), snp.scheme, snp.port)?;
+                let up =
+                    target::node_proxy_target(&k.node, (k.host, k.port), snp.scheme, snp.port)?;
                 let path = headers::clean_path(&format!("/{path}"))?;
                 let prefix = format!("/api/v1/nodes/{}/proxy", route.id);
                 backend(up, with_query(path, raw_query), prefix)

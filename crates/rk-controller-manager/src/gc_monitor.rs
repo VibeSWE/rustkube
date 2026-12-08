@@ -676,20 +676,42 @@ struct GateTrackerInner {
     retired: BTreeSet<u64>,
 }
 
-/// Raises the collector's initial-sync gate for every registry kind not in
-/// `typed`, NOW and — through a synchronous [`ResourceRegistry`] change hook —
+/// Resource filter shared between [`install_gate_with_tracker`] and
+/// [`supervise`]: excludes resources already fed by typed shared informers and
+/// resources in the garbage collector's ignored set (upstream
+/// `pkg/controller/garbagecollector/graph_builder.go:254-257`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MonitorFilter {
+    typed: Arc<HashSet<GroupVersionResource>>,
+    ignored: Arc<[(String, String)]>,
+}
+
+impl MonitorFilter {
+    pub(crate) fn new(typed: Vec<GroupVersionResource>, ignored: Vec<(String, String)>) -> Self {
+        Self {
+            typed: Arc::new(typed.into_iter().collect()),
+            ignored: Arc::from(ignored),
+        }
+    }
+
+    pub(crate) fn should_monitor(&self, gvr: &GroupVersionResource) -> bool {
+        !self.typed.contains(gvr) && !crate::gc::is_ignored_resource(gvr, &self.ignored)
+    }
+}
+
+/// Raises the collector's initial-sync gate for every registry kind allowed by
+/// `filter`, NOW and — through a synchronous [`ResourceRegistry`] change hook —
 /// for every kind added or replaced later, before `register()` / `refresh()`
 /// returns. Also balances gates for entries retired before [`supervise`]
 /// spawns their monitor.
 pub(crate) fn install_gate_with_tracker(
     registry: &ResourceRegistry,
     state: &GcState,
-    typed: &[GroupVersionResource],
+    filter: &MonitorFilter,
 ) -> (RegisterHookGuard, Arc<MonitorGateTracker>) {
-    let typed_set: Arc<HashSet<GroupVersionResource>> = Arc::new(typed.iter().cloned().collect());
     let tracker = Arc::new(MonitorGateTracker::default());
-    let (hook_typed, hook_tracker, hook_state) =
-        (Arc::clone(&typed_set), Arc::clone(&tracker), state.clone());
+    let (hook_filter, hook_tracker, hook_state) =
+        (filter.clone(), Arc::clone(&tracker), state.clone());
     // Hook FIRST, snapshot second: a kind registered in between is gated by
     // the hook and found already gated by the snapshot (counted once).
     let guard = registry.add_change_hook(Arc::new(
@@ -699,7 +721,7 @@ pub(crate) fn install_gate_with_tracker(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             for (id, info) in added {
-                if !hook_typed.contains(&info.gvr)
+                if hook_filter.should_monitor(&info.gvr)
                     && !g.claimed.contains(id)
                     && !g.retired.contains(id)
                     && g.unclaimed.insert(*id)
@@ -708,7 +730,7 @@ pub(crate) fn install_gate_with_tracker(
                 }
             }
             for (id, info) in removed {
-                if hook_typed.contains(&info.gvr) {
+                if !hook_filter.should_monitor(&info.gvr) {
                     continue;
                 }
                 g.retired.insert(*id);
@@ -724,7 +746,7 @@ pub(crate) fn install_gate_with_tracker(
     let entries = registry.entries();
     let mut g = tracker.inner.lock().unwrap_or_else(PoisonError::into_inner);
     for (id, info) in entries {
-        if !typed_set.contains(&info.gvr)
+        if filter.should_monitor(&info.gvr)
             && !g.claimed.contains(&id)
             && !g.retired.contains(&id)
             && g.unclaimed.insert(id)
@@ -737,20 +759,22 @@ pub(crate) fn install_gate_with_tracker(
 }
 
 /// Raises the collector's initial-sync gate for every registry kind not in
-/// `typed`, NOW and — through a synchronous [`ResourceRegistry`] change hook —
-/// for every kind registered later.
+/// `typed` (or [`crate::gc::DEFAULT_IGNORED_RESOURCES`]), NOW and — through a
+/// synchronous [`ResourceRegistry`] change hook — for every kind registered
+/// later.
 #[cfg(test)]
 pub(crate) fn install_gate(
     registry: &ResourceRegistry,
     state: &GcState,
     typed: &[GroupVersionResource],
 ) -> RegisterHookGuard {
-    install_gate_with_tracker(registry, state, typed).0
+    let filter = MonitorFilter::new(typed.to_vec(), crate::gc::default_ignored_resources());
+    install_gate_with_tracker(registry, state, &filter).0
 }
 
-/// Spawns one metadata monitor for every active registry entry not in `typed`,
-/// retires monitors whose entries vanished from discovery, and attaches fresh
-/// monitors for added or replacement entries until `shutdown`.
+/// Spawns one metadata monitor for every active registry entry allowed by
+/// `filter`, retires monitors whose entries vanished from discovery, and
+/// attaches fresh monitors for added or replacement entries until `shutdown`.
 ///
 /// The gate of every newly monitored entry was already raised synchronously by
 /// [`install_gate_with_tracker`].
@@ -759,14 +783,13 @@ pub(crate) async fn supervise<C>(
     request: RequestContext,
     registry: ResourceRegistry,
     state: GcState,
-    typed: Vec<GroupVersionResource>,
+    filter: MonitorFilter,
     tracker: Arc<MonitorGateTracker>,
     mut shutdown: ShutdownSignal,
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
 {
     let mut rx = registry.subscribe();
-    let typed_set: HashSet<GroupVersionResource> = typed.into_iter().collect();
     let mut running: BTreeMap<u64, ShutdownController> = BTreeMap::new();
     let mut set = JoinSet::new();
     loop {
@@ -784,7 +807,7 @@ pub(crate) async fn supervise<C>(
         });
         // Spawn monitors for newly discovered / replacement entries.
         for (id, info) in current {
-            if typed_set.contains(&info.gvr) || running.contains_key(&id) {
+            if !filter.should_monitor(&info.gvr) || running.contains_key(&id) {
                 continue;
             }
             let should_spawn = {
@@ -940,7 +963,8 @@ mod tests {
         }));
 
         let state = GcState::default();
-        let (guard, tracker) = install_gate_with_tracker(&registry, &state, &[]);
+        let filter = MonitorFilter::new(Vec::new(), crate::gc::default_ignored_resources());
+        let (guard, tracker) = install_gate_with_tracker(&registry, &state, &filter);
         let stop = ShutdownController::new();
         let client = MockClient::with_format(ContentFormat::Json);
         let sup = tokio::spawn(supervise(
@@ -948,7 +972,7 @@ mod tests {
             RequestContext::default(),
             registry.clone(),
             state.clone(),
-            Vec::new(),
+            filter,
             Arc::clone(&tracker),
             stop.signal(),
         ));
@@ -983,5 +1007,109 @@ mod tests {
             .unwrap_or_else(|e| panic!("supervise panicked: {e}"));
         drop(guard);
         assert_eq!(tracker.counts(), (0, 0, 0));
+    }
+
+    /// LEAK-2: GC neither raises initial-sync gates nor spawns metadata
+    /// monitors for `""/events` or `events.k8s.io/events` (any version), while
+    /// `ResourceRegistry` retains both for Namespace deletion and other
+    /// consumers (upstream
+    /// `pkg/controller/garbagecollector/graph_builder.go:254-257,411-421`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ignored_events_are_not_gated_or_monitored() {
+        use rk_client_api::mock::MockClient;
+
+        let builtin = ResourceRegistry::builtin();
+        builtin.register(ResourceInfo::new(
+            "events.k8s.io",
+            "v1beta1",
+            "events",
+            "Event",
+            true,
+        ));
+        let filter = MonitorFilter::new(Vec::new(), crate::gc::default_ignored_resources());
+        let monitored: Vec<GroupVersionResource> = builtin
+            .entries()
+            .into_iter()
+            .map(|(_, info)| info.gvr)
+            .filter(|gvr| filter.should_monitor(gvr))
+            .collect();
+        assert!(
+            !monitored
+                .iter()
+                .any(|g| (g.group.is_empty() || g.group == "events.k8s.io")
+                    && g.resource == "events"),
+            "monitored set must exclude both Event groups: {monitored:?}"
+        );
+        assert!(
+            monitored
+                .iter()
+                .any(|g| g.group == "batch" && g.resource == "jobs"),
+            "non-ignored resources must remain monitored"
+        );
+        // Namespace deletion still sees both Event resources in the registry.
+        let namespaced = builtin.namespaced();
+        assert!(
+            namespaced
+                .iter()
+                .any(|r| r.gvr.group.is_empty() && r.gvr.resource == "events"),
+            "registry must keep core v1/events for Namespace deletion"
+        );
+        assert!(
+            namespaced
+                .iter()
+                .any(|r| r.gvr.group == "events.k8s.io" && r.gvr.resource == "events"),
+            "registry must keep events.k8s.io/v1/events for Namespace deletion"
+        );
+
+        // An Event-only registry (including dynamic discovery refreshes) raises
+        // zero gates and spawns zero monitor tasks.
+        let ev_registry = ResourceRegistry::empty();
+        let event_resources = vec![
+            ResourceInfo::new("", "v1", "events", "Event", true),
+            ResourceInfo::new("events.k8s.io", "v1", "events", "Event", true),
+            ResourceInfo::new("events.k8s.io", "v1beta1", "events", "Event", true),
+        ];
+        for r in &event_resources {
+            ev_registry.register(r.clone());
+        }
+        let refresh_list = event_resources.clone();
+        ev_registry.set_discovery_source(Arc::new(move || {
+            let list = refresh_list.clone();
+            Box::pin(async move { Ok(list) })
+        }));
+
+        let state = GcState::default();
+        let (guard, tracker) = install_gate_with_tracker(&ev_registry, &state, &filter);
+        assert!(
+            state.monitors_synced(),
+            "ignored Event resources must not raise the GC sync gate"
+        );
+        assert_eq!(tracker.counts(), (0, 0, 0));
+
+        let stop = ShutdownController::new();
+        let client = MockClient::with_format(ContentFormat::Json);
+        let sup = tokio::spawn(supervise(
+            client,
+            RequestContext::default(),
+            ev_registry.clone(),
+            state.clone(),
+            filter,
+            Arc::clone(&tracker),
+            stop.signal(),
+        ));
+
+        assert_eq!(ev_registry.refresh().await, Ok(()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(state.monitors_synced());
+        assert_eq!(
+            tracker.counts(),
+            (0, 0, 0),
+            "no monitor may be claimed or spawned for ignored Event resources"
+        );
+
+        stop.shutdown();
+        sup.await
+            .unwrap_or_else(|e| panic!("supervise panicked: {e}"));
+        drop(guard);
     }
 }

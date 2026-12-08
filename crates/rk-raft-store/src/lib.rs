@@ -53,12 +53,13 @@ pub mod error;
 pub mod ha;
 mod raft;
 mod store;
+mod ttl;
 
 pub use crate::checkpoint::{
-    AmbiguousPublish, CHECKPOINT_VERSION, CHECKPOINT_VERSION_V1, CHECKPOINT_VERSION_V2, Checkpoint,
-    CheckpointMeta, CheckpointStore, DirCheckpointOptions, DirCheckpointStore, LoadedCheckpoints,
-    MemCheckpointStore, ambiguous_publish, decode_checkpoint, encode_checkpoint,
-    is_ambiguous_publish, load_latest,
+    AmbiguousPublish, CHECKPOINT_FLAG_TTLS, CHECKPOINT_VERSION, CHECKPOINT_VERSION_V1,
+    CHECKPOINT_VERSION_V2, Checkpoint, CheckpointMeta, CheckpointStore, DirCheckpointOptions,
+    DirCheckpointStore, LoadedCheckpoints, MemCheckpointStore, ambiguous_publish,
+    decode_checkpoint, encode_checkpoint, is_ambiguous_publish, load_latest,
 };
 pub use crate::codec::{BatchMutation, CodecError, EntryKind, LogEntry, PutEntry};
 pub use crate::error::{Error, ErrorKind, Result};
@@ -66,6 +67,6 @@ pub use crate::raft::{
     CheckpointDone, CheckpointJob, CheckpointRun, NEVER_COMPACTED, OpenReport, Proposal,
     ProposalOutcome, ProposalResult, RaftConfig, RaftCore, ReadOnlyMvcc, Round, Slot,
 };
-pub use crate::store::{CheckpointFuture, RaftStore, RaftStoreStats, WriteFuture};
+pub use crate::store::{CheckpointFuture, RaftStore, RaftStoreStats, StoreCapture, WriteFuture};
 /// Re-exported so watch consumers can hand a lag probe to other threads.
 pub use rk_mvcc_cacher::WatchProbe;

@@ -53,7 +53,7 @@ use crate::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, ImageAccess,
     ImageRef, ImageService, LeakedRootfsInventory, NetworkAttachment, PodIps, PodNetwork,
     PodRuntime, RegistryAuth, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo,
-    TeardownHold, VolumeHandle, fnv1a64, parse_attempt,
+    SandboxNetworkMode, TeardownHold, VolumeHandle, fnv1a64, parse_attempt,
 };
 use crate::volumes::{PodVolumes, VolumeKind, VolumeManager, VolumePlan};
 
@@ -1329,6 +1329,9 @@ struct RtState {
     race_modes: BTreeMap<String, (bool, bool, bool, bool)>,
     /// Remaining injected transient `list_sandboxes` failures.
     fail_list_sandboxes: u32,
+    fail_list_containers: u32,
+    list_containers_failures: u32,
+    arm_fail_list_containers_on_stop: HashMap<String, u32>,
     /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
     /// `check_sandbox` / `create_sandbox` (see
     /// [`FakeRuntime::reject_user_namespaces`]). Default `false`: the fake
@@ -1499,6 +1502,9 @@ impl FakeRuntime {
                     create_races: BTreeMap::new(),
                     race_modes: BTreeMap::new(),
                     fail_list_sandboxes: 0,
+                    fail_list_containers: 0,
+                    list_containers_failures: 0,
+                    arm_fail_list_containers_on_stop: HashMap::new(),
                     reject_user_namespaces: false,
                     omit_user_namespace_in_list: false,
                     pod_resources: HashMap::new(),
@@ -1762,6 +1768,27 @@ impl FakeRuntime {
     /// observation error).
     pub fn fail_list_sandboxes(&self, n: u32) {
         lock(&self.inner.state).fail_list_sandboxes = n;
+    }
+
+    /// Fails the next `n` `list_containers` calls (a transient runtime
+    /// observation error).
+    pub fn fail_list_containers(&self, n: u32) {
+        lock(&self.inner.state).fail_list_containers = n;
+    }
+
+    /// Arms `fail_list_containers(n)` once when `stop_sandbox(pod_uid)` runs,
+    /// allowing `kill_pod` to succeed and forcing the subsequent
+    /// `write_terminating_status` container listing to fail.
+    pub fn fail_list_containers_after_stop_sandbox(&self, pod_uid: &str, n: u32) {
+        lock(&self.inner.state)
+            .arm_fail_list_containers_on_stop
+            .insert(pod_uid.to_owned(), n);
+    }
+
+    /// Number of injected `list_containers` failures observed so far.
+    #[must_use]
+    pub fn list_containers_failures(&self) -> u32 {
+        lock(&self.inner.state).list_containers_failures
     }
 
     /// Inserts a Running container out of band (another actor started it in
@@ -2368,6 +2395,9 @@ impl PodRuntime for FakeRuntime {
         let running: Vec<String> = {
             let mut st = lock(&self.inner.state);
             RtInner::op(&mut st, format!("stop_sandbox {pod_uid}"));
+            if let Some(n) = st.arm_fail_list_containers_on_stop.remove(pod_uid) {
+                st.fail_list_containers = n;
+            }
             if let Some(s) = st.sandboxes.get_mut(pod_uid) {
                 s.1 = false;
             }
@@ -2397,6 +2427,13 @@ impl PodRuntime for FakeRuntime {
     ) -> impl Future<Output = Result<()>> + Send {
         let mut st = lock(&self.inner.state);
         RtInner::op(&mut st, format!("release_container_filesystems {pod_uid}"));
+        drop(st);
+        ready(Ok(()))
+    }
+
+    fn unstage_all_staging_mounts(&self) -> impl Future<Output = Result<()>> + Send {
+        let mut st = lock(&self.inner.state);
+        RtInner::op(&mut st, "unstage_all_staging_mounts".to_owned());
         drop(st);
         ready(Ok(()))
     }
@@ -2912,6 +2949,15 @@ impl PodRuntime for FakeRuntime {
     ) -> impl Future<Output = Result<Vec<ContainerInfo>>> + Send {
         let mut st = lock(&self.inner.state);
         st.list_calls += 1;
+        if st.fail_list_containers > 0 {
+            st.fail_list_containers -= 1;
+            st.list_containers_failures += 1;
+            drop(st);
+            return ready(Err(err(
+                ErrorKind::Runtime,
+                "injected list_containers failure",
+            )));
+        }
         let out = st
             .containers
             .values()
@@ -3058,14 +3104,19 @@ impl PodRuntime for FakeRuntime {
         ready(Ok(()))
     }
 
-    /// The recorded `hostNetwork` flag of a held sandbox — on-host state,
-    /// so it answers while the runtime is unhealthy too.
-    fn sandbox_host_network(&self, pod_uid: &str) -> impl Future<Output = Result<bool>> + Send {
-        let host_network = lock(&self.inner.state)
-            .sandboxes
-            .get(pod_uid)
-            .is_some_and(|(cfg, ..)| cfg.host_network);
-        ready(Ok(host_network))
+    /// The recorded network mode of a held sandbox — on-host state, so it
+    /// answers while the runtime is unhealthy too. A missing (already removed)
+    /// sandbox reports [`SandboxNetworkMode::Unknown`], never `Pod`.
+    fn sandbox_network_mode(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<SandboxNetworkMode>> + Send {
+        let mode = match lock(&self.inner.state).sandboxes.get(pod_uid) {
+            Some((cfg, ..)) if cfg.host_network => SandboxNetworkMode::Host,
+            Some(_) => SandboxNetworkMode::Pod,
+            None => SandboxNetworkMode::Unknown,
+        };
+        ready(Ok(mode))
     }
 
     fn sandbox_ips(
@@ -3346,6 +3397,12 @@ pub struct FakeVolumes {
     /// records: written by setup, kept across a simulated kubelet restart,
     /// dropped by teardown).
     image_records: Mutex<BTreeMap<String, BTreeMap<String, crate::volumes::ImageVolume>>>,
+    /// Weak refs to `VolumeHandle`s returned by [`VolumeManager::setup`] per
+    /// pod UID, inspected when [`VolumeManager::teardown`] runs.
+    issued_handles: Mutex<BTreeMap<String, Vec<std::sync::Weak<std::os::fd::OwnedFd>>>>,
+    /// Number of issued `VolumeHandle`s still alive when
+    /// [`VolumeManager::teardown`] ran for each pod UID.
+    live_handles_at_teardown: Mutex<BTreeMap<String, usize>>,
 }
 
 impl FakeVolumes {
@@ -3443,6 +3500,13 @@ impl FakeVolumes {
     pub fn setup_count(&self, pod_uid: &str) -> u32 {
         lock(&self.setups).get(pod_uid).copied().unwrap_or(0)
     }
+
+    /// Number of `VolumeHandle`s issued by [`VolumeManager::setup`] that were
+    /// still alive when [`VolumeManager::teardown`] ran for `pod_uid`.
+    #[must_use]
+    pub fn live_handles_at_teardown(&self, pod_uid: &str) -> Option<usize> {
+        lock(&self.live_handles_at_teardown).get(pod_uid).copied()
+    }
 }
 
 impl VolumeManager for FakeVolumes {
@@ -3475,7 +3539,12 @@ impl VolumeManager for FakeVolumes {
                         OFlags::PATH | OFlags::CLOEXEC,
                         Mode::empty(),
                     ) {
-                        handles.insert(p.name.clone(), VolumeHandle::new(fd));
+                        let handle = VolumeHandle::new(fd);
+                        lock(&self.issued_handles)
+                            .entry(pod_uid.to_owned())
+                            .or_default()
+                            .push(handle.downgrade());
+                        handles.insert(p.name.clone(), handle);
                     }
                 }
             }
@@ -3539,6 +3608,10 @@ impl VolumeManager for FakeVolumes {
                 return Err(err(ErrorKind::Volume, "injected volume teardown failure"));
             }
         }
+        let live = lock(&self.issued_handles)
+            .get(pod_uid)
+            .map_or(0, |ws| ws.iter().filter(|w| w.upgrade().is_some()).count());
+        lock(&self.live_handles_at_teardown).insert(pod_uid.to_owned(), live);
         lock(&self.active).remove(pod_uid);
         lock(&self.image_records).remove(pod_uid);
         lock(&self.teardowns).push(pod_uid.to_owned());

@@ -298,13 +298,8 @@ where
 /// built-in `local.csi.rustkube.io` driver ([`crate::csi`]).
 #[must_use]
 pub fn build_rt_volume_manager(config: &ServerConfig) -> HostVolumeManager {
-    let kcfg = build_kubelet_config(config, None);
-    let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
-    if !config.local_csi {
-        return volumes;
-    }
-    let (host, _) = crate::csi::node_csi_host(&config.data_dir, &kcfg.root_dir, &config.node_name);
-    volumes.with_csi(host)
+    let local = LocalCsi::open(config);
+    build_rt_volume_manager_with(config, &local)
 }
 
 /// [`build_rt_volume_manager`] over the server's shared built-in driver
@@ -318,6 +313,29 @@ pub fn build_rt_volume_manager_with(config: &ServerConfig, local: &LocalCsi) -> 
         return volumes;
     }
     let (host, _) = crate::csi::node_csi_host_with(local, &kcfg.root_dir, &config.node_name);
+    volumes.with_csi(host)
+}
+
+/// [`build_rt_volume_manager_with`] whose CSI host also publishes external
+/// CSI drivers (registered through `plugins_registry`) into the node's
+/// `CSINode` through the server's `loopback` ([`crate::csi_node_sync`]):
+/// what the production `rt` / `cri` kubelets use.
+fn build_rt_volume_manager_synced<S>(
+    config: &ServerConfig,
+    local: &LocalCsi,
+    loopback: AuditingLoopback<S>,
+) -> HostVolumeManager
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let kcfg = build_kubelet_config(config, None);
+    let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
+    if matches!(local, LocalCsi::Disabled) {
+        return volumes;
+    }
+    let (host, _) =
+        crate::csi::node_csi_host_synced(local, &kcfg.root_dir, &config.node_name, loopback);
     volumes.with_csi(host)
 }
 
@@ -656,21 +674,26 @@ where
     let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<St>>| {
         let this = this.clone();
         let health = Arc::clone(&component_health);
-        let mut external =
-            new_pipeline(&store, service_alloc, audited_authz, &config.psa_exemptions)
-                .with_auth_apis()
-                .with_token_issuer(Arc::clone(&sa_issuer))
-                .with_flowcontrol(Arc::clone(&apf))
-                .with_webhook_options(rk_apiserver::WebhookOptions {
-                    client_identity: Some(webhook_identity),
-                    ..rk_apiserver::WebhookOptions::default()
-                })
-                .with_crds()
-                .with_dynamic_resources()
-                .with_legacy_core_apis(Arc::new(move || {
-                    let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
-                    health.snapshot(store_fenced)
-                }));
+        let mut external = new_pipeline(
+            &store,
+            service_alloc,
+            audited_authz,
+            &config.psa_exemptions,
+            config.event_ttl,
+        )
+        .with_auth_apis()
+        .with_token_issuer(Arc::clone(&sa_issuer))
+        .with_flowcontrol(Arc::clone(&apf))
+        .with_webhook_options(rk_apiserver::WebhookOptions {
+            client_identity: Some(webhook_identity),
+            ..rk_apiserver::WebhookOptions::default()
+        })
+        .with_crds()
+        .with_dynamic_resources()
+        .with_legacy_core_apis(Arc::new(move || {
+            let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
+            health.snapshot(store_fenced)
+        }));
         // Install the aggregation layer BEFORE the built-in metrics API so
         // `v1beta1.metrics.k8s.io` registers as a local `onstart` APIService
         // that a user APIService (metrics-server) can take over — and hand
@@ -720,6 +743,7 @@ where
         service_alloc,
         AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
         &config.psa_exemptions,
+        config.event_ttl,
     ));
     bootstrap_pipeline.mark_not_ready();
     let bootstrap_loopback =
@@ -1074,6 +1098,13 @@ where
     // The built-in CSI driver, opened once (crash recovery included) and
     // shared by the kubelet's CSI host and the in-process provisioner.
     let local_csi = LocalCsi::open(&config);
+    if let LocalCsi::Failed(why) = &local_csi {
+        log::warn(
+            "csi-local",
+            "startup_refused",
+            format!("reason={}", log::quote_value(why)),
+        );
+    }
     let sched_opts = SchedulerOptions {
         allowed_node: (!agent_join && !disable_agent).then(|| config.node_name.clone()),
         volume_binding: Some(VolumeBindingOptions::default()),
@@ -1600,6 +1631,13 @@ impl<S: ControlPlaneStore> ServerHandle<S>
 where
     S::Watch: 'static,
 {
+    /// State of the built-in `local.csi.rustkube.io` driver (`Disabled`,
+    /// `Ready`, or `Failed` with the startup refusal reason).
+    #[must_use]
+    pub const fn local_csi(&self) -> &LocalCsi {
+        &self.local_csi
+    }
+
     /// The built-in `local.csi.rustkube.io` driver (`None` with
     /// `--no-local-csi`, `--disable-agent`, or when it could not be opened).
     #[must_use]
@@ -1988,21 +2026,26 @@ async fn start_ha_control_plane(
     let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<ServerStore>>| {
         let this = this.clone();
         let health = Arc::clone(&component_health);
-        let mut external =
-            new_pipeline(&store, service_alloc, audited_authz, &config.psa_exemptions)
-                .with_auth_apis()
-                .with_token_issuer(Arc::clone(&sa_issuer))
-                .with_flowcontrol(Arc::clone(&apf))
-                .with_webhook_options(rk_apiserver::WebhookOptions {
-                    client_identity: Some(webhook_identity),
-                    ..rk_apiserver::WebhookOptions::default()
-                })
-                .with_crds()
-                .with_dynamic_resources()
-                .with_legacy_core_apis(Arc::new(move || {
-                    let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
-                    health.snapshot(store_fenced)
-                }));
+        let mut external = new_pipeline(
+            &store,
+            service_alloc,
+            audited_authz,
+            &config.psa_exemptions,
+            config.event_ttl,
+        )
+        .with_auth_apis()
+        .with_token_issuer(Arc::clone(&sa_issuer))
+        .with_flowcontrol(Arc::clone(&apf))
+        .with_webhook_options(rk_apiserver::WebhookOptions {
+            client_identity: Some(webhook_identity),
+            ..rk_apiserver::WebhookOptions::default()
+        })
+        .with_crds()
+        .with_dynamic_resources()
+        .with_legacy_core_apis(Arc::new(move || {
+            let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
+            health.snapshot(store_fenced)
+        }));
         if config.enable_aggregation {
             let mut agg_cfg = pki
                 .aggregation_config()
@@ -2032,6 +2075,7 @@ async fn start_ha_control_plane(
         service_alloc,
         AuditingAuthorizer::new(bootstrap_authz, Arc::clone(&audit)),
         &config.psa_exemptions,
+        config.event_ttl,
     ));
     bootstrap_pipeline.mark_not_ready();
     let bootstrap_loopback =
@@ -2360,6 +2404,7 @@ async fn prepare_pki_and_storage(
 pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError> {
     let store_dir = config.store_dir();
     let wal_tuning = config.wal;
+    let raft_cfg = RaftConfig::default();
     match config.storage {
         StorageMode::Durable => {
             let wal_dir = store_dir.join("wal");
@@ -2374,7 +2419,7 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
                 WalSync::Fdatasync => SyncChoice::Fixed(SyncMode::BufferedFdatasync),
             };
             wal_cfg.allow_volatile = wal_tuning.allow_volatile;
-            let (store, _report) = RaftStore::open_linux(wal_cfg, ckpt_dir, RaftConfig::default())
+            let (store, _report) = RaftStore::open_linux(wal_cfg, ckpt_dir, raft_cfg)
                 .map_err(|e| err_storage(format!("open durable RaftStore: {e}")))?;
             Ok(store)
         }
@@ -2385,12 +2430,9 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
             };
             let mem_wal =
                 MemStore::new(geo).map_err(|e| err_storage(format!("create MemStore: {e}")))?;
-            let (store, _report) = RaftStore::open(
-                mem_wal,
-                MemCheckpointStore::default(),
-                RaftConfig::default(),
-            )
-            .map_err(|e| err_storage(format!("open ephemeral RaftStore: {e}")))?;
+            let (store, _report) =
+                RaftStore::open(mem_wal, MemCheckpointStore::default(), raft_cfg)
+                    .map_err(|e| err_storage(format!("open ephemeral RaftStore: {e}")))?;
             Ok(store)
         }
     }
@@ -3248,6 +3290,7 @@ fn new_pipeline<S>(
     service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
     authz: impl rk_apiserver::Authorizer + 'static,
     psa: &PodSecurityExemptions,
+    event_ttl: Duration,
 ) -> ApiPipeline<S>
 where
     S: KvStore + Clone,
@@ -3261,6 +3304,7 @@ where
             elide_noop_updates: true,
             admission: Some(AdmissionChain::with_config(admission)),
         })
+        .with_event_ttl(event_ttl)
         .with_service_alloc(service_alloc)
         .with_authorizer(authz)
         // The in-process garbage collector holds `patch` / `update` on RBAC
@@ -3333,6 +3377,7 @@ where
         AuditingAuthorizer::new(KubernetesSliceReconcilerAuthorizer, Arc::clone(audit)),
         // Only ever writes `default/kubernetes` EndpointSlices.
         &PodSecurityExemptions::default(),
+        crate::config::DEFAULT_EVENT_TTL,
     ));
     slice_pipeline.mark_not_ready();
     AuditingLoopback::new(LoopbackClient::new(slice_pipeline), Arc::clone(audit))
@@ -3357,6 +3402,7 @@ where
         AuditingAuthorizer::new(DefaultServiceCidrReconcilerAuthorizer, Arc::clone(audit)),
         // Only ever writes the cluster-scoped `kubernetes` ServiceCIDR.
         &PodSecurityExemptions::default(),
+        crate::config::DEFAULT_EVENT_TTL,
     ));
     cidr_pipeline.mark_not_ready();
     AuditingLoopback::new(LoopbackClient::new(cidr_pipeline), Arc::clone(audit))
@@ -3381,6 +3427,7 @@ where
         service_alloc,
         AuditingAuthorizer::new(KubernetesServiceEndpointsAuthorizer, Arc::clone(audit)),
         &PodSecurityExemptions::default(),
+        crate::config::DEFAULT_EVENT_TTL,
     ));
     pipeline.mark_not_ready();
     AuditingLoopback::new(LoopbackClient::new(pipeline), Arc::clone(audit))
@@ -3725,6 +3772,12 @@ where
             ),
         ],
         registry,
+        // Match upstream `kube-controller-manager` default `GCIgnoredResources`
+        // (`cmd/kube-controller-manager/app/options/options.go:241-246`,
+        // `pkg/controller/garbagecollector/graph_builder.go:411-421`): GC
+        // neither monitors nor graphs `""/events` or `events.k8s.io/events`,
+        // while `registry` (and therefore Namespace deletion) keeps them.
+        gc_ignored_resources: rk_controller_manager::default_ignored_resources(),
         node_lifecycle: node_lifecycle_config(config),
         hpa_metrics,
         ..ControllerManagerConfig::default()
@@ -3907,8 +3960,11 @@ where
         // Managed rt runs `--isolation full` in the instance-owned
         // cgroup subtree; external rt negotiates capability via Version.
         resource_update: config.managed_runtime.is_some(),
-        // `managed_rt::anchor_argv`'s `--volume-root`: hostPath
-        // mounts outside it are staged beneath it.
+        // `managed_rt::anchor_argv`'s `--volume-root`: non-hostPath pod
+        // volumes stay confined beneath it; kubelet-authorized hostPath
+        // volumes are passed as pinned `O_PATH` fds over `SCM_RIGHTS`
+        // (while legacy pre-upgrade `rustkube-rt-staging` mounts are still
+        // detached on pod deletion).
         volume_root: Some(kcfg.root_dir.join("pods")),
         ..RtRuntimeConfig::default()
     };
@@ -3925,7 +3981,11 @@ where
             .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
     );
     // Enable memory-backed (`tmpfs`) Secret/token/Memory volumes in production Rt mode.
-    let volumes = Arc::new(build_rt_volume_manager_with(config, local_csi));
+    let volumes = Arc::new(build_rt_volume_manager_synced(
+        config,
+        local_csi,
+        loopback.clone(),
+    ));
     let cni_cfg = CniRuntimeConfig {
         conf_dir: config.cni.conf_dir.clone(),
         bin_dirs: config.cni.bin_dirs.clone(),
@@ -4023,7 +4083,11 @@ where
                 OciImageService::new(config.data_dir.join("images"), registry)
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
             );
-            let volumes = Arc::new(build_rt_volume_manager_with(config, local_csi));
+            let volumes = Arc::new(build_rt_volume_manager_synced(
+                config,
+                local_csi,
+                loopback.clone(),
+            ));
             let network = Arc::new(crate::cri::CriRuntimeNetwork::new(Arc::clone(&runtime)));
             let deps = Deps::<CriKubeletEnvFor<S>> {
                 client: Arc::new(loopback),

@@ -4776,7 +4776,7 @@ def run_live(
 
                 run_label = secrets.token_hex(8)
                 pod_name = pod_name or f"rk-crictl-gate-{run_label}"
-                log_script = "; ".join(
+                log_script = "; sleep 0.2; ".join(
                     f"printf '%s\\n' '{ln}'{(' >&2' if 'stderr' in ln else '')}"
                     for ln in cfg.expected_log_lines
                 )
@@ -4817,6 +4817,8 @@ def run_live(
                         timeout_s=cfg.timeout_s,
                     )
                     pod_uid = str(res["uid"])
+                    if len(cfg.expected_log_lines) > 1:
+                        time.sleep(0.25 * len(cfg.expected_log_lines) + 0.5)
                     return res
 
                 record_check("create_delegated_test_pod", create_api_pod)

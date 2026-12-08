@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# `dogfood-shadow-control-plane` 72-hour K3s -> RustKube shadow soak harness with
+# `dogfood-shadow-control-plane` 24-hour K3s -> RustKube shadow soak harness with
 # three co-resident unprivileged user-mode voters next to K3s.
 #
 # Usage (every value is a parameter; nothing host-specific lives here):

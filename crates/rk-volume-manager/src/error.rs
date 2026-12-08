@@ -21,6 +21,9 @@ pub enum ErrorKind {
     Runtime,
     /// Timed out waiting for a condition.
     Timeout,
+    /// The pod's volume is not (yet) published, so an operation that needs
+    /// a live publication (`NodeExpandVolume`) cannot run; retried.
+    NotPublished,
 }
 
 #[derive(Debug, Clone)]

@@ -9,8 +9,9 @@
 //!    [`crate::WalErrorKind::UnsupportedFormat`] at once, under every policy (a rollback never
 //!    scrubs a newer binary's segment; see the version contract in [`crate::frame`]).
 //! 2. Order candidates by `epoch` (strictly increasing; a duplicate is a chain break).
-//! 3. Scan each candidate from offset 4096 with a **bounded** read window (≤ 1 MiB, never a
-//!    whole segment image), expecting `(epoch, base_seq, base_index)` and advancing `seq += 1`,
+//! 3. Scan each candidate from offset 4096 with a **bounded** read window (1 MiB, grown to
+//!    one frame — at most 4 MiB — only when a large-frame segment holds a longer frame; never
+//!    a whole segment image), expecting `(epoch, base_seq, base_index)` and advancing `seq += 1`,
 //!    `index += record_count` per frame. The segment ends at the **first** frame that fails
 //!    any check — a bad frame is never skipped. A CRC-valid frame with an unknown record kind
 //!    ([`crate::frame::FrameError::UnknownRecordKind`]) is refused like an unsupported header.

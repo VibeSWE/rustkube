@@ -9,8 +9,8 @@
 use std::collections::BTreeSet;
 
 use rk_csi_node::csi::{
-    NodePublishVolumeRequest, NodeStageVolumeRequest, NodeUnpublishVolumeRequest,
-    NodeUnstageVolumeRequest,
+    NodeExpandVolumeRequest, NodePublishVolumeRequest, NodeStageVolumeRequest,
+    NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest,
 };
 use rk_csi_node::{Code, NodeCapabilities, Status};
 use rk_volume_manager::VolumeBackend;
@@ -79,6 +79,16 @@ impl VolumeBackend for LocalDriver {
     ) -> Result<(), Status> {
         self.check_name(driver)?;
         self.run_blocking(move |d| d.node_unpublish_volume(&req).map(drop))
+            .await
+    }
+
+    async fn node_expand_volume(
+        &self,
+        driver: &str,
+        req: NodeExpandVolumeRequest,
+    ) -> Result<i64, Status> {
+        self.check_name(driver)?;
+        self.run_blocking(move |d| d.node_expand_volume(&req).map(|r| r.capacity_bytes))
             .await
     }
 }
@@ -175,6 +185,18 @@ impl<B: VolumeBackend> VolumeBackend for HybridBackend<B> {
             VolumeBackend::node_unpublish_volume(&self.local, driver, req).await
         } else {
             self.fallback.node_unpublish_volume(driver, req).await
+        }
+    }
+
+    async fn node_expand_volume(
+        &self,
+        driver: &str,
+        req: NodeExpandVolumeRequest,
+    ) -> Result<i64, Status> {
+        if self.is_local(driver) {
+            VolumeBackend::node_expand_volume(&self.local, driver, req).await
+        } else {
+            self.fallback.node_expand_volume(driver, req).await
         }
     }
 }

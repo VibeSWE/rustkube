@@ -50,6 +50,10 @@ pub struct MirrorMetrics {
     /// Total relists of a collection (or `--once` retry rounds) run to
     /// re-evaluate HELD objects (R18) — separate from owner repairs.
     pub held_retries_total: Counter,
+    /// Total objects deferred (held) because the target object kept changing
+    /// under every bounded provenance-pinned write attempt — live target-side
+    /// churn such as a Node heartbeat — instead of aborting the pass.
+    pub contended_deferrals_total: Counter,
     /// Current number of mirrored CRDs established on target.
     pub crds_mirrored: Gauge,
     /// Current number of GVRs that completed initial sync.
@@ -106,6 +110,8 @@ pub struct MetricsSnapshot {
     pub owner_repairs_total: u64,
     /// Total held-object retry relists.
     pub held_retries_total: u64,
+    /// Total objects deferred because the target object kept changing.
+    pub contended_deferrals_total: u64,
     /// Mirrored CRD count.
     pub crds_mirrored: i64,
     /// Synced GVR count.
@@ -206,6 +212,7 @@ impl MirrorMetrics {
             bookmarks_total: self.bookmarks_total.get(),
             owner_repairs_total: self.owner_repairs_total.get(),
             held_retries_total: self.held_retries_total.get(),
+            contended_deferrals_total: self.contended_deferrals_total.get(),
             crds_mirrored: self.crds_mirrored.get(),
             synced_gvrs: self.synced_gvrs.get(),
             active_watchers: self.active_watchers.get(),
@@ -285,6 +292,12 @@ impl MirrorMetrics {
             "rk_shadow_mirror_held_retries_total",
             "Total relists run to re-evaluate held objects (separate from owner repairs).",
             snap.held_retries_total,
+        );
+        write_counter(
+            &mut out,
+            "rk_shadow_mirror_contended_deferrals_total",
+            "Total objects deferred (held) because the target object kept changing under every bounded write attempt.",
+            snap.contended_deferrals_total,
         );
         write_gauge(
             &mut out,

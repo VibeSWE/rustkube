@@ -849,6 +849,11 @@ impl FakeServer {
         self.with_kind(group, resource, |ks| ks.codec_list = on);
     }
 
+    /// Number of currently open watches on `group/resource`.
+    pub(crate) fn watcher_count(&self, group: &str, resource: &str) -> usize {
+        self.with_kind(group, resource, |ks| ks.watchers.len())
+    }
+
     /// Ends every open watch of the kind (cleanly: the stream returns `None`).
     pub(crate) fn end_watches(&self, group: &str, resource: &str) {
         let handles: Vec<MockWatchHandle> = self.with_kind(group, resource, |ks| {

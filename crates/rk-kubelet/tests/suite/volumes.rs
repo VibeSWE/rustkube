@@ -890,25 +890,27 @@ fn mount_propagation_is_mapped_and_bidirectional_is_privileged_only() {
             }
         }
     }
-    // `HostToContainer`: any container, but only writable and without a
-    // user namespace.
+    // `HostToContainer` and `Bidirectional`: privileged, writable, and without
+    // a user namespace (`None`/`rprivate` is the only mode for non-privileged
+    // containers on any volume type).
     let h2c = vm(Some("HostToContainer"));
-    for priv_ in all {
-        let got = validate_mount_propagation(&h2c, priv_, false, false).expect("h2c");
-        assert_eq!(got, M::HostToContainer);
-        assert_eq!(got.propagation(), P::RSlave);
-        for (ro, userns, why) in [
-            (true, false, "read-only"),
-            (false, true, "hostUsers: false"),
-            (true, true, "read-only"),
-        ] {
-            let e = validate_mount_propagation(&h2c, priv_, ro, userns).unwrap_err();
-            assert_eq!(e.kind(), ErrorKind::Config);
-            assert!(
-                e.to_string().contains(why),
-                "h2c {priv_} {ro} {userns}: {e}"
-            );
-        }
+    let got = validate_mount_propagation(&h2c, true, false, false).expect("privileged h2c");
+    assert_eq!(got, M::HostToContainer);
+    assert_eq!(got.propagation(), P::RSlave);
+    for (priv_, ro, userns, why) in [
+        (false, false, false, "privileged"),
+        (false, true, false, "privileged"),
+        (false, false, true, "privileged"),
+        (true, true, false, "read-only"),
+        (true, false, true, "hostUsers: false"),
+        (true, true, true, "read-only"),
+    ] {
+        let e = validate_mount_propagation(&h2c, priv_, ro, userns).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(
+            e.to_string().contains(why),
+            "h2c {priv_} {ro} {userns}: {e}"
+        );
     }
     let bidi = vm(Some("Bidirectional"));
     let got = validate_mount_propagation(&bidi, true, false, false).expect("privileged rw");
@@ -1010,8 +1012,9 @@ fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
         by("/host"),
         Some(rk_mount::MountPropagation::HostToContainer)
     );
-    // A non-privileged container keeps `HostToContainer`, but never on a
-    // (forced) read-only mount or in a `hostUsers: false` pod.
+    // A non-privileged container is refused `HostToContainer` on any volume
+    // type (`None` is the only non-privileged mode); a privileged container
+    // keeps `HostToContainer` when writable and outside `hostUsers: false`.
     let h2c_only = |c: v1::Container| v1::Container {
         volume_mounts: c
             .volume_mounts
@@ -1021,14 +1024,24 @@ fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
         ..c
     };
     let none_ro = std::collections::BTreeSet::new();
-    let h2c = container_mounts(
+    let e = container_mounts(
         &h2c_only(mk(None, false)),
         &vols,
         &none_ro,
         false,
         &str::to_owned,
     )
-    .expect("unprivileged HostToContainer");
+    .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Config);
+    assert!(e.to_string().contains("privileged"), "unpriv h2c: {e}");
+    let h2c = container_mounts(
+        &h2c_only(mk(Some(true), false)),
+        &vols,
+        &none_ro,
+        false,
+        &str::to_owned,
+    )
+    .expect("privileged HostToContainer");
     assert_eq!(
         h2c.iter().map(|m| m.propagation).collect::<Vec<_>>(),
         [rk_mount::MountPropagation::HostToContainer]
@@ -1039,7 +1052,7 @@ fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
         (&none_ro, true, "hostUsers: false"),
     ] {
         let e = container_mounts(
-            &h2c_only(mk(None, false)),
+            &h2c_only(mk(Some(true), false)),
             &vols,
             ro,
             userns,

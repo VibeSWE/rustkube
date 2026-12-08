@@ -144,6 +144,7 @@ Options:
   --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
   --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
   --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
+  --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
   --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
                                keep renewing their certs, but no new node can enroll
   --bootstrap-token <ID.SECRET>
@@ -355,6 +356,9 @@ fn apply_extra_flag(
         })),
         "--compaction-retention" => Some(parse_duration(flag, value).map(|d| {
             cfg.compaction.retention = d;
+        })),
+        "--event-ttl" => Some(parse_duration(flag, value).map(|d| {
+            cfg.event_ttl = d;
         })),
         "--proxy-mode" => Some(
             rk_proxy::ProxyMode::parse(value)
@@ -2031,6 +2035,67 @@ mod tests {
     }
 
     #[test]
+    fn event_ttl_flag_parses_go_durations_and_validates() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+
+        // Default: 1h (upstream kube-apiserver --event-ttl=1h).
+        let Command::RunSingleNode(def) = parse(&[]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(def.event_ttl, Duration::from_secs(3600));
+
+        for (raw, want) in [
+            ("30m", Duration::from_secs(1800)),
+            ("1h30m", Duration::from_secs(5400)),
+            ("2s", Duration::from_secs(2)),
+            ("120", Duration::from_secs(120)),
+            ("0", Duration::ZERO),
+            ("0s", Duration::ZERO),
+        ] {
+            let Command::RunSingleNode(cfg) = parse(&["--event-ttl", raw]).unwrap() else {
+                panic!("expected RunSingleNode");
+            };
+            assert_eq!(cfg.event_ttl, want, "raw={raw}");
+        }
+
+        // Also accepted in --ha-cluster mode.
+        let Command::RunSingleNode(ha) = parse_args([
+            "server",
+            "--ha-cluster",
+            "--disable-agent",
+            "--node-id",
+            "1",
+            "--initial-cluster",
+            "1=127.0.0.1:2380,2=127.0.0.1:2381,3=127.0.0.1:2382",
+            "--pki-dir",
+            "/tmp/pki",
+            "--event-ttl=15m",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode for --ha-cluster");
+        };
+        assert_eq!(ha.event_ttl, Duration::from_secs(900));
+
+        // Invalid values: negative, sub-second nonzero, garbage.
+        for bad in [
+            &["--event-ttl", ""][..],
+            &["--event-ttl", "-1h"],
+            &["--event-ttl", "500ms"],
+            &["--event-ttl", "1s500ms"],
+            &["--event-ttl", "abc"],
+        ] {
+            assert!(
+                parse(bad).is_err(),
+                "expected error for invalid --event-ttl {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn ha_voter_mode_parses_and_leaves_single_node_untouched() {
         let base = [
             "server",
@@ -2355,5 +2420,64 @@ mod tests {
             cfg.admission_webhook_client_key.as_deref(),
             Some(std::path::Path::new("/tmp/c.key"))
         );
+    }
+
+    /// Small-host WAL geometry (`--wal-segment-mib` / `--wal-slots`) is accepted down to the
+    /// 2 x 1 MiB floor in both server modes; fewer than 2 slots, empty or over-`MAX_SEGMENT_LEN`
+    /// segments and unparsable values are refused at parse time, before any WAL is touched.
+    #[test]
+    fn wal_geometry_flags_accept_small_hosts_and_refuse_unsafe_rings() {
+        let voter = |extra: &[&str]| {
+            let mut v = vec![
+                "server",
+                "--ha-voter",
+                "--node-id",
+                "1",
+                "--initial-cluster=1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003",
+                "--data-dir",
+                "/tmp/rk-ha-1",
+                "--client-bind-addr",
+                "127.0.0.1:0",
+            ];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let single = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let Command::RunHaVoter(cfg) =
+            voter(&["--wal-segment-mib", "4", "--wal-slots", "2"]).unwrap()
+        else {
+            panic!("expected RunHaVoter");
+        };
+        assert_eq!((cfg.wal.segment_bytes, cfg.wal.slots), (4 << 20, 2));
+        let Command::RunSingleNode(cfg) =
+            single(&["--wal-segment-mib", "1", "--wal-slots", "2"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!((cfg.wal.segment_bytes, cfg.wal.slots), (1 << 20, 2));
+        // MiB granularity keeps every accepted size `O_DIRECT` block aligned.
+        assert_eq!(
+            cfg.wal.segment_bytes % u64::try_from(rk_wal::BLOCK).unwrap(),
+            0
+        );
+        let max = (rk_wal::MAX_SEGMENT_LEN >> 20).to_string();
+        let over = ((rk_wal::MAX_SEGMENT_LEN >> 20) + 1).to_string();
+        assert!(voter(&["--wal-segment-mib", max.as_str()]).is_ok());
+        assert!(single(&["--wal-segment-mib", max.as_str()]).is_ok());
+        for bad in [
+            ["--wal-slots", "1"],
+            ["--wal-slots", "0"],
+            ["--wal-slots", "-2"],
+            ["--wal-segment-mib", "0"],
+            ["--wal-segment-mib", "4k"],
+            ["--wal-segment-mib", over.as_str()],
+        ] {
+            assert!(voter(&bad).is_err(), "--ha-voter accepted {bad:?}");
+            assert!(single(&bad).is_err(), "--single-node accepted {bad:?}");
+        }
     }
 }

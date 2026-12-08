@@ -4,8 +4,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use rk_csi_node::csi::{
-    NodePublishVolumeRequest, NodeStageVolumeRequest, NodeUnpublishVolumeRequest,
-    NodeUnstageVolumeRequest,
+    NodeExpandVolumeRequest, NodePublishVolumeRequest, NodeStageVolumeRequest,
+    NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest,
 };
 use rk_csi_node::{Code, CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver, Status};
 
@@ -49,6 +49,22 @@ pub trait VolumeBackend: Send + Sync + 'static {
         driver: &str,
         req: NodeUnpublishVolumeRequest,
     ) -> impl Future<Output = Result<(), Status>> + Send;
+
+    /// `NodeExpandVolume`, returning the driver-reported
+    /// `capacity_bytes` (`0`: not reported). Only called for drivers that
+    /// advertise `EXPAND_VOLUME`. The default answers `UNIMPLEMENTED`
+    /// without contacting any driver (backends that never expand).
+    fn node_expand_volume(
+        &self,
+        driver: &str,
+        req: NodeExpandVolumeRequest,
+    ) -> impl Future<Output = Result<i64, Status>> + Send {
+        let detail = format!(
+            "NodeExpandVolume of volume {} (driver {driver}) is not supported by this backend",
+            req.volume_id
+        );
+        core::future::ready(Err(Status::new(Code::Unimplemented, detail)))
+    }
 }
 
 /// [`VolumeBackend`] over drivers registered by `rk-csi-node`'s
@@ -145,5 +161,16 @@ impl VolumeBackend for CsiRegistryBackend {
             .node_unpublish_volume(&req)
             .await
             .map(drop)
+    }
+
+    async fn node_expand_volume(
+        &self,
+        driver: &str,
+        req: NodeExpandVolumeRequest,
+    ) -> Result<i64, Status> {
+        self.client(driver)?
+            .node_expand_volume(&req)
+            .await
+            .map(|r| r.capacity_bytes)
     }
 }

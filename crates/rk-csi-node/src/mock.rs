@@ -261,6 +261,8 @@ struct DriverState {
     stage_requests: Vec<NodeStageVolumeRequest>,
     /// Every decoded `NodePublishVolume` request, in arrival order.
     publish_requests: Vec<NodePublishVolumeRequest>,
+    /// Every decoded `NodeExpandVolume` request, in arrival order.
+    expand_requests: Vec<NodeExpandVolumeRequest>,
     /// Required `publish_context` key/value pairs enforced on
     /// `NodeStageVolume` and `NodePublishVolume`.
     required_publish_context: BTreeMap<String, String>,
@@ -441,6 +443,12 @@ impl MockCsiDriver {
     #[must_use]
     pub fn publish_requests(&self) -> Vec<NodePublishVolumeRequest> {
         self.lock().publish_requests.clone()
+    }
+
+    /// Every `NodeExpandVolume` request received (decoded), in arrival order.
+    #[must_use]
+    pub fn expand_requests(&self) -> Vec<NodeExpandVolumeRequest> {
+        self.lock().expand_requests.clone()
     }
 
     /// Highest number of concurrent volume RPCs observed on one volume id.
@@ -831,6 +839,7 @@ impl MockCsiDriver {
             }
             NODE_EXPAND_VOLUME => {
                 let req: NodeExpandVolumeRequest = decode(request)?;
+                self.lock().expand_requests.push(req.clone());
                 self.volume_op(method, &req.volume_id, &req.volume_path, || Ok(None))
                     .await?;
                 let bytes = req

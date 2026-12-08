@@ -42,7 +42,8 @@ use rk_api_meta::{DeleteOptions, GroupResource, ListMeta, Time};
 use rk_client_api::Identity;
 use rk_store_api::{
     BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, ListBound, ListPage, ListPageOpts,
-    Revision, StoreError, TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp,
+    Revision, StoreError, TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp, check_batch_object_size,
+    check_txn_object_size,
 };
 use rk_wire::{DecodeOptions, FieldValidation, ResourceVersionMatch};
 
@@ -59,6 +60,11 @@ use crate::ssa::Tracking;
 /// Upper bound of objects counted for `remainingItemCount`; a longer tail
 /// omits the field instead of issuing an unbounded read.
 pub const REMAINING_COUNT_BUDGET: usize = 4096;
+/// Default storage TTL for Kubernetes Events (`--event-ttl`, upstream
+/// `pkg/controlplane/apiserver/options/options.go:129`, `1 * time.Hour`).
+pub const DEFAULT_EVENT_TTL: Duration = Duration::from_secs(3600);
+/// Default Event TTL in seconds.
+pub const DEFAULT_EVENT_TTL_SECS: u32 = 3600;
 /// Bounded `GuaranteedUpdate` retries for unconditional writes.
 pub(crate) const MAX_RETRIES: usize = 16;
 /// `RetryGenerateName` attempts.
@@ -509,6 +515,9 @@ pub struct ApiPipeline<S: KvStore> {
     /// Cluster-configured Service ClusterIP CIDRs and NodePort range
     /// (`--service-cluster-ip-range` / `--service-node-port-range`).
     pub(crate) service_alloc: crate::alloc::ServiceAllocConfig,
+    /// Storage TTL in seconds for Events (`core/v1` and `events.k8s.io/v1`);
+    /// `0` disables expiry (upstream `pkg/registry/generic/registry/store.go:1555`).
+    pub(crate) event_ttl_secs: u32,
     /// Serializes this pipeline's writes charging a `ResourceQuota`
     /// (fairness only: the quota `Put`s are fenced in the write's own
     /// conditional `batch_txn`, see [`crate::quota`]).
@@ -680,6 +689,7 @@ impl<S: KvStore> ApiPipeline<S> {
             readiness: Readiness::new_ready(),
             svc_alloc: tokio::sync::Mutex::new(()),
             service_alloc: crate::alloc::ServiceAllocConfig::default(),
+            event_ttl_secs: DEFAULT_EVENT_TTL_SECS,
             quota_lock: tokio::sync::Mutex::new(()),
             catalog: crate::catalog::ApiCatalog::builtin(),
             admission_plugins: Vec::new(),
@@ -758,6 +768,39 @@ impl<S: KvStore> ApiPipeline<S> {
     pub fn with_config(mut self, cfg: PipelineConfig) -> Self {
         self.cfg = cfg;
         self
+    }
+
+    /// Configures the storage TTL for Kubernetes Events (`core/v1` and
+    /// `events.k8s.io/v1`), mirroring upstream `--event-ttl`
+    /// (`pkg/controlplane/apiserver/options/options.go:162`,
+    /// `pkg/registry/core/event/storage/storage.go:42`).
+    ///
+    /// A zero duration disables event expiry (`ttl_secs: None`), matching
+    /// upstream `pkg/registry/generic/registry/store.go:1555` ("Zero means no
+    /// TTL, not expire immediately").
+    #[must_use]
+    pub fn with_event_ttl(mut self, ttl: Duration) -> Self {
+        self.event_ttl_secs = u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX);
+        self
+    }
+
+    /// Effective storage TTL configured for Kubernetes Events (`0` = no expiry).
+    #[must_use]
+    pub const fn event_ttl(&self) -> Duration {
+        Duration::from_secs(self.event_ttl_secs as u64)
+    }
+
+    fn put_op<K: ApiKind>(&self, value: Bytes) -> WriteOp {
+        let ttl_secs = if K::DEF.ttl_secs > 0 {
+            (self.event_ttl_secs > 0).then_some(self.event_ttl_secs)
+        } else {
+            None
+        };
+        WriteOp::Put {
+            value,
+            ttl_secs,
+            rv_offset: None,
+        }
     }
 
     /// Configures the cluster's supported Service IP families using default
@@ -1276,6 +1319,7 @@ impl<S: KvStore> ApiPipeline<S> {
             op,
             return_flags: NO_RETURN,
         };
+        check_txn_object_size(&req).map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
         let started = self.commit_clock();
         if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
             let store = Arc::clone(&self.store);
@@ -1402,6 +1446,7 @@ impl<S: KvStore> ApiPipeline<S> {
         ops: Vec<BatchOp>,
     ) -> ApiResult<Option<Revision>> {
         let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
+        check_batch_object_size(&req).map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
         let started = self.commit_clock();
         if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
             let store = Arc::clone(&self.store);
@@ -1884,7 +1929,7 @@ impl<S: KvStore> ApiPipeline<S> {
             });
         }
         match self
-            .write_with::<K>(&name, &key, expect, put_value::<K>(value), &side)
+            .write_with::<K>(&name, &key, expect, self.put_op::<K>(value), &side)
             .await?
         {
             Some(rev) => {
@@ -2725,7 +2770,7 @@ impl<S: KvStore> ApiPipeline<S> {
             });
             side.extend_from_slice(&plan.ops);
             match self
-                .write_with::<K>(name, key, ExpectRev::Absent, put_value::<K>(value), &side)
+                .write_with::<K>(name, key, ExpectRev::Absent, self.put_op::<K>(value), &side)
                 .await?
             {
                 Some(rev) => rev,
@@ -2733,7 +2778,7 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         } else {
             let Some(rev) = self
-                .write_with::<K>(name, key, expect, put_value::<K>(value), &plan.ops)
+                .write_with::<K>(name, key, expect, self.put_op::<K>(value), &plan.ops)
                 .await?
             else {
                 return self.diagnose::<K>(name, key, expect, new, plan).await;
@@ -2944,7 +2989,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     name,
                     key,
                     ExpectRev::Exact(entry.mod_rev),
-                    put_value::<K>(value),
+                    self.put_op::<K>(value),
                 )
                 .await?
             else {
@@ -3099,7 +3144,7 @@ impl<S: KvStore> ApiPipeline<S> {
         };
         let expect = ExpectRev::Exact(entry.mod_rev);
         let written = self
-            .write_with::<K>(name, key, expect, put_value::<K>(value), &charge.ops)
+            .write_with::<K>(name, key, expect, self.put_op::<K>(value), &charge.ops)
             .await;
         let recount_after = charge.finish();
         Ok(written?.map(|rev| (rev, recount_after)))
@@ -5147,5 +5192,64 @@ mod tests {
             Some(r#"[{"type":"Resource"}]"#),
             "status current-metrics annotation update must be accepted"
         );
+    }
+
+    #[test]
+    fn event_ttl_override_and_zero_disable() {
+        let default_p = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new());
+        assert_eq!(default_p.event_ttl(), Duration::from_secs(3600));
+        assert!(matches!(
+            default_p.put_op::<rk_api_core::Event>(Bytes::new()),
+            WriteOp::Put {
+                ttl_secs: Some(3600),
+                ..
+            }
+        ));
+        assert!(matches!(
+            default_p.put_op::<rk_api_events::Event>(Bytes::new()),
+            WriteOp::Put {
+                ttl_secs: Some(3600),
+                ..
+            }
+        ));
+        assert!(matches!(
+            default_p.put_op::<ConfigMap>(Bytes::new()),
+            WriteOp::Put { ttl_secs: None, .. }
+        ));
+
+        let short_p = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new())
+            .with_event_ttl(Duration::from_secs(120));
+        assert_eq!(short_p.event_ttl(), Duration::from_secs(120));
+        assert!(matches!(
+            short_p.put_op::<rk_api_core::Event>(Bytes::new()),
+            WriteOp::Put {
+                ttl_secs: Some(120),
+                ..
+            }
+        ));
+        assert!(matches!(
+            short_p.put_op::<rk_api_events::Event>(Bytes::new()),
+            WriteOp::Put {
+                ttl_secs: Some(120),
+                ..
+            }
+        ));
+        assert!(matches!(
+            short_p.put_op::<ConfigMap>(Bytes::new()),
+            WriteOp::Put { ttl_secs: None, .. }
+        ));
+
+        // Upstream semantics: --event-ttl=0 means no TTL (never expire immediately).
+        let zero_p =
+            ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new()).with_event_ttl(Duration::ZERO);
+        assert_eq!(zero_p.event_ttl(), Duration::ZERO);
+        assert!(matches!(
+            zero_p.put_op::<rk_api_core::Event>(Bytes::new()),
+            WriteOp::Put { ttl_secs: None, .. }
+        ));
+        assert!(matches!(
+            zero_p.put_op::<rk_api_events::Event>(Bytes::new()),
+            WriteOp::Put { ttl_secs: None, .. }
+        ));
     }
 }
