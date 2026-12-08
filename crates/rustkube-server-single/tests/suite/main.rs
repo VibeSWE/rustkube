@@ -219,6 +219,8 @@ mod dra_device_taints;
 mod dra_pdb;
 mod exit_criteria;
 mod https_issuer_coredns;
+// F-029: impersonation denials over real HTTPS (policy 21).
+mod impersonation_negative;
 mod json_patch_audit2;
 mod metrics_api;
 mod pod_logs;
