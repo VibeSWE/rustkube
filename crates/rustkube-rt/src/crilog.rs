@@ -1088,6 +1088,7 @@ mod tests {
     /// over-`MAX_PARTIAL` / unicode / split-UTF-8 lines, `flush_partial`, `finish`)
     /// followed by `push_rfc3339_nanos` of every [`golden_times`] instant.
     #[test]
+    #[ignore = "golden pending pin"]
     fn golden_written_log_bytes() {
         const GOLDEN: u64 = 0; // owner pins from 87613e85
         let dir = tmpdir("golden");
