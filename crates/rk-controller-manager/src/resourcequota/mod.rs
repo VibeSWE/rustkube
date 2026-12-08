@@ -71,6 +71,27 @@ pub const UNCACHED_RESYNC_PERIOD: Duration = Duration::from_secs(10);
 /// Cached `ResourceQuota`.
 pub type QuotaObj = Kube<ResourceQuota>;
 
+/// `true` when a quota update must enqueue the quota itself for a sync.
+///
+/// Upstream v1.37.3 `resource_quota_controller.go` `UpdateFunc` (lines
+/// 133-148) enqueues only when `spec.hard` changed and ignores every
+/// status-only update ("all driven by this controller"), so a client
+/// `PATCH .../status` that makes `status.hard` diverge from `spec.hard` is
+/// only repaired by the next full resync (`--resource-quota-sync-period`,
+/// 5 min). **Deliberate cheap divergence:** this also enqueues when the NEW
+/// object's `status.hard` differs from its `spec.hard` — the same check
+/// upstream `addQuota` (line 232) uses to prioritize a quota into
+/// `missingUsageQueue`. The steady state never triggers it (the controller
+/// writes `status.hard = spec.hard`), so the controller's own status writes
+/// cause no extra recounts; only a diverging external status write is
+/// repaired at once instead of after the resync period.
+#[must_use]
+pub fn quota_update_needs_sync(old: &ResourceQuota, new: &ResourceQuota) -> bool {
+    let hard = |h: &Option<ResourceList>| h.clone().unwrap_or_default();
+    let spec = hard(&new.spec.hard);
+    hard(&old.spec.hard) != spec || hard(&new.status.hard) != spec
+}
+
 /// Where usage is read from (upstream `quota.ListerForResourceFunc`).
 pub trait UsageSource: Send + Sync {
     /// Pods of `namespace`.
@@ -588,7 +609,7 @@ where
         let clock = self.ctx.clock.clone();
         let ctrl = Controller::new(self, config)?;
 
-        // `addQuota` / `updateFunc` (only a `spec.hard` change matters) /
+        // `addQuota` / `updateFunc` ([`quota_update_needs_sync`]) /
         // delete; a quota is itself counted by its siblings.
         let q = quotas.clone();
         ctrl.watch_informer_many(&inf.quotas, move |ev: &InformerEvent<QuotaObj>| {
@@ -603,12 +624,10 @@ where
                     keys
                 }
                 InformerEvent::Modified { old, new } => {
-                    if old.spec.hard.clone().unwrap_or_default()
-                        == new.spec.hard.clone().unwrap_or_default()
-                    {
-                        Vec::new()
-                    } else {
+                    if quota_update_needs_sync(&old.0, &new.0) {
                         vec![own]
+                    } else {
+                        Vec::new()
                     }
                 }
                 InformerEvent::Deleted(_) => siblings(),
