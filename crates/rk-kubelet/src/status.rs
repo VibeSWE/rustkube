@@ -1047,7 +1047,9 @@ fn same_quantity(a: &rk_api_meta::Quantity, b: &rk_api_meta::Quantity) -> bool {
 #[must_use]
 pub fn status_differs(a: &v1::PodStatus, b: &v1::PodStatus) -> bool {
     // A new `PodStatus` field must be added to the comparison below: the
-    // generated field count changing fails this build on purpose.
+    // generated field count changing fails this build on purpose, and
+    // `tests::status_differs_covers_every_generated_field` perturbs every
+    // generated field through the apigen visitor (ignore lists by JSON name).
     const _: () = assert!(<v1::PodStatus as rk_api_meta::schema::Message>::FIELD_COUNT == 22);
     // Same lock for `PodCondition`: 7 fields, all compared below except `last_probe_time`.
     const _: () = assert!(<v1::PodCondition as rk_api_meta::schema::Message>::FIELD_COUNT == 7);
@@ -1734,6 +1736,180 @@ mod tests {
                 readiness_gates_ok(&pod),
                 reference_readiness_gates_ok(&pod),
                 "{pod:?}"
+            );
+        }
+    }
+
+    /// Generated `PodStatus` fields (JSON names) that [`status_differs`]
+    /// deliberately ignores. Empty: every field is compared.
+    const POD_STATUS_IGNORED: &[&str] = &[];
+    /// Generated `PodCondition` fields that [`status_differs`] deliberately
+    /// ignores.
+    const POD_CONDITION_IGNORED: &[&str] = &["lastProbeTime"];
+
+    /// Changes one generated field through the apigen `Message` visitor so it
+    /// no longer compares equal (`PartialEq`) to its previous value.
+    #[derive(Default)]
+    struct Perturb {
+        done: bool,
+    }
+
+    impl rk_api_meta::schema::FieldVisitorMut for Perturb {
+        fn field<T: rk_api_meta::schema::Value + Default>(&mut self, _idx: u8, value: &mut T) {
+            value.accept_mut(self);
+        }
+    }
+
+    impl rk_api_meta::schema::ValueVisitorMut for Perturb {
+        fn bool(&mut self, v: &mut bool) {
+            *v = !*v;
+            self.done = true;
+        }
+        fn i32(&mut self, v: &mut i32) {
+            *v = v.wrapping_add(1);
+            self.done = true;
+        }
+        fn i64(&mut self, v: &mut i64) {
+            *v = v.wrapping_add(1);
+            self.done = true;
+        }
+        fn u32(&mut self, v: &mut u32) {
+            *v = v.wrapping_add(1);
+            self.done = true;
+        }
+        fn u64(&mut self, v: &mut u64) {
+            *v = v.wrapping_add(1);
+            self.done = true;
+        }
+        fn f64(&mut self, v: &mut f64) {
+            *v += 1.0;
+            self.done = true;
+        }
+        fn string(&mut self, v: &mut String) {
+            v.push('x');
+            self.done = true;
+        }
+        fn bytes(&mut self, v: &mut Vec<u8>) {
+            v.push(1);
+            self.done = true;
+        }
+        fn well_known<W: rk_api_meta::schema::WellKnown>(&mut self, v: &mut W) {
+            match rk_api_meta::WellKnownMut::of(v) {
+                Some(rk_api_meta::WellKnownMut::Time(t)) => {
+                    *t = Time::from_unix(t.unix_seconds().wrapping_add(1), 0);
+                    self.done = true;
+                }
+                Some(rk_api_meta::WellKnownMut::Quantity(q)) => {
+                    let one = rk_api_meta::Quantity::parse("1").unwrap();
+                    let two = rk_api_meta::Quantity::parse("2").unwrap();
+                    *q = if *q == one { two } else { one };
+                    self.done = true;
+                }
+                Some(rk_api_meta::WellKnownMut::IntOrString(x)) => {
+                    *x = rk_api_meta::IntOrString::from_int(x.int_val().wrapping_add(1));
+                    self.done = true;
+                }
+                // Not reachable from the fields below today; `done` stays
+                // false so the test names the field to teach `Perturb`.
+                _ => {}
+            }
+        }
+        fn message<M: Message>(&mut self, v: &mut M) {
+            // Changing any one field changes the message.
+            v.visit_field_mut(0, self);
+        }
+        fn option<T: rk_api_meta::schema::Value + Default>(&mut self, v: &mut Option<T>) {
+            match v {
+                None => {
+                    *v = Some(T::default());
+                    self.done = true;
+                }
+                Some(inner) => inner.accept_mut(self),
+            }
+        }
+        fn list<T: rk_api_meta::schema::Value + Default>(&mut self, v: &mut Vec<T>) {
+            v.push(T::default());
+            self.done = true;
+        }
+        fn map<T: rk_api_meta::schema::Value + Default>(
+            &mut self,
+            v: &mut std::collections::BTreeMap<String, T>,
+        ) {
+            v.insert("perturbed".to_owned(), T::default());
+            self.done = true;
+        }
+    }
+
+    use rk_api_meta::schema::{Message, Value as _};
+
+    /// JSON names of `M`'s generated fields in `FIELDS` (visitor index) order.
+    fn generated_field_names<M: Message>() -> Vec<&'static str> {
+        let schema = M::schema().expect("generated schema");
+        (0..usize::from(M::FIELD_COUNT))
+            .map(|i| schema.json_name(i).expect("field name"))
+            .collect()
+    }
+
+    /// G1: drift guard driven by the apigen field visitor. Every generated
+    /// `PodStatus` field and every generated `PodCondition` field (of
+    /// `conditions[0]`) is changed in turn; [`status_differs`] must report a
+    /// difference exactly for the fields not on the explicit ignore lists, and
+    /// agree with the clone-based reference. Strictly stronger than the
+    /// `FIELD_COUNT` const asserts: a field that is added, renamed or dropped
+    /// from the comparison fails here by name.
+    #[test]
+    fn status_differs_covers_every_generated_field() {
+        let base = status_variants().remove(0);
+        assert_eq!(base.conditions.len(), 1);
+
+        let status_fields = generated_field_names::<v1::PodStatus>();
+        for skip in POD_STATUS_IGNORED {
+            assert!(status_fields.contains(skip), "stale PodStatus skip {skip}");
+        }
+        for (idx, name) in status_fields.iter().enumerate() {
+            let mut s = base.clone();
+            let mut p = Perturb::default();
+            assert!(s.visit_field_mut(u8::try_from(idx).unwrap(), &mut p));
+            assert!(p.done, "PodStatus.{name}: teach Perturb this field type");
+            assert_ne!(s, base, "PodStatus.{name}: perturbation was a no-op");
+            let want = !POD_STATUS_IGNORED.contains(name);
+            assert_eq!(status_differs(&base, &s), want, "PodStatus.{name}");
+            assert_eq!(
+                status_differs(&s, &base),
+                want,
+                "PodStatus.{name} (swapped)"
+            );
+            assert_eq!(
+                reference_status_differs(&base, &s),
+                want,
+                "PodStatus.{name} (ref)"
+            );
+        }
+
+        let condition_fields = generated_field_names::<v1::PodCondition>();
+        for skip in POD_CONDITION_IGNORED {
+            assert!(
+                condition_fields.contains(skip),
+                "stale PodCondition skip {skip}"
+            );
+        }
+        for (idx, name) in condition_fields.iter().enumerate() {
+            let mut s = base.clone();
+            let mut p = Perturb::default();
+            assert!(s.conditions[0].visit_field_mut(u8::try_from(idx).unwrap(), &mut p));
+            assert!(p.done, "PodCondition.{name}: teach Perturb this field type");
+            assert_ne!(s, base, "PodCondition.{name}: perturbation was a no-op");
+            let want = !POD_CONDITION_IGNORED.contains(name);
+            assert_eq!(status_differs(&base, &s), want, "PodCondition.{name}");
+            assert_eq!(
+                status_differs(&s, &base),
+                want,
+                "PodCondition.{name} (swapped)"
+            );
+            assert_eq!(
+                reference_status_differs(&base, &s),
+                want,
+                "PodCondition.{name} (ref)"
             );
         }
     }
