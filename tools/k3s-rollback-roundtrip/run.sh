@@ -34,17 +34,14 @@ done
 run_mode() {
   local mode="$1"
   local -a K3S_ENC_ARGS=()
-  local -a IMPORT_EXTRA_ARGS=()
   case "$mode" in
     identity)
       ;;
     aescbc)
       K3S_ENC_ARGS=(--secrets-encryption --secrets-encryption-provider aescbc)
-      IMPORT_EXTRA_ARGS=(--skip-rejects)
       ;;
     secretbox)
       K3S_ENC_ARGS=(--secrets-encryption --secrets-encryption-provider secretbox)
-      IMPORT_EXTRA_ARGS=(--skip-rejects)
       ;;
     *)
       echo "unsupported K3S_SECRETS_MODE '$mode' (expected all|identity|aescbc|secretbox)" >&2
@@ -59,19 +56,33 @@ run_mode() {
   local WORK K3S_PID="" RK_PID=""
   WORK="$(mktemp -d "/tmp/rk-f023-k3s-${mode}-XXXXXX")"
   cleanup_mode() {
-    [[ -n "$RK_PID" ]] && kill "$RK_PID" 2>/dev/null || true
-    [[ -n "$K3S_PID" ]] && kill "$K3S_PID" 2>/dev/null || true
-    [[ -n "$RK_PID" ]] && wait "$RK_PID" 2>/dev/null || true
-    [[ -n "$K3S_PID" ]] && wait "$K3S_PID" 2>/dev/null || true
+    local rc=$?
+    trap - RETURN EXIT
+    if [[ "$rc" -ne 0 && -n "${WORK:-}" ]]; then
+      echo "--- ($mode) failure diagnostics (rc=$rc) ---" >&2
+      for f in "$WORK/import.json" "$WORK/export.json" "$WORK/verify.json" "$WORK/k3s-reset.log" "$WORK/rk.log" "$WORK/k3s.log"; do
+        if [[ -s "$f" ]]; then
+          echo "=== tail $f ===" >&2
+          tail -n 40 "$f" >&2 || true
+        fi
+      done
+    fi
+    [[ -n "${RK_PID:-}" ]] && kill "$RK_PID" 2>/dev/null || true
+    [[ -n "${K3S_PID:-}" ]] && kill "$K3S_PID" 2>/dev/null || true
+    [[ -n "${RK_PID:-}" ]] && wait "$RK_PID" 2>/dev/null || true
+    [[ -n "${K3S_PID:-}" ]] && wait "$K3S_PID" 2>/dev/null || true
     RK_PID=""
     K3S_PID=""
-    if [[ "${KEEP_WORK:-0}" != "1" ]]; then
-      rm -rf "$WORK"
-    else
-      echo "KEEP_WORK=1: preserving $WORK"
+    if [[ -n "${WORK:-}" ]]; then
+      if [[ "${KEEP_WORK:-0}" != "1" ]]; then
+        rm -rf "$WORK"
+      else
+        echo "KEEP_WORK=1: preserving $WORK"
+      fi
     fi
+    return "$rc"
   }
-  trap cleanup_mode RETURN
+  trap cleanup_mode RETURN EXIT
 
   local K3S_DATA="$WORK/k3s"
   local K3S_KUBECONFIG="$WORK/k3s.yaml"
@@ -83,9 +94,15 @@ run_mode() {
   kctl_k3s() { "$K3S_BIN" kubectl --kubeconfig "$K3S_KUBECONFIG" "$@"; }
 
   wait_api() {
-    local kc=$1 label=$2 logf=$3
+    local kc=$1 label=$2 logf=$3 pid=${4:-}
     for _ in $(seq 1 120); do
-      if [[ -s "$kc" ]] && "$K3S_BIN" kubectl --kubeconfig "$kc" get --raw=/readyz >/dev/null 2>&1; then
+      if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+        echo "$label exited prematurely; tail of $logf:" >&2
+        tail -n 40 "$logf" >&2 || true
+        return 1
+      fi
+      if [[ -s "$kc" ]] && "$K3S_BIN" kubectl --kubeconfig "$kc" get --raw=/readyz >/dev/null 2>&1 \
+        && "$K3S_BIN" kubectl --kubeconfig "$kc" get namespace default >/dev/null 2>&1; then
         return 0
       fi
       sleep 1
@@ -96,19 +113,35 @@ run_mode() {
   }
 
   start_k3s() {
+    local init_flag="$1"
+    shift
     local -a extra=("$@")
+    local -a init_args=()
+    if [[ "$init_flag" == "init" ]]; then
+      init_args=(--cluster-init)
+    fi
+    local line_start=0
+    [[ -f "$WORK/k3s.log" ]] && line_start="$(wc -l < "$WORK/k3s.log")"
     "$K3S_BIN" server \
       --data-dir "$K3S_DATA" \
       --write-kubeconfig "$K3S_KUBECONFIG" \
       --https-listen-port "$K3S_PORT" \
-      --cluster-init \
+      "${init_args[@]}" \
       --disable-agent \
       --disable traefik,servicelb,metrics-server,coredns,local-storage \
       "${K3S_ENC_ARGS[@]}" \
       "${extra[@]}" \
       >>"$WORK/k3s.log" 2>&1 &
     K3S_PID=$!
-    wait_api "$K3S_KUBECONFIG" "disposable K3s ($mode)" "$WORK/k3s.log"
+    wait_api "$K3S_KUBECONFIG" "disposable K3s ($mode)" "$WORK/k3s.log" "$K3S_PID"
+    # Wait until K3s finishes its dynamiclistener TLS reload ("k3s is up and running").
+    for _ in $(seq 1 30); do
+      if tail -n +"$((line_start + 1))" "$WORK/k3s.log" | grep -q "k3s is up and running"; then
+        break
+      fi
+      sleep 1
+    done
+    wait_api "$K3S_KUBECONFIG" "disposable K3s ($mode)" "$WORK/k3s.log" "$K3S_PID"
   }
 
   stop_k3s() {
@@ -120,13 +153,22 @@ run_mode() {
   }
 
   echo "[1/8] ($mode) Starting disposable K3s..."
-  start_k3s
+  start_k3s init
   kctl_k3s create configmap pre-cutover-cm --from-literal=origin=k3s
   local PRE_UID
   PRE_UID="$(kctl_k3s get cm pre-cutover-cm -o jsonpath='{.metadata.uid}')"
+  # K3s v1.37.3 ships ClusterRoleBinding/system:controller:storage-version-migrator-controller
+  # bound to a ServiceAccount rather than User, which triggers RustKube's V13 RBAC migration
+  # conflict on imported v1.37 snapshots. Delete before snapshot; K3s reconciles it on rollback.
+  kctl_k3s delete clusterrolebinding system:controller:storage-version-migrator-controller --ignore-not-found >/dev/null
+  kctl_k3s delete clusterrole system:controller:storage-version-migrator-controller --ignore-not-found >/dev/null
 
   echo "[2/8] ($mode) Saving pre-cutover K3s etcd snapshot..."
-  "$K3S_BIN" etcd-snapshot save --data-dir "$K3S_DATA" --name pre-cutover --etcd-snapshot-compress=false
+  "$K3S_BIN" etcd-snapshot save \
+    --data-dir "$K3S_DATA" \
+    --etcd-server "https://127.0.0.1:$K3S_PORT" \
+    --name pre-cutover \
+    --etcd-snapshot-compress=false
   local PRE_SNAP
   PRE_SNAP="$(ls -1 "$K3S_DATA"/server/db/snapshots/pre-cutover* | head -n 1)"
   stop_k3s
@@ -135,7 +177,7 @@ run_mode() {
   "$RK_BIN" migrate import-snapshot "$PRE_SNAP" \
     --data-dir "$RK_DATA" \
     --unsafe-allow-volatile \
-    "${IMPORT_EXTRA_ARGS[@]}" \
+    --skip-rejects \
     -o json >"$WORK/import.json"
 
   local KMS_KEY="$WORK/rk-kms.key"
@@ -156,11 +198,13 @@ run_mode() {
     --service-account-issuer https://kubernetes.default.svc.cluster.local \
     >"$WORK/rk.log" 2>&1 &
   RK_PID=$!
-  wait_api "$RK_KUBECONFIG" "RustKube ($mode)" "$WORK/rk.log"
+  wait_api "$RK_KUBECONFIG" "RustKube ($mode)" "$WORK/rk.log" "$RK_PID"
 
-  # Extract RustKube's SA public key so K3s accepts RustKube-minted SA tokens post-rollback
+  # Combine K3s's and RustKube's SA public keys into one PEM bundle so K3s accepts
+  # both its own controller tokens and RustKube-minted SA tokens post-rollback
   # (mirrors production cutover where K3s and RustKube share the cluster SA signing keys).
-  openssl pkey -in "$RK_DATA/pki/sa.key" -pubout -out "$WORK/rk-sa.pub"
+  openssl pkey -in "$K3S_DATA/server/tls/service.key" -pubout >"$WORK/sa-keys.pem"
+  openssl pkey -in "$RK_DATA/pki/sa.key" -pubout >>"$WORK/sa-keys.pem"
 
   kctl_rk() { "$K3S_BIN" kubectl --kubeconfig "$RK_KUBECONFIG" "$@"; }
 
@@ -277,7 +321,15 @@ EOF
   RK_PID=""
 
   local RKSNAP="$WORK/fence.rksnap"
-  "$RK_BIN" ctl snapshot save "$RKSNAP" --data-dir "$RK_DATA/store" --unsafe-allow-volatile
+  # rustkube-server-single writes <data-dir>/store/{wal,checkpoints} while
+  # rk-raft-store-snapshot (`ctl snapshot save`) expects {rk-wal,rk-checkpoints}
+  # with O_NOFOLLOW; move the fenced store subdirs into a clean staging dir.
+  local SNAP_DIR="$WORK/rk-snap-src"
+  mkdir -p "$SNAP_DIR"
+  mv "$RK_DATA/store/wal" "$SNAP_DIR/rk-wal"
+  mv "$RK_DATA/store/checkpoints" "$SNAP_DIR/rk-checkpoints"
+  chmod 0700 "$SNAP_DIR" "$SNAP_DIR/rk-wal" "$SNAP_DIR/rk-checkpoints"
+  "$RK_BIN" ctl snapshot save "$RKSNAP" --data-dir "$SNAP_DIR" --unsafe-allow-volatile
 
   # Negative check 1a: export without KMS key must fail closed (exit 6), nothing written.
   if "$RK_BIN" migrate export-snapshot "$RKSNAP" --out "$WORK/no-kms.db" --target-provider identity --skip-rejects >/dev/null 2>&1; then
@@ -366,7 +418,7 @@ PY
     "${K3S_ENC_ARGS[@]}" \
     >"$WORK/k3s-reset.log" 2>&1
 
-  start_k3s "--kube-apiserver-arg=service-account-key-file=$WORK/rk-sa.pub"
+  start_k3s resume "--kube-apiserver-arg=service-account-key-file=$WORK/sa-keys.pem"
 
   echo "[8/8] ($mode) Verifying post-rollback objects, UIDs, ownerRefs, claimRefs, Secrets, CRs, and SA token on K3s..."
   check_eq() {
@@ -392,7 +444,8 @@ PY
   check_eq "rk-post-sa.uid" "$(kctl_k3s get sa rk-post-sa -o jsonpath='{.metadata.uid}')" "$SA_UID"
 
   local WHOAMI_USER
-  WHOAMI_USER="$("$K3S_BIN" kubectl --server="https://127.0.0.1:$K3S_PORT" \
+  WHOAMI_USER="$("$K3S_BIN" kubectl --kubeconfig=/dev/null \
+    --server="https://127.0.0.1:$K3S_PORT" \
     --certificate-authority="$K3S_DATA/server/tls/server-ca.crt" \
     --token="$SA_TOKEN" auth whoami -o jsonpath='{.status.userInfo.username}')"
   check_eq "rustkube-minted-sa-token" "$WHOAMI_USER" "system:serviceaccount:default:rk-post-sa"
