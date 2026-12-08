@@ -27,7 +27,7 @@ fn an_overflowed_binding_recovers_while_the_snapshot_budget_is_exhausted() {
     const QUEUE: usize = 8;
     let store = MvccCacher::with_config(MvccConfig {
         watch_queue_capacity: QUEUE,
-        max_watchlist_cursors: 1,
+        max_watchlist_snapshots: 1,
         ..MvccConfig::default()
     });
     let api = ApiPipeline::new(store.clone()).with_crds();
@@ -53,6 +53,14 @@ fn an_overflowed_binding_recovers_while_the_snapshot_budget_is_exhausted() {
 
     // The sole WatchList snapshot slot is held (never drained).
     let hold = store.watch_list(b"/registry/").unwrap();
+    // Cursors at the held revision would share its snapshot: move the head so
+    // any further WatchList needs a second (unavailable) snapshot.
+    store
+        .txn_sync(rk_store_api::TxnRequest::put(
+            &b"/unrelated/advance-head"[..],
+            &b"x"[..],
+        ))
+        .unwrap();
     assert!(
         store.watch_list(b"/registry/").is_err(),
         "the snapshot budget is exhausted"
