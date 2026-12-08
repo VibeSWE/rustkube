@@ -10,6 +10,10 @@ use crate::engine::{
     DEFAULT_LIST_PAGE_LIMIT, DEFAULT_MAX_CONCURRENCY, MirrorConfig, TargetIsolation,
 };
 use crate::error::MirrorError;
+use crate::source::SourceRateLimit;
+
+/// `--source-burst` when only `--source-qps` is given.
+pub const DEFAULT_SOURCE_BURST: u32 = 10;
 
 /// Help text printed for `-h` / `--help`.
 pub const USAGE: &str = "\
@@ -72,6 +76,10 @@ Options:
   --list-page-size <N>             LIST page size (default: 500; halved automatically on
                                    response-too-large errors down to 1)
   --reconcile-interval-secs <N>    Periodic full relist + prune seconds (default: 300, 0=off)
+  --source-qps <F>                 Pace every source GET (discovery, get, LIST page, watch
+                                   open) to F per second (default: unpaced)
+  --source-burst <N>               Source GETs allowed back-to-back before pacing
+                                   (default: 10; requires --source-qps)
   --exclusive-passive-target       Attest that the target is an isolated passive shadow cluster
                                    (no active GC, no concurrent CRD/ownerReference writers);
                                    without this flag, cross-object CRD child writes and
@@ -107,6 +115,8 @@ pub struct CliOptions {
     pub json_output: bool,
     /// Constructed engine configuration.
     pub mirror_config: MirrorConfig,
+    /// Source `GET` pacing (`--source-qps` / `--source-burst`).
+    pub source_rate_limit: Option<SourceRateLimit>,
 }
 
 #[derive(Default)]
@@ -123,6 +133,8 @@ struct ParseBuilder {
     reconcile_interval: Option<Duration>,
     status_addr: Option<SocketAddr>,
     target_isolation: TargetIsolation,
+    source_qps: Option<f64>,
+    source_burst: Option<u32>,
 }
 
 /// Parses CLI arguments (excluding `argv[0]`). Returns `Ok(None)` for `--help`.
@@ -165,6 +177,16 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, MirrorError> {
         .target_kubeconfig
         .ok_or_else(|| MirrorError::config("missing required --target-kubeconfig <path>"))?;
     b.filter.validate()?;
+    let source_rate_limit = match (b.source_qps, b.source_burst) {
+        (Some(qps), burst) => Some(SourceRateLimit::new(
+            qps,
+            burst.unwrap_or(DEFAULT_SOURCE_BURST),
+        )?),
+        (None, Some(_)) => {
+            return Err(MirrorError::config("--source-burst requires --source-qps"));
+        }
+        (None, None) => None,
+    };
 
     Ok(Some(CliOptions {
         mode: b.mode.unwrap_or(RunMode::Continuous),
@@ -182,6 +204,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CliOptions>, MirrorError> {
             target_isolation: b.target_isolation,
             ..MirrorConfig::default()
         },
+        source_rate_limit,
     }))
 }
 
@@ -264,6 +287,20 @@ fn apply_flag(
             })?;
             b.reconcile_interval = (secs > 0).then(|| Duration::from_secs(secs));
         }
+        "--source-qps" => {
+            let val = take_value(args, idx, inline, flag)?;
+            let qps: f64 = val
+                .parse()
+                .map_err(|e| MirrorError::config(format!("invalid --source-qps {val:?}: {e}")))?;
+            b.source_qps = Some(qps);
+        }
+        "--source-burst" => {
+            let val = take_value(args, idx, inline, flag)?;
+            let burst: u32 = val
+                .parse()
+                .map_err(|e| MirrorError::config(format!("invalid --source-burst {val:?}: {e}")))?;
+            b.source_burst = Some(burst);
+        }
         "--exclusive-passive-target" => {
             match inline {
                 None | Some("true") => {
@@ -318,6 +355,39 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_source_rate_limit_flags() {
+        let base = [
+            "--source-kubeconfig=/tmp/src.yaml",
+            "--target-kubeconfig=/tmp/tgt.yaml",
+        ];
+        let parse = |extra: &[&str]| parse_args(&s(&[&base[..], extra].concat()));
+        let none = parse(&[]).expect("parses").expect("not help");
+        assert_eq!(none.source_rate_limit, None);
+        let paced = parse(&["--source-qps", "5", "--source-burst=20"])
+            .expect("parses")
+            .expect("not help");
+        let limit = paced.source_rate_limit.expect("paced");
+        assert!((limit.qps - 5.0).abs() < f64::EPSILON);
+        assert_eq!(limit.burst, 20);
+        let default_burst = parse(&["--source-qps=2.5"])
+            .expect("parses")
+            .expect("not help");
+        assert_eq!(
+            default_burst.source_rate_limit.map(|l| l.burst),
+            Some(crate::cli::DEFAULT_SOURCE_BURST)
+        );
+        for bad in [
+            &["--source-burst", "5"][..],
+            &["--source-qps", "0"],
+            &["--source-qps", "NaN"],
+            &["--source-qps", "1", "--source-burst", "0"],
+            &["--source-qps", "fast"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} must be refused");
+        }
     }
 
     #[test]

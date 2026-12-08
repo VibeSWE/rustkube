@@ -868,6 +868,22 @@ MUTATIONS: list[tuple[str, ...]] = [
     ("wd-pre-journal-rc-ignored", '    if rc != 0:\n        return {"ok": False, "window_secs": secs,',
      '    if False:\n        return {"ok": False, "window_secs": secs,'),
     ("wd-pre-blind-journal-ok", "    if blind:\n", "    if False:\n"),
+    # -- staggered voter-deploy (user decision 2026-12-08)
+    ("stagger-no-spacing", "        if last_launch is not None and now - last_launch < ns.stagger_secs:",
+     "        if False:"),
+    ("stagger-slow-apply-never-aborts", "                if probe[\"ok\"] and probe[\"slow_applies\"]:\n",
+     "                if False:\n"),
+    ("stagger-quiet-ignored", "            elif probe[\"slow\"]:\n", "            elif False:\n"),
+    ("stagger-blind-journal-quiet", "    if blind:  # a blind read is never a quiet K3s\n", "    if False:\n"),
+    ("stagger-dead-voter-ignored", "            if states[node.name][0] == \"fail\":\n", "            if False:\n"),
+    ("stagger-no-final-gate", "            gate = stagger_gate(env, ns, plan, voters_up, last_launch, first_launch, "
+     "\"voters:stagger_gate\",", "            gate = Check(\"voters:stagger_gate\", True, \"\") or stagger_gate(env, ns, plan, "
+     "voters_up, last_launch, first_launch, \"voters:stagger_gate\","),
+    ("stagger-floor-open", "    if secs < STAGGER_MIN_SECS:", "    if False:"),
+    ("stagger-quorum-wait-dropped", "        if require_all_up or len(launched) >= 2:", "        if False:"),
+    ("mirror-rate-burst-without-qps", "            raise SoakError(\"--source-burst requires --source-qps\")",
+     "            return []"),
+    ("mirror-unit-io-class-dropped", "IOSchedulingClass={ns.io_scheduling_class}\n", ""),
     ("wd-pre-journal-failure-trips-at-once",
      "        if not isinstance(failures, int) or failures >= WATCHDOG_JOURNAL_MAX_FAILURES:", "        if True:"),
     ("wd-pre-journal-failure-never-trips",

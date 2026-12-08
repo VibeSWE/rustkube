@@ -7,7 +7,8 @@
 //! K3s / Kubernetes API server.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use http::Method;
 use rk_client_api::{
@@ -25,6 +26,72 @@ use crate::pager::{ListEndpoint, Pager};
 pub const DEFAULT_MAX_LIST_PAGES: usize = 2_000;
 /// Maximum number of objects buffered for a single GVR list snapshot.
 pub const DEFAULT_MAX_OBJECTS_PER_GVR: usize = 100_000;
+
+/// Upper bound of `--source-qps` and `--source-burst` (a typo guard, not a
+/// tuning limit).
+pub const MAX_SOURCE_RATE: u32 = 10_000;
+
+/// Client-side pacing of every source `GET` (discovery, get, list page and
+/// watch open): `qps` sustained requests per second with bursts of up to
+/// `burst` back-to-back requests. Bounds the load the first sync (one paged
+/// `LIST` per GVR) puts on a co-resident K3s etcd.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SourceRateLimit {
+    /// Sustained requests per second (finite, `> 0`, `<= MAX_SOURCE_RATE`).
+    pub qps: f64,
+    /// Requests allowed back-to-back before pacing (`1..=MAX_SOURCE_RATE`).
+    pub burst: u32,
+}
+
+impl SourceRateLimit {
+    /// Validates `qps` and `burst` (fail closed on NaN, infinity, zero or
+    /// out-of-range values).
+    pub fn new(qps: f64, burst: u32) -> Result<Self, MirrorError> {
+        if !qps.is_finite() || qps <= 0.0 || qps > f64::from(MAX_SOURCE_RATE) {
+            return Err(MirrorError::config(format!(
+                "--source-qps must be a finite number in (0, {MAX_SOURCE_RATE}], got {qps}"
+            )));
+        }
+        if burst == 0 || burst > MAX_SOURCE_RATE {
+            return Err(MirrorError::config(format!(
+                "--source-burst must be in 1..={MAX_SOURCE_RATE}, got {burst}"
+            )));
+        }
+        Ok(Self { qps, burst })
+    }
+}
+
+/// GCRA token bucket shared by every clone of a [`ReadOnlySource`].
+#[derive(Debug)]
+struct Pacer {
+    /// Emission interval `1 / qps`.
+    per_request: Duration,
+    /// Burst tolerance `burst x per_request`.
+    window: Duration,
+    /// Theoretical arrival time of the next request.
+    tat: Mutex<Option<Instant>>,
+}
+
+impl Pacer {
+    fn new(limit: SourceRateLimit) -> Self {
+        let per_request = Duration::from_secs_f64(1.0 / limit.qps);
+        Self {
+            per_request,
+            window: per_request.saturating_mul(limit.burst),
+            tat: Mutex::new(None),
+        }
+    }
+
+    /// Reserves the next request slot at `now` and returns how long the
+    /// caller must wait before sending it (zero inside the burst).
+    fn reserve(&self, now: Instant) -> Duration {
+        let mut tat = self.tat.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = tat.map_or(now, |t| t.max(now)) + self.per_request;
+        *tat = Some(next);
+        next.saturating_duration_since(now)
+            .saturating_sub(self.window)
+    }
+}
 
 /// Read-only operations permitted against the source cluster.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -87,6 +154,7 @@ pub struct ReadOnlySource {
     client: RemoteClient,
     ctx: RequestContext,
     metrics: Option<Arc<MirrorMetrics>>,
+    pacer: Option<Arc<Pacer>>,
 }
 
 impl ReadOnlySource {
@@ -102,6 +170,7 @@ impl ReadOnlySource {
             client,
             ctx: RequestContext::default().with_user_agent("rk-shadow-mirror/0.0.1"),
             metrics: None,
+            pacer: None,
         })
     }
 
@@ -134,6 +203,23 @@ impl ReadOnlySource {
         self
     }
 
+    /// Paces every source `GET` with `limit` (`None` = unpaced).
+    #[must_use]
+    pub fn with_rate_limit(mut self, limit: Option<SourceRateLimit>) -> Self {
+        self.pacer = limit.map(|l| Arc::new(Pacer::new(l)));
+        self
+    }
+
+    /// Waits for this request's slot when a rate limit is set.
+    async fn pace(&self) {
+        if let Some(p) = self.pacer.as_ref() {
+            let wait = p.reserve(Instant::now());
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+
     /// Returns the normalized source API server base URL.
     #[inline]
     #[must_use]
@@ -161,6 +247,7 @@ impl ReadOnlySource {
     pub async fn get_discovery_json(&self, path: &str) -> Result<Value, MirrorError> {
         validate_discovery_path(path)?;
         self.guard_get(ReadOnlyOp::Discovery)?;
+        self.pace().await;
         let (_fmt, bytes) = self
             .client
             .get_path(&self.ctx, path)
@@ -173,6 +260,7 @@ impl ReadOnlySource {
     /// Issues a strict `GET` for a single object by [`ObjectRef`].
     pub async fn get_json(&self, target: &ObjectRef) -> Result<Value, MirrorError> {
         self.guard_get(ReadOnlyOp::Get)?;
+        self.pace().await;
         let raw = self
             .client
             .get(&self.ctx, target, &GetOptions::default())
@@ -208,6 +296,7 @@ impl ReadOnlySource {
         opts: &ListOptions,
     ) -> Result<ListPage, MirrorError> {
         self.guard_get(ReadOnlyOp::List)?;
+        self.pace().await;
         let col = CollectionRef::cluster(gvr.clone());
         let listed = self
             .client
@@ -253,6 +342,7 @@ impl ReadOnlySource {
         timeout_seconds: Option<i64>,
     ) -> Result<RemoteWatch, MirrorError> {
         self.guard_get(ReadOnlyOp::Watch)?;
+        self.pace().await;
         let col = CollectionRef::cluster(gvr.clone());
         let mut opts = WatchOptions::from_resource_version(resource_version).with_bookmarks(true);
         if let Some(secs) = timeout_seconds {
@@ -284,6 +374,45 @@ mod tests {
 
     use crate::error::MirrorErrorKind;
     use crate::source::ReadOnlySource;
+
+    #[test]
+    fn pacer_allows_the_burst_then_spaces_requests() {
+        use std::time::{Duration, Instant};
+
+        use super::{Pacer, SourceRateLimit};
+        let pacer = Pacer::new(SourceRateLimit::new(2.0, 3).expect("valid"));
+        let now = Instant::now();
+        let waits: Vec<Duration> = (0..5).map(|_| pacer.reserve(now)).collect();
+        assert_eq!(
+            waits,
+            [
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::from_millis(500),
+                Duration::from_millis(1000),
+            ]
+        );
+        // Once the backlog has drained, the next request goes out at once.
+        let later = now + Duration::from_millis(3500);
+        assert_eq!(pacer.reserve(later), Duration::ZERO);
+    }
+
+    #[test]
+    fn rate_limit_rejects_invalid_values() {
+        use super::SourceRateLimit;
+        for (qps, burst) in [
+            (0.0, 1),
+            (-1.0, 1),
+            (f64::NAN, 1),
+            (f64::INFINITY, 1),
+            (1.0, 0),
+            (1e6, 1),
+        ] {
+            assert!(SourceRateLimit::new(qps, burst).is_err(), "{qps} {burst}");
+        }
+        assert!(SourceRateLimit::new(5.0, 10).is_ok());
+    }
 
     #[test]
     fn read_only_guard_allows_only_get() {

@@ -268,6 +268,8 @@ MIRROR_VALUE_FLAGS = (
     "--max-concurrency",
     "--list-page-size",
     "--reconcile-interval-secs",
+    "--source-qps",
+    "--source-burst",
 )
 #: Boolean switches (`--exclusive-passive-target` also takes `=true|false`).
 MIRROR_SWITCH_FLAGS = ("--once", "--verify", "--json", "--exclusive-passive-target", "--help")
@@ -276,6 +278,12 @@ MIRROR_ALL_FLAGS = MIRROR_VALUE_FLAGS + MIRROR_SWITCH_FLAGS
 MIRROR_DEFAULT_MAX_CONCURRENCY = 16
 MIRROR_DEFAULT_LIST_PAGE_SIZE = 500
 MIRROR_DEFAULT_RECONCILE_SECS = 300
+#: Mirror unit scheduling (render-unit): the mirror always yields CPU and
+#: disk to a co-resident K3s.
+MIRROR_UNIT_NICE = 10
+MIRROR_UNIT_CPU_QUOTA = "100%"
+#: Bounds of `--source-qps` / `--source-burst` (source.rs `MAX_SOURCE_RATE`).
+MIRROR_MAX_SOURCE_RATE = 10_000
 #: `rk_shadow_mirror_*` counters from `MirrorMetrics::encode_prometheus`.
 MIRROR_COUNTERS = (
     "rk_shadow_mirror_creates_total",
@@ -602,6 +610,22 @@ VOTER_SERVER_BIN_NAMES = ("rustkube-server-single", "rustkube")
 VOTER_STARTUP_POLL_SECS = 2.0
 VOTER_STARTUP_POLLS = 45
 VOTER_STARTUP_STABLE_POLLS = 3
+#: Staggered voter-deploy (user decision 2026-12-08, after a simultaneous
+#: 3-voter start plus the mirror's first sync coincided with a cluster-wide
+#: K3s etcd slowdown): voters start ONE at a time, at least
+#: STAGGER_MIN_SECS apart, and the next one (and, after the last, the end of
+#: voter-deploy, i.e. the mirror) starts only once every launched voter is
+#: healthy and the K3s journal of EVERY host shows no etcd ``took`` >=
+#: K3S_SLOW_TOOK_SECS in the trailing quiet window (>= STAGGER_MIN_QUIET_SECS).
+#: A slow APPLY (``apply request took too long`` >= 1 s) on any host after
+#: the first voter started aborts the deploy (every launched voter is
+#: stopped); a quiet window that never comes within --stagger-max-wait-secs
+#: aborts too. The watchdog thresholds are NOT changed by any of this.
+STAGGER_MIN_SECS = 300
+STAGGER_MIN_QUIET_SECS = 120
+STAGGER_DEFAULT_MAX_WAIT_SECS = 1800
+STAGGER_DEFAULT_POLL_SECS = 15.0
+K3S_SLOW_TOOK_SECS = 1
 #: `systemd-run --unit=` of a voter, and its node-name part.
 VOTER_UNIT_NAME = re.compile(rf"^rk-shadow-[{SHADOW_UNIT_CHARS}][{SHADOW_UNIT_CHARS}.-]*$")
 VOTER_NODE_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{0,62}$")
@@ -1918,6 +1942,11 @@ def _add_mirror_shape(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-concurrency", type=int, default=MIRROR_DEFAULT_MAX_CONCURRENCY)
     p.add_argument("--list-page-size", type=int, default=MIRROR_DEFAULT_LIST_PAGE_SIZE)
     p.add_argument("--reconcile-interval-secs", type=int, default=MIRROR_DEFAULT_RECONCILE_SECS)
+    p.add_argument("--source-qps", type=float, default=None,
+                   help="pace every source GET to this many per second (bounds the first sync's LIST "
+                        "load on a co-resident K3s etcd; default unpaced)")
+    p.add_argument("--source-burst", type=int, default=None,
+                   help="source GETs allowed back-to-back before pacing (requires --source-qps)")
     p.add_argument("--status-addr", default=DEFAULT_STATUS_ADDR,
                    help="mirror /healthz /readyz /metrics bind (loopback only, never a K3s port)")
     p.add_argument("--exclusive-passive-target", action="store_true", default=False,
@@ -1962,6 +1991,10 @@ def build_parser() -> argparse.ArgumentParser:
     ru.add_argument("--memory-high", default="1536M")
     ru.add_argument("--limit-nofile", type=int, default=65536)
     ru.add_argument("--tasks-max", type=int, default=512)
+    ru.add_argument("--nice", type=int, default=MIRROR_UNIT_NICE, help="mirror unit Nice= (0..19)")
+    ru.add_argument("--io-scheduling-class", default="idle",
+                    help="mirror unit IOSchedulingClass= (idle: K3s etcd I/O always wins)")
+    ru.add_argument("--cpu-quota", default=MIRROR_UNIT_CPU_QUOTA, help="mirror unit CPUQuota= (1%%..400%%)")
     ru.add_argument("--out", default=None, help="write the mirror unit here instead of stdout")
     ru.add_argument("--health-timer-dir", default=None,
                     help="also write rk-shadow-soak-health.{service,timer} into this directory")
@@ -2041,6 +2074,14 @@ def build_parser() -> argparse.ArgumentParser:
     vd = sub.add_parser("voter-deploy", help="voter-preflight, then start the 3 user-mode voters")
     _add_voters(vd)
     vd.add_argument("--dry-run", action="store_true", default=False, help="print the plan; start nothing")
+    vd.add_argument("--stagger-secs", type=int, default=STAGGER_MIN_SECS,
+                    help=f"min seconds between voter starts (>= {STAGGER_MIN_SECS})")
+    vd.add_argument("--stagger-quiet-secs", type=int, default=STAGGER_MIN_QUIET_SECS,
+                    help="trailing window with no K3s etcd `took` >= 1 s on ANY host required before the next "
+                         f"voter (and the end of deploy) (>= {STAGGER_MIN_QUIET_SECS})")
+    vd.add_argument("--stagger-max-wait-secs", type=int, default=STAGGER_DEFAULT_MAX_WAIT_SECS,
+                    help="abort (stop every launched voter) when one stagger gate is not met this long")
+    vd.add_argument("--stagger-poll-secs", type=float, default=STAGGER_DEFAULT_POLL_SECS)
     ks = sub.add_parser("kill-switch", help="stop + reset every rk-shadow-* user unit on every voter host")
     ks.add_argument("--config", help="JSON config with a `voters` section (required)")
     ks.add_argument("--mirror-unit", default="rk-shadow-mirror.service")
@@ -2512,6 +2553,26 @@ def check_source_readonly(src: ReadOnlyKubectl) -> list[Check]:
     return checks
 
 
+def source_rate_args(ns: argparse.Namespace) -> list[str]:
+    """``--source-qps`` / ``--source-burst`` for the mirror, validated
+    exactly like ``SourceRateLimit::new`` (fail closed: a NaN, zero or
+    out-of-range value, or a burst without a rate, is refused here rather
+    than discovered when systemd restarts the mirror)."""
+    qps, burst = getattr(ns, "source_qps", None), getattr(ns, "source_burst", None)
+    if qps is None:
+        if burst is not None:
+            raise SoakError("--source-burst requires --source-qps")
+        return []
+    if not is_finite_number(qps) or not 0 < qps <= MIRROR_MAX_SOURCE_RATE:
+        raise SoakError(f"--source-qps must be a finite number in (0, {MIRROR_MAX_SOURCE_RATE}], got {qps!r}")
+    args = ["--source-qps", repr(float(qps))]
+    if burst is not None:
+        if not isinstance(burst, int) or isinstance(burst, bool) or not 1 <= burst <= MIRROR_MAX_SOURCE_RATE:
+            raise SoakError(f"--source-burst must be an integer in [1, {MIRROR_MAX_SOURCE_RATE}], got {burst!r}")
+        args += ["--source-burst", str(burst)]
+    return args
+
+
 def mirror_flag_args(ns: argparse.Namespace, mode: str) -> list[str]:
     """Exact argv tail for `rk-shadow-mirror` (mode: "mirror" or "verify")."""
     if mode not in ("mirror", "verify"):
@@ -2528,6 +2589,7 @@ def mirror_flag_args(ns: argparse.Namespace, mode: str) -> list[str]:
     if ns.max_concurrency < 1 or ns.list_page_size < 1 or ns.reconcile_interval_secs < 0:
         raise SoakError("--max-concurrency and --list-page-size must be >= 1, --reconcile-interval-secs >= 0")
     args += ["--list-page-size", str(ns.list_page_size)]
+    args += source_rate_args(ns)
     if mode == "verify":
         return args + ["--json"]
     args += [
@@ -2894,6 +2956,7 @@ def start_verified_argv(ns: argparse.Namespace) -> list[str]:
         argv += ["--include-gvr", pat]
     argv += ["--max-concurrency", str(ns.max_concurrency), "--list-page-size", str(ns.list_page_size),
              "--reconcile-interval-secs", str(ns.reconcile_interval_secs), "--status-addr", ns.status_addr]
+    argv += source_rate_args(ns)
     if _strict_bool(ns, "exclusive_passive_target"):
         argv.append("--exclusive-passive-target")
     return argv
@@ -2934,6 +2997,13 @@ def render_mirror_unit(ns: argparse.Namespace) -> str:
             raise SoakError(f"invalid --{key.replace('_', '-')}")
     if ns.limit_nofile < 1024 or ns.tasks_max < 16:
         raise SoakError("--limit-nofile must be >= 1024 and --tasks-max >= 16")
+    if isinstance(ns.nice, bool) or not isinstance(ns.nice, int) or not 0 <= ns.nice <= 19:
+        raise SoakError(f"--nice must be an integer in [0, 19], got {ns.nice!r}")
+    if ns.io_scheduling_class not in ("idle", "best-effort"):
+        raise SoakError(f"--io-scheduling-class must be idle or best-effort, got {ns.io_scheduling_class!r}")
+    if not isinstance(ns.cpu_quota, str) or not re.fullmatch(r"[1-9][0-9]{0,2}%", ns.cpu_quota) \
+            or int(ns.cpu_quota[:-1]) > 400:
+        raise SoakError(f"--cpu-quota must be a whole percentage in [1%, 400%], got {ns.cpu_quota!r}")
     mirror_argv = [ns.mirror_bin] + mirror_flag_args(ns, "mirror")
     unknown = sorted(used_mirror_flags(mirror_argv[1:]) - set(MIRROR_ALL_FLAGS))
     if unknown:
@@ -2978,6 +3048,9 @@ MemoryHigh={ns.memory_high}
 MemoryMax={ns.memory_max}
 LimitNOFILE={ns.limit_nofile}
 TasksMax={ns.tasks_max}
+Nice={ns.nice}
+IOSchedulingClass={ns.io_scheduling_class}
+CPUQuota={ns.cpu_quota}
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -6220,6 +6293,100 @@ def verify_voters_started(env: Env, plan: VoterPlan, nodes: list[VoterNode]) -> 
                                            f"{VOTER_STARTUP_POLLS} polls; refusing")]
 
 
+def stagger_problem(ns: argparse.Namespace) -> str:
+    """``""`` when the stagger knobs respect the user-decided floors."""
+    secs, quiet = getattr(ns, "stagger_secs", None), getattr(ns, "stagger_quiet_secs", None)
+    wait, poll = getattr(ns, "stagger_max_wait_secs", None), getattr(ns, "stagger_poll_secs", None)
+    ints = (secs, quiet, wait)
+    if any(isinstance(v, bool) or not isinstance(v, int) for v in ints):
+        return f"stagger knobs must be integers, got {ints!r}"
+    if secs < STAGGER_MIN_SECS:
+        return f"--stagger-secs must be >= {STAGGER_MIN_SECS}, got {secs}"
+    if quiet < STAGGER_MIN_QUIET_SECS:
+        return f"--stagger-quiet-secs must be >= {STAGGER_MIN_QUIET_SECS}, got {quiet}"
+    if wait < secs:
+        return f"--stagger-max-wait-secs must be >= --stagger-secs ({secs}), got {wait}"
+    if not is_finite_number(poll) or not 1 <= poll <= 60:
+        return f"--stagger-poll-secs must be in [1, 60], got {poll!r}"
+    return ""
+
+
+def k3s_slow_took_probe(env: Env, node: VoterNode, secs: int) -> dict[str, Any]:
+    """READ-ONLY: the K3s etcd lines of ``node``'s host in the last ``secs``
+    whose ``took`` is >= :data:`K3S_SLOW_TOOK_SECS` (any kind: slow
+    fdatasync, slow apply, ...), and how many of them are slow APPLIES.
+    ``{"ok": False, "error": ...}`` when the journal cannot be read (never a
+    quiet K3s: fail closed)."""
+    rc, out, err = env.run(node_argv(node, k3s_journal_argv(secs)), 30.0)
+    if rc != 0:
+        return {"ok": False, "error": f"`journalctl -u k3s` exited {rc}: {(err or out).strip()[:200]}"}
+    blind = next((m for m in K3S_JOURNAL_BLIND_MARKERS if m in err or m in out), "")
+    if blind:  # a blind read is never a quiet K3s
+        return {"ok": False, "error": f"`journalctl -u k3s` cannot read the system journal ({blind!r})"}
+    slow = applies = 0
+    excerpt = ""
+    for line in out.splitlines():
+        took = etcd_took_secs(line)
+        if took is None or took < K3S_SLOW_TOOK_SECS:
+            continue
+        slow += 1
+        if _APPLY_SLOW_RE.search(line):
+            applies += 1
+        excerpt = excerpt or line[:WATCHDOG_JOURNAL_EXCERPT_CHARS]
+    return {"ok": True, "slow": slow, "slow_applies": applies, "excerpt": excerpt}
+
+
+def stagger_gate(env: Env, ns: argparse.Namespace, plan: VoterPlan, launched: list[VoterNode],
+                 last_launch: Optional[float], first_launch: Optional[float], label: str,
+                 require_all_up: bool) -> Check:
+    """Block until the next step of a staggered deploy may run: every
+    launched voter healthy (never exited; with >= 2 launched, or
+    ``require_all_up``, all ``active`` + listening, i.e. quorum formed), at
+    least ``--stagger-secs`` since the last launch, and NO K3s etcd ``took``
+    >= 1 s on ANY host in the trailing ``--stagger-quiet-secs``. Fails (the
+    caller stops every launched voter) at once when a launched voter exits
+    or when any host's K3s logs a slow apply (>= 1 s) after the first voter
+    started; fails after ``--stagger-max-wait-secs`` without the gate."""
+    deadline = env.now() + ns.stagger_max_wait_secs
+    while True:
+        now = env.now()
+        states: dict[str, tuple[str, str]] = {}
+        for node in launched:
+            states[node.name] = _voter_poll(env, plan, node)
+            if states[node.name][0] == "fail":
+                return Check(label, False, f"ABORT: {node.name} failed during the staggered deploy: "
+                                           f"{states[node.name][1]}")
+        waiting: list[str] = []
+        for node in plan.nodes:
+            probe = k3s_slow_took_probe(env, node, ns.stagger_quiet_secs)
+            if probe["ok"] and probe["slow_applies"] and first_launch is not None:
+                since = max(1, math.ceil(now - first_launch))
+                if since < ns.stagger_quiet_secs:  # only what happened since the first voter start
+                    probe = k3s_slow_took_probe(env, node, since)
+                if probe["ok"] and probe["slow_applies"]:
+                    return Check(label, False, f"ABORT: {node.name}'s K3s logged {probe['slow_applies']} slow "
+                                               f"apply(s) >= {K3S_SLOW_TOOK_SECS} s during the staggered deploy: "
+                                               f"{probe['excerpt']}")
+                probe = k3s_slow_took_probe(env, node, ns.stagger_quiet_secs)
+            if not probe["ok"]:
+                waiting.append(f"{node.name}: {probe['error']}")
+            elif probe["slow"]:
+                waiting.append(f"{node.name}: {probe['slow']} K3s etcd `took` >= {K3S_SLOW_TOOK_SECS} s in the "
+                               f"last {ns.stagger_quiet_secs}s")
+        if require_all_up or len(launched) >= 2:
+            waiting += [f"{n}: {why}" for n, (st, why) in states.items() if st != "up"]
+        if last_launch is not None and now - last_launch < ns.stagger_secs:
+            waiting.append(f"{now - last_launch:.0f}s since the last voter start < --stagger-secs "
+                           f"{ns.stagger_secs}")
+        if not waiting:
+            return Check(label, True, f"{len(launched)} voter(s) healthy, no K3s etcd `took` >= "
+                                      f"{K3S_SLOW_TOOK_SECS} s on any host in the last {ns.stagger_quiet_secs}s")
+        if now >= deadline:
+            return Check(label, False, f"ABORT: gate not met within {ns.stagger_max_wait_secs}s: "
+                                       f"{'; '.join(waiting)[:600]}")
+        env.sleep(ns.stagger_poll_secs)
+
+
 def cmd_voter_deploy(ns: argparse.Namespace, env: Env) -> int:
     """voter-preflight; only when EVERY check passes, start the voters. Per
     host: data dir, ``watchdog-arm`` (K3s baseline before any voter can
@@ -6230,9 +6397,18 @@ def cmd_voter_deploy(ns: argparse.Namespace, env: Env) -> int:
     set must pass :func:`verify_voters_started` (all active + listening,
     stable). Any failed step - a launch, a voter exiting at any point, an
     unprovable state, the deadline - stops (and proves inactive) EVERY voter
-    this run launched, and deploy exits non-zero with ``ok=false``."""
+    this run launched, and deploy exits non-zero with ``ok=false``.
+
+    STAGGERED (:data:`STAGGER_MIN_SECS`): before each voter, and once more
+    after the last, :func:`stagger_gate` must pass, so voters start one at a
+    time >= ``--stagger-secs`` apart with every host's K3s quiet, and a slow
+    K3s apply during the deploy aborts it."""
     plan = _voter_plan(ns)
     checks = voter_guardrail_checks(ns, env, plan)
+    stagger_why = stagger_problem(ns)
+    checks.append(Check("stagger", not stagger_why, stagger_why or
+                        f"voters start one at a time >= {ns.stagger_secs}s apart, each after "
+                        f"{ns.stagger_quiet_secs}s with no K3s etcd `took` >= {K3S_SLOW_TOOK_SECS} s on any host"))
     ok = all(c.ok for c in checks)
     started: list[str] = []
     voters_up: list[VoterNode] = []
@@ -6240,7 +6416,15 @@ def cmd_voter_deploy(ns: argparse.Namespace, env: Env) -> int:
     failed = False
     proven = False
     if ok and not _strict_bool(ns, "dry_run"):
+        first_launch: Optional[float] = None
+        last_launch: Optional[float] = None
         for node in plan.nodes:
+            gate = stagger_gate(env, ns, plan, voters_up, last_launch, first_launch,
+                                f"{node.name}:stagger_gate", require_all_up=False)
+            steps.append(gate)
+            if not gate.ok:
+                failed = True
+                break
             argv = voter_launch_argv(plan, node)
             problems = voter_argv_problems(argv)
             if problems:  # re-validated right before exec
@@ -6266,6 +6450,8 @@ def cmd_voter_deploy(ns: argparse.Namespace, env: Env) -> int:
                 break
             started.append(f"{node.name}:{WATCHDOG_UNIT}")
             rc, out, err = env.run(node_argv(node, argv), 60.0)
+            last_launch = env.now()
+            first_launch = last_launch if first_launch is None else first_launch
             steps.append(Check(f"{node.name}:launch", rc == 0, (err or out).strip()[:300] or f"started {node.unit}"))
             voters_up.append(node)  # even a failed systemd-run may have left a unit: always stopped on rollback
             if rc != 0:
@@ -6273,6 +6459,11 @@ def cmd_voter_deploy(ns: argparse.Namespace, env: Env) -> int:
                 break
             started.append(node.unit)
             # NO per-voter readiness wait here: readiness is proven for the WHOLE set below
+        if not failed:
+            gate = stagger_gate(env, ns, plan, voters_up, last_launch, first_launch, "voters:stagger_gate",
+                                require_all_up=True)
+            steps.append(gate)
+            failed = not gate.ok
         if not failed:
             # systemd-run 0 = unit ACCEPTED, not running: prove the whole set up
             ups = verify_voters_started(env, plan, voters_up)

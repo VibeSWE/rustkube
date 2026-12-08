@@ -57,6 +57,10 @@ Options:
   --list-page-size <N>             LIST page size (default: 500; halved automatically on
                                    response-too-large errors down to 1)
   --reconcile-interval-secs <N>    Periodic full relist + prune seconds (default: 300, 0=off)
+  --source-qps <F>                 Pace every source GET (discovery, get, LIST page, watch
+                                   open) to F per second (default: unpaced)
+  --source-burst <N>               Source GETs allowed back-to-back before pacing
+                                   (default: 10; requires --source-qps)
   --exclusive-passive-target       Attest that the target is an isolated passive shadow cluster
                                    (no active GC, no concurrent CRD/ownerReference writers);
                                    without this flag, cross-object CRD child writes and
