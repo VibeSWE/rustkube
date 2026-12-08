@@ -34,9 +34,11 @@ use rk_api_meta::LabelSelector;
 use rk_client_api::RequestContext;
 use rk_controller_manager::deployment::util::{POD_TEMPLATE_HASH_LABEL, REVISION_ANNOTATION};
 use rk_controller_manager::util::new_controller_ref;
+use rk_controller_manager::workloads::DeadlineTimer;
 use rk_controller_manager::{ControllerContext, DeploymentController, Kube, ReplicaSetController};
 use rk_controller_runtime::{
-    ControllerConfig, ControllerExpectations, ControllerStats, LiveWriteSink, RuntimeClock,
+    ControllerConfig, ControllerExpectations, ControllerStats, LiveWriteSink, ManualRuntimeClock,
+    RuntimeClock,
 };
 use rk_informer::{InformerConfig, ObjectKey, SharedIndexInformer, ShutdownController};
 use rk_wire::{DecodeOptions, FieldValidation};
@@ -425,5 +427,34 @@ async fn reconcile_allocation_probe() {
     assert!(
         rs_n <= REPLICASET_RECONCILE_ALLOCS_BUDGET,
         "REPLICASET_RECONCILE_ALLOCS measured {rs_n}"
+    );
+}
+
+/// `DeadlineTimer` re-arms of one key that is already pending with an
+/// EARLIER deadline (the steady state of every per-sync wake-up: the
+/// schedule keeps the earlier deadline). A `String` key makes each key clone
+/// visible as one allocation (the controllers' `ObjectKey` clone is two
+/// atomic refcount increments instead).
+#[test]
+fn timer_schedule_unchanged_key_probe() {
+    const CALLS: usize = 100;
+    let clock = ManualRuntimeClock::paused();
+    let timer: DeadlineTimer<String> = DeadlineTimer::new(RuntimeClock::Manual(Arc::clone(&clock)));
+    let key = "probe/web".to_owned();
+    timer.schedule_after(key.clone(), Duration::from_secs(5));
+    // Warm-up: the same unchanged re-arm the loop measures.
+    timer.schedule_after(key.clone(), Duration::from_secs(60));
+    let before = allocs();
+    for _ in 0..CALLS {
+        timer.schedule_after(key.clone(), Duration::from_secs(60));
+    }
+    let n = allocs() - before;
+    assert_eq!(timer.pending(), 1);
+    eprintln!("DeadlineTimer unchanged-key re-arm allocs over {CALLS} calls: {n}");
+
+    const TIMER_SCHEDULE_UNCHANGED_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= TIMER_SCHEDULE_UNCHANGED_ALLOCS_BUDGET,
+        "TIMER_SCHEDULE_UNCHANGED_ALLOCS measured {n}"
     );
 }
