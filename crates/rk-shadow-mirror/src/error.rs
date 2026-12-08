@@ -80,6 +80,15 @@ pub enum MirrorErrorKind {
     /// the mirrored source object gone or replaced by another incarnation:
     /// nothing was sent and the replay is stale.
     SourceChanged,
+    /// ONE target object kept changing under every bounded, provenance-pinned
+    /// attempt to write it (live target-side writers — a Node heartbeat or
+    /// node-lifecycle taint, a status controller — racing the replay): every
+    /// attempt was refused by the provenance / retry rule BEFORE anything
+    /// landed on a changed incarnation. The object is deferred like
+    /// [`Self::Blocked`] (`/readyz` `503`, re-tried by the held-object relist
+    /// and its own watch events, `--once` `Incomplete`) instead of aborting
+    /// the whole pass.
+    Contended,
 }
 
 impl fmt::Display for MirrorErrorKind {
@@ -106,6 +115,7 @@ impl fmt::Display for MirrorErrorKind {
             Self::AllocationConflict => "allocation conflict",
             Self::IncompatibleTarget => "incompatible target",
             Self::SourceChanged => "source changed",
+            Self::Contended => "contended",
         };
         f.write_str(label)
     }
@@ -323,12 +333,24 @@ impl MirrorError {
         Self::new(MirrorErrorKind::SourceChanged, message.into(), None)
     }
 
+    /// ONE target object kept changing across every bounded,
+    /// provenance-pinned write attempt: deferred (held), never aborting the
+    /// pass, never written past the provenance rule.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn contended(message: impl Into<String>) -> Self {
+        Self::new(MirrorErrorKind::Contended, message.into(), None)
+    }
+
     /// `true` for the per-object conditions the engine records as PENDING
     /// and continues past ([`MirrorErrorKind::Blocked`],
     /// [`MirrorErrorKind::ExclusionConflict`],
     /// [`MirrorErrorKind::ExcludedWrite`],
-    /// [`MirrorErrorKind::AllocationConflict`]): the object was not written
-    /// and stays that way until its prerequisite appears.
+    /// [`MirrorErrorKind::AllocationConflict`],
+    /// [`MirrorErrorKind::Contended`]): the object was not (fully) written
+    /// and stays that way until its prerequisite appears or a later replay
+    /// converges it.
     #[inline]
     #[must_use]
     pub fn holds_object(&self) -> bool {
@@ -338,6 +360,7 @@ impl MirrorError {
                 | MirrorErrorKind::ExclusionConflict
                 | MirrorErrorKind::ExcludedWrite
                 | MirrorErrorKind::AllocationConflict
+                | MirrorErrorKind::Contended
         )
     }
 

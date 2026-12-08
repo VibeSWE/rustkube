@@ -1350,6 +1350,13 @@ impl KubeconfigScanner {
             if matches!(val_trimmed, "{}" | "null" | "~") {
                 return Ok(());
             }
+            // `context: {cluster: x, user: y}` — a single-line YAML flow
+            // mapping, as `kubectl` accepts. Parsed from the raw value: a
+            // ` #` inside a quoted flow scalar is not a comment.
+            let raw = v.trim();
+            if raw.starts_with('{') {
+                return self.apply_flow_payload(key_col, key.as_str(), raw);
+            }
             return Err(ClientError::invalid_argument(format!(
                 "unsupported or malformed inline kubeconfig {key} mapping"
             )));
@@ -1381,6 +1388,102 @@ impl KubeconfigScanner {
         }
         let val = unquote_yaml(val_trimmed)?;
         self.assign_entry_field(key.as_str(), val)
+    }
+
+    /// Applies a `cluster:` / `context:` / `user:` payload given as a
+    /// single-line YAML flow mapping (`{key: val, "key2": 'val2'}`): every
+    /// pair is applied exactly like the same key on its own line of the
+    /// equivalent block mapping, so both spellings yield the same entry and
+    /// the same unsupported-field refusals. A malformed flow mapping is
+    /// rejected whole (nothing of it is applied).
+    fn apply_flow_payload(
+        &mut self,
+        key_col: usize,
+        payload_key: &str,
+        raw: &str,
+    ) -> Result<(), ClientError> {
+        let pairs = parse_inline_yaml_map(raw).map_err(|e| {
+            ClientError::invalid_argument(format!(
+                "unsupported or malformed inline kubeconfig {payload_key} mapping: {}",
+                e.message()
+            ))
+        })?;
+        let entry = self.sub_block;
+        self.sub_block = EntrySubBlock::Payload {
+            header_indent: key_col,
+            child_indent: None,
+        };
+        let applied = pairs
+            .into_iter()
+            .try_for_each(|(key, val)| self.apply_flow_payload_pair(&key, val));
+        self.sub_block = entry;
+        applied
+    }
+
+    /// One `key: val` pair of [`Self::apply_flow_payload`] (the flow
+    /// counterpart of the block-mapping tail of [`Self::apply_entry_kv`]).
+    fn apply_flow_payload_pair(
+        &mut self,
+        key: &str,
+        val: FlowValue<'_>,
+    ) -> Result<(), ClientError> {
+        let users = self.section == Section::Users;
+        match val {
+            // `key:` with no value: YAML `null`, i.e. an unset field.
+            FlowValue::Null => self.assign_entry_field(key, String::new()),
+            FlowValue::Scalar(raw) => {
+                if users && matches!(key, "as-groups" | "as-user-extra") {
+                    if matches!(raw, "null" | "~") {
+                        return Ok(());
+                    }
+                    if key == "as-user-extra" {
+                        return Err(ClientError::invalid_argument(
+                            "unsupported inline kubeconfig as-user-extra mapping",
+                        ));
+                    }
+                    // A scalar is not a sequence: rejected like the block form.
+                    return Err(ClientError::invalid_argument(format!(
+                        "expected inline YAML list [...], got {raw:?}"
+                    )));
+                }
+                let val = unquote_yaml(raw)?;
+                self.assign_entry_field(key, val)
+            }
+            FlowValue::Collection(raw) => {
+                if users && key == "as-groups" {
+                    let vals = parse_inline_yaml_list(raw)?;
+                    if let Some(u) = self.doc.users.last_mut() {
+                        u.impersonate_groups.extend(vals);
+                    }
+                    return Ok(());
+                }
+                if users && key == "as-user-extra" {
+                    if is_empty_flow_collection(raw) {
+                        return Ok(());
+                    }
+                    return Err(ClientError::invalid_argument(
+                        "unsupported inline kubeconfig as-user-extra mapping",
+                    ));
+                }
+                // Any other nested value is what the block form treats as a
+                // nested block: an unsupported cluster / user field (refused
+                // when the entry is resolved), ignored under a context.
+                match self.section {
+                    Section::Clusters => {
+                        if let Some(c) = self.doc.clusters.last_mut() {
+                            c.unsupported_fields.push(key.to_owned());
+                        }
+                    }
+                    Section::Users => {
+                        if let Some(u) = self.doc.users.last_mut() {
+                            u.unsupported_fields.push(key.to_owned());
+                        }
+                    }
+                    Section::Root | Section::Contexts | Section::Other => {}
+                }
+                Ok(())
+            }
+        }
     }
 
     fn enter_nested_block(&mut self, key_col: usize, key: &str) {
@@ -1942,6 +2045,258 @@ fn parse_inline_yaml_list(s: &str) -> Result<Vec<String>, ClientError> {
     Ok(out)
 }
 
+/// One value of a single-line YAML flow mapping ([`parse_inline_yaml_map`]).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FlowValue<'a> {
+    /// A plain or quoted scalar, raw (quotes intact; [`unquote_yaml`] it).
+    Scalar(&'a str),
+    /// A nested flow collection, raw including its `{...}` / `[...]`.
+    Collection(&'a str),
+    /// `key:` followed directly by `,` or `}`: YAML `null`.
+    Null,
+}
+
+/// Byte cursor over one flow mapping (no indexing; every read is checked).
+struct FlowCursor<'a> {
+    s: &'a str,
+    pos: usize,
+}
+
+impl<'a> FlowCursor<'a> {
+    fn rest(&self) -> &'a str {
+        self.s.get(self.pos..).unwrap_or("")
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.s.as_bytes().get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos = self.pos.saturating_add(1);
+        }
+    }
+
+    /// Consumes the next `len` bytes and returns them.
+    fn take(&mut self, len: usize) -> &'a str {
+        let end = self.pos.saturating_add(len).min(self.s.len());
+        let out = self.s.get(self.pos..end).unwrap_or("");
+        self.pos = end;
+        out
+    }
+
+    /// A quoted scalar starting at the cursor, consumed whole (quotes kept).
+    fn take_quoted(&mut self) -> Result<&'a str, ClientError> {
+        let rest = self.rest();
+        let end = if rest.starts_with('"') {
+            find_double_quoted_end(rest)
+        } else {
+            find_single_quoted_end(rest)
+        };
+        let end = end.ok_or_else(|| flow_error("unterminated quoted scalar"))?;
+        Ok(self.take(end.saturating_add(1)))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn flow_error(what: &str) -> ClientError {
+    ClientError::invalid_argument(format!("malformed YAML flow mapping: {what}"))
+}
+
+/// Byte length of the balanced flow collection (`{...}` or `[...]`, nesting
+/// and quoted scalars respected) that `s` starts with; `None` when it is not
+/// closed on this line.
+fn flow_collection_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    // The previous byte (whitespace as `' '`): a quote opens a quoted scalar
+    // only where a flow scalar may start (`a'b` is a plain scalar in YAML).
+    let mut prev = b' ';
+    let mut idx = 0_usize;
+    while let Some(&b) = bytes.get(idx) {
+        match b {
+            b'"' | b'\'' if matches!(prev, b'{' | b'[' | b',' | b':' | b' ') => {
+                let tail = s.get(idx..)?;
+                let end = if b == b'"' {
+                    find_double_quoted_end(tail)?
+                } else {
+                    find_single_quoted_end(tail)?
+                };
+                // Continue after the closing quote.
+                idx = idx.saturating_add(end);
+            }
+            b'{' => stack.push(b'}'),
+            b'[' => stack.push(b']'),
+            b'}' | b']' => {
+                if stack.pop() != Some(b) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(idx.saturating_add(1));
+                }
+            }
+            // A comment runs to the end of the line: the collection is open.
+            b'#' if prev == b' ' => return None,
+            _ => {}
+        }
+        prev = if b == b'\t' { b' ' } else { b };
+        idx = idx.saturating_add(1);
+    }
+    None
+}
+
+/// Byte length of the plain key at the start of `rest` (before its `:`): a
+/// plain key ends at the first `:` followed by whitespace, `,`, `}` or the
+/// end of the line (`a:b` is one plain scalar in YAML).
+fn plain_flow_key_len(rest: &str) -> Result<usize, ClientError> {
+    let bytes = rest.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        let next = bytes.get(idx.saturating_add(1)).copied();
+        match b {
+            b':' if matches!(next, None | Some(b' ' | b'\t' | b',' | b'}')) => return Ok(idx),
+            b',' | b'}' => return Err(flow_error("entry is not a 'key: value' pair")),
+            b'{' | b'[' | b']' | b'#' => {
+                return Err(flow_error("unsupported character in a flow mapping key"));
+            }
+            _ => {}
+        }
+    }
+    Err(flow_error("entry is not a 'key: value' pair"))
+}
+
+/// Byte length of the plain scalar at the start of `rest` (up to the `,` or
+/// `}` that ends it).
+fn plain_flow_scalar_len(rest: &str) -> Result<usize, ClientError> {
+    let bytes = rest.as_bytes();
+    let mut prev = b' ';
+    for (idx, &b) in bytes.iter().enumerate() {
+        let next = bytes.get(idx.saturating_add(1)).copied();
+        match b {
+            b',' | b'}' => return Ok(idx),
+            b'{' | b'[' | b']' => {
+                return Err(flow_error("unsupported character in a flow scalar"));
+            }
+            // `{cluster: a user: b}`: a second `key: ` inside one scalar is
+            // a missing `,`, never part of the value.
+            b':' if matches!(next, Some(b' ' | b'\t')) => {
+                return Err(flow_error("expected ',' between flow mapping entries"));
+            }
+            // A comment runs to the end of the line, taking the `}` with it.
+            b'#' if matches!(prev, b' ' | b'\t') => return Err(flow_error("unclosed '{'")),
+            _ => {}
+        }
+        prev = b;
+    }
+    Err(flow_error("unclosed '{'"))
+}
+
+/// `true` for `{}` / `[]` (inner whitespace allowed).
+fn is_empty_flow_collection(raw: &str) -> bool {
+    let inner = raw
+        .strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+        .or_else(|| raw.strip_prefix('[').and_then(|r| r.strip_suffix(']')));
+    inner.is_some_and(|i| i.trim().is_empty())
+}
+
+/// Parses ONE single-line YAML flow mapping — `{cluster: x, user: "y"}` — as
+/// `kubectl` accepts it for a kubeconfig `cluster:` / `context:` / `user:`
+/// payload: plain, single- or double-quoted keys and scalars, whitespace
+/// variations, an empty `{}`, a trailing `,`, `key:` without a value (null),
+/// nested `{...}` / `[...]` values (returned raw) and a trailing `# comment`.
+///
+/// Rejected (nothing is returned): an unclosed or unbalanced `{`, an entry
+/// that is not a `key: value` pair, an empty or duplicate key, anchors /
+/// aliases / tags (as everywhere in this parser), and anything after the
+/// closing `}` other than a comment. A flow mapping spanning several lines is
+/// not supported (it is reported unclosed).
+fn parse_inline_yaml_map(s: &str) -> Result<Vec<(String, FlowValue<'_>)>, ClientError> {
+    let s = s.trim();
+    if !s.starts_with('{') {
+        return Err(flow_error("expected '{'"));
+    }
+    let mut cur = FlowCursor { s, pos: 1 };
+    let mut pairs: Vec<(String, FlowValue<'_>)> = Vec::new();
+    loop {
+        cur.skip_ws();
+        match cur.peek() {
+            None => return Err(flow_error("unclosed '{'")),
+            Some(b'}') => {
+                cur.pos = cur.pos.saturating_add(1);
+                break;
+            }
+            Some(b',') => return Err(flow_error("empty entry")),
+            Some(_) => {}
+        }
+        let key = parse_flow_key(&mut cur)?;
+        if pairs.iter().any(|(k, _)| *k == key) {
+            return Err(flow_error(&format!("duplicate key {key:?}")));
+        }
+        let val = parse_flow_value(&mut cur)?;
+        pairs.push((key, val));
+        cur.skip_ws();
+        match cur.peek() {
+            Some(b',') => cur.pos = cur.pos.saturating_add(1),
+            Some(b'}') => {
+                cur.pos = cur.pos.saturating_add(1);
+                break;
+            }
+            None => return Err(flow_error("unclosed '{'")),
+            Some(_) => return Err(flow_error("expected ',' or '}' after a value")),
+        }
+    }
+    let tail = cur.rest();
+    let comment = tail.starts_with([' ', '\t']) && tail.trim_start().starts_with('#');
+    if !tail.trim().is_empty() && !comment {
+        return Err(flow_error("trailing characters after the closing '}'"));
+    }
+    Ok(pairs)
+}
+
+/// The key of one flow-mapping entry and its `:` separator.
+fn parse_flow_key(cur: &mut FlowCursor<'_>) -> Result<String, ClientError> {
+    let raw = if matches!(cur.peek(), Some(b'"' | b'\'')) {
+        let raw = cur.take_quoted()?;
+        cur.skip_ws();
+        raw
+    } else {
+        let len = plain_flow_key_len(cur.rest())?;
+        cur.take(len).trim_end()
+    };
+    if cur.peek() != Some(b':') {
+        return Err(flow_error("entry is not a 'key: value' pair"));
+    }
+    cur.pos = cur.pos.saturating_add(1);
+    reject_unsupported_yaml_syntax(raw, "flow mapping key")?;
+    let key = unquote_yaml(raw)?;
+    if key.is_empty() {
+        return Err(flow_error("empty key"));
+    }
+    Ok(key)
+}
+
+/// The value of one flow-mapping entry (the cursor stops before `,` / `}`).
+fn parse_flow_value<'a>(cur: &mut FlowCursor<'a>) -> Result<FlowValue<'a>, ClientError> {
+    cur.skip_ws();
+    match cur.peek() {
+        None => Err(flow_error("unclosed '{'")),
+        Some(b',' | b'}') => Ok(FlowValue::Null),
+        Some(b'"' | b'\'') => Ok(FlowValue::Scalar(cur.take_quoted()?)),
+        Some(b'{' | b'[') => {
+            let len = flow_collection_len(cur.rest())
+                .ok_or_else(|| flow_error("unclosed or unbalanced nested collection"))?;
+            Ok(FlowValue::Collection(cur.take(len)))
+        }
+        Some(_) => {
+            let len = plain_flow_scalar_len(cur.rest())?;
+            let raw = cur.take(len).trim_end();
+            reject_unsupported_yaml_syntax(raw, "flow mapping value")?;
+            Ok(FlowValue::Scalar(raw))
+        }
+    }
+}
+
 fn parse_yaml_hex_escape(
     chars: &mut core::str::Chars<'_>,
     digits: usize,
@@ -2022,4 +2377,201 @@ fn unquote_yaml(s: &str) -> Result<String, ClientError> {
         return Ok(inner.replace("''", "'"));
     }
     Ok(s.to_owned())
+}
+
+#[cfg(test)]
+#[allow(clippy::panic, clippy::unwrap_used)]
+mod kubeconfig_flow_tests {
+    use rk_client_api::ClientErrorKind;
+
+    use super::{
+        CaTrust, ClientAuth, FlowValue, RemoteClientConfig, TokenSource, parse_inline_yaml_map,
+    };
+
+    const SERVER: &str = "{server: https://10.0.0.1:6443, insecure-skip-tls-verify: true}";
+
+    /// The block-style spelling of `kubeconfig(SERVER, "{cluster: cl, user:
+    /// u, namespace: kube-system}", "{token: s3cr3t}")`.
+    const BLOCK: &str = "apiVersion: v1
+kind: Config
+current-context: c
+clusters:
+- name: cl
+  cluster:
+    server: https://10.0.0.1:6443
+    insecure-skip-tls-verify: true
+contexts:
+- name: c
+  context:
+    cluster: cl
+    user: u
+    namespace: kube-system
+users:
+- name: u
+  user:
+    token: s3cr3t
+";
+
+    /// One cluster `cl`, one context `c` (a list item whose `name` follows
+    /// its payload) and one user `u`, each payload on its key's line.
+    fn kubeconfig(cluster: &str, context: &str, user: &str) -> String {
+        let mut yaml = String::from("apiVersion: v1\nkind: Config\ncurrent-context: c\n");
+        for (head, payload) in [
+            ("clusters:\n- name: cl\n  cluster: ", cluster),
+            ("\ncontexts:\n- context: ", context),
+            ("\n  name: c\nusers:\n- name: u\n  user: ", user),
+        ] {
+            yaml.push_str(head);
+            yaml.push_str(payload);
+        }
+        yaml.push('\n');
+        yaml
+    }
+
+    fn parse(yaml: &str) -> RemoteClientConfig {
+        RemoteClientConfig::from_kubeconfig_yaml(yaml)
+            .unwrap_or_else(|e| panic!("{e}\n{yaml}"))
+    }
+
+    /// `yaml` must be refused as invalid, with a message naming `needle`.
+    fn assert_rejected(yaml: &str, needle: &str) {
+        let err = RemoteClientConfig::from_kubeconfig_yaml(yaml)
+            .err()
+            .unwrap_or_else(|| panic!("accepted:\n{yaml}"));
+        assert_eq!(err.kind(), ClientErrorKind::InvalidArgument, "{err}");
+        assert!(err.message().contains(needle), "{err}\n{yaml}");
+    }
+
+    fn static_token(cfg: &RemoteClientConfig) -> &str {
+        match &cfg.auth {
+            ClientAuth::Bearer(TokenSource::Static(token)) => token.as_str(),
+            other => panic!("expected a static bearer token, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flow_style_payloads_parse_like_block_style() {
+        let yaml = kubeconfig(
+            SERVER,
+            "{cluster: cl, user: u, namespace: kube-system}",
+            "{token: s3cr3t}",
+        );
+        let flow = parse(&yaml);
+        let block = parse(BLOCK);
+        let server = RemoteClientConfig::new("https://10.0.0.1:6443").unwrap();
+        for cfg in [&flow, &block] {
+            assert_eq!(cfg.server_url, server.server_url);
+            assert!(matches!(cfg.ca_trust, CaTrust::InsecureSkipVerify));
+            assert_eq!(cfg.default_namespace.as_deref(), Some("kube-system"));
+            assert_eq!(static_token(cfg), "s3cr3t");
+        }
+    }
+
+    #[test]
+    fn flow_mappings_accept_quotes_spacing_comments_and_empty() {
+        let yaml = kubeconfig(
+            r#"{ "server" : "https://10.0.0.1:6443" , 'insecure-skip-tls-verify':true, }"#,
+            r#"{cluster: "cl", user: 'u'}   # flow-style context"#,
+            r#"{token: "a #b, c}", as: 'it''s', as-groups: [devs, "ops"]}"#,
+        );
+        let cfg = parse(&yaml);
+        assert_eq!(static_token(&cfg), "a #b, c}");
+        let who = cfg.default_impersonate.as_ref().expect("impersonation");
+        assert_eq!(who.username, "it's");
+        assert_eq!(who.groups, ["devs", "ops"]);
+        assert_eq!(cfg.default_namespace, None);
+
+        // `{ }` is an empty user; `namespace:` without a value is null.
+        let yaml = kubeconfig(SERVER, "{cluster: cl, user: u, namespace: }", "{ }");
+        let anon = parse(&yaml);
+        assert!(matches!(anon.auth, ClientAuth::None));
+        assert_eq!(anon.default_namespace, None);
+    }
+
+    #[test]
+    fn flow_mapping_nested_values_follow_block_rules() {
+        // Context extensions are ignored, as in block form.
+        let yaml = kubeconfig(
+            SERVER,
+            "{cluster: cl, user: u, extensions: [{name: x, extension: {a: b}}]}",
+            "{}",
+        );
+        assert!(matches!(parse(&yaml).auth, ClientAuth::None));
+        // An exec plugin or an unknown cluster field is refused, as in block
+        // form — never silently dropped.
+        let exec = kubeconfig(SERVER, "{cluster: cl, user: u}", "{exec: {command: aws}}");
+        assert_rejected(&exec, "unsupported kubeconfig user field(s): exec");
+        let proxy = kubeconfig(
+            "{server: https://10.0.0.1:6443, proxy-url: http://proxy:3128}",
+            "{cluster: cl, user: u}",
+            "{}",
+        );
+        assert_rejected(&proxy, "cluster field(s): proxy-url");
+        // `as-user-extra` is unsupported inline in both forms.
+        let extra = kubeconfig(
+            SERVER,
+            "{cluster: cl, user: u}",
+            "{as: b, as-user-extra: {k: [v]}}",
+        );
+        assert_rejected(&extra, "as-user-extra mapping");
+    }
+
+    /// Unclosed / unbalanced brackets, entries that are not `key: value`
+    /// pairs, a missing `,`, duplicate or empty keys, trailing garbage, a
+    /// comment swallowing the `}`, unterminated quotes, anchors, aliases and
+    /// tags: each is refused naming the payload key.
+    #[test]
+    fn malformed_flow_mappings_are_rejected() {
+        let needle = "unsupported or malformed inline kubeconfig context mapping";
+        for bad in [
+            "{cluster: cl, user: u",
+            "{cluster: cl, user: u}}",
+            "{not-a-pair}",
+            "{cluster cl}",
+            "{cluster: cl user: u}",
+            "{cluster: cl, cluster: other, user: u}",
+            "{cluster: cl, user: u} trailing",
+            "{cluster: cl, user: u}# glued",
+            "{, cluster: cl}",
+            "{cluster: cl,, user: u}",
+            "{: cl, user: u}",
+            "{\"cluster: cl, user: u}",
+            "{cluster: \"cl, user: u}",
+            "{cluster: cl # comment}",
+            "{cluster: [cl, user: u}",
+            "{cluster: c]l, user: u}",
+            "{cluster: *anchor, user: u}",
+            "{cluster: !!str cl, user: u}",
+            "{&a cluster: cl}",
+        ] {
+            assert_rejected(&kubeconfig(SERVER, bad, "{}"), needle);
+        }
+        let cluster = kubeconfig("{server: https://10.0.0.1:6443", "{cluster: cl}", "{}");
+        assert_rejected(&cluster, "inline kubeconfig cluster mapping");
+        let user = kubeconfig(SERVER, "{cluster: cl, user: u}", "{token: t, token: u}");
+        assert_rejected(&user, "inline kubeconfig user mapping");
+        // A non-mapping scalar payload is still refused.
+        let scalar = kubeconfig(SERVER, "cl", "{}");
+        assert_rejected(&scalar, "inline kubeconfig context mapping");
+    }
+
+    #[test]
+    fn inline_yaml_map_returns_raw_pairs() {
+        let src = r#"{ a: b, "c": 'd' , e: , f: [1, "2,]"], g: {h: {i: j}}, }"#;
+        let pairs = parse_inline_yaml_map(src).unwrap();
+        assert_eq!(
+            pairs,
+            vec![
+                ("a".to_owned(), FlowValue::Scalar("b")),
+                ("c".to_owned(), FlowValue::Scalar("'d'")),
+                ("e".to_owned(), FlowValue::Null),
+                ("f".to_owned(), FlowValue::Collection(r#"[1, "2,]"]"#)),
+                ("g".to_owned(), FlowValue::Collection("{h: {i: j}}")),
+            ]
+        );
+        assert!(parse_inline_yaml_map("{}").unwrap().is_empty());
+        assert!(parse_inline_yaml_map("{ }  # nothing").unwrap().is_empty());
+        assert!(parse_inline_yaml_map("{a: b").is_err());
+        assert!(parse_inline_yaml_map("cluster: x").is_err());
+    }
 }
