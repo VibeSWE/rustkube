@@ -166,7 +166,7 @@ pub fn clear_nocow<Fd: AsFd>(fd: Fd) -> Option<bool> {
     let fd = fd.as_fd();
     let flags = rustix::fs::ioctl_getflags(fd).ok()?;
     if flags.contains(IFlags::NOCOW) {
-        let _ = rustix::fs::ioctl_setflags(fd, flags & !IFlags::NOCOW);
+        let _ignored = rustix::fs::ioctl_setflags(fd, flags & !IFlags::NOCOW);
     }
     has_nocow(fd)
 }
@@ -259,7 +259,7 @@ pub fn create_dir_durable(dir: &Path) -> Result<bool> {
     };
     if let Err(e) = sync_dir(parent_dir(dir)) {
         if created {
-            let _ = fs::remove_dir(dir);
+            drop(fs::remove_dir(dir));
         }
         return Err(e);
     }
@@ -333,7 +333,7 @@ impl SegmentFileName {
         let suffix = if tmp { ".tmp" } else { "" };
         // At most 4 + 10 + 4 + 4 bytes: always fits with room for the NUL terminator.
         let mut w = buf.get_mut(..31).unwrap_or_default();
-        let _ = write!(w, "{SEGMENT_PREFIX}{slot:04}{SEGMENT_SUFFIX}{suffix}");
+        let _ignored = write!(w, "{SEGMENT_PREFIX}{slot:04}{SEGMENT_SUFFIX}{suffix}");
         Self { buf }
     }
 
@@ -553,7 +553,7 @@ pub fn create_segment_atomically(
         }
     });
     if res.is_err() {
-        let _ = unlink_at(dir, tmp.as_cstr());
+        drop(unlink_at(dir, tmp.as_cstr()));
     }
     res
 }
@@ -989,7 +989,7 @@ impl LinuxDirectStore {
     }
 
     fn slot_index(slot: u32) -> Result<usize> {
-        usize::try_from(slot).map_err(|_| err(WalErrorKind::Io, "slot out of range"))
+        usize::try_from(slot).map_err(|_e| err(WalErrorKind::Io, "slot out of range"))
     }
 }
 

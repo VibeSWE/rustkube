@@ -181,9 +181,9 @@ impl MemStore {
     pub fn new(geo: Geometry) -> Result<Self> {
         let geo = geo.validate()?;
         let len = usize::try_from(geo.segment_len)
-            .map_err(|_| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
+            .map_err(|_e| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
         let slots = usize::try_from(geo.slots)
-            .map_err(|_| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
+            .map_err(|_e| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
         Ok(Self {
             geo,
             images: vec![vec![0u8; len]; slots],
@@ -213,7 +213,7 @@ impl MemStore {
             .ok()
             .and_then(|s| self.images.get_mut(s))
             .ok_or_else(|| err(WalErrorKind::Io, "slot out of range"))?;
-        let start = usize::try_from(offset).map_err(|_| err(WalErrorKind::Io, "offset"))?;
+        let start = usize::try_from(offset).map_err(|_e| err(WalErrorKind::Io, "offset"))?;
         let end = start
             .checked_add(len)
             .ok_or_else(|| err(WalErrorKind::Io, "range overflow"))?;

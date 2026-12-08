@@ -102,7 +102,7 @@ fn crc32c_append_is_concatenation_at_every_split() {
 fn hex(bytes: &[u8]) -> String {
     use core::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
+        let _ignored = write!(s, "{b:02x}");
         s
     })
 }

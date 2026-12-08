@@ -252,9 +252,9 @@ impl<S: BlockStore> WalEngine<S> {
     fn recovered(store: S, chain_break: ChainBreakPolicy) -> Result<Self> {
         let geo = store.geometry().validate()?;
         let slots = usize::try_from(geo.slots)
-            .map_err(|_| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
+            .map_err(|_e| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
         let window = usize::try_from(geo.segment_len.min(MAX_FRAME_BYTES as u64))
-            .map_err(|_| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
+            .map_err(|_e| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
         // `window >= BLOCK` (geometry floor), so one buffer allocation replaces the old
         // `zeroed(BLOCK)` followed by `ensure(window)` (a second allocation + re-zero).
         let buf = AlignedBuf::zeroed(window);
@@ -1074,7 +1074,7 @@ impl<S: BlockStore> WalEngine<S> {
             return Ok(None);
         };
         let window = usize::try_from(self.geo.segment_len.min(MAX_FRAME_BYTES as u64))
-            .map_err(|_| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
+            .map_err(|_e| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
         self.buf.ensure(window)?;
         Ok(Some(ReplayCursor {
             chain_pos: 0,

@@ -541,7 +541,7 @@ pub fn decode_frame(buf: &[u8], expect: Expect) -> Result<(FrameHeader, &[u8]), 
         record_count: le_u32(hdr, 36),
         frame_len: le_u32(hdr, 40),
     };
-    let plen = usize::try_from(h.payload_len).map_err(|_| FrameError::BadLength)?;
+    let plen = usize::try_from(h.payload_len).map_err(|_e| FrameError::BadLength)?;
     let Some(payload) = FRAME_HEADER_LEN
         .checked_add(plen)
         .and_then(|end| frame.get(FRAME_HEADER_LEN..end))
