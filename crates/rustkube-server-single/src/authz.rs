@@ -1137,14 +1137,19 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
 /// * `ReplicationController`: reconciles `core/v1` ReplicationControllers;
 /// * `Endpoints`: reconciles selector-backed legacy `core/v1` Endpoints;
 /// * `EndpointSliceMirroring`: mirrors selector-less `core/v1` Endpoints into
-///   `discovery.k8s.io/v1` `EndpointSlice`s.
-pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 6] = [
+///   `discovery.k8s.io/v1` `EndpointSlice`s;
+/// * `PodGarbageCollector`: force deletes orphaned, unscheduled-terminating,
+///   out-of-service and excess terminated pods. It needs nothing beyond
+///   [`controller_manager_cluster_role`] (`get list watch delete` on `pods`
+///   and `nodes`, `update` on `pods/status`), so no RBAC migration row.
+pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 7] = [
     rk_controller_manager::ControllerName::CronJob,
     rk_controller_manager::ControllerName::HorizontalPodAutoscaler,
     rk_controller_manager::ControllerName::ResourceQuota,
     rk_controller_manager::ControllerName::ReplicationController,
     rk_controller_manager::ControllerName::Endpoints,
     rk_controller_manager::ControllerName::EndpointSliceMirroring,
+    rk_controller_manager::ControllerName::PodGarbageCollector,
 ];
 
 /// Returns the additive `ClusterRole` of [`REST_CONTROLLERS`] (bound to the
@@ -3565,6 +3570,27 @@ mod tests {
         assert!(
             !CORE_CONTROLLERS.contains(&rk_controller_manager::ControllerName::ServiceAccount),
             "the server's own default-SA controller is the single owner"
+        );
+    }
+
+    /// The pod GC runs under the existing controller-manager role (no
+    /// migration row): every request it makes is already granted.
+    #[test]
+    fn controller_manager_role_covers_pod_gc() {
+        let role = controller_manager_cluster_role();
+        for (r, verb) in [
+            ("pods", "list"),
+            ("pods", "watch"),
+            ("pods", "delete"),
+            ("pods/status", "update"),
+            ("nodes", "list"),
+            ("nodes", "watch"),
+            ("nodes", "get"),
+        ] {
+            assert!(role_allows(&role, "", r, verb), "{verb} {r}");
+        }
+        assert!(
+            REST_CONTROLLERS.contains(&rk_controller_manager::ControllerName::PodGarbageCollector)
         );
     }
 

@@ -74,8 +74,8 @@ use rk_controller_runtime::{
     LiveWriteSink, Reconciler, RecordedWrite, RuntimeClock, WriteSink,
 };
 use rk_informer::{
-    FactoryHandle, InformerConfig, SharedIndexInformer, SharedInformerFactory, ShutdownController,
-    ShutdownSignal,
+    FactoryHandle, InformerConfig, ObjectKey, SharedIndexInformer, SharedInformerFactory,
+    ShutdownController, ShutdownSignal,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -93,6 +93,7 @@ use crate::gc_monitor;
 use crate::namespace::{DEFAULT_CONTENT_REQUEUE, NamespaceController};
 use crate::podautoscaler::metrics::{MetricsFetch, RestMetricsClient};
 use crate::podautoscaler::{HorizontalController, HpaInformers, HpaObj};
+use crate::podgc::{PodGcConfig, PodGcController};
 use crate::registry::{RegisterHookGuard, ResourceRegistry};
 use crate::replicaset::ReplicaSetController;
 use crate::resource::{ApiKind, Kube};
@@ -140,7 +141,8 @@ use crate::workloads::{
 /// (`rk-controllers-rest`), `endpoints` (`rk-controllers-rest`),
 /// `endpointslice-mirroring` (`rk-controllers-rest`),
 /// `storage-version-migrator` (`rk-controllers-rest`; opt-in, see
-/// [`crate::storageversionmigrator`]).
+/// [`crate::storageversionmigrator`]), `pod-garbage-collector`
+/// (`rk-controllers-rest`, [`crate::podgc`]).
 ///
 /// **Covered inside another controller here:**
 /// * `ttl-after-finished` — the `job` controller deletes finished Jobs
@@ -153,8 +155,7 @@ use crate::workloads::{
 ///   `kubernetes.io/kubelet-serving`.
 ///
 /// **Not implemented (owned by this node, `rk-controllers-rest`; still to
-/// do):** `pod-garbage-collector`,
-/// `clusterrole-aggregation`, `ttl` (node TTL annotation),
+/// do):** `clusterrole-aggregation`, `ttl` (node TTL annotation),
 /// `serviceaccount-token` and `legacy-serviceaccount-token-cleaner`
 /// (legacy Secret-based tokens), `ephemeral-volume`,
 /// `persistentvolume-expander`, `validatingadmissionpolicy-status`,
@@ -237,11 +238,14 @@ pub enum ControllerName {
     /// `StorageVersionMigration`s; opt-in: it watches a group an API server
     /// may not serve).
     StorageVersionMigrator,
+    /// `pod-garbage-collector` (terminated, orphaned, unscheduled-terminating
+    /// and out-of-service pods; [`crate::podgc`]).
+    PodGarbageCollector,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -267,6 +271,7 @@ impl ControllerName {
         Self::Endpoints,
         Self::EndpointSliceMirroring,
         Self::StorageVersionMigrator,
+        Self::PodGarbageCollector,
     ];
 
     /// Controllers enabled by default and by `--controllers=*`. The Track 09
@@ -274,7 +279,7 @@ impl ControllerName {
     /// attach/detach controller watch `storage.k8s.io/v1` kinds, which an API
     /// server without the storage group cannot serve (their caches would
     /// never sync).
-    pub const DEFAULT: [Self; 18] = [
+    pub const DEFAULT: [Self; 19] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -293,6 +298,7 @@ impl ControllerName {
         Self::ReplicationController,
         Self::Endpoints,
         Self::EndpointSliceMirroring,
+        Self::PodGarbageCollector,
     ];
 
     /// `true` for the Track 09 storage controllers.
@@ -337,6 +343,7 @@ impl ControllerName {
             Self::Endpoints => "endpoints-controller",
             Self::EndpointSliceMirroring => "endpointslice-mirroring-controller",
             Self::StorageVersionMigrator => crate::storageversionmigrator::CONTROLLER_NAME,
+            Self::PodGarbageCollector => "pod-garbage-collector-controller",
         }
     }
 
@@ -417,6 +424,9 @@ pub struct ControllerManagerConfig {
     /// its own HTTP surface so aggregated (external / custom) metrics APIs
     /// are reachable.
     pub hpa_metrics: Option<MetricsFetch>,
+    /// Pod GC: `--terminated-pod-gc-threshold` and its pass / quarantine
+    /// periods.
+    pub pod_gc: PodGcConfig,
 }
 
 /// Default [`ControllerManagerConfig::lease_shutdown_grace`].
@@ -444,6 +454,7 @@ impl Default for ControllerManagerConfig {
             node_lifecycle: NodeLifecycleConfig::default(),
             pdb_deletion_timeout: DEFAULT_DELETION_TIMEOUT,
             hpa_metrics: None,
+            pod_gc: PodGcConfig::default(),
         }
     }
 }
@@ -735,6 +746,9 @@ struct Entry {
     pre_term: Option<Hook>,
     /// Run once the term's workqueue is active (e.g. GC reseed).
     post_activate: Option<Hook>,
+    /// Run once the workqueue is active, with or without leader election
+    /// (seeds a controller that has no informer-driven keys).
+    kick: Option<Hook>,
 }
 
 /// Results of a finished controller run.
@@ -1048,6 +1062,7 @@ where
         last: Arc::default(),
         pre_term: None,
         post_activate: None,
+        kick: None,
     }
 }
 
@@ -1233,6 +1248,19 @@ where
                 | ControllerName::EndpointSliceMirroring => {
                     build_conformance(name, &ctrl_ctx, config, inf, cfg)?
                 }
+                ControllerName::PodGarbageCollector => {
+                    let r =
+                        PodGcController::new(ctrl_ctx, &inf.pods, &inf.nodes, cfg.pod_gc.clone());
+                    let ctrl = Arc::new(r.into_controller(config, &inf.pods, &inf.nodes)?);
+                    let kick = Arc::clone(&ctrl);
+                    let mut e = entry_arc(name, ctrl);
+                    // Upstream `wait.UntilWithContext(gc, gcCheckPeriod)`: one
+                    // pass at activation, then every period (`RequeueAfter`).
+                    e.kick = Some(Arc::new(move || {
+                        kick.enqueue(ObjectKey::cluster(crate::podgc::PASS_KEY));
+                    }));
+                    e
+                }
                 ControllerName::StorageVersionMigrator => {
                     let svms = inf.svms.as_ref().ok_or_else(|| missing_informer(name))?;
                     let m = StorageVersionMigrator::new(ctrl_ctx, svms, cfg.registry.clone());
@@ -1385,6 +1413,10 @@ where
             for e in entries.iter() {
                 let ctrl = Arc::clone(&e.ctrl);
                 let signal = e.stop.signal();
+                if let Some(hook) = e.kick.clone() {
+                    // PERF-ALLOW(spawn-in-loop): at most one short-lived seeding task per enabled controller
+                    tokio::spawn(after_activation(Arc::clone(&ctrl), hook, e.stop.signal()));
+                }
                 let alive_guard = ManagerAliveGuard(Arc::clone(&alive));
                 // PERF-ALLOW(spawn-in-loop): one long-lived task per enabled controller (<= ControllerName::ALL.len()), each individually stoppable
                 let handle = tokio::spawn(async move {
@@ -1795,6 +1827,7 @@ async fn lead_term(entries: &[Entry], term: LeaseTerm, grace: Duration) -> RunRe
         let mut stop = e.stop.signal();
         let term = term.clone();
         let post = e.post_activate.clone();
+        let kick = e.kick.clone();
         let (stopped, idle, last) = (
             Arc::clone(&e.stopped),
             Arc::clone(&e.idle),
@@ -1803,7 +1836,7 @@ async fn lead_term(entries: &[Entry], term: LeaseTerm, grace: Duration) -> RunRe
         let name = e.name;
         let handle = set.spawn(async move {
             let run_ctl = ShutdownController::new();
-            if let Some(hook) = post {
+            for hook in [post, kick].into_iter().flatten() {
                 tokio::spawn(after_activation(Arc::clone(&ctrl), hook, run_ctl.signal()));
             }
             let mut fut = Arc::clone(&ctrl).run(run_ctl.signal());
