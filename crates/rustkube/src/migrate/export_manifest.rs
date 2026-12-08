@@ -26,6 +26,7 @@ use serde_json::{Map, Value};
 use crate::json::{self, Obj};
 
 use super::export_bolt::SHA_TRAILER_LEN;
+use super::source::SourceKv;
 use super::{Error, ErrorKind, bolt};
 
 /// Sidecar manifest format version.
@@ -240,6 +241,46 @@ fn req_hex64(obj: &Map<String, Value>, field: &str) -> Result<String, Error> {
     Ok(s.to_ascii_lowercase())
 }
 
+/// F-047 lease and F-048 encryption-prefix checks of [`verify_export_bytes`].
+fn check_leases_and_prefixes(
+    snapshot_bytes: &[u8],
+    kvs: &[SourceKv],
+    manifest: &ExportManifest,
+) -> Result<(), Error> {
+    // F-047: only Events may be lease-bound, and each to a written lease
+    // with a positive TTL (etcd would otherwise keep the key forever).
+    let leases = bolt::read_etcd_leases(snapshot_bytes)?;
+    for kv in kvs.iter().filter(|kv| kv.lease != 0) {
+        let key = String::from_utf8_lossy(&kv.key);
+        if !kv.key.starts_with(b"/registry/events/") {
+            return Err(corrupt_export(format!(
+                "non-Event key `{key}` is bound to lease {}",
+                kv.lease
+            )));
+        }
+        if !leases.contains_key(&kv.lease) {
+            return Err(corrupt_export(format!(
+                "Event `{key}` is bound to lease {} missing from the `lease` bucket",
+                kv.lease
+            )));
+        }
+    }
+
+    // F-048: every key the target encryption configuration encrypts carries
+    // its rule's `k8s:enc:` prefix (never plaintext).
+    for kv in kvs {
+        for (kp, vp) in &manifest.encrypted_prefixes {
+            if kv.key.starts_with(kp.as_bytes()) && !kv.value.starts_with(vp.as_bytes()) {
+                return Err(corrupt_export(format!(
+                    "`{}` does not carry the target encryption prefix `{vp}`",
+                    String::from_utf8_lossy(&kv.key)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Restore-prep integrity verification on raw snapshot + manifest bytes.
 pub fn verify_export_bytes(
     snapshot_bytes: &[u8],
@@ -298,37 +339,7 @@ pub fn verify_export_bytes(
         )));
     }
 
-    // F-047: only Events may be lease-bound, and each to a written lease
-    // with a positive TTL (etcd would otherwise keep the key forever).
-    let leases = bolt::read_etcd_leases(snapshot_bytes)?;
-    for kv in src.kvs.iter().filter(|kv| kv.lease != 0) {
-        let key = String::from_utf8_lossy(&kv.key);
-        if !kv.key.starts_with(b"/registry/events/") {
-            return Err(corrupt_export(format!(
-                "non-Event key `{key}` is bound to lease {}",
-                kv.lease
-            )));
-        }
-        if !leases.contains_key(&kv.lease) {
-            return Err(corrupt_export(format!(
-                "Event `{key}` is bound to lease {} missing from the `lease` bucket",
-                kv.lease
-            )));
-        }
-    }
-
-    // F-048: every key the target encryption configuration encrypts carries
-    // its rule's `k8s:enc:` prefix (never plaintext).
-    for kv in &src.kvs {
-        for (kp, vp) in &manifest.encrypted_prefixes {
-            if kv.key.starts_with(kp.as_bytes()) && !kv.value.starts_with(vp.as_bytes()) {
-                return Err(corrupt_export(format!(
-                    "`{}` does not carry the target encryption prefix `{vp}`",
-                    String::from_utf8_lossy(&kv.key)
-                )));
-            }
-        }
-    }
+    check_leases_and_prefixes(snapshot_bytes, &src.kvs, &manifest)?;
 
     let mut secret_count = 0usize;
     for kv in &src.kvs {

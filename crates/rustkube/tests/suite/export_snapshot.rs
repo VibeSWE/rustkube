@@ -304,6 +304,8 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     let exp = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&etcd_id),
@@ -362,6 +364,8 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     let exp_cbc = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&etcd_cbc),
@@ -409,6 +413,8 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     let exp_sb = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&etcd_sb),
@@ -444,6 +450,8 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     let exp_sb2 = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&etcd_sb2),
@@ -619,6 +627,8 @@ fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv() {
     let exp = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&etcd_id),
@@ -719,6 +729,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     let no_kms = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&out_blocked),
@@ -736,6 +748,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     let no_target = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&out_blocked),
@@ -769,6 +783,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     let bad_prov = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&out_blocked),
@@ -789,6 +805,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     let bad_keylen = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&out_blocked),
@@ -817,6 +835,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     let bad_exp = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&bad_rksnap_path),
         "--out",
         s(&out_blocked),
@@ -836,6 +856,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     let ok = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&good),
@@ -931,7 +953,7 @@ fn cli_negative_tampered_and_partial_exports_refused() {
 /// Independent AES-CBC decryption with `openssl enc` (falls back to RustCrypto
 /// only when no `openssl` binary is installed).
 fn independent_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8], dir: &std::path::Path) -> Vec<u8> {
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let hex = rk_raft_store_snapshot::hex;
     let ct_path = dir.join("ct.bin");
     fs::write(&ct_path, ct).unwrap();
     let alg = format!("-aes-{}-cbc", key.len() * 8);
@@ -998,6 +1020,8 @@ fn cli_hex_key_file_encrypts_under_the_intended_key_or_is_refused() {
                 let mut args = vec![
                     "migrate",
                     "export-snapshot",
+                    "--fence-rev",
+                    "1",
                     s(&rksnap),
                     "--out",
                     s(&out),
@@ -1079,6 +1103,8 @@ fn cli_export_pair_collision_retry_and_private_inline_key_config() {
         let mut args = vec![
             "migrate",
             "export-snapshot",
+            "--fence-rev",
+            "1",
             s(&rksnap),
             "--out",
             s(&out),
@@ -1132,6 +1158,8 @@ fn cli_export_pair_collision_retry_and_private_inline_key_config() {
     let r = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&blocked),
@@ -1143,4 +1171,87 @@ fn cli_export_pair_collision_retry_and_private_inline_key_config() {
     assert_eq!(r.code, 4, "group-readable config stderr={}", r.stderr);
     assert!(r.stderr.contains("inline keys") || r.stdout.contains("inline keys"));
     assert!(fs::symlink_metadata(&blocked).is_err());
+}
+
+/// F-046 export side (Astra rc1 #6): the release CLI publishes a rollback
+/// export only with `--fence-rev R` and only when the snapshot's verified
+/// head revision covers it (`head_rev >= R`). A missing `--fence-rev`
+/// (usage, exit 2) and `R = head_rev + 1` (refused, exit 4, naming both
+/// revisions and the HA re-save command) write no output files;
+/// `R = head_rev` and `R < head_rev` succeed.
+#[test]
+fn cli_export_requires_fence_rev_covered_by_the_snapshot() {
+    let root = test_dir("export-fence");
+    let (src_dir, kek) = seed_store_with_kms(&root);
+    let rksnap = root.join("fence.rksnap");
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&src_dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+        "-o",
+        "json",
+    ]);
+    assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+    let head = serde_json::from_str::<Value>(&save.stdout).unwrap()["header"]["head_rev"]
+        .as_u64()
+        .unwrap();
+    let export = |name: &str, fence: Option<String>| {
+        let out = root.join(format!("{name}.db"));
+        let mut args = vec![
+            "migrate".to_owned(),
+            "export-snapshot".to_owned(),
+            s(&rksnap).to_owned(),
+            "--out".to_owned(),
+            s(&out).to_owned(),
+            "--kms-key-file".to_owned(),
+            s(&kek).to_owned(),
+            "--target-provider".to_owned(),
+            "identity".to_owned(),
+            "-o".to_owned(),
+            "json".to_owned(),
+        ];
+        if let Some(r) = fence {
+            args.extend(["--fence-rev".to_owned(), r]);
+        }
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        (cli(&argv), out)
+    };
+    let nothing_written = |out: &std::path::Path| {
+        assert!(fs::symlink_metadata(out).is_err());
+        let mut d = out.as_os_str().to_owned();
+        d.push(".d");
+        assert!(!std::path::Path::new(&d).exists());
+    };
+
+    let (r, out) = export("missing", None);
+    assert_eq!(r.code, 2, "missing --fence-rev stdout={}", r.stdout);
+    assert!(r.stdout.contains("--fence-rev"), "{}", r.stdout);
+    nothing_written(&out);
+
+    let (r, out) = export("behind", Some((head + 1).to_string()));
+    assert_eq!(r.code, 4, "head_rev < R stdout={}", r.stdout);
+    for want in [
+        head.to_string(),
+        (head + 1).to_string(),
+        "--ha-data-dirs".to_owned(),
+    ] {
+        assert!(r.stdout.contains(&want), "missing `{want}`: {}", r.stdout);
+    }
+    nothing_written(&out);
+
+    for (name, fence) in [("exact", head), ("older", head - 1)] {
+        let (r, out) = export(name, Some(fence.to_string()));
+        assert_eq!(r.code, 0, "{name}: stdout={} stderr={}", r.stdout, r.stderr);
+        let j: Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(j["fence_rev"], fence);
+        assert_eq!(j["source_head_rev"], head);
+        let v = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
+        assert_eq!(v.code, 0, "{name}: verify stdout={}", v.stdout);
+    }
 }

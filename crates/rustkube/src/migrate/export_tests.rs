@@ -415,6 +415,7 @@ fn assert_f036_export_markers(pv_new: &PersistentVolume, pv_old: &PersistentVolu
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)] // one end-to-end scenario, asserted step by step
 fn exports_all_kinds_converts_ctb_hpa_local_pvs_remaps_crs_and_preserves_uids() {
     let rksnap = sample_rksnap();
     let src = read_rksnap_bytes(&rksnap).unwrap();
@@ -599,7 +600,7 @@ fn negative_tampered_or_partial_export_refused_at_export_and_restore_prep() {
         verify_export_bytes(&exported.bytes, manifest_json.as_bytes())
             .unwrap()
             .key_count,
-        9
+        10 // 9 objects + the TTL-leased Event (F-047)
     );
 
     let mut bad_body = exported.bytes.clone();
@@ -657,7 +658,7 @@ fn negative_tampered_or_partial_export_refused_at_export_and_restore_prep() {
     assert!(err.to_string().contains("exported_keys"), "{err}");
 
     let mut wrong_kc = exported.manifest.clone();
-    wrong_kc.exported_keys = 8;
+    wrong_kc.exported_keys = 9;
     let err = verify_export_bytes(&exported.bytes, wrong_kc.to_json().as_bytes()).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Corrupt);
     assert!(err.to_string().contains("live key count"), "{err}");
@@ -954,12 +955,12 @@ fn every_resource_uses_its_first_matching_target_encryption_rule() {
     };
     let cbc = cfg.resolve("", "configmaps").unwrap();
     let cm_key = "/registry/configmaps/default/protected";
-    let plain = cbc.decrypt(cm_key.as_bytes(), &get(cm_key)).unwrap();
+    let plain = cbc.decrypt(cm_key.as_bytes(), get(cm_key)).unwrap();
     assert!(plain.windows(marker.len()).any(|w| w == marker.as_bytes()));
     assert!(get("/registry/secrets/default/s1").starts_with(b"k8s:enc:aescbc:v1:cbc:"));
     let cr_key = "/registry/example.com/widgets/default/w1";
     let gcm = cfg.resolve("example.com", "widgets").unwrap();
-    let cr_plain = gcm.decrypt(cr_key.as_bytes(), &get(cr_key)).unwrap();
+    let cr_plain = gcm.decrypt(cr_key.as_bytes(), get(cr_key)).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&cr_plain).unwrap()["spec"]["color"],
         "teal"

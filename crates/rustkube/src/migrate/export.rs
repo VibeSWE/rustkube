@@ -656,32 +656,119 @@ impl ExportPlanner<'_> {
         }
     }
 
-    /// F-044: one stored `APIService` as its upstream storage value, or the
-    /// recorded reject / skip (server-managed local registrations) and `None`.
-    fn api_service_value(
+    /// Converts one built-in object into its upstream storage value, or
+    /// records the reject / skip and returns `None`.
+    fn builtin_value(
         &mut self,
         kv: &ExportKv,
         key: &str,
+        def: &ResourceDef,
         ns: &str,
         name: &str,
     ) -> Option<Vec<u8>> {
-        match decode_typed::<APIService>(&kv.value) {
-            Ok((svc, d)) => {
-                if let Err(e) = check_meta(&d.meta, ns, name) {
+        Some(match def.id {
+            ResourceId::Secrets => self.process_secret(kv, key, ns, name)?,
+            ResourceId::ClusterTrustBundles => match export_ctb(&kv.value) {
+                Ok((val, meta, converted)) => {
+                    if let Err(e) = check_meta(&meta, ns, name) {
+                        self.reject(key, e, false);
+                        return None;
+                    }
+                    if converted {
+                        self.report.converted_ctbs.push(name.to_owned());
+                    }
+                    val
+                }
+                Err(e) => {
                     self.reject(key, e, false);
                     return None;
                 }
-                if let Some(reason) = server_managed_api_service(&svc) {
-                    self.skip(key, reason);
+            },
+            ResourceId::HorizontalPodAutoscalers | ResourceId::HorizontalPodAutoscalersV2 => {
+                match export_hpa(&kv.value) {
+                    Ok((val, meta, converted)) => {
+                        if let Err(e) = check_meta(&meta, ns, name) {
+                            self.reject(key, e, false);
+                            return None;
+                        }
+                        if converted {
+                            self.report.converted_hpas.push(format!("{ns}/{name}"));
+                        }
+                        val
+                    }
+                    Err(e) => {
+                        self.reject(key, e, false);
+                        return None;
+                    }
+                }
+            }
+            ResourceId::PersistentVolumes => match export_pv(&kv.value) {
+                Ok((val, meta, converted)) => {
+                    if let Err(e) = check_meta(&meta, ns, name) {
+                        self.reject(key, e, false);
+                        return None;
+                    }
+                    if let Some(info) = converted {
+                        self.report.converted_local_pvs.push(info);
+                    }
+                    val
+                }
+                Err(e) => {
+                    self.reject(key, e, true);
                     return None;
                 }
-                Some(d.value)
-            }
-            Err(e) => {
-                self.reject(key, e, false);
-                None
-            }
-        }
+            },
+            ResourceId::ApiServices => match decode_typed::<APIService>(&kv.value) {
+                Ok((svc, d)) => {
+                    if let Err(e) = check_meta(&d.meta, ns, name) {
+                        self.reject(key, e, false);
+                        return None;
+                    }
+                    if let Some(reason) = server_managed_api_service(&svc) {
+                        self.skip(key, reason);
+                        return None;
+                    }
+                    d.value
+                }
+                Err(e) => {
+                    self.reject(key, e, false);
+                    return None;
+                }
+            },
+            ResourceId::StorageClasses => match decode_typed::<StorageClass>(&kv.value) {
+                Ok((sc, d)) => {
+                    if sc.provisioner == LOCAL_CSI_DRIVER {
+                        self.skip(
+                            key,
+                            "StorageClass uses RustKube-only local.csi.rustkube.io provisioner",
+                        );
+                        return None;
+                    }
+                    if let Err(e) = check_meta(&d.meta, ns, name) {
+                        self.reject(key, e, false);
+                        return None;
+                    }
+                    d.value
+                }
+                Err(e) => {
+                    self.reject(key, e, false);
+                    return None;
+                }
+            },
+            _ => match decode_builtin(def.id, &kv.value) {
+                Ok(d) => {
+                    if let Err(e) = check_meta(&d.meta, ns, name) {
+                        self.reject(key, e, false);
+                        return None;
+                    }
+                    d.value
+                }
+                Err(e) => {
+                    self.reject(key, e, false);
+                    return None;
+                }
+            },
+        })
     }
 
     fn process_builtin(&mut self, kv: &ExportKv, key: &str, def: &ResourceDef) {
@@ -693,102 +780,8 @@ impl ExportPlanner<'_> {
                 return;
             }
         };
-        let out_value = match def.id {
-            ResourceId::Secrets => {
-                let Some(v) = self.process_secret(kv, key, ns, name) else {
-                    return;
-                };
-                v
-            }
-            ResourceId::ClusterTrustBundles => match export_ctb(&kv.value) {
-                Ok((val, meta, converted)) => {
-                    if let Err(e) = check_meta(&meta, ns, name) {
-                        self.reject(key, e, false);
-                        return;
-                    }
-                    if converted {
-                        self.report.converted_ctbs.push(name.to_owned());
-                    }
-                    val
-                }
-                Err(e) => {
-                    self.reject(key, e, false);
-                    return;
-                }
-            },
-            ResourceId::HorizontalPodAutoscalers | ResourceId::HorizontalPodAutoscalersV2 => {
-                match export_hpa(&kv.value) {
-                    Ok((val, meta, converted)) => {
-                        if let Err(e) = check_meta(&meta, ns, name) {
-                            self.reject(key, e, false);
-                            return;
-                        }
-                        if converted {
-                            self.report.converted_hpas.push(format!("{ns}/{name}"));
-                        }
-                        val
-                    }
-                    Err(e) => {
-                        self.reject(key, e, false);
-                        return;
-                    }
-                }
-            }
-            ResourceId::PersistentVolumes => match export_pv(&kv.value) {
-                Ok((val, meta, converted)) => {
-                    if let Err(e) = check_meta(&meta, ns, name) {
-                        self.reject(key, e, false);
-                        return;
-                    }
-                    if let Some(info) = converted {
-                        self.report.converted_local_pvs.push(info);
-                    }
-                    val
-                }
-                Err(e) => {
-                    self.reject(key, e, true);
-                    return;
-                }
-            },
-            ResourceId::ApiServices => {
-                let Some(v) = self.api_service_value(kv, key, ns, name) else {
-                    return;
-                };
-                v
-            }
-            ResourceId::StorageClasses => match decode_typed::<StorageClass>(&kv.value) {
-                Ok((sc, d)) => {
-                    if sc.provisioner == LOCAL_CSI_DRIVER {
-                        self.skip(
-                            key,
-                            "StorageClass uses RustKube-only local.csi.rustkube.io provisioner",
-                        );
-                        return;
-                    }
-                    if let Err(e) = check_meta(&d.meta, ns, name) {
-                        self.reject(key, e, false);
-                        return;
-                    }
-                    d.value
-                }
-                Err(e) => {
-                    self.reject(key, e, false);
-                    return;
-                }
-            },
-            _ => match decode_builtin(def.id, &kv.value) {
-                Ok(d) => {
-                    if let Err(e) = check_meta(&d.meta, ns, name) {
-                        self.reject(key, e, false);
-                        return;
-                    }
-                    d.value
-                }
-                Err(e) => {
-                    self.reject(key, e, false);
-                    return;
-                }
-            },
+        let Some(out_value) = self.builtin_value(kv, key, def, ns, name) else {
+            return;
         };
         let out_value = if def.id == ResourceId::Secrets {
             out_value
@@ -834,6 +827,27 @@ impl ExportPlanner<'_> {
 /// stored `APIService`s are exported whenever they exist).
 fn export_builtin_def(key: &str) -> Option<&'static ResourceDef> {
     builtin_def(key).or_else(|| key.starts_with(APISERVICES.prefix).then_some(&APISERVICES))
+}
+
+/// F-046 (export side, Astra rc1 #6): a rollback export is published only
+/// when the snapshot provably covers the fenced API revision `fence_rev`:
+/// its verified header `head_rev` (the evidence; the `RKSNAP` format is
+/// unchanged) must be `>= fence_rev`. Otherwise it fails closed
+/// ([`ErrorKind::Refused`], nothing written), naming both revisions.
+pub fn check_fence(head_rev: u64, fence_rev: u64) -> Result<(), Error> {
+    if head_rev >= fence_rev {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::Refused,
+        format!(
+            "snapshot head revision {head_rev} does not cover the fenced revision {fence_rev}: \
+             acknowledged writes after {head_rev} would be lost. Re-save the snapshot from the \
+             stopped voters (HA: `rustkube ctl snapshot save <out> --ha-data-dirs d1,d2,d3 \
+             --fence-rev {fence_rev}`; single node: `rustkube ctl snapshot save <out> --data-dir DIR`) \
+             and export again"
+        ),
+    ))
 }
 
 /// Plans the reverse export of a verified RustKube `RKSNAP` archive into K3s
