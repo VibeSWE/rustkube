@@ -174,23 +174,24 @@ fn frozen_defaults_equal_the_recorded_roles_and_new_roles_equal_upstream() {
             ),
         ]
     );
-    for (binding, role, user) in [
+    for (binding, role, sa_name) in [
         (
             garbage_collector_cluster_role_binding(),
             ROLE_GARBAGE_COLLECTOR,
-            "system:controller:generic-garbage-collector",
+            "generic-garbage-collector",
         ),
         (
             namespace_controller_cluster_role_binding(),
             ROLE_NAMESPACE_CONTROLLER,
-            "system:controller:namespace-controller",
+            "namespace-controller",
         ),
     ] {
         assert_eq!(binding.role_ref.name, role);
         assert_eq!(binding.role_ref.kind, "ClusterRole");
         assert_eq!(binding.subjects.len(), 1);
-        assert_eq!(binding.subjects[0].kind, "User");
-        assert_eq!(binding.subjects[0].name, user);
+        assert_eq!(binding.subjects[0].kind, "ServiceAccount");
+        assert_eq!(binding.subjects[0].namespace, "kube-system");
+        assert_eq!(binding.subjects[0].name, sa_name);
     }
 }
 
@@ -312,8 +313,8 @@ fn cases() -> Vec<Case> {
     const V8: &[u8] = b"v8-workload-controllers";
     const V9: &[u8] = b"v9-volume-controllers";
     const V10: &[u8] = b"v10-device-taint-eviction";
-    const LATEST: &[u8] = b"v13-storage-version-migrator";
-    const FUTURE: &[u8] = b"v14-written-by-a-newer-server";
+    const LATEST: &[u8] = b"v14-controller-service-accounts";
+    const FUTURE: &[u8] = b"v15-written-by-a-newer-server";
     let r1 = fixture_rules("controller-manager-role.127db85.json");
     let v4 = fixture_rules("controller-manager-role.381ebd1.json");
     let v5 = fixture_rules("controller-manager-role.bbdcad8.json");
@@ -549,9 +550,21 @@ fn cases() -> Vec<Case> {
             Some(LATEST),
         ),
         case(
-            "v6 store: operator deleted the controller identities and narrowed the role: kept on v8",
+            "v6 store: narrowed controller-manager role preserved; V14 reconciles absent stock controller identities",
             steady,
             Some(V6),
+            &rules(&v4),
+            false,
+            false,
+            &rules(&v4),
+            false,
+            true,
+            Some(LATEST),
+        ),
+        case(
+            "v14 store: operator deleted the controller identities and narrowed the role: preserved",
+            steady,
+            Some(LATEST),
             &rules(&v4),
             false,
             false,

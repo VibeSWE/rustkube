@@ -443,8 +443,14 @@ fn migrator_rewrites_are_never_elided() {
         assert_eq!(c, 200, "{o}");
         assert_eq!(o["metadata"]["resourceVersion"], rv1, "elided no-op: {o}");
 
-        let migrator =
-            Identity::new(STORAGE_VERSION_MIGRATOR_USER).with_group("system:authenticated");
+        assert_eq!(
+            STORAGE_VERSION_MIGRATOR_USER,
+            "system:serviceaccount:kube-system:storage-version-migrator-controller"
+        );
+        let migrator = Identity::new(STORAGE_VERSION_MIGRATOR_USER)
+            .with_group("system:serviceaccounts")
+            .with_group("system:serviceaccounts:kube-system")
+            .with_group("system:authenticated");
         let mut last = rv1;
         for round in 0..2 {
             let (c, o) = patch(&migrator);
