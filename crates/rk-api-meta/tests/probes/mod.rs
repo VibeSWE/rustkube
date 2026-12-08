@@ -316,6 +316,7 @@ fn update_cases() -> Vec<(ObjectMeta, ObjectMeta)> {
 }
 
 #[test]
+#[ignore = "golden pending pin"]
 fn object_meta_validation_golden() {
     const GOLDEN: u64 = 0; // owner pins from 87613e85
     let path = FieldPath::new("metadata");

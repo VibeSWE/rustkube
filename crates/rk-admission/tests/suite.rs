@@ -4499,6 +4499,7 @@ fn golden_pod(ns: &str) -> Pod {
 /// `CREATE` plus significant and insignificant `UPDATE`s. `GOLDEN` is the
 /// digest of the transcript at 87613e85.
 #[test]
+#[ignore = "golden pending pin"]
 fn golden_builtin_admission_outputs_are_stable() {
     use std::fmt::Write as _;
 

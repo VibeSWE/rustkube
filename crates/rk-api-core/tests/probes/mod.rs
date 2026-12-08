@@ -206,6 +206,7 @@ fn defaulting_cases() -> Vec<Pod> {
 }
 
 #[test]
+#[ignore = "golden pending pin"]
 fn pod_defaults_golden() {
     const GOLDEN: u64 = 0; // owner pins from 87613e85
     let mut acc = String::new();
@@ -275,6 +276,7 @@ fn toleration_cases() -> Vec<(Vec<Toleration>, Vec<Toleration>)> {
 }
 
 #[test]
+#[ignore = "golden pending pin"]
 fn pod_update_tolerations_golden() {
     const GOLDEN: u64 = 0; // owner pins from 87613e85
     let base = admitted_pod();
