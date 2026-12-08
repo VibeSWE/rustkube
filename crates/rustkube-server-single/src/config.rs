@@ -1326,6 +1326,21 @@ impl ServerConfig {
             rk_authn::validate_jwks_uri(uri)
                 .map_err(|e| err_config(format!("--service-account-jwks-uri: {e}")))?;
         }
+        self.validate_compaction()?;
+        self.history.validate()?;
+        if self.admission_webhook_client_cert.is_some()
+            != self.admission_webhook_client_key.is_some()
+        {
+            return Err(err_config(
+                "--admission-webhook-client-cert and --admission-webhook-client-key must be set together",
+            ));
+        }
+        self.validate_event_ttl()
+    }
+
+    /// `--compaction-interval` / `--compaction-retention` range checks and
+    /// the F-062 rule (retention never shorter than the interval).
+    fn validate_compaction(&self) -> Result<(), ServerError> {
         if self.compaction.interval > rk_apiserver::MAX_COMPACTION_DURATION {
             return Err(err_config(
                 "--compaction-interval exceeds maximum supported duration (365d)",
@@ -1346,15 +1361,7 @@ impl ServerConfig {
                 self.compaction.retention, self.compaction.interval,
             )));
         }
-        self.history.validate()?;
-        if self.admission_webhook_client_cert.is_some()
-            != self.admission_webhook_client_key.is_some()
-        {
-            return Err(err_config(
-                "--admission-webhook-client-cert and --admission-webhook-client-key must be set together",
-            ));
-        }
-        self.validate_event_ttl()
+        Ok(())
     }
 
     fn validate_wal(&self) -> Result<(), ServerError> {
