@@ -178,7 +178,7 @@ pub fn seed_snapshot_store(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use rk_store_api::{KvEntry, Revision};
+    use rk_store_api::{INITIAL_REVISION, KvEntry, Revision};
 
     use super::*;
     use crate::CheckpointMeta;
@@ -190,16 +190,16 @@ mod tests {
             .map(|i| KvEntry {
                 key: format!("/registry/k/{i:03}").into(),
                 value: vec![b'v'; 40].into(),
-                create_rev: Revision(2 + i),
-                mod_rev: Revision(2 + i),
+                create_rev: Revision(INITIAL_REVISION + 1 + i),
+                mod_rev: Revision(INITIAL_REVISION + 1 + i),
                 version: 1,
             })
             .collect();
         let meta = CheckpointMeta {
             term: 1,
             applied_index: 1,
-            current_rev: Revision(1 + n),
-            compacted_rev: Revision(1),
+            current_rev: Revision(INITIAL_REVISION + n),
+            compacted_rev: Revision(INITIAL_REVISION),
         };
         let mut out = Vec::new();
         encode_checkpoint(&meta, &mut entries.iter(), &mut out).unwrap();
