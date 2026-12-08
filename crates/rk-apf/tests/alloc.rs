@@ -23,7 +23,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::future::Future;
 use std::hint::black_box;
 use std::pin::pin;
 use std::sync::Arc;
