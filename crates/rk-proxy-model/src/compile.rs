@@ -52,11 +52,27 @@ impl ProxyState {
         services: &[Service],
         slices: &[EndpointSlice],
     ) -> Self {
+        Self::from_snapshot_refs(config, services, slices)
+    }
+
+    /// Borrowing form of [`Self::from_snapshots`]: compiles straight from
+    /// references to `v1/Service` and `discovery.k8s.io/v1/EndpointSlice`
+    /// objects held elsewhere (e.g. the `Arc`s of an informer cache), so the
+    /// caller never deep-copies them into owned snapshot slices first.
+    ///
+    /// For the same objects in the same iteration order the result is
+    /// identical to [`Self::from_snapshots`] (which delegates here).
+    #[must_use]
+    pub fn from_snapshot_refs<'s, 'e>(
+        config: &ProxyConfig,
+        services: impl IntoIterator<Item = &'s Service>,
+        slices: impl IntoIterator<Item = &'e EndpointSlice>,
+    ) -> Self {
         let slice_index = build_slice_index(slices);
 
         // Sort services by `(namespace, name)` so any VIP/NodePort conflict resolves
         // deterministically independent of input order.
-        let mut sorted_svcs: Vec<&Service> = services.iter().collect();
+        let mut sorted_svcs: Vec<&Service> = services.into_iter().collect();
         sorted_svcs.sort_by(|a, b| {
             (a.metadata.namespace.as_str(), a.metadata.name.as_str())
                 .cmp(&(b.metadata.namespace.as_str(), b.metadata.name.as_str()))
@@ -74,8 +90,8 @@ impl ProxyState {
     }
 }
 
-fn build_slice_index(slices: &[EndpointSlice]) -> SliceIndex<'_> {
-    let mut index: SliceIndex<'_> = BTreeMap::new();
+fn build_slice_index<'a>(slices: impl IntoIterator<Item = &'a EndpointSlice>) -> SliceIndex<'a> {
+    let mut index: SliceIndex<'a> = BTreeMap::new();
     for slice in slices {
         let Some(family) = IpFamily::from_address_type(&slice.address_type) else {
             // Skip FQDN or unknown address types.

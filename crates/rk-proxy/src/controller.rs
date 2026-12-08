@@ -1065,17 +1065,16 @@ fn compile_from_listers(
     svc_lister: &Lister<ServiceResource>,
     eps_lister: &Lister<EndpointSliceResource>,
 ) -> ProxyState {
-    let svcs: Vec<rk_api_core::Service> = svc_lister
-        .list_all()
-        .into_iter()
-        .map(|arc| arc.0.clone())
-        .collect();
-    let slices: Vec<rk_api_discovery::EndpointSlice> = eps_lister
-        .list_all()
-        .into_iter()
-        .map(|arc| arc.0.clone())
-        .collect();
-    ProxyState::from_snapshots(proxy_cfg, &svcs, &slices)
+    // Compile straight from the informer cache's `Arc`ed objects (same objects,
+    // same `list_all` order as before): no per-reconcile deep copy of every
+    // Service and EndpointSlice.
+    let svcs = svc_lister.list_all();
+    let slices = eps_lister.list_all();
+    ProxyState::from_snapshot_refs(
+        proxy_cfg,
+        svcs.iter().map(|svc| &svc.0),
+        slices.iter().map(|eps| &eps.0),
+    )
 }
 
 async fn reconcile_once(ctx: &mut SyncLoopContext) -> Result<(), ProxyError> {

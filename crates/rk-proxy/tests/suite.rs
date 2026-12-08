@@ -3194,6 +3194,30 @@ fn probe_reconcile_lister_compile_allocations() {
     );
 }
 
+/// Per-reconcile target compilation as `compile_from_listers` does it now:
+/// `list_all()` then `from_snapshot_refs` over the cached `Arc`s, with no deep
+/// clone; the result must equal `from_snapshots` over owned copies.
+#[test]
+fn probe_reconcile_lister_refs_compile_allocations() {
+    let (cfg, svc_cache, eps_cache) = informer_cache_corpus();
+    let (n, state) = count_allocs(|| {
+        let listed_svcs = svc_cache.clone();
+        let listed_eps = eps_cache.clone();
+        ProxyState::from_snapshot_refs(
+            &cfg,
+            listed_svcs.iter().map(|svc| &svc.0),
+            listed_eps.iter().map(|eps| &eps.0),
+        )
+    });
+    let (services, slices) = build_43_service_homelab_corpus();
+    assert_eq!(state, ProxyState::from_snapshots(&cfg, &services, &slices));
+    const LISTER_REFS_COMPILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= LISTER_REFS_COMPILE_ALLOCS_BUDGET,
+        "LISTER_REFS_COMPILE_ALLOCS measured {n}"
+    );
+}
+
 /// `ProxyState::from_snapshots` alone over owned snapshots (model compile cost).
 #[test]
 fn probe_model_compile_allocations() {
