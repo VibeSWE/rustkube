@@ -2230,7 +2230,7 @@ async fn start_ha_control_plane(
         Arc::clone(&rbac_authoritative),
         Arc::clone(&rbac_syncer_healthy),
         Some(Arc::clone(&ha_store)),
-        Some(rbac_fresh),
+        Some(Arc::clone(&rbac_fresh)),
         Arc::clone(&admission_syncer_healthy),
         false,
         Some(node_proxy),
@@ -2254,7 +2254,10 @@ async fn start_ha_control_plane(
             Arc::clone(&rbac_authoritative),
             Arc::clone(&rbac_syncer_healthy),
             Some(Arc::clone(&ha_store)),
-            None,
+            // F-072: a `/metrics` scrape is an RBAC-authorized read like any other —
+            // it passes the same linearizable RBAC freshness barrier (health probes
+            // stay open), so a lagging voter never serves it on a revoked grant.
+            Some(rbac_fresh),
             Arc::clone(&admission_syncer_healthy),
             true,
             None,
