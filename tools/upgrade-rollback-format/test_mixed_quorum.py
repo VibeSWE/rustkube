@@ -16,8 +16,10 @@ different value.
     p1b downgrade      the N+1 voter goes back to N while no v3 segment exists: every
                        acknowledged write is still served (the safe rollback window)
     p2  2x N+1         the leader is N+1 with an N follower: small writes and a
-                       `> 1 MiB` write that forces a v3 segment; how the N follower
-                       reacts is recorded (`old_follower_after_large`)
+                       `> 1 MiB` write. An N+1 leader that sees the N member lacks WAL v3
+                       (`/raft/status` `wal_v3_missing`, F-022) must refuse it cleanly
+                       (`503`, reason named) with no follower stopping; then the last
+                       voter upgrades and the write commits into a v3 segment
     p3  leader loss    SIGKILL the N+1 leader; a surviving pair elects a leader (or the
                        stall is recorded), the killed voter restarts on N+1
     p4  downgrade      every voter restarts on N: a voter holding a v3 segment must
@@ -26,7 +28,8 @@ different value.
     p5  roll forward   every voter back on N+1: every acknowledged write is served
 
 The report states `last_safe_rollback_point` and `counts_for_gate`, true only when the run
-passed, both binaries differ, every phase ran, a v3 segment was observed on disk after
+passed, both binaries differ, every phase ran, the mixed-quorum large write was safe (F-022:
+clean refusal or every member v3-capable, no follower stopped), a v3 segment was observed after
 leader loss and downgrade, and the WAL was durable (no `--allow-volatile-wal`). Feed it to
 `test_upgrade_rollback.py --mixed-quorum-report` to lift the single-node disqualification.
 
@@ -153,6 +156,9 @@ def eligibility(report: dict[str, Any], *, volatile_wal: bool) -> tuple[bool, li
     missing = [p for p in REQUIRED_PHASES if p not in ran]
     if missing:
         reasons.append(f"phases not completed: {missing}")
+    if report.get("mixed_large_write_safe") is not True:
+        reasons.append("mixed-quorum large write not proven safe (F-022): no clean refusal, "
+                       "or a follower stopped")
     if not report.get("v3_segment_observed"):
         reasons.append("no format-v3 WAL segment observed: the large write path was not exercised")
     if volatile_wal:
@@ -278,6 +284,14 @@ class Quorum:
         raise GateError(f"voters {among} not ready with one leader within {timeout}s: "
                         f"{ {i: self.role(i) for i in among} }")
 
+    def raft_status(self, i: int) -> dict[str, Any]:
+        code, raw = self.req(i, "GET", "/raft/status", timeout=2.0)
+        try:
+            st = json.loads(raw) if code == 200 else {}
+        except ValueError:
+            st = {}
+        return st if isinstance(st, dict) else {}
+
     def leader(self) -> int:
         leaders = [i for i in self.procs if self.role(i) == "leader"]
         return leaders[0] if len(leaders) == 1 else 0
@@ -290,6 +304,7 @@ class Proof:
         self.args = args
         self.acked: dict[str, str] = {}
         self.seq = 0
+        self.last_body = b""
 
     def finding(self, fid: str, detail: str) -> None:
         """An availability observation; never a data-loss one (those fail the run)."""
@@ -312,6 +327,7 @@ class Proof:
                            "data": {"v": value}}).encode()
         code, raw = self.q.req(via, "POST", f"/api/v1/namespaces/{NS}/configmaps", body,
                                timeout=30.0)
+        self.last_body = raw
         if code == 201:
             self.acked[name] = digest(value)
         else:
@@ -389,8 +405,19 @@ class Proof:
             leader = q.wait_ready(list(VOTERS), t)
         check(q.version[leader] == "n1", f"p2: no N+1 leader after 3 tries: {q.version}")
         self.small(leader, "p2", 3)
+        # F-022: an N+1 leader that knows an N member cannot persist a WAL v3 entry
+        # (`wal_v3_missing`) refuses the large write cleanly; one that predates the
+        # advertisement (no field) replicates it and the N follower stops.
+        missing = q.raft_status(leader).get("wal_v3_missing")
         large_p2 = self.write(leader, large, "p2-large", pad)
-        check(large_p2 == 201, f"p2: the > 1 MiB write on an N+1 leader was not acknowledged: {large_p2}")
+        gated = bool(missing)
+        if gated:
+            check(large_p2 == 503 and b"WAL format v3" in self.last_body,
+                  f"p2: mixed-quorum > 1 MiB write not refused cleanly while {missing} lack WAL v3: "
+                  f"{large_p2} {self.last_body[:300]!r}")
+        else:
+            check(large_p2 == 201,
+                  f"p2: the > 1 MiB write on an N+1 leader was not acknowledged: {large_p2}")
         self.small(leader, "p2-after", 3)
         time.sleep(2.0)
         old_state = {"alive": q.alive(old), "role": q.role(old),
@@ -399,14 +426,26 @@ class Proof:
                      "replica_shut_down": "raft replica is shut down" in q.log_tail(old, 400),
                      "log_tail": q.log_tail(old)}
         self.report["old_follower_after_large"] = old_state
-        if old_state["replica_shut_down"] or old_state["readyz"] != 200 or not old_state["alive"]:
+        stopped = (old_state["replica_shut_down"] or old_state["readyz"] != 200
+                   or not old_state["alive"])
+        if missing is None:
             self.finding("old-follower-stops-after-large-entry",
-                         f"the N follower stopped replicating after the > 1 MiB entry: {old_state}")
+                         f"N+1 predates the WAL v3 advertisement (F-022); N follower: {old_state}")
+        else:
+            check(not stopped, f"p2: F-022 regression, the N follower stopped: {old_state}")
+        self.report["mixed_large_write_safe"] = missing is not None and not stopped
         self.verify("p2", [i for i in VOTERS if q.version[i] == "n1"])
-        self.done("p2", leader=leader, old_follower=old, large_write_status=large_p2,
-                  old_follower_alive=old_state["alive"], old_follower_role=old_state["role"])
+        if gated:
+            # Finish the rolling upgrade; the same write must now commit (WAL v3).
+            self.restart(old, "n1")
+            leader = q.wait_ready(list(VOTERS), t)
+            large_p2 = self.write(leader, large, "p2-large-upgraded", pad)
+            check(large_p2 == 201, f"p2: > 1 MiB write after the upgrade not acknowledged: {large_p2}")
+            self.verify("p2-upgraded", list(VOTERS))
+        self.done("p2", leader=leader, old_follower=old, wal_v3_missing=missing, gated=gated,
+                  large_write_status=large_p2, old_follower_stopped=stopped)
 
-        # p3: leader loss with the N follower still in the quorum.
+        # p3: leader loss (with the N follower still in the quorum unless p2 upgraded it).
         q.kill(leader)
         survivors = [i for i in VOTERS if i != leader]
         stall = None
@@ -421,7 +460,7 @@ class Proof:
         q.start(leader, "n1")
         if not q.alive(old):
             q.procs.pop(old, None)
-            q.start(old, "n")
+            q.start(old, q.version[old])
         full = True
         try:
             after = q.wait_ready(list(VOTERS), t)
@@ -508,6 +547,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                               "counts_for_gate": False,
                               "binaries": {k: binary_identity(b) for k, b in bins.items()},
                               "phases_completed": [], "phases": {}, "v3_segment_observed": False,
+                              "mixed_large_write_safe": False,
                               "findings": []}
     work = pathlib.Path(tempfile.mkdtemp(prefix="rk-mixed-quorum-", dir=args.work_root))
     q = Quorum(bins, work, args)
