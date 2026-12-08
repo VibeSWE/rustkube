@@ -668,6 +668,37 @@ impl LogicalLine {
         }
         Bytes::from(out)
     }
+
+    /// [`Self::format_bytes`] by value, byte-identical. When no timestamp prefix is due
+    /// and the payload's capacity is exactly the chunk's length (payload plus the `\n`),
+    /// the payload allocation itself becomes the chunk; otherwise the tight copy of
+    /// [`Self::format_bytes`] is made. Either way the chunk retains no spare capacity.
+    fn into_bytes(mut self, include_timestamps: bool) -> Bytes {
+        let prefixed = include_timestamps && self.emit_timestamp && self.timestamp.is_some();
+        let chunk_len = self
+            .payload
+            .len()
+            .saturating_add(usize::from(self.trailing_newline));
+        if prefixed || self.payload.capacity() != chunk_len {
+            return self.format_bytes(include_timestamps);
+        }
+        if self.trailing_newline {
+            // Fits: capacity == len + 1, so no reallocation and `len == capacity` after.
+            self.payload.push(b'\n');
+        }
+        Bytes::from(self.payload)
+    }
+}
+
+/// A payload buffer for a CRI line of `len` bytes that is emitted whole (`1..=cap`):
+/// room for exactly the line and its `\n`, so [`LogicalLine::into_bytes`] hands the
+/// allocation on instead of copying it. Anything else starts empty, as before.
+fn whole_line_buf(len: usize, cap: usize) -> Vec<u8> {
+    if (1..=cap).contains(&len) {
+        Vec::with_capacity(len.saturating_add(1))
+    } else {
+        Vec::new()
+    }
 }
 
 #[derive(Debug)]
@@ -853,7 +884,7 @@ impl CriAssembler {
                         rec.timestamp,
                         Self::raw_timestamp_of(keep_raw, rec.raw_timestamp),
                         false,
-                        Vec::new(),
+                        whole_line_buf(rec.message.len(), cap),
                     ),
                 };
                 let mut rem = rec.message;
@@ -1967,7 +1998,10 @@ impl LogFollower {
         };
 
         let mut push_chunk = |line: LogicalLine, timestamps: bool| {
-            let formatted = line.format_bytes(timestamps);
+            let ends_line = line.trailing_newline;
+            // Exact-capacity chunk (the payload's own buffer when it fits), so what the
+            // ring retains is as tight as a copy.
+            let formatted = line.into_bytes(timestamps);
             // Cap retained chunk payload to the remaining budget AFTER accounting for
             // `TAIL_CHUNK_OVERHEAD` (if `max_budget <= TAIL_CHUNK_OVERHEAD`, retain 0 chunks).
             let budget_allow = max_budget
@@ -1990,7 +2024,7 @@ impl LogFollower {
                     .saturating_add(kept.len());
                 cur_line.push(kept);
             }
-            if line.trailing_newline {
+            if ends_line {
                 let finished = core::mem::take(&mut cur_line);
                 let finished_charged = cur_line_charged;
                 cur_line_bytes = 0;
@@ -2103,7 +2137,7 @@ impl LogFollower {
             }
             self.cur.pos = self.cur.pos.saturating_add(u64::try_from(n).unwrap_or(0));
             self.consume_bytes(buf.get(..n).unwrap_or_default(), &mut parsed);
-            self.emit_lines(&parsed, &mut chunks);
+            self.emit_lines(&mut parsed, &mut chunks);
             parsed.clear();
         }
         Ok(LogBatch {
@@ -2117,7 +2151,7 @@ impl LogFollower {
     fn finish_at_eof(&mut self, mut chunks: Vec<Bytes>) -> LogBatch {
         let mut parsed = Vec::new();
         self.flush_remaining(&mut parsed);
-        self.emit_lines(&parsed, &mut chunks);
+        self.emit_lines(&mut parsed, &mut chunks);
         self.done = true;
         LogBatch {
             chunks,
@@ -2265,7 +2299,7 @@ impl LogFollower {
         self.cur.pos = before.saturating_add(u64::try_from(n).unwrap_or(0));
         let mut parsed = Vec::new();
         self.consume_bytes(slice, &mut parsed);
-        self.emit_lines(&parsed, chunks);
+        self.emit_lines(&mut parsed, chunks);
         if changed && !strict {
             if self.cur.pos < v0.len {
                 // The change is not explained by the bytes just read alone.
@@ -2287,7 +2321,7 @@ impl LogFollower {
         if !self.raw_buf.is_empty() || self.raw_overflow.is_some() {
             let mut parsed = Vec::new();
             self.flush_raw_buf(&mut parsed);
-            self.emit_lines(&parsed, chunks);
+            self.emit_lines(&mut parsed, chunks);
         }
         self.raw_overflow = None;
         self.pending_cr = false;
@@ -2307,7 +2341,7 @@ impl LogFollower {
         if !self.done && (!self.raw_buf.is_empty() || self.raw_overflow.is_some()) {
             let mut parsed = Vec::new();
             self.flush_raw_buf(&mut parsed);
-            self.emit_lines(&parsed, chunks);
+            self.emit_lines(&mut parsed, chunks);
         }
         self.raw_overflow = None;
         self.pending_cr = false;
@@ -2916,15 +2950,17 @@ impl LogFollower {
         }
     }
 
-    fn emit_lines(&mut self, lines: &[LogicalLine], chunks: &mut Vec<Bytes>) {
-        for line in lines {
+    /// Format and publish `lines` (drained, in order), consuming each line so its payload
+    /// buffer can become the chunk itself ([`LogicalLine::into_bytes`]).
+    fn emit_lines(&mut self, lines: &mut Vec<LogicalLine>, chunks: &mut Vec<Bytes>) {
+        for line in lines.drain(..) {
             if self.done {
                 break;
             }
-            if !self.passes_cutoff(line) {
+            if !self.passes_cutoff(&line) {
                 continue;
             }
-            let formatted = line.format_bytes(self.opts.timestamps);
+            let formatted = line.into_bytes(self.opts.timestamps);
             self.push_limited(formatted, chunks);
         }
     }
@@ -3485,6 +3521,57 @@ mod tests {
                 assert_eq!(x.format_bytes(include), y.format_bytes(include));
             }
         }
+    }
+
+    /// `into_bytes` is byte-identical to `format_bytes` for every line shape, and hands
+    /// the payload allocation on (no copy) exactly when no prefix is due and the
+    /// capacity is the chunk length.
+    #[test]
+    fn into_bytes_matches_format_bytes_and_reuses_exact_payloads() {
+        let ts = Timestamp::parse_rfc3339("2026-12-07T15:30:01.123456789+05:30").unwrap();
+        let shapes = [
+            (false, false, false),
+            (false, true, true),
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+        ];
+        for len in [0usize, 1, 7, 8, 9, 200] {
+            for cap in [len, len + 1, len + 2, len + 64] {
+                for (stamped, emit_timestamp, trailing_newline) in shapes {
+                    for include in [false, true] {
+                        let mut payload = Vec::with_capacity(cap);
+                        payload.extend((0..len).map(|i| u8::try_from(i % 251).unwrap()));
+                        let line = LogicalLine {
+                            timestamp: stamped.then_some((ts, String::new())),
+                            payload,
+                            emit_timestamp,
+                            trailing_newline,
+                        };
+                        let want = line.format_bytes(include);
+                        let ptr = line.payload.as_ptr();
+                        let handed_on = !(include && emit_timestamp && stamped)
+                            && line.payload.capacity() > 0
+                            && line.payload.capacity() == len + usize::from(trailing_newline);
+                        let got = line.into_bytes(include);
+                        assert_eq!(got, want, "len {len} cap {cap} include {include}");
+                        if handed_on {
+                            assert_eq!(got.as_ptr(), ptr, "len {len} cap {cap}: no copy");
+                        }
+                    }
+                }
+            }
+        }
+        // `push_cri` gives a whole CRI line exactly that hand-on shape.
+        for len in [1usize, 30, MAX_LINE_BYTES] {
+            assert_eq!(whole_line_buf(len, MAX_LINE_BYTES).capacity(), len + 1);
+        }
+        assert_eq!(whole_line_buf(0, MAX_LINE_BYTES).capacity(), 0);
+        assert_eq!(
+            whole_line_buf(MAX_LINE_BYTES + 1, MAX_LINE_BYTES).capacity(),
+            0
+        );
     }
 
     #[test]
