@@ -195,6 +195,14 @@ class TestHarnessOverride(unittest.TestCase):
                                                                or "harness_overrides" in l) + "\n")
         self.assertEqual(rc_mod.rc_status(self.rc)["missing_gates"], ["shadow-soak"])
 
+    def test_negative_duplicate_override_refused(self) -> None:
+        args = ["record", "--rc", str(self.rc), "--gate", "shadow-soak", "--verdict", "PASS", "--log-ref", "x",
+                "--verified-binaries", "rustkube-server-single",
+                "--harness-override", f"rk-shadow-mirror={'e' * 64}@{'c' * 40}",
+                "--harness-override", f"rk-shadow-mirror={'d' * 64}@{'c' * 40}"]
+        self.assertEqual(rc_mod.main(args), 1)
+        self.assertFalse((self.rc.parent / "results.jsonl").exists())
+
     def test_cli_parses_override(self) -> None:
         code = rc_mod.main(["record", "--rc", str(self.rc), "--gate", "shadow-soak", "--verdict", "PASS",
                             "--log-ref", "x", "--verified-binaries", "rustkube-server-single",

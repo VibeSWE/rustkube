@@ -8918,6 +8918,16 @@ class RcSoakReportTests(ReportHelpers):
         self.assertIn("!= declared", err)
         self.assertEqual(self.entries(), [])
 
+    def test_negative_duplicate_override_refused(self) -> None:
+        self.ledger_days(1.0)
+        spec = self._mirror_override()
+        rc, out, err = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, *self.rc_args(),
+                                      "--harness-override", f"rk-shadow-mirror={'e' * 64}@{'c' * 40}",
+                                      "--harness-override", spec])
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("more than once", err)
+        self.assertEqual(self.entries(), [])
+
     def test_negative_server_override_refused(self) -> None:
         import hashlib  # noqa: PLC0415
         self.ledger_days(1.0)
