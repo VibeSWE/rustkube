@@ -146,6 +146,8 @@ fn shipped_server_user_api_service_survives_strict_export() {
     let exp = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&out),
@@ -240,6 +242,8 @@ fn shipped_server_live_event_exports_with_its_ttl_lease() {
     let exp = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&out),
@@ -324,6 +328,8 @@ fn shipped_server_configmap_marker_encrypted_by_first_matching_rule() {
         cli(&[
             "migrate",
             "export-snapshot",
+            "--fence-rev",
+            "1",
             s(&rksnap),
             "--out",
             s(out),

@@ -12,8 +12,8 @@ use crate::{help, usage_or_json, wants_json};
 
 use super::Error;
 use super::export::{
-    ExportedSnapshot, SecretPolicy, encode_and_verify, plan_export, read_k3s_bootstrap_keys,
-    read_rksnap,
+    ExportedSnapshot, SecretPolicy, check_fence, encode_and_verify, plan_export,
+    read_k3s_bootstrap_keys, read_rksnap,
 };
 use super::export_manifest::{
     VerifiedExport, default_manifest_path, verify_export_files, write_export_files,
@@ -35,6 +35,9 @@ usage:
   with `cp -L` / `rsync -L`).
 
       --out FILE                    target etcd v3 snapshot path (required unless --dry-run)
+      --fence-rev R                 REQUIRED: the API revision fenced before the snapshot was
+                                    saved; refused (nothing written) unless the snapshot's
+                                    head revision is >= R
       --manifest FILE               integrity manifest path (default: <FILE>.manifest.json)
       --kms-key-file PATH           RustKube local KMS 0600 key file to decrypt k8s:enc: Secrets
       --kms-config PATH             RustKube JSON KMS config (incl. previousKeys / kmsv2 socket)
@@ -66,6 +69,7 @@ exit codes: 0 ok, 1 I/O, 2 usage, 3 corrupt, 4 refused, 5 unsupported, 6 rejecte
 const EXPORT_SPEC: Spec = &[
     ("--out", &[], true),
     ("--manifest", &[], true),
+    ("--fence-rev", &[], true),
     ("--kms-key-file", &[], true),
     ("--kms-config", &[], true),
     ("--kms-socket", &[], true),
@@ -86,6 +90,7 @@ struct ExportCliOpts {
     rksnap: PathBuf,
     out_path: PathBuf,
     manifest_path: PathBuf,
+    fence_rev: u64,
     kms_key_file: Option<PathBuf>,
     kms_config: Option<PathBuf>,
     kms_socket: Option<PathBuf>,
@@ -120,6 +125,16 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
         None if out_path.as_os_str().is_empty() => PathBuf::new(),
         None => default_manifest_path(&out_path),
     };
+    let fence_rev = match p.get("--fence-rev").map(str::parse::<u64>) {
+        Some(Ok(r)) if r > 0 => r,
+        Some(_) => return Err("--fence-rev needs a positive revision".to_owned()),
+        None => {
+            return Err(
+                "missing --fence-rev R: the API revision fenced before the snapshot was saved (a rollback export must prove the snapshot covers it)"
+                    .to_owned(),
+            );
+        }
+    };
     let kms_key_file = p.get("--kms-key-file").map(PathBuf::from);
     let kms_config = p.get("--kms-config").map(PathBuf::from);
     let kms_socket = p.get("--kms-socket").map(PathBuf::from);
@@ -152,6 +167,7 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
         rksnap,
         out_path,
         manifest_path,
+        fence_rev,
         kms_key_file,
         kms_config,
         kms_socket,
@@ -212,6 +228,7 @@ fn build_secret_policy(opts: &ExportCliOpts) -> Result<SecretPolicy, Error> {
 
 fn run_export_core(opts: &ExportCliOpts) -> Result<(ExportedSnapshot, bool), Error> {
     let src = read_rksnap(&opts.rksnap)?;
+    check_fence(src.head_rev, opts.fence_rev)?;
     let bootstrap = match &opts.k3s_bootstrap_from {
         Some(p) => read_k3s_bootstrap_keys(p)?,
         None => Vec::new(),
@@ -280,6 +297,8 @@ fn print_export_ok(
             .str("source", &opts.rksnap.display().to_string())
             .str("out", &opts.out_path.display().to_string())
             .str("manifest", &opts.manifest_path.display().to_string())
+            .num("fence_rev", opts.fence_rev)
+            .num("source_head_rev", r.source_head_rev)
             .num("source_keys", r.source_keys)
             .num("exported_keys", m.exported_keys)
             .num("builtin_objects", r.builtin_objects)
