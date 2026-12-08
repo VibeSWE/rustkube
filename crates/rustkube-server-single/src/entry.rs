@@ -578,7 +578,7 @@ fn parse_with_options(args: &[String]) -> Result<(Command, OutputOptions), ExitC
                 opts,
             ));
             if !opts.json {
-                write_stderr("\nrun `rustkube-server-single --help` for every mode and flag\n");
+                write_stderr("\nrun `rustkube server --help` for every mode and flag\n");
             }
             Err(ExitCode::from(diagnose::EXIT_USAGE))
         }

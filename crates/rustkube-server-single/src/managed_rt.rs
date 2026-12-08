@@ -2095,6 +2095,16 @@ pub fn recover_recorded_cgroup_releasing_pins(
             n.starts_with(OWNED_CGROUP_PREFIX) && n.len() > OWNED_CGROUP_PREFIX.len()
         });
     if !owned {
+        if path.is_absolute()
+            && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            // A cgroup outside --rt-cgroup-parent that no longer exists (an
+            // earlier tool or flag set, gone since): nothing can still run
+            // there. Only the record is dropped; that path and the record's
+            // pins are never touched.
+            run.unlink(OWNED_CGROUP_STATE_FILE)?;
+            return Ok((Recovery::DroppedStale, Vec::new()));
+        }
         return Err(err_server(format!(
             "{} records {:?}, which is not a managed-runtime cgroup directly under --rt-cgroup-parent \
              {}; nothing was touched — check it and remove the file",
@@ -3091,12 +3101,14 @@ mod tests {
             Recovery::Nothing
         );
 
-        // The shared parent itself, a sibling outside the parent, or a
-        // legacy / unrecognised record: refused, never touched.
+        // The shared parent itself, an existing sibling outside the parent,
+        // or a legacy / unrecognised record: refused, never touched.
         let (dev, ino) = run.identity();
         let pmeta = std::fs::metadata(&parent).unwrap();
         let (pdev, pino) = (pmeta.dev(), pmeta.ino());
-        for bogus in [parent.clone(), dir.path().join("rk-managed-elsewhere")] {
+        let elsewhere = dir.path().join("rk-managed-elsewhere");
+        std::fs::create_dir_all(elsewhere.join("pod-y")).unwrap();
+        for bogus in [parent.clone(), elsewhere.clone()] {
             let rec = RecoveryRecord {
                 run_dir_dev: dev,
                 run_dir_ino: ino,
@@ -3109,6 +3121,23 @@ mod tests {
             assert!(recover_recorded_cgroup(&run, &parent).is_err());
             assert!(state.exists(), "record kept for the operator");
         }
+        assert!(elsewhere.join("pod-y").is_dir(), "never touched");
+        // A foreign path that no longer exists: nothing can run there, so
+        // only the record is dropped.
+        let rec = RecoveryRecord {
+            run_dir_dev: dev,
+            run_dir_ino: ino,
+            cgroup_path: dir.path().join("rk-ebpf-verify-1/rk-managed-2-gone"),
+            cgroup_dev: pdev,
+            cgroup_ino: pino,
+            socket_lb_pin_dir: RecordedPinDir::Legacy,
+        };
+        write_record(&run, &rec).unwrap();
+        assert_eq!(
+            recover_recorded_cgroup(&run, &parent).unwrap(),
+            Recovery::DroppedStale
+        );
+        assert!(!state.exists());
         std::fs::write(&state, parent.as_os_str().as_encoded_bytes()).unwrap();
         let err = recover_recorded_cgroup(&run, &parent).unwrap_err();
         assert!(err.message().contains("not a recognised"), "{err}");

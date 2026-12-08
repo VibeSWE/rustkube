@@ -329,7 +329,10 @@ fn explain(code: ErrorCode, ctx: &Context<'_>) -> Diagnosis {
         ),
         ErrorCode::NeedsNetAdmin => (
             "the in-process Service proxy programs nftables, which needs root or CAP_NET_ADMIN".into(),
-            format!("{SUDO_FIX}, or start without the Service proxy: --no-proxy"),
+            format!(
+                "{SUDO_FIX}; with root but no CAP_NET_ADMIN (a container), start without the \
+                 Service proxy: --no-proxy; to try the API without root: --fake-runtime"
+            ),
             &["--no-proxy"],
             EXIT_ENVIRONMENT,
         ),
