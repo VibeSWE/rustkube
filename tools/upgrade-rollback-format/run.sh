@@ -11,5 +11,13 @@
 # unprivileged (`--fake-runtime --no-proxy`); prints PASS and exits 0 on success.
 set -euo pipefail
 
+# The 3-voter mixed-version quorum proof (old + new voters, a > 1 MiB write forcing a
+# WAL v3 segment, leader loss, downgrade, client verification) runs separately; pass its
+# report to the single-node run with `--mixed-quorum-report` for gate credit:
+#   tools/upgrade-rollback-format/run.sh --mixed-quorum --bin-dir-n <N> --bin-dir-n1 <N+1> --report-out mq.json
 script_dir=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = "--mixed-quorum" ]; then
+    shift
+    exec python3 -B "$script_dir/test_mixed_quorum.py" "$@"
+fi
 exec python3 -B "$script_dir/test_upgrade_rollback.py" "$@"
