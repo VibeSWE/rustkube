@@ -136,7 +136,10 @@ RUN_ID_RE = re.compile(r"^[a-z0-9]{4,12}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 ALLOWED_CHART_HOSTS = frozenset({"charts.jetstack.io", "kedacore.github.io", "github.com"})
 SYNTHETIC_DOMAIN = "example.invalid"
-SEVEN_DAYS_S = 7 * 24 * 3600
+# Minimum soak window that covers the graph exit criterion "all operator pods
+# healthy for 24h" (2026-12-07 decision: every soak clock is 24 h, as in
+# tools/shadow-soak); a longer --soak-seconds still covers it.
+SOAK_FLOOR_S = 24 * 3600
 # Largest credited gap between consecutive healthy soak samples (start and end
 # of the window included).  A soak with a larger gap observed nothing for that
 # span, so it can never earn a "healthy for N days" verdict.
@@ -343,7 +346,7 @@ def cm_issued_secret_ok(obj: dict[str, Any] | None, cert_uid: str) -> bool:
 EXIT_CRITERIA = (
     "Tailscale proxy reaches a ClusterIP Service",
     "KEDA ScaledObject scales via external metrics",
-    "all operator pods healthy for 7 days",
+    "all operator pods healthy for 24h",
 )
 
 
@@ -1851,19 +1854,19 @@ def compute_gate(
     return (not reasons, reasons)
 
 
-def seven_day_soak_gaps(selected: list[str], soak: dict[str, Any] | None) -> list[str]:
-    """Why a soak does NOT cover "all operator pods healthy for 7 days".
+def soak_floor_gaps(selected: list[str], soak: dict[str, Any] | None) -> list[str]:
+    """Why a soak does NOT cover "all operator pods healthy for 24h".
 
-    Coverage needs (a) >= 7 days requested AND observed, (b) the FULL
+    Coverage needs (a) >= SOAK_FLOOR_S (24 h) requested AND observed, (b) the FULL
     required operator set selected AND actually monitored by the soak, and
     (c) a bounded observation interval: every gap between consecutive
     credited samples (window start and end included) <= SOAK_MAX_SAMPLE_GAP_S."""
     s = soak or {}
     gaps: list[str] = []
-    if int(s.get("requested_s") or 0) < SEVEN_DAYS_S:
-        gaps.append(f"soak requested {int(s.get('requested_s') or 0)}s < {SEVEN_DAYS_S}s")
-    if int(s.get("observed_s") or 0) < SEVEN_DAYS_S:
-        gaps.append(f"soak observed {int(s.get('observed_s') or 0)}s < {SEVEN_DAYS_S}s")
+    if int(s.get("requested_s") or 0) < SOAK_FLOOR_S:
+        gaps.append(f"soak requested {int(s.get('requested_s') or 0)}s < {SOAK_FLOOR_S}s")
+    if int(s.get("observed_s") or 0) < SOAK_FLOOR_S:
+        gaps.append(f"soak observed {int(s.get('observed_s') or 0)}s < {SOAK_FLOOR_S}s")
     monitored = set(s.get("operators") or [])
     missing = [op for op in REQUIRED_GATE_OPERATORS if op not in selected or op not in monitored]
     if missing:
@@ -1882,7 +1885,7 @@ def exit_criteria_coverage(selected: list[str], op_checks: dict[str, list[dict[s
     keda_ok = None
     if "keda" in selected:
         keda_ok = all(c["ok"] for c in op_checks.get("keda", [])) and bool(op_checks.get("keda"))
-    soak_gaps = seven_day_soak_gaps(selected, soak)
+    soak_gaps = soak_floor_gaps(selected, soak)
     soak_cov = not soak_gaps
     soak_s = int((soak or {}).get("requested_s") or 0)
     return [
