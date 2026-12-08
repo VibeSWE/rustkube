@@ -21,7 +21,8 @@ use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::Path;
 
-use rk_apiserver::kind::types::{CustomResourceDefinition, Secret, StorageClass};
+use rk_apiserver::aggregation::{AUTOMANAGED_LABEL, AUTOMANAGED_ON_START, AUTOMANAGED_TRUE};
+use rk_apiserver::kind::types::{APIService, CustomResourceDefinition, Secret, StorageClass};
 use rk_apiserver::registry::{ResourceDef, ResourceId};
 use rk_crd::compile::{CompiledCrd, compile_crd};
 use rk_raft_store_snapshot::{ErrorKind as SnapErrKind, SnapshotReader};
@@ -277,7 +278,7 @@ pub fn read_k3s_bootstrap_keys(etcd_snap_path: &Path) -> Result<Vec<SourceKv>, E
 }
 
 fn export_static_skip(key: &str) -> Option<&'static str> {
-    const PREFIXES: [(&str, &str); 6] = [
+    const PREFIXES: [(&str, &str); 5] = [
         (
             "/registry/rustkube.internal/",
             "RustKube server-private marker (not exported to K3s)",
@@ -294,10 +295,6 @@ fn export_static_skip(key: &str) -> Option<&'static str> {
         (
             "/registry/events.k8s.io/",
             "Events are TTL-bound and not exported",
-        ),
-        (
-            "/registry/apiregistration.k8s.io/",
-            "APIService registrations are re-created by K3s",
         ),
     ];
     if key == HEALTH_PROBE_KEY {
@@ -316,6 +313,38 @@ fn export_static_skip(key: &str) -> Option<&'static str> {
         .iter()
         .find(|(p, _)| key.starts_with(p))
         .map(|&(_, r)| r)
+}
+
+/// F-044: whether one stored `APIService` is a server-managed *local*
+/// registration that the target re-creates by itself, and must therefore be
+/// skipped (every other `APIService` is exported verbatim: spec, metadata,
+/// `caBundle` / `insecureSkipTLSVerify` and `spec.service`).
+///
+/// Server-managed means exactly what upstream `autoregister` /
+/// `crdregistration` own (kube-aggregator
+/// `pkg/controllers/autoregister/autoregister_controller.go`, label
+/// `kube-aggregator.kubernetes.io/automanaged` = `onstart` | `true`): a
+/// local registration (`spec.service: null`) named `<version>.<group>` of
+/// its own `spec`. K3s re-registers each group-version it serves and deletes
+/// automanaged ones it does not. A user-created `APIService`, one whose
+/// label was dropped (user-owned), or any remote one (a `spec.service`
+/// backend, e.g. a metrics-server takeover of an `onstart` name) is user
+/// data the target cannot reconstruct, so it is exported.
+fn server_managed_api_service(a: &APIService) -> Option<&'static str> {
+    let managed = a
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(AUTOMANAGED_LABEL))
+        .map(String::as_str);
+    let local = a.spec.service.is_none();
+    let own_name = a.metadata.name == format!("{}.{}", a.spec.version, a.spec.group);
+    match managed {
+        Some(AUTOMANAGED_ON_START | AUTOMANAGED_TRUE) if local && own_name => {
+            Some("server-managed local APIService (automanaged; re-registered by K3s)")
+        }
+        _ => None,
+    }
 }
 
 struct ExportPlanner<'p> {
@@ -579,6 +608,23 @@ impl ExportPlanner<'_> {
                 }
                 Err(e) => {
                     self.reject(key, e, true);
+                    return;
+                }
+            },
+            ResourceId::ApiServices => match decode_typed::<APIService>(&kv.value) {
+                Ok((svc, d)) => {
+                    if let Err(e) = check_meta(&d.meta, ns, name) {
+                        self.reject(key, e, false);
+                        return;
+                    }
+                    if let Some(reason) = server_managed_api_service(&svc) {
+                        self.skip(key, reason);
+                        return;
+                    }
+                    d.value
+                }
+                Err(e) => {
+                    self.reject(key, e, false);
                     return;
                 }
             },
