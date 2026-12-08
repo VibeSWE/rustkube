@@ -185,6 +185,22 @@ pub struct VolumeRecord {
     /// no meaning.
     #[serde(default = "legacy_publish_attempted")]
     pub publish_attempted: bool,
+    /// Whether an operator has explicitly recorded ownership handoff of an
+    /// adopted `rancher.io/local-path` directory to this driver (via
+    /// [`crate::LocalDriver::handoff_adopted_volume`]).
+    ///
+    /// Always `false` when a directory is discovered/adopted by start-up scan,
+    /// `CreateVolume`, `adopt_local_path`, or lazy `resolve_volume`: an adopted
+    /// directory is never staged or published until either this flag is `true`
+    /// or the CSI request carries
+    /// `local.csi.rustkube.io/ownership-handoff = "true"` from an
+    /// operator-annotated cluster-scoped `PersistentVolume`.
+    ///
+    /// Ignored for [`Origin::Provisioned`] volumes (created and exclusively
+    /// owned by this driver). Decodes as `false` for legacy records (fail
+    /// closed).
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub ownership_handed_off: bool,
 }
 
 /// Decoded value of an absent [`VolumeRecord::publish_attempted`]: a legacy
@@ -565,7 +581,45 @@ fn sync_dir_fd(dir_fd: BorrowedFd<'_>, dir_path: &Path) -> Result<(), Status> {
     rfs::fsync(&rd).map_err(|e| error::io(&format!("fsync {}", dir_path.display()), &e.into()))
 }
 
-fn read_publications_at(
+pub(crate) fn open_state_dir_no_follow(state_dir: &Path) -> Result<Option<OwnedFd>, Status> {
+    match rfs::open(
+        state_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT)
+            if std::fs::symlink_metadata(state_dir)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(Errno::LOOP) => Err(error::internal(
+            "open state dir",
+            format!(
+                "{} is a symlink; refusing to follow it",
+                state_dir.display()
+            ),
+        )),
+        Err(Errno::NOTDIR)
+            if std::fs::symlink_metadata(state_dir).is_ok_and(|m| m.file_type().is_symlink()) =>
+        {
+            Err(error::internal(
+                "open state dir",
+                format!(
+                    "{} is a symlink; refusing to follow it",
+                    state_dir.display()
+                ),
+            ))
+        }
+        Err(e) => Err(error::io(
+            &format!("open state dir {}", state_dir.display()),
+            &e.into(),
+        )),
+    }
+}
+
+pub(crate) fn read_publications_at(
     dir_fd: BorrowedFd<'_>,
     dir_path: &Path,
 ) -> Result<Vec<PublicationRecord>, Status> {
@@ -600,46 +654,184 @@ fn read_publications_at(
     serde_json::from_slice(&b).map_err(|e| error::internal("decode publications", e))
 }
 
+pub(crate) fn write_publications_at(
+    dir_fd: BorrowedFd<'_>,
+    dir_path: &Path,
+    pubs: &[PublicationRecord],
+) -> Result<(), Status> {
+    StateStore::write_atomic(dir_fd, dir_path, "publications.json", &pubs)
+}
+
 /// Reads `<state_dir>/publications.json` without creating or touching
 /// anything (empty when the file — or the whole state directory — does not
 /// exist yet). Every other failure is returned, never skipped.
 ///
-/// The file is opened with `O_NOFOLLOW` (Astra R15 P1): a `publications.json`
-/// symlink — dangling or not — fails with `INTERNAL` instead of being read
-/// as "no publications" (which would let `DeleteVolume` erase a volume that
-/// is still mounted). `ENOENT` means "empty" only when `lstat` agrees that
-/// the name itself is absent.
+/// Both `state_dir` and `publications.json` are opened with `O_NOFOLLOW`
+/// (Astra R15 P1, D-7 R3 P2): a symlink at `state_dir` or `publications.json`
+/// — dangling or not — fails with `INTERNAL` instead of being followed or read
+/// as "no publications".
 ///
 /// # Errors
 /// A symlink, an unreadable (`open` / `read` error other than a truly
 /// absent name) or corrupt file.
 pub fn read_publications(state_dir: &Path) -> Result<Vec<PublicationRecord>, Status> {
-    let path = state_dir.join("publications.json");
-    let fd = match rfs::open(
-        &path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+    let Some(dir_fd) = open_state_dir_no_follow(state_dir)? else {
+        return Ok(Vec::new());
+    };
+    read_publications_at(dir_fd.as_fd(), state_dir)
+}
+
+fn open_subdir_no_follow(
+    state_fd: BorrowedFd<'_>,
+    sub_path: &Path,
+    subdir: &str,
+) -> Result<Option<OwnedFd>, Status> {
+    match rfs::openat(
+        state_fd,
+        subdir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
-        Ok(fd) => fd,
+        Ok(fd) => Ok(Some(fd)),
         Err(Errno::NOENT)
-            if std::fs::symlink_metadata(&path)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            if matches!(
+                rfs::statat(state_fd, subdir, AtFlags::SYMLINK_NOFOLLOW),
+                Err(Errno::NOENT)
+            ) =>
         {
-            return Ok(Vec::new());
+            Ok(None)
         }
-        Err(Errno::LOOP) => {
-            return Err(error::internal(
-                "read publications",
-                format!("{} is a symlink; refusing to follow it", path.display()),
-            ));
+        Err(Errno::LOOP) => Err(error::internal(
+            &format!("read {subdir}"),
+            format!("{} is a symlink; refusing to follow it", sub_path.display()),
+        )),
+        Err(Errno::NOTDIR)
+            if rfs::statat(state_fd, subdir, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|st| (st.st_mode & 0o170_000) == 0o120_000) =>
+        {
+            Err(error::internal(
+                &format!("read {subdir}"),
+                format!("{} is a symlink; refusing to follow it", sub_path.display()),
+            ))
         }
-        Err(e) => return Err(error::io("read publications", &e.into())),
+        Err(e) => Err(error::io(
+            &format!("read {subdir} {}", sub_path.display()),
+            &e.into(),
+        )),
+    }
+}
+
+fn read_volume_subdir_at(
+    state_fd: BorrowedFd<'_>,
+    state_path: &Path,
+    subdir: &str,
+    strict_decode: bool,
+) -> Result<Vec<VolumeRecord>, Status> {
+    let sub_path = state_path.join(subdir);
+    let Some(dir_fd) = open_subdir_no_follow(state_fd, &sub_path, subdir)? else {
+        return Ok(Vec::new());
     };
-    let mut b = Vec::new();
-    std::fs::File::from(fd)
-        .read_to_end(&mut b)
-        .map_err(|e| error::io("read publications", &e))?;
-    serde_json::from_slice(&b).map_err(|e| error::internal("decode publications", e))
+    let scan_fd = rfs::openat(
+        dir_fd.as_fd(),
+        c".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| error::io(&format!("read state dir {}", sub_path.display()), &e.into()))?;
+    let mut dir = rfs::Dir::new(scan_fd)
+        .map_err(|e| error::io(&format!("read state dir {}", sub_path.display()), &e.into()))?;
+    let mut names = Vec::new();
+    while let Some(entry) = dir.read() {
+        let e = entry
+            .map_err(|e| error::io(&format!("list state dir {}", sub_path.display()), &e.into()))?;
+        let raw = e.file_name();
+        if raw == c"." || raw == c".." {
+            continue;
+        }
+        let name = raw.to_string_lossy();
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        names.push(name.into_owned());
+    }
+    names.sort();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let path = sub_path.join(&name);
+        let fd = match rfs::openat(
+            dir_fd.as_fd(),
+            name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::LOOP) => {
+                return Err(error::internal(
+                    "read volume record",
+                    format!("{} is a symlink; refusing to follow it", path.display()),
+                ));
+            }
+            Err(e) => {
+                return Err(error::io(
+                    &format!("read volume record {}", path.display()),
+                    &e.into(),
+                ));
+            }
+        };
+        let mut b = Vec::new();
+        std::fs::File::from(fd)
+            .read_to_end(&mut b)
+            .map_err(|e| error::io(&format!("read volume record {}", path.display()), &e))?;
+        match serde_json::from_slice::<VolumeRecord>(&b) {
+            Ok(mut rec) => {
+                rec.normalize_loaded();
+                out.push(rec);
+            }
+            Err(e) if strict_decode => {
+                return Err(error::internal(
+                    &format!("decode volume record {}", path.display()),
+                    e,
+                ));
+            }
+            Err(_) => {
+                // `quarantine/` may also hold SnapshotRecord or corrupt files;
+                // skip non-VolumeRecord JSON files there because the fence
+                // still evaluates every writable publication by its own fields.
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_volumes_at(
+    state_fd: BorrowedFd<'_>,
+    state_path: &Path,
+) -> Result<Vec<VolumeRecord>, Status> {
+    read_volume_subdir_at(state_fd, state_path, "volumes", true)
+}
+
+pub(crate) fn read_quarantined_volumes_at(
+    state_fd: BorrowedFd<'_>,
+    state_path: &Path,
+) -> Result<Vec<VolumeRecord>, Status> {
+    read_volume_subdir_at(state_fd, state_path, "quarantine", false)
+}
+
+/// Reads every `<state_dir>/volumes/*.json` record without creating, unlinking,
+/// or modifying anything on disk (used by read-only upgrade preflights).
+///
+/// Both `state_dir` and `volumes/` are opened with `O_NOFOLLOW` relative to
+/// the pinned `state_dir` fd. A missing `state_dir` or `volumes/` directory
+/// (fresh node) returns an empty list. Symlinks and unreadable or corrupt
+/// `.json` files fail closed.
+///
+/// # Errors
+/// I/O, symlink, or JSON decode failures.
+pub fn read_volumes(state_dir: &Path) -> Result<Vec<VolumeRecord>, Status> {
+    let Some(dir_fd) = open_state_dir_no_follow(state_dir)? else {
+        return Ok(Vec::new());
+    };
+    read_volumes_at(dir_fd.as_fd(), state_dir)
 }
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -1104,6 +1296,7 @@ mod tests {
             pv_uid: None,
             uncommitted: false,
             publish_attempted: false,
+            ownership_handed_off: false,
         }
     }
 

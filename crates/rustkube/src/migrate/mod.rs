@@ -62,9 +62,10 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
       --data-dir DIR            target data dir: absent or empty unless --force
                                 (optional when --precheck is set)
       --format F                auto (default) | etcd | sqlite | bundle
-      --precheck                read and validate the snapshot, print per-kind counts
-                                plus every skipped/rejected key with its reason, and
-                                write nothing (exit 0 if clean, 6 if any key fails)
+      --precheck                read and validate the snapshot, print per-kind counts,
+                                every skipped/rejected key, and every PersistentVolume
+                                failing the local-path Retain/adoption guard; write
+                                nothing (exit 0 if clean, 6 if any check fails)
       --dry-run                 read, validate and report (incl. the checkpoint SHA-256);
                                 write nothing
       --force                   replace the store of a non-empty DIR (the previous one
@@ -255,6 +256,17 @@ pub fn import(
         );
         return Err((e, Some(Box::new(outcome))));
     }
+    if !outcome.plan.report.pv_adoption_issues.is_empty() && (opts.precheck || !opts.skip_rejects) {
+        let n = outcome.plan.report.pv_adoption_issues.len();
+        let e = Error::new(
+            ErrorKind::Rejected,
+            format!(
+                "{n} PersistentVolume(s) failed local-path adoption precheck (must be Retain and \
+                 adoptable before cutover); nothing was written"
+            ),
+        );
+        return Err((e, Some(Box::new(outcome))));
+    }
     if !opts.dry_run && !opts.precheck {
         match write::install(data_dir, &outcome.encoded, opts.force, opts.allow_volatile) {
             Ok(w) => outcome.written = Some(w),
@@ -364,6 +376,19 @@ fn converted_ctbs_json(items: &[plan::ConvertedClusterTrustBundle]) -> String {
     }))
 }
 
+fn pv_issues_json(items: &[plan::PvAdoptionIssue]) -> String {
+    json::array(items.iter().map(|i| {
+        Obj::new()
+            .str("name", &i.name)
+            .str("storage_class", &i.storage_class)
+            .str("reclaim_policy", &i.reclaim_policy)
+            .str("source_form", &i.source_form)
+            .str("path", &i.path)
+            .str("reason", &i.reason)
+            .finish()
+    }))
+}
+
 fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error>) -> String {
     let r = &o.plan.report;
     let mut res = Obj::new();
@@ -438,6 +463,7 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         )
         .raw("skipped_keys", &items_json(&r.skipped, false))
         .raw("rejects", &items_json(&r.rejects, true))
+        .raw("pv_adoption_issues", &pv_issues_json(&r.pv_adoption_issues))
         .finish()
 }
 
@@ -555,6 +581,20 @@ fn print_outcome(
             writeln!(out, "  REJECTED [mandatory] {}: {}", i.key, i.reason)?;
         } else {
             writeln!(out, "  REJECTED {}: {}", i.key, i.reason)?;
+        }
+    }
+    if !r.pv_adoption_issues.is_empty() {
+        writeln!(
+            out,
+            "  PV adoption precheck failures ({}):",
+            r.pv_adoption_issues.len()
+        )?;
+        for pv in &r.pv_adoption_issues {
+            writeln!(
+                out,
+                "    PV {} storageClassName={} reclaimPolicy={} source={} path={} reason={}",
+                pv.name, pv.storage_class, pv.reclaim_policy, pv.source_form, pv.path, pv.reason
+            )?;
         }
     }
     Ok(())

@@ -509,6 +509,7 @@ impl SingleNodeServer {
             return Err(err_cancelled("startup cancelled before initialization"));
         }
         config.validate()?;
+        crate::csi::check_startup_csi_preflight(&config)?;
         let (pki, store) = prepare_pki_and_storage(&config, &mut shutdown).await?;
         Box::pin(start_single_node_with_store(
             config,
@@ -549,6 +550,7 @@ impl ControlPlaneServer {
             return Err(err_cancelled("startup cancelled before initialization"));
         }
         config.validate()?;
+        crate::csi::check_startup_csi_preflight(&config)?;
         if let Some(ha_cfg) = config.ha.clone() {
             return Box::pin(start_ha_control_plane(
                 config,
