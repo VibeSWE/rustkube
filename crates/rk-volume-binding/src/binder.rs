@@ -1767,10 +1767,12 @@ mod tests {
         pvc.spec.storage_class_name = Some("manual".to_owned());
         b.upsert_pvc(Arc::new(pvc));
 
-        let mut pod = Pod::default();
-        pod.metadata = ObjectMeta {
-            namespace: "ns".to_owned(),
-            ..meta("p")
+        let mut pod = Pod {
+            metadata: ObjectMeta {
+                namespace: "ns".to_owned(),
+                ..meta("p")
+            },
+            ..Pod::default()
         };
         let mut claim = Volume {
             name: "data".to_owned(),
@@ -1833,7 +1835,7 @@ mod tests {
         let mut b = VolumeBinder::new();
         let local = |n: &str| Some(csi_node_with(n, &[DRIVER, LOCAL_CSI_DRIVER]));
         let external = |n: &str| Some(csi_node_with(n, &[DRIVER]));
-        let steps: Vec<(&str, Option<CSINode>)> = vec![
+        let steps = [
             ("a", external("a")),
             ("b", local("b")),
             ("b", local("b")),
@@ -1912,7 +1914,7 @@ mod tests {
         b.upsert_pv(Arc::new(pv));
         let resolved_name = volume_attachment_name("h-1", DRIVER, "n1");
         let resolved = resolved_name.as_str();
-        let steps: Vec<(&str, Option<VolumeAttachment>)> = vec![
+        let steps = [
             ("va-a", Some(attachment_on("va-a", "n1", "gone"))),
             ("va-b", Some(attachment_on("va-b", "n1", "pv-1"))),
             ("va-c", Some(attachment_on("va-c", "n2", "gone"))),

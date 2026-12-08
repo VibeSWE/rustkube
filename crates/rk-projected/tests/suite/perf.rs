@@ -244,8 +244,7 @@ fn hash_outcome(h: &mut Fnv, o: &WriteOutcome) {
     h.field(
         o.previous
             .as_deref()
-            .map(mask)
-            .unwrap_or_default()
+            .map_or_else(String::new, mask)
             .as_bytes(),
     );
     let mut removed = o.removed_visible.clone();

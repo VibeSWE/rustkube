@@ -275,9 +275,9 @@ mod tests {
     /// every key is already clean and validation succeeds.
     #[test]
     fn cow_validation_matches_reference() {
-        let deep = vec!["d"; super::MAX_PATH_DEPTH + 1].join("/");
+        let deep = format!("{}d", "d/".repeat(super::MAX_PATH_DEPTH));
         let long = "x".repeat(super::MAX_FILE_NAME_LENGTH + 1);
-        let cases: Vec<(Payload, bool)> = vec![
+        let cases = [
             (payload(&[]), true),
             (
                 payload(&[("token", 0o600), ("dir/sub/ca.crt", 0o644)]),
