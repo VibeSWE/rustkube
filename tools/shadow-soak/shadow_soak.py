@@ -2042,6 +2042,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "PASS/FAIL as gate `shadow-soak` (IN_PROGRESS is never recorded)")
     sr.add_argument("--rc-bin-dir", default=None,
                     help="the directory the soak's voter + mirror units execute binaries from (with --rc)")
+    sr.add_argument("--harness-override", default=None, metavar="rk-shadow-mirror=SHA256@COMMIT",
+                    help="policy-18 ruling: declare a non-rc mirror build (full-release, sha256 checked "
+                         "against --rc-bin-dir); the server must still match the manifest")
 
     rb = sub.add_parser("rollback", help="stop the mirror, prove zero writers, preserve forensics")
     rb.add_argument("--config")
@@ -4609,12 +4612,19 @@ def _rc_pin(ns: argparse.Namespace) -> Optional[dict[str, Any]]:
     if (ns.rc is None) != (ns.rc_bin_dir is None):
         raise SoakError("--rc and --rc-bin-dir go together", EXIT_USAGE)
     if ns.rc is None:
+        if ns.harness_override:
+            raise SoakError("--harness-override needs --rc", EXIT_USAGE)
         return None
     try:
-        info = _rc_hook().verify_rc(ns.rc, ns.rc_bin_dir, list(RC_BINARIES))
+        hook = _rc_hook()
+        overrides = hook.harness_override(RC_GATE, ns.harness_override, ns.rc_bin_dir) if ns.harness_override else {}
+        info = hook.verify_rc(ns.rc, ns.rc_bin_dir, [b for b in RC_BINARIES if b not in overrides])
     except Exception as exc:  # noqa: BLE001 - any RC failure refuses the sign-off
         raise SoakError(f"RC manifest verification failed: {exc}", EXIT_FAIL) from None
-    return {k: info[k] for k in ("rc_id", "commit", "manifest_sha256", "verified_binaries")}
+    pin = {k: info[k] for k in ("rc_id", "commit", "manifest_sha256", "verified_binaries")}
+    if overrides:
+        pin["harness_overrides"] = overrides
+    return pin
 
 
 def _rc_record(ns: argparse.Namespace, env: Env, pin: Optional[dict[str, Any]], report: dict[str, Any]) -> int:
@@ -4627,7 +4637,8 @@ def _rc_record(ns: argparse.Namespace, env: Env, pin: Optional[dict[str, Any]], 
         _rc_hook().record_rc(ns.rc, RC_GATE, report["verdict"], ns.report_out or _ledger_path(ns),
                              counts_for_gate=report["verdict"] == "PASS",
                              verified_binaries=pin["verified_binaries"],
-                             notes="binaries verified at sign-off time against the units' bin dir")
+                             notes="binaries verified at sign-off time against the units' bin dir",
+                             harness_overrides=pin.get("harness_overrides"))
     except Exception as exc:  # noqa: BLE001
         env.log(f"error: RC result not recorded against {pin['rc_id']}: {exc}")
         return EXIT_FAIL

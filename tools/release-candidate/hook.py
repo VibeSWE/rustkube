@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,7 @@ def record_rc(
     counts_for_gate: bool | None = None,
     verified_binaries: list[str] | None = None,
     notes: str | None = None,
+    harness_overrides: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Append one gate result entry to the RC manifest's results.jsonl."""
     m = _rc()
@@ -65,4 +67,20 @@ def record_rc(
         counts_for_gate=counts_for_gate,
         verified_binaries=verified_binaries,
         notes=notes,
+        harness_overrides=harness_overrides,
     )
+
+
+def harness_override(gate: str, spec: str, bin_dir: str | Path) -> dict[str, dict[str, str]]:
+    """Parse and check a declared `<bin>=<sha256>@<commit>` override for `gate`, and prove the
+    staged binary in `bin_dir` really has that sha256. Raises on any mismatch."""
+    m = _rc()
+    name, rec = m.parse_harness_override(spec)
+    m.check_harness_overrides(gate, {name: rec}, None)
+    p = Path(bin_dir) / name
+    if not os.access(p, os.X_OK):
+        raise m.RcError(f"override binary missing or not executable: {p}")
+    actual, _ = m.sha256_file(p)
+    if actual != rec["sha256"]:
+        raise m.RcError(f"override binary {name} sha256 {actual} != declared {rec['sha256']}")
+    return {name: rec}

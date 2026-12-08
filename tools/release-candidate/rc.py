@@ -67,6 +67,13 @@ CUTOVER_GATES: dict[str, tuple[str, int]] = {
 # Gates that exercise no binary (a review of the RC source). Every other gate
 # can only count when it verified at least one staged binary's digest.
 BINARYLESS_GATES = frozenset({"security-storage-review"})
+# Policy-18 ruling (supervisor, 2026-12-08): the ONLY declared exception to
+# "manifest binaries only". A gate listed here may run the named harness-tooling
+# binary from another full-release build, declared as <sha256>@<commit> and
+# shown by `status`. Shipped cutover binaries (the server above all) never.
+HARNESS_OVERRIDE_ALLOWED: dict[str, frozenset[str]] = {
+    "shadow-soak": frozenset({"rk-shadow-mirror"}),
+}
 CONFORMANCE_TOTAL = 462
 CONFORMANCE_MIN_70 = 324
 
@@ -289,6 +296,34 @@ def resolve_results_path(rc_path: Path, manifest: dict[str, Any]) -> Path:
     return rf if rf.is_absolute() else (Path(rc_path).resolve().parent / rf)
 
 
+def parse_harness_override(spec: str) -> tuple[str, dict[str, str]]:
+    """Parse `<binary>=<sha256>@<commit>` (40-hex commit)."""
+    name, eq, rest = spec.partition("=")
+    sha, at, commit = rest.partition("@")
+    if not eq or not at or not name:
+        raise RcError(f"--harness-override must be <binary>=<sha256>@<commit>: {spec!r}")
+    return name.strip(), {"sha256": sha.strip(), "commit": commit.strip()}
+
+
+def check_harness_overrides(gate: str, overrides: dict[str, Any] | None,
+                            verified_binaries: list[str] | None) -> None:
+    """Fail closed unless every override is allowed for `gate` and well-formed."""
+    if not overrides:
+        return
+    allowed = HARNESS_OVERRIDE_ALLOWED.get(gate, frozenset())
+    if not isinstance(overrides, dict):
+        raise RcError("harness_overrides must be an object")
+    for name, rec in overrides.items():
+        if name not in allowed:
+            raise RcError(f"harness override of {name!r} is not allowed for gate {gate!r} "
+                          f"(allowed: {sorted(allowed) or 'none'})")
+        if not isinstance(rec, dict) or not SHA256_RE.match(str(rec.get("sha256", ""))) \
+                or not COMMIT_RE.match(str(rec.get("commit", ""))):
+            raise RcError(f"harness override for {name!r} needs a 64-hex sha256 and a 40-hex commit")
+        if verified_binaries and name in verified_binaries:
+            raise RcError(f"{name!r} cannot be both manifest-verified and overridden")
+
+
 def record_gate_result(
     rc_path: Path,
     gate: str,
@@ -299,9 +334,11 @@ def record_gate_result(
     verified_binaries: list[str] | None = None,
     notes: str | None = None,
     date_utc: str | None = None,
+    harness_overrides: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Append one gate result entry to the RC manifest's results JSONL file."""
     manifest, manifest_sha = load_manifest(rc_path)
+    check_harness_overrides(gate.strip(), harness_overrides, verified_binaries)
     if not gate or not gate.strip():
         raise RcError("gate id must be non-empty")
     if verdict not in VALID_VERDICTS:
@@ -333,6 +370,8 @@ def record_gate_result(
         entry["verified_binaries"] = sorted(set(verified_binaries))
     if notes:
         entry["notes"] = notes
+    if harness_overrides:
+        entry["harness_overrides"] = {k: dict(v) for k, v in sorted(harness_overrides.items())}
 
     results_path = resolve_results_path(rc_path, manifest)
     results_path.parent.mkdir(parents=True, exist_ok=True)
@@ -663,6 +702,11 @@ def entry_counts(e: dict[str, Any]) -> bool:
     if e.get("verdict") != "PASS" or e.get("counts_for_gate") is not True:
         return False
     vb = e.get("verified_binaries")
+    if e.get("harness_overrides") is not None:
+        try:  # a hand-edited line cannot smuggle in an override the tool would refuse
+            check_harness_overrides(str(e.get("gate")), e["harness_overrides"], vb)
+        except RcError:
+            return False
     return e.get("gate") in BINARYLESS_GATES or (isinstance(vb, list) and len(vb) > 0)
 
 
@@ -684,6 +728,8 @@ def rc_status(rc_path: Path) -> dict[str, Any]:
             "latest_verdict": latest.get("verdict") if latest else None,
             "latest_log_ref": latest.get("log_ref") if latest else None,
             "non_pass_runs": sum(1 for e in mine if e.get("verdict") != "PASS"),
+            "harness_overrides": sorted({f"{n}={o.get('sha256')}@{o.get('commit')}"
+                                         for e in counting for n, o in (e.get("harness_overrides") or {}).items()}),
         }
     other = sorted({str(e.get("gate")) for e in entries} - {src for src, _ in CUTOVER_GATES.values()})
     missing = [g for g, v in gates.items() if not v["qualified"]]
@@ -813,6 +859,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         counts_for_gate=args.counts_for_gate,
         verified_binaries=vb,
         notes=args.notes,
+        harness_overrides=dict(parse_harness_override(o) for o in args.harness_override) or None,
     )
     print(json.dumps(entry, indent=2, sort_keys=True))
     return 0
@@ -851,6 +898,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--counts-for-gate", action=argparse.BooleanOptionalAction, default=None, help="Override counts_for_gate (always false if verdict != PASS)")
     r.add_argument("--verified-binaries", default=None, help="Comma-separated list of verified binaries")
     r.add_argument("--notes", default=None, help="Optional short sanitized note")
+    r.add_argument("--harness-override", action="append", default=[], metavar="BIN=SHA256@COMMIT",
+                   help="declared non-manifest harness binary; only rk-shadow-mirror on gate shadow-soak")
 
     s = sub.add_parser("status", help="Per-cutover-gate qualification of an RC (exit 0 only if every gate qualifies)")
     s.add_argument("--rc", required=True, help="Path to RC manifest.json")

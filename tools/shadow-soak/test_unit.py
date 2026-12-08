@@ -8892,6 +8892,44 @@ class RcSoakReportTests(ReportHelpers):
         self.assertIn("digest mismatch for rk-shadow-mirror", err)
         self.assertEqual(self.entries(), [])
 
+    def _mirror_override(self) -> str:
+        import hashlib  # noqa: PLC0415
+        mirror = self.bins / "rk-shadow-mirror"
+        mirror.write_bytes(b"#!/bin/sh\necho mirror-with-source-qps\n")
+        return f"rk-shadow-mirror={hashlib.sha256(mirror.read_bytes()).hexdigest()}@{'c' * 40}"
+
+    def test_declared_mirror_override_recorded_and_counts(self) -> None:
+        self.ledger_days(1.0)
+        spec = self._mirror_override()
+        rc, rep = self.report(*self.rc_args(), "--harness-override", spec)
+        self.assertEqual((rc, rep["verdict"]), (0, "PASS"))
+        (e,) = self.entries()
+        self.assertEqual(e["verified_binaries"], ["rustkube-server-single"])
+        self.assertEqual(e["harness_overrides"]["rk-shadow-mirror"]["commit"], "c" * 40)
+        self.assertTrue(e["counts_for_gate"])
+
+    def test_negative_override_sha_must_match_staged_mirror(self) -> None:
+        self.ledger_days(1.0)
+        spec = self._mirror_override()
+        (self.bins / "rk-shadow-mirror").write_bytes(b"#!/bin/sh\necho swapped-after-declare\n")
+        rc, out, err = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state,
+                                      *self.rc_args(), "--harness-override", spec])
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("!= declared", err)
+        self.assertEqual(self.entries(), [])
+
+    def test_negative_server_override_refused(self) -> None:
+        import hashlib  # noqa: PLC0415
+        self.ledger_days(1.0)
+        srv = self.bins / "rustkube-server-single"
+        srv.write_bytes(b"#!/bin/sh\necho patched-server\n")
+        spec = f"rustkube-server-single={hashlib.sha256(srv.read_bytes()).hexdigest()}@{'c' * 40}"
+        rc, out, err = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state,
+                                      *self.rc_args(), "--harness-override", spec])
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("not allowed for gate 'shadow-soak'", err)
+        self.assertEqual(self.entries(), [])
+
     def test_negative_rc_without_bin_dir_is_usage_error(self) -> None:
         self.ledger_days(1.0)
         rc, _, err = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, "--rc", str(self.rc)])

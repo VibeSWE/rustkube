@@ -142,6 +142,68 @@ class TestStatus(unittest.TestCase):
         self.assertEqual(sorted(st["missing_gates"]), sorted(rc_mod.CUTOVER_GATES))
 
 
+MIRROR_OV = {"rk-shadow-mirror": {"sha256": "d" * 64, "commit": "c" * 40}}
+
+
+class TestHarnessOverride(unittest.TestCase):
+    """Policy-18 ruling: only rk-shadow-mirror, only on shadow-soak, always shown."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.rc, _ = _make_rc_fixture(Path(self._td.name))
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_mirror_override_counts_and_is_shown(self) -> None:
+        _record_all_but(self.rc, skip="shadow-soak")
+        e = rc_mod.record_gate_result(self.rc, "shadow-soak", "PASS", "soak", harness_overrides=MIRROR_OV,
+                                      verified_binaries=["rustkube-server-single"])
+        self.assertTrue(e["counts_for_gate"])
+        st = rc_mod.rc_status(self.rc)
+        self.assertTrue(st["qualifies_for_cutover"])
+        self.assertEqual(st["gates"]["shadow-soak"]["harness_overrides"], [f"rk-shadow-mirror={'d' * 64}@{'c' * 40}"])
+        self.assertEqual(st["gates"]["three-node-ha"]["harness_overrides"], [])
+
+    def test_negative_server_override_refused(self) -> None:
+        with self.assertRaisesRegex(rc_mod.RcError, "not allowed for gate 'shadow-soak'"):
+            rc_mod.record_gate_result(self.rc, "shadow-soak", "PASS", "x", verified_binaries=["rk-shadow-mirror"],
+                                      harness_overrides={"rustkube-server-single": MIRROR_OV["rk-shadow-mirror"]})
+        self.assertFalse((self.rc.parent / "results.jsonl").exists())
+
+    def test_negative_mirror_override_on_other_gate_refused(self) -> None:
+        with self.assertRaisesRegex(rc_mod.RcError, "not allowed for gate 'three-node-ha'"):
+            rc_mod.record_gate_result(self.rc, "three-node-ha", "PASS", "x", harness_overrides=MIRROR_OV,
+                                      verified_binaries=["rustkube-server-single"])
+
+    def test_negative_malformed_or_double_override_refused(self) -> None:
+        for ov, vb in (({"rk-shadow-mirror": {"sha256": "d" * 64, "commit": "abc"}}, ["rustkube-server-single"]),
+                       (MIRROR_OV, ["rustkube-server-single", "rk-shadow-mirror"])):
+            with self.subTest(ov=ov, vb=vb), self.assertRaises(rc_mod.RcError):
+                rc_mod.record_gate_result(self.rc, "shadow-soak", "PASS", "x", harness_overrides=ov,
+                                          verified_binaries=vb)
+
+    def test_negative_hand_edited_server_override_never_counts(self) -> None:
+        _record_all_but(self.rc, skip="shadow-soak")
+        e = rc_mod.record_gate_result(self.rc, "shadow-soak", "PASS", "x", verified_binaries=["rk-shadow-mirror"])
+        e["harness_overrides"] = {"rustkube-server-single": MIRROR_OV["rk-shadow-mirror"]}
+        with (self.rc.parent / "results.jsonl").open("a") as fh:
+            fh.write(json.dumps(e) + "\n")
+        lines = (self.rc.parent / "results.jsonl").read_text().splitlines()
+        (self.rc.parent / "results.jsonl").write_text("\n".join(l for l in lines
+                                                               if json.loads(l)["gate"] != "shadow-soak"
+                                                               or "harness_overrides" in l) + "\n")
+        self.assertEqual(rc_mod.rc_status(self.rc)["missing_gates"], ["shadow-soak"])
+
+    def test_cli_parses_override(self) -> None:
+        code = rc_mod.main(["record", "--rc", str(self.rc), "--gate", "shadow-soak", "--verdict", "PASS",
+                            "--log-ref", "x", "--verified-binaries", "rustkube-server-single",
+                            "--harness-override", f"rk-shadow-mirror={'d' * 64}@{'c' * 40}"])
+        self.assertEqual(code, 0)
+        self.assertEqual(rc_mod.main(["record", "--rc", str(self.rc), "--gate", "shadow-soak", "--verdict", "PASS",
+                                      "--log-ref", "x", "--verified-binaries", "rk-shadow-mirror",
+                                      "--harness-override", f"rustkube-server-single={'d' * 64}@{'c' * 40}"]), 1)
+
 class TestRecordConformance(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
