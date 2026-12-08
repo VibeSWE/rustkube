@@ -2169,19 +2169,22 @@ impl ValueVisitorMut for Reader<'_> {
             return;
         }
         let start = self.i;
-        // One input pass: `decode_json_string` both validates the token and
-        // unescapes it, into the scratch key so `v` stays untouched when the
-        // enclosing delimiter turns out to be invalid.
-        self.key.clear();
-        match decode_json_string(self.s, start, &mut self.key) {
-            Ok(end) => {
-                self.i = end;
-                if self.expect_enclosing_delimiter() {
-                    v.clear();
-                    v.push_str(&self.key);
-                }
-            }
-            Err(_) => self.syntax("invalid string literal"),
+        // Find the token end and check the enclosing delimiter *before*
+        // touching `v`, then unescape straight into `v`'s warmed capacity.
+        // (Staging through the per-call scratch key instead costs one heap
+        // allocation per decode, because each `Reader` starts with an empty
+        // key: see `tests/alloc.rs::decode_json_into_nested_inline_is_zero_alloc`.)
+        let Some(end) = scan_string(self.s, start) else {
+            self.syntax("invalid string literal");
+            return;
+        };
+        self.i = end;
+        if !self.expect_enclosing_delimiter() {
+            return;
+        }
+        v.clear();
+        if decode_json_string(self.s, start, v).is_err() {
+            self.syntax("invalid string literal");
         }
     }
     fn bytes(&mut self, v: &mut Vec<u8>) {
