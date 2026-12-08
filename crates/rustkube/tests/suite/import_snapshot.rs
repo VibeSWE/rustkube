@@ -2501,3 +2501,82 @@ fn precheck_reports_local_path_reclaim_delete_and_classless_local_pvs() {
         clean_out.stdout
     );
 }
+
+/// Cutover preflight: NetworkPolicies in the source are never imported into a target
+/// that nothing enforces (`--network-policy=off`), which would fail open.
+#[test]
+fn network_policies_refuse_an_unenforced_target() {
+    let root = test_dir("import-netpol");
+    let ns = json!({"apiVersion": "v1", "kind": "Namespace",
+        "metadata": {"name": "demo", "uid": "e0000000-0000-4000-8000-000000000001"}});
+    let deny = json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+        "metadata": {"name": "default-deny", "namespace": "demo",
+            "uid": "e0000000-0000-4000-8000-000000000002"},
+        "spec": {"podSelector": {}, "policyTypes": ["Ingress"]}});
+    let cm = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "plain", "namespace": "demo",
+            "uid": "e0000000-0000-4000-8000-000000000003"},
+        "data": {"a": "b"}});
+    let bundle = |items: Vec<Value>| {
+        serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "List", "items": items})).unwrap()
+    };
+    let with = write_fixture(
+        &root,
+        "with.json",
+        &bundle(vec![ns.clone(), deny, cm.clone()]),
+    );
+    let without = write_fixture(&root, "without.json", &bundle(vec![ns, cm]));
+
+    // `off` (also the default) with a policy in the source: refused,
+    // reported, nothing written.
+    let dd = root.join("off");
+    let (code, v, _) = import(&[s(&with), "--data-dir", s(&dd)]);
+    assert_eq!(code, 4, "{v}");
+    assert_eq!(v["error"]["kind"], "refused", "{v}");
+    assert_eq!(v["network_policies"], 1, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("NetworkPolicy"),
+        "{v}"
+    );
+    assert!(
+        !dd.join("store").exists(),
+        "a refused import writes nothing"
+    );
+    // The read-only precheck flags it too.
+    let (code, v, _) = import(&[s(&with), "--precheck", "--network-policy", "off"]);
+    assert_eq!((code, &v["error"]["kind"]), (4, &json!("refused")), "{v}");
+
+    // The native enforcer or an acknowledged external one imports it.
+    for mode in ["native", "external"] {
+        let dd = root.join(format!("ok-{mode}"));
+        let (code, v, _) = import(&[s(&with), "--data-dir", s(&dd), "--network-policy", mode]);
+        assert_eq!(code, 0, "{mode}: {v}");
+        assert_eq!(v["network_policies"], 1, "{v}");
+        assert!(
+            entries(&open_imported(&dd))
+                .1
+                .contains_key("/registry/networkpolicies/demo/default-deny")
+        );
+    }
+
+    // `off` without any policy is fine; an unknown mode is a usage error.
+    let dd = root.join("none");
+    let (code, v, _) = import(&[s(&without), "--data-dir", s(&dd), "--dry-run"]);
+    assert_eq!((code, &v["network_policies"]), (0, &json!(0)), "{v}");
+    let o = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&with),
+        "--data-dir",
+        s(&dd),
+        "--dry-run",
+        "--network-policy",
+        "kube-router",
+    ]);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    let said = format!("{}{}", o.stdout, o.stderr);
+    assert!(said.contains("--network-policy must be"), "{said}");
+}
