@@ -6,6 +6,7 @@
 //! metadata for live keys, historical reads, and `prev_kv` watch events.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -102,6 +103,14 @@ impl Default for LeaseState {
 #[derive(Debug)]
 pub struct LeaseManager {
     state: Mutex<LeaseState>,
+    /// Mirror of `state.key_history.len()`, stored with `Release` while holding
+    /// the `state` lock at the end of every method that can add or remove a
+    /// `key_history` key (`stage_batch_history`, `rollback_batch_history`,
+    /// `commit_batch`, `prune_below`; `record_deletes` and `remove_lease` only
+    /// extend existing chains), so its modification order follows the lock
+    /// order. [`Self::lease_for_key_rev`] answers `0` without locking while it
+    /// reads `0` (no key has any lease history).
+    history_keys: AtomicUsize,
     wakeup: Arc<Notify>,
     min_ttl: i64,
 }
@@ -111,6 +120,7 @@ impl LeaseManager {
     pub fn new(min_ttl: i64) -> Self {
         Self {
             state: Mutex::new(LeaseState::default()),
+            history_keys: AtomicUsize::new(0),
             wakeup: Arc::new(Notify::new()),
             min_ttl: min_ttl.clamp(1, MAX_LEASE_TTL),
         }
@@ -120,6 +130,14 @@ impl LeaseManager {
         #[cfg(test)]
         LEASE_STATE_LOCKS.with(|c| c.set(c.get() + 1));
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Publish `st.key_history.len()` to [`Self::history_keys`]. Call while still
+    /// holding the guard `st` came from, after the critical section's last
+    /// `key_history` mutation.
+    fn publish_history_len(&self, st: &LeaseState) {
+        self.history_keys
+            .store(st.key_history.len(), Ordering::Release);
     }
 
     /// Notification handle woken whenever a lease is granted with an earlier deadline.
@@ -229,6 +247,7 @@ impl LeaseManager {
                 }
             }
         }
+        self.publish_history_len(&st);
     }
 
     /// Roll back staged history entries for `expected_rev` if the store commit
@@ -248,6 +267,7 @@ impl LeaseManager {
                 }
             }
         }
+        self.publish_history_len(&st);
     }
 
     /// Commit live lease attachments and historical records for a batch that
@@ -294,6 +314,7 @@ impl LeaseManager {
                 }
             }
         }
+        self.publish_history_len(&st);
     }
 
     /// Detach `keys` from any active leases and record their deletion at `del_rev`
@@ -319,7 +340,29 @@ impl LeaseManager {
     }
 
     /// Lease ID attached to `(key, mod_rev)` (`0` if none).
+    ///
+    /// Answers `0` without taking the state lock while the `history_keys`
+    /// mirror reads `0` (no key has lease history), the per-KV cost of every
+    /// range and watch conversion on a store with no leased keys.
+    ///
+    /// Happens-before: a leased write calls [`Self::stage_batch_history`] (which
+    /// stores a non-zero count with `Release` under the lock) before it commits
+    /// the KV to the store, and a reader asks for that KV's lease only after it
+    /// has observed the KV through the store's own synchronization, which
+    /// happens-after the commit. The `Release` store therefore happens-before
+    /// this `Acquire` load, so by coherence the load returns that count or a
+    /// later one in the counter's modification order, and every later value is
+    /// the map size at a later lock-ordered point. The staged entry stays in the
+    /// map (re-keyed by [`Self::commit_batch`], kept by [`Self::prune_below`]
+    /// while any retained version of the key is leased) until rolled back or
+    /// superseded and pruned, so a later `0` means the locked lookup at that
+    /// point would also return `0`. A `0` that races a concurrent first stage
+    /// belongs to a write whose KV this reader has not observed, the same answer
+    /// as the locked lookup ordered just before that stage.
     pub fn lease_for_key_rev(&self, key: &[u8], mod_rev: u64) -> i64 {
+        if self.history_keys.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let st = self.lock();
         st.key_history
             .get(key)
@@ -403,6 +446,7 @@ impl LeaseManager {
             // Drop keys that no longer have any non-zero lease in their retained history.
             chain.values().any(|&lease_id| lease_id != 0)
         });
+        self.publish_history_len(&st);
     }
 
     /// Number of keys currently tracked in historical lease metadata (diagnostics/tests).
@@ -463,6 +507,55 @@ mod tests {
         lm.prune_below(20);
         assert_eq!(lm.lease_for_key_rev(&k, 10), 0);
         assert_eq!(lm.history_key_count(), 0);
+    }
+
+    /// The lock-free `history_keys == 0` path never hides a staged or committed
+    /// lease, including one staged on another thread before the read (the join is
+    /// the happens-before edge the store commit provides in production), and it
+    /// is taken again once rollback or pruning empties the history.
+    #[test]
+    fn lease_for_key_rev_fast_path_tracks_lease_history() {
+        let lm = Arc::new(LeaseManager::new(1));
+        let k = Bytes::from_static(b"/k");
+        assert_eq!(lm.lease_for_key_rev(&k, 5), 0);
+        let (l1, _) = lm.grant(0, 60).unwrap();
+        let ops = [StagedLeaseOp::Put {
+            key: k.clone(),
+            lease_id: l1,
+        }];
+
+        let writer = Arc::clone(&lm);
+        let staged = ops.clone();
+        std::thread::spawn(move || writer.stage_batch_history(5, &staged))
+            .join()
+            .unwrap();
+        assert_eq!(lm.lease_for_key_rev(&k, 5), l1);
+
+        lm.rollback_batch_history(5, &ops);
+        assert_eq!(lm.history_key_count(), 0);
+        assert_eq!(lm.lease_for_key_rev(&k, 5), 0);
+
+        // Staged at 6, committed at 7: the entry is re-keyed, never dropped.
+        lm.stage_batch_history(6, &ops);
+        lm.commit_batch(6, 7, &ops);
+        assert_eq!(lm.lease_for_key_rev(&k, 6), 0);
+        assert_eq!(lm.lease_for_key_rev(&k, 7), l1);
+        assert_eq!(lm.lease_for_key(&k), l1);
+
+        // An unleased overwrite at 8 compacted past reclaims the history.
+        let unleased = [StagedLeaseOp::Put {
+            key: k.clone(),
+            lease_id: 0,
+        }];
+        lm.stage_batch_history(8, &unleased);
+        lm.commit_batch(8, 8, &unleased);
+        assert_eq!(lm.lease_for_key_rev(&k, 7), l1);
+        lm.prune_below(8);
+        assert_eq!(lm.history_key_count(), 0);
+        let before = LEASE_STATE_LOCKS.with(std::cell::Cell::get);
+        assert_eq!(lm.lease_for_key_rev(&k, 7), 0);
+        assert_eq!(lm.lease_for_key_rev(&k, 8), 0);
+        assert_eq!(LEASE_STATE_LOCKS.with(std::cell::Cell::get), before);
     }
 
     /// Probe: state-mutex acquisitions made by 256 `lease_for_key_rev` reads when
