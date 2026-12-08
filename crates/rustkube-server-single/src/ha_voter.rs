@@ -712,6 +712,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     store_cfg.tick = cfg.tick;
     store_cfg.read_consistency = ReadConsistency::Linearizable;
     store_cfg.observer = Some(raft_log_observer());
+    store_cfg.on_poison = Some(log_replica_stopped);
 
     let mut tcfg = TlsTransportConfig::new(cluster_id, cfg.node_id, identity);
     tcfg.dns_suffix.clone_from(&cfg.dns_suffix);
@@ -758,6 +759,17 @@ fn emit_raft_observation(o: &RaftObservation) {
         crate::log::LogLevel::Info
     };
     crate::log::emit(level, "raft", o.event(), o.to_string());
+}
+
+/// [`HaStoreConfig::on_poison`]: a replica that stops after a fatal error (e.g. a log
+/// entry its WAL cannot persist) says why instead of going silent (F-022); `/readyz` and
+/// `/raft/status` report the same reason.
+fn log_replica_stopped(why: &str) {
+    crate::log::error(
+        "raft-ha",
+        "replica_stopped",
+        format!("reason={}", crate::log::quote_value(why)),
+    );
 }
 
 /// Per-process election jitter seed: voters (and restarts of one voter) never share a

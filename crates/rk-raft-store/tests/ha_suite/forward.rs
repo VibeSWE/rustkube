@@ -886,3 +886,82 @@ fn objects_up_to_1_5_mib_commit_forward_and_survive_restart_and_larger_are_413()
     }
     assert_clean(&mut c);
 }
+
+/// F-022: while a configured member has not advertised WAL v3 (a pre-v3 release in a
+/// rolling upgrade), an entry over `LEGACY_WAL_ENTRY_BYTES` is refused with a retryable
+/// `503` naming the reason, on the leader and through a forward. It is never applied, no
+/// replica stops, and entries under the legacy frame still commit. Once every member
+/// advertises v3 the same write commits.
+#[test]
+fn entries_over_1_mib_wait_until_every_member_advertises_wal_v3() {
+    use rk_raft_store::ha::replica::LEGACY_WAL_ENTRY_BYTES;
+
+    let mut c = big_cluster(0xF0_22);
+    let leader = c.wait_leader(2_000);
+    let f = follower_of(&c, leader);
+    let old = 6 - leader - f;
+    let mut next: ReqId = 0;
+    c.faults.lock().unwrap().pre_wal_v3.insert(old);
+
+    let small = blob(LEGACY_WAL_ENTRY_BYTES / 2, 4);
+    let resp = call(
+        &mut c,
+        leader,
+        put_bytes("/registry/secrets/default/small", small.clone()),
+        &mut next,
+        5_000,
+    );
+    assert!(resp.as_ref().and_then(committed_rev).is_some(), "{resp:?}");
+
+    let big = blob(LEGACY_WAL_ENTRY_BYTES + 1, 5);
+    for node in [leader, f] {
+        let resp = call(
+            &mut c,
+            node,
+            put_bytes("/registry/secrets/default/big", big.clone()),
+            &mut next,
+            5_000,
+        );
+        match resp {
+            Some(Response::Proposal(Err(StoreError::Transient(why)))) => {
+                assert!(why.contains("WAL format v3"), "node {node}: {why}");
+            }
+            other => panic!("node {node}: expected a WAL v3 refusal, got {other:?}"),
+        }
+    }
+    assert_eq!(c.replica(leader).unwrap().wal_v3_missing(), &[old]);
+    assert!(c.run_until(5_000, Cluster::converged), "{}", c.describe());
+    c.flush_history();
+    assert!(
+        !c.history.contains_value(&big),
+        "a refused write is never applied"
+    );
+    for id in [1, 2, 3] {
+        let r = c.replica(id).unwrap();
+        assert!(
+            !r.is_poisoned(),
+            "replica {id} stopped: {:?}",
+            r.poison_reason()
+        );
+        assert!(has_value(&c, id, "/registry/secrets/default/small", &small));
+    }
+
+    // The upgrade completes: the same write commits everywhere.
+    c.faults.lock().unwrap().pre_wal_v3.clear();
+    let resp = call(
+        &mut c,
+        f,
+        put_bytes("/registry/secrets/default/big", big.clone()),
+        &mut next,
+        5_000,
+    );
+    assert!(resp.as_ref().and_then(committed_rev).is_some(), "{resp:?}");
+    assert!(c.run_until(5_000, Cluster::converged), "{}", c.describe());
+    for id in [1, 2, 3] {
+        assert!(
+            has_value(&c, id, "/registry/secrets/default/big", &big),
+            "replica {id}"
+        );
+    }
+    assert_clean(&mut c);
+}
