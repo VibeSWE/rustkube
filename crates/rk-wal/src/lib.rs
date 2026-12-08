@@ -120,7 +120,7 @@ pub mod wal;
 #[cfg(test)]
 mod tests;
 
-pub use crc32c::{crc32c, crc32c_append};
+pub use crc32c::{crc32c, crc32c_append, crc32c_append_soft};
 pub use device::{
     DEFAULT_SEGMENT_LEN, EffectiveNocow, FsKind, LinuxDirectStore, LinuxStoreConfig, NocowStatus,
     O_DSYNC_ONLY, StoreReport, SyncChoice, SyncMode,

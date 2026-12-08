@@ -6,8 +6,11 @@
 //!   call, each lane is a `u8` and each lookup goes through [`lut`] on a `[u32; 256]`, so LLVM
 //!   proves every table access in range — **zero inner bounds checks**, no `[]` indexing (the
 //!   crate denies `clippy::indexing_slicing`).
-//! * Values are the iSCSI / ext4 / btrfs CRC32C (RFC 3720 test vectors in the unit tests), so a
-//!   future SSE4.2 / ARMv8 `crc32c` backend can replace [`crc32c_append`] bit-for-bit.
+//! * Values are the iSCSI / ext4 / btrfs CRC32C (RFC 3720 test vectors in the unit tests).
+//! * [`crc32c`] / [`crc32c_append`] dispatch to the pinned `crc32c` crate (SSE4.2 `crc32` /
+//!   ARMv8 CRC instructions, runtime-detected, software fallback). The slicing-by-8 kernel is
+//!   kept as [`crc32c_append_soft`]: the unit tests and `tests/proptest_wal.rs` pin the
+//!   hardware path to it bit-for-bit on fixed vectors and random input.
 //! * Zero heap allocations (`tests/alloc.rs`).
 
 const POLY: u32 = 0x82F6_3B78;
@@ -60,8 +63,18 @@ pub fn crc32c(data: &[u8]) -> u32 {
 }
 
 /// Continues a CRC32C: `crc32c_append(crc32c(a), b) == crc32c(a ++ b)`.
+///
+/// Hardware-accelerated where available; bit-identical to [`crc32c_append_soft`].
 #[must_use]
+#[inline]
 pub fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
+    crc32c_hw::crc32c_append(crc, data)
+}
+
+/// Portable slicing-by-8 CRC32C continuation: the reference the hardware path is tested
+/// against (same contract as [`crc32c_append`]).
+#[must_use]
+pub fn crc32c_append_soft(crc: u32, data: &[u8]) -> u32 {
     let [t0, t1, t2, t3, t4, t5, t6, t7] = &TABLES;
     let mut c = !crc;
     let chunks = data.chunks_exact(8);
