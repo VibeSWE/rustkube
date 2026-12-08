@@ -720,12 +720,30 @@ pub fn is_valid_cidr(value: &str) -> Vec<String> {
     }
 }
 
-/// `maskTrailingDash`: a `generateName` prefix may end in `-`.
+/// `maskTrailingDash` (apimachinery v0.37.3 `api/validation/generic.go:80`):
+/// a `generateName` prefix may end in `-`. Upstream replaces the LAST TWO
+/// bytes (`name[:len(name)-2] + "a"`), not just the dash: `"ab_-"` masks to
+/// `"aa"` (accepted) and a 64-byte label prefix ending in `-` masks to 63
+/// bytes. When the byte cut splits a multi-byte character (Go keeps the
+/// dangling lead bytes, which then fail the regex), each dangling byte
+/// becomes `_` so the byte length and the verdict stay identical.
 fn mask_trailing_dash(name: &str) -> std::borrow::Cow<'_, str> {
-    match name.strip_suffix('-') {
-        Some(head) if name.len() > 1 => std::borrow::Cow::Owned(format!("{head}a")),
-        _ => std::borrow::Cow::Borrowed(name),
+    let bytes = name.as_bytes();
+    if bytes.len() <= 1 || !name.ends_with('-') {
+        return std::borrow::Cow::Borrowed(name);
     }
+    let head = bytes.get(..bytes.len() - 2).unwrap_or_default();
+    let mut out = match std::str::from_utf8(head) {
+        Ok(h) => h.to_owned(),
+        Err(e) => {
+            let valid = head.get(..e.valid_up_to()).unwrap_or_default();
+            let mut h = String::from_utf8_lossy(valid).into_owned();
+            h.extend(std::iter::repeat_n('_', head.len() - valid.len()));
+            h
+        }
+    };
+    out.push('a');
+    std::borrow::Cow::Owned(out)
 }
 
 /// `apimachineryvalidation.NameIsDNSSubdomain`.
@@ -891,6 +909,37 @@ mod tests {
         assert!(is_dns1035_label("abc-123").is_empty());
         assert!(!is_dns1035_label("1abc").is_empty());
         assert!(name_is_dns_subdomain("foo-", true).is_empty());
+        // Upstream drops the two last bytes (`name[:len(name)-2] + "a"`);
+        // verdicts observed with apimachinery v0.37.3 `NameIsDNSSubdomain` /
+        // `NameIsDNSLabel` / `NameIsDNS1035Label` (prefix = true).
+        let a = |n: usize| "a".repeat(n);
+        for ok in [
+            "web-".to_owned(),
+            "ab_-".to_owned(),
+            "a_-".to_owned(),
+            "_-".to_owned(),
+            "--".to_owned(),
+            "aB-".to_owned(),
+            format!("{}-", a(62)),
+            format!("{}-", a(63)),
+        ] {
+            assert!(name_is_dns_subdomain(&ok, true).is_empty(), "{ok}");
+            assert!(name_is_dns_label(&ok, true).is_empty(), "{ok}");
+            assert!(name_is_dns1035_label(&ok, true).is_empty(), "{ok}");
+        }
+        for bad in ["-", "Ab-", "\u{e9}-", "a\u{e9}-"] {
+            assert!(!name_is_dns_subdomain(bad, true).is_empty(), "{bad}");
+            assert!(!name_is_dns_label(bad, true).is_empty(), "{bad}");
+        }
+        // 253 + "-": subdomain accepted (252 + "a"), label too long.
+        let long = format!("{}-", a(253));
+        assert!(name_is_dns_subdomain(&long, true).is_empty());
+        assert_eq!(
+            name_is_dns_label(&long, true),
+            ["must be no more than 63 characters"]
+        );
+        assert_eq!(mask_trailing_dash("web-"), "wea");
+        assert_eq!(mask_trailing_dash("a\u{e9}-"), "a_a");
         assert!(!name_is_dns_subdomain("foo-", false).is_empty());
     }
 
