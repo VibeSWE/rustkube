@@ -478,10 +478,11 @@ impl CelTree {
         };
         let mut st = Walk {
             scratch: EvalScratch::new(),
+            path: String::new(),
             remaining: budget,
             exhausted: false,
         };
-        root.validate(new, old, "", out, &mut st, 0);
+        root.validate(new, old, out, &mut st, 0);
         st.remaining
     }
 }
@@ -489,8 +490,35 @@ impl CelTree {
 /// Shared state of one validation walk.
 struct Walk {
     scratch: EvalScratch,
+    /// Field path of the node being validated (`spec.ports[3]`), grown on
+    /// the way down and truncated on the way back up: one buffer for the
+    /// whole walk instead of one `String` per visited node.
+    path: String,
     remaining: u64,
     exhausted: bool,
+}
+
+/// Appends `.name` (or `name` at the root) to `path`, exactly like
+/// [`child_path`].
+fn push_field(path: &mut String, name: &str) {
+    if !path.is_empty() {
+        path.push('.');
+    }
+    path.push_str(name);
+}
+
+/// Appends `[key]` to `path` (an `additionalProperties` entry).
+fn push_key(path: &mut String, key: &str) {
+    path.push('[');
+    path.push_str(key);
+    path.push(']');
+}
+
+/// Appends `[i]` to `path` (a list element).
+fn push_index(path: &mut String, i: usize) {
+    use core::fmt::Write as _;
+    // Writing to a `String` cannot fail.
+    let _ok = write!(path, "[{i}]");
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -554,11 +582,11 @@ fn cause(path: &str, type_name: &str, f: &RuleFailure) -> StatusCause {
 }
 
 impl CelNode {
+    /// Validates `new` (at field path `st.path`) and its subtree.
     fn validate(
         &self,
         new: ValueRef<'_>,
         old: Option<ValueRef<'_>>,
-        path: &str,
         out: &mut Vec<StatusCause>,
         st: &mut Walk,
         depth: usize,
@@ -575,7 +603,7 @@ impl CelNode {
         if let Some(rules) = &self.rules {
             if st.remaining == 0 {
                 st.exhausted = true;
-                out.push(budget_cause(path));
+                out.push(budget_cause(&st.path));
                 return;
             }
             let (failures, remaining) =
@@ -593,27 +621,31 @@ impl CelNode {
                     // Reported once, as the shared-budget exhaustion below.
                     continue;
                 }
-                out.push(cause(path, &self.type_name, &f));
+                out.push(cause(&st.path, &self.type_name, &f));
             }
             if st.remaining == 0 {
                 st.exhausted = true;
-                out.push(budget_cause(path));
+                out.push(budget_cause(&st.path));
                 return;
             }
         }
+        let len = st.path.len();
         match new.kind() {
             ValueKind::Object => {
                 for (name, child) in &self.props {
                     if let Some(nv) = new.field(name) {
                         let ov = old.and_then(|o| o.field(name));
-                        child.validate(nv, ov, &child_path(path, name), out, st, depth + 1);
+                        push_field(&mut st.path, name);
+                        child.validate(nv, ov, out, st, depth + 1);
+                        st.path.truncate(len);
                     }
                 }
                 if let Some(ap) = &self.additional {
                     for (k, nv) in new.object_entries() {
                         let ov = old.and_then(|o| o.field(k));
-                        let p = format!("{path}[{k}]");
-                        ap.validate(nv, ov, &p, out, st, depth + 1);
+                        push_key(&mut st.path, k);
+                        ap.validate(nv, ov, out, st, depth + 1);
+                        st.path.truncate(len);
                     }
                 }
             }
@@ -627,8 +659,9 @@ impl CelNode {
                             }
                             _ => None,
                         };
-                        let p = format!("{path}[{i}]");
-                        it.validate(nv, ov, &p, out, st, depth + 1);
+                        push_index(&mut st.path, i);
+                        it.validate(nv, ov, out, st, depth + 1);
+                        st.path.truncate(len);
                     }
                 }
             }
@@ -729,6 +762,28 @@ mod tests {
         let bad = DynDoc::parse_str(r#"{"spec":{"min":9,"max":1,"mode":"a"}}"#).unwrap();
         t.validate(bad.root_ref(), Some(bad.root_ref()), &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn path_buffer_matches_formatted_paths() {
+        let mut p = String::new();
+        push_field(&mut p, "spec");
+        assert_eq!(p, child_path("", "spec"));
+        let base = p.clone();
+        push_field(&mut p, "ports");
+        assert_eq!(p, child_path(&base, "ports"));
+        let base = p.clone();
+        push_index(&mut p, 12);
+        assert_eq!(p, format!("{base}[12]"));
+        let base = p.clone();
+        push_key(&mut p, "a b");
+        assert_eq!(p, format!("{base}[a b]"));
+        p.truncate(base.len());
+        assert_eq!(p, base);
+        let mut root = String::new();
+        push_key(&mut root, "k");
+        push_index(&mut root, 0);
+        assert_eq!(root, "[k][0]");
     }
 
     #[test]
