@@ -3295,11 +3295,12 @@ impl<S: KvStore> ApiPipeline<S> {
         cont: &mut Option<String>,
         remaining: &mut Option<u64>,
     ) -> ApiResult<Option<Bytes>> {
-        let mut last_key: Option<Bytes> = None;
+        // The last decoded entry; only its key is cloned, once per page.
+        let mut last: Option<&KvEntry> = None;
         let n = page.entries.len();
         for (i, e) in page.entries.iter().enumerate() {
             let mut obj = self.decode_stored_for_read::<K>(e)?;
-            last_key = Some(e.key.clone());
+            last = Some(e);
             if sel.matches(&obj) {
                 clear_type_meta(&mut obj);
                 items.push(obj);
@@ -3316,7 +3317,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
             }
         }
-        Ok(last_key)
+        Ok(last.map(|e| e.key.clone()))
     }
 
     /// Upgrade-safe bounded two-way sorted merge `LIST` across the unified
