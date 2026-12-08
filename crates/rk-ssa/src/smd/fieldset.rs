@@ -14,7 +14,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rk_dyndoc::ParseLimits;
+use rk_dyndoc::{DynDoc, ParseLimits, ValueKind, ValueRef};
 
 use super::value::{Value, compare};
 
@@ -499,11 +499,18 @@ impl FieldSet {
     }
 
     /// Decodes a `FieldsV1` JSON object (`Set.FromJSON`).
+    ///
+    /// Walks the parsed document directly: its objects iterate key-sorted
+    /// with duplicate keys resolved last-wins, exactly like the owned
+    /// [`Value::Map`] this used to build first (one `String` and one map
+    /// node per key, dropped right after).
     pub fn from_fields_v1(raw: &[u8]) -> Result<Self, String> {
-        let v = Value::from_json(raw, ParseLimits::default()).map_err(|e| e.to_string())?;
-        match &v {
-            Value::Map(_) => Ok(read_level(&v)?.0.unwrap_or_default()),
-            Value::Null => Ok(Self::new()),
+        let doc =
+            DynDoc::parse_with_limits(raw, ParseLimits::default()).map_err(|e| e.to_string())?;
+        let root = doc.root_ref();
+        match root.kind() {
+            ValueKind::Object => Ok(read_level(root)?.0.unwrap_or_default()),
+            ValueKind::Null => Ok(Self::new()),
             _ => Err("FieldsV1 must be a JSON object".to_owned()),
         }
     }
@@ -511,13 +518,13 @@ impl FieldSet {
 
 /// `readIterV1`: the child set of one object and whether the object marks
 /// its own element as a member.
-fn read_level(v: &Value) -> Result<(Option<FieldSet>, bool), String> {
-    let Value::Map(m) = v else {
+fn read_level(v: ValueRef<'_>) -> Result<(Option<FieldSet>, bool), String> {
+    if v.kind() != ValueKind::Object {
         return Err("FieldsV1 entries must be JSON objects".to_owned());
-    };
+    }
     let mut set: Option<FieldSet> = None;
     let mut is_member = false;
-    for (k, child) in m {
+    for (k, child) in v.object_entries() {
         if k == "." {
             is_member = true;
             continue;
@@ -527,11 +534,18 @@ fn read_level(v: &Value) -> Result<(Option<FieldSet>, bool), String> {
         };
         let (grand, child_member) = read_level(child)?;
         let s = set.get_or_insert_with(FieldSet::new);
-        if child_member {
-            s.insert_member(pe.clone());
-        }
-        if let Some(g) = grand {
-            s.set_child(pe, g);
+        match grand {
+            Some(g) => {
+                if child_member {
+                    s.insert_member(pe.clone());
+                }
+                s.set_child(pe, g);
+            }
+            None => {
+                if child_member {
+                    s.insert_member(pe);
+                }
+            }
         }
     }
     if set.is_none() {
@@ -569,6 +583,86 @@ mod tests {
         let back = FieldSet::from_fields_v1(json.as_bytes()).unwrap();
         assert_eq!(back, s);
         assert_eq!(back.to_fields_v1(), json.as_bytes());
+    }
+
+    /// The previous decoder, through an owned [`Value`] tree.
+    fn from_fields_v1_via_value(raw: &[u8]) -> Result<FieldSet, String> {
+        fn level(v: &Value) -> Result<(Option<FieldSet>, bool), String> {
+            let Value::Map(m) = v else {
+                return Err("FieldsV1 entries must be JSON objects".to_owned());
+            };
+            let mut set: Option<FieldSet> = None;
+            let mut is_member = false;
+            for (k, child) in m {
+                if k == "." {
+                    is_member = true;
+                    continue;
+                }
+                let Some(pe) = PathElement::deserialize(k)? else {
+                    continue;
+                };
+                let (grand, child_member) = level(child)?;
+                let s = set.get_or_insert_with(FieldSet::new);
+                if child_member {
+                    s.insert_member(pe.clone());
+                }
+                if let Some(g) = grand {
+                    s.set_child(pe, g);
+                }
+            }
+            if set.is_none() {
+                is_member = true;
+            }
+            Ok((set, is_member))
+        }
+        let v = Value::from_json(raw, ParseLimits::default()).map_err(|e| e.to_string())?;
+        match &v {
+            Value::Map(_) => Ok(level(&v)?.0.unwrap_or_default()),
+            Value::Null => Ok(FieldSet::new()),
+            _ => Err("FieldsV1 must be a JSON object".to_owned()),
+        }
+    }
+
+    /// Decoding straight from the parsed document equals decoding through
+    /// the owned value tree: sets, encodings and error messages.
+    #[test]
+    fn fields_v1_decode_matches_value_tree_decoder() {
+        let corpus: &[&[u8]] = &[
+            b"null",
+            b"{}",
+            b"[]",
+            b"1",
+            b"\"s\"",
+            b"{",
+            b"",
+            br#"{"f:a":{}}"#,
+            br#"{".":{},"f:a":{}}"#,
+            br#"{"f:a":{".":{},"f:b":{}},"f:c":{"f:d":{"f:e":{}}}}"#,
+            br#"{"f:a":{"f:x":{}},"f:a":{"f:y":{}}}"#,
+            br#"{"f:a":{"f:x":{}},"f:a":{}}"#,
+            br#"{"zz":{},"f-data":{}}"#,
+            br#"{"f-data":{},"zz":{}}"#,
+            br#"{"f:a":1}"#,
+            br#"{"f:a":{"f:b":[]}}"#,
+            br#"{"f:a":{},"x:future":{"f:q":{}},"f:b":{"y:z":{}}}"#,
+            br#"{"k:{\"name\":\"a\",\"port\":80}":{".":{},"f:v":{}},"k:{\"name\":\"b\"}":{}}"#,
+            br#"{"k:[1]":{}}"#,
+            br#"{"k:{bad":{}}"#,
+            br#"{"v:\"x\"":{},"v:1":{},"v:1.0":{},"v:true":{},"v:null":{},"v:[1,2]":{}}"#,
+            br#"{"v:1.0":{"f:a":{}},"v:1":{"f:b":{}}}"#,
+            br#"{"i:0":{},"i:-3":{},"i:x":{}}"#,
+            br#"{"f:\u00e9\u2028<&>":{},"f:a\"b":{"f:\\":{}},"f:\ud800":{}}"#,
+            br#"{"f:":{},"f":{}}"#,
+            br#"{"\u0066:a":{"\u002e":{}}}"#,
+        ];
+        for raw in corpus {
+            let got = FieldSet::from_fields_v1(raw);
+            let want = from_fields_v1_via_value(raw);
+            assert_eq!(got, want, "{}", String::from_utf8_lossy(raw));
+            if let (Ok(g), Ok(w)) = (&got, &want) {
+                assert_eq!(g.to_fields_v1(), w.to_fields_v1());
+            }
+        }
     }
 
     #[test]
