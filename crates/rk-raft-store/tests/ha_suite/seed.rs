@@ -8,30 +8,32 @@ use rk_raft_store::ha::Request;
 use rk_raft_store::ha::seed::{SeedSpec, encode_seed, seed_snapshot_store};
 use rk_raft_store::ha::snapshot::SnapshotLimits;
 use rk_raft_store::{CheckpointMeta, Proposal};
-use rk_store_api::{KvEntry, Revision, TxnRequest};
+use rk_store_api::{INITIAL_REVISION, KvEntry, Revision, TxnRequest};
 
 use crate::sim::{CLUSTER, Cluster, ClusterSpec, Disk, SimCkpts, call};
 
 const VOTERS: [u64; 3] = [1, 2, 3];
 const KEYS: u64 = 20;
+/// The archive's head revision.
+const HEAD: u64 = INITIAL_REVISION + KEYS;
 
 /// The archive's checkpoint at the restore point `(index 1, term 1)`: `KEYS` keys at
-/// revisions `2..=KEYS + 1`.
+/// revisions `HEAD - KEYS + 1..=HEAD`.
 fn archive_checkpoint() -> Vec<u8> {
     let entries: Vec<KvEntry> = (0..KEYS)
         .map(|i| KvEntry {
             key: format!("/registry/seeded/{i:03}").into(),
             value: format!("v{i}").into_bytes().into(),
-            create_rev: Revision(2 + i),
-            mod_rev: Revision(2 + i),
+            create_rev: Revision(INITIAL_REVISION + 1 + i),
+            mod_rev: Revision(INITIAL_REVISION + 1 + i),
             version: 1,
         })
         .collect();
     let meta = CheckpointMeta {
         term: 1,
         applied_index: 1,
-        current_rev: Revision(1 + KEYS),
-        compacted_rev: Revision(1),
+        current_rev: Revision(HEAD),
+        compacted_rev: Revision(INITIAL_REVISION),
     };
     let mut out = Vec::new();
     encode_checkpoint(&meta, &mut entries.iter(), &mut out).unwrap();
@@ -80,7 +82,7 @@ fn seeded_voters_elect_serve_the_archive_and_accept_writes() {
     for id in VOTERS {
         let r = c.replica(id).unwrap();
         assert_eq!(r.node().lineage_id(), spec(1).lineage(), "voter {id}");
-        assert_eq!(r.mvcc().current_revision(), Revision(1 + KEYS));
+        assert_eq!(r.mvcc().current_revision(), Revision(HEAD));
     }
     let leader = c.wait_leader(5_000);
     let mut next = 1;
@@ -99,7 +101,7 @@ fn seeded_voters_elect_serve_the_archive_and_accept_writes() {
         assert_eq!(e.unwrap().value.as_ref(), b"v7", "voter {id}");
         let (e, _) = m.get_sync(b"/registry/after-seed", None).unwrap();
         assert!(e.is_some(), "voter {id} applied the post-seed write");
-        assert!(m.current_revision() > Revision(1 + KEYS));
+        assert!(m.current_revision() > Revision(HEAD));
     }
     assert!(c.violations.is_empty(), "{:?}", c.violations);
 }
