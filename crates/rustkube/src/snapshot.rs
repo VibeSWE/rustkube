@@ -19,6 +19,8 @@ use rk_store_api::Revision;
 use crate::json::{self, Obj};
 use crate::{help, usage_or_json, wants_json};
 
+mod seed;
+
 /// `rustkube ctl snapshot --help`.
 pub const USAGE: &str = "\
 usage: rustkube ctl snapshot <save|restore|verify|status> <FILE> [flags]
@@ -69,6 +71,21 @@ usage: rustkube ctl snapshot <save|restore|verify|status> <FILE> [flags]
         CRC-sealed rk-cluster.manifest) ready for a multi-voter HA Raft server, which is
         not part of this build; never start one as a standalone single-voter store.
 
+  restore <FILE> --ha-seed --voter-id N --data-dir DIR --initial-cluster 1=H:P,… --cluster-token T
+  restore <FILE> --ha-seed --data-dirs D1,D2,D3 --initial-cluster 1=H:P,… --cluster-token T
+        Seeds offline HA voter data dirs (`ha/` snapshot of FILE's exact state + CRC-sealed
+        rk-ha-seed record, no rk-cluster.manifest) from a single-node or HA save, one host
+        at a time (--voter-id) or every voter on one machine (--data-dirs, in id order).
+        Voters seeded from the same FILE, ids and token are byte-identical; start each with
+        `server --ha-cluster --cluster-id T --node-id N`: the first start refuses another
+        token, voter set or node id. DIR must be absent or empty; PKI is not seeded.
+      --cluster-token T            the HA servers' --cluster-id value (required)
+      --kms-key-file F | --kms-config F | --kms-socket S
+                                   the cluster's KMS configuration: the archive's encryption
+                                   marker must verify and EVERY k8s:enc: value must decrypt
+                                   with it before anything is written (refused, exit 4)
+      --unsafe-allow-volatile      permit a tmpfs data dir (tests only)
+
   verify <FILE>     full integrity check (CRC32C per header/record, SHA-256, order, EOF)
   status <FILE>     verify + header, encryption inventory and per-resource key counts
 
@@ -105,6 +122,14 @@ const RESTORE: Spec = &[
     ("--initial-cluster-token", &[], true),
     ("--max-checkpoint-bytes", &[], true),
     ("--force", &[], false),
+    ("--ha-seed", &[], false),
+    ("--voter-id", &[], true),
+    ("--data-dirs", &[], true),
+    ("--cluster-token", &[], true),
+    ("--kms-key-file", &[], true),
+    ("--kms-config", &[], true),
+    ("--kms-socket", &[], true),
+    ("--unsafe-allow-volatile", &[], false),
 ];
 
 #[derive(Debug, Default)]
@@ -257,6 +282,8 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
 enum Done {
     Save(SaveReport),
     Restore(RestoreReport),
+    /// `restore --ha-seed`: the report, cluster ID and voter set.
+    Seed(Box<(rk_raft_store_snapshot::HaSeedReport, u64, Vec<u64>)>),
     Verify(VerifyReport, bool),
 }
 
@@ -385,6 +412,12 @@ fn cmd_save(p: &Parsed, file: &Path) -> Result<Done, Failure> {
 }
 
 fn cmd_restore(p: &Parsed, file: &Path) -> Result<Done, Failure> {
+    if p.has("--ha-seed") {
+        return seed::cmd_seed(p, file);
+    }
+    if let Some(f) = seed::SEED_ONLY.into_iter().find(|f| p.has(f)) {
+        return Err(Failure::Usage(format!("{f} is only valid with --ha-seed")));
+    }
     let name = p.get("--name").unwrap_or("default");
     let voters: Vec<Voter> = match p.get("--initial-cluster") {
         Some(v) => parse_initial_cluster(v)?,
@@ -502,10 +535,12 @@ fn print_done(out: &mut dyn Write, file: &Path, done: &Done, as_json: bool) -> i
                     }
                 }
                 Done::Restore(r) => restore_json(&path, r),
+                Done::Seed(seeded) => return seed::print(out, &path, seeded, true),
             };
         return writeln!(out, "{}", o.finish());
     }
     match done {
+        Done::Seed(seeded) => seed::print(out, &path, seeded, false),
         Done::Save(r) => {
             writeln!(out, "saved     {path}")?;
             writeln!(out, "sha256    {}", hex(&r.sha256))?;
