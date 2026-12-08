@@ -687,13 +687,19 @@ def rc_status(rc_path: Path) -> dict[str, Any]:
         }
     other = sorted({str(e.get("gate")) for e in entries} - {src for src, _ in CUTOVER_GATES.values()})
     missing = [g for g, v in gates.items() if not v["qualified"]]
+    blockers = list(rejected)
+    if manifest["builder"] == "pre-built":
+        # `cut --from-bin-dir` hashes whatever it is given: no evidence the
+        # binaries were built from `commit` with the fat-LTO release profile.
+        blockers.append("builder is pre-built: no build provenance; cut with --builder colab|gboat")
     return {
-        "ok": not missing and not rejected,
+        "ok": not missing and not blockers,
+        "blockers": blockers,
         "rc_id": manifest["rc_id"],
         "commit": manifest["commit"],
         "branch": manifest["branch"],
         "manifest_sha256": manifest_sha,
-        "qualifies_for_cutover": not missing and not rejected,
+        "qualifies_for_cutover": not missing and not blockers,
         "missing_gates": missing,
         "rejected_result_lines": rejected,
         "gates": gates,

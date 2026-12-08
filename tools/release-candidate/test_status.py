@@ -108,6 +108,18 @@ class TestStatus(unittest.TestCase):
             fh.write(json.dumps(e) + "\n")
         self.assertEqual(rc_mod.rc_status(self.rc)["missing_gates"], ["three-node-ha"])
 
+    def test_negative_pre_built_manifest_never_qualifies(self) -> None:
+        m = json.loads(self.rc.read_text())
+        m["builder"] = "pre-built"
+        self.rc.write_text(json.dumps(m))
+        _record_all_but(self.rc)
+        st = rc_mod.rc_status(self.rc)
+        self.assertEqual(st["missing_gates"], [])
+        self.assertFalse(st["qualifies_for_cutover"])
+        self.assertEqual(len(st["blockers"]), 1)
+        self.assertIn("no build provenance", st["blockers"][0])
+        self.assertEqual(rc_mod.main(["status", "--rc", str(self.rc)]), 3)
+
     def test_negative_result_for_other_manifest_rejected(self) -> None:
         _record_all_but(self.rc)
         results = self.rc.parent / "results.jsonl"
