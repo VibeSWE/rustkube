@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use rk_api_core::{Container, LimitRange, LimitRangeItem, PersistentVolumeClaim, Pod};
 use rk_api_meta::{GroupResource, Quantity};
 
+use crate::chain::{AdmissionPhase, StateNeeds};
 use crate::error::AdmissionError;
 use crate::lookup::ClusterStateLookup;
 use crate::object::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
@@ -67,6 +68,22 @@ fn supports_pvc_op(attrs: &AdmissionAttributes) -> bool {
             attrs.operation,
             AdmissionOperation::Create | AdmissionOperation::Update
         )
+}
+
+/// The [`StateNeeds`] of `LimitRanger` in `phase`: the namespace's
+/// `LimitRange`s for exactly the requests [`mutate`] (Pod `Create`,
+/// `pods/resize` `Update`) and [`validate`] (those plus PVC `Create` /
+/// `Update`) act on.
+#[must_use]
+pub fn state_needs(phase: AdmissionPhase, attrs: &AdmissionAttributes) -> StateNeeds {
+    let limit_ranges = match phase {
+        AdmissionPhase::Mutate => supports_pod_op(attrs),
+        AdmissionPhase::Validate => supports_pod_op(attrs) || supports_pvc_op(attrs),
+    };
+    StateNeeds {
+        limit_ranges,
+        ..StateNeeds::NONE
+    }
 }
 
 /// Mutating phase of `LimitRanger`: applies `Container` defaults from all

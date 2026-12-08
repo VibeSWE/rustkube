@@ -8,7 +8,8 @@
 //! admission (ValidatingAdmissionPolicy / MutatingAdmissionPolicy engines,
 //! webhook configuration validation and the AdmissionReview codec), and
 //! [`psa_quota`]: `PodSecurity` fixtures per upstream check and the
-//! `ResourceQuota` evaluator.
+//! `ResourceQuota` evaluator, and [`state_needs`]: soundness of the
+//! declared per-phase prefetch needs.
 
 #![allow(
     clippy::unwrap_used,
@@ -22,6 +23,8 @@ mod cert_and_ingress;
 mod policy;
 #[path = "suite/psa_quota.rs"]
 mod psa_quota;
+#[path = "suite/state_needs.rs"]
+mod state_needs;
 
 use std::collections::BTreeMap;
 

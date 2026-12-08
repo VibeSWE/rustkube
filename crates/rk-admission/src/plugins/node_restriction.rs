@@ -33,6 +33,7 @@ use rk_api_core::{Node, Pod, VolumeSource};
 use rk_api_meta::GroupResource;
 use rk_client_api::{GROUP_SYSTEM_NODES, NODE_USER_PREFIX};
 
+use crate::chain::{AdmissionPhase, StateNeeds};
 use crate::error::AdmissionError;
 use crate::lookup::ClusterStateLookup;
 use crate::object::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
@@ -125,6 +126,21 @@ fn identify_node(attrs: &AdmissionAttributes) -> Option<&str> {
         return None;
     }
     Some(rest)
+}
+
+/// The [`StateNeeds`] of `NodeRestriction` (mutating phase only): the `Node`
+/// a mirror Pod's owner reference names, read on a main-resource Pod
+/// `Create`. (`PodCertificateRequest` node / ServiceAccount lookups are not
+/// [`StateNeeds`] fields; hosts always prefetch them.)
+#[must_use]
+pub fn state_needs(phase: AdmissionPhase, attrs: &AdmissionAttributes) -> StateNeeds {
+    StateNeeds {
+        owner_node: phase == AdmissionPhase::Mutate
+            && attrs.is_core_resource("pods")
+            && !attrs.has_subresource()
+            && attrs.operation == AdmissionOperation::Create,
+        ..StateNeeds::NONE
+    }
 }
 
 /// Mutating/first-phase admission check for `NodeRestriction` (upstream runs

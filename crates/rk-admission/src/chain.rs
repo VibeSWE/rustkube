@@ -121,6 +121,119 @@ impl BuiltinPlugin {
     }
 }
 
+impl BuiltinPlugin {
+    /// Every built-in plugin, in discriminant (bit) order.
+    pub const ALL: [Self; 16] = [
+        Self::BuiltinDefaulting,
+        Self::NamespaceLifecycle,
+        Self::LimitRanger,
+        Self::ServiceAccount,
+        Self::TaintNodesByCondition,
+        Self::Priority,
+        Self::DefaultTolerationSeconds,
+        Self::NodeRestriction,
+        Self::StorageObjectInUseProtection,
+        Self::DefaultStorageClass,
+        Self::PersistentVolumeClaimResize,
+        Self::RuntimeClass,
+        Self::CertificateSubjectRestriction,
+        Self::DefaultIngressClass,
+        Self::PodSecurity,
+        Self::ResourceQuota,
+    ];
+
+    /// The per-object cluster state this plugin may read in `phase` for a
+    /// request with (canonical) `attrs` — a superset of its actual
+    /// [`ClusterStateLookup`] reads of the [`StateNeeds`] fields.
+    ///
+    /// The match is exhaustive on purpose: a new plugin does not compile
+    /// until it declares its reads (declare [`StateNeeds::ALL`] when unsure,
+    /// which keeps the host fetching everything).
+    #[must_use]
+    pub fn state_needs(self, phase: AdmissionPhase, attrs: &AdmissionAttributes) -> StateNeeds {
+        match self {
+            Self::LimitRanger => limit_ranger::state_needs(phase, attrs),
+            Self::ServiceAccount => service_account::state_needs(phase, attrs),
+            Self::Priority => priority::state_needs(phase, attrs),
+            Self::NodeRestriction => node_restriction::state_needs(phase, attrs),
+            Self::RuntimeClass => runtime_class::state_needs(attrs),
+            // None of these read any `StateNeeds` field (namespace, ingress /
+            // storage classes, PVCs / PVs, Pods and CSI drivers are outside
+            // `StateNeeds` and are always prefetched).
+            Self::BuiltinDefaulting
+            | Self::NamespaceLifecycle
+            | Self::TaintNodesByCondition
+            | Self::DefaultTolerationSeconds
+            | Self::StorageObjectInUseProtection
+            | Self::DefaultStorageClass
+            | Self::PersistentVolumeClaimResize
+            | Self::CertificateSubjectRestriction
+            | Self::DefaultIngressClass
+            | Self::PodSecurity
+            | Self::ResourceQuota => StateNeeds::NONE,
+        }
+    }
+}
+
+/// An admission phase of [`AdmissionChain`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum AdmissionPhase {
+    /// [`AdmissionChain::admit_mutate`].
+    Mutate,
+    /// [`AdmissionChain::admit_validate`].
+    Validate,
+}
+
+/// The per-object cluster state a host must prefetch into its
+/// [`ClusterStateLookup`] for one chain phase ([`AdmissionChain::state_needs`]).
+/// A `false` field means no enabled plugin reads it, so the host may skip the
+/// storage reads (e.g. a Pod `status` update reads none of them).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct StateNeeds {
+    /// All `PriorityClass`es (`get_priority_class` / `default_priority_class`).
+    pub priority_classes: bool,
+    /// The namespace's `LimitRange`s (`get_limit_ranges`).
+    pub limit_ranges: bool,
+    /// The Pod's `ServiceAccount` (`get_service_account`).
+    pub service_account: bool,
+    /// The Pod's `RuntimeClass` (`get_runtime_class`).
+    pub runtime_class: bool,
+    /// The `Node` a Pod's `kind: Node` owner reference names (`get_node`).
+    pub owner_node: bool,
+}
+
+impl StateNeeds {
+    /// Nothing.
+    pub const NONE: Self = Self {
+        priority_classes: false,
+        limit_ranges: false,
+        service_account: false,
+        runtime_class: false,
+        owner_node: false,
+    };
+
+    /// Everything (the fail-safe default).
+    pub const ALL: Self = Self {
+        priority_classes: true,
+        limit_ranges: true,
+        service_account: true,
+        runtime_class: true,
+        owner_node: true,
+    };
+
+    /// Field-wise `or`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            priority_classes: self.priority_classes || other.priority_classes,
+            limit_ranges: self.limit_ranges || other.limit_ranges,
+            service_account: self.service_account || other.service_account,
+            runtime_class: self.runtime_class || other.runtime_class,
+            owner_node: self.owner_node || other.owner_node,
+        }
+    }
+}
+
 impl fmt::Display for BuiltinPlugin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -300,6 +413,19 @@ impl AdmissionChain {
         &self.config
     }
 
+    /// The per-object cluster state the enabled plugins may read when
+    /// running `phase` for `attrs` (union of [`BuiltinPlugin::state_needs`]).
+    #[must_use]
+    pub fn state_needs(&self, phase: AdmissionPhase, attrs: &AdmissionAttributes) -> StateNeeds {
+        let attrs = attrs.with_canonical_subresource();
+        BuiltinPlugin::ALL
+            .iter()
+            .filter(|p| self.config.is_enabled(**p))
+            .fold(StateNeeds::NONE, |acc, p| {
+                acc.union(p.state_needs(phase, &attrs))
+            })
+    }
+
     /// Executes **Phase 1 (Mutating)** in exact upstream Kubernetes v1.37.3 order.
     ///
     /// Idempotent across all built-in plugins: running `admit_mutate` twice on
@@ -470,5 +596,24 @@ impl AdmissionChain {
         out.warnings.extend(val.warnings);
         out.audit_annotations.extend(val.audit_annotations);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`BuiltinPlugin::ALL`] lists every plugin exactly once, in bit order,
+    /// so [`AdmissionChain::state_needs`] consults every enabled plugin.
+    #[test]
+    fn all_lists_every_plugin_once_in_bit_order() {
+        let mask = BuiltinPlugin::ALL.iter().fold(0u16, |m, p| {
+            assert_eq!(m & p.bit(), 0, "{p} listed twice");
+            m | p.bit()
+        });
+        assert_eq!(mask, DEFAULT_ON_MASK);
+        for (i, p) in BuiltinPlugin::ALL.iter().enumerate() {
+            assert_eq!(*p as usize, i);
+        }
     }
 }
