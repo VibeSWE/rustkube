@@ -28,7 +28,7 @@ use crate::schema::{CelListType, CelType, ListSchema, ObjectSchema};
 pub(crate) fn is_visible_object_entry(obj: &ObjectSchema, k: &str, fv: ValueRef<'_>) -> bool {
     if obj.field(k).is_some() {
         !(obj.is_field_nullable(k) && matches!(fv.raw(), DynNode::Null))
-    } else if obj.is_embedded_resource() && ObjectSchema::embedded_resource_field(k).is_some() {
+    } else if obj.is_embedded_resource() && ObjectSchema::embedded_resource_field_ref(k).is_some() {
         true
     } else {
         obj.additional_properties().is_some()

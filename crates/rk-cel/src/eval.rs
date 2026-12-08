@@ -3064,6 +3064,29 @@ mod tests {
         assert_eq!(errs, 5, "both Ok and Err outcomes must be exercised");
     }
 
+    /// The allocation-free `embedded_resource_field_ref` recognizes exactly the implicit
+    /// embedded-resource names `embedded_resource_field` does (visibility is unchanged).
+    #[test]
+    fn embedded_resource_field_ref_matches_owned_lookup() {
+        for name in [
+            "apiVersion",
+            "kind",
+            "metadata",
+            "spec",
+            "status",
+            "",
+            "Metadata",
+            "apiversion",
+            "metadata ",
+        ] {
+            assert_eq!(
+                ObjectSchema::embedded_resource_field_ref(name).is_some(),
+                ObjectSchema::embedded_resource_field(name).is_some(),
+                "{name:?}"
+            );
+        }
+    }
+
     /// Probe: `ObjectSchema` property-table searches made by ONE evaluation of the common
     /// immutability rule `self.spec == oldSelf.spec` over a 6-field typed object.
     #[test]
