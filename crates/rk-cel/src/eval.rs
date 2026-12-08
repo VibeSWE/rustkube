@@ -2921,7 +2921,7 @@ fn add_time_duration(t: Time, d: Duration) -> Result<Time, CelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::{CompiledProgram, CompiledRuleSet, ValidationRuleSpec};
+    use crate::program::{CompileConfig, CompiledProgram, CompiledRuleSet, ValidationRuleSpec};
     use crate::schema::FIELD_LOOKUPS;
     use crate::typecheck::CompileEnv;
     use core::cell::Cell;
@@ -2982,8 +2982,19 @@ mod tests {
         let env = CompileEnv::new(CelType::Dyn)
             .with_var("object", CelType::Dyn)
             .with_var("params", CelType::Dyn);
-        let prog = CompiledProgram::compile("object.name == self.name && params.x == 1", &env)
-            .expect("compile");
+        // `Dyn` string equality has no static size bound (worst case saturates
+        // at `u64::MAX`); this probe measures the runtime input walk, so the
+        // KEP-2876 static budget is lifted (`cost > budget` never holds).
+        let config = CompileConfig {
+            static_cost_budget: u64::MAX,
+            ..CompileConfig::default()
+        };
+        let prog = CompiledProgram::compile_with_config(
+            "object.name == self.name && params.x == 1",
+            &env,
+            &config,
+        )
+        .expect("compile");
         assert!(prog.uses_input_byte_conservation());
         let obj = DynDoc::parse_str(TEN_ITEMS_NEW).expect("parse object");
         let params = DynDoc::parse_str(r#"{"x":1}"#).expect("parse params");
