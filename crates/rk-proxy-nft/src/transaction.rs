@@ -350,11 +350,10 @@ pub fn pack_ops_into_batches(
     let elem_byte_cap = limit.saturating_sub(512).clamp(64, MAX_SET_ELEM_LIST_BYTES);
 
     let normalized = normalize_ops(ops, elem_byte_cap);
-    let groups: Vec<CutoverGroup> = normalized
-        .into_iter()
-        .map(|op| CutoverGroup { ops: vec![op] })
-        .collect();
-    pack_groups_raw(groups, limit)
+    // Every normalized op is its own unit: pack straight from the flat list instead
+    // of wrapping each op in a one-element `CutoverGroup` Vec.
+    let units = normalized.len();
+    pack_groups_raw(normalized, core::iter::repeat_n(1, units), limit)
 }
 
 /// Packs atomic [`CutoverGroup`] units into complete `NFNL_MSG_BATCH_BEGIN..END`
@@ -375,7 +374,9 @@ pub fn pack_op_groups_into_batches(
     let limit = max_datagram_bytes;
     let elem_byte_cap = limit.saturating_sub(512).clamp(64, MAX_SET_ELEM_LIST_BYTES);
 
-    let mut normalized_groups = Vec::with_capacity(groups.len());
+    // Flatten into one op list plus per-unit op counts for the shared slice packer.
+    let mut flat = Vec::with_capacity(groups.iter().map(|g| g.ops.len()).sum());
+    let mut unit_lens = Vec::with_capacity(groups.len());
     for group in groups {
         if group.ops.is_empty() {
             continue;
@@ -384,18 +385,20 @@ pub fn pack_op_groups_into_batches(
             // Single-op group (e.g. bulk hairpin set update): safe to split across batches
             // if the element list alone exceeds one datagram.
             for op in normalize_ops(group.ops, elem_byte_cap) {
-                normalized_groups.push(CutoverGroup { ops: vec![op] });
+                flat.push(op);
+                unit_lens.push(1);
             }
         } else {
             // Multi-op atomic group (e.g. DeleteSetElems(old) + AddSetElems(new)):
-            // keep all ops strictly together in ONE indivisible CutoverGroup!
+            // keep all ops strictly together in ONE indivisible unit!
             let ops = normalize_ops(group.ops, elem_byte_cap);
             if !ops.is_empty() {
-                normalized_groups.push(CutoverGroup { ops });
+                unit_lens.push(ops.len());
+                flat.extend(ops);
             }
         }
     }
-    pack_groups_raw(normalized_groups, limit)
+    pack_groups_raw(flat, unit_lens, limit)
 }
 
 fn normalize_ops(ops: Vec<NftOp>, elem_byte_cap: usize) -> Vec<NftOp> {
@@ -482,27 +485,41 @@ fn normalize_ops(ops: Vec<NftOp>, elem_byte_cap: usize) -> Vec<NftOp> {
     normalized
 }
 
+/// Shared slice packer: packs `ops`, partitioned into consecutive indivisible units
+/// of `unit_lens` ops each (the lengths sum to `ops.len()`), into complete
+/// `NFNL_MSG_BATCH_BEGIN..END` batches within `limit` bytes, never splitting a unit.
+///
+/// Pass 1 sizes each unit straight from its `ops` sub-slice with one warm probe batch
+/// and records only per-batch op counts; pass 2 moves the ops, in order, into
+/// exactly-sized batches (no per-unit `Vec`, no regrowth of the current batch).
 fn pack_groups_raw(
-    groups: Vec<CutoverGroup>,
+    ops: Vec<NftOp>,
+    unit_lens: impl IntoIterator<Item = usize>,
     limit: usize,
 ) -> Result<Vec<NftTransaction>, NftError> {
-    if groups.is_empty() {
+    if ops.is_empty() {
         return Ok(Vec::new());
     }
-    let mut batches = Vec::new();
-    let mut cur_ops: Vec<NftOp> = Vec::new();
-    // One warm probe batch (wire + label buffers) reused for every group instead of
-    // allocating and growing a fresh `NftBatch` per group.
+    let mut batch_lens: Vec<usize> = Vec::new();
+    let mut cur_count = 0usize;
+    // One warm probe batch (wire + label buffers) reused for every unit instead of
+    // allocating and growing a fresh `NftBatch` per unit.
     let mut group_probe = NftBatch::with_expected_genid(Some(0));
     let begin_len = group_probe.byte_len();
     let mut cur_wire_len = begin_len;
+    let mut start = 0usize;
 
-    for group in groups {
-        if group.ops.is_empty() {
+    for unit_len in unit_lens {
+        let end = start.saturating_add(unit_len);
+        let Some(unit) = ops.get(start..end) else {
+            break;
+        };
+        start = end;
+        if unit.is_empty() {
             continue;
         }
         group_probe.reset_for_reuse();
-        for op in &group.ops {
+        for op in unit {
             encode_op_into_batch(&mut group_probe, op)?;
         }
         let group_bytes = group_probe.byte_len().saturating_sub(begin_len);
@@ -519,25 +536,30 @@ fn pack_groups_raw(
             ));
         }
 
-        if !cur_ops.is_empty()
+        if cur_count != 0
             && cur_wire_len
                 .saturating_add(group_bytes)
                 .saturating_add(NFNL_BATCH_END_LEN)
                 > limit
         {
-            batches.push(NftTransaction {
-                ops: core::mem::take(&mut cur_ops),
-            });
+            batch_lens.push(cur_count);
+            cur_count = 0;
             cur_wire_len = begin_len;
         }
         cur_wire_len = cur_wire_len.saturating_add(group_bytes);
-        cur_ops.extend(group.ops);
+        cur_count = cur_count.saturating_add(unit.len());
     }
 
-    if !cur_ops.is_empty() {
-        batches.push(NftTransaction { ops: cur_ops });
+    if cur_count != 0 {
+        batch_lens.push(cur_count);
     }
-    Ok(batches)
+    let mut rest = ops.into_iter();
+    Ok(batch_lens
+        .into_iter()
+        .map(|len| NftTransaction {
+            ops: rest.by_ref().take(len).collect(),
+        })
+        .collect())
 }
 
 /// Splits an [`NftTransaction`] into one or more complete, self-contained
