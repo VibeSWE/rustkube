@@ -70,6 +70,19 @@ pub const CTX_OWNERSHIP_HANDOFF: &str = OWNERSHIP_HANDOFF_ANNOTATION;
 /// [`restore_exported_pv`] turns a PV whose marker still matches its spec back
 /// into the `local.csi.rustkube.io` PV and drops the marker; a tampered
 /// marker is refused.
+///
+/// F-078 trust model: the marker is structural, NOT authenticated. It is two
+/// plain annotations, checked only for agreement with the PV's own spec
+/// (uid, node affinity, path, `Retain`), so anyone who can write PVs on the
+/// K3s side can forge one. That grants nothing new: the same principal can
+/// already create a `local`/`hostPath` PV over any path. What the marker
+/// cannot prove is that the directory holds this volume's data; that is
+/// checked on the marker's node, by `migrate import-snapshot --node-name`
+/// there, and at mount by that node's driver, which serves a `provisioned`
+/// volume only from its own record of that id at that path (F-077). Operators:
+/// before a re-cutover, audit PV write access on the K3s side and review
+/// `restored_exported_pvs` / `exported_pvs_pending_node_verification` in the
+/// import report.
 pub const EXPORTED_LOCAL_PV_ANNOTATION: &str = "rustkube.io/exported-local-pv";
 /// F-036: companion annotation carrying the PV `metadata.uid` at export. A
 /// marker copied onto another PV object (different uid) is refused.
