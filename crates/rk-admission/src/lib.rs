@@ -64,7 +64,9 @@ pub mod object;
 pub mod plugins;
 pub mod policy;
 
-pub use chain::{AdmissionChain, AdmissionConfig, AdmissionOutcome, BuiltinPlugin};
+pub use chain::{
+    AdmissionChain, AdmissionConfig, AdmissionOutcome, AdmissionPhase, BuiltinPlugin, StateNeeds,
+};
 pub use defaults::apply_object_defaults;
 pub use error::{AdmissionError, AdmissionErrorKind};
 pub use lookup::{

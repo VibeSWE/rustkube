@@ -24,6 +24,7 @@ use rk_api_core::{Pod, Toleration};
 use rk_api_meta::GroupResource;
 use rk_api_meta::semantic::semantic_eq;
 
+use crate::chain::StateNeeds;
 use crate::error::AdmissionError;
 use crate::lookup::{ClusterStateLookup, RuntimeClassInfo};
 use crate::object::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
@@ -36,6 +37,16 @@ fn should_ignore(attrs: &AdmissionAttributes) -> bool {
         || attrs.has_subresource()
         || !attrs.gvr.group.is_empty()
         || attrs.gvr.resource != "pods"
+}
+
+/// The [`StateNeeds`] of `RuntimeClass` (same in both phases): the Pod's
+/// `RuntimeClass` on a main-resource Pod `Create`.
+#[must_use]
+pub fn state_needs(attrs: &AdmissionAttributes) -> StateNeeds {
+    StateNeeds {
+        runtime_class: !should_ignore(attrs),
+        ..StateNeeds::NONE
+    }
 }
 
 fn lookup_class(
