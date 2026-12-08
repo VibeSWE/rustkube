@@ -742,6 +742,51 @@ pub enum StoreError {
     /// The write may or may not have committed (`504 Timeout`). Callers must
     /// resolve the ambiguity by re-reading; it is never an acknowledgement.
     UncertainWrite,
+    /// The request is over the storage size limit (`413 RequestEntityTooLarge`, etcd
+    /// `request is too large`): an object above [`MAX_OBJECT_BYTES`], or a log entry over
+    /// the replicated log / WAL record limit. Deterministic and definitely **not**
+    /// applied; never retryable (unlike [`Self::Transient`]).
+    EntityTooLarge,
+}
+
+const _: () = assert!(core::mem::size_of::<StoreError>() <= 24);
+
+/// Largest stored object (`key + value` of one put): etcd's default `--max-request-bytes`
+/// (1.5 MiB), the effective Kubernetes object size limit. Above it a write fails with
+/// [`StoreError::EntityTooLarge`] (`413`). Every store layer below keeps explicit
+/// headroom for its own envelope (Raft entry <= 2 MiB, WAL record <= 4 MiB), so no write
+/// within this limit can hit a lower layer's cap.
+pub const MAX_OBJECT_BYTES: usize = 1_572_864;
+
+/// Bytes `op` on `key` stores (`key + value` for a put, `0` otherwise).
+#[inline]
+#[must_use]
+pub fn stored_object_bytes(key: &[u8], op: &WriteOp) -> usize {
+    match op {
+        WriteOp::Put { value, .. } => key.len().saturating_add(value.len()),
+        WriteOp::Delete | WriteOp::Check => 0,
+    }
+}
+
+/// [`StoreError::EntityTooLarge`] when one put of `req` stores more than
+/// [`MAX_OBJECT_BYTES`].
+#[inline]
+pub fn check_txn_object_size(req: &TxnRequest) -> Result<(), StoreError> {
+    if stored_object_bytes(&req.key, &req.op) > MAX_OBJECT_BYTES {
+        return Err(StoreError::EntityTooLarge);
+    }
+    Ok(())
+}
+
+/// [`StoreError::EntityTooLarge`] when any put of `req` stores more than
+/// [`MAX_OBJECT_BYTES`] (the limit is per object, as for one etcd request per object).
+#[inline]
+pub fn check_batch_object_size(req: &BatchTxnRequest) -> Result<(), StoreError> {
+    let over = |o: &BatchOp| stored_object_bytes(&o.key, &o.op) > MAX_OBJECT_BYTES;
+    if req.ops.iter().any(over) {
+        return Err(StoreError::EntityTooLarge);
+    }
+    Ok(())
 }
 
 impl StoreError {
@@ -753,6 +798,7 @@ impl StoreError {
             StoreError::NotFound => 404,
             StoreError::Transient(_) => 503,
             StoreError::UncertainWrite => 504,
+            StoreError::EntityTooLarge => 413,
         }
     }
 
@@ -764,6 +810,7 @@ impl StoreError {
             StoreError::NotFound => "NotFound",
             StoreError::Transient(_) => "ServiceUnavailable",
             StoreError::UncertainWrite => "Timeout",
+            StoreError::EntityTooLarge => "RequestEntityTooLarge",
         }
     }
 
@@ -789,6 +836,7 @@ impl fmt::Display for StoreError {
             StoreError::NotFound => f.write_str("not found"),
             StoreError::Transient(why) => write!(f, "transient: {why}"),
             StoreError::UncertainWrite => f.write_str("write outcome uncertain"),
+            StoreError::EntityTooLarge => f.write_str("request is too large"),
         }
     }
 }
@@ -1111,6 +1159,35 @@ mod tests {
         assert_eq!((gone.http_status(), gone.reason()), (410, "Expired"));
         assert!(StoreError::Transient("x").is_retryable());
         assert!(!StoreError::UncertainWrite.is_retryable());
+        let big = StoreError::EntityTooLarge;
+        assert_eq!(big.http_status(), 413);
+        assert_eq!(big.reason(), "RequestEntityTooLarge");
+        assert!(!big.is_retryable());
+    }
+
+    #[test]
+    fn object_size_limit_is_the_etcd_request_limit_per_put() {
+        assert_eq!(MAX_OBJECT_BYTES, 1536 * 1024);
+        let key = &b"/registry/secrets/default/helm"[..];
+        let fits = vec![0u8; MAX_OBJECT_BYTES - key.len()];
+        let over = vec![0u8; MAX_OBJECT_BYTES - key.len() + 1];
+        let ok = TxnRequest::create(key, fits.clone());
+        assert_eq!(check_txn_object_size(&ok), Ok(()));
+        let too_big = TxnRequest::create(key, over.clone());
+        let e = check_txn_object_size(&too_big);
+        assert_eq!(e, Err(StoreError::EntityTooLarge));
+        let del = TxnRequest::delete(key, None);
+        assert_eq!(check_txn_object_size(&del), Ok(()));
+        // Per object: two objects just under the limit in one batch are each fine.
+        let two = BatchTxnRequest::new(vec![
+            BatchOp::put(key, fits.clone()),
+            BatchOp::put(&b"/registry/secrets/default/b"[..], fits),
+            BatchOp::delete(key),
+        ]);
+        assert_eq!(check_batch_object_size(&two), Ok(()));
+        let one_over = BatchTxnRequest::new(vec![BatchOp::delete(key), BatchOp::put(key, over)]);
+        let e = check_batch_object_size(&one_over);
+        assert_eq!(e, Err(StoreError::EntityTooLarge));
     }
 
     #[test]

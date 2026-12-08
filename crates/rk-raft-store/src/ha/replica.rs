@@ -183,6 +183,18 @@ const REMOTE_ID_BIT: ReqId = 1 << 63;
 /// Largest forwarded payload (leaves headroom for the frame header in one message).
 const MAX_FORWARD_BYTES: usize = MAX_MESSAGE_BYTES - 4096;
 
+/// Ceiling of the automatic entry limit ([`HaConfig::max_entry_bytes`] `0`): one
+/// [`rk_store_api::MAX_OBJECT_BYTES`] (1.5 MiB) object plus 512 KiB of Raft / MVCC / batch
+/// envelope, so no write the API accepts can reach the entry limit. Headroom below it:
+/// one `rk-wal` record (4 MiB frame cap) and one forwarded proposal or reply carrying the
+/// object twice (`prev` + `current`) within one transport message (8 MiB).
+pub const DEFAULT_MAX_ENTRY_BYTES: usize = 2 << 20;
+const _: () = assert!(DEFAULT_MAX_ENTRY_BYTES >= rk_store_api::MAX_OBJECT_BYTES + (256 << 10));
+const _: () = assert!(DEFAULT_MAX_ENTRY_BYTES + 4096 <= rk_wal::MAX_FRAME_BYTES);
+const _: () = assert!(2 * DEFAULT_MAX_ENTRY_BYTES <= MAX_FORWARD_BYTES);
+/// `413` of a write whose entry is over [`HaConfig::max_entry_bytes`] (never applied).
+const TOO_LARGE: StoreError = StoreError::EntityTooLarge;
+
 /// Forward `ctx`s remembered per origin incarnation (reordering tolerance; anything
 /// below the window is dropped as a possible duplicate).
 const SEEN_WINDOW: usize = 1024;
@@ -234,7 +246,10 @@ pub struct HaConfig {
     pub initial_voters: Vec<NodeId>,
     /// `rk-mvcc-cacher` configuration.
     pub mvcc: MvccConfig,
-    /// Largest encoded log entry accepted (must fit one `rk-wal` record).
+    /// Largest encoded log entry accepted (must fit one `rk-wal` record and a quarter of
+    /// the WAL ring). `0` (the default) is automatic: the largest the WAL geometry allows,
+    /// capped at [`DEFAULT_MAX_ENTRY_BYTES`] (2 MiB: a 1.5 MiB object + envelope), resolved
+    /// at [`Replica::open`]. A larger write answers `413` ([`StoreError::EntityTooLarge`]).
     pub max_entry_bytes: usize,
     /// Snapshot after this many applied entries (`0`: only on demand).
     pub checkpoint_every_entries: u64,
@@ -275,7 +290,7 @@ impl HaConfig {
             node: NodeConfig::new(cluster_id, id),
             initial_voters: voters.to_vec(),
             mvcc: MvccConfig::default(),
-            max_entry_bytes: 512 << 10,
+            max_entry_bytes: 0,
             checkpoint_every_entries: 16_384,
             log_retain_entries: 4096,
             retain_snapshots: 2,
@@ -294,12 +309,27 @@ impl HaConfig {
             || self.node.election_ticks <= self.node.heartbeat_ticks
             || self.node.heartbeat_ticks == 0
             || self.retain_snapshots == 0
-            || self.max_entry_bytes < 64
+            || (self.max_entry_bytes != 0 && self.max_entry_bytes < 64)
             || self.proposal_timeout_ticks == 0
         {
             return Err(err(ErrorKind::InvalidConfig, "invalid HaConfig"));
         }
         Ok(self)
+    }
+
+    /// The entry limit this config takes on a WAL whose record limit and ring payload are
+    /// `(max_record, ring)`: the explicit [`Self::max_entry_bytes`], or for `0` (automatic)
+    /// the largest entry the WAL accepts (one record; a quarter of the ring minus one block,
+    /// see `validate_wal_limits`) capped at [`DEFAULT_MAX_ENTRY_BYTES`].
+    #[must_use]
+    pub fn effective_max_entry_bytes(&self, (max_record, ring): (u64, u64)) -> usize {
+        if self.max_entry_bytes != 0 {
+            return self.max_entry_bytes;
+        }
+        let fit = max_record.min((ring / 4).saturating_sub(4096));
+        usize::try_from(fit)
+            .unwrap_or(usize::MAX)
+            .min(DEFAULT_MAX_ENTRY_BYTES)
     }
 }
 
@@ -785,7 +815,7 @@ impl Replica {
     /// re-apply the committed prefix. Binds `ckpts` to the new replica instance.
     /// Returns the replica and its WAL writer.
     pub fn open<S: BlockStore>(
-        cfg: HaConfig,
+        mut cfg: HaConfig,
         mut wal_store: S,
         ckpts: &mut dyn CheckpointStore,
     ) -> Result<(Self, WalWriter<S>)> {
@@ -793,6 +823,7 @@ impl Replica {
         // rejection never removes a corrupt snapshot file (`restore_base`), runs
         // destructive WAL recovery or scrubs orphan segments.
         let limits = WalWriter::<S>::limits_for_geometry(wal_store.geometry())?;
+        cfg.max_entry_bytes = cfg.effective_max_entry_bytes(limits);
         Self::validate_wal_limits(&cfg, limits)?;
         let (cfg, mut base) = Self::restore_base(cfg, ckpts)?;
         let replay = ReplayBase {
@@ -1089,6 +1120,12 @@ impl Replica {
     }
 
     fn validate_wal_limits(cfg: &HaConfig, (max_record, ring): (u64, u64)) -> Result<()> {
+        if cfg.max_entry_bytes < 64 {
+            return Err(err(
+                ErrorKind::InvalidConfig,
+                "WAL geometry too small for any log entry (max_entry_bytes < 64)",
+            ));
+        }
         let max_entry = u64::try_from(cfg.max_entry_bytes).unwrap_or(u64::MAX);
         if max_entry > max_record {
             return Err(err(
@@ -1986,8 +2023,9 @@ impl Replica {
         }
         let mut buf = Vec::new();
         if fwd::encode_proposal(p, &mut buf).is_err() || buf.len() > MAX_FORWARD_BYTES {
-            let e = StoreError::Transient("forwarded proposal too large");
-            self.responses.push((id, Response::Proposal(Err(e))));
+            // Deterministic and never sent (definitely not applied): `413`, never `503`.
+            self.responses
+                .push((id, Response::Proposal(Err(TOO_LARGE))));
             return;
         }
         if !fwd_budget_admits(self.fwd_held(), self.fwd_held_bytes, buf.len()) {
@@ -2744,7 +2782,8 @@ impl Replica {
             return;
         }
         let mut tent = self.take_tent();
-        let max_bytes = (self.cfg.max_entry_bytes / 2).max(1024);
+        // Expiry batches stay small (<= 256 KiB of keys) whatever the entry limit.
+        let max_bytes = (self.cfg.max_entry_bytes / 2).clamp(1024, 256 << 10);
         let mut keys = Vec::with_capacity(due.len());
         let mut approx_bytes = 64usize;
         for (key, mod_rev) in due {
@@ -2820,12 +2859,11 @@ impl Replica {
         (flags, checks): (TxnReturnFlags, CheckSlots),
     ) {
         let (term, index) = self.node.next_entry_pos();
-        let too_large = StoreError::Transient("entry exceeds the WAL record limit");
         let entry = match HaEntry::store(term, index, kind) {
             Ok(e) if e.len() <= self.cfg.max_entry_bytes => e,
             _ => {
                 self.responses
-                    .push((id, Response::Proposal(Err(too_large))));
+                    .push((id, Response::Proposal(Err(TOO_LARGE))));
                 return;
             }
         };

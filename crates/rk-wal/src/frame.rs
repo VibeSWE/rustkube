@@ -22,6 +22,14 @@
 //! * **Recorded in every segment:** byte 4 of every segment header is the incompatible format
 //!   version ([`FORMAT_VERSION`]). Seal-on-open means every frame in a segment was written by
 //!   the binary that activated it, so the segment header speaks for all of its frames.
+//! * **Large-frame segments (v3):** a frame longer than [`LEGACY_MAX_FRAME_BYTES`] (1 MiB, the
+//!   cap of every pre-v3 reader) is only ever written into a segment whose header carries
+//!   [`FORMAT_VERSION_LARGE`]; the writer seals a v2 segment first when it must. A pre-v3
+//!   binary therefore refuses such a segment as [`HeaderState::Unsupported`] (nothing
+//!   modified) instead of cutting the log at the big frame as a torn tail. Every segment
+//!   without such a frame stays v2, so a rollback keeps working until a > 1 MiB record (an
+//!   object near the 1.5 MiB Kubernetes limit) is written. Frame headers keep
+//!   [`FORMAT_VERSION`] in either segment: the frame layout itself is unchanged.
 //! * **Stable envelope:** every future segment header keeps `magic "RKWS" | version u8 |
 //!   minor u8 | hdr_len u16` at bytes 0..8, `hdr_len <= 512` (one sector) and a CRC32C of
 //!   bytes `[0, hdr_len - 4)` in its last four bytes, so this build can tell a header written
@@ -42,7 +50,9 @@
 //! Invariants (each enforced by [`decode_frame`] and covered by unit / property tests):
 //! * **Alignment:** every frame starts and ends on a [`BLOCK`] boundary, so frames never share a
 //!   sector with another durable write and a torn write can only damage its own frame.
-//! * **Cap:** `frame_len <= MAX_FRAME_BYTES` (1 MiB) and `<= segment_len - BLOCK`.
+//! * **Cap:** `frame_len <= MAX_FRAME_BYTES` (4 MiB) and `<= segment_len - BLOCK`. Group
+//!   commit packs records into frames of at most [`LEGACY_MAX_FRAME_BYTES`] (1 MiB); only a
+//!   single record that does not fit one alone gets a longer frame (in a v3 segment).
 //! * **Epoch fence:** a frame is valid only under a segment header with the *same* `epoch`.
 //!   Epochs strictly increase across the whole WAL directory, so a recycled segment fences every
 //!   leftover frame of its previous life even though those frames keep a valid CRC.
@@ -64,9 +74,14 @@ pub const BLOCK_U64: u64 = BLOCK as u64;
 pub const FRAME_MAGIC: u32 = u32::from_le_bytes(*b"RKWF");
 /// Segment header magic (`"RKWS"` little-endian).
 pub const SEGMENT_MAGIC: u32 = u32::from_le_bytes(*b"RKWS");
-/// On-disk (incompatible, "major") format version, recorded in byte 4 of every segment
-/// header and frame (v1 was the `rk-wal-spike` untyped-record format).
+/// On-disk (incompatible, "major") format version, recorded in byte 4 of every frame and of
+/// every segment header whose frames are all `<= LEGACY_MAX_FRAME_BYTES` (v1 was the
+/// `rk-wal-spike` untyped-record format).
 pub const FORMAT_VERSION: u8 = 2;
+/// Segment-header format version of a segment that may hold frames longer than
+/// [`LEGACY_MAX_FRAME_BYTES`] (module docs: large-frame segments). The newest major this build
+/// reads; frames inside keep [`FORMAT_VERSION`].
+pub const FORMAT_VERSION_LARGE: u8 = 3;
 /// Compatible ("minor") format revision written into byte 5 of every segment header. Readers
 /// of the same [`FORMAT_VERSION`] accept any value (module docs: version contract).
 pub const FORMAT_MINOR: u8 = 0;
@@ -78,14 +93,27 @@ pub const SEGMENT_HEADER_LEN: usize = 52;
 pub const RECORD_PREFIX_LEN: usize = 4;
 /// Largest length the 24-bit record length field can carry.
 pub const RECORD_LEN_FIELD_MAX: usize = (1 << 24) - 1;
-/// Hard cap on one on-disk frame (header + payload + padding).
-pub const MAX_FRAME_BYTES: usize = 1 << 20;
+/// Hard cap on one on-disk frame (header + payload + padding): 4 MiB, so one record of a
+/// `rk-raft-store` entry holding a 1.5 MiB (`1_572_864` B, the etcd / Kubernetes request
+/// limit) object plus its Raft / MVCC envelope (capped at 2 MiB upstream of the WAL) fits a
+/// single frame with > 2x headroom. Bounded by the 24-bit record length field (16 MiB).
+pub const MAX_FRAME_BYTES: usize = 4 << 20;
+/// Frame cap of every pre-v3 reader, and the packing cap of group commit (records are
+/// batched into frames up to this size). A longer frame only carries one oversized record and
+/// is only written into a [`FORMAT_VERSION_LARGE`] segment.
+pub const LEGACY_MAX_FRAME_BYTES: usize = 1 << 20;
 /// Largest accepted segment (keeps `frame_len` / buffers within `u32` / 32-bit `usize`).
 pub const MAX_SEGMENT_LEN: u64 = 1 << 30;
 /// Smallest accepted segment: the header block plus one frame block.
 pub const MIN_SEGMENT_LEN: u64 = 2 * BLOCK_U64;
 
 const _: () = assert!(MAX_FRAME_BYTES % BLOCK == 0 && MAX_FRAME_BYTES > FRAME_HEADER_LEN);
+const _: () = assert!(LEGACY_MAX_FRAME_BYTES % BLOCK == 0);
+const _: () = assert!(LEGACY_MAX_FRAME_BYTES > FRAME_HEADER_LEN);
+const _: () = assert!(LEGACY_MAX_FRAME_BYTES <= MAX_FRAME_BYTES);
+// A 1.5 MiB object + 512 KiB envelope (a 2 MiB Raft entry) fits one maximal frame.
+const _: () = assert!(MAX_FRAME_BYTES - FRAME_HEADER_LEN - RECORD_PREFIX_LEN >= 2 << 20);
+const _: () = assert!(FORMAT_VERSION_LARGE > FORMAT_VERSION);
 const _: () =
     assert!(MAX_FRAME_BYTES - FRAME_HEADER_LEN - RECORD_PREFIX_LEN <= RECORD_LEN_FIELD_MAX);
 const _: () = assert!(MAX_SEGMENT_LEN <= u32::MAX as u64);
@@ -291,17 +319,39 @@ pub const fn max_frame_len(segment_len: u64) -> u64 {
     }
 }
 
+/// Largest frame group commit packs several records into for `segment_len`:
+/// `min(LEGACY_MAX_FRAME_BYTES, segment_len - BLOCK)`.
+#[must_use]
+pub const fn max_packed_frame_len(segment_len: u64) -> u64 {
+    let room = segment_len.saturating_sub(BLOCK_U64);
+    if room < LEGACY_MAX_FRAME_BYTES as u64 {
+        room
+    } else {
+        LEGACY_MAX_FRAME_BYTES as u64
+    }
+}
+
 /// Largest record payload accepted for `segment_len` (alone in a maximal frame).
 #[must_use]
 pub const fn max_single_record_len(segment_len: u64) -> u64 {
     max_frame_len(segment_len).saturating_sub((FRAME_HEADER_LEN + RECORD_PREFIX_LEN) as u64)
 }
 
-/// Payload budget of one frame for `segment_len` (`max_frame_len - FRAME_HEADER_LEN`).
+/// Packing budget of one frame for `segment_len` (`max_packed_frame_len - FRAME_HEADER_LEN`):
+/// group commit splits a batch at record boundaries into frames of at most this payload, and
+/// a single record above it travels alone in a frame of up to [`max_frame_len`].
 #[must_use]
-#[allow(clippy::cast_possible_truncation)] // <= MAX_FRAME_BYTES (1 MiB): lossless on 32-bit.
+#[allow(clippy::cast_possible_truncation)] // <= LEGACY_MAX_FRAME_BYTES (1 MiB): lossless.
 pub const fn frame_payload_cap(segment_len: u64) -> usize {
-    max_frame_len(segment_len).saturating_sub(FRAME_HEADER_LEN as u64) as usize
+    max_packed_frame_len(segment_len).saturating_sub(FRAME_HEADER_LEN as u64) as usize
+}
+
+/// `true` when a frame of `frame_len` bytes may only be written into a
+/// [`FORMAT_VERSION_LARGE`] segment (it is over every pre-v3 reader's cap).
+#[must_use]
+#[inline]
+pub const fn needs_large_segment(frame_len: usize) -> bool {
+    frame_len > LEGACY_MAX_FRAME_BYTES
 }
 
 /// Encodes a record prefix; `None` when `len` exceeds the 24-bit field.
@@ -666,15 +716,27 @@ impl<'a> Iterator for Records<'a> {
     }
 }
 
-/// Encodes `h` into the first [`SEGMENT_HEADER_LEN`] bytes of `block` and zeroes the rest.
+/// Encodes `h` as a [`FORMAT_VERSION`] segment header (frames `<= LEGACY_MAX_FRAME_BYTES`
+/// only) into the first [`SEGMENT_HEADER_LEN`] bytes of `block` and zeroes the rest.
 pub fn encode_segment_header(block: &mut [u8], h: &SegmentHeader) {
+    encode_segment_header_versioned(block, h, false);
+}
+
+/// Like [`encode_segment_header`]; `large` writes a [`FORMAT_VERSION_LARGE`] header (the
+/// segment may hold frames up to [`MAX_FRAME_BYTES`]; pre-v3 binaries refuse it).
+pub fn encode_segment_header_versioned(block: &mut [u8], h: &SegmentHeader, large: bool) {
+    let version = if large {
+        FORMAT_VERSION_LARGE
+    } else {
+        FORMAT_VERSION
+    };
     block.fill(0);
     let Some(hdr) = block.get_mut(..SEGMENT_HEADER_LEN) else {
         return;
     };
     let mut p = Put { buf: hdr, at: 0 };
     p.bytes(&SEGMENT_MAGIC.to_le_bytes());
-    p.bytes(&[FORMAT_VERSION, FORMAT_MINOR]);
+    p.bytes(&[version, FORMAT_MINOR]);
     p.bytes(&SEGMENT_HEADER_LEN_U16.to_le_bytes());
     p.bytes(&h.epoch.to_le_bytes());
     p.bytes(&h.slot.to_le_bytes());
@@ -688,14 +750,23 @@ pub fn encode_segment_header(block: &mut [u8], h: &SegmentHeader) {
     }
 }
 
+/// `true` for a segment-header major this build reads ([`FORMAT_VERSION`] or
+/// [`FORMAT_VERSION_LARGE`]).
+#[must_use]
+#[inline]
+pub const fn is_supported_segment_version(v: u8) -> bool {
+    v == FORMAT_VERSION || v == FORMAT_VERSION_LARGE
+}
+
 /// Decodes a segment header; `None` for a zero or corrupt header block (or another format
 /// version: see [`classify_segment_header`]). A CRC-valid header with `epoch`, `base_seq` or
-/// `base_index == 0` is corrupt (all three start at 1). Byte 5 ([`FORMAT_MINOR`]) is ignored.
+/// `base_index == 0` is corrupt (all three start at 1). Byte 5 ([`FORMAT_MINOR`]) is ignored;
+/// v2 and v3 headers decode alike (the version only gates pre-v3 readers).
 #[must_use]
 pub fn decode_segment_header(block: &[u8]) -> Option<SegmentHeader> {
     let b = block.get(..SEGMENT_HEADER_LEN)?;
     if le_u32(b, 0) != SEGMENT_MAGIC
-        || b.get(4).copied() != Some(FORMAT_VERSION)
+        || !b.get(4).copied().is_some_and(is_supported_segment_version)
         || usize::from(le_u16(b, 6)) != SEGMENT_HEADER_LEN
         || le_u32(b, 48) != crc32c(b.get(..48)?)
     {
@@ -743,7 +814,7 @@ pub fn classify_segment_header(block0: &[u8]) -> HeaderState {
 }
 
 /// The version byte of a **well-formed** segment header of another format version: the
-/// stable envelope (module docs) — segment magic, a version other than [`FORMAT_VERSION`], a
+/// stable envelope (module docs) — segment magic, a version this build does not read, a
 /// header length in `16..=512` and a CRC32C over `[0, hdr_len - 4)` stored in the header's
 /// last four bytes. A torn or garbled block 0 fails the CRC and stays
 /// [`HeaderState::Corrupt`] (crash recovery is unchanged); only a header a binary actually
@@ -751,7 +822,7 @@ pub fn classify_segment_header(block0: &[u8]) -> HeaderState {
 #[inline]
 fn foreign_version(block0: &[u8]) -> Option<u8> {
     let v = block0.get(4).copied()?;
-    if le_u32(block0, 0) != SEGMENT_MAGIC || v == FORMAT_VERSION {
+    if le_u32(block0, 0) != SEGMENT_MAGIC || is_supported_segment_version(v) {
         return None;
     }
     let hdr_len = usize::from(le_u16(block0, 6));

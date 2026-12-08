@@ -156,7 +156,7 @@ pub fn io_err(kind: WalErrorKind, detail: &'static str, source: io::Error) -> Wa
 #[must_use]
 pub fn unsupported_format(found: Option<u8>) -> WalError {
     let detail = match found {
-        Some(v) if v > crate::frame::FORMAT_VERSION => {
+        Some(v) if v > crate::frame::FORMAT_VERSION_LARGE => {
             "WAL segment was written by a newer RustKube on-disk format; refusing to start \
              (nothing modified): run the newer binary again, or restore a snapshot taken with \
              this version"
@@ -205,13 +205,16 @@ impl WalError {
 
     /// Maps the error onto the `rk-store-api` contract used by `rk-raft-store-*`:
     /// failures that provably wrote nothing are `Transient` (`503`, safe to retry);
-    /// a device failure after submission is `UncertainWrite` (`504`, never an ack).
+    /// a device failure after submission is `UncertainWrite` (`504`, never an ack); a
+    /// record over the frame cap is `EntityTooLarge` (`413`: nothing written, and a retry
+    /// can never succeed).
     #[must_use]
     pub fn to_store_error(&self) -> StoreError {
         match self.kind() {
             WalErrorKind::Io | WalErrorKind::PartialWrite | WalErrorKind::Poisoned => {
                 StoreError::UncertainWrite
             }
+            WalErrorKind::RecordTooLarge => StoreError::EntityTooLarge,
             _ => StoreError::Transient(self.kind().as_str()),
         }
     }
@@ -245,8 +248,9 @@ impl fmt::Display for WalError {
         if let Some(v) = self.0.found_version {
             write!(
                 f,
-                " [on-disk WAL format v{v}, this build reads v{}]",
-                crate::frame::FORMAT_VERSION
+                " [on-disk WAL format v{v}, this build reads v{}..=v{}]",
+                crate::frame::FORMAT_VERSION,
+                crate::frame::FORMAT_VERSION_LARGE
             )?;
         }
         if let Some(src) = &self.0.source {

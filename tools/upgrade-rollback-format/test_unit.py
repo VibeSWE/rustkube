@@ -146,9 +146,16 @@ class GoldenFixtureTest(unittest.TestCase):
         self.assertEqual(fi.newest_segment_path(self.store).name, newest.name)
 
     def test_future_major_segment_is_rejected(self) -> None:
-        fi.rewrite_segment_header(fi.newest_segment_path(self.store), version=3)
-        with self.assertRaisesRegex(fi.FormatError, "segment format version 3"):
+        future = fi.WAL_FORMAT_VERSION_LARGE + 1
+        fi.rewrite_segment_header(fi.newest_segment_path(self.store), version=future)
+        with self.assertRaisesRegex(fi.FormatError, f"segment format version {future}"):
             fi.inspect_store(self.store)
+
+    def test_large_frame_segment_header_is_accepted(self) -> None:
+        newest = fi.newest_segment_path(self.store)
+        fi.rewrite_segment_header(newest, version=fi.WAL_FORMAT_VERSION_LARGE)
+        rep = fi.inspect_store(self.store)
+        self.assertIn(fi.WAL_FORMAT_VERSION_LARGE, {s.version for s in rep.segments})
 
     def test_compatible_minor_is_accepted(self) -> None:
         for p in sorted((self.store / "wal").glob("seg-*.wal")):

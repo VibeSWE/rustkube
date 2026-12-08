@@ -1163,7 +1163,8 @@ impl<S: BlockStore> RaftCore<S> {
             kind,
         };
         self.scratch.clear();
-        let too_large = StoreError::Transient("entry exceeds the WAL record limit");
+        // Over the WAL record limit: deterministic, never applied, never retryable (`413`).
+        let too_large = StoreError::EntityTooLarge;
         if entry.encode_into(&mut self.scratch).is_err() {
             return Err(too_large);
         }
@@ -1242,7 +1243,20 @@ impl<S: BlockStore> RaftCore<S> {
         }
         self.applied_index = last_index;
         self.since_checkpoint = self.since_checkpoint.saturating_add(count);
+        self.clear_round_buffers();
+    }
+
+    /// Clears the round's WAL batch, dropping the batch / entry scratch an oversized
+    /// (`> 1 MiB`, large-frame) entry grew, so an idle store never keeps a copy of a
+    /// 1.5 MiB object (template 4). Rounds of `<= 1 MiB` keep their capacity as before.
+    fn clear_round_buffers(&mut self) {
         self.batch.clear();
+        if self.batch.capacity() > rk_wal::LEGACY_MAX_FRAME_BYTES {
+            self.batch = BatchBuf::new();
+        }
+        if self.scratch.capacity() > rk_wal::LEGACY_MAX_FRAME_BYTES {
+            self.scratch = Vec::new();
+        }
     }
 
     /// Answers every staged slot without applying: `fail` for entries (or `Done` for an
@@ -1266,7 +1280,7 @@ impl<S: BlockStore> RaftCore<S> {
                 s.outcome = Some(outcome);
             }
         }
-        self.batch.clear();
+        self.clear_round_buffers();
     }
 
     /// Runs rounds until every slot is answered, checkpointing into `ckpts` whenever the
