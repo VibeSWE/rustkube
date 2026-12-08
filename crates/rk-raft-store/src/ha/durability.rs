@@ -847,7 +847,14 @@ mod tests {
     /// generation, and after every restart the recovered mark covers every ack.
     #[test]
     fn mark_slot_selection_never_overwrites_the_newest_valid_generation() {
-        let mut mem = MemStore::new(geo()).unwrap();
+        // 64 rounds, each a reopen that writes into a fresh segment, and nothing is
+        // compacted: room for two segments per round (`geo()`'s 4 slots fill with
+        // `RingFull` by the fifth round).
+        let mut mem = MemStore::new(Geometry {
+            slots: 136,
+            ..geo()
+        })
+        .unwrap();
         let mut ck = CrashCkpts::new(Crash::never(), true);
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = 1u64;
