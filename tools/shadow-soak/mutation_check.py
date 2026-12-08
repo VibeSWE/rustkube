@@ -433,11 +433,19 @@ MUTATIONS: list[tuple[str, ...]] = [
     ("r5-5-inf-ne-count-snapshot-accepted", '    if h["buckets"][-1][1] != count:', "    if False:"),
     ("r5-5-health-invalid-window-ignored", '        if cproblem:\n            violate("commit_window_invalid"',
      '        if False:\n            violate("commit_window_invalid"'),
-    # -- R5 P1-6: COMBINED 3-node PSS <= 96 MiB, in health and report, not overridable
+    # -- R5 P1-6: COMBINED 3-node PSS <= 384 MiB (ADR-024; user decision 2026-12-08:
+    #    384 MiB combined; K3s uses about 2.2 GB), in health and report, not overridable
     ("r5-6-per-node-pss-gate", "        total_pss = sum(measured)", "        total_pss = max(measured)"),
     ("r5-6-report-combined-pss-ignored", "    elif sum(pss.values()) > pss_limit:", "    elif False:"),
     ("r5-6-pss-ceiling-overridable", ',\n                                  "max_control_plane_pss_bytes": CONTROL_PLANE_PSS_CEILING_BYTES}',
      ',\n                                  "max_control_plane_pss_bytes": 1 << 62}'),
+    ("pss384-ceiling-reverted-96", "CONTROL_PLANE_PSS_CEILING_BYTES = 384 * MIB\n",
+     "CONTROL_PLANE_PSS_CEILING_BYTES = 96 * MIB\n"),
+    ("pss384-ceiling-raised", "CONTROL_PLANE_PSS_CEILING_BYTES = 384 * MIB\n",
+     "CONTROL_PLANE_PSS_CEILING_BYTES = 385 * MIB\n"),
+    ("pss384-health-at-ceiling-fails", '        if total_pss > slo["max_control_plane_pss_bytes"]:',
+     '        if total_pss >= slo["max_control_plane_pss_bytes"]:'),
+    ("pss384-report-at-ceiling-fails", "    elif sum(pss.values()) > pss_limit:", "    elif sum(pss.values()) >= pss_limit:"),
     # -- R5 P1-7: canonical, distinct voter endpoints
     ("r5-7-endpoint-dedupe-off", "    if len(set(names)) != len(names) or len(set(endpoints)) != len(endpoints):",
      "    if len(set(names)) != len(names):"),
