@@ -1348,3 +1348,61 @@ fn shared_endpoint_buckets_yield_sorted_deduplicated_lists_per_traffic_class() {
     assert_eq!(rule.external_endpoints, vec![be(1), be(3), be(5), be(9)]);
     assert_eq!(rule.cluster_endpoints, vec![be(1), be(3), be(5), be(9)]);
 }
+
+/// Service-id triple `(deleted, updated, added)`.
+type ServiceIdLists = (
+    Vec<rk_proxy_model::ServicePortId>,
+    Vec<rk_proxy_model::ServicePortId>,
+    Vec<rk_proxy_model::ServicePortId>,
+);
+
+/// Lookup-based reference for the service part of [`diff`] (the algorithm the
+/// merge-join replaced): deleted and updated ids in `old` key order, added ids
+/// in `new` key order.
+fn reference_service_diff(old: &ProxyState, new: &ProxyState) -> ServiceIdLists {
+    let mut deleted = Vec::new();
+    let mut updated = Vec::new();
+    for (id, old_rule) in &old.services {
+        match new.services.get(id) {
+            None => deleted.push(id.clone()),
+            Some(new_rule) if new_rule != old_rule => updated.push(id.clone()),
+            Some(_) => {}
+        }
+    }
+    let added = new
+        .services
+        .keys()
+        .filter(|id| !old.services.contains_key(*id))
+        .cloned()
+        .collect();
+    (deleted, updated, added)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn merge_join_service_diff_matches_lookup_reference(
+        old_svcs in proptest::collection::vec(gen_service_strategy(), 0..8),
+        old_eps in proptest::collection::vec(gen_endpoint_strategy(), 0..12),
+        new_svcs in proptest::collection::vec(gen_service_strategy(), 0..8),
+        new_eps in proptest::collection::vec(gen_endpoint_strategy(), 0..12),
+    ) {
+        let cfg = ProxyConfig::for_node("node-a");
+        let (svcs_a, slices_a) = materialize_snapshot(&old_svcs, &old_eps);
+        let (svcs_b, slices_b) = materialize_snapshot(&new_svcs, &new_eps);
+        let old = ProxyState::from_snapshots(&cfg, &svcs_a, &slices_a);
+        let new = ProxyState::from_snapshots(&cfg, &svcs_b, &slices_b);
+        let d = diff(&old, &new);
+        let (deleted, updated, added) = reference_service_diff(&old, &new);
+        prop_assert_eq!(&d.deleted_services, &deleted);
+        let updated_ids: Vec<_> = d.updated_services.iter().map(|u| u.id.clone()).collect();
+        prop_assert_eq!(updated_ids, updated);
+        let added_ids: Vec<_> = d.added_services.iter().map(|r| r.id.clone()).collect();
+        prop_assert_eq!(added_ids, added);
+        for upd in &d.updated_services {
+            prop_assert_eq!(old.services.get(&upd.id), Some(&upd.old));
+            prop_assert_eq!(new.services.get(&upd.id), Some(&upd.new));
+        }
+    }
+}
