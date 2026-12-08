@@ -702,14 +702,17 @@ async fn initial_sync(
 
         let state = Box::new(compile_from_listers(&config.proxy, svc_lister, eps_lister));
         let start = Instant::now();
-        let (returned_applier, sync_out) =
-            match run_blocking_sync_full(applier, (*state).clone()).await {
-                Ok(out) => out,
-                Err(err) => {
-                    stats.record_error();
-                    return Err((None, err));
-                }
-            };
+        let BlockingOutcome {
+            applier: returned_applier,
+            state,
+            res: sync_out,
+        } = match run_blocking_sync_full(applier, state).await {
+            Ok(out) => out,
+            Err(err) => {
+                stats.record_error();
+                return Err((None, err));
+            }
+        };
         applier = returned_applier;
         let (report, cleanup_failed) = match sync_out {
             Ok(report) => (report, false),
@@ -1108,9 +1111,14 @@ async fn reconcile_once(ctx: &mut SyncLoopContext) -> Result<(), ProxyError> {
             "applier missing during reconcile",
         ));
     };
-    let target_clone = target.clone();
-    match run_blocking_apply_diff(applier, delta, target_clone).await {
-        Ok((returned_applier, Ok(report))) => {
+    // `target` moves into the blocking task and comes back with the applier:
+    // no full `ProxyState` clone per reconcile.
+    match run_blocking_apply_diff(applier, delta, target).await {
+        Ok(BlockingOutcome {
+            applier: returned_applier,
+            state: target,
+            res: Ok(report),
+        }) => {
             ctx.applier = Some(returned_applier);
             ctx.stats
                 .record_apply(report, start.elapsed(), target.service_count());
@@ -1123,7 +1131,11 @@ async fn reconcile_once(ctx: &mut SyncLoopContext) -> Result<(), ProxyError> {
             }
             Ok(())
         }
-        Ok((returned_applier, Err(err))) => {
+        Ok(BlockingOutcome {
+            applier: returned_applier,
+            state: target,
+            res: Err(err),
+        }) => {
             ctx.applier = Some(returned_applier);
             if let Some(report) = err.committed_report() {
                 // P1.3/P1.5/P1.8: nftables commit SUCCEEDED and ONLY post-commit cleanup
@@ -1148,13 +1160,25 @@ async fn reconcile_once(ctx: &mut SyncLoopContext) -> Result<(), ProxyError> {
     }
 }
 
+/// A blocking dataplane call's applier and target state, both moved into the
+/// blocking task and handed back (never cloned), plus the nftables outcome.
+struct BlockingOutcome<S> {
+    applier: Box<dyn DynApplier>,
+    state: S,
+    res: Result<ApplyReport, NftError>,
+}
+
 async fn run_blocking_sync_full(
     mut applier: Box<dyn DynApplier>,
-    state: ProxyState,
-) -> Result<(Box<dyn DynApplier>, Result<ApplyReport, NftError>), ProxyError> {
+    state: Box<ProxyState>,
+) -> Result<BlockingOutcome<Box<ProxyState>>, ProxyError> {
     tokio::task::spawn_blocking(move || {
         let res = applier.sync_full(&state);
-        (applier, res)
+        BlockingOutcome {
+            applier,
+            state,
+            res,
+        }
     })
     .await
     .map_err(|err| {
@@ -1169,10 +1193,14 @@ async fn run_blocking_apply_diff(
     mut applier: Box<dyn DynApplier>,
     delta: ProxyDiff,
     target: ProxyState,
-) -> Result<(Box<dyn DynApplier>, Result<ApplyReport, NftError>), ProxyError> {
+) -> Result<BlockingOutcome<ProxyState>, ProxyError> {
     tokio::task::spawn_blocking(move || {
         let res = applier.apply_diff(&delta, &target);
-        (applier, res)
+        BlockingOutcome {
+            applier,
+            state: target,
+            res,
+        }
     })
     .await
     .map_err(|err| {
