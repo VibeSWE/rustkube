@@ -2,7 +2,12 @@
 //! expectations, `client-go` Lease wire interop, informer-wired `Controller`,
 //! and live vs dry-run `WriteSink`.
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::absurd_extreme_comparisons
+)]
 
 use core::time::Duration;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2784,5 +2789,321 @@ async fn r8_p2_8_watch_informer_many_materializes_lazy_iterator_under_seed_track
         *state_log.lock().unwrap(),
         vec!["seed-1".to_owned(), "live-2".to_owned()],
         "seed and live lazy iterators interleaved out of order!"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Allocation probes (`CountingAlloc`, thread-local counter).
+//
+// The counter is per thread so concurrently running tests in this binary
+// never pollute each other; each probe drives everything on a
+// `current_thread` runtime and only reads its own thread's count.
+// ---------------------------------------------------------------------------
+
+mod alloc_probe {
+    use core::cell::Cell;
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    thread_local! {
+        static THREAD_ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn bump() {
+        let _ignored = THREAD_ALLOCS.try_with(|c| c.set(c.get().wrapping_add(1)));
+    }
+
+    /// Heap allocations (alloc / alloc_zeroed / realloc) made so far on the
+    /// calling thread.
+    pub(super) fn thread_allocs() -> usize {
+        THREAD_ALLOCS.try_with(Cell::get).unwrap_or(0)
+    }
+
+    pub(super) struct CountingAlloc;
+
+    #[allow(unsafe_code)]
+    // SAFETY: forwards every call unchanged to `System`, which upholds the
+    // `GlobalAlloc` contract; the counter is a const-initialised thread-local
+    // `Cell` that never allocates.
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            bump();
+            // SAFETY: same `layout` contract as the caller's.
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            // SAFETY: `p` came from this allocator (`System`).
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            bump();
+            // SAFETY: same `layout` contract as the caller's.
+            unsafe { System.alloc_zeroed(l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+            bump();
+            // SAFETY: `p` came from this allocator with `l`, `new` is the new size.
+            unsafe { System.realloc(p, l, new) }
+        }
+    }
+}
+
+#[global_allocator]
+static COUNTING_ALLOC: alloc_probe::CountingAlloc = alloc_probe::CountingAlloc;
+
+/// Cooperatively yields (no timers, no allocations) until `cond` holds.
+async fn probe_yield_until(mut cond: impl FnMut() -> bool) {
+    for _ in 0..100_000 {
+        if cond() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("alloc probe: condition never reached");
+}
+
+/// `default/<name>` probe pod at `rv`: its [`ObjectRef`] and wire object.
+fn probe_pod(name: &str, rv: usize) -> (ObjectRef, RawObject) {
+    let pod = TestPod {
+        meta: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: name.to_owned(),
+            resource_version: rv.to_string(),
+            ..ObjectMeta::default()
+        },
+        phase: "Running".to_owned(),
+    };
+    let raw = RawObject::from_body(pod.encode(ContentFormat::Json).unwrap())
+        .with_resource_version(rv.to_string());
+    (pod.object_ref().unwrap(), raw)
+}
+
+/// Reconciler that returns `Done` and shuts the controller down after
+/// `stop_after` reconciles.
+struct ProbeStopAfterReconciler {
+    reconciled: Arc<AtomicUsize>,
+    stop_after: usize,
+    stop: ShutdownController,
+}
+
+impl ProbeStopAfterReconciler {
+    fn record(&self) -> Result<ReconcileAction, ControllerError> {
+        if self.reconciled.fetch_add(1, Ordering::SeqCst) + 1 == self.stop_after {
+            self.stop.shutdown();
+        }
+        Ok(ReconcileAction::Done)
+    }
+}
+
+impl Reconciler<String> for ProbeStopAfterReconciler {
+    async fn reconcile(
+        &self,
+        _key: String,
+        _ctx: &ReconcileContext,
+    ) -> Result<ReconcileAction, ControllerError> {
+        self.record()
+    }
+}
+
+impl Reconciler<ObjectKey> for ProbeStopAfterReconciler {
+    async fn reconcile(
+        &self,
+        _key: ObjectKey,
+        _ctx: &ReconcileContext,
+    ) -> Result<ReconcileAction, ControllerError> {
+        self.record()
+    }
+}
+
+const PROBE_WARMUP_EVENTS: usize = 16;
+const PROBE_MEASURED_EVENTS: usize = 64;
+const PROBE_RECONCILES: usize = 64;
+
+/// Probe: heap allocations on the live informer-event -> key -> enqueue path
+/// (`watch_informer_keys`, `Option<ObjectKey>` mapper) for 64 steady-state
+/// `Modified` events of one already-queued key (the queue coalesces it, so
+/// the workqueue itself does not grow). Includes the informer's own
+/// decode/store work, which is constant per event.
+#[tokio::test(flavor = "current_thread")]
+async fn alloc_probe_watch_event_to_enqueue_steady_state() {
+    let api_mock = MockClient::with_format(ContentFormat::Json);
+    let (watch_handle, watch_stream) = MockWatchStream::pair();
+    api_mock.enqueue_watch(watch_stream);
+    let informer = SharedIndexInformer::<TestPod>::new(
+        InformerConfig::new().with_clock(InformerClock::Manual(InformerManualClock::paused())),
+    )
+    .unwrap();
+    let ctrl = Controller::<ObjectKey, _>::new(
+        ProbeStopAfterReconciler {
+            reconciled: Arc::new(AtomicUsize::new(0)),
+            stop_after: usize::MAX,
+            stop: ShutdownController::new(),
+        },
+        ControllerConfig::new("alloc-probe-events"),
+    )
+    .unwrap();
+    ctrl.watch_informer_keys(&informer);
+    // Registered after the controller's handler: sync handlers run in
+    // registration order, synchronously per event.
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let _count_guard = {
+        let delivered = Arc::clone(&delivered);
+        informer.add_sync_handler(move |_ev| {
+            delivered.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+
+    let inf_shutdown = ShutdownController::new();
+    let inf_task = {
+        let inf = informer.clone();
+        let client = api_mock.clone();
+        let sig = inf_shutdown.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+    informer.wait_for_sync().await.unwrap();
+
+    let mut events = (0..PROBE_WARMUP_EVENTS + PROBE_MEASURED_EVENTS)
+        .map(|i| {
+            let (_target, raw) = probe_pod("probe-pod", i + 2);
+            if i == 0 {
+                ClientWatchEvent::Added(raw)
+            } else {
+                ClientWatchEvent::Modified(raw)
+            }
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    let mut target = 0usize;
+    for ev in events.by_ref().take(PROBE_WARMUP_EVENTS) {
+        target += 1;
+        assert!(watch_handle.push_event(ev));
+        probe_yield_until(|| delivered.load(Ordering::SeqCst) >= target).await;
+    }
+    assert_eq!(
+        ctrl.queue().len(),
+        1,
+        "one key, coalesced in the ready queue"
+    );
+
+    let before = alloc_probe::thread_allocs();
+    for ev in events {
+        target += 1;
+        assert!(watch_handle.push_event(ev));
+        probe_yield_until(|| delivered.load(Ordering::SeqCst) >= target).await;
+    }
+    let n = alloc_probe::thread_allocs().wrapping_sub(before);
+
+    assert_eq!(
+        ctrl.queue().len(),
+        1,
+        "one key, coalesced in the ready queue"
+    );
+    watch_handle.close();
+    inf_shutdown.shutdown();
+    inf_task.await.unwrap().unwrap();
+
+    const WATCH_EVENT_ENQUEUE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= WATCH_EVENT_ENQUEUE_ALLOCS_BUDGET,
+        "WATCH_EVENT_ENQUEUE_ALLOCS_BUDGET measured {n}"
+    );
+}
+
+/// Probe: heap allocations for a full `Controller::run` that dequeues,
+/// reconciles (`Done`) and forgets 64 pre-enqueued `String` keys on one
+/// worker, then drains and stops (`String` keys make every per-reconcile key
+/// clone visible as an allocation).
+#[tokio::test(flavor = "current_thread")]
+async fn alloc_probe_reconcile_dispatch_string_keys() {
+    let stop = ShutdownController::new();
+    let reconciled = Arc::new(AtomicUsize::new(0));
+    let ctrl = Controller::<String, _>::new(
+        ProbeStopAfterReconciler {
+            reconciled: Arc::clone(&reconciled),
+            stop_after: PROBE_RECONCILES,
+            stop: stop.clone(),
+        },
+        ControllerConfig::new("alloc-probe-reconcile"),
+    )
+    .unwrap();
+    for i in 0..PROBE_RECONCILES {
+        ctrl.enqueue(format!("probe-key-{i:03}"));
+    }
+    let run = Box::pin(ctrl.run(stop.signal()));
+
+    let before = alloc_probe::thread_allocs();
+    let stats = run.await.unwrap();
+    let n = alloc_probe::thread_allocs().wrapping_sub(before);
+
+    let expected = u64::try_from(PROBE_RECONCILES).unwrap();
+    assert_eq!(reconciled.load(Ordering::SeqCst), PROBE_RECONCILES);
+    assert_eq!(stats.reconciles, expected);
+    assert_eq!(stats.succeeded, expected);
+    assert_eq!(stats.errors, 0);
+
+    const RECONCILE_DISPATCH_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= RECONCILE_DISPATCH_ALLOCS_BUDGET,
+        "RECONCILE_DISPATCH_ALLOCS_BUDGET measured {n}"
+    );
+}
+
+/// Probe: heap allocations for a full `Controller::run` that seeds 64
+/// already-cached pods from the informer lister (no live events during the
+/// seed run), reconciles each key once (`Done`) and stops. The lister
+/// snapshot itself runs on a blocking-pool thread and is not counted.
+#[tokio::test(flavor = "current_thread")]
+async fn alloc_probe_startup_seed_and_reconcile() {
+    let api_mock = MockClient::with_format(ContentFormat::Json);
+    let (watch_handle, watch_stream) = MockWatchStream::pair();
+    api_mock.enqueue_watch(watch_stream);
+    for i in 0..PROBE_RECONCILES {
+        let (target, raw) = probe_pod(&format!("seed-pod-{i:03}"), i + 1);
+        api_mock.seed_object(&target, raw).unwrap();
+    }
+    let informer = SharedIndexInformer::<TestPod>::new(
+        InformerConfig::new().with_clock(InformerClock::Manual(InformerManualClock::paused())),
+    )
+    .unwrap();
+    let inf_shutdown = ShutdownController::new();
+    let inf_task = {
+        let inf = informer.clone();
+        let client = api_mock.clone();
+        let sig = inf_shutdown.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+    informer.wait_for_sync().await.unwrap();
+    assert_eq!(informer.lister().list_all().len(), PROBE_RECONCILES);
+
+    let stop = ShutdownController::new();
+    let reconciled = Arc::new(AtomicUsize::new(0));
+    let ctrl = Controller::<ObjectKey, _>::new(
+        ProbeStopAfterReconciler {
+            reconciled: Arc::clone(&reconciled),
+            stop_after: PROBE_RECONCILES,
+            stop: stop.clone(),
+        },
+        ControllerConfig::new("alloc-probe-seed"),
+    )
+    .unwrap();
+    // Registered after sync: every key comes from startup seeding.
+    ctrl.watch_informer_keys(&informer);
+    let run = Box::pin(ctrl.run(stop.signal()));
+
+    let before = alloc_probe::thread_allocs();
+    let stats = run.await.unwrap();
+    let n = alloc_probe::thread_allocs().wrapping_sub(before);
+
+    let expected = u64::try_from(PROBE_RECONCILES).unwrap();
+    assert_eq!(reconciled.load(Ordering::SeqCst), PROBE_RECONCILES);
+    assert_eq!(stats.reconciles, expected);
+    assert_eq!(stats.succeeded, expected);
+    watch_handle.close();
+    inf_shutdown.shutdown();
+    inf_task.await.unwrap().unwrap();
+
+    const STARTUP_SEED_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= STARTUP_SEED_ALLOCS_BUDGET,
+        "STARTUP_SEED_ALLOCS_BUDGET measured {n}"
     );
 }

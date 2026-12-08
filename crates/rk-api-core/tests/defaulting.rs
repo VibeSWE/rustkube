@@ -6,6 +6,9 @@
 mod fixtures;
 #[path = "support/wire.rs"]
 mod wire;
+// Pod defaulting / update allocation probes and byte-identity goldens (this
+// binary's global allocator lives there).
+mod probes;
 
 use proptest::prelude::*;
 use rk_api_core::core_v1::{

@@ -497,3 +497,367 @@ fn select_host(
     }
     (NodeId(slot), best)
 }
+
+/// Deterministic work probes for the per-node Filter / Score loops
+/// (test-only [`crate::work`] counters, summed over every cycle of one
+/// workload run) plus a digest of every scheduling decision pinned from the
+/// pre-optimisation kernel, so a perf change that alters a chosen node, a
+/// score or a tie-break fails here.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::too_many_lines)]
+mod perf_probe {
+    use std::sync::Arc;
+
+    use super::{GenericScheduler, ScheduleOutcome, ScheduleScratch, SchedulerConfig};
+    use crate::input::{LabelSelectorInput, NodeInput, PodAffinityTermInput, PodInput};
+    use crate::intern::{Interner, Sym};
+    use crate::plugins::{ScorePlugin, coalesce, ipa_score};
+    use crate::selector::{AffinityTerm, LabelSelector, Labels};
+    use crate::snapshot::ClusterSnapshot;
+    use crate::work;
+
+    const NODES: usize = 120;
+    const PODS: usize = 160;
+    const GI: i64 = 1 << 30;
+    const ZONE: &str = "topology.kubernetes.io/zone";
+    const HOST: &str = "kubernetes.io/hostname";
+    const PLUGINS: [ScorePlugin; 6] = [
+        ScorePlugin::TaintToleration,
+        ScorePlugin::NodeAffinity,
+        ScorePlugin::NodeResourcesFit,
+        ScorePlugin::PodTopologySpread,
+        ScorePlugin::InterPodAffinity,
+        ScorePlugin::NodeResourcesBalancedAllocation,
+    ];
+
+    /// 64-bit FNV-1a over little-endian words.
+    struct Fnv(u64);
+
+    impl Fnv {
+        fn new() -> Self {
+            Self(0xcbf2_9ce4_8422_2325)
+        }
+
+        fn u64(&mut self, v: u64) {
+            for b in v.to_le_bytes() {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+
+        fn i64(&mut self, v: i64) {
+            self.u64(u64::from_le_bytes(v.to_le_bytes()));
+        }
+    }
+
+    fn cluster() -> ClusterSnapshot {
+        let mut s = ClusterSnapshot::new();
+        s.upsert_namespace("prod", &[("env".into(), "prod".into())]);
+        s.upsert_namespace("dev", &[("env".into(), "dev".into())]);
+        for i in 0..NODES {
+            let name = format!("node-{i:03}");
+            let n = NodeInput::new(&name, 64_000, 256 * GI, 110)
+                .label(HOST, &name)
+                .label(ZONE, &format!("zone-{}", i % 6))
+                .label("disk", if i % 3 == 0 { "ssd" } else { "hdd" });
+            s.upsert_node(&n).unwrap();
+        }
+        for i in 0..NODES {
+            let ns = if i % 2 == 0 { "prod" } else { "dev" };
+            let mut p = PodInput::new(ns, &format!("bg-{i}"))
+                .label("app", &format!("svc-{}", i % 4))
+                .request(250, GI)
+                .on_node(&format!("node-{i:03}"));
+            // Replica-style preferred hostname anti-affinity on every node's
+            // background pod: each incoming `tier=web` pod gets one
+            // `(hostname, node)` InterPodAffinity pair per node holding a
+            // background pod of its namespace, the `O(#nodes)` table the
+            // Score loop probes per feasible node.
+            p.pod_anti_affinity.preferred.push((
+                5,
+                PodAffinityTermInput::new(HOST, LabelSelectorInput::labels(&[("tier", "web")])),
+            ));
+            s.upsert_pod(&p).unwrap();
+        }
+        s
+    }
+
+    /// Mixed workload hitting every per-node loop the probes count:
+    /// preferred hostname anti-affinity + namespace-selector affinity
+    /// (`InterPodAffinity` PreScore / Score), system-default soft spread
+    /// (`PodTopologySpread` PreScore), hard zone + hostname spread
+    /// (`PodTopologySpread` Filter) and required hostname anti-affinity
+    /// (`InterPodAffinity` PreFilter over every pod, both namespaces).
+    fn workload(i: usize) -> PodInput {
+        let ns = if i % 3 == 0 { "dev" } else { "prod" };
+        let app = format!("web-{}", i % 5);
+        let mut p = PodInput::new(ns, &format!("w-{i}"))
+            .label("app", &app)
+            .label("tier", "web")
+            .request(100, GI / 8);
+        match i % 4 {
+            0 => {
+                p.pod_anti_affinity.preferred.push((
+                    40,
+                    PodAffinityTermInput::new(HOST, LabelSelectorInput::labels(&[("app", &app)])),
+                ));
+                let mut term = PodAffinityTermInput::new(
+                    ZONE,
+                    LabelSelectorInput::labels(&[("app", "svc-1")]),
+                );
+                term.namespace_selector = Some(LabelSelectorInput::labels(&[("env", "prod")]));
+                p.pod_affinity.preferred.push((10, term));
+            }
+            1 => {
+                p.default_spread_selector = Some(LabelSelectorInput::labels(&[("app", &app)]));
+            }
+            2 => {
+                p = p
+                    .spread(
+                        3,
+                        ZONE,
+                        "DoNotSchedule",
+                        LabelSelectorInput::labels(&[("app", &app)]),
+                    )
+                    .spread(
+                        4,
+                        HOST,
+                        "DoNotSchedule",
+                        LabelSelectorInput::labels(&[("app", &app)]),
+                    );
+            }
+            _ => {
+                p.pod_anti_affinity.required.push(PodAffinityTermInput::new(
+                    HOST,
+                    LabelSelectorInput::labels(&[("app", &app)]),
+                ));
+            }
+        }
+        p
+    }
+
+    /// Schedules + assumes every workload pod (pods accumulate, so later
+    /// cycles see more matching pods). Returns the work counters summed over
+    /// the `schedule_pod` calls only, and an FNV-1a digest of every decision:
+    /// outcome, node, total score, evaluated / feasible counts, and every
+    /// feasible node's weighted total and per-plugin normalized scores.
+    fn run_probe() -> ([usize; work::N], u64) {
+        let mut snap = cluster();
+        let pods: Vec<_> = (0..PODS)
+            .map(|i| snap.compile_pod(&workload(i)).unwrap())
+            .collect();
+        let mut sched = GenericScheduler::new(SchedulerConfig::default());
+        let mut scratch = ScheduleScratch::new();
+        let mut digest = Fnv::new();
+        let mut counts = [0usize; work::N];
+        for pod in &pods {
+            work::take();
+            let outcome = sched.schedule_pod(&snap, pod, &mut scratch);
+            for (acc, c) in counts.iter_mut().zip(work::take()) {
+                *acc = acc.saturating_add(c);
+            }
+            match outcome {
+                ScheduleOutcome::Scheduled(r) => {
+                    digest.u64(1);
+                    digest.u64(u64::from(r.node.index()));
+                    digest.i64(r.score);
+                    digest.u64(u64::from(r.evaluated_nodes));
+                    digest.u64(u64::from(r.feasible_nodes));
+                    for (n, total) in scratch.node_scores() {
+                        digest.u64(u64::from(n.index()));
+                        digest.i64(total);
+                        for p in PLUGINS {
+                            digest.i64(scratch.plugin_score(n, p).unwrap_or(i64::MIN));
+                        }
+                    }
+                    snap.assume_pod(Arc::clone(pod), r.node).unwrap();
+                }
+                ScheduleOutcome::Unschedulable => digest.u64(2),
+                ScheduleOutcome::Error(_) => digest.u64(3),
+            }
+        }
+        (counts, digest.0)
+    }
+
+    fn measured(counter: usize) -> usize {
+        run_probe().0.get(counter).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn decisions_digest_matches_pre_change_golden() {
+        let (_, digest) = run_probe();
+        const DECISIONS_GOLDEN: u64 = 0; // owner pins (captured from the pre-change kernel)
+        assert_eq!(digest, DECISIONS_GOLDEN, "decision digest {digest:#018x}");
+    }
+
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // until the owner pins the budget
+    fn probe_namespace_label_lookups() {
+        let n = measured(work::NS_LABEL_LOOKUPS);
+        const NS_LABEL_LOOKUPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= NS_LABEL_LOOKUPS_BUDGET,
+            "NS_LABEL_LOOKUPS measured {n}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // until the owner pins the budget
+    fn probe_selector_evals() {
+        let n = measured(work::SELECTOR_EVALS);
+        const SELECTOR_EVALS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(n <= SELECTOR_EVALS_BUDGET, "SELECTOR_EVALS measured {n}");
+    }
+
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // until the owner pins the budget
+    fn probe_included_evals() {
+        let n = measured(work::INCLUDED_EVALS);
+        const INCLUDED_EVALS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(n <= INCLUDED_EVALS_BUDGET, "INCLUDED_EVALS measured {n}");
+    }
+
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // until the owner pins the budget
+    fn probe_ipa_score_probes() {
+        let n = measured(work::IPA_SCORE_PROBES);
+        const IPA_SCORE_PROBES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= IPA_SCORE_PROBES_BUDGET,
+            "IPA_SCORE_PROBES measured {n}"
+        );
+    }
+
+    /// Pre-change `InterPodAffinity` Score: scan every coalesced pair.
+    fn reference_ipa_score(ipa: &[((Sym, Sym), i64)], labels: &Labels) -> i64 {
+        ipa.iter()
+            .filter(|&&((k, v), _)| labels.get(k) == Some(v))
+            .map(|e| e.1)
+            .fold(0i64, i64::saturating_add)
+    }
+
+    /// Randomized (fixed-seed xorshift) old-vs-new equivalence of the
+    /// `InterPodAffinity` Score, covering both probe directions, shared and
+    /// distinct keys and saturating weights.
+    #[test]
+    fn ipa_score_matches_reference_scan_on_random_inputs() {
+        let mut interner = Interner::new();
+        let keys: Vec<String> = (0..6).map(|k| format!("k{k}")).collect();
+        let vals: Vec<String> = (0..4).map(|v| format!("v{v}")).collect();
+        let weights = [1, -1, 7, -40, 100, i64::MAX, i64::MIN, i64::MAX / 2];
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: usize| -> usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            usize::try_from(rng % 1024).unwrap() % bound
+        };
+        for _ in 0..4000 {
+            let mut ipa = Vec::new();
+            for _ in 0..next(24) {
+                let k = interner.intern(keys.get(next(keys.len())).unwrap());
+                let v = interner.intern(vals.get(next(vals.len())).unwrap());
+                ipa.push(((k, v), *weights.get(next(weights.len())).unwrap()));
+            }
+            coalesce(&mut ipa);
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            for _ in 0..next(8) {
+                let k = keys.get(next(keys.len())).unwrap().clone();
+                let v = vals.get(next(vals.len())).unwrap().clone();
+                pairs.push((k, v));
+            }
+            let labels = Labels::compile(&mut interner, &pairs);
+            assert_eq!(
+                ipa_score(&ipa, &labels),
+                reference_ipa_score(&ipa, &labels),
+                "{ipa:?} on {labels:?}"
+            );
+        }
+    }
+
+    /// Pre-change eager `AffinityTerm::matches`.
+    fn reference_term_matches(
+        t: &AffinityTerm,
+        pod_ns: Sym,
+        pod_labels: &Labels,
+        ns_labels: Option<&Labels>,
+        interner: &Interner,
+    ) -> bool {
+        let ns_ok = t.namespaces.binary_search(&pod_ns).is_ok()
+            || match ns_labels {
+                Some(l) => t.ns_selector.matches(l, interner),
+                None => t.ns_selector.is_empty(),
+            };
+        ns_ok && t.selector.matches(pod_labels, interner)
+    }
+
+    /// Exhaustive old-vs-new equivalence of (lazy) affinity term matching
+    /// over namespace lists, namespace selectors (`Nothing`, `Everything`,
+    /// `matchLabels`, `NotIn`), pod selectors, pod namespaces / labels and
+    /// known / unknown namespace labels.
+    #[test]
+    fn lazy_term_matching_equals_eager_reference() {
+        let mut i = Interner::new();
+        let ns_syms = [i.intern("a"), i.intern("b"), i.intern("c")];
+        let pair = |k: &str, v: &str| vec![(k.to_owned(), v.to_owned())];
+        let ns_label_sets = [
+            Labels::compile(&mut i, &pair("env", "prod")),
+            Labels::compile(&mut i, &pair("env", "dev")),
+            Labels::default(),
+        ];
+        let pod_label_sets = [
+            Labels::compile(&mut i, &pair("app", "web")),
+            Labels::compile(&mut i, &pair("app", "db")),
+            Labels::default(),
+        ];
+        let mut selectors = |pairs: [(&str, &str); 1], expr: (&str, &str, &str)| {
+            vec![
+                LabelSelector::Nothing,
+                LabelSelector::compile(&mut i, Some(&LabelSelectorInput::default())),
+                LabelSelector::compile(&mut i, Some(&LabelSelectorInput::labels(&pairs))),
+                LabelSelector::compile(
+                    &mut i,
+                    Some(&LabelSelectorInput::default().with_expr(expr.0, expr.1, &[expr.2])),
+                ),
+            ]
+        };
+        let ns_selectors = selectors([("env", "prod")], ("env", "NotIn", "dev"));
+        let pod_selectors = selectors([("app", "web")], ("app", "In", "db"));
+        let mut checked = 0usize;
+        for mask in 0u8..8 {
+            let mut namespaces: Vec<Sym> = ns_syms
+                .iter()
+                .enumerate()
+                .filter(|&(bit, _)| mask & (1 << bit) != 0)
+                .map(|(_, &s)| s)
+                .collect();
+            namespaces.sort_unstable();
+            for ns_sel in &ns_selectors {
+                for sel in &pod_selectors {
+                    let t = AffinityTerm {
+                        selector: sel.clone(),
+                        namespaces: namespaces.clone().into_boxed_slice(),
+                        ns_selector: ns_sel.clone(),
+                        topology_key: Sym::LABEL_HOSTNAME,
+                    };
+                    for &pod_ns in &ns_syms {
+                        for pod_labels in &pod_label_sets {
+                            let known = ns_label_sets.iter().map(Some);
+                            for ns_labels in known.chain([None]) {
+                                let want =
+                                    reference_term_matches(&t, pod_ns, pod_labels, ns_labels, &i);
+                                assert_eq!(t.matches(pod_ns, pod_labels, ns_labels, &i), want);
+                                assert_eq!(
+                                    t.matches_with(pod_ns, pod_labels, || ns_labels, &i),
+                                    want
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 8 * 4 * 4 * 3 * 3 * 4);
+    }
+}

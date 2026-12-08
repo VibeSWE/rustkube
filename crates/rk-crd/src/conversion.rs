@@ -31,7 +31,7 @@ use rk_api_meta::validation::{
     ErrorList, FieldError, FieldPath, validate_annotations, validate_labels,
     webhook_service_path_echo, webhook_service_path_errors,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 /// Upstream conversion webhook call timeout (not configurable for CRDs).
 pub const CONVERSION_WEBHOOK_TIMEOUT_SECS: u64 = 30;
@@ -214,11 +214,42 @@ fn validate_client(c: &WebhookClientConfig, cp: &FieldPath, errs: &mut ErrorList
 
 static REVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn meta_str<'a>(obj: &'a Value, field: &str) -> &'a str {
-    obj.get("metadata")
+/// `metadata.<field>` as a string (`""` when absent or not a string), given
+/// an object's `metadata` value.
+fn meta_str<'a>(metadata: Option<&'a Value>, field: &str) -> &'a str {
+    metadata
         .and_then(|m| m.get(field))
         .and_then(Value::as_str)
         .unwrap_or("")
+}
+
+/// The `ConversionReview` request bytes, streamed straight from the
+/// borrowed `objects`: byte for byte what serializing
+/// `json!({"apiVersion", "kind", "request": {"uid", "desiredAPIVersion",
+/// "objects"}})` produces (`serde_json` maps serialize their keys sorted),
+/// without first deep-cloning every object into a temporary `Value` tree.
+fn write_review(
+    api_version: &str,
+    uid: &str,
+    desired_api_version: &str,
+    objects: &[Value],
+) -> serde_json::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(b"{\"apiVersion\":");
+    serde_json::to_writer(&mut out, api_version)?;
+    out.extend_from_slice(b",\"kind\":\"ConversionReview\",\"request\":{\"desiredAPIVersion\":");
+    serde_json::to_writer(&mut out, desired_api_version)?;
+    out.extend_from_slice(b",\"objects\":[");
+    for (i, o) in objects.iter().enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, o)?;
+    }
+    out.extend_from_slice(b"],\"uid\":");
+    serde_json::to_writer(&mut out, uid)?;
+    out.extend_from_slice(b"}}");
+    Ok(out)
 }
 
 impl WebhookConverter {
@@ -227,16 +258,14 @@ impl WebhookConverter {
     pub fn review_body(&self, objects: &[Value], desired_api_version: &str) -> (Vec<u8>, String) {
         let seq = REVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
         let uid = format!("{}-conversion-{seq}", self.crd_name);
-        let review = json!({
-            "apiVersion": self.review_version.api_version(),
-            "kind": "ConversionReview",
-            "request": {
-                "uid": uid,
-                "desiredAPIVersion": desired_api_version,
-                "objects": objects,
-            }
-        });
-        (serde_json::to_vec(&review).unwrap_or_default(), uid)
+        let body = write_review(
+            self.review_version.api_version(),
+            &uid,
+            desired_api_version,
+            objects,
+        )
+        .unwrap_or_default();
+        (body, uid)
     }
 
     /// Converts `objects` to `desired_api_version` through the webhook, in
@@ -283,7 +312,8 @@ impl WebhookConverter {
         inputs: &[Value],
         desired_api_version: &str,
     ) -> Result<Vec<Value>, String> {
-        let v: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+        let mut v: Value =
+            serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
         if self.review_version == ConversionReviewVersion::V1 {
             let av = v.get("apiVersion").and_then(Value::as_str).unwrap_or("");
             let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -313,10 +343,15 @@ impl WebhookConverter {
                 .unwrap_or("");
             return Err(format!("conversion failed: {msg}"));
         }
-        let converted = r
-            .get("convertedObjects")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "response.convertedObjects is missing".to_owned())?;
+        // The converted objects are moved out of the parsed review (it is
+        // dropped right after), not deep-cloned one by one in `restore`.
+        let converted = match v
+            .get_mut("response")
+            .and_then(|r| r.get_mut("convertedObjects"))
+        {
+            Some(Value::Array(objects)) => core::mem::take(objects),
+            _ => return Err("response.convertedObjects is missing".to_owned()),
+        };
         if converted.len() != inputs.len() {
             return Err(format!(
                 "expected {} converted objects, got {}",
@@ -336,9 +371,10 @@ impl WebhookConverter {
     }
 }
 
-/// Upstream `validateConvertedObject` + `restoreObjectMeta`.
-fn restore(input: &Value, out: &Value, desired: &str) -> Result<Value, String> {
-    let Some(obj) = out.as_object() else {
+/// Upstream `validateConvertedObject` + `restoreObjectMeta`, restoring into
+/// the (owned) converted object in place.
+fn restore(input: &Value, out: Value, desired: &str) -> Result<Value, String> {
+    let Value::Object(mut obj) = out else {
         return Err("must be an object".to_owned());
     };
     let av = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
@@ -351,7 +387,10 @@ fn restore(input: &Value, out: &Value, desired: &str) -> Result<Value, String> {
         return Err(format!("must have the same kind: {kind_in} != {kind_out}"));
     }
     for f in ["name", "namespace", "uid"] {
-        let (a, b) = (meta_str(input, f), meta_str(out, f));
+        let (a, b) = (
+            meta_str(input.get("metadata"), f),
+            meta_str(obj.get("metadata"), f),
+        );
         if a != b {
             return Err(format!("must have the same {f}: {a:?} != {b:?}"));
         }
@@ -379,9 +418,8 @@ fn restore(input: &Value, out: &Value, desired: &str) -> Result<Value, String> {
             }
         }
     }
-    let mut restored = obj.clone();
-    restored.insert("metadata".to_owned(), Value::Object(meta));
-    Ok(Value::Object(restored))
+    obj.insert("metadata".to_owned(), Value::Object(meta));
+    Ok(Value::Object(obj))
 }
 
 /// The `metadata.labels` / `metadata.annotations` a webhook returned must
@@ -419,6 +457,34 @@ mod tests {
     use rk_api_apiextensions::ServiceReference;
 
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn streamed_review_body_matches_json_tree() {
+        let objects = vec![
+            json!({"apiVersion": "example.com/v1", "kind": "Widget",
+                   "metadata": {"name": "w", "labels": {"a": "1"}}, "spec": {"size": 1}}),
+            json!({"z": [1, 2.5, -3, null, "x\"\u{1}\u{e9}"],
+                   "a": {"y": 1, "b": 18_446_744_073_709_551_615_u64}}),
+            json!(7),
+            json!("s"),
+        ];
+        let none: &[Value] = &[];
+        for objs in [&objects[..], &objects[..1], none] {
+            for (av, uid, desired) in [
+                ("apiextensions.k8s.io/v1", "u-1", "example.com/v2"),
+                ("apiextensions.k8s.io/v1beta1", "we\"ird\n", "g/v\u{e9}"),
+            ] {
+                let tree = serde_json::to_vec(&json!({
+                    "apiVersion": av,
+                    "kind": "ConversionReview",
+                    "request": {"uid": uid, "desiredAPIVersion": desired, "objects": objs}
+                }))
+                .unwrap();
+                assert_eq!(write_review(av, uid, desired, objs).unwrap(), tree);
+            }
+        }
+    }
 
     #[derive(Debug)]
     struct Echo(Value);

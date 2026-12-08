@@ -351,6 +351,60 @@ impl LiveSeen {
     }
 }
 
+/// Keys produced by one mapper call, materialized while the [`SeedTracker`]
+/// lock is held, without a heap buffer for the common 0- and 1-key cases
+/// (`watch_informer` / `watch_informer_keys` `Option<K>` mappers).
+enum KeyBatch<K> {
+    Empty,
+    One(K),
+    Many(Vec<K>),
+}
+
+impl<K> KeyBatch<K> {
+    /// Drains `keys` completely, exactly like `collect::<Vec<K>>()`: the same
+    /// `next()` calls in the same order (so lazy iterators run their side
+    /// effects identically, under the caller's lock), but a 0/1-key output
+    /// never allocates, and a `Vec<K>` mapper output with `>= 2` keys still
+    /// goes through `collect` so its buffer is reused in place.
+    fn from_keys<I: IntoIterator<Item = K>>(keys: I) -> Self {
+        let mut iter = keys.into_iter();
+        if iter.size_hint().0 >= 2 {
+            return Self::Many(iter.collect());
+        }
+        let Some(first) = iter.next() else {
+            return Self::Empty;
+        };
+        let Some(second) = iter.next() else {
+            return Self::One(first);
+        };
+        let mut many = Vec::with_capacity(iter.size_hint().0.saturating_add(2));
+        many.extend([first, second]);
+        many.extend(iter);
+        Self::Many(many)
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(_) => false,
+            Self::Many(keys) => keys.is_empty(),
+        }
+    }
+
+    /// Hands every key to `f`, in mapper order.
+    fn for_each(self, mut f: impl FnMut(K)) {
+        match self {
+            Self::Empty => {}
+            Self::One(key) => f(key),
+            Self::Many(keys) => {
+                for key in keys {
+                    f(key);
+                }
+            }
+        }
+    }
+}
+
 struct SeedRunGuard {
     tracker: Arc<Mutex<SeedTracker>>,
     run_id: u64,
@@ -563,7 +617,7 @@ where
         let tracker = Arc::new(Mutex::new(SeedTracker::default()));
         let tracker_handler = Arc::clone(&tracker);
         let guard = informer.add_sync_handler(move |event| {
-            let keys: Vec<K> = {
+            let keys = {
                 let mut state = tracker_handler
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
@@ -575,13 +629,11 @@ where
                         .or_default()
                         .record(&obj.metadata().resource_version);
                 }
-                mapper_handler(event).into_iter().collect()
+                KeyBatch::from_keys(mapper_handler(event))
             };
             if !keys.is_empty() {
                 let q = q_slot.read().unwrap_or_else(PoisonError::into_inner);
-                for key in keys {
-                    q.add(key);
-                }
+                keys.for_each(|key| q.add(key));
             }
         });
         self.sync_guards
@@ -625,24 +677,25 @@ where
                         return false;
                     }
                     {
-                        let coords = seed_coords(obj.as_ref());
-                        let keys: Vec<K> = {
+                        let keys = {
                             let state = tracker.lock().unwrap_or_else(PoisonError::into_inner);
                             let snap_rv = &obj.metadata().resource_version;
-                            if state
-                                .live_keys
-                                .get(&coords)
-                                .is_some_and(|l| l.supersedes(snap_rv))
+                            // Owned `SeedCoords` (two `String` clones) are only
+                            // built when a live event actually raced this seed
+                            // run; a lookup in an empty map is always a miss.
+                            if !state.live_keys.is_empty()
+                                && state
+                                    .live_keys
+                                    .get(&seed_coords(obj.as_ref()))
+                                    .is_some_and(|l| l.supersedes(snap_rv))
                             {
-                                Vec::new()
+                                KeyBatch::Empty
                             } else {
                                 let event = InformerEvent::Added(obj);
-                                mapper(&event).into_iter().collect()
+                                KeyBatch::from_keys(mapper(&event))
                             }
                         };
-                        for key in keys {
-                            queue.add(key);
-                        }
+                        keys.for_each(|key| queue.add(key));
                     }
                     processed_in_batch += 1;
                     if processed_in_batch >= SEED_YIELD_BATCH_SIZE {
@@ -1134,7 +1187,7 @@ where
 
 async fn apply_disposition<K>(
     queue: &RateLimitingQueue<K>,
-    key: K,
+    key: &K,
     disposition: QueueDisposition,
     shutdown: &mut ShutdownSignal,
     lease_term: Option<&LeaseTerm>,
@@ -1142,7 +1195,7 @@ async fn apply_disposition<K>(
     K: Eq + Hash + Clone + Send + Sync + 'static,
 {
     match disposition {
-        QueueDisposition::Forget => queue.forget(&key),
+        QueueDisposition::Forget => queue.forget(key),
         QueueDisposition::RequeueRateLimited => {
             requeue_with_backpressure(
                 queue,
@@ -1154,7 +1207,7 @@ async fn apply_disposition<K>(
             .await;
         }
         QueueDisposition::RequeueAfter(d) => {
-            queue.forget(&key);
+            queue.forget(key);
             requeue_with_backpressure(
                 queue,
                 key,
@@ -1176,7 +1229,7 @@ const DELAY_HEAP_FULL_BACKOFF: Duration = Duration::from_millis(5);
 
 async fn requeue_with_backpressure<K, F>(
     queue: &RateLimitingQueue<K>,
-    key: K,
+    key: &K,
     mut try_enqueue: F,
     shutdown: &mut ShutdownSignal,
     lease_term: Option<&LeaseTerm>,
@@ -1216,7 +1269,7 @@ async fn requeue_with_backpressure<K, F>(
             && lease_term.is_none_or(LeaseTerm::is_valid)
             && !queue.shutting_down()
         {
-            queue.add(key);
+            queue.add(key.clone());
         }
     }
 }
@@ -1243,11 +1296,13 @@ async fn run_worker<K, R>(
             break;
         }
 
-        let key = guard.key().clone();
+        // Borrowed from the guard (alive until the end of this iteration):
+        // the only owned clone per reconcile is the one the reconciler takes.
+        let key = guard.key();
         let ctx = ReconcileContext {
             shutdown: shutdown.clone(),
             lease_term: lease_term.clone(),
-            requeue_count: queue.num_requeues(&key),
+            requeue_count: queue.num_requeues(key),
             worker_id,
         };
         stats.reconciles.fetch_add(1, Ordering::Relaxed);
@@ -1325,5 +1380,99 @@ mod seed_tests {
         assert!(seen(&["10"]).supersedes("opaque-a-1"));
         assert!(seen(&[""]).supersedes(""));
         assert!(seen(&["opaque-x", "10"]).supersedes("opaque-a-1"));
+    }
+}
+
+#[cfg(test)]
+mod key_batch_tests {
+    use core::cell::Cell;
+
+    use super::KeyBatch;
+
+    fn drain<K>(batch: KeyBatch<K>) -> Vec<K> {
+        let mut out = Vec::new();
+        batch.for_each(|k| out.push(k));
+        out
+    }
+
+    /// Yields `0..len` with an arbitrary (possibly lying) lower size bound,
+    /// counting `next()` calls so lazy-iterator side effects can be compared.
+    struct Probe<'a> {
+        next: u32,
+        len: u32,
+        hint_lo: usize,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Iterator for Probe<'_> {
+        type Item = u32;
+
+        fn next(&mut self) -> Option<u32> {
+            self.calls.set(self.calls.get() + 1);
+            if self.next < self.len {
+                self.next += 1;
+                Some(self.next - 1)
+            } else {
+                None
+            }
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.hint_lo, None)
+        }
+    }
+
+    #[test]
+    fn key_batch_matches_vec_collect_including_next_calls() {
+        for len in 0..6u32 {
+            for hint_lo in 0..4usize {
+                let (ref_calls, new_calls) = (Cell::new(0), Cell::new(0));
+                let reference: Vec<u32> = Probe {
+                    next: 0,
+                    len,
+                    hint_lo,
+                    calls: &ref_calls,
+                }
+                .collect();
+                let batch = KeyBatch::from_keys(Probe {
+                    next: 0,
+                    len,
+                    hint_lo,
+                    calls: &new_calls,
+                });
+                let ctx = format!("len={len} hint_lo={hint_lo}");
+                assert_eq!(batch.is_empty(), reference.is_empty(), "{ctx}");
+                assert_eq!(drain(batch), reference, "{ctx}");
+                assert_eq!(new_calls.get(), ref_calls.get(), "{ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn key_batch_zero_and_one_key_outputs_hold_no_heap_buffer() {
+        assert!(matches!(KeyBatch::from_keys(None::<u32>), KeyBatch::Empty));
+        assert!(matches!(KeyBatch::from_keys(Some(7u32)), KeyBatch::One(7)));
+        assert!(matches!(
+            KeyBatch::from_keys(Vec::<u32>::new()),
+            KeyBatch::Empty
+        ));
+        assert!(matches!(KeyBatch::from_keys(vec![9u32]), KeyBatch::One(9)));
+        assert!(matches!(
+            KeyBatch::from_keys(core::iter::once_with(|| 3u32)),
+            KeyBatch::One(3)
+        ));
+    }
+
+    #[test]
+    fn key_batch_reuses_multi_key_vec_buffer_in_place() {
+        let keys: Vec<u32> = vec![1, 2, 3];
+        let ptr = keys.as_ptr();
+        match KeyBatch::from_keys(keys) {
+            KeyBatch::Many(many) => {
+                assert_eq!(many, [1, 2, 3]);
+                assert_eq!(many.as_ptr(), ptr, "Vec mapper output re-collected");
+            }
+            KeyBatch::Empty | KeyBatch::One(_) => panic!("expected KeyBatch::Many"),
+        }
     }
 }

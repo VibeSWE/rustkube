@@ -9,6 +9,7 @@
 //! * Kubernetes Lists & Sets library (`lists.range`, `sets.contains`, `sets.equivalent`, `sets.intersects`, `isSorted`, `min`, `max`, `sum`, `distinct`, `flatten`, `reverse`, `slice`)
 //! * Kubernetes Format library (`format.dns1123Label`, `format.dns1123Subdomain`, `format.dns1035Label`, `format.qualifiedName`, `format.uuid`, `format.uri`, `format.date`, `format.datetime`, `format.named`, `.validate`)
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -1815,12 +1816,15 @@ fn eval_cidr_method<'a>(
 
 // ---------- Kubernetes Lists & Sets Library ----------
 
-fn collect_list_items<'a>(
-    v: &CelValue<'a>,
+/// Items of a list value: borrowed from a materialized `List` (no per-call deep clone),
+/// projected into an owned `Vec` from a `DynDoc` array. Callers that consume the items
+/// (`distinct`, `reverse`, `sort`) take `into_owned()`, which clones exactly as before.
+fn collect_list_items<'v, 'a>(
+    v: &'v CelValue<'a>,
     scratch_bytes: &mut Vec<u8>,
-) -> Result<Vec<CelValue<'a>>, CelError> {
+) -> Result<Cow<'v, [CelValue<'a>]>, CelError> {
     match v {
-        CelValue::List(items) => Ok(items.clone()),
+        CelValue::List(items) => Ok(Cow::Borrowed(items.as_slice())),
         CelValue::DocRef(d, ty) if matches!(d.raw(), DynNode::Array(_)) => {
             let elem_ty = match ty {
                 Some(CelType::List(ls)) => Some(&ls.elem),
@@ -1834,7 +1838,7 @@ fn collect_list_items<'a>(
                     scratch_bytes,
                 )?);
             }
-            Ok(out)
+            Ok(Cow::Owned(out))
         }
         _ => Err(err_cold(CelErrorKind::TypeError, "expected list value")),
     }
@@ -1846,16 +1850,16 @@ fn eval_sets_contains<'a>(
     scratch_bytes: &mut Vec<u8>,
     cost: &mut CostTracker,
 ) -> Result<CelValue<'a>, CelError> {
-    let list_a = collect_list_items(a, scratch_bytes)?;
-    let list_b = collect_list_items(b, scratch_bytes)?;
+    let list_a: &[CelValue<'a>] = &collect_list_items(a, scratch_bytes)?;
+    let list_b: &[CelValue<'a>] = &collect_list_items(b, scratch_bytes)?;
     cost.charge(
         (list_a.len() as u64)
             .saturating_mul(list_b.len() as u64)
             .max(1),
     )?;
-    for elem_b in &list_b {
+    for elem_b in list_b {
         let mut found = false;
-        for elem_a in &list_a {
+        for elem_a in list_a {
             if cel_eq_metered(elem_a, elem_b, scratch_bytes, cost)? {
                 found = true;
                 break;
@@ -1874,15 +1878,15 @@ fn eval_sets_intersects<'a>(
     scratch_bytes: &mut Vec<u8>,
     cost: &mut CostTracker,
 ) -> Result<CelValue<'a>, CelError> {
-    let list_a = collect_list_items(a, scratch_bytes)?;
-    let list_b = collect_list_items(b, scratch_bytes)?;
+    let list_a: &[CelValue<'a>] = &collect_list_items(a, scratch_bytes)?;
+    let list_b: &[CelValue<'a>] = &collect_list_items(b, scratch_bytes)?;
     cost.charge(
         (list_a.len() as u64)
             .saturating_mul(list_b.len() as u64)
             .max(1),
     )?;
-    for elem_a in &list_a {
-        for elem_b in &list_b {
+    for elem_a in list_a {
+        for elem_b in list_b {
             if cel_eq_metered(elem_a, elem_b, scratch_bytes, cost)? {
                 return Ok(CelValue::Bool(true));
             }
@@ -1930,9 +1934,9 @@ fn eval_collection_method<'a>(
         "isSorted" => eval_list_is_sorted(&items, scratch_bytes),
         "min" | "max" => eval_list_minmax(&items, func == "max", scratch_bytes),
         "sum" => eval_list_sum(&items),
-        "distinct" => eval_list_distinct(items, scratch_bytes, cost),
+        "distinct" => eval_list_distinct(items.into_owned(), scratch_bytes, cost),
         "reverse" => {
-            let mut out = items;
+            let mut out = items.into_owned();
             out.reverse();
             Ok(CelValue::List(out))
         }
@@ -1941,11 +1945,11 @@ fn eval_collection_method<'a>(
             eval_list_index_of(&items, args, func == "lastIndexOf", scratch_bytes, cost)
         }
         "slice" => eval_list_slice(&items, args),
-        "sort" => eval_list_sort_by_keys(items, None, scratch_bytes, cost),
+        "sort" => eval_list_sort_by_keys(items.into_owned(), None, scratch_bytes, cost),
         "@sortByAssociatedKeys" => {
             let keys_val = arg_req(args, 0, "@sortByAssociatedKeys")?;
-            let keys = collect_list_items(keys_val, scratch_bytes)?;
-            eval_list_sort_by_keys(items, Some(&keys), scratch_bytes, cost)
+            let keys: &[CelValue<'a>] = &collect_list_items(keys_val, scratch_bytes)?;
+            eval_list_sort_by_keys(items.into_owned(), Some(keys), scratch_bytes, cost)
         }
         _ => Err(err_msg1(
             CelErrorKind::UnknownIdentifier,

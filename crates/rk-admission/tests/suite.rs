@@ -4418,3 +4418,353 @@ fn node_restriction_validates_pod_certificate_request_binding() {
             .is_forbidden()
     );
 }
+
+// ============================================================================
+// Golden: built-in admission output bytes (crate-perf round 2)
+// ============================================================================
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn golden_lr_item(
+    max: &[(&str, &str)],
+    min: &[(&str, &str)],
+    default: &[(&str, &str)],
+    default_request: &[(&str, &str)],
+) -> LimitRangeItem {
+    let opt = |pairs: &[(&str, &str)]| (!pairs.is_empty()).then(|| res_map(pairs));
+    LimitRangeItem {
+        type_: LIMIT_TYPE_CONTAINER.to_owned(),
+        max: opt(max),
+        min: opt(min),
+        default: opt(default),
+        default_request: opt(default_request),
+        max_limit_request_ratio: None,
+    }
+}
+
+fn golden_limit_range(name: &str, items: Vec<LimitRangeItem>) -> LimitRange {
+    LimitRange {
+        metadata: ObjectMeta {
+            namespace: "lr".to_owned(),
+            name: name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: LimitRangeSpec {
+            limits: Some(items),
+        },
+        ..LimitRange::default()
+    }
+}
+
+fn golden_pod(ns: &str) -> Pod {
+    let mut app = simple_container("app", "registry.example/app:1.0");
+    app.resources = ResourceRequirements {
+        limits: Some(res_map(&[("cpu", "1")])),
+        ..ResourceRequirements::default()
+    };
+    let mut init = simple_container("init", "registry.example/init:0.3");
+    init.resources = ResourceRequirements {
+        requests: Some(res_map(&[("memory", "100Mi")])),
+        ..ResourceRequirements::default()
+    };
+    let mut p = make_pod(
+        ns,
+        "web",
+        vec![
+            app,
+            simple_container("sidecar", "registry.example/proxy:2.1"),
+        ],
+    );
+    p.spec.init_containers = vec![init];
+    p.metadata.annotations = Some(BTreeMap::from([(
+        "container.seccomp.security.alpha.kubernetes.io/app".to_owned(),
+        "runtime/default".to_owned(),
+    )]));
+    p
+}
+
+/// Crate-perf golden: the mutated Pods, `Warning`s, audit annotations and
+/// denial `Status`es of the built-in chain must stay byte-identical across
+/// the round-2 `rk-admission` perf work: `LimitRanger` defaults (every
+/// `default` <- `max`, `defaultRequest` <- `default` / `min` fallback, later
+/// items overriding earlier ones), the `ServiceAccount` token volume, and
+/// `PodSecurity` enforce / warn / audit at equal and distinct levels on
+/// `CREATE` plus significant and insignificant `UPDATE`s. `GOLDEN` is the
+/// digest of the transcript at 87613e85.
+#[test]
+fn golden_builtin_admission_outputs_are_stable() {
+    use std::fmt::Write as _;
+
+    use rk_admission::plugins::pod_security::{
+        self, AUDIT_LEVEL_LABEL, AUDIT_VERSION_LABEL, ENFORCE_LEVEL_LABEL, ENFORCE_VERSION_LABEL,
+        WARN_LEVEL_LABEL, WARN_VERSION_LABEL,
+    };
+
+    const GOLDEN: u64 = 0; // owner pins from 87613e85
+
+    let chain = AdmissionChain::new();
+    let mut state = FakeClusterState::with_defaults();
+    let namespaces: [(&str, &[(&str, &str)]); 5] = [
+        ("lr", &[]),
+        ("psa-eq", &[(ENFORCE_LEVEL_LABEL, "restricted")]),
+        (
+            "psa-mixed",
+            &[
+                (ENFORCE_LEVEL_LABEL, "baseline"),
+                (WARN_LEVEL_LABEL, "restricted"),
+                (AUDIT_LEVEL_LABEL, "restricted"),
+            ],
+        ),
+        (
+            "psa-versions",
+            &[
+                (ENFORCE_LEVEL_LABEL, "baseline"),
+                (ENFORCE_VERSION_LABEL, "v1.20"),
+                (WARN_LEVEL_LABEL, "restricted"),
+                (WARN_VERSION_LABEL, "v1.24"),
+                (AUDIT_LEVEL_LABEL, "restricted"),
+                (AUDIT_VERSION_LABEL, "latest"),
+            ],
+        ),
+        (
+            "psa-audit-eq-enforce",
+            &[
+                (ENFORCE_LEVEL_LABEL, "baseline"),
+                (WARN_LEVEL_LABEL, "restricted"),
+                (AUDIT_LEVEL_LABEL, "baseline"),
+            ],
+        ),
+    ];
+    for (ns, labels) in namespaces {
+        state.add_namespace(ns, NamespaceState::Active);
+        state.add_service_account(ns, "default", ServiceAccountInfo::new(format!("uid-{ns}")));
+        state.set_namespace_labels(
+            ns,
+            labels
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        );
+    }
+    state.add_limit_range(
+        "lr",
+        golden_limit_range(
+            "first",
+            vec![
+                golden_lr_item(
+                    &[("cpu", "2"), ("memory", "1Gi")],
+                    &[
+                        ("cpu", "100m"),
+                        ("memory", "64Mi"),
+                        ("ephemeral-storage", "1Mi"),
+                    ],
+                    &[("cpu", "500m")],
+                    &[],
+                ),
+                golden_lr_item(
+                    &[("ephemeral-storage", "2Gi")],
+                    &[],
+                    &[],
+                    &[("memory", "128Mi")],
+                ),
+            ],
+        ),
+    );
+    state.add_limit_range(
+        "lr",
+        golden_limit_range(
+            "second",
+            vec![
+                golden_lr_item(&[], &[("cpu", "50m")], &[("memory", "512Mi")], &[]),
+                golden_lr_item(&[("cpu", "1500m")], &[], &[], &[]),
+            ],
+        ),
+    );
+
+    let updates: [(&str, fn(&mut Pod)); 4] = [
+        ("labels-only", |p| {
+            p.metadata
+                .labels
+                .get_or_insert_with(BTreeMap::new)
+                .insert("rev".to_owned(), "2".to_owned());
+        }),
+        ("image", |p| {
+            if let Some(c) = p.spec.containers.iter_mut().flatten().nth(1) {
+                "registry.example/proxy:2.2".clone_into(&mut c.image);
+            }
+        }),
+        ("seccomp-annotation", |p| {
+            p.metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new)
+                .insert(
+                    "container.seccomp.security.alpha.kubernetes.io/app".to_owned(),
+                    "unconfined".to_owned(),
+                );
+        }),
+        ("seccomp-annotation-removed", |p| {
+            p.metadata.annotations = None;
+        }),
+    ];
+
+    let mut t = String::new();
+    for (ns, _) in namespaces {
+        let attrs = AdmissionAttributes::for_pod(
+            ns,
+            "web",
+            AdmissionOperation::Create,
+            Identity::apiserver(),
+        );
+        let mut obj = AdmissionObject::pod(golden_pod(ns));
+        match chain.admit(&attrs, &mut obj, None, &state) {
+            Ok(out) => writeln!(t, "create {ns} ok {out:?}").unwrap(),
+            Err(e) => writeln!(
+                t,
+                "create {ns} err {:?} warnings={:?} audit={:?}",
+                e.to_status(),
+                e.warnings(),
+                e.audit_annotations()
+            )
+            .unwrap(),
+        }
+        writeln!(t, "create {ns} pod {:?}", obj.as_pod()).unwrap();
+
+        let attrs = AdmissionAttributes::for_pod(
+            ns,
+            "web",
+            AdmissionOperation::Update,
+            Identity::apiserver(),
+        );
+        let old = AdmissionObject::pod(golden_pod(ns));
+        for (what, update) in updates {
+            let mut new_pod = golden_pod(ns);
+            update(&mut new_pod);
+            let new = AdmissionObject::pod(new_pod);
+            match pod_security::validate(&attrs, &new, Some(&old), &state) {
+                Ok(r) => writeln!(t, "update {ns} {what} ok {r:?}").unwrap(),
+                Err(e) => writeln!(
+                    t,
+                    "update {ns} {what} err {:?} warnings={:?} audit={:?}",
+                    e.to_status(),
+                    e.warnings(),
+                    e.audit_annotations()
+                )
+                .unwrap(),
+            }
+        }
+    }
+
+    let d = fnv1a(t.as_bytes());
+    assert_eq!(
+        d,
+        GOLDEN,
+        "builtin admission golden digest {d:#018x} (len {})",
+        t.len()
+    );
+}
+
+/// [`FakeClusterState`] counting `get_service_account` lookups.
+struct SaLookupCounter {
+    inner: FakeClusterState,
+    sa_lookups: std::sync::atomic::AtomicUsize,
+}
+
+impl rk_admission::ClusterStateLookup for SaLookupCounter {
+    fn get_namespace(&self, name: &str) -> Option<NamespaceState> {
+        rk_admission::ClusterStateLookup::get_namespace(&self.inner, name)
+    }
+
+    fn get_service_account(&self, namespace: &str, name: &str) -> Option<ServiceAccountInfo> {
+        self.sa_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        rk_admission::ClusterStateLookup::get_service_account(&self.inner, namespace, name)
+    }
+
+    fn get_priority_class(&self, name: &str) -> Option<PriorityClassInfo> {
+        rk_admission::ClusterStateLookup::get_priority_class(&self.inner, name)
+    }
+
+    fn default_priority_class(&self) -> Option<PriorityClassInfo> {
+        rk_admission::ClusterStateLookup::default_priority_class(&self.inner)
+    }
+
+    fn get_limit_ranges(&self, namespace: &str) -> Vec<LimitRange> {
+        rk_admission::ClusterStateLookup::get_limit_ranges(&self.inner, namespace)
+    }
+}
+
+/// `ServiceAccount` mutate resolves the Pod's ServiceAccount once and
+/// reuses it for its built-in `Validate` step (mountable secrets included).
+#[test]
+fn service_account_mutate_resolves_the_service_account_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rk_admission::plugins::service_account;
+
+    let state = SaLookupCounter {
+        inner: FakeClusterState::with_defaults(),
+        sa_lookups: AtomicUsize::new(0),
+    };
+    let attrs = AdmissionAttributes::for_pod(
+        "default",
+        "web",
+        AdmissionOperation::Create,
+        Identity::apiserver(),
+    );
+    let mut obj = AdmissionObject::pod(make_pod(
+        "default",
+        "web",
+        vec![simple_container("app", "nginx:1.27")],
+    ));
+    service_account::mutate(
+        &attrs,
+        &mut obj,
+        &state,
+        DEFAULT_TOKEN_EXPIRATION_SECONDS,
+        true,
+    )
+    .unwrap();
+    assert_eq!(state.sa_lookups.load(Ordering::Relaxed), 1);
+
+    // Enforcement still runs on the reused ServiceAccount.
+    let mut pod = make_pod(
+        "default",
+        "web",
+        vec![simple_container("app", "nginx:1.27")],
+    );
+    pod.spec.volumes.push(Volume {
+        name: "creds".to_owned(),
+        volume_source: VolumeSource {
+            secret: Some(Box::new(SecretVolumeSource {
+                secret_name: "s1".to_owned(),
+                ..SecretVolumeSource::default()
+            })),
+            ..VolumeSource::default()
+        },
+    });
+    let mut obj = AdmissionObject::pod(pod);
+    let err = service_account::mutate(
+        &attrs,
+        &mut obj,
+        &state,
+        DEFAULT_TOKEN_EXPIRATION_SECONDS,
+        true,
+    )
+    .unwrap_err();
+    assert!(err.is_forbidden());
+    assert!(
+        err.to_status().message.contains(
+            "volume with secret.secretName=\"s1\" is not allowed because service account default does not reference that secret"
+        ),
+        "{:?}",
+        err.to_status()
+    );
+    assert_eq!(state.sa_lookups.load(Ordering::Relaxed), 2);
+}

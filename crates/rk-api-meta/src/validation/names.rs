@@ -720,19 +720,36 @@ pub fn is_valid_cidr(value: &str) -> Vec<String> {
     }
 }
 
-/// `maskTrailingDash`: a `generateName` prefix may end in `-`.
-fn mask_trailing_dash(name: &str) -> std::borrow::Cow<'_, str> {
-    match name.strip_suffix('-') {
-        Some(head) if name.len() > 1 => std::borrow::Cow::Owned(format!("{head}a")),
-        _ => std::borrow::Cow::Borrowed(name),
+/// Longest `generateName` prefix [`with_masked_trailing_dash`] masks in a
+/// stack buffer; longer ones (which fail every length check anyway) are
+/// masked on the heap.
+const MASK_STACK_LEN: usize = 256;
+
+/// `check(maskTrailingDash(name))`: a `generateName` prefix may end in `-`,
+/// which is checked as `a` (`"web-"` -> `"weba"`). The masked copy lives on
+/// the stack, so validating a generated name allocates nothing.
+fn with_masked_trailing_dash(name: &str, check: fn(&str) -> Vec<String>) -> Vec<String> {
+    let Some(head) = name.strip_suffix('-').filter(|_| name.len() > 1) else {
+        return check(name);
+    };
+    let mut buf = [0_u8; MASK_STACK_LEN];
+    if let Some(dst) = buf.get_mut(..name.len()) {
+        let (masked_head, tail) = dst.split_at_mut(head.len());
+        masked_head.copy_from_slice(head.as_bytes());
+        tail.fill(b'a');
+        // `head` is UTF-8 (cut before an ASCII `-`) and `a` is ASCII.
+        if let Ok(masked) = std::str::from_utf8(dst) {
+            return check(masked);
+        }
     }
+    check(&format!("{head}a"))
 }
 
 /// `apimachineryvalidation.NameIsDNSSubdomain`.
 #[must_use]
 pub fn name_is_dns_subdomain(name: &str, prefix: bool) -> Vec<String> {
     if prefix {
-        is_dns1123_subdomain(&mask_trailing_dash(name))
+        with_masked_trailing_dash(name, is_dns1123_subdomain)
     } else {
         is_dns1123_subdomain(name)
     }
@@ -742,7 +759,7 @@ pub fn name_is_dns_subdomain(name: &str, prefix: bool) -> Vec<String> {
 #[must_use]
 pub fn name_is_dns_label(name: &str, prefix: bool) -> Vec<String> {
     if prefix {
-        is_dns1123_label(&mask_trailing_dash(name))
+        with_masked_trailing_dash(name, is_dns1123_label)
     } else {
         is_dns1123_label(name)
     }
@@ -752,7 +769,7 @@ pub fn name_is_dns_label(name: &str, prefix: bool) -> Vec<String> {
 #[must_use]
 pub fn name_is_dns1035_label(name: &str, prefix: bool) -> Vec<String> {
     if prefix {
-        is_dns1035_label(&mask_trailing_dash(name))
+        with_masked_trailing_dash(name, is_dns1035_label)
     } else {
         is_dns1035_label(name)
     }

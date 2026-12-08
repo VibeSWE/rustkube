@@ -1332,15 +1332,24 @@ fn is_significant_pod_update(new: &Pod, old: &Pod) -> bool {
     {
         return true;
     }
-    let seccomp_key = |name: &str| format!("container.seccomp.security.alpha.kubernetes.io/{name}");
-    let ann = |p: &Pod, k: &str| -> Option<String> {
-        p.metadata
-            .annotations
-            .as_ref()
-            .and_then(|m| m.get(k).cloned())
-    };
-    let differs = |a: &str, b: &str, name: &str| {
-        a != b || ann(new, &seccomp_key(name)) != ann(old, &seccomp_key(name))
+    // Compares the per-container seccomp annotation values in place: one
+    // reused key buffer, no key `format!` and no value clones per container
+    // (and no key at all when neither Pod has annotations).
+    let new_ann = new.metadata.annotations.as_ref();
+    let old_ann = old.metadata.annotations.as_ref();
+    let mut key = String::new();
+    let mut differs = |a: &str, b: &str, name: &str| {
+        if a != b {
+            return true;
+        }
+        if new_ann.is_none() && old_ann.is_none() {
+            return false;
+        }
+        key.clear();
+        key.reserve(SECCOMP_CONTAINER_ANNOTATION_PREFIX.len() + name.len());
+        key.push_str(SECCOMP_CONTAINER_ANNOTATION_PREFIX);
+        key.push_str(name);
+        new_ann.and_then(|m| m.get(key.as_str())) != old_ann.and_then(|m| m.get(key.as_str()))
     };
     nc.iter()
         .zip(oc)
@@ -1483,7 +1492,13 @@ fn validate_pod(
     // Always evaluate audit and warn even when enforce denies, so denied
     // requests still carry `audit-violations` and `enforce-policy` into the
     // request audit record.
-    warn_and_audit(&policy, &pod.metadata, &pod.spec, &mut out);
+    warn_and_audit(
+        &policy,
+        &pod.metadata,
+        &pod.spec,
+        Some(enforce.as_slice()),
+        &mut out,
+    );
     if !enforce.is_empty() {
         let msg = format!(
             "violates PodSecurity {}: {}",
@@ -1502,23 +1517,51 @@ fn validate_pod(
     Ok(out)
 }
 
-fn warn_and_audit(policy: &Policy, meta: &ObjectMeta, spec: &PodSpec, out: &mut PodSecurityResult) {
-    let warn = evaluate(policy.warn, meta, spec);
+/// Adds the `warn` / `audit` results of `policy` for `(meta, spec)` to `out`.
+///
+/// [`evaluate`] is a pure function of `(level, version, meta, spec)`, so a
+/// `LevelVersion` already evaluated for this object — `enforce` (when the
+/// caller passes its violations) or `warn` — is reused instead of re-run:
+/// with the default `warn` = `enforce` (and the common `audit` = `warn`)
+/// policies one Pod is checked once, not three times.
+fn warn_and_audit(
+    policy: &Policy,
+    meta: &ObjectMeta,
+    spec: &PodSpec,
+    enforce: Option<&[Violation]>,
+    out: &mut PodSecurityResult,
+) {
+    let warn_owned;
+    let warn: &[Violation] = match enforce {
+        Some(e) if policy.warn == policy.enforce => e,
+        _ => {
+            warn_owned = evaluate(policy.warn, meta, spec);
+            &warn_owned
+        }
+    };
     if !warn.is_empty() {
         out.warnings.push(format!(
             "would violate PodSecurity {}: {}",
             quote(&policy.warn.to_string()),
-            aggregate(&warn)
+            aggregate(warn)
         ));
     }
-    let audit = evaluate(policy.audit, meta, spec);
+    let audit_owned;
+    let audit: &[Violation] = match enforce {
+        _ if policy.audit == policy.warn => warn,
+        Some(e) if policy.audit == policy.enforce => e,
+        _ => {
+            audit_owned = evaluate(policy.audit, meta, spec);
+            &audit_owned
+        }
+    };
     if !audit.is_empty() {
         out.audit_annotations.push((
             AUDIT_ANNOTATION_AUDIT_VIOLATIONS.to_owned(),
             format!(
                 "would violate PodSecurity {}: {}",
                 quote(&policy.audit.to_string()),
-                aggregate(&audit)
+                aggregate(audit)
             ),
         ));
     }
@@ -1553,7 +1596,7 @@ fn validate_controller(
     }
     let labels = state.get_namespace_labels(ns);
     let (policy, _errs) = policy_to_evaluate(labels.as_ref());
-    warn_and_audit(&policy, meta, spec, &mut out);
+    warn_and_audit(&policy, meta, spec, None, &mut out);
     out
 }
 
@@ -1657,6 +1700,186 @@ mod tests {
         let (p, errs) = policy_to_evaluate(Some(&bad));
         assert_eq!(p.enforce.level, Level::Restricted);
         assert_eq!(errs.len(), 1);
+    }
+
+    /// `warn` / `audit` reuse an already evaluated `LevelVersion` (the
+    /// sentinel `enforce` result surfaces) and evaluate only a distinct one.
+    #[test]
+    fn warn_and_audit_reuse_equal_level_versions() {
+        let lv = |level, minor| LevelVersion {
+            level,
+            version: Version::v1(minor),
+        };
+        let meta = ObjectMeta::default();
+        let spec = PodSpec {
+            containers: Some(vec![Container {
+                name: "c".to_owned(),
+                ..Container::default()
+            }]),
+            ..PodSpec::default()
+        };
+        let sentinel = [violation("sentinel", "")];
+        let audit_is_sentinel = |out: &PodSecurityResult| {
+            assert_eq!(
+                out.audit_annotations,
+                [(
+                    AUDIT_ANNOTATION_AUDIT_VIOLATIONS.to_owned(),
+                    "would violate PodSecurity \"restricted:v1.30\": sentinel".to_owned()
+                )]
+            );
+        };
+        let run = |policy: &Policy| {
+            let mut out = PodSecurityResult::default();
+            warn_and_audit(policy, &meta, &spec, Some(sentinel.as_slice()), &mut out);
+            out
+        };
+
+        let all_equal = Policy {
+            enforce: lv(Level::Restricted, 30),
+            warn: lv(Level::Restricted, 30),
+            audit: lv(Level::Restricted, 30),
+        };
+        let out = run(&all_equal);
+        assert_eq!(
+            out.warnings,
+            ["would violate PodSecurity \"restricted:v1.30\": sentinel"]
+        );
+        audit_is_sentinel(&out);
+
+        // `audit` equal to `enforce` only; `warn` is evaluated for real.
+        let audit_eq_enforce = Policy {
+            enforce: lv(Level::Restricted, 30),
+            warn: lv(Level::Restricted, 31),
+            audit: lv(Level::Restricted, 30),
+        };
+        let out = run(&audit_eq_enforce);
+        let real = aggregate(&evaluate(audit_eq_enforce.warn, &meta, &spec));
+        assert!(!real.is_empty());
+        assert_eq!(
+            out.warnings,
+            [format!(
+                "would violate PodSecurity \"restricted:v1.31\": {real}"
+            )]
+        );
+        audit_is_sentinel(&out);
+
+        // Without a caller result every level is evaluated.
+        let mut out = PodSecurityResult::default();
+        warn_and_audit(&all_equal, &meta, &spec, None, &mut out);
+        let real = aggregate(&evaluate(all_equal.warn, &meta, &spec));
+        assert_eq!(
+            out.warnings,
+            [format!(
+                "would violate PodSecurity \"restricted:v1.30\": {real}"
+            )]
+        );
+    }
+
+    /// The pre-round-2 `is_significant_pod_update` (a `format!`ed key and
+    /// cloned annotation values per container), kept as the reference.
+    fn reference_is_significant_pod_update(new: &Pod, old: &Pod) -> bool {
+        let n = &new.spec;
+        let o = &old.spec;
+        let nc = n.containers.as_deref().unwrap_or_default();
+        let oc = o.containers.as_deref().unwrap_or_default();
+        if nc.len() != oc.len()
+            || n.init_containers.len() != o.init_containers.len()
+            || n.ephemeral_containers.len() != o.ephemeral_containers.len()
+        {
+            return true;
+        }
+        let seccomp_key =
+            |name: &str| format!("container.seccomp.security.alpha.kubernetes.io/{name}");
+        let ann = |p: &Pod, k: &str| -> Option<String> {
+            p.metadata
+                .annotations
+                .as_ref()
+                .and_then(|m| m.get(k).cloned())
+        };
+        let differs = |a: &str, b: &str, name: &str| {
+            a != b || ann(new, &seccomp_key(name)) != ann(old, &seccomp_key(name))
+        };
+        nc.iter()
+            .zip(oc)
+            .chain(n.init_containers.iter().zip(&o.init_containers))
+            .any(|(a, b)| differs(&a.image, &b.image, &a.name))
+            || n.ephemeral_containers
+                .iter()
+                .zip(&o.ephemeral_containers)
+                .any(|(a, b)| {
+                    differs(
+                        &a.ephemeral_container_common.image,
+                        &b.ephemeral_container_common.image,
+                        &a.ephemeral_container_common.name,
+                    )
+                })
+    }
+
+    #[test]
+    fn significant_pod_update_matches_reference() {
+        let c = |name: &str, image: &str| Container {
+            name: name.to_owned(),
+            image: image.to_owned(),
+            ..Container::default()
+        };
+        let ec = |name: &str, image: &str| rk_api_core::EphemeralContainer {
+            ephemeral_container_common: rk_api_core::EphemeralContainerCommon {
+                name: name.to_owned(),
+                image: image.to_owned(),
+                ..rk_api_core::EphemeralContainerCommon::default()
+            },
+            ..rk_api_core::EphemeralContainer::default()
+        };
+        let pod = |image: &str, annotations: Option<&[(&str, &str)]>| Pod {
+            metadata: ObjectMeta {
+                annotations: annotations.map(|a| {
+                    a.iter()
+                        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                        .collect()
+                }),
+                ..ObjectMeta::default()
+            },
+            spec: PodSpec {
+                containers: Some(vec![c("app", image), c("side", "s:1")]),
+                init_containers: vec![c("init", "i:1")],
+                ephemeral_containers: vec![ec("debug", "d:1")],
+                ..PodSpec::default()
+            },
+            ..Pod::default()
+        };
+        let key = |name: &str| format!("{SECCOMP_CONTAINER_ANNOTATION_PREFIX}{name}");
+        let (app, init, debug) = (key("app"), key("init"), key("debug"));
+        let annotation_sets: [Option<Vec<(&str, &str)>>; 7] = [
+            None,
+            Some(Vec::new()),
+            Some(vec![("other", "x")]),
+            Some(vec![(app.as_str(), "runtime/default")]),
+            Some(vec![(app.as_str(), "unconfined")]),
+            Some(vec![(init.as_str(), "runtime/default")]),
+            Some(vec![(debug.as_str(), "unconfined"), ("other", "y")]),
+        ];
+        let mut cases = 0;
+        for image in ["a:1", "a:2"] {
+            for new_ann in &annotation_sets {
+                for old_ann in &annotation_sets {
+                    let new = pod(image, new_ann.as_deref());
+                    let old = pod("a:1", old_ann.as_deref());
+                    assert_eq!(
+                        is_significant_pod_update(&new, &old),
+                        reference_is_significant_pod_update(&new, &old),
+                        "image={image} new={new_ann:?} old={old_ann:?}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 98);
+        let mut fewer = pod("a:1", None);
+        fewer.spec.ephemeral_containers.clear();
+        assert!(is_significant_pod_update(&fewer, &pod("a:1", None)));
+        let mut debug_image = pod("a:1", None);
+        debug_image.spec.ephemeral_containers = vec![ec("debug", "d:2")];
+        assert!(is_significant_pod_update(&debug_image, &pod("a:1", None)));
     }
 
     #[test]

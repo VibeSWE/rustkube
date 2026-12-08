@@ -2621,3 +2621,716 @@ fn json_patch_v4_upstream_differential_corpus() {
         }
     }
 }
+
+/// Server-side apply / `managedFields` tracking: per-thread allocation
+/// probes of the hot paths (every write runs `smd::track_update`, every
+/// apply runs `smd::apply`) and a golden digest of their exact output
+/// (`managedFields` entries and `FieldsV1` bytes, merged objects, conflict
+/// and decode error messages) over a varied apply / update fixture.
+mod ssa_perf {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::hint::black_box;
+
+    use rk_api_apps::apps_v1::Deployment;
+    use rk_api_core::core_v1::ConfigMap;
+    use rk_api_meta::schema::Message;
+    use rk_api_meta::{FieldsV1, ManagedFieldsEntry, Time};
+    use rk_ssa::smd::{
+        self, Applied, FieldScope, FieldSet, SsaError, Target, Tracked, UpdateInput, Value,
+    };
+    use rk_ssa::{MessageDescriptor, ParseLimits};
+
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// `CountingAlloc`, counted per thread (libtest's other test threads
+    /// never pollute a measurement).
+    struct CountingAlloc;
+
+    #[inline]
+    fn record() {
+        if let Ok(()) = COUNTING.try_with(|on| {
+            if on.get() {
+                if let Ok(()) = ALLOCS.try_with(|c| c.set(c.get().saturating_add(1))) {}
+            }
+        }) {}
+    }
+
+    // SAFETY: Delegates directly to `std::alloc::System` while recording
+    // per-thread allocation counts via re-entrancy-safe TLS `Cell` counters.
+    #[allow(unsafe_code)]
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            record();
+            // SAFETY: Delegates directly to `System`.
+            unsafe { System.alloc(l) }
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            // SAFETY: Delegates directly to `System`.
+            unsafe { System.dealloc(p, l) }
+        }
+
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            record();
+            // SAFETY: Delegates directly to `System`.
+            unsafe { System.alloc_zeroed(l) }
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
+            record();
+            // SAFETY: Delegates directly to `System`.
+            unsafe { System.realloc(p, l, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static A: CountingAlloc = CountingAlloc;
+
+    /// Heap allocations (alloc + alloc_zeroed + realloc) `f` makes on this
+    /// thread.
+    fn allocs_of(f: impl FnOnce()) -> usize {
+        ALLOCS.with(|c| c.set(0));
+        COUNTING.with(|on| on.set(true));
+        f();
+        COUNTING.with(|on| on.set(false));
+        ALLOCS.with(Cell::get)
+    }
+
+    const NOW: i64 = 1_700_000_000;
+
+    fn v(j: &str) -> Value {
+        Value::from_json(j.as_bytes(), ParseLimits::default())
+            .unwrap_or_else(|e| panic!("bad fixture {j}: {e}"))
+    }
+
+    fn desc<M: Message>() -> MessageDescriptor {
+        MessageDescriptor::builtin::<M>().expect("builtin descriptor")
+    }
+
+    fn cm_target(manager: &str, now: i64) -> Target<'_> {
+        Target {
+            descriptor: desc::<ConfigMap>(),
+            api_version: "v1",
+            kind: "ConfigMap",
+            manager,
+            subresource: "",
+            scope: FieldScope::All,
+            now: Time::from_unix_seconds(now),
+            empty: None,
+            registry: None,
+        }
+    }
+
+    fn deploy_target<'a>(manager: &'a str, sub: &'a str, now: i64) -> Target<'a> {
+        Target {
+            descriptor: desc::<Deployment>(),
+            api_version: "apps/v1",
+            kind: "Deployment",
+            manager,
+            subresource: sub,
+            scope: if sub == "status" {
+                FieldScope::Only(&["status"])
+            } else {
+                FieldScope::Exclude(&["status"])
+            },
+            now: Time::from_unix_seconds(now),
+            empty: None,
+            registry: None,
+        }
+    }
+
+    fn entry(manager: &str, operation: &str, api_version: &str, raw: &[u8]) -> ManagedFieldsEntry {
+        ManagedFieldsEntry {
+            manager: manager.to_owned(),
+            operation: operation.to_owned(),
+            api_version: api_version.to_owned(),
+            time: Some(Time::from_unix_seconds(NOW - 100)),
+            fields_type: "FieldsV1".to_owned(),
+            fields_v1: Some(FieldsV1::new(raw.to_vec())),
+            subresource: String::new(),
+        }
+    }
+
+    /// `metadata.managedFields` as the apiserver's unstructured conversion
+    /// carries it (the tracked values are full objects).
+    fn mf_value(mf: &[ManagedFieldsEntry]) -> Value {
+        Value::List(
+            mf.iter()
+                .map(|e| {
+                    let mut m = BTreeMap::new();
+                    let s = |x: &str| Value::Str(x.to_owned());
+                    m.insert("manager".to_owned(), s(e.manager.as_str()));
+                    m.insert("operation".to_owned(), s(e.operation.as_str()));
+                    m.insert("apiVersion".to_owned(), s(e.api_version.as_str()));
+                    m.insert("fieldsType".to_owned(), s(e.fields_type.as_str()));
+                    m.insert("time".to_owned(), s("2023-11-14T22:13:20Z"));
+                    if !e.subresource.is_empty() {
+                        m.insert("subresource".to_owned(), s(e.subresource.as_str()));
+                    }
+                    if let Some(f) = &e.fields_v1 {
+                        let fv = Value::from_json(f.raw(), ParseLimits::default())
+                            .unwrap_or(Value::Null);
+                        m.insert("fieldsV1".to_owned(), fv);
+                    }
+                    Value::Map(m)
+                })
+                .collect(),
+        )
+    }
+
+    /// `obj` with `metadata.uid` = `uid` (when non-empty) and
+    /// `metadata.managedFields` = `mf` (when non-empty).
+    fn object(obj: &Value, uid: &str, mf: &[ManagedFieldsEntry]) -> Value {
+        let mut o = obj.clone();
+        if let Some(meta) = o
+            .as_map_mut()
+            .and_then(|m| m.get_mut("metadata"))
+            .and_then(Value::as_map_mut)
+        {
+            if !uid.is_empty() {
+                meta.insert("uid".to_owned(), Value::Str(uid.to_owned()));
+            }
+            if !mf.is_empty() {
+                meta.insert("managedFields".to_owned(), mf_value(mf));
+            }
+        }
+        o
+    }
+
+    /// Sets `path` (map keys) of `obj` to `val`, creating maps on the way.
+    fn set(obj: &mut Value, path: &[&str], val: Value) {
+        let Some((last, dirs)) = path.split_last() else {
+            *obj = val;
+            return;
+        };
+        let mut cur = obj;
+        for d in dirs {
+            let m = cur.as_map_mut().expect("map on path");
+            cur = m
+                .entry((*d).to_owned())
+                .or_insert_with(|| Value::Map(BTreeMap::new()));
+        }
+        cur.as_map_mut()
+            .expect("map at path")
+            .insert((*last).to_owned(), val);
+    }
+
+    /// FNV-1a 64 over a length-prefixed transcript.
+    struct Fnv(u64);
+
+    impl Fnv {
+        fn new() -> Self {
+            Self(0xcbf2_9ce4_8422_2325)
+        }
+
+        fn bytes(&mut self, b: &[u8]) {
+            for &x in b {
+                self.0 ^= u64::from(x);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+
+        fn field(&mut self, b: &[u8]) {
+            self.bytes(&u64::try_from(b.len()).unwrap().to_le_bytes());
+            self.bytes(b);
+        }
+
+        fn managed(&mut self, mf: &[ManagedFieldsEntry]) {
+            self.field(b"managedFields");
+            self.bytes(&u64::try_from(mf.len()).unwrap().to_le_bytes());
+            for e in mf {
+                self.field(e.manager.as_bytes());
+                self.field(e.operation.as_bytes());
+                self.field(e.api_version.as_bytes());
+                self.bytes(&e.time.map_or(i64::MIN, |t| t.unix_seconds()).to_le_bytes());
+                self.field(e.fields_type.as_bytes());
+                self.field(e.fields_v1.as_ref().map_or(&b"<none>"[..], FieldsV1::raw));
+                self.field(e.subresource.as_bytes());
+            }
+        }
+
+        fn error(&mut self, e: &SsaError) {
+            self.field(b"error");
+            self.field(e.to_string().as_bytes());
+            for c in smd::conflicts_of(e) {
+                self.field(c.manager.as_bytes());
+                self.field(c.path.as_bytes());
+            }
+        }
+
+        /// Hashes an apply outcome; returns the new `(object, managedFields)`
+        /// on success.
+        fn applied(
+            &mut self,
+            r: Result<Applied, SsaError>,
+        ) -> Option<(Value, Vec<ManagedFieldsEntry>)> {
+            match r {
+                Ok(a) => {
+                    self.field(b"applied");
+                    self.field(&a.object.to_json());
+                    self.bytes(&[u8::from(a.changed)]);
+                    self.managed(&a.managed_fields);
+                    Some((a.object, a.managed_fields))
+                }
+                Err(e) => {
+                    self.error(&e);
+                    None
+                }
+            }
+        }
+
+        fn tracked(&mut self, t: &Tracked) -> Option<Vec<ManagedFieldsEntry>> {
+            match t {
+                Tracked::Managed(mf) => {
+                    self.managed(mf);
+                    Some(mf.clone())
+                }
+                Tracked::Untouched => {
+                    self.field(b"untouched");
+                    None
+                }
+            }
+        }
+    }
+
+    fn cm_config(data: &str, labels: &str) -> Value {
+        v(&format!(
+            r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns","labels":{labels}}},"data":{data}}}"#
+        ))
+    }
+
+    /// The ConfigMap half of the golden transcript: legacy object, conflicts
+    /// (single and multi), force, shared ownership, pruning, updates with
+    /// echoed / reset / empty / undecodable managed fields, a malformed and
+    /// a duplicate-key `FieldsV1`, and the update-manager cap.
+    fn golden_configmap(h: &mut Fnv) {
+        let legacy = object(
+            &v(
+                r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"},"data":{"legacy":"1","x":"0"}}"#,
+            ),
+            "u1",
+            &[],
+        );
+        let c1 = cm_config(
+            r#"{"x":"1","y":"2","we\"ird<&>":"\u00e9\u2028","esc\\aped":"tab\t"}"#,
+            r#"{"a":"1","app.kubernetes.io/name":"web"}"#,
+        );
+        // before-first-apply owns `x`: a conflict, then forced.
+        h.applied(smd::apply(&cm_target("m1", NOW), &legacy, &[], &c1, false));
+        let Some((o1, mf1)) = h.applied(smd::apply(&cm_target("m1", NOW), &legacy, &[], &c1, true))
+        else {
+            return;
+        };
+        let live1 = object(&o1, "u1", &mf1);
+        // Two conflicts with m1 (multi-line message), then shared ownership.
+        let c2 = cm_config(r#"{"x":"9","y":"2"}"#, r#"{"a":"2"}"#);
+        h.applied(smd::apply(
+            &cm_target("m2", NOW + 1),
+            &live1,
+            &mf1,
+            &c2,
+            false,
+        ));
+        let c2b = cm_config(r#"{"y":"2","z":"3"}"#, r#"{"b":"1"}"#);
+        let Some((o2, mf2)) = h.applied(smd::apply(
+            &cm_target("m2", NOW + 2),
+            &live1,
+            &mf1,
+            &c2b,
+            false,
+        )) else {
+            return;
+        };
+        let live2 = object(&o2, "u1", &mf2);
+        // m1 drops `y` (co-owned: kept) and the odd keys (pruned).
+        let c3 = cm_config(r#"{"x":"1"}"#, r#"{"a":"1"}"#);
+        let Some((o3, mf3)) = h.applied(smd::apply(
+            &cm_target("m1", NOW + 3),
+            &live2,
+            &mf2,
+            &c3,
+            false,
+        )) else {
+            return;
+        };
+        let live3 = object(&o3, "u1", &mf3);
+        // A plain update echoing the live managed fields.
+        let mut new3 = live3.clone();
+        set(&mut new3, &["data", "x"], Value::Str("edited".to_owned()));
+        set(&mut new3, &["data", "w"], Value::Int(-7));
+        set(
+            &mut new3,
+            &["metadata", "labels", "c"],
+            Value::Str("3".to_owned()),
+        );
+        let t = cm_target("kube-controller", NOW + 4);
+        let input = UpdateInput {
+            live: &live3,
+            live_managed: &mf3,
+            live_uid: "u1",
+            new: &new3,
+            new_managed: &mf3,
+        };
+        let mf4 = h
+            .tracked(&smd::track_update(&t, &input))
+            .unwrap_or_default();
+        // A reset (`[{}]`) and an empty request list.
+        let reset = smd::reset_marker();
+        let none: &[ManagedFieldsEntry] = &[];
+        for nm in [&reset[..], none] {
+            let input = UpdateInput {
+                live: &live3,
+                live_managed: &mf3,
+                live_uid: "u1",
+                new: &new3,
+                new_managed: nm,
+            };
+            h.tracked(&smd::track_update(&t, &input));
+        }
+        // Create (no uid, no live managed fields).
+        let empty = v("{}");
+        let input = UpdateInput {
+            live: &empty,
+            live_managed: &[],
+            live_uid: "",
+            new: &new3,
+            new_managed: &[],
+        };
+        h.tracked(&smd::track_update(&t, &input));
+        // Malformed and duplicate-key `FieldsV1`.
+        let bad = [entry("old", "Update", "v1", br#"{"zz":{},"f-data":{}}"#)];
+        let input = UpdateInput {
+            live: &live3,
+            live_managed: &bad,
+            live_uid: "u1",
+            new: &new3,
+            new_managed: &[],
+        };
+        h.tracked(&smd::track_update(&t, &input));
+        h.applied(smd::apply(&cm_target("m1", NOW), &live3, &bad, &c3, false));
+        let dup = [entry(
+            "old",
+            "Update",
+            "v1",
+            br#"{"f:data":{"f:x":{}},"f:data":{"f:y":{},"f:z":{},".":{}},"x:future":{}}"#,
+        )];
+        h.applied(smd::apply(
+            &cm_target("m4", NOW + 5),
+            &object(&o3, "u1", &dup),
+            &dup,
+            &cm_config(r#"{"x":"1","y":"other","z":"3"}"#, "{}"),
+            false,
+        ));
+        golden_cap_managers(h, object(&new3, "u1", &mf4), mf4);
+    }
+
+    /// More than `MAX_UPDATE_MANAGERS` updaters: `ancient-changes`.
+    fn golden_cap_managers(h: &mut Fnv, mut live: Value, mut mf: Vec<ManagedFieldsEntry>) {
+        for i in 0..13_i64 {
+            let manager = format!("mgr-{i:02}");
+            let mut new = live.clone();
+            let key = format!("k{i}");
+            set(&mut new, &["data", key.as_str()], Value::Str(i.to_string()));
+            let t = cm_target(&manager, NOW + 10 + (i % 4));
+            let input = UpdateInput {
+                live: &live,
+                live_managed: &mf,
+                live_uid: "u1",
+                new: &new,
+                new_managed: &mf,
+            };
+            let Some(next) = h.tracked(&smd::track_update(&t, &input)) else {
+                return;
+            };
+            mf = next;
+            live = object(&new, "u1", &mf);
+        }
+    }
+
+    const DEPLOY_SPEC: &str = r#"{"replicas":3,"selector":{"matchLabels":{"app":"web"}},"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":"25%","maxUnavailable":1}},"template":{"metadata":{"labels":{"app":"web","tier":"fe"},"annotations":{"checksum/config":"abc"}},"spec":{"containers":[{"name":"app","image":"nginx:1.25","args":["--port","80"],"ports":[{"containerPort":80,"protocol":"TCP","name":"http"},{"containerPort":443,"name":"https"}],"env":[{"name":"A","value":"1"},{"name":"B","value":"two"},{"name":"C","valueFrom":{"fieldRef":{"fieldPath":"metadata.name"}}}],"resources":{"limits":{"cpu":"500m","memory":"128Mi"},"requests":{"cpu":"100m"}},"volumeMounts":[{"name":"cfg","mountPath":"/etc/cfg","readOnly":true}]},{"name":"sidecar","image":"envoy:1.30","ports":[{"containerPort":9901,"protocol":"TCP"}]}],"volumes":[{"name":"cfg","configMap":{"name":"web-cfg"}}],"tolerations":[{"key":"k","operator":"Exists","effect":"NoSchedule"}]}}}"#;
+
+    fn deploy_config(spec: &str) -> Value {
+        v(&format!(
+            r#"{{"apiVersion":"apps/v1","kind":"Deployment","metadata":{{"name":"web","namespace":"ns","labels":{{"app":"web"}},"finalizers":["example.com/x","example.com/y"]}},"spec":{spec}}}"#
+        ))
+    }
+
+    /// A deployment created by `deployer`'s apply, then given a status by
+    /// the controller: `(live object with managed fields, managed fields)`.
+    fn deploy_fixture() -> (Value, Vec<ManagedFieldsEntry>) {
+        let empty = v("{}");
+        let a = smd::apply(
+            &deploy_target("deployer", "", NOW),
+            &empty,
+            &[],
+            &deploy_config(DEPLOY_SPEC),
+            false,
+        )
+        .unwrap_or_else(|e| panic!("fixture apply: {e}"));
+        let live = object(&a.object, "u-d", &a.managed_fields);
+        let mut new = live.clone();
+        set(
+            &mut new,
+            &["status"],
+            v(
+                r#"{"replicas":3,"readyReplicas":2,"observedGeneration":1,"conditions":[{"type":"Available","status":"True","reason":"MinimumReplicasAvailable"},{"type":"Progressing","status":"True"}]}"#,
+            ),
+        );
+        let input = UpdateInput {
+            live: &live,
+            live_managed: &a.managed_fields,
+            live_uid: "u-d",
+            new: &new,
+            new_managed: &a.managed_fields,
+        };
+        let t = deploy_target("kube-controller-manager", "status", NOW + 1);
+        let Tracked::Managed(mf) = smd::track_update(&t, &input) else {
+            panic!("fixture status update untouched");
+        };
+        (object(&new, "u-d", &mf), mf)
+    }
+
+    /// The Deployment half: a `kubectl` apply over a client-side-applied
+    /// legacy object (`last-applied-configuration` bridging), status
+    /// tracking, re-apply with pruning, keyed / set conflicts, typed
+    /// conversion errors and a plain update.
+    fn golden_deployment(h: &mut Fnv) {
+        let spec0 = r#"{"replicas":1,"selector":{"matchLabels":{"app":"web"}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[{"name":"app","image":"nginx:1.24"}]}}}"#;
+        let csa = format!(
+            r#"{{"apiVersion":"apps/v1","kind":"Deployment","metadata":{{"name":"web","namespace":"ns"}},"spec":{spec0}}}"#
+        );
+        let mut legacy = object(&v(&csa), "u-d", &[]);
+        set(
+            &mut legacy,
+            &[
+                "metadata",
+                "annotations",
+                "kubectl.kubernetes.io/last-applied-configuration",
+            ],
+            Value::Str(csa),
+        );
+        let config = deploy_config(DEPLOY_SPEC);
+        let Some((o1, mf1)) = h.applied(smd::apply(
+            &deploy_target("kubectl", "", NOW),
+            &legacy,
+            &[],
+            &config,
+            false,
+        )) else {
+            return;
+        };
+        let live1 = object(&o1, "u-d", &mf1);
+        let mut new1 = live1.clone();
+        set(&mut new1, &["status", "replicas"], Value::Int(3));
+        set(
+            &mut new1,
+            &["status", "observedGeneration"],
+            Value::Float(1.5),
+        );
+        let input = UpdateInput {
+            live: &live1,
+            live_managed: &mf1,
+            live_uid: "u-d",
+            new: &new1,
+            new_managed: &mf1,
+        };
+        let t = deploy_target("kube-controller-manager", "status", NOW + 1);
+        let mf2 = h
+            .tracked(&smd::track_update(&t, &input))
+            .unwrap_or_default();
+        let live2 = object(&new1, "u-d", &mf2);
+        // Re-apply: drop env `B`, the sidecar and a finalizer; bump image.
+        let spec3 = DEPLOY_SPEC
+            .replace(r#",{"name":"B","value":"two"}"#, "")
+            .replace("nginx:1.25", "nginx:1.26")
+            .replace(
+                r#",{"name":"sidecar","image":"envoy:1.30","ports":[{"containerPort":9901,"protocol":"TCP"}]}"#,
+                "",
+            );
+        let mut c3 = deploy_config(&spec3);
+        set(
+            &mut c3,
+            &["metadata", "finalizers"],
+            v(r#"["example.com/x"]"#),
+        );
+        let Some((o3, mf3)) = h.applied(smd::apply(
+            &deploy_target("kubectl", "", NOW + 2),
+            &live2,
+            &mf2,
+            &c3,
+            false,
+        )) else {
+            return;
+        };
+        let live3 = object(&o3, "u-d", &mf3);
+        // Another applier: keyed-list and set conflicts, then forced.
+        let mut c4 = deploy_config(
+            r#"{"template":{"spec":{"containers":[{"name":"app","image":"nginx:evil","ports":[{"containerPort":80,"protocol":"TCP","hostPort":8080}]}]}}}"#,
+        );
+        set(
+            &mut c4,
+            &["metadata", "finalizers"],
+            v(r#"["example.com/x","example.com/z"]"#),
+        );
+        for force in [false, true] {
+            h.applied(smd::apply(
+                &deploy_target("helm", "", NOW + 3),
+                &live3,
+                &mf3,
+                &c4,
+                force,
+            ));
+        }
+        // An invalid configuration (typed conversion errors).
+        let bad = deploy_config(
+            r#"{"replicas":"three","bogus":1,"template":{"spec":{"containers":[{"name":"a"},{"name":"a"},{"image":"x"}]}}}"#,
+        );
+        h.applied(smd::apply(
+            &deploy_target("helm", "", NOW + 3),
+            &live3,
+            &mf3,
+            &bad,
+            false,
+        ));
+        // A plain update of the fixture deployment.
+        let (live, mf) = deploy_fixture();
+        let mut new = live.clone();
+        set(&mut new, &["spec", "replicas"], Value::Int(5));
+        set(
+            &mut new,
+            &["metadata", "labels", "rev"],
+            Value::Str("2".to_owned()),
+        );
+        let input = UpdateInput {
+            live: &live,
+            live_managed: &mf,
+            live_uid: "u-d",
+            new: &new,
+            new_managed: &mf,
+        };
+        h.tracked(&smd::track_update(
+            &deploy_target("hpa", "", NOW + 4),
+            &input,
+        ));
+    }
+
+    /// Byte identity of the whole SSA / tracking surface across perf work.
+    #[test]
+    fn ssa_managed_fields_golden_digest() {
+        let mut h = Fnv::new();
+        golden_configmap(&mut h);
+        golden_deployment(&mut h);
+        let (live, mf) = deploy_fixture();
+        h.field(&live.to_json());
+        h.managed(&mf);
+        // `FieldsV1` decode / encode round trip of every entry.
+        for e in &mf {
+            let raw = e.fields_v1.as_ref().map_or(&b""[..], FieldsV1::raw);
+            match FieldSet::from_fields_v1(raw) {
+                Ok(s) => {
+                    h.field(&s.to_fields_v1());
+                    for p in s.paths() {
+                        h.field(p.to_string().as_bytes());
+                    }
+                }
+                Err(e) => h.field(e.as_bytes()),
+            }
+        }
+        h.field(&smd::field_set(desc::<Deployment>(), &live).to_fields_v1());
+        const GOLDEN: u64 = 0; // owner pins from 87613e85
+        assert_eq!(h.0, GOLDEN, "SSA golden digest = {:#018x}", h.0);
+    }
+
+    /// Allocations of one `track_update` (every non-apply write): an
+    /// HPA-style replicas bump by a plain PUT echoing the live managed
+    /// fields, values carrying `metadata.managedFields` like the apiserver's.
+    #[test]
+    fn probe_track_update_allocs() {
+        let (live, mf) = deploy_fixture();
+        let mut new = live.clone();
+        set(&mut new, &["spec", "replicas"], Value::Int(5));
+        let t = deploy_target("hpa", "", NOW + 4);
+        let input = UpdateInput {
+            live: &live,
+            live_managed: &mf,
+            live_uid: "u-d",
+            new: &new,
+            new_managed: &mf,
+        };
+        let Tracked::Managed(warm) = smd::track_update(&t, &input) else {
+            panic!("untouched");
+        };
+        assert!(!warm.is_empty());
+        let n = allocs_of(|| {
+            black_box(smd::track_update(&t, black_box(&input)));
+        });
+        const TRACK_UPDATE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= TRACK_UPDATE_ALLOCS_BUDGET,
+            "TRACK_UPDATE_ALLOCS measured {n}"
+        );
+    }
+
+    /// Allocations of a steady-state re-apply of an unchanged configuration
+    /// (the prune pass runs: the manager applied before).
+    #[test]
+    fn probe_apply_reapply_allocs() {
+        let (live, mf) = deploy_fixture();
+        let config = deploy_config(DEPLOY_SPEC);
+        let t = deploy_target("deployer", "", NOW + 5);
+        let warm =
+            smd::apply(&t, &live, &mf, &config, false).unwrap_or_else(|e| panic!("re-apply: {e}"));
+        assert!(!warm.managed_fields.is_empty());
+        let n = allocs_of(|| {
+            black_box(smd::apply(&t, black_box(&live), &mf, &config, false).is_ok());
+        });
+        const APPLY_REAPPLY_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= APPLY_REAPPLY_ALLOCS_BUDGET,
+            "APPLY_REAPPLY_ALLOCS measured {n}"
+        );
+    }
+
+    /// Allocations of decoding and re-encoding every `FieldsV1` of the
+    /// fixture (the per-write `managedFields` round trip).
+    #[test]
+    fn probe_fields_v1_round_trip_allocs() {
+        let (_, mf) = deploy_fixture();
+        let raws: Vec<&[u8]> = mf
+            .iter()
+            .filter_map(|e| e.fields_v1.as_ref().map(FieldsV1::raw))
+            .collect();
+        assert!(!raws.is_empty());
+        let n = allocs_of(|| {
+            for raw in &raws {
+                let s = FieldSet::from_fields_v1(black_box(raw)).unwrap_or_default();
+                black_box(s.to_fields_v1());
+            }
+        });
+        const FIELDS_V1_ROUND_TRIP_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= FIELDS_V1_ROUND_TRIP_ALLOCS_BUDGET,
+            "FIELDS_V1_ROUND_TRIP_ALLOCS measured {n}"
+        );
+    }
+
+    /// Allocations of `ToFieldSet` over the fixture deployment.
+    #[test]
+    fn probe_field_set_allocs() {
+        let (live, _) = deploy_fixture();
+        let d = desc::<Deployment>();
+        let n = allocs_of(|| {
+            black_box(smd::field_set(d, black_box(&live)));
+        });
+        const FIELD_SET_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= FIELD_SET_ALLOCS_BUDGET,
+            "FIELD_SET_ALLOCS measured {n}"
+        );
+    }
+}

@@ -244,6 +244,7 @@ fn prepare_parse_doc<'a>(
     })?;
 
     scratch.reset();
+    presize_scratch(scratch, input);
 
     // Heuristic pre-sizing cuts arena reallocations to ~4 total calls for typical CRDs.
     let est_nodes = (input.len() / 16).max(8).min(limits.max_nodes);
@@ -259,6 +260,47 @@ fn prepare_parse_doc<'a>(
         root: NodeId(0),
     };
     Ok((text, doc))
+}
+
+/// Inputs shorter than this (and non-object inputs) keep a fresh [`ParseScratch`]
+/// lazily sized: scalars and tiny literals never touch most scratch buffers.
+const SCRATCH_PRESIZE_MIN_INPUT: usize = 256;
+/// Container nesting frames reserved up front for non-trivial inputs.
+const SCRATCH_PRESIZE_FRAMES: usize = 16;
+/// Pending array elements (summed over all open arrays) reserved up front.
+const SCRATCH_PRESIZE_ELEMS: usize = 32;
+/// Pending object fields (summed over all open objects) reserved up front.
+const SCRATCH_PRESIZE_FIELDS: usize = 64;
+/// Object-key decode buffer bytes reserved up front.
+const SCRATCH_PRESIZE_KEY_BYTES: usize = 64;
+
+// Reserved sizes stay far below the 64 KiB retention cap enforced by `reset`.
+const _: () =
+    assert!(SCRATCH_PRESIZE_FRAMES * core::mem::size_of::<Frame>() <= SCRATCH_MAX_RETAINED_BYTES);
+const _: () = assert!(
+    SCRATCH_PRESIZE_FIELDS * core::mem::size_of::<ObjectEntry>() <= SCRATCH_MAX_RETAINED_BYTES
+);
+
+/// Gives a fresh (zero-capacity) [`ParseScratch`] one right-sized allocation per hot
+/// buffer instead of several doubling reallocations each (one-shot [`DynDoc::parse`],
+/// `rk-schema` `decode_and_prune`) when the input is a non-trivial JSON object (every
+/// Kubernetes object body). `Vec::reserve` is a no-op once a reused scratch already
+/// holds this much, so steady-state reuse stays allocation-free.
+fn presize_scratch(scratch: &mut ParseScratch, input: &[u8]) {
+    if input.len() < SCRATCH_PRESIZE_MIN_INPUT {
+        return;
+    }
+    let first = input
+        .iter()
+        .copied()
+        .find(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    if first != Some(b'{') {
+        return;
+    }
+    scratch.frames.reserve(SCRATCH_PRESIZE_FRAMES);
+    scratch.pending_elements.reserve(SCRATCH_PRESIZE_ELEMS);
+    scratch.pending_fields.reserve(SCRATCH_PRESIZE_FIELDS);
+    scratch.scratch_key.reserve(SCRATCH_PRESIZE_KEY_BYTES);
 }
 
 struct Parser<'a, G> {

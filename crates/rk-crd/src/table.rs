@@ -2,7 +2,7 @@
 //! (`apiextensions-apiserver/pkg/registry/customresource/tableconvertor`).
 
 use rk_api_meta::Time;
-use rk_dyndoc::DynDoc;
+use rk_dyndoc::{DynDoc, KeepAllGuide, ParseLimits, ParseScratch};
 use rk_wire::table::{CREATION_TIMESTAMP_DESCRIPTION, NAME_DESCRIPTION, human_duration};
 use rk_wire::url::IncludeObject;
 use serde_json::{Map, Value, json};
@@ -88,17 +88,45 @@ fn date_cell(v: &Value, now_unix: i64) -> Value {
     }
 }
 
-/// `cellForJSONValue` (and the string-column JSONPath printer).
-fn cell(c: &PrinterColumn, doc: Option<&DynDoc>, now_unix: i64) -> Value {
+/// Buffers shared by every row (and cell) of one `Table`: the object
+/// re-encoded for JSONPath evaluation, its parser scratch, and one cell
+/// value's canonical encoding. Scoped to a single [`table`] call, so a large
+/// object's capacity is never retained past it.
+#[derive(Default)]
+struct RowScratch {
+    obj: Vec<u8>,
+    parse: ParseScratch,
+    cell: Vec<u8>,
+}
+
+impl RowScratch {
+    /// `obj` as a [`DynDoc`] (what `DynDoc::parse(&serde_json::to_vec(obj)?)`
+    /// returns, through the reused buffers).
+    fn doc_of(&mut self, obj: &Value) -> Option<DynDoc> {
+        self.obj.clear();
+        serde_json::to_writer(&mut self.obj, obj).ok()?;
+        DynDoc::parse_with_scratch(
+            &self.obj,
+            ParseLimits::default(),
+            &mut self.parse,
+            &mut KeepAllGuide,
+        )
+        .ok()
+    }
+}
+
+/// `cellForJSONValue` (and the string-column JSONPath printer); `buf` is
+/// scratch for the value's canonical encoding.
+fn cell(c: &PrinterColumn, doc: Option<&DynDoc>, now_unix: i64, buf: &mut Vec<u8>) -> Value {
     let Some(doc) = doc else {
         return Value::Null;
     };
     let Some(v) = c.path.eval_first(doc) else {
         return Value::Null;
     };
-    let mut buf = Vec::new();
-    doc.encode_node_canonical(v.node_id(), &mut buf);
-    let v: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+    buf.clear();
+    doc.encode_node_canonical(v.node_id(), buf);
+    let v: Value = serde_json::from_slice(buf).unwrap_or(Value::Null);
     cell_for(&c.type_, &v, now_unix)
 }
 
@@ -145,12 +173,19 @@ fn row_object(obj: &Value, opts: &TableOpts<'_>) -> Option<Value> {
 /// One table row of `obj`.
 #[must_use]
 pub fn row(v: &CompiledVersion, obj: &Value, opts: &TableOpts<'_>) -> Value {
+    row_with(v, obj, opts, &mut RowScratch::default())
+}
+
+/// [`row`] through the buffers of the enclosing [`table`].
+fn row_with(v: &CompiledVersion, obj: &Value, opts: &TableOpts<'_>, sc: &mut RowScratch) -> Value {
     let name = obj
         .get("metadata")
         .and_then(|m| m.get("name"))
         .cloned()
         .unwrap_or(Value::Null);
     let mut cells = vec![name];
+    // Name + (Age or the printer columns), sized once.
+    cells.reserve(v.columns.len().max(1));
     if v.columns.is_empty() {
         let ts = obj
             .get("metadata")
@@ -161,12 +196,10 @@ pub fn row(v: &CompiledVersion, obj: &Value, opts: &TableOpts<'_>) -> Value {
     let doc = if v.columns.is_empty() {
         None
     } else {
-        serde_json::to_vec(obj)
-            .ok()
-            .and_then(|b| DynDoc::parse(&b).ok())
+        sc.doc_of(obj)
     };
     for c in &v.columns {
-        cells.push(cell(c, doc.as_ref(), opts.now_unix));
+        cells.push(cell(c, doc.as_ref(), opts.now_unix, &mut sc.cell));
     }
     let mut r = Map::new();
     r.insert("cells".into(), Value::Array(cells));
@@ -188,7 +221,11 @@ pub fn table<'a>(
     meta: &TableListMeta,
     opts: &TableOpts<'_>,
 ) -> Value {
-    let rows: Vec<Value> = items.into_iter().map(|o| row(v, o, opts)).collect();
+    let mut sc = RowScratch::default();
+    let rows: Vec<Value> = items
+        .into_iter()
+        .map(|o| row_with(v, o, opts, &mut sc))
+        .collect();
     let mut lm = Map::new();
     if !meta.resource_version.is_empty() {
         lm.insert(
