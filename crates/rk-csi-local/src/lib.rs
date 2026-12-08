@@ -81,6 +81,7 @@ pub mod proto;
 pub mod publish;
 pub mod recovery;
 mod service;
+pub mod stamp;
 pub mod state;
 pub mod storage;
 pub mod testing;

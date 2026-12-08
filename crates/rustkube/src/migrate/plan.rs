@@ -1298,6 +1298,13 @@ mod f036_tests {
             attrs.get(CTX_ORIGIN).map(String::as_str),
             Some("provisioned")
         );
+        // F-084: what the marker node's driver needs to re-seed its record.
+        for (k, v) in [
+            (rk_csi_local::local_path::CTX_RESTORED_NODE, "node-1"),
+            (rk_csi_local::local_path::CTX_RESTORED_PV_UID, "uid-pv"),
+        ] {
+            assert_eq!(attrs.get(k).map(String::as_str), Some(v), "{k}");
+        }
         assert!(back.spec.persistent_volume_source.local.is_none());
         assert!(back.metadata.annotations.is_none(), "the marker is dropped");
         assert_eq!(back.metadata.uid, "uid-pv");

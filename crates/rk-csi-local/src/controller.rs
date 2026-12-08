@@ -862,6 +862,8 @@ impl LocalDriver {
         (rec.identity, rec.fsid, rec.subvol_uuid) = (identity, fsid, subvol_uuid);
         inner.persist_volume(rec)?;
         staged.fill(inner, &content, "the source volume")?;
+        // F-084: best-effort provisioning stamp (see `crate::stamp`).
+        crate::stamp::write(staged.entry.as_fd(), crate::stamp::XATTR_VOLUME, &rec.id);
         staged.install(&stage, &rec.id, &rec.path)?;
         rec.staging = None;
         if rec.capacity_bytes > 0 {
@@ -977,7 +979,13 @@ impl LocalDriver {
         rec.claim_uid = Some(claim_uid.to_owned());
         rec.uncommitted = false;
         rec.publish_attempted = false;
-        self.inner.persist_volume(&rec)
+        self.inner.persist_volume(&rec)?;
+        // F-084: best-effort PV stamp, written only through the verified
+        // volume fd (see `crate::stamp`).
+        if let Ok(fd) = self.inner.open_volume_source(&rec) {
+            crate::stamp::write(fd.as_fd(), crate::stamp::XATTR_PV_UID, pv_uid);
+        }
+        Ok(())
     }
 
     /// Durably marks an uncommitted provisioned volume as `publish_attempted`

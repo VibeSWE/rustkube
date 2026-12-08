@@ -39,6 +39,14 @@ pub const CTX_BACKEND: &str = "local.csi.rustkube.io/backend";
 pub const CTX_CAPACITY: &str = "local.csi.rustkube.io/capacity-bytes";
 /// Volume-context key carrying the originating PVC UID recorded at creation.
 pub const CTX_CLAIM_UID: &str = "local.csi.rustkube.io/claim-uid";
+/// F-084: volume-context key [`restore_exported_pv`] sets on a PV restored
+/// from an [`EXPORTED_LOCAL_PV_ANNOTATION`] marker: the node the marker names.
+/// Only that node's driver may re-seed the volume's record, and only after
+/// verifying the directory there (see [`crate::stamp`]).
+pub const CTX_RESTORED_NODE: &str = "local.csi.rustkube.io/restored-node";
+/// F-084: volume-context key [`restore_exported_pv`] sets on a restored PV:
+/// its uid (equal to the marker's [`EXPORTED_LOCAL_PV_UID_ANNOTATION`]).
+pub const CTX_RESTORED_PV_UID: &str = "local.csi.rustkube.io/restored-pv-uid";
 /// PV annotation and CSI volume-context key (`"true"`) recording an explicit
 /// operator ownership handoff of an adopted `rancher.io/local-path` directory
 /// to RustKube.
@@ -79,7 +87,10 @@ pub const CTX_OWNERSHIP_HANDOFF: &str = OWNERSHIP_HANDOFF_ANNOTATION;
 /// cannot prove is that the directory holds this volume's data; that is
 /// checked on the marker's node, by `migrate import-snapshot --node-name`
 /// there, and at mount by that node's driver, which serves a `provisioned`
-/// volume only from its own record of that id at that path (F-077). Operators:
+/// volume only from its own record of that id at that path (F-077), and
+/// re-seeds a missing record only after verifying the directory itself
+/// (F-084: its own `<storage root>/volumes/<id>`, see [`crate::stamp`]). A
+/// re-cutover must therefore reuse each node's data-dir path. Operators:
 /// before a re-cutover, audit PV write access on the K3s side and review
 /// `restored_exported_pvs` / `exported_pvs_pending_node_verification` in the
 /// import report.
@@ -223,6 +234,11 @@ pub fn verify_exported_marker(pv: &PersistentVolume) -> Result<Option<ExportedLo
 /// annotations. Everything else (uid, claimRef, node affinity, capacity,
 /// `Retain`, status) is kept.
 ///
+/// F-084: the CSI volume attributes also carry [`CTX_RESTORED_NODE`] (the
+/// marker's node), [`CTX_RESTORED_PV_UID`] (the PV uid) and, when the PV is
+/// bound, [`CTX_CLAIM_UID`] (its claimRef uid), so that node's driver can
+/// re-seed a record it no longer has.
+///
 /// # Errors
 /// `INVALID_ARGUMENT` when the PV carries no marker or a marker that does not
 /// match its spec (see [`verify_exported_marker`]).
@@ -231,11 +247,24 @@ pub fn restore_exported_pv(
     driver_name: &str,
 ) -> Result<PersistentVolume, Status> {
     let m = migrate_pv(pv, driver_name, false)?;
-    if m.exported.is_none() {
+    let Some(exported) = m.exported else {
         return Err(error::invalid(format!(
             "PV {} carries no {EXPORTED_LOCAL_PV_ANNOTATION} marker",
             pv.metadata.name
         )));
+    };
+    let mut csi = m.csi;
+    let attrs = csi.volume_attributes.get_or_insert_with(BTreeMap::new);
+    attrs.insert(CTX_RESTORED_NODE.to_owned(), exported.node);
+    attrs.insert(CTX_RESTORED_PV_UID.to_owned(), pv.metadata.uid.clone());
+    if let Some(claim_uid) = pv
+        .spec
+        .claim_ref
+        .as_ref()
+        .map(|c| c.uid.clone())
+        .filter(|u| !u.is_empty())
+    {
+        attrs.insert(CTX_CLAIM_UID.to_owned(), claim_uid);
     }
     let mut out = pv.clone();
     if let Some(a) = out.metadata.annotations.as_mut() {
@@ -253,7 +282,7 @@ pub fn restore_exported_pv(
     let src = &mut out.spec.persistent_volume_source;
     src.local = None;
     src.host_path = None;
-    src.csi = Some(Box::new(m.csi));
+    src.csi = Some(Box::new(csi));
     Ok(out)
 }
 
