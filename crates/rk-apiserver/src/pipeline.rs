@@ -209,12 +209,13 @@ impl<'a> WriteOpts<'a> {
     }
 }
 
-/// Username of upstream's storage version migrator
-/// (`system:controller:storage-version-migrator-controller`, KEP-4192).
+/// Username of upstream's storage version migrator ServiceAccount
+/// (`kube-system/storage-version-migrator-controller`, KEP-4192, matching
+/// upstream `kube-controller-manager --use-service-account-credentials`).
 /// Its updates are never elided as byte-identical no-ops
 /// ([`WriteOpts::storage_rewrite`]).
 pub const STORAGE_VERSION_MIGRATOR_USER: &str =
-    "system:controller:storage-version-migrator-controller";
+    "system:serviceaccount:kube-system:storage-version-migrator-controller";
 
 /// Extra compare-only store preconditions committed atomically with ONE
 /// create of the object stored under [`Self::key`].

@@ -267,17 +267,23 @@ async fn storage_version_migrations_are_served_and_migrated() {
     handle.shutdown().await.unwrap();
 }
 
-/// V13 is a `FencedGrant` (the role holds cluster-wide `patch`): on the
-/// upgrade from a v12 store, a pre-existing
+/// V13 uses upstream additive `Step::Reconcile` (`RemoveExtraSubjects=false`):
+/// on upgrade from a v12 store, a pre-existing
 /// `ClusterRoleBinding/system:controller:storage-version-migrator-controller`
-/// naming another subject fails the start closed. The marker stays at v12
-/// and the wildcard-`patch` role is never created for that binding.
+/// naming another subject boots cleanly, keeps the extra subject, appends the
+/// upstream `kube-system` ServiceAccount subject, and advances the marker to
+/// latest (`v14`); when the operator sets `autoupdate: "false"`, both the
+/// binding and role stay untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn v13_refuses_a_preexisting_binding_naming_other_subjects() {
+async fn v13_reconciles_preexisting_binding_and_respects_autoupdate_false() {
+    use std::collections::BTreeMap;
+
     use rustkube_server_single::authz::{
-        KEY_RBAC_MIGRATION_MARKER, MIGRATION_V12_CSR_AUTOAPPROVE,
+        KEY_RBAC_MIGRATION_MARKER, KUBE_SYSTEM_SA_NAMESPACE, MIGRATION_V12_CSR_AUTOAPPROVE,
         ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER as ROLE,
+        SA_STORAGE_VERSION_MIGRATOR_CONTROLLER as SA,
     };
+    use rustkube_server_single::rbac_migration::latest_marker;
 
     let dir = TempDir::new().unwrap();
     let durable = || {
@@ -289,8 +295,8 @@ async fn v13_refuses_a_preexisting_binding_naming_other_subjects() {
 
     let h = SingleNodeServer::start(durable()).await.unwrap();
     let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
-    // A v12 store whose operator already bound the (not yet granted) role
-    // name to someone else.
+    // 1. Pre-existing binding with a custom subject + `autoupdate: "false"`:
+    //    V13/V14 reconcile must leave it completely untouched.
     remote
         .delete_typed::<CrbObj>(
             &ctx,
@@ -300,25 +306,22 @@ async fn v13_refuses_a_preexisting_binding_naming_other_subjects() {
         )
         .await
         .unwrap();
-    remote
-        .delete_typed::<CrObj>(
-            &ctx,
-            NamespaceScope::Cluster,
-            ROLE,
-            &DeleteOptions::default(),
-        )
-        .await
-        .unwrap();
-    let foreign = CrbObj(ClusterRoleBinding {
+    let mut opt_out_ann = BTreeMap::new();
+    opt_out_ann.insert(
+        rk_authz::bootstrap::AUTOUPDATE_ANNOTATION.to_owned(),
+        "false".to_owned(),
+    );
+    let opted_out = CrbObj(ClusterRoleBinding {
         type_meta: ClusterRoleBinding::type_meta(),
         metadata: ObjectMeta {
             name: ROLE.to_owned(),
+            annotations: Some(opt_out_ann),
             ..ObjectMeta::default()
         },
         subjects: vec![rk_api_rbac::Subject {
             kind: "User".to_owned(),
             api_group: "rbac.authorization.k8s.io".to_owned(),
-            name: "mallory".to_owned(),
+            name: "custom-operator".to_owned(),
             namespace: String::new(),
         }],
         role_ref: rk_api_rbac::RoleRef {
@@ -328,7 +331,7 @@ async fn v13_refuses_a_preexisting_binding_naming_other_subjects() {
         },
     });
     remote
-        .create_typed(&ctx, &foreign, &CreateOptions::default())
+        .create_typed(&ctx, &opted_out, &CreateOptions::default())
         .await
         .unwrap();
     h.store()
@@ -340,38 +343,63 @@ async fn v13_refuses_a_preexisting_binding_naming_other_subjects() {
         .unwrap();
     h.shutdown().await.unwrap();
 
-    let err = SingleNodeServer::start(durable())
+    let h2 = SingleNodeServer::start(durable()).await.unwrap();
+    let remote2 = RemoteClient::from_kubeconfig_file(h2.kubeconfig_path()).unwrap();
+    let got_opted_out = remote2
+        .get_typed::<CrbObj>(&ctx, NamespaceScope::Cluster, ROLE, &GetOptions::default())
         .await
-        .expect_err("v13 must refuse to grant through a foreign binding");
-    let msg = err.to_string();
-    assert!(
-        msg.contains(ROLE) && msg.contains("conflict"),
-        "error should explain the v13 conflict: {msg}"
+        .unwrap();
+    assert_eq!(
+        got_opted_out.0.subjects, opted_out.0.subjects,
+        "autoupdate=false binding must remain untouched"
+    );
+    assert_eq!(
+        stored_value(h2.store(), KEY_RBAC_MIGRATION_MARKER).await,
+        Some(latest_marker().to_vec()),
     );
 
-    let store_dir = dir.path().join("store");
-    let mut wal_cfg = rk_wal::LinuxStoreConfig::new(store_dir.join("wal"));
-    wal_cfg.allow_volatile = true;
-    wal_cfg.sync = rk_wal::SyncChoice::Fixed(rk_wal::SyncMode::BufferedFdatasync);
-    wal_cfg.geometry = rk_wal::Geometry {
-        segment_len: 4 << 20,
-        slots: 4,
-    };
-    let (store, _) = rk_raft_store::RaftStore::open_linux(
-        wal_cfg,
-        store_dir.join("checkpoints"),
-        rk_raft_store::RaftConfig::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        stored_value(&store, KEY_RBAC_MIGRATION_MARKER).await,
-        Some(MIGRATION_V12_CSR_AUTOAPPROVE.to_vec()),
-        "the v13 marker must not be recorded on conflict"
-    );
-    let role_key = format!("/registry/clusterroles/{ROLE}");
+    // 2. Pre-existing binding WITHOUT autoupdate=false naming an extra subject:
+    //    V13/V14 appends the upstream SA subject and keeps the extra subject.
+    let mut normal = got_opted_out;
+    normal.0.metadata.annotations = None;
+    remote2
+        .update_typed(&ctx, &normal, &UpdateOptions::default())
+        .await
+        .unwrap();
+    h2.store()
+        .txn(TxnRequest::put(
+            KEY_RBAC_MIGRATION_MARKER,
+            MIGRATION_V12_CSR_AUTOAPPROVE.to_vec(),
+        ))
+        .await
+        .unwrap();
+    h2.shutdown().await.unwrap();
+
+    let h3 = SingleNodeServer::start(durable()).await.unwrap();
+    let remote3 = RemoteClient::from_kubeconfig_file(h3.kubeconfig_path()).unwrap();
+    let merged = remote3
+        .get_typed::<CrbObj>(&ctx, NamespaceScope::Cluster, ROLE, &GetOptions::default())
+        .await
+        .unwrap();
     assert!(
-        stored_value(&store, role_key.as_bytes()).await.is_none(),
-        "the wildcard-patch role must not be created behind a foreign binding"
+        merged
+            .0
+            .subjects
+            .iter()
+            .any(|s| s.kind == "User" && s.name == "custom-operator"),
+        "reconcile must preserve existing custom subjects: {:?}",
+        merged.0.subjects
     );
-    store.shutdown();
+    assert!(
+        merged.0.subjects.iter().any(|s| {
+            s.kind == "ServiceAccount" && s.namespace == KUBE_SYSTEM_SA_NAMESPACE && s.name == SA
+        }),
+        "reconcile must append the upstream SA subject: {:?}",
+        merged.0.subjects
+    );
+    assert_eq!(
+        stored_value(h3.store(), KEY_RBAC_MIGRATION_MARKER).await,
+        Some(latest_marker().to_vec()),
+    );
+    h3.shutdown().await.unwrap();
 }

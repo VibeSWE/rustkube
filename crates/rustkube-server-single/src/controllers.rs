@@ -10,7 +10,7 @@
 //!   consistent revision, retrying failed refreshes with bounded exponential
 //!   backoff (`50ms..2s`) via a `dirty` flag, and degrading `/readyz` while
 //!   refresh fails.
-//! * **Node Lifecycle / Taint Reconciler** (`system:controller:node-controller`):
+//! * **Node Lifecycle / Taint Reconciler** (`kube-system/node-controller` ServiceAccount):
 //!   assigns `spec.podCIDR` from `--pod-cidr` and cordons abandoned former
 //!   Nodes (name `!= local_node_name` outside agent-join mode) with
 //!   `spec.unschedulable = true`. With `--no-controllers`
@@ -38,7 +38,7 @@
 //!   and the local Node's
 //!   startup fallback in `wait_node_schedulable`
 //!   ([`clear_ready_node_not_ready_taint`]).
-//! * **Default ServiceAccount Controller** (`system:controller:serviceaccount-controller`):
+//! * **Default ServiceAccount Controller** (`kube-system/service-account-controller` ServiceAccount):
 //!   watches BOTH `Namespaces` and `ServiceAccounts` (recreating `default` if
 //!   deleted in an active namespace) and retries failed creates with bounded
 //!   exponential backoff.

@@ -10,8 +10,10 @@
 //!   (`namespaces`, `serviceaccounts`, `services`).
 //! * `system:rk-rbac-syncer` — read-only `get/list/watch` on the four
 //!   `rbac.authorization.k8s.io` resources only.
-//! * `system:controller:node-controller` — `nodes`, `nodes/status`, `events` only.
-//! * `system:controller:serviceaccount-controller` — `get/list/watch` on
+//! * `system:serviceaccount:kube-system:node-controller` (upstream's
+//!   `system:controller:node-controller` binding) — `nodes`, `nodes/status`,
+//!   `events` only.
+//! * `system:serviceaccount:kube-system:service-account-controller` — `get/list/watch` on
 //!   `namespaces` and `get/list/watch/create` on `serviceaccounts` only.
 //! * `system:node:<node-name>` — unrestricted cluster-wide `secrets` /
 //!   `configmaps` / `persistentvolumeclaims` / `persistentvolumes` reads are
@@ -37,7 +39,9 @@ use rk_authz::{
     Decision as RbacDecision, NodeAuthorizer, NodeGraph, NodeScope, RbacAuthorizer,
     RbacObjectCache, ResourceAttrs, SnapshotStore, Target, UserInfo, bootstrap as rbac_bootstrap,
 };
-use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity, NODE_USER_PREFIX};
+use rk_client_api::{
+    GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_SERVICE_ACCOUNTS, Identity, NODE_USER_PREFIX,
+};
 use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 
 use crate::error::{ServerError, err_auth, err_storage};
@@ -300,15 +304,21 @@ pub const MIGRATION_V11_CONTROLLERS_REST: &[u8] = b"v11-controllers-rest";
 /// deleted target is skipped with a warning. Administrator revocations are
 /// preserved, as before.
 pub const MIGRATION_V12_CSR_AUTOAPPROVE: &[u8] = b"v12-csr-autoapprove";
-/// Migration marker (current): on top of [`MIGRATION_V12_CSR_AUTOAPPROVE`],
+/// Migration marker: on top of [`MIGRATION_V12_CSR_AUTOAPPROVE`],
 /// the storage version migrator
 /// ([`rk_controller_manager::storageversionmigrator`], KEP-4192, GA and
 /// default-on upstream in v1.37) was granted upstream's
 /// `system:controller:storage-version-migrator-controller` role and binding
-/// ([`storage_version_migrator_controller_cluster_role`]) once — the V7 /
-/// V9 / V10 pattern: its own identity, never a patch of a shared role.
-/// Administrator deletions and customisations are preserved, as before.
+/// ([`storage_version_migrator_controller_cluster_role`]) once via upstream
+/// additive reconciliation. Administrator `autoupdate: "false"` opt-outs and
+/// extra rules/subjects are preserved.
 pub const MIGRATION_V13_STORAGE_VERSION_MIGRATOR: &[u8] = b"v13-storage-version-migrator";
+/// Migration marker (current): reconciles all 7 in-process
+/// `system:controller:*` `ClusterRole`s and `ClusterRoleBinding`s to upstream's
+/// `kube-system` `ServiceAccount` subjects (`RemoveExtraSubjects=false`,
+/// preserving legacy `User` subjects on existing RustKube stores for rollback
+/// and respecting `rbac.authorization.kubernetes.io/autoupdate: "false"`).
+pub const MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS: &[u8] = b"v14-controller-service-accounts";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -526,35 +536,69 @@ pub async fn has_persisted_cluster_roles<S: KvStore>(store: &S) -> Result<bool, 
     Ok(!page.entries.is_empty())
 }
 
-/// Username of the in-process single-node lifecycle/taint controller.
-pub const USER_NODE_CONTROLLER: &str = "system:controller:node-controller";
+/// Namespace owning upstream's `system:controller:*` ServiceAccounts.
+pub const KUBE_SYSTEM_SA_NAMESPACE: &str = "kube-system";
+/// Group carried by every `kube-system` ServiceAccount identity.
+const KUBE_SYSTEM_SA_GROUP: &str = "system:serviceaccounts:kube-system";
+
+/// ServiceAccount name of the in-process single-node lifecycle/taint controller.
+pub const SA_NODE_CONTROLLER: &str = "node-controller";
+/// Username of the in-process single-node lifecycle/taint controller
+/// (upstream `kube-controller-manager --use-service-account-credentials`).
+pub const USER_NODE_CONTROLLER: &str = "system:serviceaccount:kube-system:node-controller";
+/// Legacy pre-V14 plain-`User` username of the node lifecycle controller.
+pub const LEGACY_USER_NODE_CONTROLLER: &str = "system:controller:node-controller";
 /// ClusterRole / ClusterRoleBinding name for the node lifecycle controller.
 pub const ROLE_NODE_CONTROLLER: &str = "system:controller:node-controller";
 
+/// ServiceAccount name of the in-process default ServiceAccount controller
+/// (upstream `bootstrappolicy/controller_policy.go`).
+pub const SA_SA_CONTROLLER: &str = "service-account-controller";
 /// Username of the in-process default ServiceAccount controller.
-pub const USER_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
-/// ClusterRole / ClusterRoleBinding name for the default ServiceAccount controller.
-pub const ROLE_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
+pub const USER_SA_CONTROLLER: &str = "system:serviceaccount:kube-system:service-account-controller";
+/// Legacy pre-V14 plain-`User` username of the default ServiceAccount controller.
+pub const LEGACY_USER_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
+/// Legacy pre-V14 ClusterRole / ClusterRoleBinding name of the default ServiceAccount controller.
+pub const LEGACY_ROLE_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
+/// ClusterRole / ClusterRoleBinding name for the default ServiceAccount controller
+/// (upstream `system:controller:service-account-controller`).
+pub const ROLE_SA_CONTROLLER: &str = "system:controller:service-account-controller";
 
+/// ServiceAccount name of the in-process DRA ResourceClaim lifecycle controller.
+pub const SA_RESOURCE_CLAIM_CONTROLLER: &str = "resource-claim-controller";
 /// Username of the in-process DRA ResourceClaim lifecycle controller.
-pub const USER_RESOURCE_CLAIM_CONTROLLER: &str = "system:controller:resource-claim-controller";
+pub const USER_RESOURCE_CLAIM_CONTROLLER: &str =
+    "system:serviceaccount:kube-system:resource-claim-controller";
+/// Legacy pre-V14 plain-`User` username of the DRA ResourceClaim controller.
+pub const LEGACY_USER_RESOURCE_CLAIM_CONTROLLER: &str =
+    "system:controller:resource-claim-controller";
 /// ClusterRole / ClusterRoleBinding name for the DRA ResourceClaim lifecycle controller.
 pub const ROLE_RESOURCE_CLAIM_CONTROLLER: &str = "system:controller:resource-claim-controller";
 
+/// ServiceAccount name of the in-process DRA device taint eviction controller.
+pub const SA_DEVICE_TAINT_EVICTION_CONTROLLER: &str = "device-taint-eviction-controller";
 /// Username of the in-process DRA device taint eviction controller
-/// (upstream `system:controller:device-taint-eviction-controller`).
+/// (upstream `kube-system/device-taint-eviction-controller`).
 pub const USER_DEVICE_TAINT_EVICTION_CONTROLLER: &str =
+    "system:serviceaccount:kube-system:device-taint-eviction-controller";
+/// Legacy pre-V14 plain-`User` username of the DRA device taint eviction controller.
+pub const LEGACY_USER_DEVICE_TAINT_EVICTION_CONTROLLER: &str =
     "system:controller:device-taint-eviction-controller";
 /// ClusterRole / ClusterRoleBinding name for the DRA device taint eviction
 /// controller.
 pub const ROLE_DEVICE_TAINT_EVICTION_CONTROLLER: &str =
     "system:controller:device-taint-eviction-controller";
 
+/// ServiceAccount name of the in-process storage version migrator.
+pub const SA_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str = "storage-version-migrator-controller";
 /// Username of the in-process storage version migrator (upstream
-/// `system:controller:storage-version-migrator-controller`; the API server
+/// `kube-system/storage-version-migrator-controller`; the API server
 /// never elides its rewrites as no-ops).
 pub const USER_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
     rk_apiserver::STORAGE_VERSION_MIGRATOR_USER;
+/// Legacy pre-V14 plain-`User` username of the storage version migrator.
+pub const LEGACY_USER_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
+    "system:controller:storage-version-migrator-controller";
 /// ClusterRole / ClusterRoleBinding name for the storage version migrator.
 pub const ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
     "system:controller:storage-version-migrator-controller";
@@ -573,14 +617,24 @@ pub const ROLE_BOOTSTRAP: &str = "system:rk-bootstrap";
 pub const USER_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
 /// ClusterRole / ClusterRoleBinding name for the in-process core controller manager.
 pub const ROLE_CONTROLLER_MANAGER: &str = "system:rk-controller-manager";
+/// ServiceAccount name of the in-process garbage collector.
+pub const SA_GARBAGE_COLLECTOR: &str = "generic-garbage-collector";
 /// Username the in-process garbage collector acts as (upstream runs it as
-/// the `generic-garbage-collector` service account bound to the role of the
-/// same name).
-pub const USER_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
+/// the `kube-system/generic-garbage-collector` service account bound to the
+/// role of the same name).
+pub const USER_GARBAGE_COLLECTOR: &str =
+    "system:serviceaccount:kube-system:generic-garbage-collector";
+/// Legacy pre-V14 plain-`User` username of the garbage collector.
+pub const LEGACY_USER_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
 /// `ClusterRole` (and binding) of [`USER_GARBAGE_COLLECTOR`].
 pub const ROLE_GARBAGE_COLLECTOR: &str = "system:controller:generic-garbage-collector";
+/// ServiceAccount name of the in-process Namespace controller.
+pub const SA_NAMESPACE_CONTROLLER: &str = "namespace-controller";
 /// Username the in-process Namespace controller acts as.
-pub const USER_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
+pub const USER_NAMESPACE_CONTROLLER: &str =
+    "system:serviceaccount:kube-system:namespace-controller";
+/// Legacy pre-V14 plain-`User` username of the Namespace controller.
+pub const LEGACY_USER_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
 /// `ClusterRole` (and binding) of [`USER_NAMESPACE_CONTROLLER`].
 pub const ROLE_NAMESPACE_CONTROLLER: &str = "system:controller:namespace-controller";
 /// `ClusterRole` (and binding) of
@@ -622,16 +676,25 @@ pub fn rbac_syncer_identity() -> Identity {
     Identity::new(USER_RBAC_SYNCER).with_group(GROUP_SYSTEM_AUTHENTICATED)
 }
 
+/// Constructs an upstream `kube-system` ServiceAccount identity matching
+/// `kube-controller-manager --use-service-account-credentials`.
+fn controller_sa_identity(username: &str) -> Identity {
+    Identity::new(username)
+        .with_group(GROUP_SYSTEM_SERVICE_ACCOUNTS)
+        .with_group(KUBE_SYSTEM_SA_GROUP)
+        .with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
 /// Least-privilege identity for the in-process node-lifecycle controller.
 #[must_use]
 pub fn node_controller_identity() -> Identity {
-    Identity::new(USER_NODE_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+    controller_sa_identity(USER_NODE_CONTROLLER)
 }
 
 /// Least-privilege identity for the in-process default-ServiceAccount controller.
 #[must_use]
 pub fn serviceaccount_controller_identity() -> Identity {
-    Identity::new(USER_SA_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+    controller_sa_identity(USER_SA_CONTROLLER)
 }
 
 /// Least-privilege identity for the in-process core controller manager.
@@ -644,34 +707,34 @@ pub fn controller_manager_identity() -> Identity {
 /// ([`garbage_collector_cluster_role`]).
 #[must_use]
 pub fn garbage_collector_identity() -> Identity {
-    Identity::new(USER_GARBAGE_COLLECTOR).with_group(GROUP_SYSTEM_AUTHENTICATED)
+    controller_sa_identity(USER_GARBAGE_COLLECTOR)
 }
 
 /// Identity of the in-process Namespace controller
 /// ([`namespace_controller_cluster_role`]).
 #[must_use]
 pub fn namespace_controller_identity() -> Identity {
-    Identity::new(USER_NAMESPACE_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+    controller_sa_identity(USER_NAMESPACE_CONTROLLER)
 }
 
 /// Least-privilege identity for the in-process DRA ResourceClaim lifecycle controller.
 #[must_use]
 pub fn resourceclaim_controller_identity() -> Identity {
-    Identity::new(USER_RESOURCE_CLAIM_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+    controller_sa_identity(USER_RESOURCE_CLAIM_CONTROLLER)
 }
 
 /// Least-privilege identity for the in-process DRA device taint eviction
 /// controller.
 #[must_use]
 pub fn device_taint_eviction_controller_identity() -> Identity {
-    Identity::new(USER_DEVICE_TAINT_EVICTION_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+    controller_sa_identity(USER_DEVICE_TAINT_EVICTION_CONTROLLER)
 }
 
 /// Least-privilege identity for the in-process storage version migrator
 /// ([`storage_version_migrator_controller_cluster_role`]).
 #[must_use]
 pub fn storage_version_migrator_controller_identity() -> Identity {
-    Identity::new(USER_STORAGE_VERSION_MIGRATOR_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+    controller_sa_identity(USER_STORAGE_VERSION_MIGRATOR_CONTROLLER)
 }
 
 fn rbac_meta(name: &str) -> ObjectMeta {
@@ -698,6 +761,22 @@ fn single_user_binding(name: &str, username: &str) -> ClusterRoleBinding {
         type_meta: ClusterRoleBinding::type_meta(),
         metadata: rbac_meta(name),
         subjects: vec![rbac_bootstrap::user(username)],
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: name.to_owned(),
+        },
+    }
+}
+
+fn single_sa_binding(name: &str, sa_name: &str) -> ClusterRoleBinding {
+    ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: rbac_meta(name),
+        subjects: vec![rbac_bootstrap::service_account(
+            KUBE_SYSTEM_SA_NAMESPACE,
+            sa_name,
+        )],
         role_ref: RoleRef {
             api_group: "rbac.authorization.k8s.io".to_owned(),
             kind: "ClusterRole".to_owned(),
@@ -743,10 +822,10 @@ pub fn node_controller_cluster_role() -> ClusterRole {
     }
 }
 
-/// Returns the `ClusterRoleBinding` binding `User("system:controller:node-controller")`.
+/// Returns the `ClusterRoleBinding` binding `ServiceAccount("kube-system/node-controller")`.
 #[must_use]
 pub fn node_controller_cluster_role_binding() -> ClusterRoleBinding {
-    single_user_binding(ROLE_NODE_CONTROLLER, USER_NODE_CONTROLLER)
+    single_sa_binding(ROLE_NODE_CONTROLLER, SA_NODE_CONTROLLER)
 }
 
 /// Returns the narrow `ClusterRole` for the default-ServiceAccount controller:
@@ -785,10 +864,10 @@ pub fn sa_controller_cluster_role() -> ClusterRole {
     }
 }
 
-/// Returns the `ClusterRoleBinding` binding `User("system:controller:serviceaccount-controller")`.
+/// Returns the `ClusterRoleBinding` binding `ServiceAccount("kube-system/service-account-controller")`.
 #[must_use]
 pub fn sa_controller_cluster_role_binding() -> ClusterRoleBinding {
-    single_user_binding(ROLE_SA_CONTROLLER, USER_SA_CONTROLLER)
+    single_sa_binding(ROLE_SA_CONTROLLER, SA_SA_CONTROLLER)
 }
 
 /// Returns the narrow `ClusterRole` for the in-process DRA ResourceClaim
@@ -877,13 +956,10 @@ pub fn resourceclaim_controller_cluster_role() -> ClusterRole {
     }
 }
 
-/// Returns the `ClusterRoleBinding` binding `User("system:controller:resource-claim-controller")`.
+/// Returns the `ClusterRoleBinding` binding `ServiceAccount("kube-system/resource-claim-controller")`.
 #[must_use]
 pub fn resourceclaim_controller_cluster_role_binding() -> ClusterRoleBinding {
-    single_user_binding(
-        ROLE_RESOURCE_CLAIM_CONTROLLER,
-        USER_RESOURCE_CLAIM_CONTROLLER,
-    )
+    single_sa_binding(ROLE_RESOURCE_CLAIM_CONTROLLER, SA_RESOURCE_CLAIM_CONTROLLER)
 }
 
 /// Returns the read-only `ClusterRole` for the live RBAC snapshot syncer:
@@ -1532,10 +1608,11 @@ pub fn garbage_collector_cluster_role() -> ClusterRole {
     }
 }
 
-/// Binds [`garbage_collector_cluster_role`] to [`USER_GARBAGE_COLLECTOR`].
+/// Binds [`garbage_collector_cluster_role`] to
+/// `ServiceAccount("kube-system/generic-garbage-collector")`.
 #[must_use]
 pub fn garbage_collector_cluster_role_binding() -> ClusterRoleBinding {
-    single_user_binding(ROLE_GARBAGE_COLLECTOR, USER_GARBAGE_COLLECTOR)
+    single_sa_binding(ROLE_GARBAGE_COLLECTOR, SA_GARBAGE_COLLECTOR)
 }
 
 /// `ClusterRole/system:controller:namespace-controller`, rule for rule
@@ -1572,10 +1649,10 @@ pub fn namespace_controller_cluster_role() -> ClusterRole {
 }
 
 /// Binds [`namespace_controller_cluster_role`] to
-/// [`USER_NAMESPACE_CONTROLLER`].
+/// `ServiceAccount("kube-system/namespace-controller")`.
 #[must_use]
 pub fn namespace_controller_cluster_role_binding() -> ClusterRoleBinding {
-    single_user_binding(ROLE_NAMESPACE_CONTROLLER, USER_NAMESPACE_CONTROLLER)
+    single_sa_binding(ROLE_NAMESPACE_CONTROLLER, SA_NAMESPACE_CONTROLLER)
 }
 
 /// Narrowly scoped, revocable `ClusterRole` for the in-process
@@ -1729,12 +1806,12 @@ pub fn device_taint_eviction_controller_cluster_role() -> ClusterRole {
 }
 
 /// Binds [`device_taint_eviction_controller_cluster_role`] to
-/// [`USER_DEVICE_TAINT_EVICTION_CONTROLLER`].
+/// `ServiceAccount("kube-system/device-taint-eviction-controller")`.
 #[must_use]
 pub fn device_taint_eviction_controller_cluster_role_binding() -> ClusterRoleBinding {
-    single_user_binding(
+    single_sa_binding(
         ROLE_DEVICE_TAINT_EVICTION_CONTROLLER,
-        USER_DEVICE_TAINT_EVICTION_CONTROLLER,
+        SA_DEVICE_TAINT_EVICTION_CONTROLLER,
     )
 }
 
@@ -1784,12 +1861,12 @@ pub fn storage_version_migrator_controller_cluster_role() -> ClusterRole {
 }
 
 /// Binds [`storage_version_migrator_controller_cluster_role`] to
-/// [`USER_STORAGE_VERSION_MIGRATOR_CONTROLLER`].
+/// `ServiceAccount("kube-system/storage-version-migrator-controller")`.
 #[must_use]
 pub fn storage_version_migrator_controller_cluster_role_binding() -> ClusterRoleBinding {
-    single_user_binding(
+    single_sa_binding(
         ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER,
-        USER_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+        SA_STORAGE_VERSION_MIGRATOR_CONTROLLER,
     )
 }
 
@@ -2165,6 +2242,10 @@ impl BootstrapPhaseAuthorizer {
                 "",
                 "create" | "get" | "list" | "update",
             )
+            // Upstream RBAC binding reconciliation recreates a binding with a
+            // differing immutable `roleRef` via UID-preconditioned delete + create
+            // (`pkg/registry/rbac/reconciliation/reconcile_rolebindings.go`).
+            | ("rbac.authorization.k8s.io", "clusterrolebindings", "", "delete")
             | ("rbac.authorization.k8s.io", "clusterroles" | "roles", "", "bind" | "escalate") => {
                 true
             }
@@ -2394,7 +2475,7 @@ pub use rk_controller_manager::endpointslice::ENDPOINTSLICE_CONTROLLER_USER;
 ///   (to refuse bootstrap requests for an existing node's identity), and
 ///   `create` / `get` / `update` its durable node-identity claim
 ///   `ConfigMap`s (`kube-system/rk-node-claim-*`, never any other);
-/// * `system:controller:node-controller` may read the `kube-node-lease`
+/// * `system:serviceaccount:kube-system:node-controller` may read the `kube-node-lease`
 ///   Leases (Lease-age readiness of joined workers);
 /// * `system:controller:endpointslice-controller` holds upstream's
 ///   `system:controller:endpointslice-controller` role: read / list / watch
