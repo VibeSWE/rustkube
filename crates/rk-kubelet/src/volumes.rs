@@ -2537,13 +2537,27 @@ fn detach_decision(
     }
 }
 
+/// Creates the kubelet-owned directory `dir` (and missing parents) with an
+/// explicit `0755`, never the inherited default `0777 & !umask`: under a
+/// permissive umask such as `002` (a rootless or developer kubelet) plain
+/// `create_dir_all` makes them group-writable, and the kubelet-private walk
+/// ([`crate::runtime::check_private_path`]) then rightly refuses every path
+/// beneath them (e.g. termination-message files).
+pub(crate) fn create_kubelet_dirs(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(dir)
+}
+
 /// The configured pods root (the trust anchor every pod directory is
 /// resolved beneath): created when `create`, `Ok(None)` when absent.
 fn open_pods_root(pods_dir: &Path, create: bool) -> Result<Option<std::fs::File>> {
     use rk_mount::rustix::fs::{Mode, OFlags, open};
     use rk_mount::rustix::io::Errno;
     if create {
-        std::fs::create_dir_all(pods_dir).map_err(|e| {
+        create_kubelet_dirs(pods_dir).map_err(|e| {
             err(
                 ErrorKind::Volume,
                 format!("mkdir {}: {e}", pods_dir.display()),
@@ -3708,7 +3722,7 @@ impl VolumeManager for HostVolumeManager {
         let vol_err = |what: &str, e: &dyn core::fmt::Display| {
             err(ErrorKind::Volume, format!("{what} {pod_uid}/{name}: {e}"))
         };
-        std::fs::create_dir_all(&self.pods_dir).map_err(|e| vol_err("mkdir pods dir for", &e))?;
+        create_kubelet_dirs(&self.pods_dir).map_err(|e| vol_err("mkdir pods dir for", &e))?;
         let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let pods = openat(CWD, &self.pods_dir, dir_flags, Mode::empty())
             .map_err(|e| vol_err("open pods dir for", &e))?;
@@ -3962,7 +3976,7 @@ impl HostVolumeManager {
         }
         let pod_dir = self.pods_dir.join(pod_uid);
         if create {
-            std::fs::create_dir_all(&pod_dir).map_err(|e| {
+            create_kubelet_dirs(&pod_dir).map_err(|e| {
                 err(
                     ErrorKind::Volume,
                     format!("mkdir {}: {e}", pod_dir.display()),
