@@ -542,7 +542,30 @@ pub(crate) fn write_str(s: &str, out: &mut Vec<u8>) {
 /// invalid UTF-8 sequence becomes the six characters `\ufffd`, `<`, `>`, `&`,
 /// U+2028 and U+2029 are `\u`-escaped, and control bytes use the short
 /// escapes or `\u00XX`.
+///
+/// Fast path: an all-ASCII string with nothing to escape (the common
+/// case: names, labels, keys) is copied with one `memcpy`; anything else takes
+/// [`write_bytes_str_escaping`]. Both produce identical bytes.
 pub(crate) fn write_bytes_str(b: &[u8], out: &mut Vec<u8>) {
+    if b.iter().all(|&c| json_ascii_verbatim(c)) {
+        out.reserve(b.len() + 2);
+        out.push(b'"');
+        out.extend_from_slice(b);
+        out.push(b'"');
+        return;
+    }
+    write_bytes_str_escaping(b, out);
+}
+
+/// `true` for an ASCII byte Go's HTML-safe `encoding/json` emits verbatim
+/// inside a string (`0x20..=0x7f`, except `"`, `\`, `<`, `>`, `&`).
+#[inline(always)]
+const fn json_ascii_verbatim(c: u8) -> bool {
+    matches!(c, 0x20..=0x7f) && !matches!(c, b'"' | b'\\' | b'<' | b'>' | b'&')
+}
+
+/// The general (escaping) path of [`write_bytes_str`].
+fn write_bytes_str_escaping(b: &[u8], out: &mut Vec<u8>) {
     out.reserve(b.len() + 2);
     out.push(b'"');
     let mut start = 0;
@@ -6756,6 +6779,52 @@ mod tests {
         assert_eq!(b(b"\xe2\x82A"), r#""\ufffd\ufffdA""#);
         assert_eq!(b(b"\xed\xa0\x80"), r#""\ufffd\ufffd\ufffd""#);
         assert_eq!(b("é\u{2028}<".as_bytes()), r#""é\u2028\u003c""#);
+    }
+
+    /// The verbatim-ASCII fast path of `write_bytes_str` is byte-exact with
+    /// the escaping path for every input (exhaustive over single bytes and
+    /// all byte pairs, plus mixed strings), and the output round-trips
+    /// through `decode_str`.
+    #[test]
+    fn write_bytes_str_fast_path_is_byte_exact() {
+        let check = |v: &[u8]| {
+            let (mut fast, mut slow) = (Vec::new(), Vec::new());
+            write_bytes_str(v, &mut fast);
+            write_bytes_str_escaping(v, &mut slow);
+            assert_eq!(fast, slow, "input {v:?}");
+            if let Ok(text) = std::str::from_utf8(v) {
+                let mut back = String::new();
+                let end = decode_str(&fast, 0, &mut back).unwrap();
+                assert_eq!(end, fast.len(), "input {v:?}");
+                assert_eq!(back, text, "input {v:?}");
+            }
+        };
+        for x in 0..=u8::MAX {
+            check(&[x]);
+            check(&[b'a', x, b'z']);
+            for y in 0..=u8::MAX {
+                check(&[x, y]);
+            }
+        }
+        for v in [
+            "",
+            "plain-name.example_1/2:3",
+            "quote\"inside",
+            "back\\slash",
+            "ctrl\u{0}\u{1}\u{8}\t\n\u{b}\u{c}\r\u{1f}\u{7f}",
+            "html <a href=\"x\">&amp;</a>",
+            "non-ascii é ü 日本 🦀 \u{2028}\u{2029}",
+            "~ !#$%'()*+,-./;=?@[]^`{|}",
+        ] {
+            check(v.as_bytes());
+        }
+        check(b"bad \xff utf8 \xe2\x82 tail");
+        let expect = |v: &str, want: &str| assert_eq!(s(v), want, "input {v:?}");
+        expect("abc-123", r#""abc-123""#);
+        expect("a\"b\\c", r#""a\"b\\c""#);
+        expect("<>&", r#""\u003c\u003e\u0026""#);
+        expect("\u{0}\u{1f}\t", r#""\u0000\u001f\t""#);
+        expect("\u{7f}é", "\"\u{7f}é\"");
     }
 
     /// Regression (R7 P2 #3): wrapping `{"b":0,"a":0}` in `MAX_DEPTH - 2`

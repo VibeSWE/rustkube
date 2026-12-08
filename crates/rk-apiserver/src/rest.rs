@@ -244,16 +244,7 @@ pub(crate) fn encode_msg<M: Message>(
     let mut staged = STAGE.with(core::cell::Cell::take);
     staged.clear();
     staged.reserve(256);
-    let r = SCRATCH.with(|cell| {
-        let mut fresh = ScratchBuf::new();
-        // Re-entrant use (never expected) falls back to a fresh buffer.
-        let mut guard = cell.try_borrow_mut();
-        let tmp = guard.as_deref_mut().unwrap_or(&mut fresh);
-        let r = rk_wire::encode(m, format, pretty, &mut staged, tmp);
-        tmp.reset();
-        r
-    });
-    if let Err(e) = r {
+    if let Err(e) = encode_with_scratch(m, format, pretty, &mut staged) {
         restage(staged);
         return Err(ApiError::wire(&e));
     }
@@ -264,6 +255,71 @@ pub(crate) fn encode_msg<M: Message>(
     let out = staged.as_slice().to_vec();
     restage(staged);
     Ok(out)
+}
+
+/// Most bytes [`encode_msg_sized`] reserves from a size hint (a larger body
+/// still grows past it geometrically).
+const ENCODE_HINT_MAX_BYTES: usize = 64 << 20;
+
+/// Fewest list items for which [`list_body_size_hint`] measures one item.
+const LIST_HINT_MIN_ITEMS: usize = 16;
+
+/// [`encode_msg`] with an estimate of the encoded size.
+///
+/// A hint above [`STAGE_KEEP_BYTES`] encodes straight into one buffer of
+/// that capacity, handed out as the body (no geometric regrowth, no copy) and
+/// leaving this thread's staging buffer untouched, so the `<= 64 KiB` staging
+/// reuse is unchanged. A smaller hint takes the [`encode_msg`] path. The
+/// bytes are identical either way: the hint only sizes the allocation.
+pub(crate) fn encode_msg_sized<M: Message>(
+    m: &M,
+    format: WireFormat,
+    pretty: bool,
+    size_hint: usize,
+) -> ApiResult<Vec<u8>> {
+    if size_hint <= STAGE_KEEP_BYTES {
+        return encode_msg(m, format, pretty);
+    }
+    let mut out = Vec::with_capacity(size_hint.min(ENCODE_HINT_MAX_BYTES));
+    encode_with_scratch(m, format, pretty, &mut out).map_err(|e| ApiError::wire(&e))?;
+    Ok(out)
+}
+
+/// Estimated encoded size of a list of `items`: `0` (no hint) below
+/// [`LIST_HINT_MIN_ITEMS`], else the first item's encoded size (doubled
+/// when pretty-printed) times the item count, plus list envelope slack.
+/// Costs one item encode, amortized over at least 16.
+fn list_body_size_hint<K: ApiKind>(items: &[K], format: WireFormat, pretty: bool) -> usize {
+    let Some(first) = items.first().filter(|_| items.len() >= LIST_HINT_MIN_ITEMS) else {
+        return 0;
+    };
+    let Ok(one) = encode_msg(first, format, false) else {
+        return 0;
+    };
+    let per = if pretty {
+        one.len().saturating_mul(2)
+    } else {
+        one.len()
+    };
+    per.saturating_mul(items.len()).saturating_add(1024)
+}
+
+/// Encodes `m` into `out` with this thread's encoder scratch.
+fn encode_with_scratch<M: Message>(
+    m: &M,
+    format: WireFormat,
+    pretty: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    SCRATCH.with(|cell| {
+        let mut fresh = ScratchBuf::new();
+        // Re-entrant use (never expected) falls back to a fresh buffer.
+        let mut guard = cell.try_borrow_mut();
+        let tmp = guard.as_deref_mut().unwrap_or(&mut fresh);
+        let r = rk_wire::encode(m, format, pretty, out, tmp);
+        tmp.reset();
+        r
+    })
 }
 
 /// Returns the (emptied) staging buffer to this thread, dropping it once its
@@ -2276,7 +2332,10 @@ where
         }
         let pretty = c.pretty(n);
         let body = match n.target {
-            Target::Object => encode_msg(&K::new_list(meta, items), n.format, pretty)?,
+            Target::Object => {
+                let hint = list_body_size_hint(&items, n.format, pretty);
+                encode_msg_sized(&K::new_list(meta, items), n.format, pretty, hint)?
+            }
             Target::Table => {
                 let opts = self.table_opts(c, n)?;
                 items.iter_mut().for_each(ApiKind::stamp_type_meta);
@@ -2930,6 +2989,65 @@ mod tests {
         for bad in ["008", "1", "+7", "-7", "abc", "99999999999999999999999"] {
             let err = check_apply_rv(cm, "cm", Some(bad), Revision(7)).unwrap_err();
             assert_eq!(err.code(), 409, "{bad}: {err:?}");
+        }
+    }
+
+    /// Item-4 contract: a size-hinted list encode is byte-identical to the
+    /// unhinted one for every format, reserves the hinted body once (no
+    /// regrowth), and leaves this thread's `<= 64 KiB` staging buffer as it was.
+    #[test]
+    fn size_hinted_list_encode_is_byte_exact_and_keeps_staging() {
+        use rk_api_core::ConfigMap;
+        let items: Vec<ConfigMap> = (0..2000)
+            .map(|i| {
+                let mut c = ConfigMap::default();
+                c.metadata.name = format!("cm-{i:05}");
+                c.metadata.namespace = "default".to_owned();
+                c.data = Some([("k".to_owned(), "v<&>\"".repeat(16))].into());
+                c
+            })
+            .collect();
+        let meta = ListMeta {
+            resource_version: "42".to_owned(),
+            ..ListMeta::default()
+        };
+        for (format, pretty) in [
+            (WireFormat::Json, false),
+            (WireFormat::Json, true),
+            (WireFormat::Protobuf, false),
+        ] {
+            let hint = list_body_size_hint(&items, format, pretty);
+            let small = list_body_size_hint(
+                items.get(..LIST_HINT_MIN_ITEMS - 1).unwrap(),
+                format,
+                pretty,
+            );
+            assert_eq!(small, 0, "short lists take no hint");
+            let list = ConfigMap::new_list(meta.clone(), items.clone());
+            let plain = encode_msg(&list, format, pretty).unwrap();
+            let stage_before = STAGE.with(|s| {
+                let v = s.take();
+                let cap = v.capacity();
+                s.set(v);
+                cap
+            });
+            let sized = encode_msg_sized(&list, format, pretty, hint).unwrap();
+            assert_eq!(sized, plain, "{format:?} pretty={pretty}");
+            assert!(hint > STAGE_KEEP_BYTES, "{format:?}: hint {hint}");
+            assert!(
+                sized.capacity() == hint.min(ENCODE_HINT_MAX_BYTES) || sized.len() > hint,
+                "{format:?}: reserved once (cap {} hint {hint} len {})",
+                sized.capacity(),
+                sized.len()
+            );
+            let stage_after = STAGE.with(|s| {
+                let v = s.take();
+                let cap = v.capacity();
+                s.set(v);
+                cap
+            });
+            assert_eq!(stage_after, stage_before, "staging buffer untouched");
+            assert!(stage_after <= STAGE_KEEP_BYTES);
         }
     }
 

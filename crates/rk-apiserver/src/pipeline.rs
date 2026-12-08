@@ -1946,7 +1946,9 @@ impl<S: KvStore> ApiPipeline<S> {
             plan.ops.truncate(base);
             drop(charge);
             match res {
-                Ok(Ok(mut out)) => {
+                Ok(Ok(())) => {
+                    // `store_create` stamped the stored object in place: move it.
+                    let mut out = obj;
                     if stage.needs_reconcile {
                         if let Some(reconciled) =
                             Box::pin(self.reconcile_quota_by_key(a.ns, &key)).await?
@@ -2063,13 +2065,17 @@ impl<S: KvStore> ApiPipeline<S> {
     /// auto-allocated Service value lost a race (re-allocate),
     /// `Ok(Err(CreateRetry::NamespaceChanged))` when the namespace moved
     /// off `ns_fence` (re-admit; nothing was written).
+    ///
+    /// On `Ok(Ok(()))` `obj` *is* the stored object (`resourceVersion` and
+    /// type meta stamped in place), so the caller moves it out instead of
+    /// cloning; on any other outcome `obj` is unchanged for a retry.
     async fn store_create<K: ApiKind>(
         &self,
         obj: &mut K,
         dry_run: bool,
         plan: &SvcPlan,
         ns_fence: Option<&NamespaceFence>,
-    ) -> ApiResult<Result<K, CreateRetry>> {
+    ) -> ApiResult<Result<(), CreateRetry>> {
         let ns = obj.meta().namespace.clone();
         let key = K::DEF.key(&ns, &obj.meta().name);
         ApiError::validate_storage_key(&key)?;
@@ -2084,9 +2090,8 @@ impl<S: KvStore> ApiPipeline<S> {
             {
                 return Err(ApiError::already_exists(qr::<K>(), &name).storage_race());
             }
-            let mut out = obj.clone();
-            out.stamp_type_meta();
-            return Ok(Ok(out));
+            obj.stamp_type_meta();
+            return Ok(Ok(()));
         }
         let value = encode_stored(obj)?;
         let expect = ExpectRev::Absent;
@@ -2117,10 +2122,9 @@ impl<S: KvStore> ApiPipeline<S> {
             .await?
         {
             Some(rev) => {
-                let mut out = obj.clone();
-                out.meta_mut().resource_version = rv_string(rev);
-                out.stamp_type_meta();
-                Ok(Ok(out))
+                obj.meta_mut().resource_version = rv_string(rev);
+                obj.stamp_type_meta();
+                Ok(Ok(()))
             }
             None => {
                 if let Some(f) = ns_fence {
@@ -3884,20 +3888,27 @@ impl<S: KvStore> ApiPipeline<S> {
         } = page;
         let mut last_key: Option<Bytes> = None;
         let n = entries.len();
+        if items.is_empty() && sel.is_everything() {
+            // Every fetched row (up to `limit`) becomes an item: size the
+            // output once from the first page instead of doubling per push.
+            // A selector may reject most rows, so it keeps the growth path.
+            let want = if limit > 0 { n.min(limit) } else { n };
+            items.reserve_exact(want.min(LIST_ITEMS_PREALLOC_MAX));
+        }
         // Decode and filter one row at a time in key order, releasing each raw
         // entry after decode and dropping the rest of the fetched rows once the
         // page is full (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:1065-1079`).
         for (i, e) in entries.into_iter().enumerate() {
             let mut obj = self.decode_stored_for_read::<K>(&e)?;
-            let key = e.key;
+            // Moved (no refcount clone): the last decoded key is the cursor.
+            let key: &Bytes = last_key.insert(e.key);
             drop(e.value);
-            last_key = Some(key.clone());
             if sel.matches(&obj) {
                 clear_type_meta(&mut obj);
                 items.push(obj);
                 if limit > 0 && items.len() >= limit {
                     if i + 1 < n || continue_after.is_some() {
-                        *cont = Some(rel_key(&key, prefix));
+                        *cont = Some(rel_key(key, prefix));
                         // Computed from the same snapshot read — no second leased read
                         // (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:843`).
                         *remaining = remaining_item_count
@@ -4231,6 +4242,11 @@ pub(crate) const FRESH_LIST_RETRIES: u8 = 3;
 /// Only caps upward growth during refills: if a caller specifies a larger
 /// initial `limit`, the initial chunk size is kept unchanged.
 pub(crate) const LIST_REFILL_MAX_LIMIT: usize = 10_000;
+
+/// Most decoded items a selector-free LIST reserves up front from its first
+/// page (larger lists grow geometrically past it), bounding the up-front
+/// reservation to `LIST_ITEMS_PREALLOC_MAX * size_of::<K>()`.
+pub(crate) const LIST_ITEMS_PREALLOC_MAX: usize = 4096;
 
 /// Doubles an internal storage fetch chunk size after selector misses or
 /// shadowed legacy entries, capped at [`LIST_REFILL_MAX_LIMIT`]

@@ -8,7 +8,7 @@
 //! (limits, `start_after`, historical `at`, continuations, `unpin`, lease TTL via a
 //! manual clock, lease-capacity eviction), `Compact` (valid, below-floor, future),
 //! ring-budget implicit compaction (event and byte budgets), `Watch` / `WatchList`
-//! (prefixes, `queue_capacity` 0/1/4/16, bookmarks, WatchList cursor limit), polling
+//! (prefixes, `queue_capacity` 0/1/4/16, bookmarks, WatchList distinct-snapshot limit), polling
 //! and dropping watchers.
 //!
 //! Asserted on every step:
@@ -372,6 +372,8 @@ struct WModel {
     last_bookmark: u64,
     registered: bool,
     holds_watchlist_slot: bool,
+    /// Snapshot revision pinned while `holds_watchlist_slot`.
+    pos_pinned: u64,
     failed: Option<StoreError>,
     pos: u64,
 }
@@ -412,6 +414,16 @@ fn to_event(rev: u64, prev: Option<KvEntry>, cur: Option<KvEntry>) -> WatchEvent
 }
 
 impl Model {
+    /// Distinct snapshot revisions pinned by WatchLists still streaming.
+    fn pinned_revisions(&self) -> usize {
+        self.watchers
+            .iter()
+            .filter(|w| w.holds_watchlist_slot)
+            .map(|w| w.pos_pinned)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
     fn new(s: Setup) -> Self {
         Model {
             s,
@@ -783,7 +795,7 @@ impl Run {
                 watch_queue_capacity: 16,
                 pin_capacity: s.pin_cap,
                 pin_ttl_ns: s.ttl,
-                max_watchlist_cursors: s.max_watchlists,
+                max_watchlist_snapshots: s.max_watchlists,
             })
             .clock(clock.clone());
         if s.index {
@@ -1034,6 +1046,7 @@ impl Run {
                     last_bookmark: self.m.head,
                     registered: true,
                     holds_watchlist_slot: false,
+                    pos_pinned: 0,
                     failed: None,
                     pos: from,
                     last: from,
@@ -1049,7 +1062,14 @@ impl Run {
                     bookmarks: *bookmarks,
                 };
                 let got = self.store.watch_list_with(&prefix(*p), opts);
-                if self.m.watchlists >= self.m.s.max_watchlists {
+                let head = self.m.head;
+                if !self
+                    .m
+                    .watchers
+                    .iter()
+                    .any(|w| w.holds_watchlist_slot && w.pos_pinned == head)
+                    && self.m.pinned_revisions() >= self.m.s.max_watchlists
+                {
                     assert_eq!(
                         got.err(),
                         Some(StoreError::Transient(
@@ -1088,6 +1108,7 @@ impl Run {
                     last_bookmark: self.m.head,
                     registered: true,
                     holds_watchlist_slot: true,
+                    pos_pinned: self.m.head,
                     failed: None,
                     pos: self.m.head,
                     last: 0,
@@ -1359,6 +1380,7 @@ impl Run {
         assert_eq!(st.watch_overflows, m.overflows);
         assert_eq!(st.pins, m.leases.len(), "leases {:?}", m.leases);
         assert_eq!(st.watchlist_snapshots, m.watchlists);
+        assert_eq!(st.watchlist_snapshot_revisions, m.pinned_revisions());
         if m.s.index {
             let rows = m
                 .head_state()

@@ -3102,6 +3102,50 @@ pub(crate) mod tests {
         }
     }
 
+    /// Why the pre-body `authorize_request_with_method` must NOT be skipped
+    /// for bodyless GETs (quick-batch item 2): dispatch is only authoritative
+    /// for *served* resources. An unknown resource is a `404` from dispatch
+    /// before any authorization (`rest.rs` `resource()`: `lookup_served` /
+    /// `route_ok` precede `authorize_resource`), so without the pre-body check
+    /// an unauthorized caller could enumerate which resources exist. The
+    /// pre-body check answers `403` for served and unserved resources alike
+    /// (upstream `WithAuthorization` runs before routing).
+    #[tokio::test]
+    async fn bodyless_get_needs_pre_body_authz_dispatch_alone_leaks_existence() {
+        let pipe = build_pipeline().await;
+        let nobody = Identity::new("nobody").with_group("system:authenticated");
+        let get = |target: &'static str| RestRequest {
+            method: Method::Get,
+            target,
+            accept: "application/json",
+            content_type: "",
+            body: b"",
+            identity: &nobody,
+            user_agent: "test",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        };
+        let served = "/api/v1/namespaces/default/secrets";
+        let unserved = "/apis/example.com/v1/namespaces/default/nonexistents";
+        for target in [served, unserved] {
+            let err = pipe
+                .authorize_request(Method::Get, target, &nobody)
+                .await
+                .expect_err("pre-body authz denies");
+            assert_eq!(err.code(), 403, "{target}");
+        }
+        // Dispatch alone: still 403 for the served resource...
+        let code = |t| {
+            let r = pipe.handle(&get(t));
+            async move { r.await.into_response().expect("response").code }
+        };
+        assert_eq!(code(served).await, 403);
+        // ...but `404` for the unserved one: existence is observable, so the
+        // pre-body check stays on every request, bodyless or not.
+        assert_eq!(code(unserved).await, 404);
+    }
+
     #[tokio::test]
     async fn authorize_request_preserves_namespace_for_crd_in_auth_groups() {
         let pipe = build_pipeline().await.with_crds();
