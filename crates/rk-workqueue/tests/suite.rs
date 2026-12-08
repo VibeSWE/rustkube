@@ -1146,3 +1146,170 @@ fn capacity_waiter_on_runtime_b_restarts_driver_immediately_when_runtime_a_drops
     thread_b.join().expect("Runtime B thread completed cleanly");
     q.shut_down_and_discard();
 }
+
+/// Reference copy of `compute_exponential_delay` + `duration_from_nanos_sat`
+/// as they were when the per-item limiters still cloned the key on every
+/// `when` (`entry(item.clone()).or_insert(0)`).
+fn ref_exponential_delay(base_delay: Duration, max_delay: Duration, exp: u32) -> Duration {
+    if base_delay.is_zero() || max_delay.is_zero() {
+        return Duration::ZERO;
+    }
+    let base_nanos = base_delay.as_nanos();
+    let max_nanos = max_delay.as_nanos();
+    if exp >= 64 {
+        return max_delay;
+    }
+    let factor = 1u128 << exp;
+    let scaled = base_nanos.saturating_mul(factor).min(max_nanos);
+    let secs = scaled / 1_000_000_000;
+    let sub_nanos = u32::try_from(scaled % 1_000_000_000).unwrap_or(0);
+    match u64::try_from(secs) {
+        Ok(s) => Duration::new(s, sub_nanos),
+        Err(_) => Duration::MAX,
+    }
+}
+
+/// Old `ItemExponentialFailureRateLimiter` failure bookkeeping, verbatim.
+struct RefExponential {
+    base_delay: Duration,
+    max_delay: Duration,
+    failures: HashMap<String, u32>,
+}
+
+impl RefExponential {
+    fn when(&mut self, item: &str) -> Duration {
+        let exp = {
+            let entry = self.failures.entry(item.to_owned()).or_insert(0);
+            let current = *entry;
+            *entry = current.saturating_add(1);
+            current
+        };
+        ref_exponential_delay(self.base_delay, self.max_delay, exp)
+    }
+
+    fn num_requeues(&self, item: &str) -> usize {
+        usize::try_from(self.failures.get(item).copied().unwrap_or(0)).unwrap_or(usize::MAX)
+    }
+}
+
+/// Old `ItemFastSlowRateLimiter` failure bookkeeping, verbatim.
+struct RefFastSlow {
+    fast_delay: Duration,
+    slow_delay: Duration,
+    max_fast_attempts: u32,
+    failures: HashMap<String, u32>,
+}
+
+impl RefFastSlow {
+    fn when(&mut self, item: &str) -> Duration {
+        let count = {
+            let entry = self.failures.entry(item.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        if count <= self.max_fast_attempts {
+            self.fast_delay
+        } else {
+            self.slow_delay
+        }
+    }
+
+    fn num_requeues(&self, item: &str) -> usize {
+        usize::try_from(self.failures.get(item).copied().unwrap_or(0)).unwrap_or(usize::MAX)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum LimiterOp {
+    When(u8),
+    Forget(u8),
+    NumRequeues(u8),
+}
+
+fn limiter_op_strategy() -> impl Strategy<Value = Vec<LimiterOp>> {
+    prop::collection::vec(
+        prop_oneof![
+            6 => (0u8..4).prop_map(LimiterOp::When),
+            1 => (0u8..4).prop_map(LimiterOp::Forget),
+            2 => (0u8..4).prop_map(LimiterOp::NumRequeues),
+        ],
+        1..300,
+    )
+}
+
+proptest! {
+    /// `when` / `forget` / `num_requeues` on `Exponential`, `FastSlow` and
+    /// `MaxOf(Exponential, WithMaxWait(FastSlow))` return exactly the
+    /// durations and counts of the pre-change reference implementation.
+    #[test]
+    fn per_item_limiters_match_reference_implementation(
+        ops in limiter_op_strategy(),
+        base_ns in 0u64..20_000_000,
+        extra_ns in 0u64..2_000_000_000_000,
+        fast_ns in 0u64..10_000_000,
+        slow_ns in 0u64..10_000_000_000,
+        max_fast_attempts in 0u32..6,
+        cap_ns in 0u64..5_000_000_000,
+    ) {
+        let base_delay = Duration::from_nanos(base_ns);
+        let max_delay = Duration::from_nanos(base_ns.saturating_add(extra_ns));
+        let fast_delay = Duration::from_nanos(fast_ns);
+        let slow_delay = Duration::from_nanos(slow_ns);
+        let cap = Duration::from_nanos(cap_ns);
+
+        let exp = RateLimiter::<String>::exponential(base_delay, max_delay).expect("exp");
+        let fast_slow = RateLimiter::<String>::fast_slow(fast_delay, slow_delay, max_fast_attempts);
+        let combo = RateLimiter::<String>::max_of(vec![
+            RateLimiter::exponential(base_delay, max_delay).expect("combo exp"),
+            RateLimiter::fast_slow(fast_delay, slow_delay, max_fast_attempts).with_max_wait(cap),
+        ]);
+
+        let new_exp = || RefExponential { base_delay, max_delay, failures: HashMap::new() };
+        let new_fast_slow = || RefFastSlow {
+            fast_delay,
+            slow_delay,
+            max_fast_attempts,
+            failures: HashMap::new(),
+        };
+        let mut ref_exp = new_exp();
+        let mut ref_fast_slow = new_fast_slow();
+        let mut ref_combo_exp = new_exp();
+        let mut ref_combo_fast_slow = new_fast_slow();
+
+        for op in ops {
+            match op {
+                LimiterOp::When(k) => {
+                    let key = format!("default/obj-{k}");
+                    prop_assert_eq!(exp.when(&key), ref_exp.when(&key));
+                    prop_assert_eq!(fast_slow.when(&key), ref_fast_slow.when(&key));
+                    let want = ref_combo_exp
+                        .when(&key)
+                        .max(ref_combo_fast_slow.when(&key).min(cap));
+                    prop_assert_eq!(combo.when(&key), want);
+                }
+                LimiterOp::Forget(k) => {
+                    let key = format!("default/obj-{k}");
+                    exp.forget(&key);
+                    fast_slow.forget(&key);
+                    combo.forget(&key);
+                    ref_exp.failures.remove(&key);
+                    ref_fast_slow.failures.remove(&key);
+                    ref_combo_exp.failures.remove(&key);
+                    ref_combo_fast_slow.failures.remove(&key);
+                }
+                LimiterOp::NumRequeues(k) => {
+                    let key = format!("default/obj-{k}");
+                    prop_assert_eq!(exp.num_requeues(&key), ref_exp.num_requeues(&key));
+                    prop_assert_eq!(
+                        fast_slow.num_requeues(&key),
+                        ref_fast_slow.num_requeues(&key)
+                    );
+                    let want = ref_combo_exp
+                        .num_requeues(&key)
+                        .max(ref_combo_fast_slow.num_requeues(&key));
+                    prop_assert_eq!(combo.num_requeues(&key), want);
+                }
+            }
+        }
+    }
+}

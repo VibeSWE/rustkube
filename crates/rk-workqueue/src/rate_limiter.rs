@@ -68,10 +68,7 @@ impl<K: Eq + Hash + Clone> ItemExponentialFailureRateLimiter<K> {
     pub fn when(&self, item: &K) -> Duration {
         let exp = {
             let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-            let entry = failures.entry(item.clone()).or_insert(0);
-            let current = *entry;
-            *entry = current.saturating_add(1);
-            current
+            bump_failures(&mut failures, item).unwrap_or(0)
         };
         compute_exponential_delay(self.base_delay, self.max_delay, exp)
     }
@@ -129,6 +126,22 @@ impl<K: Eq + Hash + Clone> ItemExponentialFailureRateLimiter<K> {
             }
         }
     }
+}
+
+/// Increments `item`'s failure count (an untracked item starts at `1`),
+/// saturating at `u32::MAX`, and returns the previous count (`None` when
+/// untracked).
+///
+/// Looks the key up first so `item` is copied only on its first failure, not
+/// on every retry (`entry(item.clone())` copied it every call).
+fn bump_failures<K: Eq + Hash + Clone>(failures: &mut HashMap<K, u32>, item: &K) -> Option<u32> {
+    if let Some(count) = failures.get_mut(item) {
+        let prev = *count;
+        *count = prev.saturating_add(1);
+        return Some(prev);
+    }
+    failures.insert(item.clone(), 1);
+    None
 }
 
 fn compute_exponential_delay(base_delay: Duration, max_delay: Duration, exp: u32) -> Duration {
@@ -337,9 +350,9 @@ impl<K: Eq + Hash + Clone> ItemFastSlowRateLimiter<K> {
     pub fn when(&self, item: &K) -> Duration {
         let count = {
             let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-            let entry = failures.entry(item.clone()).or_insert(0);
-            *entry = entry.saturating_add(1);
-            *entry
+            bump_failures(&mut failures, item)
+                .unwrap_or(0)
+                .saturating_add(1)
         };
         if count <= self.max_fast_attempts {
             self.fast_delay
