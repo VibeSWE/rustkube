@@ -1,103 +1,132 @@
 RustKube integration policy (fast integration, merge-first)
 ==========================================================
 
-Purpose: keep the integration loop fast without giving up correctness. Stale unmerged code costs
-more than review findings handled after the fact. This policy replaces multi-round pre-merge
-review loops. Roles below are functions, not people:
+This file is the single current rulebook for integrating work into RustKube. When another note
+disagrees with it, this file wins. Private operational detail (hosts, credentials, budgets) is
+kept outside the repository and must not contradict this file.
+
+Roles below are functions, not people:
   - maintainer: owns decisions, approves cutover and any exception;
-  - supervisor: coordinates the work and triages findings;
+  - supervisor: coordinates the work, triages findings, keeps this file current;
   - merge queue: the ONLY writer to the integration branch; it lands heads and nothing else;
-  - verifier: owns the release-binary VM gates and asks the merge queue to flip graph nodes;
-  - primary reviewer: one strict, high-effort review pass (never run in a reduced-effort mode);
-  - post-merge reviewers: cheaper reviewers that audit merged code after it lands.
+  - verifier: owns release candidates and the release-binary gates, and asks the merge queue to
+    flip graph nodes;
+  - owners: the threads or people who write branches.
 
-1. Pre-merge gate (the ONLY things that block a merge)
-------------------------------------------------------
-1.1 The rebased head builds, and the unit tests of the TOUCHED crates pass (offloaded, e.g.
-    `rk-colab-job <sha> crate-test <crates>`, or a capped local run of those crates only).
-1.2 Before ANY landing, the merge queue runs `cargo check --workspace --all-targets --locked` on
-    the exact post-merge tree, on a cloud VM or offload runtime. Branch-level crate tests do not
-    catch a tip that stops compiling.
-1.3 ONE primary-reviewer pass, ONLY when the branch touches a safety-critical area:
-      - authn, authz, RBAC or admission security;
-      - raft, store, WAL, MVCC or KMS (data at rest);
-      - kubelet/runtime privilege, namespaces or mounts;
-      - CSI or volume deletion;
-      - anything that runs on production hosts next to a live cluster (soak deploy, watchdogs).
-    "ONE pass" means a verdict with NO open blockers on the final head (or on an identical diff),
-    not merely that a round ran. If round N found blockers, the fix round needs a re-check
-    before merging. The landing note cites the approving round (e.g. "R2 APPROVED").
-    Every other branch merges without waiting for review.
-1.4 Only these findings block (BLOCKERS):
-      a. data loss or corruption, or anything that could touch a live production cluster;
-      b. security reachable by a real client or authenticated user (authn/authz/secrets/TLS);
-      c. the shipped server crashes or hangs on the normal path, or a gate gives a false PASS.
-    Everything else (real-client divergence, leaks, rare races, harness hardening, nits) goes to
-    the branch's review backlog, kept outside the repository, and the branch merges.
-1.5 BLOCKER fixes come with a regression test that fails without the fix. The merge queue checks
-    that the test exists and the gates are green, then merges.
-1.6 Scope cut after 2 review rounds: if a branch still has blockers after round 2, do not run
-    round 3 on the same scope. Land the smallest safe slice that has (or can get in one round) an
-    APPROVED verdict and park the rest in the backlog with notes. Exceptions need the supervisor.
+The integration branch is `t3/wave5-batch`. `main` is updated only by pull request and lags it.
 
-2. After merge (batched: every ~3 merges or hourly, whichever comes first)
---------------------------------------------------------------------------
-2.1 Run the full tier-1 CI (`scripts/ci-tier1.sh`), per-crate `--msrv`, the upstream regression
-    suite and the release-binary VM gates on the merged tip, detached, offloaded.
-2.2 A red result is the top priority and is fixed forward under the same light gate. Revert only
-    for a data, production-safety or security P0, or a broken build that blocks everyone.
-2.3 Rolling review on critical merges: every merge that touched a safety-critical area gets one
-    primary-reviewer pass within about 2 hours of landing, tracked in a review ledger. Findings
-    are triaged "repro first; fix only if reproduced; with a test that fails without the fix".
-    A P0 goes to the merge queue for fix-forward or revert.
-2.4 Post-merge reviewers audit every merge since the last reviewed SHA:
-      - data, security, crashes, hangs and leaks;
-      - real-client behaviour vs upstream v1.37.3, shipped-server wiring, gate truthfulness.
-    Each finding carries: id, merge sha, file:line, rule, severity, a repro or exact code path,
-    a test that would fail, and a duplicate check. Findings go to the supervisor only.
+1. Branches
+-----------
+1.1 Keep a branch to about 1,000 changed lines (excluding goldens and generated files) and land
+    it at least daily. Split bigger work into stacked slices that each land on their own.
+1.2 Push feature branches (`t3/*`) to the public remote often, but ONLY through the
+    privacy-checked push script. It never force-pushes and never pushes `main`. If it refuses,
+    fix the commit; never work around the scan.
+1.3 Rebase at the source. Resolve conflicts, re-run fmt and xtask, and hand off again. A rebase
+    never triggers a review.
 
-3. Definition of done (unchanged)
+2. Handoff (owner -> merge queue)
 ---------------------------------
-Merging is not done. A graph node is done only when it is proven on the RELEASE
-rustkube-server-single binary: discovery plus one real client request (kubectl or similar). The
-verifier keeps flipping nodes from the merged tip.
+2.1 Required: `cargo fmt --check` and the `cargo xtask` lints (doc-lint, dep-lint, perf-lint).
+2.2 Changes that touch a trust boundary (TLS, authn/authz, runtime confinement, storage, CSI or
+    mounts, CRD/CEL admission) must include at least one NEGATIVE test against the real release
+    binary or a real upstream artifact (impostor certificate, symlink escape, real upstream CRD or
+    Helm chart, ...). A unit test alone is not enough.
+2.3 Tests assert observable behaviour. A test must never pass by searching source text.
+2.4 BLOCKER fixes come with a regression test that fails without the fix.
 
-4. Rebases
+3. Merge trains (merge queue)
+-----------------------------
+3.1 When two or more handoffs wait, the merge queue merges them onto the tip as one candidate and
+    gates it once: fmt, xtask, `cargo check --workspace --all-targets --locked`, and
+    `cargo clippy --no-deps --all-targets -D warnings` on every crate the train touches.
+3.2 On red, bisect within the train, bounce only the culprit to its owner and land the rest.
+3.3 The gate runs on one persistent warm build VM, so incremental builds stay fast.
+3.4 Soak-lane handoffs land alone and immediately.
+3.5 The merge queue checks rule 2.2 at pre-audit and bounces branches that lack the negative test,
+    and flags branches over the size in 1.1.
+
+4. Tests on the tip (hourly)
+----------------------------
+4.1 Once an hour, if the tip has moved, the merge queue runs the full workspace test suite
+    (nextest, no fail-fast) on the warm VM, serialized with train gates.
+4.2 A new red: bisect the merges since the last green run, bounce the culprit (fix forward within
+    about an hour, else revert). A red tip pauses new lands only for branches touching the failing
+    crates.
+
+5. Reviews
 ----------
-Rebase at the source, in parallel. Resolve conflicts, re-run only the build plus touched-crate
-tests, and land within the hour. A rebase never triggers a review.
+5.1 Routine pre-merge reviews are suspended by the maintainer until further notice.
+5.2 Exception: one focused security and storage review runs on the release candidate (section 7)
+    before cutover, at full effort.
 
-5. Removing hot-file conflicts by design
-----------------------------------------
-- Generated surface files (e.g. surface.json and the served-surface fixtures) are generated at
-  land time, not hand-merged.
-- Migrations take IDs from a reserved-ID ledger, so two branches cannot claim the same ID.
+6. Definition of done
+---------------------
+Merging is not done. A graph node is done only when it is proven on the RELEASE
+rustkube-server-single binary: discovery plus one real client request (kubectl or similar).
 
-6. Build priority lanes
------------------------
-Offloaded builds honour RK_COLAB_LANE=soak|cutover|other (default other), FIFO within a lane.
-Use soak for shadow-soak blockers, cutover for cutover blockers, other for everything else
-(including post-merge tier-1). Apply the same ordering to cloud VM builds.
+7. Release candidates
+---------------------
+7.1 Every cutover-path result (conformance-70/100, HA and shadow soaks, crash/power-loss,
+    rollback drill, benchmark, release-artifact qualification, the section 5.2 review) is
+    recorded against ONE release-candidate manifest: commit, branch, full release build profile,
+    and the sha256 of every shipped binary. Results from other commits or profiles are
+    informative only.
+7.2 The verifier cuts candidates (rc1, rc2, ...) from the tip with `tools/release-candidate`.
+    A candidate is a pinned tip, not a freeze: trains keep landing.
+7.3 Release and gate builders default to the integration branch, never `main`.
 
-7. Deploy and cutover gates
----------------------------
-- Nothing deploys next to a live production cluster (shadow soak, later the cutover) while the
-  rolling review ledger has an open P0 in code that deployment actually runs. A control-plane-only
-  soak (agent disabled) waits only for P0s in control-plane code; runtime/kubelet P0s still block
-  the cutover.
-- The soak also needs: read-only RBAC against the live cluster, resource caps, the health
-  kill switch and watchdog, and a fresh restorable backup (snapshot no older than 6 h).
-- Before the cutover rehearsal, a full-strictness review covers the cutover-critical crates, all
-  backlog files, and everything merged under this policy that the rolling ledger has not covered.
+8. Conformance
+--------------
+8.1 Runs fail closed: every expected spec ID ends with an explicit disposition. A slice that does
+    not launch, or a spec with no result, makes the run INCOMPLETE, and an incomplete run never
+    counts toward a conformance gate.
+8.2 `conformance/ledger.toml` is the one authoritative pass ledger, updated only from qualifying
+    release-candidate runs.
+8.3 Full certified runs use a multi-node venue.
+
+9. Rollback
+-----------
+9.1 A rollback from RustKube to K3s must lose zero acknowledged writes: API objects and volume
+    contents on every storage class, verified from a client.
+9.2 Target downtime for a rollback: at most 15 minutes.
+9.3 Before cutover, prove on-disk format compatibility with a mixed-version quorum and a
+    downgrade, and record the last safe rollback point.
+
+10. Deploy and cutover gates
+----------------------------
+- Nothing deploys next to a live production cluster while the findings register has an open P0
+  in code that deployment runs.
+- Shadow soaks also need read-only access to the live cluster, resource caps, the health kill
+  switch and watchdog, and a fresh restorable backup.
 - The cutover itself needs the maintainer's explicit go.
 
-8. Reporting
+11. Findings
 ------------
-Routine landings, review results and gate passes go to the supervisor as ONE digest per hour, at
-most 5 lines. Report immediately only for: a decision needed from the supervisor or maintainer, a
-P0 or a tip build break, a production-host anomaly, or a node flip on the soak or cutover path.
+All cutover-relevant findings live in one register (kept outside the repository because it may
+reference private infrastructure): id, severity, owner, affected deployment, status, fixing
+commit and verifier result. A finding is closed only with a fixing commit AND a verifier result.
 
-9. Unchanged safety rules
--------------------------
-Production-host safety rules, load caps, the kill switch, no pushes from workers, and the merge
-queue as the only writer to the integration branch all stay in force.
+12. Hot-file conflicts
+----------------------
+- Generated surface files (surface.json, served-surface fixtures) are generated at land time, not
+  hand-merged.
+- Migrations take IDs from a reserved-ID ledger.
+- Very large files are split along module lines when they become conflict hot spots; production
+  files are split only after cutover.
+
+13. Build priority lanes
+------------------------
+Offloaded builds honour RK_COLAB_LANE=soak|cutover|other (default other), FIFO within a lane.
+Apply the same ordering to cloud VM builds.
+
+14. Reporting
+-------------
+Routine landings and gate passes go to the supervisor as ONE digest per hour, at most 5 lines.
+Report immediately only for: a decision needed, a P0 or tip build break, a production-host
+anomaly, or a node flip on the soak or cutover path.
+
+15. Unchanged safety rules
+--------------------------
+Production-host safety rules, load caps, the kill switch and watchdog, and the merge queue as the
+only writer to the integration branch all stay in force.
