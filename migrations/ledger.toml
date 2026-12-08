@@ -23,3 +23,5 @@
 12 = "v12-csr-autoapprove"
 13 = "v13-storage-version-migrator"
 14 = "v14-controller-service-accounts"
+15 = "v15-ephemeral-volume-controller"
+16 = "v16-clusterrole-aggregation-controller"
