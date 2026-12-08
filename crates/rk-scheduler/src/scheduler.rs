@@ -2807,8 +2807,7 @@ impl<K: Clock> SchedulerCore<K> {
         // DRA assumption below is owned by `(pod uid, attempt)`.
         self.next_attempt += 1;
         let attempt = self.next_attempt;
-        let owner = AssumeOwner::new(&*info.uid, attempt);
-        let plan = match self.reserve_volumes(&obj.0, &node, vols, &owner) {
+        let plan = match self.reserve_volumes(&obj.0, &node, vols, &info.uid, attempt) {
             Ok(p) => p,
             Err(message) => {
                 self.queue.requeue_backoff(&key);
@@ -2917,15 +2916,18 @@ impl<K: Clock> SchedulerCore<K> {
         })
     }
 
-    /// `VolumeBinding` Reserve: assumes (owned by `owner`) the node's static
-    /// bindings / provisions and accounts the pod's volumes — including the
-    /// planned CSI volumes of its not-yet-bound claims — on the node.
+    /// `VolumeBinding` Reserve: assumes (owned by `(uid, attempt)`) the
+    /// node's static bindings / provisions and accounts the pod's volumes —
+    /// including the planned CSI volumes of its not-yet-bound claims — on the
+    /// node. The [`AssumeOwner`] is only built when there is something to
+    /// assume (no `String` per cycle for a pod without claims).
     fn reserve_volumes(
         &mut self,
         pod: &Pod,
         node: &str,
         vols: Option<PodVolumes>,
-        owner: &AssumeOwner,
+        uid: &str,
+        attempt: u64,
     ) -> Result<Option<Arc<BindPlan>>, String> {
         let Some(v) = self.volumes.as_mut() else {
             return Ok(None);
@@ -2943,7 +2945,10 @@ impl<K: Clock> SchedulerCore<K> {
         // already `Bound` (nothing to write): PreBind then re-verifies the
         // bound claims against live state and the node's current labels
         // before `pods/binding`, never skipping straight to the bind.
-        let plan = v.binder_mut().assume_pod_volumes(pod, view, &vols, owner)?;
+        let owner = AssumeOwner::new(uid, attempt);
+        let plan = v
+            .binder_mut()
+            .assume_pod_volumes(pod, view, &vols, &owner)?;
         v.binder_mut().reserve_pod_node(pod, node, &vols);
         Ok(plan.map(Arc::new))
     }
