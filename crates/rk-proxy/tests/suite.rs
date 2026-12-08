@@ -6,11 +6,15 @@
 //!    verifying live Service/EndpointSlice updates, bounded debounce coalescing,
 //!    out-of-band kernel desync (`ENOENT`) automatic full-resync recovery,
 //!    JSON + Protobuf `ResourceObject` codecs, and `rk-metrics::ProxyMetrics`.
+//! 3. Reconcile-path allocation probes, counted per thread by a `CountingAlloc`
+//!    global allocator (the only `unsafe` in this binary).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 
 use core::future::Future;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -3085,4 +3089,162 @@ fn proxy_mode_parses_flag_values() {
         ProxyMode::Nftables,
         "nftables-only stays the default"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Reconcile-path allocation probes.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts allocations (including `realloc` growth) made by the measuring
+/// thread only, so libtest's other threads and the Tokio workers of
+/// concurrently running async tests never pollute a probe.
+struct CountingAlloc;
+
+#[inline]
+fn record_alloc() {
+    if COUNTING.try_with(Cell::get).unwrap_or(false) {
+        if let Ok(()) = ALLOCS.try_with(|c| c.set(c.get().saturating_add(1))) {}
+    }
+}
+
+// SAFETY: every method forwards unchanged to `System`, which upholds the
+// `GlobalAlloc` contract; the only extra work is a per-thread counter update.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        record_alloc();
+        // SAFETY: same `layout` contract as the caller's.
+        unsafe { System.alloc(l) }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: same `ptr`/`layout` contract as the caller's.
+        unsafe { System.dealloc(p, l) }
+    }
+
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        record_alloc();
+        // SAFETY: same `layout` contract as the caller's.
+        unsafe { System.alloc_zeroed(l) }
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
+        record_alloc();
+        // SAFETY: same `ptr`/`layout`/`new_size` contract as the caller's.
+        unsafe { System.realloc(p, l, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+/// Runs `f` with this thread's allocation counter armed and returns the
+/// number of allocations it made plus its output (dropped by the caller,
+/// outside the measured window).
+fn count_allocs<R>(f: impl FnOnce() -> R) -> (usize, R) {
+    ALLOCS.with(|c| c.set(0));
+    COUNTING.with(|on| on.set(true));
+    let out = f();
+    COUNTING.with(|on| on.set(false));
+    (ALLOCS.with(Cell::get), out)
+}
+
+/// The 43-Service corpus as the informer cache holds it: one `Arc` per object
+/// (what `Lister::list_all` hands back).
+fn informer_cache_corpus() -> (
+    ProxyConfig,
+    Vec<Arc<ServiceResource>>,
+    Vec<Arc<EndpointSliceResource>>,
+) {
+    let (services, slices) = build_43_service_homelab_corpus();
+    let svc_cache = services
+        .into_iter()
+        .map(|svc| Arc::new(ServiceResource::from(svc)))
+        .collect();
+    let eps_cache = slices
+        .into_iter()
+        .map(|eps| Arc::new(EndpointSliceResource::from(eps)))
+        .collect();
+    (ProxyConfig::for_node("node-1"), svc_cache, eps_cache)
+}
+
+/// Per-reconcile target compilation exactly as `compile_from_listers` did it
+/// at 87613e85: `list_all()` (one `Vec<Arc<_>>` each) followed by a deep clone
+/// of every cached Service and EndpointSlice before compiling.
+#[test]
+fn probe_reconcile_lister_compile_allocations() {
+    let (cfg, svc_cache, eps_cache) = informer_cache_corpus();
+    let (n, state) = count_allocs(|| {
+        let listed_svcs = svc_cache.clone();
+        let listed_eps = eps_cache.clone();
+        let svcs: Vec<Service> = listed_svcs.into_iter().map(|arc| arc.0.clone()).collect();
+        let slices: Vec<EndpointSlice> = listed_eps.into_iter().map(|arc| arc.0.clone()).collect();
+        ProxyState::from_snapshots(&cfg, &svcs, &slices)
+    });
+    assert!(state.service_count() >= 45);
+    const LISTER_COMPILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= LISTER_COMPILE_ALLOCS_BUDGET,
+        "LISTER_COMPILE_ALLOCS measured {n}"
+    );
+}
+
+/// `ProxyState::from_snapshots` alone over owned snapshots (model compile cost).
+#[test]
+fn probe_model_compile_allocations() {
+    let cfg = ProxyConfig::for_node("node-1");
+    let (services, slices) = build_43_service_homelab_corpus();
+    let (n, state) = count_allocs(|| ProxyState::from_snapshots(&cfg, &services, &slices));
+    assert!(state.service_count() >= 45);
+    const MODEL_COMPILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= MODEL_COMPILE_ALLOCS_BUDGET,
+        "MODEL_COMPILE_ALLOCS measured {n}"
+    );
+}
+
+/// The full `ProxyState` deep clone `reconcile_once` made at 87613e85 to hand
+/// the target to the blocking apply task (`initial_sync` did the same for
+/// `sync_full`).
+#[test]
+fn probe_reconcile_target_clone_allocations() {
+    let cfg = ProxyConfig::for_node("node-1");
+    let (services, slices) = build_43_service_homelab_corpus();
+    let state = ProxyState::from_snapshots(&cfg, &services, &slices);
+    let (n, cloned) = count_allocs(|| state.clone());
+    assert_eq!(cloned, state);
+    const TARGET_CLONE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= TARGET_CLONE_ALLOCS_BUDGET,
+        "TARGET_CLONE_ALLOCS measured {n}"
+    );
+}
+
+/// `diff` for a one-endpoint EndpointSlice change in the 43-Service corpus.
+#[test]
+fn probe_model_diff_allocations() {
+    let cfg = ProxyConfig::for_node("node-1");
+    let (services, mut slices) = build_43_service_homelab_corpus();
+    let old = ProxyState::from_snapshots(&cfg, &services, &slices);
+    let target_slice = slices
+        .iter_mut()
+        .find(|s| s.metadata.name == "app-cluster-01-v4")
+        .expect("app-cluster-01-v4 slice");
+    target_slice.endpoints = Some(vec![ep_on_node(
+        "10.244.1.250",
+        "node-1",
+        true,
+        true,
+        false,
+    )]);
+    let new = ProxyState::from_snapshots(&cfg, &services, &slices);
+    let (n, delta) = count_allocs(|| diff(&old, &new));
+    assert_eq!(delta.touched_service_count(), 1);
+    const DIFF_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(n <= DIFF_ALLOCS_BUDGET, "DIFF_ALLOCS measured {n}");
 }
