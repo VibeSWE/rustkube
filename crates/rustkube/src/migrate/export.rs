@@ -68,55 +68,61 @@ pub struct RkSnapSource {
 /// How Secrets are transformed between RustKube storage and K3s etcd storage.
 #[derive(Debug, Default)]
 pub enum SecretPolicy {
-    /// Expect plaintext Secrets only; fail closed (mandatory reject) on any
-    /// `k8s:enc:` ciphertext so RustKube-encrypted Secrets are never leaked
-    /// undecrypted into a K3s snapshot.
+    /// No K3s target Secrets encryption mode was explicitly configured.
+    /// Succeeds only when the snapshot exports zero Secrets; fails closed
+    /// (mandatory reject, nothing written) if any Secret is present.
     #[default]
-    PlaintextOnly,
-    /// Decrypt RustKube KMS Secrets (optional) and re-encrypt into the target
-    /// K3s `EncryptionConfiguration` format (`identity`, `aescbc`, `aesgcm`).
+    NoTarget,
+    /// Explicit K3s target Secrets encryption configuration (`identity`,
+    /// `aescbc`, `secretbox`, or `aesgcm`) plus optional RustKube KMS decryptor.
     Configured(Box<SecretPipeline>),
 }
 
 impl SecretPolicy {
-    /// Stable mode name recorded in the manifest (`"identity"`, `"aescbc:v1:<k>"`, …).
+    /// Explicit `identity` (plaintext) target with no RustKube KMS decryptor.
+    #[must_use]
+    pub fn identity() -> Self {
+        Self::Configured(Box::new(SecretPipeline::identity_no_kms()))
+    }
+
+    /// Stable mode name recorded in the manifest (`"none"`, `"identity"`,
+    /// `"aescbc:v1:<k>"`, `"secretbox:v1:<k>"`, …).
     #[must_use]
     pub fn mode_name(&self) -> String {
         match self {
-            Self::PlaintextOnly => "identity".to_owned(),
+            Self::NoTarget => "none".to_owned(),
             Self::Configured(p) => p.mode_name(),
         }
     }
 
-    /// Expected value prefix for every exported Secret (`None` = plaintext).
+    /// Expected value prefix for every exported Secret (`None` = plaintext or none).
     #[must_use]
     pub fn expected_prefix(&self) -> Option<String> {
         match self {
-            Self::PlaintextOnly => None,
+            Self::NoTarget => None,
             Self::Configured(p) => p.expected_prefix(),
         }
     }
 
     /// Decrypts `raw` if encrypted; returns `(plaintext, was_encrypted)`.
+    /// Fails closed if no K3s target was configured.
     pub fn decrypt(&mut self, storage_key: &[u8], raw: &[u8]) -> Result<(Vec<u8>, bool), String> {
         match self {
-            Self::PlaintextOnly => {
-                if raw.starts_with(b"k8s:enc:") {
-                    return Err(
-                        "Secret is encrypted at rest (`k8s:enc:`): pass RustKube KMS decryption config (--kms-key-file, --kms-config, or --kms-socket)"
-                            .to_owned(),
-                    );
-                }
-                Ok((raw.to_vec(), false))
-            }
+            Self::NoTarget => Err(
+                "export contains Secret(s) but no K3s Secrets target was specified: pass --k3s-encryption-config PATH or --target-provider identity|aescbc|secretbox"
+                    .to_owned(),
+            ),
             Self::Configured(p) => p.decrypt(storage_key, raw),
         }
     }
 
-    /// Encodes `plaintext` for K3s storage.
+    /// Encodes `plaintext` for K3s storage. Fails closed if no target was configured.
     pub fn encrypt(&mut self, storage_key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
         match self {
-            Self::PlaintextOnly => Ok(plaintext.to_vec()),
+            Self::NoTarget => Err(
+                "export contains Secret(s) but no K3s Secrets target was specified: pass --k3s-encryption-config PATH or --target-provider identity|aescbc|secretbox"
+                    .to_owned(),
+            ),
             Self::Configured(p) => p.encrypt(storage_key, plaintext),
         }
     }

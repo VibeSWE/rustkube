@@ -24,6 +24,7 @@
 //! in `Debug` or error messages.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use aes::{Aes128, Aes192, Aes256};
@@ -43,10 +44,12 @@ use zeroize::Zeroizing;
 use super::{Error, ErrorKind};
 
 const MAX_ENC_CONFIG_BYTES: u64 = 64 * 1024;
+const MAX_KEY_FILE_BYTES: u64 = 4096;
 const AES_BLOCK: usize = 16;
 const AESGCM_NONCE: usize = 12;
 const SECRETBOX_KEY: usize = 32;
 const SECRETBOX_NONCE: usize = 24;
+const DEFAULT_TARGET_KEY_NAME: &str = "key1";
 
 /// Target K3s storage encryption mode for `/registry/secrets/`.
 pub enum K3sSecretTarget {
@@ -123,37 +126,66 @@ impl K3sSecretTarget {
 
     /// Parses a K3s `EncryptionConfiguration` JSON file (`apiserver.config.k8s.io/v1`).
     pub fn from_k3s_config_file(path: &Path) -> Result<Self, Error> {
-        let meta = fs::symlink_metadata(path).map_err(|e| {
-            Error::new(
-                ErrorKind::Io,
-                format!("stat K3s encryption config `{}`: {e}", path.display()),
-            )
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(Error::new(
-                ErrorKind::Refused,
-                format!(
-                    "K3s encryption config `{}` is a symlink: pass the real file",
-                    path.display()
-                ),
-            ));
-        }
-        if meta.len() > MAX_ENC_CONFIG_BYTES {
-            return Err(Error::new(
-                ErrorKind::Refused,
-                format!(
-                    "K3s encryption config `{}` exceeds {MAX_ENC_CONFIG_BYTES} bytes",
-                    path.display()
-                ),
-            ));
-        }
-        let raw = fs::read(path).map_err(|e| {
-            Error::new(
-                ErrorKind::Io,
-                format!("read K3s encryption config `{}`: {e}", path.display()),
-            )
-        })?;
+        let raw = read_regular_file(path, MAX_ENC_CONFIG_BYTES, false, "K3s encryption config")?;
         Self::parse_k3s_config_json(&raw)
+    }
+
+    /// Builds a target from explicit `--target-provider` + optional
+    /// `--target-key-file` / `--target-key-name` CLI flags. Fails closed on
+    /// unknown providers, missing keys, invalid key names, or bad key lengths.
+    pub fn from_provider_and_key_file(
+        provider: &str,
+        key_file: Option<&Path>,
+        key_name: Option<&str>,
+    ) -> Result<Self, Error> {
+        match provider {
+            "identity" => {
+                if key_file.is_some() || key_name.is_some() {
+                    return Err(Error::new(
+                        ErrorKind::Refused,
+                        "--target-key-file and --target-key-name cannot be used with --target-provider identity",
+                    ));
+                }
+                Ok(Self::Identity)
+            }
+            "aescbc" | "secretbox" | "aesgcm" => {
+                let path = key_file.ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Refused,
+                        format!("--target-provider {provider} requires --target-key-file PATH"),
+                    )
+                })?;
+                let name =
+                    validate_key_name(key_name.unwrap_or(DEFAULT_TARGET_KEY_NAME), provider)?;
+                let valid_lens: &[usize] = match provider {
+                    "aescbc" => &[16, 24, 32],
+                    "secretbox" => &[SECRETBOX_KEY],
+                    _ => &[16, 32],
+                };
+                let raw = read_regular_file(path, MAX_KEY_FILE_BYTES, true, "target key file")?;
+                let key = decode_key_file_bytes(&raw, provider, valid_lens)?;
+                match provider {
+                    "aescbc" => Ok(Self::AesCbc {
+                        key_name: name,
+                        key,
+                    }),
+                    "secretbox" => Ok(Self::Secretbox {
+                        key_name: name,
+                        key,
+                    }),
+                    _ => Ok(Self::AesGcm {
+                        key_name: name,
+                        key,
+                    }),
+                }
+            }
+            other => Err(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "unsupported --target-provider `{other}` (supported: identity, aescbc, secretbox, aesgcm)"
+                ),
+            )),
+        }
     }
 
     /// Parses a K3s `EncryptionConfiguration` JSON payload. Fails closed if no
@@ -424,6 +456,15 @@ impl SecretPipeline {
         Ok(Self { kms, target })
     }
 
+    /// Builds an explicit `identity` (plaintext) target pipeline with no RustKube KMS.
+    #[must_use]
+    pub fn identity_no_kms() -> Self {
+        Self {
+            kms: None,
+            target: K3sSecretTarget::Identity,
+        }
+    }
+
     /// Loads a RustKube `--kms-config` JSON file via `rustkube-server-single`.
     pub fn load_kms_config(path: &Path) -> Result<KmsConfig, Error> {
         parse_kms_config_file(path).map_err(|e| {
@@ -468,6 +509,54 @@ impl SecretPipeline {
     pub fn encrypt(&self, storage_key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
         self.target.encrypt(storage_key, plaintext)
     }
+}
+
+fn read_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    require_private: bool,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        Error::new(
+            ErrorKind::Io,
+            format!("stat {label} `{}`: {e}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::new(
+            ErrorKind::Refused,
+            format!(
+                "{label} `{}` is a symlink: pass the real file",
+                path.display()
+            ),
+        ));
+    }
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Err(Error::new(
+            ErrorKind::Refused,
+            format!(
+                "{label} `{}` must be a regular file of at most {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    if require_private && (meta.permissions().mode() & 0o077 != 0) {
+        return Err(Error::new(
+            ErrorKind::Refused,
+            format!(
+                "{label} `{}` must not be accessible by group/other (chmod 600)",
+                path.display()
+            ),
+        ));
+    }
+    let raw = fs::read(path).map_err(|e| {
+        Error::new(
+            ErrorKind::Io,
+            format!("read {label} `{}`: {e}", path.display()),
+        )
+    })?;
+    Ok(Zeroizing::new(raw))
 }
 
 fn validate_key_name(name: &str, provider: &str) -> Result<String, Error> {
@@ -528,6 +617,63 @@ fn parse_first_key(
         ));
     }
     Ok((name, raw))
+}
+
+/// Decodes a `--target-key-file` payload: accepts canonical base64 (as in K3s
+/// `encryption-config.json`), lowercase/uppercase hex, or exact raw key bytes.
+fn decode_key_file_bytes(
+    raw: &[u8],
+    provider: &str,
+    valid_lens: &[usize],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    if let Ok(text) = core::str::from_utf8(raw) {
+        let trimmed = text.trim();
+        let has_ws = trimmed.len() != raw.len();
+        if has_ws || !valid_lens.contains(&raw.len()) {
+            if let Some(decoded) = decode_base64_std(trimmed)
+                .ok()
+                .filter(|d| valid_lens.contains(&d.len()))
+            {
+                return Ok(Zeroizing::new(decoded));
+            }
+            if let Some(decoded) = decode_hex(trimmed).filter(|d| valid_lens.contains(&d.len())) {
+                return Ok(Zeroizing::new(decoded));
+            }
+        }
+    }
+    if valid_lens.contains(&raw.len()) {
+        return Ok(Zeroizing::new(raw.to_vec()));
+    }
+    Err(Error::new(
+        ErrorKind::Corrupt,
+        format!(
+            "target `{provider}` key file has invalid length or encoding (expected raw, base64, or hex key of length {valid_lens:?} bytes)"
+        ),
+    ))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks_exact(2) {
+        let (Some(&hi), Some(&lo)) = (pair.first(), pair.get(1)) else {
+            return None;
+        };
+        out.push((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
+    }
+    Some(out)
 }
 
 fn b64_val(b: u8) -> Option<u8> {
@@ -699,11 +845,7 @@ mod tests {
     use super::*;
 
     fn hex_to_bytes(s: &str) -> Vec<u8> {
-        let b = s.as_bytes();
-        (0..b.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(core::str::from_utf8(&b[i..i + 2]).unwrap(), 16).unwrap())
-            .collect()
+        decode_hex(s).unwrap()
     }
 
     /// Official NIST FIPS-197 Appendix C.1 (AES-128), C.2 (AES-192), C.3 (AES-256)
@@ -903,6 +1045,17 @@ mod tests {
         assert_eq!(out_sb.len(), sb_prefix.len() + 24 + 16 + plain.len());
         assert_eq!(target_sb.decrypt(key, &out_sb).unwrap(), plain);
 
+        let sb_key_file = dir.join("sb.key");
+        fs::write(&sb_key_file, format!("{b64_32}\n")).unwrap();
+        fs::set_permissions(&sb_key_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let target_sb_file = K3sSecretTarget::from_provider_and_key_file(
+            "secretbox",
+            Some(&sb_key_file),
+            Some("secretboxkey"),
+        )
+        .unwrap();
+        assert_eq!(target_sb_file.decrypt(key, &out_sb).unwrap(), plain);
+
         // 4. Decrypt to K3s aesgcm and verify decryption with ring + storage_key AAD.
         let k3s_gcm_json = serde_json::json!({
             "apiVersion": "apiserver.config.k8s.io/v1",
@@ -1000,6 +1153,14 @@ mod tests {
                 .kind(),
             ErrorKind::Refused
         );
+
+        // Unsupported explicit `--target-provider` refused.
+        assert_eq!(
+            K3sSecretTarget::from_provider_and_key_file("kms", None, None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
     }
 
     /// Policy 21 negative test: wrong key lengths are refused across all
@@ -1061,6 +1222,21 @@ mod tests {
         assert!(aes_cbc_decrypt(&[0u8; 33], &iv, &[0u8; 16]).is_err());
         assert!(secretbox_encrypt(&[0u8; 16], &nonce, b"hi").is_err());
         assert!(secretbox_decrypt(&[0u8; 31], &nonce, &[0u8; 32]).is_err());
+
+        // Key file with wrong length refused.
+        let dir = std::env::temp_dir().join(format!("rk-bad-keylen-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        let bad_key = dir.join("short.key");
+        fs::write(&bad_key, b"0123456789abcdef").unwrap(); // 16 bytes
+        fs::set_permissions(&bad_key, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            K3sSecretTarget::from_provider_and_key_file("secretbox", Some(&bad_key), None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+        drop(fs::remove_dir_all(&dir));
     }
 
     /// Policy 21 negative test: tampered ciphertext is refused on decrypt for

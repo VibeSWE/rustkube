@@ -37,7 +37,11 @@ usage:
       --kms-config PATH             RustKube JSON KMS config (incl. previousKeys / kmsv2 socket)
       --kms-socket PATH             RustKube KMS v2 Unix socket path
       --k3s-encryption-config PATH  K3s apiserver.config.k8s.io/v1 EncryptionConfiguration JSON
-                                    (supports identity, aescbc, aesgcm; default: identity)
+                                    (first/write provider must be identity, aescbc, secretbox, or aesgcm)
+      --target-provider PROVIDER    explicit K3s Secrets target: identity|aescbc|secretbox|aesgcm
+                                    (required if --k3s-encryption-config is omitted and any Secret is exported)
+      --target-key-file PATH        0600 key file (base64, hex, or raw) for --target-provider != identity
+      --target-key-name NAME        key name in k8s:enc:<provider>:v1:<NAME>: prefix (default: key1)
       --k3s-bootstrap-from FILE     optional pre-cutover K3s etcd snapshot to copy /bootstrap/* keys
       --dry-run                     read, convert, encode and self-check; write nothing
       --force                       replace existing --out / --manifest files atomically
@@ -58,6 +62,9 @@ const EXPORT_SPEC: Spec = &[
     ("--kms-config", &[], true),
     ("--kms-socket", &[], true),
     ("--k3s-encryption-config", &[], true),
+    ("--target-provider", &[], true),
+    ("--target-key-file", &[], true),
+    ("--target-key-name", &[], true),
     ("--k3s-bootstrap-from", &[], true),
     ("--dry-run", &[], false),
     ("--force", &[], false),
@@ -74,6 +81,9 @@ struct ExportCliOpts {
     kms_config: Option<PathBuf>,
     kms_socket: Option<PathBuf>,
     k3s_enc_config: Option<PathBuf>,
+    target_provider: Option<String>,
+    target_key_file: Option<PathBuf>,
+    target_key_name: Option<String>,
     k3s_bootstrap_from: Option<PathBuf>,
     dry_run: bool,
     force: bool,
@@ -109,6 +119,21 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
     if kms_flags > 1 {
         return Err("pass at most one of --kms-key-file, --kms-config, or --kms-socket".to_owned());
     }
+    let k3s_enc_config = p.get("--k3s-encryption-config").map(PathBuf::from);
+    let target_provider = p.get("--target-provider").map(str::to_owned);
+    let target_key_file = p.get("--target-key-file").map(PathBuf::from);
+    let target_key_name = p.get("--target-key-name").map(str::to_owned);
+    if k3s_enc_config.is_some()
+        && (target_provider.is_some() || target_key_file.is_some() || target_key_name.is_some())
+    {
+        return Err(
+            "cannot combine --k3s-encryption-config with --target-provider/--target-key-file/--target-key-name"
+                .to_owned(),
+        );
+    }
+    if target_provider.is_none() && (target_key_file.is_some() || target_key_name.is_some()) {
+        return Err("--target-key-file and --target-key-name require --target-provider".to_owned());
+    }
     Ok(ExportCliOpts {
         rksnap,
         out_path,
@@ -116,7 +141,10 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
         kms_key_file,
         kms_config,
         kms_socket,
-        k3s_enc_config: p.get("--k3s-encryption-config").map(PathBuf::from),
+        k3s_enc_config,
+        target_provider,
+        target_key_file,
+        target_key_name,
         k3s_bootstrap_from: p.get("--k3s-bootstrap-from").map(PathBuf::from),
         dry_run,
         force: p.has("--force"),
@@ -126,6 +154,21 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
 }
 
 fn build_secret_policy(opts: &ExportCliOpts) -> Result<SecretPolicy, Error> {
+    let target = if let Some(p) = &opts.k3s_enc_config {
+        Some(K3sSecretTarget::from_k3s_config_file(p)?)
+    } else if let Some(prov) = &opts.target_provider {
+        Some(K3sSecretTarget::from_provider_and_key_file(
+            prov,
+            opts.target_key_file.as_deref(),
+            opts.target_key_name.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let Some(target) = target else {
+        // Fail closed if any Secret is encountered during planning.
+        return Ok(SecretPolicy::NoTarget);
+    };
     let kms_cfg = if let Some(p) = &opts.kms_config {
         Some(SecretPipeline::load_kms_config(p)?)
     } else if let Some(p) = &opts.kms_key_file {
@@ -133,13 +176,6 @@ fn build_secret_policy(opts: &ExportCliOpts) -> Result<SecretPolicy, Error> {
     } else {
         opts.kms_socket.as_ref().map(KmsConfig::unix_socket)
     };
-    let target = match &opts.k3s_enc_config {
-        Some(p) => K3sSecretTarget::from_k3s_config_file(p)?,
-        None => K3sSecretTarget::Identity,
-    };
-    if kms_cfg.is_none() && matches!(target, K3sSecretTarget::Identity) {
-        return Ok(SecretPolicy::PlaintextOnly);
-    }
     let pipe = SecretPipeline::new(kms_cfg.as_ref(), target)?;
     Ok(SecretPolicy::Configured(Box::new(pipe)))
 }

@@ -289,7 +289,7 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     ]);
     assert_eq!(save.code, 0, "save stderr={}", save.stderr);
 
-    // 1. Export with KMS decrypt -> K3s identity (plaintext) target.
+    // 1. Export with KMS decrypt -> explicit K3s identity (plaintext) target.
     let etcd_id = root.join("k3s-id.db");
     let exp = cli(&[
         "migrate",
@@ -299,6 +299,8 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
         s(&etcd_id),
         "--kms-key-file",
         s(&kek),
+        "--target-provider",
+        "identity",
         "-o",
         "json",
     ]);
@@ -371,6 +373,81 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
         .unwrap();
     assert!(cbc_sec.value.starts_with(b"k8s:enc:aescbc:v1:aescbckey:"));
 
+    // 3b. Export with KMS decrypt -> K3s secretbox target (both config JSON and --target-provider + key file).
+    let k3s_sb = root.join("encryption-secretbox.json");
+    fs::write(
+        &k3s_sb,
+        serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{
+                "resources": ["secrets"],
+                "providers": [
+                    { "secretbox": { "keys": [{ "name": "secretboxkey", "secret": b64_32 }] } },
+                    { "identity": {} }
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let etcd_sb = root.join("k3s-sb.db");
+    let exp_sb = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&etcd_sb),
+        "--kms-key-file",
+        s(&kek),
+        "--k3s-encryption-config",
+        s(&k3s_sb),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(exp_sb.code, 0, "secretbox stdout={}", exp_sb.stdout);
+    let sbj: Value = serde_json::from_str(&exp_sb.stdout).unwrap();
+    assert_eq!(sbj["secrets_encryption_mode"], "secretbox:v1:secretboxkey");
+    let ver_sb = cli(&["migrate", "verify-export", s(&etcd_sb), "-o", "json"]);
+    assert_eq!(ver_sb.code, 0, "verify sb stdout={}", ver_sb.stdout);
+    let sb_src = bolt::read_etcd(&fs::read(&etcd_sb).unwrap()).unwrap();
+    let sb_sec = sb_src
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/secrets/default/app-secret")
+        .unwrap();
+    assert!(
+        sb_sec
+            .value
+            .starts_with(b"k8s:enc:secretbox:v1:secretboxkey:")
+    );
+
+    // Explicit --target-provider secretbox --target-key-file PATH --target-key-name NAME.
+    let sb_key = root.join("sb.key");
+    fs::write(&sb_key, format!("{b64_32}\n")).unwrap();
+    fs::set_permissions(&sb_key, fs::Permissions::from_mode(0o600)).unwrap();
+    let etcd_sb2 = root.join("k3s-sb2.db");
+    let exp_sb2 = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&etcd_sb2),
+        "--kms-key-file",
+        s(&kek),
+        "--target-provider",
+        "secretbox",
+        "--target-key-file",
+        s(&sb_key),
+        "--target-key-name",
+        "sbcli",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(exp_sb2.code, 0, "secretbox cli stdout={}", exp_sb2.stdout);
+    let sbj2: Value = serde_json::from_str(&exp_sb2.stdout).unwrap();
+    assert_eq!(sbj2["secrets_encryption_mode"], "secretbox:v1:sbcli");
+
     // 4. Re-import the identity etcd snapshot back through `migrate import-snapshot`
     //    to confirm complete structural/codec compatibility in both directions.
     let reimport_dir = root.join("reimport");
@@ -419,11 +496,90 @@ fn cli_negative_tampered_and_partial_exports_refused() {
         s(&rksnap),
         "--out",
         s(&out_blocked),
+        "--target-provider",
+        "identity",
         "--skip-rejects",
         "-o",
         "json",
     ]);
     assert_eq!(no_kms.code, 6, "stdout={}", no_kms.stdout);
+    assert!(!out_blocked.exists());
+
+    // 1b. Export with KMS key but NO target (--k3s-encryption-config or --target-provider)
+    //     refuses fail-closed (exit 6) and writes nothing.
+    let no_target = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&out_blocked),
+        "--kms-key-file",
+        s(&kek),
+        "--skip-rejects",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(no_target.code, 6, "no_target stdout={}", no_target.stdout);
+    assert!(!out_blocked.exists());
+
+    // 1c. Export with unknown first (write) provider in K3s config refuses (exit 5), writes nothing.
+    let bad_prov_cfg = root.join("unknown-provider.json");
+    fs::write(
+        &bad_prov_cfg,
+        serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{
+                "resources": ["secrets"],
+                "providers": [
+                    { "kms": { "apiVersion": "v2", "name": "ext", "endpoint": "unix:///tmp/k.sock" } },
+                    { "identity": {} }
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_prov = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&out_blocked),
+        "--kms-key-file",
+        s(&kek),
+        "--k3s-encryption-config",
+        s(&bad_prov_cfg),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(bad_prov.code, 5, "bad_prov stdout={}", bad_prov.stdout);
+    assert!(!out_blocked.exists());
+
+    // 1d. Export with wrong target key length refuses (exit 3), writes nothing.
+    let short_key = root.join("short.key");
+    fs::write(&short_key, b"0123456789abcdef").unwrap();
+    fs::set_permissions(&short_key, fs::Permissions::from_mode(0o600)).unwrap();
+    let bad_keylen = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&out_blocked),
+        "--kms-key-file",
+        s(&kek),
+        "--target-provider",
+        "secretbox",
+        "--target-key-file",
+        s(&short_key),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(
+        bad_keylen.code, 3,
+        "bad_keylen stdout={}",
+        bad_keylen.stdout
+    );
     assert!(!out_blocked.exists());
 
     // 2. Export on tampered RKSNAP refuses with exit 3 (corrupt).
@@ -440,6 +596,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
         s(&out_blocked),
         "--kms-key-file",
         s(&kek),
+        "--target-provider",
+        "identity",
         "-o",
         "json",
     ]);
@@ -457,6 +615,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
         s(&good),
         "--kms-key-file",
         s(&kek),
+        "--target-provider",
+        "identity",
     ]);
     assert_eq!(ok.code, 0, "stderr={}", ok.stderr);
     let good_bytes = fs::read(&good).unwrap();

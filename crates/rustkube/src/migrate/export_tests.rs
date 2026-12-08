@@ -343,7 +343,7 @@ fn sample_rksnap() -> Vec<u8> {
 fn exports_all_kinds_converts_ctb_hpa_local_pvs_remaps_crs_and_preserves_uids() {
     let rksnap = sample_rksnap();
     let src = read_rksnap_bytes(&rksnap).unwrap();
-    let mut policy = SecretPolicy::PlaintextOnly;
+    let mut policy = SecretPolicy::identity();
     let plan = plan_export(&src, &[], &mut policy);
     assert!(plan.report.rejects.is_empty(), "{:?}", plan.report.rejects);
     assert_eq!(plan.report.skipped.len(), 4);
@@ -492,7 +492,7 @@ fn negative_tampered_or_partial_export_refused_at_export_and_restore_prep() {
         0,
     );
     let enc_src = read_rksnap_bytes(&enc_snap).unwrap();
-    let mut policy = SecretPolicy::PlaintextOnly;
+    let mut policy = SecretPolicy::identity();
     let enc_plan = plan_export(&enc_src, &[], &mut policy);
     assert_eq!(enc_plan.report.rejects.len(), 1);
     assert!(enc_plan.report.rejects[0].mandatory);
@@ -572,4 +572,55 @@ fn negative_tampered_or_partial_export_refused_at_export_and_restore_prep() {
     let err = verify_export_bytes(&exported.bytes, wrong_kc.to_json().as_bytes()).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Corrupt);
     assert!(err.to_string().contains("live key count"), "{err}");
+}
+
+/// Policy 21 negative test: omitting the K3s Secrets target (`SecretPolicy::NoTarget`)
+/// fails closed whenever any Secret is to be exported (even plaintext Secrets and
+/// even with `skip_rejects = true`), while still allowing Secret-free snapshots.
+#[test]
+fn negative_missing_target_refused_when_secrets_present() {
+    // Snapshot with a plaintext Secret: must fail closed under `NoTarget`.
+    let rksnap = sample_rksnap();
+    let src = read_rksnap_bytes(&rksnap).unwrap();
+    let mut no_target = SecretPolicy::NoTarget;
+    let plan = plan_export(&src, &[], &mut no_target);
+    assert_eq!(plan.report.rejects.len(), 1);
+    assert!(plan.report.rejects[0].mandatory);
+    assert!(
+        plan.report.rejects[0]
+            .reason
+            .contains("no K3s Secrets target"),
+        "{:?}",
+        plan.report.rejects[0]
+    );
+    assert_eq!(
+        encode_and_verify(plan, true).unwrap_err().kind(),
+        ErrorKind::Rejected
+    );
+
+    // Snapshot with zero Secrets: `NoTarget` succeeds cleanly (`mode == "none"`).
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "only-cm".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-only-cm".to_owned(),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([("a".to_owned(), "b".to_owned())])),
+        ..ConfigMap::default()
+    };
+    let cm_snap = make_rksnap(
+        vec![kv(
+            "/registry/configmaps/default/only-cm",
+            pb(cm),
+            INITIAL_REVISION + 1,
+        )],
+        INITIAL_REVISION + 1,
+        0,
+    );
+    let cm_src = read_rksnap_bytes(&cm_snap).unwrap();
+    let cm_plan = plan_export(&cm_src, &[], &mut no_target);
+    assert!(cm_plan.report.rejects.is_empty());
+    let exported = encode_and_verify(cm_plan, false).unwrap();
+    assert_eq!(exported.manifest.secrets_encryption_mode, "none");
 }

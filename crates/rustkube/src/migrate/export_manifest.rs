@@ -275,6 +275,12 @@ pub fn verify_export_bytes(
     for kv in &src.kvs {
         if kv.key.starts_with(b"/registry/secrets/") {
             secret_count += 1;
+            if manifest.secrets_encryption_mode == "none" {
+                return Err(corrupt_export(format!(
+                    "Secret `{}` present in snapshot whose manifest declares secrets_encryption_mode `none`",
+                    String::from_utf8_lossy(&kv.key)
+                )));
+            }
             match &manifest.secrets_expected_prefix {
                 None => {
                     if kv.value.starts_with(b"k8s:enc:") {
