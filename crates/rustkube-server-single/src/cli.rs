@@ -178,7 +178,7 @@ Options:
   --wal-slots <N>              Number of WAL ring slots (default: 4 single-node, 8 HA)
   --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
   --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
-  --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
+  --compaction-retention <DUR> MVCC history retention before compaction, >= interval (default: 5m)
   --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
   --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
                                keep renewing their certs, but no new node can enroll
