@@ -391,6 +391,41 @@ mod tests {
         assert_eq!(stats.errors, 0);
     }
 
+    /// F-028: at `retention == interval` (the default shape, scaled to 50 ms) a
+    /// write is compacted within `2 * interval` plus scheduling slack, as upstream's
+    /// compactor guarantees (`storage/etcd3/compact.go`).
+    #[tokio::test]
+    async fn equal_retention_and_interval_compacts_within_two_intervals() {
+        let mvcc = MvccCacher::new();
+        let interval = Duration::from_millis(50);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let cfg = CompactionConfig::new(interval, interval);
+        let handle = tokio::spawn(PeriodicCompactor::new(mvcc.clone(), cfg).run(stop_rx));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let written = Instant::now();
+        let r = mvcc
+            .txn(TxnRequest::put("/f028/a", "v"))
+            .await
+            .unwrap()
+            .committed_rev()
+            .unwrap();
+        let deadline = written + 2 * interval + Duration::from_millis(150);
+        while mvcc.compacted_revision() < r && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            mvcc.compacted_revision() >= r,
+            "rev {r} not compacted {:?} after its write",
+            written.elapsed()
+        );
+        assert!(matches!(
+            mvcc.get(b"/f028/a", Some(Revision(r.get() - 1))).await,
+            Err(StoreError::Compacted { .. })
+        ));
+        let _sent = stop_tx.send(true);
+        let _stats = handle.await.unwrap();
+    }
+
     #[tokio::test]
     async fn repeated_writes_keep_mvcc_history_bounded() {
         let mvcc = MvccCacher::with_config(MvccConfig {

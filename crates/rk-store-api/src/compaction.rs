@@ -9,6 +9,15 @@
 //! sampled from [`KvStore::watch_progress_revision`] and compacts history older
 //! than `retention`, never past [`KvStore::watch_progress_revision`].
 //!
+//! **Bounded lag (F-028).** When `retention <= interval` (the default: both `5m`)
+//! each tick also compacts to the revision sampled at the *previous* tick, like
+//! upstream `storage/etcd3/compact.go`. Any revision is then compacted within
+//! `2 * interval` of its write, whatever the tick jitter; the conformance test
+//! `API chunking should support continue listing ... compacted away` waits at most
+//! `2 * DefaultCompactInterval` for its `410`. Retention only ever holds more
+//! history back (when `retention > interval` the bound is `retention + interval`
+//! plus one tick of sampling jitter).
+//!
 //! **Durable floor.** Planning is driven by
 //! [`KvStore::durable_compacted_revision`], never by the live
 //! [`KvStore::compacted_revision`]. After a Raft store restores a newer
@@ -44,7 +53,9 @@ use crate::{KvStore, Revision, StoreError};
 pub const DEFAULT_COMPACTION_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Default MVCC history retention window (`5m`, matching upstream
-/// `kube-apiserver` / `etcd` auto-compaction retention).
+/// `kube-apiserver` / `etcd` auto-compaction retention). Equal to
+/// [`DEFAULT_COMPACTION_INTERVAL`], so the default policy runs in bounded-lag mode
+/// ([`CompactionTracker::for_config`]): every revision is compacted within `10m`.
 pub const DEFAULT_COMPACTION_RETENTION: Duration = Duration::from_secs(300);
 
 /// Maximum `(Instant, Revision)` checkpoints held in [`CompactionTracker`].
@@ -264,9 +275,25 @@ pub struct CompactionTracker {
     max_samples: usize,
     samples: VecDeque<RevisionSample>,
     last_compacted: Revision,
+    /// `Some` in bounded-lag mode ([`Self::for_config`]): the watch-progress
+    /// revision sampled at the previous tick (upstream's `compactRev`).
+    prev_tick: Option<Revision>,
 }
 
 impl CompactionTracker {
+    /// Creates the tracker [`run_compaction_loop`] uses for `config`: in addition to
+    /// `retention`, an enabled policy with `retention <= interval` compacts to the
+    /// previous tick's revision on every tick, so no revision outlives
+    /// `2 * interval` (see the module docs). Otherwise it is [`Self::new`].
+    #[must_use]
+    pub fn for_config(config: CompactionConfig) -> Self {
+        let mut t = Self::new(config.retention);
+        if config.is_enabled() && config.retention <= config.interval {
+            t.prev_tick = Some(Revision::INITIAL);
+        }
+        t
+    }
+
     /// Creates a new tracker for the given `retention` window.
     #[must_use]
     pub fn new(retention: Duration) -> Self {
@@ -284,6 +311,7 @@ impl CompactionTracker {
             max_samples: cap,
             samples: VecDeque::new(),
             last_compacted: Revision::INITIAL,
+            prev_tick: None,
         }
     }
 
@@ -306,6 +334,9 @@ impl CompactionTracker {
     /// checkpoint restore (`durable_floor < watch_progress <= live floor`).
     pub fn seed(&mut self, now: Instant, watch_progress: Revision, durable_floor: Revision) {
         self.last_compacted = self.last_compacted.max(durable_floor);
+        if let Some(prev) = &mut self.prev_tick {
+            *prev = watch_progress;
+        }
         if watch_progress > self.last_compacted {
             self.samples.push_back(RevisionSample {
                 at: now,
@@ -323,7 +354,26 @@ impl CompactionTracker {
     ///   monotonic, never issues no-op compactions on an idle store).
     /// * Aged checkpoints stay at the front until [`Self::record_compacted`]
     ///   confirms them, so a failed (or gated) compaction retries automatically.
+    /// * Bounded-lag mode ([`Self::for_config`]): the target is at least the
+    ///   previous tick's revision (clamped to `watch_progress`); a failed or gated
+    ///   tick is covered by the next one, whose previous-tick revision is higher.
     pub fn plan(
+        &mut self,
+        now: Instant,
+        watch_progress: Revision,
+        durable_floor: Revision,
+    ) -> Option<Revision> {
+        let by_tick = self.prev_tick.as_mut().map(|prev| {
+            let rev = *prev;
+            *prev = watch_progress;
+            rev.min(watch_progress)
+        });
+        let by_retention = self.plan_retention(now, watch_progress, durable_floor);
+        let floor = self.last_compacted;
+        by_retention.max(by_tick.filter(|&rev| rev > floor))
+    }
+
+    fn plan_retention(
         &mut self,
         now: Instant,
         watch_progress: Revision,
@@ -424,7 +474,7 @@ struct CompactionLoopState {
 impl CompactionLoopState {
     fn new(config: CompactionConfig, hooks: CompactionHooks) -> Self {
         Self {
-            tracker: CompactionTracker::new(config.retention),
+            tracker: CompactionTracker::for_config(config),
             stats: CompactionStats::default(),
             hooks,
         }
@@ -733,6 +783,121 @@ mod tests {
                 "sample ring exceeded cap at i={i}: {}",
                 tracker.sample_count()
             );
+        }
+    }
+
+    /// Simulated ticks `k * interval + jitter_k` at `config`; a revision is written
+    /// just after every tick. Returns the worst write-to-compaction lag observed.
+    fn worst_lag(
+        mut tracker: CompactionTracker,
+        interval: Duration,
+        jitter: &[Duration],
+    ) -> Duration {
+        let t0 = Instant::now();
+        let tick = |k: u64| {
+            let j = jitter
+                .get(usize::try_from(k).unwrap() % jitter.len())
+                .copied()
+                .unwrap_or_default();
+            t0 + interval * u32::try_from(k).unwrap() + j
+        };
+        tracker.seed(t0, rev(0), rev(0));
+        let mut floor = rev(0);
+        let mut pending: Vec<(Instant, Revision)> = Vec::new();
+        let mut worst = Duration::ZERO;
+        for k in 1..=40u64 {
+            let now = tick(k);
+            // One write just after each earlier tick: write `j` is `rev(j)`.
+            let head = rev(k - 1);
+            if let Some(target) = tracker.plan(now, head, floor) {
+                assert!(target <= head, "never past watch progress");
+                tracker.record_compacted(target);
+                floor = target;
+            }
+            for (at, _) in pending.iter().filter(|(_, r)| *r <= floor) {
+                worst = worst.max(now - *at);
+            }
+            pending.retain(|(_, r)| *r > floor);
+            pending.push((now + Duration::from_millis(1), rev(k)));
+        }
+        worst
+    }
+
+    /// F-028: at the default policy (interval == retention) a revision is compacted
+    /// within `2 * interval` (+ the jitter of the compacting tick), even when a later
+    /// tick wakes earlier relative to its schedule than the sampling tick did.
+    #[test]
+    fn default_policy_compacts_every_revision_within_two_intervals_despite_jitter() {
+        let jitter = [
+            Duration::from_millis(900),
+            Duration::ZERO,
+            Duration::from_millis(400),
+        ];
+        let i = DEFAULT_COMPACTION_INTERVAL;
+        let lag = worst_lag(
+            CompactionTracker::for_config(CompactionConfig::default()),
+            i,
+            &jitter,
+        );
+        assert!(lag <= 2 * i + Duration::from_secs(1), "lag {lag:?}");
+        // Scaled down (the same rule at a 2 s interval).
+        let small = Duration::from_secs(2);
+        let jitter_ms = [Duration::from_millis(30), Duration::ZERO];
+        let cfg = CompactionConfig::new(small, small);
+        let lag = worst_lag(CompactionTracker::for_config(cfg), small, &jitter_ms);
+        assert!(lag <= 2 * small + Duration::from_millis(50), "lag {lag:?}");
+        // The retention-only planner misses a tick under the same jitter (the bug).
+        let old = worst_lag(CompactionTracker::new(i), i, &jitter);
+        assert!(
+            old > 2 * i + Duration::from_secs(1),
+            "retention-only lag {old:?}"
+        );
+    }
+
+    /// F-028 negative: bounded-lag mode never compacts past the watch-progress
+    /// floor, even when the previous tick saw a higher revision.
+    #[test]
+    fn bounded_lag_never_compacts_past_watch_progress() {
+        let t0 = Instant::now();
+        let i = Duration::from_secs(300);
+        let mut tracker = CompactionTracker::for_config(CompactionConfig::new(i, i));
+        tracker.seed(t0, rev(50), rev(0));
+        // Watch progress fell behind (a slow watch fan-out): clamp to it.
+        assert_eq!(tracker.plan(t0 + i, rev(20), rev(0)), Some(rev(20)));
+        tracker.record_compacted(rev(20));
+        // Stuck at the floor: nothing to do.
+        assert_eq!(tracker.plan(t0 + 2 * i, rev(20), rev(20)), None);
+        // Progress resumes: the previous tick saw rev(20) only.
+        assert_eq!(tracker.plan(t0 + 3 * i, rev(90), rev(20)), None);
+        assert_eq!(tracker.plan(t0 + 4 * i, rev(90), rev(20)), Some(rev(90)));
+    }
+
+    /// F-028: a retention longer than the interval, and a disabled policy, keep the
+    /// retention-only planner exactly (retention is only an extra floor).
+    #[test]
+    fn longer_retention_and_disabled_policy_keep_retention_only_planning() {
+        let t0 = Instant::now();
+        for cfg in [
+            CompactionConfig::new(Duration::from_secs(60), Duration::from_secs(300)),
+            CompactionConfig::disabled(),
+        ] {
+            let mut a = CompactionTracker::for_config(cfg);
+            let mut b = CompactionTracker::new(cfg.retention);
+            a.seed(t0, rev(0), rev(0));
+            b.seed(t0, rev(0), rev(0));
+            let (mut fa, mut fb) = (rev(0), rev(0));
+            for m in 1..=20u64 {
+                let now = t0 + Duration::from_secs(m * 60);
+                let (pa, pb) = (a.plan(now, rev(m * 10), fa), b.plan(now, rev(m * 10), fb));
+                assert_eq!(pa, pb, "{cfg:?} m={m}");
+                if let Some(t) = pa {
+                    a.record_compacted(t);
+                    b.record_compacted(t);
+                    (fa, fb) = (t, t);
+                }
+            }
+            // Retention holds: nothing newer than 300 s (disabled: its default) is gone.
+            assert!(fa <= rev(160), "{cfg:?} floor {fa:?}");
         }
     }
 
