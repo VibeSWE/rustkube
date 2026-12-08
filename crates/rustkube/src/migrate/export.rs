@@ -792,3 +792,6 @@ pub fn encode_and_verify(
     })
 }
 
+#[cfg(test)]
+#[path = "export_tests.rs"]
+mod tests;

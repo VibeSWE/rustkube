@@ -1,0 +1,575 @@
+// BCE: unit test module only (`#[cfg(test)]`); never compiled into shipped binaries.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
+
+use bytes::Bytes;
+use rk_api_certificates::{ClusterTrustBundle, ClusterTrustBundleSpec, certificates_v1beta1};
+use rk_api_core::{
+    CSIPersistentVolumeSource, ConfigMap, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
+    ObjectReference, PersistentVolume, PersistentVolumeSource, PersistentVolumeSpec, Secret,
+    VolumeNodeAffinity,
+};
+use rk_api_meta::{ObjectMeta, OwnerReference, TypeMeta};
+use rk_apiserver::ApiKind;
+use rk_apiserver::kind::types::{
+    CustomResourceDefinition, HorizontalPodAutoscaler, HorizontalPodAutoscalerV2,
+};
+use rk_raft_store_snapshot::{
+    InventoryBuilder, SnapshotHeader, SnapshotWriter, SourceIdentity, SourceKind,
+};
+use rk_store_api::{INITIAL_REVISION, KvEntry, Revision};
+
+use super::*;
+use crate::migrate::export_bolt::SHA_TRAILER_LEN;
+use crate::migrate::export_convert::{
+    LOCAL_CSI_FINALIZER, LOCAL_CSI_ORIGIN_ATTR, LOCAL_CSI_PATH_ATTR, LOCAL_PATH_PROVISIONER,
+    PROVISIONED_BY_ANNOTATION, storage_opts,
+};
+
+fn pb<K: ApiKind>(mut obj: K) -> Vec<u8> {
+    obj.stamp_type_meta();
+    let mut out = Vec::new();
+    obj.encode_for_storage(&mut out).unwrap();
+    out
+}
+
+fn make_rksnap(mut entries: Vec<KvEntry>, head: u64, compacted: u64) -> Vec<u8> {
+    entries.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut inv = InventoryBuilder::default();
+    let mut val_bytes = 0u64;
+    for e in &entries {
+        inv.observe(&e.key, &e.value);
+        val_bytes += e.value.len() as u64;
+    }
+    let header = SnapshotHeader {
+        format_version: rk_raft_store_snapshot::FORMAT_VERSION,
+        created_unix_secs: 1_700_000_000,
+        head_rev: Revision(head),
+        compacted_rev: Revision(compacted),
+        source_term: 1,
+        source_applied_index: 5,
+        key_count: entries.len() as u64,
+        value_bytes: val_bytes,
+        source: SourceKind::DataDir,
+        identity: SourceIdentity::default(),
+        tool: "test".to_owned(),
+        inventory: inv.finish(),
+    };
+    let mut buf = Vec::new();
+    let mut w = SnapshotWriter::begin(&mut buf, &header).unwrap();
+    for e in &entries {
+        w.push(e, None).unwrap();
+    }
+    w.finish().unwrap();
+    buf
+}
+
+fn kv(key: &str, value: Vec<u8>, rev: u64) -> KvEntry {
+    KvEntry {
+        key: Bytes::from(key.to_owned()),
+        value: Bytes::from(value),
+        create_rev: Revision(rev),
+        mod_rev: Revision(rev),
+        version: 1,
+    }
+}
+
+fn sample_crd_and_cr(r0: u64) -> (KvEntry, KvEntry) {
+    let crd_json = serde_json::json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": { "name": "widgets.example.com", "uid": "uid-crd-1" },
+        "spec": {
+            "group": "example.com",
+            "names": { "plural": "widgets", "singular": "widget", "kind": "Widget", "listKind": "WidgetList" },
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "schema": { "openAPIV3Schema": { "type": "object", "properties": {
+                    "spec": { "type": "object", "properties": { "color": { "type": "string" } } }
+                }}}
+            }]
+        },
+        "status": {
+            "storedVersions": ["v1"]
+        }
+    });
+    let mut warnings = Vec::new();
+    let crd: CustomResourceDefinition = rk_wire::decode_json(
+        &serde_json::to_vec(&crd_json).unwrap(),
+        &storage_opts(),
+        &mut warnings,
+    )
+    .unwrap();
+    let cr_json = serde_json::json!({
+        "apiVersion": "example.com/v1",
+        "kind": "Widget",
+        "metadata": {
+            "name": "w1", "namespace": "default", "uid": "uid-cr-1",
+            "ownerReferences": [{ "apiVersion": "v1", "kind": "ConfigMap", "name": "cm1", "uid": "uid-cm-1" }]
+        },
+        "spec": { "color": "teal" }
+    });
+    (
+        kv(
+            "/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com",
+            pb(crd),
+            r0,
+        ),
+        kv(
+            "/registry/crds/example.com/widgets/default/w1",
+            serde_json::to_vec(&cr_json).unwrap(),
+            r0 + 1,
+        ),
+    )
+}
+
+fn sample_rksnap() -> Vec<u8> {
+    let r0 = INITIAL_REVISION + 10;
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "cm1".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-cm-1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([("k".to_owned(), "v".to_owned())])),
+        ..ConfigMap::default()
+    };
+    let sec = Secret {
+        metadata: ObjectMeta {
+            name: "s1".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-sec-1".to_owned(),
+            owner_references: vec![OwnerReference {
+                api_version: "v1".to_owned(),
+                kind: "ConfigMap".to_owned(),
+                name: "cm1".to_owned(),
+                uid: "uid-cm-1".to_owned(),
+                ..OwnerReference::default()
+            }],
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([(
+            "pw".to_owned(),
+            Some(b"hunter2".to_vec()),
+        )])),
+        type_: "Opaque".to_owned(),
+        ..Secret::default()
+    };
+    let ctb = ClusterTrustBundle {
+        type_meta: TypeMeta::new("certificates.k8s.io/v1", "ClusterTrustBundle"),
+        metadata: ObjectMeta {
+            name: "example.com:root".to_owned(),
+            uid: "uid-ctb-1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ClusterTrustBundleSpec {
+            signer_name: "example.com/root".to_owned(),
+            trust_bundle: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+                .to_owned(),
+        },
+    };
+    let hpa_v1 = HorizontalPodAutoscaler {
+        type_meta: TypeMeta::new("autoscaling/v1", "HorizontalPodAutoscaler"),
+        metadata: ObjectMeta {
+            name: "web".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-hpa-1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: rk_api_autoscaling::HorizontalPodAutoscalerSpec {
+            scale_target_ref: rk_api_autoscaling::CrossVersionObjectReference {
+                kind: "Deployment".to_owned(),
+                name: "web".to_owned(),
+                api_version: "apps/v1".to_owned(),
+            },
+            min_replicas: Some(2),
+            max_replicas: 6,
+            target_cpu_utilization_percentage: Some(75),
+        },
+        ..HorizontalPodAutoscaler::default()
+    };
+    let mut hpa_v1_raw = Vec::new();
+    rk_wire::encode_protobuf(&hpa_v1, &mut hpa_v1_raw).unwrap();
+
+    let node_aff = Some(Box::new(VolumeNodeAffinity {
+        required: Some(Box::new(NodeSelector {
+            node_selector_terms: Some(vec![NodeSelectorTerm {
+                match_expressions: vec![NodeSelectorRequirement {
+                    key: "kubernetes.io/hostname".to_owned(),
+                    operator: "In".to_owned(),
+                    values: vec!["node-a".to_owned()],
+                }],
+                match_fields: Vec::new(),
+            }]),
+        })),
+    }));
+    let pv_provisioned = PersistentVolume {
+        metadata: ObjectMeta {
+            name: "pvc-new-1".to_owned(),
+            uid: "uid-pv-new".to_owned(),
+            finalizers: vec![LOCAL_CSI_FINALIZER.to_owned()],
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeSpec {
+            persistent_volume_source: PersistentVolumeSource {
+                csi: Some(Box::new(CSIPersistentVolumeSource {
+                    driver: LOCAL_CSI_DRIVER.to_owned(),
+                    volume_handle: "pvc-new-1".to_owned(),
+                    volume_attributes: Some(BTreeMap::from([(
+                        LOCAL_CSI_PATH_ATTR.to_owned(),
+                        "/var/lib/rustkube/volumes/pvc-new-1".to_owned(),
+                    )])),
+                    ..CSIPersistentVolumeSource::default()
+                })),
+                ..PersistentVolumeSource::default()
+            },
+            claim_ref: Some(Box::new(ObjectReference {
+                kind: "PersistentVolumeClaim".to_owned(),
+                namespace: "default".to_owned(),
+                name: "data-0".to_owned(),
+                uid: "uid-pvc-0".to_owned(),
+                ..ObjectReference::default()
+            })),
+            persistent_volume_reclaim_policy: "Delete".to_owned(),
+            node_affinity: node_aff.clone(),
+            ..PersistentVolumeSpec::default()
+        },
+        ..PersistentVolume::default()
+    };
+    let pv_adopted = PersistentVolume {
+        metadata: ObjectMeta {
+            name: "pvc-old-1".to_owned(),
+            uid: "uid-pv-old".to_owned(),
+            finalizers: vec![LOCAL_CSI_FINALIZER.to_owned()],
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeSpec {
+            persistent_volume_source: PersistentVolumeSource {
+                csi: Some(Box::new(CSIPersistentVolumeSource {
+                    driver: LOCAL_CSI_DRIVER.to_owned(),
+                    volume_handle: "pvc-old-1".to_owned(),
+                    volume_attributes: Some(BTreeMap::from([
+                        (
+                            LOCAL_CSI_PATH_ATTR.to_owned(),
+                            "/opt/local-path-provisioner/pvc-old-1_default_old".to_owned(),
+                        ),
+                        (LOCAL_CSI_ORIGIN_ATTR.to_owned(), "local-path".to_owned()),
+                    ])),
+                    ..CSIPersistentVolumeSource::default()
+                })),
+                ..PersistentVolumeSource::default()
+            },
+            node_affinity: node_aff,
+            ..PersistentVolumeSpec::default()
+        },
+        ..PersistentVolume::default()
+    };
+    let pv_seaweed = PersistentVolume {
+        metadata: ObjectMeta {
+            name: "pv-seaweed-1".to_owned(),
+            uid: "uid-pv-sw".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeSpec {
+            persistent_volume_source: PersistentVolumeSource {
+                csi: Some(Box::new(CSIPersistentVolumeSource {
+                    driver: "seaweedfs-csi-driver".to_owned(),
+                    volume_handle: "vol-sw-1".to_owned(),
+                    volume_attributes: Some(BTreeMap::from([(
+                        "path".to_owned(),
+                        "/buckets/app".to_owned(),
+                    )])),
+                    ..CSIPersistentVolumeSource::default()
+                })),
+                ..PersistentVolumeSource::default()
+            },
+            ..PersistentVolumeSpec::default()
+        },
+        ..PersistentVolume::default()
+    };
+    let (crd_kv, cr_kv) = sample_crd_and_cr(r0 + 2);
+    let entries = vec![
+        kv("/registry/configmaps/default/cm1", pb(cm), r0),
+        kv("/registry/secrets/default/s1", pb(sec), r0 + 1),
+        crd_kv,
+        cr_kv,
+        kv(
+            "/registry/clustertrustbundles/example.com:root",
+            pb(ctb),
+            r0 + 4,
+        ),
+        kv(
+            "/registry/horizontalpodautoscalers/default/web",
+            hpa_v1_raw,
+            r0 + 5,
+        ),
+        kv(
+            "/registry/persistentvolumes/pvc-new-1",
+            pb(pv_provisioned),
+            r0 + 6,
+        ),
+        kv(
+            "/registry/persistentvolumes/pvc-old-1",
+            pb(pv_adopted),
+            r0 + 7,
+        ),
+        kv(
+            "/registry/persistentvolumes/pv-seaweed-1",
+            pb(pv_seaweed),
+            r0 + 8,
+        ),
+        kv(
+            "/registry/rustkube.internal/single-node-bootstrap",
+            b"v3-complete".to_vec(),
+            r0 + 9,
+        ),
+        kv(
+            "/registry/ranges/serviceips/10.96.0.10",
+            b"default/uid-svc".to_vec(),
+            r0 + 9,
+        ),
+        kv(
+            "/registry/leases/kube-system/kube-controller-manager",
+            b"lease".to_vec(),
+            r0 + 9,
+        ),
+        kv("/registry/events/default/ev1", b"ev".to_vec(), r0 + 9),
+    ];
+    make_rksnap(entries, r0 + 20, r0)
+}
+
+#[test]
+fn exports_all_kinds_converts_ctb_hpa_local_pvs_remaps_crs_and_preserves_uids() {
+    let rksnap = sample_rksnap();
+    let src = read_rksnap_bytes(&rksnap).unwrap();
+    let mut policy = SecretPolicy::PlaintextOnly;
+    let plan = plan_export(&src, &[], &mut policy);
+    assert!(plan.report.rejects.is_empty(), "{:?}", plan.report.rejects);
+    assert_eq!(plan.report.skipped.len(), 4);
+    assert_eq!(plan.report.exported_keys, 9);
+    assert_eq!(plan.report.converted_ctbs, vec!["example.com:root"]);
+    assert_eq!(plan.report.converted_hpas, vec!["default/web"]);
+    assert_eq!(plan.report.converted_local_pvs.len(), 2);
+
+    let exported = encode_and_verify(plan, false).unwrap();
+    let back = bolt::read_etcd(&exported.bytes).unwrap();
+    assert_eq!(back.kvs.len(), 9);
+    assert_eq!(back.head_rev, INITIAL_REVISION + 30);
+
+    let cr = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/example.com/widgets/default/w1")
+        .unwrap();
+    let cr_val: Value = serde_json::from_slice(&cr.value).unwrap();
+    assert_eq!(cr_val["metadata"]["uid"], "uid-cr-1");
+    assert_eq!(cr_val["metadata"]["ownerReferences"][0]["uid"], "uid-cm-1");
+
+    let ctb_kv = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/clustertrustbundles/example.com:root")
+        .unwrap();
+    assert_eq!(
+        rk_wire::parse_unknown(&ctb_kv.value).unwrap().api_version,
+        "certificates.k8s.io/v1beta1"
+    );
+    let ctb_dec: certificates_v1beta1::ClusterTrustBundle =
+        rk_wire::decode_protobuf(&ctb_kv.value, &storage_opts()).unwrap();
+    assert_eq!(ctb_dec.metadata.uid, "uid-ctb-1");
+
+    let hpa_kv = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/horizontalpodautoscalers/default/web")
+        .unwrap();
+    assert_eq!(
+        rk_wire::parse_unknown(&hpa_kv.value).unwrap().api_version,
+        "autoscaling/v2"
+    );
+    let hpa_dec =
+        HorizontalPodAutoscalerV2::decode_from_storage(&hpa_kv.value, &storage_opts()).unwrap();
+    assert_eq!(hpa_dec.metadata.uid, "uid-hpa-1");
+
+    let pv_new_kv = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/persistentvolumes/pvc-new-1")
+        .unwrap();
+    let pv_new = PersistentVolume::decode_from_storage(&pv_new_kv.value, &storage_opts()).unwrap();
+    assert_eq!(pv_new.metadata.uid, "uid-pv-new");
+    assert!(pv_new.metadata.finalizers.is_empty());
+    assert!(pv_new.spec.persistent_volume_source.csi.is_none());
+    assert_eq!(
+        pv_new
+            .spec
+            .persistent_volume_source
+            .local
+            .as_ref()
+            .unwrap()
+            .path,
+        "/var/lib/rustkube/volumes/pvc-new-1"
+    );
+    assert_eq!(pv_new.spec.persistent_volume_reclaim_policy, "Retain");
+    assert_eq!(pv_new.spec.claim_ref.as_ref().unwrap().uid, "uid-pvc-0");
+
+    let pv_old_kv = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/persistentvolumes/pvc-old-1")
+        .unwrap();
+    let pv_old = PersistentVolume::decode_from_storage(&pv_old_kv.value, &storage_opts()).unwrap();
+    assert_eq!(pv_old.metadata.uid, "uid-pv-old");
+    assert_eq!(
+        pv_old
+            .spec
+            .persistent_volume_source
+            .host_path
+            .as_ref()
+            .unwrap()
+            .path,
+        "/opt/local-path-provisioner/pvc-old-1_default_old"
+    );
+    assert_eq!(
+        pv_old
+            .metadata
+            .annotations
+            .as_ref()
+            .unwrap()
+            .get(PROVISIONED_BY_ANNOTATION)
+            .map(String::as_str),
+        Some(LOCAL_PATH_PROVISIONER)
+    );
+
+    let pv_sw_kv = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/persistentvolumes/pv-seaweed-1")
+        .unwrap();
+    let pv_sw = PersistentVolume::decode_from_storage(&pv_sw_kv.value, &storage_opts()).unwrap();
+    assert_eq!(
+        pv_sw
+            .spec
+            .persistent_volume_source
+            .csi
+            .as_ref()
+            .unwrap()
+            .driver,
+        "seaweedfs-csi-driver"
+    );
+}
+
+/// Policy 21 negative test: tampered or partial exports are refused at BOTH
+/// export time (damaged/truncated RKSNAP, undecrypted KMS Secret) AND
+/// restore-prep time (checksum mismatch, flipped trailer, truncation,
+/// extension, missing `exported_keys` manifest, wrong key count).
+#[test]
+fn negative_tampered_or_partial_export_refused_at_export_and_restore_prep() {
+    let rksnap = sample_rksnap();
+
+    // Export-time refusals: tampered byte, truncated RKSNAP, undecrypted KMS Secret.
+    let mut tampered_in = rksnap.clone();
+    let mid = tampered_in.len() / 2;
+    tampered_in[mid] ^= 0xff;
+    assert_eq!(
+        read_rksnap_bytes(&tampered_in).unwrap_err().kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(
+        read_rksnap_bytes(&rksnap[..rksnap.len() - 10])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
+    let enc_snap = make_rksnap(
+        vec![kv(
+            "/registry/secrets/default/locked",
+            b"k8s:enc:kms:v2:local-kms:ciphertext".to_vec(),
+            INITIAL_REVISION + 1,
+        )],
+        INITIAL_REVISION + 1,
+        0,
+    );
+    let enc_src = read_rksnap_bytes(&enc_snap).unwrap();
+    let mut policy = SecretPolicy::PlaintextOnly;
+    let enc_plan = plan_export(&enc_src, &[], &mut policy);
+    assert_eq!(enc_plan.report.rejects.len(), 1);
+    assert!(enc_plan.report.rejects[0].mandatory);
+    assert_eq!(
+        encode_and_verify(enc_plan, true).unwrap_err().kind(),
+        ErrorKind::Rejected
+    );
+
+    // Restore-prep refusals: checksum, trailer, truncation, extension, manifest.
+    let src = read_rksnap_bytes(&rksnap).unwrap();
+    let plan = plan_export(&src, &[], &mut policy);
+    let exported = encode_and_verify(plan, false).unwrap();
+    let manifest_json = exported.manifest.to_json();
+    assert_eq!(
+        verify_export_bytes(&exported.bytes, manifest_json.as_bytes())
+            .unwrap()
+            .key_count,
+        9
+    );
+
+    let mut bad_body = exported.bytes.clone();
+    bad_body[4096 * 3 + 32] ^= 0x01;
+    assert_eq!(
+        verify_export_bytes(&bad_body, manifest_json.as_bytes())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
+
+    let mut bad_trailer = exported.bytes.clone();
+    let last = bad_trailer.len() - 1;
+    bad_trailer[last] ^= 0x80;
+    assert_eq!(
+        verify_export_bytes(&bad_trailer, manifest_json.as_bytes())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
+
+    assert_eq!(
+        verify_export_bytes(
+            &exported.bytes[..exported.bytes.len() - 1],
+            manifest_json.as_bytes()
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(
+        verify_export_bytes(
+            &exported.bytes[..exported.bytes.len() - SHA_TRAILER_LEN],
+            manifest_json.as_bytes()
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Corrupt
+    );
+
+    let mut ext = exported.bytes.clone();
+    ext.push(0);
+    assert_eq!(
+        verify_export_bytes(&ext, manifest_json.as_bytes())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
+
+    let mut mdoc: Value = serde_json::from_str(&manifest_json).unwrap();
+    mdoc.as_object_mut().unwrap().remove("exported_keys");
+    let missing_kc = serde_json::to_vec(&mdoc).unwrap();
+    let err = verify_export_bytes(&exported.bytes, &missing_kc).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert!(err.to_string().contains("exported_keys"), "{err}");
+
+    let mut wrong_kc = exported.manifest.clone();
+    wrong_kc.exported_keys = 8;
+    let err = verify_export_bytes(&exported.bytes, wrong_kc.to_json().as_bytes()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert!(err.to_string().contains("live key count"), "{err}");
+}
