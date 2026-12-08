@@ -28,6 +28,7 @@ rk-api-storagemigration.workspace = true
 rk-authn.workspace = true
 rk-client-api.workspace = true
 rk-controller-runtime.workspace = true
+rk-event-record.workspace = true
 rk-informer.workspace = true
 # HPA: the scale target's string label selector (`labels.Parse`).
 rk-meta-soa.workspace = true

@@ -13,6 +13,8 @@
 #     crates/rk-api-<group> generated Phase-1 API groups (core, apps, authentication, authorization,
 #                           autoscaling, coordination, discovery, events, networking, policy, rbac)
 #                           + upstream defaulting & validation ports
+#     crates/rk-event-record client-go/tools/record EventCorrelator (Event dedup + aggregation),
+#                           shared by rk-controller-manager and rk-kubelet
 #   Tier 1 (in-memory state, no I/O):
 #     crates/rk-mvcc-cacher unified MVCC store + watch cache (ADR-013): CoW B+tree, DeltaRing, watch hub
 #     crates/rk-authz-eval  hot zero-dep RBAC evaluator kernel: interned RbacSnapshot, VerbMask index,
@@ -138,6 +140,7 @@ members = [
     "crates/rk-client-remote",
     "crates/rk-scheduler-core",
     "crates/rk-volume-binding",
+    "crates/rk-event-record",
     "crates/rk-scheduler",
     "crates/rk-apiserver",
     "crates/rk-crypto-kms",
@@ -233,6 +236,7 @@ default-members = [
     "crates/rk-client-remote",
     "crates/rk-scheduler-core",
     "crates/rk-volume-binding",
+    "crates/rk-event-record",
     "crates/rk-scheduler",
     "crates/rk-apiserver",
     "crates/rk-crypto-kms",
@@ -326,6 +330,7 @@ rk-workqueue = { path = "crates/rk-workqueue" }
 rk-controller-runtime = { path = "crates/rk-controller-runtime" }
 rk-scheduler-core = { path = "crates/rk-scheduler-core" }
 rk-volume-binding = { path = "crates/rk-volume-binding" }
+rk-event-record = { path = "crates/rk-event-record" }
 rk-scheduler = { path = "crates/rk-scheduler" }
 rk-crypto-kms = { path = "crates/rk-crypto-kms" }
 rk-proxy-model = { path = "crates/rk-proxy-model" }

@@ -38,8 +38,8 @@ use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
     DeleteCollectionOptions, DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody,
     GetOptions, ListOptions, ListResult, MappedWatchStream, NamespaceScope, ObjectRef, PatchBody,
-    PatchOptions, RawObject, RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions,
-    WatchOptions, WatchStream, watch_typed_mapped,
+    PatchOptions, PatchType, RawObject, RequestContext, ResourceObject, RkClient, Subresource,
+    UpdateOptions, WatchOptions, WatchStream, watch_typed_mapped,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -84,6 +84,8 @@ pub enum FakeVerb {
     Watch,
     /// `POST …/<subresource>` (e.g. `serviceaccounts/token`).
     CreateSubresource,
+    /// `PATCH` (events only: see [`FakeApiServer`]'s `patch`).
+    Patch,
 }
 
 /// One recorded API call.
@@ -425,6 +427,26 @@ fn load<T: FakeKind>(st: &ApiState, key: &Key) -> Result<(T, u64), ClientError> 
         .get(key)
         .ok_or_else(|| not_found(T::RESOURCE, &key.2))?;
     Ok((decode_message(&s.body)?, s.rv))
+}
+
+fn op_patch_event(
+    st: &mut ApiState,
+    target: &ObjectRef,
+    patch: &PatchBody,
+) -> Result<RawObject, ClientError> {
+    let p: v1::Event = decode_message(&EncodedBody::json(patch.bytes.clone()))?;
+    let key = key_of::<v1::Event>(target);
+    let (mut cur, _rv) = load::<v1::Event>(st, &key)?;
+    if p.count != 0 {
+        cur.count = p.count;
+    }
+    if !p.last_timestamp.is_zero() {
+        cur.last_timestamp = p.last_timestamp;
+    }
+    if !p.message.is_empty() {
+        cur.message = p.message;
+    }
+    store_obj(st, key, cur, LogKind::Modified)
 }
 
 fn op_update<T: FakeKind>(
@@ -963,14 +985,35 @@ impl RkClient for FakeApiServer {
         ready(out)
     }
 
+    /// Only `events` accept a merge / strategic-merge patch, and only of the scalar
+    /// fields the kubelet's event correlator updates (`count`, `lastTimestamp`,
+    /// `message`); every other resource or patch type is refused.
     fn patch(
         &self,
         _ctx: &RequestContext,
         target: &ObjectRef,
-        _patch: PatchBody,
+        patch: PatchBody,
         _opts: &PatchOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        ready(Err(unsupported(&target.gvr.resource, "patch")))
+        let res = target.gvr.resource.as_str();
+        let out = self
+            .begin(
+                FakeVerb::Patch,
+                res,
+                &ns_of(&target.namespace),
+                &target.name,
+            )
+            .and_then(|mut st| {
+                let merge = matches!(
+                    patch.patch_type,
+                    PatchType::MergePatch | PatchType::StrategicMergePatch
+                );
+                if res != "events" || !merge {
+                    return Err(unsupported(res, "patch"));
+                }
+                op_patch_event(&mut st, target, &patch)
+            });
+        ready(out)
     }
 
     fn delete(
