@@ -28,6 +28,7 @@ sys.path.insert(0, str(HERE))
 
 import format_inspect as fi  # noqa: E402
 import test_upgrade_rollback as tur  # noqa: E402
+import test_mixed_quorum as tmq  # noqa: E402
 
 FIXTURE = HERE.parent.parent / "crates" / "rk-raft-store" / "tests" / "format_golden" / "v2"
 
@@ -915,6 +916,79 @@ class GateHardeningTest(unittest.TestCase):
                 with self.assertRaisesRegex(tur.GateError, "symlink"):
                     f.mutate(direct_copy)
             self.assertEqual(tur.tree_digest(src_store), before_src)
+
+
+class MixedQuorumTest(unittest.TestCase):
+    """`test_mixed_quorum.py` verdict logic and its credit in the single-node gate."""
+
+    BINS = {"n": {"sha256": "a" * 64}, "n1": {"sha256": "b" * 64}}
+
+    def passing(self) -> dict[str, Any]:
+        return {"gate": tur.GATE, "scope": tmq.SCOPE, "result": "PASS",
+                "binaries": self.BINS, "phases_completed": list(tmq.REQUIRED_PHASES),
+                "v3_segment_observed": True}
+
+    def test_eligibility_requires_every_condition(self) -> None:
+        self.assertEqual(tmq.eligibility(self.passing(), volatile_wal=False), (True, []))
+        cases = {
+            "same binary": {"binaries": {"n": self.BINS["n"], "n1": self.BINS["n"]}},
+            "phases not completed": {"phases_completed": ["p0", "p1"]},
+            "no format-v3": {"v3_segment_observed": False},
+            "not PASS": {"result": "FAIL"},
+        }
+        for needle, change in cases.items():
+            counts, reasons = tmq.eligibility({**self.passing(), **change}, volatile_wal=False)
+            self.assertFalse(counts, needle)
+            self.assertTrue(any(needle in r for r in reasons), (needle, reasons))
+        counts, reasons = tmq.eligibility(self.passing(), volatile_wal=True)
+        self.assertFalse(counts)
+        self.assertTrue(any("allow-volatile-wal" in r for r in reasons))
+
+    def test_last_safe_rollback_point(self) -> None:
+        refused = {"refused": [1, 3], "served_all_acked": False}
+        self.assertIn("before the first > 1 MiB write", tmq.last_safe_rollback_point(True, refused))
+        self.assertIn("none established", tmq.last_safe_rollback_point(False, refused))
+        self.assertIn("any point",
+                      tmq.last_safe_rollback_point(True, {"refused": [], "served_all_acked": True}))
+        self.assertIn("inconclusive", tmq.last_safe_rollback_point(True, {"refused": []}))
+
+    def test_segment_versions_reads_golden_v2_and_a_v3_header(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            store = pathlib.Path(d)
+            shutil.copytree(FIXTURE / "wal", store / "wal")
+            self.assertEqual(set(tmq.segment_versions(store).values()), {fi.WAL_FORMAT_VERSION})
+            seg = sorted((store / "wal").iterdir())[0]
+            fi.rewrite_segment_header(seg, version=fi.WAL_FORMAT_VERSION_LARGE)
+            self.assertIn(fi.WAL_FORMAT_VERSION_LARGE, tmq.segment_versions(store).values())
+            self.assertEqual(tmq.segment_versions(store / "missing"), {})
+
+    def test_mixed_quorum_report_lifts_only_the_single_node_reason(self) -> None:
+        base = tur.parse_args(["--bin-dir-n", "/r"])
+        counts, reasons = tur.gate_eligibility(base, crd_served=True, binaries=self.BINS)
+        self.assertFalse(counts)
+        self.assertTrue(any("single-node-only" in r for r in reasons))
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "mq.json"
+            args = tur.parse_args(["--bin-dir-n", "/r", "--mixed-quorum-report", str(path)])
+            path.write_text(json.dumps({**self.passing(), "counts_for_gate": True}))
+            self.assertEqual(tur.gate_eligibility(args, crd_served=True, binaries=self.BINS),
+                             (True, []))
+            other = {"n": self.BINS["n"], "n1": {"sha256": "c" * 64}}
+            counts, reasons = tur.gate_eligibility(args, crd_served=True, binaries=other)
+            self.assertFalse(counts)
+            self.assertTrue(any("does not match" in r for r in reasons), reasons)
+            for bad in ({"counts_for_gate": False}, {"result": "FAIL"}, {"scope": "x"}):
+                path.write_text(json.dumps({**self.passing(), "counts_for_gate": True, **bad}))
+                counts, reasons = tur.gate_eligibility(args, crd_served=True, binaries=self.BINS)
+                self.assertFalse(counts, bad)
+                self.assertTrue(any("mixed-quorum-report rejected" in r for r in reasons))
+            path.write_text("{not json")
+            self.assertFalse(tur.gate_eligibility(args, crd_served=True, binaries=self.BINS)[0])
+            args = tur.parse_args(["--bin-dir-n", "/r", "--mixed-quorum-report", str(path),
+                                   "--skip-negative"])
+            path.write_text(json.dumps({**self.passing(), "counts_for_gate": True}))
+            counts, reasons = tur.gate_eligibility(args, crd_served=True, binaries=self.BINS)
+            self.assertEqual((counts, len(reasons)), (False, 1))
 
 
 if __name__ == "__main__":
