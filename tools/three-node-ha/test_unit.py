@@ -337,5 +337,75 @@ class KubectlRunner(unittest.TestCase):
         self.assertEqual(g.main(["--self-test"]), 0)
 
 
+class LeaderKills(unittest.TestCase):
+    """`--leader-kills N`: percentile math, the p99 verdict and log forensics."""
+
+    def rounds(self, times: list[float | None]) -> list[dict]:
+        return [{"round": i + 1, "failover_s": t} for i, t in enumerate(times)]
+
+    def test_nearest_rank(self) -> None:
+        xs = [float(i) for i in range(1, 21)]
+        self.assertEqual(g.nearest_rank(xs, 0.5), 10.0)
+        self.assertEqual(g.nearest_rank(xs, 0.99), 20.0)  # n <= 100: p99 is the max
+        self.assertEqual(g.nearest_rank(list(reversed(xs)), 0.95), 19.0)
+        self.assertEqual(g.nearest_rank([3.0], 0.01), 3.0)
+        with self.assertRaises(g.GateError):
+            g.nearest_rank([], 0.5)
+        with self.assertRaises(g.GateError):
+            g.nearest_rank(xs, 0.0)
+
+    def test_summary(self) -> None:
+        s = g.failover_summary([2.5] * 19 + [4.9])
+        self.assertEqual(s, {"n": 20, "p50": 2.5, "p99": 4.9, "max": 4.9})
+
+    def test_all_fast_passes(self) -> None:
+        self.assertEqual(g.leader_kill_problems(self.rounds([2.0 + i / 20 for i in range(20)]), 20), [])
+
+    def test_one_slow_kill_fails_p99(self) -> None:
+        # The F-053 shape: one split election costs a second timeout (7.3 s).
+        p = g.leader_kill_problems(self.rounds([2.5] * 19 + [7.3]), 20)
+        self.assertEqual(len(p), 1)
+        self.assertIn("p99 failover 7.3s >= budget 5.0s", p[0])
+
+    def test_budget_is_exclusive(self) -> None:
+        self.assertTrue(g.leader_kill_problems(self.rounds([1.0] * 19 + [5.0]), 20))
+
+    def test_stuck_round_fails_even_if_rest_fast(self) -> None:
+        p = g.leader_kill_problems(self.rounds([1.0] * 19 + [None]), 20)
+        self.assertTrue(any("rounds [20]" in x for x in p), p)
+
+    def test_too_few_or_missing_rounds_fail(self) -> None:
+        self.assertTrue(g.leader_kill_problems(self.rounds([1.0] * 5), 5))
+        self.assertTrue(any("ran 19 of 20" in x for x in g.leader_kill_problems(self.rounds([1.0] * 19), 20)))
+
+    def test_parse_raft_events(self) -> None:
+        text = "\n".join([
+            "rustkube level=INFO component=raft event=pre_vote_started node_id=3 old_role=follower "
+            "new_role=pre_candidate old_term=2 new_term=2 old_leader=1 new_leader=0 "
+            "reason=election_timeout elapsed_ms=4100 idle_ms=4100 votes=1/2 last_index=9 commit=9",
+            "rustkube level=WARN component=raft event=wal_slow_persist node_id=3 fsync_ms=450",
+            "rustkube level=INFO component=api event=request path=/raft/status",
+            "rustkube level=INFO component=raft event=leader_elected node_id=3 old_role=candidate "
+            "new_role=leader old_term=3 new_term=3 old_leader=0 new_leader=3 reason=quorum_won "
+            "elapsed_ms=100 idle_ms=4200 votes=2/2 last_index=10 commit=9",
+        ])
+        ev = g.parse_raft_events(text)
+        self.assertEqual([e["event"] for e in ev], ["pre_vote_started", "wal_slow_persist", "leader_elected"])
+        self.assertEqual(ev[1]["fsync_ms"], 450)
+        self.assertEqual(ev[0]["idle_ms"], 4100)
+        self.assertEqual(ev[0]["votes"], "1/2")
+        self.assertEqual(ev[2]["new_term"], 3)
+        self.assertEqual(ev[2]["reason"], "quorum_won")
+
+    def test_cli_flag(self) -> None:
+        self.assertEqual(g.parse_args(["--leader-kills", "20"]).leader_kills, 20)
+        self.assertIsNone(g.parse_args([]).leader_kills)
+
+    def test_below_minimum_fails_closed(self) -> None:
+        report: dict = {"checks": {}}
+        with self.assertRaises(g.GateError):
+            g.run_leader_kills(g.parse_args(["--leader-kills", "3"]), report)
+
+
 if __name__ == "__main__":
     unittest.main()

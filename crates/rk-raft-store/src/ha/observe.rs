@@ -35,6 +35,9 @@ pub const READ_FAILURE_REPORT_MS: u64 = 1_000;
 pub enum TransitionReason {
     /// The randomized election timer fired without leader contact: a (pre-)campaign.
     ElectionTimeout,
+    /// An unanswered pre-vote round is retried
+    /// ([`crate::ha::node::RaftNode::pre_vote_retry_ticks`], F-053).
+    PreVoteRetry,
     /// A quorum granted the pre-vote: the real election starts (term + 1).
     PreVoteWon,
     /// The leader handed over leadership (`TimeoutNow`): a forced campaign.
@@ -65,6 +68,7 @@ impl TransitionReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ElectionTimeout => "election_timeout",
+            Self::PreVoteRetry => "pre_vote_retry",
             Self::PreVoteWon => "pre_vote_won",
             Self::TransferTimeoutNow => "transfer_timeout_now",
             Self::SoleVoter => "sole_voter",
