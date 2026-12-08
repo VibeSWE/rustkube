@@ -115,6 +115,13 @@ impl<T> CacheSnapshot<T> {
             .map(Arc::clone)
     }
 
+    /// Borrowed `(namespace, name, object)` entry for a key, if cached.
+    fn get_entry(&self, namespace: &str, name: &str) -> Option<(&str, &str, &Arc<T>)> {
+        let (ns_arc, bucket) = self.by_ns.get_key_value(namespace)?;
+        let (name_arc, obj) = bucket.get_key_value(name)?;
+        Some((ns_arc.as_ref(), name_arc.as_ref(), obj))
+    }
+
     fn list_all(&self) -> Vec<Arc<T>> {
         let mut out = Vec::with_capacity(self.len);
         for bucket in self.by_ns.values() {
@@ -425,8 +432,9 @@ impl<T> Lister<T> {
     /// via `rk-meta-soa`, returning matching `Arc<T>` objects in lexical order.
     ///
     /// Holds a shared read lock over the `rk-meta-soa` metadata table during
-    /// the Bloom/label scan and releases it before sorting and resolving
-    /// objects from the paired snapshot.
+    /// the Bloom/label scan (resolving each match to a borrowed entry of the
+    /// paired snapshot, with no per-match `String` copies) and releases it
+    /// before sorting and materializing the `Arc<T>` handles.
     #[must_use]
     pub fn list_by_selector(&self, selector: &LabelSelector) -> Vec<Arc<T>> {
         self.select_with_soa(None, selector)
@@ -436,8 +444,9 @@ impl<T> Lister<T> {
     /// via `rk-meta-soa`, returning matching `Arc<T>` objects in lexical order.
     ///
     /// Holds a shared read lock over the `rk-meta-soa` metadata table during
-    /// the Bloom/label scan and releases it before sorting and resolving
-    /// objects from the paired snapshot.
+    /// the Bloom/label scan (resolving each match to a borrowed entry of the
+    /// paired snapshot, with no per-match `String` copies) and releases it
+    /// before sorting and materializing the `Arc<T>` handles.
     #[must_use]
     pub fn list_namespace_by_selector(
         &self,
@@ -532,18 +541,21 @@ impl<T> Lister<T> {
     }
 
     fn select_with_soa(&self, namespace: Option<&str>, selector: &LabelSelector) -> Vec<Arc<T>> {
-        let (mut keys, snap) = {
-            let guard = self.meta.read().unwrap_or_else(PoisonError::into_inner);
-            let keys = guard.soa.select_keys(namespace, selector);
-            let snap = Arc::clone(&guard.snapshot);
-            (keys, snap)
-        };
-        keys.sort_unstable();
-        let mut out = Vec::with_capacity(keys.len());
-        for (ns, name) in keys {
-            if let Some(obj) = snap.get_object(&ns, &name) {
-                out.push(obj);
+        let guard = self.meta.read().unwrap_or_else(PoisonError::into_inner);
+        let snap = Arc::clone(&guard.snapshot);
+        // Borrowed from `snap` (not from the SoA table), so the entries
+        // outlive the read lock; keys missing from the snapshot are skipped.
+        let mut hits: Vec<(&str, &str, &Arc<T>)> = Vec::new();
+        guard.soa.for_each_match(namespace, selector, |ns, name| {
+            if let Some(hit) = snap.get_entry(ns, name) {
+                hits.push(hit);
             }
+        });
+        drop(guard);
+        hits.sort_unstable_by_key(|&(ns, name, _)| (ns, name));
+        let mut out = Vec::with_capacity(hits.len());
+        for (_, _, obj) in hits {
+            out.push(Arc::clone(obj));
         }
         out
     }
