@@ -1250,7 +1250,9 @@ fn hpa_v2() -> Value {
 }
 
 #[test]
-fn autoscaling_v2_hpas_import_as_v1_with_metrics_and_behavior_preserved() {
+/// RustKube stores HPAs as `autoscaling/v2`, like upstream: a v2 value imports
+/// unchanged and a v1 value (JSON, or a pre-v2 protobuf envelope) is converted.
+fn autoscaling_hpas_import_as_v2_storage_with_metrics_and_behavior_preserved() {
     use rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler as HpaV2;
     use rk_apiserver::kind::types::HorizontalPodAutoscaler as HpaV1;
     let key = "/registry/horizontalpodautoscalers/demo/web";
@@ -1267,10 +1269,19 @@ fn autoscaling_v2_hpas_import_as_v1_with_metrics_and_behavior_preserved() {
             "minReplicas": 2, "maxReplicas": 9, "targetCPUUtilizationPercentage": 70},
         "status": {"currentReplicas": 2, "desiredReplicas": 3}}))
     .unwrap();
+    let typed_v1: HpaV1 =
+        rk_wire::decode_json(&json_v1, &rk_wire::DecodeOptions::default(), &mut w).unwrap();
+    let mut pb_v1 = Vec::new();
+    rk_wire::encode_protobuf(&typed_v1, &mut pb_v1).unwrap();
+    assert_eq!(
+        rk_wire::parse_unknown(&pb_v1).unwrap().api_version,
+        "autoscaling/v1"
+    );
     let cases = [
         ("protobuf autoscaling/v2", pb_v2, true),
         ("JSON autoscaling/v2", json_v2, true),
         ("JSON autoscaling/v1", json_v1, false),
+        ("protobuf autoscaling/v1", pb_v1, false),
     ];
     for (label, value, v2) in cases {
         let p = plan::plan(&source(vec![skv(key.as_bytes(), 7, value)]));
@@ -1288,6 +1299,11 @@ fn autoscaling_v2_hpas_import_as_v1_with_metrics_and_behavior_preserved() {
         );
         let (stored, _) = plan_value(&p, key.as_bytes()).unwrap();
         assert!(stored.starts_with(b"k8s\0"), "{label}");
+        assert_eq!(
+            rk_wire::parse_unknown(&stored).unwrap().api_version,
+            "autoscaling/v2",
+            "{label}: the storage version"
+        );
         let hpa =
             <HpaV1 as ApiKind>::decode_from_storage(&stored, &rk_wire::DecodeOptions::default())
                 .unwrap();

@@ -28,10 +28,9 @@
 //!   migration markers ([`SERVER_MARKER_KEYS`]) — verbatim, so the server plans
 //!   exactly what it would have planned on the source and never recreates default
 //!   roles or bindings an administrator deleted (e.g. `system:basic-user`).
-//! * `HorizontalPodAutoscaler`s stored as upstream's `autoscaling/v2` storage
-//!   version are converted to RustKube's `autoscaling/v1` storage form exactly like
-//!   upstream's v1 conversion (metrics, current metrics, behavior and conditions
-//!   kept in the round-trip annotations; see [`super::hpa`]).
+//! * `HorizontalPodAutoscaler`s keep their `autoscaling/v2` storage version (shared
+//!   with upstream); an `autoscaling/v1` value is converted to it exactly like
+//!   upstream's v1 conversion (see [`super::hpa`]).
 //!
 //! Keys that are not portable are **skipped** with a reason (Events and other
 //! lease-bound keys, allocator state, server-owned `default/kubernetes`, the exact
@@ -345,6 +344,34 @@ fn decode_typed<K: ApiKind>(raw: &[u8]) -> Result<(K, Decoded), String> {
     ))
 }
 
+/// An HPA value in RustKube's `autoscaling/v2` storage form; see [`super::hpa`].
+fn decode_hpa(raw: &[u8]) -> Result<Decoded, String> {
+    use super::hpa::StoredHpa;
+    match super::hpa::stored_version(raw) {
+        StoredHpa::V2 => decode_typed::<HorizontalPodAutoscalerV2>(raw).map(|(_, d)| d),
+        // `decode_typed` keeps a protobuf value verbatim: rewrite it as v2 (the v1
+        // kind's storage codec converts).
+        StoredHpa::V1Protobuf => {
+            let opts = storage_opts();
+            let mut v1: HorizontalPodAutoscaler = rk_wire::decode_protobuf(raw, &opts)
+                .map_err(|e| format!("autoscaling/v1 protobuf decode: {e}"))?;
+            let mut value = Vec::with_capacity(raw.len());
+            v1.encode_for_storage(&mut value)
+                .map_err(|e| format!("protobuf encode: {e}"))?;
+            let back = HorizontalPodAutoscalerV2::decode_from_storage(&value, &opts)
+                .map_err(|e| format!("transcoded value does not decode: {e}"))?;
+            Ok(Decoded {
+                value,
+                meta: back.meta().clone(),
+                transcoded: true,
+                converted_ctb: None,
+            })
+        }
+        // v1 JSON: the v1 kind's storage codec writes v2.
+        StoredHpa::Other => decode_typed::<HorizontalPodAutoscaler>(raw).map(|(_, d)| d),
+    }
+}
+
 /// Decodes a built-in value with the served kind's own storage codec.
 fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
     macro_rules! go {
@@ -386,10 +413,11 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         ResourceId::IpAddresses => go!(IPAddress),
         ResourceId::ServiceCidrs => go!(ServiceCIDR),
         ResourceId::PodDisruptionBudgets => go!(PodDisruptionBudget),
-        ResourceId::HorizontalPodAutoscalers => match super::hpa::v2_as_v1_json(raw)? {
-            Some(v1) => decode_typed::<HorizontalPodAutoscaler>(&v1).map(|(_, d)| d),
-            None => go!(HorizontalPodAutoscaler),
-        },
+        // Both served versions share one storage prefix (and `builtin_def` picks
+        // either on the tie): route by the stored value, not the key.
+        ResourceId::HorizontalPodAutoscalers | ResourceId::HorizontalPodAutoscalersV2 => {
+            decode_hpa(raw)
+        }
         ResourceId::PriorityClasses => go!(PriorityClass),
         ResourceId::CertificateSigningRequests => go!(CertificateSigningRequest),
         ResourceId::ClusterTrustBundles => match super::ctb::v1beta1_as_v1_storage(raw)? {
@@ -427,7 +455,6 @@ fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, String> {
         ResourceId::FlowSchemas => go!(FlowSchema),
         ResourceId::PriorityLevelConfigurations => go!(PriorityLevelConfiguration),
         ResourceId::CronJobs => go!(CronJob),
-        ResourceId::HorizontalPodAutoscalersV2 => go!(HorizontalPodAutoscalerV2),
     }
 }
 
