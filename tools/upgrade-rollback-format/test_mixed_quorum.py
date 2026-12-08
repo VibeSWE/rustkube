@@ -78,6 +78,10 @@ LARGE_VALUE_BYTES = 1_000_000
 LARGE_PAD_BYTES = 200_000
 BIN_NAME = "rustkube-server-single"
 REQUIRED_PHASES = ("p0", "p1", "p1b", "p1c", "p2", "p3", "p4", "p5")
+# p4 outcomes that count (F-081): N refused every v3 voter with the store untouched, the
+# voters left could not elect (fail-closed, no stale read possible), or N served every
+# acknowledged write (`served_all_acked`, read back from each live voter).
+DOWNGRADE_SAFE_OUTCOMES = ("refused_fail_closed", "no_quorum_fail_closed", "served_all_acked")
 
 
 class GateError(RuntimeError):
@@ -177,6 +181,15 @@ def eligibility(report: dict[str, Any], *, volatile_wal: bool) -> tuple[bool, li
     if report.get("mixed_large_write_safe") is not True:
         reasons.append("mixed-quorum large write not proven safe (F-022): no clean refusal, "
                        "or a follower stopped")
+    downgrade = report.get("downgrade") or {}
+    outcome = downgrade.get("outcome")
+    if outcome not in DOWNGRADE_SAFE_OUTCOMES:
+        reasons.append(f"p4 downgrade outcome {outcome!r}: neither fail-closed nor served_all_acked")
+    elif outcome == "served_all_acked" and downgrade.get("served_all_acked") is not True:
+        reasons.append("p4 outcome served_all_acked without the acknowledged-write read-back")
+    for key, phase in (("pre_v3_served_all_acked", "p1b"), ("rollforward_served_all_acked", "p5")):
+        if report.get(key) is not True:
+            reasons.append(f"{phase}: acknowledged writes not read back from every voter ({key})")
     if not report.get("v3_segment_observed"):
         reasons.append("no format-v3 WAL segment observed: the large write path was not exercised")
     if volatile_wal:
@@ -429,6 +442,7 @@ class Proof:
         q.start(f1, "n")
         leader = q.wait_ready(list(VOTERS), t)
         self.verify("p1b", list(VOTERS))
+        self.report["pre_v3_served_all_acked"] = True
         self.done("p1b", leader=leader, downgraded=f1, segment_versions=vers, sidecar=side)
 
         # p1c: the voter returns to N+1; a large write through the N leader.
@@ -564,6 +578,7 @@ class Proof:
             # A v3-capable pre-design-C N opens a `"HL"` v3 store but refuses `"HK"` ones
             # (F-050): the voters left cannot elect, so N stays unavailable (fail-closed).
             downgrade["no_quorum_on_n"] = live
+            downgrade["outcome"] = "no_quorum_fail_closed"
             self.finding("downgrade-no-quorum",
                          f"N refused voters {refused}; {live} alone cannot form a quorum")
         elif unsafe:
@@ -571,6 +586,9 @@ class Proof:
             q.wait_ready(live, t)
             self.verify("p4", live)
             downgrade["served_all_acked"] = True
+            downgrade["outcome"] = "served_all_acked"
+        else:
+            downgrade["outcome"] = "refused_fail_closed" if refused else "inconclusive"
         for i in list(q.procs):
             q.stop(i)
         self.report["downgrade"] = downgrade
@@ -582,6 +600,7 @@ class Proof:
         leader = q.wait_ready(list(VOTERS), t)
         self.small(leader, "p5", 3)
         self.verify("p5", list(VOTERS))
+        self.report["rollforward_served_all_acked"] = True
         for i in list(q.procs):
             q.stop_clean(i)
         self.done("p5", leader=leader)

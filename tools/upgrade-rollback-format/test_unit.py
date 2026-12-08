@@ -926,7 +926,9 @@ class MixedQuorumTest(unittest.TestCase):
     def passing(self) -> dict[str, Any]:
         return {"gate": tur.GATE, "scope": tmq.SCOPE, "result": "PASS",
                 "binaries": self.BINS, "phases_completed": list(tmq.REQUIRED_PHASES),
-                "v3_segment_observed": True, "mixed_large_write_safe": True}
+                "v3_segment_observed": True, "mixed_large_write_safe": True,
+                "downgrade": {"outcome": "no_quorum_fail_closed", "served_all_acked": False},
+                "pre_v3_served_all_acked": True, "rollforward_served_all_acked": True}
 
     def test_eligibility_requires_every_condition(self) -> None:
         self.assertEqual(tmq.eligibility(self.passing(), volatile_wal=False), (True, []))
@@ -936,6 +938,11 @@ class MixedQuorumTest(unittest.TestCase):
             "no format-v3": {"v3_segment_observed": False},
             "F-022": {"mixed_large_write_safe": False},
             "not PASS": {"result": "FAIL"},
+            "neither fail-closed": {"downgrade": {"outcome": "inconclusive"}},
+            "without the acknowledged-write read-back": {
+                "downgrade": {"outcome": "served_all_acked", "served_all_acked": False}},
+            "pre_v3_served_all_acked": {"pre_v3_served_all_acked": False},
+            "rollforward_served_all_acked": {"rollforward_served_all_acked": None},
         }
         for needle, change in cases.items():
             counts, reasons = tmq.eligibility({**self.passing(), **change}, volatile_wal=False)
