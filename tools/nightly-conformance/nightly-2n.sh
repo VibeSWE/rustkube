@@ -176,7 +176,7 @@ two_node_summary() {
   echo
   echo "- Topology: $SN (control plane + kubelet) + $AN (rustkube agent); one cluster for all specs; CNI profile conformance."
   echo "- ginkgo --procs=$PROCS; [Serial] specs ran alone after the parallel ones (upstream behaviour)."
-  echo "- Host K3s etcd during the run: $(grep -c . "$OUT/k3s-fdatasync.log" 2>/dev/null || echo 0) slow fdatasync > 1 s (k3s-fdatasync.log)."
+  echo "- Host K3s etcd during the run: $(grep -c . "$OUT/k3s-fdatasync.log" 2>/dev/null) slow fdatasync > 1 s (k3s-fdatasync.log)."
   echo "- Main run: $(grep -o 'Ran [0-9]* of [0-9]* Specs in [0-9.]* seconds' "$OUT/full/ginkgo.log" 2>/dev/null | tail -1); $(grep -E '^(SUCCESS|FAIL)!' "$OUT/full/ginkgo.log" 2>/dev/null | tail -1)"
   if [ -s "$OUT/rerun/junit_01.xml" ]; then
     echo "- Informational re-run of the main run's failures, alone (--procs 1); the counted result above is the main run:"
