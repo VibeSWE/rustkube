@@ -20,7 +20,8 @@ use std::process::Command;
 
 use rk_raft_store::{RaftConfig, RaftStore};
 use rk_raft_store_snapshot::{
-    ClusterManifest, ErrorKind, SyncChoice, SyncMode, open_data_dir, open_restored_single_voter,
+    CHECKPOINT_SUBDIR, ClusterManifest, ErrorKind, HA_SUBDIR, STORE_SUBDIR, SyncChoice, SyncMode,
+    WAL_SUBDIR, open_data_dir, open_restored_single_voter,
 };
 use rk_store_api::{KvEntry, Revision, TxnOutcome, TxnRequest};
 use rk_wal::{Geometry, LinuxStoreConfig};
@@ -243,7 +244,7 @@ fn drill_save_verify_restore_one_and_three_voters() {
         fs::read(
             cluster
                 .join(n)
-                .join("rk-checkpoints")
+                .join(CHECKPOINT_SUBDIR)
                 .join("checkpoint-00000000000000000001.chk"),
         )
         .unwrap()
@@ -623,15 +624,15 @@ fn cold_save_of_a_restored_voter_with_an_unreadable_checkpoint_writes_nothing() 
     // The interrupted first startup: the WAL ring is allocated, nothing committed.
     {
         let mut w = rk_wal::LinuxDirectStore::open(LinuxStoreConfig {
-            dir: d.join("rk-wal"),
+            dir: d.join(WAL_SUBDIR),
             ..wal()
         })
         .unwrap();
         w.prepare_for_writes().unwrap();
     }
-    assert_eq!(fs::read_dir(d.join("rk-wal")).unwrap().count(), 4);
+    assert_eq!(fs::read_dir(d.join(WAL_SUBDIR)).unwrap().count(), 4);
     let ck = d
-        .join("rk-checkpoints")
+        .join(CHECKPOINT_SUBDIR)
         .join("checkpoint-00000000000000000001.chk");
     let good = fs::read(&ck).unwrap();
     let save = |out: &Path| {
@@ -694,4 +695,269 @@ fn cold_save_of_a_restored_voter_with_an_unreadable_checkpoint_writes_nothing() 
     st.shutdown();
     assert_eq!(ClusterManifest::load(&d).unwrap(), m);
     assert_eq!(fs::read_to_string(&manifest).unwrap(), text);
+}
+
+/// F-031 real-binary round trip + negative layout checks:
+/// 1. Start `SingleNodeServer` on a temp data dir (`<dir>/store/{wal,checkpoints}`),
+///    write a ConfigMap and Secret over real mTLS, verify cold save is refused while
+///    running, fence (stop) the server, run the real `rustkube` binary (`ctl snapshot
+///    save`, `verify`, `restore`) into a fresh dir, boot `SingleNodeServer` directly on
+///    the restored dir, and read both objects back with identical UIDs and values.
+/// 2. Negative CLI checks against the real `rustkube` binary: no store layout,
+///    ambiguous `store/`+`ha/`, ambiguous `store/`+shim `rk-wal/`,
+///    symlinked `store/` (`O_NOFOLLOW`), and HA cold save all exit 4 with a clear error
+///    and write nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_single_snapshot_save_restore_roundtrip_and_negative_layouts() {
+    use rk_client_api::{
+        CollectionRef, ContentFormat, CreateOptions, EncodedBody, GroupVersionResource,
+        NamespaceScope, RequestContext, RkClient,
+    };
+    use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
+    use rustkube_server_single::{ServerConfig, SingleNodeServer};
+    use serde_json::Value;
+
+    let bin = env!("CARGO_BIN_EXE_rustkube");
+    let root = test_dir("f031-roundtrip");
+    let src_dir = root.join("src-server");
+
+    // 1. Start real single-node server and write objects over mTLS.
+    let server = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(&src_dir)))
+        .await
+        .expect("start source SingleNodeServer");
+    let admin = RemoteClient::from_config(
+        RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+            .unwrap()
+            .with_wire_format(WirePreference::JsonOnly),
+    )
+    .unwrap();
+    let ctx = RequestContext::default();
+
+    let cm_body = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"f031-cm","namespace":"default"},"data":{"k":"from-server-single"}}"#;
+    let cm_created = admin
+        .create(
+            &ctx,
+            &CollectionRef::new(
+                GroupVersionResource::new("", "v1", "configmaps"),
+                NamespaceScope::Namespaced("default".into()),
+            ),
+            EncodedBody::new(ContentFormat::Json, cm_body.to_vec()),
+            &CreateOptions::default(),
+        )
+        .await
+        .expect("create ConfigMap");
+    let cm_val: Value = serde_json::from_slice(&cm_created.body.bytes).unwrap();
+    let cm_uid = cm_val["metadata"]["uid"].as_str().unwrap().to_owned();
+    assert!(!cm_uid.is_empty());
+
+    let sec_body = br#"{"apiVersion":"v1","kind":"Secret","metadata":{"name":"f031-sec","namespace":"default"},"type":"Opaque","data":{"pw":"c2VjcmV0LXYx"}}"#;
+    let sec_created = admin
+        .create(
+            &ctx,
+            &CollectionRef::new(
+                GroupVersionResource::new("", "v1", "secrets"),
+                NamespaceScope::Namespaced("default".into()),
+            ),
+            EncodedBody::new(ContentFormat::Json, sec_body.to_vec()),
+            &CreateOptions::default(),
+        )
+        .await
+        .expect("create Secret");
+    let sec_val: Value = serde_json::from_slice(&sec_created.body.bytes).unwrap();
+    let sec_uid = sec_val["metadata"]["uid"].as_str().unwrap().to_owned();
+    assert!(!sec_uid.is_empty());
+
+    // Live safety check: cold save while server runs must be refused (exit 4), nothing written.
+    let live_snap = root.join("while-running.rksnap");
+    let live_out = Command::new(bin)
+        .args([
+            "ctl",
+            "snapshot",
+            "save",
+            s(&live_snap),
+            "--data-dir",
+            s(&src_dir),
+            "--wal-sync=buffered-fdatasync",
+            "--unsafe-allow-volatile",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        live_out.status.code(),
+        Some(4),
+        "cold save on running server should be refused: stdout={} stderr={}",
+        String::from_utf8_lossy(&live_out.stdout),
+        String::from_utf8_lossy(&live_out.stderr),
+    );
+    assert!(!live_snap.exists());
+
+    // 2. Fence (stop) source server cleanly.
+    server.shutdown().await.expect("shutdown source server");
+
+    // 3. Real binary `ctl snapshot save` directly on `<src_dir>` (no stage-move!).
+    let snap = root.join("fenced.rksnap");
+    let save_out = Command::new(bin)
+        .args([
+            "ctl",
+            "snapshot",
+            "save",
+            s(&snap),
+            "--data-dir",
+            s(&src_dir),
+            "--wal-sync=buffered-fdatasync",
+            "--unsafe-allow-volatile",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        save_out.status.code(),
+        Some(0),
+        "ctl snapshot save failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&save_out.stdout),
+        String::from_utf8_lossy(&save_out.stderr),
+    );
+
+    let verify_out = Command::new(bin)
+        .args(["ctl", "snapshot", "verify", s(&snap)])
+        .output()
+        .unwrap();
+    assert_eq!(verify_out.status.code(), Some(0));
+
+    // 4. Real binary `ctl snapshot restore` into a fresh data dir.
+    let restored_dir = root.join("restored-server");
+    let restore_out = Command::new(bin)
+        .args([
+            "ctl",
+            "snapshot",
+            "restore",
+            s(&snap),
+            "--data-dir",
+            s(&restored_dir),
+            "--name",
+            "n1",
+            "--initial-cluster",
+            "n1=https://127.0.0.1:2380",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        restore_out.status.code(),
+        Some(0),
+        "ctl snapshot restore failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&restore_out.stdout),
+        String::from_utf8_lossy(&restore_out.stderr),
+    );
+    assert!(restored_dir.join(WAL_SUBDIR).is_dir());
+    assert!(restored_dir.join(CHECKPOINT_SUBDIR).is_dir());
+    assert!(!restored_dir.join("rk-wal").exists());
+    assert!(!restored_dir.join("rk-checkpoints").exists());
+
+    // 5. Boot a fresh SingleNodeServer directly on `<restored_dir>` and read objects back.
+    let restored_server = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(
+        &restored_dir,
+    )))
+    .await
+    .expect("start restored SingleNodeServer");
+    let admin2 = RemoteClient::from_config(
+        RemoteClientConfig::from_kubeconfig_file(restored_server.kubeconfig_path())
+            .unwrap()
+            .with_wire_format(WirePreference::JsonOnly),
+    )
+    .unwrap();
+
+    let (_fmt, got_cm_bytes) = admin2
+        .get_path(&ctx, "/api/v1/namespaces/default/configmaps/f031-cm")
+        .await
+        .expect("GET restored ConfigMap");
+    let got_cm: Value = serde_json::from_slice(&got_cm_bytes).unwrap();
+    assert_eq!(got_cm["metadata"]["uid"], cm_uid);
+    assert_eq!(got_cm["data"]["k"], "from-server-single");
+
+    let (_fmt, got_sec_bytes) = admin2
+        .get_path(&ctx, "/api/v1/namespaces/default/secrets/f031-sec")
+        .await
+        .expect("GET restored Secret");
+    let got_sec: Value = serde_json::from_slice(&got_sec_bytes).unwrap();
+    assert_eq!(got_sec["metadata"]["uid"], sec_uid);
+    assert_eq!(got_sec["data"]["pw"], "c2VjcmV0LXYx");
+
+    // Restored server continues accepting new writes cleanly.
+    let post_cm = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"f031-post","namespace":"default"},"data":{"after":"restore"}}"#;
+    admin2
+        .create(
+            &ctx,
+            &CollectionRef::new(
+                GroupVersionResource::new("", "v1", "configmaps"),
+                NamespaceScope::Namespaced("default".into()),
+            ),
+            EncodedBody::new(ContentFormat::Json, post_cm.to_vec()),
+            &CreateOptions::default(),
+        )
+        .await
+        .expect("create post-restore ConfigMap");
+    restored_server
+        .shutdown()
+        .await
+        .expect("shutdown restored server");
+
+    // 6. Negative CLI tests: wrong/ambiguous/symlinked/HA-cold layouts refused (exit 4),
+    //    nothing written.
+    // No store layout at all (neither `store/`, `ha/` nor the shim's `rk-wal/`).
+    let empty_dir = root.join("neg-empty");
+    fs::create_dir_all(empty_dir.join("unrelated")).unwrap();
+
+    let ambig_ha_dir = root.join("neg-ambig-ha");
+    fs::create_dir_all(ambig_ha_dir.join(WAL_SUBDIR)).unwrap();
+    fs::create_dir_all(ambig_ha_dir.join(CHECKPOINT_SUBDIR)).unwrap();
+    fs::create_dir_all(ambig_ha_dir.join(HA_SUBDIR).join("wal")).unwrap();
+    fs::create_dir_all(ambig_ha_dir.join(HA_SUBDIR).join("checkpoints")).unwrap();
+
+    let ambig_legacy_dir = root.join("neg-ambig-legacy");
+    fs::create_dir_all(ambig_legacy_dir.join(WAL_SUBDIR)).unwrap();
+    fs::create_dir_all(ambig_legacy_dir.join(CHECKPOINT_SUBDIR)).unwrap();
+    fs::create_dir_all(ambig_legacy_dir.join("rk-wal")).unwrap();
+
+    let symlink_dir = root.join("neg-symlink");
+    fs::create_dir_all(&symlink_dir).unwrap();
+    std::os::unix::fs::symlink(src_dir.join(STORE_SUBDIR), symlink_dir.join(STORE_SUBDIR)).unwrap();
+
+    let ha_only_dir = root.join("neg-ha-only");
+    fs::create_dir_all(ha_only_dir.join(HA_SUBDIR).join("wal")).unwrap();
+    fs::create_dir_all(ha_only_dir.join(HA_SUBDIR).join("checkpoints")).unwrap();
+
+    let cases: [(&str, &Path, &str); 5] = [
+        ("empty", &empty_dir, "not an rk-raft-store data dir"),
+        ("ambig-ha", &ambig_ha_dir, "ambiguous"),
+        ("ambig-legacy", &ambig_legacy_dir, "ambiguous"),
+        ("symlink", &symlink_dir, "not a directory"),
+        ("ha-cold", &ha_only_dir, "--from-checkpoint"),
+    ];
+    for (label, dir, needle) in cases {
+        let out_file = root.join(format!("neg-{label}.rksnap"));
+        let res = Command::new(bin)
+            .args([
+                "ctl",
+                "snapshot",
+                "save",
+                s(&out_file),
+                "--data-dir",
+                s(dir),
+                "--wal-sync=buffered-fdatasync",
+                "--unsafe-allow-volatile",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(
+            res.status.code(),
+            Some(4),
+            "{label}: expected exit 4, got {:?}; stderr={stderr}",
+            res.status.code()
+        );
+        assert!(
+            stderr.contains(needle),
+            "{label}: expected `{needle}` in stderr, got: {stderr}"
+        );
+        assert!(!out_file.exists(), "{label}: must write nothing on refusal");
+    }
 }

@@ -23,10 +23,14 @@ pub const USAGE: &str = "\
 usage: rustkube ctl snapshot <save|restore|verify|status> <FILE> [flags]
 
   save <FILE> --data-dir DIR
-        Cold save: opens DIR (`rk-wal/` + `rk-checkpoints/`) exclusively, recovers it
-        like a restart and writes a portable RKSNAP archive (refused while a store runs).
-      --from-checkpoint            read-only save of the newest valid checkpoint (safe next
-                                   to a running store; excludes the WAL tail after it)
+        Cold save: opens DIR (`store/wal/` + `store/checkpoints/`, or rk-etcd-shim's
+        `rk-wal/` + `rk-checkpoints/`) exclusively, recovers it like a restart and writes
+        a portable RKSNAP archive (refused while a store runs, for an HA voter, and for
+        a DIR with no or more than one store layout).
+      --from-checkpoint            read-only save of the newest valid checkpoint under
+                                   `store/checkpoints/`, `ha/checkpoints/` or
+                                   `rk-checkpoints/` (safe next to a running store or
+                                   HA voter; excludes the WAL tail after it)
       --max-checkpoint-bytes N     bound for --from-checkpoint (default 8 GiB)
       --force                      replace an existing FILE
       --wal-sync MODE              probe (default) | buffered-fdatasync | direct-fdatasync |
