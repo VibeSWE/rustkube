@@ -19,20 +19,23 @@ use std::os::unix::fs::PermissionsExt;
 use bytes::Bytes;
 use rk_api_certificates::{ClusterTrustBundle, ClusterTrustBundleSpec};
 use rk_api_core::{
-    CSIPersistentVolumeSource, ConfigMap, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
-    ObjectReference, PersistentVolume, PersistentVolumeClaim, PersistentVolumeClaimSpec,
-    PersistentVolumeSource, PersistentVolumeSpec, Secret, ServiceAccount, VolumeNodeAffinity,
+    CSIPersistentVolumeSource, ConfigMap, LocalVolumeSource, NodeSelector, NodeSelectorRequirement,
+    NodeSelectorTerm, ObjectReference, PersistentVolume, PersistentVolumeClaim,
+    PersistentVolumeClaimSpec, PersistentVolumeSource, PersistentVolumeSpec, Secret,
+    ServiceAccount, VolumeNodeAffinity,
 };
 use rk_api_meta::{ObjectMeta, OwnerReference, TypeMeta};
 use rk_apiserver::ApiKind;
 use rk_apiserver::kind::types::CustomResourceDefinition;
+use rk_raft_store::{RaftConfig, RaftStore};
 use rk_store_api::{TxnOutcome, TxnRequest};
+use rk_wal::LinuxStoreConfig;
 use rk_wire::{DecodeOptions, FieldValidation};
 use rustkube::migrate::bolt;
 use rustkube_server_single::store::{KmsConfig, build_encryption_config};
 use serde_json::Value;
 
-use super::{SAVE_FLAGS, cli, open, s, test_dir};
+use super::{SAVE_FLAGS, cli, open, s, test_dir, wal};
 
 fn pb<K: ApiKind>(mut obj: K) -> Vec<u8> {
     obj.stamp_type_meta();
@@ -140,6 +143,11 @@ fn seed_store_with_kms(root: &std::path::Path) -> (std::path::PathBuf, std::path
         pb(pvc),
     );
 
+    // The RustKube-provisioned volume directory, with data in it: F-036
+    // re-cutover adopts it in place only when it exists on the importing host.
+    let vol = root.join("vols").join("pvc-rk-0");
+    fs::create_dir_all(&vol).unwrap();
+    fs::write(vol.join("payload"), b"f036-data").unwrap();
     let pv = PersistentVolume {
         metadata: ObjectMeta {
             name: "pvc-rk-0".to_owned(),
@@ -154,7 +162,7 @@ fn seed_store_with_kms(root: &std::path::Path) -> (std::path::PathBuf, std::path
                     volume_handle: "pvc-rk-0".to_owned(),
                     volume_attributes: Some(BTreeMap::from([(
                         "local.csi.rustkube.io/path".to_owned(),
-                        "/var/lib/rustkube/volumes/pvc-rk-0".to_owned(),
+                        s(&vol).to_owned(),
                     )])),
                     ..CSIPersistentVolumeSource::default()
                 })),
@@ -450,9 +458,177 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
 
     // 4. Re-import the identity etcd snapshot back through `migrate import-snapshot`
     //    to confirm complete structural/codec compatibility in both directions.
-    //    The RustKube-provisioned volume was exported as a classless `local` PV
-    //    (`Retain`), which the D-7b local-path adoption precheck cannot adopt: the
-    //    plain re-import fails closed (exit 6) naming it and writes nothing.
+    //    F-036: the RustKube-provisioned volume was exported as a classless `local`
+    //    PV (`Retain`) carrying a truthful `rustkube.io/exported-local-pv` marker;
+    //    its directory exists here, so the plain re-import passes the D-7b
+    //    precheck and restores the `local.csi.rustkube.io` PV, data in place.
+    let reimport_dir = root.join("reimport");
+    let imp = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&etcd_id),
+        "--data-dir",
+        s(&reimport_dir),
+        "--unsafe-allow-volatile",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(imp.code, 0, "reimport stdout={}", imp.stdout);
+    let ij: Value = serde_json::from_str(&imp.stdout).unwrap();
+    assert_eq!(ij["ok"], true);
+    assert_eq!(ij["builtin_objects"], 7);
+    assert_eq!(ij["custom_resources"], 1);
+    assert_eq!(ij["rejected"], 0);
+    assert_eq!(ij["pv_adoption_issues"], serde_json::json!([]), "{ij}");
+    assert_eq!(
+        ij["restored_exported_pvs"],
+        serde_json::json!(["pvc-rk-0"]),
+        "{ij}"
+    );
+    let pv = imported_pv(&reimport_dir, "pvc-rk-0");
+    let csi = pv.spec.persistent_volume_source.csi.as_ref().unwrap();
+    assert_eq!(csi.driver, "local.csi.rustkube.io");
+    assert_eq!(csi.volume_handle, "pvc-rk-0");
+    let attrs = csi.volume_attributes.as_ref().unwrap();
+    let vol = root.join("vols").join("pvc-rk-0");
+    assert_eq!(
+        attrs.get("local.csi.rustkube.io/path").map(String::as_str),
+        Some(s(&vol))
+    );
+    assert_eq!(
+        attrs
+            .get("local.csi.rustkube.io/origin")
+            .map(String::as_str),
+        Some("provisioned")
+    );
+    assert!(pv.spec.persistent_volume_source.local.is_none());
+    assert!(
+        pv.metadata.annotations.as_ref().is_none_or(|a| !a
+            .keys()
+            .any(|k| k.starts_with("rustkube.io/exported-local-pv"))),
+        "the marker is dropped on restore: {:?}",
+        pv.metadata.annotations
+    );
+    assert_eq!(pv.metadata.uid, "uid-pv-rt");
+    assert_eq!(pv.spec.claim_ref.as_ref().unwrap().uid, "uid-pvc-rt");
+    assert_eq!(pv.spec.persistent_volume_reclaim_policy, "Retain");
+    assert_eq!(fs::read(vol.join("payload")).unwrap(), b"f036-data");
+}
+
+/// The PV `name` as stored in an imported `<data_dir>/store`.
+fn imported_pv(data_dir: &std::path::Path, name: &str) -> PersistentVolume {
+    let store = data_dir.join("store");
+    let cfg = LinuxStoreConfig {
+        dir: store.join("wal"),
+        ..wal()
+    };
+    let st = RaftStore::open_linux(cfg, store.join("checkpoints"), RaftConfig::default())
+        .unwrap()
+        .0;
+    let key = format!("/registry/persistentvolumes/{name}");
+    let snap = st.mvcc().snapshot();
+    let e = snap
+        .iter_prefix(key.as_bytes())
+        .find(|e| e.key[..] == *key.as_bytes())
+        .unwrap_or_else(|| panic!("{key} missing"));
+    let pv = PersistentVolume::decode_from_storage(&e.value, &storage_opts()).unwrap();
+    drop(snap);
+    st.shutdown();
+    pv
+}
+
+/// F-036 (policy 21): an export marker that no longer matches its PV, and an
+/// unmarked classless `local` PV, are refused by the real binary's re-import
+/// (exit 6, nothing written); `--skip-rejects` imports them unchanged.
+#[test]
+fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv() {
+    let root = test_dir("export-f036-neg");
+    let (src_dir, kek) = seed_store_with_kms(&root);
+    let vol = root.join("vols").join("pvc-rk-0");
+    let store = open(&src_dir);
+    let local_pv = |name: &str, marker: Option<String>| {
+        let mut pv = PersistentVolume {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                uid: format!("uid-{name}"),
+                ..ObjectMeta::default()
+            },
+            ..PersistentVolume::default()
+        };
+        pv.metadata.annotations = marker.map(|m| {
+            BTreeMap::from([
+                ("rustkube.io/exported-local-pv".to_owned(), m),
+                (
+                    "rustkube.io/exported-local-pv-uid".to_owned(),
+                    format!("uid-{name}"),
+                ),
+            ])
+        });
+        pv.spec.persistent_volume_source.local = Some(Box::new(LocalVolumeSource {
+            path: s(&vol).to_owned(),
+            ..LocalVolumeSource::default()
+        }));
+        pv.spec.node_affinity = Some(Box::new(VolumeNodeAffinity {
+            required: Some(Box::new(NodeSelector {
+                node_selector_terms: Some(vec![NodeSelectorTerm {
+                    match_expressions: vec![NodeSelectorRequirement {
+                        key: "kubernetes.io/hostname".to_owned(),
+                        operator: "In".to_owned(),
+                        values: vec!["node-1".to_owned()],
+                    }],
+                    match_fields: Vec::new(),
+                }]),
+            })),
+        }));
+        pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        pb(pv)
+    };
+    // Marker names another node than the PV's node affinity.
+    put(
+        &store,
+        "/registry/persistentvolumes/pv-tampered",
+        local_pv("pv-tampered", Some(format!("node-2:{}", s(&vol)))),
+    );
+    put(
+        &store,
+        "/registry/persistentvolumes/pv-unmarked",
+        local_pv("pv-unmarked", None),
+    );
+    store.shutdown();
+
+    let rksnap = root.join("fence.rksnap");
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&src_dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+    let etcd_id = root.join("k3s-id.db");
+    let exp = cli(&[
+        "migrate",
+        "export-snapshot",
+        s(&rksnap),
+        "--out",
+        s(&etcd_id),
+        "--kms-key-file",
+        s(&kek),
+        "--target-provider",
+        "identity",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(
+        exp.code, 0,
+        "export stdout={} stderr={}",
+        exp.stdout, exp.stderr
+    );
+
     let reimport_dir = root.join("reimport");
     let reimport = |extra: &[&str]| {
         let mut args = vec![
@@ -471,24 +647,46 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     let refused = reimport(&[]);
     assert_eq!(refused.code, 6, "reimport stdout={}", refused.stdout);
     assert!(
-        refused.stdout.contains("pv_adoption_issues") && refused.stdout.contains("pvc-rk-0"),
-        "the refusal names the non-adoptable PV: {}",
+        refused.stdout.contains("pv-tampered")
+            && refused.stdout.contains("marker refused")
+            && refused.stdout.contains("pv-unmarked"),
+        "the refusal names both PVs: {}",
         refused.stdout
     );
     assert!(
         !reimport_dir.join("store").exists(),
         "a refused re-import writes nothing"
     );
-    //    With --skip-rejects everything imports and the PV stays reported.
+
+    // --skip-rejects is unchanged: both import as-is (still reported); the
+    // genuine export is still restored.
     let imp = reimport(&["--skip-rejects"]);
     assert_eq!(imp.code, 0, "reimport stdout={}", imp.stdout);
     let ij: Value = serde_json::from_str(&imp.stdout).unwrap();
-    assert_eq!(ij["ok"], true);
-    assert_eq!(ij["builtin_objects"], 7);
-    assert_eq!(ij["custom_resources"], 1);
-    assert_eq!(ij["rejected"], 0);
-    assert_eq!(ij["pv_adoption_issues"][0]["name"], "pvc-rk-0", "{ij}");
-    assert_eq!(ij["pv_adoption_issues"][0]["source_form"], "local", "{ij}");
+    let issues: Vec<&str> = ij["pv_adoption_issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(issues, ["pv-tampered", "pv-unmarked"], "{ij}");
+    assert_eq!(
+        ij["restored_exported_pvs"],
+        serde_json::json!(["pvc-rk-0"]),
+        "{ij}"
+    );
+    let tampered = imported_pv(&reimport_dir, "pv-tampered");
+    assert!(tampered.spec.persistent_volume_source.csi.is_none());
+    assert!(tampered.spec.persistent_volume_source.local.is_some());
+    assert!(
+        tampered
+            .metadata
+            .annotations
+            .as_ref()
+            .unwrap()
+            .contains_key("rustkube.io/exported-local-pv")
+    );
+    assert_eq!(fs::read(vol.join("payload")).unwrap(), b"f036-data");
 }
 
 #[test]

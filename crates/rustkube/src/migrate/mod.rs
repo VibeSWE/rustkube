@@ -478,6 +478,10 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         .raw("skipped_keys", &items_json(&r.skipped, false))
         .raw("rejects", &items_json(&r.rejects, true))
         .raw("pv_adoption_issues", &pv_issues_json(&r.pv_adoption_issues))
+        .raw(
+            "restored_exported_pvs",
+            &json::array(r.restored_exported_pvs.iter().map(|n| json::string(n))),
+        )
         .finish()
 }
 
@@ -596,6 +600,12 @@ fn print_outcome(
         } else {
             writeln!(out, "  REJECTED {}: {}", i.key, i.reason)?;
         }
+    }
+    for pv in &r.restored_exported_pvs {
+        writeln!(
+            out,
+            "  PV {pv}: restored from its rustkube.io/exported-local-pv marker to local.csi.rustkube.io"
+        )?;
     }
     if !r.pv_adoption_issues.is_empty() {
         writeln!(
