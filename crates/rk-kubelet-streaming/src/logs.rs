@@ -324,6 +324,33 @@ impl Timestamp {
         let minute = (sod % 3600) / 60;
         let second = sod % 60;
         let nanos = self.nanos.min(999_999_999);
+        // Fast path for a four-digit year (every timestamp a container logs): the same
+        // bytes as the `write!` fallback below, digit by digit, without `fmt` machinery.
+        if let Some(year4) = u32::try_from(year).ok().filter(|y| *y <= 9999) {
+            push_padded::<4>(out, year4);
+            out.push(b'-');
+            push_padded::<2>(out, month);
+            out.push(b'-');
+            push_padded::<2>(out, day);
+            out.push(b'T');
+            push_padded::<2>(out, hour);
+            out.push(b':');
+            push_padded::<2>(out, minute);
+            out.push(b':');
+            push_padded::<2>(out, second);
+            out.push(b'.');
+            push_padded::<9>(out, nanos);
+            if offset_minutes == 0 {
+                out.push(b'Z');
+            } else {
+                let abs_min = u32::from(offset_minutes.unsigned_abs());
+                out.push(if offset_minutes > 0 { b'+' } else { b'-' });
+                push_padded::<2>(out, abs_min / 60);
+                out.push(b':');
+                push_padded::<2>(out, abs_min % 60);
+            }
+            return;
+        }
         if offset_minutes == 0 {
             drop(write!(
                 out,
@@ -340,6 +367,16 @@ impl Timestamp {
             ));
         }
     }
+}
+
+/// Appends `v` as exactly `N` zero-padded decimal digits (callers keep `v < 10^N`).
+fn push_padded<const N: usize>(out: &mut Vec<u8>, mut v: u32) {
+    let mut digits = [b'0'; N];
+    for d in digits.iter_mut().rev() {
+        *d = b'0' + u8::try_from(v % 10).unwrap_or(0);
+        v /= 10;
+    }
+    out.extend_from_slice(&digits);
 }
 
 fn parse_u32(digits: &[u8]) -> Option<u32> {
@@ -3678,6 +3715,129 @@ mod tests {
                 "2026-03-01T12:34:56.123456789Z full-nano\n",
             )
         );
+    }
+
+    /// The `write!`-based formatter `write_rfc3339_nano_fixed` used before its
+    /// digit-by-digit fast path (kept verbatim as the reference).
+    fn reference_rfc3339_nano_fixed(t: Timestamp) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut out = Vec::new();
+        let offset_minutes = t.offset_minutes.clamp(-1439, 1439);
+        let local_secs = t.secs.saturating_add(i64::from(offset_minutes) * 60);
+        let days = local_secs.div_euclid(86_400);
+        let sod = u32::try_from(local_secs.rem_euclid(86_400)).unwrap_or(0);
+        let (year, month, day) = civil_from_days(days);
+        let hour = sod / 3600;
+        let minute = (sod % 3600) / 60;
+        let second = sod % 60;
+        let nanos = t.nanos.min(999_999_999);
+        if offset_minutes == 0 {
+            drop(write!(
+                out,
+                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z"
+            ));
+        } else {
+            let sign = if offset_minutes > 0 { '+' } else { '-' };
+            let abs_min = offset_minutes.unsigned_abs();
+            let off_h = abs_min / 60;
+            let off_m = abs_min % 60;
+            drop(write!(
+                out,
+                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}{sign}{off_h:02}:{off_m:02}"
+            ));
+        }
+        out
+    }
+
+    /// The fast path is byte-identical to the `write!` reference across years 0..=9999
+    /// and beyond (fallback), every offset (including out-of-range ones that clamp),
+    /// and nanosecond edge values; output also appends to existing bytes.
+    #[test]
+    fn rfc3339_nano_fixed_fast_path_matches_write_reference() {
+        // 0000-01-01T00:00:00Z and the last second of 9999.
+        let (min4, max4) = (-62_167_219_200i64, 253_402_300_799i64);
+        let mut secs: Vec<i64> = (0..20_000i64)
+            .map(|i| min4 + i * ((max4 - min4) / 20_000) + i * 7919)
+            .collect();
+        secs.extend([
+            min4 - 1,
+            min4,
+            min4 + 86_399,
+            -1,
+            0,
+            1,
+            951_782_400,
+            1_796_637_600,
+            max4,
+            max4 + 1,
+            i64::MIN,
+            i64::MAX,
+        ]);
+        let offsets: Vec<i16> = (-1439..=1439i16)
+            .step_by(37)
+            .chain([
+                0,
+                1,
+                -1,
+                59,
+                -60,
+                330,
+                -570,
+                1439,
+                -1439,
+                1440,
+                -1440,
+                i16::MIN,
+                i16::MAX,
+            ])
+            .collect();
+        let nanos = [
+            0u32,
+            1,
+            9,
+            10,
+            123_456_789,
+            500_000_000,
+            999_999_999,
+            1_000_000_000,
+            u32::MAX,
+        ];
+        let mut checked = 0usize;
+        for (i, &s) in secs.iter().enumerate() {
+            let offset_minutes = offsets[i % offsets.len()];
+            let nano = nanos[i % nanos.len()];
+            for offset_minutes in [offset_minutes, 0] {
+                let t = Timestamp {
+                    secs: s,
+                    nanos: nano,
+                    offset_minutes,
+                };
+                let mut got = b"prefix ".to_vec();
+                t.write_rfc3339_nano_fixed(&mut got);
+                let mut want = b"prefix ".to_vec();
+                want.extend_from_slice(&reference_rfc3339_nano_fixed(t));
+                assert_eq!(
+                    String::from_utf8_lossy(&got),
+                    String::from_utf8_lossy(&want),
+                    "secs {s} nanos {nano} offset {offset_minutes}"
+                );
+                checked += 1;
+            }
+        }
+        for &offset_minutes in &offsets {
+            for &nano in &nanos {
+                let t = Timestamp {
+                    secs: 1_796_637_600,
+                    nanos: nano,
+                    offset_minutes,
+                };
+                let mut got = Vec::new();
+                t.write_rfc3339_nano_fixed(&mut got);
+                assert_eq!(got, reference_rfc3339_nano_fixed(t));
+                checked += 1;
+            }
+        }
+        assert!(checked > 40_000);
     }
 
     #[test]
