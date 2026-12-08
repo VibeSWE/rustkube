@@ -173,6 +173,10 @@ pub(crate) struct HardSpread {
     min_domain: Sym,
     /// Second-smallest domain count (`criticalPaths[1]`), for nominee updates.
     min2: i64,
+    /// `selfMatchNum`: the constraint's selector matches the incoming pod's
+    /// own labels (`0`/`1`; pod-invariant, so computed once per cycle instead
+    /// of per node in Filter).
+    self_match: i64,
 }
 
 /// PreFilter state (lives in [`crate::ScheduleScratch`]).
@@ -226,6 +230,7 @@ impl PreFilterState {
             if c.hard {
                 self.hard.push(HardSpread {
                     idx: u32::try_from(i).unwrap_or(u32::MAX),
+                    self_match: i64::from(c.selector.matches(&pod.labels, cy.interner)),
                     ..HardSpread::default()
                 });
             }
@@ -808,8 +813,7 @@ fn sim_spread_ok(
         } else {
             critical_min
         };
-        let self_match = i64::from(c.selector.matches(&pod.labels, cy.interner));
-        if match_num + self_match - min_match > i64::from(c.max_skew) {
+        if match_num + h.self_match - min_match > i64::from(c.max_skew) {
             return false;
         }
     }
@@ -1089,8 +1093,7 @@ fn filter_spread(
         } else {
             critical_min
         };
-        let self_match = i64::from(c.selector.matches(&pod.labels, cy.interner));
-        if match_num + self_match - min_match > i64::from(c.max_skew) {
+        if match_num + h.self_match - min_match > i64::from(c.max_skew) {
             return Some(FailReason::SpreadConstraintsNotMatch);
         }
     }
