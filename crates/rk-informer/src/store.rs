@@ -807,7 +807,14 @@ impl<T: ResourceObject> WriterState<T> {
         // builds two B-trees instead of four.
         let mut next_by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket<T>>> = BTreeMap::new();
         let mut next_len: usize = 0;
-        let mut index_keys: Vec<(ObjectKey, bool)> = Vec::with_capacity(incoming.len());
+        // Keys for the secondary-index rebuild; not materialized at all when
+        // no secondary index is registered.
+        let track_index_keys = !self.indexes.is_empty();
+        let mut index_keys: Vec<(ObjectKey, bool)> = if track_index_keys {
+            Vec::with_capacity(incoming.len())
+        } else {
+            Vec::new()
+        };
 
         // Delta ORDER is part of the contract: every relist delta that
         // INSTALLS state is delivered before any delta that WITHDRAWS it, so a
@@ -846,12 +853,14 @@ impl<T: ResourceObject> WriterState<T> {
             } else {
                 Arc::clone(key.namespace_arc())
             };
-            let canonical_key =
-                ObjectKey::from_arcs(Arc::clone(&ns_arc), Arc::clone(key.name_arc()));
+            let name_arc = Arc::clone(key.name_arc());
+            let canonical_key = track_index_keys
+                .then(|| ObjectKey::from_arcs(Arc::clone(&ns_arc), Arc::clone(&name_arc)));
             let bucket = next_by_ns.entry(ns_arc).or_default();
-            Arc::make_mut(bucket)
-                .insert(Arc::clone(canonical_key.name_arc()), Arc::clone(&final_obj));
-            index_keys.push((canonical_key, retained_old));
+            Arc::make_mut(bucket).insert(name_arc, final_obj);
+            if let Some(canonical_key) = canonical_key {
+                index_keys.push((canonical_key, retained_old));
+            }
             next_len = next_len.saturating_add(1);
         }
 
