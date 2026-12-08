@@ -545,6 +545,34 @@ impl ExportPlanner<'_> {
         }
     }
 
+    /// F-044: one stored `APIService` as its upstream storage value, or the
+    /// recorded reject / skip (server-managed local registrations) and `None`.
+    fn api_service_value(
+        &mut self,
+        kv: &ExportKv,
+        key: &str,
+        ns: &str,
+        name: &str,
+    ) -> Option<Vec<u8>> {
+        match decode_typed::<APIService>(&kv.value) {
+            Ok((svc, d)) => {
+                if let Err(e) = check_meta(&d.meta, ns, name) {
+                    self.reject(key, e, false);
+                    return None;
+                }
+                if let Some(reason) = server_managed_api_service(&svc) {
+                    self.skip(key, reason);
+                    return None;
+                }
+                Some(d.value)
+            }
+            Err(e) => {
+                self.reject(key, e, false);
+                None
+            }
+        }
+    }
+
     fn process_builtin(&mut self, kv: &ExportKv, key: &str, def: &ResourceDef) {
         let rest = key.get(def.prefix.len()..).unwrap_or_default();
         let (ns, name) = match split_rest(rest, def.namespaced) {
@@ -611,23 +639,12 @@ impl ExportPlanner<'_> {
                     return;
                 }
             },
-            ResourceId::ApiServices => match decode_typed::<APIService>(&kv.value) {
-                Ok((svc, d)) => {
-                    if let Err(e) = check_meta(&d.meta, ns, name) {
-                        self.reject(key, e, false);
-                        return;
-                    }
-                    if let Some(reason) = server_managed_api_service(&svc) {
-                        self.skip(key, reason);
-                        return;
-                    }
-                    d.value
-                }
-                Err(e) => {
-                    self.reject(key, e, false);
+            ResourceId::ApiServices => {
+                let Some(v) = self.api_service_value(kv, key, ns, name) else {
                     return;
-                }
-            },
+                };
+                v
+            }
             ResourceId::StorageClasses => match decode_typed::<StorageClass>(&kv.value) {
                 Ok((sc, d)) => {
                     if sc.provisioner == LOCAL_CSI_DRIVER {
