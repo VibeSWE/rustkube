@@ -760,6 +760,10 @@ def conformance_verdicts(rc_path: Path, run_dir: Path) -> dict[str, Any]:
         reasons.append(f"{total} specs in results.json, expected {CONFORMANCE_TOTAL}")
     if status.get("notrun"):
         reasons.append(f"{status['notrun']} spec(s) without a disposition (notrun)")
+    if status.get("interrupted"):
+        reasons.append(f"{status['interrupted']} spec(s) interrupted (suite/slice did not finish)")
+    if status.get("unscheduled"):
+        reasons.append(f"{status['unscheduled']} spec(s) outside the run's scope (unscheduled)")
     v70 = v100 = "INCOMPLETE" if reasons else ""
     if not reasons:
         ok70 = regressions == 0 and status.get("passed", 0) >= CONFORMANCE_MIN_70

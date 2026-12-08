@@ -8,6 +8,7 @@ committed file in this directory, tools/colab-offload/ and docs/process/."""
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -171,6 +172,12 @@ class GatesTest(unittest.TestCase):
                            self._line("dddddddd", 400, 0, status="stopped")])
         self.assertIn("conformance-70: not yet", out)
 
+    def test_incomplete_lines_never_count(self) -> None:
+        inc = "2026-01-01\teeeeeeee\t462/462\tregressions=-\tnew=-\tmode=full\tstatus=incomplete\tdir=d"
+        out = self._gates([inc, inc.replace("eeeeeeee", "ffffffff")])
+        self.assertIn("conformance-70: not yet (0 full run(s)", out)
+        self.assertIn("latest full run 0/462", out)
+
     def test_hundred_needs_same_build(self) -> None:
         out = self._gates([self._line("aaaaaaaa", 462, 0)])
         self.assertIn("1 of 2: confirm with a second full run on aaaaaaaa", out)
@@ -192,13 +199,109 @@ class AnalyzeTest(unittest.TestCase):
         "[sig-b] brand new [Conformance]",
     ]
 
-    def _junit(self, cases: dict[str, str]) -> str:
+    def _junit(self, cases: dict[str, str], special: str = "") -> str:
         xs = []
         for name, st in cases.items():
             n = name.replace("&", "&amp;").replace('"', "&quot;")
-            body = {"passed": "", "failed": '<failure message="boom">trace</failure>', "skipped": "<skipped/>"}[st]
-            xs.append(f'<testcase name="[It] {n}" time="1.5">{body}</testcase>')
-        return '<?xml version="1.0"?><testsuites><testsuite>' + "".join(xs) + "</testsuite></testsuites>"
+            body = {"passed": "", "failed": '<failure message="boom">trace</failure>', "skipped": "<skipped/>",
+                    "interrupted": '<error message="interrupted by User" type="interrupted"></error>'}[st]
+            xs.append(f'<testcase name="[It] {n}" status="{st}" time="1.5">{body}</testcase>')
+        props = f'<properties><property name="SpecialSuiteFailureReason" value="{special}"></property></properties>'
+        return '<?xml version="1.0"?><testsuites><testsuite>' + props + "".join(xs) + "</testsuite></testsuites>"
+
+    def _setup(self, root: pathlib.Path, meta: str = "", slices: dict[str, list[str]] | None = None):
+        nb, tools, out = root / "nightly", root / "tools", root / "nightly" / "2026-01-02-bbbbbbbb"
+        (tools / "slices").mkdir(parents=True)
+        (out / "slices").mkdir(parents=True)
+        for sl, ids in (slices or {"s00": self.IDS}).items():
+            (tools / "slices" / f"{sl}.ids").write_text("\n".join(ids) + "\n")
+        (tools / "multinode.txt").write_text(self.IDS[3] + "\n")
+        (tools / "vacuous.txt").write_text("")
+        (nb / "pass-ledger.txt").write_text(self.IDS[1] + "\n" + self.IDS[2] + "\n")
+        (out / "META").write_text("DATE=2026-01-02\nSHA8=bbbbbbbb\nSHA=" + "b" * 40 + "\n" + meta)
+        (out / "ledger.toml").write_text("".join(f'[[tests]]\nid = "{i}"\n' for i in self.IDS))
+        return nb, tools, out
+
+    def _analyze(self, nb, tools, out, mode="full", status="complete") -> str:
+        r = run([sys.executable, "-I", str(HERE / "nightly-analyze.py"), str(out), str(nb), str(tools), mode, status])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.decode().strip()
+
+    def _write(self, out, sl, cases, special=""):
+        (out / "slices" / sl).mkdir(parents=True, exist_ok=True)
+        (out / "slices" / sl / "junit_01.xml").write_text(self._junit(cases, special))
+
+    def _statuses(self, out) -> dict[str, str]:
+        return {r["id"]: r["status"] for r in json.loads((out / "results.json").read_text())}
+
+    def test_negative_interrupted_suite_is_incomplete_and_never_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d))
+            ledger_before = (nb / "pass-ledger.txt").read_text()
+            # The suite was interrupted: the spec it was running is "interrupted", the ones it never
+            # reached are reported as skipped. Neither is a result.
+            self._write(out, "s00", {self.IDS[0]: "passed", self.IDS[1]: "interrupted", self.IDS[2]: "skipped",
+                                     self.IDS[3]: "skipped"}, special="Interrupted by User")
+            line = self._analyze(nb, tools, out)
+            self.assertTrue(line.startswith("INCOMPLETE=slices-all+interrupted-3 "), line)
+            self.assertNotIn("REGRESSIONS=", line)
+            st = self._statuses(out)
+            self.assertEqual([st[i] for i in self.IDS], ["passed", "interrupted", "interrupted", "interrupted"])
+            diff = (out / "diff.txt").read_text()
+            self.assertNotIn("REGRESSION\t", diff)
+            self.assertIn("INCOMPLETE_SLICE\ts00\tsuite: Interrupted by User", diff)
+            self.assertIn("**Result: INCOMPLETE", (out / "summary.md").read_text())
+            self.assertEqual((nb / "pass-ledger.txt").read_text(), ledger_before)
+
+    def test_negative_spec_interrupted_alone_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d))
+            self._write(out, "s00", {self.IDS[0]: "passed", self.IDS[1]: "interrupted", self.IDS[2]: "passed",
+                                     self.IDS[3]: "passed"})
+            self.assertTrue(self._analyze(nb, tools, out).startswith("INCOMPLETE=interrupted-1 "))
+
+    def test_negative_missing_result_or_slice_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d), slices={"s00": self.IDS[:2], "s01": self.IDS[2:]})
+            self._write(out, "s00", {self.IDS[0]: "passed"})  # IDS[1] has no result; s01 never wrote JUnit
+            line = self._analyze(nb, tools, out)
+            self.assertTrue(line.startswith("INCOMPLETE=slices-s01+interrupted-2+notrun-1 "), line)
+            self.assertEqual(self._statuses(out)[self.IDS[1]], "notrun")
+
+    def test_negative_harness_marked_slice_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d), meta="INCOMPLETE_SLICES=s00 \n")
+            self._write(out, "s00", {i: "passed" for i in self.IDS})
+            self.assertTrue(self._analyze(nb, tools, out).startswith("INCOMPLETE=slices-all "))
+            self.assertFalse((out / "diff.txt").read_text().count("REGRESSION\t"))
+
+    def test_negative_requested_status_not_complete(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d))
+            self._write(out, "s00", {i: "passed" for i in self.IDS})
+            self.assertTrue(self._analyze(nb, tools, out, status="stopped").startswith("INCOMPLETE=status-stopped "))
+
+    def test_partial_scope_excludes_unscheduled_slices_only(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d), meta="SLICES=s00\n",
+                                         slices={"s00": self.IDS[:2], "s01": self.IDS[2:]})
+            self._write(out, "s00", {self.IDS[0]: "passed", self.IDS[1]: "passed"})
+            self.assertEqual(self._analyze(nb, tools, out, mode="partial"), "PASS=2 RAN=2 REGRESSIONS=0 NEW=2")
+            self.assertEqual(self._statuses(out)[self.IDS[2]], "unscheduled")
+
+    def test_multinode_specs_count_on_a_two_node_venue(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            cases = {self.IDS[0]: "passed", self.IDS[1]: "passed", self.IDS[2]: "passed", self.IDS[3]: "failed"}
+            nb, tools, out = self._setup(root)
+            self._write(out, "s00", cases)
+            self.assertEqual(self._analyze(nb, tools, out), "PASS=3 RAN=4 REGRESSIONS=0 NEW=3")
+            self.assertEqual(self._statuses(out)[self.IDS[3]], "multinode")
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d), meta="TOPOLOGY=two-node (server + agent)\n")
+            self._write(out, "s00", cases)
+            self._analyze(nb, tools, out)
+            self.assertEqual(self._statuses(out)[self.IDS[3]], "failed")
 
     def test_regressions_and_ledger(self) -> None:
         with tempfile.TemporaryDirectory() as d:
