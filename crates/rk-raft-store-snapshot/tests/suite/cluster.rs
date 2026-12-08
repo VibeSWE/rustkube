@@ -116,7 +116,7 @@ fn three_voters_restore_identically_and_know_their_peers() {
         let e = open_restored_single_voter(d, wal_cfg(), RaftConfig::default()).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
         assert!(e.detail().contains("HA Raft server"), "{e}");
-        // The restore's empty `rk-wal/` is still empty: the refusal touched nothing.
+        // The restore's empty `store/wal/` is still empty: the refusal touched nothing.
         assert_eq!(
             fs::read_dir(d.join(WAL_SUBDIR)).unwrap().count(),
             0,
