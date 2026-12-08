@@ -672,6 +672,12 @@ impl AuthenticatorChain {
 /// Renders a `TokenReview` response for `result`: failures carry only the
 /// generic [`AuthErrorKind::public_token_review_message`](crate::AuthErrorKind::public_token_review_message),
 /// never internal verifier or storage diagnostics.
+///
+/// F-079 (WON'T FIX, intentional divergence): upstream's TokenReview REST
+/// handler copies the authenticator chain's `err.Error()` into
+/// `status.error`, which can carry storage and verifier internals. RustKube
+/// keeps the generic per-kind text on purpose; `authenticated` and the HTTP
+/// status are upstream-identical, and clients do not parse the text.
 #[must_use]
 pub fn token_review_response(review: &TokenReview, result: AuthResult<AuthOutcome>) -> TokenReview {
     let mut resp = review.clone();
