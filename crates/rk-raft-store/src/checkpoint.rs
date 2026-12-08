@@ -332,6 +332,30 @@ pub fn decode_checkpoint(buf: &[u8]) -> core::result::Result<Checkpoint, CodecEr
     })
 }
 
+/// Length of one in-place hard-state mark slot (`crate::ha::persist`, design C of the
+/// HA durability ledger): a whole 4 KiB block, so the two slots never share a sector.
+pub const MARK_SLOT_LEN: usize = 4096;
+/// Length of the two-slot mark file ([`CheckpointStore::read_mark_slots`]).
+pub const MARK_FILE_LEN: usize = 2 * MARK_SLOT_LEN;
+/// [`MARK_FILE_LEN`] as a file length.
+const MARK_FILE_LEN_U64: u64 = 2 * 4096;
+/// Name of [`DirCheckpointStore`]'s mark file (never a checkpoint name: listing, pruning
+/// and the `.tmp` sweep ignore it).
+pub const MARK_FILE_NAME: &str = "hard-state.marks";
+/// Temporary name the zero-filled mark file is created under before its `rename`.
+const MARK_TMP_NAME: &str = "hard-state.marks.tmp";
+
+/// Byte offset of mark slot `slot` for a `len`-byte write, refusing anything outside it.
+fn mark_slot_offset(slot: u8, len: usize) -> io::Result<u64> {
+    if slot > 1 || len > MARK_SLOT_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mark slot write out of range",
+        ));
+    }
+    Ok(u64::from(slot) * 4096)
+}
+
 /// Where checkpoints live. Implementations must make [`Self::publish`] **atomic and
 /// durable**: after `Ok`, a power cut never loses the checkpoint; after an error or a
 /// crash mid-call, [`Self::list`] shows either nothing new or the complete checkpoint.
@@ -381,6 +405,26 @@ pub trait CheckpointStore {
     fn sweep_tmp(&mut self) -> io::Result<()> {
         Ok(())
     }
+    /// `true` when this store holds the two in-place hard-state mark slots
+    /// ([`Self::read_mark_slots`], [`Self::write_mark_slot`]). Default: `false` — the HA
+    /// writer then keeps publishing its watermark through the sidecar ([`Self::publish`]).
+    fn supports_mark_slots(&self) -> bool {
+        false
+    }
+    /// The whole mark file ([`MARK_FILE_LEN`] bytes when intact), or `Ok(None)` when it
+    /// does not exist. Never creates or modifies anything. Default: `Ok(None)`.
+    fn read_mark_slots(&mut self) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    /// Durably writes `bytes` (`<=` [`MARK_SLOT_LEN`]) **in place** at the start of slot
+    /// `slot` (`0` or `1`) and returns only once they are durable. The first write
+    /// creates the zero-filled file durably first (tmp, `fsync`, `rename`,
+    /// `fsync(dir)`); every later write is one in-place write + `fdatasync`, never
+    /// touching the other slot. A crash mid-write may tear only this slot. Default:
+    /// `Unsupported`.
+    fn write_mark_slot(&mut self, _slot: u8, _bytes: &[u8]) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 impl<C: CheckpointStore + ?Sized> CheckpointStore for &mut C {
@@ -411,6 +455,37 @@ impl<C: CheckpointStore + ?Sized> CheckpointStore for &mut C {
     fn sweep_tmp(&mut self) -> io::Result<()> {
         (**self).sweep_tmp()
     }
+    fn supports_mark_slots(&self) -> bool {
+        (**self).supports_mark_slots()
+    }
+    fn read_mark_slots(&mut self) -> io::Result<Option<Vec<u8>>> {
+        (**self).read_mark_slots()
+    }
+    fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> io::Result<()> {
+        (**self).write_mark_slot(slot, bytes)
+    }
+}
+
+/// Every file a cold copy of `store` must carry, in restore order: the mark file
+/// ([`MARK_FILE_NAME`]) first when it exists, then every published checkpoint
+/// ([`checkpoint_file_name`]) by ascending index. The HA hard-state sidecar
+/// (`crate::ha::persist::HARD_STATE_INDEX`, `u64::MAX`) therefore comes last, so a
+/// restore that follows this order never makes an `"HK"` sidecar visible before the mark
+/// file it requires. In-flight `.tmp` files are never listed.
+///
+/// This is the one shared list for backup / restore tooling: the mark file is not a
+/// checkpoint ([`CheckpointStore::list`] never returns it), so a copy of only the listed
+/// checkpoints drops it, and an `"HK"` replica restored from that copy fails closed
+/// (`CheckpointCorrupt`). `crate::ha::backup::copy_snapshot_store` copies exactly these.
+pub fn durable_file_names(store: &mut dyn CheckpointStore) -> io::Result<Vec<String>> {
+    let mut indexes = store.list()?;
+    indexes.sort_unstable();
+    let mut names = Vec::with_capacity(indexes.len() + 1);
+    if store.read_mark_slots()?.is_some() {
+        names.push(MARK_FILE_NAME.to_owned());
+    }
+    names.extend(indexes.into_iter().map(|i| checkpoint_file_name(i, false)));
+    Ok(names)
 }
 
 /// Payload of the `io::Error` a [`CheckpointStore::publish`] returns when it failed
@@ -479,6 +554,8 @@ fn is_too_large(e: &io::Error) -> bool {
 pub struct MemCheckpointStore {
     files: std::collections::BTreeMap<u64, Vec<u8>>,
     owner: u64,
+    /// The two-slot mark file ([`CheckpointStore::read_mark_slots`]), if created.
+    marks: Option<Vec<u8>>,
 }
 
 impl Clone for MemCheckpointStore {
@@ -487,6 +564,7 @@ impl Clone for MemCheckpointStore {
         MemCheckpointStore {
             files: self.files.clone(),
             owner: 0,
+            marks: self.marks.clone(),
         }
     }
 }
@@ -495,6 +573,16 @@ impl MemCheckpointStore {
     /// Mutable raw bytes of a checkpoint (corruption tests).
     pub fn bytes_mut(&mut self, index: u64) -> Option<&mut Vec<u8>> {
         self.files.get_mut(&index)
+    }
+
+    /// Mutable raw bytes of the mark file (torn-write / corruption tests).
+    pub fn marks_mut(&mut self) -> Option<&mut Vec<u8>> {
+        self.marks.as_mut()
+    }
+
+    /// Deletes the mark file (deletion tests).
+    pub fn remove_marks(&mut self) {
+        self.marks = None;
     }
 }
 
@@ -532,6 +620,22 @@ impl CheckpointStore for MemCheckpointStore {
     }
     fn remove(&mut self, index: u64) -> io::Result<()> {
         self.files.remove(&index);
+        Ok(())
+    }
+    fn supports_mark_slots(&self) -> bool {
+        true
+    }
+    fn read_mark_slots(&mut self) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.marks.clone())
+    }
+    fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> io::Result<()> {
+        let off = usize::try_from(mark_slot_offset(slot, bytes.len())?)
+            .map_err(|_overflow| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let file = self.marks.get_or_insert_with(|| vec![0u8; MARK_FILE_LEN]);
+        let dst = file
+            .get_mut(off..off + bytes.len())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        dst.copy_from_slice(bytes);
         Ok(())
     }
 }
@@ -579,6 +683,8 @@ pub struct DirCheckpointStore {
     dir: PathBuf,
     fd: OwnedFd,
     owner: u64,
+    /// The mark file, opened read-write on the first [`CheckpointStore::write_mark_slot`].
+    mark: Option<File>,
 }
 
 /// [`DirCheckpointStore::open_with`] options.
@@ -644,6 +750,7 @@ impl DirCheckpointStore {
             dir: display.into(),
             fd,
             owner: 0,
+            mark: None,
         };
         store
             .sync_dir()
@@ -690,6 +797,49 @@ impl DirCheckpointStore {
     fn sync_dir(&self) -> io::Result<()> {
         Ok(rustix::fs::fsync(&self.fd)?)
     }
+
+    /// Opens the existing mark file read-write, or creates it zero-filled and durable
+    /// (tmp + `sync_all` + `rename` + `fsync(dir)`, so it never exists with a partial
+    /// length). An existing file of any other length or type is refused (`InvalidData`).
+    fn open_or_create_marks(&self) -> io::Result<File> {
+        let rw = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match rustix::fs::openat(&self.fd, MARK_FILE_NAME, rw, Mode::empty()) {
+            Ok(fd) => return checked_mark_file(File::from(fd)),
+            Err(e) if e == rustix::io::Errno::NOENT => {}
+            Err(e) => return Err(e.into()),
+        }
+        // A `.tmp` left by a crashed creation is never read: replace it.
+        match self.unlink(MARK_TMP_NAME) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut tmp = File::from(rustix::fs::openat(
+            &self.fd,
+            MARK_TMP_NAME,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?);
+        tmp.write_all(&[0u8; MARK_FILE_LEN])?;
+        tmp.sync_all()?;
+        drop(tmp);
+        rustix::fs::renameat(&self.fd, MARK_TMP_NAME, &self.fd, MARK_FILE_NAME)?;
+        self.sync_dir()?;
+        let fd = rustix::fs::openat(&self.fd, MARK_FILE_NAME, rw, Mode::empty())?;
+        checked_mark_file(File::from(fd))
+    }
+}
+
+/// `f` if it is a regular file of exactly [`MARK_FILE_LEN`] bytes, else `InvalidData`.
+fn checked_mark_file(f: File) -> io::Result<File> {
+    let m = f.metadata()?;
+    if !m.is_file() || m.len() != MARK_FILE_LEN_U64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "hard-state mark file is not a regular file of the mark length",
+        ));
+    }
+    Ok(f)
 }
 
 impl CheckpointStore for DirCheckpointStore {
@@ -821,6 +971,38 @@ impl CheckpointStore for DirCheckpointStore {
             self.sync_dir()?;
         }
         Ok(())
+    }
+
+    fn supports_mark_slots(&self) -> bool {
+        true
+    }
+
+    fn read_mark_slots(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let fd = match rustix::fs::openat(&self.fd, MARK_FILE_NAME, FILE_RDONLY, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(e) if e == rustix::io::Errno::NOENT => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let f = checked_mark_file(File::from(fd))?;
+        let mut buf = Vec::with_capacity(MARK_FILE_LEN);
+        f.take(MARK_FILE_LEN_U64.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        Ok(Some(buf))
+    }
+
+    fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt as _;
+        let off = mark_slot_offset(slot, bytes.len())?;
+        if self.mark.is_none() {
+            self.mark = Some(self.open_or_create_marks()?);
+        }
+        let Some(f) = self.mark.as_ref() else {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
+        f.write_all_at(bytes, off)?;
+        // In place inside a preallocated file: no size or name change, so `fdatasync`
+        // makes it durable without a directory `fsync`.
+        f.sync_data()
     }
 }
 
@@ -1199,6 +1381,80 @@ mod tests {
         s.publish(9, &encode(&meta(9), &[])).unwrap();
         assert_eq!(fs::read(&chk).unwrap(), durable);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Design C mark slots on a real directory: created zero-filled on the first write,
+    /// written in place (the other slot untouched), invisible to listing and the `.tmp`
+    /// sweep, and an existing file of the wrong length is refused, never resized.
+    #[test]
+    fn dir_mark_slots_write_in_place_and_stay_out_of_the_listing() {
+        let dir = std::env::temp_dir().join(format!("rk-raft-ckpt-marks-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let mut s = DirCheckpointStore::open_with(&dir, VOLATILE_OK).unwrap();
+        assert!(s.supports_mark_slots());
+        assert_eq!(s.read_mark_slots().unwrap(), None);
+        // A `.tmp` of a crashed creation is replaced, never read.
+        fs::write(dir.join(MARK_TMP_NAME), b"junk").unwrap();
+        s.write_mark_slot(1, b"second").unwrap();
+        assert!(!dir.join(MARK_TMP_NAME).exists());
+        s.write_mark_slot(0, b"first").unwrap();
+        let file = s.read_mark_slots().unwrap().unwrap();
+        assert_eq!(file.len(), MARK_FILE_LEN);
+        assert_eq!(&file[..5], b"first");
+        assert!(file[5..MARK_SLOT_LEN].iter().all(|&b| b == 0));
+        assert_eq!(&file[MARK_SLOT_LEN..MARK_SLOT_LEN + 6], b"second");
+        assert!(file[MARK_SLOT_LEN + 6..].iter().all(|&b| b == 0));
+        // In place: rewriting slot 0 leaves slot 1 alone.
+        s.write_mark_slot(0, b"FIRST").unwrap();
+        let again = s.read_mark_slots().unwrap().unwrap();
+        assert_eq!(&again[..5], b"FIRST");
+        assert_eq!(&again[MARK_SLOT_LEN..], &file[MARK_SLOT_LEN..]);
+        assert!(s.write_mark_slot(2, b"x").is_err());
+        assert!(s.write_mark_slot(0, &[1u8; MARK_SLOT_LEN + 1]).is_err());
+        s.sweep_tmp().unwrap();
+        assert!(s.list().unwrap().is_empty());
+        // A reopened handle reads the same bytes.
+        drop(s);
+        let mut s = DirCheckpointStore::open_with(&dir, VOLATILE_OK).unwrap();
+        assert_eq!(s.read_mark_slots().unwrap().unwrap(), again);
+        // A mark file of another length (truncated by hand) is refused, never resized.
+        drop(s);
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(MARK_FILE_NAME))
+            .unwrap();
+        f.set_len(100).unwrap();
+        drop(f);
+        let mut s = DirCheckpointStore::open_with(&dir, VOLATILE_OK).unwrap();
+        assert_eq!(
+            s.read_mark_slots().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            s.write_mark_slot(0, b"x").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The in-memory mark slots behave like the directory's, and a clone (a crash image)
+    /// carries them.
+    #[test]
+    fn mem_mark_slots_match_the_directory_semantics() {
+        let mut s = MemCheckpointStore::default();
+        assert!(s.supports_mark_slots());
+        assert_eq!(s.read_mark_slots().unwrap(), None);
+        s.write_mark_slot(1, b"b").unwrap();
+        s.write_mark_slot(0, b"a").unwrap();
+        let file = s.read_mark_slots().unwrap().unwrap();
+        assert_eq!(file.len(), MARK_FILE_LEN);
+        assert_eq!((file[0], file[MARK_SLOT_LEN]), (b'a', b'b'));
+        assert!(s.write_mark_slot(2, b"x").is_err());
+        let mut image = s.clone();
+        assert_eq!(image.read_mark_slots().unwrap(), Some(file));
+        image.remove_marks();
+        assert_eq!(image.read_mark_slots().unwrap(), None);
+        assert!(s.list().unwrap().is_empty());
     }
 
     #[test]

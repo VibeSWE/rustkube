@@ -3,3 +3,9 @@ test-threads = "num-cpus"
 slow-timeout = { period = "30s", terminate-after = 4 }
 status-level = "pass"
 final-status-level = "flaky"
+
+# rk-raft-store VM crash rig (`#[ignore]`, tools/raft-crash-rig/run.sh): kill -9 sweeps,
+# power-loss replays and the 10 min soak run far past the default 2 min cap.
+[[profile.default.overrides]]
+filter = 'package(rk-raft-store) & test(/^ha::durability::tests::(kill9_at_every|power_loss_at_every|three_voter_kill9)/)'
+slow-timeout = { period = "300s", terminate-after = 96 }

@@ -59,7 +59,7 @@ pub use crate::checkpoint::{
     AmbiguousPublish, CHECKPOINT_FLAG_TTLS, CHECKPOINT_VERSION, CHECKPOINT_VERSION_V1,
     CHECKPOINT_VERSION_V2, Checkpoint, CheckpointMeta, CheckpointStore, DirCheckpointOptions,
     DirCheckpointStore, LoadedCheckpoints, MemCheckpointStore, ambiguous_publish,
-    decode_checkpoint, encode_checkpoint, is_ambiguous_publish, load_latest,
+    decode_checkpoint, durable_file_names, encode_checkpoint, is_ambiguous_publish, load_latest,
 };
 pub use crate::codec::{BatchMutation, CodecError, EntryKind, LogEntry, PutEntry};
 pub use crate::error::{Error, ErrorKind, Result};

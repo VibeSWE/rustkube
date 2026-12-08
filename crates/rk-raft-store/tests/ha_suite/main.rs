@@ -56,6 +56,10 @@
 //!   learner, `P2-4` lineage-free sidecar never bypassing damaged-WAL rejection, `P2-5`
 //!   runtime `RingFull` floor refresh resealing an above-cap local snapshot, `P2-6` WAL
 //!   limits validated before any corrupt checkpoint is removed);
+//! * [`backup`] — cold backup / restore of 3-voter stores through
+//!   `ha::backup::copy_snapshot_store`: the design-C `hard-state.marks` file travels
+//!   with the `"HK"` sidecar, an `"HL"`-only backup still restores (and upgrades), and a
+//!   copy that drops the mark file under `"HK"` fails closed (`CheckpointCorrupt`);
 //! * [`regress_r15`] — Astra 6.2 R15 findings, closed by construction in R16 (`P1-1`
 //!   unreleased `"HV"` / `"HW"` sidecars and lineage-free authoritative or wire HA
 //!   snapshots fail closed without touching the WAL, `P1-2` only an unassigned joining
@@ -81,6 +85,7 @@
     missing_docs
 )]
 
+mod backup;
 mod catchup;
 mod dst;
 mod forward;

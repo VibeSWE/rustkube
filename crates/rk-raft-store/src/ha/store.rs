@@ -1301,6 +1301,20 @@ impl<C: CheckpointStore> CheckpointStore for LazyCkpts<'_, C> {
     fn sweep_tmp(&mut self) -> std::io::Result<()> {
         self.locked().sweep_tmp()
     }
+    // The mark-slot methods forward too: the trait defaults would silently report "no
+    // mark slots" for a store that has them (only the WAL thread calls them today).
+    fn supports_mark_slots(&self) -> bool {
+        match &self.guard {
+            Some(g) => g.supports_mark_slots(),
+            None => lock(self.store).supports_mark_slots(),
+        }
+    }
+    fn read_mark_slots(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        self.locked().read_mark_slots()
+    }
+    fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> std::io::Result<()> {
+        self.locked().write_mark_slot(slot, bytes)
+    }
 }
 
 /// Writes one job; a changed `(term, vote)` reaches the sidecar first (rare: the
@@ -1329,7 +1343,8 @@ enum Blocked {
 
 /// Writes queued jobs in order (dropping the ones a queued reset marker supersedes,
 /// [`superseded_jobs`]), publishes the watermark of everything written once
-/// (one sidecar publish per batch, not per job), then reports the batch. A `RingFull`
+/// (one watermark write per batch, not per job: an in-place mark-slot write, or a
+/// sidecar publish on a store without mark slots), then reports the batch. A `RingFull`
 /// is reported on **every** attempt that hits it — never suppressed while blocked — so
 /// each floor update or retry tick lets the replica release more (e.g. drop the older
 /// retained snapshot) or take the snapshot that frees the ring.

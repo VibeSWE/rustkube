@@ -283,7 +283,22 @@ CHECKPOINT_TMP_SUFFIX = ".tmp"
 # crc32c`), never a snapshot.
 HARD_STATE_INDEX = 2**64 - 1
 HARD_STATE_MAGIC = b"HL"
+# Design C (`rk_raft_store::ha::durability`): `"HK"` carries the same fields and
+# makes the two-slot mark file `hard-state.marks` (next to the sidecar, never a
+# checkpoint name) REQUIRED: Raft refuses to start an `"HK"` replica whose mark
+# file is missing, resized, of another version or has no valid slot.
+HARD_STATE_MAGIC_MARKS = b"HK"
+HARD_STATE_MAGICS = (HARD_STATE_MAGIC, HARD_STATE_MAGIC_MARKS)
 HARD_STATE_LEN = 2 + 5 * 8 + 4
+# `checkpoint::MARK_FILE_NAME` / `MARK_SLOT_LEN`; slot `g % 2` holds generation
+# `g` as `"WM" | version u16 (=1) | g u64 | mark_term u64 | mark_index u64
+# | lineage u64 | crc32c u32` (`persist::encode_mark_slot`), zero-padded.
+MARK_FILE_NAME = "hard-state.marks"
+MARK_SLOT_LEN = 4096
+MARK_FILE_LEN = 2 * MARK_SLOT_LEN
+MARK_SLOT_MAGIC = b"WM"
+MARK_SLOT_VERSION = 1
+MARK_REC_LEN = 2 + 2 + 4 * 8 + 4
 # Inner checkpoint magic of every decoded `RKHS` payload (`encode_checkpoint`).
 INNER_CHECKPOINT_MAGIC = b"RKCK"
 
@@ -341,12 +356,41 @@ def parse_checkpoint_name(name: str) -> tuple[int, bool] | None:
     return index, tmp
 
 
-def verify_hard_state_sidecar(path: Path, data: bytes) -> None:
-    """Fails closed unless `data` is a well-formed, CRC-valid `"HL"` sidecar."""
+def verify_hard_state_sidecar(path: Path, data: bytes) -> bytes:
+    """Fails closed unless `data` is a well-formed, CRC-valid `"HL"` / `"HK"`
+    sidecar; returns its magic."""
     check(len(data) == HARD_STATE_LEN, f"hard-state sidecar {path} has {len(data)} bytes (expected {HARD_STATE_LEN})")
-    check(data.startswith(HARD_STATE_MAGIC), f"hard-state sidecar {path} lacks the {HARD_STATE_MAGIC!r} magic")
+    check(data[:2] in HARD_STATE_MAGICS, f"hard-state sidecar {path} lacks the 'HL' / 'HK' magic")
     body, crc = data[:-4], int.from_bytes(data[-4:], "little")
     check(crc32c(body) == crc, f"hard-state sidecar {path} fails its CRC32C")
+    return data[:2]
+
+
+def verify_mark_file(path: Path, data: bytes) -> int:
+    """Fails closed exactly where `persist::load_marks` refuses to start (wrong
+    length, a slot of another format version, a slot holding the other slot's
+    generation parity, both slots corrupt); returns the number of valid slots."""
+    check(len(data) == MARK_FILE_LEN, f"hard-state mark file {path} has {len(data)} bytes (expected {MARK_FILE_LEN})")
+    valid = torn = 0
+    for slot in range(2):
+        raw = data[slot * MARK_SLOT_LEN : (slot + 1) * MARK_SLOT_LEN]
+        if not any(raw):
+            continue
+        version = int.from_bytes(raw[2:4], "little")
+        check(
+            raw[:2] != MARK_SLOT_MAGIC or version in (0, MARK_SLOT_VERSION),
+            f"hard-state mark file {path} slot {slot} has format version {version}",
+        )
+        rec = raw[:MARK_REC_LEN]
+        generation = int.from_bytes(rec[4:12], "little")
+        sealed = crc32c(rec[:-4]) == int.from_bytes(rec[-4:], "little")
+        if rec[:2] == MARK_SLOT_MAGIC and version == MARK_SLOT_VERSION and sealed and generation:
+            check(generation % 2 == slot, f"hard-state mark file {path} slot {slot} holds generation {generation}")
+            valid += 1
+        else:
+            torn += 1
+    check(torn < 2, f"both slots of hard-state mark file {path} are corrupt")
+    return valid
 
 
 # `rk_raft_store::ha::snapshot` envelope (`envelope` / `decode_snapshot_meta`),
@@ -608,7 +652,8 @@ def inspect_encrypted_store(
     PUBLISHED checkpoint is identified by its canonical file name
     (`checkpoint-<20 digits>.chk`, see `parse_checkpoint_name`) and MUST decode
     (`RKHS` envelope -> zstd -> `RKCK`), otherwise the gate fails closed; the
-    reserved hard-state sidecar index is verified as an `"HL"` sidecar instead;
+    reserved hard-state sidecar index is verified as an `"HL"` / `"HK"` sidecar
+    instead (an `"HK"` one also needs a valid `hard-state.marks`, design C);
     any other `*.chk` / `checkpoint-*` name fails closed. Other files that look
     compressed (`RKHS` / zstd magic) are decoded and scanned too (never
     evidence: Raft never loads them). Asserts ZERO plaintext
@@ -623,6 +668,9 @@ def inspect_encrypted_store(
         "wal_segments": 0,
         "checkpoints_decoded": 0,
         "hard_state_sidecars": 0,
+        "hk_sidecars": 0,
+        "hard_state_mark_files": 0,
+        "mark_slots_valid": 0,
         "checkpoint_tmp_files": 0,
         "files": 0,
         "envelope_found_in": [],
@@ -646,7 +694,11 @@ def inspect_encrypted_store(
                 summary["wal_segments"] += 1
             if path.parent == checkpoints_dir:
                 parsed = parse_checkpoint_name(name)
-                if parsed is None:
+                if parsed is None and name == MARK_FILE_NAME:
+                    # Design-C mark file: raw scan only (never a snapshot).
+                    summary["mark_slots_valid"] += verify_mark_file(path, data)
+                    summary["hard_state_mark_files"] += 1
+                elif parsed is None:
                     check(
                         not name.endswith(CHECKPOINT_SUFFIX) and not name.startswith(CHECKPOINT_NAME_PREFIX),
                         f"non-canonical checkpoint file name {path} (expected {CHECKPOINT_NAME_PREFIX}<20 digits>{CHECKPOINT_SUFFIX})",
@@ -659,7 +711,8 @@ def inspect_encrypted_store(
                     # In-flight `.tmp` write (never loaded; swept on open): raw scan only.
                     summary["checkpoint_tmp_files"] += 1
                 elif parsed[0] == HARD_STATE_INDEX:
-                    verify_hard_state_sidecar(path, data)
+                    if verify_hard_state_sidecar(path, data) == HARD_STATE_MAGIC_MARKS:
+                        summary["hk_sidecars"] += 1
                     summary["hard_state_sidecars"] += 1
                 else:
                     blobs.append(("decoded-checkpoint", decode_published_checkpoint(path, data, parsed[0])))
@@ -676,6 +729,10 @@ def inspect_encrypted_store(
                 )
                 if evidence and envelope_near_key(blob, secret_key):
                     summary["envelope_found_in"].append(f"{kind}:{path.relative_to(store_dir)}")
+    check(
+        summary["hk_sidecars"] == 0 or (summary["hard_state_mark_files"] == 1 and summary["mark_slots_valid"] > 0),
+        f"'HK' hard-state sidecar under {checkpoints_dir} without a valid {MARK_FILE_NAME} (the replica refuses to start)",
+    )
     check(summary["wal_segments"] > 0, f"no readable WAL segments under {wal_dir}")
     check(
         bool(summary["envelope_found_in"]),
@@ -1431,9 +1488,17 @@ def self_test_store_inspection(tmp: Path) -> None:
         # applied at `index`: Raft only loads it as `published(index)`.
         return encode_rkhs_snapshot(encode_rkck_checkpoint(5, index, [(key, value)]), index, 5)
 
-    def sidecar() -> bytes:
-        body = HARD_STATE_MAGIC + os.urandom(40)
+    def sidecar(magic: bytes = HARD_STATE_MAGIC) -> bytes:
+        body = magic + os.urandom(40)
         return body + crc32c(body).to_bytes(4, "little")
+
+    def mark_slot(generation: int, version: int = MARK_SLOT_VERSION) -> bytes:
+        body = MARK_SLOT_MAGIC + version.to_bytes(2, "little")
+        body += b"".join(v.to_bytes(8, "little") for v in (generation, 1, 7, 0))
+        return (body + crc32c(body).to_bytes(4, "little")).ljust(MARK_SLOT_LEN, b"\x00")
+
+    def mark_file(first: bytes, second: bytes) -> bytes:
+        return first + second
 
     def published(index: int) -> str:
         return f"{CHECKPOINT_NAME_PREFIX}{index:020}{CHECKPOINT_SUFFIX}"
@@ -1535,6 +1600,35 @@ def self_test_store_inspection(tmp: Path) -> None:
         (side_bad / "wal" / "seg-0000.wal").write_bytes(envelope_record)
         (side_bad / "checkpoints" / published(HARD_STATE_INDEX)).write_bytes(blob)
         expect_fail(side_bad, f"corrupt hard-state sidecar ({label})")
+
+    # Design C: an `"HK"` sidecar needs `hard-state.marks` with a valid slot,
+    # exactly as Raft refuses to start without it; one torn slot is a crash shape.
+    zero = bytes(MARK_SLOT_LEN)
+    torn = mark_slot(4)[:20].ljust(MARK_SLOT_LEN, b"\x00")
+    hk_cases: list[tuple[str, bytes | None, bool]] = [
+        ("ok", mark_file(mark_slot(2), mark_slot(3)), True),
+        ("one-torn", mark_file(torn, mark_slot(3)), True),
+        ("first-only", mark_file(zero, mark_slot(1)), True),
+        ("missing", None, False),
+        ("zeroed", mark_file(zero, zero), False),
+        ("both-torn", mark_file(torn, torn), False),
+        ("short", mark_file(mark_slot(2), mark_slot(3))[:MARK_SLOT_LEN], False),
+        ("unknown-version", mark_file(mark_slot(2, version=2), mark_slot(3)), False),
+        ("wrong-parity", mark_file(mark_slot(3), mark_slot(2)), False),
+    ]
+    for label, marks, ok in hk_cases:
+        hk = tmp / f"hk-{label}"
+        (hk / "wal").mkdir(parents=True)
+        (hk / "checkpoints").mkdir()
+        (hk / "wal" / "seg-0000.wal").write_bytes(envelope_record)
+        (hk / "checkpoints" / published(HARD_STATE_INDEX)).write_bytes(sidecar(HARD_STATE_MAGIC_MARKS))
+        if marks is not None:
+            (hk / "checkpoints" / MARK_FILE_NAME).write_bytes(marks)
+        if ok:
+            hk_summary = inspect_encrypted_store(hk, sentinels, key)
+            check(hk_summary["hk_sidecars"] == 1 and hk_summary["hard_state_mark_files"] == 1, f"HK store ({label}): {hk_summary}")
+        else:
+            expect_fail(hk, f"HK store with a bad mark file ({label})")
 
     self_test_rkhs_decoder(tmp, envelope_record, expect_fail)
 
