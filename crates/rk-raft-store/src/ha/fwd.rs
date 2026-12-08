@@ -67,6 +67,11 @@ pub(crate) const LEADERSHIP_CHANGED_MSG: &str =
 /// The leader already tracks the most origin incarnations it remembers for this term:
 /// the frame is refused (never staged, every later copy refused too) without a re-route.
 pub(crate) const ORIGIN_LIMIT_MSG: &str = "too many origin restarts this raft term";
+/// A log entry over the legacy WAL frame while a configured member has not advertised
+/// WAL v3 (F-022): retryable once the rolling upgrade completes.
+pub(crate) const NEEDS_WAL_V3_MSG: &str = "entry over 1 MiB needs WAL format v3 on every voter, \
+     and a voter has not advertised it (rolling upgrade in progress?): retry once every \
+     voter runs the new release";
 
 /// [`StoreError::Transient`] messages with a stable wire code (their index). Append
 /// only: a code never changes meaning.
@@ -89,6 +94,7 @@ const TRANSIENT: &[&str] = &[
     MALFORMED,
     "forwarded proposal too large",
     ORIGIN_LIMIT_MSG,
+    NEEDS_WAL_V3_MSG,
 ];
 
 /// Leader side: `true` for the local answer to a served forward that the leader

@@ -20,6 +20,12 @@
 //!   negotiates neither (missing or mismatched ALPN) is rejected. Both sides prefer
 //!   [`ALPN_RAFT_FWD`]; a release that predates write forwarding advertises only
 //!   [`ALPN_RAFT`], so TLS negotiates that one with it and nothing else changes.
+//! * **WAL v3 capability:** a release whose `rk-wal` reads format-v3 segments (log
+//!   entries over [`rk_wal::LEGACY_MAX_FRAME_BYTES`]) prefers [`ALPN_RAFT_FWD_WAL3`]; the
+//!   protocol a dialed connection negotiated is the peer's advertisement
+//!   ([`RaftTransport::peer_wal_v3`]), so a leader never replicates an entry an older
+//!   peer cannot persist (F-022). No frame changes: older releases negotiate
+//!   [`ALPN_RAFT_FWD`] / [`ALPN_RAFT`] with it exactly as before.
 //! * **Forwarding frames only on a negotiated stream:** `Forward` / `ForwardResp`
 //!   (tags a release without write forwarding refuses as a corrupt frame, closing the
 //!   connection) are written only on a connection that negotiated [`ALPN_RAFT_FWD`];
@@ -56,16 +62,27 @@ pub const ALPN_RAFT: &[u8] = b"rk-raft/1";
 /// write forwarding (it only knows [`ALPN_RAFT`]).
 pub const ALPN_RAFT_FWD: &[u8] = b"rk-raft/1+fwd";
 
+/// [`ALPN_RAFT_FWD`] from a release that persists WAL format-v3 segments (log entries
+/// over [`rk_wal::LEGACY_MAX_FRAME_BYTES`]). Same framing; the negotiated protocol is the
+/// capability advertisement.
+pub const ALPN_RAFT_FWD_WAL3: &[u8] = b"rk-raft/1+fwd+wal3";
+
 /// Protocols this transport offers and accepts, most preferred first.
 fn alpn_protocols() -> Vec<Vec<u8>> {
-    vec![ALPN_RAFT_FWD.to_vec(), ALPN_RAFT.to_vec()]
+    vec![
+        ALPN_RAFT_FWD_WAL3.to_vec(),
+        ALPN_RAFT_FWD.to_vec(),
+        ALPN_RAFT.to_vec(),
+    ]
 }
 
-/// `Some(forwarding allowed)` for a negotiated protocol this transport speaks.
-fn negotiated(alpn: Option<&[u8]>) -> Option<bool> {
+/// `Some((forwarding allowed, WAL v3 capable))` for a negotiated protocol this transport
+/// speaks.
+fn negotiated(alpn: Option<&[u8]>) -> Option<(bool, bool)> {
     match alpn {
-        Some(p) if p == ALPN_RAFT_FWD => Some(true),
-        Some(p) if p == ALPN_RAFT => Some(false),
+        Some(p) if p == ALPN_RAFT_FWD_WAL3 => Some((true, true)),
+        Some(p) if p == ALPN_RAFT_FWD => Some((true, false)),
+        Some(p) if p == ALPN_RAFT => Some((false, false)),
         _ => None,
     }
 }
@@ -189,6 +206,9 @@ struct PeerQueue {
     removed: AtomicBool,
     /// Generation of `addr` (read lock-free by the sender between batches).
     addr_gen: AtomicU64,
+    /// The current dialed connection negotiated [`ALPN_RAFT_FWD_WAL3`] (`false` while
+    /// disconnected: an unknown peer is never assumed to read WAL v3).
+    wal_v3: AtomicBool,
 }
 
 /// Callback receiving every verified inbound message.
@@ -348,6 +368,7 @@ impl TlsTransport {
             ready: Condvar::new(),
             removed: AtomicBool::new(false),
             addr_gen: AtomicU64::new(0),
+            wal_v3: AtomicBool::new(false),
         });
         let inner = Arc::clone(&self.inner);
         let worker_q = Arc::clone(&q);
@@ -446,6 +467,12 @@ impl RaftTransport for TlsTransport {
         TlsTransport::remove_peer(self, id);
     }
 
+    fn peer_wal_v3(&self, id: NodeId) -> bool {
+        lock(&self.inner.peers)
+            .get(&id)
+            .is_some_and(|q| q.wal_v3.load(Ordering::Acquire))
+    }
+
     fn send(&self, msg: Message) {
         let c = &self.inner.counters;
         let Some(q) = lock(&self.inner.peers).get(&msg.to).cloned() else {
@@ -473,7 +500,8 @@ type ClientStream = StreamOwned<ClientConnection, TcpStream>;
 /// A dialed connection and whether it negotiated [`ALPN_RAFT_FWD`].
 type Dialed = (ClientStream, bool);
 
-fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<Dialed> {
+/// A dialed connection and whether it negotiated [`ALPN_RAFT_FWD_WAL3`].
+fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<(Dialed, bool)> {
     let cfg = &inner.cfg;
     let tcp = TcpStream::connect_timeout(&addr, cfg.connect_timeout)?;
     tcp.set_nodelay(true)?;
@@ -487,11 +515,11 @@ fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<Dialed> {
     while s.conn.is_handshaking() {
         s.conn.complete_io(&mut s.sock)?;
     }
-    let Some(fwd) = negotiated(s.conn.alpn_protocol()) else {
+    let Some((fwd, wal_v3)) = negotiated(s.conn.alpn_protocol()) else {
         close(s);
         return Err(invalid("peer did not negotiate canonical Raft ALPN"));
     };
-    Ok((s, fwd))
+    Ok(((s, fwd), wal_v3))
 }
 
 fn close(mut s: ClientStream) {
@@ -529,6 +557,7 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
         if generation != conn_gen {
             // Re-addressed: never keep talking to (or backing off from) the old address.
             conn_gen = generation;
+            q.wal_v3.store(false, Ordering::Release);
             if let Some((c, _)) = conn.take() {
                 close(c);
             }
@@ -549,9 +578,10 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
             let (addr, generation) = *lock(&q.addr);
             conn_gen = generation;
             match connect(inner, to, addr) {
-                Ok(s) => {
+                Ok((s, wal_v3)) => {
                     inner.counters.connects.fetch_add(1, Ordering::Relaxed);
                     backoff = cfg.backoff_min;
+                    q.wal_v3.store(wal_v3, Ordering::Release);
                     conn = Some(s);
                 }
                 Err(_unreachable) => {
@@ -590,6 +620,7 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
             inner.counters.sent.fetch_add(written, Ordering::Relaxed);
         } else {
             inner.counters.dropped.fetch_add(written, Ordering::Relaxed);
+            q.wal_v3.store(false, Ordering::Release);
             conn = None;
             retry_at = Instant::now() + cfg.backoff_min;
         }
@@ -671,7 +702,7 @@ fn serve(inner: &Inner, sock: TcpStream) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    let Some(fwd) = negotiated(s.conn.alpn_protocol()) else {
+    let Some((fwd, _wal_v3)) = negotiated(s.conn.alpn_protocol()) else {
         s.conn.send_close_notify();
         drop(s.flush());
         return Err(invalid("peer did not negotiate canonical Raft ALPN"));

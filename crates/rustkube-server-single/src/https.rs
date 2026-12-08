@@ -870,6 +870,8 @@ async fn handle_raft_status(
         "applied": st.as_ref().map_or(applied, |s| s.applied),
         "revision": ha.current_revision().get(),
         "poisoned": st.as_ref().is_some_and(|s| s.poisoned) || ha.is_closed(),
+        "poison_reason": ha.poison_reason(),
+        "wal_v3_missing": st.as_ref().map_or_else(Vec::new, |s| s.wal_v3_missing.clone()),
     });
     let resp = full(RestResponse {
         code: 200,
@@ -880,15 +882,25 @@ async fn handle_raft_status(
     (resp, 200, String::new())
 }
 
-fn readyz_degraded_reason<S: KvStore>(shared: &Shared<S>) -> Option<&'static str> {
+fn readyz_degraded_reason<S: KvStore>(
+    shared: &Shared<S>,
+) -> Option<std::borrow::Cow<'static, str>> {
     if !shared.pipeline.is_ready() {
-        Some("startup failed: server not ready")
+        Some("startup failed: server not ready".into())
     } else if !shared.rbac_syncer_healthy.load(Ordering::Acquire) {
-        Some("rbac-syncer failed: RBAC snapshot refresh degraded")
-    } else if shared.ha_store.as_ref().is_some_and(|h| h.is_closed()) {
-        Some("raft-ha failed: replica closed or poisoned")
+        Some("rbac-syncer failed: RBAC snapshot refresh degraded".into())
+    } else if let Some(h) = shared.ha_store.as_ref().filter(|h| h.is_closed()) {
+        // A stopped replica says why (F-022), e.g. a log entry its WAL cannot persist.
+        Some(h.poison_reason().map_or_else(
+            || "raft-ha failed: replica closed or poisoned".into(),
+            |why| format!("raft-ha failed: replica stopped: {why}").into(),
+        ))
     } else {
-        shared.ha_store.as_deref().and_then(raft_unready_reason)
+        shared
+            .ha_store
+            .as_deref()
+            .and_then(raft_unready_reason)
+            .map(Into::into)
     }
 }
 
@@ -1426,7 +1438,7 @@ where
                 raw_method,
                 decoded_path,
                 accept,
-                detail,
+                &detail,
             );
             return HandleOutcome {
                 response,
