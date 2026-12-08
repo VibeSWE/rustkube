@@ -39,7 +39,12 @@
 #
 # Environment: RK_REPO, RK_NIGHTLY_HOME, RK_NIGHTLY_BRANCH, RK_NIGHTLY_GUARD, RK_NIGHTLY_GUARD_UNIT,
 # RK_GUARD_* exactly as nightly.sh. RK_2N_RESOLV_CONF: server --resolv-conf (default
-# /run/systemd/resolve/resolv.conf when it exists on the server node).
+# /run/systemd/resolve/resolv.conf when it exists on the server node). RK_PREGUARD_FDATASYNC_TRIP_SECS /
+# RK_PREGUARD_FDATASYNC_BURST: opt-in looser fdatasync trigger (see preguard.py; unset = strict).
+# RK_2N_EXTRA_GUARD_CMD: a local shell command the guard also runs about once a minute; exit 20 trips
+# exactly like a preguard trip (its output is the reason), any other exit is only logged.
+# Every K3s "slow fdatasync" above 1 s from arm through teardown is logged with its timestamp in
+# <out>/k3s-fdatasync.log (count in META K3S_FDATASYNC_OVER_1S).
 set -uo pipefail
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 T=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -53,7 +58,8 @@ RESUME_SLOW=${RK_GUARD_RESUME_SLOW:-150}
 C=/var/tmp/rk-conf-nightly
 ALL="s00 s01 s02 s03 s04 s05 s06 s07 s08 s09 s10 s11 s12 s13 s14 s15"
 FULL_FOCUS='\[Conformance\]'; FOCUS=$FULL_FOCUS
-ON_TRIP=""; PG_PID=""; PG_BASE=""; MAIN_DONE=0
+ON_TRIP=""; PG_PID=""; PG_BASE=""; FS_PID=""; MAIN_DONE=0
+EXTRA_GUARD=${RK_2N_EXTRA_GUARD_CMD:-}
 SN=""; AN=""; REV=""; PROCS=4; WAIT_MIN=0; RERUN=1; BIN_DIRS=()
 show_help() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 need() { [ "$2" -ge 2 ] || { echo "$1 needs a value"; exit 2; }; }
@@ -132,6 +138,7 @@ finish() { # status exit-code
     [ "$MAIN_DONE" = 1 ] || { st=stopped; rc=20; }
   fi
   teardown
+  fsync_log_stop
   meta STATUS "$st"; meta WALL "$(( ($(date +%s) - START) / 60 )) min"; meta GUARD_SUMMARY "${GSTATS:-n/a}"
   if [ -s "$OUT/full/junit_01.xml" ]; then
     # nightly-analyze.py reads slices/sNN/junit_01.xml and keeps only each slice's own specs, so the
@@ -169,6 +176,7 @@ two_node_summary() {
   echo
   echo "- Topology: $SN (control plane + kubelet) + $AN (rustkube agent); one cluster for all specs; CNI profile conformance."
   echo "- ginkgo --procs=$PROCS; [Serial] specs ran alone after the parallel ones (upstream behaviour)."
+  echo "- Host K3s etcd during the run: $(grep -c . "$OUT/k3s-fdatasync.log" 2>/dev/null || echo 0) slow fdatasync > 1 s (k3s-fdatasync.log)."
   echo "- Main run: $(grep -o 'Ran [0-9]* of [0-9]* Specs in [0-9.]* seconds' "$OUT/full/ginkgo.log" 2>/dev/null | tail -1); $(grep -E '^(SUCCESS|FAIL)!' "$OUT/full/ginkgo.log" 2>/dev/null | tail -1)"
   if [ -s "$OUT/rerun/junit_01.xml" ]; then
     echo "- Informational re-run of the main run's failures, alone (--procs 1); the counted result above is the main run:"
@@ -191,6 +199,11 @@ preguard_watch() { # background: every 15 s; fail closed after 6 unreadable read
     r=$(python3 -I "$T/preguard.py" check "$PG_BASE" --unit "$UNIT" 2>&1); rc=$?
     n=$((n + 1)); [ $((n % 20)) = 0 ] && say "preguard $r"
     if [ $rc = 30 ]; then fails=$((fails + 1)); [ $fails -ge 6 ] && { rc=20; r="TRIP journal unreadable 6x: $r"; }; else fails=0; fi
+    if [ $rc != 20 ] && [ -n "$EXTRA_GUARD" ] && [ $((n % 4)) = 1 ]; then
+      x=$(bash -c "$EXTRA_GUARD" 2>&1); xrc=$?
+      [ $xrc = 20 ] && { rc=20; r="TRIP extra guard: $(echo "$x" | tr '\n' ' ' | head -c 400)"; }
+      [ $xrc = 0 ] || [ $xrc = 20 ] || say "extra guard rc=$xrc: $(echo "$x" | tr '\n' ' ' | head -c 200)"
+    fi
     if [ $rc = 20 ]; then
       echo "$r" > "$OUT/PREGUARD_TRIPPED"; say "PREGUARD $r"
       ssn "sudo -n pkill -TERM -x ginkgo; sudo -n pkill -TERM -x e2e.test" 2>/dev/null
@@ -204,7 +217,18 @@ preguard_start() {
   [ "$GUARD_ON" = 1 ] || { meta PREGUARD off; return 0; }
   PG_BASE=$(python3 -I "$T/preguard.py" arm --unit "$UNIT") || { say "preguard arm failed: $PG_BASE"; finish preguard-arm-failed 4; }
   meta PREGUARD_BASELINE "$PG_BASE"; say "preguard armed: $PG_BASE"
+  fsync_log_start
   preguard_watch & PG_PID=$!
+}
+fsync_log_start() { # every K3s slow fdatasync > 1 s, timestamped, from now until preguard_stop (own session)
+  : > "$OUT/k3s-fdatasync.log"
+  setsid bash -c 'journalctl -u "$1" -f -n 0 --no-pager -o short-iso 2>/dev/null | python3 -I -u "$2/preguard.py" fdatasync-filter >> "$3"' \
+    _ "$UNIT" "$T" "$OUT/k3s-fdatasync.log" & FS_PID=$!
+}
+fsync_log_stop() { # after teardown, so the teardown's own I/O is in the log too
+  [ -n "$FS_PID" ] || return 0
+  sleep 2; kill -TERM -- "-$FS_PID" 2>/dev/null; wait "$FS_PID" 2>/dev/null; FS_PID=""
+  meta K3S_FDATASYNC_OVER_1S "$(grep -c . "$OUT/k3s-fdatasync.log" 2>/dev/null)"
 }
 preguard_stop() {
   [ -n "$PG_PID" ] || return 0
@@ -244,7 +268,7 @@ pull_out() { # main|rerun
   ionice -c3 scp -q -l 20000 "${SSHO[@]}" -o ServerAliveCountMax=6 "$SN:$C/2n-$S8-$1.tgz" "$OUT/$1.tgz" || { say "pull $1 failed"; return 1; }
   mkdir -p "$dst" && tar xzf "$OUT/$1.tgz" -C "$dst" && rm -f "$OUT/$1.tgz"
 }
-trap 'say "signal: tearing down"; preguard_stop; teardown; exit 130' TERM INT HUP
+trap 'say "signal: tearing down"; preguard_stop; teardown; fsync_log_stop; exit 130' TERM INT HUP
 
 say "nightly-2n @ $S8: server=$SN agent=$AN procs=$PROCS NR_BASE=$NR_BASE"
 
@@ -312,13 +336,21 @@ ionice -c3 scp -q "${SSHO[@]}" "$OUT/run-2n-e2e.sh" "$SN:$C/run-2n-e2e.sh" || fi
 # --- (d) cluster up, CoreDNS, main run
 RCONF=${RK_2N_RESOLV_CONF:-}
 [ -n "$RCONF" ] || { ssn "test -s /run/systemd/resolve/resolv.conf" && RCONF=/run/systemd/resolve/resolv.conf; }
+tripped && finish stopped 20
+# The run id is chosen here, so teardown can always find a half-built cluster. `up` runs in the background:
+# a guard trip mid-bring-up SIGTERMs it (it tears its own cluster down) instead of waiting ~2 min for it.
+RID=$(python3 -I -c 'import secrets, string; a = string.ascii_lowercase + string.digits; print("".join(secrets.choice(a) for _ in range(8)))')
 "$H/run.sh" up --server-host "$SN" --agent-host "$AN" --server-bin-dir "$P" --agent-bin-dir "$P" \
-  --server-cni-bin-dir "$C/cni" --agent-cni-bin-dir "$C/cni" --kubectl "$C/upstream/bin/kubectl" \
-  --cni-profile conformance ${RCONF:+--resolv-conf "$RCONF"} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1
-urc=$?
-RID=$(grep -oE 'run id [a-z0-9]{8}' "$OUT/cluster-up.log" | head -1 | cut -d' ' -f3)
+  --server-cni-bin-dir "$C/cni" --agent-cni-bin-dir "$C/cni" --kubectl "$C/upstream/bin/kubectl" --run-id "$RID" \
+  --cni-profile conformance ${RCONF:+--resolv-conf "$RCONF"} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
+UP_PID=$!
+while kill -0 "$UP_PID" 2>/dev/null; do
+  tripped && { say "guard trip during cluster up: stopping it"; kill -TERM "$UP_PID" 2>/dev/null; wait "$UP_PID"; finish stopped 20; }
+  sleep 3
+done
+wait "$UP_PID"; urc=$?
 grep -E 'PASS|FAIL' "$OUT/cluster-up.log" | cut -c1-200
-[ $urc = 0 ] && [ -n "$RID" ] || { say "cluster up failed rc=$urc"; finish cluster-up-failed 4; }
+[ $urc = 0 ] || { say "cluster up failed rc=$urc"; finish cluster-up-failed 4; }
 meta RUN_ID "$RID"
 KC=/var/lib/rk-two-node/rk2n-$RID-server/server-data/admin.kubeconfig
 K="sudo -n $C/upstream/bin/kubectl --kubeconfig $KC"
