@@ -893,7 +893,7 @@ async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubele
     };
     let plans_b = vec![VolumePlan {
         name: "data".to_owned(),
-        kind: VolumeKind::Csi(Box::new(csi_b)),
+        kind: VolumeKind::Csi(csi_b),
     }];
     let m = Arc::clone(&mgr);
     let err = tokio::task::spawn_blocking(move || m.setup("pod-legacy-b", &plans_b))

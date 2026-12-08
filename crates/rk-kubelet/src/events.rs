@@ -41,6 +41,12 @@ pub mod reason {
     pub const FAILED_SYNC: &str = "FailedSync";
     /// Volume setup error.
     pub const FAILED_MOUNT: &str = "FailedMount";
+    /// CSI node expansion (`NodeExpandVolume`) succeeded.
+    pub const FILE_SYSTEM_RESIZE_SUCCESSFUL: &str = "FileSystemResizeSuccessful";
+    /// CSI node expansion skipped (read-only publication).
+    pub const FILE_SYSTEM_RESIZE_FAILED: &str = "FileSystemResizeFailed";
+    /// CSI node expansion of a running pod's volume failed.
+    pub const VOLUME_RESIZE_FAILED: &str = "VolumeResizeFailed";
     /// Sandbox / network setup error.
     pub const FAILED_CREATE_SANDBOX: &str = "FailedCreatePodSandBox";
     /// `postStart` hook failed.
