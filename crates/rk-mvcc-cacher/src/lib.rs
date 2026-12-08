@@ -266,18 +266,42 @@ struct PinTable {
     pins: VecDeque<Pin>,
     /// Last issued lease generation.
     next_generation: u64,
+    /// Lower bound on every lease's `expires_ns` (`0` = unknown, `u64::MAX` = no
+    /// lease). Every expiry write lowers it to at most the written value; removals
+    /// leave it a (conservative) lower bound; a full [`Self::expire`] scan makes it
+    /// exact again.
+    min_expires_ns: u64,
     /// Test-only: leases whose expiry `expire` compared.
     #[cfg(test)]
     expire_examined: usize,
 }
 
 impl PinTable {
+    /// Drop every lease with `expires_ns <= now`. `O(1)` while `now` is below the
+    /// earliest expiry (nothing can be due), otherwise one scan that also
+    /// recomputes that bound.
     fn expire(&mut self, now: u64) {
+        if now < self.min_expires_ns {
+            return;
+        }
         #[cfg(test)]
         {
             self.expire_examined += self.pins.len();
         }
-        self.pins.retain(|p| p.expires_ns > now);
+        let mut min = u64::MAX;
+        self.pins.retain(|p| {
+            let live = p.expires_ns > now;
+            if live {
+                min = min.min(p.expires_ns);
+            }
+            live
+        });
+        self.min_expires_ns = min;
+    }
+
+    /// Record that some lease now expires at `expires_ns`.
+    fn note_expiry(&mut self, expires_ns: u64) {
+        self.min_expires_ns = self.min_expires_ns.min(expires_ns);
     }
 
     /// The active lease for `rev`: `None` when there is none (expired, evicted,
@@ -298,6 +322,7 @@ impl PinTable {
     fn insert(&mut self, rev: u64, snap: Option<Arc<Snapshot>>, now: u64, ttl: u64, cap: usize) {
         self.expire(now);
         let expires_ns = now.saturating_add(ttl);
+        self.note_expiry(expires_ns);
         if let Some(p) = self.pins.iter_mut().find(|p| p.rev == rev) {
             p.expires_ns = expires_ns;
             if p.snap.is_none() {
@@ -324,13 +349,16 @@ impl PinTable {
     /// returned (the next continuation fails with `410`).
     fn renew(&mut self, rev: u64, generation: u64, now: u64, ttl: u64) -> bool {
         self.expire(now);
+        let expires_ns = now.saturating_add(ttl);
+        // A lower bound may be conservative: note it even if nothing is renewed.
+        self.note_expiry(expires_ns);
         match self
             .pins
             .iter_mut()
             .find(|p| p.rev == rev && p.generation == generation)
         {
             Some(p) => {
-                p.expires_ns = now.saturating_add(ttl);
+                p.expires_ns = expires_ns;
                 true
             }
             None => false,

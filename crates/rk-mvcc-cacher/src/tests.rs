@@ -3083,3 +3083,95 @@ fn probe_pin_table_expire_examined() {
         "PIN_EXPIRE_EXAMINED measured {n}"
     );
 }
+
+/// `PinTable` with its cached minimum expiry behaves exactly like the
+/// scan-on-every-call reference under random lease / insert / renew / prune /
+/// revoke sequences, tiny capacities, zero TTLs and a non-monotonic clock.
+#[test]
+fn pin_table_min_expiry_matches_full_scan_reference() {
+    #[derive(Debug, PartialEq)]
+    struct Ref {
+        rev: u64,
+        generation: u64,
+        expires_ns: u64,
+    }
+    fn ref_expire(r: &mut Vec<Ref>, now: u64) {
+        r.retain(|p| p.expires_ns > now);
+    }
+    let mut seed = 0x0e4b_1e5e_u64;
+    for _case in 0..64 {
+        let mut t = PinTable::default();
+        let mut r: Vec<Ref> = Vec::new();
+        let mut next_gen = 0u64;
+        let cap = usize::try_from(mix(&mut seed) % 6 + 1).unwrap();
+        for _ in 0..400 {
+            let now = mix(&mut seed) % 200;
+            let ttl = mix(&mut seed) % 60;
+            let rev = mix(&mut seed) % 8;
+            match mix(&mut seed) % 5 {
+                0 => {
+                    let got = t.lease(rev, now, false).map(|l| l.generation);
+                    ref_expire(&mut r, now);
+                    let want = r.iter().find(|p| p.rev == rev).map(|p| p.generation);
+                    assert_eq!(got, want);
+                }
+                1 => {
+                    t.insert(rev, None, now, ttl, cap);
+                    ref_expire(&mut r, now);
+                    let expires_ns = now.saturating_add(ttl);
+                    if let Some(p) = r.iter_mut().find(|p| p.rev == rev) {
+                        p.expires_ns = expires_ns;
+                    } else {
+                        next_gen += 1;
+                        r.push(Ref {
+                            rev,
+                            generation: next_gen,
+                            expires_ns,
+                        });
+                        while r.len() > cap {
+                            r.remove(0);
+                        }
+                    }
+                }
+                2 => {
+                    let generation = mix(&mut seed) % (next_gen + 1);
+                    let got = t.renew(rev, generation, now, ttl);
+                    ref_expire(&mut r, now);
+                    let want = match r
+                        .iter_mut()
+                        .find(|p| p.rev == rev && p.generation == generation)
+                    {
+                        Some(p) => {
+                            p.expires_ns = now.saturating_add(ttl);
+                            true
+                        }
+                        None => false,
+                    };
+                    assert_eq!(got, want);
+                }
+                3 => {
+                    t.prune_below(rev);
+                    r.retain(|p| p.rev >= rev);
+                }
+                _ => {
+                    t.pins.retain(|p| p.rev != rev);
+                    r.retain(|p| p.rev != rev);
+                }
+            }
+            let got: Vec<Ref> = t
+                .pins
+                .iter()
+                .map(|p| Ref {
+                    rev: p.rev,
+                    generation: p.generation,
+                    expires_ns: p.expires_ns,
+                })
+                .collect();
+            assert_eq!(got, r);
+            assert!(
+                t.pins.iter().all(|p| p.expires_ns >= t.min_expires_ns),
+                "min_expires_ns is a lower bound"
+            );
+        }
+    }
+}
