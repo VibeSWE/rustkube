@@ -12,6 +12,8 @@
   "max_concurrency": 16,
   "list_page_size": 500,
   "reconcile_interval_secs": 300,
+  "source_qps": 5.0,
+  "source_burst": 10,
   "state_dir": "/REPLACE_ME/state/rk-shadow-soak",
   "target_wal_dir": "/REPLACE_ME/rustkube/data/store/wal",
   "run_as_user": "rk-shadow",

@@ -143,7 +143,8 @@ pub use normalize::{
 pub use pager::{ListEndpoint, PageChunk, Pager};
 pub use preflight::ensure_supported_target;
 pub use source::{
-    DEFAULT_MAX_LIST_PAGES, DEFAULT_MAX_OBJECTS_PER_GVR, ListPage, ListedCollection, ReadOnlySource,
+    DEFAULT_MAX_LIST_PAGES, DEFAULT_MAX_OBJECTS_PER_GVR, ListPage, ListedCollection,
+    MAX_SOURCE_RATE, ReadOnlySource, SourceRateLimit,
 };
 pub use target::{
     Applied, ApplyOutcome, CrdPinRef, DeletePin, IMMUTABLE_FIELD_DIAGNOSTICS, TargetClient,

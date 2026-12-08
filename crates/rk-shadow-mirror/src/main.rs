@@ -35,7 +35,7 @@ fn main() -> ExitCode {
         &opts.source_kubeconfig,
         opts.source_context.as_deref(),
     ) {
-        Ok(s) => s,
+        Ok(s) => s.with_rate_limit(opts.source_rate_limit),
         Err(err) => {
             drop(writeln!(io::stderr(), "rk-shadow-mirror error: {err}"));
             return ExitCode::FAILURE;

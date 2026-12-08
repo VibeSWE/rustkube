@@ -4950,6 +4950,19 @@ def snapshot_item(node: str, ts: float, name: Optional[str] = None, size: Any = 
                        "size": size}}
 
 
+class _ClockSleeps(list):
+    """``Env.sleep`` that also advances the fake clock (the staggered
+    voter-deploy waits on ``Env.now``)."""
+
+    def __init__(self, world: Any) -> None:
+        super().__init__()
+        self.world = world
+
+    def append(self, secs: float) -> None:  # type: ignore[override]
+        super().append(secs)
+        self.world.now += secs
+
+
 class VoterHelpers(Base):
     """A fake 3-host co-resident deployment: node-1 local, node-2/3 over ssh."""
 
@@ -4980,6 +4993,11 @@ class VoterHelpers(Base):
         self.probe_out: tuple[int, str, str] = (0, "[]", "")
         self._orig_run = self.w.run
         self.w.run = self.voter_run  # type: ignore[method-assign]
+        self.w.slept = _ClockSleeps(self.w)
+        self.launch_times: list[tuple[str, float]] = []
+        #: per-host K3s journal: text, or a callable (window secs, fake now) -> text
+        for host in self.hosts.values():
+            host["k3s_journal"] = "-- No entries --\n"
 
     # -- fake hosts
     VOTER_PROGS = ("id", "printenv", "ss", "systemd-run", "mkdir", "rm")
@@ -5012,7 +5030,8 @@ class VoterHelpers(Base):
             prefix, inner = tuple(argv[:-1]), shlex.split(argv[-1])
         elif argv[0] in self.VOTER_PROGS or argv[0] in (SERVER_BIN, ss.WATCHDOG_DEFAULT_PYTHON) or \
                 (argv[:2] == ["systemctl", "--user"] and ("--" in argv or argv[2:] == ["show-environment"])) or \
-                (os.path.basename(argv[0]) == "kubectl" and "etcdsnapshotfiles" in argv):
+                (os.path.basename(argv[0]) == "kubectl" and "etcdsnapshotfiles" in argv) or \
+                tuple(argv[:4]) == ss.K3S_JOURNAL_ARGV_PREFIX:
             prefix, inner = (), list(argv)
         else:
             return self._orig_run(argv, timeout)
@@ -5022,6 +5041,10 @@ class VoterHelpers(Base):
             return 255, "", "ssh: Could not resolve hostname"
         if os.path.basename(inner[0]) == "kubectl":
             return self.probe_out
+        if tuple(inner[:4]) == ss.K3S_JOURNAL_ARGV_PREFIX:
+            journal = host["k3s_journal"]
+            secs = int(inner[4].lstrip("-").rstrip("s"))
+            return 0, journal(secs, self.w.now) if callable(journal) else journal, ""
         if inner[:2] == ["cat", "--"] and len(inner) == 3:
             path = inner[2]
             for src, dst in host["path_map"].items():
@@ -5111,6 +5134,8 @@ class VoterHelpers(Base):
             elif kind == ".service":  # accepted by systemd, then exits during initialization
                 host["units"][unit + kind] = "failed"
             bind = next((inner[i + 1] for i, a in enumerate(inner[:-1]) if a == ss.VOTER_API_BIND_FLAG), None)
+            if kind == ".service":
+                self.launch_times.append((unit, self.w.now))
             host["pids"][unit + kind] = 4000 + 10 * len(self.voter_calls)
             if bind and not host.get("no_listen"):
                 host["listen"][unit + kind] = int(bind.rpartition(":")[2])
@@ -5505,6 +5530,9 @@ class VoterLaunchGuardrailTests(VoterHelpers):
         banned = {"sudo", "doas", "su", "pkexec", "run0", "k3s", "containerd", "ctr", "crictl", "iptables",
                   "ip6tables", "nft", "docker"}
         for argv in self.all_argvs():
+            if len(argv) >= 6 and re.fullmatch(r"-[0-9]+s", argv[-2]) and \
+                    argv[-6:] == ss.k3s_journal_argv(int(argv[-2][1:-1])):
+                continue  # the READ-ONLY `journalctl -u k3s` of the staggered deploy gate
             words = {os.path.basename(w) for a in argv for w in re.split(r"[\s=;|&]+", a) if w}
             self.assertFalse(words & banned, argv)
             if argv[:1] == ["systemctl"] or "systemctl" in argv:
@@ -7044,25 +7072,32 @@ class R8VoterStartupVerificationTests(VoterHelpers):
         ups = {s["name"]: s for s in doc["steps"] if s["name"].endswith(":startup")}
         self.assertEqual(set(ups), {"node-1:startup", "node-2:startup", "node-3:startup", "voters:startup"})
         self.assertTrue(all(s["ok"] and "listening" in s["detail"] for s in ups.values()), ups)
-        self.assertEqual(len(self.w.slept), ss.VOTER_STARTUP_STABLE_POLLS - 1, "one whole-set stability window")
+        gates = [s for s in doc["steps"] if s["name"].endswith(":stagger_gate")]
+        self.assertEqual([g["name"] for g in gates], ["node-1:stagger_gate", "node-2:stagger_gate",
+                                                      "node-3:stagger_gate", "voters:stagger_gate"])
+        self.assertTrue(all(g["ok"] for g in gates), gates)
 
     def test_voter_exiting_during_init_rolls_back_all_and_fails(self) -> None:
         self.hosts[tuple(REMOTE[2])]["dead.service"] = True  # systemd-run 0, then e.g. missing PKI
         rc, doc, _ = self.voter_cmd("voter-deploy")
         self.assertEqual(rc, 1)
         self.assertFalse(doc["ok"])
-        step = {s["name"]: s for s in doc["steps"]}["node-2:startup"]
+        # staggered: the gate before node-3 sees node-2 gone and never launches node-3
+        step = {s["name"]: s for s in doc["steps"]}["node-3:stagger_gate"]
         self.assertFalse(step["ok"])
+        self.assertIn("node-2 failed", step["detail"])
         self.assertIn("exited during startup", step["detail"])
-        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2", "rk-shadow-node-3"])
+        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2"])
         self.assertEqual(self.running_voters(), [])
-        self.assertEqual(len(self.launches()), 3, "every voter launched before any readiness wait")
+        self.assertEqual(len(self.launches()), 2, "no voter is launched after one failed")
 
     def test_voter_dying_after_first_poll_is_caught(self) -> None:
         self.hosts[tuple(REMOTE[3])]["dies_after_poll"] = {"rk-shadow-node-3.service": 1}
         rc, doc, _ = self.voter_cmd("voter-deploy")
         self.assertEqual(rc, 1)
-        self.assertFalse({s["name"]: s for s in doc["steps"]}["node-3:startup"]["ok"])
+        step = {s["name"]: s for s in doc["steps"]}["voters:stagger_gate"]
+        self.assertFalse(step["ok"])
+        self.assertIn("node-3 failed", step["detail"])
         self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2", "rk-shadow-node-3"])
         self.assertEqual(self.running_voters(), [])
 
@@ -7070,10 +7105,13 @@ class R8VoterStartupVerificationTests(VoterHelpers):
         self.hosts[()]["no_listen"] = True
         rc, doc, _ = self.voter_cmd("voter-deploy")
         self.assertEqual(rc, 1)
-        step = {s["name"]: s for s in doc["steps"]}["node-1:startup"]
-        self.assertIn("not proven up", step["detail"])
-        self.assertEqual(len(self.w.slept), ss.VOTER_STARTUP_POLLS - 1, "bounded")
-        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2", "rk-shadow-node-3"])
+        # with 2 voters launched both must listen: node-1 never does, the gate is bounded
+        step = {s["name"]: s for s in doc["steps"]}["node-3:stagger_gate"]
+        self.assertIn(f"gate not met within {ss.STAGGER_DEFAULT_MAX_WAIT_SECS}s", step["detail"])
+        self.assertIn("rk-shadow-node-1.service active but", step["detail"])
+        self.assertLessEqual(sum(self.w.slept), ss.STAGGER_MIN_SECS + ss.STAGGER_DEFAULT_MAX_WAIT_SECS
+                             + 2 * ss.STAGGER_DEFAULT_POLL_SECS, "bounded")
+        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2"])
         self.assertEqual(self.running_voters(), [])
 
     def test_unprovable_state_fails_closed(self) -> None:
@@ -7087,7 +7125,7 @@ class R8VoterStartupVerificationTests(VoterHelpers):
         self.w.run = flaky  # type: ignore[method-assign]
         rc, doc, _ = self.voter_cmd("voter-deploy")
         self.assertEqual(rc, 1)
-        self.assertIn("unprovable", {s["name"]: s for s in doc["steps"]}["node-2:startup"]["detail"])
+        self.assertIn("unprovable", {s["name"]: s for s in doc["steps"]}["node-3:stagger_gate"]["detail"])
         self.assertEqual(doc["rolled_back"][:1], ["rk-shadow-node-1"])
         self.assertNotIn("rk-shadow-node-1.service", self.running_voters())
 
@@ -7376,6 +7414,152 @@ class R8LegacyMirrorKillSwitchTests(VoterHelpers):
 # == Astra R9 blockers ======================================================
 
 
+class StaggeredVoterDeployTests(VoterHelpers):
+    """User decision 2026-12-08: voters start ONE at a time >= 5 min apart,
+    each only after 2 min with no K3s etcd `took` >= 1 s on ANY host; a slow
+    K3s apply during the deploy aborts it (every launched voter stopped)."""
+
+    SLOW_FSYNC = ('Dec 08 07:32:16 node-a k3s[1234]: {"level":"warn","ts":"2026-12-08T07:32:16.4Z",'
+                  '"caller":"wal/wal.go:848","msg":"slow fdatasync","took":"1.4s","expected-duration":"1s"}\n')
+    SLOW_APPLY = ('Dec 08 07:32:17 node-a k3s[1234]: {"level":"warn","ts":"2026-12-07T10:00:02.000Z","caller":"txn/util.go:93","msg":"apply '
+                  'request took too long","took":"1.250s","expected-duration":"100ms"}\n')
+
+    def test_voters_start_one_at_a_time_after_quiet_windows(self) -> None:
+        rc, doc, err = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
+        self.assertEqual([u for u, _ in self.launch_times], ["rk-shadow-node-1", "rk-shadow-node-2",
+                                                             "rk-shadow-node-3"])
+        times = [t for _, t in self.launch_times]
+        self.assertTrue(all(b - a >= ss.STAGGER_MIN_SECS for a, b in zip(times, times[1:])), times)
+        names = [st["name"] for st in doc["steps"]]
+        for n in (1, 2, 3):  # gate -> arm -> watchdog timer -> voter, per host, in order
+            seq = [f"node-{n}:stagger_gate", f"node-{n}:watchdog_arm", f"node-{n}:watchdog_timer",
+                   f"node-{n}:launch"]
+            self.assertEqual([names.index(x) for x in seq], sorted(names.index(x) for x in seq))
+        self.assertLess(names.index("node-1:launch"), names.index("node-2:stagger_gate"))
+        self.assertLess(names.index("node-3:launch"), names.index("voters:stagger_gate"))
+        self.assertLess(names.index("voters:stagger_gate"), names.index("voters:startup"))
+        # the end of deploy (= the mirror start) also waits >= stagger after the last voter
+        self.assertGreaterEqual(self.w.now - times[-1], ss.STAGGER_MIN_SECS)
+        # every gate read EVERY host's K3s journal over the quiet window
+        reads = [p for p, a in self.voter_calls if a == ss.k3s_journal_argv(ss.STAGGER_MIN_QUIET_SECS)]
+        self.assertEqual({p for p in reads}, set(self.hosts))
+
+    def test_slow_k3s_on_any_host_delays_the_next_voter(self) -> None:
+        quiet_at: list[float] = []
+
+        def journal(secs: int, now: float) -> str:
+            if not self.launch_times:
+                return "-- No entries --\n"
+            if not quiet_at:
+                quiet_at.append(self.launch_times[0][1] + 900)
+            return self.SLOW_FSYNC if now < quiet_at[0] else "-- No entries --\n"
+        self.hosts[tuple(REMOTE[3])]["k3s_journal"] = journal  # node-3's host, before node-3 runs
+        rc, doc, err = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
+        t1, t2 = self.launch_times[0][1], self.launch_times[1][1]
+        self.assertGreaterEqual(t2, quiet_at[0], "voter 2 started while a K3s host logged a >= 1 s sync")
+        self.assertGreater(t2 - t1, ss.STAGGER_MIN_SECS)
+
+    def test_slow_apply_during_deploy_aborts_and_rolls_back(self) -> None:
+        def journal(secs: int, now: float) -> str:
+            return self.SLOW_APPLY if self.launch_times else "-- No entries --\n"
+        self.hosts[tuple(REMOTE[2])]["k3s_journal"] = journal
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertFalse(doc["ok"])
+        step = {s["name"]: s for s in doc["steps"]}["node-2:stagger_gate"]
+        self.assertFalse(step["ok"])
+        self.assertIn("ABORT: node-2's K3s logged 1 slow apply(s)", step["detail"])
+        self.assertEqual([u for u, _ in self.launch_times], ["rk-shadow-node-1"])
+        self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1"])
+        self.assertEqual(self.running_voters(), [])
+
+    def test_slow_apply_before_the_first_voter_only_waits(self) -> None:
+        start = self.w.now
+
+        def journal(secs: int, now: float) -> str:  # an older slow apply ages out of the window
+            return self.SLOW_APPLY if now < start + 200 else "-- No entries --\n"
+        self.hosts[()]["k3s_journal"] = journal
+        rc, doc, err = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
+        self.assertGreaterEqual(self.launch_times[0][1], start + 200)
+
+    def test_never_quiet_aborts_bounded_before_any_voter(self) -> None:
+        self.hosts[()]["k3s_journal"] = self.SLOW_FSYNC
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        step = {s["name"]: s for s in doc["steps"]}["node-1:stagger_gate"]
+        self.assertIn("gate not met within", step["detail"])
+        self.assertIn("node-1: 1 K3s etcd `took` >= 1 s", step["detail"])
+        self.assertEqual(self.launch_times, [])
+        self.assertLessEqual(sum(self.w.slept), ss.STAGGER_DEFAULT_MAX_WAIT_SECS + ss.STAGGER_DEFAULT_POLL_SECS)
+
+    def test_unreadable_journal_is_never_quiet(self) -> None:
+        orig = self.voter_run
+
+        def blind(argv: list[str], timeout: float) -> tuple[int, str, str]:
+            if argv[:4] == list(ss.K3S_JOURNAL_ARGV_PREFIX):
+                return 0, "", "Hint: You are currently not seeing messages from other users and the system."
+            return orig(argv, timeout)
+        self.w.run = blind  # type: ignore[method-assign]
+        rc, doc, _ = self.voter_cmd("voter-deploy")
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot read the system journal",
+                      {s["name"]: s for s in doc["steps"]}["node-1:stagger_gate"]["detail"])
+        self.assertEqual(self.launch_times, [])
+
+    def test_stagger_floors_are_enforced(self) -> None:
+        for extra in (["--stagger-secs", "60"], ["--stagger-quiet-secs", "30"],
+                      ["--stagger-max-wait-secs", "100"], ["--stagger-poll-secs", "0"]):
+            with self.subTest(extra=extra):
+                rc, doc, _ = self.voter_cmd("voter-deploy", *extra)
+                self.assertEqual(rc, 1)
+                self.assertFalse(self.vchecks(doc)["stagger"]["ok"])
+                self.assertEqual(self.launch_times, [])
+
+
+class MirrorPacingRenderTests(Base):
+    """The mirror's first sync is paced (`--source-qps` / `--source-burst`)
+    and its unit yields CPU and disk to K3s (Nice / IOSchedulingClass /
+    CPUQuota)."""
+
+    def render(self, *extra: str) -> tuple[int, str, str]:
+        out = os.path.join(self.tmp, "unit.service")
+        rc, stdout, err = self.run_main(["render-unit", "--mirror-bin", "/opt/rk/bin/rk-shadow-mirror",
+                                         "--source-kubeconfig", "/etc/rk/src.yaml",
+                                         "--target-kubeconfig", "/etc/rk/tgt.yaml", "--state-dir", "/var/lib/rk",
+                                         "--run-as-user", "rkshadow", "--out", out, *extra])
+        return rc, (read(out) if rc == 0 else stdout), err
+
+    def test_source_rate_flags_reach_the_exec_line_and_wrapper(self) -> None:
+        rc, unit, err = self.render("--source-qps", "5", "--source-burst", "10")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("--source-qps 5.0 --source-burst 10", unit)
+        self.assertRegex(unit, r"--source-qps \\\n    5\.0 \\\n    --source-burst \\\n    10")
+
+    def test_unpaced_by_default_and_invalid_rates_refused(self) -> None:
+        rc, unit, err = self.render()
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("--source-qps", unit)
+        for extra in (["--source-burst", "5"], ["--source-qps", "0"], ["--source-qps", "nan"],
+                      ["--source-qps", "1", "--source-burst", "0"], ["--source-qps", "20000"]):
+            with self.subTest(extra=extra):
+                rc, _, _ = self.render(*extra)
+                self.assertNotEqual(rc, 0)
+
+    def test_unit_yields_cpu_and_io_to_k3s(self) -> None:
+        rc, unit, err = self.render()
+        self.assertEqual(rc, 0, err)
+        for line in ("Nice=10", "IOSchedulingClass=idle", "CPUQuota=100%"):
+            self.assertIn(f"\n{line}\n", unit)
+        for extra in (["--nice", "-5"], ["--nice", "20"], ["--cpu-quota", "0%"], ["--cpu-quota", "500%"],
+                      ["--cpu-quota", "50"], ["--io-scheduling-class", "realtime"]):
+            with self.subTest(extra=extra):
+                rc, _, _ = self.render(*extra)
+                self.assertNotEqual(rc, 0)
+
+
 class R9FreshQuorumDeployTests(VoterHelpers):
     """R9 #1/#2: an HA voter binds HTTPS only once a quorum runs, so EVERY
     voter is launched before any readiness wait; the WHOLE set is then
@@ -7397,11 +7581,12 @@ class R9FreshQuorumDeployTests(VoterHelpers):
         self.assertEqual(doc["rolled_back"], [])
         launches = self.voter_launch_idx()
         self.assertEqual(len(launches), 3)
-        polls = [i for i, (_, a) in enumerate(self.voter_calls)
-                 if a[:3] == ["systemctl", "--user", "is-active"] and a[-1] in self.VOTERS and i > launches[0]]
-        self.assertTrue(polls)
-        self.assertGreater(min(polls), max(launches), "no readiness wait before every voter is launched")
-        self.assertTrue({s["name"]: s for s in doc["steps"]}["voters:startup"]["ok"])
+        # staggered: voter 1 alone never listens (quorum gate 2) and the gate before
+        # voter 2 must NOT wait for it to (that would deadlock); from 2 voters on it does
+        steps = {s["name"]: s for s in doc["steps"]}
+        self.assertTrue(steps["node-2:stagger_gate"]["ok"])
+        self.assertIn("1 voter(s) healthy", steps["node-2:stagger_gate"]["detail"])
+        self.assertTrue(steps["voters:startup"]["ok"])
 
     def test_per_voter_wait_deadlocks_under_the_quorum_gate(self) -> None:
         # the pre-R9 shape: wait for voter 1 alone before launching voter 2
@@ -7430,10 +7615,11 @@ class R9FreshQuorumDeployTests(VoterHelpers):
                 self.assertEqual(rc, 1)
                 self.assertFalse(doc["ok"])
                 steps = {s["name"]: s for s in doc["steps"]}
-                self.assertFalse(steps["node-1:startup"]["ok"])
-                self.assertIn("exited during startup", steps["node-1:startup"]["detail"])
-                self.assertFalse(steps["voters:startup"]["ok"])
-                self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1", "rk-shadow-node-2", "rk-shadow-node-3"])
+                self.assertFalse(steps["node-2:stagger_gate"]["ok"])
+                self.assertIn("node-1 failed", steps["node-2:stagger_gate"]["detail"])
+                self.assertIn("exited during startup", steps["node-2:stagger_gate"]["detail"])
+                self.assertNotIn("voters:startup", steps)
+                self.assertEqual(doc["rolled_back"], ["rk-shadow-node-1"])
                 self.assertEqual(self.running_voters(), [])
 
     def test_later_voter_dying_after_set_was_up_once_is_caught(self) -> None:
@@ -7953,9 +8139,9 @@ class R10VoterListenerOwnershipTests(VoterHelpers):
         rc, doc, err = self.voter_cmd("voter-deploy", voters=self.voters(bind_host="127.0.0.1"))
         self.assertEqual(rc, 1, json.dumps(doc, indent=1) + err)
         steps = {s["name"]: s for s in doc["steps"]}
-        self.assertFalse(steps["node-1:startup"]["ok"])
-        self.assertIn("no listener on exactly 127.0.0.1:", steps["node-1:startup"]["detail"])
-        self.assertFalse(steps["voters:startup"]["ok"])
+        self.assertFalse(steps["node-3:stagger_gate"]["ok"])
+        self.assertIn("no listener on exactly 127.0.0.1:", steps["node-3:stagger_gate"]["detail"])
+        self.assertNotIn("voters:startup", steps)
         self.assertEqual(self.running_voters(), [])
 
     def test_bind_host_must_be_an_ip_literal(self) -> None:
@@ -8658,6 +8844,8 @@ class RcSoakReportTests(ReportHelpers):
     def setUp(self) -> None:
         super().setUp()
         rc_dir = os.path.join(os.path.dirname(HERE), "release-candidate")
+        if not os.path.isdir(rc_dir):  # a mutation_check.py copy lives outside the repo
+            self.skipTest("tools/release-candidate not next to this harness")
         if rc_dir not in sys.path:
             sys.path.insert(0, rc_dir)
         from test_hooks import _make_rc_fixture  # noqa: PLC0415
