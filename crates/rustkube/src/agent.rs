@@ -160,6 +160,15 @@ options:
                                   (hostPath volumes are passed as pinned SCM_RIGHTS fds)
   --cni-conf-dir <PATH>           CNI network config dir (default: /etc/cni/net.d)
   --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin)
+  --cluster-dns <IP>[,<IP>…]      cluster DNS Service IP(s) written into ClusterFirst pods'
+                                  resolv.conf (upstream kubelet --cluster-dns; repeatable).
+                                  Without it ClusterFirst pods fall back to the host's
+                                  resolvers and cannot resolve Service names
+  --cluster-domain <DOMAIN>       cluster DNS domain for pod search paths
+                                  (default: cluster.local)
+  --resolv-conf <PATH>            host resolv.conf for dnsPolicy=Default and the upstream
+                                  search suffixes (default: /etc/resolv.conf; on
+                                  systemd-resolved hosts /run/systemd/resolve/resolv.conf)
   --cgroup-parent <PATH>          that rustkube-rt's --cgroup-parent: where pod usage is
                                   read (/metrics/resource, /stats/summary) and pods are
                                   stopped if rt died (default: /sys/fs/cgroup/rustkube)
@@ -174,6 +183,10 @@ options:
 
 /// Default state root.
 pub const DEFAULT_AGENT_DATA_DIR: &str = "/var/lib/rustkube-agent";
+/// Default `--cluster-domain` (the control plane's default too).
+pub const DEFAULT_CLUSTER_DOMAIN: &str = "cluster.local";
+/// Default `--resolv-conf`.
+pub const DEFAULT_RESOLV_CONF: &str = "/etc/resolv.conf";
 /// Default `--cert-rotation-fraction` (upstream kubelet rotates at 70-90 %).
 pub const DEFAULT_ROTATION_FRACTION: f64 = 0.7;
 /// File holding the current client certificate + key (one PEM).
@@ -357,6 +370,13 @@ pub struct AgentConfig {
     pub proxy: AgentProxy,
     /// Node Lease renew interval override (`None`: kubelet default).
     pub lease_renew_interval: Option<Duration>,
+    /// Cluster DNS Service IPs for `ClusterFirst` pods (`--cluster-dns`;
+    /// empty: those pods fall back to the host's resolvers, as upstream).
+    pub cluster_dns: Vec<String>,
+    /// Cluster DNS domain (`--cluster-domain`).
+    pub cluster_domain: String,
+    /// Host `resolv.conf` (`--resolv-conf`).
+    pub resolv_conf: PathBuf,
 }
 
 impl AgentConfig {
@@ -378,6 +398,9 @@ impl AgentConfig {
             cert_expiration: None,
             proxy: AgentProxy::Off,
             lease_renew_interval: None,
+            cluster_dns: Vec::new(),
+            cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
+            resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
         }
     }
 
@@ -499,6 +522,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut cni_bin = None;
     let mut fraction = None;
     let mut expiration = None;
+    let mut cluster_dns = Vec::new();
+    let mut cluster_domain = None;
+    let mut resolv_conf = None;
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = match arg.split_once('=') {
@@ -570,6 +596,26 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
             "--cni-conf-dir" => cni_conf = Some(PathBuf::from(value)),
             "--cni-bin-dir" => cni_bin = Some(PathBuf::from(value)),
+            "--cluster-dns" => {
+                for ip in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+                    if ip.parse::<IpAddr>().is_err() {
+                        return Err(format!("--cluster-dns {ip:?} is not an IP address"));
+                    }
+                    if !cluster_dns.iter().any(|x| x == ip) {
+                        cluster_dns.push(ip.to_owned());
+                    }
+                }
+            }
+            "--cluster-domain" => {
+                let d = value.trim().trim_end_matches('.').to_owned();
+                if !is_dns_subdomain(&d) {
+                    return Err(format!(
+                        "--cluster-domain {value:?} is not a lowercase RFC 1123 subdomain"
+                    ));
+                }
+                cluster_domain = Some(d);
+            }
+            "--resolv-conf" => resolv_conf = Some(PathBuf::from(value)),
             "--cert-rotation-fraction" => {
                 fraction = Some(
                     value
@@ -619,6 +665,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 socket,
                 cni_conf,
                 cni_bin,
+                cluster_dns,
+                cluster_domain,
+                resolv_conf,
             },
         )?;
         return Ok(AgentCommand::Run(Box::new(cfg)));
@@ -665,6 +714,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             socket,
             cni_conf,
             cni_bin,
+            cluster_dns,
+            cluster_domain,
+            resolv_conf,
         },
     )?;
     Ok(AgentCommand::Run(Box::new(cfg)))
@@ -685,6 +737,9 @@ struct CommonFlags {
     socket: Option<PathBuf>,
     cni_conf: Option<PathBuf>,
     cni_bin: Option<PathBuf>,
+    cluster_dns: Vec<String>,
+    cluster_domain: Option<String>,
+    resolv_conf: Option<PathBuf>,
 }
 
 /// Applies [`CommonFlags`] to `cfg` and validates the result.
@@ -703,6 +758,13 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     cfg.pod_cidr = f.pod_cidr;
     cfg.taints = f.taints;
     cfg.labels = f.labels;
+    cfg.cluster_dns = f.cluster_dns;
+    if let Some(d) = f.cluster_domain {
+        cfg.cluster_domain = d;
+    }
+    if let Some(r) = f.resolv_conf {
+        cfg.resolv_conf = r;
+    }
     cfg.runtime = if f.fake {
         AgentRuntime::Fake
     } else {
@@ -1997,6 +2059,9 @@ impl AgentKubelet {
         kcfg.pod_cidr.clone_from(&cfg.pod_cidr);
         kcfg.taints.clone_from(&cfg.taints);
         kcfg.labels.clone_from(&cfg.labels);
+        kcfg.cluster_dns.clone_from(&cfg.cluster_dns);
+        kcfg.cluster_domain.clone_from(&cfg.cluster_domain);
+        kcfg.resolv_conf_path.clone_from(&cfg.resolv_conf);
         if let Some(every) = cfg.lease_renew_interval {
             kcfg.lease_renew_interval = every;
         }
@@ -3181,6 +3246,51 @@ mod tests {
         let mut both = base.to_vec();
         both.extend_from_slice(&["--enable-proxy", "--disable-proxy"]);
         assert!(parse_args(&args(&both)).is_err());
+    }
+
+    /// `--cluster-dns` / `--cluster-domain` / `--resolv-conf` (upstream
+    /// kubelet flags): without them a worker's `ClusterFirst` pods fall back
+    /// to the host's resolvers and never see the cluster DNS Service.
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn parses_cluster_dns_flags() {
+        let base = ["--bootstrap-kubeconfig", "k", "--node-name", "w"];
+        let parse = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            parse_args(&args(&a))
+        };
+        let cfg = match parse(&[]) {
+            Ok(AgentCommand::Run(cfg)) => cfg,
+            other => unreachable!("unexpected parse result: {other:?}"),
+        };
+        assert!(cfg.cluster_dns.is_empty());
+        assert_eq!(cfg.cluster_domain, "cluster.local");
+        assert_eq!(cfg.resolv_conf, PathBuf::from("/etc/resolv.conf"));
+        let cfg = match parse(&[
+            "--cluster-dns",
+            "10.248.0.10, fd00::a",
+            "--cluster-dns=10.248.0.11",
+            "--cluster-dns",
+            "10.248.0.10",
+            "--cluster-domain",
+            "example.internal.",
+            "--resolv-conf=/run/systemd/resolve/resolv.conf",
+        ]) {
+            Ok(AgentCommand::Run(cfg)) => cfg,
+            other => unreachable!("unexpected parse result: {other:?}"),
+        };
+        assert_eq!(cfg.cluster_dns, ["10.248.0.10", "fd00::a", "10.248.0.11"]);
+        assert_eq!(cfg.cluster_domain, "example.internal");
+        assert_eq!(cfg.resolv_conf, PathBuf::from("/run/systemd/resolve/resolv.conf"));
+        for bad in [
+            &["--cluster-dns", "kube-dns"][..],
+            &["--cluster-dns", "10.0.0.1;nameserver 1.1.1.1"][..],
+            &["--cluster-domain", "Bad_Domain"][..],
+            &["--cluster-domain", "a\nnameserver 1.1.1.1"][..],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} must be refused");
+        }
     }
 
     /// `--kubelet-port`: default `0` (ephemeral, the bound port is

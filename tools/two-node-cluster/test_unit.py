@@ -220,7 +220,13 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
             self.assertIn("--kubelet-port", used)
             self.assertIn("--client-ca-file", used)
             self.assertIn("--cgroup-parent", used)
+            self.assertIn("--cluster-dns", used)
         self.assertNotIn("--spawn-runtime", flags_of(t.agent_argv(plan())))
+        argv = t.agent_argv(plan(resolv_conf="/run/systemd/resolve/resolv.conf"))
+        self.assertEqual(set(flags_of(argv)) - known, set())
+        self.assertEqual(argv[argv.index("--cluster-dns") + 1], t.DEFAULT_CLUSTER_DNS)
+        self.assertEqual(argv[argv.index("--resolv-conf") + 1], "/run/systemd/resolve/resolv.conf")
+        self.assertNotIn("--resolv-conf", t.agent_argv(plan()))
 
     def test_serving_signer_matches_rk_authn(self):
         src = (REPO / "crates/rk-authn/src/csr.rs").read_text(encoding="utf-8")
@@ -433,6 +439,56 @@ class Rendering(unittest.TestCase):
             net = ipaddress.ip_network(ptp["ipam"]["ranges"][0][0]["subnet"])
             self.assertEqual(str(net), self.p.pod_cidr(role))
             self.assertIn(ipaddress.ip_address(ptp["ipam"]["ranges"][0][0]["gateway"]), net)
+
+    def test_cni_conformance_profile(self):
+        p = plan(cni_profile="conformance")
+        for role in t.ROLES:
+            c = p.conflist(role)
+            self.assertEqual(c["name"], f"rk2n-{p.run_id}")
+            self.assertEqual([pl["type"] for pl in c["plugins"]], ["ptp", "portmap", "loopback"])
+            ptp, pm = c["plugins"][0], c["plugins"][1]
+            self.assertIs(ptp["ipMasq"], True)
+            self.assertEqual(pm, {"type": "portmap", "capabilities": {"portMappings": True}, "snat": True})
+            r = ptp["ipam"]["ranges"][0][0]
+            # masquerade exempts the whole cluster CIDR; allocation stays in the node's /24
+            self.assertEqual(r["subnet"], p.cluster_cidr)
+            node = ipaddress.ip_network(p.pod_cidr(role))
+            for k in ("rangeStart", "rangeEnd", "gateway"):
+                self.assertIn(ipaddress.ip_address(r[k]), node)
+            self.assertNotEqual(r["gateway"], r["rangeStart"])
+            self.assertTrue(ptp["ipam"]["dataDir"].startswith(p.workdir(role) + "/"))
+        self.assertEqual(plan().cni_network(), "rk2n")
+        with self.assertRaises(t.HarnessError):
+            t.cni_conflist("10.99.0.0/24", "/x", profile="conformance", cluster_cidr="10.247.0.0/16")
+        with self.assertRaises(t.HarnessError):
+            t.cni_conflist("10.247.0.0/24", "/x", profile="bogus")
+        self.assertTrue(any("cni-profile" in v for v in t.plan_violations(plan(cni_profile="bogus"))))
+        self.assertEqual(t.plan_violations(p), [])
+
+    def test_cni_nat_cleanup_only_this_network(self):
+        rules = "\n".join([
+            "-P POSTROUTING ACCEPT",
+            "-N CNI-HOSTPORT-DNAT",
+            "-N CNI-aaaa",
+            "-N CNI-bbbb",
+            "-N CNI-DN-cccc",
+            '-A POSTROUTING -s 10.247.0.2/32 -m comment --comment "name: \\"rk2n-abcd1234\\" id: \\"c1\\"" -j CNI-aaaa',
+            '-A POSTROUTING -s 10.247.0.9/32 -m comment --comment "name: \\"rk-cpl\\" id: \\"zz\\"" -j CNI-bbbb',
+            '-A CNI-aaaa -d 10.247.0.0/16 -m comment --comment "name: \\"rk2n-abcd1234\\" id: \\"c1\\"" -j ACCEPT',
+            '-A CNI-aaaa ! -d 224.0.0.0/4 -m comment --comment "name: \\"rk2n-abcd1234\\" id: \\"c1\\"" -j MASQUERADE',
+            '-A CNI-bbbb ! -d 224.0.0.0/4 -m comment --comment "name: \\"rk-cpl\\" id: \\"zz\\"" -j MASQUERADE',
+            '-A CNI-HOSTPORT-DNAT -p tcp -m comment --comment "dnat name: \\"rk2n-abcd1234\\" id: \\"c2\\"" -m multiport --dports 8080 -j CNI-DN-cccc',
+            "-A CNI-HOSTPORT-MASQ -m mark --mark 0x2000/0x2000 -j MASQUERADE",
+        ])
+        dels, chains = t.cni_nat_cleanup(rules, "rk2n-abcd1234")
+        self.assertEqual(len(dels), 4)
+        self.assertTrue(all(d[:4] == ["iptables", "-t", "nat", "-D"] for d in dels))
+        self.assertEqual([d[4] for d in dels], ["POSTROUTING", "CNI-HOSTPORT-DNAT", "CNI-aaaa", "CNI-aaaa"])
+        self.assertIn('name: "rk2n-abcd1234" id: "c1"', dels[0])
+        self.assertEqual(chains, ["CNI-DN-cccc", "CNI-aaaa"])
+        self.assertEqual(t.cni_nat_cleanup(rules, "rk2n-zzzz9999"), ([], []))
+        # the shared portmap chains are never ours to delete
+        self.assertFalse(any(c.startswith("CNI-HOSTPORT-") for c in chains))
 
     def test_bootstrap_kubeconfig(self):
         kc = t.bootstrap_kubeconfig("https://192.0.2.10:16443", b"PEM", "abcdef.0123456789abcdef", "rk2n-x-wk")
@@ -698,6 +754,7 @@ class Teardown(unittest.TestCase):
             self.assertLess(steps.index("kill-cgroup"), steps.index("mounts"))
             self.assertLess(steps.index("mounts"), steps.index("workdir"))
             self.assertEqual(steps[-1], "verify")
+            self.assertLess(steps.index("kill-cgroup"), steps.index("cni-nat"))
             self.assertTrue(all(st.startswith("stop:") for st in steps[: steps.index("kill-cgroup")]))
         self.assertIn("sysctl", s)
         self.assertNotIn("sysctl", a)
