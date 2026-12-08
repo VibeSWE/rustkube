@@ -960,7 +960,7 @@
   - fable
   - neon
   - astra
-  notes: 'Needs standalone flanneld (kube subnet manager) on the node because K3s embeds flannel in its agent, and may need K3s egress-selector-mode tuning for apiserver-to-kubelet dialing. Proves SPDY against the real Go implementation. 24h soak started 2026-12-08T00:56Z (keep todo until 2026-12-09T00:56Z + K3s apiserver streaming check with --egress-selector-mode=disabled): release 623876d8 rustkube agent (sha256: 62784cbf..., --kubelet-port 10250 --enable-proxy, tainted NoSchedule) joined to isolated K3s v1.37.2+k3s1; bidirectional cross-node pod-to-pod + pod-to-ClusterIP verified; idle RSS 19.57 MiB (13.49 MiB PSS), incremental RAM +0.337 MiB/pod over +20 pods.'
+  notes: 'Needs standalone flanneld (kube subnet manager) on the node because K3s embeds flannel in its agent, and may need K3s egress-selector-mode tuning for apiserver-to-kubelet dialing. Proves SPDY against the real Go implementation. 24h soak started 2026-12-08T00:56Z (clock reset cleanly to 2026-12-08T02:01Z after brief 5m pause for 2-node sonobuoy; keep todo until 2026-12-09T02:01Z + K3s apiserver streaming check with --egress-selector-mode=disabled): release 623876d8 rustkube agent (sha256: 62784cbf..., --kubelet-port 10250 --enable-proxy, tainted NoSchedule) joined to isolated K3s v1.37.2+k3s1; bidirectional cross-node pod-to-pod + pod-to-ClusterIP verified; idle RSS 19.57 MiB (13.49 MiB PSS), incremental RAM +0.337 MiB/pod over +20 pods.'
 - id: rk-controller-runtime
   kind: crate
   title: Workqueue, expectations, fenced Lease leader election
@@ -2676,7 +2676,7 @@
   title: sonobuoy quick mode passes
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - tool-conformance-ratchet
   - rustkube-agent-join
@@ -2695,6 +2695,8 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-08: 2-node qualifying tools/sonobuoy-quick/run.sh --expect-nodes 2 via tools/two-node-cluster/run.sh (19/19 cluster checks PASS incl. agent serving CSR approval, logs-exec-agent-node, agent-node-resource-metrics, stock CoreDNS) at 817d147b (cargo-gate: rustkube-server-single sha256: f62ae765..., rustkube 130f8493..., rustkube-rt 77dd767a..., rustkube-launch 51caf05f..., rustkube-anchor a6360b2d...) with unmodified pinned sonobuoy v0.57.5 (--mode quick --kubernetes-version v1.37.3): verdict=PASS, counts_for_gate=True, failures=[], duration_s=292.1, 2/2 Ready v1.37.3-rustkube nodes, e2e 8/8 passed / 0 failed / 3205 skipped (quick_focus_passed=True), systemd-logs passed on both nodes (1/1 control-plane + 1/1 worker agent), results_tarball 104 members / 652,149 B (sha256: 02346f65...), teardown.verified=True, rbac_revoked=True, leftovers=[]."
 - id: rk-kubelet-terminated-logs
   kind: crate
   title: Terminated-pod log retention and NodeLogBackend disk fallback
