@@ -109,10 +109,7 @@ impl<K: Eq + Hash + Clone> ItemExponentialFailureRateLimiter<K> {
 
     pub(crate) fn record_one_with_prev(&self, item: &K) -> Option<u32> {
         let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-        let prev = failures.get(item).copied();
-        let next = prev.unwrap_or(0).saturating_add(1);
-        failures.insert(item.clone(), next);
-        prev
+        bump_failures(&mut failures, item)
     }
 
     pub(crate) fn rollback(&self, item: &K, prev: Option<u32>) {
@@ -402,16 +399,14 @@ impl<K: Eq + Hash + Clone> ItemFastSlowRateLimiter<K> {
         if !delay.is_zero() {
             return None;
         }
-        failures.insert(item.clone(), next);
-        Some(prev)
+        // Same lock, so this stores `next` and returns `prev` exactly as
+        // `insert(item.clone(), next)` did, copying the key only if untracked.
+        Some(bump_failures(&mut failures, item))
     }
 
     pub(crate) fn record_one_with_prev(&self, item: &K) -> Option<u32> {
         let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-        let prev = failures.get(item).copied();
-        let next = prev.unwrap_or(0).saturating_add(1);
-        failures.insert(item.clone(), next);
-        prev
+        bump_failures(&mut failures, item)
     }
 
     pub(crate) fn rollback(&self, item: &K, prev: Option<u32>) {

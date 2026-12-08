@@ -1313,3 +1313,120 @@ proptest! {
         }
     }
 }
+
+#[derive(Clone, Debug)]
+enum FullHeapOp {
+    AddRateLimited(u8),
+    Forget(u8),
+    NumRequeues(u8),
+    Pop,
+}
+
+fn full_heap_op_strategy() -> impl Strategy<Value = Vec<FullHeapOp>> {
+    prop::collection::vec(
+        prop_oneof![
+            6 => (0u8..4).prop_map(FullHeapOp::AddRateLimited),
+            1 => (0u8..4).prop_map(FullHeapOp::Forget),
+            2 => (0u8..4).prop_map(FullHeapOp::NumRequeues),
+            3 => Just(FullHeapOp::Pop),
+        ],
+        1..200,
+    )
+}
+
+proptest! {
+    /// Zero-delay bypass of a full delay heap (`try_when_zero` /
+    /// `commit_any_with_undo` -> `record_one_with_prev` and
+    /// `ItemFastSlowRateLimiter::try_when_zero`) matches the pre-change
+    /// semantics: admit iff every child's next delay is zero, then bump every
+    /// per-item child's count by one; otherwise reject with
+    /// `CapacityExceeded` and leave every count untouched.
+    #[test]
+    fn full_heap_zero_delay_bypass_matches_reference_counts(
+        ops in full_heap_op_strategy(),
+        exp_zero in any::<bool>(),
+        fast_zero in any::<bool>(),
+        slow_zero in any::<bool>(),
+        max_fast_attempts in 0u32..4,
+    ) {
+        let (exp_base, exp_max) = if exp_zero {
+            (Duration::ZERO, Duration::ZERO)
+        } else {
+            (Duration::from_millis(1), Duration::from_secs(1))
+        };
+        let fast = if fast_zero { Duration::ZERO } else { Duration::from_millis(3) };
+        let slow = if slow_zero { Duration::ZERO } else { Duration::from_secs(7) };
+        let limiter = RateLimiter::<String>::max_of(vec![
+            RateLimiter::exponential(exp_base, exp_max).expect("exp"),
+            RateLimiter::fast_slow(fast, slow, max_fast_attempts),
+            RateLimiter::fast_slow(Duration::from_secs(1), Duration::from_secs(2), 1)
+                .with_max_wait(Duration::ZERO),
+        ]);
+        let clock = ManualClock::paused();
+        let cfg = DelayingQueueConfig::new()
+            .with_clock(QueueClock::Manual(Arc::clone(&clock)))
+            .with_max_delayed(1);
+        let rlq = RateLimitingQueue::with_config(limiter, cfg).expect("rlq");
+        rlq.try_add_after("filler".to_owned(), Duration::from_secs(3_600))
+            .expect("filler");
+
+        // Pre-change reference: one failure count per key (all three per-item
+        // children move in lockstep), plus the ready deque and counters.
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        let mut ready: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut retries = 1u64;
+        let mut dropped = 0u64;
+
+        for op in ops {
+            match op {
+                FullHeapOp::AddRateLimited(k) => {
+                    let key = format!("default/obj-{k}");
+                    let c = counts.get(&key).copied().unwrap_or(0);
+                    let next = c.saturating_add(1);
+                    let fast_slow_zero =
+                        if next <= max_fast_attempts { fast_zero } else { slow_zero };
+                    let admit = exp_zero && fast_slow_zero;
+                    let res = rlq.try_add_rate_limited(key.clone());
+                    if admit {
+                        prop_assert!(res.is_ok(), "{res:?}");
+                        counts.insert(key.clone(), next);
+                        retries += 1;
+                        if !ready.contains(&key) {
+                            ready.push_back(key);
+                        }
+                    } else {
+                        let err = res.expect_err("rejected");
+                        prop_assert_eq!(err.kind(), WorkqueueErrorKind::CapacityExceeded);
+                        dropped += 1;
+                    }
+                }
+                FullHeapOp::Forget(k) => {
+                    let key = format!("default/obj-{k}");
+                    rlq.forget(&key);
+                    counts.remove(&key);
+                }
+                FullHeapOp::NumRequeues(k) => {
+                    let key = format!("default/obj-{k}");
+                    let want = usize::try_from(counts.get(&key).copied().unwrap_or(0))
+                        .unwrap_or(usize::MAX);
+                    prop_assert_eq!(rlq.num_requeues(&key), want);
+                }
+                FullHeapOp::Pop => {
+                    let got = rlq.try_get().map(|g| g.key().clone());
+                    prop_assert_eq!(got, ready.pop_front());
+                }
+            }
+            let stats = rlq.stats();
+            prop_assert_eq!(stats.retries, retries);
+            prop_assert_eq!(stats.dropped_delayed, dropped);
+            prop_assert_eq!(stats.delayed, 1);
+            prop_assert_eq!(rlq.len(), ready.len());
+        }
+        for (key, &c) in &counts {
+            prop_assert_eq!(
+                rlq.num_requeues(key),
+                usize::try_from(c).unwrap_or(usize::MAX)
+            );
+        }
+    }
+}
