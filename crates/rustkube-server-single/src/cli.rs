@@ -2194,10 +2194,16 @@ mod tests {
             cfg.managed_runtime.map(|m| m.cgroup_parent),
             Some(PathBuf::from("/sys/fs/cgroup/custom/rt"))
         );
-        // Relative or `..` paths are refused.
+        // Relative or `..` paths are refused for an external runtime (a
+        // managed runtime takes a subtree name instead).
         for bad in ["custom/rt", "/sys/fs/cgroup/../rt", "../rt"] {
-            let err =
-                parse_args(["server", "--single-node", "--rt-cgroup-parent", bad]).unwrap_err();
+            let err = parse_args([
+                "server",
+                "--runtime-socket=/run/ext/rt.sock",
+                "--rt-cgroup-parent",
+                bad,
+            ])
+            .unwrap_err();
             assert!(err.message().contains("--rt-cgroup-parent"), "{bad}: {err}");
         }
     }
