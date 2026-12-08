@@ -23,7 +23,7 @@ use std::path::Path;
 
 use rk_apiserver::aggregation::{AUTOMANAGED_LABEL, AUTOMANAGED_ON_START, AUTOMANAGED_TRUE};
 use rk_apiserver::kind::types::{APIService, CustomResourceDefinition, Secret, StorageClass};
-use rk_apiserver::registry::{ResourceDef, ResourceId};
+use rk_apiserver::registry::{APISERVICES, ResourceDef, ResourceId};
 use rk_crd::compile::{CompiledCrd, compile_crd};
 use rk_raft_store_snapshot::{ErrorKind as SnapErrKind, SnapshotReader};
 use serde_json::Value;
@@ -537,7 +537,7 @@ impl ExportPlanner<'_> {
             }
         };
         let target_key = format!("/registry/{group}/{plural}/{tail}");
-        if builtin_def(&target_key).is_some() {
+        if export_builtin_def(&target_key).is_some() {
             self.reject(
                 key,
                 format!(
@@ -821,6 +821,14 @@ impl ExportPlanner<'_> {
     }
 }
 
+/// The built-in resource owning an exported key: every always-served
+/// resource ([`builtin_def`]) plus the opt-in `apiservices` (F-044: the
+/// aggregation layer is optional on RustKube but always present on K3s, so
+/// stored `APIService`s are exported whenever they exist).
+fn export_builtin_def(key: &str) -> Option<&'static ResourceDef> {
+    builtin_def(key).or_else(|| key.starts_with(APISERVICES.prefix).then_some(&APISERVICES))
+}
+
 /// F-046 (export side, Astra rc1 #6): a rollback export is published only
 /// when the snapshot provably covers the fenced API revision `fence_rev`:
 /// its verified header `head_rev` (the evidence; the `RKSNAP` format is
@@ -896,7 +904,7 @@ pub fn plan_export(
     for (kv, key) in rest {
         if key.starts_with(rk_crd::CR_STORAGE_ROOT) {
             p.process_cr(kv, key);
-        } else if let Some(def) = builtin_def(key) {
+        } else if let Some(def) = export_builtin_def(key) {
             p.process_builtin(kv, key, def);
         } else {
             p.reject(
