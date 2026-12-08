@@ -93,6 +93,11 @@ pub mod names {
 
     /// RustKube self-reported resident memory bytes per subsystem (`subsystem`).
     pub const RUSTKUBE_MEMORY_BYTES: &str = "rustkube_memory_bytes";
+    /// Native NetworkPolicy change-to-kernel latency histogram in seconds.
+    pub const RUSTKUBE_NETWORK_POLICY_SYNC_DURATION_SECONDS: &str =
+        "rustkube_network_policy_sync_duration_seconds";
+    /// Native NetworkPolicy enforcer degraded gauge (`1` while the last sync failed).
+    pub const RUSTKUBE_NETWORK_POLICY_DEGRADED: &str = "rustkube_network_policy_degraded";
     /// RustKube dropped metric series registrations due to cardinality cap.
     pub const RUSTKUBE_METRICS_CARDINALITY_DROPPED_TOTAL: &str =
         "rustkube_metrics_cardinality_dropped_total";
@@ -2078,6 +2083,14 @@ pub struct ProxyMetrics {
     pub sync_proxy_rules_duration_seconds: Histogram64<15>,
     /// `kubeproxy_network_programming_duration_seconds` (`0.001..16.384`).
     pub network_programming_duration_seconds: Histogram64<15>,
+    /// `rustkube_network_policy_sync_duration_seconds` (`0.001..16.384`): native
+    /// NetworkPolicy latency from an observed change to the kernel holding it
+    /// (debounce and retries included).
+    pub network_policy_sync_duration_seconds: Histogram64<15>,
+    /// `rustkube_network_policy_degraded`: `1` while the last native sync failed
+    /// (the previous generation keeps enforcing), `0` after a success, `-1` (not
+    /// exported) until the native enforcer runs.
+    pub network_policy_degraded: Gauge,
 }
 
 impl Default for ProxyMetrics {
@@ -2093,7 +2106,22 @@ impl ProxyMetrics {
         Self {
             sync_proxy_rules_duration_seconds: Histogram64::new(),
             network_programming_duration_seconds: Histogram64::new(),
+            network_policy_sync_duration_seconds: Histogram64::new(),
+            network_policy_degraded: Gauge::with_value(-1),
         }
+    }
+
+    /// Observes native NetworkPolicy change-to-kernel latency.
+    #[inline]
+    pub fn observe_network_policy_sync(&self, duration: Duration) {
+        self.network_policy_sync_duration_seconds
+            .observe_duration(&PROXY_DURATION_BUCKETS, duration);
+    }
+
+    /// Records whether the native NetworkPolicy enforcer is degraded.
+    #[inline]
+    pub fn set_network_policy_degraded(&self, degraded: bool) {
+        self.network_policy_degraded.set(i64::from(degraded));
     }
 
     /// Observes proxy rule sync duration.
@@ -2114,6 +2142,7 @@ impl ProxyMetrics {
     pub fn reset(&self) {
         self.sync_proxy_rules_duration_seconds.reset();
         self.network_programming_duration_seconds.reset();
+        self.network_policy_sync_duration_seconds.reset();
     }
 
     fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
@@ -2144,6 +2173,29 @@ impl ProxyMetrics {
                 &PROXY_DURATION_BUCKETS,
                 &snap,
             )?;
+        }
+        if !self.network_policy_sync_duration_seconds.is_empty() {
+            w.write_header(
+                names::RUSTKUBE_NETWORK_POLICY_SYNC_DURATION_SECONDS,
+                "Native NetworkPolicy latency from an observed change to the kernel holding it, in seconds.",
+                MetricType::Histogram,
+            )?;
+            let snap = self.network_policy_sync_duration_seconds.snapshot();
+            w.write_histogram_sample(
+                names::RUSTKUBE_NETWORK_POLICY_SYNC_DURATION_SECONDS,
+                &[],
+                &PROXY_DURATION_BUCKETS,
+                &snap,
+            )?;
+        }
+        let degraded = self.network_policy_degraded.get();
+        if degraded >= 0 {
+            w.write_header(
+                names::RUSTKUBE_NETWORK_POLICY_DEGRADED,
+                "1 while the last native NetworkPolicy sync failed (the previous rules keep enforcing).",
+                MetricType::Gauge,
+            )?;
+            w.write_gauge_sample(names::RUSTKUBE_NETWORK_POLICY_DEGRADED, &[], degraded)?;
         }
         Ok(())
     }

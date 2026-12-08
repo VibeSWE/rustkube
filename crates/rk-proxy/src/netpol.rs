@@ -1,0 +1,509 @@
+//! Native NetworkPolicy enforcement (`--network-policy=native`).
+//!
+//! Informers on `NetworkPolicy`, `Pod` and `Namespace` feed the pure
+//! [`rk_netpol`] compiler; the node's rules ([`rk_netpol::Scope::Node`]) are
+//! programmed into `inet rustkube_netpol` by [`rk_netpol_nft::NetpolApplier`].
+//!
+//! Fail-closed choices (same family as Calico and kube-router):
+//! * **Startup**: [`NetpolHandle::wait_synced`] resolves only after the
+//!   first successful sync; the server and agent wait for it before
+//!   reporting started, exactly like the Service proxy.
+//! * **Syncing / degraded**: a failed sync leaves the previous generation in
+//!   the kernel and retries with backoff; the fail-closed gate keeps pod IPs
+//!   the agent has not programmed yet (new pods) unreachable meanwhile,
+//!   but only while at least one NetworkPolicy exists cluster-wide (with
+//!   none, nothing can be selected, so lag never blocks pod traffic).
+//! * **Shutdown / crash**: the table is never deleted, so enforcement
+//!   survives agent restarts; only `--network-policy=off` removes it
+//!   ([`rk_netpol_nft::NetpolApplier::remove_table`]).
+//!
+//! Scope (node traffic is implementation-defined upstream): only the
+//! `forward` hook is filtered, so pod-to-pod traffic is enforced on routed
+//! CNIs (`ptp`, the built-in default) and, with `br_netfilter`, on bridged
+//! ones. Traffic between a pod and its own node (host to pod, and pod to a
+//! node address via the `input` hook) is not filtered: an egress policy does
+//! not block a pod from reaching its node.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use rk_client_api::RkClient;
+use rk_informer::{
+    EventSubscription, InformerConfig, Lister, OverflowPolicy, SharedInformerFactory,
+    ShutdownSignal, SubscriptionConfig,
+};
+use rk_metrics::ProxyMetrics;
+use rk_netpol::{Cidr, NamespaceInfo, PodInfo, Ruleset, Scope, compile};
+use rk_netpol_nft::NetpolApplier;
+use rk_proxy_nft::NftBackend;
+use tokio::sync::watch;
+
+use crate::error::{ProxyError, ProxyErrorKind};
+use crate::resources::{NamespaceResource, NetworkPolicyResource, PodResource};
+
+/// `--network-policy` / YAML `network-policy`.
+///
+/// The default stays [`Self::Off`] until the native data plane has passed the
+/// real-kernel, real-CNI end-to-end gate; flipping it is a one-line change.
+/// `native` enforces pod-to-pod traffic only; pod-to-own-node traffic is not
+/// filtered (see the module docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetworkPolicyMode {
+    /// Enforce NetworkPolicies with the built-in nftables data plane.
+    Native,
+    /// Do not enforce (an external CNI such as Cilium or Calico does); a
+    /// table left by an earlier native run is removed at startup.
+    #[default]
+    Off,
+}
+
+impl NetworkPolicyMode {
+    /// Parses `native` / `off`.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "native" => Some(Self::Native),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// The flag spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// CNI plugins that enforce NetworkPolicy themselves, matched against the
+/// file names they install under the CNI config directory.
+/// [`detect_enforcing_cni`] uses it to warn about double enforcement.
+pub const ENFORCING_CNIS: [&str; 2] = ["cilium", "calico"];
+
+/// Returns the name of a NetworkPolicy-enforcing CNI found in
+/// `cni_conf_names` (file names under the CNI config directory) or, for
+/// Cilium, its `cilium_host` interface in `host_ifaces`.
+#[must_use]
+pub fn detect_enforcing_cni<'a>(
+    cni_conf_names: impl IntoIterator<Item = &'a str>,
+    host_ifaces: &[&str],
+) -> Option<&'static str> {
+    let names: Vec<String> = cni_conf_names
+        .into_iter()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    ENFORCING_CNIS.into_iter().find(|cni| {
+        names.iter().any(|n| n.contains(cni))
+            || (*cni == "cilium" && host_ifaces.contains(&"cilium_host"))
+    })
+}
+
+/// Default debounce coalescing informer bursts into one sync.
+pub const DEFAULT_NETPOL_DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Controller settings.
+#[derive(Clone, Debug)]
+pub struct NetpolControllerConfig {
+    /// This node (`spec.nodeName` of the pods it enforces for).
+    pub node_name: String,
+    /// Pod ranges the fail-closed gate covers: the cluster's `--pod-cidr`,
+    /// which the default CNI allocates every node's pods from. Node objects
+    /// are not read (no cluster-wide Node access for node identities); empty
+    /// means no gate, so pods not yet programmed are reachable meanwhile.
+    pub extra_gate_cidrs: Vec<Cidr>,
+    /// Debounce window.
+    pub debounce: Duration,
+    /// First retry delay after a failed sync.
+    pub retry_base: Duration,
+    /// Retry delay cap.
+    pub retry_max: Duration,
+    /// Per-informer event queue capacity.
+    pub subscription_capacity: usize,
+}
+
+impl NetpolControllerConfig {
+    /// Defaults for `node_name`.
+    #[must_use]
+    pub fn for_node(node_name: impl Into<String>) -> Self {
+        Self {
+            node_name: node_name.into(),
+            extra_gate_cidrs: Vec::new(),
+            debounce: DEFAULT_NETPOL_DEBOUNCE,
+            retry_base: Duration::from_millis(200),
+            retry_max: Duration::from_secs(10),
+            subscription_capacity: 1024,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    syncs: AtomicU64,
+    errors: AtomicU64,
+    generation: AtomicU64,
+    isolated_pods: AtomicU64,
+    issues: AtomicU64,
+    degraded: AtomicBool,
+}
+
+/// Point-in-time controller counters (exported as metrics by the agent).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetpolStatsSnapshot {
+    /// Successful syncs that changed the ruleset.
+    pub syncs: u64,
+    /// Failed syncs.
+    pub errors: u64,
+    /// Generation enforcing now.
+    pub generation: u64,
+    /// Local pods isolated in at least one direction.
+    pub isolated_pods: u64,
+    /// Policy problems found by the last compile.
+    pub issues: u64,
+    /// The last sync failed (the previous generation is enforcing).
+    pub degraded: bool,
+}
+
+/// Observes a running [`NetpolController`].
+#[derive(Clone)]
+pub struct NetpolHandle {
+    synced: watch::Receiver<bool>,
+    stats: Arc<Stats>,
+}
+
+impl NetpolHandle {
+    /// True once the first sync succeeded.
+    #[must_use]
+    pub fn is_synced(&self) -> bool {
+        *self.synced.borrow()
+    }
+
+    /// Resolves `true` after the first successful sync, `false` if the
+    /// controller exits first.
+    pub async fn wait_synced(&self) -> bool {
+        let mut rx = self.synced.clone();
+        rx.wait_for(|s| *s).await.is_ok()
+    }
+
+    /// Current counters.
+    #[must_use]
+    pub fn stats(&self) -> NetpolStatsSnapshot {
+        let s = &self.stats;
+        NetpolStatsSnapshot {
+            syncs: s.syncs.load(Ordering::Relaxed),
+            errors: s.errors.load(Ordering::Relaxed),
+            generation: s.generation.load(Ordering::Relaxed),
+            isolated_pods: s.isolated_pods.load(Ordering::Relaxed),
+            issues: s.issues.load(Ordering::Relaxed),
+            degraded: s.degraded.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Builds this node's [`Ruleset`] from informer snapshots; also returns the
+/// number of compile issues.
+#[must_use]
+pub fn build_ruleset(
+    config: &NetpolControllerConfig,
+    policies: &[Arc<NetworkPolicyResource>],
+    pods: &[Arc<PodResource>],
+    namespaces: &[Arc<NamespaceResource>],
+) -> (Ruleset, usize) {
+    let policies: Vec<_> = policies.iter().map(|p| p.0.clone()).collect();
+    let pods: Vec<PodInfo> = pods
+        .iter()
+        .filter_map(|p| PodInfo::from_pod(&p.0))
+        .collect();
+    let nss: Vec<NamespaceInfo> = namespaces
+        .iter()
+        .map(|n| NamespaceInfo::from_namespace(&n.0))
+        .collect();
+    let gate: BTreeSet<Cidr> = config.extra_gate_cidrs.iter().copied().collect();
+    let gate: Vec<Cidr> = gate.into_iter().collect();
+    let compiled = compile(&policies, &pods, &nss, Scope::Node(&config.node_name));
+    let issues = compiled.issues.len();
+    (Ruleset::plan(&compiled, &pods, &gate), issues)
+}
+
+struct Informers {
+    np: (
+        Lister<NetworkPolicyResource>,
+        EventSubscription<NetworkPolicyResource>,
+    ),
+    pod: (Lister<PodResource>, EventSubscription<PodResource>),
+    ns: (
+        Lister<NamespaceResource>,
+        EventSubscription<NamespaceResource>,
+    ),
+}
+
+impl Informers {
+    fn drain(&mut self) {
+        while self.np.1.try_recv().is_ok() {}
+        while self.pod.1.try_recv().is_ok() {}
+        while self.ns.1.try_recv().is_ok() {}
+        let _ = self.np.1.clear_resync_flag();
+        let _ = self.pod.1.clear_resync_flag();
+        let _ = self.ns.1.clear_resync_flag();
+    }
+
+    /// Waits for any event; `false` when a subscription closed.
+    async fn changed(&mut self) -> bool {
+        tokio::select! {
+            ev = self.np.1.recv() => ev.is_some(),
+            ev = self.pod.1.recv() => ev.is_some(),
+            ev = self.ns.1.recv() => ev.is_some(),
+        }
+    }
+}
+
+/// Informer-driven NetworkPolicy controller for one node.
+pub struct NetpolController<B: NftBackend> {
+    config: NetpolControllerConfig,
+    applier: NetpolApplier<B>,
+    synced_tx: watch::Sender<bool>,
+    stats: Arc<Stats>,
+    metrics: Option<&'static ProxyMetrics>,
+    precondition_failed: bool,
+}
+
+fn sub<T: rk_client_api::ResourceObject>(
+    factory: &SharedInformerFactory<impl RkClient + Clone + 'static>,
+    capacity: usize,
+) -> Result<(Lister<T>, EventSubscription<T>), ProxyError> {
+    let inf = factory.informer_with::<T>(InformerConfig::default())?;
+    let cfg = SubscriptionConfig::new(capacity)
+        .with_overflow_policy(OverflowPolicy::DropAndFlagResync)
+        .with_initial_snapshot(false);
+    Ok((inf.lister(), inf.subscribe(cfg)?))
+}
+
+impl<B: NftBackend + Send + 'static> NetpolController<B> {
+    /// `marker` is the node's persisted netpol owner marker.
+    ///
+    /// # Errors
+    /// [`ProxyErrorKind::InvalidConfig`] for a bad marker.
+    pub fn new(
+        config: NetpolControllerConfig,
+        backend: B,
+        marker: Vec<u8>,
+    ) -> Result<Self, ProxyError> {
+        let applier = NetpolApplier::new(backend, marker)
+            .map_err(|e| ProxyError::new(ProxyErrorKind::InvalidConfig, e.to_string()))?;
+        let (synced_tx, _) = watch::channel(false);
+        Ok(Self {
+            config,
+            applier,
+            synced_tx,
+            stats: Arc::default(),
+            metrics: None,
+            precondition_failed: false,
+        })
+    }
+
+    /// Marks a node precondition as unmet (e.g. `br_netfilter` could not be
+    /// ensured on a bridged CNI): rules are still programmed, but the enforcer stays
+    /// degraded (stats and `rustkube_network_policy_degraded`) because some
+    /// traffic it should filter never reaches it.
+    #[must_use]
+    pub fn with_precondition_failure(mut self, failed: bool) -> Self {
+        self.precondition_failed = failed;
+        self.stats.degraded.store(failed, Ordering::Relaxed);
+        self
+    }
+
+    /// Records `rustkube_network_policy_sync_duration_seconds` (from the
+    /// change that woke the controller to the kernel holding it, debounce and
+    /// retries included) and `rustkube_network_policy_degraded` into
+    /// `metrics` (normally `rk_metrics::global().proxy()`).
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: &'static ProxyMetrics) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    /// A handle for readiness and metrics.
+    #[must_use]
+    pub fn handle(&self) -> NetpolHandle {
+        NetpolHandle {
+            synced: self.synced_tx.subscribe(),
+            stats: Arc::clone(&self.stats),
+        }
+    }
+
+    /// Runs until `shutdown`. Never deletes the table (fail-closed).
+    ///
+    /// # Errors
+    /// Informer failures and permanent data-plane errors (`EPERM`, a foreign
+    /// table, an oversized cutover); transient errors are retried.
+    pub async fn run<C: RkClient + Clone + 'static>(
+        self,
+        factory: &SharedInformerFactory<C>,
+        mut shutdown: ShutdownSignal,
+    ) -> Result<(), ProxyError> {
+        let Self {
+            config,
+            applier,
+            synced_tx,
+            stats,
+            metrics,
+            precondition_failed,
+        } = self;
+        let cap = config.subscription_capacity;
+        let mut inf = Informers {
+            np: sub(factory, cap)?,
+            pod: sub(factory, cap)?,
+            ns: sub(factory, cap)?,
+        };
+        let handle = factory.start()?;
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(()),
+            res = handle.wait_for_cache_sync() => res?,
+        }
+        let mut applier = Some(applier);
+        let mut attempt = 0u32;
+        let mut woke = Instant::now();
+        loop {
+            inf.drain();
+            let (rs, issues) = build_ruleset(
+                &config,
+                &inf.np.0.list_all(),
+                &inf.pod.0.list_all(),
+                &inf.ns.0.list_all(),
+            );
+            let isolated = rs
+                .pods
+                .iter()
+                .filter(|p| p.ingress.is_some() || p.egress.is_some())
+                .count();
+            let mut ap = applier
+                .take()
+                .ok_or_else(|| ProxyError::new(ProxyErrorKind::Dataplane, "netpol applier lost"))?;
+            let (ap, res) = tokio::task::spawn_blocking(move || {
+                let r = ap.sync(&rs);
+                (ap, r)
+            })
+            .await
+            .map_err(|e| {
+                ProxyError::new(ProxyErrorKind::Dataplane, format!("netpol sync task: {e}"))
+            })?;
+            applier = Some(ap);
+            stats
+                .issues
+                .store(u64::try_from(issues).unwrap_or(u64::MAX), Ordering::Relaxed);
+            match res {
+                Ok(rep) => {
+                    attempt = 0;
+                    stats.degraded.store(precondition_failed, Ordering::Relaxed);
+                    if let Some(m) = metrics {
+                        m.set_network_policy_degraded(precondition_failed);
+                        if !rep.unchanged {
+                            m.observe_network_policy_sync(woke.elapsed());
+                        }
+                    }
+                    if !rep.unchanged {
+                        stats.syncs.fetch_add(1, Ordering::Relaxed);
+                        stats.generation.store(rep.generation, Ordering::Relaxed);
+                        stats.isolated_pods.store(
+                            u64::try_from(isolated).unwrap_or(u64::MAX),
+                            Ordering::Relaxed,
+                        );
+                    }
+                    synced_tx.send_replace(true);
+                }
+                Err(e) => {
+                    stats.errors.fetch_add(1, Ordering::Relaxed);
+                    stats.degraded.store(true, Ordering::Relaxed);
+                    if let Some(m) = metrics {
+                        m.set_network_policy_degraded(true);
+                    }
+                    if e.is_permanent() {
+                        return Err(ProxyError::from(e));
+                    }
+                    let shift = attempt.min(16);
+                    attempt = attempt.saturating_add(1);
+                    let delay = config
+                        .retry_base
+                        .saturating_mul(1u32 << shift)
+                        .min(config.retry_max);
+                    tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => return Ok(()),
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                    continue;
+                }
+            }
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return Ok(()),
+                open = inf.changed() => if !open {
+                    return Err(ProxyError::new(ProxyErrorKind::Informer, "netpol informer closed"));
+                },
+            }
+            woke = Instant::now();
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return Ok(()),
+                () = tokio::time::sleep(config.debounce) => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmet_precondition_reports_degraded() {
+        let marker = format!("{}n", rk_netpol_nft::NETPOL_OWNER_PREFIX).into_bytes();
+        let cfg = NetpolControllerConfig::for_node("n");
+        let fake = rk_proxy_nft::FakeNftBackend::new;
+        let ok = NetpolController::new(cfg.clone(), fake(), marker.clone()).unwrap();
+        assert!(!ok.handle().stats().degraded);
+        let bad = NetpolController::new(cfg, fake(), marker)
+            .unwrap()
+            .with_precondition_failure(true);
+        assert!(bad.handle().stats().degraded);
+    }
+
+    #[test]
+    fn mode_parses_flag_values() {
+        assert_eq!(
+            NetworkPolicyMode::parse("native"),
+            Some(NetworkPolicyMode::Native)
+        );
+        assert_eq!(
+            NetworkPolicyMode::parse("off"),
+            Some(NetworkPolicyMode::Off)
+        );
+        assert_eq!(NetworkPolicyMode::parse("on"), None);
+        assert_eq!(NetworkPolicyMode::default().as_str(), "off");
+    }
+
+    #[test]
+    fn detects_enforcing_cnis() {
+        assert_eq!(
+            detect_enforcing_cni(["10-calico.conflist"], &[]),
+            Some("calico")
+        );
+        assert_eq!(
+            detect_enforcing_cni(["05-cilium.conflist"], &[]),
+            Some("cilium")
+        );
+        assert_eq!(
+            detect_enforcing_cni([], &["cilium_host", "eth0"]),
+            Some("cilium")
+        );
+        assert_eq!(
+            detect_enforcing_cni(["10-rustkube.conflist", "10-flannel.conflist"], &["tunl0"]),
+            None
+        );
+    }
+}
