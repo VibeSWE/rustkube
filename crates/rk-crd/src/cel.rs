@@ -482,7 +482,7 @@ impl CelTree {
             remaining: budget,
             exhausted: false,
         };
-        root.validate(new, old, out, &mut st, 0);
+        root.validate(new, old, false, out, &mut st, 0);
         st.remaining
     }
 }
@@ -526,8 +526,16 @@ fn cost_factor(total: u64, limit: u64) -> f64 {
     total as f64 / limit as f64
 }
 
+/// Deep equality (`DynDoc::subtree_eq`, exact numeric kinds).
 fn same(a: ValueRef<'_>, b: ValueRef<'_>) -> bool {
-    a.doc().subtree_eq(a.node_id(), b.doc(), b.node_id())
+    // Allocation-free fast path for string leaves and list-map keys:
+    // `subtree_eq` compares two strings by content and never equates a
+    // string with any other kind, but always allocates its work stack.
+    match (a.as_str(), b.as_str()) {
+        (Some(x), Some(y)) => x == y,
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => a.doc().subtree_eq(a.node_id(), b.doc(), b.node_id()),
+    }
 }
 
 fn child_path(path: &str, name: &str) -> String {
@@ -583,10 +591,16 @@ fn cause(path: &str, type_name: &str, f: &RuleFailure) -> StatusCause {
 
 impl CelNode {
     /// Validates `new` (at field path `st.path`) and its subtree.
+    ///
+    /// `old_same`: the caller already proved `old` deep-equal to `new` (a
+    /// property or map value of an unchanged object correlates by key with
+    /// an equal value), so the subtree is not compared again at every level
+    /// below an unchanged object.
     fn validate(
         &self,
         new: ValueRef<'_>,
         old: Option<ValueRef<'_>>,
+        old_same: bool,
         out: &mut Vec<StatusCause>,
         st: &mut Walk,
         depth: usize,
@@ -596,7 +610,7 @@ impl CelNode {
         }
         // KEP-4008: errors of plain rules on an unchanged value are
         // ratcheted; transition rules still run.
-        let unchanged = old.is_some_and(|o| same(new, o));
+        let unchanged = old.is_some_and(|o| old_same || same(new, o));
         if unchanged && !self.transition {
             return;
         }
@@ -636,7 +650,7 @@ impl CelNode {
                     if let Some(nv) = new.field(name) {
                         let ov = old.and_then(|o| o.field(name));
                         push_field(&mut st.path, name);
-                        child.validate(nv, ov, out, st, depth + 1);
+                        child.validate(nv, ov, unchanged, out, st, depth + 1);
                         st.path.truncate(len);
                     }
                 }
@@ -644,7 +658,7 @@ impl CelNode {
                     for (k, nv) in new.object_entries() {
                         let ov = old.and_then(|o| o.field(k));
                         push_key(&mut st.path, k);
-                        ap.validate(nv, ov, out, st, depth + 1);
+                        ap.validate(nv, ov, unchanged, out, st, depth + 1);
                         st.path.truncate(len);
                     }
                 }
@@ -660,7 +674,7 @@ impl CelNode {
                             _ => None,
                         };
                         push_index(&mut st.path, i);
-                        it.validate(nv, ov, out, st, depth + 1);
+                        it.validate(nv, ov, false, out, st, depth + 1);
                         st.path.truncate(len);
                     }
                 }
@@ -762,6 +776,29 @@ mod tests {
         let bad = DynDoc::parse_str(r#"{"spec":{"min":9,"max":1,"mode":"a"}}"#).unwrap();
         t.validate(bad.root_ref(), Some(bad.root_ref()), &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn same_matches_subtree_eq() {
+        let a = DynDoc::parse_str(
+            r#"["x", "", "y", 1, 1.0, null, true, {"a": "x"}, ["x"], "1", 18446744073709551615]"#,
+        )
+        .unwrap();
+        let b =
+            DynDoc::parse_str(r#"["x", "x", "", 1, 1, "null", "true", {"a": "x"}, ["x"], 1, -1]"#)
+                .unwrap();
+        for x in a.root_ref().array_iter() {
+            for y in b.root_ref().array_iter().chain(a.root_ref().array_iter()) {
+                assert_eq!(
+                    same(x, y),
+                    x.doc().subtree_eq(x.node_id(), y.doc(), y.node_id())
+                );
+                assert_eq!(
+                    same(y, x),
+                    y.doc().subtree_eq(y.node_id(), x.doc(), x.node_id())
+                );
+            }
+        }
     }
 
     #[test]
