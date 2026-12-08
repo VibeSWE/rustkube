@@ -459,3 +459,37 @@ fn timer_schedule_unchanged_key_probe() {
         "TIMER_SCHEDULE_UNCHANGED_ALLOCS measured {n}"
     );
 }
+
+/// One `compute_hash` over a template with five non-empty `map[string]T`
+/// fields (labels, annotations, nodeSelector, a container's limits and
+/// requests): the spew dump prints each map's entries in sorted key order.
+#[test]
+fn template_hash_map_allocs_probe() {
+    let t = decode(&serde_json::json!({
+        "metadata": {
+            "labels": {"tier": "frontend", "app": "web", "zone": "a", "track": "stable"},
+            "annotations": {"c/three": "3", "a/one": "1", "b/two": "2"}
+        },
+        "spec": {
+            "nodeSelector": {"kubernetes.io/os": "linux", "disk": "ssd"},
+            "containers": [{
+                "name": "c",
+                "image": "nginx:1.27",
+                "resources": {
+                    "limits": {"memory": "128Mi", "cpu": "500m"},
+                    "requests": {"memory": "64Mi", "cpu": "100m"}
+                }
+            }]
+        }
+    }));
+    // Warm-up (dump/wire buffers reach their steady sizes).
+    std::hint::black_box(rk_controller_manager::util::compute_hash(&t, None));
+    let n = hash_allocs(&t, None);
+    eprintln!("compute_hash allocs with 5 non-empty maps: {n}");
+
+    const TEMPLATE_HASH_MAP_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= TEMPLATE_HASH_MAP_ALLOCS_BUDGET,
+        "TEMPLATE_HASH_MAP_ALLOCS measured {n}"
+    );
+}
