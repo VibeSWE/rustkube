@@ -772,7 +772,7 @@ mod tests {
         let (plain, _) = write_etcd_snapshot(&[], &[], 11, 0).unwrap();
         assert!(bolt::read_etcd_leases(&plain).unwrap().is_empty());
 
-        let err = write_etcd_snapshot(&[ev.clone()], &[], 11, 0).unwrap_err();
+        let err = write_etcd_snapshot(std::slice::from_ref(&ev), &[], 11, 0).unwrap_err();
         assert!(err.to_string().contains("unknown lease"), "{err}");
         let zero = ExportLease {
             id: lease.id,
