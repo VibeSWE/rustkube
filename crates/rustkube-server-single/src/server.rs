@@ -2354,10 +2354,11 @@ async fn prepare_pki_and_server_store(
 ) -> Result<(ClusterPki, ServerStore), ServerError> {
     let init_lock = acquire_init_lock_cancellable(&config.data_dir, shutdown).await?;
     let cfg = config.clone();
+    let stop = shutdown.clone();
     let mut handle = tokio::task::spawn_blocking(move || {
         let _init_lock = init_lock;
         // F-043: a restored data dir is verified and opened before anything is written.
-        let early = open_restored_storage_first(&cfg)?;
+        let early = open_restored_storage_first(&cfg, &stop)?;
         let init = init_dirs_and_pki(&cfg).and_then(|pki| {
             let encryption = cfg.kms.as_ref().map(build_encryption_config).transpose()?;
             Ok((pki, encryption))
@@ -2391,11 +2392,12 @@ async fn prepare_pki_and_storage(
     let init_lock = acquire_init_lock_cancellable(&config.data_dir, shutdown).await?;
 
     let cfg = config.clone();
+    let stop = shutdown.clone();
     let mut handle = tokio::task::spawn_blocking(move || {
         // Hold `_init_lock` across PKI init + storage open (`0700` dirs).
         let _init_lock = init_lock;
         // F-043: a restored data dir is verified and opened before anything is written.
-        let early = open_restored_storage_first(&cfg)?;
+        let early = open_restored_storage_first(&cfg, &stop)?;
         let pki = shutdown_early_on_err(init_dirs_and_pki(&cfg), early.as_ref())?;
         let store = match early {
             Some(store) => store,
@@ -2420,11 +2422,79 @@ async fn prepare_pki_and_storage(
 /// F-043: for a restored data dir ([`crate::restore_gate::is_restored`]), opens (and so
 /// fully verifies) the restored store **before** the private dirs or the PKI are
 /// created; `None` for any other data dir, whose store opens after the PKI as before.
-fn open_restored_storage_first(cfg: &ServerConfig) -> Result<Option<RaftStore>, ServerError> {
+/// A wait for a busy snapshot lock (F-061) ends early once `shutdown` triggers.
+fn open_restored_storage_first(
+    cfg: &ServerConfig,
+    shutdown: &ShutdownSignal,
+) -> Result<Option<RaftStore>, ServerError> {
     if crate::restore_gate::is_restored(&cfg.data_dir)? {
-        open_storage_blocking(cfg).map(Some)
+        open_storage_inner(cfg, &|| shutdown.is_triggered()).map(Some)
     } else {
         Ok(None)
+    }
+}
+
+/// F-061: how long a restored data dir's open waits while a concurrent snapshot
+/// operation (a cold save, restore or restored-store open of it or of a sibling under
+/// the same parent) holds the non-blocking lock it needs.
+const RESTORED_LOCK_WAIT: Duration = Duration::from_secs(120);
+/// Longest sleep between two attempts (bounds the reaction to a shutdown request).
+const RESTORED_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(250);
+
+/// What [`rk_raft_store_snapshot::open_restored_single_voter`] returns.
+type RestoredOpen = (
+    rk_raft_store_snapshot::ClusterManifest,
+    RaftStore,
+    rk_raft_store::OpenReport,
+);
+
+/// [`rk_raft_store_snapshot::open_restored_single_voter`], retried with a bounded
+/// backoff (at most [`RESTORED_LOCK_WAIT`]) while it is refused **only** for a busy
+/// snapshot lock ([`rk_raft_store_snapshot::Error::is_lock_busy`]: nothing was
+/// touched). Every other failure, and a lock still held at the deadline, fails startup
+/// as before; `cancelled()` ends the wait as a cancelled startup.
+fn open_restored_retrying(
+    data_dir: &Path,
+    wal_cfg: &LinuxStoreConfig,
+    raft_cfg: RaftConfig,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<RestoredOpen, ServerError> {
+    let deadline = Instant::now() + RESTORED_LOCK_WAIT;
+    let mut backoff = Duration::from_millis(10);
+    let mut waiting = false;
+    loop {
+        let e = match rk_raft_store_snapshot::open_restored_single_voter(
+            data_dir,
+            wal_cfg.clone(),
+            raft_cfg,
+        ) {
+            Ok(opened) => return Ok(opened),
+            Err(e) => e,
+        };
+        let now = Instant::now();
+        if !e.is_lock_busy() || now >= deadline {
+            return Err(err_storage(format!(
+                "refusing restored data dir {}: {e}",
+                data_dir.display()
+            )));
+        }
+        if !waiting {
+            waiting = true;
+            let _ignored = writeln!(
+                io::stderr().lock(),
+                "info: restored data dir {} is busy, waiting for the lock (up to {}s): {e}",
+                data_dir.display(),
+                RESTORED_LOCK_WAIT.as_secs(),
+            );
+        }
+        if cancelled() {
+            return Err(err_cancelled(
+                "startup cancelled while waiting for the restored data dir lock",
+            ));
+        }
+        // PERF-ALLOW(fast-polling-timer): bounded, cancellable retry of a non-blocking flock
+        std::thread::sleep(backoff.min(deadline - now));
+        backoff = (backoff * 2).min(RESTORED_LOCK_MAX_BACKOFF);
     }
 }
 
@@ -2453,6 +2523,13 @@ fn shutdown_early_on_err<T>(
 }
 
 pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError> {
+    open_storage_inner(config, &|| false)
+}
+
+fn open_storage_inner(
+    config: &ServerConfig,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<RaftStore, ServerError> {
     let store_dir = config.store_dir();
     let wal_tuning = config.wal;
     let raft_cfg = RaftConfig::default();
@@ -2490,17 +2567,8 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
                 // F-043: one voter, the restore checkpoint's exact SHA-256 and the
                 // recovered head are verified; a missing or unreadable checkpoint fails
                 // startup instead of opening an empty store.
-                let (manifest, store, report) = rk_raft_store_snapshot::open_restored_single_voter(
-                    &config.data_dir,
-                    wal_cfg,
-                    raft_cfg,
-                )
-                .map_err(|e| {
-                    err_storage(format!(
-                        "refusing restored data dir {}: {e}",
-                        config.data_dir.display()
-                    ))
-                })?;
+                let (manifest, store, report) =
+                    open_restored_retrying(&config.data_dir, &wal_cfg, raft_cfg, cancelled)?;
                 let _ignored = writeln!(
                     io::stderr().lock(),
                     "info: opened restored data dir {}: cluster {} restore index {} checkpoint {:?} last replayed index {}",

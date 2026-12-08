@@ -67,6 +67,8 @@ struct Inner {
     kind: ErrorKind,
     detail: String,
     io: Option<io::Error>,
+    /// See [`Error::is_lock_busy`].
+    busy: bool,
 }
 
 /// `rk-raft-store-snapshot` error (8-byte boxed pointer).
@@ -86,6 +88,20 @@ pub(crate) fn err(kind: ErrorKind, detail: impl Into<String>) -> Error {
         kind,
         detail: detail.into(),
         io: None,
+        busy: false,
+    }))
+}
+
+/// [`ErrorKind::Refused`] only because a concurrent snapshot operation holds one of the
+/// non-blocking data-dir locks ([`Error::is_lock_busy`]).
+#[cold]
+#[inline(never)]
+pub(crate) fn lock_busy(detail: String) -> Error {
+    Error(Box::new(Inner {
+        kind: ErrorKind::Refused,
+        detail,
+        io: None,
+        busy: true,
     }))
 }
 
@@ -117,6 +133,7 @@ pub(crate) fn io_op(what: &str, e: io::Error) -> Error {
         kind: ErrorKind::Io,
         detail: what.to_owned(),
         io: Some(e),
+        busy: false,
     }))
 }
 
@@ -128,6 +145,7 @@ pub(crate) fn io_err(what: &str, path: &Path, e: io::Error) -> Error {
         kind: ErrorKind::Io,
         detail: format!("{what} `{}`", path.display()),
         io: Some(e),
+        busy: false,
     }))
 }
 
@@ -182,6 +200,16 @@ impl Error {
     #[must_use]
     pub fn io(&self) -> Option<&io::Error> {
         self.0.io.as_ref()
+    }
+
+    /// `true` for an [`ErrorKind::Refused`] that only means a concurrent restore, cold
+    /// save or restored-store open (of this data dir, or of a sibling under the same
+    /// parent) holds the non-blocking `flock` the operation needs: nothing was touched,
+    /// and retrying once that operation finished can succeed (F-061). A store holding
+    /// the WAL lock (a running server) is **not** busy in this sense.
+    #[must_use]
+    pub fn is_lock_busy(&self) -> bool {
+        self.0.busy
     }
 }
 
