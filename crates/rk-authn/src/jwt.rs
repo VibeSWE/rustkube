@@ -1542,6 +1542,10 @@ impl ServiceAccountTokenAuthenticator {
     /// (`pkg/serviceaccount/jwt.go:315-320, :366-381`): a non-empty `kid`
     /// selects only the matching key (unknown `kid` fails closed); an empty
     /// or omitted `kid` tries every trusted verification key in the ring.
+    ///
+    /// Keys are BORROWED from one ring snapshot (an `Arc` clone), never cloned
+    /// per request (`get_verifier` / `verification_keys` copy the `kid` String
+    /// and the 130-byte key of every candidate).
     fn verify_signature_for_header(
         &self,
         kid: String,
@@ -1549,10 +1553,11 @@ impl ServiceAccountTokenAuthenticator {
         signing_input: &[u8],
         sig_bytes: &[u8],
     ) -> AuthResult<String> {
+        let snap = self.key_ring.snapshot();
         if !kid.is_empty() {
-            let verifier = self
-                .key_ring
-                .get_verifier(&kid)
+            let verifier = snap
+                .verifiers
+                .get(kid.as_str())
                 .ok_or_else(|| AuthError::unknown_key_id(format!("unknown JWT kid {kid:?}")))?;
             if verifier.algorithm() != alg {
                 return Err(AuthError::invalid_algorithm(
@@ -1562,14 +1567,14 @@ impl ServiceAccountTokenAuthenticator {
             verifier.verify_signature(signing_input, sig_bytes)?;
             return Ok(kid);
         }
-        let keys = self.key_ring.verification_keys();
+        let keys = &snap.verifiers;
         if keys.is_empty() {
             return Err(AuthError::unknown_key_id(
                 "invalid signature, no keys found",
             ));
         }
         let mut last_err = None;
-        for verifier in &keys {
+        for verifier in keys.values() {
             if verifier.algorithm() != alg {
                 last_err.get_or_insert_with(|| {
                     AuthError::invalid_algorithm(
@@ -2102,4 +2107,130 @@ fn generate_uuid_v4() -> AuthResult<String> {
         return Err(AuthError::crypto("failed to format UUIDv4 jti"));
     };
     Ok(format!("{p1}-{p2}-{p3}-{p4}-{p5}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pre-change reference for
+    /// [`ServiceAccountTokenAuthenticator::verify_signature_for_header`]:
+    /// resolves keys through the cloning `get_verifier` / `verification_keys`.
+    fn verify_signature_reference(
+        ring: &SigningKeyRing,
+        kid: String,
+        alg: JwsAlgorithm,
+        signing_input: &[u8],
+        sig_bytes: &[u8],
+    ) -> AuthResult<String> {
+        if !kid.is_empty() {
+            let verifier = ring
+                .get_verifier(&kid)
+                .ok_or_else(|| AuthError::unknown_key_id(format!("unknown JWT kid {kid:?}")))?;
+            if verifier.algorithm() != alg {
+                return Err(AuthError::invalid_algorithm(
+                    "JWT header alg does not match verification key algorithm",
+                ));
+            }
+            verifier.verify_signature(signing_input, sig_bytes)?;
+            return Ok(kid);
+        }
+        let keys = ring.verification_keys();
+        if keys.is_empty() {
+            return Err(AuthError::unknown_key_id(
+                "invalid signature, no keys found",
+            ));
+        }
+        let mut last_err = None;
+        for verifier in &keys {
+            if verifier.algorithm() != alg {
+                last_err.get_or_insert_with(|| {
+                    AuthError::invalid_algorithm(
+                        "JWT header alg does not match verification key algorithm",
+                    )
+                });
+                continue;
+            }
+            match verifier.verify_signature(signing_input, sig_bytes) {
+                Ok(()) => return Ok(verifier.kid().to_owned()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            AuthError::invalid_token("JWT signature did not match any trusted key")
+        }))
+    }
+
+    /// Borrowing the verifier from the ring snapshot yields exactly the
+    /// reference outcome (verified `kid`, or identical error kind AND
+    /// message) for every `kid` shape x signature x signing input over a
+    /// rotated ring holding an extra verification-only key.
+    #[test]
+    fn borrowed_verifier_matches_reference() {
+        let old = SigningKey::generate_with_kid("old").unwrap();
+        let active = SigningKey::generate().unwrap();
+        let extra = SigningKey::generate_with_kid("extra-verify-only").unwrap();
+        let outsider = SigningKey::generate_with_kid("outsider").unwrap();
+        let ring = Arc::new(SigningKeyRing::new(old));
+        ring.rotate_signing_key(active).unwrap();
+        ring.add_verification_key(extra.verification_key().clone())
+            .unwrap();
+        let authn = ServiceAccountTokenAuthenticator::new(
+            "https://kubernetes.default.svc.cluster.local",
+            Arc::clone(&ring),
+        )
+        .unwrap();
+
+        let snap = ring.snapshot();
+        let active_kid = snap.active.kid().to_owned();
+        let inputs: [&[u8]; 2] = [b"header.payload", b"header.other-payload"];
+        let mut sigs: Vec<Vec<u8>> = Vec::new();
+        for input in inputs {
+            sigs.push(snap.active.sign(input).unwrap());
+            sigs.push(extra.sign(input).unwrap());
+            sigs.push(outsider.sign(input).unwrap());
+        }
+        sigs.extend([Vec::new(), vec![0u8; 63], vec![0u8; 64], vec![0xff; 64]]);
+        let kids = [
+            active_kid.as_str(),
+            "old",
+            "extra-verify-only",
+            "outsider",
+            "",
+            "unknown",
+        ];
+
+        let mut outcomes = std::collections::BTreeSet::new();
+        for kid in kids {
+            for input in inputs {
+                for sig in &sigs {
+                    let got = authn.verify_signature_for_header(
+                        kid.to_owned(),
+                        JwsAlgorithm::Es256,
+                        input,
+                        sig,
+                    );
+                    let want = verify_signature_reference(
+                        &ring,
+                        kid.to_owned(),
+                        JwsAlgorithm::Es256,
+                        input,
+                        sig,
+                    );
+                    assert_eq!(got, want, "kid {kid:?}");
+                    outcomes.insert(match &got {
+                        Ok(_) => "ok",
+                        Err(e) if e.kind() == crate::error::AuthErrorKind::UnknownKeyId => {
+                            "unknown-kid"
+                        }
+                        Err(_) => "rejected",
+                    });
+                }
+            }
+        }
+        assert_eq!(
+            outcomes.into_iter().collect::<Vec<_>>(),
+            ["ok", "rejected", "unknown-kid"]
+        );
+    }
 }
