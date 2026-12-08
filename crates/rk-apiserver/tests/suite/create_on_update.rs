@@ -397,6 +397,16 @@ fn rbac_create_on_update_runs_escalation_and_bind_checks() {
         req(
             &a,
             Method::Post,
+            CROLES,
+            &cluster_role("cluster-admin", "secrets")
+        )
+        .0,
+        201
+    );
+    assert_eq!(
+        req(
+            &a,
+            Method::Post,
             RBS,
             &binding("RoleBinding", "alice-cm", "Role", "cm-reader", "alice")
         )

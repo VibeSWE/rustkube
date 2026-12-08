@@ -556,6 +556,109 @@ fn http_impersonation_headers_are_authorized() {
     });
 }
 
+/// RB4 regression (KEP-5284 ConstrainedImpersonation): HTTP ingress enforces
+/// `impersonate-on:user-info:<verb>` + `impersonate:user-info` on
+/// `authentication.k8s.io/users` without legacy `impersonate` grants.
+#[test]
+fn rb4_http_constrained_impersonation_user_info() {
+    struct ConstrainedPolicy;
+    impl rk_apiserver::Authorizer for ConstrainedPolicy {
+        fn authorize(&self, a: &rk_apiserver::AuthzAttributes<'_>) -> rk_apiserver::Decision {
+            let allow = match (a.identity.username.as_str(), a.verb) {
+                ("system:anonymous", "impersonate-on:user-info:list") | ("carol", "list") => {
+                    a.resource_request
+                        && a.api_group.is_empty()
+                        && a.resource == "pods"
+                        && a.namespace == "cimp"
+                }
+                ("system:anonymous", "impersonate:user-info") => {
+                    a.resource_request
+                        && a.api_group == "authentication.k8s.io"
+                        && a.resource == "users"
+                        && a.name == "carol"
+                }
+                _ => false,
+            };
+            if allow {
+                rk_apiserver::Decision::Allow
+            } else {
+                rk_apiserver::Decision::Deny(String::new())
+            }
+        }
+    }
+    rt().block_on(async {
+        let srv =
+            start(ApiPipeline::new(MvccCacher::new()).with_authorizer(ConstrainedPolicy)).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        // CI1: constrained impersonation succeeds for carol listing pods in cimp.
+        let (code, _, b) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/cimp/pods",
+                &[("impersonate-user", "carol")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&b));
+
+        // CI2: configmaps lacks impersonate-on:user-info:list -> 403 with exact verb.
+        let (code, _, b) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/cimp/configmaps",
+                &[("impersonate-user", "carol")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 403, "{}", String::from_utf8_lossy(&b));
+        let msg = serde_json::from_slice::<Value>(&b).unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            msg.contains("cannot impersonate-on:user-info:list resource \"configmaps\""),
+            "{msg}"
+        );
+
+        // P1-4: repeated Impersonate-User / Impersonate-Uid uses first value.
+        let (code, _, b) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/cimp/pods",
+                &[("impersonate-user", "carol"), ("impersonate-user", "dave")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 200, "repeated Impersonate-User must use first value: {}", String::from_utf8_lossy(&b));
+
+        // CI3: dave lacks impersonate:user-info -> 403 on authentication.k8s.io/users.
+        let (code, _, b) = c
+            .req(
+                "GET",
+                "/api/v1/namespaces/cimp/pods",
+                &[("impersonate-user", "dave")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 403, "{}", String::from_utf8_lossy(&b));
+        let msg = serde_json::from_slice::<Value>(&b).unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            msg.contains("users.authentication.k8s.io \"dave\" is forbidden")
+                && msg.contains(
+                    "cannot impersonate:user-info resource \"users\" in API group \"authentication.k8s.io\""
+                ),
+            "{msg}"
+        );
+        srv.shutdown().await;
+    });
+}
+
 /// R3 P1.1: a non-UTF-8 / malformed `Impersonate-*` value is a `400` at
 /// ingress — never silently skipped (which would run the request under the
 /// original caller's identity).
@@ -1287,7 +1390,7 @@ fn apf_r4_p1_1_classifies_from_canonical_wire_request_info() {
             "/api/v1/namespaces/%64efault/%63onfigmaps?%77atch=true&timeoutSeconds=1",
             "/api/v1/watch/namespaces/default/configmaps?timeoutSeconds=1",
             "/api/v1/watch/namespaces/%64efault/%63onfigmaps?timeoutSeconds=1",
-            "/api/v1/namespaces/default/configmaps/cm1?watch=true&timeoutSeconds=1",
+            "/api/v1/namespaces/default/configmaps?watch=true&fieldSelector=metadata.name%3Dcm1&timeoutSeconds=1",
             "/api/v1/watch/namespaces/default/configmaps/cm1?timeoutSeconds=1",
         ];
         let expected_watch = (
@@ -4788,6 +4891,43 @@ fn b4_fixfwd_1_compaction_during_filtered_refill_resumes_from_last_returned() {
             vec!["b", "d"],
             "CR 410 recovery token must resume from last returned item (not refill cursor)"
         );
+
+        srv.shutdown().await;
+    });
+}
+
+#[test]
+fn head_classified_methods_suppress_body_on_h1_and_h2() {
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let addr = srv.local_addr();
+
+        // Seed at least one healthcheck SLI sample.
+        let h1 = Client { addr, h2: false };
+        let (code, _, body) = h1.req("GET", "/healthz", &[], Vec::new()).await;
+        assert_eq!(code, 200);
+        assert_eq!(body.as_ref(), b"ok");
+        let (code, _, sli_body) = h1.req("GET", "/metrics/slis", &[], Vec::new()).await;
+        assert_eq!(code, 200);
+        assert!(
+            !sli_body.is_empty(),
+            "expected non-empty /metrics/slis body"
+        );
+
+        for h2 in [false, true] {
+            let c = Client { addr, h2 };
+            for path in ["/healthz", "/metrics/slis"] {
+                for method in ["HEAD", "head", "Head", "hEaD"] {
+                    let (code, _, body) = c.req(method, path, &[], Vec::new()).await;
+                    assert_eq!(code, 200, "h2={h2} {method} {path}");
+                    assert!(
+                        body.is_empty(),
+                        "h2={h2} {method} {path} must emit 0 body bytes, got {} bytes",
+                        body.len()
+                    );
+                }
+            }
+        }
 
         srv.shutdown().await;
     });

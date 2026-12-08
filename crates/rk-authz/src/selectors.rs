@@ -12,7 +12,7 @@
 //!   requirements survived and whether a parse error dropped some or all.
 //! * [`selector_evaluation_errors`]: upstream `BuildEvaluationError` suffixes.
 
-use rk_api_authorization::{FieldSelectorAttributes, LabelSelectorAttributes};
+pub use rk_api_authorization::{FieldSelectorAttributes, LabelSelectorAttributes};
 use rk_api_meta::validation::{is_qualified_name, is_valid_label_value};
 
 use crate::sar::{FieldError, FieldErrorKind};

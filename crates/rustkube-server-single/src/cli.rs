@@ -171,7 +171,8 @@ Options:
   --adopt-k3s-local-path       Opt in to adopting /var/lib/rancher/k3s/storage into the
                                built-in local.csi.rustkube.io driver (Retain policy; requires
                                source PVs patched to Retain and per-PV ownership-handoff)
-  --audit-log <PATH>           Append JSON-lines audit log to PATH
+  --audit-log <PATH>           Append audit log to PATH (RustKube native JSON-lines schema,
+                               not Kubernetes audit.k8s.io/v1 Event)
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
   --wal-slots <N>              Number of WAL ring slots (default: 4 single-node, 8 HA)
