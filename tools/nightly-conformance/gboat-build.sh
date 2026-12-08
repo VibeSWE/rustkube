@@ -3,7 +3,8 @@
 # (rustkube-server-single, rustkube-anchor, rustkube-rt, rustkube-launch) for <sha> on ONE gboat
 # large (thin LTO, CGU 16, --locked; the same flags as every nightly conformance run).
 #
-# Source: a git bundle of refs/heads/<branch> (default: $RK_NIGHTLY_BRANCH, else main); <sha> must be
+# These are ITERATION binaries (R3): they never match an RC manifest, so a run on them never qualifies.
+# Source: a git bundle of refs/heads/<branch> (default: $RK_NIGHTLY_BRANCH, else t3/wave5-batch); <sha> must be
 # an ancestor of that branch head. The VM's warm checkout lives in $HOME/rustkube on the VM.
 # Budget gate: create the VM only when the project burn + one large <= the cap; re-check right after
 # create and delete + wait again if something else pushed the total over the cap.
@@ -22,7 +23,7 @@
 set -uo pipefail
 case "${1:-}" in -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;; esac
 [ $# -ge 2 ] || { echo "usage: gboat-build.sh <sha> <outdir> [<branch>] (see --help)"; exit 2; }
-SHA=$1; OUT=$2; BRANCH=${3:-${RK_NIGHTLY_BRANCH:-main}}; S8=${SHA:0:8}
+SHA=$1; OUT=$2; BRANCH=${3:-${RK_NIGHTLY_BRANCH:-t3/wave5-batch}}; S8=${SHA:0:8}
 [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "<sha> must be a full 40-hex commit id"; exit 2; }
 [[ "$BRANCH" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "bad branch name '$BRANCH'"; exit 2; }
 T=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)

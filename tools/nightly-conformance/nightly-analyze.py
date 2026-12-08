@@ -3,8 +3,13 @@
 
 Reads <outdir>/slices/sNN/junit_01.xml, writes <outdir>/results.json, results.tsv, summary.md,
 diff.txt. Compares with the previous FULL complete nightly (or <nightly-dir>/seed-results.tsv) and with
-the monotonic pass ledger <nightly-dir>/pass-ledger.txt. On a complete full run, adds today's passes to
-the ledger (never removes).
+the authoritative ledger: the `status = "pass"` entries of conformance/ledger.toml at the commit under
+test (<outdir>/ledger.toml), plus the retired <nightly-dir>/pass-ledger.txt (read only, never written).
+A complete, QUALIFYING full run writes <outdir>/ledger-proposed.toml (that ledger with this run's counted
+passes flipped to pass, since = <sha8>) for a reviewed commit; `cargo xtask ledger-check` enforces the
+monotonic rule on it. QUALIFYING (META QUALIFYING=1) is set by the harness only after the binaries
+verified against the policy-18 RC manifest for this commit (`rc.py verify --commit`), which pins the
+full release profile (fat LTO, CGU 1): iteration builds (thin LTO, `--profile gate`) never qualify (R3).
 
 FAIL CLOSED (policy 19). Every in-scope spec gets exactly one disposition: passed, failed, skipped,
 vacuous, multinode, interrupted (its slice/suite was interrupted, timed out, launch-failed or gave up, or
@@ -15,9 +20,15 @@ is missing/unparseable or reports a SpecialSuiteFailureReason, or any in-scope s
 notrun. An incomplete run reports no regression count, never updates the ledger and never counts:
   complete:   PASS=<n> RAN=<n> REGRESSIONS=<n> NEW=<n>
   incomplete: INCOMPLETE=<reason> PASS=<n> RAN=<n> INTERRUPTED=<n> NOTRUN=<n>
-Rules: the 2 ids in <tools-dir>/multinode.txt are exempt (status "multinode") unless META TOPOLOGY says
-two-node, where they count like any spec; ids in <tools-dir>/vacuous.txt never count as passes. An
-optional one-line <nightly-dir>/seed-label.txt names the seed results in the summary."""
+Rules: the 2 ids in <tools-dir>/multinode.txt count only from a two-node run (META TOPOLOGY two-node);
+anywhere else any result of theirs is "multinode", never a pass (R2). Ids in <tools-dir>/vacuous.txt
+never count as passes. Ids in <tools-dir>/timing-sensitive.txt count only from a SERIAL pass at DEFAULT
+flags (META PROCS=1, empty META E2E_EXTRA_ARGS) on the same commit (R1): a parallel pass is
+"timing-parallel" (not a pass, not a regression) unless <nightly-dir>/serial-passes.tsv records a
+qualifying serial default-flag pass of it at this SHA; complete qualifying serial runs (full or scoped)
+append their timing-sensitive passes there. In conformance/ledger.toml those ids stay "pending" until
+such a pass exists (xtask ledger-check allows no "fail" entries). An optional one-line
+<nightly-dir>/seed-label.txt names the seed results in the summary."""
 import glob, json, os, re, sys, tomllib
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
@@ -27,9 +38,12 @@ if len(sys.argv) < 6 or sys.argv[1] in ("-h", "--help"):
     sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help") else 2)
 out, nb, tools, mode, status = sys.argv[1:6]
 meta = dict(l.rstrip("\n").split("=", 1) for l in open(os.path.join(out, "META")) if "=" in l)
-ids = [t["id"] for t in tomllib.load(open(os.path.join(out, "ledger.toml"), "rb"))["tests"]]
+tests = tomllib.load(open(os.path.join(out, "ledger.toml"), "rb"))["tests"]
+ids = [t["id"] for t in tests]
+ledger_toml_pass = {t["id"] for t in tests if t.get("status") == "pass"}
 rd = lambda p: set(l.strip() for l in open(p) if l.strip()) if os.path.exists(p) else set()
 multinode = rd(os.path.join(tools, "multinode.txt"))
+timing = rd(os.path.join(tools, "timing-sensitive.txt"))
 vacuous = rd(os.path.join(tools, "vacuous.txt"))
 owner = {}
 for f in glob.glob(os.path.join(tools, "slices", "s??.ids")):
@@ -37,6 +51,14 @@ for f in glob.glob(os.path.join(tools, "slices", "s??.ids")):
         if l.strip(): owner[l.strip()] = os.path.basename(f)[:-4]
 
 two_node = "two-node" in meta.get("TOPOLOGY", "")
+qualifying = meta.get("QUALIFYING") == "1"
+serial_default = meta.get("PROCS", "") == "1" and not meta.get("E2E_EXTRA_ARGS", "").strip()
+serial_p = os.path.join(nb, "serial-passes.tsv")
+serial_ok = set()
+if os.path.exists(serial_p):
+    for l in open(serial_p):
+        f = l.rstrip("\n").split("\t")
+        if len(f) >= 2 and f[0] == meta.get("SHA"): serial_ok.add(f[1])
 if mode == "full":
     scope_slices = sorted(set(owner.values()))
 else:
@@ -73,7 +95,8 @@ for sl in scope_slices:
             st, msg = "skipped", ""
         else:
             st, msg = "passed", ""
-        if st == "failed" and name in multinode and not two_node: st = "multinode"
+        if st in ("failed", "passed") and name in multinode and not two_node: st = "multinode"
+        if st == "passed" and name in timing and not serial_default and name not in serial_ok: st = "timing-parallel"
         if st == "passed" and name in vacuous: st = "vacuous"
         res[name] = {"slice": sl, "status": st, "time": float(tc.get("time") or 0), "message": msg[:4000]}
 
@@ -115,8 +138,8 @@ elif os.path.exists(os.path.join(nb, "seed-results.tsv")):
     lp = os.path.join(nb, "seed-label.txt")
     label = open(lp).read().strip() if os.path.exists(lp) else ""
     prev_name, prev = f"seed ({label})" if label else "seed", load_tsv(os.path.join(nb, "seed-results.tsv"))
-ledger_p = os.path.join(nb, "pass-ledger.txt")
-ledger = rd(ledger_p)
+legacy = rd(os.path.join(nb, "pass-ledger.txt"))  # retired: read only
+ledger = ledger_toml_pass | legacy
 
 scoped = [r for r in rows if r["status"] != "unscheduled"]
 ran = [r for r in scoped if r["status"] not in ("notrun", "interrupted")]
@@ -133,13 +156,14 @@ complete = not why
 regress, new = [], []
 for r in scoped:  # notrun / interrupted are not passes: a previously passing spec there is a regression
     if r["id"] in multinode and not two_node: continue
+    if r["status"] == "timing-parallel": continue  # it passed, but only in parallel: neither pass nor regression
     if r["status"] != "passed" and (prev.get(r["id"]) == "passed" or r["id"] in ledger):
         regress.append(r)
     if r["status"] == "passed" and prev.get(r["id"]) != "passed":
         new.append(r)
 
 with open(os.path.join(out, "diff.txt"), "w") as fh:
-    fh.write(f"# vs {prev_name} and pass-ledger ({len(ledger)} ids)\n")
+    fh.write(f"# vs {prev_name} and ledger.toml ({len(ledger_toml_pass)} pass) + retired pass-ledger ({len(legacy)} ids)\n")
     if not complete:
         fh.write(f"# INCOMPLETE ({'; '.join(why)}): not a ratchet data point; pass -> not pass below is informational\n")
         for sl, w in sorted(bad_slices.items()): fh.write(f"INCOMPLETE_SLICE\t{sl}\t{w}\n")
@@ -173,7 +197,9 @@ L.append(f"| Commit | `{meta.get('SHA')}` ({meta.get('REV', '?')} at {meta.get('
 L.append(f"| Binaries | {meta.get('BINARIES_DESC', 'release, thin LTO, CGU 16, --locked')}; server sha256 `{meta.get('SERVER_SHA','?')[:16]}…` ({meta.get('BUILD','?')}) |")
 L.append(f"| Venue | {meta.get('NODE')} ({meta.get('OS','?')}, kernel {meta.get('KERNEL','?')}); {meta.get('VENUE_DESC', 'fresh single-node server per slice; data dir /var/lib/rk-conf/data (root, 0700)')} |")
 L.append(f"| Suite | upstream v1.37.3 e2e.test + ginkgo, --procs={meta.get('PROCS', '3')}, kubectl v1.37.3, CNI ptp+portmap v1.9.0, CoreDNS v1.13.1 |")
-L.append(f"| Compared with | {prev_name}; pass-ledger {len(ledger)} ids |")
+L.append(f"| Compared with | {prev_name}; ledger.toml {len(ledger_toml_pass)} pass + retired pass-ledger {len(legacy)} ids |")
+L.append(f"| Qualifying | {'yes: RC ' + meta.get('RC_ID', '?') + ' (release profile, digests verified)' if qualifying else 'no (no verified RC manifest; iteration run, never updates the ledger or gates)'} |")
+L.append(f"| Timing-sensitive | {len(timing)} id(s); {'serial at default flags: passes count' if serial_default else 'parallel or non-default flags: passes count only with a serial pass on this SHA'} |")
 L.append(f"| Guard | {meta.get('GUARD_SUMMARY','')} |")
 L.append(f"| Wall time | {meta.get('WALL','?')} |\n")
 L.append("## Regressions (pass → not pass)\n" if complete else "## Previously passing, not passing in this incomplete run (informational)\n")
@@ -193,10 +219,48 @@ L += [f"- {l.strip()}" for l in open(os.path.join(out, "slices.txt"))] if os.pat
 L.append(("\nMulti-node specs (counted: two-node venue): " if two_node else "\nMulti-node specs (exempt on a single-node venue): ") + "; ".join(sorted(multinode)))
 open(os.path.join(out, "summary.md"), "w").write("\n".join(L) + "\n")
 
-if mode == "full" and complete:
-    with open(ledger_p, "w") as fh:
-        for i in sorted(ledger | {r["id"] for r in passed}): fh.write(i + "\n")
+timing_rows = [r for r in rows if r["id"] in timing]
+if timing_rows:
+    L2 = ["\n## Timing-sensitive specs (R1)\n"]
+    L2 += [f"- {r['status']}{' (serial pass on this SHA)' if r['id'] in serial_ok else ''}: {r['id']}" for r in timing_rows]
+    open(os.path.join(out, "summary.md"), "a").write("\n".join(L2) + "\n")
+if complete and qualifying and serial_default:
+    got = [r["id"] for r in timing_rows if r["status"] == "passed" and r["id"] not in serial_ok]
+    with open(serial_p, "a") as fh:
+        for i in got: fh.write(f"{meta.get('SHA')}\t{i}\t{os.path.basename(os.path.abspath(out))}\n")
+
+
+def propose_ledger(src, dst, to_pass, since):
+    """Copy ledger.toml with the ids in to_pass flipped to status "pass" (since = <since>); fail closed."""
+    text = open(src).read()
+    parts = re.split(r"(?m)^(?=\[\[tests\]\]\s*$)", text)
+    flipped = 0
+    for k, part in enumerate(parts):
+        if not part.startswith("[[tests]]"): continue
+        t = tomllib.loads(part)["tests"][0]
+        if t["id"] not in to_pass or t.get("status") == "pass": continue
+        part, n = re.subn(r'(?m)^status = "[a-z]+"$', 'status = "pass"', part, count=1)
+        if n != 1: raise SystemExit(f"ledger entry without a status line: {t['id']}")
+        if "since" not in t:
+            part = re.sub(r'(?m)^(status = "pass")$', f'\\1\nsince = "{since}"', part, count=1)
+        parts[k] = part; flipped += 1
+    new = "".join(parts)
+    before = {t["id"]: t.get("status") for t in tomllib.loads(text)["tests"]}
+    after = {t["id"]: t.get("status") for t in tomllib.loads(new)["tests"]}
+    if list(before) != list(after) or any(v == "pass" and after[i] != "pass" for i, v in before.items()):
+        raise SystemExit("ledger proposal would change ids or drop a pass")
+    open(dst, "w").write(new)
+    return flipped
+
+
+proposed = 0
+if mode == "full" and complete and qualifying:
+    proposed = propose_ledger(os.path.join(out, "ledger.toml"), os.path.join(out, "ledger-proposed.toml"),
+                              {r["id"] for r in passed}, meta.get("SHA8", ""))
+    open(os.path.join(out, "summary.md"), "a").write(
+        f"\n## Ledger\n\nledger-proposed.toml flips {proposed} spec(s) to pass (commit it; xtask ledger-check).\n")
 if complete:
-    print(f"PASS={len(passed)} RAN={len(ran)} REGRESSIONS={len(regress)} NEW={len(new)}")
+    print(f"PASS={len(passed)} RAN={len(ran)} REGRESSIONS={len(regress)} NEW={len(new)}"
+          + (f" QUALIFYING=1 LEDGER_PROPOSED={proposed}" if qualifying else ""))
 else:
     print(f"INCOMPLETE={'+'.join(why)} PASS={len(passed)} RAN={len(ran)} INTERRUPTED={len(interrupted)} NOTRUN={len(notrun)}")

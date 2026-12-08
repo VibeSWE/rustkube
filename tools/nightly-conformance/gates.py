@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """gates.py <nightly-dir> [<summary file to append>] : evaluate the clock-based gates from ratchet.log.
 
-Only `mode=full status=complete` lines count.
+Only `mode=full status=complete qualifying=1` lines count (policy 19: a run is qualifying only when its
+binaries verified against the policy-18 RC manifest for that commit; older lines without the field
+never count).
   conformance-70 : the last 2 consecutive full nightlies both have regressions=0 (and pass >= 324/462).
   conformance-100: the last 2 consecutive full runs are on the SAME build (sha8) and both are 462/462.
 Writes <nightly-dir>/gates.txt, appends a "Gates" section to the summary, prints one line."""
@@ -19,7 +21,7 @@ def load_runs(nb):
         return runs
     for l in open(p):
         f = l.rstrip("\n").split("\t")
-        if len(f) < 7 or f[5] != "mode=full" or f[6] != "status=complete":
+        if len(f) < 9 or f[5] != "mode=full" or f[6] != "status=complete" or f[8] != "qualifying=1":
             continue
         try:
             passed = int(f[2].split("/")[0])

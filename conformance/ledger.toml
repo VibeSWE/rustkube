@@ -5,6 +5,11 @@
 #   "pending" or "fail", or delete its entry. Enforced on every PR by:
 #     cargo xtask ledger-check   (alias: cargo xtask conformance-check)
 #
+# Updates (policy 19): this file is the single authoritative pass ledger. Flip entries to "pass" only
+# from a qualifying run's ledger-proposed.toml (tools/nightly-conformance/nightly-analyze.py: a complete
+# full run on RC-manifest-verified release binaries; multi-node specs only from the two-node venue;
+# timing-sensitive specs only from a serial pass at default flags).
+#
 # Wire transport:
 #   All conformance runs MUST use native Kubernetes Protobuf
 #   (`application/vnd.kubernetes.protobuf`); forcing JSON is prohibited.
@@ -544,6 +549,7 @@ id = "[sig-api-machinery] Servers with support for API chunking should support c
 status = "pending"
 track = "02-apiserver"
 owner = "sig-api-machinery"
+notes = "timing-sensitive (policy 19 R1): counts only from a serial pass at default flags; failing serially until F-028 lands"
 
 [[tests]]
 id = "[sig-api-machinery] Servers with support for Table transformation should return a 406 for a backend which does not implement metadata [Conformance]"

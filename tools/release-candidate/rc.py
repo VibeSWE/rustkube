@@ -794,6 +794,10 @@ def cmd_record_conformance(args: argparse.Namespace) -> int:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     req = [b.strip() for b in args.binaries.split(",") if b.strip()] if args.binaries else None
+    if args.commit:
+        manifest, _ = load_manifest(Path(args.rc))
+        if manifest["commit"] != args.commit:
+            raise RcError(f"RC manifest commit {manifest['commit']} is not the commit under test {args.commit}")
     result = verify_bin_dir(Path(args.rc), Path(args.bin_dir), required_binaries=req)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
@@ -837,6 +841,7 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--rc", required=True, help="Path to RC manifest.json")
     v.add_argument("--bin-dir", required=True, help="Directory holding staged binaries to verify")
     v.add_argument("--binaries", default=None, help="Comma-separated subset of manifest binaries to verify (default: all)")
+    v.add_argument("--commit", default=None, help="Also require the RC manifest commit to equal this full sha")
 
     r = sub.add_parser("record", help="Append a gate result to the RC manifest's results.jsonl")
     r.add_argument("--rc", required=True, help="Path to RC manifest.json")

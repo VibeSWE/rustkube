@@ -71,7 +71,7 @@ H=$(cd "$T/../two-node-cluster" 2>/dev/null && pwd)
 BASE=${RK_NIGHTLY_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/rk-conformance}
 NB=$BASE/nightly
 REPO=${RK_REPO:-$(git -C "$T" rev-parse --show-toplevel 2>/dev/null)}
-BRANCH=${RK_NIGHTLY_BRANCH:-main}
+BRANCH=${RK_NIGHTLY_BRANCH:-t3/wave5-batch}
 GUARD_ON=${RK_NIGHTLY_GUARD:-1}
 RESUME_SLOW=${RK_GUARD_RESUME_SLOW:-150}
 C=/var/tmp/rk-conf-nightly
@@ -143,6 +143,7 @@ meta() { echo "$1=$2" >> "$OUT/META"; }
 meta DATE "$DATE"; meta SHA "$SHA"; meta SHA8 "$S8"; meta REV "$REV"; meta RESOLVED_AT "$(date +%FT%T)"
 meta MODE "$MODE"; meta SLICES "$ALL"; [ "$MODE" = full ] || meta FOCUS "$FOCUS"; meta TOPOLOGY "two-node (server + agent), one cluster for the whole suite"
 meta NODE "$SN (control plane) + $AN (agent)"; meta PROCS "$PROCS"; meta CNI_PROFILE conformance
+meta E2E_EXTRA_ARGS "${RK_2N_E2E_EXTRA_ARGS:-}"; QUAL=0
 meta VENUE_DESC "two-node cluster (tools/two-node-cluster, --cni-profile conformance): ONE cluster for all specs, [Serial] specs alone at the end"
 meta BINARIES_DESC "${RK_2N_BINARIES_DESC:-release (profile as built), --locked}"
 [ -n "$CLEANUP_RID" ] || git -C "$REPO" show "$SHA:conformance/ledger.toml" > "$OUT/ledger.toml" 2>/dev/null || { say "no conformance/ledger.toml at $S8"; exit 2; }
@@ -154,8 +155,22 @@ GSTATS=""; RID=""; RERUN_NOTE=""; E2E=""; KC=""
 
 ratchet() { # status pass regressions new
   local pr="$2/462" m=full; [ "$MODE" = full ] || { pr="$2/partial"; m="partial(2n-focus)"; }
-  printf '%s\t%s\t%s\tregressions=%s\tnew=%s\tmode=%s\tstatus=%s\tdir=%s\n' "$DATE" "$S8" "$pr" "$3" "$4" \
-    "$m" "$1" "$(basename "$OUT")" >> "$NB/ratchet.log"
+  printf '%s\t%s\t%s\tregressions=%s\tnew=%s\tmode=%s\tstatus=%s\tdir=%s\tqualifying=%s\n' "$DATE" "$S8" "$pr" "$3" "$4" \
+    "$m" "$1" "$(basename "$OUT")" "${QUAL:-0}" >> "$NB/ratchet.log"
+}
+rc_qualify() { # <bin-dir>: policy 19/R3. No manifest: iteration run. Manifest: verify or refuse.
+  if [ -z "${RK_RC_MANIFEST:-}" ]; then
+    meta QUALIFYING 0; meta BINARIES_DESC "iteration build (no RC manifest; never updates the ledger or gates)"; return 0
+  fi
+  local names v
+  names=$(awk '{ sub(/^\*/, "", $2); print $2 }' "$1/SHA256SUMS" | grep -v '\.' | paste -sd, -)
+  if ! v=$(python3 -I "$T/../release-candidate/rc.py" verify --rc "$RK_RC_MANIFEST" --bin-dir "$1" --commit "$SHA" \
+             --binaries "$names" 2>&1); then
+    say "REFUSED: binaries in $1 do not verify against RC manifest $RK_RC_MANIFEST: $(echo "$v" | tail -1)"; return 1
+  fi
+  QUAL=1; meta QUALIFYING 1
+  meta RC_ID "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["rc_id"])' "$RK_RC_MANIFEST")"
+  meta BINARIES_DESC "RC release profile (fat LTO, CGU 1), digests verified against the RC manifest"
 }
 debug_capture() { # read-only snapshot of both nodes while the cluster is still up
   local dd=$OUT/debug role node k
@@ -404,6 +419,7 @@ done
 [ -n "$BIN" ] || { say "no verified binaries for $S8 in: ${BIN_DIRS[*]}"; finish no-binaries 3; }
 say "binaries: $BIN"; meta BUILD "$BIN"; cp "$BIN/SHA256SUMS" "$OUT/SHA256SUMS"
 meta SERVER_SHA "$(grep ' rustkube-server-single$' "$BIN/SHA256SUMS" | cut -c1-64)"
+rc_qualify "$BIN" || finish rc-mismatch 3
 
 # --- (c) guard, preflight, stage
 guard
