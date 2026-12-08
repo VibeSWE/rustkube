@@ -71,7 +71,13 @@ fn validate_kube_finalizer_names(finalizers: &[String], path: &FieldPath) -> Err
 
 /// One `field.Invalid(path, value, msg)` per message (the idiom every
 /// upstream `for _, msg := range validation.IsXxx(v)` loop expands to).
+///
+/// The bad value is only converted (for a string: copied) when there is at
+/// least one message, so the valid path allocates nothing.
 pub fn invalid_each(path: &FieldPath, value: impl Into<BadValue>, msgs: Vec<String>) -> ErrorList {
+    if msgs.is_empty() {
+        return ErrorList::new();
+    }
     let value = value.into();
     msgs.into_iter()
         .map(|m| FieldError::invalid(path, value.clone(), m))
