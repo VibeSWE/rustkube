@@ -24275,7 +24275,7 @@ async fn raw_tls_wire_request(
     tls.write_all(req.as_bytes()).await.unwrap();
     tls.flush().await.unwrap();
     let mut raw = Vec::new();
-    let _ = tls.read_to_end(&mut raw).await;
+    let _ignored = tls.read_to_end(&mut raw).await;
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
