@@ -527,14 +527,15 @@ fn cluster_voters(
     Ok(n)
 }
 
+/// A voter's base snapshot: its metadata and decoded checkpoint.
+type BaseSnapshot = (HaSnapMeta, Checkpoint);
+
 /// Checks that every voter belongs to one history and returns its lineage and the base
 /// snapshot (the newest any voter holds).
-fn common_identity(
-    voters: &[OfflineVoter],
-) -> Result<(u64, Option<&(HaSnapMeta, Checkpoint)>), OfflineError> {
+fn common_identity(voters: &[OfflineVoter]) -> Result<(u64, Option<&BaseSnapshot>), OfflineError> {
     let mut found = lineage::UNASSIGNED;
     let mut cluster_id: Option<u64> = None;
-    let mut base: Option<&(HaSnapMeta, Checkpoint)> = None;
+    let mut base: Option<&BaseSnapshot> = None;
     for (i, v) in voters.iter().enumerate() {
         let l = v.lineage()?;
         if l == lineage::UNASSIGNED {
