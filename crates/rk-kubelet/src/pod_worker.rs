@@ -74,7 +74,8 @@ use crate::status::{
 };
 use crate::termination_order::TerminationOrdering;
 use crate::volume_expansion::{
-    ClaimVolume, ExpansionReport, NodeExpansionMemo, claim_volumes, expand_claim_volume,
+    ClaimVolume, ExpansionKey, ExpansionReport, NodeExpansionMemo, claim_volumes,
+    expand_claim_volume,
 };
 use crate::volumes::{
     ImageVolume, PodVolumes, VolumeManager, VolumeSources, container_mounts,
@@ -586,10 +587,11 @@ struct PodState {
     /// owed after the last fresh volume setup: the sandbox (and so every
     /// container) waits for it, like upstream's uncertain mount.
     mount_expansion_pending: bool,
-    /// Per pod volume: node-local expansion memory of the current
-    /// publication (size applied on this node, terminal outcomes, final
-    /// errors); reset by every fresh volume setup.
-    expansion: HashMap<String, NodeExpansionMemo>,
+    /// Per published claim volume (pod volume name, PV UID, claim UID):
+    /// node-local expansion memory of the current publication (size
+    /// applied on this node, terminal outcomes, final errors); reset by
+    /// every fresh volume setup, stale keys dropped on every pass.
+    expansion: HashMap<ExpansionKey, NodeExpansionMemo>,
     /// Per pod volume: last online node-expansion error reported (an
     /// unchanged error is not re-recorded on every refresh).
     expansion_error: HashMap<String, String>,
@@ -1849,13 +1851,29 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(());
         };
         let mut first: Option<Error> = None;
+        let mut memos = core::mem::take(&mut self.st.expansion);
         for vol in claim_volumes(&self.pod, &sources) {
-            let mut memo = self.st.expansion.remove(&vol.volume).unwrap_or_default();
+            let key = vol.expansion_key();
+            let mut memo = memos.remove(&key).unwrap_or_default();
             let (vols, uid, name) = (
                 Arc::clone(&self.sh.deps.volumes),
                 self.uid.clone(),
                 vol.volume.clone(),
             );
+            let supported = {
+                let (vols, uid, name) = (Arc::clone(&vols), uid.clone(), name.clone());
+                move || {
+                    let (vols, uid, name) = (Arc::clone(&vols), uid.clone(), name.clone());
+                    async move {
+                        tokio::task::spawn_blocking(move || vols.csi_expand_supported(&uid, &name))
+                            .await
+                            .map_err(|e| {
+                                err(ErrorKind::Volume, format!("volume capability task: {e}"))
+                            })
+                            .and_then(|r| r)
+                    }
+                }
+            };
             let expand = move |bytes: i64, secrets: BTreeMap<String, String>| {
                 let (vols, uid, name) = (Arc::clone(&vols), uid.clone(), name.clone());
                 async move {
@@ -1869,9 +1887,9 @@ impl<E: KubeletEnv> Worker<E> {
             };
             let now = self.sh.deps.clock.now();
             let (client, ctx) = (&*self.sh.deps.client, &self.sh.ctx);
-            let fut = expand_claim_volume(client, ctx, &vol, &mut memo, now, expand);
+            let fut = expand_claim_volume(client, ctx, &vol, &mut memo, now, supported, expand);
             let res = Box::pin(fut).await;
-            self.st.expansion.insert(vol.volume.clone(), memo);
+            self.st.expansion.insert(key, memo);
             match res {
                 Ok(report) => {
                     self.st.expansion_error.remove(&vol.volume);

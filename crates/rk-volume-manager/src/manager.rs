@@ -162,12 +162,20 @@ struct State {
     hold_epoch: u64,
     /// Volumes with a `NodeExpandVolume` in flight
     /// ([`VolumeManager::expand_pod_volume`]): their actor starts no
-    /// stage / unstage / unpublish until the expansion ends, and a second
-    /// expansion of the same volume waits for the first.
+    /// stage / unstage / publish / unpublish until the expansion ends, and
+    /// a second expansion of the same volume waits for the first.
     expanding: BTreeSet<UniqueVolumeName>,
-    /// Volumes whose actor is running a stage / unstage / unpublish
-    /// ([`excludes_expansion`]): a `NodeExpandVolume` waits for it.
+    /// Volumes whose actor is running a stage / unstage / publish /
+    /// unpublish ([`excludes_expansion`]): a `NodeExpandVolume` waits for
+    /// it.
     exclusive: BTreeSet<UniqueVolumeName>,
+    /// Largest size a `NodeExpandVolume` of each volume succeeded with on
+    /// this node (monotonic, kept under the expansion lease): a later
+    /// request for no more than that is answered without an RPC, so a
+    /// delayed smaller request (another pod sharing the volume) can never
+    /// shrink a quota-style driver's volume. Dropped once the volume is
+    /// unstaged or gone from the node.
+    expanded: BTreeMap<UniqueVolumeName, i64>,
     /// Teardown of reconstructed state is allowed.
     populated: bool,
     closed: bool,
@@ -575,11 +583,12 @@ impl<B: VolumeBackend> Shared<B> {
 }
 
 /// Ops that must not overlap a `NodeExpandVolume` of the same volume (they
-/// change or remove the staging path / publish target it operates on).
+/// create, change or remove the staging path / a publish target of the
+/// volume it operates on).
 fn excludes_expansion(op: &Op) -> bool {
     matches!(
         op,
-        Op::Stage { .. } | Op::Unstage { .. } | Op::Unpublish { .. }
+        Op::Stage { .. } | Op::Unstage { .. } | Op::Publish { .. } | Op::Unpublish { .. }
     )
 }
 
@@ -595,12 +604,62 @@ struct ExpandTarget {
     staged: bool,
 }
 
+/// The desired mount of `pod`'s volume `spec_name` and its live
+/// publication ([`live_publication`]).
+fn publication_target(
+    st: &State,
+    pod: &PodUid,
+    spec_name: &str,
+) -> Result<(UniqueVolumeName, ExpandTarget)> {
+    let found = st.dsw.pod_volumes(pod).iter().find_map(|k| {
+        st.dsw
+            .volume(k)
+            .and_then(|d| d.pods.get(pod))
+            .filter(|m| m.spec_name == spec_name)
+            .map(|m| (k, m))
+    });
+    let Some((key, mount)) = found else {
+        return Err(Error::new(
+            ErrorKind::InvalidSpec,
+            format!("NodeExpandVolume: pod {pod} has no desired volume {spec_name:?}"),
+        ));
+    };
+    let desired = match &*mount.spec {
+        VolumeSpec::Csi(c) if !c.ephemeral && c.pv_name.is_some() => c,
+        _ => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "NodeExpandVolume: volume {spec_name:?} of pod {pod} is not a \
+                     PersistentVolume-backed CSI volume"
+                ),
+            ));
+        }
+    };
+    let target = live_publication(st, key, pod, mount, desired)?;
+    Ok((key.clone(), target))
+}
+
 /// Exclusive right to run `NodeExpandVolume` on one volume (an entry in
 /// `State::expanding`); dropping it (also on cancellation) releases the
 /// volume's actor and any waiting expansion.
 struct ExpansionLease<B: VolumeBackend> {
     shared: Arc<Shared<B>>,
     key: UniqueVolumeName,
+}
+
+impl<B: VolumeBackend> ExpansionLease<B> {
+    /// This node's largest successful expansion of the leased volume.
+    fn expanded(&self) -> Option<i64> {
+        self.shared.lock().expanded.get(&self.key).copied()
+    }
+
+    /// Records a successful expansion to `bytes` (never lowering it).
+    fn record_expanded(&self, bytes: i64) {
+        let mut st = self.shared.lock();
+        let done = st.expanded.entry(self.key.clone()).or_insert(bytes);
+        *done = (*done).max(bytes);
+    }
 }
 
 impl<B: VolumeBackend> Drop for ExpansionLease<B> {
@@ -721,12 +780,13 @@ async fn run_actor<B: VolumeBackend>(
                 Plan::Exit => {
                     st.asw.prune(&key);
                     st.actors.remove(&key);
+                    st.expanded.remove(&key);
                     drop(st);
                     shared.bump();
                     return;
                 }
                 Plan::Idle => (None, pruned),
-                // Never tear down (or re-stage) under an in-flight
+                // Never (re)stage, publish or tear down under an in-flight
                 // `NodeExpandVolume`; its lease wakes this actor when done.
                 Plan::Run(op) if st.expanding.contains(&key) && excludes_expansion(&op) => {
                     (None, pruned)
@@ -753,6 +813,9 @@ async fn run_actor<B: VolumeBackend>(
             let mut st = shared.lock();
             complete(&mut st, &key, &op, &result);
             st.exclusive.remove(&key);
+            if result.is_ok() && matches!(op, Op::Unstage { .. }) {
+                st.expanded.remove(&key);
+            }
             st.asw.volume(&key).map_or(0, |v| v.failures)
         };
         shared.bump();
@@ -1856,10 +1919,14 @@ impl<B: VolumeBackend> VolumeManager<B> {
     ///   `Staged` global mount for a staging driver
     ///   ([`ErrorKind::NotPublished`] otherwise, retried by the caller);
     /// * the volume is leased for the whole call: the lease is only taken
-    ///   while no stage, unstage or unpublish of the volume is running, its
-    ///   actor starts none until the lease ends (also when this future is
-    ///   dropped), and a concurrent expansion of the same volume (another
-    ///   pod sharing it) waits for this one;
+    ///   while no stage, unstage, publish or unpublish of the volume is
+    ///   running, its actor starts none until the lease ends (also when
+    ///   this future is dropped), and a concurrent expansion of the same
+    ///   volume (another pod sharing it) waits for this one;
+    /// * a request for no more than this node's largest successful
+    ///   expansion of the volume (kept until it is unstaged / gone) is
+    ///   answered [`NodeExpansion::Expanded`] without an RPC, so a delayed
+    ///   smaller request never shrinks it;
     /// * a driver without the node `EXPAND_VOLUME` capability gets no RPC
     ///   ([`NodeExpansion::NotSupported`]);
     /// * `NodeExpandVolumeRequest`: `volume_id` = volume handle,
@@ -1897,6 +1964,14 @@ impl<B: VolumeBackend> VolumeManager<B> {
             ));
         }
         let (target, lease) = self.lease_expansion(pod, spec_name).await?;
+        if let Some(done) = lease.expanded().filter(|&done| done >= required_bytes) {
+            // Already expanded at least this far on this node (e.g. by a
+            // larger request of another pod sharing the volume): a stale,
+            // smaller `NodeExpandVolume` must never reach the driver.
+            return Ok(NodeExpansion::Expanded {
+                capacity_bytes: u64::try_from(done).ok(),
+            });
+        }
         let spec = &target.spec;
         let caps = self
             .shared
@@ -1934,11 +2009,33 @@ impl<B: VolumeBackend> VolumeManager<B> {
             .backend
             .node_expand_volume(&spec.driver, req)
             .await
-            .map_err(|s| Error::csi("NodeExpandVolume", s));
+            .map_err(|s| Error::csi("NodeExpandVolume", s))?;
+        lease.record_expanded(required_bytes.max(reported));
         drop(lease);
         Ok(NodeExpansion::Expanded {
-            capacity_bytes: u64::try_from(reported?).ok().filter(|&b| b > 0),
+            capacity_bytes: u64::try_from(reported).ok().filter(|&b| b > 0),
         })
+    }
+
+    /// Whether the driver of `pod`'s live publication of `spec_name` (see
+    /// [`Self::expand_pod_volume`]) advertises the node `EXPAND_VOLUME`
+    /// capability: lets the caller skip resolving `nodeExpandSecretRef`
+    /// for a driver that never expands on the node.
+    ///
+    /// # Errors
+    /// As [`Self::expand_pod_volume`] (no expansion lease is taken).
+    pub async fn node_expand_supported(&self, pod: &PodUid, spec_name: &str) -> Result<bool> {
+        let driver = {
+            let st = self.shared.lock();
+            publication_target(&st, pod, spec_name)?.1.spec.driver
+        };
+        let caps = self
+            .shared
+            .backend
+            .node_capabilities(&driver)
+            .await
+            .map_err(|s| Error::csi("NodeGetCapabilities", s))?;
+        Ok(caps.contains(NodeCapabilities::EXPAND_VOLUME))
     }
 
     /// Waits for (and takes) the expansion lease of `pod`'s volume
@@ -1965,8 +2062,8 @@ impl<B: VolumeBackend> VolumeManager<B> {
     }
 
     /// One [`Self::lease_expansion`] attempt (`Ok(None)`: another
-    /// expansion, or a stage / unstage / unpublish, of the volume is in
-    /// flight).
+    /// expansion, or a stage / unstage / publish / unpublish, of the volume
+    /// is in flight).
     fn try_lease_expansion(
         &self,
         pod: &PodUid,
@@ -1979,32 +2076,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
                 "NodeExpandVolume: volume manager shut down",
             ));
         }
-        let found = st.dsw.pod_volumes(pod).iter().find_map(|k| {
-            st.dsw
-                .volume(k)
-                .and_then(|d| d.pods.get(pod))
-                .filter(|m| m.spec_name == spec_name)
-                .map(|m| (k.clone(), m.clone()))
-        });
-        let Some((key, mount)) = found else {
-            return Err(Error::new(
-                ErrorKind::InvalidSpec,
-                format!("NodeExpandVolume: pod {pod} has no desired volume {spec_name:?}"),
-            ));
-        };
-        let desired = match &*mount.spec {
-            VolumeSpec::Csi(c) if !c.ephemeral && c.pv_name.is_some() => c,
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    format!(
-                        "NodeExpandVolume: volume {spec_name:?} of pod {pod} is not a \
-                         PersistentVolume-backed CSI volume"
-                    ),
-                ));
-            }
-        };
-        let target = live_publication(&st, &key, pod, &mount, desired)?;
+        let (key, target) = publication_target(&st, pod, spec_name)?;
         if st.exclusive.contains(&key) || !st.expanding.insert(key.clone()) {
             return Ok(None);
         }
@@ -2232,13 +2304,27 @@ mod expansion_tests {
     }
 
     #[test]
-    fn teardown_ops_exclude_expansion() {
+    fn volume_ops_exclude_expansion() {
         let csi = CsiIdentity {
             driver: "d".to_owned(),
             volume_handle: "h".to_owned(),
             ephemeral: false,
         };
         assert!(excludes_expansion(&Op::Unstage { csi }));
+        let mount = DesiredMount {
+            spec_name: "v".to_owned(),
+            dir_name: "pv".to_owned(),
+            spec: Arc::new(VolumeSpec::Csi(CsiVolumeSpec::default())),
+            fs_group: None,
+            pod_name: String::new(),
+            pod_namespace: String::new(),
+        };
+        assert!(excludes_expansion(&Op::Publish {
+            pod: PodUid::new("p").expect("pod uid"),
+            mount,
+            staged: true,
+            mount_group: false,
+        }));
         assert!(!excludes_expansion(&Op::Capabilities {
             driver: "d".to_owned()
         }));

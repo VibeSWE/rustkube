@@ -516,6 +516,23 @@ async fn node_expand_volume_targets_the_live_publication() {
         ErrorKind::InvalidSpec
     );
     assert_eq!(staged.expand_requests().len(), 2);
+
+    // Unstaged: the remembered size is gone, a re-published volume is
+    // expanded again (and the capability check follows the publication).
+    mgr.add_pod(
+        &pod("pod-g")
+            .with_volume("a", pv("grow.staged", "va"))
+            .with_volume("c", pv("grow.none", "vc")),
+    )
+    .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert!(mgr.node_expand_supported(&p, "a").await.unwrap());
+    assert!(!mgr.node_expand_supported(&p, "c").await.unwrap());
+    assert!(matches!(
+        grow(&mgr, &p, "a", gi(3)).await.unwrap(),
+        NodeExpansion::Expanded { .. }
+    ));
+    assert_eq!(staged.expand_requests().len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -545,31 +562,60 @@ async fn node_expansion_is_serialized_with_teardown_and_carries_secrets() {
     let reqs = d.expand_requests();
     assert_eq!(reqs.first().map(|r| &r.secrets), Some(&secrets));
 
-    // Slow expansions of both pods race the first pod's teardown: neither
-    // the second expansion nor the unpublish may overlap the first.
+    // Slow expansions of both pods race the first pod's teardown and a
+    // third pod's publication: no two volume ops may overlap.
     for _ in 0..2 {
         d.inject(NODE_EXPAND_VOLUME, Fault::Delay(Duration::from_millis(300)));
     }
-    let spawn_grow = |p: &PodUid| {
+    let spawn_grow = |p: &PodUid, bytes: i64| {
         let (m, p) = (Arc::clone(&mgr), p.clone());
-        tokio::spawn(async move { grow(&m, &p, "data", 3 << 30).await })
+        tokio::spawn(async move { grow(&m, &p, "data", bytes).await })
     };
-    let first = spawn_grow(&p1);
+    let first = spawn_grow(&p1, 3 << 30);
     wait_until("first expansion in flight", || d.expand_requests().len() == 2).await;
-    let second = spawn_grow(&p2);
+    let p3 = uid("pod-z");
+    mgr.add_pod(&pod("pod-z").with_volume("data", pv("grow.rwx", "shared")))
+        .unwrap();
+    let second = spawn_grow(&p2, 4 << 30);
     mgr.remove_pod(&p1);
     let first = first.await.unwrap();
     let second = second.await.unwrap();
     assert!(matches!(first, Ok(NodeExpansion::Expanded { .. })), "{first:?}");
     assert!(matches!(second, Ok(NodeExpansion::Expanded { .. })), "{second:?}");
     assert!(mgr.wait_for_pod_volumes_torn_down(&p1, T).await);
+    mgr.wait_for_pod_volumes_mounted(&p3, T).await.unwrap();
     assert_eq!(
         d.max_in_flight_per_volume(),
         1,
-        "NodeExpandVolume never overlaps another op on the volume"
+        "NodeExpandVolume never overlaps a publish / unpublish of the volume"
     );
     assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
     assert_eq!(d.expand_requests().len(), 3);
+
+    // A delayed smaller request never reaches the driver: it would shrink
+    // a quota-style volume (seaweedfs sets the collection capacity).
+    assert_eq!(
+        grow(&mgr, &p2, "data", 3 << 30).await.unwrap(),
+        NodeExpansion::Expanded {
+            capacity_bytes: Some(4 << 30)
+        }
+    );
+    assert_eq!(d.expand_requests().len(), 3);
+
+    // An expansion waits for an in-flight publication of the volume.
+    d.inject(NODE_PUBLISH_VOLUME, Fault::Delay(Duration::from_millis(300)));
+    let publishes = d.publish_requests().len();
+    let p4 = uid("pod-w");
+    mgr.add_pod(&pod("pod-w").with_volume("data", pv("grow.rwx", "shared")))
+        .unwrap();
+    wait_until("publication in flight", || d.publish_requests().len() > publishes).await;
+    assert!(matches!(
+        grow(&mgr, &p2, "data", 5 << 30).await.unwrap(),
+        NodeExpansion::Expanded { .. }
+    ));
+    mgr.wait_for_pod_volumes_mounted(&p4, T).await.unwrap();
+    assert_eq!(d.max_in_flight_per_volume(), 1);
+    assert_eq!(d.expand_requests().len(), 4);
 
     // Torn-down publication: no further NodeExpandVolume for that pod.
     let gone = grow(&mgr, &p1, "data", 4 << 30).await.unwrap_err();

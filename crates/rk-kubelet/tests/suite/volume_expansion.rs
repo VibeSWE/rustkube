@@ -103,6 +103,8 @@ struct Fixture {
     api: FakeApiServer,
     vol: ClaimVolume,
     memo: NodeExpansionMemo,
+    /// What the driver's node `EXPAND_VOLUME` capability query answers.
+    supported: bool,
 }
 
 impl Fixture {
@@ -132,6 +134,11 @@ impl Fixture {
         pvc.status.capacity = storage(pvc_cap);
         pvc.status.conditions = vec![cond("FileSystemResizePending"), cond("Custom")];
         edit(&mut pvc);
+        // `edit` may touch spec / metadata (access modes, requests,
+        // annotations) as well as status: persist both.
+        let status = pvc.status.clone();
+        let mut pvc = api.force_update(&pvc).expect("pvc spec");
+        pvc.status = status;
         let pvc = api.force_update_status(&pvc).expect("pvc status");
 
         let mut pv = v1::PersistentVolume::default();
@@ -150,7 +157,7 @@ impl Fixture {
             ..v1::CSIPersistentVolumeSource::default()
         }));
         edit_pv(&mut pv);
-        api.create(&pv).expect("create pv");
+        let pv = api.create(&pv).expect("create pv");
         let vol = ClaimVolume {
             namespace: PVC_NS.to_owned(),
             volume: "swfs".to_owned(),
@@ -161,6 +168,8 @@ impl Fixture {
                 driver: DRIVER.to_owned(),
                 volume_handle: HANDLE.to_owned(),
                 access_modes: vec!["ReadWriteOnce".to_owned()],
+                pvc_uid: pvc.metadata.uid.clone(),
+                pv_uid: pv.metadata.uid.clone(),
                 ..CsiVolume::default()
             },
         };
@@ -168,6 +177,7 @@ impl Fixture {
             api,
             vol,
             memo: NodeExpansionMemo::default(),
+            supported: true,
         }
     }
 
@@ -191,12 +201,14 @@ impl Fixture {
         outcome: impl Fn(usize) -> Outcome,
     ) -> (Report, Vec<(i64, Secrets)>) {
         let calls = Mutex::new(Vec::new());
+        let supported = self.supported;
         let report = expand_claim_volume(
             &self.api,
             &ctx(),
             &self.vol,
             &mut self.memo,
             SystemTime::now(),
+            || ready(Ok(supported)),
             |bytes, secrets| {
                 let mut c = calls.lock().expect("calls");
                 c.push((bytes, secrets));
@@ -242,7 +254,7 @@ async fn pending_fs_resize_is_expanded_and_pvc_status_reconciled() {
     assert_eq!(after.spec, before.spec, "spec never written");
     assert_eq!(after.status.phase, "Bound");
     assert_eq!(f.status_writes(), 1);
-    assert_eq!(f.memo.applied_bytes, Some(2 * GI), "node-local size");
+    assert_eq!(f.memo.applied, Some(qty("2Gi")), "node-local size");
 
     // Converged: a second pass is a no-op (no RPC, no write).
     let (report, calls) = f.run(expanded).await;
@@ -276,7 +288,7 @@ async fn rwx_volume_is_expanded_on_every_node_using_node_local_size() {
         p.spec.access_modes = vec!["ReadWriteMany".to_owned()];
         p.status.conditions.clear();
     });
-    f.memo.applied_bytes = Some(GI);
+    f.memo.applied = Some(qty("1Gi"));
     let (report, calls) = f.run(expanded).await;
     assert_eq!(
         report.expect("node B"),
@@ -287,7 +299,7 @@ async fn rwx_volume_is_expanded_on_every_node_using_node_local_size() {
     );
     assert_eq!(calls, vec![2 * GI]);
     assert_eq!(f.status_writes(), 0, "claim already reconciled by node A");
-    assert_eq!(f.memo.applied_bytes, Some(2 * GI));
+    assert_eq!(f.memo.applied, Some(qty("2Gi")));
     let (report, calls) = f.run(expanded).await;
     assert_eq!(report.expect("done"), ExpansionReport::UpToDate);
     assert!(calls.is_empty(), "never expanded twice for one size");
@@ -297,7 +309,7 @@ async fn rwx_volume_is_expanded_on_every_node_using_node_local_size() {
     let (report, calls) = f.run(expanded).await;
     assert_eq!(report.expect("fresh node"), ExpansionReport::UpToDate);
     assert!(calls.is_empty());
-    assert_eq!(f.memo.applied_bytes, Some(2 * GI), "InitializeClaimSize");
+    assert_eq!(f.memo.applied, Some(qty("2Gi")), "InitializeClaimSize");
 
     // Recovery resizer, claim already at the target: RWX expands without a
     // status write; the opt-out annotation (and RWO) converge without RPC.
@@ -306,7 +318,7 @@ async fn rwx_volume_is_expanded_on_every_node_using_node_local_size() {
         p.status.allocated_resources = storage("2Gi");
     };
     let mut f = Fixture::new("2Gi", "2Gi", rwx);
-    f.memo.applied_bytes = Some(GI);
+    f.memo.applied = Some(qty("1Gi"));
     let (report, calls) = f.run(expanded).await;
     let want = ExpansionReport::Expanded {
         target_bytes: 2 * GI,
@@ -327,11 +339,11 @@ async fn rwx_volume_is_expanded_on_every_node_using_node_local_size() {
     });
     for edit in [opted_out, rwo] {
         let mut f = Fixture::new("2Gi", "2Gi", edit);
-        f.memo.applied_bytes = Some(GI);
+        f.memo.applied = Some(qty("1Gi"));
         let (report, calls) = f.run(expanded).await;
         assert_eq!(report.expect("converged"), ExpansionReport::UpToDate);
         assert!(calls.is_empty());
-        assert_eq!(f.memo.applied_bytes, Some(2 * GI));
+        assert_eq!(f.memo.applied, Some(qty("2Gi")));
         assert_eq!(f.status_writes(), 0);
     }
 }
@@ -358,7 +370,7 @@ async fn rpc_failures_leave_the_claim_pending_for_retry() {
     assert_eq!(capacity(&after), Some("1Gi"));
     assert!(types(&after).contains(&"FileSystemResizePending"));
     assert_eq!(f.status_writes(), 0);
-    assert_eq!(f.memo.applied_bytes, Some(GI));
+    assert_eq!(f.memo.applied, Some(qty("1Gi")));
 
     // FAILED_PRECONDITION never blocks the mount and is settled.
     let (report, _) = f.run(failed(FinalExpandError::FailedPrecondition)).await;
@@ -508,7 +520,7 @@ fn fractional_capacity_sharing_the_byte_ceiling_is_not_lowered() {
     let next = mark_node_expansion_finished(&pvc, &qty("1000.5"));
     assert_eq!(capacity(&next), Some("1001"));
     let next = mark_node_expansion_finished(&pvc, &qty("1001.5"));
-    assert_eq!(capacity(&next), Some("1001.5"));
+    assert_eq!(capacity(&next), Some("1001500m"), "canonical form");
     pvc.status.capacity = storage("1000.5");
     let next = mark_node_expansion_finished(&pvc, &qty("1001"));
     assert_eq!(capacity(&next), Some("1001"));
@@ -609,12 +621,13 @@ async fn final_failure_after_a_request_change_is_marked_infeasible() {
 
 /// A `NodeExpandVolume` failing with `class` after `racer` rewrote the
 /// claim status (so our failure write hits `409 Conflict`).
+/// Takes the server by value: a borrowed one would be captured by the
+/// returned closure (edition 2024) and conflict with `Fixture::run`.
 fn racing_failure(
-    api: &FakeApiServer,
+    api: FakeApiServer,
     class: FinalExpandError,
     racer: impl Fn(&mut v1::PersistentVolumeClaim),
 ) -> impl Fn(usize) -> Outcome {
-    let api = api.clone();
     move |_| {
         let mut p: v1::PersistentVolumeClaim = api.get(PVC_NS, "data").expect("pvc");
         racer(&mut p);
@@ -631,7 +644,7 @@ async fn failure_is_not_stamped_over_a_superseding_claim_update() {
     // Another node finishes the expansion between our read and our failure
     // write: the 409 re-check sees the claim done and writes nothing.
     let mut f = Fixture::new("1Gi", "2Gi", recovery("2Gi", NODE_RESIZE_IN_PROGRESS));
-    let finish = racing_failure(&f.api, FinalExpandError::Infeasible, |p| {
+    let finish = racing_failure(f.api.clone(), FinalExpandError::Infeasible, |p| {
         p.status.capacity = storage("2Gi");
         p.status.allocated_resource_statuses = None;
         p.status.conditions.retain(|c| c.type_ == "Custom");
@@ -645,7 +658,7 @@ async fn failure_is_not_stamped_over_a_superseding_claim_update() {
 
     // The controller allocates a new target meanwhile: superseded.
     let mut f = Fixture::new("1Gi", "2Gi", recovery("2Gi", NODE_RESIZE_IN_PROGRESS));
-    let supersede = racing_failure(&f.api, FinalExpandError::Other, |p| {
+    let supersede = racing_failure(f.api.clone(), FinalExpandError::Other, |p| {
         recovery("3Gi", "ControllerResizeInProgress")(p);
     });
     let (report, _) = f.run(supersede).await;
@@ -656,7 +669,7 @@ async fn failure_is_not_stamped_over_a_superseding_claim_update() {
 
     // An unrelated concurrent write: the failure is re-applied on top.
     let mut f = Fixture::new("1Gi", "2Gi", recovery("2Gi", NODE_RESIZE_IN_PROGRESS));
-    let unrelated = racing_failure(&f.api, FinalExpandError::Infeasible, |p| {
+    let unrelated = racing_failure(f.api.clone(), FinalExpandError::Infeasible, |p| {
         p.status.conditions.push(cond("Concurrent"));
     });
     let (report, _) = f.run(unrelated).await;
@@ -856,4 +869,212 @@ fn raw_block_persistent_volumes_keep_their_mode() {
     assert!(!block(&pv));
     pv.spec.volume_mode = Some("Block".to_owned());
     assert!(block(&pv));
+}
+
+#[tokio::test]
+async fn failure_is_not_stamped_on_a_claim_reset_to_node_resize_pending() {
+    // The resizer hands the claim back as `NodeResizePending` between our
+    // read and our failure write: a new round, never stamped infeasible.
+    let mut f = Fixture::new("1Gi", "2Gi", recovery("2Gi", NODE_RESIZE_IN_PROGRESS));
+    let reset = racing_failure(f.api.clone(), FinalExpandError::Infeasible, |p| {
+        recovery("2Gi", NODE_RESIZE_PENDING)(p);
+    });
+    let (report, _) = f.run(reset).await;
+    assert!(report.is_err());
+    let after = f.pvc();
+    assert_eq!(resize_status(&after), Some(NODE_RESIZE_PENDING));
+    assert!(!types(&after).contains(&"NodeResizeError"));
+}
+
+#[tokio::test]
+async fn infeasible_on_failure_is_re_evaluated_against_the_fresh_request() {
+    // An earlier final failure on this node; the request still equals the
+    // target when the RPC starts, then the user lowers it before our
+    // failure write (409): the re-read claim is marked infeasible.
+    let mut f = Fixture::new("1Gi", "2Gi", recovery("2Gi", NODE_RESIZE_IN_PROGRESS));
+    f.memo.final_error = true;
+    let api = f.api.clone();
+    let (report, calls) = f
+        .run(|_| {
+            let mut p: v1::PersistentVolumeClaim = api.get(PVC_NS, "data").expect("pvc");
+            p.spec.resources.requests = storage("1536Mi");
+            api.force_update(&p).expect("user edit");
+            Ok(CsiExpandOutcome::Failed {
+                class: FinalExpandError::Other,
+                message: "boom".to_owned(),
+            })
+        })
+        .await;
+    assert!(report.is_err());
+    assert_eq!(calls, vec![2 * GI]);
+    let after = f.pvc();
+    assert_eq!(resize_status(&after), Some(NODE_RESIZE_INFEASIBLE));
+    assert!(types(&after).contains(&"NodeResizeError"));
+
+    // Same prior failure, request unchanged: a plain final error.
+    let mut f = Fixture::new("1Gi", "2Gi", recovery("2Gi", NODE_RESIZE_IN_PROGRESS));
+    f.memo.final_error = true;
+    let (report, _) = f.run(failed(FinalExpandError::Other)).await;
+    assert!(report.is_err());
+    assert_eq!(resize_status(&f.pvc()), Some(NODE_RESIZE_IN_PROGRESS));
+}
+
+#[tokio::test]
+async fn expand_capability_is_checked_before_the_secret_ref() {
+    let with_ref = |pv: &mut v1::PersistentVolume| {
+        if let Some(csi) = pv.spec.persistent_volume_source.csi.as_mut() {
+            csi.node_expand_secret_ref = Some(Box::new(v1::SecretReference {
+                name: "missing".to_owned(),
+                namespace: "drivers".to_owned(),
+            }));
+        }
+    };
+    // Legacy claim, driver without EXPAND_VOLUME, Secret missing: the
+    // mount is not blocked and the Secret is never fetched.
+    let mut f = Fixture::with("1Gi", "2Gi", |_| {}, with_ref);
+    f.supported = false;
+    let (report, calls) = f.run(expanded).await;
+    assert_eq!(
+        report.expect("not supported"),
+        ExpansionReport::NotSupported {
+            target_bytes: 2 * GI
+        }
+    );
+    assert!(calls.is_empty(), "no NodeExpandVolume");
+    assert_eq!(f.api.count(FakeVerb::Get, "secrets"), 0);
+    assert_eq!(f.status_writes(), 0);
+
+    // Recovery claim waiting for the node: NodeResizeError as upstream,
+    // still without touching the Secret.
+    let edit = recovery("2Gi", NODE_RESIZE_PENDING);
+    let mut f = Fixture::with("1Gi", "2Gi", edit, with_ref);
+    f.supported = false;
+    let (report, calls) = f.run(expanded).await;
+    assert!(report.is_err(), "{report:?}");
+    assert!(calls.is_empty());
+    assert_eq!(f.api.count(FakeVerb::Get, "secrets"), 0);
+    let after = f.pvc();
+    assert_eq!(resize_status(&after), Some(NODE_RESIZE_IN_PROGRESS));
+    assert!(types(&after).contains(&"NodeResizeError"));
+}
+
+#[tokio::test]
+async fn raw_block_volumes_are_skipped() {
+    let block = |pv: &mut v1::PersistentVolume| pv.spec.volume_mode = Some("Block".to_owned());
+    let mut f = Fixture::with("1Gi", "2Gi", |_| {}, block);
+    let (report, calls) = f.run(expanded).await;
+    f.assert_skipped(&report, &calls);
+
+    // A publication recorded as raw block is skipped as well.
+    let mut f = Fixture::new("1Gi", "2Gi", |_| {});
+    f.vol.csi.block = true;
+    let (report, calls) = f.run(expanded).await;
+    f.assert_skipped(&report, &calls);
+}
+
+#[tokio::test]
+async fn recreated_claim_or_pv_behind_the_publication_is_skipped() {
+    let mut f = Fixture::new("1Gi", "2Gi", |_| {});
+    f.vol.csi.pvc_uid = "published-claim-uid".to_owned();
+    let (report, calls) = f.run(expanded).await;
+    f.assert_skipped(&report, &calls);
+
+    let mut f = Fixture::new("1Gi", "2Gi", |_| {});
+    f.vol.csi.pv_uid = "published-pv-uid".to_owned();
+    let (report, calls) = f.run(expanded).await;
+    f.assert_skipped(&report, &calls);
+
+    // Unknown publication UIDs are pinned from the first snapshot.
+    let mut f = Fixture::new("1Gi", "2Gi", |_| {});
+    f.vol.csi.pvc_uid.clear();
+    f.vol.csi.pv_uid.clear();
+    let (report, calls) = f.run(expanded).await;
+    assert!(matches!(report, Ok(ExpansionReport::Expanded { .. })), "{report:?}");
+    assert_eq!(calls, vec![2 * GI]);
+}
+
+#[tokio::test]
+async fn rwx_recovery_is_not_repeated_once_this_node_reached_the_target() {
+    // The PV grew past the allocated size: this node expands to the
+    // allocated target once, then converges instead of re-issuing it.
+    let rwx = |p: &mut v1::PersistentVolumeClaim| {
+        p.spec.access_modes = vec!["ReadWriteMany".to_owned()];
+        p.status.allocated_resources = storage("2Gi");
+    };
+    let mut f = Fixture::new("2Gi", "3Gi", rwx);
+    f.memo.applied = Some(qty("1Gi"));
+    let (report, calls) = f.run(expanded).await;
+    let want = ExpansionReport::Expanded {
+        target_bytes: 2 * GI,
+        status_updated: false,
+    };
+    assert_eq!(report.expect("RWX recovery"), want);
+    assert_eq!(calls, vec![2 * GI]);
+    for _ in 0..2 {
+        let (report, calls) = f.run(expanded).await;
+        assert_eq!(report.expect("converged"), ExpansionReport::UpToDate);
+        assert!(calls.is_empty(), "never repeated for the same target");
+    }
+    assert_eq!(f.memo.applied, Some(qty("2Gi")));
+    assert_eq!(f.status_writes(), 0);
+}
+
+#[tokio::test]
+async fn legacy_catch_up_on_an_updated_claim_writes_no_status() {
+    // Another writer already recorded the size and started a newer resize
+    // (`Resizing`): this node still expands its volume but never rewrites
+    // the claim (which would strip the condition).
+    let mut f = Fixture::new("2Gi", "2Gi", |p| {
+        p.status.conditions = vec![cond("Resizing"), cond("Custom")];
+    });
+    f.memo.applied = Some(qty("1Gi"));
+    let (report, calls) = f.run(expanded).await;
+    assert_eq!(
+        report.expect("catch-up"),
+        ExpansionReport::Expanded {
+            target_bytes: 2 * GI,
+            status_updated: false
+        }
+    );
+    assert_eq!(calls, vec![2 * GI]);
+    assert_eq!(f.status_writes(), 0);
+    assert_eq!(types(&f.pvc()), vec!["Resizing", "Custom"]);
+}
+
+#[tokio::test]
+async fn fractional_growth_within_one_byte_ceiling_is_still_expanded() {
+    // 1000.5 and 1001 share the 1001-byte ceiling but 1000.5 < 1001.
+    let mut f = Fixture::new("1000.5", "1001", |p| p.status.conditions.clear());
+    let (report, calls) = f.run(expanded).await;
+    assert_eq!(
+        report.expect("expand"),
+        ExpansionReport::Expanded {
+            target_bytes: 1001,
+            status_updated: true
+        }
+    );
+    assert_eq!(calls, vec![1001]);
+    assert_eq!(capacity(&f.pvc()), Some("1001"));
+    let (report, calls) = f.run(expanded).await;
+    assert_eq!(report.expect("done"), ExpansionReport::UpToDate);
+    assert!(calls.is_empty());
+}
+
+#[test]
+fn expansion_memo_is_keyed_by_publication() {
+    let vol = |pv_uid: &str, pvc_uid: &str| ClaimVolume {
+        namespace: PVC_NS.to_owned(),
+        volume: "swfs".to_owned(),
+        claim: "data".to_owned(),
+        read_only: false,
+        csi: CsiVolume {
+            pv_uid: pv_uid.to_owned(),
+            pvc_uid: pvc_uid.to_owned(),
+            ..CsiVolume::default()
+        },
+    };
+    let key = vol("pv-a", "pvc-a").expansion_key();
+    assert_eq!(key, ("swfs".to_owned(), "pv-a".to_owned(), "pvc-a".to_owned()));
+    assert_ne!(key, vol("pv-a", "pvc-b").expansion_key(), "recreated claim");
+    assert_ne!(key, vol("pv-b", "pvc-a").expansion_key(), "recreated PV");
 }

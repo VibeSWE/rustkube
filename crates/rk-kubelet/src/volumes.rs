@@ -109,8 +109,15 @@ pub struct CsiVolume {
     /// `VolumeAttachment.status.attachmentMetadata` passed as CSI
     /// `publish_context` into `NodeStageVolume` and `NodePublishVolume`.
     pub publish_context: BTreeMap<String, String>,
-    /// PV `spec.volumeMode: Block` (raw block `volume_capability`).
+    /// PV `spec.volumeMode: Block`. Raw block publication is not wired
+    /// through the volume manager yet: node expansion skips such volumes.
     pub block: bool,
+    /// UID of the bound claim this publication was resolved from (empty
+    /// when unknown): node expansion only acts on this exact claim.
+    pub pvc_uid: String,
+    /// UID of the PV this publication was resolved from (empty when
+    /// unknown): node expansion only acts on this exact PV.
+    pub pv_uid: String,
 }
 
 /// How a pod's `persistentVolumeClaim` resolved.
@@ -166,6 +173,16 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
         _secrets: &BTreeMap<String, String>,
     ) -> Result<CsiExpandOutcome> {
         Ok(CsiExpandOutcome::NotSupported)
+    }
+    /// Whether the driver of the published volume `volume_name` of
+    /// `pod_uid` advertises node `EXPAND_VOLUME` (checked before any
+    /// `nodeExpandSecretRef` is resolved); `false` by default.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] (retryable: volume not published yet, driver
+    /// unreachable).
+    fn expand_supported(&self, _pod_uid: &str, _volume_name: &str) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -413,6 +430,15 @@ pub trait VolumeManager: Send + Sync + 'static {
     ) -> Result<CsiExpandOutcome> {
         Ok(CsiExpandOutcome::NotSupported)
     }
+    /// [`CsiVolumeHost::expand_supported`] of the published
+    /// `persistentVolumeClaim` volume `volume_name` of `pod_uid`; `false`
+    /// without a CSI host.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] (retryable).
+    fn csi_expand_supported(&self, _pod_uid: &str, _volume_name: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Lifetime facts of one bound service-account token.
@@ -620,10 +646,11 @@ async fn resolve_claim<C: RkClient>(
         return Ok(ClaimSource::Pending(why));
     }
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
-    let csi = match claim_source(&pv_name, &pv) {
+    let mut csi = match claim_source(&pv_name, &pv) {
         ClaimSource::Csi(c) => c,
         other => return Ok(other),
     };
+    csi.pvc_uid.clone_from(&pvc.metadata.uid);
     if !is_csi_pv {
         // Adopted Rancher `local-path` `hostPath` / `local` PVs are
         // non-attachable volume plugins (upstream `pkg/volume/hostpath`,
@@ -856,6 +883,8 @@ fn local_path_csi_volume(pv_name: &str, pv: &v1::PersistentVolume) -> Option<Csi
         mount_options: pv.spec.mount_options.clone(),
         publish_context: BTreeMap::new(),
         block: false,
+        pvc_uid: String::new(),
+        pv_uid: pv.metadata.uid.clone(),
     })
 }
 
@@ -874,6 +903,8 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
             mount_options: pv.spec.mount_options.clone(),
             publish_context: BTreeMap::new(),
             block: pv.spec.volume_mode.as_deref() == Some("Block"),
+            pvc_uid: String::new(),
+            pv_uid: pv.metadata.uid.clone(),
         });
     }
     if let Some(adopted) = local_path_csi_volume(pv_name, pv) {
@@ -3500,6 +3531,13 @@ impl VolumeManager for HostVolumeManager {
             return Ok(CsiExpandOutcome::NotSupported);
         };
         host.expand(pod_uid, volume_name, required_bytes, secrets)
+    }
+
+    fn csi_expand_supported(&self, pod_uid: &str, volume_name: &str) -> Result<bool> {
+        let Some(CsiHost(host)) = &self.csi else {
+            return Ok(false);
+        };
+        host.expand_supported(pod_uid, volume_name)
     }
 
     fn recorded_image_volumes(&self, pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {

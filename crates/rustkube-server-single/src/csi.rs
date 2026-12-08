@@ -325,7 +325,6 @@ pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
         access_mode: Some(access_mode(&v.access_modes, v.read_only)),
         volume_attributes: v.volume_attributes.clone(),
         publish_context: v.publish_context.clone(),
-        block: v.block,
         ..CsiVolumeSpec::default()
     })
 }
@@ -672,6 +671,21 @@ impl CsiVolumeHost for NodeCsi {
         }
     }
 
+    fn expand_supported(&self, pod_uid: &str, volume_name: &str) -> Result<bool, Error> {
+        let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
+        let supported = self.runtime.block_on(tokio::time::timeout(
+            self.timeout,
+            self.manager.node_expand_supported(&uid, volume_name),
+        ));
+        match supported {
+            Ok(result) => result.map_err(|e| vol_err("NodeGetCapabilities", e)),
+            Err(_elapsed) => Err(vol_err(
+                "NodeGetCapabilities",
+                format!("driver of volume {volume_name:?} of pod {pod_uid} did not answer"),
+            )),
+        }
+    }
+
     fn volumes_in_use(&self) -> Vec<String> {
         let mut out: BTreeSet<String> = self.manager.csi_volumes_in_use().into_iter().collect();
         let drv = self.driver.name();
@@ -706,6 +720,15 @@ impl CsiVolumeHost for UnavailableCsi {
 
     fn unpublish(&self, _pod_uid: &str) -> Result<(), Error> {
         Ok(())
+    }
+
+    fn expand_supported(&self, _pod_uid: &str, _volume_name: &str) -> Result<bool, Error> {
+        // Unknown, not "unsupported": a recovery-mode claim must not be
+        // marked failed while the node CSI stack is down.
+        Err(Error::new(
+            ErrorKind::Volume,
+            format!("the node CSI stack failed to start: {}", self.0),
+        ))
     }
 }
 
@@ -1255,6 +1278,9 @@ mod tests {
             .await
             .expect("setup");
         let secrets = BTreeMap::from([("csi.storage.k8s.io/x".to_owned(), "v".to_owned())]);
+        let m = Arc::clone(&mgr);
+        let supported = blocking(move || m.csi_expand_supported("uid-grow", "data")).await;
+        assert!(supported.expect("capability"), "EXPAND_VOLUME advertised");
         let out = grow(secrets.clone()).await;
         assert_eq!(out.expect("expand"), CsiExpandOutcome::Expanded);
         let stage = driver.stage_requests().pop().expect("stage request");
@@ -1318,32 +1344,6 @@ mod tests {
         assert!(gone.is_err(), "torn-down volume: {gone:?}");
         assert_eq!(driver.expand_requests().len(), 5);
         csi.shutdown();
-    }
-
-    #[test]
-    fn volume_spec_keeps_raw_block_mode() {
-        let fs = CsiVolume {
-            pv_name: "pv-b".to_owned(),
-            driver: "d".to_owned(),
-            volume_handle: "h".to_owned(),
-            ..CsiVolume::default()
-        };
-        let block = CsiVolume {
-            block: true,
-            ..fs.clone()
-        };
-        let csi_of = |v: &CsiVolume| match volume_spec(v) {
-            VolumeSpec::Csi(c) => c,
-            other => panic!("not CSI: {other:?}"),
-        };
-        assert!(!csi_of(&fs).block);
-        let spec = csi_of(&block);
-        assert!(spec.block, "volumeMode: Block survives the adapter");
-        assert_ne!(
-            spec.capability(None),
-            csi_of(&fs).capability(None),
-            "raw block volume_capability (publish and NodeExpandVolume)"
-        );
     }
 
     #[test]

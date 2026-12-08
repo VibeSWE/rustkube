@@ -13,39 +13,56 @@
 //!   retried with back-off) and on every periodic volume refresh of a
 //!   running pod (*online* expansion: a failure is only reported).
 //! * **Node-local size** ([`NodeExpansionMemo`], upstream actual state of
-//!   world `persistentVolumeSize`). Each published volume remembers the
-//!   size this node last expanded it to, initialized from the claim's
+//!   world `persistentVolumeSize`). Each published volume (keyed by
+//!   [`ExpansionKey`]: volume name, PV UID, claim UID) remembers the size
+//!   this node last expanded it to, initialized from the claim's
 //!   `status.capacity.storage` (upstream `InitializeClaimSize`). Node
 //!   expansion is due ([`plan_node_expansion`], pure) when the bound PV's
 //!   `spec.capacity.storage` exceeds the smaller of that node-local size
-//!   and the claim's status: a `ReadWriteMany` claim another node already
-//!   expanded (and updated) is still expanded on this node, while a
-//!   volume this node expanded is never expanded again for the same size.
-//!   `FileSystemResizePending` is never consulted (neither upstream).
-//! * **Resizer generations** follow upstream exactly: *legacy* (no
+//!   and the claim's status. Every size comparison is an exact
+//!   [`Quantity`] comparison (a fractional size sharing another's byte
+//!   ceiling is still smaller); bytes are only the CSI `required_bytes`.
+//!   A `ReadWriteMany` claim another node already expanded (and updated)
+//!   is still expanded on this node, while a volume this node expanded is
+//!   never expanded again for the same size. `FileSystemResizePending` is
+//!   never consulted (neither upstream).
+//! * **Resizer generations** follow upstream: *legacy* (no
 //!   `allocatedResources` / `allocatedResourceStatuses`; target = PV
-//!   capacity; success always reconciles the claim status) and *recovery*
-//!   (`RecoverVolumeExpansionFailure`: target =
+//!   capacity; the plugin is always called, and success reconciles the
+//!   claim status unless it already records at least the target, so a
+//!   newer `Resizing` condition is never stripped by a catch-up) and
+//!   *recovery* (`RecoverVolumeExpansionFailure`: target =
 //!   `allocatedResources.storage`, which must be a valid positive size;
 //!   only while `allocatedResourceStatuses.storage` is `NodeResizePending`
 //!   (first marked `NodeResizeInProgress`) or `NodeResizeInProgress`; a
 //!   claim already at the target is expanded again only for `ReadWriteMany`
-//!   without `volume.kubernetes.io/node-expansion-not-required`, and then
-//!   without a status write). A read-only claim source
-//!   (`persistentVolumeClaim.readOnly`) is never expanded.
+//!   without `volume.kubernetes.io/node-expansion-not-required` while this
+//!   node is still below the target, and then without a status write). A
+//!   read-only claim source (`persistentVolumeClaim.readOnly`) is never
+//!   expanded.
 //! * **Identity.** Every attempt re-reads claim and PV and requires a
-//!   `Bound` claim, a PV `claimRef` carrying the claim's UID, and a PV that
+//!   `Bound` claim, a PV `claimRef` carrying the claim's UID, a PV that
 //!   still resolves to the published driver / volume handle (CSI source or
-//!   the adopted `local-path` one); anything else is skipped untouched.
-//! * **Secrets.** A PV `spec.csi.nodeExpandSecretRef` is resolved (Secret
-//!   `data`, UTF-8) and sent as `NodeExpandVolume` `secrets`; when it
-//!   cannot be resolved the expansion fails closed (no RPC, no write).
+//!   the adopted `local-path` one) and the claim / PV UIDs the volume was
+//!   published with (pinned from the first snapshot when unknown), so a
+//!   recreated or rebound pair is never touched; anything else is skipped
+//!   untouched.
+//! * **Raw block** (`volumeMode: Block`) volumes are skipped: raw block
+//!   publication is not wired on this node, and a filesystem
+//!   `NodeExpandVolume` is never sent for one.
+//! * **Capability, then secrets** (upstream `csiPlugin.NodeExpand`): the
+//!   published driver's node `EXPAND_VOLUME` capability is checked first;
+//!   only a driver that expands gets its PV `spec.csi.nodeExpandSecretRef`
+//!   resolved (Secret `data`, UTF-8) and sent as `NodeExpandVolume`
+//!   `secrets`. A reference that cannot be resolved fails closed (no RPC,
+//!   no write); a driver without the capability never needs one.
 //! * **Status writes** go to the `/status` subresource only, as a `PUT`
 //!   carrying the `resourceVersion` that was read, so a concurrent writer
 //!   is never clobbered: a `409 Conflict` re-reads claim + PV and re-plans
-//!   (re-issuing the idempotent `NodeExpandVolume`), at most
-//!   [`MAX_ATTEMPTS`] times. Success sets `status.capacity.storage` to the
-//!   target (never lowering a larger capacity), clears
+//!   (re-issuing the idempotent `NodeExpandVolume`, which the volume
+//!   manager answers without an RPC once the volume reached that size), at
+//!   most [`MAX_ATTEMPTS`] times. Success sets `status.capacity.storage` to
+//!   the target (never lowering a larger capacity), clears
 //!   `allocatedResourceStatuses.storage` and drops every resize condition
 //!   (`Resizing`, `FileSystemResizePending`, `ControllerResizeError`,
 //!   `NodeResizeError`), upstream `MarkFSResizeFinished` /
@@ -57,10 +74,14 @@
 //!   a driver without `EXPAND_VOLUME` while node expansion is pending)
 //!   adds a `NodeResizeError` condition; an infeasible one
 //!   (`INVALID_ARGUMENT` / `OUT_OF_RANGE` / `NOT_FOUND`), or any final
-//!   error after an earlier final failure once the user changed the
-//!   request, marks the claim `NodeResizeInfeasible` so the controller can
-//!   recover. A `409` on that failure write re-applies it only while the
-//!   fresh claim still waits for exactly this node expansion.
+//!   error after an earlier final failure on this node while the claim's
+//!   `spec.resources.requests.storage` differs from the target (evaluated
+//!   against every re-read claim), marks the claim `NodeResizeInfeasible`
+//!   so the controller can recover. A `409` on that failure write
+//!   re-applies it only while the fresh claim is the same claim / PV pair,
+//!   still `NodeResizeInProgress` for exactly this target: a claim another
+//!   writer finished, reset to `NodeResizePending`, superseded or moved out
+//!   of node expansion is never stamped with a stale error.
 
 use core::future::Future;
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,7 +140,7 @@ pub enum ExpansionPlan {
     /// size becomes the target.
     Converged {
         /// The claim's target size.
-        target_bytes: i64,
+        target: Quantity,
     },
     /// Recovery-mode resizer has not handed the claim to the node yet
     /// (`allocatedResourceStatuses.storage` is not `NodeResizePending` /
@@ -129,6 +150,8 @@ pub enum ExpansionPlan {
     /// `FileSystemResizeFailed` warning and never blocks the mount.
     ReadOnly {
         /// Size the claim waits for.
+        target: Quantity,
+        /// `target` in bytes.
         target_bytes: i64,
     },
     /// Recovery-mode claim whose `allocatedResources.storage` is missing
@@ -148,8 +171,9 @@ pub struct Expansion {
     /// Recovery-mode resizer (`allocatedResources` /
     /// `allocatedResourceStatuses` populated).
     pub recovery: bool,
-    /// Reconcile `pvc/status` after success (`false`: recovery-mode claim
-    /// already at the target, `ReadWriteMany` expansion on a further node).
+    /// Reconcile `pvc/status` after success (`false`: the claim already
+    /// records at least the target, e.g. a `ReadWriteMany` expansion on a
+    /// further node or a legacy catch-up).
     pub write_status: bool,
     /// Mark `allocatedResourceStatuses.storage = NodeResizeInProgress`
     /// before the RPC (it was `NodeResizePending`).
@@ -163,13 +187,14 @@ pub struct Expansion {
 /// [`expand_claim_volume`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeExpansionMemo {
-    /// Size this node last expanded the volume to (or found it at):
-    /// `None` until the first reconciliation initializes it from the
-    /// claim's `status.capacity.storage` (upstream `InitializeClaimSize`).
-    pub applied_bytes: Option<i64>,
+    /// Size this node last expanded the volume to (or found it at), never
+    /// lowered: `None` until the first reconciliation initializes it from
+    /// the claim's `status.capacity.storage` (upstream
+    /// `InitializeClaimSize`).
+    pub applied: Option<Quantity>,
     /// Target of a terminal outcome (read-only, unsupported,
     /// `FAILED_PRECONDITION`) not retried while the target is unchanged.
-    pub settled: Option<i64>,
+    pub settled: Option<Quantity>,
     /// The last `NodeExpandVolume` failed with a final error (upstream
     /// `MarkVolumeExpansionFailedWithFinalError`).
     pub final_error: bool,
@@ -189,9 +214,11 @@ fn positive_bytes(q: &Quantity) -> Option<i64> {
     bytes_of(q).filter(|&b| b > 0)
 }
 
-/// `status.capacity.storage` in bytes.
-fn claim_bytes(pvc: &v1::PersistentVolumeClaim) -> Option<i64> {
-    storage_of(pvc.status.capacity.as_ref()).and_then(bytes_of)
+/// Raises the node-local size to `to` (never lowers it).
+fn raise(applied: &mut Option<Quantity>, to: &Quantity) {
+    if applied.as_ref().is_none_or(|a| a < to) {
+        *applied = Some(to.clone());
+    }
 }
 
 fn storage_resize_status(pvc: &v1::PersistentVolumeClaim) -> Option<&str> {
@@ -205,39 +232,44 @@ fn storage_resize_status(pvc: &v1::PersistentVolumeClaim) -> Option<&str> {
 
 /// Upstream `expandVolumeDuringMount` / `nodeExpandVolume` +
 /// `NodeExpander.runPreCheck`: what node expansion `pvc` (bound to `pv`,
-/// claim source `read_only` or not) needs on a node that last applied
-/// `applied` bytes (see the module docs). Pure.
+/// claim source `read_only` or not) needs on a node whose volume is at
+/// `applied` (see the module docs). Exact [`Quantity`] comparisons. Pure.
 #[must_use]
 pub fn plan_node_expansion(
     pvc: &v1::PersistentVolumeClaim,
     pv: &v1::PersistentVolume,
     read_only: bool,
-    applied: Option<i64>,
+    applied: Option<&Quantity>,
 ) -> ExpansionPlan {
-    let Some(pv_cap) = storage_of(pv.spec.capacity.as_ref()) else {
+    let pv_cap = storage_of(pv.spec.capacity.as_ref());
+    let pvc_cap = storage_of(pvc.status.capacity.as_ref());
+    let (Some(pv_cap), Some(pvc_cap)) = (pv_cap, pvc_cap) else {
         return ExpansionPlan::UpToDate;
     };
-    let (Some(pv_bytes), Some(pvc_bytes)) = (bytes_of(pv_cap), claim_bytes(pvc)) else {
+    let Some(pv_bytes) = positive_bytes(pv_cap) else {
         return ExpansionPlan::UpToDate;
     };
-    let current = applied.map_or(pvc_bytes, |a| a.min(pvc_bytes));
-    if current >= pv_bytes {
+    let current = applied.map_or(pvc_cap, |a| a.min(pvc_cap));
+    if current >= pv_cap {
         return ExpansionPlan::UpToDate;
     }
     if read_only {
         return ExpansionPlan::ReadOnly {
+            target: pv_cap.clone(),
             target_bytes: pv_bytes,
         };
     }
     let status = storage_resize_status(pvc);
     let allocated = pvc.status.allocated_resources.as_ref();
     if status.is_none() && allocated.is_none() {
-        // Legacy resizer (`legacyCallNodeExpandOnPlugin`).
+        // Legacy resizer (`legacyCallNodeExpandOnPlugin`): the plugin is
+        // always called; a claim that already records the size is left
+        // alone (a catch-up never strips a newer `Resizing` condition).
         return ExpansionPlan::Expand(Expansion {
             target: pv_cap.clone(),
             target_bytes: pv_bytes,
             recovery: false,
-            write_status: true,
+            write_status: pvc_cap < pv_cap,
             mark_in_progress: false,
         });
     }
@@ -262,17 +294,23 @@ pub fn plan_node_expansion(
             mark_in_progress,
         })
     };
-    if status.is_none() && pvc_bytes >= target_bytes {
+    if status.is_none() && pvc_cap >= target {
+        // Upstream `pvcAlreadyUpdated`.
         let rwx = pvc.spec.access_modes.iter().any(|m| m == "ReadWriteMany");
         let not_required = pvc
             .metadata
             .annotations
             .as_ref()
             .is_some_and(|a| a.contains_key(ANNOTATION_NODE_EXPANSION_NOT_REQUIRED));
-        return if rwx && !not_required {
+        // This node's volume may already be at the target while the PV
+        // grew past it: never repeat the expansion then.
+        let behind = applied.is_none_or(|a| a < target);
+        return if rwx && !not_required && behind {
             expansion(false, false)
         } else {
-            ExpansionPlan::Converged { target_bytes }
+            ExpansionPlan::Converged {
+                target: target.clone(),
+            }
         };
     }
     match status {
@@ -414,6 +452,24 @@ pub struct ClaimVolume {
     pub csi: CsiVolume,
 }
 
+/// Key of a published claim volume's [`NodeExpansionMemo`]:
+/// `(pod volume name, PV UID, claim UID)`, so a recreated claim or PV
+/// behind the same volume name starts from a fresh memo.
+pub type ExpansionKey = (String, String, String);
+
+impl ClaimVolume {
+    /// This publication's [`ExpansionKey`].
+    #[must_use]
+    pub fn expansion_key(&self) -> ExpansionKey {
+        let csi = &self.csi;
+        (
+            self.volume.clone(),
+            csi.pv_uid.clone(),
+            csi.pvc_uid.clone(),
+        )
+    }
+}
+
 fn add_used<'a>(
     names: &mut BTreeSet<&'a str>,
     mounts: &'a [v1::VolumeMount],
@@ -505,29 +561,53 @@ pub enum ExpansionReport {
 
 type Bound = (v1::PersistentVolumeClaim, v1::PersistentVolume);
 
-/// Whether a re-planned `plan` is still exactly the expansion `x` (same
-/// target, resizer generation and status mode).
+/// Whether a re-planned `plan` is still exactly the in-progress
+/// expansion `x`: same exact target, resizer generation and status mode,
+/// and the claim already `NodeResizeInProgress` (a claim reset to
+/// `NodeResizePending` is a new round, never stamped with this failure).
 fn same_expansion(plan: &ExpansionPlan, x: &Expansion) -> bool {
     matches!(
         plan,
         ExpansionPlan::Expand(y)
-            if y.target_bytes == x.target_bytes
+            if y.target == x.target
+                && y.target_bytes == x.target_bytes
                 && y.recovery == x.recovery
                 && y.write_status == x.write_status
+                && !y.mark_in_progress
     )
 }
 
-/// `memo.settled` bookkeeping of a terminal outcome for `target_bytes`.
+/// `memo.settled` bookkeeping of a terminal outcome for `target`.
 fn terminal(
     memo: &mut NodeExpansionMemo,
+    target: &Quantity,
     target_bytes: i64,
     report: ExpansionReport,
 ) -> ExpansionReport {
-    if memo.settled == Some(target_bytes) {
+    if memo.settled.as_ref() == Some(target) {
         return ExpansionReport::Settled { target_bytes };
     }
-    memo.settled = Some(target_bytes);
+    memo.settled = Some(target.clone());
     report
+}
+
+/// A final `NodeExpandVolume` failure to record on a recovery-mode claim.
+struct Failure<'m> {
+    message: &'m str,
+    /// The driver classified it infeasible (`INVALID_ARGUMENT` / …).
+    infeasible: bool,
+    /// This node already failed finally before this attempt (upstream
+    /// `CheckVolumeInFailedExpansionWithFinalErrors`).
+    prior_final_error: bool,
+}
+
+impl Failure<'_> {
+    /// Upstream `IsInfeasibleError || markExpansionInfeasibleOnFailure`,
+    /// the latter re-evaluated against `pvc`'s current request.
+    fn infeasible_on(&self, pvc: &v1::PersistentVolumeClaim, x: &Expansion) -> bool {
+        let requested = storage_of(pvc.spec.resources.requests.as_ref());
+        self.infeasible || (self.prior_final_error && requested != Some(&x.target))
+    }
 }
 
 /// One [`expand_claim_volume`] run.
@@ -536,12 +616,28 @@ struct Job<'a, C> {
     ctx: &'a RequestContext,
     vol: &'a ClaimVolume,
     now: SystemTime,
+    /// Claim UID the volume was published with (empty: pin the first
+    /// fresh snapshot).
+    pvc_uid: String,
+    /// PV UID the volume was published with (empty: likewise).
+    pv_uid: String,
 }
 
 impl<C: RkClient> Job<'_, C> {
+    /// Pins the claim / PV UIDs not known from the publication.
+    fn pin(&mut self, pvc: &v1::PersistentVolumeClaim, pv: &v1::PersistentVolume) {
+        if self.pvc_uid.is_empty() {
+            self.pvc_uid.clone_from(&pvc.metadata.uid);
+        }
+        if self.pv_uid.is_empty() {
+            self.pv_uid.clone_from(&pv.metadata.uid);
+        }
+    }
+
     /// Fresh claim + PV, `Err(why)` when they are no longer the published,
     /// mutually bound pair (claim `Bound`, PV `claimRef` naming the claim
-    /// and its UID, PV resolving to the published driver / handle).
+    /// and its UID, both UIDs as pinned, PV resolving to the published
+    /// driver / handle as a filesystem volume).
     async fn load_bound(&self) -> Result<core::result::Result<Bound, String>> {
         let vol = self.vol;
         let (ns, claim) = (vol.namespace.as_str(), vol.claim.as_str());
@@ -563,6 +659,12 @@ impl<C: RkClient> Job<'_, C> {
         };
         if let Some(why) = claim_unbound(ns, claim, &pvc) {
             return Ok(Err(why));
+        }
+        if !self.pvc_uid.is_empty() && pvc.metadata.uid != self.pvc_uid {
+            return Ok(Err(format!(
+                "persistentvolumeclaim {ns}/{claim} is uid {:?}, not the published {:?}",
+                pvc.metadata.uid, self.pvc_uid
+            )));
         }
         let pv_name = vol.csi.pv_name.as_str();
         if pvc.spec.volume_name != pv_name {
@@ -590,7 +692,17 @@ impl<C: RkClient> Job<'_, C> {
         if let Some(why) = binding_mismatch(&pvc, pv_name, &pv) {
             return Ok(Err(why));
         }
+        if !self.pv_uid.is_empty() && pv.metadata.uid != self.pv_uid {
+            return Ok(Err(format!(
+                "persistentvolume {pv_name} is uid {:?}, not the published {:?}",
+                pv.metadata.uid, self.pv_uid
+            )));
+        }
         match claim_source(pv_name, &pv) {
+            ClaimSource::Csi(c) if c.block || vol.csi.block => Ok(Err(format!(
+                "persistentvolume {pv_name} is a raw block volume: only filesystem \
+                 volumes are expanded on this node"
+            ))),
             ClaimSource::Csi(c)
                 if c.driver == vol.csi.driver && c.volume_handle == vol.csi.volume_handle =>
             {
@@ -661,21 +773,21 @@ impl<C: RkClient> Job<'_, C> {
     }
 
     /// Best-effort failure marking (upstream logs and continues when its
-    /// own patch fails). On `409 Conflict` the claim and PV are re-read and
-    /// the failure is re-applied only while the fresh pair still waits for
-    /// exactly the expansion `x` (re-planned with the node-local `applied`
-    /// size): a claim another writer finished, superseded with a new target
-    /// or moved out of node expansion is never stamped with a stale error.
+    /// own patch fails). On `409 Conflict` the claim and PV are re-read
+    /// (UID-pinned) and the failure is re-applied only while the fresh pair
+    /// is still exactly the in-progress expansion `x` (re-planned with the
+    /// node-local `applied` size, see [`same_expansion`]); the infeasible
+    /// mark is re-evaluated against each fresh claim's request.
     async fn mark_failed(
         &self,
-        applied: Option<i64>,
+        applied: Option<&Quantity>,
         mut pvc: v1::PersistentVolumeClaim,
         x: &Expansion,
-        message: &str,
-        infeasible: bool,
+        failure: &Failure<'_>,
     ) {
         for _ in 0..MAX_ATTEMPTS {
-            let next = mark_node_expansion_failed(&pvc, message, infeasible, self.now);
+            let infeasible = failure.infeasible_on(&pvc, x);
+            let next = mark_node_expansion_failed(&pvc, failure.message, infeasible, self.now);
             match self.put_status(next).await {
                 Err(e) if e.is_conflict() => {}
                 _ => return,
@@ -700,12 +812,16 @@ impl<C: RkClient> Job<'_, C> {
         x: &Expansion,
         class: FinalExpandError,
         message: String,
-        infeasible_on_failure: bool,
+        prior_final_error: bool,
     ) -> Result<ExpansionReport> {
         if x.recovery {
             memo.final_error = true;
-            let infeasible = class == FinalExpandError::Infeasible || infeasible_on_failure;
-            self.mark_failed(memo.applied_bytes, pvc, x, &message, infeasible)
+            let failure = Failure {
+                message: &message,
+                infeasible: class == FinalExpandError::Infeasible,
+                prior_final_error,
+            };
+            self.mark_failed(memo.applied.as_ref(), pvc, x, &failure)
                 .await;
         }
         if class == FinalExpandError::FailedPrecondition {
@@ -713,7 +829,7 @@ impl<C: RkClient> Job<'_, C> {
                 target_bytes: x.target_bytes,
                 message,
             };
-            return Ok(terminal(memo, x.target_bytes, report));
+            return Ok(terminal(memo, &x.target, x.target_bytes, report));
         }
         Err(err(
             ErrorKind::Volume,
@@ -733,12 +849,12 @@ impl<C: RkClient> Job<'_, C> {
         pvc: v1::PersistentVolumeClaim,
         x: &Expansion,
         outcome: CsiExpandOutcome,
-        infeasible_on_failure: bool,
+        prior_final_error: bool,
     ) -> Result<Option<ExpansionReport>> {
         let target_bytes = x.target_bytes;
         match outcome {
             CsiExpandOutcome::Expanded => {
-                memo.applied_bytes = Some(target_bytes);
+                raise(&mut memo.applied, &x.target);
                 memo.final_error = false;
                 memo.settled = None;
                 let next = mark_node_expansion_finished(&pvc, &x.target);
@@ -759,11 +875,11 @@ impl<C: RkClient> Job<'_, C> {
             }
             CsiExpandOutcome::NotSupported if !x.recovery => {
                 let report = ExpansionReport::NotSupported { target_bytes };
-                Ok(Some(terminal(memo, target_bytes, report)))
+                Ok(Some(terminal(memo, &x.target, target_bytes, report)))
             }
             CsiExpandOutcome::NotSupported if !x.write_status => {
                 // Upstream: unsupported on an already updated claim is done.
-                memo.applied_bytes = Some(target_bytes);
+                raise(&mut memo.applied, &x.target);
                 Ok(Some(ExpansionReport::NotSupported { target_bytes }))
             }
             CsiExpandOutcome::NotSupported => {
@@ -772,12 +888,12 @@ impl<C: RkClient> Job<'_, C> {
                     self.vol.csi.driver
                 );
                 let class = FinalExpandError::Other;
-                self.on_final_error(memo, pvc, x, class, message, infeasible_on_failure)
+                self.on_final_error(memo, pvc, x, class, message, prior_final_error)
                     .await
                     .map(Some)
             }
             CsiExpandOutcome::Failed { class, message } => self
-                .on_final_error(memo, pvc, x, class, message, infeasible_on_failure)
+                .on_final_error(memo, pvc, x, class, message, prior_final_error)
                 .await
                 .map(Some),
         }
@@ -785,69 +901,88 @@ impl<C: RkClient> Job<'_, C> {
 }
 
 /// Expands one CSI-bound claim volume on this node if due
-/// ([`plan_node_expansion`] against the node-local `memo`) through `expand`
+/// ([`plan_node_expansion`] against the node-local `memo`): `supported`
+/// answers whether the published driver has node `EXPAND_VOLUME` (asked
+/// once, before any `nodeExpandSecretRef` is resolved), `expand`
 /// (`(required_bytes, nodeExpandSecretRef secrets)` →
-/// [`CsiExpandOutcome`]) and reconciles `pvc/status` and `memo` (see the
-/// module docs).
+/// [`CsiExpandOutcome`]) runs `NodeExpandVolume`; then `pvc/status` and
+/// `memo` are reconciled (see the module docs).
 ///
 /// # Errors
-/// Retryable: API failures, an unresolvable `nodeExpandSecretRef`, an
-/// invalid recovery-mode `allocatedResources.storage`, a persistent `409
-/// Conflict`, retryable or (non-`FAILED_PRECONDITION`) final
-/// `NodeExpandVolume` failures, or a recovery-mode claim waiting for node
-/// expansion on a driver without `EXPAND_VOLUME`. `status.capacity` was
-/// not changed.
-pub async fn expand_claim_volume<C, F, Fut>(
+/// Retryable: API failures, a failed capability query, an unresolvable
+/// `nodeExpandSecretRef`, an invalid recovery-mode
+/// `allocatedResources.storage`, a persistent `409 Conflict`, retryable or
+/// (non-`FAILED_PRECONDITION`) final `NodeExpandVolume` failures, or a
+/// recovery-mode claim waiting for node expansion on a driver without
+/// `EXPAND_VOLUME`. `status.capacity` was not changed.
+pub async fn expand_claim_volume<C, S, SFut, F, Fut>(
     client: &C,
     ctx: &RequestContext,
     vol: &ClaimVolume,
     memo: &mut NodeExpansionMemo,
     now: SystemTime,
+    mut supported: S,
     mut expand: F,
 ) -> Result<ExpansionReport>
 where
     C: RkClient,
+    S: FnMut() -> SFut,
+    SFut: Future<Output = Result<bool>>,
     F: FnMut(i64, BTreeMap<String, String>) -> Fut,
     Fut: Future<Output = Result<CsiExpandOutcome>>,
 {
-    let job = Job {
+    let mut job = Job {
         client,
         ctx,
         vol,
         now,
+        pvc_uid: vol.csi.pvc_uid.clone(),
+        pv_uid: vol.csi.pv_uid.clone(),
     };
+    let mut can_expand = None;
     for _ in 0..MAX_ATTEMPTS {
         let (mut pvc, pv) = match job.load_bound().await? {
             Ok(bound) => bound,
             Err(why) => return Ok(ExpansionReport::Skipped(why)),
         };
-        if memo.applied_bytes.is_none() {
-            memo.applied_bytes = claim_bytes(&pvc);
+        job.pin(&pvc, &pv);
+        if memo.applied.is_none() {
+            memo.applied = storage_of(pvc.status.capacity.as_ref()).cloned();
         }
-        let x = match plan_node_expansion(&pvc, &pv, vol.read_only, memo.applied_bytes) {
+        let x = match plan_node_expansion(&pvc, &pv, vol.read_only, memo.applied.as_ref()) {
             ExpansionPlan::UpToDate => return Ok(ExpansionReport::UpToDate),
-            ExpansionPlan::Converged { target_bytes } => {
-                memo.applied_bytes = Some(target_bytes);
+            ExpansionPlan::Converged { target } => {
+                raise(&mut memo.applied, &target);
                 return Ok(ExpansionReport::UpToDate);
             }
             ExpansionPlan::Wait => return Ok(ExpansionReport::Wait),
             ExpansionPlan::Invalid(why) => return Err(err(ErrorKind::Volume, why)),
-            ExpansionPlan::ReadOnly { target_bytes } => {
+            ExpansionPlan::ReadOnly {
+                target,
+                target_bytes,
+            } => {
                 let report = ExpansionReport::ReadOnly { target_bytes };
-                return Ok(terminal(memo, target_bytes, report));
+                return Ok(terminal(memo, &target, target_bytes, report));
             }
             ExpansionPlan::Expand(x) => x,
         };
-        if memo.settled == Some(x.target_bytes) {
+        if memo.settled.as_ref() == Some(&x.target) {
             return Ok(ExpansionReport::Settled {
                 target_bytes: x.target_bytes,
             });
         }
-        // Upstream `markExpansionInfeasibleOnFailure`: the user changed the
-        // request after an earlier final failure on this node.
-        let requested = storage_of(pvc.spec.resources.requests.as_ref());
-        let infeasible_on_failure = x.recovery && memo.final_error && requested != Some(&x.target);
-        let secrets = job.expand_secrets(&pv).await?;
+        let prior_final_error = memo.final_error;
+        // Upstream `csiPlugin.NodeExpand`: capability first, so a missing
+        // `nodeExpandSecretRef` never blocks a driver that cannot expand.
+        let can = match can_expand {
+            Some(can) => can,
+            None => *can_expand.insert(supported().await?),
+        };
+        let secrets = if can {
+            job.expand_secrets(&pv).await?
+        } else {
+            BTreeMap::new()
+        };
         if x.mark_in_progress {
             match job.put_status(mark_node_expansion_in_progress(&pvc)).await {
                 Ok(p) => pvc = p,
@@ -855,9 +990,13 @@ where
                 Err(e) => return Err(e),
             }
         }
-        let outcome = expand(x.target_bytes, secrets).await?;
+        let outcome = if can {
+            expand(x.target_bytes, secrets).await?
+        } else {
+            CsiExpandOutcome::NotSupported
+        };
         let settled = job
-            .settle(memo, pvc, &x, outcome, infeasible_on_failure)
+            .settle(memo, pvc, &x, outcome, prior_final_error)
             .await?;
         if let Some(report) = settled {
             return Ok(report);
