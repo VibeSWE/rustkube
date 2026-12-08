@@ -262,7 +262,7 @@ class MiscTest(unittest.TestCase):
 
 
 class PreguardPolicyTest(unittest.TestCase):
-    """preguard.py's fdatasync trigger: strict by default, loosened only by explicit env knobs."""
+    """preguard.py: the shadow-soak slow-fdatasync rule, fail closed on bad config or any error."""
 
     @classmethod
     def setUpClass(cls):
@@ -271,37 +271,36 @@ class PreguardPolicyTest(unittest.TestCase):
         cls.pg = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.pg)
 
-    @staticmethod
-    def scan(*took: float) -> dict:
-        over = [t for t in took if t > 1.0]
-        return {"slow_fdatasync_over_limit": len(over), "slow_fdatasync_max_secs": max(took) if took else None}
+    def scan(self, *took: float, rule=None) -> dict:
+        lines = "\n".join(f'{{"level":"warn","msg":"slow fdatasync","took":"{t}s"}}' for t in took)
+        return self.pg.ss.scan_k3s_journal(lines, rule or self.pg.fdatasync_rule({}))
 
-    def test_default_is_strict(self):
-        secs, burst = self.pg.fdatasync_policy({})
-        self.assertEqual((secs, burst), (1.0, 1))
-        self.assertTrue(self.pg.fdatasync_trip(self.scan(1.01), secs, burst))
-        self.assertEqual(self.pg.fdatasync_trip(self.scan(0.9), secs, burst), "")
-        self.assertEqual(self.pg.fdatasync_trip(self.scan(), secs, burst), "")
+    def test_default_rule_is_the_shadow_soak_rule(self):
+        rule = self.pg.fdatasync_rule({})
+        self.assertEqual(rule, self.pg.ss.FDATASYNC_RULE_DEFAULTS)
+        trip = self.pg.ss.fdatasync_trip
+        self.assertIsNone(trip(self.scan()))
+        self.assertIsNone(trip(self.scan(2.1, 1.9)))                      # two > 1 s: under the burst count
+        self.assertEqual(trip(self.scan(1.1, 1.2, 1.3))["condition"], "burst")
+        self.assertIn("single", trip(self.scan(rule["max_secs"]))["condition"])  # >= max_secs trips alone
 
-    def test_loosened_policy(self):
-        env = {"RK_PREGUARD_FDATASYNC_TRIP_SECS": "3", "RK_PREGUARD_FDATASYNC_BURST": "3"}
-        secs, burst = self.pg.fdatasync_policy(env)
-        self.assertEqual(self.pg.fdatasync_trip(self.scan(2.1), secs, burst), "")
-        self.assertEqual(self.pg.fdatasync_trip(self.scan(1.5, 2.9), secs, burst), "")
-        self.assertIn("burst", self.pg.fdatasync_trip(self.scan(1.1, 1.2, 1.3), secs, burst))
-        self.assertIn("> 3s", self.pg.fdatasync_trip(self.scan(3.2), secs, burst))
+    def test_overrides_validated_and_old_knobs_refused(self):
+        rule = self.pg.fdatasync_rule({"RK_PREGUARD_FDATASYNC_MAX_SECS": "2", "RK_PREGUARD_FDATASYNC_BURST_COUNT": "1",
+                                       "RK_PREGUARD_FDATASYNC_BURST_SECS": "1"})
+        self.assertEqual(self.pg.ss.fdatasync_trip(self.scan(1.5, rule=rule))["condition"], "burst")
+        for env in ({"RK_PREGUARD_FDATASYNC_BURST_COUNT": "0"}, {"RK_PREGUARD_FDATASYNC_MAX_SECS": "x"},
+                    {"RK_PREGUARD_FDATASYNC_BURST_SECS": "9", "RK_PREGUARD_FDATASYNC_MAX_SECS": "3"},
+                    {"RK_PREGUARD_FDATASYNC_TRIP_SECS": "2.999"}, {"RK_PREGUARD_FDATASYNC_BURST": "3"}):
+            with self.assertRaises(ValueError, msg=env):
+                self.pg.fdatasync_rule(env)
 
-    def test_knobs_cannot_tighten_below_default_or_disable(self):
-        for env in ({"RK_PREGUARD_FDATASYNC_TRIP_SECS": "0.5"}, {"RK_PREGUARD_FDATASYNC_BURST": "0"}):
-            with self.assertRaises(ValueError):
-                self.pg.fdatasync_policy(env)
-
-    def test_bad_config_fails_closed(self):
-        env = dict(os.environ, RK_PREGUARD_FDATASYNC_BURST="0")
-        r = subprocess.run([sys.executable, "-I", str(HERE / "preguard.py"), "check", "{}"],
-                           env=env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.returncode, 20, r.stdout + r.stderr)
-        self.assertTrue(r.stdout.startswith("TRIP bad preguard config"), r.stdout)
+    def test_bad_config_and_errors_fail_closed(self):
+        for extra, base in (({"RK_PREGUARD_FDATASYNC_BURST_COUNT": "0"}, "{}"),
+                            ({}, "not json")):  # a crashing check is a tripped check
+            r = subprocess.run([sys.executable, "-I", str(HERE / "preguard.py"), "check", base],
+                               env=dict(os.environ, **extra), capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 20, r.stdout + r.stderr)
+            self.assertTrue(r.stdout.startswith("TRIP"), r.stdout)
 
     def test_fdatasync_filter_logs_only_over_limit(self):
         import io
@@ -317,6 +316,75 @@ class PreguardPolicyTest(unittest.TestCase):
             "2026-12-07T21:49:49-06:00 slow fdatasync 2.135s",
             "2026-12-07T21:49:52-06:00 slow fdatasync 62.000s",
         ])
+
+class TwoNodeFailClosedTest(unittest.TestCase):
+    """nightly-2n.sh host safety: refuses unguarded/uncapped runs on a host with the guarded unit, and
+    never tears down (or does anything) on the nodes once the host guard has tripped. Host tools are stubs."""
+
+    def setUp(self):
+        import shutil
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = pathlib.Path(self.tmp.name)
+        tools = self.d / "tools"
+        shutil.copytree(HERE, tools / "nightly-conformance", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(REPO / "tools" / "shadow-soak", tools / "shadow-soak", ignore=shutil.ignore_patterns("__pycache__"))
+        h = tools / "two-node-cluster"; h.mkdir()
+        self.log = self.d / "calls.log"
+        stubs = {
+            h / "run.sh": f'echo "run.sh $*" >> {self.log}\nexit 0\n',
+            self.d / "home/.local/bin/systemctl": 'case "$1" in cat) exit 0;; show) echo 2;; is-active) echo active;; esac\nexit 0\n',
+            self.d / "home/.local/bin/journalctl": f'case " $* " in *" -f "*) exit 0;; esac\ncat {self.d}/journal 2>/dev/null\nexit 0\n',
+            self.d / "home/.local/bin/ssh": f'echo "ssh $*" >> {self.log}\nexit 0\n',
+        }
+        for path, body in stubs.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/bash\n" + body)
+            path.chmod(0o755)
+        self.script = tools / "nightly-conformance" / "nightly-2n.sh"
+        self.env = {"HOME": str(self.d / "home"), "RK_REPO": str(REPO), "RK_NIGHTLY_HOME": str(self.d / "nh"),
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run2n(self, *args, extra_env=None):
+        env = {**self.env, **(extra_env or {})}
+        return subprocess.run(["bash", str(self.script), "--server-node", "venue-a", "--agent-node", "venue-b", *args],
+                              env=env, capture_output=True, text=True, timeout=120)
+
+    def calls(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_refuses_uncapped_or_unguarded_when_host_runs_the_unit(self):
+        r = self.run2n("--bin-dir", str(self.d))
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("--cap-cmd", r.stdout)
+        r = self.run2n("--bin-dir", str(self.d), "--cap-cmd", "true", extra_env={"RK_NIGHTLY_GUARD": "0"})
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("RK_NIGHTLY_GUARD=0 is not allowed", r.stdout)
+        self.assertEqual(self.run2n("--cleanup-run", "BAD").returncode, 2)
+        self.assertEqual(self.run2n("--bin-dir", str(self.d), "--uncap-cmd", "true").returncode, 2)
+        self.assertFalse((self.d / "nh").exists())  # refused before any state is written
+        self.assertEqual(self.calls(), [])
+
+    def test_cleanup_runs_capped_and_under_the_guard(self):
+        r = self.run2n("--cleanup-run", "abcd1234", "--cap-cmd", f"echo cap >> {self.log}",
+                       "--uncap-cmd", f"echo uncap >> {self.log}")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.calls(), ["cap", "run.sh teardown --server-host venue-a --agent-host venue-b --run-id abcd1234", "uncap"])
+        self.assertIn("DONE cleanup of abcd1234 status=complete teardown_rc=0", r.stdout)
+
+    def test_no_teardown_after_a_guard_trip(self):
+        (self.d / "journal").write_text(
+            '{"level":"warn","msg":"slow fdatasync","took":"5.1s","expected-duration":"1s"}\n')
+        r = self.run2n("--cleanup-run", "abcd1234", "--cap-cmd", f"sleep 3; echo cap >> {self.log}",
+                       "--uncap-cmd", f"echo uncap >> {self.log}")
+        self.assertEqual(r.returncode, 20, r.stdout)
+        self.assertNotIn("teardown", "\n".join(self.calls()))  # fail closed: no teardown I/O after a trip
+        self.assertIn("uncap", self.calls())
+        out = next((self.d / "nh" / "nightly").glob("*-2n*"))
+        self.assertEqual((out / "PENDING_CLEANUP").read_text().strip(), "abcd1234")
+        self.assertIn("STILL PENDING", r.stdout)
 
 
 if __name__ == "__main__":
