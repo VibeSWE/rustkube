@@ -284,6 +284,19 @@ impl Tree {
                     for ch in c {
                         assert!(ch.count > 0, "no empty children");
                         assert_eq!(ch.min, ch.node.min_key(), "min key cached");
+                        // ... and shares the live first entry's key buffer (never
+                        // retains a replaced or removed entry's key).
+                        let mut first = &*ch.node;
+                        let first_key = loop {
+                            match first {
+                                Node::Leaf(v) => break v.first().map(|e| e.key.as_ptr()),
+                                Node::Internal(cc) => match cc.first() {
+                                    Some(f) => first = &f.node,
+                                    None => break None,
+                                },
+                            }
+                        };
+                        assert_eq!(first_key, Some(ch.min.as_ptr()), "min shares key buffer");
                         if let Some(l) = &last {
                             assert!(ch.min > *l, "children ordered");
                         }
@@ -333,11 +346,19 @@ fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, O
             let Some(child) = c.get_mut(i) else {
                 return (None, None);
             };
+            // The subtree's first entry (whose key `child.min` shares) changes only
+            // when `entry` sorts at or before it: an insert in front (possible only
+            // under the first child) or a replacement of that entry, which also
+            // re-points `min` at the live key buffer. Any other write, including
+            // a split (the left half keeps its first entry), leaves `min` as is.
+            let refresh_min = entry.key.as_ref() <= child.min.as_ref();
             let (replaced, split) = upsert(&mut child.node, entry);
             if replaced.is_none() {
                 child.count += 1;
             }
-            child.min = child.node.min_key();
+            if refresh_min {
+                child.min = child.node.min_key();
+            }
             if let Some(right) = split {
                 child.count -= right.count;
                 c.insert(i + 1, right);
@@ -634,6 +655,60 @@ mod tests {
             n <= UPSERT_MIN_KEY_CLONES_BUDGET,
             "UPSERT_MIN_KEY_CLONES measured {n}"
         );
+    }
+
+    /// Skipping the per-level min refresh keeps every cached child min equal to
+    /// (and sharing the key buffer of) its subtree's live first entry: descending
+    /// inserts in front of every subtree, replacements of first entries, removals
+    /// and splits, checked against the full structural walk every few steps.
+    #[test]
+    fn upsert_keeps_child_min_keys_exact_under_front_inserts_and_replacements() {
+        let mut s = 11u64;
+        let mut t = Tree::default();
+        let mut model: BTreeMap<String, u64> = BTreeMap::new();
+        for step in 0..6000u64 {
+            // Phase 1 inserts strictly descending keys (always a new minimum);
+            // later phases mix replacements, front inserts and removals.
+            let k = if step < 1500 {
+                format!("/k/{:05}", 20_000 - step)
+            } else {
+                format!("/k/{:05}", mix(&mut s) % 22_000)
+            };
+            let first = model.keys().next().cloned();
+            match mix(&mut s) % 4 {
+                0 if step >= 1500 => {
+                    assert_eq!(
+                        t.remove(k.as_bytes()).map(|e| e.mod_rev.0),
+                        model.remove(&k)
+                    );
+                }
+                1 if step >= 1500 => {
+                    // Replace the current first entry.
+                    if let Some(f) = first {
+                        assert_eq!(
+                            t.upsert(e(&f, step)).map(|e| e.mod_rev.0),
+                            model.insert(f, step)
+                        );
+                    }
+                }
+                _ => {
+                    assert_eq!(
+                        t.upsert(e(&k, step)).map(|e| e.mod_rev.0),
+                        model.insert(k, step)
+                    );
+                }
+            }
+            if step % 97 == 0 {
+                t.check();
+            }
+        }
+        t.check();
+        let got: Vec<(String, u64)> = t
+            .range_from(Bound::Unbounded)
+            .map(|e| (String::from_utf8(e.key.to_vec()).unwrap(), e.mod_rev.0))
+            .collect();
+        let want: Vec<(String, u64)> = model.into_iter().collect();
+        assert_eq!(got, want);
     }
 
     #[test]
