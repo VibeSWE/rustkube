@@ -18,6 +18,7 @@ Files in this directory
   node-reset.sh        stops the server/runtime and wipes all state between slices (root)
   run-one.sh           one slice: reset, node-up (3 tries), run-slice.sh, save pod logs, reset
   run-slice.sh         ginkgo + e2e.test on one slice (--procs=3, 72m suite timeout, 78m hard kill)
+  prepull.py           opt-in (RK_PREPULL=1) e2e image pre-pull before a slice; usable by any harness
   slices/sNN.ids       the 16 slices (~29 spec names each); slices/sNN.regex is the ginkgo focus
   multinode.txt        the 2 multi-node specs, exempt until a multi-node venue exists
   vacuous.txt          passes that must not count (empty)
@@ -50,6 +51,13 @@ Configuration (all via environment; nothing host-specific is hard-coded)
                            build budget gate and warm snapshots (see gboat-build.sh --help).
   RK_NODE_IFACE RK_POD_CIDR RK_POD_SUBNET RK_POD_GATEWAY RK_RESOLV_CONF PROCS
                            forwarded to the venue's start-rk.sh / run-slice.sh when set.
+  RK_PREPULL=1             after each node-up, prepull.py pulls every image `e2e.test --list-images`
+                           names (minus the deliberately unpullable ones) through the cluster's own
+                           kubelet, in a private namespace it deletes before ginkgo starts. Cold
+                           pulls then stay out of spec times (they cause most run-to-run variance);
+                           the slice's wall time still includes them. Failed pulls are reported in
+                           out/<slice>.prepull.json and never fatal; an undeletable pre-pull
+                           namespace gives the slice up. Recorded as PREPULL in META. Default 0.
 
 What it does
 ------------

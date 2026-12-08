@@ -147,6 +147,162 @@ class ShellEntryPointsTest(unittest.TestCase):
         self.assertIn(b"RK_NIGHTLY_GUARD_UNIT", r.stdout)
 
 
+def _load_prepull():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("rk_nightly_prepull", HERE / "prepull.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class FakeCluster:
+    """kubectl stand-in: every pod becomes `outcome[image]` after `delay` polls."""
+
+    def __init__(self, outcomes: dict[str, str], delay: int = 1, ns_exists: bool = False, delete_ok: bool = True):
+        self.outcomes, self.delay, self.delete_ok = outcomes, delay, delete_ok
+        self.ns = ns_exists
+        self.pods: dict[str, list] = {}  # name -> [image, polls seen]
+        self.max_active = 0
+        self.deleted = False
+
+    def __call__(self, *args: str, stdin: str | None = None, timeout: float = 60) -> subprocess.CompletedProcess:
+        ok = subprocess.CompletedProcess(args, 0, "", "")
+        bad = subprocess.CompletedProcess(args, 1, "", "NotFound")
+        if args[:2] == ("get", "namespace"):
+            return ok if self.ns else bad
+        if args[:2] == ("get", "serviceaccount"):
+            return ok
+        if args[:2] == ("apply", "-f"):
+            doc = json.loads(stdin)
+            if doc["kind"] == "Namespace":
+                self.ns = True
+            else:
+                self.pods[doc["metadata"]["name"]] = [doc["spec"]["containers"][0]["image"], 0]
+                live = sum(1 for img, _ in self.pods.values() if self.outcomes.get(img) != "gone")
+                self.max_active = max(self.max_active, live)
+            return ok
+        if args[:2] == ("get", "pods"):
+            items = []
+            for name, st in self.pods.items():
+                st[1] += 1
+                out = self.outcomes[st[0]]
+                if st[1] <= self.delay or out == "hang":
+                    cs = [{"state": {"waiting": {"reason": "ContainerCreating"}}}]
+                elif out == "pulled":
+                    cs = [{"state": {"running": {}}}]
+                elif out == "crash":
+                    cs = [{"state": {"waiting": {"reason": "CrashLoopBackOff"}}}]
+                else:
+                    cs = [{"state": {"waiting": {"reason": out}}}]
+                items.append({"metadata": {"name": name}, "status": {"containerStatuses": cs}})
+                if out in ("pulled", "crash") and st[1] > self.delay:
+                    self.outcomes[st[0]] = "gone"  # finished pods no longer count as in flight
+            return subprocess.CompletedProcess(args, 0, json.dumps({"items": items}), "")
+        if args[:2] == ("delete", "namespace"):
+            self.deleted = True
+            if self.delete_ok:
+                self.ns = False
+                return ok
+            return bad
+        raise AssertionError(f"unexpected kubectl {args}")
+
+
+class PrepullTest(unittest.TestCase):
+    pp = _load_prepull()
+
+    def run_prepull(self, k: FakeCluster, images: list[str], timeout: float = 100, parallel: int = 2) -> dict:
+        now = [0.0]
+        return self.pp.prepull(k, "rk-prepull", images, timeout, parallel,
+                               clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+
+    def test_parse_image_list_drops_noise_unpullable_and_duplicates(self) -> None:
+        text = "\n".join([
+            "I1208 13:31:42.000 some log line",
+            "registry.k8s.io/e2e-test-images/agnhost:2.56",
+            "invalid.registry.k8s.io/invalid/alpine:3.1",
+            "gcr.io/authenticated-image-pulling/alpine:3.7",
+            "registry.k8s.io/etcd:3.6.4-0",
+            "registry.k8s.io/e2e-test-images/agnhost:2.56",
+            "registry.k8s.io/pause@sha256:" + "a" * 64,
+            "",
+        ])
+        self.assertEqual(self.pp.parse_image_list(text), [
+            "registry.k8s.io/e2e-test-images/agnhost:2.56",
+            "registry.k8s.io/etcd:3.6.4-0",
+            "registry.k8s.io/pause@sha256:" + "a" * 64,
+        ])
+
+    def test_classify(self) -> None:
+        def pod(state):
+            return {"status": {"containerStatuses": [{"state": state}]}}
+        c = self.pp.classify
+        self.assertEqual(c({}), "pending")
+        self.assertEqual(c(pod({"waiting": {"reason": "ContainerCreating"}})), "pending")
+        self.assertEqual(c(pod({"waiting": {"reason": "ErrImagePull"}})), "pending")  # retried by the kubelet
+        self.assertEqual(c(pod({"waiting": {"reason": "ImagePullBackOff"}})), "failed:ImagePullBackOff")
+        self.assertEqual(c(pod({"waiting": {"reason": "RunContainerError"}})), "pulled")
+        self.assertEqual(c(pod({"running": {}})), "pulled")
+        self.assertEqual(c(pod({"terminated": {"exitCode": 2}})), "pulled")
+
+    def test_pod_manifest_reuses_pulled_images(self) -> None:
+        m = self.pp.pod_manifest("rk-prepull", 7, "registry.k8s.io/etcd:3.6.4-0")
+        self.assertEqual(m["metadata"]["name"], "prepull-007")
+        self.assertEqual(m["spec"]["containers"][0]["imagePullPolicy"], "IfNotPresent")
+        self.assertEqual(m["spec"]["restartPolicy"], "Never")
+        self.assertFalse(m["spec"]["automountServiceAccountToken"])
+
+    def test_pulls_with_bounded_parallelism_reports_failures_and_cleans_up(self) -> None:
+        k = FakeCluster({"a/x:1": "pulled", "a/y:1": "crash", "a/z:1": "ImagePullBackOff", "a/w:1": "pulled", "a/v:1": "pulled"})
+        r = self.run_prepull(k, ["a/x:1", "a/y:1", "a/z:1", "a/w:1", "a/v:1"], parallel=2)
+        self.assertEqual(r["exit"], 0, r)
+        self.assertEqual(sorted(r["pulled"]), ["a/v:1", "a/w:1", "a/x:1", "a/y:1"])
+        self.assertEqual(r["failed"], {"a/z:1": "ImagePullBackOff"})
+        self.assertEqual(r["timed_out"], [])
+        self.assertLessEqual(k.max_active, 2)
+        self.assertTrue(k.deleted and r["namespace_deleted"])
+
+    def test_timeout_reports_unfinished_images_and_still_deletes(self) -> None:
+        k = FakeCluster({"a/x:1": "pulled", "a/h:1": "hang", "a/q:1": "pulled"})
+        r = self.run_prepull(k, ["a/h:1", "a/x:1", "a/q:1"], timeout=10, parallel=1)
+        self.assertEqual(r["exit"], 0)
+        self.assertEqual(r["timed_out"], ["a/h:1", "a/x:1", "a/q:1"])
+        self.assertTrue(r["namespace_deleted"])
+
+    def test_refuses_existing_namespace_without_touching_it(self) -> None:
+        k = FakeCluster({}, ns_exists=True)
+        r = self.run_prepull(k, ["a/x:1"])
+        self.assertEqual(r["exit"], 4)
+        self.assertFalse(k.deleted)
+
+    def test_undeletable_namespace_is_exit_5(self) -> None:
+        k = FakeCluster({"a/x:1": "pulled"}, delete_ok=False)
+        r = self.run_prepull(k, ["a/x:1"])
+        self.assertEqual(r["exit"], 5)
+        self.assertFalse(r["namespace_deleted"])
+
+    def test_main_usage_and_list_images_errors(self) -> None:
+        self.assertEqual(self.pp.main([]), 2)
+        base = ["--e2e", "/nonexistent/e2e.test", "--kubectl", "kubectl", "--kubeconfig", "kc"]
+        self.assertEqual(self.pp.main([*base, "--parallel", "0"]), 2)
+        self.assertEqual(self.pp.main([*base, "--namespace", "Bad_NS"]), 2)
+        self.assertEqual(self.pp.main(base), 3)
+        with tempfile.TemporaryDirectory() as d:
+            fake = pathlib.Path(d) / "e2e.test"
+            fake.write_text("#!/bin/sh\necho 'just a log line'\n")
+            fake.chmod(0o755)
+            self.assertEqual(self.pp.main(["--e2e", str(fake), "--kubectl", "kubectl", "--kubeconfig", "kc"]), 3)
+
+    def test_wired_opt_in_into_the_slice_runner(self) -> None:
+        one = (HERE / "run-one.sh").read_text()
+        self.assertIn('if [ "${RK_PREPULL:-0}" = 1 ]; then', one)
+        self.assertIn("GIVEUP prepull-cleanup", one)
+        self.assertLess(one.index("GIVEUP node-up"), one.index('python3 "$C/prepull.py"'))
+        self.assertLess(one.index('python3 "$C/prepull.py"'), one.index('run-slice.sh" "$SL"'))
+        nightly = (HERE / "nightly.sh").read_text()
+        self.assertIn("prepull.py,coredns.json", nightly)
+        self.assertIn("PROCS RK_PREPULL; do", nightly)
+
+
 class GatesTest(unittest.TestCase):
     def _gates(self, lines: list[str]) -> str:
         with tempfile.TemporaryDirectory() as d:
