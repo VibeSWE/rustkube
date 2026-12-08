@@ -8,6 +8,7 @@ The privacy scan of this directory lives in tools/nightly-conformance/test_unit.
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -131,6 +132,56 @@ class ColabJobTest(unittest.TestCase):
                     self.assertIn("if '' else []", r.stdout)
         finally:
             os.unlink(wf.name)
+
+    def test_release_bin_args(self) -> None:
+        for args in (["HEAD", "release-bin"], ["HEAD", "release-bin", "pkg"], ["HEAD", "release-bin", "a", "b", "c"]):
+            r = run(args, self.env)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn(b"release-bin needs <package> <bin>", r.stderr)
+
+    def _repo(self, cargo_toml: str = "") -> str:
+        repo = os.path.join(self.home, "repo")
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        if cargo_toml:
+            pathlib.Path(repo, "Cargo.toml").write_text(cargo_toml)
+            subprocess.run(["git", "-C", repo, "add", "Cargo.toml"], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=test" + "@" + "example.invalid",
+                        "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        return repo
+
+    def _env_with_repo(self, repo: str) -> dict[str, str]:
+        return {**self.env, "PATH": f"{self._fake_colab()}:/usr/bin:/bin", "RK_REPO_DIR": repo,
+                "RK_COLAB_NO_GUARD": "1", "RK_COLAB_REPO_URL": "https://example.invalid/rustkube"}
+
+    def test_profile_validation(self) -> None:
+        env = self._env_with_repo(self._repo("[workspace]\n\n[profile.gate]\ninherits = \"release\"\n"))
+        r = run(["HEAD", "release-server"], {**env, "RK_COLAB_PROFILE": "dev"})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"RK_COLAB_PROFILE must be", r.stderr)
+        r = run(["HEAD", "crate-test", "rk-wal"], {**env, "RK_COLAB_PROFILE": "gate"})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"applies only to release-server/release-bin", r.stderr)
+        r = run(["HEAD", "release-bin", "pkg", "bin"], {**env, "RK_COLAB_PROFILE": "nope"})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"is not defined in Cargo.toml", r.stderr)
+
+    def test_result_cache_hit(self) -> None:
+        repo = self._repo()
+        env = self._env_with_repo(repo)
+        head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        old = pathlib.Path(env["RK_COLAB_CACHE"], "rkc-20000101-000000-x-aaaaaa")
+        old.mkdir(parents=True)
+        (old / "result.json").write_text(json.dumps({
+            "commit": head, "mode": "crate-test", "args": ["rk-wal"], "status": "passed", "out_dir": str(old)}))
+        r = run(["HEAD", "crate-test", "rk-wal"], env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout.splitlines()[-1])["cached_from"], str(old))
+
+    def test_cache_lookup_python_compiles(self) -> None:
+        m = re.search(r"<<'PY2'\n(.*?)\nPY2\n", SCRIPT.read_text(), re.S)
+        self.assertIsNotNone(m)
+        compile(m.group(1) + "\n", "result-cache", "exec")
 
     def test_no_hardcoded_peers_or_repo(self) -> None:
         src = SCRIPT.read_text()

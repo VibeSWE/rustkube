@@ -20,13 +20,34 @@ Install
 Use
 ---
   rk-colab-job <commit> release-server
+  rk-colab-job <commit> release-bin <package> <bin>
   rk-colab-job <commit> crate-test <crate> [<crate>...]
   rk-colab-job <commit> verify-crate <crate> [...] [--msrv]
   rk-colab-job <commit> ci-tier1
   rk-colab-job <commit> workspace-test
   RK_COLAB_LANE=soak|cutover|other rk-colab-job ...   priority lane in the host queue (default other)
+  RK_COLAB_PROFILE=<name> rk-colab-job ... release-*  build with --profile <name> (must exist in Cargo.toml)
+  RK_COLAB_COLD=1 rk-colab-job ...                     clean build: fresh clone + empty target/
+  RK_COLAB_NO_CACHE=1 rk-colab-job ...                 re-run even if an identical job finished recently
 
 Results go to ${RK_COLAB_CACHE:-~/.cache/rk-colab}/<job-id>/. The last stdout line is a JSON summary.
+
+Slots, warm runtimes and the result cache
+-----------------------------------------
+- RK_COLAB_SLOTS (default 2) runtimes run at once per host. Slot 1 shares the lock file of the
+  older single-slot wrapper, so mixed versions never overbook it. While a single-slot wrapper is
+  still running, newer ones use one slot and keep nothing warm, because the old one waits for an
+  account with zero sessions.
+- Each slot keeps its runtime ("rkw-<host>-<slot>-<created>") after a job that ran to completion,
+  with a persistent clone and target/ under /content/rkwarm, so the next build is incremental.
+  It is released on any infra error or signal, by the runtime watchdog after
+  RK_COLAB_WARM_IDLE_SECS (default 1800) without a client, and replaced after
+  RK_COLAB_WARM_MAX_AGE (default 43200). Use RK_COLAB_COLD=1 for builds that must be clean.
+- An identical job (commit, mode, args, cold, profile) that passed or failed within
+  RK_COLAB_CACHE_SECS (default 21600) returns its earlier result.json with "cached_from".
+- A follow-up job can keep its predecessor's place in the lane with RK_COLAB_TICKET_TS=<epoch>.
+- Upgrading the script while jobs are queued: install with `mv --exchange` and keep the old file
+  under another name until its wrappers exit, so they keep a live path.
 
 Scope
 -----

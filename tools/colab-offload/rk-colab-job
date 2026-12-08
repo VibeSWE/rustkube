@@ -3,6 +3,7 @@
 #
 # Usage:
 #   rk-colab-job <commit> release-server
+#   rk-colab-job <commit> release-bin <package> <bin>                   (bin/<bin>, cargo --release)
 #   rk-colab-job <commit> workspace-test
 #   rk-colab-job <commit> crate-test <crate> [<crate>...]
 #   rk-colab-job <commit> verify-crate <crate> [<crate>...] [--msrv]   (runs scripts/verify-crate.sh)
@@ -49,6 +50,25 @@
 #   RK_COLAB_NO_REAP=1    don't reap orphans while queueing
 #   RK_COLAB_LANE         soak|cutover|other (default other): priority lane for the host queue;
 #                         soak = shadow-soak blockers, cutover = cutover blockers
+#   RK_COLAB_PROFILE      cargo profile for release-server/release-bin (default release); any
+#                         other name builds with --profile <name> from target/<name>/ and must
+#                         be defined in the commit's root Cargo.toml (e.g. gate)
+#   RK_COLAB_SLOTS        concurrent Colab runtimes this host may use (default 2; slot 1 shares
+#                         the single-slot host lock, so older single-slot wrappers exclude slot 1)
+#   RK_COLAB_COLD=1       clean build: fresh clone + empty target/ on the slot runtime (the warm
+#                         cache is left untouched); use for audits / suspected cache problems
+#   RK_COLAB_WARM_IDLE_SECS  an idle warm runtime self-releases after this long (default 1800)
+#   RK_COLAB_WARM_MAX_AGE    a warm runtime older than this is replaced before a job (default 43200)
+#   RK_COLAB_NO_CACHE=1   always run; by default an identical (commit, mode, args, cold) job that
+#                         passed or failed in the last RK_COLAB_CACHE_SECS (default 21600)
+#                         returns its result.json with "cached_from" instead of re-running
+#   RK_COLAB_TICKET_TS    epoch to queue with (a chained follow-up job keeps its first job's
+#                         place in the lane); clamped to at most 2*QUEUE_SECS in the past
+#
+# Warm runtimes: each slot keeps one runtime, rkw-<host2>-<slot>-<created>, with a
+# persistent clone and target/ at /content/rkwarm, so builds are incremental. It is kept after a
+# job that ran to completion (passed/failed/timeout) and released on any infra error or signal.
+# The runtime watchdog releases it after RK_COLAB_WARM_IDLE_SECS without a client heartbeat.
 #
 # Orphans: a wrapper killed with SIGKILL cannot run its `colab stop` trap. Three layers
 # keep its runtime from leaking:
@@ -85,6 +105,13 @@ RUNTIME_ADDR=${RK_COLAB_RUNTIME_ADDR:-}
 MAX_SECS=${RK_COLAB_MAX_SECS:-10800}
 QUEUE_SECS=${RK_COLAB_QUEUE_SECS:-3600}
 WD_SECS=${RK_COLAB_WATCHDOG_SECS:-900}
+SLOTS=${RK_COLAB_SLOTS:-2}
+COLD=${RK_COLAB_COLD:-0}
+WARM_IDLE=${RK_COLAB_WARM_IDLE_SECS:-1800}
+WARM_MAX_AGE=${RK_COLAB_WARM_MAX_AGE:-43200}
+CACHE_SECS=${RK_COLAB_CACHE_SECS:-21600}
+PROFILE=${RK_COLAB_PROFILE:-release}
+HTAG=$(hostname -s); HTAG=${HTAG: -2}
 REAP_SLACK=${RK_COLAB_REAP_SLACK:-1800}
 PEERS=${RK_COLAB_PEERS:-}
 CACHE=${RK_COLAB_CACHE:-"$HOME/.cache/rk-colab"}
@@ -100,7 +127,7 @@ die() { echo "[$PROG] ERROR: $*" >&2; exit "${2:-2}"; }
 log() { echo "[$PROG] $(date +%H:%M:%S) $*" >&2; }
 loud() { log "$*"; echo "$(date '+%F %T') $HOST pid=$$ $*" >> "$REAP_LOG"; }
 
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 full_help() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 
 # ---------- process / colab helpers (shared by all modes) ----------
@@ -136,6 +163,26 @@ lease_for_sid() { grep -lx "sid=$1" "$CACHE"/rkc-*/lease 2>/dev/null | head -1; 
 name_epoch() { # rkc-YYYYMMDD-HHMMSS-... -> epoch (host-local time, all hosts share a TZ)
   [[ "$1" =~ ^rkc-([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})- ]] || return 1
   date -d "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]}" +%s 2>/dev/null
+}
+warm_epoch() { # rkw-<host2>-<slot>-YYYYMMDD-HHMMSS -> epoch
+  [[ "$1" =~ ^rkw-[A-Za-z0-9]{2}-[0-9]+-([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})$ ]] || return 1
+  date -d "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]}" +%s 2>/dev/null
+}
+WDIR="$CACHE/.warm"
+slot_lockfile() { if [ "$1" = 1 ]; then echo "$CACHE/.lock"; else echo "$CACHE/.lock.slot$1"; fi; }
+# Wrappers started before the slot/warm version are still running the replaced script file
+# (bash keeps it open as fd 255). They wait for ZERO account sessions, so while any is alive
+# this version uses one slot and never keeps a runtime warm.
+# Detected by content (fd 255 stays readable after the file is replaced): any wrapper whose
+# script has no slot support. Install new versions with `mv --exchange` so older slot-aware
+# wrappers keep a live path (their own detector treats "(deleted)" as legacy).
+legacy_wrappers() {
+  local p n=0
+  for p in $(pgrep -f 'rk-colab-job[^ ]* [0-9a-f]' 2>/dev/null); do
+    [ -r "/proc/$p/fd/255" ] || continue
+    grep -q 'slot_lockfile' "/proc/$p/fd/255" 2>/dev/null || n=$((n + 1))
+  done
+  echo $n
 }
 
 # --lease-status: one line per rkc-* session this host's colab-cli knows by name:
@@ -191,6 +238,17 @@ reap_orphans() {
       if [ -n "$lease" ]; then
         state=$(lease_state "$lease"); created=$(lease_get "$lease" created); max=$(lease_get "$lease" max_secs)
       fi
+    fi
+    if [[ "$name" =~ ^rkw- ]]; then
+      # Warm slot runtime: idle ones self-release (runtime watchdog). Backstop: one older than
+      # WARM_MAX_AGE + MAX_SECS + REAP_SLACK with no live job lease is stuck; stop it.
+      created=$(warm_epoch "$name") || continue
+      age=$((now - created)); limit=$((WARM_MAX_AGE + MAX_SECS + REAP_SLACK))
+      [ "$state" = alive ] && continue
+      [ $age -gt $limit ] || { [ "$dry" = 1 ] && echo "keep  $name $ep: warm runtime, age ${age}s <= ${limit}s"; continue; }
+      if [ "$dry" = 1 ]; then echo "REAP  $name $ep: warm runtime age ${age}s > ${limit}s, no live job"; continue; fi
+      if stop_session "$ep"; then loud "REAPER: released stale warm runtime $name ($ep)"; reaped=$((reaped + 1)); fi
+      continue
     fi
     if ! [[ "$name" =~ ^rkc-[0-9]{8}-[0-9]{6}- ]]; then
       [ "$dry" = 1 ] && echo "keep  $name $ep: not an rk-colab-job session"
@@ -328,6 +386,7 @@ COMMIT_ARG=$1; MODE=$2; shift 2
 EXTRA=("$@")
 case "$MODE" in
   release-server|workspace-test|ci-tier1) [ ${#EXTRA[@]} -eq 0 ] || die "$MODE takes no extra args" ;;
+  release-bin) [ ${#EXTRA[@]} -eq 2 ] || die "release-bin needs <package> <bin>" ;;
   crate-test|verify-crate) [ ${#EXTRA[@]} -ge 1 ] || die "$MODE needs at least one crate" ;;
   -h|--help) usage ;;
   *) die "unknown mode '$MODE'" ;;
@@ -337,6 +396,12 @@ for a in "${EXTRA[@]}"; do
 done
 [ -n "$COLAB" ] || die "colab CLI not found (uv tool install google-colab-cli)" 3
 [[ "$WD_SECS" =~ ^[0-9]+$ ]] && [ "$WD_SECS" -ge 120 ] || die "RK_COLAB_WATCHDOG_SECS must be an integer >= 120"
+[[ "$SLOTS" =~ ^[1-9]$ ]] || die "RK_COLAB_SLOTS must be 1-9"
+[[ "$WARM_IDLE" =~ ^[0-9]+$ ]] && [ "$WARM_IDLE" -ge 300 ] || die "RK_COLAB_WARM_IDLE_SECS must be an integer >= 300"
+# A slot runtime may be kept warm, so its watchdog doubles as the idle timeout.
+[ "$WD_SECS" -lt "$WARM_IDLE" ] && WD_SECS=$WARM_IDLE
+[[ "$COLD" =~ ^[01]$ ]] || die "RK_COLAB_COLD must be 0 or 1"
+RKJOB_WARM=1; [ "$COLD" = 1 ] && RKJOB_WARM=0
 
 # ---------- resolve commit + decide public clone vs bundle ----------
 if [ -n "${RK_REPO_DIR:-}" ]; then REPO_DIR=$RK_REPO_DIR
@@ -357,6 +422,46 @@ if [ -z "$REPO_URL" ] && [ -n "$REPO_DIR" ]; then
 fi
 [[ "$REPO_URL" =~ ^https://[A-Za-z0-9._/~-]+$ ]] \
   || die "no public https clone URL: set RK_COLAB_REPO_URL (got '${REPO_URL}')"
+
+# ---------- cargo profile (release modes only) ----------
+[[ "$PROFILE" =~ ^[a-z][a-z0-9_-]*$ ]] && ! [[ "$PROFILE" =~ ^(dev|test|bench|debug)$ ]] || die "RK_COLAB_PROFILE must be release or a custom release-like profile name (got '$PROFILE')"
+if [ "$PROFILE" != release ]; then
+  [[ "$MODE" == release-* ]] || die "RK_COLAB_PROFILE=$PROFILE applies only to release-server/release-bin"
+  if [ -n "$REPO_DIR" ]; then
+    git -C "$REPO_DIR" show "$COMMIT:Cargo.toml" 2>/dev/null | grep -q "^\[profile\.$PROFILE\]" \
+      || die "profile '$PROFILE' is not defined in Cargo.toml at $SHORT"
+  fi
+fi
+
+# ---------- result cache: identical job that already ran to completion ----------
+if [ "${RK_COLAB_NO_CACHE:-0}" != 1 ]; then
+  hit=$(python3 - "$CACHE" "$COMMIT" "$MODE" "$COLD" "$CACHE_SECS" "$PROFILE" "${EXTRA[@]}" <<'PY2'
+import glob, json, os, sys, time
+cache, commit, mode, cold, secs, profile = sys.argv[1:7]; args = sys.argv[7:]
+best = None
+for p in glob.glob(os.path.join(cache, 'rkc-*', 'result.json')):
+    try:
+        m = os.path.getmtime(p)
+        if time.time() - m > int(secs): continue
+        d = json.load(open(p))
+    except Exception:
+        continue
+    if d.get('cached_from') or d.get('commit') != commit or d.get('mode') != mode or d.get('args', []) != args: continue
+    if d.get('status') not in ('passed', 'failed'): continue
+    if d.get('profile', 'release') != profile: continue
+    if cold == '1' and int(d.get('cold', 1)) != 1: continue  # results from before warm runtimes were cold builds
+    if best is None or m > best[0]: best = (m, d)
+if best:
+    d = best[1]; d['cached_from'] = d.get('out_dir'); print(json.dumps(d))
+PY2
+)
+  if [ -n "$hit" ]; then
+    from=$(printf '%s' "$hit" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["cached_from"], d["status"])')
+    log "identical job already ran: returning cached result ($from); RK_COLAB_NO_CACHE=1 forces a re-run"
+    printf '%s\n' "$hit"
+    case "$from" in *" passed") exit 0 ;; *) exit 1 ;; esac
+  fi
+fi
 
 JOB_ID="rkc-$(date +%Y%m%d-%H%M%S)-${SHORT:0:8}-$(head -c3 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 OUT="$CACHE/$JOB_ID"
@@ -427,13 +532,16 @@ if os.path.exists(jp):
     import xml.etree.ElementTree as ET
     r = ET.parse(jp).getroot()
     d["junit"] = {k: int(r.get(k, 0)) for k in ("tests", "failures", "errors", "skipped") if r.get(k) is not None}
-b = os.path.join(out, "bin", "rustkube-server-single")
-if os.path.exists(b):
+bd = os.path.join(out, "bin"); bins = sorted(os.listdir(bd)) if os.path.isdir(bd) else []
+b = os.path.join(bd, bins[0]) if bins else ""
+if b and os.path.isfile(b):
     import hashlib
-    d["binary"] = {"size": os.path.getsize(b), "sha256": hashlib.sha256(open(b, "rb").read()).hexdigest()}
+    d["binary"] = {"name": os.path.basename(b), "size": os.path.getsize(b), "sha256": hashlib.sha256(open(b, "rb").read()).hexdigest()}
 json.dump(d, open(os.path.join(out, "summary.json"), "w"), indent=1)
 PY
+  echo "==> [rkjob] END rc=$rc remote_secs=$(( $(date +%s) - T0 ))"
   cp "$J/job.log" "$OUT/job.log" 2>/dev/null
+  [ "${RKJOB_WARM:-0}" = 1 ] || rm -rf "$CROOT"
   tar -C "$J" -czf "$J/out.tar.gz" out
   echo "$rc" > "$J/rc"
   exit "$rc"
@@ -441,38 +549,64 @@ PY
 trap 'finish 143' TERM
 
 setup_tools() {
-  if [ "$MODE" != release-server ]; then
+  if [[ "$MODE" != release-* ]] && ! { command -v clang && command -v mold; } >/dev/null; then
     timeout 300 bash -c 'apt-get update -qq && apt-get install -y -qq clang mold >/dev/null' || echo "(clang/mold install failed; default linker)"
   fi
   command -v protoc >/dev/null || timeout 300 bash -c 'apt-get update -qq && apt-get install -y -qq protobuf-compiler >/dev/null'
   if ! command -v rustup >/dev/null; then
     curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain stable -c clippy -c rustfmt || return 1
   fi
-  if [ "$MODE" != release-server ]; then
+  if [[ "$MODE" != release-* ]] && ! cargo nextest --version >/dev/null 2>&1; then
     curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin" || return 1
   fi
   rustc -V; cargo -V; protoc --version; cargo nextest --version 2>/dev/null | head -1; true
 }
+# Warm: persistent clone at /content/rkwarm/repo whose (git-ignored) target/ survives between
+# jobs, so cargo builds incrementally. Cold (RKJOB_WARM=0): fresh clone, removed at the end.
+WROOT=/content/rkwarm; CROOT=/content/rkcold
 fetch_src() {
-  git clone -q "$REPO_URL" repo || return 1
-  cd repo
+  if [ "${RKJOB_WARM:-0}" = 1 ]; then
+    mkdir -p "$WROOT"
+    local avail; avail=$(df --output=avail -BG /content | tail -1 | tr -dc 0-9)
+    if [ "${avail:-0}" -lt 60 ] && [ -d "$WROOT/repo/target" ]; then echo "[rkjob] disk ${avail}G free < 60G: wiping warm target/"; rm -rf "$WROOT/repo/target"; fi
+    if [ -d "$WROOT/repo/.git" ]; then
+      cd "$WROOT/repo" && git remote set-url origin "$REPO_URL" && { git fetch -q origin || echo "(fetch origin failed; using bundle/local objects)"; }
+      echo "[rkjob] warm: reusing clone + target/ ($(du -sh target 2>/dev/null | cut -f1) cached)"
+    else
+      git clone -q "$REPO_URL" "$WROOT/repo" || return 1
+      cd "$WROOT/repo"; echo "[rkjob] warm: new clone (cold target/)"
+    fi
+  else
+    rm -rf "$CROOT"; mkdir -p "$CROOT"
+    git clone -q "$REPO_URL" "$CROOT/repo" || return 1
+    cd "$CROOT/repo"; echo "[rkjob] cold: fresh clone + empty target/"
+  fi
   if ! git cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
     if [ "$HAVE_BUNDLE" = 1 ]; then git bundle verify -q "$J/src.bundle" && git fetch -q "$J/src.bundle" rkjob || return 1
     else git fetch -q origin "$COMMIT" || return 1; fi
   fi
-  git -c advice.detachedHead=false checkout -q --detach "$COMMIT" || return 1
+  git -c advice.detachedHead=false checkout -q -f --detach "$COMMIT" || return 1
+  git clean -qffdx -e /target || return 1
   [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "HEAD mismatch"; return 1; }
+  [ -z "$(git status --porcelain)" ] || { echo "worktree not clean after checkout"; git status --short | head; return 1; }
+  # Outputs that must never leak from an earlier job: nextest JUnit, and the release binaries
+  # whose mere presence makes ci-tier1 run its size check (cargo re-links them when needed).
+  rm -f target/nextest/default/junit.xml target/release/rustkube target/release/rustkube-agent
   git log -1 --format='HEAD %H %s'
   # JUnit for nextest (default profile) — only in this throwaway checkout.
   printf '\n[profile.default.junit]\npath = "junit.xml"\n' >> .config/nextest.toml
 }
 collect_junit() { [ -f target/nextest/default/junit.xml ] && cp target/nextest/default/junit.xml "$OUT/junit.xml"; true; }
+PDIR=${RKJOB_PROFILE:-release}; PFLAG=(--release); [ "$PDIR" = release ] || PFLAG=(--profile "$PDIR")
 EXCL=(--exclude rk-etcd-shim --exclude rk-raft-spike --exclude rk-apigen-spike --exclude rk-runtime-spike --exclude rk-wal-spike --exclude rk-proxy-spike)
 run_mode() {
   case "$MODE" in
     release-server)
-      step "cargo build --release rustkube-server-single" env CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube-server-single --bin rustkube-server-single || return 1
-      mkdir -p "$OUT/bin" && cp target/release/rustkube-server-single "$OUT/bin/" && ls -l "$OUT/bin" ;;
+      step "cargo build ${PFLAG[*]} rustkube-server-single" env CARGO_INCREMENTAL=0 cargo build --locked "${PFLAG[@]}" -p rustkube-server-single --bin rustkube-server-single || return 1
+      mkdir -p "$OUT/bin" && cp "target/$PDIR/rustkube-server-single" "$OUT/bin/" && ls -l "$OUT/bin" ;;
+    release-bin)
+      step "cargo build ${PFLAG[*]} -p $1 --bin $2" env CARGO_INCREMENTAL=0 cargo build --locked "${PFLAG[@]}" -p "$1" --bin "$2" || return 1
+      mkdir -p "$OUT/bin" && cp "target/$PDIR/$2" "$OUT/bin/" && ls -l "$OUT/bin" ;;
     workspace-test)
       step "nextest workspace" cargo nextest run --locked --no-fail-fast --workspace "${EXCL[@]}"; local r=$?; collect_junit; return $r ;;
     crate-test)
@@ -491,7 +625,7 @@ main() {
   step setup setup_tools || return 3
   step fetch-source fetch_src || return 3
   # Use clang+mold when present (repo scripts do the same).
-  if [ "$MODE" != release-server ] && command -v clang >/dev/null && command -v mold >/dev/null; then
+  if [[ "$MODE" != release-* ]] && command -v clang >/dev/null && command -v mold >/dev/null; then
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang RUSTFLAGS="-C link-arg=-fuse-ld=mold"
   fi
   run_mode "$@" || return 1
@@ -609,8 +743,15 @@ cleanup() {
   trap - EXIT INT TERM HUP
   [ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
   CHILD=""
-  local released=1
-  if [ "$CREATED" -eq 1 ] || { [ -n "$SID" ] && is_listed "$SID"; }; then
+  local released=1 keep=0
+  if [ "$sig" = EXIT ] && [ "$PHASE" = done ] && [ -n "${SLOT:-}" ] && [ "$CREATED" -eq 1 ]; then
+    case "$STATUS" in passed|failed|timeout) [ "$(legacy_wrappers)" = 0 ] && keep=1 ;; esac
+  fi
+  if [ $keep -eq 1 ]; then
+    printf 'sid=%s\ncreated=%s\nlast_used=%s\n' "$SID" "$CREATED_AT" "$(date +%s)" > "$SF"
+    log "keeping runtime $SID warm for slot $SLOT (self-releases after ${WD_SECS}s idle)"
+  elif [ "$CREATED" -eq 1 ] || { [ -n "$SID" ] && is_listed "$SID"; }; then
+    [ -n "${SF:-}" ] && [ "$(sed -n 's/^sid=//p' "$SF" 2>/dev/null)" = "$SID" ] && rm -f -- "$SF"
     log "releasing runtime $SID"
     if ! stop_session "$SID"; then
       released=0
@@ -633,10 +774,11 @@ a=sys.argv
 d={"job_id":a[1],"commit":a[2],"mode":a[3],"args":a[4].split() if a[4] else [],"status":a[5],"wall_secs":int(a[6]),
    "units_used":None if a[7]=="null" else float(a[7]),"shape":a[8],"bundle":a[9]=="1","out_dir":a[10]}
 d.update(json.loads(a[11]))
-d.update({"phase":a[12],"queued_secs":int(a[13]),"session":a[14] or None})
+d.update({"phase":a[12],"queued_secs":int(a[13]),"session":a[14] or None,
+          "cold":int(a[15]),"slot":int(a[16]) if a[16] else None,"warm_reused":a[17]=="1","profile":a[18]})
 print(json.dumps(d))' \
     "$JOB_ID" "$COMMIT" "$MODE" "${EXTRA[*]:-}" "$STATUS" "$(( $(date +%s) - START ))" "$units" "$SHAPE" "$NEED_BUNDLE" "$OUT" "$extra" \
-    "$PHASE" "$QUEUED_SECS" "$SID" | tee "$OUT/result.json"
+    "$PHASE" "$QUEUED_SECS" "$SID" "$COLD" "${SLOT:-}" "${REUSED:-0}" "$PROFILE" | tee "$OUT/result.json"
   exit "$RC"
 }
 trap 'cleanup EXIT' EXIT
@@ -644,25 +786,28 @@ trap 'cleanup INT' INT
 trap 'cleanup TERM' TERM
 trap 'cleanup HUP' HUP
 
-# ---------- queue: one Colab job per account ----------
-# One wall-clock budget (QUEUE_SECS) covers the host lock and the account-slot wait.
+# ---------- queue: up to SLOTS Colab runtimes (one per slot) ----------
+# One wall-clock budget (QUEUE_SECS) covers the slot lock and the account-session wait.
 queue_timeout() { log "$*; giving up after $(( $(date +%s) - START ))s (RK_COLAB_QUEUE_SECS=$QUEUE_SECS)"; STATUS=queue_timeout; RC=4; exit 4; }
-exec 9>"$CACHE/.lock"
-log "job $JOB_ID: $MODE ${EXTRA[*]:-} @ $SHORT (results: $OUT)"
+log "job $JOB_ID: $MODE ${EXTRA[*]:-} @ $SHORT$([ "$PROFILE" != release ] && echo " (profile $PROFILE)")$([ "$COLD" = 1 ] && echo ' (cold)') (results: $OUT)"
 # Lease + guardian from the start, so even a SIGKILL while queued leaves a result.json.
 write_lease
 if [ "${RK_COLAB_NO_GUARD:-0}" != 1 ] && command -v setsid >/dev/null; then
   setsid -f "$SELF" --guard "$OUT" </dev/null >>"$OUT/guard.log" 2>&1 9>&-
 fi
 # Priority lanes: RK_COLAB_LANE=soak|cutover|other (default other).
-# A waiter takes the host lock only when no live waiter is in a higher lane, or in the same
-# lane with an older ticket (FIFO within a lane). Tickets: $CACHE/.queue/<lane#>-<epoch>-<pid>.
+# A waiter takes a slot only when no live waiter is in a higher lane, or in the same lane
+# with an older ticket (FIFO within a lane). Tickets: $CACHE/.queue/<lane#>-<epoch>-<pid>.
 case "${RK_COLAB_LANE:-other}" in
   soak) LANE_N=0 ;; cutover) LANE_N=1 ;; other) LANE_N=2 ;;
   *) log "RK_COLAB_LANE must be soak|cutover|other (got '${RK_COLAB_LANE}')"; STATUS=usage; RC=2; exit 2 ;;
 esac
 QDIR="$CACHE/.queue"; mkdir -p "$QDIR"
-TICKET="$QDIR/$LANE_N-$(date +%s)-$$"; : > "$TICKET"
+TS0=$(date +%s)
+if [[ "${RK_COLAB_TICKET_TS:-}" =~ ^[0-9]+$ ]] && [ "$RK_COLAB_TICKET_TS" -le "$TS0" ]; then
+  TS0=$(( RK_COLAB_TICKET_TS < TS0 - 2 * QUEUE_SECS ? TS0 - 2 * QUEUE_SECS : RK_COLAB_TICKET_TS ))
+fi
+TICKET="$QDIR/$LANE_N-$TS0-$$"; : > "$TICKET"
 ahead_of_me() {  # 0 if a live waiter should go first
   local t b l ts p mine=${TICKET##*/}; local my_ts=${mine#*-}; my_ts=${my_ts%-*}
   for t in "$QDIR"/*; do
@@ -673,39 +818,91 @@ ahead_of_me() {  # 0 if a live waiter should go first
   done
   return 1
 }
+SLOT=""; SLOTS_EFF=$SLOTS
+set_slots_eff() {
+  local n; n=$(legacy_wrappers); SLOTS_EFF=$SLOTS
+  if [ "$n" -gt 0 ]; then SLOTS_EFF=1; [ "${announced_l:-0}" = 1 ] || { log "$n pre-slot wrapper(s) still running: 1 slot, no warm keep, until they finish"; announced_l=1; }; fi
+}
+grab_slot() {  # take the first free slot lock on fd 9
+  local k
+  for k in $(seq 1 "$SLOTS_EFF"); do
+    exec 9>"$(slot_lockfile "$k")"
+    if flock -n 9; then SLOT=$k; return 0; fi
+  done
+  exec 9>&-
+  return 1
+}
 announced_q=0
-until ! ahead_of_me && flock -n 9; do
-  [ $(( $(date +%s) - START )) -ge "$QUEUE_SECS" ] && { rm -f "$TICKET"; queue_timeout "host lock still held or higher-priority jobs waiting (lane ${RK_COLAB_LANE:-other})"; }
-  [ $announced_q -eq 0 ] && { log "queueing in lane ${RK_COLAB_LANE:-other} (max ${QUEUE_SECS}s)"; announced_q=1; }
+until set_slots_eff; ! ahead_of_me && grab_slot; do
+  [ $(( $(date +%s) - START )) -ge "$QUEUE_SECS" ] && { rm -f "$TICKET"; queue_timeout "all $SLOTS_EFF slot(s) busy or higher-priority jobs waiting (lane ${RK_COLAB_LANE:-other})"; }
+  [ $announced_q -eq 0 ] && { log "queueing in lane ${RK_COLAB_LANE:-other} for one of $SLOTS_EFF slot(s) (max ${QUEUE_SECS}s)"; announced_q=1; }
   run_child sleep 10
 done
+rm -f "$TICKET"
+log "got slot $SLOT of $SLOTS_EFF"
+mkdir -p "$WDIR"; SF="$WDIR/$HOST-slot$SLOT"
+WSID=$(sed -n 's/^sid=//p' "$SF" 2>/dev/null | head -1)
 [ "${RK_COLAB_NO_REAP:-0}" = 1 ] || reap_orphans 0
+others() { list_sessions | awk -v me="$WSID" '$1 != me' | wc -l; }
 if [ "${RK_COLAB_IGNORE_OTHERS:-0}" != 1 ]; then
   announced=0
-  while n=$(list_sessions | wc -l); [ "${n:-0}" -gt 0 ]; do
-    [ $(( $(date +%s) - START )) -ge "$QUEUE_SECS" ] && queue_timeout "account still has $n active session(s)"
-    [ $announced -eq 0 ] && { log "account has $n active Colab session(s) (another host?); waiting for the slot"; announced=1; }
+  while n=$(others); [ "${n:-0}" -ge "$SLOTS_EFF" ]; do
+    [ $(( $(date +%s) - START )) -ge "$QUEUE_SECS" ] && queue_timeout "account still has $n other active session(s) (limit $SLOTS_EFF)"
+    [ $announced -eq 0 ] && { log "account has $n other Colab session(s) (limit $SLOTS_EFF); waiting"; announced=1; }
     run_child sleep 60
+    set_slots_eff
     [ "${RK_COLAB_NO_REAP:-0}" = 1 ] || reap_orphans 0
   done
 fi
 QUEUED_SECS=$(( $(date +%s) - START ))
-rm -f "$TICKET"
 
 PHASE=create
 UNITS_BEFORE=$(balance || true)
-# The session name carries the runtime creation time (the reaper's age rule relies on it).
-SID="rkc-$(date +%Y%m%d-%H%M%S)-${JOB_ID#rkc-*-*-}"
-CREATED_AT=$(date +%s)
-write_lease
-HM=(--high-mem); [ "${RK_COLAB_NO_HIGHMEM:-0}" = 1 ] && HM=()
-log "creating runtime $SID ${HM[*]:-standard}"
-for attempt in 1 2 3; do
-  if run_child timeout 600 "$COLAB" new -s "$SID" "${HM[@]}" >/dev/null 2>>"$LOCAL_LOG"; then CREATED=1; break; fi
-  is_listed "$SID" && { CREATED=1; break; }
-  log "colab new failed (attempt $attempt)"; sleep $((attempt * 20))
-done
-[ $CREATED -eq 1 ] || die "could not create a runtime (see $LOCAL_LOG)" 3
+REUSED=0
+if [ -n "$WSID" ]; then
+  wc_epoch=$(warm_epoch "$WSID" || echo 0)
+  if [ $(( $(date +%s) - wc_epoch )) -lt "$WARM_MAX_AGE" ] && is_listed "$WSID"; then
+    SID=$WSID
+    # Touch the heartbeat at once (the idle watchdog may be close to firing) and prove the kernel answers.
+    if kexec "$STAGE/hb.py" 60 90 >>"$LOCAL_LOG" 2>&1; then REUSED=1; CREATED=1; CREATED_AT=$wc_epoch
+    else log "warm runtime $WSID did not answer; replacing it"; stop_session "$WSID" || true; SID=""; fi
+  elif is_listed "$WSID"; then
+    log "warm runtime $WSID is older than ${WARM_MAX_AGE}s; replacing it"; stop_session "$WSID" || true
+  fi
+  [ $REUSED -eq 1 ] || rm -f -- "$SF"
+fi
+create_runtime() {
+  local attempt
+  for attempt in 1 2 3; do
+    if run_child timeout 600 "$COLAB" new -s "$SID" "${HM[@]}" >/dev/null 2>>"$LOCAL_LOG"; then CREATED=1; return 0; fi
+    is_listed "$SID" && { CREATED=1; return 0; }
+    log "colab new failed (attempt $attempt)"; sleep $((attempt * 20))
+  done
+  return 1
+}
+if [ $REUSED -eq 1 ]; then
+  write_lease
+  log "reusing warm runtime $SID (slot $SLOT, up $(( ($(date +%s) - CREATED_AT) / 60 )) min)"
+else
+  # The session name carries the runtime creation time (the reapers' age rules rely on it).
+  SID="rkw-$HTAG-$SLOT-$(date +%Y%m%d-%H%M%S)"
+  CREATED_AT=$(date +%s)
+  write_lease
+  HM=(--high-mem); [ "${RK_COLAB_NO_HIGHMEM:-0}" = 1 ] && HM=()
+  log "creating runtime $SID ${HM[*]:-standard}"
+  if ! create_runtime; then
+    # If the account refuses a concurrent runtime, fall back to one at a time.
+    q0=$(date +%s)
+    while n=$(list_sessions | awk -v me="$SID" '$1 != me' | wc -l); [ "${n:-0}" -gt 0 ]; do
+      [ $(( $(date +%s) - q0 )) -ge "$QUEUE_SECS" ] && die "could not create a runtime while $n other session(s) are up (see $LOCAL_LOG)" 3
+      [ "${announced_f:-0}" = 1 ] || { log "colab new failed with $n other session(s) up (account cap?); waiting for them, then retrying"; announced_f=1; }
+      run_child sleep 60
+    done
+    [ "${announced_f:-0}" = 1 ] || die "could not create a runtime (see $LOCAL_LOG)" 3
+    create_runtime || die "could not create a runtime (see $LOCAL_LOG)" 3
+  fi
+  printf 'sid=%s\ncreated=%s\n' "$SID" "$CREATED_AT" > "$SF"
+fi
 sline=$(colab_q sessions | grep "^\[$SID\]")
 SHAPE=$(printf '%s\n' "$sline" | sed -E 's/.*Hardware: ([^|]*) \| Shape: ([^|]*) \|.*/\1\/\2/' | tr -d ' ')
 ENDPOINT=$(printf '%s\n' "$sline" | sed -nE 's/^\[[^]]+\] ([^ |]+) \|.*/\1/p')
@@ -727,7 +924,7 @@ b = base64.b64encode(open(c, "rb").read()).decode()
 print(f"{hb}\nimport base64, os\nos.makedirs(os.path.dirname({dst!r}), exist_ok=True)\n"
       f"open({dst!r}, 'wb').write(base64.b64decode({b!r}))\nprint('ok')")
 PY
-    kexec_retry "$STAGE/put.py" 300 >>"$LOCAL_LOG" 2>&1 || return 1
+    kexec_retry "$STAGE/put.py" 120 180 >>"$LOCAL_LOG" 2>&1 || return 1
     rm -f -- "${chunk:?}"; n=$((n + 1))
   done
   python3 - "$dst" "$n" "$sum" > "$STAGE/put.py" <<'PY'
@@ -743,7 +940,7 @@ assert got == want, ('sha256 mismatch', got, want)
 for i in range(n): os.remove(f'{{dst}}.part{{i:04d}}')
 print('assembled', dst)""")
 PY
-  kexec_retry "$STAGE/put.py" 300 >>"$LOCAL_LOG" 2>&1
+  kexec_retry "$STAGE/put.py" 120 180 >>"$LOCAL_LOG" 2>&1
 }
 # Wait until the fresh runtime's kernel answers (the first exec right after assignment
 # can fail with "Connection was lost").
@@ -758,13 +955,15 @@ if [ $NEED_BUNDLE -eq 1 ]; then
   rm -f -- "${STAGE:?}/src.bundle"
 fi
 
-python3 - "$MODE" "$COMMIT" "$REPO_URL" "$NEED_BUNDLE" "$MAX_SECS" "${EXTRA[@]}" > "$STAGE/launch.py" <<'PY'
+python3 - "$RKJOB_WARM" "$PROFILE" "$MODE" "$COMMIT" "$REPO_URL" "$NEED_BUNDLE" "$MAX_SECS" "${EXTRA[@]}" > "$STAGE/launch.py" <<'PY'
 import sys
-args = ["timeout", "--signal=TERM", "--kill-after=60", sys.argv[5], "bash", "/content/rkjob/job.sh"] + sys.argv[1:]
-print(f"""import subprocess, os
+warm, profile, rest = sys.argv[1], sys.argv[2], sys.argv[3:]
+args = ["timeout", "--signal=TERM", "--kill-after=60", rest[4], "env", "RKJOB_WARM=" + warm, "RKJOB_PROFILE=" + profile, "bash", "/content/rkjob/job.sh"] + rest
+print(f"""import subprocess, os, shutil
 os.chdir('/content/rkjob')
-for f in ('rc', 'job.log', 'job.pid'):
+for f in ('rc', 'job.log', 'job.pid', 'out.tar.gz'):
     if os.path.exists(f): os.remove(f)
+shutil.rmtree('/content/rkjob/out', ignore_errors=True)
 log = open('/content/rkjob/job.log', 'ab')
 p = subprocess.Popen({args!r}, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
 open('/content/rkjob/job.pid', 'w').write(str(p.pid))
@@ -837,7 +1036,7 @@ done
 if [ $got -eq 1 ] && tar -C "$OUT" -xzf "$OUT/out.tar.gz"; then
   # flatten out/ into the job dir
   cp -a "$OUT/out/." "$OUT/" && rm -rf -- "${OUT:?}/out" "${OUT:?}/out.tar.gz"
-  [ -f "$OUT/bin/rustkube-server-single" ] && chmod 755 "$OUT/bin/rustkube-server-single"
+  [ -d "$OUT/bin" ] && chmod 755 "$OUT"/bin/* 2>/dev/null
 else
   log "WARNING: result download failed; only the streamed log is available ($OUT/stream.log)"
 fi
