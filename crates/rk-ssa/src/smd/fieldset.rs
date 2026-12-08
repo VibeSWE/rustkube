@@ -136,6 +136,49 @@ impl PathElement {
         }
     }
 
+    /// Appends the bytes of [`Self::serialize`] to `out`.
+    fn serialize_into(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Field(n) => {
+                out.extend_from_slice(b"f:");
+                out.extend_from_slice(n.as_bytes());
+            }
+            Self::Key(kv) => {
+                out.extend_from_slice(b"k:{");
+                for (i, (k, v)) in kv.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    rk_api_meta::write_json_string(k, out);
+                    out.push(b':');
+                    v.write_json(out);
+                }
+                out.push(b'}');
+            }
+            Self::Value(v) => {
+                out.extend_from_slice(b"v:");
+                v.write_json(out);
+            }
+            Self::Index(i) => {
+                out.extend_from_slice(b"i:");
+                out.extend_from_slice(i.to_string().as_bytes());
+            }
+        }
+    }
+
+    /// Appends the `FieldsV1` key of this element as a JSON string (the
+    /// bytes of `write_json_string(&self.serialize())`), building the
+    /// unescaped key in the caller's reused `scratch` instead of a fresh
+    /// `String` per element.
+    fn write_fields_v1_key(&self, scratch: &mut Vec<u8>, out: &mut Vec<u8>) {
+        scratch.clear();
+        self.serialize_into(scratch);
+        match core::str::from_utf8(scratch) {
+            Ok(key) => rk_api_meta::write_json_string(key, out),
+            Err(_) => rk_api_meta::write_json_string(&String::from_utf8_lossy(scratch), out),
+        }
+    }
+
     /// `DeserializePathElement`: every key is `<type>:<rest>`. A key
     /// without the `:` delimiter (`"f-data"`) is malformed (an error, so the
     /// whole `FieldsV1` is rejected rather than a path silently dropped);
@@ -441,11 +484,12 @@ impl FieldSet {
     #[must_use]
     pub fn to_fields_v1(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
-        self.emit(false, &mut out);
+        let mut key = Vec::new();
+        self.emit(false, &mut out, &mut key);
         out
     }
 
-    fn emit(&self, is_member: bool, out: &mut Vec<u8>) {
+    fn emit(&self, is_member: bool, out: &mut Vec<u8>, key: &mut Vec<u8>) {
         out.push(b'{');
         let mut first = true;
         let mut sep = |out: &mut Vec<u8>| {
@@ -474,23 +518,23 @@ impl FieldSet {
             match order {
                 Ordering::Less => {
                     if let Some(m) = members.next() {
-                        rk_api_meta::write_json_string(&m.serialize(), out);
+                        m.write_fields_v1_key(key, out);
                         out.extend_from_slice(b":{}");
                     }
                 }
                 Ordering::Greater => {
                     if let Some((pe, c)) = children.next() {
-                        rk_api_meta::write_json_string(&pe.serialize(), out);
+                        pe.write_fields_v1_key(key, out);
                         out.push(b':');
-                        c.emit(false, out);
+                        c.emit(false, out, key);
                     }
                 }
                 Ordering::Equal => {
                     members.next();
                     if let Some((pe, c)) = children.next() {
-                        rk_api_meta::write_json_string(&pe.serialize(), out);
+                        pe.write_fields_v1_key(key, out);
                         out.push(b':');
-                        c.emit(true, out);
+                        c.emit(true, out, key);
                     }
                 }
             }
@@ -662,6 +706,58 @@ mod tests {
             if let (Ok(g), Ok(w)) = (&got, &want) {
                 assert_eq!(g.to_fields_v1(), w.to_fields_v1());
             }
+        }
+    }
+
+    /// The reused-scratch `FieldsV1` key writer emits exactly the JSON
+    /// string of [`PathElement::serialize`].
+    #[test]
+    fn fields_v1_key_matches_serialize() {
+        let map = Value::from_json(
+            br#"{"b":[1,2.5,"x"],"a":{"c":null}}"#,
+            ParseLimits::default(),
+        )
+        .unwrap();
+        let elements = [
+            PathElement::field("a"),
+            PathElement::field(""),
+            PathElement::field("a\"b<&>\u{2028}\u{e9}\t\\/"),
+            PathElement::Key(vec![
+                ("name".into(), Value::Str("app".into())),
+                ("port".into(), Value::Int(80)),
+            ]),
+            PathElement::Key(vec![
+                ("f".into(), Value::Float(1e21)),
+                ("q\"<".into(), Value::Float(-0.5)),
+                ("z".into(), map.clone()),
+            ]),
+            PathElement::Key(Vec::new()),
+            PathElement::Value(Value::Str("x\"y\u{2029}".into())),
+            PathElement::Value(Value::Float(1.5)),
+            PathElement::Value(Value::Float(1e-7)),
+            PathElement::Value(Value::Int(i64::MIN)),
+            PathElement::Value(Value::Null),
+            PathElement::Value(Value::Bool(true)),
+            PathElement::Value(Value::List(vec![Value::Int(1), Value::Str("&".into())])),
+            PathElement::Value(map),
+            PathElement::Index(0),
+            PathElement::Index(-5),
+            PathElement::Index(i64::MAX),
+        ];
+        let mut scratch = b"stale".to_vec();
+        for pe in &elements {
+            let mut want = Vec::new();
+            rk_api_meta::write_json_string(&pe.serialize(), &mut want);
+            let mut got = b"prefix".to_vec();
+            pe.write_fields_v1_key(&mut scratch, &mut got);
+            assert_eq!(got.get(6..), Some(want.as_slice()), "{pe:?}");
+            let mut set = FieldSet::new();
+            set.insert(&[pe.clone(), PathElement::field("x")]);
+            set.insert(&[pe.clone()]);
+            let mut doc = b"{".to_vec();
+            doc.extend_from_slice(&want);
+            doc.extend_from_slice(br#":{".":{},"f:x":{}}}"#);
+            assert_eq!(set.to_fields_v1(), doc, "{pe:?}");
         }
     }
 
