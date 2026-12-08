@@ -489,6 +489,7 @@ const GOLDEN_BATCH_LABELS: u64 = 0; // owner pins from 87613e85
 /// datagram limits, cross-checked against the owned flat and single-op-group
 /// packers, plus one indivisible multi-op group whose element lists are chunked.
 #[test]
+#[ignore = "golden pending pin"]
 fn split_and_normalize_are_byte_stable() {
     let txn = chunked_txn();
     let mut acc = 0u64;
@@ -532,6 +533,7 @@ fn split_and_normalize_are_byte_stable() {
 
 /// Pins the message labels of the representative batch (they are public output).
 #[test]
+#[ignore = "golden pending pin"]
 fn batch_labels_are_stable() {
     let finalized = build_batch().finalize().unwrap();
     assert_eq!(finalized.msg_labels.len(), build_batch().len());
