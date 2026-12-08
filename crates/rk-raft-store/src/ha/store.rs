@@ -1168,8 +1168,8 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
         let started = self.watch.poll_started(self.driver.replica());
         self.cancel_abandoned_forwards();
         let out = {
-            let mut ck = lock(&self.ckpts);
-            self.driver.poll(&mut *ck)
+            let mut ck = LazyCkpts::new(&self.ckpts);
+            self.driver.poll(&mut ck)
         };
         self.watch.poll_done(self.driver.replica_mut(), started);
         let ready = out.ready;
@@ -1206,6 +1206,66 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
         if r.is_poisoned() {
             self.shared.poisoned.store(true, Ordering::Release);
         }
+    }
+}
+
+/// The event loop's view of the shared checkpoint store: the lock is taken on the first
+/// [`CheckpointStore`] call and held until this is dropped at the end of the poll.
+///
+/// Only three rare snapshot paths of [`Replica::advance`] touch the store (installing a
+/// leader's snapshot, the full-ring floor refresh and the fenced reset snapshot); every
+/// other poll (ticks, heartbeats, `Append`s and their responses, votes, proposals,
+/// ReadIndex, commit, apply, persist completions) never calls it, so it never waits for
+/// the lock the WAL thread holds across a slow hard-state sidecar `fsync`. A stalled
+/// sidecar would otherwise freeze the loop — no heartbeats, a lost leader. Once taken,
+/// the lock is held for the rest of the poll, so a snapshot path's publish / list /
+/// prune sequence stays as atomic as it always was.
+struct LazyCkpts<'a, C> {
+    store: &'a Mutex<C>,
+    guard: Option<MutexGuard<'a, C>>,
+}
+
+impl<'a, C> LazyCkpts<'a, C> {
+    fn new(store: &'a Mutex<C>) -> Self {
+        LazyCkpts { store, guard: None }
+    }
+
+    fn locked(&mut self) -> &mut C {
+        let store = self.store;
+        self.guard.get_or_insert_with(|| lock(store))
+    }
+}
+
+impl<C: CheckpointStore> CheckpointStore for LazyCkpts<'_, C> {
+    fn bind(&mut self, owner: u64) {
+        self.locked().bind(owner);
+    }
+    fn bound_owner(&self) -> u64 {
+        match &self.guard {
+            Some(g) => g.bound_owner(),
+            None => lock(self.store).bound_owner(),
+        }
+    }
+    fn list(&mut self) -> std::io::Result<Vec<u64>> {
+        self.locked().list()
+    }
+    fn read(&mut self, index: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
+        self.locked().read(index, max_len)
+    }
+    fn read_prefix(&mut self, index: u64, len: usize) -> std::io::Result<Option<Vec<u8>>> {
+        self.locked().read_prefix(index, len)
+    }
+    fn publish(&mut self, index: u64, bytes: &[u8]) -> std::io::Result<()> {
+        self.locked().publish(index, bytes)
+    }
+    fn remove(&mut self, index: u64) -> std::io::Result<()> {
+        self.locked().remove(index)
+    }
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.locked().sync()
+    }
+    fn sweep_tmp(&mut self) -> std::io::Result<()> {
+        self.locked().sweep_tmp()
     }
 }
 

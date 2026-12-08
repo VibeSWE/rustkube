@@ -63,6 +63,8 @@
 //! * [`transitions`] — election / leader-change observability: every role, term and
 //!   leader transition recorded with reason, elapsed and idle ticks, bounded when not
 //!   drained, and delivered by the threaded store to its observer.
+//! * [`slow_sidecar`] — a >1 s hard-state sidecar `fsync` on the WAL thread never stalls
+//!   the event loop (no loop stall, step-down or election; writes and reads succeed).
 
 #![allow(
     clippy::unwrap_used,
@@ -99,5 +101,6 @@ mod regress_r7;
 mod regress_r8;
 mod regress_r9;
 mod sim;
+mod slow_sidecar;
 mod transitions;
 mod ttl_expiry;
