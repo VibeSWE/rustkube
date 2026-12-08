@@ -510,7 +510,9 @@ mod perf_probe {
 
     use super::{GenericScheduler, ScheduleOutcome, ScheduleScratch, SchedulerConfig};
     use crate::input::{LabelSelectorInput, NodeInput, PodAffinityTermInput, PodInput};
-    use crate::plugins::ScorePlugin;
+    use crate::intern::{Interner, Sym};
+    use crate::plugins::{ScorePlugin, coalesce, ipa_score};
+    use crate::selector::Labels;
     use crate::snapshot::ClusterSnapshot;
     use crate::work;
 
@@ -724,5 +726,52 @@ mod perf_probe {
             n <= IPA_SCORE_PROBES_BUDGET,
             "IPA_SCORE_PROBES measured {n}"
         );
+    }
+
+    /// Pre-change `InterPodAffinity` Score: scan every coalesced pair.
+    fn reference_ipa_score(ipa: &[((Sym, Sym), i64)], labels: &Labels) -> i64 {
+        ipa.iter()
+            .filter(|&&((k, v), _)| labels.get(k) == Some(v))
+            .map(|e| e.1)
+            .fold(0i64, i64::saturating_add)
+    }
+
+    /// Randomized (fixed-seed xorshift) old-vs-new equivalence of the
+    /// `InterPodAffinity` Score, covering both probe directions, shared and
+    /// distinct keys and saturating weights.
+    #[test]
+    fn ipa_score_matches_reference_scan_on_random_inputs() {
+        let mut interner = Interner::new();
+        let keys: Vec<String> = (0..6).map(|k| format!("k{k}")).collect();
+        let vals: Vec<String> = (0..4).map(|v| format!("v{v}")).collect();
+        let weights = [1, -1, 7, -40, 100, i64::MAX, i64::MIN, i64::MAX / 2];
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: usize| -> usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            usize::try_from(rng % 1024).unwrap() % bound
+        };
+        for _ in 0..4000 {
+            let mut ipa = Vec::new();
+            for _ in 0..next(24) {
+                let k = interner.intern(keys.get(next(keys.len())).unwrap());
+                let v = interner.intern(vals.get(next(vals.len())).unwrap());
+                ipa.push(((k, v), *weights.get(next(weights.len())).unwrap()));
+            }
+            coalesce(&mut ipa);
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            for _ in 0..next(8) {
+                let k = keys.get(next(keys.len())).unwrap().clone();
+                let v = vals.get(next(vals.len())).unwrap().clone();
+                pairs.push((k, v));
+            }
+            let labels = Labels::compile(&mut interner, &pairs);
+            assert_eq!(
+                ipa_score(&ipa, &labels),
+                reference_ipa_score(&ipa, &labels),
+                "{ipa:?} on {labels:?}"
+            );
+        }
     }
 }

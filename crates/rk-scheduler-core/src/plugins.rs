@@ -1431,16 +1431,7 @@ impl PreScoreState {
             };
         }
         if self.ipa_active {
-            out[4] = self
-                .ipa
-                .iter()
-                .filter(|&&((k, v), _)| {
-                    #[cfg(test)]
-                    crate::work::bump(crate::work::IPA_SCORE_PROBES);
-                    node.labels.get(k) == Some(v)
-                })
-                .map(|e| e.1)
-                .fold(0i64, i64::saturating_add);
+            out[4] = ipa_score(&self.ipa, &node.labels);
         }
         if self.balanced_active {
             out[5] = balanced_score(pod, slot, node);
@@ -1465,6 +1456,40 @@ impl PreScoreState {
             score += to_f64(cnt) * s.weight + to_f64(i64::from(c.max_skew) - 1);
         }
         round_f64(score)
+    }
+}
+
+/// `InterPodAffinity` Score of one node: saturating sum of the coalesced
+/// `(topologyKey, value)` weights whose pair is one of the node's labels.
+///
+/// Probes from the smaller side: each node label binary-searched in `ipa`
+/// when `ipa` is longer (hostname-keyed terms make it `O(#nodes)`, which
+/// made Score `O(feasible x nodes)`), else each `ipa` pair binary-searched
+/// in the labels. Label keys are unique and `ipa` is sorted by
+/// `(key, value)` with unique pairs, so both sides visit exactly the same
+/// matching entries in ascending key order and the saturating sum is
+/// bit-identical.
+#[inline]
+pub(crate) fn ipa_score(ipa: &[((Sym, Sym), i64)], labels: &Labels) -> i64 {
+    let pairs = labels.pairs();
+    if ipa.len() > pairs.len() {
+        pairs
+            .iter()
+            .filter_map(|&kv| {
+                #[cfg(test)]
+                crate::work::bump(crate::work::IPA_SCORE_PROBES);
+                lookup(ipa, kv)
+            })
+            .fold(0i64, i64::saturating_add)
+    } else {
+        ipa.iter()
+            .filter(|&&((k, v), _)| {
+                #[cfg(test)]
+                crate::work::bump(crate::work::IPA_SCORE_PROBES);
+                labels.get(k) == Some(v)
+            })
+            .map(|e| e.1)
+            .fold(0i64, i64::saturating_add)
     }
 }
 
