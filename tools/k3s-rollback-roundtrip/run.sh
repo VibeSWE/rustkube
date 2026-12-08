@@ -713,10 +713,16 @@ PY
   for b in rustkube-anchor rustkube-rt rustkube-launch; do
     [[ -x "$RK_RT_BIN_DIR/$b" ]] || die "($mode) F-084 needs $RK_RT_BIN_DIR/$b (set RK_RT_BIN_DIR)"
   done
-  local CNI_BIN="$K3S_DATA/data/current/bin" CNI_CONF="$WORK/cni-conf" RT_RUN="$WORK/rt-run"
-  for b in bridge host-local loopback; do
-    [[ -x "$CNI_BIN/$b" ]] || die "($mode) F-084 needs the K3s CNI plugin $CNI_BIN/$b"
+  # The CNI plugins K3s unpacked (data/<hash>/bin; `current` is not always
+  # present).
+  local CNI_BIN="" CNI_CONF="$WORK/cni-conf" RT_RUN="$WORK/rt-run" cand
+  for cand in "$K3S_DATA"/data/current/bin "$K3S_DATA"/data/*/bin; do
+    if [[ -x "$cand/bridge" && -x "$cand/host-local" && -x "$cand/loopback" ]]; then
+      CNI_BIN="$cand"
+      break
+    fi
   done
+  [[ -n "$CNI_BIN" ]] || die "($mode) F-084 needs the K3s CNI plugins (bridge, host-local, loopback) under $K3S_DATA/data: $(ls -la "$K3S_DATA/data" 2>&1 | tr '\n' ' ')"
   mkdir -p "$CNI_CONF" "$RT_RUN"
   chmod 700 "$RT_RUN"
   cat >"$CNI_CONF/10-rk-f084.conflist" <<'EOF'

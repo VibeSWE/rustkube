@@ -1067,14 +1067,107 @@ fn f077_provisioned_context_must_name_the_recorded_directory() {
 #[test]
 fn f084_restored_volume_is_reseeded_only_after_verification_on_its_node() {
     use rk_csi_local::Origin;
-    use rk_csi_local::local_path::{
-        CTX_CLAIM_UID, CTX_ORIGIN, CTX_PATH, CTX_RESTORED_NODE, CTX_RESTORED_PV_UID,
-        PARAM_CLAIM_UID,
-    };
-    use rk_csi_local::stamp::{XATTR_PV_UID, XATTR_VOLUME};
     // On the target dir's filesystem (user xattrs), not a possibly old tmpfs.
     let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (d, [vol, old, link, other, outside]) = f084_volumes(tmp.path());
+    drop(d);
+    // Re-cutover on the same data dir: fresh driver state.
+    std::fs::remove_dir_all(tmp.path().join("storage/state")).unwrap();
     let d = portable(tmp.path());
+    assert!(d.volume("pvc-rs").is_none());
+
+    let k = tmp.path().join("kubelet");
+    let staging = k.join("globalmount");
+    std::fs::create_dir_all(&staging).unwrap();
+    for (what, id, ctx, needle) in [
+        (
+            "marker names another node",
+            "pvc-rs",
+            f084_ctx(&vol, "node-b", "uid-pv"),
+            "names node",
+        ),
+        (
+            "PV uid differs from the stamp",
+            "pvc-rs",
+            f084_ctx(&vol, "node-a", "uid-other"),
+            "pv-uid stamp",
+        ),
+        (
+            "directory outside the storage root",
+            "pvc-rs",
+            f084_ctx(&outside, "node-a", "uid-pv"),
+            "is not this node's",
+        ),
+        (
+            "symlinked directory",
+            "pvc-ln",
+            f084_ctx(&link, "node-a", "uid-pv"),
+            "pending node verification",
+        ),
+        (
+            "stamped for another volume id",
+            "pvc-x",
+            f084_ctx(&other, "node-a", "uid-pv"),
+            "csi.volume stamp",
+        ),
+    ] {
+        let e = d
+            .node_stage_volume(&stage_req(id, &staging, &ctx))
+            .unwrap_err();
+        assert_eq!(e.code(), Code::FailedPrecondition, "{what}: {e}");
+        assert!(e.message().contains(needle), "{what}: {e}");
+        assert!(d.volume(id).is_none(), "{what}: a record was written");
+    }
+    assert!(!d.publications().contains(&staging));
+
+    // Verified on its own node: re-seeded, then staged as usual.
+    d.node_stage_volume(&stage_req(
+        "pvc-rs",
+        &staging,
+        &f084_ctx(&vol, "node-a", "uid-pv"),
+    ))
+    .unwrap();
+    let rec = d.volume("pvc-rs").unwrap();
+    assert_eq!(rec.path, vol);
+    assert_eq!(rec.origin, Origin::Provisioned);
+    assert_eq!(rec.pv_uid.as_deref(), Some("uid-pv"));
+    assert_eq!(rec.claim_uid.as_deref(), Some("uid-claim"));
+    assert_eq!(ino(&rec.path), ino(&vol));
+    assert_eq!(
+        std::fs::read(staging.join("payload")).unwrap(),
+        b"f084-data"
+    );
+
+    // The unstamped pre-F-084 volume falls back to the driver's own name.
+    let staging_old = k.join("globalmount-old");
+    std::fs::create_dir_all(&staging_old).unwrap();
+    d.node_stage_volume(&stage_req(
+        "pvc-old",
+        &staging_old,
+        &f084_ctx(&old, "node-a", "uid-old"),
+    ))
+    .unwrap();
+    assert_eq!(
+        d.volume("pvc-old").unwrap().pv_uid.as_deref(),
+        Some("uid-old")
+    );
+
+    // Durable: a restart recovers both records; nothing re-seeds.
+    drop(d);
+    let d = portable(tmp.path());
+    assert_eq!(d.volume("pvc-rs").unwrap().identity, rec.identity);
+    assert!(d.volume("pvc-old").is_some());
+    assert!(d.volume("pvc-ln").is_none());
+}
+
+/// F-084 fixture: a stamped volume `pvc-rs` (bound to PV `uid-pv`), an
+/// unstamped pre-F-084 `pvc-old`, a symlink `pvc-ln` to `pvc-rs`, a `pvc-x`
+/// stamped for `pvc-rs`, and a copy outside the storage root. Returns the
+/// still-open driver and those paths.
+fn f084_volumes(tmp: &Path) -> (LocalDriver, [std::path::PathBuf; 5]) {
+    use rk_csi_local::local_path::PARAM_CLAIM_UID;
+    use rk_csi_local::stamp::{XATTR_PV_UID, XATTR_VOLUME};
+    let d = portable(tmp);
     let mut req = crate::common::create_req("pvc-rs", MIB);
     req.parameters
         .insert(PARAM_CLAIM_UID.to_owned(), "uid-claim".to_owned());
@@ -1108,103 +1201,21 @@ fn f084_restored_volume_is_reseeded_only_after_verification_on_its_node() {
         "pvc-rs"
     ));
     // A copy outside the storage root.
-    let outside = tmp.path().join("elsewhere/pvc-rs");
+    let outside = tmp.join("elsewhere/pvc-rs");
     std::fs::create_dir_all(&outside).unwrap();
-    drop(d);
-    // Re-cutover on the same data dir: fresh driver state.
-    std::fs::remove_dir_all(tmp.path().join("storage/state")).unwrap();
-    let d = portable(tmp.path());
-    assert!(d.volume("pvc-rs").is_none());
+    (d, [vol, old, link, other, outside])
+}
 
-    let restored = |path: &std::path::Path, node: &str, pv_uid: &str| {
-        BTreeMap::from([
-            (CTX_PATH.to_owned(), path.to_str().unwrap().to_owned()),
-            (CTX_ORIGIN.to_owned(), "provisioned".to_owned()),
-            (CTX_RESTORED_NODE.to_owned(), node.to_owned()),
-            (CTX_RESTORED_PV_UID.to_owned(), pv_uid.to_owned()),
-            (CTX_CLAIM_UID.to_owned(), "uid-claim".to_owned()),
-        ])
+/// F-084: the volume context of a PV restored from an export marker.
+fn f084_ctx(path: &Path, node: &str, pv_uid: &str) -> BTreeMap<String, String> {
+    use rk_csi_local::local_path::{
+        CTX_CLAIM_UID, CTX_ORIGIN, CTX_PATH, CTX_RESTORED_NODE, CTX_RESTORED_PV_UID,
     };
-    let k = tmp.path().join("kubelet");
-    let staging = k.join("globalmount");
-    std::fs::create_dir_all(&staging).unwrap();
-    for (what, id, ctx, needle) in [
-        (
-            "marker names another node",
-            "pvc-rs",
-            restored(&vol, "node-b", "uid-pv"),
-            "names node",
-        ),
-        (
-            "PV uid differs from the stamp",
-            "pvc-rs",
-            restored(&vol, "node-a", "uid-other"),
-            "pv-uid stamp",
-        ),
-        (
-            "directory outside the storage root",
-            "pvc-rs",
-            restored(&outside, "node-a", "uid-pv"),
-            "is not this node's",
-        ),
-        (
-            "symlinked directory",
-            "pvc-ln",
-            restored(&link, "node-a", "uid-pv"),
-            "pending node verification",
-        ),
-        (
-            "stamped for another volume id",
-            "pvc-x",
-            restored(&other, "node-a", "uid-pv"),
-            "csi.volume stamp",
-        ),
-    ] {
-        let e = d
-            .node_stage_volume(&stage_req(id, &staging, &ctx))
-            .unwrap_err();
-        assert_eq!(e.code(), Code::FailedPrecondition, "{what}: {e}");
-        assert!(e.message().contains(needle), "{what}: {e}");
-        assert!(d.volume(id).is_none(), "{what}: a record was written");
-    }
-    assert!(!d.publications().contains(&staging));
-
-    // Verified on its own node: re-seeded, then staged as usual.
-    d.node_stage_volume(&stage_req(
-        "pvc-rs",
-        &staging,
-        &restored(&vol, "node-a", "uid-pv"),
-    ))
-    .unwrap();
-    let rec = d.volume("pvc-rs").unwrap();
-    assert_eq!(rec.path, vol);
-    assert_eq!(rec.origin, Origin::Provisioned);
-    assert_eq!(rec.pv_uid.as_deref(), Some("uid-pv"));
-    assert_eq!(rec.claim_uid.as_deref(), Some("uid-claim"));
-    assert_eq!(ino(&rec.path), ino(&vol));
-    assert_eq!(
-        std::fs::read(staging.join("payload")).unwrap(),
-        b"f084-data"
-    );
-
-    // The unstamped pre-F-084 volume falls back to the driver's own name.
-    let staging_old = k.join("globalmount-old");
-    std::fs::create_dir_all(&staging_old).unwrap();
-    d.node_stage_volume(&stage_req(
-        "pvc-old",
-        &staging_old,
-        &restored(&old, "node-a", "uid-old"),
-    ))
-    .unwrap();
-    assert_eq!(
-        d.volume("pvc-old").unwrap().pv_uid.as_deref(),
-        Some("uid-old")
-    );
-
-    // Durable: a restart recovers both records; nothing re-seeds.
-    drop(d);
-    let d = portable(tmp.path());
-    assert_eq!(d.volume("pvc-rs").unwrap().identity, rec.identity);
-    assert!(d.volume("pvc-old").is_some());
-    assert!(d.volume("pvc-ln").is_none());
+    BTreeMap::from([
+        (CTX_PATH.to_owned(), path.to_str().unwrap().to_owned()),
+        (CTX_ORIGIN.to_owned(), "provisioned".to_owned()),
+        (CTX_RESTORED_NODE.to_owned(), node.to_owned()),
+        (CTX_RESTORED_PV_UID.to_owned(), pv_uid.to_owned()),
+        (CTX_CLAIM_UID.to_owned(), "uid-claim".to_owned()),
+    ])
 }
