@@ -1259,7 +1259,7 @@ impl QueueSetPool {
                 !own_nominal_only,
             );
             if gathered.total < deficit {
-                self.rollback_gathered(pool_state, gathered);
+                self.rollback_gathered(pool_state, &gathered);
                 return None;
             }
 
@@ -1279,7 +1279,7 @@ impl QueueSetPool {
                 Err(_) => {
                     // Concurrent fast-path acquire/release changed `packed_state`:
                     // roll back gathered seats and re-evaluate cleanly.
-                    self.rollback_gathered(pool_state, gathered);
+                    self.rollback_gathered(pool_state, &gathered);
                 }
             }
         }
@@ -1475,11 +1475,11 @@ impl QueueSetPool {
         }
     }
 
-    fn rollback_gathered(&self, pool_state: &PoolState, gathered: GatheredSeats) {
+    fn rollback_gathered(&self, pool_state: &PoolState, gathered: &GatheredSeats) {
         if gathered.from_unassigned > 0 {
             self.return_cl_to_pool(gathered.from_unassigned);
         }
-        for (idx, amount) in gathered.donors {
+        for (idx, amount) in gathered.donors.iter() {
             if let Some(entry) = pool_state.levels.get(idx) {
                 entry.atomics.add_cl(amount);
             } else {
@@ -1982,7 +1982,7 @@ impl QueueSetPool {
             true,
         );
         let feasible = gathered.total >= extra;
-        self.rollback_gathered(pool_state, gathered);
+        self.rollback_gathered(pool_state, &gathered);
         feasible
     }
 
@@ -2007,18 +2007,60 @@ impl QueueSetPool {
 #[derive(Default)]
 struct GatheredSeats {
     from_unassigned: u32,
-    donors: Vec<(usize, u32)>,
+    donors: DonorList,
     total: u32,
 }
 
 impl GatheredSeats {
     fn record_donor(&mut self, idx: usize, amount: u32) {
-        if let Some((_, prev)) = self.donors.iter_mut().find(|(i, _)| *i == idx) {
-            *prev = prev.saturating_add(amount);
-        } else {
-            self.donors.push((idx, amount));
-        }
+        self.donors.record(idx, amount);
         self.total = self.total.saturating_add(amount);
+    }
+}
+
+/// Donor levels held inline before spilling to the heap (the bootstrap
+/// configuration has 8 priority levels).
+const INLINE_DONORS: usize = 8;
+
+/// Insertion-ordered `(level index, seats)` donor list for [`GatheredSeats`].
+///
+/// The first [`INLINE_DONORS`] distinct donors live inline, so seat gathering
+/// and feasibility probes (`head_waits_for_own_seats_locked`) allocate nothing
+/// on the pool lock; further donors spill into a `Vec`.
+#[derive(Default)]
+struct DonorList {
+    inline: [(usize, u32); INLINE_DONORS],
+    len: usize,
+    spill: Vec<(usize, u32)>,
+}
+
+impl DonorList {
+    /// Adds `amount` to donor `idx`, appending it if not yet recorded.
+    fn record(&mut self, idx: usize, amount: u32) {
+        let len = self.len;
+        if let Some((_, prev)) = self
+            .inline
+            .iter_mut()
+            .take(len)
+            .chain(self.spill.iter_mut())
+            .find(|(i, _)| *i == idx)
+        {
+            *prev = prev.saturating_add(amount);
+        } else if let Some(slot) = self.inline.get_mut(len) {
+            *slot = (idx, amount);
+            self.len = len + 1;
+        } else {
+            self.spill.push((idx, amount));
+        }
+    }
+
+    /// Recorded donors in insertion order.
+    fn iter(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.inline
+            .iter()
+            .take(self.len)
+            .chain(self.spill.iter())
+            .copied()
     }
 }
 
