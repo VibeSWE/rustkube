@@ -250,11 +250,21 @@ impl Store {
     /// Records a failed scrape of `node` (its readings are kept; they age
     /// out through the `max_window` staleness bound).
     pub(crate) fn scrape_failed(&mut self, node: &str, err: String) {
+        // A tracked node's name is never copied again (once per node, not
+        // per scrape).
+        if let Some(st) = self.nodes.get_mut(node) {
+            st.last_error = Some(err);
+            return;
+        }
         self.nodes.entry(node.to_owned()).or_default().last_error = Some(err);
     }
 
     /// Marks `node` as done for refresh `round` (success or failure).
     pub(crate) fn settle(&mut self, node: &str, round: u64) {
+        if let Some(st) = self.nodes.get_mut(node) {
+            st.settled_round = st.settled_round.max(round);
+            return;
+        }
         let st = self.nodes.entry(node.to_owned()).or_default();
         st.settled_round = st.settled_round.max(round);
     }
@@ -286,7 +296,13 @@ impl Store {
             );
             return false;
         }
-        let st = self.nodes.entry(node.to_owned()).or_default();
+        // The node name and container keys are copied only on first sight:
+        // a steady-state scrape (every node, every interval, under the
+        // store write lock) allocates no keys.
+        let st = match self.nodes.get_mut(node) {
+            Some(st) => st,
+            None => self.nodes.entry(node.to_owned()).or_default(),
+        };
         st.scraped = true;
         st.seq += 1;
         st.ok_ns = (st.ok_ns.1, Some(scrape_ts_ns));
@@ -339,8 +355,17 @@ impl Store {
             ) else {
                 continue;
             };
-            let s = st.containers.entry(k.clone()).or_default();
-            if !s.observe(cpu, ts, mem, p.start_ns, scrape_ts_ns) {
+            let accepted = match st.containers.get_mut(k) {
+                Some(s) => s.observe(cpu, ts, mem, p.start_ns, scrape_ts_ns),
+                None => st.containers.entry(k.clone()).or_default().observe(
+                    cpu,
+                    ts,
+                    mem,
+                    p.start_ns,
+                    scrape_ts_ns,
+                ),
+            };
+            if !accepted {
                 let _new = rejected.insert(pod);
             }
         }
