@@ -216,27 +216,63 @@ thread_local! {
     /// Per-thread encoder scratch, reused across requests and shrunk by
     /// [`ScratchBuf::reset`] once it grows past 64 KiB.
     static SCRATCH: core::cell::RefCell<ScratchBuf> = const { core::cell::RefCell::new(ScratchBuf::new()) };
+    /// Per-thread staging buffer every body is encoded into first, so it
+    /// grows once per thread instead of reallocating while each body grows
+    /// (see [`encode_msg`]); never kept above [`STAGE_KEEP_BYTES`].
+    static STAGE: core::cell::Cell<Vec<u8>> = const { core::cell::Cell::new(Vec::new()) };
 }
 
+/// Largest body copied out of the staging buffer, and largest staging
+/// capacity a thread keeps between bodies (template 4: 64 KiB).
+const STAGE_KEEP_BYTES: usize = 64 * 1024;
+
 /// Encodes any message in `format`.
+///
+/// The body is staged in this thread's reusable buffer and then copied out
+/// at its exact size (one allocation instead of the `256 B -> 512 B -> ...`
+/// growth chain of a fresh buffer). A body larger than
+/// [`STAGE_KEEP_BYTES`] keeps the staging allocation itself (no copy). The
+/// bytes are exactly what [`rk_wire::encode`] writes.
 pub(crate) fn encode_msg<M: Message>(
     m: &M,
     format: WireFormat,
     pretty: bool,
 ) -> ApiResult<Vec<u8>> {
-    let mut out = Vec::with_capacity(256);
-    SCRATCH
-        .with(|cell| {
-            let mut fresh = ScratchBuf::new();
-            // Re-entrant use (never expected) falls back to a fresh buffer.
-            let mut guard = cell.try_borrow_mut();
-            let tmp = guard.as_deref_mut().unwrap_or(&mut fresh);
-            let r = rk_wire::encode(m, format, pretty, &mut out, tmp);
-            tmp.reset();
-            r
-        })
-        .map_err(|e| ApiError::wire(&e))?;
+    // Re-entrant use (never expected) finds the slot empty and stages into
+    // a fresh buffer.
+    let mut staged = STAGE.with(core::cell::Cell::take);
+    staged.clear();
+    staged.reserve(256);
+    let r = SCRATCH.with(|cell| {
+        let mut fresh = ScratchBuf::new();
+        // Re-entrant use (never expected) falls back to a fresh buffer.
+        let mut guard = cell.try_borrow_mut();
+        let tmp = guard.as_deref_mut().unwrap_or(&mut fresh);
+        let r = rk_wire::encode(m, format, pretty, &mut staged, tmp);
+        tmp.reset();
+        r
+    });
+    if let Err(e) = r {
+        restage(staged);
+        return Err(ApiError::wire(&e));
+    }
+    if staged.len() > STAGE_KEEP_BYTES {
+        // The next body on this thread stages into a new buffer.
+        return Ok(staged);
+    }
+    let out = staged.as_slice().to_vec();
+    restage(staged);
     Ok(out)
+}
+
+/// Returns the (emptied) staging buffer to this thread, dropping it once its
+/// capacity exceeds [`STAGE_KEEP_BYTES`].
+fn restage(mut staged: Vec<u8>) {
+    staged.clear();
+    if staged.capacity() > STAGE_KEEP_BYTES {
+        staged = Vec::new();
+    }
+    STAGE.with(|s| s.set(staged));
 }
 
 /// Capacity of this thread's encoder scratch (≤ 64 KiB between requests).
