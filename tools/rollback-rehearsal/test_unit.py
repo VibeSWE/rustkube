@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import io
 import json
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import unittest
 import uuid
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rollback_rehearsal as rr  # noqa: E402
@@ -223,6 +225,77 @@ class RehearsalTest(unittest.TestCase):
         self.seeded()
         with self.assertRaises(rr.CheckError):
             rr.fence(self.manifest)
+
+
+class RcPinTest(unittest.TestCase):
+    """Policy 18: seed --rc pins the run; verify --rc records into that RC only."""
+
+    def setUp(self) -> None:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release-candidate"))
+        from test_hooks import _make_rc_fixture  # noqa: PLC0415
+        self.dir = Path(tempfile.mkdtemp())
+        self.rc, self.bins = _make_rc_fixture(self.dir / "rc")
+        self.rk = FakeCluster(RK_VERSION)
+        self.clusters: dict[str, FakeCluster] = {"rk": self.rk}
+        real = rr.Kube
+        self.patch = mock.patch.object(rr, "Kube", lambda kc: real(kc, self.clusters[kc]))
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.manifest = self.dir / "run.json"
+
+    def run_main(self, *args: str) -> int:
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            return rr.main(list(args))
+
+    def seed(self, *extra: str) -> int:
+        return self.run_main("seed", "--kubeconfig", "rk", "--manifest", str(self.manifest),
+                             "--storage-class", "local-path", *extra)
+
+    def verify(self, rc: Path) -> int:
+        self.clusters["k3s"] = self.rk.clone(K3S_VERSION)
+        must(self.run_main("fence", "--manifest", str(self.manifest)) == 0, "fence failed")
+        return self.run_main("verify", "--kubeconfig", "k3s", "--manifest", str(self.manifest),
+                             "--rc", str(rc))
+
+    def results(self) -> list[dict[str, Any]]:
+        p = self.rc.parent / "results.jsonl"
+        return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+    def test_pinned_run_records_counting_pass(self) -> None:
+        must(self.seed("--rc", str(self.rc), "--rc-bin-dir", str(self.bins)) == 0, "seed failed")
+        must(json.loads(self.manifest.read_text())["rc"]["rc_id"] == "rc1", "rc not pinned")
+        must(self.verify(self.rc) == 0, "verify failed")
+        (e,) = self.results()
+        must(e["gate"] == rr.RC_GATE and e["verdict"] == "PASS" and e["counts_for_gate"], f"{e}")
+        must(e["verified_binaries"] == ["rustkube-server-single"], f"{e}")
+
+    def test_negative_tampered_binary_refuses_seed(self) -> None:
+        (self.bins / "rustkube-server-single").write_bytes(b"#!/bin/sh\necho thin-lto\n")
+        must(self.seed("--rc", str(self.rc), "--rc-bin-dir", str(self.bins)) == 1, "tampered seed ran")
+        must(not self.manifest.exists() and not self.rk.objs, "refused seed must write nothing")
+
+    def test_negative_unpinned_seed_never_records(self) -> None:
+        must(self.seed() == 0, "seed failed")
+        must(self.verify(self.rc) == 1, "unpinned verify recorded")
+        must(self.results() == [], "unpinned run must not reach the RC results")
+
+    def test_negative_seed_pinned_to_other_rc_refused(self) -> None:
+        must(self.seed("--rc", str(self.rc), "--rc-bin-dir", str(self.bins)) == 0, "seed failed")
+        other, _ = _other_rc(self.dir / "rc2")
+        must(self.verify(other) == 1, "verify recorded into a different RC")
+        must(not (other.parent / "results.jsonl").exists(), "other RC got a result")
+
+    def test_negative_rc_without_bin_dir_refused(self) -> None:
+        must(self.seed("--rc", str(self.rc)) == 1, "--rc without --rc-bin-dir accepted")
+
+
+def _other_rc(root: Path) -> tuple[Path, Path]:
+    from test_hooks import _make_rc_fixture  # noqa: PLC0415
+    rc, bins = _make_rc_fixture(root)
+    m = json.loads(rc.read_text())
+    m["commit"] = "b" * 40
+    rc.write_text(json.dumps(m))
+    return rc, bins
 
 
 if __name__ == "__main__":

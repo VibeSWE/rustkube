@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Policy-18 release-candidate manifest tool (`cut`, `verify`, `record`, `--self-test`).
+# Policy-18 release-candidate manifest tool (`cut`, `verify`, `record`, `status`,
+# `record-conformance`, `--self-test`).
 #
 # Usage:
 #   tools/release-candidate/run.sh cut --rc-id rc1 [--commit t3/wave5-batch] [--builder colab|gboat]
 #   tools/release-candidate/run.sh verify --rc <manifest.json> --bin-dir <dir> [--binaries a,b]
 #   tools/release-candidate/run.sh record --rc <manifest.json> --gate <id> --verdict PASS|FAIL|INCOMPLETE --log-ref <ref>
+#   tools/release-candidate/run.sh record-conformance --rc <manifest.json> --run-dir <nightly/<date>-<sha8>>
+#   tools/release-candidate/run.sh status --rc <manifest.json>   # exit 0 only if every cutover gate qualifies
 #   tools/release-candidate/run.sh --self-test
 set -euo pipefail
 
