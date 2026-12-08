@@ -2,7 +2,8 @@
 //! over TCP + rustls TLS 1.3 mutual auth on loopback — election, writes, leader kill,
 //! failover, linearizable reads everywhere, learner catch-up from a snapshot, promote,
 //! clean shutdown — plus the transport's identity / cluster / CA rejection paths, peer
-//! re-addressing and shutdown under concurrent inbound connections.
+//! re-addressing, the first frame after a peer restart (F-053) and shutdown under
+//! concurrent inbound connections.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -464,6 +465,51 @@ fn mtls_transport_follows_peer_readdress_and_joins_accepted_workers_on_shutdown(
         h.join().unwrap();
     }
     assert_eq!(old.stats().open_connections, 0);
+}
+
+/// F-053: the first frame to a peer that restarted since our last frame is delivered.
+/// The dialed direction is write-only, so the dead process's FIN was never read: the
+/// next write succeeded into the dead socket and the frame (in production: the first
+/// pre-vote or vote grant between two surviving followers) was silently lost, costing
+/// a whole election timeout. The sender now probes an idle connection and redials.
+#[test]
+fn mtls_first_frame_after_peer_restart_reaches_the_new_process() {
+    let pki = Pki::new();
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let none = BTreeMap::new();
+    let (got_old, in_old) = sink();
+    let old = TlsTransport::start(transport_cfg(1, pki.identity(1), &none), l1, in_old).unwrap();
+    let peers: BTreeMap<u64, SocketAddr> = [(1, a1)].into_iter().collect();
+    let (_, nothing) = sink();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let t2 = TlsTransport::start(transport_cfg(2, pki.identity(2), &peers), l2, nothing).unwrap();
+    t2.send(hb(CLUSTER, 2, 1));
+    wait_for(
+        "delivery to the first process",
+        Duration::from_secs(5),
+        || (got_old.lock().unwrap().len() == 1).then_some(()),
+    );
+    assert_eq!(t2.stats().connects, 1);
+
+    // Replica 1 restarts on the same address; replica 2 stays quiet meanwhile (a
+    // follower never talks to another follower between elections).
+    old.shutdown();
+    let l1b = TcpListener::bind(a1).unwrap();
+    let (got_new, in_new) = sink();
+    let new = TlsTransport::start(transport_cfg(1, pki.identity(1), &none), l1b, in_new).unwrap();
+    thread::sleep(Duration::from_millis(300));
+
+    // ONE frame, no retry: it must reach the new process.
+    t2.send(hb(CLUSTER, 2, 1));
+    wait_for(
+        "first frame after the peer restart",
+        Duration::from_secs(3),
+        || (got_new.lock().unwrap().len() == 1).then_some(()),
+    );
+    assert_eq!(t2.stats().connects, 2, "redialed once");
+    t2.shutdown();
+    new.shutdown();
 }
 
 fn custom_tls_client(id: &TlsIdentity, alpn: Vec<Vec<u8>>) -> Arc<rustls::ClientConfig> {
