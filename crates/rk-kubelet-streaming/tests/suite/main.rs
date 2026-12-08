@@ -11,6 +11,8 @@
     clippy::let_underscore_must_use
 )]
 
+mod logs_perf;
+
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream as StdTcpStream};
