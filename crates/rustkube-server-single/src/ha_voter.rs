@@ -651,6 +651,8 @@ fn apply_raft_timing(node: &mut NodeConfig, election_ticks: u32) {
 }
 
 fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, ServerError> {
+    // F-043: never create an empty `ha/` replica over a restored data dir.
+    crate::restore_gate::refuse_restored_for_ha(&cfg.data_dir)?;
     let ha_dir = cfg.ha_dir();
     ensure_private_dir(&cfg.data_dir)?;
     ensure_private_dir(&ha_dir)?;

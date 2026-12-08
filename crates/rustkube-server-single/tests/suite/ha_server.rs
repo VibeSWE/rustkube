@@ -403,15 +403,15 @@ async fn kms_encrypts_secrets_at_rest_in_raft_store_and_wal() {
     handle.shutdown().await.unwrap();
 }
 
-struct HaCluster {
-    root: TempDir,
+pub(super) struct HaCluster {
+    pub(super) root: TempDir,
     pki_dir: PathBuf,
     kms_key: PathBuf,
     /// The `--kms-*` flags every voter is started with.
-    kms_args: Vec<std::ffi::OsString>,
+    pub(super) kms_args: Vec<std::ffi::OsString>,
     raft_addrs: BTreeMap<u64, SocketAddr>,
     api_addrs: BTreeMap<u64, SocketAddr>,
-    data_dirs: BTreeMap<u64, PathBuf>,
+    pub(super) data_dirs: BTreeMap<u64, PathBuf>,
     procs: BTreeMap<u64, Child>,
 }
 
@@ -433,7 +433,7 @@ impl HaCluster {
 
     /// The cluster PKI, KMS key, addresses and data dirs, with no voter
     /// running yet.
-    fn prepare(kms: impl FnOnce(&Path, &Path) -> Vec<std::ffi::OsString>) -> Self {
+    pub(super) fn prepare(kms: impl FnOnce(&Path, &Path) -> Vec<std::ffi::OsString>) -> Self {
         let root = TempDir::new().unwrap();
         let pki_dir = root.path().join("pki");
         let out = Command::new(BIN)
@@ -518,7 +518,7 @@ impl HaCluster {
         std::fs::read_to_string(self.root.path().join(format!("{log}.{ext}"))).unwrap_or_default()
     }
 
-    fn voter_command(&self, id: u64, kms_args: &[std::ffi::OsString]) -> Command {
+    pub(super) fn voter_command(&self, id: u64, kms_args: &[std::ffi::OsString]) -> Command {
         let initial_cluster = [1u64, 2, 3]
             .iter()
             .map(|id| format!("{id}={}", self.raft_addrs[id]))
@@ -1404,7 +1404,10 @@ async fn ha_steady_restart_strips_retired_node_subject_before_readiness() {
 }
 
 /// Polls `child` until it exits or `within` passes.
-async fn wait_exit(child: &mut Child, within: Duration) -> Option<std::process::ExitStatus> {
+pub(super) async fn wait_exit(
+    child: &mut Child,
+    within: Duration,
+) -> Option<std::process::ExitStatus> {
     let deadline = Instant::now() + within;
     loop {
         if let Some(st) = child.try_wait().unwrap() {

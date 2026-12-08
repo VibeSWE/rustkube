@@ -345,9 +345,9 @@ fn drain_lines(
 /// (`CARGO_BIN_EXE_rustkube-server-single`) on a durable `--data-dir`, stopped
 /// with `SIGTERM`. Records every `info: mvcc compaction completed` line that the
 /// production compactor (spawned by `SingleNodeServer::start`) prints.
-struct ShippedServer {
+pub(super) struct ShippedServer {
     child: Child,
-    addr: SocketAddr,
+    pub(super) addr: SocketAddr,
     /// `target=` of every completed scheduled compaction.
     compacted: Arc<Mutex<Vec<u64>>>,
     log: Arc<Mutex<String>>,
@@ -355,7 +355,7 @@ struct ShippedServer {
 }
 
 impl ShippedServer {
-    async fn start(data_dir: &Path, compaction: &[&str]) -> Self {
+    pub(super) async fn start(data_dir: &Path, compaction: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
             .args([
                 "server",
@@ -430,7 +430,7 @@ impl ShippedServer {
         server
     }
 
-    fn log(&self) -> String {
+    pub(super) fn log(&self) -> String {
         self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -462,7 +462,7 @@ impl ShippedServer {
     }
 
     /// `SIGTERM`, then waits for a clean (zero) exit.
-    async fn stop(mut self) {
+    pub(super) async fn stop(mut self) {
         let pid = rustix::process::Pid::from_raw(i32::try_from(self.child.id()).unwrap())
             .expect("server pid");
         rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("SIGTERM");
@@ -497,14 +497,14 @@ impl Drop for ShippedServer {
 }
 
 /// Admin mTLS material the server generated under `<data-dir>/pki`.
-struct AdminTls {
-    ca: String,
+pub(super) struct AdminTls {
+    pub(super) ca: String,
     cert: String,
     key: String,
 }
 
 impl AdminTls {
-    fn load(data_dir: &Path) -> Self {
+    pub(super) fn load(data_dir: &Path) -> Self {
         let read = |name: &str| std::fs::read_to_string(data_dir.join("pki").join(name)).unwrap();
         Self {
             ca: read("ca.crt"),
@@ -513,7 +513,7 @@ impl AdminTls {
         }
     }
 
-    fn auth(&self) -> Option<(&str, &str)> {
+    pub(super) fn auth(&self) -> Option<(&str, &str)> {
         Some((self.cert.as_str(), self.key.as_str()))
     }
 }

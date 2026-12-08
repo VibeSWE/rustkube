@@ -18,6 +18,7 @@ mod ha_voter;
 mod large_objects;
 mod regress_rest_r7;
 mod regress_rest_r8;
+mod restore_gate;
 mod service_cidr_bootstrap;
 mod x509_conn_cache;
 

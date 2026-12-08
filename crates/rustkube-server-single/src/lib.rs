@@ -66,6 +66,7 @@ pub mod pki;
 pub mod proxy_owner;
 pub mod rbac_migration;
 pub mod reseal;
+mod restore_gate;
 pub mod rlimit;
 pub mod server;
 pub mod storage_protection;
