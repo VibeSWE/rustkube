@@ -3282,7 +3282,10 @@ mod tests {
         };
         assert_eq!(cfg.cluster_dns, ["10.248.0.10", "fd00::a", "10.248.0.11"]);
         assert_eq!(cfg.cluster_domain, "example.internal");
-        assert_eq!(cfg.resolv_conf, PathBuf::from("/run/systemd/resolve/resolv.conf"));
+        assert_eq!(
+            cfg.resolv_conf,
+            PathBuf::from("/run/systemd/resolve/resolv.conf")
+        );
         for bad in [
             &["--cluster-dns", "kube-dns"][..],
             &["--cluster-dns", "10.0.0.1;nameserver 1.1.1.1"][..],
