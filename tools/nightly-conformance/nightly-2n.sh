@@ -1,0 +1,371 @@
+#!/usr/bin/env bash
+# nightly-2n.sh - the full upstream v1.37.3 [Conformance] suite (all 462 specs, ONE ginkgo run) on a
+# two-node RustKube cluster, so the 2 multi-node specs run too. It replaces that night's nightly.sh run
+# and records into the same ledger, ratchet.log and gates.
+#
+# Usage:
+#   nightly-2n.sh --server-node <ssh-host> --agent-node <ssh-host> --bin-dir <dir> [--bin-dir <dir>...]
+#                 [--sha <rev>] [--branch <name>] [--procs N] [--bin-wait-min M] [--no-rerun]
+#                 [--focus <ginkgo-regex>]   (rehearsal: MODE=partial, never updates the ledger or gates)
+#                 [--on-trip-cmd <local shell command>]   (run once when the pre-emptive guard trips)
+#   nightly-2n.sh -h | --help
+#
+# Cluster: tools/two-node-cluster `up --cni-profile conformance`: the release rustkube-server-single
+# (control plane + kubelet) on --server-node, a joined `rustkube agent` worker on --agent-node. The CNI
+# matches the nightly's (ptp ipMasq for off-cluster egress + portmap); pod-to-pod source IPs survive
+# across nodes. Stock CoreDNS (coredns.json) runs at the harness cluster DNS IP.
+#
+# Parallelism (upstream's own model, results unchanged): ginkgo --procs=N runs the parallel-safe specs
+# concurrently and every [Serial] spec alone on process 1 after the others finish. One cluster for the
+# whole suite (no fresh server per slice), as a CNCF certification run does.
+#
+# Steps:
+#   (a) take the nightly lock (nightly.sh then exits 75), resolve --sha / the branch
+#   (b) wait up to --bin-wait-min for the first --bin-dir holding all 5 binaries with SHA256SUMS that
+#       verify (rustkube-server-single, rustkube, rustkube-anchor, rustkube-rt, rustkube-launch)
+#   (c) arm the PRE-EMPTIVE guard (preguard.py: the shadow-soak watchdog's K3s etcd triggers, checked
+#       every 15 s by a background watcher from staging to teardown: any slow fdatasync > 1 s, a burst of
+#       slow applies over max(3 x baseline, 30) per minute, an NRestarts change or an inactive unit kills
+#       e2e at once, runs --on-trip-cmd, and the run ends status=stopped, exit 20); load guard + both nodes idle, stage binaries (ionice -c3, scp -l 20000) to /opt/rk-2n-<sha8>/bin
+#       (bin_t under SELinux, so systemd may exec them) and the pinned upstream e2e/kubectl/CNI
+#   (d) bring the cluster up, deploy CoreDNS, run ginkgo detached on the server node; guard every 5 min
+#   (e) informational only: re-run the main run's failures alone (--procs 1, <= 40 min, <= 25 specs)
+#   (f) pull results, tear the cluster down (always), analyze exactly like nightly.sh (MODE=full when
+#       the run completed), append to ratchet.log, evaluate the gates. The re-run never changes the
+#       counted result; it only tells a flake from a real failure in summary.md.
+#
+# Exit codes: 0 ok, 1 regressions, 2 usage, 3 no binaries, 4 node busy/unreachable/setup/cluster-up,
+#             20 guard STOP, 75 another nightly holds the lock.
+#
+# Environment: RK_REPO, RK_NIGHTLY_HOME, RK_NIGHTLY_BRANCH, RK_NIGHTLY_GUARD, RK_NIGHTLY_GUARD_UNIT,
+# RK_GUARD_* exactly as nightly.sh. RK_2N_RESOLV_CONF: server --resolv-conf (default
+# /run/systemd/resolve/resolv.conf when it exists on the server node).
+set -uo pipefail
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+T=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+H=$(cd "$T/../two-node-cluster" 2>/dev/null && pwd)
+BASE=${RK_NIGHTLY_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/rk-conformance}
+NB=$BASE/nightly
+REPO=${RK_REPO:-$(git -C "$T" rev-parse --show-toplevel 2>/dev/null)}
+BRANCH=${RK_NIGHTLY_BRANCH:-main}
+GUARD_ON=${RK_NIGHTLY_GUARD:-1}
+RESUME_SLOW=${RK_GUARD_RESUME_SLOW:-150}
+C=/var/tmp/rk-conf-nightly
+ALL="s00 s01 s02 s03 s04 s05 s06 s07 s08 s09 s10 s11 s12 s13 s14 s15"
+FULL_FOCUS='\[Conformance\]'; FOCUS=$FULL_FOCUS
+ON_TRIP=""; PG_PID=""; PG_BASE=""; MAIN_DONE=0
+SN=""; AN=""; REV=""; PROCS=4; WAIT_MIN=0; RERUN=1; BIN_DIRS=()
+show_help() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+need() { [ "$2" -ge 2 ] || { echo "$1 needs a value"; exit 2; }; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --server-node) need "$1" $#; SN=$2; shift 2 ;;
+    --agent-node) need "$1" $#; AN=$2; shift 2 ;;
+    --bin-dir) need "$1" $#; BIN_DIRS+=("$2"); shift 2 ;;
+    --sha) need "$1" $#; REV=$2; shift 2 ;;
+    --branch) need "$1" $#; BRANCH=$2; shift 2 ;;
+    --procs) need "$1" $#; PROCS=$2; shift 2 ;;
+    --bin-wait-min) need "$1" $#; WAIT_MIN=$2; shift 2 ;;
+    --no-rerun) RERUN=0; shift ;;
+    --focus) need "$1" $#; FOCUS=$2; shift 2 ;;
+    --on-trip-cmd) need "$1" $#; ON_TRIP=$2; shift 2 ;;
+    -h|--help) show_help; exit 0 ;;
+    *) echo "unknown arg $1 (see --help)"; exit 2 ;;
+  esac
+done
+[ -n "$REV" ] || REV=$BRANCH
+[ -n "$SN" ] && [ -n "$AN" ] || { echo "need --server-node and --agent-node"; exit 2; }
+[ "$SN" != "$AN" ] || { echo "--server-node and --agent-node must differ"; exit 2; }
+for n in "$SN" "$AN"; do [[ "$n" =~ ^[A-Za-z0-9_.@:-]+$ ]] || { echo "bad node name '$n'"; exit 2; }; done
+for r in ${RK_NIGHTLY_REFUSE_NODES:-}; do
+  [ "$SN" = "$r" ] || [ "$AN" = "$r" ] && { echo "refusing $r: listed in RK_NIGHTLY_REFUSE_NODES"; exit 2; }
+done
+[[ "$PROCS" =~ ^[1-9][0-9]?$ ]] || { echo "bad --procs '$PROCS'"; exit 2; }
+[[ "$WAIT_MIN" =~ ^[0-9]+$ ]] || { echo "bad --bin-wait-min '$WAIT_MIN'"; exit 2; }
+[ ${#BIN_DIRS[@]} -gt 0 ] || { echo "need at least one --bin-dir"; exit 2; }
+[ -n "$H" ] && [ -x "$H/run.sh" ] || { echo "tools/two-node-cluster not found next to $T"; exit 2; }
+[ -n "$REPO" ] && [ -d "$REPO" ] || { echo "no RustKube checkout: set RK_REPO"; exit 2; }
+[ "$FOCUS" = "$FULL_FOCUS" ] && MODE=full || MODE=partial
+mkdir -p "$NB"
+exec 9>"$NB/.lock"
+flock -n 9 || { echo "another nightly holds $NB/.lock"; exit 75; }
+
+SHA=$(git -C "$REPO" rev-parse --verify "$REV^{commit}" 2>/dev/null) || { echo "cannot resolve $REV in $REPO"; exit 2; }
+S8=${SHA:0:8}; DATE=$(date +%F)
+OUT=$NB/$DATE-$S8-2n; [ -e "$OUT" ] && OUT=$OUT-$(date +%H%M)
+mkdir -p "$OUT/slices"
+exec > >(tee -a "$OUT/nightly.log") 2>&1
+START=$(date +%s)
+say() { echo "[$(date +%FT%T)] $*"; }
+meta() { echo "$1=$2" >> "$OUT/META"; }
+meta DATE "$DATE"; meta SHA "$SHA"; meta SHA8 "$S8"; meta REV "$REV"; meta RESOLVED_AT "$(date +%FT%T)"
+meta MODE "$MODE"; meta SLICES "$ALL"; [ "$MODE" = full ] || meta FOCUS "$FOCUS"; meta TOPOLOGY "two-node (server + agent), one cluster for the whole suite"
+meta NODE "$SN (control plane) + $AN (agent)"; meta PROCS "$PROCS"; meta CNI_PROFILE conformance
+meta VENUE_DESC "two-node cluster (tools/two-node-cluster, --cni-profile conformance): ONE cluster for all specs, [Serial] specs alone at the end"
+meta BINARIES_DESC "${RK_2N_BINARIES_DESC:-release (profile as built), --locked}"
+git -C "$REPO" show "$SHA:conformance/ledger.toml" > "$OUT/ledger.toml" 2>/dev/null || { say "no conformance/ledger.toml at $S8"; exit 2; }
+UNIT=${RK_NIGHTLY_GUARD_UNIT:-k3s}
+NR_BASE=$(systemctl show "$UNIT" -p NRestarts --value 2>/dev/null); export NR_BASE=${NR_BASE:-0}
+SSHO=(-o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
+ssn() { ssh "${SSHO[@]}" "$SN" "$@"; }
+san() { ssh "${SSHO[@]}" "$AN" "$@"; }
+GSTATS=""; RID=""; RERUN_NOTE=""; E2E=""; KC=""
+
+ratchet() { # status pass regressions new
+  local pr="$2/462" m=full; [ "$MODE" = full ] || { pr="$2/partial"; m="partial(2n-focus)"; }
+  printf '%s\t%s\t%s\tregressions=%s\tnew=%s\tmode=%s\tstatus=%s\tdir=%s\n' "$DATE" "$S8" "$pr" "$3" "$4" \
+    "$m" "$1" "$(basename "$OUT")" >> "$NB/ratchet.log"
+}
+teardown() {
+  [ -n "$RID" ] || return 0
+  say "teardown run $RID"
+  "$H/run.sh" teardown --server-host "$SN" --agent-host "$AN" --run-id "$RID" > "$OUT/cluster-teardown.log" 2>&1
+  say "teardown rc=$? $(grep -E 'teardown (server|agent):' "$OUT/cluster-teardown.log" | tr '\n' ' ')"
+  RID=""
+}
+finish() { # status exit-code
+  local st=$1 rc=$2 line pass=- reg=- new=- s
+  preguard_stop
+  if [ -s "$OUT/PREGUARD_TRIPPED" ]; then
+    meta PREGUARD_TRIP "$(head -c 600 "$OUT/PREGUARD_TRIPPED")"
+    # A trip after the main run completed only cuts the informational re-run short.
+    [ "$MAIN_DONE" = 1 ] || { st=stopped; rc=20; }
+  fi
+  teardown
+  meta STATUS "$st"; meta WALL "$(( ($(date +%s) - START) / 60 )) min"; meta GUARD_SUMMARY "${GSTATS:-n/a}"
+  if [ -s "$OUT/full/junit_01.xml" ]; then
+    # nightly-analyze.py reads slices/sNN/junit_01.xml and keeps only each slice's own specs, so the
+    # one full-run JUnit is linked once per slice: every spec is counted exactly once.
+    local j=junit_01.xml
+    if [ "$MODE" != full ]; then
+      # A --focus run lists every unfocused spec as skipped: drop those so they read as notrun.
+      python3 -I - "$OUT/full/junit_01.xml" "$OUT/full/junit_focus.xml" <<'PY'
+import sys, xml.etree.ElementTree as ET
+t = ET.parse(sys.argv[1])
+for suite in t.getroot().iter("testsuite"):
+    for tc in list(suite.findall("testcase")):
+        if tc.find("skipped") is not None or tc.get("status") == "skipped":
+            suite.remove(tc)
+t.write(sys.argv[2])
+PY
+      j=junit_focus.xml
+    fi
+    for s in $ALL; do mkdir -p "$OUT/slices/$s"; ln -sf "../../full/$j" "$OUT/slices/$s/junit_01.xml"; done
+    line=$(python3 -I "$T/nightly-analyze.py" "$OUT" "$NB" "$T" "$MODE" "$st" 2>>"$OUT/nightly.log")
+    say "analysis: $line"
+    pass=$(echo "$line" | grep -o 'PASS=[0-9]*' | cut -d= -f2); reg=$(echo "$line" | grep -o 'REGRESSIONS=[0-9]*' | cut -d= -f2)
+    new=$(echo "$line" | grep -o 'NEW=[0-9]*' | cut -d= -f2)
+    two_node_summary >> "$OUT/summary.md"
+  fi
+  ratchet "$st" "$pass" "$reg" "$new"
+  say "gates: $(python3 -I "$T/gates.py" "$NB" "$OUT/summary.md" 2>&1)"
+  say "DONE status=$st pass=$pass regressions=$reg new=$new -> $OUT/summary.md"
+  [ "$rc" = 0 ] && [ "${reg:-0}" != - ] && [ "${reg:-0}" -gt 0 ] && rc=1
+  exit "$rc"
+}
+two_node_summary() {
+  echo
+  echo "## Two-node run"
+  echo
+  echo "- Topology: $SN (control plane + kubelet) + $AN (rustkube agent); one cluster for all specs; CNI profile conformance."
+  echo "- ginkgo --procs=$PROCS; [Serial] specs ran alone after the parallel ones (upstream behaviour)."
+  echo "- Main run: $(grep -o 'Ran [0-9]* of [0-9]* Specs in [0-9.]* seconds' "$OUT/full/ginkgo.log" 2>/dev/null | tail -1); $(grep -E '^(SUCCESS|FAIL)!' "$OUT/full/ginkgo.log" 2>/dev/null | tail -1)"
+  if [ -s "$OUT/rerun/junit_01.xml" ]; then
+    echo "- Informational re-run of the main run's failures, alone (--procs 1); the counted result above is the main run:"
+    python3 -I - "$OUT/rerun/junit_01.xml" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+for tc in ET.parse(sys.argv[1]).getroot().iter("testcase"):
+    n = re.sub(r"^\[It\] ", "", tc.get("name", ""))
+    if "[Conformance]" not in n: continue
+    bad = tc.find("failure") is not None or tc.find("error") is not None
+    skip = tc.find("skipped") is not None or tc.get("status") == "skipped"
+    print(f"  - {'skipped' if skip else 'FAILED again' if bad else 'passed alone (not reproduced on the re-run: flaky, load- or placement-dependent)'}: {n}")
+PY
+  elif [ -n "$RERUN_NOTE" ]; then
+    echo "- Re-run of failures: $RERUN_NOTE"
+  fi
+}
+preguard_watch() { # background: every 15 s; fail closed after 6 unreadable reads in a row
+  local r rc fails=0 n=0
+  while [ ! -e "$OUT/.preguard.stop" ]; do
+    r=$(python3 -I "$T/preguard.py" check "$PG_BASE" --unit "$UNIT" 2>&1); rc=$?
+    n=$((n + 1)); [ $((n % 20)) = 0 ] && say "preguard $r"
+    if [ $rc = 30 ]; then fails=$((fails + 1)); [ $fails -ge 6 ] && { rc=20; r="TRIP journal unreadable 6x: $r"; }; else fails=0; fi
+    if [ $rc = 20 ]; then
+      echo "$r" > "$OUT/PREGUARD_TRIPPED"; say "PREGUARD $r"
+      ssn "sudo -n pkill -TERM -x ginkgo; sudo -n pkill -TERM -x e2e.test" 2>/dev/null
+      [ -n "$ON_TRIP" ] && { say "on-trip: $ON_TRIP"; bash -c "$ON_TRIP" 2>&1 | tail -3; }
+      return 0
+    fi
+    sleep 15
+  done
+}
+preguard_start() {
+  [ "$GUARD_ON" = 1 ] || { meta PREGUARD off; return 0; }
+  PG_BASE=$(python3 -I "$T/preguard.py" arm --unit "$UNIT") || { say "preguard arm failed: $PG_BASE"; finish preguard-arm-failed 4; }
+  meta PREGUARD_BASELINE "$PG_BASE"; say "preguard armed: $PG_BASE"
+  preguard_watch & PG_PID=$!
+}
+preguard_stop() {
+  [ -n "$PG_PID" ] || return 0
+  touch "$OUT/.preguard.stop"; kill "$PG_PID" 2>/dev/null; wait "$PG_PID" 2>/dev/null; PG_PID=""
+}
+tripped() { [ -s "$OUT/PREGUARD_TRIPPED" ]; }
+on_trip() { # main|rerun
+  pull_out "$1"
+  [ "$1" = rerun ] && { RERUN_NOTE="cut short by the pre-emptive guard"; finish complete 0; }
+  finish stopped 20
+}
+guard_check() { # -> 0 ok / 10 pause / 20 stop
+  [ "$GUARD_ON" = 1 ] || return 0
+  local g rc; g=$(bash "$T/guard.sh"); rc=$?; GSTATS="last: $g"; say "guard $g rc=$rc"; return $rc
+}
+stop_run() {
+  say "GUARD STOP: $GSTATS"
+  ssn "sudo -n pkill -TERM -x ginkgo; sudo -n pkill -TERM -x e2e.test" 2>/dev/null
+  pull_out main; finish stopped 20
+}
+guard() {
+  guard_check; local rc=$?
+  [ $rc = 20 ] && stop_run
+  if [ $rc = 10 ]; then
+    say "guard: pausing until slow applies < $RESUME_SLOW"
+    while :; do
+      sleep 60; guard_check; rc=$?
+      [ $rc = 20 ] && stop_run
+      c=$(echo "$GSTATS" | grep -o 'slow5m=[0-9]*' | cut -d= -f2)
+      [ "${c:-999}" -lt "$RESUME_SLOW" ] && { say "guard released"; break; }
+    done
+  fi
+}
+pull_out() { # main|rerun
+  local d=$C/2n-$S8/$1 dst=$OUT/$([ "$1" = main ] && echo full || echo rerun) x
+  ssn "test -d $d && sudo -n tar czf $C/2n-$S8-$1.tgz -C $d . && sudo -n chown \$(id -un): $C/2n-$S8-$1.tgz" || return 0
+  ionice -c3 scp -q -l 20000 "${SSHO[@]}" -o ServerAliveCountMax=6 "$SN:$C/2n-$S8-$1.tgz" "$OUT/$1.tgz" || { say "pull $1 failed"; return 1; }
+  mkdir -p "$dst" && tar xzf "$OUT/$1.tgz" -C "$dst" && rm -f "$OUT/$1.tgz"
+}
+trap 'say "signal: tearing down"; preguard_stop; teardown; exit 130' TERM INT HUP
+
+say "nightly-2n @ $S8: server=$SN agent=$AN procs=$PROCS NR_BASE=$NR_BASE"
+
+# --- (b) binaries
+BIN=""; BINS="rustkube-server-single rustkube rustkube-anchor rustkube-rt rustkube-launch"
+deadline=$(( $(date +%s) + WAIT_MIN * 60 ))
+while :; do
+  for d in "${BIN_DIRS[@]}"; do
+    ok=1; for b in $BINS; do grep -qE "  $b\$" "$d/SHA256SUMS" 2>/dev/null || ok=0; done
+    [ $ok = 1 ] && (cd "$d" && sha256sum -c --quiet SHA256SUMS) >/dev/null 2>&1 && { BIN=$d; break 2; }
+  done
+  [ "$(date +%s)" -lt "$deadline" ] || break
+  sleep 60
+done
+[ -n "$BIN" ] || { say "no verified binaries for $S8 in: ${BIN_DIRS[*]}"; finish no-binaries 3; }
+say "binaries: $BIN"; meta BUILD "$BIN"; cp "$BIN/SHA256SUMS" "$OUT/SHA256SUMS"
+meta SERVER_SHA "$(grep ' rustkube-server-single$' "$BIN/SHA256SUMS" | cut -c1-64)"
+
+# --- (c) guard, preflight, stage
+guard
+preguard_start
+for n in "$SN" "$AN"; do
+  pre=$(ssh "${SSHO[@]}" "$n" "uname -r; (. /etc/os-release && echo \"\$PRETTY_NAME\"); pgrep -x rustkube-server >/dev/null && echo BUSY_RK; pgrep -x e2e.test >/dev/null && echo BUSY_E2E; systemctl is-active -q k3s && echo K3S_ACTIVE; systemctl list-units --no-legend 'rk2n-*' | grep -q . && echo BUSY_RK2N; true" 2>&1) \
+    || { say "node $n unreachable: $pre"; finish node-unreachable 4; }
+  echo "$pre" | grep -qE 'BUSY_|K3S_ACTIVE' && { say "node $n not idle: $(echo "$pre" | tr '\n' ' ')"; finish node-busy 4; }
+  [ "$n" = "$SN" ] && { meta KERNEL "$(echo "$pre" | sed -n 1p)"; meta OS "$(echo "$pre" | sed -n 2p)"; }
+done
+TB=$OUT/.rkbin-$S8.tar.xz
+(cd "$BIN" && ionice -c3 tar -cJf "$TB" $BINS SHA256SUMS)
+P=/opt/rk-2n-$S8/bin
+for n in "$SN" "$AN"; do
+  if ! ssh "${SSHO[@]}" "$n" "cd $P 2>/dev/null && sha256sum -c --quiet SHA256SUMS" >/dev/null 2>&1; then
+    ionice -c3 scp -q -l 20000 "${SSHO[@]}" -o ServerAliveCountMax=6 "$TB" "$n:/var/tmp/rkbin-2n-$S8.tar.xz" || finish stage-failed 4
+    ssh "${SSHO[@]}" "$n" "set -e; sudo -n rm -rf $P; sudo -n mkdir -p $P; sudo -n tar -xJf /var/tmp/rkbin-2n-$S8.tar.xz -C $P; sudo -n chown -R root:root /opt/rk-2n-$S8; cd $P; sha256sum -c --quiet SHA256SUMS; rm -f /var/tmp/rkbin-2n-$S8.tar.xz; if [ -e /sys/fs/selinux/enforce ]; then sudo -n chcon -R -t bin_t $P; fi" \
+      || { say "binary stage/verify failed on $n"; finish stage-failed 4; }
+  fi
+  ionice -c3 scp -q "${SSHO[@]}" "$T/setup-node.sh" "$n:/var/tmp/rk-setup-node.sh" && ssh "${SSHO[@]}" "$n" "bash /var/tmp/rk-setup-node.sh >/dev/null && echo SETUP_OK" | grep -q SETUP_OK \
+    || { say "node setup failed on $n"; finish setup-failed 4; }
+done
+rm -f "$TB"
+tripped && finish stopped 20
+say "staged $S8 on both nodes"
+DNS_IP=$(python3 -I -c "import sys; sys.path.insert(0, '$H'); import two_node_cluster as t; print(t.DEFAULT_CLUSTER_DNS)")
+sed "s/\"clusterIP\": \"[0-9.]*\"/\"clusterIP\": \"$DNS_IP\"/" "$T/coredns.json" > "$OUT/coredns-2n.json"
+grep -q "\"clusterIP\": \"$DNS_IP\"" "$OUT/coredns-2n.json" || { say "coredns.json has no clusterIP to rewrite"; finish setup-failed 4; }
+ionice -c3 scp -q "${SSHO[@]}" "$OUT/coredns-2n.json" "$SN:$C/coredns-2n.json" || finish stage-failed 4
+cat > "$OUT/run-2n-e2e.sh" <<'EOS'
+#!/usr/bin/env bash
+# Root, detached: run-2n-e2e.sh <out-dir> <kubeconfig> <procs> <focus-file> <suite-timeout-min>
+set -uo pipefail
+C=/var/tmp/rk-conf-nightly; O=$1; KC=$2; N=$3; F=$(cat "$4"); TM=$5
+rm -rf "$O"; mkdir -p "$O"; echo $$ > "$O.pid"
+T=$C/kt/kubernetes/test/bin
+cd "$O"
+export PATH=$C/upstream/bin:$PATH HOME=/root
+timeout -k 120 $((TM + 5))m "$T/ginkgo" --procs="$N" --timeout="${TM}m" --no-color --poll-progress-after=20m \
+  --focus="$F" "$T/e2e.test" -- \
+  --kubeconfig="$KC" --provider=skeleton --kubectl-path="$C/upstream/bin/kubectl" \
+  --report-dir="$O" --e2e-output-dir="$O" --allowed-not-ready-nodes=0 > "$O/ginkgo.log" 2>&1
+echo "EXIT=$?" >> "$O/ginkgo.log"
+touch "$O.done"
+EOS
+ionice -c3 scp -q "${SSHO[@]}" "$OUT/run-2n-e2e.sh" "$SN:$C/run-2n-e2e.sh" || finish stage-failed 4
+
+# --- (d) cluster up, CoreDNS, main run
+RCONF=${RK_2N_RESOLV_CONF:-}
+[ -n "$RCONF" ] || { ssn "test -s /run/systemd/resolve/resolv.conf" && RCONF=/run/systemd/resolve/resolv.conf; }
+"$H/run.sh" up --server-host "$SN" --agent-host "$AN" --server-bin-dir "$P" --agent-bin-dir "$P" \
+  --server-cni-bin-dir "$C/cni" --agent-cni-bin-dir "$C/cni" --kubectl "$C/upstream/bin/kubectl" \
+  --cni-profile conformance ${RCONF:+--resolv-conf "$RCONF"} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1
+urc=$?
+RID=$(grep -oE 'run id [a-z0-9]{8}' "$OUT/cluster-up.log" | head -1 | cut -d' ' -f3)
+grep -E 'PASS|FAIL' "$OUT/cluster-up.log" | cut -c1-200
+[ $urc = 0 ] && [ -n "$RID" ] || { say "cluster up failed rc=$urc"; finish cluster-up-failed 4; }
+meta RUN_ID "$RID"
+KC=/var/lib/rk-two-node/rk2n-$RID-server/server-data/admin.kubeconfig
+K="sudo -n $C/upstream/bin/kubectl --kubeconfig $KC"
+ssn "$K apply -f $C/coredns-2n.json >/dev/null && for i in \$(seq 1 90); do [ \"\$($K get pods -n kube-system -l k8s-app=kube-dns -o jsonpath='{.items[*].status.containerStatuses[*].ready}' 2>/dev/null)\" = true ] && exit 0; sleep 2; done; exit 1" \
+  || { say "CoreDNS not Ready"; finish coredns-failed 4; }
+ssn "$K get nodes -o wide; $K get pods -A -o wide" > "$OUT/cluster.txt" 2>&1
+say "cluster $RID up: $(grep -c ' Ready ' "$OUT/cluster.txt") Ready nodes; CoreDNS ready"
+guard; tripped && finish stopped 20
+run_e2e() { # main|rerun focus timeout-min procs max-polls
+  local d=$C/2n-$S8/$1 w
+  # The focus travels as a file: spec names contain quotes.
+  printf '%s' "$2" > "$OUT/focus-$1.txt"
+  ionice -c3 scp -q "${SSHO[@]}" "$OUT/focus-$1.txt" "$SN:$C/focus-2n-$S8-$1.txt" || { say "$1 focus stage failed"; return 1; }
+  ssn "sudo -n mkdir -p $C/2n-$S8 && sudo -n rm -f $d.pid $d.done && sudo -n setsid -f nohup bash $C/run-2n-e2e.sh $d $KC $4 $C/focus-2n-$S8-$1.txt $3 >/dev/null 2>&1 </dev/null; for i in \$(seq 1 15); do [ -s $d.pid ] && exit 0; sleep 1; done; exit 1" \
+    || { say "$1 launch failed"; return 1; }
+  say "$1 run launched (procs=$4, timeout ${3}m)"
+  for w in $(seq 1 "$5"); do
+    ssn "timeout 300 tail --pid=\$(cat $d.pid) -f /dev/null; test -e $d.done" && { tripped && on_trip "$1"; return 0; }
+    tripped && on_trip "$1"
+    guard_check; [ $? = 20 ] && stop_run
+  done
+  say "$1 run did not finish in time"; ssn "sudo -n pkill -TERM -x ginkgo; sudo -n pkill -TERM -x e2e.test" 2>/dev/null; sleep 30; return 1
+}
+run_e2e main "$FOCUS" 225 "$PROCS" 50
+MAINRC=$?
+pull_out main || finish pull-failed 4
+say "main: $(grep -o 'Ran [0-9]* of [0-9]* Specs in [0-9.]* seconds' "$OUT/full/ginkgo.log" | tail -1) $(tail -1 "$OUT/full/ginkgo.log")"
+[ $MAINRC = 0 ] && [ -s "$OUT/full/junit_01.xml" ] || finish incomplete 4
+MAIN_DONE=1
+
+# --- (e) informational re-run of the failures (never counted)
+if [ "$RERUN" = 1 ]; then
+  F=$(python3 -I - "$OUT/full/junit_01.xml" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+names = []
+for tc in ET.parse(sys.argv[1]).getroot().iter("testcase"):
+    n = re.sub(r"^\[It\] ", "", tc.get("name", ""))
+    if "[Conformance]" in n and (tc.find("failure") is not None or tc.find("error") is not None):
+        names.append(n)
+print(len(names)); print("|".join(re.escape(n) for n in names))
+PY
+)
+  nf=$(echo "$F" | head -1)
+  if [ "$nf" = 0 ]; then RERUN_NOTE="none needed (no failures)"
+  elif [ "$nf" -gt 25 ]; then RERUN_NOTE="skipped ($nf failures > 25)"
+  else
+    guard; run_e2e rerun "$(echo "$F" | sed -n 2p)" 40 1 9 && pull_out rerun || RERUN_NOTE="re-run did not complete"
+  fi
+fi
+finish complete 0
