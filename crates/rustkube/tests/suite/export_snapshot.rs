@@ -627,6 +627,8 @@ fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv() {
     let exp = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&etcd_id),
