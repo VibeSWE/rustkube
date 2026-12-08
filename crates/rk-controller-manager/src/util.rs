@@ -3,7 +3,7 @@
 //! `k8s.io/apimachinery/pkg/util/intstr`, and `k8s.io/apimachinery/pkg/util/rand`.
 
 use core::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::BTreeMap;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
@@ -20,16 +20,12 @@ use crate::resource::{ApiKind, Kube};
 
 /// Default bounded capacity of the asynchronous Event recorder channel.
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
-/// Maximum LRU entries kept by [`EventCorrelator`] (upstream
-/// `client-go/tools/record/events_cache.go:36` `maxLruCacheEntries`).
-pub const MAX_EVENT_CORRELATOR_ENTRIES: usize = 4096;
-/// Distinct messages per `(source, involvedObject, type, reason, reporting*)`
-/// within [`DEFAULT_AGGREGATE_INTERVAL_SECS`] before aggregation kicks in
-/// (`client-go/tools/record/events_cache.go:40`).
-pub const DEFAULT_AGGREGATE_MAX_EVENTS: usize = 10;
-/// Rolling aggregation window in seconds
-/// (`client-go/tools/record/events_cache.go:41`).
-pub const DEFAULT_AGGREGATE_INTERVAL_SECS: i64 = 600;
+// The `client-go/tools/record` correlator lives in `rk-event-record`, shared with the kubelet.
+use rk_event_record::{BoundedCache, next_event_unix_nano};
+pub use rk_event_record::{
+    CorrelatedEvent, DEFAULT_AGGREGATE_INTERVAL_SECS, DEFAULT_AGGREGATE_MAX_EVENTS,
+    EventCorrelationKey, EventCorrelator, MAX_EVENT_CORRELATOR_ENTRIES,
+};
 /// Upstream `defaultSpamBurst` (`client-go/tools/record/events_cache.go:47`):
 /// burst of 25 events allowed per `(source, involvedObject, type)`.
 pub const DEFAULT_SPAM_BURST: u32 = 25;
@@ -131,333 +127,6 @@ impl EventSourceObjectSpamFilter {
         };
         self.buckets.insert(key, bucket);
         filtered
-    }
-}
-
-/// Exact-match correlation key (`client-go/tools/record/events_cache.go:52-67`
-/// `getEventKey`).
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct ExactEventKey {
-    component: String,
-    host: String,
-    kind: String,
-    namespace: String,
-    name: String,
-    field_path: String,
-    uid: String,
-    api_version: String,
-    event_type: String,
-    reason: String,
-    message: String,
-}
-
-impl ExactEventKey {
-    fn from_event(ev: &Event) -> Self {
-        Self {
-            component: ev.source.component.clone(),
-            host: ev.source.host.clone(),
-            kind: ev.involved_object.kind.clone(),
-            namespace: ev.involved_object.namespace.clone(),
-            name: ev.involved_object.name.clone(),
-            field_path: ev.involved_object.field_path.clone(),
-            uid: ev.involved_object.uid.clone(),
-            api_version: ev.involved_object.api_version.clone(),
-            event_type: ev.type_.clone(),
-            reason: ev.reason.clone(),
-            message: ev.message.clone(),
-        }
-    }
-}
-
-/// Reason-level aggregation key (`client-go/tools/record/events_cache.go:163-178`
-/// `EventAggregatorByReasonFunc`).
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct AggregateEventKey {
-    component: String,
-    host: String,
-    kind: String,
-    namespace: String,
-    name: String,
-    uid: String,
-    api_version: String,
-    event_type: String,
-    reason: String,
-    reporting_component: String,
-    reporting_instance: String,
-}
-
-impl AggregateEventKey {
-    fn from_event(ev: &Event) -> Self {
-        Self {
-            component: ev.source.component.clone(),
-            host: ev.source.host.clone(),
-            kind: ev.involved_object.kind.clone(),
-            namespace: ev.involved_object.namespace.clone(),
-            name: ev.involved_object.name.clone(),
-            uid: ev.involved_object.uid.clone(),
-            api_version: ev.involved_object.api_version.clone(),
-            event_type: ev.type_.clone(),
-            reason: ev.reason.clone(),
-            reporting_component: ev.reporting_component.clone(),
-            reporting_instance: ev.reporting_instance.clone(),
-        }
-    }
-}
-
-/// Cache key identifying a correlated `core/v1` `Event` series in
-/// [`EventCorrelator`].
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct EventCorrelationKey(CorrelatorKeyKind);
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum CorrelatorKeyKind {
-    Exact(ExactEventKey),
-    Aggregate(AggregateEventKey),
-}
-
-#[derive(Clone, Debug)]
-struct AggregateRecord {
-    local_keys: HashSet<String>,
-    last_timestamp: Time,
-}
-
-#[derive(Clone, Debug)]
-struct EventLog {
-    count: i32,
-    first_timestamp: Time,
-    name: String,
-    resource_version: String,
-}
-
-/// Bounded LRU-evicting map (FIFO/touch order via generation stamps) so the
-/// correlator never grows unboundedly.
-#[derive(Debug)]
-struct BoundedCache<K, V> {
-    max_entries: usize,
-    seq: u64,
-    map: HashMap<K, (u64, V)>,
-    order: VecDeque<(u64, K)>,
-}
-
-impl<K: Clone + Eq + core::hash::Hash, V> BoundedCache<K, V> {
-    fn new(max_entries: usize) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            seq: 0,
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    fn get(&self, key: &K) -> Option<&V> {
-        self.map.get(key).map(|(_, v)| v)
-    }
-
-    fn insert(&mut self, key: K, val: V) {
-        self.seq = self.seq.wrapping_add(1);
-        let stamp = self.seq;
-        self.map.insert(key.clone(), (stamp, val));
-        self.order.push_back((stamp, key));
-        while self.map.len() > self.max_entries {
-            let Some((old_stamp, old_key)) = self.order.pop_front() else {
-                break;
-            };
-            if self
-                .map
-                .get(&old_key)
-                .is_some_and(|(cur_stamp, _)| *cur_stamp == old_stamp)
-            {
-                self.map.remove(&old_key);
-            }
-        }
-        // Periodically compact superseded order entries.
-        if self.order.len() > self.max_entries.saturating_mul(4) {
-            self.order
-                .retain(|(g, k)| self.map.get(k).is_some_and(|(cur_stamp, _)| cur_stamp == g));
-        }
-    }
-}
-
-/// Result of correlating an outgoing `core/v1` `Event` via [`EventCorrelator`].
-#[derive(Clone, Debug)]
-pub struct CorrelatedEvent {
-    /// Correlation key to pass back to [`EventCorrelator::update_state`] once
-    /// the server write commits.
-    pub key: EventCorrelationKey,
-    /// Event ready for create (when `patch` is `None`) or create-fallback on
-    /// 404 (when `patch` is `Some`).
-    pub event: Event,
-    /// JSON merge patch (`count`, `lastTimestamp`, `message`) when updating an
-    /// already-recorded Event (`event.count > 1`), or `None` on first
-    /// occurrence.
-    pub patch: Option<Vec<u8>>,
-}
-
-/// Upstream `client-go/tools/record.EventCorrelator`
-/// (`k8s.io/client-go/tools/record/events_cache.go:242-526`): aggregates
-/// repetitive similar messages and deduplicates identical `core/v1` `Event`s
-/// into a single server-side object with incrementing `count` and updated
-/// `lastTimestamp` (preserving `firstTimestamp` and leaving `series` unset).
-#[derive(Debug)]
-pub struct EventCorrelator {
-    max_aggregate_events: usize,
-    aggregate_interval_secs: i64,
-    aggregates: BoundedCache<AggregateEventKey, AggregateRecord>,
-    logs: BoundedCache<EventCorrelationKey, EventLog>,
-}
-
-impl Default for EventCorrelator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EventCorrelator {
-    /// Creates an [`EventCorrelator`] with upstream defaults
-    /// (`maxLruCacheEntries = 4096`, `defaultAggregateMaxEvents = 10`,
-    /// `defaultAggregateIntervalInSeconds = 600`).
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_limits(
-            MAX_EVENT_CORRELATOR_ENTRIES,
-            DEFAULT_AGGREGATE_MAX_EVENTS,
-            DEFAULT_AGGREGATE_INTERVAL_SECS,
-        )
-    }
-
-    /// Creates an [`EventCorrelator`] with explicit cache and aggregation
-    /// limits (useful for unit tests).
-    #[must_use]
-    pub fn with_limits(
-        max_entries: usize,
-        max_aggregate_events: usize,
-        aggregate_interval_secs: i64,
-    ) -> Self {
-        Self {
-            max_aggregate_events: max_aggregate_events.max(1),
-            aggregate_interval_secs: aggregate_interval_secs.max(1),
-            aggregates: BoundedCache::new(max_entries),
-            logs: BoundedCache::new(max_entries),
-        }
-    }
-
-    /// Correlates `new_event` (`events_cache.go:510-520` `EventCorrelate`).
-    ///
-    /// First occurrence returns `patch: None` (`count == 1`). Subsequent
-    /// occurrences of the same key reuse the existing object's `metadata.name`,
-    /// `metadata.resourceVersion` and `firstTimestamp`, increment `count`,
-    /// update `lastTimestamp`, and return a JSON merge patch matching upstream
-    /// `eventLogger.eventObserve` (`events_cache.go:327-370`).
-    pub fn correlate(&mut self, event: Event) -> CorrelatedEvent {
-        let (mut event, key) = self.aggregate(event);
-        let patch = if let Some(last) = self.logs.get(&key).cloned() {
-            if last.count > 0 {
-                event.metadata.name = last.name;
-                event.metadata.resource_version = last.resource_version;
-                event.first_timestamp = last.first_timestamp;
-                event.count = last.count.saturating_add(1);
-                event.series = None;
-                let mut ts = Vec::with_capacity(24);
-                event.last_timestamp.write_rfc3339(&mut ts);
-                let ts_str = String::from_utf8(ts).unwrap_or_default();
-                let mut patch_map = serde_json::Map::new();
-                patch_map.insert("count".to_owned(), serde_json::Value::from(event.count));
-                patch_map.insert(
-                    "lastTimestamp".to_owned(),
-                    serde_json::Value::String(ts_str),
-                );
-                patch_map.insert(
-                    "message".to_owned(),
-                    serde_json::Value::String(event.message.clone()),
-                );
-                serde_json::to_vec(&serde_json::Value::Object(patch_map)).ok()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        self.logs.insert(
-            key.clone(),
-            EventLog {
-                count: event.count,
-                first_timestamp: event.first_timestamp,
-                name: event.metadata.name.clone(),
-                resource_version: event.metadata.resource_version.clone(),
-            },
-        );
-        CorrelatedEvent { key, event, patch }
-    }
-
-    /// Updates cached `name`, `resourceVersion`, `firstTimestamp`, and `count`
-    /// from the Event returned by the server (`events_cache.go:373-387`
-    /// `updateState`).
-    pub fn update_state(&mut self, key: EventCorrelationKey, saved: &Event) {
-        self.logs.insert(
-            key,
-            EventLog {
-                count: saved.count,
-                first_timestamp: saved.first_timestamp,
-                name: saved.metadata.name.clone(),
-                resource_version: saved.metadata.resource_version.clone(),
-            },
-        );
-    }
-
-    fn aggregate(&mut self, event: Event) -> (Event, EventCorrelationKey) {
-        let exact_key =
-            EventCorrelationKey(CorrelatorKeyKind::Exact(ExactEventKey::from_event(&event)));
-        let agg_key = AggregateEventKey::from_event(&event);
-        let now = event.last_timestamp;
-        let mut record =
-            self.aggregates
-                .get(&agg_key)
-                .cloned()
-                .unwrap_or_else(|| AggregateRecord {
-                    local_keys: HashSet::new(),
-                    last_timestamp: Time::ZERO,
-                });
-        let elapsed = now
-            .unix_seconds()
-            .saturating_sub(record.last_timestamp.unix_seconds());
-        if record.last_timestamp.is_zero() || elapsed > self.aggregate_interval_secs {
-            record.local_keys.clear();
-        }
-        record.local_keys.insert(event.message.clone());
-        record.last_timestamp = now;
-        let should_aggregate = record.local_keys.len() >= self.max_aggregate_events;
-        if should_aggregate {
-            // Keep the local-key set bounded below max, matching `events_cache.go:278`.
-            if let Some(victim) = record.local_keys.iter().next().cloned() {
-                record.local_keys.remove(&victim);
-            }
-        }
-        self.aggregates.insert(agg_key.clone(), record);
-        if !should_aggregate {
-            return (event, exact_key);
-        }
-        // Upstream `events_cache.go:282-296`: aggregate Event omits
-        // `reportingComponent` / `reportingInstance` and uses `<object>.<hex UnixNano>`.
-        let base_nanos = now
-            .unix_seconds()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(i64::from(now.nanos()));
-        let agg_nanos = next_event_unix_nano(base_nanos);
-        let mut combined = Event::default();
-        combined.metadata.name = format!("{}.{:x}", event.involved_object.name, agg_nanos);
-        combined.metadata.namespace = event.metadata.namespace;
-        combined.count = 1;
-        combined.first_timestamp = now;
-        combined.last_timestamp = now;
-        combined.involved_object = event.involved_object;
-        combined.message = format!("(combined from similar events): {}", event.message);
-        combined.type_ = event.type_;
-        combined.reason = event.reason;
-        combined.source = event.source;
-        (
-            combined,
-            EventCorrelationKey(CorrelatorKeyKind::Aggregate(agg_key)),
-        )
     }
 }
 
@@ -569,7 +238,6 @@ impl<C, S> ControllerContext<C, S> {
 }
 
 static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
-static LAST_EVENT_UNIX_NANO: AtomicU64 = AtomicU64::new(0);
 static PROCESS_EVENT_SALT: OnceLock<u64> = OnceLock::new();
 
 fn process_event_salt() -> u64 {
@@ -587,30 +255,6 @@ fn process_event_salt() -> u64 {
 
 fn event_entropy(seq: u64, salt: u64) -> u64 {
     std::collections::hash_map::RandomState::new().hash_one((std::process::id(), salt, seq))
-}
-
-/// Returns `candidate_nanos` when strictly newer than the last event timestamp,
-/// otherwise bumps by +1ns so two distinct events emitted in the same frozen
-/// manual-clock instant still carry distinct `<object>.<hex UnixNano>` names.
-fn next_event_unix_nano(candidate_nanos: i64) -> i64 {
-    let cand = u64::try_from(candidate_nanos.max(0)).unwrap_or(0);
-    let mut prev = LAST_EVENT_UNIX_NANO.load(AtomicOrdering::Relaxed);
-    loop {
-        let next = if cand > prev {
-            cand
-        } else {
-            prev.saturating_add(1)
-        };
-        match LAST_EVENT_UNIX_NANO.compare_exchange_weak(
-            prev,
-            next,
-            AtomicOrdering::Relaxed,
-            AtomicOrdering::Relaxed,
-        ) {
-            Ok(_) => return i64::try_from(next).unwrap_or(i64::MAX),
-            Err(actual) => prev = actual,
-        }
-    }
 }
 
 /// RFC 1123 DNS subdomain check (`apimachinery/pkg/util/validation.IsDNS1123Subdomain`).
