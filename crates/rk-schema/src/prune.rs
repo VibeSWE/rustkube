@@ -51,20 +51,21 @@ enum GuideState {
     EmptyNestedObjects,
 }
 
-#[derive(Clone, Debug)]
-enum PathStep {
-    Field(String),
-    Index(usize),
-}
-
 struct SchemaParseGuide<'a> {
     schema: &'a CompiledSchema,
     mode: FieldValidation,
     states: Vec<GuideState>,
-    path: Vec<PathStep>,
+    /// Current diagnostic path rendered flat (`.spec.items[0].name`): each step appends
+    /// `.key` or `[i]`, so no per-field `String` is ever allocated on the decode path.
+    path: String,
+    /// `path.len()` before each pushed step; popping a step truncates back to it.
+    path_marks: Vec<usize>,
     diagnostics: Vec<FieldDiagnostic>,
     diagnostic_bytes: usize,
 }
+
+/// Initial capacity of `SchemaParseGuide::path` (deeper paths grow it amortized).
+const PATH_INITIAL_CAPACITY: usize = 256;
 
 impl<'a> SchemaParseGuide<'a> {
     fn new(schema: &'a CompiledSchema, mode: FieldValidation) -> Self {
@@ -73,50 +74,68 @@ impl<'a> SchemaParseGuide<'a> {
             node: schema.root(),
             is_root: schema.crd_root,
         });
-        #[cfg(test)]
-        note_path_alloc(); // `path: Vec::with_capacity(16)` below.
+        // `Ignore` never records a diagnostic, so it never tracks (or allocates) a path.
+        let (path, path_marks) = if mode == FieldValidation::Ignore {
+            (String::new(), Vec::new())
+        } else {
+            #[cfg(test)]
+            {
+                note_path_alloc();
+                note_path_alloc();
+            }
+            (
+                String::with_capacity(PATH_INITIAL_CAPACITY),
+                Vec::with_capacity(16),
+            )
+        };
         Self {
             schema,
             mode,
             states,
-            path: Vec::with_capacity(16),
+            path,
+            path_marks,
             diagnostics: Vec::new(),
             diagnostic_bytes: 0,
         }
     }
 
     fn format_field_path(&self, key: &str) -> String {
-        let mut out = String::new();
-        for step in &self.path {
-            match step {
-                PathStep::Field(f) => {
-                    out.push('.');
-                    out.push_str(f);
-                }
-                PathStep::Index(i) => {
-                    use std::fmt::Write as _;
-                    #[allow(clippy::let_underscore_must_use)]
-                    let _ = write!(out, "[{i}]");
-                }
-            }
-        }
+        let mut out =
+            String::with_capacity(self.path.len().saturating_add(1).saturating_add(key.len()));
+        out.push_str(&self.path);
         out.push('.');
         out.push_str(key);
         out
     }
 
-    /// Pushes one diagnostic path step.
-    fn push_path(&mut self, step: PathStep) {
+    /// Pushes a `.key` path step.
+    fn push_path_field(&mut self, key: &str) {
         #[cfg(test)]
-        {
-            if self.path.len() == self.path.capacity() {
-                note_path_alloc();
-            }
-            if matches!(&step, PathStep::Field(f) if !f.is_empty()) {
-                note_path_alloc();
-            }
+        let caps = (self.path.capacity(), self.path_marks.capacity());
+        self.path_marks.push(self.path.len());
+        self.path.push('.');
+        self.path.push_str(key);
+        #[cfg(test)]
+        note_path_growth(caps, (self.path.capacity(), self.path_marks.capacity()));
+    }
+
+    /// Pushes an `[index]` path step.
+    fn push_path_index(&mut self, index: usize) {
+        use std::fmt::Write as _;
+        #[cfg(test)]
+        let caps = (self.path.capacity(), self.path_marks.capacity());
+        self.path_marks.push(self.path.len());
+        #[allow(clippy::let_underscore_must_use)]
+        let _ = write!(self.path, "[{index}]");
+        #[cfg(test)]
+        note_path_growth(caps, (self.path.capacity(), self.path_marks.capacity()));
+    }
+
+    /// Pops the innermost path step (no-op on an empty path).
+    fn pop_path(&mut self) {
+        if let Some(mark) = self.path_marks.pop() {
+            self.path.truncate(mark);
         }
-        self.path.push(step);
     }
 
     fn record(&mut self, kind: DiagnosticKind, key: &str) {
@@ -160,7 +179,7 @@ impl ParseGuide for SchemaParseGuide<'_> {
         if let Some(next_state) = resolve_object_field(self.schema, cur, key) {
             self.states.push(next_state);
             if self.mode != FieldValidation::Ignore {
-                self.push_path(PathStep::Field(key.to_owned()));
+                self.push_path_field(key);
             }
             FieldAction::Keep
         } else {
@@ -176,7 +195,7 @@ impl ParseGuide for SchemaParseGuide<'_> {
     fn exit_object_field(&mut self) {
         self.states.pop();
         if self.mode != FieldValidation::Ignore {
-            self.path.pop();
+            self.pop_path();
         }
     }
 
@@ -189,14 +208,14 @@ impl ParseGuide for SchemaParseGuide<'_> {
         let next_state = resolve_array_item(self.schema, cur);
         self.states.push(next_state);
         if self.mode != FieldValidation::Ignore {
-            self.push_path(PathStep::Index(index));
+            self.push_path_index(index);
         }
     }
 
     fn exit_array_element(&mut self) {
         self.states.pop();
         if self.mode != FieldValidation::Ignore {
-            self.path.pop();
+            self.pop_path();
         }
     }
 
@@ -210,25 +229,25 @@ impl ParseGuide for SchemaParseGuide<'_> {
 
     fn enter_pruned_object_field(&mut self, key: &str) {
         if self.mode != FieldValidation::Ignore {
-            self.push_path(PathStep::Field(key.to_owned()));
+            self.push_path_field(key);
         }
     }
 
     fn exit_pruned_object_field(&mut self) {
         if self.mode != FieldValidation::Ignore {
-            self.path.pop();
+            self.pop_path();
         }
     }
 
     fn enter_pruned_array_element(&mut self, index: usize) {
         if self.mode != FieldValidation::Ignore {
-            self.push_path(PathStep::Index(index));
+            self.push_path_index(index);
         }
     }
 
     fn exit_pruned_array_element(&mut self) {
         if self.mode != FieldValidation::Ignore {
-            self.path.pop();
+            self.pop_path();
         }
     }
 }
@@ -460,6 +479,17 @@ thread_local! {
 #[cfg(test)]
 fn note_path_alloc() {
     PATH_TRACK_ALLOCS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+/// Test-only: counts one allocation per buffer whose capacity changed across a push.
+#[cfg(test)]
+fn note_path_growth(before: (usize, usize), after: (usize, usize)) {
+    if before.0 != after.0 {
+        note_path_alloc();
+    }
+    if before.1 != after.1 {
+        note_path_alloc();
+    }
 }
 
 #[cfg(test)]
