@@ -141,16 +141,23 @@ real host lives in this file):
    outside ``$HOME/rk-shadow/``). It is the blunt emergency stop; for a
    forensic, zero-writer-proven stop of the mirror use ``rollback``.
 9. ``watchdog-arm`` / ``watchdog-tick`` - the K3s-health kill switch, one
-   per voter host as the ``rk-shadow-watchdog`` user timer (every 30 s, no
-   sudo, no system unit). ``watchdog-arm`` records the K3s ``NRestarts``
-   baseline at soak start; each tick, with read-only ``systemctl show k3s``
-   / ``systemctl is-active k3s`` and the 1-minute load average, trips when
-   NRestarts changed, K3s is not ``active`` or load > 1.5 x cores (any
-   unreadable value trips too): it FIRST durably records the reason in
+   per voter host as the ``rk-shadow-watchdog`` user timer (fires every
+   10 s; full checks every 10 s for the first 15 min after the voter start,
+   then every 30 s; no sudo, no system unit). ``watchdog-arm`` records the
+   K3s ``NRestarts`` baseline and the K3s journal's ``apply request took
+   too long`` per-minute rate at soak start; each tick, with read-only
+   ``systemctl show k3s`` / ``systemctl is-active k3s``, the 1-minute load
+   average and ``journalctl -u k3s --since -60s``, trips when NRestarts
+   changed, K3s is not ``active``, load > 1.5 x cores, PRE-EMPTIVELY (before
+   K3s etcd loses its leader and restarts) when etcd logged any ``slow
+   fdatasync`` > 1 s or more than max(3 x baseline, 30) ``apply request took
+   too long`` lines in 60 s (any unreadable value trips too; the journal
+   after 6 consecutive failed reads): it FIRST durably records the reason
+   (with the matching journal counts and excerpt) in
    ``~/rk-shadow/watchdog/TRIPPED.json``, THEN stops every ``rk-shadow-*``
    voter / mirror / health unit of the host, and stops its OWN timer only
    once every one of them is proven inactive (otherwise the timer keeps
-   retrying every 30 s). ``check-health`` marks a sample unhealthy unless all
+   retrying every 10 s). ``check-health`` marks a sample unhealthy unless all
    3 watchdogs are armed, ticking and untripped, and ``soak-report`` FAILs on a
    trip recorded in the ledger or present on any host at report time.
 
@@ -189,6 +196,7 @@ import argparse
 import contextlib
 import dataclasses
 import datetime as _dt
+import decimal
 import errno
 import fcntl
 import hashlib
@@ -613,10 +621,38 @@ WATCHDOG_BASELINE = "baseline.json"
 WATCHDOG_HEARTBEAT = "heartbeat.json"
 WATCHDOG_TRIPPED = "TRIPPED.json"
 WATCHDOG_STOP_RESULT = "stop-result.json"
-#: The ONLY system-manager commands the harness ever runs, both READ-ONLY
-#: queries of the K3s unit (never start/stop/restart/reload/enable).
+#: ``{"voter_started_at": ts}``, rewritten by EVERY successful
+#: ``watchdog-arm`` (deploy arms right before it launches the host's voter).
+WATCHDOG_VOTER_START = "voter-start.json"
+#: Startup fast-tick cadence: the user timer fires every
+#: WATCHDOG_FAST_INTERVAL_SECS. During the first WATCHDOG_FAST_WINDOW_SECS
+#: after the voter start every firing runs the full check; afterwards a
+#: firing less than WATCHDOG_INTERVAL_SECS - WATCHDOG_FAST_INTERVAL_SECS / 2
+#: after the last heartbeat is a cheap no-op (:func:`watchdog_tick_due`), so
+#: the steady cadence is WATCHDOG_INTERVAL_SECS. A trip re-stops every firing.
+WATCHDOG_FAST_INTERVAL_SECS = 10
+WATCHDOG_FAST_WINDOW_SECS = 900
+#: Pre-emptive K3s etcd trigger (read-only ``journalctl -u k3s``): trip on
+#: ANY ``slow fdatasync`` that took strictly more than this many seconds ...
+WATCHDOG_FDATASYNC_MAX_SECS = 1.0
+#: ... or when the ``apply request took too long`` lines of the last
+#: K3S_JOURNAL_WINDOW_SECS exceed max(FACTOR x arm-time per-minute rate, FLOOR).
+WATCHDOG_APPLY_SLOW_FACTOR = 3
+WATCHDOG_APPLY_SLOW_FLOOR = 30
+K3S_JOURNAL_WINDOW_SECS = 60
+#: Default arm-time window sampled for the ``apply request took too long``
+#: baseline rate (``watchdog-arm --journal-baseline-secs``, 60..3600).
+K3S_JOURNAL_BASELINE_SECS = 300
+#: Consecutive failed journal probes (exit != 0, no system-journal access)
+#: tolerated before the watchdog fails closed (``k3s_journal_unreadable``):
+#: one transient journalctl hiccup never kills the soak, a blind trigger does.
+WATCHDOG_JOURNAL_MAX_FAILURES = 6
+#: The ONLY system-manager commands the harness ever runs, all READ-ONLY
+#: queries of the K3s unit (never start/stop/restart/reload/enable), plus the
+#: read-only K3s journal read of :func:`k3s_journal_argv`.
 K3S_NRESTARTS_ARGV = ("systemctl", "show", "k3s", "-p", "NRestarts", "--value")
 K3S_ACTIVE_ARGV = ("systemctl", "is-active", "k3s")
+K3S_JOURNAL_ARGV_PREFIX = ("journalctl", "-u", "k3s", "--since")
 WATCHDOG_DEFAULT_PYTHON = "/usr/bin/python3"
 #: Voter data lives strictly under `$HOME/<VOTER_DATA_ROOT>/`.
 VOTER_DATA_ROOT = "rk-shadow"
@@ -1983,7 +2019,12 @@ def build_parser() -> argparse.ArgumentParser:
     ks.add_argument("--dry-run", action="store_true", default=False, help="print the plan; change nothing")
     wa = sub.add_parser("watchdog-arm", help="(per host, at soak start) record the K3s NRestarts baseline")
     wa.add_argument("--home", default=None, help="this user's $HOME (state under <home>/rk-shadow/watchdog)")
-    wt = sub.add_parser("watchdog-tick", help="(per host, user timer every 30 s) K3s-health kill switch")
+    wa.add_argument("--journal-baseline-secs", type=int, default=K3S_JOURNAL_BASELINE_SECS, metavar="SECS",
+                    help="K3s journal window sampled for the `apply request took too long` baseline rate "
+                         f"(60..3600, default {K3S_JOURNAL_BASELINE_SECS})")
+    wt = sub.add_parser("watchdog-tick", help="(per host, user timer every 10 s: full check every 10 s for the "
+                                              "first 15 min after the voter start, then every 30 s) "
+                                              "K3s-health kill switch")
     wt.add_argument("--home", default=None, help="this user's $HOME (state under <home>/rk-shadow/watchdog)")
     wt.add_argument("--voter-unit", action="append", default=[], help="this host's voter unit (also stopped)")
     return parser
@@ -6284,9 +6325,143 @@ def k3s_state(env: Env) -> dict[str, Any]:
             "state": state or f"unreadable (is-active exited {rc2}: {err2.strip()[:100]})"}
 
 
-def watchdog_triggers(baseline: Any, k3s: dict[str, Any], host: dict[str, Any]) -> list[dict[str, str]]:
+def k3s_journal_argv(secs: int) -> list[str]:
+    """READ-ONLY ``journalctl -u k3s --since -<secs>s --no-pager`` (no
+    ``-q``: the "not seeing messages from other users" notice must reach
+    :func:`k3s_journal_probe`, a blind read is never an empty one)."""
+    return [*K3S_JOURNAL_ARGV_PREFIX, f"-{int(secs)}s", "--no-pager"]
+
+
+#: Go ``time.Duration`` text (etcd zap's ``"took":"1.623331246s"``):
+#: ``[-+]`` then one or more ``<decimal><unit>`` parts (``1m2.5s``).
+_GO_DURATION_PART_RE = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)")
+_GO_DURATION_UNIT_SECS = {"ns": decimal.Decimal("1e-9"), "us": decimal.Decimal("1e-6"),
+                          "µs": decimal.Decimal("1e-6"), "μs": decimal.Decimal("1e-6"),
+                          "ms": decimal.Decimal("1e-3"), "s": decimal.Decimal(1), "m": decimal.Decimal(60),
+                          "h": decimal.Decimal(3600)}
+_GO_DURATION = r"[-+]?(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:ns|us|µs|μs|ms|s|m|h))+"
+#: The ``took`` duration of an etcd log line in every shape K3s emits: zap
+#: JSON (``"took":"1.6s"``, also backslash-escaped inside another log
+#: line), zap console (``{"took": "1.6s"}``), logfmt (``took=1.6s``) and
+#: plain text (``took 1.6s``). Never ``expected-duration``.
+_ETCD_TOOK_RE = re.compile(r"\btook\b\\?[\"']?\s*[:=]?\s*\\?[\"']?\s*(" + _GO_DURATION + r")(?![A-Za-z0-9])")
+_SLOW_FDATASYNC_RE = re.compile(r"slow fdatasync", re.IGNORECASE)
+_APPLY_SLOW_RE = re.compile(r"apply request took too long", re.IGNORECASE)
+#: journalctl's notices for a read that cannot see the system journal (exit 0).
+K3S_JOURNAL_BLIND_MARKERS = ("not seeing messages from other users and the system", "No journal files were found",
+                             "insufficient permissions")
+WATCHDOG_JOURNAL_EXCERPT_LINES = 5
+WATCHDOG_JOURNAL_EXCERPT_CHARS = 400
+
+
+def parse_go_duration(text: str) -> Optional[decimal.Decimal]:
+    """Exact seconds of a Go ``time.Duration`` string (``1.6s``,
+    ``1250ms``, ``1m2s``, ``1.234567s``, ``800µs``, ``0``) or None."""
+    s = text.strip()
+    sign = -1 if s[:1] == "-" else 1
+    s = s[1:] if s[:1] in ("-", "+") else s
+    if s == "0":
+        return decimal.Decimal(0)
+    total = decimal.Decimal(0)
+    pos = 0
+    for m in _GO_DURATION_PART_RE.finditer(s):
+        if m.start() != pos:
+            return None
+        total += decimal.Decimal(m.group(1)) * _GO_DURATION_UNIT_SECS[m.group(2)]
+        pos = m.end()
+    if pos == 0 or pos != len(s):
+        return None
+    return sign * total
+
+
+def etcd_took_secs(line: str) -> Optional[decimal.Decimal]:
+    """The ``took`` duration of one etcd log line (seconds), or None."""
+    m = _ETCD_TOOK_RE.search(line)
+    return parse_go_duration(m.group(1)) if m else None
+
+
+def scan_k3s_journal(text: str) -> dict[str, Any]:
+    """Count the etcd warnings that precede a K3s etcd leader loss in a K3s
+    journal read: every ``slow fdatasync`` (those strictly above
+    :data:`WATCHDOG_FDATASYNC_MAX_SECS` separately, with the largest; a line
+    whose duration cannot be parsed is counted as ``unparsed``, never as
+    slow) and every ``apply request took too long`` line, plus short
+    excerpts of the matching lines (over-limit fdatasyncs, then applies)."""
+    fsync = over = unparsed = apply_slow = 0
+    max_secs: Optional[decimal.Decimal] = None
+    fsync_lines: list[str] = []
+    apply_lines: list[str] = []
+    for line in text.splitlines():
+        if _SLOW_FDATASYNC_RE.search(line):
+            fsync += 1
+            took = etcd_took_secs(line)
+            if took is None:
+                unparsed += 1
+            else:
+                max_secs = took if max_secs is None or took > max_secs else max_secs
+                if took > WATCHDOG_FDATASYNC_MAX_SECS:
+                    over += 1
+                    if len(fsync_lines) < WATCHDOG_JOURNAL_EXCERPT_LINES:
+                        fsync_lines.append(line[:WATCHDOG_JOURNAL_EXCERPT_CHARS])
+        elif _APPLY_SLOW_RE.search(line):
+            apply_slow += 1
+            if len(apply_lines) < WATCHDOG_JOURNAL_EXCERPT_LINES:
+                apply_lines.append(line[:WATCHDOG_JOURNAL_EXCERPT_CHARS])
+    return {"slow_fdatasync": fsync, "slow_fdatasync_over_limit": over, "slow_fdatasync_unparsed": unparsed,
+            "slow_fdatasync_max_secs": None if max_secs is None else float(max_secs),
+            "apply_slow": apply_slow, "fdatasync_excerpt": fsync_lines, "apply_slow_excerpt": apply_lines}
+
+
+def k3s_journal_probe(env: Env, secs: int) -> dict[str, Any]:
+    """READ-ONLY scan (:func:`scan_k3s_journal`) of the last ``secs`` of the
+    K3s journal: ``{"ok": True, "window_secs": secs, ...counts}``, or
+    ``{"ok": False, "error": why}`` when journalctl failed, is missing or
+    cannot see the system journal (never mistaken for a quiet K3s)."""
+    rc, out, err = env.run(k3s_journal_argv(secs), 20.0)
+    if rc != 0:
+        return {"ok": False, "window_secs": secs,
+                "error": f"`journalctl -u k3s` exited {rc}: {(err or out).strip()[:200]}"}
+    blind = next((m for m in K3S_JOURNAL_BLIND_MARKERS if m in err or m in out), "")
+    if blind:
+        return {"ok": False, "window_secs": secs,
+                "error": f"`journalctl -u k3s` cannot read the system journal ({blind!r}): {err.strip()[:200]}"}
+    return {"ok": True, "window_secs": secs, **scan_k3s_journal(out)}
+
+
+def apply_slow_limit(baseline: Any) -> float:
+    """The ``apply request took too long`` lines tolerated per
+    :data:`K3S_JOURNAL_WINDOW_SECS`: max(FACTOR x arm-time rate per minute,
+    FLOOR). A missing / invalid baseline rate counts as 0 (floor only)."""
+    rate = baseline.get("k3s_apply_slow_per_min") if isinstance(baseline, dict) else None
+    if not is_finite_number(rate) or rate < 0:
+        rate = 0.0
+    return max(WATCHDOG_APPLY_SLOW_FACTOR * float(rate), float(WATCHDOG_APPLY_SLOW_FLOOR))
+
+
+def watchdog_tick_due(now: float, voter_started_at: Any, last_beat_ts: Any) -> tuple[bool, int]:
+    """``(run the full check now?, cadence secs)`` for a timer firing (every
+    :data:`WATCHDOG_FAST_INTERVAL_SECS`): always due during the first
+    :data:`WATCHDOG_FAST_WINDOW_SECS` after the voter start (an unknown or
+    future start counts as within it), afterwards only once the last
+    heartbeat is :data:`WATCHDOG_INTERVAL_SECS` old (half a fast tick of
+    timer jitter allowed; no / future heartbeat = due)."""
+    if not is_finite_number(voter_started_at) or now - voter_started_at < WATCHDOG_FAST_WINDOW_SECS:
+        return True, WATCHDOG_FAST_INTERVAL_SECS
+    if not is_finite_number(last_beat_ts):
+        return True, WATCHDOG_INTERVAL_SECS
+    since = now - last_beat_ts
+    return since < 0 or since >= WATCHDOG_INTERVAL_SECS - WATCHDOG_FAST_INTERVAL_SECS / 2, WATCHDOG_INTERVAL_SECS
+
+
+def watchdog_triggers(baseline: Any, k3s: dict[str, Any], host: dict[str, Any],
+                      journal: Optional[dict[str, Any]] = None) -> list[dict[str, str]]:
     """Every reason to kill the soak NOW (empty = healthy). Fail closed: an
-    unreadable K3s state, baseline or load average is itself a trigger."""
+    unreadable K3s state, baseline or load average is itself a trigger, an
+    unreadable K3s journal once it failed :data:`WATCHDOG_JOURNAL_MAX_FAILURES`
+    reads in a row (``journal["failures"]``). The pre-emptive etcd triggers
+    (``journal``, :func:`k3s_journal_probe`) fire on ANY ``slow fdatasync``
+    above :data:`WATCHDOG_FDATASYNC_MAX_SECS` and on more ``apply request took
+    too long`` lines than :func:`apply_slow_limit`."""
     out: list[dict[str, str]] = []
     base = baseline.get("k3s_nrestarts") if isinstance(baseline, dict) else None
     if not (isinstance(base, int) and not isinstance(base, bool) and base >= 0):
@@ -6306,6 +6481,29 @@ def watchdog_triggers(baseline: Any, k3s: dict[str, Any], host: dict[str, Any]) 
     elif lpc > WATCHDOG_LOAD_FACTOR:
         out.append({"trigger": "host_overloaded",
                     "detail": f"1-min load {host['loadavg'][0]:.2f} > {WATCHDOG_LOAD_FACTOR:g} x {host['ncpu']} cores"})
+    if journal is None:
+        return out
+    if not journal.get("ok"):
+        failures = journal.get("failures")
+        if not isinstance(failures, int) or failures >= WATCHDOG_JOURNAL_MAX_FAILURES:
+            out.append({"trigger": "k3s_journal_unreadable",
+                        "detail": f"{failures} consecutive K3s journal reads failed (limit "
+                                  f"{WATCHDOG_JOURNAL_MAX_FAILURES}): {journal.get('error', '?')}"[:500]})
+        return out
+    over = journal.get("slow_fdatasync_over_limit")
+    if not isinstance(over, int) or over > 0:
+        out.append({"trigger": "k3s_etcd_slow_fdatasync",
+                    "detail": (f"K3s etcd logged {over} slow fdatasync > {WATCHDOG_FDATASYNC_MAX_SECS:g}s in the last "
+                               f"{journal.get('window_secs')}s (max {journal.get('slow_fdatasync_max_secs')}s): "
+                               f"{(journal.get('fdatasync_excerpt') or ['?'])[0]}")[:600]})
+    applies, limit = journal.get("apply_slow"), apply_slow_limit(baseline)
+    if not isinstance(applies, int) or applies > limit:
+        out.append({"trigger": "k3s_etcd_apply_slow_burst",
+                    "detail": (f"{applies} 'apply request took too long' lines in the last {journal.get('window_secs')}s"
+                               f" > max({WATCHDOG_APPLY_SLOW_FACTOR} x baseline "
+                               f"{baseline.get('k3s_apply_slow_per_min') if isinstance(baseline, dict) else None}/min, "
+                               f"{WATCHDOG_APPLY_SLOW_FLOOR}) = {limit:g}: "
+                               f"{(journal.get('apply_slow_excerpt') or ['?'])[0]}")[:600]})
     return out
 
 
@@ -6361,10 +6559,17 @@ def _watchdog_home(ns: argparse.Namespace, env: Env) -> str:
 
 
 def cmd_watchdog_arm(ns: argparse.Namespace, env: Env) -> int:
-    """Capture the K3s baseline (NRestarts while `active`) at soak start.
-    An existing valid baseline is KEPT (it is the soak-start value); a
-    recorded trip or an unhealthy K3s refuses to arm."""
+    """Capture the K3s baseline (NRestarts while `active`, and the
+    ``apply request took too long`` per-minute rate of the last
+    ``--journal-baseline-secs`` of the K3s journal) at soak start, then
+    record the voter start (:data:`WATCHDOG_VOTER_START`: the 15 min
+    fast-tick window). An existing valid baseline is KEPT (it is the
+    soak-start value); a recorded trip, an unhealthy K3s, an unreadable K3s
+    journal or a ``slow fdatasync`` above the trip limit refuses to arm."""
     _refuse_privileged(env, "watchdog-arm")
+    window = getattr(ns, "journal_baseline_secs", K3S_JOURNAL_BASELINE_SECS)
+    if not isinstance(window, int) or isinstance(window, bool) or not 60 <= window <= 3600:
+        raise SoakError(f"--journal-baseline-secs must be an integer in [60, 3600], got {window!r}")
     d = watchdog_dir(_watchdog_home(ns, env))
     os.makedirs(d, mode=0o700, exist_ok=True)
     result: dict[str, Any] = {"schema": WATCHDOG_SCHEMA, "mode": "watchdog-arm", "dir": d}
@@ -6376,8 +6581,17 @@ def cmd_watchdog_arm(ns: argparse.Namespace, env: Env) -> int:
         return EXIT_FAIL
     bstatus, base = _read_local_json(os.path.join(d, WATCHDOG_BASELINE))
     k3s = k3s_state(env)
+    journal = k3s_journal_probe(env, window)
+    result["journal"] = journal
     if not k3s["active"] or k3s["nrestarts"] is None:
         result.update(ok=False, reason=f"refusing to arm: K3s is not healthy ({k3s})")
+    elif not journal["ok"]:
+        result.update(ok=False, reason=f"refusing to arm: the pre-emptive K3s etcd trigger cannot read the K3s "
+                                       f"journal: {journal['error']}")
+    elif journal["slow_fdatasync_over_limit"]:
+        result.update(ok=False, reason=f"refusing to arm: K3s etcd logged {journal['slow_fdatasync_over_limit']} slow "
+                                       f"fdatasync > {WATCHDOG_FDATASYNC_MAX_SECS:g}s in the last {window}s "
+                                       f"(max {journal['slow_fdatasync_max_secs']}s): its disk is already stalling")
     elif bstatus == "error":
         result.update(ok=False, reason=f"existing baseline unreadable: {base}")
     elif bstatus == "ok":
@@ -6391,23 +6605,40 @@ def cmd_watchdog_arm(ns: argparse.Namespace, env: Env) -> int:
     else:
         now = env.now()
         base = {"schema": WATCHDOG_SCHEMA, "ts": now, "time": iso(now), "k3s_nrestarts": k3s["nrestarts"],
-                "load_factor": WATCHDOG_LOAD_FACTOR, "interval_secs": WATCHDOG_INTERVAL_SECS}
+                "load_factor": WATCHDOG_LOAD_FACTOR, "interval_secs": WATCHDOG_INTERVAL_SECS,
+                "fast_interval_secs": WATCHDOG_FAST_INTERVAL_SECS, "fast_window_secs": WATCHDOG_FAST_WINDOW_SECS,
+                "k3s_apply_slow_per_min": journal["apply_slow"] * 60.0 / window,
+                "k3s_apply_slow_baseline": {"count": journal["apply_slow"], "window_secs": window},
+                "fdatasync_max_secs": WATCHDOG_FDATASYNC_MAX_SECS, "journal_window_secs": K3S_JOURNAL_WINDOW_SECS}
         try:
             publish_atomic(os.path.join(d, WATCHDOG_BASELINE), json.dumps(base, sort_keys=True) + "\n",
                            exclusive=True, mode=0o600)
             result.update(ok=True, baseline=base, kept=False)
         except OSError as exc:
             result.update(ok=False, reason=f"cannot record baseline: {exc}")
+    if result["ok"]:
+        # the voter starts right after this arm: (re)open the fast-tick window
+        now = env.now()
+        start = {"schema": WATCHDOG_SCHEMA, "voter_started_at": now, "time": iso(now)}
+        try:
+            publish_atomic(os.path.join(d, WATCHDOG_VOTER_START), json.dumps(start, sort_keys=True) + "\n",
+                           mode=0o600)
+            result["voter_start"] = start
+        except OSError as exc:
+            result.update(ok=False, reason=f"cannot record the voter start: {exc}")
     env.out(json.dumps(result, indent=2, sort_keys=True) + "\n")
     return EXIT_OK if result["ok"] else EXIT_FAIL
 
 
 def cmd_watchdog_tick(ns: argparse.Namespace, env: Env) -> int:
-    """One watchdog pass (the user timer runs it every 30 s). Healthy: write
-    the heartbeat. Any trigger (:func:`watchdog_triggers`): with termination
-    signals deferred, FIRST durably record the reason (``TRIPPED.json``,
-    exclusive: the first reason is never overwritten), THEN stop every
-    rk-shadow-* user unit of this host. An existing trip re-stops the units."""
+    """One watchdog pass (the user timer fires every 10 s; a full check runs
+    every firing for 15 min after the voter start, then every 30 s:
+    :func:`watchdog_tick_due`). Healthy: write the heartbeat. Any trigger
+    (:func:`watchdog_triggers`, incl. the pre-emptive K3s journal scan):
+    with termination signals deferred, FIRST durably record the reason
+    (``TRIPPED.json``, exclusive: the first reason is never overwritten,
+    with the journal counts + excerpt), THEN stop every rk-shadow-* user
+    unit of this host. An existing trip re-stops the units every firing."""
     _refuse_privileged(env, "watchdog-tick")
     d = watchdog_dir(_watchdog_home(ns, env))
     os.makedirs(d, mode=0o700, exist_ok=True)
@@ -6416,15 +6647,35 @@ def cmd_watchdog_tick(ns: argparse.Namespace, env: Env) -> int:
     triggers: list[dict[str, str]] = []
     k3s: dict[str, Any] = {}
     host: dict[str, Any] = {}
+    journal: dict[str, Any] = {}
     if tstatus == "missing":
         _bstatus, base = _read_local_json(os.path.join(d, WATCHDOG_BASELINE))
+        hstatus, prev_beat = _read_local_json(os.path.join(d, WATCHDOG_HEARTBEAT))
+        prev_beat = prev_beat if hstatus == "ok" else {}
+        vstatus, vstart = _read_local_json(os.path.join(d, WATCHDOG_VOTER_START))
+        started = (vstart.get("voter_started_at") if vstatus == "ok"
+                   else base.get("ts") if isinstance(base, dict) else None)
+        due, cadence = watchdog_tick_due(env.now(), started, prev_beat.get("ts"))
+        if not due:
+            env.out(json.dumps({"schema": WATCHDOG_SCHEMA, "mode": "watchdog-tick", "ok": True, "skipped": True,
+                                "cadence_secs": cadence, "last_heartbeat_ts": prev_beat.get("ts")},
+                               indent=2, sort_keys=True) + "\n")
+            return EXIT_OK
         k3s = k3s_state(env)
         host = host_load_sample(env)
-        triggers = watchdog_triggers(base, k3s, host)
+        journal = k3s_journal_probe(env, K3S_JOURNAL_WINDOW_SECS)
+        prev_failures = prev_beat.get("journal_failures")
+        prev_failures = prev_failures if isinstance(prev_failures, int) and prev_failures >= 0 else 0
+        journal["failures"] = 0 if journal["ok"] else prev_failures + 1
+        if not journal["ok"]:
+            env.log(f"watchdog: K3s journal read failed ({journal['failures']}/{WATCHDOG_JOURNAL_MAX_FAILURES} "
+                    f"before fail-closed): {journal['error']}")
+        triggers = watchdog_triggers(base, k3s, host, journal)
         if not triggers:
             now = env.now()
             beat = {"schema": WATCHDOG_SCHEMA, "ts": now, "time": iso(now), "k3s_nrestarts": k3s["nrestarts"],
-                    "k3s_state": k3s["state"], "host": host}
+                    "k3s_state": k3s["state"], "host": host, "journal": journal,
+                    "journal_failures": journal["failures"], "cadence_secs": cadence, "voter_started_at": started}
             try:
                 publish_atomic(os.path.join(d, WATCHDOG_HEARTBEAT), json.dumps(beat, sort_keys=True) + "\n",
                                mode=0o600)
@@ -6439,7 +6690,7 @@ def cmd_watchdog_tick(ns: argparse.Namespace, env: Env) -> int:
         if tstatus == "missing":
             now = env.now()
             record = {"schema": WATCHDOG_SCHEMA, "ts": now, "time": iso(now), "trigger": triggers[0]["trigger"],
-                      "triggers": triggers, "k3s": k3s, "host": host}
+                      "triggers": triggers, "k3s": k3s, "host": host, "journal": journal}
             try:
                 publish_atomic(tripped_path, json.dumps(record, indent=2, sort_keys=True) + "\n",
                                exclusive=True, mode=0o600, abort_on_signal=False)
@@ -6465,14 +6716,15 @@ def cmd_watchdog_tick(ns: argparse.Namespace, env: Env) -> int:
     env.log("K3S WATCHDOG TRIPPED: " + "; ".join(t["trigger"] for t in triggers or [])
             + (" - rk-shadow-* units stopped" if timer_stopped
                else f" - NOT every rk-shadow-* unit proven stopped: {WATCHDOG_UNITS[0]} kept, retrying in "
-                    f"{WATCHDOG_INTERVAL_SECS}s"))
+                    f"{WATCHDOG_FAST_INTERVAL_SECS}s"))
     return EXIT_FAIL
 
 
 def watchdog_timer_argv(plan: VoterPlan, node: VoterNode) -> list[str]:
-    """The watchdog's user timer on `node` (every 30 s, user manager only)."""
-    return ["systemd-run", "--user", f"--unit={WATCHDOG_UNIT}", f"--on-active={WATCHDOG_INTERVAL_SECS}s",
-            f"--on-unit-active={WATCHDOG_INTERVAL_SECS}s", "--timer-property=AccuracySec=1s", "--",
+    """The watchdog's user timer on `node` (fires every 10 s; the tick itself
+    keeps the 10 s / 30 s cadence: :func:`watchdog_tick_due`; user manager only)."""
+    return ["systemd-run", "--user", f"--unit={WATCHDOG_UNIT}", f"--on-active={WATCHDOG_FAST_INTERVAL_SECS}s",
+            f"--on-unit-active={WATCHDOG_FAST_INTERVAL_SECS}s", "--timer-property=AccuracySec=1s", "--",
             plan.python, "-I", node.harness_path, "watchdog-tick", "--home", node.home,
             "--voter-unit", f"{node.unit}.service"]
 
