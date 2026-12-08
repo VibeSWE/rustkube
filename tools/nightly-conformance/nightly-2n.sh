@@ -7,6 +7,7 @@
 #   nightly-2n.sh --server-node <ssh-host> --agent-node <ssh-host> --bin-dir <dir> [--bin-dir <dir>...]
 #                 [--sha <rev>] [--branch <name>] [--procs N] [--bin-wait-min M] [--no-rerun]
 #                 [--focus <ginkgo-regex>]   (rehearsal: MODE=partial, never updates the ledger or gates)
+#                 [--on-trip-cmd <local shell command>]   (run once when the pre-emptive guard trips)
 #   nightly-2n.sh -h | --help
 #
 # Cluster: tools/two-node-cluster `up --cni-profile conformance`: the release rustkube-server-single
@@ -22,7 +23,10 @@
 #   (a) take the nightly lock (nightly.sh then exits 75), resolve --sha / the branch
 #   (b) wait up to --bin-wait-min for the first --bin-dir holding all 5 binaries with SHA256SUMS that
 #       verify (rustkube-server-single, rustkube, rustkube-anchor, rustkube-rt, rustkube-launch)
-#   (c) load guard + both nodes idle, stage binaries (ionice -c3, scp -l 20000) to /opt/rk-2n-<sha8>/bin
+#   (c) arm the PRE-EMPTIVE guard (preguard.py: the shadow-soak watchdog's K3s etcd triggers, checked
+#       every 15 s by a background watcher from staging to teardown: any slow fdatasync > 1 s, a burst of
+#       slow applies over max(3 x baseline, 30) per minute, an NRestarts change or an inactive unit kills
+#       e2e at once, runs --on-trip-cmd, and the run ends status=stopped, exit 20); load guard + both nodes idle, stage binaries (ionice -c3, scp -l 20000) to /opt/rk-2n-<sha8>/bin
 #       (bin_t under SELinux, so systemd may exec them) and the pinned upstream e2e/kubectl/CNI
 #   (d) bring the cluster up, deploy CoreDNS, run ginkgo detached on the server node; guard every 5 min
 #   (e) informational only: re-run the main run's failures alone (--procs 1, <= 40 min, <= 25 specs)
@@ -49,6 +53,7 @@ RESUME_SLOW=${RK_GUARD_RESUME_SLOW:-150}
 C=/var/tmp/rk-conf-nightly
 ALL="s00 s01 s02 s03 s04 s05 s06 s07 s08 s09 s10 s11 s12 s13 s14 s15"
 FULL_FOCUS='\[Conformance\]'; FOCUS=$FULL_FOCUS
+ON_TRIP=""; PG_PID=""; PG_BASE=""; MAIN_DONE=0
 SN=""; AN=""; REV=""; PROCS=4; WAIT_MIN=0; RERUN=1; BIN_DIRS=()
 show_help() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 need() { [ "$2" -ge 2 ] || { echo "$1 needs a value"; exit 2; }; }
@@ -63,6 +68,7 @@ while [ $# -gt 0 ]; do
     --bin-wait-min) need "$1" $#; WAIT_MIN=$2; shift 2 ;;
     --no-rerun) RERUN=0; shift ;;
     --focus) need "$1" $#; FOCUS=$2; shift 2 ;;
+    --on-trip-cmd) need "$1" $#; ON_TRIP=$2; shift 2 ;;
     -h|--help) show_help; exit 0 ;;
     *) echo "unknown arg $1 (see --help)"; exit 2 ;;
   esac
@@ -117,6 +123,12 @@ teardown() {
 }
 finish() { # status exit-code
   local st=$1 rc=$2 line pass=- reg=- new=- s
+  preguard_stop
+  if [ -s "$OUT/PREGUARD_TRIPPED" ]; then
+    meta PREGUARD_TRIP "$(head -c 600 "$OUT/PREGUARD_TRIPPED")"
+    # A trip after the main run completed only cuts the informational re-run short.
+    [ "$MAIN_DONE" = 1 ] || { st=stopped; rc=20; }
+  fi
   teardown
   meta STATUS "$st"; meta WALL "$(( ($(date +%s) - START) / 60 )) min"; meta GUARD_SUMMARY "${GSTATS:-n/a}"
   if [ -s "$OUT/full/junit_01.xml" ]; then
@@ -157,6 +169,37 @@ PY
     echo "- Re-run of failures: $RERUN_NOTE"
   fi
 }
+preguard_watch() { # background: every 15 s; fail closed after 6 unreadable reads in a row
+  local r rc fails=0 n=0
+  while [ ! -e "$OUT/.preguard.stop" ]; do
+    r=$(python3 -I "$T/preguard.py" check "$PG_BASE" --unit "$UNIT" 2>&1); rc=$?
+    n=$((n + 1)); [ $((n % 20)) = 0 ] && say "preguard $r"
+    if [ $rc = 30 ]; then fails=$((fails + 1)); [ $fails -ge 6 ] && { rc=20; r="TRIP journal unreadable 6x: $r"; }; else fails=0; fi
+    if [ $rc = 20 ]; then
+      echo "$r" > "$OUT/PREGUARD_TRIPPED"; say "PREGUARD $r"
+      ssn "sudo -n pkill -TERM -x ginkgo; sudo -n pkill -TERM -x e2e.test" 2>/dev/null
+      [ -n "$ON_TRIP" ] && { say "on-trip: $ON_TRIP"; bash -c "$ON_TRIP" 2>&1 | tail -3; }
+      return 0
+    fi
+    sleep 15
+  done
+}
+preguard_start() {
+  [ "$GUARD_ON" = 1 ] || { meta PREGUARD off; return 0; }
+  PG_BASE=$(python3 -I "$T/preguard.py" arm --unit "$UNIT") || { say "preguard arm failed: $PG_BASE"; finish preguard-arm-failed 4; }
+  meta PREGUARD_BASELINE "$PG_BASE"; say "preguard armed: $PG_BASE"
+  preguard_watch & PG_PID=$!
+}
+preguard_stop() {
+  [ -n "$PG_PID" ] || return 0
+  touch "$OUT/.preguard.stop"; kill "$PG_PID" 2>/dev/null; wait "$PG_PID" 2>/dev/null; PG_PID=""
+}
+tripped() { [ -s "$OUT/PREGUARD_TRIPPED" ]; }
+on_trip() { # main|rerun
+  pull_out "$1"
+  [ "$1" = rerun ] && { RERUN_NOTE="cut short by the pre-emptive guard"; finish complete 0; }
+  finish stopped 20
+}
 guard_check() { # -> 0 ok / 10 pause / 20 stop
   [ "$GUARD_ON" = 1 ] || return 0
   local g rc; g=$(bash "$T/guard.sh"); rc=$?; GSTATS="last: $g"; say "guard $g rc=$rc"; return $rc
@@ -185,7 +228,7 @@ pull_out() { # main|rerun
   ionice -c3 scp -q -l 20000 "${SSHO[@]}" -o ServerAliveCountMax=6 "$SN:$C/2n-$S8-$1.tgz" "$OUT/$1.tgz" || { say "pull $1 failed"; return 1; }
   mkdir -p "$dst" && tar xzf "$OUT/$1.tgz" -C "$dst" && rm -f "$OUT/$1.tgz"
 }
-trap 'say "signal: tearing down"; teardown; exit 130' TERM INT HUP
+trap 'say "signal: tearing down"; preguard_stop; teardown; exit 130' TERM INT HUP
 
 say "nightly-2n @ $S8: server=$SN agent=$AN procs=$PROCS NR_BASE=$NR_BASE"
 
@@ -206,6 +249,7 @@ meta SERVER_SHA "$(grep ' rustkube-server-single$' "$BIN/SHA256SUMS" | cut -c1-6
 
 # --- (c) guard, preflight, stage
 guard
+preguard_start
 for n in "$SN" "$AN"; do
   pre=$(ssh "${SSHO[@]}" "$n" "uname -r; pgrep -x rustkube-server >/dev/null && echo BUSY_RK; pgrep -x e2e.test >/dev/null && echo BUSY_E2E; systemctl is-active -q k3s && echo K3S_ACTIVE; systemctl list-units --no-legend 'rk2n-*' | grep -q . && echo BUSY_RK2N; true" 2>&1) \
     || { say "node $n unreachable: $pre"; finish node-unreachable 4; }
@@ -225,6 +269,7 @@ for n in "$SN" "$AN"; do
     || { say "node setup failed on $n"; finish setup-failed 4; }
 done
 rm -f "$TB"
+tripped && finish stopped 20
 say "staged $S8 on both nodes"
 DNS_IP=$(python3 -I -c "import sys; sys.path.insert(0, '$H'); import two_node_cluster as t; print(t.DEFAULT_CLUSTER_DNS)")
 sed "s/\"clusterIP\": \"[0-9.]*\"/\"clusterIP\": \"$DNS_IP\"/" "$T/coredns.json" > "$OUT/coredns-2n.json"
@@ -265,7 +310,7 @@ ssn "$K apply -f $C/coredns-2n.json >/dev/null && for i in \$(seq 1 90); do [ \"
   || { say "CoreDNS not Ready"; finish coredns-failed 4; }
 ssn "$K get nodes -o wide; $K get pods -A -o wide" > "$OUT/cluster.txt" 2>&1
 say "cluster $RID up: $(grep -c ' Ready ' "$OUT/cluster.txt") Ready nodes; CoreDNS ready"
-guard
+guard; tripped && finish stopped 20
 run_e2e() { # main|rerun focus timeout-min procs max-polls
   local d=$C/2n-$S8/$1 w
   # The focus travels as a file: spec names contain quotes.
@@ -275,7 +320,8 @@ run_e2e() { # main|rerun focus timeout-min procs max-polls
     || { say "$1 launch failed"; return 1; }
   say "$1 run launched (procs=$4, timeout ${3}m)"
   for w in $(seq 1 "$5"); do
-    ssn "timeout 300 tail --pid=\$(cat $d.pid) -f /dev/null; test -e $d.done" && return 0
+    ssn "timeout 300 tail --pid=\$(cat $d.pid) -f /dev/null; test -e $d.done" && { tripped && on_trip "$1"; return 0; }
+    tripped && on_trip "$1"
     guard_check; [ $? = 20 ] && stop_run
   done
   say "$1 run did not finish in time"; ssn "sudo -n pkill -TERM -x ginkgo; sudo -n pkill -TERM -x e2e.test" 2>/dev/null; sleep 30; return 1
@@ -285,6 +331,7 @@ MAINRC=$?
 pull_out main || finish pull-failed 4
 say "main: $(grep -o 'Ran [0-9]* of [0-9]* Specs in [0-9.]* seconds' "$OUT/full/ginkgo.log" | tail -1) $(tail -1 "$OUT/full/ginkgo.log")"
 [ $MAINRC = 0 ] && [ -s "$OUT/full/junit_01.xml" ] || finish incomplete 4
+MAIN_DONE=1
 
 # --- (e) informational re-run of the failures (never counted)
 if [ "$RERUN" = 1 ]; then
