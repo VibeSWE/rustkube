@@ -28,7 +28,8 @@ different value.
                        stall is recorded), the killed voter restarts on N+1
     p4  downgrade      every voter restarts on N: a voter holding a v3 segment must
                        refuse to start (non-zero exit) and leave its store byte-identical,
-                       or serve every acknowledged write; anything else is data loss
+                       or serve every acknowledged write (unless the refusals leave no
+                       majority: N then stays unavailable); anything else is data loss
     p5  roll forward   every voter back on N+1: every acknowledged write is served
 
 The report states `last_safe_rollback_point` and `counts_for_gate`, true only when the run
@@ -558,9 +559,15 @@ class Proof:
                   f"p4: N modified the store of voter {i} while refusing it")
             downgrade.setdefault("messages", {})[str(i)] = q.log_tail(i, 5)
         unsafe = [i for i in v3_voters if i not in refused]
-        if unsafe:
+        live = [i for i in VOTERS if q.alive(i)]
+        if unsafe and 2 * len(live) <= len(VOTERS):
+            # A v3-capable pre-design-C N opens a `"HL"` v3 store but refuses `"HK"` ones
+            # (F-050): the voters left cannot elect, so N stays unavailable (fail-closed).
+            downgrade["no_quorum_on_n"] = live
+            self.finding("downgrade-no-quorum",
+                         f"N refused voters {refused}; {live} alone cannot form a quorum")
+        elif unsafe:
             # N started on a v3 store: it must serve every acknowledged write.
-            live = [i for i in VOTERS if q.alive(i)]
             q.wait_ready(live, t)
             self.verify("p4", live)
             downgrade["served_all_acked"] = True
