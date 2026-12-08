@@ -766,7 +766,7 @@ mod tests {
             assert_eq!(got.get(6..), Some(want.as_slice()), "{pe:?}");
             let mut set = FieldSet::new();
             set.insert(&[pe.clone(), PathElement::field("x")]);
-            set.insert(&[pe.clone()]);
+            set.insert(std::slice::from_ref(pe));
             let mut doc = b"{".to_vec();
             doc.extend_from_slice(&want);
             doc.extend_from_slice(br#":{".":{},"f:x":{}}}"#);
@@ -782,7 +782,7 @@ mod tests {
                 s.members.insert(last.clone());
             }
             [first, rest @ ..] => {
-                insert_cloning(s.children.entry(first.clone()).or_default(), rest)
+                insert_cloning(s.children.entry(first.clone()).or_default(), rest);
             }
         }
     }

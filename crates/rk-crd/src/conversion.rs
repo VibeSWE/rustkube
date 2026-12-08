@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn streamed_review_body_matches_json_tree() {
-        let objects = vec![
+        let objects = [
             json!({"apiVersion": "example.com/v1", "kind": "Widget",
                    "metadata": {"name": "w", "labels": {"a": "1"}}, "spec": {"size": 1}}),
             json!({"z": [1, 2.5, -3, null, "x\"\u{1}\u{e9}"],

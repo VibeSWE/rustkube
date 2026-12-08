@@ -22,6 +22,9 @@ use rk_dyndoc::DynDoc;
 use rk_wire::url::IncludeObject;
 use serde_json::{Value, json};
 
+/// One in-place mutation of a conversion response (malformed-response cases).
+type ValueEdit = dyn Fn(&mut Value);
+
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
     static ALLOCS: Cell<usize> = const { Cell::new(0) };
@@ -822,7 +825,7 @@ fn golden_conversion(h: &mut Fnv) {
         let ok = conv_response(uid, &inputs);
         let mut variants: Vec<Vec<u8>> =
             vec![serde_json::to_vec(&ok).unwrap(), b"not json".to_vec()];
-        let edits: Vec<Box<dyn Fn(&mut Value)>> = vec![
+        let edits: Vec<Box<ValueEdit>> = vec![
             Box::new(|v: &mut Value| v["kind"] = json!("Other")),
             Box::new(|v: &mut Value| v["apiVersion"] = json!("apiextensions.k8s.io/v1beta1")),
             Box::new(|v: &mut Value| drop(v.as_object_mut().unwrap().remove("response"))),
