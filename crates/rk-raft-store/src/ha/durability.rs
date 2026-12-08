@@ -1092,7 +1092,10 @@ mod tests {
     #[test]
     fn acked_wal_frames_lost_then_truncating_reopen_loses_no_vote_and_no_acked_write() {
         let jobs = scenario();
-        let mut mem = MemStore::new(geo()).unwrap();
+        // One reopen per job, and every reopen writes into a fresh segment while
+        // nothing is compacted: the ring needs a slot per job (`geo()`'s 4 would fill
+        // with `RingFull` at the fifth reopen).
+        let mut mem = MemStore::new(Geometry { slots: 8, ..geo() }).unwrap();
         let mut ck = CrashCkpts::new(Crash::never(), true);
         persist_all(&mut mem, &mut ck, &jobs[..1]);
         for (b, job) in jobs.iter().enumerate().skip(1) {
