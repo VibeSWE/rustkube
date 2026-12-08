@@ -753,7 +753,11 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
         }
         let crate_raw = fs::read_to_string(path)
             .map_err(|err| format!("failed to read crate manifest `{path}`: {err}"))?;
-        let drift = lint_mirror_drift(&ws_lints, &parse_lint_tables(&crate_raw, "lints"));
+        let drift = lint_mirror_drift(
+            &ws_lints,
+            &parse_lint_tables(&crate_raw, "lints"),
+            lint_mirror_exemptions(&pkg.name),
+        );
         if !drift.is_empty() {
             report.violations.push(Violation {
                 rule: RuleId::LintMirrorDrift,
@@ -801,22 +805,61 @@ pub fn parse_lint_tables(cargo_toml: &str, prefix: &str) -> BTreeMap<String, Str
     out
 }
 
+/// Pre-existing lint-mirror drift, tolerated per crate until the code is cleaned up
+/// (ratchet: a NEW missing lint still fails, and an entry whose lint is now present
+/// fails as stale, so this list can only shrink).
+///
+/// - `rustkube-rt`: about 177 `let _ =` and 23 `map_err(|_| ..)` sites predate these
+///   workspace lints; enabling them is a dedicated cleanup, not a perf change.
+/// - `rk-runtime-spike`: throwaway spike; `disallowed_methods` was never mirrored.
+pub const LINT_MIRROR_EXEMPT: &[(&str, &[&str])] = &[
+    (
+        "rustkube-rt",
+        &[
+            "clippy.cast_lossless",
+            "clippy.checked_conversions",
+            "clippy.let_underscore_future",
+            "clippy.let_underscore_must_use",
+            "clippy.map_err_ignore",
+        ],
+    ),
+    ("rk-runtime-spike", &["clippy.disallowed_methods"]),
+];
+
+/// The [`LINT_MIRROR_EXEMPT`] entries for `crate_name` (empty when none).
+#[must_use]
+pub fn lint_mirror_exemptions(crate_name: &str) -> &'static [&'static str] {
+    for (name, lints) in LINT_MIRROR_EXEMPT {
+        if *name == crate_name {
+            return lints;
+        }
+    }
+    &[]
+}
+
 /// Differences between a crate-local lint mirror and `[workspace.lints]`.
 ///
 /// Returns an empty list when `krate` is empty (the crate inherits with
 /// `[lints] workspace = true`, or declares no lints) or matches exactly, with the
-/// single allowed deviation `rust.unsafe_code = "deny"`.
+/// single allowed deviation `rust.unsafe_code = "deny"`. Lints listed in `exempt`
+/// may be missing; an exempt lint that is present reports a stale exemption.
 #[must_use]
 pub fn lint_mirror_drift(
     workspace: &BTreeMap<String, String>,
     krate: &BTreeMap<String, String>,
+    exempt: &[&str],
 ) -> Vec<String> {
     if krate.is_empty() {
         return Vec::new();
     }
     let mut drift = Vec::new();
     for (lint, want) in workspace {
+        let is_exempt = exempt.contains(&lint.as_str());
         match krate.get(lint) {
+            None if is_exempt => {}
+            Some(_) if is_exempt => drift.push(format!(
+                "`{lint}` is mirrored now: remove its stale `LINT_MIRROR_EXEMPT` entry"
+            )),
             None => drift.push(format!("missing `{lint} = {want}`")),
             Some(got) if got == want => {}
             Some(got) if lint == "rust.unsafe_code" && got == "\"deny\"" => {}
@@ -1363,22 +1406,33 @@ mod tests {
             "[package]\nname = \"x\"\n[lints.rust]\nunsafe_code = \"deny\"\nrust_2018_idioms = {level=\"warn\",priority=-1}\n[lints.clippy]\ntodo = \"deny\"\n",
             "lints",
         );
-        assert!(lint_mirror_drift(&ws, &exact).is_empty());
+        assert!(lint_mirror_drift(&ws, &exact, &[]).is_empty());
         let inherits = parse_lint_tables("[lints]\nworkspace = true\n", "lints");
         assert!(inherits.is_empty());
-        assert!(lint_mirror_drift(&ws, &inherits).is_empty());
+        assert!(lint_mirror_drift(&ws, &inherits, &[]).is_empty());
         let drifted = parse_lint_tables(
             "[lints.rust]\nunsafe_code = \"allow\"\nrust_2018_idioms = { level = \"warn\", priority = -1 }\n[lints.clippy]\nextra = \"warn\"\n",
             "lints",
         );
         assert_eq!(
-            lint_mirror_drift(&ws, &drifted),
+            lint_mirror_drift(&ws, &drifted, &[]),
             vec![
                 "missing `clippy.todo = \"deny\"`".to_owned(),
                 "`rust.unsafe_code` is \"allow\", workspace has \"forbid\"".to_owned(),
                 "extra `clippy.extra` not in `[workspace.lints]`".to_owned(),
             ]
         );
+        // Exempt + missing passes; exempt + present is a stale exemption.
+        let no_todo = parse_lint_tables(
+            "[lints.rust]\nunsafe_code = \"deny\"\nrust_2018_idioms = { level = \"warn\", priority = -1 }\n",
+            "lints",
+        );
+        assert!(lint_mirror_drift(&ws, &no_todo, &["clippy.todo"]).is_empty());
+        let stale = lint_mirror_drift(&ws, &exact, &["clippy.todo"]);
+        assert_eq!(stale.len(), 1);
+        assert!(stale[0].contains("stale `LINT_MIRROR_EXEMPT` entry"));
+        assert_eq!(lint_mirror_exemptions("rk-runtime-spike"), ["clippy.disallowed_methods"]);
+        assert!(lint_mirror_exemptions("rk-wal").is_empty());
     }
 
     #[test]
