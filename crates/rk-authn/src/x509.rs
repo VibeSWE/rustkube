@@ -229,10 +229,9 @@ impl X509Authenticator {
         }
         identity = identity.with_group(GROUP_SYSTEM_AUTHENTICATED);
 
-        let fingerprint = crate::ca::encode_hex(digest(&SHA256, leaf_der).as_ref());
         identity = identity.with_extra(
             crate::jwt::EXTRA_CREDENTIAL_ID,
-            vec![format!("X509SHA256={fingerprint}")],
+            vec![x509_credential_id(leaf_der)],
         );
         Ok(identity)
     }
@@ -252,6 +251,21 @@ impl X509Authenticator {
         let intermediates: Vec<&[u8]> = rest.iter().map(Vec::as_slice).collect();
         self.authenticate_der(leaf, &intermediates, clock)
     }
+}
+
+/// Prefix of the upstream `authentication.kubernetes.io/credential-id` value
+/// for X.509 client certificates (`X509SHA256=<lowercase hex SHA-256 of DER>`).
+const X509_CREDENTIAL_ID_PREFIX: &str = "X509SHA256=";
+
+/// `X509SHA256=<lowercase hex SHA-256 of leaf_der>` built in ONE exactly
+/// sized allocation (no intermediate hex `String` + `format!`).
+fn x509_credential_id(leaf_der: &[u8]) -> String {
+    let fingerprint = digest(&SHA256, leaf_der);
+    let bytes = fingerprint.as_ref();
+    let mut out = String::with_capacity(X509_CREDENTIAL_ID_PREFIX.len() + 2 * bytes.len());
+    out.push_str(X509_CREDENTIAL_ID_PREFIX);
+    crate::ca::push_hex(&mut out, bytes);
+    out
 }
 
 /// `true` when `now_secs` lies inside `ca`'s `[notBefore, notAfter]` window.
@@ -882,6 +896,22 @@ mod tests {
                 seen.contains(&kind),
                 "outcome {kind:?} not covered: {seen:?}"
             );
+        }
+    }
+
+    /// `x509_credential_id` is byte-identical to the pre-change
+    /// `format!("X509SHA256={}", encode_hex(sha256(der)))`.
+    #[test]
+    fn credential_id_matches_reference_format() {
+        let inputs: [&[u8]; 5] = [b"", b"\x00", b"\xff\x10\x0a", &[0x30; 777], &[0xa5; 4096]];
+        for der_bytes in inputs {
+            let reference = format!(
+                "X509SHA256={}",
+                crate::ca::encode_hex(digest(&SHA256, der_bytes).as_ref())
+            );
+            let got = x509_credential_id(der_bytes);
+            assert_eq!(got, reference);
+            assert_eq!(got.len(), "X509SHA256=".len() + 64);
         }
     }
 }
