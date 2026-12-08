@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
 use rk_raft_store::ha::tls::{
-    ALPN_RAFT, ALPN_RAFT_FWD, TlsIdentity, TlsTransport, TlsTransportConfig, peer_dns_name,
+    ALPN_RAFT, ALPN_RAFT_FWD, ALPN_RAFT_FWD_WAL3, TlsIdentity, TlsTransport, TlsTransportConfig,
+    peer_dns_name,
 };
 use rk_raft_store::ha::{
     HaConfig, HaRaftStore, HaStoreConfig, Message, MsgBody, RaftTransport, ReadConsistency, Role,
@@ -800,5 +801,86 @@ fn mtls_forwarding_frames_never_reach_a_peer_without_the_fwd_alpn() {
         (got1.lock().unwrap().len() == 3).then_some(())
     });
     drop(s);
+    t1.shutdown();
+}
+
+/// F-022 capability advertisement: a dialed connection to a release that persists WAL
+/// format-v3 segments negotiates [`ALPN_RAFT_FWD_WAL3`] and reports `peer_wal_v3`; a
+/// pre-v3 acceptor (offering only [`ALPN_RAFT_FWD`] / [`ALPN_RAFT`]) negotiates
+/// [`ALPN_RAFT_FWD`] on the same transport, frames still flow, and the peer is reported
+/// as not v3-capable — as is a peer never connected.
+#[test]
+fn mtls_wal_v3_capability_follows_the_negotiated_alpn() {
+    use std::io::Read;
+
+    let pki = Pki::new();
+    // 1. A pre-v3 acceptor.
+    let srv_cfg = custom_tls_server(
+        &pki.identity(1),
+        vec![ALPN_RAFT_FWD.to_vec(), ALPN_RAFT.to_vec()],
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let legacy = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_millis(1_500)))
+            .unwrap();
+        let conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+        let mut s = rustls::StreamOwned::new(conn, tcp);
+        while s.conn.is_handshaking() {
+            s.conn.complete_io(&mut s.sock).unwrap();
+        }
+        let alpn = s.conn.alpn_protocol().map(<[u8]>::to_vec);
+        let mut frames = 0;
+        let mut len = [0u8; 4];
+        while s.read_exact(&mut len).is_ok() {
+            let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+            s.read_exact(&mut buf).unwrap();
+            Message::decode(&buf).unwrap();
+            frames += 1;
+        }
+        (alpn, frames)
+    });
+    let peers: BTreeMap<u64, SocketAddr> = [(1, srv_addr)].into_iter().collect();
+    let (_, nothing) = sink();
+    let dialer = TlsTransport::start(
+        transport_cfg(2, pki.identity(2), &peers),
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        nothing,
+    )
+    .unwrap();
+    assert!(!dialer.peer_wal_v3(1), "never connected: not v3-capable");
+    dialer.send(hb(CLUSTER, 2, 1));
+    wait_for("legacy connect", Duration::from_secs(5), || {
+        (dialer.stats().frames_sent >= 1).then_some(())
+    });
+    assert!(!dialer.peer_wal_v3(1), "a pre-v3 peer is not v3-capable");
+    assert!(!dialer.peer_wal_v3(9), "an unknown peer is not v3-capable");
+    dialer.shutdown();
+    let (alpn, frames) = legacy.join().unwrap();
+    assert_eq!(alpn.as_deref(), Some(ALPN_RAFT_FWD));
+    assert_eq!(frames, 1);
+
+    // 2. Two current transports negotiate the v3 protocol.
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let (got1, in1) = sink();
+    let t1 =
+        TlsTransport::start(transport_cfg(1, pki.identity(1), &BTreeMap::new()), l1, in1).unwrap();
+    let peers: BTreeMap<u64, SocketAddr> = [(1, a1)].into_iter().collect();
+    let (_, nothing) = sink();
+    let t2 = TlsTransport::start(
+        transport_cfg(2, pki.identity(2), &peers),
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        nothing,
+    )
+    .unwrap();
+    t2.send(hb(CLUSTER, 2, 1));
+    wait_for("v3 connect", Duration::from_secs(5), || {
+        (!got1.lock().unwrap().is_empty()).then_some(())
+    });
+    assert_ne!(ALPN_RAFT_FWD_WAL3, ALPN_RAFT_FWD);
+    assert!(t2.peer_wal_v3(1), "a current peer advertises WAL v3");
+    t2.shutdown();
     t1.shutdown();
 }
