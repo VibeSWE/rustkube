@@ -2979,7 +2979,7 @@
   title: kubectl debug (ephemeral container, copy-to, node)
   phase: 3
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-kubelet-advanced
   - kubectl-core-green
@@ -2995,6 +2995,8 @@
   - fable
   - neon
   - astra
+  evidence:
+  - "2026-12-08: tools/kubectl-debug/run.sh --node-local at 817d147b (cargo-gate binaries: rustkube-server-single sha256: f62ae765..., rustkube-rt 77dd767a..., rustkube-launch 51caf05f..., rustkube-anchor a6360b2d...) against pinned kubectl v1.36.7, v1.37.3, v1.38.0-beta.0: RESULT: PASS (node-local, counts_for_gate=True, 39/39 checks, 26.2s), clean SIGTERM teardown (rc=0, 0 leaked mounts, 0 surviving processes)."
 - id: rk-admission-psa-quota
   kind: crate
   title: Pod Security Admission, ResourceQuota and LimitRanger admission
