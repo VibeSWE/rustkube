@@ -73,6 +73,12 @@ pub fn encode_seed(
     level: i32,
     limits: SnapshotLimits,
 ) -> Result<SnapshotBlob> {
+    if spec.voters.is_empty() || spec.voters.contains(&0) {
+        return Err(seed_err(
+            ErrorKind::InvalidConfig,
+            "seed voter set is empty or names voter 0",
+        ));
+    }
     let membership = Membership::bootstrap(&spec.voters)
         .map_err(|why| seed_err(ErrorKind::InvalidConfig, why))?;
     if spec.cluster_id == 0 {
@@ -260,6 +266,11 @@ mod tests {
             ..spec(1)
         };
         assert!(encode_seed(&none, &raw, 3, SnapshotLimits::UNBOUNDED).is_err());
+        let voter0 = SeedSpec {
+            voters: vec![0, 1],
+            ..spec(1)
+        };
+        assert!(encode_seed(&voter0, &raw, 3, SnapshotLimits::UNBOUNDED).is_err());
         let zero = SeedSpec {
             cluster_id: 0,
             ..spec(1)
