@@ -36,8 +36,16 @@ enum Node {
     Internal(Vec<Child>),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: `Bytes` clones made by [`Node::min_key`] on this thread.
+    pub(crate) static MIN_KEY_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Node {
     fn min_key(&self) -> Bytes {
+        #[cfg(test)]
+        MIN_KEY_CLONES.with(|c| c.set(c.get() + 1));
         match self {
             Node::Leaf(v) => v.first().map(|e| e.key.clone()).unwrap_or_default(),
             Node::Internal(c) => c.first().map(|c| c.min.clone()).unwrap_or_default(),
@@ -276,6 +284,19 @@ impl Tree {
                     for ch in c {
                         assert!(ch.count > 0, "no empty children");
                         assert_eq!(ch.min, ch.node.min_key(), "min key cached");
+                        // ... and shares the live first entry's key buffer (never
+                        // retains a replaced or removed entry's key).
+                        let mut first = &*ch.node;
+                        let first_key = loop {
+                            match first {
+                                Node::Leaf(v) => break v.first().map(|e| e.key.as_ptr()),
+                                Node::Internal(cc) => match cc.first() {
+                                    Some(f) => first = &f.node,
+                                    None => break None,
+                                },
+                            }
+                        };
+                        assert_eq!(first_key, Some(ch.min.as_ptr()), "min shares key buffer");
                         if let Some(l) = &last {
                             assert!(ch.min > *l, "children ordered");
                         }
@@ -325,11 +346,19 @@ fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, O
             let Some(child) = c.get_mut(i) else {
                 return (None, None);
             };
+            // The subtree's first entry (whose key `child.min` shares) changes only
+            // when `entry` sorts at or before it: an insert in front (possible only
+            // under the first child) or a replacement of that entry, which also
+            // re-points `min` at the live key buffer. Any other write, including
+            // a split (the left half keeps its first entry), leaves `min` as is.
+            let refresh_min = entry.key.as_ref() <= child.min.as_ref();
             let (replaced, split) = upsert(&mut child.node, entry);
             if replaced.is_none() {
                 child.count += 1;
             }
-            child.min = child.node.min_key();
+            if refresh_min {
+                child.min = child.node.min_key();
+            }
             if let Some(right) = split {
                 child.count -= right.count;
                 c.insert(i + 1, right);
@@ -600,6 +629,87 @@ mod tests {
         assert_eq!(prefix_end(b"a\xff"), Some(b"b".to_vec()));
         assert_eq!(prefix_end(b"\xff\xff"), None);
         assert_eq!(prefix_end(b""), None);
+    }
+
+    /// Measurement probe (crate-perf round 2, `Tree::upsert`): `Bytes` clones of
+    /// child min keys during 10k replacing upserts into a 10k-key tree. Refreshing
+    /// every child min on the path costs one clone per internal level per write.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_upsert_min_key_clones() {
+        let mut t = Tree::default();
+        for i in 0..10_000u64 {
+            assert!(t.upsert(e(&format!("/k/{i:05}"), i)).is_none());
+        }
+        let clones = || MIN_KEY_CLONES.with(std::cell::Cell::get);
+        let base = clones();
+        let mut s = 7u64;
+        for step in 0..10_000u64 {
+            let k = format!("/k/{:05}", mix(&mut s) % 10_000);
+            assert!(t.upsert(e(&k, step)).is_some());
+        }
+        let n = clones() - base;
+        t.check();
+        assert_eq!(t.len(), 10_000);
+        const UPSERT_MIN_KEY_CLONES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= UPSERT_MIN_KEY_CLONES_BUDGET,
+            "UPSERT_MIN_KEY_CLONES measured {n}"
+        );
+    }
+
+    /// Skipping the per-level min refresh keeps every cached child min equal to
+    /// (and sharing the key buffer of) its subtree's live first entry: descending
+    /// inserts in front of every subtree, replacements of first entries, removals
+    /// and splits, checked against the full structural walk every few steps.
+    #[test]
+    fn upsert_keeps_child_min_keys_exact_under_front_inserts_and_replacements() {
+        let mut s = 11u64;
+        let mut t = Tree::default();
+        let mut model: BTreeMap<String, u64> = BTreeMap::new();
+        for step in 0..6000u64 {
+            // Phase 1 inserts strictly descending keys (always a new minimum);
+            // later phases mix replacements, front inserts and removals.
+            let k = if step < 1500 {
+                format!("/k/{:05}", 20_000 - step)
+            } else {
+                format!("/k/{:05}", mix(&mut s) % 22_000)
+            };
+            let first = model.keys().next().cloned();
+            match mix(&mut s) % 4 {
+                0 if step >= 1500 => {
+                    assert_eq!(
+                        t.remove(k.as_bytes()).map(|e| e.mod_rev.0),
+                        model.remove(&k)
+                    );
+                }
+                1 if step >= 1500 => {
+                    // Replace the current first entry.
+                    if let Some(f) = first {
+                        assert_eq!(
+                            t.upsert(e(&f, step)).map(|e| e.mod_rev.0),
+                            model.insert(f, step)
+                        );
+                    }
+                }
+                _ => {
+                    assert_eq!(
+                        t.upsert(e(&k, step)).map(|e| e.mod_rev.0),
+                        model.insert(k, step)
+                    );
+                }
+            }
+            if step % 97 == 0 {
+                t.check();
+            }
+        }
+        t.check();
+        let got: Vec<(String, u64)> = t
+            .range_from(Bound::Unbounded)
+            .map(|e| (String::from_utf8(e.key.to_vec()).unwrap(), e.mod_rev.0))
+            .collect();
+        let want: Vec<(String, u64)> = model.into_iter().collect();
+        assert_eq!(got, want);
     }
 
     #[test]

@@ -25,6 +25,7 @@
 //! The original rules and bindings are retained for the cold paths
 //! ([`RbacSnapshot::rules_for`], [`RbacSnapshot::explain`]).
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -113,43 +114,126 @@ struct RuleSet {
     urls: Span,
 }
 
+/// A binding as published: its spec (cold-path reason text) and the rule set
+/// it resolved to, or the upstream resolution / validation message.
+///
+/// The message is a `Box<str>` (16 B, exact length, no spare capacity)
+/// rather than a `String`: it is never mutated after the build, and the
+/// `Ok(set)` variant fits beside the box's non-null pointer niche, so the
+/// field shrinks from 24 to 16 bytes per binding.
 #[derive(Clone, Debug)]
 struct BindingRecord {
     spec: BindingSpec,
-    target: Result<u32, String>,
+    target: Result<u32, Box<str>>,
 }
 
-/// Sorted role-table key (`Role`/`ClusterRole`, namespace, name), ordered by
-/// field so a binary search over `&str` components never allocates.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+const _: () = assert!(core::mem::size_of::<Result<u32, Box<str>>>() <= 16);
+
+/// Role-table key (`Role`/`ClusterRole`, namespace, name): spans into
+/// [`RoleTable::text`] instead of two owned `String`s per role.
+#[derive(Clone, Copy, Debug)]
 struct RoleKey {
     kind: RoleKind,
-    namespace: String,
-    name: String,
+    namespace: Span,
+    name: Span,
 }
 
-/// Position of a role key, comparing borrowed components (no allocation).
-fn role_position(
-    roles: &[(RoleKey, u32)],
-    kind: RoleKind,
-    namespace: &str,
-    name: &str,
-) -> Result<usize, usize> {
-    roles.binary_search_by(|(key, _)| {
+const _: () = assert!(core::mem::size_of::<(RoleKey, u32)>() <= 24);
+
+/// Cold role table backing `role_rules` / `role_ref_rules` and binding
+/// resolution.
+///
+/// Every role namespace and name is copied once into one `text` arena (a run
+/// of roles in the same namespace shares a single copy), so the snapshot no
+/// longer retains two heap `String`s per role next to the builder-sorted
+/// keys. Lookups compare the resolved `&str` components with exactly the old
+/// `(kind, namespace, name)` field order, over keys kept in the builder's
+/// `BTreeMap` order, so every hit / miss is unchanged. The arena is separate
+/// from the hot interner on purpose: the authorize-path string table (and
+/// [`SnapshotStats`]) stay byte-for-byte what they were.
+#[derive(Clone, Debug, Default)]
+struct RoleTable {
+    text: String,
+    /// Sorted by `(kind, namespace, name)`, unique.
+    keys: Vec<(RoleKey, u32)>,
+}
+
+impl RoleTable {
+    fn with_capacity(roles: usize, text_bytes: usize) -> Self {
+        Self {
+            text: String::with_capacity(text_bytes),
+            keys: Vec::with_capacity(roles),
+        }
+    }
+
+    /// Arena bytes [`RoleTable::push`] stores for keys arriving in this
+    /// order (the namespace once per run of equal namespaces).
+    fn text_bytes<'k>(keys: impl Iterator<Item = (&'k str, &'k str)>) -> usize {
+        let mut prev: Option<&str> = None;
+        let mut bytes = 0usize;
+        for (namespace, name) in keys {
+            if prev != Some(namespace) {
+                bytes = bytes.saturating_add(namespace.len());
+                prev = Some(namespace);
+            }
+            bytes = bytes.saturating_add(name.len());
+        }
+        bytes
+    }
+
+    fn str_of(&self, span: Span) -> &str {
+        let start = ix(span.start);
+        self.text.get(start..start + ix(span.len)).unwrap_or("")
+    }
+
+    fn intern_str(&mut self, s: &str) -> Span {
+        let start = self.text.len();
+        self.text.push_str(s);
+        Span::between(start, self.text.len())
+    }
+
+    /// Appends a key; callers push in strictly increasing key order.
+    fn push(&mut self, kind: RoleKind, namespace: &str, name: &str, set: u32) {
+        let prev = self.keys.last().map(|&(key, _)| key.namespace);
+        let namespace = match prev {
+            Some(span) if self.str_of(span) == namespace => span,
+            _ => self.intern_str(namespace),
+        };
+        let name = self.intern_str(name);
+        self.keys.push((
+            RoleKey {
+                kind,
+                namespace,
+                name,
+            },
+            set,
+        ));
+    }
+
+    fn cmp_key(&self, key: &RoleKey, kind: RoleKind, namespace: &str, name: &str) -> Ordering {
         key.kind
             .cmp(&kind)
-            .then_with(|| key.namespace.as_str().cmp(namespace))
-            .then_with(|| key.name.as_str().cmp(name))
-    })
-}
+            .then_with(|| self.str_of(key.namespace).cmp(namespace))
+            .then_with(|| self.str_of(key.name).cmp(name))
+    }
 
-fn role_set(roles: &[(RoleKey, u32)], kind: RoleKind, namespace: &str, name: &str) -> Option<u32> {
-    role_position(roles, kind, namespace, name)
-        .ok()
-        .and_then(|i| roles.get(i).map(|&(_, set)| set))
-}
+    fn is_sorted(&self) -> bool {
+        self.keys.windows(2).all(|w| match w {
+            [(a, _), (b, _)] => self
+                .cmp_key(a, b.kind, self.str_of(b.namespace), self.str_of(b.name))
+                .is_lt(),
+            _ => true,
+        })
+    }
 
-const _: () = assert!(core::mem::size_of::<(RoleKey, u32)>() <= 64);
+    /// Rule set of a role key, comparing borrowed components (no allocation).
+    fn set(&self, kind: RoleKind, namespace: &str, name: &str) -> Option<u32> {
+        self.keys
+            .binary_search_by(|(key, _)| self.cmp_key(key, kind, namespace, name))
+            .ok()
+            .and_then(|i| self.keys.get(i).map(|&(_, set)| set))
+    }
+}
 
 /// Request attributes resolved to symbols once per decision.
 #[derive(Clone, Copy)]
@@ -164,6 +248,14 @@ struct ResQuery {
 enum Query<'r> {
     Resource(ResQuery),
     NonResource { path: &'r str, sym: Option<Sym> },
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of [`RbacSnapshot::prepare`] calls on this thread: the
+    /// instructions proxy for per-decision request-symbol resolution work
+    /// (verb, group, `resource[/sub]`, subresource, name or URL lookups).
+    static PREPARE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy)]
@@ -190,7 +282,7 @@ pub struct RbacSnapshot {
     grant_keys: usize,
     rejected_bindings: usize,
     unbound_sets: usize,
-    roles: Vec<(RoleKey, u32)>,
+    roles: RoleTable,
     bindings: Vec<BindingRecord>,
 }
 
@@ -418,33 +510,31 @@ impl SnapshotBuilder {
             .collect();
         bound.sort_unstable();
         bound.dedup();
-        let mut roles: Vec<(RoleKey, u32)> = Vec::with_capacity(role_rules.len());
-        for (key, rules) in role_rules {
-            let (kind, namespace, name) = key;
+        let text_bytes = RoleTable::text_bytes(
+            role_rules
+                .keys()
+                .map(|(_, namespace, name)| (namespace.as_str(), name.as_str())),
+        );
+        let mut roles = RoleTable::with_capacity(role_rules.len(), text_bytes);
+        for ((kind, namespace, name), rules) in role_rules {
             let is_bound = bound
                 .binary_search(&(kind, namespace.as_str(), name.as_str()))
                 .is_ok();
             let set = c.compile_set(rules, is_bound);
-            roles.push((
-                RoleKey {
-                    kind,
-                    namespace,
-                    name,
-                },
-                set,
-            ));
+            roles.push(kind, &namespace, &name, set);
         }
-        debug_assert!(roles.iter().map(|(key, _)| key).is_sorted());
+        debug_assert!(roles.is_sorted());
         let mut pairs: Vec<([u32; 3], u32)> = Vec::with_capacity(specs.len() * 2);
         let mut bindings = Vec::with_capacity(specs.len());
         let mut sa_buf = String::with_capacity(64);
         let mut rejected = 0usize;
         for spec in specs {
             let target = match spec.validate() {
-                Ok(_) => resolve_role_ref(&roles, &spec.role_ref, spec.scope_namespace()),
+                Ok(_) => resolve_role_ref(&roles, &spec.role_ref, spec.scope_namespace())
+                    .map_err(String::into_boxed_str),
                 Err(e) => {
                     rejected += 1;
-                    Err(invalid_binding(&spec, &e))
+                    Err(invalid_binding(&spec, &e).into_boxed_str())
                 }
             };
             if let Ok(set) = target {
@@ -572,7 +662,7 @@ impl Compiler {
 
     fn finish(
         self,
-        roles: Vec<(RoleKey, u32)>,
+        roles: RoleTable,
         bindings: Vec<BindingRecord>,
         mut pairs: Vec<([u32; 3], u32)>,
         rejected_bindings: usize,
@@ -587,36 +677,41 @@ impl Compiler {
             self.rules.len(),
             self.sets.len(),
             pairs.len(),
+            roles.text.len(),
         ];
         if self.strings.overflowed() || !extents.iter().all(|&n| fits_u32(n)) {
             return Err(SnapshotError::TooLarge);
         }
         pairs.sort_unstable();
         pairs.dedup();
+        // Both maps are filled straight from iterators (no transient
+        // `(key, value)` vectors); the grant-key count is one extra pass over
+        // the sorted pairs, the index count is the `BTreeMap` length.
+        let grant_keys = pairs.chunk_by(|a, b| a.0 == b.0).count();
         let mut grant_sets = Vec::with_capacity(pairs.len());
-        let mut entries: Vec<([u32; 3], u64)> = Vec::with_capacity(pairs.len());
-        for chunk in pairs.chunk_by(|a, b| a.0 == b.0) {
-            let Some(&(key, _)) = chunk.first() else {
-                continue;
-            };
-            let start = grant_sets.len();
-            grant_sets.extend(chunk.iter().map(|p| p.1));
-            entries.push((key, Span::between(start, grant_sets.len()).pack()));
-        }
-        let index_entries: Vec<([u32; 3], u64)> = self
-            .index
-            .iter()
-            .map(|(k, m)| (*k, u64::from(*m)))
-            .collect();
+        let grants = KeyMap::build(
+            grant_keys,
+            pairs.chunk_by(|a, b| a.0 == b.0).filter_map(|chunk| {
+                let &(key, _) = chunk.first()?;
+                let start = grant_sets.len();
+                grant_sets.extend(chunk.iter().map(|p| p.1));
+                Some((key, Span::between(start, grant_sets.len()).pack()))
+            }),
+        );
+        let indexed_pairs = self.index.len();
+        let rule_index = KeyMap::build(
+            indexed_pairs,
+            self.index.iter().map(|(k, m)| (*k, u64::from(*m))),
+        );
         Ok(RbacSnapshot {
             strings: self.strings,
-            grants: KeyMap::build(&entries),
-            grant_keys: entries.len(),
+            grants,
+            grant_keys,
             rejected_bindings,
             unbound_sets: self.unbound_sets,
             grant_sets,
-            rule_index: KeyMap::build(&index_entries),
-            indexed_pairs: index_entries.len(),
+            rule_index,
+            indexed_pairs,
             sets: self.sets,
             residual: self.pools.residual,
             url_rules: self.pools.url_rules,
@@ -772,14 +867,16 @@ fn unsupported_kind(kind: &str) -> String {
 /// Upstream `GetRoleReferenceRules` resolution against the role table
 /// (`roleRef` already validated, or reported as unsupported kind).
 fn resolve_role_ref(
-    roles: &[(RoleKey, u32)],
+    roles: &RoleTable,
     role_ref: &RoleRefSpec,
     binding_namespace: &str,
 ) -> Result<u32, String> {
     match RoleKind::from_kind(&role_ref.kind) {
-        Some(RoleKind::Role) => role_set(roles, RoleKind::Role, binding_namespace, &role_ref.name)
+        Some(RoleKind::Role) => roles
+            .set(RoleKind::Role, binding_namespace, &role_ref.name)
             .ok_or_else(|| not_found("role", &role_ref.name)),
-        Some(RoleKind::ClusterRole) => role_set(roles, RoleKind::ClusterRole, "", &role_ref.name)
+        Some(RoleKind::ClusterRole) => roles
+            .set(RoleKind::ClusterRole, "", &role_ref.name)
             .ok_or_else(|| not_found("clusterrole", &role_ref.name)),
         None => Err(unsupported_kind(&role_ref.kind)),
     }
@@ -874,9 +971,21 @@ impl RbacSnapshot {
     /// treatment here. The privileged-group bypass is a separate, first-in-chain
     /// authorizer (upstream `reload.go` `kubernetes.io/system-privileged-group`),
     /// so a chain decides its position relative to every other authorizer.
+    ///
+    /// Subjects are resolved *before* the request symbols: `prepare`
+    /// (verb, group, `resource[/sub]`, subresource, name or URL lookups) runs
+    /// lazily, at most once, and only when some subject holds a grant key in
+    /// scope, so miss-heavy traffic from callers without any grant (anonymous,
+    /// unbound users and groups) never pays for it. The reorder cannot change
+    /// the decision: `prepare` and every lookup here are pure functions of the
+    /// immutable snapshot (`&self`, no interior mutability) and `req`; the
+    /// result is still the OR of the same per-subject, per-scope terms in the
+    /// same order (user, then groups; cluster scope, then namespace); and the
+    /// single cached `Prepared` value is exactly what an eager `prepare`
+    /// would have produced, so every set evaluation sees identical inputs.
     #[must_use]
     pub fn authorize(&self, req: &AuthzRequest<'_>) -> Decision {
-        self.authorize_prepared(req, &self.prepare(req, false))
+        self.authorize_lazy(req, false)
     }
 
     /// Zero-allocation RBAC decision for a resource request whose subresource
@@ -901,20 +1010,37 @@ impl RbacSnapshot {
             }
             return self.authorize(req);
         }
-        self.authorize_prepared(req, &self.prepare(req, true))
+        self.authorize_lazy(req, true)
     }
 
-    fn authorize_prepared(&self, req: &AuthzRequest<'_>, p: &Prepared<'_>) -> Decision {
+    /// Subject-first decision: request symbols are prepared lazily (at most
+    /// once), only when a subject grant key exists.
+    fn authorize_lazy(&self, req: &AuthzRequest<'_>, non_utf8_subresource: bool) -> Decision {
         let ns = if req.namespace.is_empty() {
             None
         } else {
             self.strings.get(req.namespace)
         };
-        if self.subject_allows(KIND_USER, req.user.name, ns, p) {
+        let mut prepared = None;
+        if self.subject_allows(
+            KIND_USER,
+            req.user.name,
+            ns,
+            req,
+            non_utf8_subresource,
+            &mut prepared,
+        ) {
             return Decision::Allow;
         }
         for group in req.user.groups {
-            if self.subject_allows(KIND_GROUP, group, ns, p) {
+            if self.subject_allows(
+                KIND_GROUP,
+                group,
+                ns,
+                req,
+                non_utf8_subresource,
+                &mut prepared,
+            ) {
                 return Decision::Allow;
             }
         }
@@ -928,6 +1054,8 @@ impl RbacSnapshot {
     }
 
     fn prepare<'r>(&self, req: &AuthzRequest<'r>, non_utf8_subresource: bool) -> Prepared<'r> {
+        #[cfg(test)]
+        PREPARE_CALLS.with(|c| c.set(c.get() + 1));
         let known = VerbMask::from_verb(req.verb);
         let want = known.map_or(VerbMask::ALL, |bit| bit.union(VerbMask::ALL));
         let custom_verb = if known.is_none() {
@@ -970,24 +1098,49 @@ impl RbacSnapshot {
         }
     }
 
+    /// `true` if subject `(kind, name)` is granted `req` cluster-wide or in
+    /// `ns`; `prepared` is the per-decision lazily computed request symbols.
     #[inline]
-    fn subject_allows(&self, kind: u32, name: &str, ns: Option<Sym>, p: &Prepared<'_>) -> bool {
+    fn subject_allows<'r>(
+        &self,
+        kind: u32,
+        name: &str,
+        ns: Option<Sym>,
+        req: &AuthzRequest<'r>,
+        non_utf8_subresource: bool,
+        prepared: &mut Option<Prepared<'r>>,
+    ) -> bool {
         let Some(subject) = self.strings.get(name) else {
             return false;
         };
-        self.grant_allows([kind, subject, NS_CLUSTER], p)
-            || ns.is_some_and(|ns| self.grant_allows([kind, subject, ns], p))
+        self.grant_allows(
+            [kind, subject, NS_CLUSTER],
+            req,
+            non_utf8_subresource,
+            prepared,
+        ) || ns.is_some_and(|ns| {
+            self.grant_allows([kind, subject, ns], req, non_utf8_subresource, prepared)
+        })
     }
 
+    /// Grant-key lookup first; request symbols are prepared (once per
+    /// decision) only when the key exists.
     #[inline]
-    fn grant_allows(&self, key: [u32; 3], p: &Prepared<'_>) -> bool {
+    fn grant_allows<'r>(
+        &self,
+        key: [u32; 3],
+        req: &AuthzRequest<'r>,
+        non_utf8_subresource: bool,
+        prepared: &mut Option<Prepared<'r>>,
+    ) -> bool {
         let Some(packed) = self.grants.get(key) else {
             return false;
         };
+        let p = *prepared.get_or_insert_with(|| self.prepare(req, non_utf8_subresource));
         Span::unpack(packed)
             .of(&self.grant_sets)
             .iter()
-            .any(|&set| self.set_allows(set, p))
+            .any(|&set| self.set_allows(set, &p))
     }
 
     fn set_allows(&self, set: u32, p: &Prepared<'_>) -> bool {
@@ -1125,7 +1278,7 @@ impl RbacSnapshot {
             }
             match &b.target {
                 Ok(set) => out.rules.extend(self.set_rules(*set)),
-                Err(e) => out.errors.push(e.clone()),
+                Err(e) => out.errors.push(String::from(&**e)),
             }
         }
         out
@@ -1210,7 +1363,7 @@ impl RbacSnapshot {
                         };
                     }
                 }
-                Err(e) => errors.push(e.clone()),
+                Err(e) => errors.push(String::from(&**e)),
             }
         }
         let reason = if errors.is_empty() {
@@ -1232,7 +1385,9 @@ impl RbacSnapshot {
             RoleKind::Role => namespace,
             RoleKind::ClusterRole => "",
         };
-        role_set(&self.roles, kind, namespace, name).map(|set| self.set_rules(set))
+        self.roles
+            .set(kind, namespace, name)
+            .map(|set| self.set_rules(set))
     }
 
     /// Upstream `GetRoleReferenceRules(roleRef, bindingNamespace)`.
@@ -1354,6 +1509,68 @@ mod tests {
             "RBAC: role.rbac.authorization.k8s.io \"nope\" not found"
         );
         assert!(s.stats().indexed_pairs >= 2);
+    }
+
+    /// Measurement probe: request-symbol preparations for a miss-heavy mix
+    /// (6 of 9 requests come from subjects holding no grant in scope, 1 from a
+    /// granted subject whose rules miss, 2 allow).
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn miss_heavy_authorize_prepare_probe() {
+        const ROUNDS: usize = 100;
+        let s = snapshot();
+        let anon_groups = vec![String::from("system:unauthenticated")];
+        let authed = vec![
+            String::from("system:authenticated"),
+            String::from("tenants"),
+        ];
+        let readers = vec![String::from("readers")];
+        let none: Vec<String> = Vec::new();
+        let anon = UserInfo::new("system:anonymous", &anon_groups);
+        let stranger = UserInfo::new("stranger", &authed);
+        let eve = UserInfo::new("eve", &none);
+        let bot = UserInfo::new("system:serviceaccount:dev:bot", &none);
+        let alice = UserInfo::new("alice", &readers);
+        let reqs = [
+            AuthzRequest::resource(anon, "get", "default", ResourceAttrs::new("", "pods")),
+            AuthzRequest::non_resource(anon, "get", "/healthz"),
+            AuthzRequest::resource(
+                stranger,
+                "list",
+                "kube-system",
+                ResourceAttrs::new("", "secrets"),
+            ),
+            AuthzRequest::non_resource(stranger, "get", "/metrics"),
+            AuthzRequest::resource(eve, "get", "dev", ResourceAttrs::new("", "pods")),
+            AuthzRequest::resource(
+                bot,
+                "get",
+                "prod",
+                ResourceAttrs::new("", "secrets").name("a"),
+            ),
+            AuthzRequest::resource(alice, "list", "dev", ResourceAttrs::new("", "pods")),
+            AuthzRequest::resource(
+                alice,
+                "create",
+                "dev",
+                ResourceAttrs::new("", "pods").subresource("exec"),
+            ),
+            AuthzRequest::non_resource(alice, "get", "/healthz"),
+        ];
+        let before = PREPARE_CALLS.with(std::cell::Cell::get);
+        let mut allowed = 0usize;
+        for _ in 0..ROUNDS {
+            for req in &reqs {
+                allowed += usize::from(s.authorize(req).is_allowed());
+            }
+        }
+        let n = PREPARE_CALLS.with(std::cell::Cell::get) - before;
+        assert_eq!(allowed, 2 * ROUNDS);
+        const PREPARE_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(n <= PREPARE_CALLS_BUDGET, "PREPARE_CALLS measured {n}");
+        // Subject-first: only alice's 3 requests (group `readers` holds a
+        // cluster grant) prepare request symbols; the 6 grant-less ones never do.
+        assert_eq!(n, 3 * ROUNDS, "PREPARE_CALLS measured {n}");
     }
 
     #[test]

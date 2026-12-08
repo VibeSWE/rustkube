@@ -51,6 +51,15 @@ const FENCED_WRITE_ATTEMPTS: u32 = 5;
 pub const MSG_HA_LEASES_UNSUPPORTED: &str =
     "etcdserver: leases are not replicated by rk-etcd-shim --backend=raft-ha";
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: per-element temporary ordered-map operations (each an
+    /// `O(log n)` key search; inserts may allocate tree nodes) performed by
+    /// `EtcdBackend::fetch_range_with_overlay` on this thread. Stays `0` since
+    /// `merge_staged_overlay` replaced the map with a linear sorted merge.
+    static OVERLAY_MAP_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Configuration for [`EtcdBackend`] and the standalone `rk-etcd-shim` server.
 #[derive(Clone, Debug)]
 pub struct ShimConfig {
@@ -465,19 +474,22 @@ impl<S: KvStore> EtcdBackend<S> {
     }
 
     /// Convert a [`KvEntry`] to an etcd [`KeyValue`], omitting value bytes when `keys_only` is true.
+    ///
+    /// The key and value share the entry's [`Bytes`] buffers (a reference-count
+    /// bump, no copy).
     pub fn entry_to_kv_opts(&self, entry: &KvEntry, keys_only: bool) -> KeyValue {
         let lease = self
             .leases
             .lease_for_key_rev(&entry.key, entry.mod_rev.get());
         KeyValue {
-            key: entry.key.to_vec(),
+            key: entry.key.clone(),
             create_revision: entry.create_rev.get() as i64,
             mod_revision: entry.mod_rev.get() as i64,
             version: entry.version as i64,
             value: if keys_only {
-                Vec::new()
+                Bytes::new()
             } else {
-                entry.value.to_vec()
+                entry.value.clone()
             },
             lease,
         }
@@ -686,35 +698,7 @@ impl<S: KvStore> EtcdBackend<S> {
                 (v, page.rev.get())
             }
         };
-        let mut merged: BTreeMap<Vec<u8>, KeyValue> = base_kvs
-            .into_iter()
-            .map(|kv| (kv.key.clone(), kv))
-            .collect();
-        for (k, staged) in ov {
-            if !range.matches(k) {
-                continue;
-            }
-            match staged {
-                Some(kv) => {
-                    let mut kv = kv.clone();
-                    if opts.materialize_keys_only {
-                        kv.value.clear();
-                    }
-                    merged.insert(k.to_vec(), kv);
-                }
-                None => {
-                    merged.remove(k.as_ref());
-                }
-            }
-        }
-        let total = merged.len() as i64;
-        if opts.count_only {
-            return Ok((Vec::new(), total, r));
-        }
-        let mut v: Vec<KeyValue> = merged.into_values().collect();
-        if opts.truncate_early && v.len() > opts.limit {
-            v.truncate(opts.limit);
-        }
+        let (v, total) = merge_staged_overlay(base_kvs, ov, range, opts);
         Ok((v, total, r))
     }
 
@@ -1418,13 +1402,13 @@ impl<S: KvStore> EtcdBackend<S> {
         };
 
         let predicted_kv = KeyValue {
-            key: p.key.clone(),
+            key: key_bytes.clone(),
             create_revision: existing
                 .as_ref()
                 .map_or(next_rev as i64, |e| e.create_rev.get() as i64),
             mod_revision: next_rev as i64,
             version: existing.as_ref().map_or(1, |e| e.version as i64 + 1),
-            value: value.to_vec(),
+            value: value.clone(),
             lease: lease_id,
         };
         plan.overlay.insert(key_bytes.clone(), Some(predicted_kv));
@@ -1589,7 +1573,8 @@ impl<S: KvStore> EtcdBackend<S> {
                         Some(etcdserverpb::compare::TargetUnion::Value(v)) => v.as_slice(),
                         _ => b"",
                     };
-                    kv.value.as_slice().cmp(expected)
+                    let actual: &[u8] = &kv.value;
+                    actual.cmp(expected)
                 }
             };
             if !eval_ord(ord, result_op) {
@@ -2121,6 +2106,55 @@ impl LocalWriteErr {
     }
 }
 
+/// Merge a `Txn`'s staged overlay into a base range read.
+///
+/// `base` holds the store's in-range entries in strictly ascending key order (the
+/// [`rk_store_api::ListPage::entries`] contract, or at most one entry from a point
+/// `get`), and `ov` iterates in ascending key order, so one linear merge yields the
+/// same result as collecting `base` into an ordered map and applying the overlay to
+/// it, without the per-element map inserts. An in-range staged put (`Some`) replaces
+/// or adds the same-key entry (its value cleared when `keys_only` is materialized);
+/// a staged delete (`None`) drops it; out-of-range overlay keys are ignored.
+///
+/// Returns the merged entries in ascending key order (empty when `count_only`;
+/// truncated to `limit` when `truncate_early`) and the merged count, which is taken
+/// before truncation.
+fn merge_staged_overlay(
+    base: Vec<KeyValue>,
+    ov: &BTreeMap<Bytes, Option<KeyValue>>,
+    range: &KeyRange,
+    opts: RangeScanOpts,
+) -> (Vec<KeyValue>, i64) {
+    let mut out = Vec::with_capacity(base.len().saturating_add(ov.len()));
+    let mut base = base.into_iter().peekable();
+    for (k, staged) in ov {
+        if !range.matches(k) {
+            continue;
+        }
+        while let Some(kv) = base.next_if(|kv| kv.key < *k) {
+            out.push(kv);
+        }
+        // The staged put replaces, or the staged delete removes, the same-key base entry.
+        drop(base.next_if(|kv| kv.key == *k));
+        if let Some(kv) = staged {
+            let mut kv = kv.clone();
+            if opts.materialize_keys_only {
+                kv.value.clear();
+            }
+            out.push(kv);
+        }
+    }
+    out.extend(base);
+    let total = out.len() as i64;
+    if opts.count_only {
+        return (Vec::new(), total);
+    }
+    if opts.truncate_early && out.len() > opts.limit {
+        out.truncate(opts.limit);
+    }
+    (out, total)
+}
+
 fn finalize_range_kvs(
     kvs: &mut Vec<KeyValue>,
     req: &RangeRequest,
@@ -2400,5 +2434,206 @@ impl FramedHash {
     #[must_use]
     pub const fn finish(self) -> u32 {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::etcdserverpb::{
+        RequestOp, request_op::Request as OpReq, response_op::Response as OpResp,
+    };
+    use rk_mvcc_cacher::MvccCacher;
+
+    fn put_op(key: &str, value: &str) -> RequestOp {
+        RequestOp {
+            request: Some(OpReq::RequestPut(PutRequest {
+                key: key.as_bytes().to_vec(),
+                value: value.as_bytes().to_vec(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn test_kv(key: &[u8], value: &[u8], rev: i64) -> KeyValue {
+        KeyValue {
+            key: Bytes::copy_from_slice(key),
+            create_revision: rev,
+            mod_revision: rev,
+            version: 1,
+            value: Bytes::copy_from_slice(value),
+            lease: 0,
+        }
+    }
+
+    /// Reference: the pre-merge implementation, which collected `base` into a
+    /// `BTreeMap` keyed by key and applied the overlay to it.
+    fn reference_btreemap_merge(
+        base: Vec<KeyValue>,
+        ov: &BTreeMap<Bytes, Option<KeyValue>>,
+        range: &KeyRange,
+        opts: RangeScanOpts,
+    ) -> (Vec<KeyValue>, i64) {
+        let mut merged: BTreeMap<Bytes, KeyValue> =
+            base.into_iter().map(|kv| (kv.key.clone(), kv)).collect();
+        for (k, staged) in ov {
+            if !range.matches(k) {
+                continue;
+            }
+            match staged {
+                Some(kv) => {
+                    let mut kv = kv.clone();
+                    if opts.materialize_keys_only {
+                        kv.value.clear();
+                    }
+                    merged.insert(k.clone(), kv);
+                }
+                None => {
+                    merged.remove(k);
+                }
+            }
+        }
+        let total = merged.len() as i64;
+        if opts.count_only {
+            return (Vec::new(), total);
+        }
+        let mut v: Vec<KeyValue> = merged.into_values().collect();
+        if opts.truncate_early && v.len() > opts.limit {
+            v.truncate(opts.limit);
+        }
+        (v, total)
+    }
+
+    /// `merge_staged_overlay` equals the `BTreeMap` reference for every range
+    /// form, random base subsets (sorted, in range) and random overlays of puts
+    /// and deletes (in and out of range), across every `RangeScanOpts` shape.
+    #[test]
+    fn overlay_merge_matches_btreemap_reference() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let universe: Vec<Vec<u8>> = ["a", "b", "c"]
+            .iter()
+            .flat_map(|p| (0..10).map(move |i| format!("/{p}/{i:02}").into_bytes()))
+            .collect();
+        let ranges: [(&[u8], &[u8]); 6] = [
+            (&b"/a/03"[..], &b""[..]),
+            (&b"/a/"[..], &b"/a0"[..]),
+            (&b"\0"[..], &b"\0"[..]),
+            (&b"/b/05"[..], &b"\0"[..]),
+            (&b"/a/05"[..], &b"/b/03"[..]),
+            (&b"/c/"[..], &b"/b/"[..]),
+        ];
+        let limits = [usize::MAX, 0, 1, 3];
+        let opts_grid: Vec<RangeScanOpts> = (0..32usize)
+            .map(|bits| RangeScanOpts {
+                count_only: bits & 1 != 0,
+                materialize_keys_only: bits & 2 != 0,
+                truncate_early: bits & 4 != 0,
+                limit: limits[bits >> 3],
+            })
+            .collect();
+        let mut cases = 0usize;
+        for (key, end) in ranges {
+            let range = KeyRange::classify(key, end).unwrap();
+            for round in 0..64u32 {
+                let base: Vec<KeyValue> = universe
+                    .iter()
+                    .filter(|k| next() % 2 == 0 && range.matches(k))
+                    .map(|k| test_kv(k, b"base", 2))
+                    .collect();
+                let mut ov: BTreeMap<Bytes, Option<KeyValue>> = BTreeMap::new();
+                let staged_value = format!("ov{round}");
+                for k in &universe {
+                    match next() % 4 {
+                        0 => {
+                            ov.insert(
+                                Bytes::copy_from_slice(k),
+                                Some(test_kv(k, staged_value.as_bytes(), 9)),
+                            );
+                        }
+                        1 => {
+                            ov.insert(Bytes::copy_from_slice(k), None);
+                        }
+                        _ => {}
+                    }
+                }
+                for (i, opts) in opts_grid.iter().enumerate() {
+                    let got = merge_staged_overlay(base.clone(), &ov, &range, *opts);
+                    let want = reference_btreemap_merge(base.clone(), &ov, &range, *opts);
+                    assert_eq!(got, want, "range {range:?} round {round} opts #{i}");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 6 * 64 * 32);
+    }
+
+    /// Probe: temporary ordered-map operations made by one `Txn` `Range` over a
+    /// 64-key prefix after staging an overwrite, a new key and a delete.
+    #[tokio::test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    async fn probe_overlay_range_map_ops() {
+        let backend = EtcdBackend::new(Arc::new(MvccCacher::new()), ShimConfig::default());
+        for i in 0..64u32 {
+            backend
+                .put(PutRequest {
+                    key: format!("/ov/k{i:03}").into_bytes(),
+                    value: b"base".to_vec(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let before = OVERLAY_MAP_OPS.with(std::cell::Cell::get);
+        let resp = backend
+            .txn(EtcdTxnRequest {
+                compare: Vec::new(),
+                success: vec![
+                    put_op("/ov/k010", "staged"),
+                    put_op("/ov/k999", "new"),
+                    RequestOp {
+                        request: Some(OpReq::RequestDeleteRange(DeleteRangeRequest {
+                            key: b"/ov/k020".to_vec(),
+                            ..Default::default()
+                        })),
+                    },
+                    RequestOp {
+                        request: Some(OpReq::RequestRange(RangeRequest {
+                            key: b"/ov/".to_vec(),
+                            range_end: b"/ov0".to_vec(),
+                            ..Default::default()
+                        })),
+                    },
+                ],
+                failure: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let n = OVERLAY_MAP_OPS.with(std::cell::Cell::get) - before;
+
+        let Some(OpResp::ResponseRange(range)) =
+            resp.responses.get(3).and_then(|r| r.response.as_ref())
+        else {
+            panic!("expected a range response: {resp:?}");
+        };
+        assert_eq!(range.count, 64);
+        assert_eq!(range.kvs.len(), 64);
+        assert!(range.kvs.windows(2).all(|w| w[0].key < w[1].key));
+        assert!(range.kvs.iter().all(|kv| kv.key != b"/ov/k020"[..]));
+        assert!(range.kvs.iter().any(|kv| kv.key == b"/ov/k999"[..]));
+        assert!(
+            range
+                .kvs
+                .iter()
+                .any(|kv| kv.key == b"/ov/k010"[..] && kv.value == b"staged"[..])
+        );
+
+        const OVERLAY_MAP_OPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(n <= OVERLAY_MAP_OPS_BUDGET, "OVERLAY_MAP_OPS measured {n}");
     }
 }

@@ -23,6 +23,7 @@ use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
+use std::sync::Arc;
 
 pub use bytes::Bytes;
 
@@ -589,7 +590,11 @@ pub struct BatchOpResult {
     /// `true` when this operation mutated the keyspace (`Put`, or `Delete` of a live key).
     pub mutated: bool,
     /// Value before this operation (populated when `return_prev` is `true`).
-    pub prev: Option<KvEntry>,
+    ///
+    /// Shared (`Arc`), not inline: stores hand out the `Arc<KvEntry>` they
+    /// already hold for the superseded version (a refcount bump, no copy), and
+    /// the result shrinks from 184 B to 104 B.
+    pub prev: Option<Arc<KvEntry>>,
     /// Value after this operation (populated when `return_current` is `true`; `None` for deletes).
     pub current: Option<KvEntry>,
 }
@@ -658,6 +663,12 @@ pub struct ListPage {
 
 /// A change notification. `Modified`/`Deleted` always carry `prev` so the API layer
 /// can synthesize selector-transition `ADDED`/`DELETED` events (Track 01 §3.5).
+///
+/// `Modified::prev` is a shared `Arc<KvEntry>`: the store's history already keeps
+/// the superseded version behind an `Arc`, so materializing an event per watcher
+/// is one refcount bump instead of an inline 88 B copy, and the event shrinks from
+/// 184 B to 104 B. `Deleted::prev` stays inline (that variant already fits in the
+/// `Modified` footprint, so sharing it would not shrink the event).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WatchEvent {
     /// Key created.
@@ -669,8 +680,8 @@ pub enum WatchEvent {
     Modified {
         /// New value.
         entry: KvEntry,
-        /// Previous value.
-        prev: KvEntry,
+        /// Previous value (shared; see the type docs).
+        prev: Arc<KvEntry>,
     },
     /// Key deleted at `rev`.
     Deleted {
@@ -848,6 +859,14 @@ const _: () = assert!(core::mem::size_of::<Revision>() == 8);
 const _: () = assert!(core::mem::size_of::<TxnReturnFlags>() <= 2);
 const _: () = assert!(core::mem::size_of::<ExpectRev>() <= 16);
 const _: () = assert!(core::mem::size_of::<StoreError>() <= 24);
+// Two `Bytes` (4 words each) + three `u64`s.
+const _: () = assert!(core::mem::size_of::<KvEntry>() <= 88); // was 88 B (unchanged)
+// Largest variant `Modified` = 88 B entry + 8 B `Arc` = 96 B, + 8 B tag (no
+// 3-value niche in it). Was 184 B: two inline `KvEntry` (176 B) + tag.
+const _: () = assert!(core::mem::size_of::<WatchEvent>() <= 104); // was 184 B
+// `Option<Arc<_>>` 8 B (null niche) + `Option<KvEntry>` 88 B + `bool`, padded.
+// Was 184 B: two inline `Option<KvEntry>` (176 B) + `bool`, padded.
+const _: () = assert!(core::mem::size_of::<BatchOpResult>() <= 104); // was 184 B
 
 /// Time source. Monotonic time drives every safety decision (Lease validity, write
 /// gates, timeouts); wall time is for display (`renewTime`) and may jump (NTP).
@@ -1157,6 +1176,29 @@ fn common_prefix_len(a: &[u8], b: &[u8], limit: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Crate-perf round 2, item 14 (measurement probe): in-memory size of the
+    /// values every watch delivery and every batch reply moves by value.
+    /// `KvEntry` is two `Bytes` (32 B each) plus three `u64`s.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn store_value_layout_probe() {
+        const KV_ENTRY_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const WATCH_EVENT_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const BATCH_OP_RESULT_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        let kv = core::mem::size_of::<KvEntry>();
+        let ev = core::mem::size_of::<WatchEvent>();
+        let br = core::mem::size_of::<BatchOpResult>();
+        assert!(kv <= KV_ENTRY_SIZE_BUDGET, "KV_ENTRY_SIZE measured {kv}");
+        assert!(
+            ev <= WATCH_EVENT_SIZE_BUDGET,
+            "WATCH_EVENT_SIZE measured {ev}"
+        );
+        assert!(
+            br <= BATCH_OP_RESULT_SIZE_BUDGET,
+            "BATCH_OP_RESULT_SIZE measured {br}"
+        );
+    }
 
     #[test]
     fn revision_fixed_width_roundtrip() {

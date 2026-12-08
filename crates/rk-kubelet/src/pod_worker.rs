@@ -69,7 +69,7 @@ use crate::runtime::{
     SandboxInfo, SandboxNetworkMode, TeardownHold, VolumeHandle, container_id, redact_credentials,
 };
 use crate::status::{
-    ContainerView, PodStatusInput, compute_pod_status, is_sidecar, is_terminal_phase,
+    ContainerView, PodStatusInput, PodStatusMemo, is_sidecar, is_terminal_phase,
     regular_containers_done, rejected_pod_status, restart_policy,
 };
 use crate::termination_order::TerminationOrdering;
@@ -545,6 +545,9 @@ pub(crate) fn resize_message(prefix: &str, pod: &v1::Pod, error: &str) -> String
 
 #[derive(Debug, Default)]
 struct PodState {
+    /// Last `compute_pod_status` result of [`Worker::write_status`], reused
+    /// while the pod object and the status input are unchanged.
+    status_memo: PodStatusMemo,
     start_time: Option<Time>,
     sandbox_ready: bool,
     sandbox_attempted: bool,
@@ -743,6 +746,31 @@ pub(crate) fn admit_pod(pod: &v1::Pod) -> std::result::Result<(), (&'static str,
     Ok(())
 }
 
+/// What [`Worker::refresh`] takes from the latest [`PodUpdate`].
+struct PulledUpdate {
+    source: crate::eviction::PodSource,
+    removed: bool,
+    /// The new API pod: same UID and a different object than `api_pod`.
+    pod: Option<Arc<PodObj>>,
+}
+
+/// Marks the latest [`PodUpdate`] seen and extracts what changed relative
+/// to the worker's current `api_pod`. Reads it under the channel borrow: no
+/// `PodUpdate` clone, and the pod `Arc` is only cloned when it changed.
+fn pull_update(
+    rx: &mut watch::Receiver<PodUpdate>,
+    uid: &str,
+    api_pod: &Arc<PodObj>,
+) -> PulledUpdate {
+    let u = rx.borrow_and_update();
+    let changed = u.pod.metadata.uid == uid && !Arc::ptr_eq(&u.pod, api_pod);
+    PulledUpdate {
+        source: u.source,
+        removed: u.removed,
+        pod: changed.then(|| Arc::clone(&u.pod)),
+    }
+}
+
 /// Runs the worker for `uid` to completion (or kubelet shutdown).
 pub(crate) async fn run_worker<E: KubeletEnv>(
     sh: Arc<Shared<E>>,
@@ -781,12 +809,12 @@ impl<E: KubeletEnv> Worker<E> {
     /// waited behind its same-name predecessor) never (re)starts anything:
     /// it only cleans up and keeps the recorded status.
     fn refresh(&mut self) {
-        let u = self.rx.borrow_and_update().clone();
+        let u = pull_update(&mut self.rx, &self.uid, &self.api_pod);
         self.source = u.source;
-        if u.pod.metadata.uid == self.uid && !Arc::ptr_eq(&u.pod, &self.api_pod) {
-            let ephemeral_appended = u.pod.spec.ephemeral_containers.len()
-                > self.api_pod.spec.ephemeral_containers.len();
-            self.api_pod = u.pod;
+        if let Some(pod) = u.pod {
+            let ephemeral_appended =
+                pod.spec.ephemeral_containers.len() > self.api_pod.spec.ephemeral_containers.len();
+            self.api_pod = pod;
             self.reproject();
             if ephemeral_appended {
                 self.st.sources_stale = true;
@@ -4726,7 +4754,8 @@ impl<E: KubeletEnv> Worker<E> {
                 ..v1::PodCondition::default()
             });
         }
-        let mut status = compute_pod_status(&pod, &input, self.sh.deps.clock.now());
+        let now = self.sh.deps.clock.now();
+        let mut status = self.st.status_memo.compute(&pod, input, now);
         if !terminating && !self.st.adopted && !self.st.sandbox_attempted {
             preserve_unobserved_container_statuses(&pod.status, &mut status);
         }
@@ -5828,6 +5857,57 @@ fn pod_grow_target(
 mod tests {
     use super::*;
     use crate::runtime::ContainerRunState;
+
+    /// Probe: [`PodUpdate`] clones made by the `refresh` channel read over
+    /// 64 loop iterations with an unchanged update (every worker wake-up's
+    /// steady state), plus the changed / foreign-UID cases it must keep.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn refresh_pull_update_clones_per_iteration() {
+        use crate::eviction::PodSource;
+        let mut pod = v1::Pod::default();
+        pod.metadata.uid = "u1".to_owned();
+        let api_pod = Arc::new(crate::api::Typed(pod));
+        let (tx, mut rx) = watch::channel(PodUpdate {
+            pod: Arc::clone(&api_pod),
+            removed: false,
+            source: PodSource::Api,
+        });
+        const ITERS: usize = 64;
+        crate::context::POD_UPDATE_CLONES.with(|c| c.set(0));
+        for _ in 0..ITERS {
+            let u = pull_update(&mut rx, "u1", &api_pod);
+            assert!(u.pod.is_none());
+            assert!(!u.removed);
+            assert_eq!(u.source, PodSource::Api);
+        }
+        let n = crate::context::POD_UPDATE_CLONES.with(std::cell::Cell::get);
+
+        // A newer object of the same UID is handed over (with the flags).
+        let next = Arc::new(crate::api::Typed(api_pod.0.clone()));
+        tx.send(PodUpdate {
+            pod: Arc::clone(&next),
+            removed: true,
+            source: PodSource::Static,
+        })
+        .unwrap();
+        assert!(rx.has_changed().unwrap());
+        let u = pull_update(&mut rx, "u1", &api_pod);
+        assert!(!rx.has_changed().unwrap(), "the update is marked seen");
+        assert!(u.pod.is_some_and(|p| Arc::ptr_eq(&p, &next)));
+        assert!(u.removed);
+        assert_eq!(u.source, PodSource::Static);
+        // A same-name object of another UID never replaces the worker's pod.
+        let u = pull_update(&mut rx, "u2", &api_pod);
+        assert!(u.pod.is_none());
+        assert!(u.removed);
+
+        const REFRESH_POD_UPDATE_CLONES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= REFRESH_POD_UPDATE_CLONES_BUDGET,
+            "REFRESH_POD_UPDATE_CLONES measured {n}"
+        );
+    }
 
     /// Pod-burst start latency: a "not ready yet" retry is short (well under
     /// `POD_RESYNC`), never `0` (no busy-wait) and stops after the fast

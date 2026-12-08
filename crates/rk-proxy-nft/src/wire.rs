@@ -1073,6 +1073,8 @@ pub struct NftBatch {
     begin_len: usize,
     msg_count: usize,
     msg_labels: Vec<(u32, String)>,
+    /// `false` only for crate-internal size probes ([`Self::unlabelled_probe`]).
+    record_labels: bool,
 }
 
 impl Default for NftBatch {
@@ -1092,6 +1094,19 @@ impl NftBatch {
     /// to detect concurrent kernel ruleset modifications.
     #[must_use]
     pub fn with_expected_genid(expected_genid: Option<u32>) -> Self {
+        Self::build(expected_genid, true)
+    }
+
+    /// Size-estimation probe: byte-identical wire encoding to
+    /// [`Self::with_expected_genid`], but it never renders per-message labels
+    /// (labels are only read from a [`FinalizedBatch`], and probes are never
+    /// finalized).
+    #[must_use]
+    pub(crate) fn unlabelled_probe(expected_genid: Option<u32>) -> Self {
+        Self::build(expected_genid, false)
+    }
+
+    fn build(expected_genid: Option<u32>, record_labels: bool) -> Self {
         let mut buf = Vec::with_capacity(1024);
         let begin_seq = next_seq();
         let start = push_nlmsghdr(&mut buf, NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST, begin_seq);
@@ -1107,6 +1122,7 @@ impl NftBatch {
             begin_len,
             msg_count: 0,
             msg_labels: Vec::new(),
+            record_labels,
         }
     }
 
@@ -1139,12 +1155,23 @@ impl NftBatch {
         self.buf.len()
     }
 
-    fn begin_msg(&mut self, op: u16, flags: u16, family: u8, label: String) -> usize {
+    /// Starts one inner message. `label` is only rendered (into the same string the
+    /// former eager `format!` produced) when this batch records labels; size-probe
+    /// batches never reach `finalize`, so they skip the per-message `String`.
+    fn begin_msg(
+        &mut self,
+        op: u16,
+        flags: u16,
+        family: u8,
+        label: core::fmt::Arguments<'_>,
+    ) -> usize {
         let seq = next_seq();
         let start = push_nlmsghdr(&mut self.buf, nft_msg_type(op), flags, seq);
         push_nfgenmsg(&mut self.buf, family, 0);
         self.msg_count += 1;
-        self.msg_labels.push((seq, label));
+        if self.record_labels {
+            self.msg_labels.push((seq, std::fmt::format(label)));
+        }
         start
     }
 
@@ -1155,7 +1182,7 @@ impl NftBatch {
             NFT_MSG_NEWTABLE,
             NLM_F_REQUEST | NLM_F_CREATE,
             family,
-            format!("NEWTABLE {name}"),
+            format_args!("NEWTABLE {name}"),
         );
         push_nla_str(&mut self.buf, NFTA_TABLE_NAME, name)?;
         finalize_nlmsg_at(&mut self.buf, start)?;
@@ -1185,7 +1212,7 @@ impl NftBatch {
             NFT_MSG_NEWTABLE,
             NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL,
             family,
-            format!("NEWTABLE(excl) {name}"),
+            format_args!("NEWTABLE(excl) {name}"),
         );
         push_nla_str(&mut self.buf, NFTA_TABLE_NAME, name)?;
         push_nla(&mut self.buf, NFTA_TABLE_USERDATA, owner)?;
@@ -1200,7 +1227,7 @@ impl NftBatch {
             NFT_MSG_DELTABLE,
             NLM_F_REQUEST,
             family,
-            format!("DELTABLE {name}"),
+            format_args!("DELTABLE {name}"),
         );
         push_nla_str(&mut self.buf, NFTA_TABLE_NAME, name)?;
         finalize_nlmsg_at(&mut self.buf, start)?;
@@ -1222,7 +1249,7 @@ impl NftBatch {
             NFT_MSG_NEWCHAIN,
             NLM_F_REQUEST | NLM_F_CREATE,
             family,
-            format!("NEWCHAIN {table}.{name}"),
+            format_args!("NEWCHAIN {table}.{name}"),
         );
         push_nla_str(&mut self.buf, NFTA_CHAIN_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_CHAIN_NAME, name)?;
@@ -1253,7 +1280,7 @@ impl NftBatch {
             NFT_MSG_NEWCHAIN,
             NLM_F_REQUEST | NLM_F_CREATE,
             family,
-            format!("NEWCHAIN {table}.{name}"),
+            format_args!("NEWCHAIN {table}.{name}"),
         );
         push_nla_str(&mut self.buf, NFTA_CHAIN_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_CHAIN_NAME, name)?;
@@ -1274,7 +1301,7 @@ impl NftBatch {
             NFT_MSG_DELCHAIN,
             NLM_F_REQUEST,
             family,
-            format!("DELCHAIN {table}.{name}"),
+            format_args!("DELCHAIN {table}.{name}"),
         );
         push_nla_str(&mut self.buf, NFTA_CHAIN_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_CHAIN_NAME, name)?;
@@ -1295,7 +1322,7 @@ impl NftBatch {
             NFT_MSG_DELRULE,
             NLM_F_REQUEST,
             family,
-            format!("FLUSHRULE {table}.{chain}"),
+            format_args!("FLUSHRULE {table}.{chain}"),
         );
         push_nla_str(&mut self.buf, NFTA_RULE_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_RULE_CHAIN, chain)?;
@@ -1316,7 +1343,7 @@ impl NftBatch {
             NFT_MSG_NEWSET,
             NLM_F_REQUEST | NLM_F_CREATE,
             family,
-            format!("NEWSET {table}.{}", spec.name),
+            format_args!("NEWSET {table}.{}", spec.name),
         );
         push_nla_str(&mut self.buf, NFTA_SET_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_SET_NAME, &spec.name)?;
@@ -1355,7 +1382,7 @@ impl NftBatch {
             NFT_MSG_DELSET,
             NLM_F_REQUEST,
             family,
-            format!("DELSET {table}.{name}"),
+            format_args!("DELSET {table}.{name}"),
         );
         push_nla_str(&mut self.buf, NFTA_SET_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_SET_NAME, name)?;
@@ -1511,7 +1538,12 @@ impl NftBatch {
         } else {
             "DELSETELEM"
         };
-        let start = self.begin_msg(op, flags, family, format!("{tag} {table}.{set} ({count})"));
+        let start = self.begin_msg(
+            op,
+            flags,
+            family,
+            format_args!("{tag} {table}.{set} ({count})"),
+        );
         push_nla_str(&mut self.buf, NFTA_SET_ELEM_LIST_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_SET_ELEM_LIST_SET, set)?;
         push_nla(
@@ -1533,7 +1565,7 @@ impl NftBatch {
             NFT_MSG_DELSETELEM,
             NLM_F_REQUEST,
             family,
-            format!("FLUSHSET {table}.{set}"),
+            format_args!("FLUSHSET {table}.{set}"),
         );
         push_nla_str(&mut self.buf, NFTA_SET_ELEM_LIST_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_SET_ELEM_LIST_SET, set)?;
@@ -1555,7 +1587,7 @@ impl NftBatch {
             NFT_MSG_NEWRULE,
             NLM_F_REQUEST | NLM_F_CREATE | NLM_F_APPEND,
             family,
-            format!("NEWRULE {table}.{chain}"),
+            format_args!("NEWRULE {table}.{chain}"),
         );
         push_nla_str(&mut self.buf, NFTA_RULE_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_RULE_CHAIN, chain)?;

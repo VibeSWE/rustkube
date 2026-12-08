@@ -1054,7 +1054,7 @@ where
         }
         result?;
         for d in [wake, backoff_wake].into_iter().flatten() {
-            self.timer.schedule_after(key.clone(), d);
+            self.timer.schedule_after_ref(key, d);
         }
         Ok(
             match expectation_requeue(self.expectations.remaining_ttl(key), needs_sync) {

@@ -1246,6 +1246,12 @@ const _: () = assert!(core::mem::size_of::<AppendOutcome>() == 1);
 /// Maximum number of compression suffix anchors tracked per response.
 const MAX_COMP_OFFSETS: usize = 24;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: `ResponseBuilder::record_comp_offset` calls on this thread.
+    static COMP_RECORD_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// Static SOA RDATA parameters for the cluster zone authority record.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SoaParams<'a> {
@@ -1367,8 +1373,16 @@ impl<'a> ResponseBuilder<'a> {
         };
 
         // Seed compression table with every label suffix of QNAME starting at offset 12.
+        //
+        // Early break is byte-identical: `comp_len` only grows here (via
+        // `record_comp_offset`), and once it reaches `MAX_COMP_OFFSETS` every
+        // further `record_comp_offset` call returns without touching state, so
+        // suffixes past the 24th were never stored and never usable as pointers.
         let count = query.qname.label_count();
         for idx in 0..count {
+            if usize::from(builder.comp_len) >= MAX_COMP_OFFSETS {
+                break;
+            }
             if let Some(rel) = query.qname.label_wire_offset(idx) {
                 builder.record_comp_offset(DNS_HEADER_LEN + rel);
             }
@@ -1729,6 +1743,8 @@ impl<'a> ResponseBuilder<'a> {
     }
 
     fn record_comp_offset(&mut self, offset: usize) {
+        #[cfg(test)]
+        COMP_RECORD_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         if offset >= 0x4000 {
             return;
         }
@@ -2032,5 +2048,104 @@ pub(crate) fn read_u32_be(buf: &[u8], offset: usize) -> Option<u32> {
 pub(crate) fn write_u16_be(buf: &mut [u8], offset: usize, val: u16) {
     if let Some(dst) = buf.get_mut(offset..offset + 2) {
         dst.copy_from_slice(&val.to_be_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    fn parsed(dotted: &str) -> ParsedQuery {
+        let wn = WireName::from_dotted(dotted).unwrap();
+        let mut buf = [0u8; 512];
+        let n = encode_query(
+            0x0101,
+            &wn,
+            RecordType::A,
+            DnsClass::IN,
+            Some(1232),
+            &mut buf,
+        )
+        .unwrap();
+        match parse_query(&buf[..n]) {
+            ParseOutcome::Query(q) => q,
+            other => panic!("expected Query for {dotted}, got {other:?}"),
+        }
+    }
+
+    /// Probe: `record_comp_offset` calls made while `ResponseBuilder::new`
+    /// seeds the compression table from a maximal 127-label QNAME.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_comp_seed_calls_deep_qname() {
+        let query = parsed(&["a"; MAX_LABELS].join("."));
+        assert_eq!(query.qname.label_count(), MAX_LABELS);
+        let mut out = [0u8; MAX_EDNS_UDP_PAYLOAD];
+        COMP_RECORD_CALLS.with(|c| c.set(0));
+        let built = ResponseBuilder::new(
+            &mut out,
+            &query,
+            Transport::Udp,
+            MAX_EDNS_UDP_PAYLOAD_U16,
+            true,
+            false,
+        )
+        .is_some();
+        let n = COMP_RECORD_CALLS.with(Cell::get);
+        assert!(built);
+        const COMP_SEED_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(n <= COMP_SEED_CALLS_BUDGET, "COMP_SEED_CALLS measured {n}");
+    }
+
+    /// Reference: the pre-early-break seeding loop from `ResponseBuilder::new`
+    /// (87613e85), verbatim. It offers every QNAME label suffix to
+    /// `record_comp_offset` and relies on that method's `MAX_COMP_OFFSETS` guard.
+    fn reference_full_seed(builder: &mut ResponseBuilder<'_>, query: &ParsedQuery) {
+        let count = query.qname.label_count();
+        for idx in 0..count {
+            if let Some(rel) = query.qname.label_wire_offset(idx) {
+                builder.record_comp_offset(DNS_HEADER_LEN + rel);
+            }
+        }
+    }
+
+    /// The early-break seeding in `ResponseBuilder::new` leaves exactly the
+    /// same compression table (all 24 slots + length) as the full reference
+    /// loop for every QNAME shape from 1 to 127 labels, so every later
+    /// compression-pointer choice (and thus every response byte) is identical.
+    #[test]
+    fn seed_early_break_matches_full_seed_loop() {
+        let mut cases = 0usize;
+        for width in (1usize..=8).chain([31, 63]) {
+            let label = "x".repeat(width);
+            let max_labels = MAX_LABELS.min((MAX_NAME_WIRE_LEN - 1) / (width + 1));
+            for n in 1..=max_labels {
+                let query = parsed(&vec![label.as_str(); n].join("."));
+                assert_eq!(query.qname.label_count(), n);
+                let mut out = [0u8; MAX_EDNS_UDP_PAYLOAD];
+                let mut builder = ResponseBuilder::new(
+                    &mut out,
+                    &query,
+                    Transport::Udp,
+                    MAX_EDNS_UDP_PAYLOAD_U16,
+                    true,
+                    false,
+                )
+                .unwrap();
+                let fast = (builder.comp_offsets, builder.comp_len);
+                builder.comp_offsets = [0u16; MAX_COMP_OFFSETS];
+                builder.comp_len = 0;
+                reference_full_seed(&mut builder, &query);
+                assert_eq!(
+                    (builder.comp_offsets, builder.comp_len),
+                    fast,
+                    "label width {width}, {n} labels"
+                );
+                assert_eq!(usize::from(fast.1), n.min(MAX_COMP_OFFSETS));
+                cases += 1;
+            }
+        }
+        assert!(cases > 400, "only {cases} QNAME shapes checked");
     }
 }

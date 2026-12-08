@@ -403,24 +403,24 @@ impl SoaMetaIndex {
         self.sweep_at = self.syms.len().saturating_add(SWEEP_EVERY);
     }
 
-    /// Evaluates `selector` over the SoA Bloom + label columns and returns
-    /// matching `(namespace, name)` pairs.
-    pub(crate) fn select_keys(
+    /// Evaluates `selector` over the SoA Bloom + label columns and calls
+    /// `on_match(namespace, name)` for every matching row, borrowing the
+    /// interned strings (no per-match `String` copies).
+    pub(crate) fn for_each_match(
         &self,
         namespace: Option<&str>,
         selector: &LabelSelector,
-    ) -> Vec<(String, String)> {
+        mut on_match: impl FnMut(&str, &str),
+    ) {
         let (indices, _stats) = self.table.select(&self.syms, Some(0), namespace, selector);
         let rows = self.table.rows();
-        let mut keys = Vec::new();
         for idx in indices {
             if let Some(row) = rows.get(idx) {
                 let ns = self.syms.resolve(row.ns).unwrap_or("");
                 let name = self.syms.resolve(row.name).unwrap_or("");
-                keys.push((ns.to_owned(), name.to_owned()));
+                on_match(ns, name);
             }
         }
-        keys
     }
 
     /// Approximate heap bytes owned by the SoA metadata table.

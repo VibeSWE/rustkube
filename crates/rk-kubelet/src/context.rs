@@ -226,7 +226,7 @@ impl PodRegistry {
 }
 
 /// Latest desired state delivered to a pod worker.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct PodUpdate {
     /// Latest pod object from the API.
     pub(crate) pod: Arc<crate::api::PodObj>,
@@ -234,6 +234,27 @@ pub(crate) struct PodUpdate {
     pub(crate) removed: bool,
     /// Trusted ingestion source assigned by the kubelet's config channel.
     pub(crate) source: crate::eviction::PodSource,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: [`PodUpdate`] clones made on this thread.
+    pub(crate) static POD_UPDATE_CLONES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Field-by-field clone (exactly what `#[derive(Clone)]` generated),
+/// counted in test builds.
+impl Clone for PodUpdate {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        POD_UPDATE_CLONES.with(|c| c.set(c.get().saturating_add(1)));
+        Self {
+            pod: Arc::clone(&self.pod),
+            removed: self.removed,
+            source: self.source,
+        }
+    }
 }
 
 /// State shared by every worker of one kubelet.

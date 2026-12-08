@@ -229,13 +229,35 @@ struct Pin {
     generation: u64,
     snap: Option<Arc<Snapshot>>,
     expires_ns: u64,
+    /// Reverse-delta overlay of the last historical page served under this lease
+    /// (never set alongside `snap`): at most one per lease, dropped with it.
+    overlay: Option<Box<CachedOverlay>>,
 }
 
-/// An active lease observed by a reader: `(generation, snapshot-if-pinned)`.
+const _: () = assert!(std::mem::size_of::<Pin>() <= 48);
+
+/// An active lease observed by a reader: `(generation, snapshot-if-pinned,
+/// cached-overlay-if-taken)`.
 #[derive(Debug)]
 struct Lease {
     generation: u64,
     snap: Option<Arc<Snapshot>>,
+    overlay: Option<Box<CachedOverlay>>,
+}
+
+/// A historical `LIST`'s reverse-delta overlay, cached on the lease
+/// ([`Pin::overlay`]) that serves its continuations so the next page folds in only
+/// the deltas committed since this one instead of rescanning `(rev, head]`.
+///
+/// Valid only for exactly `rev` and `prefix`, as of `head`: `map` holds, for every
+/// key of `prefix` changed in `(rev, head]`, its value as of `rev` (the `prev` of
+/// its earliest delta after `rev`). Never served for another revision or prefix.
+#[derive(Debug)]
+struct CachedOverlay {
+    rev: u64,
+    head: u64,
+    prefix: Box<[u8]>,
+    map: Overlay,
 }
 
 /// Bounded TTL table of revisions leased by in-flight paginated `LIST`s.
@@ -244,20 +266,54 @@ struct PinTable {
     pins: VecDeque<Pin>,
     /// Last issued lease generation.
     next_generation: u64,
+    /// Lower bound on every lease's `expires_ns` (`0` = unknown, `u64::MAX` = no
+    /// lease). Every expiry write lowers it to at most the written value; removals
+    /// leave it a (conservative) lower bound; a full [`Self::expire`] scan makes it
+    /// exact again.
+    min_expires_ns: u64,
+    /// Test-only: leases whose expiry `expire` compared.
+    #[cfg(test)]
+    expire_examined: usize,
 }
 
 impl PinTable {
+    /// Drop every lease with `expires_ns <= now`. `O(1)` while `now` is below the
+    /// earliest expiry (nothing can be due), otherwise one scan that also
+    /// recomputes that bound.
     fn expire(&mut self, now: u64) {
-        self.pins.retain(|p| p.expires_ns > now);
+        if now < self.min_expires_ns {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.expire_examined += self.pins.len();
+        }
+        let mut min = u64::MAX;
+        self.pins.retain(|p| {
+            let live = p.expires_ns > now;
+            if live {
+                min = min.min(p.expires_ns);
+            }
+            live
+        });
+        self.min_expires_ns = min;
+    }
+
+    /// Record that some lease now expires at `expires_ns`.
+    fn note_expiry(&mut self, expires_ns: u64) {
+        self.min_expires_ns = self.min_expires_ns.min(expires_ns);
     }
 
     /// The active lease for `rev`: `None` when there is none (expired, evicted,
-    /// compacted, revoked or never leased).
-    fn lease(&mut self, rev: u64, now: u64) -> Option<Lease> {
+    /// compacted, revoked or never leased). `take_overlay` moves the lease's cached
+    /// overlay out to the caller (one reader extends it at a time; a concurrent
+    /// reader of the same lease rebuilds its own).
+    fn lease(&mut self, rev: u64, now: u64, take_overlay: bool) -> Option<Lease> {
         self.expire(now);
-        self.pins.iter().find(|p| p.rev == rev).map(|p| Lease {
+        self.pins.iter_mut().find(|p| p.rev == rev).map(|p| Lease {
             generation: p.generation,
             snap: p.snap.clone(),
+            overlay: if take_overlay { p.overlay.take() } else { None },
         })
     }
 
@@ -266,6 +322,7 @@ impl PinTable {
     fn insert(&mut self, rev: u64, snap: Option<Arc<Snapshot>>, now: u64, ttl: u64, cap: usize) {
         self.expire(now);
         let expires_ns = now.saturating_add(ttl);
+        self.note_expiry(expires_ns);
         if let Some(p) = self.pins.iter_mut().find(|p| p.rev == rev) {
             p.expires_ns = expires_ns;
             if p.snap.is_none() {
@@ -279,6 +336,7 @@ impl PinTable {
             generation: self.next_generation,
             snap,
             expires_ns,
+            overlay: None,
         });
         while self.pins.len() > cap {
             self.pins.pop_front();
@@ -291,16 +349,48 @@ impl PinTable {
     /// returned (the next continuation fails with `410`).
     fn renew(&mut self, rev: u64, generation: u64, now: u64, ttl: u64) -> bool {
         self.expire(now);
+        let expires_ns = now.saturating_add(ttl);
+        // A lower bound may be conservative: note it even if nothing is renewed.
+        self.note_expiry(expires_ns);
         match self
             .pins
             .iter_mut()
             .find(|p| p.rev == rev && p.generation == generation)
         {
             Some(p) => {
-                p.expires_ns = now.saturating_add(ttl);
+                p.expires_ns = expires_ns;
                 true
             }
             None => false,
+        }
+    }
+
+    /// Cache `ov` on the active lease of `ov.rev` for its next continuation
+    /// (replacing any overlay cached there). Skipped when that lease pins a
+    /// snapshot (its pages never read an overlay) or when all cached overlays would
+    /// together index more than `budget` keys (`ring_max_events`: never more keys
+    /// than the ring itself retains). The cache is thus bounded by both the lease
+    /// capacity and that key budget, and every overlay is dropped with its lease.
+    fn stash_overlay(&mut self, ov: Option<Box<CachedOverlay>>, budget: usize) {
+        let Some(ov) = ov else {
+            return;
+        };
+        let others: usize = self
+            .pins
+            .iter()
+            .filter(|p| p.rev != ov.rev)
+            .filter_map(|p| p.overlay.as_ref())
+            .map(|o| o.map.len())
+            .sum();
+        if others.saturating_add(ov.map.len()) > budget {
+            return;
+        }
+        if let Some(p) = self
+            .pins
+            .iter_mut()
+            .find(|p| p.rev == ov.rev && p.snap.is_none())
+        {
+            p.overlay = Some(ov);
         }
     }
 
@@ -338,6 +428,9 @@ pub(crate) struct Core {
     pin_hits: AtomicU64,
     overlay_reads: AtomicU64,
     history_examined: AtomicU64,
+    /// Test-only: ring deltas visited building historical `LIST` overlays.
+    #[cfg(test)]
+    pub(crate) overlay_deltas_visited: AtomicU64,
     /// Test-only hook run by a continuation `list_page_counted` after the page was
     /// read and *before* its lease is renewed (no locks held).
     #[cfg(test)]
@@ -486,6 +579,8 @@ impl MvccCacherBuilder {
                 pin_hits: AtomicU64::new(0),
                 overlay_reads: AtomicU64::new(0),
                 history_examined: AtomicU64::new(0),
+                #[cfg(test)]
+                overlay_deltas_visited: AtomicU64::new(0),
                 #[cfg(test)]
                 before_lease_renew: Mutex::new(None),
                 #[cfg(test)]
@@ -909,11 +1004,62 @@ impl MvccCacher {
     /// Pinned snapshot for `rev`, if an active lease holds one.
     fn pinned(&self, rev: u64) -> Option<Arc<Snapshot>> {
         let now = self.now();
-        let hit = lock(&self.core.pins).lease(rev, now).and_then(|l| l.snap);
+        let hit = lock(&self.core.pins)
+            .lease(rev, now, false)
+            .and_then(|l| l.snap);
         if hit.is_some() {
             self.core.pin_hits.fetch_add(1, Ordering::Relaxed);
         }
         hit
+    }
+
+    /// Reverse-delta overlay of `prefix` at `rev` as of the snapshot `head`: for every
+    /// key of `prefix` changed in `(rev, head]`, its value as of `rev` (the `prev` of
+    /// its earliest delta after `rev`).
+    ///
+    /// `cached` (taken from the lease serving this page) is extended by only the
+    /// deltas in `(cached.head, head]` when it was built for exactly this `rev` and
+    /// `prefix` at or below `head`; anything else is discarded and `(rev, head]`
+    /// scanned afresh. Either way the result equals a fresh scan: deltas are
+    /// immutable once committed, and folding newer ones in insert-if-absent keeps
+    /// each key's earliest `prev`. Fails exactly like a fresh scan (`ring.check`).
+    fn historical_overlay(
+        &self,
+        prefix: &[u8],
+        rev: u64,
+        head: u64,
+        cached: Option<Box<CachedOverlay>>,
+    ) -> Result<Box<CachedOverlay>, StoreError> {
+        let ring = read(&self.core.ring);
+        ring.check(rev)?;
+        let mut ov = match cached {
+            Some(c) if c.rev == rev && c.head <= head && c.prefix.as_ref() == prefix => c,
+            _ => Box::new(CachedOverlay {
+                rev,
+                head: rev,
+                prefix: prefix.into(),
+                map: Overlay::new(),
+            }),
+        };
+        #[cfg(test)]
+        let mut visited = 0u64;
+        for d in ring.range(ov.head, head) {
+            #[cfg(test)]
+            {
+                visited += 1;
+            }
+            if d.key.starts_with(prefix) {
+                ov.map
+                    .entry(d.key.clone())
+                    .or_insert_with(|| d.prev.clone());
+            }
+        }
+        #[cfg(test)]
+        self.core
+            .overlay_deltas_visited
+            .fetch_add(visited, Ordering::Relaxed);
+        ov.head = head;
+        Ok(ov)
     }
 
     /// Synchronous point read at `at` (or the head).
@@ -1017,11 +1163,12 @@ impl MvccCacher {
             opts.limit
         };
         // Fresh head reads use the captured head directly: no pin-table lock.
+        // Historical (overlay) pages take the lease's cached overlay to extend.
         let leased = if fresh_head {
             None
         } else {
             let now = self.now();
-            lock(&self.core.pins).lease(at, now)
+            lock(&self.core.pins).lease(at, now, at != head.rev)
         };
         if continuation && leased.is_none() {
             // `max(floor, head)` is always servable by a fresh read: it is at or
@@ -1034,8 +1181,11 @@ impl MvccCacher {
                 compacted: Revision(floor.max(head.rev)),
             });
         }
-        let generation = leased.as_ref().map(|l| l.generation);
-        let base = match leased.and_then(|l| l.snap) {
+        let (generation, pinned, cached) = match leased {
+            Some(l) => (Some(l.generation), l.snap, l.overlay),
+            None => (None, None, None),
+        };
+        let base = match pinned {
             Some(pinned) => {
                 self.core.pin_hits.fetch_add(1, Ordering::Relaxed);
                 Some(pinned)
@@ -1043,48 +1193,21 @@ impl MvccCacher {
             None if at == head.rev => Some(head.clone()),
             None => None,
         };
-        let (entries, more, remaining) = match &base {
+        let (entries, more, remaining, overlay) = match &base {
             Some(snap) => {
-                let (entries, more) = scan_page(&snap.tree, None, prefix, lo, limit);
-                let remaining = if more {
-                    count_after(
-                        &snap.tree,
-                        None,
-                        prefix,
-                        entries.last().map(|e| e.key.as_ref()),
-                    )
-                } else {
-                    0
-                };
-                (entries, more, remaining)
+                let (entries, more, remaining) = counted_page(&snap.tree, None, prefix, lo, limit);
+                (entries, more, remaining, None)
             }
             None => {
                 self.core.overlay_reads.fetch_add(1, Ordering::Relaxed);
-                let overlay = {
-                    let ring = read(&self.core.ring);
-                    ring.check(at)?;
-                    let mut ov = Overlay::new();
-                    for d in ring.range(at, head.rev) {
-                        if d.key.starts_with(prefix) && above(lo, &d.key) {
-                            ov.entry(d.key.clone()).or_insert_with(|| d.prev.clone());
-                        }
-                    }
-                    ov
-                };
-                let (entries, more) = scan_page(&head.tree, Some(&overlay), prefix, lo, limit);
-                let remaining = if more {
-                    count_after(
-                        &head.tree,
-                        Some(&overlay),
-                        prefix,
-                        entries.last().map(|e| e.key.as_ref()),
-                    )
-                } else {
-                    0
-                };
-                (entries, more, remaining)
+                let ov = self.historical_overlay(prefix, at, head.rev, cached)?;
+                let (entries, more, remaining) =
+                    counted_page(&head.tree, Some(&ov.map), prefix, lo, limit);
+                (entries, more, remaining, Some(ov))
             }
         };
+        // The overlay is cached only on a lease that serves a further page; the
+        // last page drops it.
         if more {
             let cfg = self.core.cfg;
             match (continuation, generation) {
@@ -1095,7 +1218,10 @@ impl MvccCacher {
                         hook();
                     }
                     let now = self.now();
-                    lock(&self.core.pins).renew(at, generation, now, cfg.pin_ttl_ns);
+                    let mut pins = lock(&self.core.pins);
+                    if pins.renew(at, generation, now, cfg.pin_ttl_ns) {
+                        pins.stash_overlay(overlay, cfg.ring_max_events);
+                    }
                 }
                 // Fresh page (or rv<0 inconsistent continuation): issue (or refresh) a lease.
                 _ => {
@@ -1105,6 +1231,7 @@ impl MvccCacher {
                     // lease below it.
                     if at >= self.core.floor.load(Ordering::Acquire) {
                         pins.insert(at, base, now, cfg.pin_ttl_ns, cfg.pin_capacity);
+                        pins.stash_overlay(overlay, cfg.ring_max_events);
                     }
                 }
             }
@@ -1126,8 +1253,9 @@ impl MvccCacher {
         })
     }
 
-    /// Release the lease (and any snapshot pinned) for `rev` (a client finished or
-    /// abandoned paging). Later continuations at `rev` fail with `410`.
+    /// Release the lease (and any snapshot pinned or overlay cached) for `rev` (a
+    /// client finished or abandoned paging). Later continuations at `rev` fail with
+    /// `410`.
     pub fn unpin(&self, rev: Revision) {
         lock(&self.core.pins).pins.retain(|p| p.rev != rev.get());
     }
@@ -1326,10 +1454,7 @@ fn stage_batch_ops(
                     version,
                 });
                 tree.upsert(cur.clone());
-                let prev_ret = flags
-                    .return_prev
-                    .then(|| prev.as_deref().cloned())
-                    .flatten();
+                let prev_ret = flags.return_prev.then(|| prev.clone()).flatten();
                 let cur_ret = flags.return_current.then(|| KvEntry::clone(&cur));
                 deltas.push(Arc::new(Delta {
                     rev: rev.get(),
@@ -1346,10 +1471,7 @@ fn stage_batch_ops(
             WriteOp::Delete => {
                 if prev.is_some() {
                     tree.remove_present(&op.key);
-                    let prev_ret = flags
-                        .return_prev
-                        .then(|| prev.as_deref().cloned())
-                        .flatten();
+                    let prev_ret = flags.return_prev.then(|| prev.clone()).flatten();
                     deltas.push(Arc::new(Delta {
                         rev: rev.get(),
                         key: op.key,
@@ -1431,13 +1553,27 @@ fn scan_page(
     }
 }
 
-/// `true` when `key` satisfies the lower bound `lo`.
-fn above(lo: Bound<&[u8]>, key: &[u8]) -> bool {
-    match lo {
-        Bound::Included(b) => key >= b,
-        Bound::Excluded(b) => key > b,
-        Bound::Unbounded => true,
-    }
+/// [`scan_page`] plus the exact number of live keys of `prefix` after the page
+/// (`0` when it is the last). Returns `(entries, more, remaining)`.
+fn counted_page(
+    tree: &Tree,
+    overlay: Option<&Overlay>,
+    prefix: &[u8],
+    lo: Bound<&[u8]>,
+    limit: usize,
+) -> (Vec<KvEntry>, bool, usize) {
+    let (entries, more) = scan_page(tree, overlay, prefix, lo, limit);
+    let remaining = if more {
+        count_after(
+            tree,
+            overlay,
+            prefix,
+            entries.last().map(|e| e.key.as_ref()),
+        )
+    } else {
+        0
+    };
+    (entries, more, remaining)
 }
 
 /// Live keys of `prefix` strictly after `last` (`O(log N)` + overlay size).

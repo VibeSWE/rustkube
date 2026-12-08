@@ -1012,6 +1012,74 @@ mod oracle {
     pub(super) fn any_rule_allows(rules: &[Rule], req: &AuthzRequest<'_>) -> bool {
         rules.iter().any(|r| rule_allows(r, req))
     }
+
+    /// Role table lookup: last insert wins per `(kind, namespace, name)`, a
+    /// `ClusterRole` ignores the namespace it was added with, and a `Role`
+    /// without a namespace is dropped.
+    pub(super) fn role_rules<'r>(
+        roles: &'r Roles,
+        kind: RoleKind,
+        ns: &str,
+        name: &str,
+    ) -> Option<&'r [Rule]> {
+        roles
+            .iter()
+            .rev()
+            .find(|(k, n, role, _)| {
+                *k == kind
+                    && role == name
+                    && match kind {
+                        RoleKind::ClusterRole => true,
+                        RoleKind::Role => !n.is_empty() && n == ns,
+                    }
+            })
+            .map(|(_, _, _, rules)| rules.as_slice())
+    }
+
+    /// Upstream `GetRoleReferenceRules` with exact error text.
+    pub(super) fn role_ref_rules<'r>(
+        roles: &'r Roles,
+        role_ref: &RoleRefSpec,
+        ns: &str,
+    ) -> Result<&'r [Rule], String> {
+        let name = &role_ref.name;
+        match role_ref.kind.as_str() {
+            "Role" => role_rules(roles, RoleKind::Role, ns, name)
+                .ok_or_else(|| format!("role.rbac.authorization.k8s.io \"{name}\" not found")),
+            "ClusterRole" => role_rules(roles, RoleKind::ClusterRole, "", name).ok_or_else(|| {
+                format!("clusterrole.rbac.authorization.k8s.io \"{name}\" not found")
+            }),
+            other => Err(format!("unsupported role reference kind: \"{other}\"")),
+        }
+    }
+
+    /// Resolution errors of every binding applying to `user` in `ns`, in
+    /// upstream visit order (cluster bindings, then the namespace's).
+    pub(super) fn rules_for_errors(
+        roles: &Roles,
+        bindings: &[BindingSpec],
+        user: UserInfo<'_>,
+        ns: &str,
+    ) -> Vec<String> {
+        let cluster = bindings
+            .iter()
+            .filter(|b| b.kind == BindingKind::ClusterRoleBinding);
+        let namespaced = bindings
+            .iter()
+            .filter(|b| b.kind == BindingKind::RoleBinding && !ns.is_empty() && b.namespace == ns);
+        cluster
+            .chain(namespaced)
+            .filter(|b| b.subjects.iter().any(|s| applies(user, s, scope(b))))
+            .filter_map(|b| match b.validate() {
+                Err(e) => Some(format!(
+                    "{}.rbac.authorization.k8s.io \"{}\" is invalid: {e}",
+                    b.kind.resource(),
+                    b.name
+                )),
+                Ok(_) => role_ref_rules(roles, &b.role_ref, scope(b)).err(),
+            })
+            .collect()
+    }
 }
 
 const VERBS: &[&str] = &[
@@ -1044,6 +1112,8 @@ const URLS: &[&str] = &[
 ];
 const USERS: &[&str] = &[
     "alice",
+    // Never a binding subject: the miss-heavy (no grant at all) path.
+    "stranger",
     "bob",
     "system:serviceaccount:ns1:sa",
     "system:serviceaccount:ns2:sa",
@@ -1110,14 +1180,13 @@ fn arb_subject() -> impl Strategy<Value = SubjectSpec> {
 fn arb_role() -> impl Strategy<Value = (RoleKind, String, String, Vec<Rule>)> {
     (
         prop_oneof![Just(RoleKind::Role), Just(RoleKind::ClusterRole)],
-        select(&["ns1", "ns2"][..]),
+        // `""` exercises the dropped namespace-less `Role`; a `ClusterRole`
+        // keeps its (ignored) namespace so `add_role` must normalise it.
+        select(&["", "ns1", "ns2"][..]),
         select(ROLE_NAMES),
         prop::collection::vec(arb_rule(), 0..4),
     )
-        .prop_map(|(k, ns, name, rules)| {
-            let ns = if k == RoleKind::ClusterRole { "" } else { ns };
-            (k, ns.to_owned(), name.to_owned(), rules)
-        })
+        .prop_map(|(k, ns, name, rules)| (k, ns.to_owned(), name.to_owned(), rules))
 }
 
 fn arb_binding() -> impl Strategy<Value = BindingSpec> {
@@ -1247,6 +1316,37 @@ proptest! {
                 .cloned()
                 .collect();
             prop_assert!(confirm_no_escalation(&snap, req.user, req.namespace, &self_coverable).is_ok());
+            // Resolution errors: exact text and visit order.
+            let want_errors = oracle::rules_for_errors(&roles, &bindings, req.user, req.namespace);
+            prop_assert_eq!(&listed.errors, &want_errors);
+            if !want {
+                prop_assert_eq!(&snap.explain(&req).errors, &want_errors);
+            }
+        }
+        // Role table: last-insert-wins lookups and exact `roleRef` error text.
+        let names = ROLE_NAMES.iter().copied().chain(["missing", ""]);
+        for name in names {
+            for ns in ["", "ns1", "ns2", "ns3"] {
+                for kind in [RoleKind::Role, RoleKind::ClusterRole] {
+                    prop_assert_eq!(
+                        snap.role_rules(kind, ns, name),
+                        oracle::role_rules(&roles, kind, ns, name),
+                        "role_rules({:?}, {:?}, {:?})", kind, ns, name
+                    );
+                }
+                for ref_kind in ["Role", "ClusterRole", "Bogus", ""] {
+                    let role_ref = RoleRefSpec {
+                        api_group: "rbac.authorization.k8s.io".into(),
+                        kind: ref_kind.into(),
+                        name: name.into(),
+                    };
+                    prop_assert_eq!(
+                        snap.role_ref_rules(&role_ref, ns),
+                        oracle::role_ref_rules(&roles, &role_ref, ns),
+                        "role_ref_rules({:?}, {:?})", role_ref, ns
+                    );
+                }
+            }
         }
     }
 

@@ -37,7 +37,7 @@
     clippy::needless_pass_by_value
 )]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,8 +47,8 @@ use proptest::sample::Index;
 use proptest::test_runner::RngSeed;
 use rk_meta_soa::{LabelSelector, Op as SelOp, Requirement};
 use rk_mvcc_cacher::{
-    CountedPage, DELTA_OVERHEAD_BYTES, IndexSpec, MvccCacher, MvccConfig, MvccWatch, WatchOptions,
-    decode_continue, encode_continue,
+    CountedPage, DELTA_OVERHEAD_BYTES, IndexSpec, MvccCacher, MvccConfig, MvccWatch, Snapshot,
+    WatchOptions, decode_continue, encode_continue,
 };
 use rk_store_api::{
     Clock, ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage, REVISION_DIGITS, Revision,
@@ -399,7 +399,10 @@ struct Model {
 fn to_event(rev: u64, prev: Option<KvEntry>, cur: Option<KvEntry>) -> WatchEvent {
     match (prev, cur) {
         (None, Some(entry)) => WatchEvent::Added { entry },
-        (Some(prev), Some(entry)) => WatchEvent::Modified { entry, prev },
+        (Some(prev), Some(entry)) => WatchEvent::Modified {
+            entry,
+            prev: Arc::new(prev),
+        },
         (Some(prev), None) => WatchEvent::Deleted {
             prev,
             rev: Revision(rev),
@@ -1454,6 +1457,173 @@ proptest! {
     #[test]
     fn mvcc_matches_reference_model((s, selectors, ops) in scenario()) {
         run(s, selectors, &ops);
+    }
+}
+
+/// One step of [`historical_pages_match_brute_force`].
+#[derive(Clone, Debug)]
+enum HistOp {
+    /// Put (`false`) or delete (`true`) `KEYS[k]`.
+    Write(usize, bool),
+    /// Advance cursor `c` by one page of `limit`. An idle cursor starts a fresh
+    /// `LIST` of `PREFIXES[p]` at the uncompacted recorded revision `rev` picks.
+    Page {
+        c: usize,
+        limit: usize,
+        p: usize,
+        rev: Index,
+    },
+    /// Release the lease on cursor `c`'s revision (`unpin`).
+    Unpin(usize),
+    /// Compact to the recorded revision the index picks.
+    Compact(Index),
+}
+
+fn hist_op() -> impl Strategy<Value = HistOp> {
+    prop_oneof![
+        6 => (0..KEYS.len(), any::<bool>()).prop_map(|(k, del)| HistOp::Write(k, del)),
+        8 => (0..3usize, 1..5usize, 0..PREFIXES.len(), any::<Index>())
+            .prop_map(|(c, limit, p, rev)| HistOp::Page { c, limit, p, rev }),
+        1 => (0..3usize).prop_map(HistOp::Unpin),
+        1 => any::<Index>().prop_map(HistOp::Compact),
+    ]
+}
+
+/// An in-flight historical `LIST`: revision, `PREFIXES` index, continuation key.
+#[derive(Debug)]
+struct HistCursor {
+    at: u64,
+    prefix: usize,
+    after: Bytes,
+}
+
+/// Brute-force expected page: the first `limit` entries of `prefix` after `after`
+/// in the snapshot captured while its revision was the head, recomputed from
+/// scratch (no overlay, no lease).
+fn brute_page(snap: &Snapshot, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> CountedPage {
+    let mut entries: Vec<KvEntry> = snap
+        .iter_prefix(prefix)
+        .filter(|e| after.is_none_or(|a| e.key.as_ref() > a))
+        .map(|e| KvEntry::clone(e))
+        .collect();
+    let total = entries.len();
+    entries.truncate(limit);
+    let remaining = u64::try_from(total - entries.len()).unwrap();
+    let continue_after = if total > limit {
+        entries.last().map(|e| e.key.clone())
+    } else {
+        None
+    };
+    CountedPage {
+        page: ListPage {
+            entries,
+            rev: snap.revision(),
+            continue_after,
+            remaining_item_count: Some(remaining),
+        },
+        remaining_item_count: remaining,
+    }
+}
+
+proptest! {
+    #![proptest_config(cfg(2))]
+
+    /// Paginated historical `LIST`s interleaved with writes, `unpin`s and
+    /// compactions equal a brute-force recompute from the snapshot captured while
+    /// their revision was the head (entries, `continue`, `remainingItemCount`), and
+    /// fail with exactly the reference `410` once their lease or revision is gone.
+    /// Writes between pages exercise the lease-cached overlay's extension; cursors
+    /// of different prefixes on one revision exercise its rebuild.
+    #[test]
+    fn historical_pages_match_brute_force(ops in prop::collection::vec(hist_op(), 1..60)) {
+        let store = MvccCacher::new();
+        let mut snaps: BTreeMap<u64, Arc<Snapshot>> = BTreeMap::new();
+        snaps.insert(store.current_revision().get(), store.snapshot());
+        let mut leases: BTreeSet<u64> = BTreeSet::new();
+        let mut floor = store.compacted_revision().get();
+        let mut cursors: [Option<HistCursor>; 3] = [None, None, None];
+        for (n, op) in ops.iter().enumerate() {
+            let head = store.current_revision().get();
+            match *op {
+                HistOp::Write(k, del) => {
+                    let req = if del {
+                        TxnRequest::delete(key(k), None)
+                    } else {
+                        TxnRequest::put(key(k), format!("v{n}"))
+                    };
+                    if let Ok(TxnOutcome::Committed { rev, .. }) = store.txn_sync(req) {
+                        let snap = store.snapshot();
+                        prop_assert_eq!(snap.revision(), rev);
+                        snaps.insert(rev.get(), snap);
+                    }
+                }
+                HistOp::Page { c, limit, p, rev } => match cursors[c].take() {
+                    None => {
+                        let live: Vec<u64> = snaps.range(floor..).map(|(r, _)| *r).collect();
+                        let at = live[rev.index(live.len())];
+                        let pfx = prefix(p);
+                        let got = store
+                            .list_page_counted(&pfx, None, limit, Some(Revision(at)))
+                            .unwrap();
+                        prop_assert_eq!(&got, &brute_page(&snaps[&at], &pfx, None, limit));
+                        if let Some(after) = got.page.continue_after {
+                            leases.insert(at);
+                            cursors[c] = Some(HistCursor { at, prefix: p, after });
+                        }
+                    }
+                    Some(cur) => {
+                        let pfx = prefix(cur.prefix);
+                        let got = store.list_page_counted(
+                            &pfx,
+                            Some(cur.after.as_ref()),
+                            limit,
+                            Some(Revision(cur.at)),
+                        );
+                        let want = if cur.at < floor {
+                            Err(StoreError::Compacted {
+                                requested: Revision(cur.at),
+                                compacted: Revision(floor),
+                            })
+                        } else if !leases.contains(&cur.at) {
+                            Err(StoreError::Compacted {
+                                requested: Revision(cur.at),
+                                compacted: Revision(floor.max(head)),
+                            })
+                        } else {
+                            Ok(brute_page(
+                                &snaps[&cur.at],
+                                &pfx,
+                                Some(cur.after.as_ref()),
+                                limit,
+                            ))
+                        };
+                        prop_assert_eq!(&got, &want);
+                        if let Ok(CountedPage {
+                            page: ListPage { continue_after: Some(after), .. },
+                            ..
+                        }) = got
+                        {
+                            cursors[c] = Some(HistCursor { after, ..cur });
+                        }
+                    }
+                },
+                HistOp::Unpin(c) => {
+                    if let Some(cur) = &cursors[c] {
+                        store.unpin(Revision(cur.at));
+                        leases.remove(&cur.at);
+                    }
+                }
+                HistOp::Compact(idx) => {
+                    let revs: Vec<u64> = snaps.keys().copied().collect();
+                    let target = revs[idx.index(revs.len())];
+                    let want = floor.max(target.min(head));
+                    floor = store.compact_sync(Revision(target)).get();
+                    prop_assert_eq!(floor, want);
+                    leases.retain(|&r| r >= floor);
+                }
+            }
+        }
+        prop_assert_eq!(store.stats().pins, leases.len());
     }
 }
 

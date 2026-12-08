@@ -2792,3 +2792,389 @@ fn list_page_counted_opts_inclusive_and_unleased() {
     assert_eq!(unleased.page.entries[0].key.as_ref(), b"/ns/c");
     assert_eq!(unleased.page.remaining_item_count, Some(1));
 }
+
+/// Measurement probe (crate-perf round 2, overlay cache): ring deltas visited
+/// building reverse-delta overlays across a 10-page historical paginated `LIST`
+/// (1000 keys, 500 newer history deltas). Rebuilding the overlay on every page
+/// costs about `pages x history`; a lease-cached overlay about `history`.
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn probe_historical_pagination_overlay_deltas_visited() {
+    let s = MvccCacher::new();
+    for i in 0..1000 {
+        put(&s, &format!("/p/{i:04}"), "v0");
+    }
+    let at = s.current_revision();
+    for i in 0..500 {
+        put(&s, &format!("/p/{:04}", (i * 7) % 1000), "v1");
+    }
+    let visited = || s.core.overlay_deltas_visited.load(Ordering::Relaxed);
+    let base = visited();
+    let mut got = Vec::new();
+    let mut after: Option<Bytes> = None;
+    let mut pages = 0u64;
+    loop {
+        let p = s
+            .list_page_counted(b"/p/", after.as_deref(), 100, Some(at))
+            .unwrap();
+        pages += 1;
+        assert_eq!(p.page.rev, at);
+        assert_eq!(p.remaining_item_count, 1000 - 100 * pages);
+        got.extend(
+            p.page
+                .entries
+                .iter()
+                .map(|e| (e.key.clone(), e.value.clone())),
+        );
+        after = p.page.continue_after;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 10);
+    let want: Vec<Bytes> = (0..1000)
+        .map(|i| Bytes::from(format!("/p/{i:04}")))
+        .collect();
+    assert_eq!(got.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), want);
+    assert!(
+        got.iter().all(|(_, v)| v.as_ref() == b"v0"),
+        "values as of `at`"
+    );
+    let n = usize::try_from(visited() - base).unwrap();
+    const OVERLAY_DELTAS_VISITED_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= OVERLAY_DELTAS_VISITED_BUDGET,
+        "OVERLAY_DELTAS_VISITED measured {n}"
+    );
+}
+
+/// One random single-delta write under `/a/` or `/b/`: a put, or a delete of a
+/// live key.
+fn churn(s: &MvccCacher, seed: &mut u64) {
+    let n = mix(seed);
+    let k = format!(
+        "/{}/{:03}",
+        if n % 3 == 0 { 'b' } else { 'a' },
+        (n >> 8) % 61
+    );
+    if n % 5 == 0 && s.get_sync(k.as_bytes(), None).unwrap().0.is_some() {
+        del(s, &k);
+    } else {
+        put(s, &k, &format!("v{n}"));
+    }
+}
+
+/// Brute-force historical page source: every entry of `prefix` after `after` in
+/// the snapshot captured while its revision was the head.
+fn brute_after(snap: &Snapshot, prefix: &[u8], after: Option<&[u8]>) -> Vec<KvEntry> {
+    snap.iter_prefix(prefix)
+        .filter(|e| after.is_none_or(|a| e.key.as_ref() > a))
+        .map(|e| KvEntry::clone(e))
+        .collect()
+}
+
+/// Lease-cached reverse-delta overlay equivalence: historical pages equal a
+/// brute-force listing of the snapshot captured while their revision was the head,
+/// with writes (puts, deletes, re-creates) between pages (cache extension), several
+/// prefixes sharing one lease (rebuild on prefix mismatch) and two revisions
+/// leased at once (a cache is never served for another revision). A lone cursor's
+/// continuation visits only the deltas committed since its previous page, and the
+/// cache dies with the lease (last page, `unpin`, compaction).
+#[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)] // one scripted scenario, read top to bottom
+fn cached_overlay_pagination_matches_brute_force_under_interleaved_writes() {
+    struct Cursor {
+        prefix: &'static [u8],
+        snap: Arc<Snapshot>,
+        after: Option<Bytes>,
+        done: bool,
+    }
+    let s = MvccCacher::new();
+    let mut seed = 0x0c0f_fee0_u64;
+    for _ in 0..400 {
+        churn(&s, &mut seed);
+    }
+    let snap_a = s.snapshot();
+    for _ in 0..50 {
+        churn(&s, &mut seed);
+    }
+    let snap_b = s.snapshot();
+    for _ in 0..50 {
+        churn(&s, &mut seed);
+    }
+    fn cursor(prefix: &'static [u8], snap: &Arc<Snapshot>) -> Cursor {
+        Cursor {
+            prefix,
+            snap: snap.clone(),
+            after: None,
+            done: false,
+        }
+    }
+    let mut cursors = [
+        cursor(b"/a/", &snap_a),
+        cursor(b"/b/", &snap_a),
+        cursor(b"/a/", &snap_b),
+        cursor(b"/", &snap_b),
+    ];
+    let mut pages = 0usize;
+    while cursors.iter().any(|c| !c.done) {
+        for c in cursors.iter_mut().filter(|c| !c.done) {
+            let limit = usize::try_from(mix(&mut seed) % 7 + 1).unwrap();
+            let rev = c.snap.revision();
+            let p = s
+                .list_page_counted(c.prefix, c.after.as_deref(), limit, Some(rev))
+                .unwrap();
+            let want = brute_after(&c.snap, c.prefix, c.after.as_deref());
+            let take = want.len().min(limit);
+            let more = want.len() > limit;
+            assert_eq!(p.page.rev, rev);
+            assert_eq!(p.page.entries.as_slice(), &want[..take]);
+            assert_eq!(
+                p.page.continue_after,
+                more.then(|| want[take - 1].key.clone())
+            );
+            assert_eq!(
+                p.remaining_item_count,
+                u64::try_from(want.len() - take).unwrap()
+            );
+            assert_eq!(p.page.remaining_item_count, Some(p.remaining_item_count));
+            c.after = p.page.continue_after;
+            c.done = c.after.is_none();
+            pages += 1;
+            // Every cached overlay belongs to its own lease's revision.
+            let head = s.current_revision().get();
+            for pin in &lock(&s.core.pins).pins {
+                if let Some(ov) = &pin.overlay {
+                    assert_eq!(ov.rev, pin.rev);
+                    assert!(ov.rev < ov.head && ov.head <= head);
+                }
+            }
+            // Writes between pages: the next continuation extends its overlay.
+            for _ in 0..mix(&mut seed) % 4 {
+                churn(&s, &mut seed);
+            }
+        }
+    }
+    assert!(pages > 20, "pagination is not vacuous: {pages} pages");
+
+    // A lone cursor visits only the deltas committed since its previous page.
+    let snap = s.snapshot();
+    let at = snap.revision();
+    for _ in 0..40 {
+        churn(&s, &mut seed);
+    }
+    let visited = || s.core.overlay_deltas_visited.load(Ordering::Relaxed);
+    let cached = || {
+        lock(&s.core.pins)
+            .pins
+            .iter()
+            .any(|p| p.rev == at.get() && p.overlay.is_some())
+    };
+    let base = visited();
+    let first = s.list_page_counted(b"/", None, 4, Some(at)).unwrap();
+    assert_eq!(visited() - base, 40, "first page scans `(at, head]` once");
+    assert!(cached());
+    let all = brute_after(&snap, b"/", None);
+    assert_eq!(first.page.entries.as_slice(), &all[..4]);
+    let mut want_rest = all.len() - 4;
+    assert_eq!(
+        first.remaining_item_count,
+        u64::try_from(want_rest).unwrap()
+    );
+    let mut after = first.page.continue_after;
+    let mut drop_checked = false;
+    while let Some(a) = after {
+        let writes = mix(&mut seed) % 4;
+        for _ in 0..writes {
+            churn(&s, &mut seed);
+        }
+        let base = visited();
+        let p = s
+            .list_page_counted(b"/", Some(&a[..]), 4, Some(at))
+            .unwrap();
+        assert_eq!(visited() - base, writes, "extension visits only new deltas");
+        let want = brute_after(&snap, b"/", Some(&a[..]));
+        assert_eq!(p.page.entries.as_slice(), &want[..want.len().min(4)]);
+        want_rest -= p.page.entries.len();
+        assert_eq!(p.remaining_item_count, u64::try_from(want_rest).unwrap());
+        after = p.page.continue_after;
+        if after.is_none() {
+            // The last page drops the overlay; the lease itself lives on.
+            assert!(!cached());
+            assert!(lock(&s.core.pins).pins.iter().any(|p| p.rev == at.get()));
+        } else if !drop_checked && want_rest > 8 {
+            // `unpin` drops the cache with the lease: the continuation is a 410
+            // and a fresh page rebuilds from `(at, head]`.
+            drop_checked = true;
+            s.unpin(at);
+            assert!(!cached());
+            assert!(is_410(s.list_page_counted(
+                b"/",
+                after.as_deref(),
+                4,
+                Some(at)
+            )));
+            let a = after.clone().unwrap();
+            let base = visited();
+            let head = s.current_revision().get();
+            let p = s
+                .list_page_counted_opts(
+                    b"/",
+                    ListPageOpts {
+                        bound: ListBound::After(&a[..]),
+                        limit: 4,
+                        at: Some(at),
+                        require_lease: false,
+                    },
+                )
+                .unwrap();
+            assert_eq!(visited() - base, head - at.get(), "rebuilt from scratch");
+            let want = brute_after(&snap, b"/", Some(&a[..]));
+            assert_eq!(p.page.entries.as_slice(), &want[..want.len().min(4)]);
+            want_rest -= p.page.entries.len();
+            assert_eq!(p.remaining_item_count, u64::try_from(want_rest).unwrap());
+            assert!(cached(), "the fresh page re-leased and cached");
+            after = p.page.continue_after;
+        }
+    }
+    assert!(drop_checked);
+    // Compaction drops every lease and its cache.
+    let p = s.list_page_counted(b"/", None, 1, Some(at)).unwrap();
+    assert!(p.page.continue_after.is_some() && cached());
+    s.compact_sync(s.current_revision());
+    assert!(!cached());
+    assert_eq!(s.stats().pins, 0);
+}
+
+/// Measurement probe (crate-perf round 2, `PinTable::expire`): lease expiries
+/// compared by `expire` while 1024 continuations (16 rounds over 64 live leases,
+/// none due) are served. A full scan per lease/renew costs `2 x 64` per page.
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn probe_pin_table_expire_examined() {
+    let (s, clock) = manual_store(MvccConfig {
+        pin_capacity: 64,
+        pin_ttl_ns: 1_000_000,
+        ..MvccConfig::default()
+    });
+    for i in 0..4 {
+        put(&s, &format!("/k/{i}"), "v");
+    }
+    let mut revs = Vec::new();
+    for _ in 0..64 {
+        revs.push(s.list_page_counted(b"/k/", None, 1, None).unwrap().page.rev);
+        put(&s, "/other", "bump");
+    }
+    assert_eq!(s.stats().pins, 64);
+    let examined = || lock(&s.core.pins).expire_examined;
+    let base = examined();
+    for round in 0..16u64 {
+        clock.0.store(round, Ordering::SeqCst);
+        for &rev in &revs {
+            let p = s
+                .list_page_counted(b"/k/", Some(b"/k/0"), 1, Some(rev))
+                .unwrap();
+            assert_eq!(keys(&p.page.entries), ["/k/1"]);
+            assert_eq!(p.remaining_item_count, 2);
+        }
+    }
+    let n = examined() - base;
+    assert_eq!(s.stats().pins, 64, "no lease expired or was evicted");
+    const PIN_EXPIRE_EXAMINED_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= PIN_EXPIRE_EXAMINED_BUDGET,
+        "PIN_EXPIRE_EXAMINED measured {n}"
+    );
+}
+
+/// `PinTable` with its cached minimum expiry behaves exactly like the
+/// scan-on-every-call reference under random lease / insert / renew / prune /
+/// revoke sequences, tiny capacities, zero TTLs and a non-monotonic clock.
+#[test]
+fn pin_table_min_expiry_matches_full_scan_reference() {
+    #[derive(Debug, PartialEq)]
+    struct Ref {
+        rev: u64,
+        generation: u64,
+        expires_ns: u64,
+    }
+    fn ref_expire(r: &mut Vec<Ref>, now: u64) {
+        r.retain(|p| p.expires_ns > now);
+    }
+    let mut seed = 0x0e4b_1e5e_u64;
+    for _case in 0..64 {
+        let mut t = PinTable::default();
+        let mut r: Vec<Ref> = Vec::new();
+        let mut next_gen = 0u64;
+        let cap = usize::try_from(mix(&mut seed) % 6 + 1).unwrap();
+        for _ in 0..400 {
+            let now = mix(&mut seed) % 200;
+            let ttl = mix(&mut seed) % 60;
+            let rev = mix(&mut seed) % 8;
+            match mix(&mut seed) % 5 {
+                0 => {
+                    let got = t.lease(rev, now, false).map(|l| l.generation);
+                    ref_expire(&mut r, now);
+                    let want = r.iter().find(|p| p.rev == rev).map(|p| p.generation);
+                    assert_eq!(got, want);
+                }
+                1 => {
+                    t.insert(rev, None, now, ttl, cap);
+                    ref_expire(&mut r, now);
+                    let expires_ns = now.saturating_add(ttl);
+                    if let Some(p) = r.iter_mut().find(|p| p.rev == rev) {
+                        p.expires_ns = expires_ns;
+                    } else {
+                        next_gen += 1;
+                        r.push(Ref {
+                            rev,
+                            generation: next_gen,
+                            expires_ns,
+                        });
+                        while r.len() > cap {
+                            r.remove(0);
+                        }
+                    }
+                }
+                2 => {
+                    let generation = mix(&mut seed) % (next_gen + 1);
+                    let got = t.renew(rev, generation, now, ttl);
+                    ref_expire(&mut r, now);
+                    let want = match r
+                        .iter_mut()
+                        .find(|p| p.rev == rev && p.generation == generation)
+                    {
+                        Some(p) => {
+                            p.expires_ns = now.saturating_add(ttl);
+                            true
+                        }
+                        None => false,
+                    };
+                    assert_eq!(got, want);
+                }
+                3 => {
+                    t.prune_below(rev);
+                    r.retain(|p| p.rev >= rev);
+                }
+                _ => {
+                    t.pins.retain(|p| p.rev != rev);
+                    r.retain(|p| p.rev != rev);
+                }
+            }
+            let got: Vec<Ref> = t
+                .pins
+                .iter()
+                .map(|p| Ref {
+                    rev: p.rev,
+                    generation: p.generation,
+                    expires_ns: p.expires_ns,
+                })
+                .collect();
+            assert_eq!(got, r);
+            assert!(
+                t.pins.iter().all(|p| p.expires_ns >= t.min_expires_ns),
+                "min_expires_ns is a lower bound"
+            );
+        }
+    }
+}

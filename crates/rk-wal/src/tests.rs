@@ -5,7 +5,7 @@
 use core::ops::ControlFlow;
 use std::sync::Arc;
 
-use crate::crc32c::{crc32c, crc32c_append};
+use crate::crc32c::{crc32c, crc32c_append, crc32c_append_soft};
 use crate::engine::{EngineOptions, WalEngine};
 use crate::error::WalErrorKind;
 use crate::frame::{
@@ -98,6 +98,58 @@ fn crc32c_append_is_concatenation_at_every_split() {
             "cut {cut}"
         );
     }
+}
+
+/// The hardware `crc32c` crate path is bit-identical to the slicing-by-8 reference on fixed
+/// vectors: every length 0..=1100, every start offset 0..16 (unaligned loads), and chained
+/// continuations from non-trivial seeds.
+#[test]
+fn crc32c_hardware_matches_software_on_fixed_vectors() {
+    let data: Vec<u8> = (0..1200u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    for seed in [0u32, 1, 0xE306_9283, u32::MAX] {
+        for off in 0..16 {
+            for len in 0..=1100 {
+                let s = &data[off..off + len];
+                assert_eq!(
+                    crc32c_append(seed, s),
+                    crc32c_append_soft(seed, s),
+                    "seed {seed:#x} off {off} len {len}"
+                );
+            }
+        }
+    }
+    assert_eq!(crc32c_append_soft(0, b"123456789"), 0xE306_9283);
+}
+
+/// Throughput probe (owner pins numbers from a release run): hardware vs software GiB/s over
+/// 64 MiB. Ignored by default (timing-only, asserts nothing beyond equality).
+#[test]
+#[ignore = "throughput probe: run with --release --ignored"]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn crc32c_throughput_probe() {
+    const CRC32C_HW_SPEEDUP_BUDGET: usize = usize::MAX; // owner pins after measuring
+    let data: Vec<u8> = (0..64u32 << 20).map(|i| (i ^ (i >> 7)) as u8).collect();
+    let time = |f: &dyn Fn(u32, &[u8]) -> u32| {
+        let t = std::time::Instant::now();
+        let mut c = 0;
+        for _ in 0..4 {
+            c = f(c, &data);
+        }
+        (c, t.elapsed())
+    };
+    let (soft, ts) = time(&crc32c_append_soft);
+    let (hw, th) = time(&crc32c_append);
+    assert_eq!(soft, hw);
+    let gib = |d: std::time::Duration| 0.25 / d.as_secs_f64();
+    let speedup = usize::try_from(ts.as_nanos() / th.as_nanos().max(1)).unwrap_or(usize::MAX);
+    assert!(
+        speedup <= CRC32C_HW_SPEEDUP_BUDGET,
+        "CRC32C soft {:.2} GiB/s -> hw {:.2} GiB/s (x{speedup})",
+        gib(ts),
+        gib(th)
+    );
 }
 
 fn hex(bytes: &[u8]) -> String {

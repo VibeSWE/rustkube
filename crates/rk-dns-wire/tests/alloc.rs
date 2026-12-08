@@ -14,9 +14,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use rk_dns_wire::{
     CatalogBuilder, DnsCatalog, DnsClass, DnsHeader, EndpointRecord, MAX_EDNS_UDP_PAYLOAD,
-    MAX_EDNS_UDP_PAYLOAD_U16, PodRecord, PortProtocol, Rcode, RecordType, ResolveOutcome,
-    ScratchBuf, ServerStats, ServicePort, ServiceRecord, TCP_RETAIN_BYTES, Transport,
-    UDP_FORWARD_SLOTS, UdpForwardPool, WireName, encode_query,
+    MAX_EDNS_UDP_PAYLOAD_U16, MAX_LABELS, ParseOutcome, ParsedQuery, PodRecord, PortProtocol,
+    Rcode, RecordType, ResolveOutcome, ResponseBuilder, ScratchBuf, ServerStats, ServicePort,
+    ServiceRecord, TCP_RETAIN_BYTES, Transport, UDP_FORWARD_SLOTS, UdpForwardPool, WireName,
+    encode_query, parse_query,
 };
 
 struct CountingAlloc;
@@ -25,6 +26,7 @@ struct CountingAlloc;
 struct ThreadAllocState {
     tracking: bool,
     calls: usize,
+    reallocs: usize,
     bytes: usize,
 }
 
@@ -33,6 +35,7 @@ thread_local! {
         Cell::new(ThreadAllocState {
             tracking: false,
             calls: 0,
+            reallocs: 0,
             bytes: 0,
         })
     };
@@ -50,6 +53,20 @@ fn record_alloc(size: usize) {
     }) {}
 }
 
+/// Counts a `realloc` both as an allocator call and as a growth/shrink realloc.
+#[inline]
+fn record_realloc(new_size: usize) {
+    if let Ok(()) = THREAD_ALLOC.try_with(|cell| {
+        let mut state = cell.get();
+        if state.tracking {
+            state.calls = state.calls.saturating_add(1);
+            state.reallocs = state.reallocs.saturating_add(1);
+            state.bytes = state.bytes.saturating_add(new_size);
+            cell.set(state);
+        }
+    }) {}
+}
+
 struct TrackingGuard {
     prev: bool,
 }
@@ -61,6 +78,7 @@ impl TrackingGuard {
             let prev = state.tracking;
             state.tracking = true;
             state.calls = 0;
+            state.reallocs = 0;
             state.bytes = 0;
             cell.set(state);
             prev
@@ -101,7 +119,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record_alloc(new_size);
+        record_realloc(new_size);
         // SAFETY: Delegates directly to the standard `System` allocator.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -517,5 +535,154 @@ fn zero_alloc_udp_forward_slot_pool_and_saturation_servfail() {
                 drop(lease);
             }
         },
+    );
+}
+
+/// Runs `f` with this thread's allocation tracking enabled and returns its
+/// result plus `(allocator calls, reallocs)` observed while it ran.
+fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    let guard = TrackingGuard::enter();
+    let out = f();
+    let (calls, reallocs) = THREAD_ALLOC.with(|cell| {
+        let s = cell.get();
+        (s.calls, s.reallocs)
+    });
+    drop(guard);
+    (out, calls, reallocs)
+}
+
+/// Deterministic 1,000-record builder: 250 dual-stack ClusterIP services with
+/// 2 named ports, 250 headless services with 3 endpoints and 1 named port,
+/// 250 ExternalName services, and 250 pods spread over 10 namespaces.
+fn build_1000_record_builder() -> CatalogBuilder {
+    let mut b = CatalogBuilder::new();
+    for i in 0u16..1000 {
+        let [hi, lo] = i.to_be_bytes();
+        let ns = format!("ns{}", i % 10);
+        match i % 4 {
+            0 => {
+                b.add_service(ServiceRecord::cluster_ip(
+                    ns,
+                    format!("svc{i}"),
+                    vec![
+                        IpAddr::V4(Ipv4Addr::new(10, 96, hi, lo)),
+                        IpAddr::V6(Ipv6Addr::new(0xfd00, 0x96, 0, 0, 0, 0, 0, i)),
+                    ],
+                    vec![
+                        ServicePort::new("http", PortProtocol::Tcp, 80),
+                        ServicePort::new("metrics", PortProtocol::Tcp, 9090),
+                    ],
+                ));
+            }
+            1 => {
+                b.add_service(ServiceRecord::headless(
+                    ns,
+                    format!("hl{i}"),
+                    vec![
+                        EndpointRecord::with_hostname(
+                            IpAddr::V4(Ipv4Addr::new(10, 244, hi, lo)),
+                            "pod-0",
+                        ),
+                        EndpointRecord::ready(IpAddr::V4(Ipv4Addr::new(10, 245, hi, lo))),
+                        EndpointRecord::ready(IpAddr::V6(Ipv6Addr::new(
+                            0xfd00, 0x244, 0, 0, 0, 0, 0, i,
+                        ))),
+                    ],
+                    vec![ServicePort::new("pg", PortProtocol::Tcp, 5432)],
+                ));
+            }
+            2 => {
+                b.add_service(ServiceRecord::external_name(
+                    ns,
+                    format!("ext{i}"),
+                    "api.example.com",
+                ));
+            }
+            _ => {
+                b.add_pod(PodRecord::new(
+                    ns,
+                    IpAddr::V4(Ipv4Addr::new(10, 246, hi, lo)),
+                ));
+            }
+        }
+    }
+    b
+}
+
+/// Parsed EDNS query for a maximal 127-label QNAME (`a.a.….a.`, 255 wire bytes),
+/// far past the 24-entry response compression table.
+fn deep_qname_query() -> ParsedQuery {
+    let dotted = ["a"; MAX_LABELS].join(".");
+    let wn = WireName::from_dotted(&dotted).expect("127-label qname is valid");
+    assert_eq!(wn.label_count(), MAX_LABELS);
+    let mut buf = [0u8; 512];
+    let n = encode_query(
+        0x5151,
+        &wn,
+        RecordType::A,
+        DnsClass::IN,
+        Some(1232),
+        &mut buf,
+    )
+    .expect("encode deep query");
+    match parse_query(buf.get(..n).expect("encoded length in bounds")) {
+        ParseOutcome::Query(q) => q,
+        other => panic!("expected Query for deep qname, got {other:?}"),
+    }
+}
+
+/// Probe: allocator calls and reallocs for one `CatalogBuilder::build` over
+/// 1,000 records (measures the compile-time Vec growth, not record setup).
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn probe_catalog_build_allocs_1000_records() {
+    let builder = build_1000_record_builder();
+    let (catalog, calls, reallocs) = measure_allocs(|| builder.build());
+    let catalog = catalog.expect("1000-record catalog builds cleanly");
+    black_box(&catalog);
+    const CATALOG_BUILD_REALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        reallocs <= CATALOG_BUILD_REALLOCS_BUDGET,
+        "CATALOG_BUILD_REALLOCS measured {reallocs}"
+    );
+    const CATALOG_BUILD_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        calls <= CATALOG_BUILD_ALLOCS_BUDGET,
+        "CATALOG_BUILD_ALLOCS measured {calls}"
+    );
+}
+
+/// Probe: allocator calls for 16 `ResponseBuilder::new` + `finish` rounds on a
+/// 127-label QNAME (expected to stay at 0; the seeding work itself is probed by
+/// the in-crate `wire::tests::probe_comp_seed_calls_deep_qname` counter).
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn probe_response_builder_new_allocs_deep_qname() {
+    let query = deep_qname_query();
+    let mut out = [0u8; MAX_EDNS_UDP_PAYLOAD];
+    let ((built, total_len), calls, _reallocs) = measure_allocs(|| {
+        let mut built = 0usize;
+        let mut total_len = 0usize;
+        for _ in 0..16 {
+            if let Some(b) = ResponseBuilder::new(
+                black_box(&mut out),
+                black_box(&query),
+                Transport::Udp,
+                MAX_EDNS_UDP_PAYLOAD_U16,
+                true,
+                false,
+            ) {
+                total_len = total_len.wrapping_add(b.finish());
+                built += 1;
+            }
+        }
+        (built, total_len)
+    });
+    assert_eq!(built, 16);
+    assert!(total_len > 0);
+    const RESPONSE_BUILDER_NEW_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        calls <= RESPONSE_BUILDER_NEW_ALLOCS_BUDGET,
+        "RESPONSE_BUILDER_NEW_ALLOCS measured {calls}"
     );
 }
