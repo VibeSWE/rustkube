@@ -4236,6 +4236,8 @@ mod r2_audit_batch4 {
         inner: MvccCacher,
         leader_ahead: AtomicU64,
         read_index_calls: AtomicUsize,
+        /// `read_index()` fails (no confirmed leader) while set.
+        fail_read_index: AtomicBool,
     }
 
     impl KvStore for LaggingReplicaStore {
@@ -4249,6 +4251,11 @@ mod r2_audit_batch4 {
         }
         async fn read_index(&self) -> Result<Revision, StoreError> {
             self.read_index_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_read_index.load(Ordering::SeqCst) {
+                return Err(StoreError::Transient(
+                    "linearizable read barrier failed (no confirmed leader)",
+                ));
+            }
             let local = self.inner.current_revision().get();
             Ok(Revision(local + self.leader_ahead.load(Ordering::SeqCst)))
         }
@@ -4309,6 +4316,7 @@ mod r2_audit_batch4 {
             inner: MvccCacher::new(),
             leader_ahead: AtomicU64::new(0),
             read_index_calls: AtomicUsize::new(0),
+            fail_read_index: AtomicBool::new(false),
         };
         let a = ApiPipeline::new(store).with_crds();
         assert_eq!(json_of(call(&a, Method::Post, CRDS, &widget_crd())).0, 201);
@@ -4431,6 +4439,162 @@ mod r2_audit_batch4 {
             saw >= 1,
             "RV=0 WatchList must stream local snapshot immediately"
         );
+    }
+
+    /// A [`LaggingReplicaStore`] pipeline with the widget CRD and one
+    /// ConfigMap, core Event, and Widget already stored.
+    fn lagging_api_seeded() -> ApiPipeline<LaggingReplicaStore> {
+        let store = LaggingReplicaStore {
+            inner: MvccCacher::new(),
+            leader_ahead: AtomicU64::new(0),
+            read_index_calls: AtomicUsize::new(0),
+            fail_read_index: AtomicBool::new(false),
+        };
+        let a = ApiPipeline::new(store).with_crds();
+        assert_eq!(json_of(call(&a, Method::Post, CRDS, &widget_crd())).0, 201);
+        for (path, body) in [
+            (CMS, plain_watch_body(CMS, "seed")),
+            (EVENTS, plain_watch_body(EVENTS, "seed")),
+            (WIDGETS, plain_watch_body(WIDGETS, "seed")),
+        ] {
+            assert_eq!(json_of(call(&a, Method::Post, path, &body)).0, 201);
+        }
+        a
+    }
+
+    /// A minimal valid object named `name` for collection `path`.
+    fn plain_watch_body(path: &str, name: &str) -> Value {
+        match path {
+            CMS => json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}}),
+            EVENTS => json!({
+                "apiVersion": "v1",
+                "kind": "Event",
+                "metadata": {"name": name},
+                "involvedObject": {"kind": "Pod", "name": "p", "namespace": "ns"},
+                "message": "ok"
+            }),
+            _ => json!({
+                "apiVersion": "example.com/v1",
+                "kind": "Widget",
+                "metadata": {"name": name}
+            }),
+        }
+    }
+
+    /// P1 cutover (HA watch-RV regression): a plain watch (`sendInitialEvents`
+    /// unset) with `resourceVersion` omitted or `""` is "start at most recent"
+    /// and must obtain a linearizable `read_index()` revision before opening
+    /// its initial snapshot — a replica restarted after `kill -9` (local state
+    /// below what the cluster served) must not stream `ADDED` events at a
+    /// stale revision. Covers a single-prefix built-in (ConfigMap), the
+    /// dual-prefix core Event, and a custom resource.
+    #[test]
+    fn p1_cutover_plain_watch_unset_rv_uses_read_index_not_stale_local() {
+        let a = lagging_api_seeded();
+        let mut cx = Context::from_waker(Waker::noop());
+        for (i, path) in [CMS, EVENTS, WIDGETS].into_iter().enumerate() {
+            for (j, (rv_q, bm_q)) in [
+                ("", ""),
+                ("&resourceVersion=", ""),
+                ("", "&allowWatchBookmarks=true"),
+                ("&resourceVersion=", "&allowWatchBookmarks=true"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let name = format!("caught-up-{i}-{j}");
+                a.store().leader_ahead.store(1, Ordering::SeqCst);
+                let before = a.store().read_index_calls.load(Ordering::SeqCst);
+                let target = format!("{path}?watch=true{rv_q}{bm_q}");
+                let RestReply::Watch(mut w) = call(&a, Method::Get, &target, &Value::Null) else {
+                    panic!("expected Watch for {target}");
+                };
+                assert!(
+                    a.store().read_index_calls.load(Ordering::SeqCst) > before,
+                    "unset-RV plain watch must call read_index() ({target})"
+                );
+                assert!(
+                    matches!(w.stream.poll_out(&mut cx), Poll::Pending),
+                    "unset-RV plain watch must not open a stale local snapshot ({target})"
+                );
+                assert!(!w.stream.initial_events_done(), "{target}");
+
+                // The replica applies the leader's write: the snapshot opens
+                // at (or past) the linearizable revision and includes it.
+                a.store().leader_ahead.store(0, Ordering::SeqCst);
+                let body = plain_watch_body(path, &name);
+                assert_eq!(json_of(call(&a, Method::Post, path, &body)).0, 201);
+
+                let mut added = Vec::new();
+                while let Poll::Ready(Some(ev)) = w.stream.poll_out(&mut cx) {
+                    let o: Value = serde_json::from_slice(&ev.body).unwrap();
+                    assert_ne!(
+                        o["metadata"]["annotations"]["k8s.io/initial-events-end"],
+                        "true",
+                        "legacy watch must never emit initial-events-end ({target})"
+                    );
+                    if ev.event == EventType::Added {
+                        added.push(o["metadata"]["name"].as_str().unwrap().to_owned());
+                    }
+                }
+                assert!(
+                    added.iter().any(|x| x == "seed") && added.contains(&name),
+                    "initial ADDED must include pre-existing and caught-up objects \
+                     ({target}): {added:?}"
+                );
+            }
+        }
+    }
+
+    /// `resourceVersion=0` ("any") still serves the local snapshot at once and
+    /// never calls `read_index()` — even when the barrier would fail.
+    #[test]
+    fn p1_cutover_plain_watch_rv0_serves_local_without_read_index() {
+        let a = lagging_api_seeded();
+        a.store().leader_ahead.store(5, Ordering::SeqCst);
+        a.store().fail_read_index.store(true, Ordering::SeqCst);
+        let mut cx = Context::from_waker(Waker::noop());
+        for path in [CMS, EVENTS, WIDGETS] {
+            let before = a.store().read_index_calls.load(Ordering::SeqCst);
+            let target = format!("{path}?watch=true&resourceVersion=0");
+            let RestReply::Watch(mut w) = call(&a, Method::Get, &target, &Value::Null) else {
+                panic!("expected Watch for {target}");
+            };
+            assert_eq!(
+                a.store().read_index_calls.load(Ordering::SeqCst),
+                before,
+                "RV=0 must not call read_index() ({target})"
+            );
+            let mut added = 0usize;
+            while let Poll::Ready(Some(ev)) = w.stream.poll_out(&mut cx) {
+                if ev.event == EventType::Added {
+                    added += 1;
+                }
+            }
+            assert!(added >= 1, "RV=0 must stream local state ({target})");
+        }
+    }
+
+    /// A failed `read_index()` on an unset-RV watch is a retryable `503` (via
+    /// `ApiError::store`), never a silent downgrade to the stale local
+    /// snapshot — with `sendInitialEvents` unset, `true`, or `false`.
+    #[test]
+    fn p1_cutover_unset_rv_watch_read_index_failure_is_503() {
+        let a = lagging_api_seeded();
+        a.store().fail_read_index.store(true, Ordering::SeqCst);
+        for path in [CMS, EVENTS, WIDGETS] {
+            for q in [
+                "",
+                "&resourceVersion=",
+                "&sendInitialEvents=true&resourceVersionMatch=NotOlderThan",
+                "&sendInitialEvents=false&resourceVersionMatch=NotOlderThan",
+            ] {
+                let target = format!("{path}?watch=true{q}");
+                let (code, body) = json_of(call(&a, Method::Get, &target, &Value::Null));
+                assert_eq!(code, 503, "{target}: {body}");
+                assert_eq!(body["reason"], "ServiceUnavailable", "{target}: {body}");
+            }
+        }
     }
 
     #[test]
