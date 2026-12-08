@@ -3178,3 +3178,29 @@ fn pin_table_min_expiry_matches_full_scan_reference() {
         }
     }
 }
+
+/// F-075 repro (NOT FOR MERGE as-is): with the SHIPPED default budget (`MvccConfig::default()`,
+/// used unchanged by `RaftConfig::default()` and the HA replica), a few large overwrites
+/// (~2.75 MiB of previous values, e.g. CRD updates) move the compaction floor past a
+/// fresh revision although nobody requested a compaction. Expected: the watch streams.
+#[test]
+fn f075_default_budget_keeps_a_fresh_rv_watchable() {
+    let s = MvccCacher::with_config(MvccConfig::default());
+    let rv = put(&s, "/registry/configmaps/default/watched", "v0");
+    let big = "x".repeat(256 << 10);
+    for i in 0..12 {
+        put(&s, "/registry/crds/big", &format!("{i}{big}"));
+    }
+    let floor = s.compacted_revision();
+    let head = s.current_revision();
+    let watch = s.subscribe(b"/", rv).err();
+    let get = s
+        .get_sync(b"/registry/configmaps/default/watched", Some(rv))
+        .err();
+    assert!(
+        watch.is_none() && get.is_none(),
+        "F-075: rv {rv:?} ({} writes old, ~2.75 MiB overwritten, no compaction requested): \
+         floor {floor:?}, head {head:?}; watch {watch:?}; historical get {get:?}",
+        head.get() - rv.get()
+    );
+}

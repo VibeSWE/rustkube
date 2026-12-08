@@ -1925,6 +1925,17 @@ fn patch_rv(
 
 #[cfg(test)]
 mod tests {
+    /// F-075 repro: the shipped single-node store uses the cacher's default ring budget.
+    #[test]
+    fn f075_shipped_store_uses_the_default_ring_budget() {
+        let m = RaftConfig::default().mvcc;
+        assert_eq!(
+            (m.ring_max_events, m.ring_max_bytes),
+            (65_536, 2 << 20),
+            "F-075: shipped ring budget"
+        );
+    }
+
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
     use std::cell::Cell;
