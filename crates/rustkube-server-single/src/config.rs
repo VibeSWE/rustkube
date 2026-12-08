@@ -1245,11 +1245,7 @@ impl ServerConfig {
                 return Err(err_config("--kubelet-cert-ttl-secs must be >= 600"));
             }
         }
-        if self.wal.slots < 2 || self.wal.segment_bytes < (1 << 20) {
-            return Err(err_config(
-                "WAL ring needs >= 2 segments of >= 1 MiB (--wal-segment-mib)",
-            ));
-        }
+        self.validate_wal()?;
         let mut seen_issuers: Vec<&str> = Vec::with_capacity(self.service_account_issuers.len());
         for iss in &self.service_account_issuers {
             rk_authn::validate_service_account_issuer(iss)
@@ -1287,6 +1283,21 @@ impl ServerConfig {
             ));
         }
         self.validate_event_ttl()
+    }
+
+    fn validate_wal(&self) -> Result<(), ServerError> {
+        if self.wal.slots < 2 || self.wal.segment_bytes < (1 << 20) {
+            return Err(err_config(
+                "WAL ring needs >= 2 segments of >= 1 MiB (--wal-segment-mib)",
+            ));
+        }
+        if self.wal.segment_bytes > rk_wal::MAX_SEGMENT_LEN {
+            return Err(err_config(format!(
+                "--wal-segment-mib must be <= {} (rk-wal MAX_SEGMENT_LEN)",
+                rk_wal::MAX_SEGMENT_LEN >> 20
+            )));
+        }
+        Ok(())
     }
 
     fn validate_event_ttl(&self) -> Result<(), ServerError> {

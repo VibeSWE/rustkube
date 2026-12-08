@@ -11,8 +11,9 @@
 //!   (sector-granular power loss: torn, reordered and garbled unflushed sectors).
 //!
 //! ## `BlockStore` contract
-//! * A store is a ring of `slots` files of exactly `segment_len` bytes each, zero-filled when
-//!   new. Missing / never-written regions read as zeros.
+//! * A store is a ring of `slots` files of exactly `segment_len` bytes each, reading as zeros
+//!   when new (preallocated without writing data). Missing / never-written regions read as
+//!   zeros.
 //! * Every `offset` and every buffer length passed by the engine is a multiple of [`BLOCK`],
 //!   and every buffer comes from an [`AlignedBuf`] (`O_DIRECT`-safe).
 //! * [`BlockStore::write_durable`] returns `Ok` **only** once the bytes survive power loss; an
