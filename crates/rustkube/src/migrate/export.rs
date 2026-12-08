@@ -836,6 +836,27 @@ fn export_builtin_def(key: &str) -> Option<&'static ResourceDef> {
     builtin_def(key).or_else(|| key.starts_with(APISERVICES.prefix).then_some(&APISERVICES))
 }
 
+/// F-046 (export side, Astra rc1 #6): a rollback export is published only
+/// when the snapshot provably covers the fenced API revision `fence_rev`:
+/// its verified header `head_rev` (the evidence; the `RKSNAP` format is
+/// unchanged) must be `>= fence_rev`. Otherwise it fails closed
+/// ([`ErrorKind::Refused`], nothing written), naming both revisions.
+pub fn check_fence(head_rev: u64, fence_rev: u64) -> Result<(), Error> {
+    if head_rev >= fence_rev {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::Refused,
+        format!(
+            "snapshot head revision {head_rev} does not cover the fenced revision {fence_rev}: \
+             acknowledged writes after {head_rev} would be lost. Re-save the snapshot from the \
+             stopped voters (HA: `rustkube ctl snapshot save <out> --ha-data-dirs d1,d2,d3 \
+             --fence-rev {fence_rev}`; single node: `rustkube ctl snapshot save <out> --data-dir DIR`) \
+             and export again"
+        ),
+    ))
+}
+
 /// Plans the reverse export of a verified RustKube `RKSNAP` archive into K3s
 /// etcd v3 storage keys and values.
 #[must_use]

@@ -409,17 +409,31 @@ EOF
   RK_PID=""
 
   local RKSNAP="$WORK/fence.rksnap"
-  "$RK_BIN" ctl snapshot save "$RKSNAP" --data-dir "$RK_DATA" --unsafe-allow-volatile
+  "$RK_BIN" ctl snapshot save "$RKSNAP" --data-dir "$RK_DATA" --unsafe-allow-volatile -o json >"$WORK/save.json"
+  # The fenced revision: the server is stopped, so the saved head is the last acknowledged write.
+  local FENCE_REV
+  FENCE_REV="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["header"]["head_rev"])' "$WORK/save.json")"
+
+  # Negative check 0 (F-046): a fence revision past the snapshot head must fail closed, nothing written.
+  local STALE_OUT
+  if STALE_OUT="$("$RK_BIN" migrate export-snapshot "$RKSNAP" --fence-rev "$((FENCE_REV + 1))" \
+    --out "$WORK/stale.db" --kms-key-file "$KMS_KEY" --target-provider identity 2>&1)"; then
+    echo "FAIL ($mode): export-snapshot accepted a snapshot older than the fenced revision" >&2
+    exit 1
+  fi
+  grep -q "does not cover the fenced revision $((FENCE_REV + 1))" <<<"$STALE_OUT"
+  test ! -e "$WORK/stale.db"
+  echo "PASS [$mode]: F-046 stale snapshot refused (head_rev=$FENCE_REV < fence $((FENCE_REV + 1)))"
 
   # Negative check 1a: export without KMS key must fail closed (exit 6), nothing written.
-  if "$RK_BIN" migrate export-snapshot "$RKSNAP" --out "$WORK/no-kms.db" --target-provider identity --skip-rejects >/dev/null 2>&1; then
+  if "$RK_BIN" migrate export-snapshot "$RKSNAP" --fence-rev "$FENCE_REV" --out "$WORK/no-kms.db" --target-provider identity --skip-rejects >/dev/null 2>&1; then
     echo "FAIL ($mode): export-snapshot accepted encrypted Secret without KMS key" >&2
     exit 1
   fi
   test ! -e "$WORK/no-kms.db"
 
   # Negative check 1b: export without explicit target must fail closed (exit 6), nothing written.
-  if "$RK_BIN" migrate export-snapshot "$RKSNAP" --out "$WORK/no-target.db" --kms-key-file "$KMS_KEY" --skip-rejects >/dev/null 2>&1; then
+  if "$RK_BIN" migrate export-snapshot "$RKSNAP" --fence-rev "$FENCE_REV" --out "$WORK/no-target.db" --kms-key-file "$KMS_KEY" --skip-rejects >/dev/null 2>&1; then
     echo "FAIL ($mode): export-snapshot exported Secrets without explicit K3s target" >&2
     exit 1
   fi
@@ -435,6 +449,7 @@ EOF
   local EXPORT_DB="$WORK/k3s-rollback.db"
   local EXPORT_MANIFEST="$WORK/k3s-rollback.db.manifest.json"
   "$RK_BIN" migrate export-snapshot "$RKSNAP" \
+    --fence-rev "$FENCE_REV" \
     --out "$EXPORT_DB" \
     --kms-key-file "$KMS_KEY" \
     "${TARGET_ARGS[@]}" \
