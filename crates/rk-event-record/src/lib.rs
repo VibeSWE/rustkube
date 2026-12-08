@@ -436,7 +436,7 @@ mod tests {
         ev.count = 7;
         assert_eq!(
             String::from_utf8(merge_patch(&ev)).unwrap(),
-            r#"{"count":7,"lastTimestamp":"2025-12-06T05:46:40Z","message":"say \"hi\" <now> & then"}"#
+            r#"{"count":7,"lastTimestamp":"2025-12-06T05:46:40Z","message":"say \"hi\" \u003cnow\u003e \u0026 then"}"#
         );
     }
 

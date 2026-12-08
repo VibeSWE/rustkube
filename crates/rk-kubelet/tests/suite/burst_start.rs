@@ -46,11 +46,15 @@ fn running(h: &Harness, name: &str) -> bool {
     h.pod(name).is_some_and(|p| p.status.phase == "Running")
 }
 
+/// Mount attempts reported so far. The kubelet's `EventCorrelator` folds
+/// repeats into one Event's `count` (upstream client-go), so attempts are
+/// the summed counts, not the number of Event objects.
 fn failed_mounts(h: &Harness, needle: &str) -> usize {
     h.events()
         .iter()
         .filter(|e| e.reason == "FailedMount" && e.message.contains(needle))
-        .count()
+        .map(|e| usize::try_from(e.count.max(1)).unwrap_or(1))
+        .sum()
 }
 
 /// A pod whose volume source is not ready yet (its ConfigMap appears late)
