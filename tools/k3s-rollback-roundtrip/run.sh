@@ -21,7 +21,8 @@
 #        the Pod mounts and reads the volume's data. Needs rustkube-anchor,
 #        rustkube-rt and rustkube-launch in RK_RT_BIN_DIR (default: the
 #        directory of RK_SERVER_BIN), the K3s CNI plugins it unpacked, and a
-#        registry for RK_F084_IMAGE; anything missing FAILS the run.
+#        registry for RK_F084_IMAGE (RK_CNI_BIN_DIR overrides the plugin dir);
+#        anything missing FAILS the run.
 #
 # Safety guard: refuses to run unless DISPOSABLE_K3S_VM=1 is set explicitly and
 # always operates strictly inside a fresh temp dir (never /var/lib/rancher/k3s).
@@ -38,6 +39,7 @@ K3S_BIN="${K3S_BIN:-$(command -v k3s || true)}"
 K3S_SECRETS_MODE="${K3S_SECRETS_MODE:-all}"
 RK_RT_BIN_DIR="${RK_RT_BIN_DIR:-$(dirname "$RK_SERVER_BIN")}"
 RK_F084_IMAGE="${RK_F084_IMAGE:-registry.k8s.io/e2e-test-images/busybox:1.36.1-1}"
+F084_CNI_CACHE="$(mktemp -d /tmp/rk-f084-cni-XXXXXX)"
 
 die() {
   echo "FAIL: $*" >&2
@@ -714,15 +716,24 @@ PY
     [[ -x "$RK_RT_BIN_DIR/$b" ]] || die "($mode) F-084 needs $RK_RT_BIN_DIR/$b (set RK_RT_BIN_DIR)"
   done
   # The CNI plugins K3s unpacked (data/<hash>/bin; `current` is not always
-  # present).
-  local CNI_BIN="" CNI_CONF="$WORK/cni-conf" RT_RUN="$WORK/rt-run" cand
-  for cand in "$K3S_DATA"/data/current/bin "$K3S_DATA"/data/*/bin; do
-    if [[ -x "$cand/bridge" && -x "$cand/host-local" && -x "$cand/loopback" ]]; then
+  # present, and a later mode's K3s may not unpack into its fresh data dir at
+  # all), so the first set found is copied into F084_CNI_CACHE for later modes.
+  local CNI_BIN="" CNI_CONF="$WORK/cni-conf" RT_RUN="$WORK/rt-run" cand p
+  for cand in "${RK_CNI_BIN_DIR:-}" "$F084_CNI_CACHE" "$K3S_DATA"/data/current/bin "$K3S_DATA"/data/*/bin \
+    /var/lib/rancher/k3s/data/current/bin /var/lib/rancher/k3s/data/*/bin "$HOME"/.rancher/k3s/data/*/bin; do
+    if [[ -n "$cand" && -x "$cand/bridge" && -x "$cand/host-local" && -x "$cand/loopback" ]]; then
       CNI_BIN="$cand"
       break
     fi
   done
-  [[ -n "$CNI_BIN" ]] || die "($mode) F-084 needs the K3s CNI plugins (bridge, host-local, loopback) under $K3S_DATA/data: $(ls -la "$K3S_DATA/data" 2>&1 | tr '\n' ' ')"
+  [[ -n "$CNI_BIN" ]] || die "($mode) F-084 needs the K3s CNI plugins (bridge, host-local, loopback) under $K3S_DATA/data or RK_CNI_BIN_DIR: $(ls -la "$K3S_DATA/data" 2>&1 | tr '\n' ' ')"
+  if [[ "$CNI_BIN" != "$F084_CNI_CACHE" && ! -x "$F084_CNI_CACHE/bridge" ]]; then
+    mkdir -p "$F084_CNI_CACHE"
+    # K3s ships these as symlinks to one multicall `cni` binary keyed on argv[0].
+    for p in bridge host-local loopback; do
+      cp -L "$CNI_BIN/$p" "$F084_CNI_CACHE/$p"
+    done
+  fi
   mkdir -p "$CNI_CONF" "$RT_RUN"
   chmod 700 "$RT_RUN"
   cat >"$CNI_CONF/10-rk-f084.conflist" <<'EOF'
@@ -863,3 +874,4 @@ if [[ "$K3S_SECRETS_MODE" == "all" ]]; then
 else
   run_mode "$K3S_SECRETS_MODE"
 fi
+rm -rf "$F084_CNI_CACHE"
