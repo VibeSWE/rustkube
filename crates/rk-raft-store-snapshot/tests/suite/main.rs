@@ -15,6 +15,8 @@
 //!   bind-mounted aliases, regular-file targets).
 //! * `ha`: F-046 HA cold save of stopped voters at a rollback fence (committed marker,
 //!   read-only voters, fence / majority / running-voter / mixed-history refusals).
+//! * `ha_seed`: F-060 seeding HA voters from a single-node or HA archive (identical
+//!   per-host seeds, seed record, refusals that write nothing).
 
 #![allow(
     clippy::unwrap_used,
@@ -31,6 +33,7 @@ mod corruption;
 mod durability;
 mod ha;
 mod ha_fixture;
+mod ha_seed;
 mod kms;
 mod props;
 mod roundtrip;
