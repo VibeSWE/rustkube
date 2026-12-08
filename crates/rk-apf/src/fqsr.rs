@@ -842,8 +842,10 @@ impl QueueSetPool {
         }
 
         // Contended or borrowing path: attempt immediate atomic acquisition or enqueue.
+        // The dispatch `oneshot` is only allocated once a queue slot is
+        // actually taken (inside `enqueue_locked`), never for immediate
+        // grants or rejections.
         let work_units = compute_work_units(initial_seats, effective_final, effective_latency);
-        let (tx, rx) = oneshot::channel();
         let enqueued_at = Instant::now();
 
         match self.try_acquire_or_enqueue(
@@ -854,7 +856,6 @@ impl QueueSetPool {
             raw_final_seats,
             work_units,
             enqueued_at,
-            tx,
         ) {
             EnqueueOutcome::Immediate(token) => Ok(token.into_permit(classification)),
             EnqueueOutcome::Rejected(reason, detail) => {
@@ -863,6 +864,7 @@ impl QueueSetPool {
             EnqueueOutcome::Queued {
                 entry_id,
                 queue_idx,
+                rx,
             } => {
                 let ticket = QueueTicket {
                     pool: Arc::clone(self),
@@ -961,7 +963,6 @@ impl QueueSetPool {
         raw_final_seats: u32,
         work_units: f64,
         enqueued_at: Instant,
-        tx: oneshot::Sender<SeatToken>,
     ) -> EnqueueOutcome {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 
@@ -1038,7 +1039,6 @@ impl QueueSetPool {
             raw_final_seats,
             work_units,
             enqueued_at,
-            tx,
         );
 
         // P1-3: after inserting a new entry into its shard queue, immediately
@@ -1088,7 +1088,6 @@ impl QueueSetPool {
         raw_final_seats: u32,
         work_units: f64,
         enqueued_at: Instant,
-        tx: oneshot::Sender<SeatToken>,
     ) -> EnqueueOutcome {
         let entry_id = guard.next_entry_id;
         guard.next_entry_id = guard.next_entry_id.wrapping_add(1);
@@ -1128,7 +1127,9 @@ impl QueueSetPool {
                     *virtual_time,
                     work_units,
                 );
-                if let Some(q_idx) = best {
+                best.map(|q_idx| {
+                    // Allocated only now that a queue slot is taken.
+                    let (tx, rx) = oneshot::channel();
                     if let Some(vq) = queues.get_mut(q_idx) {
                         if vq.is_idle() {
                             vq.virtual_start = *virtual_time;
@@ -1147,18 +1148,19 @@ impl QueueSetPool {
                         });
                         vq.bound_next_dispatch();
                     }
-                }
-                best
+                    (q_idx, rx)
+                })
             }
             LevelQueueMode::Reject | LevelQueueMode::Exempt => None,
         };
 
-        if let Some(queue_idx) = chosen {
+        if let Some((queue_idx, rx)) = chosen {
             entry.qstate.waiting_seats = entry.qstate.waiting_seats.saturating_add(seats);
             self.metrics.record_enqueue();
             EnqueueOutcome::Queued {
                 entry_id,
                 queue_idx,
+                rx,
             }
         } else {
             entry.atomics.dec_queued(1);
@@ -2022,7 +2024,11 @@ impl GatheredSeats {
 
 enum EnqueueOutcome {
     Immediate(SeatToken),
-    Queued { entry_id: u64, queue_idx: usize },
+    Queued {
+        entry_id: u64,
+        queue_idx: usize,
+        rx: oneshot::Receiver<SeatToken>,
+    },
     Rejected(RejectReason, &'static str),
 }
 
