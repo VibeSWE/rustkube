@@ -2974,6 +2974,16 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
         Ok(AgentCommand::Run(cfg)) => *cfg,
         Err(msg) => return crate::usage(err, &msg, USAGE),
     };
+    // Soft `RLIMIT_NOFILE` -> hard before the kubelet / proxy open their fds.
+    #[cfg(unix)]
+    match rustkube_server_single::rlimit::raise_nofile_limit() {
+        Some(r) => rustkube_server_single::log::info("agent", "rlimit-nofile", r.detail()),
+        None => rustkube_server_single::log::warn(
+            "agent",
+            "rlimit-nofile",
+            "setrlimit failed; keeping the inherited soft limit",
+        ),
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(AGENT_WORKER_THREADS)
         .max_blocking_threads(AGENT_BLOCKING_THREADS)

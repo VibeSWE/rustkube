@@ -512,9 +512,11 @@ where
 /// Runs periodic time-based MVCC compaction over `store` until `stop` resolves.
 ///
 /// `sleep_until(deadline)` must return a future that completes at or after
-/// `deadline` (e.g. `tokio::time::sleep_until`). Ticks fire every
-/// `config.interval`; a late tick delays the following one by a full interval
-/// (no catch-up bursts). `stop` is polled first on every wake-up, so shutdown
+/// `deadline` (e.g. `tokio::time::sleep_until`). Each tick fires a full
+/// `config.interval` after the previous tick's observed wake-up (not on a fixed
+/// `start + k * interval` grid), so a late tick delays the following one by a full
+/// interval (no catch-up bursts) and timer jitter never makes an aged
+/// checkpoint look younger than `retention`. `stop` is polled first on every wake-up, so shutdown
 /// never waits for a tick or an in-flight `KvStore::compact`.
 ///
 /// Returns immediately with zeroed stats if `!config.is_enabled()`.
@@ -568,22 +570,31 @@ where
             };
             state.finish_compact(rev, res, started.elapsed());
         }
-        let Some(scheduled) = next.checked_add(interval) else {
+        let Some(deadline) = next_tick_deadline(now, interval) else {
             stop.await;
             return state.stats;
         };
-        next = if scheduled > now {
-            scheduled
-        } else {
-            match now.checked_add(interval) {
-                Some(delayed) => delayed,
-                None => {
-                    stop.await;
-                    return state.stats;
-                }
-            }
-        };
+        next = deadline;
     }
+}
+
+/// Deadline of the tick after one observed at `now`: a full `interval` after
+/// the instant this tick's checkpoint was stamped with, never a fixed
+/// `start + k * interval` grid (upstream `kube-apiserver`'s compactor likewise
+/// waits `time.After(interval)` after each run).
+///
+/// Checkpoints are stamped with the *observed* wake-up time, which trails the
+/// requested deadline by timer jitter. On a fixed grid the gap between two
+/// stamps is `interval + jitter_next - jitter_prev`, i.e. slightly *below*
+/// `interval` whenever the earlier wake-up was later; with the default
+/// `retention == interval` the previous tick's checkpoint then missed the
+/// `age >= retention` check by microseconds and compaction slipped a whole
+/// interval (lag up to `3 * interval`, past the `2 * interval` the upstream
+/// chunking conformance spec allows). Anchoring on `now` makes consecutive
+/// stamps at least `interval` apart, so a checkpoint is always aged at the
+/// tick `ceil(retention / interval)` ticks later.
+fn next_tick_deadline(now: Instant, interval: Duration) -> Option<Instant> {
+    now.checked_add(interval)
 }
 
 #[cfg(test)]
@@ -593,6 +604,144 @@ mod tests {
 
     fn rev(offset: u64) -> Revision {
         Revision(INITIAL_REVISION + offset)
+    }
+
+    /// Worst write-to-compaction lag observed by [`replay_loop`].
+    struct Replay {
+        max_lag: Duration,
+        compactions: u32,
+    }
+
+    /// Replays `run_compaction_loop`'s clock arithmetic (sleep to `deadline`,
+    /// wake `jitter` later, stamp + plan at the observed `now`, schedule the
+    /// next deadline with `schedule(prev_deadline, now, interval)`) over a
+    /// store that commits one write 1 ms after every tick. Asserts that no
+    /// compaction ever reclaims a revision younger than `retention` and
+    /// returns the worst write-to-compaction lag.
+    fn replay_loop(
+        interval: Duration,
+        retention: Duration,
+        jitters: &[Duration],
+        ticks: usize,
+        schedule: impl Fn(Instant, Instant, Duration) -> Instant,
+    ) -> Replay {
+        let t0 = Instant::now();
+        let mut tracker = CompactionTracker::new(retention);
+        // (commit time, revision, compacted at)
+        let mut writes: Vec<(Instant, Revision, Option<Instant>)> = vec![(t0, rev(1), None)];
+        let mut head = rev(1);
+        let mut floor = rev(0);
+        tracker.seed(t0, head, floor);
+        let mut deadline = t0 + interval;
+        let mut compactions = 0;
+        for jitter in jitters.iter().cycle().take(ticks) {
+            let now = deadline + *jitter;
+            if let Some(target) = tracker.plan(now, head, floor) {
+                for (committed, r, compacted) in &mut writes {
+                    if *r <= target && compacted.is_none() {
+                        assert!(
+                            now.duration_since(*committed) >= retention,
+                            "compacted {r:?} only {:?} after its commit",
+                            now.duration_since(*committed),
+                        );
+                        *compacted = Some(now);
+                    }
+                }
+                tracker.record_compacted(target);
+                floor = target;
+                compactions += 1;
+            }
+            head = Revision(head.get() + 1);
+            writes.push((now + Duration::from_millis(1), head, None));
+            deadline = schedule(deadline, now, interval);
+        }
+        let max_lag = writes
+            .iter()
+            .filter_map(|(committed, _, compacted)| compacted.map(|c| c.duration_since(*committed)))
+            .max()
+            .unwrap_or_default();
+        Replay {
+            max_lag,
+            compactions,
+        }
+    }
+
+    /// Wake-ups alternately 5 ms and 0 ms late: every other tick wakes
+    /// *earlier* relative to its deadline than the tick before it.
+    const ALTERNATING_JITTER: [Duration; 2] = [Duration::from_millis(5), Duration::ZERO];
+
+    /// The pre-fix fixed `start + k * interval` grid.
+    fn grid_schedule(prev_deadline: Instant, now: Instant, interval: Duration) -> Instant {
+        let scheduled = prev_deadline + interval;
+        if scheduled > now {
+            scheduled
+        } else {
+            now + interval
+        }
+    }
+
+    /// Conformance regression (`chunking.go` "continue listing ... compacted
+    /// away" waits `2 * DefaultCompactInterval`): with the default
+    /// `retention == interval` and jittery wake-ups, every write is compacted
+    /// within `2 * interval` (+ jitter) and every tick after the first compacts.
+    #[test]
+    fn loop_schedule_compacts_within_two_intervals_despite_jitter() {
+        let interval = DEFAULT_COMPACTION_INTERVAL;
+        let replay = replay_loop(
+            interval,
+            DEFAULT_COMPACTION_RETENTION,
+            &ALTERNATING_JITTER,
+            40,
+            |_, now, interval| next_tick_deadline(now, interval).expect("in range"),
+        );
+        // Every tick compacts except the 2nd: the first write lands just after
+        // tick 1, so nothing has aged yet at tick 2.
+        assert_eq!(replay.compactions, 39, "a tick skipped compaction");
+        assert!(
+            replay.max_lag <= 2 * interval + Duration::from_millis(10),
+            "lag {:?} exceeds 2 x interval",
+            replay.max_lag,
+        );
+
+        // Retention a non-multiple of the interval: still bounded by
+        // `ceil(retention / interval) + 1` intervals.
+        let replay = replay_loop(
+            Duration::from_secs(60),
+            Duration::from_secs(150),
+            &ALTERNATING_JITTER,
+            60,
+            |_, now, interval| next_tick_deadline(now, interval).expect("in range"),
+        );
+        assert!(
+            replay.max_lag <= Duration::from_secs(4 * 60) + Duration::from_millis(10),
+            "lag {:?}",
+            replay.max_lag,
+        );
+    }
+
+    /// Documents the bug the scheduler fixes: on a fixed grid the same jitter
+    /// makes alternate ticks miss the `age >= retention` check by
+    /// milliseconds, so compaction lags up to `3 * interval`.
+    #[test]
+    fn fixed_grid_schedule_skips_ticks_under_jitter() {
+        let interval = DEFAULT_COMPACTION_INTERVAL;
+        let replay = replay_loop(
+            interval,
+            DEFAULT_COMPACTION_RETENTION,
+            &ALTERNATING_JITTER,
+            40,
+            grid_schedule,
+        );
+        assert!(
+            replay.compactions < 30,
+            "grid skipped only {} ticks",
+            39 - replay.compactions
+        );
+        assert!(
+            replay.max_lag > 2 * interval + Duration::from_secs(60),
+            "lag {:?}",
+            replay.max_lag,
+        );
     }
 
     #[test]
