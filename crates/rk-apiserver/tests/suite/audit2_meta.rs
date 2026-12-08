@@ -1106,7 +1106,10 @@ fn put_wrong_uid_precedes_bad_resource_version() {
         )
     );
 
-    // Matching UID + bad RV -> 400 BadRequest.
+    // Matching UID + bad RV -> upstream's 500 with an empty reason: `Store.Update`
+    // returns `ObjectResourceVersion`'s raw `strconv.ParseUint` error
+    // (`registry/generic/registry/store.go`, `responsewriters/status.go`); see
+    // create_on_update.rs `r3_p2_b_malformed_rv_returns_500_empty_reason_and_checks_existence_first`.
     let (c, st) = req(
         &a,
         Method::Put,
@@ -1114,7 +1117,12 @@ fn put_wrong_uid_precedes_bad_resource_version() {
         json!({"apiVersion": "v1", "kind": "ConfigMap",
                "metadata": {"name": "rvuid", "uid": uid, "resourceVersion": "bad"}}),
     );
-    assert_eq!(c, 400, "{st}");
+    assert_eq!(c, 500, "{st}");
+    assert_eq!(st["reason"].as_str().unwrap_or(""), "", "{st}");
+    assert_eq!(
+        st["message"],
+        r#"strconv.ParseUint: parsing "bad": invalid syntax"#
+    );
 
     // Absent create-on-update resource with wrong UID + bad RV -> 409 Conflict.
     let (c, st) = req(
