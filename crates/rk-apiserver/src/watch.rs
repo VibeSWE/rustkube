@@ -20,6 +20,7 @@ use core::marker::PhantomData;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ use rk_store_api::{KvEntry, KvStore, Revision, StoreError, WatchCursor, WatchEve
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
-use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, qr, rel_key, rv_string};
+use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, qr, rv_string};
 use crate::selector::Selectors;
 
 /// `k8s.io/initial-events-end` bookmark annotation.
@@ -623,6 +624,13 @@ fn record_half(pair: &mut PairChange, primary: bool, pre: Option<KvEntry>, post:
     }
 }
 
+/// [`crate::pipeline::rel_key`] without the copy: the same text, borrowed
+/// from `key` unless it is not valid UTF-8 (then lossily converted, exactly
+/// like `rel_key`).
+fn rel_key_str<'k>(key: &'k [u8], prefix: &str) -> Cow<'k, str> {
+    String::from_utf8_lossy(key.strip_prefix(prefix.as_bytes()).unwrap_or(key))
+}
+
 /// One watch over a primary prefix and its pre-upgrade legacy prefix with
 /// primary-key precedence (Events: `/registry/events/` and
 /// `/registry/events.k8s.io/events/`).
@@ -960,7 +968,8 @@ impl<W: WatchCursor> DualWatch<W> {
             WatchEvent::Added { entry } | WatchEvent::Modified { entry, .. } => entry,
             WatchEvent::Deleted { prev, .. } => {
                 if prev.key.starts_with(self.legacy_prefix.as_bytes()) {
-                    init.legacy.remove(&rel_key(&prev.key, &self.legacy_prefix));
+                    init.legacy
+                        .remove(&*rel_key_str(&prev.key, &self.legacy_prefix));
                 }
                 return;
             }
@@ -983,33 +992,46 @@ impl<W: WatchCursor> DualWatch<W> {
             WatchEvent::Bookmark { .. } => return,
         };
         if entry.key.starts_with(self.primary_prefix.as_bytes()) {
-            let rel = rel_key(&entry.key, &self.primary_prefix);
-            // Flush legacy entries sorting before this primary key, and drop
-            // the one it shadows.
-            let rest = init.legacy.split_off(&rel);
-            for (_, leg) in core::mem::replace(&mut init.legacy, rest) {
-                let rev = leg.mod_rev;
-                self.ready.push_back(DualStep::Transition {
-                    prev: None,
-                    cur: Some(leg),
-                    rev,
-                });
+            {
+                // Borrowed from the entry's key: never copied per entry.
+                let rel = rel_key_str(&entry.key, &self.primary_prefix);
+                // Flush legacy entries sorting before this primary key, and
+                // drop the one it shadows.
+                let rest = init.legacy.split_off(&*rel);
+                for (_, leg) in core::mem::replace(&mut init.legacy, rest) {
+                    let rev = leg.mod_rev;
+                    self.ready.push_back(DualStep::Transition {
+                        prev: None,
+                        cur: Some(leg),
+                        rev,
+                    });
+                }
+                init.legacy.remove(&*rel);
+                // Raise the floor in place (its buffer is reused).
+                if init.primary_floor.as_deref().is_none_or(|f| f < &*rel) {
+                    match init.primary_floor.as_mut() {
+                        Some(floor) => {
+                            floor.clear();
+                            floor.push_str(&rel);
+                        }
+                        None => init.primary_floor = Some(rel.into_owned()),
+                    }
+                }
             }
-            init.legacy.remove(&rel);
             let rev = entry.mod_rev;
             self.ready.push_back(DualStep::Transition {
                 prev: None,
                 cur: Some(entry),
                 rev,
             });
-            if init.primary_floor.as_ref().is_none_or(|f| *f < rel) {
-                init.primary_floor = Some(rel);
-            }
         } else if entry.key.starts_with(self.legacy_prefix.as_bytes()) {
-            let rel = rel_key(&entry.key, &self.legacy_prefix);
-            if init.primary_floor.as_ref().is_some_and(|f| rel <= *f) {
+            let rel = rel_key_str(&entry.key, &self.legacy_prefix);
+            if init.primary_floor.as_deref().is_some_and(|f| *rel <= *f) {
+                drop(rel);
                 init.late.push_back(entry);
             } else {
+                // Only a buffered legacy entry owns its relative key.
+                let rel = rel.into_owned();
                 init.legacy.insert(rel, entry);
             }
         }
