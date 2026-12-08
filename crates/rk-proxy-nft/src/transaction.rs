@@ -502,9 +502,9 @@ fn pack_groups_raw(
     }
     let mut batch_lens: Vec<usize> = Vec::new();
     let mut cur_count = 0usize;
-    // One warm probe batch (wire + label buffers) reused for every unit instead of
-    // allocating and growing a fresh `NftBatch` per unit.
-    let mut group_probe = NftBatch::with_expected_genid(Some(0));
+    // One warm, label-free probe batch (wire buffer only) reused for every unit
+    // instead of allocating and growing a fresh `NftBatch` per unit.
+    let mut group_probe = NftBatch::unlabelled_probe(Some(0));
     let begin_len = group_probe.byte_len();
     let mut cur_wire_len = begin_len;
     let mut start = 0usize;
