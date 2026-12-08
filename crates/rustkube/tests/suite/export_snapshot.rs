@@ -951,7 +951,7 @@ fn cli_negative_tampered_and_partial_exports_refused() {
 /// Independent AES-CBC decryption with `openssl enc` (falls back to RustCrypto
 /// only when no `openssl` binary is installed).
 fn independent_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8], dir: &std::path::Path) -> Vec<u8> {
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let hex = rk_raft_store_snapshot::hex;
     let ct_path = dir.join("ct.bin");
     fs::write(&ct_path, ct).unwrap();
     let alg = format!("-aes-{}-cbc", key.len() * 8);
