@@ -2593,6 +2593,148 @@ async fn ha_lagging_rbac_publisher_never_authorizes_reads_after_quorum_revocatio
     );
 }
 
+/// F-072 on the real binary: the HA metrics listener's `/metrics` scrape passes the
+/// same RBAC freshness barrier as API reads (F-042). Every voter serves a dedicated
+/// metrics listener; voter 3's RBAC publisher lags 4 s. A ClusterRoleBinding to a
+/// `get` grant on the nonResourceURL `/metrics` is honored at once by every voter's
+/// metrics listener (token and impersonated, positive control); once its revocation
+/// is quorum-acknowledged every later scrape of any voter, the lagging one first,
+/// answers `403` or a retryable `429` / `503`, never `200`. Two rounds: revoked
+/// through voter 1, then through the lagging voter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn ha_lagging_rbac_publisher_never_serves_metrics_after_quorum_revocation() {
+    const LAGGING: u64 = 3;
+    const CRBS: &str = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings";
+    let mut cluster = HaCluster::prepare(|_root, key| vec!["--kms-key-file".into(), key.into()]);
+    let metrics: BTreeMap<u64, SocketAddr> = [1u64, 2, 3].map(|id| (id, free_addr())).into();
+    let kms = cluster.kms_args.clone();
+    for id in [1u64, 2, LAGGING] {
+        let maddr = metrics[&id].to_string();
+        let mut extra = vec!["--no-metrics=false", "--metrics-bind-addr", maddr.as_str()];
+        if id == LAGGING {
+            extra.extend(["--fault-rbac-publish-delay-ms", "4000"]);
+        }
+        let child = cluster.spawn_voter_logged(id, &kms, &extra, &format!("f072-{id}"));
+        cluster.procs.insert(id, child);
+    }
+    let (kc, _leader) = Box::pin(ready_cluster(&cluster)).await;
+    let ca = kc.ca_cert_pem.as_str();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let api1 = cluster.api_addrs[&1];
+
+    let role = serde_json::to_vec(&json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+        "metadata": { "name": "f072-metrics-reader" },
+        "rules": [{ "nonResourceURLs": ["/metrics"], "verbs": ["get"] }]
+    }))
+    .unwrap();
+    let (code, _, body) = https_call(
+        api1,
+        "POST",
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        ca,
+        admin,
+        None,
+        Some(&role),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "create ClusterRole: {body}");
+    let tr = serde_json::to_vec(&json!({
+        "apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
+        "spec": { "expirationSeconds": 600 }
+    }))
+    .unwrap();
+    let (code, _, body) = https_call(
+        api1,
+        "POST",
+        "/api/v1/namespaces/default/serviceaccounts/default/token",
+        ca,
+        admin,
+        None,
+        Some(&tr),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "TokenRequest: {body}");
+    let token = serde_json::from_str::<Value>(&body).unwrap()["status"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for (round, revoke_at) in [(0usize, 1u64), (1, LAGGING)] {
+        let name = format!("f072-metrics-{round}");
+        let crb = serde_json::to_vec(&json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+            "metadata": { "name": name },
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                         "name": "f072-metrics-reader" },
+            "subjects": [{ "kind": "ServiceAccount", "name": "default",
+                           "namespace": "default" }]
+        }))
+        .unwrap();
+        let (code, _, body) = https_call(api1, "POST", CRBS, ca, admin, None, Some(&crb))
+            .await
+            .unwrap();
+        assert_eq!(code, 201, "round {round}: grant: {body}");
+        // Positive control: every voter's metrics listener honors the committed
+        // grant at once (the lagging one through its read barrier).
+        for id in [LAGGING, 1, 2] {
+            for imp in [false, true] {
+                let (code, _, body) =
+                    read_as(metrics[&id], ca, admin, &token, "/metrics", imp).await;
+                assert_eq!(
+                    code, 200,
+                    "round {round}: granted scrape (impersonated: {imp}) of voter {id}: {body}"
+                );
+            }
+        }
+        let (code, _, body) = https_call(
+            cluster.api_addrs[&revoke_at],
+            "DELETE",
+            &format!("{CRBS}/{name}"),
+            ca,
+            admin,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            code, 200,
+            "round {round}: revoke via voter {revoke_at}: {body}"
+        );
+        let until = Instant::now() + Duration::from_millis(2500);
+        let mut checked = 0usize;
+        while checked == 0 || Instant::now() < until {
+            for id in [LAGGING, 1, 2] {
+                for imp in [false, true] {
+                    let (code, hdrs, body) =
+                        read_as(metrics[&id], ca, admin, &token, "/metrics", imp).await;
+                    let retryable =
+                        matches!(code, 429 | 503) && hdrs.contains_key(http::header::RETRY_AFTER);
+                    assert!(
+                        code == 403 || retryable,
+                        "round {round}: revoked scrape (impersonated: {imp}) of voter {id} \
+                         answered {code}: {body}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    let log = format!(
+        "{}{}",
+        cluster.log(&format!("f072-{LAGGING}"), "err"),
+        cluster.log(&format!("f072-{LAGGING}"), "out")
+    );
+    assert!(
+        log.contains("fault_publish_delay"),
+        "lagging voter's RBAC publisher was never delayed: {log}"
+    );
+}
+
 /// One read of [`ha_lagging_rbac_publisher_never_authorizes_reads_after_quorum_revocation`]:
 /// with the ServiceAccount's own `token`, or as the admin impersonating it.
 async fn read_as(

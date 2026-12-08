@@ -3963,4 +3963,114 @@ mod tests {
         .await
         .expect("shutdown stores");
     }
+
+    /// F-072: an HA voter's metrics-only listener carries the same RBAC freshness
+    /// barrier as its API listener (`server.rs` HA wiring). With no quorum a
+    /// non-master `/metrics` scrape fails closed — `503` + `Retry-After: 1`, never
+    /// the local (possibly revoked) grant's `200` — while an unimpersonated master's
+    /// scrape and a health probe are not gated.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ha_metrics_listener_scrape_passes_the_rbac_freshness_barrier() {
+        let store = open_ephemeral_store();
+        let pipeline = Arc::new(ApiPipeline::new(store.clone()));
+        let mut cfg = rk_raft_store::ha::HaConfig::new(0x7e58, 1, &[1, 2, 3]);
+        cfg.max_entry_bytes = 64 << 10;
+        let wal = rk_wal::MemStore::new(rk_wal::Geometry {
+            segment_len: 4 << 20,
+            slots: 8,
+        })
+        .expect("wal");
+        let ha = Arc::new(
+            HaRaftStore::open(
+                rk_raft_store::ha::HaStoreConfig::new(cfg),
+                wal,
+                rk_raft_store::MemCheckpointStore::default(),
+                |_inbound| Ok(NoNet),
+            )
+            .expect("open HA replica"),
+        );
+        let publisher = Arc::new(crate::controllers::RbacSnapshotPublisher::new(Arc::new(
+            rk_authz::SnapshotStore::new(rk_authz::RbacObjectCache::new().compile()),
+        )));
+        let fresh = Arc::new(RbacFreshness::new(
+            Arc::clone(&ha),
+            publisher,
+            Arc::new(AtomicBool::new(true)),
+        ));
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind metrics listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let (stop_tx, stop_rx) = watch::channel(None);
+        // Mirrors the HA metrics listener: metrics-only, no APF, no node proxy, and
+        // (F-072) the voter's `RbacFreshness`.
+        let shared = Arc::new(Shared {
+            pipeline,
+            authn: Arc::new(FixedTokenAuthn),
+            authz: Arc::new(rk_apiserver::AlwaysAllow),
+            audit: Arc::new(AuditSink::new(64, None).expect("audit sink")),
+            rbac_authoritative: Arc::new(AtomicBool::new(true)),
+            rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
+            ha_store: Some(Arc::clone(&ha)),
+            rbac_fresh: Some(fresh),
+            admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
+            metrics_only: true,
+            node_proxy: None,
+            apf: None,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            stop: stop_rx,
+        });
+        let task = tokio::spawn(async move {
+            while let Ok((stream, peer_addr)) = listener.accept().await {
+                let shared = Arc::clone(&shared);
+                // PERF-ALLOW(spawn-in-loop): test accept loop
+                tokio::spawn(async move {
+                    Box::pin(serve_conn(
+                        TokioIo::new(stream),
+                        peer_addr,
+                        Vec::new(),
+                        shared,
+                    ))
+                    .await;
+                });
+            }
+        });
+
+        let bob = [("authorization", "Bearer bob-token")];
+        let (code, rh, body) = send_h2(addr, "GET", "/metrics", &bob, b"").await;
+        assert_eq!(code, 503, "non-master scrape on a lagging voter: {body}");
+        assert!(body.contains("RBAC freshness barrier"), "{body}");
+        assert_eq!(
+            rh.get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let (code, _, body) = send_h2(
+            addr,
+            "GET",
+            "/metrics",
+            &[("authorization", "Bearer admin")],
+            b"",
+        )
+        .await;
+        assert_eq!(
+            code, 200,
+            "unimpersonated master scrape is not gated: {body}"
+        );
+        let (code, _, body) = send_h2(addr, "GET", "/livez", &bob, b"").await;
+        assert!(
+            code != 503 && !body.contains("RBAC freshness barrier"),
+            "health probe is not gated: {code} {body}"
+        );
+
+        stop_tx.send_replace(Some(Instant::now()));
+        task.abort();
+        let _joined = task.await;
+        tokio::task::spawn_blocking(move || {
+            ha.shutdown();
+            store.shutdown();
+        })
+        .await
+        .expect("shutdown stores");
+    }
 }
