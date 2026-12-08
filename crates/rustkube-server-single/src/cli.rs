@@ -216,8 +216,11 @@ Options:
   --history-hard-mib <N>       MVCC history hard byte cap, regardless of age (default: 512)
   --history-hard-events <N>    MVCC history hard revision cap, regardless of age
                                (default: 1048576)
-  --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
-                               keep renewing their certs, but no new node can enroll
+  --enable-agent-join          Multi-node mode: agents join with tokens from `rustkube token
+                               create` (kube-system bootstrap-token Secrets) or
+                               --bootstrap-token; joined agents keep renewing their certs
+  --approve-node-serving-csrs  Auto-approve kubelet-serving CSRs a node requests for its own
+                               name and Node status.addresses (default: false)
   --bootstrap-token <ID.SECRET>
                                Admit remote `rustkube agent` workers that TLS-bootstrap
                                with this token (repeatable; enables multi-node join;
@@ -490,6 +493,13 @@ fn apply_quickstart_defaults(
 const QUICKSTART_BIND_ADDR: SocketAddr =
     SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 6443);
 
+/// The server's default `--data-dir`: [`DEFAULT_DATA_DIR`] for root, else
+/// [`user_data_dir`] (also where `rustkube token` finds `admin.kubeconfig`).
+#[must_use]
+pub fn default_data_dir() -> PathBuf {
+    user_data_dir().unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR))
+}
+
 /// For a non-root user, `$XDG_DATA_HOME/rustkube` (else
 /// `~/.local/share/rustkube`) instead of the root-only default data dir.
 fn user_data_dir() -> Option<PathBuf> {
@@ -511,7 +521,8 @@ fn user_data_dir() -> Option<PathBuf> {
 
 /// This host's name as a valid Node name (lowercase DNS-1123 subdomain),
 /// or `None` when it is unreadable or not a valid name.
-fn host_node_name() -> Option<String> {
+#[must_use]
+pub fn host_node_name() -> Option<String> {
     let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
     node_name_from_hostname(&raw)
 }
@@ -856,6 +867,7 @@ fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
         "--allow-insecure-apiservice-tls" => |c, on| c.allow_insecure_apiservice_tls = on,
         "--no-local-csi" => |c, on| c.local_csi = !on,
         "--adopt-k3s-local-path" => |c, on| c.adopt_k3s_local_path = on,
+        "--approve-node-serving-csrs" => |c, on| c.approve_node_serving_csrs = on,
         _ => return None,
     };
     Some(set)
@@ -1388,6 +1400,15 @@ fn finalize_server_state(
         state.cfg.cni.bin_dirs = core::mem::take(&mut state.cni_bin_dirs);
     }
     apply_runtime_ownership(&mut state, spawn_runtime)?;
+    if state.cfg.approve_node_serving_csrs
+        && state.cfg.agent_join.is_none()
+        && !state.cfg.enable_controllers
+    {
+        return Err(err_config(
+            "--approve-node-serving-csrs needs the in-process CSR controller: drop \
+             --no-controllers or add --enable-agent-join",
+        ));
+    }
     if let Some(ttl) = state.kubelet_cert_ttl {
         let Some(join) = state.cfg.agent_join.as_mut() else {
             return Err(err_config(
@@ -1913,8 +1934,41 @@ mod tests {
             panic!("expected RunSingleNode");
         };
         let join = cfg.agent_join.as_ref().unwrap();
-        assert!(join.bootstrap_tokens.is_empty(), "enrollment closed");
+        // No static tokens: only bootstrap token Secrets can enroll nodes,
+        // so bootstrap CSRs are approved for them.
+        assert!(join.bootstrap_tokens.is_empty());
+        assert!(cfg.csr_controller_config().unwrap().approve_bootstrap);
+        assert!(!cfg.csr_controller_config().unwrap().approve_node_serving);
         cfg.validate().unwrap();
+        let Command::RunSingleNode(cfg) = parse_args(
+            base.into_iter()
+                .chain(["--enable-agent-join", "--approve-node-serving-csrs"]),
+        )
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        let csr = cfg.csr_controller_config().unwrap();
+        assert!(csr.approve_node_serving);
+        // The API server's names / addresses are never a node's.
+        let svc_ip = std::net::IpAddr::V4(cfg.kubernetes_service_ip());
+        assert!(csr.apiserver.reserved_ip(svc_ip).is_some());
+        assert!(csr.apiserver.reserved_ip(cfg.node_ip).is_some());
+        let svc = format!("kubernetes.default.svc.{}", cfg.cluster_domain);
+        assert!(csr.node_name_reservation(&svc).is_some());
+        assert!(csr.node_name_reservation(&cfg.node_name).is_some());
+        assert!(csr.node_name_reservation("worker-1").is_none());
+        assert!(
+            parse_args(
+                base.into_iter()
+                    .chain(["--no-controllers", "--approve-node-serving-csrs"])
+            )
+            .is_err(),
+            "no CSR controller to approve with"
+        );
+        let Command::RunSingleNode(plain) = parse_args(base).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!plain.csr_controller_config().unwrap().approve_bootstrap);
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tokens");

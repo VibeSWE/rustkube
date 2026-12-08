@@ -40,6 +40,7 @@ pub mod admission_sync;
 pub mod audit;
 pub mod authz;
 pub mod bootstrap;
+pub mod bootstrap_tokens;
 pub mod cli;
 pub mod config;
 pub mod config_file;

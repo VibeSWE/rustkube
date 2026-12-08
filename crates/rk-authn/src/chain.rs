@@ -413,6 +413,14 @@ impl AuthenticatorChain {
         self
     }
 
+    /// The registered [`BootstrapTokenAuthenticator`], if any (its token set
+    /// can be [`BootstrapTokenAuthenticator::reload`]ed live, e.g. from
+    /// bootstrap token Secrets).
+    #[must_use]
+    pub fn bootstrap(&self) -> Option<&Arc<BootstrapTokenAuthenticator>> {
+        self.bootstrap.as_ref()
+    }
+
     /// Registers a [`BootstrapTokenAuthenticator`] for constant-time Bearer bootstrap tokens.
     #[must_use]
     pub fn with_bootstrap(mut self, bootstrap: Arc<BootstrapTokenAuthenticator>) -> Self {

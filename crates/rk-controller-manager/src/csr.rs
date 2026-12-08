@@ -117,7 +117,11 @@
 //! deleted [`CsrControllerConfig::completed_ttl`] (1 h) after creation,
 //! still-pending ones after [`CsrControllerConfig::pending_ttl`] (24 h), so
 //! rotations never accumulate requests without bound.
-//! Serving (`kubelet-serving`) and third-party requests are left pending.
+//! Serving (`kubelet-serving`) and third-party requests are left pending,
+//! unless [`CsrControllerConfig::approve_node_serving`] is set: then a
+//! node's own `kubelet-serving` request for names and addresses its `Node`
+//! object carries is approved ([`serving_approval`]); any other is left
+//! pending (never denied).
 //!
 //! # Signing ([`sign_request`])
 //!
@@ -128,6 +132,7 @@
 //! invalid approved request gets a `Failed` condition instead.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -259,6 +264,9 @@ pub struct CsrControllerConfig {
     pub max_duration: Duration,
     /// Auto-approve `system:bootstrappers` node client requests.
     pub approve_bootstrap: bool,
+    /// Auto-approve a node's own `kubelet-serving` requests whose SANs its
+    /// `Node` object carries ([`serving_approval`]; opt-in).
+    pub approve_node_serving: bool,
     /// Delete approved / issued / denied / failed requests this long after
     /// creation.
     pub completed_ttl: Duration,
@@ -269,6 +277,10 @@ pub struct CsrControllerConfig {
     /// Node names a bootstrap token may NEVER claim (e.g. the control
     /// plane's own node), whether or not their `Node` exists yet.
     pub reserved_node_names: Vec<String>,
+    /// The API server's own names and addresses: never a node's name
+    /// ([`Self::node_name_reservation`]) nor on a node's serving certificate
+    /// ([`serving_approval`]).
+    pub apiserver: ApiServerNames,
 }
 
 impl Default for CsrControllerConfig {
@@ -276,11 +288,135 @@ impl Default for CsrControllerConfig {
         Self {
             max_duration: DEFAULT_MAX_DURATION,
             approve_bootstrap: true,
+            approve_node_serving: false,
             completed_ttl: DEFAULT_COMPLETED_TTL,
             pending_ttl: DEFAULT_PENDING_TTL,
             gc_interval: DEFAULT_GC_INTERVAL,
             reserved_node_names: Vec::new(),
+            apiserver: ApiServerNames::default(),
         }
+    }
+}
+
+impl CsrControllerConfig {
+    /// Why a bootstrap token may never claim `node` (`None`: it may): one
+    /// of [`Self::reserved_node_names`] or an API server name / address
+    /// ([`ApiServerNames::reserved_dns`]).
+    #[must_use]
+    pub fn node_name_reservation(&self, node: &str) -> Option<&'static str> {
+        if self.reserved_node_names.iter().any(|r| r == node) {
+            return Some("the control plane's own node");
+        }
+        self.apiserver.reserved_dns(node)
+    }
+}
+
+/// The API server's own names and addresses. Kubelet-serving certificates
+/// are signed by the SAME cluster CA as the API server's serving
+/// certificate, so a node certificate naming any of these would let that
+/// node impersonate the API server (pass the `--join` CA pin of new
+/// workers and capture their tokens, pose as the API to kubelets, harvest
+/// ServiceAccount tokens). Matching is case-insensitive.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApiServerNames {
+    /// Cluster DNS domain (`--cluster-domain`, e.g. `cluster.local`).
+    pub cluster_domain: String,
+    /// DNS names on the API server's serving certificate.
+    pub dns: Vec<String>,
+    /// The API server's IPs: serving-certificate IP SANs, bind, advertise
+    /// and node IPs (and HA peers).
+    pub ips: Vec<IpAddr>,
+    /// Service CIDRs as `(network, prefix length)`.
+    pub service_cidrs: Vec<(IpAddr, u8)>,
+}
+
+impl ApiServerNames {
+    /// Why the DNS (or node) name `name` belongs to the API server or a
+    /// Service (`None`: it does not): `kubernetes[.default[.svc]]`,
+    /// `localhost`, anything ending in `.svc` or in the cluster domain, a
+    /// name on the API server's certificate, or a reserved IP
+    /// ([`Self::reserved_ip`]) written as a name.
+    #[must_use]
+    pub fn reserved_dns(&self, name: &str) -> Option<&'static str> {
+        let n = name.trim_end_matches('.').to_ascii_lowercase();
+        let last_label = n.rsplit('.').next().unwrap_or_default();
+        if matches!(
+            n.as_str(),
+            "kubernetes" | "kubernetes.default" | "kubernetes.default.svc"
+        ) || last_label == "localhost"
+        {
+            return Some("an in-cluster name of the API server");
+        }
+        if last_label == "svc" {
+            return Some("a Service name (*.svc)");
+        }
+        let domain = self
+            .cluster_domain
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !domain.is_empty()
+            && (n == domain
+                || n.strip_suffix(domain.as_str())
+                    .is_some_and(|head| head.ends_with('.')))
+        {
+            return Some("a name in the cluster domain");
+        }
+        if self.dns.iter().any(|d| d.eq_ignore_ascii_case(&n)) {
+            return Some("a name on the API server's certificate");
+        }
+        n.parse::<IpAddr>().ok().and_then(|ip| self.reserved_ip(ip))
+    }
+
+    /// Why `ip` belongs to the API server or is never a node's serving
+    /// address (`None`: it may be): loopback, unspecified, link-local,
+    /// multicast or broadcast; one of [`Self::ips`]; inside a Service CIDR.
+    #[must_use]
+    pub fn reserved_ip(&self, ip: IpAddr) -> Option<&'static str> {
+        let ip = rk_authn::canonical_ip(ip);
+        let special = match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_unspecified()
+                    || v4.is_link_local()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_unicast_link_local()
+                    || v6.is_multicast()
+            }
+        };
+        if special {
+            return Some("a loopback, unspecified, link-local or multicast address");
+        }
+        if self.ips.iter().any(|a| rk_authn::canonical_ip(*a) == ip) {
+            return Some("an address of the API server");
+        }
+        if self.service_cidrs.iter().any(|&c| in_cidr(ip, c)) {
+            return Some("inside the Service CIDR");
+        }
+        None
+    }
+}
+
+/// `true` when `ip` lies inside `net/prefix` (same address family).
+fn in_cidr(ip: IpAddr, (net, prefix): (IpAddr, u8)) -> bool {
+    match (ip, rk_authn::canonical_ip(net)) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            let mask = u32::MAX
+                .checked_shl(32_u32.saturating_sub(u32::from(prefix)))
+                .unwrap_or(0);
+            u32::from(a) & mask == u32::from(n) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            let mask = u128::MAX
+                .checked_shl(128_u32.saturating_sub(u32::from(prefix)))
+                .unwrap_or(0);
+            u128::from(a) & mask == u128::from(n) & mask
+        }
+        _ => false,
     }
 }
 
@@ -499,6 +635,125 @@ pub fn approval_path(
         (ApprovalPath::Bootstrap, _) if !cfg.approve_bootstrap => None,
         found => Some(found),
     }
+}
+
+/// The usage sets upstream `ValidateKubeletServingCSR` accepts (exactly
+/// one of them, each usage once).
+const SERVING_USAGE_SETS: [&[&str]; 2] = [
+    &[
+        rk_authn::csr::usages::DIGITAL_SIGNATURE,
+        rk_authn::csr::usages::KEY_ENCIPHERMENT,
+        rk_authn::csr::usages::SERVER_AUTH,
+    ],
+    &[
+        rk_authn::csr::usages::DIGITAL_SIGNATURE,
+        rk_authn::csr::usages::SERVER_AUTH,
+    ],
+];
+
+fn usages_are_exactly(requested: &[String], set: &[&str]) -> bool {
+    requested.len() == set.len()
+        && set
+            .iter()
+            .all(|u| requested.iter().filter(|r| r.as_str() == *u).count() == 1)
+}
+
+/// `--approve-node-serving-csrs` policy for a pending
+/// `kubernetes.io/kubelet-serving` request: `Ok(node)` to approve, `Err`
+/// (why) to leave it pending. ALL of these must hold:
+///
+/// * the requester (stamped by the API server) is `system:node:<name>` in
+///   `system:nodes`;
+/// * the request (one PEM block, verified self-signature, no `cA`, only
+///   DNS / IP SANs, at least one) has subject exactly
+///   `CN=system:node:<name>, O=system:nodes` for that same `<name>`;
+/// * the usages are exactly one of upstream's sets
+///   (`digital signature, key encipherment, server auth` or
+///   `digital signature, server auth`);
+/// * `node` is that `Node`, every DNS SAN is an exact name (no wildcard)
+///   and `<name>` or one of its `Hostname` / `InternalDNS` / `ExternalDNS`
+///   addresses, and every IP SAN one of its `InternalIP` / `ExternalIP`
+///   addresses;
+/// * no name or IP is one of the API server's ([`ApiServerNames`]).
+///
+/// # Threat
+/// Kubelet-serving certificates are signed by the same cluster CA as the
+/// API server's serving certificate, and a node controls its own name (at
+/// bootstrap) and its own `status.addresses`. Without the [`ApiServerNames`]
+/// check a node could join as `kubernetes.default.svc`, or list the control
+/// plane's IP among its addresses, and obtain a certificate that
+/// impersonates the API server. The check closes the known names; the full
+/// fix is a separate kubelet-serving CA (follow-up). A node can still claim
+/// another WORKER's address.
+///
+/// # Errors
+/// The first unmet condition.
+pub fn serving_approval(
+    csr: &CertificateSigningRequest,
+    node: Option<&Node>,
+    apiserver: &ApiServerNames,
+) -> Result<String, String> {
+    if csr.spec.signer_name != SIGNER_KUBELET_SERVING {
+        return Err("not a kubelet-serving request".to_owned());
+    }
+    if is_finished(csr) || is_approved(csr) {
+        return Err("already decided".to_owned());
+    }
+    let requester = csr
+        .spec
+        .username
+        .strip_prefix(NODE_CN_PREFIX)
+        .filter(|n| !n.is_empty() && csr.spec.groups.iter().any(|g| g == NODES_GROUP))
+        .ok_or("requester is not a node (system:node:<name> in system:nodes)")?;
+    let request = csr.spec.request.as_deref().ok_or("spec.request is empty")?;
+    let parsed = rk_authn::parse_csr_pem(request)
+        .map_err(|e| format!("invalid certificate request: {e}"))?;
+    let subject = rk_authn::validate_kubelet_serving_csr(&parsed, &csr.spec.usages)?;
+    if subject != requester {
+        return Err(format!(
+            "subject names node {subject:?}, requester is node {requester:?}"
+        ));
+    }
+    if !SERVING_USAGE_SETS
+        .iter()
+        .any(|set| usages_are_exactly(&csr.spec.usages, set))
+    {
+        return Err("usages are not exactly an upstream kubelet-serving set".to_owned());
+    }
+    let node = node
+        .filter(|n| n.metadata.name == requester)
+        .ok_or("the requesting node's Node object does not exist")?;
+    let addrs = &node.status.addresses;
+    let has = |types: &[&str], pred: &dyn Fn(&str) -> bool| {
+        addrs
+            .iter()
+            .any(|a| types.contains(&a.type_.as_str()) && pred(&a.address))
+    };
+    for dns in &parsed.dns_names {
+        if !rk_authn::is_exact_dns_name(dns) {
+            return Err(format!("DNS SAN {dns:?} is not an exact DNS name"));
+        }
+        if let Some(why) = apiserver.reserved_dns(dns) {
+            return Err(format!("DNS SAN {dns:?} is reserved ({why})"));
+        }
+        if dns != requester && !has(&["Hostname", "InternalDNS", "ExternalDNS"], &|a| a == dns) {
+            return Err(format!("DNS SAN {dns:?} is not an address of the Node"));
+        }
+    }
+    for ip in &parsed.ip_addresses {
+        let ip = rk_authn::canonical_ip(*ip);
+        if let Some(why) = apiserver.reserved_ip(ip) {
+            return Err(format!("IP SAN {ip} is reserved ({why})"));
+        }
+        let same = |a: &str| {
+            a.parse::<std::net::IpAddr>()
+                .is_ok_and(|x| rk_authn::canonical_ip(x) == ip)
+        };
+        if !has(&["InternalIP", "ExternalIP"], &same) {
+            return Err(format!("IP SAN {ip} is not an address of the Node"));
+        }
+    }
+    Ok(requester.to_owned())
 }
 
 /// The claim `ConfigMap` name of `node` (`None` when `node` is not a DNS
@@ -2003,10 +2258,10 @@ async fn bootstrap_identity_verdict<C: RkClient>(
     node: &str,
     now: i64,
 ) -> Option<Result<(), String>> {
-    if cfg.reserved_node_names.iter().any(|r| r == node) {
+    if let Some(why) = cfg.node_name_reservation(node) {
         return Some(Err(format!(
-            "node name {node:?} is reserved (the control plane's own node) and can never \
-             be claimed with a bootstrap token"
+            "node name {node:?} is reserved ({why}) and can never be claimed with a bootstrap \
+             token"
         )));
     }
     if claim_name(node).is_none() {
@@ -2367,7 +2622,7 @@ async fn recover_step<C: RkClient>(
         approval_path(&csr.0, cfg)
     };
     let node = match candidate {
-        Some((ApprovalPath::Bootstrap, node)) if !cfg.reserved_node_names.contains(&node) => node,
+        Some((ApprovalPath::Bootstrap, node)) if cfg.node_name_reservation(&node).is_none() => node,
         Some((ApprovalPath::SelfNode, node)) if approved => node,
         _ => return Step::Proceed,
     };
@@ -2499,6 +2754,59 @@ async fn approve_pending_step<C: RkClient>(
     Ok((path, node))
 }
 
+/// Approves a pending `kubelet-serving` request that passes
+/// [`serving_approval`] (only with
+/// [`CsrControllerConfig::approve_node_serving`]); anything else stays
+/// pending. A missing `Node` is retried (the node may not have registered
+/// yet).
+async fn approve_serving_step<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &CsrControllerConfig,
+    target: &ObjectRef,
+    csr: &mut CsrObj,
+) -> Step {
+    if !cfg.approve_node_serving {
+        return Step::Return(true);
+    }
+    let Some(name) = csr.0.spec.username.strip_prefix(NODE_CN_PREFIX) else {
+        return Step::Return(true);
+    };
+    let Ok(node) = client
+        .get_typed::<Kube<Node>>(ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+        .await
+    else {
+        // Includes a missing Node: retried, never denied.
+        return Step::Return(false);
+    };
+    if serving_approval(&csr.0, Some(&node.0), &cfg.apiserver).is_err() {
+        return Step::Return(true);
+    }
+    csr.0.status.conditions.push(condition(
+        "Approved",
+        REASON_AUTO_APPROVED,
+        "Auto approving kubelet serving certificate: every name and address is on the \
+         requesting node's Node object.",
+    ));
+    match client
+        .update_subresource_typed(
+            ctx,
+            target,
+            &Subresource::Custom("approval".to_owned()),
+            &*csr,
+            &UpdateOptions::default(),
+        )
+        .await
+    {
+        Ok(updated) => {
+            *csr = updated;
+            Step::Proceed
+        }
+        Err(e) if e.is_conflict() => Step::Retry,
+        Err(_) => Step::Return(false),
+    }
+}
+
 /// [`reconcile_csr`] with an explicit unix `now` for claim expiry.
 pub async fn reconcile_csr_at<C: RkClient>(
     client: &C,
@@ -2536,7 +2844,13 @@ pub async fn reconcile_csr_at<C: RkClient>(
             Step::Proceed => {}
         }
         let mut effective_requester = requester;
-        if !is_approved(&csr.0) {
+        if !is_approved(&csr.0) && csr.0.spec.signer_name == SIGNER_KUBELET_SERVING {
+            match approve_serving_step(client, ctx, cfg, &target, &mut csr).await {
+                Step::Return(done) => return done,
+                Step::Retry => continue,
+                Step::Proceed => {}
+            }
+        } else if !is_approved(&csr.0) {
             match approve_pending_step(client, ctx, cfg, &target, &mut csr, now).await {
                 Ok(pair) => effective_requester = Some(pair),
                 Err(Step::Return(done)) => return done,
@@ -2721,6 +3035,234 @@ mod tests {
                 ..CertificateSigningRequestSpec::default()
             },
             ..CertificateSigningRequest::default()
+        }
+    }
+
+    fn serving_csr(
+        subject: &str,
+        user: &str,
+        groups: &[&str],
+        dns: &[&str],
+        ips: &[&str],
+        usages_: &[&str],
+    ) -> CertificateSigningRequest {
+        let dns: Vec<String> = dns.iter().map(|d| (*d).to_owned()).collect();
+        let ips: Vec<std::net::IpAddr> = ips.iter().map(|i| i.parse().unwrap()).collect();
+        let g = rk_authn::generate_node_serving_csr(subject, &dns, &ips).unwrap();
+        CertificateSigningRequest {
+            spec: CertificateSigningRequestSpec {
+                request: Some(g.csr_pem.into_bytes()),
+                signer_name: SIGNER_KUBELET_SERVING.to_owned(),
+                usages: usages_.iter().map(|u| (*u).to_owned()).collect(),
+                username: user.to_owned(),
+                groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+                ..CertificateSigningRequestSpec::default()
+            },
+            ..CertificateSigningRequest::default()
+        }
+    }
+
+    fn worker(name: &str) -> Node {
+        let mut n = Node::default();
+        n.metadata.name = name.to_owned();
+        for (t, a) in [("InternalIP", "10.0.0.5"), ("Hostname", "w1.lan")] {
+            n.status.addresses.push(rk_api_core::NodeAddress {
+                type_: t.to_owned(),
+                address: a.to_owned(),
+            });
+        }
+        n
+    }
+
+    /// `--approve-node-serving-csrs`: only a node's own request for names
+    /// and addresses on its Node, with exactly upstream's usages.
+    #[test]
+    fn serving_approval_accepts_only_the_nodes_own_names_and_addresses() {
+        const DS: &str = usages::DIGITAL_SIGNATURE;
+        const SA: &str = usages::SERVER_AUTH;
+        const KE: &str = usages::KEY_ENCIPHERMENT;
+        let node = worker("w1");
+        let user = "system:node:w1";
+        let none = ApiServerNames::default();
+        let ok = |c: &CertificateSigningRequest| serving_approval(c, Some(&node), &none);
+        let good = serving_csr(
+            "w1",
+            user,
+            &[NODES_GROUP],
+            &["w1", "w1.lan"],
+            &["10.0.0.5"],
+            &[DS, SA],
+        );
+        assert_eq!(ok(&good).unwrap(), "w1");
+        let rsa_set = serving_csr("w1", user, &[NODES_GROUP], &["w1"], &[], &[DS, KE, SA]);
+        assert!(ok(&rsa_set).is_ok());
+        // Wrong SANs: a name or IP not on the Node.
+        for (dns, ip) in [
+            (&["evil.example"][..], &[][..]),
+            (&["w1"][..], &["10.0.0.6"][..]),
+        ] {
+            let c = serving_csr("w1", user, &[NODES_GROUP], dns, ip, &[DS, SA]);
+            assert!(ok(&c).is_err(), "{dns:?} {ip:?}");
+        }
+        // An IP listed under a DNS type (or vice versa) does not count.
+        let c = serving_csr("w1", user, &[NODES_GROUP], &["10.0.0.5"], &[], &[DS, SA]);
+        assert!(ok(&c).is_err());
+        // Wrong requester: another node, not in system:nodes, a bootstrapper.
+        for (u, g) in [
+            ("system:node:w2", NODES_GROUP),
+            (user, "system:authenticated"),
+            ("system:bootstrap:abcdef", GROUP_BOOTSTRAPPERS),
+        ] {
+            let c = serving_csr("w1", u, &[g], &["w1"], &[], &[DS, SA]);
+            assert!(ok(&c).is_err(), "{u} {g}");
+        }
+        // Node w2 asking for a certificate naming w1 (and w1's Node).
+        let c = serving_csr(
+            "w1",
+            "system:node:w2",
+            &[NODES_GROUP],
+            &["w1"],
+            &[],
+            &[DS, SA],
+        );
+        assert!(serving_approval(&c, Some(&worker("w2")), &none).is_err());
+        // Wrong signer.
+        let mut c = good.clone();
+        c.spec.signer_name = SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned();
+        assert!(ok(&c).is_err());
+        // Extra, duplicated or missing usages.
+        for u in [
+            &[DS, SA, usages::CLIENT_AUTH][..],
+            &[DS, SA, SA][..],
+            &[SA][..],
+            &[KE, SA][..],
+        ] {
+            let c = serving_csr("w1", user, &[NODES_GROUP], &["w1"], &[], u);
+            assert!(ok(&c).is_err(), "{u:?}");
+        }
+        // No Node, or another node's Node object.
+        assert!(serving_approval(&good, None, &none).is_err());
+        assert!(serving_approval(&good, Some(&worker("w2")), &none).is_err());
+        // Already approved: nothing to do.
+        let mut done = good.clone();
+        done.status
+            .conditions
+            .push(condition("Approved", REASON_AUTO_APPROVED, "x"));
+        assert!(ok(&done).is_err());
+        // The default policy still never approves serving requests itself.
+        assert!(approval_decision(&good, &CsrControllerConfig::default()).is_none());
+        assert!(!CsrControllerConfig::default().approve_node_serving);
+    }
+
+    fn cluster_names() -> ApiServerNames {
+        ApiServerNames {
+            cluster_domain: "cluster.local".to_owned(),
+            dns: vec!["cp.lan".to_owned()],
+            ips: vec!["10.0.0.1".parse().unwrap()],
+            service_cidrs: vec![("10.96.0.0".parse().unwrap(), 12)],
+        }
+    }
+
+    /// A node can put any name on its own Node (and choose its name at
+    /// bootstrap), so the API server's names, Service names / IPs, special
+    /// addresses and wildcards are refused even when the Node lists them.
+    #[test]
+    fn serving_approval_never_signs_api_server_names_or_wildcards() {
+        const DS: &str = usages::DIGITAL_SIGNATURE;
+        const SA: &str = usages::SERVER_AUTH;
+        let api = cluster_names();
+        let with = |name: &str, dns: &[&str], ips: &[&str]| {
+            let mut n = Node::default();
+            n.metadata.name = name.to_owned();
+            for (t, list) in [("Hostname", dns), ("InternalIP", ips)] {
+                for a in list {
+                    n.status.addresses.push(rk_api_core::NodeAddress {
+                        type_: t.to_owned(),
+                        address: (*a).to_owned(),
+                    });
+                }
+            }
+            let c = serving_csr(
+                name,
+                &format!("system:node:{name}"),
+                &[NODES_GROUP],
+                dns,
+                ips,
+                &[DS, SA],
+            );
+            serving_approval(&c, Some(&n), &api)
+        };
+        // Control: an ordinary worker name and address pass.
+        assert!(with("w1", &["w1", "w1.lan"], &["10.0.0.5"]).is_ok());
+        for dns in [
+            "kubernetes",
+            "kubernetes.default",
+            "Kubernetes.Default.Svc",
+            "kubernetes.default.svc.cluster.local",
+            "web.prod.svc",
+            "x.cluster.local",
+            "cluster.local",
+            "cp.lan",
+            "localhost",
+            "*",
+            "*.x",
+            "*.w1.lan",
+        ] {
+            let e = with("w1", &[dns], &[]).unwrap_err();
+            assert!(e.contains("reserved") || e.contains("exact"), "{dns}: {e}");
+        }
+        for ip in [
+            "10.0.0.1",
+            "10.96.0.1",
+            "10.111.2.3",
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "fe80::1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::ffff:10.0.0.1",
+        ] {
+            let e = with("w1", &["w1"], &[ip]).unwrap_err();
+            assert!(e.contains("reserved"), "{ip}: {e}");
+        }
+        // Attack A: a node NAMED like the API server asking for its own name.
+        assert!(with("kubernetes.default.svc", &["kubernetes.default.svc"], &[]).is_err());
+        // Just outside the Service CIDR is an ordinary address.
+        assert!(with("w1", &["w1"], &["10.112.0.1"]).is_ok());
+    }
+
+    /// The same names can never be claimed as a node name at bootstrap.
+    #[test]
+    fn bootstrap_never_claims_api_server_names() {
+        let cfg = CsrControllerConfig {
+            reserved_node_names: vec!["cp".to_owned()],
+            apiserver: cluster_names(),
+            ..CsrControllerConfig::default()
+        };
+        for n in [
+            "cp",
+            "kubernetes",
+            "kubernetes.default.svc",
+            "a.svc",
+            "x.cluster.local",
+            "cp.lan",
+            "localhost",
+            "10.0.0.1",
+            "10.96.0.10",
+            "127.0.0.1",
+        ] {
+            assert!(cfg.node_name_reservation(n).is_some(), "{n}");
+        }
+        for n in [
+            "w1",
+            "worker-2.lan",
+            "10.0.0.5",
+            "svc-node",
+            "kubernetes-node",
+        ] {
+            assert_eq!(cfg.node_name_reservation(n), None, "{n}");
         }
     }
 

@@ -623,6 +623,10 @@ pub struct ServerConfig {
     pub adopt_k3s_local_path: bool,
     /// `Some` admits remote `rustkube agent` worker nodes (`--bootstrap-token`).
     pub agent_join: Option<AgentJoin>,
+    /// Auto-approve `kubernetes.io/kubelet-serving` CSRs a node requests for
+    /// its own name and `status.addresses` (`--approve-node-serving-csrs`,
+    /// see [`rk_controller_manager::csr::serving_approval`]).
+    pub approve_node_serving_csrs: bool,
     /// Enables anonymous requests to the secure API server port
     /// (`--anonymous-auth`, default `true`, matching upstream
     /// `kube-apiserver`). Requests without credentials authenticate as
@@ -788,9 +792,11 @@ const _: () =
 /// scheduler.
 ///
 /// `bootstrap_tokens` may be EMPTY (`--enable-agent-join`): enrollment is
-/// then closed, yet every already joined node keeps renewing its client
-/// certificate as itself (`selfnodeclient`) and stays confined by the Node
-/// authorizer.
+/// then open only to the `kube-system` bootstrap token Secrets an admin
+/// creates (`rustkube token create`, [`crate::bootstrap_tokens`]); without
+/// one it is closed, yet every already joined node keeps renewing its
+/// client certificate as itself (`selfnodeclient`) and stays confined by
+/// the Node authorizer.
 #[derive(Clone, Eq, PartialEq)]
 pub struct AgentJoin {
     /// Accepted bootstrap tokens (secret: never printed by `Debug`).
@@ -849,16 +855,44 @@ impl ServerConfig {
             max_duration: join.map_or(rk_controller_manager::csr::DEFAULT_MAX_DURATION, |j| {
                 j.kubelet_cert_ttl
             }),
-            // Enrollment closed (no agent-join, or `--enable-agent-join`
-            // without tokens): only `selfnodeclient` renewals are approved.
-            approve_bootstrap: join.is_some_and(|j| !j.bootstrap_tokens.is_empty()),
+            // Without agent-join only `selfnodeclient` renewals are approved.
+            // With it, a `system:bootstrappers` identity can only come from a
+            // static token or a live bootstrap token Secret: no valid token
+            // means enrollment is closed.
+            approve_bootstrap: join.is_some(),
+            approve_node_serving: self.approve_node_serving_csrs,
             reserved_node_names: if self.disable_agent {
                 Vec::new()
             } else {
                 vec![self.node_name.clone()]
             },
+            apiserver: self.apiserver_names(),
             ..rk_controller_manager::csr::CsrControllerConfig::default()
         })
+    }
+
+    /// The API server's own names and addresses (its serving certificate's
+    /// SANs, bind / advertise / node IPs, HA peers, the Service CIDRs): never
+    /// a node's name nor on a kubelet-serving certificate.
+    #[must_use]
+    pub fn apiserver_names(&self) -> rk_controller_manager::csr::ApiServerNames {
+        let (dns, mut ips) = crate::pki::apiserver_sans(self);
+        ips.extend([self.bind_addr.ip(), self.node_ip]);
+        if let Some(ha) = &self.ha {
+            ips.extend(ha.initial_cluster.values().map(SocketAddr::ip));
+        }
+        let mut service_cidrs =
+            vec![(IpAddr::V4(self.service_cidr.addr), self.service_cidr.prefix)];
+        service_cidrs.extend(self.secondary_service_cidr.as_ref().map(|c| match *c {
+            rk_apiserver::alloc::IpCidr::V4 { addr, prefix } => (IpAddr::V4(addr), prefix),
+            rk_apiserver::alloc::IpCidr::V6 { addr, prefix } => (IpAddr::V6(addr), prefix),
+        }));
+        rk_controller_manager::csr::ApiServerNames {
+            cluster_domain: self.cluster_domain.clone(),
+            dns,
+            ips,
+            service_cidrs,
+        }
     }
 
     /// This node's socket-LB bpffs pin directory
@@ -948,6 +982,7 @@ impl ServerConfig {
             k3s_storage_root: PathBuf::from(crate::csi::K3S_LOCAL_PATH_STORAGE_ROOT),
             adopt_k3s_local_path: false,
             agent_join: None,
+            approve_node_serving_csrs: false,
             anonymous_auth: true,
             kubelet_port: 0,
             proxy_backend_ca: None,

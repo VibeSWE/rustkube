@@ -1208,7 +1208,8 @@ fn load_or_bootstrap_ca(
     }
 }
 
-fn apiserver_sans(config: &ServerConfig) -> (Vec<String>, Vec<IpAddr>) {
+/// The API server serving certificate's DNS and IP SANs.
+pub(crate) fn apiserver_sans(config: &ServerConfig) -> (Vec<String>, Vec<IpAddr>) {
     let mut dns = vec![
         "localhost".to_owned(),
         "kubernetes".to_owned(),

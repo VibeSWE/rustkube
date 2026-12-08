@@ -985,6 +985,7 @@ where
             return Err(e);
         }
     };
+    let static_bootstrap_tokens = bootstrap_tokens.clone();
     let authn_chain = match pki
         .authenticator_chain_with_tokens(sa_issuer, bootstrap_tokens)
         .map(|chain| chain.with_allow_anonymous(config.anonymous_auth))
@@ -995,6 +996,7 @@ where
             return Err(e);
         }
     };
+    let bootstrap_authn = authn_chain.bootstrap().cloned();
     let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
         Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
     let chain_authn = Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
@@ -1175,6 +1177,19 @@ where
         Some(admission_ready_tx),
         bg_shutdown.signal(),
     )));
+    // Agent-join mode: `kube-system` bootstrap token Secrets authenticate
+    // live (`rustkube token create`), see `crate::bootstrap_tokens`.
+    if let Some(authn) = bootstrap_authn.filter(|_| config.agent_join.is_some()) {
+        bg_tasks.push(tokio::spawn(
+            crate::bootstrap_tokens::run_bootstrap_token_sync(
+                store.clone(),
+                authn,
+                static_bootstrap_tokens,
+                None,
+                bg_shutdown.signal(),
+            ),
+        ));
+    }
     let node_graph_sig = bg_shutdown.signal();
     let node_graph_store = store.clone();
     bg_tasks.push(tokio::spawn(async move {
@@ -2214,6 +2229,7 @@ async fn start_ha_control_plane(
             return Err(e);
         }
     };
+    let static_bootstrap_tokens = bootstrap_tokens.clone();
     let authn_chain = match pki
         .authenticator_chain_with_tokens(sa_issuer, bootstrap_tokens)
         .map(|chain| chain.with_allow_anonymous(config.anonymous_auth))
@@ -2224,6 +2240,7 @@ async fn start_ha_control_plane(
             return Err(e);
         }
     };
+    let bootstrap_authn = authn_chain.bootstrap().cloned();
     let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
         Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
     let chain_authn = Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
@@ -2327,6 +2344,19 @@ async fn start_ha_control_plane(
         node_graph,
         bg_shutdown.signal(),
     ))];
+    // Agent-join mode: `kube-system` bootstrap token Secrets authenticate
+    // live (`rustkube token create`), see `crate::bootstrap_tokens`.
+    if let Some(authn) = bootstrap_authn.filter(|_| config.agent_join.is_some()) {
+        bg_tasks.push(tokio::spawn(
+            crate::bootstrap_tokens::run_bootstrap_token_sync(
+                store.clone(),
+                authn,
+                static_bootstrap_tokens,
+                None,
+                bg_shutdown.signal(),
+            ),
+        ));
+    }
     if config.compaction.is_enabled() {
         bg_tasks.push(spawn_compactor(
             store.clone(),
