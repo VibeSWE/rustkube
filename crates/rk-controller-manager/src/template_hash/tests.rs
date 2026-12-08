@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use rk_api_core::PodTemplateSpec;
+use rk_api_meta::schema::{self as apigen, Message, Value as _};
 use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::Value;
 
@@ -542,4 +543,385 @@ fn static_names() {
     );
     assert_eq!(static_name("meta/v1.ObjectMeta"), "META_V1_OBJECT_META");
     assert_eq!(static_name("core/v1.GRPCAction"), "CORE_V1_GRPC_ACTION");
+}
+
+// ---------------------------------------------------------------------------
+// G2: typed render (apigen `Message` visitor) vs the wire-JSON oracle
+// ---------------------------------------------------------------------------
+
+/// Pairs every generated message reachable from `PodTemplateSpec` with its
+/// spew table entry (by type, descending through default values).
+struct Layout<'a> {
+    kind: Kind,
+    path: String,
+    seen: &'a mut BTreeSet<u16>,
+    errs: &'a mut Vec<String>,
+}
+
+impl Layout<'_> {
+    fn check<M: Message>(&mut self, msg: &'static Msg) {
+        if !self.seen.insert(M::MSG) {
+            return;
+        }
+        let Some(schema) = M::schema() else {
+            self.errs
+                .push(format!("{}: no generated schema", self.path));
+            return;
+        };
+        if schema.flags & apigen::MSG_JSON_UNION_MASK != 0 {
+            self.errs.push(format!("{}: JSON union message", self.path));
+        }
+        if usize::from(M::FIELD_COUNT) != msg.fields.len() {
+            self.errs.push(format!(
+                "{}: {} generated fields vs {} spew fields",
+                self.path,
+                M::FIELD_COUNT,
+                msg.fields.len()
+            ));
+            return;
+        }
+        let mut members = BTreeSet::new();
+        flat_json_members(msg, &mut members, &self.path, self.errs);
+        let m = M::default();
+        for (i, f) in msg.fields.iter().enumerate() {
+            let path = format!("{}.{}", self.path, f.go);
+            if schema.json_name(i) != Some(f.json) {
+                self.errs.push(format!(
+                    "{path}: generated JSON name {:?} vs spew {:?}",
+                    schema.json_name(i),
+                    f.json
+                ));
+            }
+            if schema.fields[i].has(apigen::INLINE) != f.inline {
+                self.errs.push(format!("{path}: inline flag differs"));
+            }
+            let mut field = Layout {
+                kind: f.kind,
+                path,
+                seen: &mut *self.seen,
+                errs: &mut *self.errs,
+            };
+            assert!(m.visit_field(u8::try_from(i).unwrap(), &mut field));
+        }
+    }
+}
+
+/// The JSON members of `msg`'s object (inline structs flattened) must be
+/// unique, or the wire path would read one member for two fields.
+fn flat_json_members(
+    msg: &'static Msg,
+    out: &mut BTreeSet<&'static str>,
+    path: &str,
+    errs: &mut Vec<String>,
+) {
+    for f in msg.fields {
+        match (f.inline, f.kind) {
+            (true, Kind::Msg(m)) => flat_json_members(m, out, path, errs),
+            _ => {
+                if !out.insert(f.json) {
+                    errs.push(format!("{path}: duplicate JSON member {:?}", f.json));
+                }
+            }
+        }
+    }
+}
+
+impl apigen::FieldVisitor for Layout<'_> {
+    fn field<T: apigen::Value>(&mut self, _idx: u8, value: &T) {
+        value.accept(self);
+    }
+}
+
+impl apigen::ValueVisitor for Layout<'_> {
+    fn bool(&mut self, _: bool) {}
+    fn i32(&mut self, _: i32) {}
+    fn i64(&mut self, _: i64) {}
+    fn u32(&mut self, _: u32) {}
+    fn u64(&mut self, _: u64) {}
+    fn f64(&mut self, _: f64) {}
+    fn str(&mut self, _: &str) {}
+    fn bytes(&mut self, _: &[u8]) {}
+    fn well_known<W: apigen::WellKnown>(&mut self, _: &W) {
+        if matches!(self.kind, Kind::Msg(_)) {
+            self.errs
+                .push(format!("{}: well-known value for a struct", self.path));
+        }
+    }
+    fn message<M: Message>(&mut self, _: &M) {
+        match self.kind {
+            Kind::Msg(msg) => self.check::<M>(msg),
+            _ => self
+                .errs
+                .push(format!("{}: generated message for a non-struct", self.path)),
+        }
+    }
+    fn option<T: apigen::Value + Default>(&mut self, _: Option<&T>) {
+        T::default().accept(self);
+    }
+    fn list<T: apigen::Value + Default>(&mut self, _: &[T]) {
+        T::default().accept(self);
+    }
+    fn map<T: apigen::Value + Default>(&mut self, _: &BTreeMap<String, T>) {
+        T::default().accept(self);
+    }
+}
+
+fn spew_reachable(m: &'static Msg, out: &mut BTreeSet<*const Msg>) {
+    if !out.insert(std::ptr::from_ref(m)) {
+        return;
+    }
+    for f in m.fields {
+        if let Kind::Msg(sub) = f.kind {
+            spew_reachable(sub, out);
+        }
+    }
+}
+
+/// G2 proof obligation for the checked-in generated code: spew field `i` is
+/// generated visitor field `i` (same JSON name, same inline flag) for every
+/// message reachable from `PodTemplateSpec`, every such message has a schema
+/// and is not a JSON union, and no flattened object repeats a member.
+#[test]
+fn typed_layout_matches_spew_table() {
+    let mut seen = BTreeSet::new();
+    let mut errs = Vec::new();
+    let mut root = Layout {
+        kind: Kind::Msg(&spew_table::CORE_V1_POD_TEMPLATE_SPEC),
+        path: "PodTemplateSpec".to_owned(),
+        seen: &mut seen,
+        errs: &mut errs,
+    };
+    PodTemplateSpec::default().accept(&mut root);
+    assert!(errs.is_empty(), "{errs:#?}");
+    let mut spew = BTreeSet::new();
+    spew_reachable(&spew_table::CORE_V1_POD_TEMPLATE_SPEC, &mut spew);
+    assert_eq!(seen.len(), spew.len(), "generated vs spew message count");
+}
+
+/// Renders `t` both ways; asserts the typed walk (when it does not bail) and
+/// [`render`] equal the wire-JSON oracle byte for byte. `true` when the typed
+/// walk rendered.
+fn typed_matches_wire(t: &PodTemplateSpec, what: &str) -> bool {
+    let mut wire = String::new();
+    super::render_wire(t, &mut wire);
+    let mut typed = String::new();
+    let typed_ok = super::typed::render(t, &mut typed).is_ok();
+    if typed_ok {
+        assert_eq!(typed, wire, "{what}: typed render differs from wire render");
+    }
+    let mut via = String::from("prefix|");
+    render(t, &mut via);
+    assert_eq!(
+        via.strip_prefix("prefix|"),
+        Some(wire.as_str()),
+        "{what}: render differs from wire render"
+    );
+    typed_ok
+}
+
+/// Deterministic random filler over any generated message (xorshift64*).
+struct Fill {
+    state: u64,
+    depth: u32,
+}
+
+const FILL_STRS: &[&str] = &[
+    "",
+    "a",
+    "nginx:1.27",
+    "<&>",
+    "\u{e9}",
+    "\u{2028}",
+    "q\"\\",
+    "two words",
+    "\n\t",
+];
+const FILL_KEYS: &[&str] = &["a", "b", "Z", "", "kubernetes.io/x", "\u{e9}"];
+const FILL_QTYS: &[&str] = &[
+    "0",
+    "1",
+    "100m",
+    "1Gi",
+    "1.5",
+    "1e3",
+    "0m",
+    "-2",
+    "12345678901234567890",
+    "0.000000001",
+    "1Ei",
+];
+
+impl Fill {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            depth: 0,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next_u64() % u64::try_from(n).unwrap()).unwrap()
+    }
+
+    fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+        xs[self.below(xs.len())]
+    }
+}
+
+impl apigen::FieldVisitorMut for Fill {
+    fn field<T: apigen::Value + Default>(&mut self, _idx: u8, value: &mut T) {
+        value.accept_mut(self);
+    }
+}
+
+impl apigen::ValueVisitorMut for Fill {
+    fn bool(&mut self, v: &mut bool) {
+        *v = self.next_u64() & 1 == 1;
+    }
+    fn i32(&mut self, v: &mut i32) {
+        *v = self.pick(&[0, 1, -1, 80, i32::MAX, i32::MIN]);
+    }
+    fn i64(&mut self, v: &mut i64) {
+        *v = self.pick(&[0, 1, -1, 1_700_000_000, i64::MAX, i64::MIN]);
+    }
+    fn u32(&mut self, v: &mut u32) {
+        *v = self.pick(&[0, 1, u32::MAX]);
+    }
+    fn u64(&mut self, v: &mut u64) {
+        *v = self.pick(&[0, 1, u64::MAX]);
+    }
+    fn f64(&mut self, v: &mut f64) {
+        *v = 0.5;
+    }
+    fn string(&mut self, v: &mut String) {
+        *v = self.pick(FILL_STRS).to_owned();
+    }
+    fn bytes(&mut self, v: &mut Vec<u8>) {
+        *v = vec![0, 1, 255];
+    }
+    fn well_known<W: apigen::WellKnown>(&mut self, v: &mut W) {
+        use rk_api_meta::wellknown::GO_ZERO_TIME_SECS;
+        use rk_api_meta::{FieldsV1, IntOrString, Quantity, Time, WellKnownMut};
+        match WellKnownMut::of(v) {
+            Some(WellKnownMut::Time(t)) => {
+                let times = [
+                    Time::ZERO,
+                    Time::from_unix(0, 0),
+                    Time::from_unix(1_700_000_000, 0),
+                    Time::from_unix(1_700_000_000, 123_456_789),
+                    Time::from_unix(GO_ZERO_TIME_SECS, 5),
+                    Time::from_unix(253_402_300_799, 0),
+                    Time::from_unix(253_402_300_800, 0),
+                    Time::from_unix(GO_ZERO_TIME_SECS - 1, 0),
+                    Time::from_unix(-1, 999_999_999),
+                ];
+                *t = self.pick(&times);
+            }
+            Some(WellKnownMut::Quantity(q)) => {
+                let mut x = Quantity::parse(self.pick(FILL_QTYS)).unwrap_or_default();
+                if self.below(16) == 0 {
+                    // Cached non-zero text over a zero amount (`omitzero`).
+                    x = Quantity::parse("1m").unwrap();
+                    x.unmarshal_json_null();
+                }
+                *q = x;
+            }
+            Some(WellKnownMut::IntOrString(x)) => {
+                *x = match self.below(8) {
+                    0 => IntOrString::from_int(0),
+                    1 => IntOrString::from_int(8080),
+                    2 => IntOrString::from_int(-1),
+                    3 => IntOrString::from_int(i32::MAX),
+                    4 => IntOrString::from_str("http"),
+                    5 => IntOrString::from_str(""),
+                    6 => IntOrString::from_str("8080"),
+                    _ => IntOrString::from_str("<\u{e9}>"),
+                };
+            }
+            Some(WellKnownMut::FieldsV1(f)) => {
+                *f = FieldsV1::new(br#"{"f:a":{}}"#.to_vec());
+            }
+            _ => {}
+        }
+    }
+    fn message<M: Message>(&mut self, v: &mut M) {
+        if self.depth >= 8 {
+            return;
+        }
+        self.depth += 1;
+        for i in 0..M::FIELD_COUNT {
+            // The root fills both fields; deeper messages about a third.
+            if self.depth == 1 || self.below(3) == 0 {
+                v.visit_field_mut(i, self);
+            }
+        }
+        self.depth -= 1;
+    }
+    fn option<T: apigen::Value + Default>(&mut self, v: &mut Option<T>) {
+        if self.below(3) != 0 {
+            let mut x = T::default();
+            if self.below(4) != 0 {
+                x.accept_mut(self);
+            }
+            *v = Some(x);
+        }
+    }
+    fn list<T: apigen::Value + Default>(&mut self, v: &mut Vec<T>) {
+        for _ in 0..self.below(3) {
+            let mut x = T::default();
+            x.accept_mut(self);
+            v.push(x);
+        }
+    }
+    fn map<T: apigen::Value + Default>(&mut self, v: &mut BTreeMap<String, T>) {
+        for _ in 0..self.below(3) {
+            let mut x = T::default();
+            x.accept_mut(self);
+            v.insert(self.pick(FILL_KEYS).to_owned(), x);
+        }
+    }
+}
+
+/// G2 differential: the typed render equals the wire-JSON render on every
+/// corpus template (and never bails there), on a `FieldsV1` template (which
+/// must bail to the wire path), and on randomized `PodTemplateSpec`s that
+/// reach every generated field shape; [`render`] equals the oracle always.
+#[test]
+fn typed_render_matches_wire_render() {
+    for c in golden() {
+        let name = c["name"].as_str().unwrap().to_owned();
+        let t = decode(&c["template"]);
+        assert!(typed_matches_wire(&t, &name), "{name}: typed render bailed");
+    }
+
+    let mut managed = PodTemplateSpec::default();
+    managed
+        .metadata
+        .managed_fields
+        .push(rk_api_meta::ManagedFieldsEntry {
+            fields_v1: Some(rk_api_meta::FieldsV1::new(br#"{"f:a":{}}"#.to_vec())),
+            ..rk_api_meta::ManagedFieldsEntry::default()
+        });
+    assert!(!typed_matches_wire(&managed, "managedFields"));
+
+    let (mut typed, mut bailed) = (0_u32, 0_u32);
+    for seed in 1..=256_u64 {
+        let mut t = PodTemplateSpec::default();
+        t.accept_mut(&mut Fill::new(seed));
+        if typed_matches_wire(&t, &format!("random seed {seed}")) {
+            typed += 1;
+        } else {
+            bailed += 1;
+        }
+    }
+    assert!(typed > 0 && bailed > 0, "typed={typed} bailed={bailed}");
 }
