@@ -234,7 +234,7 @@ pub(crate) fn encode_bounded_with_ttls(
     })
 }
 
-fn envelope(meta: &HaSnapMeta, raw_len: u64, z: &[u8]) -> Vec<u8> {
+pub(crate) fn envelope(meta: &HaSnapMeta, raw_len: u64, z: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(z.len() + 128);
     out.extend_from_slice(&SNAPSHOT_MAGIC);
     out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());

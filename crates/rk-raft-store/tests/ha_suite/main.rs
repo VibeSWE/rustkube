@@ -12,6 +12,8 @@
 //!   timeout with zero dropped writes, and crash failover within budget;
 //! * [`mtls`] — real TCP + rustls TLS 1.3 mutual auth, three `HaRaftStore`s on
 //!   loopback, failover, learner catch-up, clean shutdown, impostor rejection;
+//! * [`seed`] — F-060: voters seeded offline from one archive checkpoint elect, serve
+//!   it and accept writes; voters seeded from different archives never form a quorum;
 //! * [`regress`] — one regression test per Phase-2 review finding;
 //! * [`regress_r2`] — one regression test per Astra 6.2 R2 review finding (`P1-1` …
 //!   `P1-7`, `P2-8`, `P2-9`);
@@ -111,6 +113,7 @@ mod regress_r6;
 mod regress_r7;
 mod regress_r8;
 mod regress_r9;
+mod seed;
 mod sim;
 mod slow_sidecar;
 mod transitions;
