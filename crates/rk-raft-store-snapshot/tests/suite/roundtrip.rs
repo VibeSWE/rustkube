@@ -204,6 +204,7 @@ fn save_refuses_a_directory_that_is_not_a_store() {
     .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
     // Nothing was created in the would-be data dir.
+    assert!(!root.join("store").exists());
     assert!(!root.join("rk-wal").exists());
     assert!(!root.join("rk-checkpoints").exists());
 }

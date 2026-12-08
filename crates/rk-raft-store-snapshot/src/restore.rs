@@ -44,7 +44,7 @@
 //! 4. re-read the staged checkpoint in one bounded streaming pass that checks exactly
 //!    what the store's decoder checks (CRC, header, order, revision sanity, count, EOF);
 //!    copy it (kernel copy, re-verified) into every other voter's staging dir with its
-//!    manifest and an empty private `rk-wal/`, `fsync`ing every file and directory;
+//!    manifest and an empty private `store/wal/`, `fsync`ing every file and directory;
 //! 5. swap, per target, every step `*at` the **one** pinned, locked parent fd (staging
 //!    dirs are created through it too, so re-pointing a symlinked parent mid-restore
 //!    redirects nothing): `renameat(staging, target)` for an absent or empty target; with
@@ -82,7 +82,7 @@ use crate::fsx::{
 use crate::manifest::{
     ClusterManifest, MANIFEST_FILE, Voter, is_valid_cluster_id, validate_voters,
 };
-use crate::save::{CHECKPOINT_SUBDIR, WAL_SUBDIR};
+use crate::save::{CHECKPOINT_DIR_NAME, CHECKPOINT_SUBDIR, STORE_SUBDIR, WAL_DIR_NAME, WAL_SUBDIR};
 
 /// Raft term of every restored checkpoint (a brand-new cluster's first term).
 pub const RESTORE_TERM: u64 = 1;
@@ -1002,6 +1002,7 @@ pub(crate) fn verify_bootstrap_checkpoint(
     m: &ClusterManifest,
     max: u64,
 ) -> Result<u64> {
+    let store_path = data_dir.join(STORE_SUBDIR);
     let ck_path = data_dir.join(CHECKPOINT_SUBDIR);
     let missing = || {
         err(
@@ -1012,7 +1013,14 @@ pub(crate) fn verify_bootstrap_checkpoint(
             ),
         )
     };
-    let ck = match open_subdir_at(dir, CHECKPOINT_SUBDIR) {
+    let store = match open_subdir_at(dir, STORE_SUBDIR) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+            return Err(missing());
+        }
+        Err(e) => return Err(io_err("open store directory", &store_path, e.into())),
+    };
+    let ck = match open_subdir_at(store.as_fd(), CHECKPOINT_DIR_NAME) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
             return Err(missing());
@@ -1141,14 +1149,15 @@ fn ckpt_path_in(staging: &Path) -> PathBuf {
         .join(checkpoint_file_name(RESTORE_INDEX, false))
 }
 
-/// Creates target `i`'s private staging dir and its `rk-checkpoints/` **through the
-/// pinned parent fd** (`mkdirat`), records it in `staged`, and returns both fds.
+/// Creates target `i`'s private staging dir, its `store/` and `store/checkpoints/`
+/// **through the pinned parent fd** (`mkdirat`), records it in `staged`, and returns all
+/// three fds.
 fn new_staging(
     held: &Held,
     i: usize,
     t: &RestoreTarget,
     staged: &mut Vec<Staged>,
-) -> Result<(OwnedFd, OwnedFd)> {
+) -> Result<(OwnedFd, OwnedFd, OwnedFd)> {
     let p = held.parent(i)?;
     let staging_name = format!(
         ".{}.rk-restore-{}",
@@ -1162,19 +1171,21 @@ fn new_staging(
         staging_name,
         target: t.clone(),
     });
+    let store_fd = mkdir_at(sfd.as_fd(), STORE_SUBDIR, &staging.join(STORE_SUBDIR))?;
     let ck = mkdir_at(
-        sfd.as_fd(),
-        CHECKPOINT_SUBDIR,
+        store_fd.as_fd(),
+        CHECKPOINT_DIR_NAME,
         &staging.join(CHECKPOINT_SUBDIR),
     )?;
-    Ok((sfd, ck))
+    Ok((sfd, store_fd, ck))
 }
 
 /// Seals a staging dir, entirely through pinned fds: checkpoint dir `fsync`ed, manifest
-/// written, an empty private `rk-wal/` created (so the restored dir never has a window
-/// without the directory a store locks), the staging dir and its parent `fsync`ed.
+/// written, an empty private `store/wal/` created (so the restored dir never has a window
+/// without the directory a store locks), `store/`, the staging dir and its parent `fsync`ed.
 fn finish_staging(
     sfd: BorrowedFd<'_>,
+    store_fd: BorrowedFd<'_>,
     ck: BorrowedFd<'_>,
     staging: &Path,
     parent: &ParentLock,
@@ -1189,8 +1200,9 @@ fn finish_staging(
         manifest.as_bytes(),
     )?;
     let wal_path = staging.join(WAL_SUBDIR);
-    let wal = mkdir_at(sfd, WAL_SUBDIR, &wal_path)?;
+    let wal = mkdir_at(store_fd, WAL_DIR_NAME, &wal_path)?;
     sync_fd(wal.as_fd(), &wal_path)?;
+    sync_fd(store_fd, &staging.join(STORE_SUBDIR))?;
     sync_fd(sfd, staging)?;
     sync_fd(parent.fd.as_fd(), parent_display)
 }
@@ -1447,7 +1459,7 @@ fn stage_all(
     };
     // 1. One private staged checkpoint, streamed straight from the archive.
     let ck_name = checkpoint_file_name(RESTORE_INDEX, false);
-    let (sfd, first_ck) = new_staging(held, 0, first, staged)?;
+    let (sfd, first_store, first_ck) = new_staging(held, 0, first, staged)?;
     let first_staging = parent_of(&first.data_dir).join(
         staged
             .last()
@@ -1506,6 +1518,7 @@ fn stage_all(
     };
     finish_staging(
         sfd.as_fd(),
+        first_store.as_fd(),
         first_ck.as_fd(),
         &first_staging,
         held.parent(0)?,
@@ -1515,7 +1528,7 @@ fn stage_all(
     // 3. Every other voter: a verified kernel copy of the same bytes + its manifest.
     for (k, t) in rest.iter().enumerate() {
         let i = k + 1;
-        let (sfd, ck) = new_staging(held, i, t, staged)?;
+        let (sfd, store_fd, ck) = new_staging(held, i, t, staged)?;
         let st = parent_of(&t.data_dir).join(
             staged
                 .last()
@@ -1536,6 +1549,7 @@ fn stage_all(
         }
         finish_staging(
             sfd.as_fd(),
+            store_fd.as_fd(),
             ck.as_fd(),
             &st,
             held.parent(i)?,
@@ -2219,7 +2233,8 @@ mod tests {
             msg.contains(&backup.join(WAL_SUBDIR).display().to_string()),
             "{msg}"
         );
-        assert_eq!(names(&backup), ["keep", WAL_SUBDIR]);
+        assert_eq!(names(&backup), ["keep", STORE_SUBDIR]);
+        assert_eq!(names(&backup.join(STORE_SUBDIR)), [WAL_DIR_NAME]);
         assert!(t.join(MANIFEST_FILE).is_file());
         // Success: removed, and the backup directory itself is synced afterwards.
         let t2 = dir.join("t2");
@@ -2231,7 +2246,7 @@ mod tests {
         assert!(fault::take_synced().contains(&backup));
     }
 
-    /// Astra 6.2 R2 P1-3: every restored dir already holds an empty, private `rk-wal/`.
+    /// Astra 6.2 R2 P1-3: every restored dir already holds an empty, private `store/wal/`.
     #[test]
     fn restored_dirs_ship_an_empty_private_wal_dir() {
         use std::os::unix::fs::PermissionsExt;
@@ -2583,7 +2598,7 @@ mod tests {
         assert_eq!(&loaded.entries[0].value[..], b"from-a-0");
     }
 
-    /// Every `rk-wal/` file of `d` with its bytes (sorted by name).
+    /// Every `store/wal/` file of `d` with its bytes (sorted by name).
     fn wal_bytes(d: &Path) -> Vec<(String, Vec<u8>)> {
         let w = d.join(WAL_SUBDIR);
         names(&w)
