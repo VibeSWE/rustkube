@@ -3001,7 +3001,7 @@ async fn r5_p1_1_cr_main_and_status_put_admission_before_rv_and_cas_retry() {
     .await;
 
     let api = Arc::new(pipeline(&p, mock.port, true));
-    let _ = api_slot.set(Arc::clone(&api));
+    let _ignored = api_slot.set(Arc::clone(&api));
 
     let crd = json!({
         "apiVersion": "apiextensions.k8s.io/v1",
@@ -4042,7 +4042,7 @@ async fn r6_p2_cr_scale_merge_patch_preserves_live_rv_for_mutating_webhook() {
     )
     .await;
     let api = Arc::new(pipeline(&p, mock.port, true));
-    let _ = api_slot.set(Arc::clone(&api));
+    let _ignored = api_slot.set(Arc::clone(&api));
 
     let crd = json!({
         "apiVersion": "apiextensions.k8s.io/v1",
