@@ -654,6 +654,12 @@ impl MvccCacher {
             let r = read(&self.core.ring);
             (r.len(), r.charged_bytes())
         };
+        // One guard, released before building the stats (a second `lock` in
+        // the same expression would self-deadlock on the live temporary).
+        let (watchlist_snapshots, watchlist_snapshot_revisions) = {
+            let wl = lock(&self.core.watchlists);
+            (wl.cursors(), wl.revisions())
+        };
         MvccStats {
             rev: Revision(snap.rev),
             compacted: Revision(self.core.floor.load(Ordering::Acquire)),
@@ -668,8 +674,8 @@ impl MvccCacher {
                 pins.expire(now);
                 pins.pins.len()
             },
-            watchlist_snapshots: lock(&self.core.watchlists).cursors(),
-            watchlist_snapshot_revisions: lock(&self.core.watchlists).revisions(),
+            watchlist_snapshots,
+            watchlist_snapshot_revisions,
             pin_hits: self.core.pin_hits.load(Ordering::Relaxed),
             overlay_reads: self.core.overlay_reads.load(Ordering::Relaxed),
             history_deltas_examined: self.core.history_examined.load(Ordering::Relaxed),
