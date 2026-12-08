@@ -15,12 +15,14 @@
 //! across the workers through the kernel `nf_tables` DNAT rules each
 //! worker's `rk-proxy` programs in its own netns. The agent's kubelet
 //! endpoint (`--kubelet-port`): [`endpoint`]. The proxy's `inet` table
-//! across clean stops, crashes and foreign tables: [`proxy_restart`].
+//! across clean stops, crashes and foreign tables: [`proxy_restart`]. The
+//! two-command `token create` + `agent --join` flow: [`token_join`].
 
 #![allow(clippy::print_stderr)] // netns test progress / skip diagnostics
 
 mod endpoint;
 mod proxy_restart;
+mod token_join;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

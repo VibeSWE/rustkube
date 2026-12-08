@@ -6,9 +6,24 @@
 //!                [--pod-cidr CIDR] [--fake-runtime | --runtime-socket PATH] [--cert-rotation-fraction F] \
 //!                [--cert-expiration-secs N] [--enable-proxy | --disable-proxy]
 //! rustkube agent --bootstrap-kubeconfig bootstrap.kubeconfig --node-name worker-1 …
+//! RUSTKUBE_JOIN_TOKEN=K10<ca-spki-sha256>::<id>.<secret> rustkube agent --join https://cp:6443 …
 //! rustkube agent --kubeconfig node.kubeconfig --node-name worker-1 \
 //!                [--register-with-taints KEY[=VALUE]:EFFECT,…] [--node-labels KEY=VALUE,…] …
 //! ```
+//!
+//! # Joining with `rustkube token create`'s command
+//!
+//! `--join URL` with the join token `K10<ca-hash>::<id>.<secret>` in
+//! `RUSTKUBE_JOIN_TOKEN` (as `rustkube token create` prints it) or
+//! `--token-file` — both keep the secret out of the long-running agent's
+//! argv; `--token` works too but is visible in `ps` — first pins the
+//! cluster CA by its SPKI hash over an untrusted TLS handshake ([`join`]),
+//! writes it to `<data-dir>/pki/ca.crt`, then runs exactly like `--server
+//! URL --ca-cert <that file> --bootstrap-token <id>.<secret>`. On a restart
+//! whose stored CA already matches the pin, the network discovery is
+//! skipped (and the token is only used if the node has no credentials).
+//! `--node-name` defaults to this host's name (the server's quick-start
+//! rule) in every mode.
 //!
 //! # Joining an upstream (K3s / kubeadm) control plane
 //!
@@ -131,6 +146,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+pub mod join;
 pub mod kubelet_endpoint;
 
 use kubelet_endpoint::EndpointState;
@@ -142,6 +158,12 @@ usage: rustkube agent [OPTIONS]
 Joins this host to a RustKube control plane as a worker node.
 
 options:
+  --join <URL>                    control-plane URL from `rustkube token create`; the join
+                                  token (K10HASH::ID.SECRET: pins the cluster CA by hash,
+                                  then TLS-bootstraps with ID.SECRET) comes from
+                                  $RUSTKUBE_JOIN_TOKEN, --token-file or --token
+  --token-file <PATH>             read the join token from PATH (keeps it off argv)
+  --token <K10HASH::ID.SECRET>    the join token on the command line (visible in ps)
   --server <URL>                  control-plane API URL (https://HOST:PORT)
   --ca-cert <PATH>                cluster CA certificate (PEM)
   --bootstrap-token <ID.SECRET>   kubelet TLS bootstrap token
@@ -150,7 +172,8 @@ options:
   --kubeconfig <PATH>             node kubeconfig with server, CA and a pre-minted
                                   system:node:<NAME> client certificate (no TLS
                                   bootstrap, no rotation; e.g. K3s / kubeadm)
-  --node-name <NAME>              Node name (identity system:node:<NAME>)
+  --node-name <NAME>              Node name (identity system:node:<NAME>; default:
+                                  this host's name)
   --node-ip <IP>                  Node InternalIP (default: 127.0.0.1)
   --kubelet-port <PORT>           kubelet HTTPS endpoint port on the node IP (logs, exec,
                                   attach, port-forward, stats; default: 0 = an ephemeral
@@ -390,6 +413,11 @@ pub struct AgentConfig {
     pub cluster_domain: String,
     /// Host `resolv.conf` (`--resolv-conf`).
     pub resolv_conf: PathBuf,
+    /// `--join`: SPKI SHA-256 (hex, [`crate::token::ca_spki_hash`]) of the
+    /// cluster CA the server's chain must contain; the CA is discovered into
+    /// the [`BootstrapSource::Token`] `ca_cert` file
+    /// ([`join::discover_cluster_ca`]) unless that file already holds it.
+    pub ca_pin: Option<String>,
 }
 
 impl AgentConfig {
@@ -414,6 +442,7 @@ impl AgentConfig {
             cluster_dns: Vec::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
+            ca_pin: None,
         }
     }
 
@@ -508,15 +537,31 @@ pub enum AgentCommand {
     Help,
 }
 
-/// Parses `rustkube agent` arguments (after the `agent` word).
+/// Parses `rustkube agent` arguments (after the `agent` word), reading
+/// the join token from [`crate::token::JOIN_TOKEN_ENV`] when `--join` has
+/// neither `--token` nor `--token-file`.
+///
+/// # Errors
+/// A usage message.
+pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
+    parse_args_with_env(args, |k| std::env::var(k).ok())
+}
+
+/// [`parse_args`] with an explicit environment lookup.
 ///
 /// # Errors
 /// A usage message.
 #[allow(clippy::too_many_lines)]
-pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
+pub fn parse_args_with_env(
+    args: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<AgentCommand, String> {
     let mut server = None;
     let mut ca_cert = None;
     let mut token = None;
+    let mut join_url = None;
+    let mut join_token = None;
+    let mut join_token_file: Option<PathBuf> = None;
     let mut kubeconfig = None;
     let mut node_kubeconfig = None;
     let mut taints = Vec::new();
@@ -581,6 +626,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         };
         match flag {
             "--server" => server = Some(value),
+            "--join" => join_url = Some(value),
+            "--token" => join_token = Some(Zeroizing::new(value)),
+            "--token-file" => join_token_file = Some(PathBuf::from(value)),
             "--ca-cert" => ca_cert = Some(PathBuf::from(value)),
             "--bootstrap-token" => token = Some(Zeroizing::new(value)),
             "--bootstrap-kubeconfig" => kubeconfig = Some(PathBuf::from(value)),
@@ -646,6 +694,49 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         }
         i += 1;
     }
+    let joining = join_url.is_some() || join_token.is_some() || join_token_file.is_some();
+    if joining
+        && (node_kubeconfig.is_some()
+            || kubeconfig.is_some()
+            || server.is_some()
+            || ca_cert.is_some()
+            || token.is_some())
+    {
+        return Err(
+            "--join/--token exclude --server, --ca-cert, --bootstrap-token, \
+                    --bootstrap-kubeconfig and --kubeconfig"
+                .to_owned(),
+        );
+    }
+    let mut pin = None;
+    if joining {
+        let env_name = crate::token::JOIN_TOKEN_ENV;
+        let raw = match (join_token, join_token_file) {
+            (Some(t), None) => t,
+            (None, Some(f)) => Zeroizing::new(
+                std::fs::read_to_string(&f)
+                    .map_err(|e| format!("--token-file {}: {e}", f.display()))?
+                    .trim()
+                    .to_owned(),
+            ),
+            (None, None) => Zeroizing::new(env(env_name).unwrap_or_default().trim().to_owned()),
+            (Some(_), Some(_)) => {
+                return Err("--token and --token-file exclude each other".to_owned());
+            }
+        };
+        if raw.is_empty() {
+            return Err(format!(
+                "--join needs the join token: run the command `rustkube token create` printed \
+                 ({env_name}=K10… rustkube agent --join URL), or pass --token-file PATH"
+            ));
+        }
+        let parsed = crate::token::JoinToken::parse(&raw)?;
+        server = Some(join_url.ok_or("--token needs --join URL")?);
+        // Placeholder: the discovered CA's path under the final --data-dir.
+        ca_cert = Some(PathBuf::new());
+        token = Some(parsed.token);
+        pin = Some(parsed.ca_hash);
+    }
     if let Some(k) = node_kubeconfig {
         if kubeconfig.is_some() || server.is_some() || ca_cert.is_some() || token.is_some() {
             return Err(
@@ -660,8 +751,10 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                     .to_owned(),
             );
         }
-        let node_name = node_name.ok_or("missing --node-name")?;
-        let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig(k), node_name);
+        let mut cfg = AgentConfig::new(
+            BootstrapSource::NodeKubeconfig(k),
+            default_node_name(node_name)?,
+        );
         apply_common(
             &mut cfg,
             CommonFlags {
@@ -705,8 +798,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             );
         }
     };
-    let node_name = node_name.ok_or("missing --node-name")?;
-    let mut cfg = AgentConfig::new(bootstrap, node_name);
+    let mut cfg = AgentConfig::new(bootstrap, default_node_name(node_name)?);
     if let Some(f) = fraction {
         cfg.rotation_fraction = f;
     }
@@ -732,7 +824,21 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             resolv_conf,
         },
     )?;
+    if let (Some(hash), BootstrapSource::Token { ca_cert, .. }) = (pin, &mut cfg.bootstrap) {
+        *ca_cert = cfg.data_dir.join("pki").join(join::DISCOVERED_CA_FILE);
+        cfg.ca_pin = Some(hash);
+    }
     Ok(AgentCommand::Run(Box::new(cfg)))
+}
+
+/// `--node-name`, else this host's name (the server's quick-start rule).
+fn default_node_name(flag: Option<String>) -> Result<String, String> {
+    flag.or_else(rustkube_server_single::cli::host_node_name)
+        .ok_or_else(|| {
+            "missing --node-name: this host's name is not a valid Node name (lowercase \
+             RFC 1123); pass --node-name NAME"
+                .to_owned()
+        })
 }
 
 /// Flags shared by every credential mode of [`parse_args`].
@@ -2838,6 +2944,21 @@ async fn start_proxy(
 /// Invalid configuration, bootstrap/CSR failure, or kubelet start failure.
 pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
     cfg.validate()?;
+    // `--join`: pin + store the cluster CA before anything connects with
+    // it. The pin is checked on EVERY start; only the network discovery is
+    // skipped when the stored CA already is the pinned one.
+    if let (
+        Some(pin),
+        BootstrapSource::Token {
+            server, ca_cert, ..
+        },
+    ) = (&cfg.ca_pin, &cfg.bootstrap)
+    {
+        if !join::stored_ca_matches(ca_cert, pin) {
+            let (server, pin, dir) = (server.clone(), pin.clone(), cfg.data_dir.clone());
+            blocking(move || join::discover_cluster_ca(&server, &pin, &dir).map(drop)).await?;
+        }
+    }
     // `renew_now`: `None` = static credential (no rotator).
     let (client, info, cert_path, renew_now) = match &cfg.bootstrap {
         BootstrapSource::NodeKubeconfig(path) => {
@@ -3360,6 +3481,112 @@ mod tests {
         assert!((cfg.rotation_fraction - 0.5).abs() < f64::EPSILON);
         assert!(!cfg.proxy.is_enabled(), "fake runtime defaults to no proxy");
         assert!(!format!("{cfg:?}").contains("0123456789abcdef"));
+    }
+
+    /// `--join URL --token K10<hash>::<id>.<secret>` becomes token bootstrap
+    /// with a pinned CA discovered into `<data-dir>/pki/ca.crt`; the secret
+    /// never reaches `Debug` or an error.
+    #[test]
+    fn parses_join_flags() {
+        let hash = "ab".repeat(32);
+        let tok = format!("K10{hash}::abcdef.0123456789abcdef");
+        let base = [
+            "--join",
+            "https://10.0.0.5:6443",
+            "--fake-runtime",
+            "--data-dir",
+            "/d",
+        ];
+        let with_env = |extra: &[&str], env: Option<&str>| {
+            let mut a: Vec<&str> = base.to_vec();
+            a.extend_from_slice(extra);
+            parse_args_with_env(&args(&a), |k| {
+                env.filter(|_| k == crate::token::JOIN_TOKEN_ENV)
+                    .map(str::to_owned)
+            })
+        };
+        let with = |extra: &[&str]| with_env(extra, None);
+        let Ok(AgentCommand::Run(cfg)) = with(&["--token", &tok, "--node-name", "w1"]) else {
+            panic!("join flags must parse");
+        };
+        let BootstrapSource::Token {
+            server,
+            ca_cert,
+            token,
+        } = &cfg.bootstrap
+        else {
+            panic!("join is token bootstrap");
+        };
+        assert_eq!(server, "https://10.0.0.5:6443");
+        assert_eq!(ca_cert, &PathBuf::from("/d/pki/ca.crt"));
+        assert_eq!(token.as_str(), "abcdef.0123456789abcdef");
+        assert_eq!(cfg.ca_pin.as_deref(), Some(hash.as_str()));
+        assert!(!format!("{cfg:?}").contains("0123456789abcdef"));
+        // The token file form keeps the secret off argv.
+        let file = std::env::temp_dir().join(format!("rk-join-token-{}", std::process::id()));
+        std::fs::write(&file, format!("{tok}\n")).unwrap();
+        let Ok(AgentCommand::Run(cfg)) =
+            with(&["--token-file", file.to_str().unwrap(), "--node-name", "w1"])
+        else {
+            panic!("--token-file must parse");
+        };
+        drop(std::fs::remove_file(&file));
+        assert_eq!(cfg.ca_pin.as_deref(), Some(hash.as_str()));
+        // No --node-name: the host name, or an actionable error.
+        match with(&["--token", &tok]) {
+            Ok(AgentCommand::Run(c)) => {
+                assert_eq!(
+                    Some(c.node_name),
+                    rustkube_server_single::cli::host_node_name()
+                );
+            }
+            other => assert!(format!("{other:?}").contains("--node-name"), "{other:?}"),
+        }
+        let bad_tok = format!("K10{hash}::abcdef.0123456789ABCDEF");
+        for bad in [
+            &["--node-name", "w1"][..],
+            &[
+                "--token",
+                &tok,
+                "--server",
+                "https://x",
+                "--node-name",
+                "w1",
+            ],
+            &[
+                "--token",
+                &tok,
+                "--bootstrap-token",
+                "abcdef.0123456789abcdef",
+            ],
+            &["--token", &tok, "--token-file", "/x", "--node-name", "w1"],
+            &["--token", &bad_tok, "--node-name", "w1"],
+        ] {
+            let e = with(bad).unwrap_err();
+            assert!(!e.contains("0123456789"), "{e}");
+        }
+        assert!(parse_args(&args(&["--token", &tok, "--node-name", "w1"])).is_err());
+        // The printed command: the token comes from the environment, so it
+        // is never in the agent's argv.
+        let Ok(AgentCommand::Run(cfg)) = with_env(&["--node-name", "w1"], Some(&tok)) else {
+            panic!("{} must be read", crate::token::JOIN_TOKEN_ENV);
+        };
+        assert_eq!(cfg.ca_pin.as_deref(), Some(hash.as_str()));
+        let BootstrapSource::Token { token, .. } = &cfg.bootstrap else {
+            panic!("join is token bootstrap");
+        };
+        assert_eq!(token.as_str(), "abcdef.0123456789abcdef");
+        // Explicit flags win over the environment; no token at all says how.
+        let Ok(AgentCommand::Run(cfg)) =
+            with_env(&["--token", &tok, "--node-name", "w1"], Some(&bad_tok))
+        else {
+            panic!("--token wins");
+        };
+        assert!(cfg.ca_pin.is_some());
+        let e = with(&["--node-name", "w1"]).unwrap_err();
+        assert!(e.contains(crate::token::JOIN_TOKEN_ENV), "{e}");
+        let e = with_env(&["--node-name", "w1"], Some(&bad_tok)).unwrap_err();
+        assert!(!e.contains("0123456789"), "{e}");
     }
 
     #[test]
