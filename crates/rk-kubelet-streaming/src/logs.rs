@@ -597,6 +597,34 @@ pub struct CriRecordBytes<'a> {
     pub message: &'a [u8],
 }
 
+/// Index of the first `\n` in `hay`, eight bytes per step (SWAR); the same result as
+/// `hay.iter().position(|&b| b == b'\n')`.
+fn find_newline(hay: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    let mut words = hay.chunks_exact(8);
+    let mut base = 0usize;
+    for word in words.by_ref() {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(word);
+        let x = u64::from_le_bytes(bytes) ^ NL;
+        // The lowest flagged byte is exactly the first zero byte of `x` (a borrow can
+        // only flag bytes above a real zero), i.e. the first `\n` in memory order.
+        let found = x.wrapping_sub(LO) & !x & HI;
+        if found != 0 {
+            let lane = usize::try_from(found.trailing_zeros() / 8).unwrap_or(0);
+            return Some(base + lane);
+        }
+        base += 8;
+    }
+    words
+        .remainder()
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|i| base + i)
+}
+
 fn split_once_byte(slice: &[u8], delim: u8) -> Option<(&[u8], &[u8])> {
     let idx = slice.iter().position(|&b| b == delim)?;
     let head = slice.get(..idx)?;
@@ -2785,18 +2813,19 @@ impl LogFollower {
         Ok(())
     }
 
+    /// Split `slice` at every `\n` (each part keeps its `\n`) and hand the parts, then
+    /// any unterminated tail, to the line state machine in order.
     fn consume_bytes(&mut self, slice: &[u8], out: &mut Vec<LogicalLine>) {
-        let mut start = 0usize;
-        for (i, &b) in slice.iter().enumerate() {
-            if b == b'\n' {
-                let part = slice.get(start..=i).unwrap_or_default();
-                self.consume_line_end(part, out);
-                start = i + 1;
-            }
+        let mut rest = slice;
+        while let Some(nl) = find_newline(rest) {
+            let Some((part, after)) = rest.split_at_checked(nl.saturating_add(1)) else {
+                break;
+            };
+            self.consume_line_end(part, out);
+            rest = after;
         }
-        if start < slice.len() {
-            let tail = slice.get(start..).unwrap_or_default();
-            self.consume_line_fragment(tail, out);
+        if !rest.is_empty() {
+            self.consume_line_fragment(rest, out);
         }
     }
 
@@ -3715,6 +3744,54 @@ mod tests {
                 "2026-03-01T12:34:56.123456789Z full-nano\n",
             )
         );
+    }
+
+    /// `find_newline` agrees with a byte-by-byte `position` on every length and offset,
+    /// over bytes chosen to stress the SWAR borrow logic (`\n` neighbours, `0x00`,
+    /// `0x01`, `0x80`, `0x8a`, `0xff`). (`consume_bytes`, its caller, is covered
+    /// end to end by the suite's `logs_read_path_output_bytes_golden`.)
+    #[test]
+    fn find_newline_matches_bytewise_position() {
+        let alphabet = [
+            b'\n', b'\n', 0x0b, 0x09, 0x00, 0x01, 0x80, 0x8a, 0xff, b'a', b'a', b'a',
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for len in 0..80usize {
+            for _ in 0..200 {
+                let density = next() % 6;
+                let buf: Vec<u8> = (0..len)
+                    .map(|_| {
+                        let r = next();
+                        if r % 8 < density {
+                            alphabet[usize::try_from(r >> 8).unwrap() % alphabet.len()]
+                        } else {
+                            b'x'
+                        }
+                    })
+                    .collect();
+                for start in 0..=len.min(9) {
+                    let hay = &buf[start..];
+                    assert_eq!(
+                        find_newline(hay),
+                        hay.iter().position(|&b| b == b'\n'),
+                        "{hay:?}"
+                    );
+                }
+            }
+        }
+        // Every single-`\n` position in a long run, and none at all.
+        for at in 0..64usize {
+            let mut buf = vec![0x0bu8; 64];
+            buf[at] = b'\n';
+            assert_eq!(find_newline(&buf), Some(at));
+        }
+        assert_eq!(find_newline(&[0x0b; 64]), None);
     }
 
     /// The `write!`-based formatter `write_rfc3339_nano_fixed` used before its
