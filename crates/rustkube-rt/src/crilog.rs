@@ -110,7 +110,7 @@ fn rfc3339_nanos_fixed(t: SystemTime) -> Option<[u8; TS_LEN]> {
     let sod = secs % 86_400;
     let mut b = *b"0000-00-00T00:00:00.000000000Z";
     for (at, width, v) in [
-        (0, 4, y),
+        (0_usize, 4_usize, y),
         (5, 2, m),
         (8, 2, day),
         (11, 2, sod / 3600),
