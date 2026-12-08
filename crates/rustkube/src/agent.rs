@@ -1942,6 +1942,9 @@ fn init_agent_rt(
         // `SCM_RIGHTS` as pinned source fds (`source_fd: true`, zero host
         // staging).
         volume_root: Some(kubelet_root.join("pods")),
+        // External CSI `NodePublishVolume` targets (`<root>/csi/pods/...`)
+        // lie outside `--volume-root`: passed as pinned fds too.
+        csi_publish_root: Some(kubelet_root.join("csi").join("pods")),
         ..RtRuntimeConfig::default()
     }));
     let _ = runtime.probe_capabilities();

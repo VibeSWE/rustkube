@@ -3966,6 +3966,10 @@ where
         // (while legacy pre-upgrade `rustkube-rt-staging` mounts are still
         // detached on pod deletion).
         volume_root: Some(kcfg.root_dir.join("pods")),
+        // External CSI `NodePublishVolume` targets
+        // (`crate::csi::csi_root(..)/pods/...`) lie outside `--volume-root`:
+        // passed as pinned `O_PATH` fds after a beneath-root identity check.
+        csi_publish_root: Some(crate::csi::csi_root(&kcfg.root_dir).join("pods")),
         ..RtRuntimeConfig::default()
     };
     let runtime = Arc::new(RtPodRuntime::new(rt_cfg));
