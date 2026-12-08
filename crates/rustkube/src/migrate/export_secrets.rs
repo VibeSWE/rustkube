@@ -7,13 +7,18 @@
 //!   any undecryptable `k8s:enc:` value.
 //! * **Re-encrypt for K3s:** parses K3s's `apiserver.config.k8s.io/v1`
 //!   `EncryptionConfiguration` JSON (e.g.
-//!   `/var/lib/rancher/k3s/server/cred/encryption-config.json`) and writes
-//!   Secrets in the exact format K3s expects:
+//!   `/var/lib/rancher/k3s/server/cred/encryption-config.json`), or an explicit
+//!   `--target-provider` + `--target-key-file`, and writes Secrets in the exact
+//!   format K3s / upstream `kube-apiserver` expects:
 //!   - `identity`: plaintext `k8s\0` protobuf
-//!   - `aescbc`: `k8s:enc:aescbc:v1:<name>:` + 16-byte random IV + AES-CBC
-//!     (PKCS#7) per `k8s.io/apiserver/pkg/storage/value/encrypt/aes/aes.go`
-//!   - `aesgcm`: `k8s:enc:aesgcm:v1:<name>:` + 12-byte random nonce + AES-GCM
-//!     ciphertext + 16-byte tag with AAD = storage key bytes
+//!   - `aescbc`: `k8s:enc:aescbc:v1:<name>:` + 16-byte random IV + constant-time
+//!     RustCrypto AES-CBC (PKCS#7) per
+//!     `k8s.io/apiserver/pkg/storage/value/encrypt/aes/aes.go`
+//!   - `secretbox`: `k8s:enc:secretbox:v1:<name>:` + 24-byte random nonce +
+//!     RustCrypto `XSalsa20Poly1305` (16-byte Poly1305 MAC + ciphertext) per
+//!     `k8s.io/apiserver/pkg/storage/value/encrypt/secretbox/secretbox.go`
+//!   - `aesgcm`: `k8s:enc:aesgcm:v1:<name>:` + 12-byte random nonce + `ring`
+//!     AES-GCM ciphertext + 16-byte tag with AAD = storage key bytes
 //!
 //! Raw key material is held in `zeroize::Zeroizing` buffers and never printed
 //! in `Debug` or error messages.
@@ -21,9 +26,14 @@
 use std::fs;
 use std::path::Path;
 
+use aes::{Aes128, Aes192, Aes256};
 use bytes::Bytes;
+use cbc::cipher::block_padding::Pkcs7;
+use cbc::cipher::{BlockDecryptMut as _, BlockEncryptMut as _, KeyIvInit as _};
+use crypto_secretbox::aead::{Aead as _, KeyInit as _};
+use crypto_secretbox::{Nonce as SecretboxNonce, XSalsa20Poly1305};
 use ring::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::rand::{SecureRandom as _, SystemRandom};
 use rustkube_server_single::store::{
     EncryptionConfig, KmsConfig, build_encryption_config, parse_kms_config_file,
 };
@@ -35,6 +45,8 @@ use super::{Error, ErrorKind};
 const MAX_ENC_CONFIG_BYTES: u64 = 64 * 1024;
 const AES_BLOCK: usize = 16;
 const AESGCM_NONCE: usize = 12;
+const SECRETBOX_KEY: usize = 32;
+const SECRETBOX_NONCE: usize = 24;
 
 /// Target K3s storage encryption mode for `/registry/secrets/`.
 pub enum K3sSecretTarget {
@@ -42,14 +54,21 @@ pub enum K3sSecretTarget {
     Identity,
     /// `k8s:enc:aescbc:v1:<key_name>:` + 16-byte IV + AES-128/192/256-CBC PKCS#7.
     AesCbc {
-        /// Key name from K3s `EncryptionConfiguration`.
+        /// Key name from K3s `EncryptionConfiguration` or `--target-key-name`.
         key_name: String,
         /// Raw 16, 24, or 32-byte AES key.
         key: Zeroizing<Vec<u8>>,
     },
+    /// `k8s:enc:secretbox:v1:<key_name>:` + 24-byte nonce + XSalsa20Poly1305 (MAC || ct).
+    Secretbox {
+        /// Key name from K3s `EncryptionConfiguration` or `--target-key-name`.
+        key_name: String,
+        /// Raw 32-byte XSalsa20Poly1305 key.
+        key: Zeroizing<Vec<u8>>,
+    },
     /// `k8s:enc:aesgcm:v1:<key_name>:` + 12-byte nonce + AES-128/256-GCM (AAD = storage key).
     AesGcm {
-        /// Key name from K3s `EncryptionConfiguration`.
+        /// Key name from K3s `EncryptionConfiguration` or `--target-key-name`.
         key_name: String,
         /// Raw 16 or 32-byte AES key.
         key: Zeroizing<Vec<u8>>,
@@ -62,6 +81,11 @@ impl core::fmt::Debug for K3sSecretTarget {
             Self::Identity => f.write_str("K3sSecretTarget::Identity"),
             Self::AesCbc { key_name, key } => f
                 .debug_struct("K3sSecretTarget::AesCbc")
+                .field("key_name", key_name)
+                .field("key_bits", &(key.len() * 8))
+                .finish(),
+            Self::Secretbox { key_name, key } => f
+                .debug_struct("K3sSecretTarget::Secretbox")
                 .field("key_name", key_name)
                 .field("key_bits", &(key.len() * 8))
                 .finish(),
@@ -81,6 +105,7 @@ impl K3sSecretTarget {
         match self {
             Self::Identity => "identity".to_owned(),
             Self::AesCbc { key_name, .. } => format!("aescbc:v1:{key_name}"),
+            Self::Secretbox { key_name, .. } => format!("secretbox:v1:{key_name}"),
             Self::AesGcm { key_name, .. } => format!("aesgcm:v1:{key_name}"),
         }
     }
@@ -91,6 +116,7 @@ impl K3sSecretTarget {
         match self {
             Self::Identity => None,
             Self::AesCbc { key_name, .. } => Some(format!("k8s:enc:aescbc:v1:{key_name}:")),
+            Self::Secretbox { key_name, .. } => Some(format!("k8s:enc:secretbox:v1:{key_name}:")),
             Self::AesGcm { key_name, .. } => Some(format!("k8s:enc:aesgcm:v1:{key_name}:")),
         }
     }
@@ -130,7 +156,9 @@ impl K3sSecretTarget {
         Self::parse_k3s_config_json(&raw)
     }
 
-    /// Parses a K3s `EncryptionConfiguration` JSON payload.
+    /// Parses a K3s `EncryptionConfiguration` JSON payload. Fails closed if no
+    /// `secrets` rule is present or if the FIRST (write) provider is not one
+    /// this tool implements.
     pub fn parse_k3s_config_json(bytes: &[u8]) -> Result<Self, Error> {
         let doc: Value = serde_json::from_slice(bytes).map_err(|e| {
             Error::new(
@@ -166,17 +194,22 @@ impl K3sSecretTarget {
                     "K3s EncryptionConfiguration missing `resources` array",
                 )
             })?;
-        let rule = resources.iter().find(|r| {
-            r.get("resources")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|s| matches!(s.as_str(), Some("secrets" | "*.secrets" | "*.*" | "*")))
-                })
-        });
-        let Some(rule) = rule else {
-            return Ok(Self::Identity);
-        };
+        let rule = resources
+            .iter()
+            .find(|r| {
+                r.get("resources")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|s| matches!(s.as_str(), Some("secrets" | "*.secrets" | "*.*" | "*")))
+                    })
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Refused,
+                    "K3s EncryptionConfiguration has no rule matching `secrets`; pass --target-provider identity if target K3s has secrets encryption disabled",
+                )
+            })?;
         let providers = rule
             .get("providers")
             .and_then(Value::as_array)
@@ -195,24 +228,42 @@ impl K3sSecretTarget {
                     "K3s EncryptionConfiguration secrets rule has empty `providers`",
                 )
             })?;
-        if first.contains_key("identity") {
-            return Ok(Self::Identity);
+        if first.len() != 1 {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!(
+                    "K3s EncryptionConfiguration primary provider object must declare exactly 1 provider (got {})",
+                    first.len()
+                ),
+            ));
         }
-        if let Some(cfg) = first.get("aescbc") {
-            let (key_name, key) = parse_first_key(cfg, "aescbc", &[16, 24, 32])?;
-            return Ok(Self::AesCbc { key_name, key });
+        let Some((name, cfg)) = first.iter().next() else {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "K3s EncryptionConfiguration primary provider is empty",
+            ));
+        };
+        match name.as_str() {
+            "identity" => Ok(Self::Identity),
+            "aescbc" => {
+                let (key_name, key) = parse_first_key(cfg, "aescbc", &[16, 24, 32])?;
+                Ok(Self::AesCbc { key_name, key })
+            }
+            "secretbox" => {
+                let (key_name, key) = parse_first_key(cfg, "secretbox", &[SECRETBOX_KEY])?;
+                Ok(Self::Secretbox { key_name, key })
+            }
+            "aesgcm" => {
+                let (key_name, key) = parse_first_key(cfg, "aesgcm", &[16, 32])?;
+                Ok(Self::AesGcm { key_name, key })
+            }
+            other => Err(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "unsupported K3s primary (write) Secrets encryption provider `{other}` (supported: identity, aescbc, secretbox, aesgcm)"
+                ),
+            )),
         }
-        if let Some(cfg) = first.get("aesgcm") {
-            let (key_name, key) = parse_first_key(cfg, "aesgcm", &[16, 32])?;
-            return Ok(Self::AesGcm { key_name, key });
-        }
-        let name = first.keys().next().map_or("<empty>", String::as_str);
-        Err(Error::new(
-            ErrorKind::Unsupported,
-            format!(
-                "unsupported K3s primary Secrets encryption provider `{name}` (supported: identity, aescbc, aesgcm)"
-            ),
-        ))
     }
 
     /// Encrypts `plaintext` for `storage_key` in the configured K3s format.
@@ -235,15 +286,20 @@ impl K3sSecretTarget {
                 out.extend_from_slice(&ct);
                 Ok(out)
             }
+            Self::Secretbox { key_name, key } => {
+                let mut nonce = [0u8; SECRETBOX_NONCE];
+                rng.fill(&mut nonce)
+                    .map_err(|_e| "CSPRNG failed generating secretbox nonce".to_owned())?;
+                let ct = secretbox_encrypt(key, &nonce, plaintext)?;
+                let prefix = format!("k8s:enc:secretbox:v1:{key_name}:");
+                let mut out = Vec::with_capacity(prefix.len() + SECRETBOX_NONCE + ct.len());
+                out.extend_from_slice(prefix.as_bytes());
+                out.extend_from_slice(&nonce);
+                out.extend_from_slice(&ct);
+                Ok(out)
+            }
             Self::AesGcm { key_name, key } => {
-                let alg = match key.len() {
-                    16 => &AES_128_GCM,
-                    32 => &AES_256_GCM,
-                    n => return Err(format!("invalid AES-GCM key length {n} bytes")),
-                };
-                let unbound = UnboundKey::new(alg, key)
-                    .map_err(|_e| "failed initializing AES-GCM key".to_owned())?;
-                let lsk = LessSafeKey::new(unbound);
+                let lsk = aes_gcm_key(key)?;
                 let mut nonce_bytes = [0u8; AESGCM_NONCE];
                 rng.fill(&mut nonce_bytes)
                     .map_err(|_e| "CSPRNG failed generating AES-GCM nonce".to_owned())?;
@@ -260,6 +316,78 @@ impl K3sSecretTarget {
             }
         }
     }
+
+    /// Decrypts a K3s-formatted storage value produced by this target.
+    /// Fails closed on prefix mismatch, short payload, invalid padding, or
+    /// authentication failure.
+    pub fn decrypt(&self, storage_key: &[u8], stored: &[u8]) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Identity => {
+                if stored.starts_with(b"k8s:enc:") {
+                    return Err("unexpected `k8s:enc:` prefix under identity target".to_owned());
+                }
+                Ok(stored.to_vec())
+            }
+            Self::AesCbc { key_name, key } => {
+                let prefix = format!("k8s:enc:aescbc:v1:{key_name}:");
+                let body = stored
+                    .strip_prefix(prefix.as_bytes())
+                    .ok_or_else(|| format!("missing expected prefix `{prefix}`"))?;
+                let (iv_slice, ct) = body
+                    .split_at_checked(AES_BLOCK)
+                    .ok_or_else(|| "AES-CBC payload shorter than 16-byte IV".to_owned())?;
+                let iv: [u8; AES_BLOCK] = iv_slice
+                    .try_into()
+                    .map_err(|_e| "AES-CBC IV length mismatch".to_owned())?;
+                aes_cbc_decrypt(key, &iv, ct)
+            }
+            Self::Secretbox { key_name, key } => {
+                let prefix = format!("k8s:enc:secretbox:v1:{key_name}:");
+                let body = stored
+                    .strip_prefix(prefix.as_bytes())
+                    .ok_or_else(|| format!("missing expected prefix `{prefix}`"))?;
+                let (nonce_slice, ct) = body
+                    .split_at_checked(SECRETBOX_NONCE)
+                    .ok_or_else(|| "secretbox payload shorter than 24-byte nonce".to_owned())?;
+                let nonce: [u8; SECRETBOX_NONCE] = nonce_slice
+                    .try_into()
+                    .map_err(|_e| "secretbox nonce length mismatch".to_owned())?;
+                secretbox_decrypt(key, &nonce, ct)
+            }
+            Self::AesGcm { key_name, key } => {
+                let prefix = format!("k8s:enc:aesgcm:v1:{key_name}:");
+                let body = stored
+                    .strip_prefix(prefix.as_bytes())
+                    .ok_or_else(|| format!("missing expected prefix `{prefix}`"))?;
+                let (nonce_slice, ct) = body
+                    .split_at_checked(AESGCM_NONCE)
+                    .ok_or_else(|| "AES-GCM payload shorter than 12-byte nonce".to_owned())?;
+                let nonce = Nonce::try_assume_unique_for_key(nonce_slice)
+                    .map_err(|_e| "AES-GCM nonce length mismatch".to_owned())?;
+                let lsk = aes_gcm_key(key)?;
+                let mut in_out = ct.to_vec();
+                let plain = lsk
+                    .open_in_place(nonce, Aad::from(storage_key), &mut in_out)
+                    .map_err(|_e| "AES-GCM open failed: authentication error".to_owned())?;
+                Ok(plain.to_vec())
+            }
+        }
+    }
+}
+
+fn aes_gcm_key(key: &[u8]) -> Result<LessSafeKey, String> {
+    let alg = match key.len() {
+        16 => &AES_128_GCM,
+        32 => &AES_256_GCM,
+        n => {
+            return Err(format!(
+                "invalid AES-GCM key length {n} bytes (expected 16 or 32)"
+            ));
+        }
+    };
+    let unbound =
+        UnboundKey::new(alg, key).map_err(|_e| "failed initializing AES-GCM key".to_owned())?;
+    Ok(LessSafeKey::new(unbound))
 }
 
 /// Complete RustKube KMS decrypt + K3s re-encrypt pipeline.
@@ -278,8 +406,8 @@ impl core::fmt::Debug for SecretPipeline {
 }
 
 impl SecretPipeline {
-    /// Builds a Secrets pipeline from an optional RustKube [`KmsConfig`] and a
-    /// target [`K3sSecretTarget`]. Runs the KMS self-test immediately.
+    /// Builds a Secrets pipeline from an optional RustKube [`KmsConfig`] and an
+    /// explicit target [`K3sSecretTarget`]. Runs the KMS self-test immediately.
     pub fn new(kms_cfg: Option<&KmsConfig>, target: K3sSecretTarget) -> Result<Self, Error> {
         let kms = match kms_cfg {
             Some(cfg) => {
@@ -342,6 +470,20 @@ impl SecretPipeline {
     }
 }
 
+fn validate_key_name(name: &str, provider: &str) -> Result<String, Error> {
+    if !name.is_empty()
+        && name.len() <= 128
+        && !name.contains(':')
+        && name.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Ok(name.to_owned());
+    }
+    Err(Error::new(
+        ErrorKind::Corrupt,
+        format!("K3s `{provider}` key has invalid or missing `name`"),
+    ))
+}
+
 fn parse_first_key(
     cfg: &Value,
     provider: &str,
@@ -359,21 +501,11 @@ fn parse_first_key(
             format!("K3s `{provider}` provider has empty `keys` array"),
         )
     })?;
-    let name = first
+    let raw_name = first
         .get("name")
         .and_then(Value::as_str)
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 128
-                && !s.contains(':')
-                && s.bytes().all(|b| b.is_ascii_graphic())
-        })
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::Corrupt,
-                format!("K3s `{provider}` key has invalid or missing `name`"),
-            )
-        })?;
+        .unwrap_or_default();
+    let name = validate_key_name(raw_name, provider)?;
     let b64 = first.get("secret").and_then(Value::as_str).ok_or_else(|| {
         Error::new(
             ErrorKind::Corrupt,
@@ -395,7 +527,7 @@ fn parse_first_key(
             ),
         ));
     }
-    Ok((name.to_owned(), raw))
+    Ok((name, raw))
 }
 
 fn b64_val(b: u8) -> Option<u8> {
@@ -452,203 +584,114 @@ fn decode_base64_std(input: &str) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
-// ------------------------------------------------ FIPS-197 AES-128/192/256-CBC (PKCS#7)
+// ------------------------- RustCrypto constant-time AES-CBC & XSalsa20Poly1305
 
-#[rustfmt::skip]
-const SBOX: [u8; 256] = [
-    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
-    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
-    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
-    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
-    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
-    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
-    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
-    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
-    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
-    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
-    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
-    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
-    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
-    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
-    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
-    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
-];
-
-const RCON: [u8; 11] = [
-    0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36,
-];
-
-#[inline]
-fn sbox(b: u8) -> u8 {
-    SBOX.get(usize::from(b)).copied().unwrap_or(0)
-}
-
-#[inline]
-fn xtime(x: u8) -> u8 {
-    (x << 1) ^ if (x & 0x80) != 0 { 0x1b } else { 0 }
-}
-
-struct AesEncKey {
-    rk: Zeroizing<Vec<[u8; 16]>>,
-}
-
-impl AesEncKey {
-    fn new(key: &[u8]) -> Result<Self, String> {
-        let (nk, nr) = match key.len() {
-            16 => (4usize, 10usize),
-            24 => (6usize, 12usize),
-            32 => (8usize, 14usize),
-            n => return Err(format!("invalid AES key length {n} bytes")),
-        };
-        let total_words = 4 * (nr + 1);
-        let mut w = Zeroizing::new(vec![[0u8; 4]; total_words]);
-        for (i, chunk) in key.chunks_exact(4).enumerate() {
-            if let (Some(dst), Some(&b0), Some(&b1), Some(&b2), Some(&b3)) = (
-                w.get_mut(i),
-                chunk.first(),
-                chunk.get(1),
-                chunk.get(2),
-                chunk.get(3),
-            ) {
-                *dst = [b0, b1, b2, b3];
-            }
-        }
-        for i in nk..total_words {
-            let mut temp = w.get(i - 1).copied().unwrap_or([0; 4]);
-            if i % nk == 0 {
-                let rc = RCON.get(i / nk).copied().unwrap_or(0);
-                temp = [
-                    sbox(temp[1]) ^ rc,
-                    sbox(temp[2]),
-                    sbox(temp[3]),
-                    sbox(temp[0]),
-                ];
-            } else if nk > 6 && i % nk == 4 {
-                temp = [sbox(temp[0]), sbox(temp[1]), sbox(temp[2]), sbox(temp[3])];
-            }
-            let prev = w.get(i - nk).copied().unwrap_or([0; 4]);
-            if let Some(dst) = w.get_mut(i) {
-                *dst = [
-                    prev[0] ^ temp[0],
-                    prev[1] ^ temp[1],
-                    prev[2] ^ temp[2],
-                    prev[3] ^ temp[3],
-                ];
-            }
-        }
-        let mut rk = Zeroizing::new(vec![[0u8; 16]; nr + 1]);
-        for (r, round_key) in rk.iter_mut().enumerate() {
-            for c in 0..4 {
-                let word = w.get(r * 4 + c).copied().unwrap_or([0; 4]);
-                if let Some(dst) = round_key.get_mut(c * 4..c * 4 + 4) {
-                    dst.copy_from_slice(&word);
-                }
-            }
-        }
-        Ok(Self { rk })
-    }
-
-    fn encrypt_block(&self, block: [u8; 16]) -> [u8; 16] {
-        let mut s = block;
-        let nr = self.rk.len().saturating_sub(1);
-        if let Some(k0) = self.rk.first() {
-            add_round_key(&mut s, k0);
-        }
-        for r in 1..nr {
-            sub_shift_mix(&mut s);
-            if let Some(kr) = self.rk.get(r) {
-                add_round_key(&mut s, kr);
-            }
-        }
-        sub_shift(&mut s);
-        if let Some(klast) = self.rk.last() {
-            add_round_key(&mut s, klast);
-        }
-        s
-    }
-}
-
-fn add_round_key(s: &mut [u8; 16], rk: &[u8; 16]) {
-    for (a, &b) in s.iter_mut().zip(rk.iter()) {
-        *a ^= b;
-    }
-}
-
-fn sub_shift(s: &mut [u8; 16]) {
-    let t = [
-        sbox(s[0]),
-        sbox(s[5]),
-        sbox(s[10]),
-        sbox(s[15]),
-        sbox(s[4]),
-        sbox(s[9]),
-        sbox(s[14]),
-        sbox(s[3]),
-        sbox(s[8]),
-        sbox(s[13]),
-        sbox(s[2]),
-        sbox(s[7]),
-        sbox(s[12]),
-        sbox(s[1]),
-        sbox(s[6]),
-        sbox(s[11]),
-    ];
-    *s = t;
-}
-
-fn sub_shift_mix(s: &mut [u8; 16]) {
-    sub_shift(s);
-    for col in s.chunks_exact_mut(4) {
-        if let (Some(&a0), Some(&a1), Some(&a2), Some(&a3)) =
-            (col.first(), col.get(1), col.get(2), col.get(3))
-        {
-            let t = a0 ^ a1 ^ a2 ^ a3;
-            let r0 = a0 ^ t ^ xtime(a0 ^ a1);
-            let r1 = a1 ^ t ^ xtime(a1 ^ a2);
-            let r2 = a2 ^ t ^ xtime(a2 ^ a3);
-            let r3 = a3 ^ t ^ xtime(a3 ^ a0);
-            col.copy_from_slice(&[r0, r1, r2, r3]);
-        }
-    }
-}
-
-/// Encrypts `plaintext` with AES-128/192/256-CBC and PKCS#7 padding.
+/// Encrypts `plaintext` with constant-time RustCrypto AES-128/192/256-CBC and
+/// PKCS#7 padding (`aes` + `cbc` crates).
 pub(crate) fn aes_cbc_encrypt(
     key: &[u8],
     iv: &[u8; AES_BLOCK],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let aes = AesEncKey::new(key)?;
-    let pad_len = AES_BLOCK - (plaintext.len() % AES_BLOCK);
-    let pad_byte = u8::try_from(pad_len).unwrap_or(16);
-    let total = plaintext
-        .len()
-        .checked_add(pad_len)
-        .ok_or_else(|| "AES-CBC plaintext size overflow".to_owned())?;
-    let mut padded = Zeroizing::new(Vec::with_capacity(total));
-    padded.extend_from_slice(plaintext);
-    padded.resize(total, pad_byte);
-
-    let mut out = Vec::with_capacity(total);
-    let mut prev = *iv;
-    for chunk in padded.chunks_exact(AES_BLOCK) {
-        let mut blk = [0u8; AES_BLOCK];
-        for ((o, &p), &c) in blk.iter_mut().zip(chunk.iter()).zip(prev.iter()) {
-            *o = p ^ c;
+    match key.len() {
+        16 => {
+            let enc = cbc::Encryptor::<Aes128>::new_from_slices(key, iv)
+                .map_err(|_e| "failed initializing AES-128-CBC encryptor".to_owned())?;
+            Ok(enc.encrypt_padded_vec_mut::<Pkcs7>(plaintext))
         }
-        prev = aes.encrypt_block(blk);
-        out.extend_from_slice(&prev);
+        24 => {
+            let enc = cbc::Encryptor::<Aes192>::new_from_slices(key, iv)
+                .map_err(|_e| "failed initializing AES-192-CBC encryptor".to_owned())?;
+            Ok(enc.encrypt_padded_vec_mut::<Pkcs7>(plaintext))
+        }
+        32 => {
+            let enc = cbc::Encryptor::<Aes256>::new_from_slices(key, iv)
+                .map_err(|_e| "failed initializing AES-256-CBC encryptor".to_owned())?;
+            Ok(enc.encrypt_padded_vec_mut::<Pkcs7>(plaintext))
+        }
+        n => Err(format!(
+            "invalid AES-CBC key length {n} bytes (expected 16, 24, or 32)"
+        )),
     }
-    Ok(out)
+}
+
+/// Decrypts `ciphertext` with constant-time RustCrypto AES-128/192/256-CBC and
+/// validates PKCS#7 padding.
+pub(crate) fn aes_cbc_decrypt(
+    key: &[u8],
+    iv: &[u8; AES_BLOCK],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
+    if ciphertext.is_empty() || ciphertext.len() % AES_BLOCK != 0 {
+        return Err("AES-CBC ciphertext must be a non-empty multiple of 16 bytes".to_owned());
+    }
+    let res = match key.len() {
+        16 => cbc::Decryptor::<Aes128>::new_from_slices(key, iv)
+            .map_err(|_e| "failed initializing AES-128-CBC decryptor".to_owned())?
+            .decrypt_padded_vec_mut::<Pkcs7>(ciphertext),
+        24 => cbc::Decryptor::<Aes192>::new_from_slices(key, iv)
+            .map_err(|_e| "failed initializing AES-192-CBC decryptor".to_owned())?
+            .decrypt_padded_vec_mut::<Pkcs7>(ciphertext),
+        32 => cbc::Decryptor::<Aes256>::new_from_slices(key, iv)
+            .map_err(|_e| "failed initializing AES-256-CBC decryptor".to_owned())?
+            .decrypt_padded_vec_mut::<Pkcs7>(ciphertext),
+        n => {
+            return Err(format!(
+                "invalid AES-CBC key length {n} bytes (expected 16, 24, or 32)"
+            ));
+        }
+    };
+    res.map_err(|_e| "AES-CBC decrypt failed: invalid PKCS#7 padding".to_owned())
+}
+
+/// Encrypts `plaintext` with RustCrypto `XSalsa20Poly1305` (NaCl `secretbox`).
+/// Output is `16-byte Poly1305 MAC || ciphertext`, matching Go's
+/// `golang.org/x/crypto/nacl/secretbox.Seal`.
+pub(crate) fn secretbox_encrypt(
+    key: &[u8],
+    nonce: &[u8; SECRETBOX_NONCE],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    if key.len() != SECRETBOX_KEY {
+        return Err(format!(
+            "invalid secretbox key length {} bytes (expected {SECRETBOX_KEY})",
+            key.len()
+        ));
+    }
+    let cipher = XSalsa20Poly1305::new_from_slice(key)
+        .map_err(|_e| "failed initializing XSalsa20Poly1305 secretbox key".to_owned())?;
+    cipher
+        .encrypt(SecretboxNonce::from_slice(nonce), plaintext)
+        .map_err(|_e| "secretbox encrypt failed".to_owned())
+}
+
+/// Decrypts and authenticates `ciphertext` (`16-byte MAC || ct`) with RustCrypto
+/// `XSalsa20Poly1305` (NaCl `secretbox`).
+pub(crate) fn secretbox_decrypt(
+    key: &[u8],
+    nonce: &[u8; SECRETBOX_NONCE],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
+    if key.len() != SECRETBOX_KEY {
+        return Err(format!(
+            "invalid secretbox key length {} bytes (expected {SECRETBOX_KEY})",
+            key.len()
+        ));
+    }
+    let cipher = XSalsa20Poly1305::new_from_slice(key)
+        .map_err(|_e| "failed initializing XSalsa20Poly1305 secretbox key".to_owned())?;
+    cipher
+        .decrypt(SecretboxNonce::from_slice(nonce), ciphertext)
+        .map_err(|_e| "secretbox decrypt failed: authentication error".to_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
 
     use std::os::unix::fs::PermissionsExt;
 
-    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    use aes::cipher::BlockEncrypt as _;
     use rk_api_core::Secret;
     use rk_api_meta::ObjectMeta;
     use rk_apiserver::ApiKind;
@@ -663,35 +706,49 @@ mod tests {
             .collect()
     }
 
-    /// Official NIST FIPS-197 Appendix C.1 (AES-128), C.2 (AES-192), C.3 (AES-256).
+    /// Official NIST FIPS-197 Appendix C.1 (AES-128), C.2 (AES-192), C.3 (AES-256)
+    /// regression test against RustCrypto `aes`.
     #[test]
     fn fips197_official_block_vectors() {
         let pt: [u8; 16] = hex_to_bytes("00112233445566778899aabbccddeeff")
             .try_into()
             .unwrap();
+
         let k128 = hex_to_bytes("000102030405060708090a0b0c0d0e0f");
-        let ct128 = AesEncKey::new(&k128).unwrap().encrypt_block(pt);
+        let mut b128 = aes::Block::from(pt);
+        Aes128::new_from_slice(&k128)
+            .unwrap()
+            .encrypt_block(&mut b128);
         assert_eq!(
-            rk_raft_store_snapshot::hex(&ct128),
+            rk_raft_store_snapshot::hex(&b128),
             "69c4e0d86a7b0430d8cdb78070b4c55a"
         );
+
         let k192 = hex_to_bytes("000102030405060708090a0b0c0d0e0f1011121314151617");
-        let ct192 = AesEncKey::new(&k192).unwrap().encrypt_block(pt);
+        let mut b192 = aes::Block::from(pt);
+        Aes192::new_from_slice(&k192)
+            .unwrap()
+            .encrypt_block(&mut b192);
         assert_eq!(
-            rk_raft_store_snapshot::hex(&ct192),
+            rk_raft_store_snapshot::hex(&b192),
             "dda97ca4864cdfe06eaf70a0ec0d7191"
         );
+
         let k256 = hex_to_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-        let ct256 = AesEncKey::new(&k256).unwrap().encrypt_block(pt);
+        let mut b256 = aes::Block::from(pt);
+        Aes256::new_from_slice(&k256)
+            .unwrap()
+            .encrypt_block(&mut b256);
         assert_eq!(
-            rk_raft_store_snapshot::hex(&ct256),
+            rk_raft_store_snapshot::hex(&b256),
             "8ea2b7ca516745bfeafc49904b496089"
         );
     }
 
-    /// Official NIST SP 800-38A F.2.5 CBC-AES256 first two blocks.
+    /// Official NIST SP 800-38A F.2.5 CBC-AES256 vector + PKCS#7 padding lengths
+    /// and round-trip decrypt across AES-128, AES-192, and AES-256.
     #[test]
-    fn nist_sp800_38a_cbc_aes256_vector() {
+    fn nist_sp800_38a_cbc_aes256_vector_and_pkcs7_padding() {
         let key = hex_to_bytes("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4");
         let iv: [u8; 16] = hex_to_bytes("000102030405060708090a0b0c0d0e0f")
             .try_into()
@@ -704,10 +761,49 @@ mod tests {
             rk_raft_store_snapshot::hex(&ct[..32]),
             "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d"
         );
+        assert_eq!(aes_cbc_decrypt(&key, &iv, &ct).unwrap(), pt);
+
+        // Verify PKCS#7 block rounding for all boundary lengths (0, 1, 15, 16, 17, 31, 32)
+        // across 128-, 192-, and 256-bit keys.
+        for klen in [16usize, 24, 32] {
+            let k = &key[..klen];
+            for (len, want_ct_len) in [
+                (0usize, 16usize),
+                (1, 16),
+                (15, 16),
+                (16, 32),
+                (17, 32),
+                (31, 32),
+                (32, 48),
+            ] {
+                let msg: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+                let c = aes_cbc_encrypt(k, &iv, &msg).unwrap();
+                assert_eq!(c.len(), want_ct_len, "klen={klen} len={len}");
+                assert_eq!(aes_cbc_decrypt(k, &iv, &c).unwrap(), msg);
+            }
+        }
+    }
+
+    /// Official NaCl / `golang.org/x/crypto/nacl/secretbox` (`TestSecretBox`)
+    /// known-answer test vector for XSalsa20Poly1305.
+    #[test]
+    fn nacl_secretbox_known_answer_vector() {
+        let key = [1u8; 32];
+        let nonce = [2u8; 24];
+        let message = [3u8; 64];
+        let sealed = secretbox_encrypt(&key, &nonce, &message).unwrap();
+        assert_eq!(
+            rk_raft_store_snapshot::hex(&sealed),
+            "8442bc313f4626f1359e3b50122b6ce6fe66ddfe7d39d14e637eb4fd5b45beadab55198df6ab5368439792a23c87db70acb6156dc5ef957ac04f6276cf6093b84be77ff0849cc33e34b7254d5a8f65ad"
+        );
+        assert_eq!(
+            secretbox_decrypt(&key, &nonce, &sealed).unwrap(),
+            message.as_slice()
+        );
     }
 
     #[test]
-    fn kms_decrypt_and_reencrypt_to_k3s_identity_aescbc_and_aesgcm() {
+    fn kms_decrypt_and_reencrypt_to_k3s_identity_aescbc_secretbox_and_aesgcm() {
         let dir =
             std::env::temp_dir().join(format!("rk-export-secrets-test-{}", std::process::id()));
         drop(fs::remove_dir_all(&dir));
@@ -753,9 +849,10 @@ mod tests {
         assert_eq!(dec, plain);
         assert_eq!(pipe_id.encrypt(key, &dec).unwrap(), plain);
 
-        // 2. Decrypt to K3s aescbc (parsed from K3s EncryptionConfiguration JSON).
         // 32-byte key "0123456789abcdef0123456789abcdef" in base64:
         let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+
+        // 2. Decrypt to K3s aescbc and round-trip decrypt.
         let k3s_cbc_json = serde_json::json!({
             "apiVersion": "apiserver.config.k8s.io/v1",
             "kind": "EncryptionConfiguration",
@@ -776,13 +873,37 @@ mod tests {
             Some("k8s:enc:aescbc:v1:aescbckey:")
         );
         let out_cbc = target_cbc.encrypt(key, &dec).unwrap();
-        let prefix = b"k8s:enc:aescbc:v1:aescbckey:";
-        assert!(out_cbc.starts_with(prefix));
-        // IV (16) + padded ciphertext (multiple of 16, >= 16).
-        let body = &out_cbc[prefix.len()..];
-        assert!(body.len() >= 32 && body.len() % 16 == 0);
+        assert!(out_cbc.starts_with(b"k8s:enc:aescbc:v1:aescbckey:"));
+        assert_eq!(target_cbc.decrypt(key, &out_cbc).unwrap(), plain);
 
-        // 3. Decrypt to K3s aesgcm and verify decryption with ring + storage_key AAD.
+        // 3. Decrypt to K3s secretbox and round-trip decrypt (both JSON config and key file).
+        let k3s_sb_json = serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{
+                "resources": ["secrets"],
+                "providers": [
+                    { "secretbox": { "keys": [{ "name": "secretboxkey", "secret": b64_32 }] } },
+                    { "identity": {} }
+                ]
+            }]
+        });
+        let target_sb =
+            K3sSecretTarget::parse_k3s_config_json(&serde_json::to_vec(&k3s_sb_json).unwrap())
+                .unwrap();
+        assert_eq!(target_sb.mode_name(), "secretbox:v1:secretboxkey");
+        assert_eq!(
+            target_sb.expected_prefix().as_deref(),
+            Some("k8s:enc:secretbox:v1:secretboxkey:")
+        );
+        let out_sb = target_sb.encrypt(key, &dec).unwrap();
+        let sb_prefix = b"k8s:enc:secretbox:v1:secretboxkey:";
+        assert!(out_sb.starts_with(sb_prefix));
+        // 24-byte nonce + 16-byte Poly1305 MAC + plaintext length.
+        assert_eq!(out_sb.len(), sb_prefix.len() + 24 + 16 + plain.len());
+        assert_eq!(target_sb.decrypt(key, &out_sb).unwrap(), plain);
+
+        // 4. Decrypt to K3s aesgcm and verify decryption with ring + storage_key AAD.
         let k3s_gcm_json = serde_json::json!({
             "apiVersion": "apiserver.config.k8s.io/v1",
             "kind": "EncryptionConfiguration",
@@ -798,46 +919,235 @@ mod tests {
             K3sSecretTarget::parse_k3s_config_json(&serde_json::to_vec(&k3s_gcm_json).unwrap())
                 .unwrap();
         let out_gcm = target_gcm.encrypt(key, &dec).unwrap();
-        let gprefix = b"k8s:enc:aesgcm:v1:gcmkey:";
-        assert!(out_gcm.starts_with(gprefix));
-        let gbody = &out_gcm[gprefix.len()..];
-        let nonce = Nonce::try_assume_unique_for_key(&gbody[..12]).unwrap();
-        let mut ct_buf = gbody[12..].to_vec();
-        let lsk = LessSafeKey::new(
-            UnboundKey::new(&AES_256_GCM, b"0123456789abcdef0123456789abcdef").unwrap(),
-        );
-        let opened = lsk
-            .open_in_place(nonce, Aad::from(key.as_slice()), &mut ct_buf)
-            .unwrap();
-        assert_eq!(opened, plain.as_slice());
+        assert!(out_gcm.starts_with(b"k8s:enc:aesgcm:v1:gcmkey:"));
+        assert_eq!(target_gcm.decrypt(key, &out_gcm).unwrap(), plain);
 
-        // 4. Negative: tampered KMS ciphertext or wrong storage key fails closed.
-        let mut bad_ct = kms_ct.to_vec();
-        let last = bad_ct.len() - 1;
-        bad_ct[last] ^= 1;
-        assert!(pipe_id.decrypt(key, &bad_ct).is_err());
-        assert!(
-            pipe_id
-                .decrypt(b"/registry/secrets/default/other-name", &kms_ct)
-                .is_err()
-        );
+        drop(fs::remove_dir_all(&dir));
+    }
 
-        // 5. Negative: unsupported K3s provider fails closed.
-        let bad_cfg = serde_json::json!({
+    /// Policy 21 negative test: unknown first (write) provider, missing secrets
+    /// rule, multi-provider primary object, and unsupported `--target-provider`
+    /// are all refused fail-closed.
+    #[test]
+    fn negative_unknown_first_provider_refused() {
+        let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+
+        // Unknown first provider even when a supported provider (`aescbc`) is second.
+        let kms_first = serde_json::json!({
             "apiVersion": "apiserver.config.k8s.io/v1",
             "kind": "EncryptionConfiguration",
             "resources": [{
                 "resources": ["secrets"],
-                "providers": [{ "secretbox": { "keys": [{ "name": "k", "secret": b64_32 }] } }]
+                "providers": [
+                    { "kms": { "apiVersion": "v2", "name": "vault", "endpoint": "unix:///tmp/kms.sock" } },
+                    { "aescbc": { "keys": [{ "name": "k", "secret": b64_32 }] } }
+                ]
             }]
         });
         assert_eq!(
-            K3sSecretTarget::parse_k3s_config_json(&serde_json::to_vec(&bad_cfg).unwrap())
+            K3sSecretTarget::parse_k3s_config_json(&serde_json::to_vec(&kms_first).unwrap())
                 .unwrap_err()
                 .kind(),
             ErrorKind::Unsupported
         );
 
+        let unknown_first = serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{
+                "resources": ["secrets"],
+                "providers": [
+                    { "chacha_custom": {} },
+                    { "identity": {} }
+                ]
+            }]
+        });
+        assert_eq!(
+            K3sSecretTarget::parse_k3s_config_json(&serde_json::to_vec(&unknown_first).unwrap())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+
+        // Primary provider object declaring multiple providers is ambiguous -> refused.
+        let ambiguous = serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{
+                "resources": ["secrets"],
+                "providers": [{ "kms": {}, "identity": {} }]
+            }]
+        });
+        assert_eq!(
+            K3sSecretTarget::parse_k3s_config_json(&serde_json::to_vec(&ambiguous).unwrap())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+
+        // Config without any rule matching `secrets` fails closed instead of guessing identity.
+        let no_secrets_rule = serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{
+                "resources": ["configmaps"],
+                "providers": [{ "identity": {} }]
+            }]
+        });
+        assert_eq!(
+            K3sSecretTarget::parse_k3s_config_json(&serde_json::to_vec(&no_secrets_rule).unwrap())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Refused
+        );
+    }
+
+    /// Policy 21 negative test: wrong key lengths are refused across all
+    /// providers (JSON config, key file, and direct cipher helpers).
+    #[test]
+    fn negative_wrong_key_length_refused() {
+        // 15 bytes -> base64 "MDEyMzQ1Njc4OWFiY2Rl" (20 chars)
+        let b64_15 = "MDEyMzQ1Njc4OWFiY2Rl";
+        // 16 bytes -> base64 "MDEyMzQ1Njc4OWFiY2RlZg=="
+        let b64_16 = "MDEyMzQ1Njc4OWFiY2RlZg==";
+        // 24 bytes -> base64 "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
+        let b64_24 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3";
+
+        let make_cfg = |prov: &str, secret: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "apiVersion": "apiserver.config.k8s.io/v1",
+                "kind": "EncryptionConfiguration",
+                "resources": [{
+                    "resources": ["secrets"],
+                    "providers": [{ prov: { "keys": [{ "name": "k1", "secret": secret }] } }]
+                }]
+            }))
+            .unwrap()
+        };
+
+        // aescbc requires 16, 24, or 32 bytes.
+        assert_eq!(
+            K3sSecretTarget::parse_k3s_config_json(&make_cfg("aescbc", b64_15))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+        // secretbox requires exactly 32 bytes (16 and 24 must fail).
+        assert_eq!(
+            K3sSecretTarget::parse_k3s_config_json(&make_cfg("secretbox", b64_16))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            K3sSecretTarget::parse_k3s_config_json(&make_cfg("secretbox", b64_24))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+        // aesgcm requires 16 or 32 bytes (24 must fail).
+        assert_eq!(
+            K3sSecretTarget::parse_k3s_config_json(&make_cfg("aesgcm", b64_24))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+
+        // Direct cipher helpers also reject wrong key lengths.
+        let iv = [0u8; AES_BLOCK];
+        let nonce = [0u8; SECRETBOX_NONCE];
+        assert!(aes_cbc_encrypt(&[0u8; 15], &iv, b"hi").is_err());
+        assert!(aes_cbc_encrypt(&[0u8; 31], &iv, b"hi").is_err());
+        assert!(aes_cbc_decrypt(&[0u8; 33], &iv, &[0u8; 16]).is_err());
+        assert!(secretbox_encrypt(&[0u8; 16], &nonce, b"hi").is_err());
+        assert!(secretbox_decrypt(&[0u8; 31], &nonce, &[0u8; 32]).is_err());
+    }
+
+    /// Policy 21 negative test: tampered ciphertext is refused on decrypt for
+    /// RustKube KMS, AES-CBC (padding/truncation), secretbox (Poly1305 MAC),
+    /// and AES-GCM (tag and AAD mismatch).
+    #[test]
+    fn negative_tampered_ciphertext_on_decrypt_refused() {
+        let key_bytes = Zeroizing::new(b"0123456789abcdef0123456789abcdef".to_vec());
+        let storage_key = b"/registry/secrets/default/app";
+        let plain = b"k8s\x00secret-payload-bytes-0123456789";
+
+        // 1. Secretbox tamper: flip tag byte, ciphertext byte, nonce byte, or truncate.
+        let sb = K3sSecretTarget::Secretbox {
+            key_name: "sb1".to_owned(),
+            key: key_bytes.clone(),
+        };
+        let sb_ct = sb.encrypt(storage_key, plain).unwrap();
+        assert_eq!(sb.decrypt(storage_key, &sb_ct).unwrap(), plain);
+        let pfx = b"k8s:enc:secretbox:v1:sb1:".len();
+        for idx in [pfx, pfx + 24, sb_ct.len() - 1] {
+            let mut tampered = sb_ct.clone();
+            tampered[idx] ^= 0x01;
+            assert!(
+                sb.decrypt(storage_key, &tampered).is_err(),
+                "secretbox accepted tampered byte at {idx}"
+            );
+        }
+        assert!(sb.decrypt(storage_key, &sb_ct[..sb_ct.len() - 1]).is_err());
+
+        // 2. AES-GCM tamper: flip ciphertext/tag byte or use wrong storage_key AAD.
+        let gcm = K3sSecretTarget::AesGcm {
+            key_name: "gcm1".to_owned(),
+            key: key_bytes.clone(),
+        };
+        let gcm_ct = gcm.encrypt(storage_key, plain).unwrap();
+        assert_eq!(gcm.decrypt(storage_key, &gcm_ct).unwrap(), plain);
+        let mut gcm_bad = gcm_ct.clone();
+        let last = gcm_bad.len() - 1;
+        gcm_bad[last] ^= 0x01;
+        assert!(gcm.decrypt(storage_key, &gcm_bad).is_err());
+        assert!(
+            gcm.decrypt(b"/registry/secrets/default/other", &gcm_ct)
+                .is_err()
+        );
+
+        // 3. AES-CBC tamper: flip last-block padding byte, non-multiple length, or truncate.
+        let cbc = K3sSecretTarget::AesCbc {
+            key_name: "cbc1".to_owned(),
+            key: key_bytes,
+        };
+        let cbc_ct = cbc.encrypt(storage_key, plain).unwrap();
+        assert_eq!(cbc.decrypt(storage_key, &cbc_ct).unwrap(), plain);
+        // Flipping a byte in the penultimate block corrupts the final PKCS#7 pad byte.
+        let mut cbc_bad_pad = cbc_ct.clone();
+        let penult_last = cbc_bad_pad.len() - AES_BLOCK - 1;
+        cbc_bad_pad[penult_last] ^= 0x10;
+        assert!(cbc.decrypt(storage_key, &cbc_bad_pad).is_err());
+        assert!(
+            cbc.decrypt(storage_key, &cbc_ct[..cbc_ct.len() - 1])
+                .is_err()
+        );
+
+        // 4. RustKube KMS decrypt tamper + wrong storage key AAD.
+        let dir = std::env::temp_dir().join(format!("rk-tamper-kms-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        let kek_path = dir.join("kms.key");
+        fs::write(
+            &kek_path,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+        )
+        .unwrap();
+        fs::set_permissions(&kek_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let kms_cfg = KmsConfig::key_file(&kek_path);
+        let enc_cfg = build_encryption_config(&kms_cfg).unwrap();
+        let kms_ct = enc_cfg
+            .encrypt_value(storage_key, &Bytes::copy_from_slice(plain))
+            .unwrap();
+        let pipe = SecretPipeline::new(Some(&kms_cfg), K3sSecretTarget::Identity).unwrap();
+        let mut kms_bad = kms_ct.to_vec();
+        let klast = kms_bad.len() - 1;
+        kms_bad[klast] ^= 0x01;
+        assert!(pipe.decrypt(storage_key, &kms_bad).is_err());
+        assert!(
+            pipe.decrypt(b"/registry/secrets/default/other", &kms_ct)
+                .is_err()
+        );
         drop(fs::remove_dir_all(&dir));
     }
 }

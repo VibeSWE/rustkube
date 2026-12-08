@@ -17,7 +17,10 @@ path = "src/main.rs"
 # rk-client-remote). `migrate import-snapshot` reuses the API server's storage
 # codecs (rk-apiserver kinds, rk-crd / rk-schema) offline, without a runtime.
 [dependencies]
+aes.workspace = true
 bytes.workspace = true
+cbc.workspace = true
+crypto_secretbox.workspace = true
 ring = "0.17"
 rk-api-authorization.workspace = true
 rk-api-autoscaling.workspace = true
