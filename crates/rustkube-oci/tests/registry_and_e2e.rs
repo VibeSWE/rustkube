@@ -36,12 +36,13 @@ use tokio::task::JoinSet;
 
 use rustkube_oci::{
     AuthStore, CredentialSource, Digest, ErrorKind, ImagePuller, ImageReference, ImageStore,
-    LayerCompression, LayerDurability, LayerMeta, LayerSyncCounts, MANIFEST_RECORD_VERSION,
-    MEDIA_TYPE_OCI_CONFIG_V1, MEDIA_TYPE_OCI_INDEX_V1, MEDIA_TYPE_OCI_LAYER_TAR_GZIP,
-    MEDIA_TYPE_OCI_LAYER_TAR_ZSTD, MEDIA_TYPE_OCI_MANIFEST_V1, MountFlags, OVERLAY_OPAQUE_XATTR,
-    OverlayMountOptions, Platform, PullAuthOutcome, RegistryClient, RegistryConfig,
-    RegistryCredentials, Singleflight, UnpackOptions, UnpackPrivilegeMode, VerifiedLayerDescriptor,
-    mount_image_rootfs, mount_image_rootfs_with_options, platform_record_key, read_xattr,
+    LayerCommitOp, LayerCompression, LayerDurability, LayerMeta, LayerSyncCounts,
+    MANIFEST_RECORD_VERSION, MEDIA_TYPE_OCI_CONFIG_V1, MEDIA_TYPE_OCI_INDEX_V1,
+    MEDIA_TYPE_OCI_LAYER_TAR_GZIP, MEDIA_TYPE_OCI_LAYER_TAR_ZSTD, MEDIA_TYPE_OCI_MANIFEST_V1,
+    MountFlags, OVERLAY_OPAQUE_XATTR, OverlayMountOptions, Platform, PullAuthOutcome,
+    RegistryClient, RegistryConfig, RegistryCredentials, Singleflight, UnpackOptions,
+    UnpackPrivilegeMode, VerifiedLayerDescriptor, mount_image_rootfs,
+    mount_image_rootfs_with_options, platform_record_key, read_xattr,
 };
 
 // ============================================================================
@@ -584,6 +585,15 @@ async fn multi_arch_oci_index_selects_requested_platform() {
             .unwrap(),
         ImageStore::open(&tmp_root).unwrap(),
     );
+    // Op-order log of every layer commit the real pull path performs (the
+    // hook lives in the store state shared with the puller's clones).
+    let commit_ops = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&commit_ops);
+    puller
+        .store()
+        .set_layer_commit_hook(Some(Arc::new(move |diff_id, op| {
+            sink.lock().unwrap().push((diff_id, op));
+        })));
 
     let img_amd = puller
         .pull_for_platform(
@@ -640,6 +650,43 @@ async fn multi_arch_oci_index_selects_requested_platform() {
         },
     };
     assert_eq!(store.layer_sync_counts(), expected);
+
+    // Per pulled layer, the staged-tree flush strictly precedes the
+    // `meta.json` commit marker and the publishing `rename` (op order, not
+    // counts).
+    store.set_layer_commit_hook(None);
+    let flush = match store.durability() {
+        LayerDurability::SyncFs => LayerCommitOp::StagedTreeSyncFs,
+        LayerDurability::PerFile => LayerCommitOp::StagedTreeDirFsync,
+    };
+    let ops = std::mem::take(&mut *commit_ops.lock().unwrap());
+    let mut layers: Vec<Digest> = Vec::new();
+    for &(diff_id, _) in &ops {
+        if !layers.contains(&diff_id) {
+            layers.push(diff_id);
+        }
+    }
+    assert_eq!(layers.len(), 2, "{ops:?}");
+    for diff_id in layers {
+        let seq: Vec<LayerCommitOp> = ops
+            .iter()
+            .filter(|&&(d, _)| d == diff_id)
+            .map(|&(_, op)| op)
+            .collect();
+        assert_eq!(
+            seq,
+            [
+                flush,
+                LayerCommitOp::RootfsStaged,
+                LayerCommitOp::MetaWritten,
+                LayerCommitOp::MetaSynced,
+                LayerCommitOp::BundleDirFsynced,
+                LayerCommitOp::Renamed,
+                LayerCommitOp::ParentDirFsynced,
+            ],
+            "layer {diff_id}"
+        );
+    }
 
     drop(std::fs::remove_dir_all(&tmp_root));
 }
