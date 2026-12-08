@@ -70,10 +70,12 @@ impl ApfSnapshot {
 /// Atomic publication store for [`ApfSnapshot`] (zero-new-dependency `ArcSwap`
 /// idiom matching `rk-authz::SnapshotStore`).
 ///
-/// Readers clone a single `Arc` under a read lock held only for the pointer copy
-/// (never across classification or `.await`), and replaced snapshots are dropped
-/// outside the write lock while in-flight requests safely finish on the
-/// persistent [`QueueSetPool`].
+/// [`Self::load`] clones a single `Arc` under a read lock held only for the
+/// pointer copy. The per-request path ([`ApfController::acquire`]) instead
+/// classifies under the read lock via `with_current` (no `Arc` refcount
+/// traffic, no snapshot pinned while queued) and releases it before any
+/// `.await`. Replaced snapshots are dropped outside the write lock while
+/// in-flight requests safely finish on the persistent [`QueueSetPool`].
 #[derive(Debug)]
 pub struct SnapshotStore {
     current: RwLock<Arc<ApfSnapshot>>,
@@ -94,6 +96,15 @@ impl SnapshotStore {
     pub fn load(&self) -> Arc<ApfSnapshot> {
         let guard = self.current.read().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(&guard)
+    }
+
+    /// Runs `f` on the current [`ApfSnapshot`] under the read lock without
+    /// cloning its `Arc`. `f` must be short and synchronous (it can never
+    /// `.await`: the guard is confined to this call).
+    #[inline]
+    fn with_current<R>(&self, f: impl FnOnce(&ApfSnapshot) -> R) -> R {
+        let guard = self.current.read().unwrap_or_else(PoisonError::into_inner);
+        f(&guard)
     }
 
     /// Atomically swaps the published snapshot and drops the previous `Arc`
@@ -237,7 +248,8 @@ impl ApfController {
     /// Classifies `req` against the current snapshot without acquiring seats.
     #[must_use]
     pub fn classify(&self, req: &RequestInfo) -> Classification {
-        self.store.load().classifier.classify(req)
+        self.store
+            .with_current(|snap| snap.classifier.classify(req))
     }
 
     /// Returns computed `FlowSchemaStatus` (`Dangling` condition) for every
@@ -283,13 +295,18 @@ impl ApfController {
     /// Returns [`ApfError`] when rejected by concurrency limit, full queue, or
     /// wait timeout.
     pub async fn acquire(&self, req: &RequestInfo, work: WorkEstimate) -> Result<Permit, ApfError> {
-        let snap = self.store.load();
-        let classification = snap.classifier.classify(req);
-        let Some(level) = snap
-            .level_handles
-            .get(classification.priority_level_index)
-            .cloned()
-        else {
+        // Classify and resolve the level handle under the snapshot read lock
+        // (released before the `.await` below) instead of cloning the
+        // `Arc<ApfSnapshot>`; every snapshot shares `self.pool`.
+        let (classification, level) = self.store.with_current(|snap| {
+            let classification = snap.classifier.classify(req);
+            let level = snap
+                .level_handles
+                .get(classification.priority_level_index)
+                .cloned();
+            (classification, level)
+        });
+        let Some(level) = level else {
             self.metrics.record_rejected(RejectReason::ConcurrencyLimit);
             return Err(ApfError::rejected(
                 RejectReason::ConcurrencyLimit,
@@ -298,7 +315,7 @@ impl ApfController {
                 "priority level handle missing in snapshot",
             ));
         };
-        snap.pool.acquire(level, classification, work).await
+        self.pool.acquire(level, classification, work).await
     }
 
     /// Clean HTTP integration helper mapping an incoming [`http::Request`] +
