@@ -1164,6 +1164,10 @@ where
             bg_shutdown.signal(),
         ));
     }
+    bg_tasks.extend(crate::mvcc_stats::spawn_if_enabled(
+        &store,
+        bg_shutdown.signal(),
+    ));
     if let Some(pending) = bootstrap_outcome.pending_kubernetes_slice {
         let slice_loopback = kubernetes_slice_reconciler_loopback(&store, &audit);
         let slice_store = store.clone();
@@ -2290,6 +2294,10 @@ async fn start_ha_control_plane(
             bg_shutdown.signal(),
         ));
     }
+    bg_tasks.extend(crate::mvcc_stats::spawn_if_enabled(
+        &store,
+        bg_shutdown.signal(),
+    ));
     if config.enable_aggregation {
         bg_tasks.push(spawn_aggregation_controller(
             Arc::clone(&pipeline),

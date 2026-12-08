@@ -130,6 +130,12 @@ class ShellEntryPointsTest(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn(b"bad RK_2N_IFACE", r.stdout)
             self.assertEqual(os.listdir(d), [])
+            for bad in ("10;rm", "3601", "-1"):
+                r = run(["bash", str(HERE / "nightly-2n.sh"), "--server-node", "a", "--agent-node", "b", "--bin-dir", d],
+                        {**base, "RK_2N_MVCC_STATS_SECS": bad})
+                self.assertEqual(r.returncode, 2, bad)
+                self.assertIn(b"bad RK_2N_MVCC_STATS_SECS", r.stdout)
+            self.assertEqual(os.listdir(d), [])
 
     def test_gboat_build_usage(self) -> None:
         r = run(["bash", str(HERE / "gboat-build.sh"), "--help"])

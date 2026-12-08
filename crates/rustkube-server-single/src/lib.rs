@@ -54,6 +54,7 @@ pub mod ha_voter;
 mod https;
 mod lease_fence;
 pub mod log;
+pub mod mvcc_stats;
 #[cfg(unix)]
 pub mod managed_rt;
 pub mod node_graph;
