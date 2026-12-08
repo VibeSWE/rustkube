@@ -57,6 +57,9 @@ CUTOVER_GATES: dict[str, tuple[str, int]] = {
     "conformance-70": ("conformance-70-run", 2),
     "conformance-100": ("conformance-100-run", 2),
     "three-node-ha": ("three-node-ha", 1),
+    # Supervisor 2026-12-08 (F-053 re-proof): the >= 20 leader-SIGKILL p99 < 5 s
+    # failover run is its own required gate, not an alternative way to pass HA.
+    "three-node-ha-leader-kills": ("three-node-ha-leader-kills", 1),
     "shadow-soak": ("shadow-soak", 1),
     "test-crash-powerloss": ("test-crash-powerloss", 1),
     "rollback-rehearsal": ("rollback-rehearsal", 1),
@@ -392,7 +395,11 @@ def record_gate_result(
     if harness_overrides:
         entry["harness_overrides"] = {k: dict(v) for k, v in sorted(harness_overrides.items())}
 
-    results_path = resolve_results_path(rc_path, manifest)
+    _append_results_line(resolve_results_path(rc_path, manifest), entry)
+    return entry
+
+
+def _append_results_line(results_path: Path, entry: dict[str, Any]) -> None:
     results_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(results_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     try:
@@ -405,7 +412,6 @@ def record_gate_result(
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
-    return entry
 
 
 def atomic_write_json(path: Path, obj: dict[str, Any], mode: int = 0o600) -> None:
@@ -829,8 +835,49 @@ def read_results(rc_path: Path) -> tuple[dict[str, Any], str, list[dict[str, Any
         if bad:
             rejected.append(f"line {n} ({e.get('gate')}): {', '.join(bad)} differ from the manifest")
             continue
+        e["_line"] = n
         entries.append(e)
     return manifest, manifest_sha, entries, rejected
+
+
+def entry_id(e: dict[str, Any]) -> str:
+    """Stable id of one results line (what a waiver names): 16 hex of sha256 over its line number in the
+    append-only results file plus its canonical JSON, so two identical FAIL lines get distinct ids."""
+    body = {k: v for k, v in e.items() if k != "_line"}
+    text = f"{e.get('_line')}:" + json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def is_waiver(e: dict[str, Any]) -> bool:
+    return e.get("kind") == "waiver"
+
+
+def record_waiver(rc_path: Path, fail_id: str, reason: str, by: str, *, date_utc: str | None = None) -> dict[str, Any]:
+    """Append a supervisor waiver for ONE recorded FAIL (fail-closed status otherwise blocks on it)."""
+    manifest, manifest_sha, entries, _ = read_results(rc_path)
+    fails = {entry_id(e): e for e in entries if not is_waiver(e) and e.get("verdict") == "FAIL"}
+    if fail_id not in fails:
+        raise RcError(f"no recorded FAIL with id {fail_id!r} on {manifest['rc_id']} (see `status` fails)")
+    if any(is_waiver(e) and e.get("waives") == fail_id for e in entries):
+        raise RcError(f"FAIL {fail_id} is already waived")
+    if len(reason.strip()) < 20:
+        raise RcError("a waiver needs a reason of at least 20 characters")
+    if not by.strip():
+        raise RcError("a waiver needs --by (who decided it)")
+    entry = {
+        "schema": SCHEMA_VERSION,
+        "kind": "waiver",
+        "rc_id": manifest["rc_id"],
+        "manifest_sha256": manifest_sha,
+        "commit": manifest["commit"],
+        "gate": fails[fail_id]["gate"],
+        "waives": fail_id,
+        "reason": reason.strip(),
+        "waived_by": by.strip(),
+        "date_utc": date_utc or utc_now_iso(),
+    }
+    _append_results_line(resolve_results_path(rc_path, manifest), entry)
+    return entry
 
 
 def entry_counts(e: dict[str, Any]) -> bool:
@@ -848,16 +895,26 @@ def entry_counts(e: dict[str, Any]) -> bool:
 
 def rc_status(rc_path: Path) -> dict[str, Any]:
     """Fold results.jsonl into a per-cutover-gate qualification verdict (fail-closed)."""
-    manifest, manifest_sha, entries, rejected = read_results(rc_path)
+    manifest, manifest_sha, all_entries, rejected = read_results(rc_path)
+    entries = [e for e in all_entries if not is_waiver(e)]
+    # Fail-closed (supervisor 2026-12-08): every FAIL recorded on the RC, on any
+    # gate, blocks until a waiver names it. No PASS before or after erases it.
+    # INCOMPLETE (preemption, harness gap) is shown but does not block.
+    waivers = {e.get("waives"): e for e in all_entries if is_waiver(e)}
+    fails = [{"id": entry_id(e), "gate": e.get("gate"), "log_ref": e.get("log_ref"), "date_utc": e.get("date_utc"),
+              "waived": entry_id(e) in waivers,
+              "waiver_reason": (waivers.get(entry_id(e)) or {}).get("reason")}
+             for e in entries if e.get("verdict") == "FAIL"]
+    unwaived = [f for f in fails if not f["waived"]]
     gates: dict[str, Any] = {}
     for gate, (source, need) in CUTOVER_GATES.items():
         mine = [e for e in entries if e.get("gate") == source]
         counting = [e for e in mine if entry_counts(e)]
         latest = mine[-1] if mine else None
-        # A later non-PASS result does not erase earlier passes, but it is shown:
-        # the operator must explain it before cutover.
+        gate_unwaived = [f["id"] for f in unwaived if f["gate"] == source]
         gates[gate] = {
-            "qualified": len(counting) >= need,
+            "qualified": len(counting) >= need and not gate_unwaived,
+            "unwaived_fails": gate_unwaived,
             "counting_passes": len(counting),
             "required_passes": need,
             "runs": len(mine),
@@ -870,6 +927,8 @@ def rc_status(rc_path: Path) -> dict[str, Any]:
     other = sorted({str(e.get("gate")) for e in entries} - {src for src, _ in CUTOVER_GATES.values()})
     missing = [g for g, v in gates.items() if not v["qualified"]]
     blockers = list(rejected)
+    blockers += [f"unwaived FAIL {f['id']} on {f['gate']} ({f['log_ref']}): rerun cannot erase it; "
+                 f"needs `rc.py waive` by the supervisor" for f in unwaived]
     if "workspace_tests" not in manifest:
         blockers.append("manifest has no non-root full-workspace test evidence (cut --workspace-evidence)")
     if manifest["builder"] == "pre-built":
@@ -888,6 +947,7 @@ def rc_status(rc_path: Path) -> dict[str, Any]:
         "rejected_result_lines": rejected,
         "gates": gates,
         "informative_gates": other,
+        "fails": fails,
     }
 
 
@@ -987,6 +1047,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_waive(args: argparse.Namespace) -> int:
+    entry = record_waiver(Path(args.rc), args.fail_id, args.reason, args.by)
+    print(json.dumps(entry, indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_record(args: argparse.Namespace) -> int:
     vb = [b.strip() for b in args.verified_binaries.split(",") if b.strip()] if args.verified_binaries else None
     entry = record_gate_result(
@@ -1050,6 +1116,12 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Record a nightly-conformance run dir as conformance-70-run / conformance-100-run")
     rcf.add_argument("--rc", required=True, help="Path to RC manifest.json")
     rcf.add_argument("--run-dir", required=True, help="nightly/<date>-<sha8> dir (META, results.json, SHA256SUMS)")
+
+    w = sub.add_parser("waive", help="Supervisor only: waive ONE recorded FAIL (by its `status` fails[].id) with a reason")
+    w.add_argument("--rc", required=True, help="Path to RC manifest.json")
+    w.add_argument("--fail-id", required=True, help="16-hex id of the FAIL entry, from `status` fails[]")
+    w.add_argument("--reason", required=True, help="Why this FAIL does not block cutover (>= 20 chars)")
+    w.add_argument("--by", required=True, help="Who decided the waiver (the supervisor)")
     return p
 
 
@@ -1067,6 +1139,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status(args)
         if args.command == "record-conformance":
             return cmd_record_conformance(args)
+        if args.command == "waive":
+            return cmd_waive(args)
         raise RcError(f"unknown command: {args.command!r}")
     except RcError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
