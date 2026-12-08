@@ -3546,15 +3546,18 @@ mod tests {
         let store = open_ephemeral_store();
         let apf = Arc::new(ApfController::with_bootstrap(rk_apf::ApfConfig::default()));
         let pipeline = Arc::new(ApiPipeline::new(store.clone()));
-        let admin_id = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
         let mut good = rk_api_admissionregistration::ValidatingAdmissionPolicy::default();
         good.metadata.name = "good".to_owned();
-        pipeline
-            .create::<rk_api_admissionregistration::ValidatingAdmissionPolicy>(
-                "",
-                good,
-                &rk_apiserver::WriteOpts::new(&admin_id, false),
-            )
+        let mut good_raw = Vec::new();
+        {
+            use rk_apiserver::ApiKind as _;
+            good.stamp_type_meta();
+            good.encode_for_storage(&mut good_raw)
+                .expect("encode decodable policy");
+        }
+        let good_key = VALIDATINGADMISSIONPOLICIES.key("", "good");
+        store
+            .txn(TxnRequest::put(good_key.clone().into_bytes(), good_raw))
             .await
             .expect("seed decodable policy");
         let corrupt_key = VALIDATINGADMISSIONPOLICIES.key("", "corrupt");
@@ -3625,7 +3628,6 @@ mod tests {
         }
         let (code, _, text) = send_h2(addr, "GET", &format!("{cms}/cm"), &admin, b"").await;
         assert_eq!(code, 404, "reads stay open, nothing was written: {text}");
-        let good_key = VALIDATINGADMISSIONPOLICIES.key("", "good");
         assert!(
             store
                 .get(good_key.as_bytes(), None)
