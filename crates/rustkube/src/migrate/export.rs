@@ -656,27 +656,23 @@ impl ExportPlanner<'_> {
         }
     }
 
-    fn process_builtin(&mut self, kv: &ExportKv, key: &str, def: &ResourceDef) {
-        let rest = key.get(def.prefix.len()..).unwrap_or_default();
-        let (ns, name) = match split_rest(rest, def.namespaced) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.reject(key, e, false);
-                return;
-            }
-        };
-        let out_value = match def.id {
-            ResourceId::Secrets => {
-                let Some(v) = self.process_secret(kv, key, ns, name) else {
-                    return;
-                };
-                v
-            }
+    /// Converts one built-in object into its upstream storage value, or
+    /// records the reject / skip and returns `None`.
+    fn builtin_value(
+        &mut self,
+        kv: &ExportKv,
+        key: &str,
+        def: &ResourceDef,
+        ns: &str,
+        name: &str,
+    ) -> Option<Vec<u8>> {
+        Some(match def.id {
+            ResourceId::Secrets => self.process_secret(kv, key, ns, name)?,
             ResourceId::ClusterTrustBundles => match export_ctb(&kv.value) {
                 Ok((val, meta, converted)) => {
                     if let Err(e) = check_meta(&meta, ns, name) {
                         self.reject(key, e, false);
-                        return;
+                        return None;
                     }
                     if converted {
                         self.report.converted_ctbs.push(name.to_owned());
@@ -685,7 +681,7 @@ impl ExportPlanner<'_> {
                 }
                 Err(e) => {
                     self.reject(key, e, false);
-                    return;
+                    return None;
                 }
             },
             ResourceId::HorizontalPodAutoscalers | ResourceId::HorizontalPodAutoscalersV2 => {
@@ -693,7 +689,7 @@ impl ExportPlanner<'_> {
                     Ok((val, meta, converted)) => {
                         if let Err(e) = check_meta(&meta, ns, name) {
                             self.reject(key, e, false);
-                            return;
+                            return None;
                         }
                         if converted {
                             self.report.converted_hpas.push(format!("{ns}/{name}"));
@@ -702,7 +698,7 @@ impl ExportPlanner<'_> {
                     }
                     Err(e) => {
                         self.reject(key, e, false);
-                        return;
+                        return None;
                     }
                 }
             }
@@ -710,7 +706,7 @@ impl ExportPlanner<'_> {
                 Ok((val, meta, converted)) => {
                     if let Err(e) = check_meta(&meta, ns, name) {
                         self.reject(key, e, false);
-                        return;
+                        return None;
                     }
                     if let Some(info) = converted {
                         self.report.converted_local_pvs.push(info);
@@ -719,24 +715,24 @@ impl ExportPlanner<'_> {
                 }
                 Err(e) => {
                     self.reject(key, e, true);
-                    return;
+                    return None;
                 }
             },
             ResourceId::ApiServices => match decode_typed::<APIService>(&kv.value) {
                 Ok((svc, d)) => {
                     if let Err(e) = check_meta(&d.meta, ns, name) {
                         self.reject(key, e, false);
-                        return;
+                        return None;
                     }
                     if let Some(reason) = server_managed_api_service(&svc) {
                         self.skip(key, reason);
-                        return;
+                        return None;
                     }
                     d.value
                 }
                 Err(e) => {
                     self.reject(key, e, false);
-                    return;
+                    return None;
                 }
             },
             ResourceId::StorageClasses => match decode_typed::<StorageClass>(&kv.value) {
@@ -746,32 +742,46 @@ impl ExportPlanner<'_> {
                             key,
                             "StorageClass uses RustKube-only local.csi.rustkube.io provisioner",
                         );
-                        return;
+                        return None;
                     }
                     if let Err(e) = check_meta(&d.meta, ns, name) {
                         self.reject(key, e, false);
-                        return;
+                        return None;
                     }
                     d.value
                 }
                 Err(e) => {
                     self.reject(key, e, false);
-                    return;
+                    return None;
                 }
             },
             _ => match decode_builtin(def.id, &kv.value) {
                 Ok(d) => {
                     if let Err(e) = check_meta(&d.meta, ns, name) {
                         self.reject(key, e, false);
-                        return;
+                        return None;
                     }
                     d.value
                 }
                 Err(e) => {
                     self.reject(key, e, false);
-                    return;
+                    return None;
                 }
             },
+        })
+    }
+
+    fn process_builtin(&mut self, kv: &ExportKv, key: &str, def: &ResourceDef) {
+        let rest = key.get(def.prefix.len()..).unwrap_or_default();
+        let (ns, name) = match split_rest(rest, def.namespaced) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.reject(key, e, false);
+                return;
+            }
+        };
+        let Some(out_value) = self.builtin_value(kv, key, def, ns, name) else {
+            return;
         };
         let out_value = if def.id == ResourceId::Secrets {
             out_value
