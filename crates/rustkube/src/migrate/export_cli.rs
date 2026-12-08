@@ -29,7 +29,10 @@ usage:
   export-snapshot converts a verified RustKube RKSNAP archive into a K3s-restorable
   etcd v3 bbolt snapshot (with 32-byte SHA-256 trailer) plus a sidecar integrity
   manifest (<FILE>.manifest.json) for `k3s server --cluster-reset
-  --cluster-reset-restore-path <FILE>`.
+  --cluster-reset-restore-path <FILE>`. Both are published as one generation in
+  <FILE>.d/ (single commit point: the <FILE>.d/current link); <FILE> and the
+  manifest are symlinks through it, so they always name the same pair (copy
+  with `cp -L` / `rsync -L`).
 
       --out FILE                    target etcd v3 snapshot path (required unless --dry-run)
       --manifest FILE               integrity manifest path (default: <FILE>.manifest.json)
@@ -49,7 +52,7 @@ usage:
       --target-key-name NAME        key name in k8s:enc:<provider>:v1:<NAME>: prefix (default: key1)
       --k3s-bootstrap-from FILE     optional pre-cutover K3s etcd snapshot to copy /bootstrap/* keys
       --dry-run                     read, convert, encode and self-check; write nothing
-      --force                       replace existing --out / --manifest files atomically
+      --force                       republish over an existing --out / --manifest (atomically)
       --skip-rejects                export despite non-mandatory rejects (mandatory rejects always fail)
   -o, --output text|json            output format (default text)
 
