@@ -73,6 +73,9 @@ pub enum ReadConsistency {
     Serializable,
 }
 
+/// [`HaStoreConfig::on_poison`]: told once why a stopped replica stopped.
+pub type PoisonHook = Option<fn(&str)>;
+
 /// Store configuration.
 #[derive(Clone, Debug)]
 pub struct HaStoreConfig {
@@ -91,7 +94,7 @@ pub struct HaStoreConfig {
     pub observer: Option<RaftObserver>,
     /// Called once, on the event-loop thread, with [`Replica::poison_reason`] when the
     /// replica stops after a fatal error, so a stop is never silent (the server logs it).
-    pub on_poison: Option<fn(&str)>,
+    pub on_poison: PoisonHook,
 }
 
 impl HaStoreConfig {
@@ -172,7 +175,7 @@ struct Shared {
     poisoned: AtomicBool,
     /// [`Replica::poison_reason`], published once the replica stopped.
     poison_reason: Mutex<Option<String>>,
-    on_poison: Option<fn(&str)>,
+    on_poison: PoisonHook,
     slot: MvccSlot,
     leader: AtomicU64,
     term: AtomicU64,
@@ -527,7 +530,7 @@ impl HaRaftStore {
     /// Non-generic half of [`Self::open`]: the loop queue, the shared state and the
     /// transport's inbound callback.
     fn channels(
-        (queue_capacity, read_consistency, on_poison): (usize, ReadConsistency, Option<fn(&str)>),
+        (queue_capacity, read_consistency, on_poison): (usize, ReadConsistency, PoisonHook),
         replica: &Replica,
     ) -> (Arc<Shared>, SyncSender<Cmd>, Receiver<Cmd>, Inbound) {
         let capacity = queue_capacity.max(1);
