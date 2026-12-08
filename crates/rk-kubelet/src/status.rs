@@ -2088,7 +2088,7 @@ mod tests {
             app: vec![ContainerView {
                 spec: ctr("c"),
                 current: Some(info(ContainerRunState::Running, None)),
-                allocated: Some(BTreeMap::from([("cpu".to_owned(), quantity("1"))])),
+                allocated: Some(BTreeMap::from([("memory".to_owned(), quantity("1024"))])),
                 ..ContainerView::default()
             }],
             ..PodStatusInput::default()
@@ -2108,17 +2108,22 @@ mod tests {
             s1.conditions[0].last_transition_time
         );
 
-        input.app[0].allocated = Some(BTreeMap::from([("cpu".to_owned(), quantity("1000m"))]));
+        // Numerically equal, different text: `"1024"` (DecimalSI) vs `"1Ki"`
+        // (BinarySI). (`"1000m"` would not do: it parses to the canonical `"1"`.)
+        input.app[0].allocated = Some(BTreeMap::from([("memory".to_owned(), quantity("1Ki"))]));
+        assert_eq!(quantity("1024"), quantity("1Ki"));
         let s2 = memo.compute(&pod, input.clone(), next_second);
-        assert_eq!(memo.hits(), 1, "\"1\" -> \"1000m\" recomputes");
+        assert_eq!(memo.hits(), 1, "\"1024\" -> \"1Ki\" recomputes");
+        assert_eq!(s2, compute_pod_status(&pod, &input, next_second));
         let text = |s: &v1::PodStatus| {
             s.container_statuses[0]
                 .allocated_resources
                 .as_ref()
-                .and_then(|m| m.get("cpu"))
+                .and_then(|m| m.get("memory"))
                 .map(|q| q.as_str().to_owned())
         };
-        assert_eq!(text(&s2).as_deref(), Some("1000m"));
+        assert_eq!(text(&s1).as_deref(), Some("1024"));
+        assert_eq!(text(&s2).as_deref(), Some("1Ki"));
     }
 
     #[test]
