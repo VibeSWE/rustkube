@@ -113,11 +113,20 @@ struct RuleSet {
     urls: Span,
 }
 
+/// A binding as published: its spec (cold-path reason text) and the rule set
+/// it resolved to, or the upstream resolution / validation message.
+///
+/// The message is a `Box<str>` (16 B, exact length, no spare capacity)
+/// rather than a `String`: it is never mutated after the build, and the
+/// `Ok(set)` variant fits beside the box's non-null pointer niche, so the
+/// field shrinks from 24 to 16 bytes per binding.
 #[derive(Clone, Debug)]
 struct BindingRecord {
     spec: BindingSpec,
-    target: Result<u32, String>,
+    target: Result<u32, Box<str>>,
 }
+
+const _: () = assert!(core::mem::size_of::<Result<u32, Box<str>>>() <= 16);
 
 /// Sorted role-table key (`Role`/`ClusterRole`, namespace, name), ordered by
 /// field so a binary search over `&str` components never allocates.
@@ -449,10 +458,11 @@ impl SnapshotBuilder {
         let mut rejected = 0usize;
         for spec in specs {
             let target = match spec.validate() {
-                Ok(_) => resolve_role_ref(&roles, &spec.role_ref, spec.scope_namespace()),
+                Ok(_) => resolve_role_ref(&roles, &spec.role_ref, spec.scope_namespace())
+                    .map_err(String::into_boxed_str),
                 Err(e) => {
                     rejected += 1;
-                    Err(invalid_binding(&spec, &e))
+                    Err(invalid_binding(&spec, &e).into_boxed_str())
                 }
             };
             if let Ok(set) = target {
@@ -1134,7 +1144,7 @@ impl RbacSnapshot {
             }
             match &b.target {
                 Ok(set) => out.rules.extend(self.set_rules(*set)),
-                Err(e) => out.errors.push(e.clone()),
+                Err(e) => out.errors.push(String::from(&**e)),
             }
         }
         out
@@ -1187,7 +1197,7 @@ impl RbacSnapshot {
                         };
                     }
                 }
-                Err(e) => errors.push(e.clone()),
+                Err(e) => errors.push(String::from(&**e)),
             }
         }
         let reason = if errors.is_empty() {
