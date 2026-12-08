@@ -435,6 +435,20 @@ fn run_store_delete_key(cfg: &StoreDeleteKeyConfig) -> ExitCode {
     }
 }
 
+/// Raises the soft `RLIMIT_NOFILE` to the hard limit before a long-running
+/// command opens its listeners (see [`rustkube_server_single::rlimit`]).
+fn raise_nofile_limit() {
+    #[cfg(unix)]
+    match rustkube_server_single::rlimit::raise_nofile_limit() {
+        Some(r) => rustkube_server_single::log::info("process", "rlimit-nofile", r.detail()),
+        None => rustkube_server_single::log::warn(
+            "process",
+            "rlimit-nofile",
+            "setrlimit failed; keeping the inherited soft limit",
+        ),
+    }
+}
+
 fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
@@ -480,6 +494,7 @@ fn main() -> ExitCode {
         }
         Command::StoreDeleteKey(cfg) => run_store_delete_key(&cfg),
         Command::RunSingleNode(cfg) => {
+            raise_nofile_limit();
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
             match build_runtime(workers) {
                 Ok(rt) => rt.block_on(run_single_node(cfg)),
@@ -490,10 +505,13 @@ fn main() -> ExitCode {
             Ok(rt) => rt.block_on(run_reseal(&cfg)),
             Err(code) => code,
         },
-        Command::RunHaVoter(cfg) => match build_runtime(2) {
-            Ok(rt) => rt.block_on(run_ha_voter(cfg)),
-            Err(code) => code,
-        },
+        Command::RunHaVoter(cfg) => {
+            raise_nofile_limit();
+            match build_runtime(2) {
+                Ok(rt) => rt.block_on(run_ha_voter(cfg)),
+                Err(code) => code,
+            }
+        }
         Command::HaPki {
             out,
             voters,
