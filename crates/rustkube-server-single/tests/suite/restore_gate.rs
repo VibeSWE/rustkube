@@ -9,6 +9,10 @@
 //! 3. A multi-voter restore started as an HA cluster: voter 1 refuses before writing
 //!    (no `ha/` replica), and the restored checkpoint and manifest are untouched.
 //!
+//! F-064: a restored dir whose restore checkpoint was compacted past and pruned (two
+//! later checkpoints, retention 2) restarts on the shipped server through the
+//! "continues the restored cluster" verification and serves the marker.
+//!
 //! F-061: while a sibling snapshot operation holds the restore parent's `flock`, the
 //! shipped server waits (bounded) instead of failing startup; a `SIGTERM` during the
 //! wait exits cleanly before bootstrap, and releasing the lock lets it become ready.
@@ -17,12 +21,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use rk_raft_store::RaftConfig;
+use rk_raft_store::{RaftConfig, RaftStore};
 use rk_raft_store_snapshot::{
     CHECKPOINT_SUBDIR, DataDirOptions, MANIFEST_FILE, RestoreOptions, SaveOptions,
-    parse_initial_cluster, restore_all_voters, save_data_dir,
+    open_restored_single_voter, parse_initial_cluster, restore_all_voters, save_data_dir,
 };
-use rk_wal::{SyncChoice, SyncMode};
+use rk_store_api::{KvStore as _, Revision, TxnRequest};
+use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
 use tempfile::TempDir;
 
 use super::compaction::{AdminTls, ShippedServer};
@@ -286,5 +291,86 @@ async fn f061_restored_single_node_waits_for_a_sibling_snapshot_lock() {
     ))
     .await;
     assert_eq!(status, 200, "restored marker: {body}\n{}", server.log());
+    server.stop().await;
+}
+
+async fn put(store: &RaftStore, key: &str) -> Revision {
+    store
+        .txn(TxnRequest::put(key.to_owned(), "x".to_owned()))
+        .await
+        .unwrap()
+        .committed_rev()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f064_restored_dir_restarts_after_its_restore_checkpoint_was_pruned() {
+    let root = TempDir::new().unwrap();
+    let snap = acked_marker_archive(root.path()).await;
+    let one = parse_initial_cluster("n1=https://127.0.0.1:2380").unwrap();
+    let parent = root.path().join("restored");
+    restore_all_voters(&snap, &one, &parent, &RestoreOptions::default()).unwrap();
+    let dir = parent.join("n1");
+    let restore_ckpts: Vec<String> = checkpoint_files(&dir).into_iter().map(|c| c.0).collect();
+    assert_eq!(restore_ckpts.len(), 1, "{restore_ckpts:?}");
+
+    // Run 1 on the shipped server (the restore checkpoint is still the newest).
+    ShippedServer::start(&dir, &NO_COMPACTION)
+        .await
+        .stop()
+        .await;
+
+    // A long-running deployment, condensed: compact through the head, then two later
+    // checkpoints; retention 2 prunes the restore checkpoint. Keys stay outside
+    // `/registry` so no server cache ever decodes them.
+    let mut wal = LinuxStoreConfig::new(dir.join("store").join("wal"));
+    wal.geometry = Geometry {
+        segment_len: 4 << 20,
+        slots: 4,
+    };
+    wal.sync = SyncChoice::Fixed(SyncMode::BufferedFdatasync);
+    wal.allow_volatile = true;
+    let cfg = RaftConfig {
+        checkpoint_every_entries: 0,
+        retain_checkpoints: 2,
+        ..RaftConfig::default()
+    };
+    let (_manifest, store, _report) = open_restored_single_voter(&dir, wal, cfg).unwrap();
+    for i in 0..4 {
+        put(&store, &format!("/f064/filler-{i}")).await;
+    }
+    let head = put(&store, "/f064/head").await;
+    assert!(store.compact(head).await.unwrap() >= head);
+    store.checkpoint().await.unwrap();
+    put(&store, "/f064/after-first-checkpoint").await;
+    store.checkpoint().await.unwrap();
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .unwrap();
+    let now: Vec<String> = checkpoint_files(&dir).into_iter().map(|c| c.0).collect();
+    assert_eq!(now.len(), 2, "{now:?}");
+    assert!(
+        restore_ckpts.iter().all(|c| !now.contains(c)),
+        "restore checkpoint not pruned: {now:?}"
+    );
+
+    // Run 2: the shipped restart verifies the continuation and serves the marker.
+    let server = ShippedServer::start(&dir, &NO_COMPACTION).await;
+    let tls = AdminTls::load(&dir);
+    let (status, body) = Box::pin(super::raw_https_get(
+        server.addr,
+        &format!("{CMS}/{MARKER}"),
+        &tls.ca,
+        tls.auth(),
+    ))
+    .await;
+    assert_eq!(
+        status,
+        200,
+        "marker after pruning: {body}\n{}",
+        server.log()
+    );
+    let cm: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cm["data"]["k"], "acked");
     server.stop().await;
 }
