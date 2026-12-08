@@ -843,22 +843,33 @@ impl KmsEnvelopeTransformer {
         // never renew the caller's `kms_wait_timeout` budget.
         let deadline = Instant::now().checked_add(self.opts.kms_wait_timeout);
         let dek = self.active_dek(deadline)?;
-        let mut data =
-            Vec::with_capacity(envelope::INFO_LEN + NONCE_LEN + plaintext.len() + TAG_LEN);
-        envelope::seal_seed(&dek.seed, storage_key, plaintext, &mut data)?;
+        // `encryptedData` (`info || nonce || ciphertext || tag`) is sealed straight
+        // into `out` behind its field-1 header: no intermediate ciphertext buffer and
+        // no second copy. The bytes equal `prefix || envelope::encode(..)`. The one
+        // up-front reservation covers the whole envelope, so `out` is never
+        // reallocated while it holds plaintext.
+        let data_len = envelope::INFO_LEN + NONCE_LEN + plaintext.len() + TAG_LEN;
         out.reserve(
             self.prefix.len()
-                + envelope::encoded_len_hint(
-                    data.len(),
-                    &dek.key_id,
-                    &dek.wrapped,
-                    &dek.annotations,
-                ),
+                + envelope::encoded_len_hint(data_len, &dek.key_id, &dek.wrapped, &dek.annotations),
         );
+        let start = out.len();
         out.extend_from_slice(&self.prefix);
-        envelope::encode(
+        envelope::put_data_field_header(out, data_len);
+        let data_start = out.len();
+        let sealed = envelope::seal_seed(&dek.seed, storage_key, plaintext, out).and_then(|()| {
+            if out.len().checked_sub(data_start) == Some(data_len) {
+                Ok(())
+            } else {
+                Err(err(KmsErrorKind::EncryptFailed, "sealed data length"))
+            }
+        });
+        if let Err(e) = sealed {
+            out.truncate(start);
+            return Err(e);
+        }
+        envelope::encode_after_data(
             out,
-            &data,
             &dek.key_id,
             &dek.wrapped,
             &dek.annotations,
@@ -1385,6 +1396,55 @@ mod tests {
         }
         let digest = fnv1a64(&all);
         assert_eq!(digest, GOLDEN, "rk-aead v1 frames digest {digest:#018x}");
+    }
+
+    /// crate-perf: the KMS write path seals `encryptedData` straight into the output
+    /// buffer. Every stored value (appended after existing bytes, payloads crossing
+    /// the 1- / 2- / 3-byte length-varint boundaries) must equal the reference
+    /// `prefix || envelope::encode(..)` of its own decoded fields, carry exactly the
+    /// announced `encryptedData` length, and open under the production read path.
+    #[test]
+    fn kms_in_place_seal_matches_reference_encode() {
+        let provider: Arc<dyn KmsProvider> = Arc::new(
+            LocalKms::new(
+                "key-v1",
+                SecretKey::from_bytes([9; 32]),
+                AeadAlgorithm::Aes256Gcm,
+            )
+            .unwrap(),
+        );
+        let t = KmsEnvelopeTransformer::new("eq", provider, KmsEnvelopeOptions::default()).unwrap();
+        let storage_key: &[u8] = b"/registry/secrets/ns/eq";
+        for len in [
+            0usize, 1, 15, 16, 67, 68, 127, 128, 4096, 16_323, 16_324, 70_000,
+        ] {
+            let plaintext = vec![0xA5u8; len];
+            let mut out = b"keep".to_vec();
+            t.encrypt_into(storage_key, &plaintext, &mut out).unwrap();
+            assert_eq!(&out[..4], b"keep");
+            let stored = &out[4..];
+            assert!(stored.starts_with(&t.prefix));
+            let o = envelope::decode(&stored[t.prefix.len()..]).unwrap();
+            assert_eq!(
+                o.encrypted_data.len(),
+                envelope::INFO_LEN + NONCE_LEN + len + TAG_LEN
+            );
+            let mut reference = t.prefix.to_vec();
+            envelope::encode(
+                &mut reference,
+                o.encrypted_data,
+                o.key_id,
+                o.encrypted_dek_source,
+                &o.annotations_map(),
+                o.dek_source_type,
+            );
+            assert_eq!(stored, reference.as_slice(), "len {len}");
+            let (plain, stale) = t
+                .decrypt_inner(storage_key, stored, true, StaleAgainst::Published)
+                .unwrap();
+            assert_eq!(plain.as_slice(), plaintext.as_slice());
+            assert!(!stale);
+        }
     }
 
     /// Astra R4 P1-3: a write-path leader publishes a healthy `Status` (and installs a

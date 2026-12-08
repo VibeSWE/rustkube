@@ -418,6 +418,10 @@ fn decode_map_entry(mut raw: &[u8]) -> Result<(&str, &[u8]), KmsError> {
 }
 
 /// Appends `EncryptedObject` (ascending fields, sorted map, enum omitted when zero).
+///
+/// Reference encoder (tests): the write path emits the same bytes in place via
+/// `put_data_field_header` + sealed payload + `encode_after_data`.
+#[cfg(test)]
 pub(crate) fn encode(
     out: &mut Vec<u8>,
     encrypted_data: &[u8],
@@ -426,7 +430,28 @@ pub(crate) fn encode(
     annotations: &Annotations,
     ty: DekSourceType,
 ) {
-    put_len_field(out, 1, encrypted_data);
+    put_data_field_header(out, encrypted_data.len());
+    out.extend_from_slice(encrypted_data);
+    encode_after_data(out, key_id, encrypted_dek_source, annotations, ty);
+}
+
+/// Appends the `encryptedData` (field 1) tag and length for a `data_len`-byte payload.
+/// The caller appends exactly `data_len` payload bytes next and then
+/// [`encode_after_data`]: together byte-identical to the reference `encode`.
+pub(crate) fn put_data_field_header(out: &mut Vec<u8>, data_len: usize) {
+    put_varint(out, (1 << 3) | WT_LEN);
+    put_varint(out, data_len as u64);
+}
+
+/// Appends every `EncryptedObject` field after `encryptedData` (fields 2..=5, sorted
+/// map, enum omitted when zero).
+pub(crate) fn encode_after_data(
+    out: &mut Vec<u8>,
+    key_id: &str,
+    encrypted_dek_source: &[u8],
+    annotations: &Annotations,
+    ty: DekSourceType,
+) {
     put_len_field(out, 2, key_id.as_bytes());
     put_len_field(out, 3, encrypted_dek_source);
     for (k, v) in annotations {
