@@ -146,6 +146,28 @@ pub struct PvAdoptionIssue {
     pub reason: String,
 }
 
+/// A K3s `helm.cattle.io` `HelmChart` / `HelmChartConfig` object: imported, but
+/// nothing processes it after cutover (RustKube runs no Helm controller), so the
+/// release keeps running and upgrades must go through `helm` directly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelmChartItem {
+    /// `HelmChart` or `HelmChartConfig`.
+    pub kind: String,
+    /// Namespace.
+    pub namespace: String,
+    /// Name.
+    pub name: String,
+    /// `spec.chart` (empty for a `HelmChartConfig`).
+    pub chart: String,
+    /// `spec.version` (may be empty).
+    pub version: String,
+    /// `spec.repo` (may be empty).
+    pub repo: String,
+}
+
+/// The API group of K3s's Helm controller objects.
+pub const HELM_CATTLE_GROUP: &str = "helm.cattle.io";
+
 /// What the planner did, per category.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
@@ -178,6 +200,9 @@ pub struct Report {
     /// F-036: PVs carrying a verified `rustkube.io/exported-local-pv` marker,
     /// restored to their `local.csi.rustkube.io` CSI form (sorted).
     pub restored_exported_pvs: Vec<String>,
+    /// Imported K3s `HelmChart` / `HelmChartConfig` objects (cutover warning only;
+    /// sorted by namespace/name).
+    pub helm_charts: Vec<HelmChartItem>,
     /// Added to every source revision.
     pub revision_offset: u64,
     /// The bootstrap marker payload written (`in-progress`, or a RustKube source's
@@ -981,6 +1006,23 @@ impl Planner {
             .push(entry(new_key.into_bytes(), kv.value.clone(), c, m, v));
         self.report.custom_resources += 1;
         self.count(format!("{}.{}", crd.spec_plural, crd.group));
+        if crd.group == HELM_CATTLE_GROUP && matches!(kind, "HelmChart" | "HelmChartConfig") {
+            let spec = |f: &str| {
+                obj.get("spec")
+                    .and_then(|sp| sp.get(f))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            self.report.helm_charts.push(HelmChartItem {
+                kind: kind.to_owned(),
+                namespace: ns.to_owned(),
+                name: name.to_owned(),
+                chart: spec("chart"),
+                version: spec("version"),
+                repo: spec("repo"),
+            });
+        }
         Ok(())
     }
 
@@ -1149,6 +1191,9 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
         .pv_adoption_issues
         .sort_by(|a, b| a.name.cmp(&b.name));
     p.report.restored_exported_pvs.sort();
+    p.report
+        .helm_charts
+        .sort_by(|a, b| (&a.namespace, &a.name, &a.kind).cmp(&(&b.namespace, &b.name, &b.kind)));
     let compacted = if src.compacted_rev == 0 {
         0
     } else {
