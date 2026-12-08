@@ -1130,7 +1130,8 @@ enum Blocked {
 
 /// Writes queued jobs in order (dropping the ones a queued reset marker supersedes,
 /// [`superseded_jobs`]), publishes the watermark of everything written once
-/// (one sidecar publish per batch, not per job), then reports the batch. A `RingFull`
+/// (one watermark write per batch, not per job: an in-place mark-slot write, or a
+/// sidecar publish on a store without mark slots), then reports the batch. A `RingFull`
 /// is reported on **every** attempt that hits it — never suppressed while blocked — so
 /// each floor update or retry tick lets the replica release more (e.g. drop the older
 /// retained snapshot) or take the snapshot that frees the ring.

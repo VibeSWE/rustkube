@@ -30,13 +30,26 @@
 //! recovery or WAL compaction can drop the WAL record holding the newest hard state; the
 //! sidecar never regresses, so a recovered replica never forgets a vote it granted.
 //!
-//! **Durable log watermark:** the sidecar also holds the job's
-//! [`PersistJob::watermark`] — the log end `(term, index)` the replica made durable —
-//! published *after* the job is durable and *before* the job is reported
-//! ([`WalWriter::persist`], [`WalWriter::sync_watermark`]), so before any `AppendResp` or
-//! leader commit counts it. When `TruncateToPrefix` later drops an acknowledged suffix,
-//! recovery still knows it ([`Recovered::watermark`]): the replica then neither votes for
-//! a candidate behind it nor campaigns until the suffix is re-replicated.
+//! **Durable log watermark:** the job's [`PersistJob::watermark`] — the log end
+//! `(term, index)` the replica made durable — is made durable *after* the job is durable
+//! and *before* the job is reported ([`WalWriter::persist`],
+//! [`WalWriter::sync_watermark`]), so before any `AppendResp` or leader commit counts it.
+//! When `TruncateToPrefix` later drops an acknowledged suffix, recovery still knows it
+//! ([`Recovered::watermark`]): the replica then neither votes for a candidate behind it
+//! nor campaigns until the suffix is re-replicated.
+//!
+//! **Mark slots (design C, `crate::ha::durability`):** when the snapshot store holds
+//! them ([`CheckpointStore::supports_mark_slots`]), the per-batch watermark goes to a
+//! two-slot mark file instead of a sidecar republish: generation `g` is written **in
+//! place** into slot `g % 2` (`"WM" | version | g | mark | lineage | crc32c`), never into
+//! the slot holding the newest valid generation, so a torn write leaves the previous
+//! one intact. The first mark write precedes the first `"HK"` sidecar (the `"HL"` fields
+//! under a magic that makes the mark file **required**); from then on a deleted mark
+//! file, two corrupt slots, a slot of another format version, a slot of the other
+//! slot's generation parity or of a foreign lineage fail [`load_hard_state`] closed. The
+//! recovered watermark is `max(sidecar mark, newest valid slot)`, then raised to the
+//! recovered log end ([`WalWriter::adopt_recovered_tip`]). A store without mark slots
+//! keeps the sidecar republish (`"HL"` only, never `"HK"`).
 //!
 //! **Recovered tip:** a crash between a job's WAL commit and its watermark publish
 //! leaves the sidecar below the log replay recovers. Before
@@ -61,12 +74,13 @@
 //! `"HS"` record) is never mistaken for an un-upgraded pre-HA WAL, while a pre-HA
 //! store never has a sidecar at all.
 //!
-//! **One sidecar format:** `"HL"` is the only sidecar this (first-ever) HA release
-//! writes or reads. No released binary ever wrote another one — the shipped single-node
-//! `rk-raft-store-single` stores never have a sidecar — so any other magic (including
-//! the unreleased pre-lineage `"HV"` / `"HW"` drafts) is [`ErrorKind::CheckpointCorrupt`]
-//! at [`load_hard_state`], before the WAL is opened: a sidecar never decodes into
-//! lineage `0` by accident.
+//! **Sidecar formats:** `"HL"` and `"HK"` (the same fields; `"HK"` requires the mark
+//! file) are the only sidecars this (first-ever) HA release writes or reads. No released
+//! binary ever wrote another one — the shipped single-node `rk-raft-store-single` stores
+//! never have a sidecar — so any other magic (including the unreleased pre-lineage
+//! `"HV"` / `"HW"` drafts) is [`ErrorKind::CheckpointCorrupt`] at [`load_hard_state`],
+//! before the WAL is opened: a sidecar never decodes into lineage `0` by accident, and a
+//! binary that does not know `"HK"` refuses it instead of ignoring the mark file.
 
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
@@ -77,17 +91,26 @@ use rk_wal::{
     WalEngine, WalErrorKind, WalRecordKind,
 };
 
-use crate::checkpoint::CheckpointStore;
+use crate::checkpoint::{CheckpointStore, MARK_FILE_LEN, MARK_SLOT_LEN};
 use crate::codec::CodecError;
 use crate::error::{Error, ErrorKind, Result, codec_err, err, io_err, wal_err};
+use crate::ha::lineage;
 use crate::ha::log::{HaEntry, RaftLog};
 use crate::ha::node::{HardState, LogMark, PersistJob};
 use crate::ha::wire::{Rd, check_crc, put_u64, seal_crc};
 
 const HS_MAGIC: [u8; 2] = *b"HS";
 const MARK_MAGIC: [u8; 2] = *b"HM";
-/// The only sidecar format: `(term, vote, mark_term, mark_index, lineage)` (module docs).
+/// Sidecar format `(term, vote, mark_term, mark_index, lineage)` (module docs).
 const SIDE_MAGIC: [u8; 2] = *b"HL";
+/// The same fields, and the two-slot mark file is **required** ([`Sidecar::marks_required`]).
+const SIDE_MAGIC_MARKS: [u8; 2] = *b"HK";
+/// Magic of one mark slot record.
+const MARK_SLOT_MAGIC: [u8; 2] = *b"WM";
+/// The only mark-slot format version this build reads or writes (module docs).
+pub const MARK_SLOT_VERSION: u16 = 1;
+/// One mark slot record: magic, version, generation, mark term, mark index, lineage, CRC32C.
+const MARK_REC_LEN: usize = 2 + 2 + 4 * 8 + 4;
 
 /// Reserved snapshot-store index of the hard-state sidecar (never a snapshot index:
 /// snapshot listing and pruning skip it).
@@ -266,6 +289,11 @@ pub struct Sidecar {
     pub lineage_id: u64,
     /// `true` when a sidecar file was present on disk (as opposed to `NotFound`).
     pub present: bool,
+    /// The sidecar is an `"HK"` one: the two-slot mark file exists and is required, so a
+    /// missing or unreadable mark file fails the open (module docs).
+    pub marks_required: bool,
+    /// Newest valid mark-slot generation (`0`: no valid slot).
+    pub mark_generation: u64,
 }
 
 /// How [`WalWriter::open`] replays above the restored snapshot.
@@ -296,7 +324,11 @@ pub struct WalWriter<S: BlockStore> {
 
 fn encode_side(side: Sidecar) -> Vec<u8> {
     let mut out = Vec::with_capacity(48);
-    out.extend_from_slice(&SIDE_MAGIC);
+    out.extend_from_slice(if side.marks_required {
+        &SIDE_MAGIC_MARKS
+    } else {
+        &SIDE_MAGIC
+    });
     put_u64(&mut out, side.term);
     put_u64(&mut out, side.vote);
     put_u64(&mut out, side.watermark.term);
@@ -308,10 +340,15 @@ fn encode_side(side: Sidecar) -> Vec<u8> {
 
 fn decode_side(buf: &[u8]) -> core::result::Result<Sidecar, CodecError> {
     let mut r = Rd::new(check_crc(buf)?);
-    // `"HL"` only: no released binary wrote any other sidecar (module docs).
-    if r.take(2)? != SIDE_MAGIC {
+    // `"HL"` / `"HK"` only: no released binary wrote any other sidecar (module docs).
+    let magic = r.take(2)?;
+    let marks_required = if magic == SIDE_MAGIC_MARKS {
+        true
+    } else if magic == SIDE_MAGIC {
+        false
+    } else {
         return Err(CodecError::BadMagic);
-    }
+    };
     let term = r.u64()?;
     let vote = r.u64()?;
     let mark_term = r.u64()?;
@@ -324,7 +361,149 @@ fn decode_side(buf: &[u8]) -> core::result::Result<Sidecar, CodecError> {
         watermark: LogMark::at(mark_index, mark_term),
         lineage_id,
         present: true,
+        marks_required,
+        mark_generation: 0,
     })
+}
+
+/// One decoded mark slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkSlot {
+    /// Never written (all zero).
+    Empty,
+    /// Not a valid record: a torn in-flight write (or damage).
+    Torn,
+    /// A complete record of this build's version.
+    Valid {
+        generation: u64,
+        mark: LogMark,
+        lineage_id: u64,
+    },
+}
+
+fn encode_mark_slot(generation: u64, mark: LogMark, lineage_id: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MARK_REC_LEN);
+    out.extend_from_slice(&MARK_SLOT_MAGIC);
+    out.extend_from_slice(&MARK_SLOT_VERSION.to_le_bytes());
+    put_u64(&mut out, generation);
+    put_u64(&mut out, mark.term);
+    put_u64(&mut out, mark.index);
+    put_u64(&mut out, lineage_id);
+    seal_crc(&mut out, 0);
+    out
+}
+
+fn decode_mark_rec(body: &[u8]) -> core::result::Result<MarkSlot, CodecError> {
+    let mut r = Rd::new(body);
+    if r.take(2)? != MARK_SLOT_MAGIC || r.u16()? != MARK_SLOT_VERSION {
+        return Err(CodecError::BadMagic);
+    }
+    let generation = r.u64()?;
+    let term = r.u64()?;
+    let index = r.u64()?;
+    let lineage_id = r.u64()?;
+    r.finish()?;
+    if generation == 0 {
+        return Err(CodecError::BadMagic);
+    }
+    Ok(MarkSlot::Valid {
+        generation,
+        mark: LogMark::at(index, term),
+        lineage_id,
+    })
+}
+
+/// Decodes one slot. A slot carrying the mark magic with another nonzero version is
+/// [`ErrorKind::UnsupportedFormat`] before its checksum is looked at: a torn write of
+/// this build's record only ever mixes it with zeros or an older record of the same
+/// version, so another version was written by another binary — never guess.
+fn decode_mark_slot(slot: &[u8]) -> Result<MarkSlot> {
+    if slot.iter().all(|&b| b == 0) {
+        return Ok(MarkSlot::Empty);
+    }
+    let mut probe = Rd::new(slot);
+    if let (Ok(magic), Ok(version)) = (probe.take(2), probe.u16()) {
+        if magic == MARK_SLOT_MAGIC && version != 0 && version != MARK_SLOT_VERSION {
+            return Err(err(
+                ErrorKind::UnsupportedFormat,
+                "hard-state mark slot was written in another format version (a newer \
+                 RustKube); refusing to start (nothing modified)",
+            ));
+        }
+    }
+    let Some(rec) = slot.get(..MARK_REC_LEN) else {
+        return Ok(MarkSlot::Torn);
+    };
+    Ok(check_crc(rec)
+        .and_then(decode_mark_rec)
+        .unwrap_or(MarkSlot::Torn))
+}
+
+/// Resolves the two mark slots against the sidecar `side` (module docs): the newest
+/// valid generation and its mark. Fails closed on a mark file the sidecar requires but
+/// that is missing or holds no valid slot, on two corrupt slots, on a wrong length, on a
+/// slot holding the other slot's generation parity and on a foreign lineage.
+fn load_marks(ckpts: &mut dyn CheckpointStore, side: &Sidecar) -> Result<(u64, Option<LogMark>)> {
+    let corrupt = |detail: &'static str| err(ErrorKind::CheckpointCorrupt, detail);
+    if !ckpts.supports_mark_slots() {
+        if side.marks_required {
+            return Err(corrupt(
+                "hard-state sidecar requires mark slots this snapshot store cannot hold",
+            ));
+        }
+        return Ok((0, None));
+    }
+    let file = ckpts
+        .read_mark_slots()
+        .map_err(|e| io_err("read hard-state mark slots", e))?;
+    let Some(file) = file else {
+        if side.marks_required {
+            return Err(corrupt(
+                "hard-state mark file is missing (deleted?) but the sidecar requires it",
+            ));
+        }
+        return Ok((0, None));
+    };
+    if file.len() != MARK_FILE_LEN {
+        return Err(corrupt("hard-state mark file has the wrong length"));
+    }
+    let (first, second) = file.split_at(MARK_SLOT_LEN);
+    let slots = [decode_mark_slot(first)?, decode_mark_slot(second)?];
+    let mut best: Option<(u64, LogMark)> = None;
+    let mut torn = 0u8;
+    for (at, slot) in (0u64..).zip(slots) {
+        match slot {
+            MarkSlot::Empty => {}
+            MarkSlot::Torn => torn += 1,
+            MarkSlot::Valid {
+                generation,
+                mark,
+                lineage_id,
+            } => {
+                if generation % 2 != at {
+                    return Err(corrupt(
+                        "hard-state mark slot holds a generation of the other slot",
+                    ));
+                }
+                if lineage::conflicts(lineage_id, side.lineage_id) {
+                    return Err(corrupt(
+                        "hard-state mark slot and sidecar disagree on the cluster lineage",
+                    ));
+                }
+                if best.is_none_or(|(g, _)| generation > g) {
+                    best = Some((generation, mark));
+                }
+            }
+        }
+    }
+    match best {
+        Some((generation, mark)) => Ok((generation, Some(mark))),
+        None if torn == 2 => Err(corrupt("both hard-state mark slots are corrupt")),
+        None if side.marks_required => Err(corrupt(
+            "hard-state mark file holds no valid slot but the sidecar requires one",
+        )),
+        None => Ok((0, None)),
+    }
 }
 
 /// How many leading jobs of a writer queue a later queued snapshot reset marker
@@ -344,12 +523,18 @@ pub fn superseded_jobs<'a>(queue: impl IntoIterator<Item = &'a PersistJob>) -> u
 /// decode failure is fatal: a replica that cannot prove which vote it granted (or which
 /// log it acknowledged) must not start.
 pub fn load_hard_state(ckpts: &mut dyn CheckpointStore) -> Result<Sidecar> {
-    match ckpts.read(HARD_STATE_INDEX, 64) {
+    let mut side = match ckpts.read(HARD_STATE_INDEX, 64) {
         Ok(buf) => decode_side(&buf)
-            .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "decode hard-state sidecar", e)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Sidecar::default()),
-        Err(e) => Err(io_err("read hard-state sidecar", e)),
+            .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "decode hard-state sidecar", e))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Sidecar::default(),
+        Err(e) => return Err(io_err("read hard-state sidecar", e)),
+    };
+    let (generation, mark) = load_marks(ckpts, &side)?;
+    side.mark_generation = generation;
+    if let Some(mark) = mark {
+        side.watermark = side.watermark.max(mark);
     }
+    Ok(side)
 }
 
 /// Raises the WAL's hard state to the sidecar's `(term, vote)` (never lowers anything)
@@ -827,13 +1012,8 @@ impl<S: BlockStore> WalWriter<S> {
         if mark == self.sidecar.watermark {
             return Ok(());
         }
-        let side = Sidecar {
-            watermark: mark,
-            present: true,
-            ..self.sidecar
-        };
         self.written_mark = mark;
-        match self.publish_side(side, ckpts) {
+        match self.publish_mark(mark, ckpts) {
             Ok(()) => Ok(()),
             Err(PersistFailure::Fatal(e)) => Err(e),
             Err(PersistFailure::RingFull) => Err(err(ErrorKind::Replay, "sidecar ring full")),
@@ -887,6 +1067,57 @@ impl<S: BlockStore> WalWriter<S> {
         Ok(())
     }
 
+    /// Durably writes `mark` as generation `g + 1` into slot `(g + 1) % 2` — never the
+    /// slot holding the newest valid generation `g` — with one in-place write.
+    fn write_mark(
+        &mut self,
+        mark: LogMark,
+        ckpts: &mut dyn CheckpointStore,
+    ) -> core::result::Result<(), PersistFailure> {
+        let generation = self.sidecar.mark_generation.checked_add(1).ok_or_else(|| {
+            PersistFailure::Fatal(err(
+                ErrorKind::Replay,
+                "hard-state mark generation exhausted",
+            ))
+        })?;
+        let slot = u8::from(generation % 2 == 1);
+        let rec = encode_mark_slot(generation, mark, self.sidecar.lineage_id);
+        ckpts
+            .write_mark_slot(slot, &rec)
+            .map_err(|e| PersistFailure::Fatal(io_err("write hard-state mark slot", e)))?;
+        self.sidecar.mark_generation = generation;
+        self.sidecar.watermark = self.sidecar.watermark.max(mark);
+        Ok(())
+    }
+
+    /// Makes `mark` the durable watermark: one in-place mark-slot write when the
+    /// snapshot store holds mark slots — plus, once, the `"HK"` sidecar that makes them
+    /// required — else a sidecar publish (module docs).
+    fn publish_mark(
+        &mut self,
+        mark: LogMark,
+        ckpts: &mut dyn CheckpointStore,
+    ) -> core::result::Result<(), PersistFailure> {
+        if !ckpts.supports_mark_slots() {
+            let side = Sidecar {
+                watermark: mark,
+                present: true,
+                ..self.sidecar
+            };
+            return self.publish_side(side, ckpts);
+        }
+        self.write_mark(mark, ckpts)?;
+        if !self.sidecar.marks_required {
+            let side = Sidecar {
+                present: true,
+                marks_required: true,
+                ..self.sidecar
+            };
+            self.publish_side(side, ckpts)?;
+        }
+        Ok(())
+    }
+
     /// Durably publishes `job`'s `(term, vote)` into the sidecar of `ckpts` (a no-op when
     /// it already holds them). A failure is fatal: the vote may not leave.
     pub fn persist_hard_state(
@@ -897,6 +1128,11 @@ impl<S: BlockStore> WalWriter<S> {
         if !self.needs_hard_state(job) {
             return Ok(());
         }
+        let marks = ckpts.supports_mark_slots();
+        if marks && self.sidecar.mark_generation == 0 {
+            // The mark file exists durably before any `"HK"` sidecar requires it.
+            self.write_mark(self.written_mark, ckpts)?;
+        }
         // Only a watermark of jobs already durable is ever published.
         let lineage_id = match job.hard_state.lineage_id {
             0 => self.sidecar.lineage_id,
@@ -905,9 +1141,11 @@ impl<S: BlockStore> WalWriter<S> {
         let side = Sidecar {
             term: job.hard_state.term,
             vote: job.hard_state.vote,
-            watermark: self.written_mark,
+            watermark: self.written_mark.max(self.sidecar.watermark),
             lineage_id,
             present: true,
+            marks_required: self.sidecar.marks_required || marks,
+            mark_generation: self.sidecar.mark_generation,
         };
         self.publish_side(side, ckpts)
     }
@@ -919,15 +1157,10 @@ impl<S: BlockStore> WalWriter<S> {
         &mut self,
         ckpts: &mut dyn CheckpointStore,
     ) -> core::result::Result<(), PersistFailure> {
-        if self.written_mark == self.sidecar.watermark {
+        if self.written_mark <= self.sidecar.watermark {
             return Ok(());
         }
-        let side = Sidecar {
-            watermark: self.written_mark,
-            present: true,
-            ..self.sidecar
-        };
-        self.publish_side(side, ckpts)
+        self.publish_mark(self.written_mark, ckpts)
     }
 
     /// The whole durable protocol of one job: hard-state sidecar (if `(term, vote)`
@@ -1494,11 +1727,14 @@ mod tests {
         }
     }
 
-    /// A snapshot store counting sidecar publishes.
+    /// A snapshot store counting sidecar publishes and mark-slot writes; `marks: false`
+    /// hides the mark slots (the sidecar-republish path every store took before them).
     #[derive(Debug, Default)]
     struct CountingCkpts {
         inner: MemCheckpointStore,
+        marks: bool,
         publishes: usize,
+        mark_writes: usize,
     }
 
     impl CheckpointStore for CountingCkpts {
@@ -1520,6 +1756,20 @@ mod tests {
         }
         fn remove(&mut self, index: u64) -> std::io::Result<()> {
             self.inner.remove(index)
+        }
+        fn supports_mark_slots(&self) -> bool {
+            self.marks
+        }
+        fn read_mark_slots(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            if self.marks {
+                self.inner.read_mark_slots()
+            } else {
+                Ok(None)
+            }
+        }
+        fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> std::io::Result<()> {
+            self.mark_writes += 1;
+            self.inner.write_mark_slot(slot, bytes)
         }
     }
 
@@ -1544,25 +1794,38 @@ mod tests {
         w.persist(&first, &mut *ck).unwrap();
         writes.set(0);
         ck.publishes = 0;
+        ck.mark_writes = 0;
         for i in (2u64..).take(BATCHES) {
             let mut j = job(i, None, vec![noop(1, i)], 1);
             j.watermark = LogMark::at(i, 1);
             w.persist(&j, &mut *ck).unwrap();
         }
-        let ops = writes.get() + SIDECAR_PUBLISH_OPS * ck.publishes;
+        let ops = writes.get() + SIDECAR_PUBLISH_OPS * ck.publishes + ck.mark_writes;
         ops / BATCHES
     }
 
-    /// Probe (crate-perf HANDOFF §2 item 2): durable ops per watermark-advancing batch.
+    /// Probe (crate-perf HANDOFF §2 item 2): durable ops per watermark-advancing batch,
+    /// with mark slots (design C, measured) and without them (the sidecar republish every
+    /// batch paid before: 1 WAL frame + a 4-step publish).
     #[test]
     #[allow(clippy::absurd_extreme_comparisons)]
     fn durable_ops_per_batch_probe() {
         const DURABLE_OPS_PER_BATCH_BUDGET: usize = usize::MAX; // owner pins after measuring
-        let mut ck = CountingCkpts::default();
+        let mut ck = CountingCkpts {
+            marks: true,
+            ..CountingCkpts::default()
+        };
         let n = durable_ops_per_batch(&mut ck);
+        assert_eq!(
+            ck.publishes, 0,
+            "steady batches never republish the sidecar"
+        );
+        let mut legacy = CountingCkpts::default();
+        let before = durable_ops_per_batch(&mut legacy);
+        assert!(n < before, "mark slots {n} >= sidecar republish {before}");
         assert!(
             n <= DURABLE_OPS_PER_BATCH_BUDGET,
-            "DURABLE_OPS_PER_BATCH measured {n}"
+            "DURABLE_OPS_PER_BATCH measured {n} (sidecar republish: {before})"
         );
     }
 
