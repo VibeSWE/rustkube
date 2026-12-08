@@ -677,7 +677,7 @@ impl<S: KvStore> EtcdBackend<S> {
                     .list_page(range.scan_prefix(), None, 0, at)
                     .await
                     .map_err(error::map_store_error)?;
-                let mut v = Vec::new();
+                let mut v = Vec::with_capacity(page.entries.len());
                 for e in &page.entries {
                     if range.matches(&e.key) {
                         v.push(self.entry_to_kv_opts(e, opts.materialize_keys_only));
@@ -771,7 +771,9 @@ impl<S: KvStore> EtcdBackend<S> {
                     }
                     Ok((v, total, page.rev.get()))
                 } else {
-                    let mut v = Vec::new();
+                    // Every matching entry is kept: reserve the page size once
+                    // instead of growing through repeated reallocation.
+                    let mut v = Vec::with_capacity(page.entries.len());
                     for e in &page.entries {
                         if range.matches(&e.key) {
                             v.push(self.entry_to_kv_opts(e, opts.materialize_keys_only));

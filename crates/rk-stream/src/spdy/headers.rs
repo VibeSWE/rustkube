@@ -239,19 +239,31 @@ const ZLIB_FLG_DICT: u8 = 0xF9;
 const STORED_MAX: usize = 0xFFFF;
 /// The `Z_SYNC_FLUSH` marker: an empty, non-final stored block.
 const SYNC_FLUSH: [u8; 5] = [0x00, 0x00, 0x00, 0xFF, 0xFF];
+/// Reused scratch buffers above this capacity are dropped rather than pinned for the
+/// connection's life: one oversized header block must not cost 64 KiB+ forever.
+const MAX_RETAINED: usize = 64 * 1024;
 
 /// Outbound header-block compressor: stored deflate blocks + sync flush, zero state.
 #[derive(Debug, Default)]
 pub struct HeaderEncoder {
     started: bool,
+    /// Reused raw-block buffer: one allocation per connection, not per header block.
+    scratch: BytesMut,
 }
 
 impl HeaderEncoder {
     /// Append the compressed form of `headers` to `dst`.
     pub fn encode(&mut self, headers: &Headers, dst: &mut BytesMut) {
-        let mut raw = BytesMut::new();
+        // Reuse the scratch buffer so steady-state header encoding allocates nothing.
+        let mut raw = core::mem::take(&mut self.scratch);
+        raw.clear();
         headers.encode_block(&mut raw);
         self.compress(&raw, dst);
+        self.scratch = if raw.capacity() > MAX_RETAINED {
+            BytesMut::new()
+        } else {
+            raw
+        };
     }
 
     /// Append `raw` (an uncompressed header block) to `dst` as part of this connection's
@@ -299,6 +311,8 @@ pub struct HeaderDecoder {
     header: ZlibHeader,
     finished: bool,
     max_block: usize,
+    /// Reused decompression output: one allocation per connection, not per header block.
+    raw: Vec<u8>,
 }
 
 impl core::fmt::Debug for HeaderDecoder {
@@ -323,14 +337,23 @@ impl HeaderDecoder {
             },
             finished: false,
             max_block,
+            raw: Vec::new(),
         }
     }
 
     /// Decompress and parse one compressed header block.
     pub fn decode(&mut self, compressed: &[u8]) -> Result<Headers> {
-        let mut raw = Vec::new();
-        self.decompress(compressed, &mut raw)?;
-        Headers::decode_block(&raw)
+        let mut raw = core::mem::take(&mut self.raw);
+        raw.clear();
+        let result = self
+            .decompress(compressed, &mut raw)
+            .and_then(|()| Headers::decode_block(&raw));
+        self.raw = if raw.capacity() > MAX_RETAINED {
+            Vec::new()
+        } else {
+            raw
+        };
+        result
     }
 
     /// Decompress one frame's worth of compressed bytes into `out`.
@@ -559,6 +582,51 @@ mod tests {
         assert!(Headers::decode_block(&[0xFF, 0xFF, 0xFF, 0xFF]).is_err());
         assert!(Headers::decode_block(&[0, 0, 0, 1, 0, 0, 0, 9, b'a']).is_err());
         assert!(Headers::decode_block(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    /// The encoder and decoder keep their scratch buffers across blocks: steady-state
+    /// header coding performs no allocation for them (same pointer and capacity).
+    #[test]
+    fn header_codec_scratch_buffers_are_reused() {
+        let headers = sample();
+        let mut enc = HeaderEncoder::default();
+        let mut wire = BytesMut::new();
+        enc.encode(&headers, &mut wire);
+        let (ptr, cap) = (enc.scratch.as_ptr(), enc.scratch.capacity());
+        assert!(cap > 0);
+        for _ in 0..8 {
+            wire.clear();
+            enc.encode(&headers, &mut wire);
+            assert_eq!(enc.scratch.as_ptr(), ptr);
+            assert_eq!(enc.scratch.capacity(), cap);
+        }
+
+        let mut one = BytesMut::new();
+        enc.encode(&headers, &mut one);
+        let mut dec = HeaderDecoder::new(1 << 20);
+        dec.decode(&one).unwrap();
+        let (ptr, cap) = (dec.raw.as_ptr(), dec.raw.capacity());
+        assert!(cap > 0);
+        for _ in 0..8 {
+            dec.decode(&one).unwrap();
+            assert_eq!(dec.raw.as_ptr(), ptr);
+            assert_eq!(dec.raw.capacity(), cap);
+        }
+    }
+
+    /// A reused scratch buffer is dropped once it grows past the retention cap, so one
+    /// oversized block does not pin its capacity for the connection's life.
+    #[test]
+    fn header_codec_scratch_buffers_do_not_pin_large_capacity() {
+        let big = Headers::new().with("big", &"v".repeat(70_000));
+        let mut enc = HeaderEncoder::default();
+        let mut wire = BytesMut::new();
+        enc.encode(&big, &mut wire);
+        assert!(enc.scratch.capacity() <= MAX_RETAINED);
+
+        let mut dec = HeaderDecoder::new(1 << 20);
+        assert_eq!(dec.decode(&wire).unwrap(), big);
+        assert!(dec.raw.capacity() <= MAX_RETAINED);
     }
 
     #[test]

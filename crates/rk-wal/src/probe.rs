@@ -108,14 +108,15 @@ impl ProbeFile {
         let mut nonce = [0u8; 8];
         // Best effort: pid + counter are unique per host; the random part guards pid reuse
         // across containers sharing the volume.
-        let _ = rustix::rand::getrandom(&mut nonce[..], rustix::rand::GetRandomFlags::empty());
+        let _ignored =
+            rustix::rand::getrandom(&mut nonce[..], rustix::rand::GetRandomFlags::empty());
         let name = CString::new(format!(
             "{PROBE_FILE_PREFIX}{}-{:016x}-{}",
             std::process::id(),
             u64::from_le_bytes(nonce),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ))
-        .map_err(|_| err(WalErrorKind::InvalidConfig, "probe name contains NUL"))?;
+        .map_err(|_e| err(WalErrorKind::InvalidConfig, "probe name contains NUL"))?;
         let dir = dir.try_clone_to_owned()?;
         let mut f = create_private_file_at(dir.as_fd(), &name)?;
         let guard = Self { dir, name };
@@ -138,7 +139,7 @@ impl ProbeFile {
 
 impl Drop for ProbeFile {
     fn drop(&mut self) {
-        let _ = unlink_at(self.dir.as_fd(), &self.name);
+        drop(unlink_at(self.dir.as_fd(), &self.name));
     }
 }
 

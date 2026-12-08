@@ -16,6 +16,8 @@
 
 use core::cmp::Ordering;
 
+use super::{write_i64, write_u64};
+
 /// `resource.Format` constants.
 const DECIMAL_SI: &str = "DecimalSI";
 const BINARY_SI: &str = "BinarySI";
@@ -67,9 +69,9 @@ const ZERO: GoQuantity<'static> = GoQuantity {
 pub(super) fn write(out: &mut String, text: &str) {
     let q = parse(text).unwrap_or(ZERO);
     out.push_str("{i:(resource.int64Amount){value:(int64)");
-    out.push_str(&q.value.to_string());
+    write_i64(out, q.value);
     out.push_str(" scale:(resource.Scale)");
-    out.push_str(&q.scale.to_string());
+    write_i64(out, i64::from(q.scale));
     out.push_str("} d:(resource.infDecAmount){Dec:(*inf.Dec)");
     match &q.dec {
         None => out.push_str("<nil>"),
@@ -85,12 +87,12 @@ pub(super) fn write(out: &mut String, text: &str) {
                     if i > 0 {
                         out.push(' ');
                     }
-                    out.push_str(&w.to_string());
+                    write_u64(out, *w);
                 }
                 out.push(']');
             }
             out.push_str("} scale:(inf.Scale)");
-            out.push_str(&d.scale.to_string());
+            write_i64(out, i64::from(d.scale));
             out.push('}');
         }
     }

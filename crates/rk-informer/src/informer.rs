@@ -1470,9 +1470,10 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
             return;
         }
         self.inner.stats.resyncs.fetch_add(1, Ordering::Relaxed);
-        let (objects, targets) = self.inner.store.snapshot_all_and_capture(&self.inner.hub);
-        let events: Vec<InformerEvent<T>> =
-            objects.into_iter().map(InformerEvent::Resync).collect();
+        let (events, targets) = self
+            .inner
+            .store
+            .snapshot_resync_and_capture(&self.inner.hub);
         self.inner
             .hub
             .dispatch_batch_to(targets, events, shutdown)

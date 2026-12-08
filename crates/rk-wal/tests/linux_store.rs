@@ -34,7 +34,7 @@ use rk_wal::{
 fn test_dir(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("rk-wal-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&d);
+    drop(fs::remove_dir_all(&d));
     d
 }
 
@@ -207,7 +207,7 @@ fn volatile_filesystem_is_refused() {
         return;
     }
     let dir = shm.join(format!("rk-wal-volatile-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    drop(fs::remove_dir_all(&dir));
     let cfg = LinuxStoreConfig {
         allow_volatile: false,
         ..small_cfg(&dir, 2)
@@ -220,7 +220,7 @@ fn volatile_filesystem_is_refused() {
         fs::read_dir(&dir).unwrap().next().is_none(),
         "nothing written"
     );
-    let _ = fs::remove_dir_all(&dir);
+    drop(fs::remove_dir_all(&dir));
 }
 
 #[test]
@@ -555,7 +555,7 @@ fn bench_probe_sparse_and_burst32_p95_within_budget() {
         return;
     }
     let dir = bench_dir();
-    let _ = fs::remove_dir_all(&dir);
+    drop(fs::remove_dir_all(&dir));
     let cfg = LinuxStoreConfig::new(&dir);
     let t = Instant::now();
     let wal = Arc::new(Wal::open_linux(cfg, EngineOptions::default()).unwrap());

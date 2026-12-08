@@ -121,7 +121,7 @@ impl BlockStore for SimWalStore {
         Self::aligned(offset, buf.len())?;
         self.dev
             .read_sectors(Self::file(slot), offset as usize, buf)
-            .map_err(|_| err(WalErrorKind::Io, "sim read out of range"))
+            .map_err(|_e| err(WalErrorKind::Io, "sim read out of range"))
     }
 
     fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> rk_wal::Result<()> {

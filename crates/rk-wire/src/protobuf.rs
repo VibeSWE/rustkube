@@ -63,6 +63,10 @@ fn usize_u64(n: usize) -> u64 {
 
 /// Appends `v` as a base-128 varint.
 pub fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    if v < 0x80 {
+        out.push(low7(v));
+        return;
+    }
     while v >= 0x80 {
         out.push(low7(v) | 0x80);
         v >>= 7;
@@ -130,8 +134,16 @@ pub fn read_varint(b: &[u8], i: &mut usize) -> Option<u64> {
 /// would set bits beyond 64 (and a continuation bit makes it 11+ bytes), so
 /// it is rejected instead of silently discarding the high bits.
 pub fn read_varint_checked(b: &[u8], i: &mut usize) -> Result<u64, &'static str> {
-    let mut v = 0_u64;
-    for shift in (0..64).step_by(7) {
+    let Some(&first) = b.get(*i) else {
+        return Err("truncated varint");
+    };
+    *i += 1;
+    // One-byte varints (field keys, small lengths and values) dominate.
+    if first < 0x80 {
+        return Ok(u64::from(first));
+    }
+    let mut v = u64::from(first & 0x7f);
+    for shift in (7..64).step_by(7) {
         let byte = *b.get(*i).ok_or("truncated varint")?;
         *i += 1;
         if shift == 63 && byte > 1 {

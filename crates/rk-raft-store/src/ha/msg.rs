@@ -299,9 +299,36 @@ impl Message {
         Ok(())
     }
 
-    /// Encodes into a fresh buffer.
+    /// Exact number of bytes [`Self::encode_into`] appends (header, body and CRC).
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        // magic + version + tag + cluster/from/to/term (+ lineage) + trailing CRC.
+        let mut n = 2 + 1 + 1 + 8 * 4 + 4;
+        if self.lineage_id != 0 {
+            n += 8;
+        }
+        n + match &self.body {
+            MsgBody::Append { entries, .. } => {
+                8 * 3 + 4 + entries.iter().map(|e| 4 + e.raw.len()).sum::<usize>()
+            }
+            // AppendResp: success u8 + 2 x u64; SnapshotResp: 2 x u64 + u8 (same 17 bytes).
+            MsgBody::AppendResp { .. } | MsgBody::SnapshotResp { .. } => 1 + 8 + 8,
+            MsgBody::Vote { .. } => 1 + 1 + 8 + 8,
+            MsgBody::VoteResp { .. } => 1 + 1,
+            MsgBody::Heartbeat { .. } | MsgBody::ReadIndex { .. } => 8 + 8,
+            MsgBody::HeartbeatResp { .. } => 8,
+            MsgBody::Snapshot(c) => 8 + 8 + 8 + 4 + 8 + 4 + c.data.len(),
+            MsgBody::ReadIndexResp { .. } => 8 + 8 + 8 + 1,
+            MsgBody::TimeoutNow => 0,
+            MsgBody::Forward { data, .. } => 8 + 8 + 4 + data.len(),
+            MsgBody::ForwardResp { data, .. } => 8 + 8 + 8 + 4 + data.len(),
+        }
+    }
+
+    /// Encodes into a fresh buffer sized exactly to [`Self::encoded_len`]: one
+    /// allocation, no growth copies (replication messages can be large).
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.encoded_len());
         self.encode_into(&mut out)?;
         Ok(out)
     }
@@ -654,6 +681,9 @@ mod tests {
     fn every_message_roundtrips_and_every_bit_flip_is_rejected() {
         for m in sample() {
             let buf = m.encode().unwrap();
+            // Exact pre-allocation: the buffer never grew (no realloc copies).
+            assert_eq!(buf.capacity(), buf.len(), "{m:?}");
+            assert_eq!(buf.len(), m.encoded_len(), "{m:?}");
             assert_eq!(Message::decode(&buf).unwrap(), m);
             for i in 0..buf.len() {
                 let mut bad = buf.clone();

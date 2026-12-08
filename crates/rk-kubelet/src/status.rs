@@ -772,17 +772,45 @@ pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime
     status
 }
 
-/// `true` if `a` and `b` differ beyond `lastProbeTime`.
+/// `true` if `a` and `b` differ beyond `lastProbeTime` (allocation-free: the
+/// status is never cloned just to zero the probe times).
 #[must_use]
 pub fn status_differs(a: &v1::PodStatus, b: &v1::PodStatus) -> bool {
-    let strip = |s: &v1::PodStatus| {
-        let mut s = s.clone();
-        for c in &mut s.conditions {
-            c.last_probe_time = Time::ZERO;
-        }
-        s
-    };
-    strip(a) != strip(b)
+    // A new `PodStatus` field must be added to the comparison below: the
+    // generated field count changing fails this build on purpose.
+    const _: () = assert!(<v1::PodStatus as rk_api_meta::schema::Message>::FIELD_COUNT == 22);
+    // Same lock for `PodCondition`: 7 fields, all compared below except `last_probe_time`.
+    const _: () = assert!(<v1::PodCondition as rk_api_meta::schema::Message>::FIELD_COUNT == 7);
+    a.observed_generation != b.observed_generation
+        || a.phase != b.phase
+        || a.message != b.message
+        || a.reason != b.reason
+        || a.nominated_node_name != b.nominated_node_name
+        || a.host_ip != b.host_ip
+        || a.host_ips != b.host_ips
+        || a.pod_ip != b.pod_ip
+        || a.pod_ips != b.pod_ips
+        || a.start_time != b.start_time
+        || a.init_container_statuses != b.init_container_statuses
+        || a.container_statuses != b.container_statuses
+        || a.qos_class != b.qos_class
+        || a.ephemeral_container_statuses != b.ephemeral_container_statuses
+        || a.resize != b.resize
+        || a.resource_claim_statuses != b.resource_claim_statuses
+        || a.extended_resource_claim_status != b.extended_resource_claim_status
+        || a.allocated_resources != b.allocated_resources
+        || a.resources != b.resources
+        || a.node_allocatable_resource_claim_statuses != b.node_allocatable_resource_claim_statuses
+        || a.volume_health != b.volume_health
+        || a.conditions.len() != b.conditions.len()
+        || a.conditions.iter().zip(&b.conditions).any(|(x, y)| {
+            x.type_ != y.type_
+                || x.observed_generation != y.observed_generation
+                || x.status != y.status
+                || x.last_transition_time != y.last_transition_time
+                || x.reason != y.reason
+                || x.message != y.message
+        })
 }
 
 /// What [`StatusManager::sync`] did.
@@ -1038,13 +1066,25 @@ impl<C: RkClient> StatusManager<C> {
         owns_disruption_target: bool,
     ) -> Result<StatusWrite> {
         let uid = pod.metadata.uid.as_str();
-        self.observed
+        // Publish the exact status (probe times included) without re-allocating
+        // its key or deep-copying it when the cache already holds it.
+        {
+            let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+            match observed.get_mut(uid) {
+                Some(prev) if *prev == *status => {}
+                Some(prev) => *prev = status.clone(),
+                None => {
+                    observed.insert(uid.to_owned(), status.clone());
+                }
+            }
+        }
+        // Compare in place: never clone the last written status just to read it.
+        if self
+            .last
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(uid.to_owned(), status.clone());
-        if self
-            .last(uid)
-            .is_some_and(|prev| !status_differs(&prev, status))
+            .get(uid)
+            .is_some_and(|prev| !status_differs(prev, status))
         {
             return Ok(StatusWrite::Unchanged);
         }
@@ -1121,10 +1161,13 @@ impl<C: RkClient> StatusManager<C> {
     }
 
     fn store(&self, uid: &str, s: v1::PodStatus) {
-        self.last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(uid.to_owned(), s);
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        match last.get_mut(uid) {
+            Some(slot) => *slot = s,
+            None => {
+                last.insert(uid.to_owned(), s);
+            }
+        }
     }
 
     /// Final deletion of a terminated pod (`gracePeriodSeconds=0`, UID
@@ -1188,6 +1231,98 @@ mod tests {
             }),
             logs_drained: Some(state == ContainerRunState::Exited),
         }
+    }
+
+    /// Previous (clone-based) implementation, kept as the oracle.
+    fn reference_status_differs(a: &v1::PodStatus, b: &v1::PodStatus) -> bool {
+        let strip = |s: &v1::PodStatus| {
+            let mut s = s.clone();
+            for c in &mut s.conditions {
+                c.last_probe_time = Time::ZERO;
+            }
+            s
+        };
+        strip(a) != strip(b)
+    }
+
+    fn status_variants() -> Vec<v1::PodStatus> {
+        let base = v1::PodStatus {
+            observed_generation: 3,
+            phase: "Running".to_owned(),
+            conditions: vec![v1::PodCondition {
+                type_: "Ready".to_owned(),
+                status: "True".to_owned(),
+                last_probe_time: Time::from_unix(10, 0),
+                last_transition_time: Time::from_unix(5, 0),
+                reason: "ContainersReady".to_owned(),
+                message: "ok".to_owned(),
+                observed_generation: 2,
+            }],
+            message: "m".to_owned(),
+            reason: "r".to_owned(),
+            nominated_node_name: "n1".to_owned(),
+            host_ip: "10.0.0.1".to_owned(),
+            host_ips: vec![v1::HostIP {
+                ip: "10.0.0.1".to_owned(),
+            }],
+            pod_ip: "10.1.0.2".to_owned(),
+            pod_ips: vec![v1::PodIP {
+                ip: "10.1.0.2".to_owned(),
+            }],
+            start_time: Some(Time::from_unix(1, 0)),
+            container_statuses: vec![v1::ContainerStatus {
+                name: "c".to_owned(),
+                image: "busybox".to_owned(),
+                ..v1::ContainerStatus::default()
+            }],
+            qos_class: "Burstable".to_owned(),
+            resize: "InProgress".to_owned(),
+            ..v1::PodStatus::default()
+        };
+        let mut out = vec![base.clone()];
+        let mut push = |f: fn(&mut v1::PodStatus)| {
+            let mut s = base.clone();
+            f(&mut s);
+            out.push(s);
+        };
+        push(|s| s.observed_generation += 1);
+        push(|s| s.phase = "Pending".to_owned());
+        push(|s| s.conditions[0].status = "False".to_owned());
+        push(|s| s.conditions[0].type_ = "Initialized".to_owned());
+        push(|s| s.conditions[0].reason = "other".to_owned());
+        push(|s| s.conditions[0].message = "other".to_owned());
+        push(|s| s.conditions[0].last_transition_time = Time::from_unix(6, 0));
+        push(|s| s.conditions[0].observed_generation += 1);
+        push(|s| s.conditions.push(v1::PodCondition::default()));
+        push(|s| s.message = "m2".to_owned());
+        push(|s| s.reason = "r2".to_owned());
+        push(|s| s.nominated_node_name = "n2".to_owned());
+        push(|s| s.host_ip = "10.0.0.2".to_owned());
+        push(|s| s.host_ips.clear());
+        push(|s| s.pod_ip = "10.1.0.3".to_owned());
+        push(|s| s.pod_ips.clear());
+        push(|s| s.start_time = None);
+        push(|s| s.container_statuses[0].image = "other".to_owned());
+        push(|s| s.qos_class = "BestEffort".to_owned());
+        push(|s| s.resize = "Infeasible".to_owned());
+        out
+    }
+
+    #[test]
+    fn status_differs_matches_clone_reference_and_ignores_probe_time() {
+        let variants = status_variants();
+        for (i, a) in variants.iter().enumerate() {
+            for (j, b) in variants.iter().enumerate() {
+                assert_eq!(
+                    status_differs(a, b),
+                    reference_status_differs(a, b),
+                    "variant {i} vs {j}"
+                );
+            }
+        }
+        let mut probed = variants[0].clone();
+        probed.conditions[0].last_probe_time = Time::from_unix(99, 0);
+        assert!(!status_differs(&variants[0], &probed));
     }
 
     #[test]

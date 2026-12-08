@@ -247,12 +247,13 @@ impl DnsHeader {
         let Some(dst) = out.get_mut(..DNS_HEADER_LEN) else {
             return false;
         };
-        write_u16_be(dst, 0, self.id);
-        write_u16_be(dst, 2, self.flags);
-        write_u16_be(dst, 4, self.qdcount);
-        write_u16_be(dst, 6, self.ancount);
-        write_u16_be(dst, 8, self.nscount);
-        write_u16_be(dst, 10, self.arcount);
+        let [i0, i1] = self.id.to_be_bytes();
+        let [f0, f1] = self.flags.to_be_bytes();
+        let [q0, q1] = self.qdcount.to_be_bytes();
+        let [a0, a1] = self.ancount.to_be_bytes();
+        let [n0, n1] = self.nscount.to_be_bytes();
+        let [r0, r1] = self.arcount.to_be_bytes();
+        dst.copy_from_slice(&[i0, i1, f0, f1, q0, q1, a0, a1, n0, n1, r0, r1]);
         true
     }
 
@@ -799,30 +800,75 @@ pub fn parse_query(packet: &[u8]) -> ParseOutcome {
 /// Rejects backwards compression pointers that land inside non-name bytes
 /// (such as a `0x00` octet inside `QTYPE`, `QCLASS`, RR headers, or opaque
 /// RDATA) in O(1) time with zero heap allocations.
+/// Number of label/root offsets recorded inline before the exact 2 KiB bitmap
+/// is materialized. A normal query records well under this, so the 2 KiB stack
+/// clear is skipped entirely on the steady-state path.
+const SMALL_OFFSETS: usize = 64;
+
 struct ValidNameOffsets {
-    bits: [u64; 256],
+    small: [u16; SMALL_OFFSETS],
+    small_len: u16,
+    big: Option<[u64; 256]>,
 }
 
-const _: () = assert!(core::mem::size_of::<ValidNameOffsets>() == 2048);
+const _: () = assert!(core::mem::size_of::<ValidNameOffsets>() <= 2208);
 
 impl ValidNameOffsets {
     #[inline]
     const fn new() -> Self {
-        Self { bits: [0u64; 256] }
-    }
-
-    #[inline]
-    fn set(&mut self, offset: usize) {
-        if let Some(word) = self.bits.get_mut(offset >> 6) {
-            *word |= 1u64 << (offset & 63);
+        Self {
+            small: [0u16; SMALL_OFFSETS],
+            small_len: 0,
+            big: None,
         }
     }
 
     #[inline]
+    fn set(&mut self, offset: usize) {
+        if let Some(bits) = self.big.as_mut() {
+            mark_offset(bits, offset);
+            return;
+        }
+        let Ok(off) = u16::try_from(offset) else {
+            return;
+        };
+        let idx = usize::from(self.small_len);
+        if let Some(slot) = self.small.get_mut(idx) {
+            *slot = off;
+            self.small_len += 1;
+            return;
+        }
+        // Offset list is full: materialize the exact bitmap once and replay.
+        let mut bits = [0u64; 256];
+        if let Some(used) = self.small.get(..idx) {
+            for &o in used {
+                mark_offset(&mut bits, usize::from(o));
+            }
+        }
+        mark_offset(&mut bits, offset);
+        self.big = Some(bits);
+    }
+
+    #[inline]
     fn contains(&self, offset: usize) -> bool {
-        self.bits
-            .get(offset >> 6)
-            .is_some_and(|&word| (word & (1u64 << (offset & 63))) != 0)
+        if let Some(bits) = self.big.as_ref() {
+            return bits
+                .get(offset >> 6)
+                .is_some_and(|&word| (word & (1u64 << (offset & 63))) != 0);
+        }
+        let Ok(off) = u16::try_from(offset) else {
+            return false;
+        };
+        self.small
+            .get(..usize::from(self.small_len))
+            .is_some_and(|used| used.contains(&off))
+    }
+}
+
+#[inline]
+fn mark_offset(bits: &mut [u64; 256], offset: usize) {
+    if let Some(word) = bits.get_mut(offset >> 6) {
+        *word |= 1u64 << (offset & 63);
     }
 }
 
@@ -1352,10 +1398,7 @@ impl<'a> ResponseBuilder<'a> {
     /// Appends an `A` record owned by QNAME (using the 2-byte `0xC0 0x0C` pointer).
     pub fn add_answer_a(&mut self, ttl: u32, addr: Ipv4Addr) -> AppendOutcome {
         let cp = self.checkpoint();
-        if !self.write_bytes(&QNAME_COMPRESSION_PTR)
-            || !self.write_rr_fixed_header(RecordType::A, DnsClass::IN, ttl, 4)
-            || !self.write_bytes(&addr.octets())
-        {
+        if !self.write_bytes(&QNAME_COMPRESSION_PTR) || !self.write_a_rdata(ttl, addr) {
             self.rollback(cp);
             self.set_truncated();
             return AppendOutcome::Truncated;
@@ -1367,10 +1410,7 @@ impl<'a> ResponseBuilder<'a> {
     /// Appends an `AAAA` record owned by QNAME (using `0xC0 0x0C`).
     pub fn add_answer_aaaa(&mut self, ttl: u32, addr: Ipv6Addr) -> AppendOutcome {
         let cp = self.checkpoint();
-        if !self.write_bytes(&QNAME_COMPRESSION_PTR)
-            || !self.write_rr_fixed_header(RecordType::AAAA, DnsClass::IN, ttl, 16)
-            || !self.write_bytes(&addr.octets())
-        {
+        if !self.write_bytes(&QNAME_COMPRESSION_PTR) || !self.write_aaaa_rdata(ttl, addr) {
             self.rollback(cp);
             self.set_truncated();
             return AppendOutcome::Truncated;
@@ -1422,10 +1462,7 @@ impl<'a> ResponseBuilder<'a> {
         addr: Ipv4Addr,
     ) -> AppendOutcome {
         let cp = self.checkpoint();
-        if !self.write_compressed_wire_name(owner_wire)
-            || !self.write_rr_fixed_header(RecordType::A, DnsClass::IN, ttl, 4)
-            || !self.write_bytes(&addr.octets())
-        {
+        if !self.write_compressed_wire_name(owner_wire) || !self.write_a_rdata(ttl, addr) {
             self.rollback(cp);
             self.set_truncated();
             return AppendOutcome::Truncated;
@@ -1443,10 +1480,7 @@ impl<'a> ResponseBuilder<'a> {
         addr: Ipv6Addr,
     ) -> AppendOutcome {
         let cp = self.checkpoint();
-        if !self.write_compressed_wire_name(owner_wire)
-            || !self.write_rr_fixed_header(RecordType::AAAA, DnsClass::IN, ttl, 16)
-            || !self.write_bytes(&addr.octets())
-        {
+        if !self.write_compressed_wire_name(owner_wire) || !self.write_aaaa_rdata(ttl, addr) {
             self.rollback(cp);
             self.set_truncated();
             return AppendOutcome::Truncated;
@@ -1638,11 +1672,7 @@ impl<'a> ResponseBuilder<'a> {
         let rdata_start = self.pos;
         if !self.write_compressed_wire_name(soa.mname_wire)
             || !self.write_compressed_wire_name(soa.rname_wire)
-            || !self.write_u32(soa.serial)
-            || !self.write_u32(soa.refresh)
-            || !self.write_u32(soa.retry)
-            || !self.write_u32(soa.expire)
-            || !self.write_u32(soa.minimum)
+            || !self.write_soa_timers(soa)
             || !self.patch_rdlength(rdlen_pos, rdata_start)
         {
             self.rollback(cp);
@@ -1774,6 +1804,26 @@ impl<'a> ResponseBuilder<'a> {
             .find(|&off| packet_name_eq_wire(written, usize::from(off), candidate_wire))
     }
 
+    /// Writes the fixed 10-byte RR header plus 4-byte IPv4 RDATA in one copy.
+    fn write_a_rdata(&mut self, ttl: u32, addr: Ipv4Addr) -> bool {
+        let [t0, t1] = RecordType::A.code().to_be_bytes();
+        let [c0, c1] = DnsClass::IN.code().to_be_bytes();
+        let [q0, q1, q2, q3] = ttl.to_be_bytes();
+        let [a, b, c, d] = addr.octets();
+        self.write_bytes(&[t0, t1, c0, c1, q0, q1, q2, q3, 0, 4, a, b, c, d])
+    }
+
+    /// Writes the fixed 10-byte RR header plus 16-byte IPv6 RDATA in one copy.
+    fn write_aaaa_rdata(&mut self, ttl: u32, addr: Ipv6Addr) -> bool {
+        let [t0, t1] = RecordType::AAAA.code().to_be_bytes();
+        let [c0, c1] = DnsClass::IN.code().to_be_bytes();
+        let [q0, q1, q2, q3] = ttl.to_be_bytes();
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = addr.octets();
+        self.write_bytes(&[
+            t0, t1, c0, c1, q0, q1, q2, q3, 0, 16, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p,
+        ])
+    }
+
     fn write_rr_fixed_header(
         &mut self,
         rr_type: RecordType,
@@ -1781,10 +1831,24 @@ impl<'a> ResponseBuilder<'a> {
         ttl: u32,
         rdlen: u16,
     ) -> bool {
-        self.write_u16(rr_type.code())
-            && self.write_u16(rr_class.code())
-            && self.write_u32(ttl)
-            && self.write_u16(rdlen)
+        let [t0, t1] = rr_type.code().to_be_bytes();
+        let [c0, c1] = rr_class.code().to_be_bytes();
+        let [q0, q1, q2, q3] = ttl.to_be_bytes();
+        let [l0, l1] = rdlen.to_be_bytes();
+        self.write_bytes(&[t0, t1, c0, c1, q0, q1, q2, q3, l0, l1])
+    }
+
+    /// Writes the five 32-bit SOA timer fields (`serial, refresh, retry,
+    /// expire, minimum`) in one 20-byte copy.
+    fn write_soa_timers(&mut self, soa: &SoaParams<'_>) -> bool {
+        let [s0, s1, s2, s3] = soa.serial.to_be_bytes();
+        let [r0, r1, r2, r3] = soa.refresh.to_be_bytes();
+        let [t0, t1, t2, t3] = soa.retry.to_be_bytes();
+        let [e0, e1, e2, e3] = soa.expire.to_be_bytes();
+        let [m0, m1, m2, m3] = soa.minimum.to_be_bytes();
+        self.write_bytes(&[
+            s0, s1, s2, s3, r0, r1, r2, r3, t0, t1, t2, t3, e0, e1, e2, e3, m0, m1, m2, m3,
+        ])
     }
 
     fn reserve_rr_header(

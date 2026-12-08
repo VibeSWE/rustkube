@@ -530,15 +530,13 @@ impl BatchTxnRequest {
     /// allocating, when there are none).
     #[must_use]
     pub fn check_positions(&self) -> Vec<usize> {
-        if !self.ops.iter().any(|o| o.op.is_check()) {
-            return Vec::new();
+        let mut positions = Vec::new();
+        for (i, o) in self.ops.iter().enumerate() {
+            if o.op.is_check() {
+                positions.push(i);
+            }
         }
-        self.ops
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| o.op.is_check())
-            .map(|(i, _)| i)
-            .collect()
+        positions
     }
 }
 
@@ -843,6 +841,14 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+// Hot-path layout guards: these values cross every store call and every watch
+// event, so a future field addition that bloats them fails the build instead of
+// silently costing memory and copies.
+const _: () = assert!(core::mem::size_of::<Revision>() == 8);
+const _: () = assert!(core::mem::size_of::<TxnReturnFlags>() <= 2);
+const _: () = assert!(core::mem::size_of::<ExpectRev>() <= 16);
+const _: () = assert!(core::mem::size_of::<StoreError>() <= 24);
+
 /// Time source. Monotonic time drives every safety decision (Lease validity, write
 /// gates, timeouts); wall time is for display (`renewTime`) and may jump (NTP).
 pub trait Clock: Send + Sync {
@@ -1103,15 +1109,49 @@ pub fn longest_common_prefix<'a>(prefixes: &[&'a [u8]]) -> &'a [u8] {
     let Some((first, rest)) = prefixes.split_first() else {
         return &[];
     };
-    let n = rest.iter().fold(first.len(), |n, p| {
-        first
-            .iter()
-            .zip(p.iter())
-            .take(n)
-            .take_while(|(a, b)| a == b)
-            .count()
-    });
+    let mut n = first.len();
+    for p in rest {
+        n = common_prefix_len(first, p, n.min(p.len()));
+        if n == 0 {
+            break;
+        }
+    }
     first.get(..n).unwrap_or_default()
+}
+
+/// Length of the common prefix of `a` and `b`, at most `limit` bytes.
+///
+/// Compares one 8-byte word at a time and locates the first differing byte from
+/// the XOR's trailing zeros, so a long shared prefix costs `limit / 8` word
+/// compares instead of `limit` byte compares.
+#[inline]
+fn common_prefix_len(a: &[u8], b: &[u8], limit: usize) -> usize {
+    let mut i = 0;
+    while i + 8 <= limit {
+        let (Some(wa), Some(wb)) = (a.get(i..i + 8), b.get(i..i + 8)) else {
+            break;
+        };
+        let (Ok(wa), Ok(wb)) = (<[u8; 8]>::try_from(wa), <[u8; 8]>::try_from(wb)) else {
+            break;
+        };
+        let diff = u64::from_le_bytes(wa) ^ u64::from_le_bytes(wb);
+        if diff != 0 {
+            // Little-endian load on every target: slice byte `k` occupies bits
+            // `8k..8k + 8`, so `trailing_zeros / 8` is the first differing index.
+            return i + (diff.trailing_zeros() as usize >> 3);
+        }
+        i += 8;
+    }
+    while i < limit {
+        let (Some(x), Some(y)) = (a.get(i), b.get(i)) else {
+            break;
+        };
+        if x != y {
+            break;
+        }
+        i += 1;
+    }
+    i
 }
 
 #[cfg(test)]
@@ -1146,6 +1186,107 @@ mod tests {
         assert_eq!(longest_common_prefix(&[b"/a/b/".as_slice()]), b"/a/b/");
         assert_eq!(longest_common_prefix(&[b"/a/".as_slice(), b"/a/b"]), b"/a/");
         assert_eq!(longest_common_prefix(&[]), b"");
+    }
+
+    /// The word-wise scan must agree with the byte-wise definition for every
+    /// length (including the 8-byte window edges) and any number of prefixes.
+    #[test]
+    fn longest_common_prefix_matches_bytewise_definition() {
+        fn reference<'a>(prefixes: &[&'a [u8]]) -> &'a [u8] {
+            let Some((first, rest)) = prefixes.split_first() else {
+                return &[];
+            };
+            let n = rest.iter().fold(first.len(), |n, p| {
+                first
+                    .iter()
+                    .zip(p.iter())
+                    .take(n)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            });
+            first.get(..n).unwrap_or_default()
+        }
+
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let n_prefixes = (next() % 5) as usize + 1;
+            let mut owned: Vec<Vec<u8>> = Vec::with_capacity(n_prefixes);
+            for _ in 0..n_prefixes {
+                let len = (next() % 33) as usize;
+                let mut v = Vec::with_capacity(len);
+                for _ in 0..len {
+                    v.push(b'a' + (next() % 3) as u8);
+                }
+                owned.push(v);
+            }
+            let prefixes: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+            assert_eq!(longest_common_prefix(&prefixes), reference(&prefixes));
+        }
+    }
+
+    /// Release-only benchmark: word-wise scan vs the old byte-wise scan.
+    /// `cargo test --release -p rk-store-api -- --ignored --nocapture lcp_bench`
+    #[test]
+    #[ignore = "benchmark, run explicitly in release"]
+    fn lcp_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn bytewise(prefixes: &[&[u8]]) -> usize {
+            let Some((first, rest)) = prefixes.split_first() else {
+                return 0;
+            };
+            rest.iter().fold(first.len(), |n, p| {
+                first
+                    .iter()
+                    .zip(p.iter())
+                    .take(n)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+        }
+        fn median(xs: &mut [f64]) -> f64 {
+            xs.sort_by(f64::total_cmp);
+            xs.get(xs.len() / 2).copied().unwrap_or(f64::NAN)
+        }
+
+        for (len, shared, iters) in [(64usize, 60usize, 200_000u32), (4096, 4095, 5_000)] {
+            let a = vec![b'k'; len];
+            let mut b = a.clone();
+            if let Some(c) = b.get_mut(shared) {
+                *c = b'x';
+            }
+            let prefixes: [&[u8]; 2] = [&a, &b];
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for _ in 0..7 {
+                let t = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    acc = acc.wrapping_add(bytewise(black_box(&prefixes)));
+                }
+                black_box(acc);
+                old.push(t.elapsed().as_secs_f64() * 1e9 / f64::from(iters));
+                let t = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    acc = acc.wrapping_add(longest_common_prefix(black_box(&prefixes)).len());
+                }
+                black_box(acc);
+                new.push(t.elapsed().as_secs_f64() * 1e9 / f64::from(iters));
+            }
+            println!(
+                "lcp len={len} shared={shared}: bytewise {:.1} ns/call, wordwise {:.1} ns/call",
+                median(&mut old),
+                median(&mut new)
+            );
+        }
     }
 
     #[test]

@@ -103,7 +103,7 @@ fn crc32c_append_is_concatenation_at_every_split() {
 fn hex(bytes: &[u8]) -> String {
     use core::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
+        let _ignored = write!(s, "{b:02x}");
         s
     })
 }
@@ -1046,7 +1046,7 @@ fn two_phase_scrub_never_resurrects_an_orphan() {
     for budget in 0..=total as u32 {
         let mut cut = cut_after(base.clone(), budget);
         let opened = reopen_at(&mut cut, ChainBreakPolicy::TruncateToPrefix, 0).is_ok();
-        assert_eq!(opened, budget as u64 == total, "budget {budget}");
+        assert_eq!(opened, u64::from(budget) == total, "budget {budget}");
         let mut store = cut.inner;
         // A single voter (Refuse) after the cut either refuses or opens — never with record 2.
         match reopen_at(&mut store, ChainBreakPolicy::Refuse, 0) {

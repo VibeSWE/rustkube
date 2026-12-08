@@ -491,14 +491,17 @@ fn pack_groups_raw(
     }
     let mut batches = Vec::new();
     let mut cur_ops: Vec<NftOp> = Vec::new();
-    let begin_len = NftBatch::with_expected_genid(Some(0)).byte_len();
+    // One warm probe batch (wire + label buffers) reused for every group instead of
+    // allocating and growing a fresh `NftBatch` per group.
+    let mut group_probe = NftBatch::with_expected_genid(Some(0));
+    let begin_len = group_probe.byte_len();
     let mut cur_wire_len = begin_len;
 
     for group in groups {
         if group.ops.is_empty() {
             continue;
         }
-        let mut group_probe = NftBatch::with_expected_genid(Some(0));
+        group_probe.reset_for_reuse();
         for op in &group.ops {
             encode_op_into_batch(&mut group_probe, op)?;
         }

@@ -44,7 +44,7 @@ use rk_store_api::{
     RevisionError, StoreError, TxnOutcome, TxnRequest, WriteOp,
 };
 
-use crate::btree::{Tree, prefix_end};
+use crate::btree::Tree;
 use crate::index::SecondaryIndex;
 pub use crate::index::{IndexSpec, LabelExtractor};
 pub use crate::ring::{DELTA_OVERHEAD_BYTES, Delta, DeltaRing, HistoryRing};
@@ -134,8 +134,7 @@ impl Snapshot {
 
     /// Number of live keys starting with `prefix` (`O(log N)`).
     pub fn count_prefix(&self, prefix: &[u8]) -> usize {
-        let hi = prefix_end(prefix).map_or(self.tree.len(), |e| self.tree.rank(&e, false));
-        hi - self.tree.rank(prefix, false)
+        self.tree.rank_prefix_end(prefix) - self.tree.rank(prefix, false)
     }
 
     /// Entries starting with `prefix`, in key order.
@@ -630,7 +629,7 @@ impl MvccCacher {
                 tree.upsert(e.clone());
             }
             None => {
-                tree.remove(&req.key);
+                tree.remove_present(&req.key);
             }
         }
         let delta = Arc::new(Delta {
@@ -709,7 +708,11 @@ impl MvccCacher {
 
         // Per-op preconditions against the pre-batch snapshot, before any staging
         // and before the no-op fast path: one failure aborts the whole batch.
+        // `Any` is unconditional, so it needs no tree lookup at all.
         for op in &req.ops {
+            if let ExpectRev::Any = op.expect {
+                continue;
+            }
             op.expect.check(snap.tree.get(&op.key).map(|e| e.mod_rev))?;
         }
 
@@ -1342,7 +1345,7 @@ fn stage_batch_ops(
             }
             WriteOp::Delete => {
                 if prev.is_some() {
-                    tree.remove(&op.key);
+                    tree.remove_present(&op.key);
                     let prev_ret = flags
                         .return_prev
                         .then(|| prev.as_deref().cloned())
@@ -1445,8 +1448,7 @@ fn count_after(
     last: Option<&[u8]>,
 ) -> usize {
     let lo = last.unwrap_or(prefix);
-    let end = prefix_end(prefix);
-    let hi = end.as_deref().map_or(tree.len(), |e| tree.rank(e, false));
+    let hi = tree.rank_prefix_end(prefix);
     let lo_rank = tree.rank(lo, last.is_some());
     let mut n = hi.saturating_sub(lo_rank) as isize;
     if let Some(ov) = overlay {

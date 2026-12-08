@@ -90,13 +90,13 @@ proptest! {
         bytes in prop::collection::vec(any::<u8>(), 0..9000),
         epoch in any::<u64>(), seq in any::<u64>(), idx in any::<u64>(), cap in 0usize..5000,
     ) {
-        let _ = decode_frame(&bytes, Expect { epoch, seq, index: idx });
-        let _ = peek_frame_len(&bytes);
-        let _ = classify_segment_header(&bytes);
+        let _ignored = decode_frame(&bytes, Expect { epoch, seq, index: idx });
+        let _ignored = peek_frame_len(&bytes);
+        let _ignored = classify_segment_header(&bytes);
         let mut it = Records::new(&bytes, idx);
         for _ in it.by_ref().take(10_000) {}
-        let _ = it.is_malformed();
-        let _ = split_frame_payload(&bytes, cap);
+        let _ignored = it.is_malformed();
+        let _ignored = split_frame_payload(&bytes, cap);
     }
 
     #[test]
