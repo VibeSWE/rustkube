@@ -32,12 +32,14 @@ use rk_kubelet::runtime::DEFAULT_RUN_DIR;
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
 use rk_raft_store::ha::HaRaftStore;
-use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
+use rk_raft_store::{MemCheckpointStore, OpenReport, RaftConfig, RaftStore};
 use rk_scheduler::{
     DraOptions, PreemptionOptions, Scheduler, SchedulerOptions, VolumeBindingOptions,
 };
 use rk_store_api::KvStore;
-use rk_wal::{Geometry, LinuxStoreConfig, MemStore, ProbeConfig, SyncChoice, SyncMode};
+use rk_wal::{
+    Geometry, LinuxStoreConfig, MemStore, ProbeConfig, ProbeOutcome, SyncChoice, SyncMode,
+};
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
 use tokio::sync::oneshot;
@@ -2494,7 +2496,7 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
                 WalSync::Fdatasync => SyncChoice::Fixed(SyncMode::BufferedFdatasync),
             };
             wal_cfg.allow_volatile = wal_tuning.allow_volatile;
-            let store = if crate::restore_gate::is_restored(&config.data_dir)? {
+            let (store, report) = if crate::restore_gate::is_restored(&config.data_dir)? {
                 // F-043: one voter, the restore checkpoint's exact SHA-256 and the
                 // recovered head are verified; a missing or unreadable checkpoint fails
                 // startup instead of opening an empty store.
@@ -2518,12 +2520,12 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
                     report.checkpoint_index,
                     report.last_replayed_index,
                 );
-                store
+                (store, report)
             } else {
-                let (store, _report) = RaftStore::open_linux(wal_cfg, ckpt_dir, raft_cfg)
-                    .map_err(|e| err_storage(format!("open durable RaftStore: {e}")))?;
-                store
+                RaftStore::open_linux(wal_cfg, ckpt_dir, raft_cfg)
+                    .map_err(|e| err_storage(format!("open durable RaftStore: {e}")))?
             };
+            log::info("storage", "wal_opened", wal_open_detail(&report));
             if existing_sidecar.is_none() {
                 if let Err(e) =
                     crate::store_repair::write_wal_geometry_sidecar(&store_dir, configured)
@@ -2548,6 +2550,61 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
             Ok(store)
         }
     }
+}
+
+/// `key=value` detail of the `storage wal_opened` log line: the WAL filesystem, the
+/// durability mode in force and whether the start-up probe chose it (`source=probe`, with
+/// each probed mode's single-writer p50/p99 in microseconds) or it was fixed by
+/// `--wal-fdatasync` (`source=fixed`), plus NOCOW state and what recovery replayed.
+fn wal_open_detail(report: &OpenReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(256);
+    if let Some(ws) = &report.wal_store {
+        let mode = ws.mode.map_or("none", SyncMode::label);
+        let source = if ws.probe.is_some() { "probe" } else { "fixed" };
+        let _ignored = write!(
+            out,
+            "fs={} mode={mode} source={source} nocow={} segments_nocow={} created_slots={} ",
+            ws.fs.label(),
+            ws.nocow.label(),
+            ws.segments_nocow.label(),
+            ws.created_slots,
+        );
+        if let Some(probe) = &ws.probe {
+            out.push_str("probe=");
+            for (i, (m, outcome)) in probe.results.iter().enumerate() {
+                if i > 0 {
+                    out.push(';');
+                }
+                let _ignored = match outcome {
+                    ProbeOutcome::Durable(st) => write!(
+                        out,
+                        "{}:p50_us={},p99_us={}",
+                        m.label(),
+                        st.p50 / 1_000,
+                        st.p99 / 1_000
+                    ),
+                    ProbeOutcome::OpenRejected(errno) => {
+                        write!(out, "{}:open_rejected(errno={errno})", m.label())
+                    }
+                    ProbeOutcome::WriteRejected(errno) => {
+                        write!(out, "{}:write_rejected(errno={errno})", m.label())
+                    }
+                    ProbeOutcome::VerifyFailed => write!(out, "{}:verify_failed", m.label()),
+                };
+            }
+            out.push(' ');
+        }
+    }
+    let checkpoint = report
+        .checkpoint_index
+        .map_or_else(|| "none".to_owned(), |i| i.to_string());
+    let _ignored = write!(
+        out,
+        "checkpoint={checkpoint} replayed={} last_index={} term={}",
+        report.replayed_entries, report.last_replayed_index, report.term
+    );
+    out
 }
 
 async fn cleanup_listeners<S>(api_https: HttpsHandle, metrics_https: Option<HttpsHandle>, store: S)
@@ -4537,5 +4594,101 @@ mod metrics_decode_tests {
             .is_err()
         );
         assert!(decode_metrics_list_response("custom", br#"{"kind":"MetricValueList"}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod wal_open_log_tests {
+    use super::*;
+    use rk_wal::{EffectiveNocow, FsKind, LatencyStats, NocowStatus, ProbeReport, StoreReport};
+
+    /// A real (in-memory) open report: no production block store behind it.
+    fn mem_open_report() -> OpenReport {
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (store, report) = RaftStore::open(
+            MemStore::new(geo).unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        store.shutdown();
+        report
+    }
+
+    fn store_report(probe: Option<ProbeReport>, mode: SyncMode) -> StoreReport {
+        StoreReport {
+            fs: FsKind::Btrfs,
+            nocow: NocowStatus::Set,
+            dir_nocow: Some(true),
+            segments_nocow: EffectiveNocow::On,
+            mode: Some(mode),
+            probe,
+            created_slots: 4,
+            stale_probes_removed: 0,
+        }
+    }
+
+    fn lat(p50_us: u64, p99_us: u64) -> LatencyStats {
+        LatencyStats {
+            count: 64,
+            p50: p50_us * 1_000,
+            p99: p99_us * 1_000,
+            ..LatencyStats::default()
+        }
+    }
+
+    #[test]
+    fn probed_open_logs_selected_mode_and_every_probe_outcome() {
+        let mut report = mem_open_report();
+        let probe = ProbeReport {
+            fs: FsKind::Btrfs,
+            results: vec![
+                (SyncMode::DirectRwfDsync, ProbeOutcome::OpenRejected(22)),
+                (
+                    SyncMode::DirectODsync,
+                    ProbeOutcome::Durable(lat(812, 1_903)),
+                ),
+                (SyncMode::DirectFdatasync, ProbeOutcome::WriteRejected(5)),
+                (SyncMode::BufferedFdatasync, ProbeOutcome::VerifyFailed),
+            ],
+            selected: SyncMode::DirectODsync,
+        };
+        report.wal_store = Some(store_report(Some(probe), SyncMode::DirectODsync));
+        let line = wal_open_detail(&report);
+        assert!(
+            line.starts_with(
+                "fs=btrfs mode=direct+o_dsync source=probe nocow=set segments_nocow=on created_slots=4 \
+                 probe=direct+rwf_dsync:open_rejected(errno=22);\
+                 direct+o_dsync:p50_us=812,p99_us=1903;\
+                 direct+fdatasync:write_rejected(errno=5);\
+                 buffered+fdatasync:verify_failed checkpoint=none replayed="
+            ),
+            "{line}"
+        );
+        assert!(!line.contains('\n'), "{line}");
+    }
+
+    #[test]
+    fn fixed_mode_open_logs_source_fixed_without_probe() {
+        let mut report = mem_open_report();
+        report.wal_store = Some(store_report(None, SyncMode::BufferedFdatasync));
+        let line = wal_open_detail(&report);
+        assert!(
+            line.starts_with("fs=btrfs mode=buffered+fdatasync source=fixed nocow=set "),
+            "{line}"
+        );
+        assert!(!line.contains("probe="), "{line}");
+        assert!(line.ends_with(&format!("term={}", report.term)), "{line}");
+    }
+
+    #[test]
+    fn report_without_block_store_logs_only_recovery() {
+        let report = mem_open_report();
+        assert!(report.wal_store.is_none());
+        let line = wal_open_detail(&report);
+        assert!(line.starts_with("checkpoint=none replayed=0 "), "{line}");
     }
 }

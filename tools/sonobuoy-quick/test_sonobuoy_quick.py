@@ -134,7 +134,11 @@ step (walking mount components without following symlinks) and removes the
 dir via `O_NOFOLLOW` directory fds while refusing to cross any child whose
 `(st_dev, mnt_id)` differs (including same-filesystem bind mounts). `--keep-workdir` (forwarded over
 `--ssh-host` too) still runs and verifies the mount teardown, keeps only
-the files, and such a run never counts for the gate. The node runtime dir
+the files, and such a run never counts for the gate. `--server-arg=--flag`
+(repeatable, forwarded over `--ssh-host` too) appends release-server flags
+AFTER the defaults, so the last occurrence wins (`--wal-fdatasync=false`
+restores the production WAL start-up probe); they are recorded verbatim as
+`server_extra_args` and such a run never counts for the gate either. The node runtime dir
 (`/run/rksq-*`, sandbox namespace bind mounts) is created + pinned and torn
 down by the same mount-aware code; a leaked mount or removal error there
 FAILs the run. Ginkgo suite markers are judged before any testcase counts:
@@ -213,7 +217,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 HERE = pathlib.Path(__file__).resolve().parent
 TOOLS = HERE.parent
@@ -2878,7 +2882,10 @@ def load_coredns_gate() -> Any:
     return module
 
 
-def server_argv(bin_dir: pathlib.Path, run: dict[str, Any]) -> list[str]:
+def server_argv(bin_dir: pathlib.Path, run: dict[str, Any], extra: Sequence[str] = ()) -> list[str]:
+    """The release server's argv. `extra` (`--server-arg`) is appended AFTER the
+    defaults, and the server's parser lets the last occurrence of a flag win, so
+    e.g. `--wal-fdatasync=false` restores the production WAL start-up probe."""
     return [
         str(bin_dir / "rustkube"), "server", "--single-node", "--spawn-runtime",
         "--data-dir", str(run["data_dir"]),
@@ -2897,6 +2904,7 @@ def server_argv(bin_dir: pathlib.Path, run: dict[str, Any]) -> list[str]:
         "--cni-bin-dir", str(run["cni_bin_dir"]),
         "--wal-fdatasync",
         "--allow-volatile-wal",
+        *extra,
     ]
 
 
@@ -2987,7 +2995,8 @@ class NodeLocalCluster:
         prev_deferring = CANCEL.deferring
         CANCEL.deferring = True
         try:
-            self.proc = subprocess.Popen(server_argv(self.bin_dir, run), stdout=self.log_fh, stderr=subprocess.STDOUT, start_new_session=True)
+            argv = server_argv(self.bin_dir, run, getattr(self.args, "server_arg", None) or ())
+            self.proc = subprocess.Popen(argv, stdout=self.log_fh, stderr=subprocess.STDOUT, start_new_session=True)
         finally:
             CANCEL.deferring = prev_deferring
         if not prev_deferring:
@@ -4090,6 +4099,9 @@ def remote_node_argv(args: argparse.Namespace, stage_var: str = "$d") -> str:
         argv += ["--cni-profile", args.cni_profile]
     if args.keep_workdir:
         argv.append("--keep-workdir")
+    # `=` form: each value starts with `--`, which a separate argv word would
+    # make argparse read as an option of its own.
+    argv += [f"--server-arg={a}" for a in getattr(args, "server_arg", None) or ()]
     # The SSH channel's stdin is the remote run's lifeline: EOF (local
     # harness cancelled or gone) => SIGTERM => the remote's own teardown.
     argv.append("--stdin-lifeline")
@@ -4323,7 +4335,7 @@ def run_remote(args: argparse.Namespace) -> dict[str, Any]:
     # A remote `cancelled` record is never trusted for the exit status
     # (`exit_status` derives it locally) and always forces FAIL.
     seal_cancelled(report)
-    return seal_ssh_report(report, keep_workdir=bool(args.keep_workdir))
+    return exclude_server_args(seal_ssh_report(report, keep_workdir=bool(args.keep_workdir)), getattr(args, "server_arg", None) or ())
 
 
 # `--ssh-host` always boots ONE remote `--node-local` server: the graph node
@@ -4405,6 +4417,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--coredns-image", default="", help="digest-pinned CoreDNS image (default: tools/coredns-stock pin)")
     p.add_argument("--cluster-dns", default="10.96.0.10", help="kube-dns ClusterIP (--node-local)")
     p.add_argument("--cluster-domain", default="cluster.local", help="cluster domain (--node-local)")
+    p.add_argument(
+        "--server-arg", action="append", default=[], metavar="FLAG",
+        help="extra release-server flag appended after the defaults, last wins (repeatable; write --server-arg=--flag[=value]; "
+             "--node-local / --ssh-host only; recorded verbatim in the report, so never a secret; the run never counts for the gate)",
+    )
     # Internal (set by --ssh-host on the remote side): stdin EOF => SIGTERM.
     p.add_argument("--stdin-lifeline", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args(argv)
@@ -4429,6 +4446,13 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.coredns_image:
         check(bool(DIGEST_IMAGE_RE.match(args.coredns_image)), "--coredns-image must be tag@sha256-pinned")
     check(not args.stdin_lifeline or args.node_local, "--stdin-lifeline is internal to --ssh-host (remote --node-local only)")
+    server_args = getattr(args, "server_arg", None) or []
+    check(not server_args or bool(args.node_local or args.ssh_host), "--server-arg only applies to --node-local / --ssh-host")
+    for a in server_args:
+        check(
+            len(a) > 2 and a.startswith("--") and not any(c in a for c in "\0\n\r"),
+            f"--server-arg {a!r} must be one single-line server flag (write --server-arg=--flag[=value])",
+        )
 
 
 def resolve_tools(cache_dir: pathlib.Path, stage_dir: pathlib.Path, kubeconfig: pathlib.Path) -> tuple[Tools, dict[str, Any]]:
@@ -4535,10 +4559,24 @@ def run_local(args: argparse.Namespace) -> dict[str, Any]:
                 CANCEL.release()
     meta["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))
     meta["duration_s"] = round(time.time() - started, 1)
-    return finalize_host_report(finalize_report(ev, meta), meta.get("node_teardown") if cluster is not None else None, meta.get("work_teardown"))
+    report = finalize_host_report(finalize_report(ev, meta), meta.get("node_teardown") if cluster is not None else None, meta.get("work_teardown"))
+    return exclude_server_args(report, getattr(args, "server_arg", None) or ())
 
 
 KEEP_WORKDIR_EXCLUSION = "--keep-workdir: the per-run work dir was retained, so clean removal is unproven; never counts for the gate"
+SERVER_ARG_EXCLUSION = "--server-arg: the release server ran with non-default flags (an experiment, not the shipped configuration); never counts for the gate"
+
+
+def exclude_server_args(report: dict[str, Any], server_args: Sequence[str]) -> dict[str, Any]:
+    """A run whose server got extra `--server-arg` flags is an experiment: it
+    records them verbatim (`server_extra_args`) and never counts for the gate."""
+    if server_args:
+        report["server_extra_args"] = list(server_args)
+        excl = report.setdefault("gate_exclusions", [])
+        if SERVER_ARG_EXCLUSION not in excl:
+            excl.append(SERVER_ARG_EXCLUSION)
+        report["counts_for_gate"] = False
+    return seal_report(report)
 
 
 def finalize_host_report(report: dict[str, Any], node_teardown: dict[str, Any] | None, work_teardown: dict[str, Any] | None) -> dict[str, Any]:

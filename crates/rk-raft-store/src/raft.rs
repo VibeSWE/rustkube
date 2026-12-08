@@ -230,6 +230,11 @@ pub struct OpenReport {
     pub term: u64,
     /// What `rk-wal` recovery found.
     pub wal: RecoveryReport,
+    /// What the production block store found and chose at open: filesystem, NOCOW
+    /// status, the selected sync mode and, when it ran, the full start-up probe.
+    /// `Some` only from [`crate::RaftStore::open_linux`] /
+    /// [`crate::RaftStore::open_linux_pinned`]; `None` for every other block store.
+    pub wal_store: Option<rk_wal::StoreReport>,
 }
 
 /// Process-unique [`RaftCore`] instance ids (`0` is never minted).
@@ -785,6 +790,7 @@ impl<S: BlockStore> RaftCore<S> {
             last_replayed_index: base.index + replayed,
             term: core.term,
             wal: *core.wal.recovery(),
+            wal_store: None,
         };
         Ok((core, report))
     }

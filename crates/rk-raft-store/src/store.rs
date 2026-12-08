@@ -612,7 +612,7 @@ impl RaftStore {
         };
         let store = LinuxDirectStore::open(wal).map_err(|e| wal_err("open WAL store", e))?;
         let ckpts = DirCheckpointStore::open_with(checkpoint_dir, opts)?;
-        Self::open(store, ckpts, cfg)
+        Self::open_linux_store(store, ckpts, cfg)
     }
 
     /// [`Self::open_linux`] on **already opened, descriptor-pinned** directories:
@@ -636,7 +636,23 @@ impl RaftStore {
         let store = LinuxDirectStore::open_pinned(wal_dir, wal)
             .map_err(|e| wal_err("open WAL store", e))?;
         let ckpts = DirCheckpointStore::open_pinned(checkpoint_dir, checkpoint_display, opts)?;
-        Self::open(store, ckpts, cfg)
+        Self::open_linux_store(store, ckpts, cfg)
+    }
+
+    /// [`Self::open`] for the production block store, additionally recording its
+    /// [`rk_wal::StoreReport`] in [`OpenReport::wal_store`]. The sync mode (and the
+    /// start-up probe behind it) is chosen while the WAL engine opens, so the report is
+    /// read only after [`RaftCore::open`] returns.
+    fn open_linux_store(
+        store: LinuxDirectStore,
+        mut ckpts: DirCheckpointStore,
+        cfg: RaftConfig,
+    ) -> Result<(Self, OpenReport)> {
+        let (mut core, mut report) = RaftCore::open(store, &mut ckpts, cfg)?;
+        report.wal_store = Some(core.wal().store().report().clone());
+        let clock = MonotonicClock::default();
+        core.set_now_ms(clock.now_ms());
+        Ok((Self::start_with_clock(core, ckpts, clock)?, report))
     }
 
     /// Starts the writer and checkpoint threads around an opened core. `ckpts` must be
