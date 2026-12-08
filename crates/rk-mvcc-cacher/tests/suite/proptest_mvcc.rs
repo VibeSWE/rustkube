@@ -387,8 +387,9 @@ struct Model {
     events: Vec<(u64, Bytes, WatchEvent)>,
     ring: VecDeque<(u64, usize)>,
     charged: usize,
-    /// Active `continue` leases in insertion order: `(rev, expires_ns)`.
-    leases: VecDeque<(u64, u64)>,
+    /// Active `continue` leases in insertion order: `(rev, expires_ns, snapshot)`;
+    /// `snapshot` leases (issued on the head) survive budget eviction (F-075).
+    leases: VecDeque<(u64, u64, bool)>,
     now: u64,
     watchers: Vec<WModel>,
     watchlists: usize,
@@ -449,22 +450,28 @@ impl Model {
 
     fn expire(&mut self) {
         let now = self.now;
-        self.leases.retain(|&(_, exp)| exp > now);
+        self.leases.retain(|&(_, exp, _)| exp > now);
     }
 
     fn has_lease(&mut self, rev: u64) -> bool {
         self.expire();
-        self.leases.iter().any(|&(r, _)| r == rev)
+        self.leases.iter().any(|&(r, _, _)| r == rev)
     }
 
-    fn lease_insert(&mut self, rev: u64) {
+    fn has_snapshot_lease(&mut self, rev: u64) -> bool {
+        self.expire();
+        self.leases.iter().any(|&(r, _, snap)| r == rev && snap)
+    }
+
+    fn lease_insert(&mut self, rev: u64, snap: bool) {
         self.expire();
         let exp = self.now.saturating_add(self.s.ttl);
         if let Some(l) = self.leases.iter_mut().find(|l| l.0 == rev) {
             l.1 = exp;
+            l.2 |= snap;
             return;
         }
-        self.leases.push_back((rev, exp));
+        self.leases.push_back((rev, exp, snap));
         while self.leases.len() > self.s.pin_cap {
             self.leases.pop_front();
         }
@@ -478,9 +485,16 @@ impl Model {
         }
     }
 
+    /// Explicit compaction: every lease below the floor ends.
     fn prune_leases(&mut self) {
         let floor = self.floor;
-        self.leases.retain(|&(r, _)| r >= floor);
+        self.leases.retain(|&(r, _, _)| r >= floor);
+    }
+
+    /// Budget eviction: only overlay leases below the floor end.
+    fn prune_overlay_leases(&mut self) {
+        let floor = self.floor;
+        self.leases.retain(|&(r, _, snap)| r >= floor || snap);
     }
 
     fn commit(&mut self, key: Bytes, cur: Option<KvEntry>) {
@@ -508,7 +522,7 @@ impl Model {
             self.floor = r;
         }
         if self.floor > old_floor {
-            self.prune_leases();
+            self.prune_overlay_leases();
         }
         let ev = to_event(rev, prev, cur);
         self.events.push((rev, key.clone(), ev.clone()));
@@ -585,6 +599,7 @@ impl Model {
         let continuation = start_after.is_some() && at.is_some();
         let at = match at {
             None => self.head,
+            Some(r) if r < self.floor && continuation && self.has_snapshot_lease(r) => r,
             Some(r) if r < self.floor => {
                 return Err(StoreError::Compacted {
                     requested: Revision(r),
@@ -607,7 +622,8 @@ impl Model {
             if continuation {
                 self.lease_renew(at);
             } else {
-                self.lease_insert(at);
+                let snap = at == self.head;
+                self.lease_insert(at, snap);
             }
         }
         Ok(page)
@@ -784,6 +800,7 @@ impl Run {
                 pin_capacity: s.pin_cap,
                 pin_ttl_ns: s.ttl,
                 max_watchlist_cursors: s.max_watchlists,
+                ..MvccConfig::default()
             })
             .clock(clock.clone());
         if s.index {
@@ -964,7 +981,7 @@ impl Run {
                     self.m.cursors[i.index(self.m.cursors.len())].rev
                 };
                 self.store.unpin(Revision(rev));
-                self.m.leases.retain(|&(r, _)| r != rev);
+                self.m.leases.retain(|&(r, _, _)| r != rev);
             }
             Op::Compact(at) => {
                 let target = match at {

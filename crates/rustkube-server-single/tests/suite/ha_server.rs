@@ -2609,3 +2609,57 @@ async fn read_as(
     };
     res.unwrap()
 }
+
+/// F-075 (HA): every replica opens with the shipped history budget, so a follower
+/// watch from an RV older than ~3 MiB of overwrites streams instead of `410`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ha_follower_watch_from_rv_survives_large_overwrites() {
+    const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    let cluster = HaCluster::start();
+    let (kc, leader) = Box::pin(ready_cluster(&cluster)).await;
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let follower = [1u64, 2, 3].into_iter().find(|&id| id != leader).unwrap();
+    let call = async |id: u64, method: &str, path: &str, body: Option<Value>| {
+        let body = body.map(|b| serde_json::to_vec(&b).unwrap());
+        let addr = cluster.api_addrs[&id];
+        https_call(
+            addr,
+            method,
+            path,
+            &kc.ca_cert_pem,
+            creds,
+            None,
+            body.as_deref(),
+        )
+        .await
+        .unwrap()
+    };
+    let cm = |name: &str, v: String| {
+        json!({"apiVersion": "v1", "kind": "ConfigMap",
+               "metadata": {"name": name, "namespace": "default"}, "data": {"k": v}})
+    };
+    let (code, _, out) = call(leader, "POST", CMS, Some(cm("watched", "v0".into()))).await;
+    assert_eq!(code, 201, "{out}");
+    let rv = event_rv(&json!({ "object": serde_json::from_str::<Value>(&out).unwrap() }));
+    let blob = "x".repeat(600 << 10);
+    for i in 0..6 {
+        let (method, path) = if i == 0 {
+            ("POST", CMS.to_owned())
+        } else {
+            ("PUT", format!("{CMS}/big"))
+        };
+        let (code, _, out) =
+            call(leader, method, &path, Some(cm("big", format!("{i}{blob}")))).await;
+        assert!(code == 200 || code == 201, "write {i}: {code} {out:.200}");
+    }
+    // A linearizable LIST makes the follower apply every write first.
+    let (code, _, out) = call(follower, "GET", CMS, None).await;
+    assert_eq!(code, 200, "{out:.200}");
+    let path = format!("{CMS}?watch=true&resourceVersion={rv}&timeoutSeconds=1");
+    let (code, _, out) = call(follower, "GET", &path, None).await;
+    assert_eq!(code, 200, "follower watch from rv {rv}: {out:.300}");
+    let events = watch_events(&out);
+    assert!(events.iter().all(|e| e["type"] != "ERROR"), "{out:.300}");
+    let modified = events.iter().filter(|e| e["type"] == "MODIFIED").count();
+    assert_eq!(modified, 5, "follower watch from rv {rv}");
+}

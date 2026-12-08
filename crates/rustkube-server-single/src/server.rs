@@ -1946,8 +1946,9 @@ async fn start_ha_control_plane(
             .as_ref()
             .map(build_encryption_config)
             .transpose()?;
-        let voter_cfg =
+        let mut voter_cfg =
             ha_open.to_voter_config(&cfg_open.data_dir, &cfg_open.pki_dir(), cfg_open.wal);
+        voter_cfg.history = cfg_open.voter_history();
         let (ha_store, raft_addr) = open_ha_replica_store(&voter_cfg, &stalls)?;
         let store = ServerStore::ha(ha_store, encryption);
         Ok::<_, ServerError>((pki, store, raft_addr))
@@ -2473,7 +2474,12 @@ fn shutdown_early_on_err<T>(
 pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError> {
     let store_dir = config.store_dir();
     let wal_tuning = config.wal;
-    let raft_cfg = RaftConfig::default();
+    let retention = config.history_retention();
+    config.history.install("single-node", retention);
+    let raft_cfg = RaftConfig {
+        mvcc: config.history.mvcc(retention),
+        ..RaftConfig::default()
+    };
     match config.storage {
         StorageMode::Durable => {
             let wal_dir = store_dir.join("wal");

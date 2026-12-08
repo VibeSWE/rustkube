@@ -107,6 +107,14 @@ Options:
   --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
   --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
   --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
+  --history-min-age <DUR>      Keep MVCC history this young past the soft caps, so watches
+                               and list continues from it never get 410 (default: 75s,
+                               capped at --compaction-retention; also `--ha-voter`)
+  --history-soft-mib <N>       MVCC history soft byte cap (default: 64)
+  --history-soft-events <N>    MVCC history soft revision cap (default: 65536)
+  --history-hard-mib <N>       MVCC history hard byte cap, regardless of age (default: 512)
+  --history-hard-events <N>    MVCC history hard revision cap, regardless of age
+                               (default: 1048576)
   --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
                                keep renewing their certs, but no new node can enroll
   --bootstrap-token <ID.SECRET>

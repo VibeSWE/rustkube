@@ -524,50 +524,113 @@ fn capacity_evicted_continuation_is_410_at_head_and_older_revisions() {
 }
 
 #[test]
-fn implicit_ring_eviction_prunes_dead_leases() {
+fn budget_eviction_keeps_snapshot_leases_and_prunes_overlay_ones() {
     let (s, _clock) = manual_store(MvccConfig {
         ring_max_events: 4,
-        pin_capacity: 2,
+        pin_capacity: 3,
         ..MvccConfig::default()
     });
     for i in 0..4 {
         put(&s, &format!("/i/{i}"), "v");
     }
-    let p1 = s.list_page_counted(b"/i/", None, 1, None).unwrap();
-    assert_eq!(s.stats().pins, 1);
-    // Budget eviction pushes the floor past the leased revision.
+    // A fresh (head) page leases its own snapshot; a historical page an overlay.
+    let snap = s.list_page_counted(b"/i/", None, 1, None).unwrap();
+    let mid = put(&s, "/other", "x");
+    put(&s, "/other", "x");
+    let overlay = s.list_page_counted(b"/i/", None, 1, Some(mid)).unwrap();
+    assert_eq!(s.stats().pins, 2);
+    // Budget eviction pushes the floor past both leased revisions (F-075).
     for _ in 0..8 {
         put(&s, "/other", "x");
     }
-    assert!(s.compacted_revision() > p1.page.rev);
+    assert!(s.compacted_revision() > snap.page.rev);
+    assert_eq!(s.stats().pins, 1, "only the dead overlay lease is pruned");
+    let next = |p: &CountedPage| {
+        s.list_page_counted(
+            b"/i/",
+            p.page.continue_after.as_deref(),
+            1,
+            Some(p.page.rev),
+        )
+    };
+    let page2 = next(&snap).unwrap();
+    assert_eq!(page2.page.rev, snap.page.rev);
     assert_eq!(
-        s.stats().pins,
-        0,
-        "dead lease pruned on implicit compaction"
+        page2.page.entries.first().map(|e| e.key.as_ref()),
+        Some(&b"/i/1"[..])
     );
-    // Two fresh clients both fit (the dead lease no longer displaces one).
-    let a = s.list_page_counted(b"/i/", None, 1, None).unwrap();
-    put(&s, "/other", "y");
-    let b = s.list_page_counted(b"/i/", None, 1, None).unwrap();
-    assert_eq!(s.stats().pins, 2);
+    assert!(is_410(next(&overlay)));
+    // An explicit compaction still ends every lease below it.
+    s.compact_sync(s.current_revision());
+    assert!(is_410(next(&page2)));
+    assert_eq!(s.stats().lease_capacity_evictions, 0);
+}
+
+#[test]
+fn lease_capacity_evictions_are_counted() {
+    let (s, _clock) = manual_store(MvccConfig {
+        pin_capacity: 1,
+        ..MvccConfig::default()
+    });
+    for i in 0..4 {
+        put(&s, &format!("/c/{i}"), "v");
+    }
+    let first = s.list_page_counted(b"/c/", None, 1, None).unwrap();
+    put(&s, "/other", "x");
+    s.list_page_counted(b"/c/", None, 1, None).unwrap();
+    assert_eq!(s.stats().lease_capacity_evictions, 1);
+    assert!(is_410(s.list_page_counted(
+        b"/c/",
+        first.page.continue_after.as_deref(),
+        1,
+        Some(first.page.rev)
+    )));
+}
+
+/// F-075: the shipped budget with a 2 MiB soft cap. ~3 MiB of overwrites within the
+/// minimum age keep a fresh revision watchable; once it is older, the soft cap
+/// evicts it (no forced eviction); past the hard cap young history goes, counted.
+#[test]
+fn f075_min_age_keeps_a_fresh_rv_watchable_until_it_ages() {
+    static HOOKED: AtomicU64 = AtomicU64::new(0);
+    fn hook(o: Overflow) {
+        if let Overflow::RingForced { revisions, .. } = o {
+            HOOKED.fetch_add(revisions, Ordering::SeqCst);
+        }
+    }
+    let _ = crate::set_overflow_hook(hook);
+    let cfg = MvccConfig {
+        ring_max_bytes: 2 << 20,
+        ring_hard_max_bytes: 8 << 20,
+        ..MvccConfig::production()
+    };
+    let (s, clock) = manual_store(cfg);
+    let big = "x".repeat(256 << 10);
+    let rv = put(&s, "/registry/configmaps/default/watched", "v0");
+    for i in 0..12 {
+        put(&s, "/registry/crds/big", &format!("{i}{big}"));
+    }
+    assert!(s.compacted_revision() <= rv);
+    assert!(s.subscribe(b"/", rv).is_ok());
     assert!(
-        s.list_page_counted(
-            b"/i/",
-            a.page.continue_after.as_deref(),
-            1,
-            Some(a.page.rev)
-        )
-        .is_ok()
+        s.get_sync(b"/registry/configmaps/default/watched", Some(rv))
+            .is_ok()
     );
-    assert!(
-        s.list_page_counted(
-            b"/i/",
-            b.page.continue_after.as_deref(),
-            1,
-            Some(b.page.rev)
-        )
-        .is_ok()
-    );
+    // 76 s later the next write may evict it under the soft cap.
+    clock.0.fetch_add(76_000_000_000, Ordering::SeqCst);
+    let young = put(&s, "/registry/crds/big", &big);
+    assert!(s.compacted_revision() > rv);
+    assert!(s.subscribe(b"/", rv).is_err());
+    assert_eq!(s.stats().ring_forced_evictions, 0);
+    // Past the 8 MiB hard cap even young history is evicted, and reported.
+    for i in 0..40 {
+        put(&s, "/registry/crds/big", &format!("{i}{big}"));
+    }
+    assert!(s.compacted_revision() > young);
+    let forced = s.stats().ring_forced_evictions;
+    assert!(forced > 0);
+    assert!(s.stats().ring_bytes <= 8 << 20);
+    assert!(HOOKED.load(Ordering::SeqCst) >= forced);
 }
 
 #[test]

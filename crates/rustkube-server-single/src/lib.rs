@@ -51,6 +51,7 @@ pub mod csi_provisioner;
 pub mod error;
 pub mod ha_server;
 pub mod ha_voter;
+pub mod history;
 mod https;
 mod lease_fence;
 pub mod log;

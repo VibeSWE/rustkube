@@ -358,7 +358,8 @@ pub enum CheckpointRun {
     Superseded(u64),
 }
 
-const _: () = assert!(core::mem::size_of::<RaftConfig>() <= 128);
+// +24 B: the F-075 history budget (`MvccConfig` min age + hard caps); read once per open.
+const _: () = assert!(core::mem::size_of::<RaftConfig>() <= 152);
 const _: () = assert!(core::mem::size_of::<CheckpointDone>() <= 40);
 const _: () = assert!(core::mem::size_of::<CheckpointRun>() <= 48);
 const _: () = assert!(core::mem::size_of::<CheckpointJob>() <= 64);

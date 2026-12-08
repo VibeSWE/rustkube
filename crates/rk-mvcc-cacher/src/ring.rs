@@ -9,9 +9,15 @@
 //! * exceeding the event / byte budget evicts the oldest deltas and **advances the
 //!   compaction floor** (implicit compaction), so a reader that needs evicted history
 //!   deterministically receives `410 Gone` instead of a silently incomplete answer.
-//!   The byte budget is strict: a single delta whose charge alone exceeds it is
-//!   evicted immediately (the floor advances to its revision) rather than kept
-//!   resident above budget.
+//!
+//! The budget has two tiers ([`RingLimits`], F-075): over the **soft** budget only
+//! deltas committed at least `min_age_ns` ago are evicted, so the floor never passes
+//! a revision younger than that (the upstream watch cache keeps `>= 75 s`); the
+//! **hard** budget bounds memory regardless of age, and every revision it evicts
+//! while still younger than `min_age_ns` is counted
+//! ([`DeltaRing::forced_evictions`]). A single delta/batch over the hard budget is
+//! never retained (the floor advances to its revision). [`DeltaRing::new`] is the
+//! single-tier ring (`min_age_ns = 0`, hard = soft).
 //!
 //! A per-key revision index (`key -> ascending (revision, first delta offset)`) is
 //! maintained incrementally on push and trimmed on eviction, so it never outlives the
@@ -137,10 +143,27 @@ impl RingEntry {
     }
 }
 
+/// Two-tier budget of a [`DeltaRing`] (module docs).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RingLimits {
+    /// Soft event budget: over it, deltas at least `min_age_ns` old are evicted.
+    pub max_events: usize,
+    /// Soft byte budget (charged bytes).
+    pub max_bytes: usize,
+    /// Hard event budget: over it, the oldest deltas go regardless of age.
+    pub hard_max_events: usize,
+    /// Hard byte budget.
+    pub hard_max_bytes: usize,
+    /// Minimum age (clock nanoseconds) before the soft budget may evict a delta.
+    pub min_age_ns: u64,
+}
+
 /// Bounded, dense, revision-indexed delta history.
 #[derive(Debug)]
 pub struct DeltaRing {
     deltas: VecDeque<RingEntry>,
+    /// Commit time of each entry of `deltas` (same order, same length).
+    times: VecDeque<u64>,
     /// Retained revisions touching each key (ascending, deduplicated) with the
     /// key's first delta offset in that revision. Exactly the keys of the retained
     /// deltas: bounded by [`Self::len`].
@@ -150,6 +173,11 @@ pub struct DeltaRing {
     charged: usize,
     max_events: usize,
     max_bytes: usize,
+    hard_max_events: usize,
+    hard_max_bytes: usize,
+    min_age_ns: u64,
+    /// Revisions the hard budget evicted while younger than `min_age_ns`.
+    forced: u64,
     /// Most keys ever indexed at once (test introspection of transient growth).
     #[cfg(test)]
     peak_indexed_keys: usize,
@@ -159,16 +187,37 @@ pub struct DeltaRing {
 pub type HistoryRing = DeltaRing;
 
 impl DeltaRing {
-    /// Empty ring whose floor (and head) is `floor`.
+    /// Empty single-tier ring whose floor (and head) is `floor`.
     pub fn new(floor: u64, max_events: usize, max_bytes: usize) -> Self {
+        Self::with_limits(
+            floor,
+            RingLimits {
+                max_events,
+                max_bytes,
+                hard_max_events: max_events,
+                hard_max_bytes: max_bytes,
+                min_age_ns: 0,
+            },
+        )
+    }
+
+    /// Empty two-tier ring whose floor (and head) is `floor` (a hard budget below
+    /// the soft one is raised to it).
+    pub fn with_limits(floor: u64, l: RingLimits) -> Self {
+        let max_events = l.max_events.max(1);
         DeltaRing {
             deltas: VecDeque::new(),
+            times: VecDeque::new(),
             key_revs: HashMap::new(),
             floor,
             events: 0,
             charged: 0,
-            max_events: max_events.max(1),
-            max_bytes,
+            max_events,
+            max_bytes: l.max_bytes,
+            hard_max_events: l.hard_max_events.max(max_events),
+            hard_max_bytes: l.hard_max_bytes.max(l.max_bytes),
+            min_age_ns: l.min_age_ns,
+            forced: 0,
             #[cfg(test)]
             peak_indexed_keys: 0,
         }
@@ -199,28 +248,51 @@ impl DeltaRing {
         self.charged
     }
 
+    /// Revisions the hard budget evicted while younger than the minimum age
+    /// (cumulative; F-075 overflow metric).
+    pub fn forced_evictions(&self) -> u64 {
+        self.forced
+    }
+
     /// Append the delta for revision `head + 1`, evicting (and implicitly compacting)
     /// the oldest history when over budget. Returns the new floor.
     pub fn push(&mut self, delta: Arc<Delta>) -> u64 {
-        self.push_entry(RingEntry::Single(delta))
+        self.push_at(delta, 0)
+    }
+
+    /// [`Self::push`] committed at clock time `now_ns`.
+    pub fn push_at(&mut self, delta: Arc<Delta>, now_ns: u64) -> u64 {
+        self.push_entry(RingEntry::Single(delta), now_ns)
     }
 
     /// Append an atomic multi-key batch of deltas all sharing revision `head + 1`,
     /// evicting (and implicitly compacting) the oldest history when over budget.
     /// Returns the new floor.
-    pub fn push_batch(&mut self, mut deltas: Vec<Arc<Delta>>) -> u64 {
+    pub fn push_batch(&mut self, deltas: Vec<Arc<Delta>>) -> u64 {
+        self.push_batch_at(deltas, 0)
+    }
+
+    /// [`Self::push_batch`] committed at clock time `now_ns`.
+    pub fn push_batch_at(&mut self, mut deltas: Vec<Arc<Delta>>, now_ns: u64) -> u64 {
         if deltas.is_empty() {
             return self.floor;
         }
         if deltas.len() == 1 {
             if let Some(d) = deltas.pop() {
-                return self.push_entry(RingEntry::Single(d));
+                return self.push_entry(RingEntry::Single(d), now_ns);
             }
         }
-        self.push_entry(RingEntry::Batch(deltas))
+        self.push_entry(RingEntry::Batch(deltas), now_ns)
     }
 
-    fn push_entry(&mut self, entry: RingEntry) -> u64 {
+    /// `true` when the oldest retained entry is younger than the minimum age.
+    fn front_is_young(&self, now_ns: u64) -> bool {
+        self.times
+            .front()
+            .is_some_and(|&t| now_ns.saturating_sub(t) < self.min_age_ns)
+    }
+
+    fn push_entry(&mut self, entry: RingEntry, now_ns: u64) -> u64 {
         debug_assert_eq!(entry.rev(), self.head() + 1, "revisions are dense");
         debug_assert!(
             entry.as_slice().iter().all(|d| d.rev == entry.rev()),
@@ -229,23 +301,35 @@ impl DeltaRing {
         let rev = entry.rev();
         let len = entry.len();
         let Some(charge) = entry.checked_charge() else {
-            self.evict_all_through(rev);
+            self.evict_all_through(rev, now_ns);
             return self.floor;
         };
-        // Strict budgets: a delta/batch that alone exceeds the event or byte budget
-        // can never be retained. Every older entry would be evicted before it, so
-        // drop all history and advance the floor to its revision (floor == head)
+        // Strict hard budget: a delta/batch that alone exceeds the hard event or byte
+        // budget can never be retained. Every older entry would be evicted before it,
+        // so drop all history and advance the floor to its revision (floor == head)
         // without ever indexing its keys.
-        if len > self.max_events || charge > self.max_bytes {
-            self.evict_all_through(rev);
+        if len > self.hard_max_events || charge > self.hard_max_bytes {
+            self.evict_all_through(rev, now_ns);
             return self.floor;
         }
-        // Evict oldest entries before adding `charge` and `len`, so neither running
-        // total can overflow `usize` (even when budgets approach `usize::MAX`).
-        let max_existing_events = self.max_events - len;
-        let max_existing_bytes = self.max_bytes - charge;
+        // Evict oldest entries before adding `charge` and `len` (saturating, so no
+        // running total can overflow `usize` even when budgets approach `usize::MAX`):
+        // past the hard budget always, past the soft budget only while the oldest
+        // entry is at least `min_age_ns` old.
         let mut evicted = false;
-        while self.events > max_existing_events || self.charged > max_existing_bytes {
+        loop {
+            let events = self.events.saturating_add(len);
+            let bytes = self.charged.saturating_add(charge);
+            let over_hard = events > self.hard_max_events || bytes > self.hard_max_bytes;
+            let over_soft = events > self.max_events || bytes > self.max_bytes;
+            if self.deltas.is_empty() || !(over_hard || over_soft) {
+                break;
+            }
+            let young = self.front_is_young(now_ns);
+            if young && !over_hard {
+                break;
+            }
+            self.forced = self.forced.saturating_add(u64::from(young));
             self.evict_front();
             evicted = true;
         }
@@ -267,15 +351,29 @@ impl DeltaRing {
             self.peak_indexed_keys = self.peak_indexed_keys.max(self.key_revs.len());
         }
         self.deltas.push_back(entry);
+        self.times.push_back(now_ns);
         self.floor
     }
 
-    /// Drop all retained history (releasing index memory) and set the floor to `rev`.
+    /// Drop all retained history (releasing index memory) and set the floor to `rev`
+    /// (an over-budget entry at `now_ns`: young history it drops is forced).
     #[cold]
     #[inline(never)]
-    fn evict_all_through(&mut self, rev: u64) {
+    fn evict_all_through(&mut self, rev: u64, now_ns: u64) {
+        let min_age = self.min_age_ns;
+        let young = self
+            .times
+            .iter()
+            .filter(|&&t| now_ns.saturating_sub(t) < min_age)
+            .count();
+        self.forced = self
+            .forced
+            .saturating_add(u64::try_from(young).unwrap_or(u64::MAX))
+            .saturating_add(u64::from(min_age > 0));
         self.deltas.clear();
         self.deltas.shrink_to(64);
+        self.times.clear();
+        self.times.shrink_to(64);
         self.key_revs = HashMap::new();
         self.events = 0;
         self.charged = 0;
@@ -296,6 +394,7 @@ impl DeltaRing {
 
     fn evict_front(&mut self) {
         if let Some(entry) = self.deltas.pop_front() {
+            self.times.pop_front();
             self.charged -= entry.checked_charge().unwrap_or(0);
             self.events -= entry.len();
             let rev = entry.rev();
@@ -328,6 +427,7 @@ impl DeltaRing {
         if self.deltas.is_empty() {
             // Keep memory bounded after large bursts.
             self.deltas.shrink_to(64);
+            self.times.shrink_to(64);
         }
         self.shrink_key_index();
         self.floor
@@ -437,6 +537,77 @@ mod tests {
             prev: (prev_len > 0).then(|| entry(prev_len)),
             cur: Some(entry(1)),
         })
+    }
+
+    const SEC: u64 = 1_000_000_000;
+
+    fn two_tier(min_age_ns: u64) -> DeltaRing {
+        DeltaRing::with_limits(
+            0,
+            RingLimits {
+                max_events: 4,
+                max_bytes: usize::MAX,
+                hard_max_events: 8,
+                hard_max_bytes: usize::MAX,
+                min_age_ns,
+            },
+        )
+    }
+
+    /// F-075: over the soft budget only deltas at least `min_age_ns` old are
+    /// evicted; the floor never passes a younger revision below the hard budget.
+    #[test]
+    fn soft_budget_keeps_young_history() {
+        let mut r = two_tier(75 * SEC);
+        for rev in 1..=8 {
+            assert_eq!(r.push_at(d(rev, 1), rev * SEC), 0, "young: no eviction");
+        }
+        assert_eq!((r.len(), r.forced_evictions()), (8, 0));
+        // Revisions 1..=5 are now >= 75 s old: the soft budget trims back to 4 events.
+        assert_eq!(r.push_at(d(9, 1), 80 * SEC), 5);
+        assert_eq!((r.len(), r.floor(), r.forced_evictions()), (4, 5, 0));
+        assert!(r.check(5).is_ok() && r.check(4).is_err());
+    }
+
+    /// F-075: the hard budget bounds memory regardless of age and counts every
+    /// revision it evicts while still young.
+    #[test]
+    fn hard_budget_forces_and_counts_young_evictions() {
+        let mut r = two_tier(75 * SEC);
+        for rev in 1..=8 {
+            r.push_at(d(rev, 1), SEC);
+        }
+        assert_eq!(r.push_at(d(9, 1), 2 * SEC), 1);
+        assert_eq!(r.push_at(d(10, 1), 2 * SEC), 2);
+        assert_eq!((r.len(), r.forced_evictions()), (8, 2));
+        // `min_age_ns = 0` is the single-tier ring: nothing is ever "forced".
+        let mut z = two_tier(0);
+        for rev in 1..=10 {
+            z.push_at(d(rev, 1), SEC);
+        }
+        assert_eq!((z.len(), z.floor(), z.forced_evictions()), (4, 6, 0));
+    }
+
+    /// An entry over the hard byte budget is never retained; the young history it
+    /// displaces is counted.
+    #[test]
+    fn oversized_entry_drops_young_history_counted() {
+        let mut r = DeltaRing::with_limits(
+            0,
+            RingLimits {
+                max_events: 100,
+                max_bytes: 2 * DELTA_OVERHEAD_BYTES + 200,
+                hard_max_events: 100,
+                hard_max_bytes: 4 * DELTA_OVERHEAD_BYTES + 400,
+                min_age_ns: 75 * SEC,
+            },
+        );
+        r.push_at(d(1, 100), SEC);
+        r.push_at(d(2, 100), SEC);
+        r.push_at(d(3, 100), SEC);
+        assert_eq!((r.len(), r.forced_evictions()), (3, 0), "young, under hard");
+        assert_eq!(r.push_at(d(4, 10_000), SEC), 4);
+        assert_eq!((r.len(), r.forced_evictions()), (0, 4));
     }
 
     #[test]
