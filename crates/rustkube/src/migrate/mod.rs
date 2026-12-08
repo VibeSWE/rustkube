@@ -32,6 +32,7 @@ pub mod bolt;
 pub mod bundle;
 pub mod ctb;
 pub mod dra;
+pub mod export;
 pub mod export_bolt;
 pub mod export_convert;
 pub mod export_manifest;
