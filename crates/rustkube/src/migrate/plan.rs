@@ -595,15 +595,7 @@ fn check_exported_marker(pv: &PersistentVolume, source_form: &str) -> MarkerChec
 /// `None` for every other PV (stored unchanged).
 fn restore_exported(pv: &PersistentVolume) -> Result<Option<Vec<u8>>, String> {
     let src = &pv.spec.persistent_volume_source;
-    let local_path = pv.spec.storage_class_name == "local-path"
-        || pv
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get(PROVISIONED_BY_ANNOTATION))
-            .is_some_and(|v| v == LOCAL_PATH_PROVISIONER);
-    if local_path
-        || src.csi.is_some()
+    if src.csi.is_some()
         || (src.local.is_none() && src.host_path.is_none())
         || !matches!(verify_exported_marker(pv), Ok(Some(_)))
     {
@@ -700,41 +692,32 @@ pub fn check_pv_adoption_guard(pv: &PersistentVolume) -> Option<PvAdoptionIssue>
         .or_else(|| src.local.as_deref().map(|l| ("local", l.path.as_str())));
 
     match host_or_local {
-        Some((source_form, raw_path)) if !is_local_path => {
-            match check_exported_marker(pv, source_form) {
-                MarkerCheck::Absent => check_host_or_local_pv(
-                    name,
-                    storage_class,
-                    reclaim_policy,
-                    is_retain,
-                    is_local_path,
-                    source_form,
-                    raw_path,
-                ),
-                MarkerCheck::Restorable => None,
-                MarkerCheck::Refused(reason) => Some(PvAdoptionIssue {
-                    name,
-                    storage_class,
-                    reclaim_policy,
-                    source_form: source_form.to_owned(),
-                    path: if raw_path.is_empty() {
-                        "<none>".to_owned()
-                    } else {
-                        raw_path.to_owned()
-                    },
-                    reason,
-                }),
-            }
-        }
-        Some((source_form, raw_path)) => check_host_or_local_pv(
-            name,
-            storage_class,
-            reclaim_policy,
-            is_retain,
-            is_local_path,
-            source_form,
-            raw_path,
-        ),
+        // F-036: an export marker is checked first, whatever the class (RustKube's
+        // own default class is also named `local-path`).
+        Some((source_form, raw_path)) => match check_exported_marker(pv, source_form) {
+            MarkerCheck::Absent => check_host_or_local_pv(
+                name,
+                storage_class,
+                reclaim_policy,
+                is_retain,
+                is_local_path,
+                source_form,
+                raw_path,
+            ),
+            MarkerCheck::Restorable => None,
+            MarkerCheck::Refused(reason) => Some(PvAdoptionIssue {
+                name,
+                storage_class,
+                reclaim_policy,
+                source_form: source_form.to_owned(),
+                path: if raw_path.is_empty() {
+                    "<none>".to_owned()
+                } else {
+                    raw_path.to_owned()
+                },
+                reason,
+            }),
+        },
         None if is_local_path => Some(PvAdoptionIssue {
             name,
             storage_class,
@@ -1254,6 +1237,14 @@ mod f036_tests {
         assert!(back.metadata.annotations.is_none(), "the marker is dropped");
         assert_eq!(back.metadata.uid, "uid-pv");
         assert_eq!(back.spec.persistent_volume_reclaim_policy, "Retain");
+        // RustKube's default class is also named `local-path`: the marker decides.
+        let mut classed = pv.clone();
+        classed.spec.storage_class_name = "local-path".to_owned();
+        assert!(check_pv_adoption_guard(&classed).is_none());
+        let bytes = restore_exported(&classed).unwrap().unwrap();
+        let back = PersistentVolume::decode_from_storage(&bytes, &storage_opts()).unwrap();
+        assert!(back.spec.persistent_volume_source.csi.is_some());
+        assert_eq!(back.spec.storage_class_name, "local-path");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1291,6 +1282,15 @@ mod f036_tests {
             ),
             ("symlinked directory", symlinked, "does not exist"),
             ("unmarked", local_pv(&path, None), "not adoptable"),
+            (
+                "local-path class, tampered",
+                {
+                    let mut pv = local_pv(&path, Some(format!("node-2:{path}")));
+                    pv.spec.storage_class_name = "local-path".to_owned();
+                    pv
+                },
+                "marker refused",
+            ),
         ] {
             let issue = check_pv_adoption_guard(&pv).unwrap_or_else(|| panic!("{what} passed"));
             assert!(issue.reason.contains(needle), "{what}: {}", issue.reason);

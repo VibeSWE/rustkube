@@ -188,6 +188,8 @@ fn seed_store_with_kms(root: &std::path::Path) -> (std::path::PathBuf, std::path
                 })),
             })),
             persistent_volume_reclaim_policy: "Delete".to_owned(),
+            // RustKube's built-in default class shares K3s's `local-path` name.
+            storage_class_name: "local-path".to_owned(),
             ..PersistentVolumeSpec::default()
         },
         ..PersistentVolume::default()

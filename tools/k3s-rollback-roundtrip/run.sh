@@ -329,7 +329,7 @@ metadata:
   namespace: default
 spec:
   accessModes: [ReadWriteOnce]
-  storageClassName: ""
+  storageClassName: local-path
   resources:
     requests:
       storage: 1Gi
@@ -348,7 +348,7 @@ spec:
   capacity:
     storage: 1Gi
   accessModes: [ReadWriteOnce]
-  storageClassName: ""
+  storageClassName: local-path
   persistentVolumeReclaimPolicy: Delete
   csi:
     driver: local.csi.rustkube.io

@@ -116,9 +116,13 @@ pub struct ExportedLocalPv {
 /// - `<node>` equals the `kubernetes.io/hostname` node affinity;
 /// - `<path>` equals `spec.local.path` (or `spec.hostPath.path`) and is a clean
 ///   absolute path;
-/// - `spec.persistentVolumeReclaimPolicy == "Retain"`.
+/// - `spec.persistentVolumeReclaimPolicy == "Retain"`;
+/// - the PV does not also claim `pv.kubernetes.io/provisioned-by:
+///   rancher.io/local-path`.
 ///
-/// Pure: whether the directory exists is the caller's check.
+/// The PV's `storageClassName` is not consulted: RustKube's own default class
+/// is also named `local-path`. Pure: whether the directory exists is the
+/// caller's check.
 ///
 /// # Errors
 /// A human-readable reason when a present marker does not match the PV.
@@ -135,6 +139,15 @@ pub fn verify_exported_marker(pv: &PersistentVolume) -> Result<Option<ExportedLo
             ));
         }
     };
+    if anns
+        .and_then(|a| a.get(PROVISIONED_BY_ANNOTATION))
+        .is_some_and(|v| v == LOCAL_PATH_PROVISIONER)
+    {
+        return Err(format!(
+            "{EXPORTED_LOCAL_PV_ANNOTATION} contradicts {PROVISIONED_BY_ANNOTATION}={LOCAL_PATH_PROVISIONER} \
+             (a RustKube export never claims local-path provenance)"
+        ));
+    }
     if uid.is_empty() || *uid != pv.metadata.uid {
         return Err(format!(
             "{EXPORTED_LOCAL_PV_UID_ANNOTATION} {uid:?} does not match metadata.uid {:?}",
@@ -517,6 +530,19 @@ mod tests {
         assert!(out.spec.node_affinity.is_some());
     }
 
+    /// RustKube's default class is named `local-path` too: the marker, not the
+    /// class, decides.
+    #[test]
+    fn exported_marker_restores_a_local_path_class_pv() {
+        let mut pv = exported_pv("node-1", "/data/csi-local/vols/pvc-rk-0");
+        pv.spec.storage_class_name = "local-path".to_owned();
+        let out = restore_exported_pv(&pv, "local.csi.rustkube.io").unwrap();
+        let csi = out.spec.persistent_volume_source.csi.as_ref().unwrap();
+        let attrs = csi.volume_attributes.as_ref().unwrap();
+        assert_eq!(attrs.get(CTX_ORIGIN).unwrap(), "provisioned");
+        assert_eq!(out.spec.storage_class_name, "local-path");
+    }
+
     #[test]
     fn tampered_or_missing_export_markers_are_refused() {
         let base = || exported_pv("node-1", "/data/vols/pvc-rk-0");
@@ -541,6 +567,16 @@ mod tests {
             .remove(EXPORTED_LOCAL_PV_UID_ANNOTATION);
         let mut delete = base();
         delete.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
+        let mut claims_local_path = base();
+        claims_local_path
+            .metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .insert(
+                PROVISIONED_BY_ANNOTATION.to_owned(),
+                LOCAL_PATH_PROVISIONER.to_owned(),
+            );
         let dotdot = exported_pv("node-1", "/data/../etc");
         let no_sep = {
             let mut pv = base();
@@ -557,6 +593,7 @@ mod tests {
             ("wrong uid", wrong_uid),
             ("missing uid annotation", no_uid),
             ("Delete", delete),
+            ("claims local-path provenance", claims_local_path),
             ("dotdot", dotdot),
             ("no separator", no_sep),
         ] {
