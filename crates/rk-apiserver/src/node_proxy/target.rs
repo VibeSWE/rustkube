@@ -712,10 +712,10 @@ mod tests {
         // (`node/strategy.go:281`), so it must select the ordinary proxy transport.
         let t = node_proxy_target("n1", k.clone(), "https", "010250");
         assert_eq!(
-            (t.via, t.port.clone()),
+            (&t.via, &t.port),
             (
-                Via::Backend { https: true },
-                TargetPort::Literal("010250".to_owned())
+                &Via::Backend { https: true },
+                &TargetPort::Literal("010250".to_owned())
             )
         );
         assert_eq!(t.port.dial_port().unwrap(), 10250);
@@ -723,8 +723,8 @@ mod tests {
         assert_eq!(t.via, Via::Backend { https: false });
         let t = node_proxy_target("n1", k.clone(), "https", "9100");
         assert_eq!(
-            (t.via, t.port.clone()),
-            (Via::Backend { https: true }, TargetPort::Numeric(9100))
+            (&t.via, &t.port),
+            (&Via::Backend { https: true }, &TargetPort::Numeric(9100))
         );
         assert_eq!(t.authority(), "10.0.0.9:9100");
         let t = node_proxy_target("n1", k, "", "x");
