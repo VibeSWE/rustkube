@@ -15,11 +15,13 @@
 //! `INITIAL_REVISION + k` is etcd revision `1 + k`, in both directions, for read
 //! snapshots, entries (`create_rev` / `mod_rev`), CAS preconditions, transaction
 //! outcomes, batch results, watch events, bookmarks and compaction errors. The
-//! translation is a constant add/subtract on owned values (no allocation), so the
+//! translation is a constant add/subtract on owned values (no allocation, except
+//! the copy-on-write of a `prev` the store still shares behind an `Arc`), so the
 //! shim's etcd logic sees exactly the numbering a real etcd member would produce.
 
 use core::future::Future;
 use core::task::{Context, Poll};
+use std::sync::Arc;
 
 use rk_store_api::{
     BatchTxnRequest, BatchTxnResponse, ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage,
@@ -69,6 +71,15 @@ fn opt_entry_to_etcd(e: Option<KvEntry>) -> Option<KvEntry> {
     e.map(entry_to_etcd)
 }
 
+/// [`entry_to_etcd`] on a shared `prev` (copy-on-write: clones only while the
+/// store still shares it, e.g. with its watch history).
+#[inline]
+fn shared_entry_to_etcd(e: &mut Arc<KvEntry>) {
+    let e = Arc::make_mut(e);
+    e.create_rev = to_etcd(e.create_rev);
+    e.mod_rev = to_etcd(e.mod_rev);
+}
+
 /// Translates revisions carried by a store error into etcd numbering.
 #[must_use]
 pub fn error_to_etcd(err: StoreError) -> StoreError {
@@ -96,8 +107,7 @@ fn event_to_etcd(ev: &mut WatchEvent) {
         WatchEvent::Modified { entry, prev } => {
             entry.create_rev = to_etcd(entry.create_rev);
             entry.mod_rev = to_etcd(entry.mod_rev);
-            prev.create_rev = to_etcd(prev.create_rev);
-            prev.mod_rev = to_etcd(prev.mod_rev);
+            shared_entry_to_etcd(prev);
         }
         WatchEvent::Deleted { prev, rev } => {
             prev.create_rev = to_etcd(prev.create_rev);
@@ -125,7 +135,9 @@ fn txn_outcome_to_etcd(o: TxnOutcome) -> TxnOutcome {
 fn batch_to_etcd(mut b: BatchTxnResponse) -> BatchTxnResponse {
     b.rev = to_etcd(b.rev);
     for r in &mut b.results {
-        r.prev = r.prev.take().map(entry_to_etcd);
+        if let Some(prev) = r.prev.as_mut() {
+            shared_entry_to_etcd(prev);
+        }
         r.current = r.current.take().map(entry_to_etcd);
     }
     b

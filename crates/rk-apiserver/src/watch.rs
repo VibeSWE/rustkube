@@ -929,7 +929,7 @@ impl<W: WatchCursor> DualWatch<W> {
         let (pre, post) = match ev {
             WatchEvent::Bookmark { .. } => return,
             WatchEvent::Added { entry } => (None, Some(entry)),
-            WatchEvent::Modified { entry, prev } => (Some(prev), Some(entry)),
+            WatchEvent::Modified { entry, prev } => (Some(Arc::unwrap_or_clone(prev)), Some(entry)),
             WatchEvent::Deleted { prev, .. } => (Some(prev), None),
         };
         // The written key: the new state's, or the deleted state's.

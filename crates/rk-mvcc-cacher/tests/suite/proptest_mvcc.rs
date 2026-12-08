@@ -399,7 +399,10 @@ struct Model {
 fn to_event(rev: u64, prev: Option<KvEntry>, cur: Option<KvEntry>) -> WatchEvent {
     match (prev, cur) {
         (None, Some(entry)) => WatchEvent::Added { entry },
-        (Some(prev), Some(entry)) => WatchEvent::Modified { entry, prev },
+        (Some(prev), Some(entry)) => WatchEvent::Modified {
+            entry,
+            prev: Arc::new(prev),
+        },
         (Some(prev), None) => WatchEvent::Deleted {
             prev,
             rev: Revision(rev),

@@ -1454,10 +1454,7 @@ fn stage_batch_ops(
                     version,
                 });
                 tree.upsert(cur.clone());
-                let prev_ret = flags
-                    .return_prev
-                    .then(|| prev.as_deref().cloned())
-                    .flatten();
+                let prev_ret = flags.return_prev.then(|| prev.clone()).flatten();
                 let cur_ret = flags.return_current.then(|| KvEntry::clone(&cur));
                 deltas.push(Arc::new(Delta {
                     rev: rev.get(),
@@ -1474,10 +1471,7 @@ fn stage_batch_ops(
             WriteOp::Delete => {
                 if prev.is_some() {
                     tree.remove_present(&op.key);
-                    let prev_ret = flags
-                        .return_prev
-                        .then(|| prev.as_deref().cloned())
-                        .flatten();
+                    let prev_ret = flags.return_prev.then(|| prev.clone()).flatten();
                     deltas.push(Arc::new(Delta {
                         rev: rev.get(),
                         key: op.key,

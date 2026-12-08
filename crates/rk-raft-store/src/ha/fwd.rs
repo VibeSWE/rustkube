@@ -29,6 +29,8 @@
 //! of it is refused too. No text of a transient error is ever a re-route proof, and any
 //! other answer (or none) leaves the outcome definite or unknown (`504`).
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use rk_store_api::{
     BatchOp, BatchOpResult, BatchTxnRequest, BatchTxnResponse, ExpectRev, KvEntry, Revision,
@@ -393,7 +395,7 @@ fn encode_outcome_inner(o: &ProposalOutcome, out: &mut Vec<u8>) -> Result<(), Co
             put_u32(out, len_u32(b.results.len())?);
             for res in &b.results {
                 put_bool(out, res.mutated);
-                put_kv(out, res.prev.as_ref())?;
+                put_kv(out, res.prev.as_deref())?;
                 put_kv(out, res.current.as_ref())?;
             }
         }
@@ -451,7 +453,7 @@ pub(crate) fn decode_outcome(buf: &[u8]) -> Result<ProposalOutcome, CodecError> 
             for _ in 0..n {
                 results.push(BatchOpResult {
                     mutated: get_bool(&mut r)?,
-                    prev: get_kv(&mut r)?,
+                    prev: get_kv(&mut r)?.map(Arc::new),
                     current: get_kv(&mut r)?,
                 });
             }
@@ -530,7 +532,7 @@ pub(crate) fn outcome_len(o: &ProposalOutcome) -> usize {
                 + 4
                 + b.results
                     .iter()
-                    .map(|r| 1 + kv_len(r.prev.as_ref()) + kv_len(r.current.as_ref()))
+                    .map(|r| 1 + kv_len(r.prev.as_deref()) + kv_len(r.current.as_ref()))
                     .sum::<usize>()
         }
         Ok(ProposalResult::Compact(_)) => 8,
@@ -638,7 +640,7 @@ mod tests {
                     },
                     BatchOpResult {
                         mutated: true,
-                        prev: Some(kv(b"a", b"1")),
+                        prev: Some(Arc::new(kv(b"a", b"1"))),
                         current: Some(kv(b"a", b"2")),
                     },
                 ],
