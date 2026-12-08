@@ -457,7 +457,7 @@ fn apply_quickstart_defaults(
         }
     }
     let ha_mode = state.ha_cluster || state.ha_touched;
-    if !state.single_node && !ha_mode && !state.cfg.disable_agent {
+    if !state.single_node && !ha_mode && !state.cfg.disable_agent && !given("--single-node") {
         state.single_node = true;
     }
     let real_node = !state.cfg.disable_agent && !state.fake_runtime;
@@ -1306,6 +1306,13 @@ fn finalize_server_state(
         return Err(err_config(
             "--single-node and HA cluster flags (--ha-cluster / --node-id / --initial-cluster) are mutually exclusive",
         ));
+    }
+    // Only an explicit `--single-node=false` gets here without a mode.
+    if !state.single_node && !ha_mode && !state.cfg.disable_agent {
+        return Err(err_config(
+            "`--single-node=false` leaves `server` without a mode: drop it (one node is the default), or use `--no-agent` / `--ha-cluster` (with `--node-id` + `--initial-cluster`)",
+        )
+        .with_code(ErrorCode::MissingMode));
     }
     if ha_mode {
         if !state.wal_slots_explicit {

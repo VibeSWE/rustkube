@@ -323,8 +323,8 @@ fn explain(code: ErrorCode, ctx: &Context<'_>) -> Diagnosis {
         ),
         ErrorCode::MissingMode => (
             "`server` needs to know what kind of node to run".into(),
-            "one machine running everything: `server --single-node --spawn-runtime`; control plane only: `server --disable-agent`".into(),
-            &["--single-node", "--spawn-runtime"],
+            "one machine running everything: plain `server` (drop `--single-node=false`); control plane only: `server --no-agent`".into(),
+            &["--no-agent"],
             EXIT_USAGE,
         ),
         ErrorCode::NeedsNetAdmin => (
