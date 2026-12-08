@@ -283,8 +283,14 @@ impl Compiler<'_> {
         at: &Placement,
     ) -> Option<CompiledRuleSet> {
         let rules_path = path.child("x-kubernetes-validations");
-        let self_schema = if root { root_cel_schema(s) } else { s.clone() };
-        let ty = match CelType::from_openapi_json(&self_schema.to_string()) {
+        // Only the root's CEL view differs from the schema node itself: any
+        // other node is serialized in place (no deep clone of its subtree).
+        let self_json = if root {
+            root_cel_schema(s).to_string()
+        } else {
+            s.to_string()
+        };
+        let ty = match CelType::from_openapi_json(&self_json) {
             Ok(t) => t,
             Err(e) => {
                 self.errs.push(CelCompileError {
