@@ -3177,6 +3177,7 @@ fn informer_cache_corpus() -> (
 /// at 87613e85: `list_all()` (one `Vec<Arc<_>>` each) followed by a deep clone
 /// of every cached Service and EndpointSlice before compiling.
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_reconcile_lister_compile_allocations() {
     let (cfg, svc_cache, eps_cache) = informer_cache_corpus();
     let (n, state) = count_allocs(|| {
@@ -3198,6 +3199,7 @@ fn probe_reconcile_lister_compile_allocations() {
 /// `list_all()` then `from_snapshot_refs` over the cached `Arc`s, with no deep
 /// clone; the result must equal `from_snapshots` over owned copies.
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_reconcile_lister_refs_compile_allocations() {
     let (cfg, svc_cache, eps_cache) = informer_cache_corpus();
     let (n, state) = count_allocs(|| {
@@ -3220,6 +3222,7 @@ fn probe_reconcile_lister_refs_compile_allocations() {
 
 /// `ProxyState::from_snapshots` alone over owned snapshots (model compile cost).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_model_compile_allocations() {
     let cfg = ProxyConfig::for_node("node-1");
     let (services, slices) = build_43_service_homelab_corpus();
@@ -3236,6 +3239,7 @@ fn probe_model_compile_allocations() {
 /// the target to the blocking apply task (`initial_sync` did the same for
 /// `sync_full`).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_reconcile_target_clone_allocations() {
     let cfg = ProxyConfig::for_node("node-1");
     let (services, slices) = build_43_service_homelab_corpus();
@@ -3251,6 +3255,7 @@ fn probe_reconcile_target_clone_allocations() {
 
 /// `diff` for a one-endpoint EndpointSlice change in the 43-Service corpus.
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_model_diff_allocations() {
     let cfg = ProxyConfig::for_node("node-1");
     let (services, mut slices) = build_43_service_homelab_corpus();
