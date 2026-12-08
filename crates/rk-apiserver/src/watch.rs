@@ -1364,7 +1364,11 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 if let Some(svc) = o.service_mut() {
                     crate::alloc::default_on_read_service(svc, self.service_ip_families);
                 }
-                o.meta_mut().resource_version = rv_string(rev);
+                // `decode_stored` already rendered `e.mod_rev`: only an event
+                // at another revision (a deleted state) re-renders it.
+                if rev != e.mod_rev {
+                    o.meta_mut().resource_version = rv_string(rev);
+                }
                 o.stamp_type_meta();
                 Ok(o)
             }
