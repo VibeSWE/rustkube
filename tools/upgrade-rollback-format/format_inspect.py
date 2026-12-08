@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Offline inspector for the on-disk store of `rustkube-server-single`.
 
-Reads `<data-dir>/store/wal/seg-*.wal` (rk-wal format v2) and
+Reads `<data-dir>/store/wal/seg-*.wal` (rk-wal format v2, plus v3 "large-frame"
+segments that hold one record above 1 MiB; frames stay v2) and
 `<data-dir>/store/checkpoints/checkpoint-*.chk` (rk-raft-store checkpoint v1/v2)
 without the Rust code, so the upgrade/rollback gate can check on-disk integrity
 and the format version recorded in every segment independently of the binary
@@ -33,6 +34,10 @@ SEGMENT_MAGIC = b"RKWS"
 FRAME_MAGIC = b"RKWF"
 CHECKPOINT_MAGIC = b"RKCK"
 WAL_FORMAT_VERSION = 2
+# rk-wal `FORMAT_VERSION_LARGE`: a segment holding a frame above 1 MiB (up to
+# 4 MiB), so pre-v3 readers refuse it instead of truncating at that frame.
+WAL_FORMAT_VERSION_LARGE = 3
+WAL_SEGMENT_VERSIONS = (WAL_FORMAT_VERSION, WAL_FORMAT_VERSION_LARGE)
 CHECKPOINT_VERSIONS = (1, 2)
 CHECKPOINT_WRITE_VERSION = 2
 SEGMENT_HEADER_LEN = 52
@@ -143,8 +148,8 @@ def parse_segment_header(name: str, block: bytes) -> Segment | None:
         (crc,) = struct.unpack_from("<I", block, hdr_len - 4)
         if crc != crc32c(block[: hdr_len - 4]):
             raise FormatError(f"{name}: segment header CRC mismatch")
-    if version != WAL_FORMAT_VERSION:
-        raise FormatError(f"{name}: segment format version {version} (expected {WAL_FORMAT_VERSION})")
+    if version not in WAL_SEGMENT_VERSIONS:
+        raise FormatError(f"{name}: segment format version {version} (expected {WAL_SEGMENT_VERSIONS})")
     if hdr_len != SEGMENT_HEADER_LEN:
         raise FormatError(f"{name}: segment header length {hdr_len}")
     epoch, slot, _rsvd, base_seq, base_index, seg_len = struct.unpack_from("<QIIQQQ", block, 8)

@@ -13,7 +13,7 @@
 //! | 3 activation = new directory-global epoch + durable 4 KiB header | [`frame::SegmentHeader`], [`engine`] |
 //! | 4 4 KiB-aligned CRC32C frames, one frame = one durable write | [`frame`] (format v2: typed records), pinned by `golden_bytes_v2` |
 //! | (format versioning) version in every segment header, refuse other majors, accept any minor | [`frame`] version contract, [`WalErrorKind::UnsupportedFormat`], `format_contract_*` tests |
-//! | 5 timer-free group commit, batch window = in-flight sync, 1 MiB frame cap | [`Wal`] |
+//! | 5 timer-free group commit, batch window = in-flight sync, 1 MiB packing cap (one oversized record: up to a 4 MiB frame in a v3 segment) | [`Wal`], [`frame::LEGACY_MAX_FRAME_BYTES`] |
 //! | 6 recovery stops at the first bad frame; chain break refuses (single) / truncates (HA) | [`recovery`], [`ChainBreakPolicy`] |
 //! | 7 seal on open: never append into a recovered segment | [`WalEngine::open`] (first commit activates a fresh slot) |
 //! | 8 start-up probe, refuse volatile fs / zero iterations / no durable mode | [`probe`], [`SyncChoice::Probe`] |
@@ -128,8 +128,9 @@ pub use device::{
 pub use engine::{CommitInfo, EngineOptions, EngineStats, ReplayStats, WalEngine};
 pub use error::{Result, WalError, WalErrorKind};
 pub use frame::{
-    BLOCK, BatchBuf, FORMAT_MINOR, FORMAT_VERSION, FrameError, MAX_FRAME_BYTES, MAX_SEGMENT_LEN,
-    RecordRef, WalRecordKind, max_frame_len, max_single_record_len,
+    BLOCK, BatchBuf, FORMAT_MINOR, FORMAT_VERSION, FORMAT_VERSION_LARGE, FrameError,
+    LEGACY_MAX_FRAME_BYTES, MAX_FRAME_BYTES, MAX_SEGMENT_LEN, RecordRef, WalRecordKind,
+    max_frame_len, max_single_record_len,
 };
 pub use io::{AlignedBuf, BlockStore, Geometry, MemStore};
 pub use probe::{ProbeConfig, ProbeOutcome, ProbeReport, probe_sync_modes, select_mode};

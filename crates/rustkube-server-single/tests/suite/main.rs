@@ -15,6 +15,7 @@ mod compaction;
 mod conformance_controllers;
 mod ha_server;
 mod ha_voter;
+mod large_objects;
 mod regress_rest_r7;
 mod regress_rest_r8;
 mod service_cidr_bootstrap;
