@@ -1039,7 +1039,7 @@ fn two_phase_scrub_never_resurrects_an_orphan() {
     for budget in 0..=total as u32 {
         let mut cut = cut_after(base.clone(), budget);
         let opened = reopen_at(&mut cut, ChainBreakPolicy::TruncateToPrefix, 0).is_ok();
-        assert_eq!(opened, budget as u64 == total, "budget {budget}");
+        assert_eq!(opened, u64::from(budget) == total, "budget {budget}");
         let mut store = cut.inner;
         // A single voter (Refuse) after the cut either refuses or opens — never with record 2.
         match reopen_at(&mut store, ChainBreakPolicy::Refuse, 0) {
