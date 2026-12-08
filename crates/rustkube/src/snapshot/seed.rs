@@ -77,11 +77,11 @@ fn provider_of(value: &[u8]) -> String {
 }
 
 fn kms_config(p: &Parsed) -> Result<Option<KmsConfig>, Failure> {
-    let given: Vec<&str> = ["--kms-key-file", "--kms-config", "--kms-socket"]
+    let given = ["--kms-key-file", "--kms-config", "--kms-socket"]
         .into_iter()
         .filter(|f| p.has(f))
-        .collect();
-    if given.len() > 1 {
+        .count();
+    if given > 1 {
         return Err(usage(
             "pass at most one of --kms-key-file, --kms-config or --kms-socket",
         ));
