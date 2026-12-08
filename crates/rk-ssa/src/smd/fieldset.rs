@@ -270,13 +270,26 @@ impl FieldSet {
     }
 
     /// Inserts `path` (the empty path is ignored).
+    ///
+    /// Only the elements of new nodes are cloned: a prefix already in the
+    /// set (every walker re-inserts its whole path per leaf) is looked up,
+    /// never copied just to be dropped by the map.
     pub fn insert(&mut self, path: &[PathElement]) {
         match path {
             [] => {}
             [last] => {
-                self.members.insert(last.clone());
+                if !self.members.contains(last) {
+                    self.members.insert(last.clone());
+                }
             }
-            [first, rest @ ..] => self.children.entry(first.clone()).or_default().insert(rest),
+            [first, rest @ ..] => match self.children.get_mut(first) {
+                Some(child) => child.insert(rest),
+                None => {
+                    let mut child = Self::new();
+                    child.insert(rest);
+                    self.children.insert(first.clone(), child);
+                }
+            },
         }
     }
 
@@ -758,6 +771,53 @@ mod tests {
             doc.extend_from_slice(&want);
             doc.extend_from_slice(br#":{".":{},"f:x":{}}}"#);
             assert_eq!(set.to_fields_v1(), doc, "{pe:?}");
+        }
+    }
+
+    /// The previous `insert`: clones every element of the path.
+    fn insert_cloning(s: &mut FieldSet, path: &[PathElement]) {
+        match path {
+            [] => {}
+            [last] => {
+                s.members.insert(last.clone());
+            }
+            [first, rest @ ..] => {
+                insert_cloning(s.children.entry(first.clone()).or_default(), rest)
+            }
+        }
+    }
+
+    /// `insert` builds the same set as the cloning insert for any sequence
+    /// of (overlapping, repeated, prefix-of-each-other) paths.
+    #[test]
+    fn insert_matches_cloning_insert() {
+        let alphabet = [
+            f("a"),
+            f("b"),
+            PathElement::Key(vec![("name".into(), Value::Str("x".into()))]),
+            PathElement::Value(Value::Int(1)),
+            PathElement::Value(Value::Float(1.0)),
+            PathElement::Index(0),
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap() % n
+        };
+        for _ in 0..200 {
+            let (mut got, mut want) = (FieldSet::new(), FieldSet::new());
+            for _ in 0..next(24) {
+                let path: Vec<PathElement> = (0..next(5))
+                    .map(|_| alphabet[next(alphabet.len())].clone())
+                    .collect();
+                got.insert(&path);
+                insert_cloning(&mut want, &path);
+            }
+            assert_eq!(got, want);
+            assert_eq!(got.to_fields_v1(), want.to_fields_v1());
+            assert_eq!(got.paths(), want.paths());
         }
     }
 
