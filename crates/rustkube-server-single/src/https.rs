@@ -1193,7 +1193,7 @@ enum PolicyGate {
     /// grant whose revocation a quorum already acknowledged). No admission gate
     /// (reads are never admitted).
     ReadFresh,
-    /// A non-impersonating `system:masters` `DELETE` of a NAMED RBAC object: served
+    /// A non-impersonating `system:masters` `DELETE` of a NAMED RBAC or admission configuration object ([`RepairTarget`]): served
     /// like [`Self::AdmissionOnly`] once admission is installed; before that ONLY as
     /// an explicit break-glass repair of an entry that fails to decode
     /// ([`break_glass_repair_body`]), everything else `503`.
