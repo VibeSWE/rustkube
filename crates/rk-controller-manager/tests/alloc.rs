@@ -87,6 +87,11 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static A: CountingAlloc = CountingAlloc;
 
+/// G2 probe: the most allocations one `compute_hash` call makes over the
+/// checked-in corpus (no `managedFields`, so every template is eligible for
+/// the typed render). `usize::MAX` until the owner pins the measured value.
+const TEMPLATE_HASH_TYPED_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+
 /// Allocations made so far by the current thread.
 fn allocs() -> usize {
     ALLOCS.with(Cell::get)
@@ -186,6 +191,21 @@ fn hash_allocation_budgets() {
     eprintln!("compute_hash corpus allocs={total}");
     // Baseline probe; tighten once measured.
     assert!(total < 1_000_000, "allocs={total}");
+
+    // `templates()` appends the managedFields template after the corpus.
+    let corpus_len = ts.len() - 1;
+    let mut n = 0;
+    let mut typed_total = 0;
+    for t in ts.iter().take(corpus_len) {
+        let one = hash_allocs(t, None);
+        typed_total += one;
+        n = n.max(one);
+    }
+    eprintln!("compute_hash corpus max allocs/call={n} total={typed_total}");
+    assert!(
+        n <= TEMPLATE_HASH_TYPED_ALLOCS_BUDGET,
+        "TEMPLATE_HASH_TYPED_ALLOCS measured {n}"
+    );
 
     // One `to_string()` per `[]uint8` element used to allocate once per raw
     // FieldsV1 byte, so a 4 KiB raw added ~4 K allocations. Everything else
