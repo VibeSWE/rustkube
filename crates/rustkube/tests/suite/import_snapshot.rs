@@ -2059,7 +2059,7 @@ fn ctb_v1beta1_unrepresentable_fields_fail_closed() {
 
     // 1. Unknown tag 99 on runtime.Unknown protobuf envelope.
     let mut bad_env_tag = CTB_SERVING_PB.to_vec();
-    pb_varint((99 << 3) | 0, &mut bad_env_tag);
+    pb_varint(99 << 3, &mut bad_env_tag);
     pb_varint(1, &mut bad_env_tag);
 
     // 2. Non-empty contentEncoding ("gzip") on runtime.Unknown envelope.
@@ -2068,7 +2068,7 @@ fn ctb_v1beta1_unrepresentable_fields_fail_closed() {
 
     // 3. Unknown tag 99 on ClusterTrustBundle protobuf body.
     let mut body_extra_tag = u.raw.to_vec();
-    pb_varint((99 << 3) | 0, &mut body_extra_tag);
+    pb_varint(99 << 3, &mut body_extra_tag);
     pb_varint(1, &mut body_extra_tag);
     let bad_body_tag = wrap_k8s_unknown(
         "certificates.k8s.io/v1beta1",
@@ -2089,7 +2089,7 @@ fn ctb_v1beta1_unrepresentable_fields_fail_closed() {
 
     // 5. Unknown tag 99 inside ObjectMeta (appended as second metadata field).
     let mut extra_meta = Vec::new();
-    pb_varint((99 << 3) | 0, &mut extra_meta);
+    pb_varint(99 << 3, &mut extra_meta);
     pb_varint(7, &mut extra_meta);
     let mut body_extra_meta = u.raw.to_vec();
     pb_len_field(1, &extra_meta, &mut body_extra_meta);
