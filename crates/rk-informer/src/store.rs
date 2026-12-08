@@ -36,12 +36,54 @@ use crate::key::{ObjectKey, validate_meta_key};
 type NamespaceBucket<T> = ChunkedBucket<T>;
 type RelistKeySet = HashMap<Arc<str>, HashSet<Arc<str>>>;
 
+/// Last observed `resourceVersion`: an owned string, or a cached object whose
+/// own `metadata.resourceVersion` it is. Watch upserts use the latter, so the
+/// hot path shares the object instead of allocating an `Arc<str>` per event.
+enum LastRv<T> {
+    Owned(Arc<str>),
+    Object(Arc<T>, fn(&T) -> &str),
+}
+
+impl<T> Clone for LastRv<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Owned(rv) => Self::Owned(Arc::clone(rv)),
+            Self::Object(obj, rv_of) => Self::Object(Arc::clone(obj), *rv_of),
+        }
+    }
+}
+
+impl<T> LastRv<T> {
+    fn owned(rv: &str) -> Self {
+        Self::Owned(Arc::from(rv))
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Owned(rv) => rv,
+            Self::Object(obj, rv_of) => rv_of(obj),
+        }
+    }
+
+    /// Shared handle; allocates only when the version lives in an object.
+    fn to_arc(&self) -> Arc<str> {
+        match self {
+            Self::Owned(rv) => Arc::clone(rv),
+            Self::Object(obj, rv_of) => Arc::from(rv_of(obj)),
+        }
+    }
+}
+
+fn object_resource_version<T: ResourceObject>(obj: &T) -> &str {
+    obj.metadata().resource_version()
+}
+
 /// Immutable point-in-time snapshot shared across all [`Lister<T>`] clones.
 pub(crate) struct CacheSnapshot<T> {
     by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket<T>>>,
     indexes: BTreeMap<Arc<str>, Arc<SnapshotReverseIndex>>,
     len: usize,
-    last_rv: Arc<str>,
+    last_rv: LastRv<T>,
     generation: u64,
     relist_generation: u64,
     last_relist_rv: Arc<str>,
@@ -55,7 +97,7 @@ impl<T> Default for CacheSnapshot<T> {
             by_ns: BTreeMap::new(),
             indexes: BTreeMap::new(),
             len: 0,
-            last_rv: Arc::from(""),
+            last_rv: LastRv::owned(""),
             generation: 0,
             relist_generation: 0,
             last_relist_rv: Arc::from(""),
@@ -139,7 +181,7 @@ impl<T> fmt::Debug for StoreSnapshot<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoreSnapshot")
             .field("len", &self.inner.len)
-            .field("last_rv", &self.inner.last_rv)
+            .field("last_rv", &self.inner.last_rv.as_str())
             .field("generation", &self.inner.generation)
             .field("relist_generation", &self.inner.relist_generation)
             .field("last_relist_rv", &self.inner.last_relist_rv)
@@ -210,7 +252,7 @@ impl<T> StoreSnapshot<T> {
     #[inline]
     #[must_use]
     pub fn last_resource_version(&self) -> &str {
-        &self.inner.last_rv
+        self.inner.last_rv.as_str()
     }
 
     /// Monotonic local snapshot generation counter.
@@ -422,15 +464,19 @@ impl<T> Lister<T> {
     /// Last observed Kubernetes `resourceVersion`.
     #[must_use]
     pub fn last_resource_version(&self) -> String {
-        let rv = self.last_resource_version_arc();
-        rv.as_ref().to_owned()
+        self.current_snapshot().last_rv.as_str().to_owned()
     }
 
-    /// Last observed Kubernetes `resourceVersion` as a shared `Arc<str>` (zero-alloc).
+    /// Last observed Kubernetes `resourceVersion` as a shared `Arc<str>`.
+    ///
+    /// Zero-alloc when the version was set by a bookmark, relist or delete;
+    /// after a watch upsert the version lives in the cached object, and one
+    /// `Arc<str>` copy is made per call (the write path no longer allocates
+    /// one per event).
     #[inline]
     #[must_use]
     pub fn last_resource_version_arc(&self) -> Arc<str> {
-        Arc::clone(&self.snap_rx.borrow().last_rv)
+        self.current_snapshot().last_rv.to_arc()
     }
 
     /// Monotonic local snapshot generation counter.
@@ -529,7 +575,7 @@ struct WriterState<T> {
     indexes: BTreeMap<Arc<str>, RegisteredIndex<T>>,
     len: usize,
     max_objects: usize,
-    last_rv: Arc<str>,
+    last_rv: LastRv<T>,
     generation: u64,
     relist_generation: u64,
     last_relist_rv: Arc<str>,
@@ -545,7 +591,7 @@ impl<T: ResourceObject> WriterState<T> {
             indexes: BTreeMap::new(),
             len: 0,
             max_objects,
-            last_rv: Arc::from(""),
+            last_rv: LastRv::owned(""),
             generation: 0,
             relist_generation: 0,
             last_relist_rv: Arc::from(""),
@@ -594,7 +640,7 @@ impl<T: ResourceObject> WriterState<T> {
             by_ns: self.by_ns.clone(),
             indexes: idx_snaps,
             len: self.len,
-            last_rv: Arc::clone(&self.last_rv),
+            last_rv: self.last_rv.clone(),
             generation: self.generation,
             relist_generation: self.relist_generation,
             last_relist_rv: Arc::clone(&self.last_relist_rv),
@@ -669,7 +715,7 @@ impl<T: ResourceObject> WriterState<T> {
             idx.upsert_extracted(&key, vals);
         }
 
-        self.maybe_advance_rv(obj.metadata().resource_version(), rv_override);
+        self.maybe_advance_rv(obj, rv_override, true);
         self.last_write_was_relist = false;
         self.generation = self.generation.saturating_add(1);
 
@@ -694,7 +740,7 @@ impl<T: ResourceObject> WriterState<T> {
     ) -> Result<DeleteOutcome<T>, InformerError> {
         let (ns_str, name_str) = validate_meta_key(obj.metadata(), T::is_namespaced())?;
         let existing = self.lookup_arc(ns_str, name_str);
-        self.maybe_advance_rv(obj.metadata().resource_version(), rv_override);
+        self.maybe_advance_rv(&obj, rv_override, false);
 
         let Some((key, _old)) = existing else {
             // Object was already absent; still advance RV/snapshot cleanly.
@@ -733,7 +779,7 @@ impl<T: ResourceObject> WriterState<T> {
 
     fn update_rv(&mut self, rv: &str) -> Arc<CacheSnapshot<T>> {
         if !rv.is_empty() && rv != "0" {
-            self.last_rv = Arc::from(rv);
+            self.last_rv = LastRv::owned(rv);
         }
         self.generation = self.generation.saturating_add(1);
         self.build_snapshot()
@@ -840,7 +886,7 @@ impl<T: ResourceObject> WriterState<T> {
         self.len = next_len;
         if !list_rv.is_empty() {
             let rv_arc: Arc<str> = Arc::from(list_rv);
-            self.last_rv = Arc::clone(&rv_arc);
+            self.last_rv = LastRv::Owned(Arc::clone(&rv_arc));
             self.last_relist_rv = rv_arc;
         } else {
             self.last_relist_rv = Arc::from("");
@@ -853,15 +899,26 @@ impl<T: ResourceObject> WriterState<T> {
         Ok(ReplaceOutcome { deltas, snapshot })
     }
 
-    fn maybe_advance_rv(&mut self, obj_rv: &str, rv_override: Option<&str>) {
+    /// Advances `last_rv` from `rv_override` or the object's own version.
+    ///
+    /// With `share_obj` (watch upserts, whose object stays cached) the
+    /// snapshot borrows the object's `resourceVersion` instead of allocating
+    /// an `Arc<str>` copy per event; a deleted object is not retained just
+    /// for its version string.
+    fn maybe_advance_rv(&mut self, obj: &Arc<T>, rv_override: Option<&str>, share_obj: bool) {
         if let Some(rv) = rv_override {
             if !rv.is_empty() && rv != "0" {
-                self.last_rv = Arc::from(rv);
+                self.last_rv = LastRv::owned(rv);
                 return;
             }
         }
+        let obj_rv = obj.metadata().resource_version();
         if !obj_rv.is_empty() && obj_rv != "0" {
-            self.last_rv = Arc::from(obj_rv);
+            self.last_rv = if share_obj {
+                LastRv::Object(Arc::clone(obj), object_resource_version::<T>)
+            } else {
+                LastRv::owned(obj_rv)
+            };
         }
     }
 }
