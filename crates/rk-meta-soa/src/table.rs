@@ -47,6 +47,13 @@ impl Hasher for IdentityU64Hasher {
 
 type PrehashedU64Map<V> = HashMap<u64, V, BuildHasherDefault<IdentityU64Hasher>>;
 
+/// `(gvk, ns, name)` -> row index map backing [`HotMetaTable`] point lookups.
+///
+/// Generic over the key so the test-only counting probe measures exactly the
+/// production map type. Only `get` / `insert` / `remove` are ever used: no caller
+/// depends on iteration order (lexical listing sorts the SoA columns itself).
+type ObjectIndex<K> = BTreeMap<K, u32>;
+
 /// Row flag: object has a deletion timestamp.
 pub const FLAG_TERMINATING: u16 = 1 << 0;
 /// Row flag: tombstone (kept briefly for watch/GC cursors).
@@ -289,7 +296,7 @@ pub struct HotMetaTable {
     col_ns: Vec<SymId>,
     col_bloom: Vec<u64>,
     col_label_set: Vec<u32>,
-    index: BTreeMap<ObjectKey, u32>,
+    index: ObjectIndex<ObjectKey>,
     /// Flat arena of `(key, value)` label pairs, sorted by key within each set.
     labels: Vec<(SymId, SymId)>,
     /// Deduplicated label sets; slot 0 is permanently the empty label set.
@@ -324,7 +331,7 @@ impl HotMetaTable {
             col_ns: Vec::new(),
             col_bloom: Vec::new(),
             col_label_set: Vec::new(),
-            index: BTreeMap::new(),
+            index: ObjectIndex::default(),
             labels: Vec::new(),
             label_sets: vec![empty_set],
             label_set_by_hash: PrehashedU64Map::default(),
@@ -1222,5 +1229,119 @@ mod tests {
                 .collect();
             assert_eq!(names, want, "for {expr}");
         }
+    }
+
+    thread_local! {
+        /// Test-only count of `eq` / `cmp` / `hash` calls on [`CountingKey`].
+        static KEY_OPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    fn key_ops() -> usize {
+        KEY_OPS.with(core::cell::Cell::get)
+    }
+
+    fn bump_key_ops() {
+        KEY_OPS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Test-only [`ObjectKey`] wrapper that counts every comparison and hash the
+    /// [`ObjectIndex`] map performs on it.
+    #[derive(Copy, Clone, Debug)]
+    struct CountingKey(ObjectKey);
+
+    impl PartialEq for CountingKey {
+        fn eq(&self, other: &Self) -> bool {
+            bump_key_ops();
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for CountingKey {}
+
+    impl PartialOrd for CountingKey {
+        fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for CountingKey {
+        fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+            bump_key_ops();
+            self.0.cmp(&other.0)
+        }
+    }
+
+    impl core::hash::Hash for CountingKey {
+        fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+            bump_key_ops();
+            self.0.hash(state);
+        }
+    }
+
+    /// 10k objects spread over 10 namespaces, interned exactly like `upsert` does.
+    fn probe_keys(syms: &mut SymbolTable) -> Vec<ObjectKey> {
+        (0..10_000)
+            .map(|i| ObjectKey {
+                gvk: 1,
+                ns: syms.intern(&format!("ns-{}", i % 10)),
+                name: syms.intern(&format!("pod-{i:05}")),
+            })
+            .collect()
+    }
+
+    /// Perf probe: key `eq` + `cmp` + `hash` calls made by the production
+    /// [`ObjectIndex`] map type for 10k point lookups over a 10k-row index.
+    #[test]
+    fn probe_index_key_ops_10k_lookups() {
+        let mut syms = SymbolTable::new();
+        let keys = probe_keys(&mut syms);
+        let mut index: ObjectIndex<CountingKey> = ObjectIndex::default();
+        for (i, &k) in keys.iter().enumerate() {
+            index.insert(CountingKey(k), u32::try_from(i).unwrap());
+        }
+        let before = key_ops();
+        let mut found = 0usize;
+        for (i, &k) in keys.iter().enumerate() {
+            if index.get(&CountingKey(k)).copied() == Some(u32::try_from(i).unwrap()) {
+                found += 1;
+            }
+        }
+        let n = key_ops() - before;
+        assert_eq!(found, 10_000);
+        const META_INDEX_KEY_OPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= META_INDEX_KEY_OPS_BUDGET,
+            "META_INDEX_KEY_OPS measured {n}"
+        );
+    }
+
+    /// Perf probe: [`HotMetaTable::memory_bytes`] for 10k rows (10 namespaces, one
+    /// shared label set).
+    #[test]
+    fn probe_memory_bytes_10k_rows() {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        for i in 0..10_000u32 {
+            let ns = format!("ns-{}", i % 10);
+            let name = format!("pod-{i:05}");
+            t.upsert(
+                &mut syms,
+                &ObjectMeta {
+                    gvk: 1,
+                    namespace: &ns,
+                    name: &name,
+                    labels: &[("app", "web")],
+                    mod_rev: u64::from(i),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(t.len(), 10_000);
+        let n = t.memory_bytes();
+        const META_TABLE_MEMORY_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= META_TABLE_MEMORY_BYTES_BUDGET,
+            "META_TABLE_MEMORY_BYTES measured {n}"
+        );
     }
 }
