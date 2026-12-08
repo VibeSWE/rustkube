@@ -35,6 +35,23 @@ pub struct UdpBatchSlab {
 
 const _: () = assert!(core::mem::size_of::<UdpBatchSlab>() <= 256);
 
+/// Linux `recvmmsg(2)` / `sendmmsg(2)` descriptor arrays (32 slots each).
+///
+/// **Static fields** are written once in [`LinuxMmsgState::new`] and never
+/// touched again by this crate or by the kernel (`recvmmsg` only writes back
+/// `msg_len`, `msg_flags`, `msg_namelen`, and `msg_controllen`; `sendmmsg`
+/// only writes back `msg_len`):
+/// * `rx_iovs[i].iov_len = UDP_SLOT_SIZE`
+/// * `rx_msgs[i].msg_hdr.{msg_iovlen = 1, msg_control = NULL}`
+/// * `tx_msgs[i].msg_hdr.{msg_iovlen = 1, msg_control = NULL, msg_controllen = 0}`
+///
+/// **Per-batch fields** are still reset before every syscall:
+/// * pointers (`iov_base`, `msg_name`, `msg_iov`), re-derived from `&mut self`
+///   each batch so their provenance is always fresh;
+/// * RX: `msg_namelen = sizeof(sockaddr_storage)`, `msg_controllen = 0`,
+///   `msg_flags = 0`, `msg_len = 0` (all kernel-written);
+/// * TX: `iov_len = tx_lens[i]`, `msg_namelen = tx_addr_lens[i]`,
+///   `msg_flags = 0`, `msg_len = 0`.
 #[cfg(target_os = "linux")]
 struct LinuxMmsgState {
     rx_addrs: Box<[libc::sockaddr_storage]>,
@@ -293,7 +310,7 @@ impl LinuxMmsgState {
         // SAFETY: `libc::mmsghdr` is a plain C POD struct where all-zero is valid.
         let zero_mmsg: libc::mmsghdr = unsafe { core::mem::zeroed() };
 
-        Self {
+        let mut state = Self {
             rx_addrs: vec![zero_addr; UDP_BATCH_SIZE].into_boxed_slice(),
             rx_iovs: vec![zero_iov; UDP_BATCH_SIZE].into_boxed_slice(),
             rx_msgs: vec![zero_mmsg; UDP_BATCH_SIZE].into_boxed_slice(),
@@ -301,6 +318,25 @@ impl LinuxMmsgState {
             tx_addr_lens: vec![0; UDP_BATCH_SIZE].into_boxed_slice(),
             tx_iovs: vec![zero_iov; UDP_BATCH_SIZE].into_boxed_slice(),
             tx_msgs: vec![zero_mmsg; UDP_BATCH_SIZE].into_boxed_slice(),
+        };
+        state.init_static_fields();
+        state
+    }
+
+    /// Writes the static (never kernel-written) descriptor fields once; see the
+    /// type-level docs for the static vs. per-batch split.
+    fn init_static_fields(&mut self) {
+        for iov in &mut self.rx_iovs {
+            iov.iov_len = UDP_SLOT_SIZE;
+        }
+        for mmsg in &mut self.rx_msgs {
+            mmsg.msg_hdr.msg_iovlen = 1;
+            mmsg.msg_hdr.msg_control = core::ptr::null_mut();
+        }
+        for mmsg in &mut self.tx_msgs {
+            mmsg.msg_hdr.msg_iovlen = 1;
+            mmsg.msg_hdr.msg_control = core::ptr::null_mut();
+            mmsg.msg_hdr.msg_controllen = 0;
         }
     }
 }
@@ -321,14 +357,13 @@ impl UdpBatchSlab {
             .zip(self.linux.rx_iovs.iter_mut())
             .zip(self.linux.rx_msgs.iter_mut())
         {
+            // Static: `iov_len`, `msg_iovlen`, `msg_control` (set once in
+            // `LinuxMmsgState::new`). Per-batch: pointers + kernel-written fields.
             iov.iov_base = buf.as_mut_ptr().cast::<libc::c_void>();
-            iov.iov_len = UDP_SLOT_SIZE;
 
             mmsg.msg_hdr.msg_name = core::ptr::from_mut(addr).cast::<libc::c_void>();
             mmsg.msg_hdr.msg_namelen = addr_cap;
             mmsg.msg_hdr.msg_iov = core::ptr::from_mut(iov);
-            mmsg.msg_hdr.msg_iovlen = 1;
-            mmsg.msg_hdr.msg_control = core::ptr::null_mut();
             mmsg.msg_hdr.msg_controllen = 0;
             mmsg.msg_hdr.msg_flags = 0;
             mmsg.msg_len = 0;
@@ -374,15 +409,14 @@ impl UdpBatchSlab {
             .zip(self.linux.tx_addr_lens.iter())
             .take(count)
         {
+            // Static: `msg_iovlen`, `msg_control`, `msg_controllen` (set once in
+            // `LinuxMmsgState::new`). Per-batch: pointers, lengths, flags.
             iov.iov_base = buf.as_mut_ptr().cast::<libc::c_void>();
             iov.iov_len = tx_len.min(UDP_SLOT_SIZE);
 
             mmsg.msg_hdr.msg_name = core::ptr::from_mut(addr).cast::<libc::c_void>();
             mmsg.msg_hdr.msg_namelen = addr_len;
             mmsg.msg_hdr.msg_iov = core::ptr::from_mut(iov);
-            mmsg.msg_hdr.msg_iovlen = 1;
-            mmsg.msg_hdr.msg_control = core::ptr::null_mut();
-            mmsg.msg_hdr.msg_controllen = 0;
             mmsg.msg_hdr.msg_flags = 0;
             mmsg.msg_len = 0;
         }
