@@ -51,7 +51,9 @@ const SECRETBOX_KEY: usize = 32;
 const SECRETBOX_NONCE: usize = 24;
 const DEFAULT_TARGET_KEY_NAME: &str = "key1";
 
-/// Target K3s storage encryption mode for `/registry/secrets/`.
+/// Target K3s storage encryption mode (one `EncryptionConfiguration` write
+/// provider).
+#[derive(Clone)]
 pub enum K3sSecretTarget {
     /// Plaintext `k8s\0` protobuf (`identity: {}`).
     Identity,
@@ -124,10 +126,12 @@ impl K3sSecretTarget {
         }
     }
 
-    /// Parses a K3s `EncryptionConfiguration` JSON file (`apiserver.config.k8s.io/v1`).
+    /// Parses a K3s `EncryptionConfiguration` JSON file (`apiserver.config.k8s.io/v1`)
+    /// and returns its `secrets` write provider ([`Self::parse_k3s_config_json`]).
     pub fn from_k3s_config_file(path: &Path) -> Result<Self, Error> {
-        let raw = read_regular_file(path, MAX_ENC_CONFIG_BYTES, false, "K3s encryption config")?;
-        Self::parse_k3s_config_json(&raw)
+        K3sEncryptionConfig::from_file(path)?
+            .secrets_target()
+            .cloned()
     }
 
     /// Builds a target from explicit `--target-provider` + optional
@@ -188,78 +192,25 @@ impl K3sSecretTarget {
         }
     }
 
-    /// Parses a K3s `EncryptionConfiguration` JSON payload. Fails closed if no
-    /// `secrets` rule is present or if the FIRST (write) provider is not one
-    /// this tool implements.
+    /// Parses a K3s `EncryptionConfiguration` JSON payload and returns the
+    /// write provider of the first rule selecting core `secrets` (see
+    /// [`K3sEncryptionConfig`]). Fails closed if the configuration is invalid
+    /// or unsupported, or if no rule selects `secrets`.
     pub fn parse_k3s_config_json(bytes: &[u8]) -> Result<Self, Error> {
-        let doc: Value = serde_json::from_slice(bytes).map_err(|e| {
+        K3sEncryptionConfig::parse_json(bytes)?
+            .secrets_target()
+            .cloned()
+    }
+
+    /// Parses one `providers[]` element (exactly one provider) as a write
+    /// provider this tool implements.
+    fn parse_write_provider(provider: &Value) -> Result<Self, Error> {
+        let first = provider.as_object().ok_or_else(|| {
             Error::new(
                 ErrorKind::Corrupt,
-                format!("parse K3s EncryptionConfiguration JSON: {e}"),
+                "K3s EncryptionConfiguration provider must be a JSON object",
             )
         })?;
-        let obj = doc.as_object().ok_or_else(|| {
-            Error::new(
-                ErrorKind::Corrupt,
-                "K3s EncryptionConfiguration root must be a JSON object",
-            )
-        })?;
-        let kind = obj.get("kind").and_then(Value::as_str).unwrap_or_default();
-        let av = obj
-            .get("apiVersion")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if kind != "EncryptionConfiguration" || av != "apiserver.config.k8s.io/v1" {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                format!(
-                    "expected apiserver.config.k8s.io/v1 EncryptionConfiguration, got {av:?} {kind:?}"
-                ),
-            ));
-        }
-        let resources = obj
-            .get("resources")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Corrupt,
-                    "K3s EncryptionConfiguration missing `resources` array",
-                )
-            })?;
-        let rule = resources
-            .iter()
-            .find(|r| {
-                r.get("resources")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        arr.iter()
-                            .any(|s| matches!(s.as_str(), Some("secrets" | "*.secrets" | "*.*" | "*")))
-                    })
-            })
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Refused,
-                    "K3s EncryptionConfiguration has no rule matching `secrets`; pass --target-provider identity if target K3s has secrets encryption disabled",
-                )
-            })?;
-        let providers = rule
-            .get("providers")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Corrupt,
-                    "K3s EncryptionConfiguration secrets rule missing `providers` array",
-                )
-            })?;
-        let first = providers
-            .first()
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Corrupt,
-                    "K3s EncryptionConfiguration secrets rule has empty `providers`",
-                )
-            })?;
         if first.len() != 1 {
             return Err(Error::new(
                 ErrorKind::Corrupt,
@@ -292,7 +243,7 @@ impl K3sSecretTarget {
             other => Err(Error::new(
                 ErrorKind::Unsupported,
                 format!(
-                    "unsupported K3s primary (write) Secrets encryption provider `{other}` (supported: identity, aescbc, secretbox, aesgcm)"
+                    "unsupported K3s primary (write) encryption provider `{other}` (supported: identity, aescbc, secretbox, aesgcm)"
                 ),
             )),
         }
@@ -407,6 +358,219 @@ impl K3sSecretTarget {
     }
 }
 
+/// One `EncryptionConfiguration` resource selector, as upstream
+/// `schema.ParseGroupResource` splits it at the first `.`: `secrets` ->
+/// (`""`, `secrets`), `widgets.example.com` -> (`example.com`, `widgets`),
+/// `*.` -> (`""`, `*`) (every core resource), `*.apps` -> (`apps`, `*`),
+/// `*.*` -> (`*`, `*`). So `*.secrets` selects the (nonexistent) API group
+/// `secrets`, never core Secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Selector {
+    group: String,
+    resource: String,
+}
+
+impl Selector {
+    /// Parses and validates one selector like upstream
+    /// `apiserver/pkg/apis/apiserver/validation` (`starResourceErr`,
+    /// `resourceNameErr`, `eventsGroupErr`, `extensionsGroupErr`).
+    fn parse(s: &str) -> Result<Self, Error> {
+        let bad = |why: &str| {
+            Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("K3s EncryptionConfiguration resource `{s}`: {why}"),
+            ))
+        };
+        if s == "*" {
+            return bad("use `*.` to select all core resources or `*.*` to select all resources");
+        }
+        if s.is_empty() || s.bytes().any(|b| b.is_ascii_uppercase() || b == b'/') {
+            return bad("must be a lowercase resource or group-resource");
+        }
+        let (resource, group) = s.split_once('.').unwrap_or((s, ""));
+        if resource.is_empty()
+            || (resource.contains('*') && resource != "*")
+            || (group.contains('*') && group != "*")
+            || (group == "*" && resource != "*")
+        {
+            return bad("unsupported wildcard");
+        }
+        if group == "events.k8s.io" {
+            return bad("events.k8s.io Events are stored as core `events`: select `events`");
+        }
+        if group == "extensions" {
+            return bad("the `extensions` group has been removed");
+        }
+        Ok(Self {
+            group: group.to_owned(),
+            resource: resource.to_owned(),
+        })
+    }
+
+    fn matches(&self, group: &str, resource: &str) -> bool {
+        (self.group == "*" && self.resource == "*")
+            || (self.group == group && (self.resource == "*" || self.resource == resource))
+    }
+}
+
+/// One `EncryptionConfiguration` rule: its resource selectors and its write
+/// (first) provider. Later providers only decrypt and never affect what the
+/// export writes.
+#[derive(Clone)]
+struct EncryptionRule {
+    selectors: Vec<Selector>,
+    write: K3sSecretTarget,
+}
+
+/// A parsed K3s `apiserver.config.k8s.io/v1` `EncryptionConfiguration`
+/// (F-048, Astra rc1 #8): every exported resource (built-ins, CRDs and custom
+/// resources alike) is written with the write provider of the FIRST rule
+/// that selects it, and is plaintext (`identity`) if none does, exactly like
+/// the target `kube-apiserver`
+/// (`apiserver/pkg/server/options/encryptionconfig/config.go`
+/// `getTransformerOverrides` + `transformerFromOverrides`).
+///
+/// Fails closed, before anything is written: a rule masked by an earlier
+/// `*.<group>` / `*.` / `*.*` wildcard (upstream refuses to start: "resource
+/// is masked by earlier rule"), an invalid selector (`*`, uppercase), an
+/// empty rule, or a write provider this tool does not implement (e.g.
+/// `kms`) on ANY rule.
+#[derive(Clone)]
+pub struct K3sEncryptionConfig {
+    rules: Vec<EncryptionRule>,
+}
+
+impl core::fmt::Debug for K3sEncryptionConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut l = f.debug_list();
+        for r in &self.rules {
+            l.entry(&(&r.selectors, r.write.mode_name()));
+        }
+        l.finish()
+    }
+}
+
+impl K3sEncryptionConfig {
+    /// Reads and parses a K3s `EncryptionConfiguration` JSON file.
+    pub fn from_file(path: &Path) -> Result<Self, Error> {
+        let raw = read_regular_file(path, MAX_ENC_CONFIG_BYTES, false, "K3s encryption config")?;
+        Self::parse_json(&raw)
+    }
+
+    /// Parses a K3s `EncryptionConfiguration` JSON payload.
+    pub fn parse_json(bytes: &[u8]) -> Result<Self, Error> {
+        let doc: Value = serde_json::from_slice(bytes).map_err(|e| {
+            Error::new(
+                ErrorKind::Corrupt,
+                format!("parse K3s EncryptionConfiguration JSON: {e}"),
+            )
+        })?;
+        let obj = doc.as_object().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Corrupt,
+                "K3s EncryptionConfiguration root must be a JSON object",
+            )
+        })?;
+        let kind = obj.get("kind").and_then(Value::as_str).unwrap_or_default();
+        let av = obj
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if kind != "EncryptionConfiguration" || av != "apiserver.config.k8s.io/v1" {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "expected apiserver.config.k8s.io/v1 EncryptionConfiguration, got {av:?} {kind:?}"
+                ),
+            ));
+        }
+        let resources = obj
+            .get("resources")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Corrupt,
+                    "K3s EncryptionConfiguration missing `resources` array",
+                )
+            })?;
+        let mut rules: Vec<EncryptionRule> = Vec::with_capacity(resources.len());
+        for (i, rule) in resources.iter().enumerate() {
+            let sels = rule
+                .get("resources")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Corrupt,
+                        format!("K3s EncryptionConfiguration rule {i} has no `resources`"),
+                    )
+                })?;
+            let mut selectors = Vec::with_capacity(sels.len());
+            for sel in sels {
+                let sel = Selector::parse(sel.as_str().unwrap_or_default())?;
+                // Upstream `config.go`: a selector after an earlier
+                // `*.<group>` or `*.*` would be masked; the target refuses it.
+                let masked = rules
+                    .iter()
+                    .flat_map(|r| &r.selectors)
+                    .chain(&selectors)
+                    .find(|m| m.resource == "*" && (m.group == "*" || m.group == sel.group));
+                if let Some(m) = masked {
+                    return Err(Error::new(
+                        ErrorKind::Corrupt,
+                        format!(
+                            "K3s EncryptionConfiguration resource `{}.{}` is masked by earlier rule `{}.{}`",
+                            sel.resource, sel.group, m.resource, m.group
+                        ),
+                    ));
+                }
+                selectors.push(sel);
+            }
+            let providers = rule
+                .get("providers")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Corrupt,
+                        format!("K3s EncryptionConfiguration rule {i} missing `providers` array"),
+                    )
+                })?;
+            let first = providers.first().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Corrupt,
+                    format!("K3s EncryptionConfiguration rule {i} has empty `providers`"),
+                )
+            })?;
+            let write = K3sSecretTarget::parse_write_provider(first)?;
+            rules.push(EncryptionRule { selectors, write });
+        }
+        Ok(Self { rules })
+    }
+
+    /// The write provider of the first rule selecting `resource.group`
+    /// (`group` empty for the core group); `None` = no rule (plaintext).
+    #[must_use]
+    pub fn resolve(&self, group: &str, resource: &str) -> Option<&K3sSecretTarget> {
+        self.rules
+            .iter()
+            .find(|r| r.selectors.iter().any(|s| s.matches(group, resource)))
+            .map(|r| &r.write)
+    }
+
+    /// The write provider for core `secrets`. A configuration that selects no
+    /// rule for Secrets fails closed (pass `--target-provider identity` for a
+    /// target with Secrets encryption disabled) rather than silently writing
+    /// plaintext Secrets.
+    pub fn secrets_target(&self) -> Result<&K3sSecretTarget, Error> {
+        self.resolve("", "secrets").ok_or_else(|| {
+            Error::new(
+                ErrorKind::Refused,
+                "K3s EncryptionConfiguration has no rule matching `secrets`; pass --target-provider identity if target K3s has secrets encryption disabled",
+            )
+        })
+    }
+}
+
 fn aes_gcm_key(key: &[u8]) -> Result<LessSafeKey, String> {
     let alg = match key.len() {
         16 => &AES_128_GCM,
@@ -425,7 +589,11 @@ fn aes_gcm_key(key: &[u8]) -> Result<LessSafeKey, String> {
 /// Complete RustKube KMS decrypt + K3s re-encrypt pipeline.
 pub struct SecretPipeline {
     kms: Option<EncryptionConfig>,
+    /// Write provider of core `secrets`.
     target: K3sSecretTarget,
+    /// Full target rule set (`--k3s-encryption-config`); `None` for an
+    /// explicit `--target-provider`, which only configures Secrets.
+    config: Option<K3sEncryptionConfig>,
 }
 
 impl core::fmt::Debug for SecretPipeline {
@@ -433,6 +601,7 @@ impl core::fmt::Debug for SecretPipeline {
         f.debug_struct("SecretPipeline")
             .field("has_kms", &self.kms.is_some())
             .field("target", &self.target)
+            .field("config", &self.config)
             .finish()
     }
 }
@@ -441,7 +610,29 @@ impl SecretPipeline {
     /// Builds a Secrets pipeline from an optional RustKube [`KmsConfig`] and an
     /// explicit target [`K3sSecretTarget`]. Runs the KMS self-test immediately.
     pub fn new(kms_cfg: Option<&KmsConfig>, target: K3sSecretTarget) -> Result<Self, Error> {
-        let kms = match kms_cfg {
+        Ok(Self {
+            kms: Self::kms(kms_cfg)?,
+            target,
+            config: None,
+        })
+    }
+
+    /// Builds a pipeline whose targets come from a whole K3s
+    /// [`K3sEncryptionConfig`]: Secrets and every other exported resource are
+    /// written with the first rule selecting them (F-048).
+    pub fn with_encryption_config(
+        kms_cfg: Option<&KmsConfig>,
+        config: K3sEncryptionConfig,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            kms: Self::kms(kms_cfg)?,
+            target: config.secrets_target()?.clone(),
+            config: Some(config),
+        })
+    }
+
+    fn kms(kms_cfg: Option<&KmsConfig>) -> Result<Option<EncryptionConfig>, Error> {
+        Ok(match kms_cfg {
             Some(cfg) => {
                 let enc = build_encryption_config(cfg).map_err(|e| {
                     Error::new(
@@ -452,8 +643,7 @@ impl SecretPipeline {
                 Some(enc)
             }
             None => None,
-        };
-        Ok(Self { kms, target })
+        })
     }
 
     /// Builds an explicit `identity` (plaintext) target pipeline with no RustKube KMS.
@@ -462,6 +652,7 @@ impl SecretPipeline {
         Self {
             kms: None,
             target: K3sSecretTarget::Identity,
+            config: None,
         }
     }
 
@@ -508,6 +699,27 @@ impl SecretPipeline {
     /// Encrypts plaintext `Secret` bytes for K3s storage.
     pub fn encrypt(&self, storage_key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
         self.target.encrypt(storage_key, plaintext)
+    }
+
+    /// Encodes one exported non-Secret value of `resource.group` stored at
+    /// the TARGET key `storage_key` (the AES-GCM AAD): encrypted with the
+    /// first matching rule's write provider, else unchanged. Returns the
+    /// value and its expected `k8s:enc:` prefix (`None` = plaintext).
+    pub fn encode_resource(
+        &self,
+        group: &str,
+        resource: &str,
+        storage_key: &[u8],
+        value: Vec<u8>,
+    ) -> Result<(Vec<u8>, Option<String>), String> {
+        match self
+            .config
+            .as_ref()
+            .and_then(|c| c.resolve(group, resource))
+        {
+            None | Some(K3sSecretTarget::Identity) => Ok((value, None)),
+            Some(t) => Ok((t.encrypt(storage_key, &value)?, t.expected_prefix())),
+        }
     }
 }
 
@@ -1325,5 +1537,141 @@ mod tests {
                 .is_err()
         );
         drop(fs::remove_dir_all(&dir));
+    }
+
+    fn enc_config(rules: &serde_json::Value) -> Result<K3sEncryptionConfig, Error> {
+        K3sEncryptionConfig::parse_json(
+            &serde_json::to_vec(&serde_json::json!({
+                "apiVersion": "apiserver.config.k8s.io/v1",
+                "kind": "EncryptionConfiguration",
+                "resources": rules
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn mode(c: &K3sEncryptionConfig, group: &str, resource: &str) -> Option<String> {
+        c.resolve(group, resource).map(K3sSecretTarget::mode_name)
+    }
+
+    /// F-048 (Astra rc1 #8): the FIRST rule selecting a resource wins;
+    /// `*.` is the core wildcard, `*.<group>` a group wildcard (so `*.secrets`
+    /// is the API group `secrets`, never core Secrets), `*.*` everything.
+    #[test]
+    fn first_matching_rule_resolves_core_group_and_any_wildcards() {
+        let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+        let c = enc_config(&serde_json::json!([
+            { "resources": ["*.apps", "*.secrets"],
+              "providers": [{ "secretbox": { "keys": [{ "name": "sb", "secret": b64_32 }] } }] },
+            { "resources": ["widgets.example.com"],
+              "providers": [{ "aesgcm": { "keys": [{ "name": "gcm", "secret": b64_32 }] } }] },
+            { "resources": ["*."],
+              "providers": [{ "aescbc": { "keys": [{ "name": "cbc", "secret": b64_32 }] } },
+                            { "identity": {} }] },
+            { "resources": ["*.*"], "providers": [{ "identity": {} }] }
+        ]))
+        .unwrap();
+        assert_eq!(mode(&c, "", "secrets").as_deref(), Some("aescbc:v1:cbc"));
+        assert_eq!(mode(&c, "", "configmaps").as_deref(), Some("aescbc:v1:cbc"));
+        assert_eq!(mode(&c, "", "events").as_deref(), Some("aescbc:v1:cbc"));
+        assert_eq!(
+            mode(&c, "apps", "deployments").as_deref(),
+            Some("secretbox:v1:sb")
+        );
+        assert_eq!(
+            mode(&c, "secrets", "anything").as_deref(),
+            Some("secretbox:v1:sb")
+        );
+        assert_eq!(
+            mode(&c, "example.com", "widgets").as_deref(),
+            Some("aesgcm:v1:gcm")
+        );
+        assert_eq!(
+            mode(&c, "example.com", "gadgets").as_deref(),
+            Some("identity")
+        );
+        assert_eq!(c.secrets_target().unwrap().mode_name(), "aescbc:v1:cbc");
+
+        // An exact resource repeated later never overrides the first rule.
+        let dup = enc_config(&serde_json::json!([
+            { "resources": ["configmaps"],
+              "providers": [{ "aesgcm": { "keys": [{ "name": "first", "secret": b64_32 }] } }] },
+            { "resources": ["configmaps", "secrets"],
+              "providers": [{ "aescbc": { "keys": [{ "name": "second", "secret": b64_32 }] } }] }
+        ]))
+        .unwrap();
+        assert_eq!(
+            mode(&dup, "", "configmaps").as_deref(),
+            Some("aesgcm:v1:first")
+        );
+        assert_eq!(
+            mode(&dup, "", "secrets").as_deref(),
+            Some("aescbc:v1:second")
+        );
+        // No rule: plaintext (upstream identity), and no Secrets rule refuses.
+        assert_eq!(mode(&dup, "apps", "deployments"), None);
+        let only_decoy = enc_config(&serde_json::json!([
+            { "resources": ["*.secrets"], "providers": [{ "identity": {} }] }
+        ]))
+        .unwrap();
+        assert_eq!(
+            only_decoy.secrets_target().unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+    }
+
+    /// F-048: configurations the target refuses (masked rules, `*`,
+    /// uppercase, `events.k8s.io`) or that this tool cannot honour (a `kms`
+    /// write provider on ANY rule, even one unrelated to Secrets) are refused.
+    #[test]
+    fn negative_masked_invalid_or_unsupported_rules_refused() {
+        let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+        let cbc =
+            serde_json::json!([{ "aescbc": { "keys": [{ "name": "k", "secret": b64_32 }] } }]);
+        let id = serde_json::json!([{ "identity": {} }]);
+        let kind = |rules: serde_json::Value| enc_config(&rules).unwrap_err().kind();
+        // `secrets` after the core wildcard / `*.*` would be masked.
+        for first in ["*.", "*.*"] {
+            let err = enc_config(&serde_json::json!([
+                { "resources": [first], "providers": cbc },
+                { "resources": ["secrets"], "providers": id }
+            ]))
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Corrupt);
+            assert!(err.to_string().contains("masked"), "{err}");
+        }
+        assert_eq!(
+            kind(serde_json::json!([
+                { "resources": ["*.apps"], "providers": cbc },
+                { "resources": ["deployments.apps"], "providers": id }
+            ])),
+            ErrorKind::Corrupt
+        );
+        for bad in [
+            "*",
+            "Secrets",
+            "events.events.k8s.io",
+            "*.events.k8s.io",
+            "secrets.*",
+            "se*",
+        ] {
+            assert_eq!(
+                kind(serde_json::json!([{ "resources": [bad], "providers": id }])),
+                ErrorKind::Corrupt,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            kind(serde_json::json!([
+                { "resources": ["configmaps"],
+                  "providers": [{ "kms": { "apiVersion": "v2", "name": "x", "endpoint": "unix:///k.sock" } }] },
+                { "resources": ["secrets"], "providers": cbc }
+            ])),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            kind(serde_json::json!([{ "resources": [], "providers": id }])),
+            ErrorKind::Corrupt
+        );
     }
 }
