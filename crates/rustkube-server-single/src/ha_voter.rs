@@ -50,7 +50,8 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
 use rk_raft_store::ha::tls::{TlsIdentity, TlsTransport, TlsTransportConfig, peer_dns_name};
 use rk_raft_store::ha::{
-    HaConfig, HaRaftStore, HaStatus, HaStoreConfig, NodeId, ReadConsistency, Role,
+    HaConfig, HaRaftStore, HaStatus, HaStoreConfig, NodeId, RaftObservation, RaftObserver,
+    ReadConsistency, Role,
 };
 use rk_raft_store::{DirCheckpointOptions, DirCheckpointStore};
 use rk_store_api::{
@@ -655,6 +656,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     let mut store_cfg = HaStoreConfig::new(ha);
     store_cfg.tick = cfg.tick;
     store_cfg.read_consistency = ReadConsistency::Linearizable;
+    store_cfg.observer = Some(raft_log_observer());
 
     let mut tcfg = TlsTransportConfig::new(cluster_id, cfg.node_id, identity);
     tcfg.dns_suffix.clone_from(&cfg.dns_suffix);
@@ -674,6 +676,26 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     })
     .map_err(|e| err_storage(format!("open HA replica in {}: {e}", ha_dir.display())))?;
     Ok(Opened { store, raft_addr })
+}
+
+/// Routes a replica's cold-path consensus observations (elections, leader changes,
+/// failed read barriers, slow WAL batches, event-loop stalls) into the structured
+/// operational log, visible at the default level, e.g.
+/// `rustkube level=INFO component=raft event=leader_elected node_id=2 old_role=candidate
+/// new_role=leader old_term=6 new_term=6 old_leader=0 new_leader=2 reason=quorum_won
+/// elapsed_ms=300 idle_ms=1500 votes=2/2 last_index=41 commit=40`.
+#[must_use]
+pub fn raft_log_observer() -> RaftObserver {
+    RaftObserver::new(emit_raft_observation)
+}
+
+fn emit_raft_observation(o: &RaftObservation) {
+    let level = if o.is_warning() {
+        crate::log::LogLevel::Warn
+    } else {
+        crate::log::LogLevel::Info
+    };
+    crate::log::emit(level, "raft", o.event(), o.to_string());
 }
 
 /// Per-process election jitter seed: voters (and restarts of one voter) never share a
@@ -1187,6 +1209,56 @@ async fn status(shared: &Arc<Shared>) -> Response<Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raft_observations_reach_the_structured_log_at_default_level() {
+        use rk_raft_store::ha::{RoleTransition, TransitionLog, TransitionReason};
+
+        let mark = crate::log::cursor();
+        let obs = raft_log_observer();
+        obs.emit(&RaftObservation::Transition(TransitionLog {
+            transition: RoleTransition {
+                node_id: 2,
+                old_role: Role::Candidate,
+                new_role: Role::Leader,
+                old_term: 6,
+                new_term: 6,
+                old_leader: 0,
+                new_leader: 2,
+                reason: TransitionReason::QuorumWon,
+                elapsed_ticks: 3,
+                idle_ticks: 15,
+                votes: 2,
+                quorum: 2,
+                last_index: 41,
+                commit: 40,
+            },
+            tick_ms: 100,
+        }));
+        obs.emit(&RaftObservation::SlowPersist {
+            node_id: 3,
+            fsync_ms: 450,
+            jobs: 2,
+            hard_state: true,
+        });
+        let lines: Vec<String> = crate::log::entries_since(mark)
+            .iter()
+            .filter(|e| e.component == "raft")
+            .map(crate::log::LogEntry::format_line)
+            .collect();
+        let elected = concat!(
+            "rustkube level=INFO component=raft event=leader_elected node_id=2 ",
+            "old_role=candidate new_role=leader old_term=6 new_term=6 old_leader=0 ",
+            "new_leader=2 reason=quorum_won elapsed_ms=300 idle_ms=1500 votes=2/2 ",
+            "last_index=41 commit=40"
+        );
+        let slow = concat!(
+            "rustkube level=WARN component=raft event=wal_slow_persist node_id=3 ",
+            "fsync_ms=450 jobs=2 hard_state=true"
+        );
+        assert!(lines.iter().any(|l| l == elected), "{lines:?}");
+        assert!(lines.iter().any(|l| l == slow), "{lines:?}");
+    }
 
     fn three() -> BTreeMap<NodeId, SocketAddr> {
         parse_initial_cluster("1=127.0.0.1:7001, 2=127.0.0.1:7002,3=127.0.0.1:7003").unwrap()

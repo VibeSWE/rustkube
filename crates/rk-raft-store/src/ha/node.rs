@@ -93,6 +93,7 @@ use crate::codec::EntryKind;
 use crate::ha::conf::{ConfChange, Membership, NodeId};
 use crate::ha::log::{HaEntry, HaPayload, RaftLog};
 use crate::ha::msg::{Message, MsgBody, SnapshotChunk};
+use crate::ha::observe::{MAX_PENDING_TRANSITIONS, RoleTransition, TransitionReason};
 use crate::ha::snapshot::SnapshotBlob;
 
 /// Default bound on one snapshot, shared by the receiver ([`NodeConfig::max_snapshot_bytes`])
@@ -208,6 +209,30 @@ pub enum Role {
     Candidate,
     /// Leader of the current term.
     Leader,
+}
+
+impl Role {
+    /// Stable `snake_case` label (`role=<label>` in log lines).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Follower => "follower",
+            Self::PreCandidate => "pre_candidate",
+            Self::Candidate => "candidate",
+            Self::Leader => "leader",
+        }
+    }
+}
+
+/// `(role, term, leader)` plus the vote / activity tally, captured before a transition
+/// ([`RaftNode::note_transition`]).
+#[derive(Clone, Copy)]
+struct StateMark {
+    role: Role,
+    term: u64,
+    leader: NodeId,
+    votes: u32,
+    quorum: u32,
 }
 
 /// One ordered unit of durable work for the WAL writer.
@@ -512,6 +537,13 @@ pub struct RaftNode {
     /// A peer needs a snapshot but no eligible send source exists.
     snapshot_wanted: bool,
     stats: NodeStats,
+    /// Ticks since the last recorded [`RoleTransition`].
+    state_ticks: u64,
+    /// Ticks since the last leader contact ([`RoleTransition::idle_ticks`]).
+    contact_ticks: u64,
+    /// Recorded transitions not yet drained ([`RaftNode::pop_transition`]); bounded by
+    /// [`MAX_PENDING_TRANSITIONS`] (oldest dropped).
+    transitions: VecDeque<RoleTransition>,
 }
 
 /// What recovery restored for a replica.
@@ -609,6 +641,9 @@ impl RaftNode {
             snap_src: None,
             snapshot_wanted: false,
             stats: NodeStats::default(),
+            state_ticks: 0,
+            contact_ticks: 0,
+            transitions: VecDeque::new(),
         };
         n.randomize();
         n
@@ -952,13 +987,15 @@ impl RaftNode {
     /// Logical clock tick.
     pub fn tick(&mut self) {
         self.age_reads();
+        self.state_ticks = self.state_ticks.saturating_add(1);
+        self.contact_ticks = self.contact_ticks.saturating_add(1);
         if self.is_leader() {
             self.tick_leader();
         } else {
             self.election_elapsed = self.election_elapsed.saturating_add(1);
             if self.promotable() && self.election_elapsed >= self.randomized {
                 self.election_elapsed = 0;
-                self.campaign(self.cfg.pre_vote, false);
+                self.campaign(self.cfg.pre_vote, false, TransitionReason::ElectionTimeout);
             }
         }
     }
@@ -976,9 +1013,10 @@ impl RaftNode {
             }
             if self.cfg.check_quorum && !self.quorum_active() {
                 let term = self.term;
-                self.become_follower(term, 0);
+                self.become_follower(term, 0, TransitionReason::CheckQuorumLost);
                 return;
             }
+            self.contact_ticks = 0;
             for p in self.progress.values_mut() {
                 p.was_active = core::mem::take(&mut p.recent_active);
             }
@@ -1277,7 +1315,7 @@ impl RaftNode {
                     return false;
                 }
                 if !pre {
-                    self.become_follower(m.term, 0);
+                    self.become_follower(m.term, 0, TransitionReason::HigherTermVote);
                 }
             }
             MsgBody::VoteResp {
@@ -1285,9 +1323,9 @@ impl RaftNode {
                 granted: true,
             } => {}
             MsgBody::Append { .. } | MsgBody::Heartbeat { .. } | MsgBody::Snapshot(_) => {
-                self.become_follower(m.term, m.from);
+                self.become_follower(m.term, m.from, TransitionReason::HigherTermLeader);
             }
-            _ => self.become_follower(m.term, 0),
+            _ => self.become_follower(m.term, 0, TransitionReason::HigherTermRpc),
         }
         true
     }
@@ -1377,7 +1415,7 @@ impl RaftNode {
             }
             MsgBody::TimeoutNow => {
                 if self.promotable() && !self.is_leader() {
-                    self.campaign(false, true);
+                    self.campaign(false, true, TransitionReason::TransferTimeoutNow);
                 }
             }
             // Screened in `step_forwarding` before any term logic; never dispatched.
@@ -1456,9 +1494,10 @@ impl RaftNode {
     fn follow(&mut self, from: NodeId) {
         if self.role != Role::Follower || self.leader != from {
             let term = self.term;
-            self.become_follower(term, from);
+            self.become_follower(term, from, TransitionReason::LeaderDiscovered);
         }
         self.election_elapsed = 0;
+        self.contact_ticks = 0;
     }
 
     fn commit_to(&mut self, index: u64) {
@@ -1494,7 +1533,8 @@ impl RaftNode {
 
     // ------------------------------------------------------------------ elections
 
-    fn campaign(&mut self, pre: bool, force: bool) {
+    fn campaign(&mut self, pre: bool, force: bool, reason: TransitionReason) {
+        let before = self.state_mark();
         self.stats.elections += 1;
         self.votes.clear();
         self.votes.insert(self.cfg.id, true);
@@ -1515,6 +1555,8 @@ impl RaftNode {
             leader: 0,
             term: self.term,
         });
+        // Every campaign is an election event, even a repeated pre-vote round.
+        self.note_transition(before, reason, true);
         if self.tally() {
             return;
         }
@@ -1552,7 +1594,7 @@ impl RaftNode {
         let q = self.membership.quorum();
         if q > 0 && granted >= q {
             if self.role == Role::PreCandidate {
-                self.campaign(false, false);
+                self.campaign(false, false, TransitionReason::PreVoteWon);
             } else {
                 self.become_leader();
             }
@@ -1560,7 +1602,7 @@ impl RaftNode {
         }
         if q > 0 && rejected >= q {
             let term = self.term;
-            self.become_follower(term, 0);
+            self.become_follower(term, 0, TransitionReason::VoteRejected);
             return true;
         }
         false
@@ -1614,7 +1656,8 @@ impl RaftNode {
         self.tally();
     }
 
-    fn become_follower(&mut self, term: u64, leader: NodeId) {
+    fn become_follower(&mut self, term: u64, leader: NodeId, reason: TransitionReason) {
+        let before = self.state_mark();
         let was_leader = self.is_leader();
         let term_changed = term > self.term;
         if term > self.term {
@@ -1642,9 +1685,11 @@ impl RaftNode {
                 term: self.term,
             });
         }
+        self.note_transition(before, reason, false);
     }
 
     fn become_leader(&mut self) {
+        let before = self.state_mark();
         self.role = Role::Leader;
         self.leader = self.cfg.id;
         self.heartbeat_elapsed = 0;
@@ -1671,6 +1716,8 @@ impl RaftNode {
             leader: self.cfg.id,
             term: self.term,
         });
+        self.note_transition(before, TransitionReason::QuorumWon, false);
+        self.contact_ticks = 0;
         if self.maybe_commit() {
             self.process_waiting_reads();
         }
@@ -2210,7 +2257,7 @@ impl RaftNode {
             && self.latest_conf_index() <= self.commit
         {
             let term = self.term;
-            self.become_follower(term, 0);
+            self.become_follower(term, 0, TransitionReason::RemovedFromConfig);
         }
     }
 
@@ -2546,7 +2593,69 @@ impl RaftNode {
             && self.membership.voters() == [self.cfg.id].as_slice()
             && self.promotable()
         {
-            self.campaign(false, false);
+            self.campaign(false, false, TransitionReason::SoleVoter);
         }
+    }
+
+    // ------------------------------------------------------------------ observability
+
+    /// Pops the oldest recorded [`RoleTransition`] (cold path: one per election event).
+    pub fn pop_transition(&mut self) -> Option<RoleTransition> {
+        self.transitions.pop_front()
+    }
+
+    /// The current `(role, term, leader)` with its vote tally (a (pre-)candidate) or its
+    /// recently active voters (a leader).
+    fn state_mark(&self) -> StateMark {
+        let voters = self.membership.voters();
+        let votes = match self.role {
+            Role::Follower => 0,
+            Role::PreCandidate | Role::Candidate => {
+                voters.iter().filter(|v| self.votes.get(v) == Some(&true)).count()
+            }
+            Role::Leader => voters.iter().filter(|&&v| self.recently_active(v)).count(),
+        };
+        let quorum = if self.role == Role::Follower {
+            0
+        } else {
+            self.membership.quorum()
+        };
+        StateMark {
+            role: self.role,
+            term: self.term,
+            leader: self.leader,
+            votes: u32::try_from(votes).unwrap_or(u32::MAX),
+            quorum: u32::try_from(quorum).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Records a transition from `before` when the role, term or leader changed (or
+    /// `always`: a campaign start).
+    fn note_transition(&mut self, before: StateMark, reason: TransitionReason, always: bool) {
+        let changed =
+            before.role != self.role || before.term != self.term || before.leader != self.leader;
+        if !(changed || always) {
+            return;
+        }
+        if self.transitions.len() >= MAX_PENDING_TRANSITIONS {
+            let _oldest = self.transitions.pop_front();
+        }
+        self.transitions.push_back(RoleTransition {
+            node_id: self.cfg.id,
+            old_role: before.role,
+            new_role: self.role,
+            old_term: before.term,
+            new_term: self.term,
+            old_leader: before.leader,
+            new_leader: self.leader,
+            reason,
+            elapsed_ticks: self.state_ticks,
+            idle_ticks: self.contact_ticks,
+            votes: before.votes,
+            quorum: before.quorum,
+            last_index: self.log.last_index(),
+            commit: self.commit,
+        });
+        self.state_ticks = 0;
     }
 }
