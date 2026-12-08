@@ -261,5 +261,63 @@ class MiscTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"{p.name}: {r.stderr.decode()}")
 
 
+class PreguardPolicyTest(unittest.TestCase):
+    """preguard.py's fdatasync trigger: strict by default, loosened only by explicit env knobs."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("rk_preguard", HERE / "preguard.py")
+        cls.pg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.pg)
+
+    @staticmethod
+    def scan(*took: float) -> dict:
+        over = [t for t in took if t > 1.0]
+        return {"slow_fdatasync_over_limit": len(over), "slow_fdatasync_max_secs": max(took) if took else None}
+
+    def test_default_is_strict(self):
+        secs, burst = self.pg.fdatasync_policy({})
+        self.assertEqual((secs, burst), (1.0, 1))
+        self.assertTrue(self.pg.fdatasync_trip(self.scan(1.01), secs, burst))
+        self.assertEqual(self.pg.fdatasync_trip(self.scan(0.9), secs, burst), "")
+        self.assertEqual(self.pg.fdatasync_trip(self.scan(), secs, burst), "")
+
+    def test_loosened_policy(self):
+        env = {"RK_PREGUARD_FDATASYNC_TRIP_SECS": "3", "RK_PREGUARD_FDATASYNC_BURST": "3"}
+        secs, burst = self.pg.fdatasync_policy(env)
+        self.assertEqual(self.pg.fdatasync_trip(self.scan(2.1), secs, burst), "")
+        self.assertEqual(self.pg.fdatasync_trip(self.scan(1.5, 2.9), secs, burst), "")
+        self.assertIn("burst", self.pg.fdatasync_trip(self.scan(1.1, 1.2, 1.3), secs, burst))
+        self.assertIn("> 3s", self.pg.fdatasync_trip(self.scan(3.2), secs, burst))
+
+    def test_knobs_cannot_tighten_below_default_or_disable(self):
+        for env in ({"RK_PREGUARD_FDATASYNC_TRIP_SECS": "0.5"}, {"RK_PREGUARD_FDATASYNC_BURST": "0"}):
+            with self.assertRaises(ValueError):
+                self.pg.fdatasync_policy(env)
+
+    def test_bad_config_fails_closed(self):
+        env = dict(os.environ, RK_PREGUARD_FDATASYNC_BURST="0")
+        r = subprocess.run([sys.executable, "-I", str(HERE / "preguard.py"), "check", "{}"],
+                           env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 20, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith("TRIP bad preguard config"), r.stdout)
+
+    def test_fdatasync_filter_logs_only_over_limit(self):
+        import io
+        lines = [
+            '2026-12-07T21:49:49-06:00 h k3s[1]: {"level":"warn","msg":"slow fdatasync","took":"2.135065941s","expected-duration":"1s"}',
+            '2026-12-07T21:49:50-06:00 h k3s[1]: {"level":"warn","msg":"slow fdatasync","took":"950ms","expected-duration":"1s"}',
+            '2026-12-07T21:49:51-06:00 h k3s[1]: {"level":"warn","msg":"apply request took too long","took":"4s"}',
+            '2026-12-07T21:49:52-06:00 h k3s[1]: {"level":"warn","msg":"slow fdatasync","took":"1m2s","expected-duration":"1s"}',
+        ]
+        out = io.StringIO()
+        self.assertEqual(self.pg.fdatasync_filter(io.StringIO("\n".join(lines) + "\n"), out), 0)
+        self.assertEqual(out.getvalue().splitlines(), [
+            "2026-12-07T21:49:49-06:00 slow fdatasync 2.135s",
+            "2026-12-07T21:49:52-06:00 slow fdatasync 62.000s",
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()
