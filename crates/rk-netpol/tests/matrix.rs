@@ -15,7 +15,8 @@ use rk_api_networking::networking_v1::{
     NetworkPolicyPort,
 };
 use rk_netpol::{
-    Isolation, NAMESPACE_NAME_LABEL, NamedPort, NamespaceInfo, PodInfo, Protocol, Scope, compile,
+    Cidr, Isolation, NAMESPACE_NAME_LABEL, NamedPort, NamespaceInfo, PodInfo, Protocol, Ruleset,
+    Scope, Verdict, compile,
 };
 
 const NS: [&str; 3] = ["x", "y", "z"];
@@ -180,6 +181,13 @@ fn check(
     let (pods, nss) = world();
     let compiled = compile(policies, &pods, &nss, Scope::All);
     assert!(compiled.issues.is_empty(), "{:?}", compiled.issues);
+    let node_plans: BTreeMap<&str, Ruleset> = ["node-0", "node-1"]
+        .into_iter()
+        .map(|n| {
+            let c = compile(policies, &pods, &nss, Scope::Node(n));
+            (n, Ruleset::plan(&c, &pods, &[]))
+        })
+        .collect();
     let names: Vec<String> = NS
         .iter()
         .flat_map(|n| PODS.iter().map(move |p| format!("{n}/{p}")))
@@ -188,9 +196,21 @@ fn check(
     for from in &names {
         for to in &names {
             let (f, t) = (idx(from), idx(to));
-            let got = compiled.allows(pods[f].ips[0], pods[t].ips[0], proto, port);
+            let (src, dst) = (pods[f].ips[0], pods[t].ips[0]);
+            let got = compiled.allows(src, dst, proto, port);
             if got != expect(from, to) {
                 wrong.push(format!("{from}->{to} got {got}"));
+            }
+            // The per-node data-plane plan must agree with the oracle: the
+            // packet crosses the source node's and the destination node's
+            // forward hooks (once when both are the same node).
+            let mut nodes = vec![pods[f].node_name.as_str(), pods[t].node_name.as_str()];
+            nodes.dedup();
+            let planned = nodes
+                .iter()
+                .all(|n| node_plans[*n].verdict(src, dst, proto, port) == Verdict::Accept);
+            if planned != got {
+                wrong.push(format!("{from}->{to} plan {planned} != oracle {got}"));
             }
         }
     }
@@ -663,4 +683,85 @@ fn invalid_except_drops_peer_instead_of_widening() {
     let c = compile(&[p], &pods, &nss, Scope::All);
     assert_eq!(c.issues.len(), 1);
     assert!(!c.allows(ip(0, 0), ip(1, 0), Protocol::Tcp, 80));
+}
+
+#[test]
+fn fail_closed_gate_drops_pod_ips_not_yet_seen() {
+    let (pods, nss) = world();
+    let p = policy("x", everything(), &["Ingress"], vec![], vec![]);
+    let c = compile(&[p], &pods, &nss, Scope::Node("node-0"));
+    // One pod range shared by every node (no per-node split).
+    let gate = [Cidr::parse("10.0.0.0/16").unwrap()];
+    let plan = Ruleset::plan(&c, &pods, &gate);
+    // A pod IP the agent has not seen yet (a brand-new pod) is dropped both
+    // ways, even with no policy for it.
+    let fresh: IpAddr = "10.0.2.99".parse().unwrap();
+    assert_eq!(
+        plan.verdict(ip(1, 0), fresh, Protocol::Tcp, 80),
+        Verdict::DropUnknown
+    );
+    assert_eq!(
+        plan.verdict(fresh, ip(1, 0), Protocol::Tcp, 80),
+        Verdict::DropUnknown
+    );
+    // Known pods follow their rules, including pods on the other node
+    // (y/b lives on node-1 but shares the range).
+    assert_eq!(
+        plan.verdict(ip(1, 0), ip(0, 0), Protocol::Tcp, 80),
+        Verdict::DropIngress
+    );
+    assert_eq!(
+        plan.verdict(ip(1, 1), ip(1, 2), Protocol::Tcp, 80),
+        Verdict::Accept
+    );
+    let outside: IpAddr = "198.51.100.1".parse().unwrap();
+    assert_eq!(
+        plan.verdict(outside, ip(1, 0), Protocol::Udp, 53),
+        Verdict::Accept
+    );
+}
+
+#[test]
+fn fail_closed_gate_is_disarmed_without_any_policy() {
+    let (pods, nss) = world();
+    let gate = [Cidr::parse("10.0.0.0/16").unwrap()];
+    let fresh: IpAddr = "10.0.2.99".parse().unwrap();
+    // No NetworkPolicy anywhere: no pod can be selected, so an unseen pod IP
+    // is allowed (a lagging agent is no outage) and nothing is programmed.
+    let c = compile(&[], &pods, &nss, Scope::Node("node-0"));
+    let plan = Ruleset::plan(&c, &pods, &gate);
+    assert!(plan.gate_cidrs.is_empty() && plan.known_ips.is_empty());
+    assert_eq!(
+        plan.verdict(ip(1, 0), fresh, Protocol::Tcp, 80),
+        Verdict::Accept
+    );
+    // One policy anywhere (here selecting no local pod) arms the gate.
+    let p = policy("z", sel(&[("pod", "nobody")]), &["Ingress"], vec![], vec![]);
+    let c = compile(&[p], &pods, &nss, Scope::Node("node-0"));
+    let plan = Ruleset::plan(&c, &pods, &gate);
+    assert_eq!(
+        plan.verdict(ip(1, 0), fresh, Protocol::Tcp, 80),
+        Verdict::DropUnknown
+    );
+}
+
+#[test]
+fn plan_groups_selector_peers_into_one_rule() {
+    let (pods, nss) = world();
+    let p = policy(
+        "x",
+        sel(&[("pod", "a")]),
+        &["Ingress"],
+        vec![ingress(vec![ns_peer(everything())], vec![tcp(80)])],
+        vec![],
+    );
+    let c = compile(&[p], &pods, &nss, Scope::Node("node-0"));
+    let plan = Ruleset::plan(&c, &pods, &[]);
+    let xa = plan
+        .pods
+        .iter()
+        .find(|p| p.namespace == "x" && p.name == "a")
+        .unwrap();
+    let rules = &xa.ingress.as_ref().unwrap().rules;
+    assert_eq!(rules.len(), 1, "{rules:?}");
 }
