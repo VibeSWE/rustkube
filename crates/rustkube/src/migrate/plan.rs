@@ -1179,7 +1179,7 @@ mod f036_tests {
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("rk-f036-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        drop(std::fs::remove_dir_all(&d));
         std::fs::create_dir_all(d.join("pvc-rk-0")).unwrap();
         d
     }
@@ -1245,7 +1245,7 @@ mod f036_tests {
         let back = PersistentVolume::decode_from_storage(&bytes, &storage_opts()).unwrap();
         assert!(back.spec.persistent_volume_source.csi.is_some());
         assert_eq!(back.spec.storage_class_name, "local-path");
-        let _ = std::fs::remove_dir_all(&d);
+        drop(std::fs::remove_dir_all(&d));
     }
 
     #[test]
@@ -1299,6 +1299,6 @@ mod f036_tests {
                 assert_eq!(restore_exported(&pv).unwrap(), None, "{what} restored");
             }
         }
-        let _ = std::fs::remove_dir_all(&d);
+        drop(std::fs::remove_dir_all(&d));
     }
 }
