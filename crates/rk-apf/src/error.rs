@@ -61,7 +61,8 @@ struct ApfErrorInner {
     reason: RejectReason,
     retry_after_secs: u32,
     classification: Classification,
-    detail: String,
+    /// Every rejection detail is a fixed message, so it is never copied to the heap.
+    detail: &'static str,
 }
 
 /// Compact boxed error (`8 B`) returned when APF rejects a request with
@@ -84,7 +85,7 @@ impl ApfError {
         reason: RejectReason,
         retry_after_secs: u32,
         classification: Classification,
-        detail: impl Into<String>,
+        detail: &'static str,
     ) -> Self {
         let retry_after = if retry_after_secs == 0 {
             1
@@ -95,7 +96,7 @@ impl ApfError {
             reason,
             retry_after_secs: retry_after,
             classification,
-            detail: detail.into(),
+            detail,
         }))
     }
 
@@ -131,7 +132,7 @@ impl ApfError {
     #[inline]
     #[must_use]
     pub fn detail(&self) -> &str {
-        &self.0.detail
+        self.0.detail
     }
 
     /// Writes `X-Kubernetes-PF-FlowSchema-UID`, `X-Kubernetes-PF-PriorityLevel-UID`,
@@ -177,11 +178,27 @@ impl ApfError {
     /// `Retry-After`, and both APF UID response headers.
     #[must_use]
     pub fn to_status_json_response(&self) -> http::Response<String> {
-        let escaped_detail = escape_json_str(&self.0.detail);
-        let body = format!(
-            "{{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{{}},\"status\":\"Failure\",\"message\":\"Too Many Requests: {escaped_detail}\",\"reason\":\"TooManyRequests\",\"details\":{{\"retryAfterSeconds\":{}}},\"code\":429}}",
-            self.0.retry_after_secs
+        // Built in place with one exact-capacity allocation (no temporary
+        // escaped `String`, no `format!`); bytes identical to the old
+        // `format!` template.
+        const BODY_PREFIX: &str = "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"Too Many Requests: ";
+        const BODY_MIDDLE: &str =
+            "\",\"reason\":\"TooManyRequests\",\"details\":{\"retryAfterSeconds\":";
+        const BODY_SUFFIX: &str = "},\"code\":429}";
+        let mut digits = [0u8; 16];
+        let retry_after = format_u32(self.0.retry_after_secs, &mut digits);
+        let mut body = String::with_capacity(
+            BODY_PREFIX.len()
+                + self.0.detail.len()
+                + BODY_MIDDLE.len()
+                + retry_after.len()
+                + BODY_SUFFIX.len(),
         );
+        body.push_str(BODY_PREFIX);
+        push_json_escaped(&mut body, self.0.detail);
+        body.push_str(BODY_MIDDLE);
+        body.push_str(retry_after);
+        body.push_str(BODY_SUFFIX);
         let mut resp = self.into_http_response(body);
         resp.headers_mut().insert(
             HeaderName::from_static("content-type"),
@@ -191,8 +208,9 @@ impl ApfError {
     }
 }
 
-fn escape_json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// Appends `s` to `out` as JSON string content: `"`, `\`, `\n`, `\r`, `\t`
+/// escaped, other control characters as lowercase `\u00XX`.
+fn push_json_escaped(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -200,15 +218,15 @@ fn escape_json_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use core::fmt::Write as _;
-                #[allow(clippy::let_underscore_must_use)]
-                let _ = write!(out, "\\u{:04x}", c as u32);
+            c if u32::from(c) < 0x20 => {
+                let code = u32::from(c);
+                out.push_str("\\u00");
+                out.push(char::from_digit(code >> 4, 16).unwrap_or('0'));
+                out.push(char::from_digit(code & 0xf, 16).unwrap_or('0'));
             }
             c => out.push(c),
         }
     }
-    out
 }
 
 impl fmt::Display for ApfError {

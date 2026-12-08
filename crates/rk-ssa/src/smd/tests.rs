@@ -1914,3 +1914,101 @@ fn scale_versions_transfers_ownership_across_parent_api_versions() {
         "retired/undeclared version must be dropped on /scale write: {out:?}"
     );
 }
+
+/// `(fieldsV1, rendered paths)` of each set of a comparison.
+fn cmp_view(c: &super::walk::Comparison) -> [(Vec<u8>, Vec<String>); 3] {
+    [&c.added, &c.modified, &c.removed].map(|s| {
+        (
+            s.to_fields_v1(),
+            s.paths().iter().map(ToString::to_string).collect(),
+        )
+    })
+}
+
+/// Comparing tracked objects in place and dropping
+/// `.metadata.managedFields` is exactly comparing their stripped clones,
+/// whatever `metadata` holds on either side.
+#[test]
+fn compare_without_managed_fields_matches_stripped_clones() {
+    let mf = r#"[{"manager":"m","operation":"Update","fieldsV1":{"f:data":{"f:x":{}}}}]"#;
+    let mf2 = r#"[{"manager":"n","operation":"Apply"}]"#;
+    let metas = [
+        None,
+        Some("{}".to_owned()),
+        Some(format!(r#"{{"managedFields":{mf}}}"#)),
+        Some(format!(r#"{{"managedFields":{mf2}}}"#)),
+        Some(r#"{"managedFields":null}"#.to_owned()),
+        Some(r#"{"managedFields":{"a":1}}"#.to_owned()),
+        Some(r#"{"name":"cm","labels":{"a":"1"}}"#.to_owned()),
+        Some(format!(r#"{{"name":"cm","managedFields":{mf}}}"#)),
+        Some(format!(
+            r#"{{"name":"cm2","labels":{{"a":"2"}},"managedFields":{mf2}}}"#
+        )),
+        Some(r#""str""#.to_owned()),
+        Some("null".to_owned()),
+        Some("[]".to_owned()),
+    ];
+    let mut objs = vec![v("{}"), v("[]"), v("1"), v("null")];
+    for meta in &metas {
+        for data in ["", r#","data":{"x":"1"}"#, r#","data":{"x":"2","y":"3"}"#] {
+            let meta = meta
+                .as_ref()
+                .map(|m| format!(r#","metadata":{m}"#))
+                .unwrap_or_default();
+            objs.push(v(&format!(
+                r#"{{"apiVersion":"v1","kind":"ConfigMap"{meta}{data}}}"#
+            )));
+        }
+    }
+    let t = cm_target("m");
+    let d = desc::<ConfigMap>();
+    let (reg, ty) = (d.registry(), super::schema::root(d.registry(), d.msg()));
+    for a in &objs {
+        for b in &objs {
+            let (mut sa, mut sb) = (a.clone(), b.clone());
+            strip_managed_fields(&mut sa);
+            strip_managed_fields(&mut sb);
+            let want = super::walk::compare(reg, ty, &sa, &sb);
+            let got = super::managed::compare_without_managed_fields(&t, a, b);
+            assert_eq!(
+                cmp_view(&got),
+                cmp_view(&want),
+                "{} -> {}",
+                String::from_utf8_lossy(&a.to_json()),
+                String::from_utf8_lossy(&b.to_json())
+            );
+        }
+    }
+}
+
+/// The lemma behind `prune`'s early return: removing an empty set copies
+/// the value unchanged (so `ToFieldSet` of the copy is `ToFieldSet` of the
+/// value), whatever its shape.
+#[test]
+fn remove_items_of_the_empty_set_is_the_identity() {
+    let d = desc::<Deployment>();
+    let (reg, ty) = (d.registry(), super::schema::root(d.registry(), d.msg()));
+    let values = [
+        v("{}"),
+        v("null"),
+        v("[1,2]"),
+        v(r#"{"metadata":null,"spec":{"replicas":1.5,"selector":null}}"#),
+        dep_env(
+            r#"[{"name":"A","value":"1"},{"name":"A","value":"2"},{"name":"B"},{"value":"no-key"},7]"#,
+        ),
+        env_deployment(8, Some(3)),
+        v(
+            r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d","finalizers":["a","a",{"x":1}],"labels":{"k":"v"}},"spec":{"template":{"spec":{"containers":[{"name":"c","ports":[{"containerPort":80},{"containerPort":80,"protocol":"UDP"}],"args":["x",1,null]}]}},"bogus":{"deep":[{"a":1}]}}}"#,
+        ),
+    ];
+    let empty = FieldSet::new();
+    for val in &values {
+        let out = super::walk::remove_items(reg, ty, val, &empty);
+        assert_eq!(out.to_json(), val.to_json());
+        assert!(super::value::equals(&out, val));
+        assert_eq!(
+            super::walk::ensure_named(reg, ty, &super::walk::to_field_set(reg, ty, &out)),
+            super::walk::ensure_named(reg, ty, &super::walk::to_field_set(reg, ty, val))
+        );
+    }
+}

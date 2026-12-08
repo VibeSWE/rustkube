@@ -720,6 +720,34 @@ pub fn is_valid_cidr(value: &str) -> Vec<String> {
     }
 }
 
+/// Longest masked `generateName` prefix [`with_masked_trailing_dash`] builds
+/// in a stack buffer; longer ones (which fail every length check anyway) take
+/// the heap path.
+const MASK_STACK_LEN: usize = 256;
+
+/// `check(maskTrailingDash(name))` without allocating: the masked copy
+/// (`name[..len - 2] + "a"`, see [`mask_trailing_dash`]) is built on the
+/// stack. A byte cut that splits a multi-byte character (not UTF-8) and
+/// over-long names fall back to [`mask_trailing_dash`], so the checked string
+/// is always byte-identical to it.
+fn with_masked_trailing_dash(name: &str, check: fn(&str) -> Vec<String>) -> Vec<String> {
+    let bytes = name.as_bytes();
+    if bytes.len() <= 1 || !name.ends_with('-') {
+        return check(name);
+    }
+    let head = bytes.get(..bytes.len() - 2).unwrap_or_default();
+    let mut buf = [0_u8; MASK_STACK_LEN];
+    if let Some(dst) = buf.get_mut(..=head.len()) {
+        let (masked_head, tail) = dst.split_at_mut(head.len());
+        masked_head.copy_from_slice(head);
+        tail.fill(b'a');
+        if let Ok(masked) = std::str::from_utf8(dst) {
+            return check(masked);
+        }
+    }
+    check(&mask_trailing_dash(name))
+}
+
 /// `maskTrailingDash` (apimachinery v0.37.3 `api/validation/generic.go:80`):
 /// a `generateName` prefix may end in `-`. Upstream replaces the LAST TWO
 /// bytes (`name[:len(name)-2] + "a"`), not just the dash: `"ab_-"` masks to
@@ -750,7 +778,7 @@ fn mask_trailing_dash(name: &str) -> std::borrow::Cow<'_, str> {
 #[must_use]
 pub fn name_is_dns_subdomain(name: &str, prefix: bool) -> Vec<String> {
     if prefix {
-        is_dns1123_subdomain(&mask_trailing_dash(name))
+        with_masked_trailing_dash(name, is_dns1123_subdomain)
     } else {
         is_dns1123_subdomain(name)
     }
@@ -760,7 +788,7 @@ pub fn name_is_dns_subdomain(name: &str, prefix: bool) -> Vec<String> {
 #[must_use]
 pub fn name_is_dns_label(name: &str, prefix: bool) -> Vec<String> {
     if prefix {
-        is_dns1123_label(&mask_trailing_dash(name))
+        with_masked_trailing_dash(name, is_dns1123_label)
     } else {
         is_dns1123_label(name)
     }
@@ -770,7 +798,7 @@ pub fn name_is_dns_label(name: &str, prefix: bool) -> Vec<String> {
 #[must_use]
 pub fn name_is_dns1035_label(name: &str, prefix: bool) -> Vec<String> {
     if prefix {
-        is_dns1035_label(&mask_trailing_dash(name))
+        with_masked_trailing_dash(name, is_dns1035_label)
     } else {
         is_dns1035_label(name)
     }
@@ -941,6 +969,42 @@ mod tests {
         assert_eq!(mask_trailing_dash("web-"), "wea");
         assert_eq!(mask_trailing_dash("a\u{e9}-"), "a_a");
         assert!(!name_is_dns_subdomain("foo-", false).is_empty());
+    }
+
+    /// The stack-buffer mask checks exactly the string [`mask_trailing_dash`]
+    /// builds, including split multi-byte characters and over-long names.
+    #[test]
+    fn stack_mask_matches_mask_trailing_dash() {
+        fn echo(s: &str) -> Vec<String> {
+            vec![s.to_owned()]
+        }
+        let long = format!("{}-", "b".repeat(MASK_STACK_LEN + 3));
+        let edge = format!("{}-", "c".repeat(MASK_STACK_LEN));
+        let names = [
+            "",
+            "-",
+            "a",
+            "a-",
+            "-a",
+            "--",
+            "web-",
+            "web",
+            "ab_-",
+            "a\u{e9}-",
+            "\u{e9}-",
+            "\u{e9}\u{e9}-",
+            "a\u{1f600}-",
+            "x\u{1f600}y-",
+            long.as_str(),
+            edge.as_str(),
+        ];
+        for name in names {
+            assert_eq!(
+                with_masked_trailing_dash(name, echo),
+                echo(&mask_trailing_dash(name)),
+                "{name:?}"
+            );
+        }
     }
 
     #[test]

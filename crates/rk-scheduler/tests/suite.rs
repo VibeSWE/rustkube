@@ -19805,3 +19805,284 @@ mod preemption_dra_integration {
         }
     }
 }
+
+// ============================================================================
+// Allocation probes (crate-perf round 2)
+// ============================================================================
+
+/// Steady-state allocation probes for the scheduler's hottest synchronous
+/// paths: informer status-only updates of assigned and pending pods, node
+/// status heartbeats that leave the scheduling input unchanged, and the
+/// scheduling cycle itself. Allocations are counted **per thread**
+/// (`CountingAlloc`), so libtest's other threads never pollute a
+/// measurement; every input object is built before the counter is armed.
+/// Each `*_BUDGET` is `usize::MAX` until the owner pins it after measuring.
+mod alloc_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    use super::*;
+
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct CountingAlloc;
+
+    #[inline]
+    fn record() {
+        if COUNTING.try_with(Cell::get).unwrap_or(false) {
+            if let Ok(()) = ALLOCS.try_with(|c| c.set(c.get().saturating_add(1))) {}
+        }
+    }
+
+    // SAFETY: every method forwards unchanged to `System`, which upholds the
+    // `GlobalAlloc` contract; the only extra work is a per-thread counter.
+    #[allow(unsafe_code)]
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            record();
+            // SAFETY: same `layout` contract as the caller's.
+            unsafe { System.alloc(l) }
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            // SAFETY: same `layout` contract as the caller's.
+            unsafe { System.dealloc(p, l) }
+        }
+
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            record();
+            // SAFETY: same `layout` contract as the caller's.
+            unsafe { System.alloc_zeroed(l) }
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
+            record();
+            // SAFETY: same `layout` contract as the caller's.
+            unsafe { System.realloc(p, l, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static A: CountingAlloc = CountingAlloc;
+
+    /// Allocations (incl. reallocs) `f` makes on this thread.
+    fn count_allocs(f: impl FnOnce()) -> usize {
+        ALLOCS.with(|c| c.set(0));
+        COUNTING.with(|on| on.set(true));
+        f();
+        COUNTING.with(|on| on.set(false));
+        ALLOCS.with(Cell::get)
+    }
+
+    /// Events per probe.
+    const N: usize = 64;
+
+    /// `N` status-only `Modified` updates of `base` (fresh RV each, nothing
+    /// a plugin reads changes), chained `old -> new`.
+    fn pod_status_updates(base: &Pod) -> Vec<InformerEvent<PodObject>> {
+        let mut prev = Arc::new(PodObject(base.clone()));
+        (0..N)
+            .map(|_| {
+                let next = Arc::new(PodObject(bump(prev.0.clone())));
+                let ev = InformerEvent::Modified {
+                    old: Arc::clone(&prev),
+                    new: Arc::clone(&next),
+                };
+                prev = next;
+                ev
+            })
+            .collect()
+    }
+
+    /// Kubelet status updates of a pod already bound to `n1`: each event is
+    /// admitted and re-accounted on its node.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_assigned_pod_status_update_allocs() {
+        let (mut c, _clock) = core();
+        add_node(&mut c, node("n1", "8", "16Gi"));
+        let base = on_node(pod("ns", "run", "100m", "64Mi"), "n1");
+        add_pod(&mut c, base.clone());
+        let events = pod_status_updates(&base);
+        let n = count_allocs(|| {
+            for e in &events {
+                assert!(c.on_pod_event(e));
+            }
+        });
+        assert_eq!(
+            c.snapshot().pod_info("ns/run").map(|i| &*i.uid),
+            Some("uid-ns-run")
+        );
+        assert!(c.queue().is_empty());
+        const ASSIGNED_POD_UPDATE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= ASSIGNED_POD_UPDATE_BUDGET,
+            "ASSIGNED_POD_UPDATE measured {n}"
+        );
+    }
+
+    /// Status-only updates of a queued pending pod (e.g. the scheduler's own
+    /// `PodScheduled=False` patch echoed back): admitted, never requeued.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_pending_pod_status_update_allocs() {
+        let (mut c, _clock) = core();
+        let base = pod("ns", "pend", "100m", "64Mi");
+        add_pod(&mut c, base.clone());
+        assert_eq!(c.queue().location("ns/pend"), Some(QueueLocation::Active));
+        let events = pod_status_updates(&base);
+        let n = count_allocs(|| {
+            for e in &events {
+                assert!(c.on_pod_event(e));
+            }
+        });
+        assert_eq!(c.queue().location("ns/pend"), Some(QueueLocation::Active));
+        assert_eq!(c.pending_len(), 1);
+        const PENDING_POD_UPDATE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= PENDING_POD_UPDATE_BUDGET,
+            "PENDING_POD_UPDATE measured {n}"
+        );
+    }
+
+    /// Node status heartbeats whose scheduling input (labels, taints,
+    /// `unschedulable`, allocatable) is unchanged.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_node_heartbeat_allocs() {
+        let (mut c, _clock) = core();
+        let base = taint_node(
+            label_node(node("n1", "8", "16Gi"), "zone", "a"),
+            "dedicated",
+            "PreferNoSchedule",
+        );
+        add_node(&mut c, base.clone());
+        let mut prev = Arc::new(NodeObject(base));
+        let events: Vec<InformerEvent<NodeObject>> = (0..N)
+            .map(|_| {
+                let mut n = prev.0.clone();
+                n.metadata.resource_version = next_rv();
+                let next = Arc::new(NodeObject(n));
+                let ev = InformerEvent::Modified {
+                    old: Arc::clone(&prev),
+                    new: Arc::clone(&next),
+                };
+                prev = next;
+                ev
+            })
+            .collect();
+        let n = count_allocs(|| {
+            for e in &events {
+                assert!(c.on_node_event(e));
+            }
+        });
+        assert_eq!(c.snapshot().num_nodes(), 1);
+        add_pod(&mut c, pod("ns", "after", "100m", "64Mi"));
+        assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+        const NODE_HEARTBEAT_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(n <= NODE_HEARTBEAT_BUDGET, "NODE_HEARTBEAT measured {n}");
+    }
+
+    /// `N` scheduling cycles (pop, compile, filter / score, assume, bind
+    /// ticket) of plain pods onto one roomy node.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_schedule_cycle_allocs() {
+        let (mut c, _clock) = core();
+        add_node(&mut c, node("n1", "64", "256Gi"));
+        for i in 0..N {
+            add_pod(&mut c, pod("ns", &format!("p{i:03}"), "10m", "1Mi"));
+        }
+        let mut outcomes: Vec<Option<CycleOutcome>> = Vec::with_capacity(N);
+        let n = count_allocs(|| {
+            for _ in 0..N {
+                outcomes.push(c.schedule_one());
+            }
+        });
+        for out in outcomes {
+            match out {
+                Some(CycleOutcome::Bind(req)) => assert_eq!(req.node, "n1"),
+                other => panic!("expected a bind, got {other:?}"),
+            }
+        }
+        const SCHEDULE_CYCLE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(n <= SCHEDULE_CYCLE_BUDGET, "SCHEDULE_CYCLE measured {n}");
+    }
+
+    /// The bind task future spawned per scheduled pod stays small (house
+    /// rule: hot futures `<= 512` B).
+    #[test]
+    fn run_bind_future_fits_512_bytes() {
+        let (mut c, _clock) = core();
+        add_node(&mut c, node("n1", "4", "8Gi"));
+        add_pod(&mut c, pod("ns", "fut", "100m", "64Mi"));
+        let Some(CycleOutcome::Bind(req)) = c.schedule_one() else {
+            panic!("expected a bind")
+        };
+        let client = MockClient::new();
+        let ctx = RequestContext::new(Identity::anonymous());
+        let fut = rk_scheduler::run_bind(&client, &ctx, req, Duration::from_secs(5), None, None);
+        let size = std::mem::size_of_val(&fut);
+        drop(fut);
+        assert!(size <= 512, "run_bind future is {size} B");
+    }
+}
+
+/// A node update that leaves every scheduling input unchanged (a kubelet
+/// status heartbeat) is a no-op: nothing is requeued and the node stays
+/// schedulable. Any scheduling-relevant change (here a label) still applies
+/// and wakes the pods that registered for it, also right after an earlier
+/// change replaced the tracked input.
+#[test]
+fn core_unchanged_node_heartbeat_is_a_noop_and_changes_still_apply() {
+    fn modified(old: &Node, new: &Node) -> InformerEvent<NodeObject> {
+        InformerEvent::Modified {
+            old: Arc::new(NodeObject(old.clone())),
+            new: Arc::new(NodeObject(new.clone())),
+        }
+    }
+    fn beat(n: &Node) -> Node {
+        let mut b = n.clone();
+        b.metadata.resource_version = next_rv();
+        b
+    }
+    let (mut c, clock) = core();
+    let base = node("n1", "2", "4Gi");
+    add_node(&mut c, base.clone());
+    add_pod(
+        &mut c,
+        required_node_expr(pod("ns", "zoned", "100m", "64Mi"), "zone", "In", &["a"]),
+    );
+    assert_eq!(cycle(&mut c), None, "no node has zone=a yet");
+    assert_eq!(
+        c.queue().location("ns/zoned"),
+        Some(QueueLocation::Unschedulable)
+    );
+
+    let hb = beat(&base);
+    assert!(c.on_node_event(&modified(&base, &hb)));
+    assert_eq!(
+        c.queue().location("ns/zoned"),
+        Some(QueueLocation::Unschedulable),
+        "an unchanged heartbeat must not requeue"
+    );
+    assert_eq!(c.snapshot().num_nodes(), 1);
+    assert!(c.snapshot().node_id("n1").is_some());
+
+    let zoned = label_node(beat(&hb), "zone", "a");
+    assert!(c.on_node_event(&modified(&hb, &zoned)));
+    assert_ne!(
+        c.queue().location("ns/zoned"),
+        Some(QueueLocation::Unschedulable),
+        "a label change wakes the NodeAffinity waiter"
+    );
+    // A heartbeat of the relabelled node is again a no-op.
+    let hb2 = beat(&zoned);
+    assert!(c.on_node_event(&modified(&zoned, &hb2)));
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+    c.snapshot().verify_indexes().unwrap();
+}

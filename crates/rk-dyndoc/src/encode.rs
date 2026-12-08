@@ -78,6 +78,16 @@ impl EncodeState {
         self.active_depth += 1;
     }
 
+    /// Pushes the first frame of a newly opened container, allocating the frame stack
+    /// on first use with the same 16-frame capacity it used to be created with.
+    #[inline]
+    fn push_container_frame(&mut self, frame: EncodeFrame) {
+        if self.stack.capacity() == 0 {
+            self.stack.reserve(16);
+        }
+        self.stack.push(frame);
+    }
+
     fn clear_active(&mut self, id: NodeId) {
         self.active_depth = self.active_depth.saturating_sub(1);
         if let Some(bits) = self.active_bits.as_deref_mut() {
@@ -91,12 +101,15 @@ impl EncodeState {
 
 /// Encodes `node_id` from `doc` into `out` as canonical compact JSON.
 pub(crate) fn encode_node_canonical(doc: &DynDoc, node_id: NodeId, out: &mut Vec<u8>) {
+    // The frame stack is only needed once a non-empty container opens, so it is
+    // allocated lazily (`EncodeState::push_container_frame`): encoding a scalar or an
+    // empty container node performs zero heap allocations.
     let mut state = EncodeState {
-        stack: Vec::with_capacity(16),
+        stack: Vec::new(),
         active_bits: None,
         active_depth: 0,
     };
-    state.stack.push(EncodeFrame::Value(node_id));
+    encode_value(doc, node_id, out, &mut state);
 
     while let Some(frame) = state.stack.pop() {
         match frame {
@@ -187,7 +200,7 @@ fn encode_value(doc: &DynDoc, id: NodeId, out: &mut Vec<u8>, state: &mut EncodeS
                 out.push(b']');
             } else {
                 state.mark_active(id, doc.nodes.len());
-                state.stack.push(EncodeFrame::ArrayItems {
+                state.push_container_frame(EncodeFrame::ArrayItems {
                     node_id: id,
                     start,
                     end,
@@ -207,7 +220,7 @@ fn encode_value(doc: &DynDoc, id: NodeId, out: &mut Vec<u8>, state: &mut EncodeS
                 out.push(b'}');
             } else {
                 state.mark_active(id, doc.nodes.len());
-                state.stack.push(EncodeFrame::ObjectFields {
+                state.push_container_frame(EncodeFrame::ObjectFields {
                     node_id: id,
                     start,
                     end,

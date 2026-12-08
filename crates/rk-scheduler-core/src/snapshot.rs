@@ -211,6 +211,8 @@ impl ClusterSnapshot {
     #[inline]
     #[must_use]
     pub fn namespace_labels(&self, ns: Sym) -> Option<&Labels> {
+        #[cfg(test)]
+        crate::work::bump(crate::work::NS_LABEL_LOOKUPS);
         self.namespaces.get(&ns)
     }
 

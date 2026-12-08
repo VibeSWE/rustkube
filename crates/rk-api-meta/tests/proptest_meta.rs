@@ -6,6 +6,10 @@
 // discard the `Result`: only the absence of a panic is asserted.
 #![allow(clippy::let_underscore_must_use)]
 
+// `ObjectMeta` validation allocation probes and byte-identity goldens
+// (this binary's global allocator lives there).
+mod probes;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 

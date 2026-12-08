@@ -276,11 +276,24 @@ pub fn compile_variables(
 }
 
 fn doc_of(v: Option<&Value>) -> Result<DynDoc, String> {
-    let bytes = match v {
-        Some(v) => serde_json::to_vec(v).map_err(|e| format!("encode CEL input: {e}"))?,
-        None => b"null".to_vec(),
+    doc_of_buf(v, &mut Vec::new())
+}
+
+/// [`doc_of`] encoding through the caller's reusable `buf`: the inputs of
+/// one [`Activation`] (object, old object, request, …) share one buffer
+/// instead of each growing a fresh `Vec` from 128 bytes, and an absent
+/// input parses the static `null` without any buffer. Same bytes as
+/// `serde_json::to_vec` (which is `to_writer` into a new `Vec`).
+fn doc_of_buf(v: Option<&Value>, buf: &mut Vec<u8>) -> Result<DynDoc, String> {
+    let bytes: &[u8] = match v {
+        Some(v) => {
+            buf.clear();
+            serde_json::to_writer(&mut *buf, v).map_err(|e| format!("encode CEL input: {e}"))?;
+            buf.as_slice()
+        }
+        None => b"null",
     };
-    DynDoc::parse(&bytes).map_err(|e| format!("decode CEL input: {e}"))
+    DynDoc::parse(bytes).map_err(|e| format!("decode CEL input: {e}"))
 }
 
 /// Immutable CEL inputs of one evaluation (`object`, `oldObject`,
@@ -306,12 +319,13 @@ impl Activation {
         params: Option<&Value>,
         namespace_object: Option<&Value>,
     ) -> Result<Self, String> {
+        let mut buf = Vec::new();
         Ok(Self {
-            object: doc_of(object)?,
-            old_object: doc_of(old_object)?,
-            request: doc_of(Some(request))?,
-            params: doc_of(params)?,
-            namespace_object: doc_of(namespace_object)?,
+            object: doc_of_buf(object, &mut buf)?,
+            old_object: doc_of_buf(old_object, &mut buf)?,
+            request: doc_of_buf(Some(request), &mut buf)?,
+            params: doc_of_buf(params, &mut buf)?,
+            namespace_object: doc_of_buf(namespace_object, &mut buf)?,
         })
     }
 
@@ -392,6 +406,9 @@ pub struct Evaluator<'a> {
     vars: &'a [CompiledVariable],
     values: Vec<Option<Result<Value, String>>>,
     vars_doc: DynDoc,
+    /// JSON encode buffer reused by every `variables` rebuild (lives only
+    /// as long as this one policy evaluation).
+    vars_json: Vec<u8>,
     scratch: EvalScratch,
     cost_used: u64,
     authorizer: Option<&'a dyn CelAuthorizer>,
@@ -414,6 +431,7 @@ impl<'a> Evaluator<'a> {
             vars,
             values: vec![None; vars.len()],
             vars_doc: DynDoc::empty_object(),
+            vars_json: Vec::new(),
             scratch: EvalScratch::new(),
             cost_used: 0,
             authorizer: None,
@@ -448,7 +466,7 @@ impl<'a> Evaluator<'a> {
                 m.insert(v.name.clone(), val.clone());
             }
         }
-        self.vars_doc = doc_of(Some(&Value::Object(m)))?;
+        self.vars_doc = doc_of_buf(Some(&Value::Object(m)), &mut self.vars_json)?;
         Ok(())
     }
 
@@ -456,18 +474,19 @@ impl<'a> Evaluator<'a> {
     /// failing variable is recorded and left out of `variables`; it only
     /// fails an expression that actually reads it ([`Self::eval`]).
     fn ensure_vars(&mut self, refs: &[usize]) -> Result<(), String> {
+        // `vars` outlives `self` (`'a`): its dependency lists are borrowed,
+        // never cloned, across the recursive `&mut self` calls.
+        let vars: &'a [CompiledVariable] = self.vars;
         for &i in refs {
-            let Some(var) = self.vars.get(i) else {
+            let Some(var) = vars.get(i) else {
                 continue;
             };
             if self.values.get(i).is_some_and(Option::is_some) {
                 continue;
             }
-            let deps = var.expr.var_refs.clone();
-            self.ensure_vars(&deps)?;
-            let res = self
-                .run_referencing(&var.expr, &deps)
-                .and_then(eval_to_json);
+            let deps = var.expr.var_refs.as_slice();
+            self.ensure_vars(deps)?;
+            let res = self.run_referencing(&var.expr, deps).and_then(eval_to_json);
             if let Some(slot) = self.values.get_mut(i) {
                 *slot = Some(res);
             }
@@ -559,9 +578,8 @@ impl<'a> Evaluator<'a> {
     /// # Errors
     /// A variable or evaluation error, or an exhausted budget.
     pub fn eval(&mut self, e: &CompiledExpr) -> Result<EvalValue, String> {
-        let refs = e.var_refs.clone();
-        self.ensure_vars(&refs)?;
-        self.run_referencing(e, &refs)
+        self.ensure_vars(&e.var_refs)?;
+        self.run_referencing(e, &e.var_refs)
     }
 
     /// Evaluates `e`, requiring a `bool`.
@@ -653,6 +671,32 @@ mod tests {
         let mut spent = Evaluator::new(&act, &[]).with_cost_used(RUNTIME_COST_BUDGET);
         let t = compile("true", &[]).unwrap();
         assert_eq!(spent.eval_bool(&t).unwrap_err(), COST_BUDGET_EXCEEDED);
+    }
+
+    /// The shared encode buffer leaves no stale bytes behind (a shorter
+    /// input after a longer one) and every input decodes exactly like a
+    /// fresh `serde_json::to_vec` (absent inputs as `null`).
+    #[test]
+    fn activation_inputs_match_fresh_encodings() {
+        let fresh = |v: Option<&Value>| {
+            let bytes = v.map_or_else(|| b"null".to_vec(), |v| serde_json::to_vec(v).unwrap());
+            DynDoc::parse(&bytes).unwrap()
+        };
+        let obj =
+            json!({"metadata": {"name": "a"}, "spec": {"replicas": 3, "pad": "x".repeat(300)}});
+        let old = json!({"spec": {"replicas": 1}});
+        let request = json!({"operation": "UPDATE", "uid": "u-1"});
+        let ns = json!({"metadata": {"name": "default"}});
+        let act = Activation::new(Some(&obj), Some(&old), &request, None, Some(&ns)).unwrap();
+        assert_eq!(act.object, fresh(Some(&obj)));
+        assert_eq!(act.old_object, fresh(Some(&old)));
+        assert_eq!(act.request, fresh(Some(&request)));
+        assert_eq!(act.params, fresh(None));
+        assert_eq!(act.namespace_object, fresh(Some(&ns)));
+        let act = Activation::new(None, None, &request, Some(&old), None).unwrap();
+        assert_eq!(act.object, fresh(None));
+        assert_eq!(act.old_object, fresh(None));
+        assert_eq!(act.params, fresh(Some(&old)));
     }
 
     #[test]

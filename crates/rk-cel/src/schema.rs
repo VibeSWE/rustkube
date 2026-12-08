@@ -11,6 +11,13 @@ use crate::error::{CelError, CelErrorKind, err_cold};
 /// Sentinel representing an unbounded `maxLength` / `maxItems` / `maxProperties`.
 pub const UNBOUNDED: u64 = u64::MAX;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: [`ObjectSchema`] property-table searches (`field` and
+    /// `lookup_cel_field`) made on this thread.
+    pub(crate) static FIELD_LOOKUPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// Kubernetes `x-kubernetes-list-type` metadata used by CEL type/cost analysis.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum CelListType {
@@ -195,14 +202,28 @@ impl ObjectSchema {
     /// Returns `true` if `name` is declared `nullable: true` (or its object schema is nullable).
     #[must_use]
     pub fn is_field_nullable(&self, name: &str) -> bool {
-        if self.meta.as_deref().is_some_and(|m| {
-            m.nullable_fields
-                .binary_search_by(|k| k.as_str().cmp(name))
-                .is_ok()
-        }) {
+        if self.is_listed_nullable(name) {
             return true;
         }
         matches!(self.field(name), Some(CelType::Object(o)) if o.is_nullable())
+    }
+
+    /// [`Self::is_field_nullable`] for a declared property whose type `ty` the caller already
+    /// resolved through [`Self::field`] / `lookup_cel_field` (property names are unique, so
+    /// that is the entry `field(name)` would find again): skips the repeated table search.
+    #[inline]
+    pub(crate) fn is_declared_field_nullable(&self, name: &str, ty: &CelType) -> bool {
+        self.is_listed_nullable(name) || matches!(ty, CelType::Object(o) if o.is_nullable())
+    }
+
+    /// `true` if `name` is in the sorted `nullable: true` property list.
+    #[inline]
+    fn is_listed_nullable(&self, name: &str) -> bool {
+        self.meta.as_deref().is_some_and(|m| {
+            m.nullable_fields
+                .binary_search_by(|k| k.as_str().cmp(name))
+                .is_ok()
+        })
     }
 
     /// Inserts or replaces a named property in sorted order.
@@ -282,6 +303,8 @@ impl ObjectSchema {
     /// Looks up a declared property type by raw OpenAPI field name.
     #[must_use]
     pub fn field(&self, name: &str) -> Option<&CelType> {
+        #[cfg(test)]
+        FIELD_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
         let idx = self
             .fields
             .binary_search_by(|(k, _)| k.as_str().cmp(name))
@@ -294,6 +317,8 @@ impl ObjectSchema {
     /// `(raw_json_key, field_type)` with zero allocations on the common unescaped path.
     #[must_use]
     pub(crate) fn lookup_cel_field(&self, cel_name: &str) -> Option<(&str, &CelType)> {
+        #[cfg(test)]
+        FIELD_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
         if !cel_name.contains("__") {
             let idx = self
                 .fields

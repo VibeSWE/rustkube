@@ -855,7 +855,11 @@ fn requests_from_limits(c: &mut Container) {
     };
     let requests = c.resources.requests.get_or_insert_with(BTreeMap::new);
     for (k, v) in limits {
-        requests.entry(k.clone()).or_insert_with(|| v.clone());
+        // Look up before inserting: `entry(k.clone())` would copy the key
+        // even when the request is already set (the common case).
+        if requests.get(k).is_none() {
+            requests.insert(k.clone(), v.clone());
+        }
     }
 }
 

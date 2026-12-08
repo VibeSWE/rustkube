@@ -2,6 +2,7 @@
 //! multi-key `kid` rotation, and `TokenRequest` / `TokenReview` handlers (`ring` ES256).
 
 use core::fmt;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard};
 
@@ -47,6 +48,27 @@ pub const EXTRA_CREDENTIAL_ID: &str = "authentication.kubernetes.io/credential-i
 
 /// Maximum accepted JWT byte length (16 KiB) to bound header/payload decoding work.
 const MAX_JWT_BYTES: usize = 16 * 1024;
+
+/// Stack scratch size for decoding the JWS header and signature segments:
+/// holds every header RustKube issues (`alg` + 43-char `kid` + `typ`) and any
+/// ES256 signature (64 bytes), so the common path decodes without a heap
+/// allocation. Longer segments fall back to a heap `Vec`.
+const JWS_STACK_DECODE_BYTES: usize = 256;
+
+/// Decodes base64url `segment` with EXACTLY the accept / reject decision and
+/// output bytes of `B64URL.decode(segment)`: into `stack` when the engine's
+/// conservative decoded-length estimate fits (the same estimate `decode`
+/// sizes its `Vec` with, so `decode_slice` can never report a short buffer),
+/// otherwise into a heap `Vec`. `None` on any decode error.
+fn decode_b64url_segment<'a>(segment: &str, stack: &'a mut [u8]) -> Option<Cow<'a, [u8]>> {
+    if base64::decoded_len_estimate(segment.len()) <= stack.len() {
+        let written = B64URL.decode_slice(segment.as_bytes(), &mut *stack).ok()?;
+        let filled: &'a [u8] = stack;
+        filled.get(..written).map(Cow::Borrowed)
+    } else {
+        B64URL.decode(segment.as_bytes()).ok().map(Cow::Owned)
+    }
+}
 
 /// Supported JWS signing/verification algorithm.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -1442,9 +1464,9 @@ impl ServiceAccountTokenAuthenticator {
             return Err(AuthError::invalid_token("JWT contains an empty segment"));
         }
 
-        let header_bytes = B64URL
-            .decode(header_b64.as_bytes())
-            .map_err(|_err| AuthError::invalid_token("invalid base64url in JWT header"))?;
+        let mut header_scratch = [0u8; JWS_STACK_DECODE_BYTES];
+        let header_bytes = decode_b64url_segment(header_b64, &mut header_scratch)
+            .ok_or_else(|| AuthError::invalid_token("invalid base64url in JWT header"))?;
         let header: JwsHeader = serde_json::from_slice(&header_bytes)
             .map_err(|_err| AuthError::invalid_token("malformed JWT header JSON"))?;
 
@@ -1462,9 +1484,9 @@ impl ServiceAccountTokenAuthenticator {
             }
         }
         // Verify signature strictly over raw `<header_b64>.<payload_b64>` BEFORE trusting payload.
-        let sig_bytes = B64URL
-            .decode(sig_b64.as_bytes())
-            .map_err(|_err| AuthError::invalid_token("invalid base64url in JWT signature"))?;
+        let mut sig_scratch = [0u8; JWS_STACK_DECODE_BYTES];
+        let sig_bytes = decode_b64url_segment(sig_b64, &mut sig_scratch)
+            .ok_or_else(|| AuthError::invalid_token("invalid base64url in JWT signature"))?;
         let signing_input_len = header_b64.len() + 1 + payload_b64.len();
         let signing_input = token
             .as_bytes()
@@ -1542,6 +1564,10 @@ impl ServiceAccountTokenAuthenticator {
     /// (`pkg/serviceaccount/jwt.go:315-320, :366-381`): a non-empty `kid`
     /// selects only the matching key (unknown `kid` fails closed); an empty
     /// or omitted `kid` tries every trusted verification key in the ring.
+    ///
+    /// Keys are BORROWED from one ring snapshot (an `Arc` clone), never cloned
+    /// per request (`get_verifier` / `verification_keys` copy the `kid` String
+    /// and the 130-byte key of every candidate).
     fn verify_signature_for_header(
         &self,
         kid: String,
@@ -1549,10 +1575,11 @@ impl ServiceAccountTokenAuthenticator {
         signing_input: &[u8],
         sig_bytes: &[u8],
     ) -> AuthResult<String> {
+        let snap = self.key_ring.snapshot();
         if !kid.is_empty() {
-            let verifier = self
-                .key_ring
-                .get_verifier(&kid)
+            let verifier = snap
+                .verifiers
+                .get(kid.as_str())
                 .ok_or_else(|| AuthError::unknown_key_id(format!("unknown JWT kid {kid:?}")))?;
             if verifier.algorithm() != alg {
                 return Err(AuthError::invalid_algorithm(
@@ -1562,14 +1589,14 @@ impl ServiceAccountTokenAuthenticator {
             verifier.verify_signature(signing_input, sig_bytes)?;
             return Ok(kid);
         }
-        let keys = self.key_ring.verification_keys();
+        let keys = &snap.verifiers;
         if keys.is_empty() {
             return Err(AuthError::unknown_key_id(
                 "invalid signature, no keys found",
             ));
         }
         let mut last_err = None;
-        for verifier in &keys {
+        for verifier in keys.values() {
             if verifier.algorithm() != alg {
                 last_err.get_or_insert_with(|| {
                     AuthError::invalid_algorithm(
@@ -2102,4 +2129,189 @@ fn generate_uuid_v4() -> AuthResult<String> {
         return Err(AuthError::crypto("failed to format UUIDv4 jti"));
     };
     Ok(format!("{p1}-{p2}-{p3}-{p4}-{p5}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pre-change reference for
+    /// [`ServiceAccountTokenAuthenticator::verify_signature_for_header`]:
+    /// resolves keys through the cloning `get_verifier` / `verification_keys`.
+    fn verify_signature_reference(
+        ring: &SigningKeyRing,
+        kid: String,
+        alg: JwsAlgorithm,
+        signing_input: &[u8],
+        sig_bytes: &[u8],
+    ) -> AuthResult<String> {
+        if !kid.is_empty() {
+            let verifier = ring
+                .get_verifier(&kid)
+                .ok_or_else(|| AuthError::unknown_key_id(format!("unknown JWT kid {kid:?}")))?;
+            if verifier.algorithm() != alg {
+                return Err(AuthError::invalid_algorithm(
+                    "JWT header alg does not match verification key algorithm",
+                ));
+            }
+            verifier.verify_signature(signing_input, sig_bytes)?;
+            return Ok(kid);
+        }
+        let keys = ring.verification_keys();
+        if keys.is_empty() {
+            return Err(AuthError::unknown_key_id(
+                "invalid signature, no keys found",
+            ));
+        }
+        let mut last_err = None;
+        for verifier in &keys {
+            if verifier.algorithm() != alg {
+                last_err.get_or_insert_with(|| {
+                    AuthError::invalid_algorithm(
+                        "JWT header alg does not match verification key algorithm",
+                    )
+                });
+                continue;
+            }
+            match verifier.verify_signature(signing_input, sig_bytes) {
+                Ok(()) => return Ok(verifier.kid().to_owned()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            AuthError::invalid_token("JWT signature did not match any trusted key")
+        }))
+    }
+
+    /// Borrowing the verifier from the ring snapshot yields exactly the
+    /// reference outcome (verified `kid`, or identical error kind AND
+    /// message) for every `kid` shape x signature x signing input over a
+    /// rotated ring holding an extra verification-only key.
+    #[test]
+    fn borrowed_verifier_matches_reference() {
+        let old = SigningKey::generate_with_kid("old").unwrap();
+        let active = SigningKey::generate().unwrap();
+        let extra = SigningKey::generate_with_kid("extra-verify-only").unwrap();
+        let outsider = SigningKey::generate_with_kid("outsider").unwrap();
+        let ring = Arc::new(SigningKeyRing::new(old));
+        ring.rotate_signing_key(active).unwrap();
+        ring.add_verification_key(extra.verification_key().clone())
+            .unwrap();
+        let authn = ServiceAccountTokenAuthenticator::new(
+            "https://kubernetes.default.svc.cluster.local",
+            Arc::clone(&ring),
+        )
+        .unwrap();
+
+        let snap = ring.snapshot();
+        let active_kid = snap.active.kid().to_owned();
+        let inputs: [&[u8]; 2] = [b"header.payload", b"header.other-payload"];
+        let mut sigs: Vec<Vec<u8>> = Vec::new();
+        for input in inputs {
+            sigs.push(snap.active.sign(input).unwrap());
+            sigs.push(extra.sign(input).unwrap());
+            sigs.push(outsider.sign(input).unwrap());
+        }
+        sigs.extend([Vec::new(), vec![0u8; 63], vec![0u8; 64], vec![0xff; 64]]);
+        let kids = [
+            active_kid.as_str(),
+            "old",
+            "extra-verify-only",
+            "outsider",
+            "",
+            "unknown",
+        ];
+
+        let mut outcomes = std::collections::BTreeSet::new();
+        for kid in kids {
+            for input in inputs {
+                for sig in &sigs {
+                    let got = authn.verify_signature_for_header(
+                        kid.to_owned(),
+                        JwsAlgorithm::Es256,
+                        input,
+                        sig,
+                    );
+                    let want = verify_signature_reference(
+                        &ring,
+                        kid.to_owned(),
+                        JwsAlgorithm::Es256,
+                        input,
+                        sig,
+                    );
+                    assert_eq!(got, want, "kid {kid:?}");
+                    outcomes.insert(match &got {
+                        Ok(_) => "ok",
+                        Err(e) if e.kind() == crate::error::AuthErrorKind::UnknownKeyId => {
+                            "unknown-kid"
+                        }
+                        Err(_) => "rejected",
+                    });
+                }
+            }
+        }
+        assert_eq!(
+            outcomes.into_iter().collect::<Vec<_>>(),
+            ["ok", "rejected", "unknown-kid"]
+        );
+    }
+
+    /// Deterministic xorshift byte stream for the decode fixtures.
+    fn fixture_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let [low, ..] = x.to_le_bytes();
+                low
+            })
+            .collect()
+    }
+
+    /// `decode_b64url_segment` accepts / rejects exactly what
+    /// `B64URL.decode` does and yields identical bytes, on both the stack
+    /// path and the heap fallback (encoded lengths 0..=420 straddle the
+    /// 256-byte scratch), for canonical, padded, non-canonical-trailing-bit,
+    /// bad-length, foreign-alphabet and control-character segments.
+    #[test]
+    fn stack_segment_decode_matches_reference() {
+        let mut segments: Vec<String> = Vec::new();
+        for len in 0..=315 {
+            let raw = fixture_bytes(len, u64::try_from(len).unwrap() + 7);
+            let enc = B64URL.encode(&raw);
+            segments.push(format!("{enc}A"));
+            segments.push(format!("{enc}AB"));
+            segments.push(format!("{enc}=="));
+            segments.push(format!("{enc}+/"));
+            segments.push(enc.replace('A', "\n"));
+            if let Some(last) = enc.chars().next_back() {
+                let mut tweaked = enc.clone();
+                tweaked.pop();
+                tweaked.push(if last == 'B' { 'C' } else { 'B' });
+                segments.push(tweaked);
+            }
+            segments.push(enc);
+        }
+        let (mut stack_ok, mut heap_ok, mut rejected) = (0usize, 0usize, 0usize);
+        for seg in &segments {
+            let mut scratch = [0u8; JWS_STACK_DECODE_BYTES];
+            let got = decode_b64url_segment(seg, &mut scratch);
+            let want = B64URL.decode(seg.as_bytes()).ok();
+            match (&got, &want) {
+                (Some(Cow::Borrowed(g)), Some(w)) => {
+                    assert_eq!(g, &w.as_slice(), "{seg:?}");
+                    stack_ok += 1;
+                }
+                (Some(Cow::Owned(g)), Some(w)) => {
+                    assert_eq!(g, w, "{seg:?}");
+                    heap_ok += 1;
+                }
+                (None, None) => rejected += 1,
+                _ => panic!("decode divergence for {seg:?}: {got:?} vs {want:?}"),
+            }
+        }
+        assert!(stack_ok > 0 && heap_ok > 0 && rejected > 0);
+    }
 }

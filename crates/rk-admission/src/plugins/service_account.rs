@@ -95,12 +95,13 @@ pub fn mutate(
         return validate(attrs, obj, state, limit_secret_references);
     }
 
-    let namespace = attrs.effective_namespace(obj).to_owned();
-    let pod_name = attrs.effective_name(obj).to_owned();
-
     let Some(pod) = obj.as_pod_mut() else {
         return Ok(());
     };
+    // Borrowed from `pod.metadata`, which nothing below mutates (only
+    // `pod.spec` changes), instead of copied into two `String`s.
+    let namespace = attrs.effective_namespace_in(&pod.metadata);
+    let pod_name = attrs.effective_name_in(&pod.metadata);
 
     // 1. Default and sync serviceAccountName / deprecated serviceAccount.
     if pod.spec.service_account_name.is_empty() {
@@ -117,14 +118,14 @@ pub fn mutate(
         .clone_from(&pod.spec.service_account_name);
 
     // 2. Verify referenced ServiceAccount exists.
-    let sa = lookup_service_account(state, &namespace, &pod.spec.service_account_name, &pod_name)?;
+    let sa = lookup_service_account(state, namespace, &pod.spec.service_account_name, pod_name)?;
 
     // 3. Mount projected ServiceAccount token volume if automounting is enabled.
     if should_automount(&pod.spec, &sa) {
         mount_projected_token_volume(
             &mut pod.spec,
-            &namespace,
-            &pod_name,
+            namespace,
+            pod_name,
             &sa,
             token_expiration_seconds,
         );
@@ -142,7 +143,15 @@ pub fn mutate(
     }
 
     // Upstream `Admit` calls `Validate` before returning (admission.go:176).
-    validate(attrs, obj, state, limit_secret_references)
+    // For this non-mirror Pod `Create` (no subresource), `validate` reduces
+    // to re-resolving `(namespace, spec.serviceAccountName)` — the exact
+    // lookup that just succeeded above, `serviceAccountName` being non-empty
+    // after step 1 — and enforcing its mountable secrets: reuse `sa`
+    // instead of a second lookup and `ServiceAccountInfo` clone.
+    if limit_secret_references || sa.enforce_mountable_secrets {
+        enforce_pod_secret_references(pod, &pod.spec.service_account_name, &sa, pod_name)?;
+    }
+    Ok(())
 }
 
 /// Validating phase of `ServiceAccount` admission.

@@ -842,8 +842,10 @@ impl QueueSetPool {
         }
 
         // Contended or borrowing path: attempt immediate atomic acquisition or enqueue.
+        // The dispatch `oneshot` is only allocated once a queue slot is
+        // actually taken (inside `enqueue_locked`), never for immediate
+        // grants or rejections.
         let work_units = compute_work_units(initial_seats, effective_final, effective_latency);
-        let (tx, rx) = oneshot::channel();
         let enqueued_at = Instant::now();
 
         match self.try_acquire_or_enqueue(
@@ -854,7 +856,6 @@ impl QueueSetPool {
             raw_final_seats,
             work_units,
             enqueued_at,
-            tx,
         ) {
             EnqueueOutcome::Immediate(token) => Ok(token.into_permit(classification)),
             EnqueueOutcome::Rejected(reason, detail) => {
@@ -863,6 +864,7 @@ impl QueueSetPool {
             EnqueueOutcome::Queued {
                 entry_id,
                 queue_idx,
+                rx,
             } => {
                 let ticket = QueueTicket {
                     pool: Arc::clone(self),
@@ -961,7 +963,6 @@ impl QueueSetPool {
         raw_final_seats: u32,
         work_units: f64,
         enqueued_at: Instant,
-        tx: oneshot::Sender<SeatToken>,
     ) -> EnqueueOutcome {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 
@@ -1038,7 +1039,6 @@ impl QueueSetPool {
             raw_final_seats,
             work_units,
             enqueued_at,
-            tx,
         );
 
         // P1-3: after inserting a new entry into its shard queue, immediately
@@ -1088,7 +1088,6 @@ impl QueueSetPool {
         raw_final_seats: u32,
         work_units: f64,
         enqueued_at: Instant,
-        tx: oneshot::Sender<SeatToken>,
     ) -> EnqueueOutcome {
         let entry_id = guard.next_entry_id;
         guard.next_entry_id = guard.next_entry_id.wrapping_add(1);
@@ -1128,7 +1127,9 @@ impl QueueSetPool {
                     *virtual_time,
                     work_units,
                 );
-                if let Some(q_idx) = best {
+                best.map(|q_idx| {
+                    // Allocated only now that a queue slot is taken.
+                    let (tx, rx) = oneshot::channel();
                     if let Some(vq) = queues.get_mut(q_idx) {
                         if vq.is_idle() {
                             vq.virtual_start = *virtual_time;
@@ -1147,18 +1148,19 @@ impl QueueSetPool {
                         });
                         vq.bound_next_dispatch();
                     }
-                }
-                best
+                    (q_idx, rx)
+                })
             }
             LevelQueueMode::Reject | LevelQueueMode::Exempt => None,
         };
 
-        if let Some(queue_idx) = chosen {
+        if let Some((queue_idx, rx)) = chosen {
             entry.qstate.waiting_seats = entry.qstate.waiting_seats.saturating_add(seats);
             self.metrics.record_enqueue();
             EnqueueOutcome::Queued {
                 entry_id,
                 queue_idx,
+                rx,
             }
         } else {
             entry.atomics.dec_queued(1);
@@ -1257,7 +1259,7 @@ impl QueueSetPool {
                 !own_nominal_only,
             );
             if gathered.total < deficit {
-                self.rollback_gathered(pool_state, gathered);
+                self.rollback_gathered(pool_state, &gathered);
                 return None;
             }
 
@@ -1277,7 +1279,7 @@ impl QueueSetPool {
                 Err(_) => {
                     // Concurrent fast-path acquire/release changed `packed_state`:
                     // roll back gathered seats and re-evaluate cleanly.
-                    self.rollback_gathered(pool_state, gathered);
+                    self.rollback_gathered(pool_state, &gathered);
                 }
             }
         }
@@ -1473,11 +1475,11 @@ impl QueueSetPool {
         }
     }
 
-    fn rollback_gathered(&self, pool_state: &PoolState, gathered: GatheredSeats) {
+    fn rollback_gathered(&self, pool_state: &PoolState, gathered: &GatheredSeats) {
         if gathered.from_unassigned > 0 {
             self.return_cl_to_pool(gathered.from_unassigned);
         }
-        for (idx, amount) in gathered.donors {
+        for (idx, amount) in gathered.donors.iter() {
             if let Some(entry) = pool_state.levels.get(idx) {
                 entry.atomics.add_cl(amount);
             } else {
@@ -1980,7 +1982,7 @@ impl QueueSetPool {
             true,
         );
         let feasible = gathered.total >= extra;
-        self.rollback_gathered(pool_state, gathered);
+        self.rollback_gathered(pool_state, &gathered);
         feasible
     }
 
@@ -2005,24 +2007,70 @@ impl QueueSetPool {
 #[derive(Default)]
 struct GatheredSeats {
     from_unassigned: u32,
-    donors: Vec<(usize, u32)>,
+    donors: DonorList,
     total: u32,
 }
 
 impl GatheredSeats {
     fn record_donor(&mut self, idx: usize, amount: u32) {
-        if let Some((_, prev)) = self.donors.iter_mut().find(|(i, _)| *i == idx) {
-            *prev = prev.saturating_add(amount);
-        } else {
-            self.donors.push((idx, amount));
-        }
+        self.donors.record(idx, amount);
         self.total = self.total.saturating_add(amount);
+    }
+}
+
+/// Donor levels held inline before spilling to the heap (the bootstrap
+/// configuration has 8 priority levels).
+const INLINE_DONORS: usize = 8;
+
+/// Insertion-ordered `(level index, seats)` donor list for [`GatheredSeats`].
+///
+/// The first [`INLINE_DONORS`] distinct donors live inline, so seat gathering
+/// and feasibility probes (`head_waits_for_own_seats_locked`) allocate nothing
+/// on the pool lock; further donors spill into a `Vec`.
+#[derive(Default)]
+struct DonorList {
+    inline: [(usize, u32); INLINE_DONORS],
+    len: usize,
+    spill: Vec<(usize, u32)>,
+}
+
+impl DonorList {
+    /// Adds `amount` to donor `idx`, appending it if not yet recorded.
+    fn record(&mut self, idx: usize, amount: u32) {
+        let len = self.len;
+        if let Some((_, prev)) = self
+            .inline
+            .iter_mut()
+            .take(len)
+            .chain(self.spill.iter_mut())
+            .find(|(i, _)| *i == idx)
+        {
+            *prev = prev.saturating_add(amount);
+        } else if let Some(slot) = self.inline.get_mut(len) {
+            *slot = (idx, amount);
+            self.len = len + 1;
+        } else {
+            self.spill.push((idx, amount));
+        }
+    }
+
+    /// Recorded donors in insertion order.
+    fn iter(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.inline
+            .iter()
+            .take(self.len)
+            .chain(self.spill.iter())
+            .copied()
     }
 }
 
 enum EnqueueOutcome {
     Immediate(SeatToken),
-    Queued { entry_id: u64, queue_idx: usize },
+    Queued {
+        entry_id: u64,
+        queue_idx: usize,
+        rx: oneshot::Receiver<SeatToken>,
+    },
     Rejected(RejectReason, &'static str),
 }
 
