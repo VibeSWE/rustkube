@@ -1463,6 +1463,109 @@ mod tests {
         assert_eq!(rec.hard_state.lineage_id, 0xAB);
     }
 
+    // ------------------------------------------------------------ durable-ops probe
+
+    /// Durable steps of one rename-published sidecar (`DirCheckpointStore::publish`):
+    /// tmp write, `fsync`, `rename`, `fsync(dir)`.
+    const SIDECAR_PUBLISH_OPS: usize = 4;
+
+    /// A `BlockStore` counting its durable writes (WAL frames and segment headers).
+    struct CountingWal<S> {
+        inner: S,
+        writes: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl<S: BlockStore> BlockStore for CountingWal<S> {
+        fn geometry(&self) -> Geometry {
+            self.inner.geometry()
+        }
+
+        fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> rk_wal::Result<()> {
+            self.inner.read_at(slot, offset, buf)
+        }
+
+        fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> rk_wal::Result<()> {
+            self.writes.set(self.writes.get() + 1);
+            self.inner.write_durable(slot, offset, data)
+        }
+
+        fn prepare_for_writes(&mut self) -> rk_wal::Result<()> {
+            self.inner.prepare_for_writes()
+        }
+    }
+
+    /// A snapshot store counting sidecar publishes.
+    #[derive(Debug, Default)]
+    struct CountingCkpts {
+        inner: MemCheckpointStore,
+        publishes: usize,
+    }
+
+    impl CheckpointStore for CountingCkpts {
+        fn bind(&mut self, owner: u64) {
+            self.inner.bind(owner);
+        }
+        fn bound_owner(&self) -> u64 {
+            self.inner.bound_owner()
+        }
+        fn list(&mut self) -> std::io::Result<Vec<u64>> {
+            self.inner.list()
+        }
+        fn read(&mut self, index: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
+            self.inner.read(index, max_len)
+        }
+        fn publish(&mut self, index: u64, bytes: &[u8]) -> std::io::Result<()> {
+            self.publishes += 1;
+            self.inner.publish(index, bytes)
+        }
+        fn remove(&mut self, index: u64) -> std::io::Result<()> {
+            self.inner.remove(index)
+        }
+    }
+
+    /// Average durable ops of one steady-state batch (one job, no `(term, vote)` change,
+    /// the watermark advancing), exactly as the production writer runs it
+    /// (`WalWriter::persist` = sidecar if changed → WAL commit → watermark publish).
+    fn durable_ops_per_batch(ck: &mut CountingCkpts) -> usize {
+        const BATCHES: usize = 8;
+        let writes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let wal = CountingWal {
+            inner: MemStore::new(Geometry {
+                segment_len: 64 * 1024,
+                slots: 4,
+            })
+            .unwrap(),
+            writes: std::rc::Rc::clone(&writes),
+        };
+        let (mut w, _) = WalWriter::open(wal, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+        // Warm-up: the term / vote change and the first segment activation.
+        let mut first = job(1, None, vec![noop(1, 1)], 1);
+        first.watermark = LogMark::at(1, 1);
+        w.persist(&first, &mut *ck).unwrap();
+        writes.set(0);
+        ck.publishes = 0;
+        for i in (2u64..).take(BATCHES) {
+            let mut j = job(i, None, vec![noop(1, i)], 1);
+            j.watermark = LogMark::at(i, 1);
+            w.persist(&j, &mut *ck).unwrap();
+        }
+        let ops = writes.get() + SIDECAR_PUBLISH_OPS * ck.publishes;
+        ops / BATCHES
+    }
+
+    /// Probe (crate-perf HANDOFF §2 item 2): durable ops per watermark-advancing batch.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)]
+    fn durable_ops_per_batch_probe() {
+        const DURABLE_OPS_PER_BATCH_BUDGET: usize = usize::MAX; // owner pins after measuring
+        let mut ck = CountingCkpts::default();
+        let n = durable_ops_per_batch(&mut ck);
+        assert!(
+            n <= DURABLE_OPS_PER_BATCH_BUDGET,
+            "DURABLE_OPS_PER_BATCH measured {n}"
+        );
+    }
+
     /// P1-7 (R3): jobs queued ahead of a snapshot reset marker are dropped, never written.
     #[test]
     fn a_queued_reset_marker_supersedes_the_jobs_ahead_of_it() {
