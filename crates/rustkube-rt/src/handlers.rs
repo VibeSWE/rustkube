@@ -913,9 +913,11 @@ impl Rt {
                 }
                 // Astra R6 P1-1: under `full` every sandbox needs its
                 // RETAINED directory (its namespace pins); without it the
-                // sandbox is `NotReady`, shared-PID or not.
+                // sandbox is `NotReady`, shared-PID or not. (`retained_sandbox_path`
+                // is `Some` iff `sandbox_dirs` holds the pod: test the map without
+                // formatting the `/proc/<pid>/fd/<fd>/.` path per sandbox per list.)
                 let retained = self.cfg.isolation != Isolation::Full
-                    || self.retained_sandbox_path(&s.spec.pod_uid).is_some();
+                    || self.sandbox_dirs.contains_key(&s.spec.pod_uid);
                 let ready = !s.stopped
                     && retained
                     && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid));
@@ -2576,6 +2578,8 @@ mod tests {
         // not whatever is now at `<run_dir>/sandboxes/<pod>`.
         {
             use std::os::unix::fs::MetadataExt as _;
+            // `sandbox_statuses` tests `sandbox_dirs` for exactly this `Some`.
+            assert!(rt.sandbox_dirs.contains_key(&pod));
             let retained = rt.retained_sandbox_path(&pod).unwrap();
             assert_eq!(
                 std::fs::metadata(&retained).unwrap().ino(),
