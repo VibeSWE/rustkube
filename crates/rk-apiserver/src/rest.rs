@@ -3241,7 +3241,10 @@ mod tests {
 
     /// Records every authorization (verb, resource, path) and denies
     /// `secrets`.
-    struct CountingAuthz(Arc<std::sync::Mutex<Vec<(String, String, String)>>>);
+    /// `(verb, resource, path)` of every `authorize` call.
+    type SeenAuthz = Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+    struct CountingAuthz(SeenAuthz);
 
     impl crate::auth::Authorizer for CountingAuthz {
         fn authorize(&self, a: &AuthzAttributes<'_>) -> crate::auth::Decision {
@@ -3260,7 +3263,7 @@ mod tests {
 
     fn counting_pipeline() -> (
         crate::pipeline::ApiPipeline<rk_mvcc_cacher::MvccCacher>,
-        Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        SeenAuthz,
     ) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let pipe = crate::pipeline::ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new())
