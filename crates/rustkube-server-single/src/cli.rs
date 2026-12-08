@@ -252,6 +252,8 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
   --write-timeout-ms <N>       (`--ha-voter` only) Client write deadline, then 504 (default: 5000)
   --fault-wal-stall-file <PATH>
                                Chaos hook: durable WAL writes block while PATH exists
+  --fault-rbac-publish-delay-ms <N>
+                               Chaos hook: HA RBAC syncer publishes snapshots N ms late
   -V, --version                Show version
 ";
 
@@ -470,6 +472,11 @@ fn apply_ha_cluster_flag(
             state.ha_touched = true;
             state.ha_cfg.fault_wal_stall_file = Some(PathBuf::from(value));
         }
+        "--fault-rbac-publish-delay-ms" => {
+            state.ha_touched = true;
+            state.ha_cfg.fault_rbac_publish_delay =
+                Some(std::time::Duration::from_millis(parse_num(flag, value)?));
+        }
         "--leader-elect-lease-duration-ms" => {
             state.ha_touched = true;
             state.ha_cfg.lease_duration = std::time::Duration::from_millis(parse_num(flag, value)?);
@@ -594,6 +601,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             state.cfg.audit_capacity = value
                 .parse::<usize>()
                 .map_err(|e| err_config(format!("invalid --audit-capacity {value:?}: {e}")))?;
+            state.cfg.audit_ring = true;
         }
         "--wal-segment-mib" => {
             let mib: u64 = value
@@ -2106,6 +2114,40 @@ mod tests {
         assert!(!ServerConfig::for_tests("/tmp/rk").allow_insecure_apiservice_tls);
     }
 
+    /// The in-memory audit ring is opt-in: off by default (no audit consumer
+    /// unless `--audit-log`), on with an explicit `--audit-capacity`, whose
+    /// value and `>= 1` validation are unchanged.
+    #[test]
+    fn audit_ring_is_opt_in() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            match parse_args(v) {
+                Ok(Command::RunSingleNode(cfg)) => Ok((
+                    cfg.audit_ring,
+                    cfg.audit_ring_capacity(),
+                    cfg.audit_log_path.is_some(),
+                )),
+                Ok(_) => panic!("expected RunSingleNode"),
+                Err(e) => Err(e),
+            }
+        };
+        assert_eq!(parse(&[]).unwrap(), (false, 0, false));
+        assert_eq!(
+            parse(&["--audit-log", "/tmp/rk-audit.jsonl"]).unwrap(),
+            (false, 0, true)
+        );
+        assert_eq!(
+            parse(&["--audit-capacity", "32"]).unwrap(),
+            (true, 32, false)
+        );
+        assert!(parse(&["--audit-capacity", "0"]).is_err());
+        assert_eq!(
+            ServerConfig::for_tests("/tmp/rk").audit_ring_capacity(),
+            16_384
+        );
+    }
+
     /// `--cri-endpoint` selects [`RuntimeMode::Cri`] only in a `cri` build;
     /// a default build refuses it (never silently runs `rustkube-rt`).
     #[test]
@@ -2424,6 +2466,16 @@ mod tests {
         assert_eq!(voter_ticks(&[]), 20);
         assert_eq!(cluster_ticks(&["--raft-election-ticks", "30"]), 30);
         assert_eq!(voter_ticks(&["--raft-election-ticks", "30"]), 30);
+        // The F-042 chaos hook: off unless asked for.
+        let delay = |extra: &[&str]| match cluster(extra).unwrap() {
+            Command::RunSingleNode(cfg) => cfg.ha.unwrap().fault_rbac_publish_delay,
+            other => panic!("expected RunSingleNode (HA control plane), got {other:?}"),
+        };
+        assert_eq!(delay(&[]), None);
+        assert_eq!(
+            delay(&["--fault-rbac-publish-delay-ms", "1500"]),
+            Some(std::time::Duration::from_millis(1500))
+        );
         assert_eq!(cluster_ticks(&["--raft-election-ticks=3"]), 3);
         assert_eq!(voter_ticks(&["--raft-election-ticks=600"]), 600);
         for bad in ["0", "1", "2", "601", "abc"] {

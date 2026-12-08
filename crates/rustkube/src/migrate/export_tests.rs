@@ -339,6 +339,38 @@ fn sample_rksnap() -> Vec<u8> {
     make_rksnap(entries, r0 + 20, r0)
 }
 
+/// F-036: the RustKube-provisioned PV carries a truthful RustKube marker
+/// (`<node>:<path>` + uid), never local-path's provisioned-by; the adopted
+/// local-path PV goes back unmarked.
+fn assert_f036_export_markers(pv_new: &PersistentVolume, pv_old: &PersistentVolume) {
+    let new_anns = pv_new.metadata.annotations.as_ref().unwrap();
+    assert_eq!(
+        new_anns
+            .get("rustkube.io/exported-local-pv")
+            .map(String::as_str),
+        Some("node-a:/var/lib/rustkube/volumes/pvc-new-1")
+    );
+    assert_eq!(
+        new_anns
+            .get("rustkube.io/exported-local-pv-uid")
+            .map(String::as_str),
+        Some("uid-pv-new")
+    );
+    assert_ne!(
+        new_anns.get(PROVISIONED_BY_ANNOTATION).map(String::as_str),
+        Some(LOCAL_PATH_PROVISIONER)
+    );
+    assert!(
+        !pv_old
+            .metadata
+            .annotations
+            .as_ref()
+            .unwrap()
+            .contains_key("rustkube.io/exported-local-pv"),
+        "an adopted local-path PV goes back to local-path unmarked"
+    );
+}
+
 #[test]
 fn exports_all_kinds_converts_ctb_hpa_local_pvs_remaps_crs_and_preserves_uids() {
     let rksnap = sample_rksnap();
@@ -441,6 +473,7 @@ fn exports_all_kinds_converts_ctb_hpa_local_pvs_remaps_crs_and_preserves_uids() 
             .map(String::as_str),
         Some(LOCAL_PATH_PROVISIONER)
     );
+    assert_f036_export_markers(&pv_new, &pv_old);
 
     let pv_sw_kv = back
         .kvs

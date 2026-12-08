@@ -67,8 +67,12 @@
 //! * [`transitions`] — election / leader-change observability: every role, term and
 //!   leader transition recorded with reason, elapsed and idle ticks, bounded when not
 //!   drained, and delivered by the threaded store to its observer.
+//! * [`offline`] — F-046: the committed state of stopped voters rebuilt offline (no
+//!   snapshot, snapshot + WAL tail, recycled WAL prefixes, majority, conflicts).
 //! * [`slow_sidecar`] — a >1 s hard-state sidecar `fsync` on the WAL thread never stalls
 //!   the event loop (no loop stall, step-down or election; writes and reads succeed).
+//! * [`regress_f053`] — F-053: leader-crash failover p99 below the `three-node-ha`
+//!   budget at the production election timing (split pre-votes converge in one round).
 
 #![allow(
     clippy::unwrap_used,
@@ -90,8 +94,10 @@ mod catchup;
 mod dst;
 mod forward;
 mod mtls;
+mod offline;
 mod regress;
 mod regress_check_align;
+mod regress_f053;
 mod regress_r11;
 mod regress_r12;
 mod regress_r13;

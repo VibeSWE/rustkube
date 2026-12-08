@@ -381,8 +381,60 @@ pub(crate) fn is_impersonation_verb(verb: &str) -> bool {
     verb == "impersonate" || verb.starts_with("impersonate:") || verb.starts_with("impersonate-on:")
 }
 
+impl CapturedAuthz {
+    /// Captures `attrs`. Without an audit consumer (`full == false`) only the
+    /// fields the `apiserver_request_*` metric labels are derived from (verb,
+    /// resource-request flag, group, resource, subresource, namespace, name)
+    /// and the decision are kept: identity, version, path, selectors and the
+    /// denial reason are left empty instead of deep-cloned.
+    fn from_attrs(
+        attrs: &AuthzAttributes<'_>,
+        decision: AuditDecision,
+        reason: String,
+        full: bool,
+    ) -> Self {
+        let audit_only = |s: &str| if full { s.to_owned() } else { String::new() };
+        Self {
+            username: audit_only(attrs.identity.username.as_str()),
+            uid: audit_only(attrs.identity.uid.as_str()),
+            groups: if full {
+                attrs.identity.groups.clone()
+            } else {
+                Vec::new()
+            },
+            extra: if full {
+                attrs.identity.extra.clone()
+            } else {
+                BTreeMap::new()
+            },
+            verb: attrs.verb.to_owned(),
+            resource_request: attrs.resource_request,
+            api_group: attrs.api_group.to_owned(),
+            api_version: audit_only(attrs.api_version),
+            resource: attrs.resource.to_owned(),
+            subresource: attrs.subresource.to_owned(),
+            namespace: attrs.namespace.to_owned(),
+            name: attrs.name.to_owned(),
+            path: audit_only(attrs.path),
+            field_selector: audit_only(attrs.field_selector),
+            label_selector: audit_only(attrs.label_selector),
+            decision,
+            reason,
+            access_review: None,
+        }
+    }
+}
+
+/// Per-request authorization capture slot. `full` is `false` when the
+/// request's [`AuditSink`] has no consumer ([`AuditSink::enabled`]): the slot
+/// then only carries what the request metrics need.
+struct CaptureSlot {
+    full: bool,
+    authz: Mutex<Option<CapturedAuthz>>,
+}
+
 tokio::task_local! {
-    static REQUEST_AUTHZ_CAPTURE: Arc<Mutex<Option<CapturedAuthz>>>;
+    static REQUEST_AUTHZ_CAPTURE: Arc<CaptureSlot>;
 }
 
 /// Runs `fut` inside a per-request audit capture scope so [`AuditingAuthorizer`]
@@ -390,8 +442,36 @@ tokio::task_local! {
 /// annotations, and [`rk_apiserver::ApiPipeline::impersonate_for_request`]
 /// attaches impersonation attribution (`user`, `impersonatedUser`,
 /// `impersonationConstraint`) to the caller's single completion record.
-pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, AuditCapture) {
-    let slot = Arc::new(Mutex::new(None));
+///
+/// With `full == false` (pass [`AuditSink::enabled`]: no `--audit-log` file
+/// and no in-memory ring) only the metric-label part of the authorization
+/// attributes is captured (see [`CapturedAuthz::from_attrs`]); no admission
+/// annotation, impersonation attribution or access-review scope is installed.
+pub(crate) async fn scope_audit_capture<F: Future>(
+    full: bool,
+    fut: F,
+) -> (F::Output, AuditCapture) {
+    let slot = Arc::new(CaptureSlot {
+        full,
+        authz: Mutex::new(None),
+    });
+    if !full {
+        let out = REQUEST_AUTHZ_CAPTURE
+            .scope(Arc::clone(&slot), Box::pin(fut))
+            .await;
+        let authz = slot
+            .authz
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        return (
+            out,
+            AuditCapture {
+                authz,
+                ..AuditCapture::default()
+            },
+        );
+    }
     let ((out, impersonation), raw_annotations) = REQUEST_AUTHZ_CAPTURE
         .scope(
             Arc::clone(&slot),
@@ -400,7 +480,11 @@ pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, AuditC
             )),
         )
         .await;
-    let authz = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let authz = slot
+        .authz
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     let annotations: BTreeMap<String, String> = raw_annotations.into_iter().collect();
     (
         out,
@@ -413,35 +497,18 @@ pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, AuditC
 }
 
 fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> bool {
-    let (dec, reason) = match decision {
-        Decision::Allow => (AuditDecision::Allow, String::new()),
-        Decision::Deny(why) => (AuditDecision::Deny, why.clone()),
-    };
     REQUEST_AUTHZ_CAPTURE
         .try_with(|slot| {
-            let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let (dec, reason) = match decision {
+                Decision::Allow => (AuditDecision::Allow, String::new()),
+                Decision::Deny(why) if slot.full => (AuditDecision::Deny, why.clone()),
+                Decision::Deny(_) => (AuditDecision::Deny, String::new()),
+            };
+            let full = slot.full;
+            let mut guard = slot.authz.lock().unwrap_or_else(PoisonError::into_inner);
             match guard.as_mut() {
                 None => {
-                    *guard = Some(CapturedAuthz {
-                        username: attrs.identity.username.clone(),
-                        uid: attrs.identity.uid.clone(),
-                        groups: attrs.identity.groups.clone(),
-                        extra: attrs.identity.extra.clone(),
-                        verb: attrs.verb.to_owned(),
-                        resource_request: attrs.resource_request,
-                        api_group: attrs.api_group.to_owned(),
-                        api_version: attrs.api_version.to_owned(),
-                        resource: attrs.resource.to_owned(),
-                        subresource: attrs.subresource.to_owned(),
-                        namespace: attrs.namespace.to_owned(),
-                        name: attrs.name.to_owned(),
-                        path: attrs.path.to_owned(),
-                        field_selector: attrs.field_selector.to_owned(),
-                        label_selector: attrs.label_selector.to_owned(),
-                        decision: dec,
-                        reason,
-                        access_review: None,
-                    });
+                    *guard = Some(CapturedAuthz::from_attrs(attrs, dec, reason, full));
                 }
                 Some(existing) if is_impersonation_verb(&existing.verb) => {
                     let next_is_imp = is_impersonation_verb(attrs.verb);
@@ -456,26 +523,7 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                         existing.decision == AuditDecision::Allow
                     };
                     if replace {
-                        *existing = CapturedAuthz {
-                            username: attrs.identity.username.clone(),
-                            uid: attrs.identity.uid.clone(),
-                            groups: attrs.identity.groups.clone(),
-                            extra: attrs.identity.extra.clone(),
-                            verb: attrs.verb.to_owned(),
-                            resource_request: attrs.resource_request,
-                            api_group: attrs.api_group.to_owned(),
-                            api_version: attrs.api_version.to_owned(),
-                            resource: attrs.resource.to_owned(),
-                            subresource: attrs.subresource.to_owned(),
-                            namespace: attrs.namespace.to_owned(),
-                            name: attrs.name.to_owned(),
-                            path: attrs.path.to_owned(),
-                            field_selector: attrs.field_selector.to_owned(),
-                            label_selector: attrs.label_selector.to_owned(),
-                            decision: dec,
-                            reason,
-                            access_review: None,
-                        };
+                        *existing = CapturedAuthz::from_attrs(attrs, dec, reason, full);
                     }
                 }
                 Some(existing) => {
@@ -519,7 +567,10 @@ const ACCESS_REVIEW_RESOURCES: [&str; 3] = [
 /// evaluation of the outer request itself, is left untouched.
 fn capture_access_review_if_scoped(attrs: &AuthzAttributes<'_>, allowed: bool) {
     let _ignored = REQUEST_AUTHZ_CAPTURE.try_with(|slot| {
-        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if !slot.full {
+            return;
+        }
+        let mut guard = slot.authz.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(existing) = guard.as_mut() else {
             return;
         };
@@ -542,9 +593,16 @@ fn capture_access_review_if_scoped(attrs: &AuthzAttributes<'_>, allowed: bool) {
 
 /// Thread-safe bounded in-memory audit ring with optional JSON-lines file sink
 /// and tracked file-write error reporting.
+///
+/// With neither a ring (`capacity == 0`) nor a file the sink is disabled
+/// ([`Self::enabled`]): [`Self::record_completion`] then only records the
+/// `apiserver_request_*` metrics (identical labels) and never takes the sink
+/// mutex, and request scopes skip the audit-only captures.
 pub struct AuditSink {
     seq: AtomicU64,
     write_errors: AtomicU64,
+    /// `true` when a ring or a file consumes records (fixed at construction).
+    enabled: bool,
     inner: Mutex<SinkInner>,
 }
 
@@ -559,12 +617,12 @@ impl core::fmt::Debug for AuditSink {
 
 impl AuditSink {
     /// Creates an in-memory audit sink retaining the most recent `capacity`
-    /// events, optionally also appending JSON lines to `log_path` (`0600`).
+    /// events (`0` = no in-memory ring), optionally also appending JSON lines
+    /// to `log_path` (`0600`). `new(0, None)` is a disabled, metrics-only sink.
     ///
     /// # Errors
     /// [`ServerError`] if `log_path` cannot be opened for append.
     pub fn new(capacity: usize, log_path: Option<&Path>) -> Result<Self, ServerError> {
-        let cap = capacity.max(1);
         let file = match log_path {
             Some(path) => {
                 if let Some(parent) = path.parent() {
@@ -586,33 +644,36 @@ impl AuditSink {
             }
             None => None,
         };
-        Ok(Self {
-            seq: AtomicU64::new(0),
-            write_errors: AtomicU64::new(0),
-            inner: Mutex::new(SinkInner {
-                ring: VecDeque::with_capacity(cap.min(1024)),
-                capacity: cap,
-                file,
-                last_write_error: None,
-            }),
-        })
+        Ok(Self::build(capacity, file))
     }
 
     /// Creates an [`AuditSink`] backed by an already-opened [`File`] handle
-    /// (useful for deterministic write-error testing).
+    /// (useful for deterministic write-error testing); `capacity` as in
+    /// [`Self::new`].
     #[must_use]
     pub fn with_file(capacity: usize, file: File) -> Self {
-        let cap = capacity.max(1);
+        Self::build(capacity, Some(file))
+    }
+
+    fn build(capacity: usize, file: Option<File>) -> Self {
         Self {
             seq: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
+            enabled: capacity > 0 || file.is_some(),
             inner: Mutex::new(SinkInner {
-                ring: VecDeque::with_capacity(cap.min(1024)),
-                capacity: cap,
-                file: Some(file),
+                ring: VecDeque::with_capacity(capacity.min(1024)),
+                capacity,
+                file,
                 last_write_error: None,
             }),
         }
+    }
+
+    /// `true` when records are consumed (an in-memory ring or an audit log
+    /// file). A disabled sink only records request metrics.
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        self.enabled
     }
 
     /// Total audit events recorded since server start.
@@ -635,36 +696,20 @@ impl AuditSink {
     }
 
     /// Records one completed API / non-resource request and updates `rk-metrics`
-    /// with the real HTTP status code and real request latency.
+    /// with the real HTTP status code and real request latency. On a disabled
+    /// sink ([`Self::enabled`]) only the metrics (and [`Self::total_events`])
+    /// are updated.
     pub fn record_completion(&self, item: AuditCompletion) {
         let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if !self.enabled {
+            record_request_metrics(&item);
+            return;
+        }
         let timestamp_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let duration_us = u64::try_from(item.duration.as_micros()).unwrap_or(u64::MAX);
-
-        let scope = if !item.resource_request {
-            RequestScope::Cluster
-        } else if !item.name.is_empty() {
-            RequestScope::Resource
-        } else if !item.namespace.is_empty() {
-            RequestScope::Namespace
-        } else {
-            RequestScope::Cluster
-        };
-        let labels = ApiRequestLabels::new(
-            map_verb(&item.verb),
-            &item.api_group,
-            if item.resource_request { "v1" } else { "" },
-            &item.resource,
-            scope,
-        )
-        .with_subresource(&item.subresource);
-        rk_metrics::global().apiserver().record_request(
-            labels,
-            HttpCode::from_u16(item.status_code),
-            item.duration,
-        );
+        record_request_metrics(&item);
 
         let rec = AuditRecord {
             seq,
@@ -712,10 +757,12 @@ impl AuditSink {
                     }
                 }
             }
-            if guard.ring.len() >= guard.capacity {
-                guard.ring.pop_front();
+            if guard.capacity > 0 {
+                if guard.ring.len() >= guard.capacity {
+                    guard.ring.pop_front();
+                }
+                guard.ring.push_back(rec);
             }
-            guard.ring.push_back(rec);
         }
         if let Some(msg) = write_err_msg {
             let mut stderr = io::stderr().lock();
@@ -728,28 +775,30 @@ impl AuditSink {
     pub fn record_authz(&self, attrs: &AuthzAttributes<'_>, decision: &Decision) {
         let (dec, status_code, reason) = match decision {
             Decision::Allow => (AuditDecision::Allow, 200, String::new()),
-            Decision::Deny(why) => (AuditDecision::Deny, 403, why.clone()),
+            Decision::Deny(why) if self.enabled => (AuditDecision::Deny, 403, why.clone()),
+            Decision::Deny(_) => (AuditDecision::Deny, 403, String::new()),
         };
+        let c = CapturedAuthz::from_attrs(attrs, dec, reason, self.enabled);
         self.record_completion(AuditCompletion {
-            username: attrs.identity.username.clone(),
-            uid: attrs.identity.uid.clone(),
-            groups: attrs.identity.groups.clone(),
-            extra: attrs.identity.extra.clone(),
-            verb: attrs.verb.to_owned(),
-            resource_request: attrs.resource_request,
-            api_group: attrs.api_group.to_owned(),
-            api_version: attrs.api_version.to_owned(),
-            resource: attrs.resource.to_owned(),
-            subresource: attrs.subresource.to_owned(),
-            namespace: attrs.namespace.to_owned(),
-            name: attrs.name.to_owned(),
-            path: attrs.path.to_owned(),
-            field_selector: attrs.field_selector.to_owned(),
-            label_selector: attrs.label_selector.to_owned(),
-            decision: dec,
+            username: c.username,
+            uid: c.uid,
+            groups: c.groups,
+            extra: c.extra,
+            verb: c.verb,
+            resource_request: c.resource_request,
+            api_group: c.api_group,
+            api_version: c.api_version,
+            resource: c.resource,
+            subresource: c.subresource,
+            namespace: c.namespace,
+            name: c.name,
+            path: c.path,
+            field_selector: c.field_selector,
+            label_selector: c.label_selector,
+            decision: c.decision,
             status_code,
             duration: Duration::ZERO,
-            reason,
+            reason: c.reason,
             access_review: None,
             annotations: BTreeMap::new(),
             impersonated_user: None,
@@ -794,6 +843,34 @@ impl<A> AuditingAuthorizer<A> {
     pub fn new(inner: A, sink: Arc<AuditSink>) -> Self {
         Self { inner, sink }
     }
+}
+
+/// Records `apiserver_request_total` / `apiserver_request_duration_seconds`
+/// for one completed request (labels from verb, group, resource-request flag,
+/// resource, subresource and the name/namespace scope; real code + latency).
+fn record_request_metrics(item: &AuditCompletion) {
+    let scope = if !item.resource_request {
+        RequestScope::Cluster
+    } else if !item.name.is_empty() {
+        RequestScope::Resource
+    } else if !item.namespace.is_empty() {
+        RequestScope::Namespace
+    } else {
+        RequestScope::Cluster
+    };
+    let labels = ApiRequestLabels::new(
+        map_verb(&item.verb),
+        &item.api_group,
+        if item.resource_request { "v1" } else { "" },
+        &item.resource,
+        scope,
+    )
+    .with_subresource(&item.subresource);
+    rk_metrics::global().apiserver().record_request(
+        labels,
+        HttpCode::from_u16(item.status_code),
+        item.duration,
+    );
 }
 
 fn map_verb(verb: &str) -> ApiVerb {
@@ -841,6 +918,11 @@ impl<A: Authorizer> Authorizer for AuditingAuthorizer<A> {
     fn rules_for(&self, identity: &Identity, namespace: &str) -> rk_authz::RuleResolution {
         self.inner.rules_for(identity, namespace)
     }
+}
+
+/// Empty caller identity for a disabled [`AuditSink`] (metrics never read it).
+fn no_identity() -> (String, String, Vec<String>, BTreeMap<String, Vec<String>>) {
+    (String::new(), String::new(), Vec::new(), BTreeMap::new())
 }
 
 /// Audited in-process `Loopback` [`RkClient`] wrapping `LoopbackClient<S>`.
@@ -912,7 +994,8 @@ impl<S: KvStore> AuditingLoopback<S> {
         F: Future<Output = Result<T, ClientError>>,
     {
         let started = Instant::now();
-        let (res, captured) = Box::pin(scope_audit_capture(Box::pin(fut))).await;
+        let (res, captured) =
+            Box::pin(scope_audit_capture(self.sink.enabled(), Box::pin(fut))).await;
         let duration = started.elapsed();
 
         let (status_code, err_reason) = match &res {
@@ -926,6 +1009,7 @@ impl<S: KvStore> AuditingLoopback<S> {
         };
 
         let completion = Self::build_completion(
+            self.sink.enabled(),
             ctx,
             verb,
             api_group,
@@ -944,6 +1028,7 @@ impl<S: KvStore> AuditingLoopback<S> {
 
     #[allow(clippy::too_many_arguments)]
     fn build_completion(
+        full: bool,
         ctx: &RequestContext,
         verb: &str,
         api_group: &str,
@@ -977,7 +1062,9 @@ impl<S: KvStore> AuditingLoopback<S> {
                 // (preserving full UID and extras even if a constrained-mode
                 // check used a wrapped identity such as associated-node keys).
                 let (username, uid, groups, extra) = imp_caller.unwrap_or_else(|| {
-                    if c.username == ctx.identity.username {
+                    if !full {
+                        no_identity()
+                    } else if c.username == ctx.identity.username {
                         (
                             ctx.identity.username.clone(),
                             ctx.identity.uid.clone(),
@@ -1021,6 +1108,9 @@ impl<S: KvStore> AuditingLoopback<S> {
             }
             None => {
                 let (username, uid, groups, extra) = imp_caller.unwrap_or_else(|| {
+                    if !full {
+                        return no_identity();
+                    }
                     (
                         ctx.identity.username.clone(),
                         ctx.identity.uid.clone(),
@@ -1157,6 +1247,7 @@ impl<S: KvStore> AuditingLoopback<S> {
         captured: AuditCapture,
     ) {
         let completion = Self::build_completion(
+            self.sink.enabled(),
             ctx,
             verb,
             api_group,
@@ -1333,13 +1424,16 @@ where
             }
         };
 
-        let (reply, captured) = Box::pin(scope_audit_capture(Box::pin(self.call_pipeline(
-            ctx,
-            Method::Put,
-            &target_path,
-            &body.bytes,
-            body.format.content_type(),
-        ))))
+        let (reply, captured) = Box::pin(scope_audit_capture(
+            self.sink.enabled(),
+            Box::pin(self.call_pipeline(
+                ctx,
+                Method::Put,
+                &target_path,
+                &body.bytes,
+                body.format.content_type(),
+            )),
+        ))
         .await;
         let duration = started.elapsed();
 
@@ -1435,13 +1529,16 @@ where
         let mut del_body = Vec::new();
         let _encoded = rk_wire::encode_json(opts, &mut del_body);
 
-        let (reply, captured) = Box::pin(scope_audit_capture(Box::pin(self.call_pipeline(
-            ctx,
-            Method::Delete,
-            &target_path,
-            &del_body,
-            "application/json",
-        ))))
+        let (reply, captured) = Box::pin(scope_audit_capture(
+            self.sink.enabled(),
+            Box::pin(self.call_pipeline(
+                ctx,
+                Method::Delete,
+                &target_path,
+                &del_body,
+                "application/json",
+            )),
+        ))
         .await;
         let duration = started.elapsed();
 
@@ -1798,7 +1895,7 @@ mod tests {
         let backend = Identity::new(BACKEND);
         let mut forwarded = Identity::new(FORWARDED);
         forwarded.groups = vec!["system:authenticated".to_owned()];
-        let ((), captured) = scope_audit_capture(async {
+        let ((), captured) = scope_audit_capture(true, async {
             let outer = attrs(
                 &backend,
                 "create",
@@ -1851,7 +1948,7 @@ mod tests {
         let forwarded = Identity::new(FORWARDED);
 
         // A denied review records `allowed: false`.
-        let ((), captured) = scope_audit_capture(async {
+        let ((), captured) = scope_audit_capture(true, async {
             let outer = attrs(
                 &backend,
                 "create",
@@ -1873,7 +1970,7 @@ mod tests {
 
         // A non-review request never carries an access review, and its JSON
         // line has no `accessReview` key.
-        let ((), captured) = scope_audit_capture(async {
+        let ((), captured) = scope_audit_capture(true, async {
             let outer = attrs(&forwarded, "list", "metrics.k8s.io", "pods", "kube-system");
             assert_eq!(authz.authorize(&outer), Decision::Allow);
             let _result = authz.explain_authz(&outer);
@@ -1888,7 +1985,7 @@ mod tests {
 
         // A review create that authorization denied records no subject.
         let denied_caller = Identity::new("system:serviceaccount:gate:metrics-denied");
-        let ((), captured) = scope_audit_capture(async {
+        let ((), captured) = scope_audit_capture(true, async {
             let outer = attrs(
                 &denied_caller,
                 "create",
@@ -1907,5 +2004,148 @@ mod tests {
         })
         .await;
         assert!(captured.authz.expect("captured").access_review.is_none());
+    }
+
+    /// `apiserver_request_total` sample lines for `resource`, with the
+    /// resource label value replaced by `RES` so two probes compare equal.
+    fn request_total_lines(resource: &str) -> Vec<String> {
+        let mut out = String::new();
+        let text =
+            rk_metrics::MetricsEncoder::new().encode_to_string(rk_metrics::global(), &mut out);
+        let needle = format!("resource=\"{resource}\"");
+        let mut lines: Vec<String> = text
+            .lines()
+            .filter(|l| l.starts_with("apiserver_request_total{") && l.contains(&needle))
+            .map(|l| l.replace(&needle, "resource=\"RES\""))
+            .collect();
+        lines.sort();
+        lines
+    }
+
+    /// Drives one scoped, denied `list` of `resource/status` (completed as a
+    /// `404`) and one unscoped, denied `watch` (recorded directly by the
+    /// authorizer as a `403`) through `sink`.
+    async fn drive_probe(sink: &Arc<AuditSink>, resource: &str) -> CapturedAuthz {
+        let authz = AuditingAuthorizer::new(DelegatedRbac, Arc::clone(sink));
+        let mut forwarded = Identity::new(FORWARDED);
+        forwarded.groups = vec!["system:authenticated".to_owned()];
+        let mut a = attrs(&forwarded, "list", "metrics.k8s.io", "pods", "kube-system");
+        a.resource = resource;
+        a.subresource = "status";
+        a.name = "probe";
+        a.api_version = "v1beta1";
+        a.path = "/apis/metrics.k8s.io/v1beta1/namespaces/kube-system/pods/probe/status";
+        a.label_selector = "app=probe";
+        let ((), captured) = scope_audit_capture(sink.enabled(), async {
+            let _decision = authz.authorize(&a);
+        })
+        .await;
+        let captured = captured.authz.expect("captured");
+        sink.record_completion(completion(captured.clone(), 404));
+        // Unscoped (e.g. a spawned controller task): records directly.
+        let mut denied = attrs(&forwarded, "watch", "metrics.k8s.io", "nodes", "");
+        denied.resource = resource;
+        assert!(authz.authorize(&denied) != Decision::Allow);
+        captured
+    }
+
+    /// No ring and no file: the sink is disabled, keeps nothing, skips the
+    /// identity / path / selector clones, and still records request metrics
+    /// with exactly the labels an enabled sink records.
+    #[tokio::test]
+    async fn disabled_sink_records_identical_request_metrics() {
+        let on = Arc::new(AuditSink::new(8, None).expect("sink"));
+        let off = Arc::new(AuditSink::new(0, None).expect("sink"));
+        assert!(on.enabled());
+        assert!(!off.enabled());
+
+        let on_capture = drive_probe(&on, "auditprobeson").await;
+        let off_capture = drive_probe(&off, "auditprobesoff").await;
+
+        // Label-bearing fields are identical; audit-only fields are not cloned.
+        assert_eq!(
+            (
+                off_capture.verb.as_str(),
+                off_capture.resource_request,
+                off_capture.api_group.as_str(),
+                off_capture.subresource.as_str(),
+                off_capture.namespace.as_str(),
+                off_capture.name.as_str(),
+                off_capture.decision,
+            ),
+            (
+                on_capture.verb.as_str(),
+                on_capture.resource_request,
+                on_capture.api_group.as_str(),
+                on_capture.subresource.as_str(),
+                on_capture.namespace.as_str(),
+                on_capture.name.as_str(),
+                on_capture.decision,
+            )
+        );
+        assert_eq!(on_capture.username, FORWARDED);
+        assert_eq!(on_capture.label_selector, "app=probe");
+        assert!(off_capture.username.is_empty() && off_capture.groups.is_empty());
+        assert!(off_capture.path.is_empty() && off_capture.label_selector.is_empty());
+        assert!(off_capture.api_version.is_empty());
+        assert_eq!(on_capture.decision, AuditDecision::Deny);
+        assert_eq!(on_capture.reason, "no rule");
+        assert!(off_capture.reason.is_empty());
+
+        // Both completions counted; only the enabled sink retains records.
+        assert_eq!((on.total_events(), off.total_events()), (2, 2));
+        assert_eq!(on.snapshot().len(), 2);
+        assert!(off.snapshot().is_empty());
+
+        let on_lines = request_total_lines("auditprobeson");
+        assert_eq!(on_lines.len(), 2, "{on_lines:?}");
+        assert!(
+            on_lines.iter().any(|l| l.contains("code=\"404\"")),
+            "{on_lines:?}"
+        );
+        assert!(
+            on_lines.iter().any(|l| l.contains("code=\"403\"")),
+            "{on_lines:?}"
+        );
+        assert_eq!(request_total_lines("auditprobesoff"), on_lines);
+    }
+
+    /// A file-only sink (ring off) writes exactly the JSON lines a sink with
+    /// a ring writes, and records the same `seq` order.
+    #[test]
+    fn file_only_sink_writes_the_same_records() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let with_ring = dir.path().join("ring.log");
+        let file_only = dir.path().join("file-only.log");
+        let a = AuditSink::new(64, Some(with_ring.as_path())).expect("sink");
+        let b = AuditSink::new(0, Some(file_only.as_path())).expect("sink");
+        assert!(b.enabled());
+        for code in [200, 404, 422] {
+            a.record_completion(probe_completion(code));
+            b.record_completion(probe_completion(code));
+        }
+        assert!(b.snapshot().is_empty());
+        let strip = |path: &Path| -> Vec<serde_json::Value> {
+            std::fs::read_to_string(path)
+                .expect("read audit log")
+                .lines()
+                .map(|l| {
+                    let mut v: serde_json::Value = serde_json::from_str(l).expect("json");
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.remove("timestampUnixMs");
+                    }
+                    v
+                })
+                .collect()
+        };
+        let ring_lines = strip(&with_ring);
+        assert_eq!(ring_lines.len(), 3);
+        assert_eq!(ring_lines, strip(&file_only));
+        let mut expected = String::new();
+        for rec in a.snapshot() {
+            expected.push_str(&rec.to_json_line());
+            expected.push('\n');
+        }
+        assert_eq!(std::fs::read_to_string(&with_ring).expect("read"), expected);
     }
 }

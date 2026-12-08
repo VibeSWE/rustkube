@@ -13,6 +13,8 @@
 //! * `core/v1`:
 //!   - `POST /api/v1/namespaces/{ns}/serviceaccounts/{name}/token`
 
+use std::sync::Arc;
+
 use rk_admission::AdmissionObject;
 use rk_api_authentication::{
     SelfSubjectReview, TokenRequest, TokenReview, TokenReviewStatus, UserInfo,
@@ -32,8 +34,7 @@ use rk_store_api::KvStore;
 use rk_wire::{EndpointKind, RequestInfo, Verb};
 
 use crate::auth::{
-    AuthzAttributes, AuthzBridge, BoundObjectSource, BoundObjects, bound_record, check,
-    peek_bound_claims,
+    AuthzAttributes, AuthzBridge, BoundObjects, bound_record, check, finish_with_live_bound_objects,
 };
 use crate::error::{ApiError, ApiResult, gr};
 use crate::pipeline::{ApiPipeline, TokenReviewer, WriteOpts};
@@ -362,20 +363,21 @@ where
         &self,
         mut review: TokenReview,
     ) -> ApiResult<TokenReview> {
-        if let Some(chain) = self.token_authenticator() {
-            let bearer = format!("Bearer {}", review.spec.token);
-            let bound = match peek_bound_claims(Some(&bearer)) {
-                Some(claims) => self.prefetch(&claims).await?,
-                None => BoundObjects::default(),
-            };
-            Ok(chain.handle_token_review(&review, &bound, &SystemClock))
-        } else if let Some(issuer) = &self.token_issuer {
-            let bearer = format!("Bearer {}", review.spec.token);
-            let bound = match peek_bound_claims(Some(&bearer)) {
-                Some(claims) => self.prefetch(&claims).await?,
-                None => BoundObjects::default(),
-            };
-            Ok(issuer.handle_token_review(&review, &bound, &SystemClock))
+        // Bound objects are read only for a signature-verified token, and a
+        // storage failure is reported as a generic unauthenticated review. A
+        // ServiceAccount-only chain reviews exactly like
+        // `ServiceAccountTokenAuthenticator::handle_token_review`.
+        let chain = self.token_authenticator().or_else(|| {
+            self.token_issuer.as_ref().map(|issuer| {
+                Arc::new(
+                    rk_authn::AuthenticatorChain::new().with_service_account(Arc::clone(issuer)),
+                )
+            })
+        });
+        if let Some(chain) = chain {
+            let step = chain.token_review_begin(&review, &SystemClock);
+            let result = finish_with_live_bound_objects(&chain, self, step).await;
+            Ok(rk_authn::token_review_response(&review, result))
         } else {
             review.status = TokenReviewStatus {
                 authenticated: false,

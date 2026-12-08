@@ -16,13 +16,13 @@ use rk_api_authentication::{
 };
 use rk_authn::{
     AdminKubeconfig, AdminKubeconfigOptions, AllowAllBoundObjects, AuthError, AuthErrorKind,
-    AuthMethod, AuthRequest, AuthenticatorChain, BootstrapToken, BootstrapTokenAuthenticator,
-    BoundObjectKind, BoundObjectRecord, CaBootstrapConfig, CaBundle, ClusterCa, DEFAULT_ADMIN_CN,
-    DEFAULT_DELETION_GRACE_PERIOD_SECS, DEFAULT_TOKEN_EXPIRATION_SECS, EXTRA_CREDENTIAL_ID,
-    EXTRA_NODE_NAME, EXTRA_NODE_UID, EXTRA_POD_NAME, EXTRA_POD_UID, FixedClock,
-    GROUP_SYSTEM_BOOTSTRAPPERS, InMemoryBoundObjectStore, IssueTokenParams, JwksDocument,
-    LeafCertSpec, LeafKeyUsage, MAX_TOKEN_EXPIRATION_SECS, MIN_TOKEN_EXPIRATION_SECS, NodeRef,
-    OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, ObjectRef, OidcDiscoveryDocument,
+    AuthMethod, AuthRequest, AuthenticatorChain, BearerStep, BootstrapToken,
+    BootstrapTokenAuthenticator, BoundObjectKind, BoundObjectRecord, CaBootstrapConfig, CaBundle,
+    ClusterCa, DEFAULT_ADMIN_CN, DEFAULT_DELETION_GRACE_PERIOD_SECS, DEFAULT_TOKEN_EXPIRATION_SECS,
+    EXTRA_CREDENTIAL_ID, EXTRA_NODE_NAME, EXTRA_NODE_UID, EXTRA_POD_NAME, EXTRA_POD_UID,
+    FixedClock, GROUP_SYSTEM_BOOTSTRAPPERS, InMemoryBoundObjectStore, IssueTokenParams,
+    JwksDocument, LeafCertSpec, LeafKeyUsage, MAX_TOKEN_EXPIRATION_SECS, MIN_TOKEN_EXPIRATION_SECS,
+    NodeRef, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, ObjectRef, OidcDiscoveryDocument,
     ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, VerificationKey,
     X509Authenticator, decode_pem_all, key_id_from_spki_der, parse_bearer_header,
     parse_certificate,
@@ -987,6 +987,115 @@ fn sign_raw_jwt(key: &SigningKey, header_json: &str, payload_json: &str) -> Stri
     let signing_input = format!("{h}.{p}");
     let sig = kp.sign(&rng, signing_input.as_bytes()).expect("sign");
     format!("{signing_input}.{}", B64URL.encode(sig.as_ref()))
+}
+
+/// Two-phase chain authentication: only a ServiceAccount JWT whose
+/// signature and standard claims verified ever asks for bound objects
+/// (`BearerStep::NeedsBoundObjects`); forged / wrong-key / malformed-identity
+/// tokens fail in the lookup-free phase, and non-JWT credentials never need
+/// bound objects.
+#[test]
+fn chain_begin_requests_bound_objects_only_for_verified_sa_jwts() {
+    let clock = FixedClock::new(BASE_TIME);
+    let key = SigningKey::generate().expect("key");
+    let sa = Arc::new(
+        ServiceAccountTokenAuthenticator::new(
+            ISSUER,
+            Arc::new(SigningKeyRing::new(
+                SigningKey::from_pkcs8_der(zeroize::Zeroizing::new(key.pkcs8_der().to_vec()), None)
+                    .expect("key copy"),
+            )),
+        )
+        .expect("SA authn"),
+    );
+    let bs = BootstrapToken::new("abc123", "0123456789abcdef").expect("bootstrap token");
+    let chain = AuthenticatorChain::new()
+        .with_service_account(Arc::clone(&sa))
+        .with_bootstrap(Arc::new(BootstrapTokenAuthenticator::new(vec![bs.clone()])));
+    let begin = |token: &str| {
+        let hdr = format!("Bearer {token}");
+        chain.authenticate_begin(
+            &AuthRequest {
+                authorization_header: Some(&hdr),
+                ..AuthRequest::default()
+            },
+            &clock,
+        )
+    };
+    let params = IssueTokenParams::new("prod", "api-sa", "sa-uid-1")
+        .with_pod(ObjectRef::new("api-pod-0", "pod-uid-1"));
+    let token = sa.issue_token(&params, &clock).expect("issue").token;
+
+    // Valid: bound objects requested, naming exactly the signed claims.
+    let Ok(BearerStep::NeedsBoundObjects(verified)) = begin(&token) else {
+        panic!("valid SA JWT must request bound objects");
+    };
+    assert_eq!(verified.kubernetes_claims().namespace, "prod");
+    assert_eq!(
+        verified
+            .kubernetes_claims()
+            .pod
+            .as_ref()
+            .map(|p| p.name.as_str()),
+        Some("api-pod-0")
+    );
+    // Finishing against an empty lookup revokes; against live records succeeds.
+    let empty = InMemoryBoundObjectStore::new();
+    assert_eq!(
+        chain
+            .finish_bound(verified.clone(), &empty)
+            .expect_err("revoked")
+            .kind(),
+        AuthErrorKind::RevokedBoundObject
+    );
+    let live = InMemoryBoundObjectStore::new();
+    live.insert(
+        BoundObjectKind::ServiceAccount,
+        "prod",
+        "api-sa",
+        "sa-uid-1",
+    );
+    live.insert_pod("prod", "api-pod-0", "pod-uid-1", "api-sa", None);
+    let outcome = chain.finish_bound(verified, &live).expect("live");
+    assert_eq!(outcome.method, AuthMethod::ServiceAccountJwt);
+    assert_eq!(
+        outcome.identity.username,
+        "system:serviceaccount:prod:api-sa"
+    );
+
+    // Wrong key, same claims shape: rejected before any lookup.
+    let other = SigningKey::generate().expect("other key");
+    let payload = serde_json::to_string(&serde_json::json!({
+        "iss": ISSUER, "sub": "system:serviceaccount:prod:api-sa", "aud": [ISSUER],
+        "exp": BASE_TIME + 600, "nbf": BASE_TIME, "iat": BASE_TIME,
+        "kubernetes.io": {"namespace": "prod", "serviceaccount": {"name": "api-sa", "uid": "sa-uid-1"}}
+    }))
+    .expect("json");
+    let wrong_key = sign_raw_jwt(&other, r#"{"alg":"ES256","typ":"JWT"}"#, &payload);
+    assert!(begin(&wrong_key).is_err());
+    // Signed by the trusted key but with an empty namespace: still rejected
+    // lookup-free (identity claims are validated in the first phase).
+    let empty_ns = payload
+        .replace(r#""namespace":"prod""#, r#""namespace":"""#)
+        .replace("system:serviceaccount:prod:", "system:serviceaccount::");
+    assert_ne!(empty_ns, payload);
+    let signed_empty_ns = sign_raw_jwt(&key, r#"{"alg":"ES256","typ":"JWT"}"#, &empty_ns);
+    assert_eq!(
+        begin(&signed_empty_ns).expect_err("empty ns").kind(),
+        AuthErrorKind::InvalidToken
+    );
+    // Sanity: the same payload with a real namespace is accepted by that key.
+    let signed_ok = sign_raw_jwt(&key, r#"{"alg":"ES256","typ":"JWT"}"#, &payload);
+    assert!(matches!(
+        begin(&signed_ok),
+        Ok(BearerStep::NeedsBoundObjects(_))
+    ));
+
+    // Bootstrap tokens authenticate without bound objects.
+    let Ok(BearerStep::Authenticated(o)) = begin(bs.as_token_str()) else {
+        panic!("bootstrap token must authenticate in the first phase");
+    };
+    assert_eq!(o.method, AuthMethod::BootstrapToken);
 }
 
 #[test]

@@ -305,6 +305,17 @@ def parse_harness_override(spec: str) -> tuple[str, dict[str, str]]:
     return name.strip(), {"sha256": sha.strip(), "commit": commit.strip()}
 
 
+def collect_harness_overrides(specs: list[str]) -> dict[str, dict[str, str]] | None:
+    """Parse repeated `--harness-override` flags; a second declaration for one binary is refused."""
+    out: dict[str, dict[str, str]] = {}
+    for spec in specs:
+        name, rec = parse_harness_override(spec)
+        if name in out:
+            raise RcError(f"duplicate --harness-override for {name!r}: declare each binary once")
+        out[name] = rec
+    return out or None
+
+
 def check_harness_overrides(gate: str, overrides: dict[str, Any] | None,
                             verified_binaries: list[str] | None) -> None:
     """Fail closed unless every override is allowed for `gate` and well-formed."""
@@ -859,7 +870,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         counts_for_gate=args.counts_for_gate,
         verified_binaries=vb,
         notes=args.notes,
-        harness_overrides=dict(parse_harness_override(o) for o in args.harness_override) or None,
+        harness_overrides=collect_harness_overrides(args.harness_override),
     )
     print(json.dumps(entry, indent=2, sort_keys=True))
     return 0

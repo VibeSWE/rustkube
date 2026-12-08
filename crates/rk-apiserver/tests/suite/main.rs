@@ -5,6 +5,8 @@
 //!   claim-template type meta, DaemonSet template generation).
 //! * [`admission_policy_webhooks`] — admission / conversion webhooks over
 //!   real mTLS mock servers and `Validating` / `MutatingAdmissionPolicy`.
+//! * [`admission_prefetch`] — admission snapshot reads follow each
+//!   plugin's declared state needs (Pod status / resize / ephemeral writes).
 //! * [`admission_psa_quota`] — Pod Security Admission, `ResourceQuota`
 //!   (atomic accounting, no overshoot under concurrency) and `LimitRanger`
 //!   through the REST layer.
@@ -128,6 +130,7 @@
 
 mod admission_n4_w5;
 mod admission_policy_webhooks;
+mod admission_prefetch;
 mod admission_psa_quota;
 mod aggregation;
 mod audit2_meta;

@@ -67,7 +67,7 @@ use crate::bootstrap::{
 };
 use crate::config::{HaClusterConfig, ServerConfig};
 use crate::controllers::{
-    NodeHealthOwner, RbacSnapshotPublisher, run_default_sa_controller,
+    NodeHealthOwner, RbacSnapshotPublisher, RbacSnapshotSource, run_default_sa_controller,
     run_device_taint_eviction_controller, run_node_controller_with_join,
     run_rbac_syncer_with_source, run_resourceclaim_controller,
 };
@@ -271,6 +271,45 @@ impl Drop for LeadingGuard {
     }
 }
 
+/// The HA RBAC syncer's snapshot source: `store`, plus the
+/// `--fault-rbac-publish-delay-ms` chaos hook
+/// ([`HaClusterConfig::fault_rbac_publish_delay`]): every load after the first
+/// returns only `delay` later, so the syncer publishes what it loaded late while this
+/// voter keeps applying newer revisions — a lagging policy publisher (F-042).
+struct HaRbacSource {
+    store: ServerStore,
+    delay: Option<Duration>,
+    loaded_once: AtomicBool,
+}
+
+impl HaRbacSource {
+    fn new(store: &ServerStore, config: &ServerConfig) -> Self {
+        Self {
+            store: store.clone(),
+            delay: config.ha.as_ref().and_then(|h| h.fault_rbac_publish_delay),
+            loaded_once: AtomicBool::new(false),
+        }
+    }
+}
+
+impl RbacSnapshotSource for HaRbacSource {
+    async fn load_snapshot(&self) -> Result<(RbacObjectCache, Revision), ServerError> {
+        let loaded = Box::pin(load_rbac_snapshot_from_store(&self.store)).await;
+        if let Some(delay) = self.delay {
+            if self.loaded_once.swap(true, Ordering::AcqRel) {
+                let rev = loaded.as_ref().map_or(0, |(_, rev)| rev.0);
+                crate::log::warn(
+                    "rbac-syncer",
+                    "fault_publish_delay",
+                    format!("rev={rev} delay_ms={}", delay.as_millis()),
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+        loaded
+    }
+}
+
 /// Inputs for [`run_ha_bringup`].
 pub(crate) struct HaBringupArgs {
     pub(crate) config: ServerConfig,
@@ -450,7 +489,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                     rbac_ready_rx = Some(rx);
                     tasks.spawn(run_rbac_syncer_with_source(
                         store.clone(),
-                        store.clone(),
+                        HaRbacSource::new(&store, &config),
                         Arc::clone(&rbac_publisher),
                         Arc::clone(&rbac_syncer_healthy),
                         Some(tx),
@@ -481,7 +520,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         rbac_ready_rx = Some(rx);
         tasks.spawn(run_rbac_syncer_with_source(
             store.clone(),
-            store.clone(),
+            HaRbacSource::new(&store, &config),
             Arc::clone(&rbac_publisher),
             Arc::clone(&rbac_syncer_healthy),
             Some(tx),
@@ -950,7 +989,9 @@ const RBAC_PREFIXES: [&[u8]; 4] = [
 
 /// Linearizable RBAC freshness barrier (plus the initial admission configuration
 /// gate) for the requests an HA voter authorizes only against current policy:
-/// mutations and connect / upgrade subresources (Astra R1/R2 of `three-node-ha`).
+/// mutations and connect / upgrade subresources (Astra R1/R2 of `three-node-ha`),
+/// and — barrier only, [`Self::ensure_rbac_fresh`] — every RBAC-authorized read,
+/// new watch and impersonated request (F-042).
 ///
 /// A follower's RBAC snapshot follows its own (possibly lagging) apply stream, and a
 /// write it forwards is staged by the leader without re-authorization: authorizing it
@@ -1032,6 +1073,16 @@ impl RbacFreshness {
     /// established in time.
     pub(crate) async fn ensure_fresh(&self) -> Result<(), &'static str> {
         self.admission_ready()?;
+        self.ensure_rbac_fresh().await
+    }
+
+    /// The RBAC half of [`Self::ensure_fresh`] (no admission gate): the barrier every
+    /// RBAC-authorized read, new watch and impersonated read passes (F-042). `Ok`
+    /// when the published snapshot already covers the read index (the fast path:
+    /// one ReadIndex, no store scan); else it is certified or reloaded here, never
+    /// waiting for the (possibly lagging) RBAC syncer; `Err` (answer `503`) when
+    /// that cannot be established in [`RBAC_FRESH_TIMEOUT`].
+    pub(crate) async fn ensure_rbac_fresh(&self) -> Result<(), &'static str> {
         // Leader and follower alike: a quorum-backed ReadIndex, never an unverified
         // local leadership hint (a partitioned ex-leader must not admit stale policy).
         tokio::time::timeout(RBAC_FRESH_TIMEOUT, self.barrier())

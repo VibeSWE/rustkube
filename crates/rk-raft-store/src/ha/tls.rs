@@ -522,6 +522,48 @@ fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<(Dialed, b
     Ok(((s, fwd), wal_v3))
 }
 
+/// A dialed connection idle at least this long is probed for a peer close before the
+/// next batch is written ([`peer_closed`]). Busy replication streams skip the probe; idle
+/// ones (follower to follower: only election traffic) always pay it.
+const STALE_PROBE_IDLE: Duration = Duration::from_millis(100);
+
+/// `true` when the peer closed or reset a dialed connection (F-053).
+///
+/// The dialed direction is write-only, so nothing ever reads the peer's FIN /
+/// `close_notify` after it exits: the next `write_all` still succeeds into the kernel
+/// buffer of the dead socket and the frame is silently lost (only the write after it
+/// fails). Followers talk to each other only to vote, so after any peer restart the
+/// first (pre-)vote or grant between two survivors vanished and the round waited a
+/// whole re-randomized election timeout (2-4 s) for its retry: leader failover blew the
+/// 5 s budget. A non-blocking read drains whatever the peer sent (TLS session tickets;
+/// the acceptor never sends application data) and reports EOF, `close_notify`, a reset
+/// or a TLS error as closed; `WouldBlock` means alive.
+fn peer_closed(s: &mut ClientStream) -> bool {
+    if s.sock.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let mut sink = [0u8; 512];
+    let closed = loop {
+        match s.conn.read_tls(&mut s.sock) {
+            Ok(0) => break true,
+            Ok(_) => match s.conn.process_new_packets() {
+                Ok(st) if st.peer_has_closed() => break true,
+                Ok(st) if st.plaintext_bytes_to_read() > 0 => {
+                    if s.conn.reader().read(&mut sink).is_err() {
+                        break true;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break true,
+            },
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break false,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break true,
+        }
+    };
+    closed || s.sock.set_nonblocking(false).is_err()
+}
+
 fn close(mut s: ClientStream) {
     s.conn.send_close_notify();
     drop(s.flush());
@@ -534,6 +576,7 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
     let mut conn_gen = q.addr_gen.load(Ordering::Acquire);
     let mut backoff = cfg.backoff_min;
     let mut retry_at = Instant::now();
+    let mut last_write = Instant::now();
     let mut out = Vec::new();
     loop {
         let batch: Vec<(Vec<u8>, bool)> = {
@@ -566,6 +609,14 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
         }
         if batch.is_empty() {
             continue;
+        }
+        if last_write.elapsed() >= STALE_PROBE_IDLE
+            && conn.as_mut().is_some_and(|(s, _)| peer_closed(s))
+        {
+            // The peer went away since our last frame (e.g. it restarted): redial now
+            // instead of losing this batch in the dead socket.
+            q.wal_v3.store(false, Ordering::Release);
+            conn = None;
         }
         if conn.is_none() {
             if Instant::now() < retry_at {
@@ -616,6 +667,7 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
         let ok = conn
             .as_mut()
             .is_some_and(|(s, _)| s.write_all(&out).and_then(|()| s.flush()).is_ok());
+        last_write = Instant::now();
         if ok {
             inner.counters.sent.fetch_add(written, Ordering::Relaxed);
         } else {

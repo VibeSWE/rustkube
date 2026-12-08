@@ -322,6 +322,39 @@ class AnalyzeTest(unittest.TestCase):
                 self._write(out, sl, {self.IDS[0]: "passed", self.IDS[3]: "failed"})
             self.assertTrue(self._analyze(nb, tools, out, mode="partial").startswith("INCOMPLETE=notrun-2 "))
 
+    def test_negative_focus_matching_nothing_is_incomplete_not_green(self) -> None:
+        # F-055: a FOCUS typo selects no ledger id and ginkgo ran nothing: never PASS=0 RAN=0 REGRESSIONS=0.
+        with tempfile.TemporaryDirectory() as d:
+            meta = "SLICES=s00 s01\nTOPOLOGY=two-node\nFOCUS=nomatch-typo\n"
+            nb, tools, out = self._setup(pathlib.Path(d), meta=meta,
+                                         slices={"s00": self.IDS[:2], "s01": self.IDS[2:]})
+            for sl in ("s00", "s01"):
+                self._write(out, sl, {i: "skipped" for i in self.IDS})
+            line = self._analyze(nb, tools, out, mode="partial")
+            self.assertTrue(line.startswith("INCOMPLETE=scope-empty "), line)
+            self.assertNotIn("REGRESSIONS=", line)
+            self.assertEqual(set(self._statuses(out).values()), {"unscheduled"})
+        # The same for a slice-partial run that names no slice.
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d), meta="SLICES=\n")
+            self.assertTrue(self._analyze(nb, tools, out, mode="partial").startswith("INCOMPLETE=scope-empty "))
+
+    def test_negative_focus_container_match_failure_is_a_regression(self) -> None:
+        # F-055: ginkgo matches FOCUS against the container + leaf name, so it can run (and fail) a spec
+        # whose ledger id the analyzer's search misses. That spec is in scope: its failure is a
+        # regression (it is in the pass ledger), never "unscheduled" in a complete run.
+        with tempfile.TemporaryDirectory() as d:
+            meta = "SLICES=s00 s01\nTOPOLOGY=two-node\nFOCUS=" + re.escape(self.IDS[0]) + "\n"
+            nb, tools, out = self._setup(pathlib.Path(d), meta=meta,
+                                         slices={"s00": self.IDS[:2], "s01": self.IDS[2:]})
+            cases = {self.IDS[0]: "passed", self.IDS[1]: "skipped", self.IDS[2]: "failed", self.IDS[3]: "skipped"}
+            for sl in ("s00", "s01"):
+                self._write(out, sl, cases)
+            self.assertEqual(self._analyze(nb, tools, out, mode="partial"), "PASS=1 RAN=2 REGRESSIONS=1 NEW=1")
+            st = self._statuses(out)
+            self.assertEqual([st[i] for i in self.IDS], ["passed", "unscheduled", "failed", "unscheduled"])
+            self.assertIn("REGRESSION\ts01\t" + self.IDS[2], (out / "diff.txt").read_text())
+
     def test_multinode_specs_count_on_a_two_node_venue(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)

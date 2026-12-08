@@ -179,4 +179,6 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
   --write-timeout-ms <N>       (`--ha-voter` only) Client write deadline, then 504 (default: 5000)
   --fault-wal-stall-file <PATH>
                                Chaos hook: durable WAL writes block while PATH exists
+  --fault-rbac-publish-delay-ms <N>
+                               Chaos hook: HA RBAC syncer publishes snapshots N ms late
   -V, --version                Show version

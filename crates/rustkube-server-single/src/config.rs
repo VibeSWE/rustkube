@@ -295,6 +295,10 @@ pub struct HaClusterConfig {
     pub election_ticks: u32,
     /// Chaos hook: durable WAL writes block while this file exists.
     pub fault_wal_stall_file: Option<PathBuf>,
+    /// Chaos hook (`--fault-rbac-publish-delay-ms`): the live RBAC syncer publishes
+    /// each snapshot after its first only this long after loading it — a voter whose
+    /// policy publisher lags its own apply stream (the F-042 negative test).
+    pub fault_rbac_publish_delay: Option<Duration>,
     /// `coordination.k8s.io/v1` Lease duration for `kube-controller-manager` & `kube-scheduler`.
     pub lease_duration: Duration,
     /// Monotonic Lease renewal deadline (`< lease_duration`).
@@ -315,6 +319,7 @@ impl Default for HaClusterConfig {
             tick: Duration::from_millis(100),
             election_ticks: crate::ha_voter::DEFAULT_HA_ELECTION_TICKS,
             fault_wal_stall_file: None,
+            fault_rbac_publish_delay: None,
             lease_duration: DEFAULT_HA_LEASE_DURATION,
             renew_deadline: DEFAULT_HA_RENEW_DEADLINE,
             retry_period: DEFAULT_HA_RETRY_PERIOD,
@@ -528,12 +533,20 @@ pub struct ServerConfig {
     pub proxy_bpf_pin_root: PathBuf,
     /// Kubelet container runtime.
     pub runtime: RuntimeMode,
-    /// Optional audit log file (in addition to the in-memory ring). Writes
-    /// RustKube's native JSON-lines audit schema (`AuditRecord::to_json_line`),
-    /// not Kubernetes `audit.k8s.io/v1` `Event`.
+    /// Optional audit log file (in addition to the in-memory ring, if any).
+    /// Writes RustKube's native JSON-lines audit schema
+    /// (`AuditRecord::to_json_line`), not Kubernetes `audit.k8s.io/v1` `Event`.
     pub audit_log_path: Option<PathBuf>,
-    /// In-memory audit ring capacity (most recent events).
+    /// In-memory audit ring capacity (most recent events) when
+    /// [`Self::audit_ring`] is on.
     pub audit_capacity: usize,
+    /// Keep the most recent [`Self::audit_capacity`] audit records in memory
+    /// for `ServerHandle::audit()`. Off by default: nothing in the shipped
+    /// server reads the ring, and with neither the ring nor
+    /// [`Self::audit_log_path`] the per-request audit capture is skipped
+    /// (request metrics are still recorded). An explicit `--audit-capacity`
+    /// and [`Self::for_tests`] turn it on.
+    pub audit_ring: bool,
     /// `automountServiceAccountToken` policy of bootstrapped / controller-created
     /// `default` ServiceAccounts. `true` by default (matching upstream Kubernetes
     /// v1.37.3 `pkg/controller/serviceaccount/serviceaccounts_controller.go`):
@@ -910,6 +923,7 @@ impl ServerConfig {
             },
             audit_log_path: None,
             audit_capacity: 16_384,
+            audit_ring: false,
             automount_default_sa_token: true,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             cni: CniSettings::default(),
@@ -962,7 +976,19 @@ impl ServerConfig {
             allow_volatile: true,
         };
         c.startup_timeout = Duration::from_secs(5);
+        c.audit_ring = true;
         c
+    }
+
+    /// In-memory audit ring capacity handed to `AuditSink::new`: `0` (no
+    /// ring) unless [`Self::audit_ring`] is on.
+    #[must_use]
+    pub const fn audit_ring_capacity(&self) -> usize {
+        if self.audit_ring {
+            self.audit_capacity
+        } else {
+            0
+        }
     }
 
     /// Admin kubeconfig path.

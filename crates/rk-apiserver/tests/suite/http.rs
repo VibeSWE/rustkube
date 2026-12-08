@@ -956,6 +956,113 @@ fn authorization_header_malformed_and_duplicate_fail_closed() {
     });
 }
 
+/// Counts bound-object reads on the real pipeline.
+struct CountingBoundSource {
+    api: Arc<ApiPipeline<MvccCacher>>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl rk_apiserver::BoundObjectSource for CountingBoundSource {
+    fn prefetch<'a>(
+        &'a self,
+        claims: &'a rk_authn::KubernetesClaims,
+    ) -> rk_apiserver::auth::BoundFuture<'a> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        rk_apiserver::BoundObjectSource::prefetch(&*self.api, claims)
+    }
+}
+
+/// SECURITY (real HTTP path): a forged ServiceAccount JWT whose claims name
+/// a real ServiceAccount, or an empty namespace, is the generic upstream
+/// `DefaultUnauthorized` `401` with ZERO bound-object store reads. Before
+/// verify-first ordering the empty-namespace token was answered `404
+/// NotFound` "the server could not find the requested resource" (the
+/// ServiceAccount lookup's scope check) after reading storage unauthenticated.
+#[test]
+fn forged_service_account_jwt_is_generic_401_without_store_reads() {
+    use std::sync::atomic::Ordering;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::common::{SA_ISSUER, call, forged_jwt, json_of, sa_jwt_claims};
+
+    async fn get_version(addr: SocketAddr, token: &str) -> (u16, String) {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /version HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {token}\r\nconnection: close\r\n\r\n"
+        );
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        timeout(T, tcp.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp).to_string();
+        let code = text
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, text)
+    }
+
+    let api = Arc::new(ApiPipeline::new(MvccCacher::new()));
+    let (c, sa) = json_of(call(
+        &api,
+        rk_wire::Method::Post,
+        "/api/v1/namespaces/ns/serviceaccounts",
+        &json!({"metadata": {"name": "sa"}}),
+    ));
+    assert_eq!(c, 201, "{sa}");
+    let sa_uid = sa["metadata"]["uid"].as_str().unwrap().to_owned();
+    let issuer = Arc::new(
+        rk_authn::ServiceAccountTokenAuthenticator::new(
+            SA_ISSUER,
+            Arc::new(rk_authn::SigningKeyRing::new(
+                rk_authn::SigningKey::generate().unwrap(),
+            )),
+        )
+        .unwrap(),
+    );
+    let source = Arc::new(CountingBoundSource {
+        api: Arc::clone(&api),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let authn = ChainAuthenticator::new(
+        rk_authn::AuthenticatorChain::new().with_service_account(Arc::clone(&issuer)),
+        Arc::clone(&source) as Arc<dyn rk_apiserver::BoundObjectSource>,
+    );
+    let valid = issuer
+        .issue_token(
+            &rk_authn::IssueTokenParams::new("ns", "sa", &sa_uid),
+            &rk_authn::SystemClock,
+        )
+        .unwrap()
+        .token;
+    rt().block_on(async {
+        let srv = ApiServer::new(Arc::clone(&api))
+            .with_authenticator(authn)
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+        for token in [
+            forged_jwt(&sa_jwt_claims("", "sa", &sa_uid, None)),
+            forged_jwt(&sa_jwt_claims("ns", "sa", &sa_uid, None)),
+        ] {
+            let (code, text) = get_version(addr, &token).await;
+            assert_eq!(code, 401, "{text}");
+            assert!(text.contains(r#""reason":"Unauthorized""#), "{text}");
+            assert!(text.contains(r#""message":"Unauthorized""#), "{text}");
+        }
+        assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+        let (code, text) = get_version(addr, &valid).await;
+        assert_eq!(code, 200, "{text}");
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+        srv.shutdown().await;
+    });
+}
+
 /// Token authenticator for live HTTP APF tests (`admin-token` -> `system:masters`
 /// exempt; `bob-token` -> regular authenticated user `bob`).
 struct ApfTestAuthn;

@@ -67,6 +67,8 @@ rk-metrics-api.workspace = true
 rk-mvcc-cacher.workspace = true
 rk-proxy.workspace = true
 rk-raft-store.workspace = true
+# F-043: restored data dirs open only through the fail-closed restored-store opener.
+rk-raft-store-snapshot.workspace = true
 rk-scheduler.workspace = true
 rk-store-api.workspace = true
 rk-volume-manager.workspace = true

@@ -32,6 +32,7 @@ use rk_api_core::{
 };
 use rk_api_meta::GroupResource;
 
+use crate::chain::{AdmissionPhase, StateNeeds};
 use crate::error::AdmissionError;
 use crate::lookup::{ClusterStateLookup, ServiceAccountInfo};
 use crate::object::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
@@ -63,6 +64,21 @@ pub const PROJECTED_VOLUME_DEFAULT_MODE: i32 = 0o644;
 
 /// Upstream `k8s.io/apimachinery/pkg/util/rand.alphanums` safe alphabet (27 chars).
 const SAFE_ALPHANUMS: &[u8; 27] = b"bcdfghjklmnpqrstvwxz2456789";
+
+/// The [`StateNeeds`] of `ServiceAccount` in `phase`: the Pod's
+/// `ServiceAccount` on a main-resource Pod `Create` (both phases) and on a
+/// `pods/ephemeralcontainers` `Update` ([`validate`] only).
+#[must_use]
+pub fn state_needs(phase: AdmissionPhase, attrs: &AdmissionAttributes) -> StateNeeds {
+    let create = attrs.operation == AdmissionOperation::Create && !attrs.has_subresource();
+    let ephemeral = phase == AdmissionPhase::Validate
+        && attrs.operation == AdmissionOperation::Update
+        && attrs.subresource_str() == "ephemeralcontainers";
+    StateNeeds {
+        service_account: attrs.is_core_resource("pods") && (create || ephemeral),
+        ..StateNeeds::NONE
+    }
+}
 
 fn should_ignore(attrs: &AdmissionAttributes, obj: &AdmissionObject) -> bool {
     if !attrs.is_core_resource("pods") {

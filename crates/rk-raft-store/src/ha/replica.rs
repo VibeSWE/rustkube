@@ -292,6 +292,11 @@ pub struct HaConfig {
     /// answering `503` (see the module docs). Serving forwarded writes as the leader is
     /// always on; this only controls originating them.
     pub forward_writes: bool,
+    /// Use design-C mark slots from the first watermark on (the explicit format
+    /// transition of `persist`'s module docs). Default `false`: the replica keeps the
+    /// pre-design-C `"HL"` sidecar until it commits its first WAL format-v3 record, so a
+    /// stopped voter can return in place to the pre-design-C release until then (F-050).
+    pub mark_slots_from_start: bool,
 }
 
 impl HaConfig {
@@ -313,6 +318,7 @@ impl HaConfig {
             max_snapshot_raw_bytes: 8 << 30,
             chain_break: ChainBreakPolicy::TruncateToPrefix,
             forward_writes: false,
+            mark_slots_from_start: false,
         }
     }
 
@@ -858,6 +864,9 @@ impl Replica {
         let limits = (writer.max_record_len(), writer.ring_bytes());
         if let Some(floor) = Self::prepare_post_replay(&cfg, &mut base, &mut rec, limits, ckpts)? {
             writer.advance_floor(floor)?;
+        }
+        if cfg.mark_slots_from_start {
+            writer.enable_mark_slots();
         }
         writer.adopt_recovered_tip(&mut rec, ckpts)?;
         let base = Self::clamp_replay_floor(base, writer.wal().durable_index(), ckpts)?;
