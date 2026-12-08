@@ -986,6 +986,22 @@ async fn raw_block_volumes_are_skipped() {
     f.vol.csi.block = true;
     let (report, calls) = f.run(expanded).await;
     f.assert_skipped(&report, &calls);
+
+    // An adopted local-path PV declaring `volumeMode: Block` is skipped too.
+    let adopted_block = |pv: &mut v1::PersistentVolume| {
+        pv.spec.persistent_volume_source.csi = None;
+        pv.spec.persistent_volume_source.host_path = Some(Box::new(v1::HostPathVolumeSource {
+            path: "/var/lib/rancher/k3s/storage/pvc-block_default_data".to_owned(),
+            ..v1::HostPathVolumeSource::default()
+        }));
+        pv.spec.storage_class_name = "local-path".to_owned();
+        pv.spec.volume_mode = Some("Block".to_owned());
+    };
+    let mut f = Fixture::with("1Gi", "2Gi", |_| {}, adopted_block);
+    f.vol.csi.driver = "local.csi.rustkube.io".to_owned();
+    f.vol.csi.volume_handle = f.vol.csi.pv_name.clone();
+    let (report, calls) = f.run(expanded).await;
+    f.assert_skipped(&report, &calls);
 }
 
 #[tokio::test]
@@ -1035,6 +1051,31 @@ async fn rwx_recovery_is_not_repeated_once_this_node_reached_the_target() {
         assert!(calls.is_empty(), "never repeated for the same target");
     }
     assert_eq!(f.memo.applied, Some(qty("2Gi")));
+    assert_eq!(f.status_writes(), 0);
+}
+
+#[tokio::test]
+async fn rwx_catch_up_failure_never_stamps_completed_claim_after_conflict() {
+    // An already-completed RWX claim (status cleared) undergoing node-local
+    // catch-up must never be stamped NodeResizeInfeasible even if the RPC
+    // fails Infeasible while an unrelated update races on the claim.
+    let rwx = |p: &mut v1::PersistentVolumeClaim| {
+        p.spec.access_modes = vec!["ReadWriteMany".to_owned()];
+        p.status.allocated_resources = storage("2Gi");
+        p.status.allocated_resource_statuses = None;
+        p.status.conditions.clear();
+    };
+    let mut f = Fixture::new("2Gi", "2Gi", rwx);
+    f.memo.applied = Some(qty("1Gi"));
+    let race = racing_failure(f.api.clone(), FinalExpandError::Infeasible, |p| {
+        p.status.conditions.push(cond("Custom"));
+    });
+    let (report, calls) = f.run(race).await;
+    assert!(report.is_err(), "{report:?}");
+    assert_eq!(calls, vec![2 * GI]);
+    let after = f.pvc();
+    assert_eq!(resize_status(&after), None);
+    assert_eq!(types(&after), vec!["Custom"]);
     assert_eq!(f.status_writes(), 0);
 }
 

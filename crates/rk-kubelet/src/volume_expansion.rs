@@ -698,8 +698,14 @@ impl<C: RkClient> Job<'_, C> {
                 pv.metadata.uid, self.pv_uid
             )));
         }
+        if pv.spec.volume_mode.as_deref() == Some("Block") || vol.csi.block {
+            return Ok(Err(format!(
+                "persistentvolume {pv_name} is a raw block volume: only filesystem \
+                 volumes are expanded on this node"
+            )));
+        }
         match claim_source(pv_name, &pv) {
-            ClaimSource::Csi(c) if c.block || vol.csi.block => Ok(Err(format!(
+            ClaimSource::Csi(c) if c.block => Ok(Err(format!(
                 "persistentvolume {pv_name} is a raw block volume: only filesystem \
                  volumes are expanded on this node"
             ))),
@@ -788,6 +794,9 @@ impl<C: RkClient> Job<'_, C> {
         x: &Expansion,
         failure: &Failure<'_>,
     ) {
+        if !x.write_status || storage_resize_status(&pvc) != Some(NODE_RESIZE_IN_PROGRESS) {
+            return;
+        }
         for _ in 0..MAX_ATTEMPTS {
             let infeasible = failure.infeasible_on(&pvc, x);
             let next = mark_node_expansion_failed(&pvc, failure.message, infeasible, self.now);
@@ -799,7 +808,9 @@ impl<C: RkClient> Job<'_, C> {
                 return;
             };
             let plan = plan_node_expansion(&fresh, &pv, self.vol.read_only, applied);
-            if !same_expansion(&plan, x) {
+            if !same_expansion(&plan, x)
+                || storage_resize_status(&fresh) != Some(NODE_RESIZE_IN_PROGRESS)
+            {
                 return;
             }
             pvc = fresh;

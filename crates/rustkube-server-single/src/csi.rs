@@ -1263,13 +1263,13 @@ mod tests {
             })),
         }];
         let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
-        let grow = |secrets: BTreeMap<String, String>| {
+        let grow = |bytes: i64, secrets: BTreeMap<String, String>| {
             let m = Arc::clone(&mgr);
-            blocking(move || m.expand_csi("uid-grow", "data", GI2, &secrets))
+            blocking(move || m.expand_csi("uid-grow", "data", bytes, &secrets))
         };
 
         // Not published yet: retryable, no RPC.
-        let early = grow(BTreeMap::new()).await;
+        let early = grow(GI2, BTreeMap::new()).await;
         assert!(early.is_err(), "unpublished volume: {early:?}");
         assert!(driver.expand_requests().is_empty());
 
@@ -1281,7 +1281,7 @@ mod tests {
         let m = Arc::clone(&mgr);
         let supported = blocking(move || m.csi_expand_supported("uid-grow", "data")).await;
         assert!(supported.expect("capability"), "EXPAND_VOLUME advertised");
-        let out = grow(secrets.clone()).await;
+        let out = grow(GI2, secrets.clone()).await;
         assert_eq!(out.expect("expand"), CsiExpandOutcome::Expanded);
         let stage = driver.stage_requests().pop().expect("stage request");
         let publish = driver.publish_requests().pop().expect("publish request");
@@ -1318,7 +1318,9 @@ mod tests {
         assert_eq!(req.secrets, secrets, "nodeExpandSecretRef secrets");
 
         // Final vs retryable gRPC codes (upstream isFinalError / inUseError /
-        // isInfeasibleError).
+        // isInfeasibleError). Request a larger target (3 GiB) so the
+        // per-handle applied-size cache does not short-circuit the RPC.
+        const GI3: i64 = 3 * 1024 * 1024 * 1024;
         for (code, want) in [
             (
                 Code::FailedPrecondition,
@@ -1329,7 +1331,7 @@ mod tests {
             (Code::Unavailable, None),
         ] {
             driver.inject(NODE_EXPAND_VOLUME, Fault::Fail(code, "boom".to_owned()));
-            let got = grow(BTreeMap::new()).await;
+            let got = grow(GI3, BTreeMap::new()).await;
             match (want, &got) {
                 (Some(class), Ok(CsiExpandOutcome::Failed { class: c, message })) => {
                     assert_eq!(*c, class, "{code:?}");
@@ -1344,7 +1346,7 @@ mod tests {
         blocking(move || m.teardown("uid-grow"))
             .await
             .expect("teardown");
-        let gone = grow(BTreeMap::new()).await;
+        let gone = grow(GI3, BTreeMap::new()).await;
         assert!(gone.is_err(), "torn-down volume: {gone:?}");
         assert_eq!(driver.expand_requests().len(), 5);
         csi.shutdown();
