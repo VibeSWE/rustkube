@@ -450,23 +450,45 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
 
     // 4. Re-import the identity etcd snapshot back through `migrate import-snapshot`
     //    to confirm complete structural/codec compatibility in both directions.
+    //    The RustKube-provisioned volume was exported as a classless `local` PV
+    //    (`Retain`), which the D-7b local-path adoption precheck cannot adopt: the
+    //    plain re-import fails closed (exit 6) naming it and writes nothing.
     let reimport_dir = root.join("reimport");
-    let imp = cli(&[
-        "migrate",
-        "import-snapshot",
-        s(&etcd_id),
-        "--data-dir",
-        s(&reimport_dir),
-        "--unsafe-allow-volatile",
-        "-o",
-        "json",
-    ]);
+    let reimport = |extra: &[&str]| {
+        let mut args = vec![
+            "migrate",
+            "import-snapshot",
+            s(&etcd_id),
+            "--data-dir",
+            s(&reimport_dir),
+            "--unsafe-allow-volatile",
+            "-o",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        cli(&args)
+    };
+    let refused = reimport(&[]);
+    assert_eq!(refused.code, 6, "reimport stdout={}", refused.stdout);
+    assert!(
+        refused.stdout.contains("pv_adoption_issues") && refused.stdout.contains("pvc-rk-0"),
+        "the refusal names the non-adoptable PV: {}",
+        refused.stdout
+    );
+    assert!(
+        !reimport_dir.join("store").exists(),
+        "a refused re-import writes nothing"
+    );
+    //    With --skip-rejects everything imports and the PV stays reported.
+    let imp = reimport(&["--skip-rejects"]);
     assert_eq!(imp.code, 0, "reimport stdout={}", imp.stdout);
     let ij: Value = serde_json::from_str(&imp.stdout).unwrap();
     assert_eq!(ij["ok"], true);
     assert_eq!(ij["builtin_objects"], 7);
     assert_eq!(ij["custom_resources"], 1);
     assert_eq!(ij["rejected"], 0);
+    assert_eq!(ij["pv_adoption_issues"][0]["name"], "pvc-rk-0", "{ij}");
+    assert_eq!(ij["pv_adoption_issues"][0]["source_form"], "local", "{ij}");
 }
 
 #[test]
