@@ -1925,6 +1925,8 @@ fn patch_rv(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
     /// F-075 repro: the shipped single-node store uses the cacher's default ring budget.
     #[test]
     fn f075_shipped_store_uses_the_default_ring_budget() {
@@ -1935,8 +1937,6 @@ mod tests {
             "F-075: shipped ring budget"
         );
     }
-
-    #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
     use std::cell::Cell;
     use std::rc::Rc;
