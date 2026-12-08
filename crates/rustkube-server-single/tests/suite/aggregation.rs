@@ -32,7 +32,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
-use super::{raw_https_exchange, raw_https_post_json};
+use super::{raw_https_exchange, raw_https_http1_write, raw_https_post_json};
 use rustkube_server_single::{ServerConfig, SingleNodeServer, StorageMode};
 
 const GROUP: &str = "wardle.example.com";
@@ -199,6 +199,22 @@ async fn start_extension(ip: IpAddr, front_proxy_ca_pem: &str) -> Extension {
                                     r#"{{"kind":"FlunderList","apiVersion":"{GROUP}/{VERSION}","metadata":{{}},"items":[{{"metadata":{{"name":"from-extension"}}}}]}}"#
                                 ),
                             )
+                        } else if path == "/apis/metrics.k8s.io/v1beta1" {
+                            (
+                                200,
+                                r#"{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"metrics.k8s.io/v1beta1","resources":[{"name":"pods","singularName":"","namespaced":true,"kind":"PodMetrics","verbs":["get","list"]}]}"#.to_owned(),
+                            )
+                        } else if path == "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods/p1"
+                        {
+                            (
+                                200,
+                                r#"{"kind":"PodMetrics","apiVersion":"metrics.k8s.io/v1beta1","metadata":{"name":"p1","namespace":"default"},"containers":[]}"#.to_owned(),
+                            )
+                        } else if path == "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods" {
+                            (
+                                200,
+                                r#"{"kind":"PodMetricsList","apiVersion":"metrics.k8s.io/v1beta1","metadata":{},"items":[{"metadata":{"name":"p1","namespace":"default"},"containers":[]}]}"#.to_owned(),
+                            )
                         } else {
                             (404, r#"{"kind":"Status","apiVersion":"v1","status":"Failure","code":404}"#.to_owned())
                         };
@@ -315,6 +331,7 @@ async fn get_json(addr: SocketAddr, ca: &str, admin: (&str, &str), path: &str) -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn apiregistration_served_with_extension_auth_configmap_and_remote_proxy() {
     let dir = TempDir::new().unwrap();
     let mut cfg = ServerConfig::for_tests(dir.path());
@@ -563,6 +580,199 @@ async fn apiregistration_served_with_extension_auth_configmap_and_remote_proxy()
                     || h.starts_with("x-remote-extra-authentication.")
             }),
             "unexpected x-remote-* header forwarded: {hit:?}"
+        );
+
+        // R5 P1 rule 4 (shipped aggregation proxy `apiVersion` + selectors +
+        // `metrics.k8s.io` named `?watch=true` via registered APIService):
+        // 1. Proxied collection forwards `apiVersion`, `labelSelector`, and
+        //    `fieldSelector` into the shipped server's authorizer.
+        let (code, list) = get_json(
+            addr,
+            &ca,
+            admin,
+            &format!(
+                "/apis/{GROUP}/{VERSION}/namespaces/default/flunders?labelSelector=app%3Dweb&fieldSelector=metadata.name%3Df1"
+            ),
+        )
+        .await;
+        assert_eq!(code, 200, "{list}");
+        let audit_records = handle.audit().snapshot();
+        assert!(
+            audit_records.iter().any(|r| r.api_group == GROUP
+                && r.api_version == VERSION
+                && r.resource == "flunders"
+                && r.verb == "list"
+                && r.label_selector == "app=web"
+                && r.field_selector == "metadata.name=f1"),
+            "shipped aggregation proxy must forward apiVersion and selectors to authorizer: {audit_records:?}"
+        );
+
+        // 2. Take over `v1beta1.metrics.k8s.io` (pre-registered as a local
+        //    `onstart` APIService by the built-in metrics API) with the same
+        //    extension server and verify named `?watch=true` keeps verb `get`
+        //    (not `watch`) while collection requests forward selectors.
+        let metrics_apiservice_path =
+            "/apis/apiregistration.k8s.io/v1/apiservices/v1beta1.metrics.k8s.io";
+        let (code, mut metrics_api) = get_json(addr, &ca, admin, metrics_apiservice_path).await;
+        if code == 200 {
+            metrics_api["spec"]["service"] =
+                serde_json::json!({"namespace": NS, "name": SVC, "port": 443});
+            metrics_api["spec"]["caBundle"] = serde_json::json!(base64(ext_ca.as_bytes()));
+            let (put_code, put_out) = raw_https_http1_write(
+                addr,
+                "PUT",
+                metrics_apiservice_path,
+                "application/json",
+                &ca,
+                Some(admin),
+                &metrics_api.to_string(),
+            )
+            .await;
+            assert_eq!(put_code, 200, "PUT {metrics_apiservice_path}: {put_out}");
+        } else {
+            post(
+                "/apis/apiregistration.k8s.io/v1/apiservices",
+                format!(
+                    r#"{{"apiVersion":"apiregistration.k8s.io/v1","kind":"APIService","metadata":{{"name":"v1beta1.metrics.k8s.io"}},"spec":{{"group":"metrics.k8s.io","version":"v1beta1","service":{{"namespace":"{NS}","name":"{SVC}","port":443}},"caBundle":"{}","groupPriorityMinimum":100,"versionPriority":100}}}}"#,
+                    base64(ext_ca.as_bytes())
+                ),
+            )
+            .await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let (mstatus, mreason) = loop {
+            let got = available(addr, &ca, admin, "v1beta1.metrics.k8s.io").await;
+            if got.0 == "True" && got.1 == "Passed" {
+                break got;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "v1beta1.metrics.k8s.io never became Available=True/Passed: {got:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        assert_eq!((mstatus.as_str(), mreason.as_str()), ("True", "Passed"));
+        for (sa, verbs) in [
+            ("metrics-get", r#"["get"]"#),
+            ("metrics-list", r#"["list"]"#),
+        ] {
+            post(
+                "/api/v1/namespaces/default/serviceaccounts",
+                format!(
+                    r#"{{"apiVersion":"v1","kind":"ServiceAccount","metadata":{{"name":"{sa}"}}}}"#
+                ),
+            )
+            .await;
+            post(
+                "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
+                format!(
+                    r#"{{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{{"name":"r5-{sa}"}},"rules":[{{"apiGroups":["metrics.k8s.io"],"resources":["pods"],"verbs":{verbs}}}]}}"#
+                ),
+            )
+            .await;
+            post(
+                "/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings",
+                format!(
+                    r#"{{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{{"name":"r5-{sa}"}},"roleRef":{{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"r5-{sa}"}},"subjects":[{{"kind":"ServiceAccount","name":"{sa}","namespace":"default"}}]}}"#
+                ),
+            )
+            .await;
+        }
+        let mut metrics_bearers = Vec::new();
+        for sa in ["metrics-get", "metrics-list"] {
+            let (code, body) = raw_https_post_json(
+                addr,
+                &format!("/api/v1/namespaces/default/serviceaccounts/{sa}/token"),
+                &ca,
+                Some(admin),
+                r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+            )
+            .await;
+            assert_eq!(code, 201, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            metrics_bearers.push(format!("Bearer {}", v["status"]["token"].as_str().unwrap()));
+        }
+        let metrics_get_bearer = metrics_bearers.remove(0);
+        let metrics_list_bearer = metrics_bearers.remove(0);
+
+        // Named `?watch=true` as `get`-only SA -> 200 PodMetrics (verb `get`).
+        let (code, _, body) = raw_https_exchange(
+            addr,
+            "GET",
+            "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods/p1?watch=true",
+            &ca,
+            None,
+            &[
+                ("accept", "application/json"),
+                ("authorization", &metrics_get_bearer),
+            ],
+        )
+        .await
+        .unwrap();
+        let pm: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            code, 200,
+            "named metrics ?watch=true must proxy as get: {pm}"
+        );
+        assert_eq!(pm["kind"], "PodMetrics", "{pm}");
+
+        // Collection `?watch=true` as `get`-only SA -> 403 (`watch`, not `get`).
+        let (code, _, body) = raw_https_exchange(
+            addr,
+            "GET",
+            "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods?watch=true",
+            &ca,
+            None,
+            &[
+                ("accept", "application/json"),
+                ("authorization", &metrics_get_bearer),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            code,
+            403,
+            "collection metrics ?watch=true must deny get-only SA: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // Collection list with selectors as `list`-only SA -> 200 + audit sees
+        // `apiVersion = "v1beta1"`, `labelSelector = "app=web"`, `fieldSelector = "metadata.name=p1"`.
+        let (code, _, body) = raw_https_exchange(
+            addr,
+            "GET",
+            "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods?labelSelector=app%3Dweb&fieldSelector=metadata.name%3Dp1",
+            &ca,
+            None,
+            &[
+                ("accept", "application/json"),
+                ("authorization", &metrics_list_bearer),
+            ],
+        )
+        .await
+        .unwrap();
+        let pml: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(code, 200, "collection metrics list must succeed: {pml}");
+        assert_eq!(pml["kind"], "PodMetricsList", "{pml}");
+
+        let audit_records = handle.audit().snapshot();
+        assert!(
+            audit_records.iter().any(|r| r.api_group == "metrics.k8s.io"
+                && r.api_version == "v1beta1"
+                && r.resource == "pods"
+                && r.name == "p1"
+                && r.verb == "get"),
+            "named metrics ?watch=true must audit verb get with apiVersion v1beta1: {audit_records:?}"
+        );
+        assert!(
+            audit_records.iter().any(|r| r.api_group == "metrics.k8s.io"
+                && r.api_version == "v1beta1"
+                && r.resource == "pods"
+                && r.verb == "list"
+                && r.label_selector == "app=web"
+                && r.field_selector == "metadata.name=p1"),
+            "collection metrics list must forward apiVersion and selectors to authorizer: {audit_records:?}"
         );
 
         // Backing endpoints disappear: `Available=False`, requests `503`.

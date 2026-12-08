@@ -3203,6 +3203,10 @@
   - mixed-version quorum works
   - downgrade after upgrade preserves data
   - format version recorded in every segment
+  - 'Mixed-version quorum proof (policy 20): `tools/upgrade-rollback-format/run.sh --mixed-quorum` passes with `counts_for_gate: true` on the release-candidate pair (previous RC as N, this RC as N+1): old and new voters in one quorum, a write over 1 MiB that forces a WAL format-v3 segment, SIGKILL of the leader, a downgrade of every voter and a roll-forward, with every acknowledged write read back from a client on every voter (zero acknowledged writes lost).'
+  - 'The single-node run passes `--mixed-quorum-report` for the same N / N+1 sha256s and reports `counts_for_gate: true`; a report for other binaries never counts.'
+  - 'Last safe rollback point recorded in the RC notes: N serves a data dir only while every voter holds format-v2 WAL segments (before the first write over 1 MiB on N+1). After that N refuses to start on any voter holding a v3 segment, with a non-zero exit, an actionable message and the store byte-identical; rolling back then means N+1 or later, or the K3s rollback path (ops-cutover-rehearsal), never a pre-v3 RustKube.'
+  - 'F-022 fixed: in a mixed quorum a write over 1 MiB gets a clean refusal (`413`/`503` with a reason) until every voter in the configuration advertises WAL v3 support, no follower replica stops silently, and an old follower that cannot apply an entry reports the reason in its log and `/readyz`. The mixed-quorum harness carries the negative case as its regression test.'
   effort: M
   dogfood: homelab-cluster
   proposed_by:
@@ -3323,6 +3327,15 @@
   - existing SA tokens still validate
   - rollback to K3s completes within the drill time
   - rollback to K3s rehearsed after new writes have landed on RustKube
+  - 'Rollback RPO = 0 (policy 20): every API write and every volume write RustKube acknowledged survives the rollback to K3s, proven from a client: identifiable API objects (ConfigMap, Secret, a CR, a PVC created on RustKube, an RBAC binding, a ServiceAccount token minted on RustKube) and identifiable app records on a local-path volume AND a SeaweedFS volume, all written after cutover and all read back unchanged on K3s.'
+  - 'Rollback RTO <= 15 min, timed from the writer fence to the last client verification passing.'
+  - 'RPO and RTO are proven with `tools/rollback-rehearsal`: `seed` on RustKube after cutover (API objects plus app records on a local-path PVC and a SeaweedFS PVC), `fence` when the writer fence starts, `verify` on K3s after the restore (same uids and payloads, byte-identical records, the RustKube-minted token passes a K3s TokenReview, RTO in budget). Its report must have counts_for_gate true.'
+  - 'Writer fence first: node agents are stopped (workloads end, volume writers flush and exit; no API object is changed to do it, so no scale-to-zero comes back on K3s), then the RustKube API stops accepting writes and a consistent RustKube snapshot is taken at the fence revision. Every write acknowledged before the fence is in that snapshot; nothing is acknowledged after it.'
+  - 'API objects return through an export of that snapshot into a K3s-restorable etcd snapshot (`/registry` keys in upstream storage encoding, uids / resourceVersions / owner references preserved), restored with the K3s cluster-reset restore on retained K3s server data. RustKube-only keys (bootstrap markers, allocator state, leader leases, Events) are not exported; Secrets are decrypted from RustKube KMS and written in the form the K3s secrets-encryption config expects; served-version conversions (e.g. ClusterTrustBundle, HorizontalPodAutoscaler) are exported in the version K3s stores. Re-applying a delta with kubectl (new uids) does not count.'
+  - 'Volume identity: adopted local-path volumes go back as their original `rancher.io/local-path` PVs on the same directory; volumes provisioned by `local.csi.rustkube.io` after cutover are exported as `local` PVs with the same node affinity and directory (Retain), so the bound PVC keeps its data. SeaweedFS PVs keep their driver, volume handle and filer path, and no SeaweedFS master, volume or filer data dir is re-initialised.'
+  - 'Credentials: the cluster CA and SA signing keys are shared by both control planes, so existing kubeconfigs, SA tokens issued on either side and the K3s node token keep working; operator credentials and certificates created on RustKube come back as Secrets in the export. A token minted on RustKube validates on K3s after rollback.'
+  - 'Rolling-upgrade runbook rule until F-022 is fixed: no write over 1 MiB while a RustKube rolling upgrade is in progress (a mixed quorum stops the old follower on it), and no RustKube binary rollback past the first WAL v3 segment (see test-upgrade-rollback-format).'
+  - 'The export tool is developed and tested only against a disposable test K3s; using it on the homelab is part of the cutover and needs an explicit user go.'
   - 'external volume data (SeaweedFS, local-path) and operator credentials backed up separately: an etcd snapshot does not cover them'
   - 'A fresh full backup within 24 h before the rehearsal: a K3s etcd snapshot, server TLS/token/config, and every local-path PV. It is encrypted, copied off-site and checked with `rclone check`, and an `ops-k3s-restore-drill` re-run passes on that snapshot.'
   effort: L

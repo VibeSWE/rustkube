@@ -1832,3 +1832,227 @@ async fn ha_zero_ttl_event_survives_failover_to_positive_ttl_voter() {
     s2.unwrap();
     s3.unwrap();
 }
+
+/// Parses a JSON watch stream body (one `{"type", "object"}` event per line).
+fn watch_events(body: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for line in body.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str(line) {
+            Ok(v) => out.push(v),
+            Err(e) => panic!("watch line {line:?}: {e}"),
+        }
+    }
+    out
+}
+
+/// Whether `ev` is the KEP-3157 `k8s.io/initial-events-end` bookmark.
+fn is_initial_events_end(ev: &Value) -> bool {
+    ev["type"] == "BOOKMARK"
+        && ev["object"]["metadata"]["annotations"]["k8s.io/initial-events-end"] == "true"
+}
+
+/// The decimal `metadata.resourceVersion` of a watch event's object.
+fn event_rv(ev: &Value) -> u64 {
+    ev["object"]["metadata"]["resourceVersion"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("event without a resourceVersion: {ev}"))
+}
+
+/// P1 cutover (HA watch-RV regression): a follower that has applied and
+/// served revision `R` is `SIGKILL`ed (no graceful shutdown, so its durable
+/// WAL commit hint may trail `R`) and restarted on the same `--data-dir`.
+/// The FIRST successful `resourceVersion`-unset watch it serves (plain and
+/// `sendInitialEvents=true`) must start at a revision `>= R`: its initial
+/// `ADDED` set contains every object committed up to `R`, and no bookmark
+/// carries a revision below `R`. `resourceVersion=0` keeps working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ha_sigkilled_follower_unset_rv_watch_never_regresses_below_served_rv() {
+    const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    const WRITES: usize = 24;
+
+    let mut cluster = HaCluster::start();
+    let kc_deadline = Instant::now() + Duration::from_secs(15);
+    while !cluster.data_dirs[&1].join("admin.kubeconfig").exists() {
+        assert!(
+            Instant::now() < kc_deadline,
+            "node-1 admin.kubeconfig not written"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kc = cluster.load_admin_kubeconfig(1);
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let leader = Box::pin(wait_ha_ready(&cluster, &kc, |_| async {})).await;
+    let follower = [1u64, 2, 3].into_iter().find(|&id| id != leader).unwrap();
+    let (leader_addr, follower_addr) = (cluster.api_addrs[&leader], cluster.api_addrs[&follower]);
+
+    // 1. Advance the cluster to revision `R` with a burst of writes.
+    let mut names = Vec::new();
+    let mut r = 0u64;
+    for i in 0..WRITES {
+        let name = format!("rv-floor-{i}");
+        let body = serde_json::to_vec(&json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": name, "namespace": "default" },
+            "data": { "i": i.to_string() }
+        }))
+        .unwrap();
+        let (code, _, out) = https_call(
+            leader_addr,
+            "POST",
+            CMS,
+            &kc.ca_cert_pem,
+            creds,
+            None,
+            Some(&body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 201, "create {name}: {out}");
+        let o: Value = serde_json::from_str(&out).unwrap();
+        let rv: u64 = o["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        r = r.max(rv);
+        names.push(name);
+    }
+
+    // 2. The follower applies and serves `R` (linearizable LIST + an unset-RV
+    //    watch) before it is killed.
+    let (code, _, out) = https_call(
+        follower_addr,
+        "GET",
+        CMS,
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "follower LIST: {out}");
+    let list: Value = serde_json::from_str(&out).unwrap();
+    let served: u64 = list["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(served >= r, "follower LIST served {served} < R={r}");
+    let pre = format!("{CMS}?watch=true&timeoutSeconds=1");
+    let (code, _, out) = https_call(
+        follower_addr,
+        "GET",
+        &pre,
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "pre-kill follower watch: {out}");
+    assert!(
+        watch_events(&out).iter().any(|e| event_rv(e) >= r),
+        "pre-kill follower watch did not serve R={r}: {out}"
+    );
+
+    // 3. SIGKILL the follower and restart it on its persisted data dir.
+    cluster.kill_node(follower);
+    let child = cluster.spawn_voter(follower);
+    cluster.procs.insert(follower, child);
+
+    // 4. The FIRST successful unset-RV watch(es) the restarted follower serves.
+    let plain = format!("{CMS}?watch=true&timeoutSeconds=1");
+    let watch_list = format!(
+        "{CMS}?watch=true&timeoutSeconds=1&sendInitialEvents=true\
+         &resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true"
+    );
+    let any_rv = format!("{CMS}?watch=true&timeoutSeconds=1&resourceVersion=0");
+    for (label, path) in [("plain", &plain), ("watchlist", &watch_list)] {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let out = loop {
+            let res = https_call(
+                follower_addr,
+                "GET",
+                path,
+                &kc.ca_cert_pem,
+                creds,
+                None,
+                None,
+            )
+            .await;
+            match res {
+                Ok((200, _, out)) => break out,
+                // Not serving yet (still booting / not ready): retry. Only the
+                // first successful response is asserted on.
+                Ok((code, _, out)) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{label}: restarted follower never served the watch ({code}): {out}"
+                    );
+                }
+                Err(e) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{label}: restarted follower unreachable: {e}"
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let events = watch_events(&out);
+        let added: Vec<&str> = events
+            .iter()
+            .filter(|e| e["type"] == "ADDED")
+            .filter_map(|e| e["object"]["metadata"]["name"].as_str())
+            .collect();
+        for name in &names {
+            assert!(
+                added.contains(&name.as_str()),
+                "{label}: initial ADDED set after restart is missing {name} \
+                 (snapshot below R={r}): {added:?}"
+            );
+        }
+        let max_added = events
+            .iter()
+            .filter(|e| e["type"] == "ADDED")
+            .map(event_rv)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_added >= r,
+            "{label}: initial ADDED max RV {max_added} < R={r}"
+        );
+        for b in events.iter().filter(|e| e["type"] == "BOOKMARK") {
+            assert!(
+                event_rv(b) >= r,
+                "{label}: bookmark below the pre-restart revision R={r}: {b}"
+            );
+        }
+        if label == "watchlist" {
+            let end = events.iter().any(is_initial_events_end);
+            assert!(end, "watchlist: no initial-events-end bookmark: {out}");
+        }
+    }
+
+    // 5. `resourceVersion=0` ("any") still works on the restarted follower.
+    let (code, _, out) = https_call(
+        follower_addr,
+        "GET",
+        &any_rv,
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "RV=0 watch on restarted follower: {out}");
+    assert!(
+        watch_events(&out).iter().any(|e| e["type"] == "ADDED"),
+        "RV=0 watch must stream the local snapshot: {out}"
+    );
+}

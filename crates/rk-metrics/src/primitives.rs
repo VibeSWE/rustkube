@@ -159,6 +159,14 @@ impl<const SHARDS: usize> ShardedCounter<SHARDS> {
             .iter()
             .fold(0u64, |total, shard| total.wrapping_add(shard.get()))
     }
+
+    /// Resets all shards to zero.
+    #[inline]
+    pub fn reset(&self) {
+        for shard in &self.shards {
+            shard.reset();
+        }
+    }
 }
 
 /// Packed 8-byte signed integer gauge.
@@ -219,6 +227,12 @@ impl Gauge {
         self.0.load(Ordering::Relaxed)
     }
 
+    /// Resets the gauge to zero.
+    #[inline]
+    pub fn reset(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
     /// Increments the gauge now and returns an RAII guard that decrements it on drop.
     #[inline]
     #[must_use]
@@ -266,6 +280,12 @@ impl FloatGauge {
     #[must_use]
     pub fn get(&self) -> f64 {
         f64::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Resets the float gauge to `0.0`.
+    #[inline]
+    pub fn reset(&self) {
+        self.0.store(0, Ordering::Relaxed);
     }
 }
 
@@ -649,6 +669,16 @@ impl<const N: usize> Histogram<N> {
             && self.inf.load(Ordering::Relaxed) == 0
     }
 
+    /// Resets all bucket counts and `_sum` to zero.
+    #[inline]
+    pub fn reset(&self) {
+        self.sum.store(0, Ordering::Relaxed);
+        for bucket in &self.finite {
+            bucket.store(0, Ordering::Relaxed);
+        }
+        self.inf.store(0, Ordering::Relaxed);
+    }
+
     /// Takes a prefix-summed scrape snapshot.
     #[must_use]
     pub fn snapshot(&self) -> HistogramSnapshot<N> {
@@ -819,6 +849,16 @@ impl<const N: usize> Histogram64<N> {
             && self.inf.load(Ordering::Relaxed) == 0
     }
 
+    /// Resets all bucket counts and `_sum` to zero.
+    #[inline]
+    pub fn reset(&self) {
+        self.sum.store(0, Ordering::Relaxed);
+        for bucket in &self.finite {
+            bucket.store(0, Ordering::Relaxed);
+        }
+        self.inf.store(0, Ordering::Relaxed);
+    }
+
     /// Takes a prefix-summed scrape snapshot.
     #[must_use]
     pub fn snapshot(&self) -> HistogramSnapshot<N> {
@@ -960,6 +1000,15 @@ impl<const N: usize> FastHistogram<N> {
             && self.inf.load(Ordering::Relaxed) == 0
     }
 
+    /// Resets all bucket counts to zero.
+    #[inline]
+    pub fn reset(&self) {
+        for bucket in &self.finite {
+            bucket.store(0, Ordering::Relaxed);
+        }
+        self.inf.store(0, Ordering::Relaxed);
+    }
+
     /// Takes an exact bucket-only prefix-summed snapshot (`sum_fixed == 0`).
     #[must_use]
     pub fn snapshot_buckets(&self) -> HistogramSnapshot<N> {
@@ -1084,6 +1133,14 @@ impl<const N: usize> SparseHistogram<N> {
     #[must_use]
     pub fn snapshot(&self) -> Option<HistogramSnapshot<N>> {
         self.get().map(Histogram64::snapshot)
+    }
+
+    /// Resets the histogram to zero if it has been initialized (allocates 0 bytes).
+    #[inline]
+    pub fn reset(&self) {
+        if let Some(h) = self.get() {
+            h.reset();
+        }
     }
 }
 

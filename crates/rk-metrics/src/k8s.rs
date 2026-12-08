@@ -1188,6 +1188,17 @@ impl ApiserverMetrics {
         self.flowcontrol_rejected_total.inc(reason);
     }
 
+    /// Resets all resettable API server counters, gauges, and histograms to zero
+    /// (matching upstream `legacyregistry.Reset()` on `DELETE /metrics`).
+    pub fn reset(&self) {
+        self.request_total.reset_with(Counter::reset);
+        self.request_duration_seconds.reset_with(Histogram64::reset);
+        self.inflight_requests.reset();
+        self.watch_events_total.reset_with(Counter::reset);
+        self.registered_watchers.reset_with(Gauge::reset);
+        self.flowcontrol_rejected_total.reset();
+    }
+
     fn dropped_count(&self) -> u64 {
         self.request_total.dropped_count()
             + self.request_duration_seconds.dropped_count()
@@ -1402,6 +1413,14 @@ impl EtcdMetrics {
         }
     }
 
+    /// Resets resettable storage vectors (`etcd_request_duration_seconds`,
+    /// `apiserver_storage_objects`). Scalar `db_total_size_in_bytes` is left
+    /// untouched (upstream non-vec `metrics.Gauge` is not a `ResettableCollector`).
+    pub fn reset(&self) {
+        self.request_duration_seconds.reset_with(Histogram64::reset);
+        self.object_counts.reset_with(Gauge::reset);
+    }
+
     fn dropped_count(&self) -> u64 {
         self.request_duration_seconds.dropped_count() + self.object_counts.dropped_count()
     }
@@ -1572,6 +1591,14 @@ impl SchedulerMetrics {
     #[must_use]
     pub fn pending_pods(&self, queue: PendingQueue) -> &Gauge {
         self.pending_pods.get(queue)
+    }
+
+    /// Resets all resettable scheduler vectors to zero.
+    pub fn reset(&self) {
+        self.scheduling_attempt_duration_seconds
+            .reset_with(Histogram64::reset);
+        self.schedule_attempts_total.reset_with(Counter::reset);
+        self.pending_pods.reset();
     }
 
     fn dropped_count(&self) -> u64 {
@@ -1749,6 +1776,15 @@ impl WorkqueueMetrics {
         if let Some(h) = self.work_duration_seconds.get_by_id(handle.work_duration) {
             h.observe_duration(&WORKQUEUE_DURATION_BUCKETS, duration);
         }
+    }
+
+    /// Resets all resettable workqueue vectors to zero.
+    pub fn reset(&self) {
+        self.depth.reset_with(Gauge::reset);
+        self.adds_total.reset_with(Counter::reset);
+        self.retries_total.reset_with(Counter::reset);
+        self.queue_duration_seconds.reset_with(Histogram64::reset);
+        self.work_duration_seconds.reset_with(Histogram64::reset);
     }
 
     fn dropped_count(&self) -> u64 {
@@ -1933,6 +1969,18 @@ impl KubeletMetrics {
         }
     }
 
+    /// Resets resettable kubelet counters, histograms, and labeled gauges.
+    /// Scalar `running_pods` is left untouched (upstream non-vec `metrics.Gauge`
+    /// is not a `ResettableCollector`).
+    pub fn reset(&self) {
+        self.pleg_relist_duration_seconds.reset();
+        self.running_containers.reset();
+        self.pod_start_duration_seconds.reset();
+        self.runtime_operations_total.reset_with(Counter::reset);
+        self.runtime_operations_errors_total
+            .reset_with(Counter::reset);
+    }
+
     fn dropped_count(&self) -> u64 {
         self.runtime_operations_total.dropped_count()
             + self.runtime_operations_errors_total.dropped_count()
@@ -2062,6 +2110,12 @@ impl ProxyMetrics {
             .observe_duration(&PROXY_DURATION_BUCKETS, duration);
     }
 
+    /// Resets all resettable proxy histograms to zero.
+    pub fn reset(&self) {
+        self.sync_proxy_rules_duration_seconds.reset();
+        self.network_programming_duration_seconds.reset();
+    }
+
     fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
         if !self.sync_proxy_rules_duration_seconds.is_empty() {
             w.write_header(
@@ -2128,6 +2182,11 @@ impl RustKubeMetrics {
     #[must_use]
     pub fn memory_bytes(&self, subsystem: Subsystem) -> &Gauge {
         self.memory_bytes.get(subsystem)
+    }
+
+    /// Resets labeled RustKube self-telemetry gauges to zero.
+    pub fn reset(&self) {
+        self.memory_bytes.reset();
     }
 
     fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
@@ -2237,6 +2296,37 @@ impl MetricsRegistry {
     pub fn rustkube(&self) -> &RustKubeMetrics {
         self.rustkube
             .get_or_init(|| Box::new(RustKubeMetrics::new()))
+    }
+
+    /// Resets all resettable counters, histograms, and labeled gauge vectors
+    /// across already-initialized subsystems without allocating or forcing lazy
+    /// initialization of unused subsystems (upstream
+    /// `staging/src/k8s.io/component-base/metrics/http.go:81` /
+    /// `legacyregistry.Reset()`). Scalar non-vec gauges (`db_total_size_in_bytes`,
+    /// `running_pods`) are left untouched, matching upstream's `ResettableCollector`
+    /// boundary.
+    pub fn reset(&self) {
+        if let Some(a) = self.apiserver.get() {
+            a.reset();
+        }
+        if let Some(e) = self.etcd.get() {
+            e.reset();
+        }
+        if let Some(s) = self.scheduler.get() {
+            s.reset();
+        }
+        if let Some(w) = self.workqueue.get() {
+            w.reset();
+        }
+        if let Some(k) = self.kubelet.get() {
+            k.reset();
+        }
+        if let Some(p) = self.proxy.get() {
+            p.reset();
+        }
+        if let Some(r) = self.rustkube.get() {
+            r.reset();
+        }
     }
 
     /// Returns total cardinality-capped registration drops across all active subsystems.
@@ -2380,5 +2470,97 @@ mod tests {
         }
         assert_eq!(HttpCode::Ok, HttpCode::Code(200));
         assert_eq!(ApiVerb::Apply.as_str(), "APPLY");
+    }
+
+    #[test]
+    fn registry_reset_clears_resettable_collectors_and_leaves_scalar_gauges() {
+        let reg = MetricsRegistry::new();
+        let labels = ApiRequestLabels::new(ApiVerb::Get, "", "v1", "pods", RequestScope::Namespace);
+        reg.apiserver()
+            .record_request(labels, HttpCode::Ok, Duration::from_millis(5));
+        reg.apiserver()
+            .record_request(labels, HttpCode::Ok, Duration::from_millis(10));
+        reg.apiserver()
+            .inc_flowcontrol_rejected(FlowControlRejectReason::ConcurrencyLimit);
+        reg.etcd().set_object_count("pods", 42);
+        reg.etcd().db_total_size_in_bytes.set(8192);
+        reg.kubelet().running_pods.set(7);
+        reg.kubelet()
+            .running_containers
+            .set(ContainerState::Running, 11);
+
+        assert_eq!(
+            reg.apiserver()
+                .request_total
+                .get_by_labels([
+                    "GET",
+                    "",
+                    "",
+                    "v1",
+                    "pods",
+                    "",
+                    "namespace",
+                    "apiserver",
+                    "200"
+                ])
+                .unwrap()
+                .get(),
+            2
+        );
+
+        reg.reset();
+
+        assert_eq!(
+            reg.apiserver()
+                .request_total
+                .get_by_labels([
+                    "GET",
+                    "",
+                    "",
+                    "v1",
+                    "pods",
+                    "",
+                    "namespace",
+                    "apiserver",
+                    "200"
+                ])
+                .unwrap()
+                .get(),
+            0
+        );
+        assert!(
+            reg.apiserver()
+                .request_duration_seconds
+                .iter()
+                .all(|(_, h)| h.is_empty())
+        );
+        assert_eq!(
+            reg.apiserver()
+                .flowcontrol_rejected_total
+                .get(FlowControlRejectReason::ConcurrencyLimit)
+                .get(),
+            0
+        );
+        assert_eq!(
+            reg.etcd()
+                .object_counts
+                .get_by_labels(["pods"])
+                .unwrap()
+                .get(),
+            0
+        );
+        assert_eq!(
+            reg.kubelet()
+                .running_containers
+                .get(ContainerState::Running)
+                .get(),
+            0
+        );
+        // Scalar non-vec gauges are not ResettableCollector upstream.
+        assert_eq!(reg.etcd().db_total_size_in_bytes.get(), 8192);
+        assert_eq!(reg.kubelet().running_pods.get(), 7);
+        // Uninitialized subsystems stay lazy after reset.
+        assert!(reg.scheduler.get().is_none());
+        assert!(reg.proxy.get().is_none());
     }
 }

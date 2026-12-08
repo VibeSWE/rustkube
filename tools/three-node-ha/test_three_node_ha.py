@@ -853,11 +853,32 @@ def final_integrity(c: Cluster, report: dict[str, Any]) -> None:
     check(c.agent is not None and c.agent.poll() is None, f"agent exited during the gate (rc={c.agent.poll() if c.agent else None})")
 
 
+def _load_rc_hook() -> Any:
+    import importlib.util
+    hp = REPO_ROOT / "tools" / "release-candidate" / "hook.py"
+    spec = importlib.util.spec_from_file_location("rk_rc_hook", hp)
+    if spec is None or spec.loader is None:
+        raise GateError(f"cannot load RC hook at {hp}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
     bin_dir = Path(args.bin_dir or os.environ.get("RK_THREE_NODE_HA_BIN_DIR") or REPO_ROOT / "target" / "release")
     binary = bin_dir / "rustkube-server-single"
     agent_bin = bin_dir / "rustkube"
     upgrade = Path(args.upgrade_bin_dir) / "rustkube-server-single" if args.upgrade_bin_dir else None
+    if getattr(args, "rc", None):
+        rc_hook = _load_rc_hook()
+        try:
+            if args.upgrade_bin_dir:
+                rc_info = rc_hook.verify_rc(args.rc, Path(args.upgrade_bin_dir), ["rustkube-server-single"])
+            else:
+                rc_info = rc_hook.verify_rc(args.rc, bin_dir, ["rustkube-server-single", "rustkube"])
+        except Exception as exc:
+            raise GateError(f"RC manifest verification failed: {exc}") from exc
+        report["rc"] = {k: rc_info[k] for k in ("rc_id", "commit", "branch", "profile", "manifest_sha256", "verified_binaries")}
     for b in (binary, agent_bin, *( [upgrade] if upgrade else [])):
         check(b.is_file() and os.access(b, os.X_OK), f"missing executable release binary: {b}")
     kubectl_bin = skew_install.resolve(skew_install.default_cache_dir(), "kubectl", KUBECTL_SLOT, auto_install=not args.no_download)
@@ -1021,6 +1042,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--bin-dir", help="Directory with release rustkube-server-single + rustkube")
     p.add_argument("--upgrade-bin-dir", help="Roll every voter onto rustkube-server-single from this directory")
     p.add_argument("--report-out", help="Write the JSON report to this path")
+    p.add_argument("--rc", help="Policy-18 RC manifest.json: verify staged binaries and record result")
     p.add_argument("--no-download", action="store_true", help="Fail if the pinned kubectl is not cached")
     p.add_argument("--self-test", action="store_true", help="Run the offline self-test and exit")
     return p.parse_args(argv)
@@ -1045,6 +1067,22 @@ def main(argv: list[str] | None = None) -> int:
     text = json.dumps(report, indent=2, sort_keys=True, default=str)
     if args.report_out:
         Path(args.report_out).write_text(text + "\n")
+    if getattr(args, "rc", None) and report.get("rc"):
+        try:
+            _load_rc_hook().record_rc(
+                args.rc,
+                GATE,
+                "PASS" if report.get("ok") else "FAIL",
+                str(args.report_out or "stdout"),
+                counts_for_gate=bool(report.get("ok")),
+                verified_binaries=report["rc"].get("verified_binaries"),
+            )
+        except Exception as exc:
+            report["ok"] = False
+            report["rc_record_error"] = str(exc)
+            text = json.dumps(report, indent=2, sort_keys=True, default=str)
+            if args.report_out:
+                Path(args.report_out).write_text(text + "\n")
     print(text)
     return 0 if report.get("ok") else 1
 
