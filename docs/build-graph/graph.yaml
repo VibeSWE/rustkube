@@ -3425,7 +3425,8 @@
   title: Crate performance items pending user architectural decisions (do not schedule)
   phase: 3
   track: '01'
-  status: todo
+  status: blocked
+  blocked_reason: 'Pending explicit user architectural decisions: (1) rk-raft-store durable-write batching (safety argument needed); (2) hardware CRC32C in rk-wal (unsafe or new dependency); (3) rk-store-api public type shrink.'
   depends_on: []
   soft_after:
   - perf-land-round1
