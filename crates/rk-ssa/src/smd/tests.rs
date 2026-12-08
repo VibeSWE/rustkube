@@ -1980,3 +1980,35 @@ fn compare_without_managed_fields_matches_stripped_clones() {
         }
     }
 }
+
+/// The lemma behind `prune`'s early return: removing an empty set copies
+/// the value unchanged (so `ToFieldSet` of the copy is `ToFieldSet` of the
+/// value), whatever its shape.
+#[test]
+fn remove_items_of_the_empty_set_is_the_identity() {
+    let d = desc::<Deployment>();
+    let (reg, ty) = (d.registry(), super::schema::root(d.registry(), d.msg()));
+    let values = [
+        v("{}"),
+        v("null"),
+        v("[1,2]"),
+        v(r#"{"metadata":null,"spec":{"replicas":1.5,"selector":null}}"#),
+        dep_env(
+            r#"[{"name":"A","value":"1"},{"name":"A","value":"2"},{"name":"B"},{"value":"no-key"},7]"#,
+        ),
+        env_deployment(8, Some(3)),
+        v(
+            r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d","finalizers":["a","a",{"x":1}],"labels":{"k":"v"}},"spec":{"template":{"spec":{"containers":[{"name":"c","ports":[{"containerPort":80},{"containerPort":80,"protocol":"UDP"}],"args":["x",1,null]}]}},"bogus":{"deep":[{"a":1}]}}}"#,
+        ),
+    ];
+    let empty = FieldSet::new();
+    for val in &values {
+        let out = super::walk::remove_items(reg, ty, val, &empty);
+        assert_eq!(out.to_json(), val.to_json());
+        assert!(super::value::equals(&out, val));
+        assert_eq!(
+            super::walk::ensure_named(reg, ty, &super::walk::to_field_set(reg, ty, &out)),
+            super::walk::ensure_named(reg, ty, &super::walk::to_field_set(reg, ty, val))
+        );
+    }
+}

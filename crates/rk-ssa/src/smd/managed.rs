@@ -651,14 +651,23 @@ fn prune(t: &Target<'_>, merged: Value, managed: &Managed, last: &FieldSet) -> V
         .values()
         .fold(FieldSet::new(), |acc, o| acc.union(&o.set));
     let owned = ensure_named(reg, ty, &owned);
-    let pruned2 = remove_items(reg, ty, &merged, &mset.difference(&p1set.union(&owned)));
+    let unowned = mset.difference(&p1set.union(&owned));
+    if unowned.is_empty() {
+        // `remove_items` of an empty set copies `merged` unchanged, so the
+        // second pass would yield `p2set == mset` and a final removal set
+        // `(mset − mset) ∩ last` that is empty: the result is `merged`,
+        // without the two deep copies and the third `ToFieldSet` walk.
+        return merged;
+    }
+    let pruned2 = remove_items(reg, ty, &merged, &unowned);
     let p2set = ensure_named(reg, ty, &to_field_set(reg, ty, &pruned2));
-    remove_items(
-        reg,
-        ty,
-        &merged,
-        &mset.difference(&p2set).intersection(&last),
-    )
+    let pruned = mset.difference(&p2set).intersection(&last);
+    if pruned.is_empty() {
+        // Nothing this manager owned is left unowned: `merged` as is, not
+        // an identical deep copy.
+        return merged;
+    }
+    remove_items(reg, ty, &merged, &pruned)
 }
 
 /// `capManagersManager.capUpdateManagers`.
