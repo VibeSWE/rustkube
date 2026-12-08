@@ -261,6 +261,7 @@ fn dyndoc_arena_allocation_efficiency_gate() {
 
 /// Round-2 crate-perf measurement probes. Runs inside the single test entrypoint above
 /// so no other libtest thread races the global allocation counters.
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn round2_perf_probes(doc: &DynDoc) {
     // 4a. Encoding a single scalar node (JSON-patch values, printer-column cells,
     //     validation messages): 100 encodes into a pre-sized buffer.

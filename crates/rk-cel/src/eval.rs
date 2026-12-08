@@ -2934,6 +2934,7 @@ mod tests {
     /// pass of 4 rules that rely on the 3 MiB input-byte bound (unbounded `string` / list in
     /// `self`), over a 13-node `self` and a 13-node `oldSelf`.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_input_walk_nodes_rule_set() {
         let self_ty = CelType::object(
             ObjectSchema::new()
@@ -2976,6 +2977,7 @@ mod tests {
     /// variable `object` is the very same `DynDoc` node as `self` (the shape
     /// ValidatingAdmissionPolicy evaluation binds), plus a 2-node `params`.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_input_walk_nodes_aliased_extra_var() {
         let env = CompileEnv::new(CelType::Dyn)
             .with_var("object", CelType::Dyn)
@@ -3164,6 +3166,7 @@ mod tests {
     /// Probe: `ObjectSchema` property-table searches made by ONE evaluation of the common
     /// immutability rule `self.spec == oldSelf.spec` over a 6-field typed object.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_schema_field_lookups_object_eq() {
         let mut spec = ObjectSchema::new();
         for f in ["a", "b", "c", "d", "e", "f"] {

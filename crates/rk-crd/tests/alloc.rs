@@ -396,6 +396,7 @@ fn conv_response(uid: &str, inputs: &[Value]) -> Value {
 /// resource write: one create and two updates (metadata-only, spec change)
 /// of a passing object.
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn cel_validate_allocation_probe() {
     let tree = CelTree::compile(&cel_schema(), &FieldPath::new("s")).unwrap();
     let new = doc(&cel_cr("w1", "2", 1, 3));
@@ -421,6 +422,7 @@ fn cel_validate_allocation_probe() {
 /// Allocations of compiling the rule tree of [`cel_schema`] (every CRD
 /// create / update, and every CRD at startup).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn cel_compile_allocation_probe() {
     let schema = cel_schema();
     assert!(CelTree::compile(&schema, &FieldPath::new("s")).is_ok());
@@ -440,6 +442,7 @@ fn cel_compile_allocation_probe() {
 /// Allocations of a 50-row server-side `Table` with six printer columns
 /// (`kubectl get` lists and every `Table` watch frame).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn table_allocation_probe() {
     let ver = table_version();
     let items: Vec<Value> = (0..50).map(table_obj).collect();
@@ -463,6 +466,7 @@ fn table_allocation_probe() {
 /// Allocations of one 20-object webhook conversion round trip minus the
 /// transport: the request body plus the verified, restored response.
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn conversion_allocation_probe() {
     let conv = converter(ConversionReviewVersion::V1);
     let inputs: Vec<Value> = (0..20).map(conv_input).collect();

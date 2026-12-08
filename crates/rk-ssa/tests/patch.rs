@@ -3250,6 +3250,7 @@ mod ssa_perf {
     /// HPA-style replicas bump by a plain PUT echoing the live managed
     /// fields, values carrying `metadata.managedFields` like the apiserver's.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_track_update_allocs() {
         let (live, mf) = deploy_fixture();
         let mut new = live.clone();
@@ -3279,6 +3280,7 @@ mod ssa_perf {
     /// Allocations of a steady-state re-apply of an unchanged configuration
     /// (the prune pass runs: the manager applied before).
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_apply_reapply_allocs() {
         let (live, mf) = deploy_fixture();
         let config = deploy_config(DEPLOY_SPEC);
@@ -3299,6 +3301,7 @@ mod ssa_perf {
     /// Allocations of decoding and re-encoding every `FieldsV1` of the
     /// fixture (the per-write `managedFields` round trip).
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_fields_v1_round_trip_allocs() {
         let (_, mf) = deploy_fixture();
         let raws: Vec<&[u8]> = mf
@@ -3321,6 +3324,7 @@ mod ssa_perf {
 
     /// Allocations of `ToFieldSet` over the fixture deployment.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_field_set_allocs() {
         let (live, _) = deploy_fixture();
         let d = desc::<Deployment>();

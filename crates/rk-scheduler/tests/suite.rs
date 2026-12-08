@@ -19900,6 +19900,7 @@ mod alloc_probe {
     /// Kubelet status updates of a pod already bound to `n1`: each event is
     /// admitted and re-accounted on its node.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_assigned_pod_status_update_allocs() {
         let (mut c, _clock) = core();
         add_node(&mut c, node("n1", "8", "16Gi"));
@@ -19926,6 +19927,7 @@ mod alloc_probe {
     /// Status-only updates of a queued pending pod (e.g. the scheduler's own
     /// `PodScheduled=False` patch echoed back): admitted, never requeued.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_pending_pod_status_update_allocs() {
         let (mut c, _clock) = core();
         let base = pod("ns", "pend", "100m", "64Mi");
@@ -19949,6 +19951,7 @@ mod alloc_probe {
     /// Node status heartbeats whose scheduling input (labels, taints,
     /// `unschedulable`, allocatable) is unchanged.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_node_heartbeat_allocs() {
         let (mut c, _clock) = core();
         let base = taint_node(
@@ -19986,6 +19989,7 @@ mod alloc_probe {
     /// `N` scheduling cycles (pop, compile, filter / score, assume, bind
     /// ticket) of plain pods onto one roomy node.
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_schedule_cycle_allocs() {
         let (mut c, _clock) = core();
         add_node(&mut c, node("n1", "64", "256Gi"));

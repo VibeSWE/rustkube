@@ -542,6 +542,7 @@ mod tests {
     }"#;
 
     #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn decode_path_tracking_alloc_probe() {
         let schema = CompiledSchema::from_json_str(PROBE_SCHEMA).expect("compile");
         let before = PATH_TRACK_ALLOCS.with(core::cell::Cell::get);

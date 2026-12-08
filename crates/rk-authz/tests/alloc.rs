@@ -129,6 +129,7 @@ fn sar(verb: &str, group: &str, resource: &str, namespace: &str) -> SubjectAcces
 /// Allocations of the hot [`AuthorizerChain`] decision for an RBAC-allowed
 /// request (expected to be zero).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_chain_decide_allocs() {
     let chain = chain();
     let groups = vec!["system:authenticated".to_owned()];
@@ -158,6 +159,7 @@ fn probe_chain_decide_allocs() {
 
 /// Allocations of one allowed `SubjectAccessReview` evaluation.
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_sar_allowed_allocs() {
     let chain = chain();
     drop(
@@ -193,6 +195,7 @@ fn probe_sar_allowed_allocs() {
 /// Allocations of one denied `SubjectAccessReview` evaluation (no authorizer
 /// has an opinion).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_sar_denied_allocs() {
     let chain = chain();
     drop(subject_access_review(&chain, sar("get", "", "secrets", "default")).expect("warm-up"));

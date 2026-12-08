@@ -236,6 +236,7 @@ fn admitted_request_allocs(
 }
 
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn request_path_allocs_exempt_and_limited_fast_path() {
     // Sanity-check the TLS counter itself.
     let (boxed, sanity) = count_allocs(|| black_box(Box::new([7u8; 64])));
@@ -274,6 +275,7 @@ fn request_path_allocs_exempt_and_limited_fast_path() {
 }
 
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn borrowing_slow_path_allocs() {
     //   owner:    nominal=6, lendable=50% => min=3 (idle donor)
     //   borrower: nominal=6, lendable=0%, borrowing_limit=50% => max=9
@@ -323,6 +325,7 @@ fn borrowing_slow_path_allocs() {
 }
 
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn reject_429_path_allocs() {
     let pls = vec![
         limited_pl("rej", 10, 0, 0, None),
@@ -362,6 +365,7 @@ fn reject_429_path_allocs() {
 }
 
 #[tokio::test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 async fn queued_waiter_snapshot_pins() {
     let pls = vec![
         limited_pl("q", 10, 0, 0, Some(queue_cfg(4, 1, 8))),
@@ -411,6 +415,7 @@ async fn queued_waiter_snapshot_pins() {
 }
 
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn acquire_future_sizes() {
     let ctrl = ApfController::with_bootstrap(ApfConfig::default());
     let req = RequestInfo::resource("admin", "get", "", "pods");

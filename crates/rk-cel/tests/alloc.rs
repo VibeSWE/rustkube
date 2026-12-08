@@ -383,6 +383,7 @@ fn steady_state_cel_eval_is_zero_alloc() {
 /// Probe: steady-state allocations of 100 evaluations of `self.e1 == self.e2` over two
 /// `x-kubernetes-embedded-resource` objects whose `metadata` is implicit (undeclared).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_embedded_resource_eq_allocs() {
     let emb = CelType::object(
         ObjectSchema::new()
@@ -434,6 +435,7 @@ fn probe_embedded_resource_eq_allocs() {
 /// methods (`isSorted`, `max`) over list literals (the literals themselves allocate 4 `Vec`s
 /// per evaluation).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_list_library_literal_allocs() {
     let cfg = CompileConfig {
         static_cost_budget: u64::MAX,

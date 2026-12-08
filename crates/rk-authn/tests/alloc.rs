@@ -113,6 +113,7 @@ fn client_leaf(ca: &ClusterCa, clock: &FixedClock) -> Vec<u8> {
 /// Allocations of one successful [`X509Authenticator::authenticate_der`]
 /// against a single-CA bundle (the common case: one cluster CA).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_x509_authenticate_single_ca_allocs() {
     let clock = FixedClock::new(BASE_TIME);
     let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("CA");
@@ -137,6 +138,7 @@ fn probe_x509_authenticate_single_ca_allocs() {
 /// Allocations of one successful [`X509Authenticator::authenticate_der`]
 /// against a 3-CA rotation bundle (leaf issued by the LAST CA).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_x509_authenticate_three_ca_allocs() {
     let clock = FixedClock::new(BASE_TIME);
     let cas: Vec<ClusterCa> = (0..3)
@@ -163,6 +165,7 @@ fn probe_x509_authenticate_three_ca_allocs() {
 /// authentication through the full [`AuthenticatorChain`] (header parse,
 /// signature verification, claims decode, identity build).
 #[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_chain_sa_jwt_bearer_allocs() {
     let clock = FixedClock::new(BASE_TIME);
     let ring = Arc::new(SigningKeyRing::new(SigningKey::generate().expect("key")));
