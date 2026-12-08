@@ -4,14 +4,18 @@
 //! * [`ChainAuthenticator`] runs the [`rk_authn::AuthenticatorChain`] with a
 //!   **live, UID-aware** [`BoundObjectLookup`]: only when the chain actually
 //!   reaches the ServiceAccount JWT authenticator (no higher-priority X.509
-//!   client certificate authenticated the request), the objects the token
-//!   names (`kubernetes.io` claims: ServiceAccount, Secret, Pod, Node) are
-//!   read from storage through a [`BoundObjectSource`] (the
-//!   [`ApiPipeline`](crate::ApiPipeline) implements it). Deleting or
-//!   recreating (new UID) any bound object therefore revokes the token on
-//!   the next request, a storage error fails the token request closed
-//!   instead of falling back to "allow", and an extraneous bearer header
-//!   can never fail a request a client certificate already authenticated.
+//!   client certificate authenticated the request) AND the token's signature,
+//!   issuer, validity window, audience and ServiceAccount claims verified
+//!   ([`rk_authn::AuthenticatorChain::authenticate_begin`]), the objects the
+//!   token names (`kubernetes.io` claims: ServiceAccount, Secret, Pod, Node)
+//!   are read from storage through a [`BoundObjectSource`] (the
+//!   [`ApiPipeline`](crate::ApiPipeline) implements it). A forged token
+//!   therefore never drives a storage read; deleting or recreating (new UID)
+//!   any bound object revokes the token on the next request; a storage error
+//!   fails the token closed with the same generic `401 Unauthorized` as every
+//!   other authentication failure (upstream `DefaultUnauthorized`, never a
+//!   storage or routing error); and an extraneous bearer header can never
+//!   fail a request a client certificate already authenticated.
 //! * [`impersonate_constrained`] is upstream
 //!   `filters/impersonation.WithConstrainedImpersonation` (KEP-5284, Beta
 //!   default-on since Kubernetes v1.36: `pkg/features/kube_features.go:2375-2378`,
@@ -28,12 +32,12 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use rk_api_authorization::{FieldSelectorAttributes, LabelSelectorAttributes};
 use rk_api_core::{Node, Pod, Secret, ServiceAccount};
 use rk_authn::{
-    AuthRequest, AuthenticatorChain, BoundObjectKind, BoundObjectLookup, BoundObjectRecord,
-    KubernetesClaims, SystemClock, X509ConnCache,
+    AuthError, AuthOutcome, AuthRequest, AuthResult, AuthenticatorChain, BearerStep,
+    BoundObjectKind, BoundObjectLookup, BoundObjectRecord, KubernetesClaims, SystemClock,
+    X509ConnCache,
 };
 use rk_authz::selectors::{SelectorStatus, field_selector_status, label_selector_status};
 use rk_client_api::Identity;
@@ -97,8 +101,7 @@ pub type TokenReviewFuture<'a> =
 
 /// Request authenticator.
 pub trait Authenticator: Send + Sync {
-    /// Resolves the caller, or fails with `401 Unauthorized` (or the
-    /// storage error that prevented bound-object validation).
+    /// Resolves the caller, or fails with `401 Unauthorized`.
     fn authenticate<'a>(&'a self, creds: &'a Credentials<'a>) -> AuthFuture<'a>;
 
     /// Evaluates a `authentication.k8s.io/v1` `TokenReview` directly through
@@ -173,23 +176,32 @@ pub type BoundFuture<'a> = Pin<Box<dyn Future<Output = ApiResult<BoundObjects>> 
 /// Live source of the objects a ServiceAccount token is bound to.
 pub trait BoundObjectSource: Send + Sync {
     /// Reads the ServiceAccount, Secret, Pod (+ its Node) and Node named by
-    /// `claims`. Missing objects are simply absent; any other storage error
-    /// is returned (the request fails closed).
+    /// `claims` (always the claims of a signature-verified token). Missing
+    /// objects are simply absent; any other storage error is returned (the
+    /// token then fails closed).
     fn prefetch<'a>(&'a self, claims: &'a KubernetesClaims) -> BoundFuture<'a>;
 }
 
-/// The `kubernetes.io` claims of an (as yet unverified) JWT bearer token;
-/// `None` for anything else (x509, bootstrap tokens, malformed JWTs).
-#[must_use]
-pub fn peek_bound_claims(authorization: Option<&str>) -> Option<KubernetesClaims> {
-    let token = rk_authn::parse_bearer_header(authorization?).ok()?;
-    let mut parts = token.split('.');
-    let (_, payload, _) = (parts.next()?, parts.next()?, parts.next()?);
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload.trim_end_matches('='))
-        .ok()?;
-    let mut v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    serde_json::from_value(v.get_mut("kubernetes.io")?.take()).ok()
+/// Finishes a lookup-free chain step ([`AuthenticatorChain::authenticate_begin`]
+/// / [`AuthenticatorChain::token_review_begin`]): bound objects are read from
+/// `source` ONLY for a ServiceAccount JWT whose signature and standard claims
+/// already verified. A storage failure is an authentication failure (its
+/// detail is never surfaced to the caller).
+pub(crate) async fn finish_with_live_bound_objects<B: BoundObjectSource + ?Sized>(
+    chain: &AuthenticatorChain,
+    source: &B,
+    step: AuthResult<BearerStep>,
+) -> AuthResult<AuthOutcome> {
+    match step? {
+        BearerStep::Authenticated(outcome) => Ok(outcome),
+        BearerStep::NeedsBoundObjects(verified) => {
+            let bound = source
+                .prefetch(verified.kubernetes_claims())
+                .await
+                .map_err(|_store_err| AuthError::unauthenticated("bound object lookup failed"))?;
+            chain.finish_bound(verified, &bound)
+        }
+    }
 }
 
 /// [`rk_authn::AuthenticatorChain`] adapter (x509 → SA JWT → bootstrap token
@@ -232,12 +244,9 @@ impl ChainAuthenticator {
         &self,
         review: &rk_api_authentication::TokenReview,
     ) -> ApiResult<rk_api_authentication::TokenReview> {
-        let bearer = format!("Bearer {}", review.spec.token);
-        let bound = match peek_bound_claims(Some(&bearer)) {
-            Some(claims) => self.source.prefetch(&claims).await?,
-            None => BoundObjects::default(),
-        };
-        Ok(self.chain.handle_token_review(review, &bound, &SystemClock))
+        let step = self.chain.token_review_begin(review, &SystemClock);
+        let result = finish_with_live_bound_objects(&self.chain, &*self.source, step).await;
+        Ok(rk_authn::token_review_response(review, result))
     }
 }
 
@@ -274,16 +283,16 @@ impl Authenticator for ChainAuthenticator {
                     return Ok(identity);
                 }
             }
-            // The SA JWT authenticator is next: only now is the live,
-            // UID-aware bound-object lookup performed.
-            let bound = match peek_bound_claims(creds.authorization) {
-                Some(claims) => self.source.prefetch(&claims).await?,
-                None => BoundObjects::default(),
-            };
-            // Upstream `DefaultUnauthorized` never leaks internal JWT/cert failure
-            // details to unauthenticated callers.
-            self.chain
-                .authenticate(&req(creds.authorization), &bound, &SystemClock)
+            // The SA JWT authenticator is next: the live, UID-aware
+            // bound-object lookup is performed only once the token's
+            // signature and standard claims verified.
+            let step = self
+                .chain
+                .authenticate_begin(&req(creds.authorization), &SystemClock);
+            // Upstream `DefaultUnauthorized` never leaks internal JWT/cert/
+            // storage failure details to unauthenticated callers.
+            finish_with_live_bound_objects(&self.chain, &*self.source, step)
+                .await
                 .map(|o| stamp_client_cert(o.identity, None))
                 .map_err(|_auth_err| ApiError::unauthorized("Unauthorized"))
         })
@@ -2823,19 +2832,6 @@ mod tests {
                 .iter()
                 .all(|k| !bearer.extra.contains_key(*k))
         );
-    }
-
-    #[test]
-    fn peeks_kubernetes_claims_only_from_jwts() {
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            br#"{"kubernetes.io":{"namespace":"ns","serviceaccount":{"name":"sa","uid":"u"}}}"#,
-        );
-        let hdr = format!("Bearer aGVhZGVy.{payload}.c2ln");
-        let c = peek_bound_claims(Some(&hdr)).unwrap();
-        assert_eq!(c.namespace, "ns");
-        assert_eq!(c.serviceaccount.uid, "u");
-        assert!(peek_bound_claims(Some("Bearer abcdef.0123456789abcdef")).is_none());
-        assert!(peek_bound_claims(None).is_none());
     }
 
     struct FnAuthz<F>(F);

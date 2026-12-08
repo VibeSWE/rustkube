@@ -341,3 +341,32 @@ where
 pub fn rev<S: KvStore>(api: &ApiPipeline<S>) -> Revision {
     api.store().current_revision()
 }
+
+/// Issuer of the ServiceAccount authenticators the bound-token tests build.
+pub const SA_ISSUER: &str = "https://kubernetes.default.svc";
+
+/// ServiceAccount-JWT claims (valid for an hour) for `ns`/`sa` (`sa_uid`),
+/// optionally bound to `pod` (`(name, uid)`).
+pub fn sa_jwt_claims(ns: &str, sa: &str, sa_uid: &str, pod: Option<(&str, &str)>) -> Value {
+    let now = rk_authn::Clock::now_unix_secs(&rk_authn::SystemClock);
+    let mut k8s = json!({"namespace": ns, "serviceaccount": {"name": sa, "uid": sa_uid}});
+    if let Some((name, uid)) = pod {
+        k8s["pod"] = json!({"name": name, "uid": uid});
+    }
+    json!({"iss": SA_ISSUER, "sub": format!("system:serviceaccount:{ns}:{sa}"),
+           "aud": [SA_ISSUER], "exp": now + 3600, "nbf": now - 10, "iat": now - 10,
+           "kubernetes.io": k8s})
+}
+
+/// A hand-crafted ES256 JWT carrying `claims` with a garbage (never valid)
+/// signature and no `kid` (so every trusted key is tried and fails).
+pub fn forged_jwt(claims: &Value) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    format!(
+        "{}.{}.{}",
+        b64.encode(br#"{"alg":"ES256","typ":"JWT"}"#),
+        b64.encode(serde_json::to_vec(claims).unwrap()),
+        b64.encode([7_u8; 64]),
+    )
+}

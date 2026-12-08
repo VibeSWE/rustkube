@@ -54,8 +54,8 @@ pub use ca::{
 };
 pub use chain::{
     AuthMethod, AuthOutcome, AuthRequest, AuthenticatorChain, BOOTSTRAP_EXTRA_GROUP_PREFIX,
-    BOOTSTRAP_USER_PREFIX, BootstrapToken, BootstrapTokenAuthenticator, GROUP_SYSTEM_BOOTSTRAPPERS,
-    parse_bearer_header,
+    BOOTSTRAP_USER_PREFIX, BearerStep, BootstrapToken, BootstrapTokenAuthenticator,
+    GROUP_SYSTEM_BOOTSTRAPPERS, parse_bearer_header, token_review_response,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use csr::{
@@ -80,8 +80,8 @@ pub use jwt::{
     EXTRA_NODE_NAME, EXTRA_NODE_UID, EXTRA_POD_NAME, EXTRA_POD_UID, InMemoryBoundObjectStore,
     IssueTokenParams, IssuedToken, JwsAlgorithm, KubernetesClaims, MAX_TOKEN_EXPIRATION_SECS,
     MIN_TOKEN_EXPIRATION_SECS, NodeRef, ObjectRef, ServiceAccountClaims,
-    ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, VerificationKey, VerifiedToken,
-    identity_to_user_info, key_id_from_spki_der,
+    ServiceAccountTokenAuthenticator, SignatureVerifiedToken, SigningKey, SigningKeyRing,
+    VerificationKey, VerifiedToken, identity_to_user_info, key_id_from_spki_der,
 };
 pub use kubeconfig::{
     AdminKubeconfig, AdminKubeconfigOptions, DEFAULT_ADMIN_CN, DEFAULT_CLUSTER_NAME,
