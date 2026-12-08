@@ -686,6 +686,11 @@ pub struct CriAssembler {
     stdout: Option<PartialBuf>,
     stderr: Option<PartialBuf>,
     max_line_bytes: usize,
+    /// Copy each record's raw timestamp token into [`LogicalLine::timestamp`]. Only
+    /// [`LogFollower`]'s own assembler turns it off: the follower filters and formats by
+    /// the parsed [`Timestamp`] alone, so the copy would be one `String` per line spent on
+    /// a field nobody reads.
+    keep_raw_timestamps: bool,
 }
 
 impl Default for CriAssembler {
@@ -702,7 +707,25 @@ impl CriAssembler {
             stdout: None,
             stderr: None,
             max_line_bytes: MAX_LINE_BYTES,
+            keep_raw_timestamps: true,
         }
+    }
+
+    /// [`Self::new`] for [`LogFollower`]: the same lines, bytes and order, but every
+    /// emitted [`LogicalLine::timestamp`] carries an empty raw token (no per-line
+    /// `String`); the parsed [`Timestamp`] is unchanged.
+    const fn without_raw_timestamps() -> Self {
+        Self {
+            stdout: None,
+            stderr: None,
+            max_line_bytes: MAX_LINE_BYTES,
+            keep_raw_timestamps: false,
+        }
+    }
+
+    /// The owned raw timestamp token stored with a line (empty when not kept).
+    fn raw_timestamp_of(keep: bool, raw: &str) -> String {
+        if keep { raw.to_owned() } else { String::new() }
     }
 
     /// Create a new assembler with a custom per-chunk byte cap (minimum 1 byte).
@@ -712,6 +735,7 @@ impl CriAssembler {
             stdout: None,
             stderr: None,
             max_line_bytes: max_line_bytes.max(1),
+            keep_raw_timestamps: true,
         }
     }
 
@@ -783,6 +807,7 @@ impl CriAssembler {
 
     fn push_cri(&mut self, rec: CriRecordBytes<'_>, out: &mut Vec<LogicalLine>) {
         let cap = self.max_line_bytes;
+        let keep_raw = self.keep_raw_timestamps;
         let slot = match rec.stream {
             CriStream::Stdout => &mut self.stdout,
             CriStream::Stderr => &mut self.stderr,
@@ -791,7 +816,7 @@ impl CriAssembler {
             CriTag::Partial => {
                 let buf = slot.get_or_insert_with(|| PartialBuf {
                     timestamp: rec.timestamp,
-                    raw_timestamp: rec.raw_timestamp.to_owned(),
+                    raw_timestamp: Self::raw_timestamp_of(keep_raw, rec.raw_timestamp),
                     emitted_prefix: false,
                     data: Vec::new(),
                 });
@@ -826,7 +851,7 @@ impl CriAssembler {
                     Some(p) => (p.timestamp, p.raw_timestamp, p.emitted_prefix, p.data),
                     None => (
                         rec.timestamp,
-                        rec.raw_timestamp.to_owned(),
+                        Self::raw_timestamp_of(keep_raw, rec.raw_timestamp),
                         false,
                         Vec::new(),
                     ),
@@ -1617,7 +1642,7 @@ impl LogFollower {
             raw_buf: Vec::new(),
             raw_overflow: None,
             pending_cr: false,
-            assembler: CriAssembler::new(),
+            assembler: CriAssembler::without_raw_timestamps(),
             opts,
             max_tail_bytes: max_tail_bytes.max(1),
             cutoff,
@@ -3413,6 +3438,53 @@ mod tests {
         assert_eq!(out.len(), 3);
         assert!(out[2].timestamp.is_none());
         assert_eq!(out[2].payload, b"plain text without cri header");
+    }
+
+    /// The follower's assembler emits exactly the public assembler's lines (parsed
+    /// timestamp, payload, prefix and newline flags, order), only without the raw token.
+    #[test]
+    fn follower_assembler_matches_public_assembler_without_raw_tokens() {
+        let mut long = b"2026-01-01T00:00:03+05:30 stdout F ".to_vec();
+        long.extend(std::iter::repeat_n(b'z', 40));
+        long.push(b'\n');
+        let physical: [&[u8]; 9] = [
+            b"2026-01-01T00:00:01.000000000Z stdout P hel\n",
+            b"2026-01-01T00:00:01.5Z stderr F err line\n",
+            b"2026-01-01T00:00:02.000000000Z stdout F lo world\n",
+            b"2026-01-01T00:00:02.1Z stderr P 0123456789abcdefghij\n",
+            b"2026-01-01T00:00:02.2Z stderr P klmnopqrstuvwxyz\n",
+            b"2026-01-01T00:00:02.3Z stderr F !\n",
+            b"plain text without cri header\n",
+            &long,
+            b"2026-01-01T00:00:04Z stdout P dangling\n",
+        ];
+        let mut public = CriAssembler::with_max_line_bytes(16);
+        let mut follower = CriAssembler::without_raw_timestamps();
+        follower.max_line_bytes = 16;
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for line in physical {
+            public.push_line(line, &mut a);
+            follower.push_line(line, &mut b);
+        }
+        public.flush_partials(&mut a);
+        follower.flush_partials(&mut b);
+        assert_eq!(a.len(), b.len());
+        assert!(a.len() > physical.len(), "the 16-byte cap split some lines");
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.payload, y.payload);
+            assert_eq!(x.emit_timestamp, y.emit_timestamp);
+            assert_eq!(x.trailing_newline, y.trailing_newline);
+            assert_eq!(
+                x.timestamp.as_ref().map(|(t, _)| *t),
+                y.timestamp.as_ref().map(|(t, _)| *t)
+            );
+            if let Some((_, raw)) = &y.timestamp {
+                assert!(raw.is_empty());
+            }
+            for include in [false, true] {
+                assert_eq!(x.format_bytes(include), y.format_bytes(include));
+            }
+        }
     }
 
     #[test]
