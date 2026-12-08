@@ -1254,64 +1254,157 @@ pub fn request_target_from_http(method: rk_wire::Method, target: &str) -> Impers
 /// unsupported resource requests; upstream `requestinfo.go:132,175`).
 #[must_use]
 pub fn request_target_from_http_method(raw_method: &str, target: &str) -> ImpersonationTarget {
+    with_request_target(raw_method, target, |r| match r {
+        Ok((t, _)) => t.into_owned(),
+        Err(_) => {
+            let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
+            let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
+            ImpersonationTarget {
+                verb: rk_wire::non_resource_verb(raw_method).into_owned(),
+                resource_request: false,
+                path: raw_path.to_owned(),
+                ..ImpersonationTarget::default()
+            }
+        }
+    })
+}
+
+/// [`ImpersonationTarget`] borrowing the parsed request (no per-field
+/// `String`; only present selectors are owned), built by
+/// [`with_request_target`].
+#[derive(Debug)]
+pub(crate) struct RequestTargetRef<'a> {
+    verb: std::borrow::Cow<'static, str>,
+    resource_request: bool,
+    api_group: &'a str,
+    api_version: &'a str,
+    resource: &'a str,
+    subresource: &'a str,
+    namespace: &'a str,
+    name: &'a str,
+    path: &'a str,
+    field_selector: String,
+    label_selector: String,
+}
+
+impl RequestTargetRef<'_> {
+    /// [`AuthzAttributes`] for `identity` with this target's verb
+    /// (identical to [`ImpersonationTarget::as_authz_attrs`] of
+    /// [`Self::into_owned`] with its own verb).
+    pub(crate) fn as_authz_attrs<'b>(&'b self, identity: &'b Identity) -> AuthzAttributes<'b> {
+        AuthzAttributes {
+            identity,
+            verb: &self.verb,
+            resource_request: self.resource_request,
+            api_group: self.api_group,
+            api_version: self.api_version,
+            resource: self.resource,
+            subresource: self.subresource,
+            namespace: self.namespace,
+            name: self.name,
+            path: self.path,
+            field_selector: &self.field_selector,
+            label_selector: &self.label_selector,
+        }
+    }
+
+    /// The owned [`ImpersonationTarget`].
+    pub(crate) fn into_owned(self) -> ImpersonationTarget {
+        ImpersonationTarget {
+            verb: self.verb.into_owned(),
+            resource_request: self.resource_request,
+            api_group: self.api_group.to_owned(),
+            api_version: self.api_version.to_owned(),
+            resource: self.resource.to_owned(),
+            subresource: self.subresource.to_owned(),
+            namespace: self.namespace.to_owned(),
+            name: self.name.to_owned(),
+            path: self.path.to_owned(),
+            field_selector: self.field_selector,
+            label_selector: self.label_selector,
+        }
+    }
+}
+
+/// What [`with_request_target`] hands its callback.
+pub(crate) type ParsedTarget<'t, 'i, 'a> =
+    Result<(RequestTargetRef<'t>, &'i rk_wire::RequestInfo<'a>), rk_wire::WireError>;
+
+/// Parses `(raw_method, target)` ONCE and hands `f` the borrowed
+/// [`request_target_from_http_method`] classification together with the
+/// router's [`rk_wire::RequestInfo`] it came from (the strict parse, or the
+/// path-only fallback when the query fails to convert).
+///
+/// `f` gets `Err` with the strict parse's error only when the path itself
+/// fails to route (both parses failed); [`request_target_from_http_method`]
+/// then classifies the raw path as a non-resource request, while pre-body
+/// authorization rejects the request with that error.
+pub(crate) fn with_request_target<R>(
+    raw_method: &str,
+    target: &str,
+    f: impl FnOnce(ParsedTarget<'_, '_, '_>) -> R,
+) -> R {
     let method = rk_wire::Method::parse(raw_method);
     let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
     let mut scratch = rk_wire::UrlScratch::new();
     let mut path_only_fallback = false;
-    let parsed = match rk_wire::parse_request_allow_dots(method, no_frag, &mut scratch) {
-        Ok(info) => Some(info),
-        Err(_) => {
+    let info = match rk_wire::parse_request_allow_dots(method, no_frag, &mut scratch) {
+        Ok(info) => info,
+        Err(e) => {
             let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
             scratch.reset();
             path_only_fallback = true;
-            rk_wire::parse_request_allow_dots(method, raw_path, &mut scratch).ok()
+            match rk_wire::parse_request_allow_dots(method, raw_path, &mut scratch) {
+                Ok(info) => info,
+                Err(_) => return f(Err(e)),
+            }
         }
     };
-    let Some(info) = parsed else {
-        let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
-        return ImpersonationTarget {
-            verb: rk_wire::non_resource_verb(raw_method).into_owned(),
-            resource_request: false,
-            path: raw_path.to_owned(),
-            ..ImpersonationTarget::default()
-        };
-    };
-    let mut verb = info.authz_verb(raw_method).into_owned();
-    if info.is_resource_request() {
-        // Upstream `requestinfo.go:222-243`: ONLY nameless GETs rewrite to
-        // `watch` / `list`; a named GET with `?watch=` stays `get`.
-        if path_only_fallback
-            && info.subresource.is_empty()
-            && info.name.is_empty()
-            && matches!(info.verb, rk_wire::Verb::Get | rk_wire::Verb::List)
-            && no_frag
-                .split_once('?')
-                .is_some_and(|(_, raw_q)| crate::rest::query_routes_watch(raw_q))
-        {
-            verb = rk_wire::Verb::Watch.as_str().to_owned();
-        }
-        let (field_selector, label_selector) =
-            extract_request_selectors(info.path, &verb, no_frag.split_once('?').map(|(_, q)| q));
-        return ImpersonationTarget {
+    let mut verb = info.authz_verb(raw_method);
+    if !info.is_resource_request() {
+        let t = RequestTargetRef {
             verb,
-            resource_request: true,
-            api_group: info.api_group.to_owned(),
-            api_version: info.api_version.to_owned(),
-            resource: info.resource.to_owned(),
-            subresource: info.subresource.to_owned(),
-            namespace: info.namespace.to_owned(),
-            name: info.name.as_ref().to_owned(),
-            path: info.path.to_owned(),
-            field_selector,
-            label_selector,
+            resource_request: false,
+            api_group: "",
+            api_version: "",
+            resource: "",
+            subresource: "",
+            namespace: "",
+            name: "",
+            path: info.path,
+            field_selector: String::new(),
+            label_selector: String::new(),
         };
+        return f(Ok((t, &info)));
     }
-    ImpersonationTarget {
+    // Upstream `requestinfo.go:222-243`: ONLY nameless GETs rewrite to
+    // `watch` / `list`; a named GET with `?watch=` stays `get`.
+    if path_only_fallback
+        && info.subresource.is_empty()
+        && info.name.is_empty()
+        && matches!(info.verb, rk_wire::Verb::Get | rk_wire::Verb::List)
+        && no_frag
+            .split_once('?')
+            .is_some_and(|(_, raw_q)| crate::rest::query_routes_watch(raw_q))
+    {
+        verb = std::borrow::Cow::Borrowed(rk_wire::Verb::Watch.as_str());
+    }
+    let (field_selector, label_selector) =
+        extract_request_selectors(info.path, &verb, no_frag.split_once('?').map(|(_, q)| q));
+    let t = RequestTargetRef {
         verb,
-        resource_request: false,
-        path: info.path.to_owned(),
-        ..ImpersonationTarget::default()
-    }
+        resource_request: true,
+        api_group: info.api_group,
+        api_version: info.api_version,
+        resource: info.resource,
+        subresource: info.subresource,
+        namespace: info.namespace,
+        name: &info.name,
+        path: info.path,
+        field_selector,
+        label_selector,
+    };
+    f(Ok((t, &info)))
 }
 
 /// Returns `true` when `path` used the deprecated `/watch/` or `/proxy/` path

@@ -221,11 +221,19 @@ thread_local! {
     /// grows once per thread instead of reallocating while each body grows
     /// (see [`encode_msg`]); never kept above [`STAGE_KEEP_BYTES`].
     static STAGE: core::cell::Cell<Vec<u8>> = const { core::cell::Cell::new(Vec::new()) };
+    /// Encoded bytes per item of this thread's last list body that needed
+    /// a staging buffer above [`STAGE_KEEP_BYTES`] (`0`: none yet); see
+    /// [`encode_list_msg`].
+    static LIST_ITEM_BYTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 /// Largest body copied out of the staging buffer, and largest staging
 /// capacity a thread keeps between bodies (template 4: 64 KiB).
 const STAGE_KEEP_BYTES: usize = 64 * 1024;
+
+/// Largest up-front staging reservation [`encode_list_msg`] makes from its
+/// size estimate (larger bodies grow past it as before).
+const STAGE_HINT_MAX: usize = 64 << 20;
 
 /// Encodes any message in `format`.
 ///
@@ -239,11 +247,53 @@ pub(crate) fn encode_msg<M: Message>(
     format: WireFormat,
     pretty: bool,
 ) -> ApiResult<Vec<u8>> {
+    encode_staged(m, format, pretty, 0)
+}
+
+/// [`encode_msg`] for a list body of `items` items.
+///
+/// A body above [`STAGE_KEEP_BYTES`] leaves with the staging buffer, so the
+/// next large list would otherwise regrow a fresh one by doubling (a 1 MiB
+/// body: ~12 reallocations copying ~2x its size). This thread remembers the
+/// bytes per item of its last large list and reserves `items` times that
+/// (+1/8) up front, capped at [`STAGE_HINT_MAX`]. The kept capacity cap is
+/// unchanged: an over-estimate for a small body is dropped by [`restage`].
+/// The bytes are exactly what [`encode_msg`] writes.
+pub(crate) fn encode_list_msg<M: Message>(
+    m: &M,
+    items: usize,
+    format: WireFormat,
+    pretty: bool,
+) -> ApiResult<Vec<u8>> {
+    let per_item = LIST_ITEM_BYTES.with(core::cell::Cell::get);
+    let hint = per_item.saturating_mul(items).min(STAGE_HINT_MAX);
+    let hint = if hint > STAGE_KEEP_BYTES { hint } else { 0 };
+    let body = encode_staged(m, format, pretty, hint)?;
+    if items > 0 && (hint > 0 || body.len() > STAGE_KEEP_BYTES) {
+        // Learn (or correct an over-estimate) from this body.
+        let per = body.len().div_ceil(items);
+        LIST_ITEM_BYTES.with(|c| c.set(per.saturating_add(per / 8)));
+    }
+    Ok(body)
+}
+
+/// Stages `m` into this thread's buffer, reserving `hint` bytes up front
+/// when it is non-zero (else the usual 256).
+fn encode_staged<M: Message>(
+    m: &M,
+    format: WireFormat,
+    pretty: bool,
+    hint: usize,
+) -> ApiResult<Vec<u8>> {
     // Re-entrant use (never expected) finds the slot empty and stages into
     // a fresh buffer.
     let mut staged = STAGE.with(core::cell::Cell::take);
     staged.clear();
-    staged.reserve(256);
+    if hint > 0 {
+        staged.reserve_exact(hint);
+    } else {
+        staged.reserve(256);
+    }
     let r = SCRATCH.with(|cell| {
         let mut fresh = ScratchBuf::new();
         // Re-entrant use (never expected) falls back to a fresh buffer.
@@ -1384,6 +1434,28 @@ const fn is_public_probe_route(info: &RequestInfo<'_>) -> bool {
         )
 }
 
+/// Whether [`ApiPipeline::authorize_request_with_method`] for
+/// `(raw_method, target)` authorized exactly `a` (identity aside: both use
+/// the caller's).
+fn pre_body_attrs_match(a: &AuthzAttributes<'_>, raw_method: &str, target: &str) -> bool {
+    crate::auth::with_request_target(raw_method, target, |parsed| {
+        parsed.is_ok_and(|(t, _)| {
+            let b = t.as_authz_attrs(a.identity);
+            a.verb == b.verb
+                && a.resource_request == b.resource_request
+                && a.api_group == b.api_group
+                && a.api_version == b.api_version
+                && a.resource == b.resource
+                && a.subresource == b.subresource
+                && a.namespace == b.namespace
+                && a.name == b.name
+                && a.path == b.path
+                && a.field_selector == b.field_selector
+                && a.label_selector == b.label_selector
+        })
+    })
+}
+
 impl<S: KvStore> ApiPipeline<S>
 where
     S::Watch: 'static,
@@ -1417,32 +1489,19 @@ where
         identity: &Identity,
     ) -> ApiResult<PreBodyDecision> {
         self.ensure_rbac_fresh().await?;
-        let method = Method::parse(raw_method);
-        let mut scratch = UrlScratch::new();
-        let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
-        let info = match rk_wire::parse_request_allow_dots(method, target, &mut scratch) {
-            Ok(info) => info,
-            Err(e) => {
-                let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
-                scratch.reset();
-                match rk_wire::parse_request_allow_dots(method, raw_path, &mut scratch) {
-                    Ok(info) => info,
-                    Err(_) => return Err(ApiError::wire(&e)),
-                }
-            }
-        };
         // Single source of truth with KEP-5284 constrained impersonation
         // (`auth::request_target_from_http_method`, upstream `requestinfo.go:127-274`
-        // + `filters/authorization.go:113-149`).
-        let req_target = crate::auth::request_target_from_http_method(raw_method, target);
-        check(
-            &*self.authz,
-            &req_target.as_authz_attrs(identity, &req_target.verb),
-        )?;
-        if !info.is_resource_request() && is_public_probe_route(&info) {
-            return Ok(PreBodyDecision::SkipBody);
-        }
-        Ok(PreBodyDecision::Allow)
+        // + `filters/authorization.go:113-149`), parsed once: the same parse
+        // classifies public probes. A path that fails to route even without
+        // its query is rejected with the strict parse's error.
+        crate::auth::with_request_target(raw_method, target, |parsed| -> ApiResult<_> {
+            let (t, info) = parsed.map_err(|e| ApiError::wire(&e))?;
+            check(&*self.authz, &t.as_authz_attrs(identity))?;
+            if !info.is_resource_request() && is_public_probe_route(info) {
+                return Ok(PreBodyDecision::SkipBody);
+            }
+            Ok(PreBodyDecision::Allow)
+        })
     }
 
     /// Serves one request.
@@ -1458,7 +1517,10 @@ where
     }
 
     /// Like [`Self::handle_with_method`], for callers (`https.rs`) that have
-    /// already authorized the request once via [`Self::authorize_request_with_method`].
+    /// already authorized the request once via [`Self::authorize_request_with_method`]
+    /// with the SAME `raw_method`, `req.target` and `req.identity`: the
+    /// attributes that check authorized are not authorized again (see
+    /// `pre_authorized_once`).
     pub async fn handle_preauthorized_with_method(
         &self,
         raw_method: &str,
@@ -1582,7 +1644,7 @@ where
                 if openapi && self.aggregation_needs_load() {
                     Box::pin(self.aggregation_load()).await?;
                 }
-                Box::pin(self.non_resource(info, query_err, raw_method, req)).await
+                Box::pin(self.non_resource(info, query_err, raw_method, req, pre_authorized)).await
             }
             RequestKind::Discovery => {
                 if self.crds.is_some() {
@@ -1594,7 +1656,7 @@ where
                 if self.aggregation_needs_load() {
                     Box::pin(self.aggregation_load()).await?;
                 }
-                self.discovery(info, query_err, raw_method, req)
+                self.discovery(info, query_err, raw_method, req, pre_authorized)
             }
             RequestKind::Resource => {
                 if self.aggregation.is_some() && !info.api_group.is_empty() {
@@ -1612,35 +1674,73 @@ where
                         }
                     }
                 }
-                self.resource(info, query_err, req, pre_authorized).await
+                self.resource(info, query_err, raw_method, req, pre_authorized)
+                    .await
             }
         }
     }
 
+    /// Authorizes a non-resource / discovery request (skipped when
+    /// [`Self::pre_authorized_once`]).
     fn authorize_path(
         &self,
         info: &RequestInfo<'_>,
         raw_method: &str,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<()> {
         let verb = info.authz_verb(raw_method);
-        check(
-            &*self.authz,
-            &AuthzAttributes {
-                identity: req.identity,
-                verb: &verb,
-                resource_request: false,
-                api_group: "",
-                api_version: "",
-                resource: "",
-                subresource: "",
-                namespace: "",
-                name: "",
-                path: info.path,
-                field_selector: "",
-                label_selector: "",
-            },
-        )
+        let attrs = AuthzAttributes {
+            identity: req.identity,
+            verb: &verb,
+            resource_request: false,
+            api_group: "",
+            api_version: "",
+            resource: "",
+            subresource: "",
+            namespace: "",
+            name: "",
+            path: info.path,
+            field_selector: "",
+            label_selector: "",
+        };
+        if Self::pre_authorized_once(&attrs, raw_method, req, pre_authorized) {
+            return Ok(());
+        }
+        check(&*self.authz, &attrs)
+    }
+
+    /// Whether the pre-body check ([`Self::authorize_request_with_method`])
+    /// already authorized exactly `attrs`, so a second identical `authorize`
+    /// is skipped: `pre_authorized` is set only by
+    /// [`Self::handle_preauthorized_with_method`] AND when the strict query
+    /// parse succeeded (no `query_err`).
+    ///
+    /// Both checks route the same `(method, path)` with the same routing
+    /// view of the query (`watch`, `fieldSelector`), and take selectors from
+    /// the same raw query, so the attributes are identical. The one case
+    /// where this request's query converts but the pre-body (body-less)
+    /// strict parse does not is a `DELETE` with a body (`has_body` only
+    /// changes `DeleteOptions` decoding), whose routing never consults the
+    /// query. When this request's query fails to convert, the pre-body check
+    /// used its path-only fallback (and `watch` rewrite), so the request is
+    /// authorized again. In-process callers never set `pre_authorized`.
+    /// Debug builds re-derive the pre-body attributes and assert they match.
+    fn pre_authorized_once(
+        attrs: &AuthzAttributes<'_>,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+        pre_authorized: bool,
+    ) -> bool {
+        if !pre_authorized {
+            return false;
+        }
+        debug_assert!(
+            pre_body_attrs_match(attrs, raw_method, req.target),
+            "pre-body authorization attributes differ from {attrs:?} for {raw_method} {}",
+            req.target
+        );
+        true
     }
 
     async fn non_resource(
@@ -1649,8 +1749,9 @@ where
         query_err: Option<WireError>,
         raw_method: &str,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
-        self.authorize_path(info, raw_method, req)?;
+        self.authorize_path(info, raw_method, req, pre_authorized && query_err.is_none())?;
         let (kind, root) = match info.non_resource {
             NonResourcePath::Version => {
                 if let Some(r) = read_only(info, req) {
@@ -1764,8 +1865,9 @@ where
         query_err: Option<WireError>,
         raw_method: &str,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
-        self.authorize_path(info, raw_method, req)?;
+        self.authorize_path(info, raw_method, req, pre_authorized && query_err.is_none())?;
         if let Some(r) = read_only(info, req) {
             return Ok(r);
         }
@@ -1815,12 +1917,17 @@ where
 
     /// Authorizes a routed resource request (`server/config.go:1040`,
     /// `requestinfo.go:191-271`, `filters/authorization.go:113-149`).
+    ///
+    /// Skipped when the HTTPS pre-body check already authorized these exact
+    /// attributes ([`Self::pre_authorized_once`]).
     fn authorize_resource(
         &self,
         def: &ResourceDef,
         info: &RequestInfo<'_>,
         verb: Verb,
+        raw_method: &str,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<()> {
         let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
         let (field_selector, label_selector) = crate::auth::extract_request_selectors(
@@ -1828,23 +1935,24 @@ where
             verb.as_str(),
             no_frag.split_once('?').map(|(_, q)| q),
         );
-        check(
-            &*self.authz,
-            &AuthzAttributes {
-                identity: req.identity,
-                verb: verb.as_str(),
-                resource_request: true,
-                api_group: def.group,
-                api_version: def.version,
-                resource: def.resource,
-                subresource: info.subresource,
-                namespace: info.namespace,
-                name: &info.name,
-                path: info.path,
-                field_selector: &field_selector,
-                label_selector: &label_selector,
-            },
-        )
+        let attrs = AuthzAttributes {
+            identity: req.identity,
+            verb: verb.as_str(),
+            resource_request: true,
+            api_group: def.group,
+            api_version: def.version,
+            resource: def.resource,
+            subresource: info.subresource,
+            namespace: info.namespace,
+            name: &info.name,
+            path: info.path,
+            field_selector: &field_selector,
+            label_selector: &label_selector,
+        };
+        if Self::pre_authorized_once(&attrs, raw_method, req, pre_authorized) {
+            return Ok(());
+        }
+        check(&*self.authz, &attrs)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1852,6 +1960,7 @@ where
         &self,
         info: &RequestInfo<'_>,
         query_err: Option<WireError>,
+        raw_method: &str,
         req: &RestRequest<'_>,
         pre_authorized: bool,
     ) -> ApiResult<RestReply> {
@@ -1907,7 +2016,14 @@ where
         // Authorization runs before route-level 405 and before query option
         // decoding, matching upstream `server/config.go:1040` (`WithAuthorization`)
         // and `endpoints/installer.go:529`.
-        self.authorize_resource(def, info, verb, req)?;
+        self.authorize_resource(
+            def,
+            info,
+            verb,
+            raw_method,
+            req,
+            pre_authorized && query_err.is_none(),
+        )?;
         if is_method_not_allowed(def, verb, info) {
             return Err(ApiError::method_not_allowed());
         }
@@ -2275,13 +2391,14 @@ where
             }));
         }
         let pretty = c.pretty(n);
+        let count = items.len();
         let body = match n.target {
-            Target::Object => encode_msg(&K::new_list(meta, items), n.format, pretty)?,
+            Target::Object => encode_list_msg(&K::new_list(meta, items), count, n.format, pretty)?,
             Target::Table => {
                 let opts = self.table_opts(c, n)?;
                 items.iter_mut().for_each(ApiKind::stamp_type_meta);
                 let t = K::table(&items, Some(&meta), &opts).map_err(|e| ApiError::wire(&e))?;
-                encode_msg(&t, n.format, pretty)?
+                encode_list_msg(&t, count, n.format, pretty)?
             }
             // Upstream `endpoints/handlers/response.go:418`.
             Target::PartialObjectMetadata => {
@@ -2758,7 +2875,7 @@ fn maybe_gzip_response(resp: &mut RestResponse, accept_encoding: &str, accept: &
     }
     let large = resp.body.len() >= crate::httpcache::GZIP_MIN_BYTES;
     if can_gzip && (large || !can_identity) {
-        resp.body = crate::httpcache::gzip(&resp.body);
+        resp.body = crate::httpcache::gzip_fast(&resp.body);
         resp.headers.push(("Content-Encoding", "gzip".to_owned()));
         ensure_vary_accept_encoding(resp);
     } else if large {
@@ -3059,6 +3176,269 @@ mod tests {
                     .any(|(k, v)| *k == "Vary" && v == "Accept-Encoding"),
                 "{ae}: {:?}",
                 refused.headers
+            );
+        }
+    }
+
+    /// A large list body leaves with the staging buffer; the next large
+    /// list on the thread reserves its learned size up front (one
+    /// allocation, no doubling chain), and the thread never keeps more than
+    /// [`STAGE_KEEP_BYTES`] of staging capacity.
+    #[test]
+    fn large_list_reserves_learned_size_up_front() {
+        use crate::kind::types::ConfigMap;
+        fn list(n: usize, value_len: usize) -> <ConfigMap as ApiKind>::List {
+            let items = (0..n)
+                .map(|i| {
+                    let mut cm = ConfigMap {
+                        data: Some([("k".to_owned(), "v".repeat(value_len))].into()),
+                        ..ConfigMap::default()
+                    };
+                    cm.metadata.name = format!("cm-{i}");
+                    cm
+                })
+                .collect();
+            ConfigMap::new_list(ListMeta::default(), items)
+        }
+        fn kept() -> usize {
+            STAGE.with(|s| {
+                let v = s.take();
+                let cap = v.capacity();
+                s.set(v);
+                cap
+            })
+        }
+        // Fresh thread: no learned size, no staged buffer.
+        std::thread::spawn(|| {
+            let n = 300;
+            let big = list(n, 1000);
+            let cold = encode_list_msg(&big, n, WireFormat::Json, false).unwrap();
+            assert!(cold.len() > STAGE_KEEP_BYTES, "{}", cold.len());
+            assert_eq!(kept(), 0, "the large body took the staging buffer");
+            let per = cold.len().div_ceil(n);
+            let hint = (per + per / 8) * n;
+            let warm = encode_list_msg(&big, n, WireFormat::Json, false).unwrap();
+            assert_eq!(warm, cold);
+            assert_eq!(
+                warm.capacity(),
+                hint,
+                "the warm list stages into one up-front reservation"
+            );
+            assert_eq!(warm, encode_msg(&big, WireFormat::Json, false).unwrap());
+            // An over-estimate (small items) is not kept, and is corrected.
+            let small = encode_list_msg(&list(100, 1), 100, WireFormat::Json, false).unwrap();
+            assert!(small.len() <= STAGE_KEEP_BYTES, "{}", small.len());
+            assert!(kept() <= STAGE_KEEP_BYTES, "{}", kept());
+            let per_small = small.len().div_ceil(100);
+            assert_eq!(
+                LIST_ITEM_BYTES.with(core::cell::Cell::get),
+                per_small + per_small / 8
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Records every authorization (verb, resource, path) and denies
+    /// `secrets`.
+    struct CountingAuthz(Arc<std::sync::Mutex<Vec<(String, String, String)>>>);
+
+    impl crate::auth::Authorizer for CountingAuthz {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> crate::auth::Decision {
+            self.0.lock().unwrap().push((
+                a.verb.to_owned(),
+                a.resource.to_owned(),
+                a.path.to_owned(),
+            ));
+            if a.resource == "secrets" {
+                crate::auth::Decision::Deny("no secrets".to_owned())
+            } else {
+                crate::auth::Decision::Allow
+            }
+        }
+    }
+
+    fn counting_pipeline() -> (
+        crate::pipeline::ApiPipeline<rk_mvcc_cacher::MvccCacher>,
+        Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pipe = crate::pipeline::ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new())
+            .with_authorizer(CountingAuthz(Arc::clone(&seen)));
+        (pipe, seen)
+    }
+
+    fn get<'a>(target: &'a str, id: &'a Identity) -> RestRequest<'a> {
+        RestRequest {
+            method: Method::Get,
+            target,
+            accept: "application/json",
+            content_type: "application/json",
+            body: &[],
+            identity: id,
+            user_agent: "test/1.0",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        }
+    }
+
+    /// The HTTPS flow (pre-body check, then `handle_preauthorized_with_method`)
+    /// authorizes an allowed request exactly once; a query that fails to
+    /// convert is authorized again (the pre-body check used its path-only
+    /// fallback); a denied request stays denied; in-process `handle` still
+    /// authorizes.
+    #[tokio::test]
+    async fn preauthorized_request_authorizes_once() {
+        let (pipe, seen) = counting_pipeline();
+        let id = Identity::new("counted");
+        let take = || core::mem::take(&mut *seen.lock().unwrap());
+        for (target, verb, resource) in [
+            (
+                "/api/v1/namespaces/default/configmaps",
+                "list",
+                "configmaps",
+            ),
+            (
+                "/api/v1/namespaces/default/configmaps?watch=0",
+                "list",
+                "configmaps",
+            ),
+            (
+                "/api/v1/namespaces/default/configmaps?labelSelector=a%3Db",
+                "list",
+                "configmaps",
+            ),
+            (
+                "/api/v1/namespaces/default/configmaps/missing",
+                "get",
+                "configmaps",
+            ),
+            ("/version", "get", ""),
+            ("/apis", "get", ""),
+            ("/healthz", "get", ""),
+        ] {
+            pipe.authorize_request_with_method("GET", target, &id)
+                .await
+                .unwrap();
+            let r = pipe
+                .handle_preauthorized_with_method("GET", &get(target, &id))
+                .await
+                .into_response()
+                .unwrap();
+            assert_ne!(r.code, 403, "{target}");
+            let calls = take();
+            assert_eq!(calls.len(), 1, "{target}: {calls:?}");
+            assert_eq!(
+                (calls[0].0.as_str(), calls[0].1.as_str()),
+                (verb, resource),
+                "{target}"
+            );
+            // In-process (Loopback) dispatch authorizes on its own.
+            let r = pipe
+                .handle(&get(target, &id))
+                .await
+                .into_response()
+                .unwrap();
+            assert_ne!(r.code, 403, "{target}");
+            assert_eq!(take().len(), 1, "{target}");
+        }
+
+        // Unconvertible query: authorized twice, then the query error.
+        let bad = "/api/v1/namespaces/default/configmaps?timeoutSeconds=notanumber";
+        pipe.authorize_request_with_method("GET", bad, &id)
+            .await
+            .unwrap();
+        let r = pipe
+            .handle_preauthorized_with_method("GET", &get(bad, &id))
+            .await
+            .into_response()
+            .unwrap();
+        assert!(r.code == 400 || r.code == 422, "{}", r.code);
+        assert_eq!(take().len(), 2);
+
+        // Denied: the pre-body check refuses, and the in-process path too.
+        let secrets = "/api/v1/namespaces/default/secrets";
+        let e = pipe
+            .authorize_request_with_method("GET", secrets, &id)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), 403);
+        let r = pipe
+            .handle(&get(secrets, &id))
+            .await
+            .into_response()
+            .unwrap();
+        assert_eq!(r.code, 403);
+        assert_eq!(take().len(), 2);
+    }
+
+    /// Pre-body classification parses once and keeps its error behaviour:
+    /// a path that fails to route is rejected with the strict parse's error
+    /// (never authorized), an unconvertible query falls back to the path
+    /// (nameless `GET ?watch` authorizes `watch`), and public probes skip
+    /// the body even with a malformed query.
+    #[tokio::test]
+    async fn pre_body_parse_errors_and_fallbacks() {
+        let (pipe, seen) = counting_pipeline();
+        let id = Identity::new("counted");
+        let take = || core::mem::take(&mut *seen.lock().unwrap());
+        for target in [
+            "/api/v1/namespaces/a%2Fb/configmaps",
+            "/api/v1/namespaces/default/configmaps/%zz",
+            "/api/v1/namespaces/default/configmaps/a\\b?watch=true",
+        ] {
+            let e = pipe
+                .authorize_request_with_method("GET", target, &id)
+                .await
+                .unwrap_err();
+            let mut scratch = UrlScratch::new();
+            let want = ApiError::wire(
+                &rk_wire::parse_request_allow_dots(Method::Get, target, &mut scratch).unwrap_err(),
+            );
+            assert_eq!(
+                (e.code(), &e.status().message),
+                (want.code(), &want.status().message),
+                "{target}"
+            );
+            assert!(take().is_empty(), "{target}: never authorized");
+            // The impersonation / APF classification of the same target is
+            // the raw-path non-resource fallback.
+            let t = crate::auth::request_target_from_http_method("GET", target);
+            assert!(!t.resource_request, "{target}");
+            assert_eq!(t.verb, "get");
+            assert_eq!(t.path, target.split_once('?').map_or(target, |(p, _)| p));
+        }
+        let cases = [
+            (
+                "/api/v1/namespaces/default/configmaps?watch=true&timeoutSeconds=notanumber",
+                "watch",
+                "configmaps",
+                PreBodyDecision::Allow,
+            ),
+            (
+                "/api/v1/namespaces/default/configmaps/c?watch=true&timeoutSeconds=notanumber",
+                "get",
+                "configmaps",
+                PreBodyDecision::Allow,
+            ),
+            ("/healthz?verbose=%zz", "get", "", PreBodyDecision::SkipBody),
+            ("/livez/ping", "get", "", PreBodyDecision::SkipBody),
+            ("/version#frag", "get", "", PreBodyDecision::SkipBody),
+            ("/apis", "get", "", PreBodyDecision::Allow),
+        ];
+        for (target, verb, resource, decision) in cases {
+            let d = pipe
+                .authorize_request_with_method("GET", target, &id)
+                .await
+                .unwrap();
+            assert_eq!(d, decision, "{target}");
+            let calls = take();
+            assert_eq!(calls.len(), 1, "{target}: {calls:?}");
+            assert_eq!(
+                (calls[0].0.as_str(), calls[0].1.as_str()),
+                (verb, resource),
+                "{target}"
             );
         }
     }
