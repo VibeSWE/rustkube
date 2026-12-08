@@ -920,6 +920,9 @@ impl MirrorContext {
                 Ok(true)
             }
             Err(err) if err.holds_object() => {
+                if err.kind() == MirrorErrorKind::Contended {
+                    self.metrics.contended_deferrals_total.inc();
+                }
                 self.held.hold(&self.metrics, res, key, err.to_string());
                 Ok(true)
             }
@@ -4404,6 +4407,26 @@ impl Mirrored {
 /// keeps changing between the observation and the pinned write.
 const MAX_OBJECT_PROVENANCE_ATTEMPTS: usize = 4;
 
+/// Base pause before [`mirror_object`] restarts the provenance rule after
+/// the target object changed under a pinned write: doubled per attempt, plus
+/// up to as much again of random jitter (at most ~280 ms over all restarts),
+/// so a live target-side writer — a Node heartbeat, a node-lifecycle taint,
+/// a status controller — gets a window to settle instead of being raced by
+/// back-to-back re-reads.
+const OBJECT_PROVENANCE_BACKOFF: Duration = Duration::from_millis(20);
+
+/// The pause before provenance restart `attempt + 1` (see
+/// [`OBJECT_PROVENANCE_BACKOFF`]).
+fn provenance_backoff(attempt: usize) -> Duration {
+    use std::hash::BuildHasher as _;
+    let shift = u32::try_from(attempt).unwrap_or(u32::MAX).min(4);
+    let base = OBJECT_PROVENANCE_BACKOFF.saturating_mul(1_u32 << shift);
+    let span = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    // Per-call random keys: no extra dependency, different on every pause.
+    let noise = std::collections::hash_map::RandomState::new().hash_one(attempt);
+    base.saturating_add(Duration::from_millis(noise % span.saturating_add(1)))
+}
+
 /// # The provenance rule for ordinary (non-CRD) objects (R16 P0-1)
 ///
 /// EVERY write and EVERY delete of a non-CRD target object — a watch
@@ -4446,7 +4469,16 @@ const MAX_OBJECT_PROVENANCE_ATTEMPTS: usize = 4;
 ///    uid OR the same uid with another source-uid annotation (an in-place
 ///    adoption, R18 P0-1 — the retry rule of `target.rs`): then nothing
 ///    lands on the object and the rule restarts from the observation
-///    (bounded by [`MAX_OBJECT_PROVENANCE_ATTEMPTS`]).
+///    (bounded by [`MAX_OBJECT_PROVENANCE_ATTEMPTS`], with a jittered
+///    [`provenance_backoff`] between restarts).
+/// 5. **A target that never holds still is DEFERRED, not fatal.** When every
+///    bounded restart found the target changed again (a live target-side
+///    writer racing the replay), the object is
+///    [`MirrorErrorKind::Contended`]: held like a blocked object (`/readyz`
+///    `503`, re-tried by the held-object relist with backoff and by its own
+///    next watch event, `--once` `Incomplete`) while the pass carries on.
+///    Deferral never relaxes rules 1–4: every write that did land went to the
+///    incarnation its own validation proved, and the retry decides afresh.
 ///
 /// An event without a uid (never produced by a real API server) cannot be
 /// reasoned about: its write keeps the pre-R17 create-or-update behaviour
@@ -4493,7 +4525,11 @@ async fn mirror_object(
     }
     let obj_ref = id.object_ref(res.gvr.clone());
     let mut look = prefer_update || TargetClient::looks_up_first(res);
+    let mut last_change = None;
     for attempt in 0..MAX_OBJECT_PROVENANCE_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(provenance_backoff(attempt - 1)).await;
+        }
         let observed = if look {
             ctx.target.get_json_optional(&obj_ref).await?
         } else {
@@ -4537,13 +4573,26 @@ async fn mirror_object(
             Ok(None) => return Ok(Mirrored::Stale),
             // A target incarnation appeared, vanished or was replaced after
             // the observation: decide again on what is there now.
-            Err(err) if err.kind() == MirrorErrorKind::TargetChanged => look = true,
+            Err(err) if err.kind() == MirrorErrorKind::TargetChanged => {
+                look = true;
+                last_change = Some(err);
+            }
             Err(err) => return Err(err),
         }
     }
-    Err(MirrorError::codec(format!(
-        "target object {obj_ref:?} kept changing during {MAX_OBJECT_PROVENANCE_ATTEMPTS} provenance validations; apply pending"
-    )))
+    // Rule 5: defer this one object; never abort the pass over it.
+    Err(object_kept_changing(&obj_ref, last_change.as_ref()))
+}
+
+/// Rule 5 of [`proven_mirror_of`]: the [`MirrorErrorKind::Contended`] hold
+/// of an object whose target kept changing under every bounded attempt.
+#[cold]
+#[inline(never)]
+fn object_kept_changing(obj_ref: &ObjectRef, last: Option<&MirrorError>) -> MirrorError {
+    let last = last.map_or_else(String::new, |err| format!(" (last: {})", err.message()));
+    MirrorError::contended(format!(
+        "target object {obj_ref:?} kept changing during {MAX_OBJECT_PROVENANCE_ATTEMPTS} provenance validations{last}; deferred to the held-object retry and the live watch"
+    ))
 }
 
 /// The write half of [`mirror_object`], on the target incarnation `pin`
@@ -7181,6 +7230,10 @@ mod r28_tests;
 #[cfg(test)]
 #[path = "engine_r29_tests.rs"]
 mod r29_tests;
+
+#[cfg(test)]
+#[path = "engine_soak_tests.rs"]
+mod soak_tests;
 
 #[cfg(test)]
 mod tests {
