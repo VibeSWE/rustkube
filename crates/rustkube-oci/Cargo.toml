@@ -16,7 +16,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ring = "0.17"
-rustix.workspace = true
+rustix = { workspace = true, features = ["system"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 ruzstd = { version = "0.7", default-features = false, features = ["std"] }

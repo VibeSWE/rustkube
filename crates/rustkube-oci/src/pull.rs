@@ -24,7 +24,7 @@ use crate::store::{
     ImageStore, LayerMeta, MANIFEST_RECORD_VERSION, PullPin, PulledImage, StoredManifestRecord,
     VerifiedLayerDescriptor, check_blob_len,
 };
-use crate::unpack::{UnpackOptions, UnpackPrivilegeMode, unpack_layer_file};
+use crate::unpack::{UnpackOptions, UnpackPrivilegeMode, unpack_layer_file_staged};
 
 type SharedOutcome<V> = core::result::Result<V, Arc<String>>;
 type SlotTx<V> = watch::Sender<Option<SharedOutcome<V>>>;
@@ -659,12 +659,17 @@ impl ImagePuller {
                     // Even when `diff_id` is already unpacked (warmed from a
                     // different blob), `blob_digest` must be decompressed and
                     // verified to hash to `diff_id` before it may be linked.
+                    // The staging guard carries `store.durability()`: in
+                    // `SyncFs` mode it pins the `syncfs` fd BEFORE the unpack
+                    // writes anything, the unpack skips per-file `sync_data`,
+                    // and `commit_layer_with_meta` `syncfs`es that fd. The
+                    // policy comes from the guard, never from `opts`.
                     let tmp_dir = store_unpack.create_temp_dir("layer")?;
-                    let stats = unpack_layer_file(
+                    let stats = unpack_layer_file_staged(
                         &blob_path_owned,
                         compression,
                         Some(diff_id),
-                        tmp_dir.path(),
+                        &tmp_dir,
                         &opts,
                     )?;
                     let meta = LayerMeta {
@@ -679,7 +684,7 @@ impl ImagePuller {
                         require_privileged,
                     )?;
                     // `ensure_blob` verified the blob's digest and exact
-                    // `compressed_size`; `unpack_layer_file` decoded it with
+                    // `compressed_size`; `unpack_layer_file_staged` decoded it with
                     // `compression` and verified sha256(uncompressed) == diff_id.
                     // Re-check the true length right before persisting so a
                     // descriptor whose `size` differs can never be recorded.
