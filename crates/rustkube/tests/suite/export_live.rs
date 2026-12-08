@@ -59,6 +59,10 @@ fn with_server<T>(root: &Path, f: impl AsyncFnOnce(&RemoteClient) -> T) -> (Path
     let out = rt.block_on(async {
         let mut config = ServerConfig::for_tests(&data_dir);
         config.node_name = "export-live".to_owned();
+        // The server's own Events carry a TTL lease, and exporting those is
+        // F-047 (a separate slice): a zero TTL stores them lease-free so this
+        // suite isolates the APIService path.
+        config.event_ttl = std::time::Duration::ZERO;
         let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
         let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
         let out = f(&admin).await;
