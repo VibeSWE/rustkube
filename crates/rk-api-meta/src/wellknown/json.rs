@@ -559,7 +559,7 @@ pub(crate) fn write_bytes_str(b: &[u8], out: &mut Vec<u8>) {
 
 /// `true` for an ASCII byte Go's HTML-safe `encoding/json` emits verbatim
 /// inside a string (`0x20..=0x7f`, except `"`, `\`, `<`, `>`, `&`).
-#[inline(always)]
+#[inline]
 const fn json_ascii_verbatim(c: u8) -> bool {
     matches!(c, 0x20..=0x7f) && !matches!(c, b'"' | b'\\' | b'<' | b'>' | b'&')
 }

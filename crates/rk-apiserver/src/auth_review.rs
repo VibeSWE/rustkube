@@ -3136,14 +3136,24 @@ pub(crate) mod tests {
             assert_eq!(err.code(), 403, "{target}");
         }
         // Dispatch alone: still 403 for the served resource...
-        let code = |t| {
-            let r = pipe.handle(&get(t));
-            async move { r.await.into_response().expect("response").code }
-        };
-        assert_eq!(code(served).await, 403);
+        let served_get = get(served);
+        let unserved_get = get(unserved);
+        let served_code = pipe
+            .handle(&served_get)
+            .await
+            .into_response()
+            .expect("response")
+            .code;
+        let unserved_code = pipe
+            .handle(&unserved_get)
+            .await
+            .into_response()
+            .expect("response")
+            .code;
+        assert_eq!(served_code, 403);
         // ...but `404` for the unserved one: existence is observable, so the
         // pre-body check stays on every request, bodyless or not.
-        assert_eq!(code(unserved).await, 404);
+        assert_eq!(unserved_code, 404);
     }
 
     #[tokio::test]
