@@ -3936,3 +3936,159 @@ async fn clearing_mount_hold_under_publishing_intent_retains_pending_orphan() {
     assert!(!orphan.exists());
     wait_until("holds cleared", || mgr.unresolved_mounts().is_empty()).await;
 }
+
+// ------------------------------------------------------------------ alloc probes
+
+/// `CountingAlloc` probes. Counting is thread-isolated via `const`-initialised
+/// native TLS, so allocations made by libtest's other threads (and the other
+/// suite tests running in parallel) never pollute a measurement.
+mod alloc_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::fmt::Write as _;
+    use std::path::Path;
+
+    use rk_volume_manager::MountTable;
+
+    struct CountingAlloc;
+
+    #[derive(Clone, Copy)]
+    struct ThreadAllocState {
+        tracking: bool,
+        calls: usize,
+        bytes: usize,
+    }
+
+    thread_local! {
+        static THREAD_ALLOC: Cell<ThreadAllocState> = const {
+            Cell::new(ThreadAllocState { tracking: false, calls: 0, bytes: 0 })
+        };
+    }
+
+    #[inline]
+    fn record_alloc(size: usize) {
+        if let Ok(()) = THREAD_ALLOC.try_with(|cell| {
+            let mut state = cell.get();
+            if state.tracking {
+                state.calls = state.calls.saturating_add(1);
+                state.bytes = state.bytes.saturating_add(size);
+                cell.set(state);
+            }
+        }) {}
+    }
+
+    // SAFETY: Delegates every allocator operation directly to
+    // `std::alloc::System` while counting only the measuring thread's calls
+    // via `const` native TLS.
+    #[allow(unsafe_code)]
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record_alloc(layout.size());
+            // SAFETY: Delegates directly to the standard `System` allocator.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: Delegates directly to the standard `System` allocator.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record_alloc(layout.size());
+            // SAFETY: Delegates directly to the standard `System` allocator.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            record_alloc(new_size);
+            // SAFETY: Delegates directly to the standard `System` allocator.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: CountingAlloc = CountingAlloc;
+
+    fn arm() {
+        THREAD_ALLOC.with(|cell| {
+            cell.set(ThreadAllocState {
+                tracking: true,
+                calls: 0,
+                bytes: 0,
+            });
+        });
+    }
+
+    fn disarm() -> (usize, usize) {
+        THREAD_ALLOC.with(|cell| {
+            let state = cell.get();
+            cell.set(ThreadAllocState {
+                tracking: false,
+                calls: 0,
+                bytes: 0,
+            });
+            (state.calls, state.bytes)
+        })
+    }
+
+    /// A busy kubelet node's `/proc/self/mountinfo`: projected-token tmpfs,
+    /// CSI publications (with a `\040` escape), container rootfs overlays
+    /// and pod `shm` mounts, one line each in rotation.
+    fn mountinfo_fixture(lines: usize) -> Vec<u8> {
+        let mut s = String::new();
+        for i in 0..lines {
+            let id = 100 + i;
+            let uid = format!("{i:08x}-0000-4000-8000-000000000000");
+            let written = match i % 4 {
+                0 => writeln!(
+                    s,
+                    "{id} 22 0:{i} / /var/lib/kubelet/pods/{uid}/volumes/kubernetes.io~projected/kube-api-access-{i} rw,relatime shared:{i} - tmpfs tmpfs rw,size=262144k,inode64"
+                ),
+                1 => writeln!(
+                    s,
+                    "{id} 22 8:{i} /pv{i} /var/lib/kubelet/pods/{uid}/volumes/kubernetes.io~csi/pvc\\040{i}/mount rw,noatime master:{i} - ext4 /dev/sdb{i} rw,errors=remount-ro"
+                ),
+                2 => writeln!(
+                    s,
+                    "{id} 22 0:{i} / /run/containerd/io.containerd.runtime.v2.task/k8s.io/{uid}/rootfs rw,relatime - overlay overlay rw,lowerdir=/var/lib/l{i}:/var/lib/l0,upperdir=/var/lib/u{i},workdir=/var/lib/w{i}"
+                ),
+                _ => writeln!(
+                    s,
+                    "{id} 22 0:{i} / /run/containerd/io.containerd.grpc.v1.cri/sandboxes/{uid}/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,size=65536k,inode64"
+                ),
+            };
+            written.unwrap();
+        }
+        s.into_bytes()
+    }
+
+    /// Probe: allocations of one full `/proc/self/mountinfo` parse (done
+    /// for every built-in teardown, unpublish, unstage and hold re-scan).
+    #[test]
+    fn mountinfo_parse_alloc_probe() {
+        const LINES: usize = 512;
+        let raw = mountinfo_fixture(LINES);
+        arm();
+        let table = MountTable::parse_bytes(&raw);
+        let (calls, bytes) = disarm();
+        assert_eq!(table.entries().len(), LINES);
+        assert!(table.is_mount_point(Path::new(
+            "/var/lib/kubelet/pods/00000001-0000-4000-8000-000000000000/volumes/kubernetes.io~csi/pvc 1/mount"
+        )));
+        assert_eq!(table.entries()[2].fs_type, "overlay");
+        assert_eq!(table.entries()[3].source, "shm");
+        assert_eq!(table.entries()[1].mount_options, "rw,noatime");
+        drop(table);
+
+        const MOUNTINFO_PARSE_ALLOC_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            bytes <= MOUNTINFO_PARSE_ALLOC_BYTES_BUDGET,
+            "MOUNTINFO_PARSE_ALLOC_BYTES measured {bytes}"
+        );
+        const MOUNTINFO_PARSE_ALLOC_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            calls <= MOUNTINFO_PARSE_ALLOC_BUDGET,
+            "MOUNTINFO_PARSE_ALLOC measured {calls}"
+        );
+    }
+}

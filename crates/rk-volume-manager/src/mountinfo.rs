@@ -111,10 +111,43 @@ fn parse_line(line: &[u8]) -> Option<MountEntry> {
 }
 
 /// A parsed mount table snapshot.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct MountTable {
     entries: Vec<MountEntry>,
     points: BTreeSet<PathBuf>,
+}
+
+// Hand-written only to feed the test-only deep-copy counter; identical to
+// `#[derive(Clone)]` otherwise.
+impl Clone for MountTable {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        probe::note_entries_cloned(self.entries.len());
+        Self {
+            entries: self.entries.clone(),
+            points: self.points.clone(),
+        }
+    }
+}
+
+/// Test-only counter of [`MountEntry`]s deep-copied by [`MountTable`]
+/// clones (thread-local, so parallel tests never pollute each other).
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ENTRIES_CLONED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn note_entries_cloned(n: usize) {
+        ENTRIES_CLONED.with(|c| c.set(c.get().saturating_add(n)));
+    }
+
+    /// Entries cloned since the last call (resets).
+    pub(crate) fn take_entries_cloned() -> usize {
+        ENTRIES_CLONED.with(|c| c.replace(0))
+    }
 }
 
 impl MountTable {
