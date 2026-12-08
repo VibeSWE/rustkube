@@ -4448,12 +4448,21 @@ class WatchdogHelpers(Base):
         self.list_rc = 0
         self.absent_rc = 4
         self.manager_down = False
+        #: K3s journal per `--since` window (secs) -> text; rc / stderr of journalctl
+        self.journal: dict[int, str] = {}
+        self.journal_rc = 0
+        self.journal_err = ""
         self.w.env_extra = {"geteuid": lambda: self.euid, "getenv": self.envvars.get, "home": lambda: self.whome,
                             "loadavg": lambda: self.load, "cpu_count": lambda: self.ncpu}
         self._orig_run = self.w.run
         self.w.run = self.wd_run  # type: ignore[method-assign]
 
     def wd_run(self, argv: list[str], timeout: float) -> tuple[int, str, str]:
+        if tuple(argv[:4]) == ss.K3S_JOURNAL_ARGV_PREFIX:
+            self.wd_calls.append(list(argv))
+            secs = int(argv[4][1:-1])
+            self.assertEqual(argv, ss.k3s_journal_argv(secs))
+            return self.journal_rc, self.journal.get(secs, "-- No entries --\n"), self.journal_err
         if argv[:1] != ["systemctl"]:
             return self._orig_run(argv, timeout)
         self.wd_calls.append(list(argv))
@@ -4512,7 +4521,9 @@ class WatchdogTickTests(WatchdogHelpers):
     def assert_k3s_read_only(self) -> None:
         for argv in self.wd_calls:
             if "k3s" in argv:
-                self.assertIn(tuple(argv), (ss.K3S_NRESTARTS_ARGV, ss.K3S_ACTIVE_ARGV), argv)
+                self.assertIn(tuple(argv), (ss.K3S_NRESTARTS_ARGV, ss.K3S_ACTIVE_ARGV,
+                                            tuple(ss.k3s_journal_argv(ss.K3S_JOURNAL_WINDOW_SECS)),
+                                            tuple(ss.k3s_journal_argv(ss.K3S_JOURNAL_BASELINE_SECS))), argv)
             else:
                 self.assertEqual(argv[:2], ["systemctl", "--user"], argv)
                 if argv != ["systemctl", "--user", "show-environment"]:  # read-only manager probe
@@ -5413,7 +5424,7 @@ class VoterLaunchGuardrailTests(VoterHelpers):
         order = [a[3] if a[0] == ss.WATCHDOG_DEFAULT_PYTHON else a[2] if a[0] == "systemd-run" else a[0]
                  for p, a in self.voter_calls if p == tuple(REMOTE[2])
                  and a[0] in ("mkdir", "systemd-run", ss.WATCHDOG_DEFAULT_PYTHON)]
-        # data dir, THEN the K3s baseline, THEN its 30 s K3s-health watchdog timer, THEN the voter
+        # data dir, THEN the K3s baseline, THEN its 10 s K3s-health watchdog timer, THEN the voter
         self.assertEqual(order, ["mkdir", "watchdog-arm", "--unit=rk-shadow-watchdog", "--unit=rk-shadow-node-2"])
         # ... and the timer is PROVEN active before the voter starts
         calls = [a for p, a in self.voter_calls if p == tuple(REMOTE[2])]
@@ -5423,8 +5434,8 @@ class VoterLaunchGuardrailTests(VoterHelpers):
         harness = os.path.abspath(ss.__file__)
         for (prefix, argv), n in zip(self.wd_launches(), (1, 2, 3)):
             home = self.hosts[prefix]["home"]
-            self.assertEqual(argv, ["systemd-run", "--user", "--unit=rk-shadow-watchdog", "--on-active=30s",
-                                    "--on-unit-active=30s", "--timer-property=AccuracySec=1s", "--",
+            self.assertEqual(argv, ["systemd-run", "--user", "--unit=rk-shadow-watchdog", "--on-active=10s",
+                                    "--on-unit-active=10s", "--timer-property=AccuracySec=1s", "--",
                                     ss.WATCHDOG_DEFAULT_PYTHON, "-I", harness, "watchdog-tick", "--home", home,
                                     "--voter-unit", f"rk-shadow-node-{n}.service"])
         self.assertEqual(ss.node_argv(self.plan().nodes[1], ["printenv", "HOME"]),
@@ -6304,7 +6315,7 @@ class R7WatchdogLifecycleDeployTests(VoterHelpers):
 class R7WatchdogTripTeardownTests(WatchdogHelpers):
     """R7 P1 #2b: on a trip the record comes first, then every voter/mirror
     unit is stopped and PROVEN inactive; only then does the watchdog stop its
-    own timer - otherwise it keeps it to retry in 30 s."""
+    own timer - otherwise it keeps it to retry in 10 s."""
 
     def test_failed_voter_stop_keeps_watchdog_timer_active(self) -> None:
         self.arm()
@@ -6314,7 +6325,7 @@ class R7WatchdogTripTeardownTests(WatchdogHelpers):
         self.assertEqual(rc, 1)
         self.assertTrue(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_TRIPPED)), "record first")
         self.assertNotIn("rk-shadow-watchdog.timer", self.stops())
-        self.assertEqual(self.units["rk-shadow-watchdog.timer"], "active", "retries in 30 s")
+        self.assertEqual(self.units["rk-shadow-watchdog.timer"], "active", "retries in 10 s")
         self.assertEqual((doc["watchdog_timer_kept"], doc["all_stopped"]), (True, False))
         self.assertEqual(self.units["rk-shadow-mirror.service"], "inactive", "everything else still stopped")
         # the next tick (the voter now stoppable) finishes the teardown
@@ -7914,6 +7925,372 @@ class R10LocalCsiRejectionTests(VoterHelpers):
             self.assertTrue([p for p in ss.voter_argv_problems(bad) if "--local-csi" in p], bad)
         no_agent = [a for a in argv if a != ss.VOTER_DISABLE_AGENT_FLAG]
         self.assertTrue([p for p in ss.voter_argv_problems(no_agent) if ss.VOTER_DISABLE_AGENT_FLAG in p])
+
+
+# -- Item #8: pre-emptive K3s etcd journal trigger + 10 s / 30 s startup cadence --
+#: Realistic K3s journal lines (`journalctl -u k3s` short format; embedded
+#: etcd logs zap JSON, K3s itself logrus / klog).
+_J = "Dec 07 10:00:01 node-a k3s[1234]: "
+K3S_CLEAN_JOURNAL = "".join(_J + ln + "\n" for ln in (
+    'time="2026-12-07T10:00:00Z" level=info msg="COMPACT compactRev=123 targetCompactRev=456 currentRev=789"',
+    'I1207 10:00:00.000000    1234 trace.go:236] Trace[1]: "Update" url:/api/v1/namespaces/kube-system/configmaps/x '
+    '(07-Dec-2026 10:00:00.000) (total time: 512ms):',
+    '{"level":"info","ts":"2026-12-07T10:00:00.5Z","caller":"mvcc/index.go:214","msg":"compact tree index",'
+    '"revision":12345}',
+    '{"level":"info","ts":"2026-12-07T10:00:00.6Z","caller":"mvcc/kvstore_compaction.go:66","msg":"finished '
+    'scheduled compaction","compact-revision":12345,"took":"8.2ms","hash":1}',
+    '{"level":"info","ts":"2026-12-07T10:00:00.7Z","caller":"etcdserver/server.go:1395","msg":"triggering snapshot",'
+    '"local-member-id":"abc","local-member-applied-index":100001}',
+))
+
+
+def fdatasync_json(took: str) -> str:
+    return (_J + '{"level":"warn","ts":"2026-12-07T10:00:01.123456Z","caller":"wal/wal.go:805","msg":"slow fdatasync",'
+            f'"took":"{took}","expected-duration":"1s"}}\n')
+
+
+#: `slow fdatasync` lines strictly ABOVE 1 s, in every shape K3s/etcd emits.
+SLOW_FDATASYNC_OVER = {
+    "json-seconds": (fdatasync_json("1.623331246s"), 1.623331246),
+    "json-ms": (fdatasync_json("1250ms"), 1.25),
+    "json-minutes": (fdatasync_json("1m0.2s"), 60.2),
+    "json-just-above": (fdatasync_json("1.000001s"), 1.000001),
+    "json-micros": (fdatasync_json("1000001µs"), 1.000001),
+    "zap-console-ms": (_J + '2026-12-07T10:00:03.000Z\tWARN\twal/wal.go:805\tslow fdatasync\t'
+                       '{"took": "1250ms", "expected-duration": "1s"}\n', 1.25),
+    "logfmt-1m2s": (_J + 'time="2026-12-07T10:00:03Z" level=warning msg="slow fdatasync" took=1m2s '
+                    'expected-duration=1s\n', 62.0),
+    "text-took": (_J + "etcd: slow fdatasync took 2.65s, expected less than 1s\n", 2.65),
+    "escaped-json": (_J + 'time="2026-12-07T10:00:03Z" level=warning msg="{\\"level\\":\\"warn\\",\\"msg\\":'
+                     '\\"slow fdatasync\\",\\"took\\":\\"1.234567s\\",\\"expected-duration\\":\\"1s\\"}"\n',
+                     1.234567),
+}
+#: `slow fdatasync` lines at or BELOW 1 s: never a trip (strictly > 1.0 s).
+SLOW_FDATASYNC_NOT_OVER = {
+    "400ms": fdatasync_json("400ms"), "0.95s": fdatasync_json("0.95s"), "exactly-1.0s": fdatasync_json("1.0s"),
+    "exactly-1s": fdatasync_json("1s"), "exactly-1000ms": fdatasync_json("1000ms"),
+    "999999us": fdatasync_json("999999us"),
+    "text-1.0s": _J + "etcd: slow fdatasync took 1.0s\n",
+}
+
+
+def apply_slow_lines(n: int) -> str:
+    return "".join(
+        _J + '{"level":"warn","ts":"2026-12-07T10:00:02.000Z","caller":"etcdserver/util.go:170","msg":"apply request '
+        f'took too long","took":"{150 + i}.5ms","expected-duration":"100ms","prefix":"read-only range ",'
+        '"request":"key:\\"/registry/leases/kube-system/x\\" ","response":"range_response_count:1 size:500"}\n'
+        for i in range(n))
+
+
+class PreemptiveJournalParserTests(unittest.TestCase):
+    """Item #8: the Go/etcd duration parser and the K3s journal scan."""
+
+    def test_go_durations(self) -> None:
+        cases = {"1.6s": "1.6", "2.65s": "2.65", "1250ms": "1.25", "1.234567s": "1.234567", "1m2s": "62",
+                 "1m0.2s": "60.2", "1h": "3600", "800µs": "0.0008", "800μs": "0.0008", "800us": "0.0008",
+                 "1500000ns": "0.0015", "0": "0", ".5s": "0.5", "1.s": "1", "-2s": "-2", "+3s": "3",
+                 "1000.000001ms": "1.000000001"}
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(ss.parse_go_duration(text), ss.decimal.Decimal(want))
+        for bad in ("", "1", "abc", "1x", "1x2s", "s", "1.6sec", "1 s", "--1s", "1s2"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(ss.parse_go_duration(bad))
+
+    def test_took_is_the_took_never_the_expected_duration(self) -> None:
+        line = '{"msg":"slow fdatasync","expected-duration":"5s","took":"400ms"}'
+        self.assertEqual(ss.etcd_took_secs(line), ss.decimal.Decimal("0.4"))
+        self.assertEqual(ss.etcd_took_secs('"took" : "1.5s"'), ss.decimal.Decimal("1.5"))
+        self.assertEqual(ss.etcd_took_secs("slow fdatasync took 1.6s."), ss.decimal.Decimal("1.6"))
+        self.assertIsNone(ss.etcd_took_secs("slow fdatasync took 1.6sec"))
+
+    def test_clean_journal_counts_nothing(self) -> None:
+        scan = ss.scan_k3s_journal(K3S_CLEAN_JOURNAL)
+        self.assertEqual((scan["slow_fdatasync"], scan["slow_fdatasync_over_limit"], scan["apply_slow"]), (0, 0, 0))
+        self.assertIsNone(scan["slow_fdatasync_max_secs"])
+
+    def test_over_one_second_in_every_format(self) -> None:
+        for label, (line, secs) in SLOW_FDATASYNC_OVER.items():
+            with self.subTest(label):
+                scan = ss.scan_k3s_journal(K3S_CLEAN_JOURNAL + line)
+                self.assertEqual((scan["slow_fdatasync"], scan["slow_fdatasync_over_limit"],
+                                  scan["slow_fdatasync_unparsed"]), (1, 1, 0), scan)
+                self.assertAlmostEqual(scan["slow_fdatasync_max_secs"], secs, places=9)
+                self.assertEqual(scan["fdatasync_excerpt"], [line.rstrip("\n")])
+
+    def test_at_or_below_one_second_never_over(self) -> None:
+        for label, line in SLOW_FDATASYNC_NOT_OVER.items():
+            with self.subTest(label):
+                scan = ss.scan_k3s_journal(K3S_CLEAN_JOURNAL + line)
+                self.assertEqual((scan["slow_fdatasync"], scan["slow_fdatasync_over_limit"],
+                                  scan["slow_fdatasync_unparsed"]), (1, 0, 0), scan)
+                self.assertEqual(scan["fdatasync_excerpt"], [])
+
+    def test_unparsable_duration_is_counted_never_slow(self) -> None:
+        scan = ss.scan_k3s_journal(_J + "etcd: slow fdatasync (duration unknown)\n")
+        self.assertEqual((scan["slow_fdatasync"], scan["slow_fdatasync_over_limit"],
+                          scan["slow_fdatasync_unparsed"]), (1, 0, 1))
+
+    def test_apply_slow_counted_per_line_with_excerpt(self) -> None:
+        scan = ss.scan_k3s_journal(K3S_CLEAN_JOURNAL + apply_slow_lines(31) + fdatasync_json("0.4s"))
+        self.assertEqual((scan["apply_slow"], scan["slow_fdatasync"]), (31, 1))
+        self.assertEqual(len(scan["apply_slow_excerpt"]), ss.WATCHDOG_JOURNAL_EXCERPT_LINES)
+        self.assertIn("apply request took too long", scan["apply_slow_excerpt"][0])
+
+    def test_apply_slow_limit_is_max_of_three_x_baseline_and_30(self) -> None:
+        for rate, want in ((0, 30.0), (0.0, 30.0), (9, 30.0), (10, 30.0), (10.5, 31.5), (15, 45.0), (15.0, 45.0),
+                           (None, 30.0), (-1, 30.0), (True, 30.0), (float("nan"), 30.0), ("15", 30.0)):
+            with self.subTest(rate=rate):
+                self.assertEqual(ss.apply_slow_limit({"k3s_apply_slow_per_min": rate}), want)
+        self.assertEqual(ss.apply_slow_limit(None), 30.0)
+        self.assertEqual(ss.apply_slow_limit({}), 30.0)
+
+    def test_tick_cadence_decision(self) -> None:
+        t0 = 1_000_000.0
+        due = ss.watchdog_tick_due
+        self.assertEqual(due(t0 + 10, t0, t0 + 5), (True, 10), "fast window: every firing")
+        self.assertEqual(due(t0 + 899.9, t0, t0 + 899.8), (True, 10))
+        self.assertEqual(due(t0 + 900, t0, t0 + 890), (False, 30), "15 min after the voter start: 30 s")
+        self.assertEqual(due(t0 + 1000, t0, t0 + 975.1), (False, 30))
+        self.assertEqual(due(t0 + 1000, t0, t0 + 975), (True, 30), "half a fast tick of timer jitter")
+        self.assertEqual(due(t0 + 1000, t0, t0 + 1010), (True, 30), "future heartbeat: due")
+        self.assertEqual(due(t0 + 1000, t0, None), (True, 30), "no heartbeat: due")
+        self.assertEqual(due(t0 + 1000, None, t0 + 995), (True, 10), "unknown voter start: fast")
+        self.assertEqual(due(t0 + 1000, "x", t0 + 995), (True, 10))
+        self.assertEqual(due(t0, t0 + 5000, t0 - 1), (True, 10), "future voter start: fast")
+        self.assertGreaterEqual(ss.WATCHDOG_STALE_SECS, 4 * ss.WATCHDOG_INTERVAL_SECS)
+        self.assertEqual((ss.WATCHDOG_FAST_INTERVAL_SECS, ss.WATCHDOG_FAST_WINDOW_SECS, ss.WATCHDOG_INTERVAL_SECS),
+                         (10, 900, 30))
+
+    def test_journal_argv_is_read_only(self) -> None:
+        self.assertEqual(ss.k3s_journal_argv(60), ["journalctl", "-u", "k3s", "--since", "-60s", "--no-pager"])
+        self.assertNotIn("-q", ss.k3s_journal_argv(300), "the no-access notice must stay visible")
+
+
+class PreemptiveJournalWatchdogTests(WatchdogHelpers):
+    """Item #8 end to end: arm-time baseline, pre-emptive trips with a
+    durable reason + every rk-shadow-* unit stopped, 10 s / 30 s cadence,
+    fail-safe journal probe errors."""
+
+    ALL_SHADOW_UNITS = sorted(["rk-shadow-node-1.service", "rk-shadow-watchdog.timer", "rk-shadow-mirror.service",
+                               "rk-shadow-extra.service", *ss.HEALTH_UNITS])
+
+    def reset(self) -> None:
+        for name in os.listdir(self.wdir) if os.path.isdir(self.wdir) else []:
+            os.unlink(os.path.join(self.wdir, name))
+        self.wd_calls.clear()
+        self.journal = {}
+        self.journal_rc, self.journal_err, self.nrestarts = 0, "", 2
+        for u in self.units:
+            self.units[u] = "active"
+
+    def assert_tripped(self, trigger: str) -> dict[str, Any]:
+        rc, doc = self.tick()
+        self.assertEqual(rc, 1, doc)
+        rec = self.tripped()
+        self.assertEqual(rec["trigger"], trigger, rec)
+        self.assertEqual(sorted(self.stops()), self.ALL_SHADOW_UNITS)
+        self.assertTrue(all(st == "inactive" for u, st in self.units.items() if u != "rk-shadow-watchdog.service"))
+        self.assertTrue(doc["all_stopped"])
+        self.assertTrue(json.loads(read(os.path.join(self.wdir, ss.WATCHDOG_STOP_RESULT)))["tripped"])
+        return rec
+
+    def assert_healthy(self) -> dict[str, Any]:
+        rc, doc = self.tick()
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual(self.stops(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_TRIPPED)))
+        return json.loads(read(os.path.join(self.wdir, ss.WATCHDOG_HEARTBEAT)))
+
+    def journal_reads(self) -> list[list[str]]:
+        return [c for c in self.wd_calls if c[:1] == ["journalctl"]]
+
+    def test_clean_journal_is_healthy_and_probed_read_only(self) -> None:
+        self.journal = {300: K3S_CLEAN_JOURNAL, 60: K3S_CLEAN_JOURNAL}
+        doc = self.arm()
+        self.assertEqual((doc["baseline"]["k3s_apply_slow_per_min"], doc["baseline"]["k3s_apply_slow_baseline"]),
+                         (0.0, {"count": 0, "window_secs": 300}))
+        beat = self.assert_healthy()
+        self.assertEqual((beat["journal"]["ok"], beat["journal"]["slow_fdatasync"], beat["journal"]["apply_slow"],
+                          beat["journal_failures"], beat["cadence_secs"]), (True, 0, 0, 0, 10))
+        self.assertEqual(self.journal_reads(), [ss.k3s_journal_argv(300), ss.k3s_journal_argv(60)])
+        WatchdogTickTests.assert_k3s_read_only(self)  # type: ignore[arg-type]
+
+    def test_slow_fdatasync_over_one_second_trips_with_durable_reason(self) -> None:
+        for label, (line, secs) in SLOW_FDATASYNC_OVER.items():
+            with self.subTest(label):
+                self.reset()
+                self.arm()
+                self.journal[60] = K3S_CLEAN_JOURNAL + line + apply_slow_lines(2)
+                rec = self.assert_tripped("k3s_etcd_slow_fdatasync")
+                j = rec["journal"]
+                self.assertEqual((j["ok"], j["window_secs"], j["slow_fdatasync"], j["slow_fdatasync_over_limit"],
+                                  j["apply_slow"]), (True, 60, 1, 1, 2))
+                self.assertAlmostEqual(j["slow_fdatasync_max_secs"], secs, places=9)
+                self.assertEqual(j["fdatasync_excerpt"], [line.rstrip("\n")])
+                self.assertIn("slow fdatasync > 1s in the last 60s", rec["triggers"][0]["detail"])
+                self.assertIn(line.rstrip("\n")[:100], rec["triggers"][0]["detail"])
+                self.assertEqual(oct(os.stat(os.path.join(self.wdir, ss.WATCHDOG_TRIPPED)).st_mode & 0o777), "0o600")
+
+    def test_slow_fdatasync_at_or_below_one_second_never_trips(self) -> None:
+        for label, line in SLOW_FDATASYNC_NOT_OVER.items():
+            with self.subTest(label):
+                self.reset()
+                self.arm()
+                self.journal[60] = K3S_CLEAN_JOURNAL + line
+                beat = self.assert_healthy()
+                self.assertEqual((beat["journal"]["slow_fdatasync"], beat["journal"]["slow_fdatasync_over_limit"]),
+                                 (1, 0))
+
+    def check_apply_threshold(self, arm_lines: int, rate: float, limit: int) -> None:
+        for n, trips in ((0, False), (limit - 1, False), (limit, False), (limit + 1, True), (limit + 20, True)):
+            with self.subTest(arm_lines=arm_lines, n=n):
+                self.reset()
+                self.journal[300] = K3S_CLEAN_JOURNAL + apply_slow_lines(arm_lines)
+                self.assertEqual(self.arm()["baseline"]["k3s_apply_slow_per_min"], rate)
+                self.journal[60] = K3S_CLEAN_JOURNAL + apply_slow_lines(n)
+                if not trips:
+                    self.assertEqual(self.assert_healthy()["journal"]["apply_slow"], n)
+                    continue
+                rec = self.assert_tripped("k3s_etcd_apply_slow_burst")
+                self.assertEqual(rec["journal"]["apply_slow"], n)
+                self.assertIn(f"{n} 'apply request took too long' lines in the last 60s", rec["triggers"][0]["detail"])
+                self.assertIn(f"= {limit}:", rec["triggers"][0]["detail"])
+                self.assertIn("apply request took too long", rec["journal"]["apply_slow_excerpt"][0])
+
+    def test_apply_slow_burst_low_baseline_threshold_30(self) -> None:
+        self.check_apply_threshold(0, 0.0, 30)
+
+    def test_apply_slow_burst_floor_wins_over_small_baseline(self) -> None:
+        self.check_apply_threshold(45, 9.0, 30)  # 3 x 9/min = 27 < 30
+
+    def test_apply_slow_burst_high_baseline_threshold_45(self) -> None:
+        self.check_apply_threshold(75, 15.0, 45)  # 75 lines in the 300 s arm window = 15/min
+
+    def test_both_preemptive_triggers_recorded(self) -> None:
+        self.arm()
+        self.journal[60] = apply_slow_lines(31) + fdatasync_json("3s")
+        rec = self.assert_tripped("k3s_etcd_slow_fdatasync")
+        self.assertEqual([t["trigger"] for t in rec["triggers"]],
+                         ["k3s_etcd_slow_fdatasync", "k3s_etcd_apply_slow_burst"])
+
+    def test_arm_baseline_window_configurable_and_kept_on_redeploy(self) -> None:
+        self.journal[600] = apply_slow_lines(20)
+        rc, doc, err = self.wd("watchdog-arm", "--journal-baseline-secs", "600")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(doc["baseline"]["k3s_apply_slow_per_min"], 2.0)
+        self.journal[300] = apply_slow_lines(300)
+        again = self.arm()
+        self.assertTrue(again["kept"])
+        self.assertEqual(again["baseline"]["k3s_apply_slow_per_min"], 2.0, "soak-start rate is never re-baselined")
+        for bad in ("59", "3601"):
+            rc, _, err = self.wd("watchdog-arm", "--journal-baseline-secs", bad)
+            self.assertEqual(rc, 2, err)
+
+    def test_arm_refuses_blind_journal_or_stalling_etcd_disk(self) -> None:
+        cases = {"journalctl failed": (1, "Failed to open journal: Permission denied", {}),
+                 "journalctl missing": (127, "[Errno 2] No such file or directory: 'journalctl'", {}),
+                 "no system journal access": (0, "Hint: You are currently not seeing messages from other users and "
+                                                 "the system.\n      Users in groups 'adm', 'systemd-journal' can see "
+                                                 "all messages.\n", {}),
+                 "slow fdatasync > 1s": (0, "", {300: fdatasync_json("1.5s")})}
+        for label, (jrc, jerr, text) in cases.items():
+            with self.subTest(label):
+                self.reset()
+                self.journal_rc, self.journal_err, self.journal = jrc, jerr, dict(text)
+                rc, doc, _ = self.wd("watchdog-arm")
+                self.assertEqual(rc, 1, doc)
+                self.assertIn("refusing to arm", doc["reason"])
+                self.assertFalse(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_BASELINE)))
+                self.assertFalse(os.path.exists(os.path.join(self.wdir, ss.WATCHDOG_VOTER_START)))
+        self.reset()
+        self.journal = {300: fdatasync_json("1.0s")}
+        self.arm()  # exactly 1.0 s is not above the limit
+
+    def test_fast_tick_every_10s_for_15_min_then_every_30s(self) -> None:
+        t0 = self.w.now
+        self.assertEqual(self.arm()["voter_start"]["voter_started_at"], t0)
+        full: list[int] = []
+        for i in range(1, 121):  # 20 min of 10 s timer firings
+            self.w.now = t0 + 10 * i
+            self.wd_calls.clear()
+            rc, doc = self.tick()
+            self.assertEqual(rc, 0, doc)
+            if self.journal_reads():
+                full.append(10 * i)
+                beat = json.loads(read(os.path.join(self.wdir, ss.WATCHDOG_HEARTBEAT)))
+                self.assertEqual((beat["ts"], beat["cadence_secs"]), (self.w.now, 10 if 10 * i < 900 else 30))
+            else:
+                self.assertTrue(doc["skipped"], doc)
+                self.assertEqual(self.wd_calls, [], "a skipped firing probes nothing")
+                beat = json.loads(read(os.path.join(self.wdir, ss.WATCHDOG_HEARTBEAT)))
+                self.assertLessEqual(self.w.now - beat["ts"], ss.WATCHDOG_STALE_SECS)
+        self.assertEqual([t for t in full if t < 900], list(range(10, 900, 10)), "every 10 s for the first 15 min")
+        self.assertEqual([t for t in full if t >= 900], list(range(920, 1201, 30)), "then every 30 s")
+
+    def test_steady_phase_still_trips_within_30s_and_trip_restops_every_firing(self) -> None:
+        t0 = self.w.now
+        self.arm()
+        self.w.now = t0 + 2000
+        self.assert_healthy()
+        self.journal[60] = fdatasync_json("2s")
+        self.w.now = t0 + 2010
+        rc, doc = self.tick()
+        self.assertEqual((rc, doc.get("skipped")), (0, True))
+        self.w.now = t0 + 2030
+        self.assert_tripped("k3s_etcd_slow_fdatasync")
+        for u in self.units:
+            self.units[u] = "active"  # something restarted the units
+        self.wd_calls.clear()
+        self.w.now = t0 + 2040  # 10 s later: a tripped switch never skips
+        rc, _ = self.tick()
+        self.assertEqual(rc, 1)
+        self.assertIn("rk-shadow-node-1.service", self.stops())
+
+    def test_redeploy_rearm_reopens_the_fast_window(self) -> None:
+        t0 = self.w.now
+        self.arm()
+        self.w.now = t0 + 2000
+        self.assert_healthy()
+        self.w.now = t0 + 2010
+        self.assertTrue(self.tick()[1]["skipped"])
+        doc = self.arm()  # re-deploy: baseline kept, voter (re)started now
+        self.assertTrue(doc["kept"])
+        self.assertEqual(doc["voter_start"]["voter_started_at"], t0 + 2010)
+        self.wd_calls.clear()
+        self.w.now = t0 + 2020
+        beat = self.assert_healthy()
+        self.assertEqual((beat["cadence_secs"], beat["voter_started_at"]), (10, t0 + 2010))
+        self.assertTrue(self.journal_reads())
+
+    def test_journal_probe_failures_fail_safe(self) -> None:
+        failures = {"journalctl exit 1": (1, "Failed to open journal: Input/output error"),
+                    "journalctl missing": (127, "[Errno 2] No such file or directory: 'journalctl'"),
+                    "blind read": (0, "Hint: You are currently not seeing messages from other users and the system.")}
+        for label, (jrc, jerr) in failures.items():
+            with self.subTest(label):
+                self.reset()
+                self.arm()
+                self.journal_rc, self.journal_err = jrc, jerr
+                for n in range(1, ss.WATCHDOG_JOURNAL_MAX_FAILURES):
+                    beat = self.assert_healthy()  # a transient failure never kills the soak ...
+                    self.assertEqual((beat["journal_failures"], beat["journal"]["ok"]), (n, False))
+                    self.assertTrue(beat["journal"]["error"])
+                rec = self.assert_tripped("k3s_journal_unreadable")  # ... a blind trigger does
+                self.assertIn(f"{ss.WATCHDOG_JOURNAL_MAX_FAILURES} consecutive", rec["triggers"][0]["detail"])
+
+    def test_journal_success_resets_failures_and_other_checks_still_run(self) -> None:
+        self.arm()
+        self.journal_rc, self.journal_err = 1, "Failed to open journal"
+        for _ in range(ss.WATCHDOG_JOURNAL_MAX_FAILURES - 1):
+            self.assert_healthy()
+        self.journal_rc, self.journal_err = 0, ""
+        self.assertEqual(self.assert_healthy()["journal_failures"], 0)
+        self.journal_rc, self.journal_err = 1, "Failed to open journal"
+        self.assertEqual(self.assert_healthy()["journal_failures"], 1)
+        self.nrestarts = 3  # the journal still failing never masks the existing K3s checks
+        rec = self.assert_tripped("k3s_restarted")
+        self.assertEqual((rec["journal"]["ok"], rec["journal"]["failures"]), (False, 2))
 
 
 if __name__ == "__main__":
