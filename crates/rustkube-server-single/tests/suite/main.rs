@@ -74,6 +74,8 @@ use tempfile::TempDir;
 use tokio::net::TcpStream;
 
 mod aggregation;
+// F-030: controller ServiceAccount identities + upstream RBAC reconcile.
+mod controller_sa_reconcile;
 /// `--features cri`: the shipped server's CRI staging gate (Astra R6 P1).
 #[cfg(feature = "cri")]
 mod cri_gate;
@@ -3122,7 +3124,7 @@ async fn p2_8_default_sa_controller_recreates_deleted_sa_and_retries_backoff() {
         .get_typed::<CrObj>(
             &ctx,
             NamespaceScope::Cluster,
-            "system:controller:serviceaccount-controller",
+            "system:controller:service-account-controller",
             &GetOptions::default(),
         )
         .await
@@ -3197,7 +3199,7 @@ async fn p2_8_default_sa_controller_recreates_deleted_sa_and_retries_backoff() {
         .get_typed::<CrObj>(
             &ctx,
             NamespaceScope::Cluster,
-            "system:controller:serviceaccount-controller",
+            "system:controller:service-account-controller",
             &GetOptions::default(),
         )
         .await
