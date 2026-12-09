@@ -4813,3 +4813,114 @@ async fn node_kubeconfig_joins_a_tainted_labelled_worker_without_enrollment() {
     );
     server.shutdown().await.unwrap();
 }
+
+/// Non-empty `spec.podCIDR` of Node `name`.
+async fn pod_cidr_of(admin: &RemoteClient, name: &str) -> Option<String> {
+    let n: Kube<Node> = get(admin, None, name).await.ok()?;
+    Some(n.0.spec.pod_cidr).filter(|c| !c.is_empty())
+}
+
+/// F-104 Node IPAM + the worker default pod network: the server's own Node
+/// and a standalone agent registering WITHOUT `--pod-cidr` get distinct
+/// `/24` blocks of `--pod-cidr` (the server's the first, where its old
+/// host-local range started); the worker's network task, over the agent's
+/// own `system:node` mTLS identity, writes the default conflist over the
+/// worker's block (routes off: no netlink here); a block is reused only
+/// after its Node is deleted, and a podCIDR set at registration is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist() {
+    use rk_informer::ShutdownController;
+    use rustkube_server_single::node_network::{NodeNetworkConfig, run as run_node_network};
+
+    let dir = test_dir("ipam");
+    let server = Box::pin(SingleNodeServer::start(join_config(
+        &dir,
+        vec![TOKEN.to_owned()],
+    )))
+    .await
+    .unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let url = server.server_url().to_owned();
+
+    let mut cfg = agent_config(&url, &ca, "node-a", &dir, "10.244.99.0/24", 0.7);
+    cfg.pod_cidr = None;
+    let a = Box::pin(start_agent(cfg)).await.unwrap();
+    let cp = eventually("cp podCIDR", WAIT, || pod_cidr_of(&admin, "cp")).await;
+    let wa = eventually("node-a podCIDR", WAIT, || pod_cidr_of(&admin, "node-a")).await;
+    assert_eq!(cp, "10.244.0.0/24");
+    assert_eq!(wa, "10.244.1.0/24");
+    eventually("node-a Ready", WAIT, || node_ready(&admin, "node-a")).await;
+
+    // The worker's default network, as `rustkube agent` runs it.
+    let data = dir.join("node-a-net");
+    let net = ShutdownController::new();
+    let task = tokio::spawn(run_node_network(
+        a.client().clone(),
+        NodeNetworkConfig {
+            node_name: "node-a".to_owned(),
+            data_dir: data.clone(),
+            write_conflist: true,
+            routes: false,
+            component: "rustkube-agent",
+        },
+        net.signal(),
+    ));
+    let conflist = data.join("cni/net.d/10-rustkube.conflist");
+    let raw = eventually("node-a conflist", WAIT, || {
+        let p = conflist.clone();
+        async move { std::fs::read_to_string(p).ok() }
+    })
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["plugins"][0]["type"], "ptp");
+    assert_eq!(v["plugins"][0]["ipam"]["type"], "host-local");
+    assert_eq!(
+        v["plugins"][0]["ipam"]["ranges"][0][0]["subnet"],
+        "10.244.1.0/24"
+    );
+    assert_eq!(
+        v["plugins"][0]["ipam"]["dataDir"],
+        data.join("cni/ipam").display().to_string()
+    );
+    assert_eq!(v["plugins"][1]["type"], "portmap");
+    net.shutdown();
+    task.await.unwrap();
+
+    // A podCIDR set at registration is kept (and never handed out).
+    let mut cfg_b = agent_config(&url, &ca, "node-b", &dir, "10.244.2.0/24", 0.7);
+    let b = Box::pin(start_agent(cfg_b)).await.unwrap();
+    eventually("node-b Ready", WAIT, || node_ready(&admin, "node-b")).await;
+    assert_eq!(
+        pod_cidr_of(&admin, "node-b").await.as_deref(),
+        Some("10.244.2.0/24")
+    );
+
+    // No reuse while node-a exists; its block is free once it is deleted.
+    assert!(a.shutdown().await.is_none());
+    admin
+        .delete_typed::<Kube<Node>>(
+            &ctx(),
+            NamespaceScope::Cluster,
+            "node-a",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    eventually("node-a gone", WAIT, || async {
+        get::<Kube<Node>>(&admin, None, "node-a")
+            .await
+            .is_err_and(|e| e.is_not_found())
+            .then_some(())
+    })
+    .await;
+    let mut cfg_c = agent_config(&url, &ca, "node-c", &dir, "unused", 0.7);
+    cfg_c.pod_cidr = None;
+    let c = Box::pin(start_agent(cfg_c)).await.unwrap();
+    let wc = eventually("node-c podCIDR", WAIT, || pod_cidr_of(&admin, "node-c")).await;
+    assert_eq!(wc, "10.244.1.0/24", "node-a's released block");
+    assert!(b.shutdown().await.is_none());
+    assert!(c.shutdown().await.is_none());
+    server.shutdown().await.unwrap();
+}
