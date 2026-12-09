@@ -409,14 +409,28 @@ fn kubernetes_endpoints(
     endpoint_ip: Option<std::net::Ipv4Addr>,
     apiserver_port: u16,
 ) -> EndpointsObj {
+    kubernetes_endpoints_for(endpoint_ip.as_slice(), apiserver_port)
+}
+
+/// `Endpoints/default/kubernetes` listing every address of `ips` (in the given
+/// order) on `apiserver_port`; no subset at all when `ips` is empty.
+pub(crate) fn kubernetes_endpoints_for(
+    ips: &[std::net::Ipv4Addr],
+    apiserver_port: u16,
+) -> EndpointsObj {
     let mut labels = BTreeMap::new();
     labels.insert(LABEL_SKIP_MIRROR.to_owned(), "true".to_owned());
-    let subsets = match endpoint_ip {
-        Some(ip) => vec![EndpointSubset {
-            addresses: vec![EndpointAddress {
-                ip: ip.to_string(),
-                ..EndpointAddress::default()
-            }],
+    let subsets = if ips.is_empty() {
+        Vec::new()
+    } else {
+        vec![EndpointSubset {
+            addresses: ips
+                .iter()
+                .map(|ip| EndpointAddress {
+                    ip: ip.to_string(),
+                    ..EndpointAddress::default()
+                })
+                .collect(),
             not_ready_addresses: Vec::new(),
             ports: vec![CoreEndpointPort {
                 name: "https".to_owned(),
@@ -424,8 +438,7 @@ fn kubernetes_endpoints(
                 protocol: "TCP".to_owned(),
                 app_protocol: None,
             }],
-        }],
-        None => Vec::new(),
+        }]
     };
     EndpointsObj(Endpoints {
         type_meta: Endpoints::type_meta(),
@@ -465,7 +478,19 @@ async fn ensure_kubernetes_endpoints<C: RkClient>(
     endpoint_ip: Option<std::net::Ipv4Addr>,
     apiserver_port: u16,
 ) -> Result<(), ServerError> {
-    let desired = kubernetes_endpoints(endpoint_ip, apiserver_port);
+    ensure_kubernetes_endpoints_for(client, ctx, endpoint_ip.as_slice(), apiserver_port).await
+}
+
+/// [`ensure_kubernetes_endpoints`] for a whole backend set (the HA lease
+/// reconciler, [`crate::apiserver_leases`]): writes only when `subsets` or the
+/// `skip-mirror` label differ from the stored object.
+pub(crate) async fn ensure_kubernetes_endpoints_for<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    ips: &[std::net::Ipv4Addr],
+    apiserver_port: u16,
+) -> Result<(), ServerError> {
+    let desired = kubernetes_endpoints_for(ips, apiserver_port);
     let existing = match client
         .get_typed::<EndpointsObj>(
             ctx,
@@ -578,14 +603,25 @@ fn kubernetes_endpoint_slice(
     endpoint_ip: Option<std::net::Ipv4Addr>,
     apiserver_port: u16,
 ) -> EndpointSliceObj {
+    kubernetes_endpoint_slice_for(endpoint_ip.as_slice(), apiserver_port)
+}
+
+/// `EndpointSlice/default/kubernetes` with one ready endpoint per address of
+/// `ips` (in the given order, as upstream `endpointsadapter.go` converts each
+/// `Endpoints` address).
+pub(crate) fn kubernetes_endpoint_slice_for(
+    ips: &[std::net::Ipv4Addr],
+    apiserver_port: u16,
+) -> EndpointSliceObj {
     let mut labels = BTreeMap::new();
     labels.insert(LABEL_SERVICE_NAME.to_owned(), "kubernetes".to_owned());
     labels.insert(
         LABEL_MANAGED_BY.to_owned(),
         KUBERNETES_SLICE_MANAGER.to_owned(),
     );
-    let endpoints = match endpoint_ip {
-        Some(ip) => vec![Endpoint {
+    let endpoints = ips
+        .iter()
+        .map(|ip| Endpoint {
             addresses: Some(vec![ip.to_string()]),
             conditions: EndpointConditions {
                 ready: Some(true),
@@ -593,9 +629,8 @@ fn kubernetes_endpoint_slice(
                 terminating: Some(false),
             },
             ..Endpoint::default()
-        }],
-        None => Vec::new(),
-    };
+        })
+        .collect();
     EndpointSliceObj(EndpointSlice {
         type_meta: EndpointSlice::type_meta(),
         metadata: ObjectMeta {
@@ -1439,7 +1474,18 @@ async fn ensure_kubernetes_endpoint_slice<C: RkClient>(
     endpoint_ip: Option<std::net::Ipv4Addr>,
     apiserver_port: u16,
 ) -> Result<KubernetesSliceOutcome, ServerError> {
-    let desired = kubernetes_endpoint_slice(endpoint_ip, apiserver_port);
+    ensure_kubernetes_endpoint_slice_for(client, ctx, endpoint_ip.as_slice(), apiserver_port).await
+}
+
+/// [`ensure_kubernetes_endpoint_slice`] for a whole backend set (the HA lease
+/// reconciler, [`crate::apiserver_leases`]).
+pub(crate) async fn ensure_kubernetes_endpoint_slice_for<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    ips: &[std::net::Ipv4Addr],
+    apiserver_port: u16,
+) -> Result<KubernetesSliceOutcome, ServerError> {
+    let desired = kubernetes_endpoint_slice_for(ips, apiserver_port);
     for _ in 0..RBAC_REFRESH_MAX_RETRIES {
         let existing = match client
             .get_typed::<EndpointSliceObj>(
@@ -1981,34 +2027,48 @@ pub(crate) async fn run_default_service_cidr_reconciler<S, C>(
     }
 }
 
-/// HA Lease takeover: re-publishes `Service`, `Endpoints`, and `EndpointSlice`
-/// `default/kubernetes` for THIS voter's apiserver listener so in-cluster
-/// clients dialing the `kubernetes` Service reach the surviving leader instead
-/// of a dead bootstrap voter, even when the bootstrap marker is already
-/// complete. Runs as `system:rk-bootstrap` over a dedicated, Lease-term-fenced
-/// loopback.
+/// HA controller-manager term: re-publishes `Service/default/kubernetes`
+/// (its `targetPort` follows THIS voter's listener) at the start of every term.
+///
+/// The backend set (`Endpoints` / `EndpointSlice` `default/kubernetes`) is NOT
+/// touched here: every HA voter publishes the union of the live apiserver
+/// leases ([`crate::apiserver_leases`]), so a new term never shrinks it to the
+/// new holder. Runs as `system:rk-bootstrap` over a dedicated,
+/// Lease-term-fenced loopback.
 ///
 /// # Errors
 /// [`ServerError`] on API failure (the caller retries while the term lasts).
-pub(crate) async fn reconcile_kubernetes_service_endpoints<C: RkClient>(
+pub(crate) async fn reconcile_kubernetes_service<C: RkClient>(
     client: &C,
     config: &ServerConfig,
     apiserver_port: u16,
-) -> Result<Option<PendingKubernetesSlice>, ServerError> {
+) -> Result<(), ServerError> {
     let ctx = RequestContext::new(bootstrap_identity());
-    let endpoint_ip = config.kubernetes_endpoint_ip();
-    ensure_kubernetes_service(client, &ctx, config, apiserver_port).await?;
-    ensure_kubernetes_endpoints(client, &ctx, endpoint_ip, apiserver_port).await?;
-    let outcome =
-        ensure_kubernetes_endpoint_slice(client, &ctx, endpoint_ip, apiserver_port).await?;
-    Ok(
-        (outcome == KubernetesSliceOutcome::PendingFinalization).then_some(
-            PendingKubernetesSlice {
-                endpoint_ip,
-                apiserver_port,
-            },
-        ),
-    )
+    ensure_kubernetes_service(client, &ctx, config, apiserver_port).await
+}
+
+/// Startup publication of `Endpoints` / `EndpointSlice` `default/kubernetes`.
+///
+/// Single-node (`ha == false`): reconciled to exactly this server's address,
+/// as always. HA: only created when absent (first boot) — the live backend set
+/// belongs to the lease reconciler ([`crate::apiserver_leases`]), and a voter
+/// restarting or applying migrations must never shrink it to itself.
+pub(crate) async fn publish_boot_endpoints<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    ha: bool,
+    endpoint_ip: Option<std::net::Ipv4Addr>,
+    apiserver_port: u16,
+) -> Result<KubernetesSliceOutcome, ServerError> {
+    if ha {
+        let ep = kubernetes_endpoints(endpoint_ip, apiserver_port);
+        create_if_absent(client, ctx, &ep, "Endpoints/default/kubernetes").await?;
+        let slice = kubernetes_endpoint_slice(endpoint_ip, apiserver_port);
+        create_if_absent(client, ctx, &slice, "EndpointSlice/default/kubernetes").await?;
+        return Ok(KubernetesSliceOutcome::Ready);
+    }
+    ensure_kubernetes_endpoints(client, ctx, endpoint_ip, apiserver_port).await?;
+    ensure_kubernetes_endpoint_slice(client, ctx, endpoint_ip, apiserver_port).await
 }
 
 /// One-time, idempotent R1-to-R2 upgrade migration for
@@ -2508,8 +2568,8 @@ where
         let pending_flag = Arc::clone(&slice_pending);
         wave2.spawn(async move {
             ensure_kubernetes_service(&c, &ctx, &cfg, apiserver_port).await?;
-            ensure_kubernetes_endpoints(&c, &ctx, endpoint_ip, apiserver_port).await?;
-            if ensure_kubernetes_endpoint_slice(&c, &ctx, endpoint_ip, apiserver_port).await?
+            let ha = cfg.ha.is_some();
+            if publish_boot_endpoints(&c, &ctx, ha, endpoint_ip, apiserver_port).await?
                 == KubernetesSliceOutcome::PendingFinalization
             {
                 pending_flag.store(true, Ordering::Release);
@@ -3022,7 +3082,7 @@ mod kubernetes_slice_tests {
     }
 
     #[tokio::test]
-    async fn takeover_reconcile_republishes_kubernetes_endpoints_for_the_new_leader() {
+    async fn takeover_reconcile_repoints_the_service_but_keeps_the_backend_set() {
         let (store, client) = mem_pipeline_client();
         let ctx = RequestContext::new(bootstrap_identity());
 
@@ -3040,13 +3100,15 @@ mod kubernetes_slice_tests {
         .await
         .unwrap();
 
-        // Voter 2 takes over the Lease after voter 1 died (bootstrap marker complete).
+        // Voter 2 takes over the Lease after voter 1 died (bootstrap marker
+        // complete): its term re-points the Service at its listener port;
+        // the backends belong to the apiserver lease reconcilers
+        // (`crate::apiserver_leases`), so the term leaves them alone.
         let mut v2 = v1.clone();
         v2.bind_addr = "192.0.2.12:7443".parse().unwrap();
-        let pending = Box::pin(reconcile_kubernetes_service_endpoints(&client, &v2, 7443))
+        Box::pin(reconcile_kubernetes_service(&client, &v2, 7443))
             .await
             .unwrap();
-        assert!(pending.is_none());
 
         let ns = || NamespaceScope::Namespaced("default".to_owned());
         let ep = client
@@ -3060,22 +3122,8 @@ mod kubernetes_slice_tests {
                 .iter()
                 .map(|a| a.ip.as_str())
                 .collect::<Vec<_>>(),
-            vec!["192.0.2.12"]
+            vec!["192.0.2.11"]
         );
-        assert_eq!(subset.ports.first().unwrap().port, 7443);
-        let slice = client
-            .get_typed::<EndpointSliceObj>(&ctx, ns(), "kubernetes", &GetOptions::default())
-            .await
-            .unwrap();
-        let addrs = slice
-            .0
-            .endpoints
-            .iter()
-            .flatten()
-            .flat_map(|e| e.addresses.iter().flatten())
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(addrs, vec!["192.0.2.12".to_owned()]);
         let svc = client
             .get_typed::<ServiceObj>(&ctx, ns(), "kubernetes", &GetOptions::default())
             .await
