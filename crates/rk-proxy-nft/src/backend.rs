@@ -1257,12 +1257,16 @@ impl NetlinkNftBackend {
         }
     }
 
-    /// R4 P1-3: `NFT_MSG_GETTABLE` dump of `inet`, reduced to `table`'s
-    /// presence and owner marker. Any netlink error (including `ENOENT`)
+    /// R4 P1-3: `NFT_MSG_GETTABLE` dump of `family` (`inet` for the
+    /// proxy), reduced to `table`'s presence and owner marker. Any netlink error (including `ENOENT`)
     /// is an `Err`, never [`TableOwnerProbe::Absent`].
-    fn dump_table_owner_locked(sock: &NlSock, table: &str) -> Result<TableOwnerProbe, NftError> {
+    fn dump_table_owner_locked(
+        sock: &NlSock,
+        family: u8,
+        table: &str,
+    ) -> Result<TableOwnerProbe, NftError> {
         validate_nft_name("table", table)?;
-        let (req, seq) = encode_gettable_dump_request(NFPROTO_INET)?;
+        let (req, seq) = encode_gettable_dump_request(family)?;
         let mut probe = TableOwnerProbe::Absent;
         // R7 P1-1: `Absent` is reported ONLY after a complete, successful
         // family-wide dump (`NLMSG_DONE`) lacking `table`. A family-wide
@@ -1656,6 +1660,38 @@ impl NetlinkNftBackend {
 }
 
 impl NetlinkNftBackend {
+    /// [`NftBackend::probe_table_owner`] for a table of any nftables
+    /// `family` (e.g. `NFPROTO_IPV4` for an `ip` table): whether it exists
+    /// and its `NFTA_TABLE_USERDATA` owner marker. A failed dump is an
+    /// `Err`, never [`TableOwnerProbe::Absent`].
+    ///
+    /// # Errors
+    /// The netlink error (after the usual `EAGAIN` dump retries).
+    pub fn probe_table_owner_in(
+        &self,
+        family: u8,
+        table: &str,
+    ) -> Result<TableOwnerProbe, NftError> {
+        self.with_sock(|sock| {
+            let mut retries = 0usize;
+            loop {
+                match Self::dump_table_owner_locked(sock, family, table) {
+                    Err(err)
+                        if err.kind()
+                            == NftErrorKind::Kernel {
+                                errno: ERRNO_EAGAIN,
+                            }
+                            && retries < self.max_genid_retries
+                            && !sock.is_retired() =>
+                    {
+                        retries += 1;
+                    }
+                    other => return other,
+                }
+            }
+        })
+    }
+
     /// Creates the default conntrack cleaner's raw socket (test builds may
     /// substitute it via [`io_fault`]).
     fn conntrack_socket() -> Result<OwnedFd, NftError> {
@@ -1773,24 +1809,7 @@ impl NftBackend for NetlinkNftBackend {
     }
 
     fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
-        self.with_sock(|sock| {
-            let mut retries = 0usize;
-            loop {
-                match Self::dump_table_owner_locked(sock, table) {
-                    Err(err)
-                        if err.kind()
-                            == NftErrorKind::Kernel {
-                                errno: ERRNO_EAGAIN,
-                            }
-                            && retries < self.max_genid_retries
-                            && !sock.is_retired() =>
-                    {
-                        retries += 1;
-                    }
-                    other => return other,
-                }
-            }
-        })
+        self.probe_table_owner_in(NFPROTO_INET, table)
     }
 
     fn max_datagram_bytes(&self) -> usize {
