@@ -406,6 +406,37 @@ fn open_linux_reports_the_selected_wal_sync_mode() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// F-155: dropping the last handle without `shutdown()` waits (bounded) for the writer to
+/// release the WAL `flock`, so an in-process reopen right after the drop is not refused
+/// with `Locked`; while the first store is alive a second opener still is.
+#[test]
+fn reopen_right_after_dropping_the_last_handle_is_not_locked() {
+    let root = test_dir("drop-reopen");
+    let mut store = open(&root, 256 * 1024, 4, RaftConfig::default());
+    for i in 0..5 {
+        let rev = committed(
+            store
+                .txn_blocking(TxnRequest::put(format!("/registry/k{i}"), "v"))
+                .unwrap(),
+        );
+        let e = RaftStore::open_linux(
+            wal_cfg(&root, 256 * 1024, 4),
+            root.join("ckpt"),
+            RaftConfig::default(),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Wal, "{e}");
+        assert_eq!(e.wal().unwrap().kind(), WalErrorKind::Locked, "{e}");
+        // No `shutdown()`: the drop alone must free the lock for the reopen below.
+        drop(store);
+        store = open(&root, 256 * 1024, 4, RaftConfig::default());
+        assert!(store.current_revision() >= rev);
+    }
+    store.shutdown();
+    drop(store);
+    fs::remove_dir_all(&root).unwrap();
+}
+
 fn is_volatile(p: &Path) -> bool {
     rk_wal::device::open_dir(p)
         .and_then(|fd| rk_wal::device::fs_kind(&fd))
