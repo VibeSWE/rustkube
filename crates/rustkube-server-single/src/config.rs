@@ -1318,6 +1318,32 @@ impl ServerConfig {
             }
         }
         self.validate_wal()?;
+        self.validate_service_account_urls()?;
+        if self.compaction.interval > rk_apiserver::MAX_COMPACTION_DURATION {
+            return Err(err_config(
+                "--compaction-interval exceeds maximum supported duration (365d)",
+            ));
+        }
+        if self.compaction.retention > rk_apiserver::MAX_COMPACTION_DURATION {
+            return Err(err_config(
+                "--compaction-retention exceeds maximum supported duration (365d)",
+            ));
+        }
+        self.history.validate()?;
+        if self.admission_webhook_client_cert.is_some()
+            != self.admission_webhook_client_key.is_some()
+        {
+            return Err(err_config(
+                "--admission-webhook-client-cert and --admission-webhook-client-key must be set together",
+            ));
+        }
+        self.validate_event_ttl()
+    }
+
+    /// `--service-account-issuer` (each valid, none repeated) and
+    /// `--service-account-jwks-uri`; a value is only ever echoed redacted
+    /// (F-108: URL userinfo or a query may carry a credential).
+    fn validate_service_account_urls(&self) -> Result<(), ServerError> {
         let mut seen_issuers: Vec<&str> = Vec::with_capacity(self.service_account_issuers.len());
         for iss in &self.service_account_issuers {
             rk_authn::validate_service_account_issuer(iss).map_err(|e| {
@@ -1346,25 +1372,7 @@ impl ServerConfig {
                 ))
             })?;
         }
-        if self.compaction.interval > rk_apiserver::MAX_COMPACTION_DURATION {
-            return Err(err_config(
-                "--compaction-interval exceeds maximum supported duration (365d)",
-            ));
-        }
-        if self.compaction.retention > rk_apiserver::MAX_COMPACTION_DURATION {
-            return Err(err_config(
-                "--compaction-retention exceeds maximum supported duration (365d)",
-            ));
-        }
-        self.history.validate()?;
-        if self.admission_webhook_client_cert.is_some()
-            != self.admission_webhook_client_key.is_some()
-        {
-            return Err(err_config(
-                "--admission-webhook-client-cert and --admission-webhook-client-key must be set together",
-            ));
-        }
-        self.validate_event_ttl()
+        Ok(())
     }
 
     fn validate_wal(&self) -> Result<(), ServerError> {
