@@ -1802,16 +1802,30 @@ class Runner:
                     f"pods/proxy leaked sensitive caller header {leaked!r} to pod: {rx_hdrs!r}",
                 )
 
-            # 5. pods/proxy: named container port + POST body + custom 201 status
+            # 5a. pods/proxy with a NAMED port: upstream pod ResourceLocation
+            # (pkg/registry/core/pod/strategy.go) copies the port string into
+            # loc.Host unresolved, so `pf-pod:http` fails Go's url.Parse with
+            # 503 `invalid port ":http" after host`. Only services/proxy
+            # resolves named ports (step 7).
+            st, _, raw = _http_call(
+                assert_port,
+                "GET",
+                f"/api/v1/namespaces/{self.ns}/pods/pf-pod:http/proxy/echo?named=1",
+            )
+            expect(
+                st == 503 and b'invalid port \\":http\\" after host' in raw,
+                f"pods/proxy named port must fail like upstream (503 invalid port): status={st} body={raw!r}",
+            )
+            # 5b. pods/proxy: numeric container port + POST body
             post_body = (b"proxy-post-payload-" * 512)
             st, _, raw = _http_call(
                 assert_port,
                 "POST",
-                f"/api/v1/namespaces/{self.ns}/pods/pf-pod:http/proxy/echo?named=1",
+                f"{pod_proxy_prefix}/echo?named=1",
                 body=post_body,
                 headers={"Content-Type": "application/octet-stream"},
             )
-            expect(st == 200, f"pods/proxy named port POST status={st} body={raw!r}")
+            expect(st == 200, f"pods/proxy POST status={st} body={raw!r}")
             echo_post = json.loads(raw.decode("utf-8"))
             expect(
                 echo_post["body_len"] == len(post_body)

@@ -211,11 +211,13 @@ DISCOVERY_SERVED_API_VERSIONS: frozenset[str] = frozenset(
         "authentication.k8s.io/v1",
         "authorization.k8s.io/v1",
         "autoscaling/v1",
+        "autoscaling/v2",
         "batch/v1",
         "certificates.k8s.io/v1",
         "coordination.k8s.io/v1",
         "discovery.k8s.io/v1",
         "events.k8s.io/v1",
+        "flowcontrol.apiserver.k8s.io/v1",
         "networking.k8s.io/v1",
         "node.k8s.io/v1",
         "policy/v1",
@@ -228,9 +230,8 @@ DISCOVERY_SERVED_API_VERSIONS: frozenset[str] = frozenset(
 DISCOVERY_SERVED_NAMED_GROUPS: frozenset[str] = frozenset(
     gv.split("/", 1)[0] for gv in DISCOVERY_SERVED_API_VERSIONS if "/" in gv
 )
-DISCOVERY_VERSION_PROJECTIONS: dict[str, tuple[str, str]] = {
-    "autoscaling": ("autoscaling/v2", "autoscaling/v1"),
-}
+# (None since autoscaling/v2 is served: K3s and RustKube both prefer it.)
+DISCOVERY_VERSION_PROJECTIONS: dict[str, tuple[str, str]] = {}
 DISCOVERY_UNSERVED_CORE_RESOURCES: frozenset[str] = frozenset(
     {"bindings", "componentstatuses"}
 )
