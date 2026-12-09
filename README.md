@@ -41,6 +41,16 @@ sudo rustkube-uninstall.sh            # or: sudo rustkube uninstall [--dry-run] 
 ```
 The installer puts the binary in `/usr/local/bin`, writes `/etc/rustkube/config.yaml` (server flags as YAML), and installs the unit the binary generates itself (`rustkube install-service [--print]`): `KillMode=process` + `Delegate=yes` when the server detaches on stop (it has `--stop-runtime-on-exit`), so restarts and upgrades keep the pods, else `KillMode=control-group`; `rustkube features` shows which. `--url URL --sha256 HEX` downloads instead of `--binary` (the checksum is mandatory). `rustkube uninstall` does the full stop (every pod, like `--stop-runtime-on-exit`) and removes the units, mounts, cgroups, CNI interfaces and hostport rules, pod network routes, `rustkube_*` nftables tables, `/etc/rustkube`, the data dirs (kept with `--keep-data`) and the binary; it never touches K3s.
 
+### Approve a worker's serving certificate
+A joined worker requests its kubelet serving certificate with a `kubernetes.io/kubelet-serving` CSR; RustKube never auto-approves it, nor the new request at each rotation. Until a cluster admin approves it, `kubectl logs` / `exec` / `attach` / `port-forward` for pods on that node fail with `error dialing backend`; after 10 s the agent logs `serving CSR NAME waits for a cluster admin`.
+
+```sh
+kubectl get csr                    # the Pending kubernetes.io/kubelet-serving request
+kubectl get csr NAME -o yaml       # verify the requestor and SANs first (below)
+kubectl certificate approve NAME   # or: kubectl certificate deny NAME
+```
+Approve only when `spec.username` is `system:node:NODE` (groups include `system:nodes`) for the worker you joined, and the requested SANs (`kubectl get csr NAME -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -text`) are exactly DNS `NODE` and that node's IP (`kubectl get node NODE -o wide`). Then confirm `kubectl logs` and `kubectl exec` work for a pod on that worker.
+
 ## Architecture Documentation
 Synthesized from 30 independent architectural RFCs (10 tracks × 3 models: Gemini 4 Neon, Claude Fable 5.2, GPT-6.2 Astra):
 
