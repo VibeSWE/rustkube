@@ -92,7 +92,7 @@ use crate::pki::ClusterPki;
 
 /// `--kubelet-preferred-address-types` as kubeadm sets it: the node's IP
 /// first. A Node's `Hostname` is its name, which need not resolve anywhere.
-const KUBELET_ADDRESS_TYPES: [&str; 3] = ["InternalIP", "ExternalIP", "Hostname"];
+pub(crate) const KUBELET_ADDRESS_TYPES: [&str; 3] = ["InternalIP", "ExternalIP", "Hostname"];
 
 /// Reserves the kubelet endpoint's socket (`--node-ip`:`--kubelet-port`)
 /// without accepting on it, so the bound port can be published with the Node.
