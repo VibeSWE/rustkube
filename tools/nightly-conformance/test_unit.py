@@ -22,8 +22,9 @@ HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 PRIVACY_ROOTS = [HERE, REPO / "tools" / "colab-offload", REPO / "docs" / "process"]
 
-# Conventional Kubernetes defaults (pod network, kube-dns service IP) and loopback/any are allowed.
-ALLOWED_IPS = {"10.244.0.0", "10.244.0.1", "10.96.0.10", "127.0.0.1", "0.0.0.0"}
+# Conventional Kubernetes defaults (pod network, kube-dns service IP), loopback/any, and the well-known cloud
+# metadata resolver (setup-nspawn.sh's default node DNS on GCE) are allowed.
+ALLOWED_IPS = {"10.244.0.0", "10.244.0.1", "10.96.0.10", "127.0.0.1", "0.0.0.0", "169.254.169.254"}
 FORBIDDEN = [
     (re.compile(r"/home/"), "absolute home path"),
     (re.compile(r"/Users/"), "absolute home path"),
