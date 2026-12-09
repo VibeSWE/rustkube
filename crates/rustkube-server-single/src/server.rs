@@ -1626,6 +1626,7 @@ where
                         write_conflist: false,
                         routes: config.agent_join.is_some(),
                         masquerade: crate::node_network::Masquerade::Cluster(config.pod_cidr),
+                        pod_network: config.node_cidr_policy().ok(),
                         component: "rustkube-server",
                     },
                     bg_shutdown.signal(),
