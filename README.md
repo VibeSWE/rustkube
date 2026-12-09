@@ -19,6 +19,17 @@ sudo rustkube server
 
 When the node is ready the server prints a `next:` line to run in another shell (`export KUBECONFIG=… && kubectl get nodes`). `rustkube server --help` lists every flag; `--config /etc/rustkube/config.yaml` takes the same flags as YAML; startup problems print a `code`, `cause` and `fix` (`--error-format json` for scripts and agents).
 
+### Restarts, upgrades and systemd
+Stopping the server (Ctrl-C, `SIGTERM`, a crash or `SIGKILL`) detaches it from the node runtime: pods keep running and the next `rustkube server` adopts them, so an upgrade is "replace the binary, restart". `--stop-runtime-on-exit` makes a stop tear down every pod, mount and cgroup instead (uninstall). Under systemd keep the runtime out of the stop with `KillMode=process`:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/rustkube server
+KillMode=process
+Delegate=yes
+Restart=always
+```
+
 ## Architecture Documentation
 Synthesized from 30 independent architectural RFCs (10 tracks × 3 models: Gemini 4 Neon, Claude Fable 5.2, GPT-6.2 Astra):
 

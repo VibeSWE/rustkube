@@ -910,6 +910,7 @@ mod tests {
         cfg.managed_runtime = Some(crate::config::ManagedRuntime {
             bin_dir: None,
             cgroup_parent: tmp.path().join("cg"),
+            stop_on_exit: false,
         });
         cfg.cni.conf_dir = tmp.path().join("empty");
         cfg.cni.bin_dirs = vec![bin];

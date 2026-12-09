@@ -747,7 +747,7 @@ def rt_server_cmd(server_bin: str, data: Path, api_port: int, kubeconfig: Path, 
                   cni_conf: Path, cni_bin: Path, registry_port: int) -> list[str]:
     """The real-runtime server: the release binary owning `rustkube-anchor` +
     `rustkube-rt` (`--spawn-runtime`), never the fake runtime."""
-    return [server_bin, "server", "--single-node", "--spawn-runtime", "--ephemeral",
+    return [server_bin, "server", "--single-node", "--spawn-runtime", "--stop-runtime-on-exit", "--ephemeral",
             "--data-dir", str(data), "--bind-addr", f"127.0.0.1:{api_port}", "--no-metrics", "--no-proxy",
             "--node-name", RT_NODE_NAME, "--node-ip", "127.0.0.1", "--kubeconfig", str(kubeconfig),
             "--pod-cidr", RT_POD_CIDR, "--runtime-socket", str(RT_RUN_DIR / "rt.sock"),

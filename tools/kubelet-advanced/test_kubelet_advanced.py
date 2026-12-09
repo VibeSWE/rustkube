@@ -409,7 +409,7 @@ class Cluster:
             run_dir = self.run_dir
             run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             cmd += [
-                "--spawn-runtime",
+                "--spawn-runtime", "--stop-runtime-on-exit",
                 "--pod-cidr",
                 "10.244.0.0/16",
                 "--runtime-socket",

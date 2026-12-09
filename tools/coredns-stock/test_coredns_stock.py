@@ -1607,7 +1607,7 @@ def run_node_local(args: argparse.Namespace) -> dict[str, Any]:
             str(bin_dir / "rustkube"),
             "server",
             "--single-node",
-            "--spawn-runtime",
+            "--spawn-runtime", "--stop-runtime-on-exit",
             "--no-coredns",  # this gate deploys and verifies its own CoreDNS
             "--data-dir",
             str(data_dir),

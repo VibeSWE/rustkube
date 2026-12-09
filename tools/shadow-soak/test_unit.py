@@ -6956,7 +6956,7 @@ class R8HaUsageFixtureTests(unittest.TestCase):
     def test_fixture_is_byte_identical_to_the_merged_ha_usage(self) -> None:
         usage = usage_from_cli_rs(self.shipped_cli_rs())
         self.assertIn("--ha-cluster", usage)
-        self.assertEqual(len(usage.splitlines()), 215)
+        self.assertEqual(len(usage.splitlines()), 217)
         self.assertEqual(SERVER_HELP, usage)
         self.assertEqual(set(ss.VOTER_REQUIRED_SERVER_FLAGS) - ss.parse_usage_flags(usage), set())
 

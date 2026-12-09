@@ -748,7 +748,7 @@ EOF
   local NODE_KC="$WORK/node.yaml" RT_CG="/sys/fs/cgroup/rk-f084-$mode-$$"
   kctl_node() { "$K3S_BIN" kubectl --kubeconfig "$NODE_KC" "$@"; }
   start_node() {
-    "$RK_SERVER_BIN" server --single-node --spawn-runtime \
+    "$RK_SERVER_BIN" server --single-node --spawn-runtime --stop-runtime-on-exit \
       --data-dir "$1" \
       --bind-addr "127.0.0.1:$RK_PORT" \
       --kubeconfig "$NODE_KC" \

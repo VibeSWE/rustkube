@@ -117,7 +117,7 @@ async fn start_managed_runtime(
         r = rt.wait_ready(READY_TIMEOUT) => r.map_err(Some),
     };
     if let Err(e) = ready {
-        let status = stop_managed_runtime(rt).await;
+        let status = release_unready_runtime(rt).await;
         return Err(match e {
             Some(e) => {
                 let code = match e.code() {
@@ -144,7 +144,62 @@ async fn start_managed_runtime(
     Ok(Some(rt))
 }
 
-/// Stops the managed runtime (a failed startup); prints and returns a
+/// What happens to the managed runtime when this server stops.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RuntimeExit {
+    /// Detach: the runtime and every pod keep running; the next start
+    /// adopts them (the default).
+    Detach,
+    /// Stop it for good, after the kubelet tore every pod down.
+    Stop,
+}
+
+/// The policy once the runtime was ready: stop it with
+/// `--stop-runtime-on-exit`, or when its anchor died (nothing is left to
+/// adopt, and the kubelet's teardown releases what the pods held); detach
+/// otherwise — a restart or an upgrade never restarts workloads.
+fn runtime_exit(stop_on_exit: bool, runtime_failed: bool) -> RuntimeExit {
+    if stop_on_exit || runtime_failed {
+        RuntimeExit::Stop
+    } else {
+        RuntimeExit::Detach
+    }
+}
+
+/// A runtime that never became usable for this server (readiness, pinning
+/// or supervision failed): one this server spawned is stopped (it holds no
+/// pods yet); an ADOPTED one is detached from, so its pods survive a failed
+/// start.
+#[cfg(unix)]
+async fn release_unready_runtime(rt: ManagedRuntime) -> String {
+    if rt.is_adopted() {
+        let status = rt.detach();
+        write_stdout(&format!(
+            "rustkube-server-single runtime detached: rustkube-anchor {status}\n"
+        ));
+        status
+    } else {
+        stop_managed_runtime(rt).await
+    }
+}
+
+/// Lets the managed runtime go as `exit` says; prints a status line and
+/// returns whether it failed.
+#[cfg(unix)]
+async fn release_managed_runtime(rt: ManagedRuntime, exit: RuntimeExit) -> bool {
+    match exit {
+        RuntimeExit::Detach => {
+            write_stdout(&format!(
+                "rustkube-server-single runtime detached: rustkube-anchor {}\n",
+                rt.detach()
+            ));
+            false
+        }
+        RuntimeExit::Stop => stop_managed_runtime(rt).await.starts_with("FAILED"),
+    }
+}
+
+/// Stops the managed runtime; prints and returns a
 /// status line (errors included) — R4 P1-2: the retired subtree's released
 /// socket-LB pins are reported on this path too.
 #[cfg(unix)]
@@ -206,6 +261,9 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
     }
     // Kept for diagnoses after `cfg` moves into the server.
     let diag_cfg = cfg.as_ref().clone();
+    // `--stop-runtime-on-exit`: a stop tears every pod down and stops the
+    // managed runtime; by default the server detaches from it.
+    let stop_on_exit = cfg.tears_down_pods_on_stop();
     // Register SIGINT/SIGTERM handlers BEFORE start() and wire them to
     // the startup ShutdownController so early termination cancels startup
     // cleanly, drains partial components, and closes RaftStore.
@@ -258,7 +316,7 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
                 signal_task.abort();
                 let code = report(&e, "pin managed runtime cgroup", Some(&diag_cfg), opts);
                 if let Some(rt) = managed_rt.take() {
-                    let _status = stop_managed_runtime(rt).await;
+                    let _status = release_unready_runtime(rt).await;
                 }
                 return code;
             }
@@ -288,7 +346,7 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
             signal_task.abort();
             write_stderr(&format!("error: supervise managed runtime: {e}\n"));
             if let Some(rt) = managed_rt.take() {
-                let _status = stop_managed_runtime(rt).await;
+                let _status = release_unready_runtime(rt).await;
             }
             return ExitCode::FAILURE;
         }
@@ -309,7 +367,8 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
             }
             #[cfg(unix)]
             if let Some(rt) = managed_rt.take() {
-                let _status = stop_managed_runtime(rt).await;
+                let exit = runtime_exit(stop_on_exit, runtime_failed.load(Ordering::SeqCst));
+                let _failed = release_managed_runtime(rt, exit).await;
             }
             if runtime_failed.load(Ordering::SeqCst) {
                 write_stderr(&format!(
@@ -368,21 +427,26 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
         w.abort();
         let _joined = w.await;
     }
-    // With an owned runtime, the server's shutdown also tears
-    // every pod sandbox down (CNI DEL, netns, overlay) while rt
+    // A managed runtime is detached from by default (every pod keeps
+    // running; the next start adopts it). When it is stopped instead
+    // (`--stop-runtime-on-exit`, or its anchor died), the server's shutdown
+    // first tears every pod sandbox down (CNI DEL, netns, overlay) while rt
     // and CNI are still up; Pod objects stay in the API.
-    let res = handle.shutdown().await;
     let mut failed = runtime_failed.load(Ordering::SeqCst);
+    let exit = runtime_exit(stop_on_exit, failed);
+    #[cfg(unix)]
+    let teardown = managed_rt.is_some() && exit == RuntimeExit::Stop && !stop_on_exit;
+    #[cfg(not(unix))]
+    let teardown = false;
+    let res = if teardown {
+        handle.shutdown_tearing_down_pods().await
+    } else {
+        handle.shutdown().await
+    };
     #[cfg(unix)]
     if let Some(rt) = managed_rt.take() {
-        match rt.shutdown().await {
-            Ok(status) => write_stdout(&format!(
-                "rustkube-server-single runtime stopped: rustkube-anchor {status}\n"
-            )),
-            Err(e) => {
-                write_stderr(&format!("error: stop managed runtime: {e}\n"));
-                failed = true;
-            }
+        if release_managed_runtime(rt, exit).await {
+            failed = true;
         }
     }
     if let Err(e) = res {
@@ -726,5 +790,20 @@ fn run_preflight(cfg: &crate::ServerConfig) -> ExitCode {
             write_stderr(&format!("error: preflight: {e}\n"));
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Item 1: only `--stop-runtime-on-exit` or a dead runtime stops the
+    /// managed runtime; every other exit detaches (pods keep running).
+    #[test]
+    fn runtime_exit_detaches_unless_asked_or_failed() {
+        assert_eq!(runtime_exit(false, false), RuntimeExit::Detach);
+        assert_eq!(runtime_exit(true, false), RuntimeExit::Stop);
+        assert_eq!(runtime_exit(false, true), RuntimeExit::Stop);
+        assert_eq!(runtime_exit(true, true), RuntimeExit::Stop);
     }
 }

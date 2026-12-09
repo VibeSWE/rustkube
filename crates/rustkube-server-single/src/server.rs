@@ -234,8 +234,8 @@ where
         }
     }
 
-    /// [`Self::shutdown`], then — when this process owns the node runtime
-    /// (`--spawn-runtime`, about to stop it) — tears every pod's runtime
+    /// [`Self::shutdown`], then — when the node runtime this process owns is
+    /// about to be stopped (`--stop-runtime-on-exit`, or it died) — tears every pod's runtime
     /// state down through the still-running runtime and CNI plugins
     /// ([`Kubelet::teardown_all_pods_for_shutdown`]; Pod objects are kept).
     async fn stop(&self, owns_runtime: bool) -> Result<(), ServerError> {
@@ -430,8 +430,11 @@ where
     /// `nodes/proxy`), dialed by the API server's node proxy (`None` under
     /// `--disable-agent`).
     kubelet_endpoint: Option<KubeletEndpoint>,
-    /// `--spawn-runtime`: the node runtime is stopped right after this
-    /// server, so shutdown tears every pod's sandbox down first.
+    /// `--spawn-runtime --stop-runtime-on-exit` (or a managed runtime that
+    /// died, see [`Self::shutdown_tearing_down_pods`]): the node runtime is
+    /// stopped right after this server, so shutdown tears every pod's
+    /// sandbox down first. By default the managed runtime is detached from
+    /// instead and every pod keeps running.
     owns_runtime: bool,
     bg_shutdown: ShutdownController,
     bg_tasks: Vec<JoinHandle<()>>,
@@ -614,7 +617,7 @@ where
     R: RbacSnapshotSource,
     F: FnOnce(&St) -> R,
 {
-    let owns_runtime = config.managed_runtime.is_some();
+    let owns_runtime = config.tears_down_pods_on_stop();
     let disable_agent = config.disable_agent;
 
     // 3. Build empty SnapshotStore + authorizer chains + audit sink + not-yet-ready pipelines.
@@ -1874,6 +1877,18 @@ where
         Box::pin(self.shutdown_inner()).await
     }
 
+    /// [`Self::shutdown`] that also tears every pod's runtime state down
+    /// (CNI `DEL`, sandbox removal; offline when the runtime is already
+    /// gone) because the server-owned runtime is about to be stopped — e.g.
+    /// its anchor died — even without `--stop-runtime-on-exit`.
+    ///
+    /// # Errors
+    /// See [`Self::shutdown`].
+    pub async fn shutdown_tearing_down_pods(mut self) -> Result<(), ServerError> {
+        self.owns_runtime = true;
+        Box::pin(self.shutdown_inner()).await
+    }
+
     async fn shutdown_inner(mut self) -> Result<(), ServerError> {
         self.pipeline.begin_shutdown();
 
@@ -1970,7 +1985,7 @@ async fn start_ha_control_plane(
         )?;
     }
     let disable_agent = config.disable_agent;
-    let owns_runtime = config.managed_runtime.is_some();
+    let owns_runtime = config.tears_down_pods_on_stop();
     let wal_stalls = Arc::new(AtomicU64::new(0));
 
     // 1. Load the PROVISIONED shared cluster PKI (`--pki-dir`; never generating

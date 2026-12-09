@@ -4212,7 +4212,7 @@ def build_server_cmd(
         f"{bin_dir.rstrip('/')}/rustkube-server-single",
         "server",
         "--single-node",
-        "--spawn-runtime",
+        "--spawn-runtime", "--stop-runtime-on-exit",
         "--data-dir", f"{run}/data",
         "--kubeconfig", f"{run}/admin.kubeconfig",
         "--bind-addr", f"0.0.0.0:{api_port}",
