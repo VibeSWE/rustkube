@@ -9,12 +9,23 @@
 //! demands `action` (and friends) for *new-style* events with `eventTime`
 //! set, and checks `involvedObject.namespace` against the event namespace —
 //! see [`validate_legacy_event`].
+//!
+//! Repeats are folded like upstream's `EventCorrelator`, through the shared
+//! [`rk_event_record::EventCorrelator`] (also used by the controller-manager): an
+//! identical event PATCHes the already-sent event's `count` / `lastTimestamp`
+//! instead of creating another (recreating it if it was deleted meanwhile), and many
+//! similar messages for one object and reason fold into one
+//! `(combined from similar events): …` event. Upstream's spam filter is not applied.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rk_api_core::core_v1 as v1;
-use rk_client_api::{CreateOptions, RequestContext, RkClient};
+use rk_client_api::{
+    ClientError, CreateOptions, NamespaceScope, PatchBody, PatchOptions, PatchType, RequestContext,
+    RkClient,
+};
+use rk_event_record::{CorrelatedEvent, EventCorrelator};
 
 use crate::api::{Typed, system_time_ns, to_time};
 use crate::clock::SharedClock;
@@ -141,6 +152,7 @@ pub struct EventRecorder<C> {
     seq: AtomicU64,
     sent: AtomicU64,
     failed: AtomicU64,
+    correlator: Mutex<EventCorrelator>,
 }
 
 impl<C: RkClient> EventRecorder<C> {
@@ -155,6 +167,7 @@ impl<C: RkClient> EventRecorder<C> {
             seq: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            correlator: Mutex::new(EventCorrelator::new()),
         }
     }
 
@@ -214,17 +227,63 @@ impl<C: RkClient> EventRecorder<C> {
         ev
     }
 
-    /// Records an event (errors are counted, never propagated).
+    fn correlator(&self) -> MutexGuard<'_, EventCorrelator> {
+        self.correlator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records an event (errors are counted, never propagated). A repeat of an
+    /// event already sent updates that event instead (module docs), like upstream's
+    /// `recordToSink` (`client-go/tools/record/event.go`).
     pub async fn record(&self, target: &EventTarget, ty: EventType, reason: &str, message: &str) {
-        let ev = Typed(self.build(target, ty, reason, message));
-        match self
-            .client
-            .create_typed(&self.ctx, &ev, &CreateOptions::default())
-            .await
-        {
-            Ok(_) => self.sent.fetch_add(1, Ordering::Relaxed),
+        let ev = self.build(target, ty, reason, message);
+        let CorrelatedEvent {
+            key,
+            mut event,
+            patch,
+        } = self.correlator().correlate(ev);
+        let saved = match patch {
+            None => Box::pin(self.create(event)).await,
+            Some(bytes) => {
+                let ns = NamespaceScope::Namespaced(event.metadata.namespace.clone());
+                let body = PatchBody::new(PatchType::MergePatch, bytes);
+                // Boxed (like the creates): a repeat holds the event for the 404
+                // fallback across this await, which would push the future past the
+                // workspace's `large_futures` budget.
+                match Box::pin(self.client.patch_typed::<Typed<v1::Event>>(
+                    &self.ctx,
+                    ns,
+                    &event.metadata.name,
+                    body,
+                    &PatchOptions::default(),
+                ))
+                .await
+                {
+                    Ok(saved) => Ok(saved.0),
+                    // Deleted (TTL, a user) since it was sent: recreate it, like upstream.
+                    Err(e) if e.is_not_found() => {
+                        event.metadata.resource_version.clear();
+                        Box::pin(self.create(event)).await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        match saved {
+            Ok(saved) => {
+                self.correlator().update_state(key, &saved);
+                self.sent.fetch_add(1, Ordering::Relaxed)
+            }
             Err(_) => self.failed.fetch_add(1, Ordering::Relaxed),
         };
+    }
+
+    async fn create(&self, ev: v1::Event) -> Result<v1::Event, ClientError> {
+        self.client
+            .create_typed(&self.ctx, &Typed(ev), &CreateOptions::default())
+            .await
+            .map(|saved| saved.0)
     }
 }
 
@@ -347,6 +406,148 @@ mod tests {
             validate_legacy_event(&bad),
             Err("action: Required value".to_owned())
         );
+    }
+
+    use crate::clock::{Clock, ManualClock};
+    use crate::fake::FakeVerb;
+    use rk_event_record::DEFAULT_AGGREGATE_MAX_EVENTS;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    struct Rig {
+        api: FakeApiServer,
+        clock: ManualClock,
+        rec: EventRecorder<FakeApiServer>,
+        pod: v1::Pod,
+    }
+
+    fn rig() -> Rig {
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(1_765_000_000));
+        let shared: SharedClock = Arc::new(clock.clone());
+        let api = FakeApiServer::new(Arc::clone(&shared));
+        let rec = EventRecorder::new(
+            Arc::new(api.clone()),
+            RequestContext::new(Identity::node("n1").expect("id")),
+            "n1",
+            shared,
+        );
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "stuck".to_owned();
+        pod.metadata.namespace = "team-a".to_owned();
+        pod.metadata.uid = "u1".to_owned();
+        Rig {
+            api,
+            clock,
+            rec,
+            pod,
+        }
+    }
+
+    impl Rig {
+        async fn back_off(&self, field_path: &str, message: &str) {
+            self.rec
+                .record(
+                    &EventTarget::pod(&self.pod, field_path),
+                    EventType::Warning,
+                    reason::BACKOFF,
+                    message,
+                )
+                .await;
+        }
+
+        fn events(&self) -> Vec<v1::Event> {
+            self.api.list::<v1::Event>()
+        }
+    }
+
+    const BACK_OFF: &str = "Back-off restarting failed container app in pod stuck_team-a(u1)";
+
+    /// One crash-looping pod used to leave one `count: 1` Event per back-off.
+    #[tokio::test]
+    async fn identical_repeats_update_one_event_instead_of_creating_more() {
+        let r = rig();
+        let first = r.clock.now();
+        for _ in 0..63 {
+            r.back_off("spec.containers{app}", BACK_OFF).await;
+            r.clock.advance(Duration::from_secs(1));
+        }
+        let evs = r.events();
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        let ev = &evs[0];
+        assert_eq!(ev.count, 63);
+        assert_eq!(ev.message, BACK_OFF);
+        assert_eq!(ev.first_timestamp, to_time(first));
+        assert_eq!(ev.last_timestamp, to_time(first + Duration::from_secs(62)));
+        assert_eq!(validate_legacy_event(ev), Ok(()));
+        assert_eq!(r.api.count(FakeVerb::Create, "events"), 1);
+        assert_eq!(r.api.count(FakeVerb::Patch, "events"), 62);
+        assert_eq!(r.rec.counters(), (63, 0));
+    }
+
+    #[tokio::test]
+    async fn different_container_or_message_is_a_separate_event() {
+        let r = rig();
+        r.back_off("spec.containers{app}", BACK_OFF).await;
+        r.back_off("spec.containers{side}", BACK_OFF).await;
+        r.back_off("spec.containers{app}", "another message").await;
+        r.back_off("spec.containers{app}", BACK_OFF).await;
+        let mut counts: Vec<i32> = r.events().iter().map(|e| e.count).collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn many_similar_messages_fold_into_one_combined_event() {
+        let r = rig();
+        for i in 0..12 {
+            r.back_off("spec.containers{app}", &format!("attempt {i}"))
+                .await;
+        }
+        let evs = r.events();
+        assert_eq!(
+            evs.len(),
+            DEFAULT_AGGREGATE_MAX_EVENTS,
+            "9 separate + 1 combined"
+        );
+        let combined: Vec<_> = evs
+            .iter()
+            .filter(|e| e.message.starts_with("(combined from similar events): "))
+            .collect();
+        assert_eq!(combined.len(), 1, "{evs:?}");
+        assert_eq!(combined[0].count, 3);
+        assert_eq!(
+            combined[0].message,
+            "(combined from similar events): attempt 11"
+        );
+        assert_eq!(validate_legacy_event(combined[0]), Ok(()));
+
+        // Outside the 10-minute window the count starts over.
+        r.clock.advance(Duration::from_secs(601));
+        r.back_off("spec.containers{app}", "attempt 12").await;
+        assert!(
+            r.events()
+                .iter()
+                .any(|e| e.message == "attempt 12" && e.count == 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeat_of_a_deleted_event_recreates_it() {
+        let r = rig();
+        r.back_off("spec.containers{app}", BACK_OFF).await;
+        r.back_off("spec.containers{app}", BACK_OFF).await;
+        let name = r.events()[0].metadata.name.clone();
+        r.api
+            .delete::<v1::Event>("team-a", &name, None)
+            .expect("delete");
+        r.back_off("spec.containers{app}", BACK_OFF).await;
+        let evs = r.events();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(
+            (evs[0].metadata.name.as_str(), evs[0].count),
+            (name.as_str(), 3)
+        );
+        assert_eq!(r.api.count(FakeVerb::Create, "events"), 2);
+        assert_eq!(r.rec.counters(), (3, 0));
     }
 
     #[test]
