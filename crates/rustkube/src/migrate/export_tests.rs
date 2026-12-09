@@ -1094,3 +1094,44 @@ fn export_pair_publishes_atomically_and_survives_termination() {
     );
     drop(std::fs::remove_dir_all(&dir));
 }
+
+/// F-129 (Astra rc3 P1): pruning deletes nothing unless `current` still
+/// names the generation the publication verified. An unreadable `current`
+/// (missing, or not a symlink) or one naming another generation is an
+/// error, and every generation stays; once confirmed, only the others and
+/// stale temporary links go.
+#[test]
+fn prune_keeps_every_generation_unless_current_names_the_verified_one() {
+    use crate::migrate::export_manifest::prune;
+
+    let root = std::env::temp_dir().join(format!("rk-f129-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    std::fs::create_dir_all(root.join("gen-a")).unwrap();
+    std::fs::create_dir_all(root.join("gen-b")).unwrap();
+    std::fs::write(root.join(".rk-export-link-x.tmp"), b"").unwrap();
+    let cur = root.join("current");
+    let both = || root.join("gen-a").is_dir() && root.join("gen-b").is_dir();
+
+    let err = prune(&root, "gen-b").unwrap_err();
+    assert!(err.contains("old generations kept"), "{err}");
+    assert!(both(), "missing current: nothing pruned");
+
+    std::fs::write(&cur, b"gen-b").unwrap();
+    let err = prune(&root, "gen-b").unwrap_err();
+    assert!(err.contains("old generations kept"), "{err}");
+    assert!(both(), "unreadable current: nothing pruned");
+
+    std::fs::remove_file(&cur).unwrap();
+    std::os::unix::fs::symlink("gen-a", &cur).unwrap();
+    let err = prune(&root, "gen-b").unwrap_err();
+    assert!(err.contains("not the verified `gen-b`"), "{err}");
+    assert!(both(), "current names another generation: nothing pruned");
+
+    std::fs::remove_file(&cur).unwrap();
+    std::os::unix::fs::symlink("gen-b", &cur).unwrap();
+    prune(&root, "gen-b").unwrap();
+    assert!(!root.join("gen-a").exists(), "old generation pruned");
+    assert!(root.join("gen-b").is_dir(), "verified generation kept");
+    assert!(!root.join(".rk-export-link-x.tmp").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
