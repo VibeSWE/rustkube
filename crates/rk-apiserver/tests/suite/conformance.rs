@@ -2974,24 +2974,40 @@ fn p1_3_dual_stack_allocates_per_family_v6_primary_and_rolls_back_on_partial_fai
     let ips = o["spec"]["clusterIPs"].as_array().unwrap();
     assert_eq!(ips.len(), 2, "{o}");
     assert!(v6.contains_usable(ips[0].as_str().unwrap().parse().unwrap()));
-    assert!(v4.contains_usable(ips[1].as_str().unwrap().parse().unwrap()));
+    let v4_b: std::net::IpAddr = ips[1].as_str().unwrap().parse().unwrap();
+    assert!(v4.contains_usable(v4_b));
     assert_eq!(o["spec"]["clusterIP"], ips[0]);
 
     // 4. Partial failure rolls back: valid IPv4 + out-of-range IPv6 fails 422
     //    and leaves no IPv4 reservation behind.
-    let mut bad = svc("bad-partial", "ClusterIP");
-    bad["spec"]["ipFamilyPolicy"] = json!("RequireDualStack");
-    bad["spec"]["ipFamilies"] = json!(["IPv4", "IPv6"]);
-    bad["spec"]["clusterIP"] = json!("10.100.0.5");
-    bad["spec"]["clusterIPs"] = json!(["10.100.0.5", "2001:db8::99"]);
-    let (c, o) = req(&a, Method::Post, SVCS, bad);
-    assert_eq!(c, 422, "{o}");
-    let key = format!("{SERVICE_IP_RESERVATIONS}10.100.0.5");
-    assert!(
+    //
+    //    F-137: the requested IPv4 must be one that steps 1 and 3 did not
+    //    allocate. Those draw randomly from the 14 usable addresses of the
+    //    /28, so a fixed 10.100.0.5 was already held by an earlier Service
+    //    about 1 run in 7. Its (legitimate) reservation then failed the
+    //    "absent" check, which was never a leak.
+    let reserved = |key: &str| {
         block_on(a.store().get(key.as_bytes(), None))
             .unwrap()
             .0
-            .is_none()
+            .is_some()
+    };
+    let held = [ip0, v4_b];
+    let free_v4 = (1..=14_u8)
+        .map(|h| std::net::IpAddr::from([10, 100, 0, h]))
+        .find(|ip| !held.contains(ip) && !reserved(&format!("{SERVICE_IP_RESERVATIONS}{ip}")))
+        .expect("a /28 with two Services holds a free usable IPv4");
+    let key = format!("{SERVICE_IP_RESERVATIONS}{free_v4}");
+    let mut bad = svc("bad-partial", "ClusterIP");
+    bad["spec"]["ipFamilyPolicy"] = json!("RequireDualStack");
+    bad["spec"]["ipFamilies"] = json!(["IPv4", "IPv6"]);
+    bad["spec"]["clusterIP"] = json!(free_v4.to_string());
+    bad["spec"]["clusterIPs"] = json!([free_v4.to_string(), "2001:db8::99"]);
+    let (c, o) = req(&a, Method::Post, SVCS, bad);
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        !reserved(&key),
+        "failed dual-stack create leaked the {free_v4} reservation"
     );
 
     // 5. Partial failure when IPv6 range is exhausted rolls back the IPv4 auto-alloc.
