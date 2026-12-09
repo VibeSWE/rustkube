@@ -16,6 +16,9 @@
 # checks; F-168: cp-1 sampled down for the whole window, rkD's API connections only to cp-2/cp-3, and only
 # log lines written after the stop count). An agent without several --server URLs fails all 5 when forced.
 # RK_F168_TEST_RESTART_PRIMARY=1 (negative self-test only) restarts cp-1 20 s into the window.
+# F-153b: default/kubernetes lists every live voter, drops a cleanly stopped one and lists it again on
+# rejoin; with F-153, rkE (seeded with voter 2 only) learns voters 1 and 3 and follows cp-1's stop/rejoin
+# (1 check always, 5 more with F-153, all 5 FAIL when forced without the agent).
 # Env: KIT (required: bin/rustkube [+ bin/SHA256SUMS] and kubectl), RK_NSPAWN_NET (bridge /24, first three
 # octets; as setup-nodes.sh), RC_SHA / RC_BIN_SHA256 (recorded; the hash is enforced when set), RC_ID /
 # RC_MANIFEST_SHA256 / HARNESS_SHA (recorded: an RC-binary run, see the workflow's rc_manifest input).
@@ -31,7 +34,7 @@ IMG_AG=registry.k8s.io/e2e-test-images/agnhost:2.52
 V1=$NET.11; V2=$NET.12; V3=$NET.13; WD=$NET.14; WE=$NET.15; SN=$NET.16
 TOKEN="f104pf.$(openssl rand -hex 8)"
 # Every CHECK line a complete run emits: a run that ends early or skips a check is never a PASS.
-EXPECTED_CHECKS=44
+EXPECTED_CHECKS=45
 FAILS=0
 on() { local n=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 "$n" "$@"; }
 API=""   # a voter IP to talk to instead of the kubeconfig's (set while a voter is stopped)
@@ -70,7 +73,8 @@ if [ "${RC_MODE:-0}" = 1 ]; then
 elif [ "$F153" = auto ]; then
   F153=$([ $F153_AGENT = yes ] && echo on || echo off)
 fi
-[ "$F153" = on ] && EXPECTED_CHECKS=$((EXPECTED_CHECKS + 5))
+# F-153 on: F-168's 5 failover checks + F-153b's 5 (learned voters, Endpoints drop/restore, learned down/up).
+[ "$F153" = on ] && EXPECTED_CHECKS=$((EXPECTED_CHECKS + 10))
 step "binary"
 SHA=$(sha256sum "$B" | cut -d' ' -f1)
 # The toolchain that produced THESE bytes (.comment), next to what the workflow says it used.
@@ -134,6 +138,15 @@ done
 pass_if HA_VOTERS_READY "readyz ok on $ready/3 voters" [ $ready = 3 ]
 [ $ready = 3 ] || { on rkA 'sudo -n tail -n 30 /var/log/rk-server.log'; finish; }
 
+# F-153b: default/kubernetes (Endpoints AND EndpointSlice) lists every live voter.
+ep_ips() { k get endpoints kubernetes -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null | tr ' ' '\n' | sort | xargs; }
+slice_ips() { k get endpointslice kubernetes -o jsonpath='{.endpoints[*].addresses[*]}' 2>/dev/null | tr ' ' '\n' | sort | xargs; }
+ep_is() { local want; want=$(printf '%s\n' "$@" | sort | xargs); [ "$(ep_ips)" = "$want" ] && [ "$(slice_ips)" = "$want" ]; }
+waitfor 30 ep_is $V1 $V2 $V3
+pass_if KUBE_EP_ALL_VOTERS "endpoints=[$(ep_ips)] slice=[$(slice_ips)]" ep_is $V1 $V2 $V3
+# rkE's agent log lines `api-lb <event> target=<voter>:6443 source=learned` (counted, so a stale line never passes).
+rke_lb() { local n; n=$(on rkE "sudo -n grep -c 'api-lb event=$1 target=$2:6443' /var/log/rk-agent.log || true" 2>/dev/null | tail -n 1); echo "${n:-0}"; }
+
 step "workers rkD (via voter 1; F153=on: then voters 2, 3) and rkE (via voter 2): runtime + agent with NO pod/CNI wiring flags"
 start_worker() {
   local M=$1 name=$2 ip=$3 via=$4
@@ -149,6 +162,14 @@ start_worker rkD rkd $WD "$RKD_SERVERS"
 start_worker rkE rke $WE https://$V2:6443
 nready() { [ "$(k get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; }
 waitfor 180 nready rkd; waitfor 60 nready rke
+if [ "$F153" = on ] && [ $F153_AGENT = no ]; then
+  check AGENT_LEARNED_VOTERS FAIL "the agent takes one --server only: no discovery (F-153 missing)"
+elif [ "$F153" = on ]; then
+  # F-153b: rkE is seeded with voter 2 only and must discover voters 1 and 3 from default/kubernetes.
+  learned_others() { [ "$(rke_lb endpoint_learned $V1)" -ge 1 ] && [ "$(rke_lb endpoint_learned $V3)" -ge 1 ]; }
+  waitfor 90 learned_others
+  pass_if AGENT_LEARNED_VOTERS "rkE (seed $V2) learned $V1: $(rke_lb endpoint_learned $V1), $V3: $(rke_lb endpoint_learned $V3)" learned_others
+fi
 k get nodes -o wide
 both_ready() { nready rkd && nready rke; }
 pass_if NODES_READY "rkd+rke Ready" both_ready
@@ -318,12 +339,14 @@ fi
 waitfor 60 k exec cl-d -- nslookup f104.default.svc.cluster.local
 pass_if POD_DNS_AFTER_RECREATE "cl-d" k exec cl-d -- nslookup f104.default.svc.cluster.local
 
+F153B_STOP_CHECKS="KUBE_EP_DROPS_STOPPED AGENT_LEARNED_DOWN KUBE_EP_RESTORED AGENT_LEARNED_UP"
 FAILOVER_CHECKS="AGENT_FAILOVER_READY AGENT_FAILOVER_POD_STATUS AGENT_FAILOVER_LOGGED AGENT_FAILOVER_PRIMARY_DOWN AGENT_FAILOVER_ALT_VOTER"
 if [ "$F153" = on ] && [ $F153_AGENT = no ]; then
-  for c in $FAILOVER_CHECKS; do check "$c" FAIL "the agent takes one --server only: no failover (F-153 missing)"; done
+  for c in $FAILOVER_CHECKS $F153B_STOP_CHECKS; do check "$c" FAIL "the agent takes one --server only: no failover (F-153 missing)"; done
 elif [ "$F153" = on ]; then
   step "F-153/F-168: stop rkd's first --server voter (cp-1); rkd fails over to cp-2/cp-3"
   API=$V2
+  DOWN0=$(rke_lb endpoint_down $V1); UP0=$(rke_lb endpoint_up $V1)
   LOG_OFF=$(on rkD 'sudo -n stat -c %s /var/log/rk-agent.log' 2>/dev/null || echo 0)
   T0=$(date -u +%s)
   on rkA 'sudo -n pkill -TERM -f "^/usr/local/bin/rustkube server --ha-cluster"'
@@ -331,9 +354,10 @@ elif [ "$F153" = on ]; then
   if [ "${RK_F168_TEST_RESTART_PRIMARY:-0}" = 1 ]; then ( sleep 20; start_voter 1 ) & KNOB=$!; fi
   # Every ~5 s until the last failover check (from T0+5 s: the killed voter's sockets tear down first):
   # cp-1's server process and :6443, and the peers of rkD's established connections to an API port.
+  # (The first sample waits in the background so the F-153b Endpoints check below runs from T0.)
   SAMPLES="$KIT/logs/f168-window.txt"; : > "$SAMPLES"
-  sleep 5
-  ( while :; do
+  ( sleep 5
+    while :; do
       proc=$(on rkA 'pgrep -f "^/usr/local/bin/rustkube server --ha-cluster" >/dev/null && echo up || echo down' 2>/dev/null)
       tcp=$(timeout 3 bash -c "exec 3<>/dev/tcp/$V1/6443" 2>/dev/null && echo open || echo closed)
       peers=$(on rkD "ss -Htn state established '( dport = :6443 )'" 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ')
@@ -341,8 +365,12 @@ elif [ "$F153" = on ]; then
       sleep 5
     done ) &
   SAMPLER=$!
-  # Past the node-monitor grace period: a worker that lost its only API server is NotReady by then.
-  sleep 70
+  # F-153b: a cleanly stopped voter removes its lease at once (well inside the 15 s TTL).
+  waitfor 12 ep_is $V2 $V3
+  pass_if KUBE_EP_DROPS_STOPPED "$(($(date -u +%s) - T0))s after stop: endpoints=[$(ep_ips)] slice=[$(slice_ips)]" ep_is $V2 $V3
+  # Past the node-monitor grace period: a worker that lost its only API server is NotReady by then
+  # (T0+75 s, whatever the Endpoints check took).
+  REST=$((T0 + 75 - $(date -u +%s))); [ "$REST" -gt 0 ] && sleep "$REST"
   renewed_after_stop() {
     local rt; rt=$(k -n kube-node-lease get lease rkd -o jsonpath='{.spec.renewTime}' 2>/dev/null) || return 1
     [ -n "$rt" ] && [ "$(date -u -d "$rt" +%s)" -gt $((T0 + 30)) ]
@@ -365,11 +393,19 @@ elif [ "$F153" = on ]; then
       && awk -v t=$((T0 + 30)) '$1 > t' "$SAMPLES" | grep -qE "[= ]($V2|$V3):6443"
   }
   pass_if AGENT_FAILOVER_ALT_VOTER "rkD peers: $(grep -oE '[0-9.]+:6443' "$SAMPLES" | sort | uniq -c | tr '\n' ' ')" alt_voter
+  # rkE's count was taken before the stop (DOWN0), so a historical line never counts either.
+  learned_down() { [ "$(rke_lb endpoint_down $V1)" -gt "$DOWN0" ]; }
+  pass_if AGENT_LEARNED_DOWN "rkE marked learned $V1 down after the stop ($DOWN0 -> $(rke_lb endpoint_down $V1))" learned_down
   k delete pod f153-p --wait=false
   [ -n "$KNOB" ] && wait "$KNOB" 2>/dev/null
   v1_back() { readyz_ok "$V1"; }
   v1_back || start_voter 1
   waitfor 120 v1_back || echo "WARN: cp-1 not back"
+  waitfor 30 ep_is $V1 $V2 $V3
+  pass_if KUBE_EP_RESTORED "after cp-1 restart: endpoints=[$(ep_ips)] slice=[$(slice_ips)]" ep_is $V1 $V2 $V3
+  learned_up() { [ "$(rke_lb endpoint_up $V1)" -gt "$UP0" ]; }
+  waitfor 30 learned_up
+  pass_if AGENT_LEARNED_UP "rkE dials learned $V1 again after the rejoin ($UP0 -> $(rke_lb endpoint_up $V1))" learned_up
   API=""
 fi
 
