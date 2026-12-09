@@ -319,13 +319,22 @@ pub const MIGRATION_V13_STORAGE_VERSION_MIGRATOR: &[u8] = b"v13-storage-version-
 /// preserving legacy `User` subjects on existing RustKube stores for rollback
 /// and respecting `rbac.authorization.kubernetes.io/autoupdate: "false"`).
 pub const MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS: &[u8] = b"v14-controller-service-accounts";
-/// Migration marker (current): on top of
+/// Migration marker: on top of
 /// [`MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS`], the ephemeral volume
 /// controller ([`rk_controller_manager::ephemeral`]) is granted upstream's
 /// `system:controller:ephemeral-volume-controller` role and its `kube-system`
 /// ServiceAccount binding ([`ephemeral_volume_controller_cluster_role`]) via
 /// upstream additive reconciliation; every earlier role stays as it was.
 pub const MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER: &[u8] = b"v15-ephemeral-volume-controller";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER`], the ClusterRole
+/// aggregation controller ([`rk_controller_manager::clusterroleaggregation`])
+/// is granted upstream's `system:controller:clusterrole-aggregation-controller`
+/// role and its `kube-system` ServiceAccount binding
+/// ([`clusterrole_aggregation_controller_cluster_role`]) via upstream
+/// additive reconciliation; every earlier role stays as it was.
+pub const MIGRATION_V16_CLUSTERROLE_AGGREGATION_CONTROLLER: &[u8] =
+    b"v16-clusterrole-aggregation-controller";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -619,6 +628,17 @@ pub const USER_EPHEMERAL_VOLUME_CONTROLLER: &str =
 /// ClusterRole / ClusterRoleBinding name for the ephemeral volume controller.
 pub const ROLE_EPHEMERAL_VOLUME_CONTROLLER: &str = "system:controller:ephemeral-volume-controller";
 
+/// ServiceAccount name of the in-process ClusterRole aggregation controller.
+pub const SA_CLUSTERROLE_AGGREGATION_CONTROLLER: &str = "clusterrole-aggregation-controller";
+/// Username of the in-process ClusterRole aggregation controller (upstream
+/// `kube-system/clusterrole-aggregation-controller`).
+pub const USER_CLUSTERROLE_AGGREGATION_CONTROLLER: &str =
+    "system:serviceaccount:kube-system:clusterrole-aggregation-controller";
+/// ClusterRole / ClusterRoleBinding name for the ClusterRole aggregation
+/// controller.
+pub const ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER: &str =
+    "system:controller:clusterrole-aggregation-controller";
+
 /// Username of the in-process RBAC snapshot syncer.
 pub const USER_RBAC_SYNCER: &str = "system:rk-rbac-syncer";
 /// ClusterRole / ClusterRoleBinding name for the RBAC snapshot syncer.
@@ -758,6 +778,13 @@ pub fn storage_version_migrator_controller_identity() -> Identity {
 #[must_use]
 pub fn ephemeral_volume_controller_identity() -> Identity {
     controller_sa_identity(USER_EPHEMERAL_VOLUME_CONTROLLER)
+}
+
+/// Least-privilege identity for the in-process ClusterRole aggregation
+/// controller ([`clusterrole_aggregation_controller_cluster_role`]).
+#[must_use]
+pub fn clusterrole_aggregation_controller_identity() -> Identity {
+    controller_sa_identity(USER_CLUSTERROLE_AGGREGATION_CONTROLLER)
 }
 
 fn rbac_meta(name: &str) -> ObjectMeta {
@@ -1167,8 +1194,11 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
 ///   and `nodes`, `update` on `pods/status`), so no RBAC migration row;
 /// * `EphemeralVolume`: creates the PVCs of generic ephemeral volumes, as
 ///   its own upstream identity ([`ephemeral_volume_controller_identity`],
-///   V15 grant).
-pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 8] = [
+///   V15 grant);
+/// * `ClusterRoleAggregation`: writes aggregated `ClusterRole` rules, as its
+///   own upstream identity ([`clusterrole_aggregation_controller_identity`],
+///   V16 grant).
+pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 9] = [
     rk_controller_manager::ControllerName::CronJob,
     rk_controller_manager::ControllerName::HorizontalPodAutoscaler,
     rk_controller_manager::ControllerName::ResourceQuota,
@@ -1177,6 +1207,7 @@ pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 8] = [
     rk_controller_manager::ControllerName::EndpointSliceMirroring,
     rk_controller_manager::ControllerName::PodGarbageCollector,
     rk_controller_manager::ControllerName::EphemeralVolume,
+    rk_controller_manager::ControllerName::ClusterRoleAggregation,
 ];
 
 /// Returns the additive `ClusterRole` of [`REST_CONTROLLERS`] (bound to the
@@ -1941,6 +1972,39 @@ pub fn ephemeral_volume_controller_cluster_role_binding() -> ClusterRoleBinding 
     single_sa_binding(
         ROLE_EPHEMERAL_VOLUME_CONTROLLER,
         SA_EPHEMERAL_VOLUME_CONTROLLER,
+    )
+}
+
+/// Upstream `system:controller:clusterrole-aggregation-controller`
+/// (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go`):
+///
+/// ```text
+/// NewRule("escalate", "get", "list", "watch", "update", "patch").Groups(rbacGroup).Resources("clusterroles")
+/// ```
+///
+/// `escalate` lets it write rules it does not itself hold (an aggregated
+/// role's rules are those of the roles it selects).
+#[must_use]
+pub fn clusterrole_aggregation_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER),
+        rules: Some(vec![wildcard_rule(
+            &["escalate", "get", "list", "watch", "update", "patch"],
+            &["rbac.authorization.k8s.io"],
+            &["clusterroles"],
+        )]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`clusterrole_aggregation_controller_cluster_role`] to
+/// `ServiceAccount("kube-system/clusterrole-aggregation-controller")`.
+#[must_use]
+pub fn clusterrole_aggregation_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_sa_binding(
+        ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER,
+        SA_CLUSTERROLE_AGGREGATION_CONTROLLER,
     )
 }
 
