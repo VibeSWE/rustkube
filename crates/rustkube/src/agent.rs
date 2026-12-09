@@ -195,9 +195,9 @@ options:
                                   (default with a real runtime)
   --disable-proxy                 do not run the Service proxy
                                   (default with --fake-runtime)
-  --network-policy <native|off>   NetworkPolicy enforcement: native nftables, or off
-                                  (default; the CNI enforces; a table left by a native
-                                  run is removed)
+  --network-policy <native|off>   NetworkPolicy enforcement: native nftables (default;
+                                  off with --fake-runtime), or off (the CNI enforces; a
+                                  table left by a native run is removed)
   -h, --help                      show this help
 ";
 
@@ -848,11 +848,11 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
         AgentProxy::Off
     };
     cfg.network_policy = match f.network_policy {
-        Some(NetworkPolicyMode::Native) => AgentNetpol::Native,
-        // Default off until the native data plane passes the fleet E2E gate
-        // (see `rk_proxy::NetworkPolicyMode`).
+        // Native by default on a real node (`rk_proxy::NetworkPolicyMode`);
+        // a fake runtime has no host data plane to program.
         None if f.fake => AgentNetpol::Off,
-        Some(NetworkPolicyMode::Off) | None => AgentNetpol::OffRemoveStale,
+        Some(NetworkPolicyMode::Native) | None => AgentNetpol::Native,
+        Some(NetworkPolicyMode::Off) => AgentNetpol::OffRemoveStale,
     };
     cfg.validate().map_err(|e| e.to_string())
 }
@@ -3597,7 +3597,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::unreachable)]
-    fn network_policy_defaults_off() {
+    fn network_policy_defaults_native() {
         let base = ["--bootstrap-kubeconfig", "k", "--node-name", "w"];
         let parse = |extra: &[&str]| {
             let mut a = base.to_vec();
@@ -3607,7 +3607,7 @@ mod tests {
                 other => unreachable!("unexpected parse result: {other:?}"),
             }
         };
-        assert_eq!(parse(&[]), "OffRemoveStale");
+        assert_eq!(parse(&[]), "Native");
         assert_eq!(parse(&["--network-policy", "native"]), "Native");
         assert_eq!(parse(&["--fake-runtime"]), "Off");
         assert_eq!(parse(&["--network-policy", "off"]), "OffRemoveStale");

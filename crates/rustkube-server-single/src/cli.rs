@@ -137,8 +137,8 @@ Options:
   --no-proxy                   Disable in-process rk-proxy nftables service proxy
   --no-coredns                 Do not create the built-in CoreDNS add-on (kube-system/coredns
                                + Service kube-dns at --cluster-dns), e.g. to deploy your own DNS
-  --network-policy <MODE>      NetworkPolicy enforcement: native (built-in nftables)
-                               or off (default; the CNI enforces, e.g. Cilium/Calico)
+  --network-policy <MODE>      NetworkPolicy enforcement: native (default; built-in
+                               nftables) or off (the CNI enforces, e.g. Cilium/Calico)
   --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
                                socket-LB fast path over nftables; falls back to nftables
                                when BPF is unavailable)
@@ -1875,7 +1875,7 @@ mod tests {
             Ok(_) => panic!("expected RunSingleNode"),
             Err(e) => Err(e),
         };
-        assert_eq!(mode(&[]).unwrap(), rk_proxy::NetworkPolicyMode::Off);
+        assert_eq!(mode(&[]).unwrap(), rk_proxy::NetworkPolicyMode::Native);
         assert_eq!(
             mode(&["--network-policy", "off"]).unwrap(),
             rk_proxy::NetworkPolicyMode::Off

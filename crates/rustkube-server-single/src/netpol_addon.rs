@@ -1,14 +1,14 @@
 //! Native NetworkPolicy enforcement add-on (`--network-policy=native|off`).
 //!
-//! * `native`: ensures the `br_netfilter` precondition for bridged CNIs
+//! * `native` (the default): ensures the `br_netfilter` precondition for bridged CNIs
 //!   ([`rk_proxy::bridge_nf`]; degraded, never claimed, when it cannot), an
 //!   exclusive [`TableOwnership`] lock on `inet rustkube_netpol`, then
 //!   [`NetpolController`] over the netlink backend; startup waits for its
 //!   first successful sync (readiness gate).
 //!   On stop the table is left in place on purpose (fail-closed, see
 //!   [`rk_proxy::netpol`]).
-//! * `off` (default until the end-to-end gate passes): a table left by an earlier native run on this node is removed, so
-//!   its fail-closed gate cannot keep dropping new pods; nothing else runs.
+//! * `off`: a table left by an earlier native run on this node is removed,
+//!   so its fail-closed gate cannot keep dropping new pods; nothing else runs.
 //!
 //! A warning is logged when a NetworkPolicy-enforcing CNI (Cilium, Calico)
 //! is detected, so operators can pick `off`.

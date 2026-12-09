@@ -533,9 +533,14 @@ pub struct ServerConfig {
     /// nftables-only when BPF is unavailable).
     pub proxy_mode: rk_proxy::ProxyMode,
     /// NetworkPolicy enforcement (`--network-policy`): `native` (built-in
-    /// nftables, see [`crate::netpol_addon`]) or `off` (default for now, see
-    /// [`rk_proxy::NetworkPolicyMode`]; an external CNI enforces, and a table
-    /// left by a native run is removed). The YAML `--config` key (usability
+    /// nftables, see [`crate::netpol_addon`]; the default) or `off` (an external
+    /// CNI enforces, and a table left by a native run is removed). Under
+    /// `native` the node-wide read grant
+    /// ([`crate::authz::network_policy_agent_cluster_role_binding`], F-085) is
+    /// reconciled on every start, like upstream's auto-updated bootstrap roles
+    /// (`autoupdate: "false"` opts an object out); the supported way to drop
+    /// that privilege widening is `--network-policy=off` (an external CNI
+    /// enforces), which removes it. The YAML `--config` key (usability
     /// step 3) is the flag name, `network-policy`.
     pub network_policy: rk_proxy::NetworkPolicyMode,
     /// bpffs root under which `hybrid` mode pins socket-LB reverse
@@ -934,7 +939,7 @@ impl ServerConfig {
             enable_proxy: true,
             enable_metrics_api: false,
             proxy_mode: rk_proxy::ProxyMode::Nftables,
-            network_policy: rk_proxy::NetworkPolicyMode::Off,
+            network_policy: rk_proxy::NetworkPolicyMode::Native,
             proxy_bpf_pin_root: PathBuf::from(rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT),
             runtime: RuntimeMode::Rt {
                 socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
@@ -988,6 +993,8 @@ impl ServerConfig {
         c.runtime = RuntimeMode::Fake;
         c.enable_controllers = false;
         c.enable_proxy = false;
+        // Like the proxy: suites opt in (it also reconciles a node RBAC grant).
+        c.network_policy = rk_proxy::NetworkPolicyMode::Off;
         c.wal = WalTuning {
             segment_bytes: 4 << 20,
             slots: 4,
