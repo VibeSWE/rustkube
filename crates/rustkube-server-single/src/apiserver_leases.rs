@@ -670,6 +670,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_set_follows_a_voter_stopping_rejoining_and_a_new_voter() {
+        let (store, client, _clock) = cluster().await;
+        let [mut v1, mut v2, mut v3] = [11, 12, 13].map(|o| voter(&store, &client, o));
+        for v in [&mut v1, &mut v2, &mut v3] {
+            renew_and_reconcile(v).await;
+        }
+        v3.remove().await.unwrap();
+        assert_eq!(ips_of(&client).await, ips(&[11, 12]));
+        // v3 restarts: its first renewal + pass publishes it again.
+        let mut v3 = voter(&store, &client, 13);
+        renew_and_reconcile(&mut v3).await;
+        assert_eq!(ips_of(&client).await, ips(&[11, 12, 13]));
+        // A fourth voter joins; every voter converges on the same set.
+        let mut v4 = voter(&store, &client, 14);
+        renew_and_reconcile(&mut v4).await;
+        assert_eq!(ips_of(&client).await, ips(&[11, 12, 13, 14]));
+        let set = v1.reconcile_once(Instant::now(), false).await.unwrap();
+        assert_eq!(set.unwrap().ips, vec![ip(11), ip(12), ip(13), ip(14)]);
+    }
+
+    #[tokio::test]
     async fn clean_shutdown_removes_the_voter_at_once_but_never_empties_the_set() {
         let (store, client, _clock) = cluster().await;
         let [mut v1, mut v2] = [11, 12].map(|o| voter(&store, &client, o));
