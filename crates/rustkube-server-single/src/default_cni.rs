@@ -102,7 +102,7 @@ pub fn plan_dirs(
     }
     bin_dirs.retain(|d| d.is_dir());
     Plan::Write(CniSettings {
-        conf_dir: conf_dir(data_dir),
+        conf_dir: self::conf_dir(data_dir),
         bin_dirs,
         default_config: true,
     })
