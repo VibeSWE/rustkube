@@ -16,25 +16,44 @@ concurrency:
   group: netpol-r6-verify-${{ github.ref }}
   cancel-in-progress: true
 
+# Run 1 (48431915114): 8/12 green on ubuntu-latest (= ubuntu-26.04); this run repeats the 4 reds:
+#  - 2b: clippy green, nextest exit 4 "no tests to run" (the crate's tests arrive in 2c) -> NEXTEST_NO_TESTS=pass;
+#  - 3b/5all/6: only managed_rt::tests::stop_unpinned_anchor_confirms_the_whole_group_dead failed. It is not in the
+#    netpol diff; `probe-base` runs it at the base fa891126 on ubuntu-26.04 to show it is venue / pre-existing, and the
+#    verify jobs pin ubuntu-24.04.
+env:
+  NEXTEST_NO_TESTS: pass
+
 jobs:
+  probe-base:
+    name: base fa891126 managed_rt probe (ubuntu-26.04)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fa89112658e8ecce0c29823ec606283a0946bcd9
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Probe
+        run: |
+          set +e
+          . /etc/os-release; echo "$PRETTY_NAME"; ls -l /bin/sleep /usr/bin/sleep; readlink -f /usr/bin/sleep
+          cargo nextest run --locked -p rustkube-server-single -E 'test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
+          echo "base probe rc=$? (non-zero = the failure predates netpol)"
+
   verify:
     name: ${{ matrix.id }} @ ${{ matrix.sha }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { id: "1a", sha: af656878c5ef8ca40cfd1f482d5eed5e8f969633, crates: "rk-netpol" }
-          - { id: "1b", sha: c001bb39727e208bf52951a68daf36b7fa575ff0, crates: "rk-netpol" }
-          - { id: "2a", sha: abf3980a2af04c4cd5726b301969253072717c6e, crates: "rk-netpol" }
           - { id: "2b", sha: 0525b6e048f8aa2290b49694a7155e73d84eb26b, crates: "rk-netpol-nft" }
-          - { id: "2c", sha: 76b16e7da1f14a7a7d3917be0e88a12704c06ab8, crates: "rk-netpol-nft" }
-          - { id: "3a", sha: c848c7f0e6e43fcea6f28e21a5f5e3332c283664, crates: "rk-metrics rk-proxy" }
           - { id: "3b", sha: d89a44405bbd0178f085cbc4069a46784ae0a813, crates: "rk-proxy rustkube-server-single" }
-          - { id: "3c", sha: 21dbe74f03abe889268b1c1d957d756b6851fa86, crates: "rustkube" }
-          - { id: "4", sha: 1ead9e5c842544973d8177c4134c3d36bea2ed21, crates: "rustkube" }
-          - { id: "5", sha: 5e697de0e5d01a2b0df354f787a73db942a5682d, crates: "rk-metrics rk-netpol-nft rk-proxy" }
           - { id: "5all", sha: 5e697de0e5d01a2b0df354f787a73db942a5682d, crates: "rk-netpol rk-netpol-nft rk-metrics rk-proxy rustkube-server-single rustkube" }
           - { id: "6", sha: 72b6d9c29607185f77be59c7059b6300f919667f, crates: "rk-proxy rustkube-server-single rustkube" }
     steps:
