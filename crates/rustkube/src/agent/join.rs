@@ -336,6 +336,19 @@ pub fn ensure_cluster_ca(
     discover_cluster_ca(server, pin, data_dir).map(drop)
 }
 
+/// The bootstrap credential was rejected (`401`) during TLS bootstrap.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn token_rejected(server: &str, e: &AgentError) -> AgentError {
+    join_err(
+        "agent.join.token-rejected",
+        &format!("{server} rejected the bootstrap token: {e}"),
+        "the join token is unknown, expired or revoked",
+        "run `rustkube token create` on the control plane and use the command it prints",
+    )
+}
+
 /// `--join` without a token whose stored client certificate is no longer
 /// usable (expired, or for another node name).
 #[cold]
@@ -671,5 +684,13 @@ mod tests {
             e.contains("agent.join.needs-token") && e.contains("/d/pki"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn rejected_token_error_says_what_to_do() {
+        let e = token_rejected("https://cp:6443", &agent_err("get CSR c: HTTP 401"));
+        let e = e.to_string();
+        assert!(e.contains("agent.join.token-rejected"), "{e}");
+        assert!(e.contains("expired or revoked") && e.contains("rustkube token create"));
     }
 }

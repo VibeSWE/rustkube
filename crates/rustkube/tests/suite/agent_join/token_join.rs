@@ -5,7 +5,8 @@
 //! `token list` never shows the secret, `token delete` revokes it live (the
 //! joined node still restarts on its own credentials, with or without the
 //! token), expired / signing-only token Secrets never authenticate, a
-//! fresh node without a token is told how to get one, a wrong CA hash is a hard
+//! fresh node with the revoked token gets `agent.join.token-rejected` and
+//! one without a token is told how to get one, a wrong CA hash is a hard
 //! failure, and against a server without agent join `token create` fails
 //! and leaves no dormant token Secret behind.
 
@@ -207,7 +208,16 @@ async fn token_create_then_join_is_two_commands() {
         node_ready(&admin, "joined-1")
     })
     .await;
-    // A fresh node without any token is a usage error.
+    // A fresh node with the revoked token: an actionable error (the CA pin
+    // still holds; the API server rejects the token itself).
+    let err = Box::pin(start_agent(agent_cfg(&join_args(&cmd, "joined-3", &dir))))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("agent.join.token-rejected"), "{err}");
+    assert!(err.contains("rustkube token create"), "{err}");
+    assert!(!err.contains(secret), "{err}");
+    // ...and a fresh node without any token is a usage error.
     let words = join_args(&cmd, "joined-4", &dir).1;
     let e = parse_args_with_env(&words, |_| None).unwrap_err();
     assert!(e.contains(JOIN_TOKEN_ENV), "{e}");

@@ -257,9 +257,10 @@ const AGENT_BLOCKING_THREADS: usize = 32;
 /// Interval at which the mTLS client re-checks the credential file.
 const CERT_RELOAD_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Agent error (one boxed message: 8 bytes on the stack).
+/// Agent error: one boxed message, and whether the API server answered
+/// `401 Unauthorized` ([`AgentError::is_unauthorized`]).
 #[derive(Debug)]
-pub struct AgentError(Box<str>);
+pub struct AgentError(Box<str>, bool);
 
 const _: () = assert!(core::mem::size_of::<AgentError>() <= 24);
 
@@ -274,7 +275,22 @@ impl std::error::Error for AgentError {}
 #[cold]
 #[inline(never)]
 fn agent_err(msg: impl Into<String>) -> AgentError {
-    AgentError(msg.into().into_boxed_str())
+    AgentError(msg.into().into_boxed_str(), false)
+}
+
+/// `{what}: {e}` for an API call, remembering a `401`.
+#[cold]
+#[inline(never)]
+fn api_err(what: &str, e: &rk_client_api::ClientError) -> AgentError {
+    AgentError(format!("{what}: {e}").into_boxed_str(), e.is_unauthorized())
+}
+
+impl AgentError {
+    /// `true` when the API server rejected the credential (`401`).
+    #[must_use]
+    pub const fn is_unauthorized(&self) -> bool {
+        self.1
+    }
 }
 
 /// Container runtime of the agent's kubelet.
@@ -1449,9 +1465,10 @@ async fn ensure_submitted<C: RkClient>(
             }
             Err(e) if e.is_not_found() => {}
             Err(e) => {
-                return Err(EnrollFailure::Retry(agent_err(format!(
-                    "get CSR {name}: {e}"
-                ))));
+                return Err(EnrollFailure::Retry(api_err(
+                    &format!("get CSR {name}"),
+                    &e,
+                )));
             }
         }
         let mut csr = CertificateSigningRequest::default();
@@ -1474,9 +1491,10 @@ async fn ensure_submitted<C: RkClient>(
             // Raced with an earlier create whose response was lost: re-read.
             Err(e) if e.is_already_exists() => {}
             Err(e) => {
-                return Err(EnrollFailure::Retry(agent_err(format!(
-                    "create CSR {name}: {e}"
-                ))));
+                return Err(EnrollFailure::Retry(api_err(
+                    &format!("create CSR {name}"),
+                    &e,
+                )));
             }
         }
     }
@@ -1502,9 +1520,10 @@ async fn await_issued<C: RkClient>(
         {
             Ok(got) => got,
             Err(e) => {
-                return Err(EnrollFailure::Retry(agent_err(format!(
-                    "get CSR {name}: {e}"
-                ))));
+                return Err(EnrollFailure::Retry(api_err(
+                    &format!("get CSR {name}"),
+                    &e,
+                )));
             }
         };
         if let Some(c) = got
@@ -3151,6 +3170,23 @@ async fn start_endpoint(
     (Some(task), state)
 }
 
+/// A `401` from the bootstrap credential is an actionable
+/// `agent.join.token-rejected` (the first request of a fresh bootstrap is
+/// the GET of the CSR name, before any create).
+fn bootstrap_failure(src: &BootstrapSource, e: AgentError) -> AgentError {
+    if !e.is_unauthorized() {
+        return e;
+    }
+    match src {
+        BootstrapSource::Token { server, .. } => join::token_rejected(server, &e),
+        BootstrapSource::Kubeconfig(p) => {
+            let server = format!("the server of --bootstrap-kubeconfig {}", p.display());
+            join::token_rejected(&server, &e)
+        }
+        BootstrapSource::NodeKubeconfig(_) => e,
+    }
+}
+
 /// TLS bootstrap (or reuse of the on-disk certificate) and the rotating
 /// mTLS client. The flag is `true` when the rotator must renew right away
 /// (a pending renewal to resume, or a nearly expired certificate).
@@ -3178,7 +3214,8 @@ async fn enrolled_client(cfg: &AgentConfig) -> Result<(RemoteClient, CertInfo, b
                 &cfg.node_name,
                 cfg.cert_expiration,
             ))
-            .await?
+            .await
+            .map_err(|e| bootstrap_failure(&cfg.bootstrap, e))?
         }
     };
     // A renewal submitted before a crash / lost response (with a still
@@ -3661,6 +3698,33 @@ mod tests {
         assert_eq!(server, "https://10.0.0.5:6443");
         assert_eq!(ca_cert, &pki.join(join::DISCOVERED_CA_FILE));
         assert!(token.is_empty());
+    }
+
+    /// A `401` during TLS bootstrap is `agent.join.token-rejected`; any
+    /// other failure (or a static credential) is passed through.
+    #[test]
+    fn bootstrap_401_is_token_rejected() {
+        let src = BootstrapSource::Token {
+            server: "https://cp:6443".to_owned(),
+            ca_cert: PathBuf::from("/ca"),
+            token: Zeroizing::new("abcdef.0123456789abcdef".to_owned()),
+        };
+        let e = bootstrap_failure(&src, AgentError("get CSR c: HTTP 401".into(), true));
+        let e = e.to_string();
+        assert!(e.contains("agent.join.token-rejected"), "{e}");
+        assert!(
+            e.contains("https://cp:6443") && e.contains("get CSR c"),
+            "{e}"
+        );
+        assert!(!e.contains("0123456789abcdef"), "{e}");
+        let other = bootstrap_failure(&src, agent_err("get CSR c: HTTP 500"));
+        assert!(!other.to_string().contains("token-rejected"));
+        let kc = BootstrapSource::Kubeconfig(PathBuf::from("/b.kubeconfig"));
+        let e = bootstrap_failure(&kc, AgentError("x".into(), true)).to_string();
+        assert!(
+            e.contains("token-rejected") && e.contains("/b.kubeconfig"),
+            "{e}"
+        );
     }
 
     #[test]
