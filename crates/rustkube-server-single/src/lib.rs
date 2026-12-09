@@ -49,6 +49,7 @@ pub mod csi;
 pub mod csi_node_sync;
 pub mod csi_provisioner;
 pub mod diagnose;
+pub mod entry;
 pub mod error;
 pub mod ha_server;
 pub mod ha_voter;
