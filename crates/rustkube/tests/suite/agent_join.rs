@@ -1351,6 +1351,117 @@ async fn node_config_is_rewritten_on_restart_from_legacy_data_or_changed_flags()
     server.shutdown().await.unwrap();
 }
 
+/// F-157: a principal with ordinary RBAC write access to `kube-system`
+/// ConfigMaps cannot change, delete or bulk-delete the worker settings the
+/// control plane publishes; `system:masters` keeps break-glass access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_config_writes_are_reserved_to_the_control_plane() {
+    use rustkube_server_single::node_config::{KEY_CLUSTER_CIDR, NAME, NAMESPACE};
+
+    let dir = test_dir("nodecfg-guard");
+    let server = Box::pin(SingleNodeServer::start(join_config(
+        &dir,
+        vec![TOKEN.to_owned()],
+    )))
+    .await
+    .unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let rbac = |resource: &str, body: &[u8]| {
+        let c = CollectionRef::new(
+            GroupVersionResource::new("rbac.authorization.k8s.io", "v1", resource),
+            NamespaceScope::Namespaced(NAMESPACE.to_owned()),
+        );
+        (c, EncodedBody::new(ContentFormat::Json, body.to_vec()))
+    };
+    for (c, body) in [
+        rbac(
+            "roles",
+            br#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role",
+            "metadata":{"name":"cm-writer","namespace":"kube-system"},
+            "rules":[{"apiGroups":[""],"resources":["configmaps"],
+            "verbs":["get","list","create","update","patch","delete","deletecollection"]}]}"#,
+        ),
+        rbac(
+            "rolebindings",
+            br#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding",
+            "metadata":{"name":"cm-writer","namespace":"kube-system"},
+            "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"cm-writer"},
+            "subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"cm-writer"}]}"#,
+        ),
+    ] {
+        admin
+            .create(&ctx(), &c, body, &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+    let writer = || {
+        let mut id = Identity::new("cm-writer");
+        id.groups = vec!["system:authenticated".to_owned()];
+        ctx().with_impersonate(id)
+    };
+    let scope = || NamespaceScope::Namespaced(NAMESPACE.to_owned());
+    let mut probe = ConfigMap::default();
+    NAMESPACE.clone_into(&mut probe.metadata.namespace);
+    "cm-writer-probe".clone_into(&mut probe.metadata.name);
+    let probe = Kube::new(probe);
+    eventually(
+        "RBAC grants cm-writer kube-system ConfigMaps",
+        WAIT,
+        || async {
+            admin
+                .create_typed(&writer(), &probe, &CreateOptions::default())
+                .await
+                .ok()
+                .map(drop)
+        },
+    )
+    .await;
+
+    let mut cm = admin
+        .get_typed::<Kube<ConfigMap>>(&writer(), scope(), NAME, &GetOptions::default())
+        .await
+        .expect("the writer may read it");
+    cm.0.data
+        .get_or_insert_with(BTreeMap::new)
+        .insert(KEY_CLUSTER_CIDR.to_owned(), "10.99.0.0/16".to_owned());
+    let update = admin
+        .update_typed(&writer(), &cm, &UpdateOptions::default())
+        .await;
+    assert!(
+        update.as_ref().is_err_and(ClientError::is_forbidden),
+        "update: {update:?}"
+    );
+    let delete = admin
+        .delete_typed::<Kube<ConfigMap>>(&writer(), scope(), NAME, &DeleteOptions::default())
+        .await;
+    assert!(
+        delete.as_ref().is_err_and(ClientError::is_forbidden),
+        "delete: {delete:?}"
+    );
+    let all = admin
+        .delete_collection(
+            &writer(),
+            &CollectionRef::new(GroupVersionResource::new("", "v1", "configmaps"), scope()),
+            &DeleteCollectionOptions::default(),
+        )
+        .await;
+    assert!(
+        all.as_ref().is_err_and(ClientError::is_forbidden),
+        "deletecollection: {all:?}"
+    );
+    admin
+        .get_typed::<Kube<ConfigMap>>(&ctx(), scope(), NAME, &GetOptions::default())
+        .await
+        .expect("still published");
+    // Break-glass: system:masters may still write it (the next start
+    // rewrites it from the flags).
+    admin
+        .update_typed(&ctx(), &cm, &UpdateOptions::default())
+        .await
+        .expect("system:masters update");
+    server.shutdown().await.unwrap();
+}
+
 async fn operator_issued(
     admin: &RemoteClient,
     name: &str,
