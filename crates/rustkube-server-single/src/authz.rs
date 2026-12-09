@@ -786,7 +786,8 @@ fn single_sa_binding(name: &str, sa_name: &str) -> ClusterRoleBinding {
 }
 
 /// Returns the `ClusterRole` granting the in-process node-lifecycle controller
-/// permission to reconcile Node taints and `spec.podCIDR` (never bypassing RBAC).
+/// permission to reconcile Node taints and `spec.podCIDR`, and to delete a
+/// Node past its opt-in gone TTL (never bypassing RBAC).
 #[must_use]
 pub fn node_controller_cluster_role() -> ClusterRole {
     ClusterRole {
@@ -803,6 +804,15 @@ pub fn node_controller_cluster_role() -> ClusterRole {
                 ]),
                 api_groups: vec![String::new()],
                 resources: vec!["nodes".to_owned(), "nodes/status".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            // Upstream grants `delete` on `nodes` too; RustKube uses it only
+            // for the opt-in gone-node TTL (`node.rustkube.io/gone-ttl`).
+            PolicyRule {
+                verbs: Some(vec!["delete".to_owned()]),
+                api_groups: vec![String::new()],
+                resources: vec!["nodes".to_owned()],
                 resource_names: Vec::new(),
                 non_resource_urls: Vec::new(),
             },

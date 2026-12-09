@@ -55,6 +55,14 @@
 //!   upstream `addConditionAndDeletePod`; message and `observedGeneration`
 //!   refreshed whenever they differ).
 //! * Pods are looked up per node through a `spec.nodeName` index.
+//! * **Gone-node TTL (RustKube, opt-in, not upstream):** a Node annotated
+//!   [`ANN_GONE_TTL`] (e.g. `24h`; a roaming laptop or IoT worker that runs
+//!   only stateless Pods) whose `Ready` is not `True` and whose newest sign
+//!   of life (`Ready` transition / heartbeat, Lease `renewTime`) is older
+//!   than that TTL is deleted, after the same live Lease check as the
+//!   health pass, with UID + `resourceVersion` preconditions. Its Pods are
+//!   then orphans for the pod GC; a returning kubelet re-registers the
+//!   Node. Nodes without the annotation are never deleted.
 //!
 //! Every deadline is scheduled on a [`DeadlineTimer`] over the injected
 //! [`RuntimeClock`](rk_controller_runtime::RuntimeClock), so tests drive
@@ -79,8 +87,8 @@ use crate::resource::Kube;
 use crate::util::{ControllerContext, client_err, is_not_found, is_pod_ready, time_add_secs};
 use crate::workloads::common::{
     NO_EXECUTE, NO_SCHEDULE, TAINT_DISK_PRESSURE, TAINT_MEMORY_PRESSURE, TAINT_NETWORK_UNAVAILABLE,
-    TAINT_NOT_READY, TAINT_PID_PRESSURE, TAINT_UNREACHABLE, TAINT_UNSCHEDULABLE, delete_with_uid,
-    node_condition, tolerates_taint, until,
+    TAINT_NOT_READY, TAINT_PID_PRESSURE, TAINT_UNREACHABLE, TAINT_UNSCHEDULABLE,
+    delete_precondition, delete_with_uid, node_condition, tolerates_taint, until,
 };
 use crate::workloads::timer::DeadlineTimer;
 
@@ -511,6 +519,75 @@ pub fn persisted_heartbeat_age(
     let last = renew.max(heartbeat).unwrap_or(created);
     let age = now.unix_seconds().saturating_sub(last);
     Duration::from_secs(u64::try_from(age).unwrap_or(0)).min(grace)
+}
+
+/// Opt-in gone-node TTL annotation (RustKube; see the module docs): a
+/// duration such as `90m`, `24h` or `7d`, at least [`MIN_GONE_TTL`].
+pub const ANN_GONE_TTL: &str = "node.rustkube.io/gone-ttl";
+/// Shortest accepted [`ANN_GONE_TTL`] (well above the monitor grace).
+pub const MIN_GONE_TTL: Duration = Duration::from_secs(600);
+
+/// What [`gone_ttl_decision`] concluded for one Node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GoneTtl {
+    /// No [`ANN_GONE_TTL`] annotation: never deleted.
+    NotOptedIn,
+    /// The annotation is not a duration of at least [`MIN_GONE_TTL`].
+    Invalid,
+    /// `Ready` is `True`.
+    Present,
+    /// Not ready, gone for less than the TTL; due in this long.
+    Pending(Duration),
+    /// Not ready and gone for at least the TTL.
+    Expired,
+}
+
+/// Parses an [`ANN_GONE_TTL`] value: whole `s`, `m`, `h` or `d` units.
+#[must_use]
+pub fn parse_gone_ttl(v: &str) -> Option<Duration> {
+    let (num, mult) = [('s', 1), ('m', 60), ('h', 3600), ('d', 86_400)]
+        .into_iter()
+        .find_map(|(unit, mult)| v.strip_suffix(unit).map(|n| (n, mult)))?;
+    let secs = num.parse::<u64>().ok()?.checked_mul(mult)?;
+    Some(Duration::from_secs(secs)).filter(|d| *d >= MIN_GONE_TTL)
+}
+
+/// The gone-node TTL decision for `node` at `now`, `renew` being its
+/// Lease's `renewTime` (if any). The last sign of life is the newest of the
+/// `Ready` condition's transition and heartbeat times and `renew` (the
+/// node's creation when it has none of them).
+#[must_use]
+pub fn gone_ttl_decision(node: &Node, renew: Option<MicroTime>, now: Time) -> GoneTtl {
+    let Some(raw) = node
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ANN_GONE_TTL))
+    else {
+        return GoneTtl::NotOptedIn;
+    };
+    let Some(ttl) = parse_gone_ttl(raw.trim()) else {
+        return GoneTtl::Invalid;
+    };
+    let ready = node_condition(node, "Ready");
+    if ready.is_some_and(|c| c.status == "True") {
+        return GoneTtl::Present;
+    }
+    let positive = |s: i64| Some(s).filter(|s| *s > 0);
+    let last = [
+        ready.and_then(|c| positive(c.last_transition_time.unix_seconds())),
+        ready.and_then(|c| positive(c.last_heartbeat_time.unix_seconds())),
+        renew.and_then(|r| positive(r.unix_seconds())),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or_else(|| node.metadata.creation_timestamp.unix_seconds());
+    let gone = u64::try_from(now.unix_seconds().saturating_sub(last)).unwrap_or(0);
+    match ttl.checked_sub(Duration::from_secs(gone)) {
+        Some(left) if !left.is_zero() => GoneTtl::Pending(left),
+        _ => GoneTtl::Expired,
+    }
 }
 
 /// Per pod UID: the SCHEDULED eviction deadline (upstream
@@ -1648,6 +1725,61 @@ where
     ///    from the collected post-health-pass conditions (`:790,1050-1138`).
     /// 3. Apply `MarkPodsNotReady`, taints, and taint-based pod evictions only
     ///    AFTER the disruption decision is complete.
+    /// Opted-in nodes past their gone TTL (see [`gone_ttl_decision`]), and
+    /// when the next pending one is due.
+    fn gone_ttl_candidates(
+        &self,
+        observed: &[Arc<NodeObj>],
+        short_circuited: &HashSet<String>,
+    ) -> (Vec<Arc<NodeObj>>, Option<Duration>) {
+        let now = self.ctx.now();
+        let mut due = Vec::new();
+        let mut wake: Option<Duration> = None;
+        for node in observed {
+            if short_circuited.contains(&node.metadata.name) {
+                continue;
+            }
+            let renew = self
+                .leases
+                .get(NODE_LEASE_NAMESPACE, &node.metadata.name)
+                .and_then(|l| l.spec.renew_time);
+            match gone_ttl_decision(node, renew, now) {
+                GoneTtl::Expired => due.push(Arc::clone(node)),
+                GoneTtl::Pending(left) => wake = Some(wake.map_or(left, |w| w.min(left))),
+                GoneTtl::NotOptedIn | GoneTtl::Invalid | GoneTtl::Present => {}
+            }
+        }
+        (due, wake)
+    }
+
+    /// Deletes a node past its gone TTL once a live Lease `GET` confirms no
+    /// newer renewal; the preconditions keep a re-registered or updated
+    /// namesake. Any failure leaves it for a later pass.
+    async fn delete_gone_node(&self, node: &NodeObj) {
+        if !matches!(
+            self.live_lease_check(&node.metadata.name).await,
+            Ok(LeaseCheck::Confirmed)
+        ) {
+            return;
+        }
+        let res = self
+            .ctx
+            .sink
+            .delete_typed::<NodeObj>(
+                &self.ctx.request,
+                NamespaceScope::Cluster,
+                &node.metadata.name,
+                &delete_precondition(&node.metadata, true),
+            )
+            .await;
+        if res.is_ok() {
+            self.health
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&node.metadata.name);
+        }
+    }
+
     async fn sync_cluster(&self) -> Result<ReconcileAction, ControllerError> {
         let mut nodes = self.nodes.list_all();
         nodes.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
@@ -1721,12 +1853,20 @@ where
         // Phase 3: mark pods NotReady, apply taints, and run taint eviction
         // separately after Phase 2. Never abort the sorted pass on one node's
         // write error (`tainteviction/taint_eviction.go:463`).
+        let (gone, gone_wake) = if gate_tripped {
+            (Vec::new(), None)
+        } else {
+            self.gone_ttl_candidates(&observed, &short_circuited)
+        };
         let p3 = self.run_phase3(observed, &short_circuited, all_full).await;
+        for node in gone {
+            self.delete_gone_node(&node).await;
+        }
 
         let monitor =
             (p3.unhealthy || gate_tripped || !short_circuited.is_empty() || p3.err.is_some())
                 .then_some(NODE_MONITOR_PERIOD);
-        let wake = [grace_wake, p3.evict_wake, p3.retry_wake, monitor]
+        let wake = [grace_wake, p3.evict_wake, p3.retry_wake, monitor, gone_wake]
             .into_iter()
             .flatten()
             .min();
@@ -2183,5 +2323,71 @@ mod tests {
             lim.try_accept(rt_clock.now_monotonic()),
             "token available after full 10s interval"
         );
+    }
+
+    #[test]
+    fn gone_ttl_parses_whole_units_at_or_above_the_minimum() {
+        assert_eq!(parse_gone_ttl("10m"), Some(Duration::from_secs(600)));
+        assert_eq!(parse_gone_ttl("24h"), Some(Duration::from_secs(86_400)));
+        assert_eq!(parse_gone_ttl("7d"), Some(Duration::from_secs(604_800)));
+        assert_eq!(parse_gone_ttl("900s"), Some(Duration::from_secs(900)));
+        for bad in [
+            "",
+            "5m",
+            "599s",
+            "10",
+            "1.5h",
+            "-1h",
+            "h",
+            "10x",
+            "99999999999999999999d",
+        ] {
+            assert_eq!(parse_gone_ttl(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn gone_ttl_decision_uses_the_newest_sign_of_life() {
+        let mut node = Node::default();
+        let at = |s: i64| Time::from_unix_seconds(s);
+        let now = at(10_000);
+        assert_eq!(gone_ttl_decision(&node, None, now), GoneTtl::NotOptedIn);
+        node.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            ANN_GONE_TTL.to_owned(),
+            "1h".to_owned(),
+        )]));
+        node.metadata.creation_timestamp = at(1_000);
+        // No Ready condition, no Lease: gone since creation.
+        assert_eq!(gone_ttl_decision(&node, None, now), GoneTtl::Expired);
+        node.status.conditions = vec![rk_api_core::NodeCondition {
+            type_: "Ready".to_owned(),
+            status: "Unknown".to_owned(),
+            last_transition_time: at(9_000),
+            last_heartbeat_time: at(8_000),
+            ..rk_api_core::NodeCondition::default()
+        }];
+        assert_eq!(
+            gone_ttl_decision(&node, None, now),
+            GoneTtl::Pending(Duration::from_secs(2_600))
+        );
+        // A newer Lease renewal postpones it; an older one does not.
+        let renew = |s| Some(MicroTime::from_unix(s, 0));
+        assert_eq!(
+            gone_ttl_decision(&node, renew(9_500), now),
+            GoneTtl::Pending(Duration::from_secs(3_100))
+        );
+        assert_eq!(
+            gone_ttl_decision(&node, renew(5_000), at(12_600)),
+            GoneTtl::Expired
+        );
+        if let Some(c) = node.status.conditions.first_mut() {
+            c.status = "True".to_owned();
+        }
+        assert_eq!(gone_ttl_decision(&node, None, at(99_999)), GoneTtl::Present);
+        node.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            ANN_GONE_TTL.to_owned(),
+            "1m".to_owned(),
+        )]));
+        assert_eq!(gone_ttl_decision(&node, None, now), GoneTtl::Invalid);
     }
 }
