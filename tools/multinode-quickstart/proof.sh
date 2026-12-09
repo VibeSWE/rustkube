@@ -26,7 +26,8 @@ V1=$NET.11; V2=$NET.12; V3=$NET.13; WD=$NET.14; WE=$NET.15; SN=$NET.16
 TOKEN="f104pf.$(openssl rand -hex 8)"
 FAILS=0
 on() { local n=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 "$n" "$@"; }
-k() { "$KIT/kubectl" --kubeconfig "$KIT/admin.kubeconfig" --request-timeout=20s "$@"; }
+API=""   # a voter IP to talk to instead of the kubeconfig's (set while a voter is stopped)
+k() { "$KIT/kubectl" --kubeconfig "$KIT/admin.kubeconfig" --request-timeout=20s ${API:+--server "https://$API:6443"} "$@"; }
 ks() { "$KIT/kubectl" --kubeconfig "$KIT/sn.kubeconfig" --request-timeout=20s "$@"; }
 step() { echo; echo "=== $(date -u +%T) $*"; }
 check() { local n=$1 r=$2; shift 2; echo "CHECK $n $r $*" | tee -a "$REPORT"; [ "$r" = PASS ] || FAILS=$((FAILS + 1)); }
@@ -35,6 +36,11 @@ waitfor() { local t=$1 i; shift; for ((i = 0; i < t; i += 2)); do "$@" >/dev/nul
 finish() {
   step "collect logs"
   mkdir -p "$KIT/logs"
+  if [ "$FAILS" != 0 ]; then
+    { k get nodes -o wide; k get csr; k get pods -A -o wide; k -n kube-system get deploy,lease
+      for M in rkD rkE; do echo "== $M"; on $M 'sudo -n ss -ltnp; ip route; sudo -n nft list tables'; done
+    } > "$KIT/logs/diagnostics.txt" 2>&1
+  fi
   for M in rkA rkB rkC rkD rkE rkF; do
     for f in rk-server rk-agent rk-rt; do
       sudo test -f "/var/lib/machines/$M/var/log/$f.log" && sudo cat "/var/lib/machines/$M/var/log/$f.log" > "$KIT/logs/$M-$f.log"
@@ -81,11 +87,14 @@ for M in rkA rkB rkC; do
 done
 rm -f "$KMS"
 IC="1=$V1:2380,2=$V2:2380,3=$V3:2380"
-id=0
-for M in rkA rkB rkC; do
-  id=$((id + 1)); ip=$NET.$((10 + id))
-  on $M "sudo -n bash -c 'rm -rf /var/lib/rustkube; setsid -f /usr/local/bin/rustkube server --ha-cluster --disable-agent --node-id $id --node-name cp-$id --initial-cluster $IC --bind-addr 0.0.0.0:6443 --advertise-host $ip --data-dir /var/lib/rustkube --pki-dir /var/lib/rk-pki --kms-key-file /etc/rustkube/kms.key --bootstrap-token-file /etc/rustkube/bootstrap-tokens > /var/log/rk-server.log 2>&1 < /dev/null'"
-done
+VOTERS=(rkA rkB rkC)
+# start_voter <id 1..3> [fresh]: fresh wipes the data dir (first start only).
+start_voter() {
+  local id=$1 M=${VOTERS[$(($1 - 1))]} ip=$NET.$((10 + $1)) wipe=""
+  [ "${2:-}" = fresh ] && wipe="rm -rf /var/lib/rustkube; "
+  on $M "sudo -n bash -c '${wipe}setsid -f /usr/local/bin/rustkube server --ha-cluster --disable-agent --node-id $id --node-name cp-$id --initial-cluster $IC --bind-addr 0.0.0.0:6443 --advertise-host $ip --data-dir /var/lib/rustkube --pki-dir /var/lib/rk-pki --kms-key-file /etc/rustkube/kms.key --bootstrap-token-file /etc/rustkube/bootstrap-tokens >> /var/log/rk-server.log 2>&1 < /dev/null'"
+}
+for id in 1 2 3; do start_voter $id fresh; done
 waitfor 120 sudo test -s /var/lib/machines/rkA/var/lib/rustkube/admin.kubeconfig
 sudo cat /var/lib/machines/rkA/var/lib/rustkube/admin.kubeconfig > "$KIT/admin.kubeconfig"; chmod 0600 "$KIT/admin.kubeconfig"
 readyz_ok() { [ "$("$KIT/kubectl" --kubeconfig "$KIT/admin.kubeconfig" --server "https://$1:6443" --request-timeout=5s get --raw /readyz 2>/dev/null)" = ok ]; }
@@ -112,6 +121,28 @@ waitfor 180 nready rkd; waitfor 60 nready rke
 k get nodes -o wide
 both_ready() { nready rkd && nready rke; }
 pass_if NODES_READY "rkd+rke Ready" both_ready
+
+# The kubelet endpoint (logs/exec/port-forward) serves only after its kubelet-serving CSR is approved by
+# an admin (never auto-approved, as upstream). Approve exactly each worker's own request: signer
+# kubelet-serving, requester system:node:<node>, CN system:node:<node>, SANs = DNS <node> + IP <InternalIP>.
+approve_serving() {
+  local node=$1 ip=$2 name pem txt
+  name=$(k get csr -o jsonpath="{range .items[?(@.spec.signerName==\"kubernetes.io/kubelet-serving\")]}{.metadata.name} {.spec.username}{\"\\n\"}{end}" |
+    awk -v u="system:node:$node" '$2 == u {print $1}' | tail -n 1)
+  [ -n "$name" ] || return 1
+  pem=$(k get csr "$name" -o jsonpath='{.spec.request}' | base64 -d)
+  txt=$(openssl req -noout -text <<<"$pem" 2>/dev/null) || return 1
+  grep -Eq "Subject: (O *= *system:nodes, CN *= *system:node:$node|CN *= *system:node:$node, O *= *system:nodes)\$" <<<"$txt" || return 1
+  grep -Eq "DNS:$node, IP Address:$ip\$|IP Address:$ip, DNS:$node\$" <<<"$txt" || return 1
+  k certificate approve "$name" >/dev/null && echo "$name"
+}
+for n in rkd rke; do
+  want=$WD; [ $n = rke ] && want=$WE
+  waitfor 60 approve_serving $n $want
+  issued() { [ -n "$(k get csr -o jsonpath="{range .items[?(@.spec.username==\"system:node:$1\")]}{.spec.signerName}={.status.certificate}{\"\\n\"}{end}" | grep '^kubernetes.io/kubelet-serving=.' )" ]; }
+  waitfor 60 issued $n
+  pass_if "SERVING_CSR_$n" "kubelet-serving CSR of $n (CN, SANs DNS:$n + IP:$want) approved and issued" issued $n
+done
 NC=$(k -n kube-system get cm rustkube-node-config -o jsonpath='{.data}' 2>/dev/null)
 node_config_ok() { grep -q '"clusterDNS":"10.96.0.10"' <<<"$NC" && grep -q '"clusterDomain":"cluster.local"' <<<"$NC"; }
 pass_if NODE_CONFIG_PUBLISHED "kube-system/rustkube-node-config $NC" node_config_ok
@@ -230,10 +261,27 @@ no_far_route() { local M; for M in rkA rkD rkE; do on $M 'ip route show proto 82
 pass_if UNROUTABLE_PEER_NO_ROUTE "no proto-82 route via 203.0.113.9" no_far_route
 k delete node far --wait=false
 
-step "CoreDNS re-created by the KCM lease holder after delete (F-104a)"
+step "CoreDNS re-created at the next controller-manager term after delete (F-104a): stop the lease holder"
 k -n kube-system delete deploy coredns --wait=true
-waitfor 180 dns_ready
-pass_if COREDNS_RECREATED "holder=$(k -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.holderIdentity}' 2>/dev/null)" dns_ready
+H0=$(k -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.holderIdentity}' 2>/dev/null)
+HID=$(sed -nE 's/^node-([123])-.*/\1/p' <<<"$H0")
+if [ -n "$HID" ]; then
+  HM=${VOTERS[$((HID - 1))]}
+  API=$NET.$((11 + HID % 3))   # a surviving voter
+  on $HM 'sudo -n pkill -TERM -f "^/usr/local/bin/rustkube server --ha-cluster"'
+  new_holder() { local h; h=$(k -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.holderIdentity}' 2>/dev/null); [ -n "$h" ] && [ "$h" != "$H0" ]; }
+  waitfor 120 new_holder
+  waitfor 180 dns_ready
+  H1=$(k -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.holderIdentity}' 2>/dev/null)
+  pass_if COREDNS_RECREATED "holder $H0 stopped -> $H1" dns_ready
+  start_voter "$HID"
+  readyz_back() { readyz_ok "$NET.$((10 + HID))"; }
+  waitfor 120 readyz_back
+  pass_if VOTER_RESTARTED "cp-$HID rejoined (readyz)" readyz_back
+  API=""
+else
+  check COREDNS_RECREATED FAIL "no controller-manager lease holder ($H0)"
+fi
 waitfor 60 k exec cl-d -- nslookup f104.default.svc.cluster.local
 pass_if POD_DNS_AFTER_RECREATE "cl-d" k exec cl-d -- nslookup f104.default.svc.cluster.local
 
