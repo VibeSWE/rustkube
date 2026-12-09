@@ -65,6 +65,7 @@ pub mod lease;
 pub mod lifecycle;
 pub mod manager;
 pub mod node;
+pub mod node_shutdown;
 pub(crate) mod pod_worker;
 pub mod probes;
 pub mod router;

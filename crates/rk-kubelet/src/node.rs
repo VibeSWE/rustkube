@@ -58,6 +58,8 @@ pub struct NodeHealth {
     memory_pressure: AtomicBool,
     disk_pressure: AtomicBool,
     pid_pressure: AtomicBool,
+    /// Graceful node shutdown in progress (KEP-2000): `Ready=False`.
+    shutting_down: AtomicBool,
     changed: Notify,
 }
 
@@ -69,6 +71,7 @@ impl Default for NodeHealth {
             memory_pressure: AtomicBool::new(false),
             disk_pressure: AtomicBool::new(false),
             pid_pressure: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             changed: Notify::new(),
         }
     }
@@ -87,6 +90,9 @@ pub struct HealthSnapshot {
     pub disk_pressure: bool,
     /// PID pressure.
     pub pid_pressure: bool,
+    /// A graceful node shutdown is in progress (`Ready=False`,
+    /// "node is shutting down").
+    pub shutting_down: bool,
 }
 
 impl NodeHealth {
@@ -116,6 +122,10 @@ impl NodeHealth {
     pub fn set_pid_pressure(&self, v: bool) {
         self.set(&self.pid_pressure, v);
     }
+    /// Graceful node shutdown in progress.
+    pub fn set_shutting_down(&self, v: bool) {
+        self.set(&self.shutting_down, v);
+    }
 
     /// Snapshot.
     #[must_use]
@@ -126,6 +136,7 @@ impl NodeHealth {
             memory_pressure: self.memory_pressure.load(Ordering::SeqCst),
             disk_pressure: self.disk_pressure.load(Ordering::SeqCst),
             pid_pressure: self.pid_pressure.load(Ordering::SeqCst),
+            shutting_down: self.shutting_down.load(Ordering::SeqCst),
         }
     }
 
@@ -351,7 +362,16 @@ pub fn node_conditions(
             "pod network is not ready",
         )
     };
-    let ready = if !h.runtime_ready {
+    let ready = if h.shutting_down {
+        // Upstream `nodeshutdown` readiness: the node stops being Ready as
+        // soon as a shutdown is announced, before any pod is killed.
+        cond(
+            "Ready",
+            false,
+            "KubeletNotReady",
+            crate::node_shutdown::NOT_READY_MESSAGE,
+        )
+    } else if !h.runtime_ready {
         cond(
             "Ready",
             false,
