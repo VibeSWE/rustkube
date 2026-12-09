@@ -139,8 +139,13 @@ class OfficialRunTest(unittest.TestCase):
 
 
 class ProductTest(unittest.TestCase):
-    def test_empty_vendor_and_contact_block_submission(self) -> None:
+    def test_checked_in_product_is_complete(self) -> None:
         f = c.product_fields(c.load_product(), "0.1.0")
+        self.assertEqual(c.product_missing(f), [])
+        self.assertEqual(f["vendor"], "VibeSWE")  # must match the entity name on the CNCF participation form
+
+    def test_empty_vendor_and_contact_block_submission(self) -> None:
+        f = c.product_fields({**c.load_product(), "vendor": "", "contact_email_address": ""}, "0.1.0")
         self.assertEqual(set(c.product_missing(f)), {"vendor", "contact_email_address"})
 
     def test_filled_fields_render_every_required_key(self) -> None:
@@ -177,7 +182,7 @@ class PackageTest(unittest.TestCase):
         sub = self.out / "v1.37" / "rustkube"
         self.assertEqual(sorted(p.name for p in sub.iterdir()), sorted(c.SUBMISSION_FILES))
         self.assertEqual(self.res["verdict"], "PASS", self.res["reasons"])
-        self.assertFalse(self.res["ready_to_submit"])  # vendor / contact not filled in
+        self.assertTrue(self.res["ready_to_submit"], self.res["product_missing"])  # product.json is complete
         self.assertEqual(self.res["pr_title"], "Conformance results for v1.37/rustkube")
         self.assertEqual((sub / "e2e.log").read_bytes(), members()["e2e.log"])
         self.assertTrue((self.out / "evidence" / "sonobuoy-results.tar.gz").is_file())
