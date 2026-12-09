@@ -143,11 +143,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rc4"
           cp "$RC_MANIFEST_IN_REPO" "$RUNNER_TEMP/rc4/manifest.json"
           echo "RK_RC_MANIFEST=$RUNNER_TEMP/rc4/manifest.json" >> "$GITHUB_ENV"
-          # The nightly state run A left on its venue (retired pass-ledger, the serial R1 pass of the
-          # timing-sensitive spec on e595dd11, ratchet/gates, and run A's META + results), so this run
-          # is analyzed and gated exactly as a second run on that venue would be (no baseline-empty).
+          # Seeded ONLY for the ledger/baseline: the nightly state run A left on its venue (retired
+          # pass-ledger, ratchet/gates, run A's META + results), so the full run is compared with run A
+          # and gated as the second run (no baseline-empty). NOT seeded: serial-passes.tsv; this job
+          # runs its own serial R1 below. The verdict comes from this run's own junit/ginkgo.
           mkdir -p "$RK_NIGHTLY_HOME/nightly"
           cp -a .github/rc4-nbstate/. "$RK_NIGHTLY_HOME/nightly/"
+          cp .github/rc4-meta-note.sh "$RUNNER_TEMP/rc4-meta-note.sh"   # not in the RC tree either
           ls -la "$RK_NIGHTLY_HOME/nightly"
           git checkout -q --detach "$RC_COMMIT"
           git rev-parse HEAD
@@ -174,7 +176,21 @@ jobs:
           RK_NSPAWN_DNS: "1.1.1.1 8.8.8.8"
         run: sudo env RK_NSPAWN_DNS="$RK_NSPAWN_DNS" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
 
+      - name: Serial R1 (timing-sensitive set, procs 1, default flags)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          FOCUS=$(python3 -I -c 'import re,sys; print("|".join(re.escape(l.strip()) for l in open(sys.argv[1]) if l.strip()))' tools/nightly-conformance/timing-sensitive.txt)
+          RK_2N_DEBUG_CAPTURE=0 bash tools/nightly-conformance/nightly-2n.sh --server-node rkA --agent-node rkB \
+            --bin-dir "$RUNNER_TEMP/rk/bin" --sha "$RC_COMMIT" --procs 1 --no-rerun --focus "$FOCUS"
+          rc=$?
+          OUT=$(ls -dt "$RK_NIGHTLY_HOME"/nightly/20??-??-??-*-2n* | head -1); echo "SERIAL_DIR=$OUT" >> "$GITHUB_ENV"
+          bash "$RUNNER_TEMP/rc4-meta-note.sh" "$OUT"
+          cat "$RK_NIGHTLY_HOME/nightly/serial-passes.tsv" 2>/dev/null | cut -c1-160
+          echo "SERIAL_EXIT=$rc"; exit $rc
+
       - name: Run the full qualifying suite
+        if: success() || failure()
         env:
           PROCS: ${{ inputs.procs || '4' }}
         run: |
@@ -182,6 +198,8 @@ jobs:
           bash tools/nightly-conformance/nightly-2n.sh --server-node rkA --agent-node rkB \
             --bin-dir "$RUNNER_TEMP/rk/bin" --sha "$RC_COMMIT" --procs "$PROCS"
           rc=$?
+          OUT=$(ls -dt "$RK_NIGHTLY_HOME"/nightly/20??-??-??-*-2n* | head -1)
+          [ "$OUT" = "${SERIAL_DIR:-}" ] || bash "$RUNNER_TEMP/rc4-meta-note.sh" "$OUT"
           echo "nightly-2n.sh exit $rc (0 ok, 1 regressions vs ledger, 4 setup, 6 INCOMPLETE)"
           exit $rc
 
@@ -193,6 +211,8 @@ jobs:
           [ -n "$OUT" ] || { echo "no run directory"; exit 0; }
           mkdir -p results
           cp -rL "$OUT"/. results/ 2>/dev/null || true
+          if [ -n "${SERIAL_DIR:-}" ] && [ "$SERIAL_DIR" != "$OUT" ]; then mkdir -p results/serial-r1; cp -rL "$SERIAL_DIR"/. results/serial-r1/ 2>/dev/null || true; fi
+          mkdir -p results/nightly-state; cp "$RK_NIGHTLY_HOME"/nightly/*.t* "$RK_NIGHTLY_HOME"/nightly/*.log results/nightly-state/ 2>/dev/null || true
           cp "$RUNNER_TEMP/rc4/results.jsonl" results/rc4-results.jsonl 2>/dev/null || true
           [ -s results/full/ginkgo.log ] && cp results/full/ginkgo.log results/e2e.log
           [ -s results/full/junit_01.xml ] && cp results/full/junit_01.xml results/junit_01.xml
