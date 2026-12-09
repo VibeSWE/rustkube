@@ -26,6 +26,10 @@ path = "src/main.rs"
 [features]
 default = []
 cri = ["dep:rustkube-cri-client"]
+# F-170: test-only HA fault-injection controls (`--fault-rbac-publish-delay-ms`);
+# a release build neither parses nor documents them. Enabled for this package's
+# own tests by the self dev-dependency below; never in a shipped build.
+ha-fault-hooks = []
 
 [dependencies]
 bytes.workspace = true
@@ -92,6 +96,8 @@ zeroize = "1"
 rustix = { workspace = true, features = ["event", "fs", "process", "pty", "termios"] }
 
 [dev-dependencies]
+# F-170: the integration tests drive the real binary with the test-only fault hooks.
+rustkube-server-single = { path = ".", features = ["ha-fault-hooks"] }
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 # The `--features cri` gate test serves a mock CRI v1 runtime (`tonic` server)
 # on a real Unix socket; dev-only, never in a shipped closure.
