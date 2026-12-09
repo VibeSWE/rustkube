@@ -5,7 +5,7 @@
 #   install -> pod -> reinstall/upgrade -> uninstall --keep-data -> reinstall
 #   (cluster resumes) -> uninstall --dry-run (changes nothing) -> uninstall,
 # then asserts that nothing RustKube created is left (mounts, cgroups, nft
-# tables, iptables rules, interfaces, files, units, processes) by diffing
+# tables, iptables rules, routes, interfaces, files, units, processes) by diffing
 # against a snapshot taken before the install, and that K3s state (if any)
 # is untouched.
 #
@@ -84,6 +84,8 @@ snapshot() {
   find /sys/fs/cgroup -mindepth 1 -maxdepth 1 -type d | sort >"$s.cgroups"
   find /sys/class/net -mindepth 1 -maxdepth 1 -printf '%f\n' | sort >"$s.links"
   (nft list tables 2>/dev/null || true) | sort >"$s.nft"
+  # Host-gw pod network routes (rtm_protocol 82; multi-node only).
+  (ip -4 route show table main proto 82 2>/dev/null || true) | sort >"$s.routes"
   { iptables-save 2>/dev/null || true; ip6tables-save 2>/dev/null || true; } |
     grep -c -i rustkube >"$s.ipt" || true
   for p in /var/lib/rancher /etc/rancher /var/lib/kubelet /etc/cni /opt/cni /var/lib/cni; do
@@ -253,6 +255,7 @@ check "top-level cgroups as before install" report_diff base.cgroups after.cgrou
 check "interfaces as before install" report_diff base.links after.links
 check "nft tables as before install" report_diff base.nft after.nft
 check "iptables rustkube rules as before install" report_diff base.ipt after.ipt
+check "pod network routes (proto 82) as before install" report_diff base.routes after.routes
 check "no rustkube processes" report_diff base.procs after.procs
 check "K3s / shared kubelet+CNI paths untouched" report_diff base.k3s after.k3s
 check "K3s units untouched" report_diff base.k3sunits after.k3sunits

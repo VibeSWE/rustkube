@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 
-use super::{CniAttachment, Layout, Step, scan};
+use super::{CniAttachment, Layout, OWNED_ROUTE_PROTOCOL, Step, scan};
 
 /// `SIGTERM` → `SIGKILL` grace for stray `rustkube` processes (a server
 /// drains its pods first).
@@ -50,6 +50,10 @@ fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
         Step::Unmount(m) => unmount(m),
         Step::RemoveCgroup(c) => remove_cgroup(c),
         Step::DeleteLink(l) => delete_link(l),
+        Step::DeleteRoute { dst, prefix } => {
+            rk_cni::host_routes::delete_ipv4_owned_route(*dst, *prefix, OWNED_ROUTE_PROTOCOL)
+                .map_err(|e| format!("delete route {dst}/{prefix}: {e}"))
+        }
         Step::DeleteNftTable { family, name } => delete_nft_table(family, name),
         Step::RemoveTree(t) => remove_tree(t),
         Step::RemoveFile(f) => remove_file(f),
@@ -242,28 +246,39 @@ fn delete_link(l: &str) -> Result<(), String> {
 }
 
 fn delete_nft_table(family: &str, name: &str) -> Result<(), String> {
+    use rk_proxy::rk_proxy_nft::{
+        NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NetlinkNftBackend, NftBackend as _, NftOp,
+        NftTransaction,
+    };
     let cli = run_tool("nft", &["delete", "table", family, name]);
-    if cli.is_ok() || family != "inet" {
+    let nfproto = match family {
+        "inet" => NFPROTO_INET,
+        "ip" => NFPROTO_IPV4,
+        "ip6" => NFPROTO_IPV6,
+        _ => return cli,
+    };
+    if cli.is_ok() {
         return cli;
     }
-    // No (working) `nft` CLI: RustKube's own netlink client.
-    use rk_proxy::rk_proxy_nft::{
-        NFPROTO_INET, NetlinkNftBackend, NftBackend as _, NftOp, NftTransaction, TableOwnerProbe,
-    };
+    // No (working) `nft` CLI: RustKube's own netlink client. Add + delete
+    // in one batch, so an absent table is not an error (idempotent).
     let backend = NetlinkNftBackend::open().map_err(|e| format!("nf_tables netlink: {e}"))?;
-    if matches!(backend.probe_table_owner(name), Ok(TableOwnerProbe::Absent)) {
-        return Ok(());
-    }
     let txn = NftTransaction {
-        ops: vec![NftOp::DeleteTable {
-            family: NFPROTO_INET,
-            name: name.to_owned(),
-        }],
+        ops: vec![
+            NftOp::AddTable {
+                family: nfproto,
+                name: name.to_owned(),
+            },
+            NftOp::DeleteTable {
+                family: nfproto,
+                name: name.to_owned(),
+            },
+        ],
     };
     backend
         .apply_transaction(&txn)
         .map(|_stats| ())
-        .map_err(|e| format!("delete table inet {name}: {e}"))
+        .map_err(|e| format!("delete table {family} {name}: {e}"))
 }
 
 /// Removes `root`'s tree without crossing into another filesystem and
