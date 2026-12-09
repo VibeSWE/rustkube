@@ -352,7 +352,11 @@ pub const HIDDEN_FLAGS: &[&str] = &["--fault-wal-stall-file"];
 /// Every `--flag` the parser accepts: [`documented_flags`] plus [`HIDDEN_FLAGS`].
 fn known_flags() -> Vec<&'static str> {
     let mut out = documented_flags();
-    out.extend(HIDDEN_FLAGS.iter().copied().filter(|f| !out.contains(f)));
+    for &flag in HIDDEN_FLAGS {
+        if !out.contains(&flag) {
+            out.push(flag);
+        }
+    }
     out
 }
 
