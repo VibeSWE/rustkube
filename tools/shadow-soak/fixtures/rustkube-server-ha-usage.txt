@@ -131,8 +131,11 @@ Options:
   --history-hard-mib <N>       MVCC history hard byte cap, regardless of age (default: 512)
   --history-hard-events <N>    MVCC history hard revision cap, regardless of age
                                (default: 1048576)
-  --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
-                               keep renewing their certs, but no new node can enroll
+  --enable-agent-join          Multi-node mode: agents join with tokens from `rustkube token
+                               create` (kube-system bootstrap-token Secrets) or
+                               --bootstrap-token; joined agents keep renewing their certs
+  --approve-node-serving-csrs  Auto-approve kubelet-serving CSRs a node requests for its own
+                               name and Node status.addresses (default: false)
   --bootstrap-token <ID.SECRET>
                                Admit remote `rustkube agent` workers that TLS-bootstrap
                                with this token (repeatable; enables multi-node join;
