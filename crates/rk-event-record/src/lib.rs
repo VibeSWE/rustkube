@@ -711,11 +711,11 @@ mod tests {
         FakeClock::interval(Duration::ZERO)
     }
 
-    fn correlator(clock: &Arc<FakeClock>, options: CorrelatorOptions) -> EventCorrelator {
+    fn correlator(clock: &Arc<FakeClock>, options: &CorrelatorOptions) -> EventCorrelator {
         let shared: SharedPassiveClock = Arc::clone(clock) as SharedPassiveClock;
         EventCorrelator::with_options(CorrelatorOptions {
             clock: Some(shared),
-            ..options
+            ..options.clone()
         })
     }
 
@@ -860,7 +860,7 @@ mod tests {
     #[test]
     fn a_burst_of_25_then_one_token_per_float32_five_minutes() {
         let clock = manual();
-        let mut c = correlator(&clock, CorrelatorOptions::default());
+        let mut c = correlator(&clock, &CorrelatorOptions::default());
         for i in 0..DEFAULT_SPAM_BURST {
             assert!(
                 c.correlate(reasoned(i)).is_some(),
@@ -886,7 +886,7 @@ mod tests {
         let clock = manual();
         let mut c = correlator(
             &clock,
-            CorrelatorOptions {
+            &CorrelatorOptions {
                 burst_size: 2,
                 qps: 1.0,
                 ..CorrelatorOptions::default()
@@ -905,7 +905,7 @@ mod tests {
         let clock = manual();
         let mut c = correlator(
             &clock,
-            CorrelatorOptions {
+            &CorrelatorOptions {
                 burst_size: 1,
                 ..CorrelatorOptions::default()
             },
@@ -940,7 +940,7 @@ mod tests {
         let clock = manual();
         let mut c = correlator(
             &clock,
-            CorrelatorOptions {
+            &CorrelatorOptions {
                 lru_cache_size: 2,
                 burst_size: 1,
                 ..CorrelatorOptions::default()
@@ -971,7 +971,7 @@ mod tests {
         let clock = manual();
         let mut c = correlator(
             &clock,
-            CorrelatorOptions {
+            &CorrelatorOptions {
                 burst_size: 2,
                 ..CorrelatorOptions::default()
             },
@@ -992,7 +992,7 @@ mod tests {
     #[test]
     fn aggregation_runs_first_and_combined_events_share_the_bucket() {
         let clock = manual();
-        let mut c = correlator(&clock, CorrelatorOptions::default());
+        let mut c = correlator(&clock, &CorrelatorOptions::default());
         let attempt = |i: i64| event(&format!("attempt {i}"), 1_000 + i);
         // 9 separate Events, then 16 combined ones: 25 through.
         for i in 0..25 {
@@ -1015,24 +1015,27 @@ mod tests {
 
     /// Upstream `makeObjectReference` + `makeEvent` (`events_cache_test.go:32-59`).
     fn upstream_event(reason: &str, message: &str, name: &str, namespace: &str) -> Event {
-        let mut ev = Event::default();
-        ev.reason = reason.to_owned();
-        ev.message = message.to_owned();
-        ev.involved_object = ObjectReference {
-            kind: "Pod".to_owned(),
-            name: name.to_owned(),
-            namespace: namespace.to_owned(),
-            uid: "C934D34AFB20242".to_owned(),
-            api_version: "version".to_owned(),
-            field_path: "spec.containers{mycontainer}".to_owned(),
-            ..ObjectReference::default()
+        let at = Time::from_unix_seconds(1_765_000_000);
+        let mut ev = Event {
+            reason: reason.to_owned(),
+            message: message.to_owned(),
+            involved_object: ObjectReference {
+                kind: "Pod".to_owned(),
+                name: name.to_owned(),
+                namespace: namespace.to_owned(),
+                uid: "C934D34AFB20242".to_owned(),
+                api_version: "version".to_owned(),
+                field_path: "spec.containers{mycontainer}".to_owned(),
+                ..ObjectReference::default()
+            },
+            count: 1,
+            type_: "Normal".to_owned(),
+            first_timestamp: at,
+            last_timestamp: at,
+            ..Event::default()
         };
         ev.source.component = "kubelet".to_owned();
         ev.source.host = "kublet.node1".to_owned();
-        ev.count = 1;
-        ev.type_ = "Normal".to_owned();
-        ev.first_timestamp = Time::from_unix_seconds(1_765_000_000);
-        ev.last_timestamp = ev.first_timestamp;
         ev
     }
 
@@ -1095,7 +1098,7 @@ mod tests {
         ];
         for row in rows {
             let clock = FakeClock::interval(Duration::from_secs(row.interval_secs));
-            let mut c = correlator(&clock, CorrelatorOptions::default());
+            let mut c = correlator(&clock, &CorrelatorOptions::default());
             for mut ev in row.previous {
                 stamp(&mut ev, &clock);
                 if let Some(r) = c.correlate(ev) {
@@ -1161,7 +1164,7 @@ mod tests {
             let clock = FakeClock::interval(Duration::from_secs(1));
             let mut c = correlator(
                 &clock,
-                CorrelatorOptions {
+                &CorrelatorOptions {
                     spam_key_fn,
                     burst_size: 1,
                     ..CorrelatorOptions::default()
