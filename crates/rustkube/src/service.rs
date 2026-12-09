@@ -313,9 +313,8 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         Ok(None) => return crate::help(out, USAGE),
         Err(msg) => return crate::usage(err, &msg, USAGE),
     };
-    let bin = match a.bin.clone().or_else(|| std::env::current_exe().ok()) {
-        Some(b) => b,
-        None => return fail(err, "cannot find this executable; pass --bin PATH"),
+    let Some(bin) = a.bin.clone().or_else(|| std::env::current_exe().ok()) else {
+        return fail(err, "cannot find this executable; pass --bin PATH");
     };
     let mode = match &a.join {
         Some(join) => Mode::Agent {
