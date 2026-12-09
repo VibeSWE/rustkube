@@ -294,6 +294,8 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// has persisted the ownership records (the GC roots); image GC holds
     /// it EXCLUSIVELY across collecting its roots and sweeping the store.
     pub(crate) image_gc_gate: tokio::sync::RwLock<()>,
+    /// Graceful node shutdown: admission gate + pending terminations.
+    pub(crate) node_shutdown: crate::node_shutdown::ShutdownGate,
     /// Persisted eviction decisions (survive kubelet restarts).
     pub(crate) eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint,
     /// Count of API-less teardowns where CNI `DEL` was skipped because neither
