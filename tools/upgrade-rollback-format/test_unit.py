@@ -992,5 +992,28 @@ class MixedQuorumTest(unittest.TestCase):
             self.assertEqual((counts, len(reasons)), (False, 1))
 
 
+class LegacyVoterIdTest(unittest.TestCase):
+    """F-150: the mixed-quorum harness records a pre-rc3 store's identity once before N+1."""
+
+    def test_argv_only_for_a_store_without_an_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td) / "node-2"
+            self.assertIsNone(tmq.legacy_voter_id_argv(pathlib.Path("/bin/true"), d, 2))
+            (d / "ha" / "wal").mkdir(parents=True)
+            argv = tmq.legacy_voter_id_argv(pathlib.Path("/bin/true"), d, 2)
+            self.assertEqual(argv, [os.path.realpath("/bin/true"), "ctl", "snapshot", "voter-id",
+                                    str(d), "--voter-id", "2", "--cluster-token", "rustkube-ha"])
+            (d / "ha" / "rk-voter-id").write_bytes(b"x")
+            self.assertIsNone(tmq.legacy_voter_id_argv(pathlib.Path("/bin/true"), d, 2))
+
+    def test_support_is_detected_from_help(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for name, text, want in (("new", "  voter-id <DATA_DIR> --voter-id N", True),
+                                     ("old", "  save <FILE> --data-dir DIR", False)):
+                b = pathlib.Path(td) / name
+                b.write_text(f"#!/bin/sh\necho '{text}'\n")
+                b.chmod(0o755)
+                self.assertIs(tmq.supports_voter_id(b), want, name)
+
 if __name__ == "__main__":
     unittest.main()

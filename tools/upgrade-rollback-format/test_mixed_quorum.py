@@ -38,6 +38,12 @@ clean refusal or every member v3-capable, no follower stopped), a v3 segment was
 leader loss and downgrade, and the WAL was durable (no `--allow-volatile-wal`). Feed it to
 `test_upgrade_rollback.py --mixed-quorum-report` to lift the single-node disqualification.
 
+Upgrade step (F-118/F-120, F-150): an N+1 that refuses a pre-rc3 HA store with no
+`ha/rk-voter-id` gets it recorded once, while the voter is stopped, with
+`rustkube ctl snapshot voter-id <dir> --voter-id N --cluster-token rustkube-ha` (the voters'
+default `--cluster-id`) before its first N+1 boot, exactly as the upgrade note says; an N+1
+without that command skips it.
+
     tools/upgrade-rollback-format/run.sh --mixed-quorum --bin-dir-n <N dir> --bin-dir-n1 <N+1 dir>
 """
 
@@ -78,6 +84,30 @@ LARGE_VALUE_BYTES = 1_000_000
 LARGE_PAD_BYTES = 200_000
 BIN_NAME = "rustkube-server-single"
 REQUIRED_PHASES = ("p0", "p1", "p1b", "p1c", "p2", "p3", "p4", "p5")
+# The voters' default `--cluster-id` token (they are started without one).
+CLUSTER_TOKEN = "rustkube-ha"
+_VOTER_ID_SUPPORT: dict[str, bool] = {}
+
+
+def supports_voter_id(binary: pathlib.Path) -> bool:
+    """Whether `binary` has `ctl snapshot voter-id` (F-118/F-120 and later; cached)."""
+    real = os.path.realpath(binary)
+    if real not in _VOTER_ID_SUPPORT:
+        out = subprocess.run([real, "ctl", "snapshot", "--help"], capture_output=True, text=True,
+                             timeout=30, check=False)
+        _VOTER_ID_SUPPORT[real] = "voter-id <DATA_DIR>" in out.stdout + out.stderr
+    return _VOTER_ID_SUPPORT[real]
+
+
+def legacy_voter_id_argv(binary: pathlib.Path, data_dir: pathlib.Path, voter: int) -> list[str] | None:
+    """F-150: the one-time upgrade step for a pre-rc3 store (replica state, no
+    `ha/rk-voter-id`), run with the multicall `rustkube` behind `binary`; `None` when the
+    store needs none."""
+    ha = data_dir / "ha"
+    if not (ha / "wal").is_dir() or (ha / "rk-voter-id").exists():
+        return None
+    return [os.path.realpath(binary), "ctl", "snapshot", "voter-id", str(data_dir),
+            "--voter-id", str(voter), "--cluster-token", CLUSTER_TOKEN]
 
 
 class GateError(RuntimeError):
@@ -227,6 +257,11 @@ class Quorum:
 
     def start(self, i: int, ver: str) -> None:
         check(i not in self.procs, f"voter {i} already running")
+        vid = legacy_voter_id_argv(self.bins[ver], self.data[i], i) if ver == "n1" else None
+        if vid is not None and supports_voter_id(self.bins[ver]):
+            out = subprocess.run(vid, capture_output=True, text=True, timeout=60, check=False)
+            check(out.returncode == 0, f"voter {i}: ctl snapshot voter-id failed: {out.stderr}")
+            log(f"voter {i}: pre-rc3 store, identity recorded (ctl snapshot voter-id)")
         self.boots += 1
         log_path = self.work / f"node-{i}.boot{self.boots}-{ver}.log"
         with log_path.open("wb") as lf:
