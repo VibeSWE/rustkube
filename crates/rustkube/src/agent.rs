@@ -129,7 +129,7 @@ use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
 use rustkube_server_single::NodeRuntime;
 use rustkube_server_single::node_metrics::UsageMode;
-use rustkube_server_single::pod_overlay::PodNetworkSettings;
+use rustkube_server_single::pod_overlay::{self, PodNetworkSettings};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -194,6 +194,12 @@ options:
                                   network when the control plane does not publish it)
   --node-cidr-mask-size <N>       its per-Node block size (default: /24, or the --cluster-cidr
                                   prefix when smaller)
+  --pod-network-backend <MODE>    how that default network reaches other Nodes: host-gw
+                                  (default; one L2 segment), vxlan (a VXLAN overlay to every
+                                  Node) or auto (host-gw on-link, VXLAN behind a router)
+  --vxlan-vni <N>                 VXLAN network id of that overlay (default: 1)
+  --vxlan-port <PORT>             its UDP port, open between Nodes (default: 8472)
+  --vxlan-device <NAME>           its device (default: rk.vxlan)
   --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin, then /usr/libexec/cni
                                   and /usr/lib/cni for the default config)
   --cluster-dns <IP>[,<IP>…]      cluster DNS Service IP(s) written into ClusterFirst pods'
@@ -618,6 +624,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut pod_cidr = None;
     let mut fake = false;
     let mut no_default_cni = false;
+    let mut pod_overlay = PodNetworkSettings::default();
     let mut proxy: Option<bool> = None;
     let mut socket = None;
     let mut cni_conf = None;
@@ -722,6 +729,10 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
             "--cni-conf-dir" => cni_conf = Some(PathBuf::from(value)),
             "--cni-bin-dir" => cni_bin = Some(PathBuf::from(value)),
+            "--pod-network-backend" => pod_overlay.backend = value.parse()?,
+            "--vxlan-vni" => pod_overlay.vxlan.vni = pod_overlay::parse_vni(&value)?,
+            "--vxlan-port" => pod_overlay.vxlan.port = pod_overlay::parse_port(&value)?,
+            "--vxlan-device" => pod_overlay.vxlan.device = pod_overlay::parse_device(&value)?,
             "--cluster-dns" => {
                 for ip in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
                     if ip.parse::<IpAddr>().is_err() {
@@ -825,6 +836,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 labels,
                 fake,
                 no_default_cni,
+                pod_overlay,
                 proxy,
                 socket,
                 cni_conf,
@@ -881,6 +893,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             labels,
             fake,
             no_default_cni,
+            pod_overlay,
             proxy,
             socket,
             cni_conf,
@@ -907,6 +920,7 @@ struct CommonFlags {
     labels: BTreeMap<String, String>,
     fake: bool,
     no_default_cni: bool,
+    pod_overlay: PodNetworkSettings,
     proxy: Option<bool>,
     socket: Option<PathBuf>,
     cni_conf: Option<PathBuf>,
@@ -933,6 +947,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
         cfg.data_dir = d;
     }
     cfg.pod_cidr = f.pod_cidr;
+    cfg.pod_overlay = f.pod_overlay;
     cfg.taints = f.taints;
     cfg.labels = f.labels;
     cfg.cluster_dns = f.cluster_dns;

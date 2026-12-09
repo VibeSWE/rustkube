@@ -184,6 +184,12 @@ Options:
   --no-default-cni             Never write that default CNI config
   --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin, then the
                                distro dirs /usr/libexec/cni and /usr/lib/cni for the default config)
+  --pod-network-backend <MODE> How that default pod network reaches other Nodes: host-gw
+                               (default; one L2 segment), vxlan (a VXLAN overlay to every Node)
+                               or auto (host-gw on-link, VXLAN for Nodes behind a router)
+  --vxlan-vni <N>              VXLAN network id of that overlay (default: 1)
+  --vxlan-port <PORT>          Its UDP port, open between Nodes (default: 8472)
+  --vxlan-device <NAME>        Its device (default: rk.vxlan)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
   --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
                                memory.available<100Mi,nodefs.available<10%,
@@ -758,12 +764,32 @@ fn apply_history_flag(
     Some(parse_num(flag, value).map(|v| *slot = v))
 }
 
+/// `--pod-network-backend` / `--vxlan-*` (`None`: not one of them).
+fn apply_pod_network_flag(
+    net: &mut crate::pod_overlay::PodNetworkSettings,
+    flag: &str,
+    value: &str,
+) -> Option<Result<(), ServerError>> {
+    use crate::pod_overlay::{parse_device, parse_port, parse_vni};
+    let res = match flag {
+        "--pod-network-backend" => value.parse().map(|b| net.backend = b),
+        "--vxlan-vni" => parse_vni(value).map(|v| net.vxlan.vni = v),
+        "--vxlan-port" => parse_port(value).map(|p| net.vxlan.port = p),
+        "--vxlan-device" => parse_device(value).map(|d| net.vxlan.device = d),
+        _ => return None,
+    };
+    Some(res.map_err(err_config))
+}
+
 fn apply_extra_flag(
     cfg: &mut ServerConfig,
     flag: &str,
     value: &str,
 ) -> Option<Result<(), ServerError>> {
     if let Some(res) = apply_history_flag(&mut cfg.history, flag, value) {
+        return Some(res);
+    }
+    if let Some(res) = apply_pod_network_flag(&mut cfg.pod_overlay, flag, value) {
         return Some(res);
     }
     match flag {
@@ -1046,6 +1072,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .map_err(|e| err_config(format!("invalid {flag} {value:?}: {e}")))?;
         }
         "--pod-cidr" => state.cfg.pod_cidr = value.parse::<Ipv4Cidr>()?,
+
         "--node-cidr-mask-size" => {
             state.cfg.node_cidr_mask_size = Some(value.parse::<u8>().map_err(|e| {
                 err_config(format!("invalid --node-cidr-mask-size {value:?}: {e}"))
@@ -2264,6 +2291,59 @@ mod tests {
             "{err}"
         );
         assert!(USAGE.contains("--stop-runtime-on-exit"));
+    }
+
+    #[test]
+    fn pod_network_backend_and_vxlan_flags() {
+        use crate::pod_overlay::{PodNetworkBackend, VxlanSettings};
+        let parse = |v: &[&str]| {
+            let mut a = vec!["server", "--single-node"];
+            a.extend_from_slice(v);
+            parse_args(a).map(|c| match c {
+                Command::RunSingleNode(c) => c.pod_overlay,
+                other => panic!("expected RunSingleNode, got {other:?}"),
+            })
+        };
+        let d = parse(&[]).unwrap();
+        assert_eq!(d.backend, PodNetworkBackend::HostGw);
+        assert_eq!(d.vxlan, VxlanSettings::default());
+        let n = parse(&[
+            "--pod-network-backend=auto",
+            "--vxlan-vni",
+            "4096",
+            "--vxlan-port=8473",
+            "--vxlan-device",
+            "rk.vx2",
+        ])
+        .unwrap();
+        assert_eq!(n.backend, PodNetworkBackend::Auto);
+        assert_eq!(
+            n.vxlan,
+            VxlanSettings {
+                device: "rk.vx2".to_owned(),
+                vni: 4096,
+                port: 8473
+            }
+        );
+        for bad in [
+            &["--pod-network-backend", "wireguard"][..],
+            &["--vxlan-vni", "0"],
+            &["--vxlan-port", "0"],
+            &["--vxlan-device", "much-too-long-name"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        for flag in [
+            "--pod-network-backend",
+            "--vxlan-vni",
+            "--vxlan-port",
+            "--vxlan-device",
+        ] {
+            assert!(
+                is_known_flag(flag),
+                "{flag} (YAML config keys come from USAGE)"
+            );
+        }
     }
 
     #[test]
