@@ -518,16 +518,28 @@ pub(crate) enum PublishStage {
     ManifestLinked,
 }
 
-/// F-102 fault hook of the shipped binary (integration tests): names the
+/// F-102 fault hook of the test binary (integration tests): names the
 /// [`PublishStage`] at which `migrate export-snapshot` stops publishing
 /// (`generation-written`, `switched`, `manifest-linked`), exiting 1 exactly
 /// as a process terminated there would. It can only make an export fail
-/// earlier than a `kill` could; it never skips a check.
+/// earlier than a `kill` could; it never skips a check. F-115: read only
+/// with the test-only `export-fault-hook` feature; release builds ignore it.
 pub const PUBLISH_FAULT_ENV: &str = "RK_TEST_EXPORT_PUBLISH_FAULT";
 
 impl PublishStage {
     fn from_env() -> Option<Self> {
-        match std::env::var(PUBLISH_FAULT_ENV).ok()?.as_str() {
+        Self::parse_hook(
+            cfg!(feature = "export-fault-hook"),
+            std::env::var(PUBLISH_FAULT_ENV).ok().as_deref(),
+        )
+    }
+
+    /// The stage `value` names, only when the hook is `enabled` (F-115).
+    pub(crate) fn parse_hook(enabled: bool, value: Option<&str>) -> Option<Self> {
+        if !enabled {
+            return None;
+        }
+        match value? {
             "generation-written" => Some(Self::GenerationWritten),
             "switched" => Some(Self::Switched),
             "manifest-linked" => Some(Self::ManifestLinked),
